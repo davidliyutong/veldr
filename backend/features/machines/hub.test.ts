@@ -1,14 +1,15 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Level } from '#kernel/access/index.ts';
+import { Caller } from '#kernel/access/caller.ts';
 import { channelPair, CloseCode, type ChannelOpen, type Message } from '#kernel/channel.ts';
 import { defineFeature } from '#kernel/feature.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import { loadSpecs, LOCAL_ID, type State } from '#kernel/machines/spec.ts';
 import { authCommand } from '#kernel/machines/transport/ssh.ts';
 import type { Pty, SpawnPty } from '#kernel/pty.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import {
   agentDialer,
   checkGuarded,
@@ -16,6 +17,7 @@ import {
   running,
   sleep,
   sshSpec,
+  TEST_ORIGIN,
   testHub,
   testMachines,
   waitFor,
@@ -32,7 +34,7 @@ afterEach(async () => {
  * machine (extra), over a machines file in a temporary directory. The
  * machines do not connect. */
 function fixture(o: Partial<MachinesFeatureOptions> = {}) {
-  const path = join(mkdtempSync(join(tmpdir(), 'machines-')), 'machines.json');
+  const path = join(tempDir('machines-'), 'machines.json');
   const reg = Registry.open(path);
   reg.put(sshSpec('gpu', 'u@gpu'));
   const machines = testMachines([localSpec(), sshSpec('gpu', 'u@gpu'), sshSpec('extra')], { registry: reg });
@@ -46,6 +48,7 @@ function fixture(o: Partial<MachinesFeatureOptions> = {}) {
     machines,
     rw,
     viewer: () => hub('view'),
+    operator: () => hub('operate'),
     forgotten,
     stored: () => Registry.open(path).specs(),
     audited: () => rw.audit.text(),
@@ -171,7 +174,7 @@ describe('machines API', () => {
     // Same target: returns the existing machine without replacing or forgetting.
     let res = await f.rw.request('PUT', '/api/m/gpu/target', { body: '{"target":" u@gpu "}' });
     let st = (await res.json()) as State;
-    expect([res.status, st.id, st.target, f.forgotten.length]).toEqual([200, 'gpu', 'u@gpu', 0]);
+    expect([res.status, st.id, st.target, f.forgotten.length, f.rw.moved.length]).toEqual([200, 'gpu', 'u@gpu', 0, 0]);
 
     // Rename gpu first to verify a custom label is kept, then replace its target.
     await f.rw.request('PUT', '/api/m/gpu/label', { body: '{"label":"My GPU"}' });
@@ -182,6 +185,8 @@ describe('machines API', () => {
     expect(f.machines.get('gpu')).toBeUndefined();
     expect(f.machines.states().map((s) => s.id)).toEqual([LOCAL_ID, st.id, 'extra']);
     expect(f.forgotten).toEqual(['gpu']);
+    // Its own settings follow it to the new id.
+    expect(f.rw.moved).toEqual([['gpu', st.id]]);
     expect(f.stored()).toEqual([{ id: st.id, label: 'My GPU', kind: 'ssh', target: 'u@gpu2', enabled: true }]);
     for (const want of ['"event":"machine.replace"', '"from":"u@gpu"', '"target":"u@gpu2"', `"next":"${st.id}"`])
       expect(f.audited()).toContain(want);
@@ -255,7 +260,7 @@ describe('machines API', () => {
   // with its code, can be renamed and removed, and never reaches ssh, not
   // even through the authentication terminal.
   test('a machine with an invalid target', async () => {
-    const path = join(mkdtempSync(join(tmpdir(), 'machines-')), 'machines.json');
+    const path = join(tempDir('machines-'), 'machines.json');
     writeFileSync(
       path,
       '{"version":1,"machines":[{"id":"bad","label":"bad","kind":"ssh","target":"-oProxyCommand=touch /tmp/x","enabled":true,"future":1}]}',
@@ -344,17 +349,18 @@ describe('machines API', () => {
       ['gpu', 'ssh', 'connecting'],
       ['extra', 'ssh', 'connecting'],
     ]);
-    // The hub process's use of the system, also for viewers.
-    const res = await viewer.request('GET', '/api/perf', { host: 'localhost:7780' });
+    // The hub process's use of the system, for those who operate: a viewer
+    // is refused it (monitoring is no operation of a viewer).
+    const refused = await viewer.request('GET', '/api/perf', { host: 'localhost:7780' });
+    expect([refused.status, ((await refused.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
+    const res = await f.operator().request('GET', '/api/perf', { host: 'localhost:7780' });
     const u = (await res.json()) as Record<string, number>;
     expect(res.status).toBe(200);
-    expect(Object.keys(u).sort()).toEqual(['cpu_ms', 'cpus', 'goroutines', 'memory', 'uptime_ms']);
+    expect(Object.keys(u).sort()).toEqual(['cpu_ms', 'cpus', 'memory', 'uptime_ms']);
     expect(u.cpu_ms).toBeGreaterThanOrEqual(0);
     expect(u.uptime_ms).toBeGreaterThanOrEqual(0);
     expect(u.memory).toBeGreaterThan(0);
     expect(u.cpus).toBeGreaterThanOrEqual(1);
-    // Bun reports no active resources (Go's goroutines were at least 1).
-    expect(u.goroutines).toBeGreaterThanOrEqual(0);
   });
 });
 
@@ -372,16 +378,25 @@ test('mutating routes are guarded', async () => {
     });
   const writableGET = [
     'GET /api/m/:id/auth', // starts an interactive ssh login
+    'GET /api/m/:id/auth/secret', // whether a sign-in secret is saved: the machine's management
     // Changes nothing, but only adding a machine needs the hub host's ssh
     // aliases: guarded as the changes are.
     'GET /api/ssh/hosts',
+    // The keys the hub trusts: an administrator's.
+    'GET /api/machines/known-hosts',
   ];
   const { problems, checked } = await checkGuarded(make('admin'), make('view'), { machine: 'x', writableGET });
   expect(problems).toEqual([]);
   expect(checked.sort()).toEqual([
     'DELETE /api/m/:id',
+    'DELETE /api/m/:id/auth/login',
+    'DELETE /api/m/:id/auth/secret',
+    'DELETE /api/machines/known-hosts/:id',
     'GET /api/m/:id/auth',
+    'GET /api/m/:id/auth/secret',
+    'GET /api/machines/known-hosts',
     'GET /api/ssh/hosts',
+    'POST /api/m/:id/auth/login',
     'POST /api/machines',
     'PUT /api/m/:id/enabled',
     'PUT /api/m/:id/label',
@@ -395,7 +410,7 @@ test('mutating routes are guarded', async () => {
 // none from another site or for a viewer, and an empty list without a
 // configuration or a home.
 test('ssh hosts', async () => {
-  const home = mkdtempSync(join(tmpdir(), 'home-'));
+  const home = tempDir('home-');
   mkdirSync(join(home, '.ssh'), { mode: 0o700 });
   writeFileSync(
     join(home, '.ssh', 'config'),
@@ -406,13 +421,13 @@ test('ssh hosts', async () => {
 Host EXTRA2 other
 `,
   );
-  let current = mkdtempSync(join(tmpdir(), 'home-'));
+  let current = tempDir('home-');
   const f = fixture({ home: () => current });
   const get = (t: TestHub, origin?: string) => t.request('GET', '/api/ssh/hosts', { origin });
   let res = await get(f.rw);
   expect([res.status, await res.text()]).toEqual([200, '[]']);
   current = home;
-  res = await get(f.rw, 'http://127.0.0.1:7780');
+  res = await get(f.rw, TEST_ORIGIN);
   const body = await res.text();
   // gpu is u@gpu's host and extra a target: both are machines already.
   expect([res.status, JSON.parse(body)]).toEqual([
@@ -554,6 +569,73 @@ describe('ssh login', () => {
     await sleep(10);
     expect(pty.kills()).toBe(kills + 1);
   });
+
+  // ssh asks the terminal about a key never seen: only an administrator
+  // may trust one there, as in the sign-in prompt.
+  test("refuses a new host key in an operator's terminal", async () => {
+    const spawned: string[][] = [];
+    const pty = fakePty(spawned, []);
+    const machines = testMachines([sshSpec('gpu', 'u@gpu')]);
+    const t = testHub({
+      features: [machinesFeature({ home: () => '', controlDir: '/tmp/ctl', pty: pty.spawn, ptyDrainMs: 300 })],
+      machines,
+      level: 'operate',
+    });
+    const p = channelPair();
+    p.b.adopt(() => ({ message: () => {} }));
+    await t.request('GET', '/api/m/gpu/auth?cols=80&rows=24', {
+      upgrade: (open: ChannelOpen) => {
+        p.a.adopt(open);
+        return new Response(null);
+      },
+    });
+    expect(spawned).toEqual([authCommand('/tmp/ctl', 'u@gpu', ['-o', 'StrictHostKeyChecking=yes'])]);
+    p.b.close();
+  });
+
+  // A process that stays silent for >100 ms before exiting (for example ssh
+  // connecting to a refusing port on a busy host) still has its buffered PTY
+  // output drained when data arrives shortly after exited resolves.
+  test('drains PTY output arriving shortly after a delayed exit', async () => {
+    const spawn: SpawnPty = () => {
+      const listeners: Array<(d: Uint8Array) => void> = [];
+      const exited = new Promise<number>((resolve) => {
+        setTimeout(() => {
+          resolve(255);
+          setTimeout(() => {
+            const bytes = new TextEncoder().encode('ssh: connect to host 127.0.0.1 port 9: Connection refused\r\n');
+            for (const fn of listeners) fn(bytes);
+          }, 30);
+        }, 120);
+      });
+      return {
+        write: () => {},
+        resize: () => {},
+        kill: () => {},
+        onData: (fn) => void listeners.push(fn),
+        exited,
+      };
+    };
+    const machines = testMachines([sshSpec('gpu', 'u@gpu')]);
+    const t = testHub({
+      features: [machinesFeature({ home: () => '', controlDir: '/tmp/ctl', pty: spawn, ptyDrainMs: 500 })],
+      machines,
+    });
+    const { a, b } = channelPair();
+    const out: Message[] = [];
+    let closed: [number, string] | undefined;
+    b.adopt(() => ({ message: (m) => void out.push(m), close: (code, reason) => void (closed = [code, reason]) }));
+    const res = await t.request('GET', '/api/m/gpu/auth?cols=80&rows=24', {
+      upgrade: (open: ChannelOpen) => {
+        a.adopt(open);
+        return new Response(null);
+      },
+    });
+    expect(res.status).toBe(200);
+    await waitFor('the channel to close', () => closed !== undefined, 3000);
+    expect(Buffer.concat(out.map((d) => Buffer.from(d))).toString()).toMatch(/Connection refused/);
+    expect(closed).toEqual([CloseCode.Normal, 'done']);
+  });
 });
 
 describe('pages', () => {
@@ -565,7 +647,7 @@ describe('pages', () => {
     const connect = () => {
       const { a, b } = channelPair();
       const got: Array<Record<string, unknown>> = [];
-      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', level: 'admin', who: {} }));
+      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', level: 'admin', who: {} }));
       b.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string)) }));
       return { got, send: (m: object) => b.send(JSON.stringify(m)), close: () => b.close() };
     };
@@ -598,6 +680,153 @@ describe('pages', () => {
     expect(p1.got.at(-1)).toMatchObject({ t: 'machines', list: [{ id: LOCAL_ID }, { id: 'gpu' }, { target: 'new' }] });
   });
 
+  // A page tells its user only the agents of the machines whose terminals (a
+  // terminal's agent) or chats (a chat's) the user may view, as its device
+  // class: a phone of a user granted one machine hears nothing of another.
+  test("agents' events by the page's grants", async () => {
+    const machines = testMachines([localSpec(), sshSpec('gpu')]);
+    const t = testHub({
+      features: [machinesFeature({ home: () => '', controlDir: '' })],
+      machines,
+      grants: [
+        { subject: 'owner', tag: '*', level: 'admin' },
+        { subject: 'alice', tag: `machine:${LOCAL_ID}`, level: 'view' },
+      ],
+    });
+    const { a, b } = channelPair();
+    const scoped: Array<Record<string, unknown>> = [];
+    a.adopt((ch) =>
+      t.hub.pages.connect(ch, {
+        client: 'remote',
+        level: 'view',
+        who: { user: 'alice' },
+        caller: new Caller(t.access, { user: 'alice' }, 'remote', 'mobile'),
+      }),
+    );
+    b.adopt(() => ({ message: (m) => void scoped.push(JSON.parse(m as string)) }));
+    await sleep(10);
+    machines.publishAgent({ m: 'gpu', data: { terminal: 't1', agent: 'claude', agent_status: 'blocked' } });
+    machines.publishAgent({ m: LOCAL_ID, data: { terminal: 't2', agent: 'claude', agent_status: 'blocked' } });
+    machines.publishAgent({ m: 'gpu', data: { chat: 'c1', agent: 'claude', agent_status: 'blocked' } });
+    machines.publishAgent({ m: LOCAL_ID, data: { chat: 'c2', agent: 'claude', agent_status: 'blocked' } });
+    await sleep(10);
+    const told = scoped
+      .filter((x) => x.t === 'agent')
+      .map((x) => {
+        const d = x.data as { terminal?: string; chat?: string };
+        return [x.m, d.terminal ?? d.chat];
+      });
+    expect(told).toEqual([
+      [LOCAL_ID, 't2'],
+      [LOCAL_ID, 'c2'],
+    ]);
+    b.close();
+  });
+
+  // A user knows of the machines it holds a grant on, and of no other:
+  // GET /api/machines and a page's list, the machines' states and their
+  // agents' events, the same for the same caller; a change of the grants
+  // sends an open page its list again, and what it may no longer know
+  // stops.
+  test('the machines a page may know of, by its grants, live', async () => {
+    const machines = testMachines([localSpec(), sshSpec('gpu'), sshSpec('box')]);
+    const t = testHub({
+      features: [machinesFeature({ home: () => '', controlDir: '' })],
+      machines,
+      grants: [
+        { subject: 'owner', tag: '*', level: 'admin' },
+        { subject: 'alice', tag: 'machine:gpu', level: 'operate' },
+        { subject: 'bob', tag: 'machine:box', level: 'view' },
+      ],
+    });
+    const ids = (list: unknown) => (list as State[]).map((st) => st.id);
+    const page = async (user: string) => {
+      const got: Array<Record<string, unknown>> = [];
+      const { a, b } = channelPair();
+      const res = await t.request('GET', '/ws', {
+        user,
+        upgrade: (open) => {
+          b.adopt(open);
+          return new Response(null);
+        },
+      });
+      expect(res.status).toBe(200);
+      a.adopt(() => ({ message: (m) => void got.push(JSON.parse(m as string)) }));
+      return got;
+    };
+    const listed = async (user: string) => ids(await (await t.request('GET', '/api/machines', { user })).json());
+    expect([await listed('alice'), await listed('bob'), await listed('owner')]).toEqual([['gpu'], ['box'], [LOCAL_ID, 'gpu', 'box']]);
+    const alice = await page('alice');
+    const bob = await page('bob');
+    await waitFor('the lists', () => alice.length > 0 && bob.length > 0);
+    expect([ids(alice[0].list), ids(bob[0].list)]).toEqual([['gpu'], ['box']]);
+    machines.get('gpu')!.setLabel('GPU');
+    machines.get('box')!.setLabel('BOX');
+    machines.publishAgent({ m: 'gpu', data: { terminal: 't1', agent: 'claude', agent_status: 'blocked' } });
+    machines.publishAgent({ m: 'box', data: { terminal: 't2', agent: 'claude', agent_status: 'blocked' } });
+    await sleep(10);
+    const told = (got: Array<Record<string, unknown>>) =>
+      got.slice(1).map((x) => `${x.t}:${x.t === 'machine' ? (x.state as State).id : x.t === 'machines' ? ids(x.list).join(',') : x.m}`);
+    expect([told(alice), told(bob)]).toEqual([
+      ['machine:gpu', 'agent:gpu'],
+      ['machine:box', 'agent:box'],
+    ]);
+    // Alice is granted box too: her page gets the list again, and box's
+    // states from then on; bob's grant goes for another one: his page
+    // gets the new list and nothing more of box.
+    t.access.setGrant({ subject: 'alice', tag: 'machine:box', level: 'view' });
+    t.access.setGrant({ subject: 'bob', tag: 'machine:gpu', level: 'view' });
+    t.access.deleteGrant('bob', 'machine:box');
+    await sleep(10);
+    expect(ids(alice.filter((x) => x.t === 'machines').at(-1)!.list)).toEqual(['gpu', 'box']);
+    expect(ids(bob.filter((x) => x.t === 'machines').at(-1)!.list)).toEqual(['gpu']);
+    const [na, nb] = [alice.length, bob.length];
+    machines.get('box')!.setLabel('Box');
+    machines.publishAgent({ m: 'box', data: { terminal: 't2', agent: 'claude', agent_status: 'done' } });
+    await sleep(10);
+    expect([told(alice.slice(na - 1)), told(bob.slice(nb - 1))]).toEqual([['machine:box', 'agent:box'], []]);
+    expect(await listed('bob')).toEqual(['gpu']);
+  });
+
+  // A phone may not manage machines (the device class's machines
+  // category): its retry is refused, also an administrator's.
+  test("retry is the machine management, which a phone's page may not do", async () => {
+    const machines = testMachines([localSpec(), sshSpec('gpu')]);
+    const t = testHub({
+      features: [machinesFeature({ home: () => '', controlDir: '' })],
+      machines,
+      grants: [{ subject: 'owner', tag: '*', level: 'admin' }],
+    });
+    let wakes = 0;
+    const m = machines.get('gpu')!;
+    m.wake = () => void wakes++;
+    const page = (user: string, deviceClass: 'desktop' | 'mobile') => {
+      const { a, b } = channelPair();
+      a.adopt((ch) =>
+        t.hub.pages.connect(ch, {
+          client: 'remote',
+          level: 'admin',
+          who: { user },
+          caller: new Caller(t.access, { user }, 'remote', deviceClass),
+        }),
+      );
+      b.adopt(() => ({ message: () => {} }));
+      return (msg: object) => b.send(JSON.stringify(msg));
+    };
+    page('owner', 'mobile')({ t: 'retry', m: 'gpu' });
+    await sleep(20);
+    expect(wakes).toBe(0);
+    page('owner', 'desktop')({ t: 'retry', m: 'gpu' });
+    await sleep(20);
+    expect(wakes).toBe(1);
+    expect(
+      t.audit
+        .records()
+        .filter((r) => r.event === 'denied.retry')
+        .map((r) => r.user),
+    ).toEqual(['owner']);
+  });
+
   // A viewer's page cannot make a machine reconnect: its retry is refused
   // and audited, and the machine keeps its session. A page that may wakes
   // a machine's wait.
@@ -617,7 +846,7 @@ describe('pages', () => {
     };
     const page = (viewer: boolean) => {
       const { a, b } = channelPair();
-      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', level: viewer ? 'view' : 'admin', who: { remote: '10.0.0.1' } }));
+      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', level: viewer ? 'view' : 'admin', who: { remote: '10.0.0.1' } }));
       b.adopt(() => ({ message: () => {} }));
       return (msg: object) => b.send(JSON.stringify(msg));
     };
@@ -649,7 +878,7 @@ describe('pages', () => {
     await waitFor('auto-retrying', () => dials >= 1 && m.state().status === 'error' && m.state().retrying === true);
     const page = (viewer: boolean) => {
       const { a, b } = channelPair();
-      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', level: viewer ? 'view' : 'admin', who: { remote: '10.0.0.1' } }));
+      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', level: viewer ? 'view' : 'admin', who: { remote: '10.0.0.1' } }));
       b.adopt(() => ({ message: () => {} }));
       return (msg: object) => b.send(JSON.stringify(msg));
     };

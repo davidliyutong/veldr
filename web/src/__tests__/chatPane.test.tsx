@@ -7,19 +7,23 @@
 // deleting a chat), and the status bar's chat.usage.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act, createElement, Fragment } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+// The desktop app's transcript menu, find, links and machines' images.
+import '../desktopHosts';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn() } }));
 vi.mock('../components/TerminalView', () => ({ TerminalView: () => null }));
 
+import { actions } from '../actions';
 import { CHAT_NOTICES } from '../conversation/model';
 import { chatPlugin } from '../plugins/chat';
+import { ChatsActions } from '../plugins/chat/ChatsActions';
 import { ChatsPanel, panelOrder } from '../plugins/chat/ChatsPanel';
 import { ChatUsageItem } from '../plugins/chat/UsageItem';
 import type { ChatState } from '../plugins/chat/protocol';
 import { dropSources } from '../plugins/chat/source';
-import { applyStates, liveKey, resetChats, useChats } from '../plugins/chat/state';
+import { applyStates, liveKey, resetChats, upsertState, useChats } from '../plugins/chat/state';
 import { machineLabel, useChatUi } from '../plugins/chat/ops';
 import { resetHostReminders, watchHosts } from '../plugins/chat/hostReminder';
 import { definePlugins } from '../plugins/registry';
@@ -27,6 +31,7 @@ import { useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { useDialog } from '../dialog';
 import { isItem, useMenu, closeMenu } from '../contextMenu';
+import { ContextMenu } from '../components/ContextMenu';
 import { LeafIcon } from '../components/PluginPane';
 import { PaneHeader } from '../components/PaneHeader';
 import { Workspace } from '../components/Workspace';
@@ -149,6 +154,34 @@ async function pane(v: L.PluginView, m = 'm') {
 }
 
 describe('the chat pane', () => {
+  it('marks a side chat with a pill that leads back to the chat it is of, and takes /btw from its composer', async () => {
+    const caps = { images: true, queue: true, fork: true };
+    chats.chat(B, { kind: 'claude', title: 'Fix the build', cwd: '/w', state: 'idle', capabilities: caps }, [
+      { seq: 1, t: 'user', content: [{ type: 'text', text: 'Why does it fail?' }] },
+      { seq: 2, t: 'update', item: 'm1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'An import.' } } },
+      { seq: 3, t: 'turn', stopReason: 'end_turn' },
+    ]);
+    chats.chat(A, { kind: 'claude', title: 'why?', cwd: '/w', state: 'idle', capabilities: caps });
+    await pane(view(A));
+    // An ordinary chat has no pill.
+    expect(q('.pane-header [data-chat-side]')).toBeNull();
+    await act(async () => {
+      upsertState('m', st(B, { title: 'Fix the build' }));
+      upsertState('m', st(A, { title: 'why?', sideOf: B }));
+    });
+    const pill = q<HTMLButtonElement>('.pane-header button[data-chat-side]')!;
+    expect(pill.textContent).toBe(t('chat.side'));
+    expect(pill.title).toBe(t('chat.sideOfHint', { title: 'Fix the build' }));
+    await act(async () => pill.click());
+    await tick();
+    // The origin's pane (a tab of the workspace) is the focused one.
+    expect(L.focusedPane(hub.layout('m')!)).toBe(L.viewKey(view(B).id));
+    // Its origin gone, the pill leads nowhere.
+    await act(async () => applyStates('m', [st(A, { title: 'why?', sideOf: B })], true));
+    expect(q('.pane-header button[data-chat-side]')).toBeNull();
+    expect(q('.pane-header span[data-chat-side]')!.title).toBe(t('chat.sideOfGone'));
+  });
+
   it('names the agent, the chat, its directory and state, and draws the conversation', async () => {
     chats.chat(A, { kind: 'claude', title: 'Fix the build', cwd: '/home/u/proj', state: 'idle', capabilities: { images: true } }, [
       { seq: 1, t: 'user', content: [{ type: 'text', text: 'Why does it fail?' }] },
@@ -165,10 +198,10 @@ describe('the chat pane', () => {
     expect(qa('.pane-header .dot')).toHaveLength(1);
     expect(qa('.pane-header .pane-kind')).toHaveLength(1);
     expect(q('.pane-header .chat-agent')!.textContent).toBe('Claude Code');
-    expect(q('.pane-header .chat-title')!.textContent).toBe('Fix the build');
-    expect(q('.pane-header .chat-cwd')!.textContent).toBe('~/proj');
+    expect(q('.pane-header [data-chat-title]')!.textContent).toBe('Fix the build');
+    expect(q('.pane-header [data-chat-cwd]')!.textContent).toBe('~/proj');
     expect(q('.pane-header .chat-state')!.textContent).toBe(t('chat.state.idle'));
-    expect(q('.pane-header .chat-action-fork')).not.toBeNull();
+    expect(q('.pane-header [data-chat-action="fork"]')).not.toBeNull();
     expect(q('.pane-header .pane-actions')).not.toBeNull();
     await vi.waitFor(async () => {
       await tick();
@@ -202,7 +235,8 @@ describe('the chat pane', () => {
       expect(q('.conv-agent img')).not.toBeNull();
     });
     const img = q<HTMLImageElement>('.conv-agent img')!;
-    expect(img.getAttribute('src')).toBe('/api/m/m/file?path=%2Fhome%2Fu%2Fproj%2Fchart.png');
+    // Read through the media cache (MachineImage): its object URL.
+    await vi.waitFor(() => expect(img.getAttribute('src')).toMatch(/^blob:/));
     expect(img.getAttribute('width')).toBe('180');
     expect(host.textContent).not.toContain('hidden');
     expect(q('.conv-agent script')).toBeNull();
@@ -211,7 +245,7 @@ describe('the chat pane', () => {
   it('renames the chat in place', async () => {
     chats.chat(A, { kind: 'claude', title: 'Old', state: 'idle' });
     await pane(view(A));
-    await act(async () => q('.chat-title')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    await act(async () => q('[data-chat-title]')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
     const input = q<HTMLInputElement>('.chat-title-edit')!;
     expect(input.value).toBe('Old');
     input.value = 'New name';
@@ -232,6 +266,29 @@ describe('the chat pane', () => {
     expect(leaf().view.title).toBe('Named');
     expect(chatPlugin.paneViews!.chat.title('m', leaf().view)).toBe('Named');
     expect(chatPlugin.paneViews!.chat.title('m', { ...view(A), title: 'Kept' })).toBe('Kept');
+  });
+
+  it('shows a rename on the chat’s tab at once, whichever of the host’s info and states comes first', async () => {
+    chats.chat(B, { kind: 'claude', title: 'Old', state: 'idle' });
+    applyStates('m', [st(B, { title: 'Old' })], false);
+    await act(async () => root.render(createElement(Workspace)));
+    await tick();
+    const label = () => qa('.tab[role="tab"]')[1].querySelector('.tab-label')?.textContent;
+    expect(label()).toBe('Old');
+    // In a tab not shown (its pane not drawn), from the states.
+    chats.chat(B, { kind: 'claude', title: 'Renamed', state: 'idle' });
+    await act(async () => applyStates('m', [st(B, { title: 'Renamed' })], false));
+    expect(label()).toBe('Renamed');
+    // Shown, from the info event of its attached chat, before the states.
+    await act(async () => hub.model.mutate('m', (l) => L.selectTab(l, 'w1w1w1w1', 1)));
+    await vi.waitFor(async () => {
+      await tick();
+      expect(q('.pane-header [data-chat-title]')?.textContent).toBe('Renamed');
+    });
+    await act(async () => chats.event(B, { seq: 2, t: 'info', chat: { id: B, kind: 'claude', title: 'From the header', state: 'idle' } }));
+    await tick();
+    expect(q('.pane-header [data-chat-title]')!.textContent).toBe('From the header');
+    expect(label()).toBe('From the header');
   });
 
   it('offers full access as the machine’s setting allows, and trusts the chat’s folder', async () => {
@@ -289,7 +346,7 @@ describe('the chat pane', () => {
       usage: { used: 50_000, size: 200_000 },
     });
     await pane(view(A));
-    const ring = () => q<HTMLButtonElement>('.conv-compact-btn')!;
+    const ring = () => q<HTMLButtonElement>('[data-compact]')!;
     await vi.waitFor(() => expect(ring()).toBeTruthy());
 
     // Default (chat.compactOptions off): clicking ring pins details + link; clicking link sends compact directly.
@@ -315,16 +372,37 @@ describe('the chat pane', () => {
     expect(chats.ops('command').map((c) => c.cmd)).toEqual([{ op: 'compact' }, { op: 'compact', instructions: 'keep decisions' }]);
   });
 
+  it('draws the messages’ minimap unless chat.minimap is off', async () => {
+    chats.chat(A, { kind: 'claude', title: 'T', cwd: '/home/u/proj', state: 'idle' }, [
+      { seq: 1, t: 'user', content: [{ type: 'text', text: 'Why does it fail?' }] },
+      {
+        seq: 2,
+        t: 'update',
+        item: 'm1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'A missing import.' } },
+      },
+    ]);
+    await pane(view(A));
+    await vi.waitFor(async () => {
+      await tick();
+      expect(qa('.conv-minimap-mark').map((m) => m.getAttribute('data-role'))).toEqual(['user', 'agent']);
+    });
+    await act(async () => {
+      useSettings.setState({ values: { 'chat.minimap': { value: false, source: 'global' } } });
+    });
+    expect(q('.conv-minimap')).toBeNull();
+  });
+
   it('is read-only on a read-only page', async () => {
     useStore.getState().setViewOnly(true);
     chats.chat(A, { kind: 'claude', title: 'T', state: 'idle' });
     await pane(view(A));
-    await act(async () => q('.chat-title')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    await act(async () => q('[data-chat-title]')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
     expect(q('.chat-title-edit')).toBeNull();
     expect(q('.chat-action-rewind')).toBeNull();
-    expect(q('.chat-action-fork')).toBeNull();
-    expect(q('.chat-action-switch')).toBeNull();
-    expect(q('.chat-action-export')).not.toBeNull();
+    expect(q('[data-chat-action="fork"]')).toBeNull();
+    expect(q('[data-chat-action="switch"]')).toBeNull();
+    expect(q('[data-chat-action="export"]')).not.toBeNull();
     await vi.waitFor(() => expect(q<HTMLTextAreaElement>('textarea')?.disabled).toBe(true));
   });
 
@@ -332,10 +410,10 @@ describe('the chat pane', () => {
     chats.chat(A, { kind: 'claude', title: 'Busy', state: 'working' });
     await pane(view(A));
     expect(q<HTMLButtonElement>('.chat-action-rewind')?.disabled).toBe(true);
-    expect(q<HTMLButtonElement>('.chat-action-fork')?.disabled).toBe(true);
-    expect(q<HTMLButtonElement>('.chat-action-switch')?.disabled).toBe(true);
+    expect(q<HTMLButtonElement>('[data-chat-action="fork"]')?.disabled).toBe(true);
+    expect(q<HTMLButtonElement>('[data-chat-action="switch"]')?.disabled).toBe(true);
     // Export stays enabled even while working.
-    expect(q<HTMLButtonElement>('.chat-action-export')?.disabled).toBe(false);
+    expect(q<HTMLButtonElement>('[data-chat-action="export"]')?.disabled).toBe(false);
   });
 
   it('forks, switches agent, and exports Markdown from the header actions', async () => {
@@ -405,14 +483,14 @@ describe('the chat pane', () => {
         if (firstTurn && isItem(firstTurn)) firstTurn.run?.();
       });
       await tick();
-      expect(q('.conv-user-rewind')).not.toBeNull();
+      expect(q('[data-edit="rewind"]')).not.toBeNull();
 
-      await act(async () => q<HTMLButtonElement>('.chat-action-fork')!.click());
+      await act(async () => q<HTMLButtonElement>('[data-chat-action="fork"]')!.click());
       await tick();
       expect(calls.some((c) => c.method === 'POST' && c.url === '/api/m/m/p/chat/fork')).toBe(true);
       expect(useChats.getState().states.m?.[E]?.title).toBe('Forked');
 
-      await act(async () => q<HTMLButtonElement>('.chat-action-switch')!.click());
+      await act(async () => q<HTMLButtonElement>('[data-chat-action="switch"]')!.click());
       const switchEntries = useMenu.getState().menu?.entries ?? [];
       expect(switchEntries.some((e) => isItem(e) && e.label === t('chat.handoff.budget') && !!e.submenu?.length)).toBe(true);
       const codexItem = switchEntries.find((e) => isItem(e) && e.label === 'Codex');
@@ -425,7 +503,7 @@ describe('the chat pane', () => {
       expect(useChats.getState().states.m?.[F]?.kind).toBe('codex');
 
       // Export opens dropdown with Markdown, Raw JSON, and Digest Budget submenu.
-      await act(async () => q<HTMLButtonElement>('.chat-action-export')!.click());
+      await act(async () => q<HTMLButtonElement>('[data-chat-action="export"]')!.click());
       const exportEntries = useMenu.getState().menu?.entries ?? [];
       const mdItem = exportEntries.find((e) => isItem(e) && e.label === t('chat.export.markdown'));
       const jsonItem = exportEntries.find((e) => isItem(e) && e.label === t('chat.export.json'));
@@ -468,7 +546,7 @@ describe('the chat pane', () => {
         [t('chat.rewindUnsupported', { agent: 'Antigravity' }), true],
       ]);
 
-      const agyFork = q<HTMLButtonElement>('.chat-action-fork')!;
+      const agyFork = q<HTMLButtonElement>('[data-chat-action="fork"]')!;
       expect(agyFork.dataset.lossy).toBe('true');
       calls = [];
       await act(async () => agyFork.click());
@@ -528,7 +606,7 @@ describe('the chat pane', () => {
       })),
     );
     await tick();
-    await act(async () => root.render(createElement(Workspace, { m: 'm' })));
+    await act(async () => root.render(createElement(Workspace)));
     await tick();
     const tabs = qa('.tab[role="tab"]');
     expect(tabs).toHaveLength(2);
@@ -570,16 +648,131 @@ describe('the chat pane', () => {
     expect(q('.chat-state')!.textContent).toBe(t('chat.state.offline'));
   });
 
+  it('says an attach failed and attaches again now on Retry Now', async () => {
+    chats.chat(A, { kind: 'codex', state: 'idle' });
+    await pane(view(A, { agent: 'codex' }));
+    const sub = chats.ops('attach').at(-1)!.sub;
+    await act(async () => chats.push({ t: 'detached', sub, error: { code: 'start_failed', message: 'host did not start' } }));
+    await settle();
+    const banner = q('.chat-banner.error')!;
+    const retry = [...banner.querySelectorAll('button')].find((b) => b.textContent === t('chat.retryNow'))!;
+    const before = chats.ops('attach').length;
+    await act(async () => retry.click());
+    await settle();
+    expect(chats.ops('attach').length).toBe(before + 1);
+    expect(q('.chat-banner.error')).toBeNull();
+  });
+
   it('says that a leaf names no chat', async () => {
     await pane(view('nope'));
     expect(q('.chat-pane')).toBeNull();
     expect(q('.empty-state')!.textContent).toBe(t('chat.noChat'));
     expect(chats.sockets).toHaveLength(0);
   });
+
+  it('passes machine home and (path, line, col) from ChatPane file links to actions.openPath', async () => {
+    const openSpy = vi.spyOn(actions, 'openPath').mockResolvedValue(undefined);
+    try {
+      chats.chat(A, { kind: 'claude', title: 'Paths', cwd: '/home/u/proj', state: 'idle' }, [
+        {
+          seq: 1,
+          t: 'update',
+          item: 'm1',
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Check `~/notes.md:12:4` and src/app.ts:42:8' },
+          },
+        },
+      ]);
+      const v = view(A);
+      await pane(v);
+      await vi.waitFor(async () => {
+        await tick();
+        expect(qa('.conv-agent a[data-file-path]')).toHaveLength(2);
+      });
+      const [homeLink, relLink] = qa('.conv-agent a[data-file-path]');
+      await act(async () => void homeLink.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+      expect(openSpy).toHaveBeenLastCalledWith('m', '/home/u/notes.md', { line: 12, col: 4, from: L.viewKey(v.id) });
+
+      await act(async () => void relLink.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+      expect(openSpy).toHaveBeenLastCalledWith('m', '/home/u/proj/src/app.ts', { line: 42, col: 8, from: L.viewKey(v.id) });
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('does not steal focus to the composer when user has a text selection or clicked inside .conv-scroll', async () => {
+    chats.chat(A, { kind: 'claude', title: 'Focus', cwd: '/home/u/proj', state: 'idle' }, [
+      {
+        seq: 1,
+        t: 'update',
+        item: 'm1',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Selectable agent reply text.' } },
+      },
+    ]);
+    await pane(view(A));
+    await vi.waitFor(async () => {
+      await tick();
+      expect(q('.conv-agent p')).not.toBeNull();
+    });
+    const body = q<HTMLElement>('.chat-body')!;
+    const input = q<HTMLTextAreaElement>('textarea.conv-input')!;
+    const reply = q<HTMLElement>('.conv-agent p')!;
+
+    // Normal focus on .chat-body redirects to composer textarea.
+    await act(async () => body.focus());
+    expect(document.activeElement).toBe(input);
+
+    // Non-empty text selection blocks focus redirection to composer.
+    // (Use FocusEvent('focusin') because jsdom's HTMLElement.focus() clears selection before firing focus.)
+    const range = document.createRange();
+    range.selectNodeContents(reply);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    input.blur();
+    await act(async () => void body.dispatchEvent(new FocusEvent('focusin', { bubbles: true })));
+    expect(document.activeElement).not.toBe(input);
+    expect(sel.toString()).toBe('Selectable agent reply text.');
+    sel.removeAllRanges();
+
+    // A selection in another pane or plugin panel outside .chat-body does NOT block composer focus.
+    const outside = document.createElement('p');
+    outside.textContent = 'Other pane selection';
+    document.body.appendChild(outside);
+    try {
+      const outsideRange = document.createRange();
+      outsideRange.selectNodeContents(outside);
+      sel.addRange(outsideRange);
+      await act(async () => void body.dispatchEvent(new FocusEvent('focusin', { bubbles: true })));
+      expect(document.activeElement).toBe(input);
+    } finally {
+      sel.removeAllRanges();
+      outside.remove();
+    }
+
+    // Pointer-down inside .conv-scroll blocks focus stealing during click/drag.
+    input.blur();
+    await act(async () => {
+      reply.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, buttons: 1 }));
+      body.focus();
+    });
+    expect(document.activeElement).not.toBe(input);
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, button: 0, buttons: 0 }));
+    });
+    await tick();
+    // After pointer release and empty selection, normal focus redirects to composer again.
+    body.blur();
+    await act(async () => body.focus());
+    expect(document.activeElement).toBe(input);
+  });
 });
 
 describe('the Chats panel', () => {
-  const rows = () => qa('.chat-row-title').map((e) => e.textContent);
+  // The panel with its header's actions (PanelDef.actions), as the sidebar draws them.
+  const panel = () => createElement(Fragment, null, createElement(ChatsActions), createElement(ChatsPanel));
+  const rows = () => qa('[data-chat] .ui-row-title .ellipsis').map((e) => e.textContent);
 
   it('lists the chats that need the user first, then those working, then the latest', async () => {
     applyStates(
@@ -600,15 +793,15 @@ describe('the Chats panel', () => {
       'new closed',
       'old idle',
     ]);
-    await act(async () => root.render(createElement(ChatsPanel)));
+    await act(async () => root.render(panel()));
     expect(rows()).toEqual(['blocked', 'done', 'working', 'new closed', 'old idle']);
-    expect(qa('.chat-row-state').map((e) => e.textContent)).toEqual([t('chat.state.waiting'), t('chat.state.closed')]);
+    expect(qa('[data-chat] .ui-badge').map((e) => e.textContent)).toEqual([t('chat.state.waiting'), t('chat.state.closed')]);
   });
 
   it('shows a chat: its pane, else a new tab of it', async () => {
     applyStates('m', [st(A, { title: 'no pane', kind: 'codex' }), st(B, { title: 'in a pane' })], true);
-    await act(async () => root.render(createElement(ChatsPanel)));
-    const row = (title: string) => qa('.chat-row-main').find((e) => e.textContent?.includes(title))!;
+    await act(async () => root.render(panel()));
+    const row = (title: string) => qa('[data-chat] .ui-row-main').find((e) => e.textContent?.includes(title))!;
     await act(async () => row('in a pane').click());
     await tick();
     const ws = () => hub.layout('m')!.workspaces[0];
@@ -623,13 +816,13 @@ describe('the Chats panel', () => {
   it('closes, archives and restores chats with a bottom-left toast, not on a read-only page', async () => {
     useStore.setState({ toasts: [] });
     applyStates('m', [st(A, { title: 'one' }), st(B, { title: 'two', state: 'closed' })], true);
-    await act(async () => root.render(createElement(ChatsPanel)));
+    await act(async () => root.render(panel()));
     expect(qa(`[aria-label="${t('chat.closeNamed', { title: 'two' })}"]`)).toHaveLength(0);
-    // The closed status label lives inside .chat-row-main while actions are a flex sibling (no overlap).
-    const closedRow = qa('.chat-row').find((r) => r.textContent?.includes('two'))!;
-    expect(closedRow.querySelector('.chat-row-main .chat-row-state')?.textContent).toBe(t('chat.state.closed'));
-    expect(closedRow.querySelector('.chat-row-main .chat-row-actions')).toBeNull();
-    expect(closedRow.querySelector(':scope > .chat-row-actions')).not.toBeNull();
+    // The closed status label lives inside the row's open button while actions are a flex sibling (no overlap).
+    const closedRow = qa('[data-chat]').find((r) => r.textContent?.includes('two'))!;
+    expect(closedRow.querySelector('.ui-row-main .ui-badge')?.textContent).toBe(t('chat.state.closed'));
+    expect(closedRow.querySelector('.ui-row-main .ui-row-actions')).toBeNull();
+    expect(closedRow.querySelector(':scope > .ui-row-actions')).not.toBeNull();
     await act(async () => q<HTMLButtonElement>(`[aria-label="${t('chat.closeNamed', { title: 'one' })}"]`)!.click());
     await tick();
     expect(calls.filter((c) => c.method === 'POST').map((c) => c.url)).toEqual([`/api/m/m/p/chat/close?chat=${A}`]);
@@ -659,13 +852,236 @@ describe('the Chats panel', () => {
     expect(calls.filter((c) => c.method === 'POST').map((c) => c.url)).toContain(`/api/m/m/p/chat/unarchive?chat=${B}`);
     expect(q('.chat-archived')).toBeNull();
     expect(rows()).toEqual(['one', 'two']);
-    // Management button opens Agent Chats settings page
+    // The settings button opens the chats' page in the shown machine's scope,
+    // where its chat host and trusted folders are.
     await act(async () => q<HTMLButtonElement>(`[aria-label="${t('chat.manage.open')}"]`)!.click());
-    expect(useStore.getState().settingsTab).toEqual({ view: { page: 'chat' }, active: true });
+    expect(useStore.getState().settingsTab).toEqual({ view: { page: 'chat', machine: 'm' }, active: true });
     useStore.getState().openSettings(false);
     await act(async () => useStore.getState().setViewOnly(true));
-    expect(qa('.chat-row-actions')).toHaveLength(0);
+    expect(qa('[data-chat] .ui-row-actions')).toHaveLength(0);
     expect(q(`[aria-label="${t('chat.new')}"]`)).toBeNull();
+  });
+
+  it('selects chats with Ctrl and Shift without showing them, and acts on them all from the bar, the menu and Delete', async () => {
+    useStore.setState({ toasts: [] });
+    applyStates(
+      'm',
+      [
+        st(A, { title: 'one', updated: '2026-11-22T10:04:00Z' }),
+        st(B, { title: 'two', updated: '2026-11-22T10:03:00Z', state: 'closed' }),
+        st(C, { title: 'three', updated: '2026-11-22T10:02:00Z' }),
+        st(D, { title: 'four', updated: '2026-11-22T10:01:00Z' }),
+      ],
+      true,
+    );
+    await act(async () => root.render(createElement(Fragment, null, panel(), createElement(ContextMenu))));
+    const main = (title: string) => qa('[data-chat] .ui-row-main').find((e) => e.textContent?.includes(title))!;
+    const picked = () => qa('[data-chat].picked').map((e) => e.querySelector('.ellipsis')!.textContent);
+    const click = (el: Element, o: MouseEventInit = {}) =>
+      act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
+    const tabsBefore = hub.layout('m')!.workspaces[0].tabs.length;
+    // jsdom is no Mac: Ctrl toggles a row; Shift takes the rows from the last one clicked.
+    await click(main('one'), { ctrlKey: true });
+    await click(main('three'), { shiftKey: true });
+    expect(picked()).toEqual(['one', 'two', 'three']);
+    await tick();
+    expect(hub.layout('m')!.workspaces[0].tabs).toHaveLength(tabsBefore);
+    expect(q('[role="listbox"]')!.getAttribute('aria-multiselectable')).toBe('true');
+    // The bar counts them; Close counts only the chats whose agent runs.
+    const bar = q('.ui-selection-bar')!;
+    expect(bar.textContent).toContain(t('ui.selection.count', { n: 3 }));
+    const barButton = (label: string) => [...bar.querySelectorAll('button')].find((b) => b.textContent === label);
+    expect(barButton(t('chat.closeN', { n: 2 }))).toBeDefined();
+    // The rows' own buttons are the bar's while several are selected.
+    expect(qa('[data-chat].picked .ui-row-actions')).toHaveLength(0);
+    // A right click on one of them: the menu of all three.
+    await act(
+      async () =>
+        void main('two').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+    );
+    const labels = () => (useMenu.getState().menu?.entries ?? []).filter(isItem).map((e) => e.label);
+    expect(labels()).toEqual([
+      t('chat.openN', { n: 3 }),
+      t('chat.exportN', { n: 3 }),
+      t('chat.closeN', { n: 2 }),
+      t('chat.archiveN', { n: 3 }),
+      t('chat.deleteN', { n: 3 }),
+    ]);
+    closeMenu(false);
+    // A right click outside the selection: that chat's menu, and the selection ends.
+    await act(
+      async () =>
+        void main('four').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+    );
+    expect(labels()).toEqual([t('chat.open'), t('chat.rename'), t('chat.export'), t('chat.close'), t('chat.archive'), t('chat.delete')]);
+    closeMenu(false);
+    expect(picked()).toEqual([]);
+    // Archiving several: no question, one toast that restores them all.
+    await click(main('three'), { ctrlKey: true });
+    await click(main('four'), { ctrlKey: true });
+    calls.length = 0;
+    await act(async () => barButton2(t('chat.archiveN', { n: 2 })).click());
+    await tick();
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(calls.map((c) => c.url).sort()).toEqual([`/api/m/m/p/chat/archive?chat=${C}`, `/api/m/m/p/chat/archive?chat=${D}`]);
+    expect(rows()).toEqual(['one', 'two']);
+    const toast = useStore.getState().toasts.at(-1)!;
+    expect(toast).toMatchObject({ msg: t('chat.archivedN', { n: 2 }), action: { label: t('chat.restoreAll') }, position: 'bottom-left' });
+    calls.length = 0;
+    await act(async () => toast.action!.run());
+    await tick();
+    expect(calls.map((c) => c.url).sort()).toEqual([`/api/m/m/p/chat/unarchive?chat=${C}`, `/api/m/m/p/chat/unarchive?chat=${D}`]);
+    expect(rows()).toEqual(['one', 'two', 'three', 'four']);
+    // Deleting several asks once, naming how many and what goes.
+    await click(main('one'), { ctrlKey: true });
+    await click(main('two'), { ctrlKey: true });
+    calls.length = 0;
+    await act(async () => barButton2(t('chat.deleteN', { n: 2 })).click());
+    const asked = useDialog.getState().current!;
+    expect(asked).toMatchObject({
+      kind: 'confirm',
+      title: t('chat.deleteN.title', { n: 2 }),
+      confirm: t('chat.deleteN.confirm', { n: 2 }),
+      danger: true,
+    });
+    expect((asked as { message: string }).message).toContain('“one”');
+    expect(calls).toEqual([]);
+    await act(async () => (asked as { resolve(v: boolean): void }).resolve(true));
+    await tick();
+    expect(
+      calls
+        .filter((c) => c.method === 'DELETE')
+        .map((c) => c.url)
+        .sort(),
+    ).toEqual([`/api/m/m/p/chat/chat?chat=${A}`, `/api/m/m/p/chat/chat?chat=${B}`]);
+    expect(rows()).toEqual(['three', 'four']);
+    // Escape clears; Delete on the selection archives chats in use.
+    await click(main('three'), { ctrlKey: true });
+    await click(main('four'), { ctrlKey: true });
+    const list = q('[role="listbox"]')!;
+    await act(async () => void list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    expect(picked()).toEqual([]);
+
+    function barButton2(label: string): HTMLButtonElement {
+      return [...q('.ui-selection-bar')!.querySelectorAll('button')].find((b) => b.textContent === label)!;
+    }
+  });
+
+  it('exports the selected chats as one zip, also on a read-only page, saying those it could not', async () => {
+    useStore.setState({ toasts: [], viewOnly: true });
+    applyStates(
+      'm',
+      [
+        st(A, { title: 'one', updated: '2026-11-22T10:04:00Z' }),
+        st(B, { title: 'two', updated: '2026-11-22T10:03:00Z' }),
+        st(C, { title: 'three', updated: '2026-11-22T10:02:00Z' }),
+      ],
+      true,
+    );
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const chat = new URL(String(url), 'http://x').searchParams.get('chat');
+        if (chat === C) return new Response(JSON.stringify({ error: 'gone' }), { status: 404 });
+        return new Response(JSON.stringify({ markdown: `# chat ${chat}` }), { status: 200 });
+      }),
+    );
+    const saved: Array<{ name: string; bytes: Uint8Array }> = [];
+    const blobs = new Map<string, Blob>();
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn((b: Blob | MediaSource) => {
+      const u = `blob:test/${blobs.size}`;
+      blobs.set(u, b as Blob);
+      return u;
+    });
+    URL.revokeObjectURL = vi.fn();
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      const b = blobs.get(this.href)!;
+      void b.arrayBuffer().then((buf) => saved.push({ name: this.download, bytes: new Uint8Array(buf) }));
+    });
+    try {
+      await act(async () => root.render(createElement(Fragment, null, panel(), createElement(ContextMenu))));
+      const main = (title: string) => qa('[data-chat] .ui-row-main').find((e) => e.textContent?.includes(title))!;
+      for (const title of ['one', 'two', 'three'])
+        await act(async () => void main(title).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true })));
+      const bar = q('.ui-selection-bar')!;
+      // A read-only page has Export alone.
+      expect([...bar.querySelectorAll('button')].map((b) => b.textContent).filter((l) => l !== t('ui.selection.clear'))).toContain(
+        t('chat.exportN', { n: 3 }),
+      );
+      const exp = [...bar.querySelectorAll('button')].find((b) => b.textContent === t('chat.exportN', { n: 3 }))!;
+      await act(async () => void exp.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })));
+      const md = (useMenu.getState().menu?.entries ?? []).filter(isItem).find((e) => e.label === t('chat.export.markdown'))!;
+      await act(async () => md.run!());
+      await tick();
+      await tick();
+      expect(saved.map((x) => x.name)).toEqual([expect.stringMatching(/^chats-\d{4}-\d{2}-\d{2}-md\.zip$/)]);
+      const text = new TextDecoder().decode(saved[0].bytes);
+      expect(text).toContain(`one-${A.slice(0, 8)}.md`);
+      expect(text).toContain(`# chat ${B}`);
+      expect(text).not.toContain(`three-${C.slice(0, 8)}`);
+      expect(useStore.getState().toasts.at(-1)!.msg).toContain(t('ui.batch.failed', { failed: 1, n: 3, error: '' }).slice(0, 8));
+    } finally {
+      clickSpy.mockRestore();
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+      useStore.setState({ viewOnly: false });
+    }
+  });
+
+  it('renames a chat in its row: a double click on the title, F2 or the menu; Escape and an emptied field cancel', async () => {
+    const renamed: string[] = [];
+    const source = await import('../plugins/chat/source');
+    const spy = vi.spyOn(source, 'withSource').mockImplementation(async (_m, _chat, run) => {
+      await run({ rename: async (title: string) => void renamed.push(title) } as never);
+      return undefined as never;
+    });
+    applyStates('m', [st(A, { title: 'one' }), st(B, { title: 'two' })], true);
+    await act(async () => root.render(panel()));
+    const title = (text: string) => qa('[data-chat] .ui-row-title .ellipsis').find((e) => e.textContent === text)!;
+    const field = () => q<HTMLInputElement>('[data-chat] input.inline-edit');
+    const type = (v: string) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field()!, v);
+        field()!.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    const key = (el: Element, k: string, o: KeyboardEventInit = {}) =>
+      act(async () => void el.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...o })));
+    // With Shift it is two selection clicks, not a rename.
+    await act(async () => void title('one').dispatchEvent(new MouseEvent('dblclick', { bubbles: true, shiftKey: true })));
+    expect(field()).toBeNull();
+    await act(async () => void title('one').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    expect(field()!.value).toBe('one');
+    expect(document.activeElement).toBe(field());
+    // An input method's Enter is its own.
+    await type('uno');
+    await key(field()!, 'Enter', { isComposing: true });
+    expect(field()).not.toBeNull();
+    await key(field()!, 'Enter');
+    await tick();
+    expect(field()).toBeNull();
+    expect(renamed).toEqual(['uno']);
+    // F2 on a row; Escape cancels; an emptied field keeps the title.
+    const main = qa('[data-chat] .ui-row-main').find((e) => e.textContent?.includes('two'))!;
+    await key(main, 'F2');
+    expect(field()!.value).toBe('two');
+    await type('x');
+    await key(field()!, 'Escape');
+    expect(field()).toBeNull();
+    await key(
+      qa('[data-chat] .ui-row-main').find((e) => e.textContent?.includes('two'))!,
+      'F2',
+    );
+    await type('   ');
+    await act(async () => field()!.blur());
+    await tick();
+    expect(renamed).toEqual(['uno']);
+    // Not on a read-only page.
+    await act(async () => useStore.getState().setViewOnly(true));
+    await act(async () => void title('two').dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    expect(field()).toBeNull();
+    spy.mockRestore();
   });
 
   it('says a chat host of another build, reminds of it once when no chat runs, and restarts it', async () => {
@@ -686,7 +1102,7 @@ describe('the Chats panel', () => {
     applyStates('m', [st(A, { title: 'one', status: 'working', state: 'working' })], true);
     useChats.setState({ hosts: { m: { version, outdated: true } } });
     watchHosts();
-    await act(async () => root.render(createElement(ChatsPanel)));
+    await act(async () => root.render(panel()));
     expect(q('.chat-host-outdated span')!.textContent).toBe(t('chat.host.outdatedBanner', { version }));
     const restart = q<HTMLButtonElement>('.chat-host-outdated button')!;
     expect(restart.textContent).toBe(t('chat.host.restart'));
@@ -716,7 +1132,7 @@ describe('the Chats panel', () => {
 
   it('says when the machine is not connected or has no chats', async () => {
     useChats.setState({ full: { m: true }, states: { m: {} } });
-    await act(async () => root.render(createElement(ChatsPanel)));
+    await act(async () => root.render(panel()));
     expect(host.textContent).toContain(t('chat.panel.none'));
     await act(async () =>
       useStore.getState().setMachines([{ id: 'm', label: 'box', kind: 'ssh', status: 'connecting' } as unknown as MachineState]),
@@ -743,7 +1159,7 @@ describe('the status bar’s chat usage', () => {
     await act(async () => hub.model.mutate('m', (l) => L.selectTab(l, 'w1w1w1w1', 1)));
     await tick();
     const item = q('.chat-usage-item')!;
-    expect(Array.from(item.querySelectorAll('.chat-usage-part')).map((e) => e.textContent)).toEqual([
+    expect(Array.from(item.querySelectorAll('[data-usage-part]')).map((e) => e.textContent)).toEqual([
       '$0.50',
       t('chat.usage.context', { pct: 37 }),
     ]);

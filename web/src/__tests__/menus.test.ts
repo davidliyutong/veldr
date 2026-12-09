@@ -12,8 +12,11 @@ import { dragBegins, edgeScroll, trackDrag } from '../drag';
 import type { MachineState } from '../lib/machine';
 import { FakeHub, settle } from './fakeTerms';
 import { closeMenu, isItem, openMenu, stepIndex, tidy, useMenu, type MenuEntry, type MenuItem } from '../contextMenu';
-import { machineMenu, paneMenu, sidebarMenu, tabMenu, workspaceMenu } from '../menus';
+import { machineMenu, paneMenu, sidebarMenu, surfaceMenu, tabMenu, tabsMenu, workspaceMenu } from '../menus';
+import type * as L from '../term/layout';
+import { rememberWorkspaceMachine } from '../state/recentDirs';
 import { actions } from '../actions';
+import { restartArgv } from '../agentTerminal';
 import { useKeys } from '../keybindings';
 import { commandEnabled, keyHint, runCommand } from '../keymap';
 import '../commands';
@@ -219,13 +222,15 @@ describe('menus', () => {
     await settle();
   });
 
-  it('has no items when view only, so the browser menu shows', () => {
+  it('keeps only what reads when view only, and the browser menu shows where nothing is left', () => {
     useStore.getState().setViewOnly(true);
-    expect(paneMenu('m', 'p1')).toEqual([]);
-    expect(tabMenu('m', 'w1w1w1w1', 0)).toEqual([]);
+    // A pane's and a tab's place can still be copied; nothing changes anything.
+    expect(labels(paneMenu('m', 'p1'))).toEqual(['Copy Directory']);
+    expect(labels(tabMenu('m', 'w1w1w1w1', 0))).toEqual(['Copy Directory']);
     expect(workspaceMenu('m', 'w1w1w1w1')).toEqual([]);
+    expect(tabsMenu('m', 'w1w1w1w1', ['p1', 'p2'])).toEqual([]);
     const ev = { clientX: 1, clientY: 1, preventDefault: vi.fn(), stopPropagation: vi.fn() };
-    openMenu(ev, tabMenu('m', 'w1w1w1w1', 0));
+    openMenu(ev, workspaceMenu('m', 'w1w1w1w1'));
     expect(ev.preventDefault).not.toHaveBeenCalled();
     expect(useMenu.getState().menu).toBeUndefined();
   });
@@ -233,15 +238,28 @@ describe('menus', () => {
   it('offers the pane commands, which act on that pane', async () => {
     expect(labels(paneMenu('m', 'p1'))).toEqual([
       'Rename Pane',
+      'Copy Directory',
       'Split Right',
       'Split Down',
       'Maximize Pane',
       'Move to Workspace',
+      'Interrupt (Ctrl+C)',
+      'End Program',
+      'Restart Program',
       'Open in VS Code',
       'Show Changes in VS Code',
       'Open Git Graph',
       'Close Pane',
     ]);
+    // Ending a terminal's program is held, and says what ends.
+    expect(find(paneMenu('m', 'p1'), 'End Program').hold).toBe('Ends 1 terminal.');
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    useStore.setState({ toasts: [] });
+    find(paneMenu('m', 'p1'), 'Copy Directory').run!();
+    await Promise.resolve();
+    expect(writeText).toHaveBeenCalledWith('/src');
+    expect(useStore.getState().toasts.at(-1)?.msg).toBe('Copied /src');
     find(paneMenu('m', 'p1'), 'Maximize Pane').run!();
     expect(labels(paneMenu('m', 'p1'))).toContain('Restore Pane');
     useStore.getState().setZoomed(undefined);
@@ -337,7 +355,11 @@ describe('menus', () => {
 
   it('closes the other tabs or those to the right, and the other workspaces, at once with one Undo', async () => {
     const second = tabMenu('m', 'w1w1w1w1', 1);
-    expect(labels(second).slice(-3)).toEqual(['Close Tab', 'Close Other Tabs', 'Close Tabs to the Right']);
+    expect(labels(second).slice(-4)).toEqual(['Close Tab', 'Close Other Tabs', 'Close Tabs to the Right', 'Close Tabs to the Left']);
+    // Closing several tabs is held, and says what ends; one tab closes at once.
+    expect(find(second, 'Close Tabs to the Right').hold).toBe('Ends 1 terminal.');
+    expect(find(second, 'Close Other Tabs').hold).toBe('Ends 2 terminals.');
+    expect(find(second, 'Close Tab').hold).toBeUndefined();
     expect(find(tabMenu('m', 'w1w1w1w1', 2), 'Close Tabs to the Right').disabled).toBe(true);
     find(second, 'Close Tabs to the Right').run!();
     await settle();
@@ -421,6 +443,122 @@ describe('menus', () => {
     });
     await settle();
     expect(hub.layout('m')!.workspaces[0].tabs.length).toBe(4);
+  });
+
+  it("groups a terminal's text menu as terminals do, with its pane's items, and keeps what reads when view only", () => {
+    const shape = (e: MenuEntry[]) => e.map((x) => (isItem(x) ? x.label : '-'));
+    const ctx = { m: 'm', pane: 'p1', cwd: '/src' };
+    const own = { copy: vi.fn(), paste: vi.fn(), find: vi.fn(), selectAll: vi.fn(), clear: vi.fn() };
+    const entries = surfaceMenu({ ctx, ...own });
+    const list = shape(entries).filter((l) => l !== 'Download files…');
+    expect(list.filter((l, i) => !(l === '-' && list[i - 1] === '-'))).toEqual([
+      'Copy',
+      'Paste',
+      'Select All',
+      'Find…',
+      '-',
+      'Split Right',
+      'Split Down',
+      '-',
+      'Rename Pane',
+      'Copy Directory',
+      '-',
+      'Interrupt (Ctrl+C)',
+      'End Program',
+      'Restart Program',
+      '-',
+      'Close Pane',
+      '-',
+      'Clear Screen',
+    ]);
+    find(entries, 'Select All').run!();
+    find(entries, 'Clear Screen').run!();
+    expect(own.selectAll).toHaveBeenCalled();
+    expect(own.clear).toHaveBeenCalled();
+    expect(find(entries, 'Restart Program').hold).toBe('Ends 1 terminal and starts its program again.');
+    find(entries, 'Rename Pane').run!();
+    expect(useStore.getState().renaming).toEqual({ kind: 'pane', m: 'm', id: 'p1' });
+    useStore.getState().setRenaming(undefined);
+    // A terminal in no pane (the ssh login's) has none of its pane's items.
+    expect(labels(surfaceMenu({ ctx: { m: 'm', cwd: '/src' }, ...own }))).not.toContain('Close Pane');
+    // On the alternate screen the view gives no Clear.
+    expect(labels(surfaceMenu({ ctx, ...own, clear: undefined }))).not.toContain('Clear Screen');
+    useStore.getState().setViewOnly(true);
+    expect(labels(surfaceMenu({ ctx, ...own, paste: undefined })).filter((l) => l !== 'Download files…')).toEqual([
+      'Copy',
+      'Select All',
+      'Find…',
+      'Copy Directory',
+      'Clear Screen',
+    ]);
+  });
+
+  it('restarts a terminal’s program in its place when held, with its name, and ends the old one', async () => {
+    const split = { split: 'vertical' as const, ratio: 0.3, children: [{ terminal: 'p1' }, { terminal: 'p4' }] as [L.Node, L.Node] };
+    hub.model.mutate('m', (l) => ({
+      ...l,
+      workspaces: l.workspaces.map((w, i) =>
+        i ? { ...w, tabs: [] } : { ...w, tabs: w.tabs.map((t, k) => (k ? t : { ...t, root: split })) },
+      ),
+    }));
+    // Started for a command, in /src, and named by the user.
+    hub.event('m', 'restarted', 'p1', FakeHub.term('p1', { cwd: '/src', argv: ['make', 'watch'], labels: { name: 'build' } }));
+    await settle();
+    find(paneMenu('m', 'p1'), 'Restart Program').run!();
+    await vi.waitFor(() => expect(hub.calls.some((c) => c.method === 'terminal.kill')).toBe(true));
+    expect(hub.calls.find((c) => c.method === 'terminal.run')?.params).toMatchObject({
+      argv: ['make', 'watch'],
+      cwd: '/src',
+      workspace: 'w1w1w1w1',
+    });
+    expect(hub.calls.find((c) => c.method === 'terminal.label')?.params).toEqual({ terminal: 't1', labels: { name: 'build' } });
+    expect(hub.calls.find((c) => c.method === 'terminal.kill')?.params).toEqual({ terminal: 'p1' });
+    await settle();
+    // The new terminal took the old one's place in the split, which kept its ratio (below).
+    expect(hub.layout('m')!.workspaces[0].tabs[0].root).toEqual({
+      split: 'vertical',
+      ratio: 0.3,
+      children: [{ terminal: 't1' }, { terminal: 'p4' }],
+    });
+  });
+
+  // An agent that is the terminal's own program comes back with the session
+  // it ran (else afresh), never with the session arguments it was started
+  // with; a shell that runs an agent restarts as the shell.
+  it('restarts an agent with its session, not the arguments it was started with', () => {
+    const uuid = '0d6e5c3e-6f51-4f6a-9a1d-2b8a4d7f0c11';
+    const other = '7a1c0f7e-3b9b-4d7e-8f30-5c9e2d4b6a10';
+    const rec = (argv: string[], agent?: string, session?: string) =>
+      FakeHub.term('a1', { argv, ...(agent ? { agent } : {}), ...(session ? { agent_session: session } : {}) });
+    expect(restartArgv(rec(['claude', '--resume', other], 'claude', uuid), ['claude', '--resume', other])).toEqual([
+      'claude',
+      '--resume',
+      uuid,
+    ]);
+    expect(
+      restartArgv(rec(['/usr/local/bin/claude', '--session-id', other], 'claude'), ['/usr/local/bin/claude', '--session-id', other]),
+    ).toEqual(['claude']);
+    expect(restartArgv(rec(['zsh'], 'claude', uuid), ['zsh'])).toEqual(['zsh']);
+    expect(restartArgv(rec(['make', 'watch']), ['make', 'watch'])).toEqual(['make', 'watch']);
+  });
+
+  it('lets a new workspace from no machine’s menu choose its machine, the last one used first', async () => {
+    localStorage.clear();
+    rememberWorkspaceMachine('m');
+    const making = actions.newWorkspace();
+    const req = useDialog.getState().current!;
+    expect(req).toMatchObject({ kind: 'workspace', m: 'm', cwd: '/src' });
+    if (req.kind !== 'workspace') throw new Error('no workspace dialog');
+    expect(req.pickMachine?.('m')).toBe('/src');
+    req.resolve({ m: 'm', cwd: '/tmp', label: 'three' });
+    await making;
+    await settle();
+    expect(hub.layout('m')!.workspaces.map((w) => w.name)).toEqual(['one', 'two', 'three']);
+    // A machine's own menu makes it on that machine.
+    void actions.newWorkspace('m');
+    const own = useDialog.getState().current!;
+    expect(own.kind === 'workspace' && own.pickMachine).toBeFalsy();
+    useDialog.setState({ current: undefined });
   });
 });
 
@@ -651,6 +789,8 @@ describe('machineMenu', () => {
         'Troubleshooting',
         'Disable Machine…',
         '-',
+        'Stop VS Code on gpu…',
+        '-',
         'Remove Machine…',
       ]);
       (entries[7] as MenuItem).run!();
@@ -852,7 +992,12 @@ describe('machineMenu', () => {
       req = useDialog.getState().current;
       if (req?.kind === 'confirm') req.resolve(true);
       await vi.waitFor(() =>
-        expect(toast).toHaveBeenLastCalledWith('Could not remove gpu: the machines file could not be saved (read-only file system).'),
+        expect(toast).toHaveBeenLastCalledWith(
+          'Could not remove gpu: the machines file could not be saved (read-only file system).',
+          undefined,
+          undefined,
+          'error',
+        ),
       );
 
       // Every code of the hub is translated.
@@ -861,7 +1006,9 @@ describe('machineMenu', () => {
       remove.run!();
       req = useDialog.getState().current;
       if (req?.kind === 'confirm') req.resolve(true);
-      await vi.waitFor(() => expect(toast).toHaveBeenLastCalledWith('Could not remove gpu: the machine is no longer there.'));
+      await vi.waitFor(() =>
+        expect(toast).toHaveBeenLastCalledWith('Could not remove gpu: the machine is no longer there.', undefined, undefined, 'error'),
+      );
     } finally {
       toast.mockRestore();
       useDialog.setState({ current: undefined });
@@ -902,7 +1049,15 @@ describe('machineMenu', () => {
 
       fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'label_taken' }), { status: 409 }));
       await actions.renameMachine('gpu', 'robot');
-      expect(toast).toHaveBeenLastCalledWith('Could not rename gpu: another machine has this name.');
+      expect(toast).toHaveBeenLastCalledWith('Could not rename gpu: another machine has this name.', undefined, undefined, 'error');
+      // A code without a machine's text: the common one, never the hub's words.
+      fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'forbidden', message: 'not allowed' }), { status: 403 }));
+      await actions.renameMachine('gpu', 'robot');
+      expect(toast).toHaveBeenLastCalledWith('Could not rename gpu: Your access does not allow this.', undefined, undefined, 'error');
+      // A hub it cannot reach.
+      fetchMock.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      await actions.renameMachine('gpu', 'robot');
+      expect(toast).toHaveBeenLastCalledWith('Could not reach the Hub.', undefined, undefined, 'error');
     } finally {
       toast.mockRestore();
       vi.unstubAllGlobals();
@@ -933,7 +1088,7 @@ describe('machineMenu', () => {
 
       fetchMock.mockReturnValueOnce(reply({ error: 'machine_exists' }, 409));
       expect(await actions.addMachine({ target: 'u@new', label: '' })).toBe(false);
-      expect(toast).toHaveBeenLastCalledWith('Could not add u@new: the machine is there already.');
+      expect(toast).toHaveBeenLastCalledWith('Could not add u@new: the machine is there already.', undefined, undefined, 'error');
     } finally {
       toast.mockRestore();
       vi.unstubAllGlobals();

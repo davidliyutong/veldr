@@ -101,8 +101,8 @@ describe('routing', () => {
     expect(t.next()).toMatchObject({ cmd: 'refresh', id: 7 });
     // Input is passed on only when allowed.
     t.r.command(7, fast.v, { cmd: 'key', id: 0, keycode: 38, down: true }, false);
-    t.r.command(7, fast.v, { cmd: 'key', id: 99, keycode: 39, down: true }, true);
-    expect(t.next()).toEqual({ cmd: 'key', id: 7, keycode: 39, down: true });
+    t.r.command(7, fast.v, { cmd: 'key', id: 99, keycode: 39, down: true, capsLock: true }, true);
+    expect(t.next()).toEqual({ cmd: 'key', id: 7, keycode: 39, down: true, capsLock: true });
     expect(t.cmds).toEqual([]);
   });
 
@@ -113,8 +113,8 @@ describe('routing', () => {
     const { rec, v } = recorder();
     t.r.attach(7, v);
     t.next(); // watch
-    expect(t.ev({ ev: 'role' })).toBe(true);
-    expect([rec.events.at(-1), rec.last, t.r.viewOnly]).toEqual(['role', { ev: 'role' }, true]);
+    expect(t.ev({ ev: 'role', control: false })).toBe(true);
+    expect([rec.events.at(-1), rec.last, t.r.viewOnly]).toEqual(['role', { ev: 'role', control: false }, true]);
     t.r.command(7, v, { cmd: 'key', id: 0, keycode: 38, down: true }, true);
     t.r.command(7, v, { cmd: 'control', id: 0 }, false); // a viewer
     t.r.command(7, v, { cmd: 'control', id: 7 }, true);
@@ -122,11 +122,13 @@ describe('routing', () => {
     t.ev({ ev: 'role', control: true });
     t.r.command(7, v, { cmd: 'key', id: 0, keycode: 39, down: true }, true);
     expect(t.next()).toMatchObject({ cmd: 'key', keycode: 39 });
-    // A viewer joining is told the role.
+    // A viewer joining is told the role (a node of v0.7 and earlier leaves
+    // control out when false).
     const late = recorder();
     t.ev({ ev: 'role' });
+    expect(rec.last).toEqual({ ev: 'role', control: false });
     t.r.attach(7, late.v);
-    expect(late.rec.last).toEqual({ ev: 'role' });
+    expect(late.rec.last).toEqual({ ev: 'role', control: false });
   });
 
   // A window's stats go to the browser windows showing it, not to others.
@@ -185,6 +187,39 @@ describe('routing', () => {
     // The stream ends: viewers joining later get pictures.
     t.ev({ ev: 'video', video: { window: 7 } });
     expect(t.r.video.has(7)).toBe(false);
+  });
+
+  // A browser that missed a stream's start (or whose decoder failed) asks
+  // for a key frame: it is told the stream again; one that cannot decode
+  // video has the window sent as pictures to its viewers.
+  test('a missed stream, and pictures instead of video', () => {
+    const t = attached();
+    const a = recorder(['vp8']);
+    const b = recorder(['avc1', 'vp8']);
+    t.r.attach(7, a.v);
+    t.next(); // watch
+    t.r.attach(7, b.v);
+    t.next(); // refresh
+    t.ev({ ev: 'video', video: { window: 7, codec: 'vp8', encoder: 'libvpx', w: 640, h: 480 } });
+    a.rec.events.length = 0;
+    t.r.command(7, a.v, { cmd: 'keyframe', id: 0 }, true);
+    expect(a.rec.events).toEqual(['video']);
+    expect(a.v.needKey).toBe(true);
+    expect(t.next()).toEqual({ cmd: 'keyframe', id: 7 });
+    // Without a stream known a key frame is still asked for: it announces
+    // the stream.
+    t.ev({ ev: 'video', video: { window: 7 } });
+    t.advance(DEFAULT_TIMING.refreshEveryMs);
+    t.r.command(7, b.v, { cmd: 'keyframe', id: 0 }, false);
+    expect(t.next()).toEqual({ cmd: 'keyframe', id: 7 });
+    t.r.command(7, a.v, { cmd: 'pictures', id: 0 }, false);
+    expect(a.v.codecs).toEqual([]);
+    expect(t.next()).toEqual({ cmd: 'codecs', id: 7, codecs: [] });
+    t.r.command(7, a.v, { cmd: 'pictures', id: 0 }, false);
+    expect(t.cmds).toEqual([]);
+    // The viewer that could not decode left: the others decode video again.
+    t.r.detach(7, a.v);
+    expect(t.next()).toEqual({ cmd: 'codecs', id: 7, codecs: ['avc1', 'vp8'] });
   });
 
   // Without video for the machine agents are told no viewer decodes it;
@@ -325,5 +360,80 @@ describe('routing', () => {
     const late = recorder();
     t.r.attach(9, late.v);
     expect(late.rec.events).toEqual(['window', 'cursor', 'role']);
+  });
+
+  test('pause stops machine capture when last active viewer hides and resumes cleanly', () => {
+    const t = attached();
+    const a = recorder(['avc1', 'vp8']);
+    const b = recorder(['vp8']);
+    t.r.attach(7, a.v);
+    expect(t.next()).toEqual({ cmd: 'watch', id: 7, codecs: ['avc1', 'vp8'] });
+    t.r.attach(7, b.v);
+    expect(t.next()).toEqual({ cmd: 'refresh', id: 7, codecs: ['vp8'] });
+
+    // Pausing b leaves a active and upgrades codecs to a's full list.
+    t.r.command(7, b.v, { cmd: 'pause', id: 7 }, true);
+    expect(t.next()).toEqual({ cmd: 'codecs', id: 7, codecs: ['avc1', 'vp8'] });
+    t.r.frame(frame(1));
+    expect(a.rec.frames).toEqual([1]);
+    expect(b.rec.frames).toEqual([]);
+
+    // Pausing a (the last active viewer) sends unwatch so the machine stops encoding.
+    t.r.command(7, a.v, { cmd: 'pause', id: 7 }, true);
+    expect(t.next()).toEqual({ cmd: 'unwatch', id: 7 });
+
+    // Resuming a re-watches with a's codecs.
+    t.r.command(7, a.v, { cmd: 'resume', id: 7 }, true);
+    expect(t.next()).toEqual({ cmd: 'watch', id: 7, codecs: ['avc1', 'vp8'] });
+
+    // Resuming b while a is active triggers refresh with shared codecs.
+    t.r.command(7, b.v, { cmd: 'resume', id: 7 }, true);
+    expect(t.next()).toEqual({ cmd: 'refresh', id: 7, codecs: ['vp8'] });
+  });
+
+  test('clipboard and Chinese IME commands respect controller and allow gates; caps replay on attach', () => {
+    const t = attached();
+    const { rec, v } = recorder();
+    t.r.attach(7, v);
+    t.next(); // watch
+
+    // Helper capability advertisement is broadcast and replayed to late viewers.
+    expect(t.ev({ ev: 'caps', caps: { clipboard: true, unicode: true } })).toBe(false);
+    expect(rec.last).toEqual({ ev: 'caps', caps: { clipboard: true, unicode: true } });
+
+    const late = recorder();
+    t.r.attach(7, late.v);
+    expect(late.rec.events).toEqual(['window', 'caps', 'role']);
+    t.next(); // refresh
+
+    // Remote clipboard event goes to viewers while controlling, never cached across attaches.
+    t.ev({ ev: 'clipboard', clipboard: { text: 'remote text' } });
+    expect(rec.last).toEqual({ ev: 'clipboard', clipboard: { text: 'remote text' } });
+
+    // Input commands (clipboard, clipboard_request, text) require allow=true and !viewOnly.
+    t.r.command(7, v, { cmd: 'clipboard', id: 0, text: 'from viewer' }, false);
+    t.r.command(7, v, { cmd: 'text', id: 0, text: '你好', mode: 'keysym' }, false);
+    expect(t.cmds).toEqual([]);
+
+    t.r.command(7, v, { cmd: 'clipboard', id: 0, text: 'from controller' }, true);
+    t.r.command(7, v, { cmd: 'clipboard_request', id: 0 }, true);
+    t.r.command(7, v, { cmd: 'text', id: 0, text: '你好', mode: 'paste' }, true);
+    expect(t.cmds.splice(0)).toEqual([
+      { cmd: 'clipboard', id: 7, text: 'from controller' },
+      { cmd: 'clipboard_request', id: 7 },
+      { cmd: 'text', id: 7, text: '你好', mode: 'paste' },
+    ]);
+
+    // Oversized text is dropped before reaching the node.
+    t.r.command(7, v, { cmd: 'clipboard', id: 0, text: 'x'.repeat(50_000) }, true);
+    expect(t.cmds).toEqual([]);
+
+    // In viewOnly mode (another hub controls), remote clipboard events and local writes are dropped.
+    t.ev({ ev: 'role' });
+    const countBefore = rec.events.length;
+    t.ev({ ev: 'clipboard', clipboard: { text: 'private' } });
+    expect(rec.events.length).toBe(countBefore);
+    t.r.command(7, v, { cmd: 'text', id: 0, text: 'blocked', mode: 'keysym' }, true);
+    expect(t.cmds).toEqual([]);
   });
 });

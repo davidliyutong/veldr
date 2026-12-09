@@ -1,4 +1,4 @@
-// What a hub that deploys the TypeScript machine side knows of its
+// What a hub that deploys the machine side knows of its
 // release: the manifest (SHA256SUMS), which names the SHA-256 of each
 // platform's archive (<bin>-<platform>.tar.gz) and of the executable in it
 // (<bin>-<platform>/<bin>), and where the archives come from when a
@@ -37,7 +37,7 @@ import { Readable } from 'node:stream';
 import { promisify } from 'node:util';
 import { createGunzip, gzip } from 'node:zlib';
 import { waitForResult } from '#shared/lib/wait.ts';
-import { archiveMember, archiveName, bareName, type TSDigests, type TSPayload } from './builds.ts';
+import { archiveMember, archiveName, bareName, type BuildDigests, type BuildPayload } from './builds.ts';
 import { DeployCode, Unsupported } from './errors.ts';
 import { tunnelGet, type OpenStream } from './tunnel.ts';
 
@@ -200,15 +200,17 @@ async function gunzipDigest(gz: Buffer): Promise<string> {
 }
 
 /** Downloads url, at most max bytes within timeoutMs, hashing it as it
- * comes. The proxy is the environment's (shared/lib/proxy.ts). */
+ * comes, with o.fetch (the global fetch by default). The proxy is the
+ * environment's (shared/lib/proxy.ts). */
 export async function download(
   url: string,
   max: number,
   timeoutMs: number,
-  signal?: AbortSignal,
+  o: { signal?: AbortSignal; fetch?: typeof fetch } = {},
 ): Promise<{ bytes: Buffer; digest: string }> {
   const timeout = AbortSignal.timeout(timeoutMs);
-  const res = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: 'follow' });
+  const { signal } = o;
+  const res = await (o.fetch ?? fetch)(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout, redirect: 'follow' });
   if (!res.ok || !res.body) {
     await res.body?.cancel().catch(() => {});
     throw new Error(`${url}: ${res.status}`);
@@ -277,6 +279,8 @@ export interface ReleaseOptions {
    * machines' states carry name none of the hub's host). */
   logger?: (line: string) => void;
   now?: () => number;
+  /** The hub's own fetch of the release (the global fetch by default). */
+  fetch?: typeof fetch;
 }
 
 /** A hub's release: its manifest and the archives of every platform. */
@@ -285,7 +289,7 @@ export class Release {
   private direct?: Promise<Discovery & { viaTunnel: boolean }>;
   private forwarded?: { tunnel: OpenStream; result: Promise<Discovery> };
   private unreachableAt = -Infinity;
-  private readonly loads = new Map<string, Promise<TSPayload>>();
+  private readonly loads = new Map<string, Promise<BuildPayload>>();
   private ownChecked = false;
   private readonly o: ReleaseOptions;
   constructor(o: ReleaseOptions) {
@@ -387,7 +391,7 @@ export class Release {
     // unreachable.
     if (this.now() - this.unreachableAt >= FETCH_RETRY_MS) {
       try {
-        const text = (await download(url, MAX_SUMS, SUMS_TIMEOUT_MS)).bytes.toString('utf8');
+        const text = (await download(url, MAX_SUMS, SUMS_TIMEOUT_MS, { fetch: this.o.fetch })).bytes.toString('utf8');
         const m = await this.parse(text, url, `the release's ${SUMS}`, reasons);
         if (m) await this.keep(cached, text);
         return m;
@@ -462,7 +466,7 @@ export class Release {
   }
 
   /** The digests of key's build. */
-  async digests(key: string, o: { signal?: AbortSignal; tunnel?: OpenStream } = {}): Promise<TSDigests> {
+  async digests(key: string, o: { signal?: AbortSignal; tunnel?: OpenStream } = {}): Promise<BuildDigests> {
     const { m, reasons } = await this.manifest(o.signal, o.tunnel);
     if (m) {
       const exe = m.sums.get(archiveMember(key));
@@ -479,7 +483,7 @@ export class Release {
 
   /** What the hub uploads for key's build of digests d (one load per
    * build at a time, shared by the machines that wait for it). */
-  load(key: string, d: TSDigests): Promise<TSPayload> {
+  load(key: string, d: BuildDigests): Promise<BuildPayload> {
     const id = `${key}:${d.exe}:${d.archive ?? ''}`;
     let p = this.loads.get(id);
     if (!p) {
@@ -490,7 +494,7 @@ export class Release {
     return p;
   }
 
-  private async resolve(key: string, d: TSDigests, signal?: AbortSignal): Promise<TSPayload> {
+  private async resolve(key: string, d: BuildDigests, signal?: AbortSignal): Promise<BuildPayload> {
     const reasons: string[] = [];
     const refused = (label: string, path: string, e: unknown) => {
       const message = (e as Error).message;
@@ -553,7 +557,7 @@ export class Release {
     }
     let r: { bytes: Buffer; digest: string };
     try {
-      r = await download(url, MAX_ARCHIVE, ARCHIVE_TIMEOUT_MS, signal);
+      r = await download(url, MAX_ARCHIVE, ARCHIVE_TIMEOUT_MS, { signal, fetch: this.o.fetch });
       archiveOK(r);
     } catch (e) {
       if (signal?.aborted) throw e;

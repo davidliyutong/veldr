@@ -14,7 +14,8 @@
 // sessions are not priced (bad_request) not again.
 import { useEffect, useRef } from 'react';
 import type { AgentStatus } from '../../lib/machine';
-import { jsonBody } from '../../lib/pluginApi';
+import { jsonBody } from '../../lib/api';
+import { isPageVisible, onVisibilityChange, startVisiblePolling } from '../../lib/scheduler';
 import { sessionUsageOf } from './model';
 import { useUsage, type SessionCode, type SessionEntry } from './state';
 
@@ -49,9 +50,15 @@ export const SESSION_TIMEOUT_MS = 15_000;
 /** How long after a final read failed it is tried again, once (ms). */
 export const SESSION_RETRY_MS = 10_000;
 
-/** How often a focused session whose transcript was not found yet is checked
- * again while its agent stays idle/unknown (ms). */
+/** Initial delay before rechecking a focused session whose transcript was not
+ * found yet while its agent stays idle/unknown (ms). */
 export const SESSION_NOT_FOUND_RECHECK_MS = 15_000;
+
+/** Maximum backoff delay between idle not_found rechecks (ms). */
+export const SESSION_NOT_FOUND_MAX_MS = 5 * 60_000;
+
+/** Maximum idle not_found recheck attempts before stopping until a status change. */
+export const SESSION_NOT_FOUND_MAX_RETRIES = 6;
 
 /** The key of a session in useUsage.sessions. */
 export const sessionKey = (m: string, kind: string, session: string): string => JSON.stringify([m, kind, session]);
@@ -92,8 +99,6 @@ function slotOf(key: string): Slot {
   }
   return s;
 }
-
-const shown = () => typeof document === 'undefined' || document.visibilityState === 'visible';
 
 const CODES = new Set<string>(['not_found', 'provider_off', 'bad_request'] satisfies SessionCode[]);
 
@@ -160,7 +165,7 @@ async function load(t: SessionTarget, key: string, slot: Slot, gen: number): Pro
 export function requestSession(t: SessionTarget, final = false, retry = false) {
   const key = targetKey(t);
   const s = slotOf(key);
-  if (!shown()) {
+  if (!isPageVisible()) {
     s.owed = true;
     return;
   }
@@ -289,36 +294,86 @@ export function useSessionReads(t: SessionTarget | undefined) {
   useEffect(() => {
     if (!key || !inTurn) return;
     worked.current = latest.current?.status === 'working';
-    const id = setInterval(() => {
-      const cur = latest.current;
-      const working = cur?.status === 'working';
-      if (!cur || (!working && !worked.current) || unpriced(key)) return;
-      worked.current = working;
-      requestSession(cur);
-    }, SESSION_WORKING_EVERY);
-    return () => clearInterval(id);
+    return startVisiblePolling(
+      SESSION_WORKING_EVERY,
+      () => {
+        const cur = latest.current;
+        const working = cur?.status === 'working';
+        if (!cur || (!working && !worked.current) || unpriced(key)) return;
+        worked.current = working;
+        requestSession(cur);
+      },
+      { maxBackoffMs: SESSION_WORKING_EVERY, immediate: false, runOnShow: true },
+    );
   }, [key, inTurn]);
-  // A focused terminal whose transcript was not written yet: re-check
-  // periodically so fast turns or resumed sessions show up without waiting for
-  // a status transition.
+  // A focused terminal whose transcript was not written yet: re-check with
+  // exponential backoff up to SESSION_NOT_FOUND_MAX_MS and stop after
+  // SESSION_NOT_FOUND_MAX_RETRIES so an idle terminal without a transcript
+  // never polls forever; pauses completely while the page is hidden.
   useEffect(() => {
     if (!key || !notFound || inTurn) return;
-    const id = setInterval(() => {
-      const cur = latest.current;
-      if (!cur || unpriced(key)) return;
-      requestSession(cur);
-    }, SESSION_NOT_FOUND_RECHECK_MS);
-    return () => clearInterval(id);
-  }, [key, notFound, inTurn]);
+    let stopped = false;
+    let retries = 0;
+    let delay = SESSION_NOT_FOUND_RECHECK_MS;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let paused = !isPageVisible();
+
+    const clear = () => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+
+    const arm = () => {
+      clear();
+      if (stopped || retries >= SESSION_NOT_FOUND_MAX_RETRIES) return;
+      if (!isPageVisible()) {
+        paused = true;
+        return;
+      }
+      paused = false;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (stopped) return;
+        if (!isPageVisible()) {
+          paused = true;
+          return;
+        }
+        const cur = latest.current;
+        if (!cur || unpriced(key)) return;
+        retries++;
+        delay = Math.min(delay * 2, SESSION_NOT_FOUND_MAX_MS);
+        requestSession(cur);
+        if (retries < SESSION_NOT_FOUND_MAX_RETRIES) arm();
+      }, delay);
+    };
+
+    const unsubVis = onVisibilityChange((vis) => {
+      if (stopped) return;
+      if (!vis) {
+        paused = true;
+        clear();
+      } else if (paused) {
+        paused = false;
+        arm();
+      }
+    });
+
+    arm();
+    return () => {
+      stopped = true;
+      clear();
+      unsubVis();
+    };
+  }, [key, notFound, inTurn, status]);
   // A read owed while the page was hidden.
   useEffect(() => {
     if (!key) return;
-    const look = () => {
+    return onVisibilityChange((vis) => {
       const cur = latest.current;
-      if (cur && shown() && slots.get(key)?.owed && !unpriced(key)) requestSession(cur, true);
-    };
-    document.addEventListener('visibilitychange', look);
-    return () => document.removeEventListener('visibilitychange', look);
+      if (vis && cur && slots.get(key)?.owed && !unpriced(key)) requestSession(cur, true);
+    });
   }, [key]);
   useEffect(() => () => cancelSessionReads(), []);
 }

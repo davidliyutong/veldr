@@ -7,9 +7,8 @@
 // limits (HistoryLimits) and answers fixed wordings with its codes (busy,
 // not_found, not_running, io, …).
 //
-// The results are read as the Go hub decoded them into its structs: a
-// member that is absent or null is its zero value, members it does not
-// know are dropped.
+// A member of a result that is absent is empty (0, "", false, []), members
+// the protocol does not name are dropped.
 import { z } from 'zod';
 import { HistoryAction } from '#shared/proto/agentproto/index.ts';
 import { defineProtocol } from '#shared/proto/protocol.ts';
@@ -21,7 +20,7 @@ export const LIST_MS = 15_000;
 export const READ_MS = 30_000;
 export const CLEAR_MS = 45_000;
 
-const zero = <T extends z.ZodType>(t: T, v: z.output<T>) => t.nullish().transform((x) => x ?? v);
+const zero = <T extends z.ZodType>(t: T, v: z.output<T>) => t.optional().transform((x) => x ?? v);
 const count = zero(z.number(), 0);
 const text = zero(z.string(), '');
 
@@ -38,9 +37,9 @@ export const captureResult = z.object({
   removed: count,
   bytes: count,
   /** Another capture of the same data directory was running. */
-  busy: z.boolean().nullish(),
+  busy: z.boolean().optional(),
   /** Codes of failed terminals by address. */
-  errors: z.record(z.string(), z.string()).nullish(),
+  errors: z.record(z.string(), z.string()).optional(),
 });
 
 /** One terminal's snapshots: the current generation's fields (at 0 when it
@@ -50,13 +49,13 @@ export const entry = z.object({
   ...snapshot,
   /** The terminal core itself restored the screen of the program before. */
   restored: zero(z.boolean(), false),
-  previous: z.object(snapshot).nullish(),
+  previous: z.object(snapshot).optional(),
 });
 export type Entry = z.output<typeof entry>;
 
 export const listResult = z.object({ terminals: zero(z.array(entry), []), restoreScreen: zero(z.boolean(), false) });
 
-/** One generation's bytes, base64 as Go writes a []byte. */
+/** One generation's bytes, base64. */
 export const data = z.object({
   terminal: text,
   generation: text,

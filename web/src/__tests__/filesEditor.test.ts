@@ -152,6 +152,54 @@ const editor = {
   restoreViewState(s: unknown) {
     this.restoredStates.push(s);
   },
+  scrollTop: 0,
+  scrollLeft: 0,
+  lineHeight: 20,
+  cursorPos: { lineNumber: 1, column: 1 },
+  scrollListeners: [] as Array<(e: { scrollTopChanged: boolean; scrollLeftChanged: boolean }) => void>,
+  cursorListeners: [] as Array<() => void>,
+  getScrollTop() {
+    return this.scrollTop;
+  },
+  getScrollLeft() {
+    return this.scrollLeft;
+  },
+  setScrollTop(top: number) {
+    const changed = this.scrollTop !== top;
+    this.scrollTop = top;
+    if (changed) this.scrollListeners.forEach((l) => l({ scrollTopChanged: true, scrollLeftChanged: false }));
+  },
+  setScrollLeft(left: number) {
+    const changed = this.scrollLeft !== left;
+    this.scrollLeft = left;
+    if (changed) this.scrollListeners.forEach((l) => l({ scrollTopChanged: false, scrollLeftChanged: true }));
+  },
+  getTopForLineNumber(lineNumber: number) {
+    return Math.max(0, (lineNumber - 1) * this.lineHeight);
+  },
+  getVisibleRanges() {
+    const startLineNumber = Math.max(1, Math.floor(this.scrollTop / this.lineHeight) + 1);
+    return [{ startLineNumber }];
+  },
+  getPosition() {
+    return this.cursorPos;
+  },
+  onDidScrollChange(l: (e: { scrollTopChanged: boolean; scrollLeftChanged: boolean }) => void) {
+    this.scrollListeners.push(l);
+    return {
+      dispose: () => {
+        this.scrollListeners = this.scrollListeners.filter((x) => x !== l);
+      },
+    };
+  },
+  onDidChangeCursorPosition(l: () => void) {
+    this.cursorListeners.push(l);
+    return {
+      dispose: () => {
+        this.cursorListeners = this.cursorListeners.filter((x) => x !== l);
+      },
+    };
+  },
   onDidChangeModelContent(l: () => void) {
     this.model?.onDidChangeContent(l);
     return { dispose() {} };
@@ -208,15 +256,21 @@ vi.mock('../plugins/monaco', () => ({
   }),
 }));
 
+// The desktop app's links and machines' images in rendered Markdown.
+import '../desktopHosts';
 import { useStore } from '../state/store';
-import { useTerms } from '../state/terms';
+import { terms, useTerms } from '../state/terms';
 import type { MachineState } from '../lib/machine';
+import * as L from '../term/layout';
 import type { Layout } from '../term/layout';
+import { definePlugins } from '../plugins/registry';
+import { DATABASES_PLUGIN, DATABASES_VIEW, SQLITE_SOURCE } from '../plugins/databases/view';
 import { t } from '../i18n';
 import { keyLabel } from '../keys';
 import {
   CHECK_MS,
   EditorPane,
+  MAX_SIZE,
   PREVIEW_KEY,
   isPreviewChord,
   eolOf,
@@ -226,9 +280,14 @@ import {
   resetViewStates,
   versionOf,
 } from '../plugins/files/EditorPane';
+import { docViewState } from '../lib/docViewState';
 import { dropEdit } from '../unsaved';
+import { unsavedPanes } from '../state/panes';
+import { noteMoved, resetMoves } from '../plugins/files/moved';
+import { useDownloads } from '../download';
 import { registerQuickDiff } from '../plugins/files/quickDiff';
-import { useGoneFiles } from '../plugins/files/gone';
+import '../plugins/databases/api';
+import { useGoneFiles, watchMessage } from '../plugins/files/gone';
 import { useSettings } from '../settings';
 import { MIXED_LINE_ENDINGS } from '../eol';
 import { settle } from './fakeTerms';
@@ -237,15 +296,16 @@ import { settle } from './fakeTerms';
 
 /** The file on the machine. */
 let file: { text: string | Uint8Array<ArrayBuffer>; size: number; mtime: number } | undefined;
-/** The status /file answers with instead of the file (a stat that failed). */
+/** The status /file answers with instead of the file (a stat that failed),
+ * and its code (the header of a plain-text failure). */
 let fileStatus: number | undefined;
-let fileErrorBody: string | undefined;
+let fileErrorCode: string | undefined;
 /** While set, reading the file's contents waits for it. */
 let hold: Promise<void> | undefined;
 /** While set, saving the file waits for it. */
 let holdWrite: Promise<void> | undefined;
 const writes: Array<{ q: URLSearchParams; body: string; raw: Uint8Array }> = [];
-const fileRequests: Array<{ method: string; path: string; maxSize: string | null }> = [];
+const fileRequests: Array<{ method: string; path: string; maxSize: string | null; range: string | null }> = [];
 const statRequests: string[][] = [];
 /** The next write stops partway (the machine's disk is full). */
 let failWrite = false;
@@ -255,10 +315,21 @@ function stubFetch() {
     const url = new URL(input, 'http://x');
     const method = init?.method ?? 'GET';
     if (url.pathname === '/api/m/m/file') {
-      fileRequests.push({ method, path: url.searchParams.get('path') ?? '', maxSize: url.searchParams.get('max_size') });
-      if (fileStatus) return new Response(fileErrorBody ?? 'lstat: input/output error', { status: fileStatus });
+      const range = new Headers(init?.headers).get('Range');
+      fileRequests.push({ method, path: url.searchParams.get('path') ?? '', maxSize: url.searchParams.get('max_size'), range });
+      if (fileStatus)
+        return new Response('lstat: input/output error', {
+          status: fileStatus,
+          headers: fileErrorCode ? { 'X-Error-Code': fileErrorCode } : {},
+        });
       if (!file) return new Response('not found', { status: 404 });
       const etag = `W/"${file.size.toString(16)}-${file.mtime.toString(16)}"`;
+      // A range of the file's first bytes, as the hub answers one (serve.ts).
+      const first = range && /^bytes=0-(\d+)$/.exec(range);
+      if (first) {
+        const bytes = typeof file.text === 'string' ? new TextEncoder().encode(file.text) : file.text;
+        return new Response(bytes.slice(0, Number(first[1]) + 1), { status: 206, headers: { ETag: etag } });
+      }
       const headers = { ETag: etag, 'Content-Length': String(file.size) };
       if (method !== 'HEAD' && hold) await hold;
       return new Response(method === 'HEAD' ? null : file.text, { status: 200, headers });
@@ -314,13 +385,16 @@ describe('EditorPane', () => {
   /** The button named label: by its text or title, else its accessible name (a title with its key). */
   const button = (label: string) => {
     const all = [...host.querySelectorAll<HTMLButtonElement>('button')];
-    return all.find((b) => b.textContent?.trim() === label || b.title === label) ?? all.find((b) => b.getAttribute('aria-label') === label);
+    return (
+      all.find((b) => b.textContent?.trim() === label || b.title === label) ??
+      all.find((b) => b.getAttribute('aria-label') === label || b.querySelector(`:scope > [aria-label="${label}"]`))
+    );
   };
 
   beforeEach(() => {
     file = { text: 'hello', size: 5, mtime: 7000 };
     fileStatus = undefined;
-    fileErrorBody = undefined;
+    fileErrorCode = undefined;
     hold = undefined;
     holdWrite = undefined;
     writes.length = 0;
@@ -336,6 +410,12 @@ describe('EditorPane', () => {
     editor.selections = [];
     editor.revealed = [];
     editor.revealedRanges = [];
+    editor.scrollTop = 0;
+    editor.scrollLeft = 0;
+    editor.lineHeight = 20;
+    editor.cursorPos = { lineNumber: 1, column: 1 };
+    editor.scrollListeners = [];
+    editor.cursorListeners = [];
     editor._decorationSets.clear();
     useTerms.setState({ machines: {} });
     resetViewStates();
@@ -474,7 +554,11 @@ describe('EditorPane', () => {
 
   it('reads the version from the ETag', () => {
     expect(versionOf('W/"1a-ff"')).toEqual({ size: 26, mtime: 255 });
+    // A file changed before 1970, as the hub writes its time.
+    const before1970 = Date.UTC(1969, 6, 20, 20, 17, 40, 250);
+    expect(versionOf(`W/"${(5).toString(16)}-${before1970.toString(16)}"`)).toEqual({ size: 5, mtime: before1970 });
     expect(versionOf('"x"')).toBeUndefined();
+    expect(versionOf('W/"-1-ff"')).toBeUndefined();
   });
 
   it('saves with the version it loaded, and keeps a file changed meanwhile unless told', async () => {
@@ -552,6 +636,48 @@ describe('EditorPane', () => {
     expect(host.querySelector('.files-dirty')).toBeNull();
   });
 
+  // A rename in the explorer moves the editor to the new path (followMove):
+  // its unsaved text goes along and a save writes the new path, also from
+  // text kept for a pane not shown.
+  it('keeps unsaved text across a rename of its file, and saves where the file is now', async () => {
+    resetMoves();
+    useTerms.setState({
+      machines: {
+        m: {
+          terminals: {},
+          layout: {
+            workspaces: [
+              { id: 'w', tabs: [{ root: { view: { id: 'v1', plugin: 'files', kind: 'editor' } }, focused: 'view:v1' }], selected: 0 },
+            ],
+            selected: 0,
+          } as unknown as Layout,
+        },
+      },
+    });
+    try {
+      await render('/home/u/notes.txt');
+      await act(async () => editor.model!.setValue('unsaved edit'));
+      noteMoved('m', '/home/u/notes.txt', '/home/u/renamed.txt');
+      await render('/home/u/renamed.txt');
+      expect(editor.model?.getValue()).toBe('unsaved edit');
+      await act(async () => editor.save!());
+      await flush();
+      expect(writes.at(-1)?.q.get('path')).toBe('/home/u/renamed.txt');
+      // Text kept while the pane is not shown is saved where the file went.
+      await act(async () => editor.model!.setValue('more'));
+      await act(async () => root.unmount());
+      noteMoved('m', '/home/u/renamed.txt', '/home/u/again.txt');
+      const [guard] = unsavedPanes('m', ['view:v1']);
+      expect(guard).toBeDefined();
+      await act(async () => void (await guard!.save()));
+      expect(writes.at(-1)?.q.get('path')).toBe('/home/u/again.txt');
+      root = createRoot(host);
+    } finally {
+      dropEdit('m', 'view:v1');
+      resetMoves();
+    }
+  });
+
   it('edits nothing when view only', async () => {
     useStore.getState().setViewOnly(true);
     await render();
@@ -566,12 +692,112 @@ describe('EditorPane', () => {
     expect((await loadText('m', '/a.bin')).kind).toBe('binary');
     file = { text: new Uint8Array([0xff, 0xfe, 0x41]), size: 3, mtime: 1 };
     expect((await loadText('m', '/a.txt')).kind).toBe('notUtf8');
-    file = { text: 'x', size: 9 << 20, mtime: 1 };
+    file = { text: 'x', size: MAX_SIZE + 1, mtime: 1 };
+    expect(MAX_SIZE).toBe(32 << 20);
     expect((await loadText('m', '/big.log')).kind).toBe('tooLarge');
     file = { text: new Uint8Array([0, 0]), size: 2, mtime: 1 };
     await render('/home/u/a.bin');
     expect(host.textContent).toContain(t('files.binary', { name: 'a.bin' }));
-    expect(host.querySelector('a.btn')?.getAttribute('href')).toContain('download=1');
+    // Through the downloads panel (download.ts), not a link of its own.
+    expect(host.querySelector('a[href*="download=1"]')).toBeNull();
+    const links: string[] = [];
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      links.push(this.getAttribute('href') ?? '');
+    });
+    try {
+      useDownloads.setState({ active: [], history: [] });
+      await act(async () => host.querySelector<HTMLButtonElement>('.files-editor-note button.btn')!.click());
+      expect(links).toHaveLength(1);
+      expect(links[0]).toMatch(/^\/api\/m\/m\/download\?path=%2Fhome%2Fu%2Fa\.bin&dl=/);
+      expect(useDownloads.getState().active.map((x) => x.paths)).toEqual([['/home/u/a.bin']]);
+    } finally {
+      click.mockRestore();
+      useDownloads.setState({ active: [], history: [] });
+    }
+  });
+
+  describe('SQLite databases', () => {
+    const header = new TextEncoder().encode('SQLite format 3\0');
+    /** A database's first page, as SQLite writes it: the header, then binary. */
+    const database = () => new Uint8Array([...header, 0x10, 0x00, 0x01, 0x01, 0x00, 0x40, 0x20, 0x20, ...new Uint8Array(64)]);
+    const setDatabasesOn = (on: boolean) =>
+      useSettings.setState((s) => ({ values: { ...s.values, [`plugins.${DATABASES_PLUGIN}.enabled`]: { value: on, source: 'global' } } }));
+
+    beforeEach(() => definePlugins([{ id: DATABASES_PLUGIN, title: 'databases.title', icon: () => null }]));
+    afterEach(() => {
+      definePlugins([]);
+      useSettings.setState((s) => {
+        const { [`plugins.${DATABASES_PLUGIN}.enabled`]: _, ...values } = s.values;
+        return { values };
+      });
+      vi.restoreAllMocks();
+    });
+
+    it('tells a database from other files that are not text by its header, whatever its name', async () => {
+      file = { text: database(), size: 88, mtime: 1 };
+      expect(await loadText('m', '/home/u/History')).toEqual({ kind: 'binary', sqlite: true });
+      file = { text: new Uint8Array([0x89, 0x50, 0, 1]), size: 4, mtime: 1 };
+      expect(await loadText('m', '/home/u/app.db')).toEqual({ kind: 'binary', sqlite: false });
+    });
+
+    it('reads only the header of a database too large to edit', async () => {
+      file = { text: database(), size: MAX_SIZE + 1, mtime: 1 };
+      expect(await loadText('m', '/home/u/big.sqlite')).toEqual({ kind: 'tooLarge', sqlite: true });
+      expect(fileRequests.map((r) => [r.maxSize, r.range])).toEqual([
+        [String(MAX_SIZE), null],
+        [null, `bytes=0-${header.length - 1}`],
+      ]);
+      file = { text: 'x', size: MAX_SIZE + 1, mtime: 1 };
+      expect(await loadText('m', '/home/u/big.db')).toEqual({ kind: 'tooLarge', sqlite: false });
+    });
+
+    it('turns the editor into the database viewer of the file, in its place', async () => {
+      setDatabasesOn(true);
+      file = { text: database(), size: 88, mtime: 1 };
+      const mutate = vi.spyOn(terms, 'mutate').mockReturnValue(true);
+      await render('/home/u/app.db');
+      expect(host.textContent).toContain(t('files.sqlite', { name: 'app.db' }));
+      expect(host.textContent).not.toContain(t('files.binary', { name: 'app.db' }));
+      expect(button(t('preview.download'))).toBeDefined();
+      const open = button(t('files.openInDatabaseViewer'))!;
+      expect(open.classList.contains('primary')).toBe(true);
+      mutate.mockClear();
+      await act(async () => open.click());
+      expect(mutate).toHaveBeenCalledTimes(1);
+      const before = L.openPane(L.createWorkspace(L.emptyLayout, 'w', 'home', '/home/u'), {
+        view: { id: 'v1', plugin: 'files', kind: 'editor', path: '/home/u/app.db' },
+      });
+      const after = mutate.mock.calls[0][1](before);
+      expect(mutate.mock.calls[0][0]).toBe('m');
+      expect((L.findLeaf(after, 'view:v1') as L.PluginLeaf).view).toEqual({
+        id: 'v1',
+        plugin: DATABASES_PLUGIN,
+        kind: DATABASES_VIEW,
+        source: SQLITE_SOURCE,
+        path: '/home/u/app.db',
+      });
+    });
+
+    it('offers to turn the databases plugin on while it is off, unless view only', async () => {
+      setDatabasesOn(false);
+      file = { text: database(), size: 88, mtime: 1 };
+      await render('/home/u/app.db');
+      expect(host.textContent).toContain(t('files.sqlite', { name: 'app.db' }));
+      expect(host.textContent).toContain(t('files.sqlite.pluginOff'));
+      expect(button(t('files.openInDatabaseViewer'))).toBeUndefined();
+      await act(async () => button(t('files.sqlite.turnOn'))!.click());
+      await flush();
+      expect(useSettings.getState().values[`plugins.${DATABASES_PLUGIN}.enabled`]?.value).toBe(true);
+      expect(button(t('files.openInDatabaseViewer'))).toBeDefined();
+
+      await act(async () => root.unmount());
+      root = createRoot(host);
+      setDatabasesOn(false);
+      useStore.getState().setViewOnly(true);
+      await render('/home/u/app.db');
+      expect(host.textContent).toContain(t('files.sqlite.pluginOff'));
+      expect(button(t('files.sqlite.turnOn'))).toBeUndefined();
+    });
   });
 
   it("marks the lines that differ from the quick diff provider's text", async () => {
@@ -591,17 +817,19 @@ describe('EditorPane', () => {
   it('says a file it cannot read is not readable, rather than opening it empty', async () => {
     fileStatus = 403;
     await render();
-    expect(host.querySelector('.files-editor-note.error')?.textContent).toBe(t('files.error.denied'));
+    expect(host.querySelector('.files-editor-note[data-note="error"] .ui-error-body')?.textContent).toBe(t('files.error.denied'));
     expect(editor.model).toBeUndefined();
     fileStatus = 502;
     expect(await loadText('m', '/a.txt')).toEqual({ kind: 'error', message: t('files.error.transport') });
     fileStatus = 500;
+    fileErrorCode = 'stat';
+    // Its code's text, never the machine's words.
+    expect(await loadText('m', '/a.txt')).toEqual({ kind: 'error', message: t('files.readFailed', { error: t('error.stat') }) });
+    fileErrorCode = undefined;
     expect(await loadText('m', '/a.txt')).toEqual({
       kind: 'error',
-      message: t('files.readFailed', { error: 'lstat: input/output error' }),
+      message: t('files.readFailed', { error: t('failure.unexpected', { code: 'http_500' }) }),
     });
-    fileErrorBody = '';
-    expect(await loadText('m', '/a.txt')).toEqual({ kind: 'error', message: t('files.readFailed', { error: 'HTTP 500' }) });
     expect(writes).toEqual([]);
   });
 
@@ -743,11 +971,42 @@ describe('EditorPane', () => {
       expect(host.querySelector('.files-conflict')).not.toBeNull();
       expect(editor.model?.getValue()).toBe('typed');
     });
+
+    it('stops its 5s checkDisk fallback poller when hub watch pushes the file and restarts if push drops', async () => {
+      await act(async () =>
+        root.render(
+          createElement(EditorPane, {
+            m: 'm',
+            pane: 'view:v-push',
+            view: { id: 'v-push', plugin: 'files', kind: 'editor', path: '/home/u/pushed.txt' },
+            focused: false,
+          }),
+        ),
+      );
+      await advance(0);
+      await advance(0);
+      statRequests.length = 0;
+
+      // Activate push watch for the open file: 5s fallback stops immediately.
+      watchMessage('m', { t: 'watch', path: '/home/u/pushed.txt', state: 'watching' });
+      await advance(CHECK_MS * 4);
+      expect(statRequests).toHaveLength(0);
+
+      // Drop push watch: 5s fallback restarts automatically and detects disk edits.
+      watchMessage('m', { t: 'watch', path: '/home/u/pushed.txt', state: 'polling' });
+      file = { text: 'after drop', size: 10, mtime: 9500 };
+      await advance(CHECK_MS);
+      expect(statRequests.length).toBeGreaterThanOrEqual(1);
+      expect(editor.model?.getValue()).toBe('after drop');
+    });
   });
 
   it('shows media as Quick Look does, without the text editor', async () => {
     await render('/home/u/cat.png');
-    expect(host.querySelector('img')?.getAttribute('src')).toContain('cat.png');
+    // The image is read into the media cache (lib/mediaCache.ts) and shown
+    // from its object URL.
+    expect(host.querySelector('img')?.getAttribute('alt')).toBe('/home/u/cat.png');
+    expect(host.querySelector('img')?.getAttribute('src')).toMatch(/^blob:/);
     expect(host.querySelector('.files-editor-host')).toBeNull();
   });
 
@@ -952,7 +1211,7 @@ describe('EditorPane', () => {
       expect(host.querySelector('.files-md-preview script')).toBeNull();
       // Preview-first did not initialize Monaco.
       expect(createEditor).not.toHaveBeenCalled();
-      expect(button(t('files.markdown.preview'))?.getAttribute('aria-pressed')).toBe('true');
+      expect(button(t('files.markdown.preview'))?.getAttribute('aria-checked')).toBe('true');
 
       // Switch to Split mode: creates Monaco and updates the live preview on edit.
       await act(async () => button(t('files.markdown.split'))!.click());
@@ -994,7 +1253,7 @@ describe('EditorPane', () => {
       await vi.waitFor(() => expect(host.querySelector('.files-md-preview h1')?.textContent).toBe('Toggle'), { timeout: 5000 });
       const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
       const mode = () =>
-        ['preview', 'split', 'source'].find((m) => button(t(`files.markdown.${m}` as never))?.getAttribute('aria-pressed') === 'true');
+        ['preview', 'split', 'source'].find((m) => button(t(`files.markdown.${m}` as never))?.getAttribute('aria-checked') === 'true');
       const root = host.querySelector<HTMLElement>('.files-editor')!;
       const key = (init: KeyboardEventInit = {}) => {
         const ev = new KeyboardEvent('keydown', {
@@ -1063,7 +1322,8 @@ describe('EditorPane', () => {
       expect(preview.querySelector('details summary')?.textContent).toBe('Summary');
       expect([...preview.querySelectorAll('kbd')].map((k) => k.textContent)).toEqual(['Cmd', 'S']);
       const img = preview.querySelector('img')!;
-      expect(img.getAttribute('src')).toBe('/api/m/m/file?path=%2Fhome%2Fu%2Fdocs%2Fdiagram.png');
+      // Read through the media cache (MachineImage): its object URL.
+      await vi.waitFor(() => expect(img.getAttribute('src')).toMatch(/^blob:/));
       expect(img.getAttribute('width')).toBe('200');
       expect(img.getAttribute('onerror')).toBeNull();
       expect(preview.querySelector('script')).toBeNull();
@@ -1087,7 +1347,7 @@ describe('EditorPane', () => {
       );
       await flush();
       await flush();
-      expect(button(t('files.markdown.source'))?.getAttribute('aria-pressed')).toBe('true');
+      expect(button(t('files.markdown.source'))?.getAttribute('aria-checked')).toBe('true');
       expect(host.querySelector('.files-md-preview')).toBeNull();
       expect(editor.selections).toEqual([{ startLineNumber: 3, startColumn: 1, endLineNumber: 4, endColumn: 7 }]);
     });
@@ -1126,6 +1386,168 @@ describe('EditorPane', () => {
         vi.useRealTimers();
       }
     });
+
+    it('synchronizes scroll bidirectionally in Split mode and preserves topLine anchor across mode switches', async () => {
+      const mdLines = [
+        '# Section 1', // 1
+        '', // 2
+        'Intro paragraph.', // 3
+        '', // 4
+        '## Section 2', // 5
+        '', // 6
+        'Middle paragraph.', // 7
+        '', // 8
+        '## Section 3', // 9
+        '', // 10
+        'Closing paragraph.', // 11
+      ];
+      const md = mdLines.join('\n');
+      file = { text: md, size: md.length, mtime: 7000 };
+
+      let nowMs = 5000;
+      const perfNow = vi.spyOn(performance, 'now').mockImplementation(() => nowMs);
+      const rafCallbacks: Array<() => void> = [];
+      const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((cb) => {
+        rafCallbacks.push(() => cb(nowMs));
+        return rafCallbacks.length;
+      });
+      const cancelRafSpy = vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
+
+      const stubPreviewGeometry = (el: HTMLElement) => {
+        Object.defineProperty(el, 'scrollHeight', { value: 1400, configurable: true });
+        Object.defineProperty(el, 'clientHeight', { value: 400, configurable: true });
+        el.getBoundingClientRect = () =>
+          ({ top: 0, bottom: 400, height: 400, width: 600, left: 0, right: 600, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+        for (const block of el.querySelectorAll<HTMLElement>('[data-src-line]')) {
+          const line = Number(block.getAttribute('data-src-line'));
+          const contentTop = (line - 1) * 100; // 100px per source line
+          block.getBoundingClientRect = () =>
+            ({
+              top: contentTop - el.scrollTop,
+              bottom: contentTop + 40 - el.scrollTop,
+              height: 40,
+              width: 600,
+              left: 0,
+              right: 600,
+              x: 0,
+              y: contentTop - el.scrollTop,
+              toJSON: () => ({}),
+            }) as DOMRect;
+        }
+      };
+
+      try {
+        await render('/home/u/sync.md');
+        await vi.waitFor(() => expect(host.querySelector('.files-md-preview h1')?.textContent).toBe('Section 1'), { timeout: 5000 });
+
+        // Switch to Split mode and measure preview geometry.
+        await act(async () => button(t('files.markdown.split'))!.click());
+        await flush();
+        await flush();
+        const previewEl = host.querySelector<HTMLElement>('.files-md-preview')!;
+        stubPreviewGeometry(previewEl);
+
+        // Advance past initial mode-switch suppression lock window (120ms).
+        nowMs += 200;
+
+        // 1. Source -> Preview sync: scroll Monaco to line 5 (scrollTop = 4 * 20 = 80).
+        await act(async () => editor.setScrollTop(80));
+        expect(rafCallbacks.length).toBeGreaterThanOrEqual(1);
+        await act(async () => {
+          const pending = rafCallbacks.splice(0);
+          pending.forEach((fn) => fn());
+        });
+        expect(previewEl.scrollTop).toBeCloseTo(400, 1);
+
+        // 2. Echo suppression: preview scroll event fired immediately after does NOT bounce back to Monaco.
+        await act(async () => void previewEl.dispatchEvent(new Event('scroll')));
+        expect(rafCallbacks).toHaveLength(0);
+        expect(editor.scrollTop).toBe(80);
+
+        // 3. After 120ms lock expires, Preview -> Source sync drives Monaco smoothly to line 9 (top = 800 -> editor scrollTop = 160).
+        nowMs += 200;
+        previewEl.scrollTop = 800;
+        await act(async () => void previewEl.dispatchEvent(new Event('scroll')));
+        expect(rafCallbacks.length).toBeGreaterThanOrEqual(1);
+        await act(async () => {
+          const pending = rafCallbacks.splice(0);
+          pending.forEach((fn) => fn());
+        });
+        expect(editor.scrollTop).toBeCloseTo(160, 1);
+
+        // 4. Mode switch Split -> Preview -> Source preserves topLine anchor (line 9).
+        nowMs += 200;
+        await act(async () => button(t('files.markdown.preview'))!.click());
+        await flush();
+        const previewOnly = host.querySelector<HTMLElement>('.files-md-preview')!;
+        stubPreviewGeometry(previewOnly);
+        // Simulate scrolling in Preview-only mode to line 5 (scrollTop = 400).
+        nowMs += 200;
+        previewOnly.scrollTop = 400;
+        await act(async () => void previewOnly.dispatchEvent(new Event('scroll')));
+
+        // Switch Preview -> Source: Monaco aligns immediately to line 5 (scrollTop = 80).
+        await act(async () => button(t('files.markdown.source'))!.click());
+        await flush();
+        expect(editor.scrollTop).toBeCloseTo(80, 1);
+
+        // Unmount flushes Markdown state to Tier 2 so reopening in a new pane restores mode & topLine.
+        await act(async () => root.unmount());
+        expect(docViewState.getTier2('m', '/home/u/sync.md', 'markdown')).toMatchObject({
+          mode: 'source',
+          topLine: 5,
+        });
+      } finally {
+        perfNow.mockRestore();
+        rafSpy.mockRestore();
+        cancelRafSpy.mockRestore();
+      }
+    });
+
+    it('restores code scroll and cursor from Tier 2 after pane close and reopen in a new pane', async () => {
+      const lines = Array.from({ length: 40 }, (_, i) => `const line_${i + 1} = ${i + 1};`).join('\n');
+      file = { text: lines, size: lines.length, mtime: 7000 };
+      await render('/home/u/tier2.ts');
+
+      // Simulate scrolling and moving cursor in pane v1, then closing pane v1.
+      editor.savedState = {
+        cursorState: [{ inSelectionMode: false, selectionStart: { lineNumber: 22, column: 6 }, position: { lineNumber: 22, column: 6 } }],
+        viewState: { scrollTop: 420, scrollLeft: 18 },
+        contributionsState: {},
+      };
+      await act(async () => root.unmount());
+      expect(docViewState.getTier2('m', '/home/u/tier2.ts', 'code')).toEqual({
+        kind: 'code',
+        scrollTop: 420,
+        scrollLeft: 18,
+        line: 22,
+        col: 6,
+      });
+
+      // Reopen the same file in a DIFFERENT pane id (`view:v2`): Tier 1 misses, Tier 2 restores scroll & cursor!
+      editor.savedState = undefined;
+      editor.restoredStates = [];
+      editor.positions = [];
+      editor.scrollTop = 0;
+      editor.scrollLeft = 0;
+      root = createRoot(host);
+      await act(async () =>
+        root.render(
+          createElement(EditorPane, {
+            m: 'm',
+            pane: 'view:v2',
+            view: { id: 'v2', plugin: 'files', kind: 'editor', path: '/home/u/tier2.ts' },
+            focused: true,
+          }),
+        ),
+      );
+      await flush();
+      await flush();
+
+      expect(editor.scrollTop).toBe(420);
+      expect(editor.scrollLeft).toBe(18);
+      expect(editor.positions).toEqual([{ lineNumber: 22, column: 6 }]);
+    });
   });
 
   describe('remote file performance & tab-switch caching', () => {
@@ -1160,7 +1582,7 @@ describe('EditorPane', () => {
       // Single GET with max_size — zero HEAD round-trips!
       expect(fileRequests).toHaveLength(1);
       expect(fileRequests[0].method).toBe('GET');
-      expect(fileRequests[0].maxSize).toBe(String(8 << 20));
+      expect(fileRequests[0].maxSize).toBe(String(MAX_SIZE));
       expect(editor.model?.getValue()).toBe('cached content');
 
       // Switch away (unmount) and return (remount): NO "Loading…" and NO extra /file fetch!
@@ -1250,7 +1672,7 @@ describe('EditorPane', () => {
 
     it('shows a folder notice with Show in Explorer when /file reports a directory', async () => {
       fileStatus = 400;
-      fileErrorBody = 'is a directory\n';
+      fileErrorCode = 'is_dir';
       await render('/home/u/configs');
       expect(host.textContent).toContain(t('files.isDir', { name: 'configs' }));
       expect(button(t('files.reveal'))).toBeDefined();
@@ -1302,7 +1724,7 @@ describe('EditorPane', () => {
       await render('/home/u/doc.md');
       await vi.waitFor(() => expect(host.querySelector('.files-md-preview h1')?.textContent).toBe('Switched Markdown'), { timeout: 5000 });
       expect(createEditor).not.toHaveBeenCalled();
-      expect(button(t('files.markdown.preview'))?.getAttribute('aria-pressed')).toBe('true');
+      expect(button(t('files.markdown.preview'))?.getAttribute('aria-checked')).toBe('true');
     });
 
     it('mounts Monaco when reloading after an initial read error (both text and missing file)', async () => {
@@ -1310,7 +1732,7 @@ describe('EditorPane', () => {
       vi.mocked(createEditor).mockClear();
       fileStatus = 500;
       await render('/home/u/flaky.ts');
-      expect(host.querySelector('.files-editor-note.error')).not.toBeNull();
+      expect(host.querySelector('.files-editor-note[data-note="error"]')).not.toBeNull();
       expect(createEditor).not.toHaveBeenCalled();
 
       // Reload succeeds with text: Monaco mounts and displays it.
@@ -1400,7 +1822,7 @@ describe('EditorPane', () => {
       await act(async () => root.unmount());
       root = createRoot(host);
       await render('/home/u/doc.md');
-      expect(button(t('files.markdown.source'))?.getAttribute('aria-pressed')).toBe('true');
+      expect(button(t('files.markdown.source'))?.getAttribute('aria-checked')).toBe('true');
       expect(editor.model?.getValue()).toBe('# Edited\n');
       expect(host.querySelector('.files-dirty')).not.toBeNull();
       // Save button works and writes the edited content.
@@ -1673,5 +2095,78 @@ describe('eolOf', () => {
     expect(eolOf('a\r\nb\n')).toBe('\n');
     expect(eolOf('a\r\nb\r\nc\n')).toBe('\r\n');
     expect(eolOf('a\rb\r')).toBe('\r\n');
+  });
+});
+
+describe('loadText & EditorPane fetch abort on rapid file switching', () => {
+  it('passes AbortSignal to fetch and aborts stale in-flight cold loads when switching files rapidly', async () => {
+    const seen: Array<{ path: string; signal?: AbortSignal }> = [];
+    const resolvers = new Map<string, () => void>();
+    vi.stubGlobal('fetch', (input: string, init?: RequestInit) => {
+      const url = new URL(input, 'http://x');
+      const path = url.searchParams.get('path') ?? '';
+      seen.push({ path, signal: init?.signal ?? undefined });
+      return new Promise<Response>((resolve, reject) => {
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+        if (init?.signal?.aborted) return onAbort();
+        init?.signal?.addEventListener('abort', onAbort, { once: true });
+        resolvers.set(path, () => {
+          init?.signal?.removeEventListener('abort', onAbort);
+          resolve(new Response(`content of ${path}\n`, { status: 200, headers: { ETag: 'W/"10-100"' } }));
+        });
+      });
+    });
+
+    // 1. Direct loadText respects caller AbortSignal.
+    const directAc = new AbortController();
+    const directP = loadText('m', '/direct.txt', directAc.signal);
+    directAc.abort();
+    await expect(directP).rejects.toThrow(/Aborted/);
+
+    // 2. Rapidly switching EditorPane from /big1.txt to /big2.txt aborts /big1.txt's fetch cleanly.
+    const host2 = document.createElement('div');
+    document.body.append(host2);
+    const root2 = createRoot(host2);
+    try {
+      await act(async () =>
+        root2.render(
+          createElement(EditorPane, {
+            m: 'm',
+            pane: 'view:switch',
+            view: { id: 'switch', plugin: 'files', kind: 'editor', path: '/big1.txt' },
+            focused: true,
+          }),
+        ),
+      );
+      await act(settle);
+      const firstReq = seen.find((s) => s.path === '/big1.txt');
+      expect(firstReq?.signal).toBeDefined();
+      expect(firstReq?.signal?.aborted).toBe(false);
+
+      // Switch to /big2.txt before /big1.txt resolves.
+      await act(async () =>
+        root2.render(
+          createElement(EditorPane, {
+            m: 'm',
+            pane: 'view:switch',
+            view: { id: 'switch', plugin: 'files', kind: 'editor', path: '/big2.txt' },
+            focused: true,
+          }),
+        ),
+      );
+      await act(settle);
+      expect(firstReq?.signal?.aborted).toBe(true);
+
+      const secondReq = seen.find((s) => s.path === '/big2.txt');
+      expect(secondReq?.signal?.aborted).toBe(false);
+      resolvers.get('/big2.txt')?.();
+      await act(settle);
+      await act(settle);
+      expect(editor.model?.getValue()).toBe('content of /big2.txt\n');
+    } finally {
+      await act(async () => root2.unmount());
+      host2.remove();
+      resetViewStates();
+    }
   });
 });

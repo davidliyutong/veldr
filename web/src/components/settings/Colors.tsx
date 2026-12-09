@@ -7,6 +7,7 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronRight, RotateCcw } from 'lucide-react';
 import { hasMessage, t, type MessageKey } from '../../i18n';
+import { usePersistentState } from '../../lib/persistentState';
 import { colors } from '../../prefs';
 import { resetSetting, setSetting, useSettings, type SettingDef } from '../../settings';
 import { ansiNames, schemeColors } from '../../terminal/schemes';
@@ -38,7 +39,9 @@ export function ThemeColors({
   const values = useSettings((s) => s.values);
   const current = String(values[scheme.key]?.value ?? 'default');
   const own = colorKeys(theme).filter((k) => values[k] && values[k].source !== 'default');
-  const [open, setOpen] = useState(own.length > 0);
+  // Folded: its count of own colors says whether there is anything to see.
+  // Kept for the next visit, per theme.
+  const [open, setOpen] = usePersistentState(`settings.colors.${theme}`, false);
   const c = colors(theme);
   const base = schemeColors(current, theme);
   const locked = !!values[scheme.key]?.locked;

@@ -8,7 +8,8 @@ import { loadPref, savePref } from '../../state/store';
 import { dispatchNotification } from '../../notify';
 import { settingValue } from '../../settings';
 import { storage } from '../../brand';
-import { failureCode, jsonBody } from '../../lib/pluginApi';
+import { ApiError, ClientCode, apiFailure, codeText, failureCode, jsonBody, jsonInit } from '../../lib/api';
+import { onReconnect } from '../../lib/reconnect';
 import { alertText, type CostReport, type SessionUsage, type UsageAlert, type UsageSnapshot } from './model';
 
 /** The panel shows the overview or one service (its id). */
@@ -195,13 +196,25 @@ export async function fetchSnapshot(watch = false): Promise<void> {
 }
 
 /** Asks the hub to poll now; an error code when it refuses. */
+/** Reads Antigravity with agy on machine m once, in the next poll (the
+ * user confirmed what agy does to its sign-in); the error code, if any. */
+export async function agyReadNow(m: string): Promise<string | undefined> {
+  try {
+    const r = await fetch(`/api/m/${encodeURIComponent(m)}/p/usage/agy-read`, { method: 'POST' });
+    if (r.ok) return undefined;
+    return codeText(failureCode(r, await jsonBody(r)));
+  } catch {
+    return codeText(ClientCode.Network);
+  }
+}
+
 export async function refreshNow(): Promise<string | undefined> {
   try {
     const r = await fetch('/api/p/usage/refresh', { method: 'POST' });
     if (r.ok) return undefined;
     return failureCode(r, await jsonBody(r));
   } catch {
-    return 'network';
+    return ClientCode.Network;
   }
 }
 
@@ -239,7 +252,7 @@ export async function fetchCost(): Promise<void> {
       useUsage.setState({ cost: { ...cur, generatedAt: Math.floor(Date.now() / 1000) }, costLoading: false });
       return;
     }
-    if (!r.ok) throw new Error(`http_${r.status}`);
+    if (!r.ok) throw apiFailure(r, await jsonBody(r));
     const etag = r.headers?.get('ETag') ?? undefined;
     const cost = (await r.json()) as CostReport;
     if (seq !== costSeq || ac.signal.aborted) return;
@@ -248,9 +261,21 @@ export async function fetchCost(): Promise<void> {
     useUsage.setState({ cost, costLoading: false });
   } catch (e) {
     if (seq !== costSeq || ac.signal.aborted) return;
-    useUsage.setState({ costLoading: false, costError: e instanceof Error ? e.message : 'failed' });
+    useUsage.setState({ costLoading: false, costError: e instanceof ApiError ? e.code : ClientCode.Network });
   } finally {
     if (costAbort === ac) costAbort = undefined;
+  }
+}
+
+/** Whether machine m has a saved DeepSeek key file; undefined on error or older hub. */
+export async function getDeepseekKeyStatus(m: string, signal?: AbortSignal): Promise<boolean | undefined> {
+  try {
+    const r = await fetch(`/api/m/${encodeURIComponent(m)}/p/usage/deepseek-key`, { cache: 'no-store', signal });
+    if (!r.ok) return undefined;
+    const body = (await jsonBody(r)) as { saved?: unknown } | undefined;
+    return typeof body?.saved === 'boolean' ? body.saved : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -258,14 +283,16 @@ export async function fetchCost(): Promise<void> {
  * code when it fails. */
 export async function setDeepseekKey(m: string, key: string): Promise<string | undefined> {
   try {
-    const r = await fetch(`/api/m/${encodeURIComponent(m)}/p/usage/deepseek-key`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ key }),
-    });
+    const r = await fetch(`/api/m/${encodeURIComponent(m)}/p/usage/deepseek-key`, jsonInit('PUT', { key }));
     if (r.ok) return undefined;
     return failureCode(r, await jsonBody(r));
   } catch {
-    return 'network';
+    return ClientCode.Network;
   }
 }
+
+onReconnect(() => {
+  const st = useUsage.getState();
+  if (st.snapshot) void fetchSnapshot();
+  if (st.cost && costStale()) void fetchCost();
+});

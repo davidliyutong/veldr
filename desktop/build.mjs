@@ -9,7 +9,9 @@ await build({
   minifySyntax: true,
   platform: 'node',
   target: 'node22',
-  external: ['electron'],
+  // ws (the WSS client to hubs) tries these optional native modules and
+  // falls back to JavaScript without them; they are never bundled.
+  external: ['electron', 'bufferutil', 'utf-8-validate'],
 });
 
 // Sandboxed preloads may require only a few electron modules, so bundle

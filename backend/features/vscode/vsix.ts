@@ -1,9 +1,8 @@
 // A VSIX identified by what it holds: the names and contents of its files,
 // not the zip's metadata (times), so that a rebuilt but identical bridge
-// extension is not installed again on every machine. The same digest as
-// the Go hub's (vsixContentHash, before this hub replaced it), so that
-// the marker a machine keeps (`.<bridge>-<hash>`) holds whichever hub
-// installed it.
+// extension is not installed again on every machine. The digest names the
+// marker a machine keeps (`.<bridge>-<hash>`), so its computation stays as
+// it is: another would not find the markers machines have.
 import { createHash } from 'node:crypto';
 import { inflateRawSync } from 'node:zlib';
 
@@ -50,7 +49,7 @@ function entries(b: Buffer): Entry[] | null {
   return out;
 }
 
-/** An entry's contents; null when it cannot be read (Go skips it). */
+/** An entry's contents; null when it cannot be read (the hash skips it). */
 function contents(b: Buffer, e: Entry): Buffer | null {
   const p = e.local;
   if (p + 30 > b.length || b.readUInt32LE(p) !== LOCAL) return null;

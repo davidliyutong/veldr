@@ -14,9 +14,13 @@ import { setLocale, t } from '../i18n';
 import { AiPage } from '../ai/AiPage';
 import { ModelChecklist } from '../ai/ModelChecklist';
 import { ModelPicker } from '../ai/ModelPicker';
-import { ProviderError, providerErrorText, providersMessage, useProviders } from '../ai/providers';
+import { ProviderError, providerErrorText, providersApi, providersMessage, useProviders } from '../ai/providers';
+import { registerProviderPanel } from '../ai/panels';
+import { StatusBadge } from '../ui';
 import type { ProviderView, ProvidersResponse } from '../ai/types';
 import { useSettings } from '../settings';
+import { isItem, useMenu } from '../contextMenu';
+import { useDialog } from '../dialog';
 import { useStore } from '../state/store';
 import { settle } from './fakeTerms';
 
@@ -41,6 +45,8 @@ const api = (o: Partial<ProviderView> & { id: string }): ProviderView => ({
 });
 
 beforeEach(() => {
+  // The page's tab and the provider open are remembered: each test starts afresh.
+  localStorage.clear();
   setLocale('en');
   calls = [];
   list = {
@@ -124,21 +130,44 @@ const flush = async () => {
 };
 
 describe('ModelChecklist', () => {
-  it('shows every model with an empty list, keeps one shown, and checking all goes back to empty', async () => {
+  it('takes a range of boxes with Shift, from the last one clicked, on or off as the box clicked', async () => {
+    const onChange = vi.fn();
+    const models = ['a', 'b', 'c', 'd', 'e'].map((id) => ({ id }));
+    await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['a'], onChange })));
+    const box = (id: string) => host.querySelector<HTMLInputElement>(`[data-model="${id}"] input[type=checkbox]`)!;
+    await act(async () => box('b').click());
+    expect(onChange).toHaveBeenLastCalledWith(['a', 'b']);
+    await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['a', 'b'], onChange })));
+    await act(async () => void box('d').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true })));
+    expect(onChange).toHaveBeenLastCalledWith(['a', 'b', 'c', 'd']);
+    // Unticking with Shift takes the range out.
+    await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['a', 'b', 'c', 'd'], onChange })));
+    await act(async () => void box('b').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true })));
+    expect(onChange).toHaveBeenLastCalledWith(['a']);
+  });
+
+  it('shows every model with an empty list, keeps one shown as saved, and shows later models only by its switch', async () => {
     const onChange = vi.fn();
     const models = [{ id: 'a' }, { id: 'b' }];
     await act(async () => root.render(createElement(ModelChecklist, { models, visible: [], onChange })));
     const boxes = () => Array.from(host.querySelectorAll<HTMLInputElement>('input[type=checkbox]'));
+    const follow = () => host.querySelector<HTMLButtonElement>('.model-checklist-follow [role=switch]')!;
     expect(boxes().every((b) => b.checked)).toBe(true);
+    expect(follow().getAttribute('aria-checked')).toBe('true');
     await act(async () => boxes()[0]!.click());
     expect(onChange).toHaveBeenLastCalledWith(['b']);
     await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['b'], onChange })));
+    expect(follow().getAttribute('aria-checked')).toBe('false');
+    // Hiding the last one is refused on the spot: the boxes stay as saved.
+    const calls = onChange.mock.calls.length;
     await act(async () => boxes()[1]!.click());
     expect(host.textContent).toContain(t('aiProviders.models.keepOne'));
+    expect(onChange.mock.calls.length).toBe(calls);
+    expect(boxes().map((b) => b.checked)).toEqual([false, true]);
+    // Checking every model names them: later ones stay hidden until the switch says otherwise.
     await act(async () => boxes()[0]!.click());
-    expect(onChange).toHaveBeenLastCalledWith(['a']);
-    await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['a'], onChange })));
-    await act(async () => boxes()[1]!.click());
+    expect(onChange).toHaveBeenLastCalledWith(['a', 'b']);
+    await act(async () => follow().click());
     expect(onChange).toHaveBeenLastCalledWith([]);
   });
 });
@@ -172,11 +201,70 @@ describe('ModelPicker', () => {
   });
 });
 
+describe('purposes', () => {
+  it('says why a value is not offered', async () => {
+    list.providers[0] = api({ id: 'work', name: 'Work', enabled: false });
+    await act(async () => useProviders.getState().load());
+    await act(async () => root.render(createElement(ModelPicker, { purpose: list.purposes[0]!, value: 'work/gpt-5', onChange: () => {} })));
+    await flush();
+    await act(async () => (host.querySelector('.picker-button') as HTMLButtonElement).click());
+    const rows = Array.from(document.querySelectorAll('.picker [role=option]')).map((r) => r.textContent ?? '');
+    expect(rows.find((r) => r.includes('gpt-5'))).toContain(t('aiProviders.ready.providerOff', { provider: 'Work' }));
+  });
+
+  it('adds a typed model to its provider only through an item that says so', async () => {
+    await act(async () => useProviders.getState().load());
+    const onChange = vi.fn();
+    await act(async () =>
+      root.render(createElement(ModelPicker, { purpose: list.purposes[0]!, value: 'work/gpt-5-mini', canAdd: true, onChange })),
+    );
+    await flush();
+    await act(async () => (host.querySelector('.picker-button') as HTMLButtonElement).click());
+    const input = document.querySelector<HTMLInputElement>('.picker input')!;
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      set.call(input, 'my-model');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const add = Array.from(document.querySelectorAll<HTMLElement>('.picker [role=option]')).find((r) =>
+      r.textContent?.includes(t('aiProviders.picker.addUse', { model: 'my-model', provider: 'Work' })),
+    );
+    expect(add).toBeTruthy();
+    expect(calls.some((c) => c.method === 'PATCH')).toBe(false);
+    await act(async () => add!.click());
+    await flush();
+    expect(onChange).toHaveBeenCalledWith('work/my-model');
+    expect(calls.find((c) => c.method === 'PATCH')).toMatchObject({ url: '/api/p/providers/work', body: { manualModels: ['my-model'] } });
+  });
+
+  it('says on each row whether its choice can run, and Back from its provider returns to it', async () => {
+    useSettings.setState({ values: { 'purpose.ai.commit': { value: 'work/gpt-5-mini', source: 'global' } } });
+    list.providers[0] = api({ id: 'work', name: 'Work', enabled: false });
+    useStore.getState().openSettings({ page: 'aiproviders', row: 'purpose.ai.commit' });
+    await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 0, section: () => null })));
+    await flush();
+    const row = () => host.querySelector('.ai-purpose[data-key="purpose.ai.commit"]')!;
+    expect(row().getAttribute('data-ready')).toBe('attention');
+    expect(row().textContent).toContain(t('aiProviders.ready.providerOff', { provider: 'Work' }));
+    await act(async () => row().querySelector<HTMLButtonElement>('.ai-purpose-provider')!.click());
+    expect(host.querySelector('[data-provider-page="work"]')).not.toBeNull();
+    const back = host.querySelector<HTMLButtonElement>('[data-action="back"]')!;
+    expect(back.textContent).toContain(t('aiProviders.purposes.backTo'));
+    await act(async () => back.click());
+    expect(row()).not.toBeNull();
+  });
+});
+
 describe('AiPage', () => {
   it('lists the providers with their switches, adds an endpoint with its key, and never shows a key', async () => {
     await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 0, section: () => null })));
     await flush();
-    expect(Array.from(host.querySelectorAll('.provider-row')).map((r) => r.getAttribute('data-provider'))).toEqual(['work', 'claude']);
+    // Grouped: the agents, then the APIs (by name), then this computer's.
+    expect(Array.from(host.querySelectorAll('.provider-row')).map((r) => r.getAttribute('data-provider'))).toEqual(['claude', 'work']);
+    expect(Array.from(host.querySelectorAll('.provider-rows .settings-group')).map((h) => h.textContent)).toEqual([
+      t('aiProviders.group.agent'),
+      t('aiProviders.group.api'),
+    ]);
     const sw = host.querySelector('.provider-row[data-provider=work] [role=switch]') as HTMLButtonElement;
     await act(async () => sw.click());
     expect(calls.find((c) => c.method === 'PATCH')).toMatchObject({ url: '/api/p/providers/work', body: { enabled: false } });
@@ -209,6 +297,36 @@ describe('AiPage', () => {
     }
   });
 
+  it("offers a row's actions in its menu: open, turn off, and remove for an administrator", async () => {
+    useSettings.setState({ level: 'admin' });
+    await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 0, section: () => null })));
+    await flush();
+    const row = host.querySelector<HTMLElement>('.provider-row[data-provider=work]')!;
+    await act(async () => void row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(items.map((i) => i.label)).toEqual([t('ui.row.open'), t('ui.row.turnOff'), t('aiProviders.remove')]);
+    await act(async () => items[1].run!());
+    expect(calls.find((c) => c.method === 'PATCH')).toMatchObject({ url: '/api/p/providers/work', body: { enabled: false } });
+    void items[2].run!();
+    await flush();
+    const req = useDialog.getState().current as { kind: string; resolve(ok: boolean): void };
+    expect(req.kind).toBe('confirm');
+    useDialog.setState({ current: undefined });
+    await act(async () => req.resolve(true));
+    await flush();
+    expect(calls.find((c) => c.method === 'DELETE')).toMatchObject({ url: '/api/p/providers/work' });
+    // An operator's menu has no Remove.
+    useSettings.setState({ level: 'operate' });
+    await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 1, section: () => null })));
+    await act(
+      async () =>
+        void host
+          .querySelector<HTMLElement>('.provider-row')!
+          .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })),
+    );
+    expect((useMenu.getState().menu?.entries ?? []).filter(isItem).map((i) => i.label)).not.toContain(t('aiProviders.remove'));
+  });
+
   it("opens at a purpose's row on the purposes tab, and an operator is told who adds providers", async () => {
     useSettings.setState({ level: 'operate' });
     useStore.getState().openSettings({ page: 'aiproviders', row: 'purpose.ai.commit' });
@@ -218,7 +336,7 @@ describe('AiPage', () => {
     expect(host.querySelector('.ai-purpose[data-key="purpose.chat.claude"]')).toBeTruthy();
     useStore.getState().openSettings({ page: 'aiproviders', row: 'provider:work' });
     await flush();
-    expect(host.querySelector('.ai-provider-page[data-provider=work]')).toBeTruthy();
+    expect(host.querySelector('[data-provider-page=work]')).toBeTruthy();
     // An operator neither adds nor removes, nor edits the endpoint.
     expect(Array.from(host.querySelectorAll('button')).some((b) => b.textContent?.includes(t('aiProviders.remove')))).toBe(false);
   });
@@ -228,7 +346,7 @@ describe('AiPage', () => {
     await flush();
     useStore.getState().openSettings({ page: 'aiproviders', row: 'provider:work' });
     await flush();
-    const boxes = () => host.querySelectorAll('.ai-provider-models input[type=checkbox]');
+    const boxes = () => host.querySelectorAll('[data-provider-models] input[type=checkbox]');
     expect(boxes().length).toBeGreaterThan(0);
     const reads = () => calls.filter((c) => c.method === 'GET' && c.url.endsWith('/work/models')).length;
     expect(reads()).toBe(1);
@@ -266,10 +384,79 @@ describe('AiPage', () => {
 
 describe('providerErrorText', () => {
   it('says the code, the provider and model, and what the provider said', () => {
-    const e = new ProviderError('auth_failed', 'HTTP 401', { provider: 'work', model: 'gpt-5', status: 401, message: 'Incorrect API key' });
+    const e = new ProviderError('auth_failed', 'HTTP 401', { id: 'work', model: 'gpt-5', status: 401 }, 'Incorrect API key');
     const text = providerErrorText(e, { names: (id) => (id === 'work' ? 'Work' : id) });
-    expect(text).toContain(t('aiProviders.error.auth_failed'));
-    expect(text).toContain('(Work · gpt-5)');
-    expect(text).toContain('HTTP 401: Incorrect API key');
+    expect(text).toBe(
+      t('failure.withDetail', { text: `${t('aiProviders.error.auth_failed')} (Work · gpt-5)`, detail: 'HTTP 401: Incorrect API key' }),
+    );
+    // The endpoint's own code when it gave no message.
+    expect(providerErrorText(new ProviderError('rate_limited', 'HTTP 429', { id: 'p', status: 429, code: 'rate_limit_error' }))).toBe(
+      t('failure.withDetail', { text: `${t('aiProviders.error.rate_limited')} (p)`, detail: 'HTTP 429: rate_limit_error' }),
+    );
+    // Structured CLI version detail without HTTP status (e.g. version_unsupported).
+    expect(
+      providerErrorText(
+        new ProviderError(
+          'version_unsupported',
+          'version_unsupported',
+          { id: 'claude', model: 'haiku' },
+          'detected=2.0.50 required>=2.1.0',
+        ),
+      ),
+    ).toBe(
+      t('failure.withDetail', {
+        text: `${t('aiProviders.error.version_unsupported')} (claude · haiku)`,
+        detail: 'detected=2.0.50 required>=2.1.0',
+      }),
+    );
+    // Whitespace-only detail does not mask provider code.
+    expect(
+      providerErrorText(new ProviderError('rate_limited', 'HTTP 429', { id: 'p', status: 429, code: 'rate_limit_error' }, '   ')),
+    ).toBe(t('failure.withDetail', { text: `${t('aiProviders.error.rate_limited')} (p)`, detail: 'HTTP 429: rate_limit_error' }));
+  });
+
+  it('reads the answer’s provider and detail', async () => {
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(
+          JSON.stringify({
+            error: 'quota_exceeded',
+            message: 'HTTP 402',
+            detail: 'Your credit balance is too low',
+            provider: { id: 'work', status: 402 },
+          }),
+          { status: 502 },
+        ),
+    );
+    const e = await providersApi.test('work').catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(ProviderError);
+    expect(e).toMatchObject({
+      code: 'quota_exceeded',
+      detail: 'Your credit balance is too low',
+      provider: { id: 'work', status: 402 },
+      status: 502,
+    });
+    vi.unstubAllGlobals();
+  });
+});
+
+describe('a provider row’s status', () => {
+  it('is what the panels of its type put there (the chats: no connected machine has the agent)', async () => {
+    const off = registerProviderPanel({
+      id: 'test.reach',
+      type: 'agent',
+      component: () => null,
+      rowStatus: ({ provider }) => createElement(StatusBadge, { status: 'unavailable', 'data-reach': provider.id, children: 'nowhere' }),
+    });
+    try {
+      await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 0, section: () => null })));
+      await flush();
+      const badge = host.querySelector('.provider-row[data-provider=claude] [data-reach=claude]');
+      expect(badge?.getAttribute('data-status')).toBe('unavailable');
+      expect(host.querySelector('.provider-row[data-provider=work] [data-reach]')).toBeNull();
+    } finally {
+      off();
+    }
   });
 });

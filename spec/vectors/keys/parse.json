@@ -1,5 +1,5 @@
 {
-  "description": "Key sequences as written in keybindings and their canonical form (modifiers cmd, ctrl, alt, shift; US-layout key names), or why they are refused. Run by backend/kernel/config/keybindings and web/src/__tests__/keys.test.ts.",
+  "description": "Key sequences as written in keybindings and their canonical form (modifiers cmd, ctrl, alt, shift; US-layout key names), or why they are refused. A modifier alone is a gesture: held (\"alt\") or tapped twice (\"alt alt\"), with no other stroke. Run by backend/kernel/config/keybindings and web/src/__tests__/keys.test.ts.",
   "cases": [
     { "input": "ctrl+b c", "key": "ctrl+b c" },
     { "input": "Ctrl+B  C", "key": "ctrl+b c" },
@@ -38,6 +38,13 @@
     { "input": "cmd+.", "key": "cmd+period" },
     { "input": "cmd+/", "key": "cmd+slash" },
     { "input": "ctrl+\\", "key": "ctrl+backslash" },
+    { "input": "alt", "key": "alt" },
+    { "input": "Option", "key": "alt" },
+    { "input": "opt opt", "key": "alt alt" },
+    { "input": "meta", "key": "cmd" },
+    { "input": "Command  command", "key": "cmd cmd" },
+    { "input": "control", "key": "ctrl" },
+    { "input": "shift shift", "key": "shift shift" },
     { "input": "", "error": "empty" },
     { "input": "   ", "error": "empty" },
     { "input": "ctrl+", "error": "empty" },
@@ -51,6 +58,11 @@
     { "input": "ctrl+f25", "error": "key" },
     { "input": "ctrl+é", "error": "key" },
     { "input": "ctrl+ab", "error": "key" },
+    { "input": "alt ctrl", "error": "gesture" },
+    { "input": "alt alt alt", "error": "gesture" },
+    { "input": "ctrl+k alt", "error": "gesture" },
+    { "input": "alt ctrl+k", "error": "gesture" },
+    { "input": "ctrl+alt", "error": "key" },
     { "input": "ctrl+a b c d e", "error": "length" }
   ]
 }

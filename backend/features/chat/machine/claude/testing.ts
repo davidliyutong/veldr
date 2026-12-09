@@ -5,11 +5,11 @@
 // of the same recordings (testdata/golden). Nothing here reads a home
 // directory but the temporary ones it makes.
 import { afterAll, beforeAll } from 'bun:test';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:net';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as chat from '#shared/proto/chatproto/index.ts';
+import { tempDir as runTempDir } from '#shared/testdata/tempdir.ts';
 import { AgentProcesses } from '../agentproc.ts';
 import { planOption, OPTION_ALLOW_ONCE, OPTION_ALLOW_SESSION, OPTION_REJECT_ONCE } from '../adapter.ts';
 import type { PermissionAnswer, PermissionRequest, QuestionAnswer, QuestionRequest, Session, Sink, StartParams } from '../adapter.ts';
@@ -56,8 +56,8 @@ export interface Script {
 }
 
 /** A temporary directory without links in its path, short (unix socket
- * paths are short on macOS). */
-export const tempDir = (prefix: string): string => realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+ * paths are short on macOS), removed when the test run ends. */
+export const tempDir = (prefix: string): string => realpathSync(runTempDir(prefix));
 
 /** Gives the test process a temporary home while a test file runs: the SDK
  * runs in it, and nothing of it may read the user's own ~/.claude. */
@@ -172,8 +172,9 @@ export function prepare(lines: FixtureLine[]): ScriptLine[] {
   return out;
 }
 
-/** Go's zero chat, which the Go tests' sink updates. */
-const zeroChat = (): chat.Chat => ({
+/** The empty chat a test's sink starts with, which the adapter's updates
+ * fill. */
+const emptyChat = (): chat.Chat => ({
   id: '',
   kind: '',
   title: '',
@@ -181,8 +182,8 @@ const zeroChat = (): chat.Chat => ({
   sessionId: '',
   state: '',
   status: '',
-  created: '0001-01-01T00:00:00Z',
-  updated: '0001-01-01T00:00:00Z',
+  created: '',
+  updated: '',
   seq: 0,
   seen: 0,
   capabilities: {
@@ -208,7 +209,7 @@ export class Host implements Sink {
   readonly modes: string[] = [];
   readonly perms: PermissionRequest[] = [];
   readonly questions: QuestionRequest[] = [];
-  chat = zeroChat();
+  chat = emptyChat();
   readonly permAns = new Map<string, PermissionAnswer>();
   readonly questAns = new Map<string, QuestionAnswer>();
 
@@ -532,8 +533,8 @@ export async function replay(
 }
 
 /** What the host got, as the golden files have it: the events without
- * their times, the permissions and questions in Go's member names, the
- * chat with its first three commands. */
+ * their times, the permissions and questions, the chat with its first
+ * three commands. */
 export function goldenOf(r: FakeRun): { events: unknown[]; permissions: unknown[]; questions: unknown[]; chat: unknown } {
   const json = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
   const events = r.host.events.map((e) => {
@@ -544,8 +545,8 @@ export function goldenOf(r: FakeRun): { events: unknown[]; permissions: unknown[
   if (c.commands) c.commands = c.commands.slice(0, 3);
   return {
     events,
-    permissions: r.host.perms.map((p) => json({ Kind: p.kind, ToolCall: p.toolCall, Options: p.options, Parent: p.parent })),
-    questions: r.host.questions.map((q) => json({ Questions: q.questions, ToolCall: q.toolCall, Parent: q.parent })),
+    permissions: r.host.perms.map((p) => json({ kind: p.kind, toolCall: p.toolCall, options: p.options, parent: p.parent })),
+    questions: r.host.questions.map((q) => json({ questions: q.questions, toolCall: q.toolCall, parent: q.parent })),
     chat: c,
   };
 }
@@ -554,7 +555,7 @@ export function goldenOf(r: FakeRun): { events: unknown[]; permissions: unknown[
 export function golden(name: string): { events: unknown[]; permissions: unknown[]; questions: unknown[]; chat: unknown; err?: string } {
   const g = JSON.parse(readFileSync(join(GOLDEN, name.replace(/\.jsonl$/, '') + '.golden.json'), 'utf8')) as Msg;
   return {
-    events: (g.events as unknown[] | null) ?? [],
+    events: g.events as unknown[],
     permissions: (g.permissions as unknown[] | undefined) ?? [],
     questions: (g.questions as unknown[] | undefined) ?? [],
     chat: g.chat,

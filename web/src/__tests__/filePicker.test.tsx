@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { FilePicker } from '../components/FilePicker';
+import { readPersistent, writePersistent } from '../lib/persistentState';
 import type { FilePickerEntry, FilePickerProps } from '../conversation/source';
 import { setLocale, t } from '../i18n';
 
@@ -35,6 +36,8 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  // The hidden files' switch is kept per machine in this browser.
+  for (const m of ['local', 'm1']) writePersistent('filePicker.hidden', undefined, { scope: m });
 });
 
 const tree: Record<string, FilePickerEntry[]> = {
@@ -80,6 +83,8 @@ describe('FilePicker', () => {
 
     // Toggle hidden files on.
     await click(q(`[aria-label="${t('conversation.filePicker.hidden')}"]`));
+    // Kept for the machine, for the next time the picker opens.
+    expect(readPersistent('filePicker.hidden', false, { scope: 'local' })).toBe(true);
     expect(qa('.file-picker-row .tree-label').map((e) => e.textContent)).toEqual(['src', '.env', 'my notes.txt', 'README.md']);
 
     // Expand src folder inline.
@@ -154,8 +159,8 @@ describe('FilePicker', () => {
     await click(q('.file-picker-select-all'));
     expect(q('.file-picker-count')?.textContent).toBe(t('conversation.filePicker.selected', { n: 2 }));
     expect(q('.file-picker-select-all')).toBeNull();
-    expect(q('.file-picker-clear')).not.toBeNull();
-    await click(q('.file-picker-clear'));
+    expect(q('[data-action="clear"]')).not.toBeNull();
+    await click(q('[data-action="clear"]'));
     expect(q('.file-picker-count')?.textContent).toBe('');
     expect(q<HTMLButtonElement>('.file-picker-foot .primary')!.disabled).toBe(true);
     await click(q('.file-picker-select-all'));

@@ -4,24 +4,24 @@
 // never touches the Files sidebar panel's singleton useTree store.
 
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Eye, EyeOff, FolderRoot, Search, X } from 'lucide-react';
+import { Eye, EyeOff, FolderRoot, RefreshCw, Search, X } from 'lucide-react';
 import type { FilePickerEntry, FilePickerProps, FileSuggestion } from '../conversation/source';
 import { FileIcon } from '../fileIcons';
 import { t } from '../i18n';
+import { errorText } from '../lib/api';
 import { formatSize, listDir as defaultListDir } from '../lib/files';
 import { match, type MatchRange } from '../lib/match';
-import { join as joinPosix, normalizeDir, parentOf, relativePath } from '../lib/paths';
+import { join as joinPosix, normalizeDir, parentOf, relativePosix } from '../lib/paths';
 import { useStore } from '../state/store';
+import { usePersistentState } from '../lib/persistentState';
+import { rangeOf } from '../ui/selection';
 import { PathBar, folderKey } from './PathBar';
+import { useFollowFile } from './PluginPane';
 import { TreeRow } from './tree/TreeRow';
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
-/** p relative to root, as the picker labels what it attaches; p itself
- * outside root. */
-export function relativePosix(root: string, p: string): string {
-  return relativePath(normalizeDir(root), p);
-}
+export { relativePosix };
 
 function sortPickerEntries(entries: readonly FilePickerEntry[]): FilePickerEntry[] {
   return [...entries].sort((a, b) => {
@@ -52,7 +52,8 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
   const [dir, setDir] = useState(baseRoot);
   const [dirs, setDirs] = useState<Record<string, DirCache>>({});
   const [expanded, setExpanded] = useState<Record<string, true>>({});
-  const [showHidden, setShowHidden] = useState(false);
+  // Hidden files shown or not, kept per machine in this browser.
+  const [showHidden, setShowHidden] = usePersistentState('filePicker.hidden', false, { scope: m });
   const [filter, setFilter] = useState('');
   const [checked, setChecked] = useState<Map<string, FileSuggestion>>(() => {
     const map = new Map<string, FileSuggestion>();
@@ -84,11 +85,11 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
   }, [m]);
 
   const loadDir = useCallback(
-    (target: string) => {
+    (target: string, force = false) => {
       const clean = normalizeDir(target);
-      if (requestedRef.current.has(clean)) return;
+      if (!force && requestedRef.current.has(clean)) return;
       requestedRef.current.add(clean);
-      setDirs((prev) => ({ ...prev, [clean]: { loading: true } }));
+      setDirs((prev) => ({ ...prev, [clean]: prev[clean]?.entries ? prev[clean] : { loading: true } }));
       const ac = abortRef.current;
       const req = listDirRef.current === defaultListDir ? defaultListDir(m, clean, ac?.signal) : listDirRef.current(m, clean);
       req.then(
@@ -100,13 +101,34 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
         (e: unknown) => {
           if (!live.current || ac?.signal.aborted) return;
           requestedRef.current.delete(clean);
-          const msg = e instanceof Error ? e.message : String(e);
-          setDirs((prev) => ({ ...prev, [clean]: { error: msg } }));
+          setDirs((prev) => ({ ...prev, [clean]: { error: errorText(e) } }));
         },
       );
     },
     [m],
   );
+
+  const follow = useFollowFile();
+  const watchedPickerDirsKey = useMemo(() => [dir, ...Object.keys(expanded).sort()].join('\n'), [dir, expanded]);
+  useEffect(() => {
+    if (!m || !follow || listDirRef.current !== defaultListDir) return;
+    const targets = watchedPickerDirsKey.split('\n').filter(Boolean);
+    const offs = targets.map((d) => {
+      let seen: string | undefined;
+      return follow(m, d, (s) => {
+        const v = s.exists ? `${s.size}:${s.mtime}:${s.rev ?? ''}` : 'gone';
+        if (seen !== undefined && seen !== v && s.exists) loadDir(d, true);
+        seen = v;
+      });
+    });
+    return () => {
+      for (const off of offs) off();
+    };
+  }, [m, follow, watchedPickerDirsKey, loadDir]);
+
+  const refreshPicker = useCallback(() => {
+    for (const d of [dir, ...Object.keys(expandedRef.current)]) loadDir(d, true);
+  }, [dir, loadDir]);
 
   useEffect(() => {
     loadDir(dir);
@@ -135,10 +157,24 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
     [loadDir],
   );
 
+  const anchorRef = useRef<string | undefined>(undefined);
+  const shiftClickRef = useRef(false);
+  const visibleFilePathsRef = useRef<string[]>([]);
+
   const toggleCheck = useCallback(
-    (path: string) => {
+    (path: string, shift = false) => {
       setChecked((prev) => {
         const next = new Map(prev);
+        if (shift && anchorRef.current) {
+          const range = rangeOf(visibleFilePathsRef.current, anchorRef.current, path);
+          const turnOn = !next.has(path);
+          for (const p of range) {
+            if (turnOn) next.set(p, { path: p, label: relativePosix(baseRoot, p) });
+            else next.delete(p);
+          }
+          return next;
+        }
+        anchorRef.current = path;
         if (next.has(path)) next.delete(path);
         else next.set(path, { path, label: relativePosix(baseRoot, path) });
         return next;
@@ -203,6 +239,7 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
 
   const rootCache = dirs[dir];
   const visibleFiles = useMemo(() => rows.filter((r) => !r.isDir), [rows]);
+  visibleFilePathsRef.current = visibleFiles.map((f) => f.path);
   const allVisibleChecked = visibleFiles.length > 0 && visibleFiles.every((r) => checked.has(r.path));
   const selectAllVisible = () =>
     setChecked((prev) => {
@@ -246,6 +283,9 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
             <FolderRoot aria-hidden />
           </button>
         )}
+        <button type="button" className="ghost sm icon" aria-label={t('ui.refresh')} title={t('ui.refresh')} onClick={refreshPicker}>
+          <RefreshCw aria-hidden />
+        </button>
         <button
           type="button"
           className={`ghost sm icon${showHidden ? ' active' : ''}`}
@@ -309,8 +349,15 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
                         checked={isChecked}
                         aria-label={r.name}
                         tabIndex={-1}
-                        onClick={(e) => e.stopPropagation()}
-                        onChange={() => toggleCheck(r.path)}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          shiftClickRef.current = e.shiftKey;
+                        }}
+                        onChange={() => {
+                          const shift = shiftClickRef.current;
+                          shiftClickRef.current = false;
+                          toggleCheck(r.path, shift);
+                        }}
                       />
                     )}
                     <FileIcon name={r.name} kind={r.isDir ? 'dir' : 'file'} open={r.expanded} />
@@ -320,7 +367,7 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
                 highlight={r.ranges}
                 description={!r.isDir && typeof r.size === 'number' ? formatSize(r.size) : undefined}
                 title={r.path}
-                onClick={() => (r.isDir ? toggleExpand(r.path) : toggleCheck(r.path))}
+                onClick={(e) => (r.isDir ? toggleExpand(r.path) : toggleCheck(r.path, e.shiftKey))}
                 onDoubleClick={() => r.isDir && navigate(r.path)}
               />
               {subError && (
@@ -342,7 +389,7 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
           </button>
         )}
         {checked.size > 0 && (
-          <button type="button" className="ghost sm file-picker-clear" onClick={clearChecked}>
+          <button type="button" className="ghost sm" data-action="clear" onClick={clearChecked}>
             {t('conversation.filePicker.deselectAll')}
           </button>
         )}

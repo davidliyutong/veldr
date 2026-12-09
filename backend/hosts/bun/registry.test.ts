@@ -28,9 +28,10 @@ describe("the composed hub's registry", () => {
       'settings.group.usageRefresh',
       'settings.gui.gpu.vglrun',
       'settings.section.codeServer',
-      'settings.plugins.vscode.browser',
+      'settings.plugins.vscode.enabled',
     ])
       expect(keys).toContain(k);
+    expect(keys).not.toContain('settings.plugins.vscode.browser');
   });
 
   // The switches in the order the UIs list them: the features' order.
@@ -42,10 +43,22 @@ describe("the composed hub's registry", () => {
       .map((d) => d.key);
     expect(switches).toEqual([
       'plugins.vscode.enabled',
-      'plugins.vscode.browser',
-      ...['browser', 'files', 'search', 'git', 'monitor', 'usage', 'vault', 'agents', 'chat', 'history', 'ai'].map(
-        (id) => `plugins.${id}.enabled`,
-      ),
+      ...[
+        'browser',
+        'files',
+        'search',
+        'git',
+        'monitor',
+        'usage',
+        'vault',
+        'agents',
+        'chat',
+        'history',
+        'ai',
+        'whiteboard',
+        'databases',
+        'collab',
+      ].map((id) => `plugins.${id}.enabled`),
     ]);
   });
 
@@ -63,5 +76,27 @@ describe("the composed hub's registry", () => {
     expect(owned.length).toBeGreaterThan(5);
     for (const sec of owned) expect(switches.has(sec.plugin!), sec.id).toBe(true);
     expect(owned.find((sec) => sec.id === 'usage')?.plugin).toBe('usage');
+  });
+
+  // Every section says where the navigation shows it; the pages people
+  // look for together are in one domain.
+  test('section domains', () => {
+    const s = new Settings('', { modules: input.modules });
+    const domain = Object.fromEntries(s.sections().map((sec) => [sec.id, sec.domain]));
+    for (const [id, d] of Object.entries(domain)) expect(d, id).toBeDefined();
+    expect(domain).toMatchObject({
+      appearance: 'general',
+      layout: 'general',
+      terminal: 'terminal',
+      colors: 'terminal',
+      history: 'terminal',
+      aiproviders: 'ai',
+      chat: 'ai',
+      usage: 'ai',
+      collab: 'ai',
+      remote: 'remote',
+      machines: 'system',
+      deps: 'system',
+    });
   });
 });

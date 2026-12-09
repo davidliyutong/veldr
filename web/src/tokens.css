@@ -79,6 +79,7 @@
   --ds-metric-radius: 6px;
   --ds-metric-radius-large: 10px;
   --ds-metric-radius-small: 4px;
+  --ds-metric-radius-tiny: 2px;
   --ds-metric-sidebar-width: 232px;
   --ds-size-control: 1.8462rem;
   --ds-size-control-small: 1.5385rem;
@@ -99,6 +100,11 @@
   --ds-font-size-terminal: 1rem;
   --ds-font-size-xl: 1.2308rem;
   --ds-font-size-xs: 0.7692rem;
+  --ds-touch-root: 16px;
+  --ds-touch-control: 2.25rem;
+  --ds-touch-header: 2.75rem;
+  --ds-touch-key: 2.5rem;
+  --ds-touch-row: 2.75rem;
 }
 :root[data-theme='light'] {
   --ds-accent: #3a63c8;

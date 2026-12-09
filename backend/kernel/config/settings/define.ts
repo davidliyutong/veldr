@@ -6,7 +6,12 @@
 // it types each key's value.
 //
 // Labels and descriptions are not here: the UIs translate settings.<key>,
-// settings.<key>.desc and settings.<key>.<option>.
+// settings.<key>.desc and settings.<key>.<option> (an enum of a vocabulary:
+// vocab.<vocab>.<option>; a setting about one of a family: the family's
+// words with the entity's name, docs/features/13-settings-and-appearance.md).
+// What the UIs need to render a setting well is here: what it requires of
+// other settings, when a change applies, whether it is advanced, which
+// control an enum takes and what its "inherit" option follows.
 import { z } from 'zod';
 
 /** The type of a setting's value, as the API lists it. */
@@ -16,10 +21,38 @@ export type SettingType = 'bool' | 'number' | 'string' | 'enum' | 'color' | 'lis
  * other than the hub's host. */
 export type Scope = 'app' | 'machine' | 'remote-machine';
 
+/** Which half of the hub owns a setting: the local UI side (stays on the
+ * client's host, must have scope 'app') or the backend (shared by every
+ * client of that backend, may vary per machine). */
+export type SettingOwner = 'ui' | 'backend';
+
 export type SettingValue = boolean | number | string | string[];
+
+/** When a change applies, when not at once: the UIs say so beside it. */
+export type Effect = 'reload' | 'newTerminals' | 'newPanes' | 'newChats' | 'reconnect' | 'restart' | 'coreStart';
+
+/** A setting matters only while another one has one of values (canonical
+ * form): the UIs grey it out and say which. */
+export interface Requirement {
+  key: string;
+  values: readonly SettingValue[];
+}
+
+/** The member of a family a setting is about (chat.permissionMode.claude is
+ * about the agent claude): its key is the family's key, a dot and id. */
+export interface Entity {
+  kind: 'agent' | 'usageProvider';
+  id: string;
+}
+
+/** How an enum is chosen: its few values side by side, or from a list. */
+export type Control = 'segmented' | 'select';
 
 /** Where a setting goes and what may set it besides the UIs. */
 export interface Placement {
+  /** Which half of the hub owns the setting: 'ui' (scope must be 'app')
+   * or 'backend'. */
+  owner: SettingOwner;
   /** The section it is shown in; order places it there, group names a
    * heading within the section. */
   section: string;
@@ -31,6 +64,18 @@ export interface Placement {
    * dashes), with usage as its help. */
   flag?: string;
   usage?: string;
+  /** Only an administrator of the hub may change it (what opens the hub to
+   * the network: kernel/config/routes.ts refuses others `forbidden`). */
+  admin?: boolean;
+  /** What it needs of other settings to matter. */
+  requires?: readonly Requirement[];
+  /** When a change applies, if not at once. */
+  effect?: Effect;
+  /** For those who know what they change: listed last on its page,
+   * folded. */
+  advanced?: boolean;
+  /** The member of a family it is about. */
+  entity?: Entity;
 }
 
 export interface Setting<T extends SettingValue = SettingValue> {
@@ -39,12 +84,15 @@ export interface Setting<T extends SettingValue = SettingValue> {
   /** Checks a value as decoded from JSON and gives its canonical form (a
    * color in lower case); its first issue's message says why not. */
   readonly schema: z.ZodType<T>;
+  readonly owner: SettingOwner;
   readonly scope: Scope;
   readonly section: string;
   readonly order: number;
   readonly group?: string;
   readonly flag?: string;
   readonly usage?: string;
+  /** Only an administrator of the hub may change it. */
+  readonly admin?: boolean;
   /** The values of an enum. */
   readonly enum?: readonly string[];
   /** A number's bounds (absent: unbounded); integer refuses fractions;
@@ -53,11 +101,30 @@ export interface Setting<T extends SettingValue = SettingValue> {
   readonly max?: number;
   readonly integer?: boolean;
   readonly step?: number;
+  /** A number setting its value may not exceed. */
+  readonly atMost?: string;
   /** A list's items; length the number it must have (absent: up to
    * MAX_ITEMS); options the strings the UIs offer, others can be added. */
   readonly item?: 'string' | 'color';
   readonly length?: number;
   readonly options?: readonly string[];
+  /** A string of several lines (the UIs edit it in a text area). */
+  readonly multiline?: boolean;
+  readonly requires?: readonly Requirement[];
+  readonly effect?: Effect;
+  readonly advanced?: boolean;
+  readonly entity?: Entity;
+  /** An enum's vocabulary: settings of the same values share their words
+   * (vocab.<vocab>.<value>) and their control. */
+  readonly vocab?: string;
+  /** An enum's control, when its vocabulary does not decide it. */
+  readonly control?: Control;
+  /** The setting an enum's "inherit" value follows (the UIs show what it
+   * resolves to). */
+  readonly inheritsFrom?: string;
+  /** What other settings an enum's values need ("full" needs
+   * chat.allowFullAccess): the UIs disable such a value and say why. */
+  readonly optionRequires?: Readonly<Record<string, readonly Requirement[]>>;
 }
 
 /** A setting's value type. */
@@ -66,16 +133,27 @@ export type ValueOf<D> = D extends Setting<infer T> ? T : never;
 /** Settings by key ("terminal.fontSize"). */
 export type Defs = { readonly [key: string]: Setting };
 
-/** A group of settings in the UIs; sections are shown by order, the
- * advanced ones after the others under a heading of their own. A feature's
- * section names its feature (plugin): the UIs list it under the plugins
- * and say when it is off. */
+/** The areas the UIs' navigation gathers the settings' pages in, in their
+ * order: General & Appearance, Terminal, AI & Agents, Plugins & Tools,
+ * Remote Access & Security, System & Maintenance. */
+export const DOMAINS = ['general', 'terminal', 'ai', 'plugins', 'remote', 'system'] as const;
+export type Domain = (typeof DOMAINS)[number];
+
+/** A group of settings in the UIs, a page of their navigation: in its
+ * domain, by order (the UIs' own pages, such as the keyboard shortcuts,
+ * take their places among them). A feature's section names its feature
+ * (plugin): the UIs say when it is off. */
 export interface Section {
   id: string;
   order: number;
-  advanced?: boolean;
+  /** Absent: plugins for a feature's section, general otherwise
+   * (domainOf). */
+  domain?: Domain;
   plugin?: string;
 }
+
+/** The domain a section's page is in. */
+export const domainOf = (s: Pick<Section, 'domain' | 'plugin'>): Domain => s.domain ?? (s.plugin ? 'plugins' : 'general');
 
 /** What a feature (or the kernel) registers: its sections and settings. */
 export interface Module<S extends Defs = Defs> {
@@ -105,6 +183,15 @@ const plainText = z
   .string({ error: 'must be a string' })
   .refine((s) => !CONTROL.test(s) && Buffer.byteLength(s) <= MAX_STRING, 'contains control characters or is too long');
 
+// A string of several lines keeps its line breaks (CRLF and CR become LF)
+// and tabs; every other control character is refused.
+const CONTROL_BUT_LINES = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
+
+const multilineText = z
+  .string({ error: 'must be a string' })
+  .overwrite((s) => s.replace(/\r\n?/g, '\n'))
+  .refine((s) => !CONTROL_BUT_LINES.test(s) && Buffer.byteLength(s) <= MAX_STRING, 'contains control characters or is too long');
+
 const colorText = plainText.regex(/^#[0-9a-fA-F]{6}$/, 'must be a color #rrggbb').overwrite((s) => s.toLowerCase());
 
 function setting<T extends SettingValue>(
@@ -113,6 +200,9 @@ function setting<T extends SettingValue>(
   o: Options<T>,
   extra: Partial<Setting<T>> = {},
 ): Setting<T> {
+  if (o.owner !== 'ui' && o.owner !== 'backend') throw new Error(`settings: invalid owner ${String(o.owner)}`);
+  const scope = o.scope ?? 'app';
+  if (o.owner === 'ui' && scope !== 'app') throw new Error(`settings: UI-owned setting must have scope 'app' (got ${scope})`);
   const check = o.check;
   return {
     type,
@@ -126,11 +216,17 @@ function setting<T extends SettingValue>(
           { when: (p) => p.issues.length === 0 },
         )
       : schema,
-    scope: o.scope ?? 'app',
+    owner: o.owner,
+    scope,
     section: o.section,
     order: o.order ?? 0,
     ...(o.group ? { group: o.group } : {}),
     ...(o.flag ? { flag: o.flag, usage: o.usage ?? '' } : {}),
+    ...(o.admin ? { admin: true } : {}),
+    ...(o.requires?.length ? { requires: o.requires } : {}),
+    ...(o.effect ? { effect: o.effect } : {}),
+    ...(o.advanced ? { advanced: true } : {}),
+    ...(o.entity ? { entity: o.entity } : {}),
     ...extra,
   };
 }
@@ -139,7 +235,15 @@ export function bool(o: Options<boolean>): Setting<boolean> {
   return setting('bool', z.boolean({ error: 'must be true or false' }), o);
 }
 
-type NumberOptions = Options<number> & { min?: number; max?: number; step?: number };
+type NumberOptions = Options<number> & {
+  min?: number;
+  max?: number;
+  step?: number;
+  /** A number setting it may not exceed (a run's timeout, at most the
+   * longest one allowed): the store refuses a value above it, and a value
+   * of that setting below this one's. */
+  atMost?: string;
+};
 
 /** A number; integer refuses fractions. */
 export function number(o: NumberOptions & { integer?: boolean }): Setting<number> {
@@ -157,23 +261,41 @@ export function number(o: NumberOptions & { integer?: boolean }): Setting<number
     ...(max !== undefined ? { max } : {}),
     ...(o.integer ? { integer: true } : {}),
     ...(o.step ? { step: o.step } : {}),
+    ...(o.atMost ? { atMost: o.atMost } : {}),
   });
 }
 
 /** A whole number. */
 export const int = (o: NumberOptions): Setting<number> => number({ ...o, integer: true });
 
-/** A string without control characters, of at most MAX_STRING bytes. */
-export function text(o: Options<string>): Setting<string> {
-  return setting('string', plainText, o);
+/** A string without control characters, of at most MAX_STRING bytes;
+ * multiline keeps line breaks and tabs. */
+export function text(o: Options<string> & { multiline?: boolean }): Setting<string> {
+  return o.multiline ? setting('string', multilineText, o, { multiline: true }) : setting('string', plainText, o);
 }
 
+type EnumOptions<V extends string> = Options<V> & {
+  vocab?: string;
+  control?: Control;
+  inheritsFrom?: string;
+  optionRequires?: Partial<Record<V, readonly Requirement[]>>;
+};
+
 /** One of values. */
-export function enumOf<const V extends readonly [string, ...string[]]>(values: V, o: Options<V[number]>): Setting<V[number]> {
+export function enumOf<const V extends readonly [string, ...string[]]>(values: V, o: EnumOptions<V[number]>): Setting<V[number]> {
   const schema = z.enum(values, {
     error: (iss) => (typeof iss.input === 'string' ? `must be one of ${values.join(', ')}` : 'must be a string'),
   });
-  return setting('enum', schema as unknown as z.ZodType<V[number]>, o, { enum: values });
+  if (o.inheritsFrom && !values.includes('inherit')) throw new Error(`settings: inheritsFrom needs an "inherit" value`);
+  return setting('enum', schema as unknown as z.ZodType<V[number]>, o, {
+    enum: values,
+    ...(o.vocab ? { vocab: o.vocab } : {}),
+    ...(o.control ? { control: o.control } : {}),
+    ...(o.inheritsFrom ? { inheritsFrom: o.inheritsFrom } : {}),
+    ...(o.optionRequires && Object.keys(o.optionRequires).length
+      ? { optionRequires: o.optionRequires as Readonly<Record<string, readonly Requirement[]>> }
+      : {}),
+  });
 }
 
 /** "#rrggbb", kept in lower case. */

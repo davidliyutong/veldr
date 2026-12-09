@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
-import { File, Folder, X } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { File, Folder } from 'lucide-react';
 import { closeDialog, useDialog, type DialogRequest, type FolderProblem, type NewWorkspace, type UnsavedAnswer } from '../dialog';
 import { startDownload } from '../download';
 import { FileIcon } from '../fileIcons';
@@ -7,13 +8,15 @@ import { formatSize } from '../lib/files';
 import { join, parentOf, tildePath } from '../lib/paths';
 import { useStore } from '../state/store';
 import { useWorkspacePresets, workspacePresetIds } from '../state/workspacePresets';
+import { forgetDir, recentDirs, rememberDir, rememberWorkspaceMachine } from '../state/recentDirs';
 import { ensurePluginLoaded, usePluginOn } from '../plugins/registry';
 import { t } from '../i18n';
 import { match } from '../lib/match';
-import { rangeOf } from './tree/selection';
+import { rangeOf } from '../ui/selection';
 import { Highlight } from './Highlight';
 import { Picker, type PickerItem } from './Picker';
-import { useClosable } from '../dialogClose';
+import { Dialog as Frame } from '../ui/Dialog';
+import { Select } from '../ui/Select';
 import { PathBar, folderKey, useFolder } from './PathBar';
 import { FolderCheckNote, PathInput, problemOf, resolveFolder, typedFolder, useFolderCheck } from './PathInput';
 
@@ -29,37 +32,10 @@ export function Dialogs() {
   }, [req]);
   if (!req) return null;
   if (req.kind === 'confirm') return <ConfirmDialog req={req} />;
-  if (req.kind === 'risk') return <RiskDialog req={req} />;
   if (req.kind === 'download') return <DownloadDialog req={req} />;
   if (req.kind === 'unsaved') return <UnsavedDialog req={req} />;
   if (req.kind === 'saveAs') return <SaveAsDialog req={req} />;
   return <WorkspaceDialog req={req} />;
-}
-
-function Frame({ title, onCancel, children }: { title: string; onCancel(): void; children: React.ReactNode }) {
-  useClosable(onCancel);
-  return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
-      <div
-        className="modal dialog"
-        role="dialog"
-        aria-label={title}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === 'Escape') onCancel();
-        }}
-      >
-        <div className="modal-head">
-          <span className="modal-title">{title}</span>
-          <span className="spacer" />
-          <button className="icon" title={t('dialog.cancel')} onClick={onCancel}>
-            <X />
-          </button>
-        </div>
-        {children}
-      </div>
-    </div>
-  );
 }
 
 function ConfirmDialog({ req }: { req: Extract<DialogRequest, { kind: 'confirm' }> }) {
@@ -104,29 +80,30 @@ function ConfirmDialog({ req }: { req: Extract<DialogRequest, { kind: 'confirm' 
   );
 }
 
-/** Before the app closes: the files with unsaved changes, each with where
- * it is (machine, workspace, tab) and Show, which keeps the app open and
- * shows it; Save All, Don't Save or Cancel. */
+/** Before the app closes (or a hub switch replaces its window): the files
+ * with unsaved changes, each with where it is (machine, workspace, tab) and
+ * Show, which keeps the app open and shows it; Save All, Don't Save or
+ * Cancel. */
 function UnsavedDialog({ req }: { req: Extract<DialogRequest, { kind: 'unsaved' }> }) {
   const done = (v: UnsavedAnswer) => {
     closeDialog(req);
     req.resolve(v);
   };
   return (
-    <Frame title={t('unsaved.quitTitle')} onCancel={() => done('cancel')}>
+    <Frame title={t(req.switching ? 'unsaved.switchTitle' : 'unsaved.quitTitle')} onCancel={() => done('cancel')}>
       <div className="dialog-body">
-        {t('unsaved.quitMessage', { n: req.files.length })}
+        {t(req.switching ? 'unsaved.switchMessage' : 'unsaved.quitMessage', { n: req.files.length })}
         <ul className="unsaved-list">
           {req.files.map((f, i) => (
             <li key={i} className="unsaved-file">
               <FileIcon name={f.name} kind="file" />
-              <span className="unsaved-name ellipsis" title={f.name}>
+              <span className="ellipsis" title={f.name}>
                 {f.name}
               </span>
               <span className="unsaved-place muted ellipsis" title={f.place}>
                 {f.place}
               </span>
-              <button className="unsaved-show" data-show={i} onClick={() => done({ show: i })}>
+              <button data-show={i} onClick={() => done({ show: i })}>
                 {t('unsaved.show')}
               </button>
             </li>
@@ -146,48 +123,17 @@ function UnsavedDialog({ req }: { req: Extract<DialogRequest, { kind: 'unsaved' 
   );
 }
 
-/** A risk to accept (riskDialog): what is at risk, and the confirm button
- * only once the box is ticked; Cancel has the focus. */
-function RiskDialog({ req }: { req: Extract<DialogRequest, { kind: 'risk' }> }) {
-  const [accepted, setAccepted] = useState(false);
-  useEffect(() => setAccepted(false), [req]);
-  const done = (ok: boolean) => {
-    closeDialog(req);
-    req.resolve(ok);
-  };
-  return (
-    <Frame title={req.title} onCancel={() => done(false)}>
-      <div className="dialog-body risk-dialog">
-        <p>{req.intro}</p>
-        <ul>
-          {req.points.map((p) => (
-            <li key={p}>{p}</li>
-          ))}
-        </ul>
-        {req.outro.map((p) => (
-          <p key={p}>{p}</p>
-        ))}
-        <label className="row dialog-check">
-          <input type="checkbox" checked={accepted} onChange={(e) => setAccepted(e.target.checked)} />
-          <span>{req.check}</span>
-        </label>
-      </div>
-      <div className="dialog-actions">
-        <button autoFocus onClick={() => done(false)}>
-          {t('dialog.cancel')}
-        </button>
-        <button className="primary danger" data-answer="accept" disabled={!accepted} onClick={() => accepted && done(true)}>
-          {req.confirm}
-        </button>
-      </div>
-    </Frame>
-  );
-}
-
 /** A new workspace's directory, name and optional linked vault presets, or an
  * existing one's (req.edit), whose directory may be left empty. */
 function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspace' }> }) {
-  const machine = useStore((s) => s.machines[req.m]?.label ?? req.m);
+  // The machine: req.m, or one the user chooses among the connected ones
+  // when the request offers that (a new workspace from no machine's menu).
+  const [m, setM] = useState(req.m);
+  const machine = useStore((s) => s.machines[m]?.label ?? m);
+  const choices = useStore(
+    useShallow((s) => (req.pickMachine ? s.order.filter((id) => !s.machines[id]?.code && s.machines[id]?.status === 'ready') : [])),
+  );
+  const machineLabels = useStore(useShallow((s) => Object.fromEntries(choices.map((id) => [id, s.machines[id]?.label ?? id]))));
   const viewOnly = useStore((s) => s.viewOnly);
   const vaultOn = usePluginOn('vault');
   const presets = useWorkspacePresets((s) => s.presets);
@@ -200,6 +146,11 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
   const initialPresets = req.edit?.id ? workspacePresetIds(req.m, req.edit.id, presetLinks) : [];
   const initialPresetsKey = initialPresets.join('\n');
   const [cwd, setCwd] = useState(req.cwd);
+  // The folder typed or chosen by the user, which another machine keeps.
+  const [cwdTouched, setCwdTouched] = useState(false);
+  // The folders of earlier workspaces on the machine (state/recentDirs.ts).
+  const [recentTick, setRecentTick] = useState(0);
+  const recent = useMemo(() => recentDirs(m), [m, recentTick]);
   const [label, setLabel] = useState(req.edit?.name ?? '');
   const [pickedPresets, setPickedPresets] = useState<string[]>(initialPresets);
   const [presetsTouched, setPresetsTouched] = useState(false);
@@ -211,7 +162,9 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
   }, [vaultOn, presetsLoaded]);
   // A request that replaces another one shown starts from its own state.
   useEffect(() => {
+    setM(req.m);
     setCwd(req.cwd);
+    setCwdTouched(false);
     setLabel(req.edit?.name ?? '');
     setPickedPresets(req.edit?.id ? workspacePresetIds(req.m, req.edit.id) : []);
     setPresetsTouched(false);
@@ -225,7 +178,7 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
   }, [presetsLoaded, initialPresetsKey, presetsTouched]);
   // What the machine says of the typed folder: the absolute path it
   // resolves to, or why it cannot be used; undefined while unknown.
-  const checked = useFolderCheck(req.m, cwd);
+  const checked = useFolderCheck(m, cwd);
   const [failed, setFailed] = useState<{ path: string; problem: FolderProblem }>();
   const typed = typedFolder(cwd);
 
@@ -256,7 +209,10 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
     req.resolve(v);
   };
   const buildResult = (resolvedCwd: string): NewWorkspace => {
-    const out: NewWorkspace = { cwd: resolvedCwd, label: label.trim() };
+    const out: NewWorkspace = { ...(req.pickMachine ? { m } : {}), cwd: resolvedCwd, label: label.trim() };
+    // Offered first next time, on this machine (and the machine first, for a new one).
+    if (resolvedCwd) rememberDir(m, resolvedCwd);
+    if (!edit) rememberWorkspaceMachine(m);
     if (showPresets && canEditPresets && (edit ? presetsTouched && presetsChanged : pickedPresets.length > 0)) {
       out.presets = pickedPresets;
       if (needPassphrase && passphrase) out.passphrase = passphrase;
@@ -269,7 +225,7 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
     // A workspace without a directory follows its focused pane.
     if (!path) return done(buildResult(''));
     try {
-      done(buildResult(await resolveFolder(req.m, path)));
+      done(buildResult(await resolveFolder(m, path)));
     } catch (err) {
       setFailed({ path, problem: problemOf(err) });
     }
@@ -278,15 +234,41 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
   return (
     <Frame title={t(edit ? 'editWorkspace.title' : 'newWorkspace.title', { machine })} onCancel={() => done(undefined)}>
       <div className="dialog-body form">
+        {choices.length > 1 && choices.includes(m) && (
+          <label>
+            <span>{t('newWorkspace.machine')}</span>
+            <Select
+              aria-label={t('newWorkspace.machine')}
+              items={choices.map((id) => ({ value: id, label: machineLabels[id] ?? id }))}
+              value={m}
+              onChange={(next) => {
+                if (next === m) return;
+                // The folder starts where it would on that machine, unless one was typed.
+                if (!cwdTouched && req.pickMachine) setCwd(req.pickMachine(next));
+                setFailed(undefined);
+                setM(next);
+              }}
+            />
+          </label>
+        )}
         <label>
           <span>{t('newWorkspace.cwd')}</span>
           <PathInput
-            m={req.m}
+            key={m}
+            m={m}
             autoFocus
             value={cwd}
             placeholder={t('editWorkspace.cwdPlaceholder')}
-            onChange={setCwd}
+            onChange={(v) => {
+              setCwdTouched(true);
+              setCwd(v);
+            }}
             onEnter={() => void submit()}
+            recent={recent}
+            onForgetRecent={(dir) => {
+              forgetDir(m, dir);
+              setRecentTick((n) => n + 1);
+            }}
           />
         </label>
         <FolderCheckNote check={check} typed={cwd} />
@@ -350,7 +332,9 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
             )}
           </div>
         )}
-        <div className="muted small">{t(edit ? 'editWorkspace.hint' : 'newWorkspace.hint')}</div>
+        <div className="muted small">
+          {t(edit ? 'editWorkspace.hint' : recent.length ? 'newWorkspace.hintRecent' : 'newWorkspace.hint')}
+        </div>
       </div>
       <div className="dialog-actions">
         <button onClick={() => done(undefined)}>{t('dialog.cancel')}</button>
@@ -588,7 +572,7 @@ function SaveAsDialog({ req }: { req: Extract<DialogRequest, { kind: 'saveAs' }>
 
   return (
     <Frame title={t('saveAs.title', { machine })} onCancel={() => done(undefined)}>
-      <div className="dialog-body form save-as-body">
+      <div className="dialog-body form" data-form="save-as">
         <label>
           <span>{t('saveAs.name')}</span>
           <input

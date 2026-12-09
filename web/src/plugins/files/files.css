@@ -5,21 +5,19 @@
   height: 100%;
   min-height: 0;
 }
-.files-empty {
-  padding: 12px;
-}
-/* The panel's tools: a toolbar like a pane's header. */
-.files-toolbar {
+/* The folder shown, as crumbs (its actions are in the panel's header). */
+.files-crumbs-row {
   display: flex;
   align-items: center;
-  gap: 2px;
   flex: none;
-  height: var(--h-toolbar);
-  padding: 0 4px 0 12px;
+  height: var(--h-row);
+  padding: 0 8px 0 12px;
+  margin-bottom: 4px;
   min-width: 0;
 }
 .files-crumbs {
   flex: 1 1 auto;
+  min-width: 0;
 }
 .files-filter-field {
   display: flex;
@@ -36,7 +34,7 @@
   border-color: var(--accent);
 }
 .files-filter-field.error {
-  border-color: var(--danger);
+  border-color: var(--error);
 }
 .files-filter {
   flex: 1 1 auto;
@@ -82,6 +80,54 @@
 .files-note {
   padding: 8px 12px;
 }
+/* How many rows are selected, under the tree once there are several. */
+.files-status {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: var(--h-toolbar);
+  padding: 0 4px 0 12px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+.files-status-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+/* Properties (PropertiesDialog.tsx). */
+/* The Properties dialog: label and value rows, narrower than a form. */
+.modal.files-props {
+  width: min(26rem, 94vw);
+}
+.files-props-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-weight: 500;
+  min-width: 0;
+}
+.files-props-name {
+  min-width: 0;
+}
+.files-props-list {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 16px;
+  margin: 0 0 8px;
+}
+.files-props-row {
+  display: contents;
+}
+.files-props-row dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.files-props-note {
+  margin: 0 0 6px;
+}
 
 .files-editor {
   flex: 1;
@@ -99,6 +145,8 @@
   padding: 0 4px 0 10px;
   border-bottom: 1px solid var(--line);
   font-size: var(--fs-md);
+  -webkit-user-select: none;
+  user-select: none;
 }
 .files-dirty {
   color: var(--fg);
@@ -112,8 +160,12 @@
   border-bottom: 1px solid var(--line);
   font-size: var(--fs-sm);
 }
+/* What an editor shows instead of a file (kit states, centered). */
 .files-editor-note {
   padding: 16px;
+}
+.files-editor-note p {
+  margin: 0;
 }
 .files-editor-note .btn {
   display: inline-flex;
@@ -124,7 +176,13 @@
   width: var(--ic-sm);
   height: var(--ic-sm);
 }
+.files-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .files-editor-body {
+  position: relative;
   flex: 1;
   min-height: 0;
   display: flex;
@@ -150,22 +208,37 @@
   flex: 1;
   min-height: 0;
 }
-.files-editor-host[hidden] {
-  display: none;
-}
-.files-md-modes {
-  display: inline-flex;
+/* The cursor's line and column and what is selected, at the editor's
+   bottom right (CursorStatus.tsx), drawn as the status bar's items. */
+.files-editor-status {
+  flex: none;
+  display: flex;
   align-items: center;
-  gap: 1px;
-  padding: 1px;
-  margin-right: 4px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--bg-1);
+  justify-content: flex-end;
+  height: var(--ctl-sm);
+  padding: 0 4px;
+  border-top: 1px solid var(--line);
+  font-size: var(--fs-sm);
+  overflow: hidden;
 }
-.files-md-modes .icon.on {
+.files-editor-status .files-cursor {
+  min-height: 0;
+  height: 100%;
+  padding: 0 6px;
+  line-height: 1;
+  background: none;
+  border: none;
+  border-radius: var(--radius-sm);
+  color: var(--fg-dim);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.files-editor-status .files-cursor:hover {
   color: var(--fg);
   background: var(--bg-3);
+}
+.files-editor-host[hidden] {
+  display: none;
 }
 .files-md-preview {
   flex: 1;
@@ -211,4 +284,12 @@
 .monaco-editor .qd-deleted.qd-top::after {
   top: -4px;
   bottom: auto;
+}
+/* Two files compared (ComparePane.tsx): their names, left ↔ right. */
+.files-compare-names {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-dim);
 }

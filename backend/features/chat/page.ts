@@ -11,7 +11,18 @@
 // messages (answers to attaches and commands, ends of subscriptions) take
 // the rest: a page that falls that far behind is disconnected (1013, try
 // again later), and so is one that takes nothing for Timing.pageWriteMs.
+//
+// What the page may do is its user's level on the chats of the machine a
+// message names (kernel/access/caller.ts), asked at each attach and command,
+// not at the WebSocket's opening: below view an attach is refused
+// (forbidden), below operate a subscription reads redacted and starts
+// nothing, and commands are refused. When the grants change, a subscription
+// the page may no longer view ends (forbidden), and one whose mode no longer
+// fits its level ends as lost, so that the page attaches again in the mode
+// it has now (reconcile).
 import * as chat from '#shared/proto/chatproto/index.ts';
+import { atLeast, type Level } from '#kernel/access/index.ts';
+import type { Caller } from '#kernel/access/caller.ts';
 import type { AuditFields } from '#kernel/audit.ts';
 import { CloseCode, type Channel, type ChannelHandlers, type Message } from '#kernel/channel.ts';
 import { auditOf, auditText, type AuditRecord } from './audit.ts';
@@ -46,9 +57,11 @@ const pageID = (s: string) => s !== '' && bytes(s) <= MAX_PAGE_ID;
 
 export interface PageDeps {
   board: ChatSwitchboard;
-  /** The page's user is below operate (kernel/access): it reads, redacted,
-   * starts nothing on the machine and sends no command. */
-  viewOnly: boolean;
+  /** The page's user and its level on a machine's chats now
+   * (kernel/access): below view the page gets nothing of the machine;
+   * below operate it reads, redacted, starts nothing on the machine and
+   * sends no command. */
+  caller: Caller;
   /** Writes an audit record of the page's user. */
   audit: (event: string, fields: AuditFields) => void;
   now: () => number;
@@ -86,10 +99,17 @@ export class ChatPage {
   /** Per audit event, when a refusal of it was last written and how many
    * came since. */
   private readonly refused = new Map<string, { at: number; n: number }>();
+  private readonly offAccess: () => void;
 
   constructor(ch: Channel, d: PageDeps) {
     this.ch = ch;
     this.d = d;
+    this.offAccess = d.caller.onChange(() => this.reconcile());
+  }
+
+  /** The page's level on machine m's chats now; undefined: none. */
+  level(m: string): Level | undefined {
+    return this.d.caller.machineLevel(m, 'chat', 'chat');
   }
 
   /** The channel's handlers; gone runs once the page ended. */
@@ -129,6 +149,7 @@ export class ChatPage {
   /** Ends the page: nothing more is sent, every subscription ends. */
   private shut(): void {
     this.closed = true;
+    this.offAccess();
     this.out = [];
     this.head = this.ctrlN = this.ctrlBytes = 0;
     this.unblocked();
@@ -263,6 +284,12 @@ export class ChatPage {
       old.gone = true;
       this.subs.delete(m.sub);
     }
+    if (!this.level(m.m)) {
+      old?.abort();
+      const e = { code: HubCode.Forbidden, message: 'not allowed' };
+      this.audit({ event: 'denied.chat', fields: { plugin: 'chat', machine: m.m, chat: m.chat } }, e);
+      return refuse(e.code, e.message);
+    }
     let perMachine = 0;
     for (const s of this.subs.values()) if (s.m === m.m) perMachine++;
     if (this.subs.size >= MAX_SUBS || perMachine >= MAX_SUBS_PER_MACHINE) {
@@ -296,15 +323,18 @@ export class ChatPage {
       // Nothing of it is audited: it names no chat.
       return this.ack(m.id, { code: chat.Code.BadRequest, message: 'a command names a machine and a chat' });
     let rec = auditOf(m.m, m.chat, cmd);
-    if (this.d.viewOnly) {
+    if (!atLeast(this.level(m.m), 'operate')) {
       const e = { code: HubCode.Forbidden, message: 'not allowed' };
       rec ??= { event: `chat.${cmd.op}`, fields: { plugin: 'chat', machine: m.m, chat: m.chat } };
       this.audit(rec, e);
       return this.ack(m.id, e);
     }
+    // On a subscription that may carry commands: one attached as a viewer's
+    // started nothing and took no settings (reconcile ends it once the page
+    // may operate).
     let s: Sub | undefined;
     for (const c of this.subs.values())
-      if (c.m === m.m && c.chat === m.chat) {
+      if (c.m === m.m && c.chat === m.chat && !c.viewOnly) {
         s = c;
         break;
       }
@@ -313,6 +343,26 @@ export class ChatPage {
     if (e) {
       this.audit(rec, e);
       this.ack(m.id, e);
+    }
+  }
+
+  /** The hub's grants, users or tags changed: each subscription is made to
+   * fit what the page may do now. One of a machine whose chats the page may
+   * no longer view ends, told forbidden; one attached as a viewer's for a
+   * page that may operate now, or the other way round, ends as lost, so
+   * that the page attaches again in the mode it has now. Commands whose
+   * answer had not come are told so (they may have been carried out). */
+  private reconcile(): void {
+    if (this.closed || this.closing) return;
+    for (const s of [...this.subs.values()]) {
+      const level = this.level(s.m);
+      if (level && s.viewOnly === !atLeast(level, 'operate')) continue;
+      this.d.audit('chat.access', { plugin: 'chat', machine: s.m, chat: s.chat, level: level ?? null });
+      s.end(
+        level
+          ? { code: HubCode.Lost, message: 'what the page may do on the machine changed' }
+          : { code: HubCode.Forbidden, message: 'not allowed' },
+      );
     }
   }
 
@@ -358,6 +408,11 @@ export class Sub {
   readonly id: string;
   readonly m: string;
   readonly chat: string;
+  /** Attached for a page below operate on the machine's chats: it starts
+   * nothing on the machine, reads redacted and carries no command. Fixed at
+   * the attach; a change of the page's level ends the subscription
+   * (ChatPage.reconcile). */
+  readonly viewOnly: boolean;
   private readonly from: number;
   private readonly tail: number;
   private readonly around: number;
@@ -381,18 +436,27 @@ export class Sub {
   private pending = new Map<string, Pending>();
   private next = 0;
   private ended = false;
+  /** Why the hub ended the subscription (end), told to the page. */
+  private reason: chat.ChatError | undefined;
 
   constructor(page: ChatPage, id: string, m: string, chatID: string, from: number, tail = 0, around = 0) {
     this.page = page;
     this.id = id;
     this.m = m;
     this.chat = chatID;
+    this.viewOnly = !atLeast(page.level(m), 'operate');
     this.from = from;
     this.tail = tail;
     this.around = around;
   }
 
   abort(): void {
+    this.ac.abort();
+  }
+
+  /** Ends the subscription, telling the page why (e). */
+  end(e: chat.ChatError): void {
+    this.reason ??= e;
     this.ac.abort();
   }
 
@@ -405,7 +469,7 @@ export class Sub {
   /** Queues a command for the host under an id of the hub's; an error
    * refuses it at once. */
   submit(id: string, cmd: PageCommand, rec: AuditRecord | undefined): chat.ChatError | undefined {
-    if (this.ended) return { code: HubCode.NotAttached, message: 'the subscription ended' };
+    if (this.ended || this.ac.signal.aborted) return { code: HubCode.NotAttached, message: 'the subscription ended' };
     if (this.pending.size >= this.page.d.limits.maxPending)
       return { code: chat.Code.Busy, message: 'too many commands wait for their answer' };
     const hub = `k${++this.next}`;
@@ -446,6 +510,7 @@ export class Sub {
     } catch (err) {
       e = asChatError(err);
     }
+    if (this.reason) e = this.reason;
     this.ac.abort();
     this.ended = true;
     const pending = this.pending;
@@ -475,7 +540,7 @@ export class Sub {
     // the chat's agent: the host takes the machine's settings first. A
     // viewer who may not change the chat starts nothing on the machine: no
     // host, no catch-up of what its session did in a terminal.
-    const viewOnly = pg.d.viewOnly;
+    const viewOnly = this.viewOnly;
     let c: HostConn;
     try {
       c = await board.connect(this.m, { start: !viewOnly, agent: !viewOnly, signal });
@@ -523,6 +588,9 @@ export class Sub {
               ...(res.replayFrom ? { replayFrom: res.replayFrom } : {}),
               ...(res.replayTo ? { replayTo: res.replayTo } : {}),
               ...(res.hasLater ? { hasLater: true } : {}),
+              ...(res.queued?.length
+                ? { queued: viewOnly ? res.queued.map((e) => chat.redactedEvent(e as unknown as chat.Event)) : res.queued }
+                : {}),
             }
           : undefined;
       if (!this.gone) pg.enqueue(attached(this.id, it, res.first ?? 0, win), this);

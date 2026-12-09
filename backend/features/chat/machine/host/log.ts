@@ -17,7 +17,8 @@ export const LOG_MAX = 1 << 20;
 /** The most bytes of lines that wait for the file. */
 const LOG_BACKLOG = 1 << 20;
 
-/** A line's time as Go's log.LstdFlags writes it. */
+/** A line's time: local, to the second ("2006/01/02 15:04:05"), as the
+ * other logs stamp theirs (#shared/lib/log.ts). */
 function stamp(d = new Date()): string {
   const p = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
@@ -123,8 +124,8 @@ export class LogFile {
   }
 }
 
-/** A logger that writes each line, prefixed and stamped as Go's log does,
- * to every one of outs, whatever one of them answers: a log that goes to a
+/** A logger that writes each line, prefixed and then stamped, to every one
+ * of outs, whatever one of them answers: a log that goes to a
  * file and to a terminal nobody reads stops at neither. */
 export function teeLogger(prefix: string, ...outs: Array<(text: string) => void>): Logger {
   return (line) => {

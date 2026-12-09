@@ -1,0 +1,22 @@
+# This project's rules for Codex, added to the rules of herdr's manifest of
+# the same id (manifests/codex.toml, herdr's file, unchanged; manifests.ts).
+#
+# Near a rate limit of the model in use, Codex asks whether to switch to a
+# smaller one: a selection list in place of its composer, titled
+# "Approaching rate limits", with the options "Switch to <model>"
+# (selected), "Keep current model" and "Keep current model (never show
+# again)" over the footer "Press enter to confirm or esc to go back" (the
+# texts of codex-cli 0.172.0). herdr's rules know only the footer "press
+# enter to confirm or esc to cancel", so the terminal read idle, and a
+# message pasted into it with Enter picked the switch. Both texts must be
+# on the last lines, where the list replaces the composer: the list never
+# stays in the scrollback.
+id = "codex"
+
+[[rules]]
+id = "rate_limit_switch_prompt"
+state = "blocked"
+priority = 900
+region = "bottom_non_empty_lines(20)"
+visible_blocker = true
+contains = ["Approaching rate limits", "Keep current model"]

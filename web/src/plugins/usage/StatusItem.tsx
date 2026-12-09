@@ -13,7 +13,8 @@ import { useSettings } from '../../settings';
 import { togglePanel } from '../../components/RightBar';
 import { useHoverOpen } from '../../components/useHoverOpen';
 import { t } from '../../i18n';
-import { fetchSnapshot, useUsage } from './state';
+import { useMinuteClock } from '../../lib/scheduler';
+import { costStale, fetchCost, fetchSnapshot, useUsage } from './state';
 import {
   SUMMARY_WINDOW_ID,
   accountUsedPct,
@@ -28,6 +29,7 @@ import {
   parseThresholds,
   previewAccounts,
   providerName,
+  STATUS_BAR_PROVIDERS,
   statusBarSelection,
   tightestWindow,
   tokens,
@@ -136,7 +138,7 @@ export function AccountLine({
 }
 
 const VALID_WINDOWS = new Set<StatusBarWindowMode>(['auto', '5h', '7d', 'both']);
-const VALID_PROVIDERS = new Set<StatusBarProvider>(['auto', 'claude', 'codex', 'grok', 'antigravity', 'kimi']);
+const VALID_PROVIDERS = new Set<StatusBarProvider>(STATUS_BAR_PROVIDERS);
 
 /** Formats the status bar button label for the selected window(s) and mode. */
 export function formatStatusBarLabel(
@@ -182,6 +184,10 @@ export function UsageStatusItem() {
   useEffect(() => {
     if (!useUsage.getState().snapshot) void fetchSnapshot();
   }, []);
+  useEffect(() => {
+    if (open && costStale()) void fetchCost();
+  }, [open]);
+  useMinuteClock(shown && !!snapshot);
   useCardOnScreen(card);
   const close = useCallback(() => {
     hover.cancel();
@@ -238,7 +244,7 @@ export function UsageStatusItem() {
         <span>{label}</span>
       </button>
       {open && (
-        <div ref={card} id={id} className="gui-menu usage-hover" role="tooltip">
+        <div ref={card} id={id} className="gui-menu usage-hover" data-float="" role="tooltip">
           {rows.map(({ account: a, window: w }) => (
             <AccountLine
               key={a.key}

@@ -41,8 +41,8 @@ test('two hubs of a namespace on two hosts share a machine’s node: each sees t
   await instance.api('POST', '/api/machines', { target: ALIAS, label: '' });
   const m = await remote(instance);
   const peer = await instance.peer();
-  const term = new TermClient(instance.baseURL, m);
-  const other = new TermClient(peer.baseURL, m);
+  const term = new TermClient(instance, m);
+  const other = new TermClient(peer, m);
   try {
     expect(await remote(peer)).toBe(m);
     expect(await nodes(sshd, instance.name)).toHaveLength(1);
@@ -69,7 +69,7 @@ test('two hubs of a namespace on two hosts share a machine’s node: each sees t
 test('a newer build takes the node over: the other hub moves to it and stays ready, its terminals with it', async ({ instance, sshd }) => {
   await instance.api('POST', '/api/machines', { target: ALIAS, label: '' });
   const m = await remote(instance);
-  const term = new TermClient(instance.baseURL, m);
+  const term = new TermClient(instance, m);
   // A program that keeps printing, read through the first hub before and
   // after the move.
   const rec = await term.call<{ address: string }>('terminal.run', {
@@ -91,7 +91,7 @@ test('a newer build takes the node over: the other hub moves to it and stays rea
   let other: TermClient | undefined;
   try {
     newer = await instance.peer(paths.hubNewer);
-    other = new TermClient(newer.baseURL, m);
+    other = new TermClient(newer, m);
     // The newer build's node serves the namespace, both hubs through it;
     // the old one ends once the first hub moved.
     const onNewer = async (i: Instance) => (await machineOf(i, m))?.info?.version === paths.newerVersion;

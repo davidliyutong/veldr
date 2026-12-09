@@ -8,9 +8,17 @@ import { RE2JS } from 're2js';
 /** Bounds the include or exclude patterns of a search. */
 const MAX_PATTERNS = 100;
 
-/** The folders no search looks in: version control's data, and
- * node_modules (as VS Code's search.exclude has it). */
-export const SKIPPED = ['.git', '.hg', '.svn', '.bzr', '.jj', 'CVS', 'node_modules'];
+/** Version-control metadata folders: always skipped so packfiles and
+ * internal indices are never scanned, even when ignore files are bypassed. */
+export const VCS_DIRS = ['.git', '.hg', '.svn', '.bzr', '.jj', 'CVS'];
+
+/** Non-VCS folders skipped by default (as VS Code's search.exclude has it)
+ * unless the user asks to include ignored files (noIgnore). */
+export const DEFAULT_IGNORED_DIRS = ['node_modules'];
+
+/** The folders skipped by default: version control's data and
+ * DEFAULT_IGNORED_DIRS. */
+export const SKIPPED = [...VCS_DIRS, ...DEFAULT_IGNORED_DIRS];
 
 /** Splits comma-separated patterns (commas inside braces are alternatives
  * of a pattern), dropping blanks, a leading "./" and a trailing "/". */
@@ -44,9 +52,12 @@ export const anchored = (p: string): boolean => p.includes('/');
 /** ripgrep's --glob values for the include and exclude patterns, with the
  * skipped folders first: an include names files and what is in the folders
  * it names; an exclude, files and folders, which ripgrep then does not
- * enter. A later glob wins over an earlier one. */
-export function rgGlobs(includes: string[], excludes: string[]): string[] {
-  const out = SKIPPED.map((s) => `--glob=!${s}`);
+ * enter. A later glob wins over an earlier one. When noIgnore is true,
+ * DEFAULT_IGNORED_DIRS (e.g. node_modules) are no longer forced out while
+ * VCS_DIRS stay skipped. */
+export function rgGlobs(includes: string[], excludes: string[], noIgnore = false): string[] {
+  const skipped = noIgnore ? VCS_DIRS : SKIPPED;
+  const out = skipped.map((s) => `--glob=!${s}`);
   for (let p of includes) {
     if (anchored(p)) {
       p = '/' + p.replace(/^\//, '');

@@ -1,0 +1,141 @@
+// Machine-side protocol for inspecting and (when explicitly enabled) editing
+// SQLite database files on a local or remote machine via its Node agent.
+// SQLite files open read-only by default; writes require allowWrite: true and
+// optimistic concurrency verification against original row values.
+import { z } from 'zod';
+import { defineProtocol } from '#shared/proto/protocol.ts';
+import {
+  deleteRowsSchema,
+  MAX_FILTERS,
+  MAX_PAGE,
+  MAX_PAGE_SIZE,
+  MAX_SORTS,
+  rowFilterSchema,
+  rowRecordSchema,
+  rowSortSchema,
+  sqlitePathSchema,
+} from './types.ts';
+
+const columnSchema = z.object({
+  name: z.string(),
+  type: z.string(),
+  nullable: z.boolean(),
+  primaryKey: z.boolean(),
+  defaultValue: z.string().nullable().optional(),
+});
+
+const objectSchema = z.object({
+  schema: z.string().optional(),
+  name: z.string(),
+  kind: z.enum(['table', 'view', 'collection']),
+  columns: z.array(columnSchema).optional(),
+  rowCountEstimate: z.number().optional(),
+});
+
+const schemaResult = z.object({
+  engine: z.literal('sqlite'),
+  database: z.string(),
+  readOnly: z.boolean(),
+  objects: z.array(objectSchema),
+});
+
+const rowsResult = z.object({
+  columns: z.array(columnSchema),
+  rows: z.array(z.record(z.string(), z.unknown())),
+  page: z.number().int(),
+  pageSize: z.number().int(),
+  total: z.number().int().nullable(),
+  hasMore: z.boolean(),
+  primaryKeys: z.array(z.string()),
+  readOnly: z.boolean(),
+});
+
+const QUERY_TIMEOUT_MS = 30_000;
+
+export const databasesProtocol = defineProtocol('databases', {
+  schema: {
+    params: z.object({
+      path: sqlitePathSchema,
+      allowWrite: z.boolean().optional(),
+    }),
+    result: schemaResult,
+    timeoutMs: QUERY_TIMEOUT_MS,
+  },
+  rows: {
+    params: z.object({
+      path: sqlitePathSchema,
+      table: z.string().min(1).max(128),
+      page: z.number().int().min(1).max(MAX_PAGE).optional(),
+      pageSize: z.number().int().min(1).max(MAX_PAGE_SIZE).optional(),
+      filters: z.array(rowFilterSchema).max(MAX_FILTERS).optional(),
+      sort: z.array(rowSortSchema).max(MAX_SORTS).optional(),
+      allowWrite: z.boolean().optional(),
+    }),
+    result: rowsResult,
+    timeoutMs: QUERY_TIMEOUT_MS,
+  },
+  insert: {
+    params: z.object({
+      path: sqlitePathSchema,
+      table: z.string().min(1).max(128),
+      values: rowRecordSchema,
+      allowWrite: z.boolean(),
+    }),
+    result: z.object({
+      inserted: z.number().int(),
+      row: z.record(z.string(), z.unknown()).optional(),
+    }),
+    timeoutMs: QUERY_TIMEOUT_MS,
+  },
+  update: {
+    params: z.object({
+      path: sqlitePathSchema,
+      table: z.string().min(1).max(128),
+      key: rowRecordSchema,
+      original: rowRecordSchema,
+      changes: rowRecordSchema,
+      allowWrite: z.boolean(),
+    }),
+    result: z.object({
+      updated: z.number().int(),
+      row: z.record(z.string(), z.unknown()).optional(),
+    }),
+    timeoutMs: QUERY_TIMEOUT_MS,
+  },
+  delete: {
+    params: z.object({
+      path: sqlitePathSchema,
+      table: z.string().min(1).max(128),
+      key: rowRecordSchema,
+      original: rowRecordSchema,
+      allowWrite: z.boolean(),
+    }),
+    result: z.object({
+      deleted: z.number().int(),
+    }),
+    timeoutMs: QUERY_TIMEOUT_MS,
+  },
+  /** Several rows in one transaction, every one or none. A node of an
+   * earlier release refuses the action (unknown action). */
+  deleteMany: {
+    params: z.object({
+      path: sqlitePathSchema,
+      table: z.string().min(1).max(128),
+      rows: deleteRowsSchema,
+      allowWrite: z.boolean(),
+    }),
+    result: z.object({
+      deleted: z.number().int(),
+    }),
+    timeoutMs: QUERY_TIMEOUT_MS,
+  },
+  close: {
+    params: z.object({
+      path: sqlitePathSchema,
+    }),
+    result: z.object({
+      closed: z.boolean(),
+    }),
+    timeoutMs: 10_000,
+  },
+});

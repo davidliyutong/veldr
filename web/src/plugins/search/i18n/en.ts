@@ -2,6 +2,10 @@
 // merged into web/src/i18n/en.ts.
 
 export const en = {
+  'settings.section.search': 'Search',
+  'settings.search.respectIgnoreFiles': 'Respect ignore files',
+  'settings.search.respectIgnoreFiles.desc':
+    'Skip files matched by .gitignore (and .ignore, .rgignore) and default ignored folders such as node_modules. The Search panel’s toggle overrides it for the current session.',
   'search.title': 'Search',
   'search.description': 'Search the contents of the files in a folder of a machine, as VS Code’s search view.',
   'search.noMachine': 'No machine selected.',
@@ -9,6 +13,7 @@ export const en = {
   'search.matchCase': 'Match Case',
   'search.wholeWord': 'Match Whole Word',
   'search.regex': 'Use Regular Expression',
+  'search.noIgnore': 'Include .gitignore ignored files',
   'search.details': 'Toggle Search Details',
   'search.include': 'files to include',
   'search.exclude': 'files to exclude',
@@ -26,12 +31,24 @@ export const en = {
   'search.summary.one': '1 result in 1 file',
   'search.noResults': 'No results found.',
   'search.hint': 'Type to search the files below the folder. Folders such as .git and node_modules are skipped.',
+  'search.hint.noIgnore':
+    'Type to search all files below the folder, including .gitignore ignored files and node_modules (.git and other VCS folders stay skipped).',
   'search.engine.rg': 'ripgrep (respects .gitignore)',
+  'search.engine.rg.noIgnore': 'ripgrep (including ignored files)',
   'search.engine.builtin': 'built-in search (no ripgrep on the machine): files up to 1 MiB, the top-level .gitignore',
+  'search.engine.builtin.noIgnore': 'built-in search (no ripgrep on the machine): files up to 1 MiB, including ignored files',
   'search.truncated.max_results': 'Showing the first {n} results; refine the search to see more.',
   'search.truncated.timeout': 'The search took too long and stopped; the results are incomplete.',
   'search.truncated.max_files': 'The search stopped after reading too many files; the results are incomplete.',
+  'search.truncated.long_line': 'Skipped {n} match lines that were too long (such as minified files).',
+  'search.truncated.long_line.one': 'Skipped 1 match line that was too long (such as a minified file).',
   'search.line': 'Line {line}',
+  'search.menu.open': 'Open',
+  'search.menu.copyPath': 'Copy Path',
+  'search.menu.copyLine': 'Copy Line',
+  'search.menu.exclude': 'Add to Exclude',
+  'search.menu.dismiss': 'Dismiss',
+  'search.clear': 'Clear Search Results',
   'search.error.bad_regex': 'Invalid regular expression.',
   'search.error.bad_glob': 'Invalid include or exclude pattern.',
   'search.error.bad_request': 'The search is not valid.',

@@ -17,8 +17,10 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, conn
 vi.mock('../plugins/monaco', () => ({ createEditor: vi.fn(), createDiffEditor: vi.fn(), loadMonaco: vi.fn() }));
 
 import { useSettings } from '../settings';
+import { emitAgentActivity } from '../lib/machine';
 import { definePlugins } from '../plugins/registry';
 import { useShownDirs } from '../plugins/files/decorations';
+import { notifyFileActivity } from '../plugins/files/gone';
 import { gitPlugin } from '../plugins/git';
 import { limitGitRead, MAX_CONCURRENT_GIT_READS } from '../plugins/git/api';
 import { leaseCount, repoOf } from '../plugins/git/follow';
@@ -42,6 +44,8 @@ import {
   useGit,
   useReposOf,
   watchRepo,
+  watchRepoBranch,
+  gitWatchMessage,
   type RepoState,
 } from '../plugins/git/state';
 import { useTerms } from '../state/terms';
@@ -604,5 +608,148 @@ describe('following a repository', () => {
     await act(async () => void (await c1));
     expect(useGit.getState().repos[repoKey('m', freshRoot)].refs).toBeGreaterThan(0);
     expect(count('repo', freshRoot)).toBeGreaterThan(0);
+  });
+
+  it('cancels watch timers completely when document is hidden and resumes with an immediate nudge when visible', async () => {
+    const setVis = (hidden: boolean) => {
+      Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+      Object.defineProperty(document, 'visibilityState', { value: hidden ? 'hidden' : 'visible', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    const stop = watchRepo('m', root);
+    try {
+      await advance(0);
+      expect(vi.getTimerCount()).toBe(1);
+      const watchesBefore = count('watch');
+      const statusesBefore = count('status');
+
+      // Hide page -> watch timer cleared immediately, zero wakeups for minutes.
+      setVis(true);
+      expect(vi.getTimerCount()).toBe(0);
+      await advance(5 * 60_000);
+      expect(count('watch')).toBe(watchesBefore);
+      expect(count('status')).toBe(statusesBefore);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // Return to visible -> immediately nudges (NUDGE_MS) and resumes watch polling.
+      setVis(false);
+      expect(vi.getTimerCount()).toBe(1);
+      await advance(NUDGE_MS);
+      expect(count('watch')).toBe(watchesBefore + 1);
+      expect(count('status')).toBe(statusesBefore + 1);
+    } finally {
+      setVis(false);
+      stop();
+    }
+  });
+
+  it('halts periodic watch/status polling when push-watched and refreshes immediately on push events and Chat turns', async () => {
+    const stop = watchRepo('m', root);
+    try {
+      await advance(0);
+      expect([count('repo'), count('status')]).toEqual([1, 1]);
+
+      // Hub confirms event-driven watch + initial token snapshot.
+      gitWatchMessage('m', { t: 'watch', repo: root, state: 'watching' });
+      gitWatchMessage('m', { t: 'change', repo: root, token: 't1', refs: 'r1', config: 'c1', worktreeRev: 0 });
+      expect(vi.getTimerCount()).toBe(0);
+
+      const watchesBefore = count('watch');
+      const statusesBefore = count('status');
+
+      // Zero periodic polling and zero keydown timer wakeups across several minutes.
+      await act(async () => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'x' })));
+      await advance(5 * 60_000);
+      expect(count('watch')).toBe(watchesBefore);
+      expect(count('status')).toBe(statusesBefore);
+
+      // Working-tree push event refreshes status without calling HTTP /git/watch or bumping index version.
+      const v0 = state().version;
+      const r0 = state().refs;
+      files = [{ path: 'edit.ts', x: '.', y: 'M', kind: 'changed' }];
+      gitWatchMessage('m', { t: 'change', repo: root, token: 't1', refs: 'r1', config: 'c1', worktreeRev: 1 });
+      await advance(NUDGE_MS);
+      expect(count('watch')).toBe(watchesBefore);
+      expect(count('status')).toBe(statusesBefore + 1);
+      expect([state().version, state().refs, state().status?.files.length]).toEqual([v0, r0, 1]);
+
+      // Ref + config push event bumps version & refs and reloads repo info + status.
+      const reposBefore = count('repo');
+      gitWatchMessage('m', { t: 'change', repo: root, token: 't2', refs: 'r2', config: 'c2', worktreeRev: 1 });
+      await advance(NUDGE_MS);
+      expect([state().version, state().refs, count('repo') - reposBefore, count('status') - statusesBefore]).toEqual([
+        v0 + 1,
+        r0 + 1,
+        1,
+        2,
+      ]);
+
+      // Chat agent turn finishing nudges watched repos on that machine.
+      emitAgentActivity('m', { terminal: '', agent_status: 'done', chat: 'chat-1', agent: 'codex' });
+      await advance(NUDGE_MS);
+      expect(count('status')).toBe(statusesBefore + 3);
+    } finally {
+      stop();
+    }
+  });
+
+  it('watchRepoBranch fetches only lightweight repo info without full working-tree status scans', async () => {
+    let branchName = 'main';
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      const url = new URL(input, 'http://x');
+      if (url.pathname.endsWith('/repo') && url.searchParams.get('path') === root) {
+        calls.push({ action: 'repo', q: url.searchParams });
+        return json({ root, branch: branchName, head: 'abcdef123456', ahead: 0, behind: 0, remotes: [] });
+      }
+      return baseFetch(input, init);
+    });
+
+    const changes: Array<string | undefined> = [];
+    const stop = watchRepoBranch('m', root, () => changes.push(useGit.getState().repos[repoKey('m', root)]?.info?.branch));
+    try {
+      await advance(0);
+      expect(count('repo')).toBe(1);
+      expect(count('status')).toBe(0);
+
+      gitWatchMessage('m', { t: 'watch', repo: root, state: 'watching' });
+      gitWatchMessage('m', { t: 'change', repo: root, token: 't1', refs: 'r1', config: 'c1', worktreeRev: 0 });
+      await advance(5 * 60_000);
+      expect(count('status')).toBe(0);
+      expect(count('watch')).toBe(0);
+
+      branchName = 'feat/branch-only';
+      gitWatchMessage('m', { t: 'change', repo: root, token: 't2', refs: 'r2', config: 'c1', worktreeRev: 0 });
+      await advance(NUDGE_MS);
+      expect(count('repo')).toBe(2);
+      expect(count('status')).toBe(0);
+      expect(changes).toContain('feat/branch-only');
+    } finally {
+      stop();
+    }
+  });
+
+  it('invalidates non-repo directory caches immediately on file activity (external git init)', async () => {
+    let initialized = false;
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+      const url = new URL(input, 'http://x');
+      if (url.pathname.endsWith('/repo') && url.searchParams.get('path') === '/plain/newrepo') {
+        calls.push({ action: 'repo', q: url.searchParams });
+        return initialized
+          ? json({ root: '/plain/newrepo', branch: 'main', head: '1234567', ahead: 0, behind: 0, remotes: [] })
+          : json({ error: 'not_a_repo', message: 'no' }, 404);
+      }
+      return baseFetch(input, init);
+    });
+
+    await expect(repoOf('m', '/plain/newrepo')).resolves.toBeUndefined();
+    expect(count('repo', '/plain/newrepo')).toBe(1);
+
+    // External `git init` emits file activity inside /plain/newrepo; next lookup sees the repo without waiting 60s.
+    initialized = true;
+    notifyFileActivity('m', '/plain/newrepo/.git', true);
+    await expect(repoOf('m', '/plain/newrepo')).resolves.toBe('/plain/newrepo');
+    expect(count('repo', '/plain/newrepo')).toBe(2);
   });
 });

@@ -4,7 +4,8 @@
 #   - fetches (or reuses from dist/hc) the pinned herdr-core for this host
 #     into dist/it/ unless HC_TEST_BIN is already set (IT_SKIP_FETCH=1
 #     disables auto-fetching);
-#   - runs the four herdr-core integration tests;
+#   - runs the terminals' integration test on the node's own core (with
+#     dist/native's pty-holder) and the four herdr-core integration tests;
 #   - runs program windows' integration test natively on Linux with Xvfb, or
 #     inside Docker via scripts/gui-it.sh on macOS / Xvfb-less Linux
 #     (IT_NO_DOCKER=1 disables the Docker fallback);
@@ -52,6 +53,10 @@ if [[ -z "${E2E_CODE_SERVER_SEED:-}" && "${IT_WITH_VSCODE:-}" == 1 ]]; then
   export E2E_CODE_SERVER_SEED="$seed_dir"
 fi
 
+echo "==> terminal core integration tests: the node's own core"
+[[ -n "${SKIP_NATIVE:-}" ]] || native/build.sh release pty-holder
+(cd backend && IT_CORE=internal bun test features/terminals/integration.test.ts)
+
 echo "==> herdr-core integration tests"
 (cd backend && bun test features/terminals/integration.test.ts)
 (cd backend && bun test features/history/integration.test.ts)
@@ -60,7 +65,7 @@ echo "==> herdr-core integration tests"
 
 echo "==> GUI integration test"
 if [[ "$(uname -s)" == Linux ]] && (command -v Xvfb >/dev/null 2>&1 || [[ -x /usr/bin/Xvfb ]]); then
-  [[ -n "${IT_SKIP_FETCH:-}" ]] || bun backend/scripts/fetch-deps.ts --only gui-helper
+  [[ -n "${IT_SKIP_FETCH:-}${SKIP_NATIVE:-}" ]] || native/build.sh release gui-helper
   (cd backend && bun test features/gui/integration.test.ts)
 elif [[ -z "${IT_NO_DOCKER:-}" ]] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   echo "    (running in Linux Docker container via scripts/gui-it.sh)"

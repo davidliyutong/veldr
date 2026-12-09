@@ -15,6 +15,9 @@ import * as L from '../term/layout';
 import { FakeHub, settle } from './fakeTerms';
 import { openEditor, openToSide } from '../plugins/files/ops';
 import { openDiff } from '../plugins/git/ops';
+import { actions } from '../actions';
+import { allPlugins, definePlugins } from '../plugins/registry';
+import { filesPlugin } from '../plugins/files';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -67,6 +70,30 @@ describe('opening files', () => {
     await openEditor('a', '/home/u/w1/b.go');
     expect(editorTabs()).toHaveLength(4);
     expect(ws().selected).toBe(1);
+  });
+
+  it("opens what a terminal's command asks for in editors to keep, in that terminal's workspace", async () => {
+    const saved = [...allPlugins()];
+    definePlugins([filesPlugin]);
+    hub.model.mutate('a', (l) => L.openTerminal(L.createWorkspace(l, 'w2', 'two', '/srv'), 's2', 'w2'));
+    hub.model.mutate('a', (l) => L.selectWorkspace(l, 'w1'));
+    const off = hub.model.onOpen((m, terminal, files) => void actions.openFromTerminal(m, terminal, files));
+    expect(hub.sent).toContainEqual({ t: 'opens' });
+    hub.push({ t: 'open', m: 'a', terminal: 's2', files: [{ path: '/srv/a.go', line: 7, col: 2 }, { path: '/srv/b.go' }] });
+    await vi.waitFor(() => expect(L.pluginViews(layout().workspaces[1], 'files', 'editor')).toHaveLength(2));
+    const views = L.pluginViews(layout().workspaces[1], 'files', 'editor').map((v) => v.view);
+    expect(views.map((v) => [v.path, v.preview, v.line, v.col])).toEqual([
+      ['/srv/a.go', false, 7, 2],
+      ['/srv/b.go', false, undefined, undefined],
+    ]);
+    expect(L.pluginViews(ws(), 'files', 'editor')).toEqual([]);
+    // A message of another form opens nothing.
+    hub.push({ t: 'open', m: 'a', terminal: 's2', files: [{ path: 'relative.go' }] });
+    hub.push({ t: 'open', m: 'a', terminal: 's2', files: [] });
+    await settle();
+    expect(L.pluginViews(layout().workspaces[1], 'files', 'editor')).toHaveLength(2);
+    off();
+    definePlugins(saved);
   });
 
   it('opens to the side split beside the focused pane', async () => {

@@ -1,16 +1,19 @@
-// A machine's terminal core as its agent runs it (op hc): its status, the
-// executable this build carries installed where it differs, started when
-// none runs, restarted when another build runs (its successor adopts the
-// programs). The agent hashes the executable again and runs it only when
-// it is the build's.
+// A machine's terminal core as its agent runs it (op hc): its status, started
+// when none runs (the kind the machine's setting asks for; a running one is
+// kept whatever it is), restarted when asked (its successor adopts the
+// programs). For herdr-core, kept as a fallback beside the node's own
+// core, the executable this build carries is installed where it differs; the
+// agent hashes it again and runs it only when it is the build's. Nodes of
+// earlier releases report no kind: they run herdr-core.
 import type { Logger } from '#shared/lib/log.ts';
-import { ChunkWriter, HCCode, Op, readLine, type HCStatus, type Reply } from '#shared/proto/agentproto/index.ts';
+import { ChunkWriter, HCCode, Op, readLine, type CoreChoice, type HCStatus, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Audit } from '#kernel/audit.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import { AgentError, closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { Code } from './messages.ts';
 
-/** herdr-core for a platform (Go's os/arch names): gzip-compressed, and
+/** herdr-core for a platform (os linux or darwin, arch amd64 or arm64, as
+ * the release archives name them): gzip-compressed, and
  * the SHA-256 of the executable (kernel/payloads.ts). */
 export type HCSource = (os: string, arch: string) => Promise<{ gz: Uint8Array; digest: string }>;
 
@@ -29,16 +32,23 @@ export const online = (m: Machine): boolean => m.connected;
 
 /** The terminal core's status (action status); throws when the agent does
  * not answer with one. */
-export async function hcStatus(m: Machine, signal: AbortSignal, timeoutMs: number): Promise<HCStatus> {
-  const rep = await m.request({ op: Op.HC, action: 'status' }, { signal, timeoutMs });
+export async function hcStatus(m: Machine, signal: AbortSignal, timeoutMs: number, core?: CoreChoice): Promise<HCStatus> {
+  const rep = await m.request({ op: Op.HC, action: 'status', ...(core ? { core } : {}) }, { signal, timeoutMs });
   if (!rep.hc) throw new Error('hc status: no status in the reply');
   return rep.hc;
 }
 
 /** Runs an action of the terminal core (start, restart, stop); throws when
  * the agent refuses it or does not answer. */
-export async function hcAction(m: Machine, action: string, digest: string, signal: AbortSignal, timeoutMs: number): Promise<Reply> {
-  return m.request({ op: Op.HC, action, ...(digest ? { digest } : {}) }, { signal, timeoutMs });
+export async function hcAction(
+  m: Machine,
+  action: string,
+  digest: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+  core?: CoreChoice,
+): Promise<Reply> {
+  return m.request({ op: Op.HC, action, ...(digest ? { digest } : {}), ...(core ? { core } : {}) }, { signal, timeoutMs });
 }
 
 /** Uploads the executable (gz, of digest) as ChunkWriter chunks after the
@@ -73,6 +83,8 @@ export interface EnsureOptions {
   stopped: () => boolean;
   /** Who the backend is, for the log. */
   id: string;
+  /** The core the machine's setting asks for when none runs. */
+  core?: CoreChoice;
   signal: AbortSignal;
   timeoutMs: number;
 }
@@ -85,13 +97,18 @@ export async function ensure(m: Machine, o: EnsureOptions, d: LifecycleDeps): Pr
   const signal = AbortSignal.any([o.signal, AbortSignal.timeout(o.timeoutMs)]);
   let st: HCStatus;
   try {
-    st = await hcStatus(m, signal, o.timeoutMs);
+    st = await hcStatus(m, signal, o.timeoutMs, o.core);
   } catch {
     return Code.Offline;
   }
   let gz: Uint8Array | null = null;
   let digest = '';
-  if (st.embedded) {
+  // herdr-core's executable matters only when herdr-core runs or would
+  // start; a node of an earlier release reports no kind and runs it.
+  const herdr = st.kind === undefined || st.kind === 'herdr-core';
+  if (!herdr) {
+    // The node's own core: nothing to install from here.
+  } else if (st.embedded) {
     // The machine build carries its platform's herdr-core (the TypeScript
     // machine executable, verified by its digest when it was installed):
     // that one runs, installed from the machine's own copy, when it is the
@@ -102,7 +119,7 @@ export async function ensure(m: Machine, o: EnsureOptions, d: LifecycleDeps): Pr
       return Code.Install;
     }
     digest = st.embedded;
-  } else if (d.hc)
+  } else if (d.hc && herdr)
     try {
       ({ gz, digest } = await d.hc(info.os, info.arch));
     } catch {
@@ -110,6 +127,7 @@ export async function ensure(m: Machine, o: EnsureOptions, d: LifecycleDeps): Pr
     }
   if (o.stopped()) return st.running ? '' : Code.Stopped;
   if (st.atomic_ensure) return ensureAtomically(m, o, d, signal, digest, gz);
+  // Below: nodes of earlier releases, which run herdr-core alone.
   let installed = false;
   if (digest && (gz || st.embedded) && st.digest !== digest) {
     let r: Reply | undefined;
@@ -166,7 +184,13 @@ async function ensureAtomically(
   let uploading = false;
   try {
     const { conn, reply } = await m.open(
-      { op: Op.HC, action: 'ensure', ...(digest ? { digest } : {}), ...(o.restart ? { restart: true } : {}) },
+      {
+        op: Op.HC,
+        action: 'ensure',
+        ...(digest ? { digest } : {}),
+        ...(o.restart ? { restart: true } : {}),
+        ...(o.core ? { core: o.core } : {}),
+      },
       { signal, timeoutMs: o.timeoutMs },
     );
     if (reply.hc_upload) {

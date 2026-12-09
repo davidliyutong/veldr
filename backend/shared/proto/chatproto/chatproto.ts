@@ -43,6 +43,11 @@ export const TOOL_OUTPUT_END = 16 << 10;
 export const MAX_EVENTS_LIMIT = 1000;
 /** Default UTF-8 byte budget of one Op.Events page or Op.Attach window. */
 export const MAX_EVENTS_PAGE_BYTES = 2 << 20;
+/** The Request.from of an Op.Attach that wants no stored event, only the
+ * commands of its connection (the hub's handoff): after every sequence
+ * number a chat reaches. Sequence numbers are safe integers: this is the
+ * largest the host takes, and it refuses a larger one (Code.BadRequest). */
+export const AFTER_ALL = Number.MAX_SAFE_INTEGER;
 /** The socket's file name in the instance's run directory. */
 export const SOCKET_NAME = 'chat.sock';
 /** The longest a host takes to end once it stops (Op.Shutdown, a signal,
@@ -158,6 +163,14 @@ export const Op = {
   /** Reads one page of stored events of Request.chat before Request.before or
    * after Request.after (Response.events, first, last, hasEarlier, hasLater). */
   Events: 'events',
+  /** Lets Request.chat, made without Request.collab, collaborate from now
+   * on: the host keeps it with the chat, and its agent gets the
+   * collaboration MCP server at each start. An agent that runs (or starts)
+   * is started again at once, its session taken up again, which ends the
+   * turn it runs; one that does not run gets the server at its next start
+   * (Response.chat; Response.restarted says which). A host of an earlier
+   * build refuses it as an unknown op (Code.BadRequest). */
+  Collab: 'collab',
 } as const;
 export type Op = (typeof Op)[keyof typeof Op];
 
@@ -285,8 +298,13 @@ export interface Request {
   /** Additional environment variables for Op.New's agent process (kept in
    * memory only, never persisted to the journal or logged). */
   env?: Record<string, string>;
-  /** The chat of Op.Attach, Op.Close, Op.Delete, Op.Archive, Op.Unarchive
-   * and Op.Seen. */
+  /** Op.New's, Op.Fork's and Op.Switch's chat collaborates: its agent gets
+   * the collaboration MCP server (docs/features/47-agent-collab.md) as the
+   * agent session of the chat's id, at each start; the host keeps it with
+   * the chat. A host of an earlier build ignores it. */
+  collab?: boolean;
+  /** The chat of Op.Attach, Op.Close, Op.Delete, Op.Archive, Op.Unarchive,
+   * Op.Seen and Op.Collab. */
   chat?: string;
   /** The last sequence number an attaching client has: the stored events
    * after it are sent. */
@@ -321,7 +339,16 @@ export interface Request {
   refresh?: boolean;
   /** Inclusive upper sequence number bound for Op.Fork, Op.Switch and Op.Export. */
   upToSeq?: number;
-  /** Optional title for Op.Fork's new chat. */
+  /** Op.Fork makes a side chat (`/btw`): a fork through the chat's newest
+   * finished turn, also while a later turn runs (Request.upToSeq is then
+   * the host's to say), which the running turn neither waits for nor
+   * notices. The new chat is Chat.sideOf the forked one. Only the agent's
+   * own fork of its session makes one: without it the request is refused
+   * with Code.Unsupported, and with Code.Busy while no turn has finished. */
+  side?: boolean;
+  /** Optional title of Op.Fork's or Op.New's new chat (a collaborating
+   * agent's nickname, start_agent); the agent's own titles do not replace
+   * it, as after CommandOp.Rename. */
   title?: string;
   /** Destination agent kind for Op.Switch. */
   targetKind?: string;
@@ -367,8 +394,10 @@ export interface Response {
   agents?: AgentStatus[];
   /** Answers Op.Chats. */
   chats?: Chat[];
-  /** Answers Op.New, Op.Attach, Op.Fork and Op.Switch. */
+  /** Answers Op.New, Op.Attach, Op.Fork, Op.Switch and Op.Collab. */
   chat?: Chat;
+  /** Answers Op.Collab: whether its agent was started again (it ran). */
+  restarted?: boolean;
   /** Answers Op.Attach and Op.Events: the lowest sequence number still stored,
    * or the next one's when none is. A client whose from is lower than first-1
    * missed events. */
@@ -379,6 +408,12 @@ export interface Response {
   /** Answers Op.Attach (when windowed by tail/around): highest seq included in
    * this subscription's initial replay. */
   replayTo?: number;
+  /** Answers Op.Attach (when windowed by tail/around): the stored queued
+   * events (EventType.Queued, QueuedState.Waiting) of messages still waiting
+   * that tell them from before replayFrom, the oldest first, which the
+   * client takes as it takes those it is replayed. A window starts at the
+   * oldest within the host's bound of its end instead. */
+  queued?: Event[];
   /** Answers Op.Events: stored events in ascending seq order. */
   events?: Event[];
   /** Answers Op.Events: highest seq stored in the chat's journal. */
@@ -507,8 +542,7 @@ export interface HostStatus {
   totalBytes: number;
   ending: number;
   settings: HostSettings;
-  /** null from a Go host that has none. */
-  sessions: HostSessionInfo[] | null;
+  sessions: HostSessionInfo[];
 }
 
 /** The reasons of an AgentStatus that is not available. */
@@ -626,6 +660,9 @@ export interface Chat {
   /** The session went on in a terminal (Op.Handoff); what it did there is
    * brought into the log when the chat takes a prompt again. */
   handedOff?: boolean;
+  /** The chat is a side chat of that chat (Op.Fork with Request.side): a
+   * chat of its own in every other way; the chat it names may be gone. */
+  sideOf?: string;
   /** The version of the agent's program. */
   agentVersion?: string;
   /** The session's configuration options with their current values: model,
@@ -641,8 +678,8 @@ export interface Chat {
   capabilities: Capabilities;
 }
 
-/** What Op.Watch tells of the chat. Members Go leaves out when empty are
- * left out, so the line is the one the Go host writes. */
+/** What Op.Watch tells of the chat: its members that are empty (seen 0,
+ * not unread, not archived) left out. */
 export function stateOf(c: Chat): ChatState {
   return {
     id: c.id,
@@ -657,6 +694,7 @@ export function stateOf(c: Chat): ChatState {
     ...(c.status === Status.Done ? { unread: true } : {}),
     sessionId: c.sessionId,
     ...(c.archived ? { archived: true } : {}),
+    ...(c.sideOf ? { sideOf: c.sideOf } : {}),
   };
 }
 
@@ -678,6 +716,8 @@ export interface ChatState {
   sessionId: string;
   /** The chat was archived (Op.Archive). */
   archived?: boolean;
+  /** The chat is a side chat of that chat (Chat.sideOf). */
+  sideOf?: string;
 }
 
 /** What a chat's agent can do, for the UIs to offer. */
@@ -731,8 +771,7 @@ export interface ConfigOption {
   category?: string;
   type: string;
   currentValue: string;
-  /** null from a Go writer that has none. */
-  options: ConfigValue[] | null;
+  options: ConfigValue[];
 }
 
 /** A value of a ConfigOption. */
@@ -1207,13 +1246,12 @@ export const Code = {
   /** Op.Trust of a directory that may not be trusted (see Op.Trust). */
   UnsafeFolder: 'unsafe_folder',
   /** The agent's adapter runs on a library the machine does not have and
-   * could not get (the TypeScript build's Claude Code adapter: Anthropic's
+   * could not get (Claude Code's adapter: Anthropic's
    * Agent SDK, fetched on use). */
   SdkUnavailable: 'sdk_unavailable',
 } as const;
 
-/** Why a request, a command, a turn or a chat failed (the Go package's
- * Error). message is for logs and for a reader who wants the detail;
+/** Why a request, a command, a turn or a chat failed. message is for logs and for a reader who wants the detail;
  * programs go by code. */
 export interface ChatError {
   code: string;

@@ -1,16 +1,18 @@
-// Video encoding of program windows (the Go agent's guivideo.go). The hub
-// brings an encoder built on ffmpeg (scripts/build-ffmpeg.sh,
-// scripts/encoder) and pushes it to ~/<data>/video/<digest prefix>/encoder,
-// shared by instances; the machine runs it only when its SHA-256 is the
-// digest the hub sent. A machine build that carries its own encoder puts
-// that one there when the hub has none for the machine. Builds not used
-// for VERSION_RETENTION_MS are removed. Without one, or when it cannot
-// encode, windows are sent as pictures. The GUI helper runs the encoders
-// of windows; the node only probes once which kinds work.
+// Video encoding of program windows. The hub brings an encoder built on
+// ffmpeg (scripts/build-ffmpeg.sh, scripts/encoder) and pushes it to
+// ~/<data>/video/<digest prefix>/encoder, shared by instances; the machine
+// runs it only when its SHA-256 is the digest the hub sent. A machine build
+// that carries its own encoder puts that one there when the hub has none
+// for the machine. Builds not used for VERSION_RETENTION_MS are removed.
+// Without one, or when it cannot encode, windows are sent as pictures. The
+// GUI helper runs the encoders of windows; the node only probes which
+// kinds work, all at once, and keeps the answer beside the encoder
+// (kinds.json, with the GPUs it was probed on) for a day, so that a node
+// that takes over does not probe again.
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, utimes } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { createGunzip } from 'node:zlib';
 import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
@@ -27,6 +29,15 @@ export const KINDS = ['avc1', 'vp8'];
 /** Starting an encoder (GPU initialization), and a frame's round trip. */
 const START_MS = 15_000;
 const FRAME_MS = 3_000;
+/** A probe's answer is used again for this long on the same GPUs. */
+export const PROBE_CACHE_MS = 24 * 60 * 60_000;
+
+/** What the machine's GPUs are, as far as encoders see them: render nodes
+ * and NVIDIA's GPUs. */
+async function gpuPrint(): Promise<string> {
+  const names = async (d: string) => (await readdir(d).catch(() => [] as string[])).sort().join(',');
+  return `${await names('/dev/dri')};${await names('/proc/driver/nvidia/gpus')}`;
+}
 
 export const validDigest = (d: string) => /^[0-9a-f]{64}$/.test(d);
 
@@ -160,23 +171,41 @@ export class Video {
     }
   }
 
-  /** The stream kinds bin makes on this machine, probed once per agent by
-   * encoding a small frame. */
+  /** The stream kinds bin makes on this machine, probed once per agent
+   * (or taken from the answer kept beside it) by encoding a small frame of
+   * each kind at once. */
   kindsOf(bin: string): Promise<string[]> {
     if (this.bin === bin && this.kinds) return Promise.resolve(this.kinds);
     // Probing takes seconds (GPU initialization); windows are sent as
     // pictures meanwhile.
     this.probing ??= (async () => {
-      const out: string[] = [];
-      for (const k of KINDS) {
-        const err = await this.probe(bin, k);
-        if (!err) out.push(k);
-        else this.logger(`gui: video ${k} unavailable: ${err}`);
+      const cache = posix.join(posix.dirname(bin), 'kinds.json');
+      const print = await gpuPrint();
+      let out = await this.cached(cache, print);
+      if (!out) {
+        const errs = await Promise.all(KINDS.map((k) => this.probe(bin, k)));
+        out = KINDS.filter((k, i) => {
+          if (errs[i]) this.logger(`gui: video ${k} unavailable: ${errs[i]}`);
+          return !errs[i];
+        });
+        await writeFile(cache, JSON.stringify({ kinds: out, gpus: print, at: Date.now() }), { mode: 0o600 }).catch(() => {});
       }
       if (this.bin === bin) this.kinds = out;
       return out;
     })().finally(() => (this.probing = null));
     return this.probing;
+  }
+
+  /** The kinds probed earlier on the same GPUs within PROBE_CACHE_MS. */
+  private async cached(path: string, print: string): Promise<string[] | null> {
+    try {
+      const v = JSON.parse(await readFile(path, 'utf8')) as { kinds?: unknown; gpus?: unknown; at?: unknown };
+      if (v.gpus !== print || typeof v.at !== 'number' || Math.abs(Date.now() - v.at) > PROBE_CACHE_MS) return null;
+      if (!Array.isArray(v.kinds) || !v.kinds.every((k) => KINDS.includes(k as string))) return null;
+      return v.kinds as string[];
+    } catch {
+      return null;
+    }
   }
 
   /** The encoder and the kinds it makes once installed and probed. */

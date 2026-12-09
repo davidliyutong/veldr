@@ -9,7 +9,7 @@ test('a chat streams answers and asks before it writes', async ({ app, instance 
   const pane = await newChat(app);
   await send(pane, 'hello there');
   await expect(log(pane)).toContainText('Echo #1: hello there');
-  await expect(pane.locator('.chat-title')).toHaveText('hello there');
+  await expect(pane.locator('[data-chat-title]')).toHaveText('hello there');
 
   // Allowed once: the agent writes the file.
   await send(pane, 'permission allowed.txt');
@@ -88,28 +88,28 @@ test('an archived chat keeps its log and comes back from the Chats panel', async
   await send(pane, 'keep me');
   await expect(log(pane)).toContainText('Echo #1: keep me');
   const panel = await showPanel(app, 'Chats');
-  const list = panel.getByRole('list', { name: 'Chats' });
-  await expect(list.getByRole('listitem')).toHaveCount(1);
+  const list = panel.getByRole('listbox', { name: 'Chats' });
+  await expect(list.getByRole('option')).toHaveCount(1);
 
   // Archive: out of the list, said in a toast, listed apart.
   // Row actions show on hover.
-  await list.getByRole('listitem').hover();
+  await list.getByRole('option').hover();
   await list.getByRole('button', { name: 'Archive the chat keep me' }).click();
   await expect(app.locator('.toasts-left')).toContainText('“keep me” archived.');
-  await expect(list.getByRole('listitem')).toHaveCount(0);
+  await expect(list.getByRole('option')).toHaveCount(0);
   await waitFor(async () => (await onlyChat(instance)).archived, { what: 'the chat archived on the host' });
   await panel.getByRole('button', { name: 'Archived (1)' }).click();
-  const archived = panel.getByRole('list', { name: 'Archived chats' });
-  await expect(archived.getByRole('listitem')).toHaveCount(1);
+  const archived = panel.getByRole('listbox', { name: 'Archived chats' });
+  await expect(archived.getByRole('option')).toHaveCount(1);
 
   // Restore: back in the list, its log as it was, the session going on.
-  await archived.getByRole('listitem').hover();
+  await archived.getByRole('option').hover();
   await archived.getByRole('button', { name: 'Restore the chat keep me' }).click();
-  await expect(list.getByRole('listitem')).toHaveCount(1);
+  await expect(list.getByRole('option')).toHaveCount(1);
   await expect(panel.getByRole('button', { name: /^Archived/ })).toHaveCount(0);
   await waitFor(async () => !(await onlyChat(instance)).archived, { what: 'the chat restored on the host' });
   await list
-    .getByRole('listitem')
+    .getByRole('option')
     .getByRole('button', { name: /keep me/ })
     .first()
     .click();

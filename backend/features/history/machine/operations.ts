@@ -225,9 +225,10 @@ export function historyOperations(env: HistoryEnvironment, o: HistoryMachineOpti
      * HOST_FILE_RETENTION. */
     async housekeep(signal: AbortSignal, when: Date) {
       signal.throwIfAborted();
-      await pruneAge(env.base, memory, when.getTime());
+      const cutoffMs = o.now ? now() : when.getTime();
+      await pruneAge(env.base, memory, cutoffMs);
       signal.throwIfAborted();
-      if (env.base !== '' && env.base.startsWith('/')) pruneHostFiles(env.base, MACHINE_DB, HOST_FILE_RETENTION, when);
+      if (env.base !== '' && env.base.startsWith('/')) pruneHostFiles(env.base, MACHINE_DB, HOST_FILE_RETENTION, new Date(cutoffMs));
     },
   };
 }

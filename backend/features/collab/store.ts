@@ -1,0 +1,354 @@
+// SQLite state for Agent Collaboration: hub identity, per-workspace toggles,
+// agent sessions, object ownership bindings, the agents' messages (bounded,
+// kept 7 days), and managed config release history.
+// Uses #shared/store/openShared (hub-<host>.db) or an in-memory SQLite DB when
+// no settings path exists.
+import { randomBytes } from 'node:crypto';
+import { DB, openShared } from '#shared/store/index.ts';
+import { Fail } from '#kernel/fail.ts';
+import {
+  MESSAGE_RETENTION_MS,
+  type AgentPermissions,
+  type CollabMessage,
+  type CollabSession,
+  type CrossWorkspaceMode,
+  type MessageStatus,
+  type MessageVia,
+  type ManagedConfigRelease,
+  type NodeConfigActivation,
+  type ObjectKind,
+  type PermissionTier,
+  type TrackedObject,
+  type WorkspaceRef,
+  type WorkspaceState,
+  validCollabId,
+  workspaceKey,
+} from './types.ts';
+import * as configsStore from './store/configs.ts';
+import * as messagesStore from './store/messages.ts';
+import type { MessageFilter } from './store/messages.ts';
+import {
+  MIGRATIONS,
+  openMemoryDB,
+  toWorkspaceState,
+  type CollabStoreOptions,
+  type SendMessageInput,
+  type SendMessageResult,
+  type StoreContext,
+  type WorkspaceRow,
+} from './store/schema.ts';
+import * as sessionsStore from './store/sessions.ts';
+
+export type { CollabStoreOptions, SendMessageInput, SendMessageResult } from './store/schema.ts';
+
+export class CollabStore {
+  private readonly dbPath: string;
+  private readonly fixedHubId?: string;
+  private readonly now: () => number;
+  private db: DB | null = null;
+  private cachedHubId: string | null = null;
+  private readonly ctx: StoreContext;
+
+  constructor(opts: CollabStoreOptions = {}) {
+    this.dbPath = opts.dbPath ?? '';
+    this.fixedHubId = opts.hubId;
+    this.now = opts.now ?? Date.now;
+    this.ctx = {
+      open: () => this.open(),
+      hubId: () => this.hubId(),
+      now: () => this.now(),
+      verifyWorkspace: (ref) => this.verifyWorkspace(ref),
+    };
+  }
+
+  private open(): DB {
+    if (this.db && !this.db.closed) return this.db;
+    if (this.dbPath) {
+      const db = openShared(this.dbPath);
+      if (!db.readOnly) db.migrate('collab', MIGRATIONS);
+      this.db = db;
+    } else {
+      this.db = openMemoryDB();
+    }
+    return this.db;
+  }
+
+  close(): void {
+    if (this.db && !this.db.closed) this.db.close();
+    this.db = null;
+  }
+
+  /** Stable Hub identifier verified on every workspace ref. */
+  hubId(): string {
+    if (this.fixedHubId) return this.fixedHubId;
+    if (this.cachedHubId) return this.cachedHubId;
+    const db = this.open();
+    const row = db.get<{ value: string }>('SELECT value FROM collab_meta WHERE key = ?', 'hub_id');
+    if (row?.value) {
+      this.cachedHubId = row.value;
+      return row.value;
+    }
+    const generated = `hub_${randomBytes(12).toString('hex')}`;
+    if (!db.readOnly) {
+      db.run('INSERT OR IGNORE INTO collab_meta (key, value) VALUES (?, ?)', 'hub_id', generated);
+    }
+    const saved = db.get<{ value: string }>('SELECT value FROM collab_meta WHERE key = ?', 'hub_id')?.value ?? generated;
+    this.cachedHubId = saved;
+    return saved;
+  }
+
+  /** Verifies that a workspace ref belongs to this Hub and has valid IDs. */
+  verifyWorkspace(ref: { hubId?: string; nodeId: string; workspaceId: string }): WorkspaceRef {
+    const ownHub = this.hubId();
+    if (ref.hubId && ref.hubId !== ownHub) {
+      throw new Fail('workspace_hub_mismatch', 403, 'workspace hubId does not match this hub');
+    }
+    if (!validCollabId(ref.nodeId) || !validCollabId(ref.workspaceId)) {
+      throw new Fail('invalid_workspace', 400, 'invalid nodeId or workspaceId');
+    }
+    return { hubId: ownHub, nodeId: ref.nodeId, workspaceId: ref.workspaceId };
+  }
+
+  // --- Workspaces ---
+
+  getWorkspace(
+    nodeId: string,
+    workspaceId: string,
+    defaults: { mcpEnabled: boolean; managedConfigEnabled: boolean } = { mcpEnabled: false, managedConfigEnabled: false },
+  ): WorkspaceState {
+    const ref = this.verifyWorkspace({ nodeId, workspaceId });
+    const db = this.open();
+    const row = db.get<WorkspaceRow>(
+      'SELECT * FROM collab_workspaces WHERE hub_id = ? AND node_id = ? AND workspace_id = ?',
+      ref.hubId,
+      ref.nodeId,
+      ref.workspaceId,
+    );
+    if (!row) {
+      return {
+        hubId: ref.hubId,
+        nodeId: ref.nodeId,
+        workspaceId: ref.workspaceId,
+        workspaceKey: workspaceKey(ref),
+        mcpEnabled: defaults.mcpEnabled,
+        managedConfigEnabled: defaults.managedConfigEnabled,
+        crossWorkspaceMode: 'always_ask',
+        explicit: false,
+        updatedAt: 0,
+      };
+    }
+    return toWorkspaceState(row);
+  }
+
+  listWorkspaces(): WorkspaceState[] {
+    const db = this.open();
+    const rows = db.all<WorkspaceRow>('SELECT * FROM collab_workspaces WHERE hub_id = ? ORDER BY node_id, workspace_id', this.hubId());
+    return rows.map((r) => toWorkspaceState(r));
+  }
+
+  setWorkspace(
+    nodeId: string,
+    workspaceId: string,
+    patch: { mcpEnabled?: boolean; managedConfigEnabled?: boolean; crossWorkspaceMode?: CrossWorkspaceMode },
+    defaults: { mcpEnabled: boolean; managedConfigEnabled: boolean } = { mcpEnabled: false, managedConfigEnabled: false },
+  ): { before: WorkspaceState; after: WorkspaceState } {
+    const ref = this.verifyWorkspace({ nodeId, workspaceId });
+    const db = this.open();
+    return db.update(() => {
+      const before = this.getWorkspace(ref.nodeId, ref.workspaceId, defaults);
+      const mcpEnabled = patch.mcpEnabled ?? before.mcpEnabled;
+      const managedConfigEnabled = patch.managedConfigEnabled ?? before.managedConfigEnabled;
+      const crossWorkspaceMode = patch.crossWorkspaceMode ?? before.crossWorkspaceMode;
+      const updatedAt = this.now();
+      db.run(
+        `INSERT INTO collab_workspaces (hub_id, node_id, workspace_id, mcp_enabled, managed_config_enabled, cross_workspace_mode, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (hub_id, node_id, workspace_id) DO UPDATE SET
+           mcp_enabled = excluded.mcp_enabled,
+           managed_config_enabled = excluded.managed_config_enabled,
+           cross_workspace_mode = excluded.cross_workspace_mode,
+           updated_at = excluded.updated_at`,
+        ref.hubId,
+        ref.nodeId,
+        ref.workspaceId,
+        mcpEnabled ? 1 : 0,
+        managedConfigEnabled ? 1 : 0,
+        crossWorkspaceMode,
+        updatedAt,
+      );
+      const after: WorkspaceState = {
+        hubId: ref.hubId,
+        nodeId: ref.nodeId,
+        workspaceId: ref.workspaceId,
+        workspaceKey: workspaceKey(ref),
+        mcpEnabled,
+        managedConfigEnabled,
+        crossWorkspaceMode,
+        explicit: true,
+        updatedAt,
+      };
+      return { before, after };
+    });
+  }
+
+  // --- Sessions ---
+
+  registerSession(input: sessionsStore.RegisterSessionInput): CollabSession {
+    return sessionsStore.registerSession(this.ctx, input);
+  }
+
+  sessionPrincipal(sessionId: string): string | undefined {
+    return sessionsStore.sessionPrincipal(this.ctx, sessionId);
+  }
+
+  sessionOrigin(sessionId: string): string | undefined {
+    return sessionsStore.sessionOrigin(this.ctx, sessionId);
+  }
+
+  getSession(sessionId: string): CollabSession | undefined {
+    return sessionsStore.getSession(this.ctx, sessionId);
+  }
+
+  listSessions(filter?: { nodeId?: string; workspaceId?: string; includeClosed?: boolean }): CollabSession[] {
+    return sessionsStore.listSessions(this.ctx, filter);
+  }
+
+  setSessionWake(sessionId: string, enabled: boolean): CollabSession {
+    return sessionsStore.setSessionWake(this.ctx, sessionId, enabled);
+  }
+
+  /** Whether an agent stopped sessionId's chat (stop_agent): a message
+   * resumes it, unlike one the user stopped. */
+  agentStopped(sessionId: string): boolean {
+    return sessionsStore.agentStopped(this.ctx, sessionId);
+  }
+
+  setAgentStopped(sessionId: string, on: boolean): void {
+    sessionsStore.setAgentStopped(this.ctx, sessionId, on);
+  }
+
+  /** When sessionId's agent last asked its collaboration server for its
+   * tools since it started (0: not yet). */
+  mcpAttachedAt(sessionId: string): number {
+    return sessionsStore.mcpAttachedAt(this.ctx, sessionId);
+  }
+
+  setMcpAttachedAt(sessionId: string, at: number): void {
+    sessionsStore.setMcpAttachedAt(this.ctx, sessionId, at);
+  }
+
+  /** Forgets a workspace's switches and the terminals and files bound to
+   * it; true when it was configured. */
+  deleteWorkspace(nodeId: string, workspaceId: string): boolean {
+    return sessionsStore.deleteWorkspace(this.ctx, nodeId, workspaceId);
+  }
+
+  setSessionPermissions(
+    sessionId: string,
+    patch: { tier?: PermissionTier; crossWorkspace?: CrossWorkspaceMode; permissions?: AgentPermissions },
+  ): CollabSession {
+    return sessionsStore.setSessionPermissions(this.ctx, sessionId, patch);
+  }
+
+  setSessionStatus(sessionId: string, status: CollabSession['status']): void {
+    sessionsStore.setSessionStatus(this.ctx, sessionId, status);
+  }
+
+  deleteSession(sessionId: string): boolean {
+    return sessionsStore.deleteSession(this.ctx, sessionId);
+  }
+
+  // --- Tracked Objects (Workspace Ownership) ---
+
+  bindObject(input: sessionsStore.BindObjectInput): TrackedObject {
+    return sessionsStore.bindObject(this.ctx, input);
+  }
+
+  getObject(objectId: string): TrackedObject | undefined {
+    return sessionsStore.getObject(this.ctx, objectId);
+  }
+
+  listObjects(filter?: { nodeId?: string; workspaceId?: string; objectKind?: ObjectKind }): TrackedObject[] {
+    return sessionsStore.listObjects(this.ctx, filter);
+  }
+
+  removeObject(objectId: string): void {
+    sessionsStore.removeObject(this.ctx, objectId);
+  }
+
+  // --- Messages (16 KiB each, 500 to an agent, kept 7 days) ---
+
+  /** Removes sessions closed longer than a message is kept. */
+  pruneClosedSessions(): number {
+    return sessionsStore.pruneClosedSessions(this.ctx, this.ctx.now() - MESSAGE_RETENTION_MS);
+  }
+
+  pruneExpiredMessages(): number {
+    return messagesStore.pruneExpiredMessages(this.ctx);
+  }
+
+  sendMessage(input: SendMessageInput): SendMessageResult {
+    return messagesStore.sendMessage(this.ctx, input);
+  }
+
+  getMessage(messageId: string): CollabMessage | undefined {
+    return messagesStore.getMessage(this.ctx, messageId);
+  }
+
+  /** Moves a queued message on (delivered, withdrawn or failed): true when
+   * it was queued. */
+  settleMessage(messageId: string, status: Exclude<MessageStatus, 'queued'>, o: { via?: MessageVia; error?: string } = {}): boolean {
+    return messagesStore.settleMessage(this.ctx, messageId, status, o);
+  }
+
+  /** The messages queued for sessionId, urgent first, the oldest first. */
+  listQueued(sessionId: string): CollabMessage[] {
+    return messagesStore.listQueued(this.ctx, sessionId);
+  }
+
+  sessionsWithQueued(): string[] {
+    return messagesStore.sessionsWithQueued(this.ctx);
+  }
+
+  listReceived(sessionId: string, filter: MessageFilter = {}): CollabMessage[] {
+    return messagesStore.listReceived(this.ctx, sessionId, filter);
+  }
+
+  listSent(sessionId: string, filter: MessageFilter = {}): CollabMessage[] {
+    return messagesStore.listSent(this.ctx, sessionId, filter);
+  }
+
+  repliesTo(messageIds: readonly string[]): Map<string, string[]> {
+    return messagesStore.repliesTo(this.ctx, messageIds);
+  }
+
+  oldestMessageAt(): number | undefined {
+    return messagesStore.oldestMessageAt(this.ctx);
+  }
+
+  // --- Managed Config Releases & Node Activations ---
+
+  recordConfigRelease(release: ManagedConfigRelease): void {
+    configsStore.recordConfigRelease(this.ctx, release);
+  }
+
+  listConfigReleases(): ManagedConfigRelease[] {
+    return configsStore.listConfigReleases(this.ctx);
+  }
+
+  deleteConfigRelease(version: string): boolean {
+    return configsStore.deleteConfigRelease(this.ctx, version);
+  }
+
+  recordNodeActivation(act: NodeConfigActivation): void {
+    configsStore.recordNodeActivation(this.ctx, act);
+  }
+
+  listNodeActivations(): NodeConfigActivation[] {
+    return configsStore.listNodeActivations(this.ctx);
+  }
+
+  forgetNode(nodeId: string): void {
+    configsStore.forgetNode(this.ctx, nodeId);
+  }
+}

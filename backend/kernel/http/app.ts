@@ -1,19 +1,22 @@
-// The hub's HTTP front: Hono, the same `Request → Response` under Bun.serve
-// and behind the desktop app's protocol handler. Every request passes the
-// guard (guard.ts); errors are Fails (../fail.ts) answered as
-// {error, message}. Each request gets its user's level (../access): one
-// without a level is refused; routes that change state are `mutating`:
-// refused below operate and audited with their outcome.
+// The hub's HTTP front: Hono, serving the desktop app's built-in stdio bridge
+// and authenticated hublink sessions. Every request passes the guard
+// (guard.ts); errors are Fails (../fail.ts) answered as {error, message}. Each
+// request gets its user's level (../access) from the authenticated transport
+// (never from proxy headers); one without a level is refused; routes that
+// change state are `mutating`: refused below operate and audited with their
+// outcome.
 import { Hono, type MiddlewareHandler } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import type { z } from 'zod';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { whoOf, type Audit, type AuditFields } from '../audit.ts';
-import { atLeast, type Access, type Level } from '../access/index.ts';
+import { atLeast, levelAllows, type Access, type DeviceClass, type Level } from '../access/index.ts';
+import { requestTarget } from '../access/target.ts';
 import { Fail, failOf, forbidden, unknownMachine } from '../fail.ts';
 import type { Machine } from '../machines/machine.ts';
-import { SECURITY_HEADERS, sameHost, type Guard, type RequestFacts } from './guard.ts';
+import { SECURITY_HEADERS } from '#shared/lib/securityHeaders.ts';
+import type { Guard, RequestFacts } from './guard.ts';
 import type { Ctx, Env } from './env.ts';
 
 export interface HttpOptions {
@@ -21,8 +24,6 @@ export interface HttpOptions {
   audit: Audit;
   /** The grants that give each request its level. */
   access: Access;
-  /** The header naming the authenticated user (--user-header). */
-  userHeader?: string;
   logger: Logger;
   /** The machine of an id in a path. */
   machine: (id: string) => Machine | undefined;
@@ -30,10 +31,8 @@ export interface HttpOptions {
 
 /** The facts of a request the guard looks at. */
 export const factsOf = (c: Ctx): RequestFacts => ({
-  method: c.req.method,
   host: c.req.header('Host') ?? new URL(c.req.url).host,
   headers: c.req.raw.headers,
-  remote: c.env.remote,
 });
 
 /** Sets the security headers on an answer; a Response of another origin
@@ -60,13 +59,15 @@ export class Http {
     const { app } = this;
     app.use(async (c, next) => {
       const facts = factsOf(c);
-      const who = whoOf(facts.headers, facts.remote, o.userHeader);
-      const refused = o.guard.check(facts);
+      const isHublink = !c.env.desktop && !!c.env.deviceId;
+      // Identity comes exclusively from the authenticated transport (Peer.user
+      // from a paired hublink session or built-in desktop stdio), never from
+      // HTTP request headers.
+      const who = whoOf(c.env.remote, c.env.desktop ? undefined : c.env.user);
+      const refused = o.guard.check(facts, { authenticatedTransport: isHublink });
       if (refused) {
-        if (refused === 'proxy_secret') o.audit.log(who, 'denied.proxy_secret', { path: c.req.path });
         const [code, why] = {
-          proxy_secret: ['proxy_secret', 'missing or wrong proxy secret'],
-          host: ['host_not_allowed', 'host not allowed (add --allowed-origin)'],
+          host: ['host_not_allowed', 'host not allowed'],
           origin: ['origin_not_allowed', 'origin not allowed'],
         }[refused];
         c.header('Cache-Control', 'no-store');
@@ -74,19 +75,58 @@ export class Http {
         secure(c);
         return;
       }
-      const client = c.env.desktop ? 'desktop' : 'browser';
-      const level = o.access.levelOf(who, client);
-      if (!level) {
-        o.audit.log(who, 'denied.access', { path: c.req.path });
-        c.header('Cache-Control', 'no-store');
-        c.res = c.json(forbidden().body(), 403);
-        secure(c);
-        return;
+      const client = c.env.desktop ? 'desktop' : 'remote';
+      const deviceClass: DeviceClass = c.env.desktop ? 'desktop' : (c.env.deviceClass ?? 'desktop');
+      const target = requestTarget(c.req.method, c.req.path, o.access);
+      const decision = o.access.evaluate({
+        user: who,
+        client,
+        deviceClass,
+        resourceTags: target.tags,
+        requiredLevel: 'view',
+        operation: target.operation,
+      });
+      const hubLevel = o.access.levelOf(who, client, []);
+      let level: Level | undefined = decision.allowed ? decision.level : undefined;
+      if (!decision.allowed) {
+        if (decision.reason === 'device_class_denied') {
+          o.audit.log(who, 'denied.device_class', {
+            path: c.req.path,
+            device_class: deviceClass,
+            operation: target.operation,
+          });
+          c.header('Cache-Control', 'no-store');
+          c.res = c.json(new Fail('device_class_denied', 403, 'operation not allowed for this device class').body(), 403);
+          secure(c);
+          return;
+        }
+        if (
+          decision.reason === 'no_grant' &&
+          target.isBootstrapRead &&
+          levelAllows('view', target.operation) &&
+          o.access.hasAnyGrant(who, client)
+        ) {
+          level = 'view';
+        } else {
+          o.audit.log(who, 'denied.access', {
+            path: c.req.path,
+            ...(decision.reason === 'user_disabled' ? { reason: 'user_disabled' } : {}),
+          });
+          c.header('Cache-Control', 'no-store');
+          c.res = c.json(forbidden().body(), 403);
+          secure(c);
+          return;
+        }
       }
       c.set('client', client);
-      c.set('level', level);
-      // A request in process is the desktop app's window, on this host.
-      c.set('sameHost', c.env.remote === undefined ? c.env.desktop : sameHost(facts));
+      c.set('deviceClass', deviceClass);
+      c.set('level', level!);
+      c.set('hubLevel', hubLevel);
+      c.set('resourceTags', target.tags);
+      // Only the desktop app's built-in hub windows, in process, are on this
+      // host; a paired hublink session never is, nor is any other peer,
+      // whatever address it came from.
+      c.set('sameHost', !isHublink && c.env.desktop);
       c.set('trustedOrigin', o.guard.trustedOrigin(facts));
       c.set('who', who);
       c.set('audit', {});
@@ -115,18 +155,19 @@ export class Http {
   /** A route that changes state: refused below need (operate), then
    * audited as event once the handler answered, with what it acted on
    * (c.var.audit), the path's parameters and how it ended (status; error,
-   * its code). */
+   * its code). A success that changed nothing (c.var.unchanged) is not. */
   mutating(event: string | ((c: Ctx) => string), base: AuditFields = {}, need: Level = 'operate'): MiddlewareHandler<Env> {
     return createMiddleware<Env>(async (c, next) => {
       if (!atLeast(c.var.level, need)) throw forbidden();
       await next();
+      const status = c.res.status;
+      if (c.var.unchanged && status < 400 && !c.error) return;
       const fields: AuditFields = { ...base };
       if (c.var.machine) fields.machine = c.var.machine.id;
       // The path's parameters; a machine's id is its machine field.
       for (const [k, v] of Object.entries(c.req.param() as Record<string, string>))
         if (v && !(k in fields) && !(k === 'id' && c.var.machine)) fields[k] = v;
       for (const [k, v] of Object.entries(c.var.audit)) if (!(k in fields)) fields[k] = v;
-      const status = c.res.status;
       fields.status = status;
       if (status >= 400) fields.error = c.error ? failOf(c.error).code : await codeOf(c.res);
       this.audit(c, typeof event === 'string' ? (c.var.event ?? event) : event(c), fields);

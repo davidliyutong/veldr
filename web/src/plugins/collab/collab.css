@@ -1,0 +1,601 @@
+/* Agent Collaboration plugin (web/src/plugins/collab): the panel, laid out
+   as the vault's and the usage panel's, and the prompts drawn over the page,
+   as the vault's approval prompts. */
+.collab-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  container-type: inline-size;
+}
+.collab-overlays .lucide,
+.collab-row-icon {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+}
+
+/* ---- the tabs (in the panel's header) ---- */
+.collab-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+/* Only the shown tab keeps its label in sight; the others have it as their
+   tooltip and their name. */
+[role='tab']:not(.on) > .collab-tab > .collab-tab-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ---- a tab ---- */
+.collab-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 8px 10px 16px;
+}
+.collab-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.collab-hint {
+  margin: 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+}
+.collab-heading {
+  margin: 4px 0 -4px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+}
+/* Workspaces, sessions, messages and versions: rows in a box, as the
+   vault's variables. */
+.collab-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+  overflow: hidden;
+}
+.collab-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+}
+/* Rows selected together (⌘/Ctrl- and Shift-clicks; ui/useSelection.ts). */
+.collab-row.picked {
+  background: var(--accent-soft);
+}
+.collab-select:focus {
+  outline: none;
+}
+.collab-select > .ui-selection-bar {
+  margin-bottom: 6px;
+}
+.collab-row + .collab-row {
+  border-top: 1px solid var(--line);
+}
+.collab-row-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.collab-row-title {
+  font-weight: 600;
+}
+.collab-row-title.mono {
+  font-size: var(--fs-md);
+}
+.collab-row-sub {
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+}
+.collab-row-head .collab-row-sub {
+  flex: 1 1 auto;
+}
+/* The agent's icon says its kind where the panel is too narrow for both. */
+@container (max-width: 19rem) {
+  .collab-row-head .collab-kind {
+    display: none;
+  }
+}
+.collab-row-icon {
+  color: var(--fg-dim);
+}
+.ai-logo.collab-agent-icon {
+  width: var(--ic);
+  height: var(--ic);
+}
+.collab-row-action {
+  flex: none;
+  margin-left: auto;
+}
+/* An agent under the agent that started it: indented by its depth, with
+   a line on its left. */
+.collab-agent {
+  --collab-depth: 0;
+  padding-left: calc(10px + var(--collab-depth) * 16px);
+}
+.collab-agent[data-depth]:not([data-depth='0']) {
+  background: linear-gradient(var(--line-2), var(--line-2)) no-repeat calc(var(--collab-depth) * 16px - 4px) 0 / 1px 100%;
+}
+/* An agent's actions: Show, Stop, Delete (Remove), Permissions. */
+.collab-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.collab-row-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.collab-row-actions .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+/* A tool call: its time, the agent, whether it was done. */
+.collab-activity-time {
+  flex: none;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+/* A folder's Reveal in Finder and Reveal in Explorer, at the row's end. */
+.collab-folder-actions {
+  display: inline-flex;
+  flex: none;
+  gap: 2px;
+  margin: -2px -4px -2px auto;
+}
+.collab-path {
+  font-family: var(--mono);
+}
+/* A setting of a row or a form: its name, its control at the end. */
+.collab-setting {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  min-width: 0;
+  min-height: var(--ctl-sm);
+  font-size: var(--fs-md);
+}
+.collab-setting-label {
+  min-width: 0;
+}
+.collab-switch {
+  display: inline-flex;
+  flex: none;
+}
+/* A message: unread ones are marked with the accent. */
+.collab-message.unread .collab-row-icon {
+  color: var(--accent);
+}
+.collab-message-body {
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: var(--radius);
+  background: var(--bg-2);
+  font-family: inherit;
+  font-size: var(--fs-md);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* Forms: a card with a title, fields, settings and the action at the end. */
+.collab-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--card);
+}
+.collab-card-title {
+  font-size: var(--fs-md);
+  font-weight: 600;
+}
+.collab-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(7.5rem, 1fr));
+  gap: 8px;
+}
+.collab-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
+}
+.collab-field .input {
+  font-size: var(--fs-md);
+}
+/* A choice of a form (the machine, the workspace): as wide as its field. */
+.collab-field .picker-button {
+  width: 100%;
+  min-width: 0;
+  font-size: var(--fs-md);
+  color: var(--fg);
+}
+.collab-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.collab-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+/* The managed config's files: each opens in the editor; what is wrong with
+   one is said under it. */
+.collab-config-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.collab-config-head > .collab-heading {
+  flex: 1 1 auto;
+  margin: 0;
+}
+.collab-config-head button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.collab-config-head button .lucide,
+.callout button .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+button.collab-file-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: var(--fs-md);
+  text-align: start;
+  cursor: pointer;
+}
+button.collab-file-open:hover {
+  text-decoration: underline;
+}
+/* Text that shows what it names (an agent, a workspace, a folder, a pane):
+   read as the text around it, a link under the pointer and the keyboard. */
+button.collab-link {
+  display: inline;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+button.collab-link:hover,
+button.collab-link:focus-visible {
+  color: var(--accent);
+  text-decoration: underline;
+}
+.collab-toolbar {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+.collab-toolbar > .collab-field {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.collab-toolbar > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.collab-toolbar > button .lucide {
+  width: 14px;
+  height: 14px;
+}
+.collab-removed {
+  flex: 1 1 auto;
+  color: var(--fg-dim);
+  text-decoration: line-through;
+}
+.collab-problem {
+  color: var(--error);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+/* A row's name while it is renamed. */
+.inline-edit.collab-rename {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.collab-row-title[data-rename] {
+  cursor: text;
+}
+/* Executable MCP servers to confirm before publishing: a dialog. */
+.modal.dialog.collab-confirm {
+  width: min(560px, 94vw);
+}
+.collab-confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: var(--fs-md);
+}
+.collab-exec-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.collab-exec-list li {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.collab-exec-name {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.collab-exec-name .muted {
+  font-size: var(--fs-sm);
+}
+.collab-exec-list code {
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-3);
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+
+/* ---- approvals, ask_user prompts and notifications over the page ---- */
+.collab-overlays {
+  position: fixed;
+  right: 14px;
+  bottom: calc(var(--h-status) + 10px);
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(400px, calc(100vw - 28px));
+}
+.collab-prompt {
+  --bar: var(--accent);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-lg);
+  background: var(--bg-2);
+  box-shadow:
+    inset 3px 0 0 var(--bar),
+    0 12px 32px var(--shadow);
+  font-size: var(--fs-md);
+}
+.collab-notify-info {
+  --bar: var(--fg-mute);
+}
+.collab-notify-warn {
+  --bar: var(--warning);
+}
+.collab-notify-error {
+  --bar: var(--error);
+}
+.collab-prompt-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.collab-overlays .collab-prompt-head > .lucide {
+  width: var(--ic);
+  height: var(--ic);
+  color: var(--bar);
+}
+.collab-prompt-title {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.collab-prompt-left {
+  flex: none;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.collab-prompt-text {
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.collab-prompt-meta {
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.collab-prompt-meta code {
+  font-family: var(--mono);
+}
+.collab-prompt-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: bottom;
+}
+.collab-overlays-bar {
+  display: flex;
+  justify-content: flex-end;
+  pointer-events: auto;
+}
+.collab-prompt-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.collab-prompt-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.collab-prompt-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.collab-dismiss {
+  margin: -4px -6px -4px 0;
+}
+
+/* ---- a chat's collaboration MCP server, in its pane's header ---- */
+/* Not a button's box: without the control's height and line height the
+   badge is centered in the header like the chat's state beside it. */
+.pane-header button.collab-mcp {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 0;
+  margin-left: auto;
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  line-height: 1;
+  cursor: pointer;
+}
+.pane-header .collab-mcp + .chat-state,
+.pane-header .collab-mcp ~ .pane-plugin-actions,
+.pane-header .collab-mcp ~ .pane-actions {
+  margin-left: 0;
+}
+.collab-mcp .ui-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.collab-mcp .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.collab-mcp:focus-visible .ui-badge,
+.collab-mcp:hover .ui-badge {
+  outline: 1px solid var(--line-2);
+}
+@media (max-width: 720px) {
+  .collab-mcp-label {
+    display: none;
+  }
+}
+/* What the agent reaches through it: a float under the indicator. */
+.collab-reach {
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(340px, calc(100vw - 16px));
+  padding: 10px 12px;
+  overflow: auto;
+  background: var(--bg-2);
+  color: var(--fg);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 32px var(--shadow);
+  font-size: var(--fs-md);
+}
+.collab-reach-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.collab-reach-title {
+  flex: 1 1 auto;
+  font-weight: 600;
+}
+.collab-reach p {
+  margin: 0;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.collab-reach-why,
+.collab-reach-hint,
+.collab-reach-empty,
+.collab-reach-group {
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.collab-reach-group {
+  font-weight: 600;
+}
+.collab-reach-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.collab-reach-list button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  min-height: var(--h-row);
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--fg);
+  text-align: start;
+  cursor: pointer;
+}
+.collab-reach-list button:hover:not(:disabled),
+.collab-reach-list button:focus-visible {
+  background: var(--bg-3);
+}
+.collab-reach-list button > .ellipsis {
+  flex: 1 1 auto;
+}
+.collab-reach-list .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+  color: var(--fg-dim);
+}
+.collab-reach-foot {
+  display: flex;
+  justify-content: flex-end;
+}

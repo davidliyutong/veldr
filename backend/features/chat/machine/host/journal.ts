@@ -1,9 +1,8 @@
 // The host's journal: chat-<host>.db in the instance's data directory
 // (hostFile: the data directory may be on a home several hosts share, and a
-// database in write-ahead logging is one host's), its own SQLite database
-// with the Go host's tables, so either build's host reads what the other
-// wrote. It holds the chats, their stored events, the trusted folders and
-// the hub's last settings.
+// database in write-ahead logging is one host's), its own SQLite database.
+// It holds the chats, their stored events, the trusted folders and the
+// hub's last settings.
 //
 // SQLite runs in a worker thread: node:sqlite's calls are synchronous, and
 // a write that waits (a data directory on a network mount that stopped
@@ -15,7 +14,7 @@
 // a chat's events once the journal stores them.
 import type { Worker } from 'node:worker_threads';
 import { machineWorker } from '#machine/state-worker.ts';
-import { formatRFC3339, parseRFC3339 } from '#shared/lib/gotime.ts';
+import { formatRFC3339, parseRFC3339 } from '#shared/lib/times.ts';
 import { NewerError, hostFile } from '#shared/store/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import type { Param, Reply, Request, SQLRow, Step } from './journal-worker.ts';
@@ -33,7 +32,8 @@ export const MAX_TRUSTED = 1000;
  * the chats that write meanwhile wait for one step at most. */
 const DELETE_BATCH = 2000;
 
-/** The schema of the database: the Go host's migrations, as they are.
+/** The schema of the database: its migrations, in order (a released one
+ * never changes).
  *
  * chats holds every member of a Chat but its status (computed), with the
  * JSON of its configuration options, slash commands, usage and
@@ -44,7 +44,8 @@ const DELETE_BATCH = 2000;
  * with its type, item and time. Times are milliseconds since the epoch, 0
  * for none. A chat is fresh while its agent's session never had a turn;
  * renamed when the user named it; untrusted_told when its log tells that
- * its agent started without the project's own settings. trusted lists the
+ * its agent started without the project's own settings; collab when its
+ * agent gets the collaboration MCP server. trusted lists the
  * directories the user trusted, with when, and the device and inode the
  * directory had then. */
 export const MIGRATIONS: readonly string[] = [
@@ -100,6 +101,12 @@ export const MIGRATIONS: readonly string[] = [
 	ALTER TABLE trusted ADD COLUMN ino INTEGER NOT NULL DEFAULT 0;`,
   // archived: when the chat was archived (Op.Archive), 0 while it is not.
   `ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;`,
+  // collab: the chat's agent gets the collaboration MCP server
+  // (Request.collab).
+  `ALTER TABLE chats ADD COLUMN collab INTEGER NOT NULL DEFAULT 0;`,
+  // side_of: the chat this one is a side chat of (Chat.sideOf), '' for
+  // any other chat.
+  `ALTER TABLE chats ADD COLUMN side_of TEXT NOT NULL DEFAULT '';`,
 ];
 
 /** What the journal keeps of a chat. */
@@ -116,6 +123,8 @@ export interface Row {
   /** The log tells that the agent started without the project's own
    * settings, since its last start in a trusted folder. */
   untrustedTold: boolean;
+  /** The chat's agent gets the collaboration MCP server (Request.collab). */
+  collab?: boolean;
 }
 
 /** An event as the journal keeps it. */
@@ -159,11 +168,10 @@ export class JournalError extends Error {
   }
 }
 
-/** A time as the wire has it (RFC 3339, as Go writes it); Go's zero time for
- * 0. */
-export const timeOf = (t: number): string => (t ? formatRFC3339(new Date(t)) : '0001-01-01T00:00:00Z');
-/** The ms since the epoch of a time of the wire; 0 for none or Go's zero
- * time. */
+/** A time as the wire has it (RFC 3339); "" for 0, none. */
+export const timeOf = (t: number): string => (t ? formatRFC3339(new Date(t)) : '');
+/** The ms since the epoch of a time of the wire; 0 for none, a time that
+ * does not parse or one before the epoch. */
 export function msOf(s: string | undefined): number {
   if (!s) return 0;
   const t = parseRFC3339(s)?.getTime() ?? 0;
@@ -304,7 +312,7 @@ export class Journal {
     return {
       sql: `UPDATE chats SET kind = ?, title = ?, cwd = ?, session_id = ?, state = ?, error = ?, created = ?, seen = ?,
 		closed = ?, handed_off = ?, agent_version = ?, config = ?, commands = ?, usage = ?, capabilities = ?, options = ?,
-		fresh = ?, renamed = ?, untrusted_told = ?, archived = ? WHERE id = ?`,
+		fresh = ?, renamed = ?, untrusted_told = ?, archived = ?, collab = ?, side_of = ? WHERE id = ?`,
       params: [
         c.kind,
         c.title,
@@ -326,6 +334,8 @@ export class Journal {
         r.renamed ? 1 : 0,
         r.untrustedTold ? 1 : 0,
         ms(c.archived),
+        r.collab ? 1 : 0,
+        c.sideOf ?? '',
         c.id,
       ],
     };
@@ -368,7 +378,7 @@ export class Journal {
   async loadChats(): Promise<(Row & { first: number })[]> {
     const rows = await this.all(`SELECT id, kind, title, cwd, session_id, state, error, created, updated, seq, seen,
 		closed, handed_off, agent_version, config, commands, usage, capabilities, turn_end, options, history_after, bytes,
-		fresh, renamed, untrusted_told, archived,
+		fresh, renamed, untrusted_told, archived, collab, side_of,
 		(SELECT MIN(seq) FROM events WHERE chat = chats.id) AS first FROM chats`);
     return rows.map((r) => {
       const c: chat.Chat = {
@@ -379,8 +389,8 @@ export class Journal {
         sessionId: text(r.session_id!),
         state: text(r.state!),
         status: chat.Status.Idle,
-        created: rfc(r.created!) ?? timeOf(0),
-        updated: rfc(r.updated!) ?? timeOf(0),
+        created: rfc(r.created!) ?? '',
+        updated: rfc(r.updated!) ?? '',
         seq: num(r.seq!),
         seen: num(r.seen!),
         capabilities: parse(text(r.capabilities!), emptyCapabilities()),
@@ -390,6 +400,7 @@ export class Journal {
       const archived = rfc(r.archived!);
       if (archived) c.archived = archived;
       if (num(r.handed_off!)) c.handedOff = true;
+      if (text(r.side_of!)) c.sideOf = text(r.side_of!);
       if (text(r.agent_version!)) c.agentVersion = text(r.agent_version!);
       const err = parse<chat.ChatError | null>(text(r.error!), null);
       if (err) c.error = { code: String(err.code ?? ''), message: String(err.message ?? '') };
@@ -409,6 +420,7 @@ export class Journal {
         fresh: num(r.fresh!) !== 0,
         renamed: num(r.renamed!) !== 0,
         untrustedTold: num(r.untrusted_told!) !== 0,
+        ...(num(r.collab!) !== 0 ? { collab: true } : {}),
       };
     });
   }
@@ -636,6 +648,24 @@ export class Journal {
       }
     }
     return { events: picked, hasLater };
+  }
+
+  /** The stored events of a chat of the given seqs, the oldest first (at
+   * most 512). */
+  async eventsAt(chatId: string, seqs: readonly number[]): Promise<chat.Event[]> {
+    const want = seqs.filter((n) => Number.isSafeInteger(n)).slice(0, 512);
+    if (want.length === 0) return [];
+    const rows = await this.all(
+      `SELECT json FROM events WHERE chat = ? AND seq IN (${want.map(() => '?').join(',')}) ORDER BY seq`,
+      chatId,
+      ...want,
+    );
+    const out: chat.Event[] = [];
+    for (const r of rows) {
+      const ev = parse<chat.Event | null>(text(r.json!), null);
+      if (ev) out.push(ev);
+    }
+    return out;
   }
 
   /** The stored events of a chat of the given types, the oldest first. */

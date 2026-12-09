@@ -355,8 +355,8 @@
  ],
  "permissions": [
   {
-   "Kind": "command",
-   "ToolCall": {
+   "kind": "command",
+   "toolCall": {
     "kind": "execute",
     "rawInput": {
      "command": "touch sub.txt && ls -l sub.txt",
@@ -366,7 +366,7 @@
     "title": "Create sub.txt and list it to verify",
     "toolCallId": "toolu_0002"
    },
-   "Options": [
+   "options": [
     {
      "optionId": "allow_once",
      "name": "Allow",
@@ -383,7 +383,7 @@
      "kind": "reject_once"
     }
    ],
-   "Parent": "toolu_0001"
+   "parent": "toolu_0001"
   }
  ],
  "wrote": [
@@ -451,8 +451,8 @@
   "sessionId": "11111111-1111-4111-8111-111111111111",
   "state": "",
   "status": "",
-  "created": "0001-01-01T00:00:00Z",
-  "updated": "0001-01-01T00:00:00Z",
+  "created": "",
+  "updated": "",
   "seq": 0,
   "seen": 0,
   "agentVersion": "2.1.330",

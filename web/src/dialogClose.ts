@@ -10,6 +10,20 @@
 import { useEffect, useRef } from 'react';
 
 const shown: Array<{ readonly close: () => void }> = [];
+const watchers = new Set<(open: number) => void>();
+const told = () => {
+  for (const fn of watchers) fn(shown.length);
+};
+
+/** How many dialogs are open. */
+export const openDialogs = (): number => shown.length;
+
+/** Calls fn with how many dialogs are open whenever it changes (the Mobile
+ * PWA dims its status bar under one); returns the stop. */
+export function watchDialogs(fn: (open: number) => void): () => void {
+  watchers.add(fn);
+  return () => void watchers.delete(fn);
+}
 
 /** The commands that close the dialog on top while one is open. */
 export const CLOSE_COMMANDS: ReadonlySet<string> = new Set(['pane.close', 'tab.close']);
@@ -33,9 +47,11 @@ export function useClosable(close: () => void, open = true): void {
     if (!open) return;
     const entry = { close: () => latest.current() };
     shown.push(entry);
+    told();
     return () => {
       const i = shown.indexOf(entry);
       if (i >= 0) shown.splice(i, 1);
+      told();
     };
   }, [open]);
 }

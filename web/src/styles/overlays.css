@@ -51,6 +51,13 @@
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
+/* An item run lately, listed first while nothing is typed. */
+.palette-recent {
+  flex: none;
+  width: var(--ic);
+  height: var(--ic);
+  opacity: 0.7;
+}
 .palette-item.sel {
   background: var(--accent);
   color: var(--on-accent);
@@ -78,6 +85,10 @@
   padding: 0 6px 0 14px;
   border-bottom: 1px solid var(--line);
 }
+/* The ssh authentication terminal: as wide as a terminal wants. */
+.modal.dialog.auth-dialog {
+  width: min(820px, 94vw);
+}
 .auth-term {
   flex: none;
   height: 360px;
@@ -98,12 +109,23 @@
 /* A toast is plain; one that reports a failure or a warning has an icon
    and a bar of its color. */
 .toast {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   background: var(--bg-2);
   border: 1px solid var(--line-2);
-  padding: 8px 12px;
+  padding: 8px 8px 8px 12px;
   border-radius: var(--radius);
   max-width: 420px;
   box-shadow: 0 8px 24px var(--shadow);
+}
+.toast-msg {
+  flex: 1;
+  min-width: 0;
+}
+.toast-close {
+  flex: none;
+  margin: -2px -2px -2px 0;
 }
 .toast > .lucide {
   flex: none;

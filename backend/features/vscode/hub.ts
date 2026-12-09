@@ -1,22 +1,18 @@
 // VS Code (code-server, docs/features/05-vscode-panes.md) on the hub's
-// side. code-server is served on the UI's own origin, so its extensions and
-// webviews can do whatever the page can: the feature is off by default and
-// has a switch per kind of client (browserRisk: plugins.vscode.enabled for
-// the desktop app's windows, plugins.vscode.browser for browsers). While
-// it is off for a client, its routes answer plugin_disabled to that client,
-// its work for that client ends (work.ts) and the bridge's messages reach
-// only pages for which it is on.
+// side. The feature is off by default (plugins.vscode.enabled). In the desktop
+// app, each (hub, machine) VS Code pane renders in an isolated-origin
+// WebContentsView (`desktop/src/vscodeHost.ts`). While it is off, its routes
+// answer plugin_disabled, its work ends (work.ts), and bridge messages stop.
 //
 //   GET  /api/m/:id/code/status   preparing code-server: phase, progress, error
 //   POST /api/m/:id/code/start    prepares (installs, starts) code-server again
-//   POST /api/m/:id/code/stop     stops it (always allowed: it frees resources)
+//   POST /api/m/:id/code/stop     stops it (whoever operates: it frees resources)
 //   ALL  /m/:id/code/…            code-server itself (proxy.ts, relay.ts)
 //   POST /api/m/:id/bridge        a command for a VS Code window (bridge.ts)
 //
 // and on /ws the theme pages choose, which VS Code's windows follow; the
 // agents' bridge streams (op bridge); idle code-servers released after
 // --code-server-idle.
-import { setTimeout as sleep } from 'node:timers/promises';
 import { createMiddleware } from 'hono/factory';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { atLeast } from '#kernel/access/index.ts';
@@ -52,7 +48,8 @@ export interface VSCodeOptions {
   /** The extensions every machine gets (Git Graph). */
   extensions?: readonly Extension[];
   /** --code-server-idle: a code-server without VS Code connections for
-   * this long is released; a Go duration ("20m") or milliseconds; 0: never. */
+   * this long is released; a duration ("20m", "1h30m") or milliseconds;
+   * 0: never. */
   idle?: string | number;
   /** The bridge extension (VSIX) the build carries. */
   bridgeVSIX?: () => Promise<Uint8Array | null>;
@@ -64,7 +61,11 @@ export interface VSCodeOptions {
 interface Shared {
   cs: CodeServers;
   timing: Timing;
+  disarmIdle(id: string): void;
+  notifyStopped(id: string): void;
 }
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -94,7 +95,6 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
   const vscode = defineFeature({
     id: ID,
     defaultOff: true,
-    browserRisk: true,
     settings,
     setup(ctx) {
       const artifacts = new Artifacts({
@@ -127,9 +127,98 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
           return { mode, bin: mode === Install.Existing ? read(PATH) || 'auto' : '' };
         },
       });
-      shared = { cs, timing };
       const work = new Work((c) => ctx.enabledFor(c), ctx.logger);
       const activity = new Activity();
+      const activeRefs = new Map<string, number>();
+      const idleTimers = new Map<string, ReturnType<typeof setTimeout>>();
+      const idleSince = new Map<string, number>();
+      let idleSignal: AbortSignal | undefined;
+
+      const disarmIdle = (id: string) => {
+        const t = idleTimers.get(id);
+        if (t !== undefined) {
+          clearTimeout(t);
+          idleTimers.delete(id);
+        }
+        idleSince.delete(id);
+      };
+
+      const releaseIdle = async (id: string) => {
+        if (!idleSignal || idleSignal.aborted) return;
+        if ((activeRefs.get(id) ?? 0) > 0) return;
+        if (!cs.running().includes(id)) return;
+        const m = ctx.machines.get(id);
+        if (!m) return;
+        ctx.logger(`releasing idle code-server on ${m.label}`);
+        try {
+          await cs.release(m, both(idleSignal, AbortSignal.timeout(timing.stopMs)));
+        } catch (e) {
+          ctx.logger(`stop code-server on ${m.label}: ${errorText(e)}`);
+        }
+        activity.forget(id);
+        idleSince.delete(id);
+        ctx.audit.log(null, 'code_server.idle_stop', { machine: id });
+        ctx.broadcast({ t: 'changed', kind: 'code_server', state: 'stopped' }, id);
+      };
+
+      const armIdle = (id: string) => {
+        const prev = idleTimers.get(id);
+        if (prev !== undefined) {
+          clearTimeout(prev);
+          idleTimers.delete(id);
+        }
+        if (timing.idleMs <= 0 || !idleSignal || idleSignal.aborted) return;
+        if ((activeRefs.get(id) ?? 0) > 0) return;
+        if (!cs.running().includes(id)) return;
+        const since = idleSince.get(id) ?? Date.now();
+        idleSince.set(id, since);
+        const remaining = since + timing.idleMs - Date.now();
+        const delay = Math.min(MAX_TIMEOUT_MS, Math.max(1, remaining));
+        const t = setTimeout(() => {
+          idleTimers.delete(id);
+          if (!idleSignal || idleSignal.aborted) return;
+          if ((activeRefs.get(id) ?? 0) > 0) return;
+          const rem = (idleSince.get(id) ?? Date.now()) + timing.idleMs - Date.now();
+          if (rem > 0) {
+            armIdle(id);
+            return;
+          }
+          void releaseIdle(id);
+        }, delay);
+        t.unref?.();
+        idleTimers.set(id, t);
+      };
+
+      const touchIdle = (id: string) => {
+        if ((activeRefs.get(id) ?? 0) > 0) return;
+        idleSince.set(id, Date.now());
+        armIdle(id);
+      };
+
+      const acquireRef = (id: string): (() => void) => {
+        activeRefs.set(id, (activeRefs.get(id) ?? 0) + 1);
+        disarmIdle(id);
+        let released = false;
+        return () => {
+          if (released) return;
+          released = true;
+          const next = (activeRefs.get(id) ?? 1) - 1;
+          if (next <= 0) {
+            activeRefs.delete(id);
+            idleSince.set(id, Date.now());
+            armIdle(id);
+          } else {
+            activeRefs.set(id, next);
+          }
+        };
+      };
+
+      shared = {
+        cs,
+        timing,
+        disarmIdle,
+        notifyStopped: (id) => ctx.broadcast({ t: 'changed', kind: 'code_server', state: 'stopped' }, id),
+      };
       const proxies = new Map<string, CodeServerProxy>();
       const proxyOf = (m: Machine) => {
         let p = proxies.get(m.id);
@@ -137,29 +226,37 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         return p;
       };
       const bridge = new Bridge({
-        // Only pages for which VS Code is on show it.
-        broadcast: (ev) => ctx.pages.broadcast(ev, (p) => ctx.enabledFor(p.client)),
+        // Only pages for which VS Code is on show it, and of those the ones
+        // whose caller may use VS Code on the window's machine.
+        broadcast: (ev) =>
+          ctx.pages.broadcast(
+            ev,
+            (p) => ctx.enabledFor(p.client) && (!p.caller || p.caller.machineLevel(ev.m, 'vscode', 'vscode') !== undefined),
+          ),
         timing,
       });
 
       // VS Code's windows follow the theme chosen in the pages; viewers
-      // (users below operate) cannot use VS Code and do not change it.
+      // (users below operate) cannot use VS Code and do not change it, nor
+      // does a device class without VS Code (a phone).
       ctx.pages.on('theme', (p, m) => {
-        if (atLeast(p.level, 'operate')) bridge.setTheme(m.kind);
+        if (atLeast(p.level, 'operate') && (!p.caller || p.caller.pluginLevel('vscode') !== undefined)) bridge.setTheme(m.kind);
       });
       ctx.agentStream(Op.Bridge, (m, conn) => void bridge.serve(m.id, conn));
       ctx.onForget((id) => {
         cs.forget(id);
         activity.forget(id);
+        disarmIdle(id);
+        activeRefs.delete(id);
         proxies.get(id)?.close();
         proxies.delete(id);
       });
 
-      // Turning a switch off ends its work (work.ts).
+      // Turning the switch off ends its work (work.ts).
       ctx.service('switches', async (signal) => {
-        const keys = new Set(['desktop', 'browser'].map((c) => enableSetting(vscode, c as 'desktop' | 'browser')));
+        const key = enableSetting(vscode);
         const off = ctx.settings.onChange((changes) => {
-          if (changes.some((ch) => keys.has(ch.key))) work.follow();
+          if (key && changes.some((ch) => ch.key === key)) work.follow();
         });
         await new Promise((r) => (signal.aborted ? r(null) : signal.addEventListener('abort', r, { once: true })));
         off();
@@ -169,25 +266,17 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
       });
 
       // A code-server without VS Code connections or requests for
-      // --code-server-idle is released: the machine stops it unless another
-      // hub it serves has a VS Code window connected.
+      // --code-server-idle is released via a per-machine single-shot timer
+      // armed only when its last active WS/HTTP ref drops to 0.
       ctx.service('idle code-servers', async (signal) => {
         if (timing.idleMs <= 0) return;
-        while (!signal.aborted) {
-          await sleep(timing.idleCheckMs, undefined, { signal }).catch(() => {});
-          if (signal.aborted) break;
-          for (const id of activity.idleAmong(cs.running(), timing.idleMs)) {
-            const m = ctx.machines.get(id);
-            if (!m || signal.aborted) continue;
-            ctx.logger(`releasing idle code-server on ${m.label}`);
-            try {
-              await cs.release(m, both(signal, AbortSignal.timeout(timing.stopMs)));
-            } catch (e) {
-              ctx.logger(`stop code-server on ${m.label}: ${errorText(e)}`);
-            }
-            ctx.audit.log(null, 'code_server.idle_stop', { machine: id });
-          }
-        }
+        idleSignal = signal;
+        for (const id of cs.running()) armIdle(id);
+        await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
+        idleSignal = undefined;
+        for (const t of idleTimers.values()) clearTimeout(t);
+        idleTimers.clear();
+        idleSince.clear();
       });
 
       /** Prepares code-server on m for client c in the background, unless
@@ -195,7 +284,10 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
       const prepare = (c: Ctx, m: Machine) => {
         const prep = work.signal(c.var.client, false);
         if (!prep) throw featureOff();
-        void cs.ensure(m, prep).catch(() => {});
+        void cs.ensure(m, prep).then(
+          () => touchIdle(m.id),
+          () => {},
+        );
       };
 
       const api = ctx.route('/api/m/:id');
@@ -211,8 +303,7 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
       });
 
       // A command from the UI for a VS Code window of the machine; brings
-      // code-server up if no VS Code pane was shown yet. Its failures'
-      // error is the text the UI shows.
+      // code-server up if no VS Code pane was shown yet.
       api.post('/bridge', ctx.writable, audited(ctx, 'bridge.command'), async (c) => {
         const m = c.var.machine;
         let body: unknown;
@@ -234,20 +325,35 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         const own = work.signal(c.var.client, true);
         if (!own) throw featureOff();
         const signal = both(c.req.raw.signal, own, AbortSignal.timeout(timing.bridgeCommandMs));
-        const unavailable = (e: unknown) => new Fail(errorText(e), 503, errorText(e));
-        if (!cs.ready(m)) {
-          const prep = work.signal(c.var.client, false);
-          if (!prep) throw featureOff();
+        // A failure of the bridge says what failed (no_window, timeout,
+        // command_failed); then VS Code turned off, the command's time
+        // up, else code-server not there.
+        const unavailable = (e: unknown) =>
+          e instanceof Fail
+            ? e
+            : own.aborted
+              ? new Fail('plugin_disabled', 503, errorText(e))
+              : e instanceof Error && e.name === 'TimeoutError'
+                ? new Fail('timeout', 504, errorText(e))
+                : new Fail('code_server_unavailable', 503, errorText(e));
+        const releaseRef = acquireRef(m.id);
+        try {
+          if (!cs.ready(m)) {
+            const prep = work.signal(c.var.client, false);
+            if (!prep) throw featureOff();
+            try {
+              await cs.ensure(m, both(signal, prep));
+            } catch (e) {
+              throw unavailable(e);
+            }
+          }
           try {
-            await cs.ensure(m, both(signal, prep));
+            return c.json({ ok: true, window: await bridge.command(m.id, t, cmd, signal) });
           } catch (e) {
             throw unavailable(e);
           }
-        }
-        try {
-          return c.json({ ok: true, window: await bridge.command(m.id, t, cmd, signal) });
-        } catch (e) {
-          throw unavailable(e);
+        } finally {
+          releaseRef();
         }
       });
 
@@ -265,8 +371,9 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         } catch {
           throw new Fail('bad_request', 400, 'malformed path');
         }
-        // Before the machine is looked up: code-server started without
-        // --disable-proxy (by an earlier build) may still be running.
+        // Refused before the machine is looked up, whatever code-server
+        // runs there: it is started with --disable-proxy, and this keeps the
+        // port proxy off for one that runs without.
         if (portProxyPath(path)) {
           ctx.audit.log(c.var.who, 'denied.port_proxy', { machine: c.req.param('id'), path: `/m/${c.req.param('id')}/code${path}` });
           throw new Fail('port_proxy_disabled', 403, 'code-server port proxy disabled');
@@ -309,7 +416,12 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
           // An open WebSocket keeps the machine's code-server from being
           // released as idle.
           if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
+          const releaseRef = acquireRef(m.id);
           const disconnected = activity.connected(m.id);
+          const ended = () => {
+            disconnected();
+            releaseRef();
+          };
           const dialing = both(c.req.raw.signal, own);
           try {
             const sock = await proxy.dial(dialing);
@@ -327,19 +439,23 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
               handshakeMs: timing.handshakeMs,
               upgrade: c.env.upgrade,
               signal: own,
-              ended: disconnected,
+              ended,
             });
           } catch (e) {
-            disconnected();
+            ended();
             return failed(e, dialing);
           }
         }
+        const releaseRef = acquireRef(m.id);
         activity.touch(m.id);
         const signal = both(c.req.raw.signal, own);
         try {
           return await proxy.request({ ...inbound, method: c.req.method, path: below + url.search, body: c.req.raw.body }, signal);
         } catch (e) {
           return failed(e, signal);
+        } finally {
+          activity.touch(m.id);
+          releaseRef();
         }
       });
     },
@@ -354,11 +470,13 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
       ctx.route('/api/m/:id').post('/code/stop', audited(ctx, 'code_server.stop'), async (c) => {
         if (!shared) throw new Fail('unavailable', 503);
         const m = c.var.machine;
+        shared.disarmIdle(m.id);
         try {
           await shared.cs.stop(m, both(c.req.raw.signal, AbortSignal.timeout(shared.timing.stopMs)));
         } catch (e) {
           throw new Fail('transport', 502, errorText(e));
         }
+        shared.notifyStopped(m.id);
         return c.json({ ok: true });
       });
     },

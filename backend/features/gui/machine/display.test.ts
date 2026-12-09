@@ -1,10 +1,10 @@
-// The display's files, numbers and GPUs (the Go agent's gui_test.go and
-// guigpu_test.go): the cookie rotated at each start and private, the
-// display number kept only while nothing of another user is on it, the
-// socket directory's check, unpacked Xvfb packages and their retention,
-// shells recognized from their environment, the GPUs from the driver's
-// description, the kind of display wanted, the GUI helper placed only as
-// its digest says, the messages to the helper laid out as it reads them.
+// The display's files, numbers and GPUs: the cookie rotated at each start
+// and private, the display number kept only while nothing of another user
+// is on it, the socket directory's check, unpacked Xvfb packages and their
+// retention, shells recognized from their environment, the GPUs from the
+// driver's description, the kind of display wanted, the GUI helper placed
+// only as its digest says, the messages to the helper laid out as it reads
+// them.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -23,9 +23,26 @@ import {
 import { createServer, type Server } from 'node:net';
 import { posix } from 'node:path';
 import { HUB_BIN } from '#shared/lib/brand.ts';
-import { Display, FIRST_DISPLAY, VERSION_RETENTION_MS, parseXauth, rootOnly } from './display.ts';
-import { gpuNode, nvidiaGPUs, type GPUPaths } from './gpu.ts';
-import { HelperFile, JOB_LEN, STAGING_RETENTION_MS, decode, encodeJobs, helperRoot, Out, pruneHelpers } from './helper.ts';
+import { GUIDisplay } from '#shared/proto/agentproto/index.ts';
+import { extended } from '#shared/testdata/extended.ts';
+import { Display, FIRST_DISPLAY, VERSION_RETENTION_MS, rootOnly } from './display.ts';
+import { launchDisplayServer, type ServerHost } from './display/server.ts';
+import type { State } from './display/types.ts';
+import { pidExists } from './display/xauth.ts';
+import { gpuNode, nvidiaGPUs, wantOf, type GPUPaths } from './gpu.ts';
+import {
+  HelperFile,
+  In,
+  JOB_LEN,
+  STAGING_RETENTION_MS,
+  decode,
+  encodeJobs,
+  helperRoot,
+  Out,
+  pruneHelpers,
+  runHelper,
+  videoOpen,
+} from './helper.ts';
 
 const linux = process.platform === 'linux';
 const temps: string[] = [];
@@ -65,6 +82,22 @@ function display(o: Partial<ConstructorParameters<typeof Display>[0]> = {}) {
   return { d, home, run, xTmp };
 }
 
+/** The cookie of an Xauthority file of one MIT-MAGIC-COOKIE-1. */
+function parseXauth(b: Buffer): Buffer | null {
+  let o = 2;
+  const fields: Buffer[] = [];
+  for (let i = 0; i < 4; i++) {
+    if (o + 2 > b.length) return null;
+    const n = b.readUInt16BE(o);
+    o += 2;
+    if (o + n > b.length) return null;
+    fields.push(b.subarray(o, o + n));
+    o += n;
+  }
+  if (fields[2].toString() !== 'MIT-MAGIC-COOKIE-1' || fields[3].length !== 16) return null;
+  return fields[3];
+}
+
 test('each start writes a new private cookie for both files', async () => {
   const { d } = display();
   await (d as unknown as { newCookie(n: number): Promise<void> }).newCookie(21);
@@ -77,7 +110,6 @@ test('each start writes a new private cookie for both files', async () => {
   expect([...server.subarray(0, 10)]).toEqual([0xff, 0xff, 0, 0, 0, 2, 0x32, 0x31, 0, 18]);
   await (d as unknown as { newCookie(n: number): Promise<void> }).newCookie(21);
   expect(parseXauth(readFileSync(d.serverAuthPath()))).not.toEqual(c1);
-  expect(await d.serverAuth()).toBe(d.serverAuthPath());
 });
 
 // A reservation is kept only while nothing of another user's, and no other
@@ -265,6 +297,10 @@ function fakeGPUs(gpus: string[], nodes: string[]): GPUPaths {
     symlinkSync(drv, `${dev}/driver`);
     mkdirSync(`${p.drmSys}/${name}`, { recursive: true });
     symlinkSync(dev, `${p.drmSys}/${name}/device`);
+    // Its primary node, numbered from 1 as on machines with a BMC's card0.
+    writeFileSync(`${p.drmDev}/card${i + 1}`, '', { mode: 0o600 });
+    mkdirSync(`${p.drmSys}/card${i + 1}`, { recursive: true });
+    symlinkSync(dev, `${p.drmSys}/card${i + 1}/device`);
   });
   return p;
 }
@@ -283,15 +319,42 @@ describe('GPUs', () => {
     expect(gpus[1]).toMatchObject({ index: 1, minor: 0, pci: '0000:61:00.0' });
     expect(gpus[3].pci).toBe('0000:e1:00.0');
     expect(gpus[0]).toMatchObject({ uuid: 'GPU-00000000-ef14-0f75-9eae-00d68420e0d7', model: 'NVIDIA RTX PRO 6000' });
-    expect(await gpuNode(gpus, p)).toEqual({ node: `${p.drmDev}/renderD128`, nvidia: true, minor: 0 });
+    expect(gpus[1].card).toBe(`${p.drmDev}/card1`);
+    const uuid = (i: number) => `GPU-${String(i).padStart(8, '0')}-ef14-0f75-9eae-00d68420e0d7`;
+    expect(await gpuNode(gpus, p)).toEqual({ node: `${p.drmDev}/renderD128`, nvidia: true, minor: 0, uuid: uuid(1) });
+    // The GPU chosen, unless blocked; a blocked GPU is never taken.
+    expect(await gpuNode(gpus, p, { choice: uuid(2), blocked: [] })).toEqual({
+      node: `${p.drmDev}/renderD131`,
+      nvidia: true,
+      minor: 3,
+      uuid: uuid(2),
+    });
+    expect(await gpuNode(gpus, p, { choice: uuid(2), blocked: [uuid(2), uuid(1)] })).toMatchObject({ minor: 1, uuid: uuid(0) });
+    expect(wantOf(uuid(2), `${uuid(1)},bad,${uuid(3)}`)).toEqual({ choice: uuid(2), blocked: [uuid(1), uuid(3)] });
+    expect(wantOf('0', undefined)).toEqual({ choice: 'auto', blocked: [] });
     // Its node cannot be opened: the first one that can.
     rmSync(`${p.drmDev}/renderD128`);
-    expect(await gpuNode(gpus, p)).toEqual({ node: `${p.drmDev}/renderD129`, nvidia: true, minor: 1 });
+    expect(await gpuNode(gpus, p)).toEqual({ node: `${p.drmDev}/renderD129`, nvidia: true, minor: 1, uuid: uuid(0) });
     // No NVIDIA GPU: the first render node.
     p = fakeGPUs([], ['0000:00:02.0=i915', '0000:01:00.0=amdgpu']);
     expect(await gpuNode(await nvidiaGPUs(p), p)).toEqual({ node: `${p.drmDev}/renderD128`, nvidia: false });
     p = fakeGPUs([], []);
     expect((await gpuNode(await nvidiaGPUs(p), p)).node).toBe('');
+  });
+
+  // H.264 through VA-API is encoded first on the GPU the display draws
+  // with, when that is not an NVIDIA GPU (NVENC follows the chosen one).
+  test('the render node VA-API encodes on', async () => {
+    const { d } = display();
+    expect(await d.vaapiNode()).toBe(0);
+    await d.writeState({ display: 1, kind: 'xwayland', node: '/dev/dri/renderD129' });
+    expect(await d.vaapiNode()).toBe(129);
+    await d.writeState({ display: 1, kind: 'xwayland', node: '/dev/dri/renderD128', minor: 0, gpu: 'GPU-00000000-ef14' });
+    expect(await d.vaapiNode()).toBe(0);
+    await d.writeState({ display: 1, kind: 'xvfb' });
+    expect(await d.vaapiNode()).toBe(0);
+    await d.writeState({ display: 1, kind: 'xwayland', node: '/dev/dri/card1' });
+    expect(await d.vaapiNode()).toBe(0);
   });
 
   // A GPU whose description lacks the minor or a well-formed UUID, or that
@@ -328,9 +391,109 @@ describe('GPUs', () => {
   });
 });
 
+/** Waits until pid is gone, then kills it if it is not (the test failed). */
+async function gone(pid: number): Promise<boolean> {
+  const deadline = Date.now() + 10_000;
+  while (pidExists(pid) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+  const was = !pidExists(pid);
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // gone
+  }
+  return was;
+}
+
+// A display server that never comes to serve its display is ended, and
+// the lock file and socket it took (an X server's own way) go with it,
+// also when its state cannot be recorded: nothing else would end it.
+describe('a display server that does not serve', () => {
+  function serverHost(o: { writeState?: (st: State) => Promise<void> } = {}) {
+    const dir = tmp();
+    const xLock = posix.join(dir, '.X7-lock');
+    const xSocket = posix.join(dir, 'X7');
+    const bin = posix.join(dir, 'Xvfb');
+    // -help: no -terminate delay; else the display's lock and socket, then
+    // a wait in the same process.
+    writeFileSync(bin, `#!/bin/sh\n[ "$1" = -help ] && exit 0\nprintf '%10d\\n' $$ > '${xLock}'\n: > '${xSocket}'\nexec sleep 60\n`, {
+      mode: 0o755,
+    });
+    let pid = 0;
+    const host: ServerHost = {
+      home: dir,
+      host: dir,
+      environ: () => ({ PATH: '/usr/bin:/bin' }),
+      logger: () => {},
+      helper: async () => '/nonexistent',
+      root: () => posix.join(dir, 'root'),
+      serverAuthPath: () => posix.join(dir, 'auth'),
+      xSocket: () => xSocket,
+      xLock: () => xLock,
+      readState: async () => ({ display: 0 }),
+      writeState: async (st) => {
+        pid = st.pid ?? 0;
+        await o.writeState?.(st);
+      },
+      running: async () => false,
+      newCookie: async () => {},
+      gpuDisplay: async () => null,
+      findXvfb: async () => bin,
+    };
+    return { host, xLock, xSocket, pid: () => pid };
+  }
+
+  extended(
+    'one whose state cannot be recorded is ended',
+    async () => {
+      const h = serverHost({
+        writeState: async () => {
+          throw new Error('disk full');
+        },
+      });
+      await expect(launchDisplayServer(h.host, 7, GUIDisplay.Xvfb)).rejects.toThrow('disk full');
+      expect(h.pid()).toBeGreaterThan(0);
+      expect(await gone(h.pid())).toBe(true);
+    },
+    30_000,
+  );
+
+  extended(
+    'one that does not take the display in time is ended, its lock and socket removed',
+    async () => {
+      const h = serverHost();
+      await expect(launchDisplayServer(h.host, 7, GUIDisplay.Xvfb, { startMs: 500, termMs: 2000 })).rejects.toThrow(
+        'did not take display :7',
+      );
+      expect(await gone(h.pid())).toBe(true);
+      expect([existsSync(h.xLock), existsSync(h.xSocket)]).toEqual([false, false]);
+    },
+    30_000,
+  );
+});
+
 describe('the GUI helper', () => {
   const bytes = Buffer.from('#!/bin/sh\necho helper\n');
   const digest = createHash('sha256').update(bytes).digest('hex');
+
+  // A command that prints more than its bound is ended, not left blocked
+  // on the pipe nobody reads any more.
+  extended(
+    'a command that prints too much is ended',
+    async () => {
+      const dir = tmp();
+      const pidFile = posix.join(dir, 'pid');
+      await expect(
+        runHelper('/bin/sh', ['-c', `echo $$ > '${pidFile}'; exec yes`], {
+          env: { PATH: '/usr/bin:/bin' },
+          cwd: dir,
+          logger: () => {},
+          timeoutMs: 60_000,
+        }),
+      ).rejects.toThrow('printed too much');
+      expect(await gone(Number(readFileSync(pidFile, 'utf8')))).toBe(true);
+    },
+    30_000,
+  );
 
   test('it is placed as its digest says, and placed again when changed', async () => {
     const base = tmp();
@@ -370,16 +533,43 @@ describe('the GUI helper', () => {
   test('jobs as the helper reads them', () => {
     const b = encodeJobs([
       { window: 0x01020304, drawable: 5, x: -1, y: 2, w: 640, h: 480, seq: 9, enc: 1 },
-      { window: 7, drawable: 7, x: 0, y: 0, w: 64, h: 64, seq: 10, enc: 3, stream: 3, key: true, kinds: ['avc1', 'vp8'] },
+      { window: 7, drawable: 7, x: 0, y: 0, w: 64, h: 64, seq: 10, enc: 3, stream: 3, key: true },
     ]);
     expect(b.length).toBe(2 + 2 * JOB_LEN);
     expect(b.readUInt16LE(0)).toBe(2);
     expect([...b.subarray(2, 2 + JOB_LEN)]).toEqual([
-      4, 3, 2, 1, 5, 0, 0, 0, 0xff, 0xff, 2, 0, 128, 2, 224, 1, 9, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0,
+      4, 3, 2, 1, 5, 0, 0, 0, 0xff, 0xff, 2, 0, 128, 2, 224, 1, 9, 0, 0, 0, 1, 0, 0, 0, 0, 0,
     ]);
     const v = b.subarray(2 + JOB_LEN);
-    expect([v[20], v.readUInt32LE(21), v[25], v[26], v[27], v[28]]).toEqual([3, 3, 1, 2, 1, 2]);
+    expect([v[20], v.readUInt32LE(21), v[25]]).toEqual([3, 3, 1]);
     expect(() => encodeJobs([])).toThrow();
+    // A stream's encoder starts apart (proto.zig video_open).
+    const o = videoOpen(7, 640, 360, ['avc1', 'vp8', 'nope']);
+    expect([o.readUInt32LE(0), o[4]]).toEqual([12, In.VideoOpen]);
+    expect([...o.subarray(5)]).toEqual([7, 0, 0, 0, 0x80, 2, 0x68, 1, 2, 1, 2]);
+    expect(() => videoOpen(7, 640, 360, ['nope'])).toThrow();
+    // The NVIDIA GPUs it may use, and the render node VA-API tries first
+    // (with no GPUs: an empty list before it); anything but a render
+    // node's minor is left out.
+    const head = [7, 0, 0, 0, 0x80, 2, 0x68, 1, 1, 1, 0];
+    expect([...videoOpen(7, 640, 360, ['avc1'], 'GPU-a').subarray(5)]).toEqual([...head, 5, ...Buffer.from('GPU-a')]);
+    expect([...videoOpen(7, 640, 360, ['avc1'], 'GPU-a', 129).subarray(5)]).toEqual([...head, 5, ...Buffer.from('GPU-a'), 129]);
+    expect([...videoOpen(7, 640, 360, ['avc1'], '', 128).subarray(5)]).toEqual([...head, 0, 128]);
+    for (const bad of [127, 256, 0, 1.5]) expect([...videoOpen(7, 640, 360, ['avc1'], '', bad).subarray(5)]).toEqual(head);
+  });
+
+  test('a stream that started, or not', () => {
+    const name = Buffer.from('h264_nvenc');
+    const err = Buffer.from('');
+    const b = Buffer.alloc(4 + 1 + 1 + name.length + 4 + 2 + err.length);
+    b.writeUInt32LE(7, 0);
+    b[4] = 1;
+    b[5] = name.length;
+    name.copy(b, 6);
+    b.writeUInt16LE(640, 6 + name.length);
+    b.writeUInt16LE(368, 8 + name.length);
+    expect(decode(Out.VideoReady, b)).toEqual({ t: Out.VideoReady, stream: 7, ok: true, name: 'h264_nvenc', w: 640, h: 368, error: '' });
+    expect(() => decode(Out.VideoReady, b.subarray(0, 8))).toThrow('short');
   });
 
   test('its messages are read whole or refused', () => {

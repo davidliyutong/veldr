@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { MachineState } from '../lib/machine';
 import { storage } from '../brand';
+import { setToastSink } from '../ui/toast';
 
 /** Something being renamed in place: a terminal's pane, a tab (id: the
  * workspace's id and the tab's index), a workspace, or an SSH machine. */
@@ -18,6 +19,10 @@ export interface ToastAction {
   sticky?: boolean;
   /** Closes after this many milliseconds instead of the default. */
   ttl?: number;
+  /** Told when the toast's time stops (the pointer or the keyboard is on
+   * the toasts) and when it runs again, with the time it has left: what
+   * ends with the toast (a closed pane's terminals) waits with it. */
+  hold?(paused: boolean, leftMs: number): void;
 }
 
 /** How a toast looks: plain, or with the icon and bar of a warning or a
@@ -60,6 +65,9 @@ export interface SettingsTab {
 }
 
 const SETTINGS_TAB_KEY = 'settingsTab';
+/** The page and scope the settings tab showed last, kept when it closes, so
+ * Settings opened again without a place lands where the user left it. */
+const SETTINGS_LAST_KEY = 'settingsLast';
 
 /** The settings tab as saved: its page and scope and whether it was shown;
  * anything else (a deep link's row, a search) is the page's while open. */
@@ -67,6 +75,33 @@ function saveSettingsTab(tab: SettingsTab | undefined) {
   const saved = tab ? { view: { page: tab.view.page, machine: tab.view.machine }, active: tab.active } : null;
   // A search typed changes nothing saved.
   if (storage.get(SETTINGS_TAB_KEY) !== JSON.stringify(saved)) savePref(SETTINGS_TAB_KEY, saved);
+  if (saved && storage.get(SETTINGS_LAST_KEY) !== JSON.stringify(saved.view)) savePref(SETTINGS_LAST_KEY, saved.view);
+  // The page each machine's settings showed last: the machine's menu opens
+  // them there again (lastMachinePage); a link to a machine's settings
+  // without a page still shows their first page.
+  const { page, machine } = tab?.view ?? {};
+  if (page && machine) {
+    const pages = loadPref<Record<string, string>>(SETTINGS_MACHINE_PAGES_KEY, {});
+    if (pages[machine] !== page) savePref(SETTINGS_MACHINE_PAGES_KEY, { ...pages, [machine]: page });
+  }
+}
+
+const SETTINGS_MACHINE_PAGES_KEY = 'settingsMachinePages';
+
+/** The page a machine's settings showed last, none when never shown. */
+export function lastMachinePage(machine: string): string | undefined {
+  const page = loadPref<Record<string, unknown>>(SETTINGS_MACHINE_PAGES_KEY, {})[machine];
+  return typeof page === 'string' && page ? page : undefined;
+}
+
+/** The page and scope the settings tab showed last, open or closed since. */
+export function lastSettingsView(): SettingsView {
+  const raw = loadPref<unknown>(SETTINGS_LAST_KEY, null);
+  const v = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const str = (x: unknown) => (typeof x === 'string' && x ? x : undefined);
+  const page = str(v.page);
+  const machine = str(v.machine);
+  return { ...(page ? { page } : {}), ...(machine ? { machine } : {}) };
 }
 
 /** The settings tab saved last, when what is saved is one. */
@@ -199,6 +234,21 @@ export function savePref(key: string, v: unknown) {
 
 dropOldPrefs();
 
+const PANEL_WIDTHS_KEY = 'panelWidths';
+
+/** The width of a panel of the right sidebar: its own once it was sized,
+ * else the one last given to any panel. */
+function panelWidthOf(panel: string | undefined): number {
+  const own = panel ? loadPref<Record<string, number>>(PANEL_WIDTHS_KEY, {})[panel] : undefined;
+  const w = typeof own === 'number' && Number.isFinite(own) ? own : loadPref('panelWidth', PANEL_WIDTH.def);
+  return Math.min(PANEL_WIDTH.max, Math.max(PANEL_WIDTH.min, w));
+}
+
+function loadZoomed(): PaneRef | undefined {
+  const z = loadPref<PaneRef | null>('zoomed', null);
+  return z && typeof z.m === 'string' && typeof z.pane === 'string' ? { m: z.m, pane: z.pane } : undefined;
+}
+
 export const useStore = create<UIState>((set, get) => ({
   connected: false,
   order: [],
@@ -207,7 +257,10 @@ export const useStore = create<UIState>((set, get) => ({
   sidebarWidth: loadPref('sidebarWidth', SIDEBAR_WIDTH.def),
   panel: loadPref<string | null>('panel', null) ?? undefined,
   lastPanel: loadPref<string | null>('lastPanel', null) ?? undefined,
-  panelWidth: loadPref('panelWidth', PANEL_WIDTH.def),
+  panelWidth: panelWidthOf(loadPref<string | null>('panel', null) ?? undefined),
+  // The pane shown alone in its tab comes back with the page (a pane that
+  // is gone by then is no longer zoomed: Workspace.tsx).
+  zoomed: loadZoomed(),
   hiddenStatusWidgets: loadPref<string[]>('hiddenStatusWidgets', []),
   railOrder: loadPref<string[]>('railOrder', []),
   hiddenRailPanels: loadPref<string[]>('hiddenRailPanels', []),
@@ -252,7 +305,10 @@ export const useStore = create<UIState>((set, get) => ({
   setWorkspace: (workspaceId) => {
     if (get().workspaceId !== workspaceId) set({ workspaceId });
   },
-  setZoomed: (zoomed) => set({ zoomed }),
+  setZoomed: (zoomed) => {
+    savePref('zoomed', zoomed ?? null);
+    set({ zoomed });
+  },
   toggleSidebar: () => {
     const v = !get().sidebarOpen;
     savePref('sidebarOpen', v);
@@ -264,8 +320,10 @@ export const useStore = create<UIState>((set, get) => ({
     const cur = get().settingsTab;
     let next: SettingsTab | undefined;
     if (view === false) next = undefined;
-    // Asked for nothing in particular: the open tab as it was.
-    else if (cur && !view.page && !view.machine && !view.row && !view.query) next = { ...cur, active: true };
+    // Asked for nothing in particular: the open tab as it was, or the page
+    // and scope it showed when it was closed.
+    else if (!view.page && !view.machine && !view.row && !view.query)
+      next = cur ? { ...cur, active: true } : { view: lastSettingsView(), active: true };
     else next = { view: { ...view }, active: true };
     if (cur && next && cur.active && cur.view === next.view) return;
     saveSettingsTab(next);
@@ -287,16 +345,22 @@ export const useStore = create<UIState>((set, get) => ({
   },
   setSidebarWidth: (w) => {
     const width = Math.round(Math.min(SIDEBAR_WIDTH.max, Math.max(SIDEBAR_WIDTH.min, w)));
+    if (width === get().sidebarWidth) return;
     savePref('sidebarWidth', width);
     set({ sidebarWidth: width });
   },
   setPanel: (panel) => {
     savePref('panel', panel ?? null);
     if (panel) savePref('lastPanel', panel);
-    set(panel ? { panel, lastPanel: panel } : { panel: undefined });
+    // Each panel has the width it was given: a diff's is not a file tree's.
+    set(panel ? { panel, lastPanel: panel, panelWidth: panelWidthOf(panel) } : { panel: undefined });
   },
   setPanelWidth: (w) => {
     const width = Math.round(Math.min(PANEL_WIDTH.max, Math.max(PANEL_WIDTH.min, w)));
+    if (width === get().panelWidth) return;
+    const panel = get().panel;
+    // The panel's own width, and the one a panel never sized starts with.
+    if (panel) savePref(PANEL_WIDTHS_KEY, { ...loadPref<Record<string, number>>(PANEL_WIDTHS_KEY, {}), [panel]: width });
     savePref('panelWidth', width);
     set({ panelWidth: width });
   },
@@ -361,11 +425,91 @@ export const useStore = create<UIState>((set, get) => ({
     const id = ++toastSeq;
     set((s) => ({ toasts: [...s.toasts, { id, msg, action, kind, position }] }));
     // A toast with an action waits longer for the click.
-    if (!action?.sticky)
-      setTimeout(() => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })), action?.ttl ?? ttl ?? (action ? 15000 : 5000));
+    if (!action?.sticky) armToast(id, action?.ttl ?? ttl ?? (action ? 15000 : 5000), action);
     return id;
   },
 }));
+
+// The toasts' clocks. They stop while the pointer or the keyboard is on the
+// toasts (pauseToasts), so an Undo does not leave while the user reaches
+// for it, and run again when it leaves (resumeToasts).
+interface ToastClock {
+  timer?: ReturnType<typeof setTimeout>;
+  /** When it closes (Date.now()) while its clock runs. */
+  due: number;
+  /** The time it has left while its clock is stopped. */
+  left: number;
+  action?: ToastAction;
+}
+const toastClocks = new Map<number, ToastClock>();
+let toastsPaused = false;
+let pauseEnd: ReturnType<typeof setTimeout> | undefined;
+
+/** The longest the toasts' clocks stay stopped: a pointer left on a toast
+ * does not keep a closed pane's terminals running for ever. */
+export const TOAST_PAUSE_MAX = 30_000;
+/** What a toast has left, at least, once its clock runs again. */
+export const TOAST_RESUME_MIN = 2000;
+
+function armToast(id: number, ms: number, action?: ToastAction) {
+  const clock: ToastClock = { due: Date.now() + ms, left: ms, action };
+  toastClocks.set(id, clock);
+  if (toastsPaused) return;
+  clock.timer = setTimeout(() => {
+    toastClocks.delete(id);
+    useStore.setState((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
+  }, ms);
+}
+
+const toastShown = (id: number) => useStore.getState().toasts.some((t) => t.id === id);
+
+/** Stops the toasts' clocks (at most TOAST_PAUSE_MAX). */
+export function pauseToasts() {
+  if (toastsPaused) return;
+  toastsPaused = true;
+  const now = Date.now();
+  for (const [id, clock] of toastClocks) {
+    clearTimeout(clock.timer);
+    clock.timer = undefined;
+    // Dismissed meanwhile: nothing to keep.
+    if (!toastShown(id)) {
+      toastClocks.delete(id);
+      continue;
+    }
+    clock.left = Math.max(0, clock.due - now);
+    clock.action?.hold?.(true, clock.left);
+  }
+  pauseEnd = setTimeout(resumeToasts, TOAST_PAUSE_MAX);
+}
+
+/** Runs the toasts' clocks again, each with the time it had left (and no
+ * less than TOAST_RESUME_MIN). */
+export function resumeToasts() {
+  if (!toastsPaused) return;
+  toastsPaused = false;
+  clearTimeout(pauseEnd);
+  pauseEnd = undefined;
+  for (const [id, clock] of [...toastClocks]) {
+    toastClocks.delete(id);
+    // Dismissed while stopped: what waited with it waits no longer.
+    if (!toastShown(id)) {
+      clock.action?.hold?.(false, clock.left);
+      continue;
+    }
+    const left = Math.max(clock.left, TOAST_RESUME_MIN);
+    armToast(id, left, clock.action);
+    clock.action?.hold?.(false, left);
+  }
+}
+
+// The last toast dismissed under the pointer takes its element away, and
+// with it the event that would say the pointer left.
+useStore.subscribe((s) => {
+  if (toastsPaused && !s.toasts.length) resumeToasts();
+});
+
+// The kit's toasts (ui/toast.ts: undoToast, copyWithFeedback) are these.
+setToastSink((msg, action, ttl, kind) => useStore.getState().toast(msg, action, ttl, kind));
 
 type Setter = (p: Partial<UIState>) => void;
 

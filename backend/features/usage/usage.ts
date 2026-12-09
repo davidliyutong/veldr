@@ -1,13 +1,15 @@
-// The scheduler of the AI usage feature: every TICK it looks whether a poll
-// is due by usage.refresh (manual, a fixed interval, or adaptive: faster
-// while a panel is open or a coding agent works), and polls the connected
-// machines one after another, the local one first, passing the accounts
-// already read in skip: an account signed in on several machines is asked
-// once per poll and lists every machine it was seen on. Per account the
-// best answer wins; an answer without numbers keeps the last good ones.
-// After a poll it records the history, fires the alerts and sends the
-// snapshot to the pages. A machine that connects later is asked alone at
-// the next tick. Every STATUS_EVERY it reads the providers' status pages.
+// The scheduler of the AI usage feature: sleeps until the exact next poll or
+// status-page deadline by usage.refresh (manual, a fixed interval, or adaptive:
+// faster while a panel is open or a coding agent works), waking immediately on
+// refresh, watch, machine readiness, agent activity, or settings changes. It
+// polls the first connected machine (the local one when there) and then the
+// others, POLL_CONCURRENCY at once, passing the accounts already read in skip:
+// an account signed in on several machines is asked about once the first
+// machine told of it, and lists every machine it was seen on. Per account
+// the best answer wins; an answer without numbers keeps the last good ones.
+// After a poll it records the history, fires the alerts and sends the snapshot
+// to the pages. A machine that connects later is asked alone immediately. Every
+// STATUS_EVERY it reads the providers' status pages.
 import type { Logger } from '#shared/lib/log.ts';
 import type { Store as Settings } from '#kernel/config/settings/index.ts';
 import { ALERT_KEEP, fireAlerts, thresholds, type Alert } from './alerts.ts';
@@ -17,14 +19,20 @@ import type { Account, LimitsParams, Window } from './protocol.ts';
 import { parsePrices, PROVIDERS, REFRESH_MODES } from './settings.ts';
 import { keptJSON, type UsageStore } from './store.ts';
 
-/** How often the scheduler looks whether a poll is due, in ms. */
-export const TICK = 10_000;
 /** How long a panel's GET ?watch=1 counts as open. */
 const WATCH_FOR = 3 * 60_000;
 /** Accounts no machine reported for this long are forgotten (seconds). */
 const FORGET_AFTER = 7 * 86_400;
+/** Minimum age (seconds) after which an account without a fresh poll is
+ * considered outdated / stale in the snapshot. */
+export const STALE_AFTER = 2 * 3600;
+/** Max remote machines polled concurrently after the primary/local machine
+ * seeds skip IDs. */
+export const POLL_CONCURRENCY = 4;
 /** How often the status pages are read. */
 const STATUS_EVERY = 10 * 60_000;
+/** Maximum delay for Node/Bun `setTimeout` (signed 32-bit ms). */
+const MAX_TIMEOUT_MS = 0x7fff_ffff;
 /** The least time between polls a manual refresh makes: requests sooner
  * wait for it and share that poll. */
 export const MIN_REFRESH_GAP = 30_000;
@@ -46,11 +54,22 @@ export function interval(mode: string, watching: boolean, working: boolean, c: C
   return n > 0 ? n * 60_000 : 30 * 60_000;
 }
 
-/** How the last poll of a machine went: ok, error or offline. */
+/** Per-provider outcome of a machine's last limits poll. */
+export interface ProviderProbe {
+  status: string;
+  code?: string;
+  source?: string;
+}
+
+/** Why an account's cached numbers are marked stale in the snapshot. */
+export type StaleReason = 'past_reset' | 'unreachable' | 'outdated';
+
+/** How the last poll of a machine went: ok, error, offline or disabled. */
 export interface MachineView {
   status: string;
   code?: string;
   at: number;
+  providers?: Record<string, ProviderProbe>;
 }
 
 /** A provider's status page: indicator none, minor, major, critical or
@@ -139,10 +158,46 @@ function rank(a: Account): number {
   return a.status === 'stale' ? 2 : a.status === 'error' ? 3 : 4;
 }
 
+/** Summarizes a machine's limits response per provider so failures on one
+ * machine remain visible even when another machine succeeded. Plain missing
+ * responses (no code: provider not installed/signed in) are omitted. */
+function summarizeProviders(accounts: readonly Account[]): Record<string, ProviderProbe> | undefined {
+  const byProvider = new Map<string, Account[]>();
+  for (const a of accounts) {
+    const list = byProvider.get(a.provider);
+    if (list) list.push(a);
+    else byProvider.set(a.provider, [a]);
+  }
+  const severity = (s: string) => (s === 'error' ? 3 : s === 'unauth' ? 2 : s === 'stale' ? 1 : 0);
+  const out: Record<string, ProviderProbe> = {};
+  for (const [provider, list] of byProvider) {
+    const ok = list.find((a) => a.status === 'ok');
+    if (ok) {
+      out[provider] = ok.source ? { status: 'ok', source: ok.source } : { status: 'ok' };
+      continue;
+    }
+    if (list.some((a) => a.status === 'skipped')) {
+      out[provider] = { status: 'ok' };
+      continue;
+    }
+    let best: Account | undefined;
+    for (const a of list) {
+      if (!best || severity(a.status) > severity(best.status)) best = a;
+    }
+    if (!best || (best.status === 'missing' && !best.code)) continue;
+    out[provider] = {
+      status: best.status,
+      ...(best.code ? { code: best.code } : {}),
+      ...(best.source ? { source: best.source } : {}),
+    };
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 const sorted = <T>(m: Map<string, T>): Record<string, T> => Object.fromEntries([...m].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 
 export interface UsageDeps {
-  settings: Pick<Settings, 'bool' | 'string' | 'number' | 'get'>;
+  settings: Pick<Settings, 'bool' | 'string' | 'number' | 'get'> & Partial<Pick<Settings, 'onChange'>>;
   limits(m: string, p: LimitsParams, signal: AbortSignal): Promise<Account[]>;
   cost: SpendDeps['cost'];
   /** The machines connected now, the local one first. */
@@ -158,7 +213,7 @@ export interface UsageDeps {
   store: UsageStore;
   now?: () => number;
   status?: (url: string, signal: AbortSignal) => Promise<unknown>;
-  /** How often the scheduler looks whether a poll is due (TICK). */
+  /** Optional upper bound on scheduler sleep duration (tests). */
   tickMs?: number;
 }
 
@@ -175,15 +230,18 @@ export class Usage {
   /** ms; 0: never. */
   private updatedAt = 0;
   lastPoll = 0;
+  private lastStatus = -Infinity;
   private lastWatch = 0;
   polling = false;
   /** machine|terminal of the coding agents working. */
   readonly working = new Set<string>();
   private refreshPending = false;
   private forceRefresh = false;
-  private refreshTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The machines the next forced poll asks to read Antigravity with agy
+   * once, the setting usage.antigravityCli on or not (refresh(agy)). */
+  private readonly agyOnce = new Set<string>();
   /** The machines connected, and those that connected since the last
-   * poll, asked on their own at the next tick. */
+   * poll, asked on their own immediately. */
   private readonly readyNow = new Set<string>();
   private readonly joined = new Set<string>();
   private wakeUp: (() => void) | undefined;
@@ -214,7 +272,7 @@ export class Usage {
 
   /** The providers on (["none"] for none), the Codex homes, and the
    * options of the machines' reads. */
-  options(): { providers: string[]; codexHomes: string[]; claudeKeychain: boolean; kimiRefresh: boolean } {
+  options(): { providers: string[]; codexHomes: string[]; claudeKeychain: boolean; kimiRefresh: boolean; antigravityCli: boolean } {
     const st = this.d.settings;
     const providers = PROVIDERS.filter((p) => st.bool(`usage.providers.${p}`));
     const homes = st.get('usage.codexHomes');
@@ -223,6 +281,7 @@ export class Usage {
       codexHomes: Array.isArray(homes) ? homes : [],
       claudeKeychain: st.bool('usage.claudeKeychain'),
       kimiRefresh: st.bool('usage.kimiRefresh'),
+      antigravityCli: st.bool('usage.antigravityCli'),
     };
   }
 
@@ -258,14 +317,26 @@ export class Usage {
     return this.d.settings.bool('usage.alerts');
   }
 
+  private isWatching(now = this.now()): boolean {
+    return this.lastWatch > 0 && now - this.lastWatch < WATCH_FOR;
+  }
+
   interval(): number {
-    const watching = this.lastWatch > 0 && this.now() - this.lastWatch < WATCH_FOR;
-    return interval(this.mode(), watching, this.working.size > 0, this.cadence());
+    return interval(this.mode(), this.isWatching(), this.working.size > 0, this.cadence());
   }
 
   /** The open panel's GET ?watch=1. */
   watch(): void {
     this.lastWatch = this.now();
+    this.wake();
+  }
+
+  /** Notifies the scheduler that usage or plugin settings changed so it
+   * recomputes its sleep deadline and pushes updated visibility/cadence to open pages. */
+  settingsChanged(): void {
+    this.spend.invalidate();
+    if (this.updatedAt > 0) this.broadcast();
+    this.wake();
   }
 
   /** Whether a poll is due: a machine is connected, and a manual refresh
@@ -279,20 +350,48 @@ export class Usage {
     return iv > 0 && (this.lastPoll === 0 || since >= iv);
   }
 
+  /** Computes the exact delay in ms until the next scheduled poll or status
+   * page refresh, or `null` when nothing is scheduled and the scheduler should
+   * wait indefinitely for an event (`watch`, `refresh`, `onMachine`, `onAgent`,
+   * or settings change). */
+  nextWakeMs(now = this.now()): number | null {
+    if (!this.d.enabled()) return null;
+    let ms = Infinity;
+    const mode = this.mode();
+    const hasStatusFeed = this.options().providers.some((p) => p in STATUS_URLS);
+    if (this.lastStatus === -Infinity) {
+      ms = 0;
+    } else if (mode !== 'manual' && hasStatusFeed) {
+      ms = Math.min(ms, Math.max(0, this.lastStatus + STATUS_EVERY - now));
+    }
+    if (!this.polling && this.d.ready().length > 0) {
+      if (this.refreshPending) {
+        ms = Math.min(ms, this.lastPoll === 0 ? 0 : Math.max(0, this.lastPoll + MIN_REFRESH_GAP - now));
+      }
+      if (this.joined.size > 0 && mode !== 'manual') {
+        ms = 0;
+      }
+      const iv = interval(mode, this.isWatching(now), this.working.size > 0, this.cadence());
+      if (iv > 0) {
+        ms = Math.min(ms, this.lastPoll === 0 ? 0 : Math.max(0, this.lastPoll + iv - now));
+      }
+    }
+    return Number.isFinite(ms) ? ms : null;
+  }
+
   /** Asks for a poll as soon as MIN_REFRESH_GAP since the last one allows,
-   * and returns when that is (ms); requests before then share it. */
-  refresh(): number {
+   * and returns when that is (ms); requests before then share it. agy: a
+   * machine where that poll reads Antigravity with agy, which the user
+   * asked for after being told what agy does to its sign-in. */
+  refresh(agy?: string): number {
+    if (agy) this.agyOnce.add(agy);
     const now = this.now();
     let at = now;
     if (this.polling) at = now + MIN_REFRESH_GAP;
     else if (this.lastPoll > 0 && this.lastPoll + MIN_REFRESH_GAP > now) at = this.lastPoll + MIN_REFRESH_GAP;
     this.refreshPending = true;
     this.forceRefresh = true;
-    if (at > now) {
-      clearTimeout(this.refreshTimer);
-      this.refreshTimer = setTimeout(() => this.wake(), at - now);
-      this.refreshTimer.unref?.();
-    } else this.wake();
+    this.wake();
     return at;
   }
 
@@ -302,14 +401,15 @@ export class Usage {
     else this.woken = true;
   }
 
-  /** A machine's state: one that connected after the first poll is asked
-   * at the next tick; one that went away takes its agents along. */
+  /** A machine's state: one that connected wakes the scheduler immediately
+   * (asked alone if after the first poll); one that went away takes its
+   * agents along. */
   onMachine(st: { id: string; status: string }): void {
     if (st.status === 'ready') {
-      const joined = !this.readyNow.has(st.id) && this.lastPoll > 0;
+      const wasReady = this.readyNow.has(st.id);
       this.readyNow.add(st.id);
-      if (joined) {
-        this.joined.add(st.id);
+      if (!wasReady) {
+        if (this.lastPoll > 0) this.joined.add(st.id);
         this.wake();
       }
       return;
@@ -334,8 +434,10 @@ export class Usage {
     const d = ev.data as { terminal?: unknown; agent_status?: unknown } | null;
     if (typeof d?.terminal !== 'string' || !d.terminal) return;
     const k = `${ev.m}|${d.terminal}`;
+    const wasWorking = this.working.size > 0;
     if (d.agent_status === 'working') this.working.add(k);
     else this.working.delete(k);
+    if (wasWorking !== this.working.size > 0) this.wake();
   }
 
   private dropAgents(m: string): void {
@@ -345,44 +447,75 @@ export class Usage {
   /** Drops what is kept of a removed machine (its last spend too). */
   forget(m: string): void {
     this.spend.forget(m);
-    this.machines.delete(m);
+    let touched = this.machines.delete(m);
     this.readyNow.delete(m);
     this.joined.delete(m);
     this.dropAgents(m);
+    for (const [k, a] of this.accounts) {
+      const next = a.machines.filter((id) => id !== m);
+      if (next.length !== a.machines.length) {
+        touched = true;
+        if (next.length === 0) {
+          this.accounts.delete(k);
+          continue;
+        }
+        a.machines = next;
+        if (a.issues) {
+          const left = a.issues.filter((i) => i.machine !== m);
+          a.issues = left.length ? left : undefined;
+        }
+      }
+    }
+    if (touched && this.updatedAt > 0) this.broadcast();
   }
 
   /** Runs the scheduler until signal ends. */
   async run(signal: AbortSignal): Promise<void> {
     if (this.d.store.file) await this.loadHistory();
     for (const m of this.d.ready()) this.readyNow.add(m);
-    let lastStatus = -Infinity;
+    const offSettings = this.d.settings.onChange?.((changes) => {
+      if (changes.some((c) => c.key.startsWith('usage.') || c.key.startsWith('plugins.usage.'))) {
+        this.settingsChanged();
+      }
+    });
     try {
       while (!signal.aborted) {
         if (this.d.enabled()) {
-          if (this.now() - lastStatus >= STATUS_EVERY) {
-            lastStatus = this.now();
+          const now = this.now();
+          const statusDue =
+            this.lastStatus === -Infinity ||
+            (now - this.lastStatus >= STATUS_EVERY && (this.mode() !== 'manual' || this.refreshPending || this.isWatching(now)));
+          if (statusDue) {
+            this.lastStatus = now;
             this.track(this.pollStatus(signal));
           }
           await this.pollDue(signal);
         }
+        if (signal.aborted) break;
         if (this.woken) {
           this.woken = false;
           continue;
         }
+        const wait = this.nextWakeMs(this.now());
+        const delay = this.d.tickMs !== undefined ? (wait === null ? this.d.tickMs : Math.min(wait, this.d.tickMs)) : wait;
         await new Promise<void>((resolve) => {
+          let timer: ReturnType<typeof setTimeout> | undefined;
           const done = () => {
-            clearTimeout(timer);
+            if (timer !== undefined) clearTimeout(timer);
             signal.removeEventListener('abort', done);
             this.wakeUp = undefined;
             resolve();
           };
-          const timer = setTimeout(done, this.d.tickMs ?? TICK);
+          if (delay !== null) {
+            timer = setTimeout(done, Math.min(Math.max(0, delay), MAX_TIMEOUT_MS));
+            timer.unref?.();
+          }
           signal.addEventListener('abort', done, { once: true });
           this.wakeUp = done;
         });
       }
     } finally {
-      clearTimeout(this.refreshTimer);
+      offSettings?.();
       this.life.abort();
       while (this.tasks.size > 0) await Promise.all(this.tasks);
     }
@@ -410,12 +543,15 @@ export class Usage {
     if (this.polling) return;
     const joined = only !== undefined;
     let now = this.now();
-    const showStart = this.updatedAt === 0 || this.refreshPending || (this.lastWatch > 0 && now - this.lastWatch < WATCH_FOR);
+    const watching = this.isWatching(now);
+    const showStart = this.updatedAt === 0 || this.refreshPending || watching;
     const force = !joined && this.forceRefresh;
     const ready = only ?? this.d.ready();
+    const agyNow = new Set(force ? this.agyOnce : []);
     if (!joined) {
       this.refreshPending = false;
       this.forceRefresh = false;
+      this.agyOnce.clear();
       this.joined.clear();
     }
     if (ready.length === 0) return;
@@ -439,6 +575,69 @@ export class Usage {
       if (showStart) this.broadcast();
 
       const o = this.options();
+      // Only query macOS Keychain for Claude Code credentials or invoke agy
+      // when the user is actively watching Usage or requested a manual
+      // refresh, so unattended startup/background polls never trigger a
+      // Keychain authorization dialog or spawn agy.
+      const allowClaudeKeychain = o.claudeKeychain && (watching || force);
+      const claudeKeychainDeferred = o.claudeKeychain && !allowClaudeKeychain;
+      const allowAntigravityCli = o.antigravityCli && (watching || force);
+      const skipSet = new Set(skip);
+      const addSkip = (k: string) => {
+        if (skipSet.has(k)) return;
+        skipSet.add(k);
+        skip.push(k);
+      };
+
+      type MachineOutcome =
+        { kind: 'disabled'; at: number } | { kind: 'error'; code: string; at: number } | { kind: 'ok'; at: number; accounts: Account[] };
+
+      const pollOne = async (m: string): Promise<MachineOutcome> => {
+        if (this.d.disabled?.(m)) return { kind: 'disabled', at: this.sec() };
+        const params: LimitsParams = {
+          providers: o.providers,
+          codexHomes: o.codexHomes.length ? o.codexHomes : undefined,
+          claudeKeychain: allowClaudeKeychain || undefined,
+          skip: skip.length ? [...skip] : undefined,
+          skipLocal: local.get(m),
+          kimiRefresh: o.kimiRefresh || undefined,
+          antigravityCli: allowAntigravityCli || agyNow.has(m) || undefined,
+          watching: watching || undefined,
+          ...(force ? { force: true } : {}),
+        };
+        let accounts: Account[];
+        try {
+          accounts = await this.d.limits(m, params, signal);
+        } catch (e) {
+          return this.d.disabled?.(m) ? { kind: 'disabled', at: this.sec() } : { kind: 'error', code: codeOf(e), at: this.sec() };
+        }
+        if (this.d.disabled?.(m)) return { kind: 'disabled', at: this.sec() };
+        for (const a of accounts) {
+          if (a.id && (a.status === 'ok' || (a.retryAfter ?? 0) > 0)) addSkip(keyOf(a, m));
+        }
+        return { kind: 'ok', at: this.sec(), accounts };
+      };
+
+      // Poll the first enabled machine (local when present) first so its
+      // account IDs populate skip, then poll remaining machines with bounded
+      // concurrency so a slow or unreachable SSH host never stalls the rest.
+      const outcomes = new Array<MachineOutcome>(ready.length);
+      const firstEnabled = ready.findIndex((m) => !this.d.disabled?.(m));
+      if (firstEnabled >= 0) outcomes[firstEnabled] = await pollOne(ready[firstEnabled]!);
+      const rest = ready.map((_, i) => i).filter((i) => i !== firstEnabled);
+      if (rest.length > 0) {
+        let next = 0;
+        const workers = Math.min(POLL_CONCURRENCY, rest.length);
+        await Promise.all(
+          Array.from({ length: workers }, async () => {
+            while (next < rest.length) {
+              const i = rest[next++]!;
+              outcomes[i] = await pollOne(ready[i]!);
+            }
+          }),
+        );
+      }
+
       const seen = new Map<string, string[]>();
       const results = new Map<string, MachineView>();
       // Providers definitively reported by each machine that answered ok:
@@ -449,40 +648,32 @@ export class Usage {
       // that names its account (an id), skipped ones too.
       const fresh: [string, Account][] = [];
       const named: [string, Account][] = [];
-      for (const m of ready) {
-        if (this.d.disabled?.(m)) {
-          results.set(m, { status: 'disabled', at: this.sec() });
+      // Machines where a provider's program is not running (not_running):
+      // its accounts there keep their last numbers and say why.
+      const notRunning: [string, string, boolean][] = [];
+      // Unnamed non-ok provider failures on machines that already host a named
+      // account of that provider: attached as issues rather than spawning a
+      // duplicate empty provider:@machine card.
+      const unnamedIssues: [string, Account][] = [];
+      for (let idx = 0; idx < ready.length; idx++) {
+        const m = ready[idx]!;
+        const outcome = outcomes[idx]!;
+        if (outcome.kind === 'disabled') {
+          results.set(m, { status: 'disabled', at: outcome.at });
           continue;
         }
-        const params: LimitsParams = {
-          providers: o.providers,
-          codexHomes: o.codexHomes.length ? o.codexHomes : undefined,
-          claudeKeychain: o.claudeKeychain || undefined,
-          skip: skip.length ? [...skip] : undefined,
-          skipLocal: local.get(m),
-          kimiRefresh: o.kimiRefresh || undefined,
-          ...(force ? { force: true } : {}),
-        };
-        let accounts: Account[];
-        try {
-          accounts = await this.d.limits(m, params, signal);
-        } catch (e) {
-          results.set(
-            m,
-            this.d.disabled?.(m) ? { status: 'disabled', at: this.sec() } : { status: 'error', code: codeOf(e), at: this.sec() },
-          );
+        if (outcome.kind === 'error') {
+          results.set(m, { status: 'error', code: outcome.code, at: outcome.at });
           continue;
         }
-        if (this.d.disabled?.(m)) {
-          results.set(m, { status: 'disabled', at: this.sec() });
-          continue;
-        }
-        results.set(m, { status: 'ok', at: this.sec() });
+        const providers = summarizeProviders(outcome.accounts);
+        results.set(m, { status: 'ok', at: outcome.at, ...(providers ? { providers } : {}) });
         const provs = new Set<string>();
         const ambiguous = new Set<string>();
-        for (const a of accounts) {
+        for (const a of outcome.accounts) {
           if (a.status === 'missing') {
-            if (a.code !== 'not_running' && a.code !== 'keychain') provs.add(a.provider);
+            if (a.code === 'not_running') notRunning.push([m, a.provider, !!a.cli]);
+            else if (a.code !== 'keychain' && !(a.provider === 'claude' && claudeKeychainDeferred && !a.code)) provs.add(a.provider);
             continue;
           }
           if (a.status === 'error' || (!a.id && (a.status === 'stale' || a.status === 'unauth' || a.status === 'skipped'))) {
@@ -490,12 +681,22 @@ export class Usage {
           } else {
             provs.add(a.provider);
           }
+          if (
+            !a.id &&
+            !a.home &&
+            !hasNumbers(a) &&
+            !(a.retryAfter ?? 0) &&
+            (a.status === 'error' || a.status === 'stale' || a.status === 'unauth') &&
+            [...this.accounts.values()].some((ex) => !!ex.account.id && ex.account.provider === a.provider && ex.machines.includes(m))
+          ) {
+            unnamedIssues.push([m, a]);
+            continue;
+          }
           const k = keyOf(a, m);
           seen.set(k, [...(seen.get(k) ?? []), m]);
           if (a.id) named.push([m, a]);
           if (a.status === 'skipped') continue;
           fresh.push([m, a]);
-          if (a.id && (a.status === 'ok' || (a.retryAfter ?? 0) > 0)) skip.push(k);
         }
         for (const p of ambiguous) provs.delete(p);
         reportedProviders.set(m, provs);
@@ -524,6 +725,20 @@ export class Usage {
         this.accounts.get(k)!.issues = issues.get(k);
         read.add(k);
       }
+      const upsertIssue = (a: Kept, issue: Issue) => {
+        a.issues = [...(a.issues ?? []).filter((i) => i.machine !== issue.machine), issue];
+      };
+      for (const [m, provider, cli] of notRunning)
+        for (const [k, a] of this.accounts) {
+          if (read.has(k) || a.account.provider !== provider || !a.machines.includes(m)) continue;
+          upsertIssue(a, { machine: m, status: 'missing', code: 'not_running', ...(cli ? { cli: true } : {}) });
+        }
+      for (const [m, ua] of unnamedIssues)
+        for (const [k, a] of this.accounts) {
+          if (a.account.provider !== ua.provider || !a.machines.includes(m)) continue;
+          if (a.account.id && seen.get(k)?.includes(m)) continue;
+          if (!this.d.disabled?.(m)) upsertIssue(a, { machine: m, status: ua.status, code: ua.code });
+        }
       // An account seen lists the machines that saw it, and keeps those it
       // was seen on that did not answer this poll (or were not asked).
       for (const [k, ms] of seen) {
@@ -532,6 +747,10 @@ export class Usage {
         for (const m of a.machines) if (results.get(m)?.status !== 'ok' && !ms.includes(m)) ms.push(m);
         a.machines = ms;
         a.seenAt = nowSec;
+        if (!read.has(k) && a.issues) {
+          const left = a.issues.filter((i) => !ms.includes(i.machine) || results.get(i.machine)?.status !== 'ok');
+          a.issues = left.length ? left : undefined;
+        }
       }
       // A machine that names an account it reported without an id before
       // replaces that account at once, also when it was told to skip it.
@@ -557,6 +776,15 @@ export class Usage {
             const left = a.issues.filter((i) => next.includes(i.machine));
             a.issues = left.length ? left : undefined;
           }
+        }
+      }
+      // Surface machine-level RPC errors on accounts hosted on those machines
+      // so a failing machine B is not masked when machine A succeeded.
+      for (const a of this.accounts.values()) {
+        for (const m of a.machines) {
+          if (this.d.disabled?.(m)) continue;
+          const res = results.get(m);
+          if (res?.status === 'error') upsertIssue(a, { machine: m, status: 'error', code: res.code });
         }
       }
       for (const [k, a] of this.accounts) if (nowSec - a.seenAt > FORGET_AFTER) this.accounts.delete(k);
@@ -610,11 +838,33 @@ export class Usage {
     };
   }
 
+  /** Computes why a kept account's numbers are stale at now (Unix seconds),
+   * or undefined when fresh. */
+  private staleReasonOf(a: Kept, now: number, staleAfter: number): StaleReason | undefined {
+    const ws = a.account.windows ?? [];
+    if (ws.some((w) => (w.resetsAt ?? 0) > 0 && w.resetsAt! <= now && (a.fetchedAt === 0 || a.fetchedAt < w.resetsAt!))) {
+      return 'past_reset';
+    }
+    if (a.account.status !== 'ok') return undefined;
+    const enabledMachines = a.machines.filter((m) => !this.d.disabled?.(m) && this.machines.get(m)?.status !== 'disabled');
+    if (this.updatedAt > 0 && enabledMachines.length > 0) {
+      const issueMachines = new Set((a.issues ?? []).map((i) => i.machine));
+      const allUnreachable = enabledMachines.every((m) => {
+        const mv = this.machines.get(m);
+        return mv?.status === 'offline' || mv?.status === 'error' || issueMachines.has(m);
+      });
+      if (allUnreachable) return 'unreachable';
+    }
+    if (a.fetchedAt > 0 && now - a.fetchedAt >= staleAfter) return 'outdated';
+    return undefined;
+  }
+
   /** The current state for the pages: the accounts of the providers on. */
   snapshot(): Snapshot {
     const on = this.options().providers;
     const now = this.sec();
     const iv = this.interval();
+    const staleAfter = Math.max(STALE_AFTER, iv > 0 ? Math.ceil((iv / 1000) * 2) : STALE_AFTER);
     let nextAt = iv > 0 && this.lastPoll > 0 ? Math.floor((this.lastPoll + iv) / 1000) : 0;
     if (this.refreshPending && this.lastPoll > 0) {
       const at = Math.floor((this.lastPoll + MIN_REFRESH_GAP) / 1000);
@@ -632,8 +882,26 @@ export class Usage {
           id: ids[i]!,
           pace: pace(w, this.history.first(a.key, ids[i]!, w, now), now),
         }));
-        return { ...keptJSON(a), windows };
+        const staleReason = this.staleReasonOf(a, now, staleAfter);
+        const base = keptJSON(a);
+        const isStale = a.account.status === 'stale' || staleReason !== undefined;
+        return {
+          ...base,
+          status: a.account.status === 'ok' && staleReason ? 'stale' : base.status,
+          ...(isStale ? { stale: true } : {}),
+          ...(staleReason ? { staleReason } : {}),
+          windows,
+        };
       });
+    const machines = new Map<string, MachineView>();
+    for (const [m, v] of this.machines) {
+      if (!v.providers) {
+        machines.set(m, v);
+        continue;
+      }
+      const filtered = Object.fromEntries(Object.entries(v.providers).filter(([p]) => on.includes(p)));
+      machines.set(m, Object.keys(filtered).length ? { ...v, providers: filtered } : { status: v.status, code: v.code, at: v.at });
+    }
     const alerts = this.alertsOn()
       ? this.recent.filter((a) => now - a.at <= ALERT_KEEP && on.includes(a.provider) && this.accounts.has(a.key))
       : [];
@@ -644,7 +912,7 @@ export class Usage {
       nextAt: nextAt || undefined,
       polling: this.polling,
       accounts,
-      machines: sorted(this.machines),
+      machines: sorted(machines),
       status: sorted(this.status),
       alerts: alerts.length ? alerts : undefined,
     };

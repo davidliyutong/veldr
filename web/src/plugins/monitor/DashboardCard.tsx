@@ -20,6 +20,7 @@ import { useStore } from '../../state/store';
 import type { DiskMetric, GPUMetric, Metrics, Sensors, TempSensor } from './api';
 import { formatBytes, formatPct, formatRate, formatTemp, formatUptime, groupByChip, hottestTemp, metricLevel, tempLevel } from './model';
 import { fetchMetrics, openTaskManagerFor, openTaskManagerTab, useMonitor, type HistoryPoint } from './state';
+import { Badge, ErrorState, LoadingState, Spinner } from '../../ui';
 
 interface Props {
   machineId: string;
@@ -66,7 +67,7 @@ export function DashboardCard({ machineId, onClose }: Props) {
               aria-label={t('monitor.refresh')}
               onClick={() => void fetchMetrics(machineId)}
             >
-              <RefreshCw className={st?.metricsLoading ? 'monitor-spin' : undefined} />
+              {st?.metricsLoading ? <Spinner /> : <RefreshCw />}
             </button>
           )}
           {ready && (
@@ -101,15 +102,29 @@ export function DashboardCard({ machineId, onClose }: Props) {
       {!ready ? (
         <div className="monitor-card-empty muted">{t('monitor.offline', { status: t(`machine.${machine.status}` as MessageKey) })}</div>
       ) : !metrics ? (
-        <div className="monitor-card-empty muted">{st?.metricsError || t('monitor.loading')}</div>
+        st?.metricsError ? (
+          <ErrorState onRetry={() => void fetchMetrics(machineId)}>{st.metricsError}</ErrorState>
+        ) : (
+          <LoadingState>{t('monitor.loading')}</LoadingState>
+        )
       ) : (
-        <MetricsBody metrics={metrics} history={history} error={st?.metricsError} />
+        <MetricsBody metrics={metrics} history={history} error={st?.metricsError} onRetry={() => void fetchMetrics(machineId)} />
       )}
     </div>
   );
 }
 
-function MetricsBody({ metrics, history, error }: { metrics: Metrics; history: readonly HistoryPoint[]; error?: string }) {
+function MetricsBody({
+  metrics,
+  history,
+  error,
+  onRetry,
+}: {
+  metrics: Metrics;
+  history: readonly HistoryPoint[];
+  error?: string;
+  onRetry(): void;
+}) {
   const cpuLevel = metricLevel(metrics.cpu.usagePct);
   const memLevel = metricLevel(metrics.memory.usedPct);
   const hasSwap = metrics.memory.swapTotalBytes > 0;
@@ -117,7 +132,7 @@ function MetricsBody({ metrics, history, error }: { metrics: Metrics; history: r
 
   return (
     <div className="monitor-sections">
-      {error && <div className="monitor-error small">{error}</div>}
+      {error && <ErrorState onRetry={onRetry}>{error}</ErrorState>}
 
       {/* CPU */}
       <section className="monitor-sec">
@@ -161,7 +176,7 @@ function MetricsBody({ metrics, history, error }: { metrics: Metrics; history: r
         <div className="monitor-subline muted">
           <span>{t('monitor.avail', { size: formatBytes(metrics.memory.availableBytes) })}</span>
           {hasSwap && (
-            <span className="monitor-swap">
+            <span data-swap="">
               {t('monitor.swap')} {formatBytes(metrics.memory.swapUsedBytes)} / {formatBytes(metrics.memory.swapTotalBytes)} (
               {formatPct(swapPct)})
             </span>
@@ -261,7 +276,7 @@ function SensorsSection({ sensors }: { sensors: Sensors }) {
   const fans = groupByChip(sensors.fans);
   if (temps.length === 0 && fans.length === 0) return null;
   return (
-    <section className="monitor-sec monitor-sensors">
+    <section className="monitor-sec" data-sensors="">
       <div className="monitor-sec-head">
         <span className="monitor-sec-label">
           <Thermometer />
@@ -278,7 +293,7 @@ function SensorsSection({ sensors }: { sensors: Sensors }) {
       </div>
       <div className="monitor-sensor-list">
         {temps.map((g) => (
-          <div key={`t:${g.chip}`} className="monitor-sensor-group">
+          <div key={`t:${g.chip}`} data-sensor-group="">
             <div className="monitor-sensor-chip muted ellipsis">{g.chip}</div>
             <div className="monitor-sensor-grid">
               {g.items.map((s, i) => (
@@ -291,7 +306,7 @@ function SensorsSection({ sensors }: { sensors: Sensors }) {
           </div>
         ))}
         {fans.map((g) => (
-          <div key={`f:${g.chip}`} className="monitor-sensor-group">
+          <div key={`f:${g.chip}`} data-sensor-group="">
             <div className="monitor-sensor-chip muted ellipsis">
               <Fan />
               {t('monitor.fans', { chip: g.chip })}
@@ -331,11 +346,11 @@ function GpuRow({ gpu }: { gpu: GPUMetric }) {
         <span className="monitor-gpu-name ellipsis" title={gpu.name}>
           {gpu.name}
         </span>
-        {gpu.tempC !== undefined && <span className="monitor-chip">{Math.round(gpu.tempC)}°C</span>}
+        {gpu.tempC !== undefined && <Badge>{Math.round(gpu.tempC)}°C</Badge>}
         {gpu.powerW !== undefined && (
-          <span className="monitor-chip">
+          <Badge>
             {Math.round(gpu.powerW)}W{gpu.powerLimitW ? `/${Math.round(gpu.powerLimitW)}W` : ''}
-          </span>
+          </Badge>
         )}
       </div>
       {gpu.utilPct !== undefined && (

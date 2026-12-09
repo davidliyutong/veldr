@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from 'bun:test';
 import { SessionFrom, type DetectEvent } from '#shared/proto/agentproto/index.ts';
 import { waitFor } from '#kernel/testing.ts';
-import { checkSession } from './agents.ts';
-import { rig, type Rig, type TestClient } from './testing.ts';
+import { checkSession, detectEvent } from './agents.ts';
+import { rig, type Rig } from './testing.ts';
 
 const S1 = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
 const S2 = '22222222-2222-4222-8222-222222222222';
@@ -205,18 +205,19 @@ test('a session ends', async () => {
   wantSession(await record(r), '', '');
 });
 
-// The first event of each terminal after sessions were switched, against
-// what the clients were told before: a block or a turn's end they were
-// told of reaches the record and the terminal protocol but not /ws again,
-// a done they saw stays idle; a turn that ended meanwhile, another agent,
-// and the terminal's later events are news as before.
-test('detected again after a switch', async () => {
+// An agent known before its detection ended (a lost stream or connection,
+// a switch of the sessions, the hub observing the machine again) against
+// the new detection's first word: the same agent and status, or its ended
+// turn seen or not, is no news anywhere (the record kept it); another
+// status or agent is news as ever; an agent whose screen the new detection
+// has not read yet (unknown) settles nothing until its status comes.
+test('detected again', async () => {
   const r = await start();
   const c = await r.client();
   await c.ready();
   const b = r.backend();
   const statuses = (from: number) => r.ws.slice(from).map((x) => (x as { agent_status: unknown }).agent_status);
-  const switched = async (before: DetectEvent, after: DetectEvent, status: string, ...news: string[]) => {
+  const again = async (before: DetectEvent, after: DetectEvent, status: string, ...news: string[]) => {
     if (b.agents.get('t1')) {
       b.agents.apply(ev('', ''));
       await c.agentData();
@@ -224,45 +225,84 @@ test('detected again after a switch', async () => {
     b.agents.apply(before);
     await c.agentData();
     const n = r.ws.length;
-    const told = b.agents.entries();
-    b.agents.apply(ev('', ''));
-    expect((await c.agentData()).agent).toBeNull();
-    b.agents.applyDetected(after, told);
-    const d = await c.agentData();
-    expect([before, after, d.agent, d.agent_status]).toEqual([before, after, after.agent, status]);
-    expect((await record(r)).agent_status).toBe(status);
-    expect([before, after, statuses(n)]).toEqual([before, after, [null, ...news]]);
-    expect(told.size).toBe(0);
+    b.agents.suspend(true);
+    expect((await record(r)).agent_status).toBe(before.status);
+    b.agents.resume();
+    b.agents.applyDetected(after);
+    if (news.length > 0) expect((await c.agentData()).agent_status).toBe(status);
+    expect([before, after, (await record(r)).agent_status, statuses(n)]).toEqual([before, after, status, news]);
+    expect(b.agents.isUnconfirmed('t1')).toBe(false);
   };
-  await switched(ev('claude', 'done'), ev('claude', 'done'), 'done');
-  await switched(ev('claude', 'blocked'), ev('claude', 'blocked'), 'blocked');
-  await switched(ev('claude', 'working'), ev('claude', 'done'), 'done', 'done');
-  await switched(ev('claude', 'done'), ev('codex', 'done'), 'done', 'done');
-  await switched(ev('claude', 'working'), ev('claude', 'working'), 'working', 'working');
+  await again(ev('claude', 'done'), ev('claude', 'done'), 'done');
+  await again(ev('claude', 'blocked'), ev('claude', 'blocked'), 'blocked');
+  await again(ev('claude', 'done'), ev('claude', 'idle'), 'done');
+  await again(ev('claude', 'working'), ev('claude', 'done'), 'done', 'done');
+  await again(ev('claude', 'done'), ev('codex', 'done'), 'done', 'done');
+  await again(ev('claude', 'working'), ev('claude', 'working'), 'working');
+  await again(ev('claude', 'blocked'), ev('claude', 'working'), 'working', 'working');
+
+  // Its screen not read yet: still blocked, until the status comes.
+  b.agents.apply(ev('claude', 'blocked'));
+  await c.agentData();
+  let n = r.ws.length;
+  b.agents.suspend(true);
+  b.agents.resume();
+  b.agents.applyDetected(ev('claude', 'unknown'));
+  expect([b.agents.isUnconfirmed('t1'), (await record(r)).agent_status]).toEqual([true, 'blocked']);
+  b.agents.applyDetected(ev('claude', 'blocked'));
+  expect([b.agents.isUnconfirmed('t1'), r.ws.length - n]).toEqual([false, 0]);
 
   // A done the clients saw stays seen.
   b.agents.apply(ev('claude', 'done'));
   await c.agentData();
   b.seen('t1');
   expect((await c.agentData()).agent_status).toBe('idle');
-  const n = r.ws.length;
-  const told = new Map([['t1', ev('claude', 'idle')]]);
-  b.agents.apply(ev('', ''));
+  n = r.ws.length;
+  b.agents.suspend(true);
+  b.agents.resume();
+  b.agents.applyDetected(ev('claude', 'done'));
+  expect([(await record(r)).agent_status, r.ws.length - n]).toEqual(['idle', 0]);
+  // Taken by the first word: what follows is news.
+  b.agents.applyDetected(ev('claude', 'working'));
   await c.agentData();
-  b.agents.applyDetected(ev('claude', 'done'), told);
-  expect((await c.agentData()).agent_status).toBe('idle');
-  expect(statuses(n)).toEqual([null, 'idle']);
-  // Taken by the first event: what follows is news.
-  b.agents.applyDetected(ev('claude', 'working'), told);
-  await c.agentData();
-  b.agents.applyDetected(ev('claude', 'done'), told);
+  b.agents.applyDetected(ev('claude', 'done'));
   expect((await c.agentData()).agent_status).toBe('done');
-  expect(statuses(0).at(-1)).toBe('done');
+  expect(statuses(n)).toEqual(['working', 'done']);
 });
 
-/** Waits for the agent event after the detect stream was opened again. */
-async function redetected(c: TestClient): Promise<Record<string, unknown>> {
-  for (let d = await c.agentData(); ; d = await c.agentData()) if (d.agent === null) return c.agentData();
+// The agents a new detection does not report within the grace are gone:
+// the clients are told so then, /ws with agent_left. What it said of one
+// whose screen it had not read by then (unknown) is what is told.
+test('not detected again', async () => {
+  const r = await start({ options: { timing: { redetectGraceMs: 100 } } });
+  const c = await r.client();
+  await c.ready();
+  const b = r.backend();
+  b.agents.apply(ev('claude', 'blocked'));
+  await c.agentData();
+  const n = r.ws.length;
+  b.agents.suspend(true);
+  b.agents.resume();
+  const d = await c.agentData();
+  expect([d.agent, d.agent_status]).toEqual([null, null]);
+  expect(r.ws.slice(n)).toEqual([
+    { agent: null, agent_status: null, agent_status_ms: null, display_agent: null, terminal: 't1', title: '', agent_left: true },
+  ]);
+  expect('agent' in (await record(r))).toBe(false);
+
+  b.agents.apply(ev('claude', 'blocked'));
+  await c.agentData();
+  b.agents.suspend(true);
+  b.agents.resume();
+  b.agents.applyDetected(ev('claude', 'unknown'));
+  expect((await c.agentData()).agent_status).toBe('unknown');
+  expect(r.ws.at(-1)).toMatchObject({ agent: 'claude', agent_status: 'unknown' });
+});
+
+/** Waits until the detect stream opened again (streams in all) and its
+ * first word settled terminal t1's agent. */
+async function redetected(r: Rig, streams: number): Promise<void> {
+  await waitFor('the stream opened again', () => r.sim.detects.length >= streams && !r.backend().agents.isUnconfirmed('t1'));
 }
 
 // Through the machine's agent: the detect stream asks for sessions while
@@ -287,16 +327,21 @@ test('sessions from the machine', async () => {
   expect(r.sim.detects.map((x) => x.sessions)).toEqual([true]);
 
   r.tc.setSetting('plugins.agents.enabled', false);
-  d = await redetected(c);
-  expect(d.agent).toBe('claude');
+  // The agent found again without its session: the record loses it, no
+  // /ws message.
+  d = await c.agentData();
+  expect([d.agent, d.agent_status]).toEqual(['claude', 'idle']);
   wantEventSession(d, '', '');
   wantSession(await record(r), '', '');
+  expect(r.ws.length).toBe(1);
   await waitFor('the first stream closed', () => r.sim.detects[0].closed);
   expect(r.sim.openDetects().map((x) => x.sessions)).toEqual([false]);
 });
 
 // Switching sessions off and on again makes the machine detect the agent
-// again, whose turn's end the clients were told of once only.
+// again, whose turn's end the clients were told of once only: /ws is never
+// told the agent left meanwhile, and a client that follows /ws alone keeps
+// it as it was.
 test('a switch notifies once', async () => {
   const r = await start({ sim: (s) => (s.onDetect = () => [ev('claude', 'done')]) });
   const c = await r.client();
@@ -304,11 +349,10 @@ test('a switch notifies once', async () => {
   expect(await c.agentData()).toMatchObject({ agent: 'claude', agent_status: 'done' });
   for (const [i, on] of [false, true].entries()) {
     r.tc.setSetting('plugins.agents.enabled', on);
-    expect(await redetected(c)).toMatchObject({ agent: 'claude', agent_status: 'done' });
+    await redetected(r, i + 2);
     expect((await record(r)).agent_status).toBe('done');
     await Bun.sleep(100);
-    const done = r.ws.filter((x) => (x as { agent_status: unknown }).agent_status === 'done').length;
-    expect([i, done, r.ws.length]).toEqual([i, 1, 2 + i]);
+    expect([i, r.ws]).toEqual([i, [expect.objectContaining({ agent: 'claude', agent_status: 'done' })]]);
   }
 });
 
@@ -321,20 +365,105 @@ test('changing the plugin interrupts a detect retry delay', async () => {
   await c.ready();
   expect(await c.agentData()).toMatchObject({ agent: 'claude' });
   r.sim.detects[0].send({ terminal: 123 });
-  expect(await c.agentData()).toMatchObject({ agent: null });
+  await waitFor('the stream ended', () => r.backend().agents.isUnconfirmed('t1'));
   expect(r.sim.detects).toHaveLength(1);
   r.tc.setSetting('plugins.agents.enabled', false);
-  expect(await c.agentData()).toMatchObject({ agent: 'claude' });
+  await redetected(r, 2);
   expect(r.sim.detects.map((x) => x.sessions)).toEqual([true, false]);
+  expect([(await record(r)).agent, r.ws.length]).toEqual(['claude', 1]);
 });
 
-// A lost connection clears the agents it detected, telling the clients.
-test('agents end with the connection', async () => {
-  const r = await start({ sim: (s) => (s.onDetect = () => [ev('codex', 'working')]) });
+// A lost connection leaves the agents it detected as they were, in the
+// records of the next one too, until its detection reports them again:
+// the same agent and status is no news; one it does not report within the
+// grace is gone, and only then are the clients told.
+test('agents outlive a lost connection until the next one', async () => {
+  let words = [ev('codex', 'working')];
+  const r = await start({ options: { timing: { redetectGraceMs: 300 } }, sim: (s) => (s.onDetect = () => words) });
   const c = await r.client();
   await c.ready();
   expect((await c.agentData()).agent).toBe('codex');
   r.sim.core!.drop();
-  expect((await c.agentData()).agent).toBeNull();
-  expect(r.ws.at(-1)).toMatchObject({ terminal: 't1', agent: null });
+  let snap: Record<string, unknown>[];
+  do snap = (await c.until('snapshot')).terminals as Record<string, unknown>[];
+  while (snap.length === 0);
+  expect(snap[0]).toMatchObject({ address: 't1', agent: 'codex', agent_status: 'working' });
+  await redetected(r, 2);
+  await Bun.sleep(400);
+  expect(r.ws).toHaveLength(1);
+
+  // The next connection's detection does not find it.
+  words = [];
+  r.sim.core!.drop();
+  for (;;) {
+    const m = await c.until('event');
+    if (m.type !== 'agent' || m.terminal !== 't1') continue;
+    expect((m.data as Record<string, unknown>).agent).toBeNull();
+    break;
+  }
+  expect(r.ws).toHaveLength(2);
+  expect(r.ws.at(-1)).toMatchObject({ terminal: 't1', agent: null, agent_left: true });
+});
+
+// While the hub cannot observe the machine (its connection lost, the core
+// gone), the agents stand agentsStaleMs, then they are gone.
+test('agents the hub cannot observe for long are gone', async () => {
+  const r = await start({
+    options: { timing: { agentsStaleMs: 300 } },
+    sim: (s) => (s.onDetect = () => [ev('codex', 'blocked')]),
+  });
+  const c = await r.client();
+  await c.ready();
+  expect((await c.agentData()).agent_status).toBe('blocked');
+  const core = r.sim.core!;
+  r.sim.core = null;
+  core.drop();
+  await Bun.sleep(150);
+  expect(r.ws).toHaveLength(1);
+  await waitFor('the agent is gone', () => r.ws.length === 2);
+  expect(r.ws[1]).toMatchObject({ terminal: 't1', agent: null, agent_left: true });
+});
+
+test('ambiguous session status propagates to record and clears on resolution', async () => {
+  const r = await start();
+  const c = await r.client();
+  await c.ready();
+  const b = r.backend();
+  b.agents.apply({ terminal: 't1', agent: 'codex', status: 'idle', session_status: 'ambiguous' });
+  let d = await c.agentData();
+  expect(d.agent_session).toBeNull();
+  expect(d.agent_session_status).toBe('ambiguous');
+  expect((await record(r)).agent_session_status).toBe('ambiguous');
+
+  // OpenCode ses_* session resolves and clears ambiguous status.
+  b.agents.apply({ terminal: 't1', agent: 'opencode', status: 'idle', session: 'ses_live1234', session_source: SessionFrom.Start });
+  d = await c.agentData();
+  expect(d.agent_session).toBe('ses_live1234');
+  expect(d.agent_session_status).toBeNull();
+  const rec = await record(r);
+  expect(rec.agent_session).toBe('ses_live1234');
+  expect('agent_session_status' in rec).toBe(false);
+});
+
+// The user's choice reaches the record as its source (user), and a
+// declined choice as the session's status; an unknown status is dropped.
+test('a chosen session and a declined choice', async () => {
+  const r = await start();
+  const c = await r.client();
+  await c.ready();
+  const b = r.backend();
+  const id = '01a2378b-9432-75c2-88a8-d2fa1d9a90e0';
+  b.agents.apply({ terminal: 't1', agent: 'codex', status: 'idle', session: id, session_source: SessionFrom.User });
+  let d = await c.agentData();
+  expect([d.agent_session, d.agent_session_source, d.agent_session_status]).toEqual([id, 'user', null]);
+  b.agents.apply({ terminal: 't1', agent: 'codex', status: 'idle', session_status: 'declined' });
+  d = await c.agentData();
+  expect([d.agent_session, d.agent_session_status]).toEqual([null, 'declined']);
+  expect((await record(r)).agent_session_status).toBe('declined');
+  expect(detectEvent({ terminal: 't1', agent: 'agy', status: 'idle', session_status: 'declined' })?.session_status).toBe('declined');
+  expect(detectEvent({ terminal: 't1', agent: 'agy', status: 'idle', session_status: 'whatever' })?.session_status).toBeUndefined();
+  expect(checkSession({ terminal: 't1', agent: 'agy', status: 'idle', session: id, session_source: 'recent' })).toMatchObject({
+    session: id,
+    session_source: 'recent',
+  });
 });

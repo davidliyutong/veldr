@@ -5,29 +5,37 @@
 // explanations), checks cache first (cacheOnly: true), sends ONLY
 // cache-missed hunks in bounded chunks, and presents a portaled results
 // drawer jumping straight to each hunk in DiffPane. Its header shows the
-// hub's cached explanations of the batch's files and clears them.
+// provider and model the batch runs on and the hub's cached explanations
+// of the batch's files, which it clears; each result names the provider
+// and model that wrote it.
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Database, Sparkles, Square, X } from 'lucide-react';
+import { confirmDialog } from '../../dialog';
 import { locale, t } from '../../i18n';
 import { Markdown } from '../../markdown/Markdown';
+import { selectScope } from '../../selectionScope';
 import { useStore } from '../../state/store';
-import { gitApi, type Blob } from '../git/api';
-import { openDiff } from '../git/ops';
-import { requestDiffJump, type GitBatchReviewProps } from '../git/aiHooks';
+import { hasBinaryNul, isDiffSafeText, MAX_DIFF_BYTES } from '../../lib/lineDiff';
+import { GitAiHooksService, GitRepoService, resolveService, serviceRegistry, type GitBatchReviewProps, type GitBlob } from '../platform';
 import {
   aiApi,
   aiErrorText,
   fixedInSettings,
   notReadyTitle,
   openTaskSettings,
-  reasonText,
+  reviewItemText,
+  sourceLabel,
   type ReviewFileInput,
   type ReviewItemResult,
 } from './api';
-import { cachedBadge } from './DiffReview';
+import { cachedBadge, ReviewSource } from './DiffReview';
 import { chunkReviewFiles, extractReviewHunks, hunkKey } from './hunks';
+import { useEscapeLayer } from './escape';
 import { useAi } from './state';
+import { StatusBadge } from '../../ui/Badge';
+import { ErrorState } from '../../ui/States';
+import type { Status } from '../../ui/status';
 
 export { chunkReviewFiles } from './hunks';
 
@@ -35,7 +43,25 @@ const MAX_BATCH_FILES = 20;
 const MAX_BLOB_CONCURRENCY = 4;
 const MAX_CLEAR_CONCURRENCY = 4;
 
-const EMPTY_BLOB: Blob = { exists: false, text: '', size: 0 };
+const EMPTY_BLOB: GitBlob = { exists: false, text: '', size: 0 };
+
+/** Known binary file extensions skipped before downloading blob pairs. */
+export const BINARY_EXT_RE =
+  /\.(?:png|jpe?g|gif|webp|ico|bmp|tiff?|pdf|zip|tar|gz|tgz|bz2|xz|7z|wasm|woff2?|ttf|otf|eot|mp3|wav|ogg|flac|mp4|mov|webm|avi|exe|dll|so|dylib|a|o|obj|class|jar|pyc|onnx|gguf|bin|dat|sqlite|sqlite3|db)$/i;
+
+export function isKnownBinaryPath(path: string, orig?: string): boolean {
+  return BINARY_EXT_RE.test(path) || (orig !== undefined && BINARY_EXT_RE.test(orig));
+}
+
+function classifyBlobPair(l: GitBlob, r: GitBlob): { left: string; right: string; binary?: boolean; tooLarge?: boolean } {
+  if (l.binary || r.binary) return { left: '', right: '', binary: true };
+  if (l.tooLarge || r.tooLarge || l.size > MAX_DIFF_BYTES || r.size > MAX_DIFF_BYTES) return { left: '', right: '', tooLarge: true };
+  const left = l.exists ? l.text : '';
+  const right = r.exists ? r.text : '';
+  if (hasBinaryNul(left) || hasBinaryNul(right)) return { left: '', right: '', binary: true };
+  if (!isDiffSafeText(left) || !isDiffSafeText(right)) return { left: '', right: '', tooLarge: true };
+  return { left, right };
+}
 
 interface BatchItemMeta {
   orig?: string;
@@ -51,11 +77,16 @@ interface BatchState {
   items: ReviewItemResult[];
   meta: Record<string, BatchItemMeta>;
   error?: string;
+  /** The user cancelled it before it ended. */
+  cancelled?: boolean;
   /** The batch's files (their cached explanations are counted and cleared). */
   paths: string[];
   /** The hub's cached explanations of those files (undefined: not known yet). */
   cached?: number;
   clearing?: boolean;
+  /** The entry and model the batch ran on: the last answer's (the model
+   * the provider reported when it explained anything). */
+  source?: { provider: string; model: string };
 }
 
 type BatchFileEntry = GitBatchReviewProps['files'][number];
@@ -64,52 +95,49 @@ export function effectiveBatchMode(props: Pick<GitBatchReviewProps, 'mode' | 're
   return props.mode === 'commit' && props.rev2 ? 'compare' : props.mode;
 }
 
-/** Loads left & right blobs for one file using the same gitApi.blob contract as DiffPane.loadSides. */
+/** Loads left & right blobs for one file using GitRepoService.readBlob (same contract as DiffPane.loadSides). */
 export async function loadBatchBlobPair(
   props: Pick<GitBatchReviewProps, 'machine' | 'repo' | 'mode' | 'rev' | 'rev2' | 'parent'>,
-  f: Pick<BatchFileEntry, 'path' | 'orig' | 'untracked'>,
+  f: Pick<BatchFileEntry, 'path' | 'orig' | 'untracked' | 'binary'>,
   signal: AbortSignal,
 ): Promise<{ left: string; right: string; binary?: boolean; tooLarge?: boolean }> {
+  if (f.binary || isKnownBinaryPath(f.path, f.orig)) return { left: '', right: '', binary: true };
+  const git = serviceRegistry.get(GitRepoService) ?? (await resolveService(GitRepoService));
+  if (!git) return { left: '', right: '' };
   const { machine, repo, rev, rev2, parent } = props;
   const mode = effectiveBatchMode(props);
   const leftPath = f.orig ?? f.path;
 
   if (mode === 'staged') {
     const [l, r] = await Promise.all([
-      gitApi.blob(machine, repo, leftPath, 'head', undefined, signal),
-      gitApi.blob(machine, repo, f.path, 'index', undefined, signal),
+      git.readBlob(machine, repo, leftPath, 'head', undefined, signal),
+      git.readBlob(machine, repo, f.path, 'index', undefined, signal),
     ]);
-    if (l.binary || r.binary) return { left: '', right: '', binary: true };
-    if (l.tooLarge || r.tooLarge) return { left: '', right: '', tooLarge: true };
-    return { left: l.exists ? l.text : '', right: r.exists ? r.text : '' };
+    return classifyBlobPair(l, r);
   }
   if (mode === 'worktree') {
     const [l0, r] = await Promise.all([
-      f.untracked ? Promise.resolve(EMPTY_BLOB) : gitApi.blob(machine, repo, leftPath, 'index', undefined, signal),
-      gitApi.blob(machine, repo, f.path, 'worktree', undefined, signal),
+      f.untracked ? Promise.resolve(EMPTY_BLOB) : git.readBlob(machine, repo, leftPath, 'index', undefined, signal),
+      git.readBlob(machine, repo, f.path, 'worktree', undefined, signal),
     ]);
-    const l = l0.exists || f.untracked ? l0 : await gitApi.blob(machine, repo, leftPath, 'head', undefined, signal);
-    if (l.binary || r.binary) return { left: '', right: '', binary: true };
-    if (l.tooLarge || r.tooLarge) return { left: '', right: '', tooLarge: true };
-    return { left: l.exists ? l.text : '', right: r.exists ? r.text : '' };
+    if (r.binary) return { left: '', right: '', binary: true };
+    if (r.tooLarge || r.size > MAX_DIFF_BYTES) return { left: '', right: '', tooLarge: true };
+    const l = l0.exists || f.untracked ? l0 : await git.readBlob(machine, repo, leftPath, 'head', undefined, signal);
+    return classifyBlobPair(l, r);
   }
   if (mode === 'compare') {
     const [l, r] = await Promise.all([
-      gitApi.blob(machine, repo, leftPath, rev ?? 'head', undefined, signal),
-      gitApi.blob(machine, repo, f.path, rev2 ?? 'head', undefined, signal),
+      git.readBlob(machine, repo, leftPath, rev ?? 'head', undefined, signal),
+      git.readBlob(machine, repo, f.path, rev2 ?? 'head', undefined, signal),
     ]);
-    if (l.binary || r.binary) return { left: '', right: '', binary: true };
-    if (l.tooLarge || r.tooLarge) return { left: '', right: '', tooLarge: true };
-    return { left: l.exists ? l.text : '', right: r.exists ? r.text : '' };
+    return classifyBlobPair(l, r);
   }
   // commit: pass commit rev directly + numeric parent (DiffPane.tsx:81) — never append "^N" to source.
   const [l, r] = await Promise.all([
-    gitApi.blob(machine, repo, leftPath, rev ?? 'HEAD', parent ?? 1, signal).catch(() => EMPTY_BLOB),
-    gitApi.blob(machine, repo, f.path, rev ?? 'HEAD', undefined, signal),
+    git.readBlob(machine, repo, leftPath, rev ?? 'HEAD', parent ?? 1, signal).catch(() => EMPTY_BLOB),
+    git.readBlob(machine, repo, f.path, rev ?? 'HEAD', undefined, signal),
   ]);
-  if (l.binary || r.binary) return { left: '', right: '', binary: true };
-  if (l.tooLarge || r.tooLarge) return { left: '', right: '', tooLarge: true };
-  return { left: l.exists ? l.text : '', right: r.exists ? r.text : '' };
+  return classifyBlobPair(l, r);
 }
 
 async function runPool<T, R>(items: readonly T[], limit: number, fn: (item: T, idx: number) => Promise<R>): Promise<R[]> {
@@ -129,8 +157,9 @@ function itemMetaKey(path: string, hId: string, hash: string): string {
   return `${path}\0${hunkKey(hId, hash)}`;
 }
 
-/** A result's badge: cached ones say when and by which model; a joined one
- * (computed for a concurrent request) reads as freshly reviewed. */
+/** A result's badge: cached ones say when (ReviewSource beside it names the
+ * provider and model); a joined one (computed for a concurrent request)
+ * reads as freshly reviewed. */
 function statusBadge(item: ReviewItemResult): { label: string; title?: string } {
   switch (item.status) {
     case 'cached':
@@ -172,19 +201,13 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
-  useEffect(() => {
-    if (!batch.open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        abortRef.current?.abort();
-        setBatch((p) => ({ ...p, open: false, running: false }));
-      }
-    };
-    window.addEventListener('keydown', onKey, true);
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [batch.open]);
+  // Escape closes it as the AI assistant's other floats close (escape.ts):
+  // the one opened last, not while a menu, a picker or an input method
+  // takes the key.
+  useEscapeLayer(batch.open, () => {
+    abortRef.current?.abort();
+    setBatch((p) => ({ ...p, open: false, running: false }));
+  });
 
   const reviewableFiles = props.files.filter((f) => !f.submodule && !f.path.endsWith('/'));
   const ready = reviewTask?.ready ?? false;
@@ -197,7 +220,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
     if (batch.running) {
       abortRef.current?.abort();
       abortRef.current = undefined;
-      setBatch((p) => ({ ...p, running: false }));
+      setBatch((p) => ({ ...p, running: false, cancelled: true }));
       return;
     }
     if (setup) return openTaskSettings('review');
@@ -215,7 +238,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
       const prepared = await runPool(targets, MAX_BLOB_CONCURRENCY, async (f): Promise<ReviewFileInput | undefined> => {
         if (ac.signal.aborted) return undefined;
         let out: ReviewFileInput | undefined;
-        if (f.binary) {
+        if (f.binary || isKnownBinaryPath(f.path, f.orig)) {
           out = { path: f.path, mode, rev: props.rev, rev2: props.rev2, binary: true, hunks: [] };
           meta[itemMetaKey(f.path, 'file', '')] = { orig: f.orig, untracked: f.untracked, startLine: 1 };
         } else {
@@ -249,6 +272,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
 
       // Probe cache first in bounded chunks so the live batch sends ONLY cache-missed hunks.
       const probeItems: ReviewItemResult[] = [];
+      let source: BatchState['source'];
       for (const chunk of chunkReviewFiles(preparedFiles)) {
         if (ac.signal.aborted) return;
         const probe = await aiApi.runReview(
@@ -256,6 +280,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
           ac.signal,
         );
         probeItems.push(...probe.items);
+        source = { provider: probe.provider, model: probe.model };
       }
 
       const hitKeys = new Set(probeItems.filter((i) => i.status === 'cached').map((i) => itemMetaKey(i.path, i.hunkId, i.contentHash)));
@@ -276,12 +301,13 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
           ac.signal,
         );
         liveItems.push(...res.items);
+        source = { provider: res.provider, model: res.model };
       }
 
       if (ac.signal.aborted) return;
       const cached = await cachedOf(props.machine, props.repo, paths, ac.signal);
       if (ac.signal.aborted) return;
-      setBatch((p) => ({ ...p, running: false, items: [...cachedItems, ...liveItems], meta, cached }));
+      setBatch((p) => ({ ...p, running: false, items: [...cachedItems, ...liveItems], meta, cached, source }));
     } catch (e) {
       if (ac.signal.aborted) return;
       setBatch((p) => ({ ...p, running: false, error: aiErrorText(e) }));
@@ -294,6 +320,14 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
   const clearCached = async () => {
     if (viewOnly || batch.clearing || !batch.cached) return;
     const paths = batch.paths;
+    // The explanations cost model calls to get back: asked first.
+    const ok = await confirmDialog({
+      title: t('ai.review.clearBatchTitle'),
+      message: t('ai.review.clearBatchBody', { n: batch.cached, files: paths.length }),
+      confirm: t('ai.review.clearConfirm'),
+      danger: true,
+    });
+    if (!ok) return;
     setBatch((p) => ({ ...p, clearing: true, error: undefined }));
     try {
       const removed = await runPool(paths, MAX_CLEAR_CONCURRENCY, async (path) =>
@@ -313,13 +347,21 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
     }
   };
 
+  // What the batch runs on: its answer's, else the purpose's while it runs.
+  const runsOn = batch.source ?? (reviewTask?.provider ? { provider: reviewTask.provider, model: reviewTask.model } : undefined);
+  const runsOnLabel = runsOn ? sourceLabel(runsOn.provider, runsOn.model) : '';
+
+  // A portal whose React parent is the Git panel: its clicks and right
+  // clicks stay here (the panel's rows have menus of their own).
   const drawer = batch.open ? (
     <div
       className="ai-overlay-backdrop"
+      data-float=""
       role="dialog"
       aria-modal="false"
       aria-label={t('ai.review.batchTitle')}
       onClick={(e) => e.stopPropagation()}
+      onContextMenu={(e) => e.stopPropagation()}
     >
       <div className="ai-overlay">
         <div className="ai-overlay-head">
@@ -327,6 +369,11 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
             <Sparkles size={15} />
             <span>{t('ai.review.batchTitle')}</span>
           </span>
+          {runsOnLabel && (
+            <span className="ai-review-source muted ellipsis" title={t('ai.generatedBy', { source: runsOnLabel })}>
+              {runsOnLabel}
+            </span>
+          )}
           <span className="spacer" />
           {!batch.running && batch.cached !== undefined && (
             <span className="ai-batch-cache small" title={t('ai.review.batchCachedHint')}>
@@ -366,16 +413,14 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
             <X size={15} />
           </button>
         </div>
-        <div className="ai-overlay-body">
+        <div className="ai-overlay-body" {...selectScope}>
           {batch.running && (
             <div className="muted small">{t('ai.review.batchProgress', { done: batch.doneFiles, total: batch.totalFiles })}</div>
           )}
-          {batch.error && (
-            <div className="ai-overlay-error" role="alert">
-              {batch.error}
-            </div>
+          {batch.error && <ErrorState onRetry={batch.running ? undefined : () => void runBatch()}>{batch.error}</ErrorState>}
+          {!batch.running && !batch.error && batch.items.length === 0 && (
+            <div className="muted small">{t(batch.cancelled ? 'ai.cancelled' : 'ai.review.batchEmpty')}</div>
           )}
-          {!batch.running && !batch.error && batch.items.length === 0 && <div className="muted small">{t('ai.review.batchEmpty')}</div>}
           {batch.items.map((it, idx) => {
             const m = batch.meta[itemMetaKey(it.path, it.hunkId, it.contentHash)];
             const reasonMsg =
@@ -384,10 +429,14 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
                 : it.status === 'unavailable' && it.reason === 'too_large'
                   ? t('ai.review.unavailableLarge')
                   : it.reason
-                    ? reasonText(it.reason)
+                    ? reviewItemText(it.reason, it.detail)
                     : '';
-            const badgeCls =
-              it.status === 'ok' || it.status === 'cached' || it.status === 'joined' ? 'ok' : it.status === 'error' ? 'err' : 'off';
+            const badgeStatus: Status =
+              it.status === 'ok' || it.status === 'cached' || it.status === 'joined'
+                ? 'ready'
+                : it.status === 'error'
+                  ? 'error'
+                  : 'unavailable';
             const badge = statusBadge(it);
             return (
               <div key={`${it.path}-${it.hunkId}-${idx}`} className="ai-review-card">
@@ -396,7 +445,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
                     type="button"
                     className="link ellipsis"
                     onClick={() => {
-                      requestDiffJump({
+                      serviceRegistry.get(GitAiHooksService)?.requestDiffJump({
                         machine: props.machine,
                         repo: props.repo,
                         path: it.path,
@@ -407,33 +456,33 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
                         hunkId: it.hunkId,
                         contentHash: it.contentHash,
                       });
-                      void openDiff(
-                        props.machine,
-                        {
-                          repo: props.repo,
-                          path: it.path,
-                          mode,
-                          rev: props.rev,
-                          rev2: props.rev2,
-                          parent: props.parent,
-                          orig: m?.orig,
-                          untracked: m?.untracked,
-                        },
-                        undefined,
-                        { beside: true },
-                      );
+                      const diffView = {
+                        repo: props.repo,
+                        path: it.path,
+                        mode,
+                        rev: props.rev,
+                        rev2: props.rev2,
+                        parent: props.parent,
+                        orig: m?.orig,
+                        untracked: m?.untracked,
+                      };
+                      const git = serviceRegistry.get(GitRepoService);
+                      if (git) void git.openDiff(props.machine, diffView, undefined, { beside: true });
+                      else
+                        void resolveService(GitRepoService).then((g) => g?.openDiff(props.machine, diffView, undefined, { beside: true }));
                     }}
                   >
                     {it.hunkId !== 'file' && m?.startLine ? `${it.path}:${m.startLine}` : it.path}
                   </button>
                   <span className="spacer" />
-                  <span className={`ai-badge ${badgeCls}`} title={badge.title}>
+                  <ReviewSource item={it} />
+                  <StatusBadge status={badgeStatus} title={badge.title}>
                     {badge.label}
-                  </span>
+                  </StatusBadge>
                 </div>
                 {it.summary && (
                   <div className="ai-review-card-body small">
-                    <Markdown text={it.summary} variant="compact" className="ai-review-md" />
+                    <Markdown text={it.summary} variant="compact" />
                   </div>
                 )}
                 {!it.summary && reasonMsg && (

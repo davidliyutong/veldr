@@ -2,11 +2,11 @@
 // things wait and last, and what run_with_env's commands may take.
 import { defineModule, int } from '#kernel/config/settings/index.ts';
 
-const number = (def: number, min: number, max: number, order: number, group?: string) =>
-  int({ default: def, min, max, section: 'vault', order, ...(group ? { group } : {}) });
+const number = (def: number, min: number, max: number, order: number, group?: string, atMost?: string) =>
+  int({ owner: 'backend', default: def, min, max, section: 'vault', order, ...(group ? { group } : {}), ...(atMost ? { atMost } : {}) });
 
 export const settings = defineModule({
-  sections: [{ id: 'vault', order: 69, plugin: 'vault' }],
+  sections: [{ id: 'vault', order: 68, domain: 'plugins', plugin: 'vault' }],
   settings: {
     /** Seconds a request waits for the user's answer. */
     'vault.approvalTimeout': number(60, 10, 600, 10),
@@ -20,7 +20,7 @@ export const settings = defineModule({
     'vault.sessionMax': number(12, 1, 24, 31, 'vaultSessions'),
     /** run_with_env's default and longest timeout (seconds), and the KiB
      * of output it returns. */
-    'vault.runTimeout': number(120, 5, 3600, 40, 'vaultRun'),
+    'vault.runTimeout': number(120, 5, 3600, 40, 'vaultRun', 'vault.runMaxTimeout'),
     'vault.runMaxTimeout': number(600, 5, 3600, 41, 'vaultRun'),
     'vault.runOutput': number(64, 4, 1024, 42, 'vaultRun'),
   },

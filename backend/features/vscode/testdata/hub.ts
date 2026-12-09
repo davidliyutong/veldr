@@ -1,7 +1,7 @@
 // VS Code's feature in a hub whose machines' agents serve code-server's
-// actions as the Go agent does (op code-server: status, install,
-// install-ext, marker, download, start, stop, release) and dial-unix to a
-// fake code-server: Bun.serve on a unix socket, with HTTP routes and a
+// actions as a node does (op code-server: status, install, install-ext,
+// marker, download, start, stop, release) and dial-unix to a fake
+// code-server: Bun.serve on a unix socket, with HTTP routes and a
 // WebSocket that echoes. Settings are real, so that the switches can be
 // turned and followed.
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -20,7 +20,18 @@ import { Guard } from '#kernel/http/guard.ts';
 import type { Peer } from '#kernel/http/env.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
-import { agentDialer, localSpec, memoryAudit, running, testMachines, waitFor, type FakeAgent } from '#kernel/testing.ts';
+import {
+  agentDialer,
+  localSpec,
+  memoryAudit,
+  running,
+  TEST_HOST,
+  TEST_ORIGIN,
+  testMachines,
+  testPeer,
+  waitFor,
+  type FakeAgent,
+} from '#kernel/testing.ts';
 import type { Spec } from '#kernel/machines/spec.ts';
 import { vscodeFeatures, type VSCodeOptions } from '../hub.ts';
 
@@ -58,8 +69,7 @@ export function fakeCodeServer(dir: string): FakeCodeServer {
         case '/cookie': {
           const h = new Headers({ 'Service-Worker-Allowed': '/', 'X-Frame-Options': 'DENY' });
           h.append('Set-Cookie', 'vscode-tkn=1; Path=/');
-          h.append('Set-Cookie', 'veldr-desktop=planted; Path=/; HttpOnly');
-          h.append('Set-Cookie', 'veldr-desktop-x=kept');
+          h.append('Set-Cookie', 'other=kept');
           return new Response('cookies', { headers: h });
         }
         case '/big':
@@ -132,7 +142,7 @@ async function readChunks(conn: AgentStream): Promise<Buffer> {
   return Buffer.concat(parts);
 }
 
-/** Serves the agent's op code-server and dial-unix as the Go agent does. */
+/** Serves the agent's op code-server and dial-unix as a node does. */
 export function codeServerAgent(st: AgentState) {
   return async (h: Header, conn: AgentStream): Promise<void> => {
     const reply = (r: Reply) => writeLine(conn.stream, r);
@@ -216,9 +226,8 @@ export interface VSCodeHubOptions extends VSCodeOptions {
   /** Every user's level (admin by default). */
   level?: Level;
   specs?: Spec[];
-  /** The switches: plugins.vscode.enabled (desktop) and .browser. */
-  desktopOn?: boolean;
-  browserOn?: boolean;
+  /** The plugins.vscode.enabled switch (true by default). */
+  enabled?: boolean;
   agent?: AgentState;
 }
 
@@ -261,8 +270,7 @@ export async function vscodeHub(o: VSCodeHubOptions = {}): Promise<VSCodeHub> {
   const noNetwork = (() => Promise.reject(new Error('no network in tests'))) as unknown as typeof fetch;
   const features = vscodeFeatures({ cacheDir: join(dir, 'cache'), extensions: [], fetch: noNetwork, ...o });
   const settings = new Settings('', { modules: hubModules(features) });
-  settings.set('plugins.vscode.enabled', '', o.desktopOn ?? true);
-  settings.set('plugins.vscode.browser', '', o.browserOn ?? true);
+  settings.set('plugins.vscode.enabled', '', o.enabled ?? true);
   const audit = memoryAudit();
   const hub = createHub({
     guard: new Guard(),
@@ -277,9 +285,9 @@ export async function vscodeHub(o: VSCodeHubOptions = {}): Promise<VSCodeHub> {
   for (const m of machines.list()) if (m.state().enabled) await waitFor(`${m.id} ready`, () => m.ready);
   const request: VSCodeHub['request'] = (method, path, r = {}) => {
     const headers = new Headers(r.headers);
-    headers.set('Host', '127.0.0.1:7780');
-    const req = new Request(`http://127.0.0.1:7780${path}`, { method, headers, body: r.body, signal: r.signal });
-    return hub.fetch(req, { remote: r.remote ?? '127.0.0.1', desktop: r.desktop ?? false, upgrade: r.upgrade });
+    headers.set('Host', TEST_HOST);
+    const req = new Request(`${TEST_ORIGIN}${path}`, { method, headers, body: r.body, signal: r.signal });
+    return hub.fetch(req, testPeer(r));
   };
   return {
     hub: hub,

@@ -16,17 +16,15 @@
 // page. Rows of the file explorer dragged inside the page are pathsDrag.ts's.
 
 import { actions } from './actions';
-import { desktopShell } from './shell';
+import { host, hostCaps } from './host';
 import { t } from './i18n';
+import { carriesFiles } from './lib/drag';
 import { shellQuote } from './lib/files';
 import { shortPath, type MachineState } from './lib/machine';
 import { useStore } from './state/store';
 import { uploadFiles, useTransfers } from './transfers';
 
-/** Whether a drag carries files from outside the page. */
-export function carriesFiles(dt: DataTransfer | null): boolean {
-  return !!dt && Array.from(dt.types).includes('Files');
-}
+export { carriesFiles };
 
 /** A dropped file or folder, and where it is on disk when the desktop app
  * can tell (empty otherwise). */
@@ -36,7 +34,7 @@ export interface Dropped {
   folder: boolean;
 }
 
-const pathOnDisk = (f: File) => desktopShell?.pathForFile(f) ?? '';
+const pathOnDisk = (f: File) => host().fileDrop.pathForFile(f);
 
 /** The dropped files and folders. It must run during the drop event: the
  * items are empty after it. */
@@ -69,7 +67,7 @@ export function refuseStrayFileDrops() {
  * (Windows, where no agent runs on it). */
 export function folderDropTarget(): MachineState | undefined {
   const s = useStore.getState();
-  if (!desktopShell?.pathForFile || s.viewOnly) return undefined;
+  if (!hostCaps().fileDrop || s.viewOnly) return undefined;
   return Object.values(s.machines).find((m) => m.kind === 'local' && !m.code);
 }
 
@@ -98,7 +96,7 @@ function readyLocal(ms = OPEN_WAIT_MS): Promise<MachineState | undefined> {
   // undefined: not yet; null: never.
   const check = (): MachineState | null | undefined => {
     const s = useStore.getState();
-    if (!desktopShell || s.viewOnly) return null;
+    if (!hostCaps().fileDrop || s.viewOnly) return null;
     if (Object.values(s.machines).some((m) => m.kind === 'local' && m.code)) return null;
     const m = folderDropTarget();
     if (m?.status === 'disabled') return null;
@@ -150,12 +148,10 @@ async function openWaiting() {
  * items it skipped, as for a drop on the sidebar; returns a function that
  * stops it. */
 export function takeOpenedFolders(): () => void {
-  return (
-    desktopShell?.onOpenFolders(({ folders, skipped }) => {
-      if (skipped) useStore.getState().toast(t('sidebar.dropFoldersOnly', { n: skipped }));
-      folders.forEach(openFolder);
-    }) ?? (() => {})
-  );
+  return host().folderQueue.onOpenFolders(({ folders, skipped }) => {
+    if (skipped) useStore.getState().toast(t('sidebar.dropFoldersOnly', { n: skipped }));
+    folders.forEach(openFolder);
+  });
 }
 
 // ---- panes ----
@@ -163,7 +159,7 @@ export function takeOpenedFolders(): () => void {
 /** Whether files dropped on a pane of machine m are already on that machine:
  * in the desktop app, for the local machine. */
 export function filesAreOn(m: string): boolean {
-  return !!desktopShell?.pathForFile && useStore.getState().machines[m]?.kind === 'local';
+  return hostCaps().fileDrop && useStore.getState().machines[m]?.kind === 'local';
 }
 
 /** The text to paste for files dropped on a pane of machine m: their paths

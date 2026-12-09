@@ -21,14 +21,14 @@ if [[ ! -d backend/node_modules ]]; then
   echo "backend/node_modules is missing; run 'make deps' or 'pnpm -C backend install'" >&2
   exit 1
 fi
-bun backend/scripts/fetch-deps.ts --only gpupick,gui-helper
+[[ -n "${SKIP_NATIVE:-}" ]] || native/build.sh release gpupick gui-helper pty-holder
 if ! command -v docker >/dev/null 2>&1 || ! darch=$(docker info --format '{{.Architecture}}' 2>/dev/null); then
   echo "Docker is not available (make test-linux needs it)" >&2
   exit 1
 fi
 case "$darch" in
-  x86_64 | amd64) target=bun-linux-x64-baseline ;;
-  aarch64 | arm64) target=bun-linux-arm64 ;;
+  x86_64 | amd64) target=bun-linux-x64-baseline; parch=amd64 ;;
+  aarch64 | arm64) target=bun-linux-arm64; parch=arm64 ;;
   *) echo "Docker on $darch: unsupported architecture" >&2; exit 1 ;;
 esac
 
@@ -60,7 +60,11 @@ elif [[ "${LINUX_TEST_ALL:-}" == 1 ]]; then
 else
   tests=(
     machine/sys/sys.test.ts
+    machine/sys/dirnames.test.ts
     machine/agents/sessions.test.ts
+    machine/termcore/leaks.test.ts
+    features/chat/machine/groups.test.ts
+    features/browser/machine.test.ts
     features/gui/machine/pick.test.ts
     features/gui/machine/display.test.ts
     features/gui/integration.test.ts
@@ -68,10 +72,11 @@ else
 fi
 
 echo "==> Linux container tests ($darch): ${tests[*]:-all backend tests}"
-docker run --rm --label "${SLUG}.test-linux=1" \
+docker run --rm --init --label "${SLUG}.test-linux=1" \
   -v "$PWD:/w:ro" -v "$tmp/x:/x:ro" \
   -e EXTENDED_TESTS="${EXTENDED_TESTS:-1}" \
   -e GUI_TEST_XCLIENT=/x/e2e-xclient \
+  -e PTY_HOLDER_BIN="/w/dist/native/pty-holder-linux-${parch}" \
   "${home_env[@]+"${home_env[@]}"}" "${user_args[@]}" \
   -w /w/backend "$image" \
   sh -c 'mkdir -p "${HOME:-/tmp}" && exec bun test "$@"' -- "${tests[@]+"${tests[@]}"}"

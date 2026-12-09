@@ -8,6 +8,11 @@
 //     until they have read the hub's;
 //   - "i18n": the translation keys the web UI needs for the settings and
 //     commands it shows; its tests fail when it lacks one;
+//   - "settingHints": what the UIs need to render a setting beyond its
+//     default (its requirements, vocabulary, control…, settings/define.ts),
+//     and "sections": each section's place in the navigation (its domain
+//     and order), which the web UI uses with a hub of an earlier release
+//     that does not send them;
 //   - "agents": the kinds of coding agents (shared/agents), which the web
 //     UI starts, resumes and shows the conversations of.
 //
@@ -21,7 +26,8 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import * as agentkinds from '#shared/agents/kinds.ts';
 import { COMMANDS, Keybindings, SECTIONS, type Command, type Platform } from './keybindings/index.ts';
-import { Settings, type Def, type Module } from './settings/index.ts';
+import { REMOTE } from './remote.ts';
+import { DOMAINS, domainOf, hintsOf, Settings, type Def, type Module } from './settings/index.ts';
 import { toggles, type Switchable } from './toggles.ts';
 import { UI } from './ui/index.ts';
 
@@ -29,11 +35,12 @@ import { UI } from './ui/index.ts';
 export type FeatureSettings = Switchable & { settings?: Module };
 
 /** The settings modules of the hub: the user interface's, the switches
- * of the features that can be turned off and the features' own modules,
- * in the order the host composes the features (hosts/common/compose.ts
- * hubFeatures), which is the order the UIs list them in. */
+ * of the features that can be turned off, the features' own modules, in
+ * the order the host composes the features (hosts/common/compose.ts
+ * hubFeatures), which is the order the UIs list them in, and the hub's
+ * remote publishing (remote.ts). */
 export function hubModules(features: readonly FeatureSettings[]): Module[] {
-  return [UI, toggles(features), ...features.flatMap((f) => (f.settings ? [f.settings] : []))];
+  return [UI, toggles(features), ...features.flatMap((f) => (f.settings ? [f.settings] : [])), REMOTE];
 }
 
 export interface RegistryInput {
@@ -52,17 +59,30 @@ export const registryInput = (features: readonly FeatureSettings[]): RegistryInp
 
 const sorted = (list: Iterable<string>) => [...new Set(list)].sort();
 
+/** A setting's label key: its own, or its family's for a member of one
+ * (chat.permissionMode.claude: settings.chat.permissionMode.$agent, said
+ * with the agent's name). */
+export function labelKey(d: Pick<Def, 'key' | 'entity'>): string {
+  if (!d.entity) return `settings.${d.key}`;
+  const family = d.key.slice(0, -d.entity.id.length - 1);
+  return `settings.${family}.$` + d.entity.kind;
+}
+
 /** The translation keys of the UI: every section in use, group, setting
- * label and enum option, and every command with its section. */
+ * label and enum option (its vocabulary's word; an option following
+ * another setting is said with that setting's value), and every command
+ * with its section. */
 export function translationKeys(i: RegistryInput): string[] {
   const settings = new Settings('', { modules: i.modules });
   const defs = settings.defs();
   const used = new Set(defs.map((d) => d.section));
   return sorted([
     ...defs.flatMap((d) => [
-      `settings.${d.key}`,
+      labelKey(d),
       ...(d.group ? [`settings.group.${d.group}`] : []),
-      ...(d.enum ?? []).map((o) => `settings.${d.key}.${o}`),
+      ...(d.enum ?? [])
+        .filter((o) => !(o === 'inherit' && d.inheritsFrom))
+        .map((o) => (d.vocab ? `vocab.${d.vocab}.${o}` : `${labelKey(d)}.${o}`)),
     ]),
     ...settings
       .sections()
@@ -77,12 +97,23 @@ export function translationKeys(i: RegistryInput): string[] {
 export function buildRegistry(i: RegistryInput): string {
   const settings = new Settings('', { modules: i.modules });
   const keys = new Keybindings('', { commands: i.commands });
+  const settingKeys = sorted(settings.defs().map((d) => d.key));
   const doc = {
     agents: i.agents,
     commands: keys.commands(),
     i18n: translationKeys(i),
     keybindings: keys.allDefaults(),
-    settings: Object.fromEntries(sorted(settings.defs().map((d) => d.key)).map((k) => [k, settings.lookup(k)!.default])),
+    sections: Object.fromEntries(
+      [...settings.sections()].sort((a, b) => (a.id < b.id ? -1 : 1)).map((s) => [s.id, { domain: domainOf(s), order: s.order }]),
+    ),
+    settingHints: Object.fromEntries(
+      settingKeys.flatMap((k) => {
+        const h = hintsOf(settings.lookup(k)!);
+        return Object.keys(h).length ? [[k, h]] : [];
+      }),
+    ),
+    settingOwners: Object.fromEntries(settingKeys.map((k) => [k, settings.lookup(k)!.owner])),
+    settings: Object.fromEntries(settingKeys.map((k) => [k, settings.lookup(k)!.default])),
   };
   return JSON.stringify(doc, null, 2) + '\n';
 }
@@ -104,6 +135,8 @@ function values(d: Def): string {
     }
     case 'bool':
       return '`true`, `false`';
+    case 'string':
+      return d.multiline ? 'string, several lines' : 'string';
   }
   return d.type;
 }
@@ -115,23 +148,26 @@ function defaultOf(d: Def): string {
 }
 
 const SCOPES = { app: '–', machine: 'per machine', 'remote-machine': 'per remote machine' } as const;
+const OWNERS = { ui: '`ui`', backend: '`backend`' } as const;
 
-/** Every setting, in the order of the settings dialog. */
+/** Every setting, in the order of the settings' navigation: by the
+ * domain of its section, the section's order, its own. */
 export function settingsTable(modules: readonly Module[]): string {
   const settings = new Settings('', { modules });
-  const order = new Map(settings.sections().map((s) => [s.id, s.order]));
-  const defs = [...settings.defs()].sort((a, b) => order.get(a.section)! - order.get(b.section)! || a.order - b.order);
+  const rank = new Map(settings.sections().map((s) => [s.id, DOMAINS.indexOf(domainOf(s)) * 1e6 + s.order]));
+  const defs = [...settings.defs()].sort((a, b) => rank.get(a.section)! - rank.get(b.section)! || a.order - b.order);
   const rows = defs.map(
-    (d) => `| \`${d.key}\` | ${values(d)} | ${defaultOf(d)} | ${d.flag ? `\`--${d.flag}\`` : '–'} | ${SCOPES[d.scope]} |\n`,
+    (d) =>
+      `| \`${d.key}\` | ${values(d)} | ${defaultOf(d)} | ${d.flag ? `\`--${d.flag}\`` : '–'} | ${SCOPES[d.scope]} | ${OWNERS[d.owner]} |\n`,
   );
-  return '| Setting | Values | Default | Flag | Scope |\n| --- | --- | --- | --- | --- |\n' + rows.join('');
+  return '| Setting | Values | Default | Flag | Scope | Owner |\n| --- | --- | --- | --- | --- | --- |\n' + rows.join('');
 }
 
 /** Every command with its default keys per platform. */
 export function commandsTable(commands: readonly Command[] = COMMANDS): string {
   const keys = new Keybindings('', { commands });
   const defaults = keys.allDefaults();
-  const platforms: readonly Platform[] = ['mac', 'mac-browser', 'windows', 'windows-browser', 'linux', 'linux-browser'];
+  const platforms: readonly Platform[] = ['mac', 'windows', 'linux'];
   const head = `| Command | When | ${platforms.map((p) => `\`${p}\``).join(' | ')} |\n| --- | --- |${' --- |'.repeat(platforms.length)}\n`;
   const rows = keys.commands().map((c) => {
     const cells = platforms.map((p) => {

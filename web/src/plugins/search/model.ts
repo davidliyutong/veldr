@@ -45,7 +45,7 @@ export function stepRow(rows: readonly Row[], id: string | undefined, step: numb
 
 /** A search's identity: the same one is not run again. */
 export const paramsKey = (m: string, p: SearchParams) =>
-  JSON.stringify([m, p.dir, p.query, !!p.regex, !!p.caseSensitive, !!p.wholeWord, p.include ?? '', p.exclude ?? '']);
+  JSON.stringify([m, p.dir, p.query, !!p.regex, !!p.caseSensitive, !!p.wholeWord, !!p.noIgnore, p.include ?? '', p.exclude ?? '']);
 
 /** A directory as the panel shows it: the home directory as "~". */
 export function shortDir(dir: string, home: string | undefined): string {

@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { archiveName, baseName, cleanPath, downloadPaths, keptName, uploadName, uploadTarget, MAX_DOWNLOAD_PATHS } from './names.ts';
+import { archiveName, cleanPath, downloadPaths, keptName, uploadName, uploadTarget, MAX_DOWNLOAD_PATHS } from './names.ts';
 
 describe('paths', () => {
-  test('cleanPath and baseName as Go names them', () => {
+  test('cleanPath', () => {
     for (const [p, want] of Object.entries({
       '/a/b/../c': '/a/c',
       '/x/': '/x',
@@ -13,8 +13,6 @@ describe('paths', () => {
       'a/./b/': 'a/b',
     }))
       expect([p, cleanPath(p)]).toEqual([p, want]);
-    for (const [p, want] of Object.entries({ '/a/b': 'b', '/a/b/': 'b', '/': '/', '': '.', x: 'x', '//': '/' }))
-      expect([p, baseName(p)]).toEqual([p, want]);
   });
 
   test('downloadPaths', () => {
@@ -36,7 +34,7 @@ describe('paths', () => {
 });
 
 describe('uploads', () => {
-  // Uploads are named with the local time, as the Go hub's time.Now.
+  // Uploads are named with the local time.
   const now = new Date(2026, 9, 30, 2, 15, 0);
 
   test('upload names are unique and safe', () => {

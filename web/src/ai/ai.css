@@ -4,6 +4,12 @@
 .ai-page-tabs {
   margin-bottom: 12px;
 }
+.ai-settings-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
 .ai-page-intro {
   margin: 0 0 10px;
 }
@@ -61,7 +67,7 @@
   max-width: 45%;
 }
 .provider-row-note {
-  color: var(--warn, var(--fg-mute));
+  color: var(--warning);
 }
 .provider-row.off .ai-logo,
 .provider-row.off .setting-title {
@@ -102,7 +108,7 @@
   gap: 6px;
 }
 .ai-provider-why {
-  color: var(--warn, var(--fg-dim));
+  color: var(--warning);
 }
 .ai-provider-field {
   display: flex;
@@ -140,6 +146,14 @@
   display: flex;
   align-items: center;
   gap: 8px;
+}
+/* Whether models the provider lists later show too. */
+.model-checklist-follow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 6px 0;
 }
 .model-checklist-meta {
   display: flex;
@@ -214,6 +228,13 @@
   max-width: 360px;
 }
 .ai-purpose-provider {
-  margin-top: 2px;
   padding: 0;
+}
+/* Whether the purpose's choice can run, and the way to its provider. */
+.ai-purpose-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 4px;
 }

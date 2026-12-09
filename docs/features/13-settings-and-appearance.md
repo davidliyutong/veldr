@@ -1,102 +1,51 @@
 # 13 · Settings, keybindings and appearance
 
+One settings system and one keybinding system, kept by the hub in files edited like VS Code's, drawn by a settings UI generated from their definitions. Every setting with its scope and owner is in [reference](../reference.md#settings), the endpoints in [reference](../reference.md#http-and-websocket-endpoints), key syntax and default bindings in [reference](../reference.md#keyboard-shortcuts).
+
 ## Context
 
-Several clients show one hub's machines: the web UI (in browsers and in the desktop app) and the desktop app's shell (its menu and title bar). Values kept per client (a browser's `localStorage`, keys in a menu) differ per browser and profile, do not reach the other clients, and cannot be read by the shell. So settings and keybindings live in the hub.
+Several windows and clients show a hub's machines: the desktop app's windows, its shell's menus and title bar, and remote paired clients. Values kept only in a page's `localStorage` would differ per window and could not be read by the desktop shell. Per-user backend settings on a shared hub and theming terminal applications are non-goals.
 
-## Goals / non-goals
-
-Goals:
-
-- one settings system and one keybinding system, with the hub as the only source;
-- the settings UI rendered from the hub's definitions;
-- hand-editable files like VS Code's `settings.json` and `keybindings.json`;
-- a change from any client or from the file reaches every client at once;
-- the command line stays the authority.
-
-Non-goals: per-user settings on a shared hub (the hub has no users); settings per browser; theming terminal applications.
-
-## Design
+## Decisions
 
 ### Registry
 
-- `backend/kernel/config/settings` holds the model (`define.ts`) and the values (`store.ts`). `hubModules` (`backend/kernel/config/registry.ts`) gathers the UI's module (`config/ui`), the feature switches ([27](27-plugins.md)) and the features' own, in the order `hubFeatures` (`backend/hosts/common/compose.ts`) composes them, which is also the order of the UIs' lists.
-- A definition has a dotted key, a type, a default, constraints, a section, an optional command-line flag and a zod schema; its scope is `app`, `machine` (any machine may have its own value) or `remote-machine`. Labels and descriptions are the UI's translations ([12](12-internationalization.md)).
-- `backend/scripts/registry.ts` writes `spec/generated/registry.json` (defaults, commands, default bindings, the translation keys the UI needs) and the tables of [reference](../reference.md#settings), which lists every setting; `make tokens` regenerates them, `make check` fails when they are stale.
+- Settings are defined in the hub (`backend/kernel/config/settings/define.ts`) as small typed records: key, type, default, constraints, section, optional command-line flag, `owner` and `scope`. The settings UI is drawn from them. Rejected: JSON Schema, which would need a validator in every client plus sections, scopes and platforms on top.
+- A definition says of itself what the UIs need to draw it alike (which settings it requires to matter, when a change applies, whether it is advanced, its vocabulary, the family it belongs to, a setting it may not exceed), and a section its domain and order, so no page decides on its own and every setting looks alike ([52](52-ui-components.md)). The build's `spec/generated/registry.json` carries the same hints and placement for a hub of an earlier release that does not send them.
+- Every setting belongs to the UI half (`ui`: the user's own preferences, never per machine, so `scope: 'app'`) or the backend half (`backend`: hub and machine behavior every client shares; every setting a machine can differ in). A window of a remote hub keeps its UI settings from the app's own hub, so preferences stay the user's and only the backend half is a contract across releases ([architecture](../architecture.md)). `define.ts` and `backend/scripts/ownership.ts` (`make check`) enforce it.
 
 ### File and precedence
 
-- `settings.json` lies beside `keybindings.json` in the data directory of the hub's namespace on the hub host, `~/.veldr[-<node instance>]` (`backend/kernel/config/paths.ts`, [reference](../reference.md#files-and-directories)): global values at the top level, a machine's own under `"[machine:<id>]"`. The desktop app and `veldr` without `--instance` use both files, one of them running at a time on a host ([39](39-nodes.md#namespaces)), so they show the same settings and keys.
-- The file is JSONC; a change edits only its value, keeping the user's comments and layout (`backend/kernel/config/jsonc.ts`), and is written atomically, mode 0600.
-- Unknown keys and invalid values are kept on rewrite (another version may know them) and reported as problems; the settings page's list of unknown keys has a button that removes them from the file (`DELETE /api/settings/unknown`). While the file is not JSON, the defaults are used (once a second look 2 s later agrees, so a save caught half written changes nothing), the hub's log and every client say so (a warning with a button that opens the file), and changes are refused, so an edit in progress is never overwritten. The file explorer's editor saves it in place ([28](28-file-explorer.md)).
-- The hub polls the file every 2 s for edits made while it runs (by hand), which reach its clients (and, for the chat host's settings, the machines' chat hosts) as its own do; an API change first reads what changed meanwhile so it is not lost.
-- Precedence: command-line flag → the machine's own value → the global value → the default. A flag locks its setting in the UI (`locked`).
-
-### API
-
-`backend/kernel/config/routes.ts`; endpoints in [reference](../reference.md#http-and-websocket-endpoints). `GET /api/settings` returns definitions, values with their source, problems and the file; `PUT` and `DELETE` set and remove a value. Errors are codes the UI translates. Every change, through the API or the file, is pushed to every `/ws` client (`settings`).
+- `settings.json` and `keybindings.json` lie in the data directory of the hub's namespace on its host; the desktop app and `veldr` without `--instance` share them, one running at a time ([39](39-nodes.md)).
+- The file is JSONC: a change edits only its value and keeps the user's comments and layout. Unknown keys and invalid values are kept on rewrite, since another version may know them, and reported.
+- While the file is not valid JSON, the defaults apply, every client is told, and changes are refused, so an edit in progress is never overwritten; a second look shortly after must agree, so a save caught half written changes nothing.
+- The hub polls the file for hand edits. Rejected: a file watcher (`fs.watch`, chokidar), which loses a file replaced by a rename; polling suffices for hand edits.
+- Precedence: command-line flag, then the machine's own value, then the global value, then the default; a flag locks its setting in the UI. Rejected: the file overriding flags, which would break service definitions and scripts that rely on them.
+- A machine's own values belong to its id and move with it when its ssh target changes ([02](02-multi-machine-transport.md)); values of machines the hub no longer has do nothing and are listed to clear.
 
 ### Keybindings
 
-`backend/kernel/config/keybindings`; key syntax, contexts and defaults in [reference](../reference.md#keyboard-shortcuts), the choice of defaults in [04](04-layout-and-keyboard.md).
+- Commands are registered in the hub with a context and default keys per platform (the desktop app on macOS, Windows and Linux), and the hub computes the effective bindings and conflicts, so clients only match keys. Rejected: clients working out the effective bindings, a second implementation of the rules. The choice of defaults is in [04](04-layout-and-keyboard.md#keybindings).
+- The user's file has VS Code's shape: rules applied after the defaults on every platform, `"command": "-<id>"` removing one, conflicts reported rather than refused. Where a rule of the user's and another command's binding share a key and both apply, the user's runs: the hub puts it before the first binding of its key, and clients run the first that applies. Rejected: leaving it after the defaults, where a key the user chose for one command kept running the default command it was taken from.
+- The second press of a chord's first stroke goes to the terminal's key encoder (`ctrl+k ctrl+k` types `ctrl+k`). Rejected: sending the stroke as its control character, which works only for `ctrl` with a letter.
+- Only a command held down (`gestures`, push-to-talk, [43](43-ai-assistant.md)) may also be bound to a modifier gesture: a modifier held alone or tapped twice. The page's matcher never runs a gesture; the command's plugin listens for it. A gesture bound to another command is refused.
 
-- Commands are registered in the hub (`commands.ts`): an id, a section, a context (`terminal`, `editor`, `vscode`, `dialog`, `always`) and default keys per platform. The desktop app and a browser on the same computer are different platforms (`mac`, `mac-browser`), since `cmd+t` belongs to the browser.
-- The hub (`keys.ts`) and the web UI (`web/src/keys.ts`) parse keys alike, tested with `spec/vectors/keys`; no binding may take a key that types text.
-- The user's file is an array of `{key, command, when?}` applied after the defaults on every platform (`"command": "-<id>"` removes one), kept and protected like the settings file.
-- The hub computes the effective bindings and conflicts per platform, so clients only match keys. No platform's defaults conflict (tested); among user rules the first wins. `GET`/`PUT /api/keybindings` work as the settings' API, pushed as `keybindings`.
+### The settings tab
 
-### Clients
-
-`web/src/settings.ts`, `prefs.ts`, `keybindings.ts`, `keymap.ts`, `components/SettingsPage.tsx`, `components/settings/pages.ts`.
-
-- The page reads `/api/settings` before rendering (the language must be known) and after each reconnect; until the hub answers, `registry.json`'s defaults apply. Per-browser state (sidebar, selected machine, the settings tab) stays in `localStorage`.
-- Settings is a tab of the page's own (`settingsTab` in `web/src/state/store.ts`), after the layout's tabs in the workspace's tab bar: the gear in the sidebar, `cmd+,`, a machine's menu and every link to a setting open it at a page, scope or row, and show it in place of the layout's selected tab, which stays mounted underneath, hidden, its terminals attached. It is not in the machine's layout document, which every client shares and a viewer cannot write ([04](04-layout-and-keyboard.md)): another client does not see it, a viewer can open it, and the layout's selected tab does not change. It is kept per browser across reloads (its page and scope, and whether it is shown) and stays as machines are switched, since settings are the hub's, so it is also in the bar of a machine with no workspace to show. Close Tab and Close Pane (`cmd+w`) close it while it is shown, Next and Previous Tab reach it as the last tab, a layout's tab or pane chosen shows that tab again; it cannot be renamed, pinned, split, dragged or detached, its menu has Close alone, and Escape only clears its search. A tab rather than a dialog gives the growing settings the room of the workspace, beside the terminals it changes.
-- The page, laid out like VS Code's, has a **User** and a **Machine** scope (only the settings a machine can differ in), search and a control per type; the Keyboard Shortcuts page turns rebinding into user rules (`rulesFor`). Its pages are the hub's sections, the app's own pages among them by order (`registerCorePage` in `components/settings/pages.ts`), the plugins' pages, the keyboard shortcuts and the advanced sections.
-- `keymap.ts` matches every keydown of the app, terminals included, against the effective bindings. A key no binding takes goes to the terminal's key encoder, as does the second press of a chord's first stroke (`ctrl+k ctrl+k` types `ctrl+k`); while a dialog is open only `dialog` and `always` bindings run (the settings tab is no dialog).
-- The desktop shell (`desktop/src/follow.ts`) follows both endpoints: its menu shows the commands' keys, and `appearance.theme`, `appearance.language`, `window.zoom` and `window.material` drive its native theme, menu language, zoom and the material behind its windows ([16](16-desktop-packaging.md)).
-- The **Performance** page (`web/src/perf.ts`) shows what the app and the hub process (`GET /api/perf`) use below `performance.keptTerminals` ([26](26-web-terminals.md)), so the cost of that number is read where it is set.
+- Settings is a tab of the page's own, kept per window, not in the machine's layout document ([04](04-layout-and-keyboard.md)). Rejected: a modal dialog, too small for the settings as they grow and hiding the terminals a change applies to; the tab in the layout document, where every client of the machine would see it open, a viewer could not open it, and it would belong to one machine while settings are the hub's.
+- A setting that a panel overrides for this window only (a local override, `web/src/localOverrides.ts`) says so on its row, with the value in effect, so the setting never looks ignored.
+- The desktop shell follows only its built-in hub's UI half (`desktop/src/follow.ts`) for its menus' keys, theme, language, zoom and window material.
 
 ### Appearance
 
-`web/src/appearance.ts`.
+- `appearance.uiFontSize` sets the root font size and the chrome is sized in `rem`. Rejected: CSS `zoom`, which distorts mouse coordinates and canvas sharpness.
+- A see-through window material exists only in the desktop app on macOS and Windows 11; elsewhere the window stays opaque ([24](24-design-tokens.md#materials)).
 
-- **Theme** `system`, `dark` or `light` sets `<html data-theme>`, the terminals' colors and `theme-color`, and is sent to the hub, which switches VS Code ([05](05-vscode-panes.md)). **Color theme** (`appearance.colorTheme`) is the chrome's accent, one of the design tokens' themes ([24](24-design-tokens.md)).
-- **Terminal colors**: a scheme per theme (`web/src/terminal/schemes.ts`; Default is the tokens' palette) with the user's colors over it, for what programs leave to the terminal. Programs that query the colors (OSC 10/11/4, `CSI ?996n`) get the current theme's.
-- **Fonts**: Latin and CJK families are set apart for the UI and the terminals. The bundled JetBrains Mono is the terminals' default; faces load without blocking the first render (`web/src/terminal/fonts.ts`) and terminals re-measure when they arrive.
-- `appearance.uiFontSize` sets the root font size (the chrome is sized in `rem`); `window.zoom` scales the desktop app's window.
-- **Window material** (`window.material`, `window.opacity`): in the desktop app on macOS and Windows 11, Glass lets the desktop behind the window show through, blurred, the panes as much as the opacity says and the chrome more; elsewhere the window stays opaque ([24](24-design-tokens.md#materials)).
+## Invariants
 
-## Alternatives considered
-
-| Option | Why not |
-| --- | --- |
-| Settings kept per browser (`localStorage`) | Values differ per browser and profile; the desktop shell cannot read a page's storage. |
-| JSON Schema for the definitions | Clients would need a validator plus sections, scopes and platforms; small typed records suffice. |
-| A file watcher (`fs.watch`, chokidar) | Loses a file replaced by a rename; polling suffices for hand edits. |
-| Clients working out the effective bindings | A second implementation of rules and conflicts. |
-| Sending a chord's first stroke twice as its control character | Works only for `ctrl`+letter; passing the second press to the key encoder works for any stroke and mode. |
-| Settings file overriding flags | Breaks service definitions and scripts that rely on their flags. |
-| Settings as a modal dialog | Too small for the settings as they grow, and it hides the terminals a change applies to. |
-| The settings tab in the machine's layout document | Every client of the machine would see it open, a viewer could not open it, and it would belong to one machine while the settings are the hub's. |
-| CSS `zoom` for the font size | Distorts mouse coordinates and canvas sharpness. |
-
-## Failure modes
-
-- **A file is not JSON** → the defaults are used, the problem is logged and shown wherever the user is, changes are refused until it is fixed.
-- **An invalid value or unknown key** → ignored and shown; rewrites keep it.
-- **Saving fails** → the old value stays; the settings page shows the error.
-- **The saved settings tab cannot be read** (cleared or corrupt storage) → there is no settings tab until it is opened again; a scope of a machine that is gone shows the user's settings.
-- **A client was disconnected** → it reads both endpoints again on reconnect.
-- **A page loaded before the hub was replaced** → after a reconnect it offers to reload (`web/src/update.ts`).
+- `make tokens` regenerates `spec/generated/registry.json` and the tables of [reference](../reference.md#settings); `make check` fails when they are stale.
+- The hub (`backend/kernel/config/keybindings/keys.ts`) and the web UI (`web/src/keys.ts`) parse keys alike, tested with `spec/vectors/keys`; no binding may take a key that types text, and no platform's defaults conflict.
 
 ## Security
 
-- The mutating routes are guarded like every mutation (Host/Origin, proxy secret, the user's level), audited (`settings.set`, `settings.reset`, `settings.remove_unknown`, `keybindings.set`) and bounded in size ([SECURITY.md](../../SECURITY.md)).
-- Values are typed and validated; strings refuse every control character, so a value carries no line breaks or escape sequences.
-- `GET /api/perf` returns only amounts and counts of the hub's own process: no path, name or process id.
-
-## Testing
-
-- `backend/kernel/config/settings/settings.test.ts`, `jsonc.test.ts`, `routes.test.ts`: precedence, validation, broken files, the APIs, viewers, audit, pushes.
-- `backend/kernel/config/keybindings/keybindings.test.ts` and `web/src/__tests__/keys.test.ts`: the shared vectors, defaults, user rules, conflicts.
-- `backend/kernel/config/registry.test.ts` and `backend/hosts/bun/registry.test.ts` (the generated files are current); `web/src/__tests__/` `settings`, `settingsTab` (the tab: per browser, across machines and empty workspaces, Close and Next Tab, not draggable; its page), `keysTable`, `theme`, `perf`; `desktop/src/follow.test.ts`.
+The settings and keybindings routes and files have rows in [SECURITY.md](../../SECURITY.md). Values are typed and validated, and strings refuse every control character, so a value carries no line breaks or escape sequences; only a setting declared multiline keeps line breaks and tabs. A setting marked `admin` (`remote.*`, which opens listeners, and the dependency channels) changes only for the hub's administrator. `GET /api/perf` returns only amounts and counts of the hub's own process, no path, name or process id.

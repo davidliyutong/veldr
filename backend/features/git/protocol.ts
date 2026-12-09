@@ -9,7 +9,8 @@
 //
 // The hub passes results on to the page as the agent wrote them, so the
 // results are loose objects: they are typed, and a member a later agent
-// adds still reaches the page. A Go slice without omitempty may be null.
+// adds still reaches the page. A member the agent leaves out when empty is
+// optional.
 import { z } from 'zod';
 import { defineProtocol, type Action } from '#shared/proto/protocol.ts';
 
@@ -41,8 +42,13 @@ export const params = z.object({
   parent: int,
   /** show: return only the commit's metadata, without its changed files. */
   noFiles: flag,
-  /** A blob's side: worktree, index, head or a revision. */
+  /** A blob's side: worktree, index, head or a revision (raw: not the
+   * working tree's, which the file route serves). */
   source: str,
+  /** blob: optional byte cap (clamped to MAX_BLOB); larger blobs fail fast with tooLarge. */
+  maxBytes: int,
+  /** diffStat: read only staged (HEAD vs index) stats, skipping working tree diff. */
+  stagedOnly: flag,
   /** The log's page, branches (all when empty) and remote branches. */
   skip: int,
   limit: int,
@@ -68,7 +74,9 @@ export const params = z.object({
   onto: str,
   op: str,
   mode: str,
-  // stashes: the entry's index and the commit stash@{index} must name
+  // stashes: the entry's index and the commit stash@{index} must name;
+  // raw: the object id of the version the caller holds (nothing follows
+  // the reply when it is the file's)
   index: int,
   hash: str,
   includeUntracked: flag,
@@ -92,7 +100,16 @@ export const params = z.object({
 });
 export type Params = z.input<typeof params>;
 
-const list = <T extends z.ZodType>(t: T) => z.array(t).nullable();
+const list = <T extends z.ZodType>(t: T) => z.array(t);
+
+/** A worktree reported by `git worktree list --porcelain`. */
+const worktree = z.looseObject({
+  path: z.string(),
+  branch: str,
+  head: str,
+  bare: flag,
+  main: flag,
+});
 
 /** The repository a directory is in. */
 export const repoResult = z.looseObject({
@@ -111,9 +128,15 @@ export const repoResult = z.looseObject({
   remoteUrls: z.record(z.string(), z.string()).optional(),
   parents: strings,
   nested: strings,
+  /** What each nested repository's .git is (nodes of earlier releases
+   * leave it out). */
+  nestedKinds: z.record(z.string(), z.enum(['repo', 'worktree', 'submodule'])).optional(),
   /** The search for nested repositories stopped at one of its bounds:
    * there may be more than nested lists. */
   nestedTruncated: flag,
+  /** Worktrees of this repository (main first, including external/sibling
+   * linked worktrees), omitted when there are no linked worktrees. */
+  worktrees: z.array(worktree).optional(),
 });
 
 /** The repositories below a directory, it excluded (repos); truncated: the
@@ -185,7 +208,19 @@ export const showResult = z.looseObject({
   commit: commit.extend({ committer: z.string(), committerEmail: z.string(), commitDate: z.number(), message: z.string() }).optional(),
   base: z.string(),
   target: z.string(),
-  files: list(z.looseObject({ path: z.string(), orig: str, status: z.string(), added: z.number(), deleted: z.number(), binary: flag })),
+  files: list(
+    z.looseObject({
+      path: z.string(),
+      orig: str,
+      status: z.string(),
+      added: z.number(),
+      deleted: z.number(),
+      binary: flag,
+      submodule: flag,
+      oldSha: str,
+      newSha: str,
+    }),
+  ),
 });
 
 export const blobResult = z.looseObject({
@@ -195,7 +230,32 @@ export const blobResult = z.looseObject({
   text: z.string(),
   size: z.number(),
   mtime: int,
+  /** A binary file's contents' SHA-256 (hex): the diff pane says whether
+   * they changed (nodes of earlier releases leave it out). */
+  digest: str,
+  /** True when the entry is a gitlink submodule (mode 160000). */
+  submodule: flag,
+  /** Submodule commit SHA when submodule is true. */
+  commit: str,
 });
+
+/** Bounds a file's bytes raw sends: the largest file the UI's media cache
+ * keeps (web/src/lib/mediaCache.ts MAX_MEDIA_FILE_BYTES). */
+export const MAX_RAW = 64 << 20;
+
+/** A file of the index, HEAD or a revision whose bytes raw sends: its
+ * object id and size; tooLarge over MAX_RAW. */
+export const rawResult = z.looseObject({
+  exists: z.boolean(),
+  oid: str,
+  size: z.number(),
+  tooLarge: flag,
+});
+export type RawResult = z.output<typeof rawResult>;
+
+/** Whether raw's bytes follow its reply: the file is there, within
+ * MAX_RAW, and not the version the caller holds (hash, its object id). */
+export const rawFollows = (r: RawResult, hash?: string): boolean => r.exists && !r.tooLarge && !!r.oid && r.oid !== hash;
 
 const branch = z.looseObject({
   name: z.string(),
@@ -213,7 +273,7 @@ const branch = z.looseObject({
 
 const tag = z.looseObject({ name: z.string(), hash: z.string(), annotated: flag, date: z.number(), subject: str });
 
-const counts = z.record(z.string(), z.tuple([z.number(), z.number()])).nullable();
+const counts = z.record(z.string(), z.tuple([z.number(), z.number()]));
 
 /** What a change printed. */
 export const done = z.looseObject({ output: str });
@@ -251,9 +311,39 @@ export const WRITES = [
   'pull',
   'push',
 ] as const;
+/** The reads whose bytes follow their reply on the stream (raw), each a
+ * GET of its own that the hub does not keep. */
+export const STREAM_READS = ['raw'] as const;
 export type Read = (typeof READS)[number];
 export type BodyRead = (typeof BODY_READS)[number];
 export type Write = (typeof WRITES)[number];
+
+/** Bounds the repositories one git watch stream follows on a machine. */
+export const MAX_GIT_WATCH = 64;
+export const MAX_GIT_WATCH_PATH = 4096;
+
+export const GitWatchError = {
+  Unsupported: 'unsupported',
+  Limit: 'limit',
+  NotRepo: 'not_a_repo',
+} as const;
+
+export const gitWatchCommand = z.object({
+  add: z.array(z.string().min(1).max(MAX_GIT_WATCH_PATH)).max(MAX_GIT_WATCH).optional(),
+  remove: z.array(z.string().max(MAX_GIT_WATCH_PATH)).max(MAX_GIT_WATCH).optional(),
+});
+export type GitWatchCommand = z.infer<typeof gitWatchCommand>;
+
+export const gitWatchEvent = z.object({
+  repo: z.string(),
+  token: z.string().optional(),
+  refs: z.string().optional(),
+  config: z.string().optional(),
+  worktreeRev: z.number().optional(),
+  degraded: z.boolean().optional(),
+  error: z.string().optional(),
+});
+export type GitWatchEvent = z.infer<typeof gitWatchEvent>;
 
 const read = <R extends z.ZodType>(result: R) => ({ params, result, timeoutMs: READ_MS }) satisfies Action;
 const write = { params, result: done, timeoutMs: WRITE_MS } satisfies Action;
@@ -267,8 +357,9 @@ export const gitProtocol = defineProtocol('git', {
   branches: read(list(branch)),
   tags: read(list(tag)),
   stashes: read(list(stash)),
-  /** Lines added and deleted per path, in the working tree and the index. */
-  diffStat: read(z.looseObject({ worktree: counts, staged: counts })),
+  /** Lines added and deleted per path, in the working tree and the index,
+   * with optional lists of paths git reported as binary. */
+  diffStat: read(z.looseObject({ worktree: counts, staged: counts, worktreeBinary: strings, stagedBinary: strings })),
   /** A token that changes with the index, HEAD, refs, configuration or an
    * operation in progress; the panel polls it. */
   watch: read(z.looseObject({ token: z.string(), refs: z.string(), config: z.string() })),
@@ -278,5 +369,15 @@ export const gitProtocol = defineProtocol('git', {
   /** The changes of several repositories counted, each with a status that
    * leaves out what git ignores (the explorer's collapsed repositories). */
   summaries: read(list(summary)),
+  /** A file's bytes in the index, HEAD or a revision (the diff pane's
+   * previews of images and PDFs; the working tree's go through the file
+   * route): the reply (rawResult), then, when rawFollows, exactly size
+   * bytes, as git prints them. A node of an earlier release refuses it
+   * (bad_params "unknown action"). Streams. */
+  raw: { params, result: rawResult, stream: true, timeoutMs: READ_MS },
+  /** Follows repositories' .git metadata and working-tree changes on a stream
+   * owned by the hub (machine/watchStream.ts). Nodes of earlier releases refuse
+   * with bad_params ("unknown action") and clients fall back to polling. */
+  watchStream: { params: z.object({}), result: z.object({}), stream: true },
   ...(Object.fromEntries(WRITES.map((w) => [w, write])) as Record<Write, typeof write>),
 });

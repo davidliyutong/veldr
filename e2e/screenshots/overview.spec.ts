@@ -8,7 +8,7 @@ import { waitFor } from '../harness/wait';
 import { wants } from './manifest';
 import { addRemote, capture, installMonitorData, newChat, newTerminal, prepare, seedWorkspace, sendChat, showMachine } from './support';
 
-(wants('overview') ? test : test.skip)('multi-machine overview screenshot', async ({ app, instance, sshd, term }) => {
+(wants('overview') ? test : test.skip)('multi-machine overview screenshot', async ({ app, instance, remoteClient, sshd, term }) => {
   test.setTimeout(300_000);
   await prepare(app, instance);
   await seedWorkspace(instance);
@@ -37,7 +37,7 @@ import { addRemote, capture, installMonitorData, newChat, newTerminal, prepare, 
   await sendChat(pane, 'demo review');
   await expect(pane).toContainText('Training review');
 
-  const remoteTerm = new TermClient(instance.baseURL, remote);
+  const remoteTerm = new TermClient(instance, remote);
   try {
     await app.getByRole('button', { name: 'Split Right' }).first().click();
     const addr = await terminalOfPane(remoteTerm, 1);
@@ -47,7 +47,7 @@ import { addRemote, capture, installMonitorData, newChat, newTerminal, prepare, 
     await app.keyboard.type('bash status.sh');
     await app.keyboard.press('Enter');
     await remoteTerm.waitScreen(addr, /checkpoint saved/);
-    await capture(app, instance, 'overview', async () => {
+    await capture(app, remoteClient.desktop, 'overview', async () => {
       await expect(app.locator('.chat-pane')).toContainText('Training review');
       await expect(app.locator('.sidebar')).toContainText(/1 (?:need you|个需要处理)/);
       const status = app.locator('.monitor-status-item');

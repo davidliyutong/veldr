@@ -12,6 +12,7 @@
 // feature applies it per machine, so its routes are always there.
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
+import type { Page } from '#kernel/pages.ts';
 import type { DisplayAgent } from './agent.ts';
 import type { Shells } from './enable.ts';
 import { Manager } from './manager.ts';
@@ -20,9 +21,10 @@ import { settings } from './settings.ts';
 import type { Limits, Timing } from './timing.ts';
 
 export interface GUIOptions {
-  /** The video encoder this build carries for a platform (Payloads.encoder);
-   * without it windows are sent as pictures. */
-  encoder?: (os: string, arch: string) => Promise<{ gz: Uint8Array; digest: string }>;
+  /** The video encoder this build carries for a platform (Payloads.encoder;
+   * musl's for a node on musl, Info.libc); without it windows are sent as
+   * pictures. */
+  encoder?: (os: string, arch: string, libc?: string) => Promise<{ gz: Uint8Array; digest: string }>;
   /** The shells of a machine's terminals, while its terminal core is
    * connected (the terminals feature's shells), for enabling the display
    * in open terminals. */
@@ -36,8 +38,9 @@ export interface GUIOptions {
 
 export interface GUIFeature extends FeatureDef {
   /** The variables of m's display that new terminals get; undefined while
-   * it has none (the terminals feature's paneEnv). */
-  paneEnv(m: Machine): Record<string, string> | undefined;
+   * it has none (the terminals feature's paneEnv). gpu: the GPU (UUID)
+   * terminal.run asked for the pane. */
+  paneEnv(m: Machine, o?: { gpu?: string }): Record<string, string> | undefined;
   /** Follows whether m's terminal core is ready (the terminals feature's
    * onReady): the machine keeps its display while the terminal core runs. */
   terminalReady(m: Machine, ready: boolean): void;
@@ -53,12 +56,15 @@ export function guiFeature(o: GUIOptions = {}): GUIFeature {
     settings,
     setup(ctx) {
       const now = o.now ?? Date.now;
+      // A machine's windows reach the pages whose caller may view them
+      // there, as the machine's program window routes would let it.
+      const may = (p: Page, machine: string) => !p.caller || p.caller.machineLevel(machine, 'gui', 'gui') !== undefined;
       const m = new Manager({
         machines: ctx.machines,
         settings: ctx.settings,
         audit: ctx.audit,
         logger: ctx.logger,
-        publish: (state) => ctx.pages.broadcast({ t: 'gui', state }),
+        publish: (state) => ctx.pages.broadcast({ t: 'gui', state }, (p) => may(p, state.m)),
         agent: o.agent,
         encoder: o.encoder,
         timing: o.timing,
@@ -67,16 +73,21 @@ export function guiFeature(o: GUIOptions = {}): GUIFeature {
       });
       mgr = m;
       routes(ctx, m, { shells: o.shells, now });
-      // Each page starts from every machine's state.
+      // Each page starts from the state of every machine it may see, and
+      // gets them again after a change of the grants.
       ctx.pages.onOpen((p) => {
-        for (const state of m.states()) p.send({ t: 'gui', state });
+        const all = () => {
+          for (const state of m.states()) if (may(p, state.m)) p.send({ t: 'gui', state });
+        };
+        all();
+        return p.caller?.onChange(all);
       });
       ctx.onForget((id) => m.forget(id));
       ctx.service('displays', (signal) => m.run(signal));
     },
   });
   return Object.assign(def, {
-    paneEnv: (m: Machine) => mgr?.paneEnv(m),
+    paneEnv: (m: Machine, o?: { gpu?: string }) => mgr?.paneEnv(m, o),
     terminalReady: (m: Machine, ready: boolean) => mgr?.terminalReady(m, ready),
     manager: () => mgr,
   });

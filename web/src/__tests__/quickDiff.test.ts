@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { lineChanges, matchLines } from '../plugins/files/quickDiff';
+import { isDiffSafeText, lineChanges, matchLines, MAX_DIFF_BYTES, MAX_DIFF_LINE_LENGTH, MAX_DIFF_LINES } from '../plugins/files/quickDiff';
 
 const lines = (...l: string[]) => l.join('\n') + '\n';
 
@@ -45,5 +45,31 @@ describe('quick diff', () => {
     const changes = lineChanges(base, text);
     expect(changes.length).toBeGreaterThan(0);
     expect(changes.every((c) => c.kind !== 'deleted')).toBe(true);
+  });
+
+  it('guards binary (NUL), oversized byte cap, excessive line count, and minified single-line files', () => {
+    // Binary NUL byte
+    expect(isDiffSafeText('hello\0world')).toBe(false);
+    expect(lineChanges('hello\0world', 'hello\0other')).toEqual([]);
+    expect(matchLines(['a\0b'], ['a\0c'])).toBeUndefined();
+
+    // Minified single-line length > MAX_DIFF_LINE_LENGTH
+    const minifiedA = 'x'.repeat(MAX_DIFF_LINE_LENGTH + 1);
+    const minifiedB = 'y'.repeat(MAX_DIFF_LINE_LENGTH + 1);
+    expect(isDiffSafeText(minifiedA)).toBe(false);
+    expect(lineChanges(minifiedA, minifiedB)).toEqual([]);
+    expect(matchLines([minifiedA], [minifiedB])).toBeUndefined();
+
+    // Excessive line count > MAX_DIFF_LINES
+    const manyLines = 'a\n'.repeat(MAX_DIFF_LINES + 1);
+    expect(isDiffSafeText(manyLines)).toBe(false);
+    expect(lineChanges(manyLines, manyLines + 'b\n')).toEqual([]);
+    expect(matchLines(Array(MAX_DIFF_LINES + 1).fill('a'), ['b'])).toBeUndefined();
+
+    // Oversized UTF-8 byte count > MAX_DIFF_BYTES (multi-byte CJK)
+    const cjkChunk = '中'.repeat(100) + '\n';
+    const bigUtf8 = cjkChunk.repeat(Math.ceil((MAX_DIFF_BYTES + 100) / (100 * 3 + 1)));
+    expect(isDiffSafeText(bigUtf8)).toBe(false);
+    expect(lineChanges(bigUtf8, 'small')).toEqual([]);
   });
 });

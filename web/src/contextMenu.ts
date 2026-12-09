@@ -5,6 +5,7 @@
 
 import type { ReactNode } from 'react';
 import { create } from 'zustand';
+import { t } from './i18n';
 import { match, type MatchRange } from './lib/match';
 
 export interface MenuItem {
@@ -19,6 +20,14 @@ export interface MenuItem {
   submenu?: MenuEntry[];
   /** More text the filter matches, not shown (a workspace's machine). */
   keywords?: string;
+  /** The item acts only when held: for an action started with the pointer
+   * that ends several things or a running program at once (docs/features/
+   * 52-ui-components.md, the guards). The text says what it ends ("Ends 3
+   * terminals."), shown under the label; the item fills while the pointer
+   * is held on it (HOLD_MS) and runs when full. A plain click only says to
+   * hold; Enter and Space, which cannot be held on a menu, ask in a
+   * confirmation that carries the same text. */
+  hold?: string;
   run?(): void;
 }
 
@@ -89,12 +98,22 @@ export function filterMenu(entries: readonly MenuEntry[], query: string): ShownE
 }
 
 /** Opens a menu at the pointer instead of the browser's. With no items (for
- * example when view only) the browser's menu shows as usual. */
-export function openMenu(ev: { clientX: number; clientY: number; preventDefault(): void; stopPropagation(): void }, entries: MenuEntry[]) {
-  const list = tidy(entries.map((e) => (isItem(e) && e.submenu ? { ...e, submenu: tidy(e.submenu) } : e))).filter(
+ * example when view only) the browser's menu shows as usual on a right
+ * click; a button's click, which has nothing else to show, opens a menu
+ * that says there is nothing (`empty`, a disabled item), so no menu button
+ * is dead. */
+export function openMenu(
+  ev: { clientX: number; clientY: number; preventDefault(): void; stopPropagation(): void; type?: string },
+  entries: MenuEntry[],
+  empty?: string,
+) {
+  let list = tidy(entries.map((e) => (isItem(e) && e.submenu ? { ...e, submenu: tidy(e.submenu) } : e))).filter(
     (e) => !isItem(e) || !e.submenu || e.submenu.some(isItem),
   );
-  if (!list.some(isItem)) return;
+  if (!list.some(isItem)) {
+    if (ev.type !== 'click' && empty === undefined) return;
+    list = [{ label: empty ?? t('menu.empty'), disabled: true }];
+  }
   ev.preventDefault();
   ev.stopPropagation();
   useMenu.setState({ menu: { x: ev.clientX, y: ev.clientY, entries: list, restore: document.activeElement, seq: ++seq } });

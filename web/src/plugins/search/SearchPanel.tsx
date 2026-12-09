@@ -8,28 +8,83 @@
 // there; the arrows move between rows, ← and → collapse and expand files.
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { CaseSensitive, ChevronsDownUp, ChevronsUpDown, Ellipsis, LocateFixed, Regex, RefreshCw, WholeWord, X } from 'lucide-react';
+import {
+  CaseSensitive,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Copy,
+  Ellipsis,
+  Eraser,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  LocateFixed,
+  Regex,
+  RefreshCw,
+  WholeWord,
+  X,
+} from 'lucide-react';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
-import { current } from '../../actions';
+import { current, paneDirectory } from '../../actions';
+import { recentSpots } from '../../paneHistory';
+import * as L from '../../term/layout';
+import { openMenu, type MenuEntry } from '../../contextMenu';
+import { panelFindKey, useFindTarget } from '../../findTarget';
 import { t } from '../../i18n';
 import { useSize } from '../../lib/sizes';
 import { revealTop, useScrollView, visibleRange } from '../../lib/windowed';
 import { TreeRow } from '../../components/tree/TreeRow';
 import { FileIcon } from '../../fileIcons';
 import { PathInput } from '../../components/PathInput';
-import { followedDir, recentDirectory } from '../files/FilesPanel';
+import { FileExplorerService, serviceRegistry } from '../platform';
+import { copyWithFeedback, EmptyState, ErrorState, LoadingState, PanelActions } from '../../ui';
 import { joinPath, matchesOf, resultRows, shortDir, splitPath, stepRow, type Row } from './model';
-import { cancelSearch, openMatch, runSearch, setSearch, useSearch } from './state';
+import { cancelSearch, dismissResult, openMatch, pushHistory, runSearch, setSearch, useSearch } from './state';
 import './search.css';
 
 /** How long typing pauses before the search runs. */
 export const DEBOUNCE_MS = 300;
+/** Debounce window before auto-refreshing active search results after external file activity. */
+export const FILE_ACTIVITY_DEBOUNCE_MS = 500;
 
 /** The workspace shown (its id), of the machine shown. */
 const placeOf = (): string => {
   const m = useStore.getState().machineId;
   return m ? `${m}\u0000${current()?.ws?.id ?? ''}` : '';
+};
+
+const fallbackFollowedDir = (): string | undefined => {
+  const c = current();
+  if (!c) return undefined;
+  const leaf = c.tab && c.focused ? L.leafOf(c.tab.root, c.focused) : null;
+  if (!leaf) return c.ws?.cwd || undefined;
+  if (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf)) return paneDirectory(c.m, leaf) ?? (c.ws?.cwd || undefined);
+  return undefined;
+};
+
+const fallbackRecentDirectory = (): string | undefined => {
+  const c = current();
+  if (!c?.ws) return undefined;
+  for (const s of recentSpots()) {
+    if (s.m !== c.m) continue;
+    const leaf = c.ws.tabs.map((tab) => L.leafOf(tab.root, s.pane)).find(Boolean);
+    if (leaf && (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf))) {
+      const dir = paneDirectory(c.m, leaf);
+      if (dir) return dir;
+    }
+  }
+  return c.ws.cwd || undefined;
+};
+
+const followedDir = () => {
+  const explorer = serviceRegistry.peek(FileExplorerService);
+  return explorer ? explorer.followedDir() : fallbackFollowedDir();
+};
+
+const recentDirectory = () => {
+  const explorer = serviceRegistry.peek(FileExplorerService);
+  return explorer ? explorer.recentDirectory() : fallbackRecentDirectory();
 };
 
 /** The folder the panel follows: the focused terminal's or VS Code pane's,
@@ -55,10 +110,29 @@ export function SearchPanel() {
   const s = useSearch();
   const scoped = s.scope && s.scope.m === m ? s.scope.dir : undefined;
   const dir = scoped ?? followed;
+  const rootRef = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement | null>(null);
-  const view = useScrollView();
+  const [histIdx, setHistIdx] = useState(-1);
+  const draftRef = useRef('');
   const ROW_HEIGHT = useSize('row');
+  const view = useScrollView(0, ROW_HEIGHT);
+
+  useFindTarget(
+    panelFindKey('search'),
+    rootRef,
+    {
+      open(seed?: string) {
+        if (seed) setSearch({ query: seed.replace(/[\r\n]/g, '') });
+        input.current?.focus({ preventScroll: true });
+        input.current?.select();
+      },
+      close() {
+        if (useSearch.getState().query) setSearch({ query: '' });
+      },
+    },
+    !!m,
+  );
 
   // The query field has the keyboard when the panel shows.
   useEffect(() => {
@@ -66,14 +140,25 @@ export function SearchPanel() {
     input.current?.select();
   }, []);
 
-  // A search after a pause in typing (or a change of folder or option).
+  const prevText = useRef({ query: s.query, include: s.include, exclude: s.exclude });
+  // A search after a pause in typing (or right away when a folder or option toggles).
   useEffect(() => {
+    const typing = prevText.current.query !== s.query || prevText.current.include !== s.include || prevText.current.exclude !== s.exclude;
+    prevText.current = { query: s.query, include: s.include, exclude: s.exclude };
     if (!m || !dir) return;
-    const timer = setTimeout(() => void runSearch(m, dir), s.query ? DEBOUNCE_MS : 0);
+    const timer = setTimeout(() => void runSearch(m, dir), s.query && typing ? DEBOUNCE_MS : 0);
     return () => clearTimeout(timer);
-  }, [m, dir, s.query, s.regex, s.caseSensitive, s.wholeWord, s.include, s.exclude]);
+  }, [m, dir, s.query, s.regex, s.caseSensitive, s.wholeWord, s.noIgnore, s.include, s.exclude]);
+
+  // Refresh shown results silently when files inside the searched folder change on disk.
+  useEffect(() => {
+    if (!s.stale || s.busy || !s.query || !m || !dir) return;
+    const timer = setTimeout(() => void runSearch(m, dir, true), FILE_ACTIVITY_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [s.stale, s.busy, s.query, m, dir]);
 
   const result = s.result && s.result.m === m ? s.result.data : undefined;
+  const resultNoIgnore = s.result && s.result.m === m ? !!s.result.noIgnore : s.noIgnore;
   const rows = useMemo(() => resultRows(result, s.collapsed), [result, s.collapsed]);
 
   // Keep the cursor's row in view.
@@ -84,10 +169,33 @@ export function SearchPanel() {
     if (i >= 0) el.scrollTop = revealTop(el.scrollTop, el.clientHeight, i * ROW_HEIGHT, (i + 1) * ROW_HEIGHT);
   }, [s.cursor, rows, ROW_HEIGHT]);
 
-  if (!m) return <div className="search-empty muted small">{t('search.noMachine')}</div>;
+  if (!m) return <EmptyState>{t('search.noMachine')}</EmptyState>;
 
   const now = () => {
+    setHistIdx(-1);
+    if (s.query.trim()) pushHistory(s.query);
     if (dir) void runSearch(m, dir, true);
+  };
+  const stepHistory = (step: 1 | -1): boolean => {
+    const hist = useSearch.getState().history;
+    if (!hist.length) return false;
+    if (step === 1) {
+      if (histIdx === -1) draftRef.current = s.query;
+      const next = Math.min(histIdx + 1, hist.length - 1);
+      setHistIdx(next);
+      setSearch({ query: hist[next] });
+      return true;
+    }
+    if (histIdx === -1) return false;
+    if (histIdx === 0) {
+      setHistIdx(-1);
+      setSearch({ query: draftRef.current });
+      return true;
+    }
+    const next = histIdx - 1;
+    setHistIdx(next);
+    setSearch({ query: hist[next] });
+    return true;
   };
   const toggleFile = (path: string, open?: boolean) => {
     const collapsed = { ...useSearch.getState().collapsed };
@@ -104,6 +212,47 @@ export function SearchPanel() {
     const path = joinPath(result.dir, row.file.path);
     if (row.kind === 'match') void openMatch(m, path, row.match.line, row.match.col);
     else void openMatch(m, path);
+  };
+
+  const addExclude = (relPath: string) => {
+    const cur = useSearch.getState().exclude;
+    const existing = cur
+      .split(',')
+      .map((x) => x.trim())
+      .filter(Boolean);
+    if (existing.includes(relPath)) {
+      setSearch({ details: true });
+      return;
+    }
+    setSearch({ exclude: [...existing, relPath].join(', '), details: true });
+  };
+
+  const onRowContextMenu = (ev: React.MouseEvent, row: Row) => {
+    if (!result) return;
+    setSearch({ cursor: row.id });
+    const fullPath = joinPath(result.dir, row.file.path);
+    const copy = (value: string) => void copyWithFeedback(value);
+    // The explorer's entries for the file (Open to the Side, Open in VS
+    // Code, Copy Relative Path, Download, Reveal…), its Open aside: this
+    // one opens at the line.
+    const explorer = serviceRegistry.peek(FileExplorerService);
+    const fileItems = (explorer?.fileMenuEntries(m, [fullPath], { root: result.dir }) ?? []).filter(
+      (e) => e === 'sep' || e.label !== t('files.open'),
+    );
+    const entries: MenuEntry[] = [
+      { label: t('search.menu.open'), icon: <ExternalLink />, run: () => open(row) },
+      ...(row.kind === 'match' ? [{ label: t('search.menu.copyLine'), icon: <Copy />, run: () => copy(row.match.preview) }] : []),
+      'sep',
+      ...(fileItems.length ? fileItems : [{ label: t('search.menu.copyPath'), icon: <Copy />, run: () => copy(fullPath) }]),
+      'sep',
+      { label: t('search.menu.exclude'), icon: <EyeOff />, run: () => addExclude(row.file.path) },
+      {
+        label: t('search.menu.dismiss'),
+        icon: <X />,
+        run: () => dismissResult(row.file.path, row.kind === 'match' ? row.index : undefined),
+      },
+    ];
+    openMenu(ev, entries);
   };
 
   const onListKey = (ev: React.KeyboardEvent) => {
@@ -151,54 +300,8 @@ export function SearchPanel() {
   };
 
   const [first, last] = visibleRange(rows.length, ROW_HEIGHT, view.top, view.height || rows.length * ROW_HEIGHT);
-  const drawRow = (row: Row, index: number) => {
-    const style = { top: index * ROW_HEIGHT, height: ROW_HEIGHT };
-    const cursor = row.id === s.cursor;
-    const pick = () => setSearch({ cursor: row.id });
-    if (row.kind === 'file') {
-      const { name, folder } = splitPath(row.file.path);
-      return (
-        <TreeRow
-          key={row.id}
-          className="search-row search-file"
-          style={style}
-          depth={0}
-          expanded={row.open}
-          onToggle={() => toggleFile(row.file.path)}
-          icon={<FileIcon name={name} kind="file" />}
-          label={name}
-          description={folder || undefined}
-          decoration={{ badge: String(matchesOf(row.file)) }}
-          title={row.file.path}
-          cursor={cursor}
-          selected={cursor}
-          onClick={() => {
-            pick();
-            toggleFile(row.file.path);
-          }}
-        />
-      );
-    }
-    return (
-      <TreeRow
-        key={row.id}
-        className="search-row search-match"
-        style={style}
-        depth={1}
-        label={row.match.preview}
-        highlight={row.match.ranges}
-        title={t('search.line', { line: row.match.line })}
-        cursor={cursor}
-        selected={cursor}
-        onClick={() => {
-          pick();
-          open(row);
-        }}
-      />
-    );
-  };
 
-  const toggle = (key: 'caseSensitive' | 'wholeWord' | 'regex', label: Parameters<typeof t>[0], Icon: typeof Regex) => (
+  const toggle = (key: 'caseSensitive' | 'wholeWord' | 'regex' | 'noIgnore', label: Parameters<typeof t>[0], Icon: typeof Regex) => (
     <button
       className={`icon ${s[key] ? 'on' : ''}`}
       title={t(label)}
@@ -213,9 +316,8 @@ export function SearchPanel() {
   const matches = result?.matchCount ?? 0;
   const files = result?.files.length ?? 0;
   return (
-    <div className="search-panel">
-      <div className="search-toolbar">
-        <span className="spacer" />
+    <div className="search-panel" ref={rootRef}>
+      <PanelActions>
         {s.busy ? (
           <button className="icon" title={t('search.cancel')} aria-label={t('search.cancel')} onClick={cancelSearch}>
             <X />
@@ -234,7 +336,20 @@ export function SearchPanel() {
         >
           {allCollapsed ? <ChevronsUpDown /> : <ChevronsDownUp />}
         </button>
-      </div>
+        <button
+          className="icon"
+          title={t('search.clear')}
+          aria-label={t('search.clear')}
+          disabled={!s.query}
+          onClick={() => {
+            setHistIdx(-1);
+            setSearch({ query: '' });
+            input.current?.focus();
+          }}
+        >
+          <Eraser />
+        </button>
+      </PanelActions>
       <div className={`search-field ${s.error ? 'error' : ''}`}>
         <input
           ref={input}
@@ -244,18 +359,40 @@ export function SearchPanel() {
           aria-label={t('search.query')}
           value={s.query}
           spellCheck={false}
-          onChange={(e) => setSearch({ query: e.target.value.replace(/[\r\n]/g, '') })}
+          onChange={(e) => {
+            setHistIdx(-1);
+            setSearch({ query: e.target.value.replace(/[\r\n]/g, '') });
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
               now();
-            } else if (e.key === 'ArrowDown' && rows.length) {
+            } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowUp') {
               e.preventDefault();
-              if (!s.cursor) setSearch({ cursor: rows[0].id });
-              list.current?.focus();
+              stepHistory(1);
+            } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowDown') {
+              e.preventDefault();
+              stepHistory(-1);
+            } else if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowUp') {
+              if (useSearch.getState().history.length) {
+                e.preventDefault();
+                stepHistory(1);
+              }
+            } else if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowDown') {
+              if (histIdx >= 0) {
+                e.preventDefault();
+                stepHistory(-1);
+              } else if (rows.length) {
+                e.preventDefault();
+                if (!s.cursor) setSearch({ cursor: rows[0].id });
+                list.current?.focus();
+              } else if (useSearch.getState().history.length) {
+                e.preventDefault();
+              }
             } else if (e.key === 'Escape' && s.query) {
               e.preventDefault();
               e.stopPropagation();
+              setHistIdx(-1);
               setSearch({ query: '' });
             }
           }}
@@ -263,6 +400,7 @@ export function SearchPanel() {
         {toggle('caseSensitive', 'search.matchCase', CaseSensitive)}
         {toggle('wholeWord', 'search.wholeWord', WholeWord)}
         {toggle('regex', 'search.regex', Regex)}
+        {toggle('noIgnore', 'search.noIgnore', s.noIgnore ? Eye : EyeOff)}
       </div>
       <div className="search-scope">
         <PathInput
@@ -326,19 +464,41 @@ export function SearchPanel() {
       )}
       <div className="search-status small" aria-live="polite">
         {s.error ? (
-          <div className="search-error">{s.error}</div>
+          <ErrorState onRetry={s.query ? now : undefined}>{s.error}</ErrorState>
         ) : s.busy && !result ? (
-          <div className="muted">{t('search.searching')}</div>
+          <LoadingState>{t('search.searching')}</LoadingState>
         ) : !s.query ? (
-          <div className="muted">{t('search.hint')}</div>
+          <div className="muted">{t(s.noIgnore ? 'search.hint.noIgnore' : 'search.hint')}</div>
         ) : result ? (
           <>
             <div className="muted">
               {matches ? (matches === 1 ? t('search.summary.one') : t('search.summary', { matches, files })) : t('search.noResults')}
               {s.busy && ` · ${t('search.searching')}`}
             </div>
-            {result.truncated && result.reason && <div className="search-warning">{t(truncatedKey(result.reason), { n: matches })}</div>}
-            <div className="search-engine muted">{t(result.engine === 'rg' ? 'search.engine.rg' : 'search.engine.builtin')}</div>
+            {result.truncated && result.reason && result.reason !== 'long_line' && (
+              <div className="search-warning">{t(truncatedKey(result.reason), { n: matches })}</div>
+            )}
+            {!!result.skippedLongLines && (
+              <div className="search-warning">
+                {t(result.skippedLongLines === 1 ? 'search.truncated.long_line.one' : 'search.truncated.long_line', {
+                  n: result.skippedLongLines,
+                })}
+              </div>
+            )}
+            {result.truncated && result.reason === 'long_line' && !result.skippedLongLines && (
+              <div className="search-warning">{t('search.truncated.long_line.one')}</div>
+            )}
+            <div className="search-engine muted">
+              {t(
+                result.engine === 'rg'
+                  ? resultNoIgnore
+                    ? 'search.engine.rg.noIgnore'
+                    : 'search.engine.rg'
+                  : resultNoIgnore
+                    ? 'search.engine.builtin.noIgnore'
+                    : 'search.engine.builtin',
+              )}
+            </div>
           </>
         ) : null}
       </div>
@@ -358,10 +518,85 @@ export function SearchPanel() {
         }}
       >
         <div className="search-rows" style={{ height: rows.length * ROW_HEIGHT }}>
-          {rows.slice(first, last).map((r, i) => drawRow(r, first + i))}
+          {rows.slice(first, last).map((r, i) => (
+            <SearchResultRow
+              key={r.id}
+              row={r}
+              index={first + i}
+              rowHeight={ROW_HEIGHT}
+              cursor={r.id === s.cursor}
+              onToggleFile={toggleFile}
+              onOpen={open}
+              onContextMenu={onRowContextMenu}
+            />
+          ))}
         </div>
       </div>
     </div>
+  );
+}
+
+/** One search result row (file header or line match). Compiled by React
+ * Compiler so unchanged rows skip TreeRow reconciliation without manual memo. */
+function SearchResultRow({
+  row,
+  index,
+  rowHeight,
+  cursor,
+  onToggleFile,
+  onOpen,
+  onContextMenu,
+}: {
+  row: Row;
+  index: number;
+  rowHeight: number;
+  cursor: boolean;
+  onToggleFile: (path: string) => void;
+  onOpen: (row: Row) => void;
+  onContextMenu: (ev: React.MouseEvent, row: Row) => void;
+}) {
+  const style = { top: index * rowHeight, height: rowHeight };
+  if (row.kind === 'file') {
+    const { name, folder } = splitPath(row.file.path);
+    return (
+      <TreeRow
+        className="search-row"
+        data-row="file"
+        style={style}
+        depth={0}
+        expanded={row.open}
+        onToggle={() => onToggleFile(row.file.path)}
+        icon={<FileIcon name={name} kind="file" />}
+        label={name}
+        description={folder || undefined}
+        decoration={{ badge: String(matchesOf(row.file)) }}
+        title={row.file.path}
+        cursor={cursor}
+        selected={cursor}
+        onClick={() => {
+          setSearch({ cursor: row.id });
+          onToggleFile(row.file.path);
+        }}
+        onContextMenu={(ev) => onContextMenu(ev, row)}
+      />
+    );
+  }
+  return (
+    <TreeRow
+      className="search-row search-match"
+      style={style}
+      depth={1}
+      label={row.match.preview}
+      highlight={row.match.ranges}
+      title={t('search.line', { line: row.match.line })}
+      cursor={cursor}
+      selected={cursor}
+      onClick={() => {
+        setSearch({ cursor: row.id });
+        onOpen(row);
+      }}
+      onContextMenu={(ev) => onContextMenu(ev, row)}
+    />
   );
 }
 

@@ -13,10 +13,51 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
+  # The helpers of native/ (native/README.md), built once with the pinned
+  # toolchains and handed to every job that embeds, stages or tests them.
+  native:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .toolchains
+          key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/scripts/toolchains.env', 'native/go.sum') }}
+      - run: native/build.sh test
+      - run: native/build.sh release
+      - run: native/scripts/go-notices.sh --check
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native
+          path: dist/native/*
+          if-no-files-found: error
+
+  # The same sources give the same bytes on macOS (the darwin helpers too).
+  native-repro:
+    runs-on: macos-26
+    needs: native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .toolchains
+          key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/scripts/toolchains.env', 'native/go.sum') }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native-linux
+      - run: native/build.sh release
+      - run: diff dist/native-linux/SHA256SUMS dist/native/SHA256SUMS
+
+  check:
+    runs-on: ubuntu-24.04
+    needs: native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json
@@ -30,6 +71,9 @@ jobs:
             e2e/pnpm-lock.yaml
             backend/pnpm-lock.yaml
             site/pnpm-lock.yaml
+            cloud/pnpm-lock.yaml
+            cloud/web/pnpm-lock.yaml
+            mobile/pnpm-lock.yaml
             extensions/*/pnpm-lock.yaml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -49,11 +93,19 @@ jobs:
         env:
           EXTENDED_TESTS: 1
       - run: pnpm -C site test
+      - run: pnpm -C mobile test
+        env:
+          EXTENDED_TESTS: 1
 
   integration:
     runs-on: ubuntu-24.04
+    needs: native
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: backend/package.json
@@ -66,18 +118,22 @@ jobs:
         with:
           bun-version: 1.4.5
       - run: pnpm -C backend install --frozen-lockfile
-      - name: Pinned terminal core and GUI helper
-        run: |
-          bun backend/scripts/fetch-hc.ts --exe "$RUNNER_TEMP/hc/herdr-core" "$(scripts/platform.sh --slash)"
-          bun backend/scripts/fetch-deps.ts --only gui-helper
+      - name: Pinned terminal core
+        run: bun backend/scripts/fetch-hc.ts --exe "$RUNNER_TEMP/hc/herdr-core" "$(scripts/platform.sh --slash)"
       - run: make it
         env:
           HC_TEST_BIN: ${{ runner.temp }}/hc/herdr-core
+          SKIP_NATIVE: 1
 
   e2e:
     runs-on: ubuntu-24.04
+    needs: native
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: e2e/package.json
@@ -87,17 +143,30 @@ jobs:
           cache: pnpm
           cache-dependency-path: |
             web/pnpm-lock.yaml
+            desktop/pnpm-lock.yaml
             e2e/pnpm-lock.yaml
             backend/pnpm-lock.yaml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
-      - name: Chromium and its system libraries
-        run: pnpm -C e2e install --frozen-lockfile && pnpm -C e2e exec playwright install --with-deps --no-shell chromium
-      - run: make e2e
+      - name: Desktop Electron, Xvfb and system libraries
+        run: |
+          pnpm -C desktop install --frozen-lockfile
+          pnpm -C e2e install --frozen-lockfile
+          # Playwright drives Electron: no browser to download, only the
+          # system libraries Chromium (and so Electron) needs.
+          pnpm -C e2e exec playwright install-deps chromium
+          if ! command -v xvfb-run >/dev/null 2>&1 || ! command -v dbus-daemon >/dev/null 2>&1 || ! command -v gnome-keyring-daemon >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb dbus gnome-keyring
+          fi
+      - name: Run E2E under Xvfb
+        run: xvfb-run -a -s "-screen 0 2200x1300x24" make e2e
         env:
           E2E_REQUIRE_DOCKER: 1
+          E2E_REQUIRE_DESKTOP: 1
+          E2E_ELECTRON_NO_SANDBOX: 1
           SKIP_AI_RUNTIME: 1
+          SKIP_NATIVE: 1
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -107,9 +176,13 @@ jobs:
   # Stage 1 cross-compilation of all 6 POSIX archives + Windows hub executable.
   cross-compile:
     runs-on: ubuntu-24.04
-    needs: check
+    needs: [check, native]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: web/package.json
@@ -123,6 +196,9 @@ jobs:
             e2e/pnpm-lock.yaml
             backend/pnpm-lock.yaml
             site/pnpm-lock.yaml
+            cloud/pnpm-lock.yaml
+            cloud/web/pnpm-lock.yaml
+            mobile/pnpm-lock.yaml
             extensions/*/pnpm-lock.yaml
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
@@ -135,6 +211,7 @@ jobs:
         env:
           WITH_WINDOWS: 1
           SKIP_AI_RUNTIME: 1
+          SKIP_NATIVE: 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-packages
@@ -145,11 +222,18 @@ jobs:
           name: hub-windows
           path: dist/*-windows-amd64.exe
           if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui
+          path: |
+            web/dist
+            !web/dist/**/*.map
+          if-no-files-found: error
 
   # Stage 2 desktop tests and directory packaging on Linux, macOS and Windows,
-  # consuming Stage 1's cross-compiled archives directly.
+  # consuming Stage 1's cross-compiled archives and built web UI directly.
   desktop:
-    needs: cross-compile
+    needs: [cross-compile, native]
     strategy:
       fail-fast: false
       matrix:
@@ -176,17 +260,21 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.4.5
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native
+          path: dist/native
+      - run: pnpm -C backend install --frozen-lockfile
       - if: runner.os == 'macOS'
-        run: pnpm -C backend install --frozen-lockfile && pnpm -C backend test
+        run: pnpm -C backend test
         env:
           EXTENDED_TESTS: 1
       - if: runner.os == 'Windows'
-        run: pnpm -C backend install --frozen-lockfile && pnpm -C backend test:hub
+        run: pnpm -C backend test:hub
         env:
           EXTENDED_TESTS: 1
       - if: runner.os != 'Linux'
         run: |
-          pnpm -C backend install --frozen-lockfile
           bun backend/scripts/fetch-deps.ts --only vt
           pnpm -C web install --frozen-lockfile && pnpm -C web test
         env:
@@ -199,6 +287,10 @@ jobs:
           name: release-packages
           path: dist/archives
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ui
+          path: dist/ui
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: runner.os == 'Windows'
         with:
           name: hub-windows
@@ -207,6 +299,7 @@ jobs:
         run: |
           slug=$(sed -n "s/^export const SLUG = '\(.*\)';$/\1/p" backend/shared/lib/brand.ts)
           export STAGE1_ARCHIVES=dist/archives
+          export STAGE1_UI=dist/ui
           if [[ "$RUNNER_OS" == "Windows" ]]; then
             export STAGE1_HUB_EXE="dist/hub-windows/$slug-windows-amd64.exe"
           fi

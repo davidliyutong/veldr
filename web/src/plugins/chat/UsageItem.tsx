@@ -3,11 +3,13 @@
 // chat states them (source.ts). Rate-limit windows live in the AI Usage
 // plugin's own status bar item instead. Nothing shows while the focused pane
 // is no chat or its chat told neither.
+import { togglePanel } from '../../components/RightBar';
 import { contextPercent, formatCost } from '../../conversation/format';
 import { locale, t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
+import { usePluginOn } from '../registry';
 import { agentName, kindIcon } from './ops';
 import { liveKey, useChats } from './state';
 import { CHAT_PLUGIN, CHAT_VIEW, chatRef } from './view';
@@ -30,6 +32,7 @@ function useFocusedChat(): { m: string; chat: string; kind?: string } | undefine
 export function ChatUsageItem() {
   const focused = useFocusedChat();
   const usage = useChats((s) => (focused ? s.live[liveKey(focused.m, focused.chat)]?.usage : undefined));
+  const usageOn = usePluginOn('usage');
   if (!focused || !usage) return null;
   const cost = usage.cost ? formatCost(usage.cost, locale) : undefined;
   const pct = contextPercent(usage);
@@ -37,19 +40,33 @@ export function ChatUsageItem() {
   const parts = [cost, pct !== undefined ? t('chat.usage.context', { pct: Math.round(pct) }) : undefined].filter((x): x is string => !!x);
   const agent = agentName(focused.kind);
   const Icon = focused.kind ? kindIcon(focused.kind) : undefined;
-  return (
-    <span
-      className="chat-usage-item"
-      role="status"
-      aria-label={t('chat.usage.label', { agent, usage: parts.join(', ') })}
-      title={t('chat.usage.label', { agent, usage: parts.join(', ') })}
-    >
+  const label = t('chat.usage.label', { agent, usage: parts.join(', ') });
+  const content = (
+    <>
       {Icon && <Icon />}
       {parts.map((p, i) => (
-        <span key={i} className="chat-usage-part">
+        <span key={i} data-usage-part="">
           {p}
         </span>
       ))}
+    </>
+  );
+  if (usageOn) {
+    return (
+      <button
+        type="button"
+        className="status-command chat-usage-item"
+        aria-label={label}
+        title={label}
+        onClick={() => togglePanel('usage')}
+      >
+        {content}
+      </button>
+    );
+  }
+  return (
+    <span className="chat-usage-item" role="status" aria-label={label} title={label}>
+      {content}
     </span>
   );
 }

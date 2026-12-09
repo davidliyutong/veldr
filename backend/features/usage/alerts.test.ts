@@ -1,10 +1,9 @@
 // The alerts the hub fires: at most once per period of a window and
-// threshold, whatever the numbers do between polls (the Go hub's
-// alerts_test.go). The first tests are the ways alerts fired again and
-// again when pages decided them: use jittering around a threshold, a reset
-// time that moves, a pace alert whose reset is a second off, a "started
-// over" from a second of drift, windows coming and going, machines
-// answering in turn.
+// threshold, whatever the numbers do between polls. The first tests are
+// the ways alerts fired again and again when pages decided them: use
+// jittering around a threshold, a reset time that moves, a pace alert
+// whose reset is a second off, a "started over" from a second of drift,
+// windows coming and going, machines answering in turn.
 import { afterAll, expect, test } from 'bun:test';
 import type { Window } from './protocol.ts';
 import { acc, removeTempDirs, T0, tempDir, testUsage, win } from './testing.ts';
@@ -162,4 +161,38 @@ test('suppresses Antigravity unentitled 100% third-party buckets while alerting 
   expect(await active.poll(0, gemini, { ...unentitled, usedPct: 62 })).toEqual([]);
   expect(await active.poll(300, gemini, { ...unentitled, usedPct: 85 })).toEqual(['threshold:80']);
   expect(await active.poll(600, gemini, { ...unentitled, usedPct: 100 })).toEqual(['threshold:95']);
+
+  // Genuine 100% exhaustion when history shows prior <100% usage in the same period
+  // (e.g. alerts toggled off during earlier usage or after restart with empty prev) still fires.
+  const fromHistory = alertRun(['80', '95']);
+  fromHistory.t.st.set('usage.alerts', '', false);
+  expect(await fromHistory.poll(0, gemini, { ...unentitled, usedPct: 40 })).toEqual([]);
+  expect(await fromHistory.poll(300, gemini, { ...unentitled, usedPct: 100 })).toEqual([]);
+  fromHistory.t.st.set('usage.alerts', '', true);
+  // Even though previous poll was already 100%, history recorded 40% in the same period -> alerts fire!
+  expect(await fromHistory.poll(600, gemini, { ...unentitled, usedPct: 100 })).toEqual(['threshold:80', 'threshold:95']);
+
+  // Genuine 100% exhaustion when NO Gemini window is healthy (Gemini is also 100% or past reset) fires.
+  const noHealthyGemini = alertRun(['80', '95']);
+  expect(await noHealthyGemini.poll(0, { ...gemini, usedPct: 100 }, unentitled)).toEqual([
+    'threshold:80',
+    'threshold:95',
+    'threshold:80',
+    'threshold:95',
+  ]);
+  const pastGemini = alertRun(['80', '95']);
+  expect(await pastGemini.poll(0, { ...gemini, resetsAt: T0 - 10 }, unentitled)).toEqual(['threshold:80', 'threshold:95']);
+
+  // Downgrade across a period boundary: prior <100% in an earlier period does not trigger false alerts
+  // in a later period that starts pinned at 100% alongside a healthy Gemini window.
+  const downgraded = alertRun(['80', '95']);
+  expect(await downgraded.poll(0, gemini, { ...unentitled, usedPct: 30 })).toEqual([]);
+  const nextReset = T0 + 86400 + 604800;
+  expect(
+    await downgraded.poll(
+      86400 + 60,
+      { ...gemini, usedPct: 10, resetsAt: nextReset },
+      { ...unentitled, usedPct: 100, resetsAt: nextReset },
+    ),
+  ).toEqual([]);
 });

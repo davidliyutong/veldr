@@ -1,24 +1,12 @@
 /* ---------- VS Code and preview panes ---------- */
-/* VS Code panes' windows (CodeLayer.tsx), placed over their panes' bodies
- * (.code-slot) by codeFrames.ts: above the panes' bodies, below the split
- * handles (4), a header's menu (5) and everything that floats. */
-/* The VS Code panes' iframes lie over the workspace's area of the grid and
- * are clipped to it: placed relative to it, they move with it when the
- * sidebar opens or changes width, and a frame not placed again yet never
- * covers the sidebar or the status bar. */
+/* VS Code panes' isolated native WebContentsViews (CodeLayer.tsx), placed over
+ * their panes' bodies (.code-slot) by NativeViewCoordinator. */
 .code-layer {
   grid-area: main;
   position: relative;
   overflow: hidden;
   z-index: 2;
   pointer-events: none;
-}
-.code-frame {
-  position: absolute;
-  display: none;
-  border: 0;
-  background: var(--bg);
-  pointer-events: auto;
 }
 .code-slot {
   position: relative;
@@ -44,13 +32,55 @@
   align-items: center;
   gap: 6px;
 }
-.pdf-frame {
+/* A PDF (PdfView): its toolbar over pdf.js's scrolling box, which pdf.js
+   wants absolutely placed; a new version is drawn in a second box behind
+   the one shown (.pdf-next) until it takes its place. */
+.pdf-view {
   position: absolute;
   inset: 0;
-  width: 100%;
-  height: 100%;
-  border: 0;
+  display: flex;
+  flex-direction: column;
   background: var(--bg);
+}
+.pdf-toolbar {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+  height: var(--h-toolbar);
+  padding: 0 4px;
+  font-size: var(--fs-md);
+  border-bottom: 1px solid var(--line);
+  -webkit-user-select: none;
+  user-select: none;
+}
+.pdf-page {
+  width: 4em;
+  text-align: right;
+}
+.pdf-scale {
+  min-width: 3.5em;
+  text-align: center;
+}
+.pdf-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+.pdf-scroll {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  outline: none;
+}
+.pdf-scroll.pdf-next {
+  visibility: hidden;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.pdf-note {
+  position: absolute;
+  inset: 0 0 auto;
+  text-align: center;
 }
 .preview {
   position: relative;
@@ -69,6 +99,8 @@
   padding: 0 4px 0 10px;
   font-size: var(--fs-md);
   border-bottom: 1px solid var(--line);
+  -webkit-user-select: none;
+  user-select: none;
 }
 .preview-body {
   flex: 1;
@@ -80,12 +112,23 @@
   position: relative;
   background: repeating-conic-gradient(var(--checker-a) 0% 25%, var(--checker-b) 0% 50%) 50% / 20px 20px;
 }
-.preview-body img,
-.preview-body video {
+.preview-body img {
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
   margin: auto;
+}
+/* A video fills the body from its first frame, its picture inside as an
+   image's (scaled down to fit, never up): its box never follows the size
+   the element reports while the video arrives (300×150 until its
+   metadata, then the picture's), so a video a slow machine sends moves
+   nothing (MediaView). */
+.preview-body > .preview-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: scale-down;
 }
 .preview-body audio {
   margin: auto;
@@ -95,11 +138,9 @@
   padding: 10px 14px;
   width: 100%;
   min-height: 100%;
-  font:
-    12px/1.45 'JetBrains Mono',
-    'SF Mono',
-    Menlo,
-    monospace;
+  font-family: var(--mono);
+  font-size: var(--fs-md);
+  line-height: 1.45;
   white-space: pre-wrap;
   word-break: break-all;
   background: var(--bg);
@@ -142,4 +183,16 @@
 }
 .dir-entry .ellipsis {
   flex: 1;
+}
+
+/* Click-to-copy hover pill on the pane header's path subtitle text. */
+.pane-cwd.copyable > bdi {
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+  padding: 1px 3px;
+  margin: 0 -3px;
+}
+.pane-cwd.copyable > bdi:hover {
+  background: var(--bg-3);
+  color: var(--fg);
 }

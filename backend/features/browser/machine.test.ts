@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { connect, createServer, type AddressInfo, type Server, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer as createTLSServer } from 'node:tls';
 import type { Fail } from '#shared/lib/fail.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
@@ -7,13 +12,21 @@ import { call, open } from '#kernel/agent.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
 import { rig, machineOf, until, type Rig } from '#machine/testing.ts';
 import { browserMachine } from './machine.ts';
-import { MAX_PORTS, listeners, parseLsof, reachable, tidy } from './machine/listening.ts';
-import { browserProtocol } from './protocol.ts';
+import { MAX_PORTS, MAX_PROCS, listeners, parseLsof, processes, reachable, tidy } from './machine/listening.ts';
+import { browserProtocol, MAX_PROBE_PORTS } from './protocol.ts';
 
 let r: Rig | undefined;
 const servers: Server[] = [];
+const children: ChildProcess[] = [];
 afterEach(async () => {
   for (const s of servers.splice(0)) s.close();
+  for (const c of children.splice(0)) {
+    try {
+      c.kill('SIGKILL');
+    } catch {
+      // exited
+    }
+  }
   await r?.close();
   r = undefined;
 });
@@ -131,7 +144,9 @@ describe('listening', () => {
     r = await rig({ features: [browserMachine()] });
     const { ports } = await call(machineOf(r.session), browserProtocol, 'listening', {});
     expect(ports.map((p) => p.port)).toContain(port);
-    expect(ports.find((p) => p.port === port)?.process?.length).toBeGreaterThan(0);
+    const found = ports.find((p) => p.port === port);
+    expect(found?.process?.length).toBeGreaterThan(0);
+    expect(found?.pid).toBe(process.pid);
   });
 
   // The kernel's tables as /proc/net/tcp and tcp6 print them on a
@@ -169,6 +184,42 @@ describe('listening', () => {
     expect(none.size).toBe(0);
   });
 
+  test("the programs holding the sockets, from the user's processes' descriptors, read no further than their bound", async () => {
+    // A /proc of a process of the user's holding socket 111 (as its fd 3).
+    const root = mkdtempSync(join(tmpdir(), 'veldr-proc-'));
+    try {
+      mkdirSync(join(root, '100', 'fd'), { recursive: true });
+      symlinkSync('/dev/null', join(root, '100', 'fd', '0'));
+      symlinkSync('socket:[111]', join(root, '100', 'fd', '3'));
+      writeFileSync(join(root, '100', 'comm'), 'srv\n');
+      mkdirSync(join(root, 'self'));
+      const none = new AbortController().signal;
+      const uid = process.getuid!();
+      expect(Object.fromEntries(await processes(new Map([['111', 8080]]), none, uid, { root }))).toEqual({
+        '111': { process: 'srv', pid: 100 },
+      });
+      // Not the user's: not looked at.
+      expect((await processes(new Map([['111', 8080]]), none, uid + 1, { root })).size).toBe(0);
+
+      // Descriptors made up as they are read: no more than are left to
+      // look at, and none of another process once none are.
+      mkdirSync(join(root, '101', 'fd'), { recursive: true });
+      const asked: Array<[string, number]> = [];
+      const list = async (dir: string, max: number) => {
+        asked.push([dir, max]);
+        if (dir === root) return ['100', '101'].map((name) => ({ name, kind: 'dir' as const }));
+        return Array.from({ length: max }, (_, i) => ({ name: String(i + 10), kind: 'link' as const }));
+      };
+      await processes(new Map([['999', 1]]), none, uid, { root, list, maxFds: 50 });
+      expect(asked).toEqual([
+        [root, MAX_PROCS],
+        [`${root}/100/fd`, 50],
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('the addresses a dial to loopback reaches', () => {
     const want: Record<string, boolean> = {
       '0100007F': true, // 127.0.0.1
@@ -197,8 +248,370 @@ describe('listening', () => {
     ).toEqual([
       { port: 3000, process: 'node' },
       { port: 8080, process: 'node' },
-      { port: 5000, process: 'python3' },
-      { port: 5002, process: 'python3' },
+      { port: 5000, process: 'python3', pid: 2 },
+      { port: 5002, process: 'python3', pid: 2 },
     ]);
+    // The process of each port, kept with its program by tidy.
+    expect(tidy(parseLsof('p4242\ncvite\nn*:5173\npx\ncodd\nn*:5174\n'))).toEqual([
+      { port: 5173, process: 'vite', pid: 4242 },
+      { port: 5174, process: 'odd' },
+    ]);
+  });
+});
+
+describe('stop', () => {
+  test('ends only the process a new look finds on the port, never the node or its parent', async () => {
+    let listed = [{ port: 3000, process: 'vite', pid: 4242 }, { port: 3001, process: 'node', pid: 77 }, { port: 3002 }];
+    const ended: number[] = [];
+    let fail: string | undefined;
+    r = await rig({
+      features: [
+        browserMachine({
+          listPorts: async () => listed,
+          own: [77],
+          terminate: (pid) => {
+            if (fail) throw Object.assign(new Error(fail), { code: fail });
+            ended.push(pid);
+          },
+        }),
+      ],
+    });
+    const m = machineOf(r.session);
+    const refused = async (params: { port: number; pid: number }) =>
+      ((await call(m, browserProtocol, 'stop', params).catch((e: unknown) => e)) as Fail).code;
+
+    expect(await call(m, browserProtocol, 'stop', { port: 3000, pid: 4242 })).toEqual({ pid: 4242, process: 'vite' });
+    expect(ended).toEqual([4242]);
+    // Nothing known on the port, another process than the page saw, the node's own.
+    expect(await refused({ port: 3002, pid: 9 })).toBe('not_found');
+    expect(await refused({ port: 4000, pid: 9 })).toBe('not_found');
+    expect(await refused({ port: 3000, pid: 4243 })).toBe('stale');
+    expect(await refused({ port: 3001, pid: 77 })).toBe('invalid_pid');
+    // What the system says of the signal.
+    fail = 'ESRCH';
+    expect(await refused({ port: 3000, pid: 4242 })).toBe('not_found');
+    fail = 'EPERM';
+    expect(await refused({ port: 3000, pid: 4242 })).toBe('permission_denied');
+    expect(ended).toEqual([4242]);
+    // The look is a new one each time, not the cached list.
+    fail = undefined;
+    listed = [{ port: 3000, process: 'vite', pid: 5000 }];
+    expect(await refused({ port: 3000, pid: 4242 })).toBe('stale');
+  });
+
+  test.skipIf(process.platform === 'win32')('stops a real listening child process discovered by OS port listing', async () => {
+    const script = `
+      const net = require('node:net');
+      const s = net.createServer();
+      s.listen(0, '127.0.0.1', () => {
+        process.stdout.write(JSON.stringify({ port: s.address().port, pid: process.pid }) + '\\n');
+      });
+    `;
+    const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+    children.push(child);
+    let exited = false;
+    child.once('exit', () => {
+      exited = true;
+    });
+    const line = await new Promise<string>((resolve, reject) => {
+      let buf = '';
+      child.stdout!.on('data', (chunk: Buffer) => {
+        buf += chunk.toString();
+        const nl = buf.indexOf('\n');
+        if (nl >= 0) resolve(buf.slice(0, nl));
+      });
+      child.once('exit', (code) => reject(new Error(`child exited early: ${code}`)));
+    });
+    const info = JSON.parse(line) as { port: number; pid: number };
+    r = await rig({ features: [browserMachine()] });
+    const m = machineOf(r.session);
+    const { ports } = await call(m, browserProtocol, 'listening', {});
+    const found = ports.find((p) => p.port === info.port);
+    expect(found?.pid).toBe(info.pid);
+    const stopped = await call(m, browserProtocol, 'stop', { port: info.port, pid: info.pid });
+    expect(stopped.pid).toBe(info.pid);
+    await until(() => exited, 'child to exit', 5000);
+    // Confirm the port refuses connections once the child has exited.
+    const closed = await new Promise<boolean>((resolve) => {
+      const sock = connect({ host: '127.0.0.1', port: info.port });
+      sock.once('connect', () => {
+        sock.destroy();
+        resolve(false);
+      });
+      sock.once('error', () => resolve(true));
+    });
+    expect(closed).toBe(true);
+  });
+});
+
+// Self-signed ECDSA P-256 test certificate for loopback TLS probe tests.
+const TEST_TLS_KEY = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+mfAimGL9gAs1cJB
+IDdThXsI674i+c8M2UOd+6CoNqehRANCAAQQCcVtTHr0L43Fs9iqWAXt4pNdeRhe
+p8zqA7rn4M+oyHQOHTqOFyyUt70EXLtdJXkWYYENtGylbKH+BqeT3C56
+-----END PRIVATE KEY-----`;
+
+const TEST_TLS_CERT = `-----BEGIN CERTIFICATE-----
+MIIBfDCCASOgAwIBAgIUdE3R4dXLhU78HhungskTdm2Fc68wCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTEzMDE2MTEyNFoXDTM2MTEyNzE2
+MTEyNFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAEEAnFbUx69C+NxbPYqlgF7eKTXXkYXqfM6gO65+DPqMh0Dh06jhcslLe9
+BFy7XSV5FmGBDbRspWyh/gank9wueqNTMFEwHQYDVR0OBBYEFOebcDzGSsN+/nML
+GbeAghdsTduyMB8GA1UdIwQYMBaAFOebcDzGSsN+/nMLGbeAghdsTduyMA8GA1Ud
+EwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgfV0wpYt/oIwcwtPN3ezocSqV
+YCrn2cbrbRoO9PhN5IoCID1vRk/GArdALveY1if2uQ4EgdGmpQciEe6CuGdZmC0F
+-----END CERTIFICATE-----`;
+
+async function rawServer(handler: (c: Socket) => void, host = '127.0.0.1'): Promise<number | null> {
+  const srv = createServer((c) => {
+    c.on('error', () => {});
+    handler(c);
+  });
+  try {
+    await new Promise<void>((res, rej) => srv.once('error', rej).listen(0, host, () => res()));
+  } catch {
+    return null;
+  }
+  servers.push(srv);
+  return (srv.address() as AddressInfo).port;
+}
+
+describe('probe', () => {
+  test('detects server banner, HTTP (GET with Host, 512 B cap), self-signed TLS, non-HTTP TCP, and silent timeouts', async () => {
+    // 1. Server-initiated banner (e.g. SSH): must NOT receive HTTP probe.
+    let bannerGotInput = false;
+    const bannerPort = (await rawServer((c) => {
+      c.write('SSH-2.0-OpenSSH_9.0\r\n');
+      c.on('data', () => {
+        bannerGotInput = true;
+      });
+    }))!;
+
+    // 2. Plain HTTP server: records the exact request sent by probe.
+    let httpReceived = '';
+    const httpPort = (await rawServer((c) => {
+      c.on('data', (d) => {
+        httpReceived += d.toString('latin1');
+        if (httpReceived.includes('\r\n\r\n')) {
+          c.end('HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n');
+        }
+      });
+    }))!;
+
+    // 3. Large HTTP response (> 512 bytes) still classified cleanly without over-reading.
+    const bigHttpPort = (await rawServer((c) => {
+      c.once('data', () => {
+        c.write('HTTP/1.0 200 OK\r\nX-Pad: ' + 'A'.repeat(16_384) + '\r\n\r\n');
+      });
+    }))!;
+
+    // 4. Self-signed TLS server (HTTPS).
+    const tlsSrv = createTLSServer({ key: TEST_TLS_KEY, cert: TEST_TLS_CERT }, (c) => {
+      c.on('error', () => {});
+      c.end();
+    });
+    await new Promise<void>((res) => tlsSrv.listen(0, '127.0.0.1', () => res()));
+    servers.push(tlsSrv);
+    const tlsPort = (tlsSrv.address() as AddressInfo).port;
+
+    // 5. Non-HTTP, non-TLS request/response protocol (like Redis).
+    const redisPort = (await rawServer((c) => {
+      c.once('data', () => {
+        c.end("-ERR unknown command 'HEAD'\r\n");
+      });
+    }))!;
+
+    // 6. Silent blackhole TCP server (times out -> unknown).
+    const silentPort = (await rawServer((_c) => {
+      // keep open and never reply
+    }))!;
+
+    // 7. Unlisted listening port: must NEVER be dialed by probe.
+    let unlistedDialed = false;
+    const unlistedPort = (await rawServer((c) => {
+      unlistedDialed = true;
+      c.end('HTTP/1.1 200 OK\r\n\r\n');
+    }))!;
+
+    const listedPorts = [bannerPort, httpPort, bigHttpPort, tlsPort, redisPort, silentPort];
+    r = await rig({
+      features: [
+        browserMachine({
+          listPorts: async () => listedPorts.map((port) => ({ port })),
+          probeBannerMs: 60,
+          probePortMs: 400,
+          probeTotalMs: 3_000,
+        }),
+      ],
+    });
+
+    const { results } = await call(machineOf(r.session), browserProtocol, 'probe', {
+      ports: [...listedPorts, unlistedPort],
+    });
+    const byPort = Object.fromEntries(results.map((x) => [x.port, x.protocol]));
+    expect(byPort).toEqual({
+      [bannerPort]: 'other',
+      [httpPort]: 'http',
+      [bigHttpPort]: 'http',
+      [tlsPort]: 'https',
+      [redisPort]: 'other',
+      [silentPort]: 'unknown',
+    });
+    expect(unlistedPort in byPort).toBe(false);
+    expect(unlistedDialed).toBe(false);
+    expect(bannerGotInput).toBe(false);
+    // Exact HTTP probe request: GET / HTTP/1.0 with Host and Connection: close.
+    expect(httpReceived).toBe('GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n');
+  });
+
+  test('never dials ports owned by Claude IDE locks, coding agents, semver claude binaries, or MCP runtimes', async () => {
+    const dialed = new Set<number>();
+    const makeTrap = async () =>
+      (await rawServer((c) => {
+        const addr = c.localPort;
+        if (addr) dialed.add(addr);
+        c.end('HTTP/1.1 200 OK\r\n\r\n');
+      }))!;
+    const ideLockPort = await makeTrap();
+    const claudeBinPort = await makeTrap();
+    const semverPort = await makeTrap();
+    const mcpNodePort = await makeTrap();
+    const ownPidPort = await makeTrap();
+    const normalHttpPort = (await rawServer((c) => {
+      c.once('data', () => c.end('HTTP/1.1 200 OK\r\n\r\n'));
+    }))!;
+
+    r = await rig({
+      features: [
+        browserMachine({
+          listPorts: async () => [
+            { port: ideLockPort, process: 'custom', pid: 40001 },
+            { port: claudeBinPort, process: 'claude', pid: 40002 },
+            { port: semverPort, process: '2.1.90', pid: 40003 },
+            { port: mcpNodePort, process: 'node', pid: 40004 },
+            { port: ownPidPort, process: 'bun', pid: 40005 },
+            { port: normalHttpPort, process: 'node', pid: 40006 },
+          ],
+          own: [40005],
+          readCmdlines: async () =>
+            new Map([
+              [40004, 'node /usr/local/lib/node_modules/@modelcontextprotocol/server-memory/dist/index.js'],
+              [40006, 'node /app/server.js'],
+            ]),
+          probeBannerMs: 40,
+          probePortMs: 400,
+          probeTotalMs: 2_000,
+        }),
+      ],
+    });
+    mkdirSync(join(r.home, '.claude', 'ide'), { recursive: true });
+    writeFileSync(join(r.home, '.claude', 'ide', `${ideLockPort}.lock`), JSON.stringify({ port: ideLockPort, pid: 99999 }));
+
+    const { results } = await call(machineOf(r.session), browserProtocol, 'probe', {
+      ports: [ideLockPort, claudeBinPort, semverPort, mcpNodePort, ownPidPort, normalHttpPort],
+    });
+    expect(results).toEqual([{ port: normalHttpPort, protocol: 'http' }]);
+    expect([...dialed]).toEqual([]);
+  });
+
+  test('probes IPv6 ::1 loopback services', async () => {
+    const http6 = await rawServer((c) => {
+      c.once('data', () => c.end('HTTP/1.1 405 Method Not Allowed\r\n\r\n'));
+    }, '::1');
+    if (http6 === null) return; // host without IPv6 loopback
+    r = await rig({
+      features: [
+        browserMachine({
+          listPorts: async () => [{ port: http6 }],
+          probeBannerMs: 40,
+          probePortMs: 500,
+        }),
+      ],
+    });
+    const { results } = await call(machineOf(r.session), browserProtocol, 'probe', {});
+    expect(results).toEqual([{ port: http6, protocol: 'http' }]);
+  });
+
+  test('enforces max 64 ports, concurrency limit, and total budget', async () => {
+    let active = 0;
+    let peak = 0;
+    const held: number[] = [];
+    for (let i = 0; i < 16; i++) {
+      const p = (await rawServer((c) => {
+        active++;
+        if (active > peak) peak = active;
+        setTimeout(() => {
+          c.end('SSH-2.0-Slow\r\n');
+        }, 50);
+        c.once('close', () => {
+          active--;
+        });
+      }))!;
+      held.push(p);
+    }
+
+    // 1. Concurrency capped at configured 4 (default 8) and max 64 ports enforced.
+    // Put extraFake above held ports (or use low ports separately) so held ports
+    // are inside the first 64 sorted ports.
+    const extraFake = Array.from({ length: 80 }, (_, i) => 65_000 + i).filter((p) => p <= 65535);
+    const padLow = Array.from({ length: 80 - extraFake.length }, (_, i) => 1 + i);
+    r = await rig({
+      features: [
+        browserMachine({
+          listPorts: async () => [...held, ...extraFake].map((port) => ({ port })),
+          probeBannerMs: 200,
+          probePortMs: 300,
+          probeTotalMs: 2_000,
+          probeConcurrency: 4,
+        }),
+      ],
+    });
+    const { results } = await call(machineOf(r.session), browserProtocol, 'probe', { ports: held });
+    expect(results.length).toBe(held.length);
+    expect(peak).toBeGreaterThan(0);
+    expect(peak).toBeLessThanOrEqual(4);
+    for (const p of held) {
+      expect(results.find((x) => x.port === p)?.protocol).toBe('other');
+    }
+    await r.close();
+
+    // Max 64 ports cap when listening list exceeds 64 entries.
+    const manyPorts = [...padLow, ...extraFake].slice(0, 80);
+    r = await rig({
+      features: [
+        browserMachine({
+          listPorts: async () => manyPorts.map((port) => ({ port })),
+          probeBannerMs: 5,
+          probePortMs: 50,
+          probeTotalMs: 2_000,
+          probeConcurrency: 8,
+        }),
+      ],
+    });
+    const capped = await call(machineOf(r.session), browserProtocol, 'probe', {});
+    expect(capped.results.length).toBe(MAX_PROBE_PORTS);
+    await r.close();
+
+    // 2. Total budget stops slow probes and returns 'unknown' for unfinished ports.
+    const slowPorts: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      slowPorts.push((await rawServer((_c) => {}))!);
+    }
+    r = await rig({
+      features: [
+        browserMachine({
+          listPorts: async () => slowPorts.map((port) => ({ port })),
+          probeBannerMs: 200,
+          probePortMs: 1_500,
+          probeTotalMs: 150,
+          probeConcurrency: 2,
+        }),
+      ],
+    });
+    const start = Date.now();
+    const bounded = await call(machineOf(r.session), browserProtocol, 'probe', { ports: slowPorts });
+    const elapsed = Date.now() - start;
+    expect(elapsed).toBeLessThan(1_000);
+    expect(bounded.results).toEqual(slowPorts.map((port) => ({ port, protocol: 'unknown' })));
   });
 });

@@ -1,23 +1,33 @@
-import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { BellOff, ChevronDown, Columns2, PanelLeft, Pin, Plus, Settings, X } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import * as L from '../term/layout';
+import {
+  computePixelLayout,
+  DEFAULT_DIVIDER_PX,
+  dividerPositionPx,
+  panePixelStyle,
+  pixelEdgeSpan,
+  ratioFromPointerPx,
+  type PixelDivider,
+} from '../term/pixelLayout';
 import { actions, current, focusPaneInLayout, paneRects, paneTitle, tabLabel, tabName, tabStatus } from '../actions';
 import { withView } from '../state/panes';
 import { TerminalView } from './TerminalView';
+import { TerminalTabAgentIcon } from './terminalPreview/TerminalTabAgentIcon';
 import { PaneHeader } from './PaneHeader';
 import { CodeSlot } from './CodeLayer';
-import { FileTitle, LeafIcon, PluginPane, ViewTitle } from './PluginPane';
+import { FileTitle, LeafIcon, PluginPane, TabIndicatorMark, ViewTitle } from './PluginPane';
 
 const PreviewPane = lazy(() => import('./PreviewPane').then((m) => ({ default: m.PreviewPane })));
 const SettingsPage = lazy(() => import('./SettingsPage').then((m) => ({ default: m.SettingsPage })));
-import { describeView, newTabGroups, useActivePlugins, useViewStatusOf, viewActive } from '../plugins/registry';
+import { describeView, newTabGroups, useActivePlugins, useViewsOf, useViewStatusOf, viewActive } from '../plugins/registry';
 import { StatusDot } from './StatusDot';
-import { codeText, machineStatusLabel, shortPath, terminalTitle } from '../lib/machine';
-import { t, type MessageKey } from '../i18n';
+import { backendText, machineCodeText, machineStatusLabel, shortPath, terminalTitle } from '../lib/machine';
+import { t } from '../i18n';
 import { keyHint, withKey } from '../keymap';
-import { InlineEdit } from './InlineEdit';
+import { InlineRename } from '../ui/InlineRename';
 import { startTabDrag } from '../tabDrag';
 import { useSwipe } from '../swipe';
 import { TabSwitcher } from './TabSwitcher';
@@ -29,14 +39,15 @@ import {
   keepChatPanes,
   keepFilePanes,
   keepPanes,
-  keptChatPaneLimit,
-  keptFilePaneLimit,
-  protectedChatPaneLimit,
+  MAX_KEPT_CHAT_PANES,
+  MAX_KEPT_FILE_PANES,
+  MAX_PROTECTED_CHAT_PANES,
   resetKeptPanes,
 } from '../keptPanes';
 import { usePrefs } from '../prefs';
 import { openMenu } from '../contextMenu';
 import { newTabMenu, tabMenu, tabsMenu } from '../menus';
+import { DragClass } from '../drag';
 import {
   clearMulti,
   clickRow,
@@ -49,7 +60,8 @@ import {
   useMulti,
   type MultiScope,
 } from '../state/multiSelect';
-import { ensureTabStop, isDeleteKey, isMenuKey, isToggleKey, keepFocus, openRowMenu, rove, ROW } from '../rowKeys';
+import { clearHiddenSubtreeState } from '../selectionScope';
+import { ensureTabStop, isDeleteKey, isMenuKey, isToggleKey, keepFocus, openRowMenu, rove, ROW, selectPress } from '../rowKeys';
 
 const tabsOf = (m: string, ws: string): MultiScope => ({ kind: 'tab', m, ws });
 
@@ -145,7 +157,7 @@ function onTabsKey(e: React.KeyboardEvent<HTMLElement>, m: string | undefined, w
 function SidebarToggle() {
   return (
     <button
-      className="icon sidebar-toggle"
+      className="icon"
       title={withKey(t('command.view.toggleSidebar'), 'view.toggleSidebar')}
       aria-label={t('command.view.toggleSidebar')}
       onClick={() => actions.toggleSidebar()}
@@ -226,7 +238,7 @@ function SettingsPanel() {
  * layout's tabs (with a workspace), the settings tab when open, then the
  * new-tab buttons. Without a workspace and without the settings tab it is
  * empty but for the toggle. */
-function TabBar({
+const TabBar = memo(function TabBar({
   tabsRef,
   m,
   ws,
@@ -266,18 +278,191 @@ function TabBar({
       )}
     </div>
   );
-}
+});
 
-export function Workspace() {
+const TabItem = memo(function TabItem({
+  m,
+  wsId,
+  wsSelected,
+  wsMuted,
+  tb,
+  index,
+  active,
+  picked,
+  swipePicked,
+  editing,
+  viewOnly,
+  setRenaming,
+}: {
+  m: string;
+  wsId: string;
+  wsSelected: number;
+  wsMuted: boolean;
+  tb: L.Tab;
+  index: number;
+  active: boolean;
+  picked: boolean;
+  swipePicked: boolean;
+  editing: boolean;
+  viewOnly: boolean;
+  setRenaming: ReturnType<typeof useStore.getState>['setRenaming'];
+}) {
+  const focusedLeaf = L.leafOf(tb.root, tb.focused);
+  const st = useTerms((s) => tabStatus(m, tb, wsMuted, s.machines[m]?.terminals));
+  useViewStatusOf(() => tabStatus(m, tb, wsMuted) ?? '');
+  const name = useTerms((s) => tabName(m, tb, s.machines[m]?.terminals));
+  const title = useTerms((s) => paneAbout(m, focusedLeaf, tb.focused, s.machines[m]?.terminals[tb.focused]));
+  // A plugin's pane's title follows its plugin's state too (a chat renamed).
+  useViewsOf(() => (focusedLeaf && L.isPluginLeaf(focusedLeaf) ? paneAbout(m, focusedLeaf, tb.focused, undefined) : ''));
+  const id = `${wsId}:${index}`;
+  const key = tabId(tb);
+  const count = L.tabPanes(tb).length;
+  const leafView = !L.tabTerminals(tb).length && focusedLeaf && !L.isTerminalLeaf(focusedLeaf) ? focusedLeaf : undefined;
+  const view = !tb.name ? leafView : undefined;
+  const tabTip = (label: string) => (viewOnly ? label : t('workspace.tabHint', { label }));
+  const closeLabel = t('command.tab.close');
+  const about = [tb.name && tb.name !== title ? `${tb.name} · ${title}` : title, count > 1 && t('workspace.paneCount', { n: count })]
+    .filter(Boolean)
+    .join(' · ');
+  return (
+    <div
+      className={`tab ${active ? 'active' : ''} ${picked ? 'multi' : ''} ${tb.pinned ? 'pinned' : ''} ${swipePicked ? 'swipe-pick' : ''}`}
+      role="tab"
+      aria-selected={active || picked}
+      tabIndex={-1}
+      data-nav={key}
+      onDoubleClick={(e) => !viewOnly && !e.shiftKey && !e.metaKey && !e.ctrlKey && actions.startRename('tab', m, id)}
+      onPointerDown={(e) => {
+        if (e.button !== 0 || editing || (e.target as HTMLElement).closest('button, input')) return;
+        const scope = tabsOf(m, wsId);
+        // With ⌘/Ctrl or Shift the press selects tabs, as in
+        // browsers, and shows none of them.
+        if (clickRow(e, scope, key, shownTab(m, wsId))) return;
+        // One of several selected: a drag moves them all, a click
+        // (below) shows it alone.
+        const block = inMulti(scope, key) ? selectedIds(scope) : undefined;
+        if (block) {
+          if (!viewOnly) startTabDrag(e, { m, ws: wsId, index, label: name, shown: wsSelected, block });
+          return;
+        }
+        // A tab is shown on press, as in browsers: a press that turns
+        // into a drag (or whose release lands elsewhere) still switches.
+        actions.selectTab(m, wsId, index);
+        if (!viewOnly) startTabDrag(e, { m, ws: wsId, index, label: name, shown: wsSelected });
+      }}
+      onClick={(e) => {
+        if (e.shiftKey || e.metaKey || e.ctrlKey || !useMulti.getState().sel) return;
+        clearMulti();
+        actions.selectTab(m, wsId, index);
+      }}
+      // A middle click closes the tab, as in browsers; not a pinned one.
+      onAuxClick={(e) => {
+        if (e.button !== 1 || viewOnly || editing || tb.pinned) return;
+        e.preventDefault();
+        void actions.closeTab(m, wsId, index);
+      }}
+      // A middle click's scrolling is not started either.
+      onMouseDown={selectPress}
+      onContextMenu={(e) => !editing && openMenu(e, tabMenuFor(m, wsId, index, key))}
+      title={tabTip(about)}
+      aria-label={tb.name ? name : t('workspace.tabNumber', { n: index + 1, title })}
+      data-tab={index}
+      data-ws={wsId}
+      data-m={m}
+    >
+      {st && <StatusDot status={st} />}
+      {leafView && L.isPluginLeaf(leafView) && <TabIndicatorMark m={m} view={leafView.view} />}
+      {editing ? (
+        <InlineRename
+          value={name}
+          onDone={(v) => {
+            setRenaming(undefined);
+            // Unchanged keeps it as it was; emptied, it shows its number again.
+            if (v !== undefined && v !== name) actions.renameTab(m, wsId, index, v);
+          }}
+        />
+      ) : tb.name ? (
+        <>
+          {leafView && L.isPluginLeaf(leafView) && leafView.view.plugin === 'chat' ? (
+            <LeafIcon m={m} leaf={leafView} className="tab-kind" />
+          ) : !leafView ? (
+            <TerminalTabAgentIcon m={m} tab={tb} />
+          ) : null}
+          <span className="tab-label ellipsis">{tb.name}</span>
+        </>
+      ) : view ? (
+        <>
+          <LeafIcon m={m} leaf={view} className="tab-kind" />
+          {L.isPluginLeaf(view) ? (
+            <ViewTitle
+              m={m}
+              view={view.view}
+              className="tab-label ellipsis"
+              tooltip={(gone) => tabTip(gone ? `${about} · ${gone}` : about)}
+            >
+              {paneTitle(m, view, tb.focused)}
+            </ViewTitle>
+          ) : L.isPreviewLeaf(view) ? (
+            <FileTitle
+              m={m}
+              path={view.preview.path}
+              className="tab-label ellipsis"
+              tooltip={(gone) => tabTip(gone ? `${about} · ${gone}` : about)}
+            >
+              {paneTitle(m, view, tb.focused)}
+            </FileTitle>
+          ) : (
+            <span className="tab-label ellipsis">{paneTitle(m, view, tb.focused)}</span>
+          )}
+        </>
+      ) : (
+        <>
+          <TerminalTabAgentIcon m={m} tab={tb} />
+          <span className="tab-label tab-num">{tabLabel(tb, index)}</span>
+        </>
+      )}
+      {count > 1 && <Columns2 className="tab-split" aria-label={t('workspace.paneCount', { n: count })} />}
+      {tb.muted && <BellOff className="tab-muted" aria-label={t('workspace.muted')} />}
+      {tb.pinned ? (
+        // A pinned tab shows its pin where others have ×. The pin is
+        // a mark, not a button: a click there shows the tab as one
+        // anywhere else on it, and Unpin Tab is in the tab's menu.
+        <span className="tab-pin" role="img" aria-label={t('workspace.pinned')}>
+          <Pin />
+        </span>
+      ) : (
+        !viewOnly && (
+          <button
+            tabIndex={-1}
+            className="tab-close"
+            title={withKey(closeLabel, 'tab.close')}
+            aria-label={closeLabel}
+            onClick={(e) => {
+              e.stopPropagation();
+              // Its own tab alone, also one of several selected (the rest
+              // stay selected): the menu's Close N Tabs and Delete close
+              // them all.
+              void actions.closeTab(m, wsId, index);
+            }}
+          >
+            <X />
+          </button>
+        )
+      )}
+    </div>
+  );
+});
+
+export const Workspace = memo(function Workspace() {
   const m = useStore((s) => s.machineId);
   const machine = useStore((s) => (s.machineId ? s.machines[s.machineId] : undefined));
-  const mt = useTerms((s) => (m ? s.machines[m] : undefined));
+  const layout = useTerms((s) => (m ? s.machines[m]?.layout : undefined));
+  const backend = useTerms((s) => (m ? s.machines[m]?.backend : undefined));
   const renaming = useStore((s) => (s.renaming?.kind === 'tab' ? s.renaming : undefined));
   const setRenaming = useStore((s) => s.setRenaming);
   const viewOnly = useStore((s) => s.viewOnly);
   // The settings tab shown: no tab of the layout is (ws.selected stays as it is).
   const settingsShown = useStore((s) => !!s.settingsTab?.active);
-  const layout = mt?.layout;
   const ws = layout ? L.selectedWorkspace(layout) : undefined;
   const sel = useMulti((s) => s.sel);
   const detachedRecords = useDetachedTabs((s) => s.records);
@@ -291,10 +476,8 @@ export function Workspace() {
       for (const p of r.panes) dropEdit(r.m, p);
     }
   }, [detachedRecords]);
-  // The new-tab menu follows the plugins that are on, the tabs' dots the
-  // statuses of the plugins' panes (a chat's) as of terminals.
+  // The new-tab menu follows the plugins that are on.
   useActivePlugins();
-  useViewStatusOf(() => ws?.tabs.map((tb) => tabStatus(m!, tb, !!ws.muted) ?? '').join());
   const tabsRef = useRef<HTMLDivElement>(null);
   // One tab is the bar's tab stop: the one focused last, else the one shown.
   useEffect(() => ensureTabStop(tabsRef.current, '.tab.active'));
@@ -334,13 +517,12 @@ export function Workspace() {
     );
   }
   if (!m || !machine || !layout || !ws) {
-    const backend = mt?.backend;
     const status = !machine
       ? t('workspace.waiting')
       : machine.status !== 'ready'
         ? t('workspace.machineStatus', { machine: machine.label, status: machineStatusLabel(machine) })
         : backend?.phase === 'error'
-          ? t('workspace.hcError', { machine: machine.label, error: t(`backend.${backend.code}` as MessageKey) })
+          ? t('workspace.hcError', { machine: machine.label, error: backendText(backend.code) })
           : t('workspace.hcStarting', { machine: machine.label });
     return (
       <main className="workspace">
@@ -353,7 +535,7 @@ export function Workspace() {
           <div className="workspace-body empty">
             <div className="muted">
               {status}
-              {machine?.code && <div className="small">{codeText(machine.code)}</div>}
+              {machine?.code && <div className="small">{machineCodeText(machine.code)}</div>}
               <div className="small">{t('workspace.pick')}</div>
             </div>
           </div>
@@ -368,7 +550,6 @@ export function Workspace() {
   const activeTabIndex = settingsShown ? -1 : (selectedEntry?.i ?? -1);
   const kinds = newTabGroups(m).length > 0;
   const picked = new Set(selectedIds(tabsOf(m, ws.id), sel));
-  const tabTip = (label: string) => (viewOnly ? label : t('workspace.tabHint', { label }));
 
   return (
     <main className="workspace">
@@ -377,144 +558,24 @@ export function Workspace() {
         m={m}
         ws={ws.id}
         tabs={visibleTabs.map(({ tb, i }) => {
-          const st = tabStatus(m, tb, !!ws.muted);
           const id = `${ws.id}:${i}`;
-          // A tab the user has not named shows its number, or, holding no
-          // terminal, its VS Code's or preview's mark and name; the focused
-          // pane's title (program, directory) is its tooltip.
-          const name = tabName(m, tb);
-          const focusedLeaf = L.leafOf(tb.root, tb.focused);
-          const title = paneAbout(m, focusedLeaf, tb.focused, mt.terminals[tb.focused]);
-          const editing = renaming?.m === m && renaming.id === id;
           const key = tabId(tb);
-          const count = L.tabPanes(tb).length;
-          const leafView = !L.tabTerminals(tb).length && focusedLeaf && !L.isTerminalLeaf(focusedLeaf) ? focusedLeaf : undefined;
-          const view = !tb.name ? leafView : undefined;
-          const about = [
-            tb.name && tb.name !== title ? `${tb.name} · ${title}` : title,
-            count > 1 && t('workspace.paneCount', { n: count }),
-          ]
-            .filter(Boolean)
-            .join(' · ');
           return (
-            <div
+            <TabItem
               key={`${i}:${tb.focused}`}
-              className={`tab ${i === activeTabIndex ? 'active' : ''} ${picked.has(key) ? 'multi' : ''} ${tb.pinned ? 'pinned' : ''} ${key === swipeTab ? 'swipe-pick' : ''}`}
-              role="tab"
-              aria-selected={i === activeTabIndex || picked.has(key)}
-              tabIndex={-1}
-              data-nav={key}
-              onDoubleClick={(e) => !viewOnly && !e.shiftKey && !e.metaKey && !e.ctrlKey && actions.startRename('tab', m, id)}
-              onPointerDown={(e) => {
-                if (e.button !== 0 || editing || (e.target as HTMLElement).closest('button, input')) return;
-                const scope = tabsOf(m, ws.id);
-                // With ⌘/Ctrl or Shift the press selects tabs, as in
-                // browsers, and shows none of them.
-                if (clickRow(e, scope, key, shownTab(m, ws.id))) return;
-                // One of several selected: a drag moves them all, a click
-                // (below) shows it alone.
-                const block = inMulti(scope, key) ? selectedIds(scope) : undefined;
-                if (block) {
-                  if (!viewOnly) startTabDrag(e, { m, ws: ws.id, index: i, label: name, shown: ws.selected, block });
-                  return;
-                }
-                // A tab is shown on press, as in browsers: a press that turns
-                // into a drag (or whose release lands elsewhere) still switches.
-                const shown = ws.selected;
-                actions.selectTab(m, ws.id, i);
-                if (!viewOnly) startTabDrag(e, { m, ws: ws.id, index: i, label: name, shown });
-              }}
-              onClick={(e) => {
-                if (e.shiftKey || e.metaKey || e.ctrlKey || !useMulti.getState().sel) return;
-                clearMulti();
-                actions.selectTab(m, ws.id, i);
-              }}
-              // A middle click closes the tab, as in browsers; not a pinned one.
-              onAuxClick={(e) => {
-                if (e.button !== 1 || viewOnly || editing || tb.pinned) return;
-                e.preventDefault();
-                void actions.closeTab(m, ws.id, i);
-              }}
-              // A middle click's scrolling is not started either.
-              onMouseDown={keepFocus}
-              onContextMenu={(e) => !editing && openMenu(e, tabMenuFor(m, ws.id, i, key))}
-              title={tabTip(about)}
-              aria-label={tb.name ? name : t('workspace.tabNumber', { n: i + 1, title })}
-              data-tab={i}
-              data-ws={ws.id}
-              data-m={m}
-            >
-              {st && <StatusDot status={st} />}
-              {editing ? (
-                <InlineEdit
-                  value={name}
-                  onDone={(v) => {
-                    setRenaming(undefined);
-                    // Unchanged keeps it as it was; emptied, it shows its number again.
-                    if (v !== undefined && v !== name) actions.renameTab(m, ws.id, i, v);
-                  }}
-                />
-              ) : tb.name ? (
-                <>
-                  {leafView && L.isPluginLeaf(leafView) && leafView.view.plugin === 'chat' && (
-                    <LeafIcon m={m} leaf={leafView} className="tab-kind" />
-                  )}
-                  <span className="tab-label ellipsis">{tb.name}</span>
-                </>
-              ) : view ? (
-                <>
-                  <LeafIcon m={m} leaf={view} className="tab-kind" />
-                  {L.isPluginLeaf(view) ? (
-                    <ViewTitle
-                      m={m}
-                      view={view.view}
-                      className="tab-label ellipsis"
-                      tooltip={(gone) => tabTip(gone ? `${about} · ${gone}` : about)}
-                    >
-                      {paneTitle(m, view, tb.focused)}
-                    </ViewTitle>
-                  ) : L.isPreviewLeaf(view) ? (
-                    <FileTitle
-                      m={m}
-                      path={view.preview.path}
-                      className="tab-label ellipsis"
-                      tooltip={(gone) => tabTip(gone ? `${about} · ${gone}` : about)}
-                    >
-                      {paneTitle(m, view, tb.focused)}
-                    </FileTitle>
-                  ) : (
-                    <span className="tab-label ellipsis">{paneTitle(m, view, tb.focused)}</span>
-                  )}
-                </>
-              ) : (
-                <span className="tab-label tab-num">{tabLabel(tb, i)}</span>
-              )}
-              {count > 1 && <Columns2 className="tab-split" aria-label={t('workspace.paneCount', { n: count })} />}
-              {tb.muted && <BellOff className="tab-muted" aria-label={t('workspace.muted')} />}
-              {tb.pinned ? (
-                // A pinned tab shows its pin where others have ×. The pin is
-                // a mark, not a button: a click there shows the tab as one
-                // anywhere else on it, and Unpin Tab is in the tab's menu.
-                <span className="tab-pin" role="img" aria-label={t('workspace.pinned')}>
-                  <Pin />
-                </span>
-              ) : (
-                !viewOnly && (
-                  <button
-                    tabIndex={-1}
-                    className="tab-close"
-                    title={withKey(t('command.tab.close'), 'tab.close')}
-                    aria-label={t('command.tab.close')}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      void actions.closeTab(m, ws.id, i);
-                    }}
-                  >
-                    <X />
-                  </button>
-                )
-              )}
-            </div>
+              m={m}
+              wsId={ws.id}
+              wsSelected={ws.selected}
+              wsMuted={!!ws.muted}
+              tb={tb}
+              index={i}
+              active={i === activeTabIndex}
+              picked={picked.has(key)}
+              swipePicked={key === swipeTab}
+              editing={renaming?.m === m && renaming.id === id}
+              viewOnly={viewOnly}
+              setRenaming={setRenaming}
+            />
           );
         })}
         after={
@@ -587,7 +648,7 @@ export function Workspace() {
       </div>
     </main>
   );
-}
+});
 
 interface SplitBar {
   path: boolean[];
@@ -651,10 +712,105 @@ function setSplitRatio(layout: L.Layout, paneKey: string, path: readonly boolean
   return { ...layout, workspaces };
 }
 
+const NOOP = () => {};
+
+/** Cached terminal leaves for kept panes so PaneSlot keeps a stable leaf prop. */
+const keptTerminalLeaves = new Map<string, L.TerminalLeaf>();
+function terminalLeafOf(m: string, pane: string): L.Leaf {
+  const layout = terms.layout(m);
+  const live = layout ? L.findLeaf(layout, pane) : null;
+  if (live && L.isTerminalLeaf(live)) return live;
+  let cached = keptTerminalLeaves.get(pane);
+  if (!cached) {
+    cached = { terminal: pane };
+    if (keptTerminalLeaves.size > 256) keptTerminalLeaves.clear();
+    keptTerminalLeaves.set(pane, cached);
+  }
+  return cached;
+}
+
+/** A single pane wrapper shared by both shown and kept panes so transitioning
+ * between shown and kept preserves the underlying terminal / editor / chat mount. */
+const PaneSlot = memo(function PaneSlot({
+  m,
+  pane,
+  leaf,
+  ws,
+  left,
+  top,
+  width,
+  height,
+  focused,
+  alone,
+  zoomed,
+  shown,
+  kept = false,
+}: {
+  m: string;
+  pane: string;
+  leaf: L.Leaf;
+  ws?: string;
+  left: string;
+  top: string;
+  width: string;
+  height: string;
+  focused: boolean;
+  alone: boolean;
+  zoomed: boolean;
+  shown: boolean;
+  kept?: boolean;
+}) {
+  const slotRef = useRef<HTMLDivElement>(null);
+  const focusedRef = useRef(focused);
+  focusedRef.current = focused;
+  const onActivate = useCallback(() => {
+    if (!focusedRef.current) terms.mutate(m, (l) => focusPaneInLayout(l, pane));
+  }, [m, pane]);
+  useLayoutEffect(() => {
+    if (kept) clearHiddenSubtreeState(slotRef.current);
+  }, [kept]);
+  const style = useMemo(() => ({ left, top, width, height }), [left, top, width, height]);
+  return (
+    <div
+      ref={slotRef}
+      className={kept ? 'pane kept' : `pane ${focused && !alone ? 'focused' : ''}`}
+      style={style}
+      inert={kept || undefined}
+      aria-hidden={kept || undefined}
+      data-pane={kept ? undefined : pane}
+      data-m={kept ? undefined : m}
+      data-ws={kept ? undefined : ws}
+    >
+      {/* The header's place when kept, so that the body stays the second child. */}
+      {kept ? null : <PaneHeader m={m} pane={pane} leaf={leaf} ws={ws!} focused={focused} zoomed={zoomed} />}
+      {L.isTerminalLeaf(leaf) ? (
+        <TerminalView m={m} terminal={pane} focused={focused} shown={shown} onActivate={kept ? NOOP : onActivate} />
+      ) : L.isCodeLeaf(leaf) ? (
+        <CodeSlot m={m} pane={pane} view={leaf.code} />
+      ) : L.isPluginLeaf(leaf) ? (
+        <PluginPane m={m} pane={pane} view={leaf.view} focused={focused} shown={shown} onActivate={kept ? undefined : onActivate} />
+      ) : (
+        <Suspense fallback={null}>
+          <PreviewPane
+            m={m}
+            pane={pane}
+            path={leaf.preview.path}
+            focused={kept ? undefined : focused}
+            shown={shown}
+            onActivate={kept ? undefined : onActivate}
+          />
+        </Suspense>
+      )}
+    </div>
+  );
+});
+
+type HandleTarget = { kind: 'px'; divider: PixelDivider } | { kind: 'pct'; bar: SplitBar };
+
 /** A tab's panes, each placed by its share of the split tree; the panes
  * keep their terminals (and VS Code its window) while the tree around them
  * changes. */
-export function TabView({ m, ws, tab, hidden = false }: { m: string; ws: string; tab: L.Tab; hidden?: boolean }) {
+export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m: string; ws: string; tab: L.Tab; hidden?: boolean }) {
   const zoomed = useStore((s) => (s.zoomed?.m === m ? s.zoomed.pane : undefined));
   const viewOnly = useStore((s) => s.viewOnly);
   const detachedRecords = useDetachedTabs((s) => s.records);
@@ -663,7 +819,6 @@ export function TabView({ m, ws, tab, hidden = false }: { m: string; ws: string;
   const panes = L.tabPanes(tab);
   const zoom = zoomed && panes.includes(zoomed) ? zoomed : undefined;
   const rects = zoom ? new Map([[zoom, { x: 0, y: 0, w: 1, h: 1 }]]) : paneRects(tab.root);
-  const bars = zoom || viewOnly ? [] : splitBars(tab.root);
   const keptLimit = usePrefs((s) => s.prefs.keptTerminals);
   // The terminals and file editor/preview panes shown last stay mounted,
   // hidden (keptPanes.ts). They are children of the same list under the same
@@ -692,7 +847,7 @@ export function TabView({ m, ws, tab, hidden = false }: { m: string; ws: string;
       const live = layout ? L.findLeaf(layout, k.pane) : null;
       return live && isKeepableFileLeaf(live) ? live : null;
     },
-    keptFilePaneLimit(),
+    MAX_KEPT_FILE_PANES,
   );
   const shownChatPanes = [...rects].flatMap(([pane, rect]) => {
     const leaf = L.leafOf(tab.root, pane);
@@ -707,50 +862,129 @@ export function TabView({ m, ws, tab, hidden = false }: { m: string; ws: string;
       return live && isKeepableChatLeaf(live) ? live : null;
     },
     (k) => viewActive(k.m, k.leaf.view),
-    keptChatPaneLimit(),
-    protectedChatPaneLimit(),
+    MAX_KEPT_CHAT_PANES,
+    MAX_PROTECTED_CHAT_PANES,
   );
   // Without a tab shown the kept terminals unmount with this view: they are
   // forgotten, not mounted again hidden, where they would not attach.
   useEffect(() => resetKeptPanes, []);
   const body = useRef<HTMLDivElement>(null);
-  const [dragging, setDragging] = useState<{ path: boolean[]; ratio: number }>();
+  const [containerSize, setContainerSize] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const alone = panes.length === 1;
+
+  // Track exact integer CSS pixel dimensions of `.tab-panes` so splits land on
+  // integer CSS pixels with explicit 1px interior dividers (term/pixelLayout.ts).
+  useLayoutEffect(() => {
+    const el = body.current;
+    if (!el) return;
+    const update = (w: number, h: number) => {
+      if (el.hidden) return;
+      const width = Math.max(0, Math.round(w));
+      const height = Math.max(0, Math.round(h));
+      setContainerSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+    };
+    const readNow = () => {
+      const r = el.getBoundingClientRect();
+      update(r.width, r.height);
+    };
+    readNow();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const entry = entries?.[entries.length - 1];
+      if (!entry) {
+        readNow();
+        return;
+      }
+      const box = entry.contentBoxSize?.[0];
+      if (box) update(box.inlineSize, box.blockSize);
+      else update(entry.contentRect.width, entry.contentRect.height);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Clear trapped focus/selection when hidden, and re-measure synchronously when returning (e.g. closing Settings tab).
+  useLayoutEffect(() => {
+    const el = body.current;
+    if (!el) return;
+    if (hidden) {
+      clearHiddenSubtreeState(el);
+      return;
+    }
+    const r = el.getBoundingClientRect();
+    const width = Math.max(0, Math.round(r.width));
+    const height = Math.max(0, Math.round(r.height));
+    setContainerSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+  }, [hidden]);
+
+  const measured = containerSize.width > 0 && containerSize.height > 0;
+  const pixelLayout = useMemo(
+    () => (measured && !zoom ? computePixelLayout(tab.root, containerSize.width, containerSize.height, DEFAULT_DIVIDER_PX) : null),
+    [measured, zoom, tab.root, containerSize.width, containerSize.height],
+  );
+  const fallbackBars = useMemo(() => (zoom || pixelLayout ? [] : splitBars(tab.root)), [zoom, pixelLayout, tab.root]);
 
   // A zoomed pane that left the tab is no longer zoomed.
   useEffect(() => {
     if (zoomed && !panes.includes(zoomed)) useStore.getState().setZoomed(undefined);
   }, [zoomed, panes.join()]);
 
-  const dragBar = (e: React.PointerEvent, bar: SplitBar) => {
+  const dragBar = (e: React.PointerEvent<HTMLDivElement>, target: HandleTarget) => {
     e.preventDefault();
+    const handleEl = e.currentTarget;
     const box = body.current!.getBoundingClientRect();
+    const axis = target.kind === 'px' ? target.divider.axis : target.bar.axis;
+    const path = target.kind === 'px' ? target.divider.path : target.bar.path;
+    const initialRatio = target.kind === 'px' ? target.divider.ratio : target.bar.ratio;
     const ratioAt = (ev: { clientX: number; clientY: number }) => {
+      if (target.kind === 'px') {
+        const pointer = axis === 'horizontal' ? ev.clientX - box.left : ev.clientY - box.top;
+        return ratioFromPointerPx(target.divider, pointer, DEFAULT_DIVIDER_PX);
+      }
+      const bar = target.bar;
+      if (box.width <= 0 || box.height <= 0) return bar.ratio;
       const r =
         bar.axis === 'horizontal'
           ? ((ev.clientX - box.left) / box.width - bar.area.x) / bar.area.w
           : ((ev.clientY - box.top) / box.height - bar.area.y) / bar.area.h;
       return Math.min(0.9, Math.max(0.1, r));
     };
-    let moved = false;
-    const cls = bar.axis === 'horizontal' ? 'resizing' : 'resizing-row';
-    const move = (ev: PointerEvent) => {
-      if (!moved) document.body.classList.add(cls);
-      moved = true;
-      setDragging({ path: bar.path, ratio: ratioAt(ev) });
+    const posOf = (ratio: number) => {
+      if (target.kind === 'px') return `${dividerPositionPx(target.divider, ratio, DEFAULT_DIVIDER_PX)}px`;
+      const bar = target.bar;
+      return pct(bar.axis === 'horizontal' ? bar.area.x + bar.area.w * ratio : bar.area.y + bar.area.h * ratio);
     };
-    const up = (ev: PointerEvent) => {
+    let moved = false;
+    const cls = axis === 'horizontal' ? DragClass.Resizing : DragClass.ResizingRow;
+    const move = (ev: PointerEvent) => {
+      if (!moved) {
+        document.body.classList.add(cls);
+        handleEl.classList.add('dragging');
+      }
+      moved = true;
+      handleEl.style.setProperty('--split-pos', posOf(ratioAt(ev)));
+    };
+    const finish = (ev: PointerEvent, commit: boolean) => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', cancel);
       document.body.classList.remove(cls);
-      setDragging(undefined);
+      handleEl.classList.remove('dragging');
       // A press without a move (the first click of a double click) leaves the ratio.
       if (!moved) return;
+      if (!commit) {
+        handleEl.style.setProperty('--split-pos', posOf(initialRatio));
+        return;
+      }
       const ratio = ratioAt(ev);
-      if (panes[0]) terms.mutate(m, (l) => setSplitRatio(l, panes[0], bar.path, ratio));
+      handleEl.style.setProperty('--split-pos', posOf(ratio));
+      if (panes[0]) terms.mutate(m, (l) => setSplitRatio(l, panes[0], path, ratio));
     };
+    const up = (ev: PointerEvent) => finish(ev, true);
+    const cancel = (ev: PointerEvent) => finish(ev, false);
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', cancel);
   };
 
   return (
@@ -761,120 +995,170 @@ export function TabView({ m, ws, tab, hidden = false }: { m: string; ws: string;
         ...[...rects].map(([key, r]) => {
           const leaf = L.leafOf(tab.root, key);
           if (!leaf) return null;
-          const focused = key === tab.focused;
+          const pr = pixelLayout?.panes.get(key);
+          const pos = pr
+            ? panePixelStyle(pr, pixelLayout!.width, pixelLayout!.height)
+            : zoom && measured
+              ? { left: '0px', top: '0px', width: '100%', height: '100%' }
+              : { left: pct(r.x), top: pct(r.y), width: pct(r.w), height: pct(r.h) };
           return (
-            <div
+            <PaneSlot
               // Machines name their terminals alike ("t1" on each): the
               // machine is part of the key, so a pane of another machine gets
               // its own canvas, not one whose WebGL context the pane before
               // it gave up.
               key={`${m}\n${key}`}
-              className={`pane ${focused && !alone ? 'focused' : ''}`}
-              style={{ left: pct(r.x), top: pct(r.y), width: pct(r.w), height: pct(r.h) }}
-              data-pane={key}
-              data-m={m}
-              data-ws={ws}
-            >
-              <PaneHeader m={m} pane={key} leaf={leaf} ws={ws} focused={focused} zoomed={!!zoom} />
-              {L.isTerminalLeaf(leaf) ? (
-                <TerminalView
-                  m={m}
-                  terminal={key}
-                  focused={focused}
-                  shown={!hidden}
-                  onActivate={() => key !== tab.focused && terms.mutate(m, (l) => focusPaneInLayout(l, key))}
-                />
-              ) : L.isCodeLeaf(leaf) ? (
-                <CodeSlot m={m} pane={key} view={leaf.code} />
-              ) : L.isPluginLeaf(leaf) ? (
-                <PluginPane
-                  m={m}
-                  pane={key}
-                  view={leaf.view}
-                  focused={focused}
-                  shown={!hidden}
-                  onActivate={() => key !== tab.focused && terms.mutate(m, (l) => focusPaneInLayout(l, key))}
-                />
-              ) : (
-                <Suspense fallback={null}>
-                  <PreviewPane
-                    m={m}
-                    pane={key}
-                    path={leaf.preview.path}
-                    focused={focused}
-                    shown={!hidden}
-                    onActivate={() => key !== tab.focused && terms.mutate(m, (l) => focusPaneInLayout(l, key))}
-                  />
-                </Suspense>
-              )}
-            </div>
+              m={m}
+              pane={key}
+              leaf={leaf}
+              ws={ws}
+              left={pos.left}
+              top={pos.top}
+              width={pos.width}
+              height={pos.height}
+              focused={key === tab.focused}
+              alone={alone}
+              zoomed={!!zoom}
+              shown={!hidden}
+            />
           );
         }),
         // One list: a pane keeps its element between shown and kept only
         // among the same siblings.
         ...kept.map((k) => (
-          <div
+          <PaneSlot
             key={`${k.m}\n${k.pane}`}
-            className="pane kept"
-            style={{ left: pct(k.rect.x), top: pct(k.rect.y), width: pct(k.rect.w), height: pct(k.rect.h) }}
-            aria-hidden
-          >
-            {/* The header's place, so that the terminal stays the second child. */}
-            {null}
-            <TerminalView m={k.m} terminal={k.pane} focused={false} shown={false} onActivate={() => {}} />
-          </div>
+            m={k.m}
+            pane={k.pane}
+            leaf={terminalLeafOf(k.m, k.pane)}
+            left={pct(k.rect.x)}
+            top={pct(k.rect.y)}
+            width={pct(k.rect.w)}
+            height={pct(k.rect.h)}
+            focused={false}
+            alone={false}
+            zoomed={false}
+            shown={false}
+            kept
+          />
         )),
         ...keptFiles.map((k) => (
-          <div
+          <PaneSlot
             key={`${k.m}\n${k.pane}`}
-            className="pane kept"
-            style={{ left: pct(k.rect.x), top: pct(k.rect.y), width: pct(k.rect.w), height: pct(k.rect.h) }}
-            aria-hidden
-          >
-            {/* The header's place, so that the file pane stays the second child. */}
-            {null}
-            {L.isPluginLeaf(k.leaf) ? (
-              <PluginPane m={k.m} pane={k.pane} view={k.leaf.view} focused={false} shown={false} />
-            ) : (
-              <Suspense fallback={null}>
-                <PreviewPane m={k.m} pane={k.pane} path={k.leaf.preview.path} shown={false} />
-              </Suspense>
-            )}
-          </div>
+            m={k.m}
+            pane={k.pane}
+            leaf={k.leaf}
+            left={pct(k.rect.x)}
+            top={pct(k.rect.y)}
+            width={pct(k.rect.w)}
+            height={pct(k.rect.h)}
+            focused={false}
+            alone={false}
+            zoomed={false}
+            shown={false}
+            kept
+          />
         )),
         ...keptChats.map((k) => (
-          <div
+          <PaneSlot
             key={`${k.m}\n${k.pane}`}
-            className="pane kept"
-            style={{ left: pct(k.rect.x), top: pct(k.rect.y), width: pct(k.rect.w), height: pct(k.rect.h) }}
-            aria-hidden
-          >
-            {/* The header's place, so that the chat pane stays the second child. */}
-            {null}
-            <PluginPane m={k.m} pane={k.pane} view={k.leaf.view} focused={false} shown={false} />
-          </div>
+            m={k.m}
+            pane={k.pane}
+            leaf={k.leaf}
+            left={pct(k.rect.x)}
+            top={pct(k.rect.y)}
+            width={pct(k.rect.w)}
+            height={pct(k.rect.h)}
+            focused={false}
+            alone={false}
+            zoomed={false}
+            shown={false}
+            kept
+          />
         )),
       ]}
-      {bars.map((b) => {
-        const ratio = dragging && dragging.path.join() === b.path.join() ? dragging.ratio : b.ratio;
-        const style =
-          b.axis === 'horizontal'
-            ? { left: pct(b.area.x + b.area.w * ratio), top: pct(b.area.y), height: pct(b.area.h) }
-            : { top: pct(b.area.y + b.area.h * ratio), left: pct(b.area.x), width: pct(b.area.w) };
-        return (
-          <div
-            key={b.path.map(Number).join('') || 'root'}
-            className={`split-handle ${b.axis === 'horizontal' ? 'h' : 'v'} ${dragging?.path.join() === b.path.join() ? 'dragging' : ''}`}
-            style={style}
-            role="separator"
-            aria-orientation={b.axis === 'horizontal' ? 'vertical' : 'horizontal'}
-            title={t('pane.dividerHint')}
-            onPointerDown={(e) => e.button === 0 && dragBar(e, b)}
-            // A double click shares the split equally again.
-            onDoubleClick={() => panes[0] && terms.mutate(m, (l) => setSplitRatio(l, panes[0], b.path, 0.5))}
-          />
-        );
-      })}
+      {pixelLayout
+        ? pixelLayout.dividers.map((d) => {
+            if (d.w <= 0 || d.h <= 0) return null;
+            const style: React.CSSProperties =
+              d.axis === 'horizontal'
+                ? {
+                    left: `${d.x}px`,
+                    top: `${d.y}px`,
+                    width: `${d.w}px`,
+                    height: pixelEdgeSpan(d.y, d.h, pixelLayout.height),
+                  }
+                : {
+                    left: `${d.x}px`,
+                    top: `${d.y}px`,
+                    width: pixelEdgeSpan(d.x, d.w, pixelLayout.width),
+                    height: `${d.h}px`,
+                  };
+            return <div key={`div:${d.path.map(Number).join('') || 'root'}`} className="split-divider" style={style} aria-hidden="true" />;
+          })
+        : fallbackBars.map((b) => {
+            const style: React.CSSProperties =
+              b.axis === 'horizontal'
+                ? { left: pct(b.area.x + b.area.w * b.ratio), top: pct(b.area.y), width: `${DEFAULT_DIVIDER_PX}px`, height: pct(b.area.h) }
+                : { left: pct(b.area.x), top: pct(b.area.y + b.area.h * b.ratio), width: pct(b.area.w), height: `${DEFAULT_DIVIDER_PX}px` };
+            return <div key={`div:${b.path.map(Number).join('') || 'root'}`} className="split-divider" style={style} aria-hidden="true" />;
+          })}
+      {!viewOnly &&
+        (pixelLayout
+          ? pixelLayout.dividers.map((d) => {
+              const style: React.CSSProperties =
+                d.axis === 'horizontal'
+                  ? ({
+                      '--split-pos': `${d.x}px`,
+                      top: `${d.y}px`,
+                      height: pixelEdgeSpan(d.y, d.h, pixelLayout.height),
+                    } as React.CSSProperties)
+                  : ({
+                      '--split-pos': `${d.y}px`,
+                      left: `${d.x}px`,
+                      width: pixelEdgeSpan(d.x, d.w, pixelLayout.width),
+                    } as React.CSSProperties);
+              return (
+                <div
+                  key={d.path.map(Number).join('') || 'root'}
+                  className={`split-handle ${d.axis === 'horizontal' ? 'h' : 'v'}`}
+                  style={style}
+                  role="separator"
+                  aria-orientation={d.axis === 'horizontal' ? 'vertical' : 'horizontal'}
+                  title={t('pane.dividerHint')}
+                  onPointerDown={(e) => e.button === 0 && dragBar(e, { kind: 'px', divider: d })}
+                  // A double click shares the split equally again.
+                  onDoubleClick={() => panes[0] && terms.mutate(m, (l) => setSplitRatio(l, panes[0], d.path, 0.5))}
+                />
+              );
+            })
+          : fallbackBars.map((b) => {
+              const style: React.CSSProperties =
+                b.axis === 'horizontal'
+                  ? ({
+                      '--split-pos': pct(b.area.x + b.area.w * b.ratio),
+                      top: pct(b.area.y),
+                      height: pct(b.area.h),
+                    } as React.CSSProperties)
+                  : ({
+                      '--split-pos': pct(b.area.y + b.area.h * b.ratio),
+                      left: pct(b.area.x),
+                      width: pct(b.area.w),
+                    } as React.CSSProperties);
+              return (
+                <div
+                  key={b.path.map(Number).join('') || 'root'}
+                  className={`split-handle ${b.axis === 'horizontal' ? 'h' : 'v'}`}
+                  style={style}
+                  role="separator"
+                  aria-orientation={b.axis === 'horizontal' ? 'vertical' : 'horizontal'}
+                  title={t('pane.dividerHint')}
+                  onPointerDown={(e) => e.button === 0 && dragBar(e, { kind: 'pct', bar: b })}
+                  // A double click shares the split equally again.
+                  onDoubleClick={() => panes[0] && terms.mutate(m, (l) => setSplitRatio(l, panes[0], b.path, 0.5))}
+                />
+              );
+            }))}
     </div>
   );
-}
+});

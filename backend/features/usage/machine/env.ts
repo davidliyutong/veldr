@@ -1,16 +1,18 @@
 // What the AI usage feature's machine side reads a machine with: its home
 // and data directory, the agent's environment, the providers' endpoints,
 // the time limits, and what the agent remembers between requests (Memo).
-// Also the accounts' types as the Go agent writes them, and the lenient
+// Also the accounts' types as the node answers them, and the lenient
 // readers of the providers' JSON (numbers that may be strings, times that
 // may be RFC 3339 or Unix seconds or milliseconds).
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
+import { PROVIDERS } from '../providers.ts';
 
-/** The providers, in the order the UIs list them. OpenCode has spend
- * only: it is a client of many providers without a quota of its own. */
-export const PROVIDERS = ['claude', 'codex', 'grok', 'antigravity', 'kimi', 'deepseek', 'opencode'] as const;
-export type Provider = (typeof PROVIDERS)[number];
+/** The providers, in the order the UIs list them (../providers.ts, from
+ * the kinds of coding agents). OpenCode has spend only: it is a client of
+ * many providers without a quota of its own. */
+export { PROVIDERS };
+export type Provider = string;
 
 /** The providers' endpoints: the only hosts the limits are asked of,
  * besides Antigravity's language server on 127.0.0.1. kimiToken renews
@@ -136,6 +138,8 @@ export interface UsageEnv {
   memo: Memo;
   /** Ends the request. */
   signal: AbortSignal;
+  /** Optional non-fatal diagnostic logger (never receives credentials or paths). */
+  log?: (line: string) => void;
 }
 
 /** What the agent keeps between requests, which is costly to get again:
@@ -148,7 +152,11 @@ export class Memo {
   readonly agy = new Map<string, { a: Account; at: number; stamp: string }>();
   readonly codexLog = new Map<string, { path: string; size: number; mtime: number; a: Account | null }>();
   readonly kimiRefused = new Map<string, string>();
-  antigravityLS: { endpoints: { port: number; csrf: string; scheme: 'https' | 'http' }[]; stamp: string; at: number } | null = null;
+  antigravityLS: {
+    endpoints: { host: '127.0.0.1' | '::1'; port: number; csrf: string; scheme: 'https' | 'http' }[];
+    stamp: string;
+    at: number;
+  } | null = null;
   private renewal: Promise<unknown> = Promise.resolve();
 
   /** Runs f after the renewal before it ended. */
@@ -206,6 +214,10 @@ export interface Account {
   asOf?: number;
   retryAfter?: number;
   home?: string;
+  /** A provider that cannot be read the usual way (status missing) could
+   * be with its CLI there (agy and Antigravity's sign-in are on the
+   * machine): the UIs offer to. */
+  cli?: boolean;
 }
 
 /** Window kinds. */
@@ -214,8 +226,7 @@ export const WEEKLY = 'weekly';
 export const MONTHLY = 'monthly';
 export const MODEL = 'model';
 
-/** A window as the Go agent writes it: no empty label, unknown reset or
- * length. */
+/** A window, without an empty label or an unknown reset or length. */
 export function win(kind: string, usedPct: number, resetsAt = 0, windowSec = 0, label = ''): Window {
   const w: Window = { kind, usedPct };
   if (label) w.label = label;
@@ -224,8 +235,9 @@ export function win(kind: string, usedPct: number, resetsAt = 0, windowSec = 0, 
   return w;
 }
 
-/** a as the Go agent writes it: members it leaves out when empty are left
- * out (a window's are, win). */
+/** a as the node answers it: only the members the protocol names (so
+ * nothing else a reader set leaves the machine), empty ones left out (a
+ * window's too, win). */
 export function wire(a: Account): Account {
   const out: Account = { provider: a.provider, status: a.status };
   if (a.id) out.id = a.id;
@@ -255,6 +267,7 @@ export function wire(a: Account): Account {
   if (a.asOf) out.asOf = a.asOf;
   if (a.retryAfter) out.retryAfter = a.retryAfter;
   if (a.home) out.home = a.home;
+  if (a.cli) out.cli = true;
   return out;
 }
 
@@ -287,6 +300,12 @@ export interface LimitsOptions {
    * or provider:home for a Codex home other than the default. */
   skipLocal?: string[];
   kimiRefresh?: boolean;
+  /** Antigravity's quotas from `agy -p /usage` when no language server
+   * runs, only while actively watching or on a manual refresh (antigravity.ts). */
+  antigravityCli?: boolean;
+  /** True when a user is actively watching the Usage panel (enables throttled
+   * agy CLI polling when antigravityCli is on; never set on unattended polls). */
+  watching?: boolean;
   /** Manual refresh: bypasses short-lived machine caches (shared limits,
    * Antigravity LS/CLI memos, Codex log memo) so account switches show at
    * once. */

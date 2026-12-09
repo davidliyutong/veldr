@@ -11,14 +11,26 @@
 import { t } from '../../i18n';
 import { baseName, parentOf, relativePath } from '../../lib/paths';
 import { useSettings } from '../../settings';
+import {
+  FileDecorationsService,
+  QuickDiffService,
+  serviceRegistry,
+  subscribeSuspendedPlugins,
+  type FileDecorationsApi,
+  type QuickDiffApi,
+} from '../platform';
 import { isPluginOn, usePluginList } from '../registry';
-import { onExplorerRefresh, setTreeNote, useShownDirs } from '../files/decorations';
-import { registerQuickDiff } from '../files/quickDiff';
-import { excluded, useTree } from '../files/tree';
 import { gitApi, isAbortError, limitGitRead, noRepo, unknownAction } from './api';
 import { openDiff } from './ops';
 import { onForgetRepos, repoKey, RETRY_MS, seedRepoInfo, useGit, watchRepo } from './state';
-import { followSummaries, onSummariesUnsupported, refreshSummaries, summariesSupported, UNSUPPORTED_MS } from './summaries';
+import {
+  followSummaries,
+  nudgeSummariesPath,
+  onSummariesUnsupported,
+  refreshSummaries,
+  summariesSupported,
+  UNSUPPORTED_MS,
+} from './summaries';
 
 /** How long a directory known not to be in a repository is not asked again. */
 export const NOT_REPO_MS = 60_000;
@@ -228,7 +240,8 @@ function begin(l: Lease) {
       l.stop?.();
       l.stop = undefined;
       if (!l.explorer) return found(undefined);
-      reposBelow(l.m, l.dir, !!useTree.getState().hidden, ac.signal).then(
+      const hidden = !!serviceRegistry.peek(FileDecorationsService)?.getTreeOptions?.().hidden;
+      reposBelow(l.m, l.dir, hidden, ac.signal).then(
         (b) => {
           if (l.gen !== gen) return;
           found({ below: b.repos, truncated: b.truncated ? { at: l.dir, n: b.repos.length } : undefined });
@@ -277,6 +290,7 @@ function sync() {
 }
 useSettings.subscribe(sync);
 usePluginList.subscribe(sync);
+subscribeSuspendedPlugins(sync);
 sync();
 
 /** The number of leases and of those watching (tests). */
@@ -308,8 +322,9 @@ function replan() {
  */
 function plan() {
   planned = false;
-  const m = useShownDirs.getState().m;
-  const tree = useTree.getState();
+  const dec = serviceRegistry.peek(FileDecorationsService);
+  const m = dec?.useShownDirs.getState().m;
+  const tree = dec?.getTreeOptions?.() ?? { hidden: false, exclude: [] };
   const dirs = new Set<string>();
   const watched = new Set<string>();
   const found = new Set<string>();
@@ -331,7 +346,7 @@ function plan() {
     while (!dirs.has(d) && d !== '/') d = parentOf(d);
     if (!dirs.has(d)) continue;
     const row = relativePath(d, r).split('/')[0];
-    if ((!tree.hidden && row.startsWith('.')) || excluded(tree.exclude, row)) continue;
+    if ((!tree.hidden && row.startsWith('.')) || (dec?.isExcluded(tree.exclude, row) ?? false)) continue;
     collapsed.push(r);
   }
   collapsed.sort();
@@ -340,13 +355,13 @@ function plan() {
   const standing = new Set(m && !count ? collapsed.map((r) => repoKey(m, r)) : []);
   for (const [k, stop] of stand) if (!standing.has(k)) (stop(), stand.delete(k));
   if (m && !count) for (const r of collapsed) if (!stand.has(repoKey(m, r))) stand.set(repoKey(m, r), watchRepo(m, r));
-  setTreeNote('git', m && cut ? t('git.explorer.reposTruncated', { n: cut.n, folder: baseName(cut.at) }) : undefined);
+  dec?.setTreeNote('git', m && cut ? t('git.explorer.reposTruncated', { n: cut.n, folder: baseName(cut.at) }) : undefined);
 }
 onSummariesUnsupported(replan);
 
 // The explorer's directories: a lease per directory shown.
 const shown = new Map<string, () => void>();
-useShownDirs.subscribe(({ m, dirs }) => {
+function syncShownDirs(m: string | undefined, dirs: readonly string[]) {
   const want = new Set(m ? dirs.map((d) => `${m}\u0000${d}`) : []);
   for (const [k, stop] of shown) if (!want.has(k)) (stop(), shown.delete(k));
   for (const k of want) {
@@ -355,27 +370,75 @@ useShownDirs.subscribe(({ m, dirs }) => {
     shown.set(k, lease(mm, d, true));
   }
   replan();
-});
+}
 
 /** Looks again below the explorer's directories in no repository. */
 function lookBelow() {
   if (on) for (const l of leases) if (l.explorer && !l.found?.root) begin(l);
 }
 
-// Dot directories shown or hidden: searched below again, rows shown again.
-useTree.subscribe((st, prev) => {
-  if (st.hidden !== prev.hidden) lookBelow();
-  if (st.hidden !== prev.hidden || st.exclude !== prev.exclude) replan();
-});
-
-// The explorer's Refresh: the directories in none are asked again, the
-// collapsed repositories counted again.
-onExplorerRefresh(() => {
-  belowCache.clear();
-  for (const [k, c] of known) if (!c.root && !c.pending) known.delete(k);
-  lookBelow();
-  refreshSummaries();
-});
+let offDecorationsService: Array<() => void> = [];
+function attachDecorationsService(dec: FileDecorationsApi | undefined) {
+  for (const off of offDecorationsService) off();
+  offDecorationsService = [];
+  if (!dec) {
+    syncShownDirs(undefined, []);
+    return;
+  }
+  offDecorationsService.push(
+    dec.useShownDirs.subscribe(({ m, dirs }) => syncShownDirs(m, dirs)),
+    dec.onExplorerRefresh(() => {
+      belowCache.clear();
+      for (const [k, c] of known) if (!c.root && !c.pending) known.delete(k);
+      lookBelow();
+      refreshSummaries();
+    }),
+  );
+  if (dec.onFileActivity) {
+    offDecorationsService.push(
+      dec.onFileActivity((m, path) => {
+        const prefix = `${m}\u0000`;
+        for (const [k, c] of known) {
+          if (!k.startsWith(prefix) || c.root || c.pending) continue;
+          const dir = k.slice(prefix.length);
+          if (inside(path, dir) || inside(dir, path)) known.delete(k);
+        }
+        for (const k of [...belowCache.keys()]) {
+          if (!k.startsWith(prefix)) continue;
+          const rest = k.slice(prefix.length);
+          const sep = rest.lastIndexOf('\u0000');
+          const dir = sep >= 0 ? rest.slice(0, sep) : rest;
+          if (inside(path, dir) || inside(dir, path)) belowCache.delete(k);
+        }
+        if (on) {
+          for (const l of leases) {
+            if (l.m !== m || l.found?.root) continue;
+            if (inside(path, l.dir) || inside(l.dir, path)) {
+              clearTimeout(l.timer);
+              const gen = l.gen;
+              l.timer = setTimeout(() => {
+                if (l.gen === gen && on) begin(l);
+              }, 250);
+            }
+          }
+        }
+        nudgeSummariesPath(m, path);
+      }),
+    );
+  }
+  if (dec.onTreeOptionsChange) {
+    offDecorationsService.push(
+      dec.onTreeOptionsChange((next, prev) => {
+        if (next.hidden !== prev.hidden) lookBelow();
+        if (next.hidden !== prev.hidden || next.exclude !== prev.exclude) replan();
+      }),
+    );
+  }
+  const cur = dec.useShownDirs.getState();
+  syncShownDirs(cur.m, cur.dirs);
+}
+serviceRegistry.subscribe(FileDecorationsService, attachDecorationsService);
+attachDecorationsService(serviceRegistry.peek(FileDecorationsService));
 
 const originals = new Map<string, Promise<string | undefined>>();
 
@@ -404,10 +467,10 @@ async function original(m: string, path: string): Promise<string | undefined> {
   return p;
 }
 
-registerQuickDiff({
-  follow: (m, path) => lease(m, dirname(path)),
+const quickDiffProvider = {
+  follow: (m: string, path: string) => lease(m, dirname(path)),
   original,
-  openChanges: (m, path) => {
+  openChanges: (m: string, path: string) => {
     void repoOf(m, dirname(path))
       .catch(() => undefined)
       .then((root) => {
@@ -415,4 +478,13 @@ registerQuickDiff({
           void openDiff(m, { repo: root, path: path.slice(root === '/' ? 1 : root.length + 1), mode: 'worktree' });
       });
   },
-});
+};
+
+let offQuickDiff: (() => void) | undefined;
+function attachQuickDiffService(qd: QuickDiffApi | undefined) {
+  offQuickDiff?.();
+  offQuickDiff = undefined;
+  if (qd) offQuickDiff = qd.registerProvider(quickDiffProvider);
+}
+serviceRegistry.subscribe(QuickDiffService, attachQuickDiffService);
+attachQuickDiffService(serviceRegistry.peek(QuickDiffService));

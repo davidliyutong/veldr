@@ -1,20 +1,24 @@
-// The AI assistant's page in Settings (PluginSettingsDef.layout): the model
-// each task uses (the same picker as Settings › AI › Purposes, writing the
-// same purpose), translation's default language, dictation and its
-// statistics, inline completion's tuning and statistics, the cached review
-// explanations by machine, repository and file, and the requests' usage.
-// The providers themselves and the local models' downloads are on
-// Settings › AI.
+// The AI assistant's page in Settings (PluginSettingsDef.layout), in three
+// tabs so settings are not buried under numbers:
+//   - Settings: a summary of each task's model linking to Settings › AI
+//     Providers › Purposes (where they are chosen) and Local models, then
+//     opt-in agent subscriptions, commit messages, translation's default
+//     language, dictation (push-to-talk, habits) and inline completion;
+//   - Statistics: one period for all of it, chosen at the top, then
+//     dictation's and completion's numbers and the requests' cost;
+//   - Cache: the cached review explanations.
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Copy, FolderOpen, Trash2 } from 'lucide-react';
+import { openMenu, type MenuEntry } from '../../contextMenu';
 import { t, type MessageKey } from '../../i18n';
-import { setSetting, useSettings, type SettingDef } from '../../settings';
+import { useSettings, type SettingDef } from '../../settings';
 import { useStore } from '../../state/store';
-import { ModelPicker, reasonLabel } from '../../ai/ModelPicker';
 import { useProviders } from '../../ai/providers';
 import { nameOf } from '../../ai/labels';
+import { parsePurpose } from '../../ai/types';
 import type { PluginSettingsLayoutProps } from '../api';
+import { FileExplorerService, serviceRegistry } from '../platform';
 import { usePluginOn } from '../registry';
 import {
   aiApi,
@@ -22,6 +26,8 @@ import {
   formatBytes,
   formatTokensCount,
   formatUsdMicros,
+  isolationLabel,
+  reasonText,
   taskLabel,
   type AiCacheFile,
   type AiCacheSummary,
@@ -29,23 +35,20 @@ import {
   type AiTaskKind,
   type AiUsageResponse,
   type CompleteTotals,
+  type DictationHabit,
   type DictationHabitsResponse,
   type UsageRange,
 } from './api';
-import { AiRuntimeCard } from './LocalModels';
+import { PushToTalkSetting } from './PushToTalkSetting';
 import { useAi } from './state';
+import { confirmDialog } from '../../dialog';
+import { copyWithFeedback, Segmented, TabPanel, Tabs, undoToast } from '../../ui';
+import { AGENT_KINDS, oneShotIsolation } from '../../conversation/kinds';
+
+type Tab = 'settings' | 'stats' | 'cache';
 
 const TASKS: readonly AiTaskKind[] = ['commit', 'review', 'explain', 'translate', 'polish', 'complete', 'speech'];
 const RANGES: readonly UsageRange[] = ['7d', '30d', '90d', '365d', 'all'];
-const NEEDS: Record<AiTaskKind, 'text' | 'fim' | 'speech'> = {
-  commit: 'text',
-  review: 'text',
-  explain: 'text',
-  translate: 'text',
-  polish: 'text',
-  complete: 'fim',
-  speech: 'speech',
-};
 
 const pct = (n: number, d: number) => (d > 0 ? `${Math.round((n / d) * 100)}%` : '—');
 const ms = (v?: number) => (v === undefined ? '—' : v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${Math.round(v)} ms`);
@@ -55,13 +58,15 @@ export function AiSettingsPage({ defs, rows, lead, footer, machine, viewOnly }: 
   const aiOn = usePluginOn('ai');
   const status = useAi((s) => s.status);
   const refreshStatus = useAi((s) => s.refreshStatus);
+  const allowOptIn = useSettings((s) => Boolean(s.values['ai.allowOptInSubscriptions']?.value));
   const [range, setRange] = useState<UsageRange>('30d');
+  const [tab, setTab] = useState<Tab>('settings');
   useEffect(() => {
     if (!machine && aiOn) {
       void refreshStatus();
       void useProviders.getState().load();
     }
-  }, [machine, aiOn, refreshStatus]);
+  }, [machine, aiOn, allowOptIn, refreshStatus]);
   if (machine) {
     return (
       <>
@@ -71,81 +76,170 @@ export function AiSettingsPage({ defs, rows, lead, footer, machine, viewOnly }: 
     );
   }
   const group = (g: string) => defs.filter((d) => d.group === g).map((d): SettingDef => ({ ...d, group: undefined }));
+  const subRows = group('aiSubscriptions');
+  // The agents whose tasks need the opt-in switch, set on their own pages.
+  const optInAgents = AGENT_KINDS.filter((k) => oneShotIsolation(k.id) === 'opt_in');
+  const tabs: Tab[] = aiOn ? ['settings', 'stats', 'cache'] : ['settings'];
   return (
     <div className="ai-settings">
       {lead}
-      <TaskModels viewOnly={viewOnly} />
-      {aiOn && status?.runtime && (
-        <section className="ai-settings-block">
-          <h4 className="settings-group">{t('ai.runtime.section')}</h4>
-          <AiRuntimeCard runtime={status.runtime} viewOnly={viewOnly} />
-        </section>
+      {tabs.length > 1 && (
+        <Tabs<Tab>
+          idBase="ai-settings"
+          tabs={tabs.map((x) => ({ value: x, label: t(`ai.settings.tab.${x}` as MessageKey) }))}
+          value={tab}
+          aria-label={t('ai.title')}
+          onChange={setTab}
+        />
       )}
-      <section className="ai-settings-block">
-        <h4 className="settings-group">{t('settings.group.aiTranslate')}</h4>
-        {rows(group('aiTranslate'))}
-      </section>
-      <section className="ai-settings-block">
-        <h4 className="settings-group">{t('settings.group.aiSpeech')}</h4>
-        {rows(group('aiSpeech'))}
-        {aiOn && <SpeechStats range={range} />}
-        {aiOn && <DictationHabits viewOnly={viewOnly} />}
-      </section>
-      <section className="ai-settings-block">
-        <h4 className="settings-group">{t('settings.group.aiComplete')}</h4>
-        <p className="setting-desc">{t('ai.complete.tuningDesc')}</p>
-        {rows(group('aiComplete'))}
-        {aiOn && <CompleteStats range={range} />}
-      </section>
-      {aiOn && <ReviewCache viewOnly={viewOnly} />}
-      {aiOn && <Usage range={range} onRange={setRange} />}
-      {footer}
+      {tab === 'stats' && aiOn ? (
+        <TabPanel idBase="ai-settings" value="stats">
+          <div className="ai-stats-range">
+            <span className="muted small">{t('ai.usage.range')}</span>
+            <Segmented<UsageRange>
+              size="sm"
+              options={RANGES.map((r) => ({ value: r, label: t(`ai.usage.range.${r}` as MessageKey) }))}
+              value={range}
+              aria-label={t('ai.usage.range')}
+              onChange={setRange}
+            />
+          </div>
+          <section className="ai-settings-block">
+            <h4 className="settings-group">{t('settings.group.aiSpeech')}</h4>
+            <SpeechStats range={range} />
+          </section>
+          <section className="ai-settings-block">
+            <h4 className="settings-group">{t('settings.group.aiComplete')}</h4>
+            <CompleteStats range={range} />
+          </section>
+          <Usage range={range} />
+        </TabPanel>
+      ) : tab === 'cache' && aiOn ? (
+        <TabPanel idBase="ai-settings" value="cache">
+          <ReviewCache viewOnly={viewOnly} />
+        </TabPanel>
+      ) : (
+        <TabPanel idBase="ai-settings" value="settings">
+          <TaskModelsSummary hasRuntime={aiOn && Boolean(status?.runtime)} />
+          {subRows.length > 0 && optInAgents.length > 0 && (
+            <p className="setting-desc">
+              {t('ai.settings.optInMoved')}{' '}
+              {optInAgents.map((k, i) => (
+                <span key={k.id}>
+                  {i > 0 && ', '}
+                  <button
+                    type="button"
+                    className="link"
+                    onClick={() => useStore.getState().openSettings({ page: 'aiproviders', row: `provider:${k.id}` })}
+                  >
+                    {k.title}
+                  </button>
+                </span>
+              ))}
+            </p>
+          )}
+          <section className="ai-settings-block">
+            <h4 className="settings-group">{t('settings.group.aiCommit')}</h4>
+            {rows(group('aiCommit'))}
+          </section>
+          <section className="ai-settings-block">
+            <h4 className="settings-group">{t('settings.group.aiTranslate')}</h4>
+            {rows(group('aiTranslate'))}
+          </section>
+          <section className="ai-settings-block">
+            <h4 className="settings-group">{t('settings.group.aiSpeech')}</h4>
+            <PushToTalkSetting viewOnly={viewOnly} />
+            {rows(group('aiSpeech'))}
+            {aiOn && <DictationHabits viewOnly={viewOnly} />}
+          </section>
+          <section className="ai-settings-block">
+            <h4 className="settings-group">{t('settings.group.aiComplete')}</h4>
+            <p className="setting-desc">{t('ai.complete.tuningDesc')}</p>
+            {rows(group('aiComplete'))}
+          </section>
+          {footer}
+        </TabPanel>
+      )}
     </div>
   );
 }
 
-/** Each task's model, with why it cannot run when it is chosen but cannot. */
-function TaskModels({ viewOnly }: { viewOnly: boolean }) {
+/** Read-only summary of each task's assigned model, isolation tier, and status,
+ * linking directly to AI Providers › Purposes (and Local models for runtime)
+ * so model pickers and runtime controls exist in one canonical place. */
+function TaskModelsSummary({ hasRuntime }: { hasRuntime: boolean }) {
   const values = useSettings((s) => s.values);
   const status = useAi((s) => s.status);
-  const purposes = useProviders((s) => s.purposes);
+  const providers = useProviders((s) => s.providers);
+  const providerName = (id: string) => {
+    const p = providers.find((x) => x.id === id);
+    return p ? nameOf(p) : id;
+  };
   return (
-    <section className="ai-settings-block">
+    <section className="ai-settings-block" data-ai-models-summary="">
       <div className="ai-settings-head">
         <h4 className="settings-group">{t('settings.group.aiModels')}</h4>
-        <button
-          type="button"
-          className="sm"
-          onClick={() => useStore.getState().openSettings({ page: 'aiproviders', row: 'purpose.ai.commit' })}
-        >
-          {t('ai.models.manageProviders')}
-        </button>
+        <div className="ai-settings-actions">
+          <button
+            type="button"
+            className="sm"
+            onClick={() => useStore.getState().openSettings({ page: 'aiproviders', row: 'purpose.ai.commit' })}
+          >
+            {t('aiProviders.models.openPurposes')}
+          </button>
+          {hasRuntime && (
+            <button
+              type="button"
+              className="sm ghost"
+              onClick={() => useStore.getState().openSettings({ page: 'aiproviders', row: 'provider:local' })}
+            >
+              {t('aiProviders.models.manageRuntime')}
+            </button>
+          )}
+        </div>
       </div>
-      {TASKS.map((task) => {
-        const key = `purpose.ai.${task}`;
-        const decl = purposes.find((p) => p.key === key);
-        const value = String(values[key]?.value ?? '');
-        const info = status?.tasks[task];
-        // Off is the picker's own state: a reason only for a choice that cannot run.
-        const why = value && info && !info.ready && info.reason ? reasonLabel(info.reason) : undefined;
-        return (
-          <div key={task} className="setting ai-task-row" data-key={key}>
-            <div className="setting-head">
-              <span className="setting-title">{taskLabel(task)}</span>
-              <ModelPicker
-                purpose={decl ?? { id: `ai.${task}`, needs: NEEDS[task], allowDefault: NEEDS[task] === 'text', allowLast: false }}
-                value={value}
-                disabled={viewOnly}
-                canAdd={!viewOnly}
-                aria-label={taskLabel(task)}
-                onChange={(v) => void setSetting(key, v)}
-              />
+      <p className="setting-desc">{t('aiProviders.models.configureInPurposes')}</p>
+      <div className="ai-task-table">
+        {TASKS.map((task) => {
+          const key = `purpose.ai.${task}`;
+          const value = String(values[key]?.value ?? '');
+          const parsed = parsePurpose(value);
+          const info = status?.tasks[task];
+          const why = value && info && !info.ready && info.reason ? reasonText(info.reason) : undefined;
+          const isolation = value && info?.isolation ? info.isolation : undefined;
+          const assigned = parsed
+            ? parsed.model
+              ? `${providerName(parsed.provider)} · ${parsed.model}`
+              : providerName(parsed.provider)
+            : t('aiProviders.models.notConfigured');
+          return (
+            <div key={task} className="ai-task-row" data-key={key}>
+              <div className="ai-task-meta">
+                <span className="setting-title">
+                  {taskLabel(task)}
+                  {isolation && (
+                    <span
+                      className="ai-isolation-badge small muted"
+                      data-isolation={isolation}
+                      title={t(`ai.isolation.${isolation}.desc` as MessageKey)}
+                    >
+                      {isolationLabel(isolation)}
+                    </span>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className="link small"
+                  onClick={() => useStore.getState().openSettings({ page: 'aiproviders', row: key })}
+                >
+                  {assigned}
+                </button>
+              </div>
+              {why && <div className="small ai-task-why">{why}</div>}
             </div>
-            <div className="setting-desc">{t(`ai.task.${task}.desc` as MessageKey)}</div>
-            {why && <div className="small ai-task-why">{why}</div>}
-          </div>
-        );
-      })}
+          );
+        })}
+      </div>
     </section>
   );
 }
@@ -274,8 +368,9 @@ function SpeechStats({ range }: { range: UsageRange }) {
 }
 
 /** The user's last dictations polishing learns from: how many, each
- * (heard, kept) when shown, and Clear. */
+ * (heard, kept) when shown, each forgotten alone, and Clear. */
 function DictationHabits({ viewOnly }: { viewOnly: boolean }) {
+  const habitsRev = useAi((s) => s.habitsRev);
   const [data, setData] = useState<DictationHabitsResponse>();
   const [shown, setShown] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -289,15 +384,27 @@ function DictationHabits({ viewOnly }: { viewOnly: boolean }) {
   }, []);
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, habitsRev]);
   if (!Array.isArray(data?.habits)) return null;
   const n = data.habits.length;
+  // One goes at once; Undo keeps it again, as just kept.
+  const forget = (h: DictationHabit) => {
+    if (h.id === undefined) return;
+    setError(undefined);
+    void aiApi.deleteHabit(h.id).then(
+      () => {
+        setData((d) => d && { ...d, habits: d.habits.filter((x) => x.id !== h.id) });
+        undoToast(t('ai.speech.habits.forgotten'), () => aiApi.addHabit({ surface: h.surface, raw: h.raw, final: h.final }).then(load));
+      },
+      (e) => setError(aiErrorText(e)),
+    );
+  };
   return (
     <div className="setting ai-habits">
-      <div className="setting-main">
-        <div className="setting-label">{t('ai.speech.habits.title')}</div>
-        <div className="setting-desc small muted">{t('ai.speech.habits.desc', { n: data.limit, days: data.days })}</div>
+      <div className="setting-head">
+        <span className="setting-title">{t('ai.speech.habits.title')}</span>
       </div>
+      <div className="setting-desc">{t('ai.speech.habits.desc', { n: data.limit, days: data.days })}</div>
       <div className="ai-habits-tools">
         <span className="small muted">{n > 0 ? t('ai.speech.habits.count', { n }) : t('ai.speech.habits.none')}</span>
         {n > 0 && (
@@ -310,7 +417,16 @@ function DictationHabits({ viewOnly }: { viewOnly: boolean }) {
             type="button"
             className="ghost sm"
             disabled={busy}
-            onClick={() => {
+            onClick={async () => {
+              if (
+                !(await confirmDialog({
+                  title: t('ai.speech.habits.clearTitle'),
+                  message: t('ai.speech.habits.clearMessage'),
+                  confirm: t('ai.speech.habits.clear'),
+                  danger: true,
+                }))
+              )
+                return;
               setBusy(true);
               setError(undefined);
               void aiApi
@@ -331,13 +447,26 @@ function DictationHabits({ viewOnly }: { viewOnly: boolean }) {
       {shown && n > 0 && (
         <ol className="ai-habits-list small">
           {data.habits.map((h, i) => (
-            <li key={i}>
-              <div className="muted">
-                {t('ai.speech.habits.heard')}: {h.raw}
+            <li key={h.id ?? i}>
+              <div className="ai-habit-text">
+                <div className="muted">
+                  {t('ai.speech.habits.heard')}: {h.raw}
+                </div>
+                <div>
+                  {t('ai.speech.habits.kept')}: {h.final}
+                </div>
               </div>
-              <div>
-                {t('ai.speech.habits.kept')}: {h.final}
-              </div>
+              {!viewOnly && h.id !== undefined && (
+                <button
+                  type="button"
+                  className="icon ghost sm"
+                  aria-label={t('ai.speech.habits.forget')}
+                  title={t('ai.speech.habits.forget')}
+                  onClick={() => forget(h)}
+                >
+                  <Trash2 />
+                </button>
+              )}
             </li>
           ))}
         </ol>
@@ -350,6 +479,7 @@ function DictationHabits({ viewOnly }: { viewOnly: boolean }) {
  * file, each clearable. */
 function ReviewCache({ viewOnly }: { viewOnly: boolean }) {
   const machines = useStore((s) => s.machines);
+  const cacheRev = useAi((s) => s.cacheRev);
   const [cache, setCache] = useState<AiCacheSummary>();
   const [open, setOpen] = useState<Record<string, AiCacheFile[] | 'loading'>>({});
   const [busy, setBusy] = useState(false);
@@ -363,7 +493,7 @@ function ReviewCache({ viewOnly }: { viewOnly: boolean }) {
   }, []);
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [load, cacheRev]);
   const groups = useMemo(() => {
     const map = new Map<
       string,
@@ -380,6 +510,17 @@ function ReviewCache({ viewOnly }: { viewOnly: boolean }) {
   }, [cache?.scopes]);
   const clear = async (req: Parameters<typeof aiApi.clearCache>[0]) => {
     if (viewOnly || busy) return;
+    // More than one file's explanations: they are made again, at a cost.
+    if (
+      req.scope !== 'file' &&
+      !(await confirmDialog({
+        title: t('ai.cache.clearTitle'),
+        message: t('ai.cache.clearMessage'),
+        confirm: t('ai.cache.clearConfirm'),
+        danger: true,
+      }))
+    )
+      return;
     setBusy(true);
     setNotice(undefined);
     try {
@@ -450,7 +591,36 @@ function ReviewCache({ viewOnly }: { viewOnly: boolean }) {
               const files = open[k];
               return (
                 <div key={k} className="ai-cache-repo">
-                  <div className="ai-cache-row">
+                  <div
+                    className="ai-cache-row"
+                    onContextMenu={(e) => {
+                      const explorer = serviceRegistry.peek(FileExplorerService);
+                      const entries: MenuEntry[] = [
+                        { label: t('ai.cache.copyPath'), icon: <Copy />, run: () => void copyWithFeedback(r.repo) },
+                        ...(explorer
+                          ? [
+                              {
+                                label: t('ai.cache.reveal'),
+                                icon: <FolderOpen />,
+                                run: () =>
+                                  explorer.openFolderInExplorer
+                                    ? explorer.openFolderInExplorer(g.machine, r.repo)
+                                    : explorer.revealInExplorer(g.machine, r.repo),
+                              },
+                            ]
+                          : []),
+                        'sep',
+                        {
+                          label: t('ai.cache.clear'),
+                          icon: <Trash2 />,
+                          danger: true,
+                          disabled: viewOnly || busy,
+                          run: () => void clear({ scope: 'repo', machine: g.machine, repo: r.repo }),
+                        },
+                      ];
+                      openMenu(e, entries);
+                    }}
+                  >
                     <button
                       type="button"
                       className="icon sm ghost"
@@ -476,7 +646,35 @@ function ReviewCache({ viewOnly }: { viewOnly: boolean }) {
                   {files === 'loading' && <div className="muted small ai-cache-file">{t('ai.running')}</div>}
                   {Array.isArray(files) &&
                     files.map((f) => (
-                      <div key={f.path} className="ai-cache-row ai-cache-file">
+                      <div
+                        key={f.path}
+                        className="ai-cache-row ai-cache-file"
+                        onContextMenu={(e) => {
+                          const full = r.repo.endsWith('/') ? `${r.repo}${f.path}` : `${r.repo}/${f.path}`;
+                          const explorer = serviceRegistry.peek(FileExplorerService);
+                          const entries: MenuEntry[] = [
+                            { label: t('ai.cache.copyPath'), icon: <Copy />, run: () => void copyWithFeedback(full) },
+                            ...(explorer
+                              ? [
+                                  {
+                                    label: t('ai.cache.openFile'),
+                                    icon: <FolderOpen />,
+                                    run: () => void explorer.openEditor(g.machine, full),
+                                  },
+                                ]
+                              : []),
+                            'sep',
+                            {
+                              label: t('ai.cache.clear'),
+                              icon: <Trash2 />,
+                              danger: true,
+                              disabled: viewOnly || busy,
+                              run: () => void clear({ scope: 'file', machine: g.machine, repo: r.repo, path: f.path }),
+                            },
+                          ];
+                          openMenu(e, entries);
+                        }}
+                      >
                         <span className="ellipsis" title={f.path}>
                           {f.path}
                         </span>
@@ -502,7 +700,7 @@ function ReviewCache({ viewOnly }: { viewOnly: boolean }) {
   );
 }
 
-function Usage({ range, onRange }: { range: UsageRange; onRange(r: UsageRange): void }) {
+function Usage({ range }: { range: UsageRange }) {
   const providers = useProviders((s) => s.providers);
   const [usage, setUsage] = useState<AiUsageResponse>();
   useEffect(() => {
@@ -519,23 +717,7 @@ function Usage({ range, onRange }: { range: UsageRange; onRange(r: UsageRange): 
   };
   return (
     <section className="ai-settings-block">
-      <div className="ai-settings-head">
-        <h4 className="settings-group">{t('ai.usage.title')}</h4>
-        <div className="segmented sm" role="radiogroup" aria-label={t('ai.usage.range')}>
-          {RANGES.map((r) => (
-            <button
-              key={r}
-              type="button"
-              role="radio"
-              aria-checked={range === r}
-              className={range === r ? 'on' : ''}
-              onClick={() => onRange(r)}
-            >
-              {t(`ai.usage.range.${r}` as MessageKey)}
-            </button>
-          ))}
-        </div>
-      </div>
+      <h4 className="settings-group">{t('ai.usage.title')}</h4>
       <div className="ai-usage-kpis">
         <Kpi label={t('ai.usage.requests')} value={String(usage?.totals.requests ?? 0)} />
         <Kpi label={t('ai.usage.tokens')} value={formatTokensCount((usage?.totals.inputTokens ?? 0) + (usage?.totals.outputTokens ?? 0))} />

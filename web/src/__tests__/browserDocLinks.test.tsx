@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // A web link clicked in a document of a machine (markdown/MarkdownBody.tsx)
 // opens as one Cmd/Ctrl+clicked in that machine's terminals does
@@ -13,12 +13,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+// The desktop app's transcript menu, find, links and machines' images.
+import '../desktopHosts';
 
 const shell = vi.hoisted(() => ({ current: undefined as undefined | { browser?: object } }));
-vi.mock('../shell', () => ({
-  get desktopShell() {
-    return shell.current;
-  },
+vi.mock('../host/desktop/bridge', () => ({
+  readDesktopShell: () => shell.current,
 }));
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
@@ -35,7 +35,7 @@ import { PluginPane } from '../components/PluginPane';
 import { Markdown } from '../markdown/Markdown';
 import { t } from '../i18n';
 import { FakeHub, settle } from './fakeTerms';
-import { click, fakeBrowserApi, flush, json } from './browserHarness';
+import { click, createFakeDesktopHost, fakeBrowserApi, flush, json, type FakeDesktopHost } from './browserHarness';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -43,6 +43,7 @@ let hub: FakeHub;
 let open: ReturnType<typeof vi.spyOn>;
 let host: HTMLDivElement;
 let root: Root;
+let desktop: FakeDesktopHost | undefined;
 const views = () => L.pluginViews(hub.model.layout('a')!.workspaces[0], 'browser', 'page').map((v) => v.view);
 const set = (key: string, value: unknown) =>
   useSettings.setState((s) => ({ values: { ...s.values, [key]: { value, source: 'global' } } }) as Partial<typeof s>);
@@ -79,7 +80,6 @@ async function mountView(): Promise<Root> {
   await flush();
   return r;
 }
-const iframe = () => document.querySelector<HTMLIFrameElement>('.browser-layer iframe');
 const askButton = () => [...document.querySelectorAll('button')].find((b) => b.textContent === t('browser.askForward'));
 
 async function show(base?: { m: string; dir: string }) {
@@ -100,6 +100,8 @@ async function press(text: string): Promise<boolean> {
 
 beforeEach(async () => {
   shell.current = undefined;
+  desktop = createFakeDesktopHost();
+  desktop.install();
   resetFrames();
   open = vi.spyOn(window, 'open').mockReturnValue(null);
   definePlugins([browserPlugin]);
@@ -128,6 +130,8 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  desktop?.uninstall();
+  desktop = undefined;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   definePlugins([]);
@@ -161,7 +165,7 @@ describe('a web link of a machine’s document', () => {
       expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(['GET /api/p/browser/forwards']);
       expect(document.querySelector('[data-testid="browser-ask"]')?.textContent).toContain(t('browser.ask', { machine: 'a', port: 2375 }));
       expect(document.querySelector<HTMLInputElement>('.browser-address')?.value).toBe('http://localhost:2375/containers/json');
-      expect(iframe()).toBeNull();
+      expect(desktop!.browserCreates).toEqual([]);
       // The user's word makes it.
       await click(askButton());
       await flush();
@@ -169,7 +173,7 @@ describe('a web link of a machine’s document', () => {
       expect(calls.filter((c) => c.method === 'POST').map((c) => [c.url, c.body])).toEqual([
         ['/api/m/a/p/browser/forwards', { port: 2375 }],
       ]);
-      expect(iframe()?.getAttribute('src')).toBe('http://localhost:2375/containers/json');
+      expect(desktop!.browserCreates.at(-1)?.url).toBe('http://localhost:2375/containers/json');
     } finally {
       act(() => pane.unmount());
     }
@@ -186,7 +190,7 @@ describe('a web link of a machine’s document', () => {
     const pane = await mountView();
     try {
       expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(['GET /api/p/browser/forwards', 'POST /api/m/a/p/browser/forwards']);
-      expect(iframe()?.getAttribute('src')).toBe('http://localhost:41000/x');
+      expect(desktop!.browserCreates.at(-1)?.url).toBe('http://localhost:41000/x');
       expect(askButton()).toBeUndefined();
       // Using it is not asking for it.
       expect(forwardGranted('a', 3000)).toBe(false);

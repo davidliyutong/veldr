@@ -9,30 +9,54 @@
 // menu copies the hash or opens the graph pane there.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, GitGraph, Tag as TagIcon } from 'lucide-react';
-import { openMenu } from '../../contextMenu';
+import { ChevronDown, ChevronRight, GitBranch, GitCommitHorizontal, GitGraph, Tag as TagIcon } from 'lucide-react';
+import { RefBadge } from './RefBadge';
+import { openMenu, type MenuEntry } from '../../contextMenu';
 import { t } from '../../i18n';
 import { useSize } from '../../lib/sizes';
 import { useScrollView, visibleRange } from '../../lib/windowed';
 import { useSectionOpen } from '../../components/tree';
-import { gitApi, errorText, type Change, type Commit, type Ref } from './api';
-import { appendCommits, layoutGraph, newPaging, type Paging } from './graph';
+import { useStore } from '../../state/store';
+import { gitApi, errorText, type Change, type Commit } from './api';
+import { layoutGraph } from './graph';
 import { GraphCell, laneColor } from './GraphCell';
-import { ago, badgesOf, folderOf, leafName, letterColor, type Badge } from './shared';
+import { HISTORY_MAX_BADGES, badgeSummary, menuAnchorOf, refOverflowEntries, splitBadges, useGitLog } from './logModel';
+import { ago, folderOf, leafName, letterColor, type Badge } from './shared';
 import { FileIcon } from '../../fileIcons';
-import { copy, openDiff, openGraph, short } from './ops';
+import { checkoutRemote, copy, deleteTag, openDiff, openGraph, short } from './ops';
+import { remoteOf } from './pickers';
+import { changedFileEntries, commitEntries } from './commitMenu';
 import { panelMemory, useKept } from './memory';
+import { repoKey, runGit, useGit } from './state';
+import { DragClass } from '../../drag';
+import { EmptyState, ErrorState, Segmented } from '../../ui';
 
 /** The commits of a page. */
 export const PAGE = 200;
-/** The most commits the first page reads again (the machine's largest page). */
-const MAX_RELOAD = 1000;
 /** A lane's width in pixels. */
 const LANE = 12;
 const HEIGHT_KEY = 'git.historyHeight';
 /** Where earlier versions kept whether the history is open: the default
  * of its section's state (section.git.history). */
 const OPEN_KEY = 'git.historyOpen';
+/** Persisted branch scope ('all' | 'current') and remote-tracking toggle. */
+export const HISTORY_SCOPE_KEY = 'git.historyScope';
+export const HISTORY_REMOTES_KEY = 'git.historyRemotes';
+
+export type HistoryScope = 'all' | 'current';
+
+/** Remembers which filter produced each repository's cached panelMemory.history
+ * so changing scope while unmounted never flashes commits from another scope. */
+const memoryFilter = new Map<string, string>();
+
+function loadScope(): HistoryScope {
+  return stored<unknown>(HISTORY_SCOPE_KEY, 'all') === 'current' ? 'current' : 'all';
+}
+
+function loadRemotes(): boolean {
+  const v = stored<unknown>(HISTORY_REMOTES_KEY, true);
+  return typeof v === 'boolean' ? v : true;
+}
 
 function stored<T>(key: string, fallback: T): T {
   try {
@@ -59,76 +83,61 @@ type Line =
  * again when it moves. */
 export function History({ m, root, version, branch, head }: { m: string; root: string; version: number; branch?: string; head?: string }) {
   const rowH = useSize('row');
+  const viewOnly = useStore((s) => s.viewOnly);
+  const remoteNames = useGit((s) => s.repos[repoKey(m, root)]?.info?.remotes);
   // Kept as the panel's sections are (components/tree useSectionOpen).
   const [open, setOpen] = useSectionOpen('git.history', stored(OPEN_KEY, true));
   const [height, setHeight] = useState(() => stored<number | undefined>(HEIGHT_KEY, undefined));
+  const [scope, setScope] = useState<HistoryScope>(loadScope);
+  const [remotes, setRemotes] = useState<boolean>(loadRemotes);
+  const logScopeKey = `${m}\u0000${root}\u0000${scope}\u0000${scope === 'all' ? remotes : ''}`;
   // The list, the commit opened and the scroll position are kept while the
-  // panel is away (memory.ts): shown again at once, then read again.
+  // panel is away (memory.ts): shown again at once if the filter matches, then
+  // read again.
   const mem = panelMemory(m, root);
-  const [commits, setCommits] = useState<Commit[]>(() => mem.history?.commits ?? []);
-  const [refs, setRefs] = useState<Ref[]>(() => mem.history?.refs ?? []);
-  const [more, setMore] = useState(() => mem.history?.more ?? false);
-  const [error, setError] = useState<string>();
+  const memMatches = memoryFilter.get(`${m}\u0000${root}`) === logScopeKey;
   const [expanded, setExpanded] = useKept(m, root, 'opened');
   const [files, setFiles] = useState<{ hash: string; files?: Change[]; error?: string } | undefined>(() =>
     mem.openedFiles && mem.openedFiles.hash === expanded ? mem.openedFiles : undefined,
   );
-  const scroll = useScrollView();
+  const scroll = useScrollView(0, rowH, 10);
   const list = useRef<HTMLDivElement>(null);
   const section = useRef<HTMLElement>(null);
-  // The list's paging, replaced when the first page is read again: an
-  // answer for an earlier one is dropped. The list kept is read again as
-  // long as it was.
-  const page = useRef<Paging>({ ...newPaging(), next: mem.history?.commits.length ?? 0 });
+
+  const log = useGitLog({
+    m,
+    repo: root,
+    version,
+    enabled: open,
+    pageSize: PAGE,
+    scopeKey: logScopeKey,
+    branches: scope === 'current' ? ['HEAD'] : undefined,
+    fetchRemotes: scope === 'all' && remotes,
+    badgeRemotes: remotes,
+    branch,
+    head,
+    initial: memMatches && mem.history ? { ...mem.history, loaded: true } : undefined,
+    onScopeChange: () => {
+      panelMemory(m, root).historyScroll = 0;
+      if (list.current) list.current.scrollTop = 0;
+    },
+    // On an unborn branch, HEAD points to no commit yet: show an empty list cleanly.
+    onBadRef: () => (scope === 'current' ? 'empty' : undefined),
+  });
+  const { commits, refs, more, loaded, error, badges, loadMore } = log;
+
   useEffect(() => {
+    memoryFilter.set(`${m}\u0000${root}`, logScopeKey);
     panelMemory(m, root).history = { commits, refs, more };
-  }, [m, root, commits, refs, more]);
+  }, [m, root, logScopeKey, commits, refs, more]);
 
-  // The first page (as many commits as were loaded, up to MAX_RELOAD),
-  // again whenever the refs changed.
-  const pageAbort = useRef<AbortController | undefined>(undefined);
-  useEffect(() => {
-    if (!open) return;
-    pageAbort.current?.abort();
-    const ac = new AbortController();
-    pageAbort.current = ac;
-    const pg = newPaging();
-    const limit = Math.min(MAX_RELOAD, Math.max(PAGE, page.current.next));
-    page.current = pg;
-    gitApi
-      .log(m, root, { limit, signal: ac.signal })
-      .then((l) => {
-        if (page.current !== pg || ac.signal.aborted) return;
-        pg.next = l.commits.length;
-        pg.ready = true;
-        setCommits(l.commits);
-        setRefs(l.refs ?? []);
-        setMore(l.more);
-        setError(undefined);
-      })
-      .catch((e) => page.current === pg && !ac.signal.aborted && setError(errorText(e)));
-    return () => ac.abort();
-  }, [m, root, version, open]);
-
-  const loadMore = async () => {
-    const pg = page.current;
-    if (!more || !pg.ready || pg.loading || pg.failed) return;
-    pg.loading = true;
-    const signal = pageAbort.current?.signal;
-    try {
-      const l = await gitApi.log(m, root, { skip: pg.next, limit: PAGE, signal });
-      if (page.current !== pg || signal?.aborted) return;
-      pg.next += l.commits.length;
-      setCommits((c) => appendCommits(c, l.commits));
-      setMore(l.more && l.commits.length > 0);
-    } catch (e) {
-      if (page.current !== pg || signal?.aborted) return;
-      // Not asked again until the list is read again.
-      pg.failed = true;
-      setError(errorText(e));
-    } finally {
-      pg.loading = false;
-    }
+  const updateScope = (next: HistoryScope) => {
+    setScope(next);
+    store(HISTORY_SCOPE_KEY, next);
+  };
+  const updateRemotes = (next: boolean) => {
+    setRemotes(next);
+    store(HISTORY_REMOTES_KEY, next);
   };
 
   // A commit's files, under it (a commit never changes: those kept are
@@ -153,7 +162,6 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
   }, [m, root, expanded]);
 
   const graph = useMemo(() => layoutGraph(commits), [commits]);
-  const badges = useMemo(() => badgesOf(refs, branch, head, true), [refs, branch, head]);
   const lines = useMemo(() => {
     const out: Line[] = [];
     commits.forEach((c, i) => {
@@ -192,19 +200,59 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
     const startH = list.current?.parentElement?.clientHeight ?? 0;
     const max = (panel?.clientHeight ?? 600) - 4 * rowH;
     let h = startH;
-    document.body.classList.add('resizing-row');
+    document.body.classList.add(DragClass.ResizingRow);
     const move = (e: PointerEvent) => {
       h = Math.max(2 * rowH, Math.min(max, startH - (e.clientY - start)));
       setHeight(h);
     };
     const up = () => {
-      document.body.classList.remove('resizing-row');
+      document.body.classList.remove(DragClass.ResizingRow);
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
       store(HEIGHT_KEY, h);
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
+  };
+
+  const refActions = (b: Badge): MenuEntry[] => {
+    if (b.kind === 'branch') {
+      return [
+        {
+          label: t('git.graph.checkoutBranch', { branch: b.name }),
+          disabled: viewOnly || b.current,
+          run: () => void runGit(m, root, 'checkout', { name: b.name }),
+        },
+        { label: t('git.graph.copyName'), run: () => copy(b.name) },
+        { label: t('git.openGraph'), run: () => void openGraph(m, root) },
+      ];
+    }
+    if (b.kind === 'remote') {
+      const remote = remoteOf(b.name, remoteNames ?? []);
+      return [
+        {
+          label: t('git.graph.checkoutRemote', { branch: b.name }),
+          disabled: viewOnly,
+          run: () => void checkoutRemote(m, root, b.name, remote),
+        },
+        { label: t('git.graph.copyName'), run: () => copy(b.name) },
+      ];
+    }
+    if (b.kind === 'tag') {
+      return [
+        { label: t('git.graph.checkout'), disabled: viewOnly, run: () => void runGit(m, root, 'checkout', { rev: b.name }) },
+        { label: t('git.tag.delete'), danger: true, disabled: viewOnly, run: () => void deleteTag(m, root, b.name) },
+        { label: t('git.graph.copyName'), run: () => copy(b.name) },
+      ];
+    }
+    return [{ label: t('git.graph.copyName'), run: () => copy(b.name) }];
+  };
+
+  const refIcon = (b: Badge) => (b.kind === 'tag' ? <TagIcon /> : b.kind === 'head' ? <GitCommitHorizontal /> : <GitBranch />);
+
+  const openRefOverflow = (e: React.MouseEvent<HTMLButtonElement>, all: readonly Badge[]) => {
+    e.stopPropagation();
+    openMenu(menuAnchorOf(e), refOverflowEntries(all, { actionsFor: refActions, iconFor: refIcon }));
   };
 
   const [first, last] = visibleRange(lines.length, rowH, scroll.top, scroll.height || 600, 10);
@@ -217,7 +265,8 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
 
   const commitRow = (c: Commit, i: number, top: number) => {
     const row = graph.rows[i];
-    const b = badges.get(c.hash) ?? [];
+    const allBadges = badges.get(c.hash) ?? [];
+    const { visible, overflow } = splitBadges(allBadges, HISTORY_MAX_BADGES);
     const isOpen = c.hash === expanded;
     return (
       <div
@@ -228,18 +277,35 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
         onClick={() => setExpanded(isOpen ? undefined : c.hash)}
         onContextMenu={(e) => {
           e.preventDefault();
-          openMenu(e, [
-            { label: t('git.graph.copyHash'), run: () => copy(c.hash) },
-            { label: t('git.openGraph'), run: () => void openGraph(m, root) },
-          ]);
+          openMenu(
+            e,
+            commitEntries(m, root, c, {
+              viewOnly,
+              current: branch,
+              head,
+              more: [{ label: t('git.graph.showInGraph'), run: () => void openGraph(m, root, c.hash) }],
+            }),
+          );
         }}
       >
         <GraphCell row={row} width={lanes} height={rowH} lane={LANE} kind={c.hash === head ? 'head' : 'commit'} />
         <span className="git-history-subject ellipsis">{c.subject}</span>
-        {b.slice(0, 2).map((x) => (
-          <RefBadge key={x.kind + x.name} b={x} color={laneColor(row?.color ?? 0)} />
+        {visible.map((x) => (
+          <RefBadge key={x.kind + x.name} b={x} color={laneColor(row?.color ?? 0)} onContextMenu={(e) => openMenu(e, refActions(x))} />
         ))}
-        {b.length > 2 && <span className="tag">+{b.length - 2}</span>}
+        {overflow.length > 0 && (
+          <button
+            type="button"
+            className="git-ref-more"
+            aria-label={t('git.refs.more', { n: allBadges.length })}
+            aria-haspopup="menu"
+            title={t('git.refs.moreTitle', { n: overflow.length, refs: badgeSummary(overflow) })}
+            onClick={(e) => openRefOverflow(e, allBadges)}
+            onContextMenu={(e) => openRefOverflow(e, allBadges)}
+          >
+            +{overflow.length}
+          </button>
+        )}
         <span className="git-history-meta">{ago(c.date)}</span>
       </div>
     );
@@ -247,15 +313,16 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
 
   const fileRow = (l: Extract<Line, { kind: 'file' }>, top: number) => {
     const f = l.f;
+    const openChanges = () =>
+      void openDiff(m, { repo: root, path: f.path, orig: f.orig, mode: 'commit', rev: l.hash, parent: l.multi ? 1 : undefined });
     return (
       <div
         key={`${l.hash}:${f.path}`}
         className="git-history-file"
         style={{ top, height: rowH }}
         title={f.orig ? `${f.orig} → ${f.path}` : f.path}
-        onClick={() =>
-          void openDiff(m, { repo: root, path: f.path, orig: f.orig, mode: 'commit', rev: l.hash, parent: l.multi ? 1 : undefined })
-        }
+        onClick={openChanges}
+        onContextMenu={(e) => openMenu(e, changedFileEntries(m, root, f.path, { openChanges, deleted: f.status === 'D' }))}
       >
         <GraphCell row={graph.rows[l.i]} width={lanes} height={rowH} lane={LANE} through />
         <FileIcon name={leafName(f.path)} kind="file" />
@@ -290,7 +357,26 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
       </div>
       {open && (
         <div className="git-history-body" style={height ? { height } : undefined}>
-          {error && <div className="callout error">{error}</div>}
+          <div className="git-history-bar" role="toolbar" aria-label={t('git.history.filter')}>
+            <Segmented<HistoryScope>
+              size="sm"
+              aria-label={t('git.history.scope')}
+              value={scope}
+              onChange={updateScope}
+              options={[
+                { value: 'all', label: t('git.history.allBranches'), title: t('git.history.allBranchesTitle') },
+                {
+                  value: 'current',
+                  label: t('git.history.currentBranch'),
+                  title: branch ? t('git.history.currentBranchName', { branch }) : t('git.history.currentBranchTitle'),
+                },
+              ]}
+            />
+            <label className="small git-check git-history-remotes" title={t('git.history.remotesTitle')}>
+              <input type="checkbox" checked={remotes} onChange={(e) => updateRemotes(e.target.checked)} /> {t('git.history.remotes')}
+            </label>
+          </div>
+          {error && <ErrorState>{error}</ErrorState>}
           <div
             className="git-history-list"
             ref={setList}
@@ -299,32 +385,26 @@ export function History({ m, root, version, branch, head }: { m: string; root: s
               scroll.onScroll(e);
             }}
           >
-            <div style={{ position: 'relative', height: lines.length * rowH }}>
-              {lines.slice(first, last).map((l, k) => {
-                const top = (first + k) * rowH;
-                if (l.kind === 'commit') return commitRow(commits[l.i], l.i, top);
-                if (l.kind === 'file') return fileRow(l, top);
-                return (
-                  <div key={`note:${first + k}`} className="git-history-file muted" style={{ top, height: rowH }}>
-                    <GraphCell row={graph.rows[l.i]} width={lanes} height={rowH} lane={LANE} through />
-                    {l.text}
-                  </div>
-                );
-              })}
-            </div>
+            {loaded && !error && commits.length === 0 ? (
+              <EmptyState>{t('git.noCommits')}</EmptyState>
+            ) : (
+              <div style={{ position: 'relative', height: lines.length * rowH }}>
+                {lines.slice(first, last).map((l, k) => {
+                  const top = (first + k) * rowH;
+                  if (l.kind === 'commit') return commitRow(commits[l.i], l.i, top);
+                  if (l.kind === 'file') return fileRow(l, top);
+                  return (
+                    <div key={`note:${first + k}`} className="git-history-file muted" style={{ top, height: rowH }}>
+                      <GraphCell row={graph.rows[l.i]} width={lanes} height={rowH} lane={LANE} through />
+                      {l.text}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}
     </section>
-  );
-}
-
-/** A branch or tag at a commit, in its lane's color. */
-function RefBadge({ b, color }: { b: Badge; color: string }) {
-  return (
-    <span className={`git-ref ${b.kind} ${b.current ? 'current' : ''}`} style={{ '--ref': color } as React.CSSProperties} title={b.name}>
-      {b.kind === 'tag' && <TagIcon />}
-      <span className="ellipsis">{b.name}</span>
-    </span>
   );
 }

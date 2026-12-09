@@ -7,10 +7,11 @@ import type { Hono, MiddlewareHandler } from 'hono';
 import type { Logger } from '#shared/lib/log.ts';
 import type { Header } from '#shared/proto/agentproto/index.ts';
 import type { Protocol } from '#shared/proto/protocol.ts';
+import type { Caller } from './access/caller.ts';
 import type { Audit } from './audit.ts';
 import type { CallOptions } from './agent.ts';
 import type { Module as SettingsModule, Settings } from './config/settings/index.ts';
-import type { Client, Env } from './http/env.ts';
+import type { Client, Ctx, Env } from './http/env.ts';
 import type { Machine } from './machines/machine.ts';
 import type { Machines } from './machines/manager.ts';
 import type { AgentStream } from './machines/transport/session.ts';
@@ -26,12 +27,6 @@ export interface FeatureDef {
   toggle?: string | false;
   /** Off unless the user turns it on. */
   defaultOff?: boolean;
-  /** Its content runs on the UI's own origin (VS Code's windows), where its
-   * scripts reach whatever the page reaches. Browsers then have a switch of
-   * their own, plugins.<id>.browser, off by default, which a browser user
-   * sets only after accepting that risk; the toggle is the desktop app's
-   * switch. */
-  browserRisk?: boolean;
   /** Its settings and sections. */
   settings?: SettingsModule;
   /** The prefix of its audit events (the id by default). */
@@ -41,12 +36,18 @@ export interface FeatureDef {
 
 export const defineFeature = (d: FeatureDef): FeatureDef => d;
 
-/** The setting that turns f on for client c; undefined for a feature that
- * is always on. */
-export function enableSetting(f: FeatureDef, c: Client): string | undefined {
+/** The setting that turns f on; undefined for a feature that is always on. */
+export function enableSetting(f: FeatureDef, _c?: Client): string | undefined {
   if (f.toggle === false) return undefined;
-  if (f.browserRisk && c === 'browser') return `plugins.${f.id}.browser`;
   return f.toggle ?? `plugins.${f.id}.enabled`;
+}
+
+export interface ServiceOptions {
+  /** When true, the kernel runs the service only while the feature is enabled:
+   * it waits without starting when disabled at startup, aborts its child
+   * AbortSignal and awaits clean shutdown when toggled off, and spawns it
+   * again with a fresh AbortController when toggled back on. */
+  whileEnabled?: boolean;
 }
 
 export interface FeatureContext {
@@ -81,10 +82,18 @@ export interface FeatureContext {
   /** Refuses a request below operate, without an audit record of its
    * own (the handler audits what it does). */
   readonly writable: MiddlewareHandler<Env>;
+  /** The request's caller for a channel the request opens (a WebSocket
+   * whose messages name machines): its level on a machine now and the
+   * changes of the grants (access/caller.ts). c.var.level is the request's,
+   * fixed when it arrived, and names no machine. */
+  caller(c: Ctx): Caller;
   /** Drops what every feature keeps for a removed machine (onForget). */
   forget(machine: string): void;
 
-  /** Sends data to every page as {t: "plugin", plugin: <id>, m, data}. */
+  /** Sends data as {t: "plugin", plugin: <id>, m, data} to every page whose
+   * caller may read the feature's routes of machine m, or with no machine
+   * its routes of the hub's own, as a request to them would be let through
+   * (grants, tags, device class; access/caller.ts mayHear). */
   broadcast(data: unknown, machine?: string): void;
 
   /** Calls an action of a protocol on a machine (kernel/agent.ts). */
@@ -110,9 +119,17 @@ export interface FeatureContext {
    * header); while the feature is off they fail with plugin_disabled. */
   agentStream(op: string, serve: (m: Machine, conn: AgentStream, h: Header) => void): void;
 
-  /** Runs fn while the hub runs, whether the feature is on or off (it
-   * checks enabledFor itself); signal ends it. */
-  service(name: string, fn: (signal: AbortSignal) => Promise<void>): void;
+  /** Runs fn whenever the feature's enable setting transitions between enabled
+   * and disabled (no-op for always-on features). Returns an unsubscribe
+   * function; remaining listeners are cleaned up on hub shutdown. */
+  onEnabledChange(fn: (enabled: boolean) => void): () => void;
+
+  /** Runs fn while the hub runs. By default it runs whether the feature is on
+   * or off (it checks enabledFor itself); with opts.whileEnabled, the kernel
+   * runs fn only while the feature is enabled, aborting its signal and
+   * awaiting clean shutdown on disable and respawning with a fresh signal on
+   * re-enable. */
+  service(name: string, fn: (signal: AbortSignal) => Promise<void>, opts?: ServiceOptions): void;
 
   /** Runs fn when the user removes a machine (whether the feature is on or
    * off), so that an id that comes back later inherits nothing. */

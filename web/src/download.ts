@@ -11,20 +11,25 @@
 // (components/Downloads.tsx) shows progress, speed and the result, and can
 // cancel it ("download.cancel"). The history of finished downloads is kept
 // per browser (the last HISTORY_MAX, in localStorage; names and paths, no
-// contents).
+// contents). In the desktop app the shell also sees where each finished
+// download was saved on this computer (host downloads port): the panel then
+// shows it in the file manager or opens it, by its id.
 
-import { desktopShell } from './shell';
+import { create } from 'zustand';
+import { host, hostCaps, hostMode, type DownloadSaved } from './host';
 import { downloadUrl } from './lib/files';
 import { frameOfWindow } from './codeFrames';
 import { useStore } from './state/store';
 import { conn } from './lib/conn';
-import { hasMessage, t } from './i18n';
+import { t } from './i18n';
+import { codeText, errorText, plainFailure, request } from './lib/api';
 import { Speed, transferList } from './transferList';
 
 /** Whether files of machine m can be downloaded from this page: not the
- * desktop app's own machine, whose files are already on this computer. */
+ * desktop app's own machine (with its built-in hub), whose files are
+ * already on this computer. */
 export function canDownload(m: string): boolean {
-  return !(desktopShell && useStore.getState().machines[m]?.kind === 'local');
+  return !(hostMode() === 'local' && useStore.getState().machines[m]?.kind === 'local');
 }
 
 export type DownloadStatus = 'starting' | 'downloading' | 'done' | 'failed' | 'cancelled';
@@ -89,10 +94,10 @@ const live = new Map<string, Live>();
 
 const find = list.find;
 
-/** The message for a failure's code. */
+/** The message for a failure's code (downloads.error.<code>, then the
+ * common ones). */
 export function downloadError(code?: string): string {
-  const key = `downloads.error.${code}`;
-  return code && hasMessage(key) ? t(key) : t('transfers.failed');
+  return code ? codeText(code, 'downloads.error') : t('transfers.failed');
 }
 
 /** Moves a download to the history. */
@@ -108,8 +113,17 @@ function end(id: string, p: Pick<Download, 'status'> & Partial<Download>) {
   entry.speed = entry.status === 'done' && ended > x.started ? (entry.sent * 1000) / (ended - x.started) : 0;
   if (entry.status === 'done') entry.size = entry.sent;
   list.archive(entry);
+  // The browser finishes writing the file a moment after the hub has sent it.
+  if (entry.status === 'done' && hostCaps().downloads) for (const ms of SAVED_RETRY_MS) setTimeout(() => void refreshSaved(), ms);
   if (entry.status === 'failed')
-    useStore.getState().toast(t('download.failed', { name: entry.name, error: downloadError(entry.error) }), undefined, undefined, 'error');
+    useStore
+      .getState()
+      .toast(
+        t('download.failed', { name: entry.name, error: downloadError(entry.error) }),
+        { label: t('transfers.show'), run: () => useDownloads.getState().setPanel(true) },
+        undefined,
+        'error',
+      );
 }
 
 /** An id the hub accepts (backend/features/files), random enough
@@ -236,6 +250,8 @@ export const forgetDownload = list.forget;
 
 export const clearDownloadHistory = list.clear;
 
+export const restoreDownloadHistory = list.restore;
+
 /** Received and total bytes of the active downloads; total is undefined
  * while one of them has no size. */
 export function downloadsProgress(active: Download[]): { sent: number; size?: number } {
@@ -254,10 +270,10 @@ export function downloadsProgress(active: Download[]): { sent: number; size?: nu
 export async function downloadPath(m: string, path: string) {
   const name = path.split('/').pop() || path;
   try {
-    const r = await fetch(downloadUrl(m, [path]), { method: 'HEAD' });
-    if (!r.ok) throw new Error(r.status === 404 ? 'not found' : r.statusText || `HTTP ${r.status}`);
+    const r = await request(downloadUrl(m, [path]), { method: 'HEAD' });
+    if (!r.ok) throw plainFailure(r);
   } catch (e) {
-    useStore.getState().toast(t('download.failed', { name, error: (e as Error).message }), undefined, undefined, 'error');
+    useStore.getState().toast(t('download.failed', { name, error: errorText(e) }), undefined, undefined, 'error');
     return;
   }
   startDownload(m, [path]);
@@ -273,4 +289,45 @@ export function bridgeDownload(m: string, paths: string[], window?: string) {
     m,
     paths.filter((p) => typeof p === 'string'),
   );
+}
+
+// ---- where downloads were saved on this computer (desktop app) ----
+
+/** When a finished download is asked about again: the browser may still be
+ * moving it into place when the hub reports it sent. */
+const SAVED_RETRY_MS = [800, 3000];
+
+/** The finished downloads the desktop shell saw saved and still finds
+ * there, by id: their path on this computer and whether they may be opened
+ * (a program is only shown). Empty outside the desktop app. */
+export const useSavedDownloads = create<Record<string, Omit<DownloadSaved, 'id'>>>(() => ({}));
+
+/** Asks the shell where the finished downloads are now. */
+export async function refreshSaved(): Promise<void> {
+  if (!hostCaps().downloads) return;
+  const ids = useDownloads
+    .getState()
+    .history.filter((x) => x.status === 'done')
+    .map((x) => x.id);
+  const saved = ids.length ? await host().downloads.saved(ids) : [];
+  useSavedDownloads.setState(Object.fromEntries(saved.map((x) => [x.id, { path: x.path, open: x.open }])), true);
+}
+
+/** Shows a finished download in the system's file manager. */
+export async function revealDownload(id: string): Promise<void> {
+  const r = await host().downloads.reveal(id);
+  if (r !== 'shown') savedProblem(r);
+}
+
+/** Opens a finished download with its default application; a program is
+ * shown in the file manager instead. */
+export async function openDownload(id: string): Promise<void> {
+  const r = await host().downloads.open(id);
+  if (r === 'program') useStore.getState().toast(t('downloads.programShown'));
+  else if (r !== 'opened') savedProblem(r);
+}
+
+function savedProblem(r: 'unknown' | 'missing' | 'failed') {
+  useStore.getState().toast(t(`downloads.saved.${r}`), undefined, undefined, 'error');
+  void refreshSaved();
 }

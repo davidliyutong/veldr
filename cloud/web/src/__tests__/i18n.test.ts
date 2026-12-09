@@ -1,0 +1,66 @@
+import { describe, expect, it } from 'vitest';
+import { ApiError } from '../api/client.ts';
+import { APP_NAME, APP_SLUG } from '../brand.ts';
+import { en, type MessageKey } from '../i18n/en.ts';
+import { detectLocale, formatErrorMessage, translate } from '../i18n/index.tsx';
+import { zhCN } from '../i18n/zh-CN.ts';
+import { resolveSafeRedirect } from '../pages/Login.tsx';
+
+function placeholders(str: string): string[] {
+  return Array.from(str.matchAll(/\{([a-zA-Z0-9_]+)\}/g), (m) => m[1]).sort();
+}
+
+const sourceModules = import.meta.glob<string>(['../**/*.ts', '../**/*.tsx', '!../brand.ts', '!../__tests__/**'], {
+  query: '?raw',
+  import: 'default',
+  eager: true,
+});
+
+describe('i18n parity and brand hygiene', () => {
+  it('has identical keys, non-empty strings, and matching placeholders between en and zh-CN', () => {
+    const enKeys = Object.keys(en).sort();
+    const zhKeys = Object.keys(zhCN).sort();
+    expect(zhKeys).toEqual(enKeys);
+
+    for (const key of enKeys as MessageKey[]) {
+      expect(en[key].trim().length, `empty en key: ${key}`).toBeGreaterThan(0);
+      expect(zhCN[key].trim().length, `empty zh-CN key: ${key}`).toBeGreaterThan(0);
+      expect(placeholders(zhCN[key]), `placeholder mismatch for ${key}`).toEqual(placeholders(en[key]));
+    }
+  });
+
+  it('detects locale and formats API errors in both languages', () => {
+    expect(detectLocale('zh-CN', ['en-US'])).toBe('zh-CN');
+    expect(detectLocale(null, ['zh-Hans-CN', 'en'])).toBe('zh-CN');
+    expect(detectLocale(null, ['fr-FR'])).toBe('en');
+
+    expect(translate('en', 'setup.title', { name: 'Demo Cloud' })).toBe('Set up Demo Cloud');
+    expect(translate('zh-CN', 'setup.title', { name: 'Demo Cloud' })).toBe('初始化 Demo Cloud');
+
+    expect(formatErrorMessage('en', new ApiError(401, 'invalid_credentials', 'bad'))).toBe('Wrong username or password.');
+    expect(formatErrorMessage('zh-CN', new ApiError(401, 'invalid_credentials', 'bad'))).toBe('用户名或密码错误。');
+    expect(formatErrorMessage('en', new ApiError(400, 'custom_backend_code', 'Custom fallback text'))).toBe('Custom fallback text');
+  });
+
+  it('contains zero hardcoded product name/slug outside brand.ts', () => {
+    const entries = Object.entries(sourceModules);
+    expect(entries.length).toBeGreaterThan(10);
+    const pattern = new RegExp(`\\b(${APP_SLUG}|${APP_NAME})\\b`, 'i');
+
+    for (const [file, content] of entries) {
+      const nonCommentLines = content
+        .split('\n')
+        .filter((line) => !/^\s*(\/\/|\/?\*)/.test(line))
+        .join('\n');
+      expect(pattern.test(nonCommentLines), `hardcoded product brand found in ${file}`).toBe(false);
+    }
+  });
+
+  it('blocks open redirects while allowing safe relative routes', () => {
+    expect(resolveSafeRedirect(null)).toEqual({ kind: 'internal', target: '/settings' });
+    expect(resolveSafeRedirect('/device?code=ABCD-EFGH')).toEqual({ kind: 'internal', target: '/device?code=ABCD-EFGH' });
+    expect(resolveSafeRedirect('//evil.example/phish')).toEqual({ kind: 'internal', target: '/settings' });
+    expect(resolveSafeRedirect('/\\evil.example')).toEqual({ kind: 'internal', target: '/settings' });
+    expect(resolveSafeRedirect('https://evil.example/steal')).toEqual({ kind: 'internal', target: '/settings' });
+  });
+});

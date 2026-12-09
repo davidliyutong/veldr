@@ -14,14 +14,24 @@ export interface PaneHandle extends ViewHandle {
   type(text: string): void;
   /** Pastes text; bracketed when the program asked for that. */
   paste(text: string): void;
+  /** Sends raw encoded bytes directly to the terminal stream. */
+  send?(bytes: Uint8Array): void;
+  /** Whether what is sent now reaches the program (false: it would be
+   * dropped, the pane not attached). */
+  canSend?(): boolean;
   /** Opens find, with the selected text as the query. */
   openFind(): void;
   /** The rows on screen as text (tests and the debug handle). */
   screenText(): string;
 }
 
+interface PaneWaiter {
+  fn: (h: ViewHandle) => void;
+  timer: ReturnType<typeof setTimeout>;
+}
+
 const panes = new Map<string, ViewHandle>();
-const waiting = new Map<string, Array<(h: ViewHandle) => void>>();
+const waiting = new Map<string, PaneWaiter[]>();
 
 const key = (m: string, pane: string) => `${m}\n${pane}`;
 const isTerminal = (h: ViewHandle | undefined): h is PaneHandle => !!h && 'paste' in h;
@@ -32,7 +42,10 @@ export function registerPane(m: string, pane: string, h: ViewHandle | PaneHandle
   panes.set(k, h);
   const w = waiting.get(k);
   waiting.delete(k);
-  for (const fn of w ?? []) fn(h);
+  for (const entry of w ?? []) {
+    clearTimeout(entry.timer);
+    entry.fn(h);
+  }
   return () => {
     if (panes.get(k) === h) panes.delete(k);
   };
@@ -45,21 +58,51 @@ export function paneHandle(m: string, terminal: string): PaneHandle | undefined 
 }
 
 /** Runs fn with a pane once it is on screen (a new pane mounts on the next
- * render); gives up after ms. */
-export function withView(m: string, pane: string, fn: (h: ViewHandle) => void, ms = 5000) {
+ * render); gives up after ms. Returns a cancel function. */
+export function withView(m: string, pane: string, fn: (h: ViewHandle) => void, ms = 5000): () => void {
   const h = panes.get(key(m, pane));
-  if (h) return fn(h);
+  if (h) {
+    fn(h);
+    return () => {};
+  }
   const k = key(m, pane);
-  const list = waiting.get(k) ?? [];
-  list.push(fn);
-  waiting.set(k, list);
-  setTimeout(() => {
+  const cancel = () => {
+    clearTimeout(entry.timer);
     const l = waiting.get(k);
     if (!l) return;
-    const rest = l.filter((x) => x !== fn);
+    const rest = l.filter((x) => x !== entry);
     if (rest.length) waiting.set(k, rest);
     else waiting.delete(k);
-  }, ms);
+  };
+  const entry: PaneWaiter = { fn, timer: setTimeout(cancel, ms) };
+  const list = waiting.get(k) ?? [];
+  list.push(entry);
+  waiting.set(k, list);
+  return cancel;
+}
+
+/** Runs fn with a terminal pane once it is on screen (a pane focused in another
+ * tab or workspace mounts on the next render); gives up after ms. Returns a
+ * cancel function. */
+export function withPane(m: string, terminal: string, fn: (h: PaneHandle) => void, ms = 5000): () => void {
+  return withView(
+    m,
+    terminal,
+    (h) => {
+      if (isTerminal(h)) fn(h);
+    },
+    ms,
+  );
+}
+
+/** Whether the keyboard was left where the user no longer sees it: with the
+ * page itself, in an element gone from the page, or in a pane not on screen
+ * (kept hidden while another tab, workspace or machine is shown, or under
+ * the settings tab). A pane shown then takes it; a field, dialog or editor
+ * on screen keeps it. */
+export function keyboardLeftBehind(a: Element | null): boolean {
+  if (!a || a === a.ownerDocument.body || a === a.ownerDocument.documentElement || !a.isConnected) return true;
+  return !!a.closest('.pane.kept, .tab-panes[hidden]');
 }
 
 /** A pane with changes that are not saved (an editor): its file's name, and

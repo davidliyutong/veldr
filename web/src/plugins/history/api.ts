@@ -4,12 +4,12 @@
 // checked before use: entries with a terminal's address and numbers, bytes
 // within the size of one generation.
 import { isAddress } from '../../term/layout';
-import { answer, failureOf, jsonBody, makeErrorText, PluginError } from '../../lib/pluginApi';
+import { answer, ApiError, ClientCode, failureOf, jsonBody, makeErrorText } from '../../lib/api';
 
 /** A failure with the hub's or the machine's code (bad_request, busy,
  * not_found, offline, bad_reply, transport; too_large and mismatch from
  * the page's own checks). */
-export class HistoryError extends PluginError {}
+export class HistoryError extends ApiError {}
 
 /** One generation of a terminal's snapshot (agentproto.HistorySnapshot). */
 export interface HistorySnapshot {
@@ -61,7 +61,7 @@ async function send(url: string, init?: RequestInit): Promise<Response> {
     return await fetch(url, { cache: 'no-store', ...init });
   } catch (e) {
     if (isAbortError(e, init?.signal)) throw e;
-    throw new HistoryError('network', e instanceof Error ? e.message : String(e));
+    throw new HistoryError(ClientCode.Network, e instanceof Error ? e.message : String(e));
   }
 }
 
@@ -172,9 +172,11 @@ export async function adoptHistory(m: string, from: string, to: string, signal?:
   return j?.adopted === true;
 }
 
-/** Removes every snapshot machine m keeps; how many terminals had any. */
-export async function clearHistory(m: string): Promise<number> {
-  const j = await answer<{ removed?: unknown }>(await send(base(m), { method: 'DELETE' }), fail);
+/** Removes snapshots machine m keeps (every terminal, or one terminal when given);
+ * how many terminals had any. */
+export async function clearHistory(m: string, terminal?: string): Promise<number> {
+  const url = terminal ? `${base(m)}?terminal=${encodeURIComponent(terminal)}` : base(m);
+  const j = await answer<{ removed?: unknown }>(await send(url, { method: 'DELETE' }), fail);
   return count(j?.removed) ?? 0;
 }
 

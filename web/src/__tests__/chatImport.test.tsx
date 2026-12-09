@@ -26,7 +26,8 @@ import { useStore } from '../state/store';
 import { useSettings } from '../settings';
 import { FakeHub, settle } from './fakeTerms';
 import type { MachineState } from '../lib/machine';
-import { setLocale } from '../i18n';
+import { setLocale, t } from '../i18n';
+import { isItem, useMenu } from '../contextMenu';
 import * as L from '../term/layout';
 import { allPlugins, definePlugins, TerminalHeaderActions } from '../plugins/registry';
 import type { PluginDef } from '../plugins/api';
@@ -102,6 +103,7 @@ class FakeChats {
       if (u.pathname === '/api/m/m/p/chat/new' && method === 'POST') return this.newAnswer();
       if (u.pathname === '/api/m/m/p/chat/chats' && method === 'GET') return ok({ chats: this.chats });
       if ((u.pathname === '/api/m/m/p/chat/archive' || u.pathname === '/api/m/m/p/chat/unarchive') && method === 'POST') return ok({});
+      if (u.pathname === '/api/m/m/p/chat/sessions/hide' && method === 'POST') return ok({ ok: true });
       return new Response('{"error":"unknown"}', { status: 404 });
     });
   }
@@ -183,9 +185,11 @@ async function render(el: ReturnType<typeof createElement>) {
   for (let i = 0; i < 4; i++) await act(settle);
 }
 
-const rows = () => [...host!.querySelectorAll<HTMLElement>('.agent-session')];
-const rowOf = (session: string) => host!.querySelector<HTMLElement>(`.agent-session[data-session="${session}"]`)!;
-const labels = () => rows().map((r) => r.querySelector('.tree-label')!.textContent);
+const rows = () => [...host!.querySelectorAll<HTMLElement>('.agent-sessions [data-session]')];
+const rowOf = (session: string) => host!.querySelector<HTMLElement>(`.agent-sessions [data-session="${session}"]`)!;
+/** Opens a session's row (its open button). */
+const openRow = (session: string) => rowOf(session).querySelector<HTMLButtonElement>('.ui-row-main')!.click();
+const labels = () => rows().map((r) => r.querySelector('.ui-row-title .ellipsis')!.textContent);
 const groups = () => [...host!.querySelectorAll('.agent-sessions-kind-title')].map((e) => e.textContent);
 const chatViews = (model: FakeHub['model']) =>
   model.layout('m')!.workspaces.flatMap((ws) => L.pluginViews(ws, 'chat', 'chat').map((v) => ({ ws: ws.id, tab: v.tab, view: v.view })));
@@ -242,8 +246,8 @@ describe('the chat panel’s earlier sessions', () => {
     // Entries without an id of the right form are none; a chat id of
     // another form is no chat; a relative directory is the listed one.
     expect(labels()).toEqual(['Fix the parser', 'Older work', 'Session 44444444', 'A Codex thread']);
-    expect(rowOf(S4).querySelector('.tree-description')?.textContent ?? '').not.toContain('in a chat');
-    expect(rowOf(C1).querySelector('.tree-description')!.textContent).toContain('in a chat');
+    expect(rowOf(S4).querySelector('.ui-row-meta')?.textContent ?? '').not.toContain('in a chat');
+    expect(rowOf(C1).querySelector('.ui-row-meta')!.textContent).toContain('in a chat');
     expect(host!.querySelector('.agent-sessions-dir')!.textContent).toBe('~/proj');
     expect(host!.querySelector('.section-count')!.textContent).toBe('4');
   });
@@ -321,7 +325,7 @@ describe('the chat panel’s earlier sessions', () => {
       return origFetch(url, init);
     });
     await render(createElement(PastSessions, { m: 'm' }));
-    const notes = [...host!.querySelectorAll('.agent-sessions-note')].map((n) => n.textContent ?? '');
+    const notes = [...host!.querySelectorAll('.agent-sessions-error')].map((n) => n.textContent ?? '');
     expect(notes).toHaveLength(2);
     for (const note of notes) {
       expect(note).toContain('too many session or model checks');
@@ -333,7 +337,7 @@ describe('the chat panel’s earlier sessions', () => {
     const { model } = await setup();
     script();
     await render(createElement(PastSessions, { m: 'm' }));
-    await act(async () => rowOf(S1).click());
+    await act(async () => openRow(S1));
     for (let i = 0; i < 4; i++) await act(settle);
     expect(chats.posts()).toEqual([
       {
@@ -348,18 +352,91 @@ describe('the chat panel’s earlier sessions', () => {
     expect(opened.ws).toBe('w1');
     expect(L.focusedPane(model.layout('m')!)).toBe(L.viewKey(opened.view.id));
     // The session is that chat's now: a second press shows it.
-    expect(rowOf(S1).querySelector('.tree-description')!.textContent).toContain('in a chat');
-    await act(async () => rowOf(S1).querySelector<HTMLButtonElement>('.tree-actions button')!.click());
+    expect(rowOf(S1).querySelector('.ui-row-meta')!.textContent).toContain('in a chat');
+    await act(async () => rowOf(S1).querySelector<HTMLButtonElement>('.ui-row-actions button')!.click());
     for (let i = 0; i < 3; i++) await act(settle);
     expect(chats.posts()).toHaveLength(1);
     expect(chatViews(model).filter((v) => v.view.chat === NEW_CHAT)).toHaveLength(1);
+  });
+
+  it('offer a session’s menu: open it, resume it in a terminal, copy its id and the command that resumes it', async () => {
+    await setup();
+    script();
+    await render(createElement(PastSessions, { m: 'm' }));
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    try {
+      await act(
+        async () =>
+          void rowOf(S1).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+      );
+      const entries = useMenu.getState().menu!.entries.filter(isItem);
+      // A hub of an earlier release keeps no hidden sessions: no Hide.
+      expect(entries.map((e) => e.label)).toEqual([
+        t('chat.sessions.open'),
+        t('chat.sessions.resumeInTerminal'),
+        t('chat.copySessionId'),
+        t('chat.sessions.copyResume'),
+      ]);
+      entries[2]!.run!();
+      expect(writeText).toHaveBeenLastCalledWith(S1);
+      entries[3]!.run!();
+      expect(writeText).toHaveBeenLastCalledWith(`claude --resume ${S1}`);
+    } finally {
+      useMenu.setState({ menu: undefined });
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('hide a session from the user’s list with Undo, and show the hidden ones on demand, where the hub keeps them', async () => {
+    await setup();
+    script();
+    chats.pages.set(`claude ${DIR} `, {
+      sessions: [
+        { sessionId: S1, cwd: DIR, title: 'Fix the parser', updatedAt: '2026-11-20T10:00:00Z' },
+        { sessionId: S2, cwd: DIR, title: 'Older work', updatedAt: '2026-11-01T10:00:00Z', hidden: true },
+      ],
+      hides: true,
+    });
+    await render(createElement(PastSessions, { m: 'm' }));
+    const ids = () => rows().map((r) => r.getAttribute('data-session'));
+    expect(ids()).not.toContain(S2);
+    const toggle = () =>
+      [...host!.querySelectorAll<HTMLButtonElement>('.agent-sessions button')].find((b) => b.hasAttribute('aria-pressed'))!;
+    expect(toggle().textContent).toBe(t('chat.sessions.showHidden', { n: 1 }));
+    await act(async () => toggle().click());
+    expect(ids()).toContain(S2);
+    expect(rowOf(S2).hasAttribute('data-hidden')).toBe(true);
+    await act(async () => toggle().click());
+    // Hide one from its menu: at once, with Undo.
+    await act(
+      async () => void rowOf(S1).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+    );
+    const hide = useMenu
+      .getState()
+      .menu!.entries.filter(isItem)
+      .find((e) => e.label === t('chat.sessions.hide'))!;
+    await act(async () => hide.run!());
+    for (let i = 0; i < 3; i++) await act(settle);
+    expect(chats.requests.at(-1)).toMatchObject({
+      path: '/api/m/m/p/chat/sessions/hide',
+      body: { kind: 'claude', sessionId: S1, hidden: true },
+    });
+    expect(ids()).not.toContain(S1);
+    expect(toggle().textContent).toBe(t('chat.sessions.showHidden', { n: 2 }));
+    const undo = useStore.getState().toasts.at(-1)!;
+    await act(async () => undo.action!.run());
+    for (let i = 0; i < 3; i++) await act(settle);
+    expect(chats.requests.at(-1)).toMatchObject({ body: { sessionId: S1, hidden: false } });
+    expect(ids()).toContain(S1);
+    useMenu.setState({ menu: undefined });
   });
 
   it('show the chat a session is already in, without a request', async () => {
     const { model } = await setup();
     script();
     await render(createElement(PastSessions, { m: 'm' }));
-    await act(async () => rowOf(C1).click());
+    await act(async () => openRow(C1));
     for (let i = 0; i < 3; i++) await act(settle);
     expect(chats.posts()).toEqual([]);
     const layout = model.layout('m')!;
@@ -373,7 +450,7 @@ describe('the chat panel’s earlier sessions', () => {
     script();
     applyStates('m', [chatOf(CHAT, 'claude', S2)], true);
     await render(createElement(PastSessions, { m: 'm' }));
-    await act(async () => rowOf(S2).click());
+    await act(async () => openRow(S2));
     for (let i = 0; i < 3; i++) await act(settle);
     expect(chats.posts()).toEqual([]);
     const layout = model.layout('m')!;
@@ -388,8 +465,8 @@ describe('the chat panel’s earlier sessions', () => {
     // The machine's chats, in full: CHAT is not among them.
     applyStates('m', [], true);
     await render(createElement(PastSessions, { m: 'm' }));
-    expect(rowOf(C1).querySelector('.tree-description')!.textContent).not.toContain('in a chat');
-    await act(async () => rowOf(C1).click());
+    expect(rowOf(C1).querySelector('.ui-row-meta')!.textContent).not.toContain('in a chat');
+    await act(async () => openRow(C1));
     for (let i = 0; i < 4; i++) await act(settle);
     expect(chats.posts()).toEqual([
       {
@@ -406,21 +483,21 @@ describe('the chat panel’s earlier sessions', () => {
     script();
     applyStates('m', [{ ...chatOf(CHAT, 'codex', C1), archived: true }], true);
     await render(createElement(PastSessions, { m: 'm' }));
-    expect(rowOf(C1).querySelector('.tree-description')!.textContent).toContain('in an archived chat');
-    expect(rowOf(C1).querySelector('.tree-actions button')!.getAttribute('aria-label')).toBe('Restore Chat');
-    await act(async () => rowOf(C1).click());
+    expect(rowOf(C1).querySelector('.ui-row-meta')!.textContent).toContain('in an archived chat');
+    expect(rowOf(C1).querySelector('.ui-row-actions button')!.getAttribute('aria-label')).toBe('Restore Chat');
+    await act(async () => openRow(C1));
     for (let i = 0; i < 4; i++) await act(settle);
     expect(chats.posts()).toEqual([{ method: 'POST', path: '/api/m/m/p/chat/unarchive', query: { chat: CHAT }, body: undefined }]);
     expect(L.focusedPane(model.layout('m')!)).toBe('view:v1');
     expect(useChats.getState().states.m[CHAT].archived).toBeUndefined();
-    expect(rowOf(C1).querySelector('.tree-description')!.textContent).toContain('in a chat');
+    expect(rowOf(C1).querySelector('.ui-row-meta')!.textContent).toContain('in a chat');
   });
 
   it('refuse a session a terminal’s agent runs, naming the terminal, which the toast shows', async () => {
     const { model } = await setup({ b: { agent: 'claude', agent_session: S1, agent_session_source: 'pid' } });
     script();
     await render(createElement(PastSessions, { m: 'm' }));
-    await act(async () => rowOf(S1).click());
+    await act(async () => openRow(S1));
     for (let i = 0; i < 3; i++) await act(settle);
     expect(chats.posts()).toEqual([]);
     const [toast] = toasts();
@@ -435,18 +512,18 @@ describe('the chat panel’s earlier sessions', () => {
     script();
     await render(createElement(PastSessions, { m: 'm' }));
     chats.newAnswer = () => new Response('{"error":"in_terminal","message":"held"}', { status: 409 });
-    await act(async () => rowOf(S1).click());
+    await act(async () => openRow(S1));
     for (let i = 0; i < 3; i++) await act(settle);
     expect(toasts().at(-1)!.msg).toBe('This session runs in a terminal. Quit the agent there first.');
     chats.newAnswer = () => new Response('{"error":"too_many","message":"full"}', { status: 409 });
-    await act(async () => rowOf(S2).click());
+    await act(async () => openRow(S2));
     for (let i = 0; i < 3; i++) await act(settle);
     expect(toasts().at(-1)).toMatchObject({
       kind: 'error',
       msg: 'The session could not be opened as a chat: the machine keeps as many chats as its settings allow',
     });
     chats.newAnswer = () => new Response('{"chat":{"id":"../etc"}}', { status: 200 });
-    await act(async () => rowOf(S2).click());
+    await act(async () => openRow(S2));
     for (let i = 0; i < 3; i++) await act(settle);
     expect(toasts().at(-1)!.msg).toContain('The session could not be opened as a chat');
   });
@@ -470,7 +547,7 @@ describe('the chat panel’s earlier sessions', () => {
   it('take a page’s sessions only as far as they are sessions', async () => {
     await setup();
     chats.pages.set(`claude ${DIR} `, { sessions: 'nope', nextCursor: 7 });
-    expect(await chatSessions('m', 'claude', DIR)).toEqual({ sessions: [] });
+    expect(await chatSessions('m', 'claude', DIR)).toEqual({ sessions: [], hides: false });
     chats.pages.set(`claude ${DIR} `, { sessions: Array.from({ length: 500 }, (_, i) => ({ sessionId: `s${i}` })) });
     expect((await chatSessions('m', 'claude', DIR)).sessions).toHaveLength(200);
   });
@@ -480,7 +557,7 @@ describe('Continue in Chat in a terminal’s header', () => {
   const quit = { agent: 'claude', pid: 100, session: S1 };
 
   it('belongs to the agents plugin', () => {
-    expect(agentsPlugin.headerActions).toEqual([ContinueInChat]);
+    expect(agentsPlugin.headerActions).toContain(ContinueInChat);
   });
 
   it('shows while the leaf remembers an agent with chats and its session, and no agent runs', async () => {
@@ -499,7 +576,7 @@ describe('Continue in Chat in a terminal’s header', () => {
   it('opens the session as a chat in the terminal’s directory, in a new tab of its workspace', async () => {
     const { model } = await setup({ leaf: quit });
     await render(createElement(TerminalHeaderActions, { m: 'm', terminal: 'a', leaf: { terminal: 'a', ...quit } }));
-    const button = host!.querySelector<HTMLButtonElement>('button.agents-continue')!;
+    const button = host!.querySelector<HTMLButtonElement>('button[data-agents-continue]')!;
     expect(button.getAttribute('aria-label')).toBe('Continue in Chat');
     expect(button.title).toBe('Continue this Claude Code session in a chat');
     await act(async () => button.click());
@@ -525,7 +602,7 @@ describe('Continue in Chat in a terminal’s header', () => {
     expect(sessionChat('m', 'claude', S1)).toBe(CHAT);
     expect(sessionChat('m', 'claude', S2)).toBeUndefined();
     await render(createElement(TerminalHeaderActions, { m: 'm', terminal: 'a', leaf: { terminal: 'a', ...quit } }));
-    await act(async () => host!.querySelector<HTMLButtonElement>('button.agents-continue')!.click());
+    await act(async () => host!.querySelector<HTMLButtonElement>('button[data-agents-continue]')!.click());
     for (let i = 0; i < 4; i++) await act(settle);
     expect(chats.posts()).toEqual([]);
     const layout = model.layout('m')!;
@@ -540,7 +617,7 @@ describe('Continue in Chat in a terminal’s header', () => {
     chats.newAnswer = () => new Response(`{"error":"bad_request","message":"chat ${CHAT} has the session"}`, { status: 400 });
     chats.chats = [chatOf('c00000000000000c4', 'codex', S1), chatOf(CHAT, 'claude', S1)];
     await render(createElement(TerminalHeaderActions, { m: 'm', terminal: 'a', leaf: { terminal: 'a', ...quit } }));
-    await act(async () => host!.querySelector<HTMLButtonElement>('button.agents-continue')!.click());
+    await act(async () => host!.querySelector<HTMLButtonElement>('button[data-agents-continue]')!.click());
     for (let i = 0; i < 4; i++) await act(settle);
     expect(chats.posts().map((r) => r.path)).toEqual(['/api/m/m/p/chat/new']);
     expect(L.focusedPane(model.layout('m')!)).toBe('view:v1');
@@ -558,7 +635,7 @@ describe('Continue in Chat in a terminal’s header', () => {
       if (root) await act(async () => root!.unmount());
       host?.remove();
       await render(createElement(TerminalHeaderActions, { m: 'm', terminal: 'a', leaf: { terminal: 'a', ...quit } }));
-      return host!.querySelector('button.agents-continue');
+      return host!.querySelector('button[data-agents-continue]');
     };
     expect(await draw()).not.toBeNull();
     useStore.getState().setViewOnly(true);

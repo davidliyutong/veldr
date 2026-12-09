@@ -18,9 +18,14 @@ import { decode } from './utf8.ts';
 
 /** ripgrep skips larger files. */
 const RG_MAX_FILE_SIZE = '4M';
-/** Bounds a line of ripgrep's output; a longer one (a match in a file of
- * one huge line) is skipped. */
-export const MAX_RG_LINE = 16 << 20;
+/** Bounds a raw JSON line of ripgrep's output before JSON.parse; longer lines
+ * (typically minified bundles or single-line data dumps) are dropped in O(1)
+ * memory and counted in skippedLongLines so synchronous JSON.parse cannot stall
+ * the node event loop. */
+export const MAX_RG_LINE = 256 << 10;
+/** Prefix inspected when a line overflows MAX_RG_LINE to identify a ripgrep
+ * match record without retaining multi-MB buffers. */
+const OVERLONG_HEAD = 4 << 10;
 /** Bounds what is kept of ripgrep's errors. */
 const MAX_STDERR = 64 << 10;
 /** How long ripgrep's output may stay open once it exited (a descendant
@@ -73,14 +78,18 @@ export function bundledRg(home: string): string {
 }
 
 /** ripgrep's arguments for q: JSON output, no configuration file, hidden
- * files searched (the skipped folders are excluded by globs), links not
- * followed, the query after "--", the directory as ".". */
-export function rgArgs(q: Pick<Query, 'query' | 'regex' | 'caseSensitive' | 'wholeWord' | 'includes' | 'excludes'>): string[] {
-  const args = ['--json', '--no-config', '--hidden', '--max-filesize', RG_MAX_FILE_SIZE];
+ * files searched (the skipped folders are excluded by globs), optional
+ * --no-ignore when bypassing ignore files (keeping --no-config and
+ * --max-filesize), links not followed, the query after "--", the directory as
+ * ".". */
+export function rgArgs(q: Pick<Query, 'query' | 'regex' | 'caseSensitive' | 'wholeWord' | 'noIgnore' | 'includes' | 'excludes'>): string[] {
+  const args = ['--json', '--no-config', '--hidden'];
+  if (q.noIgnore) args.push('--no-ignore');
+  args.push('--max-filesize', RG_MAX_FILE_SIZE);
   args.push(q.caseSensitive ? '--case-sensitive' : '--ignore-case');
   if (!q.regex) args.push('--fixed-strings');
   if (q.wholeWord) args.push('--word-regexp');
-  args.push(...rgGlobs(q.includes, q.excludes));
+  args.push(...rgGlobs(q.includes, q.excludes, !!q.noIgnore));
   return [...args, '--', q.query, '.'];
 }
 
@@ -118,8 +127,11 @@ function addRg(c: Collector, m: RgMessage): void {
   let text = bytesOf(d.lines);
   if (text.at(-1) === 0x0a) text = text.subarray(0, -1);
   if (text.at(-1) === 0x0d) text = text.subarray(0, -1);
+  const left = c.limit - c.res.matchCount;
+  if (left <= 0) return;
   const spans: Span[] = [];
   for (const s of d.submatches ?? []) {
+    if (spans.length >= left) break;
     const start = s.start ?? 0;
     const end = s.end ?? 0;
     if (start < 0 || end <= start || end > text.length + 2) continue;
@@ -128,14 +140,45 @@ function addRg(c: Collector, m: RgMessage): void {
   c.add(path, d.line_number ?? 0, text, spans);
 }
 
+/** Copies at most limit bytes from parts followed by tail as UTF-8, without
+ * concatenating an overlong line. */
+function takeHead(parts: readonly Buffer[], tail: Buffer, limit: number): string {
+  const slices: Buffer[] = [];
+  let got = 0;
+  for (const b of parts) {
+    if (got >= limit) break;
+    const take = Math.min(b.length, limit - got);
+    slices.push(take === b.length ? b : b.subarray(0, take));
+    got += take;
+  }
+  if (got < limit && tail.length > 0) {
+    const take = Math.min(tail.length, limit - got);
+    slices.push(take === tail.length ? tail : tail.subarray(0, take));
+    got += take;
+  }
+  return Buffer.concat(slices, got).toString('utf8');
+}
+
+/** Whether the head of an overlong line looks like a ripgrep --json match
+ * record (rather than non-JSON noise). */
+function isOverlongRgMatch(head: string): boolean {
+  const t = head.trimStart();
+  if (!t.startsWith('{')) return false;
+  if (t.includes('"type":"match"')) return true;
+  return !t.includes('"type":') && t.includes('"path":{') && t.includes('"lines":{');
+}
+
 /** Reads ripgrep's --json output line by line into c until it ends or c
- * is full: a line longer than maxLine is skipped. seen is whether ripgrep
- * searched anything (a begin, match or summary message). */
+ * is full: a line longer than maxLine is dropped in O(1) memory before
+ * JSON.parse (match records are counted in skippedLongLines). seen is
+ * whether ripgrep searched anything (a begin, match or summary message). */
 export class RgParser {
   seen = false;
+  skippedLongLines = 0;
   private parts: Buffer[] = [];
   private size = 0;
   private over = false;
+  private overHead = '';
   private readonly c: Collector;
   private readonly maxLine: number;
 
@@ -154,6 +197,7 @@ export class RgParser {
       if (!this.over) {
         if (this.size + piece.length > this.maxLine) {
           this.over = true;
+          this.overHead = takeHead(this.parts, piece, OVERLONG_HEAD);
           this.parts = [];
           this.size = 0;
         } else {
@@ -174,11 +218,20 @@ export class RgParser {
 
   private line(): void {
     const over = this.over;
-    const b = Buffer.concat(this.parts, this.size);
+    const head = this.overHead;
+    const b = over ? undefined : Buffer.concat(this.parts, this.size);
     this.parts = [];
     this.size = 0;
     this.over = false;
-    if (over || b.length === 0) return;
+    this.overHead = '';
+    if (over) {
+      if (isOverlongRgMatch(head)) {
+        this.seen = true;
+        this.skippedLongLines++;
+      }
+      return;
+    }
+    if (!b || b.length === 0) return;
     let m: RgMessage;
     try {
       m = JSON.parse(b.toString('utf8'));
@@ -222,7 +275,7 @@ export async function runRg(bin: string, q: Query, env: Record<string, string>, 
   try {
     await started;
   } catch (e) {
-    throw new Fail('failed', 400, `ripgrep did not start: ${(e as Error).message}`);
+    throw new Fail('failed', 400, 'ripgrep did not start', { detail: (e as Error).message });
   }
   stop.signal.addEventListener('abort', kill, { once: true });
   p.stderr.setEncoding('utf8').on('data', (s: string) => {
@@ -247,12 +300,16 @@ export async function runRg(bin: string, q: Query, env: Record<string, string>, 
   stop.signal.removeEventListener('abort', kill);
   parser.end();
   c.finish(stop.timedOut());
+  if (parser.skippedLongLines > 0) {
+    c.res.skippedLongLines = parser.skippedLongLines;
+    c.stop('long_line');
+  }
   if (stop.signal.aborted && !stop.timedOut()) throw new Fail('cancelled', 400, 'the search was given up');
   if (exit === 2 && !c.res.truncated && !parser.seen) {
-    // Nothing searched: the query or a glob was refused.
+    // Nothing searched: the query or a glob was refused, as ripgrep says.
     let msg = stderr.trim();
     if (msg.length > 2000) msg = msg.slice(0, 2000) + '…';
-    throw new Fail(msg.includes('regex') ? 'bad_regex' : msg.includes('glob') ? 'bad_glob' : 'failed', 400, msg);
+    throw new Fail(msg.includes('regex') ? 'bad_regex' : msg.includes('glob') ? 'bad_glob' : 'failed', 400, msg, { detail: msg });
   }
   return c.res;
 }

@@ -40,6 +40,8 @@
   border-bottom: 1px solid var(--line);
   background: var(--ds-color-tab-bar);
   flex: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 .tabs {
   display: flex;
@@ -68,6 +70,11 @@
 }
 .tab:hover {
   background: var(--bg-2);
+}
+/* The settings tab (Workspace.tsx SettingsTabItem): the page's own, after
+   the layout's; its short label is never cut. */
+.settings-tab {
+  flex: none;
 }
 /* The active tab: its own background, an outline and a bar under it, so
    it stands out of the bar by more than its color. */
@@ -112,13 +119,15 @@
 }
 .tab:hover .tab-close,
 .tab.active .tab-close,
+.tab.multi .tab-close,
 .tab:focus-visible .tab-close {
   visibility: visible;
 }
-/* Tabs selected together (state/multiSelect.ts): the accent's tint. */
+/* Tabs selected together (state/multiSelect.ts): the accent's tint and ring. */
 .tab.multi:not(.active) {
   background: var(--accent-soft);
   color: var(--fg);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 .tab.multi.active {
   box-shadow:
@@ -200,6 +209,14 @@
   height: var(--ic-sm);
   margin-right: -2px;
 }
+/* A plugin tab indicator dot (e.g. a Browser tab's identity profile color). */
+.tab-profile-dot {
+  display: inline-block;
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
 /* A tab of several panes: a small split mark (the count is in its tooltip). */
 .tab-split.lucide {
   width: 0.95rem;
@@ -260,7 +277,11 @@
   position: absolute;
   inset: 0;
   overflow: hidden;
-  background: var(--line);
+}
+/* Opaque backdrop behind panes when neither a see-through window material nor
+   the shared WebGL2 canvas layer is active. */
+:root:not([data-material]):not([data-term-layer='shared']) .tab-panes {
+  background: var(--bg);
 }
 /* Under the settings tab: mounted, not shown (its slots take VS Code's and
    the browser's windows off screen). */
@@ -272,16 +293,25 @@
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
-  padding: 0 1px 1px 0;
+  /* Style containment only. Layout or paint containment would make each
+     pane a stacking context and the containing block of fixed elements:
+     Monaco's hover and suggest widgets, fixed by window coordinates, would
+     land off by the pane's offset and be cut at the pane's edges (paint).
+     Panes not shown skip rendering (.pane.kept). */
+  contain: style;
 }
-.tab-panes.alone .pane {
-  padding: 0;
-}
-/* A terminal kept while another tab is shown (keptPanes.ts): mounted and
-   attached, not seen and not in the pointer's way. */
+/* A terminal or pane kept while another tab is shown (keptPanes.ts): mounted
+   and attached, skipped by layout/paint via content-visibility and out of the
+   pointer's way. Animations inside hidden/kept panes pause. */
 .pane.kept {
-  visibility: hidden;
+  content-visibility: hidden;
   pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.pane.kept *,
+.tab-panes[hidden] * {
+  animation-play-state: paused !important;
 }
 .pane > .pane-header {
   border-top: 2px solid transparent;
@@ -298,19 +328,28 @@
 .pane-header .pane-plugin-actions + .pane-actions {
   margin-left: 0;
 }
+/* Explicit 1px interior separator between split siblings (term/pixelLayout.ts). */
+.split-divider {
+  position: absolute;
+  z-index: 1;
+  background: var(--line);
+  pointer-events: none;
+}
 /* A split's handle: dragged, it sets the split's ratio. */
 .split-handle {
   position: absolute;
   z-index: 4;
 }
 .split-handle.h {
+  left: var(--split-pos);
   width: 7px;
-  margin-left: -4px;
+  margin-left: -3px;
   cursor: col-resize;
 }
 .split-handle.v {
+  top: var(--split-pos);
   height: 7px;
-  margin-top: -4px;
+  margin-top: -3px;
   cursor: row-resize;
 }
 .split-handle:hover,
@@ -324,7 +363,14 @@
   flex: 1;
   min-height: 0;
   overflow: hidden;
-  background: var(--bg);
+  /* Its layers (the scrollbar, the math popover, the find bar, the agent
+     preview's curtain and pull pill, the ended note) are ordered among
+     themselves: a pane is no stacking context (.pane), so their z-indexes
+     would otherwise be the page's and draw them over the app's overlays
+     and other panes' menus. */
+  isolation: isolate;
+  /* The terminal's own background once drawn (vt/pane.ts paintHostBackground). */
+  background: var(--term-bg, var(--bg));
 }
 .term-host.bell {
   box-shadow: inset 0 0 0 2px var(--accent);
@@ -346,7 +392,7 @@
   position: absolute;
   right: 1px;
   width: 6px;
-  border-radius: 3px;
+  border-radius: 999px;
   background: var(--line-2);
 }
 /* The formula under the pointer (MathPopover). */
@@ -431,7 +477,7 @@
      The popover scrolls formulas larger than it, and its padding holds
      the struts. */
   flex: none;
-  font-size: 1.25em;
+  font-size: var(--fs-xl);
   line-height: 1.4;
 }
 .math-render .katex-display {
@@ -441,10 +487,31 @@
   flex: none;
   margin-top: -4px;
 }
+/* Shared WebGL2 canvas layered behind pane DOM (one per window, vt/sharedCanvas.ts).
+ * Transparent terminal interiors expose the composited terminal FBOs below. */
+.term-shared-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 0;
+}
+:root[data-term-layer='shared'] #root {
+  position: relative;
+  background: transparent;
+}
+:root[data-term-layer='shared'] .tab-panes {
+  background: transparent;
+}
+:root[data-term-layer='shared'] .term-host[data-renderer='webgl'] {
+  background: transparent;
+}
 .term-canvas {
   position: absolute;
-  left: 0;
-  top: 0;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   display: block;
 }
 .term-input {
@@ -586,11 +653,39 @@
 }
 .pane-header .chat-state {
   flex: none;
+  display: inline-flex;
+  align-items: center;
   margin-left: auto;
   padding: 0 4px;
   font-size: var(--fs-sm);
   color: var(--fg-dim);
   white-space: nowrap;
+}
+/* A side chat's pill (`/btw`): a button back to the chat it is of, without
+   a button's height and line height, so its badge is centered in the
+   header like the chat's state. */
+.pane-header .chat-side-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  line-height: 1;
+}
+.pane-header button.chat-side-pill {
+  cursor: pointer;
+}
+.pane-header .chat-side-pill > .ui-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.pane-header .chat-side-pill .lucide {
+  width: 12px;
+  height: 12px;
 }
 .pane-header .chat-state + .pane-plugin-actions,
 .pane-header .chat-state ~ .pane-actions {
@@ -659,8 +754,9 @@
   display: none;
 }
 /* Narrow panes drop the folder, then the agent, the VS Code buttons and
- * the plugins' (the menu's button takes their place), the split buttons,
- * zoom and the title, in this order; the menu's button and close stay. */
+ * the plugins' (the menu's button takes their place), the split buttons
+ * (and a panel's title, its actions staying), zoom and the title, in this
+ * order; the menu's button and close stay. */
 @container (max-width: 30rem) {
   .pane-header .pane-cwd {
     display: none;
@@ -685,7 +781,8 @@
 }
 @container (max-width: 18rem) {
   .pane-header .pane-actions .split,
-  .pane-header .chat-state {
+  .pane-header .chat-state,
+  .pane-header:has(.panel-actions) .pane-title {
     display: none;
   }
   .pane-header .chat-state ~ .pane-actions {

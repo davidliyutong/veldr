@@ -1,9 +1,9 @@
-// Pinned upstream releases of the five native submodules split out into
-// independent repositories (davidliyutong/<slug>-<component>):
+// Pinned upstream releases of the native submodules that package large
+// upstream projects in independent repositories
+// (davidliyutong/<slug>-<component>); the helpers of our own, whose protocols
+// change with the hub, are built from native/ instead (native/README.md):
 //   - encoder:    Linux FFmpeg/NVENC/VA-API/libvpx window video encoder
 //   - vt:         Ghostty libghostty-vt WebAssembly terminal emulator
-//   - gpupick:    Linux CUDA_VISIBLE_DEVICES GPU isolation LD_PRELOAD .so
-//   - gui-helper: Static Linux X11/Wayland capture, compositor and keeper
 //   - ai-runtime: Hub-only local AI native workers (llama.cpp + sherpa-onnx)
 //
 // Downloads are verified against these SHA-256 digests at fetch time
@@ -39,18 +39,30 @@ export interface SubmoduleRelease {
 
 export const ENCODER: SubmoduleRelease = {
   repo: `${UPSTREAM}-encoder`,
-  version: '0.1.0',
+  version: '0.3.0',
   artifacts: {
     'linux-amd64': {
       name: `${UPSTREAM}-encoder-linux-amd64.tar.gz`,
-      sha256: '0947b5b8e990001bc8e85c9b4c915a8875b58eab4fe5713901de7b0a0f237f6f',
+      sha256: '51061261c26c308226de445ccf82caf26c94f0b643933ea739240c53939ec58e',
     },
     'linux-arm64': {
       name: `${UPSTREAM}-encoder-linux-arm64.tar.gz`,
-      sha256: 'c8b9afd6960e5a396696b8ef7c1ce46cde44915318938c409cd9eecd138bb274',
+      sha256: '7156b4f839820cef1e4abe7da6a0cc2ee7cb1cb75df35be2c9bd4d7ecc9be72c',
+    },
+    'linux-amd64-musl': {
+      name: `${UPSTREAM}-encoder-linux-amd64-musl.tar.gz`,
+      sha256: 'e6cffab21562810bfdb84c325904b703a9f23093348140d0525a53c8a45b6432',
+    },
+    'linux-arm64-musl': {
+      name: `${UPSTREAM}-encoder-linux-arm64-musl.tar.gz`,
+      sha256: '71752e5868c43e5833854c93ec3a40277f9d719b8da9d55bdff446da2000eeca',
     },
   },
 };
+
+/** The machines the encoder is built for: glibc's and musl's (whose
+ * archives the machine builds of musl carry and push). */
+export const ENCODER_PLATFORMS = ['linux-amd64', 'linux-arm64', 'linux-amd64-musl', 'linux-arm64-musl'] as const;
 
 export const ENCODER_LICENSES = [
   'FFMPEG-LGPL-2.1.txt',
@@ -73,41 +85,9 @@ export const VT: SubmoduleRelease = {
   },
 };
 
-export const GPUPICK: SubmoduleRelease = {
-  repo: `${UPSTREAM}-gpupick`,
-  version: '0.1.0',
-  artifacts: {
-    'linux-amd64': {
-      name: `${UPSTREAM}-gpupick-linux-amd64.tar.gz`,
-      sha256: '1551b27c5b5f071d9054d90438f1e963f7b4df4a092192eb6a6f9c412bbf2d55',
-    },
-    'linux-arm64': {
-      name: `${UPSTREAM}-gpupick-linux-arm64.tar.gz`,
-      sha256: '498ff8715348923cdf6f0d136ef3eb262e2b44b16bbda320b5725b87142b6828',
-    },
-  },
-};
-
-export const GUI_HELPER: SubmoduleRelease = {
-  repo: `${UPSTREAM}-gui-helper`,
-  version: '0.1.0',
-  artifacts: {
-    'linux-amd64': {
-      name: `${UPSTREAM}-gui-helper-linux-amd64.tar.gz`,
-      sha256: '254f912684dd636cf97321178254f0d12879748a7b727f9fd35c5e49b60fd810',
-    },
-    'linux-arm64': {
-      name: `${UPSTREAM}-gui-helper-linux-arm64.tar.gz`,
-      sha256: 'a326e81e8b067665be5ff14fb58954cf6e0cae4dd886ff050f489c6e797ffe77',
-    },
-  },
-};
-
 export const ALL_SUBMODULES = {
   encoder: ENCODER,
   vt: VT,
-  gpupick: GPUPICK,
-  'gui-helper': GUI_HELPER,
   'ai-runtime': AI_RUNTIME,
 } as const;
 

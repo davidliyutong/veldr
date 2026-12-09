@@ -67,12 +67,16 @@ import { registerTerminalDictationTarget } from '../term/aiHooks';
 import { builtinDefaults, useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { notifyMonacoEditorCreated, type MonacoEditorMount, type MonacoSurface } from '../plugins/monacoHooks';
+import { editorMenu } from '../plugins/monacoMenu';
+import { isItem, type MenuEntry } from '../contextMenu';
+import { t } from '../i18n';
+import { setToastSink } from '../ui/toast';
 import { AiHostBridge } from '../plugins/ai/HostBridge';
 import { changedPart, dictationComposerSent, RECORDING_ROTATE_MS, SILENCE_PAUSE_MS, spaced, useDictation } from '../plugins/ai/dictation';
 import { DictationHud } from '../plugins/ai/DictationHud';
 import { attachEditorDictation, useEditorDictationTargets } from '../plugins/ai/editorDictation';
 import { AI_EVENTS_BATCH, AI_EVENTS_MAX_QUEUED, flushAiEvents, pendingAiEvents, recordAiEvent, resetAiEvents } from '../plugins/ai/events';
-import { installPushToTalk } from '../plugins/ai/pushToTalk';
+import { installPushToTalk, usePushToTalk } from '../plugins/ai/pushToTalk';
 import { useAi } from '../plugins/ai/state';
 import { resolveActiveDictationTarget } from '../plugins/ai/targets';
 
@@ -99,6 +103,15 @@ class FakeModel {
   }
   getValue() {
     return this.value;
+  }
+  getLanguageId() {
+    return 'typescript';
+  }
+  getLineCount() {
+    return this.value.split('\n').length;
+  }
+  getLineContent(n: number) {
+    return this.value.split('\n')[n - 1];
   }
   getValueLength() {
     return this.value.length;
@@ -204,6 +217,8 @@ function fakeEditor(model: FakeModel, o: { readOnly?: boolean } = {}) {
       return { dispose: () => {} };
     },
     focus: () => input.focus(),
+    // Monaco's own actions: none applies (no language service).
+    getAction: () => null,
     addAction: vi.fn(() => ({ dispose: () => {} })),
     createContextKey: vi.fn((_k: string, v: boolean) => ({ set: vi.fn(), get: () => v })),
   };
@@ -237,6 +252,17 @@ function fakeEditor(model: FakeModel, o: { readOnly?: boolean } = {}) {
 
 const mountOf = (f: ReturnType<typeof fakeEditor>, surface: MonacoSurface): MonacoEditorMount =>
   ({ monaco: f.monaco, editor: f.editor, surface }) as unknown as MonacoEditorMount;
+
+/** The editor's context menu as it would open now. */
+const menuOf = (f: ReturnType<typeof fakeEditor>): MenuEntry[] => editorMenu(f.monaco as never, f.editor as never);
+const menuLabels = (f: ReturnType<typeof fakeEditor>) =>
+  menuOf(f)
+    .filter(isItem)
+    .map((e) => e.label);
+const menuItem = (f: ReturnType<typeof fakeEditor>, label: string) =>
+  menuOf(f)
+    .filter(isItem)
+    .find((e) => e.label === label);
 
 function seedSettings(overrides: Record<string, unknown> = {}) {
   const values: Record<string, { value: unknown; source: 'default' | 'global' }> = {};
@@ -455,6 +481,11 @@ describe('the host bridge in editors', () => {
     expect(actions.map((a) => a.id)).toEqual([`${APP_SLUG}.ai.explain`, `${APP_SLUG}.ai.translate`, `${APP_SLUG}.ai.dictate`]);
     expect(dictate.precondition).toBe('!editorReadonly && aiDictationAvailable');
     expect(f.editor.createContextKey).toHaveBeenCalledWith('aiDictationAvailable', true);
+    // In the editor's menu too, while the editor takes text.
+    expect(menuLabels(f)).toContain(t('ai.menu.dictate'));
+    f.setReadOnly(true);
+    expect(menuLabels(f)).not.toContain(t('ai.menu.dictate'));
+    f.setReadOnly(false);
     const id = Object.values(useEditorDictationTargets.getState().targets)[0].id;
     await act(async () => {
       dictate.run();
@@ -474,6 +505,50 @@ describe('the host bridge in editors', () => {
     });
     expect(useEditorDictationTargets.getState().targets[id]).toBeUndefined();
     expect(useDictation.getState().phase).toBe('idle');
+  });
+
+  it('puts Explain and Translate in the menu of every editor (files, scratchpads, both sides of a diff) and its command palette', async () => {
+    vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => {}));
+    await act(async () => {
+      root.render(createElement(AiHostBridge));
+    });
+    for (const surface of ['file', 'scratch', 'diff-left', 'diff-right'] as const) {
+      const f = fakeEditor(new FakeModel('one\ntwo words\nthree'));
+      editors.push(f);
+      await act(async () => {
+        notifyMonacoEditorCreated(mountOf(f, surface));
+      });
+      // Actions of the palette only: the editor's menu is the app's.
+      const actions = f.editor.addAction.mock.calls.map(
+        (c) => (c as unknown as [{ id: string; precondition?: string; contextMenuGroupId?: string }])[0],
+      );
+      for (const id of [`${APP_SLUG}.ai.explain`, `${APP_SLUG}.ai.translate`]) {
+        const a = actions.find((x) => x.id === id);
+        expect(a, `${id} on ${surface}`).toMatchObject({ precondition: 'editorHasSelection' });
+        expect(a?.contextMenuGroupId).toBeUndefined();
+      }
+      expect(menuLabels(f)).not.toContain(t('ai.menu.explain'));
+      f.select({ startLineNumber: 2, startColumn: 1, endLineNumber: 2, endColumn: 4 });
+      expect(menuLabels(f), surface).toEqual(expect.arrayContaining([t('ai.menu.explain'), t('ai.menu.translate')]));
+    }
+    // Explain from an editor's menu: the selection with its file, language and the lines around it.
+    const f = editors[editors.length - 1];
+    await act(async () => menuItem(f, t('ai.menu.explain'))!.run!());
+    expect(useAi.getState().overlay).toMatchObject({
+      task: 'explain',
+      text: 'two',
+      filePath: '/repo/src/main.ts',
+      codeLanguage: 'typescript',
+      surrounding: { before: 'one', after: 'three' },
+    });
+    // Translate of code: its comments.
+    await act(async () => menuItem(f, t('ai.menu.translate'))!.run!());
+    expect(useAi.getState().overlay).toMatchObject({
+      task: 'translate',
+      text: 'two',
+      sourceHint: 'code_comment',
+      codeLanguage: 'typescript',
+    });
   });
 });
 
@@ -566,6 +641,58 @@ describe('a dictation session', () => {
     expect(document.querySelector('.ai-dictation')).toBeNull();
     expect(speech.recordings[1]!.cancelled).toBe(true);
     expect(c.draft).toBe('Note. Then ship it. Context: please fix the bug and add a test');
+  });
+
+  it('says that Esc discarded text not inserted yet, and offers Restore to reopen the paused HUD', async () => {
+    const { off, target } = fakeComposer('chat-1', '');
+    offs.push(off);
+    const shown: Array<{ msg: string; action?: { label: string; run(): void } }> = [];
+    setToastSink((msg, action) => (shown.push({ msg, action }), shown.length));
+    try {
+      await act(async () => {
+        await useDictation.getState().start(target);
+      });
+      await act(async () => useDictation.getState().setBuffer('words not inserted'));
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      });
+      expect(useDictation.getState().phase).toBe('idle');
+      expect(shown.at(-1)).toMatchObject({ msg: t('ai.speech.discarded'), action: { label: t('ai.speech.restoreDiscarded') } });
+      await act(async () => shown.at(-1)!.action!.run());
+      expect(useDictation.getState().phase).toBe('paused');
+      expect(useDictation.getState().buffer).toBe('words not inserted');
+      expect(useDictation.getState().target).toEqual(target);
+    } finally {
+      setToastSink(undefined);
+    }
+  });
+
+  // How push-to-talk's key pauses is one line of the head, so the buttons
+  // below neither move nor wrap when it shows (a CJK hint is long).
+  it("shows push-to-talk's hint in the head while listening, never among the buttons", async () => {
+    const { off, target } = fakeComposer('chat-1', '');
+    offs.push(off);
+    await act(async () => usePushToTalk.setState({ mode: 'held', key: 'alt' }));
+    try {
+      await act(async () => {
+        await useDictation.getState().start(target);
+      });
+      const hint = document.querySelector('.ai-dictation-hint');
+      expect(hint?.closest('.ai-dictation-head')).toBeTruthy();
+      expect(hint?.textContent).toMatch(/to pause$/);
+      expect(document.querySelector('.ai-dictation-foot')!.textContent).not.toMatch(/to pause/);
+      const buttons = () => [...document.querySelectorAll('.ai-dictation-foot > button')].map((b) => b.textContent);
+      const live = buttons();
+      // Paused: no hint, the same row of buttons but Resume for Pause.
+      await act(async () => {
+        await useDictation.getState().pause();
+      });
+      expect(document.querySelector('.ai-dictation-hint')).toBeNull();
+      expect(buttons()).toHaveLength(live.length);
+    } finally {
+      await act(async () => usePushToTalk.setState({ mode: undefined, key: undefined }));
+      await act(async () => useDictation.getState().cancel());
+    }
   });
 
   it('takes back the last sentence, polishes what it added in place (taken back too), and learns from the message sent', async () => {
@@ -696,13 +823,23 @@ describe('a dictation session', () => {
 
   it('pauses itself after a minute without speech (the HUD stays), and a recording past nine minutes goes on in a new one', async () => {
     vi.useFakeTimers();
+    const intervalSpy = vi.spyOn(globalThis, 'setInterval');
     const { off, target } = fakeComposer('chat-3', '');
     offs.push(off);
     await act(async () => {
       await useDictation.getState().start(target);
     });
+    // Uses a single resettable timeout rather than a polling setInterval.
+    expect(intervalSpy).not.toHaveBeenCalled();
+    // Speech segment resets the silence timeout before it expires.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(SILENCE_PAUSE_MS + 5_000);
+      await vi.advanceTimersByTimeAsync(SILENCE_PAUSE_MS - 5_000);
+      speech.recordings.at(-1)!.cb.onSegment?.('still speaking');
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(useDictation.getState().phase).toBe('listening');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SILENCE_PAUSE_MS);
     });
     expect(useDictation.getState()).toMatchObject({ phase: 'paused', autoPaused: true });
     expect(document.querySelector('.ai-dictation')).not.toBeNull();
@@ -720,6 +857,7 @@ describe('a dictation session', () => {
     expect(speech.recordings).toHaveLength(3);
     expect(speech.recordings[1]!.stopped).toBe(true);
     expect(useDictation.getState().phase).toBe('listening');
+    intervalSpy.mockRestore();
   });
 
   it("starting again (push-to-talk, the palette) goes on in the same dictation; another target's button starts a new one", async () => {
@@ -885,7 +1023,7 @@ describe('a dictation session', () => {
       await useDictation.getState().start({ kind: 'terminal', id: 'local\0plain', label: 'sh' });
       useDictation.getState().setBuffer('echo one\necho two\r\necho three');
     });
-    expect(document.body.querySelector('.ai-dictation-note')).toBeTruthy();
+    expect(document.body.querySelector('[data-note="plain-paste"]')).toBeTruthy();
     await act(async () => {
       expect(useDictation.getState().insertBuffer()).toBe(true);
     });
@@ -904,7 +1042,7 @@ describe('a dictation session', () => {
       await useDictation.getState().start({ kind: 'terminal', id: 'local\0bracket', label: 'zsh' });
       useDictation.getState().setBuffer('echo one\necho two');
     });
-    expect(document.body.querySelector('.ai-dictation-note')).toBeNull();
+    expect(document.body.querySelector('[data-note="plain-paste"]')).toBeNull();
     await act(async () => {
       expect(useDictation.getState().insertBuffer()).toBe(true);
     });

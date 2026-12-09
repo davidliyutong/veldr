@@ -21,15 +21,16 @@ export function statusOf(code: string): number {
   return 400;
 }
 
-/** The Fail of an agent's refusal (its code and text). */
-export const agentFail = (code: string, message: string): Fail => new Fail(code || 'failed', statusOf(code || 'failed'), message || code);
+/** The Fail of an agent's refusal (its code, text and detail). */
+export const agentFail = (code: string, message: string, detail?: string): Fail =>
+  new Fail(code || 'failed', statusOf(code || 'failed'), message || code, { detail });
 
 /** A failure the agent answered keeps its code; anything else is the
  * transport's. */
 function failOf(e: unknown): Fail {
   if (e instanceof Fail) return e;
   if (e instanceof AgentError && e.reply && !e.reply.ok) {
-    return agentFail(e.reply.code ?? '', e.reply.error ?? '');
+    return agentFail(e.reply.code ?? '', e.reply.error ?? '', e.reply.detail);
   }
   if (e instanceof Error && e.name === 'AbortError') throw e;
   return new Fail('transport', 502, e instanceof Error ? e.message : String(e));
@@ -92,7 +93,8 @@ export async function open<P extends Protocol, K extends keyof P['actions'] & st
   } catch (e) {
     throw failOf(e);
   }
-  // An action without a result; null is a result (a Go nil slice).
+  // An action without a result (none in the reply) parses as {}; null is
+  // a result of its own.
   const parsed = def.result.safeParse(raw === undefined ? {} : raw);
   if (!parsed.success) {
     conn.reader.release();

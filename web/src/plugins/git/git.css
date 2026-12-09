@@ -19,26 +19,23 @@
   height: 100%;
   min-height: 0;
 }
-.git-empty {
-  padding: 12px;
-}
 .git-dir {
   margin-top: 6px;
   font-family: var(--mono);
+  overflow-wrap: anywhere;
 }
 .git-look-again {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  margin-top: 8px;
 }
 .git-repo-pick {
+  margin: 4px 8px;
+}
+/* A list cut short (nested repositories, changed files). */
+.git-cut {
   margin: 0 8px 4px;
 }
-.git-repos-cut {
-  margin: 0 8px 4px;
-}
-.git-toolbar,
 .git-branch,
 .git-commit-row,
 .git-state,
@@ -48,19 +45,21 @@
 .git-detail-head {
   display: flex;
   align-items: center;
+  -webkit-user-select: none;
+  user-select: none;
   gap: 2px;
   min-width: 0;
 }
-/* The panel's tools: a toolbar like a pane's header; the branch, a row. */
-.git-toolbar {
-  position: relative;
-  flex: none;
-  height: var(--h-toolbar);
-  padding: 0 4px 0 12px;
-}
+/* The repository's name, before its branch. */
 .git-title {
+  flex: 0 1 auto;
+  min-width: 0;
   font-weight: 600;
-  font-size: var(--fs-md);
+}
+/* Its actions' busy mark (in the panel's header). */
+.git-busy {
+  margin: 0 4px;
+  color: var(--accent);
 }
 .git-detail-head .icon {
   min-width: var(--ctl-sm);
@@ -74,7 +73,7 @@
   flex: none;
   height: var(--h-row);
   padding: 0 4px 0 12px;
-  margin-bottom: 4px;
+  margin: 2px 0 4px;
   font-size: var(--fs-md);
   gap: 6px;
 }
@@ -116,48 +115,6 @@
   background: var(--bg-2);
   box-shadow: inset 3px 0 0 var(--warning);
   gap: 6px;
-}
-.git-error {
-  margin: 0 8px 6px;
-  color: var(--error);
-  white-space: pre-wrap;
-}
-/* Overlaid along the bottom edge of the toolbar so long-running git actions
-   indicate progress without shifting the commit box or file list vertically. */
-.git-busy {
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  height: 2px;
-  overflow: hidden;
-  pointer-events: none;
-}
-.git-busy::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: -40%;
-  width: 40%;
-  background: var(--accent);
-  animation: git-progress 1.2s ease-in-out infinite;
-}
-@keyframes git-progress {
-  from {
-    transform: translateX(0);
-  }
-  to {
-    transform: translateX(350%);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .git-busy::after {
-    left: 0;
-    width: 100%;
-    opacity: 0.5;
-    animation: none;
-  }
 }
 .git-commit {
   padding: 0 8px 6px;
@@ -286,6 +243,28 @@ body.resizing-row .git-history-resizer {
   height: calc(var(--h-row) * 12);
   min-height: calc(var(--h-row) * 2);
 }
+.git-history-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--line);
+  min-width: 0;
+  overflow: hidden;
+}
+.git-history-bar .segmented.sm button {
+  min-height: 20px;
+  line-height: 18px;
+  padding: 0 7px;
+  font-size: var(--fs-xs);
+}
+.git-history-remotes {
+  margin-left: auto;
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  user-select: none;
+}
 .git-history-body .callout {
   margin: 4px 8px;
 }
@@ -332,16 +311,10 @@ body.resizing-row .git-history-resizer {
   flex: 0 1 auto;
 }
 /* A branch or tag at a commit, in its lane's color (--ref). */
+/* A ref at a commit (RefBadge): the kit's badge in its lane's color. */
 .git-ref {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
   gap: 2px;
   max-width: 9rem;
-  height: 1.45em;
-  padding: 0 6px;
-  border-radius: 999px;
-  font-size: var(--fs-xs);
   font-weight: 600;
   color: var(--ref);
   background: color-mix(in srgb, var(--ref) 16%, transparent);
@@ -359,9 +332,9 @@ body.resizing-row .git-history-resizer {
 .git-ref.tag {
   border-radius: var(--radius-sm);
 }
-.git-ref .lucide {
-  width: 0.85em;
-  height: 0.85em;
+.git-ref.head,
+.git-ref.stash {
+  border-style: dashed;
 }
 .git-graph-cell {
   flex: none;
@@ -395,10 +368,9 @@ body.resizing-row .git-history-resizer {
 .git-graph-bar > * {
   flex-shrink: 0;
 }
-.git-graph-bar select {
+/* The branches the graph shows (a Picker). */
+.git-graph-filter {
   max-width: 14rem;
-  min-height: var(--ctl-sm);
-  height: var(--ctl-sm);
 }
 .git-check {
   display: inline-flex;
@@ -496,40 +468,6 @@ body.resizing-row .git-history-resizer {
   font-family: var(--mono);
   font-size: var(--fs-sm);
 }
-.git-badge {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  max-width: 14rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  padding: 0 6px;
-  border: 1px solid var(--line-2);
-  border-radius: 999px;
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  line-height: 1.5;
-  background: var(--bg-2);
-}
-.git-badge.current {
-  font-weight: 700;
-}
-.git-badge.remote {
-  font-style: italic;
-  color: var(--fg-dim);
-}
-.git-badge.tag {
-  border-radius: var(--radius-sm);
-}
-.git-badge.head,
-.git-badge.stash {
-  border-style: dashed;
-}
-.git-badge .lucide {
-  width: 0.75rem;
-  height: 0.75rem;
-}
 .git-graph-detail {
   position: absolute;
   left: 0;
@@ -593,8 +531,12 @@ body.resizing-row .git-history-resizer {
 .git-stat .del {
   color: var(--ds-git-deleted);
 }
-.git-note {
+/* A binary file's notice: each version's size, whether it changed. */
+.git-binary {
   padding: 12px;
+}
+.git-binary-change {
+  color: var(--fg);
 }
 
 /* ---- diff pane ---- */
@@ -640,6 +582,120 @@ body.resizing-row .git-history-resizer {
   flex: 1;
   min-height: 0;
 }
+/* A binary file's versions (BinaryDiff.tsx): side by side, each under its
+   name and size, or in one place (inline); an image on the checkerboard
+   its transparency shows on, as large as fits, a PDF filling its box. */
+.git-media {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+}
+.git-media-side {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.git-media-side + .git-media-side {
+  border-left: 1px solid var(--line);
+}
+.git-media-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: var(--h-toolbar);
+  padding: 0 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fs-md);
+}
+.git-media-label {
+  min-width: 0;
+}
+/* A version that is only on one side: the kit's badge in Git's colors. */
+.git-media-note.added {
+  color: var(--ds-git-added);
+  border-color: color-mix(in srgb, var(--ds-git-added) 45%, transparent);
+}
+.git-media-note.deleted {
+  color: var(--ds-git-deleted);
+  border-color: color-mix(in srgb, var(--ds-git-deleted) 45%, transparent);
+}
+/* Inline: each version's name a button that shows it. */
+.git-media-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: var(--ctl-sm);
+  padding: 0 6px;
+  font: inherit;
+  color: var(--fg-dim);
+  background: none;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.git-media-pick:hover {
+  background: var(--bg-2);
+}
+.git-media-pick.on {
+  color: var(--fg);
+  border-color: var(--line-2);
+}
+.git-media-fade {
+  flex: 1;
+  min-width: 48px;
+  max-width: 240px;
+}
+.git-media-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  background: repeating-conic-gradient(var(--checker-a) 0% 25%, var(--checker-b) 0% 50%) 50% / 20px 20px;
+}
+.git-media-body img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  margin: auto;
+}
+/* A PDF's toolbar in a narrow half hides what does not fit rather than
+   wrapping its page count. */
+.git-media .pdf-toolbar {
+  overflow: hidden;
+  white-space: nowrap;
+}
+.git-media-body > .empty-note {
+  margin: auto;
+  background: var(--bg);
+}
+/* Two images in one place, the slider fading one into the other. */
+.git-media-stack {
+  overflow: hidden;
+}
+.git-media-layer {
+  position: absolute;
+  inset: 0;
+  display: flex;
+}
+.git-binary-sizes {
+  margin: 8px 0;
+  border-collapse: collapse;
+}
+.git-binary-sizes th {
+  padding: 2px 16px 2px 0;
+  font-weight: normal;
+  text-align: left;
+  color: var(--fg-dim);
+}
 
 .git-diff-bar > *,
 .git-diff-actions > * {
@@ -679,4 +735,62 @@ body.resizing-row .git-history-resizer {
   cursor: default;
   color: var(--fg);
   opacity: 1;
+}
+/* Interactive "+N" overflow button for commits with many refs (History & GraphPane). */
+button.git-ref-more {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
+  height: 1.45em;
+  padding: 0 0.55em;
+  border-radius: 999px;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1;
+  font-family: inherit;
+  color: var(--fg-dim);
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  cursor: pointer;
+}
+button.git-ref-more:hover {
+  color: var(--fg);
+  background: var(--bg-3);
+  border-color: var(--accent);
+}
+button.git-ref-more:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+/* Stash indicator button in GraphPane toolbar, keeping stashes reachable when filtered. */
+.git-graph-stashes {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 0;
+  height: var(--ctl-sm);
+  padding: 0 7px;
+  font: inherit;
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
+  background: none;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.git-graph-stashes .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.git-graph-stashes:hover {
+  color: var(--fg);
+  background: var(--bg-2);
+}
+.git-graph-stashes.filtered {
+  color: var(--fg);
+  background: var(--accent-soft);
+  border-color: var(--accent);
 }

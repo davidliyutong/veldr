@@ -1,9 +1,9 @@
 // Names the host a process runs on, for files that must be kept per host
 // although the directory holding them may be on a home that several hosts
 // share (NFS): databases, logs, executables, runtime directories and the
-// terminal core's session (as the Go program of earlier releases named it:
-// both must name a host alike, or the one would not find the other's
-// files).
+// terminal core's session. A key or id names files that already exist, so
+// how one is made never changes: the hashes, the white space trimmed and
+// the case folded are part of it (hostid.test.ts holds its vectors).
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -11,11 +11,12 @@ import { hostname } from 'node:os';
 import { join } from 'node:path';
 
 /** A machine id: the system's text, or its bytes when they are not UTF-8
- * (a binary /etc/hostid), which are hashed as they are, as Go does. */
+ * (a binary /etc/hostid), which are hashed as they are. */
 export type MachineID = string | Uint8Array;
 
 let thisKey: string | undefined;
 let thisID: string | undefined;
+let thisSuffix: string | undefined;
 
 /** This host's key: its whole name (name) and, when the system has one,
  * "-" with the first 8 hex digits of the SHA-256 of its machine id
@@ -57,6 +58,40 @@ export function idOf(h: string, id: MachineID): string {
   return n.length <= 24 ? n : idHash('host name', n);
 }
 
+/** What this host's files are named with (hostentry.ts): its id (id) when
+ * the system has a machine id, which the host's name never changes; else
+ * its key (key), the host's name, as a host without a machine id has
+ * nothing else to tell it from another. */
+export function fileKey(): string {
+  return keySuffix() !== '' ? id() : key();
+}
+
+/** What every key of this machine ends with, whatever its name was: "-"
+ * and the hash of its machine id (keyOf); "" without a machine id. */
+export function keySuffix(): string {
+  thisSuffix ??= keySuffixOf(machineID());
+  return thisSuffix;
+}
+
+/** keySuffix for machine id id ("" for none). */
+export function keySuffixOf(id: MachineID): string {
+  id = trimID(id);
+  return id.length ? '-' + idHash('store host', id) : '';
+}
+
+/** Whether k names this machine in a file's name: its fileKey, its key,
+ * or a key it had under another name (name-<hash of its machine id>;
+ * macOS changes a host's name with the network). */
+export function ofThisMachine(k: string): boolean {
+  return ofMachine(k, key(), fileKey(), keySuffix());
+}
+
+/** ofThisMachine for a machine of key, fileKey and keySuffix. */
+export function ofMachine(k: string, key: string, fileKey: string, suffix: string): boolean {
+  if (k === key || k === fileKey) return true;
+  return suffix !== '' && k.length > suffix.length && k.endsWith(suffix) && validKey(k);
+}
+
 function idHash(prefix: string, s: MachineID): string {
   return createHash('sha256')
     .update(prefix + '\0')
@@ -65,20 +100,21 @@ function idHash(prefix: string, s: MachineID): string {
     .slice(0, 8);
 }
 
-/** Go's unicode.IsSpace, which strings.TrimSpace trims (JavaScript's trim
- * also trims U+FEFF, Go's does not). */
-const goSpace = '\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000';
-const goTrim = new RegExp(`^[${goSpace}]+|[${goSpace}]+$`, 'g');
+/** The white space a name or an id loses at its ends: the ASCII spaces
+ * and Unicode's White_Space, which takes U+0085 and not U+FEFF (unlike
+ * String.prototype.trim): with another set some host's key would change. */
+const SPACE = '\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000';
+const SPACE_AT_ENDS = new RegExp(`^[${SPACE}]+|[${SPACE}]+$`, 'g');
 
-/** s without white space at its ends, as Go's strings.TrimSpace. */
-export function trimSpace(s: string): string {
-  return s.replace(goTrim, '');
+/** s without white space (SPACE) at its ends. */
+function trimWhiteSpace(s: string): string {
+  return s.replace(SPACE_AT_ENDS, '');
 }
 
 /** id without white space at its ends; bytes that are not UTF-8 lose
  * ASCII white space only. */
 function trimID(id: MachineID): MachineID {
-  if (typeof id === 'string') return trimSpace(id);
+  if (typeof id === 'string') return trimWhiteSpace(id);
   let a = 0;
   let b = id.length;
   const space = (c: number) => c === 0x20 || (c >= 0x09 && c <= 0x0d);
@@ -109,8 +145,8 @@ export function machineIDOfFiles(files: readonly string[]): MachineID {
       continue;
     }
     const s = b.toString('utf8');
-    // Bytes that are not UTF-8 stay bytes: their hash is Go's.
-    const id = Buffer.from(s, 'utf8').equals(b) ? trimSpace(s) : trimID(b);
+    // Bytes that are not UTF-8 stay bytes, hashed as they are.
+    const id = Buffer.from(s, 'utf8').equals(b) ? trimWhiteSpace(s) : trimID(b);
     const bytes = typeof id === 'string' ? Buffer.byteLength(id) : id.length;
     if (bytes > 0 && bytes <= 256) return id;
   }
@@ -136,7 +172,7 @@ function platformUUID(): string {
 export function ioregUUID(out: string): string {
   for (const line of out.split('\n')) {
     const eq = line.indexOf('=');
-    if (eq >= 0 && trimSpace(line.slice(0, eq)) === '"IOPlatformUUID"') return trimQuotes(trimSpace(line.slice(eq + 1)));
+    if (eq >= 0 && line.slice(0, eq).trim() === '"IOPlatformUUID"') return trimQuotes(line.slice(eq + 1).trim());
   }
   return '';
 }
@@ -184,7 +220,7 @@ export const MAX_NAME = 128;
  * ends, at most MAX_NAME bytes; "localhost" for none. */
 export function name(h: string): string {
   let b = '';
-  for (const ch of trimSpace(h)) {
+  for (const ch of trimWhiteSpace(h)) {
     if (b.length >= MAX_NAME) break;
     const c = lowerASCII(ch);
     b += c !== '' && /^[a-z0-9_.-]$/.test(c) ? c : '_';
@@ -193,9 +229,8 @@ export function name(h: string): string {
   return n !== '' ? n : 'localhost';
 }
 
-/** The lowercase of ch when it is ASCII, as Go's unicode.ToLower has it
- * (its simple mapping: U+0130 and the Kelvin sign become ASCII letters);
- * "" for any other. */
+/** The lowercase of ch when it is an ASCII letter by its simple case
+ * mapping (ASCII, U+0130 to i, the Kelvin sign to k); "" for any other. */
 function lowerASCII(ch: string): string {
   const c = ch.codePointAt(0)!;
   if (c < 0x80) return ch.toLowerCase();
@@ -210,4 +245,28 @@ function lowerASCII(ch: string): string {
  * hash. */
 export function validKey(k: string): boolean {
   return k !== '' && k.length <= MAX_NAME + 9 && !k.startsWith('.') && !k.endsWith('.') && /^[a-z0-9_.-]+$/.test(k);
+}
+
+const LEGACY_SUFFIX = /-[0-9a-f]{8}$/;
+
+/** The trailing "-<8 hex>" machine-id suffix of a legacy host key
+ * (<name>-<hash>), or "" for a bare host id or a key without one. */
+export function legacyKeySuffix(k: string): string {
+  if (!validKey(k)) return '';
+  const m = LEGACY_SUFFIX.exec(k);
+  return m && m.index > 0 ? m[0] : '';
+}
+
+/** Legacy machine-id suffixes that appear more than once in keys (another
+ * machine's ambiguous legacy candidates left behind after its host name
+ * changed, which pruning on a shared home must leave untouched). */
+export function ambiguousLegacySuffixes(keys: readonly string[]): Set<string> {
+  const counts = new Map<string, number>();
+  for (const k of keys) {
+    const s = legacyKeySuffix(k);
+    if (s !== '') counts.set(s, (counts.get(s) ?? 0) + 1);
+  }
+  const out = new Set<string>();
+  for (const [s, n] of counts) if (n > 1) out.add(s);
+  return out;
 }

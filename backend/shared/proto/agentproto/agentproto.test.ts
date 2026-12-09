@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { PassThrough } from 'node:stream';
 import { SLUG } from '#shared/lib/brand.ts';
-import { formatRFC3339 } from '#shared/lib/gotime.ts';
+import { formatRFC3339 } from '#shared/lib/times.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import {
   CHAT_HOST_NAME,
@@ -157,7 +157,11 @@ describe('proto', () => {
     expect(JSON.stringify(ev)).toBe('{"terminal":"t1","agent":"claude","status":"idle"}');
     expect(JSON.stringify({ op: Op.Detect } satisfies Header)).toBe('{"op":"detect"}');
     expect(JSON.stringify({ op: Op.Detect, sessions: true } satisfies Header)).toBe('{"op":"detect","sessions":true}');
-    expect(Object.values(SessionFrom)).toEqual(['argv', 'pid', 'fd', 'start', 'hook', 'guess']);
+    expect(Object.values(SessionFrom)).toEqual(['argv', 'pid', 'fd', 'start', 'hook', 'guess', 'ambiguous', 'recent', 'user']);
+    const amb: DetectEvent = { terminal: 't1', agent: 'claude', status: 'idle', session_status: 'ambiguous' };
+    expect(JSON.stringify(amb)).toBe('{"terminal":"t1","agent":"claude","status":"idle","session_status":"ambiguous"}');
+    const declined: DetectEvent = { terminal: 't1', agent: 'codex', status: 'idle', session_status: 'declined' };
+    expect(JSON.stringify(declined)).toBe('{"terminal":"t1","agent":"codex","status":"idle","session_status":"declined"}');
   });
 });
 
@@ -263,7 +267,7 @@ describe('transcript', () => {
     }
   });
 
-  test('times as Go writes them', () => {
+  test('times: RFC 3339 in UTC, the fraction without its trailing zeros', () => {
     expect(formatRFC3339(new Date(Date.UTC(2026, 10, 2, 9, 30, 0, 120)))).toBe('2026-11-02T09:30:00.12Z');
     expect(formatRFC3339(new Date(Date.UTC(2026, 10, 2, 9, 30, 0, 7)))).toBe('2026-11-02T09:30:00.007Z');
   });
@@ -291,7 +295,7 @@ describe('transcript', () => {
 });
 
 describe('gui', () => {
-  test('frame headers, as the Go program encodes them', () => {
+  test('frame headers, big-endian', () => {
     const h = { window: 0x01020304, layer: 7, x: -2, y: 300, w: 640, h: 480, enc: GUIEnc.JPEG, seq: 0xfffffffe };
     const b = marshalFrameHeader(h);
     expect(b.toString('hex')).toBe('0102030400000007fffe012c028001e001fffffffe');

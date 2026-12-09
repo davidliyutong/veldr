@@ -2,8 +2,9 @@
 //
 // The Git plugin's diff pane (plugins/git/DiffPane.tsx) with Monaco
 // replaced: which versions each mode compares, staging and unstaging the
-// selected ranges as patches, and saving the working tree's side through
-// the file explorer's save.
+// selected ranges and the changes the gutter is beside as patches, how
+// diffs show (the settings their toolbar sets), and saving the working
+// tree's side through the file explorer's save.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -19,10 +20,19 @@ const monacoText = (v: string) => {
   return v.replace(/\r\n|\r|\n/g, cr > all / 2 ? '\r\n' : '\n');
 };
 
+/** A URI as Monaco writes it: the query encoded, the fragment last. */
+const fakeUri = (o: { scheme: string; path: string; query?: string; fragment?: string }) => ({
+  ...o,
+  toString: () => `${o.scheme}:${o.path}${o.query ? `?${encodeURIComponent(o.query)}` : ''}${o.fragment ? `#${o.fragment}` : ''}`,
+});
+
 class FakeModel {
   version = 1;
   private listeners: Array<() => void> = [];
-  constructor(public value = '') {}
+  constructor(
+    public value = '',
+    public uri?: ReturnType<typeof fakeUri>,
+  ) {}
   getValue() {
     return this.value;
   }
@@ -43,7 +53,11 @@ class FakeModel {
 const side = () => ({
   selections: [] as { startLineNumber: number; endLineNumber: number; endColumn: number }[],
   commands: [] as Array<() => void>,
+  actions: [] as Array<{ id: string; label: string; keybindings?: number[]; run(): void }>,
   focusListener: undefined as (() => void) | undefined,
+  scrollListeners: [] as Array<(e: { scrollTop: number; scrollLeft: number }) => void>,
+  scrollTop: 0,
+  scrollLeft: 0,
   readOnly: undefined as boolean | undefined,
   onKeyDown(
     f: (e: { equals(k: number): boolean; browserEvent: { repeat: boolean }; preventDefault(): void; stopPropagation(): void }) => void,
@@ -53,8 +67,38 @@ const side = () => ({
     );
     return { dispose() {} };
   },
+  addAction(a: { id: string; label: string; keybindings?: number[]; run(): void }) {
+    this.actions.push(a);
+    return { dispose() {} };
+  },
   onDidFocusEditorText(f: () => void) {
     this.focusListener = f;
+  },
+  onDidScrollChange(f: (e: { scrollTop: number; scrollLeft: number }) => void) {
+    this.scrollListeners.push(f);
+    return {
+      dispose: () => {
+        const i = this.scrollListeners.indexOf(f);
+        if (i >= 0) this.scrollListeners.splice(i, 1);
+      },
+    };
+  },
+  getScrollTop() {
+    return this.scrollTop;
+  },
+  setScrollTop(v: number) {
+    this.scrollTop = v;
+  },
+  getScrollLeft() {
+    return this.scrollLeft;
+  },
+  setScrollLeft(v: number) {
+    this.scrollLeft = v;
+  },
+  emitScroll(top: number, left = 0) {
+    this.scrollTop = top;
+    this.scrollLeft = left;
+    this.scrollListeners.forEach((l) => l({ scrollTop: top, scrollLeft: left }));
   },
   getSelections() {
     return this.selections;
@@ -97,15 +141,20 @@ const editor = {
   dispose() {},
 };
 const monaco = {
-  Uri: { from: (o: unknown) => o },
-  KeyMod: { CtrlCmd: 2048 },
-  KeyCode: { KeyS: 49 },
-  editor: { getModel: () => null, createModel: () => new FakeModel() },
+  Uri: { from: fakeUri },
+  KeyMod: { CtrlCmd: 2048, Alt: 512 },
+  KeyCode: { KeyS: 49, KeyZ: 56 },
+  editor: { getModel: () => null, createModel: (_v: string, _l: unknown, uri: ReturnType<typeof fakeUri>) => new FakeModel('', uri) },
 };
 vi.mock('../plugins/monaco', () => ({
   setLanguage: vi.fn(),
+  addDiffGutterActions: vi.fn(async () => {}),
   createDiffEditor: vi.fn(async (_el: HTMLElement, o: Record<string, unknown>) => {
     editor.opts = { ...o };
+    editor.modifiedSide.scrollTop = 0;
+    editor.modifiedSide.scrollLeft = 0;
+    editor.originalSide.scrollTop = 0;
+    editor.originalSide.scrollLeft = 0;
     return { monaco, editor };
   }),
 }));
@@ -113,34 +162,44 @@ vi.mock('../plugins/monaco', () => ({
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import { t } from '../i18n';
-import { DiffPane, diffTitle, followed } from '../plugins/git/DiffPane';
+import { DiffPane, diffScrollKey, diffScrollStore, diffTitle, followed } from '../plugins/git/DiffPane';
+import '../plugins/files/ops';
 import { refresh, repoKey, useGit } from '../plugins/git/state';
 import type { StatusFile } from '../plugins/git/api';
-import { useSettings } from '../settings';
+import { applySettings, useSettings } from '../settings';
 import { MIXED_LINE_ENDINGS } from '../eol';
+import { addDiffGutterActions, createDiffEditor, type DiffGutterAction } from '../plugins/monaco';
+import { DIFF_FOLD, DIFF_INLINE, DIFF_WORD_WRAP, resetDiffPrefs } from '../plugins/git/diffPrefs';
 import { settle } from './fakeTerms';
+import { useDialog } from '../dialog';
+import { isItem } from '../contextMenu';
+import { gitPlugin } from '../plugins/git';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const ROOT = '/r';
 /** The versions of f.txt by source ("source:path" for another file). */
-const original: Record<string, { text: string; mtime?: number }> = {
+const original: Record<string, { text: string; mtime?: number; submodule?: boolean; commit?: string }> = {
   index: { text: 'a\nb\nc\n' },
   worktree: { text: 'a\nB\nc\nD\n', mtime: 5000 },
   head: { text: 'a\nb\n' },
   abc1234: { text: 'new\n' },
   'abc1234^1': { text: 'old\n' },
 };
-let blobs: Record<string, { text: string; mtime?: number }> = { ...original };
+let blobs: Record<string, { text: string; mtime?: number; submodule?: boolean; commit?: string }> = { ...original };
 
 describe('DiffPane', () => {
   let host: HTMLDivElement;
   let root: Root;
   const posts: Array<{ path: string; body: unknown; q?: URLSearchParams }> = [];
   const gets: string[] = [];
+  /** Settings saved, and whether the hub refuses them (a viewer). */
+  const puts: unknown[] = [];
+  let refuse = false;
   /** Blob reads of a path wait for its promise. */
   let holds: Record<string, Promise<void>> = {};
   let statusFiles: StatusFile[] = [];
+  let statEntries: Array<{ path: string; exists: boolean; size: number; mtime: number; is_dir?: boolean }> | undefined;
   const flush = async () => {
     for (let i = 0; i < 4; i++) await act(async () => settle());
   };
@@ -158,7 +217,9 @@ describe('DiffPane', () => {
     await flush();
   };
   const button = (label: string) =>
-    [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.title === label || b.textContent?.trim() === label);
+    [...host.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.title === label || b.getAttribute('aria-label') === label || b.textContent?.trim() === label,
+    );
 
   beforeEach(() => {
     posts.length = 0;
@@ -166,19 +227,36 @@ describe('DiffPane', () => {
     blobs = { ...original };
     holds = {};
     statusFiles = [];
+    statEntries = undefined;
+    diffScrollStore.clear();
     editor.model = undefined;
     editor.lineChanges = [];
     editor.modifiedSide = side();
     editor.originalSide = side();
     useGit.setState({ repos: {} });
+    puts.length = 0;
+    refuse = false;
+    resetDiffPrefs();
+    useSettings.setState((st) => {
+      const values = { ...st.values };
+      delete values[DIFF_FOLD];
+      delete values[DIFF_INLINE];
+      delete values[DIFF_WORD_WRAP];
+      return { values };
+    });
     vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
       const url = new URL(input, 'http://x');
       const action = url.pathname.split('/').pop()!;
+      if (init?.method === 'PUT') {
+        puts.push(JSON.parse(String(init.body)));
+        return refuse ? new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 }) : new Response('{}');
+      }
       if (init?.method === 'POST') {
         const body = action === 'write' ? new TextDecoder().decode(init.body as Uint8Array) : JSON.parse(String(init.body));
         posts.push({ path: url.pathname, body, q: url.searchParams });
         if (action === 'write')
           return new Response(JSON.stringify({ entry: { path: url.searchParams.get('path'), exists: true, size: 3, mtime: 6000 } }));
+        if (action === 'stat' && statEntries) return new Response(JSON.stringify({ entries: statEntries }));
         return new Response('{}');
       }
       if (action === 'blob') {
@@ -187,7 +265,15 @@ describe('DiffPane', () => {
         gets.push(`${k}:${q.get('path')}`);
         const b = q.get('path') === 'f.txt' ? blobs[k] : blobs[`${k}:${q.get('path')}`];
         const body = JSON.stringify(
-          b ? { exists: true, text: b.text, size: b.text.length, mtime: b.mtime } : { exists: false, text: '', size: 0 },
+          b
+            ? {
+                exists: true,
+                text: b.text,
+                size: b.text.length,
+                mtime: b.mtime,
+                ...(b.submodule ? { submodule: true, commit: b.commit } : {}),
+              }
+            : { exists: false, text: '', size: 0 },
         );
         await holds[q.get('path')!];
         return new Response(body);
@@ -281,6 +367,42 @@ describe('DiffPane', () => {
     expect(w.q!.get('size')).toBe(String('a\nB\nc\nD\n'.length));
   });
 
+  // Reload never drops unsaved text without asking (doc 28): cancel keeps
+  // it, Don't Save reads the file again.
+  it('asks before Reload drops unsaved text', async () => {
+    await render({ mode: 'worktree' });
+    editor.model!.modified.setValue('mine\n');
+    await flush();
+    const reads = gets.length;
+    await act(async () => button(t('git.diff.reload'))!.click());
+    let req = useDialog.getState().current as { kind: string; title: string; resolve(ok: boolean, c?: boolean, alt?: boolean): void };
+    expect(req.title).toBe(t('git.diff.reloadTitle', { name: 'f.txt' }));
+    await act(async () => req.resolve(false));
+    await flush();
+    expect(editor.model!.modified.getValue()).toBe('mine\n');
+    expect(gets.length).toBe(reads);
+    await act(async () => button(t('git.diff.reload'))!.click());
+    req = useDialog.getState().current as typeof req;
+    await act(async () => req.resolve(false, false, true));
+    await flush();
+    expect(editor.model!.modified.getValue()).toBe('a\nB\nc\nD\n');
+    expect(posts.some((p) => p.path.endsWith('/p/files/write'))).toBe(false);
+  });
+
+  it('offers the file’s actions in the header’s and tab’s menu', async () => {
+    useStore.getState().setViewOnly(false);
+    const labels = (v: Record<string, unknown>) =>
+      gitPlugin.paneViews!.diff.menu!('m', { id: 'd1', plugin: 'git', kind: 'diff', repo: ROOT, path: 'f.txt', ...v })
+        .filter(isItem)
+        .map((e) => e.label);
+    expect(labels({ mode: 'worktree' }).slice(0, 2)).toEqual([t('git.diff.stageFile'), t('git.discard')]);
+    expect(labels({ mode: 'staged' })[0]).toBe(t('git.diff.unstageFile'));
+    expect(labels({ mode: 'commit', rev: 'abc' })).not.toContain(t('git.diff.stageFile'));
+    useStore.getState().setViewOnly(true);
+    expect(labels({ mode: 'worktree' })).not.toContain(t('git.discard'));
+    useStore.getState().setViewOnly(false);
+  });
+
   // Switching files fast: the earlier file's answer comes last and is
   // dropped.
   it('shows the file it shows now after a fast switch', async () => {
@@ -349,6 +471,183 @@ describe('DiffPane', () => {
     expect(w.body).toBe('a\n');
   });
 
+  // How diffs show is the UI's settings (owner ui: the client's own hub
+  // keeps them), which the toolbar's buttons set for every diff, in every
+  // window and after a restart.
+  it('shows diffs as the settings say, which its buttons set for every diff', async () => {
+    const created = () => vi.mocked(createDiffEditor).mock.calls.at(-1)![1] as Record<string, unknown>;
+    const pressed = () => button(t('git.diff.fold'))!.getAttribute('aria-pressed');
+    await render({ mode: 'worktree' });
+    expect(created()).toMatchObject({ renderSideBySide: true, hideUnchangedRegions: { enabled: true } });
+    expect(pressed()).toBe('true');
+    await act(async () => button(t('git.diff.fold'))!.click());
+    await act(async () => button(t('git.diff.inline'))!.click());
+    await flush();
+    expect(editor.opts).toMatchObject({ renderSideBySide: false, hideUnchangedRegions: { enabled: false } });
+    expect(puts).toEqual([
+      { key: DIFF_FOLD, value: false },
+      { key: DIFF_INLINE, value: true },
+    ]);
+    expect(useSettings.getState().values[DIFF_FOLD]?.value).toBe(false);
+
+    // Another diff, opened after this one closed, is made as chosen.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await render({ mode: 'staged' });
+    expect(created()).toMatchObject({ renderSideBySide: false, hideUnchangedRegions: { enabled: false } });
+    expect(pressed()).toBe('false');
+    expect(button(t('git.diff.sideBySide'))).toBeDefined();
+
+    // A change made in another window reaches the open diff as the hub pushes it.
+    await act(async () => applySettings({ values: { ...useSettings.getState().values, [DIFF_FOLD]: { value: true, source: 'global' } } }));
+    expect(editor.opts).toMatchObject({ hideUnchangedRegions: { enabled: true } });
+    expect(pressed()).toBe('true');
+
+    // A change the hub refuses (a viewer's) holds in this window.
+    refuse = true;
+    await act(async () => button(t('git.diff.fold'))!.click());
+    await flush();
+    expect(useSettings.getState().values[DIFF_FOLD]?.value).toBe(true);
+    expect(editor.opts).toMatchObject({ hideUnchangedRegions: { enabled: false } });
+    expect(pressed()).toBe('false');
+  });
+
+  it('toggles diff soft-wrap via toolbar button, Alt+Z on both sides, and git.diffWordWrap setting', async () => {
+    const created = () => vi.mocked(createDiffEditor).mock.calls.at(-1)![1] as Record<string, unknown>;
+    const wrapBtn = () => button(t('git.diff.wordWrap'))!;
+    await render({ mode: 'worktree' });
+    expect(created()).toMatchObject({ diffWordWrap: 'off' });
+    expect(wrapBtn().getAttribute('aria-pressed')).toBe('false');
+
+    // Toolbar button turns diffWordWrap on and persists git.diffWordWrap.
+    await act(async () => wrapBtn().click());
+    await flush();
+    expect(editor.opts).toMatchObject({ diffWordWrap: 'on' });
+    expect(wrapBtn().getAttribute('aria-pressed')).toBe('true');
+    expect(puts).toEqual([{ key: DIFF_WORD_WRAP, value: true }]);
+    expect(useSettings.getState().values[DIFF_WORD_WRAP]?.value).toBe(true);
+
+    // Alt+Z Monaco action is registered on both modified and original sides and toggles wrap.
+    const modAction = editor.modifiedSide.actions.find((a) => a.label === t('git.diff.wordWrap'))!;
+    const origAction = editor.originalSide.actions.find((a) => a.label === t('git.diff.wordWrap'))!;
+    expect(modAction).toBeDefined();
+    expect(origAction).toBeDefined();
+    expect(modAction.keybindings).toEqual([monaco.KeyMod.Alt | monaco.KeyCode.KeyZ]);
+    expect(origAction.keybindings).toEqual([monaco.KeyMod.Alt | monaco.KeyCode.KeyZ]);
+
+    await act(async () => modAction.run());
+    await flush();
+    expect(editor.opts).toMatchObject({ diffWordWrap: 'off' });
+    expect(wrapBtn().getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => origAction.run());
+    await flush();
+    expect(editor.opts).toMatchObject({ diffWordWrap: 'on' });
+    expect(wrapBtn().getAttribute('aria-pressed')).toBe('true');
+
+    // Newly opened diff picks up persisted git.diffWordWrap setting.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await render({ mode: 'staged' });
+    expect(created()).toMatchObject({ diffWordWrap: 'on' });
+    expect(wrapBtn().getAttribute('aria-pressed')).toBe('true');
+
+    // Pushed setting update from another window updates the open diff.
+    await act(async () =>
+      applySettings({ values: { ...useSettings.getState().values, [DIFF_WORD_WRAP]: { value: false, source: 'global' } } }),
+    );
+    expect(editor.opts).toMatchObject({ diffWordWrap: 'off' });
+    expect(wrapBtn().getAttribute('aria-pressed')).toBe('false');
+  });
+
+  // Monaco's gutter beside each change holds Revert; Stage (a diff of the
+  // working tree) or Unstage (the index's) is beside it, side by side and
+  // inline, and beside a selection of changes too.
+  describe('the gutter beside changes', () => {
+    const actions = () => vi.mocked(addDiffGutterActions).mock.calls.at(-1)![0] as DiffGutterAction[];
+    const action = (id: string) => actions().find((a) => a.id.endsWith(id))!;
+    const right = () => editor.model!.modified.uri!;
+    const lines = (start: number, endExclusive: number) => ({ startLineNumber: start, endLineNumberExclusive: endExclusive });
+    const shownBy = (a: DiffGutterAction) => a.modifiedUri.test(right().toString());
+
+    it('stages the change it is beside', async () => {
+      await render({ mode: 'worktree' });
+      expect(editor.opts.renderGutterMenu).toBe(true);
+      expect(shownBy(action('.git.stageChange'))).toBe(true);
+      expect(shownBy(action('.git.unstageChange'))).toBe(false);
+      expect(action('.git.stageChange')).toMatchObject({ title: t('git.diff.stageChange'), icon: 'add', menu: 'hunk' });
+      // The line added at the end: the change the gutter is beside, whole.
+      editor.lineChanges = [
+        { originalStartLineNumber: 2, originalEndLineNumber: 2, modifiedStartLineNumber: 2, modifiedEndLineNumber: 2 },
+        { originalStartLineNumber: 3, originalEndLineNumber: 0, modifiedStartLineNumber: 4, modifiedEndLineNumber: 4 },
+      ];
+      await act(async () => editor.diffListener!());
+      await act(async () =>
+        action('.git.stageChange').run({
+          mapping: { original: lines(4, 4), modified: lines(4, 5) },
+          originalUri: right(),
+          modifiedUri: right(),
+        } as never),
+      );
+      await flush();
+      expect(posts.find((p) => p.path.endsWith('/applyPatch'))!.body).toEqual({
+        patch: 'diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,4 @@\n a\n b\n c\n+D\n',
+        cached: true,
+        repo: ROOT,
+      });
+
+      // Beside selected changes: the selected ranges of the right side.
+      posts.length = 0;
+      editor.modifiedSide.selections = [{ startLineNumber: 2, endLineNumber: 2, endColumn: 2 }];
+      await act(async () =>
+        action('.git.stageSelection').run({
+          mapping: { original: lines(2, 3), modified: lines(2, 3) },
+          originalUri: right(),
+          modifiedUri: right(),
+        } as never),
+      );
+      await flush();
+      expect(posts.find((p) => p.path.endsWith('/applyPatch'))!.body).toEqual({
+        patch: 'diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n',
+        cached: true,
+        repo: ROOT,
+      });
+    });
+
+    it('unstages the change it is beside from the index', async () => {
+      await render({ mode: 'staged' });
+      expect(shownBy(action('.git.unstageChange'))).toBe(true);
+      expect(shownBy(action('.git.stageChange'))).toBe(false);
+      await act(async () =>
+        action('.git.unstageChange').run({
+          mapping: { original: lines(3, 3), modified: lines(3, 4) },
+          originalUri: right(),
+          modifiedUri: right(),
+        } as never),
+      );
+      await flush();
+      expect(posts.find((p) => p.path.endsWith('/applyPatch'))!.body).toEqual({
+        patch: 'diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,2 @@\n a\n b\n-c\n',
+        cached: true,
+        repo: ROOT,
+      });
+    });
+
+    it('offers neither for a commit, an untracked file or a viewer', async () => {
+      await render({ mode: 'commit', rev: 'abc1234' });
+      expect(actions().some(shownBy)).toBe(false);
+      await act(async () => root.unmount());
+      root = createRoot(host);
+      await render({ mode: 'worktree', untracked: true });
+      expect(actions().some(shownBy)).toBe(false);
+      await act(async () => root.unmount());
+      root = createRoot(host);
+      await render({ mode: 'worktree' });
+      await act(async () => useStore.getState().setViewOnly(true));
+      expect(editor.opts.renderGutterMenu).toBe(false);
+    });
+  });
+
   // A file whose lines end in more than one way: Monaco shows them alike;
   // git.mixedLineEndings says what saves and range patches do.
   describe('mixed line endings', () => {
@@ -406,6 +705,113 @@ describe('DiffPane', () => {
       await flush();
       expect(posts.find((p) => p.path.endsWith('/p/files/write'))).toBeUndefined();
       expect(posts.find((p) => p.path.endsWith('/stage'))!.body).toEqual({ paths: ['f.txt'], repo: ROOT });
+    });
+  });
+
+  describe('metadata optimization, submodule pointers, and scroll persistence', () => {
+    it('checks filesApi.stat first on current() and reuses unchanged sides during hunk stage and unstage', async () => {
+      statEntries = [{ path: `${ROOT}/f.txt`, exists: true, size: blobs.worktree.text.length, mtime: 5000 }];
+      await render({ mode: 'worktree' });
+      gets.length = 0;
+
+      editor.lineChanges = [
+        { originalStartLineNumber: 2, originalEndLineNumber: 2, modifiedStartLineNumber: 2, modifiedEndLineNumber: 2 },
+        { originalStartLineNumber: 3, originalEndLineNumber: 0, modifiedStartLineNumber: 4, modifiedEndLineNumber: 4 },
+      ];
+      await act(async () => editor.diffListener!());
+      editor.modifiedSide.selections = [{ startLineNumber: 4, endLineNumber: 4, endColumn: 2 }];
+      await act(async () => button(t('git.diff.stageRanges'))!.click());
+      await flush();
+
+      // Stat verified the worktree file without fetching worktree blob, and post-stage refresh only re-fetched index.
+      expect(posts.some((p) => p.path.endsWith('/p/files/stat'))).toBe(true);
+      expect(posts.some((p) => p.path.endsWith('/applyPatch'))).toBe(true);
+      expect(gets).toEqual(['index:f.txt']);
+
+      // When stat reports an updated mtime, current() detects the change without double-downloading the blob.
+      gets.length = 0;
+      posts.length = 0;
+      statEntries = [{ path: `${ROOT}/f.txt`, exists: true, size: 10, mtime: 9000 }];
+      blobs.worktree = { text: 'a\nX\nc\nD\n', mtime: 9000 };
+      await act(async () => button(t('git.diff.stageRanges'))!.click());
+      await flush();
+      expect(posts.some((p) => p.path.endsWith('/applyPatch'))).toBe(false);
+      // Only one worktree blob fetch (during reload), never two.
+      expect(gets.filter((g) => g === 'worktree:f.txt')).toHaveLength(1);
+      expect(editor.model!.modified.getValue()).toBe('a\nX\nc\nD\n');
+
+      // In staged mode, unstaging a hunk reuses unchanged HEAD and only re-fetches index.
+      await act(async () => root.unmount());
+      root = createRoot(host);
+      gets.length = 0;
+      posts.length = 0;
+      await render({ mode: 'staged' });
+      gets.length = 0;
+      editor.lineChanges = [{ originalStartLineNumber: 2, originalEndLineNumber: 0, modifiedStartLineNumber: 3, modifiedEndLineNumber: 3 }];
+      await act(async () => editor.diffListener!());
+      editor.modifiedSide.selections = [{ startLineNumber: 3, endLineNumber: 3, endColumn: 1 }];
+      await act(async () => button(t('git.diff.unstageRanges'))!.click());
+      await flush();
+      expect(posts.some((p) => p.path.endsWith('/applyPatch'))).toBe(true);
+      expect(gets).toEqual(['index:f.txt']);
+    });
+
+    it('short-circuits oversized non-media worktree files from status metadata without fetching blob', async () => {
+      statusFiles = [{ path: 'huge.log', x: '.', y: 'M', kind: 'changed', size: 12 << 20, mtime: 5000 }];
+      const k = repoKey('m', ROOT);
+      useGit.setState({
+        repos: { [k]: { status: { ahead: 0, behind: 0, files: statusFiles }, version: 1, refs: 1, readAt: Date.now() } },
+      });
+      blobs['index:huge.log'] = { text: 'small\n' };
+      await render({ mode: 'worktree', path: 'huge.log' });
+      expect(gets).toEqual(['index:huge.log']);
+      expect(host.textContent).toContain(t('git.diff.tooLarge', { name: 'huge.log' }));
+    });
+
+    it('displays submodule commit-pointer diffs read-only without range staging', async () => {
+      const sha1 = '1'.repeat(40);
+      const sha2 = '2'.repeat(40);
+      blobs['index:libs/sub'] = { text: `Subproject commit ${sha1}\n`, submodule: true, commit: sha1 };
+      blobs['worktree:libs/sub'] = { text: `Subproject commit ${sha2}\n`, submodule: true, commit: sha2 };
+      await render({ mode: 'worktree', path: 'libs/sub' });
+      expect(editor.model!.original.getValue()).toBe(`Subproject commit ${sha1}\n`);
+      expect(editor.model!.modified.getValue()).toBe(`Subproject commit ${sha2}\n`);
+      expect(editor.modifiedSide.readOnly).toBe(true);
+      expect(host.querySelector('.eol-note')?.textContent).toBe(t('git.diff.submoduleNote'));
+      editor.lineChanges = [{ originalStartLineNumber: 1, originalEndLineNumber: 1, modifiedStartLineNumber: 1, modifiedEndLineNumber: 1 }];
+      await act(async () => editor.diffListener!());
+      expect(button(t('git.diff.stageRanges'))!.disabled).toBe(true);
+      expect(button(t('git.diff.stageFile'))!.disabled).toBe(false);
+    });
+
+    it('persists and restores DiffPane scrollTop per (m, repo, path, mode) across remounts and mode switches', async () => {
+      await render({ mode: 'worktree', path: 'f.txt' });
+      // Simulate user scrolling in worktree mode.
+      await act(async () => editor.modifiedSide.emitScroll(240, 16));
+      expect(diffScrollStore.peek(diffScrollKey('m', { repo: ROOT, path: 'f.txt', mode: 'worktree' }))).toEqual({
+        scrollTop: 240,
+        scrollLeft: 16,
+      });
+
+      // Switch to staged mode (separate key): starts at 0 and keeps its own scroll position.
+      await render({ mode: 'staged', path: 'f.txt' });
+      expect(editor.modifiedSide.scrollTop).toBe(0);
+      await act(async () => editor.modifiedSide.emitScroll(80));
+
+      // Remount in worktree mode: restores saved scrollTop & scrollLeft both immediately and after onDidUpdateDiff.
+      await act(async () => root.unmount());
+      root = createRoot(host);
+      await render({ mode: 'worktree', path: 'f.txt' });
+      expect(editor.modifiedSide.scrollTop).toBe(240);
+      expect(editor.modifiedSide.scrollLeft).toBe(16);
+      await act(async () => editor.diffListener!());
+      expect(editor.modifiedSide.scrollTop).toBe(240);
+
+      // Remount in staged mode: restores staged's independent scrollTop.
+      await act(async () => root.unmount());
+      root = createRoot(host);
+      await render({ mode: 'staged', path: 'f.txt' });
+      expect(editor.modifiedSide.scrollTop).toBe(80);
     });
   });
 });

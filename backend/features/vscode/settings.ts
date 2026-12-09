@@ -21,9 +21,10 @@ export const INSTALL = 'codeServer.install';
 export const PATH = 'codeServer.path';
 
 export const settings = defineModule({
-  sections: [{ id: 'codeServer', order: 60, advanced: true, plugin: 'vscode' }],
+  sections: [{ id: 'codeServer', order: 65, domain: 'plugins', plugin: 'vscode' }],
   settings: {
     [INSTALL]: enumOf([Install.Push, Install.Download, Install.Existing], {
+      owner: 'backend',
       default: Install.Push,
       scope: 'machine',
       section: 'codeServer',
@@ -33,6 +34,7 @@ export const settings = defineModule({
         "how machines get code-server: push (the hub downloads, verifies and uploads it), download (the machine downloads it, verified) or existing (use the machine's own code-server); the last two fall back to push",
     }),
     [PATH]: text({
+      owner: 'backend',
       default: '',
       scope: 'machine',
       section: 'codeServer',
@@ -41,6 +43,9 @@ export const settings = defineModule({
       usage:
         'code-server executable on machines for --code-server-install=existing (absolute or ~/ path); empty searches PATH and the usual install locations',
       check: (s) => (s !== '' && !posix.isAbsolute(s) && !s.startsWith('~/') ? 'must be an absolute or ~/ path' : undefined),
+      // Only the machine's own code-server is looked for there.
+      requires: [{ key: INSTALL, values: [Install.Existing] }],
+      advanced: true,
     }),
   },
 });

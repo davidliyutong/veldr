@@ -27,6 +27,8 @@ describe('Sidebar machines', () => {
   );
 
   beforeEach(async () => {
+    // A machine's fold is kept by the browser: each test starts without one.
+    localStorage.clear();
     vi.stubGlobal('fetch', fetchMock);
     fetchMock.mockClear();
     connMock.retry.mockClear();
@@ -170,7 +172,9 @@ describe('Sidebar machines', () => {
     expect(items().map((e) => e.querySelector('.ws-name')?.textContent)).toEqual(['website', '~', 'notes']);
     // No tab count in the row; the tooltip has it with the directory.
     expect(items()[0].textContent).toBe('1website');
-    expect(items()[0].title).toBe('website · ~/src/website · 2 tabs · double-click to rename · drag to reorder');
+    expect(items()[0].title).toBe(
+      'website · ~/src/website · 2 tabs · double-click to rename · drag to reorder · ⌘/Ctrl- or Shift-click to select several',
+    );
     expect(items()[1].title).toContain('~ · 1 tab ·');
     // Renamed in place: the field starts with the name shown and has no
     // placeholder; an emptied name gives the folder's back.
@@ -346,8 +350,9 @@ describe('Sidebar machines', () => {
       ]),
     );
     expect(host.querySelector('.machine-status')?.textContent).toContain('connection refused');
+    expect(host.querySelector('.machine-status .ellipsis2')?.getAttribute('title')).toBe('ssh: connection refused');
     const btns = Array.from(host.querySelectorAll<HTMLButtonElement>('.machine-status button'));
-    expect(btns.map((b) => b.textContent)).toEqual(['Retry', 'Disable']);
+    expect(btns.map((b) => b.textContent)).toEqual(['Retry', 'Disable', 'Copy Error']);
     // Quick Disable beside Retry disables an offline machine directly without confirmation.
     const { useDialog } = await import('../dialog');
     useDialog.setState({ current: undefined });
@@ -357,9 +362,9 @@ describe('Sidebar machines', () => {
       '/api/m/gpu/enabled',
       expect.objectContaining({ method: 'PUT', body: JSON.stringify({ enabled: false }) }),
     );
-    // Neither Retry nor Disable is offered read-only.
+    // Neither Retry nor Disable is offered read-only (Copy Error stays available).
     await act(async () => useStore.getState().setViewOnly(true));
-    expect(host.querySelectorAll('.machine-status button')).toHaveLength(0);
+    expect(Array.from(host.querySelectorAll('.machine-status button')).map((b) => b.textContent)).toEqual(['Copy Error']);
     await act(async () => useStore.getState().setViewOnly(false));
   });
 
@@ -430,11 +435,11 @@ describe('Sidebar machines', () => {
     expect(buttons()).toEqual([]);
     await act(async () => useStore.getState().setViewOnly(false));
 
-    // Once interrupted (stopped: true): shows Stopped + Retry and Disable choices.
+    // Once interrupted (stopped: true): shows Stopped + Retry, Disable, and Copy Error choices.
     await set({ status: 'error', stopped: true, error: 'ssh: connection refused' });
     expect(host.querySelector('.machine-status')?.textContent).toContain('Stopped');
     expect(host.querySelector('.machine-status')?.textContent).toContain('connection refused');
-    expect(buttons()).toEqual(['Retry', 'Disable']);
+    expect(buttons()).toEqual(['Retry', 'Disable', 'Copy Error']);
     await act(async () => host.querySelectorAll<HTMLButtonElement>('.machine-status button')[0].click());
     expect(connMock.retry).toHaveBeenCalledWith('gpu');
   });

@@ -5,20 +5,33 @@
 // speaks OpenAI's Chat Completions), a coding agent signed in on the
 // machines (its CLI), or the hub's local engine. Its key, when it has one,
 // is kept apart (files.ts Credentials) and never leaves the hub.
+import * as agentkinds from '#shared/agents/kinds.ts';
+import type { Entity } from '#kernel/config/settings/index.ts';
 
 /** The kinds of entry, in the order the Add menu lists them. */
-export const PROVIDER_TYPES = ['openai', 'anthropic', 'openai-compatible', 'agent', 'local'] as const;
+export const PROVIDER_TYPES = ['openai', 'anthropic', 'gemini', 'openai-compatible', 'agent', 'local'] as const;
 export type ProviderType = (typeof PROVIDER_TYPES)[number];
 
 /** The entries that are HTTP endpoints with a base URL and a key. */
-export const API_TYPES = ['openai', 'anthropic', 'openai-compatible'] as const;
+export const API_TYPES = ['openai', 'anthropic', 'gemini', 'openai-compatible'] as const;
 export type ApiType = (typeof API_TYPES)[number];
 export const isApiType = (t: string): t is ApiType => (API_TYPES as readonly string[]).includes(t);
 
-/** The coding agents (the chat plugin's kinds); an agent entry's id is its kind. */
-export const AGENT_KINDS = ['claude', 'codex', 'agy', 'kimi', 'grok'] as const;
-export type AgentKind = (typeof AGENT_KINDS)[number];
-export const isAgentKind = (k: string): k is AgentKind => (AGENT_KINDS as readonly string[]).includes(k);
+/** The coding agents: the kinds with a chat (shared/agents/kinds.ts), in
+ * the order the UIs offer them; an agent entry's id is its kind. */
+export const AGENT_KINDS: readonly [string, ...string[]] = nonEmpty(agentkinds.chatIds());
+export type AgentKind = string;
+export const isAgentKind = (k: string): k is AgentKind => AGENT_KINDS.includes(k);
+
+/** One-shot isolation tier of a coding-agent subscription (the kind's
+ * chat spec's oneShot). */
+export type AgentIsolation = agentkinds.OneShotIsolation;
+
+/** A list that has a first member, as zod's enums take it. */
+function nonEmpty(list: string[]): [string, ...string[]] {
+  if (list.length === 0) throw new Error('no coding agent has a chat');
+  return list as [string, ...string[]];
+}
 
 /** How an OpenAI-compatible endpoint completes code between a prefix and a
  * suffix: OpenAI's legacy /completions with suffix (Ollama, llama.cpp's
@@ -40,9 +53,10 @@ export const MAX_NAME = 64;
 /** What an entry (or one of its models) can do for a purpose. */
 export type Capability = 'text' | 'fim' | 'speech' | `chat:${AgentKind}`;
 
-export const DEFAULT_BASE_URLS: Record<'openai' | 'anthropic', string> = {
+export const DEFAULT_BASE_URLS: Record<'openai' | 'anthropic' | 'gemini', string> = {
   openai: 'https://api.openai.com/v1',
   anthropic: 'https://api.anthropic.com/v1',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta',
 };
 
 interface EntryBase {
@@ -115,6 +129,7 @@ export interface ProviderView {
   baseUrl?: string;
   fim?: FimStyle;
   kind?: AgentKind;
+  isolation?: AgentIsolation;
   visibleModels: string[];
   manualModels: string[];
   caps: Capability[];
@@ -139,6 +154,9 @@ export interface PurposeDecl {
   allowLast?: boolean;
   /** Its value until the user chooses ('' is off). */
   default?: string;
+  /** The member of a family it is about (a chat's agent): its words are
+   * the family's, with the member's name (settings/define.ts Entity). */
+  entity?: Entity;
 }
 
 /** A purpose as the routes show it. */

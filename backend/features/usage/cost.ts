@@ -10,7 +10,6 @@
 // machine is removed.
 import { createHash } from 'node:crypto';
 import pricing from '../../../spec/pricing/pricing.json' with { type: 'json' };
-import { formatRFC3339, parseRFC3339 } from '#shared/lib/gotime.ts';
 import { Fail } from '#kernel/fail.ts';
 import { costReport, COST_MS, type CostParams, type CostReport, type CostRow, type CostSlot } from './protocol.ts';
 import type { UsageStore } from './store.ts';
@@ -56,7 +55,8 @@ export interface Report {
   recent: (CostSlot & { machine: string })[];
 }
 
-/** A machine's last report for a cost key, as the Go hub kept it. */
+/** A machine's last report for a cost key, as kept in memory and (with at
+ * as an RFC 3339 time) in usage_machine_costs. */
 interface Entry {
   machine: string;
   tzOffset: number;
@@ -359,14 +359,14 @@ export class Spend {
   }
 }
 
-const entryJSON = (e: Entry) => ({ ...e, at: formatRFC3339(new Date(e.at)) });
+const entryJSON = (e: Entry) => ({ ...e, at: new Date(e.at).toISOString() });
 
 function entryOf(raw: unknown): Entry | undefined {
   const o = raw as Partial<Record<keyof Entry, unknown>> | null;
   if (!o || typeof o.machine !== 'string' || !o.machine) return undefined;
   const rep = costReport.safeParse(o.rep);
-  const at = typeof o.at === 'string' ? parseRFC3339(o.at) : null;
-  if (!rep.success || !at) return undefined;
+  const at = typeof o.at === 'string' ? Date.parse(o.at) : NaN;
+  if (!rep.success || Number.isNaN(at)) return undefined;
   const list = (v: unknown) => (Array.isArray(v) && v.every((x) => typeof x === 'string') && v.length ? v : undefined);
   return {
     machine: o.machine,
@@ -376,6 +376,6 @@ function entryOf(raw: unknown): Entry | undefined {
     priceKey: typeof o.priceKey === 'string' && o.priceKey ? o.priceKey : undefined,
     etag: typeof o.etag === 'string' ? o.etag : '',
     rep: rep.data,
-    at: at.getTime(),
+    at,
   };
 }

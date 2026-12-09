@@ -3,7 +3,7 @@
 // user's prices, days in the user's zone, the quarters of an hour; the
 // cache in the machine's database (read on, written seldom, kept when a
 // scan is cut short, retention, another agent's save, a newer version,
-// per host, the Go agent's entries) and the ETag.
+// per host, the entries' JSON) and the ETag.
 import { afterAll, describe, expect, test } from 'bun:test';
 import { appendFileSync, existsSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { gzipSync } from 'node:zlib';
@@ -242,7 +242,7 @@ describe('the logs', () => {
       expect(kimiModelName(i)).toBe(o);
   });
 
-  test('keys as the Go agent makes them; dedupe keeps the most output where the key first was', () => {
+  test('keys as the cache keeps them; dedupe keeps the most output where the key first was', () => {
     expect(hashKey('claude', 'req-1', 'msg-1')).toBe('2oodgyzlk62tm');
     expect(hashKey('codex', 'r1')).toBe('2env2n646189v');
     expect(hashKey('codex-tc', '/home/ü/x.jsonl', '2026-11-14T10:00:01Z', '{"input_tokens":100}')).toBe('2611vl8wlju7o');
@@ -453,7 +453,7 @@ describe('the cache', () => {
     expect(first.notModified).toBeUndefined();
     expect(first.rows?.length).toBeGreaterThan(0);
     const nm = await cost({ providers: ['claude'], ifNoneMatch: first.etag! });
-    expect(nm).toEqual({ since, rows: null, files: 0, etag: first.etag, notModified: true });
+    expect(nm).toEqual({ since, rows: [], files: 0, etag: first.etag, notModified: true });
     const priced = await cost({
       providers: ['claude'],
       ifNoneMatch: first.etag!,
@@ -500,7 +500,7 @@ describe('the cache', () => {
     expect((await loadCache(e.base)).files.has(join(home, '.claude/projects/-home-u-alpha/s1.jsonl'))).toBe(true);
   });
 
-  test('entries as the Go agent writes them: empty members left out, read back', async () => {
+  test('entries as the cache keeps them: empty members left out, read back', async () => {
     const e: Entry = {
       kind: 'codex',
       size: 10,
@@ -515,26 +515,8 @@ describe('the cache', () => {
     const home = tempHome();
     const base = join(home, '.app');
     saveCache(base, new Map([['/p', e]]), ['/p'], [], Date.now());
-    // A Go agent's entry (its JSON) is read as it is.
-    const db = openShared(cacheDB(base));
-    db.run(
-      'INSERT INTO usage_cost_files (path, sum, entry) VALUES (?, ?, ?)',
-      '/go',
-      new Uint8Array(32),
-      Buffer.from(
-        '{"kind":"claude","size":7,"mtime":1732512345123456789,"off":7,"records":[{"k":"q","t":9,"m":"m","o":4,"e":true,"p":0.5}]}',
-      ),
-    );
-    db.close();
     const { files } = await loadCache(base);
     expect(files.get('/p')).toEqual(e);
-    expect(files.get('/go')).toEqual({
-      kind: 'claude',
-      size: 7,
-      mtime: 1732512345123456789,
-      off: 7,
-      records: [rec({ k: 'q', t: 9, m: 'm', o: 4, e: true, p: 0.5 })],
-    });
   });
 
   test('a cache no scan saved for the retention goes at housekeeping', async () => {

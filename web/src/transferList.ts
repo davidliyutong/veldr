@@ -30,6 +30,8 @@ export interface TransferList<T extends { id: string }> {
   archive(entry: T): void;
   forget(id: string): void;
   clear(): void;
+  /** Puts finished entries back after the history (an undone Clear). */
+  restore(items: T[]): void;
 }
 
 /** A list whose history is kept under key; stored entries that fail valid
@@ -70,6 +72,7 @@ export function transferList<T extends { id: string }>(key: string, valid: (x: R
     },
     forget: (id) => setHistory((h) => h.filter((e) => e.id !== id)),
     clear: () => setHistory(() => []),
+    restore: (items) => setHistory((h) => [...h, ...items.filter((x) => !h.some((e) => e.id === x.id))]),
   };
 }
 

@@ -14,16 +14,17 @@ import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
 import { FakeHub, settle } from './fakeTerms';
+import { answerConfirm } from './answerDialog';
 import { actions } from '../actions';
 import {
   bindWindow,
-  FRAME_TTL,
+  focusFrame,
   frameKey,
-  frameLoaded,
-  mountFrame,
-  MAX_HIDDEN_FRAMES,
+  markNativeLoaded,
+  nativeViewFocused,
   nextFrames,
   resetFrames,
+  setNativeFocused,
   showSlot,
   useFrames,
   windowFocused,
@@ -32,6 +33,7 @@ import {
 } from '../codeFrames';
 import { noteFocusedTerminal, sendTarget } from '../lib/bridge';
 import { CodeLayer, CodeSlot } from '../components/CodeLayer';
+import { flushNativeViews, resetNativeViews } from '../lib/nativeViews';
 import { storage } from '../brand';
 import { registerPane } from '../state/panes';
 import { definePlugins } from '../plugins/registry';
@@ -40,6 +42,7 @@ import { commandEnabled } from '../keymap';
 import '../commands';
 import { useSettings } from '../settings';
 import { vscodePlugin } from '../plugins/vscode';
+import { createFakeDesktopHost } from './browserHarness';
 import { vscodeOn } from './fakeSettings';
 
 // VS Code is a plugin, off by default: these tests have it on.
@@ -234,7 +237,14 @@ describe('a VS Code pane', () => {
     useFrames.setState({ frames: { [frameKey('a', 'c1')]: { m: 'a', id: 'c1', folder: '/x', load: 0 } } });
     actions.reloadCode('a', 'c1');
     expect(useFrames.getState().frames[frameKey('a', 'c1')].load).toBe(1);
-    await actions.stopCode('a');
+    // It serves every window and device: it asks first, and cancelling stops nothing.
+    let stopping = actions.stopCode('a');
+    expect((await answerConfirm(false)).title).toBe('Stop VS Code on a?');
+    await stopping;
+    expect(posts).toEqual([]);
+    stopping = actions.stopCode('a');
+    await answerConfirm();
+    await stopping;
     expect(useFrames.getState().stopped).toEqual({ a: true });
     expect(posts).toEqual([{ url: '/api/m/a/code/stop', body: {} }]);
   });
@@ -260,20 +270,21 @@ describe('the windows of VS Code panes', () => {
     expect(Object.keys(f)).toEqual(['a|x', 'a|y']);
   });
 
-  it('go when off screen too long, beyond the most recent few, when their pane closed or their machine has no VS Code', () => {
+  it('keeps alive hidden frames and drops them once closed or when their machine has no VS Code', () => {
     let f: Record<string, Frame> = {};
-    for (let i = 0; i <= MAX_HIDDEN_FRAMES + 1; i++) f = nextFrames(f, shown(view('a', `${i}`)), alive, on, i * 1000);
-    expect(Object.keys(f)).toEqual(['a|1', 'a|2', 'a|3', 'a|4']);
-    // 2 went off screen at 3000.
-    f = nextFrames(f, shown(view('b', 'z')), alive, on, FRAME_TTL + 3500);
-    expect(Object.keys(f)).toEqual(['a|3', 'a|4', 'b|z']);
+    for (let i = 0; i < 5; i++) f = nextFrames(f, shown(view('a', `${i}`)), alive, on, i * 1000);
+    expect(Object.keys(f)).toEqual(['a|0', 'a|1', 'a|2', 'a|3', 'a|4']);
     // Closed in the layout (by any client): at once; unknown layout: kept.
-    f = nextFrames(f, shown(view('b', 'z')), (fr) => (fr.id === '3' ? false : undefined), on, FRAME_TTL + 3600);
-    expect(Object.keys(f)).toEqual(['a|4', 'b|z']);
-    expect(nextFrames(f, shown(view('b', 'z')), alive, (m) => m === 'b', FRAME_TTL + 3600)).toEqual({ 'a|4': f['a|4'] });
+    f = nextFrames(f, shown(view('b', 'z')), (fr) => (fr.id === '3' ? false : undefined), on, 20_000);
+    expect(Object.keys(f)).toEqual(['a|0', 'a|1', 'a|2', 'a|4', 'b|z']);
+    // Machine off: dropped immediately.
+    expect(Object.keys(nextFrames(f, shown(view('b', 'z')), alive, (m) => m === 'b', 21_000))).toEqual(['a|0', 'a|1', 'a|2', 'a|4']);
   });
 
-  it('are placed over their panes by a layer, and say why a machine has none', async () => {
+  it('are placed over their panes via isolated native views, and say why a machine has none', async () => {
+    const desktop = createFakeDesktopHost();
+    desktop.install();
+    resetNativeViews();
     const host = document.createElement('div');
     document.body.append(host);
     const root: Root = createRoot(host);
@@ -297,39 +308,47 @@ describe('the windows of VS Code panes', () => {
       );
     try {
       await render(true);
-      const frame = () => host.querySelector<HTMLIFrameElement>('iframe.code-frame');
-      expect(frame()?.getAttribute('src')).toBe('/m/a/code/?folder=%2Fhome%2Fu%2Fw1');
-      expect(frame()?.style.cssText).toContain('left: 10px');
-      expect(frame()?.style.display).toBe('block');
-      // Off screen (another tab): hidden, not unmounted.
+      await settle();
+      await act(async () => flushNativeViews(document));
+      expect(host.querySelector('iframe')).toBeNull();
+      expect(desktop.vscodeOpens).toEqual([{ viewId: 'a|c1', machineId: 'a', folder: '/home/u/w1' }]);
+      expect(desktop.vscodePlaces.at(-1)).toEqual({ viewId: 'a|c1', rect: { x: 10, y: 20, width: 300, height: 200 } });
+      // Off screen (another tab): hidden via place(null), not destroyed.
       await render(false);
-      expect(frame()?.style.display).toBe('none');
+      await act(async () => flushNativeViews(document));
+      expect(desktop.vscodePlaces.at(-1)).toEqual({ viewId: 'a|c1', rect: null });
+      expect(desktop.vscodeDestroys).toEqual([]);
       await render(true);
-      expect(frame()?.style.display).toBe('block');
-      // The machine disabled: the window goes and the pane says why.
+      await act(async () => flushNativeViews(document));
+      expect(desktop.vscodePlaces.at(-1)).toEqual({ viewId: 'a|c1', rect: { x: 10, y: 20, width: 300, height: 200 } });
+      // The machine disabled: the native view is destroyed and the pane says why.
       await act(async () => useStore.getState().upsertMachine(machine('a', 'disabled')));
-      expect(frame()).toBeNull();
+      expect(desktop.vscodeDestroys).toContain('a|c1');
       expect(host.querySelector('.code-off')?.textContent).toContain('a is disabled');
       await act(async () => useStore.getState().upsertMachine(machine('a')));
-      expect(frame()).not.toBeNull();
-      // The VS Code plugin off: the window goes, the pane says so and its
-      // commands are disabled; on again, the window comes back.
+      await settle();
+      expect(desktop.vscodeOpens.length).toBeGreaterThanOrEqual(2);
+      // The VS Code plugin off: the native view goes, the pane says so and its
+      // commands are disabled; on again, the view comes back.
       const setCode = (value: boolean) =>
-        act(async () => useSettings.setState((s) => ({ values: { ...s.values, 'plugins.vscode.browser': { value, source: 'global' } } })));
+        act(async () => useSettings.setState((s) => ({ values: { ...s.values, 'plugins.vscode.enabled': { value, source: 'global' } } })));
       await setCode(false);
-      expect(frame()).toBeNull();
-      expect(host.querySelector('.code-off')?.textContent).toContain(t('code.pluginOffBrowser'));
+      expect(useFrames.getState().frames['a|c1']).toBeUndefined();
+      expect(host.querySelector('.code-off')?.textContent).toContain(t('code.pluginOff'));
       expect(commandEnabled('code.open')).toBe(false);
       await setCode(true);
-      expect(frame()).not.toBeNull();
-      // The pane closed in the layout: its window goes.
+      await settle();
+      expect(useFrames.getState().frames['a|c1']).toBeDefined();
+      // The pane closed in the layout: its native view is destroyed.
       await act(async () => void hub.model.mutate('a', (l) => L.closePane(l, 'code:c1')));
       await render(false);
-      expect(frame()).toBeNull();
+      expect(useFrames.getState().frames['a|c1']).toBeUndefined();
     } finally {
       proto.getBoundingClientRect = original;
       await act(async () => root.unmount());
       host.remove();
+      desktop.uninstall();
+      resetNativeViews();
     }
   });
 
@@ -337,53 +356,38 @@ describe('the windows of VS Code panes', () => {
     hub.model.mutate('a', (l) => L.splitPane(l, 's1', 'horizontal', { code: { id: 'c1', folder: '/home/u/w1' } }));
     hub.model.mutate('a', (l) => L.focusPane(l, 's1'));
     useFrames.setState({ frames: { 'a|c1': { m: 'a', id: 'c1', folder: '/home/u/w1', load: 0 } } });
-    const el = document.createElement('iframe');
-    document.body.append(el);
-    const unmount = mountFrame('a|c1', el);
-    frameLoaded('a|c1', el);
+    markNativeLoaded('a|c1');
     const terminal = vi.fn();
     const off = registerPane('a', 's1', { focus: terminal });
     try {
-      el.contentWindow!.dispatchEvent(new Event('focus'));
+      nativeViewFocused('a|c1');
       expect(L.focusedPane(layout())).toBe('s1');
       expect(terminal).toHaveBeenCalled();
-      // A press in VS Code: its pane is the focused one.
-      el.contentWindow!.dispatchEvent(new Event('pointerdown'));
-      el.contentWindow!.dispatchEvent(new Event('focus'));
+      // Asking to focus VS Code marks it wanted: subsequent focus selects its pane.
+      focusFrame('a|c1');
+      nativeViewFocused('a|c1');
       expect(L.focusedPane(layout())).toBe('code:c1');
     } finally {
       off();
-      unmount();
-      el.remove();
     }
   });
 
-  it('are known by the window that reports the keyboard while their iframe has it', () => {
+  it('are known by the window that reports the keyboard while their isolated native view has it', () => {
     useFrames.setState({
       frames: {
         'a|c1': { m: 'a', id: 'c1', folder: '/home/u/w1', load: 0 },
         'a|c2': { m: 'a', id: 'c2', folder: '/home/u/w1', load: 0 },
       },
     });
-    const iframe = document.createElement('iframe');
-    iframe.className = 'code-frame';
-    iframe.dataset.frame = 'a|c2';
-    document.body.append(iframe);
-    iframe.focus();
-    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
-    try {
-      // Another machine's window, or a window of other folders: not this one.
-      expect(windowFocused('b', 'w9', ['/home/u/w1'])).toBeUndefined();
-      expect(windowFocused('a', 'w9', ['/elsewhere'])).toBeUndefined();
-      expect(windowFocused('a', 'w2', ['/home/u/w1/'])).toBe('a|c2');
-      expect(useFrames.getState().windows).toEqual({ 'a|c2': 'w2' });
-      // A window shows in one frame only.
-      bindWindow('a|c1', 'w2');
-      expect(useFrames.getState().windows).toEqual({ 'a|c1': 'w2' });
-    } finally {
-      focus.mockRestore();
-      iframe.remove();
-    }
+    setNativeFocused('a|c2');
+    // Another machine's window, or a window of other folders: not this one.
+    expect(windowFocused('b', 'w9', ['/home/u/w1'])).toBeUndefined();
+    expect(windowFocused('a', 'w9', ['/elsewhere'])).toBeUndefined();
+    expect(windowFocused('a', 'w2', ['/home/u/w1/'])).toBe('a|c2');
+    expect(useFrames.getState().windows).toEqual({ 'a|c2': 'w2' });
+    // A window shows in one frame only.
+    bindWindow('a|c1', 'w2');
+    expect(useFrames.getState().windows).toEqual({ 'a|c1': 'w2' });
   });
 });
 

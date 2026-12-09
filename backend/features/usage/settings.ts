@@ -4,9 +4,10 @@
 // switch and its own options. The user's prices are parsed here too: the
 // spend's scans and a session's read send them to the machines.
 import { bool, defineModule, enumOf, int, stringList, type Setting } from '#kernel/config/settings/index.ts';
+import { LIMITS_PROVIDERS, PROVIDERS } from './providers.ts';
 
-/** The providers, in the order the UIs list them. OpenCode has spend only. */
-export const PROVIDERS = ['claude', 'codex', 'grok', 'antigravity', 'kimi', 'deepseek', 'opencode'] as const;
+/** The providers, in the order the UIs list them (providers.ts). */
+export { PROVIDERS };
 
 /** How often the scheduler reads: never by itself, every n minutes, or
  * adaptive (the cadences of usage.refreshOpen, refreshWorking, refreshIdle). */
@@ -16,14 +17,15 @@ export const REFRESH_MODES = ['manual', '1', '2', '5', '15', '30', '60', 'adapti
 export const STATUS_BAR_WINDOWS = ['auto', '5h', '7d', 'both'] as const;
 
 /** The default provider the status bar item shows when no agent pane is
- * active (auto: the tightest across all accounts). */
-export const STATUS_BAR_PROVIDERS = ['auto', 'claude', 'codex', 'grok', 'antigravity', 'kimi'] as const;
+ * active (auto: the tightest across all accounts): one whose rate limits
+ * are read. */
+export const STATUS_BAR_PROVIDERS: readonly [string, ...string[]] = ['auto', ...LIMITS_PROVIDERS];
 
 const section = 'usage';
 
-/** A price of the user's, in USD per million tokens (Go's usage.Tier as
- * the machines read it): for prompts of any length, cache writes at the
- * input price unless given. */
+/** A price of the user's, in USD per million tokens (a tier of the price
+ * table, spec/pricing, as the machines read it): for prompts of any length
+ * (inputMax null), cache writes at the input price unless given. */
 export interface Tier {
   inputMax: null;
   input: number;
@@ -73,23 +75,70 @@ function validThresholds(list: string[]): string | undefined {
   return undefined;
 }
 
+/** The adaptive cadences matter only with usage.refresh adaptive; the status
+ * bar item's choices only with the item shown. */
+const ADAPTIVE = [{ key: 'usage.refresh', values: ['adaptive'] }];
+const STATUS_BAR = [{ key: 'usage.statusBar', values: [true] }];
+
 export const settings = defineModule({
-  sections: [{ id: section, order: 68, plugin: 'usage' }],
+  sections: [{ id: section, order: 78, domain: 'ai', plugin: 'usage' }],
   settings: {
-    'usage.refresh': enumOf(REFRESH_MODES, { default: 'adaptive', section, group: 'usageRefresh', order: 10 }),
+    'usage.refresh': enumOf(REFRESH_MODES, { owner: 'backend', default: 'adaptive', section, group: 'usageRefresh', order: 10 }),
     /** The adaptive cadences, in minutes: while a panel is open, while a
      * coding agent works, otherwise. */
-    'usage.refreshOpen': int({ default: 5, min: 1, max: 60, section, group: 'usageRefresh', order: 11 }),
-    'usage.refreshWorking': int({ default: 10, min: 1, max: 120, section, group: 'usageRefresh', order: 12 }),
-    'usage.refreshIdle': int({ default: 30, min: 5, max: 240, section, group: 'usageRefresh', order: 13 }),
+    'usage.refreshOpen': int({
+      owner: 'backend',
+      default: 5,
+      min: 1,
+      max: 60,
+      section,
+      group: 'usageRefresh',
+      order: 11,
+      requires: ADAPTIVE,
+    }),
+    'usage.refreshWorking': int({
+      owner: 'backend',
+      default: 10,
+      min: 1,
+      max: 120,
+      section,
+      group: 'usageRefresh',
+      order: 12,
+      requires: ADAPTIVE,
+    }),
+    'usage.refreshIdle': int({
+      owner: 'backend',
+      default: 30,
+      min: 5,
+      max: 240,
+      section,
+      group: 'usageRefresh',
+      order: 13,
+      requires: ADAPTIVE,
+    }),
     /** Read by the pages: how old the spend may get while the panel is
      * open, and the status bar item. */
-    'usage.costRefresh': int({ default: 15, min: 1, max: 1440, section, group: 'usageRefresh', order: 15 }),
-    'usage.statusBar': bool({ default: true, section, group: 'usageAlerts', order: 18 }),
-    'usage.statusBarWindow': enumOf(STATUS_BAR_WINDOWS, { default: 'auto', section, group: 'usageAlerts', order: 19 }),
-    'usage.statusBarProvider': enumOf(STATUS_BAR_PROVIDERS, { default: 'auto', section, group: 'usageAlerts', order: 20 }),
-    'usage.alerts': bool({ default: true, section, group: 'usageAlerts', order: 21 }),
+    'usage.costRefresh': int({ owner: 'ui', default: 15, min: 1, max: 1440, section, group: 'usageRefresh', order: 15 }),
+    'usage.statusBar': bool({ owner: 'ui', default: true, section, group: 'usageAlerts', order: 18 }),
+    'usage.statusBarWindow': enumOf(STATUS_BAR_WINDOWS, {
+      owner: 'ui',
+      default: 'auto',
+      section,
+      group: 'usageAlerts',
+      order: 19,
+      requires: STATUS_BAR,
+    }),
+    'usage.statusBarProvider': enumOf(STATUS_BAR_PROVIDERS, {
+      owner: 'ui',
+      default: 'auto',
+      section,
+      group: 'usageAlerts',
+      order: 20,
+      requires: STATUS_BAR,
+    }),
+    'usage.alerts': bool({ owner: 'backend', default: true, section, group: 'usageAlerts', order: 21 }),
     'usage.thresholds': stringList({
+      owner: 'backend',
       default: ['80', '95'],
       options: ['50', '80', '90', '95'],
       section,
@@ -99,16 +148,28 @@ export const settings = defineModule({
     }),
     /** The user's prices, for models the price table does not know yet or
      * prices it has wrong (parsePrices). */
-    'usage.prices': stringList({ default: [], section, group: 'usageSpend', order: 24, check: validPrices }),
+    'usage.prices': stringList({ owner: 'backend', default: [], section, group: 'usageSpend', order: 24, check: validPrices }),
     // One group per provider: its switch, then its own options.
     ...Object.fromEntries(
       PROVIDERS.flatMap((p, i): [string, Setting][] => {
         const group = 'usage' + p[0]!.toUpperCase() + p.slice(1);
         const order = 30 + 4 * i;
-        const own: [string, Setting][] = [[`usage.providers.${p}`, bool({ default: true, section, group, order })]];
-        if (p === 'claude') own.push(['usage.claudeKeychain', bool({ default: true, section, group, order: order + 1 })]);
-        if (p === 'codex') own.push(['usage.codexHomes', stringList({ default: [], section, group, order: order + 1 })]);
-        if (p === 'kimi') own.push(['usage.kimiRefresh', bool({ default: true, section, group, order: order + 1 })]);
+        const own: [string, Setting][] = [
+          // Its words are the family's, with the provider's name.
+          [
+            `usage.providers.${p}`,
+            bool({ owner: 'backend', default: true, section, group, order, entity: { kind: 'usageProvider', id: p } }),
+          ],
+        ];
+        // A provider's options matter while it is read.
+        const requires = [{ key: `usage.providers.${p}`, values: [true] }];
+        const opt = { owner: 'backend' as const, section, group, order: order + 1, requires };
+        if (p === 'claude') own.push(['usage.claudeKeychain', bool({ ...opt, default: true })]);
+        if (p === 'codex') own.push(['usage.codexHomes', stringList({ ...opt, default: [] })]);
+        // agy is not a reader: it renews, and can switch, the sign-in it
+        // shares (machine/antigravity.ts).
+        if (p === 'antigravity') own.push(['usage.antigravityCli', bool({ ...opt, default: false })]);
+        if (p === 'kimi') own.push(['usage.kimiRefresh', bool({ ...opt, default: true })]);
         return own;
       }),
     ),

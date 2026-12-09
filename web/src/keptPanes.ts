@@ -9,7 +9,7 @@
 // (up to MAX_PROTECTED_CHAT_PANES) while up to MAX_KEPT_CHAT_PANES idle chat
 // panes also stay mounted hidden.
 import * as L from './term/layout';
-import { mediaExt } from './terminal/links';
+import { avExt } from './terminal/links';
 
 export interface KeptPane {
   m: string;
@@ -35,23 +35,12 @@ export interface KeptChatPane {
   leaf: L.PluginLeaf;
 }
 
-/** At most this many hidden file editor/preview panes stay mounted across tab switches (browser). */
-export const MAX_KEPT_FILE_PANES = 8;
-/** Desktop app limit for hidden file editor/preview panes. */
-export const DESKTOP_MAX_KEPT_FILE_PANES = 16;
-/** At most this many idle/stopped hidden chat panes stay mounted across tab switches (browser). */
-export const MAX_KEPT_CHAT_PANES = 10;
-/** Desktop app limit for idle/stopped hidden chat panes. */
-export const DESKTOP_MAX_KEPT_CHAT_PANES = 20;
-/** Safety cap for protected actively working hidden chat panes (browser). */
-export const MAX_PROTECTED_CHAT_PANES = 16;
-/** Desktop app safety cap for protected actively working hidden chat panes. */
-export const DESKTOP_MAX_PROTECTED_CHAT_PANES = 24;
-
-const isDesktop = () => Boolean((globalThis as { desktopShell?: unknown }).desktopShell);
-export const keptFilePaneLimit = () => (isDesktop() ? DESKTOP_MAX_KEPT_FILE_PANES : MAX_KEPT_FILE_PANES);
-export const keptChatPaneLimit = () => (isDesktop() ? DESKTOP_MAX_KEPT_CHAT_PANES : MAX_KEPT_CHAT_PANES);
-export const protectedChatPaneLimit = () => (isDesktop() ? DESKTOP_MAX_PROTECTED_CHAT_PANES : MAX_PROTECTED_CHAT_PANES);
+/** At most this many hidden file editor/preview panes stay mounted across tab switches. */
+export const MAX_KEPT_FILE_PANES = 16;
+/** At most this many idle/stopped hidden chat panes stay mounted across tab switches. */
+export const MAX_KEPT_CHAT_PANES = 20;
+/** Safety cap for protected actively working hidden chat panes. */
+export const MAX_PROTECTED_CHAT_PANES = 24;
 
 let recent: KeptPane[] = [];
 let recentFiles: KeptFilePane[] = [];
@@ -68,14 +57,20 @@ export function keepPanes(shown: readonly KeptPane[], limit: number, open: (k: K
   return hidden;
 }
 
-/** Whether a layout leaf is a text/code/Markdown file pane eligible to stay
- * mounted hidden across tab switches. Media panes (audio, video, images, PDFs)
- * are excluded so hidden tabs never keep media playing or streams open. */
+/** Whether a layout leaf is a static document, editor, preview, or diff pane
+ * eligible to stay mounted hidden across tab switches. Only dynamic audio/video
+ * panes (`avExt`) are excluded so hidden tabs never keep media playing or
+ * streams open. */
 export function isKeepableFileLeaf(leaf: L.Leaf): leaf is L.PluginLeaf | L.PreviewLeaf {
-  if (L.isPreviewLeaf(leaf)) return !mediaExt.test(leaf.preview.path);
-  return (
-    L.isPluginLeaf(leaf) && leaf.view.plugin === 'files' && leaf.view.kind === 'editor' && !mediaExt.test(String(leaf.view.path ?? ''))
-  );
+  if (L.isPreviewLeaf(leaf)) return !avExt.test(leaf.preview.path);
+  if (!L.isPluginLeaf(leaf)) return false;
+  if (leaf.view.plugin === 'files' && leaf.view.kind === 'editor') {
+    return !avExt.test(String(leaf.view.path ?? ''));
+  }
+  if (leaf.view.plugin === 'git' && leaf.view.kind === 'diff') {
+    return true;
+  }
+  return false;
 }
 
 /** Whether a layout leaf is an Agent Chat pane eligible to stay mounted hidden

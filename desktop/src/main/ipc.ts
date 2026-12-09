@@ -1,0 +1,268 @@
+// Registration of all allowlisted desktopShell IPC endpoints via createIpcRouter.
+import { app, ipcMain, session, shell, type WebContents } from 'electron';
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { isWebAppIcon } from '../../../web/src/host/contract';
+import { channels } from '../bridge';
+import { pointInBounds } from '../detached';
+import { hapticPath, hapticsFor, loadHaptic } from '../haptics';
+import { ENV_PREFIX, nodeInstance, userHome } from '../hub';
+import { createIpcRouter } from '../ipcContract';
+import { parseDisabled } from '../menu';
+import { isTrustedTopFrame } from '../policy';
+import { bundleOf, privacyActions, terminalCoreExecutable } from '../privacy';
+import { applyDisabled } from './menu';
+import {
+  detachedForContents,
+  hubIdOf,
+  resolveTargetWindowId,
+  windowIdOf,
+  windowModeFor,
+  windowOriginFor,
+  type DetachedEntry,
+  type MainState,
+} from './state';
+import type { WindowController } from './windows';
+
+/** Wires every desktopShell IPC endpoint through the contract router and
+ * verifies zero endpoints remain unwired. */
+export function registerMainIpc(state: MainState, windows: WindowController): void {
+  const ipc = createIpcRouter<DetachedEntry>(ipcMain, {
+    origin: state.origin,
+    platform: state.platform,
+    resolveWindow(sender) {
+      if (state.mainWindow && !state.mainWindow.isDestroyed() && sender === state.mainWindow.webContents) {
+        return { window: 'main', mode: windowModeFor(state.mainHubId) };
+      }
+      const det = detachedForContents(state, sender as WebContents);
+      return det ? { window: 'detached', mode: windowModeFor(det.hubId), detached: det } : undefined;
+    },
+    allowOrigin(frame, mainFrame, resolved) {
+      return isTrustedTopFrame(frame, mainFrame, windowOriginFor(state, hubIdOf(state, resolved)));
+    },
+  });
+
+  ipc.on('menu.setDisabled', (_ctx, value) => {
+    const next = parseDisabled(value);
+    if (next) applyDisabled(state, next);
+  });
+
+  ipc.on('closeConfirm.setUnsaved', (ctx, n) => {
+    if (ctx.window === 'main') state.guard?.setUnsaved(n);
+    else ctx.detached?.guard.setUnsaved(n);
+  });
+
+  ipc.on('closeConfirm.answer', (ctx, value) => {
+    if (ctx.window === 'main') state.guard?.answer(value);
+    else ctx.detached?.guard.answer(value);
+  });
+
+  ipc.handle('windows.openTab', (ctx, req) => windows.openDetachedTabWindow(req, hubIdOf(state, ctx)));
+
+  ipc.on('windows.focusMain', (ctx) => {
+    const det = ctx.detached;
+    if (det) {
+      // Detached window is docking back into main: skip its close guard so
+      // window.close() does not steal focus back from mainWindow.
+      det.docking = true;
+      clearTimeout(det.dockTimer);
+      det.dockTimer = setTimeout(() => {
+        det.docking = false;
+        det.dockTimer = undefined;
+      }, 2000);
+      windows.showMain();
+      return;
+    }
+    windows.showMain();
+  });
+
+  ipc.handle('windows.isOverMain', (_ctx, { x, y }) => {
+    if (!state.mainWindow || state.mainWindow.isDestroyed() || !state.mainWindow.isVisible()) return false;
+    return pointInBounds(x, y, state.mainWindow.getBounds());
+  });
+
+  ipc.on('folderQueue.wanted', (ctx, wanted) => {
+    const contents = ctx.sender as WebContents;
+    state.folders.takenBy(wanted ? (opened) => contents.send(channels.openFolders, opened) : undefined);
+  });
+
+  ipc.on('titlebar.fullScreenQuery', (ctx) => {
+    if (state.mainWindow && !state.mainWindow.isDestroyed()) {
+      (ctx.sender as WebContents).send(channels.fullScreen, state.mainWindow.isFullScreen());
+    }
+  });
+
+  ipc.handle('notifications.supported', () => state.notifications.supported());
+  ipc.handle('notifications.show', (_ctx, opts) => state.notifications.show(opts));
+  ipc.on('notifications.close', (_ctx, tag) => state.notifications.close(tag));
+  ipc.on('notifications.setBadgeCount', (_ctx, count) => state.notifications.setBadgeCount(count));
+  ipc.on('notifications.clickWanted', (ctx, wanted) => {
+    const contents = ctx.sender as WebContents;
+    state.notifications.takenBy(wanted ? (target) => contents.send(channels.notifyClick, target) : undefined);
+  });
+
+  // Full Disk Access (macOS): the page asks; what opens is the shell's own.
+  const privacy = privacyActions(
+    {
+      platform: state.platform,
+      // Looked up at each request: the agent installs it after the app started.
+      executable: (kind) =>
+        terminalCoreExecutable(
+          userHome(process.env, app.getPath('home'), state.platform),
+          typeof state.instance === 'string' ? nodeInstance(state.instance) : '',
+          kind,
+        ),
+      bundle: app.isPackaged ? bundleOf(process.execPath) : '',
+      pid: process.pid,
+      dev: state.dev,
+      log: state.dev && process.env[`${ENV_PREFIX}DESKTOP_NO_OPEN`] ? (line) => process.stderr.write(`no-open: ${line}\n`) : undefined,
+    },
+    {
+      openExternal: (url) => void shell.openExternal(url).catch(console.error),
+      showItemInFolder: (path) => shell.showItemInFolder(path),
+      exists: (path) => existsSync(path),
+      spawnDetached: (file, args) => spawn(file, args, { detached: true, stdio: 'ignore' }).unref(),
+      relaunch: () => app.relaunch(),
+      quit: () => app.quit(),
+    },
+  );
+  ipc.on('fullDiskAccess.open', () => privacy.openFullDiskAccess());
+  ipc.on('fullDiskAccess.revealTerminalCore', (_ctx, kind) => privacy.revealTerminalCore(kind));
+  ipc.on('fullDiskAccess.relaunch', () => privacy.relaunch());
+
+  // macOS: a tick of the trackpad for each step of a swipe through the
+  // sidebar's tools; the module is loaded at the first.
+  const haptics = hapticsFor(() =>
+    state.platform === 'darwin' ? loadHaptic(hapticPath(app.isPackaged ? process.resourcesPath : undefined, app.getAppPath())) : undefined,
+  );
+  ipc.on('haptics.tick', () => haptics.tick());
+
+  // What the app's processes use, for the page's Performance settings.
+  ipc.handle('metrics.sample', () =>
+    app.getAppMetrics().map((p) => ({
+      type: p.type,
+      name: p.name ?? p.serviceName ?? '',
+      cpu: p.cpu.percentCPUUsage,
+      memory: p.memory.workingSetSize * 1024,
+    })),
+  );
+
+  // The system's prompt for the variable vault (verify.ts, remoteVault.ts).
+  ipc.handle('vault.available', async (ctx) =>
+    state.remoteVault ? await state.remoteVault.available(hubIdOf(state, ctx)) : state.verify ? await state.verify.available() : null,
+  );
+  ipc.handle('vault.prove', async (ctx, nonce) =>
+    state.remoteVault ? await state.remoteVault.prove(hubIdOf(state, ctx), nonce) : state.verify ? await state.verify.prove(nonce) : null,
+  );
+  ipc.handle('vault.canUnlock', async (ctx) =>
+    state.remoteVault ? await state.remoteVault.canUnlock(hubIdOf(state, ctx)) : state.verify ? await state.verify.canUnlock() : false,
+  );
+  ipc.handle('vault.unlock', async (ctx, nonce) =>
+    state.remoteVault ? await state.remoteVault.unlock(hubIdOf(state, ctx), nonce) : state.verify ? await state.verify.unlock(nonce) : null,
+  );
+  ipc.handle('vault.enroll', async (ctx, nonce) =>
+    state.remoteVault ? await state.remoteVault.enroll(hubIdOf(state, ctx), nonce) : state.verify ? await state.verify.enroll(nonce) : null,
+  );
+
+  // Native browser WebContentsView endpoints (browserHost.ts)
+  ipc.handle('browser.create', (ctx, opts) =>
+    state.browserHost ? state.browserHost.create(windowIdOf(ctx), opts) : ({ ok: false, error: 'unavailable' } as const),
+  );
+  ipc.on('browser.place', (ctx, { viewId, rect }) => state.browserHost?.place(windowIdOf(ctx), viewId, rect));
+  ipc.handle('browser.navigate', (ctx, { viewId, url }) =>
+    state.browserHost ? state.browserHost.navigate(windowIdOf(ctx), viewId, url) : ({ ok: false, error: 'unavailable' } as const),
+  );
+  ipc.on('browser.goBack', (ctx, viewId) => state.browserHost?.goBack(windowIdOf(ctx), viewId));
+  ipc.on('browser.goForward', (ctx, viewId) => state.browserHost?.goForward(windowIdOf(ctx), viewId));
+  ipc.on('browser.reload', (ctx, viewId) => state.browserHost?.reload(windowIdOf(ctx), viewId));
+  ipc.on('browser.stop', (ctx, viewId) => state.browserHost?.stop(windowIdOf(ctx), viewId));
+  ipc.handle('browser.devtools', (ctx, viewId) => (state.browserHost ? state.browserHost.openDevTools(windowIdOf(ctx), viewId) : false));
+  ipc.on('browser.setShortcuts', (ctx, shortcuts) => state.browserHost?.setShortcuts(windowIdOf(ctx), shortcuts));
+  ipc.handle('browser.reparent', (ctx, { viewId, target }) => {
+    const caller = windowIdOf(ctx);
+    return state.browserHost ? state.browserHost.reparent(caller, viewId, resolveTargetWindowId(caller, target)) : false;
+  });
+  ipc.on('browser.destroy', (ctx, viewId) => state.browserHost?.destroy(windowIdOf(ctx), viewId));
+  ipc.on('browser.closePopup', (ctx, viewId) => state.browserHost?.closePopup(windowIdOf(ctx), viewId));
+  ipc.on('browser.focus', (ctx, viewId) => state.browserHost?.focus(windowIdOf(ctx), viewId));
+  ipc.on('browser.findInPage', (ctx, args) => state.browserHost?.findInPage(windowIdOf(ctx), args));
+  ipc.on('browser.stopFindInPage', (ctx, args) => state.browserHost?.stopFindInPage(windowIdOf(ctx), args));
+
+  // Browser identity profile partition endpoints (webApps.ts)
+  ipc.handle('profiles.deletePartition', async (_ctx, profileId) =>
+    state.profileWhitelist ? await state.profileWhitelist.deletePartition(profileId) : false,
+  );
+  // A profile's site data (cookies, storage, cache), of the Default profile
+  // or one the hub's Web Apps list names (webApps.ts clearData).
+  ipc.handle('profiles.clearData', async (_ctx, profileId) =>
+    state.profileWhitelist
+      ? await state.profileWhitelist.clearData(profileId, async (part) => {
+          if (state.browserHost) {
+            await state.browserHost.clearPartitionData(profileId);
+            return;
+          }
+          const ses = session.fromPartition(part);
+          await ses.clearStorageData();
+          await ses.clearCache();
+        })
+      : false,
+  );
+  ipc.handle('profiles.sync', async () => (state.profileWhitelist ? await state.profileWhitelist.sync() : { ok: false, profiles: [] }));
+  // Detected Web App icons (webAppIcons.ts): raster data URLs of at most 32 KiB only.
+  ipc.handle('profiles.appIcons', () => ({ icons: (state.webAppIcons?.list() ?? []).filter((u) => isWebAppIcon(u.icon)) }));
+
+  // Isolated-origin VS Code WebContentsView endpoints (vscodeHost.ts)
+  ipc.handle('vscode.open', (ctx, opts) =>
+    state.vscodeHost ? state.vscodeHost.open(windowIdOf(ctx), { ...opts, hubId: hubIdOf(state, ctx) }) : false,
+  );
+  ipc.on('vscode.place', (ctx, { viewId, rect }) => state.vscodeHost?.place(windowIdOf(ctx), viewId, rect));
+  ipc.on('vscode.destroy', (ctx, viewId) => state.vscodeHost?.destroy(windowIdOf(ctx), viewId));
+  ipc.on('vscode.focus', (ctx, viewId) => state.vscodeHost?.focus(windowIdOf(ctx), viewId));
+  ipc.handle('vscode.reparent', (ctx, { viewId, target }) => {
+    const caller = windowIdOf(ctx);
+    return state.vscodeHost ? state.vscodeHost.reparent(caller, viewId, resolveTargetWindowId(caller, target)) : false;
+  });
+
+  // Paired remote Hubs management & window switching (hubs.ts)
+  ipc.handle('hubs.list', async () =>
+    state.remoteHubs ? await state.remoteHubs.listSnapshot(state.mainHubId) : { activeHubId: state.mainHubId, devicePubkey: '', hubs: [] },
+  );
+  ipc.handle('hubs.pairSsh', async (_ctx, args) =>
+    state.remoteHubs ? await state.remoteHubs.pairSsh(args) : ({ ok: false, error: 'unavailable' } as const),
+  );
+  ipc.handle('hubs.pairOffer', async (_ctx, args) =>
+    state.remoteHubs ? await state.remoteHubs.pairOffer(args) : ({ ok: false, error: 'unavailable' } as const),
+  );
+  ipc.handle('hubs.cancelPair', () => (state.remoteHubs ? state.remoteHubs.cancelPair() : false));
+  ipc.handle('hubs.remove', async (_ctx, hubId) => (state.remoteHubs ? await state.remoteHubs.removeHub(hubId) : false));
+  ipc.handle('hubs.switchWindowHub', (_ctx, hubId) => windows.requestHubSwitch(hubId));
+  ipc.handle('hubs.reconnect', async (_ctx, hubId) => (state.remoteHubs ? await state.remoteHubs.reconnect(hubId) : false));
+  ipc.handle('hubs.setNotifications', async (_ctx, { hubId, enabled }) =>
+    state.remoteHubs ? await state.remoteHubs.setNotifications(hubId, enabled) : false,
+  );
+
+  // Remote loopback port forwarding (remoteForwards.ts, remote windows only)
+  ipc.handle('forwards.open', async (ctx, args) =>
+    state.remoteForwards ? await state.remoteForwards.open(hubIdOf(state, ctx), args) : ({ ok: false, error: 'unavailable' } as const),
+  );
+  ipc.handle('forwards.set', async (ctx, args) =>
+    state.remoteForwards ? await state.remoteForwards.set(hubIdOf(state, ctx), args) : ({ ok: false, error: 'unavailable' } as const),
+  );
+  ipc.handle('forwards.stop', (ctx, { m, port }) =>
+    state.remoteForwards ? state.remoteForwards.stop(hubIdOf(state, ctx), m, port) : false,
+  );
+  ipc.handle('forwards.list', (ctx) =>
+    state.remoteForwards
+      ? state.remoteForwards.list(hubIdOf(state, ctx))
+      : { ok: false, available: false, rev: 0, forwards: [], error: 'unavailable' as const },
+  );
+
+  // Downloads of the windows, on this computer (downloads.ts): by id only,
+  // and only those of the hub the asking window shows.
+  ipc.handle('downloads.saved', (ctx, ids) => state.downloads?.saved(hubIdOf(state, ctx), ids) ?? []);
+  ipc.handle('downloads.reveal', (ctx, id) => state.downloads?.reveal(hubIdOf(state, ctx), id) ?? 'unknown');
+  ipc.handle('downloads.open', async (ctx, id) => (state.downloads ? await state.downloads.open(hubIdOf(state, ctx), id) : 'unknown'));
+
+  const unwiredIpc = ipc.missingEndpoints();
+  if (unwiredIpc.length > 0) throw new Error(`unwired IPC endpoints: ${unwiredIpc.join(', ')}`);
+}

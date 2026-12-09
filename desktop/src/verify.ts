@@ -14,8 +14,8 @@
 // which the page passes on without reading. The shell, not the page, picks
 // the entry: the one of its own install id.
 import { createHmac } from 'node:crypto';
-import { APP_SLUG } from '../../web/src/brand';
-import type { MessageKey } from '../../web/src/i18n/en';
+import { SLUG } from '../../backend/shared/lib/brand';
+import type { ShellKey } from '../../web/src/i18n/shell';
 import { isX963, MAX_BLOB, type Enclave } from './enclave';
 import type { Platform } from './platform';
 import { fromBase64url, relayKey, sealRelay } from './relay';
@@ -56,7 +56,7 @@ export interface VerifyDeps {
   /** The JSON of GET /api/p/vault/proof/{nonce}; undefined when the hub
    * does not know the nonce. */
   purpose(nonce: string): Promise<unknown>;
-  t(key: MessageKey, vars?: Record<string, string>): string;
+  t(key: ShellKey, vars?: Record<string, string>): string;
   /** macOS: the Secure Enclave helper. */
   enclave?: Enclave;
   /** Windows: Hello keys. */
@@ -130,7 +130,7 @@ export const ENTRY_ID = /^[A-Za-z0-9_-]{22}$/;
 const MAX_ENTRIES = 4;
 
 /** The name of this install's Windows Hello key. */
-export const helloKeyName = (install: string) => `${APP_SLUG}-vault-${install}`;
+export const helloKeyName = (install: string) => `${SLUG}-vault-${install}`;
 
 /** An unlock entry of exactly the shape the hub sends, or undefined. */
 function parseEntry(v: unknown): UnlockEntry | undefined {
@@ -233,9 +233,9 @@ function namesText(names: string[], t: VerifyDeps['t']): string {
  * sentence. */
 function promptText(p: Purpose, platform: Platform, t: VerifyDeps['t']): string {
   const prefix = platform === 'win32' ? 'desktop.verify.win.' : 'desktop.verify.';
-  if (p.for === 'reveal' || p.for === 'change') return t(`${prefix}${p.for}` as MessageKey, { name: p.name! });
-  if (p.for !== 'answer') return t(`${prefix}${p.for}` as MessageKey);
-  return t(`${prefix}${p.answer}` as MessageKey, { machine: machineText(p.request!), names: namesText(p.request!.names, t) });
+  if (p.for === 'reveal' || p.for === 'change') return t(`${prefix}${p.for}` as ShellKey, { name: p.name! });
+  if (p.for !== 'answer') return t(`${prefix}${p.for}` as ShellKey);
+  return t(`${prefix}${p.answer}` as ShellKey, { machine: machineText(p.request!), names: namesText(p.request!.names, t) });
 }
 
 /** The bytes as base64url, for a relay's JSON. */

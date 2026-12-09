@@ -1,21 +1,27 @@
 // Multiplexes the desktop bridge's control messages (ToHub, FromHub) and
 // virtual Ports over a pair of byte streams (the spawned Stage 1 Bun hub
-// executable's stdin and stdout), without any TCP listener.
+// executable's stdin and stdout), backed by hublink L0 (`stdio`) and L1
+// (`Multiplexer`) without Noise (PLAN.md §6.2).
 //
-// Wire frame: [u32be length][u32be id][u8 kind][payload (length bytes)]
-//   id = 0: parent control channel (JSON)
-//   id > 0: virtual Port id
-//     kind = 0 (JSON):  control object (ResponseHead, credit, end, error, abort, open, close, ack, oversize)
-//     kind = 1 (TEXT):  UTF-8 string channel message
-//     kind = 2 (BYTES): raw Uint8Array channel message
-//     kind = 3 (CHUNK): raw Uint8Array HTTP body chunk ({ t: 'chunk', data })
-//     kind = 4 (CLOSE): virtual Port closed (empty payload)
+// Mapping onto hublink L1:
+//   - Session control messages (`start`, `stop`, `ready`, `failed`):
+//     hublink SESSION_MSG frames (streamId = 0, control lane).
+//   - Virtual Ports (`request`, `channel`):
+//     one hublink MuxStream per Port (`request`: control<->control;
+//     `channel`: control->events), carrying the ToHub open envelope in the
+//     OPEN payload and the VirtualPort subkind in DATA's aux field:
+//       aux = 0 (JSON):  control object (ResponseHead, credit, end, error, abort, open, close, ack, oversize)
+//       aux = 1 (TEXT):  UTF-8 string channel message
+//       aux = 2 (BYTES): raw Uint8Array channel message
+//       aux = 3 (CHUNK): raw Uint8Array HTTP body chunk ({ t: 'chunk', data })
+import { MAX_WIRE_FRAME } from '../../shared/proto/hublink/frame';
+import { Multiplexer, type MuxStream } from '../../shared/proto/hublink/mux';
+import { stdioTransport } from '../../shared/proto/hublink/stdio';
 import { MAX_MESSAGE, TOO_BIG, bytes, type ChannelControl, type Frame, type FromHub, type Port, type ToHub } from './bridge';
 
-const HEADER = 9;
-/** Hard cap on a single wire frame over stdio. Channel messages above
- * maxMessage (default MAX_MESSAGE = 64 MiB) are rejected on their own
- * channel before writing a frame onto the shared stream, so an oversized
+/** Hard cap on a single logical message over the desktop stdio bridge.
+ * Channel messages above maxMessage (default MAX_MESSAGE = 64 MiB) are rejected
+ * on their own channel before writing onto the shared stream, so an oversized
  * message never tears down sibling channels or requests. */
 export const MAX_MUX_FRAME = 128 << 20;
 
@@ -23,9 +29,7 @@ const KIND_JSON = 0;
 const KIND_TEXT = 1;
 const KIND_BYTES = 2;
 const KIND_CHUNK = 3;
-const KIND_CLOSE = 4;
 
-const EMPTY = new Uint8Array(0);
 const OVERSIZE_JSON = Buffer.from(JSON.stringify({ t: 'oversize' } satisfies ChannelControl), 'utf8');
 
 export interface MuxOptions {
@@ -37,10 +41,9 @@ export interface MuxOptions {
 class VirtualPort implements Port {
   readonly id: number;
   private readonly role: 'parent' | 'child';
+  private readonly stream: MuxStream;
   private readonly maxMessage: number;
   private readonly maxFrame: number;
-  private readonly writeFrame: (id: number, kind: number, payload: Uint8Array) => boolean;
-  private readonly release: (id: number) => void;
   private onMessage?: (data: unknown) => void;
   private onClose?: () => void;
   private readonly pending: unknown[] = [];
@@ -48,20 +51,16 @@ class VirtualPort implements Port {
   private remoteClosed = false;
   private closeDelivered = false;
 
-  constructor(
-    id: number,
-    role: 'parent' | 'child',
-    maxMessage: number,
-    maxFrame: number,
-    writeFrame: (id: number, kind: number, payload: Uint8Array) => boolean,
-    release: (id: number) => void,
-  ) {
-    this.id = id;
+  constructor(role: 'parent' | 'child', stream: MuxStream, maxMessage: number, maxFrame: number) {
+    this.id = stream.id;
     this.role = role;
+    this.stream = stream;
     this.maxMessage = maxMessage;
     this.maxFrame = maxFrame;
-    this.writeFrame = writeFrame;
-    this.release = release;
+
+    stream.onMessage((payload, aux) => this.deliver(aux, payload));
+    stream.onEnd(() => this.remoteClose());
+    stream.onCancel(() => this.remoteClose());
   }
 
   post(msg: unknown): void {
@@ -76,7 +75,7 @@ class VirtualPort implements Port {
         this.rejectOversize();
         return;
       }
-      this.writeFrame(this.id, KIND_TEXT, buf);
+      this.stream.trySend(buf, { aux: KIND_TEXT });
       return;
     }
     if (msg instanceof Uint8Array || msg instanceof ArrayBuffer || ArrayBuffer.isView(msg)) {
@@ -85,7 +84,7 @@ class VirtualPort implements Port {
         this.rejectOversize();
         return;
       }
-      this.writeFrame(this.id, KIND_BYTES, b);
+      this.stream.trySend(b, { aux: KIND_BYTES });
       return;
     }
     if (typeof msg === 'object' && msg !== null && (msg as { t?: unknown }).t === 'chunk') {
@@ -94,7 +93,7 @@ class VirtualPort implements Port {
         this.close();
         return;
       }
-      this.writeFrame(this.id, KIND_CHUNK, b);
+      this.stream.trySend(b, { aux: KIND_CHUNK });
       return;
     }
     const json = Buffer.from(JSON.stringify(msg), 'utf8');
@@ -102,19 +101,19 @@ class VirtualPort implements Port {
       this.close();
       return;
     }
-    this.writeFrame(this.id, KIND_JSON, json);
+    this.stream.trySend(json, { aux: KIND_JSON });
   }
 
   private rejectOversize(): void {
     if (this.role === 'parent') {
-      this.writeFrame(this.id, KIND_JSON, OVERSIZE_JSON);
+      this.stream.trySend(OVERSIZE_JSON, { aux: KIND_JSON });
       return;
     }
     const closeCtrl = Buffer.from(
       JSON.stringify({ t: 'close', code: TOO_BIG, reason: 'message too big' } satisfies ChannelControl),
       'utf8',
     );
-    this.writeFrame(this.id, KIND_JSON, closeCtrl);
+    this.stream.trySend(closeCtrl, { aux: KIND_JSON });
     this.close();
   }
 
@@ -131,31 +130,22 @@ class VirtualPort implements Port {
     }
   }
 
-  deliver(kind: number, payload: Buffer): void {
+  private deliver(kind: number, payload: Uint8Array): void {
     if (this.localClosed || this.remoteClosed) return;
-    if (kind === KIND_CLOSE) {
-      this.remoteClosed = true;
-      this.release(this.id);
-      if (this.onClose && !this.closeDelivered) {
-        this.closeDelivered = true;
-        this.onClose();
-      }
-      return;
-    }
     let msg: unknown;
     switch (kind) {
       case KIND_TEXT:
-        msg = payload.toString('utf8');
+        msg = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8');
         break;
       case KIND_BYTES:
-        msg = new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength).slice();
+        msg = payload.slice();
         break;
       case KIND_CHUNK:
-        msg = { t: 'chunk', data: new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength).slice() } satisfies Frame;
+        msg = { t: 'chunk', data: payload.slice() } satisfies Frame;
         break;
       case KIND_JSON:
         try {
-          msg = JSON.parse(payload.toString('utf8'));
+          msg = JSON.parse(Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8'));
         } catch {
           return;
         }
@@ -167,10 +157,14 @@ class VirtualPort implements Port {
     else this.pending.push(msg);
   }
 
-  /** Transport went away: deliver close without writing back. */
-  abort(): void {
+  private remoteClose(): void {
+    if (this.remoteClosed) return;
     this.remoteClosed = true;
-    this.pending.length = 0;
+    if (!this.localClosed) {
+      this.localClosed = true;
+      this.pending.length = 0;
+      this.stream.end();
+    }
     if (this.onClose && !this.closeDelivered) {
       this.closeDelivered = true;
       this.onClose();
@@ -181,8 +175,7 @@ class VirtualPort implements Port {
     if (this.localClosed) return;
     this.localClosed = true;
     this.pending.length = 0;
-    this.release(this.id);
-    if (!this.remoteClosed) this.writeFrame(this.id, KIND_CLOSE, EMPTY);
+    this.stream.end();
     if (this.onClose && !this.closeDelivered) {
       this.closeDelivered = true;
       queueMicrotask(this.onClose);
@@ -190,236 +183,86 @@ class VirtualPort implements Port {
   }
 }
 
-/** Accumulates incoming stream chunks and yields complete frames without
- * concatenating the queue on every small read. */
-class FrameReader {
-  private readonly maxFrame: number;
-  private readonly chunks: Buffer[] = [];
-  private buffered = 0;
-
-  constructor(maxFrame: number) {
-    this.maxFrame = maxFrame;
-  }
-
-  push(chunk: Buffer, onFrame: (id: number, kind: number, payload: Buffer) => void): void {
-    if (chunk.length === 0) return;
-    this.chunks.push(chunk);
-    this.buffered += chunk.length;
-    while (this.buffered >= HEADER) {
-      const head = this.peekHeader();
-      const len = head.readUInt32BE(0);
-      if (len > this.maxFrame) throw new Error(`mux frame too large: ${len}`);
-      if (this.buffered < HEADER + len) return;
-      const id = head.readUInt32BE(4);
-      const kind = head[8]!;
-      this.consume(HEADER);
-      const payload = this.consume(len);
-      onFrame(id, kind, payload);
-    }
-  }
-
-  private peekHeader(): Buffer {
-    const first = this.chunks[0]!;
-    if (first.length >= HEADER) return first;
-    const out = Buffer.allocUnsafe(HEADER);
-    let copied = 0;
-    for (const c of this.chunks) {
-      const take = Math.min(c.length, HEADER - copied);
-      c.copy(out, copied, 0, take);
-      copied += take;
-      if (copied === HEADER) break;
-    }
-    return out;
-  }
-
-  private consume(n: number): Buffer {
-    if (n === 0) return Buffer.alloc(0);
-    const first = this.chunks[0]!;
-    if (first.length === n) {
-      this.chunks.shift();
-      this.buffered -= n;
-      return first;
-    }
-    if (first.length > n) {
-      const slice = first.subarray(0, n);
-      this.chunks[0] = first.subarray(n);
-      this.buffered -= n;
-      return slice;
-    }
-    const out = Buffer.allocUnsafe(n);
-    let copied = 0;
-    while (copied < n) {
-      const c = this.chunks[0]!;
-      const take = Math.min(c.length, n - copied);
-      c.copy(out, copied, 0, take);
-      copied += take;
-      if (take === c.length) this.chunks.shift();
-      else this.chunks[0] = c.subarray(take);
-    }
-    this.buffered -= n;
-    return out;
-  }
-}
-
-// Each end is judged by its own direction only: a child's stdin is a Socket
-// whose (unused) readable side has already ended (Node 24, Electron 45), and
-// a child's stdout likewise for its writable side.
-function readableClosed(s: NodeJS.ReadableStream): boolean {
-  const st = s as { destroyed?: boolean; readableEnded?: boolean };
-  return Boolean(st.destroyed || st.readableEnded);
-}
-
-function writableClosed(s: NodeJS.WritableStream): boolean {
-  const st = s as { destroyed?: boolean; writableEnded?: boolean };
-  return Boolean(st.destroyed || st.writableEnded);
-}
-
-function makeEndpoint(
-  role: 'parent' | 'child',
+function makeMux(
+  role: 'initiator' | 'responder',
   readable: NodeJS.ReadableStream,
   writable: NodeJS.WritableStream,
-  onControl: (payload: Buffer, openRemote: (id: number) => Port) => void,
-  opts: MuxOptions = {},
+  opts: MuxOptions,
+  handlers: {
+    onStream?: (s: MuxStream) => void;
+    onSessionMessage?: (msg: Uint8Array) => void;
+  },
 ) {
   const maxMessage = opts.maxMessage ?? MAX_MESSAGE;
   const maxFrame = opts.maxFrame ?? MAX_MUX_FRAME;
-  const ports = new Map<number, VirtualPort>();
-  let ended = false;
-  let nextId = 1;
-
-  const finish = () => {
-    if (ended) return;
-    ended = true;
-    const active = [...ports.values()];
-    ports.clear();
-    for (const p of active) p.abort();
+  const ceiling = Math.max(maxMessage, MAX_MESSAGE);
+  const transport = stdioTransport(readable, writable);
+  let disconnectNotified = false;
+  const notifyDisconnect = () => {
+    if (disconnectNotified) return;
+    disconnectNotified = true;
     opts.onDisconnect?.();
   };
-
-  const writeFrame = (id: number, kind: number, payload: Uint8Array): boolean => {
-    if (ended) return false;
-    if (payload.byteLength > maxFrame) {
-      if (id > 0) ports.get(id)?.close();
-      return false;
-    }
-    const hdr = Buffer.allocUnsafe(HEADER);
-    hdr.writeUInt32BE(payload.byteLength, 0);
-    hdr.writeUInt32BE(id, 4);
-    hdr[8] = kind;
-    try {
-      writable.write(hdr);
-      if (payload.byteLength > 0) writable.write(payload);
-      return !ended;
-    } catch {
-      finish();
-      return false;
-    }
-  };
-
-  const openPort = (id: number): VirtualPort => {
-    if (ended) {
-      const dead = new VirtualPort(id, role, maxMessage, maxFrame, writeFrame, () => {});
-      dead.abort();
-      return dead;
-    }
-    let p = ports.get(id);
-    if (!p) {
-      p = new VirtualPort(id, role, maxMessage, maxFrame, writeFrame, (k) => ports.delete(k));
-      ports.set(id, p);
-    }
-    return p;
-  };
-
-  const reader = new FrameReader(maxFrame);
-  readable.on('data', (chunk: Buffer | Uint8Array | string) => {
-    if (ended) return;
-    const buf = Buffer.isBuffer(chunk) ? chunk : typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk);
-    try {
-      reader.push(buf, (id, kind, payload) => {
-        if (id === 0) {
-          if (kind === KIND_JSON) onControl(payload, openPort);
-          return;
-        }
-        ports.get(id)?.deliver(kind, payload);
-      });
-    } catch {
-      finish();
-    }
+  const mux = new Multiplexer(transport, {
+    role,
+    maxFrameBytes: MAX_WIRE_FRAME,
+    maxMessageBytes: ceiling,
+    initialStreamWindow: 4 * 1024 * 1024,
+    maxStreamRecvBytes: ceiling,
+    maxSessionReassemblyBytes: ceiling,
+    maxSessionRecvBytes: ceiling * 2,
+    onStream: handlers.onStream,
+    onSessionMessage: handlers.onSessionMessage,
+    onClose: notifyDisconnect,
   });
-  readable.on('end', finish);
-  readable.on('close', finish);
-  readable.on('error', finish);
-  writable.on('close', finish);
-  writable.on('error', finish);
-  if (readableClosed(readable) || writableClosed(writable)) {
-    ended = true;
-    if (opts.onDisconnect) queueMicrotask(opts.onDisconnect);
-  }
-
-  return {
-    isEnded: () => ended,
-    allocatePort: () => openPort(nextId++),
-    sendControl(obj: unknown): void {
-      if (ended) throw new Error('stdio mux closed');
-      const body = Buffer.from(JSON.stringify(obj), 'utf8');
-      if (body.byteLength > maxFrame) throw new Error(`control frame too large: ${body.byteLength}`);
-      if (!writeFrame(0, KIND_JSON, body)) throw new Error('stdio mux closed');
-    },
-    close: finish,
-  };
+  return { mux, maxMessage, maxFrame };
 }
 
-interface ControlEnvelope {
-  m: ToHub;
-  portId?: number;
-}
-
-/** Main process side of the stdio multiplex to the spawned hub binary. */
+/** Main process side of the hublink stdio multiplex to the spawned hub binary. */
 export function muxParent(readable: NodeJS.ReadableStream, writable: NodeJS.WritableStream, opts: MuxOptions = {}) {
   const listeners: Array<(m: FromHub) => void> = [];
-  const ep = makeEndpoint(
-    'parent',
-    readable,
-    writable,
-    (payload) => {
+  const { mux, maxMessage, maxFrame } = makeMux('initiator', readable, writable, opts, {
+    onSessionMessage(payload) {
       try {
-        const m = JSON.parse(payload.toString('utf8')) as FromHub;
-        if (m && typeof m === 'object' && typeof m.t === 'string') for (const fn of listeners) fn(m);
+        const m = JSON.parse(Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8')) as FromHub;
+        if (m && typeof m === 'object' && typeof m.t === 'string') {
+          for (const fn of listeners) fn(m);
+        }
       } catch {
         // ignore malformed control frame
       }
     },
-    opts,
-  );
+  });
+
   return {
     get closed(): boolean {
-      return ep.isEnded();
+      return mux.closed;
     },
     send(m: ToHub, withPort = false): Port | undefined {
-      if (ep.isEnded()) throw new Error('stdio mux closed');
+      if (mux.closed) throw new Error('stdio mux closed');
+      const body = Buffer.from(JSON.stringify(m), 'utf8');
+      if (body.byteLength > maxFrame) throw new Error(`control frame too large: ${body.byteLength}`);
       if (!withPort) {
-        ep.sendControl({ m } satisfies ControlEnvelope);
+        mux.sendSessionMessage(body);
         return undefined;
       }
-      const p = ep.allocatePort();
-      try {
-        ep.sendControl({ m, portId: p.id } satisfies ControlEnvelope);
-      } catch (e) {
-        p.abort();
-        throw e;
-      }
-      return p;
+      const kind = m.t === 'channel' ? 'channel' : 'request';
+      const stream = mux.openStream({ kind, payload: body });
+      return new VirtualPort('parent', stream, maxMessage, maxFrame);
     },
     onMessage(fn: (m: FromHub) => void): void {
       listeners.push(fn);
     },
+    stats() {
+      return mux.stats();
+    },
     close(): void {
-      ep.close();
+      mux.close('closed');
     },
   };
 }
 
-/** Hub child process side of the stdio multiplex (`<slug> desktop`),
+/** Hub child process side of the hublink stdio multiplex (`<slug> desktop`),
  * implementing serve.ts's Parent<Port>. */
 export function muxChild(
   readable: NodeJS.ReadableStream,
@@ -428,34 +271,56 @@ export function muxChild(
   opts: Omit<MuxOptions, 'onDisconnect'> = {},
 ) {
   const listeners: Array<(e: { data: unknown; ports: readonly Port[] }) => void> = [];
-  const ep = makeEndpoint(
-    'child',
+  const { mux, maxMessage, maxFrame } = makeMux(
+    'responder',
     readable,
     writable,
-    (payload, openRemote) => {
-      let env: ControlEnvelope;
-      try {
-        env = JSON.parse(payload.toString('utf8')) as ControlEnvelope;
-      } catch {
-        return;
-      }
-      if (!env || typeof env !== 'object' || !env.m) return;
-      const ports = typeof env.portId === 'number' && env.portId > 0 ? [openRemote(env.portId)] : [];
-      for (const fn of listeners) fn({ data: env.m, ports });
-    },
     { ...opts, onDisconnect },
+    {
+      onSessionMessage(payload) {
+        try {
+          const m = JSON.parse(Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8')) as ToHub;
+          if (!m || typeof m !== 'object' || typeof m.t !== 'string') return;
+          for (const fn of listeners) fn({ data: m, ports: [] });
+        } catch {
+          // ignore malformed control frame
+        }
+      },
+      onStream(stream) {
+        let m: ToHub;
+        try {
+          m = JSON.parse(
+            Buffer.from(stream.openPayload.buffer, stream.openPayload.byteOffset, stream.openPayload.byteLength).toString('utf8'),
+          ) as ToHub;
+        } catch {
+          stream.cancel();
+          return;
+        }
+        if (!m || typeof m !== 'object' || typeof m.t !== 'string') {
+          stream.cancel();
+          return;
+        }
+        const port = new VirtualPort('child', stream, maxMessage, maxFrame);
+        for (const fn of listeners) fn({ data: m, ports: [port] });
+      },
+    },
   );
+
   return {
     on(_event: 'message', fn: (e: { data: unknown; ports: readonly Port[] }) => void): unknown {
       listeners.push(fn);
       return undefined;
     },
     postMessage(m: FromHub): void {
+      if (mux.closed) return;
       try {
-        ep.sendControl(m);
+        mux.sendSessionMessage(Buffer.from(JSON.stringify(m), 'utf8'));
       } catch {
         // parent pipe gone
       }
+    },
+    stats() {
+      return mux.stats();
     },
   };
 }

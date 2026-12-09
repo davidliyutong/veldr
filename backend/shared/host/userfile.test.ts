@@ -1,8 +1,9 @@
 import { afterAll, afterEach, describe, expect, test } from 'bun:test';
+import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { hooks, poll, read, sameSig, stat, write } from './userfile.ts';
+import { hooks, poll, read, sameSig, stat, watchFile, watchFiles, write } from './userfile.ts';
 
 const dirs: string[] = [];
 const temp = () => {
@@ -18,7 +19,7 @@ afterEach(() => Object.assign(hooks, original));
 
 // A written file is replaced whole and read back; no temporary file is
 // left beside it. The permissions are checked on Linux and macOS.
-test('TestWriteReplaces', () => {
+test('a write replaces the file', () => {
   const dir = join(temp(), 'conf', 'app');
   const path = join(dir, 'settings.json');
   for (const body of ['{"a":1}', '{"a":22}']) {
@@ -39,7 +40,7 @@ test('TestWriteReplaces', () => {
 // The new content is flushed to disk before it replaces the file, and the
 // directory after the rename; a content that cannot be flushed replaces
 // nothing and leaves no temporary file.
-test('TestWriteIsDurable', () => {
+test('a write is durable', () => {
   const dir = join(temp(), 'conf');
   const path = join(dir, 'vault.json');
   const order: string[] = [];
@@ -102,11 +103,245 @@ test('poll', async () => {
   expect(after).toBe(3);
 });
 
+describe('watchFiles / watchFile', () => {
+  const waitUntil = async (cond: () => boolean, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!cond()) {
+      if (Date.now() > deadline) throw new Error('timed out waiting for watch event');
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  test('shares one directory watcher across sibling files, detects atomic renames, ignores unrelated files, and closes on abort', async () => {
+    const dir = temp();
+    const a = join(dir, 'a.json');
+    const b = join(dir, 'b.json');
+    const unrelated = join(dir, 'other.json');
+    write(a, '{"v":1}');
+    write(b, '{"v":1}');
+
+    let opened = 0;
+    let closed = 0;
+    hooks.watch = (d, o, listener) => {
+      opened++;
+      const real = original.watch(d, o, listener);
+      const origClose = real.close.bind(real);
+      real.close = () => {
+        closed++;
+        return origClose();
+      };
+      return real;
+    };
+
+    const ac = new AbortController();
+    let checks = 0;
+    const done = watchFiles(ac.signal, [a, b], () => checks++, { debounceMs: 15, fallbackPollMs: 5000 });
+    expect(opened).toBe(1);
+
+    // Wait briefly so any pre-watch macOS FSEvents from initial fixture writes settle.
+    await new Promise((r) => setTimeout(r, 80));
+    const beforeUnrelated = checks;
+
+    // Unrelated file changes in the same directory do not trigger check.
+    fs.writeFileSync(unrelated, 'noise');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(checks).toBe(beforeUnrelated);
+
+    // Atomic rename replacement (userfile.write) on a triggers check.
+    write(a, '{"v":2}');
+    await waitUntil(() => checks > beforeUnrelated);
+    const afterA = checks;
+
+    // Atomic rename replacement on b triggers check too.
+    write(b, '{"v":2}');
+    await waitUntil(() => checks > afterA);
+
+    ac.abort();
+    await done;
+    expect(closed).toBe(1);
+    const afterAbort = checks;
+    write(a, '{"v":3}');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(checks).toBe(afterAbort);
+  });
+
+  test('triggers check when platform emits null filename and coalesces bursts', async () => {
+    const dir = temp();
+    const a = join(dir, 'settings.json');
+    let emit!: (event: string, filename: string | null) => void;
+    let closed = 0;
+    hooks.watch = (_d, _o, listener) => {
+      emit = (ev, name) => listener(ev, name);
+      const ee = Object.assign(new EventEmitter(), {
+        close() {
+          closed++;
+        },
+        ref() {
+          return this;
+        },
+        unref() {
+          return this;
+        },
+      });
+      return ee as unknown as fs.FSWatcher;
+    };
+
+    const ac = new AbortController();
+    let checks = 0;
+    const done = watchFile(ac.signal, a, () => checks++, { debounceMs: 20 });
+    emit('change', null);
+    emit('rename', 'settings.json');
+    emit('change', 'settings.json');
+    await waitUntil(() => checks === 1);
+    await new Promise((r) => setTimeout(r, 40));
+    expect(checks).toBe(1);
+
+    // Unrelated filename is ignored.
+    emit('rename', '.settings.json-tmp123');
+    await new Promise((r) => setTimeout(r, 40));
+    expect(checks).toBe(1);
+
+    ac.abort();
+    await done;
+    expect(closed).toBe(1);
+  });
+
+  test('falls back to poll when fs.watch throws, emits error, parent dir is missing, or forcePoll is true', async () => {
+    // 1. Synchronous throw (e.g. ENOSPC).
+    const dir = temp();
+    const file = join(dir, 'a.json');
+    hooks.watch = () => {
+      throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+    };
+    {
+      const ac = new AbortController();
+      let checks = 0;
+      const done = watchFile(
+        ac.signal,
+        file,
+        () => {
+          if (++checks >= 2) ac.abort();
+        },
+        { fallbackPollMs: 5 },
+      );
+      await done;
+      expect(checks).toBe(2);
+    }
+
+    // 2. Async error event from watcher.
+    let fake!: EventEmitter & { close: () => void };
+    let closed = 0;
+    hooks.watch = () => {
+      fake = Object.assign(new EventEmitter(), {
+        close() {
+          closed++;
+        },
+        ref() {
+          return this;
+        },
+        unref() {
+          return this;
+        },
+      });
+      return fake as unknown as fs.FSWatcher;
+    };
+    {
+      const ac = new AbortController();
+      let checks = 0;
+      const done = watchFile(
+        ac.signal,
+        file,
+        () => {
+          if (++checks >= 2) ac.abort();
+        },
+        { fallbackPollMs: 5 },
+      );
+      fake.emit('error', new Error('watcher died'));
+      await done;
+      expect(closed).toBe(1);
+      expect(checks).toBe(2);
+    }
+
+    // 3. Missing parent directory falls back and upgrades once dir exists.
+    Object.assign(hooks, original);
+    const missingDir = join(temp(), 'not-yet');
+    const missingFile = join(missingDir, 'cfg.json');
+    {
+      const ac = new AbortController();
+      let checks = 0;
+      const done = watchFile(
+        ac.signal,
+        missingFile,
+        () => {
+          checks++;
+        },
+        { fallbackPollMs: 10, debounceMs: 10 },
+      );
+      await waitUntil(() => checks >= 1);
+      write(missingFile, '{"ok":true}');
+      await waitUntil(() => checks >= 2);
+      ac.abort();
+      await done;
+    }
+
+    // 4. forcePoll skips fs.watch entirely.
+    let watchCalls = 0;
+    hooks.watch = (...args) => {
+      watchCalls++;
+      return original.watch(...args);
+    };
+    {
+      const ac = new AbortController();
+      let checks = 0;
+      const done = watchFile(
+        ac.signal,
+        file,
+        () => {
+          if (++checks >= 2) ac.abort();
+        },
+        { fallbackPollMs: 5, forcePoll: true },
+      );
+      await done;
+      expect(watchCalls).toBe(0);
+      expect(checks).toBe(2);
+    }
+  });
+
+  test('post-attach settle check catches an immediate write missed during async watcher startup without extra checks when idle', async () => {
+    const dir = temp();
+    const file = join(dir, 'keybindings.json');
+    // Simulate a watcher that attaches cleanly but drops events occurring right after open (like macOS FSEvents startup).
+    hooks.watch = () => {
+      const ee = Object.assign(new EventEmitter(), {
+        close() {},
+        ref() {
+          return this;
+        },
+        unref() {
+          return this;
+        },
+      });
+      return ee as unknown as fs.FSWatcher;
+    };
+
+    const ac = new AbortController();
+    let checks = 0;
+    const done = watchFile(ac.signal, file, () => checks++, { debounceMs: 10, fallbackPollMs: 5000 });
+    fs.writeFileSync(file, '[]');
+    await waitUntil(() => checks === 1, 500);
+    // Once settled, no further checks fire while idle.
+    await new Promise((r) => setTimeout(r, 150));
+    expect(checks).toBe(1);
+    ac.abort();
+    await done;
+  });
+});
+
 describe.skipIf(process.platform === 'win32')('unix', () => {
   // A written file is private (0600) and replaced whole: no temporary file
   // is left beside it, and a reader holding the old file keeps the old
   // content.
-  test('TestWriteIsPrivateAndAtomic', () => {
+  test('a write is private and atomic', () => {
     const dir = join(temp(), 'conf', 'app');
     const path = join(dir, 'settings.json');
     const sig = write(path, '{"a":1}');
@@ -132,7 +367,7 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
 
   // A directory of the user's that others may read is made 0700 by the
   // next write; a link to a directory is left as it is.
-  test('TestWriteTightensItsDirectory', () => {
+  test('a write tightens its directory', () => {
     const base = temp();
     const dir = join(base, 'app');
     fs.mkdirSync(dir);

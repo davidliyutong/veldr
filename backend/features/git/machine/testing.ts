@@ -7,7 +7,8 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
-import { call } from '#kernel/agent.ts';
+import { call, open } from '#kernel/agent.ts';
+import type { AgentStream } from '#kernel/machines/transport/session.ts';
 import { cleanEnv } from '#machine/env.ts';
 import { machineOf, rig, type Rig } from '#machine/testing.ts';
 import { gitMachine, type GitMachineOptions } from '../machine.ts';
@@ -54,6 +55,8 @@ export interface GitRig {
   newRepo(name?: string): string;
   /** Runs an action, its result as the hub reads it. */
   call(action: string, p: Params): Promise<any>;
+  /** Runs a streaming action: its result and the stream after the reply. */
+  open(action: string, p: Params): Promise<{ result: any; conn: AgentStream }>;
   /** The code an action fails with. */
   fails(action: string, p: Params): Promise<string>;
   close(): Promise<void>;
@@ -87,6 +90,7 @@ export async function gitRig(o: GitMachineOptions = {}): Promise<GitRig> {
       return real;
     },
     call: (action, p) => call(m, gitProtocol, action as keyof typeof gitProtocol.actions, p),
+    open: (action, p) => open(m, gitProtocol, action as keyof typeof gitProtocol.actions, p),
     async fails(action, p) {
       try {
         await g.call(action, p);

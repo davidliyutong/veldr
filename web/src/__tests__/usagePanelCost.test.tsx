@@ -5,13 +5,14 @@
 // tests/usage.spec.ts runs the same against a hub).
 
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { useSettings, type SettingValue } from '../settings';
 import { UsagePanel } from '../plugins/usage/UsagePanel';
+import { inPanel } from './inPanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -49,7 +50,7 @@ function setValue(key: string, value: SettingValue) {
 }
 
 it('reads the cost again when usage.prices or a provider changes', async () => {
-  await act(async () => root.render(createElement(UsagePanel)));
+  await act(async () => root.render(inPanel(UsagePanel)));
   await act(async () => {});
   const first = costReads();
   expect(first).toBe(1);

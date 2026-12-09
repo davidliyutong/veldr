@@ -4,7 +4,11 @@
 // with the command to enter once the program exits.
 
 import { useStore } from '../state/store';
-import { hasMessage, t } from '../i18n';
+import { t } from '../i18n';
+import { codeText, errorText, failureCode, jsonBody, jsonInit, request } from '../lib/api';
+
+/** Where program windows' failure codes have texts of their own. */
+const GUI_ERRORS = 'gui.error';
 
 interface EnableResult {
   enabled: number;
@@ -19,18 +23,13 @@ interface EnableResult {
 export async function enableGui(m: string, terminals: string[] = []): Promise<void> {
   const s = useStore.getState();
   try {
-    const r = await fetch(`/api/m/${encodeURIComponent(m)}/gui/enable`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ terminals }),
-    });
-    const j = await r.json().catch(() => ({}));
+    const r = await request(`/api/m/${encodeURIComponent(m)}/gui/enable`, jsonInit('POST', { terminals }));
+    const j = await jsonBody(r);
     if (!r.ok) {
-      const code = `gui.error.${j.error}`;
-      s.toast(t('gui.enableFailed', { error: hasMessage(code) ? t(code) : String(j.error ?? r.status) }), undefined, undefined, 'error');
+      s.toast(t('gui.enableFailed', { error: codeText(failureCode(r, j), GUI_ERRORS) }), undefined, undefined, 'error');
       return;
     }
-    const res = j as EnableResult;
+    const res = j as unknown as EnableResult;
     let msg = t('gui.enabled', { n: res.enabled, already: res.already });
     if (res.failed?.length) msg += ` ${t('gui.enableUnreachable', { n: res.failed.length })}`;
     if (res.busy.length === 0) {
@@ -41,7 +40,7 @@ export async function enableGui(m: string, terminals: string[] = []): Promise<vo
       label: t('gui.copyCommand'),
       run: () => void navigator.clipboard?.writeText(res.command),
     });
-  } catch {
-    s.toast(t('settings.error.network'), undefined, undefined, 'error');
+  } catch (e) {
+    s.toast(t('gui.enableFailed', { error: errorText(e) }), undefined, undefined, 'error');
   }
 }

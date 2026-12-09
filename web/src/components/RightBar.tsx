@@ -5,17 +5,19 @@
 // Escape hides it. Large content (diffs, editors, graphs) opens as panes,
 // and a panel itself can be a pane (panelPanes.ts): its rail button or its
 // title dragged onto the panes, or Open in Pane.
-import { useEffect } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { ArrowDown, ArrowUp, Check, SquareArrowOutUpLeft, X } from 'lucide-react';
 import { moveRailId, orderRailItems, PANEL_WIDTH, useStore } from '../state/store';
 import { usePanels } from '../plugins/registry';
-import { keyHint } from '../keymap';
+import { keyContext, keyHint } from '../keymap';
 import { t } from '../i18n';
 import type { PanelDef } from '../plugins/api';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { PluginBoundary } from './PluginBoundary';
 import { openPanelInPane, startPanelDrag } from '../panelPanes';
 import { useSwipe } from '../swipe';
+import { DragClass } from '../drag';
+import { PanelActionsSlot } from '../ui/PanelActions';
 
 /** A press that may become a drag of a panel along the rail or onto the panes. */
 function dragPanel(ev: React.PointerEvent, panel: PanelDef, fromRail = false) {
@@ -30,7 +32,7 @@ export function togglePanel(id: string) {
   s.setPanel(s.panel === id ? undefined : id);
 }
 
-export function RightBar() {
+export const RightBar = memo(function RightBar() {
   const panels = usePanels();
   const id = useStore((s) => s.panel);
   const railOrder = useStore((s) => s.railOrder);
@@ -110,7 +112,7 @@ export function RightBar() {
   return (
     <>
       {shown && <Panel panel={shown} />}
-      {shown && <div className="panel-backdrop" onClick={() => useStore.getState().setPanel(undefined)} />}
+      {shown && <div className="panel-backdrop" data-float="" onClick={() => useStore.getState().setPanel(undefined)} />}
       <nav
         className="panel-rail"
         aria-label={t('plugins.rail')}
@@ -141,15 +143,20 @@ export function RightBar() {
       </nav>
     </>
   );
-}
+});
 
-function Panel({ panel }: { panel: PanelDef }) {
+const Panel = memo(function Panel({ panel }: { panel: PanelDef }) {
   const Body = panel.component;
+  const Actions = panel.actions;
   const viewOnly = useStore((s) => s.viewOnly);
+  // Where the body's own actions go (PanelActions): the header's slot.
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
   useEffect(() => {
-    // Escape hides the panel while it lies over the panes.
+    // Escape hides the panel while it lies over the panes, unless an overlay or dialog is open.
     const onKey = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape' && window.matchMedia('(max-width: 760px)').matches) useStore.getState().setPanel(undefined);
+      if (ev.defaultPrevented || ev.key !== 'Escape' || keyContext() === 'dialog') return;
+      if (document.querySelector('.context-menu, .picker')) return;
+      if (window.matchMedia('(max-width: 760px)').matches) useStore.getState().setPanel(undefined);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -158,62 +165,103 @@ function Panel({ panel }: { panel: PanelDef }) {
     <aside className="panel" data-panel={panel.id} aria-label={t(panel.title)}>
       <PanelResizer />
       <div className="panel-head">
-        <span className="panel-title ellipsis" title={t('plugins.dragPanel')} onPointerDown={(e) => dragPanel(e, panel)}>
-          {t(panel.title)}
-        </span>
-        {!viewOnly && (
+        {/* The title and the panel's actions: one line while they fit, the
+            actions below the title when they do not. */}
+        <div className="panel-head-main">
+          <span className="panel-title ellipsis" title={t('plugins.dragPanel')} onPointerDown={(e) => dragPanel(e, panel)}>
+            {t(panel.title)}
+          </span>
+          <span className="panel-actions">
+            {Actions && (
+              <PluginBoundary plugin={t(panel.title)} compact resetKey={panel.id}>
+                <Actions />
+              </PluginBoundary>
+            )}
+            <span className="panel-actions-slot" ref={setSlot} />
+          </span>
+        </div>
+        <span className="panel-head-end">
+          {!viewOnly && (
+            <button
+              className="icon"
+              title={t('plugins.openInPane')}
+              aria-label={t('plugins.openInPane')}
+              onClick={() => void openPanelInPane(panel)}
+            >
+              <SquareArrowOutUpLeft />
+            </button>
+          )}
           <button
             className="icon"
-            title={t('plugins.openInPane')}
-            aria-label={t('plugins.openInPane')}
-            onClick={() => void openPanelInPane(panel)}
+            title={t('plugins.hidePanel')}
+            aria-label={t('plugins.hidePanel')}
+            onClick={() => useStore.getState().setPanel(undefined)}
           >
-            <SquareArrowOutUpLeft />
+            <X />
           </button>
-        )}
-        <button
-          className="icon"
-          title={t('plugins.hidePanel')}
-          aria-label={t('plugins.hidePanel')}
-          onClick={() => useStore.getState().setPanel(undefined)}
-        >
-          <X />
-        </button>
+        </span>
       </div>
       <div className="panel-body">
-        <PluginBoundary plugin={t(panel.title)} resetKey={panel.id}>
-          <Body />
-        </PluginBoundary>
+        <PanelActionsSlot.Provider value={slot}>
+          <PluginBoundary plugin={t(panel.title)} resetKey={panel.id}>
+            <Body />
+          </PluginBoundary>
+        </PanelActionsSlot.Provider>
       </div>
     </aside>
   );
-}
+});
 
-/** The panel's left edge: dragging it sets the width (kept per browser),
- * dragging it far right hides the panel, a double click gives the default
- * width back. */
-function PanelResizer() {
-  const onPointerDown = (ev: React.PointerEvent) => {
+/** The panel's left edge: dragging updates --panel-w / --panel-px directly
+ * with zero React renders, committing width (or hiding when dragged far right)
+ * on pointerup; a double click gives the default width back. */
+const PanelResizer = memo(function PanelResizer() {
+  const onPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (ev.button !== 0) return;
     ev.preventDefault();
     const s = useStore.getState();
     const start = ev.clientX;
     const startW = s.panelWidth;
     const panel = s.panel;
-    document.body.classList.add('resizing');
-    const width = (e: PointerEvent) => startW - (e.clientX - start);
-    const move = (e: PointerEvent) => useStore.getState().setPanelWidth(width(e));
-    const up = (e: PointerEvent) => {
-      document.body.classList.remove('resizing');
+    const appEl = ev.currentTarget.closest<HTMLElement>('.app');
+    let moved = false;
+    document.body.classList.add(DragClass.Resizing);
+    const rawWidth = (e: PointerEvent) => startW - (e.clientX - start);
+    const clamp = (w: number) => Math.round(Math.min(PANEL_WIDTH.max, Math.max(PANEL_WIDTH.min, w)));
+    const applyVar = (w: number) => {
+      if (!appEl) return;
+      appEl.style.setProperty('--panel-w', `${w}px`);
+      appEl.style.setProperty('--panel-px', `${w}px`);
+    };
+    const move = (e: PointerEvent) => {
+      moved = true;
+      applyVar(clamp(rawWidth(e)));
+    };
+    const finish = (e: PointerEvent, commit: boolean) => {
+      document.body.classList.remove(DragClass.Resizing);
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', up);
-      if (width(e) < PANEL_WIDTH.min - 60) {
+      window.removeEventListener('pointercancel', cancel);
+      if (!moved) return;
+      if (!commit) {
+        applyVar(startW);
+        return;
+      }
+      if (rawWidth(e) < PANEL_WIDTH.min - 60) {
+        applyVar(startW);
         useStore.getState().setPanelWidth(startW);
         if (useStore.getState().panel === panel) useStore.getState().setPanel(undefined);
+        return;
       }
+      const nextW = clamp(rawWidth(e));
+      applyVar(nextW);
+      if (nextW !== startW) useStore.getState().setPanelWidth(nextW);
     };
+    const up = (e: PointerEvent) => finish(e, true);
+    const cancel = (e: PointerEvent) => finish(e, false);
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', cancel);
   };
   return (
     <div
@@ -225,4 +273,4 @@ function PanelResizer() {
       onDoubleClick={() => useStore.getState().setPanelWidth(PANEL_WIDTH.def)}
     />
   );
-}
+});

@@ -81,6 +81,22 @@ const inProgress = (id: string) => ({ turn: { id, status: 'inProgress', items: [
 /** The session's state the tests look at. */
 const state = (s: CodexSession) => s as unknown as { turn: string; pending: Map<string, unknown>; ask: unknown };
 
+describe("the session's own MCP servers", () => {
+  test("go with its thread/start as overrides of their own (a collaborating chat's)", async () => {
+    const sc = new Script();
+    sc.begin();
+    const f = new FakeRun('', HANDSHAKE, sc.file());
+    const k = new TestSink();
+    const p = f.params(tempDir());
+    p.mcpServers = [{ name: 'test-collab', command: '/opt/test/bin', args: ['collab-mcp', '--session', 'C1'], env: {} }];
+    const s = (await adapter().start(p, k, AbortSignal.timeout(PATIENCE))) as CodexSession;
+    cleanups.push(() => s.close(AbortSignal.timeout(5000)));
+    expect(f.requests(1, 'thread/start')[0]!.config).toEqual({
+      'mcp_servers.test-collab': { command: '/opt/test/bin', args: ['collab-mcp', '--session', 'C1'] },
+    });
+  });
+});
+
 describe('the app-server and its requests', () => {
   test('its requests are told by their method: one with the id of a call that waits is no answer; those not served are answered, never dropped', async () => {
     const sc = new Script();
@@ -577,6 +593,24 @@ describe('configuration, sign-in and threads', () => {
     const f = new FakeRun('', HANDSHAKE, sc.file());
     expect(await codeOf(adapter().start(f.params(tempDir()), new TestSink(), AbortSignal.timeout(PATIENCE)))).toBe(chat.Code.AuthRequired);
     expect(f.requests(1, 'thread/start').length).toBe(0);
+  });
+
+  // A side chat (/btw) asks Codex which MCP servers the user's
+  // configuration has and keeps them off for its thread, by request; a
+  // chat of its own asks nothing of the kind.
+  test("a side chat's thread starts none of the user's MCP servers again", async () => {
+    for (const side of [true, false]) {
+      const sc = new Script();
+      sc.reply(sc.request('initialize'), { userAgent: 'x/1' });
+      sc.reply(sc.request('account/read'), { account: { type: 'chatgpt' }, requiresOpenaiAuth: true });
+      if (side) sc.reply(sc.request('config/read'), { config: { mcp_servers: { mine: { command: '/x' } } }, origins: {} });
+      sc.fail(sc.request('thread/resume'), 'enough');
+      const f = new FakeRun('', HANDSHAKE, sc.file());
+      await codeOf(adapter().start({ ...f.params(tempDir(), {}, THREAD), side }, new TestSink(), AbortSignal.timeout(PATIENCE)));
+      expect(f.requests(1, 'config/read').length).toBe(side ? 1 : 0);
+      const config = f.requests(1, 'thread/resume')[0]?.config as Record<string, unknown> | undefined;
+      expect([side, config?.['mcp_servers.mine.enabled']]).toEqual([side, side ? false : undefined]);
+    }
   });
 
   test("a thread another Codex has open (a terminal's) is not taken up: the app-server's refusal is in_terminal", async () => {

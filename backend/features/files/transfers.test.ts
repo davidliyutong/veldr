@@ -8,7 +8,7 @@ import { join, posix } from 'node:path';
 import { SLUG } from '#shared/lib/brand.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
 import { sleep, sshSpec, TEST_INFO, testHub, testMachines, waitFor } from '#kernel/testing.ts';
-import { offline } from '#kernel/fail.ts';
+import { ERROR_CODE_HEADER, offline } from '#kernel/fail.ts';
 import { fileTransfersFeature, statStatus } from './hub.ts';
 import { serveFile, TransferFail } from './serve.ts';
 import { filesHub, testPage, type FilesHub } from './testdata/hub.ts';
@@ -120,12 +120,19 @@ describe('download', () => {
     expect(records.filter((r) => (r.paths as string[])[0] === at('nope'))).toEqual([]);
   });
 
-  test('a viewer downloads, as it is shown files', async () => {
+  // A download is a read of files, as showing them is: one who operates
+  // downloads; a viewer, who is shown no files, is refused it.
+  test('one who operates downloads, as it is shown files; a viewer does not', async () => {
+    const op = await filesHub({ root: { posix: REMOTE, local: dir }, level: 'operate' });
     const ro = await filesHub({ root: { posix: REMOTE, local: dir }, level: 'view' });
     try {
-      const res = await fetch(`${ro.url}/api/m/local/download?${query({ path: at('proj/a.txt') })}`);
+      let res = await fetch(`${op.url}/api/m/local/download?${query({ path: at('proj/a.txt') })}`);
       expect([res.status, await res.text()]).toEqual([200, 'alpha']);
+      res = await fetch(`${ro.url}/api/m/local/download?${query({ path: at('proj/a.txt') })}`);
+      expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
+      expect(ro.tc.audit.records().filter((r) => r.event === 'file.download')).toEqual([]);
     } finally {
+      await op.stop();
       await ro.stop();
     }
   });
@@ -175,6 +182,8 @@ describe('file', () => {
     expect([res.headers.get('Content-Type'), await res.text()]).toEqual(['text/markdown; charset=utf-8', '# notes']);
     res = await file(at('proj'));
     expect([res.status, await res.text(), res.headers.get('Content-Type')]).toEqual([400, 'is a directory\n', 'text/plain; charset=utf-8']);
+    // The code the UI shows the text of.
+    expect(res.headers.get(ERROR_CODE_HEADER)).toBe('is_dir');
     res = await fetch(`${fc.url}/api/m/local/file`);
     expect(res.status).toBe(400);
 
@@ -199,11 +208,9 @@ describe('file', () => {
       [new Error('timeout'), 502],
       [refused('not_found', ''), 404],
       [refused('denied', ''), 403],
-      [refused(undefined, 'lstat /x: input/output error'), 502],
-      // Agents from before the codes.
-      [refused(undefined, 'lstat /x: no such file or directory'), 404],
-      [refused(undefined, 'lstat /x/y: not a directory'), 404],
-      [refused(undefined, 'lstat /x: permission denied'), 403],
+      [refused(undefined, 'EIO: i/o error, lstat /x'), 502],
+      // The code decides, never the text.
+      [refused(undefined, 'ENOENT: no such file or directory, lstat /x'), 502],
     ];
     for (const [e, want] of cases) expect([String(e), statStatus(e)]).toEqual([String(e), want]);
   });
@@ -221,16 +228,24 @@ test('list', async () => {
   for (let i = 0; i < 300; i++) writeFileSync(join(diskBig, `${prefix}${String(i).padStart(6, '0')}.txt`), '');
   const list = async (p: string) => {
     const res = await fetch(`${fc.url}/api/m/local/list?${query({ path: p })}`);
-    return { status: res.status, body: (await res.json()) as { entries: Array<{ name: string }>; dir: { path: string }; error?: string } };
+    return {
+      status: res.status,
+      body: (await res.json()) as { entries: Array<{ name: string }>; dir: { path: string }; error?: string; message?: string },
+    };
   };
   let r = await list(big);
   expect([r.status, r.body.entries.length, r.body.entries[0].name, r.body.dir.path]).toEqual([200, 300, `${prefix}000000.txt`, big]);
   r = await list(at('empty'));
   expect([r.status, r.body.entries]).toEqual([200, []]);
   r = await list(at('missing'));
-  // The UI matches the agent's text (dialog.ts folderProblem).
-  expect(r.status).toBe(404);
-  expect(r.body.error).toContain('no such file or directory');
+  // The agent's code, which the UI goes by (lib/paths.ts folderProblem).
+  expect([r.status, r.body.error]).toEqual([404, 'not_found']);
+  expect(r.body.message).toContain('no such file or directory');
+  // A file is there, but no folder.
+  r = await list(at('proj/a.txt'));
+  expect([r.status, r.body.error]).toEqual([400, 'not_dir']);
+  r = await list(at('proj/a.txt/below'));
+  expect([r.status, r.body.error]).toEqual([404, 'not_found']);
 
   // An offline/disabled machine returns 409 for /list and 502 for direct /file
   // (never masquerading as 404).
@@ -265,7 +280,7 @@ describe('upload', () => {
     );
 
     res = await upload({ name: 'a', dir: 'proj' }, 'x');
-    expect([res.status, await res.json()]).toEqual([400, { error: 'dir must be absolute', message: 'dir must be absolute' }]);
+    expect([res.status, await res.json()]).toEqual([400, { error: 'bad_request', message: 'dir must be absolute' }]);
   });
 
   test('a cancelled upload leaves no file', async () => {
@@ -294,6 +309,49 @@ describe('upload', () => {
       expect(existsSync(diskAt('up/x'))).toBe(false);
     } finally {
       await ro.stop();
+    }
+  });
+
+  test('rejects bodies over maxUpload with 413 too_large without writing a truncated file', async () => {
+    const into = at('limit-up');
+    const diskInto = diskAt('limit-up');
+    mkdirSync(diskInto);
+    const capped = await filesHub({
+      root: { posix: REMOTE, local: dir },
+      info: { ...TEST_INFO, upload_dir: `${REMOTE}/uploads` },
+      maxUpload: 64,
+    });
+    try {
+      const target = `/api/m/local/upload?${query({ name: 'file.bin', dir: into })}`;
+      // Exact limit succeeds with all 64 bytes intact.
+      const okRes = await fetch(`${capped.url}${target}`, { method: 'POST', body: 'a'.repeat(64) });
+      expect(okRes.status).toBe(200);
+      expect(readFileSync(join(diskInto, 'file.bin'), 'utf8')).toBe('a'.repeat(64));
+
+      // Declared Content-Length over limit fails upfront with 413 too_large and writes nothing.
+      const clRes = await fetch(`${capped.url}${target}`, { method: 'POST', body: 'b'.repeat(65) });
+      expect([clRes.status, ((await clRes.json()) as { error: string }).error]).toEqual([413, 'too_large']);
+      expect(readdirSync(diskInto)).toEqual(['file.bin']);
+
+      // Streamed chunked upload (no Content-Length) over limit aborts cleanly with 413
+      // and NEVER silently truncates or leaves temp files behind.
+      const chunked = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(new Uint8Array(40).fill(0x41));
+          c.enqueue(new Uint8Array(40).fill(0x42));
+          c.close();
+        },
+      });
+      const streamRes = await fetch(`${capped.url}${target}`, {
+        method: 'POST',
+        body: chunked,
+        ...({ duplex: 'half' } as object),
+      });
+      expect([streamRes.status, ((await streamRes.json()) as { error: string }).error]).toEqual([413, 'too_large']);
+      await waitFor('no temp or truncated file left', () => readdirSync(diskInto).length === 1);
+      expect(readdirSync(diskInto)).toEqual(['file.bin']);
+    } finally {
+      await capped.stop();
     }
   });
 });

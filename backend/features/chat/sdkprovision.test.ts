@@ -3,16 +3,12 @@
 // and a registry on loopback (never the real SDK, never the network): the
 // machine's own download, else the hub's upload from an operator's
 // directory, its cache or its own download; every copy checked against the
-// pinned integrity; sdk_unavailable saying what each source said; a machine
-// build without the action (the Go build's) left alone.
+// pinned integrity; sdk_unavailable saying what each source said.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { z } from 'zod';
-import { defineProtocol } from '#shared/proto/protocol.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
-import { defineMachine } from '#machine/feature.ts';
 import { machineOf, rig, type Rig } from '#machine/testing.ts';
 import type { Session } from '#kernel/machines/transport/session.ts';
 import { sdkDir, type NpmTarball } from './claudesdk.ts';
@@ -28,11 +24,11 @@ afterEach(async () => {
 
 const sig = () => AbortSignal.timeout(30_000);
 
-/** A machine of the TypeScript build serving the chat feature, pinned to f. */
-async function tsMachine(pin: NpmTarball): Promise<{ r: Rig; m: Machine; base: string }> {
+/** A machine serving the chat feature, pinned to f. */
+async function sdkMachine(pin: NpmTarball): Promise<{ r: Rig; m: Machine; base: string }> {
   const r = await rig({ features: [chatMachine({ sdkPin: pin })] });
   cleanups.push(() => r.close());
-  return { r, m: machine(r.session, 'ts'), base: r.dirs.base };
+  return { r, m: machine(r.session, 'm1'), base: r.dirs.base };
 }
 
 /** The kernel's machine of session s, as SdkProvision sees one. */
@@ -97,12 +93,12 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
   test('the machine downloads it itself; the hub fetches nothing, and asks no more on that session for an hour', async () => {
     let now = Date.now();
     const { f, reg, p, audits, audit } = await setup({ now: () => now });
-    const { m, base } = await tsMachine(f.pin);
+    const { m, base } = await sdkMachine(f.pin);
     await p.ensure(m, sig(), { audit });
     expect(installed(base, f)).toBe(true);
     expect(reg.hits.length).toBe(1);
     expect(isCurl(reg.hits[0]!)).toBe(true);
-    expect(audits).toEqual([{ event: SDK_AUDIT_EVENT, plugin: 'chat', machine: 'ts', source: 'machine', ok: true }]);
+    expect(audits).toEqual([{ event: SDK_AUDIT_EVENT, plugin: 'chat', machine: 'm1', source: 'machine', ok: true }]);
     rmSync(sdkDir(base, f.pin), { recursive: true });
     await p.ensure(m, sig(), { audit });
     expect(reg.hits.length).toBe(1);
@@ -120,20 +116,20 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
 
   test('a machine that cannot download it gets it from the hub, which downloads it once and keeps it', async () => {
     const { f, reg, p, dir, audits, audit } = await setup({ refuse: isCurl });
-    const one = await tsMachine(f.pin);
+    const one = await sdkMachine(f.pin);
     await p.ensure(one.m, sig(), { audit });
     expect(installed(one.base, f)).toBe(true);
     expect(reg.hits.filter((ua) => !isCurl(ua))).toHaveLength(1);
     expect(existsSync(join(dir, 'cache', f.pin.file))).toBe(true);
     // Another machine: from the hub's cache.
-    const two = await tsMachine(f.pin);
+    const two = await sdkMachine(f.pin);
     await p.ensure(two.m, sig(), { audit });
     expect(installed(two.base, f)).toBe(true);
     expect(reg.hits.filter((ua) => !isCurl(ua))).toHaveLength(1);
     expect(audits.map((a) => `${a.source} ${a.ok}`)).toEqual(['download true', 'download true']);
     // A hub started again: from its cache.
     const again = new SdkProvision({ pin: f.pin, registry: reg.url, cacheDir: join(dir, 'cache'), logger: () => {} });
-    const three = await tsMachine(f.pin);
+    const three = await sdkMachine(f.pin);
     await again.ensure(three.m, sig(), { audit });
     expect(installed(three.base, f)).toBe(true);
     expect(audits.at(-1)).toMatchObject({ source: 'cache', ok: true });
@@ -143,23 +139,23 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
     const dir0 = tempDir('sdkp-');
     const seed = (await fakeSdk(dir0)).bytes;
     const { f, reg, p, audits, audit } = await setup({ offline: true, seed, serve: 'nothing' });
-    const { m, base } = await tsMachine(f.pin);
+    const { m, base } = await sdkMachine(f.pin);
     await p.ensure(m, sig(), { audit });
     expect(installed(base, f)).toBe(true);
     expect(reg.hits).toEqual([]);
-    expect(audits).toEqual([{ event: SDK_AUDIT_EVENT, plugin: 'chat', machine: 'ts', source: 'seed', ok: true }]);
+    expect(audits).toEqual([{ event: SDK_AUDIT_EVENT, plugin: 'chat', machine: 'm1', source: 'seed', ok: true }]);
   });
 
   test('a copy that is not the pinned one is refused wherever it comes from: sdk_unavailable, saying what each source said', async () => {
     const other = await fakeSdk(tempDir('sdkp-'), { entry: 'export const query = 2;\n' });
     const { f, p, logs, audits, audit } = await setup({ seed: other.bytes, serve: 'nothing' });
-    const { m, base } = await tsMachine(f.pin);
+    const { m, base } = await sdkMachine(f.pin);
     const e = await failure(p.ensure(m, sig(), { audit }));
     expect(e.code).toBe('sdk_unavailable');
     expect(audits).toEqual([
       expect.objectContaining({
         event: SDK_AUDIT_EVENT,
-        machine: 'ts',
+        machine: 'm1',
         source: 'download',
         ok: false,
         error: expect.stringContaining('could not be installed'),
@@ -170,28 +166,18 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
     expect(e.message).toContain('the hub could not download');
     expect(e.message).toContain(`put ${f.pin.file} into a --seed-dir`);
     expect(installed(base, f)).toBe(false);
-    expect(logs.join('\n')).toContain('could not be installed on machine ts');
+    expect(logs.join('\n')).toContain('could not be installed on machine m1');
   });
 
   test('other bytes under the pinned name in the registry are refused by the machine and by the hub, and not cached', async () => {
     const other = await fakeSdk(tempDir('sdkp-'), { entry: 'export const query = 3;\n' });
     const { f, p, dir } = await setup({ serve: other.bytes });
-    const { m, base } = await tsMachine(f.pin);
+    const { m, base } = await sdkMachine(f.pin);
     const e = await failure(p.ensure(m, sig()));
     expect(e.code).toBe('sdk_unavailable');
     expect(e.message).toContain('is not the pinned');
     expect(installed(base, f)).toBe(false);
     expect(existsSync(join(dir, 'cache', f.pin.file))).toBe(false);
-  });
-
-  test("a machine build without the action (the Go build's chat host needs none) is left alone", async () => {
-    const { reg, p } = await setup();
-    const goProtocol = defineProtocol('chat', { open: { params: z.object({}), result: z.unknown(), stream: true } });
-    const r = await rig({ features: [defineMachine(goProtocol, () => ({ actions: { open: async () => {} } }))] });
-    cleanups.push(() => r.close());
-    await p.ensure(machine(r.session, 'go'), sig());
-    expect(reg.hits).toEqual([]);
-    expect(existsSync(join(r.dirs.base, 'claude-agent-sdk'))).toBe(false);
   });
 
   test('a registry with credentials is refused: the machines would get them on their command lines', () => {
@@ -208,7 +194,7 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
     expect(spawnSync('/usr/bin/mkfifo', [fifo]).status).toBe(0);
     const started = Date.now();
     expect(await failure(readRegular(fifo, 1 << 20))).toEqual({ code: '', message: 'not a regular file' });
-    const { m, base } = await tsMachine(f.pin);
+    const { m, base } = await sdkMachine(f.pin);
     await p.ensure(m, AbortSignal.timeout(10_000), { audit });
     expect(Date.now() - started).toBeLessThan(10_000);
     expect(installed(base, f)).toBe(true);
@@ -228,7 +214,7 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
   test("the hub's load that does not settle is dropped; the next ask loads it anew", async () => {
     let hang = true;
     const { f, reg, p } = await setup({ refuse: isCurl, hang: () => hang, loadMs: 500 });
-    const { m, base } = await tsMachine(f.pin);
+    const { m, base } = await sdkMachine(f.pin);
     const e = await failure(p.ensure(m, sig()));
     expect(e.code).toBe('sdk_unavailable');
     expect(e.message).toContain("the hub's own copy was not ready within");
@@ -248,7 +234,7 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
     const cached = join(dir, 'cache', f.pin.file);
     mkdirSync(join(dir, 'cache'));
     writeFileSync(cached, other.bytes);
-    const { m, base } = await tsMachine(f.pin);
+    const { m, base } = await sdkMachine(f.pin);
     await p.ensure(m, sig(), { audit });
     expect(installed(base, f)).toBe(true);
     expect(logs.join('\n')).toContain(`${cached} refused`);
@@ -258,7 +244,7 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
 
     const off = new SdkProvision({ pin: f.pin, registry: reg.url, cacheDir: join(dir, 'cache'), offline: true, logger: () => {} });
     writeFileSync(cached, other.bytes);
-    const two = await tsMachine(f.pin);
+    const two = await sdkMachine(f.pin);
     const e = await failure(off.ensure(two.m, sig(), { audit }));
     expect(e.code).toBe('sdk_unavailable');
     expect(existsSync(cached)).toBe(false);
@@ -273,7 +259,7 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
   test('a failure holds for a while on the same agent session, but for a retry', async () => {
     let now = Date.now();
     const { f, reg, p } = await setup({ serve: 'nothing', now: () => now });
-    const { m } = await tsMachine(f.pin);
+    const { m } = await sdkMachine(f.pin);
     // The caller leaving: nothing is remembered.
     const ac = new AbortController();
     ac.abort();

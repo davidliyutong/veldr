@@ -11,10 +11,8 @@ export const WHENS = ['terminal', 'editor', 'vscode', 'dialog', 'always'] as con
 export type When = (typeof WHENS)[number];
 
 /** Platforms the default bindings differ by: the desktop app on macOS,
- * Windows and Linux, and browsers on each. Browsers keep Cmd+T, Cmd+W and
- * similar keys for themselves, so most direct shortcuts exist only in the
- * desktop app. */
-export const PLATFORMS = ['mac', 'windows', 'linux', 'mac-browser', 'windows-browser', 'linux-browser'] as const;
+ * Windows and Linux. */
+export const PLATFORMS = ['mac', 'windows', 'linux'] as const;
 export type Platform = (typeof PLATFORMS)[number];
 
 /** Groups commands on the keyboard shortcuts page. */
@@ -35,6 +33,9 @@ export interface Command {
   section: string;
   when: When;
   defaults: readonly Default[];
+  /** A command held down (push-to-talk): its keys may also be a modifier
+   * gesture (keys.ts), "alt" held alone or "alt alt" tapped twice. */
+  gestures?: boolean;
 }
 
 /** The keyboard page's sections, in order. */
@@ -52,9 +53,6 @@ const macApp: Platform[] = ['mac'];
 const winApp: Platform[] = ['windows'];
 const linuxApp: Platform[] = ['linux'];
 const winLinuxApp: Platform[] = ['windows', 'linux'];
-const macBrowser: Platform[] = ['mac-browser'];
-const macAll: Platform[] = ['mac', 'mac-browser'];
-const winLinuxAll: Platform[] = ['windows', 'windows-browser', 'linux', 'linux-browser'];
 
 const on = (platforms: readonly Platform[], key: string): Default => ({ key, platforms });
 
@@ -78,7 +76,8 @@ const always = (id: string, section: string, ...defaults: Default[]): Command =>
  * focus from the active editor or VS Code pane to its pane header on every
  * platform (and returns focus when already there), but is left to the
  * program of a terminal that has the keyboard; no other default is a
- * chord, Ctrl or Alt with a letter alone, or a function key. Browsers get
+ * chord, Ctrl or Alt with a letter alone, or a function key (Option/Alt held
+ * alone, push-to-talk's gesture, leaves every key to the terminal). Browsers get
  * only keys they leave to pages: find, the command palette on macOS (Cmd+K;
  * Cmd+Shift+P opens a private window in Firefox, as Ctrl+Shift+P does
  * elsewhere, where no key is left for it and the status bar opens it), the
@@ -86,13 +85,17 @@ const always = (id: string, section: string, ...defaults: Default[]): Command =>
  * from the menus, the command palette or its button, and the user can bind
  * any key or chord to it. */
 export const COMMANDS: readonly Command[] = [
-  cmd('app.commandPalette', 'app', on(macApp, 'cmd+shift+p'), on(winLinuxApp, 'ctrl+shift+p'), on(macBrowser, 'cmd+k')),
-  cmd('app.keyboardShortcuts', 'app', on(macAll, 'cmd+slash'), on(winLinuxAll, 'ctrl+shift+slash')),
+  cmd('app.commandPalette', 'app', on(macApp, 'cmd+shift+p'), on(winLinuxApp, 'ctrl+shift+p')),
+  cmd('app.keyboardShortcuts', 'app', on(macApp, 'cmd+slash'), on(winLinuxApp, 'ctrl+shift+slash')),
   cmd('app.settings', 'app', on(macApp, 'cmd+comma'), on(winLinuxApp, 'ctrl+comma')),
   cmd('app.agentAttention', 'app', on(macApp, 'cmd+shift+a'), on(winLinuxApp, 'ctrl+shift+a')),
   cmd('app.addMachine', 'app'),
   // The desktop app on macOS: System Settings at Full Disk Access.
   cmd('app.fullDiskAccess', 'app'),
+  // The AI plugin's dictation (web/src/plugins/ai/pushToTalk.ts), wherever
+  // the keyboard is: Option/Alt held alone listens until it is let go. Its
+  // keys may be a modifier held or tapped twice ("alt alt") or any key.
+  { ...always('ai.pushToTalk', 'app', { key: 'alt', platforms: [] }), gestures: true },
 
   cmd('workspace.switch', 'workspace', on(macApp, 'cmd+p'), on(winLinuxApp, 'ctrl+shift+k')),
   cmd('workspace.next', 'workspace', on(macApp, 'cmd+ctrl+down'), on(winApp, 'ctrl+shift+pagedown'), on(linuxApp, 'ctrl+alt+down')),
@@ -134,6 +137,8 @@ export const COMMANDS: readonly Command[] = [
   // As browsers offer them; at once, with one Undo, as Close Tab.
   cmd('tab.closeOthers', 'tab'),
   cmd('tab.closeRight', 'tab'),
+  // Closes tabs selected together via Shift+Click or Cmd/Ctrl+Click (one Undo).
+  cmd('tab.closeSelected', 'tab'),
   // Pinned tabs stay first and Close Others and Close to the Right leave
   // them; as VS Code and browsers offer, without a key.
   cmd('tab.pin', 'tab'),
@@ -141,14 +146,21 @@ export const COMMANDS: readonly Command[] = [
   cmd('tab.mute', 'tab'),
   cmd('tab.unmute', 'tab'),
   // The browser plugin: a new tab with an empty browser pane on the focused
-  // machine, and the focused browser pane's page again.
+  // machine, reloading its page, focusing its address bar, and toggling the
+  // right-hand Port Forwards panel.
   cmd('browser.open', 'tab'),
   cmd('browser.reload', 'tab'),
+  editor('browser.focusAddress', 'tab', on(macApp, 'cmd+l'), on(winLinuxApp, 'ctrl+l')),
   // The chat plugin: a new tab with a chat with an agent on the focused
   // machine, in the focused pane's directory (a menu of the agents when the
   // machine has more than one). No default: the agents' own keys stay
   // theirs.
   cmd('chat.new', 'tab'),
+  // The whiteboard plugin: a new whiteboard tab, which starts on its
+  // landing (a new board or a recent one).
+  cmd('whiteboard.open', 'tab'),
+  // The database viewer plugin: a new tab with the database explorer.
+  cmd('databases.open', 'tab'),
 
   cmd('pane.splitRight', 'pane', on(macApp, 'cmd+d'), on(winApp, 'alt+shift+equal'), on(linuxApp, 'ctrl+shift+d')),
   cmd('pane.splitDown', 'pane', on(macApp, 'cmd+shift+d'), on(winApp, 'alt+shift+minus'), on(linuxApp, 'ctrl+shift+o')),
@@ -177,6 +189,14 @@ export const COMMANDS: readonly Command[] = [
   // Brings back what Close Pane or Close Tab closed in the last seconds,
   // with browsers' key for reopening a closed tab.
   cmd('pane.undoClose', 'pane', on(macApp, 'cmd+shift+t'), on(winLinuxApp, 'ctrl+shift+t')),
+  // The agents plugin's transcript preview over the focused terminal
+  // (web/src/components/terminalPreview/cycle.ts): its forms CLI, Split and
+  // Full in turn. Cmd+Shift+V in the desktop app on macOS, VS Code's key
+  // for a preview, which no terminal program gets there (Cmd keys are the
+  // app's) and no menu item holds; none elsewhere: Ctrl+Shift+V pastes in
+  // terminals on Windows and Linux, and browsers keep it (Firefox pastes
+  // plain text with Cmd+Shift+V).
+  cmd('agents.preview.cycle', 'pane', on(macApp, 'cmd+shift+v')),
 
   cmd('view.toggleSidebar', 'view', on(macApp, 'cmd+b'), on(winLinuxApp, 'ctrl+shift+b')),
   // The right sidebar: the plugins' panels (web/src/plugins), with VS
@@ -211,10 +231,17 @@ export const COMMANDS: readonly Command[] = [
   // The System Monitor & Task Manager plugin's panel (web/src/plugins/monitor).
   cmd('view.panel.monitor', 'view'),
   // The Project Search plugin's panel (web/src/plugins/search); as VS
-  // Code's search view. Other systems keep Ctrl+Shift+F for Find.
-  cmd('view.panel.search', 'view', on(macApp, 'cmd+shift+f')),
+  // Code's search view on macOS. Other systems keep Ctrl+Shift+F for Find
+  // and bind Search to Ctrl+Alt+F.
+  cmd('view.panel.search', 'view', on(macApp, 'cmd+shift+f'), on(winLinuxApp, 'ctrl+alt+f')),
+  // The Agent Collaboration plugin's panel (web/src/plugins/collab).
+  cmd('view.panel.collab', 'view'),
+  // The whiteboard plugin's panel of every board (web/src/plugins/whiteboard).
+  cmd('view.panel.whiteboard', 'view'),
+  // The Browser plugin's Port Forwards right-hand panel (web/src/plugins/browser).
+  cmd('browser.forwards', 'view'),
 
-  cmd('find.open', 'find', on(macAll, 'cmd+f'), on(winLinuxAll, 'ctrl+shift+f')),
+  cmd('find.open', 'find', on(macApp, 'cmd+f'), on(winLinuxApp, 'ctrl+shift+f')),
   cmd('find.next', 'find', on(macApp, 'cmd+g')),
   cmd('find.previous', 'find', on(macApp, 'cmd+shift+g')),
 

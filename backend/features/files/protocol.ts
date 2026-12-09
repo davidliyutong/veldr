@@ -1,8 +1,9 @@
 // The file explorer's actions on a machine
 // (docs/features/28-file-explorer.md), as the machine side serves them
 // (features/files/machine): the changes the explorer makes, the stat of the
-// directories it shows, saving an editor's text, uploads into its folders
-// and showing a path in the system's file manager. The agent expands every
+// directories it shows, what a selection holds (Properties), saving an
+// editor's text, uploads into its folders and showing a path in the
+// system's file manager. The agent expands every
 // path (~, relative to home) and refuses the root, the home directory and
 // what holds it, and its own data directory; it answers failures with codes
 // the UI translates (not_found, exists, denied, refused, conflict,
@@ -16,13 +17,13 @@ import { z } from 'zod';
 import { defineProtocol } from '#shared/proto/protocol.ts';
 
 /** Bounds an editor's save (the agent's limit). */
-export const MAX_WRITE = 8 << 20;
+export const MAX_WRITE = 32 << 20;
 /** Bounds the paths of one stat (the agent's limit). */
 export const MAX_STAT = 200;
 /** Bounds the matches returned by one find request. */
 export const MAX_FIND_LIMIT = 500;
-/** Bounds an upload into the explorer (the agent's limit). */
-export const MAX_UPLOAD = 4 * 2 ** 30;
+/** Bounds an upload (64 GiB safety ceiling; hub and agent both enforce it without truncation). */
+export const MAX_UPLOAD = 64 * 2 ** 30;
 
 /** The state of a path the explorer follows; exists is false when it is
  * gone, or with error when its state is not known (busy, timeout, denied,
@@ -53,6 +54,33 @@ const paths = z.array(z.string());
 /** A change of large trees (a copy, a removal) answers after its work. */
 const CHANGE_MS = 10 * 60_000;
 
+/** Bounds the paths one watch stream follows (the agent's limit). */
+export const MAX_WATCH = 512;
+/** Bounds the length of a watched path. */
+export const MAX_WATCH_PATH = 4096;
+
+/** A line the hub writes on a watch stream: paths to start and to stop
+ * following, as the clients name them (absolute, or ~ and relative to the
+ * home directory). */
+export const watchCommand = z.object({
+  add: z.array(z.string().min(1).max(MAX_WATCH_PATH)).max(MAX_WATCH).optional(),
+  remove: z.array(z.string().max(MAX_WATCH_PATH)).max(MAX_WATCH).optional(),
+});
+export type WatchCommand = z.infer<typeof watchCommand>;
+
+/** Why a path is not followed by a watch: the clients poll its stat
+ * instead. unsupported: no file watch for it (a network file system, a
+ * system without inotify watches left); limit: too many paths. */
+export const WatchError = { Unsupported: 'unsupported', Limit: 'limit' } as const;
+
+/** A line the agent writes on a watch stream: a path's state (as the stat
+ * action's) when it is added and each time it changes (appears, goes, or
+ * its size or modification time changes; for a directory, also when
+ * anything in it changes, which rev counts); with error, why it is not
+ * followed (WatchError). */
+export const watchEvent = entry.extend({ rev: z.number().optional() });
+export type WatchEvent = z.infer<typeof watchEvent>;
+
 export const findMatch = z.object({
   path: z.string(),
   rel: z.string(),
@@ -66,6 +94,47 @@ export const findResult = z.object({
   truncated: z.boolean().optional(),
 });
 export type FindResult = z.infer<typeof findResult>;
+
+/** Bounds the paths of one usage (the explorer's Properties). */
+export const MAX_USAGE_PATHS = 1000;
+
+/** A path of a usage as it is itself (a link's own state, not its
+ * target's); exists is false with error when its state is not known. */
+export const usageItem = z.object({
+  path: z.string(),
+  exists: z.boolean(),
+  is_dir: z.boolean().optional(),
+  is_link: z.boolean().optional(),
+  size: z.number(),
+  /** Unix milliseconds. */
+  mtime: z.number(),
+  /** The permission bits (and setuid, setgid, sticky). */
+  mode: z.number().optional(),
+  error: z.string().optional(),
+});
+export type UsageItem = z.infer<typeof usageItem>;
+
+/** What the paths of a usage hold, themselves included: each path's state
+ * in their order, how many files, folders, links and other entries (FIFOs,
+ * sockets, devices) there are, the bytes of the files and links (a file
+ * with several hard links once) and those allocated on disk. skipped
+ * counts the folders not entered (on another file system), unreadable the
+ * entries and folders that could not be read. partial says why the walk
+ * stopped before the end (entries, time): the totals are then at least
+ * these. */
+export const usage = z.object({
+  items: z.array(usageItem),
+  files: z.number(),
+  dirs: z.number(),
+  links: z.number(),
+  others: z.number(),
+  size: z.number(),
+  disk: z.number(),
+  skipped: z.number(),
+  unreadable: z.number(),
+  partial: z.string().optional(),
+});
+export type Usage = z.infer<typeof usage>;
 
 export const filesProtocol = defineProtocol('files', {
   /** The state of paths, in their order. The agent waits at most 10 s for
@@ -89,6 +158,15 @@ export const filesProtocol = defineProtocol('files', {
     result: findResult,
     timeoutMs: 10_000,
   },
+  /** The explorer's Properties: what paths hold (usage), walked below the
+   * folders among them only when asked. Read-only; never follows a link,
+   * stays on each path's file system, at most 2 walks at once (3 s for a
+   * place, else busy), capped at 200000 entries / 10 s, then partial. */
+  usage: {
+    params: z.object({ paths: z.array(z.string().min(1)).min(1).max(MAX_USAGE_PATHS) }),
+    result: usage,
+    timeoutMs: 30_000,
+  },
   /** A folder; a taken name fails (exists), or with unique the folder takes
    * the first free name-1, name-2… */
   mkdir: { params: z.object({ path, unique: z.boolean().optional() }), result, timeoutMs: CHANGE_MS },
@@ -107,6 +185,11 @@ export const filesProtocol = defineProtocol('files', {
   trash: { params: z.object({ paths }), result, timeoutMs: CHANGE_MS },
   /** Removes paths for good; stops when the hub closes the stream. */
   remove: { params: z.object({ paths }), result, timeoutMs: CHANGE_MS },
+  /** Puts back what trash moved (the explorer's Undo): each of paths, a
+   * path in the trash as trash answered it, back to the path of the same
+   * index of dests, replacing nothing; a freedesktop.org trash's info file
+   * for it goes too. A node of an earlier release refuses the action. */
+  untrash: { params: z.object({ paths, dests: paths }), result, timeoutMs: CHANGE_MS },
   /** Saves an editor's text (at most MAX_WRITE bytes) into path, which must
    * be as the editor loaded it (expect; none: the file must not exist)
    * unless force. A file changed since fails with conflict, whose message
@@ -123,8 +206,15 @@ export const filesProtocol = defineProtocol('files', {
   /** Shows path in the system's file manager (the hub asks only for its
    * own machine, for a client on its host). */
   reveal: { params: z.object({ path }), result, timeoutMs: 30_000 },
+  /** Follows paths for the hub's clients (machine/watch.ts): after the
+   * reply the hub writes watchCommand lines and the agent writes watchEvent
+   * lines, a path's state once it is added and again whenever it changes,
+   * coalesced and throttled. Read-only, as the stat. Everything it watches
+   * ends when the stream closes. A node of an earlier release refuses the
+   * action (bad_params): the hub's clients poll the stat then. Streams. */
+  watch: { params: z.object({}), result: z.object({}), stream: true },
 });
 
 /** The actions that change paths and take their parameters as JSON. */
-export const CHANGES = ['mkdir', 'mkdirs', 'create', 'rename', 'move', 'copy', 'trash', 'remove'] as const;
+export const CHANGES = ['mkdir', 'mkdirs', 'create', 'rename', 'move', 'copy', 'trash', 'untrash', 'remove'] as const;
 export type Change = (typeof CHANGES)[number];

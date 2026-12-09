@@ -7,6 +7,7 @@ import keyTable from './testdata/vt-keys.json';
 import { describe, expect, it } from 'vitest';
 import { trampolines, vtFromBytes } from '../vt/module';
 import { keyInput, type KeyOptions } from '../vt/input';
+import { compileFindQuery, findTextMatches, setFindOptions, useFind } from '../vt/find';
 import { CLEAR, createRenderer, drawRow, type Overlay } from '../vt/renderer';
 import {
   F_BOLD,
@@ -245,6 +246,40 @@ describe('Terminal', () => {
     expect(t.hyperlinkAt(1, 0)).toBe('https://example.com/x');
     expect(t.hyperlinkAt(6, 0)).toBeUndefined();
     expect(frameOf(t).lines[0].link[0]).toBe(1);
+    t.dispose();
+  });
+
+  it('clears the scrollback and the rows above the cursor (Clear), sends nothing, and leaves the alternate screen alone', () => {
+    const replies: string[] = [];
+    const t = term(20, 5, { reply: (d) => replies.push(str(d)) });
+    for (let i = 0; i < 12; i++) t.writeText(`line ${i}\r\n`);
+    t.writeText('$ ab');
+    t.scroll(-3);
+    expect(t.cursorRow).toBe(4);
+    expect(t.clearHistory()).toBe(true);
+    let f = frameOf(t);
+    // The prompt's row is the first, the cursor still after it, nothing kept above.
+    expect(f.lines.map((r) => rowText(r).trimEnd())).toEqual(['$ ab', '', '', '', '']);
+    expect(f.cursor).toMatchObject({ x: 4, y: 0 });
+    expect(t.scrollbar()).toEqual({ total: 5, offset: 0, len: 5 });
+    t.writeText('c\r\nnext');
+    f = frameOf(t);
+    expect(f.lines.slice(0, 2).map((r) => rowText(r).trimEnd())).toEqual(['$ abc', 'next']);
+    expect(replies).toEqual([]);
+    // A full-screen program's screen is its own.
+    t.writeText('\x1b[?1049h\x1b[3;1Hmenu');
+    expect(t.clearHistory()).toBe(false);
+    expect(rowText(frameOf(t).lines[2]).trimEnd()).toBe('menu');
+    t.dispose();
+  });
+
+  it('selects the screen and the scrollback (Select All)', () => {
+    const t = term(20, 3);
+    for (let i = 0; i < 6; i++) t.writeText(`row ${i}\r\n`);
+    t.selectAll();
+    expect(t.hasSelection).toBe(true);
+    expect(t.selectionText()).toContain('row 0');
+    expect(t.selectionText()).toContain('row 5');
     t.dispose();
   });
 });
@@ -550,5 +585,27 @@ describe('Canvas 2D renderer', () => {
       ['fill', '#0a0a0a', 0, 0, 35, 37],
       ['fill', `#${ansi[4].toString(16).padStart(6, '0')}`, 0, 0, 8, 16],
     ]);
+  });
+});
+
+describe('vt/find matching helpers', () => {
+  it('supports case sensitivity, whole word, regex, invalid regex handling, and zero-width safety', () => {
+    const sample = 'Foo foo foobar FOO foo.';
+    expect(findTextMatches(sample, 'foo')).toHaveLength(5);
+    expect(findTextMatches(sample, 'foo', { caseSensitive: true })).toHaveLength(3);
+    expect(findTextMatches(sample, 'foo', { wholeWord: true })).toHaveLength(4);
+    expect(findTextMatches(sample, 'foo', { caseSensitive: true, wholeWord: true })).toHaveLength(2);
+    expect(findTextMatches(sample, 'foo(?:bar)?', { regex: true })).toHaveLength(5);
+    expect(findTextMatches(sample, '^', { regex: true })).toEqual([]);
+    expect(findTextMatches('ab', 'a*', { regex: true })).toEqual([{ start: 0, end: 1 }]);
+
+    const bad = compileFindQuery('[unterminated', { regex: true });
+    expect(bad.re).toBeUndefined();
+    expect(bad.error).toBeTruthy();
+
+    setFindOptions({ caseSensitive: true, regex: true });
+    expect(useFind.getState().caseSensitive).toBe(true);
+    expect(useFind.getState().regex).toBe(true);
+    setFindOptions({ caseSensitive: false, regex: false });
   });
 });

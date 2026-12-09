@@ -1,6 +1,6 @@
 // The System Monitor's routes: their guards and audit records, what
-// reaches a machine (a fake of the Go agent's plugin op) and passes back
-// to the page; and its settings.
+// reaches a machine (a fake node's plugin op) and passes back to the page;
+// and its settings.
 import { afterEach, expect, test } from 'bun:test';
 import { Op, readBody, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Level } from '#kernel/access/index.ts';
@@ -43,13 +43,22 @@ test('signal params', async () => {
   });
   await tc.request('POST', '/api/m/x/p/monitor/signal', { body: '{"pid":0}' });
   expect(tc.audit.records().at(-1)).toMatchObject({ pid: 0, signal: 'TERM', error: 'invalid_pid' });
-  // Beyond pid_t (the Go machine build's kill would take 2^32-1 as -1,
-  // every process of the user, and 2^32+pid as pid).
+  // Beyond pid_t (a kill that wraps it would take 2^32-1 as -1, every
+  // process of the user, and 2^32+pid as pid).
   for (const pid of [2 ** 32 - 1, 2 ** 32 + process.pid, 2 ** 31]) {
     const r = await tc.request('POST', '/api/m/x/p/monitor/signal', { body: JSON.stringify({ pid, signal: 'CONT' }) });
     expect([r.status, ((await r.json()) as { error: string }).error]).toEqual([400, 'invalid_pid']);
   }
-  for (const body of ['', 'nope', '{"pid":"7"}', '{"pid":1.5}', JSON.stringify({ pid: 7, signal: 'x'.repeat(5000) })]) {
+  for (const body of [
+    '',
+    'nope',
+    'null',
+    '{}',
+    '{"pid":null}',
+    '{"pid":"7"}',
+    '{"pid":1.5}',
+    JSON.stringify({ pid: 7, signal: 'x'.repeat(5000) }),
+  ]) {
     const r = await tc.request('POST', '/api/m/x/p/monitor/signal', { body });
     expect([body.slice(0, 12), r.status, ((await r.json()) as { error: string }).error]).toEqual([body.slice(0, 12), 400, 'bad_request']);
   }
@@ -69,13 +78,14 @@ test('through the machine', async () => {
     timestampMs: 1,
     cpu: { usagePct: 1, cores: 2, load1: 0, load5: 0, load15: 0 },
     memory: { totalBytes: 1, usedBytes: 1, availableBytes: 0, usedPct: 100, swapTotalBytes: 0, swapUsedBytes: 0 },
-    gpus: null,
+    gpus: [],
     network: { rxBytesPerSec: 0, txBytesPerSec: 0, rxBytes: 0, txBytes: 0 },
     diskIO: { readBytesPerSec: 0, writeBytesPerSec: 0, readBytes: 0, writeBytes: 0 },
     disks: [{ mount: '/', device: 'sda', totalBytes: 1, usedBytes: 1, availBytes: 0, usedPct: 100, later: 'kept' }],
     sensors: { temps: [{ chip: 'k', label: 'cpu', tempC: 40 }] },
   };
-  const processes = { processes: [], total: 0, cores: 2, memTotalBytes: 1, timestampMs: 1 };
+  // A node of v0.7 and earlier sends null for no processes.
+  const processes = { processes: null, total: 0, cores: 2, memTotalBytes: 1, timestampMs: 1 };
   const reply = (action: string, params: Record<string, unknown>): Reply => {
     if (action === 'metrics') return { ok: true, plugin: metrics };
     if (action === 'processes') return { ok: true, plugin: processes };
@@ -100,14 +110,17 @@ test('through the machine', async () => {
 
   let res = await tc.request('GET', '/api/m/x/p/monitor/metrics');
   expect([res.status, res.headers.get('Cache-Control'), await res.json()]).toEqual([200, 'no-store', metrics]);
+  res = await tc.request('GET', '/api/m/x/p/monitor/metrics?summary=1');
+  expect([res.status, await res.json()]).toEqual([200, metrics]);
   res = await tc.request('GET', '/api/m/x/p/monitor/processes');
-  expect(await res.json()).toEqual(processes);
+  expect(await res.json()).toEqual({ ...processes, processes: [] });
   res = await tc.request('POST', '/api/m/x/p/monitor/signal', { body: '{"pid":4242,"signal":"hup","other":1}' });
   expect([res.status, await res.json()]).toEqual([200, { ok: true, pid: 4242, signal: 'HUP' }]);
   res = await tc.request('POST', '/api/m/x/p/monitor/signal', { body: '{"pid":99}' });
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'denied']);
   expect(calls).toEqual([
     ['metrics', {}],
+    ['metrics', { summary: true }],
     ['processes', {}],
     ['signal', { pid: 4242, signal: 'HUP' }],
     ['signal', { pid: 99, signal: 'TERM' }],
@@ -140,7 +153,7 @@ test('caches and coalesces metrics/processes, invalidates processes on signal, a
     timestampMs: now,
     cpu: { usagePct: n, cores: 2, load1: 0, load5: 0, load15: 0 },
     memory: { totalBytes: 1, usedBytes: 1, availableBytes: 0, usedPct: 100, swapTotalBytes: 0, swapUsedBytes: 0 },
-    gpus: null,
+    gpus: [],
     network: { rxBytesPerSec: 0, txBytesPerSec: 0, rxBytes: 0, txBytes: 0 },
     diskIO: { readBytesPerSec: 0, writeBytesPerSec: 0, readBytes: 0, writeBytes: 0 },
     disks: [],
@@ -214,6 +227,12 @@ test('caches and coalesces metrics/processes, invalidates processes on signal, a
   expect([((await m1.json()) as { uptimeSec: number }).uptimeSec, ((await m2.json()) as { uptimeSec: number }).uptimeSec]).toEqual([1, 1]);
   expect(metricsCalls).toBe(1);
 
+  // Summary metrics use a distinct cache/coalesce key so summary never poisons full metrics.
+  const s1 = await tc.request('GET', '/api/m/x/p/monitor/metrics?summary=1');
+  const s2 = await tc.request('GET', '/api/m/x/p/monitor/metrics?summary=1');
+  expect([((await s1.json()) as { uptimeSec: number }).uptimeSec, ((await s2.json()) as { uptimeSec: number }).uptimeSec]).toEqual([2, 2]);
+  expect(metricsCalls).toBe(2);
+
   // POST /signal invalidates the processes cache immediately while keeping metrics cached.
   const sig = await tc.request('POST', '/api/m/x/p/monitor/signal', { body: '{"pid":4242,"signal":"TERM"}' });
   expect(sig.status).toBe(200);
@@ -222,13 +241,13 @@ test('caches and coalesces metrics/processes, invalidates processes on signal, a
   expect(procCalls).toBe(2);
   const m3 = await tc.request('GET', '/api/m/x/p/monitor/metrics');
   expect(((await m3.json()) as { uptimeSec: number }).uptimeSec).toBe(1);
-  expect(metricsCalls).toBe(1);
+  expect(metricsCalls).toBe(2);
 
   // Advancing past MONITOR_CACHE_TTL_MS expires the cache; onForget aborts an in-flight call and clears cached entries.
   now += MONITOR_CACHE_TTL_MS;
   holdMetrics = true;
   const inflight = tc.request('GET', '/api/m/x/p/monitor/metrics');
-  await waitFor('metrics call in flight', () => metricsCalls === 2);
+  await waitFor('metrics call in flight', () => metricsCalls === 3);
   forgetMachine('x');
   const aborted = await inflight;
   expect(aborted.status).toBeGreaterThanOrEqual(400);

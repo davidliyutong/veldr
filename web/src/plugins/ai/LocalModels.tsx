@@ -1,17 +1,42 @@
 // The local engine's page in Settings › AI › Providers (a provider panel,
 // web/src/ai/panels.ts): whether the engine runs here and on what, and its
 // models, each downloaded, verified and removed here. The completion
-// models are marked for the hardware they suit.
+// models are marked for the hardware they suit. Removing what costs a
+// download to get back asks first, naming its size and the purposes that
+// use it; cancelling a download under way is held (the guards of
+// docs/features/52-ui-components.md).
 
 import { useEffect, useState } from 'react';
 import { Download, Trash2, X } from 'lucide-react';
+import { purposeTitle } from '../../ai/labels';
+import { confirmDialog } from '../../dialog';
 import { t, type MessageKey } from '../../i18n';
+import { useSettings } from '../../settings';
+import { LoadingState } from '../../ui';
+import { HoldButton } from '../../ui/HoldButton';
 import type { ProviderPanelProps } from '../../ai/panels';
 import { usePluginOn } from '../registry';
 import { aiApi, aiErrorText, formatBytes, reasonText, type RuntimeInstallStatus } from './api';
 import { useAi } from './state';
+import './ai.css';
 
 type Engine = { available: boolean; activeBackend?: 'metal' | 'cuda' | 'cpu'; fallback?: boolean; reason?: string };
+
+/** The purposes set to the local model id (`purpose.<id>` = `local/<model>`),
+ * by their names. */
+export function purposesUsing(model: string): string[] {
+  const out: string[] = [];
+  for (const [key, st] of Object.entries(useSettings.getState().values)) {
+    if (!key.startsWith('purpose.') || st?.value !== `local/${model}`) continue;
+    out.push(purposeTitle({ id: key.slice('purpose.'.length), needs: 'text' }));
+  }
+  return out;
+}
+
+/** Asks before removing what is downloaded again to be used. */
+function confirmRemove(title: string, message: string): Promise<boolean> {
+  return confirmDialog({ title, message, confirm: t('ai.models.remove'), danger: true });
+}
 
 function engineText(e: Engine | undefined): string {
   if (!e) return t('ai.status.unavailable');
@@ -50,15 +75,21 @@ export function AiRuntimeCard({ runtime, viewOnly }: { runtime: RuntimeInstallSt
   return (
     <div className="ai-model-card ai-runtime-card" data-ai-runtime="">
       <div className="ai-model-head">
-        <div className="ai-model-name">
+        <div>
           <strong>{t('ai.runtime.title')}</strong>
           <span className="small muted">{meta ? `${t('ai.runtime.desc')} · ${meta}` : t('ai.runtime.desc')}</span>
         </div>
         <span className={`ai-badge ${badgeCls}`}>{t(`ai.runtime.state.${runtime.state}` as MessageKey)}</span>
         {working ? (
-          <button type="button" className="sm" disabled={viewOnly || busy} onClick={() => void run(() => aiApi.cancelRuntimeInstall())}>
+          <HoldButton
+            className="sm"
+            danger
+            disabled={viewOnly || busy}
+            hint={t('ai.download.cancelHold')}
+            onConfirm={() => void run(() => aiApi.cancelRuntimeInstall())}
+          >
             <X aria-hidden /> {t('ai.cancel')}
-          </button>
+          </HoldButton>
         ) : runtime.canInstall ? (
           <button
             type="button"
@@ -77,7 +108,19 @@ export function AiRuntimeCard({ runtime, viewOnly }: { runtime: RuntimeInstallSt
             <Download aria-hidden /> {t('ai.runtime.install')}
           </button>
         ) : runtime.canRemove ? (
-          <button type="button" className="sm" disabled={viewOnly || busy} onClick={() => void run(() => aiApi.removeRuntime())}>
+          <button
+            type="button"
+            className="sm"
+            disabled={viewOnly || busy}
+            onClick={() =>
+              void confirmRemove(
+                t('ai.runtime.removeTitle'),
+                t('ai.runtime.removeBody', { size: formatBytes(runtime.sizeBytes ?? total) }),
+              ).then((ok) => {
+                if (ok) void run(() => aiApi.removeRuntime());
+              })
+            }
+          >
             <Trash2 aria-hidden /> {t('ai.runtime.remove')}
           </button>
         ) : null}
@@ -129,7 +172,15 @@ export function LocalModelsPanel({ viewOnly }: ProviderPanelProps) {
       setBusy(undefined);
     }
   };
-  const backend = status?.engines.llama.activeBackend;
+  if (!status) {
+    return (
+      <div className="setting ai-local-models">
+        <div className="setting-title">{t('ai.local.title')}</div>
+        <LoadingState />
+      </div>
+    );
+  }
+  const backend = status.engines.llama.activeBackend;
   const gpu = backend === 'metal' || backend === 'cuda';
   return (
     <div className="setting ai-local-models">
@@ -144,6 +195,9 @@ export function LocalModelsPanel({ viewOnly }: ProviderPanelProps) {
         </p>
       )}
       <div className="ai-model-list">
+        {/* The voice detection model is part of the speech model: the hub
+            installs and removes it with that model, whose row shows the
+            one download's progress. */}
         {(status?.models ?? [])
           .filter((m) => m.role !== 'vad')
           .map((m) => {
@@ -154,7 +208,7 @@ export function LocalModelsPanel({ viewOnly }: ProviderPanelProps) {
             return (
               <div key={m.id} className="ai-model-card" data-model={m.id}>
                 <div className="ai-model-head">
-                  <div className="ai-model-name">
+                  <div>
                     <strong>{m.title}</strong>
                     <span className="small muted">
                       {t(`ai.local.role.${m.role}` as MessageKey)} · {formatBytes(m.sizeBytes)} · {m.license}
@@ -165,20 +219,32 @@ export function LocalModelsPanel({ viewOnly }: ProviderPanelProps) {
                     {t(`ai.models.state.${m.state}` as MessageKey)}
                   </span>
                   {working ? (
-                    <button
-                      type="button"
+                    <HoldButton
                       className="sm"
+                      danger
                       disabled={viewOnly || busy === m.id}
-                      onClick={() => void act(m.id, () => aiApi.cancelModelInstall(m.id))}
+                      hint={t('ai.download.cancelHold')}
+                      onConfirm={() => void act(m.id, () => aiApi.cancelModelInstall(m.id))}
                     >
                       <X aria-hidden /> {t('ai.cancel')}
-                    </button>
+                    </HoldButton>
                   ) : m.state === 'installed' ? (
                     <button
                       type="button"
                       className="sm"
                       disabled={viewOnly || busy === m.id}
-                      onClick={() => void act(m.id, () => aiApi.removeModel(m.id))}
+                      onClick={() => {
+                        const used = purposesUsing(m.id);
+                        const size = formatBytes(m.sizeBytes);
+                        void confirmRemove(
+                          t('ai.models.removeTitle', { model: m.title }),
+                          used.length
+                            ? t('ai.models.removeUsed', { size, purposes: used.join(t('ai.models.listSeparator')) })
+                            : t('ai.models.removeBody', { size }),
+                        ).then((ok) => {
+                          if (ok) void act(m.id, () => aiApi.removeModel(m.id));
+                        });
+                      }}
                     >
                       <Trash2 aria-hidden /> {t('ai.models.remove')}
                     </button>

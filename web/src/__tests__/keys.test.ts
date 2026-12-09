@@ -8,11 +8,25 @@ import eventVectors from '../../../spec/vectors/keys/events.json';
 import sequenceVectors from '../../../spec/vectors/keys/sequences.json';
 import defaultVectors from '../../../spec/vectors/keys/defaults.json';
 import registry from '../../../spec/generated/registry.json';
-import { altOnly, KeyError, keyLabel, normalizeKeys, strokeOf } from '../keys';
-import { commandEnabled, feedStroke, handleKey, handleEditorKey, keyHint, REPEATING_COMMANDS, withKey, type KeyContext } from '../keymap';
+import { altOnly, gestureOf, KeyError, keyLabel, normalizeKeys, strokeOf } from '../keys';
+import {
+  bindingLabel,
+  commandEnabled,
+  feedStroke,
+  handleKey,
+  handleEditorKey,
+  installPageKeys,
+  keyHint,
+  REPEATING_COMMANDS,
+  withKey,
+  type KeyContext,
+} from '../keymap';
 import { commands } from '../commands';
 import { actions } from '../actions';
+import { registerFindTarget, resetFindTargets } from '../findTarget';
 import { useStore } from '../state/store';
+import { useTerms } from '../state/terms';
+import type { Layout } from '../term/layout';
 import { keysOf, platform, resetRules, rulesFor, useKeys, type Binding, type Platform } from '../keybindings';
 import { conflictsOf } from '../components/KeyboardShortcuts';
 
@@ -66,7 +80,7 @@ describe('key sequences', () => {
 
   it('runs strokes against every platform’s defaults: no key waits for another', () => {
     const defaults = registry.keybindings as Record<Platform, Binding[]>;
-    for (const p of ['mac', 'mac-browser', 'windows', 'windows-browser', 'linux', 'linux-browser'] as Platform[]) {
+    for (const p of ['mac', 'windows', 'linux'] as Platform[]) {
       expect(defaults[p].length, p).toBeGreaterThan(0);
       for (const b of defaults[p]) expect(b.key, `${p} ${b.command}`).not.toContain(' ');
     }
@@ -102,59 +116,114 @@ describe('key sequences', () => {
     expect(keyLabel('ctrl+k ctrl+s', true)).toBe('⌃K ⌃S');
     expect(altOnly('alt+t')).toBe(true);
     expect(altOnly('cmd+alt+t')).toBe(false);
+    // A modifier alone (a gesture) is its symbol or name, said held or
+    // tapped twice where bindings are shown.
+    expect(keyLabel('alt', true)).toBe('⌥');
+    expect(keyLabel('alt alt', true)).toBe('⌥ ⌥');
+    expect(keyLabel('ctrl', false)).toBe('Ctrl');
+    expect(altOnly('alt')).toBe(false);
+    expect(bindingLabel('alt')).toBe(`Hold ${keyLabel('alt')}`);
+    expect(bindingLabel('shift shift')).toBe(`Double-tap ${keyLabel('shift')}`);
+    expect(bindingLabel('ctrl+k c')).toBe(keyLabel('ctrl+k c'));
+    expect(gestureOf('cmd cmd')).toEqual({ modifier: 'cmd', double: true });
+    expect(gestureOf('cmd+k')).toBeUndefined();
+  });
+
+  it('never runs a gesture from a stroke: push-to-talk listens for those itself', () => {
+    const bindings: Binding[] = [
+      { key: 'alt', command: 'ai.pushToTalk', when: 'always' },
+      { key: 'alt alt', command: 'ai.pushToTalk', when: 'always' },
+    ];
+    for (const stroke of ['alt+a', 'alt+left', 'ctrl+alt+t']) {
+      expect(feedStroke(bindings, '', stroke, 'shell'), stroke).toEqual({ result: { kind: 'none' }, pending: '' });
+    }
+    // Its default is Option/Alt held alone, shown as such.
+    expect(keysOf(registry.keybindings['linux'] as Binding[], 'ai.pushToTalk')).toEqual(['alt']);
+    expect(keyHint('ai.pushToTalk')).toBe(`Hold ${keyLabel('alt')}`);
   });
 });
 
 describe('keybindings', () => {
-  afterEach(() => useKeys.setState({ effective: registry.keybindings['linux-browser'] as Binding[], user: [] }));
+  const withTwoTabs = () => {
+    const layout: Layout = {
+      version: 2,
+      selected: 0,
+      workspaces: [
+        {
+          id: 'ws1',
+          name: 'main',
+          cwd: '',
+          selected: 0,
+          tabs: [
+            { focused: 't1', root: { terminal: 't1' } },
+            { focused: 't2', root: { terminal: 't2' } },
+          ],
+        },
+      ],
+    };
+    useStore.setState({ machineId: 'local', settingsTab: undefined });
+    useTerms.setState({ machines: { local: { status: 'ready', terminals: {}, layout } as never } });
+  };
+
+  afterEach(() => {
+    resetFindTargets();
+    useStore.setState({ machineId: undefined, settingsTab: undefined });
+    useTerms.setState({ machines: {} });
+    useKeys.setState({ effective: registry.keybindings['linux'] as Binding[], user: [] });
+  });
 
   it('takes its platform’s defaults', () => {
-    expect(platform('mac', true)).toBe('mac');
-    expect(platform('mac', false)).toBe('mac-browser');
-    expect(platform('windows', true)).toBe('windows');
-    expect(platform('windows', false)).toBe('windows-browser');
-    expect(platform('linux', true)).toBe('linux');
-    expect(platform('linux', false)).toBe('linux-browser');
-    expect(platform(true, true)).toBe('mac');
-    expect(platform(false, false)).toBe('linux-browser');
-    // jsdom: a browser on Linux by default.
+    expect(platform('mac')).toBe('mac');
+    expect(platform('windows')).toBe('windows');
+    expect(platform('linux')).toBe('linux');
+    expect(platform(true)).toBe('mac');
+    expect(platform(false)).toBe('linux');
+    // jsdom: Linux by default.
     expect(keyHint('app.keyboardShortcuts')).toBe('Ctrl+?');
     expect(keyHint('find.open')).toBe('Ctrl+Shift+F');
     expect(keyHint('pane.leave')).toBe('Ctrl+B');
-    // Unbound commands show no key.
-    expect(keyHint('tab.new')).toBe('');
-    expect(keyHint('code.open')).toBe('');
-    expect(keyHint('app.commandPalette')).toBe('');
+    expect(keyHint('tab.new')).toBe('Ctrl+T');
+    expect(keyHint('app.commandPalette')).toBe('Ctrl+Shift+P');
     expect(withKey('Find', 'find.open')).toBe('Find (Ctrl+Shift+F)');
+    // Unbound commands show no key.
+    useKeys.setState({ effective: (registry.keybindings['linux'] as Binding[]).filter((b) => b.command !== 'tab.new') });
+    expect(keyHint('tab.new')).toBe('');
     expect(withKey('New tab', 'tab.new')).toBe('New tab');
   });
 
   it('runs pane.leave on ctrl+b outside terminals and leaves every key without a binding to the terminal on every platform', () => {
+    withTwoTabs();
+    const leaveSpy = vi.spyOn(commands['pane.leave'], 'run').mockImplementation(() => {});
     const key = (init: KeyboardEventInit) => new KeyboardEvent('keydown', { cancelable: true, ...init });
-    for (const p of ['mac', 'mac-browser', 'windows', 'windows-browser', 'linux', 'linux-browser'] as Platform[]) {
-      useKeys.setState({ effective: (registry.keybindings as Record<Platform, Binding[]>)[p] });
-      const leaveEv = key({ key: 'b', code: 'KeyB', ctrlKey: true });
-      expect(handleKey(leaveEv, 'terminal'), `${p} ctrl+b`).toBe(true);
-      expect(leaveEv.defaultPrevented, `${p} ctrl+b`).toBe(true);
-      // In a terminal ctrl+b is its program's (tmux).
-      const inTerminal = key({ key: 'b', code: 'KeyB', ctrlKey: true });
-      expect(handleKey(inTerminal, 'shell'), `${p} ctrl+b in a terminal`).toBe(false);
-      expect(inTerminal.defaultPrevented).toBe(false);
-      for (const init of [
-        { key: 'c', code: 'KeyC' },
-        { key: 'a', code: 'KeyA', ctrlKey: true },
-        { key: 'k', code: 'KeyK', ctrlKey: true },
-        { key: 'b', code: 'KeyB', altKey: true },
-        { key: 'F1', code: 'F1' },
-      ]) {
-        const ev = key(init);
-        expect(handleKey(ev, 'terminal'), `${p} ${init.code}`).toBe(false);
-        expect(ev.defaultPrevented, `${p} ${init.code}`).toBe(false);
+    try {
+      for (const p of ['mac', 'windows', 'linux'] as Platform[]) {
+        useKeys.setState({ effective: (registry.keybindings as Record<Platform, Binding[]>)[p] });
+        const leaveEv = key({ key: 'b', code: 'KeyB', ctrlKey: true });
+        expect(handleKey(leaveEv, 'terminal'), `${p} ctrl+b`).toBe(true);
+        expect(leaveEv.defaultPrevented, `${p} ctrl+b`).toBe(true);
+        // In a terminal ctrl+b is its program's (tmux).
+        const inTerminal = key({ key: 'b', code: 'KeyB', ctrlKey: true });
+        expect(handleKey(inTerminal, 'shell'), `${p} ctrl+b in a terminal`).toBe(false);
+        expect(inTerminal.defaultPrevented).toBe(false);
+        for (const init of [
+          { key: 'c', code: 'KeyC' },
+          { key: 'a', code: 'KeyA', ctrlKey: true },
+          { key: 'k', code: 'KeyK', ctrlKey: true },
+          { key: 'b', code: 'KeyB', altKey: true },
+          { key: 'F1', code: 'F1' },
+        ]) {
+          const ev = key(init);
+          expect(handleKey(ev, 'terminal'), `${p} ${init.code}`).toBe(false);
+          expect(ev.defaultPrevented, `${p} ${init.code}`).toBe(false);
+        }
       }
+    } finally {
+      leaveSpy.mockRestore();
     }
   });
 
   it('runs pane.leave in a terminal when the user binds it there (when: terminal)', () => {
+    withTwoTabs();
     useKeys.setState({ effective: [{ key: 'ctrl+b', command: 'pane.leave', when: 'terminal' }] });
     const leaveSpy = vi.spyOn(commands['pane.leave'], 'run').mockImplementation(() => {});
     try {
@@ -211,6 +280,39 @@ describe('keybindings', () => {
     }
   });
 
+  it("Cmd+[ and Cmd+] go back and forward from the settings tab's fields, which keep Ctrl+B", () => {
+    useKeys.setState({ effective: registry.keybindings.mac as Binding[] });
+    const back = vi.spyOn(commands['pane.back'], 'run').mockImplementation(() => {});
+    const forward = vi.spyOn(commands['pane.forward'], 'run').mockImplementation(() => {});
+    const leave = vi.spyOn(commands['pane.leave'], 'run').mockImplementation(() => {});
+    const tab1 = vi.spyOn(commands['tab.select1'], 'run').mockImplementation(() => {});
+    const off = installPageKeys();
+    // The settings tab's search, which has the keyboard once the tab is shown.
+    const panel = document.createElement('div');
+    panel.className = 'settings-panel';
+    const search = document.createElement('input');
+    panel.append(search);
+    document.body.append(panel);
+    const press = (init: KeyboardEventInit) => {
+      const ev = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+      search.dispatchEvent(ev);
+      return ev;
+    };
+    try {
+      expect(press({ key: '[', code: 'BracketLeft', metaKey: true }).defaultPrevented).toBe(true);
+      expect(press({ key: ']', code: 'BracketRight', metaKey: true }).defaultPrevented).toBe(true);
+      expect(press({ key: '1', code: 'Digit1', metaKey: true }).defaultPrevented).toBe(true);
+      expect([back.mock.calls.length, forward.mock.calls.length, tab1.mock.calls.length]).toEqual([1, 1, 1]);
+      // Ctrl+B moves the caret back in a macOS field: no pane to leave here.
+      expect(press({ key: 'b', code: 'KeyB', ctrlKey: true }).defaultPrevented).toBe(false);
+      expect(leave).not.toHaveBeenCalled();
+    } finally {
+      off();
+      panel.remove();
+      for (const s of [back, forward, leave, tab1]) s.mockRestore();
+    }
+  });
+
   it('Cmd+1…9 and Alt+1…9 switch tabs from Monaco editors and pane inputs, leaving browsers and dialogs alone', () => {
     const spies = [1, 2, 3, 4, 5, 6, 7, 8, 9].map((n) => vi.spyOn(commands[`tab.select${n}`], 'run').mockImplementation(() => {}));
     try {
@@ -232,20 +334,6 @@ describe('keybindings', () => {
         expect(ev.defaultPrevented, `${p} alt+2`).toBe(true);
       }
       expect(spies[1]).toHaveBeenCalledTimes(3);
-
-      // Browsers keep Cmd+1..9 and Alt+1..9 for browser tabs.
-      for (const p of ['mac-browser', 'windows-browser', 'linux-browser'] as Platform[]) {
-        useKeys.setState({ effective: (registry.keybindings as Record<Platform, Binding[]>)[p] });
-        const ev = new KeyboardEvent('keydown', {
-          key: '1',
-          code: 'Digit1',
-          metaKey: p === 'mac-browser',
-          altKey: p !== 'mac-browser',
-          cancelable: true,
-        });
-        expect(handleEditorKey(ev), `${p}`).toBe(false);
-        expect(ev.defaultPrevented, `${p}`).toBe(false);
-      }
 
       // Dialogs keep focus undisturbed.
       useKeys.setState({ effective: registry.keybindings.mac as Binding[] });
@@ -295,28 +383,16 @@ describe('keybindings', () => {
     }
   });
 
-  it('leaves the zoom keys to browsers, where the zoom commands do not run', () => {
-    for (const p of ['mac-browser', 'windows-browser', 'linux-browser'] as Platform[]) {
-      useKeys.setState({ effective: (registry.keybindings as Record<Platform, Binding[]>)[p] });
-      for (const init of [
-        { key: '=', code: 'Equal', metaKey: true },
-        { key: '+', code: 'Equal', metaKey: true, shiftKey: true },
-        { key: '-', code: 'Minus', ctrlKey: true },
-        { key: '0', code: 'Digit0', ctrlKey: true },
-      ]) {
-        const ev = new KeyboardEvent('keydown', { cancelable: true, ...init });
-        expect(handleKey(ev, 'terminal'), `${p} ${init.code}`).toBe(false);
-        expect(ev.defaultPrevented).toBe(false);
-      }
-    }
-    // A page without the desktop app's shell has no zoom to change.
-    for (const id of ['view.zoomIn', 'view.zoomOut', 'view.zoomReset']) expect(commandEnabled(id), id).toBe(false);
+  it('enables zoom commands', () => {
+    // Zoom commands are enabled (zoomReset is disabled at 100%).
+    for (const id of ['view.zoomIn', 'view.zoomOut']) expect(commandEnabled(id), id).toBe(true);
+    expect(commandEnabled('view.zoomReset')).toBe(false);
   });
 
   it('handles only declared commands, and every one no plugin brings', () => {
     const declared = registry.commands.map((c) => c.id);
     for (const id of Object.keys(commands)) expect(declared, id).toContain(id);
-    const plugins = /^(agents|browser|chat|code|git|view\.panel)\./;
+    const plugins = /^(agents|ai|browser|chat|code|databases|git|whiteboard|view\.panel)\./;
     for (const id of declared) if (!plugins.test(id)) expect(commands[id], id).toBeDefined();
   });
 
@@ -352,6 +428,7 @@ describe('keybindings', () => {
   });
 
   it('repeats tabs and panes while a key is held, toggles and dialogs once', () => {
+    withTwoTabs();
     const tab = vi.spyOn(actions, 'switchTab').mockImplementation(() => {});
     const palette = vi.fn();
     useStore.setState({ setPalette: palette } as never);
@@ -387,5 +464,98 @@ describe('keybindings', () => {
     // The chord is over: the next key is the terminal's too.
     const next = key({ key: 'z', code: 'KeyZ' });
     expect(handleKey(next, 'terminal')).toBe(false);
+  });
+
+  it('does not swallow single-stroke disabled commands, but swallows disabled chord completions', () => {
+    const runSpy = vi.spyOn(commands['find.open'], 'run');
+    try {
+      // No active FindTarget and no terminal -> find.open is disabled.
+      expect(commandEnabled('find.open')).toBe(false);
+      useKeys.setState({
+        effective: [
+          { key: 'cmd+f', command: 'find.open', when: 'terminal' },
+          { key: 'ctrl+k f', command: 'find.open', when: 'terminal' },
+        ],
+      });
+      const single = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, cancelable: true });
+      expect(handleKey(single, 'terminal')).toBe(false);
+      expect(single.defaultPrevented).toBe(false);
+      expect(runSpy).not.toHaveBeenCalled();
+
+      // A pending chord whose completion is disabled still preventsDefault so the second key doesn't leak.
+      const first = new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', ctrlKey: true, cancelable: true });
+      expect(handleKey(first, 'terminal')).toBe(true);
+      expect(first.defaultPrevented).toBe(true);
+      const second = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', cancelable: true });
+      expect(handleKey(second, 'terminal')).toBe(true);
+      expect(second.defaultPrevented).toBe(true);
+      expect(runSpy).not.toHaveBeenCalled();
+    } finally {
+      runSpy.mockRestore();
+    }
+  });
+
+  it('routes find.open/next/previous to activeFindTarget and handles Cmd+F from non-Monaco inputs without stealing from Monaco', () => {
+    useKeys.setState({ effective: registry.keybindings.mac as Binding[] });
+    const open = vi.fn();
+    const next = vi.fn();
+    const previous = vi.fn();
+    const off = installPageKeys();
+
+    const pane = document.createElement('div');
+    pane.className = 'pane';
+    const paneInput = document.createElement('input');
+    pane.append(paneInput);
+
+    const monacoPane = document.createElement('div');
+    monacoPane.className = 'pane';
+    const monaco = document.createElement('div');
+    monaco.className = 'monaco-editor';
+    const monacoTa = document.createElement('textarea');
+    monaco.append(monacoTa);
+    monacoPane.append(monaco);
+
+    document.body.append(pane, monacoPane);
+    const dispose = registerFindTarget({ id: 'pane:test', open, next, previous, isActive: () => true }, pane);
+    try {
+      paneInput.focus();
+      expect(commandEnabled('find.open')).toBe(true);
+      expect(commandEnabled('find.next')).toBe(true);
+      expect(commandEnabled('find.previous')).toBe(true);
+
+      const evOpen = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, bubbles: true, cancelable: true });
+      paneInput.dispatchEvent(evOpen);
+      expect(evOpen.defaultPrevented).toBe(true);
+      expect(open).toHaveBeenCalledTimes(1);
+
+      const evNext = new KeyboardEvent('keydown', { key: 'g', code: 'KeyG', metaKey: true, bubbles: true, cancelable: true });
+      paneInput.dispatchEvent(evNext);
+      expect(evNext.defaultPrevented).toBe(true);
+      expect(next).toHaveBeenCalledTimes(1);
+
+      const evPrev = new KeyboardEvent('keydown', {
+        key: 'g',
+        code: 'KeyG',
+        metaKey: true,
+        shiftKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      paneInput.dispatchEvent(evPrev);
+      expect(evPrev.defaultPrevented).toBe(true);
+      expect(previous).toHaveBeenCalledTimes(1);
+
+      // Inside .monaco-editor, Cmd+F is NOT stolen by installPageKeys.
+      monacoTa.focus();
+      const evMonaco = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, bubbles: true, cancelable: true });
+      monacoTa.dispatchEvent(evMonaco);
+      expect(evMonaco.defaultPrevented).toBe(false);
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally {
+      dispose();
+      off();
+      pane.remove();
+      monacoPane.remove();
+    }
   });
 });

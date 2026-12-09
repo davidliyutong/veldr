@@ -6,6 +6,7 @@
 // stream carries op-specific raw bytes (a socket pipe, file contents…).
 import type { Readable, Writable } from 'node:stream';
 import { EOFError, Reader, write, writeLine } from '#shared/lib/streamio.ts';
+import type { OpenProbe } from './open.ts';
 import type { VaultProcess } from './vault.ts';
 
 /** Defined by the build (backend/scripts/build.ts: bun build --define). */
@@ -101,6 +102,15 @@ export const Op = {
   TermEnv: 'term.env',
   /** Opened by a node towards each hub once another node took its socket. */
   NodeDrain: 'node.drain',
+  /** Opened by the agent towards a hub for one MCP request of an agent's
+   * collaboration session it relays: the hub takes the node's identity from
+   * the connection (backend/features/collab/hub.ts). */
+  CollabMcp: 'collab.mcp',
+  /** Opened by the agent towards a hub for `<slug> open` in a terminal:
+   * probe, then open in the window that typed into it last (open.ts). */
+  TermOpen: 'term.open',
+  /** Negotiates an alternate multiplexed transport (e.g. QUIC) over an existing session. */
+  TransportUpgrade: 'transport.upgrade',
 } as const;
 export type Op = (typeof Op)[keyof typeof Op];
 
@@ -111,9 +121,22 @@ export interface DetectEvent {
   status: string;
   session?: string;
   session_source?: string;
+  /** Why an event of an agent names no session (SessionStatus): several
+   * sessions or peer terminals compete in the directory and nothing tells
+   * them apart (ambiguous: the page offers the candidates to choose from),
+   * or the user said none of them is the terminal's (declined). */
+  session_status?: SessionStatus;
 }
 
-/** How a DetectEvent's session was found. */
+/** DetectEvent's session_status. */
+export const SessionStatus = { Ambiguous: 'ambiguous', Declined: 'declined' } as const;
+export type SessionStatus = (typeof SessionStatus)[keyof typeof SessionStatus];
+
+/** How a DetectEvent's session was found: from the agent's own process
+ * (argv, pid, fd, hook: exact), by the time the process started (start:
+ * the only session of its directory made since), as the most recently
+ * active of the sessions the process holds open (recent), chosen by the
+ * user (user), or the newest of several (guess, which no page shows). */
 export const SessionFrom = {
   Argv: 'argv',
   PID: 'pid',
@@ -121,7 +144,14 @@ export const SessionFrom = {
   Start: 'start',
   Hook: 'hook',
   Guess: 'guess',
+  Ambiguous: 'ambiguous',
+  Recent: 'recent',
+  User: 'user',
 } as const;
+
+/** The sources that come from the agent's own process, which a choice of
+ * the user's never overrides and which need no confirmation. */
+export const EXACT_SESSION_SOURCES: ReadonlySet<string> = new Set([SessionFrom.Argv, SessionFrom.PID, SessionFrom.FD, SessionFrom.Hook]);
 
 /** The first line a client writes on a node's socket. */
 export interface NodeHello {
@@ -174,6 +204,10 @@ export interface Header {
   digest?: string;
   /** hc ensure: restart a core even when its build is already installed. */
   restart?: boolean;
+  /** hc ensure, start: the terminal core the hub's setting asks for when
+   * none runs (terminals.core); a core that already answers is adopted
+   * whatever it is. Absent (older hubs): auto. */
+  core?: CoreChoice;
   // plugin
   plugin?: string;
   params?: unknown;
@@ -182,6 +216,8 @@ export interface Header {
   process?: VaultProcess[];
   // detect
   sessions?: boolean;
+  // transport.upgrade
+  transport_upgrade?: TransportUpgradeRequest;
 }
 
 /** The first line written back by the acceptor. */
@@ -189,6 +225,9 @@ export interface Reply {
   ok: boolean;
   error?: string;
   code?: string;
+  /** A refusal's detail: what a program outside the agent said about it
+   * (shared/lib/fail.ts Fail.detail). */
+  detail?: string;
   info?: Info;
   node?: NodeInfo;
   ssh?: string;
@@ -205,9 +244,26 @@ export interface Reply {
   hc_action?: 'start' | 'restart';
   privacy?: PrivacyStatus;
   termenv?: TermEnvStaged;
+  /** term.open probe: when a client of the hub typed into the terminal. */
+  open?: OpenProbe;
   plugin?: unknown;
   plugin_length?: number;
   entries_length?: number;
+  transport_upgrade?: TransportUpgradeReply;
+}
+
+export interface TransportUpgradeRequest {
+  protocol: 'quic';
+  client_spki_sha256: string;
+  token: string;
+  accept_timeout_ms?: number;
+}
+
+export interface TransportUpgradeReply {
+  protocol: 'quic';
+  udp_port: number;
+  server_spki_sha256: string;
+  host_hint?: string;
 }
 
 export interface TermEnvStageParams {
@@ -226,13 +282,22 @@ export const Access = { Granted: 'granted', Denied: 'denied', Unknown: 'unknown'
 export interface PrivacyStatus {
   files: string;
   terminals: string;
+  /** The program the terminals' Full Disk Access is granted to: the
+   * pty-holder of the node's own core, or herdr-core's executable. */
   hc: string;
+  /** The core it belongs to; absent from nodes of earlier releases
+   * (herdr-core). */
+  kind?: CoreKind;
 }
 
 export interface Info {
   version: string;
   os: string;
   arch: string;
+  /** 'musl' when the node runs on musl (its machine build is a `-musl`
+   * one): the video encoder it takes is musl's. Glibc's and nodes of
+   * earlier releases leave it out. */
+  libc?: 'musl';
   hostname: string;
   home: string;
   user: string;
@@ -244,6 +309,15 @@ export interface Info {
    * shell on macOS); the hub starts it itself (isolatedRun of the hc
    * protocol). Nodes of earlier releases leave it out. */
   shell?: string[];
+  /** The directory of the product's command (`<slug>`, which opens files
+   * in the window that shows its terminal): the hub puts it first in PATH
+   * for the terminals it starts. Nodes of earlier releases, and nodes run
+   * from the sources, which link no command, leave it out. */
+  cli_dir?: string;
+  /** The fingerprints (SHA256:…) of the machine's ssh host keys, which the
+   * hub knows the machine by when its target may lead elsewhere; machines
+   * without sshd keys, and nodes of earlier releases, leave it out. */
+  host_keys?: string[];
 }
 
 export interface Stat {
@@ -274,18 +348,34 @@ export interface CSStatus {
   digest?: string;
 }
 
+/** The terminal cores a node runs: its own (one pty-holder per terminal,
+ * the node serving the hc protocol) or herdr-core, kept as a fallback. */
+export type CoreKind = 'internal' | 'herdr-core';
+/** What the hub asks for when no core runs (terminals.core). */
+export type CoreChoice = 'auto' | CoreKind;
+
 export interface HCStatus {
   /** The node can install and start or restart under one lock. */
   atomic_ensure?: boolean;
+  /** herdr-core's executable, installed: set only when the core that runs,
+   * or would start, is herdr-core, so that a hub of an earlier release,
+   * which knows herdr-core alone, checks it only then. */
   digest?: string;
   /** The SHA-256 of the herdr-core the machine build carries, which action
-   * install-embedded installs (the TypeScript machine build); absent when
-   * it carries none and the hub uploads one (install). */
+   * install-embedded installs; absent when it carries none and the hub
+   * uploads one (install). Set like digest. */
   embedded?: string;
   running: boolean;
   version?: string;
   session: string;
   socket: string;
+  /** The core that runs, else the one a start would run; absent from nodes
+   * of earlier releases (herdr-core). */
+  kind?: CoreKind;
+  /** The node's pty-holder (internal core): installed and carried. */
+  pty_holder?: { digest?: string; embedded?: string };
+  /** herdr-core's executable whatever runs: installed and carried. */
+  herdr_core?: { digest?: string; embedded?: string };
 }
 
 /** Codes of failed OpHC actions. */

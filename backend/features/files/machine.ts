@@ -2,39 +2,43 @@
 // protocol.ts): the changes the explorer makes (new files and folders,
 // rename and move without replacing anything, copies, the trash, permanent
 // removal, saving an editor's text with a check that nobody changed the
-// file since it was loaded, uploads), the stat of the directories it shows
-// and showing a path in the system's file manager. Every path goes through
+// file since it was loaded, uploads), the stat of the directories it shows,
+// what a selection holds (Properties, machine/usage.ts) and showing a path
+// in the system's file manager. Every path goes through
 // the agent's expansion, and nothing touches the root, the home directory
 // or what holds it, or the agent's data directory (machine/guard.ts).
 import { closeSync, lstatSync, mkdirSync, openSync, statSync, type Stats } from 'node:fs';
 import { rm, stat as statAsync } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
-import { ChunkReader, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
+import { Pending } from '#shared/lib/wait.ts';
+import { ChunkReader, MAX_HEADER_LINE, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { refusal } from '#machine/dispatch.ts';
 import { defineMachine, type ActionContext, type ActionStream } from '#machine/feature.ts';
 import { renameNoReplace } from '#machine/sys/fs.ts';
-import { MAX_UPLOAD, MAX_WRITE, filesProtocol, type Entry, type FindResult, type Result } from './protocol.ts';
+import { MAX_UPLOAD, MAX_WRITE, filesProtocol, watchCommand, type Entry, type FindResult, type Result, type Usage } from './protocol.ts';
 import { Guard, codeOf, errCode, holds, within } from './machine/guard.ts';
 import { Revealer, revealCommand } from './machine/reveal.ts';
 import {
   STAGING_RETENTION_MS,
-  bufferSource,
+  checkUploadReplaceTarget,
   copyInto,
-  createFree,
   precondition,
   pruneStaged,
-  receiveText,
+  receive,
   saveErr,
-  staged,
   target,
+  uploadFile,
   writeFile,
   type Fill,
+  type Source,
 } from './machine/save.ts';
 import { Stater } from './machine/stat.ts';
 import { findFiles, type FindOptions } from './machine/find.ts';
-import { trash } from './machine/trash.ts';
+import { trash, trashInfoOf, unlinkTrashInfo } from './machine/trash.ts';
 import { copyTree, exists, moveNoReplace, removeTree } from './machine/tree.ts';
+import { measure, type UsageOptions } from './machine/usage.ts';
+import { DirWatches, WatchSession, type DirWatchesOptions } from './machine/watch.ts';
 
 const { basename, dirname, extname, join } = posix;
 
@@ -62,25 +66,45 @@ export interface FilesOptions {
   dataHome?: string;
   /** How long a broken-off upload's staged file is kept. */
   stagingRetentionMs?: number;
-  /** How many files.find walks run at once, and how long extras wait for a slot. */
+  /** Maximum save body size in bytes (default MAX_WRITE; injectable for tests). */
+  maxWrite?: number;
+  /** Maximum upload body size in bytes (default MAX_UPLOAD; injectable for tests). */
+  maxUpload?: number;
+  /** How many files.find walks run at once, each until the calls it
+   * started returned, and how long extras wait for a slot. */
   maxFinding?: number;
   findSlotWaitMs?: number;
   /** Override files.find implementation (tests). */
   find?: (o: FindOptions) => Promise<FindResult>;
+  /** How many files.usage walks run at once (Properties), each until the
+   * calls it started returned. */
+  maxMeasuring?: number;
+  /** Override files.usage implementation (tests). */
+  measure?: (o: UsageOptions) => Promise<Usage>;
+  /** How files.watch watches directories (tests). */
+  watch?: DirWatchesOptions;
 }
 
-/** Bounds concurrent files.find walks on one machine node. */
+/** Bounds the event lines a watch stream holds while the hub does not
+ * read them: past it the stream ends (the hub opens it again). */
+export const MAX_WATCH_BACKLOG = 1024;
+
+/** Bounds concurrent walks (files.find, files.usage) on one machine node. */
 class FindGate {
   private active = 0;
   private readonly waiting: Array<() => void> = [];
   private readonly max: number;
+  private readonly what: string;
+  private readonly many: string;
 
-  constructor(max: number) {
+  constructor(max: number, what = 'file search', many = 'file searches') {
     this.max = Math.max(1, max);
+    this.what = what;
+    this.many = many;
   }
 
   async take(waitMs: number, signal: AbortSignal): Promise<() => void> {
-    if (signal.aborted) throw new Fail('cancelled', 400, 'file search cancelled');
+    if (signal.aborted) throw new Fail('cancelled', 400, `${this.what} cancelled`);
     const release = () => {
       const next = this.waiting.shift();
       if (next) next();
@@ -103,17 +127,49 @@ class FindGate {
       const t = setTimeout(() => {
         leave();
         signal.removeEventListener('abort', cancel);
-        reject(new Fail('busy', 429, `${this.max} file searches are in progress`));
+        reject(new Fail('busy', 429, `${this.max} ${this.many} are in progress`));
       }, waitMs);
       const cancel = () => {
         clearTimeout(t);
         leave();
-        reject(new Fail('cancelled', 400, 'file search cancelled'));
+        reject(new Fail('cancelled', 400, `${this.what} cancelled`));
       };
       this.waiting.push(grant);
       signal.addEventListener('abort', cancel, { once: true });
     });
   }
+}
+
+/** Exposes received chunks as a Source without allocating a contiguous copy
+ * via Buffer.concat, keeping peak memory to 1x payload during in-place writes. */
+function chunksSource(parts: readonly Buffer[], size: number): Source {
+  let idx = 0;
+  let base = 0;
+  return {
+    size,
+    async read(buf, pos) {
+      if (pos < 0 || pos >= size || buf.length === 0) return 0;
+      if (pos < base) {
+        idx = 0;
+        base = 0;
+      }
+      while (idx < parts.length && base + parts[idx]!.length <= pos) {
+        base += parts[idx]!.length;
+        idx++;
+      }
+      let written = 0;
+      let i = idx;
+      let b = base;
+      while (written < buf.length && i < parts.length) {
+        const part = parts[i]!;
+        const start = Math.max(0, pos + written - b);
+        written += part.copy(buf, written, start, Math.min(part.length, start + (buf.length - written)));
+        b += part.length;
+        i++;
+      }
+      return written;
+    },
+  };
 }
 
 /** A Result's paths, left out when there are none. */
@@ -134,10 +190,16 @@ export const filesMachine = (o: FilesOptions = {}) =>
     });
     const rename = o.rename ?? renameNoReplace;
     const fill = o.fill ?? copyInto;
+    const maxWrite = o.maxWrite ?? MAX_WRITE;
+    const maxUpload = o.maxUpload ?? MAX_UPLOAD;
     const findGate = new FindGate(o.maxFinding ?? 4);
     const findWaitMs = o.findSlotWaitMs ?? 3_000;
     const runFind = o.find ?? findFiles;
+    const usageGate = new FindGate(o.maxMeasuring ?? 2, 'folder measurement', 'folder measurements');
+    const runMeasure = o.measure ?? measure;
     const guardOf = (ctx: ActionContext) => new Guard({ home: ctx.home, base: ctx.base, expand: ctx.expand });
+    // Shared by every watch stream of the agent (machine/watch.ts).
+    const dirWatches = new DirWatches(o.watch);
 
     /** Runs f on every path: the paths it made, and the codes of those it
      * failed on. One path that fails alone fails the action. */
@@ -192,11 +254,13 @@ export const filesMachine = (o: FilesOptions = {}) =>
 
     return {
       housekeep: (now) => pruneStaged(env.base, now, o.stagingRetentionMs ?? STAGING_RETENTION_MS),
+      close: () => dirWatches.close(),
       actions: {
         stat: (p, ctx) => stater.stat(p.paths, (x) => ctx.expand(x), ctx.signal),
 
         find: async (p, ctx) => {
           const release = await findGate.take(findWaitMs, ctx.signal);
+          const pending = new Pending();
           try {
             return await runFind({
               dir: ctx.expand(p.dir),
@@ -207,9 +271,34 @@ export const filesMachine = (o: FilesOptions = {}) =>
               hidden: p.hidden,
               exclude: p.exclude,
               signal: ctx.signal,
+              pending,
             });
           } finally {
-            release();
+            // As a Properties walk's: its place is free once its calls
+            // returned (machine/find.ts).
+            void pending.idle().then(release);
+          }
+        },
+
+        usage: async (p, ctx) => {
+          // Read-only, as the stat and find are: every path goes through the
+          // guard's expansion (no refusal of the home directory or the root,
+          // which a stat answers too); what is below is walked on the
+          // machine, bounded (machine/usage.ts).
+          const g = guardOf(ctx);
+          const paths = p.paths.map((x) => g.expand(x));
+          const release = await usageGate.take(findWaitMs, ctx.signal);
+          const pending = new Pending();
+          try {
+            const r = await runMeasure({ paths, signal: ctx.signal, pending });
+            // Nobody waits for it anymore: no answer to write.
+            if (ctx.signal.aborted) throw new Fail('cancelled', 400, 'folder measurement cancelled');
+            return r;
+          } finally {
+            // A call a dead mount does not answer holds its thread after the
+            // walk answered: its place is free once its calls returned, so
+            // the threads walks hold stay bounded.
+            void pending.idle().then(release);
           }
         },
 
@@ -294,6 +383,27 @@ export const filesMachine = (o: FilesOptions = {}) =>
           });
         },
 
+        untrash: (p, ctx) => {
+          const g = guardOf(ctx);
+          if (p.paths.length !== p.dests.length) throw new Fail('bad_params', 400, 'as many dests as paths');
+          // each calls back for every path, in order.
+          let i = 0;
+          return each(p.paths, async (x) => {
+            const to = p.dests[i++];
+            let info = trashInfoOf(g.resolve(x), g.resolve(to));
+            // The info file is changed as any path is: never a protected one.
+            if (info)
+              try {
+                info = g.resolve(info);
+              } catch {
+                info = undefined;
+              }
+            const back = await renameTo(g, x, to, ctx.signal);
+            if (info) unlinkTrashInfo(info);
+            return back;
+          });
+        },
+
         remove: (p, ctx) => {
           const g = guardOf(ctx);
           return each(p.paths, async (x) => {
@@ -307,22 +417,29 @@ export const filesMachine = (o: FilesOptions = {}) =>
         write: async (p, ctx, s) => {
           // The reply, then the text as chunks, then a line with the result.
           // The file must be as the editor loaded it unless force; through a
-          // link its target is written (the link stays). The text is
-          // received in full, then written into the file in place.
+          // link its target is written (the link stays). Every chunk is
+          // received before the file is opened and written in place without a
+          // contiguous Buffer.concat copy.
           const g = guardOf(ctx);
           const abs = g.resolveSave(await target(g.resolveSave(p.path)));
           const w = { expect: p.expect, force: p.force };
           await precondition(abs, w);
           await s.reply();
-          let text: Buffer;
+          const parts: Buffer[] = [];
+          let size = 0;
           try {
-            text = await receiveText(new ChunkReader(s.reader), MAX_WRITE);
+            await receive(new ChunkReader(s.reader), maxWrite, (b) => {
+              if (b.length > 0) {
+                parts.push(b);
+                size += b.length;
+              }
+            });
           } catch (e) {
             return answer(s, codeOf(e));
           }
           let e: Entry;
           try {
-            e = await writeFile(abs, bufferSource(text), w, fill);
+            e = await writeFile(abs, chunksSource(parts, size), w, fill);
           } catch (err) {
             return answer(s, saveErr(err));
           }
@@ -331,23 +448,74 @@ export const filesMachine = (o: FilesOptions = {}) =>
 
         upload: async (p, ctx, s) => {
           // A free name (path, else name-1.ext…), or with replace written
-          // there as a save does (force: through a link its target, in
-          // place). Received in full into the agent's private directory
-          // before anything at path changes, so one cut short leaves
-          // nothing there.
+          // there (through a link its target: atomically swapped in place for
+          // single-link files, or rewritten in place for hard-linked /
+          // read-only-dir files). Streamed directly into a 0600 temp file
+          // beside the target so one cut short leaves nothing behind and large
+          // uploads avoid 2x staging copies.
           const g = guardOf(ctx);
           let abs = g.resolve(p.path);
-          if (p.replace) abs = g.resolve(await target(abs));
+          if (p.replace) {
+            abs = g.resolve(await target(abs));
+            await checkUploadReplaceTarget(abs);
+          }
           await s.reply();
           let e: Entry;
           try {
-            e = await staged(ctx.base, new ChunkReader(s.reader), MAX_UPLOAD, (src) =>
-              p.replace ? writeFile(abs, src, { force: true }, fill) : createFree(abs, src, fill),
-            );
+            e = await uploadFile({
+              base: ctx.base,
+              pending: ctx.host,
+              path: abs,
+              chunks: new ChunkReader(s.reader),
+              limit: maxUpload,
+              replace: p.replace,
+              rename,
+              fill,
+              checkDir: (p2) => void g.resolve(p2),
+            });
           } catch (err) {
             return answer(s, saveErr(err));
           }
           return answer(s, { paths: [e.path], entry: e });
+        },
+
+        watch: async (_p, ctx, s) => {
+          // The reply, then command lines from the hub and event lines to
+          // it until either side closes the stream; nothing the stream
+          // watched outlives it.
+          await s.reply();
+          let backlog = 0;
+          let chain = Promise.resolve();
+          const stop = () => void s.stream.destroy();
+          const session = new WatchSession({
+            dirs: dirWatches,
+            expand: (x) => ctx.expand(x),
+            stat: async (x) => (await stater.stat([x], (y) => ctx.expand(y), ctx.signal))[0],
+            send: (ev) => {
+              if (++backlog > MAX_WATCH_BACKLOG) return stop();
+              chain = chain
+                .then(() => writeLine(s.stream, ev))
+                .then(
+                  () => void backlog--,
+                  () => void stop(),
+                );
+            },
+          });
+          ctx.signal.addEventListener('abort', stop, { once: true });
+          try {
+            for (;;) {
+              const raw = JSON.parse(await s.reader.line(MAX_HEADER_LINE)) as unknown;
+              const cmd = watchCommand.safeParse(raw);
+              if (!cmd.success) break;
+              for (const x of cmd.data.remove ?? []) session.remove(x);
+              for (const x of cmd.data.add ?? []) void session.add(x);
+            }
+          } catch {
+            // The stream ended, or the hub wrote what is no command.
+          } finally {
+            ctx.signal.removeEventListener('abort', stop);
+            session.close();
+          }
         },
 
         reveal: async (p, ctx) => {

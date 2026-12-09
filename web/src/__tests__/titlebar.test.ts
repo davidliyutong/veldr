@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from 'vitest';
 import { applyTitlebar, initDesktop } from '../desktop';
-import type { DesktopShell } from '../shell';
+import { createDesktopHost } from '../host';
+import type { DesktopShell } from '../host/contract';
 import { useSettings } from '../settings';
 
 function makeShell(withTitlebar: boolean) {
@@ -48,7 +49,7 @@ describe('integrated macOS title bar', () => {
 
   it('sets root attributes and CSS variables for macOS desktop and tracks zoom and full screen', () => {
     const { shell, emitFullScreen, isUnsubscribed } = makeShell(true);
-    const stop = initDesktop(shell);
+    const stop = initDesktop(createDesktopHost(shell));
     const root = document.documentElement;
     expect(root.dataset.titlebar).toBe('mac');
     expect(root.style.getPropertyValue('--titlebar-inset-px')).toBe('84px');
@@ -75,11 +76,11 @@ describe('integrated macOS title bar', () => {
 
   it('clears titlebar attributes in browser or native-frame platforms', () => {
     const mac = makeShell(true);
-    applyTitlebar(mac.shell);
+    applyTitlebar(mac.shell.titlebar);
     expect(document.documentElement.dataset.titlebar).toBe('mac');
 
     const win = makeShell(false);
-    applyTitlebar(win.shell);
+    applyTitlebar(win.shell.titlebar);
     expect(document.documentElement.dataset.titlebar).toBeUndefined();
     expect(document.documentElement.style.getPropertyValue('--titlebar-inset-px')).toBe('');
   });

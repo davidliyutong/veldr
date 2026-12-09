@@ -7,7 +7,7 @@
 // workspace, an editor's focus keeps the tree where it is.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
@@ -16,10 +16,11 @@ vi.mock('../plugins/monaco', () => ({ createEditor: vi.fn(), loadMonaco: vi.fn()
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import { FilesPanel } from '../plugins/files/FilesPanel';
-import { setFollow, useTree } from '../plugins/files/tree';
+import { setFollow, showRoot, useTree } from '../plugins/files/tree';
 import { actions } from '../actions';
 import { noteFocus, resetHistory } from '../paneHistory';
 import { FakeHub, settle } from './fakeTerms';
+import { inPanel } from './inPanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -58,6 +59,7 @@ describe('the explorer across workspaces and machines', () => {
   beforeEach(async () => {
     asked = [];
     resetHistory();
+    localStorage.clear();
     vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
       const url = new URL(input, 'http://x');
       const m = url.pathname.split('/')[3];
@@ -106,7 +108,7 @@ describe('the explorer across workspaces and machines', () => {
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
-    await act(async () => root.render(createElement(FilesPanel)));
+    await act(async () => root.render(inPanel(FilesPanel)));
     await flush();
   });
   afterEach(async () => {
@@ -156,13 +158,19 @@ describe('the explorer across workspaces and machines', () => {
     askedOwnOnly();
   });
 
-  it('keeps a root the user chose on its machine, and starts another machine at its workspace', async () => {
+  it('keeps a root the user chose on its machine, also after another machine and a reload, and starts another machine at its workspace', async () => {
     await act(async () => setFollow(false));
-    await act(async () => useTree.setState({ root: '/home/a/proj' }));
+    await act(async () => showRoot('a', '/home/a/proj'));
     await show('a', 'wa2wa2wa');
     expect(rootOf()).toEqual(['a', '/home/a/proj']);
     await show('b', 'wb1wb1wb');
     expect(rootOf()).toEqual(['b', '/srv/b']);
+    await show('a', 'wa1wa1wa');
+    expect(rootOf()).toEqual(['a', '/home/a/proj']);
+    // A reload: the page's tree is gone, the browser's memory is not.
+    await act(async () => useTree.setState({ m: undefined, ws: undefined, root: undefined }));
+    await show('a', 'wa2wa2wa');
+    expect(rootOf()).toEqual(['a', '/home/a/proj']);
     askedOwnOnly();
     await act(async () => setFollow(true));
   });

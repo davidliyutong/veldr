@@ -1,4 +1,4 @@
-// The TypeScript build deployed as an ssh connection deploys it, through an
+// The machine build deployed as an ssh connection deploys it, through an
 // ssh that runs the remote commands here (homes of the test's own): the
 // probe; the release's manifest (SHA256SUMS), which the hub fetches, by
 // its own HTTPS through the machine when the release is unreachable from
@@ -12,7 +12,11 @@
 // hub's own executable, checked again on the machine; the node of that
 // build, reached with node dial; what the node's environment gets. The
 // release is a server on loopback; the executable is this host's, built
-// from the sources.
+// from the sources. An unreachable release is a fetch of the hub's that
+// fails as one does, and a curl of the machine's that finds no address, so
+// no name is looked up and no port dialled but the tests' own servers'. The
+// environment's proxy settings are cleared for this file and restored after
+// it.
 import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -40,7 +44,7 @@ import { Reader } from '#shared/lib/streamio.ts';
 import { ChunkWriter, Op, readLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
 import { extendedDescribe } from '#shared/testdata/extended.ts';
-import { archiveMember, archiveName, bareName, tsVersion, type TSBuild } from './builds.ts';
+import { archiveMember, archiveName, bareName, buildVersion, type MachineBuild } from './builds.ts';
 import { deployCode } from './errors.ts';
 import { dialNode } from './local.ts';
 import { ownFile, Release, SUMS, type ReleaseOptions } from './release.ts';
@@ -65,6 +69,8 @@ const key = `${process.platform}-${process.arch === 'x64' ? 'amd64' : process.ar
 const work = supported ? realpathSync(mkdtempSync('/tmp/hdp-')) : '';
 const instance = 'dev';
 const saved = { HOME: process.env.HOME, PATH: process.env.PATH, BUN_OPTIONS: process.env.BUN_OPTIONS };
+const PROXY_ENV = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'].flatMap((k) => [k, k.toLowerCase()]);
+const savedProxyEnv = new Map<string, string | undefined>();
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 let exePath = '';
 let exe: Buffer = Buffer.alloc(0);
@@ -101,6 +107,12 @@ function archiveOf(bytes: Buffer): Buffer {
 const sumsOf = (o: { exe: string; archive: string }) => `${o.archive}  ${archiveName(key)}\n${o.exe}  ${archiveMember(key)}\n`;
 
 beforeAll(async () => {
+  // The hub's fetch and the machine's curl and wget (ssh's environment is
+  // this process's) reach the loopback servers directly.
+  for (const k of PROXY_ENV) {
+    savedProxyEnv.set(k, process.env[k]);
+    delete process.env[k];
+  }
   // Only the extended deployment tests need the compiled executable and
   // the release servers; the probe's test above needs neither.
   if (!supported || !process.env.EXTENDED_TESTS) return;
@@ -179,6 +191,7 @@ afterAll(async () => {
   Object.assign(process.env, { HOME: saved.HOME, PATH: saved.PATH });
   if (saved.BUN_OPTIONS === undefined) delete process.env.BUN_OPTIONS;
   else process.env.BUN_OPTIONS = saved.BUN_OPTIONS;
+  for (const [k, v] of savedProxyEnv) v === undefined ? delete process.env[k] : (process.env[k] = v);
   if (work) rmSync(work, { recursive: true, force: true });
 }, 60_000);
 
@@ -272,6 +285,29 @@ const tunnelled = () => (existsSync(`${TUNNEL}.log`) ? readFileSync(`${TUNNEL}.l
 const TEST_CA = readFileSync(join(import.meta.dir, 'testdata', 'test-ca.pem'));
 let tlsPort = 0;
 
+/** The hub's fetch, finding every host unreachable with the error fail
+ * makes, recording the URLs it was asked for. */
+function unreachableFetch(fail: () => Error) {
+  const asked: string[] = [];
+  const f = Object.assign(async (input: string | URL | Request): Promise<Response> => {
+    asked.push(input instanceof Request ? input.url : String(input));
+    throw fail();
+  }, fetch);
+  return { fetch: f, asked };
+}
+/** No name (Bun's form: the code on the error). */
+const notFound = () => Object.assign(new TypeError('fetch failed'), { code: 'ENOTFOUND' });
+/** A refused connection (Node's form: the code on the cause). */
+const refused = () => Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
+
+/** The machine's curl, which finds no address for the release's host (as
+ * curl says it, status 6), asking no resolver. */
+function unresolvingCurl(): string {
+  const p = join(work, 'curl-unresolved');
+  writeFileSync(p, '#!/bin/sh\necho "curl: (6) Could not resolve host: releases.test" >&2\nexit 6\n', { mode: 0o755 });
+  return p;
+}
+
 /** The environment of a session's node, as the programs it starts get it:
  * a terminal core that writes it down. */
 async function nodeEnvironment(session: Session): Promise<string> {
@@ -289,7 +325,7 @@ async function nodeEnvironment(session: Session): Promise<string> {
 
 /** The build of this host's platform from a release of the test's own
  * (a new hub: nothing remembered); loads counts the hub's uploads. */
-function build(o: Partial<ReleaseOptions> = {}): TSBuild & { loads: number; logs: string[] } {
+function build(o: Partial<ReleaseOptions> = {}): MachineBuild & { loads: number; logs: string[] } {
   const logs: string[] = [];
   const rel = new Release({
     version: 'test-deploy',
@@ -300,18 +336,17 @@ function build(o: Partial<ReleaseOptions> = {}): TSBuild & { loads: number; logs
   });
   const url = rel.url(archiveName(key));
   const b = {
-    kind: 'ts' as const,
     key,
     ...(url ? { url } : {}),
     loads: 0,
     logs,
-    digests: (x: Parameters<TSBuild['digests']>[0]) => rel.digests(key, x),
-    load: (d: Parameters<TSBuild['load']>[0]) => (b.loads++, rel.load(key, d)),
+    digests: (x: Parameters<MachineBuild['digests']>[0]) => rel.digests(key, x),
+    load: (d: Parameters<MachineBuild['load']>[0]) => (b.loads++, rel.load(key, d)),
   };
   return b;
 }
 
-const options = (b: TSBuild & { logs: string[] }, o: Partial<SSHOptions> = {}): SSHOptions => ({
+const options = (b: MachineBuild & { logs: string[] }, o: Partial<SSHOptions> = {}): SSHOptions => ({
   target: 'box',
   controlDir: '',
   builds: async () => b,
@@ -320,7 +355,7 @@ const options = (b: TSBuild & { logs: string[] }, o: Partial<SSHOptions> = {}): 
   ...o,
 });
 
-const installed = (home: string) => join(home, AGENT_DIR, tsVersion(sha256(exe)));
+const installed = (home: string) => join(home, AGENT_DIR, buildVersion(sha256(exe)));
 const saw = (b: { logs: string[] }, s: string) => b.logs.some((l) => l.includes(s));
 
 test('the probe reports the C library, its C++ runtime and SSE4.2; a machine Bun cannot run on is refused', () => {
@@ -370,7 +405,7 @@ test.skipIf(!supported)("a machine's builds, newest first, by their directories;
   expect(spawnSync('/bin/sh', ['-c', BUILDS_SCRIPT], { env: { HOME: join(home, 'none'), PATH: '/usr/bin:/bin' } }).status).toBe(0);
 });
 
-extendedDescribe.skipIf(!supported)('the TypeScript build over ssh', () => {
+extendedDescribe.skipIf(!supported)('the machine build over ssh', () => {
   test('a machine with an older build is reached through it at once; this build is installed behind it, and the next dial reaches it', async () => {
     reset();
     const home = machine();
@@ -559,12 +594,20 @@ extendedDescribe.skipIf(!supported)('the TypeScript build over ssh', () => {
     reset();
     writeFileSync(TUNNEL, String(tlsPort));
     rmSync(`${TUNNEL}.log`, { force: true });
-    const home = machine();
-    // releases.test has no address: the hub's own fetch finds it unreachable.
-    const b = build({ url: `https://releases.test:${tlsPort}/v1`, tunnelCA: TEST_CA, own: ownFile(key, openSync(exePath, 'r')) });
+    // releases.test has no address: the machine's curl finds none.
+    const home = machine(tools({ curl: unresolvingCurl() }));
+    // Nor does the hub's own fetch: it finds the release unreachable.
+    const f = unreachableFetch(notFound);
+    const b = build({
+      url: `https://releases.test:${tlsPort}/v1`,
+      tunnelCA: TEST_CA,
+      own: ownFile(key, openSync(exePath, 'r')),
+      fetch: f.fetch,
+    });
     const { session } = await dialSSH(options(b));
     try {
       expect((await session.request({ op: Op.Hello })).ok).toBe(true);
+      expect(f.asked).toEqual([`https://releases.test:${tlsPort}/v1/${SUMS}`]);
       expect(tunnelled()).toEqual([`releases.test:${tlsPort}`]);
       expect(saw(b, 'the hub could not download')).toBe(true);
       // The machine cannot resolve the release either: the hub uploads its own.
@@ -600,7 +643,7 @@ extendedDescribe.skipIf(!supported)('the TypeScript build over ssh', () => {
     reset();
     writeFileSync(TUNNEL, 'refuse');
     machine();
-    const b = build({ url: `https://releases.test:${tlsPort}/v1`, tunnelCA: TEST_CA });
+    const b = build({ url: `https://releases.test:${tlsPort}/v1`, tunnelCA: TEST_CA, fetch: unreachableFetch(notFound).fetch });
     const e = await dialSSH(options(b)).then(
       () => new Error('dialed'),
       (x: unknown) => x as Error,
@@ -666,11 +709,14 @@ extendedDescribe.skipIf(!supported)('the TypeScript build over ssh', () => {
   test('no route anywhere: the deployment ends with build_unavailable, saying what was tried, and the hub logs it', async () => {
     reset();
     machine(tools());
-    const b = build({ url: 'http://127.0.0.1:9/v1' });
+    // The release refuses the hub's connection; the machine forwards none.
+    const f = unreachableFetch(refused);
+    const b = build({ url: 'https://releases.test/v1', fetch: f.fetch });
     const e = await dialSSH(options(b)).then(
       () => new Error('dialed'),
       (x: unknown) => x as Error & { code?: string },
     );
+    expect(f.asked).toEqual([`https://releases.test/v1/${SUMS}`]);
     expect(deployCode(e)).toBe('build_unavailable');
     expect(e.message).toContain('the hub cannot reach');
     expect(e.message).toContain('through the machine either');

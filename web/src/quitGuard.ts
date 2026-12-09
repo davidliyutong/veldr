@@ -1,5 +1,6 @@
 // Closing the desktop app (its main window, or quitting) while panes have
-// unsaved changes: the shell asks the page, which lists the files with
+// unsaved changes, or switching its window to another hub (reason
+// 'switch', which replaces the page): the shell asks the page, which lists the files with
 // where each is (machine, workspace, tab), so the one left unsaved can be
 // found: Show keeps the app open and shows that pane; Save All saves every
 // file and closes once all are saved; Don't Save closes; Cancel stays.
@@ -7,7 +8,7 @@
 // none, the window closes without asking. Browsers have their own question
 // (unsaved.ts warnOnUnload).
 
-import { desktopShell, type DesktopShell } from './shell';
+import { host, type CloseConfirmPort, type CloseReason } from './host';
 import { allUnsaved, onUnsavedChange } from './state/panes';
 import { quitDialog } from './dialog';
 import { actions, terminalPlace } from './actions';
@@ -24,27 +25,30 @@ function placeOf(m: string, pane: string): string {
  * failure as stay. Once the user let it close, the page withdraws its own
  * objection to unloading; another frame's (a VS Code window's) still gets
  * the shell's native question. */
-export async function answerClose(shell: Pick<DesktopShell, 'answerClose'>) {
+export async function answerClose(close: Pick<CloseConfirmPort, 'answerClose'>, reason?: CloseReason) {
   setLeaving(false);
-  shell.answerClose('asking');
+  close.answerClose('asking');
   let answer: 'close' | 'stay' = 'stay';
   let show: { m: string; pane: string } | undefined;
   try {
-    answer = await decide((f) => (show = f));
+    answer = await decide((f) => (show = f), reason === 'switch');
   } catch (e) {
     console.warn(e);
   }
   if (answer === 'close') setLeaving(true);
-  shell.answerClose(answer);
+  close.answerClose(answer);
   if (show) actions.focusPane(show.m, show.pane);
 }
 
 /** What the user chose: close (saved, or Don't Save) or stay (Cancel, a
  * failed save, Show, which calls show with the pane). */
-async function decide(show: (f: { m: string; pane: string }) => void): Promise<'close' | 'stay'> {
+async function decide(show: (f: { m: string; pane: string }) => void, switching: boolean): Promise<'close' | 'stay'> {
   const files = allUnsaved();
   if (!files.length) return 'close';
-  const answer = await quitDialog(files.map((f) => ({ name: f.name, place: placeOf(f.m, f.pane) })));
+  const answer = await quitDialog(
+    files.map((f) => ({ name: f.name, place: placeOf(f.m, f.pane) })),
+    switching,
+  );
   if (answer === 'discard') return 'close';
   if (answer === 'save') {
     for (const f of files) if (!(await f.save())) return 'stay';
@@ -56,16 +60,16 @@ async function decide(show: (f: { m: string; pane: string }) => void): Promise<'
 
 /** Follows the desktop shell's close requests and keeps it told how many
  * panes have unsaved changes; returns a function that stops it. */
-export function followDesktopClose(shell: DesktopShell | undefined = desktopShell): () => void {
-  if (!shell?.onCloseRequest || !shell.setUnsaved || !shell.answerClose) return () => {};
+export function followDesktopClose(close: CloseConfirmPort | undefined = host().closeConfirm): () => void {
+  if (!close?.available) return () => {};
   let told = -1;
   const tell = () => {
     const n = allUnsaved().length;
-    if (n !== told) shell.setUnsaved((told = n));
+    if (n !== told) close.setUnsaved((told = n));
   };
   tell();
   const offChange = onUnsavedChange(tell);
-  const offRequest = shell.onCloseRequest(() => void answerClose(shell));
+  const offRequest = close.onCloseRequest((reason) => void answerClose(close, reason));
   return () => {
     offChange();
     offRequest();

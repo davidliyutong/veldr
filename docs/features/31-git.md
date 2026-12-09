@@ -1,71 +1,54 @@
 # 31 · Git
 
+VS Code's Source Control and the Git Graph extension in one plugin, for the repository of the focused pane's directory on any machine: reviewing what coding agents changed, staging part of it, committing, and Git Graph's branch actions.
+
 ## Context
 
-Reviewing what coding agents changed, staging part of it, committing and switching branches is most of the review. VS Code panes ([05](05-vscode-panes.md)) have Source Control and Git Graph, but code-server is slow to start and takes a pane's room; the plugin sidebar ([27](27-plugins.md)) and Monaco's diff editor ([28](28-file-explorer.md)) do it lighter.
+VS Code panes ([05](05-vscode-panes.md)) have Source Control and Git Graph, but code-server is slow to start and takes a pane's room; the plugin sidebar ([27](27-plugins.md)) and Monaco's diff editor ([28](28-file-explorer.md)) do the review lighter. git runs with the user's permissions, as in a terminal, from requests a browser page makes; [SECURITY.md](../../SECURITY.md) ("Git from the browser") lists the guardrails.
 
-## Goals / non-goals
+## Decisions
 
-Goals: VS Code's Source Control and the Git Graph extension in one, for the repository of the focused pane's directory on any machine: branches, fetch/pull/push, staging and discarding files and selected ranges, commits, a graph with Git Graph's actions (merge, rebase, cherry-pick, revert, reset, tags, stashes), diffs in Monaco with the working tree editable, Git colors in the file explorer.
+### The user's git, with argument vectors of our own
 
-Non-goals: interactive rebase, three-way conflict resolution, credentials typed in the UI, submodule management, blame.
+- Every action runs the machine's `git`, whose hooks, credential helpers, worktrees and configuration the user's terminals use. Rejected: go-git or libgit2, another git with its own gaps in exactly those.
+- The machine side builds each argument vector itself: no shell, no option from the request, revisions, ref names and remotes checked (`machine/check.ts`), paths after `--` as `:(literal)` pathspecs. Rejected: a generic "run git with these arguments" route, since options such as `--upload-pack`, `-c` or `--exec` run programs; and `GIT_LITERAL_PATHSPECS`, which hooks would inherit.
+- The environment drops the `GIT_*` variables (except ssh's and the author's and committer's) and askpass, so nothing points git at another repository, configuration or program (`machine/run.ts`).
 
-## Design
+### No credentials in the UI
 
-Plugin `git`, on by default: a right-sidebar panel (`view.panel.git`), the pane kinds `graph` (`git.graph`) and `diff`. Code: `web/src/plugins/git`, `backend/features/git/hub.ts`, `backend/features/git/machine.ts` and `machine/`. Settings (`git.*`) and the reads and changes are listed in [reference.md](../reference.md).
+git runs without a terminal and with `GIT_TERMINAL_PROMPT=0`, so an action that needs credentials fails with `auth_required` and the UI says to run it in a terminal, where git can ask. Rejected: credentials typed into the UI, which would cross the hub.
 
-### Machine side
+### Reads run nothing the repository configures
 
-- Every action runs the user's `git` (`machine/run.ts`), whose hooks, credential helpers and configuration their terminals use, with an argument vector the agent builds: no shell, no option from the request. Paths come after `--` as literal pathspecs (`:(literal)`, not `GIT_LITERAL_PATHSPECS`, which hooks would inherit); revisions, ref names and remotes are checked (`machine/check.ts`).
-- The environment drops `GIT_*` variables (except ssh and author/committer ones) and askpass, so nothing points git at another repository, configuration or program. git runs without a terminal and `GIT_TERMINAL_PROMPT=0`, so an action that needs credentials fails with `auth_required` and the UI says to run it in a terminal.
-- Reads change nothing (`GIT_OPTIONAL_LOCKS=0`) and run no file system monitor, textconv, external diff or maintenance; clean filters still run, as with a shell prompt's `git status`. `blob` reads the working tree inside the repository only. `watch` returns tokens from stats of the git directory, without running git.
-- Bounds: a timeout per run (process group killed then, or when the hub closes the request), a limit of runs per machine (`busy`), capped output and inputs.
-- Folders of many repositories (`machine/repos.ts`): `repos` lists the repositories below a directory in none, breadth first by their `.git` entry without running git, not entering a repository found, a link, a dot directory (unless asked) or a build or cache directory (`node_modules`, `.venv`, `venv`, `target`, `dist`, `build`, `.cache`, `__pycache__`, `Pods`, `DerivedData`); 3 levels by default (4 at most), 4000 directories looked at, 256 repositories (512 at most), `truncated` when a bound stopped it. `summaries` counts staged, unstaged, untracked and conflicted files of up to 64 repositories with a status without ignored files, three at a time, all within 20 s; a repository that cannot be counted has its code in `error`. `repo`'s search for nested repositories skips the same directories, stops at 8 levels, 4000 directories and 256 repositories, and says `nestedTruncated` when it stopped early.
+Reads take no optional locks and run no file system monitor, textconv, external diff or maintenance; clean filters still run, as with a shell prompt's `git status`. This holds for a viewer's reads too. A fetch runs programs the repository's configuration names, so `git.autoFetch` is off by default and Sync, Pull, Push and Fetch never pick a remote silently.
 
-### Hub side
+### What cannot be taken back asks
 
-Reads are `GET /api/m/{id}/p/git/<action>` (`summaries`, whose list of repositories may not fit a URL, a `POST` with a JSON body, open to viewers like the other reads), changes `POST` with a JSON body, forwarded to the agent's `plugin` op. Changes are mutating routes, refused below `operate` and audited as `git.<action>` and `git.<action>.done` with targets and path count, never a patch or message. Identical reads within a short time share one run; any change through the hub drops them.
+Force push, aborting a merge, rebase, cherry-pick or revert, and rebasing onto another branch ask whatever `git.confirmSync` says; that setting covers only Pull, Push and Sync. Stage All names the changed paths when there are conflicts, so staging never marks a conflict resolved. Discarding asks.
 
-### Panel
+### Writes never overwrite what changed meanwhile
 
-`GitPanel.tsx`, laid out as VS Code's Source Control view.
+The diff's working-tree side saves through the file explorer's write with the size and time `blob` returned, so a file changed meanwhile is never overwritten; a selected range becomes a patch applied only if the file is unchanged.
 
-- The repository is the focused pane's directory's, kept while a pane without one has the focus; a picker when repositories are nested, with a note when the search for them stopped at its bounds; never another machine's or workspace's. View state is kept per repository (`memory.ts`).
-- Sync, Pull, Push and Fetch never pick a remote silently. `git.autoFetch` is off by default because a fetch runs programs the repository's configuration names without a click.
-- Stage, unstage and discard update optimistically, serialized per repository and reconciled with `status`; Stage All names the changed paths when there are conflicts, so conflicts are not marked resolved. Discarding asks, then closes panes showing those files.
-- Refresh (`state.ts`), without a watcher on the machine: while the repository is shown and the page visible, the page polls `watch`, reads `status` when a token moved and at least periodically (working tree edits move none); activity, including a terminal there ending a command or an agent turn, speeds it up, slow reads push it apart.
+### Followed by push, not by polling every repository
 
-### Graph and diff panes
+The hub follows the union of the repositories its pages show through one `watchStream` per machine, opened with the first and closed with the last (`watch.ts`). Rejected: watchers for every repository on a machine, which waste handles on trees nobody looks at. Where the stream cannot follow a tree (network mounts, Linux trees past the directory budget, a node without `watchStream`) the page polls instead.
 
-- `GraphPane.tsx`: lanes computed in the browser by a pure function (`graph.ts`), since filters and pages change there, testable on its own (`gitGraph.test.ts`); paged commits with badges, search, a branch filter, details (`GraphDetail.tsx`), comparisons and Git Graph's context menus.
-- `DiffPane.tsx`: Monaco's diff editor in modes `worktree` (editable), `staged`, `commit` and `compare`. The working tree side saves through the file explorer's write with the size and time `blob` returned, so a file changed meanwhile is never overwritten. Selected ranges become a unified patch (`patch.ts`) for `applyPatch`, applied only if the file is unchanged.
-- `git.mixedLineEndings` (shared with the explorer's editor): `keep` saves each line with its own ending (`web/src/eol.ts`) and builds range patches from the bytes; `unify` is Monaco's behavior; `readOnly` locks the working tree side.
-- The explorer's colors (`decorations.ts`, `follow.ts`, `summaries.ts`) cover the repositories it shows; its editor's quick diff compares with the index. A repository a shown (expanded) directory is in is watched as the panel's is. One shown only as a collapsed row or inside one (nested in a watched repository, or found by `repos` below a shown folder in none, kept a minute) has its changes counted with `summaries`, 64 a request, one request at a time per machine, every 30 s while the page is visible and on the explorer's Refresh; its row takes the color of a conflict, a change or untracked files, from the count or from a status read before, whichever is newer. A search that stopped at its bounds is said under the explorer's rows. An agent of an earlier release, without `repos` or `summaries` (`bad_params` "unknown action"), is remembered for 10 minutes: no search below folders in none, and the collapsed nested repositories are watched instead.
+### Diff gutter actions are Monaco's
 
-## Alternatives considered
+Stage and Unstage of a change sit in Monaco's own diff gutter beside its Revert, as VS Code places them, through Monaco's menu registry (`web/src/plugins/monaco.ts`). Rejected: widgets of the pane's own, which would sit elsewhere and clash with the AI review's chips and glyphs.
 
-| Alternative | Why not |
-| --- | --- |
-| go-git or libgit2 on machines | Another git with its own gaps (hooks, credential helpers, worktrees, config). |
-| A generic "run git with these arguments" route | Options such as `--upload-pack`, `-c` or `--exec` run programs. |
-| A watcher on machines pushing changes | Needs an owner and limits; polling stops with the view, terminal events say when to look. |
-| Credentials typed into the UI | Secrets would cross the hub; the terminal beside the panel is where git can ask. |
+### The graph's lanes are computed in the browser
 
-## Failure modes
+Filters and pages change there, so lanes are a pure function of the page's commits (`graph.ts`).
 
-- No git: `git_missing`. Missing credentials: `auth_required`. Diverged pull: `diverged`, the toast suggests Pull (Rebase).
-- Conflicts: files under Merge Changes, a banner offers Abort and Continue.
-- A hanging git (hook, slow remote): killed at its timeout or when the browser goes away; slow status backs the polls off.
-- A range patch git refuses: `git_failed`, both sides re-read.
-- Machine offline: polls retry; a failure is never remembered as "no repository".
-- Too many repositories below a folder: the first ones found (shallowest first) show their status and a note under the explorer's rows says so; expanding a folder in no repository searches below it again.
+### Non-goals
 
-## Security
+Interactive rebase, three-way conflict resolution, submodule management, blame.
 
-git runs with the user's permissions, as in a terminal; [SECURITY.md](../../SECURITY.md) ("Git from the browser") lists the guardrails above: fixed argument vectors, literal paths, checked names, no prompts, audited mutating routes, reads that run nothing the repository configures except clean filters (also for a viewer), bounds. `git.autoFetch` is the one way a fetch's configured programs run without a click.
+## Invariants
 
-## Testing
-
-- `backend/features/git/machine.test.ts`, `machine/check.test.ts`, `machine/run.test.ts`: argument checks, every action against real repositories, a fake git for timeouts and limits, hooks, monitor and textconv configuration.
-- `backend/features/git/git.test.ts`: routes, audit, guards.
-- `spec/vectors/git/range-patches.json`, run by `web/src/__tests__/gitPatch.test.ts` and applied with git by `machine.test.ts`; `web/src/__tests__/git*.test.ts` (`gitExplorer.test.ts`: folders of repositories in the explorer, agents of earlier releases), `eol.test.ts`.
+- No run of git takes an option, a program or a configuration from the request.
+- `blob` and `raw` refuse the hub's own state files on its host, as the file routes do (`features/files/guard.ts`), and `raw` is served with `nosniff` and a sandboxing CSP.
+- A failed read (machine offline, busy, timeout) is never remembered as "no repository" (`web/src/plugins/git/state.ts`).
+- Nodes of earlier releases answer `watchStream`, `repos` and `summaries` with `bad_params` "unknown action"; the UI then polls, and watches collapsed nested repositories instead of counting them.

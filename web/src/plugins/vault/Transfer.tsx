@@ -5,8 +5,7 @@
 // (ciphertext) and the passphrases typed, in memory only. Exporting is a
 // bulk release: it asks for the vault's passphrase again.
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
-import { Download, FileUp, X } from 'lucide-react';
+import { Download, FileUp } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { t } from '../../i18n';
 import {
@@ -22,7 +21,7 @@ import {
 } from './api';
 import { StrengthBar, chars, noManager } from './fields';
 import { MAX_FILE, MIN_FILE_PASSPHRASE, closeVaultDialog, exportFileName, saveFile, useVaultDialog } from './dialogs';
-import { useClosable } from '../../dialogClose';
+import { Badge, Dialog, Select, StatusBadge } from '../../ui';
 import './vault.css';
 
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -36,39 +35,16 @@ function namedError(e: unknown): string {
 /** The open dialog, drawn over the page (a status item of the plugin). */
 export function VaultDialogs() {
   const dialog = useVaultDialog((s) => s.dialog);
-  useClosable(closeVaultDialog, !!dialog);
   if (!dialog) return null;
   return dialog.kind === 'export' ? <ExportDialog names={dialog.names} /> : <ImportDialog />;
 }
 
 /** A modal of the vault's. */
 function Modal({ title, wide, children, onSubmit }: { title: string; wide?: boolean; children: ReactNode; onSubmit(): void }) {
-  return createPortal(
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && closeVaultDialog()}>
-      <form
-        className={`modal dialog vault-transfer${wide ? ' wide' : ''}`}
-        role="dialog"
-        aria-label={title}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === 'Escape') closeVaultDialog();
-        }}
-        onSubmit={(e) => {
-          e.preventDefault();
-          onSubmit();
-        }}
-      >
-        <div className="modal-head">
-          <span className="modal-title">{title}</span>
-          <span className="spacer" />
-          <button type="button" className="icon" title={t('dialog.cancel')} aria-label={t('dialog.cancel')} onClick={closeVaultDialog}>
-            <X />
-          </button>
-        </div>
-        {children}
-      </form>
-    </div>,
-    document.body,
+  return (
+    <Dialog title={title} className={`vault-transfer${wide ? ' wide' : ''}`} onCancel={closeVaultDialog} onSubmit={onSubmit}>
+      {children}
+    </Dialog>
   );
 }
 
@@ -299,21 +275,15 @@ function ImportDialog() {
         {anyExists && (
           <label className="vault-import-bulk">
             <span>{t('vault.import.existing')}</span>
-            <select
+            <Select<ImportAction>
               aria-label={t('vault.import.existing')}
-              value=""
-              onChange={(e) => {
-                const a = e.target.value as ImportAction;
-                if (a)
-                  setRows((rs) =>
-                    rs.map((r, i) => (preview.variables[i].exists && !preview.variables[i].invalid ? { ...r, action: a } : r)),
-                  );
-              }}
-            >
-              <option value="">{t('vault.import.existingPick')}</option>
-              <option value="skip">{t('vault.import.action.skip')}</option>
-              <option value="overwrite">{t('vault.import.action.overwrite')}</option>
-            </select>
+              value={undefined}
+              placeholder={t('vault.import.existingPick')}
+              items={(['skip', 'overwrite'] as const).map((a) => ({ value: a, label: t(`vault.import.action.${a}`) }))}
+              onChange={(a) =>
+                setRows((rs) => rs.map((r, i) => (preview.variables[i].exists && !preview.variables[i].invalid ? { ...r, action: a } : r)))
+              }
+            />
           </label>
         )}
         <ul className="vault-import-list">
@@ -324,21 +294,16 @@ function ImportDialog() {
               <li key={i} className={`vault-import-row ${r.action}`} data-name={v.name}>
                 <div className="vault-import-head">
                   <code className="vault-name ellipsis">{v.name}</code>
-                  {v.injectOnly && <span className="tag">{t('vault.injectOnly.badge')}</span>}
-                  {v.exists && <span className="tag warn">{t('vault.import.exists')}</span>}
-                  {v.invalid && <span className="tag danger">{t(`vault.error.${v.invalid}` as 'vault.error.invalid')}</span>}
+                  {v.injectOnly && <Badge>{t('vault.injectOnly.badge')}</Badge>}
+                  {v.exists && <StatusBadge status="attention">{t('vault.import.exists')}</StatusBadge>}
+                  {v.invalid && <StatusBadge status="error">{t(`vault.error.${v.invalid}` as 'vault.error.invalid')}</StatusBadge>}
                   <span className="spacer" />
-                  <select
+                  <Select<ImportAction>
                     aria-label={t('vault.import.action', { name: v.name })}
                     value={r.action}
-                    onChange={(e) => setRow(i, { action: e.target.value as ImportAction })}
-                  >
-                    {actionsOf(v).map((a) => (
-                      <option key={a} value={a}>
-                        {t(`vault.import.action.${a}`)}
-                      </option>
-                    ))}
-                  </select>
+                    items={actionsOf(v).map((a) => ({ value: a, label: t(`vault.import.action.${a}`) }))}
+                    onChange={(a) => setRow(i, { action: a })}
+                  />
                 </div>
                 {r.action === 'rename' && (
                   <input

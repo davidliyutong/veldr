@@ -205,6 +205,45 @@ describe('a permission', () => {
     expect(onOpenFile).toHaveBeenCalledWith('/p/a.txt', undefined);
   });
 
+  it('to change files opens the file at a line its hunks number, and a new file’s at any line', async () => {
+    const s = new FakeSource();
+    s.emit(
+      working(),
+      permission('f2', {
+        kind: 'file',
+        toolCall: {
+          toolCallId: 'e2',
+          title: 'Edit a.txt',
+          kind: 'edit',
+          content: [
+            {
+              type: 'diff',
+              path: '/p/a.txt',
+              oldText: 'two',
+              newText: '2',
+              patch: { format: 'unified', text: '@@ -7,2 +7,2 @@\n one\n-two\n+2' },
+            },
+            { type: 'diff', path: '/p/new.txt', oldText: null, newText: 'x\ny\n' },
+            { type: 'diff', path: '/p/b.txt', oldText: 'a', newText: 'b' },
+          ],
+        },
+      }),
+    );
+    const onOpenFile = vi.fn();
+    await show(s, { onOpenFile });
+    const c = card('f2');
+    const lines = qa('.conv-dl', c);
+    expect(lines.map((l) => l.dataset.line ?? '')).toEqual(['', '7', '8', '8', '1', '2', '', '']);
+    await click(lines[2]);
+    expect(onOpenFile).toHaveBeenLastCalledWith('/p/a.txt', 8);
+    await click(lines[5]);
+    expect(onOpenFile).toHaveBeenLastCalledWith('/p/new.txt', 2);
+    // A fragment's lines are not where they are in the file: no jump.
+    onOpenFile.mockClear();
+    await click(lines[7]);
+    expect(onOpenFile).not.toHaveBeenCalled();
+  });
+
   it('to use a tool shows its input in a few lines, the whole on request; an agent’s own options by their names', async () => {
     const s = new FakeSource();
     s.emit(
@@ -262,7 +301,9 @@ describe('a permission', () => {
 
   it('that waits is told of above the composer, whose button shows it and gives it the keyboard', async () => {
     const s = new FakeSource();
-    s.emit(working(), permission('p1', { kind: 'command' }));
+    // A chat's source says the chat first (ChatSource.subscribe): the
+    // composer's banner is a chat's.
+    s.emit({ seq: next(), t: 'info', chat: { state: 'idle' } }, working(), permission('p1', { kind: 'command' }));
     await show(s);
     const banner = q('.conv-banner')!;
     expect(banner.textContent).toContain(t('conversation.waiting', { agent: 'Claude Code' }));
@@ -527,7 +568,7 @@ describe('questions', () => {
     const fu = q('.conv-followup')!;
     expect(fu).not.toBeNull();
     expect(q('.conv-followup-head', fu)?.textContent).toContain(t('conversation.question.followUp'));
-    expect(qa('.conv-followup-options .conv-badge', fu).map((b) => b.textContent)).toEqual(['Quick', 'Full']);
+    expect(qa('.conv-followup-options .ui-badge', fu).map((b) => b.textContent)).toEqual(['Quick', 'Full']);
     await vi.waitFor(async () => {
       await settle();
       expect(q('.conv-followup-item strong', fu)?.textContent).toBe('benchmarks');
@@ -734,11 +775,11 @@ describe('a subagent’s call', () => {
       },
     );
     await show(s);
-    const row = q('.conv-subagent')!;
+    const row = q('[data-subagent]')!;
     expect(q('.conv-tool-label', row)?.textContent).toBe('Explore');
     expect(q('.conv-subagent-desc', row)?.textContent).toBe('Find the tests');
     expect(q('.conv-subagent-count', row)?.textContent).toBe(t('conversation.subagent.steps', { n: 2 }));
-    expect(q('.conv-spin', row)).not.toBeNull();
+    expect(q('.ui-spinner', row)).not.toBeNull();
     // Closed at first: its items are not drawn.
     expect(q('.conv-tool[data-kind="search"]')).toBeNull();
     await click(q('.conv-toggle', row));
@@ -758,7 +799,7 @@ describe('a subagent’s call', () => {
         content: [{ type: 'content', content: { type: 'text', text: 'Three test files.' } }],
       },
     });
-    expect(q('.conv-spin', row)).toBeNull();
+    expect(q('.ui-spinner', row)).toBeNull();
     expect(row.textContent).toContain('Three test files.');
   });
 });

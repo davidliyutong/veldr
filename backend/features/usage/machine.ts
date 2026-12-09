@@ -3,10 +3,12 @@
 // cost, and answers with numbers only. Actions:
 //
 //   - limits {providers, codexHomes, claudeKeychain, skip, skipLocal,
-//     kimiRefresh}: the accounts with their windows, credits and balances
-//     (machine/limits.ts), the providers asked in parallel within
-//     limitsMs; an ended Kimi Code token renewed first with kimiRefresh
-//     (machine/kimi.ts). Another hub's same request through the same node
+//     kimiRefresh, antigravityCli, force}: the accounts with their windows,
+//     credits and balances (machine/limits.ts), the providers asked in
+//     parallel within limitsMs; an ended Kimi Code token renewed first with
+//     kimiRefresh (machine/kimi.ts); agy run for Antigravity only with
+//     antigravityCli and force (machine/antigravity.ts). Another hub's same
+//     request through the same node
 //     within limitsShareMs gets the same answer: the hubs of a machine ask
 //     the providers about once between them;
 //   - cost {since, tzOffset, codexHomes, providers, prices, recentSince,
@@ -35,7 +37,8 @@ import {
   type UsageTiming,
   type Urls,
 } from './machine/env.ts';
-import { BadKey, limits, setDeepseekKey } from './machine/limits.ts';
+import { sweepKimiTemps } from './machine/kimi.ts';
+import { BadKey, hasDeepseekKeyFile, limits, setDeepseekKey, sweepUsageTemps } from './machine/limits.ts';
 import { validPrices } from './machine/pricing.ts';
 import { CacheWorker } from './machine/cache-worker.ts';
 import { CostScanner } from './machine/scan.ts';
@@ -137,6 +140,7 @@ export function usageMachine(o: UsageMachineOptions = {}) {
       procRoot: o.procRoot ?? '/proc',
       memo,
       signal,
+      log: env.logger,
     });
 
     return {
@@ -180,6 +184,10 @@ export function usageMachine(o: UsageMachineOptions = {}) {
             throw new Fail('failed', 500, 'usage: the key file could not be written');
           }
           return { set: p.key !== '' };
+        },
+
+        async deepseekKeyStatus() {
+          return { saved: await hasDeepseekKeyFile(env.base) };
         },
 
         async session(p, ctx) {
@@ -243,8 +251,14 @@ export function usageMachine(o: UsageMachineOptions = {}) {
       },
 
       /** The cost cache of a data directory no scan saved for the
-       * retention (the feature off there) goes. */
-      housekeep: (when) => scanner.housekeep(when.getTime()),
+       * retention (the feature off there) goes, and orphaned credential
+       * write temp files older than an hour are swept. */
+      housekeep: async (when) => {
+        const nowMs = when.getTime();
+        await scanner.housekeep(nowMs);
+        await sweepUsageTemps(env.base, nowMs);
+        await sweepKimiTemps(env.home, nowMs, undefined, env.environ().KIMI_SHARE_DIR?.trim());
+      },
       close: () => {
         sessions.close();
         resolver.close();

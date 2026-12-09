@@ -55,17 +55,24 @@ vi.mock('../vt/pane', () => ({
 import { TerminalView } from '../components/TerminalView';
 import { markComposerDictationActive, registerComposerDictationTarget, useConversationAiHooks } from '../conversation/aiHooks';
 import { markTerminalDictationActive, registerTerminalDictationTarget, useTerminalAiHooks } from '../term/aiHooks';
-import { useSettings, builtinDefaults } from '../settings';
+import { useSettings, builtinDefaults, type SettingDef } from '../settings';
+import { t } from '../i18n';
+import { useDialog } from '../dialog';
+import { HOLD_MS } from '../ui/HoldButton';
+import { AiAgentPanel } from '../plugins/ai/AgentPanel';
 import { useStore } from '../state/store';
 import { useGitAiHooks } from '../plugins/git/aiHooks';
 import { gitApi } from '../plugins/git/api';
-import * as gitOps from '../plugins/git/ops';
+import '../plugins/git/ops';
+import { GitRepoService, serviceRegistry } from '../plugins/platform';
 import { BatchReviewButton, chunkReviewFiles, loadBatchBlobPair } from '../plugins/ai/BatchReview';
 import { DictationHud } from '../plugins/ai/DictationHud';
 import { useDictation } from '../plugins/ai/dictation';
 import { DiffHunkOverlay, DiffToolbarReview } from '../plugins/ai/DiffReview';
+import { resetDiffReviews } from '../plugins/ai/diffReviews';
 import { extractReviewHunks } from '../plugins/ai/hunks';
 import { AiHostBridge } from '../plugins/ai/HostBridge';
+import { pointAnchor, selectionMenuItems, type SelectionSurface } from '../selectionActions';
 import { COMPLETE_DEFAULTS, createInlineCompleteManager } from '../plugins/ai/inlineComplete';
 import { LocalModelsPanel } from '../plugins/ai/LocalModels';
 import { AiSettingsPage } from '../plugins/ai/SettingsPage';
@@ -171,10 +178,49 @@ afterEach(async () => {
     root.unmount();
   });
   host.remove();
+  resetDiffReviews();
   vi.restoreAllMocks();
 });
 
 describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
+  it("shows how commit messages are written, first after the models, with a language list like translation's", async () => {
+    seedSettings({ 'plugins.ai.enabled': false });
+    const def = (key: string, group: string, order: number, type: SettingDef['type'] = 'string'): SettingDef => ({
+      key,
+      type,
+      default: '',
+      scope: 'app',
+      section: 'ai',
+      group,
+      order,
+    });
+    const defs = [
+      def('ai.commit.format', 'aiCommit', 20, 'enum'),
+      def('ai.commit.instructions', 'aiCommit', 21),
+      def('ai.commit.language', 'aiCommit', 22),
+      def('ai.commit.historyCommits', 'aiCommit', 23, 'number'),
+      def('ai.commit.maxDiffKiB', 'aiCommit', 24, 'number'),
+      def('ai.translate.defaultLanguage', 'aiTranslate', 30),
+    ];
+    const rows = (ds: SettingDef[]) => createElement('div', { className: 'rows' }, ds.map((d) => d.key).join(' '));
+    await act(async () => {
+      root.render(createElement(AiSettingsPage, { defs, rows, viewOnly: false, visit: 0 }));
+    });
+    const headings = [...host.querySelectorAll('h4.settings-group')].map((h) => h.textContent);
+    expect(headings.slice(0, 3)).toEqual([t('settings.group.aiModels'), t('settings.group.aiCommit'), t('settings.group.aiTranslate')]);
+    expect(host.querySelector('.rows')!.textContent).toBe(
+      'ai.commit.format ai.commit.instructions ai.commit.language ai.commit.historyCommits ai.commit.maxDiffKiB',
+    );
+    // The language is chosen from the list, following the interface by default.
+    const Control = aiPlugin.settings!.controls!['ai.commit.language']!;
+    await act(async () => {
+      root.render(createElement(Control, { d: defs[2]!, value: '', disabled: false, onChange: () => {} }));
+    });
+    const picker = host.querySelector<HTMLButtonElement>('.picker-button')!;
+    expect(picker.getAttribute('aria-label')).toBe(t('settings.ai.commit.language'));
+    expect(picker.textContent).toContain(t('ai.lang.follow'));
+  });
+
   it('lists each task with the shared model picker, completion and dictation statistics, and the cache by machine, repository and file', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
       const url = String(input);
@@ -283,10 +329,22 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
         habits = [];
         return new Response(JSON.stringify({ removed: 1 }), { status: 200 });
       }
+      if (url.startsWith('/api/p/ai/dictation/habits/') && init?.method === 'DELETE') {
+        const id = Number(url.split('/').pop());
+        habits = habits.filter((h) => h.id !== id);
+        return new Response(JSON.stringify({ removed: true }), { status: 200 });
+      }
+      if (url === '/api/p/ai/dictation/habits' && init?.method === 'POST') {
+        habits = [{ ...JSON.parse(String(init.body)), at: 3, id: 9 }, ...habits];
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
       if (url === '/api/p/ai/dictation/habits') return new Response(JSON.stringify({ habits, limit: 20, days: 30 }), { status: 200 });
       return new Response('{}', { status: 200 });
     });
-    let habits = [{ surface: 'chat', raw: 'use bun not node', final: 'Use Bun, not Node.', at: 1 }];
+    let habits = [
+      { surface: 'chat', raw: 'say hi', final: 'Say hi.', at: 2, id: 2 },
+      { surface: 'chat', raw: 'use bun not node', final: 'Use Bun, not Node.', at: 1, id: 1 },
+    ];
 
     await act(async () => {
       root.render(createElement(AiSettingsPage, { defs: [], rows: () => null, viewOnly: false, visit: 0 }));
@@ -294,29 +352,60 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
     await flush();
     await flush();
 
-    // Every task has the one picker of Settings › AI; none says why it is off.
-    expect(host.querySelectorAll('.ai-task-row .picker-button').length).toBe(7);
+    // Every task shows a read-only model summary linking to AI Providers › Purposes (no duplicate ModelPicker).
+    expect(host.querySelectorAll('[data-ai-models-summary] .ai-task-row').length).toBe(7);
+    expect(host.querySelectorAll('.ai-task-row .picker-button').length).toBe(0);
     expect(host.textContent).not.toContain('Settings › Plugins');
-    // Completion statistics with the hint they suggest (slow, often superseded).
-    expect(host.textContent).toContain('Median latency');
-    expect(host.textContent).toContain('20%');
-    expect(host.textContent).toContain('choose a smaller model');
-    expect(host.textContent).toContain('raise the delay');
-    // Dictation statistics.
-    expect(host.textContent).toContain('2 min');
-    expect(host.textContent).toContain('Inserted into chats 2');
+    // Settings first; numbers and the cache on tabs of their own.
+    expect(host.textContent).not.toContain('Median latency');
     // Dictation habits: how many, each shown on demand, cleared.
     const habitsRow = host.querySelector('.ai-habits')!;
-    expect(habitsRow.textContent).toContain('1 kept');
+    expect(habitsRow.textContent).toContain('2 kept');
     expect(habitsRow.textContent).toContain('last 20 dictations');
     const show = [...habitsRow.querySelectorAll('button')].find((b) => b.textContent?.includes('Show'))!;
     await act(async () => show.click());
     expect(habitsRow.textContent).toContain('Use Bun, not Node.');
+    // One is forgotten at once, and Undo keeps it again.
+    const forget = habitsRow.querySelector<HTMLButtonElement>(
+      `.ai-habits-list li:first-child button[aria-label="${t('ai.speech.habits.forget')}"]`,
+    )!;
+    await act(async () => forget.click());
+    await flush();
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(habitsRow.textContent).not.toContain('Say hi.');
+    const undo = useStore.getState().toasts.at(-1)!;
+    expect(undo.msg).toBe(t('ai.speech.habits.forgotten'));
+    await act(async () => undo.action!.run());
+    await flush();
+    await flush();
+    expect(habitsRow.textContent).toContain('Say hi.');
     const clearHabits = [...habitsRow.querySelectorAll('button')].find((b) => b.textContent?.includes('Clear'))!;
+    // Clearing asks first.
     await act(async () => clearHabits.click());
+    const req = useDialog.getState().current;
+    expect(req?.kind).toBe('confirm');
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      if (req?.kind === 'confirm') req.resolve(true);
+    });
     await flush();
     expect(host.querySelector('.ai-habits')!.textContent).toContain('None yet');
+    const tab = (v: string) => host.querySelector<HTMLButtonElement>(`[role=tab][data-value="${v}"]`)!;
+    // Statistics, for the period chosen at their top: completion's with the
+    // hints they suggest (slow, often superseded), dictation's.
+    await act(async () => tab('stats').click());
+    await flush();
+    expect(host.querySelector('.ai-stats-range [role=radio][aria-checked=true]')?.getAttribute('data-value')).toBe('30d');
+    expect(host.textContent).toContain('Median latency');
+    expect(host.textContent).toContain('20%');
+    expect(host.textContent).toContain('choose a smaller model');
+    expect(host.textContent).toContain('raise the delay');
+    expect(host.querySelectorAll('.ai-latency-bar').length).toBe(8);
+    expect(host.textContent).toContain('2 min');
+    expect(host.textContent).toContain('Inserted into chats 2');
     // The cache: machine, repository, then its files, each clearable.
+    await act(async () => tab('cache').click());
+    await flush();
     expect(host.textContent).toContain('Build Box');
     const expand = host.querySelector('.ai-cache-repo button[aria-expanded]') as HTMLButtonElement;
     await act(async () => expand.click());
@@ -330,38 +419,43 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
   });
 
   it('UsagePanel AiUsageSummary renders summary and links to AI Settings when AI plugin is enabled', async () => {
+    const prevOpenSettings = useStore.getState().openSettings;
     const openSettingsSpy = vi.fn();
     useStore.setState({ openSettings: openSettingsSpy as never });
-    useUsage.setState({ tab: 'overview', snapshot: { accounts: [], status: {}, machines: {}, updatedAt: 0 } as never, cost: undefined });
-    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-      const url = String(input);
-      if (url.startsWith('/api/p/ai/usage')) {
-        return new Response(
-          JSON.stringify({
-            range: '30d',
-            totals: { requests: 12, inputTokens: 2000, outputTokens: 500, costUsdMicros: 15000, cacheHits: 4 },
-          }),
-          { status: 200 },
-        );
-      }
-      if (url.includes('/cost')) {
-        return new Response(JSON.stringify({ rows: [], machines: {}, weekHours: 40, monthHours: 160 }), { status: 200 });
-      }
-      return new Response(JSON.stringify({ accounts: [], status: {}, machines: {} }), { status: 200 });
-    });
+    try {
+      useUsage.setState({ tab: 'overview', snapshot: { accounts: [], status: {}, machines: {}, updatedAt: 0 } as never, cost: undefined });
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.startsWith('/api/p/ai/usage')) {
+          return new Response(
+            JSON.stringify({
+              range: '30d',
+              totals: { requests: 12, inputTokens: 2000, outputTokens: 500, costUsdMicros: 15000, cacheHits: 4 },
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/cost')) {
+          return new Response(JSON.stringify({ rows: [], machines: {}, weekHours: 40, monthHours: 160 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ accounts: [], status: {}, machines: {} }), { status: 200 });
+      });
 
-    await act(async () => {
-      root.render(createElement(UsagePanel));
-    });
-    await flush();
-    const card = host.querySelector('[data-ai-usage-summary]');
-    expect(card).toBeTruthy();
-    expect(card?.textContent).toContain('12');
-    const link = card!.querySelector('button.link') as HTMLButtonElement;
-    await act(async () => {
-      link.click();
-    });
-    expect(openSettingsSpy).toHaveBeenCalledWith({ page: 'ai' });
+      await act(async () => {
+        root.render(createElement(UsagePanel));
+      });
+      await flush();
+      const card = host.querySelector('[data-ai-usage-summary]');
+      expect(card).toBeTruthy();
+      expect(card?.textContent).toContain('12');
+      const link = card!.querySelector('button.link') as HTMLButtonElement;
+      await act(async () => {
+        link.click();
+      });
+      expect(openSettingsSpy).toHaveBeenCalledWith({ page: 'ai' });
+    } finally {
+      useStore.setState({ openSettings: prevOpenSettings });
+    }
   });
 });
 
@@ -374,10 +468,15 @@ const cacheFilesResponse = () =>
 
 describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file switch reset)', () => {
   it('renders inline review card via changeViewZones, keeps concurrent hunk clicks clean, and drops stale items on edit', async () => {
-    const zones = new Map<string, { afterLineNumber: number; domNode: HTMLElement }>();
+    const allZones = new Map<string, { afterLineNumber: number; domNode: HTMLElement }>();
     let nextZone = 1;
-    const widgets = new Map<string, { getDomNode(): HTMLElement }>();
-    const glyphCalls: unknown[] = [];
+    // The cards' zones, and the hunks' header rows with their chips.
+    const cards = () => [...allZones.values()].filter((z) => !z.domNode.classList.contains('ai-hunk-head'));
+    const chips = () =>
+      [...allZones.values()]
+        .filter((z) => z.domNode.classList.contains('ai-hunk-head'))
+        .sort((a, b) => a.afterLineNumber - b.afterLineNumber)
+        .map((z) => z.domNode.querySelector('button')!);
 
     let lineChanges = [
       { originalStartLineNumber: 2, originalEndLineNumber: 2, modifiedStartLineNumber: 2, modifiedEndLineNumber: 2 },
@@ -388,13 +487,6 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
 
     const modEditor = {
       getModel: () => ({ getValue: () => rightVal }),
-      createDecorationsCollection: (decs: unknown[]) => {
-        glyphCalls.push(decs);
-        return { clear() {} };
-      },
-      onMouseDown: () => ({ dispose() {} }),
-      addContentWidget: (w: { getId(): string; getDomNode(): HTMLElement }) => widgets.set(w.getId(), w),
-      removeContentWidget: (w: { getId(): string }) => widgets.delete(w.getId()),
       changeViewZones: (
         cb: (acc: {
           addZone(z: { afterLineNumber: number; domNode: HTMLElement }): string;
@@ -405,11 +497,11 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
         cb({
           addZone: (z) => {
             const id = `z${nextZone++}`;
-            zones.set(id, z);
+            allZones.set(id, z);
             return id;
           },
           removeZone: (id) => {
-            zones.delete(id);
+            allZones.delete(id);
           },
           layoutZone: () => {},
         });
@@ -430,10 +522,7 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
           public endColumn: number,
         ) {}
       },
-      editor: {
-        MouseTargetType: { GUTTER_GLYPH_MARGIN: 2 },
-        ContentWidgetPositionPreference: { ABOVE: 1, EXACT: 0 },
-      },
+      editor: {},
     };
 
     const resolvers: Array<(res: Response) => void> = [];
@@ -473,10 +562,9 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
       root.render(createElement(DiffHunkOverlay, { ctx: baseCtx }));
     });
     await waitUntil(() => {
-      expect(glyphCalls.length).toBeGreaterThan(0);
-      expect(widgets.size).toBe(2);
+      expect(chips()).toHaveLength(2);
     });
-    const widgetBtns = [...widgets.values()].map((w) => w.getDomNode() as HTMLButtonElement);
+    const widgetBtns = chips();
 
     // Click BOTH hunk Explain buttons concurrently: neither cancels the other, neither sticks on loading.
     await act(async () => {
@@ -516,9 +604,9 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
     });
     // Both inline review cards mounted into Monaco changeViewZones!
     await waitUntil(() => {
-      expect(zones.size).toBe(2);
+      expect(cards()).toHaveLength(2);
     });
-    const zoneTexts = [...zones.values()].map((z) => z.domNode.textContent);
+    const zoneTexts = cards().map((z) => z.domNode.textContent);
     expect(zoneTexts.some((txt) => txt?.includes('Updated A'))).toBe(true);
     expect(zoneTexts.some((txt) => txt?.includes('Updated B'))).toBe(true);
 
@@ -528,31 +616,39 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
       root.render(createElement(DiffHunkOverlay, { ctx: { ...baseCtx, rightText: rightVal, diffVersion: 2 } }));
     });
     await waitUntil(() => {
-      expect(zones.size).toBe(1);
+      expect(cards()).toHaveLength(1);
     });
-    expect([...zones.values()][0]!.domNode.textContent).toContain('Updated B');
+    expect(cards()[0]!.domNode.textContent).toContain('Updated B');
 
     // Reused DiffPane switches to a different file -> all prior zones reset immediately.
     await act(async () => {
       root.render(createElement(DiffHunkOverlay, { ctx: { ...baseCtx, path: 'other.ts', ready: false, diffVersion: 3 } }));
     });
     await waitUntil(() => {
-      expect(zones.size).toBe(0);
+      expect(allZones.size).toBe(0);
     });
   });
 
   it('sends updated rev/rev2 when a reused DiffPane switches revisions for the same path', async () => {
-    const widgets = new Map<string, { getDomNode(): HTMLElement }>();
+    const heads = new Map<string, { domNode: HTMLElement }>();
+    let nextZone = 1;
     const lineChanges = [{ originalStartLineNumber: 2, originalEndLineNumber: 2, modifiedStartLineNumber: 2, modifiedEndLineNumber: 2 }];
     const leftVal = 'a\nold\nc';
     const rightVal = 'a\nnew\nc';
     const modEditor = {
       getModel: () => ({ getValue: () => rightVal }),
-      createDecorationsCollection: () => ({ clear: vi.fn(), set: vi.fn() }),
-      addContentWidget: (w: { getId(): string; getDomNode(): HTMLElement }) => widgets.set(w.getId(), w),
-      removeContentWidget: (w: { getId(): string }) => widgets.delete(w.getId()),
-      onMouseDown: () => ({ dispose: vi.fn() }),
-      changeViewZones: vi.fn(),
+      changeViewZones: (
+        cb: (acc: { addZone(z: { domNode: HTMLElement }): string; removeZone(id: string): void; layoutZone(id: string): void }) => void,
+      ) =>
+        cb({
+          addZone: (z) => {
+            const id = `z${nextZone++}`;
+            if (z.domNode.classList.contains('ai-hunk-head')) heads.set(id, z);
+            return id;
+          },
+          removeZone: (id) => void heads.delete(id),
+          layoutZone: () => {},
+        }),
     };
     const fakeDiffEditor = {
       getLineChanges: () => lineChanges,
@@ -568,10 +664,7 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
           public d: number,
         ) {}
       },
-      editor: {
-        ContentWidgetPositionPreference: { EXACT: 0 },
-        MouseTargetType: { GUTTER_GLYPH_MARGIN: 2 },
-      },
+      editor: {},
     };
     const liveBodies: Array<{ files: Array<{ path: string; rev?: string; rev2?: string }> }> = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
@@ -608,7 +701,7 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
       root.render(createElement(DiffHunkOverlay, { ctx: baseCtx }));
     });
     await waitUntil(() => {
-      expect(widgets.size).toBe(1);
+      expect(heads.size).toBe(1);
     });
 
     // Switch revisions in-place for the same path.
@@ -616,10 +709,10 @@ describe('DiffHunkOverlay (changeViewZones, concurrent clicks, stale drop, file 
       root.render(createElement(DiffHunkOverlay, { ctx: { ...baseCtx, rev: 'ccc3333', rev2: 'ddd4444', diffVersion: 2 } }));
     });
     await waitUntil(() => {
-      expect(widgets.size).toBe(1);
+      expect(heads.size).toBe(1);
     });
 
-    const btn = [...widgets.values()][0]!.getDomNode() as HTMLButtonElement;
+    const btn = [...heads.values()][0]!.domNode.querySelector('button')!;
     await act(async () => {
       btn.click();
     });
@@ -677,7 +770,7 @@ describe('BatchReviewButton (commit loadPair, chunking, misses-only, jump)', () 
     vi.spyOn(gitApi, 'blob').mockImplementation(async (_m, _repo, _path, source) =>
       source === 'head' ? { exists: true, text: 'a\nold\nc\n', size: 8 } : { exists: true, text: 'a\nnew\nc\n', size: 8 },
     );
-    const openDiffSpy = vi.spyOn(gitOps, 'openDiff').mockResolvedValue(undefined as never);
+    const openDiffSpy = vi.spyOn(serviceRegistry.get(GitRepoService)!, 'openDiff').mockResolvedValue(undefined as never);
     const runBodies: Array<Record<string, unknown>> = [];
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
       if (!init?.body) return cacheFilesResponse();
@@ -903,6 +996,32 @@ describe('SpeechClient teardown, SpeechButton, Dictation Escape & HostBridge cle
     expect(useAi.getState().overlay).toBeUndefined();
   });
 
+  it('offers Explain and Translate for text selected outside editors while mounted, opening the card by the selection', async () => {
+    // Requests never answer: the card stays as opened.
+    vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => {}));
+    const at = (surface: SelectionSurface) => ({ surface, anchor: pointAnchor(10, 20) });
+    expect(selectionMenuItems('hello', at('chat'))).toEqual([]);
+    await act(async () => {
+      root.render(createElement(AiHostBridge));
+    });
+    const items = selectionMenuItems('hello', at('chat'));
+    expect(items.map((i) => i.label)).toEqual([t('ai.menu.explain'), t('ai.menu.translate')]);
+    await act(async () => items[1]!.run!());
+    expect(useAi.getState().overlay).toMatchObject({ task: 'translate', text: 'hello', sourceHint: 'chat_message' });
+    expect(useAi.getState().overlay!.anchor!.rect()).toEqual({ left: 10, top: 20, right: 10, bottom: 20 });
+    // A terminal's text is translated as it is; a preview's explanation names its file.
+    await act(async () => selectionMenuItems('ls -la', at('terminal'))[1]!.run!());
+    expect(useAi.getState().overlay).toMatchObject({ task: 'translate', sourceHint: 'text' });
+    await act(async () =>
+      selectionMenuItems('Intro', { ...at('document'), filePath: '/r/README.md', codeLanguage: 'markdown' })[0]!.run!(),
+    );
+    expect(useAi.getState().overlay).toMatchObject({ task: 'explain', filePath: '/r/README.md', codeLanguage: 'markdown' });
+    await act(async () => {
+      root.render(null);
+    });
+    expect(selectionMenuItems('hello', at('chat'))).toEqual([]);
+  });
+
   it('unregisters terminal and composer targets cleanly after mark*Active and preserves dynamic terminal label getter', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(JSON.stringify(fullStatus), { status: 200 }));
     await act(async () => {
@@ -1102,15 +1221,13 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     let nextZone = 1;
     const modEditor = {
       getModel: () => ({ getValue: () => rightVal }),
-      createDecorationsCollection: () => ({ clear: vi.fn(), set: vi.fn() }),
-      addContentWidget: vi.fn(),
-      removeContentWidget: vi.fn(),
-      onMouseDown: () => ({ dispose: vi.fn() }),
       changeViewZones: (cb: (acc: { addZone(z: unknown): string; removeZone(id: string): void; layoutZone(id: string): void }) => void) =>
         cb({
           addZone: (z) => {
             const id = `z${nextZone++}`;
-            zones.set(id, z as { afterLineNumber: number; domNode: HTMLElement });
+            // The cards' zones only (each hunk has a header row too).
+            const zone = z as { afterLineNumber: number; domNode: HTMLElement };
+            if (!zone.domNode.classList.contains('ai-hunk-head')) zones.set(id, zone);
             return id;
           },
           removeZone: (id) => void zones.delete(id),
@@ -1131,10 +1248,7 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
           public d: number,
         ) {}
       },
-      editor: {
-        ContentWidgetPositionPreference: { ABOVE: 1, EXACT: 0 },
-        MouseTargetType: { GUTTER_GLYPH_MARGIN: 2 },
-      },
+      editor: {},
     };
 
     const allHunks = await extractReviewHunks({ path: 'huge.ts', leftText: leftVal, rightText: rightVal });
@@ -1339,8 +1453,7 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
         getVersionId: () => version,
         getLanguageId: () => 'typescript',
         getLineCount: () => 1,
-        getLineMaxColumn: () => line.length + 1,
-        getValueInRange: (r: { startColumn: number; endColumn: number }) => line.slice(r.startColumn - 1, r.endColumn - 1),
+        getLineContent: () => line,
       };
       const pos = { lineNumber: 1, column: line.length + 1 };
       const editor = {
@@ -1386,6 +1499,35 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
       offB?.();
       mgr.dispose();
     }
+  });
+
+  it('asks before removing a local model, naming its size and the purposes set to it', async () => {
+    const calls: Array<{ method: string; url: string }> = [];
+    const installed = { ...fullStatus.models[0], state: 'installed' as const };
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      calls.push({ method: init?.method ?? 'GET', url: String(input) });
+      return new Response(JSON.stringify({ ...fullStatus, models: [installed] }), { status: 200 });
+    });
+    useAi.setState({ status: { ...fullStatus, models: [installed] } as never });
+    useSettings.setState((st) => ({
+      values: { ...st.values, 'purpose.ai.complete': { value: 'local/qwen2.5-coder-1.5b-fim', source: 'user' } } as never,
+    }));
+    await act(async () => {
+      root.render(createElement(LocalModelsPanel, { provider: { id: 'local' } as never, viewOnly: false }));
+    });
+    await flush();
+    const remove = [...host.querySelectorAll<HTMLButtonElement>('[data-model] button')].find((b) => b.textContent?.includes('Remove'))!;
+    await act(async () => remove.click());
+    const ask = useDialog.getState().current;
+    expect(ask).toMatchObject({ kind: 'confirm', danger: true, title: t('ai.models.removeTitle', { model: 'Qwen2.5-Coder 1.5B FIM' }) });
+    expect(ask?.kind === 'confirm' && ask.message).toContain(t('settings.purpose.ai.complete'));
+    // Cancelled, nothing is removed.
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      if (ask?.kind === 'confirm') ask.resolve(false);
+    });
+    await flush();
+    expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/models/'))).toBe(false);
   });
 
   it('renders Hub AI-Runtime install, live WS progress/cancel, remove, bundled, and viewOnly states in LocalModelsPanel and AiSettingsPage', async () => {
@@ -1487,9 +1629,20 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     expect(runtimeCard().textContent).toContain('6.00 MiB');
     const cancelBtn = Array.from(runtimeCard().querySelectorAll('button')).find((b) => b.textContent?.includes('Cancel'))!;
     expect(cancelBtn).toBeTruthy();
+    // A click alone cancels nothing: the download so far would be lost.
     await act(async () => {
       cancelBtn.click();
     });
+    await flush();
+    expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/p/ai/runtime/install')).toBe(false);
+    expect(cancelBtn.title).toBe(t('ai.download.cancelHold'));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await act(async () => void cancelBtn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })));
+      await act(async () => void vi.advanceTimersByTime(HOLD_MS + 10));
+    } finally {
+      vi.useRealTimers();
+    }
     await flush();
     expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/p/ai/runtime/install')).toBe(true);
 
@@ -1508,8 +1661,16 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     });
     const removeBtn = Array.from(runtimeCard().querySelectorAll('button')).find((b) => b.textContent?.includes('Remove'))!;
     expect(removeBtn).toBeTruthy();
+    // Removing asks first, naming the size to download again.
     await act(async () => {
       removeBtn.click();
+    });
+    const ask = useDialog.getState().current;
+    expect(ask).toMatchObject({ kind: 'confirm', danger: true, title: t('ai.runtime.removeTitle') });
+    expect(ask?.kind === 'confirm' && ask.message).toBe(t('ai.runtime.removeBody', { size: '12.00 MiB' }));
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      if (ask?.kind === 'confirm') ask.resolve(true);
     });
     await flush();
     expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/p/ai/runtime')).toBe(true);
@@ -1529,7 +1690,7 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     expect(runtimeCard().textContent).toContain('Bundled');
     expect(runtimeCard().querySelectorAll('button')).toHaveLength(0);
 
-    // 5. AiSettingsPage also renders AI Runtime card and respects viewOnly on Install.
+    // 5. LocalModelsPanel respects viewOnly on Install, and AiSettingsPage does NOT duplicate AiRuntimeCard.
     currentRuntime = {
       platform: 'darwin-arm64',
       supported: true,
@@ -1541,10 +1702,132 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     };
     await act(async () => {
       useAi.setState({ status: { ...fullStatus, runtime: currentRuntime as never } });
-      root.render(createElement(AiSettingsPage, { defs: [], rows: () => null, viewOnly: true, visit: 0 }));
+      root.render(createElement(LocalModelsPanel, { provider: { id: 'local' } as never, viewOnly: true }));
     });
     await flush();
-    const settingsInstallBtn = Array.from(runtimeCard().querySelectorAll('button')).find((b) => b.textContent?.includes('Install'))!;
-    expect(settingsInstallBtn.disabled).toBe(true);
+    const localInstallBtn = Array.from(runtimeCard().querySelectorAll('button')).find((b) => b.textContent?.includes('Install'))!;
+    expect(localInstallBtn.disabled).toBe(true);
+
+    // AiSettingsPage links to AI Providers › Local models instead of rendering a duplicate runtime card.
+    await act(async () => {
+      root.render(createElement(AiSettingsPage, { defs: [], rows: () => null, viewOnly: false, visit: 0 }));
+    });
+    await flush();
+    expect(host.querySelector('[data-ai-runtime]')).toBeNull();
+    const manageRuntimeBtn = Array.from(host.querySelectorAll('button')).find(
+      (b) => b.textContent === t('aiProviders.models.manageRuntime'),
+    )!;
+    expect(manageRuntimeBtn).toBeTruthy();
+    await act(async () => manageRuntimeBtn.click());
+    expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'aiproviders', row: 'provider:local' });
+  });
+
+  it('puts the opt-in switch on the opt-in agent’s page, and says how each agent’s tasks run', async () => {
+    const def = {
+      key: 'ai.allowOptInSubscriptions',
+      type: 'bool' as const,
+      default: false,
+      scope: 'app' as const,
+      section: 'ai',
+      order: 15,
+    };
+    useSettings.setState({
+      loaded: true,
+      defs: [def] as never,
+      values: {
+        'plugins.ai.enabled': { value: true, source: 'global' },
+        'ai.allowOptInSubscriptions': { value: false, source: 'default' },
+      },
+    });
+    const agent = (kind: string) =>
+      ({
+        id: kind,
+        type: 'agent',
+        kind,
+        name: '',
+        enabled: true,
+        visibleModels: [],
+        manualModels: [],
+        caps: ['text'],
+        status: { available: true },
+      }) as never;
+    await act(async () => root.render(createElement(AiAgentPanel, { provider: agent('agy'), viewOnly: false })));
+    expect(host.querySelector('[data-agent-ai="opt_in"] [data-key="ai.allowOptInSubscriptions"] [role="switch"]')).not.toBeNull();
+    await act(async () => root.render(createElement(AiAgentPanel, { provider: agent('claude'), viewOnly: false })));
+    expect(host.querySelector('[data-agent-ai="strict"]')?.textContent).toContain(t('ai.isolation.strict'));
+    expect(host.querySelector('[data-key="ai.allowOptInSubscriptions"]')).toBeNull();
+  });
+
+  it('links to the opt-in agent’s page instead of its switch, and shows isolation tier badges and opt_in_required error text', async () => {
+    useSettings.setState({
+      loaded: true,
+      values: {
+        'plugins.ai.enabled': { value: true, source: 'global' },
+        'purpose.ai.commit': { value: 'claude/', source: 'global' },
+        'purpose.ai.review': { value: 'kimi/', source: 'global' },
+        'purpose.ai.explain': { value: 'agy/', source: 'global' },
+        'ai.allowOptInSubscriptions': { value: false, source: 'default' },
+      },
+    });
+    useAi.setState({
+      status: {
+        ...fullStatus,
+        tasks: {
+          ...fullStatus.tasks,
+          commit: { ready: true, provider: 'claude', providerType: 'agent', isolation: 'strict', model: '', cloud: true },
+          review: { ready: true, provider: 'kimi', providerType: 'agent', isolation: 'ephemeral_home', model: '', cloud: true },
+          explain: {
+            ready: false,
+            provider: 'agy',
+            providerType: 'agent',
+            isolation: 'opt_in',
+            model: '',
+            reason: 'opt_in_required',
+            cloud: true,
+          },
+        },
+      },
+    });
+    const defs = [
+      {
+        key: 'ai.allowOptInSubscriptions',
+        type: 'bool' as const,
+        default: false,
+        scope: 'app' as const,
+        section: 'ai',
+        group: 'aiSubscriptions',
+        order: 15,
+      },
+    ];
+    await act(async () => {
+      root.render(
+        createElement(AiSettingsPage, {
+          defs: defs as never,
+          rows: (ds) =>
+            createElement(
+              'div',
+              { 'data-test-rows': ds.map((d) => d.key).join(',') },
+              ds.map((d) => createElement('span', { key: d.key }, d.key)),
+            ),
+          viewOnly: false,
+          visit: 0,
+        }),
+      );
+    });
+    await flush();
+    // The opt-in switch is on the agent's own page: here a link to it.
+    expect(host.querySelector('[data-test-rows="ai.allowOptInSubscriptions"]')).toBeNull();
+    const openSettings = vi.fn();
+    const prev = useStore.getState().openSettings;
+    useStore.setState({ openSettings: openSettings as never });
+    const link = [...host.querySelectorAll<HTMLButtonElement>('button.link')].find((b) => b.textContent === 'Antigravity')!;
+    await act(async () => link.click());
+    expect(openSettings).toHaveBeenCalledWith({ page: 'aiproviders', row: 'provider:agy' });
+    useStore.setState({ openSettings: prev });
+    expect(host.querySelector('.ai-isolation-badge[data-isolation="strict"]')?.textContent).toBe(t('ai.isolation.strict'));
+    expect(host.querySelector('.ai-isolation-badge[data-isolation="ephemeral_home"]')?.textContent).toBe(t('ai.isolation.ephemeral_home'));
+    expect(host.querySelector('.ai-isolation-badge[data-isolation="opt_in"]')?.textContent).toBe(t('ai.isolation.opt_in'));
+    const explainWhy = host.querySelector('[data-key="purpose.ai.explain"] .ai-task-why')?.textContent ?? '';
+    expect(explainWhy).toContain(t('ai.error.opt_in_required'));
   });
 });

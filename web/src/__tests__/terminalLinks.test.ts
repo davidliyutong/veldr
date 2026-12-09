@@ -1,16 +1,27 @@
 // @vitest-environment jsdom
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // Which URLs of a terminal's output may be opened (terminal/links.ts
 // safeUrl, openLink): absolute http(s) with `//` or mailto, as the browser
-// will resolve them, never on the page's own origin (jsdom's
-// http://localhost:3000) nor on its port under another name of the
-// loopback, which is the same server.
+// will resolve them, never the app's own address (the page's origin,
+// https://<slug>.localhost, and the names below it, under any scheme and
+// port).
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { APP_SLUG } from '../brand';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
-import { linksAround, safeUrl, type RowText } from '../terminal/links';
+import {
+  findFilePaths,
+  formatPathLocation,
+  isLikelyFilePath,
+  linksAround,
+  parseInlineFilePath,
+  parseLocation,
+  safeUrl,
+  type RowText,
+} from '../terminal/links';
 import { openLink } from '../terminal/openLink';
 import * as L from '../term/layout';
 import { useStore } from '../state/store';
@@ -35,20 +46,17 @@ describe('safeUrl', () => {
     ['http:x', false],
     ['https:/x', false],
     ['https:x', false],
-    ['http://localhost:3000/api/m/x/hc/stop', false],
-    ['HTTP://LOCALHOST:3000', false],
-    // The page's server under its other names: any loopback host with the
-    // page's port, under either scheme.
-    ['http://127.0.0.1:3000/api/m/x/hc/stop', false],
-    ['http://[::1]:3000/', false],
-    ['http://127.0.0.2:3000/', false],
-    ['http://127.1:3000/', false],
-    ['http://2130706433:3000/', false],
-    ['http://app.localhost:3000/', false],
-    ['http://[::ffff:127.0.0.1]:3000/', false],
-    ['https://localhost:3000/', false],
-    ['https://127.0.0.1:3000/', false],
-    // Another port is another program, another host another computer.
+    [`https://${APP_SLUG}.localhost/api/m/x/hc/stop`, false],
+    [`HTTPS://${APP_SLUG.toUpperCase()}.LOCALHOST`, false],
+    [`http://${APP_SLUG}.localhost:3000/`, false],
+    [`https://${APP_SLUG}.localhost./`, false],
+    [`https://h1.hub.${APP_SLUG}.localhost/`, false],
+    // No hub listens on the loopback: every port is another program's,
+    // another host another computer.
+    ['http://localhost:3000/api/m/x/hc/stop', true],
+    ['http://127.0.0.1:3000/api/m/x/hc/stop', true],
+    ['https://localhost:3000/', true],
+    ['http://app.localhost:3000/', true],
     ['http://127.0.0.1:3001/', true],
     ['http://127.0.0.1/', true],
     ['http://[::1]:8080/', true],
@@ -81,9 +89,9 @@ describe('openLink', () => {
       'http:/api/x',
       'http:x',
       'https:/x',
-      'http://localhost:3000/api/x',
-      'http://127.0.0.1:3000/api/x',
-      'http://[::1]:3000/api/x',
+      `https://${APP_SLUG}.localhost/api/x`,
+      `http://${APP_SLUG}.localhost:3000/api/x`,
+      `https://h1.hub.${APP_SLUG}.localhost/api/x`,
       'javascript:alert(1)',
     ])
       openLink({ kind: 'url', text }, { m: 'a' });
@@ -302,5 +310,60 @@ describe('linksAround on narrow screens and wrapped rows', () => {
     const tight = [mkRow('│ src/a.ts│', 11), mkRow('│   │      ', 11), mkRow('│ src/b.ts│', 11)];
     expect(linksAround(0, 0, tight.length, (y) => tight[y]).map((l) => l.text)).toEqual(['src/a.ts']);
     expect(linksAround(2, 0, tight.length, (y) => tight[y]).map((l) => l.text)).toEqual(['src/b.ts']);
+  });
+});
+
+describe('reusable file path & location helpers', () => {
+  it('parses line, column and range location suffixes', () => {
+    expect(parseLocation('src/a.ts:42')).toEqual({ path: 'src/a.ts', line: 42, col: undefined });
+    expect(parseLocation('src/a.ts:42:7')).toEqual({ path: 'src/a.ts', line: 42, col: 7 });
+    expect(parseLocation('src/a.ts:10-20')).toEqual({ path: 'src/a.ts', line: 10, col: undefined, endLine: 20 });
+    expect(parseLocation('src/a.ts#L12')).toEqual({ path: 'src/a.ts', line: 12, col: undefined });
+    expect(parseLocation('src/a.ts#L12-L20')).toEqual({ path: 'src/a.ts', line: 12, col: undefined, endLine: 20 });
+    expect(parseLocation('src/a.ts(12,5)')).toEqual({ path: 'src/a.ts', line: 12, col: 5 });
+    expect(formatPathLocation({ path: '/p/a.ts' })).toBe('/p/a.ts');
+    expect(formatPathLocation({ path: '/p/a.ts', line: 12 })).toBe('/p/a.ts:12');
+    expect(formatPathLocation({ path: '/p/a.ts', line: 12, col: 5 })).toBe('/p/a.ts:12:5');
+  });
+
+  it('finds unambiguous file paths in prose with CJK boundaries while rejecting common false positives', () => {
+    const prose =
+      '查看src/foo.ts:42，编辑/abs/path.rs和./README.md以及~/dir/file.py。忽略and/or、yes/no、Cmd/Ctrl、2026/12/05、text/html、/compact、console.log、Node.js、checksum.md5和https://example.com/src/web.ts。';
+    const found = findFilePaths(prose, { mode: 'prose' });
+    expect(found.map((m) => ({ text: m.text, path: m.path, line: m.line }))).toEqual([
+      { text: 'src/foo.ts:42', path: 'src/foo.ts', line: 42 },
+      { text: '/abs/path.rs', path: '/abs/path.rs', line: undefined },
+      { text: './README.md', path: './README.md', line: undefined },
+      { text: '~/dir/file.py', path: '~/dir/file.py', line: undefined },
+    ]);
+    // Respects maxLinks cap.
+    expect(findFilePaths('a/b.ts c/d.ts e/f.ts', { mode: 'prose', maxLinks: 2 })).toHaveLength(2);
+  });
+
+  it('recognizes compiler and Python traceback locations in tool output mode', () => {
+    const out = '  File "/Users/alice/app.py", line 42\n  at render (web/src/ToolCall.tsx:254:12)';
+    const found = findFilePaths(out, { mode: 'output' });
+    expect(found.map((m) => ({ path: m.path, line: m.line, col: m.col }))).toEqual([
+      { path: '/Users/alice/app.py', line: 42, col: undefined },
+      { path: 'web/src/ToolCall.tsx', line: 254, col: 12 },
+    ]);
+  });
+
+  it('parses inline code file paths cleanly and rejects non-paths', () => {
+    expect(parseInlineFilePath('src/foo.ts:42:3')).toEqual({ path: 'src/foo.ts', line: 42, col: 3 });
+    expect(parseInlineFilePath('README.md')).toEqual({ path: 'README.md' });
+    expect(parseInlineFilePath('Makefile:12')).toEqual({ path: 'Makefile', line: 12, col: undefined });
+    expect(parseInlineFilePath('file:///abs/foo.ts#L10-L20')).toEqual({
+      path: '/abs/foo.ts',
+      line: 10,
+      col: undefined,
+      endLine: 20,
+    });
+    expect(parseInlineFilePath('~/dir/file.py')).toEqual({ path: '~/dir/file.py' });
+    for (const bad of ['inline', 'console.log', 'and/or', 'text/html', '/compact', 'const x = 1;', 'https://example.com/a.ts']) {
+      expect(parseInlineFilePath(bad), bad).toBeUndefined();
+    }
+    expect(isLikelyFilePath('2026/12/05', 'prose')).toBe(false);
+    expect(isLikelyFilePath('/abs/path.rs', 'prose')).toBe(true);
   });
 });

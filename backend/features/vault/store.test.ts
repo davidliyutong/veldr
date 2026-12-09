@@ -4,8 +4,9 @@ import { createECDH, randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
+import { deriveSessionVerifyKey, SESSION_VERIFY_KEY_INFO } from '#shared/proto/hublink/verify.ts';
 import { b64, unb64 } from './crypto.ts';
-import { desktopOf, relayKey } from './desktop.ts';
+import { desktopOf, proofMessage, relayKey } from './desktop.ts';
 import { openExport, sealExport } from './exportfile.ts';
 import { checkApp, KIND_DESKTOP, KIND_WEBAUTHN, Store, type Window } from './store.ts';
 import { enclaveKEK, helloKEK, helloKeyName, MAX_DESKTOP_UNLOCKS, prfKEK, type UnlockEntry } from './unlock.ts';
@@ -20,15 +21,15 @@ afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })))
 
 const u = (s: string) => Buffer.from(s, 'base64url');
 const testdata = join(import.meta.dir, 'testdata');
-const about = JSON.parse(readFileSync(join(testdata, 'go-vault.about.json'), 'utf8'));
+const about = JSON.parse(readFileSync(join(testdata, 'vault-v3.about.json'), 'utf8'));
 const FAST = { time: 1, memory: 8 << 10, threads: 1 };
 const WINDOW: Window = { days: 14, autoLockMs: 3600_000 };
 
-/** The Go store's vault (testdata), in a temporary directory, at the time
- * it was made plus ms. */
-function goVault(ms = 0): Store {
+/** The vault of format 3 (testdata), in a temporary directory, at the
+ * time it was made plus ms. */
+function savedVault(ms = 0): Store {
   const path = join(temp(), 'vault.json');
-  copyFileSync(join(testdata, 'go-vault.json'), path);
+  copyFileSync(join(testdata, 'vault-v3.json'), path);
   const now = Date.parse(about.now) + ms;
   return Store.open(path, { kdf: FAST, now: () => new Date(now) });
 }
@@ -54,12 +55,35 @@ describe('vectors', () => {
       expect(d.relay(x.ad + 'x', u(x.relay))).toBeNull();
     }
     expect(desktopOf('')).toBeUndefined();
+
+    // Session-derived verify key vectors for remote hublink sessions (PLAN.md §6.8).
+    const s = r.sessionDerived;
+    expect(s.verifyKeyInfo).toBe(SESSION_VERIFY_KEY_INFO);
+    const derived = deriveSessionVerifyKey(new Uint8Array(Buffer.from(s.handshakeHashHex, 'hex')));
+    expect(derived).toBe(s.verifyKey);
+    expect(relayKey(derived).equals(u(s.relayKey))).toBe(true);
+    const sd = desktopOf(derived)!;
+    const other = desktopOf(r.verifyKey)!;
+    for (const p of s.proofs) {
+      const msg = proofMessage(p.nonce, p.purpose);
+      expect(msg.toString('utf8')).toBe(p.message);
+      const mac = Buffer.from(p.mac, 'hex');
+      expect(sd.proof(msg, mac)).toBe(true);
+      // Reject wrong purpose and wrong session key.
+      expect(sd.proof(proofMessage(p.nonce, { for: p.purpose.for === 'session' ? 'register' : 'session' }), mac)).toBe(false);
+      expect(other.proof(msg, mac)).toBe(false);
+    }
+    for (const x of s.relays) {
+      expect(sd.relay(x.ad, u(x.relay))?.toString()).toBe(x.plaintext);
+      expect(sd.relay(x.ad + 'x', u(x.relay))).toBeNull();
+      expect(other.relay(x.ad, u(x.relay))).toBeNull();
+    }
   });
 });
 
-describe("the Go store's files", () => {
+describe('files an earlier release wrote', () => {
   test('the passphrase opens them: Argon2id, values, guard, exemptions', async () => {
-    const s = goVault();
+    const s = savedVault();
     expect(s.status()).toEqual({ mode: 'passphrase', locked: true, passphraseSet: '2026-11-20T10:00:00.123456789Z' });
     await expect(s.value('GITHUB_TOKEN')).rejects.toMatchObject({ code: 'vault_locked' });
     await expect(s.unlock('wrong passphrase', WINDOW)).rejects.toMatchObject({ code: 'wrong_passphrase', status: 403 });
@@ -72,7 +96,7 @@ describe("the Go store's files", () => {
     expect(s.unlockEntries().map((e) => e.kind)).toEqual(['prf', 'enclave']);
   });
 
-  test('their unlock entries unlock: prf and enclave', async () => {
+  test('its unlock entries unlock: prf and enclave', async () => {
     const w = about.webauthn;
     const prf = s0();
     const e = prf.unlockEntries().find((x) => x.kind === 'prf')!;
@@ -91,27 +115,27 @@ describe("the Go store's files", () => {
     expect(await enc.value('OPENAI_KEY')).toBe(about.values.OPENAI_KEY);
 
     function s0() {
-      return goVault(3600_000);
+      return savedVault(3600_000);
     }
   });
 
   test("an unlock entry opens only within the passphrase's window", async () => {
     const w = about.webauthn;
-    const late = goVault(15 * 86400_000);
+    const late = savedVault(15 * 86400_000);
     const e = late.unlockEntries().find((x) => x.kind === 'prf')!;
     await expect(late.unlockWith(e.id, prfKEK(u(w.prfOutput), u(w.prfSalt)), 14)).rejects.toMatchObject({ code: 'passphrase_due' });
     expect(late.status().locked).toBe(true);
     // The setting shortens the window, never lengthens it.
-    const short = goVault(3 * 86400_000);
+    const short = savedVault(3 * 86400_000);
     await expect(short.unlockWith(e.id, prfKEK(u(w.prfOutput), u(w.prfSalt)), 2)).rejects.toMatchObject({ code: 'passphrase_due' });
-    const before = goVault(-1000);
+    const before = savedVault(-1000);
     await expect(before.unlockWith(e.id, prfKEK(u(w.prfOutput), u(w.prfSalt)), 14)).rejects.toMatchObject({ code: 'passphrase_due' });
     await before.forgetPassphrase();
     expect(before.passphraseDue()).toBeNull();
   });
 
-  test('their export files open, and ours open again', async () => {
-    const b = readFileSync(join(testdata, 'go-export.json'));
+  test('the export file opens, and one sealed now opens again', async () => {
+    const b = readFileSync(join(testdata, 'export-v1.json'));
     await expect(openExport(b, 'wrong passphrase!!')).rejects.toMatchObject({ code: 'file_passphrase' });
     const e = await openExport(b, about.export.passphrase);
     expect(e.variables.map((v) => [v.name, v.value, v.machines, !!v.injectOnly])).toEqual([
@@ -806,5 +830,33 @@ describe('the file changed on disk', () => {
     writeFileSync(path, '{');
     await expect(again.set('C', { value: 'c' })).rejects.toMatchObject({ code: 'vault_changed' });
     expect(readFileSync(path, 'utf8')).toBe('{');
+  });
+
+  test('reloadIfLocked reloads external disk replacements while locked, never while unlocked', async () => {
+    const dir = temp();
+    const path = join(dir, 'vault.json');
+    const backup = join(dir, 'backup.json');
+
+    const writer = Store.open(backup, { kdf: FAST });
+    await writer.setPassphrase('correct horse', WINDOW);
+    await writer.set('FROM_BACKUP', { value: 'restored' });
+    writer.lock();
+
+    const live = Store.open(path, { kdf: FAST });
+    expect(live.status().setup).toBe(true);
+
+    // Locked / setup: external replacement on disk reloads cleanly.
+    writeFileSync(path, readFileSync(backup));
+    expect(await live.reloadIfLocked()).toBe(true);
+    expect(live.list().map((i) => i.name)).toEqual(['FROM_BACKUP']);
+    expect(await live.reloadIfLocked()).toBe(false);
+
+    // Unlocked: external edit is NEVER loaded over an active master key.
+    await live.unlock('correct horse', WINDOW);
+    const edited = JSON.parse(readFileSync(path, 'utf8'));
+    edited.elsewhere = true;
+    writeFileSync(path, JSON.stringify(edited));
+    expect(await live.reloadIfLocked()).toBe(false);
+    await expect(live.set('NEW_VAR', { value: 'x' })).rejects.toMatchObject({ code: 'vault_changed' });
   });
 });

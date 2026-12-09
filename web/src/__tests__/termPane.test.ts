@@ -63,15 +63,20 @@ vi.mock('../vt/atlas', async (actual) => {
 });
 
 import { vtFromBytes, type Vt } from '../vt/module';
+// The desktop app's menu and clipboard toasts (vt/host.ts).
+import '../desktopHosts';
 import { TermPane, type PaneOptions, type TermLink } from '../vt/pane';
 import { Terminal, newFrame } from '../vt/terminal';
 import { noteScroll } from '../vt/scrollMemory';
-import { hexColor } from '../vt/renderer';
+import { cssColor, hexColor } from '../vt/renderer';
 import { appearanceOf } from '../appearance';
 import { getPrefs } from '../prefs';
 import { setPrelude } from '../state/preludes';
 import { draggedPathsText, endPathsDrag, startPathsDrag, takesPaths } from '../pathsDrag';
 import type { AttachOptions, StreamHandler } from '../term/connection';
+import { isItem, useMenu } from '../contextMenu';
+import { registerSelectionAction, type SelectionContext } from '../selectionActions';
+import { t } from '../i18n';
 
 // Node's file system, without its types in the browser project; under jsdom
 // the module's URL is no file's, so the library is found from the web UI's
@@ -90,6 +95,7 @@ class Link implements TermLink {
   handler?: StreamHandler;
   written: string[] = [];
   resized: Array<[number, number]> = [];
+  focused: Array<[number, boolean]> = [];
   detached: number[] = [];
   acked = 0;
   held = false;
@@ -113,17 +119,19 @@ class Link implements TermLink {
   resize(_s: number, cols: number, rows: number) {
     this.resized.push([cols, rows]);
   }
-  focus() {}
+  focus(s: number, focused: boolean) {
+    this.focused.push([s, focused]);
+  }
   detach(s: number) {
     this.detached.push(s);
   }
 }
 
 /** The pane's ResizeObservers, to tell them the pane's size changed. */
-const observers: Array<() => void> = [];
+const observers: Array<(entries?: ResizeObserverEntry[]) => void> = [];
 class FakeResizeObserver {
-  constructor(private readonly cb: () => void) {
-    observers.push(() => this.cb());
+  constructor(private readonly cb: ResizeObserverCallback) {
+    observers.push((entries) => this.cb(entries ?? [], this as unknown as ResizeObserver));
   }
   observe() {}
   disconnect() {}
@@ -282,6 +290,29 @@ describe('a terminal’s pane', () => {
   // A see-through background needs a canvas with an alpha channel: the pane
   // makes another renderer, on another canvas, when it starts or stops being
   // see-through, and keeps it while only the opacity changes.
+  // An agent's preview curtain lies over the terminal inside its host: its
+  // wheel scrolls the curtain, a press in it starts no selection.
+  it('leaves the wheel and presses of a view laid over it to that view', async () => {
+    pane();
+    await loadEmulator();
+    link.handler!.output(enc(NEW_SHELL));
+    await settle(120);
+    const host = document.body.lastElementChild as HTMLElement;
+    const overlay = document.createElement('section');
+    overlay.dataset.termOverlay = '';
+    const inside = document.createElement('p');
+    overlay.append(inside);
+    host.append(overlay);
+    const fire = (target: Element, ev: Event) => (target.dispatchEvent(ev), ev.defaultPrevented);
+    const wheel = () => new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -120 });
+    const press = () => new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    expect(fire(host, wheel())).toBe(true);
+    expect(fire(host, press())).toBe(true);
+    expect(fire(inside, wheel())).toBe(false);
+    expect(fire(inside, press())).toBe(false);
+    expect(fire(inside, new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }))).toBe(false);
+  });
+
   it('draws on a translucent canvas while its background is see-through', async () => {
     const { p } = pane();
     await loadEmulator();
@@ -300,6 +331,94 @@ describe('a terminal’s pane', () => {
       [true, true],
       [false, false],
     ]);
+  });
+
+  // A canvas is sized in whole CSS pixels, the host's box painted to the
+  // nearest device pixels: the strip between them is the terminal's color,
+  // not a hairline of the page's.
+  it('gives its host the background it draws, also one a program sets', async () => {
+    pane();
+    await loadEmulator();
+    link.handler!.output(enc(NEW_SHELL));
+    await settle(120);
+    const host = document.body.lastElementChild as HTMLElement;
+    expect(host.style.getPropertyValue('--term-bg')).toBe(cssColor(hexColor(appearanceOf(getPrefs()).colors.background)));
+    link.handler!.output(enc('\x1b]11;rgb:12/34/56\x1b\\'));
+    await settle(120);
+    expect(host.style.getPropertyValue('--term-bg')).toBe('#123456');
+  });
+
+  // The actions on selected text (selectionActions.ts: the AI assistant's
+  // Explain and Translate) are in the menu of the terminal's text while
+  // something is selected, their result placed at the pointer.
+  it('offers the actions on its selected text in its menu, placed at the pointer', async () => {
+    const runs: Array<[string, SelectionContext]> = [];
+    const off = registerSelectionAction({ id: 'test.translate', label: 'ai.menu.translate', run: (text, at) => runs.push([text, at]) });
+    try {
+      const { p } = pane();
+      await loadEmulator();
+      link.handler!.output(enc(NEW_SHELL + 'echo hello world'));
+      await settle(120);
+      const host = document.body.lastElementChild as HTMLElement;
+      const rightClick = () =>
+        host.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 40, clientY: 8 }));
+      const items = () => (useMenu.getState().menu?.entries ?? []).filter(isItem);
+      rightClick();
+      expect(items().map((i) => i.label)).not.toContain(t('ai.menu.translate'));
+      (p as unknown as { term: Terminal }).term.selectAll();
+      rightClick();
+      items().find((i) => i.label === t('ai.menu.translate'))!.run!();
+      expect(runs).toHaveLength(1);
+      expect(runs[0]![0]).toContain('echo hello world');
+      expect(runs[0]![1].surface).toBe('terminal');
+      expect(runs[0]![1].anchor.rect()).toEqual({ left: 40, top: 8, right: 40, bottom: 8 });
+    } finally {
+      off();
+      useMenu.setState({ menu: undefined });
+    }
+  });
+
+  // Select All and Clear act on this view's emulator: nothing reaches the
+  // program, and Clear is not offered while a full-screen program has the
+  // alternate screen.
+  it('selects all and clears its view from its menu, sending nothing to the program', async () => {
+    try {
+      const { p } = pane();
+      await loadEmulator();
+      link.handler!.output(enc(NEW_SHELL + Array.from({ length: 40 }, (_, i) => `out ${i}\r\n`).join('') + '$ '));
+      await settle(120);
+      const host = document.body.lastElementChild as HTMLElement;
+      const rightClick = () =>
+        host.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2, clientX: 40, clientY: 8 }));
+      const item = (label: string) => (useMenu.getState().menu?.entries ?? []).filter(isItem).find((i) => i.label === label);
+      rightClick();
+      item(t('surface.selectAll'))!.run!();
+      expect(p.selectionText()).toContain('out 0');
+      p.clearSelection();
+      expect(p.term!.hasSelection).toBe(false);
+      if (navigator.platform.startsWith('Mac')) {
+        const ta = host.querySelector('textarea')!;
+        const cmdA = new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', metaKey: true, bubbles: true, cancelable: true });
+        ta.dispatchEvent(cmdA);
+        expect(cmdA.defaultPrevented).toBe(true);
+        expect(p.selectionText()).toContain('out 0');
+        expect(link.written).toEqual([]);
+        p.clearSelection();
+      }
+      rightClick();
+      item(t('surface.clear'))!.run!();
+      await settle(20);
+      expect(p.term!.scrollbar().total).toBe(p.term!.rows);
+      expect(lines(p.term!).filter(Boolean)).toEqual(['$']);
+      expect(p.term!.hasSelection).toBe(false);
+      link.handler!.output(enc('\x1b[?1049h'));
+      await settle(20);
+      rightClick();
+      expect(item(t('surface.clear'))).toBeUndefined();
+      expect(link.written).toEqual([]);
+    } finally {
+      useMenu.setState({ menu: undefined });
+    }
   });
 
   describe('with a prelude', () => {
@@ -1037,6 +1156,112 @@ describe('a terminal’s pane', () => {
         { y: 0, from: 0, to: 9 },
         { y: 1, from: 0, to: 4 },
       ]);
+    });
+  });
+
+  describe('focus-to-seen and Canvas 2D physical backing store', () => {
+    it('tracks document.hasFocus() and window focus/blur so done turns are never stranded in Inbox', async () => {
+      let winFocused = false;
+      vi.spyOn(document, 'hasFocus').mockImplementation(() => winFocused);
+
+      const { p } = pane();
+      await loadEmulator();
+      expect(link.focused).toEqual([]);
+
+      // Focusing textarea while window is unfocused does NOT claim focus on the stream.
+      p.focus();
+      expect(link.focused).toEqual([]);
+
+      // Window regains focus while textarea is activeElement -> reports focus(stream, true).
+      winFocused = true;
+      window.dispatchEvent(new Event('focus'));
+      expect(link.focused).toEqual([[1, true]]);
+
+      // Window blurs while textarea remains document.activeElement -> reports focus(stream, false).
+      winFocused = false;
+      window.dispatchEvent(new Event('blur'));
+      expect(link.focused).toEqual([
+        [1, true],
+        [1, false],
+      ]);
+
+      // Window regains focus -> reports focus(stream, true) again so finished turns clear.
+      winFocused = true;
+      window.dispatchEvent(new Event('focus'));
+      expect(link.focused).toEqual([
+        [1, true],
+        [1, false],
+        [1, true],
+      ]);
+
+      // Explicitly calling focus() while already focused flushes focus(stream, true) to the hub.
+      p.focus();
+      expect(link.focused).toEqual([
+        [1, true],
+        [1, false],
+        [1, true],
+        [1, true],
+      ]);
+    });
+
+    it('flushes focus(stream, true) when a stream attaches or reconnects while already focused', async () => {
+      let connection: (up: boolean) => void = () => {};
+      const onConnection = (fn: (up: boolean) => void) => ((connection = fn), () => {});
+      vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+
+      link.held = true;
+      const { p } = pane(800, 400, { onConnection });
+      // Focus before stream attaches.
+      p.focus();
+      await loadEmulator();
+      expect(link.focused).toEqual([]);
+
+      // Stream attaches -> flushes focus(1, true).
+      link.held = false;
+      link.release!();
+      await settle();
+      expect(link.focused).toEqual([[1, true]]);
+
+      // Stream drops and reconnects while still focused -> flushes focus(1, true) again.
+      link.handler!.closed('disconnected');
+      connection(true);
+      await settle();
+      expect(link.focused).toEqual([
+        [1, true],
+        [1, true],
+      ]);
+    });
+
+    it('sizes Canvas 2D fallback backing store from devicePixelContentBoxSize and fills host at 100% CSS', async () => {
+      Object.defineProperty(window, 'devicePixelRatio', { value: 1.25, configurable: true });
+      const { size } = pane(500, 300, { standalone: true });
+      const host = document.body.lastElementChild as HTMLElement;
+      const canvas = host.querySelector('canvas')!;
+      vi.spyOn(host, 'getBoundingClientRect').mockReturnValue({
+        left: 0,
+        top: 0,
+        right: 500.4,
+        bottom: 300.4,
+        width: 500.4,
+        height: 300.4,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      await loadEmulator();
+
+      // Without devicePixelContentBoxSize: uses Math.round(rect * dpr) = 626x376 (not truncated clientWidth * dpr = 625x375),
+      // and styles canvas at 100% rather than fractional px.
+      expect(renderers.at(-1)?.size).toEqual([626, 376]);
+      expect(canvas.style.width).toBe('100%');
+      expect(canvas.style.height).toBe('100%');
+
+      // With devicePixelContentBoxSize delivered by ResizeObserver: uses exact physical device pixels.
+      observers.forEach((f) => f([{ devicePixelContentBoxSize: [{ inlineSize: 627, blockSize: 377 }] } as unknown as ResizeObserverEntry]));
+      expect(renderers.at(-1)?.size).toEqual([627, 377]);
+      expect(canvas.style.width).toBe('100%');
+      expect(canvas.style.height).toBe('100%');
+      void size;
     });
   });
 });

@@ -1,5 +1,5 @@
 {"event":{"t":"notice","method":"_veldr/imported","params":{"lossy":true}}}
-{"event":{"t":"info","chat":{"id":"","kind":"","title":"Reply with the word hi","cwd":"","sessionId":"","state":"","status":"","created":"0001-01-01T00:00:00Z","updated":"0001-01-01T00:00:00Z","seq":0,"seen":0,"capabilities":{"images":false,"compact":false,"queue":false,"plan":false,"questions":false,"effort":false,"model":false,"cancelQueued":false}}}}
+{"event":{"t":"info","chat":{"title":"Reply with the word hi"}}}
 {"event":{"t":"user","content":[{"type":"text","text":"Reply with the word hi"}]}}
 {"event":{"t":"turn","state":"start"}}
 {"event":{"t":"update","item":"h-t-2","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"I need respond to user \"Reply with the word hi\". I'll respond with exactly hi likely. Should consider system reminders no tools dynamic etc irrelevant. Respond just hi. Should not include anything else. Ensure word hi lowercase."}}}}
@@ -22,4 +22,4 @@
 {"event":{"t":"update","item":"h-t-11","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"I need answer latest user image question one word. Should inspect provided image mentally: small 8x8? It shows red square with perhaps tiny green/brown corner? User asks what color image one word. I'll answer red. No tools needed. Should ignore previous interrupted count request due latest message continues? The reminder says previous turn interrupted before completion; next message continues conversation. User now asks image. Answer Red perhaps one word. Should use exact color red. Image appears red. Respond \"Red\"."}}}}
 {"event":{"t":"update","item":"h-m-12","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Red"}}}}
 {"event":{"t":"turn","state":"end","stopReason":"end_turn"}}
-{"chat":{"id":"","kind":"","title":"","cwd":"","sessionId":"","state":"","status":"","created":"0001-01-01T00:00:00Z","updated":"0001-01-01T00:00:00Z","seq":0,"seen":0,"capabilities":{"images":false,"compact":false,"queue":false,"plan":false,"questions":false,"effort":false,"model":false,"cancelQueued":false}}}
+{"chat":{"id":"","kind":"","title":"","cwd":"","sessionId":"","state":"","status":"","created":"","updated":"","seq":0,"seen":0,"capabilities":{"images":false,"compact":false,"queue":false,"plan":false,"questions":false,"effort":false,"model":false,"cancelQueued":false}}}

@@ -3,6 +3,7 @@
 // validators, so the editor and the browser's cache know a file that did
 // not change; a content type that never makes a file an active document
 // of the UI's origin.
+import { posix } from 'node:path';
 import { getMimeType } from 'hono/utils/mime';
 import { Op, type Stat } from '#shared/proto/agentproto/index.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -10,7 +11,6 @@ import { breakableResponse } from '#kernel/http/breakable.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import { AgentError, closeStream } from '#kernel/machines/transport/session.ts';
 import { agentBody, type Transfer } from './body.ts';
-import { baseName } from './names.ts';
 
 /** Keeps a file opened as a document from running script on the origin. */
 export const FILE_CSP = "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox";
@@ -55,8 +55,8 @@ export function contentType(name: string): string {
   return t;
 }
 
-/** An integer as Go's strconv.ParseInt reads it (a sign, digits). */
-const INT = /^[+-]?\d+$/;
+/** A position in a Range header: digits. */
+const INT = /^\d+$/;
 
 /** The one range of a Range header within a file of size bytes: its start
  * and length, the end clamped to the file; null for anything else (several
@@ -88,9 +88,8 @@ export function parseRange(h: string, size: number): { start: number; length: nu
 const TSPECIALS = '()<>@,;:\\"/[]?=';
 const isToken = (s: string) => s !== '' && [...s].every((c) => c > ' ' && c < '\x7f' && !TSPECIALS.includes(c));
 
-/** A Content-Disposition that saves the answer as name, as Go's
- * mime.FormatMediaType writes it: a token as it is, other ASCII quoted,
- * anything else in RFC 2231's encoding. */
+/** A Content-Disposition that saves the answer as name: a token as it is,
+ * other ASCII quoted, anything else in RFC 2231's encoding. */
 export function attachment(name: string): string {
   if ([...name].some((c) => (c < ' ' || c > '~') && c !== '\t')) {
     let enc = '';
@@ -107,9 +106,6 @@ export function attachment(name: string): string {
   return `attachment; filename="${name.replace(/["\\]/g, '\\$&')}"`;
 }
 
-/** Go's %x of an integer. */
-const hex = (n: number) => (n < 0 ? `-${(-n).toString(16)}` : n.toString(16));
-
 /** A failure of a transfer, with the code the downloads panel shows for
  * it. Its answer is plain text (plainErrors): the editor shows it. */
 export class TransferFail extends Fail {
@@ -125,7 +121,7 @@ export const failCode = (e: unknown): string => (e instanceof Fail && e.code ===
 /** Builds standard security, caching and content-type headers for a served file. */
 function fileHeaders(st: Stat, download: boolean): { headers: Headers; etag: string } {
   const path = st.path ?? '';
-  const etag = `W/"${hex(st.size)}-${hex(st.mtime)}"`;
+  const etag = `W/"${st.size.toString(16)}-${st.mtime.toString(16)}"`;
   const h = new Headers({
     ETag: etag,
     'Last-Modified': new Date(st.mtime).toUTCString(),
@@ -137,7 +133,7 @@ function fileHeaders(st: Stat, download: boolean): { headers: Headers; etag: str
   h.set('Content-Type', ctype);
   // The browser's PDF viewer refuses sandboxed documents.
   if (ctype !== 'application/pdf') h.set('Content-Security-Policy', FILE_CSP);
-  if (download) h.set('Content-Disposition', attachment(baseName(path)));
+  if (download) h.set('Content-Disposition', attachment(posix.basename(path)));
   return { headers: h, etag };
 }
 
@@ -219,6 +215,7 @@ export async function serveFileDirect(
   } catch (e) {
     if (e instanceof AgentError && e.reply) {
       if (e.reply.code === 'too_large') throw new Fail('too_large', 413, 'file too large');
+      // A node of v0.6 says is_dir in its text only.
       if (e.reply.code === 'is_dir' || e.reply.error?.includes('is a directory')) throw new Fail('is_dir', 400, 'is a directory');
     }
     throw new Fail('stat', statusOf(e), (e as Error).message);

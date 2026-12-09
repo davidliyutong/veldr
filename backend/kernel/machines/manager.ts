@@ -6,6 +6,7 @@ import { Fail, unknownMachine } from '../fail.ts';
 import { Machine, type Dialer, type StreamHandler, type Timing } from './machine.ts';
 import type { Registry } from './registry.ts';
 import { LOCAL_ID, sortByOrder, validTarget, type Spec, type State } from './spec.ts';
+import type { Session } from './transport/session.ts';
 
 /** An event an agent reports for its machine (agent detection), passed on
  * to the pages. */
@@ -23,6 +24,10 @@ export interface MachinesOptions {
   timing?: Partial<Timing>;
   /** How long removing a machine waits for its session to end. */
   removeWaitMs?: number;
+  /** Optional asynchronous transport upgrade hook (e.g. SSH+Yamux -> QUIC),
+   * invoked when an SSH machine transitions to ready with transport 'yamux'.
+   * Returning a Session triggers a hitless Machine.upgradeSession(next). */
+  upgradeTransport?: (spec: Spec, session: Session, sshConn: string, signal: AbortSignal) => Promise<Session | null>;
 }
 
 export interface MachinesListener {
@@ -39,6 +44,13 @@ export class Machines {
   private streams: StreamHandler | undefined;
   private signal: AbortSignal | null = null;
   private readonly running = new Set<Promise<void>>();
+  private readonly machineSignals = new Map<string, AbortSignal>();
+  private readonly upgradeAttempted = new WeakSet<Session>();
+  /** Signs an ssh machine in with a secret its user saved, once: what the
+   * dial of the host asks when ssh could not authenticate without the user
+   * (the machines feature sets it; features/machines/sshlogin.ts). Whether
+   * ssh authenticated, so that the dial is worth another try. */
+  storedLogin: ((spec: Spec, signal: AbortSignal) => Promise<boolean>) | undefined;
 
   constructor(o: MachinesOptions) {
     this.o = o;
@@ -57,7 +69,12 @@ export class Machines {
       timing: this.o.timing,
       streams: () => this.streams,
       publish: (st) => {
-        if (this.byId.get(st.id) === m) for (const l of this.listeners) l.state?.(st);
+        if (this.byId.get(st.id) === m) {
+          for (const l of this.listeners) l.state?.(st);
+          if (this.o.upgradeTransport && st.kind === 'ssh' && st.status === 'ready' && st.transport === 'yamux') {
+            this.maybeUpgradeTransport(m);
+          }
+        }
       },
     });
     return m;
@@ -83,9 +100,11 @@ export class Machines {
     const parent = this.signal;
     const stop = () => ac.abort();
     parent.addEventListener('abort', stop, { once: true });
+    this.machineSignals.set(m.id, ac.signal);
     const done = m.run(ac.signal).catch((e) => this.o.logger(`machine ${m.label}: ${(e as Error).message}`));
     const tracked = done.finally(() => {
       parent.removeEventListener('abort', stop);
+      if (this.machineSignals.get(m.id) === ac.signal) this.machineSignals.delete(m.id);
       this.running.delete(tracked);
     });
     this.running.add(tracked);
@@ -97,6 +116,47 @@ export class Machines {
       clearTimeout(timer);
       if (late) this.o.logger(`machine ${m.label}: session did not end within ${wait / 1000}s`);
     });
+  }
+
+  private maybeUpgradeTransport(m: Machine): void {
+    const hook = this.o.upgradeTransport;
+    if (!hook || !m.connected) return;
+    const sess = m.live();
+    if (sess.closed || sess.transport !== 'yamux' || this.upgradeAttempted.has(sess)) return;
+    this.upgradeAttempted.add(sess);
+
+    const spec = m.spec();
+    const sshConn = m.sshConnection;
+    const machineSignal = this.machineSignals.get(m.id);
+    if (machineSignal?.aborted || this.signal?.aborted) return;
+
+    const ac = new AbortController();
+    const onAbort = () => ac.abort();
+    machineSignal?.addEventListener('abort', onAbort, { once: true });
+    this.signal?.addEventListener('abort', onAbort, { once: true });
+    void sess.done().then(onAbort);
+
+    void (async () => {
+      try {
+        // Yield past Machine.hello() -> Machine.serve() handoff setup so
+        // upgradeSession() is active even if hook resolves synchronously.
+        await Promise.resolve();
+        await Promise.resolve();
+        if (ac.signal.aborted || this.byId.get(m.id) !== m || !m.connected || m.live() !== sess) return;
+        const next = await hook(spec, sess, sshConn, ac.signal);
+        if (!next) return;
+        if (ac.signal.aborted || this.byId.get(m.id) !== m || !m.connected || m.live() !== sess) {
+          next.close();
+          return;
+        }
+        if (!m.upgradeSession(next)) next.close();
+      } catch (e) {
+        if (!ac.signal.aborted) this.o.logger(`machine ${m.label}: transport upgrade skipped: ${(e as Error).message}`);
+      } finally {
+        machineSignal?.removeEventListener('abort', onAbort);
+        this.signal?.removeEventListener('abort', onAbort);
+      }
+    })();
   }
 
   get(id: string): Machine | undefined {

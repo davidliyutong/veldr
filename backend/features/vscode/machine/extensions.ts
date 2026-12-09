@@ -2,11 +2,9 @@
 // defaults, each a VSIX the hub uploads (or an extension's id), installed
 // by code-server's own installer into the instance's extensions directory,
 // and the markers by which the hubs remember what they installed there.
-import { randomBytes } from 'node:crypto';
 import { mkdir, open, rm, stat, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { posix } from 'node:path';
-import { SLUG } from '#shared/lib/brand.ts';
+import { staged } from '#machine/artifacts.ts';
 import { dirArgs } from './server.ts';
 import type { Layout } from './layout.ts';
 import { lastN, run, runError } from './process.ts';
@@ -17,9 +15,13 @@ export const MAX_VSIX = 512 << 20;
 export const INSTALL_EXT_MS = 5 * 60_000;
 
 /** Writes a VSIX's chunks to a temporary file (the installer reads it by
- * name), at most MAX_VSIX bytes. */
-async function stageVSIX(chunks: AsyncIterable<Buffer>, max: number): Promise<string> {
-  const file = posix.join(tmpdir(), `${SLUG}-${randomBytes(6).toString('hex')}.vsix`);
+ * name, which ends in .vsix), at most MAX_VSIX bytes: staged beside the
+ * releases as an upload of one is, where the releases' retention removes
+ * it a day later when a node that ended while it installed left it
+ * (release.ts pruneReleases). */
+async function stageVSIX(l: Layout, chunks: AsyncIterable<Buffer>, max: number): Promise<string> {
+  await mkdir(l.root, { recursive: true, mode: 0o755 });
+  const file = `${staged(l, 'upload')}.vsix`;
   const fh = await open(file, 'wx', 0o600);
   try {
     let n = 0;
@@ -54,7 +56,7 @@ export async function installExtensions(
 ): Promise<string> {
   let file = '';
   try {
-    if (o.vsix) file = await stageVSIX(o.vsix, o.maxVSIX ?? MAX_VSIX);
+    if (o.vsix) file = await stageVSIX(l, o.vsix, o.maxVSIX ?? MAX_VSIX);
     const targets = [...(file ? [file] : []), ...o.ids];
     if (targets.length === 0) throw new Error('nothing to install');
     const args = [...dirArgs(l), ...targets.flatMap((t) => ['--install-extension', t]), '--force'];

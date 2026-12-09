@@ -3,9 +3,11 @@
 # for every supported platform and packages them into dist/release/ with
 # SHA256SUMS.
 #
-# Fetches and verifies the pinned native submodules (vt, encoder, gpupick,
-# gui-helper via backend/scripts/fetch-deps.ts) and herdr-core (via
-# backend/scripts/fetch-hc.ts), builds the web UI and the VS Code bridge
+# Fetches and verifies the pinned native submodules (vt and encoder via
+# backend/scripts/fetch-deps.ts) and herdr-core (via
+# backend/scripts/fetch-hc.ts), builds the helpers of native/
+# (native/build.sh; SKIP_NATIVE=1 takes dist/native as it is, still checked
+# against its SHA256SUMS), builds the web UI and the VS Code bridge
 # extension, compiles full-featured Bun binaries with every payload
 # embedded (including both Linux video encoders in every hub binary), and
 # packages dist/release/<slug>-<platform>.tar.gz + dist/release/SHA256SUMS.
@@ -44,8 +46,12 @@ bun_target() {
 }
 for p in $TARGETS; do bun_target "$p" >/dev/null; done
 
-echo "==> native submodules (vt, encoder, gpupick, gui-helper)"
+echo "==> native submodules (vt, encoder)"
 bun backend/scripts/fetch-deps.ts
+if [[ -z "${SKIP_NATIVE:-}" ]]; then
+  echo "==> native helpers (native/build.sh)"
+  native/build.sh release
+fi
 
 if [[ -z "${SKIP_WEB:-}" ]]; then
   echo "==> web"
@@ -76,8 +82,8 @@ for p in $TARGETS; do
   [[ $os == windows ]] && exe=.exe
   out=dist/${SLUG}-$os-$arch$exe
   bun backend/scripts/build.ts --out "$out" --target "$(bun_target "$p")" --version "$VERSION" \
-    --web web/dist --hc dist/machines-hc --release-url "$RELEASE_URL" --ext "$PAYLOAD/ext" \
-    --encoder dist/deps/encoder --gui dist/deps/gui-helper --gpupick dist/deps/gpupick >/dev/null
+    --hc dist/machines-hc --release-url "$RELEASE_URL" --ext "$PAYLOAD/ext" \
+    --encoder dist/deps/encoder --native dist/native >/dev/null
   echo "    $out $(du -h "$out" | cut -f1)"
 done
 

@@ -1,85 +1,183 @@
-// The channels between the shell and its main window's page; the page's side
-// is DesktopShell in web/src/shell.ts, which the preload implements. The
-// last two are every app frame's (frames.ts).
+// The channels between the shell and its app windows; every desktopShell
+// channel is derived from web/src/host/contract.ts (HOST_ENDPOINTS). The last
+// two are every app frame's hub channel shim (frames.ts).
+import { HOST_ENDPOINTS } from '../../web/src/host/contract';
 
 export const channels = {
   /** shell → page: the command of a menu item chosen. */
-  command: 'desktop:command',
+  command: HOST_ENDPOINTS['menu.command'].channel,
   /** shell → page: folders opened with the app (OpenedFolders). */
-  openFolders: 'desktop:open-folders',
+  openFolders: HOST_ENDPOINTS['folderQueue.open'].channel,
   /** page → shell: whether the page takes opened folders. */
-  foldersWanted: 'desktop:folders-wanted',
+  foldersWanted: HOST_ENDPOINTS['folderQueue.wanted'].channel,
   /** page → shell: the commands that cannot run now, whose menu items are
    * disabled. */
-  menuState: 'desktop:menu-state',
+  menuState: HOST_ENDPOINTS['menu.setDisabled'].channel,
   /** page → shell (macOS): open System Settings at Full Disk Access. */
-  openFullDiskAccess: 'desktop:open-full-disk-access',
+  openFullDiskAccess: HOST_ENDPOINTS['fullDiskAccess.open'].channel,
   /** page → shell (macOS): show the local terminal core's executable in
    * Finder. */
-  revealTerminalCore: 'desktop:reveal-terminal-core',
+  revealTerminalCore: HOST_ENDPOINTS['fullDiskAccess.revealTerminalCore'].channel,
   /** page → shell (macOS): quit and open the app again. */
-  relaunch: 'desktop:relaunch',
+  relaunch: HOST_ENDPOINTS['fullDiskAccess.relaunch'].channel,
   /** page → shell (macOS): one tick of the trackpad's haptic feedback, a
    * step of a swipe through the sidebar's tools or the tabs (haptics.ts). */
-  haptic: 'desktop:haptic',
+  haptic: HOST_ENDPOINTS['haptics.tick'].channel,
   /** page → shell: how many panes have unsaved changes (an integer). */
-  unsaved: 'desktop:unsaved',
+  unsaved: HOST_ENDPOINTS['closeConfirm.setUnsaved'].channel,
   /** shell → page: the main window is closing while panes have unsaved
    * changes; the page asks the user. */
-  closeRequest: 'desktop:close-request',
+  closeRequest: HOST_ENDPOINTS['closeConfirm.request'].channel,
   /** page → shell: the answer (closeGuard.ts CloseAnswer). */
-  closeAnswer: 'desktop:close-answer',
+  closeAnswer: HOST_ENDPOINTS['closeConfirm.answer'].channel,
   /** page → shell, answered: which system prompt proves the user is there
    * ('touchid', 'hello' or null). */
-  verifyAvailable: 'desktop:verify-available',
+  verifyAvailable: HOST_ENDPOINTS['vault.available'].channel,
   /** page → shell, answered: a nonce (a string) to prove; the proof's MAC
    * or null. */
-  verifyProve: 'desktop:verify-prove',
+  verifyProve: HOST_ENDPOINTS['vault.prove'].channel,
   /** page → shell, answered: whether this install can keep a key that
    * unlocks the vault (a boolean). */
-  verifyCanUnlock: 'desktop:verify-can-unlock',
+  verifyCanUnlock: HOST_ENDPOINTS['vault.canUnlock'].channel,
   /** page → shell, answered: a session nonce (a string) of a locked vault;
    * {id, relay} of this install's unlock entry, 'none' when this install
    * has none, or null. */
-  verifyUnlock: 'desktop:verify-unlock',
+  verifyUnlock: HOST_ENDPOINTS['vault.unlock'].channel,
   /** page → shell, answered: a register nonce (a string); {mac, relay}
    * with this install's new unlock key, or null. */
-  verifyEnroll: 'desktop:verify-enroll',
+  verifyEnroll: HOST_ENDPOINTS['vault.enroll'].channel,
   /** page → shell, answered: what the app's processes use now
-   * (ProcessUsage[] of web/src/shell.ts), for the settings' Performance page. */
-  metrics: 'desktop:metrics',
-  /** shell → page: the address a page in a browser pane's webview opened in
-   * a window of its own (a URL string); the page shows it in a new tab. */
-  browserOpen: 'desktop:browser-open',
-  /** shell → page: Cmd or Alt let go in a browser pane's webview ('Meta' or
-   * 'Alt'), whose keys the page does not get: the release a swipe waits for
-   * (web/src/swipe.ts). */
-  browserKeyUp: 'desktop:browser-key-up',
+   * (ProcessUsage[] of web/src/host/contract.ts), for the settings' Performance page. */
+  metrics: HOST_ENDPOINTS['metrics.sample'].channel,
+  /** shell → page: Cmd or Alt let go in a browser view ('Meta' or 'Alt'),
+   * whose keys the page does not get: the release a swipe/push-to-talk waits for. */
+  browserKeyUp: HOST_ENDPOINTS['browser.keyUp'].channel,
+  /** page → shell, answered: register a native browser WebContentsView. */
+  browserCreate: HOST_ENDPOINTS['browser.create'].channel,
+  /** page → shell: position/hide a native browser WebContentsView. */
+  browserPlace: HOST_ENDPOINTS['browser.place'].channel,
+  /** page → shell, answered: navigate an existing browser view. */
+  browserNavigate: HOST_ENDPOINTS['browser.navigate'].channel,
+  /** page → shell: navigate back in a browser view. */
+  browserGoBack: HOST_ENDPOINTS['browser.goBack'].channel,
+  /** page → shell: navigate forward in a browser view. */
+  browserGoForward: HOST_ENDPOINTS['browser.goForward'].channel,
+  /** page → shell: reload a browser view. */
+  browserReload: HOST_ENDPOINTS['browser.reload'].channel,
+  /** page → shell: stop loading a browser view. */
+  browserStop: HOST_ENDPOINTS['browser.stop'].channel,
+  /** page → shell, answered: open detached DevTools for an owned browser view. */
+  browserDevtools: HOST_ENDPOINTS['browser.devtools'].channel,
+  /** page → shell: register up to 64 app shortcuts intercepted from browser views. */
+  browserSetShortcuts: HOST_ENDPOINTS['browser.setShortcuts'].channel,
+  /** page → shell, answered: reparent an existing browser view to another window. */
+  browserReparent: HOST_ENDPOINTS['browser.reparent'].channel,
+  /** page → shell: immediately destroy a browser view. */
+  browserDestroy: HOST_ENDPOINTS['browser.destroy'].channel,
+  /** page → shell: close a popup browser view and refocus its opener. */
+  browserClosePopup: HOST_ENDPOINTS['browser.closePopup'].channel,
+  /** page → shell: move keyboard focus into a visible browser view. */
+  browserFocus: HOST_ENDPOINTS['browser.focus'].channel,
+  /** shell → page: navigation state update for a native browser view. */
+  browserNavState: HOST_ENDPOINTS['browser.navState'].channel,
+  /** shell → page: popup opened via window.open (inheriting opener's profile). */
+  browserPopupOpen: HOST_ENDPOINTS['browser.popupOpen'].channel,
+  /** shell → page: popup view closed itself via window.close(). */
+  browserPopupClosed: HOST_ENDPOINTS['browser.popupClosed'].channel,
+  /** shell → page: native browser view received keyboard focus. */
+  browserViewFocus: HOST_ENDPOINTS['browser.viewFocus'].channel,
+  /** shell → page: app shortcut intercepted inside a native browser view. */
+  browserShortcut: HOST_ENDPOINTS['browser.shortcut'].channel,
+  /** page → shell: run native findInPage inside a tracked browser view. */
+  browserFindInPage: HOST_ENDPOINTS['browser.findInPage'].channel,
+  /** page → shell: stop native findInPage inside a tracked browser view. */
+  browserStopFindInPage: HOST_ENDPOINTS['browser.stopFindInPage'].channel,
+  /** shell → page: match count update pushed from Electron's found-in-page event. */
+  browserFoundInPage: HOST_ENDPOINTS['browser.foundInPage'].channel,
+  /** page → shell (main only), answered: clear and remove a deleted profile's partition. */
+  profilesDeletePartition: HOST_ENDPOINTS['profiles.deletePartition'].channel,
+  /** main page → shell, answered: clear a profile's site data ('' the Default one). */
+  profilesClearData: HOST_ENDPOINTS['profiles.clearData'].channel,
+  /** page → shell, answered: refresh profile whitelist from built-in Hub /api/web-apps. */
+  profilesSync: HOST_ENDPOINTS['profiles.sync'].channel,
+  /** page → shell, answered: every Web App's detected icon. */
+  profilesAppIcons: HOST_ENDPOINTS['profiles.appIcons'].channel,
+  /** shell → page: a Web App's detected icon changed. */
+  profilesAppIcon: HOST_ENDPOINTS['profiles.appIcon'].channel,
+  /** page → shell, answered: register an isolated-origin VS Code view. */
+  vscodeOpen: HOST_ENDPOINTS['vscode.open'].channel,
+  /** page → shell: position/hide an isolated-origin VS Code view. */
+  vscodePlace: HOST_ENDPOINTS['vscode.place'].channel,
+  /** page → shell: immediately destroy an isolated-origin VS Code view. */
+  vscodeDestroy: HOST_ENDPOINTS['vscode.destroy'].channel,
+  /** page → shell: move keyboard focus into an isolated-origin VS Code view. */
+  vscodeFocus: HOST_ENDPOINTS['vscode.focus'].channel,
+  /** page → shell, answered: reparent an isolated-origin VS Code view across windows. */
+  vscodeReparent: HOST_ENDPOINTS['vscode.reparent'].channel,
+  /** shell → page: isolated-origin VS Code view received keyboard focus. */
+  vscodeViewFocus: HOST_ENDPOINTS['vscode.viewFocus'].channel,
   /** shell → page (macOS): whether the main window is in native full screen,
    * where macOS hides the traffic lights from the window chrome. */
-  fullScreen: 'desktop:full-screen',
+  fullScreen: HOST_ENDPOINTS['titlebar.fullScreen'].channel,
   /** page → shell (macOS): asks the shell to send the current full-screen state. */
-  fullScreenQuery: 'desktop:full-screen-query',
+  fullScreenQuery: HOST_ENDPOINTS['titlebar.fullScreenQuery'].channel,
   /** page → shell, answered: whether native OS notifications are supported. */
-  notifySupported: 'desktop:notify-supported',
+  notifySupported: HOST_ENDPOINTS['notifications.supported'].channel,
   /** page → shell, answered: shows a native OS notification; returns boolean. */
-  notifyShow: 'desktop:notify-show',
+  notifyShow: HOST_ENDPOINTS['notifications.show'].channel,
   /** page → shell: closes an active native notification by tag. */
-  notifyClose: 'desktop:notify-close',
+  notifyClose: HOST_ENDPOINTS['notifications.close'].channel,
   /** page → shell: sets the OS app/dock badge count (non-negative integer, 0 clears). */
-  notifyBadge: 'desktop:notify-badge',
+  notifyBadge: HOST_ENDPOINTS['notifications.setBadgeCount'].channel,
   /** shell → page: target of a clicked native notification (NotificationTarget). */
-  notifyClick: 'desktop:notify-click',
+  notifyClick: HOST_ENDPOINTS['notifications.click'].channel,
   /** page → shell: whether the page takes notification click events. */
-  notifyClickWanted: 'desktop:notify-click-wanted',
+  notifyClickWanted: HOST_ENDPOINTS['notifications.clickWanted'].channel,
   /** page → shell, answered: open (or focus) a standalone detached tab window. */
-  windowOpenTab: 'desktop:window-open-tab',
+  windowOpenTab: HOST_ENDPOINTS['windows.openTab'].channel,
   /** detached page → shell: bring the main window forward (dock back). */
-  windowFocusMain: 'desktop:window-focus-main',
+  windowFocusMain: HOST_ENDPOINTS['windows.focusMain'].channel,
   /** detached page → shell, answered: whether a screen point lies over the main window. */
-  windowIsOverMain: 'desktop:window-is-over-main',
-  /** frame → shell, any frame of the app's origin: a channel to the hub
-   * (id, path, WebSocket subprotocols; frames.ts). */
+  windowIsOverMain: HOST_ENDPOINTS['windows.isOverMain'].channel,
+  /** page → shell, answered: list paired remote hubs + active hub. */
+  hubsList: HOST_ENDPOINTS['hubs.list'].channel,
+  /** page → shell, answered: pair a remote hub via SSH (or submit P6 pair request). */
+  hubsPairSsh: HOST_ENDPOINTS['hubs.pairSsh'].channel,
+  /** page → shell, answered: pair a hub by a one-time code (its offer's link or QR text, or a bare code). */
+  hubsPairOffer: HOST_ENDPOINTS['hubs.pairOffer'].channel,
+  /** page → shell, answered: cancel the pairing by code under way. */
+  hubsCancelPair: HOST_ENDPOINTS['hubs.cancelPair'].channel,
+  /** shell → page: where the pairing by code is (HubPairProgress). */
+  hubsPairProgress: HOST_ENDPOINTS['hubs.pairProgress'].channel,
+  /** page → shell, answered: remove a paired remote hub (revoke, clear partition, delete entry). */
+  hubsRemove: HOST_ENDPOINTS['hubs.remove'].channel,
+  /** page → shell, answered: switch this window to local or a paired remote hub. */
+  hubsSwitchWindowHub: HOST_ENDPOINTS['hubs.switchWindowHub'].channel,
+  /** page → shell, answered: reconnect a paired remote hub. */
+  hubsReconnect: HOST_ENDPOINTS['hubs.reconnect'].channel,
+  /** page → shell, answered: toggle background notifications for a paired remote hub. */
+  hubsSetNotifications: HOST_ENDPOINTS['hubs.setNotifications'].channel,
+  /** shell → page: live connection state update for a paired remote hub. */
+  hubsStatus: HOST_ENDPOINTS['hubs.status'].channel,
+  /** remote page → shell, answered: open a local loopback port forward over hublink. */
+  forwardsOpen: HOST_ENDPOINTS['forwards.open'].channel,
+  /** remote page → shell, answered: update a local loopback port forward. */
+  forwardsSet: HOST_ENDPOINTS['forwards.set'].channel,
+  /** remote page → shell, answered: stop a local loopback port forward. */
+  forwardsStop: HOST_ENDPOINTS['forwards.stop'].channel,
+  /** remote page → shell, answered: list local loopback port forwards for this remote hub. */
+  forwardsList: HOST_ENDPOINTS['forwards.list'].channel,
+  /** shell → remote page: live update when remote loopback forwards change. */
+  forwardsChanged: HOST_ENDPOINTS['forwards.changed'].channel,
+  /** page → shell, answered: which of these download ids the shell saw saved
+   * (and where), for the windows of the hub they came from (downloads.ts). */
+  downloadsSaved: HOST_ENDPOINTS['downloads.saved'].channel,
+  /** page → shell, answered: show a recorded download in the file manager. */
+  downloadsReveal: HOST_ENDPOINTS['downloads.reveal'].channel,
+  /** page → shell, answered: open a recorded download (never a program). */
+  downloadsOpen: HOST_ENDPOINTS['downloads.open'].channel,
+  /** frame → shell, any frame of the app's, remote hub's, or VS Code's origin: a channel to
+   * the hub (id, path, WebSocket subprotocols; frames.ts). */
   openChannel: 'desktop:open-channel',
   /** shell → frame: the channel's id, with its MessagePort. */
   channelPort: 'desktop:channel-port',

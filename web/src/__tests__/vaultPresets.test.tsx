@@ -8,7 +8,8 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
-vi.mock('../lib/files', () => ({
+vi.mock('../lib/files', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/files')>()),
   listDir: vi.fn(async (_m: string, path: string) => ({
     dir: { path: path === '~' ? '/home/u' : path, is_dir: true },
     entries: [],
@@ -30,6 +31,9 @@ import { Dialogs } from '../components/Dialogs';
 import { t } from '../i18n';
 import * as L from '../term/layout';
 import { TermConnection } from '../term/connection';
+import { inPanel } from './inPanel';
+import { actions } from '../actions';
+import { isItem, useMenu } from '../contextMenu';
 import { VaultPanel } from '../plugins/vault/VaultPanel';
 import {
   endSession,
@@ -93,6 +97,8 @@ describe('vault groups, presets and workspace linking UI', () => {
   let nextId = 1;
 
   beforeEach(async () => {
+    // The panel's tab and the log's filters are remembered: each test starts afresh.
+    localStorage.clear();
     calls = [];
     nextId = 1;
     locked = false;
@@ -288,7 +294,7 @@ describe('vault groups, presets and workspace linking UI', () => {
   });
 
   it('creates, renames, filters, assigns variables to, and deletes groups with ungrouped fallback', async () => {
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await act(async () => openSession(PASS));
     await flush();
@@ -369,17 +375,17 @@ describe('vault groups, presets and workspace linking UI', () => {
       },
     ];
 
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await act(async () => openSession(PASS));
     await flush();
 
     // Open Presets tab.
-    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-tab="presets"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="presets"]')!.click());
     const card = host.querySelector<HTMLElement>('[data-preset="p1"]')!;
     expect(card.textContent).toContain('Backend Env');
     expect(card.textContent).toContain('DELETED_KEY');
-    expect(card.querySelector('.vault-missing-tag')).not.toBeNull();
+    expect(card.querySelector('[data-missing]')).not.toBeNull();
 
     // Edit preset and remove missing variables in one click.
     await act(async () => card.querySelector<HTMLButtonElement>('[data-action="edit-preset"]')!.click());
@@ -397,6 +403,20 @@ describe('vault groups, presets and workspace linking UI', () => {
     await flush();
     expect(workspacePresetIds('m1', 'ws-1')).toEqual(['p1']);
     expect(host.querySelector('[data-preset="p1"] .vault-link-chip')?.textContent).toContain('gpu-box · Backend');
+    // A linked workspace's chip shows it; the preset's menu has its buttons' actions and Rename.
+    const select = vi.spyOn(actions, 'selectWorkspace').mockImplementation(() => {});
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-preset="p1"] .vault-link-chip')!.click());
+    expect(select).toHaveBeenCalledWith('m1', 'ws-1');
+    select.mockRestore();
+    await act(
+      async () =>
+        void host.querySelector('[data-preset="p1"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })),
+    );
+    const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(items.map((i) => i.label)).toEqual([t('vault.preset.link'), t('vault.edit'), t('vault.rename'), t('vault.delete')]);
+    await act(async () => items[2].run!());
+    expect(host.querySelector('[data-preset="p1"] .vault-name-edit')).not.toBeNull();
+    useMenu.setState({ menu: undefined });
 
     // Delete preset unlinks it from workspaces.
     await act(async () => host.querySelector<HTMLButtonElement>('[data-preset="p1"] [data-action="delete-preset"]')!.click());
@@ -463,7 +483,7 @@ describe('vault groups, presets and workspace linking UI', () => {
     presets = [{ id: 'p1', name: 'Prod', groups: ['g1'], variables: ['MISSING_REF'], created: '1', updated: '1' }];
     workspaceLinks = [{ machine: 'm1', workspace: 'ws-1', presets: ['p1'], updated: '1' }];
 
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await act(async () => openSession(PASS));
     await flush();
@@ -516,7 +536,7 @@ describe('vault groups, presets and workspace linking UI', () => {
       { name: 'DB_URL', description: 'Postgres', machines: [], injectOnly: false, group: 'g3', created: '1', updated: '1' },
     ];
 
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await act(async () => openSession(PASS));
     await flush();
@@ -525,7 +545,6 @@ describe('vault groups, presets and workspace linking UI', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[data-name="OPENAI_API_KEY"] [data-action="edit"]')!.click());
     expect(document.querySelector('[role="dialog"] select')).toBeNull();
     const trigger = groupPickerButton();
-    expect(trigger.classList.contains('vault-group-picker')).toBe(true);
     expect(trigger.getAttribute('aria-haspopup')).toBe('listbox');
     expect(trigger.getAttribute('aria-expanded')).toBe('false');
     expect(trigger.textContent).toBe(t('vault.group.none'));
@@ -688,7 +707,7 @@ describe('vault groups, presets and workspace linking UI', () => {
     ];
     presets = [{ id: 'p1', name: 'Prod', groups: ['g1'], variables: ['DB_URL'], created: '1', updated: '1' }];
 
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await act(async () => openSession(PASS));
     await flush();
@@ -712,7 +731,7 @@ describe('vault groups, presets and workspace linking UI', () => {
 
     // 3. PresetEditor: referenced group g1 deleted externally -> submits groups: [].
     await act(async () => useVault.setState({ groups: [{ id: 'g1', name: 'AI', created: '1', updated: '1' }] }));
-    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-tab="presets"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="presets"]')!.click());
     await act(async () => host.querySelector<HTMLButtonElement>('[data-preset="p1"] [data-action="edit-preset"]')!.click());
     await act(async () => useVault.setState({ groups: [] }));
     await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
@@ -722,7 +741,7 @@ describe('vault groups, presets and workspace linking UI', () => {
 
   it('guards IME composition Escape, uses localized placeholder and pane vocabulary, and dismisses picker before outer modal on backdrop click', async () => {
     groups = [{ id: 'g1', name: 'AI', created: '1', updated: '1' }];
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await act(async () => openSession(PASS));
     await flush();
@@ -773,7 +792,7 @@ describe('vault groups, presets and workspace linking UI', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull();
 
     // Preset editor uses localized placeholder and guards IME Escape.
-    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-tab="presets"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="presets"]')!.click());
     await act(async () => host.querySelector<HTMLButtonElement>('[data-action="add-preset"]')!.click());
     const presetName = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
     expect(presetName.placeholder).toBe(t('vault.preset.namePlaceholder'));
@@ -798,11 +817,11 @@ describe('vault groups, presets and workspace linking UI', () => {
       return prevFetch(url, init);
     });
 
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await act(async () => openSession(PASS));
     await flush();
-    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-tab="presets"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="presets"]')!.click());
 
     const delBtn = () => host.querySelector<HTMLButtonElement>('[data-preset="p1"] [data-action="delete-preset"]')!;
     await act(async () => delBtn().click());
@@ -834,7 +853,7 @@ describe('vault groups, presets and workspace linking UI', () => {
       { name: 'M_VAR', description: '', machines: [], injectOnly: false, created: '1', updated: '1' },
     ];
 
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await act(async () => openSession(PASS));
     await flush();
@@ -881,11 +900,11 @@ describe('vault groups, presets and workspace linking UI', () => {
       },
     });
 
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await act(async () => openSession(PASS));
     await flush();
-    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-tab="presets"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="presets"]')!.click());
 
     // Open LinkWorkspacesDialog, then externally link ws-2 while open.
     await act(async () => host.querySelector<HTMLButtonElement>('[data-preset="p1"] [data-action="link-preset"]')!.click());

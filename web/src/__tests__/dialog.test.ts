@@ -13,8 +13,10 @@ import {
   saveAsDialog,
   useDialog,
 } from '../dialog';
+import { ApiError } from '../lib/api';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
+import { lastWorkspaceMachine, recentDirs, rememberDir } from '../state/recentDirs';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
@@ -44,9 +46,11 @@ describe('dialogs', () => {
   });
 
   it('shows a confirmation checkbox and resolves with its state', async () => {
-    const host = document.createElement('div');
-    document.body.append(host);
-    const root = createRoot(host);
+    const holder = document.createElement('div');
+    document.body.append(holder);
+    const root = createRoot(holder);
+    // Dialogs lie over the window: a portal to the body.
+    const host = document.body;
     await act(async () => root.render(createElement(Dialogs)));
     const ask = () => confirmCheckDialog({ title: 'T', message: 'M', confirm: 'Go', check: 'Also stop', checked: true });
 
@@ -75,7 +79,41 @@ describe('dialogs', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('.dialog-actions .primary')!.click());
     expect(await plain).toBe(true);
     await act(async () => root.unmount());
-    host.remove();
+    holder.remove();
+  });
+
+  it('moves initial focus into the dialog and wraps Tab / Shift+Tab without escaping to outside controls', async () => {
+    const outside = document.createElement('button');
+    outside.textContent = 'Outside';
+    const holder = document.createElement('div');
+    document.body.append(outside, holder);
+    outside.focus();
+    const root = createRoot(holder);
+    await act(async () => root.render(createElement(Dialogs)));
+    const ask = confirmDialog({ title: 'T', message: 'M', confirm: 'Go' });
+    await act(async () => {});
+    const modal = document.body.querySelector<HTMLElement>('.modal')!;
+    const buttons = [...modal.querySelectorAll<HTMLButtonElement>('button')];
+    expect(modal.contains(document.activeElement)).toBe(true);
+
+    // Tab on the last button wraps back to the first button inside the modal.
+    buttons[buttons.length - 1]!.focus();
+    const fwd = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    await act(async () => void buttons[buttons.length - 1]!.dispatchEvent(fwd));
+    expect(fwd.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(buttons[0]);
+
+    // Shift+Tab on the first button wraps to the last button inside the modal.
+    const back = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true });
+    await act(async () => void buttons[0]!.dispatchEvent(back));
+    expect(back.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(buttons[buttons.length - 1]);
+
+    await act(async () => modal.querySelector<HTMLButtonElement>('.dialog-actions .primary')!.click());
+    expect(await ask).toBe(true);
+    await act(async () => root.unmount());
+    holder.remove();
+    outside.remove();
   });
 });
 
@@ -85,17 +123,21 @@ describe('expandPath and folderProblem', () => {
     expect(expandPath('~/x/', '/home/u/')).toBe('/home/u/x');
     expect(expandPath('x/y', '/home/u')).toBe('/home/u/x/y');
     expect(expandPath('/opt/', '/home/u')).toBe('/opt');
-    expect(folderProblem(new Error('readdir /a: not a directory'))).toBe('file');
-    expect(folderProblem(new Error('open /a: no such file or directory'))).toBe('missing');
-    expect(folderProblem(new Error('open /root: permission denied'))).toBe('denied');
-    expect(folderProblem(new Error('Failed to fetch'))).toBeUndefined();
+    expect(folderProblem(new ApiError('not_dir', 'readdir /a: not a directory'))).toBe('file');
+    expect(folderProblem(new ApiError('not_found', 'open /a: no such file or directory'))).toBe('missing');
+    expect(folderProblem(new ApiError('denied', 'open /root: permission denied'))).toBe('denied');
+    expect(folderProblem(new ApiError('forbidden'))).toBe('denied');
+    // The code says it, never the message.
+    expect(folderProblem(new Error('open /a: no such file or directory'))).toBeUndefined();
+    expect(folderProblem(new ApiError('network', 'Failed to fetch'))).toBeUndefined();
   });
 });
 
 describe('workspace dialog', () => {
-  const folders: Record<string, string | Error> = {
+  // A folder's path, or the code of the hub's failure for it.
+  const folders: Record<string, string | { error: string }> = {
     '~/x': '/home/u/x',
-    '/home/u/file': new Error('readdir /home/u/file: not a directory'),
+    '/home/u/file': { error: 'not_dir' },
   };
   const mount = async () => {
     vi.useFakeTimers();
@@ -103,17 +145,18 @@ describe('workspace dialog', () => {
       'fetch',
       vi.fn(async (url: string) => {
         const path = new URLSearchParams(url.split('?')[1]).get('path')!;
-        const r = folders[path] ?? new Error(`open ${path}: no such file or directory`);
-        return r instanceof Error
-          ? { ok: false, statusText: 'x', json: async () => ({ error: r.message }) }
+        const r = folders[path] ?? { error: 'not_found' };
+        return typeof r !== 'string'
+          ? { ok: false, status: 404, statusText: 'x', json: async () => ({ ...r, message: `open ${path}: no such file or directory` }) }
           : { ok: true, json: async () => ({ dir: { name: 'x', path: r, is_dir: true, size: 0, mode: 0, mtime: 0 }, entries: [] }) };
       }),
     );
-    const host = document.createElement('div');
-    document.body.append(host);
-    const root = createRoot(host);
+    const holder = document.createElement('div');
+    document.body.append(holder);
+    const root = createRoot(holder);
     await act(async () => root.render(createElement(Dialogs)));
-    return { host, root };
+    // Dialogs lie over the window: a portal to the body.
+    return { host: document.body, root };
   };
   const type = async (host: HTMLElement, value: string) => {
     const input = host.querySelector<HTMLInputElement>('.dialog-body input')!;
@@ -175,6 +218,87 @@ describe('workspace dialog', () => {
     expect(await edit).toEqual({ cwd: '', label: 'w' });
     await unmount(root);
   });
+
+  const machines = (...ids: string[]) =>
+    useStore
+      .getState()
+      .setMachines(
+        ids.map(
+          (id) => ({ id, label: id.toUpperCase(), kind: 'ssh', status: 'ready', info: { home: `/home/${id}` } }) as unknown as MachineState,
+        ),
+      );
+  const offered = (host: HTMLElement) =>
+    [...host.querySelectorAll<HTMLElement>('.path-input-option')].map((o) => o.dataset.recent ?? o.textContent);
+
+  it('offers the folders of earlier workspaces first, removes one, and remembers the folder made', async () => {
+    localStorage.clear();
+    machines('m');
+    folders['/home/u/b'] = '/home/u/b';
+    rememberDir('m', '/home/u/a');
+    rememberDir('m', '/home/u/b');
+    rememberDir('gone', '/x');
+    const { host, root } = await mount();
+    const res = newWorkspaceDialog('m', '/home/u');
+    await act(async () => {});
+    const input = host.querySelector<HTMLInputElement>('.dialog-body input')!;
+    await act(async () => input.focus());
+    // All of them, newest first, until the field is typed in.
+    expect(offered(host)).toEqual(['/home/u/b', '/home/u/a']);
+    await act(async () => {
+      host
+        .querySelector<HTMLElement>('[data-recent="/home/u/a"] .path-input-forget')!
+        .dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+    });
+    expect(recentDirs('m')).toEqual(['/home/u/b']);
+    expect(offered(host)).toEqual(['/home/u/b']);
+    await type(host, 'zz');
+    expect(offered(host)).toEqual([]);
+    await type(host, 'u/b');
+    expect(offered(host)).toEqual(['/home/u/b']);
+    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })));
+    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(input.value).toBe('/home/u/b');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    await act(async () => create().click());
+    expect(await res).toEqual({ cwd: '/home/u/b', label: '' });
+    expect(recentDirs('m')).toEqual(['/home/u/b']);
+    // A machine the hub no longer has keeps none.
+    expect(recentDirs('gone')).toEqual([]);
+    expect(lastWorkspaceMachine()).toBe('m');
+    await unmount(root);
+  });
+
+  it('offers the connected machines for a new workspace, the folder following the machine chosen', async () => {
+    localStorage.clear();
+    machines('m', 'n');
+    folders['/home/n'] = '/home/n';
+    const { host, root } = await mount();
+    const res = newWorkspaceDialog('m', '/home/m', (id) => `/home/${id}`);
+    await act(async () => {});
+    const select = host.querySelector<HTMLButtonElement>('.dialog-body .picker-button')!;
+    expect(select.textContent).toBe('M');
+    await act(async () => select.click());
+    const option = [...document.querySelectorAll<HTMLElement>('.picker-row')].find((o) => o.textContent === 'N')!;
+    await act(async () => option.click());
+    expect(host.querySelector('.modal-title')?.textContent).toBe('New workspace on N');
+    expect(host.querySelector<HTMLInputElement>('.dialog-body input')!.value).toBe('/home/n');
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    await act(async () => create().click());
+    expect(await res).toEqual({ m: 'n', cwd: '/home/n', label: '' });
+    expect(lastWorkspaceMachine()).toBe('n');
+    expect(recentDirs('n')).toEqual(['/home/n']);
+    // Without the choice (a machine's own menu) there is none.
+    const own = newWorkspaceDialog('m', '/home/m');
+    await act(async () => {});
+    expect(host.querySelector('.dialog-body .picker-button')).toBeNull();
+    useDialog.setState({ current: undefined });
+    void own;
+    await unmount(root);
+  });
 });
 
 describe('save as dialog', () => {
@@ -197,18 +321,24 @@ describe('save as dialog', () => {
         const f = folders[path];
         return f
           ? { ok: true, json: async () => ({ dir: { ...stat('x', true), path: f.path }, entries: f.entries }) }
-          : { ok: false, statusText: 'x', json: async () => ({ error: `open ${path}: no such file or directory` }) };
+          : {
+              ok: false,
+              status: 404,
+              statusText: 'x',
+              json: async () => ({ error: 'not_found', message: `open ${path}: no such file or directory` }),
+            };
       }),
     );
-    const host = document.createElement('div');
-    document.body.append(host);
-    const root = createRoot(host);
+    const holder = document.createElement('div');
+    document.body.append(holder);
+    const root = createRoot(holder);
     await act(async () => root.render(createElement(Dialogs)));
-    return { host, root };
+    // Dialogs lie over the window: a portal to the body.
+    return { host: document.body, root };
   };
   const settle = () => act(async () => void (await vi.advanceTimersByTimeAsync(300)));
   const click = (el: Element | null) => act(async () => (el as HTMLElement).click());
-  const nameField = (host: HTMLElement) => host.querySelector<HTMLInputElement>('.save-as-body > label input')!;
+  const nameField = (host: HTMLElement) => host.querySelector<HTMLInputElement>('[data-form="save-as"] > label input')!;
   const folderField = (host: HTMLElement) => host.querySelector<HTMLInputElement>('.path-input-field')!;
   const rows = (host: HTMLElement) => [...host.querySelectorAll('.save-as-row')].map((r) => r.textContent);
   const shown = (host: HTMLElement) => [...host.querySelectorAll('.path-bar-crumb')].at(-1)?.getAttribute('title');

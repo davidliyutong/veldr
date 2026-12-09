@@ -4,7 +4,7 @@
 // machine (a terminal's current directory), else its workspace's, else
 // the machine's home. For each chat kind the machine's chat host can start
 // now, its sessions of that directory, newest first, a page at a time
-// (Show More); a row opens with a click, Enter or its button, and a
+// (Show More); a row opens with a click, Enter or its action, and a
 // session that is already a chat's shows that chat (an archived one is
 // restored; one deleted or removed since the listing, as the page's
 // chats tell, is no chat's any more and opens anew). They are read again
@@ -12,23 +12,27 @@
 // agent (Codex, ACP agents), a change the hub takes only from a page that
 // may make changes: a read-only page lists none.
 import { useProviders } from '../../ai/providers';
-import { Archive, History, MessageSquareShare, MessagesSquare, RefreshCw } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState, type JSX } from 'react';
+import { Archive, Copy, Eye, EyeOff, MessageSquareShare, MessagesSquare, RefreshCw, SquareTerminal } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type JSX, type MouseEvent } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { paneDirectory } from '../../actions';
-import { Section, TreeRow } from '../../components/tree';
+import { resumeArgv, resumeInTerminal } from '../../agentTerminal';
+import { openMenu, type MenuEntry } from '../../contextMenu';
+import { AgentIcon } from '../../components/AgentIcon';
+import { Section } from '../../components/tree';
 import { relativeTime } from '../../conversation/format';
-import { agentKind } from '../../conversation/kinds';
+import { agentKind, resumeCommand } from '../../conversation/kinds';
 import { locale, t } from '../../i18n';
-import { shortPath } from '../../lib/machine';
+import { onAgentActivity, shortPath } from '../../lib/machine';
+import { useMinuteClock } from '../../lib/scheduler';
 import { useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
+import { copyWithFeedback, ErrorState, List, ListRow, LoadingState, undoToast } from '../../ui';
 import * as L from '../../term/layout';
-import { CHAT_PROVIDERS, ChatFailure, isChatProviderEnabled, reasonText } from './api';
+import { CHAT_PROVIDERS, ChatFailure, chatApi, isChatProviderEnabled, reasonText } from './api';
 import { chatAgents, chatSessions, importSession, MAX_SESSIONS, type PastSession } from './imports';
 import { chatGone, useChats } from './state';
-import './chat.css';
 
 /** Maximum concurrent session-list requests fired at once from the panel. */
 const MAX_SESSION_CONCURRENCY = 3;
@@ -76,6 +80,8 @@ interface KindList {
   next?: string;
   loading: boolean;
   error?: string;
+  /** The hub keeps hidden sessions (hubs of earlier releases do not). */
+  hides?: boolean;
 }
 
 /** Newest first; those without a time after the others, in the order the
@@ -176,7 +182,7 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
         const set = (l: KindList) => generation.current === gen && setLists((all) => ({ ...all, [kind]: l }));
         try {
           const page = await chatSessions(m, kind, dir, undefined, { refresh, signal: ac.signal });
-          set({ sessions: newestFirst(page.sessions), next: page.next, loading: false });
+          set({ sessions: newestFirst(page.sessions), next: page.next, loading: false, hides: page.hides });
         } catch (e) {
           if (ac.signal.aborted || isAbortError(e)) return;
           set({ sessions: [], loading: false, error: sessionErrorText(e) });
@@ -206,7 +212,7 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
         .then(
           (page) => {
             if (ac.signal.aborted) return;
-            set((l) => ({ sessions: merged(l.sessions, page.sessions), next: page.next, loading: false }));
+            set((l) => ({ ...l, sessions: merged(l.sessions, page.sessions), next: page.next, loading: false }));
           },
           (e) => {
             if (ac.signal.aborted || isAbortError(e)) return;
@@ -242,10 +248,63 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
     [m, opening, viewOnly],
   );
 
+  // Refresh historical session lists automatically when an agent turn finishes on machine m.
+  useEffect(() => {
+    if (viewOnly) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const off = onAgentActivity((am, ev) => {
+      if (am !== m || (ev.agent_status !== 'done' && ev.agent_status !== 'blocked')) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        forceRefresh.current = true;
+        setVersion((v) => v + 1);
+      }, 500);
+    });
+    return () => {
+      off();
+      clearTimeout(timer);
+    };
+  }, [m, viewOnly]);
+
+  // Hides a session from this user's list, or shows it again: at once,
+  // with Undo; the agent's own files stay as they are.
+  const setHidden = useCallback(
+    async (kind: string, s: PastSession, hidden: boolean) => {
+      try {
+        await chatApi.hideSession(m, kind, s.sessionId, hidden);
+      } catch (e) {
+        useStore.getState().toast(reasonText(e), undefined, undefined, 'error');
+        return;
+      }
+      setLists((all) => {
+        const l = all[kind];
+        if (!l) return all;
+        const sessions = l.sessions.map((x) => (x.sessionId === s.sessionId ? { ...x, hidden: hidden || undefined } : x));
+        return { ...all, [kind]: { ...l, sessions } };
+      });
+      if (hidden) undoToast(t('chat.sessions.hiddenOne'), () => setHidden(kind, s, false));
+    },
+    [m],
+  );
+  const [showHidden, setShowHidden] = useState(false);
+
+  // Read again, past the hub's cache.
+  const refresh = () => {
+    forceRefresh.current = true;
+    setVersion((v) => v + 1);
+  };
+
+  const hasSessions = (kinds ?? []).some((k) => (lists[k]?.sessions.length ?? 0) > 0);
+  useMinuteClock(hasSessions);
+
   if (!dir || (kinds && !kinds.length)) return null;
-  const shown = (kinds ?? []).filter((k) => lists[k] && (lists[k].sessions.length || lists[k].error || lists[k].next));
+  // What a kind lists: its hidden sessions only while they are shown.
+  const visible = (k: string) => (showHidden ? lists[k].sessions : lists[k].sessions.filter((s) => !s.hidden));
+  const hiddenCount = (kinds ?? []).reduce((n, k) => n + (lists[k]?.sessions.filter((s) => s.hidden).length ?? 0), 0);
+  const shown = (kinds ?? []).filter((k) => lists[k] && (visible(k).length || lists[k].error || lists[k].next));
   const loading = !kinds || kinds.some((k) => lists[k]?.loading && !lists[k].sessions.length);
-  const total = shown.reduce((n, k) => n + lists[k].sessions.length, 0);
+  const total = shown.reduce((n, k) => n + visible(k).length, 0);
   const now = Date.now();
   return (
     <Section
@@ -259,10 +318,7 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
           className="icon sm"
           title={t('chat.sessions.refresh')}
           aria-label={t('chat.sessions.refresh')}
-          onClick={() => {
-            forceRefresh.current = true;
-            setVersion((v) => v + 1);
-          }}
+          onClick={refresh}
         >
           <RefreshCw />
         </button>
@@ -275,58 +331,84 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
         const list = lists[kind];
         const title = agentKind(kind)?.title ?? kind;
         return (
-          <div key={kind} className="agent-sessions-kind" role="tree" aria-label={title}>
-            <div className="agent-sessions-kind-title">{title}</div>
-            {list.sessions.map((s) => {
-              const label = s.title || t('chat.sessions.untitled', { id: s.sessionId.slice(0, 8) });
-              const when = s.updated ? relativeTime(s.updated / 1000, now, locale) : undefined;
-              const chat = chatOf(s);
-              const archived = archivedChat(chat);
-              const action = archived ? t('chat.restore') : chat ? t('chat.sessions.showChat') : t('chat.sessions.open');
-              const disabled = !!opening || (viewOnly && !chat);
-              const note = archived ? t('chat.sessions.archived') : chat ? t('chat.sessions.inChat') : undefined;
-              return (
-                <TreeRow
-                  key={s.sessionId}
-                  depth={0}
-                  className="agent-session"
-                  data-session={s.sessionId}
-                  icon={
-                    archived ? (
-                      <Archive className="agent-session-icon" />
-                    ) : chat ? (
-                      <MessagesSquare className="agent-session-icon" />
-                    ) : (
-                      <History className="agent-session-icon" />
-                    )
-                  }
-                  label={label}
-                  description={[when, note].filter(Boolean).join(' · ') || undefined}
-                  title={[label, s.sessionId, s.updated ? new Date(s.updated).toLocaleString() : ''].filter(Boolean).join('\n')}
-                  dimmed={opening === s.sessionId}
-                  tabIndex={0}
-                  onClick={() => !disabled && void open(kind, s)}
-                  onKeyDown={(e) => {
-                    if (e.key !== 'Enter' || e.target !== e.currentTarget) return;
-                    e.preventDefault();
-                    if (!disabled) void open(kind, s);
-                  }}
-                  actions={
-                    <button
-                      type="button"
-                      className="icon sm"
-                      title={action}
-                      aria-label={action}
-                      disabled={disabled}
-                      onClick={() => void open(kind, s)}
-                    >
-                      {archived ? <Archive /> : chat ? <MessagesSquare /> : <MessageSquareShare />}
-                    </button>
-                  }
-                />
-              );
-            })}
-            {list.error && <div className="agent-sessions-note">{t('chat.sessions.failed', { error: list.error })}</div>}
+          <div key={kind} className="agent-sessions-kind">
+            <div className="agent-sessions-kind-title">
+              <AgentIcon kind={kind} />
+              <span>{title}</span>
+            </div>
+            <List flush label={title}>
+              {visible(kind).map((s) => {
+                const label = s.title || t('chat.sessions.untitled', { id: s.sessionId.slice(0, 8) });
+                const when = s.updated ? relativeTime(s.updated / 1000, now, locale) : undefined;
+                const chat = chatOf(s);
+                const archived = archivedChat(chat);
+                const action = archived ? t('chat.restore') : chat ? t('chat.sessions.showChat') : t('chat.sessions.open');
+                const disabled = !!opening || (viewOnly && !chat);
+                const note = archived ? t('chat.sessions.archived') : chat ? t('chat.sessions.inChat') : undefined;
+                // The row's menu (Orca's session history rows): open it as a
+                // chat, resume it in a terminal, copy its id or the command
+                // that resumes it.
+                const menu = (e: MouseEvent) => {
+                  const entries: MenuEntry[] = [{ label: action, icon: <MessagesSquare />, disabled, run: () => void open(kind, s) }];
+                  if (!viewOnly && !chat && resumeArgv(kind, s.sessionId))
+                    entries.push({
+                      label: t('chat.sessions.resumeInTerminal'),
+                      icon: <SquareTerminal />,
+                      run: () =>
+                        void resumeInTerminal(m, kind, s.sessionId, { cwd: dir }).catch((err: unknown) =>
+                          useStore.getState().toast(reasonText(err), undefined, undefined, 'error'),
+                        ),
+                    });
+                  if (!viewOnly && list.hides)
+                    entries.push(
+                      s.hidden
+                        ? { label: t('chat.sessions.unhide'), icon: <Eye />, run: () => void setHidden(kind, s, false) }
+                        : { label: t('chat.sessions.hide'), icon: <EyeOff />, run: () => void setHidden(kind, s, true) },
+                    );
+                  entries.push('sep', { label: t('chat.copySessionId'), icon: <Copy />, run: () => void copyWithFeedback(s.sessionId) });
+                  const command = resumeCommand(kind, s.sessionId);
+                  if (command)
+                    entries.push({ label: t('chat.sessions.copyResume'), icon: <Copy />, run: () => void copyWithFeedback(command) });
+                  openMenu(e, entries);
+                };
+                return (
+                  <ListRow
+                    key={s.sessionId}
+                    data-session={s.sessionId}
+                    data-hidden={s.hidden ? '' : undefined}
+                    onContextMenu={menu}
+                    data-opening={opening === s.sessionId ? '' : undefined}
+                    hoverActions
+                    icon={archived ? <Archive /> : <AgentIcon kind={kind} />}
+                    title={label}
+                    meta={[when, note].filter(Boolean).join(' · ') || undefined}
+                    onOpen={() => void open(kind, s)}
+                    openProps={{
+                      disabled,
+                      'aria-busy': opening === s.sessionId,
+                      title: [label, s.sessionId, s.updated ? new Date(s.updated).toLocaleString() : ''].filter(Boolean).join('\n'),
+                    }}
+                    actions={
+                      <button
+                        type="button"
+                        className="icon sm"
+                        title={action}
+                        aria-label={action}
+                        disabled={disabled}
+                        onClick={() => void open(kind, s)}
+                      >
+                        {archived ? <Archive /> : chat ? <MessagesSquare /> : <MessageSquareShare />}
+                      </button>
+                    }
+                  />
+                );
+              })}
+            </List>
+            {list.error && (
+              <div className="agent-sessions-error" data-kind={kind}>
+                <ErrorState onRetry={refresh}>{t('chat.sessions.failed', { error: list.error })}</ErrorState>
+              </div>
+            )}
             {list.next && list.sessions.length < MAX_SESSIONS && (
               <button type="button" className="btn sm agent-sessions-more" disabled={list.loading} onClick={() => more(kind)}>
                 {t('chat.sessions.more')}
@@ -336,9 +418,15 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
         );
       })}
       {loading ? (
-        <div className="agent-sessions-note">{t('chat.sessions.loading')}</div>
+        <LoadingState>{t('chat.sessions.loading')}</LoadingState>
       ) : (
         !shown.length && <div className="agent-sessions-note">{t('chat.sessions.none')}</div>
+      )}
+      {hiddenCount > 0 && (
+        <button type="button" className="btn sm agent-sessions-more" aria-pressed={showHidden} onClick={() => setShowHidden((v) => !v)}>
+          {showHidden ? <EyeOff /> : <Eye />}
+          <span>{t(showHidden ? 'chat.sessions.hideHidden' : 'chat.sessions.showHidden', { n: hiddenCount })}</span>
+        </button>
       )}
     </Section>
   );

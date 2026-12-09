@@ -1,0 +1,74 @@
+/* A page's title bar (AppBar.tsx): the sidebar's grey, a bar high, one
+   divider at its foot, clear of the status bar's inset and the sides'.
+   Sticky and opaque, though nothing scrolls it: iOS 26 and later paint the
+   strip under the status bar of the installed app in the color of the
+   fixed or sticky, opaque, full-width box at the page's top, and lay a blur
+   there when they find none (in flow, the nearest is the shell, of the
+   page's own color and the screen's size). Never translucent and never a
+   backdrop filter, which make WebKit fall back to the blur. Every screen's
+   top bar is this one, a layer's and a session's alike. */
+.m-bar {
+  position: sticky;
+  top: 0;
+  flex: none;
+  padding: var(--safe-top) var(--safe-right) 0 var(--safe-left);
+  background: var(--bg-1);
+  border-bottom: var(--ds-metric-divider) solid var(--line);
+}
+.m-bar-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--touch-bar);
+  padding: 0 4px;
+}
+.m-bar-title {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  flex: 1;
+  min-width: 0;
+  padding: 0 4px;
+}
+.m-bar-row > .m-bar-title:first-child {
+  padding-left: calc(var(--page-x) - 4px);
+}
+.m-bar-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-base);
+  font-weight: 600;
+  line-height: 1.25;
+}
+.m-bar-sub {
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  line-height: 1.25;
+}
+.m-bar-actions {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+/* The bar's buttons: a bar high and wide, the icon at its middle. */
+.m-bar-button.icon {
+  position: relative;
+  min-width: var(--touch-bar);
+  height: var(--touch-bar);
+  color: var(--fg);
+}
+.m-bar-button.icon:active {
+  background: var(--bg-2);
+}
+/* A mark on a bar's button: something to see behind it (the agent's
+   preview held folded). */
+.m-bar-badge {
+  position: absolute;
+  top: calc(50% - var(--ic) / 2 - 2px);
+  right: calc(50% - var(--ic) / 2 - 3px);
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}

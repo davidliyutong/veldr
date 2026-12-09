@@ -36,19 +36,20 @@ const MODULE = defineModule({
     { id: 'a', order: 10 },
   ],
   settings: {
-    'a.mode': enumOf(['x', 'y'], { default: 'x', section: 'a', order: 2, flag: 'mode' }),
-    'a.size': number({ default: 13, min: 8, max: 32, section: 'a', order: 1 }),
-    'a.lines': int({ default: 100, section: 'a', order: 3 }),
-    'b.on': bool({ default: true, scope: 'remote-machine', section: 'b', flag: 'on' }),
+    'a.mode': enumOf(['x', 'y'], { owner: 'backend', default: 'x', section: 'a', order: 2, flag: 'mode' }),
+    'a.size': number({ owner: 'ui', default: 13, min: 8, max: 32, section: 'a', order: 1 }),
+    'a.lines': int({ owner: 'ui', default: 100, section: 'a', order: 3 }),
+    'b.on': bool({ owner: 'backend', default: true, scope: 'remote-machine', section: 'b', flag: 'on' }),
     'b.path': text({
+      owner: 'backend',
       default: '',
       scope: 'machine',
       section: 'b',
       order: 1,
       check: (v) => (v !== '' && !isAbsolute(v) ? 'not absolute' : undefined),
     }),
-    'b.color': color({ default: '#000000', section: 'b', order: 2 }),
-    'b.palette': colorList({ default: ['#000000', '#ffffff'], length: 2, section: 'b', order: 3 }),
+    'b.color': color({ owner: 'ui', default: '#000000', section: 'b', order: 2 }),
+    'b.palette': colorList({ owner: 'ui', default: ['#000000', '#ffffff'], length: 2, section: 'b', order: 3 }),
   },
 });
 
@@ -92,17 +93,88 @@ describe('settings', () => {
     expect(s.definitions().map((d) => d.key)).toEqual(['a.size', 'a.mode', 'a.lines', 'b.on', 'b.path', 'b.color', 'b.palette']);
     expect(s.sections()[0]!.id).toBe('a');
     const bad: Module[] = [
-      defineModule({ settings: { x: enumOf(['a'], { default: 'z' as 'a', section: 'a' }) } }),
-      defineModule({ settings: { x: number({ default: 1, section: 'nope' }) } }),
-      defineModule({ settings: { 'a.mode': bool({ default: true, section: 'a' }) } }),
-      defineModule({ settings: { '[x]': bool({ default: true, section: 'a' }) } }),
+      defineModule({ settings: { x: enumOf(['a'], { owner: 'ui', default: 'z' as 'a', section: 'a' }) } }),
+      defineModule({ settings: { x: number({ owner: 'ui', default: 1, section: 'nope' }) } }),
+      defineModule({ settings: { 'a.mode': bool({ owner: 'ui', default: true, section: 'a' }) } }),
+      defineModule({ settings: { '[x]': bool({ owner: 'ui', default: true, section: 'a' }) } }),
       { sections: [{ id: 'a', order: 2 }] },
     ];
     for (const m of bad) expect(() => new Settings('', { modules: [MODULE, m] }), JSON.stringify(m)).toThrow();
+    // UI-owned settings must have scope 'app'; machine-overridable settings belong to backend.
+    expect(() => bool({ owner: 'ui', default: true, scope: 'machine', section: 'a' })).toThrow(/scope 'app'/);
+    expect(() => bool({ owner: 'ui', default: true, scope: 'remote-machine', section: 'a' })).toThrow(/scope 'app'/);
+    expect(() => bool({ owner: 'other' as 'ui', default: true, section: 'a' })).toThrow(/invalid owner/);
+    expect(
+      () =>
+        new Settings('', {
+          modules: [
+            MODULE,
+            {
+              settings: {
+                'a.badOwner': { ...MODULE.settings['b.on'], owner: 'ui' },
+              },
+            },
+          ],
+        }),
+    ).toThrow(/scope 'app'/);
   });
 
   // Command line, then the machine's own value, then the global value,
   // then the default.
+  // What a setting says of others names settings that exist, with values
+  // they can have; the API lists it as set.
+  test('requirements, vocabularies and inheritance', () => {
+    const base = {
+      'a.on': bool({ owner: 'backend', default: false, section: 's', order: 1 }),
+      'a.mode': enumOf(['x', 'y'], { owner: 'backend', default: 'x', section: 's', order: 2, vocab: 'v', control: 'select' }),
+    };
+    const make = (settings: Record<string, ReturnType<typeof bool> | ReturnType<typeof enumOf>>) =>
+      new Settings('', { modules: [defineModule({ sections: [{ id: 's', order: 1 }], settings: { ...base, ...settings } })] });
+    const ok = make({
+      'a.mode.k': enumOf(['inherit', 'x', 'y'], {
+        owner: 'backend',
+        default: 'inherit',
+        section: 's',
+        order: 3,
+        inheritsFrom: 'a.mode',
+        optionRequires: { y: [{ key: 'a.on', values: [true] }] },
+        entity: { kind: 'agent', id: 'k' },
+        requires: [{ key: 'a.on', values: [true] }],
+        effect: 'newChats',
+        advanced: true,
+      }),
+    });
+    expect(ok.definitions().find((d) => d.key === 'a.mode.k')).toMatchObject({
+      inheritsFrom: 'a.mode',
+      optionRequires: { y: [{ key: 'a.on', values: [true] }] },
+      entity: { kind: 'agent', id: 'k' },
+      requires: [{ key: 'a.on', values: [true] }],
+      effect: 'newChats',
+      advanced: true,
+    });
+    expect(ok.definitions().find((d) => d.key === 'a.mode')).toMatchObject({ vocab: 'v', control: 'select' });
+    expect(Object.keys(ok.definitions().find((d) => d.key === 'a.on')!)).not.toContain('requires');
+    const refused = (settings: Parameters<typeof make>[0], why: RegExp) => expect(() => make(settings)).toThrow(why);
+    refused(
+      { 'b.x': bool({ owner: 'backend', default: false, section: 's', requires: [{ key: 'no.such', values: [true] }] }) },
+      /unknown setting no\.such/,
+    );
+    refused(
+      { 'b.x': bool({ owner: 'backend', default: false, section: 's', requires: [{ key: 'a.mode', values: ['z'] }] }) },
+      /not one of its values/,
+    );
+    refused(
+      { 'b.x': enumOf(['p', 'q'], { owner: 'backend', default: 'p', section: 's', optionRequires: { r: [] } as never }) },
+      /optionRequires names r/,
+    );
+    refused(
+      { 'b.x': enumOf(['inherit', 'z'], { owner: 'backend', default: 'inherit', section: 's', inheritsFrom: 'a.mode' }) },
+      /z is not a value of a\.mode/,
+    );
+    refused({ 'b.x': bool({ owner: 'backend', default: false, section: 's', entity: { kind: 'agent', id: 'k' } }) }, /not about k/);
+    expect(() => enumOf(['x'], { owner: 'backend', default: 'x', section: 's', inheritsFrom: 'a.mode' })).toThrow(/inherit/);
+  });
+
   test('merge order', () => {
     const { s, path } = newStore();
     expect(s.get('a.size')).toBe(13);
@@ -184,8 +256,31 @@ describe('settings', () => {
     expect(() => new Settings('').get('nope')).toThrow();
   });
 
-  // The answers carry the reason as detail where the web UI shows it, as
-  // the Go hub answered.
+  test('a string of several lines keeps its line breaks and tabs, and refuses other control characters', () => {
+    const m = defineModule({
+      sections: [{ id: 's', order: 1 }],
+      settings: {
+        's.text': text({ owner: 'backend', default: '', multiline: true, section: 's' }),
+        's.line': text({ owner: 'backend', default: '', section: 's' }),
+      },
+    });
+    const s = new Settings('', { modules: [m] }).of(m);
+    s.set('s.text', '', 'one\n\ttwo\r\nthree\rfour');
+    expect(s.string('s.text')).toBe('one\n\ttwo\nthree\nfour');
+    for (const bad of ['a\x1b[31mb', 'a\x00b', 'a\x7fb', 'a\u0085b', 'é'.repeat(2049)])
+      expect(
+        codeOf(() => s.set('s.text', '', bad)),
+        JSON.stringify(bad),
+      ).toBe('invalid');
+    // A string of one line still refuses a line break.
+    expect(codeOf(() => s.set('s.line', '', 'a\nb'))).toBe('invalid');
+    const defs = Object.fromEntries(s.definitions().map((d) => [d.key, d]));
+    expect(defs['s.text']?.multiline).toBe(true);
+    expect(defs['s.line']).not.toHaveProperty('multiline');
+  });
+
+  // The answers carry the reason as detail, which the web UI shows after
+  // the code's text.
   test('failures', () => {
     const { s } = newStore('', { on: '1' });
     expect(failOf(() => s.set('a.size', '', 7)).body).toEqual({
@@ -227,10 +322,10 @@ describe('settings', () => {
     const m = defineModule({
       sections: [{ id: 's', order: 1 }],
       settings: {
-        n: number({ default: 1.5, min: 0.5, max: 4, section: 's', flag: 'n', usage: 'a number' }),
-        l: stringList({ default: ['a', 'b'], section: 's', flag: 'l' }),
-        b: bool({ default: false, section: 's', flag: 'b' }),
-        x: text({ default: '', section: 's' }),
+        n: number({ owner: 'backend', default: 1.5, min: 0.5, max: 4, section: 's', flag: 'n', usage: 'a number' }),
+        l: stringList({ owner: 'backend', default: ['a', 'b'], section: 's', flag: 'l' }),
+        b: bool({ owner: 'backend', default: false, section: 's', flag: 'b' }),
+        x: text({ owner: 'ui', default: '', section: 's' }),
       },
     });
     expect(settingFlags([m])).toEqual([
@@ -365,7 +460,7 @@ describe('settings', () => {
 
   // A change from the UI edits the file's text: comments, trailing commas
   // and the layout of what it does not touch stay; what it adds goes
-  // where the Go hub put it (global values sorted, then each machine's).
+  // where the file keeps it sorted (global values, then each machine's).
   test('file edits keep the user text', () => {
     const { s, path } = newStore(`// my settings
 {
@@ -435,22 +530,96 @@ describe('settings', () => {
     expect((readFile(path) as Record<string, unknown>)['[machine:m2]']).toEqual({ 'b.on': false });
   });
 
+  // A number that may not exceed another (a run's timeout, at most the
+  // longest allowed): refused above it, and that one refused below it,
+  // for the global value and each machine it applies to; a reset too.
+  test('a number at most another', () => {
+    const m = defineModule({
+      sections: [{ id: 's', order: 1 }],
+      settings: {
+        'r.max': int({ owner: 'backend', default: 600, min: 5, max: 3600, scope: 'machine', section: 's', order: 1 }),
+        'r.timeout': int({ owner: 'backend', default: 120, min: 5, max: 3600, scope: 'machine', section: 's', order: 2, atMost: 'r.max' }),
+      },
+    });
+    const path = join(tempDir(), 'settings.json');
+    writeFileSync(path, `{"[machine:m1]": {"r.max": 200}}`, { mode: 0o600 });
+    const s = new Settings(path, { modules: [m] });
+    s.load();
+    expect(s.definitions().find((d) => d.key === 'r.timeout')).toMatchObject({ atMost: 'r.max' });
+    const why = (fn: () => void) => failOf(fn).body?.detail;
+    expect(why(() => s.set('r.timeout', '', 700))).toBe('invalid value: r.timeout: must be at most r.max (600)');
+    // m1's own limit is lower: a global value above it is refused too.
+    expect(why(() => s.set('r.timeout', '', 300))).toBe('invalid value: r.timeout: must be at most r.max (200)');
+    s.set('r.timeout', '', 150);
+    expect(why(() => s.set('r.max', '', 100))).toBe('invalid value: r.max: must be at least r.timeout (150)');
+    expect(why(() => s.set('r.max', 'm1', 140))).toBe('invalid value: r.max: must be at least r.timeout (150)');
+    s.set('r.timeout', 'm1', 180);
+    s.set('r.max', '', 1000);
+    s.set('r.timeout', '', 900);
+    // m1's own limit (200) would fall back to 1000: fine; the global limit
+    // back to its default (600) is below the global timeout (900): refused.
+    s.reset('r.max', 'm1');
+    expect(why(() => s.reset('r.max', ''))).toBe('invalid value: r.max: must be at least r.timeout (900)');
+    expect(
+      () =>
+        new Settings('', {
+          modules: [
+            defineModule({
+              sections: [{ id: 's', order: 1 }],
+              settings: { 'r.t': int({ owner: 'backend', default: 1, section: 's', atMost: 'r.none' }) },
+            }),
+          ],
+        }),
+    ).toThrow(/not two number settings/);
+  });
+
+  // An SSH machine whose address changed gets a new id: its own values go
+  // with it rather than staying behind under the old one.
+  test('a machine’s own values move to the machine that replaces it', () => {
+    const { s, path } = newStore(`{"[machine:old]": {"b.on": false, "b.path": "/p"}, "[machine:taken]": {"b.on": true}}`);
+    const changes: string[] = [];
+    s.onChange((cs) => changes.push(...cs.map((c) => `${c.machine}:${c.key}`)));
+    expect(s.moveMachine('old', 'new')).toBe(2);
+    const file = readFile(path) as Record<string, unknown>;
+    expect(file['[machine:old]']).toBeUndefined();
+    expect(file['[machine:new]']).toEqual({ 'b.on': false, 'b.path': '/p' });
+    expect(s.bool('b.on', 'new')).toBe(false);
+    expect(changes.sort()).toEqual(['new:b.on', 'new:b.path', 'old:b.on', 'old:b.path']);
+    // Nothing to move, or a machine with values of its own already: unchanged.
+    expect(s.moveMachine('old', 'other')).toBe(0);
+    expect(s.moveMachine('new', 'taken')).toBe(0);
+    expect((readFile(path) as Record<string, unknown>)['[machine:taken]']).toEqual({ 'b.on': true });
+  });
+
   test('state and definitions as JSON', () => {
     const { s } = newStore(`{"[machine:z]": {"b.on": false}, "[machine:a]": {"b.on": true, "b.path": "/p"}}`);
     expect(JSON.stringify(s.state().values['b.on'])).toBe('{"value":true,"source":"default","machines":{"a":true,"z":false}}');
     expect(Object.keys(s.state().values)).toEqual(['a.lines', 'a.mode', 'a.size', 'b.color', 'b.on', 'b.palette', 'b.path']);
     const defs = Object.fromEntries(s.definitions().map((d) => [d.key, JSON.stringify(d)]));
-    expect(defs['a.size']).toBe('{"key":"a.size","type":"number","default":13,"min":8,"max":32,"scope":"app","section":"a","order":1}');
-    expect(defs['a.lines']).toBe('{"key":"a.lines","type":"number","default":100,"integer":true,"scope":"app","section":"a","order":3}');
+    expect(defs['a.size']).toBe(
+      '{"key":"a.size","type":"number","default":13,"min":8,"max":32,"owner":"ui","scope":"app","section":"a","order":1}',
+    );
+    expect(defs['a.lines']).toBe(
+      '{"key":"a.lines","type":"number","default":100,"integer":true,"owner":"ui","scope":"app","section":"a","order":3}',
+    );
     expect(defs['a.mode']).toBe(
-      '{"key":"a.mode","type":"enum","default":"x","enum":["x","y"],"scope":"app","section":"a","order":2,"flag":"mode"}',
+      '{"key":"a.mode","type":"enum","default":"x","enum":["x","y"],"owner":"backend","scope":"app","section":"a","order":2,"flag":"mode"}',
     );
     expect(defs['b.palette']).toBe(
-      '{"key":"b.palette","type":"list","default":["#000000","#ffffff"],"item":"color","length":2,"scope":"app","section":"b","order":3}',
+      '{"key":"b.palette","type":"list","default":["#000000","#ffffff"],"item":"color","length":2,"owner":"ui","scope":"app","section":"b","order":3}',
     );
-    expect(defs['b.on']).toBe('{"key":"b.on","type":"bool","default":true,"scope":"remote-machine","section":"b","order":0,"flag":"on"}');
-    const sec = new Settings('', { modules: [{ sections: [{ id: 'p', order: 66, advanced: false, plugin: 'usage' }] }] }).sections();
-    expect(JSON.stringify(sec)).toBe('[{"id":"p","order":66,"plugin":"usage"}]');
+    expect(defs['b.on']).toBe(
+      '{"key":"b.on","type":"bool","default":true,"owner":"backend","scope":"remote-machine","section":"b","order":0,"flag":"on"}',
+    );
+    // Owner-filtered views return only the matching half's definitions, sections and values.
+    expect(s.definitions('ui').map((d) => d.key)).toEqual(['a.size', 'a.lines', 'b.color', 'b.palette']);
+    expect(s.definitions('backend').map((d) => d.key)).toEqual(['a.mode', 'b.on', 'b.path']);
+    expect(Object.keys(s.state('ui').values)).toEqual(['a.lines', 'a.size', 'b.color', 'b.palette']);
+    expect(Object.keys(s.state('backend').values)).toEqual(['a.mode', 'b.on', 'b.path']);
+    expect(s.sections('ui').map((sec) => sec.id)).toEqual(['a', 'b']);
+    expect(s.sections('backend').map((sec) => sec.id)).toEqual(['a', 'b']);
+    const sec = new Settings('', { modules: [{ sections: [{ id: 'p', order: 66, domain: 'ai', plugin: 'usage' }] }] }).sections();
+    expect(JSON.stringify(sec)).toBe('[{"id":"p","order":66,"domain":"ai","plugin":"usage"}]');
   });
 
   test('watch', async () => {
@@ -462,6 +631,20 @@ describe('settings', () => {
     writeFileSync(path, `{"a.size": 15}`);
     touchAhead(path, 5);
     expect(await changed).toEqual([{ key: 'a.size', machine: '' }]);
+    // A broken hand edit triggers the single-shot #unsure recheck and falls back
+    // to defaults without requiring periodic polling.
+    const fellBack = new Promise<Change[]>((resolve) => {
+      const off = s.onChange((c) => {
+        if (s.state().problems.some((p) => p.code === 'parse')) {
+          off();
+          resolve(c);
+        }
+      });
+    });
+    writeFileSync(path, `{"a.size": `);
+    touchAhead(path, 10);
+    expect(await fellBack).toEqual([{ key: 'a.size', machine: '' }]);
+    expect(s.get('a.size')).toBe(13);
     ac.abort();
     await Promise.all([done, mine]);
   });

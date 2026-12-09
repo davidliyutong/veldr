@@ -8,7 +8,7 @@ test('parseRange', () => {
     ['bytes=90-200', 100, { start: 90, length: 10 }],
     ['bytes=-10', 100, { start: 90, length: 10 }],
     ['bytes=-500', 100, { start: 0, length: 100 }],
-    ['bytes=+5-', 100, { start: 5, length: 95 }],
+    ['bytes=+5-', 100, null],
     ['bytes=100-', 100, null],
     ['bytes=5-1', 100, null],
     ['bytes=0-1,5-6', 100, null],
@@ -39,7 +39,7 @@ test('content types are never active', () => {
   for (const [name, want] of Object.entries(cases)) expect([name, contentType(name)]).toEqual([name, want]);
 });
 
-test('attachment names as Go writes them', () => {
+test('attachment names: a token, quoted ASCII, RFC 2231 for the rest', () => {
   expect(attachment('proj.zip')).toBe('attachment; filename=proj.zip');
   expect(attachment('notes é.md')).toBe("attachment; filename*=utf-8''notes%20%C3%A9.md");
   expect(attachment('my file "x".txt')).toBe('attachment; filename="my file \\"x\\".txt"');

@@ -2,7 +2,9 @@
 // sizes, licenses and SHA-256 checksums verified before activation
 // (models/manager.ts). Three sizes of the code completion model: 0.5B for
 // CPUs, 1.5B for most machines, 3B with a GPU (the same base models
-// llama.cpp's editor extensions use for completion).
+// llama.cpp's editor extensions use for completion). The speech model
+// requires the voice detection model: the two install as one download and the
+// voice detection model goes with the speech model (models/manager.ts).
 
 export const RUNTIME_ABI_VERSION = 1;
 
@@ -30,6 +32,10 @@ export interface CatalogModel {
   fimTokens?: { prefix: string; suffix: string; middle: string };
   /** Recommended where the local engine runs on a GPU, or on the CPU. */
   recommendedFor?: 'gpu' | 'cpu';
+  /** Models this one does not work without: installed with it (one
+   * download), removed with it unless another installed model requires
+   * them, and part of whether it counts as installed. */
+  requires?: readonly ModelId[];
   files: readonly CatalogFile[];
 }
 
@@ -123,6 +129,7 @@ export const MODEL_CATALOG: readonly CatalogModel[] = [
     abi: RUNTIME_ABI_VERSION,
     sizeBytes: 239_233_841 + 315_894,
     license: 'Apache-2.0',
+    requires: ['silero-vad'],
     files: [
       {
         key: 'main',

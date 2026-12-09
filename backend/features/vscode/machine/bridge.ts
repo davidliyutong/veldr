@@ -15,7 +15,7 @@ import { Reader } from '#shared/lib/streamio.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
 import type { MachineSession } from '#machine/feature.ts';
-import { pipe } from '#machine/hcop.ts';
+import { pipe } from '#machine/pipe.ts';
 import { serveSocket } from '#machine/sockets.ts';
 import type { Layout } from './layout.ts';
 

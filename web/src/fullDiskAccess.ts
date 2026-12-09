@@ -9,8 +9,8 @@
 
 import { APP_NAME } from './brand';
 import { confirmDialog } from './dialog';
+import { host, hostCaps } from './host';
 import { t } from './i18n';
-import { desktopShell } from './shell';
 import { useStore } from './state/store';
 
 /** Granted, denied or unknown, for files (the app) and terminals
@@ -19,7 +19,9 @@ export type Access = 'granted' | 'denied' | 'unknown';
 export interface PrivacyState {
   files: Access;
   terminals: Access;
+  /** The terminals' program (the terminal core's): its path and kind. */
   hc: string;
+  kind?: 'internal' | 'herdr-core';
 }
 
 /** The settings row's id, which Open Full Disk Access Settings… shows. */
@@ -27,7 +29,7 @@ export const FDA_ROW = 'fullDiskAccess';
 
 /** Whether this page can ask for Full Disk Access: the desktop app on macOS. */
 export function fullDiskAccessAvailable(): boolean {
-  return !!desktopShell?.privacy;
+  return hostCaps().fullDiskAccess;
 }
 
 /** The hub's local machine, whose processes the access concerns. */
@@ -46,7 +48,12 @@ export async function fetchPrivacy(m: string): Promise<PrivacyState> {
     const res = await fetch(`/api/m/${encodeURIComponent(m)}/privacy`);
     if (res.ok) {
       const body = (await res.json()) as Partial<PrivacyState>;
-      return { files: access(body.files), terminals: access(body.terminals), hc: typeof body.hc === 'string' ? body.hc : '' };
+      return {
+        files: access(body.files),
+        terminals: access(body.terminals),
+        hc: typeof body.hc === 'string' ? body.hc : '',
+        ...(body.kind === 'internal' || body.kind === 'herdr-core' ? { kind: body.kind } : {}),
+      };
     }
   } catch {
     /* unknown */
@@ -57,18 +64,20 @@ export async function fetchPrivacy(m: string): Promise<PrivacyState> {
 /** Open Full Disk Access Settings…: System Settings at the list, and the
  * settings' row, which says what to turn on there and what to restart. */
 export function openFullDiskAccess() {
-  if (!desktopShell?.privacy) return;
+  const fda = host().fullDiskAccess;
+  if (!fda.available) return;
   useStore.getState().openSettings({ page: 'terminal', row: FDA_ROW });
-  desktopShell.privacy.openFullDiskAccess();
+  fda.openFullDiskAccess();
 }
 
 /** Quits the app and opens it again, after asking. */
 export async function relaunchApp() {
-  if (!desktopShell?.privacy) return;
+  const fda = host().fullDiskAccess;
+  if (!fda.available) return;
   const ok = await confirmDialog({
     title: t('fda.relaunchTitle', { app: APP_NAME }),
     message: t('fda.relaunchInfo'),
     confirm: t('fda.relaunchConfirm'),
   });
-  if (ok) desktopShell.privacy.relaunch();
+  if (ok) fda.relaunch();
 }

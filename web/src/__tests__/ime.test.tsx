@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { InlineEdit } from '../components/InlineEdit';
+import { InlineRename } from '../ui/InlineRename';
 import { guardImeKeys, imeKey } from '../ime';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -33,7 +33,7 @@ describe('input method keys', () => {
 
   it('leaves a rename open on the Enter that commits a composition', async () => {
     const done = vi.fn();
-    await act(async () => root.render(createElement(InlineEdit, { value: 'old', onDone: done })));
+    await act(async () => root.render(createElement(InlineRename, { value: 'old', onDone: done })));
     const input = host.querySelector('input')!;
     input.value = 'my tab';
     await act(async () => void key(input, { key: 'Enter', isComposing: true }));

@@ -15,13 +15,14 @@
 // (partial_write). Through a symbolic link the link's target is written
 // (the caller resolves it); the link stays.
 import { randomBytes } from 'node:crypto';
-import { close, constants, fstat, fstatSync, fsync, ftruncate, lstatSync, read, unlinkSync, write, type Stats } from 'node:fs';
-import { chmod, lstat, mkdir, open, readdir, realpath, stat, unlink, type FileHandle } from 'node:fs/promises';
+import { close, constants, fchmod, fstat, fstatSync, fsync, ftruncate, lstatSync, read, unlinkSync, write, type Stats } from 'node:fs';
+import { chmod, lstat, mkdir, open, readdir, realpath, rename as renameAsync, stat, unlink, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { promisify } from 'node:util';
 import { Fail } from '#shared/lib/fail.ts';
 import { ChunkReader } from '#shared/proto/agentproto/index.ts';
-import { openNoLinks } from '#machine/sys/fs.ts';
+import { notePending, UPLOAD_TEMP_PREFIX } from '#machine/pending.ts';
+import { openNoLinks, renameNoReplace } from '#machine/sys/fs.ts';
 import type { Entry } from '../protocol.ts';
 import { codeOf, entryOf, errCode } from './guard.ts';
 
@@ -30,9 +31,15 @@ const writeAsync = promisify(write);
 const syncAsync = promisify(fsync);
 const readAsync = promisify(read);
 const fstatAsync = promisify(fstat);
+const fchmodAsync = promisify(fchmod);
 const truncateAsync = promisify(ftruncate);
 const closeAsync = promisify(close);
 const saving = new Map<string, Promise<unknown>>();
+
+/** Prefix of private 0600 temporary files streamed beside upload targets. */
+export const UPLOAD_TMP_PREFIX = UPLOAD_TEMP_PREFIX;
+
+const defaultFileMode = (): number => 0o666 & ~process.umask();
 
 /** A save rechecks the descriptor after earlier writes to the same inode,
  * including writes through another hard link. */
@@ -268,12 +275,21 @@ async function fillSynced(fd: number, src: Source, fill: Fill): Promise<void> {
   }
 }
 
-/** Removes p while it names the file open as fd. */
-function removeOwn(p: string, fd: number): void {
+/** Checks whether path p still refers to the exact inode open as fd. */
+function isOwnPath(p: string, fd: number): boolean {
   try {
     const o = fstatSync(fd, { bigint: true });
     const l = lstatSync(p, { bigint: true });
-    if (o.dev === l.dev && o.ino === l.ino) unlinkSync(p);
+    return o.dev === l.dev && o.ino === l.ino;
+  } catch {
+    return false;
+  }
+}
+
+/** Removes p while it names the file open as fd. */
+function removeOwn(p: string, fd: number): void {
+  try {
+    if (isOwnPath(p, fd)) unlinkSync(p);
   } catch {
     // gone
   }
@@ -307,6 +323,213 @@ export async function receiveText(chunks: ChunkReader, limit: number): Promise<B
   const parts: Buffer[] = [];
   await receive(chunks, limit, (b) => void parts.push(b));
   return Buffer.concat(parts);
+}
+
+/** Options for streaming an upload directly into the target's parent directory. */
+export interface UploadFileOptions {
+  /** Agent data directory, used only as fallback staging when the target's
+   * parent directory cannot hold a temp file (e.g. replacing a writable file
+   * inside a read-only directory). */
+  base: string;
+  /** This host's directory of the agent, where the temporary file is noted
+   * while it exists, for housekeeping to remove it if the node ends
+   * meanwhile (#machine/pending.ts). */
+  pending?: string;
+  /** Target path (guard-checked; links resolved when replace is set). */
+  path: string;
+  /** Incoming ChunkWriter body. */
+  chunks: ChunkReader;
+  /** Maximum permitted size in bytes. */
+  limit: number;
+  /** Replace path instead of claiming a free name (path, name-1.ext…). */
+  replace?: boolean;
+  /** Non-replacing rename (machine/sys renameNoReplace; injectable for tests). */
+  rename?: (from: string, to: string) => void;
+  /** Atomic replacing rename (fs.promises.rename; injectable for tests). */
+  replaceRename?: (from: string, to: string) => Promise<void> | void;
+  /** In-place writer used on fallback (default copyInto; injectable for tests). */
+  fill?: Fill;
+  /** Re-validates the resolved parent target path against Guard after realpath. */
+  checkDir?: (realTarget: string) => void;
+}
+
+/** Rejects a non-regular file target (directory, FIFO, device) before streaming
+ * when replacing a path. */
+export async function checkUploadReplaceTarget(p: string): Promise<void> {
+  const lfi = await lstatOrNull(p);
+  if (lfi && !lfi.isFile() && !lfi.isSymbolicLink()) throw notRegular(p);
+}
+
+/** Streams an upload directly into a private 0600 temp file in the target's
+ * parent directory (same filesystem, 1x disk I/O) and atomically renames it
+ * into place:
+ *   - Without replace: atomically claims the first free name via renameNoReplace
+ *     and applies umask-filtered permissions via fchmod on the open fd.
+ *   - With replace: creates atomically when absent; when a regular file exists,
+ *     opens it with openNoLinks (O_WRONLY | O_NOFOLLOW) to verify permissions
+ *     and symlink safety, then atomically swaps it in place for single-link
+ *     owned files on the same filesystem (preserving mode), or rewrites in place
+ *     for hard-linked / foreign-owned files so hard links and inode stay intact.
+ *   - Falls back to staging + copy ONLY when the parent directory is unwritable
+ *     for replace (e.g. 0555 dir with a writable file) or on EXDEV. */
+export async function uploadFile(opts: UploadFileOptions): Promise<Entry> {
+  const { base, path: abs, chunks, limit, replace = false } = opts;
+  const renameNoRep = opts.rename ?? renameNoReplace;
+  const replaceRename = opts.replaceRename ?? renameAsync;
+  const fill = opts.fill ?? copyInto;
+
+  let realDir = '';
+  let tmpPath = '';
+  let fd = -1;
+  let tempErr: unknown;
+  try {
+    realDir = await realpath(dirname(abs));
+    opts.checkDir?.(join(realDir, basename(abs)));
+    for (let i = 0; i < 100 && fd < 0; i++) {
+      const candidate = join(realDir, `${UPLOAD_TMP_PREFIX}${randomBytes(8).toString('hex')}`);
+      try {
+        fd = openNoLinks(
+          candidate,
+          constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_NOCTTY,
+          0o600,
+        );
+        tmpPath = candidate;
+      } catch (e) {
+        if (errCode(e) !== 'EEXIST') throw e;
+      }
+    }
+    if (fd < 0) throw new Fail('exists', 409, `no free temp name in ${realDir}`);
+  } catch (e) {
+    tempErr = e;
+  }
+
+  if (fd < 0) {
+    const code = errCode(tempErr);
+    if (replace && (code === 'EACCES' || code === 'EPERM' || code === 'EROFS')) {
+      return await staged(base, chunks, limit, (src) => writeFile(abs, src, { force: true }, fill));
+    }
+    if (code === 'ELOOP') throw conflict(abs, await lstatOrNull(abs));
+    throw codeOf(tempErr);
+  }
+
+  const unnote = await notePending(opts.pending, tmpPath);
+  let size = 0;
+  let committed = false;
+  try {
+    await receive(chunks, limit, async (b) => {
+      for (let off = 0; off < b.length;) {
+        off += (await writeAsync(fd, b, off, b.length - off, size + off)).bytesWritten;
+      }
+      size += b.length;
+    });
+    await syncAsync(fd);
+
+    if (!isOwnPath(tmpPath, fd)) throw conflict(abs, await lstatOrNull(abs));
+
+    if (!replace) {
+      if (fill !== copyInto) return await createFree(abs, fileSource(fd, size), fill);
+      const realBase = join(realDir, basename(abs));
+      const mode = defaultFileMode();
+      for (let i = 0; i < 1000; i++) {
+        const destReal = numbered(realBase, i);
+        const destDisplay = numbered(abs, i);
+        if (!isOwnPath(tmpPath, fd)) throw conflict(destDisplay, await lstatOrNull(destReal));
+        try {
+          renameNoRep(tmpPath, destReal);
+          committed = true;
+        } catch (e) {
+          const code = errCode(e);
+          if (code === 'EEXIST') continue;
+          if (code === 'EXDEV') return await createFree(abs, fileSource(fd, size), fill);
+          throw codeOf(e);
+        }
+        await fchmodAsync(fd, mode);
+        return entryOf(destDisplay, await fstatAsync(fd));
+      }
+      throw new Fail('exists', 409, `no free name for ${abs}`);
+    }
+
+    // replace === true
+    const real = join(realDir, basename(abs));
+    if (fill !== copyInto) return await writeFile(abs, fileSource(fd, size), { force: true }, fill);
+
+    const lfi = await lstatOrNull(real);
+    if (lfi && !lfi.isFile() && !lfi.isSymbolicLink()) throw notRegular(abs);
+    if (!lfi) {
+      if (!isOwnPath(tmpPath, fd)) throw conflict(abs, await lstatOrNull(real));
+      try {
+        renameNoRep(tmpPath, real);
+        committed = true;
+        await fchmodAsync(fd, defaultFileMode());
+        return entryOf(abs, await fstatAsync(fd));
+      } catch (e) {
+        const code = errCode(e);
+        if (code === 'EXDEV') return await writeFile(abs, fileSource(fd, size), { force: true }, fill);
+        if (code !== 'EEXIST') throw codeOf(e);
+      }
+    }
+
+    let existingFd: number;
+    try {
+      existingFd = openNoLinks(real, constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_NOCTTY);
+    } catch (e) {
+      switch (errCode(e)) {
+        case 'ENOENT': {
+          if (!isOwnPath(tmpPath, fd)) throw conflict(abs, await lstatOrNull(real));
+          try {
+            renameNoRep(tmpPath, real);
+            committed = true;
+            await fchmodAsync(fd, defaultFileMode());
+            return entryOf(abs, await fstatAsync(fd));
+          } catch (re) {
+            if (errCode(re) === 'EEXIST' || errCode(re) === 'EXDEV') {
+              return await writeFile(abs, fileSource(fd, size), { force: true }, fill);
+            }
+            throw codeOf(re);
+          }
+        }
+        case 'ELOOP':
+          throw conflict(abs, await lstatOrNull(real));
+        case 'EISDIR':
+        case 'ENXIO':
+          throw notRegular(abs);
+      }
+      throw codeOf(e);
+    }
+
+    try {
+      return await withFileWrite(abs, existingFd, async () => {
+        const cur = await fstatAsync(existingFd);
+        if (!cur.nlink) throw conflict(abs, await lstatOrNull(real));
+        const own = await fstatAsync(fd);
+        const sameOwner = process.geteuid === undefined || cur.uid === process.geteuid();
+        if (cur.nlink === 1 && cur.dev === own.dev && sameOwner && isOwnPath(tmpPath, fd) && isOwnPath(real, existingFd)) {
+          await fchmodAsync(fd, cur.mode & 0o777);
+          try {
+            await replaceRename(tmpPath, real);
+            committed = true;
+            return entryOf(abs, await fstatAsync(fd));
+          } catch (e) {
+            if (errCode(e) !== 'EXDEV') throw codeOf(e);
+            await fchmodAsync(fd, 0o600).catch(() => {});
+          }
+        }
+        try {
+          await truncateAsync(existingFd, 0);
+        } catch (e) {
+          throw codeOf(e);
+        }
+        await fillSynced(existingFd, fileSource(fd, size), fill);
+        return entryOf(abs, await fstatAsync(existingFd));
+      });
+    } finally {
+      await closeAsync(existingFd).catch(() => {});
+    }
+  } finally {
+    if (!committed) removeOwn(tmpPath, fd);
+    await closeAsync(fd).catch(() => {});
+    await unnote();
+  }
 }
 
 /** Receives an upload into a new file (0600) of the data directory's

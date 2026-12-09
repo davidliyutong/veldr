@@ -1,7 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { AgentProcesses, Tail, signalGroup } from './agentproc.ts';
 
 const SH = '/bin/sh';
@@ -49,7 +50,7 @@ describe('agent processes', () => {
   });
 
   test('stop: input closed first, then SIGTERM, then SIGKILL for a program that ignores both', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'agentproc-'));
+    const dir = tempDir('agentproc-');
     const procs = new AgentProcesses();
     // Ignores SIGTERM and its input's end; a program it left in its group
     // writes its pid.
@@ -73,7 +74,7 @@ describe('agent processes', () => {
   });
 
   test('what a program left in its group goes once it exited', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'agentproc-'));
+    const dir = tempDir('agentproc-');
     const procs = new AgentProcesses();
     const p = await procs.spawn([SH, '-c', `sleep 30 & echo $! > ${dir}/bg; exit 0`], { cwd: dir, env });
     await p.exited;

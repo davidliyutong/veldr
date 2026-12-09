@@ -1,9 +1,25 @@
 import { describe, expect, test } from 'bun:test';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { ADAPTERS, Adapter, PLACEHOLDER, all, byId, chatKinds, chatSpec, validSessionId, type Kind } from './kinds.ts';
+import {
+  ADAPTERS,
+  Adapter,
+  ONE_SHOT_ISOLATIONS,
+  PLACEHOLDER,
+  all,
+  byId,
+  chatIds,
+  chatKinds,
+  chatSpec,
+  oneShots,
+  validSessionId,
+  validSessionIdFor,
+  type Kind,
+} from './kinds.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
+import { MODES } from '#shared/proto/chatproto/index.ts';
 import { PROVIDERS } from '#features/usage/settings.ts';
+import { acpIsolationMode } from '#features/chat/machine/acp/oneshot.ts';
 
 const repo = REPO_ROOT;
 const ids = (list: Kind[]) => list.map((k) => k.id);
@@ -41,6 +57,10 @@ test('kinds match the manifests and the settings', () => {
   for (const k of all()) {
     expect(k.title).not.toBe('');
     if (k.usageProvider !== undefined) expect<readonly string[]>(PROVIDERS).toContain(k.usageProvider);
+    if (k.usageLimits !== undefined) {
+      expect(k.usageLimits).toBe(true);
+      expect(k.usageProvider).toBeDefined();
+    }
     if (k.transcript !== undefined) {
       expect(k.resumeById).toBeDefined();
       expect(k.continueLatest).toBeDefined();
@@ -64,7 +84,14 @@ test('kinds keep the UI’s commands', () => {
       expect(k.start).toEqual([k.id]);
     }
   }
-  expect(cont).toEqual({ claude: 'claude --continue', codex: 'codex resume --last', agy: 'agy --continue' });
+  expect(cont).toEqual({
+    claude: 'claude --continue',
+    codex: 'codex resume --last',
+    agy: 'agy --continue',
+    opencode: 'opencode --continue',
+    kimi: 'kimi --continue',
+    grok: 'grok --continue',
+  });
   expect(started).toEqual(['claude', 'codex', 'agy', 'gemini', 'opencode', 'kimi', 'grok', 'cursor', 'copilot', 'qwen', 'amp']);
   const claude = byId('claude')!;
   expect(claude.resumeById).toEqual(['claude', '--resume', PLACEHOLDER]);
@@ -75,6 +102,9 @@ test('kinds keep the UI’s commands', () => {
   const agy = byId('agy')!;
   expect(agy.resumeById).toEqual(['agy', '--resume', PLACEHOLDER]);
   expect(agy.newSession).toBeUndefined();
+  expect(byId('kimi')?.resumeById).toEqual(['kimi', '--session', PLACEHOLDER]);
+  expect(byId('grok')?.resumeById).toEqual(['grok', '--resume', PLACEHOLDER]);
+  expect(byId('opencode')?.resumeById).toEqual(['opencode', '--session', PLACEHOLDER]);
   expect(byId('nobody')).toBeUndefined();
 });
 
@@ -101,7 +131,13 @@ test('session ids', () => {
     '0b6f5c1e-8d3a-4c2b-9e1f-2a3b4c5d6e7g',
   ]) {
     expect(validSessionId(bad)).toBe(false);
+    expect(validSessionIdFor('claude', bad)).toBe(false);
+    expect(validSessionIdFor('opencode', bad)).toBe(false);
   }
+  expect(validSessionIdFor('opencode', 'ses_abc12345')).toBe(true);
+  expect(validSessionIdFor('opencode', good)).toBe(true);
+  expect(validSessionIdFor('claude', 'ses_abc12345')).toBe(false);
+  expect(validSessionIdFor('opencode', 'ses_../bad')).toBe(false);
 });
 
 // The registry cannot be changed through what all, byId, chatKinds and
@@ -116,16 +152,30 @@ test('kinds are copies', () => {
   spec.argv[0] = 'rm';
   spec.adapter = Adapter.ACP;
   const grok = chatSpec('grok')!;
+  grok.modes.push('plan');
+  grok.oneShot!.isolation = 'strict';
+  oneShots()[0]![1].isolation = 'opt_in';
+  byId('kimi')!.chat!.modes.push('acceptEdits');
   grok.newSessionMeta!.yoloMode = true;
   grok.argv.splice(1, grok.argv.length - 1, '--yolo');
   const again = byId('claude')!;
   expect(again.start![0]).toBe('claude');
   expect(again.resumeById![0]).toBe('claude');
   expect(again.chat!.adapter).toBe(Adapter.Claude);
-  expect(chatSpec('claude')).toEqual({ adapter: Adapter.Claude, argv: ['claude'] });
+  expect(chatSpec('claude')).toEqual({
+    adapter: Adapter.Claude,
+    modes: ['default', 'acceptEdits', 'plan', 'full'],
+    argv: ['claude'],
+    oneShot: { isolation: 'strict', minVersion: '2.1.0' },
+  });
   expect(chatSpec('grok')!.newSessionMeta).toEqual({ yoloMode: false });
   expect(chatSpec('grok')!.argv).toEqual(['grok', 'agent', '--no-leader', 'stdio']);
+  expect(chatSpec('grok')!.modes).toEqual(['default', 'acceptEdits', 'full']);
+  expect(chatSpec('grok')!.oneShot).toEqual({ isolation: 'ephemeral_home' });
+  expect(oneShots()[0]).toEqual(['claude', { isolation: 'strict', minVersion: '2.1.0' }]);
+  expect(byId('kimi')!.chat!.modes).toEqual(['default', 'plan', 'full']);
   expect(() => (ADAPTERS as string[]).push('x')).toThrow();
+  expect(() => (ONE_SHOT_ISOLATIONS as string[]).push('x')).toThrow();
 });
 
 // The kinds the chat host runs: each has a detector manifest (so its
@@ -136,6 +186,7 @@ test('kinds are copies', () => {
 test('chat kinds', () => {
   const manifests = manifestIds();
   expect(ids(chatKinds())).toEqual(['claude', 'codex', 'agy', 'kimi', 'grok']);
+  expect(chatIds()).toEqual(ids(chatKinds()));
   for (const k of all()) {
     const spec = chatSpec(k.id);
     if (!k.chat) {
@@ -149,6 +200,13 @@ test('chat kinds', () => {
     expect(spec!.argv.length).toBeGreaterThan(0);
     expect(k.start?.length).toBeGreaterThan(0);
     expect(spec!.argv[0]).toBe(k.start![0]!);
+    // Its permission modes: some of chatproto's, in their order, the
+    // default first, as the kind's JSON has them.
+    expect(spec!.modes[0]).toBe('default');
+    expect(spec!.modes).toEqual(MODES.filter((m) => spec!.modes.includes(m)));
+    expect(k.chat.modes).toEqual(spec!.modes);
+    // Its one-shot's tier, which the UI tells (an opt-in agent).
+    expect(k.chat.isolation).toBe(spec!.oneShot?.isolation);
     const meta = spec!.newSessionMeta;
     if (meta !== undefined) {
       expect(k.chat.adapter).toBe(Adapter.ACP);
@@ -169,21 +227,72 @@ test('chat kinds', () => {
     expect(`${spec.adapter} [${spec.argv.join(' ')}]`).toBe(w);
   }
   expect(ADAPTERS).toEqual(['claude', 'codex', 'acp']);
+  const modes = Object.fromEntries(chatKinds().map((k) => [k.id, k.chat!.modes.join(' ')]));
+  expect(modes).toEqual({
+    claude: 'default acceptEdits plan full',
+    codex: 'default acceptEdits plan full',
+    agy: 'default acceptEdits plan full',
+    kimi: 'default plan full',
+    grok: 'default acceptEdits full',
+  });
+});
+
+// The AI assistant's one-shots: kinds with a chat, each with a tier; an
+// ACP agent's tier is its sandbox profile's (an ephemeral home needs one
+// that knows where its credentials are), and only a strict tier names the
+// oldest version that has its flags.
+test('one-shots', () => {
+  const got = Object.fromEntries(oneShots().map(([id, o]) => [id, o]));
+  expect(got).toEqual({
+    claude: { isolation: 'strict', minVersion: '2.1.0' },
+    codex: { isolation: 'strict', minVersion: '0.172.0' },
+    agy: { isolation: 'opt_in' },
+    kimi: { isolation: 'ephemeral_home' },
+    grok: { isolation: 'ephemeral_home' },
+  });
+  for (const [id, o] of oneShots()) {
+    const spec = chatSpec(id)!;
+    expect(spec.oneShot).toEqual(o);
+    expect(ONE_SHOT_ISOLATIONS).toContain(o.isolation);
+    if (o.minVersion !== undefined) expect(o.minVersion).toMatch(/^\d+\.\d+\.\d+$/);
+    if (spec.adapter === Adapter.ACP) expect(acpIsolationMode(id)).toBe(o.isolation as 'ephemeral_home' | 'opt_in');
+    else expect(o.isolation).toBe('strict');
+  }
+});
+
+// What the features derive from the kinds, as the registry's settings
+// write it: each chat kind's permission mode, purpose, last model and item
+// in the new-tab menu, and each usage provider's switch.
+test('the settings of each kind', () => {
+  const settings = registry().settings as Record<string, unknown>;
+  for (const id of chatIds()) {
+    expect(settings[`chat.permissionMode.${id}`]).toBe('inherit');
+    expect(settings[`purpose.chat.${id}`]).toBe(`${id}/`);
+    expect(settings[`chat.lastModel.${id}`]).toBe('');
+    expect(settings[`chat.newTabMenu.${id}`]).toBe(true);
+  }
+  for (const k of all()) if (k.usageProvider) expect(settings[`usage.providers.${k.usageProvider}`]).toBe(true);
 });
 
 describe('JSON', () => {
   // The kinds' JSON, as the web UI reads it from the generated registry.
   test('a kind', () => {
     expect(JSON.stringify(byId('codex'))).toBe(
-      '{"id":"codex","title":"Codex","usageProvider":"codex","start":["codex"],"continueLatest":["codex","resume","--last"],"resumeById":["codex","resume","{id}"],"transcript":"codex","chat":{"adapter":"codex"}}',
+      '{"id":"codex","title":"Codex","usageProvider":"codex","usageLimits":true,"start":["codex"],"continueLatest":["codex","resume","--last"],"resumeById":["codex","resume","{id}"],"transcript":"codex","chat":{"adapter":"codex","modes":["default","acceptEdits","plan","full"],"isolation":"strict"}}',
     );
     expect(JSON.stringify(byId('agy'))).toBe(
-      '{"id":"agy","title":"Antigravity","usageProvider":"antigravity","start":["agy"],"continueLatest":["agy","--continue"],"resumeById":["agy","--resume","{id}"],"transcript":"agy","chat":{"adapter":"acp"}}',
+      '{"id":"agy","title":"Antigravity","usageProvider":"antigravity","usageLimits":true,"start":["agy"],"continueLatest":["agy","--continue"],"resumeById":["agy","--resume","{id}"],"transcript":"agy","chat":{"adapter":"acp","modes":["default","acceptEdits","plan","full"],"isolation":"opt_in"}}',
     );
-    // A chat's command, environment and session metadata stay on the
-    // machine's side.
+    // A chat's command, environment, session metadata and one-shot's
+    // minimum version stay on the machine's and the hub's side.
     expect(JSON.stringify(byId('grok'))).toBe(
-      '{"id":"grok","title":"Grok","usageProvider":"grok","start":["grok"],"chat":{"adapter":"acp"}}',
+      '{"id":"grok","title":"Grok","usageProvider":"grok","usageLimits":true,"start":["grok"],"continueLatest":["grok","--continue"],"resumeById":["grok","--resume","{id}"],"transcript":"grok","chat":{"adapter":"acp","modes":["default","acceptEdits","full"],"isolation":"ephemeral_home"}}',
+    );
+    expect(JSON.stringify(byId('kimi'))).toBe(
+      '{"id":"kimi","title":"Kimi Code","usageProvider":"kimi","usageLimits":true,"start":["kimi"],"continueLatest":["kimi","--continue"],"resumeById":["kimi","--session","{id}"],"transcript":"kimi","chat":{"adapter":"acp","modes":["default","plan","full"],"isolation":"ephemeral_home"}}',
+    );
+    expect(JSON.stringify(byId('opencode'))).toBe(
+      '{"id":"opencode","title":"OpenCode","usageProvider":"opencode","start":["opencode"],"continueLatest":["opencode","--continue"],"resumeById":["opencode","--session","{id}"],"transcript":"opencode"}',
     );
     expect(JSON.stringify(byId('droid'))).toBe('{"id":"droid","title":"Droid"}');
   });

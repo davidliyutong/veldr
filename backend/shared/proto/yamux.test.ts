@@ -5,7 +5,7 @@ import { createServer, connect, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Duplex } from 'node:stream';
-import { INITIAL_WINDOW, Session, Stream } from './yamux.ts';
+import { INITIAL_WINDOW, Session, Stream, closeStream } from './yamux.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { extended } from '#shared/testdata/extended.ts';
 
@@ -151,6 +151,28 @@ async function pair(serverConfig = {}, clientConfig = {}): Promise<[Session, Ses
   return [client, server];
 }
 
+test('a stream reset just before it is closed fails nothing (its error comes a tick later)', async () => {
+  const errors: unknown[] = [];
+  const onUncaught = (e: unknown) => errors.push(e);
+  process.on('uncaughtException', onUncaught);
+  try {
+    const st = new Duplex({
+      read() {},
+      write(_c, _e, cb) {
+        cb();
+      },
+    });
+    const reader = new Reader(st);
+    st.destroy(new Error('stream reset'));
+    reader.release();
+    closeStream(st);
+    await new Promise((r) => setTimeout(r, 20));
+  } finally {
+    process.off('uncaughtException', onUncaught);
+  }
+  expect(errors).toEqual([]);
+});
+
 describe('TypeScript to TypeScript', () => {
   test('the receive limit is checked as soon as the data header is complete', () => {
     const conn = new Duplex({
@@ -183,6 +205,24 @@ describe('TypeScript to TypeScript', () => {
     s.end(sent);
     const got = await new Reader(accepted).exactly(n);
     expect(got.equals(sent)).toBe(true);
+    client.close();
+  }, 10_000);
+
+  // A stream of bulk data (program windows' frames) lets its peer send
+  // more than the session's window before it reads.
+  test('a stream grows its window for its peer', async () => {
+    const [client, server] = await pair();
+    const s = await client.open();
+    s.on('error', () => {});
+    s.write(Buffer.from('hi'));
+    const accepted = await server.accept();
+    accepted.on('error', () => {});
+    (accepted as Stream).growWindow(8 << 20);
+    const sent = await new Promise<boolean>((resolve) => {
+      const t = setTimeout(() => resolve(false), 3000);
+      s.write(Buffer.alloc(3 << 20, 1), () => (clearTimeout(t), resolve(true)));
+    });
+    expect(sent).toBe(true);
     client.close();
   }, 10_000);
 
@@ -264,6 +304,53 @@ describe('TypeScript to TypeScript', () => {
     } finally {
       client.close();
     }
+  });
+
+  test('SYN and RST in the same chunk while accept() awaits never throws an uncaught error', async () => {
+    const conn = new Duplex({
+      read() {},
+      write(_chunk, _encoding, cb) {
+        cb();
+      },
+    });
+    const server = new Session(conn, false, { keepAliveMs: 0 });
+    const uncaught: unknown[] = [];
+    const onUncaught = (e: unknown) => uncaught.push(e);
+    process.on('uncaughtException', onUncaught);
+    try {
+      const makeFrame = (flags: number, id: number) => {
+        const b = Buffer.alloc(12);
+        b[0] = 0; // version
+        b[1] = 1; // T_WINDOW
+        b.writeUInt16BE(flags, 2);
+        b.writeUInt32BE(id, 4);
+        b.writeUInt32BE(0, 8);
+        return b;
+      };
+      // Case 1: accept() waiter attaches an error listener on microtask resume.
+      const streamErrors: unknown[] = [];
+      const accepted1 = server.accept().then((st) => {
+        st.on('error', (e) => streamErrors.push(e));
+        return st;
+      });
+      conn.emit('data', Buffer.concat([makeFrame(0x1 /* SYN */, 1), makeFrame(0x8 /* RST */, 1)]));
+      const st1 = await accepted1;
+      await new Promise((r) => setTimeout(r, 20));
+      expect(st1.destroyed).toBe(true);
+      expect(streamErrors.map((e) => (e as NodeJS.ErrnoException).code)).toEqual(['ECONNRESET']);
+
+      // Case 2: accept() waiter attaches no error listener at all.
+      const accepted2 = server.accept();
+      conn.emit('data', Buffer.concat([makeFrame(0x1 /* SYN */, 3), makeFrame(0x8 /* RST */, 3)]));
+      const st2 = await accepted2;
+      await new Promise((r) => setTimeout(r, 20));
+      expect(st2.destroyed).toBe(true);
+      expect(server.closed).toBe(false);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+      server.close();
+    }
+    expect(uncaught).toEqual([]);
   });
 
   test('closing the session ends the streams and fails new ones', async () => {

@@ -25,10 +25,12 @@ import type { Registry } from '#features/providers/registry.ts';
 import type { Client } from '#kernel/http/env.ts';
 import type { Opener } from './hostconn.ts';
 import { ChatSwitchboard } from './switchboard.ts';
-import { SdkProvision, type SdkProvisionOptions } from './sdkprovision.ts';
+import { SdkProvision, type CachedSdkStatus, type SdkProvisionOptions } from './sdkprovision.ts';
 import { chatProtocol } from './protocol.ts';
 import { invalidateOverviews } from './overview.ts';
-import { routes } from './routes.ts';
+import { routes, type CollabChats } from './routes.ts';
+import { MemoryHiddenSessions, SavedHiddenSessions, type HiddenSessions } from './hidden.ts';
+import { hubDBBeside } from '#shared/store/index.ts';
 import { settings } from './settings.ts';
 import { DEFAULT_LIMITS, DEFAULT_TIMING, type Limits, type Timing } from './timing.ts';
 
@@ -64,15 +66,30 @@ export interface ChatOptions {
     logFailed?: boolean;
     corrupt?: boolean;
   }>;
+  /** Optional session-only managed config env variables injected into chat-host
+   * sessions when Managed Config is enabled for (machine, workspace) (feature 47). */
+  collabEnv?: (machine: string, workspace: string) => Promise<Record<string, string>>;
+  /** Whether chats collaborate, and their agent sessions (feature 47);
+   * none collaborates when absent. */
+  collabChats?: CollabChats;
+  /** Where each user's hidden sessions are kept (hidden.ts). */
+  hidden?: HiddenSessions;
 }
 
 export interface ChatFeature extends FeatureDef {
   /** The switchboard, once the hub set the feature up (tests). */
   switchboard(): ChatSwitchboard | undefined;
+  /** Read-only cached Agent SDK provisioning status for a machine (for Dependency Doctor). */
+  sdkStatus(machineId: string): CachedSdkStatus;
+  /** Calls fn with the states of machine m's chats each time the hub tells
+   * them to the pages (those that changed, or all), until the returned
+   * function is called (feature 47's agents). */
+  onStates(fn: (m: string, states: readonly chat.ChatState[], o: { full: boolean; stale: boolean }) => void): () => void;
 }
 
 export function chatFeature(o: ChatOptions = {}): ChatFeature {
   let board: ChatSwitchboard | undefined;
+  const stateListeners = new Set<(m: string, states: readonly chat.ChatState[], o: { full: boolean; stale: boolean }) => void>();
   const def = defineFeature({
     id: 'chat',
     settings,
@@ -83,8 +100,11 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
         settings: ctx.settings,
         audit: ctx.audit,
         logger: ctx.logger,
-        enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('browser'),
-        broadcast: (data, m) => ctx.broadcast(data, m),
+        enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('remote'),
+        broadcast: (data, m) => {
+          ctx.broadcast(data, m);
+          for (const fn of stateListeners) fn(m, data.states, { full: data.full, stale: data.stale === true });
+        },
         publishAgent: (ev) => ctx.machines.publishAgent(ev),
         open:
           o.open ??
@@ -105,8 +125,12 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
         limits: { ...DEFAULT_LIMITS, ...o.limits },
       });
       board = h;
-      routes(ctx, h, timing, o.workspaceEnv);
-      const on = () => ctx.enabledFor('desktop') || ctx.enabledFor('browser');
+      // Each user's hidden sessions: in the hub's database, else in memory.
+      const hidden =
+        o.hidden ??
+        (ctx.settings.path ? new SavedHiddenSessions(hubDBBeside(ctx.settings.path, 'settings'), ctx.logger) : new MemoryHiddenSessions());
+      routes(ctx, h, timing, o.workspaceEnv, o.collabEnv, o.collabChats, hidden);
+      const on = () => ctx.enabledFor('desktop') || ctx.enabledFor('remote');
       const kinds = new Set(agentkinds.chatKinds().map((k) => k.id));
       o.registry?.().extend('agent', {
         caps: (e) => (e.type === 'agent' && kinds.has(e.kind) ? [`chat:${e.kind}`] : []),
@@ -139,11 +163,19 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
       });
       ctx.service('watch', (signal) => h.run(signal));
       ctx.onForget((m) => {
+        hidden.removeMachine(m);
         h.forget(m);
         h.o.sdk.forget(m);
         invalidateOverviews(h);
       });
     },
   });
-  return Object.assign(def, { switchboard: () => board });
+  return Object.assign(def, {
+    switchboard: () => board,
+    onStates: (fn: (m: string, states: readonly chat.ChatState[], o: { full: boolean; stale: boolean }) => void) => {
+      stateListeners.add(fn);
+      return () => void stateListeners.delete(fn);
+    },
+    sdkStatus: (machineId: string): CachedSdkStatus => board?.o.sdk.cachedStatus(machineId) ?? { state: 'unknown' },
+  });
 }

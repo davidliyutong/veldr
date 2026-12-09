@@ -106,7 +106,7 @@ describe('the new-tab button', () => {
     );
     expect(labels(menu())).toEqual([t('tab.newKind.terminal'), '-', 'VS Code']);
     act(() => closeMenu(false));
-    set('plugins.vscode.browser', false);
+    set('plugins.vscode.enabled', false);
     await act(async () => void (await settle()));
     expect(host.querySelector('.new-tab-kinds')).toBeNull();
     // Only Terminal is left: the menu has one item.

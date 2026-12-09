@@ -84,6 +84,25 @@ else
 fi
 
 echo
+echo "=== Native toolchains (native/) ==="
+# shellcheck source=../native/scripts/toolchains.env
+source native/scripts/toolchains.env
+tc=${NATIVE_TOOLCHAINS:-$PWD/.toolchains}
+for t in zig go; do
+  want=$([[ $t == zig ]] && echo "$ZIG_VERSION" || echo "$GO_VERSION")
+  found=$(ls -d "$tc/$t-$want-"* 2>/dev/null | head -1 || true)
+  if [[ -n "$found" ]]; then ok "$t" "$want ($found)"; else warn "$t" "$want not fetched yet (native/build.sh fetches and checks it)"; fi
+done
+for t in xz cc; do
+  if command -v "$t" >/dev/null 2>&1; then ok "$t" "$(command -v "$t")"; else warn "$t" "needed by native/ (xz unpacks zig; cc builds pty-holder for tests)"; fi
+done
+if [[ -f dist/native/SHA256SUMS ]]; then
+  ok "dist/native" "$(wc -l < dist/native/SHA256SUMS | tr -d ' ') helpers built"
+else
+  warn "dist/native" "not built (make native)"
+fi
+
+echo
 echo "=== Display & Playwright / Electron ==="
 if [[ "$OS" == Linux ]]; then
   if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
@@ -109,12 +128,7 @@ else
 fi
 
 if [[ -d e2e/node_modules/@playwright ]]; then
-  chromium=$(pnpm -C e2e exec playwright install --dry-run --no-shell chromium 2>/dev/null | sed -n 's/^ *Install location: *//p' | head -1 || true)
-  if [[ -n "$chromium" && -f "$chromium/INSTALLATION_COMPLETE" ]]; then
-    ok "playwright-chromium" "$chromium"
-  else
-    warn "playwright-chromium" "not downloaded yet (make e2e installs it on first run)"
-  fi
+  ok "e2e-deps" "Playwright in e2e/node_modules (it drives the desktop app's Electron)"
 else
   warn "e2e-deps" "e2e/node_modules missing (run make deps)"
 fi

@@ -1,23 +1,31 @@
 // The repositories the Git plugin follows: their state (branch, status),
 // read while a panel, pane, the file explorer or an editor shows the
-// repository and the page is visible. The machine's watch token (the index,
-// HEAD, the refs) is asked every POLL_MS (ACTIVE_POLL_MS while the
-// repository is active) and the status read when it moved, at least every
-// REFRESH_MS (ACTIVE_REFRESH_MS while active: changes of the working tree
-// do not move the token), at once after a change the UI made, when a
-// command or an agent's turn ended in a terminal there, and when the page
-// is shown or focused again; never more than a fifth of the time (slow
-// reads and timeouts keep the reads further apart). The file explorer's
-// decorations come from these statuses.
+// repository and the page is visible. While the hub pushes a repository's
+// changes (git.watch says it is watching; up to MAX_PUSHED_REPOS per
+// machine), the status is read when its watch token (the index, HEAD, the
+// refs) or its working tree's revision moved, and every DEGRADED_REFRESH_MS
+// when the working tree is beyond the machine's directory watches
+// (degraded). Otherwise the token is asked every POLL_MS (ACTIVE_POLL_MS
+// while the repository is active) and the status read when it moved, at
+// least every REFRESH_MS (ACTIVE_REFRESH_MS while active: changes of the
+// working tree do not move the token). A status is read at once after a change the UI made,
+// when a command or an agent's turn ended in a terminal there, and when the
+// page is shown or focused again; never more than a fifth of the time
+// (slow reads and timeouts keep the reads further apart). The file
+// explorer's decorations come from these statuses.
 
 import { useEffect } from 'react';
 import { create } from 'zustand';
+import { conn } from '../../lib/conn';
+import { onAgentActivity } from '../../lib/machine';
+import { isPageVisible, onVisibilityChange } from '../../lib/scheduler';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import { directoryOf, type TerminalRecord } from '../../term/protocol';
 import { t } from '../../i18n';
-import { refreshDecorations } from '../files/decorations';
+import { FileDecorationsService, serviceRegistry, type FileDecorationsApi } from '../platform';
 import {
+  attachGitState,
   errorText,
   gitApi,
   GitError,
@@ -29,6 +37,8 @@ import {
   type StatusFile,
   type Watch,
 } from './api';
+
+const refreshDecorations = () => serviceRegistry.peek(FileDecorationsService)?.refresh();
 
 /** How often a shown repository's watch token is read; ACTIVE_POLL_MS
  * while the repository is active. */
@@ -55,6 +65,11 @@ export const MAX_BACKOFF_MS = 5 * 60_000;
 /** How long a directory whose repository could not be asked (offline,
  * busy, timeout) waits before it is asked again. */
 export const RETRY_MS = REFRESH_MS;
+/** Fallback working-tree status interval when .git is push-watched but the
+ * working tree exceeded Linux's directory watch budget (degraded mode). */
+export const DEGRADED_REFRESH_MS = 30_000;
+/** Maximum repositories per machine the page asks the hub to push-watch. */
+export const MAX_PUSHED_REPOS = 32;
 
 export interface RepoState {
   info?: RepoInfo;
@@ -65,6 +80,8 @@ export interface RepoState {
   token?: string;
   refsToken?: string;
   configToken?: string;
+  /** Last working-tree change revision pushed by git.watch. */
+  worktreeRev?: number;
   /** Bumped when the index, HEAD or the refs changed (the watch's token
    * moved) and after a change the UI made: diffs and the editor's quick
    * diff read their sides again. */
@@ -413,17 +430,19 @@ export async function changed(m: string, root: string, o: { all?: boolean; index
   return refresh(m, root, { fresh: true, info });
 }
 
-const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible';
-
 async function poll(m: string, root: string) {
-  if (!visible()) return;
+  if (!isPageVisible()) return;
   const k = repoKey(m, root);
   if (useGit.getState().repos[k]?.busy || track(k).pending > 0) return;
+  const watcher = watchers.get(k);
+  const pushed = !!watcher?.pushed;
   let w: Watch | undefined;
-  try {
-    w = await gitApi.watch(m, root);
-  } catch {
-    // Says nothing; the periodic read shows what is wrong.
+  if (!pushed) {
+    try {
+      w = await gitApi.watch(m, root);
+    } catch {
+      // Says nothing; the periodic read shows what is wrong.
+    }
   }
   const s = useGit.getState().repos[k];
   const tr = track(k);
@@ -444,7 +463,10 @@ async function poll(m: string, root: string) {
     }
   }
   if (Date.now() < tr.nextAt) return;
-  if (tr.due || !s || Date.now() - s.readAt >= (active(tr) ? ACTIVE_REFRESH_MS : REFRESH_MS)) {
+  const periodicDue = pushed
+    ? !!watcher?.degraded && (!s || Date.now() - s.readAt >= DEGRADED_REFRESH_MS)
+    : !s || Date.now() - s.readAt >= (active(tr) ? ACTIVE_REFRESH_MS : REFRESH_MS);
+  if (tr.due || periodicDue) {
     // A move needs a read that starts after it.
     const want = { info: tr.info, fresh: tr.due };
     tr.due = tr.info = false;
@@ -452,11 +474,13 @@ async function poll(m: string, root: string) {
   }
 }
 
-/** A repository followed: by how many, its next poll, a poll running. */
+/** A repository followed: by how many, its push state, its next poll, a poll running. */
 interface Watcher {
   m: string;
   root: string;
   count: number;
+  pushed: boolean;
+  degraded: boolean;
   timer?: ReturnType<typeof setTimeout>;
   /** When the next poll is planned (unix milliseconds). */
   at: number;
@@ -464,13 +488,61 @@ interface Watcher {
 }
 const watchers = new Map<string, Watcher>();
 
-/** Plans w's next poll in ms (by default as its pace says). */
+/** Lightweight branch-only subscriber (PathBar, ChatHeader): fetches only repo info
+ * (never full working-tree status) when no full watchRepo subscriber exists. */
+interface BranchWatcher {
+  m: string;
+  root: string;
+  count: number;
+  pushed: boolean;
+  due: boolean;
+  polling: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+}
+const branchWatchers = new Map<string, BranchWatcher>();
+const branchRunning = new Map<string, Promise<void>>();
+
+const externalActivityListeners = new Set<(m: string, path?: string) => void>();
+
+/** Subscribes to external Git/file mutation signals received by state.ts. */
+export function onGitExternalActivity(fn: (m: string, path?: string) => void): () => void {
+  externalActivityListeners.add(fn);
+  return () => {
+    externalActivityListeners.delete(fn);
+  };
+}
+
+function emitExternalActivity(m: string, path?: string) {
+  for (const fn of [...externalActivityListeners]) fn(m, path);
+}
+
+/** Plans w's next poll in ms (by default as its pace says). Clears any
+ * pending timeout when the page is hidden or when fully push-watched with no
+ * read due, so zero periodic timers wake while idle. */
 function plan(w: Watcher, ms?: number) {
+  if (!isPageVisible()) {
+    clearTimeout(w.timer);
+    w.timer = undefined;
+    w.at = Infinity;
+    return;
+  }
   const tr = track(repoKey(w.m, w.root));
-  if (ms === undefined) {
+  if (w.pushed && !w.degraded) {
+    if (ms === undefined && !tr.due) {
+      clearTimeout(w.timer);
+      w.timer = undefined;
+      w.at = Infinity;
+      return;
+    }
+    ms ??= Math.max(NUDGE_MS, tr.nextAt - Date.now());
+  } else if (w.pushed && w.degraded) {
+    if (ms === undefined) {
+      ms = tr.due ? Math.max(NUDGE_MS, tr.nextAt - Date.now()) : Math.max(DEGRADED_REFRESH_MS, tr.nextAt - Date.now());
+    }
+  } else if (ms === undefined) {
     ms = active(tr) ? ACTIVE_POLL_MS : POLL_MS;
     // A read due waits only for the pace of slow reads (and the page).
-    if (tr.due && visible()) ms = Math.min(ms, Math.max(NUDGE_MS, tr.nextAt - Date.now()));
+    if (tr.due) ms = Math.min(ms, Math.max(NUDGE_MS, tr.nextAt - Date.now()));
   }
   clearTimeout(w.timer);
   w.at = Date.now() + ms;
@@ -498,8 +570,244 @@ export function nudge(m: string, root: string) {
   const tr = track(k);
   tr.due = true;
   tr.activeAt = Date.now();
+  if (!isPageVisible()) return;
   // A poll running plans the next one when it ends.
-  if (!w.polling && w.at > Date.now() + NUDGE_MS) plan(w, Math.max(NUDGE_MS, tr.nextAt - Date.now()));
+  if (!w.polling && (w.timer === undefined || w.at > Date.now() + NUDGE_MS)) {
+    plan(w, Math.max(NUDGE_MS, tr.nextAt - Date.now()));
+  }
+}
+
+async function refreshBranchInfo(m: string, root: string): Promise<void> {
+  const k = repoKey(m, root);
+  if (watchers.has(k)) return;
+  const cur = branchRunning.get(k);
+  if (cur) return cur;
+  const p = limitGitRead(m, () => gitApi.repo(m, root))
+    .then((info) => {
+      patch(m, root, (s) => ({
+        info,
+        ...(s.status && !watchers.has(k) && (s.status.branch !== info.branch || s.status.head !== info.head)
+          ? { status: { ...s.status, branch: info.branch, head: info.head } }
+          : {}),
+      }));
+    })
+    .catch(() => {})
+    .finally(() => {
+      if (branchRunning.get(k) === p) branchRunning.delete(k);
+    });
+  branchRunning.set(k, p);
+  return p;
+}
+
+function planBranch(bw: BranchWatcher, ms?: number) {
+  const k = repoKey(bw.m, bw.root);
+  if (!isPageVisible() || watchers.has(k) || (bw.pushed && !bw.due && ms === undefined)) {
+    clearTimeout(bw.timer);
+    bw.timer = undefined;
+    return;
+  }
+  const delay = ms ?? (bw.due ? NUDGE_MS : REFRESH_MS);
+  clearTimeout(bw.timer);
+  bw.timer = setTimeout(() => void tickBranch(bw), delay);
+}
+
+async function tickBranch(bw: BranchWatcher) {
+  bw.timer = undefined;
+  const k = repoKey(bw.m, bw.root);
+  if (!isPageVisible() || watchers.has(k)) return;
+  bw.polling = true;
+  try {
+    if (!bw.pushed) {
+      const w = await gitApi.watch(bw.m, bw.root).catch(() => undefined);
+      if (w) {
+        const tk = tokensOf(w);
+        const s = useGit.getState().repos[k];
+        if (s?.refsToken === undefined) {
+          patch(bw.m, bw.root, () => tk);
+        } else if (tk.refsToken !== s.refsToken || tk.configToken !== s.configToken) {
+          patch(bw.m, bw.root, () => tk);
+          bw.due = true;
+        }
+      }
+    }
+    if (bw.due) {
+      bw.due = false;
+      await refreshBranchInfo(bw.m, bw.root);
+    }
+  } finally {
+    bw.polling = false;
+    if (branchWatchers.get(k) === bw) planBranch(bw);
+  }
+}
+
+function nudgeBranch(bw: BranchWatcher) {
+  if (watchers.has(repoKey(bw.m, bw.root))) return;
+  bw.due = true;
+  if (!isPageVisible() || bw.polling) return;
+  planBranch(bw, NUDGE_MS);
+}
+
+const gitToSync = new Set<string>();
+let gitSyncTimer: ReturnType<typeof setTimeout> | undefined;
+const toldGit = new Map<string, string>();
+let unwatchGitStore: (() => void) | undefined;
+
+function ensureGitStoreWatch() {
+  unwatchGitStore ??= useStore.subscribe((st, prev) => {
+    if (st.connected !== prev.connected) {
+      toldGit.clear();
+      for (const w of watchers.values()) {
+        if (w.pushed || w.degraded) {
+          w.pushed = false;
+          w.degraded = false;
+          plan(w);
+        }
+      }
+      for (const bw of branchWatchers.values()) {
+        if (bw.pushed) {
+          bw.pushed = false;
+          planBranch(bw);
+        }
+      }
+      if (st.connected) {
+        const machines = new Set<string>();
+        for (const w of watchers.values()) if (w.count > 0) machines.add(w.m);
+        for (const bw of branchWatchers.values()) if (bw.count > 0) machines.add(bw.m);
+        for (const id of machines) syncGitPush(id);
+        if (isPageVisible()) {
+          for (const w of watchers.values()) nudge(w.m, w.root);
+          for (const bw of branchWatchers.values()) nudgeBranch(bw);
+        }
+      }
+    }
+    if (st.machines === prev.machines) return;
+    for (const [id, info] of Object.entries(st.machines)) {
+      if (info.status !== 'ready' || prev.machines[id]?.status === 'ready') continue;
+      for (const w of watchers.values()) if (w.m === id) nudge(w.m, w.root);
+      for (const bw of branchWatchers.values()) if (bw.m === id) nudgeBranch(bw);
+    }
+  });
+}
+
+function syncGitPush(m: string) {
+  ensureGitStoreWatch();
+  gitToSync.add(m);
+  gitSyncTimer ??= setTimeout(() => {
+    gitSyncTimer = undefined;
+    const ids = [...gitToSync];
+    gitToSync.clear();
+    for (const id of ids) {
+      const seen = new Set<string>();
+      const repos: string[] = [];
+      for (const w of watchers.values()) {
+        if (w.m === id && w.count > 0 && !seen.has(w.root)) {
+          seen.add(w.root);
+          repos.push(w.root);
+        }
+      }
+      for (const bw of branchWatchers.values()) {
+        if (bw.m === id && bw.count > 0 && !seen.has(bw.root)) {
+          seen.add(bw.root);
+          repos.push(bw.root);
+        }
+      }
+      const list = repos.slice(0, MAX_PUSHED_REPOS);
+      const text = JSON.stringify(list);
+      if (toldGit.get(id) === text) continue;
+      if (list.length) toldGit.set(id, text);
+      else toldGit.delete(id);
+      conn.send?.({ t: 'git.watch', m: id, repos: list });
+    }
+    if (!watchers.size && !branchWatchers.size) {
+      unwatchGitStore?.();
+      unwatchGitStore = undefined;
+    }
+  }, 0);
+}
+
+/** Handles `/ws` messages for `plugin: 'git'` (`watch`, `change`, `mutated`, `files_mutated`). */
+export function gitWatchMessage(m: string, data: unknown) {
+  if (typeof data !== 'object' || data === null) return;
+  const d = data as Record<string, unknown>;
+  if (d.t === 'watch' && typeof d.repo === 'string') {
+    const k = repoKey(m, d.repo);
+    const pushed = d.state === 'watching';
+    const degraded = pushed && !!d.degraded;
+    const w = watchers.get(k);
+    if (w && (w.pushed !== pushed || w.degraded !== degraded)) {
+      w.pushed = pushed;
+      w.degraded = degraded;
+      plan(w);
+    }
+    const bw = branchWatchers.get(k);
+    if (bw && bw.pushed !== pushed) {
+      bw.pushed = pushed;
+      planBranch(bw);
+    }
+    return;
+  }
+  if (d.t === 'change' && typeof d.repo === 'string' && typeof d.token === 'string') {
+    const k = repoKey(m, d.repo);
+    const w = watchers.get(k);
+    const bw = branchWatchers.get(k);
+    if (!w && !bw) return;
+    if (w && typeof d.degraded === 'boolean') w.degraded = w.pushed && d.degraded;
+    const tk = tokensOf({
+      token: d.token,
+      refs: typeof d.refs === 'string' ? d.refs : undefined,
+      config: typeof d.config === 'string' ? d.config : undefined,
+    });
+    const wtRev = typeof d.worktreeRev === 'number' ? d.worktreeRev : undefined;
+    const s = useGit.getState().repos[k];
+    if (s?.token === undefined) {
+      patch(m, d.repo, () => ({ ...tk, ...(wtRev !== undefined ? { worktreeRev: wtRev } : {}) }));
+      return;
+    }
+    const tokenMoved = tk.token !== s.token;
+    const refsMoved = tk.refsToken !== s.refsToken;
+    const configMoved = tk.configToken !== s.configToken;
+    const wtMoved = wtRev !== undefined && (s.worktreeRev === undefined || wtRev !== s.worktreeRev);
+    if (!tokenMoved && !refsMoved && !configMoved && !wtMoved) return;
+    patch(m, d.repo, (c) => ({
+      ...tk,
+      ...(wtRev !== undefined ? { worktreeRev: wtRev } : {}),
+      version: tokenMoved ? c.version + 1 : c.version,
+      refs: refsMoved ? c.refs + 1 : c.refs,
+    }));
+    if (w) {
+      const tr = track(k);
+      tr.activeAt = Date.now();
+      tr.due = true;
+      tr.info ||= configMoved;
+      if (isPageVisible() && !w.polling && (w.timer === undefined || w.at > Date.now() + NUDGE_MS)) {
+        plan(w, Math.max(NUDGE_MS, tr.nextAt - Date.now()));
+      }
+    } else if (bw && (refsMoved || configMoved)) {
+      nudgeBranch(bw);
+    }
+    return;
+  }
+  if (d.t === 'mutated') {
+    if (typeof d.repo === 'string' && d.repo) {
+      const k = repoKey(m, d.repo);
+      if (watchers.has(k)) {
+        if (track(k).pending === 0) nudge(m, d.repo);
+      } else {
+        const bw = branchWatchers.get(k);
+        if (bw) nudgeBranch(bw);
+      }
+      emitExternalActivity(m, d.repo);
+    }
+    return;
+  }
+  if (d.t === 'files_mutated' && Array.isArray(d.paths)) {
+    for (const p of d.paths) {
+      if (typeof p === 'string' && p) {
+        handlePathActivity(m, p);
+        emitExternalActivity(m, p);
+      }
+    }
+  }
 }
 
 /** Follows a repository while a component shows it. */
@@ -507,12 +815,20 @@ export function watchRepo(m: string, root: string): () => void {
   const k = repoKey(m, root);
   let w = watchers.get(k);
   if (!w) {
-    w = { m, root, count: 0, at: 0, polling: false };
+    const bw = branchWatchers.get(k);
+    w = { m, root, count: 0, pushed: !!bw?.pushed, degraded: false, at: Infinity, polling: false };
     watchers.set(k, w);
+    if (bw) planBranch(bw);
+    syncGitPush(m);
     // Shown just now: looked at.
-    track(k).activeAt = Date.now();
-    plan(w);
-    void refresh(m, root);
+    const tr = track(k);
+    tr.activeAt = Date.now();
+    if (isPageVisible()) {
+      plan(w);
+      void refresh(m, root);
+    } else {
+      tr.due = true;
+    }
   }
   w.count++;
   let done = false;
@@ -523,6 +839,41 @@ export function watchRepo(m: string, root: string): () => void {
     if (w!.count === 0) {
       clearTimeout(w!.timer);
       watchers.delete(k);
+      const bw = branchWatchers.get(k);
+      if (bw) planBranch(bw);
+      syncGitPush(m);
+    }
+  };
+}
+
+/** Follows only a repository's branch/HEAD (lightweight repo info, no status scans). */
+export function followBranch(m: string, root: string): () => void {
+  const k = repoKey(m, root);
+  let bw = branchWatchers.get(k);
+  if (!bw) {
+    const w = watchers.get(k);
+    bw = { m, root, count: 0, pushed: !!w?.pushed, due: false, polling: false };
+    branchWatchers.set(k, bw);
+    syncGitPush(m);
+    if (!w) {
+      const cur = useGit.getState().repos[k];
+      if (!cur?.info && !cur?.status) {
+        if (isPageVisible()) void refreshBranchInfo(m, root);
+        else bw.due = true;
+      }
+      planBranch(bw);
+    }
+  }
+  bw.count++;
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    bw!.count--;
+    if (bw!.count === 0) {
+      clearTimeout(bw!.timer);
+      branchWatchers.delete(k);
+      syncGitPush(m);
     }
   };
 }
@@ -533,15 +884,42 @@ export const watching = (m: string, root: string): boolean => watchers.has(repoK
 const within = (p: string, dir: string) => p === dir || p.startsWith(dir === '/' ? '/' : dir + '/');
 
 // The page shown again or focused: every repository followed is looked at
-// (files may have changed in another program meanwhile); keys and the
-// pointer used in the page keep the repositories active.
+// (files may have changed in another program meanwhile); hidden cancels all
+// watch timers until visible again; keys and pointer keep unpushed fallback
+// repositories active.
+const hasUnpushedWatcher = (): boolean => {
+  for (const w of watchers.values()) if (!w.pushed) return true;
+  return false;
+};
+
 if (typeof window !== 'undefined') {
-  const back = () => {
-    if (visible()) for (const w of watchers.values()) nudge(w.m, w.root);
+  const onVis = () => {
+    if (isPageVisible()) {
+      for (const w of watchers.values()) nudge(w.m, w.root);
+      for (const bw of branchWatchers.values()) if (bw.due || !bw.pushed) planBranch(bw);
+    } else {
+      for (const w of watchers.values()) {
+        clearTimeout(w.timer);
+        w.timer = undefined;
+        w.at = Infinity;
+      }
+      for (const bw of branchWatchers.values()) {
+        clearTimeout(bw.timer);
+        bw.timer = undefined;
+      }
+    }
   };
-  document.addEventListener('visibilitychange', back);
-  window.addEventListener('focus', back);
-  const input = () => void (inputAt = Date.now());
+  const onFocus = () => {
+    if (isPageVisible()) {
+      for (const w of watchers.values()) if (!w.pushed || w.degraded) nudge(w.m, w.root);
+      for (const bw of branchWatchers.values()) if (!bw.pushed) nudgeBranch(bw);
+    }
+  };
+  document.addEventListener('visibilitychange', onVis);
+  window.addEventListener('focus', onFocus);
+  const input = () => {
+    if (hasUnpushedWatcher()) inputAt = Date.now();
+  };
   window.addEventListener('keydown', input, { capture: true, passive: true });
   window.addEventListener('pointerdown', input, { capture: true, passive: true });
 }
@@ -571,9 +949,22 @@ useTerms.subscribe((s, prev) => {
       const dir = directoryOf(r);
       if (!dir) continue;
       for (const w of watchers.values()) if (w.m === m && within(dir, w.root)) nudge(m, w.root);
+      for (const bw of branchWatchers.values()) if (bw.m === m && within(dir, bw.root)) nudgeBranch(bw);
     }
   }
   moments = next;
+});
+
+onAgentActivity((m, ev) => {
+  if (ev.agent_status !== 'done' && ev.agent_status !== 'blocked') return;
+  const r = ev.terminal ? useTerms.getState().machines[m]?.terminals?.[ev.terminal] : undefined;
+  const dir = r ? directoryOf(r) : undefined;
+  for (const w of watchers.values()) {
+    if (w.m === m && (!dir || within(dir, w.root))) nudge(m, w.root);
+  }
+  for (const bw of branchWatchers.values()) {
+    if (bw.m === m && (!dir || within(dir, bw.root))) nudgeBranch(bw);
+  }
 });
 
 /** The state of a repository, followed while the component is mounted. */
@@ -583,6 +974,23 @@ export function useRepo(m: string | undefined, root: string | undefined): RepoSt
     return watchRepo(m, root);
   }, [m, root]);
   return useGit((s) => (m && root ? s.repos[repoKey(m, root)] : undefined));
+}
+
+/** Narrow subscription to a repository's displayed branch name (or 7-char HEAD
+ * sha when detached), ignoring working-tree status and `readAt` poll updates. */
+export function useRepoBranch(m: string | undefined, root: string | undefined): string | undefined {
+  useEffect(() => {
+    if (!m || !root) return;
+    return followBranch(m, root);
+  }, [m, root]);
+  return useGit((s) => {
+    if (!m || !root) return undefined;
+    const r = s.repos[repoKey(m, root)];
+    const b = r?.status?.branch ?? r?.info?.branch;
+    if (b) return b;
+    const head = r?.status?.head ?? r?.info?.head;
+    return head ? head.slice(0, 7) : undefined;
+  });
 }
 
 /**
@@ -659,7 +1067,8 @@ const repoOfDir = create<{ dirs: Record<string, Found> }>(() => ({ dirs: {} }));
 export function rootsOf(info: RepoInfo): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const r of [info.root, ...(info.parents ?? []), ...(info.nested ?? [])]) {
+  const worktrees = (info.worktrees ?? []).filter((w) => !w.bare).map((w) => w.path);
+  for (const r of [info.root, ...(info.parents ?? []), ...(info.nested ?? []), ...worktrees]) {
     if (r && !seen.has(r)) {
       seen.add(r);
       out.push(r);
@@ -686,11 +1095,34 @@ export function useReposOf(m: string | undefined, dir: string | undefined): { ro
           if (gone || isAbortError(e)) return;
           repoOfDir.setState((s) => ({ dirs: { ...s.dirs, [k]: noRepo(e) ? { roots: [] } : { error: errorText(e) } } }));
         });
-    const timer = found ? setTimeout(() => void ask(), RETRY_MS) : undefined;
-    if (!found) void ask();
+    if (!found) {
+      void ask();
+      return () => {
+        gone = true;
+        ac.abort();
+      };
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const arm = () => {
+      if (gone || timer !== undefined || !isPageVisible()) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (!gone && isPageVisible()) void ask();
+      }, RETRY_MS);
+    };
+    const unsubVis = onVisibilityChange((vis) => {
+      if (!vis) {
+        clearTimeout(timer);
+        timer = undefined;
+      } else {
+        arm();
+      }
+    });
+    arm();
     return () => {
       gone = true;
       ac.abort();
+      unsubVis();
       clearTimeout(timer);
     };
   }, [m, dir, k, found]);
@@ -711,3 +1143,146 @@ export function forgetRepos() {
   repoOfDir.setState({ dirs: {} });
   for (const fn of forgetListeners) fn();
 }
+
+const EMPTY_REPOS: { roots?: string[]; error?: string } = Object.freeze({});
+
+/** Synchronous snapshot of cached repository roots for (m, dir). */
+export function getReposOf(m: string, dir: string): { roots?: string[]; error?: string } {
+  const k = `${m}\u0000${dir}`;
+  const found = repoOfDir.getState().dirs[k];
+  if (!found) return EMPTY_REPOS;
+  return 'roots' in found ? { roots: found.roots } : { roots: [], error: found.error };
+}
+
+/** Non-hook subscription fetching and watching repositories for (m, dir). */
+export function watchReposOf(m: string, dir: string, onChange: () => void): () => void {
+  const k = `${m}\u0000${dir}`;
+  let gone = false;
+  let ac = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let unsubVis: (() => void) | undefined;
+
+  const stopRetry = () => {
+    clearTimeout(timer);
+    timer = undefined;
+    unsubVis?.();
+    unsubVis = undefined;
+  };
+
+  const ask = () => {
+    ac.abort();
+    ac = new AbortController();
+    const sig = ac.signal;
+    void limitGitRead(m, () => gitApi.repo(m, dir, sig), sig)
+      .then((info) => {
+        if (gone) return;
+        repoOfDir.setState((s) => ({ dirs: { ...s.dirs, [k]: { roots: rootsOf(info) } } }));
+        patch(m, info.root, () => ({ info }));
+      })
+      .catch((e) => {
+        if (gone || isAbortError(e)) return;
+        repoOfDir.setState((s) => ({ dirs: { ...s.dirs, [k]: noRepo(e) ? { roots: [] } : { error: errorText(e) } } }));
+      });
+  };
+
+  const sync = () => {
+    const found = repoOfDir.getState().dirs[k];
+    if (found && 'roots' in found) {
+      stopRetry();
+      return;
+    }
+    if (!found) {
+      stopRetry();
+      ask();
+      return;
+    }
+    if (unsubVis) return;
+    const arm = () => {
+      if (gone || timer !== undefined || !isPageVisible()) return;
+      timer = setTimeout(() => {
+        timer = undefined;
+        if (!gone && isPageVisible()) ask();
+      }, RETRY_MS);
+    };
+    unsubVis = onVisibilityChange((vis) => {
+      if (!vis) {
+        clearTimeout(timer);
+        timer = undefined;
+      } else {
+        arm();
+      }
+    });
+    arm();
+  };
+
+  const offStore = repoOfDir.subscribe((s, prev) => {
+    if (s.dirs[k] !== prev.dirs[k]) {
+      sync();
+      onChange();
+    }
+  });
+  sync();
+  return () => {
+    gone = true;
+    ac.abort();
+    stopRetry();
+    offStore();
+  };
+}
+
+/** Synchronous snapshot of displayed branch name (or 7-char HEAD sha). */
+export function getRepoBranch(m: string, root: string): string | undefined {
+  const r = useGit.getState().repos[repoKey(m, root)];
+  const b = r?.status?.branch ?? r?.info?.branch;
+  if (b) return b;
+  const head = r?.status?.head ?? r?.info?.head;
+  return head ? head.slice(0, 7) : undefined;
+}
+
+/** Invalidates cached non-repository directory entries affected by file activity
+ * (e.g. an external `git init` inside an open folder) and nudges matching watchers. */
+function handlePathActivity(m: string, path: string) {
+  for (const w of watchers.values()) {
+    if (w.m === m && (within(path, w.root) || within(w.root, path))) nudge(m, w.root);
+  }
+  const cur = repoOfDir.getState().dirs;
+  let next: Record<string, Found> | undefined;
+  const prefix = `${m}\u0000`;
+  for (const [k, found] of Object.entries(cur)) {
+    if (!k.startsWith(prefix)) continue;
+    if (!('roots' in found) || found.roots.length !== 0) continue;
+    const dir = k.slice(prefix.length);
+    if (within(path, dir) || within(dir, path)) {
+      next ??= { ...cur };
+      delete next[k];
+    }
+  }
+  if (next) repoOfDir.setState({ dirs: next });
+}
+
+let offStateFileActivity: (() => void) | undefined;
+function bindStateFileActivity(dec: FileDecorationsApi | undefined) {
+  offStateFileActivity?.();
+  offStateFileActivity = dec?.onFileActivity?.((m, path) => handlePathActivity(m, path));
+}
+serviceRegistry.subscribe(FileDecorationsService, bindStateFileActivity);
+bindStateFileActivity(serviceRegistry.peek(FileDecorationsService));
+
+/** Non-hook subscription watching a repository's branch name only. */
+export function watchRepoBranch(m: string, root: string, onChange: () => void): () => void {
+  let prev = getRepoBranch(m, root);
+  const offStore = useGit.subscribe(() => {
+    const next = getRepoBranch(m, root);
+    if (next !== prev) {
+      prev = next;
+      onChange();
+    }
+  });
+  const offWatch = followBranch(m, root);
+  return () => {
+    offWatch();
+    offStore();
+  };
+}
+
+attachGitState({ useRepoBranch, useReposOf, getRepoBranch, watchRepoBranch, getReposOf, watchReposOf });

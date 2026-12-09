@@ -364,6 +364,27 @@ export function collectSubtreePids(nodes: readonly ProcessTreeNode[], targetPid:
   return pids;
 }
 
+/** Collects a process and every descendant in its subtree (including leaves). */
+export function collectSubtreeProcesses(nodes: readonly ProcessTreeNode[], targetPid: number): ProcessInfo[] {
+  const find = (list: readonly ProcessTreeNode[]): ProcessTreeNode | undefined => {
+    for (const n of list) {
+      if (n.proc.pid === targetPid) return n;
+      const found = find(n.children);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  const root = find(nodes);
+  if (!root) return [];
+  const out: ProcessInfo[] = [];
+  const walk = (n: ProcessTreeNode) => {
+    out.push(n.proc);
+    for (const ch of n.children) walk(ch);
+  };
+  walk(root);
+  return out;
+}
+
 export interface Point2D {
   x: number;
   y: number;

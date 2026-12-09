@@ -1,5 +1,6 @@
 // The hub's terminal protocol (/api/v1/term): JSON text messages with a "t"
 // field and binary frames [stream u32 LE][kind u8][payload].
+import { ApiError } from '../lib/api';
 
 /** Output to the client, input from it. */
 export const FRAME_DATA = 0;
@@ -37,13 +38,15 @@ export function frameGrid(frame: Frame): { cols: number; rows: number } | null {
   return { cols: p[0] | (p[1] << 8), rows: p[2] | (p[3] << 8) };
 }
 
-/** A failed call: the hub's error kind (not_found, forbidden, refused, unavailable, ...). */
-export class TermError extends Error {
+/** A failed call: the hub's error kind (not_found, forbidden, refused,
+ * unavailable, ...), which is its code as errorText reads it. */
+export class TermError extends ApiError {
   constructor(
     readonly kind: string,
     message = '',
   ) {
-    super(message || kind);
+    super(kind, message || kind);
+    this.name = 'TermError';
   }
 }
 
@@ -87,4 +90,40 @@ export function displayName(t: TerminalRecord): string {
   const argv = Array.isArray(t.argv) ? (t.argv as unknown[]) : [];
   const first = text(argv[0]);
   return text(t.name) ?? text(t.title) ?? text(fg?.name) ?? first?.split('/').pop() ?? t.address;
+}
+
+/** A file or folder a terminal's `<slug> open` asks the window to show
+ * (the hub's `open` message): a path of the machine, absolute; a folder,
+ * or where in a file. */
+export interface OpenFile {
+  path: string;
+  dir?: boolean;
+  line?: number;
+  col?: number;
+}
+
+/** The most files one `open` message shows (the hub's MAX_OPEN_FILES). */
+export const MAX_OPEN_FILES = 16;
+
+const position = (v: unknown): number | undefined => (typeof v === 'number' && Number.isInteger(v) && v >= 1 ? v : undefined);
+
+/** The hub's `open` message: the machine, the terminal whose command asked
+ * and its files; null for a message of another form. */
+export function parseOpen(msg: Record<string, unknown>): { m: string; terminal: string; files: OpenFile[] } | null {
+  const { m, terminal, files } = msg;
+  if (msg.t !== 'open' || typeof m !== 'string' || !m || typeof terminal !== 'string' || !terminal) return null;
+  if (!Array.isArray(files) || files.length === 0 || files.length > MAX_OPEN_FILES) return null;
+  const out: OpenFile[] = [];
+  for (const f of files as unknown[]) {
+    if (!f || typeof f !== 'object') return null;
+    const o = f as Record<string, unknown>;
+    if (typeof o.path !== 'string' || !o.path.startsWith('/')) return null;
+    if (o.dir === true) out.push({ path: o.path, dir: true });
+    else {
+      const line = position(o.line);
+      const col = line !== undefined ? position(o.col) : undefined;
+      out.push({ path: o.path, ...(line !== undefined ? { line } : {}), ...(col !== undefined ? { col } : {}) });
+    }
+  }
+  return { m, terminal, files: out };
 }

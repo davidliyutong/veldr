@@ -59,6 +59,7 @@ import {
   displayName,
   encodeFrame,
   frameGrid,
+  parseOpen,
   FRAME_AUTOMATIC,
   FRAME_DATA,
   FRAME_RESIZE,
@@ -338,6 +339,57 @@ class FakeSocket implements Socket {
 }
 
 describe('terminal connection', () => {
+  it("tells the hub, on each connection, that the page shows the files its terminals' command asks for", () => {
+    vi.useFakeTimers();
+    const sockets: FakeSocket[] = [];
+    const conn = new TermConnection(() => {
+      sockets.push(new FakeSocket());
+      return sockets[sockets.length - 1];
+    });
+    const messages: unknown[] = [];
+    conn.onMessage = (m) => messages.push(m);
+    conn.subscribe('x');
+    conn.start();
+    sockets[0].onopen!();
+    expect(sockets[0].sent).toEqual([{ t: 'sub', m: 'x' }]);
+    conn.acceptOpens();
+    conn.acceptOpens();
+    expect(sockets[0].sent).toEqual([{ t: 'sub', m: 'x' }, { t: 'opens' }]);
+    const open = { t: 'open', m: 'x', terminal: 't1', files: [{ path: '/a' }] };
+    sockets[0].text(open);
+    expect(messages).toEqual([open]);
+    sockets[0].close();
+    vi.advanceTimersByTime(10_000);
+    sockets[1].onopen!();
+    expect(sockets[1].sent).toEqual([{ t: 'opens' }, { t: 'sub', m: 'x' }]);
+    conn.close();
+    vi.useRealTimers();
+  });
+
+  it("reads the hub's open messages, and nothing of another form", () => {
+    const files = [
+      { path: '/srv/a.go', line: 3, col: 9 },
+      { path: '/srv', dir: true },
+      { path: '/b', col: 2 },
+      { path: '/c', line: 0 },
+    ];
+    expect(parseOpen({ t: 'open', m: 'x', terminal: 't1', files })).toEqual({
+      m: 'x',
+      terminal: 't1',
+      files: [{ path: '/srv/a.go', line: 3, col: 9 }, { path: '/srv', dir: true }, { path: '/b' }, { path: '/c' }],
+    });
+    for (const bad of [
+      { t: 'event', m: 'x', terminal: 't1', files },
+      { t: 'open', terminal: 't1', files },
+      { t: 'open', m: 'x', files },
+      { t: 'open', m: 'x', terminal: 't1', files: [] },
+      { t: 'open', m: 'x', terminal: 't1', files: Array.from({ length: 17 }, () => ({ path: '/a' })) },
+      { t: 'open', m: 'x', terminal: 't1', files: [{ path: 'a' }] },
+      { t: 'open', m: 'x', terminal: 't1', files: ['/a'] },
+    ])
+      expect(parseOpen(bad)).toBeNull();
+  });
+
   it('tells the hub the display a viewer answers programs with, but not for an observer', async () => {
     const socket = new FakeSocket();
     const conn = new TermConnection(() => socket);

@@ -4,12 +4,30 @@
 // uploads, and the context menu that offers them. Nothing that changes
 // files is offered when view only.
 
-import { Download, FilePlus, FolderOpen, FolderPlus, FolderUp, Pencil, Trash2, Upload } from 'lucide-react';
+import {
+  Code as CodeIcon,
+  Copy,
+  CopyPlus,
+  Download,
+  FileDiff,
+  FilePlus,
+  FolderOpen,
+  FolderPlus,
+  FolderTree,
+  FolderUp,
+  Info,
+  Pencil,
+  Search,
+  SquareTerminal,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import { showPanel } from '../../panelPanes';
 import { createElement } from 'react';
 import { create as createStore } from 'zustand';
 import { actions, current } from '../../actions';
 import { confirmDialog } from '../../dialog';
+import { confirmOrStopAsking } from '../../askAgain';
 import { canDownload, startDownload, useDownloads } from '../../download';
 import { droppedItems, filesAreOn } from '../../drop';
 import { t } from '../../i18n';
@@ -21,11 +39,20 @@ import { withView } from '../../state/panes';
 import { useStore, type ToastKind } from '../../state/store';
 import { useTransfers } from '../../transfers';
 import type { MenuEntry } from '../../contextMenu';
-import { errorText, filesApi, type Result } from './api';
+import { copyWithFeedback, undoToast } from '../../ui';
+import { COMPARE_VIEW, EDITOR_VIEW, FILES_PLUGIN } from './view';
+import { compareEntries } from './compare';
+import { ConflictError, errorText, filesApi, FilesError, type Result } from './api';
 import { decorationsOf } from './decorations';
-import { recheckGone } from './gone';
+import { followFile, recheckGone, useFileGone } from './gone';
+import { noteMoved } from './moved';
+import { showProperties } from './properties';
 import { quickDiff } from './quickDiff';
 import { isPluginOn } from '../registry';
+import { hasSqliteExtension } from '../../lib/sqliteSniff';
+import { DatabasesService, FileExplorerService, resolveService, SearchService, serviceRegistry, type FileExplorerApi } from '../platform';
+import { paneDirectory } from '../../actions';
+import { recentSpots } from '../../paneHistory';
 import { settingValue } from '../../settings';
 import {
   chooseFiles,
@@ -36,7 +63,10 @@ import {
   pickedFiles,
   readEntries,
   uploadInto,
+  askConflicts,
+  type Conflict,
 } from './upload';
+import { shortPath } from '../../lib/machine';
 import {
   baseName,
   join,
@@ -72,14 +102,62 @@ export const treeKeys = {
 };
 const viewOnly = () => useStore.getState().viewOnly;
 
-/** Runs a change and shows its failure. */
-async function attempt(f: () => Promise<Result>): Promise<Result | undefined> {
+/** What the paths of a change that failed say: how many, the first one
+ * and why it failed, in the explorer's words. */
+function failedText(failed: ReadonlyArray<readonly [string, string]>): string {
+  const [path, code] = failed[0];
+  return t('files.someFailedWhy', { n: failed.length, first: baseName(path), why: errorText(new FilesError(code, code)) });
+}
+
+/** Says that paths of a change failed, and why, with Reveal in Explorer of
+ * the first one (still where it was). */
+function toastFailed(m: string, failed: ReadonlyArray<readonly [string, string]>) {
+  if (!failed.length) return;
+  const first = failed[0][0];
+  useStore
+    .getState()
+    .toast(
+      failedText(failed),
+      isPluginOn('files') ? { label: t('files.revealInExplorer'), run: () => revealInExplorer(m, first) } : undefined,
+      undefined,
+      'error',
+    );
+}
+
+/** A change that may take a while (a large tree copied, moved, trashed or
+ * deleted) says so once it ran a second, until it ends. */
+export const BUSY_AFTER_MS = 1000;
+export async function busy<T>(msg: () => string, f: (signal: AbortSignal) => Promise<T>, o: { cancellable?: boolean } = {}): Promise<T> {
+  const ac = new AbortController();
+  let id: number | undefined;
+  const action = o.cancellable ? { label: t('files.busy.cancel'), run: () => ac.abort() } : undefined;
+  const timer = setTimeout(() => (id = useStore.getState().toast(msg(), action, 30 * 60_000)), BUSY_AFTER_MS);
+  try {
+    return await f(ac.signal);
+  } catch (e) {
+    if (ac.signal.aborted && (e as { name?: string } | null)?.name !== 'AbortError') {
+      const err = new Error('Aborted');
+      err.name = 'AbortError';
+      throw err;
+    }
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    if (id !== undefined) useStore.setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) }));
+  }
+}
+
+/** One path's name, else how many. */
+const whatOf = (paths: readonly string[]) => (paths.length === 1 ? baseName(paths[0]) : t('files.items', { n: paths.length }));
+
+/** Runs a change of machine m and shows its failure. */
+async function attempt(m: string, f: () => Promise<Result>): Promise<Result | undefined> {
   try {
     const r = await f();
-    const failed = Object.entries(r.failed ?? {});
-    if (failed.length) toast(t('files.someFailed', { n: failed.length, first: baseName(failed[0][0]) }));
+    toastFailed(m, Object.entries(r.failed ?? {}));
     return r;
   } catch (e) {
+    if ((e as { name?: string } | null)?.name === 'AbortError') return undefined;
     toast(errorText(e));
     return undefined;
   }
@@ -189,6 +267,17 @@ export function revealInExplorer(m: string, path: string) {
 /** Show in Explorer of the editor pane. */
 export const reveal = revealInExplorer;
 
+/** Opens a folder directly as the File Explorer's root (stopping pane follow
+ * and reloading it if already shown as the root). */
+export function openFolderInExplorer(m: string, dir: string) {
+  if (!isPluginOn('files')) return;
+  const s = useTree.getState();
+  showPanel('files');
+  setFollow(false);
+  if (s.m === m && s.root === dir) reloadDirs([dir]);
+  else showRoot(m, dir);
+}
+
 /** A link to path (PluginDef.openFolder): when the machine says it is a
  * folder, the explorer reveals it and expands it, and this resolves true;
  * a file, a path not there or a stat that fails resolves false, for the
@@ -257,33 +346,109 @@ export async function create(m: string, dir: string, name: string, kind: 'file' 
   const bad = badName(name);
   if (bad) return toast(bad);
   const path = join(dir, name);
-  const r = await attempt(() => (kind === 'folder' ? filesApi.mkdir(m, path) : filesApi.create(m, path)));
+  const r = await attempt(m, () => (kind === 'folder' ? filesApi.mkdir(m, path) : filesApi.create(m, path)));
   if (!r) return;
   await loadDir(dir);
   select(path);
   if (kind === 'file') void openEditor(m, path);
 }
 
+/** Where a path is after moves (from → to, folders with what they hold). */
+function afterMoves(pairs: ReadonlyArray<readonly [string, string]>, path: string): string {
+  let p = path;
+  for (const [from, to] of pairs) if (within(p, from)) p = to + p.slice(from.length);
+  return p;
+}
+
+/** What showed paths of m that the explorer moved (from → to) shows them
+ * where they are now: its editors, with their unsaved text (moved.ts), and
+ * the previews of those paths or of files below a moved folder. Without it
+ * an editor would show the file as gone and a save would write it again at
+ * the old path. */
+export function followMove(m: string, pairs: ReadonlyArray<readonly [string, string]>) {
+  if (!pairs.length) return;
+  for (const [from, to] of pairs) noteMoved(m, from, to);
+  terms.mutate(m, (l) => {
+    let next = l;
+    for (const ws of l.workspaces)
+      for (const tab of ws.tabs)
+        for (const leaf of L.leavesOf(tab.root)) {
+          if (L.isPluginLeaf(leaf) && leaf.view.plugin === FILES_PLUGIN && leaf.view.kind === EDITOR_VIEW) {
+            const path = typeof leaf.view.path === 'string' ? leaf.view.path : '';
+            const to = path && afterMoves(pairs, path);
+            if (to && to !== path) next = L.setViewFields(next, L.viewKey(leaf.view.id), { path: to });
+          } else if (L.isPluginLeaf(leaf) && leaf.view.plugin === FILES_PLUGIN && leaf.view.kind === COMPARE_VIEW) {
+            // Two files compared: each side goes with its file.
+            const sides: Record<string, string> = {};
+            for (const k of ['left', 'right'] as const) {
+              const path = leaf.view[k];
+              const to = typeof path === 'string' && path ? afterMoves(pairs, path) : undefined;
+              if (to && to !== path) sides[k] = to;
+            }
+            if (Object.keys(sides).length) next = L.setViewFields(next, L.viewKey(leaf.view.id), sides);
+          } else if (
+            // A SQLite file's pane of the database viewer: {source: 'sqlite',
+            // path} (plugins/databases/view.ts, which no plugin imports).
+            L.isPluginLeaf(leaf) &&
+            leaf.view.plugin === 'databases' &&
+            leaf.view.source === 'sqlite' &&
+            typeof leaf.view.path === 'string' &&
+            leaf.view.path
+          ) {
+            const path = leaf.view.path;
+            const to = afterMoves(pairs, path);
+            if (to !== path) next = L.setViewFields(next, L.viewKey(leaf.view.id), { path: to });
+          } else if (L.isPreviewLeaf(leaf)) {
+            const to = afterMoves(pairs, leaf.preview.path);
+            if (to !== leaf.preview.path) next = L.setPreviewPath(next, L.previewKey(leaf.preview.id), to);
+          }
+        }
+    return next;
+  });
+}
+
+/** An undo's failure as the kit says it: with the explorer's reason. */
+async function undoing(f: () => Promise<unknown>) {
+  try {
+    await f();
+  } catch (e) {
+    throw new Error(errorText(e));
+  }
+}
+
+/** Renames path to name in its folder, then offers to rename it back. */
 export async function rename(m: string, path: string, name: string) {
   if (name === baseName(path)) return;
   const bad = badName(name);
   if (bad) return toast(bad);
   const to = join(parentOf(path), name);
-  if (!(await attempt(() => filesApi.rename(m, path, to)))) return;
+  if (!(await attempt(m, () => filesApi.rename(m, path, to)))) return;
+  followMove(m, [[path, to]]);
   void recheckGone().catch(() => {});
   await loadDir(parentOf(path));
   select(to);
+  undoToast(t('files.renamed', { from: baseName(path), to: name }), () =>
+    undoing(async () => {
+      await filesApi.rename(m, to, path);
+      followMove(m, [[to, path]]);
+      void recheckGone().catch(() => {});
+      await loadDir(parentOf(path));
+      select(path);
+    }),
+  );
 }
 
 /** Moves paths into the trash, after asking when the setting
- * files.confirmTrash says so; what no trash takes may be deleted for good
- * after asking. */
+ * files.confirmTrash says so, then offers to put them back (Undo); what no
+ * trash takes may be deleted for good after asking. */
 export async function trash(m: string, paths: string[]) {
   paths = topmost(paths);
   if (!paths.length) return;
   if (settingValue('files.confirmTrash') === true) {
     const what = paths.length === 1 ? baseName(paths[0]) : t('files.items', { n: paths.length });
-    const ok = await confirmDialog({
+    const ok = await confirmOrStopAsking({
+      setting: 'files.confirmTrash',
+      page: 'files',
       title: t('files.confirm.trashTitle'),
       message: t('files.confirm.trash', { what }),
       confirm: t('files.trash'),
@@ -292,7 +457,10 @@ export async function trash(m: string, paths: string[]) {
   }
   let r: Result;
   try {
-    r = await filesApi.trash(m, paths);
+    r = await busy(
+      () => t('files.busy.trash', { what: whatOf(paths) }),
+      () => filesApi.trash(m, paths),
+    );
   } catch (e) {
     const code = (e as { code?: string }).code;
     if (code === 'trash_unavailable') return remove(m, paths, t('files.confirm.noTrash'));
@@ -301,9 +469,46 @@ export async function trash(m: string, paths: string[]) {
   const failed = Object.entries(r.failed ?? {});
   reloadDirs(paths.map(parentOf));
   void recheckGone().catch(() => {});
+  // Where each path went: the machine answers the trash's paths in order.
+  const gone = paths.filter((p) => !r.failed?.[p]);
+  const trashed = (r.paths ?? []).length === gone.length ? gone.map((p, i) => [p, r.paths![i]] as const) : [];
+  if (trashed.length) {
+    const what = trashed.length === 1 ? baseName(trashed[0][0]) : t('files.items', { n: trashed.length });
+    undoToast(t('files.trashed', { what }), () => untrash(m, trashed));
+  }
   const noTrash = failed.filter(([, c]) => c === 'trash_unavailable').map(([p]) => p);
   if (noTrash.length) return remove(m, noTrash, t('files.confirm.noTrash'));
-  if (failed.length) toast(t('files.someFailed', { n: failed.length, first: baseName(failed[0][0]) }));
+  toastFailed(m, failed);
+}
+
+/** Undo of Move to Trash: each path back from the trash where it was
+ * (from → in the trash). A node of an earlier release has no untrash: the
+ * path is moved back as a rename, its trash's record staying. */
+async function untrash(m: string, trashed: ReadonlyArray<readonly [string, string]>) {
+  let r: Result;
+  try {
+    r = await filesApi.untrash(
+      m,
+      trashed.map(([, inTrash]) => inTrash),
+      trashed.map(([from]) => from),
+    );
+  } catch (e) {
+    if ((e as { code?: string }).code !== 'outdated') throw new Error(errorText(e));
+    r = { failed: {} };
+    for (const [from, inTrash] of trashed) {
+      try {
+        await filesApi.rename(m, inTrash, from);
+      } catch (err) {
+        r.failed![inTrash] = (err as { code?: string }).code ?? 'failed';
+      }
+    }
+  }
+  reloadDirs(trashed.map(([from]) => parentOf(from)));
+  void recheckGone().catch(() => {});
+  const back = trashed.filter(([, inTrash]) => !r.failed?.[inTrash]);
+  if (back.length === 1) select(back[0][0]);
+  const failed = Object.entries(r.failed ?? {});
+  if (failed.length) throw new Error(failedText(failed));
 }
 
 /** Deletes paths for good, after asking. */
@@ -318,30 +523,253 @@ export async function remove(m: string, paths: string[], why?: string) {
     danger: true,
   });
   if (!ok) return;
-  await attempt(() => filesApi.remove(m, paths));
+  await attempt(m, () =>
+    busy(
+      () => t('files.busy.remove', { what: whatOf(paths) }),
+      (signal) => filesApi.remove(m, paths, signal),
+      { cancellable: true },
+    ),
+  );
   reloadDirs(paths.map(parentOf));
   void recheckGone().catch(() => {});
 }
 
-/** Moves paths into dir (a drop in the tree): what it did, undefined when
- * it failed. The machine refuses a folder moved into itself, also through
- * a link; the names here only spare it the obvious. */
-export async function moveInto(m: string, paths: string[], dir: string): Promise<Result | undefined> {
-  paths = topmost(paths).filter((p) => parentOf(p) !== dir && !within(dir, p));
-  if (!paths.length) return {};
-  const r = await attempt(() => filesApi.move(m, paths, dir));
-  reloadDirs([dir, ...paths.map(parentOf)]);
+/** The i-th name beside path's: name-1.ext, name-2.ext… (as the machine
+ * names an upload kept beside one of its name). */
+export function numbered(path: string, i: number): string {
+  const base = baseName(path);
+  const dot = base.lastIndexOf('.');
+  const ext = dot > 0 ? base.slice(dot) : '';
+  return join(parentOf(path), `${base.slice(0, base.length - ext.length)}-${i}${ext}`);
+}
+
+/** The first name beside path's (numbered) that nothing on machine m has
+ * and no earlier one of claimed took. */
+async function freeName(m: string, path: string, claimed: Set<string>): Promise<string> {
+  for (let i = 1; i < 1000; i += 20) {
+    const names = Array.from({ length: 20 }, (_, k) => numbered(path, i + k)).filter((p) => !claimed.has(p));
+    const es = await filesApi.stat(m, names);
+    const k = es.findIndex((e) => !e.exists);
+    if (k >= 0) {
+      claimed.add(names[k]);
+      return names[k];
+    }
+  }
+  throw new FilesError('exists', `no free name for ${path}`);
+}
+
+/** Merges the failures of the changes one placing made. */
+function failedOf(...rs: ReadonlyArray<Result | undefined>): Record<string, string> {
+  return Object.assign({}, ...rs.map((r) => r?.failed ?? {}));
+}
+
+/** What placing (placeInto) found and was told: which paths go as they
+ * are, which kept beside under a free name (a move's), which replace what
+ * is there (its paths), and those that cannot. */
+interface Placing {
+  plain: string[];
+  beside: string[];
+  replaced: string[];
+  failed: Record<string, string>;
+}
+
+/** Asks about the names paths would take in dir that are taken there
+ * (askConflicts): undefined when cancelled. A copy into the folder it is
+ * in is a duplicate ("name copy"), never asked about; nothing replaces a
+ * folder it is in. */
+async function askPlacing(m: string, paths: readonly string[], dir: string, copy: boolean): Promise<Placing | undefined> {
+  const asked = paths.filter((p) => parentOf(p) !== dir);
+  const there = new Map<string, boolean>();
+  try {
+    for (let i = 0; i < asked.length; i += 200) {
+      const chunk = asked.slice(i, i + 200);
+      const es = await filesApi.stat(
+        m,
+        chunk.map((p) => join(dir, baseName(p))),
+      );
+      es.forEach((e, k) => e.exists && there.set(baseName(chunk[k]), !!e.is_dir));
+    }
+  } catch (e) {
+    toast(errorText(e));
+    return undefined;
+  }
+  const taken = [...new Set(asked.map(baseName))].filter((n) => there.has(n));
+  const home = useStore.getState().machines[m]?.info?.home;
+  const decision = taken.length
+    ? await askConflicts(taken, (n) => there.get(n)!, shortPath(dir, home), paths.length > 1, true)
+    : new Map<string, Conflict>();
+  if (!decision) return undefined;
+  const out: Placing = { plain: [], beside: [], replaced: [], failed: {} };
+  for (const p of paths) {
+    const how = parentOf(p) === dir ? undefined : decision.get(baseName(p));
+    const target = join(dir, baseName(p));
+    if (how === 'skip') continue;
+    if (how === 'keep' && !copy) out.beside.push(p);
+    else if (how === 'replace' && within(p, target)) out.failed[p] = 'exists';
+    else {
+      if (how === 'replace') out.replaced.push(target);
+      out.plain.push(p);
+    }
+  }
+  out.replaced = [...new Set(out.replaced)];
+  return out;
+}
+
+/** Puts what replacing takes the place of into the trash: the trash's
+ * pairs (from → in the trash), the paths still there (failed), and
+ * whether placing stops (what no trash takes was not to be deleted for
+ * good). */
+async function clearPlaces(
+  m: string,
+  targets: string[],
+): Promise<{ trashed: Array<readonly [string, string]>; failed: Record<string, string>; cancelled?: boolean }> {
+  if (!targets.length) return { trashed: [], failed: {} };
+  let r: Result;
+  try {
+    r = await filesApi.trash(m, targets);
+  } catch (e) {
+    // One path's failure is the answer's.
+    r = { failed: Object.fromEntries(targets.map((p) => [p, (e as { code?: string }).code ?? 'failed'])) };
+  }
+  const gone = targets.filter((p) => !r.failed?.[p]);
+  const trashed = (r.paths ?? []).length === gone.length ? gone.map((p, i) => [p, r.paths![i]] as const) : [];
+  const failed = { ...r.failed };
+  const noTrash = targets.filter((p) => failed[p] === 'trash_unavailable');
+  if (noTrash.length) {
+    const ok = await confirmDialog({
+      title: t('files.confirm.deleteTitle'),
+      message: t('files.confirm.noTrash') + ' ' + t('files.confirm.replaceDelete', { what: whatOf(noTrash) }),
+      confirm: t('files.delete'),
+      danger: true,
+    });
+    if (!ok) return { trashed, failed, cancelled: true };
+    let d: Result;
+    try {
+      d = await filesApi.remove(m, noTrash);
+    } catch (e) {
+      // One path's failure is the answer's.
+      d = { failed: Object.fromEntries(noTrash.map((p) => [p, (e as { code?: string }).code ?? 'failed'])) };
+    }
+    for (const p of noTrash) {
+      if (d.failed?.[p]) failed[p] = d.failed[p];
+      else delete failed[p];
+    }
+  }
+  return { trashed, failed };
+}
+
+/** Moves (copy: copies) paths into dir, asking about the names taken
+ * there (askPlacing): replaced (what is there goes into the trash first,
+ * and Undo puts it back), kept beside (a move under name-1…, a copy as
+ * "name copy") or skipped; cancelled, nothing goes. What it did, undefined
+ * when it failed or was cancelled. */
+async function placeInto(m: string, paths: string[], dir: string, copy: boolean): Promise<Result | undefined> {
+  const placing = await askPlacing(m, paths, dir, copy);
+  if (!placing) return undefined;
+  const { plain, beside, replaced } = placing;
+  const sources = [...plain, ...beside];
+  let trashed: Array<readonly [string, string]> = [];
+  let moved: Array<readonly [string, string]> = [];
+  const r = await attempt(m, () =>
+    busy(
+      () => t(copy ? 'files.busy.copy' : 'files.busy.move', { what: whatOf(sources) }),
+      async (signal): Promise<Result> => {
+        const cleared = await clearPlaces(m, replaced);
+        trashed = cleared.trashed;
+        if (cleared.cancelled) {
+          const err = new Error('cancelled');
+          err.name = 'AbortError';
+          throw err;
+        }
+        // A source whose place is still taken does not go.
+        const still = (p: string) => cleared.failed[join(dir, baseName(p))];
+        const failed: Record<string, string> = { ...placing.failed };
+        for (const p of plain) if (still(p)) failed[p] = still(p);
+        const go = plain.filter((p) => !still(p));
+        if (copy) {
+          const c = go.length ? await filesApi.copy(m, go, dir, signal) : {};
+          return { paths: c.paths, failed: failedOf(c, { failed }) };
+        }
+        const mv = go.length ? await filesApi.move(m, go, dir, signal) : {};
+        moved = go.filter((p) => !mv.failed?.[p]).map((p) => [p, join(dir, baseName(p))] as const);
+        const claimed = new Set<string>();
+        for (const p of beside) {
+          if (signal.aborted) break;
+          try {
+            const to = await freeName(m, join(dir, baseName(p)), claimed);
+            await filesApi.rename(m, p, to);
+            moved.push([p, to]);
+          } catch (e) {
+            failed[p] = (e as { code?: string }).code ?? 'failed';
+          }
+        }
+        return { paths: moved.map(([, to]) => to), failed: failedOf(mv, { failed }) };
+      },
+      { cancellable: true },
+    ),
+  );
+  reloadDirs([dir, ...(copy ? [] : sources.map(parentOf))]);
   void recheckGone().catch(() => {});
+  if (!copy) followMove(m, moved);
   if (r?.paths?.length) select(r.paths[r.paths.length - 1]);
+  const where = baseName(dir) || dir;
+  // A copy that replaced something is undone whole: its copies go into
+  // the trash, what they replaced comes back.
+  const copies = copy ? (r?.paths ?? []) : [];
+  const placed = copy ? copies.length : moved.length;
+  if (!placed) {
+    // Nothing took the places cleared: Undo puts back what is in the trash.
+    if (trashed.length) undoToast(t('files.trashed', { what: whatOf(trashed.map(([p]) => p)) }), () => untrash(m, trashed));
+  } else if (copy) {
+    if (!trashed.length) return r;
+    undoToast(t('files.copiedReplacing', { what: whatOf(sources), dir: where }), async () => {
+      await undoing(() => filesApi.trash(m, copies));
+      await untrash(m, trashed);
+    });
+  } else {
+    const what = whatOf(moved.map(([p]) => p));
+    undoToast(t(trashed.length ? 'files.movedReplacing' : 'files.moved', { what, dir: where }), async () => {
+      await moveBack(m, moved);
+      if (trashed.length) await untrash(m, trashed);
+    });
+  }
   return r;
 }
 
+/** Moves paths into dir (a drop in the tree, a paste after a cut), asking
+ * about names taken there (placeInto): what it did, undefined when it
+ * failed or was cancelled. The machine refuses a folder moved into
+ * itself, also through a link; the names here only spare it the obvious. */
+export async function moveInto(m: string, paths: string[], dir: string): Promise<Result | undefined> {
+  paths = topmost(paths).filter((p) => parentOf(p) !== dir && !within(dir, p));
+  if (!paths.length) return {};
+  return placeInto(m, paths, dir, false);
+}
+
+/** Undo of a move: each path back where it was, under its old name. */
+async function moveBack(m: string, moved: ReadonlyArray<readonly [string, string]>) {
+  const back: Array<readonly [string, string]> = [];
+  let failure: unknown;
+  for (const [from, to] of moved) {
+    try {
+      await filesApi.rename(m, to, from);
+      back.push([to, from]);
+    } catch (e) {
+      failure ??= e;
+    }
+  }
+  followMove(m, back);
+  reloadDirs([...new Set(moved.flatMap(([from, to]) => [parentOf(from), parentOf(to)]))]);
+  void recheckGone().catch(() => {});
+  if (failure) throw new Error(errorText(failure));
+}
+
+/** Copies paths into dir, asking about names taken there (placeInto); a
+ * copy into the folder it is in is a duplicate, "name copy". */
 export async function copyInto(m: string, paths: string[], dir: string) {
   paths = topmost(paths);
   if (!paths.length) return;
-  const r = await attempt(() => filesApi.copy(m, paths, dir));
-  reloadDirs([dir]);
-  if (r?.paths?.length) select(r.paths[r.paths.length - 1]);
+  await placeInto(m, paths, dir, true);
 }
 
 /** Pastes the clipboard's paths into dir: moved after a cut, copied
@@ -421,12 +849,9 @@ export function showTransfers(which: 'uploads' | 'downloads') {
   (which === 'uploads' ? useTransfers : useDownloads).getState().setPanel(true);
 }
 
+/** Copies text, and says that it did or why it could not. */
 export async function copyText(text: string) {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch {
-    toast(t('files.copyFailed'));
-  }
+  await copyWithFeedback(text);
 }
 
 // ---- the context menu ----
@@ -450,8 +875,10 @@ export interface FileMenuOptions {
 }
 
 /** The entries that open paths: Open (the files among them, several at
- * once), Open to the Side, Open Preview (one file), Open in VS Code and
- * Open in Terminal (one path). */
+ * once), Open to the Side, Open Preview (one file), Open in Database Viewer
+ * (one file named as SQLite databases are, while the databases plugin is
+ * on: a hint the machine side checks against the file's header), Open in VS
+ * Code and Open in Terminal (one path). */
 function openEntries(m: string, paths: readonly string[], o: FileMenuOptions): MenuEntry[] {
   const isDir = o.isDir ?? (() => false);
   const files = paths.filter((p) => !isDir(p));
@@ -465,6 +892,16 @@ function openEntries(m: string, paths: readonly string[], o: FileMenuOptions): M
     });
   }
   if (one && files.length) out.push({ label: t('files.quickLook'), hint: keyLabel('space'), run: () => void quickLook(m, one, o.el) });
+  if (one && !isDir(one) && isPluginOn(DatabasesService.id) && hasSqliteExtension(one)) {
+    out.push({
+      label: t('files.openInDatabaseViewer'),
+      run: () => {
+        const db = serviceRegistry.get(DatabasesService);
+        if (db) void db.openDatabaseTab(m, { path: one });
+        else void resolveService(DatabasesService).then((loaded) => loaded?.openDatabaseTab(m, { path: one }));
+      },
+    });
+  }
   if (one && isPluginOn('vscode'))
     out.push({ label: t('files.openInCode'), run: () => void (isDir(one) ? actions.openCode(m, one) : actions.openInCode(m, one)) });
   if (one) out.push({ label: t('files.openInTerminal'), run: () => void openTerminal(m, dirOf(one, isDir(one))) });
@@ -495,6 +932,60 @@ export function fileMenuEntries(m: string, paths: readonly string[], o: FileMenu
   const out: MenuEntry[] = [...openEntries(m, paths, o), 'sep', ...pathEntries(m, paths, o)];
   if (o.reveal !== false && paths.length === 1 && isPluginOn('files'))
     out.push('sep', { label: t('files.revealInExplorer'), run: () => revealInExplorer(m, paths[0]) });
+  if (paths.length === 1) out.push(...revealEntries(m, paths[0]));
+  return out;
+}
+
+/** What Copy Relative Path counts from for a file open in a pane: the
+ * deepest of the explorer's root and m's workspace folders that holds it;
+ * none when no such folder does. */
+export function relativeRoot(m: string, path: string): string | undefined {
+  const s = useTree.getState();
+  const roots = [...(s.m === m && s.root ? [s.root] : []), ...(terms.layout(m)?.workspaces ?? []).map((w) => w.cwd)];
+  return roots.filter((r) => r && r !== path && within(path, r)).sort((a, b) => b.length - a.length)[0];
+}
+
+/** Rename File… of a pane that shows path: the explorer shows the file and
+ * its name in the tree's rename field (the tree's rename then moves the
+ * pane along, followMove). */
+export function renameFromPane(m: string, path: string) {
+  if (!isPluginOn('files')) return;
+  revealInExplorer(m, path);
+  setEdit({ kind: 'rename', path });
+}
+
+/** The menu of a pane, and of its tab, that shows the file at path (the
+ * editor of a text file, an image, a video, an audio file or a PDF:
+ * PaneViewDef.menu, and the media's own right-click), as an editor tab's
+ * is in Orca and VS Code: Open in VS Code, Open in Terminal and Open
+ * Changes; Reveal in Explorer and in the system's file manager (on the
+ * hub's own machine); Copy Path and Copy Relative Path (from the folder of
+ * a workspace or the explorer's root that holds it); Download (not from
+ * the desktop app's own machine, where the file is already); Rename File…
+ * and Properties. A view-only page keeps what changes nothing. */
+export function openFileMenu(m: string, path: string): MenuEntry[] {
+  if (!path) return [];
+  const ro = viewOnly();
+  const out: MenuEntry[] = [];
+  if (isPluginOn('vscode') && !ro)
+    out.push({ label: t('files.openInCode'), icon: createElement(CodeIcon), run: () => void actions.openInCode(m, path) });
+  if (!ro)
+    out.push({ label: t('files.openInTerminal'), icon: createElement(SquareTerminal), run: () => void openTerminal(m, parentOf(path)) });
+  if (changed(m, path))
+    out.push({ label: t('files.openChangesItem'), icon: createElement(FileDiff), run: () => quickDiff()?.openChanges?.(m, path) });
+  out.push('sep');
+  if (isPluginOn('files'))
+    out.push({ label: t('files.revealInExplorer'), icon: createElement(FolderTree), run: () => revealInExplorer(m, path) });
+  out.push(...revealEntries(m, path), 'sep');
+  out.push({ label: t('files.copyPath'), icon: createElement(Copy), run: () => void copyText(path) });
+  const root = relativeRoot(m, path);
+  if (root) out.push({ label: t('files.copyRelativePath'), run: () => void copyText(relativePath(root, path)) });
+  if (canDownload(m))
+    out.push('sep', { label: t('files.download'), icon: createElement(Download), run: () => void startDownload(m, [path]) });
+  out.push('sep');
+  if (!ro && isPluginOn('files'))
+    out.push({ label: t('files.renameFile'), icon: createElement(Pencil), run: () => renameFromPane(m, path) });
+  out.push({ label: t('files.properties'), icon: createElement(Info), run: () => void showProperties(m, [path], () => false) });
   return out;
 }
 
@@ -509,7 +1000,8 @@ function changed(m: string, path: string): boolean {
  * first) or, with none, for the tree's root. Folders, files and several of
  * both take what applies to them: several files open at once, are cut,
  * copied, downloaded, trashed or deleted together; a paste or a new
- * entry goes into the folder of the row pointed at. */
+ * entry goes into the folder of the row pointed at. Properties, last, says
+ * what they hold (properties.ts). */
 export function menuFor(m: string, paths: string[], isDir: (p: string) => boolean, el?: HTMLElement | null): MenuEntry[] {
   const s = useTree.getState();
   const root = s.root!;
@@ -522,7 +1014,17 @@ export function menuFor(m: string, paths: string[], isDir: (p: string) => boolea
     if (paths.length === 1) out.push(...revealEntries(m, target));
     if (paths.length === 1 && !isDir(target) && changed(m, target))
       out.push({ label: t('files.openChangesItem'), run: () => quickDiff()?.openChanges?.(m, target) });
-  } else out.push({ label: t('files.openInTerminal'), run: () => void openTerminal(m, root) }, ...revealEntries(m, root));
+    out.push(...compareEntries(m, paths, isDir));
+  } else {
+    // The tree's background: its root.
+    out.push({ label: t('files.openInTerminal'), run: () => void openTerminal(m, root) });
+    if (isPluginOn('vscode') && !ro) out.push({ label: t('files.openInCode'), run: () => void actions.openCode(m, root) });
+    out.push(...revealEntries(m, root));
+  }
+  // Find in Folder: Project Search over the folder (the row's, else the root).
+  const findIn = target ? (isDir(target) && paths.length === 1 ? target : undefined) : root;
+  if (findIn && isPluginOn('search'))
+    out.push({ label: t('files.findInFolder'), icon: createElement(Search), run: () => void findInFolder(m, findIn) });
   out.push('sep');
   if (!ro) {
     out.push({ label: t('files.newFile'), icon: createElement(FilePlus), run: () => setEdit({ kind: 'file', path: dir }) });
@@ -536,9 +1038,20 @@ export function menuFor(m: string, paths: string[], isDir: (p: string) => boolea
   }
   if (!ro && s.clipboard?.m === m) {
     out.push({ label: t('files.paste'), hint: treeKeys.paste(), run: () => void paste(m, dir) });
+    // A cut not wanted any more: nothing moves (Escape does it too).
+    if (s.clipboard.cut) out.push({ label: t('files.cancelCut'), run: () => setClipboard(undefined) });
   }
+  if (target && !ro && paths.length === 1)
+    out.push({ label: t('files.duplicate'), icon: createElement(CopyPlus), run: () => void copyInto(m, [target], parentOf(target)) });
   out.push('sep');
-  if (target) out.push(...pathEntries(m, paths, { root }));
+  if (target) {
+    out.push(...pathEntries(m, paths, { root }));
+    if (paths.length === 1) out.push({ label: t('files.copyName'), run: () => void copyText(baseName(target)) });
+  } else {
+    out.push({ label: t('files.copyPath'), run: () => void copyText(root) });
+    if (canDownload(m))
+      out.push({ label: t('files.downloadFolder'), icon: createElement(Download), run: () => void startDownload(m, [root]) });
+  }
   if (target && !ro) {
     out.push('sep');
     if (paths.length === 1)
@@ -556,7 +1069,20 @@ export function menuFor(m: string, paths: string[], isDir: (p: string) => boolea
     out.push({ label: t('files.collapseAll'), run: collapseAll });
     out.push('sep', ...transferEntries());
   }
+  // What the paths (or the root) hold: read-only, so a view-only page has it.
+  out.push('sep', {
+    label: t('files.properties'),
+    icon: createElement(Info),
+    run: () => void (target ? showProperties(m, paths, isDir) : showProperties(m, [root], () => true)),
+  });
   return out;
+}
+
+/** Find in Folder: Project Search shown over dir (its plugin loaded when
+ * it was not yet). */
+async function findInFolder(m: string, dir: string) {
+  const search = serviceRegistry.get(SearchService) ?? (await resolveService(SearchService));
+  search?.findInFolder(m, dir);
 }
 
 /** Upload Files… and Upload Folder… into dir; none when view only. */
@@ -596,3 +1122,60 @@ export function panelMenu(m: string, isDir: (p: string) => boolean): MenuEntry[]
   out.push('sep', ...transferEntries());
   return out;
 }
+
+const defaultFollowedDir = (): string | undefined => {
+  const c = current();
+  if (!c) return undefined;
+  const leaf = c.tab && c.focused ? L.leafOf(c.tab.root, c.focused) : null;
+  if (!leaf) return c.ws?.cwd || undefined;
+  if (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf)) return paneDirectory(c.m, leaf) ?? (c.ws?.cwd || undefined);
+  return undefined;
+};
+
+const defaultRecentDirectory = (): string | undefined => {
+  const c = current();
+  if (!c?.ws) return undefined;
+  for (const s of recentSpots()) {
+    if (s.m !== c.m) continue;
+    const leaf = c.ws.tabs.map((tab) => L.leafOf(tab.root, s.pane)).find(Boolean);
+    if (leaf && (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf))) {
+      const dir = paneDirectory(c.m, leaf);
+      if (dir) return dir;
+    }
+  }
+  return c.ws.cwd || undefined;
+};
+
+let followedDirHook: () => string | undefined = defaultFollowedDir;
+let recentDirectoryHook: () => string | undefined = defaultRecentDirectory;
+
+/** Wires FilesPanel's directory accessors into FileExplorerService without an
+ * import cycle (FilesPanel imports ops.ts). */
+export function attachFollowedDir(followed: () => string | undefined, recent: () => string | undefined): void {
+  followedDirHook = followed;
+  recentDirectoryHook = recent;
+}
+
+export const fileExplorerApi: FileExplorerApi = {
+  openEditor,
+  openFiles,
+  reveal,
+  revealInExplorer,
+  openFolderInExplorer,
+  revealInSystem,
+  loadRevealable,
+  useRevealable,
+  fileMenuEntries,
+  followedDir: () => followedDirHook(),
+  recentDirectory: () => recentDirectoryHook(),
+  copyText,
+  stat: (m, paths) => filesApi.stat(m, paths),
+  write: (m, path, text, expect) => filesApi.write(m, path, text, expect),
+  errorText,
+  isConflictError: (err): err is ConflictError => err instanceof ConflictError,
+  isPartialWriteError: (err) => err instanceof FilesError && err.code === 'partial_write',
+  followFile: (m, path, listener, opts) => followFile(m, path, listener, opts),
+  useFileGone,
+};
+
+serviceRegistry.provide(FileExplorerService, fileExplorerApi);

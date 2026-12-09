@@ -1,14 +1,21 @@
 // Bounds the disk the agent uses on a machine (AGENTS.md rule 6,
 // docs/deployment.md#remote-resources): old uploads go, other hosts'
-// directories unused for long go, installs that did not finish go, and
-// this agent's build and this host's directories are touched,
+// directories unused for long go, installs that did not finish go, what a
+// node that ended midway left (uploads' temporary files beside their
+// targets, pending.ts; sockets bound but not yet renamed into place,
+// sockets.ts) goes, and this agent's build and this host's directories are
+// touched,
 // so that other hubs' and hosts' cleanups keep them (an upload removes
 // builds unused for 14 days, transport/ssh.ts). Every call is
 // asynchronous: the node's thread never waits for the file system. A link
 // is never followed: what it names is not this data directory's.
+import type { Stats } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
-import { AGENT_DIR, DATA_DIR_NAME } from '#shared/lib/brand.ts';
+import { AGENT_DIR, DATA_DIR_NAME, SLUG } from '#shared/lib/brand.ts';
+import * as hostid from '#shared/host/hostid.ts';
+import { sweepPending } from './pending.ts';
+import { pruneTempSockets } from './sockets.ts';
 import { buildFile } from './self.ts';
 import { HOSTS_DIR } from '#shared/host/hostdirs.ts';
 import type { Logger } from '#shared/lib/log.ts';
@@ -59,6 +66,35 @@ async function entries(dir: string): Promise<string[]> {
   }
 }
 
+/** Entries of another host's directory kept as long as the directory. */
+const HOST_EXECUTABLES: ReadonlySet<string> = new Set(['hc', 'pty-holder', `${SLUG}-quic`, `${SLUG}-quic-hub`]);
+
+/** The node's own terminal core's state (termcore/store.ts): one database
+ * per host id beside the hosts' directories; another host's goes once it
+ * has not been used for HOST_EXE_RETENTION_MS, as that host's directory:
+ * its pty-holders may run on without a node, and a database gone would
+ * leave them nameless (a hidden terminal among them). */
+const TERMCORE_DB = /^termcore-(.+)\.db(-wal|-shm)?$/;
+
+export async function pruneTermcoreDBs(base: string, mine: string, now: Date, logger: Logger): Promise<void> {
+  for (const name of await entries(base)) {
+    const m = TERMCORE_DB.exec(name);
+    if (!m) continue;
+    const p = posix.join(base, name);
+    if (m[1] === mine) {
+      await touch(p, now);
+      continue;
+    }
+    try {
+      const st = await fsp.lstat(p);
+      if (!st.isFile() || now.getTime() - st.mtimeMs < HOST_EXE_RETENTION_MS) continue;
+      await fsp.rm(p, { force: true });
+    } catch (e) {
+      logger(`prune ${name}: ${(e as Error).message}`);
+    }
+  }
+}
+
 /** Applies the retention rules once. */
 export async function housekeepOnce(base: string, host: string, logger: Logger, now = new Date(), own = ownDirs()): Promise<void> {
   for (const d of own) await touch(d, now);
@@ -70,14 +106,21 @@ export async function housekeepOnce(base: string, host: string, logger: Logger, 
   await pruneOlder(posix.join(base, 'uploads'), now.getTime() - UPLOAD_RETENTION_MS, logger);
   await pruneOlder(posix.join(host, 'cs-data', 'logs'), now.getTime() - UPLOAD_RETENTION_MS, logger);
   await pruneHosts(posix.join(base, HOSTS_DIR), posix.basename(host), now, logger);
+  await pruneTermcoreDBs(base, hostid.id(), now, logger);
+  // Uploads' temporary files a node that ended left beside their targets.
+  await sweepPending(host, logger, now.getTime());
   await pruneStaged([posix.join(home, AGENT_DIR)], now.getTime() - STAGING_RETENTION_MS, logger);
 }
 
-/** Other hosts' directories in dir; mine is this host's. An entry that is
- * not a directory itself (a link to one) is left alone. */
+/** Other hosts' directories in dir; mine is this host's, and those this
+ * machine made under another name stay too (hostid.ofThisMachine: only
+ * their user removes what the host did not adopt), as do any other
+ * machine's ambiguous multi-candidate legacy directories sharing a
+ * machine-id suffix on a shared home. An entry that is not a directory
+ * itself (a link to one) is left alone. */
 export async function pruneHosts(dir: string, mine: string, now: Date, logger: Logger): Promise<void> {
+  const dirs: Array<{ name: string; p: string; st: Stats }> = [];
   for (const name of await entries(dir)) {
-    if (name === mine) continue;
     const p = posix.join(dir, name);
     let st;
     try {
@@ -86,6 +129,11 @@ export async function pruneHosts(dir: string, mine: string, now: Date, logger: L
       continue;
     }
     if (!st.isDirectory()) continue;
+    dirs.push({ name, p, st });
+  }
+  const ambiguous = hostid.ambiguousLegacySuffixes(dirs.map((d) => d.name));
+  for (const { name, p, st } of dirs) {
+    if (name === mine || hostid.ofThisMachine(name) || ambiguous.has(hostid.legacyKeySuffix(name))) continue;
     const age = now.getTime() - st.mtimeMs;
     if (age < HOST_RETENTION_MS) continue;
     if (age >= HOST_EXE_RETENTION_MS) {
@@ -97,7 +145,10 @@ export async function pruneHosts(dir: string, mine: string, now: Date, logger: L
       continue;
     }
     for (const f of await entries(p)) {
-      if (f === 'hc') continue;
+      // The executables a host's terminals run from (its pty-holders, a
+      // herdr-core) stay with the host's directory: removing one under a
+      // terminal would leave nothing to restart it from.
+      if (HOST_EXECUTABLES.has(f)) continue;
       try {
         await fsp.rm(posix.join(p, f), { recursive: true, force: true });
       } catch (e) {
@@ -152,6 +203,8 @@ export async function pruneStaged(dirs: string[], cutoff: number, logger: Logger
 export async function housekeep(o: {
   base: string;
   host: string;
+  /** The run directory, whose sockets listenUnix left go. */
+  run?: string;
   logger: Logger;
   signal: AbortSignal;
   everyMs?: number;
@@ -160,6 +213,7 @@ export async function housekeep(o: {
   while (!o.signal.aborted) {
     const now = new Date();
     await housekeepOnce(o.base, o.host, o.logger, now);
+    if (o.run) await pruneTempSockets(o.run, now.getTime(), o.logger);
     for (const f of o.extra ?? [])
       try {
         await f(now);

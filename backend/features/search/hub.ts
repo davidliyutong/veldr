@@ -1,19 +1,29 @@
 // Project Search's hub side (docs/features/41-project-search.md):
 //
 //   - POST /api/m/:id/p/search/search {dir, query, regex, caseSensitive,
-//     wholeWord, include, exclude, maxResults}: the files below dir of the
-//     machine with their matching lines, the engine that ran and whether
-//     the search stopped early, as the machine's agent answered.
+//     wholeWord, noIgnore, include, exclude, maxResults}: the files below dir
+//     of the machine with their matching lines, the engine that ran and
+//     whether the search stopped early, as the machine's agent answered.
 //
 // A POST for the length of its query and patterns; it only reads, so it is
-// not mutating and a viewer searches too. A search the machine
-// does not answer in time is a 504 timeout; the machine stops it when the
-// request ends.
+// not mutating. A search the machine does not answer in time is a 504
+// timeout; the machine stops it when the request ends.
+//
+// On the hub's own machine a search stays out of the hub's state directory
+// as the file routes do (files/guard.ts): a directory there is refused below
+// admin; the protected directories below the one searched (an
+// administrator's, the secret files) are always excluded from the search,
+// before the caller's own patterns, so the machine never reads them (a
+// search where they cannot be named, or no longer fit, is refused); and the
+// files of the answer are filtered again, for hard links elsewhere.
+import { posix } from 'node:path';
 import { z } from 'zod';
 import { defineFeature } from '#kernel/feature.ts';
-import { Fail } from '#kernel/fail.ts';
+import { Fail, forbidden } from '#kernel/fail.ts';
 import { readBody } from '#kernel/http/app.ts';
-import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, SEARCH_MS, searchProtocol, type SearchParams } from './protocol.ts';
+import { HubFileAction, hubStateExcludes, isLocalHubPathDenied, localHubReadDenier, type HubReadScope } from '#features/files/guard.ts';
+import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, SEARCH_MS, searchProtocol, type searchResult, type SearchParams } from './protocol.ts';
+import { settings } from './settings.ts';
 
 /** Bounds a search's JSON. */
 export const MAX_BODY = 16 << 10;
@@ -23,12 +33,11 @@ export interface SearchOptions {
   timeoutMs?: number;
 }
 
-const str = z.string().nullish();
-const flag = z.boolean().nullish();
+const str = z.string().optional();
+const flag = z.boolean().optional();
 
-/** A search's body as the Go hub decoded it into its struct: members it
- * does not know are ignored, null is none; what is empty or false is left
- * out of the parameters (omitempty). */
+/** A search's body: members it does not know are ignored; what is empty or
+ * false is left out of the parameters. */
 const body = z
   .object({
     dir: str,
@@ -36,19 +45,20 @@ const body = z
     regex: flag,
     caseSensitive: flag,
     wholeWord: flag,
+    noIgnore: flag,
     include: str,
     exclude: str,
-    maxResults: z.int().nullish(),
+    maxResults: z.int().optional(),
   })
-  .nullable()
   .transform((b): SearchParams => {
-    const p: SearchParams = { dir: b?.dir ?? '', query: b?.query ?? '' };
-    if (b?.regex) p.regex = true;
-    if (b?.caseSensitive) p.caseSensitive = true;
-    if (b?.wholeWord) p.wholeWord = true;
-    if (b?.include) p.include = b.include;
-    if (b?.exclude) p.exclude = b.exclude;
-    if (b?.maxResults) p.maxResults = b.maxResults;
+    const p: SearchParams = { dir: b.dir ?? '', query: b.query ?? '' };
+    if (b.regex) p.regex = true;
+    if (b.caseSensitive) p.caseSensitive = true;
+    if (b.wholeWord) p.wholeWord = true;
+    if (b.noIgnore) p.noIgnore = true;
+    if (b.include) p.include = b.include;
+    if (b.exclude) p.exclude = b.exclude;
+    if (b.maxResults) p.maxResults = b.maxResults;
     return p;
   });
 
@@ -78,13 +88,49 @@ export async function searchOf(req: Request): Promise<SearchParams> {
   return r.data;
 }
 
+/** The exclude patterns with extra ones first, so the machine's bound on
+ * the number of patterns never drops them; bad_request (400) when they no
+ * longer fit the machine's bound together: the hub's are never left out. */
+export function withExcludes(exclude: string | undefined, extra: readonly string[]): string | undefined {
+  if (extra.length === 0) return exclude;
+  const all = [...extra, ...(exclude ? [exclude] : [])].join(',');
+  if (Buffer.byteLength(all) > MAX_GLOBS) throw new Fail('bad_request', 400, 'the exclude patterns are too long here');
+  return all;
+}
+
+type SearchAnswer = z.infer<typeof searchResult>;
+
+/** The answer without the files denied names (paths relative to its dir),
+ * and how many it left out. With one left out, the match count is the kept
+ * files' own, never the answer's less theirs (which would tell how many
+ * matched past their previews). */
+export function withoutDenied(r: SearchAnswer, denied: ((abs: string) => boolean) | undefined): { answer: SearchAnswer; dropped: number } {
+  if (!denied) return { answer: r, dropped: 0 };
+  const files = r.files.filter((f) => !denied(posix.join(r.dir, f.path)));
+  const dropped = r.files.length - files.length;
+  if (dropped === 0) return { answer: r, dropped };
+  const matchCount = files.reduce((n, f) => n + f.matches.reduce((k, m) => k + (m.ranges.length || 1), 0), 0);
+  return { answer: { ...r, files, matchCount }, dropped };
+}
+
 export const searchFeature = (o: SearchOptions = {}) =>
   defineFeature({
     id: 'search',
+    settings,
     setup(ctx) {
       const limit = o.timeoutMs ?? SEARCH_MS;
       ctx.machineApi.post('/search', async (c) => {
         const p = await searchOf(c.req.raw);
+        const scope: HubReadScope = { machine: c.var.machine, level: c.var.level, settingsPath: ctx.settings.path };
+        const refuse = () => {
+          ctx.audit.log(c.var.who, 'denied.hub_file', { machine: c.var.machine.id, path: p.dir });
+          return forbidden();
+        };
+        if (isLocalHubPathDenied({ ...scope, action: HubFileAction.Read, paths: [p.dir] })) throw refuse();
+        const extra = hubStateExcludes({ ...scope, dir: p.dir });
+        if (!extra) throw refuse();
+        const exclude = withExcludes(p.exclude, extra);
+        if (exclude !== undefined) p.exclude = exclude;
         const deadline = AbortSignal.timeout(limit);
         try {
           // The session's own limit comes after the deadline: the deadline
@@ -93,8 +139,10 @@ export const searchFeature = (o: SearchOptions = {}) =>
             signal: AbortSignal.any([c.req.raw.signal, deadline]),
             timeoutMs: limit + 5_000,
           });
+          const { answer, dropped } = withoutDenied(r, localHubReadDenier(scope));
+          if (dropped > 0) ctx.audit.log(c.var.who, 'denied.hub_file', { machine: c.var.machine.id, path: p.dir, files: dropped });
           c.header('Cache-Control', 'no-store');
-          return c.json(r);
+          return c.json(answer);
         } catch (e) {
           if (deadline.aborted) throw new Fail('timeout', 504, 'the machine did not answer in time');
           throw e;

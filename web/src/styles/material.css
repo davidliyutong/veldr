@@ -32,15 +32,10 @@
 :root[data-material] .workspace-body:not(:has(> .tab-panes, > .settings-panel)) {
   background: color-mix(in srgb, var(--bg) var(--content-alpha), transparent);
 }
-/* The panes' lines: each pane's right and bottom edge rather than the
-   background they were gaps in, which would lie under every terminal. */
+/* Interior split lines are explicit 1px .split-divider elements rather than
+   .tab-panes background, which stays transparent so the material shines through. */
 :root[data-material] .tab-panes {
   background: transparent;
-}
-:root[data-material] .tab-panes:not(.alone) > .pane {
-  padding: 0;
-  border-right: 1px solid var(--line);
-  border-bottom: 1px solid var(--line);
 }
 :root[data-material] .term-host {
   background: transparent;
@@ -78,33 +73,42 @@
     .ai-hunk-chip,
     .ai-overlay-backdrop,
     .ai-viewzone-card,
-    .browser-frame,
     .browser-popover,
-    .code-frame,
+    .collab-overlays,
     .context-menu,
     .conv-attachment-remove,
     .conv-compact-popover,
     .conv-file-picker-popover,
     .conv-select-menu,
+    .db-gutter,
+    .db-th,
     .drag-ghost,
     .find-bar,
     .font-list,
     .git-graph-detail,
     .gui-menu,
     .gui-page,
+    .hub-switcher-popover,
     .keys-head,
     .math-popover,
     .monitor-hover-card,
     .monitor-proc-actions,
     .panel-switcher,
     .path-input-menu,
-    .pdf-frame,
+    .pdf-view,
     .picker,
+    .remote-banner,
     .sidebar-switcher,
     .tab-switcher,
+    .tp-blocked-toast,
+    .tp-curtain,
+    .tp-handle,
+    .tp-pull-pill,
     .transfers-head,
+    .ui-hold-hint,
     .usage-bar-ticks,
-    .vault-approvals
+    .vault-approvals,
+    .whiteboard-popover
   ) {
   --bg: var(--ds-color-background);
   --bg-1: var(--ds-color-sidebar);

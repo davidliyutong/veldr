@@ -82,6 +82,26 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
 fi
 
 echo "==> checking stale /tmp/hie-* test homes"
+UID_NUM=$(id -u)
+stop_instance_core() {
+  local home="$1" inst="$2"
+  local cmd=()
+  if [[ -x "dist/e2e/${SLUG}" ]]; then
+    cmd=("dist/e2e/${SLUG}")
+  elif [[ -x "dist/${SLUG}" ]]; then
+    cmd=("dist/${SLUG}")
+  elif command -v bun >/dev/null 2>&1 && [[ -d backend/node_modules ]]; then
+    cmd=(bun backend/hosts/bun/cli.ts)
+  else
+    return 0
+  fi
+  if [[ "$DRY_RUN" == 1 ]]; then
+    echo "[dry-run] HOME=$home ${cmd[*]} node stop --terminal-core --instance $inst"
+  else
+    HOME="$home" "${cmd[@]}" node stop --terminal-core --instance "$inst" >/dev/null 2>&1 || true
+  fi
+}
+
 for d in /tmp/hie-*; do
   [[ -d "$d" ]] || continue
   marker="$d/e2e-instance.json"
@@ -90,6 +110,20 @@ for d in /tmp/hie-*; do
   if [[ "$pid" =~ ^[0-9]+$ && "$pid" -gt 0 ]] && kill -0 "$pid" 2>/dev/null; then
     echo "    keeping active $d (pid $pid)"
     continue
+  fi
+  inst_name=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("name", ""))' "$marker" 2>/dev/null || true)
+  inst_id=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("instance") or d.get("name") or "")' "$marker" 2>/dev/null || true)
+  if [[ "$inst_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    stop_instance_core "$d" "$inst_name"
+    shopt -s nullglob
+    for rdir in "/run/user/${UID_NUM}/${SLUG}-${inst_name}-"*; do
+      [[ -e "$rdir" ]] && act_cmd rm -rf "$rdir"
+    done
+    shopt -u nullglob
+  fi
+  if [[ "$inst_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    ctrl_dir="/tmp/${SLUG}-${UID_NUM}/s-${inst_id}"
+    [[ -e "$ctrl_dir" ]] && act_cmd rm -rf "$ctrl_dir"
   fi
   act_cmd rm -rf "$d"
 done

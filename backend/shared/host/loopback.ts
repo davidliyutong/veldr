@@ -12,7 +12,7 @@ import { createServer, isIPv4, isIPv6, type AddressInfo, type Server } from 'nod
 const wsa: Record<number, string> = { 10047: 'EAFNOSUPPORT', 10048: 'EADDRINUSE', 10049: 'EADDRNOTAVAIL' };
 
 /** The system error codes of err and of the errors it wraps (cause,
- * AggregateError's errors), as Go's errors.Is looks through wrapping. */
+ * AggregateError's errors). */
 function codes(err: unknown, out: Set<string> = new Set(), depth = 0): Set<string> {
   if (!err || typeof err !== 'object' || depth > 8) return out;
   const e = err as { code?: unknown; errno?: unknown; cause?: unknown; errors?: unknown };

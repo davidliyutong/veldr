@@ -1,68 +1,55 @@
 # 27 · Plugins
 
+Self-contained features (a panel, a kind of pane, a few commands, routes in the hub, work on machines) are plugins: one shape on each side, so a feature touches no shared file and can be turned off.
+
 ## Context
 
-Many features are self-contained: a panel, a kind of pane, a few commands, routes in the hub and work on machines. Plugins give such features one shape on each side, so a feature touches no shared file and can be turned off. Panels of the right sidebar stay small (lists, trees, forms); diffs, editors and graphs open as panes.
+A plugin has three sides: the hub (a feature, `defineFeature` of `backend/kernel/feature.ts`, one directory per feature in `backend/features`), the machine side (the feature's `machine.ts`, `defineMachine` of `backend/machine/feature.ts`) and the web UI (`PluginDef` of `web/src/plugins/api.ts`, listed in `web/src/plugins/index.ts`).
 
-## Goals / non-goals
+## Decisions
 
-- One shape on each side: hub (a feature, `backend/kernel/feature.ts`, one directory each in `backend/features`), machine side (the feature's `machine.ts`), web UI (`web/src/plugins`).
-- A switch per plugin, in Settings › Plugins.
-- Non-goal: plugins loaded at runtime or written by third parties. Plugins are compiled in and pass the same guards as any route; foreign code would need a trust boundary the hub does not have.
+### Compiled in, never loaded at run time
 
-## Design
+Plugins are part of the build and pass the same guards as any route. Plugins loaded at run time (JS bundles, WebAssembly) or written by third parties were rejected: foreign code in the page runs with the reach of the user's shell, and a sandbox would be a project of its own, with every route needing a second review. A manifest's `sandboxed` trust tier exists only to fail closed, to no capabilities.
 
-### Hub
+### A feature gets a context, not the hub
 
-A plugin is a feature (`defineFeature`): an id, a typed protocol of its machine-side actions (`protocol.ts`) and a `setup` that gets a `FeatureContext`, never the whole hub.
+A feature's `setup` receives a `FeatureContext`, never the whole hub. Its routes are refused below `operate` (`ctx.mutating`) or `admin` (`ctx.admin`) and audited; a disabled plugin's routes answer `404 plugin_disabled`.
 
-- Routes mount below `/api/p/<id>/`, `/api/m/{id}/p/<id>/` or a prefix of their own (`ctx.route`). `ctx.mutating(event)` refuses a route below `operate` (`c.var.level`) and audits it; each feature's tests walk its routes (`checkGuarded`, `backend/kernel/testing.ts`). A disabled plugin's routes answer `404 plugin_disabled`.
-- `ctx.call` and `ctx.open` run a machine-side action, params and result checked by the protocol's schemas (`backend/kernel/agent.ts`); the agent's error codes reach the UI as `{error, message}`.
-- Switches: `plugins.<id>.enabled`, on unless the feature is `defaultOff` (`vscode`, `ai`). A feature with `toggle: false` has none: it is always on (terminals, transfers) or applies a setting of its own (program windows apply `gui.enabled` per machine).
-- A plugin whose content runs on the UI's own origin, where its scripts reach what the page reaches (VS Code), has `browserRisk` and a second switch, `plugins.<id>.browser`, off by default; `enabled` then applies to the desktop app only. The hub applies the requesting client's switch (`ctx.enabledFor`; the desktop app is told apart by its launch token, [08](08-web-access-and-security.md)).
+### No generic exec on machines
 
-### Machine side
+The node's op `plugin` dispatches to typed actions of the feature's protocol, each with its own arguments, so what runs on machines stays in the node's code. A generic exec op was rejected: the node would run whatever it is sent.
 
-The agent's op `plugin` dispatches through `servePlugin` (`backend/machine/dispatch.ts`) to the feature's machine side, `defineMachine(protocol, start)` (`backend/machine/feature.ts`, registered in `backend/hosts/machine/features.ts`). Handlers are typed by the protocol and get directories, environment, hidden terminals of the terminal core ([21](21-terminal-core.md)) and a `signal`.
+### A switch per plugin
 
-There is no generic exec: each action has its own arguments, so what runs on machines stays in the agent's code.
+Each plugin is turned off on its own (Settings › Plugins), since plugins reach different things (credentials, networks); one switch for all was rejected. A disabled plugin loses its panels, commands and items, but its panes keep their place in the layout and say it is off, as does a pane of an unknown plugin.
 
-### Web UI
+### Panels small, large content as panes
 
-A plugin (`PluginDef`, `web/src/plugins/api.ts`) contributes sidebar panels, pane views (the layout leaf `{view: {id, plugin, kind, …}}`), header buttons, new-tab items, pane statuses counted as terminals' agents are ([07](07-agent-native-workflow.md)), commands (declared in `backend/kernel/config/keybindings/commands.ts`), status bar and palette items and a settings page. `workspaceCreated(m, ws)` tells it the user made a workspace (a new one, or one panes or tabs move into), so it can learn what its use there needs (the chat plugin asks which agents the machine can start, [37](37-agent-chats.md)). Its messages live in `web/src/plugins/<id>/i18n/` ([12](12-internationalization.md)), so two plugins' changes never meet in one file.
+Right-sidebar panels stay small (lists, trees, forms); diffs, editors and graphs open as panes. A dock beside the panes was rejected: it covers the panes in narrow windows, and panes already split, move and close. A panel can also become a pane that shares the sidebar view's state. How a panel's header is drawn: [52](52-ui-components.md#panels).
 
-- `web/src/plugins/index.ts` lists the plugins and `registry.ts` filters them by their switch; turning a browser switch on asks the user to acknowledge the risk first. Heavy plugins register lazy stubs (`lazy.ts`): rail icons, settings and pane titles render at once, the module loads on first use.
-- A disabled plugin loses its panels, commands and items; its panes keep their place and say it is off, as does a pane of an unknown plugin.
-- Each pane body, the shown panel and each status item is inside an error boundary (`PluginBoundary`), so a throw shows the error and **Try Again** while the rest of the page goes on.
-- Only the selected tab's panes are mounted, so an editor's unsaved text is kept by machine and pane while it is not drawn (`unsaved.ts`): closing still asks, and Save works.
-- A panel dragged onto the panes, or **Open in Pane**, becomes a pane sharing the sidebar view's state (`web/src/panelPanes.ts`).
-- The sidebar's tools are switched in the rail's order by **Next / Previous Sidebar Tool** (`view.panel.next`, `view.panel.previous`, no keys) or by a vertical swipe with Cmd held (Alt on Windows and Linux, whose Ctrl with the wheel zooms) anywhere but a VS Code pane, whose frame keeps its events, and the left sidebar, where it picks a workspace (`web/src/swipe.ts`). A swipe keeps to the direction of its first event: left and right it picks a tab instead ([04](04-layout-and-keyboard.md)).
-- The swipe picks by distance, either way, so the fingers can go back and forth while the key is held (`web/src/swipeSteps.ts`): a stroke's first 24 px are a step and every 40 px after another, a turn the other way starts a new stroke, and the list stops at its ends instead of wrapping around. A mouse's notch, or a wheel's in lines or pages, is a step.
-- Which way a swipe goes is a setting of each direction, **Up and down swipe direction** (`layout.swipeTools`, the tools and the workspaces) and **Tab swipe direction** (`layout.swipeTabs`), since the same move of the fingers scrolls a page the other way on Windows than on macOS: *standard* picks the next item where a page would scroll down or right, *reversed* the one before, and *automatic*, the default, is standard on macOS and reversed on Windows and Linux. The settings are the hub's, shared by every client, so automatic gives each system its own way; a swipe reads them when it starts.
-- Browsers do not tell a trackpad's momentum from the fingers, so a stroke that went faster than 0.3 px/ms and then slows down for two events in a row is taken as coasting and steps no further until it speeds up again; a step reached while it slows down waits one event (at most 30 ms) to see which it is. A slow move never coasts, and the fingers' own slowing down costs a little travel. A notch the size of the last is no slowing down, so a mouse's notches are never taken for momentum.
-- From its first event the swipe shows the tools in a list beside the rail with the one picked marked, and marks it on the rail (`web/src/components/PanelSwitcher.tsx`); the sidebar shows it when the key is released (seen as a key, a pointer move or a wheel event without the key, or the window losing focus), or 1.2 s after the last swipe when the page cannot see the release (the keyboard in a frame of another origin, or the page without the focus); while the page sees the key, a pause with it held takes nothing. The release is seen where the keyboard is: in a frame of the page's origin, a VS Code pane's, the swipe follows its keys as the page's while it is under way, and in the desktop app the shell passes on Cmd or Alt let go in a browser pane's webview (`DesktopBrowser.onKeyUp`), so neither waits for the 1.2 s. Escape leaves the sidebar as it was. A hidden sidebar's first step opens it on the tool it showed last. What is left of the stroke after the pick, its momentum, scrolls nothing and picks nothing while the key is held on; once the key was let go, a wheel event with it held again starts the next swipe at once, so a swipe right after another is not taken for the last one's momentum.
-- In the desktop app on macOS each step, of the tools, the workspaces or the tabs, is a tick of the trackpad (`DesktopShell.haptic`, `desktop/src/haptics.ts`): AppKit's haptic feedback, felt with a finger on a Force Touch trackpad, at most one per 15 ms. Browsers offer pages no haptic feedback on a Mac.
+### Plugins meet only through typed services
 
-### Plugins
+Cross-plugin integration goes through typed service tokens of `web/src/plugins/platform`, never by importing another plugin's directory. A plugin's messages live in its own `web/src/plugins/<id>/i18n/` ([12](12-internationalization.md)), so two plugins' changes never meet in one file, and its stylesheet loads with its chunk.
 
-In the order of `web/src/plugins/index.ts`: `transfers` (always on, [06](06-quick-look-and-files.md)), `gui` (`gui.enabled`, per machine, [14](14-gui-windows.md)), `vscode` (both switches off by default, [05](05-vscode-panes.md)), `browser` ([32](32-browser-and-ports.md)), `files` ([28](28-file-explorer.md)), `search` ([41](41-project-search.md)), `git` ([31](31-git.md)), `monitor` ([34](34-system-monitor.md)), `usage` ([29](29-ai-usage.md)), `vault` ([30](30-variable-vault.md)), `agents` ([35](35-agent-native-view.md)), `chat` ([37](37-agent-chats.md)), `history` ([36](36-terminal-history.md)) and `ai` (off by default, [43](43-ai-assistant.md)).
+### A faulty plugin is contained
 
-## Alternatives considered
+Each pane body, panel, status item, overlay and plugin settings section is wrapped in an error boundary, so one throw shows the error and **Try Again** while the rest of the page goes on. Repeated faults within a short window suspend the plugin (its panels, commands and handlers withdrawn) until the user resumes it.
 
-| Alternative | Why not |
-| --- | --- |
-| Plugins loaded at runtime (JS bundles, WebAssembly) | Foreign code in the page runs as the user's shell; a sandbox is a project of its own and every route would need a second review. |
-| A dock beside the panes for large content | Covers the panes on narrow windows; panes already split, move and close. |
-| A generic exec op for plugins | The agent would run whatever it is sent. |
-| One switch for all plugins | Plugins reach different things (credentials, networks); each is turned off on its own. |
+### Heavy plugins load on first use
 
-## Failure modes
+Heavy plugins register lazy stubs (`web/src/plugins/lazy.ts`), so rail icons, settings, overlays and pane titles render at once while the module loads on first use or an activation event. What a settings page shows besides its rows is named in the stub, so the settings' search finds it before the plugin loads.
 
-- **An agent of an earlier release lacks the plugin** → `unknown_plugin`, shown in the UI.
-- **Handler throws on a machine** → `failed` (or the `Fail`'s code); the agent goes on.
-- **The hub gives up on an action** → its stream closes and the handler's `signal` aborts.
+### Hidden panes keep unsaved edits
 
-## Testing
+Only the selected tab's panes are mounted, so an editor's unsaved text is kept by machine and pane while it is not drawn (`web/src/unsaved.ts`): closing still asks, and Save works.
 
-- `backend/kernel/hub.test.ts` (switches reach only their routes, routes do not overlap, `browserRisk`, audit, levels), `backend/features/vscode/hub.test.ts` (the per-client switch), `backend/kernel/agent.test.ts` and `backend/machine/agent.test.ts` (`the plugin op`), `backend/hosts/bun/registry.test.ts` (plugin sections).
-- `web/src/__tests__/`: `plugins`, `pluginFramework`, `viewStatus`, `panelPanes`, `vscodeRisk`, `pluginSettings`, `keptEdits`, `chatPlugin` (`workspaceCreated`); `spec/vectors/layout/plugin-views.json`.
+### Swiping through tools and tabs
+
+With Cmd held (Alt on Windows and Linux, where Ctrl with the wheel zooms), a vertical swipe picks a sidebar tool and a horizontal one a tab (`web/src/swipe.ts`, whose header holds the reasoning on strokes and momentum). The direction is a setting per axis, since the same finger movement scrolls the other way on Windows than on macOS; the settings are shared by the hub's clients, so their `auto` value picks each system's own way. In the desktop app on macOS each step is a haptic tick from the shell (`desktop/src/haptics.ts`), since browsers offer pages no haptic feedback.
+
+## Invariants
+
+- Every feature's routes are walked by its tests with `checkGuarded` (`backend/kernel/testing.ts`).
+- No plugin under `web/src/plugins/<id>/` imports from another plugin's directory, and `web/src/plugins/platform/` imports none (`backend/scripts/plugin-boundaries.ts`, run by `scripts/check.sh`).
+- Each component imports the stylesheet that styles it, and plugins draw controls, states and dialogs with the kit of `web/src/ui` ([52](52-ui-components.md); `web/src/__tests__/cssOwnership.test.ts`).

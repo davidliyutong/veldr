@@ -19,7 +19,7 @@ import { useDialog } from '../dialog';
 import { t } from '../i18n';
 import { VaultPanel } from '../plugins/vault/VaultPanel';
 import { VaultSettingsExtra } from '../plugins/vault/SettingsExtra';
-import { RequestCard } from '../plugins/vault/Approvals';
+import { RequestCard, VaultApprovals } from '../plugins/vault/Approvals';
 import {
   endSession,
   openSession,
@@ -30,7 +30,7 @@ import {
   type VaultRequest,
   type VaultVariable,
 } from '../plugins/vault/api';
-import { b64urlDecode, b64urlEncode, localhostUrl, prove, ways, webauthnState } from '../plugins/vault/proof';
+import { b64urlDecode, b64urlEncode, prove, ways, webauthnState } from '../plugins/vault/proof';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -134,6 +134,8 @@ describe('vault authenticators', () => {
   let create: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
+    // The panel's tab and the log's filters are remembered: each test starts afresh.
+    localStorage.clear();
     calls = [];
     guard = guardOf();
     creds = [];
@@ -383,7 +385,7 @@ describe('vault authenticators', () => {
       expect(ways(guardOf({ authenticators: [...desk.authenticators, auth()], desktop: true }))).toEqual({ desktop: true, webauthn: true });
     });
 
-    it('knows an IP host and an insecure page, and the localhost address of a loopback one', () => {
+    it('knows an insecure page and an origin the hub does not vouch for', () => {
       expect(webauthnState(guardOf())).toBe('ready');
       // On a name the hub does not vouch for: a note, no adding.
       expect(webauthnState(guardOf({ webauthn: false }))).toBe('untrusted');
@@ -391,14 +393,6 @@ describe('vault authenticators', () => {
       Object.defineProperty(window, 'isSecureContext', { value: false, configurable: true });
       expect(webauthnState(guardOf())).toBe('unavailable');
       Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
-      vi.stubGlobal('location', { hostname: '127.0.0.1', port: '8080', pathname: '/x', search: '?a=1' });
-      expect(webauthnState(guardOf())).toBe('ip-host');
-      expect(localhostUrl()).toBe('http://localhost:8080/x?a=1');
-      expect(ways(guardOf({ authenticators: [auth({ rpId: '127.0.0.1' })] })).webauthn).toBe(false);
-      expect(webauthnState(guardOf())).toBe('ip-host');
-      vi.stubGlobal('location', { hostname: '192.168.1.5', port: '8080', pathname: '/', search: '' });
-      expect(webauthnState(guardOf())).toBe('ip-host');
-      expect(localhostUrl()).toBeNull();
     });
   });
 
@@ -815,20 +809,12 @@ describe('vault authenticators', () => {
       expect(section()!.querySelector('[data-auth="a2"] [data-note="approvals-only"]')).toBeNull();
     });
 
-    it('offers localhost on a loopback IP, instead of adding', async () => {
-      vi.stubGlobal('location', { hostname: '127.0.0.1', port: '9000', pathname: '/', search: '' });
-      await renderSettings();
-      await passSession();
-      expect(section()!.querySelector('[data-action="add-webauthn"]')).toBeNull();
-      expect(section()!.querySelector<HTMLAnchorElement>('[data-link="localhost"]')?.getAttribute('href')).toBe('http://localhost:9000/');
-    });
-
     it('turns the desktop authenticator on with the app’s enrollment: its MAC, its relay and the passphrase', async () => {
       const prove = shell('touchid', 'cafe');
       guard = guardOf({ desktop: true });
       await renderSettings();
       await passSession();
-      const sw = section()!.querySelector<HTMLInputElement>('[data-switch="desktop"] input')!;
+      const sw = section()!.querySelector<HTMLButtonElement>('[data-switch="desktop"] [role="switch"]')!;
       expect(section()!.textContent).toContain(t('vault.guard.desktop', { way: t('vault.way.touchid') }));
       await act(async () => sw.click());
       await act(async () => type(host.querySelector<HTMLInputElement>('[data-field="guard-passphrase"]')!, PASS));
@@ -843,7 +829,7 @@ describe('vault authenticators', () => {
       });
       expect(desk.enroll).toHaveBeenCalledWith(NONCE);
       expect(prove).not.toHaveBeenCalled();
-      expect(section()!.querySelector<HTMLInputElement>('[data-switch="desktop"] input')!.checked).toBe(true);
+      expect(section()!.querySelector('[data-switch="desktop"] [role="switch"]')!.getAttribute('aria-checked') === 'true').toBe(true);
       // The switch stands for it: it is not listed again, and the app's page,
       // which has no WebAuthn, shows nothing of browsers without credentials.
       expect(section()!.querySelector('[data-auth]')).toBeNull();
@@ -876,7 +862,7 @@ describe('vault authenticators', () => {
       });
       await renderSettings();
       await passSession();
-      expect(section()!.querySelector<HTMLInputElement>('[data-switch="desktop"] input')!.checked).toBe(true);
+      expect(section()!.querySelector('[data-switch="desktop"] [role="switch"]')!.getAttribute('aria-checked') === 'true').toBe(true);
       expect(section()!.querySelector('[data-switch="desktop"] [data-note="approvals-only"]')?.textContent).toBe(
         t('vault.guard.approvalsOnly'),
       );
@@ -885,13 +871,13 @@ describe('vault authenticators', () => {
     it('sets the rule that every Allow is verified', async () => {
       await renderSettings();
       await passSession();
-      await click('[data-switch="verify"] input');
+      await click('[data-switch="verify"] [role="switch"]');
       expect(calls.find((c) => c.url.endsWith('/guard'))).toMatchObject({
         method: 'POST',
         token: PASS_TOKEN,
         body: { verifyEachAllow: true },
       });
-      expect(section()!.querySelector<HTMLInputElement>('[data-switch="verify"] input')!.checked).toBe(true);
+      expect(section()!.querySelector('[data-switch="verify"] [role="switch"]')!.getAttribute('aria-checked') === 'true').toBe(true);
     });
 
     it('asks for the passphrase before a change in a session that biometrics opened', async () => {
@@ -903,13 +889,13 @@ describe('vault authenticators', () => {
       await flush();
       await click('[data-action="proof-session"]');
       expect(useVault.getState()).toMatchObject({ session: true, sessionProof: true });
-      const box = () => section()!.querySelector<HTMLInputElement>('[data-switch="verify"] input')!;
+      const box = () => section()!.querySelector<HTMLButtonElement>('[data-switch="verify"] [role="switch"]')!;
       const field = () => host.querySelector<HTMLInputElement>('[data-field="guard-passphrase"]');
       // No field holds a passphrase until a change is made: it is asked
       // beside the control then.
       expect(field()).toBeNull();
       expect(box().disabled).toBe(false);
-      await click('[data-switch="verify"] input');
+      await click('[data-switch="verify"] [role="switch"]');
       expect(calls.some((c) => c.url.endsWith('/guard'))).toBe(false);
       expect(section()!.querySelector('[data-switch="verify"] [data-form="guard-ask"]')).not.toBeNull();
       await act(async () => type(field()!, PASS));
@@ -941,13 +927,13 @@ describe('vault authenticators', () => {
       guard = guardOf({ verifyEachAllow: true });
       await renderSettings();
       await passSession();
-      const box = () => section()!.querySelector<HTMLInputElement>('[data-switch="verify"] input')!;
+      const box = () => section()!.querySelector<HTMLButtonElement>('[data-switch="verify"] [role="switch"]')!;
       const field = () => host.querySelector<HTMLInputElement>('[data-field="guard-passphrase"]');
       // The rule being on puts no passphrase field on the page.
       expect(field()).toBeNull();
-      await click('[data-switch="verify"] input');
+      await click('[data-switch="verify"] [role="switch"]');
       expect(calls.some((c) => c.url.endsWith('/guard'))).toBe(false);
-      expect(box().checked).toBe(true);
+      expect(box().getAttribute('aria-checked')).toBe('true');
       // Asked beside the switch; Cancel leaves the rule and takes the field.
       const asked = () => section()!.querySelector('[data-switch="verify"] [data-form="guard-ask"]');
       expect(asked()).not.toBeNull();
@@ -956,7 +942,7 @@ describe('vault authenticators', () => {
       await act(async () => asked()!.querySelector<HTMLButtonElement>('button[type="button"]')!.click());
       expect(field()).toBeNull();
       expect(calls.some((c) => c.url.endsWith('/guard'))).toBe(false);
-      await click('[data-switch="verify"] input');
+      await click('[data-switch="verify"] [role="switch"]');
       // What was typed before is not kept.
       expect(field()!.value).toBe('');
       await act(async () => type(field()!, 'wrong one'));
@@ -964,13 +950,13 @@ describe('vault authenticators', () => {
       await flush();
       expect(section()!.querySelector('.callout.error')?.textContent).toBe(t('vault.error.wrong_passphrase'));
       expect(field()!.value).toBe('');
-      expect(box().checked).toBe(true);
+      expect(box().getAttribute('aria-checked')).toBe('true');
       await act(async () => type(field()!, PASS));
       await click('[data-action="ask-confirm"]');
       expect(calls.filter((c) => c.url.endsWith('/guard')).pop()?.body).toEqual({ verifyEachAllow: false, passphrase: PASS });
-      expect(box().checked).toBe(false);
+      expect(box().getAttribute('aria-checked')).toBe('false');
       expect(field()).toBeNull();
-      await click('[data-switch="verify"] input');
+      await click('[data-switch="verify"] [role="switch"]');
       expect(calls.filter((c) => c.url.endsWith('/guard')).pop()?.body).toEqual({ verifyEachAllow: true });
       expect(field()).toBeNull();
     });
@@ -1199,6 +1185,31 @@ describe('vault authenticators', () => {
       expect(puts()).toHaveLength(1);
       expect(puts()[0].body.proof).toBeUndefined();
       expect(puts()[0].body.passphrase).toBeUndefined();
+    });
+  });
+
+  describe('lazy canUnlock mount discipline', () => {
+    it('does not invoke verifyUser.canUnlock when only VaultApprovals is mounted (startup status bar)', async () => {
+      const canUnlock = vi.fn(async () => true);
+      const available = vi.fn(async () => 'touchid' as const);
+      (globalThis as { desktopShell?: unknown }).desktopShell = {
+        verifyUser: {
+          available,
+          canUnlock,
+          prove: vi.fn(async () => null),
+          unlock: vi.fn(async () => null),
+          enroll: vi.fn(async () => null),
+        },
+      };
+      await act(async () => root.render(createElement(VaultApprovals)));
+      await flush();
+      expect(canUnlock).not.toHaveBeenCalled();
+      expect(available).not.toHaveBeenCalled();
+
+      // Mounting VaultPanel when locked calls canUnlock cleanly without optional-call fallback.
+      locked = true;
+      await renderPanel();
+      expect(canUnlock).toHaveBeenCalledTimes(1);
     });
   });
 });

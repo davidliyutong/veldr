@@ -10,8 +10,7 @@ test.beforeEach(async ({ instance }) => {
   writeFileSync(join(instance.work, 'docs', 'deep', 'inner.md'), '# Inner\n');
 });
 
-test('the explorer follows the terminal, opens files and copies with the keyboard', async ({ app, instance, term, context }) => {
-  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+test('the explorer follows the terminal, opens files and copies with the keyboard', async ({ app, instance, term }) => {
   await newTerminalTab(app);
   await cdInTerminal(app, term, await terminalOfPane(term, 1), instance.work);
   const tree = await explorer(app);
@@ -119,4 +118,43 @@ test('a file opened again has the undo history it had when its editor closed', a
   await lines.click();
   await app.keyboard.press(`${mod}+z`);
   await expect(lines).not.toContainText('typed');
+});
+
+// A one-page PDF; pdf.js rebuilds its cross-reference table.
+const PDF = [
+  '%PDF-1.4',
+  '1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj',
+  '2 0 obj <</Type /Pages /Kids [3 0 R] /Count 1>> endobj',
+  '3 0 obj <</Type /Page /Parent 2 0 R /MediaBox [0 0 200 200]>> endobj',
+  'trailer <</Root 1 0 R>>',
+  '%%EOF',
+  '',
+].join('\n');
+
+test("a PDF shown leaves the rest of the UI as it was: pdf.js's stylesheet stays in its view", async ({ app, instance, term }) => {
+  writeFileSync(join(instance.work, 'paper.pdf'), PDF);
+  await newTerminalTab(app);
+  await cdInTerminal(app, term, await terminalOfPane(term, 1), instance.work);
+  // pdf.js's stylesheet as written restyled the left sidebar as its own
+  // floating one (background, border, radius, shadow, padding, 239px wide)
+  // and the page's color scheme as the system's.
+  const look = () =>
+    app.evaluate(() => {
+      const sidebar = document.querySelector('aside.sidebar')!;
+      const s = getComputedStyle(sidebar);
+      return {
+        background: s.backgroundColor,
+        border: s.borderTopWidth,
+        radius: s.borderTopRightRadius,
+        shadow: s.boxShadow,
+        padding: s.paddingTop,
+        width: Math.round(sidebar.getBoundingClientRect().width),
+        scheme: getComputedStyle(document.documentElement).colorScheme,
+      };
+    });
+  const before = await look();
+  const tree = await explorer(app);
+  await tree.getByRole('treeitem', { name: 'paper.pdf' }).click();
+  await expect(app.locator('.pdf-view .pdfViewer .page').first()).toBeVisible();
+  expect(await look()).toEqual(before);
 });

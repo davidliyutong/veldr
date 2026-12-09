@@ -6,7 +6,8 @@ import { TermPane, type TermLink } from '../vt/pane';
 import type { AttachOptions, StreamHandler } from '../term/connection';
 import { t } from '../i18n';
 import { openChannel } from '../lib/transport';
-import { useClosable } from '../dialogClose';
+import { Dialog } from '../ui/Dialog';
+import { SshPrompt } from './SshPrompt';
 
 /** A PTY on the hub host behind a WebSocket, as a terminal's stream: the
  * output in messages, input sent as it is. The PTY gets its size when it
@@ -41,25 +42,38 @@ export class PtyLink implements TermLink {
   }
 }
 
-/** Interactive ssh authentication for a machine, run in a PTY on the hub
- * host; the resulting ControlMaster is reused by later connections. */
+/** A machine's ssh sign-in. It starts as a prompt (SshPrompt: the hub asks
+ * ssh's questions one at a time, and can remember a password or passphrase
+ * in the Variable Vault); the terminal, a PTY on the hub host running ssh,
+ * takes what a prompt cannot (a new host key). Either leaves the
+ * ControlMaster that later connections reuse. */
 export function AuthDialog() {
   const m = useStore((s) => s.auth);
   const label = useStore((s) => (s.auth ? s.machines[s.auth]?.label : undefined));
   const status = useStore((s) => (s.auth ? s.machines[s.auth]?.status : undefined));
   const close = () => useStore.getState().openAuth(undefined);
-  useClosable(close, !!m);
+  const [terminal, setTerminal] = useState(false);
+
+  useEffect(() => setTerminal(false), [m]);
+  useEffect(() => {
+    if (status === 'ready') close();
+  }, [status]);
+
+  if (!m) return null;
+  if (!terminal) return <SshPrompt m={m} label={label ?? ''} onTerminal={() => setTerminal(true)} onClose={close} />;
+  return <AuthTerminal m={m} label={label ?? ''} onClose={close} />;
+}
+
+/** Interactive ssh authentication for a machine, run in a PTY on the hub
+ * host. */
+function AuthTerminal({ m, label, onClose }: { m: string; label: string; onClose(): void }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const [ended, setEnded] = useState(false);
 
   useEffect(() => {
-    if (status === 'ready') close();
-  }, [status]);
-
-  useEffect(() => {
-    if (!m || !hostRef.current) return;
+    if (!hostRef.current) return;
     setEnded(false);
     const link = new PtyLink((cols, rows) => `/api/m/${encodeURIComponent(m)}/auth?cols=${cols}&rows=${rows}`);
     const pane = new TermPane(
@@ -83,6 +97,7 @@ export function AuthDialog() {
         // The hub connects the machine again when the terminal ends.
         onClosed: () => setEnded(true),
         onBell: () => {},
+        standalone: true,
       },
       currentAppearance(),
     );
@@ -90,30 +105,20 @@ export function AuthDialog() {
     return () => pane.dispose();
   }, [m]);
 
-  if (!m) return null;
   return (
-    <div className="modal-backdrop" onMouseDown={close}>
-      <div className="modal" onMouseDown={(e) => e.stopPropagation()}>
-        <div className="modal-head">
-          {t('auth.title', { machine: label ?? '' })}
-          <span className="spacer" />
-          <button className="icon" onClick={close}>
-            ✕
-          </button>
-        </div>
-        <div className="muted small pad">{ended ? t('auth.ended') : t('auth.hint')}</div>
-        <div className="auth-term term-host" ref={hostRef}>
-          <canvas ref={canvasRef} className="term-canvas" />
-          <textarea
-            ref={inputRef}
-            className="term-input"
-            aria-label={t('surface.input')}
-            autoCapitalize="off"
-            autoComplete="off"
-            spellCheck={false}
-          />
-        </div>
+    <Dialog title={t('auth.title', { machine: label })} onCancel={onClose} className="auth-dialog">
+      <div className="muted small pad">{ended ? t('auth.ended') : t('auth.hint')}</div>
+      <div className="auth-term term-host" ref={hostRef}>
+        <canvas ref={canvasRef} className="term-canvas" />
+        <textarea
+          ref={inputRef}
+          className="term-input"
+          aria-label={t('surface.input')}
+          autoCapitalize="off"
+          autoComplete="off"
+          spellCheck={false}
+        />
       </div>
-    </div>
+    </Dialog>
   );
 }

@@ -6,9 +6,10 @@
 // opened with no link followed anywhere on its path, checked on the
 // descriptor to be the file found.
 import { constants } from 'node:fs';
-import { lstat, open, opendir, realpath, type FileHandle } from 'node:fs/promises';
-import type { BigIntStats, Dirent } from 'node:fs';
+import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
+import type { BigIntStats } from 'node:fs';
 import { posix } from 'node:path';
+import { folders, kindOf, type DirPool, type Kind } from '#machine/sys/dirnames.ts';
 import { openAtAsync, openNoLinksAsync } from '#machine/sys/fs.ts';
 
 /** How files are opened: read-only, without blocking, never as the
@@ -22,6 +23,25 @@ export interface FileId {
 }
 
 export const sameFile = (a: FileId, b: FileId): boolean => a.dev === b.dev && a.ino === b.ino;
+
+/** An entry of a directory as readDir gives it. */
+export class DirEnt {
+  readonly name: string;
+  private readonly kind: Kind;
+  constructor(name: string, kind: Kind) {
+    this.name = name;
+    this.kind = kind;
+  }
+  isFile(): boolean {
+    return this.kind === 'file';
+  }
+  isDirectory(): boolean {
+    return this.kind === 'dir';
+  }
+  isSymbolicLink(): boolean {
+    return this.kind === 'link';
+  }
+}
 
 /** Why a file is not one to read (gone() takes it as gone). */
 export class FileRefused extends Error {
@@ -48,6 +68,8 @@ export interface FilesOptions {
   gid?: number;
   /** Called with every path opened, before it is (tests). */
   onOpen?: (path: string) => void;
+  /** What reads a directory (default: the node's readers). */
+  folders?: DirPool;
 }
 
 /** The files of the agent's user. */
@@ -55,11 +77,13 @@ export class Files {
   readonly uid: number;
   readonly gid: number;
   private readonly onOpen: (path: string) => void;
+  private readonly folders: DirPool;
 
   constructor(o: FilesOptions = {}) {
     this.uid = o.uid ?? process.getuid?.() ?? -1;
     this.gid = o.gid ?? process.getgid?.() ?? -1;
     this.onOpen = o.onOpen ?? (() => {});
+    this.folders = o.folders ?? folders;
   }
 
   /** A regular file of the user's own with one name (a hard link inside a
@@ -81,24 +105,28 @@ export class Files {
     return (st.mode & 0o020n) === 0n || (process.platform === 'linux' && Number(st.gid) === this.gid);
   }
 
-  /** At most max entries of a directory, in no particular order; none
-   * when it cannot be read (opened as a directory: a FIFO at the name
-   * fails at once). */
-  async readDir(dir: string, max: number): Promise<Dirent[]> {
+  /** At most max entries of a directory, in no particular order, read no
+   * further than that (#machine/sys/dirnames.ts: Bun's opendir reads a
+   * whole folder at its first read); none when it cannot be read, or not
+   * in time (opened as a directory: a FIFO at the name fails at once). */
+  async readDir(dir: string, max: number): Promise<DirEnt[]> {
     this.onOpen(dir);
-    const out: Dirent[] = [];
-    let d;
+    const out: DirEnt[] = [];
+    let ents;
     try {
-      d = await opendir(dir);
+      ents = await this.folders.list(dir, max);
     } catch {
       return out;
     }
-    try {
-      for (let e = await d.read(); e && out.length < max; e = await d.read()) out.push(e);
-    } catch {
-      // what was read
-    } finally {
-      await d.close().catch(() => {});
+    for (const e of ents) {
+      let kind = e.kind;
+      if (kind === 'unknown') {
+        // A file system that does not say (DT_UNKNOWN).
+        const st = await this.lstat(posix.join(dir, e.name));
+        if (!st) continue;
+        kind = kindOf(st);
+      }
+      out.push(new DirEnt(e.name, kind));
     }
     return out;
   }

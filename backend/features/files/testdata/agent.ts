@@ -1,6 +1,5 @@
 // An agent for the tests that serves the file ops from the real file
-// system as the Go agent does: fs.stat,
-// fs.list, fs.read, fs.write (into a private file renamed once the end
+// system as the node does: fs.stat, fs.list, fs.read, fs.write (into a private file renamed once the end
 // marker came) and fs.archive, whose "archive" is each file's name and
 // bytes in a line (the hub passes the chunks on unread). The files
 // plugin's actions go to a handler the test gives.
@@ -26,19 +25,11 @@ import { closeStream, type AgentStream } from '#kernel/machines/transport/sessio
 /** Serves a plugin action after its header (params decoded). */
 export type PluginHandler = (action: string, params: Record<string, unknown>, conn: AgentStream) => Promise<void>;
 
-const describe: Record<string, string> = {
-  ENOENT: 'no such file or directory',
-  ENOTDIR: 'not a directory',
-  EACCES: 'permission denied',
-  EPERM: 'operation not permitted',
-  EISDIR: 'is a directory',
-};
-
-/** A failed reply as the Go agent writes one: its error's text, not_found
- * or denied as the code of a missing or forbidden path. */
+/** A failed reply as the node writes one: its error's text, not_found,
+ * denied or is_dir as the code of a missing, forbidden path or a
+ * directory. */
 function failure(e: unknown): Reply {
   const err = e as NodeJS.ErrnoException;
-  const text = err.syscall ? `${err.syscall} ${err.path}: ${describe[err.code ?? ''] ?? err.message}` : err.message;
   const code =
     err.code === 'ENOENT' || err.code === 'ENOTDIR'
       ? 'not_found'
@@ -47,7 +38,7 @@ function failure(e: unknown): Reply {
         : err.code === 'EISDIR'
           ? 'is_dir'
           : undefined;
-  return { ok: false, error: text, ...(code ? { code } : {}) };
+  return { ok: false, error: err.message, ...(code ? { code } : {}) };
 }
 
 const statOf = (path: string, fi: Stats, link = false): Stat => ({

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { PassThrough, Readable } from 'node:stream';
-import { formatRFC3339 } from '#shared/lib/gotime.ts';
+import { formatRFC3339 } from '#shared/lib/times.ts';
 import { EOFError, Reader } from '#shared/lib/streamio.ts';
 import {
   By,
@@ -547,7 +547,7 @@ describe('chatproto', () => {
     expect(Object.values(PermissionKind).join(' ')).toBe('tool command file plan mcp other');
     expect(MODES.join(' ')).toBe('default acceptEdits plan full');
     expect(Object.values(Op).join(' ')).toBe(
-      'agents chats new attach close delete archive unarchive sessions watch seen configure shutdown trust untrust trusted host_status models fork switch export events',
+      'agents chats new attach close delete archive unarchive sessions watch seen configure shutdown trust untrust trusted host_status models fork switch export events collab',
     );
     expect(Object.values(CommandOp).join(' ')).toBe(
       'prompt cancel permission answer set_config cancel_queued steer_queued compact rename handoff stop_task rewind',
@@ -558,7 +558,7 @@ describe('chatproto', () => {
     expect(errorText({ code: Code.Busy, message: 'a turn runs' })).toBe('busy: a turn runs');
   });
 
-  // A thrown ChatError reads as Go's Error() and writes as the wire's.
+  // A thrown ChatError reads as "<code>: <message>" and writes as the wire's.
   test('a thrown error', () => {
     const e = new ChatProtoError({ code: Code.Busy, message: 'a turn runs' });
     expect(e).toBeInstanceOf(Error);
@@ -590,7 +590,7 @@ describe('chatproto', () => {
     expect([s.id, s.status, s.seq, s.sessionId, s.updated]).toEqual([c.id, c.status, c.seq, c.sessionId, c.updated]);
   });
 
-  // stateOf leaves out what Go leaves out when empty, and tells an archived
+  // stateOf leaves out the members that are empty, and tells an archived
   // chat.
   test('stateOf leaves out empty members', () => {
     const c: Chat = { ...testChat(), status: Status.Idle, seen: 0, archived: at };
@@ -598,6 +598,9 @@ describe('chatproto', () => {
       '{"id":"c0123456789abcdef","kind":"claude","title":"Fix it","cwd":"/w","state":"failed","status":"idle",' +
         '"updated":"2026-01-02T03:04:05.006Z","seq":7,"sessionId":"s1","archived":true}',
     );
+    // A side chat's state says whose it is.
+    expect(stateOf({ ...testChat(), sideOf: 'c00000000000000aa' }).sideOf).toBe('c00000000000000aa');
+    expect('sideOf' in stateOf(testChat())).toBe(false);
   });
 
   test('chat ids', () => {
@@ -707,10 +710,10 @@ describe('chatproto', () => {
   test('line keeps raw on one line', () => {
     const ev: Event = { seq: 1, t: EventType.Update, update: { text: 'a<b>&c\nd' } };
     expect(oneLine(ev)).toBe('{"seq":1,"t":"update","update":{"text":"a<b>&c\\nd"}}');
-    // As Go writes them: the line separators escaped, members left undefined
-    // left out.
+    // Members left undefined are left out; the line separators U+2028 and
+    // U+2029 are no newline, and stay as they are.
     expect(oneLine({ t: EventType.Update, item: undefined, update: { text: 'a\u2028b\u2029' } })).toBe(
-      '{"t":"update","update":{"text":"a\\u2028b\\u2029"}}',
+      '{"t":"update","update":{"text":"a\u2028b\u2029"}}',
     );
     // What JSON cannot hold is not written.
     const cyclic: Record<string, unknown> = { t: EventType.Update };

@@ -75,27 +75,31 @@ describe("the agents' environment", () => {
 
   test("the login shell's environment, its bounds, and the host's own when it tells none", async () => {
     const d = temp();
-    const shell = join(d, 'shell');
-    writeFileSync(shell, '#!/bin/sh\necho "from the profile"\nprintf "PATH=/login/bin\\nFROM_LOGIN=yes\\n"\n', { mode: 0o755 });
+    const writeShell = (name: string, script: string) => {
+      const p = join(d, name);
+      writeFileSync(p, script, { mode: 0o755 });
+      return p;
+    };
     const procs = new AgentProcesses();
     const signal = new AbortController().signal;
-    expect(await loginEnv(shell, { procs, env: { PATH: '/usr/bin:/bin' }, home: d, signal })).toEqual({
+    const sh1 = writeShell('shell-ok', '#!/bin/sh\necho "from the profile"\nprintf "PATH=/login/bin\\nFROM_LOGIN=yes\\n"\n');
+    expect(await loginEnv(sh1, { procs, env: { PATH: '/usr/bin:/bin' }, home: d, signal })).toEqual({
       PATH: '/login/bin',
       FROM_LOGIN: 'yes',
     });
     // No PATH, too much, too slow, a program it left running.
-    writeFileSync(shell, '#!/bin/sh\necho X=1\n', { mode: 0o755 });
-    await expect(loginEnv(shell, { procs, env: { PATH: '/usr/bin:/bin' }, home: d, signal })).rejects.toThrow('no PATH');
-    writeFileSync(shell, '#!/bin/sh\nyes PATH=/x | head -c 200000\n', { mode: 0o755 });
-    await expect(
-      loginEnv(shell, { procs, env: { PATH: '/usr/bin:/bin' }, home: d, signal, timing: { shellOutput: 1000 } }),
-    ).rejects.toThrow('more than');
-    writeFileSync(shell, '#!/bin/sh\nsleep 30\n', { mode: 0o755 });
-    await expect(loginEnv(shell, { procs, env: { PATH: '/usr/bin:/bin' }, home: d, signal, timing: { shellMs: 200 } })).rejects.toThrow(
+    const sh2 = writeShell('shell-nopath', '#!/bin/sh\necho X=1\n');
+    await expect(loginEnv(sh2, { procs, env: { PATH: '/usr/bin:/bin' }, home: d, signal })).rejects.toThrow('no PATH');
+    const sh3 = writeShell('shell-big', '#!/bin/sh\nyes PATH=/x | head -c 200000\n');
+    await expect(loginEnv(sh3, { procs, env: { PATH: '/usr/bin:/bin' }, home: d, signal, timing: { shellOutput: 1000 } })).rejects.toThrow(
+      'more than',
+    );
+    const sh4 = writeShell('shell-slow', '#!/bin/sh\nsleep 30\n');
+    await expect(loginEnv(sh4, { procs, env: { PATH: '/usr/bin:/bin' }, home: d, signal, timing: { shellMs: 200 } })).rejects.toThrow(
       'did not answer',
     );
-    writeFileSync(shell, `#!/bin/sh\nsleep 30 &\necho $! > ${d}/left\necho PATH=/p\n`, { mode: 0o755 });
-    expect(await loginEnv(shell, { procs, env: { PATH: '/usr/bin:/bin' }, home: d, signal })).toEqual({ PATH: '/p' });
+    const sh5 = writeShell('shell-bg', `#!/bin/sh\nsleep 30 &\necho $! > ${d}/left\necho PATH=/p\n`);
+    expect(await loginEnv(sh5, { procs, env: { PATH: '/usr/bin:/bin' }, home: d, signal })).toEqual({ PATH: '/p' });
     const left = Number(readFileSync(join(d, 'left'), 'utf8'));
     await eventually('the program it left is gone', () => {
       try {

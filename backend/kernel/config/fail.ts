@@ -1,20 +1,14 @@
 // The failures of a change of the settings or keybindings. Their answer
 // carries the reason as detail too, which the web UI shows after the
-// code's translation (web/src/settings.ts, web/src/keybindings.ts).
+// code's translation (web/src/settings.ts, web/src/keybindings.ts): it
+// names the user's own file, value or rule.
 import { Fail } from '../fail.ts';
 
 export class ConfigFail extends Fail {
-  readonly detail: string | undefined;
-
-  /** A failure with code and status; detail, when given, is also its
-   * message. */
+  /** A failure with code and status; detail, when given, is the answer's
+   * detail. */
   constructor(code: string, status: number, message: string, detail?: string) {
-    super(code, status, message);
-    this.detail = detail;
-  }
-
-  override body(): { error: string; message: string; detail?: string } {
-    return this.detail === undefined ? super.body() : { ...super.body(), detail: this.detail };
+    super(code, status, message, { detail });
   }
 }
 

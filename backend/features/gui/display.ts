@@ -32,11 +32,16 @@ export class Display implements StateSource {
   /** The machine was removed: a preparation still running for it
    * publishes nothing. */
   gone = false;
+  /** The agent is asked to start another display: the end of the
+   * attachment that brings is no failure. */
+  switching = false;
   /** The attachment and the session it is on. */
   sess: Session | null = null;
   stream: AttachStream | null = null;
-  /** The next attempt after a failure. */
+  /** The next attempt after a failure, and the next look at a display
+   * that waits for programs to end (status.pending). */
   retry: ReturnType<typeof setTimeout> | undefined;
+  pendingTimer: ReturnType<typeof setTimeout> | undefined;
   /** The terminals whose shell got the export command, with the display. */
   readonly typed = new Map<string, string>();
   readonly router: Router;
@@ -91,6 +96,8 @@ export class Display implements StateSource {
   detach(): void {
     this.stream?.close();
     this.stream = null;
+    clearTimeout(this.pendingTimer);
+    this.pendingTimer = undefined;
     this.router.detached();
   }
 

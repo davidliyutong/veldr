@@ -46,16 +46,12 @@ export function isStringMap(v: unknown): v is Record<string, string> {
   return isObject(v) && Object.values(v).every((x) => typeof x === 'string');
 }
 
-/** An environment as Go read it into map[string]string: absent and null
- * are no environment, anything but an object of strings is invalid
- * (undefined). */
+/** An environment as the terminal core reads one: absent and null are no
+ * environment, anything but an object of strings is invalid (undefined). */
 export function envOf(v: unknown): Record<string, string> | null | undefined {
   if (v === undefined || v === null) return null;
   return isStringMap(v) ? v : undefined;
 }
-
-/** Folds a key as Go's strings.EqualFold compares it with "lines". */
-const foldsToLines = (k: string): boolean => k.replace(/\u017f/g, 's').toLowerCase() === 'lines';
 
 /** Removes from a viewer's terminal.read the history lines it
  * asks for ("lines", in any letter case and of any JSON type), so that the
@@ -65,7 +61,7 @@ const foldsToLines = (k: string): boolean => k.replace(/\u017f/g, 's').toLowerCa
  * viewer (a user below operate) only watches. */
 export function readScreenOnly(params: Params | null): void {
   if (!params) return;
-  for (const k of Object.keys(params)) if (foldsToLines(k)) delete params[k];
+  for (const k of Object.keys(params)) if (k.toLowerCase() === 'lines') delete params[k];
 }
 
 /** Sets env in the "env" object of params and returns the names it set:

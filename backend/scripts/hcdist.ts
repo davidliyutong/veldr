@@ -2,7 +2,7 @@
 // (docs/features/21-terminal-core.md, "Delivery"): its version and the
 // SHA-256 of the archive of each platform, as the release published them.
 // Downloads are verified at build time only (fetch-hc.ts); each executable
-// of the TypeScript build then carries its platform's.
+// then carries its platform's.
 
 export const VERSION = '0.1.22';
 

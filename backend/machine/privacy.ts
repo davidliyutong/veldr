@@ -2,15 +2,16 @@
 // it to a process's responsible process, the one it attributes the file
 // accesses to: the agent's is the hub's (or the ssh session's), and so is
 // code-server's, which the agent starts (VS Code has what the files side
-// reports); the terminal core's is herdr-core's own (it starts as a launchd
-// job), so the programs of a terminal have what herdr-core's executable
-// was granted.
+// reports); a terminal's programs have what their core's program was
+// granted: the pty-holder of the node's own core (each disclaims the node
+// as its responsible process) or herdr-core's executable (it starts as a
+// launchd job).
 // Each side is checked by opening, and closing again, a folder only Full
 // Disk Access opens; nothing is read.
 import { closeSync, openSync } from 'node:fs';
 import { posix } from 'node:path';
 import { Access, type PrivacyStatus } from '#shared/proto/agentproto/index.ts';
-import type { TerminalCore } from './hc.ts';
+import type { TerminalCore } from './core.ts';
 import { dialHC } from './hidden.ts';
 
 /** Folders under home only Full Disk Access opens that a Mac has without
@@ -49,8 +50,9 @@ export function filesAccess(folders: string[]): string {
  * true: on a special builtin such as : a failed one would end the shell. */
 export const FDA_SCRIPT = `for d; do [ -d "$d" ] || continue; { true <"$d"; } 2>/dev/null && exit 0; exit 1; done; exit 3`;
 
-/** Runs FDA_SCRIPT in the terminal core (machine.exec: its child, as a
- * terminal's holder is for the terminal's programs). Without a core
+/** Runs FDA_SCRIPT in the terminal core (machine.exec: herdr-core's
+ * child, or a pty-holder of its own in the node's core, as a terminal's
+ * programs run). Without a core
  * answering on socket it is unknown; nothing is started. */
 export async function terminalsAccess(socket: string, folders: string[], signal?: AbortSignal): Promise<string> {
   const timeout = AbortSignal.timeout(20_000);
@@ -77,12 +79,14 @@ export async function terminalsAccess(socket: string, folders: string[], signal?
 }
 
 /** op privacy's answer; os is the system the probes run on. */
-export async function privacyStatus(home: string, hc: TerminalCore, signal?: AbortSignal, os = process.platform): Promise<PrivacyStatus> {
-  const p: PrivacyStatus = { files: Access.Unknown, terminals: Access.Unknown, hc: hc.bin };
+export async function privacyStatus(home: string, core: TerminalCore, signal?: AbortSignal, os = process.platform): Promise<PrivacyStatus> {
+  const kind = (await core.running(signal)) ?? (await core.choose('auto', signal)).kind;
+  const program = kind === 'internal' ? ((await core.internal.binary().catch(() => null)) ?? core.internal.holder.path) : core.herdr.bin;
+  const p: PrivacyStatus = { files: Access.Unknown, terminals: Access.Unknown, hc: program, kind };
   if (os === 'darwin') {
     const folders = fdaFolders(home);
     p.files = filesAccess(folders);
-    p.terminals = await terminalsAccess(hc.socket, folders, signal);
+    p.terminals = await terminalsAccess(core.socket, folders, signal);
   }
   return p;
 }

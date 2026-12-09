@@ -4,7 +4,9 @@
 // strings (asText): the blocks come from a machine.
 
 import { createContext, useState } from 'react';
-import { FileText, ImageIcon, LoaderCircle, Square } from 'lucide-react';
+import { FileText, ImageIcon, Square } from 'lucide-react';
+import { HoldButton } from '../ui/HoldButton';
+import { Spinner } from '../ui/Spinner';
 import { hasMessage, t, type MessageKey } from '../i18n';
 import type { MarkdownBase } from '../markdown/links';
 import { asText, ownMeta, type ContentBlock } from './model';
@@ -27,6 +29,9 @@ export interface ItemContext {
   trust?: () => Promise<void>;
   /** Takes that back (ChatSource.untrust); absent as trust is. */
   untrust?: () => Promise<void>;
+  /** When true (e.g. terminal preview curtain), images always render as clean
+   * placeholder blocks instead of inline data URLs. */
+  imagePlaceholderOnly?: boolean;
 }
 
 /** The answers this page gave to the cards of a chat, by the card's item
@@ -193,6 +198,15 @@ function Chip({ icon, label, title, onClick }: { icon: 'image' | 'file'; label: 
   );
 }
 
+function ImagePlaceholder({ label }: { label: string }) {
+  return (
+    <div className="conv-image-placeholder" data-image-placeholder="true" role="img" aria-label={label}>
+      <ImageIcon aria-hidden />
+      <span>{label}</span>
+    </div>
+  );
+}
+
 /** The blocks of a message that are not text: images, links to resources,
  * embedded resources, and the mark of an image the machine left out
  * (a text block marked image). Text is the caller's. */
@@ -200,6 +214,7 @@ export function Blocks({ blocks, ctx }: { blocks: readonly ContentBlock[]; ctx: 
   const out = blocks.flatMap((b, i) => {
     switch (b.type) {
       case 'image': {
+        if (ctx.imagePlaceholderOnly) return [<ImagePlaceholder key={i} label={t('conversation.imagePlaceholder')} />];
         const type = asText(b.mimeType);
         const data = asText(b.data);
         if (type && RASTER.test(type) && data !== undefined && data.length < MAX_IMAGE && BASE64.test(data))
@@ -207,7 +222,15 @@ export function Blocks({ blocks, ctx }: { blocks: readonly ContentBlock[]; ctx: 
         return [<Chip key={i} icon="image" label={t('conversation.image')} />];
       }
       case 'text':
-        return ownMeta(b)?.image === true ? [<Chip key={i} icon="image" label={t('conversation.image')} />] : [];
+        return ownMeta(b)?.image === true
+          ? [
+              ctx.imagePlaceholderOnly ? (
+                <ImagePlaceholder key={i} label={t('conversation.imagePlaceholder')} />
+              ) : (
+                <Chip key={i} icon="image" label={t('conversation.image')} />
+              ),
+            ]
+          : [];
       case 'resource_link': {
         const uri = asText(b.uri);
         const label = asText(b.title) || asText(b.name) || uri;
@@ -250,7 +273,9 @@ export function formatDuration(ms: number): string {
   return s ? `${m}m ${s}s` : `${m}m`;
 }
 
-/** Inline button to terminate a running background task or subagent (#10). */
+/** Inline button to terminate a running background task or subagent (#10):
+ * held, since it ends a program the agent runs (docs/features/52-ui-components.md,
+ * the guards); a press let go early says to hold. */
 export function TaskStopButton({
   taskId,
   name,
@@ -267,8 +292,7 @@ export function TaskStopButton({
   const [stopping, setStopping] = useState(false);
   const [failed, setFailed] = useState<string | undefined>(undefined);
   const label = name ? t('conversation.task.stopNamed', { name }) : t('conversation.task.stop');
-  const stop = (e: React.MouseEvent) => {
-    e.stopPropagation();
+  const stop = () => {
     if (stopping) return;
     setStopping(true);
     setFailed(undefined);
@@ -284,16 +308,22 @@ export function TaskStopButton({
     );
   };
   return (
-    <button
-      type="button"
-      className="conv-task-stop"
-      aria-label={label}
-      title={failed ?? (stopping ? t('conversation.task.stopping') : label)}
-      disabled={stopping}
-      onClick={stop}
-    >
-      {stopping ? <LoaderCircle className="conv-spin" aria-hidden /> : <Square aria-hidden />}
-      <span>{stopping ? t('conversation.task.stopping') : t('conversation.task.stop')}</span>
-    </button>
+    // The row it sits in opens on a click: the button's own stay its own.
+    <span className="conv-task-stop-wrap" onClick={(e) => e.stopPropagation()}>
+      <HoldButton
+        className="conv-task-stop"
+        danger
+        label={label}
+        hint={
+          failed ??
+          (stopping ? t('conversation.task.stopping') : t('conversation.task.stopHold', { name: name || t('conversation.task.stopThis') }))
+        }
+        disabled={stopping}
+        onConfirm={stop}
+      >
+        {stopping ? <Spinner /> : <Square aria-hidden />}
+        <span>{stopping ? t('conversation.task.stopping') : t('conversation.task.stop')}</span>
+      </HoldButton>
+    </span>
   );
 }

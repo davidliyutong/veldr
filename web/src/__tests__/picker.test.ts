@@ -4,7 +4,8 @@
 // highlights, rows with groups and the create row, placement within the
 // window, the button form (single and multiple choice) and pick() /
 // pickMany(): typing filters, the keys, Escape and presses outside,
-// disabled items, focus going back, and long lists drawn in part.
+// disabled items, focus going back, long lists drawn in part, and
+// descriptions cut at their start with a tooltip of their own.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, useState } from 'react';
@@ -320,6 +321,36 @@ describe('pick()', () => {
     await expect(result!).resolves.toBeUndefined();
   });
 
+  // A path is cut at its start (laid out right to left, its text left to
+  // right), so the end that tells it apart stays; the item's tooltip is
+  // its own, also when nothing is cut.
+  it('cuts a description at its start when told, and shows an item’s own tooltip', async () => {
+    await act(async () => {
+      void pick(anchor, {
+        items: [
+          {
+            value: '/w/.worktrees/speedup',
+            label: 'speedup',
+            description: '.worktrees/speedup',
+            clipStart: true,
+            title: '/w/.worktrees/speedup',
+          },
+          { value: 'main', label: 'main', description: 'origin/main' },
+        ],
+      });
+    });
+    const [path, plain] = [...document.body.querySelectorAll<HTMLElement>('.picker-row')];
+    const desc = path.querySelector('.picker-description')!;
+    expect(desc.classList.contains('clip-start')).toBe(true);
+    expect(desc.querySelector('bdi[dir="ltr"]')!.textContent).toBe('.worktrees/speedup');
+    expect(plain.querySelector('.picker-description')!.classList.contains('clip-start')).toBe(false);
+    path.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    expect(path.title).toBe('/w/.worktrees/speedup');
+    // The search matches the description, marked inside the cut text too.
+    await type('speedup');
+    expect(shownRows()).toEqual(['speedup.worktrees/speedup']);
+  });
+
   it('opens at a point, and a second list cancels the first', async () => {
     let first: Promise<string | undefined>;
     let second: Promise<string | undefined>;
@@ -376,6 +407,40 @@ describe('pickMany()', () => {
     await key(' ');
     await key('Escape');
     await expect(result!).resolves.toBeUndefined();
+  });
+
+  it('supports Shift-range selection and onItemContextMenu on item rows', async () => {
+    const four: PickerItem[] = [
+      { value: 'a', label: 'alpha' },
+      { value: 'b', label: 'beta' },
+      { value: 'c', label: 'gamma' },
+      { value: 'd', label: 'delta' },
+    ];
+    let result: Promise<string[] | undefined>;
+    await act(async () => {
+      result = pickMany({ x: 0, y: 0 }, { items: four });
+    });
+    const rows = () => [...document.body.querySelectorAll<HTMLElement>('.picker-row')];
+    await act(async () => {
+      rows()[0]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await act(async () => {
+      rows()[2]!.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
+    });
+    await key('Enter');
+    await expect(result!).resolves.toEqual(['a', 'b', 'c']);
+    await flush();
+
+    const menuCalls: string[] = [];
+    let picked: Promise<string | undefined>;
+    await act(async () => {
+      picked = pick({ x: 0, y: 0 }, { items: four, onItemContextMenu: (_ev, v) => menuCalls.push(v) });
+    });
+    await act(async () => {
+      rows()[1]!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    expect(menuCalls).toEqual(['b']);
+    await expect(picked!).resolves.toBeUndefined();
   });
 });
 
@@ -439,6 +504,38 @@ describe('IME composition and scroll self-filter', () => {
     });
     expect(rectSpy).toHaveBeenCalled();
     rectSpy.mockRestore();
+  });
+
+  it('lists the bundled family as a choice of the UI font, and once in the terminal font', async () => {
+    const prevScroll = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = vi.fn();
+    const rowTexts = () => [...host.querySelectorAll<HTMLElement>('.font-row')].map((r) => r.textContent);
+    try {
+      const onChange = vi.fn();
+      await act(async () => root.render(createElement(FontPicker, { value: '', disabled: false, kind: 'ui', onChange })));
+      await act(async () => host.querySelector<HTMLButtonElement>('.font-picker-button')!.click());
+      await act(async () => {});
+      const bundled = t('settings.font.bundled', { font: 'JetBrains Mono' });
+      expect(rowTexts().slice(0, 2)).toEqual([t('settings.font.systemDefault'), bundled]);
+      // Found by search as well, with no "Use …" row for the same family.
+      const input = host.querySelector<HTMLInputElement>('.font-list input')!;
+      await act(async () => {
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+        set.call(input, 'jetbrains mono');
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      expect(rowTexts()).toEqual([bundled]);
+      await act(async () => [...host.querySelectorAll<HTMLElement>('.font-row')][0].click());
+      expect(onChange).toHaveBeenCalledWith('JetBrains Mono');
+
+      // The terminal's default row is the bundled family; it is not listed twice.
+      await act(async () => root.render(createElement(FontPicker, { value: '', disabled: false, kind: 'terminal', onChange })));
+      await act(async () => host.querySelector<HTMLButtonElement>('.font-picker-button')!.click());
+      await act(async () => {});
+      expect(rowTexts().filter((r) => r?.includes('JetBrains Mono'))).toEqual([bundled]);
+    } finally {
+      Element.prototype.scrollIntoView = prevScroll;
+    }
   });
 
   it('ignores Enter, Escape and arrows during IME composition in FontPicker', async () => {

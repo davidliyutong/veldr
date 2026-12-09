@@ -10,11 +10,21 @@
 //   visit/time caps,
 //   and two-priority traversal so project files are searched before heavy
 //   dependency/build directories when not explicitly excluded.
-import { constants, type Dirent } from 'node:fs';
-import { lstat, open, readdir, stat } from 'node:fs/promises';
+// Either reads a folder's names in batches (#machine/sys/dirnames.ts, a
+// reader of the walk's own) and no more of them than it may still visit,
+// plus one that says there is more: a folder within that is read whole and
+// taken in name order, a larger one in such chunks, each in name order. Once
+// stopped (its time, or the hub stopped waiting) it starts no call; a call
+// that does not return (a dead mount) holds a thread, not the walk, which
+// answers in time without it, and Pending counts the calls until they
+// return, for the walks' bound (machine.ts) to include them.
+import { constants, type Stats } from 'node:fs';
+import { lstat, open, stat } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { RE2JS } from 're2js';
 import { Fail } from '#shared/lib/fail.ts';
+import { Pending } from '#shared/lib/wait.ts';
+import { DirNames, kindOf, nextChunk, type DirEntry, type TypedFolder } from '#machine/sys/dirnames.ts';
 import { MAX_FIND_LIMIT, type FindMatch, type FindResult } from '../protocol.ts';
 import { DEFAULT_EXCLUDE } from '../settings.ts';
 
@@ -48,7 +58,8 @@ const DEFAULT_SKIP = new Set([
 const DEFERRED_DIRS = new Set(['node_modules', 'target', '__pycache__', '.venv', 'venv', '.next', '.nuxt', '.cache']);
 
 /** Compiles one files.exclude glob pattern into a linear-time RE2JS matcher
- * (Go path.Match syntax, plus [!...] negation, matching web/src/plugins/files/tree.ts). */
+ * (*, ?, \c and character classes, [^...] or [!...] negated, as
+ * web/src/plugins/files/tree.ts matches them). */
 function excludeGlobRe(pattern: string): RE2JS | undefined {
   const p = pattern.replace(/^(\*\*\/)+/, '');
   if (!p) return undefined;
@@ -163,21 +174,39 @@ function compileIgnore(raw: string, base: string): IgnoreRule | null {
   }
 }
 
-async function readGitignore(dir: string, relBase: string): Promise<IgnoreRule[]> {
+/** The walk's calls: none is started once it stopped, which fails them
+ * with Stopped. */
+interface Calls {
+  call<T>(start: () => Promise<T>): Promise<T>;
+  stopped(): boolean;
+  lstat(p: string): Promise<Stats>;
+}
+
+/** The walk stopped: its time ran out or the hub stopped waiting. */
+class Stopped extends Error {}
+
+/** dir/.gitignore's rules: a regular file, not through a link at its name,
+ * its first MAX_GITIGNORE bytes; none when it cannot be read. */
+async function readGitignore(dir: string, relBase: string, w: Calls): Promise<IgnoreRule[]> {
   let text: string;
   const ignorePath = posix.join(dir, '.gitignore');
   try {
-    if (!(await lstat(ignorePath)).isFile()) return [];
-    const f = await open(ignorePath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
-    try {
-      if (!(await f.stat()).isFile()) return [];
-      const buf = Buffer.alloc(MAX_GITIGNORE);
-      const { bytesRead } = await f.read(buf, 0, buf.length, 0);
-      text = buf.subarray(0, bytesRead).toString('utf8');
-    } finally {
-      await f.close();
-    }
-  } catch {
+    if (!(await w.call(() => w.lstat(ignorePath))).isFile()) return [];
+    // One call, which closes what it opened also when the walk stopped
+    // waiting for it, and reads nothing once the walk stopped.
+    text = await w.call(async () => {
+      const f = await open(ignorePath, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+      try {
+        if (w.stopped() || !(await f.stat()).isFile() || w.stopped()) return '';
+        const buf = Buffer.alloc(MAX_GITIGNORE);
+        const { bytesRead } = await f.read(buf, 0, buf.length, 0);
+        return buf.subarray(0, bytesRead).toString('utf8');
+      } finally {
+        await f.close();
+      }
+    });
+  } catch (e) {
+    if (e instanceof Stopped) throw e;
     return [];
   }
   const rules: IgnoreRule[] = [];
@@ -243,6 +272,14 @@ export interface FindOptions {
   maxVisited?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Counts the calls the walk starts until they return (default: its own). */
+  pending?: Pending;
+  /** The system calls (tests replace them); a folder's entries come in
+   * batches (default: a DirNames of the walk's own, ended with it), the
+   * starting folder's through a link at its name. */
+  stat?: (p: string) => Promise<Stats>;
+  lstat?: (p: string) => Promise<Stats>;
+  opendir?: (p: string, follow: boolean) => Promise<TypedFolder>;
 }
 
 /** Scores a filename/path substring match for explorer search (-1 = no match). */
@@ -279,10 +316,31 @@ function scoreRegex(rel: string, name: string, re: RE2JS, matchPath: boolean): n
  * files and directories ranked by relevance to query. */
 export async function findFiles(o: FindOptions): Promise<FindResult> {
   if (!o.dir || o.dir.includes('\0')) throw new Fail('bad_params', 400, 'dir required');
+  const mode = o.match ?? 'fuzzy';
+  const isNameMode = mode === 'name';
+  const signal = o.signal ?? new AbortController().signal;
+  const timeoutMs = o.timeoutMs ?? (isNameMode ? EXPLORER_TIMEOUT_MS : FIND_TIMEOUT_MS);
+  const deadline = Date.now() + timeoutMs;
+  const stop = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+  const stopped = () => stop.aborted || Date.now() >= deadline;
+  const pending = o.pending ?? new Pending();
+  const w: Calls = {
+    stopped,
+    lstat: o.lstat ?? ((p) => lstat(p)),
+    call: (start) => {
+      if (stopped()) return Promise.reject(new Stopped());
+      return pending.run(start, stop).catch((e: unknown) => {
+        throw stopped() ? new Stopped() : e;
+      });
+    },
+  };
+  // Nobody waits for an answer: no call.
+  if (stopped()) return { matches: [], truncated: true };
   let isDir: boolean;
   try {
-    isDir = (await stat(o.dir)).isDirectory();
+    isDir = (await w.call(() => (o.stat ?? stat)(o.dir))).isDirectory();
   } catch (e) {
+    if (e instanceof Stopped) return { matches: [], truncated: true };
     const code = (e as NodeJS.ErrnoException).code;
     const msg = `${o.dir}: ${(e as Error).message}`;
     if (code === 'ENOENT' || code === 'ENOTDIR') throw new Fail('not_found', 404, msg);
@@ -291,8 +349,6 @@ export async function findFiles(o: FindOptions): Promise<FindResult> {
   }
   if (!isDir) throw new Fail('not_dir', 400, `${o.dir} is not a directory`);
 
-  const mode = o.match ?? 'fuzzy';
-  const isNameMode = mode === 'name';
   const useRegex = o.regex === true;
   const rawInput = o.query ?? '';
   if (Buffer.byteLength(rawInput) > 256 || /[\0\r\n]/.test(rawInput)) throw new Fail('bad_params', 400, 'invalid query');
@@ -304,7 +360,7 @@ export async function findFiles(o: FindOptions): Promise<FindResult> {
     try {
       regex = RE2JS.compile(rawQuery, RE2JS.CASE_INSENSITIVE);
     } catch (e) {
-      throw new Fail('bad_regex', 400, (e as Error).message);
+      throw new Fail('bad_regex', 400, (e as Error).message, { detail: (e as Error).message });
     }
   }
 
@@ -312,11 +368,12 @@ export async function findFiles(o: FindOptions): Promise<FindResult> {
 
   const limit = Math.max(1, Math.min(o.limit ?? DEFAULT_FIND_LIMIT, MAX_FIND_LIMIT));
   const maxVisited = o.maxVisited ?? (isNameMode ? EXPLORER_MAX_VISITED : MAX_VISITED);
-  const deadline = Date.now() + (o.timeoutMs ?? (isNameMode ? EXPLORER_TIMEOUT_MS : FIND_TIMEOUT_MS));
   const matchPath = q.includes('/');
   const firstSeg = q.split('/')[0] ?? '';
   const allowHidden = o.hidden ?? (!isNameMode && (q.startsWith('.') || q.includes('/.')));
   const isExcluded = isNameMode ? compileExclude(o.exclude ?? DEFAULT_EXCLUDE) : o.exclude ? compileExclude(o.exclude) : () => false;
+  let reader: DirNames | undefined;
+  const opendir = o.opendir ?? ((p: string, follow: boolean) => (reader ??= new DirNames()).open(p, follow));
 
   interface QueueItem {
     abs: string;
@@ -324,100 +381,134 @@ export async function findFiles(o: FindOptions): Promise<FindResult> {
     rules: IgnoreRule[];
   }
 
-  const rootRules = isNameMode ? [] : await readGitignore(o.dir, '');
-  const queue: QueueItem[] = [{ abs: o.dir, rel: '', rules: rootRules }];
-  let qHead = 0;
-  const deferred: QueueItem[] = [];
-  let dHead = 0;
   const hits: Array<{ match: FindMatch; score: number }> = [];
   let visited = 0;
   let truncated = false;
+  /** Whether a query-less search has the shallow entries it shows. */
+  const enough = () => !q && hits.length >= limit * 2;
 
-  while (qHead < queue.length || dHead < deferred.length) {
-    if (o.signal?.aborted || Date.now() >= deadline) {
+  /** Looks at one entry of cur; false once the search ends. */
+  const look = async (cur: QueueItem, ent: DirEntry, queue: QueueItem[], deferred: QueueItem[]): Promise<boolean> => {
+    if (stopped()) {
       truncated = true;
-      break;
+      return false;
     }
-    let cur: QueueItem;
-    if (qHead < queue.length) {
-      cur = queue[qHead]!;
-      queue[qHead++] = undefined as unknown as QueueItem;
+    const name = ent.name;
+    if (!name || name === '.' || name === '..') return true;
+    const abs = posix.join(cur.abs, name);
+    let kind = ent.kind;
+    if (kind === 'unknown') {
+      try {
+        kind = kindOf(await w.call(() => w.lstat(abs)));
+      } catch (e) {
+        if (e instanceof Stopped) throw e;
+        return true; // gone meanwhile
+      }
+    }
+    if (kind === 'link') return true;
+    const entIsDir = kind === 'dir';
+    if (!entIsDir && kind !== 'file') return true;
+    const rel = cur.rel ? `${cur.rel}/${name}` : name;
+
+    if (isNameMode) {
+      if ((!allowHidden && name.startsWith('.')) || isExcluded(name)) return true;
     } else {
-      cur = deferred[dHead]!;
-      deferred[dHead++] = undefined as unknown as QueueItem;
+      if (entIsDir && DEFAULT_SKIP.has(name) && firstSeg !== name.toLowerCase()) return true;
+      if (name.startsWith('.') && !allowHidden && name !== '.env.example') return true;
+      if (isExcluded(name)) return true;
+      if (isIgnored(rel, name, entIsDir, cur.rules)) return true;
     }
-    let entries: Dirent[];
-    try {
-      entries = await readdir(cur.abs, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
-    for (const ent of entries) {
-      if (o.signal?.aborted || Date.now() >= deadline) {
+    visited++;
+    if (visited > maxVisited) {
+      truncated = true;
+      return false;
+    }
+
+    const score = regex
+      ? scoreRegex(rel, name, regex, matchPath)
+      : isNameMode
+        ? scoreName(rel, name, q, matchPath)
+        : scoreMatch(rel, name, q);
+    if (score >= 0) {
+      hits.push({
+        score,
+        match: {
+          path: abs,
+          rel,
+          name,
+          ...(entIsDir ? { is_dir: true } : {}),
+        },
+      });
+      if (hits.length >= MAX_HITS) {
         truncated = true;
-        break;
+        return false;
       }
-      const name = ent.name;
-      if (!name || name === '.' || name === '..') continue;
-      if (ent.isSymbolicLink()) continue;
-      const entIsDir = ent.isDirectory();
-      if (!entIsDir && !ent.isFile()) continue;
-      const rel = cur.rel ? `${cur.rel}/${name}` : name;
+    }
 
+    if (entIsDir) {
       if (isNameMode) {
-        if ((!allowHidden && name.startsWith('.')) || isExcluded(name)) continue;
+        const item: QueueItem = { abs, rel, rules: cur.rules };
+        if (DEFERRED_DIRS.has(name)) deferred.push(item);
+        else queue.push(item);
       } else {
-        if (entIsDir && DEFAULT_SKIP.has(name) && firstSeg !== name.toLowerCase()) continue;
-        if (name.startsWith('.') && !allowHidden && name !== '.env.example') continue;
-        if (isExcluded(name)) continue;
-        if (isIgnored(rel, name, entIsDir, cur.rules)) continue;
+        const sub = await readGitignore(abs, rel, w);
+        queue.push({ abs, rel, rules: sub.length ? [...cur.rules, ...sub] : cur.rules });
       }
+    }
 
-      visited++;
-      if (visited > maxVisited) {
+    // Without a query, stop once we have collected enough shallow entries.
+    return !enough();
+  };
+
+  try {
+    const root: QueueItem = { abs: o.dir, rel: '', rules: isNameMode ? [] : await readGitignore(o.dir, '', w) };
+    const queue: QueueItem[] = [root];
+    let qHead = 0;
+    const deferred: QueueItem[] = [];
+    let dHead = 0;
+
+    walk: while (qHead < queue.length || dHead < deferred.length) {
+      if (stopped()) {
         truncated = true;
         break;
       }
-
-      const abs = posix.join(cur.abs, name);
-      const score = regex
-        ? scoreRegex(rel, name, regex, matchPath)
-        : isNameMode
-          ? scoreName(rel, name, q, matchPath)
-          : scoreMatch(rel, name, q);
-      if (score >= 0) {
-        hits.push({
-          score,
-          match: {
-            path: abs,
-            rel,
-            name,
-            ...(entIsDir ? { is_dir: true } : {}),
-          },
-        });
-        if (hits.length >= MAX_HITS) {
-          truncated = true;
-          break;
-        }
+      let cur: QueueItem;
+      if (qHead < queue.length) {
+        cur = queue[qHead]!;
+        queue[qHead++] = undefined as unknown as QueueItem;
+      } else {
+        cur = deferred[dHead]!;
+        deferred[dHead++] = undefined as unknown as QueueItem;
       }
-
-      if (entIsDir) {
-        if (isNameMode) {
-          const item: QueueItem = { abs, rel, rules: cur.rules };
-          if (DEFERRED_DIRS.has(name)) deferred.push(item);
-          else queue.push(item);
-        } else {
-          const sub = await readGitignore(abs, rel);
-          queue.push({ abs, rel, rules: sub.length ? [...cur.rules, ...sub] : cur.rules });
-        }
+      let f: TypedFolder;
+      try {
+        // The starting folder as stat found it, through a link at its name.
+        f = await w.call(() => opendir(cur.abs, cur === root));
+      } catch (e) {
+        if (e instanceof Stopped) throw e;
+        continue;
       }
-
-      // Without a query, stop once we have collected enough shallow entries.
-      if (!q && hits.length >= limit * 2) break;
+      try {
+        for (;;) {
+          // What may still be visited, and one more that says there is more.
+          const chunk = await nextChunk((n) => w.call(() => f.entries(n)), maxVisited - visited + 1);
+          if (!chunk) break;
+          for (const ent of chunk) if (!(await look(cur, ent, queue, deferred))) break walk;
+        }
+      } catch (e) {
+        if (e instanceof Stopped) throw e;
+        // A folder that fails midway keeps what was found in it.
+      } finally {
+        f.close();
+      }
     }
-    if (truncated || (!q && hits.length >= limit * 2)) break;
+  } catch (e) {
+    if (!(e instanceof Stopped)) throw e;
+    truncated = true;
+  } finally {
+    // Its worker ends once a call it is in returns.
+    if (reader) void pending.track(reader.end());
   }
 
   hits.sort((a, b) => {

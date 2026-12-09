@@ -1,16 +1,17 @@
 // The command line's payloads (kernel/payloads.ts): a tar archive embedded
 // in the executable at build time (`bun build --compile … payload.tar`,
 // found among Bun.embeddedFiles), laid out as payloads() reads it; the
-// development flags --agent-dir, --ext-dir and --web-dir come first. A
-// development run from the sources (`make dev-hub`) has no archive and
-// reads what scripts/build.sh staged in the repository's dist/payload.
+// development flags --agent-dir and --ext-dir come first, and `<slug> desktop`
+// may also pass a payload directory via its stdio start message. A
+// development run from the sources has no archive and reads what
+// scripts/build.sh staged in the repository's dist/payload.
 import { openSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirFiles, layered, payloads, type Files, type Payloads } from '#kernel/payloads.ts';
 
 /** Characters with special meaning to Bun.Archive's glob matcher (including
  * negation and extglob operators), or path traversal/control characters: none
- * appears in built UI or payload paths. */
+ * appears in payload paths. */
 const UNSAFE_ARCHIVE_PATH = /[*?[\]{}!()\\\0]/;
 
 function safeArchivePath(path: string): boolean {
@@ -18,56 +19,29 @@ function safeArchivePath(path: string): boolean {
   return !path.split('/').some((seg) => seg === '' || seg === '.' || seg === '..');
 }
 
-/** Lazy archive reader: reads each requested path once from the embedded tar
- * archive without unpacking the entire UI (~20+ MB of Monaco, grammars and
- * fonts) before the hub is ready. */
-export function archiveFiles(archive: Pick<Bun.Archive, 'files'>, o: { prefix?: string; cache?: boolean } = {}): Files {
-  const prefix = o.prefix ?? '';
-  const cache = o.cache === true ? new Map<string, Promise<Uint8Array | null>>() : null;
-  const read = async (full: string): Promise<Uint8Array | null> => {
-    const m = await archive.files(full);
-    const f = m.get(full);
-    return f ? await f.bytes() : null;
-  };
+/** Lazy archive reader: reads each requested path from the embedded tar
+ * archive when it is asked for (kernel/payloads.ts caches what it parsed)
+ * instead of unpacking the archive before the hub is ready. */
+export function archiveFiles(archive: Pick<Bun.Archive, 'files'>): Files {
   return {
-    get(path) {
-      if (!safeArchivePath(path)) return Promise.resolve(null);
-      const full = prefix ? `${prefix}${path}` : path;
-      if (!cache) return read(full);
-      let p = cache.get(full);
-      if (!p) {
-        p = read(full).then(
-          (bytes) => {
-            if (bytes === null) cache.delete(full);
-            return bytes;
-          },
-          (err) => {
-            cache.delete(full);
-            throw err;
-          },
-        );
-        cache.set(full, p);
-      }
-      return p;
+    async get(path) {
+      if (!safeArchivePath(path)) return null;
+      const m = await archive.files(path);
+      const f = m.get(path);
+      return f ? await f.bytes() : null;
     },
   };
 }
 
 /** The embedded archive's files; null when the executable has none (a
  * development run). */
-function embedded(): { files: Files; web: Files } | null {
+function embedded(): Files | null {
   if (!Bun.isStandaloneExecutable) return null;
   const blob = Bun.embeddedFiles.find((f) => (f as File).name?.startsWith('payload'));
   if (!blob) return null;
-  const archive = new Bun.Archive(blob);
-  return {
-    // Web UI files are read lazily on first request and cached in memory so
-    // cold startup does not page in unused chunks (Monaco, grammars, KaTeX).
-    web: archiveFiles(archive, { prefix: 'web/', cache: true }),
-    // Non-web payloads (encoders, VSIX, release metadata) are read when a
-    // machine needs them (kernel/payloads.ts caches parsed metadata & encoders).
-    files: archiveFiles(archive),
-  };
+  // Encoders, the VSIX and the release's record are read when a machine
+  // needs them (kernel/payloads.ts caches parsed metadata and encoders).
+  return archiveFiles(new Bun.Archive(blob));
 }
 
 /** The running executable, opened once: on Linux the running image
@@ -82,7 +56,6 @@ function ownExecutable(): number {
 export async function openPayloads(o: {
   agentDir: string;
   extDir: string;
-  webDir: string;
   payloadDir?: string;
   /** False in `<slug> desktop`, whose machine builds come from its Stage 1
    * archives directory (--agent-dir) even after macOS signs the app's hub
@@ -97,11 +70,9 @@ export async function openPayloads(o: {
     : null;
   const override = o.payloadDir ? dirFiles(o.payloadDir) : null;
   const staged = Bun.isStandaloneExecutable ? null : dirFiles(fileURLToPath(new URL('../../../dist/payload/', import.meta.url)));
-  const files = layered(ext, override, e?.files ?? staged);
-  const web = o.webDir ? dirFiles(o.webDir) : (e?.web ?? null);
+  const files = layered(ext, override, e ?? staged);
   return payloads({
     files,
-    web,
     agentDir: o.agentDir || undefined,
     ...(o.logger ? { logger: o.logger } : {}),
     // The running executable is the machine build of its platform.

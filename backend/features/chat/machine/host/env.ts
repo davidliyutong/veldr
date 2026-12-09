@@ -179,7 +179,15 @@ export async function loginEnv(
   }, t.shellMs);
   o.signal.addEventListener('abort', kill, { once: true });
   try {
-    await Promise.race([p.exited, read.then(() => (over ? kill() : undefined))]);
+    await Promise.race([
+      p.exited,
+      read.then(() => {
+        if (over) {
+          void reader.cancel().catch(() => {});
+          kill();
+        }
+      }),
+    ]);
     await p.exited;
     // What the startup files left running goes now.
     kill();

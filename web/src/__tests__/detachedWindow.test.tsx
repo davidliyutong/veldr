@@ -12,11 +12,25 @@ import { createRoot, type Root } from 'react-dom/client';
 
 const shellRef = vi.hoisted(() => ({ current: undefined as unknown }));
 const connHandlers = vi.hoisted(() => ({ current: undefined as Record<string, (...args: unknown[]) => unknown> | undefined }));
+const openedChannels = vi.hoisted(
+  () => [] as Array<{ path: string; onmessage?: (ev: MessageEvent) => void; onclose?: () => void; close: ReturnType<typeof vi.fn> }>,
+);
 
-vi.mock('../shell', () => ({
-  get desktopShell() {
-    return shellRef.current;
-  },
+vi.mock('../host/desktop/bridge', () => ({
+  readDesktopShell: () => shellRef.current,
+}));
+vi.mock('../lib/transport', () => ({
+  openChannel: vi.fn((path: string) => {
+    const ws = { path, close: vi.fn() } as {
+      path: string;
+      onmessage?: (ev: MessageEvent) => void;
+      onclose?: () => void;
+      close: ReturnType<typeof vi.fn>;
+    };
+    openedChannels.push(ws);
+    return ws as unknown as WebSocket;
+  }),
+  wsURL: (p: string) => `ws://localhost${p}`,
 }));
 vi.mock('../lib/conn', () => ({
   conn: {
@@ -31,7 +45,8 @@ vi.mock('../bootstrap', () => ({
   retryFailedBootstrap: vi.fn(async () => {}),
   loadConfig: vi.fn(async () => {}),
 }));
-vi.mock('../lib/files', () => ({
+vi.mock('../lib/files', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../lib/files')>()),
   listDir: vi.fn(async (_m: string, path: string) => ({
     dir: { path: path === '~' ? '/home/u' : path, is_dir: true },
     entries: [],
@@ -71,7 +86,7 @@ import { useKeys } from '../keybindings';
 import { useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
-import { setUnsaved } from '../state/panes';
+import { registerPane, setUnsaved, withPane } from '../state/panes';
 import { keepEdit, keptEdit } from '../unsaved';
 import { resetKeptPanes } from '../keptPanes';
 import { useFrames as useCodeFrames } from '../codeFrames';
@@ -208,6 +223,7 @@ describe('detached tab windows', () => {
   beforeEach(() => {
     shellRef.current = undefined;
     connHandlers.current = undefined;
+    openedChannels.length = 0;
     window.history.replaceState({}, '', '/');
     vi.spyOn(window, 'focus').mockImplementation(() => {});
     FakeBroadcastChannel.channels.clear();
@@ -483,7 +499,7 @@ describe('detached tab windows', () => {
       onCloseRequest: () => () => {},
       answerClose: vi.fn(),
       windows: { openTab, focusMain, isOverMain: vi.fn(async () => false) },
-      browser: { onOpen: () => () => {} },
+      browser: {},
     };
 
     // Main layout selects workspace 2 (ws2), while detached window owns tab 0 of ws1 (pane t1 split with t3).
@@ -612,6 +628,159 @@ describe('detached tab windows', () => {
     await flush();
     expect(focusMain).toHaveBeenCalledTimes(1);
     expect(closeSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers a hub switch about its unsaved edits without closing its tab or leaving the main window', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    let request: ((reason?: 'close' | 'quit' | 'switch') => void) | undefined;
+    const answers: string[] = [];
+    shellRef.current = {
+      detached: true,
+      onCommand: () => () => {},
+      pathForFile: () => '',
+      setUnsaved: vi.fn(),
+      onCloseRequest: (fn: (reason?: 'close' | 'quit' | 'switch') => void) => {
+        request = fn;
+        return () => (request = undefined);
+      },
+      answerClose: (a: string) => answers.push(a),
+      windows: { openTab: vi.fn(async () => true), focusMain: vi.fn(), isOverMain: vi.fn(async () => false) },
+      browser: {},
+    };
+    const getLayout = setLiveLayout(twoTabLayout());
+    // The main window's records of detached windows, which a 'closed' message drops.
+    window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
+    const stopMain = initMainWindowSync({ onDock: () => {} });
+    await act(async () => root.render(createElement(DetachedTabApp, { m: 'local', pane: 't1' })));
+    await flush();
+    expect(Object.values(useDetachedTabs.getState().records).length).toBe(1);
+    setUnsaved('local', 't1', { name: 'draft.txt', save: vi.fn(async () => true) });
+
+    // Cancel: stays, the tab and its unsaved edit kept.
+    await act(async () => request?.('switch'));
+    await flush();
+    let dlg = useDialog.getState().current;
+    expect(dlg?.kind === 'unsaved' && dlg.switching).toBe(true);
+    await act(async () => {
+      if (dlg?.kind === 'unsaved') {
+        useDialog.setState({ current: undefined });
+        dlg.resolve('cancel');
+      }
+    });
+    await flush();
+    expect(answers).toEqual(['asking', 'stay']);
+
+    // Don't Save: lets go, but keeps the tab (the switch may still not
+    // happen) and does not tell the main window it closed.
+    answers.length = 0;
+    await act(async () => request?.('switch'));
+    await flush();
+    dlg = useDialog.getState().current;
+    await act(async () => {
+      if (dlg?.kind === 'unsaved') {
+        useDialog.setState({ current: undefined });
+        dlg.resolve('discard');
+      }
+    });
+    await flush();
+    expect(answers).toEqual(['asking', 'close']);
+    expect(getLayout().workspaces[0].tabs.length).toBe(2);
+    expect(Object.values(useDetachedTabs.getState().records).length).toBe(1);
+    stopMain();
+  });
+
+  it('closes its tab as the main window closes one: terminals end by their closing label, Undo is offered there, failures are told', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    let request: ((reason?: 'close' | 'quit' | 'switch') => void) | undefined;
+    const answers: string[] = [];
+    shellRef.current = {
+      detached: true,
+      onCommand: () => () => {},
+      pathForFile: () => '',
+      setUnsaved: vi.fn(),
+      onCloseRequest: (fn: (reason?: 'close' | 'quit' | 'switch') => void) => {
+        request = fn;
+        return () => (request = undefined);
+      },
+      answerClose: (a: string) => answers.push(a),
+      windows: { openTab: vi.fn(async () => true), focusMain: vi.fn(), isOverMain: vi.fn(async () => false) },
+      browser: {},
+    };
+    const getLayout = setLiveLayout(twoTabLayout());
+    window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    vi.spyOn(terms, 'call').mockImplementation(async (_m, method, params) => {
+      calls.push({ method, params: (params ?? {}) as Record<string, unknown> });
+      // The hub offers no terminal.close.
+      if (method === 'terminal.close') throw new Error('refused');
+      return {};
+    });
+    const closedTabs: unknown[] = [];
+    const failed: string[][] = [];
+    const stopMain = initMainWindowSync({
+      onDock: () => {},
+      onTabClosed: (r) => closedTabs.push(r),
+      onCloseFailed: (_m, terminals) => failed.push(terminals),
+    });
+    await act(async () => root.render(createElement(DetachedTabApp, { m: 'local', pane: 't1' })));
+    await flush();
+
+    await act(async () => request?.('close'));
+    await flush();
+    await flush();
+    expect(answers).toEqual(['asking', 'close']);
+    // The tab left the layout, and its terminal ends by its closing label
+    // (which the main window follows), not by a call the hub refuses.
+    expect(getLayout().workspaces[0].tabs.length).toBe(1);
+    expect(calls.map((c) => c.method)).not.toContain('terminal.close');
+    const label = calls.find((c) => c.method === 'terminal.label');
+    expect(label?.params.terminal).toBe('t1');
+    const deadline = Number(Object.values(label!.params.labels as Record<string, string>).find((v) => /^\d+$/.test(v)));
+    expect(deadline).toBeGreaterThan(Date.now());
+    // The main window got the record to undo with, and no failure.
+    expect(closedTabs).toHaveLength(1);
+    expect(closedTabs[0]).toMatchObject({ m: 'local', terminals: ['t1'], closed: ['t1'], deadline });
+    expect(failed).toEqual([]);
+    stopMain();
+  });
+
+  it('tells the main window which terminals it could not end when it closes its tab', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    let request: ((reason?: 'close' | 'quit' | 'switch') => void) | undefined;
+    const answers: string[] = [];
+    shellRef.current = {
+      detached: true,
+      onCommand: () => () => {},
+      pathForFile: () => '',
+      setUnsaved: vi.fn(),
+      onCloseRequest: (fn: (reason?: 'close' | 'quit' | 'switch') => void) => {
+        request = fn;
+        return () => (request = undefined);
+      },
+      answerClose: (a: string) => answers.push(a),
+      windows: { openTab: vi.fn(async () => true), focusMain: vi.fn(), isOverMain: vi.fn(async () => false) },
+      browser: {},
+    };
+    setLiveLayout(twoTabLayout());
+    window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
+    const methods: string[] = [];
+    vi.spyOn(terms, 'call').mockImplementation(async (_m, method) => {
+      methods.push(method);
+      if (method.startsWith('terminal.')) throw new Error('refused');
+      return {};
+    });
+    const failed: string[][] = [];
+    const stopMain = initMainWindowSync({ onDock: () => {}, onCloseFailed: (_m, terminals) => failed.push(terminals) });
+    await act(async () => root.render(createElement(DetachedTabApp, { m: 'local', pane: 't1' })));
+    await flush();
+    await act(async () => request?.('close'));
+    await flush();
+    await flush();
+    // The label could not be set, so it ended the terminal itself; that failed too, and is told.
+    expect(methods).toContain('terminal.kill');
+    expect(failed).toEqual([['t1']]);
+    expect(answers).toEqual(['asking', 'close']);
+    stopMain();
   });
 
   it('fixes main-window current(), onTabsKey, tabDrag slot mapping, and switchTab when tabs are detached (P0-3, P1-16)', () => {
@@ -782,7 +951,7 @@ describe('detached tab windows', () => {
     await flush();
 
     // Clicking Save without editing presets does NOT emit presets: [] (existing links preserved).
-    const saveBtn = host.querySelector<HTMLButtonElement>('.dialog-actions button.primary')!;
+    const saveBtn = document.body.querySelector<HTMLButtonElement>('.dialog-actions button.primary')!;
     await act(async () => saveBtn.click());
     const saved = await resultPromise;
     expect(saved).toEqual({ cwd: '/tmp', label: 'demo' });
@@ -794,12 +963,12 @@ describe('detached tab windows', () => {
       resultPromise2 = editWorkspaceDialog('local', '/tmp', 'demo', 'ws1');
     });
     await flush();
-    const pickerBtn = host.querySelector<HTMLButtonElement>('.workspace-presets-field .picker-button')!;
+    const pickerBtn = document.body.querySelector<HTMLButtonElement>('.workspace-presets-field .picker-button')!;
     await act(async () => pickerBtn.click());
     const rows = document.body.querySelectorAll<HTMLElement>('.picker .picker-row');
     // Second row is 'Staging' (p2).
     await act(async () => rows[1].click());
-    const passInput = host.querySelector<HTMLInputElement>('input[data-field="workspace-preset-passphrase"]')!;
+    const passInput = document.body.querySelector<HTMLInputElement>('input[data-field="workspace-preset-passphrase"]')!;
     expect(passInput).not.toBeNull();
     act(() => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(passInput, 'secret-pass');
@@ -852,5 +1021,84 @@ describe('detached tab windows', () => {
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     btn.remove();
+  });
+
+  it('subscribes to /api/ui/ws in local mode and pastes event-driven via withPane once mounted', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
+    shellRef.current = {
+      detached: true,
+      mode: 'local',
+      onCommand: () => () => {},
+      pathForFile: () => '',
+      setUnsaved: vi.fn(),
+      onCloseRequest: () => () => {},
+      answerClose: vi.fn(),
+      windows: { openTab: vi.fn(async () => true), focusMain: vi.fn(), isOverMain: vi.fn(async () => false) },
+      browser: {},
+    };
+    setLiveLayout(twoTabLayout());
+    await act(async () => root.render(createElement(DetachedTabApp, { m: 'local', pane: 't1' })));
+    await flush();
+
+    // /api/ui/ws opens in local mode and applies ui.settings without letting /ws clobber UI keys.
+    const uiWs = openedChannels.find((c) => c.path === '/api/ui/ws');
+    expect(uiWs).toBeDefined();
+    act(() => {
+      uiWs!.onmessage?.(
+        new MessageEvent('message', {
+          data: JSON.stringify({
+            t: 'ui.settings',
+            values: { 'appearance.theme': { value: 'light', source: 'global' } },
+            problems: [],
+          }),
+        }),
+      );
+    });
+    expect(useSettings.getState().values['appearance.theme']?.value).toBe('light');
+    act(() => {
+      connHandlers.current?.onSettings?.({
+        values: { 'appearance.theme': { value: 'dark', source: 'global' }, 'plugins.git.enabled': { value: false, source: 'global' } },
+        problems: [],
+      });
+    });
+    expect(useSettings.getState().values['appearance.theme']?.value).toBe('light');
+    expect(useSettings.getState().values['plugins.git.enabled']?.value).toBe(false);
+
+    // withPane delivers immediately once registerPane runs (no fixed timeout needed), and cancel prevents late delivery.
+    const pasted: string[] = [];
+    let focusedCount = 0;
+    const cancelPending = withPane('local', 't-late', (h) => {
+      h.paste('never');
+    });
+    cancelPending();
+    withPane('local', 't-mount', (h) => {
+      h.paste('from-vscode');
+      h.focus();
+    });
+    expect(pasted).toEqual([]);
+    const unregLate = registerPane('local', 't-late', {
+      focus: () => void focusedCount++,
+      type: () => {},
+      paste: (txt) => void pasted.push(txt),
+      openFind: () => {},
+      screenText: () => '',
+    });
+    const unregMount = registerPane('local', 't-mount', {
+      focus: () => void focusedCount++,
+      type: () => {},
+      paste: (txt) => void pasted.push(txt),
+      openFind: () => {},
+      screenText: () => '',
+    });
+    expect(pasted).toEqual(['from-vscode']);
+    expect(focusedCount).toBe(1);
+    unregLate();
+    unregMount();
+
+    // Unmounting closes /api/ui/ws cleanly.
+    act(() => root.unmount());
+    expect(uiWs!.close).toHaveBeenCalledTimes(1);
+    root = createRoot(host);
   });
 });

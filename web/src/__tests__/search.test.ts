@@ -7,11 +7,14 @@
 // its line and column, whether or not VS Code is on.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 
+import { t } from '../i18n';
+import { isItem, useMenu } from '../contextMenu';
+import { activeFindTarget, panelFindKey, resetFindTargets } from '../findTarget';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
@@ -23,9 +26,11 @@ import { vscodePlugin } from '../plugins/vscode';
 import { useSettings } from '../settings';
 import { vscodeOn } from './fakeSettings';
 import { SearchPanel, DEBOUNCE_MS } from '../plugins/search/SearchPanel';
-import { joinPath, matchesOf, resultRows, shortDir, splitPath, stepRow } from '../plugins/search/model';
-import { openMatch, paramsFor, runSearch, setSearch, useSearch } from '../plugins/search/state';
+import { joinPath, matchesOf, paramsKey, resultRows, shortDir, splitPath, stepRow } from '../plugins/search/model';
+import { openMatch, paramsFor, pushHistory, RESPECT_IGNORE_SETTING, runSearch, setSearch, useSearch } from '../plugins/search/state';
 import type { SearchParams, SearchResult } from '../plugins/search/api';
+import { inPanel } from './inPanel';
+import { readPersistent } from '../lib/persistentState';
 
 definePlugins([filesPlugin, searchPlugin, vscodePlugin]);
 
@@ -72,9 +77,39 @@ describe('model', () => {
     expect(shortDir('/home/uu', '/home/u')).toBe('/home/uu');
   });
 
-  it('sends only the options that are on', () => {
-    setSearch({ query: 'x', regex: false, caseSensitive: true, wholeWord: false, include: ' *.go ', exclude: '' });
+  it('sends only the options that are on and distinguishes noIgnore in paramsKey', () => {
+    setSearch({ query: 'x', regex: false, caseSensitive: true, wholeWord: false, noIgnore: false, include: ' *.go ', exclude: '' });
     expect(paramsFor('/d')).toEqual({ dir: '/d', query: 'x', caseSensitive: true, include: '*.go' });
+    const kOff = paramsKey('a', paramsFor('/d'));
+    expect(paramsKey('a', { dir: '/d', query: 'x', caseSensitive: true, include: '*.go', noIgnore: false })).toBe(kOff);
+
+    setSearch({ noIgnore: true });
+    const pOn = paramsFor('/d');
+    expect(pOn).toEqual({ dir: '/d', query: 'x', caseSensitive: true, noIgnore: true, include: '*.go' });
+    expect(paramsKey('a', pOn)).not.toBe(kOff);
+  });
+
+  it('syncs noIgnore from search.respectIgnoreFiles setting changes', () => {
+    const prev = useSettings.getState().values;
+    try {
+      setSearch({ noIgnore: false });
+      useSettings.setState({ values: { ...prev, [RESPECT_IGNORE_SETTING]: { value: false, source: 'global' } } });
+      expect(useSearch.getState().noIgnore).toBe(true);
+      useSettings.setState({ values: { ...prev, [RESPECT_IGNORE_SETTING]: { value: true, source: 'global' } } });
+      expect(useSearch.getState().noIgnore).toBe(false);
+    } finally {
+      useSettings.setState({ values: prev });
+      setSearch({ noIgnore: false });
+    }
+  });
+});
+
+describe('what is kept', () => {
+  it('keeps the query and its options across reloads, not the ignore files’ switch (a setting)', () => {
+    setSearch({ query: 'needle', regex: true, include: '*.go', noIgnore: true });
+    expect(readPersistent('search.panel', {})).toMatchObject({ query: 'needle', regex: true, include: '*.go' });
+    expect(readPersistent<Record<string, unknown>>('search.panel', {})).not.toHaveProperty('noIgnore');
+    setSearch({ query: '', regex: false, include: '', noIgnore: false });
   });
 });
 
@@ -97,7 +132,10 @@ describe('the panel', () => {
         requests.push({ p, signal: init?.signal ?? undefined });
         if (hold) await hold;
         if (init?.signal?.aborted) throw new DOMException('aborted', 'AbortError');
-        if (p.query === '(') return new Response(JSON.stringify({ error: 'bad_regex', message: 'bad_regex: missing )' }), { status: 400 });
+        if (p.query === '(')
+          return new Response(JSON.stringify({ error: 'bad_regex', message: 'bad_regex: missing )', detail: 'missing )' }), {
+            status: 400,
+          });
         return new Response(JSON.stringify({ ...result, dir: p.dir }));
       }
       return new Response('{}');
@@ -120,6 +158,7 @@ describe('the panel', () => {
       regex: false,
       caseSensitive: false,
       wholeWord: false,
+      noIgnore: false,
       include: '',
       exclude: '',
       scope: undefined,
@@ -136,13 +175,15 @@ describe('the panel', () => {
   afterEach(async () => {
     await act(async () => root.unmount());
     host.remove();
+    resetFindTargets();
+    useMenu.setState({ menu: undefined });
     vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
   it('searches the focused terminal’s folder and marks the matches', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    await act(async () => root.render(createElement(SearchPanel)));
+    await act(async () => root.render(inPanel(SearchPanel)));
     const input = host.querySelector<HTMLInputElement>('.search-field input')!;
     expect(host.querySelector<HTMLInputElement>('.search-dir')!.value).toBe('~/w1');
     await act(async () => {
@@ -157,11 +198,48 @@ describe('the panel', () => {
     vi.useRealTimers();
     await act(async () => settle());
     expect(requests.map((r) => r.p)).toEqual([{ dir: '/home/u/w1', query: 'needle' }]);
-    const files = [...host.querySelectorAll('.search-file .tree-label')].map((e) => e.textContent);
+    const files = [...host.querySelectorAll('[data-row="file"] .tree-label')].map((e) => e.textContent);
     expect(files).toEqual(['a.go', 'b.md']);
     const marks = [...host.querySelectorAll('.search-match')][0].querySelectorAll('mark.match');
     expect([...marks].map((m) => m.textContent)).toEqual(['Needle', 'needle']);
     expect(host.querySelector('.search-status')!.textContent).toContain('3');
+    expect(host.querySelector('.search-engine')!.textContent).toBe(t('search.engine.rg'));
+  });
+
+  it('toggles noIgnore, bypasses cache, re-runs immediately and updates engine status', async () => {
+    setSearch({ query: 'needle' });
+    await act(async () => root.render(inPanel(SearchPanel)));
+    await act(async () => settle());
+    expect(requests.map((r) => r.p)).toEqual([{ dir: '/home/u/w1', query: 'needle' }]);
+    const btn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t('search.noIgnore')}"]`)!;
+    expect(btn).not.toBeNull();
+    expect(btn.getAttribute('aria-pressed')).toBe('false');
+    expect(btn.classList.contains('on')).toBe(false);
+
+    await act(async () => btn.click());
+    await act(async () => settle());
+    expect(useSearch.getState().noIgnore).toBe(true);
+    expect(btn.getAttribute('aria-pressed')).toBe('true');
+    expect(btn.classList.contains('on')).toBe(true);
+    expect(requests.map((r) => r.p)).toEqual([
+      { dir: '/home/u/w1', query: 'needle' },
+      { dir: '/home/u/w1', query: 'needle', noIgnore: true },
+    ]);
+    expect(host.querySelector('.search-engine')!.textContent).toBe(t('search.engine.rg.noIgnore'));
+  });
+
+  it('shows a warning when overlong lines were skipped', async () => {
+    setSearch({
+      query: 'needle',
+      result: {
+        m: 'a',
+        key: paramsKey('a', { dir: '/home/u/w1', query: 'needle' }),
+        data: { ...result, truncated: true, reason: 'long_line', skippedLongLines: 2 },
+      },
+    });
+    await act(async () => root.render(inPanel(SearchPanel)));
+    const warnings = [...host.querySelectorAll('.search-warning')].map((el) => el.textContent);
+    expect(warnings).toEqual([t('search.truncated.long_line', { n: 2 })]);
   });
 
   it('cancels the search in flight for a new one, and says why one failed', async () => {
@@ -181,7 +259,8 @@ describe('the panel', () => {
     hold = undefined;
     setSearch({ query: '(' });
     await runSearch('a', '/d');
-    expect(useSearch.getState().error).toMatch(/regular expression.*missing \)/);
+    // The engine's words (the failure's detail) after the code's text.
+    expect(useSearch.getState().error).toBe(`${t('search.error.bad_regex')} — missing )`);
   });
 
   it('opens a line in the editor at its line and column without VS Code', async () => {
@@ -207,9 +286,113 @@ describe('the panel', () => {
       expect(L.codeViews(ws())).toHaveLength(0);
     } finally {
       useSettings.setState((s) => {
-        const { ['plugins.vscode.browser']: _, ...values } = s.values;
+        const { ['plugins.vscode.enabled']: _, ...values } = s.values;
         return { values };
       });
     }
+  });
+
+  it('registers FindTarget to focus query input and opens right-click context menu on file and match rows', async () => {
+    const clipboard = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: clipboard }, configurable: true });
+    setSearch({
+      query: 'needle',
+      result: {
+        m: 'a',
+        key: paramsKey('a', { dir: '/home/u/w1', query: 'needle' }),
+        data: result,
+      },
+    });
+    await act(async () => root.render(inPanel(SearchPanel)));
+
+    // FindTarget focuses and selects query input when focus is inside the search panel.
+    const resultsEl = host.querySelector<HTMLElement>('.search-results')!;
+    resultsEl.focus();
+    const target = activeFindTarget();
+    expect(target?.id).toBe(panelFindKey('search'));
+    await act(async () => target!.open());
+    expect(document.activeElement).toBe(host.querySelector('.search-field input'));
+
+    // Right-click a file row: Open (at the file), the explorer's entries
+    // for it (its own Open aside), Add to Exclude, Dismiss (no Copy Line).
+    const fileRow = host.querySelector<HTMLElement>('[data-row="file"]')!;
+    await act(async () => fileRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 5, clientY: 5 })));
+    let items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    let labels = items.map((i) => i.label);
+    expect(labels[0]).toBe(t('search.menu.open'));
+    expect(labels.filter((l) => l === t('files.open'))).toHaveLength(1);
+    for (const l of [t('files.openToSide'), t('files.copyPath'), t('files.copyRelativePath'), t('files.revealInExplorer')])
+      expect(labels).toContain(l);
+    expect(labels.slice(-2)).toEqual([t('search.menu.exclude'), t('search.menu.dismiss')]);
+    expect(labels).not.toContain(t('search.menu.copyLine'));
+    await act(async () => items.find((i) => i.label === t('files.copyPath'))!.run!());
+    expect(clipboard).toHaveBeenCalledWith('/home/u/w1/src/a.go');
+    await act(async () => items.find((i) => i.label === t('files.copyRelativePath'))!.run!());
+    expect(clipboard).toHaveBeenLastCalledWith('src/a.go');
+
+    // Right-click a match row: Copy Line too.
+    const matchRow = host.querySelector<HTMLElement>('.search-match')!;
+    await act(async () => matchRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 5, clientY: 5 })));
+    items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    labels = items.map((i) => i.label);
+    expect(labels.slice(0, 2)).toEqual([t('search.menu.open'), t('search.menu.copyLine')]);
+    await act(async () => items.find((i) => i.label === t('search.menu.copyLine'))!.run!());
+    expect(clipboard).toHaveBeenLastCalledWith('func Needle() {} // needle');
+
+    // Dismiss takes the line (then the file) out of what is shown.
+    const before = useSearch.getState().result!.data;
+    await act(async () => items.find((i) => i.label === t('search.menu.dismiss'))!.run!());
+    const after = useSearch.getState().result!.data;
+    expect(after.matchCount).toBeLessThan(before.matchCount);
+    expect(after.files.find((f) => f.path === 'src/a.go')?.matches.length ?? 0).toBe(
+      before.files.find((f) => f.path === 'src/a.go')!.matches.length - 1,
+    );
+
+    await act(async () => items.find((i) => i.label === t('search.menu.exclude'))!.run!());
+    expect(useSearch.getState().exclude).toBe('src/a.go');
+    expect(useSearch.getState().details).toBe(true);
+  });
+
+  it('persists bounded query history and steps through it without breaking ArrowDown into results', async () => {
+    setSearch({ query: '', history: [] });
+    pushHistory('first');
+    pushHistory('second');
+    expect(useSearch.getState().history).toEqual(['second', 'first']);
+    setSearch({
+      query: 'draft',
+      result: {
+        m: 'a',
+        key: paramsKey('a', { dir: '/home/u/w1', query: 'draft' }),
+        data: result,
+      },
+    });
+    await act(async () => root.render(inPanel(SearchPanel)));
+    const inp = host.querySelector<HTMLInputElement>('.search-input')!;
+    inp.focus();
+
+    // Plain ArrowDown when not stepping history focuses the results list.
+    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })));
+    expect(document.activeElement).toBe(host.querySelector('.search-results'));
+
+    // ArrowUp from input steps into history, ArrowDown restores draft.
+    inp.focus();
+    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })));
+    expect(useSearch.getState().query).toBe('second');
+    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })));
+    expect(useSearch.getState().query).toBe('first');
+    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })));
+    expect(useSearch.getState().query).toBe('second');
+    await act(async () => inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })));
+    expect(useSearch.getState().query).toBe('draft');
+
+    // Alt+ArrowUp / Alt+ArrowDown also navigate history.
+    await act(async () =>
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', altKey: true, bubbles: true, cancelable: true })),
+    );
+    expect(useSearch.getState().query).toBe('second');
+    await act(async () =>
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', altKey: true, bubbles: true, cancelable: true })),
+    );
+    expect(useSearch.getState().query).toBe('draft');
   });
 });

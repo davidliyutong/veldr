@@ -73,6 +73,13 @@ describe('palette', () => {
     for (let i = 0; i < 300 / step + 1; i++) await key('PageDown');
     expect(host.querySelector('.palette-item.sel')?.textContent).toContain('project 249');
     expect(list.scrollTop).toBeGreaterThan(0);
+    // Tab stays trapped inside the palette's search input.
+    const input = host.querySelector<HTMLInputElement>('.palette input')!;
+    input.focus();
+    const tabEv = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true });
+    await act(async () => void input.dispatchEvent(tabEv));
+    expect(tabEv.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(input);
     // Escape closes it, and the keyboard goes back where it was.
     await key('Escape');
     expect(host.querySelector('.palette')).toBeNull();

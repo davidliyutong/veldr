@@ -1,5 +1,5 @@
 {
-  "about": "Keyboard events and the bytes the web terminal sends for them (vt/input.ts with libghostty-vt's encoder): 'legacy' a terminal in its default modes, 'app' with application cursor and keypad modes, 'kitty' with the kitty keyboard protocol's disambiguate flag. null: the browser keeps the event. options: mac and optionIsMeta.",
+  "about": "Keyboard events and the bytes the web terminal sends for them (vt/input.ts with libghostty-vt's encoder): 'legacy' a terminal in its default modes, 'app' with application cursor and keypad modes, 'kitty' with the kitty keyboard protocol's disambiguate flag. null: the browser keeps the event. options: mac and optionIsMeta. The Mobile PWA's key bar (mobile/src/terminal/keybar.ts) sends these events too, checked against these rows by mobile/src/__tests__/keybar.test.ts.",
   "rows": [
     {
       "name": "a",
@@ -468,6 +468,16 @@
       }
     },
     {
+      "name": "Cmd+A",
+      "event": {
+        "key": "a",
+        "code": "KeyA",
+        "metaKey": true
+      },
+      "note": "Select All on macOS selects the terminal's view and sends nothing to the program.",
+      "bytes": null
+    },
+    {
       "name": "Cmd+C",
       "event": {
         "key": "c",
@@ -485,6 +495,17 @@
         "metaKey": true
       },
       "note": "The browser pastes through the paste event.",
+      "bytes": null
+    },
+    {
+      "name": "Cmd+Shift+V (the desktop app's Switch Agent Preview Layout on macOS; else the browser's)",
+      "event": {
+        "key": "V",
+        "code": "KeyV",
+        "metaKey": true,
+        "shiftKey": true
+      },
+      "note": "Never the terminal's: the app's matcher takes it first where it is bound (agents.preview.cycle), and Ctrl+Shift+V, the paste of terminals on Windows and Linux, stays unbound.",
       "bytes": null
     },
     {
@@ -581,6 +602,622 @@
       },
       "note": "The composed character arrives as an input event.",
       "bytes": null
+    },
+    {
+      "name": "Left",
+      "event": {
+        "key": "ArrowLeft",
+        "code": "ArrowLeft"
+      },
+      "bytes": {
+        "legacy": "\u001b[D",
+        "app": "\u001bOD",
+        "kitty": "\u001b[D"
+      }
+    },
+    {
+      "name": "Right",
+      "event": {
+        "key": "ArrowRight",
+        "code": "ArrowRight"
+      },
+      "bytes": {
+        "legacy": "\u001b[C",
+        "app": "\u001bOC",
+        "kitty": "\u001b[C"
+      }
+    },
+    {
+      "name": "Ctrl+D",
+      "event": {
+        "key": "d",
+        "code": "KeyD",
+        "ctrlKey": true
+      },
+      "bytes": {
+        "legacy": "\u0004",
+        "app": "\u0004",
+        "kitty": "\u001b[100;5u"
+      }
+    },
+    {
+      "name": "Ctrl+Z",
+      "event": {
+        "key": "z",
+        "code": "KeyZ",
+        "ctrlKey": true
+      },
+      "bytes": {
+        "legacy": "\u001a",
+        "app": "\u001a",
+        "kitty": "\u001b[122;5u"
+      }
+    },
+    {
+      "name": "Ctrl+R",
+      "event": {
+        "key": "r",
+        "code": "KeyR",
+        "ctrlKey": true
+      },
+      "bytes": {
+        "legacy": "\u0012",
+        "app": "\u0012",
+        "kitty": "\u001b[114;5u"
+      }
+    },
+    {
+      "name": "Ctrl+L",
+      "event": {
+        "key": "l",
+        "code": "KeyL",
+        "ctrlKey": true
+      },
+      "bytes": {
+        "legacy": "\f",
+        "app": "\f",
+        "kitty": "\u001b[108;5u"
+      }
+    },
+    {
+      "name": "Ctrl+A",
+      "event": {
+        "key": "a",
+        "code": "KeyA",
+        "ctrlKey": true
+      },
+      "bytes": {
+        "legacy": "\u0001",
+        "app": "\u0001",
+        "kitty": "\u001b[97;5u"
+      }
+    },
+    {
+      "name": "Ctrl+E",
+      "event": {
+        "key": "e",
+        "code": "KeyE",
+        "ctrlKey": true
+      },
+      "bytes": {
+        "legacy": "\u0005",
+        "app": "\u0005",
+        "kitty": "\u001b[101;5u"
+      }
+    },
+    {
+      "name": "Ctrl+W",
+      "event": {
+        "key": "w",
+        "code": "KeyW",
+        "ctrlKey": true
+      },
+      "bytes": {
+        "legacy": "\u0017",
+        "app": "\u0017",
+        "kitty": "\u001b[119;5u"
+      }
+    },
+    {
+      "name": "Ctrl+U",
+      "event": {
+        "key": "u",
+        "code": "KeyU",
+        "ctrlKey": true
+      },
+      "bytes": {
+        "legacy": "\u0015",
+        "app": "\u0015",
+        "kitty": "\u001b[117;5u"
+      }
+    },
+    {
+      "name": "PageDown",
+      "event": {
+        "key": "PageDown",
+        "code": "PageDown"
+      },
+      "bytes": {
+        "legacy": "\u001b[6~",
+        "app": "\u001b[6~",
+        "kitty": "\u001b[6~"
+      }
+    },
+    {
+      "name": "Insert",
+      "event": {
+        "key": "Insert",
+        "code": "Insert"
+      },
+      "bytes": {
+        "legacy": "\u001b[2~",
+        "app": "\u001b[2~",
+        "kitty": "\u001b[2~"
+      }
+    },
+    {
+      "name": "| (Shift+Backslash)",
+      "event": {
+        "key": "|",
+        "code": "Backslash",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "|",
+        "app": "|",
+        "kitty": "|"
+      }
+    },
+    {
+      "name": "~ (Shift+Backquote)",
+      "event": {
+        "key": "~",
+        "code": "Backquote",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "~",
+        "app": "~",
+        "kitty": "~"
+      }
+    },
+    {
+      "name": "/",
+      "event": {
+        "key": "/",
+        "code": "Slash"
+      },
+      "bytes": {
+        "legacy": "/",
+        "app": "/",
+        "kitty": "/"
+      }
+    },
+    {
+      "name": "\\",
+      "event": {
+        "key": "\\",
+        "code": "Backslash"
+      },
+      "bytes": {
+        "legacy": "\\",
+        "app": "\\",
+        "kitty": "\\"
+      }
+    },
+    {
+      "name": "-",
+      "event": {
+        "key": "-",
+        "code": "Minus"
+      },
+      "bytes": {
+        "legacy": "-",
+        "app": "-",
+        "kitty": "-"
+      }
+    },
+    {
+      "name": "_ (Shift+Minus)",
+      "event": {
+        "key": "_",
+        "code": "Minus",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "_",
+        "app": "_",
+        "kitty": "_"
+      }
+    },
+    {
+      "name": "`",
+      "event": {
+        "key": "`",
+        "code": "Backquote"
+      },
+      "bytes": {
+        "legacy": "`",
+        "app": "`",
+        "kitty": "`"
+      }
+    },
+    {
+      "name": "'",
+      "event": {
+        "key": "'",
+        "code": "Quote"
+      },
+      "bytes": {
+        "legacy": "'",
+        "app": "'",
+        "kitty": "'"
+      }
+    },
+    {
+      "name": "\" (Shift+Quote)",
+      "event": {
+        "key": "\"",
+        "code": "Quote",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "\"",
+        "app": "\"",
+        "kitty": "\""
+      }
+    },
+    {
+      "name": ": (Shift+Semicolon)",
+      "event": {
+        "key": ":",
+        "code": "Semicolon",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": ":",
+        "app": ":",
+        "kitty": ":"
+      }
+    },
+    {
+      "name": ";",
+      "event": {
+        "key": ";",
+        "code": "Semicolon"
+      },
+      "bytes": {
+        "legacy": ";",
+        "app": ";",
+        "kitty": ";"
+      }
+    },
+    {
+      "name": "< (Shift+Comma)",
+      "event": {
+        "key": "<",
+        "code": "Comma",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "<",
+        "app": "<",
+        "kitty": "<"
+      }
+    },
+    {
+      "name": "> (Shift+Period)",
+      "event": {
+        "key": ">",
+        "code": "Period",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": ">",
+        "app": ">",
+        "kitty": ">"
+      }
+    },
+    {
+      "name": "{ (Shift+BracketLeft)",
+      "event": {
+        "key": "{",
+        "code": "BracketLeft",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "{",
+        "app": "{",
+        "kitty": "{"
+      }
+    },
+    {
+      "name": "} (Shift+BracketRight)",
+      "event": {
+        "key": "}",
+        "code": "BracketRight",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "}",
+        "app": "}",
+        "kitty": "}"
+      }
+    },
+    {
+      "name": "[",
+      "event": {
+        "key": "[",
+        "code": "BracketLeft"
+      },
+      "bytes": {
+        "legacy": "[",
+        "app": "[",
+        "kitty": "["
+      }
+    },
+    {
+      "name": "]",
+      "event": {
+        "key": "]",
+        "code": "BracketRight"
+      },
+      "bytes": {
+        "legacy": "]",
+        "app": "]",
+        "kitty": "]"
+      }
+    },
+    {
+      "name": "( (Shift+9)",
+      "event": {
+        "key": "(",
+        "code": "Digit9",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "(",
+        "app": "(",
+        "kitty": "("
+      }
+    },
+    {
+      "name": ") (Shift+0)",
+      "event": {
+        "key": ")",
+        "code": "Digit0",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": ")",
+        "app": ")",
+        "kitty": ")"
+      }
+    },
+    {
+      "name": "$ (Shift+4)",
+      "event": {
+        "key": "$",
+        "code": "Digit4",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "$",
+        "app": "$",
+        "kitty": "$"
+      }
+    },
+    {
+      "name": "& (Shift+7)",
+      "event": {
+        "key": "&",
+        "code": "Digit7",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "&",
+        "app": "&",
+        "kitty": "&"
+      }
+    },
+    {
+      "name": "* (Shift+8)",
+      "event": {
+        "key": "*",
+        "code": "Digit8",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "*",
+        "app": "*",
+        "kitty": "*"
+      }
+    },
+    {
+      "name": "=",
+      "event": {
+        "key": "=",
+        "code": "Equal"
+      },
+      "bytes": {
+        "legacy": "=",
+        "app": "=",
+        "kitty": "="
+      }
+    },
+    {
+      "name": "y",
+      "event": {
+        "key": "y",
+        "code": "KeyY"
+      },
+      "bytes": {
+        "legacy": "y",
+        "app": "y",
+        "kitty": "y"
+      }
+    },
+    {
+      "name": "n",
+      "event": {
+        "key": "n",
+        "code": "KeyN"
+      },
+      "bytes": {
+        "legacy": "n",
+        "app": "n",
+        "kitty": "n"
+      }
+    },
+    {
+      "name": "1",
+      "event": {
+        "key": "1",
+        "code": "Digit1"
+      },
+      "bytes": {
+        "legacy": "1",
+        "app": "1",
+        "kitty": "1"
+      }
+    },
+    {
+      "name": "2",
+      "event": {
+        "key": "2",
+        "code": "Digit2"
+      },
+      "bytes": {
+        "legacy": "2",
+        "app": "2",
+        "kitty": "2"
+      }
+    },
+    {
+      "name": "3",
+      "event": {
+        "key": "3",
+        "code": "Digit3"
+      },
+      "bytes": {
+        "legacy": "3",
+        "app": "3",
+        "kitty": "3"
+      }
+    },
+    {
+      "name": "Alt+Left",
+      "event": {
+        "key": "ArrowLeft",
+        "code": "ArrowLeft",
+        "altKey": true
+      },
+      "options": {
+        "mac": false
+      },
+      "bytes": {
+        "legacy": "\u001b[1;3D",
+        "app": "\u001b[1;3D",
+        "kitty": "\u001b[1;3D"
+      }
+    },
+    {
+      "name": "Shift+Right",
+      "event": {
+        "key": "ArrowRight",
+        "code": "ArrowRight",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "\u001b[1;2C",
+        "app": "\u001b[1;2C",
+        "kitty": "\u001b[1;2C"
+      }
+    },
+    {
+      "name": "Ctrl+Up",
+      "event": {
+        "key": "ArrowUp",
+        "code": "ArrowUp",
+        "ctrlKey": true
+      },
+      "bytes": {
+        "legacy": "\u001b[1;5A",
+        "app": "\u001b[1;5A",
+        "kitty": "\u001b[1;5A"
+      }
+    },
+    {
+      "name": "Alt+Y",
+      "event": {
+        "key": "y",
+        "code": "KeyY",
+        "altKey": true
+      },
+      "options": {
+        "mac": false
+      },
+      "bytes": {
+        "legacy": "\u001by",
+        "app": "\u001by",
+        "kitty": "\u001b[121;3u"
+      }
+    },
+    {
+      "name": "Shift+Y",
+      "event": {
+        "key": "Y",
+        "code": "KeyY",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "Y",
+        "app": "Y",
+        "kitty": "Y"
+      }
+    },
+    {
+      "name": "Ctrl+Shift+Tab",
+      "event": {
+        "key": "Tab",
+        "code": "Tab",
+        "ctrlKey": true,
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "\u001b[27;6;9~",
+        "app": "\u001b[27;6;9~",
+        "kitty": "\u001b[9;6u"
+      }
+    },
+    {
+      "name": "Alt+Escape",
+      "event": {
+        "key": "Escape",
+        "code": "Escape",
+        "altKey": true
+      },
+      "options": {
+        "mac": false
+      },
+      "bytes": {
+        "legacy": "\u001b\u001b",
+        "app": "\u001b\u001b",
+        "kitty": "\u001b[27;3u"
+      }
+    },
+    {
+      "name": "Shift+Home",
+      "event": {
+        "key": "Home",
+        "code": "Home",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "\u001b[1;2H",
+        "app": "\u001b[1;2H",
+        "kitty": "\u001b[1;2H"
+      }
     }
   ]
 }

@@ -1,69 +1,71 @@
-# 35 · Coding agents' sessions and transcripts
+# 35 · Coding agents' sessions, transcripts and Terminal Advanced Preview
+
+The registry of the coding agents' kinds; which session the agent in a terminal runs; and the preview over its terminal, a curtain that shows the session's transcript as a chat pane does and sends text to the terminal.
 
 ## Context
 
-Agent detection ([25](25-agent-detection.md)) tells which agent runs in a terminal, not which conversation; without that a restore can only continue the directory's latest one ([33](33-workspace-restore.md)). Claude Code, Codex and Antigravity (`agy`) keep each session on disk, named by a UUID: Claude Code a record per running process (`<config dir>/sessions/<pid>.json`) and a transcript under `<config dir>/projects/`, Codex a rollout under `~/.codex/sessions/`, Antigravity a SQLite database per conversation.
+Agent detection ([25](25-agent-detection.md)) tells which agent runs in a terminal, not which conversation: without that, a restore can only continue the directory's latest one ([33](33-workspace-restore.md)), and a long structured answer is read as raw terminal output. The agents keep their sessions in files and databases of their own, whose formats change with their releases and which this product only reads. On the phone the preview is the way to work with a coding agent CLI ([53](53-mobile-pwa.md#the-agents-preview)).
 
-## Goals / non-goals
+## Decisions
 
-Goals: find the session each agent terminal runs without changing the agents' configuration, to resume it once the machine confirms it ([33](33-workspace-restore.md)); a registry row per kind of agent; Claude Code's transcripts mapped on the machine to ACP-shaped events; a conversation view for the chat panes ([37](37-agent-chats.md)).
+### One registry of agent kinds
 
-Non-goals: hooks in the agents' configuration; compressed transcripts.
+A coding agent kind is a row of `backend/shared/agents/kinds.ts`, the one list of the agents: no feature keeps its own list of agent ids, each derives it from the row's fields, so a row is all a new agent needs to appear wherever its fields put it. A new kind follows these rules:
 
-## Design
+- It has a detector manifest of the same id (`backend/features/agents/machine/detect/manifests`); then `make tokens` writes the kinds into `spec/generated/registry.json`, which the web UI reads (`web/src/conversation/kinds.ts`).
+- Its fields decide where it appears: a chat spec makes it one of the chats' agents ([37](37-agent-chats.md)), an agent entry of the AI provider registry ([44](44-ai-providers.md)) and an agent that agent collaboration starts ([47](47-agent-collab.md)); a chat spec's `oneShot` makes it a subscription of the AI assistant ([43](43-ai-assistant.md)), whose isolation tier an ACP agent's sandbox profile must match; `usageProvider`, `usageLimits` and `transcript` place it in AI usage ([29](29-ai-usage.md)); `transcript` also gives it sessions and the preview, which needs a session driver and a transcript parser.
+- The registry's JSON carries only what the UI needs. The chat host's command line, its environment, session metadata and the one-shot's minimum version stay on the machine's and the hub's side (`chatSpec`), never in the JSON.
+- Session ids are lower-case UUIDs (OpenCode's `ses_*` too, through `validSessionIdFor`); a layout leaf holds UUIDs only.
+- `kinds.test.ts` and `web/src/__tests__/settings.test.ts` say what else a new kind is missing.
 
-### Agent kinds (`backend/shared/agents/kinds.ts`)
+### Finding the session without touching the agent
 
-The registry of coding agents, data only: per kind how to start it, set a new session's id, continue the latest or resume by id, its transcript format, usage provider ([29](29-ai-usage.md)) and chat adapter ([37](37-agent-chats.md)). Claude Code, Codex and Antigravity have transcripts and resume by id; Kimi Code and Grok have chats; the rest are only started or detected. `make tokens` writes the kinds into `spec/generated/registry.json`, which the page reads (`web/src/conversation/kinds.ts`); a chat's argv, environment and session metadata stay on the machine. A `{id}` placeholder is replaced only by a lower-case UUID. Adding a kind: [AGENTS.md](../../AGENTS.md) (gotchas).
+The session is found from the agent's own process and files, never by writing hooks into the agents' configurations (`backend/machine/agents`, a driver per format). Sources are tried from the most certain:
 
-### Finding a session (`backend/machine/agents`)
+- Exact signals of the agent's own process are used without a word: the session on the command line, Claude Code's record of its pid, and the session files the process (or a descendant) holds open, read from `/proc` on Linux and libproc on macOS. Codex run in the terminal holds its thread's writer lock from the thread's start, before any rollout exists, and Antigravity's CLI a presence lock for the conversation it shows; without such a lock the heuristics below apply.
+- Confident heuristics are used and shown as correctable: the only root session of the directory made since the process started, when no other terminal runs the same agent there (`start`), and of several sessions one process holds open, the one written last (`recent`).
+- Otherwise the terminal is `ambiguous` and the user chooses. Never a guess for the preview: a heuristic that could name another terminal's session makes the terminal ambiguous rather than wrong.
 
-The `Resolver` (`sessions.ts`, a `SessionDriver` per format in `driver.ts`) answers the session of a terminal's foreground program, or of a bounded set of its descendants, with a source word, reading everything asynchronously:
+Codex in daemon mode (the TUI a client of a `codex app-server` daemon, which holds every thread's lock and rollout) gives no exact signal, so a lone new thread is `start` and anything more is ambiguous. The accepted failure: when another program (an IDE extension, another daemon client) makes the only new session of the directory before the terminal's agent wrote any, `start` names that session, which the curtain says was matched by time and offers to change.
 
-- `argv`: the command line names the session.
-- `pid` (Claude Code): its record, believed only as a regular file of the user's, opened through no link in a directory others cannot write, whose pid and start time match the process.
-- `fd` (Linux; Codex, Antigravity): the session file the process holds open.
-- `start`, `guess`: while no other terminal runs that kind in the directory, the session made there since the process started, the newest of several a `guess`.
+### Choosing a session
 
-A `stamp`, a cheap fingerprint of what resolving reads, tells when to resolve again. `locate(kind, id)` finds a session's files inside the kind's root, the id a lower-case UUID before it reaches a path; `openLocated` opens them through no link, as regular files of the user's with one link and the identity `locate` saw.
+When the machine cannot tell, the user chooses inside the preview curtain, never in a dialog over the terminal, so typing in the terminal goes on. The machine offers the directory's root sessions and those the process holds open, ranked by why. The choice is kept in the node's memory for the agent's process and overrides the heuristics until the process ends or changes, the agent's own process names a session, or a root session of the directory appears that the choice had not seen (a `/new`): the question is asked again only then.
 
-### Sessions in records and leaves
+### Transcripts parsed on the machine
 
-With the agents plugin on (`plugins.agents.enabled`), the hub opens the detect stream ([25](25-agent-detection.md)) asking for sessions; otherwise no session file is read. The detector (`followSession`, `backend/features/agents/machine/detector.ts`) resolves each agent terminal's session again when the stamp, the foreground pid or its command line changes. The hub keeps only a lower-case UUID with a known source, as the terminal record's `agent_session` and `agent_session_source` ([22](22-terminal-protocol.md)).
+Every format is parsed on the machine into bounded ACP-shaped events, the input treated as hostile (oversized lines skipped, text and tool output cut); image bytes are never forwarded, only a placeholder. OpenCode's and Antigravity's databases are read only in a read-only SQLite worker that never blocks the node and opens no file beside them, as AI usage reads them ([29](29-ai-usage.md#other-programs-databases)). Claude Code writes its queue of messages typed while it works into its transcript, so the preview shows that queue read-only (the program owns it); Codex and Antigravity keep theirs in memory, so it cannot be shown.
 
-A terminal leaf of the layout document may hold `session` (never a guess) and `before` (the terminal this one replaced): the restore remembers the one and writes the other ([33](33-workspace-restore.md)), terminal history adopts a snapshot by `before` ([36](36-terminal-history.md)), and a leaf whose quit agent has chats offers **Continue in Chat** (`web/src/plugins/agents`, [37](37-agent-chats.md)). `GET /api/m/{id}/p/agents/resolve` (`backend/features/agents`) confirms that the machine has a session's transcript for a directory, answering with codes, never paths.
+### A curtain over the terminal
 
-### Claude Code's transcripts (`backend/shared/agents/transcript`)
+- The preview is an overlay inside the terminal's host (`web/src/components/terminalPreview`): it never changes the terminal's size, so the program never redraws for it, and `split` keeps the keyboard in the terminal. Its form is kept in the browser's storage only, never in the synced layout.
+- The terminal's host is a stacking context of its own (`isolation: isolate` in `styles/workspace.css`), since a pane is not one: otherwise the curtain's z-index would be the page's and draw it over the app's overlays and other panes' menus.
+- The curtain is marked `data-term-overlay`, so the terminal's pane leaves it the wheel, presses and context menu, and a press starts no terminal selection.
+- What the curtain asks of its client is one injected object (`setTerminalPreviewHost` in `host.ts`), so its modules import no client's store and the Mobile PWA reuses them with its own records, routes and forms.
+- When the agent waits for an answer (`blocked`), the curtain folds to show the terminal.
 
-The parser maps a Claude Code transcript's lines, and the SDK protocol's messages, which share their shapes, to events shaped as ACP v1 `session/update` notifications (`backend/shared/proto/agentproto/transcript.ts`), each from its line alone; the program's state lines make nothing and unknown ones are counted. The chat host's Claude Code adapter reads with it ([37](37-agent-chats.md)); `spec/vectors/transcript/` is the exact specification. Transcripts are parsed as hostile input within bounds, cut text marked `truncated`; no route sends a transcript to the page.
+### Sending to the terminal
 
-### The conversation view (`web/src/conversation`)
+The Send to Terminal bar is the chat composer's field, not a chat: a message goes to the terminal at once whatever the agent does, never queued, steered or sent again, and the agent takes it as it takes typed input. It sends a bracketed paste, waits, and sends Enter separately, checking before each that the terminal is live, writable, attached, not `blocked` and that the screen does not end in a selection list or dialog (`sendToTerminal.ts`, `screenMenu.ts`): there the text would be lost and Enter would pick the selected option (Codex's question near a rate limit switched the model so). A refusal keeps the draft and says why.
 
-`model.ts` reduces events to items (prompts, messages, thoughts, tool calls, the plan, notices, usage), type-checking each event from the machine member by member; `Conversation.tsx` draws them through the sanitizing Markdown component (`web/src/markdown`). The view knows its events only through `ChatSource` (`source.ts`), which the chat panes implement ([37](37-agent-chats.md)).
+### Input history only in memory
 
-## Alternatives considered
+The bar and the chat composer share an input history; what the page sent is held only in the page's memory, never in the browser's storage, since prompts may hold what the user keeps off the disk, and the agents and the chat host already keep the conversation's own prompts (`conversation/inputHistory.ts`).
 
-| Option | Why not |
-| --- | --- |
-| A new kind of layout leaf for an agent's terminal | Everything that knows terminal leaves would need a second path; fields keep the pane a terminal. |
-| Hooks in the agents' configuration | Writes the user's configuration; the process, its record and its transcript tell the session without that. |
-| Parsing transcripts in the hub or the page | Whole files, mostly program state, would cross the connection. |
-| A path in the browser's request | A kind and a UUID name only a transcript inside the kind's own root. |
-| Resuming a guessed or unconfirmed session | A guess may be another terminal's, and every client of the machine writes the layout. |
+### Switching between the terminal and a chat
 
-## Failure modes
+Switching a CLI session to a chat first makes the agent exit by its own `/exit`, and imports the session only once the machine reports the agent gone, so two processes never write one session. Enter is sent apart from the command, since in the same write or close behind it is a new line to these programs (Codex's paste-burst detection, Claude Code's pasted chunk), not a submit; nothing is typed into a selection list or dialog, or once the terminal's foreground is no longer the agent (`web/src/plugins/agents/switchToChat.ts`).
 
-- **No transcript yet** (before the first prompt) → no session; a restore continues the directory's latest conversation.
-- **A child session** (`CLAUDE_CODE_CHILD_SESSION`) → no files; the agent strips the marker from what its terminals inherit ([21](21-terminal-core.md)).
-- **macOS** → no environment or open files of a process are read: no `fd` source, and a Claude Code with its own `CLAUDE_CONFIG_DIR` is not found.
-- **Compressed or hard-linked transcripts** → `compressed`, `not_found`.
+### Switch Agent Preview Layout's key
 
-## Security
+Cmd+Shift+V by default only in the desktop app on macOS, VS Code's key for a preview: Cmd keys never reach a terminal's program. Windows and Linux have no default, since Ctrl+Shift+V is their terminals' paste, nor do browsers, which keep it.
 
-While the plugin is on, a session id and its source word leave the machine per agent terminal, and a `resolve` returns only a code; no conversation is sent. A session is named only by a kind and a UUID, checked on the hub and the machine, and its transcript is opened inside the kind's root through no link and parsed within bounds. See [SECURITY.md](../../SECURITY.md) (coding agents' sessions, agent detection).
+### Non-goals
 
-## Testing
+Writing hooks into agents' configurations, streaming image bytes into the preview, and syncing the curtain's layout across machines.
 
-- `backend/shared/agents/kinds.test.ts` (the registry against manifests, settings and the generated JSON); `backend/machine/agents/sessions.test.ts` (sources, refused records, guesses, `locate`), also on Linux in a container.
-- `backend/features/agents/machine/detector.test.ts`, `backend/features/terminals/sessions.test.ts`, `backend/features/agents/*.test.ts`: sessions in records and events, the resolve route.
-- `spec/vectors/transcript/`, run by `backend/shared/agents/transcript/transcript.test.ts` and `web/src/__tests__/transcriptVectors.test.ts`; `spec/vectors/layout/agent-leaves.json`; `web/src/__tests__/agent*.test.ts(x)`, `conversation*.test.ts(x)`.
+## Invariants
+
+- No preview is shown for a session that is only guessed; an ambiguous terminal reads no transcript until one is chosen.
+- A session id reaches a path or a command only after validation for its kind, and a transcript is opened only as a regular file of the user's own inside the kind's session root.
+- Nothing is typed into a terminal whose screen ends in a selection list or dialog.

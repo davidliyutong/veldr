@@ -1,7 +1,7 @@
 // Which addresses a text of another origin (a document, a program's output)
 // may make the page open. Both Markdown links and terminal links pass here.
 
-import { desktopShell } from '../shell';
+import { APP_SLUG } from '../brand';
 
 // Browsers drop tabs, newlines and other controls from a URL before reading
 // it (`java\nscript:` is `javascript:`), so the text is read cleaned the
@@ -26,40 +26,30 @@ export function isLoopbackName(hostname: string): boolean {
   );
 }
 
-/** Whether a URL's host name is an unspecified wildcard bind address
- * (`0.0.0.0`, `[::]`, or IPv4-mapped `[::ffff:0:0]`), which browsers on
- * Linux/macOS route to local loopback services. */
-function isUnspecifiedHost(hostname: string): boolean {
-  const h = normalizeHost(hostname);
-  return h === '0.0.0.0' || h === '[::]' || h === '[::ffff:0:0]';
-}
-
 /** The port a URL leads to: its own, else its scheme's. */
 const portOf = (u: { port: string; protocol: string }): string => u.port || (u.protocol === 'https:' ? '443' : '80');
 
 /** Where a page is: `location`'s fields that tell. */
 export type PageAddress = Pick<Location, 'origin' | 'hostname' | 'port' | 'protocol'>;
 
-/** Whether u leads to the server of the page itself: the page's origin
- * (including trailing-dot FQDN spellings), or, in the desktop app (which
- * intercepts https://<slug>.localhost and listens on no TCP port), that exact
- * host under any scheme and port (matching desktop/src/policy.ts leadsToHub);
- * or, with a browser page on a loopback host, any loopback or unspecified
- * (`0.0.0.0`, `[::]`) host with the page's port under either scheme. The CLI
- * hub answers under every name of its computer's loopback (`127.0.0.1` for a
- * page on `localhost`, and the reverse), so the other name is the UI's own
- * routes again, only as another origin. A page on any other host knows nothing
- * of the kind: its `localhost` is the viewer's computer. */
-export function isOwnAddress(u: URL, page: PageAddress | undefined = globalThis.location, desktop: boolean = !!desktopShell): boolean {
+/** The desktop app's own host: its windows' origin `https://<slug>.localhost`,
+ * and below it remote hubs' windows and isolated VS Code views. The shell
+ * intercepts it in every session; no program of a machine is ever there. */
+const APP_HOST = `${APP_SLUG}.localhost`;
+
+/** Whether u leads to the app itself: the page's origin (including
+ * trailing-dot spellings), or `<slug>.localhost` or a name below it under
+ * any scheme and port, which the desktop shell answers. No hub listens on
+ * a loopback port for pages: every other loopback address is another
+ * program's. The same rule as the desktop shell's (desktop/src/policy.ts
+ * leadsToHub) and the hub's (backend/kernel/webapps/url.ts isHubAddress),
+ * run against spec/vectors/app-address.json. */
+export function isOwnAddress(u: URL, page: PageAddress | undefined = globalThis.location): boolean {
+  const targetHost = normalizeHost(u.hostname);
+  if (targetHost === APP_HOST || targetHost.endsWith(`.${APP_HOST}`)) return true;
   if (!page) return false;
   if (u.origin === page.origin) return true;
-  const pageHost = normalizeHost(page.hostname);
-  const targetHost = normalizeHost(u.hostname);
-  if (u.protocol === page.protocol && targetHost === pageHost && portOf(u) === portOf(page)) return true;
-  if (desktop && pageHost.endsWith('.localhost')) {
-    return targetHost === pageHost;
-  }
-  return isLoopbackName(pageHost) && (isLoopbackName(targetHost) || isUnspecifiedHost(targetHost)) && portOf(u) === portOf(page);
+  return u.protocol === page.protocol && targetHost === normalizeHost(page.hostname) && portOf(u) === portOf(page);
 }
 
 /** The URL as the browser will resolve it, when it is an absolute `http://`

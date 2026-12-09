@@ -199,3 +199,60 @@ test('a step that leaves safeStorage alone: its keys for this launch, copies eac
   assert.deepEqual(calls, { encrypt: 0, decrypt: 0 });
   await assert.rejects(stat(join(d, UNLOCK_FILE)));
 });
+
+test('load() without a sealed vault-unlock.json never invokes prepare or safeStorage; re-reads after migration', async (t) => {
+  const d = await dir();
+  t.after(() => rm(d, { recursive: true, force: true }));
+  const { safe, calls } = fakeSafe();
+  let availableCalls = 0;
+  let prepareCalls = 0;
+  const watched: SafeStorage = {
+    isEncryptionAvailable: () => (availableCalls++, safe.isEncryptionAvailable()),
+    encryptString: (s) => safe.encryptString(s),
+    decryptString: (b) => safe.decryptString(b),
+  };
+  const store = unlockStore(d, watched, {
+    prepare: async () => {
+      prepareCalls++;
+      return { use: true };
+    },
+  });
+
+  // 1. Missing file: zero prepare, zero safeStorage calls.
+  assert.equal(await store.load(), null);
+  assert.equal(prepareCalls, 0);
+  assert.equal(availableCalls, 0);
+  assert.deepEqual(calls, { encrypt: 0, decrypt: 0 });
+
+  // 2. File without sealed ciphertext: zero prepare, zero safeStorage calls.
+  const file = join(d, UNLOCK_FILE);
+  await writeFile(file, JSON.stringify({ v: 1, install: 'install-0123456789ab' }));
+  assert.equal(await store.load(), null);
+  assert.equal(prepareCalls, 0);
+  assert.equal(availableCalls, 0);
+  assert.deepEqual(calls, { encrypt: 0, decrypt: 0 });
+
+  // 3. Existing sealed file whose ciphertext is re-sealed by prepare() during migration:
+  // load() triggers prepare() once, then re-reads and decrypts the migrated ciphertext.
+  const freshSecret = Buffer.alloc(32, 0x42);
+  await writeFile(file, JSON.stringify({ v: 1, install: 'install-0123456789ab', secret: Buffer.from('old-key').toString('base64') }));
+  const migrated = unlockStore(d, watched, {
+    prepare: async () => {
+      prepareCalls++;
+      await writeFile(
+        file,
+        JSON.stringify({
+          v: 1,
+          install: 'install-0123456789ab',
+          secret: safe.encryptString(freshSecret.toString('base64url')).toString('base64'),
+        }),
+      );
+      return { use: true };
+    },
+  });
+  const got = await migrated.load();
+  assert.deepEqual(got, { install: 'install-0123456789ab', secret: freshSecret });
+  assert.equal(prepareCalls, 1);
+  assert.equal(availableCalls, 1);
+  assert.equal(calls.decrypt, 1);
+});

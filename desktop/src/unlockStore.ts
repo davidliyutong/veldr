@@ -158,9 +158,18 @@ export function unlockStore(dir: string, safe: SafeStorage, options: StoreOption
       return p.use ? safeAvailable() : !!p.keys;
     },
     async load() {
+      if (prepared) {
+        const p = await prepared;
+        if (!p.use) return held(p);
+      }
+      // Check the file first: without a sealed secret on disk there is nothing
+      // to decrypt, so neither prepare() nor safeStorage is touched.
+      const peek = await readUnlockFile(file);
+      if (!peek.install || !peek.sealed) return null;
       const p = await ready();
       if (!p.use) return held(p);
       if (!safeAvailable()) return null;
+      // Re-read after ready() in case keychain migration re-sealed the file.
       const { install, secret } = await read();
       return install && secret ? { install, secret } : null;
     },

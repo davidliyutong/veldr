@@ -14,17 +14,17 @@
 // lines known not to be conversation, and counts what it could not read
 // (unknown) without forwarding it. A line is read as hostile (it holds what
 // the agent read): checked whole, decoded only in the members needed.
+import { createHash } from 'node:crypto';
 import { RE2JS } from 're2js';
-import { trimSpace } from '#shared/lib/gostrings.ts';
-import { Notice, Transcript, Turn } from '#shared/proto/agentproto/index.ts';
+import { Notice, QueueOp, Transcript, Turn, type TranscriptEvent } from '#shared/proto/agentproto/index.ts';
 import { MAX_BLOCKS, MAX_ITEMS, MAX_TITLE, cutMiddle, cutText, imageBlock, setMeta, type LineOut, type Obj } from './events.ts';
 import { elements, member, memberString, pick, unquote, valid, wellFormed } from './json.ts';
 
-// ---- the members of a line, typed as Go's decoder reads them ----
+// ---- the members of a line, each of its type ----
 
-/** A member's raw value read as Go reads it into a field: undefined or null
- * is the field's zero value; a value of another type fails the decode
- * (WRONG). */
+/** A member's raw value read as a field of its type: undefined or null is
+ * the type's empty value ("", false, null); a value of another type fails
+ * the decode (WRONG). */
 const WRONG = Symbol('wrong');
 type Field<T> = T | typeof WRONG;
 type Value = string | { decoded: unknown };
@@ -52,7 +52,7 @@ function bool(v: Value | undefined): Field<boolean> {
   return v === 'true' ? true : WRONG;
 }
 
-/** An integer as Go reads one into an int64: integer syntax only. */
+/** An integer: integer syntax only. */
 function int(v: Value | undefined): Field<number | null> {
   if (!present(v)) return null;
   if (typeof v === 'string') return /^-?\d+$/.test(v) ? Number(v) : WRONG;
@@ -77,7 +77,7 @@ function array(v: Value, limit: number, fn: (v: Value) => boolean): { more: bool
 }
 
 /** Reads fields from a decoded object strictly: any of the wrong type
- * makes the whole decode fail, as Go's json.Unmarshal into a struct. */
+ * makes the whole decode fail. */
 class Strict {
   failed = false;
   private readonly m: Members;
@@ -111,8 +111,8 @@ class Strict {
   }
 }
 
-/** Reads fields leniently: one of the wrong type is its zero value, as
- * Go's json.Unmarshal fills the others when the error is ignored. */
+/** Reads fields leniently: one of the wrong type is its empty value, the
+ * others are read. */
 class Lenient {
   private readonly m: Members | null;
   constructor(m: Members | null) {
@@ -155,7 +155,7 @@ interface Block {
   isError: boolean;
 }
 
-/** A block as Go decodes one; null when raw is no block (not valid JSON, a
+/** A block, read strictly; null when raw is no block (not valid JSON, a
  * member of the wrong type). */
 function blockOf(raw: Value): Block | null {
   const m = obj(raw, 'type', 'text', 'thinking', 'id', 'name', 'input', 'tool_use_id', 'content', 'is_error');
@@ -175,7 +175,7 @@ function blockOf(raw: Value): Block | null {
   return s.failed ? null : b;
 }
 
-/** A string value as Go decodes one into a string; null when it is none. */
+/** A string value; null when it is none or of another type. */
 function jsonString(v: Value | undefined): string | null {
   if (!present(v)) return null;
   const t = str(v);
@@ -201,19 +201,22 @@ export function parseClaude(line: string, o: LineOut): void {
       const s = new Strict(m);
       const t = s.str('aiTitle') + s.str('summary') + s.str('customTitle');
       if (s.failed) return;
-      o.title = trimSpace(t);
+      o.title = t.trim();
       o.custom = typ === 'custom-title';
       return;
     }
     case 'attachment':
       claudeAttachment(line, o);
       return;
+    case 'queue-operation':
+      claudeQueue(line, o);
+      return;
     case '':
       // No object with a type: a line that could not be read.
       if (member(line, 'type') === null) o.unknown++;
       return;
     default:
-      // The program's own state (mode, api-request, queue-operation,
+      // The program's own state (mode, api-request,
       // file-history-snapshot, last-prompt, cost-state, …), and kinds of
       // lines newer versions add: no conversation.
       return;
@@ -293,7 +296,7 @@ const LINE_FIELDS = [
   'compactMetadata',
 ];
 
-/** A conversation line as Go decodes it; null when it is not one. */
+/** A conversation line, read strictly; null when it is not one. */
 function lineOf(m: Members): Line | null {
   const s = new Strict(m);
   const msg = s.obj('message', 'id', 'model', 'content', 'stop_reason', 'usage');
@@ -436,7 +439,7 @@ function claudePromptText(s: string, begins: boolean, o: LineOut): void {
     o.turn(Turn.End, 'cancelled');
     return;
   }
-  if (trimSpace(s) === '') return;
+  if (s.trim() === '') return;
   if (begins) o.turn(Turn.Start);
   o.user([o.textBlock(s)]);
 }
@@ -504,6 +507,58 @@ function claudeAttachment(line: string, o: LineOut): void {
   o.user(prompt);
 }
 
+/** An entry of Claude Code's queue that is the program's own: text that
+ * begins with a tag (a task's notification, another agent's or session's
+ * message, context a hook added), which the user's typing does not. */
+const PROGRAM_ENTRY = /^<[a-z][a-z0-9_-]*[\s>]/;
+
+/** The key of a queue entry's text (Transcript.Queue). */
+const queueKey = (s: string): string => createHash('sha256').update(s).digest('hex').slice(0, 16);
+
+/** A line of Claude Code's queue of the messages sent while it works (a
+ * queue-operation line): enqueue adds an entry at the end (its text, or none
+ * for one of images alone); dequeue takes the first as the next turn's
+ * prompt, whose user line follows; remove takes the entry of its text into
+ * the running turn (absorbed_mid_turn, a queued_command attachment follows)
+ * or as delivered to the agent; popAll puts every entry back into the
+ * input. The entries are the program's too (task notifications, other
+ * agents' messages): every one is told, so a reader's dequeue takes the
+ * entry that was first and a removal names its entry by the key of its
+ * text; only the user's carry the text. */
+function claudeQueue(line: string, o: LineOut): void {
+  if (!valid(line)) return;
+  const m = pick(line, 'operation', 'content', 'timestamp');
+  if (!m) return;
+  const l = new Lenient(m);
+  o.setTime(l.str('timestamp'));
+  const text = l.str('content');
+  const ev: TranscriptEvent = { t: Transcript.Queue, state: '' };
+  switch (l.str('operation')) {
+    case 'enqueue':
+      ev.state = QueueOp.Enqueue;
+      if (text !== '') {
+        ev.key = queueKey(text);
+        if (!PROGRAM_ENTRY.test(text.trimStart().slice(0, 64))) ev.content = [o.textBlock(text)];
+      }
+      break;
+    case 'dequeue':
+      ev.state = QueueOp.Dequeue;
+      break;
+    case 'remove':
+      if (text === '') return;
+      ev.state = QueueOp.Remove;
+      ev.key = queueKey(text);
+      break;
+    case 'popAll':
+      ev.state = QueueOp.Clear;
+      break;
+    default:
+      // An operation of a newer version: the program's own state.
+      return;
+  }
+  o.add(ev);
+}
+
 /** The text between <tag> and </tag> in s; null when s has no such tag. */
 function tagged(s: string, tag: string): string | null {
   const i = s.indexOf(`<${tag}>`);
@@ -517,14 +572,14 @@ function tagged(s: string, tag: string): string | null {
  * output, from the text Claude Code records for it; false when the text is
  * no such record. */
 function commandNotice(s: string, o: LineOut): boolean {
-  const t = trimSpace(s);
+  const t = s.trim();
   if (!t.startsWith('<command-') && !t.startsWith('<local-command-') && !t.startsWith('<bash-')) return false;
   const params: Obj = {};
   const name = tagged(t, 'command-name');
   if (name !== null) {
-    params.name = trimSpace(name);
+    params.name = name.trim();
     const args = tagged(t, 'command-args') ?? '';
-    if (trimSpace(args) !== '') params.args = o.text(trimSpace(args))[0];
+    if (args.trim() !== '') params.args = o.text(args.trim())[0];
   }
   const cmd = tagged(t, 'bash-input');
   if (cmd !== null) {
@@ -535,7 +590,7 @@ function commandNotice(s: string, o: LineOut): boolean {
   let clipped = false;
   for (const tag of ['local-command-stdout', 'local-command-stderr', 'bash-stdout', 'bash-stderr']) {
     const x = tagged(t, tag);
-    if (x !== null && trimSpace(x) !== '') {
+    if (x !== null && x.trim() !== '') {
       const [head, cut] = cutText(x, o.lim.text * 4);
       clipped ||= cut;
       out.push(plain(head));
@@ -738,7 +793,7 @@ function claudeTitle(name: string, input: Obj): string {
     Agent: ['description'],
   };
   for (const k of Object.hasOwn(keys, name) ? keys[name] : []) {
-    const s = trimSpace(sval(input[k]));
+    const s = sval(input[k]).trim();
     if (s !== '') return cutText(s, MAX_TITLE)[0];
   }
   return name;
@@ -802,7 +857,7 @@ function claudeInputContent(name: string, input: Obj, u: Obj, o: LineOut): Obj[]
       if (typeof input.content === 'string' && path !== '') return [o.diff(u, path, '', input.content, false)];
       break;
     case 'ExitPlanMode':
-      if (typeof input.plan === 'string' && trimSpace(input.plan) !== '') return [{ type: 'content', content: o.textBlock(input.plan) }];
+      if (typeof input.plan === 'string' && input.plan.trim() !== '') return [{ type: 'content', content: o.textBlock(input.plan) }];
       break;
   }
   return undefined;
@@ -850,6 +905,49 @@ function resultText(raw: Value | undefined): [string, number] {
   return [texts.join('\n'), images];
 }
 
+/** The most lines of an edit's hunks taken from its structuredPatch. */
+const MAX_PATCH_LINES = 20_000;
+
+/** An edit's structuredPatch (Claude Code's toolUseResult: hunks of
+ * {oldStart, oldLines, newStart, newLines, lines}) as a unified patch,
+ * whose hunk headers number the lines of the file; '' when there is none
+ * or any of it is not that shape. */
+function structuredPatch(v: Value | undefined): string {
+  if (!present(v)) return '';
+  const out: string[] = [];
+  let lines = 0;
+  let bad = false;
+  const r = array(v!, MAX_ITEMS, (h) => {
+    const m = obj(h, 'oldStart', 'oldLines', 'newStart', 'newLines', 'lines');
+    if (!m || m === WRONG) return !(bad = true);
+    const s = new Strict(m);
+    const nums = [s.int('oldStart'), s.int('oldLines'), s.int('newStart'), s.int('newLines')];
+    const body = s.raw('lines');
+    if (s.failed || nums.some((n) => n === null || n < 0) || !present(body)) return !(bad = true);
+    const hunk: string[] = [`@@ -${nums[0]},${nums[1]} +${nums[2]},${nums[3]} @@`];
+    const ok = array(body!, MAX_PATCH_LINES - lines, (l) => {
+      const t = str(l);
+      if (t === WRONG || !/^[ +\-\\]/.test(t) || t.includes('\n')) return !(bad = true);
+      hunk.push(t);
+      return true;
+    });
+    if (!ok.ok || bad) return !(bad = true);
+    lines += hunk.length - 1;
+    out.push(...hunk);
+    return lines < MAX_PATCH_LINES;
+  });
+  return bad || !r.ok ? '' : out.join('\n');
+}
+
+/** A diff with its patch: the lines of the file it numbers. */
+function withPatch(d: Obj, u: Obj, patch: string, o: LineOut): Obj {
+  if (patch === '') return d;
+  const [text, cut] = o.text(patch);
+  d.patch = { format: 'unified', text };
+  if (cut) setMeta(u, 'truncated', true);
+  return d;
+}
+
 /** An error result's text without Claude Code's tags. */
 const toolError = (s: string): string => tagged(s, 'tool_use_error') ?? s;
 
@@ -883,6 +981,7 @@ function claudeToolResult(b: Block, res: Value | undefined, o: LineOut): void {
     'interrupted',
     'isImage',
     'exitCode',
+    'structuredPatch',
   );
   const r = new Lenient(members === WRONG ? null : members);
   const textOf = (k: string): string | null => jsonString(r.raw(k));
@@ -896,9 +995,12 @@ function claudeToolResult(b: Block, res: Value | undefined, o: LineOut): void {
     const [report, n] = resultText(r.raw('content'));
     if (report !== '' || n > 0) [text, images] = [report, n];
   } else if (r.has('oldString') || r.has('newString')) {
-    content = [o.diff(u, textOf('filePath') ?? '', textOf('oldString') ?? '', textOf('newString') ?? '', true)];
+    // With the hunks Claude Code made of it, the file's lines are known.
+    const d = o.diff(u, textOf('filePath') ?? '', textOf('oldString') ?? '', textOf('newString') ?? '', true);
+    content = [withPatch(d, u, structuredPatch(r.raw('structuredPatch')), o)];
   } else if (r.has('edits')) {
     const path = textOf('filePath') ?? '';
+    const patch = structuredPatch(r.raw('structuredPatch'));
     const diffs: Obj[] = [];
     array(r.raw('edits')!, MAX_ITEMS, (v) => {
       const m = obj(v, 'old_string', 'new_string');
@@ -906,7 +1008,9 @@ function claudeToolResult(b: Block, res: Value | undefined, o: LineOut): void {
       diffs.push(o.diff(u, path, e.str('old_string'), e.str('new_string'), true));
       return true;
     });
-    if (diffs.length > 0) content = diffs;
+    // The edits' hunks together, numbered as in the file, else each edit.
+    if (patch !== '' && path !== '') content = [withPatch({ type: 'diff', path }, u, patch, o)];
+    else if (diffs.length > 0) content = diffs;
   } else if (r.has('file')) {
     const file = r.obj('file', 'filePath', 'numLines', 'startLine');
     if (r.str('type') === 'image') content = [{ type: 'content', content: imageBlock() }];
@@ -964,8 +1068,8 @@ export function plain(s: string): string {
 }
 
 /** The exit code an error result states: Claude Code's "Exit code N", and
- * "Exit code: N" and "Process exited with code N" (RE2, as the Go agent
- * reads it: \s is ASCII space, $ ends a line only at "\n"). */
+ * "Exit code: N" and "Process exited with code N" (RE2: \s is ASCII space,
+ * $ ends a line only at "\n"). */
 const EXIT_CODE = RE2JS.compile('(?m)^(?:Error: )?(?:Exit code:? |Process exited with code )(-?\\d+)\\s*$');
 
 /** The exit code the first lines of a command's output state; null for

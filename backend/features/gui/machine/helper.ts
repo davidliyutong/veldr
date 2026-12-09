@@ -1,9 +1,9 @@
-// The GUI helper (scripts/gui-helper): the native part of program windows
+// The GUI helper (native/gui-helper): the native part of program windows
 // on Linux machines, one static executable per architecture that the
 // machine build carries. This module puts it on the machine (extracted
 // into the instance's data directory, checked by its digest before each
 // start), runs its commands and speaks its window manager's protocol
-// (scripts/gui-helper/src/proto.zig): over its stdin and stdout, each
+// (native/gui-helper/src/proto.zig): over its stdin and stdout, each
 // message [u32 little-endian n][u8 type][n-1 bytes], numbers little-endian.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -21,7 +21,7 @@ export interface Carried {
   digest: string;
 }
 
-/** Messages to the helper. */
+/** Messages to the helper (native/gui-helper/src/proto.zig). */
 export const In = {
   Focus: 1,
   Close: 2,
@@ -33,9 +33,20 @@ export const In = {
   Capture: 8,
   VideoClose: 9,
   Encoder: 10,
+  /** Sets the X11 CLIPBOARD selection: [u32 nonzero seq][u32 len][utf8 bytes]. */
+  ClipboardSet: 11,
+  /** Requests the current X11 CLIPBOARD selection: [u32 nonzero seq]. */
+  ClipboardRequest: 12,
+  /** Maps a transient X11 keycode to a KeySym via ChangeKeyboardMapping: [u8 keycode][u32 keysym]. */
+  KeySymMap: 13,
+  /** Starts a stream's encoder: [u32 stream][u16 w][u16 h][u8 nkinds][kinds[2]],
+   * optionally [u8 n][CUDA_VISIBLE_DEVICES for it] and then [u8 the minor
+   * of the render node VA-API tries first]. Out.VideoReady answers once it
+   * runs or failed; batches go on meanwhile. */
+  VideoOpen: 14,
 } as const;
 
-/** Messages of the helper. */
+/** Messages of the helper (native/gui-helper/src/proto.zig). */
 export const Out = {
   Ready: 1,
   Window: 2,
@@ -46,6 +57,26 @@ export const Out = {
   Cursor: 7,
   Frame: 8,
   BatchDone: 9,
+  /** X11 CLIPBOARD selection change (XFIXES) or reply to ClipboardRequest:
+   * [u32 seq][u32 ownerWin][u32 len][utf8 bytes]. */
+  Clipboard: 10,
+  /** External X11 MappingNotify invalidated transient keycode mappings:
+   * optional [u8 freeCount][u8... freeKeycodes]. */
+  KeymapReset: 11,
+  /** A stream's encoder started, or not: [u32 stream][u8 ok][u8 n, name]
+   * [u16 coded w][u16 coded h][u16 n, error]. */
+  VideoReady: 12,
+} as const;
+
+/** Capability bits advertised in Out.Ready's optional trailing u32 field, at
+ * startup and after Unicode availability changes
+ * (older GUI helper builds send the 5-byte Ready without caps,
+ * decoded as caps = 0). */
+export const HelperCaps = {
+  /** Helper implements X11 CLIPBOARD selection and XFIXES notifications. */
+  Clipboard: 1 << 0,
+  /** Helper implements In.KeySymMap (XChangeKeyboardMapping) for transient Unicode KeySyms. */
+  UnicodeKeymap: 1 << 1,
 } as const;
 
 /** Frame encodings (agentproto's GUIEnc; 0: nothing to send). */
@@ -55,11 +86,15 @@ export const Enc = { None: 0, JPEG: 1, PNG: 2, Video: 3, VideoKey: 4 } as const;
 const KIND: Record<string, number> = { avc1: 1, vp8: 2 };
 
 /** The bytes of one capture job (proto.zig job_len). */
-export const JOB_LEN = 29;
+export const JOB_LEN = 26;
 /** The most jobs of one batch (proto.zig max_jobs). */
 export const MAX_JOBS = 1024;
 /** The most pixels of one batch (proto.zig max_batch_pixels). */
 export const MAX_BATCH_PIXELS = 256 << 20;
+/** Max UTF-8 bytes of one X11 CLIPBOARD payload (fits inside viewerMessageBytes=64 KiB JSON). */
+export const MAX_CLIPBOARD_BYTES = 48 << 10;
+/** Max transient keycode slots advertised by the helper. */
+export const MAX_FREE_KEYCODES = 64;
 /** The longest message the helper takes. */
 export const MAX_IN = 1 << 20;
 /** The longest message the helper sends: a frame of a whole window. */
@@ -76,11 +111,10 @@ export interface Job {
   seq: number;
   /** Enc.JPEG, Enc.PNG or Enc.Video. */
   enc: number;
-  /** Video: the stream, whether to make a key frame, and the kinds of a
-   * stream that starts with this frame (none: the stream runs). */
+  /** Video: the stream (opened by In.VideoOpen), whether to make a key
+   * frame. */
   stream?: number;
   key?: boolean;
-  kinds?: string[];
 }
 
 export function encodeJobs(jobs: readonly Job[]): Buffer {
@@ -99,11 +133,37 @@ export function encodeJobs(jobs: readonly Job[]): Buffer {
     b[o + 20] = j.enc;
     b.writeUInt32LE((j.stream ?? 0) >>> 0, o + 21);
     b[o + 25] = j.key ? 1 : 0;
-    const kinds = (j.kinds ?? []).map((k) => KIND[k]).filter((k): k is number => k !== undefined);
-    b[o + 26] = kinds.length;
-    kinds.slice(0, 2).forEach((k, n) => (b[o + 27 + n] = k));
   });
   return b;
+}
+
+/** What an encoder may be told of the GPUs it uses (CUDA_VISIBLE_DEVICES:
+ * UUIDs, comma-separated; proto.zig checks the same). */
+const CUDA_DEVICES = /^[A-Za-z0-9,-]{1,255}$/;
+
+/** Whether minor is a render node's (/dev/dri/renderD128 to 255). */
+export const isRenderMinor = (minor: number) => Number.isInteger(minor) && minor >= 128 && minor <= 255;
+
+/** Starts the encoder of stream for a w×h window, of the first of kinds it
+ * makes, on the NVIDIA GPUs gpus names ('': any), VA-API first on render
+ * node render (0: the first that encodes). */
+export function videoOpen(stream: number, w: number, h: number, kinds: readonly string[], gpus = '', render = 0): Buffer {
+  const ks = kinds.map((k) => KIND[k]).filter((k): k is number => k !== undefined);
+  if (ks.length === 0) throw new Error('gui: no stream kind to open');
+  const dev = CUDA_DEVICES.test(gpus) ? Buffer.from(gpus) : Buffer.alloc(0);
+  const node = isRenderMinor(render) ? render : 0;
+  const b = Buffer.alloc(11 + (dev.length || node ? 1 + dev.length : 0) + (node ? 1 : 0));
+  b.writeUInt32LE(stream >>> 0, 0);
+  b.writeUInt16LE(w, 4);
+  b.writeUInt16LE(h, 6);
+  b[8] = Math.min(ks.length, 2);
+  ks.slice(0, 2).forEach((k, n) => (b[9 + n] = k));
+  if (dev.length || node) {
+    b[11] = dev.length;
+    dev.copy(b, 12);
+  }
+  if (node) b[12 + dev.length] = node;
+  return message(In.VideoOpen, b);
 }
 
 /** One message to the helper. */
@@ -138,7 +198,7 @@ export class HelperInput {
       }
       return;
     }
-    if (b[4]! <= In.Release) this.pointer = undefined;
+    if (b[4]! <= In.Release || b[4] === In.KeySymMap) this.pointer = undefined;
     if (this.pipe.writableLength + b.length > 2 * MAX_IN) {
       this.close();
       this.full();
@@ -167,6 +227,12 @@ const u32s = (...v: number[]) => {
   return b;
 };
 
+const u32u = (...v: number[]) => {
+  const b = Buffer.alloc(v.length * 4);
+  v.forEach((x, i) => b.writeUInt32LE(x >>> 0, i * 4));
+  return b;
+};
+
 /** The input messages (the window manager's commands of the controller). */
 export const input = {
   focus: (win: number) => message(In.Focus, u32s(win)),
@@ -178,6 +244,18 @@ export const input = {
   key: (win: number, keycode: number, down: boolean) =>
     message(In.Key, Buffer.concat([u32s(win), Buffer.from([keycode & 0xff, down ? 1 : 0])])),
   release: () => message(In.Release),
+  clipboardSet: (seq: number, text: string) => {
+    const data = Buffer.from(text, 'utf8');
+    if (data.length > MAX_CLIPBOARD_BYTES) throw new Error(`gui: clipboard payload of ${data.length} bytes exceeds limit`);
+    return message(In.ClipboardSet, Buffer.concat([u32u(seq, data.length), data]));
+  },
+  clipboardRequest: (seq: number) => message(In.ClipboardRequest, u32u(seq)),
+  keysymMap: (keycode: number, keysym: number) => {
+    const b = Buffer.alloc(5);
+    b[0] = keycode & 0xff;
+    b.writeUInt32LE(keysym >>> 0, 1);
+    return message(In.KeySymMap, b);
+  },
 };
 
 // What the helper says.
@@ -206,15 +284,30 @@ export interface HFrame {
   captureUs: number;
   encodeUs: number;
   stream: number;
-  /** A stream this frame started: the encoder's name, the WebCodecs codec
-   * and the coded size. */
-  started?: { name: string; codec: string; w: number; h: number };
   error: string;
   data: Buffer;
 }
 
+export interface HVideoReady {
+  t: typeof Out.VideoReady;
+  stream: number;
+  ok: boolean;
+  /** The encoder's name and coded size, or why it did not start. */
+  name: string;
+  w: number;
+  h: number;
+  error: string;
+}
+
+export interface HClipboard {
+  t: typeof Out.Clipboard;
+  seq: number;
+  owner: number;
+  text: string;
+}
+
 export type HelperMessage =
-  | { t: typeof Out.Ready; shm: boolean; width: number; height: number }
+  | { t: typeof Out.Ready; shm: boolean; width: number; height: number; caps: number; freeKeycodes: number[] }
   | HWindow
   | { t: typeof Out.Gone; id: number }
   | { t: typeof Out.Layer; id: number; owner: number; x: number; y: number; w: number; h: number }
@@ -222,7 +315,10 @@ export type HelperMessage =
   | { t: typeof Out.Damage; rects: Array<{ drawable: number; x: number; y: number; w: number; h: number }> }
   | { t: typeof Out.Cursor; xhot: number; yhot: number; png: Buffer }
   | HFrame
-  | { t: typeof Out.BatchDone };
+  | { t: typeof Out.BatchDone }
+  | HClipboard
+  | { t: typeof Out.KeymapReset; freeKeycodes: number[] }
+  | HVideoReady;
 
 const utf8 = new TextDecoder();
 
@@ -238,9 +334,28 @@ export function decode(type: number, p: Buffer): HelperMessage {
   const u32 = () => (need(4), (o += 4), p.readUInt32LE(o - 4));
   const i32 = () => (need(4), (o += 4), p.readInt32LE(o - 4));
   const str = (n: number) => (need(n), (o += n), utf8.decode(p.subarray(o - n, o)));
+  const readKeycodes = (): number[] => {
+    if (o >= p.length) return [];
+    const n = u8();
+    if (n > MAX_FREE_KEYCODES) throw new Error(`gui: too many free keycodes (${n})`);
+    need(n);
+    const out: number[] = [];
+    for (let i = 0; i < n; i++) {
+      const kc = u8();
+      if (kc >= 8 && kc <= 255) out.push(kc);
+    }
+    return out;
+  };
   switch (type) {
-    case Out.Ready:
-      return { t: Out.Ready, shm: u8() === 1, width: u16(), height: u16() };
+    case Out.Ready: {
+      const shm = u8() === 1;
+      const width = u16();
+      const height = u16();
+      // Backward compatible with older GUI helper builds that send a 5-byte Ready.
+      const caps = o + 4 <= p.length ? u32() : 0;
+      const freeKeycodes = readKeycodes();
+      return { t: Out.Ready, shm, width, height, caps, freeKeycodes };
+    }
     case Out.Window: {
       const id = u32();
       const w = u16();
@@ -279,13 +394,29 @@ export function decode(type: number, p: Buffer): HelperMessage {
         encodeUs: u32(),
         stream: u32(),
       } as HFrame;
-      if (u8() === 1) f.started = { name: str(u8()), codec: str(u8()), w: u16(), h: u16() };
       f.error = str(u16());
       f.data = p.subarray(o);
       return f;
     }
     case Out.BatchDone:
       return { t: Out.BatchDone };
+    case Out.Clipboard: {
+      const seq = u32();
+      const owner = u32();
+      const len = u32();
+      if (len > MAX_CLIPBOARD_BYTES) throw new Error(`gui: clipboard message of ${len} bytes exceeds limit`);
+      return { t: Out.Clipboard, seq, owner, text: str(len) };
+    }
+    case Out.KeymapReset:
+      return { t: Out.KeymapReset, freeKeycodes: readKeycodes() };
+    case Out.VideoReady: {
+      const stream = u32();
+      const ok = u8() === 1;
+      const name = str(u8());
+      const w = u16();
+      const h = u16();
+      return { t: Out.VideoReady, stream, ok, name, w, h, error: str(u16()) };
+    }
   }
   throw new Error(`gui: unknown message ${type} of the helper`);
 }
@@ -477,13 +608,16 @@ export function startHelper(
 }
 
 /** Runs a command of the helper that prints one line of JSON and exits,
- * within timeoutMs. */
+ * within timeoutMs. One that fails here (it prints too much) is killed:
+ * nothing reads its output any more. */
 export async function runHelper<T>(
   path: string,
   args: string[],
   o: { env: Record<string, string>; cwd: string; logger: Logger; timeoutMs: number },
 ): Promise<T> {
   const p = startHelper(path, args, { ...o, stdin: false });
+  let ended = false;
+  void p.exited.then(() => (ended = true));
   const t = setTimeout(() => p.kill(), o.timeoutMs);
   try {
     const parts: Buffer[] = [];
@@ -497,6 +631,7 @@ export async function runHelper<T>(
     return JSON.parse(Buffer.concat(parts).toString('utf8')) as T;
   } finally {
     clearTimeout(t);
+    if (!ended) p.kill();
   }
 }
 

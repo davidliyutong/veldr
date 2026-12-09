@@ -1,687 +1,627 @@
 # Reference
 
-Single source for commands, flags, settings, keyboard shortcuts, endpoints, environment variables and on-disk layout. `scripts/check.sh` fails when a flag or a route of the hub is missing here (`backend/scripts/reference.ts`); both READMEs link to this page instead of repeating it.
+Commands, flags, settings, keyboard shortcuts, endpoints, environment variables and files. `make check` fails when a flag or a route of the hub is missing here (`backend/scripts/reference.ts`); the tables of settings and commands are generated (`make tokens`), never edited by hand.
 
 ## Commands
 
-On Linux and macOS the hub's executable is the machine build of its own platform too ([42](features/42-typescript-backend.md)): besides `serve`, `fetch-assets` and `version` it runs the machine's commands (`node`, `mcp`, `chat-host`, `term-env`), and each machine runs its platform's from `~/.veldr/agent/<build>/veldr`, downloaded from the release or uploaded by the hub. On Linux machines the GUI helper it carries (`veldr-gui`, [14](features/14-gui-windows.md)) has the display's commands.
+The hub's executable is also the machine build of its platform ([42](features/42-typescript-backend.md)); a machine runs its own from `~/.veldr/agent/<build>/veldr`. The machine side's commands and `dial`, `pair` and `devices` run on Linux and macOS.
 
-| Command | Description |
-| --- | --- |
-| `veldr [serve] [flags]` | Run the server (default command). |
-| `veldr fetch-assets [flags] DIR` | Download and verify code-server releases and extensions into `DIR` for air-gapped installs. |
-| `veldr mcp [--instance NAME] [--socket PATH]` | The variable vault's MCP server on stdio for coding agents' CLIs; asks the instance's agent through `vault.sock`, exits when stdin closes or on SIGTERM/SIGINT/SIGHUP, killing the commands it runs first ([30](features/30-variable-vault.md)). Exit 2: bad command line; 1: no home directory, or a line over 4 MiB. Served by every executable. |
-| `veldr version` | Print the version. |
-| `veldr node [--instance NAME] [--takeover]` | The machine's node: serves the hub's protocol on `<run>/node.sock` (the namespace's runtime directory on this host, see [files](#files-and-directories)) to any number of hubs; started by them, ends 15 s after its last client; `--takeover` takes the socket from the running node, which drains ([39](features/39-nodes.md)). Linux and macOS. |
-| `veldr node dial [--instance NAME] [--client ID]` | Pipes stdio to the node, starting one (or one that takes over from an older build's) when none answers; what a hub runs over ssh, `--client` naming the hub. |
-| `veldr node stop [--instance NAME] [--terminal-core]` | Asks the instance's nodes to stop; `--terminal-core` also stops the instance's terminal core on this host when one answers on its socket, ending its terminals. |
-| `~/.veldr[-<instance>]/bin/veldr-mcp` | The MCP server on a machine: a shell script running `veldr-mcp-$(uname -s)-$(uname -m)` beside it, a link to the installed machine build of that platform (the hub's executable, started by that name as `mcp`); takes no arguments and asks the agent of its data directory on this host. |
-| `veldr-gui gui-wm --socket S --pid P --xauth F --hc-socket H --name N` | The GUI helper's X11 window manager and window capture (`proto.zig` on stdin and stdout); started by the agent when a hub attaches. |
-| `veldr-gui gui-probe --socket S --pid P --xauth F` | Probes the instance's X server for DRI3 and client PIDs as one JSON line; started by the agent. |
-| `veldr-gui gui-keep --socket S --pid P --xauth F --hc-socket H --lock L --display D` | The GUI helper's display keeper: holds a machine's virtual display while the instance's terminal core runs; started by the agent. |
-| `veldr-gui gui-wl --device NODE [--nvidia]` | The GUI helper's compositor of a machine's GPU display: a Wayland server showing nothing, for the one Xwayland on file descriptor 3, drawing with the render node's GPU (`--nvidia`: NVIDIA's buffer layouts); started by the agent. |
-| `veldr chat-host --base DIR --run DIR` | A machine's chat host ([37](features/37-agent-chats.md)), serving `chat.sock` in `--run` with its journal and log in `--base`; started by the agent as a hidden terminal of the terminal core. Ends on SIGHUP/SIGTERM/SIGINT, when asked to make way, or a minute after going idle. Exit 2: bad command line; 1: socket taken, directories not the user's alone, a newer host's journal, or not stopped within 30 s. Linux and macOS; with the ACP, Codex and Claude Code adapters, Claude Code's on Anthropic's Agent SDK, which the hub has the machine fetch before such a chat starts (a chat whose agent starts without it fails `sdk_unavailable`, [42](features/42-typescript-backend.md#claude-code)). |
-| `veldr term-env <token>` | Internal trampoline started by herdr-core for a terminal with staged workspace vault preset variables ([30](features/30-variable-vault.md)): consumes the single-use 48-hex-character token over `<run>/env.sock` (5 s timeout), merges the variables and replaces itself in place via `execve` with the target shell or command. Exit 2: invalid token; 126: socket or token unavailable; 127: target command not found. Linux and macOS. |
+- `veldr [serve] [flags]`: the headless hub ([flags](#serve-flags)).
+- `veldr desktop`: the desktop app's built-in hub, started by the app.
+- `veldr dial [--instance NAME]`: connects stdin and stdout to the hub's `client.sock` as a hublink client and nothing more: the forced command of a restricted SSH key ([deployment](deployment.md#remote-mode-hublink)).
+- `veldr pair [--instance NAME] [--pubkey KEY --name NAME [--user USER] [--device-class desktop|mobile]]`: pairs a device's key directly, as the owner of `client.sock`; pairing as `owner` also restores `owner` as an administrator.
+- `veldr devices [--instance NAME] [list | revoke ID] [--json]`: lists paired devices or revokes one.
+- `veldr fetch-assets [flags] DIR`: downloads code-server releases and extensions for an offline site ([deployment](deployment.md#air-gapped-networks)); `--help` lists its flags.
+- `veldr version`: the version.
+- `veldr node [--instance NAME] [--takeover]`: a machine's node ([39](features/39-nodes.md)), started by the hubs and ending after the last one leaves; `--takeover` replaces the running node.
+- `veldr node dial [--instance NAME] [--client ID]`: what a hub runs over ssh: connects to the node, starting one if none answers.
+- `veldr node stop [--instance NAME] [--terminal-core]`: stops the instance's nodes; `--terminal-core` also stops its terminal core, ending its terminals.
+- `veldr open [-g] PATH[:LINE[:COL]]...`, or `veldr PATH...`: in a terminal the product started, shows files in an editor and folders in the file explorer of the window that shows the terminal ([49](features/49-terminal-command.md)).
+- `veldr mcp [--instance NAME] [--socket PATH]`: the variable vault's MCP server on stdio for coding agents ([30](features/30-variable-vault.md)).
+- `veldr chat-host`, `veldr collab-mcp`, `veldr term-env`, `veldr ssh-askpass`: internal, started by the node, the chat host, the terminal core and ssh.
+- `veldr-gui gui-wm`, `gui-probe`, `gui-keep`, `gui-wl`: the GUI helper of program windows on Linux machines, started by the node ([14](features/14-gui-windows.md)).
+
+The terminals the product starts find `~/.veldr[-<instance>]/bin` first in `PATH`, with `veldr` and `veldr-mcp`; add that directory to `PATH` to have them in other shells.
 
 ## `serve` flags
 
-A flag given on the command line sets its setting ([settings](#settings)) for every machine and locks it in the UI; without it the settings tab and file change the value at runtime.
+A setting's flag (the Flag column of [settings](#settings)) fixes the setting for every machine and locks it in the UI; `--flag=` fixes it empty, and a boolean flag also takes `on` and `off`. The others:
 
-### Network and security
+- `--instance`: the hub's instance (lowercase letters, digits, dashes), and the default of `--node-instance`.
+- `--node-instance`: the namespace: the data directory `~/.veldr[-<instance>]` on the hub host and on the machines, whose nodes, terminals and chats the namespace's hubs share; empty is the default namespace, the desktop app's ([39](features/39-nodes.md)).
+- `--machine`: connects only these machines, by id, label or ssh target (repeatable).
+- `--ssh`: an ssh target (`[user@]host`, an `ssh://` URL or a `~/.ssh/config` alias) for this run, not stored (repeatable).
+- `--audit-log`: a file to append security-relevant events to, as JSON lines.
+- `--code-server-version`: the code-server release machines get.
+- `--code-server-url`: download URL template of code-server releases (`{version}`, `{asset}`, `{file}`), for a mirror.
+- `--extension-url`: download URL template of extensions (`{publisher}`, `{name}`, `{version}`, `{file}`).
+- `--code-server-idle`: stops a machine's code-server after this long without VS Code connections (`20m`, `1h30m`; `0`: never).
+- `--seed-dir`: a directory of pre-downloaded artifacts (from `fetch-assets`, and the Agent SDK tarball of Claude Code's chats), searched before the cache (repeatable).
+- `--offline`: never download: artifacts come from `--seed-dir` or the cache.
+- `--npm-registry`: the npm registry or mirror the Agent SDK of Claude Code's chats is downloaded from.
+- `--agent-dir`: a directory of machine builds with the release's `SHA256SUMS`, searched first ([deployment](deployment.md#air-gapped-networks)).
+- `--ext-dir`: a directory with `veldr-bridge.vsix`, used instead of the embedded one.
+- `--parent-stdio`: for launchers and tests: prints a JSON `ready` line on stdout once listening, and exits when stdin closes.
 
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--listen` | `127.0.0.1:7780` | Address to listen on; on loopback also the same port on the other loopback address (`::1`) when free. Non-loopback needs `--proxy-secret-file` or `--insecure-listen`. |
-| `--allowed-origin` | – | Public origin of the reverse proxy, e.g. `https://ide.example.com` (repeatable). Host must be loopback or one of these; Origin must be one of these or, on loopback, the request's own host and port. |
-| `--proxy-secret-file` | – | File with a secret (≥ 16 characters) the proxy sends in `X-veldr-Proxy-Secret`; required for requests not from loopback. |
-| `--insecure-listen` | `false` | Accept a non-loopback `--listen` without a proxy secret. Anyone reaching the port gets shell access to every machine. |
-| `--audit-log` | – | Append security-relevant events (connections, mutating calls, uploads, VS Code and bridge use, the Agent SDK's installs on machines, denials) as JSON lines. |
-| `--user-header` | – | Single RFC 9110 HTTP header field name holding the authenticated user from your reverse proxy, whose grants apply ([08](features/08-web-access-and-security.md#users-and-authorization)) and whom the audit log names. No default: when unset, all proxy identity headers are ignored (`who.user` stays unset and requests match only `*` grants; the hub logs a startup warning if named-subject grants exist). Invalid header names fail fast at startup. |
-
-### Machines
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--local-only` | `false` | Do not connect the stored SSH machines (`--ssh` targets still are). |
-| `--machine` | – | Connect only these machines, by id, label or ssh target (repeatable). |
-| `--ssh` | – | Extra ssh target (`~/.ssh/config` alias or `user@host`) for this run, not stored (repeatable). At most 255 bytes, not starting with `-`, without whitespace, control characters or ``! " $ & ' ( ) * ; < > ? \ ` { \| }``; the hub refuses to start otherwise. |
-| `--machine-download` | `true` | Have SSH machines download their platform's archive from the release before the hub uploads it (`false` skips the machine download). Setting `machines.download`, per machine. |
-| `--instance` | – | The hub's instance: its ssh control directory (`/tmp/veldr-<uid>/s-<instance>` on Linux and macOS) and the default of `--node-instance`, so that a hub of another instance gets a namespace of its own: `~/.veldr-<instance>` on the hub host (its settings, keybindings, machines, vault and database) and on machines, with its own node, sockets, terminal core session `veldr-<instance>-<host id>` and code-server. |
-| `--node-instance` | `--instance` | The namespace: its data directory `~/.veldr[-<instance>]` on the hub host, which holds the hub's files ([files](#files-and-directories)), and on machines, with their terminal core session. Hubs of the same namespace share the machines' nodes, terminals and chats; on a host one hub of the namespace runs, with its settings, keybindings, machines list, vault and hub database. Empty (`--node-instance=`) is the default one, which the desktop app uses ([39](features/39-nodes.md)). |
-
-### code-server
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--code-server-version` | `4.144.0` | code-server release for machines; default versions have pinned SHA-256 digests. |
-| `--code-server-idle` | `20m` | Stop a machine's code-server after this long without VS Code connections; `0` keeps it while the agent lives. |
-| `--code-server-url` | GitHub releases | Download URL template (`{version}`, `{asset}`, `{file}`); point it at a mirror. An `http` or `https` URL without user information, query or fragment: machines get it on their command line (`--code-server-install=download`), so the hub refuses to start with credentials in it; serve a mirror that needs credentials through a `--seed-dir`. |
-| `--extension-url` | Open VSX | Extension URL template (`{publisher}`, `{name}`, `{version}`, `{file}`). |
-| `--seed-dir` | – | Directory of pre-downloaded tarballs and VSIXs (from `fetch-assets`), and of Anthropic's Agent SDK tarball (`claude-agent-sdk-0.3.322.tgz`, for Claude Code's chats on machines), searched before the cache (repeatable). |
-| `--offline` | `false` | Never download; artifacts come from `--seed-dir` or the cache. Machines are not asked to download the Agent SDK either. |
-| `--npm-registry` | `https://registry.npmjs.org` | npm registry or mirror from which the hub and the machines download Anthropic's Agent SDK when a Claude Code chat on a machine needs it; the tarball is checked against the pinned integrity whatever its source ([42](features/42-typescript-backend.md#claude-code)). An `http` or `https` URL without user information, query or fragment: machines get it on their command line, so the hub refuses to start with credentials in it; put the tarball of a mirror that needs credentials into a `--seed-dir`. |
-| `--code-server-install` | `push` | `push` (the hub uploads), `download` (the machine fetches with curl or wget, same digest; off with `--offline`) or `existing`; the last two fall back to `push`. Setting `codeServer.install`. |
-| `--code-server-path` | – | code-server on machines for `existing`; empty searches `PATH`, `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`, `/snap/bin`. Setting `codeServer.path`. |
-
-code-server settings apply from the next code-server start on each machine.
-
-### Program windows
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--gui` | `true` | Give new panes on remote Linux machines a virtual display whose windows open in browser windows ([14](features/14-gui-windows.md)); Xvfb is fetched in user space when missing. Setting `gui.enabled`. |
-| `--gui-display` | `auto` | `auto` (Xwayland drawing with the GPU where the machine allows, else Xvfb) or `xvfb`. Setting `gui.display`. |
-| `--gui-gpu` | `vglrun` | VirtualGL: `vglrun` (programs started with `vglrun`) or `all` (every program in new panes, except on a GPU display). Setting `gui.gpu`. |
-| `--gui-gpu-pick` | `false` | On machines with several NVIDIA GPUs, preload gpupick so `CUDA_VISIBLE_DEVICES` also selects the GPU a Vulkan window shows from. Setting `gui.gpuPick`. |
-| `--gui-video` | `true` | Send changing windows as video (H.264 on NVIDIA, Intel or AMD GPUs, else VP8) to browsers with WebCodecs; pictures otherwise or in builds without the encoder. Setting `gui.video`. |
-
-Boolean flags of settings also accept `on` and `off`. GUI settings apply to panes created afterwards, video from the next frame; `gui.*` can be set per remote machine.
-
-### Terminal history
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--history-capture` | `false` | Keep snapshots of terminals' output on each machine's disk, shown after its terminal core starts again ([36](features/36-terminal-history.md)); the output can hold secrets. Setting `history.capture`, also per machine. |
-
-### Development
-
-| Flag | Default | Description |
-| --- | --- | --- |
-| `--agent-dir` | – | Directory of machine builds, the hub's first source of them: the release's `SHA256SUMS` with the archives (`veldr-<os>-<arch>[-musl].tar.gz`) or the executables in them (`veldr-<os>-<arch>[-musl]`), each checked against that `SHA256SUMS`, which must name the hub's own executable (offline sites, [deployment](deployment.md#air-gapped-networks)). |
-| `--ext-dir` | – | Directory containing `veldr-bridge.vsix`, used instead of the embedded one. |
-| `--web-dir` | – | Serve the UI from this directory instead of the embedded build. |
-| `--parent-stdio` | `false` | Launcher lifecycle (the end-to-end tests): write `{"event":"ready","url":"…"}` to stdout after binding, clean up when stdin closes (what stdin carries is not read). Does not change HTTP guards; every client is a browser. |
+Machines see the download URLs on their command lines, so `--code-server-url` and `--npm-registry` carry no credentials; a mirror that needs them goes through `--seed-dir`.
 
 ## `fetch-assets` flags
 
-`--platforms` (default `linux-amd64,linux-arm64,macos-amd64,macos-arm64`) selects the code-server builds; `--code-server-version`, `--code-server-url`, `--extension-url`, `--seed-dir` and `--offline` behave as above.
+`--platforms` selects the code-server builds; `--code-server-version`, `--code-server-url`, `--extension-url`, `--seed-dir` and `--offline` are those of `serve`.
 
 ## Settings
 
-Every setting is defined in the hub (`backend/kernel/config` and the features' `settings`) and shown in the settings tab ([13](features/13-settings-and-appearance.md)). Values live in `settings.json` in the data directory of the hub's namespace on the hub host ([files](#files-and-directories)); it can be edited by hand, and the hub rereads it within two seconds. A setting with a scope can have a value per machine under `"[machine:<id>]"`. The table is generated by `backend/scripts/registry.ts` (`make tokens`; `make check` fails when it is stale).
+Settings are edited in the settings tab ([13](features/13-settings-and-appearance.md)) or by hand in `settings.json` ([files](#files-and-directories)); a setting with a scope takes a machine's own value under `"[machine:<id>]"`.
 
 <!-- make tokens: settings -->
 
-| Setting | Values | Default | Flag | Scope |
-| --- | --- | --- | --- | --- |
-| `appearance.theme` | `system`, `light`, `dark` | `"system"` | – | – |
-| `appearance.colorTheme` | `blue`, `vscode`, `teal`, `violet`, `rose`, `amber`, `graphite` | `"blue"` | – | – |
-| `appearance.language` | `auto`, `en`, `zh-CN` | `"auto"` | – | – |
-| `appearance.uiFontSize` | integer, 11–20 | `13` | – | – |
-| `appearance.uiFontFamily` | string | `""` | – | – |
-| `appearance.uiCjkFontFamily` | string | `""` | – | – |
-| `window.zoom` | integer, 50–300 | `100` | – | – |
-| `window.material` | `opaque`, `glass` | `"opaque"` | – | – |
-| `window.opacity` | integer, 30–100 | `80` | – | – |
-| `layout.undoClose` | integer, 3–120 | `5` | – | – |
-| `layout.swipeTools` | `auto`, `standard`, `reversed` | `"auto"` | – | – |
-| `layout.swipeTabs` | `auto`, `standard`, `reversed` | `"auto"` | – | – |
-| `terminal.fontFamily` | string | `""` | – | – |
-| `terminal.cjkFontFamily` | string | `""` | – | – |
-| `terminal.fontSize` | number, 6–40 | `13` | – | – |
-| `terminal.fontWeight` | `regular`, `medium` | `"regular"` | – | – |
-| `terminal.lineHeight` | number, 0.8–2 | `1.05` | – | – |
-| `terminal.cursorStyle` | `block`, `bar`, `underline` | `"bar"` | – | – |
-| `terminal.cursorWidth` | number, 0.5–4 | `1` | – | – |
-| `terminal.cursorBlink` | `true`, `false` | `true` | – | – |
-| `terminal.scrollback` | integer, 0–100000 | `10000` | – | – |
-| `terminal.bell` | `none`, `sound`, `visual` | `"visual"` | – | – |
-| `terminal.optionIsMeta` | `true`, `false` | `false` | – | – |
-| `terminal.mathHover` | `true`, `false` | `true` | – | – |
-| `terminal.sshEnv` | `true`, `false` | `true` | – | per remote machine |
-| `terminal.copyOnSelect` | `true`, `false` | `false` | – | – |
-| `terminal.programClipboard` | `auto`, `ask`, `off` | `"auto"` | – | – |
-| `terminal.colorScheme.dark` | `default`, `dracula`, `gruvbox-dark`, `gruvbox-light`, `nord`, `one-dark`, `one-light`, `solarized-dark`, `solarized-light`, `tomorrow`, `tomorrow-night` | `"default"` | – | – |
-| `terminal.colorScheme.light` | `default`, `dracula`, `gruvbox-dark`, `gruvbox-light`, `nord`, `one-dark`, `one-light`, `solarized-dark`, `solarized-light`, `tomorrow`, `tomorrow-night` | `"default"` | – | – |
-| `terminal.boldIsBright` | `true`, `false` | `false` | – | – |
-| `terminal.colors.dark.foreground` | color `#rrggbb` | `"#f0f0f0"` | – | – |
-| `terminal.colors.dark.background` | color `#rrggbb` | `"#0a0a0a"` | – | – |
-| `terminal.colors.dark.cursor` | color `#rrggbb` | `"#f0f0f0"` | – | – |
-| `terminal.colors.dark.selection` | color `#rrggbb` | `"#3b4a6b"` | – | – |
-| `terminal.colors.dark.palette` | 16 colors | 16 colors of `spec/tokens.json` | – | – |
-| `terminal.colors.light.foreground` | color `#rrggbb` | `"#0a0a0a"` | – | – |
-| `terminal.colors.light.background` | color `#rrggbb` | `"#ffffff"` | – | – |
-| `terminal.colors.light.cursor` | color `#rrggbb` | `"#0a0a0a"` | – | – |
-| `terminal.colors.light.selection` | color `#rrggbb` | `"#b6d4fe"` | – | – |
-| `terminal.colors.light.palette` | 16 colors | 16 colors of `spec/tokens.json` | – | – |
-| `notifications.sound` | `true`, `false` | `true` | – | – |
-| `notifications.system` | `true`, `false` | `true` | – | – |
-| `notifications.badge` | `true`, `false` | `true` | – | – |
-| `notifications.mutedAgents` | list of strings | `["droid"]` | – | – |
-| `codeServer.install` | `push`, `download`, `existing` | `"push"` | `--code-server-install` | per machine |
-| `codeServer.path` | string | `""` | `--code-server-path` | per machine |
-| `plugins.vscode.enabled` | `true`, `false` | `false` | – | – |
-| `browser.openLinks` | `loopback`, `all`, `external` | `"loopback"` | – | – |
-| `plugins.vscode.browser` | `true`, `false` | `false` | – | – |
-| `plugins.browser.enabled` | `true`, `false` | `true` | – | – |
-| `browser.forwardIdle` | integer, 0–1440 | `30` | – | – |
-| `plugins.files.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.search.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.git.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.monitor.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.usage.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.vault.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.agents.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.chat.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.history.enabled` | `true`, `false` | `true` | – | – |
-| `plugins.ai.enabled` | `true`, `false` | `false` | – | – |
-| `files.showHidden` | `true`, `false` | `false` | – | – |
-| `files.exclude` | list of strings | `[".git",".svn",".hg","CVS",".DS_Store","Thumbs.db"]` | – | – |
-| `files.sortOrder` | `default`, `mixed`, `filesFirst`, `type`, `modified` | `"default"` | – | – |
-| `files.followFocus` | `true`, `false` | `true` | – | – |
-| `files.confirmTrash` | `true`, `false` | `false` | – | – |
-| `files.openLinks` | `editor`, `vscode` | `"editor"` | – | – |
-| `files.wordWrap` | `true`, `false` | `false` | – | – |
-| `git.mixedLineEndings` | `keep`, `unify`, `readOnly` | `"keep"` | – | – |
-| `git.changesView` | `list`, `tree` | `"list"` | – | – |
-| `git.untrackedChanges` | `mixed`, `separate` | `"mixed"` | – | – |
-| `git.autoFetch` | integer, 0–240 | `0` | – | – |
-| `git.confirmSync` | `true`, `false` | `false` | – | – |
-| `git.graphPageSize` | integer, 50–1000 | `300` | – | – |
-| `monitor.refreshSeconds` | integer, 1–30 | `2` | – | – |
-| `usage.refresh` | `manual`, `1`, `2`, `5`, `15`, `30`, `60`, `adaptive` | `"adaptive"` | – | – |
-| `usage.refreshOpen` | integer, 1–60 | `5` | – | – |
-| `usage.refreshWorking` | integer, 1–120 | `10` | – | – |
-| `usage.refreshIdle` | integer, 5–240 | `30` | – | – |
-| `usage.costRefresh` | integer, 1–1440 | `15` | – | – |
-| `usage.statusBar` | `true`, `false` | `true` | – | – |
-| `usage.statusBarWindow` | `auto`, `5h`, `7d`, `both` | `"auto"` | – | – |
-| `monitor.statusBar` | `true`, `false` | `true` | – | – |
-| `usage.statusBarProvider` | `auto`, `claude`, `codex`, `grok`, `antigravity`, `kimi` | `"auto"` | – | – |
-| `usage.alerts` | `true`, `false` | `true` | – | – |
-| `usage.thresholds` | list of strings | `["80","95"]` | – | – |
-| `usage.prices` | list of strings | `[]` | – | – |
-| `monitor.confirmKill` | `true`, `false` | `true` | – | – |
-| `usage.providers.claude` | `true`, `false` | `true` | – | – |
-| `usage.claudeKeychain` | `true`, `false` | `true` | – | – |
-| `usage.providers.codex` | `true`, `false` | `true` | – | – |
-| `usage.codexHomes` | list of strings | `[]` | – | – |
-| `usage.providers.grok` | `true`, `false` | `true` | – | – |
-| `usage.providers.antigravity` | `true`, `false` | `true` | – | – |
-| `usage.providers.kimi` | `true`, `false` | `true` | – | – |
-| `usage.kimiRefresh` | `true`, `false` | `true` | – | – |
-| `usage.providers.deepseek` | `true`, `false` | `true` | – | – |
-| `usage.providers.opencode` | `true`, `false` | `true` | – | – |
-| `vault.approvalTimeout` | integer, 10–600 | `60` | – | – |
-| `vault.autoLock` | integer, 0–1440 | `60` | – | – |
-| `vault.passphraseDays` | integer, 1–90 | `14` | – | – |
-| `vault.sessionIdle` | integer, 1–240 | `30` | – | – |
-| `vault.sessionMax` | integer, 1–24 | `12` | – | – |
-| `vault.runTimeout` | integer, 5–3600 | `120` | – | – |
-| `vault.runMaxTimeout` | integer, 5–3600 | `600` | – | – |
-| `vault.runOutput` | integer, 4–1024 | `64` | – | – |
-| `gui.enabled` | `true`, `false` | `true` | `--gui` | per remote machine |
-| `gui.display` | `auto`, `xvfb` | `"auto"` | `--gui-display` | per remote machine |
-| `gui.gpu` | `vglrun`, `all` | `"vglrun"` | `--gui-gpu` | per remote machine |
-| `gui.gpuPick` | `true`, `false` | `false` | `--gui-gpu-pick` | per remote machine |
-| `gui.video` | `true`, `false` | `true` | `--gui-video` | per remote machine |
-| `history.capture` | `true`, `false` | `false` | `--history-capture` | per machine |
-| `history.interval` | integer, 10–600 | `30` | – | per machine |
-| `history.lines` | integer, 100–10000 | `2000` | – | per machine |
-| `history.maxTerminals` | integer, 1–128 | `32` | – | per machine |
-| `history.maxTotalMB` | integer, 1–512 | `64` | – | per machine |
-| `history.days` | integer, 1–30 | `7` | – | per machine |
-| `chat.permissionMode` | `default`, `acceptEdits`, `plan`, `full` | `"default"` | – | per machine |
-| `chat.allowFullAccess` | `true`, `false` | `false` | – | per machine |
-| `chat.idleStopMinutes` | integer, 5–1440 | `30` | – | per machine |
-| `chat.maxLive` | integer, 1–32 | `8` | – | per machine |
-| `chat.maxChats` | integer, 50–2000 | `500` | – | per machine |
-| `chat.retentionDays` | integer, 1–365 | `30` | – | per machine |
-| `chat.maxTotalMB` | integer, 64–2048 | `512` | – | per machine |
-| `chat.maxChatMB` | integer, 8–256 | `64` | – | per machine |
-| `chat.handoffMaxKB` | integer, 16–512 | `96` | – | – |
-| `chat.compactOptions` | `true`, `false` | `false` | – | – |
-| `chat.permissionMode.claude` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine |
-| `chat.permissionMode.codex` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine |
-| `chat.permissionMode.agy` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine |
-| `chat.permissionMode.kimi` | `inherit`, `default`, `plan`, `full` | `"inherit"` | – | per machine |
-| `chat.permissionMode.grok` | `inherit`, `default`, `acceptEdits`, `full` | `"inherit"` | – | per machine |
-| `chat.lastModel.claude` | string | `""` | – | – |
-| `chat.lastModel.codex` | string | `""` | – | – |
-| `chat.lastModel.agy` | string | `""` | – | – |
-| `chat.lastModel.kimi` | string | `""` | – | – |
-| `chat.lastModel.grok` | string | `""` | – | – |
-| `purpose.chat.claude` | string | `"claude/"` | – | – |
-| `purpose.chat.codex` | string | `"codex/"` | – | – |
-| `purpose.chat.agy` | string | `"agy/"` | – | – |
-| `purpose.chat.kimi` | string | `"kimi/"` | – | – |
-| `purpose.chat.grok` | string | `"grok/"` | – | – |
-| `purpose.ai.commit` | string | `""` | – | – |
-| `purpose.ai.review` | string | `""` | – | – |
-| `purpose.ai.explain` | string | `""` | – | – |
-| `purpose.ai.translate` | string | `""` | – | – |
-| `purpose.ai.polish` | string | `""` | – | – |
-| `purpose.ai.complete` | string | `""` | – | – |
-| `purpose.ai.speech` | string | `""` | – | – |
-| `ai.translate.defaultLanguage` | string | `""` | – | – |
-| `ai.speech.pushToTalk` | `option`, `off` | `"option"` | – | – |
-| `ai.speech.autoPolish` | `true`, `false` | `false` | – | – |
-| `ai.complete.debounceMs` | integer, 100–1500 | `300` | – | – |
-| `ai.complete.prefixLines` | integer, 10–200 | `40` | – | – |
-| `ai.complete.suffixLines` | integer, 0–100 | `15` | – | – |
-| `ai.complete.maxTokens` | integer, 16–256 | `64` | – | – |
-| `ai.complete.multiline` | `auto`, `never`, `always` | `"auto"` | – | – |
-| `performance.keptTerminals` | integer, 0–64 | `12` | – | – |
-| `machines.download` | `true`, `false` | `true` | `--machine-download` | per machine |
+| Setting | Values | Default | Flag | Scope | Owner |
+| --- | --- | --- | --- | --- | --- |
+| `appearance.theme` | `system`, `light`, `dark` | `"system"` | – | – | `ui` |
+| `appearance.colorTheme` | `blue`, `vscode`, `teal`, `violet`, `rose`, `amber`, `graphite` | `"blue"` | – | – | `ui` |
+| `appearance.language` | `auto`, `en`, `zh-CN` | `"auto"` | – | – | `ui` |
+| `appearance.uiFontSize` | integer, 11–20 | `13` | – | – | `ui` |
+| `appearance.uiFontFamily` | string | `""` | – | – | `ui` |
+| `appearance.uiCjkFontFamily` | string | `""` | – | – | `ui` |
+| `window.zoom` | integer, 50–300 | `100` | – | – | `ui` |
+| `window.material` | `opaque`, `glass` | `"opaque"` | – | – | `ui` |
+| `window.opacity` | integer, 30–100 | `80` | – | – | `ui` |
+| `layout.undoClose` | integer, 3–120 | `5` | – | – | `ui` |
+| `layout.confirmBulkClose` | `true`, `false` | `true` | – | – | `ui` |
+| `layout.swipeTools` | `auto`, `standard`, `reversed` | `"auto"` | – | – | `ui` |
+| `layout.swipeTabs` | `auto`, `standard`, `reversed` | `"auto"` | – | – | `ui` |
+| `notifications.sound` | `true`, `false` | `true` | – | – | `ui` |
+| `notifications.system` | `true`, `false` | `true` | – | – | `ui` |
+| `notifications.badge` | `true`, `false` | `true` | – | – | `ui` |
+| `notifications.mutedAgents` | list of strings | `["droid"]` | – | – | `ui` |
+| `terminal.fontFamily` | string | `""` | – | – | `ui` |
+| `terminal.cjkFontFamily` | string | `""` | – | – | `ui` |
+| `terminal.fontSize` | number, 6–40 | `13` | – | – | `ui` |
+| `terminal.fontWeight` | `regular`, `medium` | `"regular"` | – | – | `ui` |
+| `terminal.lineHeight` | number, 0.8–2 | `1.05` | – | – | `ui` |
+| `terminal.cursorStyle` | `block`, `bar`, `underline` | `"bar"` | – | – | `ui` |
+| `terminal.cursorWidth` | number, 0.5–4 | `1` | – | – | `ui` |
+| `terminal.cursorBlink` | `true`, `false` | `true` | – | – | `ui` |
+| `terminal.scrollback` | integer, 0–100000 | `10000` | – | – | `ui` |
+| `terminal.bell` | `none`, `sound`, `visual` | `"visual"` | – | – | `ui` |
+| `terminal.optionIsMeta` | `true`, `false` | `false` | – | – | `ui` |
+| `terminal.mathHover` | `true`, `false` | `true` | – | – | `ui` |
+| `terminal.sshEnv` | `true`, `false` | `true` | – | per remote machine | `backend` |
+| `terminal.copyOnSelect` | `true`, `false` | `false` | – | – | `ui` |
+| `terminal.programClipboard` | `auto`, `ask`, `off` | `"auto"` | – | – | `ui` |
+| `terminal.colorScheme.dark` | `default`, `dracula`, `gruvbox-dark`, `gruvbox-light`, `nord`, `one-dark`, `one-light`, `solarized-dark`, `solarized-light`, `tomorrow`, `tomorrow-night` | `"default"` | – | – | `ui` |
+| `terminal.colorScheme.light` | `default`, `dracula`, `gruvbox-dark`, `gruvbox-light`, `nord`, `one-dark`, `one-light`, `solarized-dark`, `solarized-light`, `tomorrow`, `tomorrow-night` | `"default"` | – | – | `ui` |
+| `terminal.boldIsBright` | `true`, `false` | `false` | – | – | `ui` |
+| `terminal.colors.dark.foreground` | color `#rrggbb` | `"#f0f0f0"` | – | – | `ui` |
+| `terminal.colors.dark.background` | color `#rrggbb` | `"#0a0a0a"` | – | – | `ui` |
+| `terminal.colors.dark.cursor` | color `#rrggbb` | `"#f0f0f0"` | – | – | `ui` |
+| `terminal.colors.dark.selection` | color `#rrggbb` | `"#3b4a6b"` | – | – | `ui` |
+| `terminal.colors.dark.palette` | 16 colors | 16 colors of `spec/tokens.json` | – | – | `ui` |
+| `terminal.colors.light.foreground` | color `#rrggbb` | `"#0a0a0a"` | – | – | `ui` |
+| `terminal.colors.light.background` | color `#rrggbb` | `"#ffffff"` | – | – | `ui` |
+| `terminal.colors.light.cursor` | color `#rrggbb` | `"#0a0a0a"` | – | – | `ui` |
+| `terminal.colors.light.selection` | color `#rrggbb` | `"#b6d4fe"` | – | – | `ui` |
+| `terminal.colors.light.palette` | 16 colors | 16 colors of `spec/tokens.json` | – | – | `ui` |
+| `history.capture` | `true`, `false` | `false` | `--history-capture` | per machine | `backend` |
+| `history.interval` | integer, 10–600 | `30` | – | per machine | `backend` |
+| `history.lines` | integer, 100–10000 | `2000` | – | per machine | `backend` |
+| `history.maxTerminals` | integer, 1–128 | `32` | – | per machine | `backend` |
+| `history.maxTotalMB` | integer, 1–512 | `64` | – | per machine | `backend` |
+| `history.days` | integer, 1–30 | `7` | – | per machine | `backend` |
+| `purpose.chat.claude` | string | `"claude/"` | – | – | `backend` |
+| `purpose.chat.codex` | string | `"codex/"` | – | – | `backend` |
+| `purpose.chat.agy` | string | `"agy/"` | – | – | `backend` |
+| `purpose.chat.kimi` | string | `"kimi/"` | – | – | `backend` |
+| `purpose.chat.grok` | string | `"grok/"` | – | – | `backend` |
+| `purpose.ai.commit` | string | `""` | – | – | `backend` |
+| `purpose.ai.review` | string | `""` | – | – | `backend` |
+| `purpose.ai.explain` | string | `""` | – | – | `backend` |
+| `purpose.ai.translate` | string | `""` | – | – | `backend` |
+| `purpose.ai.polish` | string | `""` | – | – | `backend` |
+| `purpose.ai.complete` | string | `""` | – | – | `backend` |
+| `purpose.ai.speech` | string | `""` | – | – | `backend` |
+| `ai.allowOptInSubscriptions` | `true`, `false` | `false` | – | – | `backend` |
+| `ai.commit.format` | `standard`, `conventional`, `oneLine`, `custom` | `"standard"` | – | – | `backend` |
+| `ai.commit.instructions` | string, several lines | `""` | – | – | `backend` |
+| `ai.commit.language` | string | `""` | – | – | `backend` |
+| `ai.commit.historyCommits` | integer, 0–50 | `0` | – | – | `backend` |
+| `ai.commit.maxDiffKiB` | integer, 4–256 | `64` | – | – | `backend` |
+| `ai.translate.defaultLanguage` | string | `""` | – | – | `ui` |
+| `ai.speech.autoPolish` | `true`, `false` | `false` | – | – | `ui` |
+| `ai.complete.debounceMs` | integer, 100–1500 | `300` | – | – | `ui` |
+| `ai.complete.contextTokens` | integer, 256–3072 | `1024` | – | – | `ui` |
+| `ai.complete.maxTokens` | integer, 16–256 | `64` | – | – | `backend` |
+| `ai.complete.multiline` | `auto`, `never`, `always` | `"auto"` | – | – | `ui` |
+| `chat.allowFullAccess` | `true`, `false` | `false` | – | per machine | `backend` |
+| `chat.permissionMode` | `default`, `acceptEdits`, `plan`, `full` | `"default"` | – | per machine | `backend` |
+| `chat.idleStopMinutes` | integer, 5–1440 | `30` | – | per machine | `backend` |
+| `chat.maxLive` | integer, 1–32 | `8` | – | per machine | `backend` |
+| `chat.maxChats` | integer, 50–2000 | `500` | – | per machine | `backend` |
+| `chat.retentionDays` | integer, 1–365 | `30` | – | per machine | `backend` |
+| `chat.maxTotalMB` | integer, 64–2048 | `512` | – | per machine | `backend` |
+| `chat.maxChatMB` | integer, 8–256 | `64` | – | per machine | `backend` |
+| `chat.handoffMaxKB` | integer, 16–512 | `96` | – | – | `ui` |
+| `chat.compactOptions` | `true`, `false` | `false` | – | – | `ui` |
+| `chat.minimap` | `true`, `false` | `true` | – | – | `ui` |
+| `chat.permissionMode.claude` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.permissionMode.codex` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.permissionMode.agy` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.permissionMode.kimi` | `inherit`, `default`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.permissionMode.grok` | `inherit`, `default`, `acceptEdits`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.newTabMenu.claude` | `true`, `false` | `true` | – | – | `ui` |
+| `chat.newTabMenu.codex` | `true`, `false` | `true` | – | – | `ui` |
+| `chat.newTabMenu.agy` | `true`, `false` | `true` | – | – | `ui` |
+| `chat.newTabMenu.kimi` | `true`, `false` | `true` | – | – | `ui` |
+| `chat.newTabMenu.grok` | `true`, `false` | `true` | – | – | `ui` |
+| `chat.lastModel.claude` | string | `""` | – | – | `backend` |
+| `chat.lastModel.codex` | string | `""` | – | – | `backend` |
+| `chat.lastModel.agy` | string | `""` | – | – | `backend` |
+| `chat.lastModel.kimi` | string | `""` | – | – | `backend` |
+| `chat.lastModel.grok` | string | `""` | – | – | `backend` |
+| `usage.refresh` | `manual`, `1`, `2`, `5`, `15`, `30`, `60`, `adaptive` | `"adaptive"` | – | – | `backend` |
+| `usage.refreshOpen` | integer, 1–60 | `5` | – | – | `backend` |
+| `usage.refreshWorking` | integer, 1–120 | `10` | – | – | `backend` |
+| `usage.refreshIdle` | integer, 5–240 | `30` | – | – | `backend` |
+| `usage.costRefresh` | integer, 1–1440 | `15` | – | – | `ui` |
+| `usage.statusBar` | `true`, `false` | `true` | – | – | `ui` |
+| `usage.statusBarWindow` | `auto`, `5h`, `7d`, `both` | `"auto"` | – | – | `ui` |
+| `usage.statusBarProvider` | `auto`, `claude`, `codex`, `antigravity`, `kimi`, `grok` | `"auto"` | – | – | `ui` |
+| `usage.alerts` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.thresholds` | list of strings | `["80","95"]` | – | – | `backend` |
+| `usage.prices` | list of strings | `[]` | – | – | `backend` |
+| `usage.providers.claude` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.claudeKeychain` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.providers.codex` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.codexHomes` | list of strings | `[]` | – | – | `backend` |
+| `usage.providers.antigravity` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.antigravityCli` | `true`, `false` | `false` | – | – | `backend` |
+| `usage.providers.kimi` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.kimiRefresh` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.providers.grok` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.providers.deepseek` | `true`, `false` | `true` | – | – | `backend` |
+| `usage.providers.opencode` | `true`, `false` | `true` | – | – | `backend` |
+| `collab.mcp.default` | `true`, `false` | `false` | – | – | `backend` |
+| `collab.managedConfig.default` | `true`, `false` | `false` | – | – | `backend` |
+| `collab.approvalTimeout` | integer, 10–600 | `60` | – | – | `backend` |
+| `collab.waitTimeout` | integer, 1–120 | `30` | – | – | `backend` |
+| `plugins.vscode.enabled` | `true`, `false` | `false` | – | – | `backend` |
+| `plugins.browser.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.files.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.search.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.git.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.monitor.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.usage.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.vault.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.agents.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.chat.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.history.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.ai.enabled` | `true`, `false` | `false` | – | – | `backend` |
+| `plugins.whiteboard.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `plugins.databases.enabled` | `true`, `false` | `false` | – | – | `backend` |
+| `plugins.collab.enabled` | `true`, `false` | `true` | – | – | `backend` |
+| `files.showHidden` | `true`, `false` | `false` | – | – | `ui` |
+| `files.exclude` | list of strings | `[".git",".svn",".hg","CVS",".DS_Store","Thumbs.db"]` | – | – | `ui` |
+| `files.sortOrder` | `default`, `mixed`, `filesFirst`, `type`, `modified` | `"default"` | – | – | `ui` |
+| `files.followFocus` | `true`, `false` | `true` | – | – | `ui` |
+| `files.confirmTrash` | `true`, `false` | `false` | – | – | `ui` |
+| `files.openLinks` | `editor`, `vscode` | `"editor"` | – | – | `ui` |
+| `files.wordWrap` | `true`, `false` | `false` | – | – | `ui` |
+| `git.mixedLineEndings` | `keep`, `unify`, `readOnly` | `"keep"` | – | – | `ui` |
+| `git.changesView` | `list`, `tree` | `"list"` | – | – | `ui` |
+| `git.untrackedChanges` | `mixed`, `separate` | `"mixed"` | – | – | `ui` |
+| `git.diffCollapseUnchanged` | `true`, `false` | `true` | – | – | `ui` |
+| `git.diffInline` | `true`, `false` | `false` | – | – | `ui` |
+| `git.diffWordWrap` | `true`, `false` | `false` | – | – | `ui` |
+| `git.autoFetch` | integer, 0–240 | `0` | – | – | `ui` |
+| `git.confirmSync` | `true`, `false` | `false` | – | – | `ui` |
+| `git.confirmCommitAll` | `true`, `false` | `true` | – | – | `ui` |
+| `git.graphPageSize` | integer, 50–1000 | `300` | – | – | `ui` |
+| `search.respectIgnoreFiles` | `true`, `false` | `true` | – | – | `ui` |
+| `browser.openLinks` | `loopback`, `all`, `external` | `"loopback"` | – | – | `ui` |
+| `browser.forwardIdle` | integer, 0–1440 | `30` | – | – | `backend` |
+| `codeServer.install` | `push`, `download`, `existing` | `"push"` | `--code-server-install` | per machine | `backend` |
+| `codeServer.path` | string | `""` | `--code-server-path` | per machine | `backend` |
+| `gui.enabled` | `true`, `false` | `true` | `--gui` | per remote machine | `backend` |
+| `gui.display` | `auto`, `xvfb` | `"auto"` | `--gui-display` | per remote machine | `backend` |
+| `gui.gpu` | `vglrun`, `all` | `"vglrun"` | `--gui-gpu` | per remote machine | `backend` |
+| `gui.gpuPick` | `true`, `false` | `false` | `--gui-gpu-pick` | per remote machine | `backend` |
+| `gui.gpuChoice` | string | `"auto"` | – | per remote machine | `backend` |
+| `gui.video` | `true`, `false` | `true` | `--gui-video` | per remote machine | `backend` |
+| `databases.sessionIdle` | integer, 1–1440 | `10` | – | – | `backend` |
+| `databases.maxSessions` | integer, 1–64 | `16` | – | – | `backend` |
+| `vault.approvalTimeout` | integer, 10–600 | `60` | – | – | `backend` |
+| `vault.autoLock` | integer, 0–1440 | `60` | – | – | `backend` |
+| `vault.passphraseDays` | integer, 1–90 | `14` | – | – | `backend` |
+| `vault.sessionIdle` | integer, 1–240 | `30` | – | – | `backend` |
+| `vault.sessionMax` | integer, 1–24 | `12` | – | – | `backend` |
+| `vault.runTimeout` | integer, 5–3600 | `120` | – | – | `backend` |
+| `vault.runMaxTimeout` | integer, 5–3600 | `600` | – | – | `backend` |
+| `vault.runOutput` | integer, 4–1024 | `64` | – | – | `backend` |
+| `monitor.refreshSeconds` | integer, 1–30 | `2` | – | – | `ui` |
+| `monitor.statusBar` | `true`, `false` | `true` | – | – | `ui` |
+| `monitor.confirmKill` | `true`, `false` | `true` | – | – | `ui` |
+| `remote.name` | string | `""` | – | – | `backend` |
+| `remote.ssh` | `auto`, `on`, `off` | `"auto"` | – | – | `backend` |
+| `remote.wss.listen` | string | `""` | `--wss-listen` | – | `backend` |
+| `remote.wss.cert` | string | `""` | `--wss-cert` | – | `backend` |
+| `remote.wss.key` | string | `""` | `--wss-key` | – | `backend` |
+| `remote.wss.advertise` | list of strings | `[]` | – | – | `backend` |
+| `remote.pairing.code` | `true`, `false` | `true` | – | – | `backend` |
+| `remote.pairing.requests` | `true`, `false` | `true` | – | – | `backend` |
+| `remote.cloud.url` | string | `""` | `--cloud-url` | – | `backend` |
+| `remote.cloud.publish` | `true`, `false` | `false` | – | – | `backend` |
+| `performance.keptTerminals` | integer, 0–64 | `12` | – | – | `ui` |
+| `deps.channel` | `pinned`, `stable`, `beta` | `"pinned"` | – | – | `backend` |
+| `deps.manifestUrl` | string | `""` | – | – | `backend` |
+| `deps.autoCheck` | `true`, `false` | `false` | – | – | `backend` |
+| `machines.download` | `true`, `false` | `true` | `--machine-download` | per machine | `backend` |
+| `machines.transport` | `auto`, `quic`, `yamux` | `"yamux"` | – | per remote machine | `backend` |
+| `machines.terminalCore` | `auto`, `internal`, `herdr-core` | `"auto"` | – | per machine | `backend` |
 
 <!-- end of make tokens: settings -->
 
-```json
-{
-  "appearance.theme": "dark",
-  "terminal.fontSize": 14,
-  "terminal.colors.dark.palette": ["#484f58", "#ff7b72", "…14 more"],
-  "[machine:gpu-box]": { "gui.video": false }
-}
-```
-
-VS Code has two switches, both off by default ([05](features/05-vscode-panes.md)): `plugins.vscode.enabled` for the desktop app and `plugins.vscode.browser` for browsers. VS Code runs on the UI's origin, so its extensions can do whatever the page can; setting `plugins.vscode.browser` (in the UI's settings or by hand) accepts that risk.
-
 ## Keyboard shortcuts
 
-Keys come from `backend/kernel/config/keybindings` and can be changed in **Settings → Keyboard Shortcuts** or in `keybindings.json` beside the settings file on the hub host ([04](features/04-layout-and-keyboard.md)):
+Keys are changed in **Settings → Keyboard Shortcuts** or in `keybindings.json` beside `settings.json` ([04](features/04-layout-and-keyboard.md)), a list of rules `{"key", "command", "when"}`; `"command": "-<id>"` removes a key.
 
-- A rule is `{"key", "command", "when"}`; `"command": "-<id>"` removes a key; `when` is `terminal` (the main window, terminals and VS Code panes included), `editor` (the main window except while a terminal has the keyboard), `vscode`, `dialog` or `always`.
-- A key is modifiers (`cmd`, `ctrl`, `alt`, `shift`) and a key joined by `+`; a chord is strokes separated by spaces (`ctrl+k c`, the second within 3 s). The first stroke needs `cmd`, `ctrl` or `alt`, or is a function key. A stroke that starts a bound chord waits for the next one; pressed twice it reaches the terminal. Keys follow the keyboard layout's characters.
-- Platforms: `mac`, `windows`, `linux` (the desktop app) and `mac-browser`, `windows-browser`, `linux-browser`. Browsers keep `cmd+t`, `cmd+w` and the like for themselves; in browsers on Windows and Linux the status bar's **Command Palette…** opens the palette.
-- `ctrl+b` (`pane.leave`, `editor`) moves focus between the active editor and its pane header; in a terminal it is the program's (tmux), unless a rule binds it there (`"when": "terminal"`). No other default is a chord, `ctrl`/`alt` with a letter alone or a function key, so every key not in the table reaches the terminal.
-- A command without a key (–) runs from menus, buttons and the command palette. The desktop app's menu shows the keys; on Windows and Linux it takes none, so Ctrl keys reach terminals.
-- While a VS Code pane has the keyboard, VS Code's keys come first, except `pane.close`.
-- `app.fullDiskAccess` exists only in the desktop app on macOS.
-
-The table is generated by `backend/scripts/registry.ts`.
+- A key is strokes separated by spaces (a chord, `ctrl+k c`), each modifiers (`cmd`, `ctrl`, `alt`, `shift`) and a key joined by `+`. The first stroke holds `cmd`, `ctrl` or `alt`, or is a function key.
+- A modifier alone binds only `ai.pushToTalk`: `alt` held, or `alt alt` tapped twice.
+- `when`: `terminal` (the main window), `editor` (the main window except while a terminal has the keyboard), `vscode`, `dialog` or `always`.
+- A command without a key (–) runs from menus, buttons and the command palette.
 
 <!-- make tokens: commands -->
 
-| Command | When | `mac` | `mac-browser` | `windows` | `windows-browser` | `linux` | `linux-browser` |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `app.commandPalette` | `terminal` | `cmd+shift+p` | `cmd+k` | `ctrl+shift+p` | – | `ctrl+shift+p` | – |
-| `app.keyboardShortcuts` | `terminal` | `cmd+slash` | `cmd+slash` | `ctrl+shift+slash` | `ctrl+shift+slash` | `ctrl+shift+slash` | `ctrl+shift+slash` |
-| `app.settings` | `terminal` | `cmd+comma` | – | `ctrl+comma` | – | `ctrl+comma` | – |
-| `app.agentAttention` | `terminal` | `cmd+shift+a` | – | `ctrl+shift+a` | – | `ctrl+shift+a` | – |
-| `app.addMachine` | `terminal` | – | – | – | – | – | – |
-| `app.fullDiskAccess` | `terminal` | – | – | – | – | – | – |
-| `workspace.switch` | `terminal` | `cmd+p` | – | `ctrl+shift+k` | – | `ctrl+shift+k` | – |
-| `workspace.next` | `terminal` | `cmd+ctrl+down` | – | `ctrl+shift+pagedown` | – | `ctrl+alt+down` | – |
-| `workspace.previous` | `terminal` | `cmd+ctrl+up` | – | `ctrl+shift+pageup` | – | `ctrl+alt+up` | – |
-| `workspace.new` | `terminal` | `cmd+n` | – | `ctrl+shift+n` | – | `ctrl+shift+n` | – |
-| `workspace.edit` | `terminal` | – | – | – | – | – | – |
-| `workspace.mute` | `terminal` | – | – | – | – | – | – |
-| `workspace.unmute` | `terminal` | – | – | – | – | – | – |
-| `workspace.close` | `terminal` | – | – | – | – | – | – |
-| `workspace.closeOthers` | `terminal` | – | – | – | – | – | – |
-| `tab.new` | `terminal` | `cmd+t` | – | `ctrl+t` | – | `ctrl+t` | – |
-| `tab.rename` | `terminal` | – | – | – | – | – | – |
-| `tab.next` | `terminal` | `cmd+shift+bracketright`, `ctrl+tab` | – | `ctrl+tab` | – | `ctrl+tab`, `ctrl+pagedown` | – |
-| `tab.previous` | `terminal` | `cmd+shift+bracketleft`, `ctrl+shift+tab` | – | `ctrl+shift+tab` | – | `ctrl+shift+tab`, `ctrl+pageup` | – |
-| `tab.select1` | `terminal` | `cmd+1` | – | `alt+1` | – | `alt+1` | – |
-| `tab.select2` | `terminal` | `cmd+2` | – | `alt+2` | – | `alt+2` | – |
-| `tab.select3` | `terminal` | `cmd+3` | – | `alt+3` | – | `alt+3` | – |
-| `tab.select4` | `terminal` | `cmd+4` | – | `alt+4` | – | `alt+4` | – |
-| `tab.select5` | `terminal` | `cmd+5` | – | `alt+5` | – | `alt+5` | – |
-| `tab.select6` | `terminal` | `cmd+6` | – | `alt+6` | – | `alt+6` | – |
-| `tab.select7` | `terminal` | `cmd+7` | – | `alt+7` | – | `alt+7` | – |
-| `tab.select8` | `terminal` | `cmd+8` | – | `alt+8` | – | `alt+8` | – |
-| `tab.select9` | `terminal` | `cmd+9` | – | `alt+9` | – | `alt+9` | – |
-| `tab.close` | `terminal` | `cmd+shift+w` | – | `ctrl+shift+w` | – | `ctrl+shift+w` | – |
-| `tab.closeOthers` | `terminal` | – | – | – | – | – | – |
-| `tab.closeRight` | `terminal` | – | – | – | – | – | – |
-| `tab.pin` | `terminal` | – | – | – | – | – | – |
-| `tab.unpin` | `terminal` | – | – | – | – | – | – |
-| `tab.mute` | `terminal` | – | – | – | – | – | – |
-| `tab.unmute` | `terminal` | – | – | – | – | – | – |
-| `browser.open` | `terminal` | – | – | – | – | – | – |
-| `browser.reload` | `terminal` | – | – | – | – | – | – |
-| `chat.new` | `terminal` | – | – | – | – | – | – |
-| `pane.splitRight` | `terminal` | `cmd+d` | – | `alt+shift+equal` | – | `ctrl+shift+d` | – |
-| `pane.splitDown` | `terminal` | `cmd+shift+d` | – | `alt+shift+minus` | – | `ctrl+shift+o` | – |
-| `pane.close` | `terminal` | `cmd+w` | – | – | – | – | – |
-| `pane.zoom` | `terminal` | `cmd+shift+enter` | – | `ctrl+shift+enter` | – | `ctrl+shift+enter` | – |
-| `pane.leave` | `editor` | `ctrl+b` | `ctrl+b` | `ctrl+b` | `ctrl+b` | `ctrl+b` | `ctrl+b` |
-| `pane.rename` | `terminal` | – | – | – | – | – | – |
-| `pane.actions` | `terminal` | – | – | – | – | – | – |
-| `pane.focusLeft` | `terminal` | `cmd+alt+left` | – | `alt+shift+left` | – | `alt+shift+left` | – |
-| `pane.focusDown` | `terminal` | `cmd+alt+down` | – | `alt+shift+down` | – | `alt+shift+down` | – |
-| `pane.focusUp` | `terminal` | `cmd+alt+up` | – | `alt+shift+up` | – | `alt+shift+up` | – |
-| `pane.focusRight` | `terminal` | `cmd+alt+right` | – | `alt+shift+right` | – | `alt+shift+right` | – |
-| `pane.focusNext` | `terminal` | – | – | – | – | – | – |
-| `pane.focusPrevious` | `terminal` | – | – | – | – | – | – |
-| `pane.back` | `terminal` | `cmd+bracketleft` | – | `alt+left` | – | `alt+left` | – |
-| `pane.forward` | `terminal` | `cmd+bracketright` | – | `alt+right` | – | `alt+right` | – |
-| `pane.undoClose` | `terminal` | `cmd+shift+t` | – | `ctrl+shift+t` | – | `ctrl+shift+t` | – |
-| `view.toggleSidebar` | `terminal` | `cmd+b` | – | `ctrl+shift+b` | – | `ctrl+shift+b` | – |
-| `view.togglePanel` | `terminal` | `cmd+alt+b` | – | `alt+shift+b` | – | `alt+shift+b` | – |
-| `view.panel.next` | `terminal` | – | – | – | – | – | – |
-| `view.panel.previous` | `terminal` | – | – | – | – | – | – |
-| `view.panel.files` | `terminal` | `cmd+shift+e` | – | `ctrl+shift+e` | – | `ctrl+shift+e` | – |
-| `view.zoomIn` | `always` | `cmd+shift+equal`, `cmd+equal` | – | `ctrl+shift+equal`, `ctrl+equal` | – | `ctrl+shift+equal`, `ctrl+equal` | – |
-| `view.zoomOut` | `always` | `cmd+minus` | – | `ctrl+minus` | – | `ctrl+minus` | – |
-| `view.zoomReset` | `always` | `cmd+0` | – | `ctrl+0` | – | `ctrl+0` | – |
-| `view.panel.vault` | `terminal` | – | – | – | – | – | – |
-| `view.panel.usage` | `terminal` | – | – | – | – | – | – |
-| `view.panel.git` | `terminal` | `ctrl+shift+g` | – | `ctrl+shift+g` | – | `ctrl+shift+g` | – |
-| `view.panel.monitor` | `terminal` | – | – | – | – | – | – |
-| `view.panel.search` | `terminal` | `cmd+shift+f` | – | – | – | – | – |
-| `find.open` | `terminal` | `cmd+f` | `cmd+f` | `ctrl+shift+f` | `ctrl+shift+f` | `ctrl+shift+f` | `ctrl+shift+f` |
-| `find.next` | `terminal` | `cmd+g` | – | – | – | – | – |
-| `find.previous` | `terminal` | `cmd+shift+g` | – | – | – | – | – |
-| `code.open` | `terminal` | `cmd+j` | – | `ctrl+shift+j` | – | `ctrl+shift+j` | – |
-| `code.diff` | `terminal` | – | – | – | – | – | – |
-| `code.gitGraph` | `terminal` | – | – | – | – | – | – |
-| `git.graph` | `terminal` | – | – | – | – | – | – |
+| Command | When | `mac` | `windows` | `linux` |
+| --- | --- | --- | --- | --- |
+| `app.commandPalette` | `terminal` | `cmd+shift+p` | `ctrl+shift+p` | `ctrl+shift+p` |
+| `app.keyboardShortcuts` | `terminal` | `cmd+slash` | `ctrl+shift+slash` | `ctrl+shift+slash` |
+| `app.settings` | `terminal` | `cmd+comma` | `ctrl+comma` | `ctrl+comma` |
+| `app.agentAttention` | `terminal` | `cmd+shift+a` | `ctrl+shift+a` | `ctrl+shift+a` |
+| `app.addMachine` | `terminal` | – | – | – |
+| `app.fullDiskAccess` | `terminal` | – | – | – |
+| `ai.pushToTalk` | `always` | `alt` | `alt` | `alt` |
+| `workspace.switch` | `terminal` | `cmd+p` | `ctrl+shift+k` | `ctrl+shift+k` |
+| `workspace.next` | `terminal` | `cmd+ctrl+down` | `ctrl+shift+pagedown` | `ctrl+alt+down` |
+| `workspace.previous` | `terminal` | `cmd+ctrl+up` | `ctrl+shift+pageup` | `ctrl+alt+up` |
+| `workspace.new` | `terminal` | `cmd+n` | `ctrl+shift+n` | `ctrl+shift+n` |
+| `workspace.edit` | `terminal` | – | – | – |
+| `workspace.mute` | `terminal` | – | – | – |
+| `workspace.unmute` | `terminal` | – | – | – |
+| `workspace.close` | `terminal` | – | – | – |
+| `workspace.closeOthers` | `terminal` | – | – | – |
+| `tab.new` | `terminal` | `cmd+t` | `ctrl+t` | `ctrl+t` |
+| `tab.rename` | `terminal` | – | – | – |
+| `tab.next` | `terminal` | `cmd+shift+bracketright`, `ctrl+tab` | `ctrl+tab` | `ctrl+tab`, `ctrl+pagedown` |
+| `tab.previous` | `terminal` | `cmd+shift+bracketleft`, `ctrl+shift+tab` | `ctrl+shift+tab` | `ctrl+shift+tab`, `ctrl+pageup` |
+| `tab.select1` | `terminal` | `cmd+1` | `alt+1` | `alt+1` |
+| `tab.select2` | `terminal` | `cmd+2` | `alt+2` | `alt+2` |
+| `tab.select3` | `terminal` | `cmd+3` | `alt+3` | `alt+3` |
+| `tab.select4` | `terminal` | `cmd+4` | `alt+4` | `alt+4` |
+| `tab.select5` | `terminal` | `cmd+5` | `alt+5` | `alt+5` |
+| `tab.select6` | `terminal` | `cmd+6` | `alt+6` | `alt+6` |
+| `tab.select7` | `terminal` | `cmd+7` | `alt+7` | `alt+7` |
+| `tab.select8` | `terminal` | `cmd+8` | `alt+8` | `alt+8` |
+| `tab.select9` | `terminal` | `cmd+9` | `alt+9` | `alt+9` |
+| `tab.close` | `terminal` | `cmd+shift+w` | `ctrl+shift+w` | `ctrl+shift+w` |
+| `tab.closeOthers` | `terminal` | – | – | – |
+| `tab.closeRight` | `terminal` | – | – | – |
+| `tab.closeSelected` | `terminal` | – | – | – |
+| `tab.pin` | `terminal` | – | – | – |
+| `tab.unpin` | `terminal` | – | – | – |
+| `tab.mute` | `terminal` | – | – | – |
+| `tab.unmute` | `terminal` | – | – | – |
+| `browser.open` | `terminal` | – | – | – |
+| `browser.reload` | `terminal` | – | – | – |
+| `browser.focusAddress` | `editor` | `cmd+l` | `ctrl+l` | `ctrl+l` |
+| `chat.new` | `terminal` | – | – | – |
+| `whiteboard.open` | `terminal` | – | – | – |
+| `databases.open` | `terminal` | – | – | – |
+| `pane.splitRight` | `terminal` | `cmd+d` | `alt+shift+equal` | `ctrl+shift+d` |
+| `pane.splitDown` | `terminal` | `cmd+shift+d` | `alt+shift+minus` | `ctrl+shift+o` |
+| `pane.close` | `terminal` | `cmd+w` | – | – |
+| `pane.zoom` | `terminal` | `cmd+shift+enter` | `ctrl+shift+enter` | `ctrl+shift+enter` |
+| `pane.leave` | `editor` | `ctrl+b` | `ctrl+b` | `ctrl+b` |
+| `pane.rename` | `terminal` | – | – | – |
+| `pane.actions` | `terminal` | – | – | – |
+| `pane.focusLeft` | `terminal` | `cmd+alt+left` | `alt+shift+left` | `alt+shift+left` |
+| `pane.focusDown` | `terminal` | `cmd+alt+down` | `alt+shift+down` | `alt+shift+down` |
+| `pane.focusUp` | `terminal` | `cmd+alt+up` | `alt+shift+up` | `alt+shift+up` |
+| `pane.focusRight` | `terminal` | `cmd+alt+right` | `alt+shift+right` | `alt+shift+right` |
+| `pane.focusNext` | `terminal` | – | – | – |
+| `pane.focusPrevious` | `terminal` | – | – | – |
+| `pane.back` | `terminal` | `cmd+bracketleft` | `alt+left` | `alt+left` |
+| `pane.forward` | `terminal` | `cmd+bracketright` | `alt+right` | `alt+right` |
+| `pane.undoClose` | `terminal` | `cmd+shift+t` | `ctrl+shift+t` | `ctrl+shift+t` |
+| `agents.preview.cycle` | `terminal` | `cmd+shift+v` | – | – |
+| `view.toggleSidebar` | `terminal` | `cmd+b` | `ctrl+shift+b` | `ctrl+shift+b` |
+| `view.togglePanel` | `terminal` | `cmd+alt+b` | `alt+shift+b` | `alt+shift+b` |
+| `view.panel.next` | `terminal` | – | – | – |
+| `view.panel.previous` | `terminal` | – | – | – |
+| `view.panel.files` | `terminal` | `cmd+shift+e` | `ctrl+shift+e` | `ctrl+shift+e` |
+| `view.zoomIn` | `always` | `cmd+shift+equal`, `cmd+equal` | `ctrl+shift+equal`, `ctrl+equal` | `ctrl+shift+equal`, `ctrl+equal` |
+| `view.zoomOut` | `always` | `cmd+minus` | `ctrl+minus` | `ctrl+minus` |
+| `view.zoomReset` | `always` | `cmd+0` | `ctrl+0` | `ctrl+0` |
+| `view.panel.vault` | `terminal` | – | – | – |
+| `view.panel.usage` | `terminal` | – | – | – |
+| `view.panel.git` | `terminal` | `ctrl+shift+g` | `ctrl+shift+g` | `ctrl+shift+g` |
+| `view.panel.monitor` | `terminal` | – | – | – |
+| `view.panel.search` | `terminal` | `cmd+shift+f` | `ctrl+alt+f` | `ctrl+alt+f` |
+| `view.panel.collab` | `terminal` | – | – | – |
+| `view.panel.whiteboard` | `terminal` | – | – | – |
+| `browser.forwards` | `terminal` | – | – | – |
+| `find.open` | `terminal` | `cmd+f` | `ctrl+shift+f` | `ctrl+shift+f` |
+| `find.next` | `terminal` | `cmd+g` | – | – |
+| `find.previous` | `terminal` | `cmd+shift+g` | – | – |
+| `code.open` | `terminal` | `cmd+j` | `ctrl+shift+j` | `ctrl+shift+j` |
+| `code.diff` | `terminal` | – | – | – |
+| `code.gitGraph` | `terminal` | – | – | – |
+| `git.graph` | `terminal` | – | – | – |
 
 <!-- end of make tokens: commands -->
 
-In terminals ([26](features/26-web-terminals.md)):
-
-- Keys are encoded for the program's mode (legacy, application cursor and keypad, kitty keyboard protocol); the bytes are in [`vt-keys.json`](../web/src/__tests__/testdata/vt-keys.json). Shift+Enter is `CSI 13;2u` under the kitty protocol; Alt+Enter is `ESC CR`.
-- Drag selects (double click a word, triple click a line; Shift-drag where the program takes the mouse); `terminal.copyOnSelect` copies on release. The wheel scrolls the scrollback (arrow keys on the alternate screen).
-- ⌘/Ctrl-click opens paths (by default in the File Explorer's preview editor, `files.openLinks = "editor"`; media in a preview pane, or code in VS Code when `files.openLinks = "vscode"`) and URLs.
-- `find.open` searches the terminal and its scrollback (ASCII case-insensitive): Enter older, Shift+Enter newer, Escape closes.
-- Pasting or dropping files uploads them to the terminal's machine and pastes their paths (dropped files go to the terminal's directory); the right-click menu downloads paths and chosen files (folders as zips). The downloads panel is in the status bar.
-
-With the mouse: double-click a pane title, tab or workspace to rename it; drag a pane by its header onto another pane (swap or split), a tab or `+`; drag tabs, workspaces and machines to reorder; Escape cancels. Right-click a pane header, tab, workspace or machine for its commands.
-
 ## HTTP and WebSocket endpoints
 
-Every endpoint passes the same guards (Host, Origin, proxy secret, [SECURITY.md](../SECURITY.md)); those marked *writes* are refused below the `operate` level (`403 forbidden`), and a request whose user has no level is refused altogether ([08](features/08-web-access-and-security.md#users-and-authorization)). Messages are in [architecture](architecture.md); `{id}` is a machine's id. `make check` fails when a route of the hub is missing here (`backend/scripts/reference.ts`).
+The hub serves these over authenticated hublink sessions, and the desktop app's built-in hub to its windows ([architecture](architecture.md)). `{id}` is a machine's id. A route that changes state is refused below `operate` (`mutating`, `backend/kernel/http/app.ts`); access management, devices, remote publishing, AI provider entries and keys, the managed config's files and dependency changes need `admin` ([08](features/08-web-access-and-security.md)).
 
 ### Hub
 
-| Endpoint | Writes | Purpose |
-| --- | --- | --- |
-| `GET /ws` | – | Event channel (WebSocket): machines, agents, settings, keybindings, program windows, downloads. |
-| `GET /api/v1/term` | – | Terminal protocol (WebSocket) ([22](features/22-terminal-protocol.md)). |
-| `GET /api/config` | – | Name, slug, version, `level` (the user's: `view`, `operate` or `admin`), `ssh_login` (false on Windows), `client` (`desktop` with the app's launch token cookie, else `browser`). |
-| `GET /api/settings` | – | Setting definitions, values (per machine too), problems, the user's `level`, and `client`. |
-| `PUT /api/settings` | writes | Sets one value (`{"key", "value", "machine"?}`). |
-| `DELETE /api/settings` | writes | Removes one value. |
-| `DELETE /api/settings/unknown` | writes | Removes the keys of the settings file no setting has (an earlier or later version's), globally and in machines' entries. |
-| `GET /api/keybindings` | – | Commands, default keys per platform, user rules, bindings in effect, conflicts, the user's `level`. |
-| `PUT /api/keybindings` | writes | Replaces the user's rules. |
-| `GET /api/perf` | – | The hub process's own use: `{"cpu_ms", "memory", "goroutines" (the event loop's active resources), "uptime_ms", "cpus"}` ([13](features/13-settings-and-appearance.md)). |
-| `/` | – | The web UI (`/licenses.md`: its bundle's notices); other paths get the app shell, except unknown `/api/…` paths (404). |
+| Endpoint | Purpose |
+| --- | --- |
+| `/` | The guard every request passes: Host, Origin and the caller's authentication ([SECURITY.md](../SECURITY.md)). |
+| `GET /ws` | The hub's event channel (WebSocket). |
+| `GET /api/ui/ws` | The UI's event channel (WebSocket): its settings, keybindings and Web Apps. |
+| `GET /api/v1/term` | The terminal protocol (WebSocket, [22](features/22-terminal-protocol.md)). |
+| `GET /api/config`, `GET /api/backend/config`, `GET /api/ui/config` | The hub's name and version, the caller's level, device class and capabilities. |
+| `GET /api/settings`, `PUT /api/settings`, `DELETE /api/settings`, `DELETE /api/settings/unknown` | Settings: definitions and values; set or remove one; remove the keys no setting has. |
+| `GET /api/backend/settings`, `PUT /api/backend/settings`, `DELETE /api/backend/settings`, `DELETE /api/backend/settings/unknown` | The same for the hub's own settings, per machine too. |
+| `GET /api/ui/settings`, `PUT /api/ui/settings`, `DELETE /api/ui/settings`, `DELETE /api/ui/settings/unknown` | The same for the UI's settings. |
+| `GET /api/keybindings`, `PUT /api/keybindings` | Commands, default keys, the user's rules and conflicts; replaces the rules. |
+| `GET /api/web-apps`, `PUT /api/web-apps` | The desktop app's Web Apps and profiles ([45](features/45-web-apps.md)). |
+| `GET /api/perf` | The hub process's CPU and memory use. |
+
+### Access
+
+Authorization ([08](features/08-web-access-and-security.md)) and remote publishing ([46](features/46-remote-mode.md)).
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/access/capabilities` | The caller's level, device class and what it may do. |
+| `GET /api/access` | The whole authorization state. |
+| `GET /api/access/users`, `POST /api/access/users`, `PATCH /api/access/users/{uid}`, `DELETE /api/access/users/{uid}` | Users. |
+| `GET /api/access/grants`, `PUT /api/access/grants`, `DELETE /api/access/grants` | Grants: a subject's level on the resources of a tag. |
+| `GET /api/access/tags`, `PUT /api/access/tags`, `DELETE /api/access/tags` | Custom tags of machines, workspaces and plugins. |
+| `GET /api/access/pair-requests`, `POST /api/access/pair-requests/{rid}/approve`, `DELETE /api/access/pair-requests/{rid}` | Unknown devices' pairing requests: list, approve, reject. |
+| `GET /api/access/pair-codes`, `POST /api/access/pair-codes`, `GET /api/access/pair-codes/{cid}`, `POST /api/access/pair-codes/{cid}/approve`, `DELETE /api/access/pair-codes/{cid}` | One-time pairing codes: list, issue, read, approve a claim, cancel or reject. |
+| `GET /api/devices`, `DELETE /api/devices/{did}` | Paired devices; revokes one, ending its sessions at once. |
+| `GET /api/remote` | What the hub publishes (SSH, WSS, the Cloud) and any error. |
+| `POST /api/remote/cloud/login`, `DELETE /api/remote/cloud/login`, `POST /api/remote/cloud/logout` | Signs in to the Cloud with a device code, cancels, signs out. |
+| `POST /api/remote/cloud/pair`, `GET /api/remote/cloud/pair/{sid}`, `POST /api/remote/cloud/pair/{sid}/confirm` | Pairs a device by the Cloud's QR code: start, poll, confirm. |
+| `PUT /api/push/target`, `DELETE /api/push/target` | The calling phone's lock-screen notification target ([53](features/53-mobile-pwa.md#notifications)). |
+| `PUT /api/push/presence` | Whether the calling phone shows its app. |
 
 ### Machines
 
-| Endpoint | Writes | Purpose |
-| --- | --- | --- |
-| `GET /api/machines` | – | Every machine's state, agent info and terminal core state; never-connected machines carry `code` `invalid_target` or `local_unsupported`, machines whose build could not be deployed `failure` (`platform_unsupported`, `cpu_unsupported`, `libs_missing`, `build_unavailable`) with `error`; a connecting machine `deploy`, what its dial is doing (`step`: `probe`, `download`, `upload` with `sent` and `total` bytes, `install`, `start`); an auto-retrying error `retrying: true`; a user-interrupted machine `stopped: true`. |
-| `POST /api/machines` | writes | Adds and stores an SSH machine (`{"target", "label"}`). |
-| `PUT /api/machines/order` | writes | Stores the machines' order (`{"order": [ids]}`, each once). |
-| `GET /api/ssh/hosts` | writes | Host aliases of the hub host's ssh configuration not yet machines (`[{"alias", "hostname"?, "user"?}]`) ([02](features/02-multi-machine-transport.md)). |
-| `DELETE /api/m/{id}` | writes | Removes a stored machine. |
-| `PUT /api/m/{id}/label` | writes | Renames a machine. |
-| `PUT /api/m/{id}/target` | writes | Replaces an SSH machine's target atomically with a new id at the same position in the order (keeping a custom label; forgets the old id in every feature including vault grants). |
-| `PUT /api/m/{id}/enabled` | writes | Enables or disables a machine. |
-| `GET /api/m/{id}/auth` | writes | Interactive ssh login (WebSocket, `?cols=&rows=`); `501 ssh_login_unsupported` on Windows. |
-| `GET /api/m/{id}/hc` | – | Terminal core: installed, running, version. |
-| `POST /api/m/{id}/hc/{action}` | writes | `start`, `stop` or `restart` the terminal core. |
-| `GET /api/m/{id}/privacy` | – | macOS Full Disk Access of the agent (`files`) and the terminal core (`terminals`): `granted`, `denied` or `unknown`; `hc` is the terminal core's executable. Starts no terminal core. |
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/machines` | The machines the caller may see, with their state. |
+| `POST /api/machines` | Adds an SSH machine. |
+| `PUT /api/machines/order` | The machines' order. |
+| `GET /api/ssh/hosts` | The hub host's ssh configuration's host aliases not yet machines. |
+| `DELETE /api/m/{id}`, `PUT /api/m/{id}/label`, `PUT /api/m/{id}/target`, `PUT /api/m/{id}/enabled` | Removes, renames, retargets, enables or disables a machine. |
+| `GET /api/m/{id}/auth` | Interactive ssh login in a terminal (WebSocket). |
+| `POST /api/m/{id}/auth/login`, `DELETE /api/m/{id}/auth/login` | An ssh sign-in whose prompts the page answers ([02](features/02-multi-machine-transport.md)), `accept_host_key` trusting a key never seen (administrators); ends it. |
+| `GET /api/machines/known-hosts`, `DELETE /api/machines/known-hosts/{id}` | The host keys the hub's ssh trusts; removes one (administrators). |
+| `GET /api/m/{id}/auth/secret`, `DELETE /api/m/{id}/auth/secret` | Which sign-in secrets are saved in the vault (one per kind); forgets them, or the one of `?kind=password\|passphrase`. |
+| `GET /api/m/{id}/hc`, `POST /api/m/{id}/hc/{action}` | The terminal core's state; `start`, `stop` or `restart` it. |
+| `GET /api/m/{id}/privacy` | macOS Full Disk Access of the node and the terminal core. |
 
 ### Files
 
-| Endpoint | Writes | Purpose |
-| --- | --- | --- |
-| `GET /api/m/{id}/file` | – | A file (`?path=`, `&download=1` as attachment, `&max_size=` byte cap returning `413` if larger) with HTTP ranges; `404` missing, `403` denied, `502` machine error. |
-| `GET /api/m/{id}/list` | – | A directory's entries (`?path=`), at most 20 000. |
-| `GET /api/m/{id}/download` | – | One file, or several paths as a zip (`?path=`…, `&dl=<id>` to follow on `/ws`). |
-| `POST /api/m/{id}/upload` | writes | Writes the body to a file (`?name=`, `&dir=` absolute, else the upload directory). |
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/m/{id}/file` | A file, with HTTP ranges. |
+| `GET /api/m/{id}/list` | A directory's entries. |
+| `GET /api/m/{id}/download` | A file, or several paths as a zip. |
+| `POST /api/m/{id}/upload` | Writes the body to a file. |
 
 ### VS Code and program windows
 
-| Endpoint | Writes | Purpose |
-| --- | --- | --- |
-| `GET /api/m/{id}/code/status` | – | Whether code-server is installed and runs. The VS Code routes answer `404 plugin_disabled` while VS Code is off for the client kind. |
-| `POST /api/m/{id}/code/start` | writes | Installs and starts code-server. |
-| `POST /api/m/{id}/code/stop` | – | Releases code-server (allowed to viewers). |
-| `/m/{id}/code/` | writes | code-server behind the hub's proxy (`/m/{id}/code` redirects here). |
-| `POST /api/m/{id}/bridge` | writes | A command for a VS Code window (open, diff, Git Graph); the reply names the window that took it ([05](features/05-vscode-panes.md)). |
-| `GET /api/gui` | – | Program windows of every machine. |
-| `POST /api/m/{id}/gui/enable` | writes | Gives open terminals the display (`{"terminals": [...]}`, empty for all). |
-| `GET /m/{id}/gui/{win}` | – | A program window's page. |
-| `GET /m/{id}/gui/{win}/ws` | – | A window's frames, events and input (WebSocket; `?video=` the streams the browser decodes). |
-| `POST /m/{id}/gui/{win}/close` | writes | Asks a window to close. |
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/m/{id}/code/status`, `POST /api/m/{id}/code/start`, `POST /api/m/{id}/code/stop` | code-server's state; installs and starts it; stops it ([05](features/05-vscode-panes.md)). |
+| `/m/{id}/code/` | code-server behind the hub's proxy (`/m/{id}/code` redirects there). |
+| `POST /api/m/{id}/bridge` | A command for a VS Code window: open, diff, Git Graph. |
+| `GET /api/gui` | The program windows of every machine ([14](features/14-gui-windows.md)). |
+| `POST /api/m/{id}/gui/enable` | Gives open terminals the display. |
+| `POST /api/m/{id}/gui/override` | Overrides a machine's program windows for now: paused, without a GPU, or some GPUs blocked. |
+| `POST /api/m/{id}/gui/restart` | Restarts the display now with the kind and GPU asked for. |
+| `GET /m/{id}/gui/{win}/ws`, `POST /m/{id}/gui/{win}/close` | A window's frames and input (WebSocket); asks it to close. |
 
 ### Plugins
 
-Plugin routes answer `404 plugin_disabled` while their plugin is off; changes are audited as `<plugin>.<action>` with their outcome ([27](features/27-plugins.md)). Errors are `{error, message}` codes.
+A plugin's routes are below `/api/p/<plugin>/` and `/api/m/{id}/p/<plugin>/` ([27](features/27-plugins.md)).
 
-| Endpoint | Writes | Purpose |
-| --- | --- | --- |
-| `POST /api/m/{id}/p/files/stat` | – | State of 1–200 paths (`{"paths"}`) for the explorer's poll; a POST only for size ([28](features/28-file-explorer.md)). |
-| `GET /api/m/{id}/p/files/find` | – | Bounded recursive file and directory search below `?dir=` (`&query=`, `&limit=` 1–500, default 50, `&match=fuzzy\|name`, `&regex=1`, `&hidden=1`, `&exclude=`); `match=fuzzy` (default, for `@` path completion) respects `.gitignore` and caps at 2000 entries / 2 s, `match=name` (for the explorer's whole-project filename filter) honors `hidden` and `exclude` and caps at 50000 entries / 5 s; never follows symlinks; invalid regex answers `400 bad_regex`. |
-| `POST /api/m/{id}/p/files/{action}` | writes | `mkdir` (`"unique"`), `mkdirs`, `create`, `rename`, `move`, `copy`, `trash`, `remove`; never replaces existing names. |
-| `POST /api/m/{id}/p/files/write` | writes | Saves the body (≤ 8 MiB) to `?path=` if it still has `&mtime=&size=` (`&new=1`, `&force=1`); else `409 conflict`. |
-| `POST /api/m/{id}/p/files/upload` | writes | Writes the body (≤ 4 GiB) to `?path=` under a free name, or over it with `&replace=1`. |
-| `GET /api/m/{id}/p/files/reveal` | – | `{"available"}`: whether Reveal in Finder is offered (the hub's own machine, a client on the hub host). |
-| `POST /api/m/{id}/p/files/reveal` | writes | Shows `{"path"}` in the hub host's file manager. |
-| `GET /api/m/{id}/p/git/{read}` | – | Git reads ([31](features/31-git.md)): `repo`, `status`, `log`, `show`, `blob`, `branches`, `tags`, `stashes`, `diffStat`, `watch`, `repos` (the repositories below `?dir=`, found by their `.git` without running git: `&depth=` 1–4, default 3, `&limit=` ≤ 512, default 256, `&hidden=1` searches dot directories; at most 4000 directories looked at, `truncated` when a bound stopped it). |
-| `POST /api/m/{id}/p/git/summaries` | – | Git read with a JSON body `{"repos": [...]}` (≤ 64 top levels): each repository's branch, ahead, behind and counts of staged, unstaged, untracked and conflicted files from a status without ignored files, or its `error` code; three at a time, 20 s for all. |
-| `POST /api/m/{id}/p/git/{change}` | writes | Git changes (JSON ≤ 5 MiB): `stage`, `unstage`, `applyPatch`, `discard`, `commit`, `checkout`, `branchCreate`, `branchDelete`, `branchRename`, `merge`, `rebase`, `abort`, `continue`, `cherryPick`, `revert`, `reset`, `tagCreate`, `tagDelete`, `stashPush`, `stashApply`, `stashPop`, `stashDrop`, `fetch`, `pull`, `push`. |
-| `GET /api/p/browser/forwards` | – | Port forwards and whether this client can use them ([32](features/32-browser-and-ports.md)). |
-| `POST /api/m/{id}/p/browser/forwards` | writes | Makes or reuses the forward of `{"port"}`; hub-host clients only, at most 32. |
-| `DELETE /api/m/{id}/p/browser/forwards/{port}` | writes | Stops a forward and its connections. |
-| `GET /api/m/{id}/p/browser/listening` | – | TCP ports the user's programs listen on. |
-| `GET /api/m/{id}/p/monitor/metrics` | – | Live CPU, memory, GPU, network and disk figures ([34](features/34-system-monitor.md)). |
-| `GET /api/m/{id}/p/monitor/processes` | – | The machine's process table. |
-| `POST /api/m/{id}/p/monitor/signal` | writes | Sends an allowlisted signal (`{"pid", "signal"}`, default `TERM`); `pid` > 1. |
-| `POST /api/m/{id}/p/search/search` | – | Project Search: the files below `dir` whose contents match `query` (`regex`, `caseSensitive`, `wholeWord`, `include` and `exclude` comma-separated globs, `maxResults` up to 5000, 2000 by default; JSON of at most 16 KiB; reads only, allowed to viewers); answers `engine` (`rg` or `builtin`), `dir`, `files` (`path` relative to `dir`, `matches` with `line`, `col`, `preview`, `ranges`), `matchCount`, `truncated` and `reason` (`max_results`, `timeout`, `max_files`); failures `bad_regex`, `bad_glob`, `not_found`, `not_dir`, `denied`, `busy`, and 504 `timeout` after 45 s ([41](features/41-project-search.md)). |
-| `GET /api/p/usage` | – | AI usage snapshot (accounts, windows, pace, status pages, alerts); `?watch=1` marks a panel open; `ETag` ([29](features/29-ai-usage.md)). |
-| `GET /api/p/usage/cost` | – | Log cost at API prices by day, provider, model, project and machine (`?days=` 1–90, `&tz=`), and each machine's quarters of an hour with spend since `recentSince` (8 days back) by provider; `ETag`. |
-| `POST /api/p/usage/refresh` | writes | Polls every machine now, at most every 30 s (`202 {queued, at}`). |
-| `PUT /api/m/{id}/p/usage/deepseek-key` | writes | Writes the machine's DeepSeek key (`{"key"}`, `""` removes); never read back. |
-| `GET /api/m/{id}/p/usage/session` | – | One agent session's use at API prices (`?kind=claude\|codex\|grok\|kimi\|agy\|opencode`, `&session=` UUID or OpenCode `ses_*`, or unambiguous `&cwd=` and optional `&pid=`). |
-| `GET /api/m/{id}/p/agents/resolve` | – | Whether a session's transcript exists and ran in a directory (`?kind=&session=&cwd=`): `{ok}` or `{ok: false, code}` ([33](features/33-workspace-restore.md)). |
-| `GET /api/m/{id}/p/history` | – | The machine's terminal output snapshots and whether herdr-core restores screens itself ([36](features/36-terminal-history.md)). |
-| `GET /api/m/{id}/p/history/read` | – | One generation's bytes (`?terminal=&generation=current\|previous`), ≤ 2 MiB, as a sandboxed attachment. |
-| `DELETE /api/m/{id}/p/history` | writes | Removes one terminal's (`?terminal=`) or all snapshots. |
-| `POST /api/m/{id}/p/history/adopt` | writes | Gives terminal `?to=` the newest snapshot of `&from=` (which it replaced) as its previous one, and removes `from`'s. |
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/m/{id}/p/files/stat` | The state of paths, for the file explorer ([28](features/28-file-explorer.md)). |
+| `POST /api/m/{id}/p/files/usage` | What paths hold: counts and sizes. |
+| `GET /api/m/{id}/p/files/find` | Files and folders below a directory, by name. |
+| `POST /api/m/{id}/p/files/{action}` | `mkdir`, `mkdirs`, `create`, `rename`, `move`, `copy`, `trash`, `untrash`, `remove`. |
+| `POST /api/m/{id}/p/files/write` | Saves a file unless it changed since it was read. |
+| `POST /api/m/{id}/p/files/upload` | Uploads a file. |
+| `GET /api/m/{id}/p/files/reveal`, `POST /api/m/{id}/p/files/reveal` | Whether Reveal in Finder is offered; shows a path in the hub host's file manager. |
+| `POST /api/m/{id}/p/search/search` | Searches the contents of the files below a directory ([41](features/41-project-search.md)). |
+| `GET /api/m/{id}/p/git/{read}` | Git reads ([31](features/31-git.md)): `repo`, `status`, `log`, `show`, `blob`, `branches`, `tags`, `stashes`, `diffStat`, `watch`, `repos`. |
+| `GET /api/m/{id}/p/git/raw` | A file's bytes in the index, HEAD or a revision. |
+| `POST /api/m/{id}/p/git/summaries` | The status of several repositories. |
+| `POST /api/m/{id}/p/git/{change}` | Git changes: `stage`, `unstage`, `applyPatch`, `discard`, `commit`, `checkout`, `branchCreate`, `branchDelete`, `branchRename`, `merge`, `rebase`, `abort`, `continue`, `cherryPick`, `revert`, `reset`, `tagCreate`, `tagDelete`, `stashPush`, `stashApply`, `stashPop`, `stashDrop`, `fetch`, `pull`, `push`. |
+| `GET /api/p/browser/forwards` | Port forwards to the hub host ([32](features/32-browser-and-ports.md)). |
+| `POST /api/m/{id}/p/browser/forwards`, `PUT /api/m/{id}/p/browser/forwards/{port}`, `DELETE /api/m/{id}/p/browser/forwards/{port}` | Makes, changes or stops the forward of a machine's port. |
+| `GET /api/m/{id}/p/browser/listening`, `POST /api/m/{id}/p/browser/listening/{port}/stop` | The ports the user's programs listen on; ends the program on one. |
+| `GET /api/m/{id}/p/monitor/metrics`, `GET /api/m/{id}/p/monitor/processes`, `POST /api/m/{id}/p/monitor/signal` | Live figures, the process table, a signal to a process ([34](features/34-system-monitor.md)). |
+| `GET /api/p/usage`, `GET /api/p/usage/cost` | AI usage, and its cost at API prices ([29](features/29-ai-usage.md)). |
+| `POST /api/p/usage/refresh`, `POST /api/m/{id}/p/usage/agy-read` | Polls the machines now; the second also reads Antigravity with `agy` once. |
+| `GET /api/m/{id}/p/usage/deepseek-key`, `PUT /api/m/{id}/p/usage/deepseek-key` | Whether the machine has a DeepSeek key; sets or removes it. |
+| `GET /api/m/{id}/p/usage/session` | One agent session's use at API prices. |
+| `GET /api/m/{id}/p/agents/resolve` | Whether a session's transcript exists ([33](features/33-workspace-restore.md)). |
+| `GET /api/m/{id}/p/agents/tail` | Pages of sessions' transcripts ([35](features/35-agent-native-view.md)). |
+| `GET /api/m/{id}/p/agents/candidates`, `POST /api/m/{id}/p/agents/choose` | The sessions that may be a terminal's agent's; the user's choice. |
+| `GET /api/m/{id}/p/history`, `GET /api/m/{id}/p/history/read`, `DELETE /api/m/{id}/p/history`, `POST /api/m/{id}/p/history/adopt` | Terminal output snapshots ([36](features/36-terminal-history.md)): list, read, remove, hand to the terminal that replaced theirs. |
+| `GET /api/p/providers`, `POST /api/p/providers`, `PATCH /api/p/providers/{pid}`, `DELETE /api/p/providers/{pid}` | AI provider entries ([44](features/44-ai-providers.md)). |
+| `PUT /api/p/providers/{pid}/key`, `DELETE /api/p/providers/{pid}/key` | An entry's API key. |
+| `GET /api/p/providers/{pid}/models`, `POST /api/p/providers/{pid}/models`, `POST /api/p/providers/{pid}/test` | An entry's models; reads them again; a test call. |
+| `GET /api/p/ai/status` | The AI assistant's readiness per task, its engines and local models ([43](features/43-ai-assistant.md)). |
+| `POST /api/p/ai/run` | Runs a task: `commit`, `review`, `explain`, `translate`, `polish`, `complete`. |
+| `POST /api/p/ai/complete/warm` | Loads the local completion model. |
+| `GET /api/p/ai/speech/ws` | Dictation audio to local speech recognition (WebSocket). |
+| `POST /api/p/ai/events` | What the client did with answers, as counts. |
+| `GET /api/p/ai/dictation/habits`, `POST /api/p/ai/dictation/habits`, `DELETE /api/p/ai/dictation/habits` | The user's last dictations, which polishing learns from. |
+| `DELETE /api/p/ai/dictation/habits/{id}` | Forgets one of them. |
+| `GET /api/p/ai/stats`, `GET /api/p/ai/usage` | Completion and dictation statistics; long-term usage. |
+| `GET /api/p/ai/cache`, `DELETE /api/p/ai/cache` | The review cache. |
+| `GET /api/p/ai/models`, `POST /api/p/ai/models/{id}/install`, `DELETE /api/p/ai/models/{id}/install`, `DELETE /api/p/ai/models/{id}` | Local models: list, download, cancel, remove. |
+| `POST /api/p/ai/runtime/install`, `DELETE /api/p/ai/runtime/install`, `DELETE /api/p/ai/runtime` | The hub's native AI runtime: download, cancel, remove. |
+| `GET /api/p/whiteboard/boards`, `POST /api/p/whiteboard/boards` | Whiteboards ([51](features/51-whiteboard.md)): list, create. |
+| `GET /api/p/whiteboard/boards/{boardId}`, `PUT /api/p/whiteboard/boards/{boardId}`, `DELETE /api/p/whiteboard/boards/{boardId}` | A whiteboard: read, save, remove. |
+| `PUT /api/p/whiteboard/boards/{boardId}/title`, `PUT /api/p/whiteboard/boards/{boardId}/workspaces` | Renames it; the workspaces it belongs to. |
 
 ### Agent chats
 
-The chat plugin ([37](features/37-agent-chats.md)). GETs never start a machine's chat host and answer `409 not_running` without one; changes start it; they are refused below `operate`.
+The chat plugin ([37](features/37-agent-chats.md)).
 
-| Endpoint | Writes | Purpose |
-| --- | --- | --- |
-| `GET /api/m/{id}/p/chat/agents` | – | Agent kinds the chat host can start, with version or reason (`not_found`, `unsupported`); hub-cached (bypass with `?refresh=1`). |
-| `POST /api/m/{id}/p/chat/agents` | writes | The same, starting the host (optional `?refresh=1`). |
-| `GET /api/m/{id}/p/chat/models` | – | Cached model list for an agent kind (`?kind=`), starting no host or agent. |
-| `POST /api/m/{id}/p/chat/models` | writes | Refreshes or fetches the model list for an agent kind (`{kind, cwd?, refresh?}`), starting the host and probing the agent. |
-| `GET /api/m/{id}/p/chat/chats` | – | The machine's chats, latest first. |
-| `POST /api/m/{id}/p/chat/sessions` | writes | A page of an agent's sessions for a directory (`?kind=&cwd=&cursor=`, optional `&refresh=1` to bypass the hub cache); a change because listing may run the agent. |
-| `POST /api/m/{id}/p/chat/new` | writes | A new chat (`{kind, cwd, resume?, import?, options?: {model?, effort?, mode?, models?}, workspace?}`; `models`: at most 64 models to start with, in order, when the agent does not offer `model`). When `workspace` has linked vault presets and the vault is unlocked, injects resolved preset env vars into the new agent process (never persisted to disk) and returns an optional non-secret `vault` summary. |
-| `POST /api/m/{id}/p/chat/fork` | writes | Forks a chat (`{chat, upToSeq?, title?}`) into a new chat using native session fork where supported or a context-seeded fallback. |
-| `POST /api/m/{id}/p/chat/switch` | writes | Exports a chat's conversation digest and creates a new chat of `targetKind` (`{chat, targetKind, options?, upToSeq?, maxBytes?}`) seeded once with that context. |
-| `GET /api/m/{id}/p/chat/export` | – | Bounded Markdown digest (`?chat=`, optional `&upToSeq=&maxBytes=`) or lossless raw JSON (`&format=json`) of a chat's conversation. |
-| `GET /api/m/{id}/p/chat/events` | – | One page of a chat's stored events strictly before `&before=` or after `&after=` (`?chat=`, optional `&limit=`, 1–1000), starting no host; redacts `stderr` for viewers. |
-| `POST /api/m/{id}/p/chat/close` | writes | Ends a chat's agent, keeping the chat (`?chat=`). |
-| `DELETE /api/m/{id}/p/chat/chat` | writes | Forgets a chat and its log; the agent's own session stays. |
-| `POST /api/m/{id}/p/chat/archive` | writes | Ends the agent and keeps the chat archived. |
-| `POST /api/m/{id}/p/chat/unarchive` | writes | Takes an archived chat back. |
-| `POST /api/m/{id}/p/chat/seen` | writes | Marks a chat seen up to `&seq=`. |
-| `POST /api/m/{id}/p/chat/handoff` | writes | Ends the agent so its session continues in a terminal; `409 busy` during a turn. |
-| `POST /api/m/{id}/p/chat/trust` | writes | Trusts a directory and those below (`?cwd=`); unsafe folders get `403 unsafe_folder`. |
-| `POST /api/m/{id}/p/chat/untrust` | writes | Takes back the trust covering a directory. |
-| `GET /api/m/{id}/p/chat/trusted` | – | Trusted folders (`{trusted: [{cwd, at}]}`). |
-| `POST /api/m/{id}/p/chat/trusted` | writes | The same, starting the host. |
-| `POST /api/m/{id}/p/chat/host/stop` | writes | Stops the chat host; `409 busy` while a chat works. |
-| `GET /api/p/chat/hosts` | – | Every machine's chat host and its active sessions, starting none. |
-| `GET /api/p/chat/states` | – | Every machine's chat states as last read, with revisions continued on `/ws`. |
-| `GET /api/p/chat/ws` | – | The chat WebSocket, one per page ([architecture](architecture.md#chats-backendsharedprotochatproto-backendfeatureschat)): subscriptions (≤ 64, 32 per machine; cold attaches accept `tail` and `around` for local-first windowing) and commands; viewers are refused commands. |
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/p/chat/ws` | The chat WebSocket, one per page, for every machine's chats. |
+| `GET /api/p/chat/hosts`, `GET /api/p/chat/states` | Every machine's chat host; its chats' states. |
+| `GET /api/m/{id}/p/chat/agents`, `POST /api/m/{id}/p/chat/agents` | The agents the chat host can start; the `POST` starts the host. |
+| `GET /api/m/{id}/p/chat/models`, `POST /api/m/{id}/p/chat/models` | An agent's models as cached; fetched again. |
+| `GET /api/m/{id}/p/chat/chats` | The machine's chats. |
+| `POST /api/m/{id}/p/chat/sessions` | An agent's sessions in a directory, those the caller hid marked. |
+| `POST /api/m/{id}/p/chat/sessions/hide` | Hides one of them from the caller's list, or shows it again. |
+| `POST /api/m/{id}/p/chat/new` | A new chat. |
+| `POST /api/m/{id}/p/chat/fork`, `POST /api/m/{id}/p/chat/switch` | Forks a chat, also as a side chat (`/btw`); a chat of another agent seeded with one's conversation. |
+| `GET /api/m/{id}/p/chat/export`, `GET /api/m/{id}/p/chat/events` | A chat's conversation as Markdown or JSON; a page of its stored events. |
+| `POST /api/m/{id}/p/chat/close`, `POST /api/m/{id}/p/chat/archive`, `POST /api/m/{id}/p/chat/unarchive`, `DELETE /api/m/{id}/p/chat/chat` | Ends a chat's agent; archives the chat; takes it back; forgets it (the agent's own session stays). |
+| `POST /api/m/{id}/p/chat/seen` | Marks a chat seen. |
+| `POST /api/m/{id}/p/chat/handoff` | Ends the agent so its session continues in a terminal. |
+| `POST /api/m/{id}/p/chat/collab` | Lets a chat collaborate in its workspace ([47](features/47-agent-collab.md)). |
+| `POST /api/m/{id}/p/chat/trust`, `POST /api/m/{id}/p/chat/untrust`, `GET /api/m/{id}/p/chat/trusted`, `POST /api/m/{id}/p/chat/trusted` | Trusted folders. |
+| `POST /api/m/{id}/p/chat/host/stop` | Stops the chat host. |
 
 ### Variable vault
 
-Semantics (sessions, proofs, unlock entries, approvals, exemptions) are in [30](features/30-variable-vault.md). *Gated* routes answer `401 vault_session` without an open `X-Vault-Session`; *passphrase* means a session opened with the passphrase, not a proof or unlock. Values leave only through `reveal` and `export`, each recorded in the access log first. A request that would write over a vault file that changed meanwhile answers `409 vault_changed`; the next one takes the file as it is.
+The vault plugin ([30](features/30-variable-vault.md)).
 
-| Endpoint | Writes | Purpose |
-| --- | --- | --- |
-| `GET /api/p/vault` | – | Status, variables (never values), groups, presets, workspace links, session, authenticators, guard rule, exemptions, idle and auto-lock times, unlock ways; `503` with `unavailable`, `version`, `invalid` or `failed` when the store does not open. |
-| `PUT /api/p/vault/vars/{name}` | writes, gated | Creates, changes or renames (`to`) a variable, including optional `group` (`""` ungroups). Names `^[A-Za-z_][A-Za-z0-9_]*$` (≤ 128), values ≤ 64 KiB. Widening access or assigning into a group used by a linked workspace preset needs a proof or the passphrase under the verify-every-Allow rule. |
-| `DELETE /api/p/vault/vars/{name}` | writes, gated | Removes a variable. |
-| `POST /api/p/vault/vars/{name}/reveal` | writes, gated | Returns the value; logged as `revealed` before it is sent. |
-| `POST /api/p/vault/groups` | writes, gated | Creates a variable group (`{name, description?}`); at most 128 groups. |
-| `PUT /api/p/vault/groups/{id}` | writes, gated | Renames or updates a group's description. |
-| `DELETE /api/p/vault/groups/{id}` | writes, gated | Deletes a group; its variables remain in the vault as ungrouped and the group is removed from presets. |
-| `POST /api/p/vault/groups/assign` | writes, gated | Moves variables (`{names, group}`) to a group or ungroups them (`group: ""`) atomically; moving into a group used by a linked preset needs the passphrase under the verify-every-Allow rule. |
-| `POST /api/p/vault/presets` | writes, gated | Creates a preset (`{name, description?, variables?, groups?}`); at most 128 presets. |
-| `PUT /api/p/vault/presets/{id}` | writes, gated | Updates a preset; adding variables or groups to a preset linked to workspaces needs the passphrase under the verify-every-Allow rule. |
-| `DELETE /api/p/vault/presets/{id}` | writes, gated | Deletes a preset and unlinks it from workspaces. |
-| `PUT /api/p/vault/workspaces/{machine}/{workspace}` | writes, gated | Sets the presets linked to a workspace (`{presets}`, empty unlinks; ≤ 32 per workspace); adding links needs the passphrase under the verify-every-Allow rule. |
-| `POST /api/p/vault/export` | writes, passphrase | An encrypted export file (Argon2id, AES-256-GCM) of the named variables; file passphrase ≥ 12 characters; ≤ 16 MiB. |
-| `POST /api/p/vault/import/preview` | writes, passphrase | What an export file holds and how its machines map here, never values. |
-| `POST /api/p/vault/import` | writes, passphrase | Imports chosen variables (`import`, `overwrite`, `rename`, `skip`) in one write; any refusal changes nothing. |
-| `POST /api/p/vault/session` | writes | Opens a session with `{"passphrase"}`, an authenticator's `{"proof"}` while unlocked, or `{"unlock"}` (an authenticator's unlock entry within `vault.passphraseDays`) while locked. Failures back off up to 5 min (`429 wait`). |
-| `DELETE /api/p/vault/session` | writes | Ends the request's session. |
-| `POST /api/p/vault/passphrase` | writes | Sets (≥ 8 characters) or changes the passphrase, resealing every value; ends other sessions. |
-| `POST /api/p/vault/lock` | writes | Locks, forgetting the key and ending every session; `{"forget": true}` also ends the passphrase's window. |
-| `POST /api/p/vault/proof` | writes | Issues a one-time nonce (120 s) for a WebAuthn or desktop proof: `session`, `answer`, `reveal`, `change`, `register`. |
-| `GET /api/p/vault/proof/{nonce}` | – | What a nonce is for; answered only to the desktop app, for its system prompt. |
-| `POST /api/p/vault/authenticators` | writes, passphrase | Adds a WebAuthn credential (bound to the request's origin, with PRF) or the desktop authenticator, with its unlock entry. |
-| `DELETE /api/p/vault/authenticators/{id}` | writes, passphrase | Removes an authenticator and its unlock entries. |
-| `POST /api/p/vault/guard` | writes, passphrase | Sets the rule that every Allow needs a proof or the passphrase; ending it needs the passphrase. |
-| `POST /api/p/vault/exempt` | writes, passphrase | Exempts an app (a process name; shells and interpreters refused) on named machines; needs the passphrase; at most 64. |
-| `DELETE /api/p/vault/exempt/{id}` | writes, passphrase | Ends an exemption. |
-| `GET /api/p/vault/requests` | – | MCP requests waiting for an answer. |
-| `POST /api/p/vault/requests/{id}` | writes, gated (but `deny`) | Answers `once`, `always` or `deny`; allowing needs a session, a proof or the passphrase (only the last two under the verify-every-Allow rule). First answer wins. |
-| `GET /api/p/vault/log` | gated | The access log, newest first: who asked (machine, tool, client, process chain), names and the result; never values. |
-| `GET /api/p/providers` | – | The AI provider registry ([44](features/44-ai-providers.md)): every entry (API endpoints, coding agents, the local engine) with what it can do and whether it can be used now, never a key (whether one is set; its first and last characters to admins), the purposes, and what can be added. |
-| `POST /api/p/providers` | admin | Adds an entry: `{type, name?, baseUrl?, fim?, kind?, apiKey?}` (https to any host, http only to this host or a private network). |
-| `PATCH /api/p/providers/{pid}` | writes; name and endpoint admin | Changes an entry: `enabled`, `visibleModels`, `manualModels`; `name`, `baseUrl`, `fim` need admin. |
-| `DELETE /api/p/providers/{pid}` | admin | Removes an entry, its key and its cached models; the purposes that used it go back to their defaults. |
-| `PUT /api/p/providers/{pid}/key` | admin | Sets an API entry's key (`{apiKey}`), kept in `ai-credentials.json`. |
-| `DELETE /api/p/providers/{pid}/key` | admin | Removes an API entry's key. |
-| `GET /api/p/providers/{pid}/models` | – | The entry's models as last read, with those added by hand (`?machine=` for an agent's chat host). |
-| `POST /api/p/providers/{pid}/models` | writes | Reads the entry's models again (an API's `/models`, an agent's chat host). |
-| `POST /api/p/providers/{pid}/test` | admin | Asks an API entry for its models: `{ok, latencyMs, models}`, or the failure with the endpoint's status and message. |
-| `GET /api/p/ai/status` | – | The AI assistant's readiness per task (the entry and model its purpose names, or why it cannot run), the local engines and Hub-managed native runtime state (`runtime`: `bundled`, `installed`, `downloading`, `verifying`, `not_installed`, `unsupported`, with platform/version/progress, canonical error codes such as `checksum_mismatch`/`too_large`/`provider_error`, and `canInstall`/`canRemove`), the local models, and the review cache's totals ([43](features/43-ai-assistant.md)). |
-| `POST /api/p/ai/complete/warm` | writes | Loads the local completion model ahead of the first completion (`ready`, `loading` with `202`, or `unavailable` with a reason). |
-| `POST /api/p/ai/events` | writes | What the client saw of answers, counts only (at most 64): completions shown, accepted, partly accepted, rejected or ignored (by `completionId`), dictation inserted, undone or polished. |
-| `GET /api/p/ai/dictation/habits` | – | The user's last dictations polishing learns from (`habits`: `surface`, `raw` heard, `final` kept, `at`; newest first), with `limit` (20) and `days` (30): the user an authenticating proxy names, one list for requests that name none. |
-| `POST /api/p/ai/dictation/habits` | writes | Keeps one dictation the user kept (`{surface, raw, final}`, each at most 8 KiB, cut to 1000 characters); propagates store/worker failures (`403 read_only`, `503 busy`/`service_unavailable`, `504 timeout`, `500 io`). |
-| `DELETE /api/p/ai/dictation/habits` | writes | Forgets the user's dictations (`removed`); propagates store/worker failures (`403 read_only`, `503 busy`/`service_unavailable`, `504 timeout`, `500 io`) instead of returning `removed: 0`. |
-| `GET /api/p/ai/stats` | – | Inline completion and dictation statistics over `?range=` (requests, latency buckets with median and 90th percentile, accept and cancel rates; sessions, audio, characters, inserts, undos). |
-| `POST /api/p/ai/run` | conditional writes | Runs an AI assistant task (`commit`, `review`, `explain`, `translate`, `polish`, `complete`) on the model its purpose names, with per-task validation, concurrency/time bounds and disconnect cancellation; a provider's failure carries `detail` (entry, model, the endpoint's status and message). `complete` takes `multiline` and optional `sessionId` (1–128 chars; combined with the caller's principal so newer keystrokes supersede only that session while distinct sessions share a bounded queue returning `429 busy` when full) and answers a `completionId`, or `503 warming` while the local model loads; `polish` takes `context` (the text dictated before, at most 2000 characters) and carries the user's dictation habits. Viewers are refused `commit`, `complete` and `polish`. |
-| `GET /api/p/ai/usage` | – | Long-term AI assistant usage aggregates from `hub-<host>.db` (`?range=7d\|30d\|90d\|365d\|all`). |
-| `GET /api/p/ai/cache` | – | Review explanation cache totals and per-machine/repository breakdown; with `?machine=&repo=` also that repository's files (`files`: `path`, `entries`, `bytes`, `lastAccessedAt`, at most 500, `filesTruncated`), only the given ones with `&path=` (repeated, at most 64). |
-| `DELETE /api/p/ai/cache` | writes | Clears review cache entries by scope (`all`, `machine`, `repo`, `file`, `hunk`); propagates store/worker failures (`403 read_only`, `503 busy`/`service_unavailable`, `504 timeout`, `500 io`) instead of returning `removed: 0`. |
-| `GET /api/p/ai/models` | – | Lists the pinned local AI model catalog with version, size, license, SHA-256 and install/download state. |
-| `POST /api/p/ai/models/{id}/install` | writes | Starts a single-flight download (or verified `--seed-dir` install when `--offline`) and SHA-256 verification for a pinned catalog model (`202`; `409 already_downloading` if already in progress). |
-| `DELETE /api/p/ai/models/{id}/install` | writes | Cancels an in-progress model download and removes temporary staging files. |
-| `DELETE /api/p/ai/models/{id}` | writes | Unloads any native worker holding the model and removes its files from disk. |
-| `POST /api/p/ai/runtime/install` | writes | Starts a single-flight download (or verified `--seed-dir` install when `--offline`) and SHA-256 verification for this host's pinned Hub-only `veldr-ai-runtime` (`202` `RuntimeInstallStatus`; `409 already_downloading` or `conflict` when bundled, `503 offline`, `400 unsupported` on musl/unsupported platforms). |
-| `DELETE /api/p/ai/runtime/install` | writes | Cancels an in-progress Hub AI runtime download and cleans temporary staging files (`{ok, cancelled}`). |
-| `DELETE /api/p/ai/runtime` | writes | Stops active native AI workers and removes the Hub-downloaded AI runtime directory (`{ok, removed}`; `409 conflict` when bundled/external). |
-| `GET /api/p/ai/speech/ws` | writes | Protected WebSocket streaming 16 kHz mono Int16LE PCM audio in memory to local Silero VAD and SenseVoice INT8 for realtime dictation. |
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/p/vault` | The vault's state, never values. |
+| `PUT /api/p/vault/vars/{name}`, `DELETE /api/p/vault/vars/{name}`, `POST /api/p/vault/vars/delete` | Sets, renames or removes variables. |
+| `POST /api/p/vault/vars/{name}/reveal` | A variable's value, logged before it is sent. |
+| `POST /api/p/vault/groups`, `PUT /api/p/vault/groups/{id}`, `DELETE /api/p/vault/groups/{id}`, `POST /api/p/vault/groups/assign` | Groups of variables. |
+| `POST /api/p/vault/presets`, `PUT /api/p/vault/presets/{id}`, `DELETE /api/p/vault/presets/{id}` | Presets. |
+| `PUT /api/p/vault/workspaces/{machine}/{workspace}` | The presets linked to a workspace. |
+| `POST /api/p/vault/export`, `POST /api/p/vault/import/preview`, `POST /api/p/vault/import` | Encrypted export and import. |
+| `POST /api/p/vault/session`, `DELETE /api/p/vault/session` | Opens or ends a session. |
+| `POST /api/p/vault/passphrase`, `POST /api/p/vault/lock` | Sets or changes the passphrase; locks. |
+| `POST /api/p/vault/proof`, `GET /api/p/vault/proof/{nonce}` | A nonce for a WebAuthn or desktop proof; what one is for (to the desktop app). |
+| `POST /api/p/vault/authenticators`, `DELETE /api/p/vault/authenticators/{id}` | Authenticators. |
+| `POST /api/p/vault/guard` | Whether every Allow needs a proof or the passphrase. |
+| `POST /api/p/vault/exempt`, `DELETE /api/p/vault/exempt/{id}` | Apps exempt from approval. |
+| `GET /api/p/vault/requests`, `POST /api/p/vault/requests/{id}` | MCP requests waiting for an answer; answers one. |
+| `GET /api/p/vault/log` | The access log, never values. |
+
+### Database viewer
+
+The databases plugin ([50](features/50-database-viewer.md)).
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/p/databases/connections`, `POST /api/p/databases/connections`, `PATCH /api/p/databases/connections/{connId}`, `DELETE /api/p/databases/connections/{connId}` | Saved connections to PostgreSQL, MySQL and MongoDB servers. |
+| `POST /api/p/databases/connections/{connId}/test`, `DELETE /api/p/databases/connections/{connId}/session` | Tests a connection; closes its session. |
+| `GET /api/p/databases/connections/{connId}/schema` | Tables, views or collections and their columns. |
+| `GET /api/p/databases/connections/{connId}/rows`, `POST /api/p/databases/connections/{connId}/rows`, `PATCH /api/p/databases/connections/{connId}/rows`, `POST /api/p/databases/connections/{connId}/rows/delete`, `POST /api/p/databases/connections/{connId}/rows/delete-many` | Rows: read, insert, update, delete one, delete several. |
+| `GET /api/m/{id}/p/databases/sqlite/schema` | The tables of a SQLite file on a machine. |
+| `GET /api/m/{id}/p/databases/sqlite/rows`, `POST /api/m/{id}/p/databases/sqlite/rows`, `PATCH /api/m/{id}/p/databases/sqlite/rows`, `POST /api/m/{id}/p/databases/sqlite/rows/delete`, `POST /api/m/{id}/p/databases/sqlite/rows/delete-many` | Its rows, as a connection's. |
+| `DELETE /api/m/{id}/p/databases/sqlite/session` | Closes the file. |
+
+### Agent collaboration
+
+The collaboration plugin ([47](features/47-agent-collab.md)).
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/p/collab` | Workspaces, agent sessions, approvals, questions, configs and recent activity. |
+| `POST /api/p/collab/mcp` | The collaboration MCP server (JSON-RPC) for an agent session bound to its caller. |
+| `GET /api/p/collab/workspaces`, `PUT /api/p/collab/workspaces/{node}/{workspace}` | Each workspace's switches. |
+| `POST /api/p/collab/workspaces/{node}/{workspace}/stop`, `DELETE /api/p/collab/workspaces/{node}/{workspace}` | Stops collaboration in a workspace; removes its setup. |
+| `GET /api/p/collab/sessions`, `POST /api/p/collab/sessions`, `DELETE /api/p/collab/sessions/{sessionId}` | Agent sessions. |
+| `PUT /api/p/collab/sessions/{sessionId}/wake`, `PUT /api/p/collab/sessions/{sessionId}/permissions` | Whether messages wake an agent; its permissions. |
+| `POST /api/p/collab/sessions/{sessionId}/resume` | Takes back the user's stop of an agent: messages resume it again. |
+| `POST /api/p/collab/openings/{id}/done` | A page put what an agent opened in a tab. |
+| `GET /api/p/collab/approvals`, `POST /api/p/collab/approvals/{id}` | Approvals. |
+| `GET /api/p/collab/questions`, `POST /api/p/collab/questions/{id}` | Agents' questions to the user. |
+| `GET /api/p/collab/messages/{sessionId}`, `POST /api/p/collab/messages/{id}/withdraw` | An agent's messages; withdraws a queued one. |
+| `GET /api/p/collab/config`, `POST /api/p/collab/config/save`, `POST /api/p/collab/config/file`, `POST /api/p/collab/config/folders`, `POST /api/p/collab/config/publish` | The managed config: its versions and folders; makes a version of the folders, a file, the folders; publishes a bundle given whole. |
+| `POST /api/p/collab/config/activate`, `POST /api/p/collab/config/deactivate` | Activates a version on nodes; stops their config. |
+| `DELETE /api/p/collab/config/releases/{version}` | Takes a version no machine runs or keeps off the list (administrators). |
+| `GET /api/p/collab/browser/{viewId}/status`, `POST /api/p/collab/browser/{viewId}/takeover`, `POST /api/p/collab/browser/{viewId}/reauthorize` | A browser view agents control ([48](features/48-agent-browser-cdp.md)): its state; the user takes it over; gives it back. |
+| `GET /api/p/collab/desktop` | A paired desktop app's browser control channel (WebSocket). |
+
+### Managed dependencies
+
+The pinned dependencies and their update channel ([SECURITY.md](../SECURITY.md)).
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/p/deps/status`, `GET /api/p/deps/doctor` | The channel, the verified manifest, overrides and effective pins; their health. |
+| `POST /api/p/deps/check` | Fetches and verifies the channel's signed manifest. |
+| `PUT /api/p/deps/override`, `DELETE /api/p/deps/override/{id}` | Pins a dependency by hand; removes the pin. |
 
 ## Environment variables
 
-| Variable | Where | Description |
-| --- | --- | --- |
-| `VELDR_BRIDGE_SOCKET` | set by the agent for code-server | Socket of the VS Code bridge extension. |
-| `VELDR_HUB` | `pnpm -C web dev` | Hub URL the Vite dev server proxies to (default `http://127.0.0.1:7780`; `make dev-web` sets `DEV_LISTEN`'s). |
-| `VELDR_DESKTOP_DEV` | Electron | Isolated development instance: `1` for `dev`, or a name (lowercase letters, digits, dashes, ≤ 32, not `desktop`). Local-only, own Electron profile and lock. Always on for unpackaged Electron. |
-| `VELDR_DESKTOP_NO_OPEN` | Electron, development instances | Full Disk Access buttons print `no-open: …` to stderr instead of opening anything. |
-| `VELDR_DESKTOP_PAYLOAD` | Electron, development instances | A directory laid out as `dist/payload` (machine builds, herdr-core, encoders, the extension) for the hub instead of the repository's (the desktop smoke test's). |
-| `VELDR_AGENT_DIR` | Electron, development instances; `veldr node` | Machine builds searched first, as `--agent-dir`. |
-| `VELDR_SEED_DIR` | Electron, development instances | A directory of code-server releases and extensions, as `--seed-dir`. |
-| `--user-data-dir=<dir>` | Electron command line | Replaces the Electron profile and single-instance lock, for smoke tests beside another copy. |
-| `XDG_CONFIG_HOME` | agent | Configuration directory (default `~/.config`) where herdr-core's `config.toml` is read for `restore_screen` and `shell`. |
-| `XDG_CACHE_HOME` | hub on Linux | Cache directory (default `~/.cache`) of code-server downloads, local AI model weights (`veldr/models/`), and Hub-downloaded AI runtime binaries (`veldr/ai-runtime/`). |
-| `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `KIMI_CODE_HOME` | agent | AI CLIs' credential, log and session directories when not the defaults; on Linux read from a running agent's environment to find its session ([35](features/35-agent-native-view.md)). |
-| `KIMI_DISABLE_OAUTH_LOCK` | agent (AI usage) | `1`: Kimi Code renews without its lock, so the plugin does not renew it. |
-| `XDG_DATA_HOME`, `OPENCODE_DB` | agent (AI usage) | OpenCode's database location when not `~/.local/share/opencode/opencode.db`. |
-| `DEEPSEEK_API_KEY` | agent (AI usage) | DeepSeek key for the balance: after the key file the panel writes, before Claude Code's settings. |
-| `VELDR_AI_RUNTIME_DIR` | hub, Electron (AI assistant) | Optional override directory containing the Hub-only native AI worker executables (`veldr-llama-worker`, `veldr-speech-worker`); `make dev-hub` forwards an in-repo `dist/` runtime directory automatically when unset, and in Electron it is read directly as a dev-instance override (`devPath`) and used as a fallback if the bundled runtime directory lacks the worker executable. |
-| `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | agent (AI usage), hub (status pages) | Proxy for the AI providers' hosts (the language server on loopback goes through none). |
-| `SHELL` | chat host | Login shell run as `$SHELL -l -i -c env` for the chats' agents' environment; `/bin/sh -l` if not absolute ([37](features/37-agent-chats.md)). |
-| `VELDR_VERSION`, `VELDR_INSTALL_DIR`, `VELDR_GITHUB_REPO`, `VELDR_GITHUB_URL`, `VELDR_RELEASE_URL` | `scripts/install.sh` | CLI installer overrides: release tag (default latest), target bin directory (default `~/.local/bin`), GitHub repo, GitHub base URL, and direct release asset base URL (mirrors/tests). |
+- `VELDR_CLOUD_URL`: `--cloud-url` when the flag is not given.
+- `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`: the proxy of the hub's downloads and of AI usage's requests on machines; loopback never goes through it.
+- `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`, `KIMI_CODE_HOME`, `OPENCODE_DB` (or `XDG_DATA_HOME`): the coding agents' directories when not their defaults.
+- `KIMI_DISABLE_OAUTH_LOCK=1`: Kimi Code renews its credentials without its lock, so AI usage does not renew them.
+- `DEEPSEEK_API_KEY`: DeepSeek's key for AI usage, after the key file the usage panel writes.
+- `VELDR_AI_RUNTIME_DIR`: a directory with the hub's native AI workers, searched first (in the desktop app, by a development instance only).
+- `VELDR_PTY_HOLDER_BIN`, `VELDR_QUIC_BIN`, `VELDR_RTC_BIN`: a `pty-holder`, QUIC or WebRTC helper instead of the build's.
 
-Build scripts and tests:
+The desktop app in development ([16](features/16-desktop-packaging.md)):
 
-| Variable | Where | Description |
-| --- | --- | --- |
-| `TARGETS` | `scripts/build.sh` | Hub platforms (default all 6 POSIX platforms: `linux/amd64`, `linux/arm64`, `linux/amd64-musl`, `linux/arm64-musl`, `darwin/amd64`, `darwin/arm64`, plus `windows/amd64` on Windows or when `WITH_WINDOWS=1`). |
-| `WITH_WINDOWS` | `scripts/build.sh` | `1` also cross-compiles `dist/veldr-windows-amd64.exe` for Stage 2 Windows desktop packaging. |
-| `RELEASE_URL` | `scripts/build.sh` | The release's download URL, from which machines get their platform's archive (none for a build of no release, whose machines get theirs from `--agent-dir` or the hub's own executable). |
-| `HC_PLATFORMS` | `scripts/build.sh` | herdr-core platforms fetched (`backend/scripts/fetch-hc.ts`) whose digests the executables record (default all four). |
-| `SKIP_WEB`, `SKIP_EXT` | `scripts/build.sh` | `1` reuses `web/dist` or the built bridge extension. |
-| `VERSION` | `scripts/build.sh`, `scripts/desktop.sh` | Reported version (default `git describe`); desktop metadata takes a semver and drops a leading `v`. |
-| `SKIP_AI_RUNTIME` | `make deps`, `scripts/build.sh`, `scripts/desktop.sh`, `backend/scripts/fetch-deps.ts` | `1` skips fetching/staging the large Hub-only `veldr-ai-runtime` archive when `STAGE1_AI_RUNTIME` is unset and `--only` does not explicitly request `ai-runtime`. |
-| `AI_RUNTIME_ARCHIVES`, `AI_RUNTIME_STAGE` | `scripts/package.sh` | Directories scanned for optional Hub-only `ai-runtime` release archives (default `dist/deps/ai-runtime-archives`, checked first) and unpacked platform directories (default `dist/deps/ai-runtime`) copied into `dist/release/` and recorded in `SHA256SUMS` (never bundled into SSH machine archives). |
-| `STAGE1_ARCHIVES`, `STAGE1_HUB_EXE`, `STAGE1_AI_RUNTIME` | `scripts/desktop.sh` | Stage 2 inputs from an earlier Stage 1 build (directory of the 6 `*.tar.gz` archives + `SHA256SUMS`, optional explicit host hub executable, and optional explicit Hub-only native AI runtime directory — fails if missing; otherwise `scripts/desktop.sh` resolves `dist/ai-runtime[-<plat>]` / `dist/deps/ai-runtime/<plat>`, then `$STAGE1_ARCHIVES/<slug>-ai-runtime-<plat>.{tar.gz,zip}`, else auto-fetches via `fetch-deps.ts` unless `SKIP_AI_RUNTIME=1`). |
-| `ARCH` | `scripts/desktop.sh` | `arm64` or `x64` (default the host's); Windows is `x64` only. |
-| `DESKTOP_OS` | `scripts/desktop.sh` | `mac`, `win` or `linux`: package another system's unpacked app to check it; installers need their own system. |
-| `SKIP_BUILD` | `scripts/desktop.sh` | `1` runs electron-builder alone on an earlier build. |
-| `INSTALL_DIR` | `make desktop-install` | macOS install folder (default `/Applications`). |
-| `CSC_LINK`, `CSC_KEY_PASSWORD` | `scripts/desktop.sh` on macOS | Developer ID certificate (`.p12`) and password; signs instead of ad hoc. |
-| `CSC_NAME` | `scripts/desktop.sh` on macOS | Developer ID identity in the keychain, instead of `CSC_LINK`. |
-| `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` | `scripts/desktop.sh` on macOS | Notarize with this Apple ID. |
-| `ELECTRON_SKIP_BINARY_DOWNLOAD` | `make deps` | `1` skips Electron's binary (enough for checks and tests). |
-| `DEV_LISTEN` | `make dev-hub`, `make dev-web` | Development hub address (default `127.0.0.1:7790`). |
-| `HC_TEST_BIN` | `make it` | herdr-core for integration tests (default: auto-fetched pinned binary in `dist/it/`, or `hc` on `PATH` when `IT_SKIP_FETCH=1`). |
-| `IT_SKIP_FETCH`, `IT_NO_DOCKER`, `IT_WITH_VSCODE` | `make it` | `1` disables auto-fetching herdr-core; disables the macOS/Xvfb-less Docker GUI fallback (`scripts/gui-it.sh`); or seeds and runs the real code-server integration test. |
-| `E2E_ARGS`, `E2E_DIR`, `SKIP_BUILD`, `SKIP_WEB` | `make e2e` | Playwright arguments; where the hub and fake agents under test are (default `dist/e2e`); `1` reuses an earlier build. |
-| `E2E_REQUIRE_DOCKER`, `E2E_ELECTRON_NO_SANDBOX` | `make e2e` | `1` fails instead of skipping SSH machine tests without Docker (CI); forces `--no-sandbox` for Electron on Linux (auto-detected in containers and restricted AppArmor userns). |
-| `GUI_TEST_XCLIENT` | `bun test features/gui/integration.test.ts` (`make it`, `scripts/gui-it.sh`) | The X program of the program windows' integration test (e2e/fakes/xclient.ts compiled for the machine); without it the test compiles one with bun build --compile. |
-| `DOTENV_DISABLE` | Test/harness runners (`scripts/load-env.sh`, `scripts/dotenv.py`, `e2e/machines/`) | `1` disables loading the gitignored repository `.env` file (see `.env.example`; standard `make test` never reads `.env`). |
-| `LINUX_TEST_ALL`, `TEST_ARGS` | `make test-linux` | `1` runs the full backend suite in a Linux container; `TEST_ARGS` forwards specific test paths to `bun test`. |
-| `LINUX_TEST_HOST`, `LINUX_TEST_SSH_OPTS`, `SUITE`, `REMOTE_ARGS`, `KEEP_REMOTE` | `make test-remote` (`scripts/test-remote.sh`) | Remote Linux physical host SSH alias and extra SSH flags (read from `.env` or environment); suite (`doctor`, `check`, `test-linux`, `it`, `e2e`, `ci-e2e`, `ci-local`, `win-dockur`), extra CLI args, and `1` to keep the remote snapshot directory. |
-| `JOB`, `ACT_ARCH`, `ACT_BASE_IMAGE`, `ACT_ARTIFACTS_DIR`, `ACT_ENV_FILE`, `ACT_FORCE_E2E` | `make ci-local` | CI job for `nektos/act` (`check`, `integration`, `desktop`, `e2e`, `cross-compile`, `all`); container platform, base runner image, artifact directory, `--env-file` passed to `act` (default `/dev/null`), and `1` to force `act` for `e2e` on macOS. |
-| `MATRIX_ARCHS`, `MACHINES_WORK`, `MACHINES_CACHE`, `MACHINES_PREFIX`, `MACHINES_TTL`, `MACHINES_MANIFEST`, `MACHINES_ARCH`, `MACHINES_EMULATE`, `MACHINES_SSH_OPTS`, `MACHINES_UEFI_CODE` | `e2e/machines/machines.py` | Target Linux architectures for matrix payloads (default `amd64 arm64`); work/cache dirs, container/VM prefix, TTL watchdog seconds, image manifest path, target arch override, `1` to allow QEMU TCG fallback, extra SSH options for `remote`, and ARM64 UEFI firmware override. |
-| `WIN_TEST_HOST`, `WINVM_BASE`, `WIN_ARGS`, `WINVM_WORK`, `WINVM_PREFIX`, `WINVM_TTL`, `WINVM_USER`, `WINVM_PASS`, `WINVM_SSH_OPTS`, `WINVM_DOCKUR_IMAGE`, `WINVM_UEFI_CODE`, `WINVM_UEFI_VARS` | `make test-win` (`e2e/machines/winvm.py`) | Existing SSH Windows host alias, golden Windows qcow2 base image (booted via macOS HVF or Linux KVM CoW overlay), extra CLI args for `winvm.py test`, work dir, VM prefix, TTL seconds, guest username, optional password override (random per run when unset), extra SSH options for `--host`, `dockurr/windows` image override, and UEFI code/vars overrides. |
+- `VELDR_DESKTOP_DEV`: a development instance, `1` for `dev` or a name (not `desktop`), with its own Electron profile; an unpackaged app is always one.
+- `VELDR_DESKTOP_NO_OPEN`, `VELDR_DESKTOP_DIALOGS=leave`: for tests: Full Disk Access buttons print what they would open; the shell's questions are answered Leave.
+- `VELDR_HUB_BIN`, `VELDR_DESKTOP_PAYLOAD`, `VELDR_UI_DIR`, `VELDR_AGENT_DIR`, `VELDR_SEED_DIR`: the hub executable, payload directory, built UI, machine builds and code-server seed a development instance uses.
+- `--user-data-dir=<dir>`: another Electron profile and single-instance lock.
+
+Build scripts and tests take their variables as their headers and [`.env.example`](../.env.example) say.
 
 ## Files and directories
 
-On every machine (the agent's `$HOME`); `<data>` is `~/.veldr[-<instance>]`, `<host>` the host's key: its name and a hash of its machine id (data directories may be on a home several hosts share, [40](features/40-shared-homes.md)); `<host id>` the hash alone (the host's name without a machine id). `<run>` is the namespace's runtime directory on this host: `/run/user/<uid>/veldr[-<instance>]-<hash of the data directory's path>` when `/run/user/<uid>` exists, is the user's and 0700, else `<data>/run-<host id>`. If the usual path would exceed the Unix socket address limit, a private directory under `/tmp` serves as `<run>`. Retention is summarized in [deployment](deployment.md#remote-resources).
+`<data>` is a namespace's data directory, `~/.veldr[-<instance>]` (`%USERPROFILE%\.veldr[-<instance>]` for a hub on Windows), on the hub host and on machines. `<host>` names a host in a home several hosts share: its id, from a hash of its machine id, or its name where it has none ([40](features/40-shared-homes.md)); `<host id>` is that id. `<run>` is the namespace's runtime directory on a host: under `/run/user/<uid>` where the system has it, else `<data>/run-<host id>`, or a private directory under `/tmp` when the path would be too long for a Unix socket. What writes and removes each file is in [deployment](deployment.md#files).
 
-| Path | Content | Lifetime |
-| --- | --- | --- |
-| `~/.veldr/agent/<build>/veldr` | The machine build: the executable (from its release archive, downloaded by the machine or uploaded by the hub), accepted only with the SHA-256 its release's `SHA256SUMS` names | Unused 14 days. |
-| `~/.veldr/code-server/<version>-<os>-<arch>/` | code-server releases (shared by instances and by hosts of one platform) | Unused 14 days. |
-| `~/.veldr/hosts/<host>/xvfb/<version>/` | Xvfb unpacked in user space (shared by this host's instances) | Unused 14 days, when another is unpacked. |
-| `~/.veldr/video/<sha256 prefix>/encoder` | Video encoder (shared), run only while its digest matches | Unused 14 days, when another is installed; unfinished after 1 h. |
-| `~/.veldr/gpupick/<sha256 prefix>/gpupick.so` | GPU selection library (0600, shared) | Unused 14 days, when another is installed. |
-| `<data>/gui/<sha256 prefix>/veldr-gui` (0700 directory) | The GUI helper of the machine side (window manager and capture, compositor, keeper), run only while its digest is the build's | Another build's unused 14 days; unfinished after 1 h. |
-| `<data>/hosts/<host>/` (0700) | This host's own files of the namespace (below) | Touched at each agent start and every 24 h; another host's unused 30 days loses all but `hc/`, and goes whole after 180 days. |
-| `<data>/hosts/<host>/hc/herdr-core` (0700 directory) | Terminal core executable, accepted only with its SHA-256 | Replaced by the next build. |
-| `~/.local/state/herdr-core/veldr[-<instance>]-<host id>/` (`$XDG_STATE_HOME`) | herdr-core's own state (records, saved screens, logs) | Until the user removes it. |
-| `<run>/` (0700, the user's, never a link) | Sockets (0600): `node.sock` (with its lock `node.lock`), `hc.sock` and its holders', `cs.sock`, `bridge.sock`, `vault.sock`, `env.sock`, `chat.sock`; `cs.pid`; display files `gui.json`, `xauth`, `xauth.server` (0600), `gui.lock`, `gui-keep.lock` | Sockets while their owner runs; display files kept so terminals keep a valid environment; in `/run/user/<uid>` until the user's last session ends (kept while lingering). |
-| `<data>/hosts/<host>/xvfb.log`, `xwayland.log`, `gui-keep.log` | Output of the last display, compositor and keeper | Replaced at each start. |
-| `<data>/hosts/<host>/node.log`, `node.old.log` (0600) | The nodes' log | Moved to `node.old.log` past 1 MiB when a node starts. |
-| `<data>/hosts/<host>/code-server.log` | Output of the last code-server | Replaced at each start. |
-| `<data>/hosts/<host>/cs-data/`, `cs-ext/` | VS Code settings and extensions | Kept; logs pruned after 7 days. |
-| `<data>/uploads/` | Pasted files, and dropped files without a terminal directory | 7 days. |
-| `<data>/staging/` (0700) | File explorer uploads in progress (0600) | Removed when the upload ends; leftovers after 7 days. |
-| `<data>/bin/veldr-mcp`, `veldr-mcp-<uname -s>-<uname -m>` (0700 directory) | Shell script serving the vault's MCP server through the link of the host's platform, which points at that platform's machine build | Each agent rewrites the script if it differs and repoints its platform's link at start. |
-| `<data>/usage/deepseek.key` (0600) | DeepSeek API key | Until removed. |
-| `<data>/machine-<host>.db` (0600, with `-wal`, `-shm`) | The agent's SQLite database ([38](features/38-sqlite-state.md)): terminal output snapshots while `history.capture` is on ([36](features/36-terminal-history.md)) and the AI usage records per log file | Snapshots within the `history.*` limits and days, removed when their terminal is gone or capture is turned off; usage records after 90 days. Another host's file unopened for 30 days is removed. |
-| `<data>/chat-<host>.db` (0600, with `-wal`, `-shm`) | The chat host's journal ([37](features/37-agent-chats.md)): chats, their events, trusted folders, settings; never secret answers or agents' stderr | Within `chat.maxChatMB`, `chat.maxTotalMB`, `chat.maxChats`, `chat.retentionDays`. Agents' own session files are never touched. Another host's unopened for 30 days is removed. |
-| `<data>/chat-host-<host>.log`, `chat-host.old-<host>.log` (0600) | Chat host log (no prompts or answers) | Rotated at 1 MiB; another host's removed after 30 days unwritten. |
+On the hub host, in `<data>` of the hub's namespace (`--node-instance`):
 
-On the hub host, in the data directory of the hub's namespace (`--node-instance`, by default `--instance`): `~/.veldr[-<instance>]/`, on Windows `%USERPROFILE%\.veldr[-<instance>]\`, the directory the local machine's node of that namespace uses (0700 with 0600 files on Linux and macOS, replaced atomically, kept until removed). One hub of the namespace runs on a host: it holds `hub-<host>[-<id>].lock` while it runs, and a second one does not start; the desktop app and `veldr` without `--instance` use those of `~/.veldr/`.
+- `settings.json`, `keybindings.json`: settings and key rules, editable by hand.
+- `machines.json`: the SSH machines and their order.
+- `known_hosts`: the host keys the hub's ssh trusts, apart from the user's ([02](features/02-multi-machine-transport.md)); `ssh_config` beside it on Windows, where there is no control directory.
+- `vault.json`: the variable vault, its values encrypted ([30](features/30-variable-vault.md)).
+- `ai-providers.json`, `ai-credentials.json`: AI provider entries, editable by hand, and their keys ([44](features/44-ai-providers.md)).
+- `web-apps.json`: the desktop app's Web Apps and profiles.
+- `databases.json`, `databases-credentials.json`, `databases.key`: the database viewer's connections and their sealed credentials.
+- `hub-identity.json`, `hub-wss.json`, `hub-cloud.json`: the hub's id and key, the WSS endpoint's self-signed certificate, the Cloud's credentials ([46](features/46-remote-mode.md)).
+- `deps-overrides.json`, `artifacts/`: dependencies pinned by hand, and the verified dependency cache.
+- `collab-config/`: the managed config's Git repository ([47](features/47-agent-collab.md)).
+- `hub-<host>.db`: the hub's SQLite database ([38](features/38-sqlite-state.md)); `hub-<host>.lock`, held while the namespace's hub runs on the host, so that a second one does not start.
+- `audit.log`: the desktop app's built-in hub's audit log (`serve` writes `--audit-log`).
 
-| File | Content |
-| --- | --- |
-| `settings.json` | Settings; hand-editable, reread within two seconds, unknown entries kept. |
-| `keybindings.json` | Keybinding rules; hand-editable, reread within two seconds. |
-| `hub-<host>[-<id>].lock` | Held by the namespace's hub on this host while it runs (an exclusive SQLite lock, which the system drops when the hub ends), so a second hub of the namespace there does not start. |
-| `machines.json` | `{"version": 1, "machines": [{id, label, kind, target, enabled}], "order": [ids]}`: SSH machines, the local machine once changed, and the order. Read when the hub starts, written from the first change; unknown fields kept. A change over a file edited on disk meanwhile is refused (`409 machines_changed`) and the edit is taken at the next start; a file that is no machines file is left alone, the hub starting without its machines. |
-| `vault.json` | Variable vault, values encrypted under a key derived from the passphrase ([30](features/30-variable-vault.md)). Read when the store opens; the hub keeps its unlock in memory; a write over a file changed on disk meanwhile (edited, restored from a backup) is refused (`409 vault_changed`) and the file is taken at the next start. |
-| `ai-providers.json` | AI provider registry entries (0600, hand-editable, reread within two seconds, [44](features/44-ai-providers.md)). |
-| `ai-credentials.json` | Endpoint-bound API provider keys (`{apiKey, baseUrl, setAt}`, 0600, [44](features/44-ai-providers.md)); never returned by provider routes and blocked from generic local-machine file routes at all authorization levels (`403 forbidden`, `denied.hub_file`). |
-| `hub-<host>[-<id>].db` (with `-wal`, `-shm`) | The hub's SQLite database ([38](features/38-sqlite-state.md)), one per host of a shared home, opened by the hub of the namespace on this host: the grants (`access_grants`, read when the hub starts; a new database grants every user `admin`, [08](features/08-web-access-and-security.md#users-and-authorization)), the vault's access log (last 1000 releases, 500 other records; never values), the AI usage history (30 days of windows' use, alert periods), and the Hub AI Assistant's long-term daily usage aggregates (`ai_usage_daily`) and review explanation cache (`ai_review_cache`: 30-day TTL, ≤ 1024 MiB, a viewer's review writes none; [43](features/43-ai-assistant.md)). The hub removes this host's `core-<host>[-<id>].db` beside it, if there is one, when it starts, without reading it. |
+Elsewhere on the hub host: ssh control sockets and the hub's ssh configuration (`ssh_config`, written at each start, which every ssh of the hub reads with `-F`) in `/tmp/veldr-<uid>/s` (`s-<instance>` for another instance); machine release archives and the Agent SDK tarball for machines in `~/.veldr/cache/`; code-server downloads, local AI models and the downloaded AI runtime in `veldr/` of the user cache directory.
 
-Also on the hub host: ssh control sockets in `/tmp/veldr-<uid>/s` (`s-<instance>` for another instance, `h-<hash>` for one longer than 16 characters; Linux and macOS; owned by you, 0700), code-server downloads with `.sha256` sidecars (`~/Library/Caches/veldr/code-server`, `~/.cache/veldr/code-server`, `%LocalAppData%\veldr\code-server`), SHA-256-verified local AI model weights (`~/Library/Caches/veldr/models`, `~/.cache/veldr/models`, `%LocalAppData%\veldr\models`, 0700) and Hub-downloaded AI runtime binaries (`~/Library/Caches/veldr/ai-runtime/<version>/<platform>`, `~/.cache/veldr/ai-runtime/<version>/<platform>`, `%LocalAppData%\veldr\ai-runtime\<version>\<platform>`, 0700; managed by the Hub via `/api/p/ai/runtime*`) in the user cache directory, and what the hub fetched from its release (`~/.veldr/cache/machine/`: `SHA256SUMS-<version>` and the archives machines needed, `veldr-<platform>-<digest>.tar.gz`, checked when read, removed unused for 14 days).
+On machines:
 
-A release directory holds the hub, `LICENSE`, `THIRD_PARTY_NOTICES.md`, `licenses.md` and `licenses/` (`herdr-core/`, `herdr-detect/`, `encoder/`). These are not copied to SSH machines.
-
-In the browser, `localStorage` under `veldr.*` holds only that browser's state: the sidebar's state and width (`sidebarOpen`, `sidebarWidth`), right-rail panel order and hidden icons (`railOrder`, `hiddenRailPanels`), the selected machine (`machine`), collapsed AI usage account cards (`usage.collapsedAccounts`), per-browser editor word-wrap override (`files.wordWrap`), and the last 50 uploads and downloads (`uploads`, `downloads`; names and paths, no contents). Settings and layouts are the hub's.
-
-Desktop artifacts in `dist/desktop/` (`make desktop-app` unpacked, `make desktop-dist` installers):
-
-- macOS: `mac-arm64/veldr.app`, `mac/veldr.app` (x64), `veldr-<version>-mac-arm64.dmg`, `-mac-arm64.zip`, `-mac-x64.dmg`, `-mac-x64.zip`
-- Windows: `win-unpacked/veldr.exe`, `veldr-<version>-win-x64.exe`
-- Linux: `linux-unpacked/veldr`, `linux-arm64-unpacked/veldr`, `veldr-<version>-linux-x86_64.AppImage`, `-linux-arm64.AppImage`, `-linux-amd64.deb`, `-linux-arm64.deb`
-
-The desktop app embeds this host's Stage 1 compiled Bun hub executable (`Contents/Helpers/veldr` on macOS, `resources/bin/veldr[.exe]` on Linux and Windows), all 6 Stage 1 machine release archives (`resources/machines/*.tar.gz` + `SHA256SUMS`), and this host's Hub-only native AI runtime (code-only `Contents/Helpers/ai-runtime/` with license texts in `Contents/Resources/licenses/ai-runtime/` on macOS, `resources/ai-runtime/` on Linux and Windows, staged by `scripts/desktop.sh` from `STAGE1_AI_RUNTIME`, `dist/ai-runtime[-<plat>]` / `dist/deps/ai-runtime/<plat>`, Stage 1 archive, or `backend/scripts/fetch-deps.ts` unless `SKIP_AI_RUNTIME=1`). Shell code builds into `desktop/dist/`; `make clean` removes the outputs. Icon sources are in `desktop/assets/` (`make desktop-icons` regenerates them on macOS). Electron's profile is `veldr-desktop` (`veldr-desktop-<instance>` for a development instance, or `--user-data-dir`) in the system's application data directory and survives uninstalling; on macOS `veldr-desktop-keychain.json` beside it records which build owns the safeStorage keychain item ([30](features/30-variable-vault.md)). The desktop hub's namespace is the default one: on its host and on machines it uses `~/.veldr/`, with the settings, keybindings, machines list, vault and database of `veldr` without `--instance`. No desktop log files are kept: the last 16 KiB of the hub's stderr stay in memory for error dialogs.
+- `~/.veldr/agent/<build>/`, `~/.veldr/code-server/`: machine builds and code-server releases, shared by the instances.
+- `<data>/hosts/<host>/`: a host's own files: the terminal cores' executables, logs, VS Code's state.
+- `<run>/`: sockets, locks and the display's files.
+- `<data>/termcore-<host id>.db`, `<data>/machine-<host>.db`, `<data>/chat-<host>.db`: the node's terminal core's, the node's and the chat host's SQLite databases.
+- `<data>/bin/`: `veldr` and `veldr-mcp` for the terminals.
+- `<data>/uploads/`: pasted files.

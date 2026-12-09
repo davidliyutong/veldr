@@ -4,8 +4,9 @@
 // update is in the shape of the Agent Client Protocol's session updates,
 // as the chats of every agent are.
 import { posix } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { SLUG } from '#shared/lib/brand.ts';
-import { formatRFC3339 } from '#shared/lib/gotime.ts';
+import { formatRFC3339 } from '#shared/lib/times.ts';
 import { noticeMethod, Notice } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { ChatProtoError, Code, EventType, type ChatError, type Event } from '#shared/proto/chatproto/index.ts';
@@ -30,8 +31,7 @@ export const MAX_SESSION_TITLE = 200;
 export const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** A string member as Codex's items are read, leniently: "" for none, or
- * for a value of another type (as Go's decoding of a string member left
- * it). */
+ * for a value of another type. */
 export const strOf = (v: unknown): string => (typeof v === 'string' ? v : '');
 
 /** An array member read leniently: [] for none or another type. */
@@ -554,24 +554,6 @@ export function filePath(uri: string): string | null {
   return posix.isAbsolute(p) ? p : null;
 }
 
-/** A file: URI of an absolute path, as Go's url.URL{Scheme: "file", Path}
- * writes it. */
-function fileURI(p: string): string {
-  return 'file://' + p.split('/').map(escapePathSegment).join('/');
-}
-
-/** A path segment escaped as Go escapes a URL's path: letters, digits,
- * "-_.~" and "$&+,:;=@" kept, every other byte as %XX. */
-function escapePathSegment(s: string): string {
-  let out = '';
-  for (const byte of Buffer.from(s, 'utf8')) {
-    const c = String.fromCharCode(byte);
-    if (/[A-Za-z0-9\-_.~$&+,:;=@]/.test(c)) out += c;
-    else out += '%' + byte.toString(16).toUpperCase().padStart(2, '0');
-  }
-  return out;
-}
-
 /** A userMessage's input as ACP content blocks: an image given as a data
  * URL as an image, a local image, a mention and a skill as links to their
  * files. */
@@ -595,7 +577,8 @@ export function userContent(content: unknown): Obj[] {
       case 'mention':
       case 'skill':
       case 'localAudio':
-        if (s('path') !== '') out.push({ type: 'resource_link', uri: fileURI(s('path')), name: s('name') || posix.basename(s('path')) });
+        if (s('path') !== '')
+          out.push({ type: 'resource_link', uri: pathToFileURL(s('path')).href, name: s('name') || posix.basename(s('path')) });
         break;
     }
   }
@@ -620,6 +603,18 @@ export function dataURL(s: string): { mime: string; data: string } | null {
 export function turnErrorOf(e: TurnError | null | undefined): ChatError {
   if (!e) return { code: Code.Failed, message: 'the turn failed' };
   return { code: unauthorized(e.codexErrorInfo) ? Code.AuthRequired : Code.Failed, message: e.message };
+}
+
+/** The HTTP status a codexErrorInfo's variant forwards
+ * ({httpConnectionFailed: {httpStatusCode}}…), if any. */
+export function httpStatusOf(v: CodexErrorInfo | unknown): number | undefined {
+  if (!isObj(v)) return undefined;
+  if (typeof v.httpStatusCode === 'number') return v.httpStatusCode;
+  for (const x of Object.values(v)) {
+    const s = httpStatusOf(x);
+    if (s !== undefined) return s;
+  }
+  return undefined;
 }
 
 /** Whether a codexErrorInfo tells of a refused sign-in: "unauthorized", or

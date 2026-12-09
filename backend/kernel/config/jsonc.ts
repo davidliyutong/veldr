@@ -5,13 +5,11 @@
 // a line of its own beside its neighbours, removed with its line, and a
 // value replaced in place (jsonc-parser's modify); nothing else moves.
 //
-// Edits made by hand are noticed by polling the file's signature (its
-// modification time and size) rather than with fs.watch or chokidar: the
-// file is replaced by a rename on every save (ours, and most editors'),
-// which fs.watch loses track of and chokidar re-arms with timers of its
-// own; a stat of one file every two seconds is cheap, works the same in Bun
-// and in Electron's Node and on any file system, and its end is an
-// AbortSignal like every other service's.
+// Edits made by hand are noticed by watching the file's parent directory
+// (userfile.watchFile), which sees atomic rename-on-save replacements with
+// zero idle polling and compares the file's Sig (mtime + size) to reload
+// only on actual external changes; it falls back to polling only when
+// filesystem watching is unavailable, and ends on an AbortSignal.
 import {
   applyEdits,
   createScanner,

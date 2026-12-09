@@ -14,20 +14,27 @@
 // sends a chat's commands with command under an id of its own (id), on a
 // subscription of that chat it has, answered by ack with that id, exactly
 // once, also when the subscription ends first; a chatproto Command's own id
-// is the hub's. A viewer's page (a user below operate) gets every command
-// refused (forbidden) and takes attaches.
+// is the hub's. What a page may do is its user's level on the chats of the
+// machine each message names, not the WebSocket's: below view an attach is
+// refused (forbidden), below operate its subscriptions read as a viewer's and
+// its commands are refused (forbidden). When the grants change, a
+// subscription the page may no longer view ends (forbidden), and one attached
+// in the other mode ends as lost, so that the page attaches again.
 //
-// The chats' states reach every page through the hub's event channel
-// (/ws) as {t: "plugin", plugin: "chat", m, data: StatesData}; a page that
-// (re)connects reads them all first from GET /api/p/chat/states
-// (StatesSnapshot) and then applies the messages whose rev is above the
-// snapshot's.
+// The chats' states reach the pages through the hub's event channel (/ws)
+// as {t: "plugin", plugin: "chat", m, data: StatesData}, each machine's to
+// the pages whose user may view that machine's chats; a page that
+// (re)connects reads them first from GET /api/p/chat/states
+// (StatesSnapshot, the same machines') and then applies the messages whose
+// rev is above the snapshot's.
 import { z } from 'zod';
 import * as chat from '#shared/proto/chatproto/index.ts';
 
 /** The hub's error codes, besides chatproto's and the machine's. */
 export const HubCode = {
-  /** The page's user is below operate; commands are refused. */
+  /** The page's user may not do it on the chat's machine: an attach (or a
+   * subscription, once the grants changed) below view, a command below
+   * operate. */
   Forbidden: 'forbidden',
   /** The chat's machine is not connected. */
   Offline: 'offline',
@@ -42,7 +49,8 @@ export const HubCode = {
   NotAttached: 'not_attached',
   /** The subscription's connection to the chat host ended (the host ended,
    * or dropped a connection that fell behind, or the connection broke)
-   * while the machine stays connected: the page attaches again with its
+   * while the machine stays connected, or the page's level on the machine
+   * changed between view and operate: the page attaches again with its
    * last sequence number. A command whose answer had not come is told so
    * too: it may have been carried out. */
   Lost: 'lost',
@@ -80,7 +88,7 @@ export const COMMAND_OPS: ReadonlySet<string> = new Set([
   chat.CommandOp.Rewind,
 ]);
 
-// Members a Go decoder takes: absent or null is the zero value.
+// A member a message leaves out or sends as null is its empty value.
 const str = z
   .string()
   .nullish()
@@ -185,6 +193,9 @@ export interface AttachedWindow {
   replayFrom?: number;
   replayTo?: number;
   hasLater?: boolean;
+  /** The queued events of messages still waiting from before the window
+   * (chatproto Response.queued), as the host stored them. */
+  queued?: readonly unknown[];
 }
 
 export const attached = (sub: string, c: unknown, first: number, win?: AttachedWindow): string =>
@@ -196,6 +207,7 @@ export const attached = (sub: string, c: unknown, first: number, win?: AttachedW
     ...(win?.replayFrom ? { replayFrom: win.replayFrom } : {}),
     ...(win?.replayTo ? { replayTo: win.replayTo } : {}),
     ...(win?.hasLater ? { hasLater: true } : {}),
+    ...(win?.queued?.length ? { queued: win.queued } : {}),
   });
 export const detached = (sub: string, error: chat.ChatError): string => JSON.stringify({ t: T.Detached, sub, error });
 export const ack = (id: string, error?: chat.ChatError): string => JSON.stringify({ t: T.Ack, id, ...(error ? { error } : {}) });
@@ -238,9 +250,6 @@ export interface StatesSnapshot {
   machines: Record<string, StatesData>;
 }
 
-/** The time Go writes for none. */
-export const ZERO_TIME = '0001-01-01T00:00:00Z';
-
 /** What the hub reads of a chat's state from the host (Op.Watch). */
 export const chatState = z.object({
   id: str,
@@ -249,20 +258,18 @@ export const chatState = z.object({
   cwd: str,
   state: str,
   status: str,
-  updated: z
-    .string()
-    .nullish()
-    .transform((v) => v || ZERO_TIME),
+  updated: str,
   seq: uint,
   seen: uint,
   unread: flag,
   stale: flag,
   sessionId: str,
   archived: flag,
+  sideOf: str,
 });
 
-/** A chat's state with chatproto's members in their order, those Go leaves
- * out when empty left out. */
+/** A chat's state with chatproto's members in their order, those that are
+ * empty left out (chatproto's stateOf). */
 export function stateOf(s: z.output<typeof chatState> | chat.ChatState): chat.ChatState {
   return {
     id: s.id,
@@ -278,5 +285,6 @@ export function stateOf(s: z.output<typeof chatState> | chat.ChatState): chat.Ch
     ...(s.stale ? { stale: true } : {}),
     sessionId: s.sessionId,
     ...(s.archived ? { archived: true } : {}),
+    ...(s.sideOf ? { sideOf: s.sideOf } : {}),
   };
 }

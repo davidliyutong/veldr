@@ -2,16 +2,98 @@
 // bound under a temporary name that is renamed into place, so a server
 // that closes (Bun removes the path it bound) never removes a socket
 // another agent put at the path since.
-import { chmodSync, lstatSync, renameSync, rmSync } from 'node:fs';
+import { chmodSync, lstatSync, renameSync, rmSync, watch, type FSWatcher } from 'node:fs';
+import { lstat, readdir, rm } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import { posix } from 'node:path';
 import type { Logger } from '#shared/lib/log.ts';
 import { UNIX_PATH_BYTES } from '#shared/host/hostdirs.ts';
 
-/** How often an agent checks that the socket it serves is still its own,
- * or, its socket taken over, whether the path is free again. */
+/** Fallback watch interval (ms) when fs.watch is unavailable, or stale-socket
+ * re-probe interval while taken over by another agent. */
 export const SOCKET_WATCH_MS = 2000;
+
+const CASE_INSENSITIVE_FS = process.platform === 'darwin' || process.platform === 'win32';
+const normBase = (name: string) => (CASE_INSENSITIVE_FS ? name.toLowerCase() : name);
+
+/** Hook for tests to inspect or simulate fs.watch failures. */
+export const socketWatchHooks = {
+  watch(dir: string, options: { persistent?: boolean }, listener: (event: string, filename: string | Buffer | null) => void): FSWatcher {
+    return watch(dir, options, listener);
+  },
+};
+
+interface DirListener {
+  base: string;
+  onEvent: () => void;
+  onError: () => void;
+}
+
+interface DirEntry {
+  watcher: FSWatcher;
+  listeners: Set<DirListener>;
+}
+
+const dirWatchers = new Map<string, DirEntry>();
+
+/** Number of currently active shared directory watchers (for tests). */
+export function activeDirWatcherCount(): number {
+  return dirWatchers.size;
+}
+
+/** Subscribes to directory events matching base in dir, sharing one FSWatcher
+ * per directory across all sockets in it. Returns an unsubscribe callback, or
+ * null if fs.watch cannot watch dir. */
+function subscribeDir(dir: string, base: string, onEvent: () => void, onError: () => void): (() => void) | null {
+  let entry = dirWatchers.get(dir);
+  if (!entry) {
+    const listeners = new Set<DirListener>();
+    let watcher: FSWatcher;
+    try {
+      watcher = socketWatchHooks.watch(dir, { persistent: false }, (_event, filename) => {
+        if (filename == null || filename === '') {
+          for (const l of [...listeners]) l.onEvent();
+          return;
+        }
+        const key = normBase(posix.basename(typeof filename === 'string' ? filename : filename.toString('utf8')));
+        for (const l of [...listeners]) {
+          if (l.base === key) l.onEvent();
+        }
+      });
+    } catch {
+      return null;
+    }
+    entry = { watcher, listeners };
+    dirWatchers.set(dir, entry);
+    const owned = entry;
+    watcher.on('error', () => {
+      if (dirWatchers.get(dir) === owned) dirWatchers.delete(dir);
+      try {
+        owned.watcher.close();
+      } catch {
+        // already closed
+      }
+      const list = [...owned.listeners];
+      owned.listeners.clear();
+      for (const l of list) l.onError();
+    });
+  }
+  const listener: DirListener = { base: normBase(base), onEvent, onError };
+  entry.listeners.add(listener);
+  const owned = entry;
+  return () => {
+    owned.listeners.delete(listener);
+    if (owned.listeners.size === 0 && dirWatchers.get(dir) === owned) {
+      dirWatchers.delete(dir);
+      try {
+        owned.watcher.close();
+      } catch {
+        // already closed
+      }
+    }
+  };
+}
 
 /** The inode of what is at path, null for nothing. */
 export function inode(path: string): bigint | null {
@@ -19,6 +101,34 @@ export function inode(path: string): bigint | null {
     return lstatSync(path, { bigint: true }).ino;
   } catch {
     return null;
+  }
+}
+
+/** The temporary names listenUnix binds under: "." and hex digits. */
+const TEMP_SOCKET = /^\.[0-9a-f]{1,14}$/;
+/** listenUnix renames its temporary socket into place at once: one older
+ * than this was left by a process that ended in between. */
+export const TEMP_SOCKET_MAX_AGE_MS = 10 * 60_000;
+
+/** Removes the temporary sockets of listenUnix in dir (a run directory)
+ * that a process ending between its bind and its rename left. */
+export async function pruneTempSockets(dir: string, now: number, logger: Logger): Promise<void> {
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (!TEMP_SOCKET.test(name)) continue;
+    const p = posix.join(dir, name);
+    try {
+      const st = await lstat(p);
+      if (!st.isSocket() || now - st.mtimeMs < TEMP_SOCKET_MAX_AGE_MS) continue;
+      await rm(p, { force: true });
+    } catch (e) {
+      logger(`prune ${name}: ${(e as Error).message}`);
+    }
   }
 }
 
@@ -82,6 +192,105 @@ const sleep = (ms: number, signal: AbortSignal) =>
     signal.addEventListener('abort', done, { once: true });
   });
 
+/** Waits until path's inode differs from expectedIno (returns true) or signal
+ * aborts (returns false). Uses the shared directory fs.watch watcher so steady
+ * sockets incur zero polling wakeups; falls back to interval polling only if
+ * fs.watch fails or emits an error. */
+function waitUntilLost(path: string, expectedIno: bigint, signal: AbortSignal, every: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve(false);
+    const dir = posix.dirname(path);
+    const base = posix.basename(path);
+    let done = false;
+    let unsub: (() => void) | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | undefined;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (lost: boolean) => {
+      if (done) return;
+      done = true;
+      signal.removeEventListener('abort', onAbort);
+      if (pollTimer !== undefined) {
+        clearInterval(pollTimer);
+        pollTimer = undefined;
+      }
+      if (settleTimer !== undefined) {
+        clearTimeout(settleTimer);
+        settleTimer = undefined;
+      }
+      unsub?.();
+      unsub = null;
+      resolve(lost);
+    };
+
+    const onAbort = () => finish(false);
+    const check = () => {
+      if (done || signal.aborted) return;
+      if (inode(path) !== expectedIno) finish(true);
+    };
+    const startFallback = () => {
+      if (done || signal.aborted || pollTimer !== undefined) return;
+      if (settleTimer !== undefined) {
+        clearTimeout(settleTimer);
+        settleTimer = undefined;
+      }
+      unsub?.();
+      unsub = null;
+      pollTimer = setInterval(check, every);
+    };
+
+    signal.addEventListener('abort', onAbort, { once: true });
+    unsub = subscribeDir(dir, base, check, startFallback);
+    // Close any race between listenUnix() returning and the watcher attaching
+    // (including async FSEvents stream startup on macOS).
+    check();
+    if (!done && unsub === null) {
+      startFallback();
+    } else if (!done) {
+      settleTimer = setTimeout(() => {
+        settleTimer = undefined;
+        check();
+      }, 80);
+      settleTimer.unref?.();
+    }
+  });
+}
+
+/** Arms a one-shot wait on dir for events matching base, capped by timeoutMs
+ * (to detect a peer killed with SIGKILL leaving a stale socket file behind)
+ * and cancelled early by signal abort or cancel(). */
+function watchNextDirEvent(
+  dir: string,
+  base: string,
+  signal: AbortSignal,
+  timeoutMs: number,
+): { promise: Promise<void>; cancel: () => void } {
+  let cancel = () => {};
+  const promise = new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
+    let done = false;
+    let unsub: (() => void) | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      signal.removeEventListener('abort', finish);
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      unsub?.();
+      unsub = null;
+      resolve();
+    };
+    cancel = finish;
+    signal.addEventListener('abort', finish, { once: true });
+    unsub = subscribeDir(dir, base, finish, () => {});
+    timer = setTimeout(finish, timeoutMs);
+  });
+  return { promise, cancel };
+}
+
 /** Serves the socket at path until signal ends, passing each connection to
  * accept; name prefixes the log. The newest agent of the instance takes
  * the socket over: after a reconnect the agent of the old session may
@@ -98,6 +307,8 @@ export async function serveSocket(
   o: { signal: AbortSignal; logger: Logger; everyMs?: number; listening?: () => void },
 ): Promise<void> {
   const every = o.everyMs ?? SOCKET_WATCH_MS;
+  const dir = posix.dirname(path);
+  const base = posix.basename(path);
   let failed = false;
   while (!o.signal.aborted) {
     let served: { server: Server; ino: bigint } | null = null;
@@ -110,27 +321,28 @@ export async function serveSocket(
     }
     if (served) {
       o.listening?.();
-      let lost = false;
-      while (!o.signal.aborted) {
-        await sleep(every, o.signal);
-        if (o.signal.aborted) break;
-        if (inode(path) !== served.ino) {
-          lost = true;
-          break;
-        }
-      }
+      const lost = await waitUntilLost(path, served.ino, o.signal, every);
       served.server.close();
       if (!lost) {
         if (inode(path) === served.ino) rmSync(path, { force: true });
         return;
       }
       o.logger(`${name}: ${path} is served by another agent of the instance; served again here once it is free`);
-    }
-    // Wait until nothing serves the path.
-    for (;;) {
+    } else {
       await sleep(every, o.signal);
+      continue;
+    }
+    // Wait until nothing serves the path: wake immediately on directory events
+    // (unlink/replace) and re-probe periodically in case a peer died leaving a
+    // stale socket behind.
+    for (;;) {
       if (o.signal.aborted) return;
-      if (inode(path) === null || !(await answers(path))) break;
+      const next = watchNextDirEvent(dir, base, o.signal, every);
+      if (inode(path) === null || !(await answers(path))) {
+        next.cancel();
+        break;
+      }
+      await next.promise;
     }
   }
 }

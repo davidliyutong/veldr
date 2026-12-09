@@ -3,11 +3,12 @@
 // directory chosen in the breadcrumb), as VS Code's explorer is: expand and
 // collapse, a filter, hidden files on or off, the keyboard (arrows, Enter,
 // Space, F2, Delete), a context menu, drags that move files and drops from
-// the computer that upload them. A click shows a file in Quick Look, a
-// double click (or Enter) opens it in the editor pane.
+// the computer that upload them, and under it how many rows are selected.
+// A click shows a file in Quick Look, a double click (or Enter) opens it in
+// the editor pane.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronsDownUp, Ellipsis, Eye, EyeOff, FilePlus, FolderPlus, LocateFixed, RefreshCw, Regex } from 'lucide-react';
+import { ChevronsDownUp, Ellipsis, Eye, EyeOff, FilePlus, FolderPlus, Info, LocateFixed, RefreshCw, Regex } from 'lucide-react';
 import { current, paneDirectory } from '../../actions';
 import { recentSpots } from '../../paneHistory';
 import { useStore } from '../../state/store';
@@ -16,20 +17,23 @@ import * as L from '../../term/layout';
 import { openMenu } from '../../contextMenu';
 import { carriesFiles } from '../../drop';
 import { carriesPaths, endPathsDrag, PATHS_TYPE, startPathsDrag } from '../../pathsDrag';
-import { InlineEdit } from '../../components/InlineEdit';
+import { InlineRename } from '../../ui/InlineRename';
 import { APP_SLUG } from '../../brand';
 import { t } from '../../i18n';
 import { isMac } from '../../keys';
-import { isDeleteKey, isRenameKey } from '../../rowKeys';
+import { isDeleteKey, isRenameKey, isToggleKey } from '../../rowKeys';
 import { useSize } from '../../lib/sizes';
 import { revealTop, useScrollView, visibleRange } from '../../lib/windowed';
 import { TreeRow } from '../../components/tree/TreeRow';
-import { TypeAhead, clickSelection, navigationKey, stepId } from '../../components/tree/selection';
+import { TypeAhead, clickAdds, clickSelection, navigationKey, selectBand, stepId, type Selection } from '../../ui/selection';
+import { Marquee, useMarquee } from '../../ui/useMarquee';
 import { FileIcon } from '../../fileIcons';
 import { PathBar } from '../../components/PathBar';
+import { EmptyState, ErrorState, LoadingState, PanelActions } from '../../ui';
 import { decorationsOf, useDecorationVersion, useShownDirs, useTreeNotes } from './decorations';
 import {
   baseName,
+  clearSelection,
   collapseAll,
   compileFilter,
   filterHighlight,
@@ -38,7 +42,7 @@ import {
   getScrollMemory,
   navRows,
   parentOf,
-  poll,
+  followDirs,
   refresh,
   revealVisiblePath,
   rowIds,
@@ -53,7 +57,9 @@ import {
   setHidden,
   setLastAutoRevealed,
   setScrollMemory,
+  setSelection,
   showRoot,
+  lastRoot,
   shownDirs,
   shownError,
   treeRows,
@@ -64,6 +70,7 @@ import {
   type TreeState,
 } from './tree';
 import {
+  attachFollowedDir,
   copyInto,
   create,
   dirOf,
@@ -84,7 +91,8 @@ import {
 import { hasClipboardFiles } from './upload';
 import { canDownload } from '../../download';
 import { downloadUrl } from '../../lib/files';
-import { startPolling } from './poller';
+import { selectionCounts, selectionText, showProperties } from './properties';
+import { EDITOR_VIEW, FILES_PLUGIN } from './view';
 import './files.css';
 
 /** How often the shown directories are checked for changes. */
@@ -141,6 +149,8 @@ export function recentDirectory(): string | undefined {
   return c.ws.cwd || undefined;
 }
 
+attachFollowedDir(followedDir, recentDirectory);
+
 /** The workspace shown (its id), of the machine shown. */
 const shownWorkspace = (): string | undefined => current()?.ws?.id;
 
@@ -151,8 +161,9 @@ const shownWorkspace = (): string | undefined => current()?.ws?.id;
  * the directory of its terminal or VS Code pane focused last
  * (recentDirectory), else its own, so the tree never shows another
  * workspace's or machine's directory. Without following, the root stays
- * where the user put it on its machine, and another machine starts at its
- * workspace's directory (recentDirectory). */
+ * where the user put it on its machine, also after another machine and a
+ * reload (lastRoot), and a machine never shown starts at its workspace's
+ * directory (recentDirectory). */
 export function rootFor(
   st: Pick<TreeState, 'm' | 'ws' | 'root' | 'follow'>,
   m: string,
@@ -162,7 +173,7 @@ export function rootFor(
 ): string {
   const sameMachine = st.m === m;
   const samePlace = sameMachine && st.ws === ws;
-  const here = st.follow ? (followed ?? (samePlace ? st.root : undefined)) : sameMachine ? st.root : undefined;
+  const here = st.follow ? (followed ?? (samePlace ? st.root : undefined)) : sameMachine ? st.root : lastRoot(m);
   return here ?? recentDirectory() ?? home ?? '/';
 }
 
@@ -186,7 +197,9 @@ export function FilesPanel() {
   const treeNotes = useTreeNotes((n) => n.notes);
   const treeRef = useRef<HTMLDivElement>(null);
   const [drop, setDrop] = useState<string>();
-  const view = useScrollView();
+  // Rows are --h-row high, which scales with the UI font size.
+  const ROW_HEIGHT = useSize('row');
+  const view = useScrollView(0, ROW_HEIGHT);
   const typeahead = useMemo(() => new TypeAhead(), []);
 
   // The active editor file in the currently shown workspace/tab, if any.
@@ -196,7 +209,7 @@ export function FilesPanel() {
     const tab = selectedWs?.tabs[selectedWs.selected];
     if (!tab?.focused) return undefined;
     const leaf = L.leafOf(tab.root, tab.focused);
-    if (!leaf || !L.isPluginLeaf(leaf) || leaf.view.plugin !== 'files' || leaf.view.kind !== 'editor') return undefined;
+    if (!leaf || !L.isPluginLeaf(leaf) || leaf.view.plugin !== FILES_PLUGIN || leaf.view.kind !== EDITOR_VIEW) return undefined;
     const path = typeof leaf.view.path === 'string' ? leaf.view.path : '';
     return path ? { pane: tab.focused, path } : undefined;
   }, [m, layout]);
@@ -232,10 +245,11 @@ export function FilesPanel() {
     revealVisiblePath(activeEditor.path);
   }, [m, s.m, s.root, activeEditor]);
 
-  // While the panel is shown and the page visible, the shown directories
-  // are checked for changes, one poll at a time. Refresh immediately when
-  // the shown machine returns from offline/reboot/disable.
-  useEffect(() => startPolling(POLL_MS, poll), []);
+  // The hub's watches of the shown directories tell their changes sooner,
+  // and gone.ts's unified batched fallback poller covers any unpushed
+  // directories (older nodes, network file systems, or past MAX_PUSHED)
+  // without running a second overlapping stat timer here.
+  useEffect(() => followDirs(), []);
   const prevMachine = useRef({ m, status: machineStatus });
   useEffect(() => {
     const prev = prevMachine.current;
@@ -245,8 +259,6 @@ export function FilesPanel() {
   // Whether its menus offer Reveal in Finder.
   useEffect(() => loadRevealable(m ?? undefined), [m]);
 
-  // Rows are --h-row high, which scales with the UI font size.
-  const ROW_HEIGHT = useSize('row');
   const rows = useMemo(
     () => treeRows(s),
     [s.m, s.root, s.dirs, s.expanded, s.hidden, s.filter, s.filterRegex, s.filterSearch, s.edit, s.exclude, s.sort],
@@ -339,7 +351,29 @@ export function FilesPanel() {
     }
   }, [s.cursor, revealTick, revealTarget, rows, ROW_HEIGHT]);
 
-  if (!m || !s.root || s.m !== m) return <div className="files-empty muted small">{t('files.noMachine')}</div>;
+  // ---- a band dragged from the tree's empty space selects the rows it
+  // covers; the rows themselves are dragged (moved, copied, dropped into a
+  // terminal). Rows out of view have no elements: the band is measured
+  // against the rows' heights. ----
+  const bandBase = useRef<Selection>({ selection: [] });
+  const marquee = useMarquee({
+    scroller: treeRef,
+    rowSelector: '.tree-row',
+    rowsIn: (top, bottom) =>
+      rows
+        .slice(Math.max(0, Math.floor(top / ROW_HEIGHT)), Math.max(0, Math.ceil(bottom / ROW_HEIGHT)))
+        .filter((r) => !r.creating)
+        .map((r) => r.path),
+    onStart: () => {
+      const st = useTree.getState();
+      bandBase.current = { selection: st.selection, cursor: st.cursor, anchor: st.anchor };
+      treeRef.current?.focus();
+    },
+    onBand: (ids, additive) => setSelection(selectBand(bandBase.current, ids, additive)),
+    onCancel: () => setSelection(bandBase.current),
+  });
+
+  if (!m || !s.root || s.m !== m) return <EmptyState>{t('files.noMachine')}</EmptyState>;
   const root = s.root;
   const rootDir = s.dirs[root];
   const rootError = shownError(rootDir);
@@ -389,13 +423,21 @@ export function FilesPanel() {
         else if (row) void openPath(m, row.path, row.dir);
         return;
       }
+      // Ctrl+Space adds the keyboard's row to the selection or takes it out.
+      case isToggleKey(ev):
+        handled();
+        if (row) select(row.path, 'toggle', rows);
+        return;
       case ev.key === ' ':
         handled();
         if (row && !row.dir) void quickLook(m, row.path, treeRef.current);
         return;
+      // Escape undoes one thing at a time: what was copied or cut, then
+      // the filter, then the selection.
       case ev.key === 'Escape':
         if (st.clipboard) setClipboard(undefined);
         else if (st.filter) setFilter('');
+        else if (st.selection.length) clearSelection();
         else return;
         return handled();
     }
@@ -408,7 +450,7 @@ export function FilesPanel() {
       else void trash(m, sel);
     } else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === 'c' || ev.key === 'x') && sel.length) {
       // Do not preventDefault: let native copy/cut fire onCopy/onCut to update
-      // the system clipboard marker when running in a browser.
+      // the system clipboard marker.
       setClipboard({ m, paths: sel, cut: ev.key === 'x' });
     }
   };
@@ -457,7 +499,7 @@ export function FilesPanel() {
   const onRowClick = (ev: React.MouseEvent, row: Row) => {
     treeRef.current?.focus();
     const how = clickSelection(ev);
-    if (how !== 'only') return select(row.path, how, rows);
+    if (how !== 'only') return select(row.path, how === 'range' && clickAdds(ev) ? 'addRange' : how, rows);
     select(row.path);
     if (row.dir) setExpanded(row.path, !row.expanded);
     // A click shows the file in the preview editor; a double click keeps it
@@ -532,6 +574,8 @@ export function FilesPanel() {
   // The filter's text or regular expression in each name, marked.
   const matched = (name: string): Array<[number, number]> | undefined => filterHighlight(name, s.filter, s.filterRegex);
   const cut = new Set(s.clipboard?.cut && s.clipboard.m === m ? s.clipboard.paths : []);
+  // The rows selected, counted under the tree once there are several.
+  const shownSelection = s.selection.filter((p) => kinds.has(p));
 
   const drawRow = (row: Row, index: number) => {
     const style = { top: index * ROW_HEIGHT, height: ROW_HEIGHT };
@@ -547,7 +591,7 @@ export function FilesPanel() {
           icon={<FileIcon name="" kind={row.creating === 'folder' ? 'dir' : 'file'} />}
           label=""
           editor={
-            <InlineEdit
+            <InlineRename
               value=""
               className="files-edit"
               onDone={(name) => {
@@ -580,7 +624,10 @@ export function FilesPanel() {
         dimmed={cut.has(row.path)}
         data-path={row.path}
         data-active={isActive ? 'true' : undefined}
-        title={deco?.tooltip ? `${row.path}\n${deco.tooltip}` : row.path}
+        // What a row takes, as tabs say it; a viewer's moves nothing.
+        title={[viewOnly ? row.path : t(row.dir ? 'files.folderHint' : 'files.fileHint', { path: row.path }), deco?.tooltip]
+          .filter(Boolean)
+          .join('\n')}
         draggable={!renaming && (!viewOnly || canDownload(m))}
         onClick={(ev) => onRowClick(ev, row)}
         onDoubleClick={() => {
@@ -596,9 +643,11 @@ export function FilesPanel() {
         onDrop={(ev) => onDrop(ev, row)}
         editor={
           renaming ? (
-            <InlineEdit
+            <InlineRename
               value={row.name}
               className="files-edit"
+              // A file's name without its extension, as Finder and VS Code.
+              select={row.dir ? 'all' : 'stem'}
               onDone={(name) => {
                 setEdit(undefined);
                 treeRef.current?.focus();
@@ -613,22 +662,7 @@ export function FilesPanel() {
 
   return (
     <div className="files-panel">
-      <div className="files-toolbar">
-        <PathBar
-          className="files-crumbs"
-          path={root}
-          home={home}
-          label={t('files.breadcrumb')}
-          onGo={(p) => {
-            setFollow(false);
-            showRoot(m, p);
-          }}
-          crumb={(p) => ({
-            onDragOver: (ev) => onDragOver(ev, { path: p, name: baseName(p), depth: 0, dir: true, expanded: false }),
-            onDrop: (ev) => onDrop(ev, { path: p, name: baseName(p), depth: 0, dir: true, expanded: false }),
-          })}
-        />
-        <span className="spacer" />
+      <PanelActions>
         {!viewOnly && (
           <>
             <button
@@ -685,6 +719,22 @@ export function FilesPanel() {
         >
           <Ellipsis />
         </button>
+      </PanelActions>
+      <div className="files-crumbs-row">
+        <PathBar
+          className="files-crumbs"
+          path={root}
+          home={home}
+          label={t('files.breadcrumb')}
+          onGo={(p) => {
+            setFollow(false);
+            showRoot(m, p);
+          }}
+          crumb={(p) => ({
+            onDragOver: (ev) => onDragOver(ev, { path: p, name: baseName(p), depth: 0, dir: true, expanded: false }),
+            onDrop: (ev) => onDrop(ev, { path: p, name: baseName(p), depth: 0, dir: true, expanded: false }),
+          })}
+        />
       </div>
       <div className={`files-filter-field${filterError ? ' error' : ''}`}>
         <input
@@ -731,6 +781,11 @@ export function FilesPanel() {
         onCopy={(ev) => onCopyCut(ev, false)}
         onCut={(ev) => onCopyCut(ev, true)}
         onPaste={onPaste}
+        onPointerDown={marquee.onPointerDown}
+        // A plain click on the tree's empty space selects nothing.
+        onClick={(ev) => {
+          if (clickSelection(ev) === 'only' && !(ev.target as HTMLElement).closest('.tree-row, button, input, a')) clearSelection();
+        }}
         onScroll={(e) => {
           const top = e.currentTarget.scrollTop;
           if (top !== lastScroll.current) {
@@ -752,16 +807,13 @@ export function FilesPanel() {
       >
         <div className="files-rows" style={{ height: rows.length * ROW_HEIGHT }}>
           {rows.slice(first, last).map((r, i) => drawRow(r, first + i))}
+          <Marquee rect={marquee.rect} />
         </div>
-        {rootError && <div className="files-note error small">{rootError}</div>}
-        {filterError && (
-          <div className="files-note error small" role="alert">
-            {filterError}
-          </div>
-        )}
-        {!filterError && filterLoading && !rows.length && <div className="files-note muted small">{t('files.searching')}</div>}
+        {rootError && <ErrorState onRetry={refresh}>{rootError}</ErrorState>}
+        {filterError && <ErrorState>{filterError}</ErrorState>}
+        {!filterError && filterLoading && !rows.length && <LoadingState>{t('files.searching')}</LoadingState>}
         {!filterError && !filterLoading && !rows.length && (compiledFilter.active || rootDir?.entries) && (
-          <div className="files-note muted small">{t(compiledFilter.active ? 'files.noMatch' : 'files.emptyDir')}</div>
+          <EmptyState>{t(compiledFilter.active ? 'files.noMatch' : 'files.emptyDir')}</EmptyState>
         )}
         {filterTruncated && (
           <div className="files-note muted small">{t('files.filterTruncated', { n: activeSearch!.matches!.length })}</div>
@@ -772,6 +824,19 @@ export function FilesPanel() {
           </div>
         ))}
       </div>
+      {shownSelection.length > 1 && (
+        <div className="files-status small muted" role="status">
+          <span className="files-status-text ellipsis">{selectionText(selectionCounts(shownSelection, kinds))}</span>
+          <button
+            className="icon"
+            title={t('files.properties')}
+            aria-label={t('files.properties')}
+            onClick={() => void showProperties(m, shownSelection, isDir)}
+          >
+            <Info />
+          </button>
+        </div>
+      )}
     </div>
   );
 

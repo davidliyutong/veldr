@@ -4,30 +4,40 @@
 # Runs the Stage 1 compiled Bun hub executable (`<slug> desktop`) directly
 # and bundles all 6 Stage 1 machine release archives (<slug>-<platform>.tar.gz
 # + SHA256SUMS) into the app (release and dev alike), so Desktop and CLI
-# share the exact same hub runtime and remote deployment binaries.
+# share the exact same hub runtime and remote deployment binaries. The app
+# carries the built web UI itself (app.asar/ui), which the shell serves its
+# windows; the hub carries none.
 #
 #   build    ensures Stage 1 archives exist (runs scripts/build.sh unless
 #            STAGE1_ARCHIVES is provided), stages the host hub binary + all
-#            6 machine archives + licenses into dist/desktop-stage, and
-#            builds the Electron shell
+#            6 machine archives + licenses + the web UI into
+#            dist/desktop-stage, and builds the Electron shell
 #   app      build, then the unpacked app in dist/desktop/<os>[-<arch>][-unpacked]/
 #   dist     build, then the installers: macOS DMG and zip, Windows NSIS
 #            setup, Linux AppImage and deb
 #   install  (macOS) the .app, copied over INSTALL_DIR/<app> (default
 #            /Applications)
-#   dev      build, then unpackaged Electron in development mode
+#   dev      build, then unpackaged Electron against the compiled hub binary
+#            (`make dev-desktop-build`; for source mode with Vite HMR and hub
+#            auto-restart, use `make dev-desktop` / `scripts/dev-desktop.sh`)
 #
 # Stage 2 CI inputs:
 #   STAGE1_ARCHIVES=<dir>   directory holding Stage 1's 6 *.tar.gz + SHA256SUMS
+#   STAGE1_UI=<dir>         the built web UI (default web/dist, which
+#                           scripts/build.sh builds; required beside
+#                           STAGE1_ARCHIVES when web/dist is not built)
 #   STAGE1_HUB_EXE=<file>   explicit Stage 1 hub binary (required when os=win
 #                           and STAGE1_ARCHIVES is used)
 #   STAGE1_AI_RUNTIME=<dir> explicit Hub-only local AI runtime directory
+#   STAGE1_NATIVE=<dir>     the helpers built by native/build.sh with their
+#                           SHA256SUMS (default dist/native)
 #   SKIP_AI_RUNTIME=1       omit the Hub-only local AI runtime when unset
 #   SKIP_BUILD=1            package what `build` already staged
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 mode=${1:-dist}
+sha256_of() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}'; else shasum -a 256 "$1" | awk '{print $1}'; fi; }
 case "$mode" in build|app|dist|install|dev) ;; *) echo "usage: $0 build|app|dist|install|dev" >&2; exit 2 ;; esac
 case "$(uname -s)" in
   Darwin) host=mac ;;
@@ -82,15 +92,35 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     echo "STAGE1_HUB_EXE is required when STAGE1_ARCHIVES is set for Windows." >&2
     exit 2
   fi
+  ui_dir=${STAGE1_UI:-web/dist}
+  if [[ -n "${STAGE1_UI:-}" && ! -f "$STAGE1_UI/index.html" ]]; then
+    echo "STAGE1_UI has no index.html: $STAGE1_UI" >&2
+    exit 2
+  fi
+  if [[ -n "${STAGE1_ARCHIVES:-}" && ! -f "$ui_dir/index.html" ]]; then
+    echo "STAGE1_ARCHIVES is set but there is no built web UI: set STAGE1_UI or build web/dist (pnpm -C web build)." >&2
+    exit 2
+  fi
   archives_dir=${STAGE1_ARCHIVES:-}
   if [[ -z "$archives_dir" ]]; then
     echo "==> Stage 1: building full cross-platform binaries"
     WITH_WINDOWS=$([[ "$os" == win ]] && echo 1 || echo 0) scripts/build.sh
     archives_dir=dist/release
   fi
+  if [[ ! -f "$ui_dir/index.html" ]]; then
+    echo "$ui_dir has no index.html; build the web UI (pnpm -C web build)." >&2
+    exit 2
+  fi
 
   rm -rf "$stage"
   mkdir -p "$stage/bin" "$stage/machines" "$stage/licenses"
+
+  # The built web UI, without source maps: packed into app.asar/ui, from
+  # where the shell serves its windows. Its licenses.md holds the notices
+  # of what the UI bundles (electron-builder.cjs).
+  echo "==> staging the web UI from $ui_dir"
+  cp -R "${ui_dir%/}" "$stage/ui"
+  find "$stage/ui" -type f -name '*.map' -delete
 
   # Copy all 6 Stage 1 machine release archives + SHA256SUMS.
   cp "$archives_dir/SHA256SUMS" "$stage/machines/SHA256SUMS"
@@ -99,11 +129,10 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
   done
 
   # Extract third-party licenses from a Stage 1 archive so Stage 2 needs no
-  # separate backend/web build when STAGE1_ARCHIVES is supplied.
+  # separate backend build when STAGE1_ARCHIVES is supplied.
   ref_pkg="$slug-linux-amd64"
   tmp_lic=$(mktemp -d)
-  tar -xzf "$archives_dir/$ref_pkg.tar.gz" -C "$tmp_lic" "$ref_pkg/licenses.md" "$ref_pkg/licenses"
-  cp "$tmp_lic/$ref_pkg/licenses.md" "$stage/licenses/licenses.md"
+  tar -xzf "$archives_dir/$ref_pkg.tar.gz" -C "$tmp_lic" "$ref_pkg/licenses"
   cp -R "$tmp_lic/$ref_pkg/licenses/herdr-core" "$stage/licenses/herdr-core"
   cp -R "$tmp_lic/$ref_pkg/licenses/herdr-detect" "$stage/licenses/herdr-detect"
   cp -R "$tmp_lic/$ref_pkg/licenses/encoder" "$stage/licenses/encoder"
@@ -128,6 +157,33 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     tar -xzf "$archives_dir/$slug-$hub_key.tar.gz" -O "$slug-$hub_key/$slug" > "$stage/bin/$slug"
     chmod 755 "$stage/bin/$slug"
   fi
+
+  # The WebRTC and QUIC transport helpers built from native/
+  # (native/build.sh), beside the hub as <slug>-rtc[.exe] and
+  # <slug>-quic[.exe], checked against SHA256SUMS of their directory
+  # (STAGE1_NATIVE, default dist/native). Installers need them; app and dev
+  # builds go on without (no Cloud WebRTC, no QUIC to machines).
+  case "$os" in
+    mac) native_plat="darwin-$cpu"; native_ext="" ;;
+    win) native_plat="windows-$cpu"; native_ext=".exe" ;;
+    *) native_plat="linux-$cpu"; native_ext="" ;;
+  esac
+  native_dir=${STAGE1_NATIVE:-dist/native}
+  for helper in rtc quic; do
+    src="$native_dir/$helper-$native_plat$native_ext"
+    dst="$stage/bin/$slug-$helper$native_ext"
+    want=$(awk -v f="$helper-$native_plat$native_ext" '$2 == f {print $1}' "$native_dir/SHA256SUMS" 2>/dev/null || true)
+    if [[ -f "$src" && -n "$want" && "$(sha256_of "$src")" == "$want" ]]; then
+      echo "==> staging $helper helper from $src"
+      cp "$src" "$dst"
+      [[ "$os" == win ]] || chmod 755 "$dst"
+    elif [[ "$mode" == dist || -n "${STAGE1_NATIVE:-}" ]]; then
+      echo "$src is missing or not the one $native_dir/SHA256SUMS records; run native/build.sh release" >&2
+      exit 2
+    else
+      echo "warning: no $helper helper in $native_dir (run native/build.sh release $helper); the app goes without it" >&2
+    fi
+  done
 
   # Hub-only local AI runtime (llama.cpp + sherpa-onnx workers).
   # Precedence (unless SKIP_AI_RUNTIME=1 and STAGE1_AI_RUNTIME is unset):
@@ -197,11 +253,16 @@ case "$mode" in
     hub_bin_var="${env_prefix}HUB_BIN"
     agent_dir_var="${env_prefix}AGENT_DIR"
     ai_runtime_var="${env_prefix}AI_RUNTIME_DIR"
+    rtc_bin_var="${env_prefix}RTC_BIN"
     hub_exe="$slug$([[ "$os" == win ]] && echo .exe || true)"
+    rtc_exe="$slug-rtc$([[ "$os" == win ]] && echo .exe || true)"
     export "${hub_bin_var}=${!hub_bin_var:-$PWD/$stage/bin/$hub_exe}"
     export "${agent_dir_var}=${!agent_dir_var:-$PWD/$stage/machines}"
     if [[ -d "$PWD/$stage/ai-runtime" ]]; then
       export "${ai_runtime_var}=${!ai_runtime_var:-$PWD/$stage/ai-runtime}"
+    fi
+    if [[ -f "$PWD/$stage/bin/$rtc_exe" ]]; then
+      export "${rtc_bin_var}=${!rtc_bin_var:-$PWD/$stage/bin/$rtc_exe}"
     fi
     pnpm -C desktop start
     ;;
@@ -210,7 +271,7 @@ case "$mode" in
 esac
 [[ "$mode" == install ]] || exit 0
 
-name=$(sed -n "s/^export const APP_NAME = '\\(.*\\)';$/\\1/p" web/src/brand.ts)
+name=$(sed -n "s/^export const NAME = '\\(.*\\)';$/\\1/p" backend/shared/lib/brand.ts)
 built=dist/desktop/mac$([[ "$DESKTOP_ARCH" == x64 ]] || echo "-$DESKTOP_ARCH")/$name.app
 dest=$INSTALL_DIR/$name.app
 if [[ ! -d "$built" ]]; then

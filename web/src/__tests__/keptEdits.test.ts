@@ -92,16 +92,21 @@ const diffEditor = {
   dispose() {},
 };
 const monaco = {
-  Uri: { from: (o: unknown) => o },
+  Uri: { from: (o: object) => ({ ...o, toString: () => JSON.stringify(o) }) },
   KeyMod: { CtrlCmd: 2048 },
   KeyCode: { KeyS: 49 },
   Range: class {},
-  editor: { getModel: () => null, createModel: (v: string) => new FakeModel(v), OverviewRulerLane: { Left: 1 } },
+  editor: {
+    getModel: () => null,
+    createModel: (v: string, _l?: unknown, uri?: object) => Object.assign(new FakeModel(v), { uri }),
+    OverviewRulerLane: { Left: 1 },
+  },
 };
 vi.mock('../plugins/monaco', () => ({
   setLanguage: vi.fn(),
   createEditor: vi.fn(async () => ({ monaco, editor })),
   createDiffEditor: vi.fn(async () => ({ monaco, editor: diffEditor })),
+  addDiffGutterActions: vi.fn(async () => {}),
 }));
 
 import { useStore } from '../state/store';

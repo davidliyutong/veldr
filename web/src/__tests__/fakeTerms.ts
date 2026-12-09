@@ -16,6 +16,8 @@ export interface FakeMachine {
 export class FakeHub {
   readonly machines = new Map<string, FakeMachine>();
   readonly calls: Array<{ m: string; method: string; params: Record<string, unknown> }> = [];
+  /** Methods answered "refused", as the hub answers one it does not offer. */
+  readonly refuse = new Set<string>();
   readonly sent: Array<Record<string, unknown>> = [];
   private socket?: FakeSocket;
   /** The number of the next terminal's address; a terminal core never gives an address twice. */
@@ -72,6 +74,7 @@ export class FakeHub {
         const res = (result: unknown) => this.push({ t: 'res', rid: msg.rid, result });
         const fail = (kind: string) => this.push({ t: 'res', rid: msg.rid, error: { kind } });
         if (!fm) return fail('unavailable');
+        if (this.refuse.has(msg.method as string)) return fail('refused');
         switch (msg.method) {
           case 'doc.get':
             return res({ name: 'layout', version: fm.version, value: fm.layout ?? null });

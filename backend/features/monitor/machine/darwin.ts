@@ -2,11 +2,12 @@
 // ioreg, df, ps), run side by side for one sample. Memory used is Activity
 // Monitor's (app memory, wired and compressed), the disk is the APFS data
 // volume's container, and the GPUs are the IOAccelerator registry's.
-import { availableParallelism } from 'node:os';
+import { availableParallelism, userInfo } from 'node:os';
 import { posix } from 'node:path';
 import { clampPct, fields, parseInt10, parseNum, parseUint, round1, truncateBytes } from './num.ts';
+import { cpuDeltaPct } from './rates.ts';
 import { parseBatteryTemp } from './sensors.ts';
-import { MAX_COMMAND, baseMetrics, normalizeState, type Sampling } from './sample.ts';
+import { MAX_COMMAND, baseMetrics, normalizeState, osCpuTicks, type Sampling } from './sample.ts';
 import type { Disk, GPU, Memory, Metrics, NetCounter, Process, Processes } from './types.ts';
 
 /** `vm_stat` and the RAM's bytes: used is app memory (anonymous less
@@ -206,7 +207,7 @@ export function parseBlockStorage(raw: string): { read: number; write: number } 
 /** `df -kP`: the devices' file systems, APFS's /System/Volumes/Data shown
  * as / (its container's use), the system's internal volumes left out,
  * each device once. */
-export function parseDF(raw: string): Disk[] | null {
+export function parseDF(raw: string): Disk[] {
   let root: Disk | null = null;
   let data: Disk | null = null;
   const others: Disk[] = [];
@@ -246,8 +247,7 @@ export function parseDF(raw: string): Disk[] | null {
     seen.add(dev);
     others.push(disk(mount));
   }
-  const out = [...(data ? [data] : root ? [root] : []), ...others];
-  return out.length ? out : null;
+  return [...(data ? [data] : root ? [root] : []), ...others];
 }
 
 /** s split on runs of blanks into at most n parts, the rest whole in the
@@ -268,8 +268,8 @@ export function splitN(s: string, n: number): string[] {
   return out;
 }
 
-/** `ps -axww -o pid=,ppid=,user=,%cpu=,%mem=,rss=,state=,etime=,comm=` and
- * `ps -axww -o pid=,args=`: one process a line. */
+/** `ps -axww -o pid=,ppid=,user=,%cpu=,%mem=,rss=,state=,etime=,tty=,comm=`
+ * and `ps -axww -o pid=,args=`: one process a line. */
 export function parsePS(metaRaw: string, argsRaw: string): Process[] {
   const args = new Map<number, string>();
   for (const line of argsRaw.split('\n')) {
@@ -283,12 +283,14 @@ export function parsePS(metaRaw: string, argsRaw: string): Process[] {
   for (const line of metaRaw.split('\n')) {
     const t = line.trim();
     if (t === '') continue;
-    const f = splitN(t, 9);
-    if (f.length < 9) continue;
+    const f = splitN(t, 10);
+    if (f.length < 10) continue;
     const pid = parseInt10(f[0]);
     const ppid = parseInt10(f[1]);
     if (pid === null || ppid === null) continue;
-    const comm = f[8].trim();
+    // A comm with spaces is the last field whole; ps says ?? for no terminal.
+    const comm = f[9].trim();
+    const tty = f[8] !== '??' && f[8] !== '-' ? f[8] : undefined;
     let name = posix.basename(comm);
     if (name === '.' || name === '/' || name === '') name = comm;
     out.push({
@@ -302,42 +304,108 @@ export function parsePS(metaRaw: string, argsRaw: string): Process[] {
       rssBytes: (parseUint(f[5]) ?? 0) * 1024,
       state: normalizeState(f[6]),
       elapsed: f[7],
+      ...(tty ? { tty } : {}),
     });
   }
   return out;
 }
 
-/** One sample of a Mac's metrics, its programs run side by side. */
+/** Computes macOS CPU usage from in-process `os.cpus()` tick deltas stored on
+ * `s.rates`, falling back on the very first cold sample (when tick delta is 0)
+ * to a short re-sample or cumulative boot baseline, and to `top -l 1` only if
+ * `cpus()` is empty/mocked. */
+async function darwinCPU(s: Sampling, m: Metrics): Promise<void> {
+  const { o, rates } = s;
+  const list = o.cpus();
+  if (list.length > 0) m.cpu.cores = list.length;
+  const cur0 = osCpuTicks(list);
+  if (!cur0) {
+    if (!s.summary) {
+      const top = await s.io.cmd('top', ['-l', '1', '-n', '0', '-s', '0'], { env: s.env, ms: o.cmdTimeoutMs, signal: s.signal });
+      const pct = top ? parseTopCPU(top) : null;
+      if (pct !== null) m.cpu.usagePct = pct;
+    }
+    return;
+  }
+
+  let prev = rates.cpu;
+  let cur = cur0;
+
+  if (prev && cur.total.total > prev.total.total) {
+    rates.cpu = cur;
+    m.cpu.usagePct = cpuDeltaPct(prev.total, cur.total);
+    m.cpu.perCore =
+      cur.cores.length > 0 && cur.cores.length === prev.cores.length ? cur.cores.map((c, i) => cpuDeltaPct(prev!.cores[i], c)) : undefined;
+    rates.cpuPct = m.cpu.usagePct;
+    rates.cpuPerCore = m.cpu.perCore;
+    return;
+  }
+
+  // Back-to-back read within the same kernel tick after an earlier sample.
+  if (prev && rates.cpuPct !== null) {
+    m.cpu.usagePct = rates.cpuPct;
+    if (rates.cpuPerCore) m.cpu.perCore = rates.cpuPerCore;
+    return;
+  }
+
+  // Very first cold sample (no prior baseline or 0 ticks elapsed since startup seed).
+  if (o.cpuGapMs > 0 && !s.signal.aborted) {
+    await new Promise((r) => setTimeout(r, o.cpuGapMs));
+    const again = s.signal.aborted ? null : osCpuTicks(o.cpus());
+    if (again && again.total.total > cur.total.total) {
+      prev = cur;
+      cur = again;
+      rates.cpu = again;
+      m.cpu.usagePct = cpuDeltaPct(prev.total, cur.total);
+      m.cpu.perCore =
+        cur.cores.length > 0 && cur.cores.length === prev.cores.length
+          ? cur.cores.map((c, i) => cpuDeltaPct(prev!.cores[i], c))
+          : undefined;
+      rates.cpuPct = m.cpu.usagePct;
+      rates.cpuPerCore = m.cpu.perCore;
+      return;
+    }
+    if (again) cur = again;
+  }
+
+  // Fallback baseline when delta is still 0 (e.g. cpuGapMs === 0): cumulative share since boot.
+  rates.cpu = cur;
+  m.cpu.usagePct = cpuDeltaPct({ total: 0, idle: 0 }, cur.total);
+  if (cur.cores.length > 0) m.cpu.perCore = cur.cores.map((c) => cpuDeltaPct({ total: 0, idle: 0 }, c));
+  rates.cpuPct = m.cpu.usagePct;
+  rates.cpuPerCore = m.cpu.perCore;
+}
+
+/** One sample of a Mac's metrics: CPU, load, total RAM and uptime in-process,
+ * helper programs run side by side (only vm_stat + IOAccelerator in summary mode). */
 export async function darwinMetrics(s: Sampling): Promise<Metrics> {
   const now = Date.now();
   const m = baseMetrics(now, 'darwin');
+  const [l1, l5, l15] = s.o.loadavg();
+  m.cpu.load1 = round1(l1 ?? 0);
+  m.cpu.load5 = round1(l5 ?? 0);
+  m.cpu.load15 = round1(l15 ?? 0);
+  const memTotal = Math.max(0, Math.trunc(s.o.totalmem()));
+  m.uptimeSec = Math.max(0, Math.floor(s.o.uptime()));
+
   const run = (file: string, ...args: string[]) => s.io.cmd(file, args, { env: s.env, ms: s.o.cmdTimeoutMs, signal: s.signal });
-  const [sysctl, vmStat, top, netstat, gpu, block, df, battery] = await Promise.all([
-    run('sysctl', '-n', 'vm.loadavg', 'hw.memsize', 'vm.swapusage', 'kern.boottime'),
+  const skip = Promise.resolve<string | null>(null);
+  const [swapRaw, vmStat, netstat, gpu, block, df, battery] = await Promise.all([
+    s.summary ? skip : run('sysctl', '-n', 'vm.swapusage'),
     run('vm_stat'),
-    run('top', '-l', '1', '-n', '0', '-s', '0'),
-    run('netstat', '-ibn'),
+    s.summary ? skip : run('netstat', '-ibn'),
     run('ioreg', '-r', '-d', '1', '-w', '0', '-c', 'IOAccelerator'),
-    run('ioreg', '-r', '-c', 'IOBlockStorageDriver', '-w', '0'),
-    run('df', '-kP'),
+    s.summary ? skip : run('ioreg', '-r', '-c', 'IOBlockStorageDriver', '-w', '0'),
+    s.summary ? skip : run('df', '-kP'),
     // The battery is the only temperature readable without root or the SMC
     // and IOHID interfaces; a desktop Mac has none and shows no sensors.
-    run('ioreg', '-rn', 'AppleSmartBattery', '-w0'),
+    s.summary ? skip : run('ioreg', '-rn', 'AppleSmartBattery', '-w0'),
+    darwinCPU(s, m),
   ]);
-  let memTotal = 0;
-  let swap = { total: 0, used: 0 };
-  if (sysctl) {
-    const lines = sysctl.trim().split('\n');
-    if (lines.length >= 1) [m.cpu.load1, m.cpu.load5, m.cpu.load15] = parseLoadAvg(lines[0]);
-    if (lines.length >= 2) memTotal = parseUint(lines[1].trim()) ?? 0;
-    if (lines.length >= 3) swap = parseSwapUsage(lines[2]);
-    if (lines.length >= 4) m.uptimeSec = parseBoottime(lines[3], now);
-  }
+  const swap = swapRaw ? parseSwapUsage(swapRaw) : { total: 0, used: 0 };
   m.memory = vmStat ? parseVMStat(vmStat, memTotal) : { ...m.memory, totalBytes: memTotal };
   m.memory.swapTotalBytes = swap.total;
   m.memory.swapUsedBytes = swap.used;
-  const cpu = top ? parseTopCPU(top) : null;
-  if (cpu !== null) m.cpu.usagePct = cpu;
   if (gpu) {
     const gpus = parseIOAccelerator(gpu, memTotal);
     if (gpus.length) m.gpus = gpus;
@@ -359,18 +427,25 @@ export async function darwinMetrics(s: Sampling): Promise<Metrics> {
 export async function darwinProcesses(s: Sampling): Promise<Processes> {
   const now = Date.now();
   const run = (file: string, ...args: string[]) => s.io.cmd(file, args, { env: s.env, ms: s.o.cmdTimeoutMs, signal: s.signal });
-  const [meta, args, mem] = await Promise.all([
-    run('ps', '-axww', '-o', 'pid=,ppid=,user=,%cpu=,%mem=,rss=,state=,etime=,comm='),
+  const [meta, args] = await Promise.all([
+    run('ps', '-axww', '-o', 'pid=,ppid=,user=,%cpu=,%mem=,rss=,state=,etime=,tty=,comm='),
     run('ps', '-axww', '-o', 'pid=,args='),
-    run('sysctl', '-n', 'hw.memsize'),
   ]);
   if (meta === null) throw new Error('ps did not answer');
   const procs = parsePS(meta, args ?? '');
+  // A terminal's processes of the user say where they run (libproc reads
+  // only the user's own), which maps them to panes.
+  const me = userInfo().username;
+  for (const p of procs) {
+    if (!p.tty || p.user !== me) continue;
+    const cwd = s.o.cwdOf(p.pid);
+    if (cwd) p.cwd = cwd;
+  }
   return {
-    processes: procs.length ? procs : null,
+    processes: procs,
     total: procs.length,
     cores: availableParallelism(),
-    memTotalBytes: parseUint((mem ?? '').trim()) ?? 0,
+    memTotalBytes: Math.max(0, Math.trunc(s.o.totalmem())),
     timestampMs: now,
   };
 }

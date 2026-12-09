@@ -106,6 +106,104 @@ describe('ModelManager & pinned catalog', () => {
     }
   });
 
+  test('the official speech model requires the voice detection model', () => {
+    expect(MODEL_CATALOG.find((m) => m.id === 'sensevoice-int8')?.requires).toEqual(['silero-vad']);
+    for (const m of MODEL_CATALOG) for (const r of m.requires ?? []) expect(MODEL_CATALOG.some((x) => x.id === r)).toBe(true);
+  });
+
+  // Dictation needs both models: the speech model's install downloads the
+  // voice detection model with it as one install (one progress, under both
+  // ids), and its removal takes the voice detection model along.
+  test('installs the models a model requires with it as one download, and removes them with it', async () => {
+    const dir = makeTempDir('ai-models-requires-');
+    const asrBytes = Buffer.from('asr-weights-payload');
+    const vadBytes = Buffer.from('vad-weights');
+    const file = (name: string, b: Buffer) => ({
+      key: 'main' as const,
+      filename: name,
+      url: `https://example.test/${name}`,
+      sizeBytes: b.length,
+      sha256: sha256(b),
+    });
+    const catalog: CatalogModel[] = [
+      {
+        id: 'sensevoice-int8',
+        role: 'asr',
+        title: 'ASR',
+        version: 'v1',
+        abi: RUNTIME_ABI_VERSION,
+        sizeBytes: asrBytes.length,
+        license: 'Apache-2.0',
+        requires: ['silero-vad'],
+        files: [file('asr.onnx', asrBytes)],
+      },
+      {
+        id: 'silero-vad',
+        role: 'vad',
+        title: 'VAD',
+        version: 'v1',
+        abi: RUNTIME_ABI_VERSION,
+        sizeBytes: vadBytes.length,
+        license: 'MIT',
+        files: [file('vad.onnx', vadBytes)],
+      },
+    ];
+    const fetched: string[] = [];
+    const events: ModelDownloadEvent[] = [];
+    const removing: string[] = [];
+    try {
+      const mgr = new ModelManager({
+        modelsDir: dir,
+        catalog,
+        fetch: async (url) => {
+          fetched.push(url);
+          return new Response(url.endsWith('vad.onnx') ? vadBytes : asrBytes, { status: 200 });
+        },
+        onBroadcast: (ev) => events.push(ev),
+        onBeforeRemove: (m) => void removing.push(m.id),
+        logger: discard,
+      });
+      const state = (id: string) => mgr.list().find((m) => m.id === id)?.state;
+
+      const started = mgr.startInstall('sensevoice-int8');
+      expect(started.state).toBe('downloading');
+      expect(state('silero-vad')).toBe('downloading');
+      // Either model's install is that one download while it runs.
+      expect(() => mgr.startInstall('silero-vad')).toThrow('already downloading');
+      await waitFor('installed', () => state('sensevoice-int8') === 'installed');
+      expect(fetched).toEqual(['https://example.test/vad.onnx', 'https://example.test/asr.onnx']);
+      expect(mgr.ready('sensevoice-int8')).toBe(true);
+      expect(mgr.installedFile('silero-vad')).toBeDefined();
+      const total = asrBytes.length + vadBytes.length;
+      const asr = events.filter((e) => e.id === 'sensevoice-int8');
+      expect(asr[0]).toEqual({ type: 'model_download', id: 'sensevoice-int8', state: 'downloading', received: 0, total });
+      expect(asr.at(-1)).toEqual({ type: 'model_download', id: 'sensevoice-int8', state: 'installed', received: total, total });
+      expect(events.filter((e) => e.id === 'silero-vad').at(-1)?.state).toBe('installed');
+
+      // Removed together.
+      expect(await mgr.remove('sensevoice-int8')).toBe(true);
+      expect(removing).toEqual(['sensevoice-int8', 'silero-vad']);
+      expect(existsSync(join(dir, 'silero-vad'))).toBe(false);
+      expect(state('silero-vad')).toBe('not_installed');
+
+      // The speech model there without the voice detection model (installed
+      // before it was required) is not installed; its install fetches only
+      // what is missing.
+      mgr.startInstall('sensevoice-int8');
+      await waitFor('asr installed', () => state('sensevoice-int8') === 'installed');
+      await mgr.remove('silero-vad');
+      expect(mgr.installedFile('sensevoice-int8')).toBeDefined();
+      expect(state('sensevoice-int8')).toBe('not_installed');
+      expect(mgr.ready('sensevoice-int8')).toBe(false);
+      fetched.length = 0;
+      expect(mgr.startInstall('sensevoice-int8').state).toBe('downloading');
+      await waitFor('repaired', () => state('sensevoice-int8') === 'installed');
+      expect(fetched).toEqual(['https://example.test/vad.onnx']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('rejects checksum mismatch and byte-cap overflow, cleaning temporary staging directory', async () => {
     const dir = makeTempDir('ai-models-bad-');
     const catalog: CatalogModel[] = [

@@ -339,9 +339,20 @@ function hardenSanitizedTree(tree: HastNode, checkboxes: ReadonlyMap<string, boo
       if (typeof props[k] === 'string') props[k] = props[k].toLowerCase();
     }
 
-    // Defense-in-depth: strip any inline style or event handler if ever present.
+    // Defense-in-depth: strip any inline style, event handler, or forged
+    // source-line attribute if ever present; parser-derived `data-src-line`
+    // attributes are attached strictly after sanitization in MarkdownBody.
     for (const key of Object.keys(props)) {
-      if (key === 'style' || /^on[a-z]/i.test(key)) delete props[key];
+      if (
+        key === 'style' ||
+        /^on[a-z]/i.test(key) ||
+        key === 'dataSrcLine' ||
+        key === 'dataSrcLineEnd' ||
+        key === 'data-src-line' ||
+        key === 'data-src-line-end'
+      ) {
+        delete props[key];
+      }
     }
 
     return undefined;

@@ -1,44 +1,15 @@
-// The proxy to code-server: what crosses it (cookies, headers, the port
-// proxy), requests and WebSockets through a fake agent's stream to a fake
+// The proxy to code-server: what crosses it (headers, the port proxy),
+// requests and WebSockets through a fake agent's stream to a fake
 // code-server, and what makes code-server idle.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
-import { SLUG } from '#shared/lib/brand.ts';
-import { sleep, waitFor } from '#kernel/testing.ts';
-import { DESKTOP_COOKIE, keepSetCookie, stripDesktopCookie } from './cookies.ts';
+import { sleep, TEST_HOST, TEST_ORIGIN, waitFor } from '#kernel/testing.ts';
 import { belowCode, portProxyPath, requestHeaders, responseHeaders } from './proxy.ts';
 import { vscodeHub, type VSCodeHub } from './testdata/hub.ts';
 import { Activity } from './work.ts';
 
-const PROXY_SECRET = 'X-veldr-Proxy-Secret';
-
-describe('the desktop app cookie', () => {
-  // The desktop app's token stays in the hub: the cookie that carries it
-  // is removed from requests forwarded to code-server, the others kept.
-  test('is not forwarded', () => {
-    expect(DESKTOP_COOKIE).toBe(`${SLUG}-desktop`);
-    expect(stripDesktopCookie(`a=1; ${DESKTOP_COOKIE}=secret; b=2`)).toBe('a=1; b=2');
-    // Two Cookie lines the runtime joined.
-    expect(stripDesktopCookie(`a=1; ${DESKTOP_COOKIE}=secret; b=2, ${DESKTOP_COOKIE}=again`)).toBe('a=1; b=2');
-    expect(stripDesktopCookie(`${DESKTOP_COOKIE}=again, a=1`)).toBe('a=1');
-    expect(stripDesktopCookie(`${DESKTOP_COOKIE}=secret`)).toBeNull();
-    expect(stripDesktopCookie(` ${DESKTOP_COOKIE} =secret;;`)).toBeNull();
-    expect(stripDesktopCookie(null)).toBeNull();
-    // A cookie whose name only begins like it stays.
-    expect(stripDesktopCookie(`${DESKTOP_COOKIE}-x=1`)).toBe(`${DESKTOP_COOKIE}-x=1`);
-  });
-
-  test('is not set by code-server', () => {
-    expect(keepSetCookie('vscode-tkn=1; Path=/')).toBe(true);
-    expect(keepSetCookie(`${DESKTOP_COOKIE}=planted; Path=/; HttpOnly`)).toBe(false);
-    expect(keepSetCookie(` ${DESKTOP_COOKIE} =again`)).toBe(false);
-    expect(keepSetCookie(`${DESKTOP_COOKIE}-x=kept`)).toBe(true);
-  });
-});
-
 test('request headers', () => {
   const headers = new Headers({
-    Cookie: `${DESKTOP_COOKIE}=${'t'.repeat(64)}; vscode-tkn=1`,
-    [PROXY_SECRET]: 's',
+    Cookie: 'vscode-tkn=1',
     'X-Forwarded-For': '6.6.6.6',
     'X-Forwarded-Host': 'evil',
     Connection: 'keep-alive, X-Hop',
@@ -68,9 +39,8 @@ test('request headers', () => {
   expect(d['sec-websocket-key']).toBeUndefined();
 });
 
-// Nor does code-server's answer reach past VS Code's switch: it may not
-// widen a service worker's scope (to the UI's pages) nor set the desktop
-// app's cookie; its other cookies stay.
+// code-server's answer may not widen a service worker's scope; hop-by-hop
+// headers are stripped and X-Frame-Options is normalized to SAMEORIGIN.
 test('response headers', () => {
   const h = responseHeaders([
     'Service-Worker-Allowed',
@@ -78,11 +48,7 @@ test('response headers', () => {
     'Set-Cookie',
     'vscode-tkn=1; Path=/',
     'Set-Cookie',
-    `${DESKTOP_COOKIE}=planted; Path=/; HttpOnly`,
-    'Set-Cookie',
-    ` ${DESKTOP_COOKIE} =again`,
-    'Set-Cookie',
-    `${DESKTOP_COOKIE}-x=kept`,
+    'other=kept',
     'Connection',
     'close, X-Hop',
     'X-Hop',
@@ -95,7 +61,7 @@ test('response headers', () => {
     'text/html',
   ]);
   expect(h.has('Service-Worker-Allowed')).toBe(false);
-  expect(h.getSetCookie()).toEqual(['vscode-tkn=1; Path=/', `${DESKTOP_COOKIE}-x=kept`]);
+  expect(h.getSetCookie()).toEqual(['vscode-tkn=1; Path=/', 'other=kept']);
   expect(h.get('X-Frame-Options')).toBe('SAMEORIGIN');
   expect([h.has('Connection'), h.has('X-Hop'), h.has('Transfer-Encoding')]).toEqual([false, false, false]);
   expect(h.get('Content-Type')).toBe('text/html');
@@ -193,34 +159,33 @@ describe('through a hub', () => {
     expect(vc.audit.records().find((r) => r.event === 'code_server.open')).toMatchObject({
       machine: 'local',
       folder: '/srv',
-      client: 'browser',
+      client: 'remote',
     });
     // Other requests wait for it.
     const early = await vc.request('GET', '/m/local/code/static/x.js');
     if (early.status !== 200) expect([early.status, ((await early.json()) as { error: string }).error]).toEqual([503, 'starting']);
     await ready(vc);
     const res = await vc.request('GET', '/m/local/code/echo?x=1', {
-      headers: { Cookie: `${DESKTOP_COOKIE}=tok; vscode-tkn=1`, [PROXY_SECRET]: 'secret', Origin: 'http://127.0.0.1:7780' },
+      headers: { Cookie: 'vscode-tkn=1', Origin: TEST_ORIGIN },
     });
     expect(res.status).toBe(200);
     expect(res.headers.get('X-Frame-Options')).toBe('SAMEORIGIN');
     const got = (await res.json()) as { path: string; headers: Record<string, string> };
     expect(got.path).toBe('/echo?x=1');
     expect(got.headers).toMatchObject({
-      host: '127.0.0.1:7780',
+      host: TEST_HOST,
       cookie: 'vscode-tkn=1',
-      origin: 'http://127.0.0.1:7780',
+      origin: TEST_ORIGIN,
       'x-forwarded-for': '127.0.0.1',
-      'x-forwarded-host': '127.0.0.1:7780',
-      'x-forwarded-proto': 'http',
+      'x-forwarded-host': TEST_HOST,
+      'x-forwarded-proto': 'https',
     });
-    expect(got.headers['x-veldr-proxy-secret']).toBeUndefined();
   });
 
   test('answers and bodies', async () => {
     await ready(vc);
     const cookies = await vc.request('GET', '/m/local/code/cookie');
-    expect(cookies.headers.getSetCookie()).toEqual(['vscode-tkn=1; Path=/', `${DESKTOP_COOKIE}-x=kept`]);
+    expect(cookies.headers.getSetCookie()).toEqual(['vscode-tkn=1; Path=/', 'other=kept']);
     expect([cookies.headers.has('Service-Worker-Allowed'), cookies.headers.get('X-Frame-Options')]).toEqual([false, 'SAMEORIGIN']);
     expect(await cookies.text()).toBe('cookies');
     const post = await vc.request('POST', '/m/local/code/echo', { body: 'x'.repeat(3 << 20), headers: { 'Content-Type': 'text/plain' } });
@@ -246,11 +211,11 @@ describe('through a hub', () => {
   test('a WebSocket', async () => {
     await ready(vc);
     const ws = await vc.websocket('/m/local/code/stable?reconnectionToken=1', {
-      headers: { Origin: 'http://127.0.0.1:7780', Cookie: `${DESKTOP_COOKIE}=t; a=1` },
+      headers: { Origin: TEST_ORIGIN, Cookie: 'a=1' },
     });
     expect(ws.res.status).toBe(200);
     const upgrade = vc.cs.requests.find((r) => r.path === '/stable?reconnectionToken=1')!;
-    expect(upgrade.headers).toMatchObject({ host: '127.0.0.1:7780', origin: 'http://127.0.0.1:7780', cookie: 'a=1' });
+    expect(upgrade.headers).toMatchObject({ host: TEST_HOST, origin: TEST_ORIGIN, cookie: 'a=1' });
     ws.ch!.send('hello');
     ws.ch!.send(new Uint8Array([1, 2, 3]));
     await waitFor('echoes', () => ws.got.length === 2);

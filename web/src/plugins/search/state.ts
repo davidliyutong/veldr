@@ -1,17 +1,28 @@
 // Project Search's state, kept while its panel is away: the query and its
-// options, the folder chosen to search (else the panel follows the focused
-// pane's), the last result, and which files are collapsed. One search runs
+// options (also across reloads, in this browser), the folder chosen to
+// search (else the panel follows the focused pane's), the last result, and
+// which files are collapsed. One search runs
 // at a time: a new one cancels the one in flight (the machine stops it).
 import { create } from 'zustand';
 import { actions } from '../../actions';
+import { localOverridesChanged, registerLocalOverride } from '../../localOverrides';
+import { readPersistent, writePersistent } from '../../lib/persistentState';
+import { settingValue, useSettings } from '../../settings';
+import { FileDecorationsService, serviceRegistry, type FileDecorationsApi } from '../platform';
 import { errorText, search, type SearchParams, type SearchResult } from './api';
 import { paramsKey } from './model';
+
+export const RESPECT_IGNORE_SETTING = 'search.respectIgnoreFiles';
+export const MAX_HISTORY = 30;
+
+const defaultNoIgnore = () => settingValue(RESPECT_IGNORE_SETTING) === false;
 
 export interface SearchState {
   query: string;
   regex: boolean;
   caseSensitive: boolean;
   wholeWord: boolean;
+  noIgnore: boolean;
   include: string;
   exclude: string;
   /** The include and exclude fields are shown. */
@@ -20,7 +31,9 @@ export interface SearchState {
    * searches the folder it follows. */
   scope?: { m: string; dir: string };
   /** The last search's result, of machine m with the key of its params. */
-  result?: { m: string; key: string; data: SearchResult };
+  result?: { m: string; dir?: string; key: string; noIgnore?: boolean; data: SearchResult };
+  /** Set when files under the last searched directory changed on disk since `result` was read. */
+  stale?: boolean;
   error?: string;
   /** A search is in flight. */
   busy: boolean;
@@ -28,6 +41,33 @@ export interface SearchState {
   collapsed: Record<string, boolean>;
   /** The keyboard's row. */
   cursor?: string;
+  /** Recent non-empty queries, newest first (kept in this browser). */
+  history: string[];
+}
+
+/** What this browser keeps of the panel across reloads: the last query,
+ * query history and options (the ignore files' switch is a setting's). */
+const KEPT = 'search.panel';
+const KEPT_FIELDS = ['query', 'regex', 'caseSensitive', 'wholeWord', 'include', 'exclude', 'details', 'history'] as const;
+type Kept = Pick<SearchState, (typeof KEPT_FIELDS)[number]>;
+
+/** The kept fields that have the type they should; none of a value another
+ * version wrote otherwise. */
+function keptState(): Partial<Kept> {
+  const v = readPersistent<Record<string, unknown>>(KEPT, {});
+  const out: Record<string, unknown> = {};
+  if (!v || typeof v !== 'object') return out;
+  for (const k of KEPT_FIELDS) {
+    if (k === 'history') {
+      if (Array.isArray(v[k])) {
+        out[k] = v[k].filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, MAX_HISTORY);
+      }
+      continue;
+    }
+    const want = k === 'query' || k === 'include' || k === 'exclude' ? 'string' : 'boolean';
+    if (typeof v[k] === want) out[k] = v[k];
+  }
+  return out as Partial<Kept>;
 }
 
 export const useSearch = create<SearchState>(() => ({
@@ -35,14 +75,48 @@ export const useSearch = create<SearchState>(() => ({
   regex: false,
   caseSensitive: false,
   wholeWord: false,
+  noIgnore: defaultNoIgnore(),
   include: '',
   exclude: '',
   details: false,
   busy: false,
   collapsed: {},
+  history: [],
+  ...keptState(),
 }));
 
+useSearch.subscribe((s, prev) => {
+  if (KEPT_FIELDS.some((k) => s[k] !== prev[k])) writePersistent(KEPT, Object.fromEntries(KEPT_FIELDS.map((k) => [k, s[k]])));
+});
+
 export const setSearch = (patch: Partial<SearchState>) => useSearch.setState(patch);
+
+/** Records a non-empty query at the front of history (deduplicated, bounded). */
+export function pushHistory(query: string): void {
+  const trimmed = query.trim();
+  if (!trimmed) return;
+  useSearch.setState((s) => {
+    if (s.history[0] === trimmed) return s;
+    return { history: [trimmed, ...s.history.filter((x) => x !== trimmed)].slice(0, MAX_HISTORY) };
+  });
+}
+
+useSettings.subscribe((st, prev) => {
+  const next = st.values[RESPECT_IGNORE_SETTING]?.value === false;
+  const was = prev.values[RESPECT_IGNORE_SETTING]?.value === false;
+  if (next !== was) setSearch({ noIgnore: next });
+});
+
+// The panel's button sets the setting over in this window: its row in
+// Settings says so, with a way back (localOverrides.ts).
+registerLocalOverride({
+  key: RESPECT_IGNORE_SETTING,
+  value: () => (useSearch.getState().noIgnore !== defaultNoIgnore() ? !useSearch.getState().noIgnore : undefined),
+  reset: () => setSearch({ noIgnore: defaultNoIgnore() }),
+});
+useSearch.subscribe((s, prev) => {
+  if (s.noIgnore !== prev.noIgnore) localOverridesChanged();
+});
 
 /** The params of a search of dir with the panel's query and options. */
 export function paramsFor(dir: string, s: SearchState = useSearch.getState()): SearchParams {
@@ -50,6 +124,7 @@ export function paramsFor(dir: string, s: SearchState = useSearch.getState()): S
   if (s.regex) p.regex = true;
   if (s.caseSensitive) p.caseSensitive = true;
   if (s.wholeWord) p.wholeWord = true;
+  if (s.noIgnore) p.noIgnore = true;
   if (s.include.trim()) p.include = s.include.trim();
   if (s.exclude.trim()) p.exclude = s.exclude.trim();
   return p;
@@ -65,27 +140,51 @@ export async function runSearch(m: string, dir: string, force = false): Promise<
   if (!s.query) {
     inflight?.ctl.abort();
     inflight = undefined;
-    setSearch({ result: undefined, error: undefined, busy: false, cursor: undefined });
+    setSearch({ result: undefined, stale: false, error: undefined, busy: false, cursor: undefined });
     return;
   }
   const p = paramsFor(dir, s);
   const key = paramsKey(m, p);
-  if (!force && (inflight?.key === key || (!inflight && s.result?.key === key && !s.error))) return;
+  if (!force && !s.stale && (inflight?.key === key || (!inflight && s.result?.key === key && !s.error))) return;
   inflight?.ctl.abort();
   const ctl = new AbortController();
   inflight = { key, ctl };
-  setSearch({ busy: true });
+  setSearch({ busy: true, stale: false });
   try {
     const data = await search(m, p, ctl.signal);
     if (inflight?.ctl !== ctl) return;
     const same = useSearch.getState().result?.key === key;
-    setSearch({ result: { m, key, data }, error: undefined, busy: false, ...(same ? {} : { collapsed: {}, cursor: undefined }) });
+    pushHistory(s.query);
+    setSearch({
+      result: { m, dir, key, noIgnore: !!p.noIgnore, data },
+      stale: false,
+      error: undefined,
+      busy: false,
+      ...(same ? {} : { collapsed: {}, cursor: undefined }),
+    });
   } catch (e) {
     if (inflight?.ctl !== ctl || ctl.signal.aborted) return;
     setSearch({ result: undefined, error: errorText(e), busy: false });
   } finally {
     if (inflight?.ctl === ctl) inflight = undefined;
   }
+}
+
+/** Dismiss: a file, or one of its lines, out of the result shown (as VS
+ * Code's), its matches taken off the count; the next search shows it
+ * again. A file without lines left goes too. */
+export function dismissResult(path: string, index?: number) {
+  const r = useSearch.getState().result;
+  if (!r) return;
+  let removed = 0;
+  const files = r.data.files.flatMap((f) => {
+    if (f.path !== path) return [f];
+    const gone = index === undefined ? f.matches : f.matches.filter((_, i) => i === index);
+    removed += gone.reduce((n, x) => n + Math.max(1, x.ranges.length), 0);
+    const matches = index === undefined ? [] : f.matches.filter((_, i) => i !== index);
+    return matches.length ? [{ ...f, matches }] : [];
+  });
+  setSearch({ result: { ...r, data: { ...r.data, files, matchCount: Math.max(0, r.data.matchCount - removed) } } });
 }
 
 /** Cancels the search in flight. */
@@ -101,3 +200,20 @@ export function cancelSearch() {
 export function openMatch(m: string, path: string, line?: number, col?: number) {
   return actions.openPath(m, path, { line, col });
 }
+
+const withinSearchDir = (p: string, dir: string) => p === dir || p.startsWith(dir === '/' ? '/' : dir + '/');
+
+let offSearchActivity: (() => void) | undefined;
+function bindSearchActivity(dec: FileDecorationsApi | undefined) {
+  offSearchActivity?.();
+  offSearchActivity = dec?.onFileActivity?.((m, path) => {
+    const s = useSearch.getState();
+    const searchedDir = s.result?.dir ?? s.result?.data.dir;
+    if (!s.query || !s.result || !searchedDir || s.result.m !== m || s.stale) return;
+    if (withinSearchDir(path, searchedDir) || withinSearchDir(searchedDir, path)) {
+      setSearch({ stale: true });
+    }
+  });
+}
+serviceRegistry.subscribe(FileDecorationsService, bindSearchActivity);
+bindSearchActivity(serviceRegistry.peek(FileDecorationsService));

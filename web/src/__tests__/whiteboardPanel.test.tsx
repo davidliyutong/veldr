@@ -1,0 +1,377 @@
+// @vitest-environment jsdom
+//
+// The whiteboard plugin's right sidebar panel: every board of the hub with
+// when it changed and the workspaces it belongs to, a filter by title and the
+// shown workspace's boards only, opening in a tab, a new board, renames by the
+// title route (the pencil, or F2 on a row) and deletes after a confirmation;
+// the list follows the hub's broadcasts; a viewer only lists and opens.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement, Fragment } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { actions } from '../actions';
+import { storage } from '../brand';
+import { useDialog } from '../dialog';
+import { useStore } from '../state/store';
+import { useTerms } from '../state/terms';
+import type * as L from '../term/layout';
+import type { WhiteboardSummary } from '../plugins/whiteboard/api';
+import { applyWhiteboardMessage, copyTitle, useWhiteboards } from '../plugins/whiteboard/state';
+import { useMenu, isItem, type MenuItem } from '../contextMenu';
+import { PANEL_HERE_ONLY_KEY, WhiteboardsActions, WhiteboardsPanel } from '../plugins/whiteboard/WhiteboardsPanel';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+}
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 10; i++) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+}
+
+function typeInto(input: HTMLInputElement, value: string): void {
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+function press(target: Element, key: string): void {
+  act(() => {
+    target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+  });
+}
+
+describe('whiteboards panel', () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  let boards: Record<string, WhiteboardSummary>;
+  let calls: Array<{ method: string; url: string; body?: unknown }>;
+  const now = Date.now();
+
+  beforeEach(() => {
+    localStorage.clear();
+    useWhiteboards.setState({ boards: {}, order: [], loaded: false, deleted: {}, lastChange: {}, opened: {} });
+    useStore.setState({
+      viewOnly: false,
+      machineId: 'local',
+      machines: {
+        local: { id: 'local', label: 'Local', kind: 'local', state: 'connected' } as never,
+        gpu: { id: 'gpu', label: 'GPU Box', kind: 'ssh', state: 'connected' } as never,
+      },
+    });
+    const local: L.Layout = {
+      version: 2,
+      selected: 0,
+      workspaces: [
+        { id: 'ws-a', name: 'Frontend', cwd: '/repo/a', selected: 0, tabs: [] },
+        { id: 'ws-b', name: 'Backend', cwd: '/repo/b', selected: 0, tabs: [] },
+      ],
+    };
+    const gpu: L.Layout = { version: 2, selected: 0, workspaces: [{ id: 'ml', name: 'Training', cwd: '/ml', selected: 0, tabs: [] }] };
+    useTerms.setState({ machines: { local: { layout: local } as never, gpu: { layout: gpu } as never } });
+    const summary = (id: string, title: string, updatedAt: number, workspaces: WhiteboardSummary['workspaces']): WhiteboardSummary => ({
+      id,
+      title,
+      version: 3,
+      bytes: 64,
+      createdAt: 1000,
+      updatedAt,
+      workspaces,
+    });
+    boards = {
+      alpha: summary('alpha', 'Alpha', now - 60_000, [{ machine: 'local', workspace: 'ws-a' }]),
+      beta: summary('beta', 'Beta', now - 3_600_000, [
+        { machine: 'gpu', workspace: 'ml' },
+        { machine: 'local', workspace: 'ws-b' },
+      ]),
+      gamma: summary('gamma', '', now - 86_400_000, []),
+    };
+    calls = [];
+    const summaryOf = (id: string, title: string) => summary(id, title, now, []);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+        calls.push({ method, url, ...(body ? { body } : {}) });
+        if (url === '/api/p/whiteboard/boards' && method === 'GET') {
+          return jsonResponse({ boards: Object.values(boards).sort((a, b) => b.updatedAt - a.updatedAt) });
+        }
+        if (url === '/api/p/whiteboard/boards' && method === 'POST') {
+          const id = `copy${Object.keys(boards).length}`;
+          boards[id] = {
+            ...summaryOf(id, String(body?.title ?? '')),
+            workspaces: (body?.workspaces ?? []) as WhiteboardSummary['workspaces'],
+          };
+          return jsonResponse({ ...boards[id], data: body?.data });
+        }
+        const m = /^\/api\/p\/whiteboard\/boards\/([^/]+)(\/title)?$/.exec(url);
+        const b = m && boards[m[1]];
+        if (!m || !b) return jsonResponse({ error: 'not_found' }, 404);
+        if (method === 'PUT' && m[2]) {
+          boards[b.id] = { ...b, title: String(body?.title), updatedAt: now };
+          return jsonResponse(boards[b.id]);
+        }
+        if (method === 'DELETE') {
+          delete boards[b.id];
+          return jsonResponse({ ok: true, id: b.id });
+        }
+        if (method === 'GET') return jsonResponse({ ...b, data: { elements: [{ id: 'e1' }], appState: {}, files: {} } });
+        return jsonResponse({ error: 'not_found' }, 404);
+      }),
+    );
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    useDialog.setState({ current: undefined });
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  // The panel with its header's actions (PanelDef.actions), as the sidebar draws them.
+  async function render(): Promise<void> {
+    await act(async () => root.render(createElement(Fragment, null, createElement(WhiteboardsActions), createElement(WhiteboardsPanel))));
+    await settle();
+  }
+
+  const rows = () => [...host.querySelectorAll<HTMLElement>('[data-board-id]')];
+  const titles = () => rows().map((r) => r.querySelector('.ui-row-title .ellipsis')?.textContent);
+  const rowOf = (id: string) => host.querySelector<HTMLElement>(`[data-board-id="${id}"]`)!;
+  const hereOnly = () => host.querySelector<HTMLButtonElement>('.whiteboard-panel-scope [role="switch"]')!;
+
+  it('lists every board, the latest changed first, with when and the workspaces it belongs to', async () => {
+    await render();
+    // Its rows can be selected together: a listbox.
+    expect(host.querySelector('[role="listbox"]')?.getAttribute('aria-label')).toBe('Whiteboards');
+    expect(titles()).toEqual(['Alpha', 'Beta', 'Untitled Whiteboard']);
+    const metas = rows().map((r) => r.querySelector('.ui-row-meta')?.textContent);
+    expect(metas[0]).toMatch(/minute.*· Frontend$/);
+    expect(metas[1]).toMatch(/hour.*· GPU Box \/ Training \+1$/);
+    expect(metas[2]).toMatch(/· No workspaces$/);
+    expect(rowOf('beta').querySelector('.ui-row-main')?.getAttribute('title')).toBe('Beta · GPU Box / Training · Backend');
+  });
+
+  it('filters by title and, by a switch this browser keeps, to the shown workspace', async () => {
+    await render();
+    const filter = host.querySelector<HTMLInputElement>('.whiteboard-panel-filter input')!;
+    typeInto(filter, 'ALP');
+    expect(titles()).toEqual(['Alpha']);
+    typeInto(filter, 'untitled');
+    expect(titles()).toEqual(['Untitled Whiteboard']);
+    typeInto(filter, 'zzz');
+    expect(host.querySelector('.empty-note')?.textContent).toBe('No whiteboards match.');
+    press(filter, 'Escape');
+    expect(titles()).toHaveLength(3);
+
+    await act(async () => hereOnly().click());
+    expect(titles()).toEqual(['Alpha']);
+    expect(storage.get(PANEL_HERE_ONLY_KEY)).toBe('1');
+    // Another workspace shown: its boards.
+    await act(async () =>
+      useTerms.setState((s) => ({
+        machines: { ...s.machines, local: { layout: { ...s.machines.local!.layout!, selected: 1 } } as never },
+      })),
+    );
+    expect(titles()).toEqual(['Beta']);
+
+    // The switch is kept for the next time the panel opens.
+    act(() => root.unmount());
+    root = createRoot(host);
+    await render();
+    expect(hereOnly().getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('opens a board in a tab of the shown workspace, its tab if it has one, and makes a new one bound to that workspace', async () => {
+    const openView = vi.spyOn(actions, 'openView').mockResolvedValue('view:x');
+    await render();
+    await act(async () => rowOf('beta').querySelector<HTMLButtonElement>('.ui-row-main')!.click());
+    expect(openView).toHaveBeenCalledTimes(1);
+    const [m, view, opts] = openView.mock.calls[0];
+    expect([m, view]).toEqual(['local', { plugin: 'whiteboard', kind: 'board', boardId: 'beta' }]);
+    expect(opts?.tab).toBe(true);
+    expect(opts?.reuse?.({ id: 'v', plugin: 'whiteboard', kind: 'board', boardId: 'beta' })).toBe(true);
+    expect(opts?.reuse?.({ id: 'v', plugin: 'whiteboard', kind: 'board', boardId: 'alpha' })).toBe(false);
+
+    // Arrow keys move between the rows.
+    const first = rowOf('alpha').querySelector<HTMLButtonElement>('.ui-row-main')!;
+    first.focus();
+    press(first, 'ArrowDown');
+    expect(document.activeElement).toBe(rowOf('beta').querySelector('.ui-row-main'));
+
+    const created = { id: 'new1', title: '', version: 1, bytes: 2, createdAt: now, updatedAt: now, workspaces: [], data: { elements: [] } };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({ method: init?.method ?? 'GET', url: String(_input), body: JSON.parse(String(init?.body ?? 'null')) });
+        return jsonResponse(created, 201);
+      }),
+    );
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="New Whiteboard"]')!.click());
+    await settle();
+    expect(calls.at(-1)).toEqual({
+      method: 'POST',
+      url: '/api/p/whiteboard/boards',
+      body: { workspaces: [{ machine: 'local', workspace: 'ws-a' }] },
+    });
+    expect(openView.mock.calls.at(-1)?.slice(0, 2)).toEqual(['local', { plugin: 'whiteboard', kind: 'board', boardId: 'new1' }]);
+  });
+
+  it('renames in place by the title route (the pencil, or F2), Escape keeps the title', async () => {
+    await render();
+    await act(async () => rowOf('alpha').querySelector<HTMLButtonElement>('button[aria-label="Rename Alpha"]')!.click());
+    let input = rowOf('alpha').querySelector<HTMLInputElement>('.whiteboard-row-rename')!;
+    expect(document.activeElement).toBe(input);
+    typeInto(input, '  Alpha 2 ');
+    press(input, 'Enter');
+    await settle();
+    expect(calls.filter((c) => c.method !== 'GET')).toEqual([
+      { method: 'PUT', url: '/api/p/whiteboard/boards/alpha/title', body: { title: 'Alpha 2' } },
+    ]);
+    expect(titles()[0]).toBe('Alpha 2');
+    expect(rowOf('alpha').querySelector('.whiteboard-row-rename')).toBeNull();
+
+    // F2 on a row; Escape leaves the title as it was.
+    const beta = rowOf('beta').querySelector<HTMLButtonElement>('.ui-row-main')!;
+    beta.focus();
+    press(beta, 'F2');
+    input = rowOf('beta').querySelector<HTMLInputElement>('.whiteboard-row-rename')!;
+    typeInto(input, 'Nope');
+    press(input, 'Escape');
+    await settle();
+    expect(titles()).toContain('Beta');
+    expect(calls.filter((c) => c.method !== 'GET')).toHaveLength(1);
+  });
+
+  it('duplicates a board with its scene and workspaces, titled as a copy, and selects the copy', async () => {
+    await render();
+    const duplicate = async (id: string) => {
+      await act(async () => void rowOf(id).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+      const item = useMenu.getState().menu!.entries.find((e): e is MenuItem => isItem(e) && e.label === 'Duplicate')!;
+      await act(async () => item.run!());
+      await settle();
+    };
+    await duplicate('alpha');
+    expect(calls.filter((c) => c.method === 'POST')).toEqual([
+      {
+        method: 'POST',
+        url: '/api/p/whiteboard/boards',
+        body: {
+          title: 'Alpha copy',
+          data: { elements: [{ id: 'e1' }], appState: {}, files: {} },
+          workspaces: [{ machine: 'local', workspace: 'ws-a' }],
+        },
+      },
+    ]);
+    expect(titles()).toContain('Alpha copy');
+    expect([...host.querySelectorAll('.ui-row.picked')].map((r) => r.getAttribute('data-board-id'))).toEqual(['copy3']);
+    await duplicate('alpha');
+    expect(titles()).toContain('Alpha copy 2');
+    await duplicate('gamma');
+    expect(titles()).toContain('Untitled Whiteboard copy');
+  });
+
+  it('cuts a long title so the hub keeps the copy’s suffix', () => {
+    const long = 'x'.repeat(120);
+    expect(copyTitle(long, new Set())).toBe('x'.repeat(115) + ' copy');
+    expect(copyTitle(long, new Set(['x'.repeat(115) + ' copy']))).toBe('x'.repeat(113) + ' copy 2');
+  });
+
+  it('deletes a board once the user confirms', async () => {
+    await render();
+    const del = () => rowOf('gamma').querySelector<HTMLButtonElement>('button[aria-label="Delete Untitled Whiteboard"]')!;
+    await act(async () => del().click());
+    let req = useDialog.getState().current as { kind: string; resolve(ok: boolean): void };
+    expect(req.kind).toBe('confirm');
+    await act(async () => req.resolve(false));
+    await settle();
+    expect(titles()).toHaveLength(3);
+
+    await act(async () => del().click());
+    req = useDialog.getState().current as { kind: string; resolve(ok: boolean): void };
+    await act(async () => req.resolve(true));
+    await settle();
+    expect(calls.filter((c) => c.method === 'DELETE')).toEqual([{ method: 'DELETE', url: '/api/p/whiteboard/boards/gamma' }]);
+    expect(titles()).toEqual(['Alpha', 'Beta']);
+  });
+
+  it('selects boards with Ctrl and Shift without opening them, and deletes them after one question', async () => {
+    await render();
+    const main = (id: string) => rowOf(id).querySelector<HTMLButtonElement>('.ui-row-main')!;
+    const openView = vi.spyOn(actions, 'openView').mockResolvedValue('view:x');
+    const opened = openView.mock.calls.length;
+    const click = (el: Element, o: MouseEventInit = {}) =>
+      act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
+    // jsdom is no Mac: Ctrl toggles; Shift takes the rows from the last one clicked.
+    await click(main('alpha'), { ctrlKey: true });
+    await click(main('gamma'), { shiftKey: true });
+    expect(openView.mock.calls).toHaveLength(opened);
+    expect([...host.querySelectorAll('.ui-row.picked')]).toHaveLength(3);
+    await click(main('beta'), { ctrlKey: true });
+    const bar = host.querySelector('.ui-selection-bar')!;
+    expect(bar.textContent).toContain('2 selected');
+    await act(async () => [...bar.querySelectorAll('button')].find((b) => b.textContent === 'Delete 2 Whiteboards…')!.click());
+    const req = useDialog.getState().current as { kind: string; title: string; message: string; resolve(ok: boolean): void };
+    expect(req).toMatchObject({ kind: 'confirm', title: 'Delete 2 whiteboards?', danger: true });
+    expect(req.message).toContain('“Alpha”');
+    expect(req.message).toContain('“Untitled Whiteboard”');
+    await act(async () => req.resolve(true));
+    await settle();
+    expect(
+      calls
+        .filter((c) => c.method === 'DELETE')
+        .map((c) => c.url)
+        .sort(),
+    ).toEqual(['/api/p/whiteboard/boards/alpha', '/api/p/whiteboard/boards/gamma']);
+    expect(titles()).toEqual(['Beta']);
+    // A double click on the title's text renames; with Shift it does not.
+    const title = rowOf('beta').querySelector<HTMLElement>('.ui-row-title .ellipsis')!;
+    await act(async () => void title.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, shiftKey: true })));
+    expect(host.querySelector('.whiteboard-row-rename')).toBeNull();
+    await act(async () => void title.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    expect(host.querySelector<HTMLInputElement>('.whiteboard-row-rename')!.value).toBe('Beta');
+  });
+
+  it('follows the hub’s broadcasts: renames, deletions, new boards', async () => {
+    await render();
+    let before = calls.length;
+    boards.beta = { ...boards.beta, title: 'Beta Prime', updatedAt: now };
+    // A rename's broadcast carries no title: the list is read again.
+    await act(async () => applyWhiteboardMessage({ t: 'changed', kind: 'renamed', boardId: 'beta', version: 3, updatedAt: now }));
+    await settle();
+    expect(calls.slice(before)).toEqual([{ method: 'GET', url: '/api/p/whiteboard/boards' }]);
+    expect(titles()).toEqual(['Beta Prime', 'Alpha', 'Untitled Whiteboard']);
+    before = calls.length;
+    delete boards.alpha;
+    act(() => applyWhiteboardMessage({ t: 'changed', kind: 'deleted', boardId: 'alpha' }));
+    // A deletion does not ask the hub again.
+    expect(calls.length).toBe(before);
+    expect(titles()).toEqual(['Beta Prime', 'Untitled Whiteboard']);
+    boards.delta = { id: 'delta', title: 'Delta', version: 1, bytes: 2, createdAt: now, updatedAt: now + 1, workspaces: [] };
+    await act(async () => applyWhiteboardMessage({ t: 'changed', kind: 'created', boardId: 'delta', version: 1 }));
+    await settle();
+    expect(titles()).toEqual(['Delta', 'Beta Prime', 'Untitled Whiteboard']);
+  });
+
+  it('only lists and opens for a viewer', async () => {
+    useStore.setState({ viewOnly: true });
+    await render();
+    expect(titles()).toHaveLength(3);
+    expect(host.querySelector('button[aria-label="New Whiteboard"]')).toBeNull();
+    expect(host.querySelector('[data-board-id] .ui-row-actions')).toBeNull();
+    const beta = rowOf('beta').querySelector<HTMLButtonElement>('.ui-row-main')!;
+    beta.focus();
+    press(beta, 'F2');
+    expect(host.querySelector('.whiteboard-row-rename')).toBeNull();
+  });
+});

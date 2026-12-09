@@ -521,5 +521,11 @@ describe('page', () => {
     pg.send({ op: 'attach', sub: 's2', m: 'gpu', chat: id, tail: 300, around: 60 });
     expect(await pg.expect('attached')).toMatchObject({ sub: 's2', first: 1, replayFrom: 40, replayTo: 90, hasLater: true });
     expect(r.host.requests.at(-1)).toEqual({ op: 'attach', chat: id, tail: 300, around: 60 });
+
+    // The queued events of messages waiting from before the window come along.
+    const waiting = { seq: 12, t: chat.EventType.Queued, message: 'q1', clientId: 'k1', state: chat.QueuedState.Waiting, content: [] };
+    r.host.attachWindow = () => ({ replayFrom: 70, replayTo: 100, queued: [waiting] });
+    pg.send({ op: 'attach', sub: 's3', m: 'gpu', chat: id, tail: 300 });
+    expect(await pg.expect('attached')).toMatchObject({ sub: 's3', replayFrom: 70, queued: [waiting] });
   });
 });

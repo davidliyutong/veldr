@@ -1,9 +1,12 @@
 // The durations of the terminals feature, which tests shorten.
-import type { DetectTiming } from './agents.ts';
+import type { AgentsTiming, DetectTiming } from './agents.ts';
 
-export interface Timing extends DetectTiming {
+export interface Timing extends DetectTiming, AgentsTiming {
   /** How long a backend's connection stays without subscribers. */
   idleMs: number;
+  /** How often a backend the hub alone follows asks whether the machine
+   * runs a terminal core, while none does: it starts none. */
+  coreWaitMs: number;
   /** The first wait after a backend failed; it doubles up to backoffMaxMs. */
   backoffMinMs: number;
   backoffMaxMs: number;
@@ -42,4 +45,6 @@ export const DEFAULT_TIMING: Timing = {
   detectRetryMs: 5000,
   detectRetryMaxMs: 60_000,
   redetectGraceMs: 10_000,
+  agentsStaleMs: 60_000,
+  coreWaitMs: 60_000,
 };

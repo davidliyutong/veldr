@@ -1,13 +1,14 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
-// A window that a page shown in a pane opens (the desktop app's webview
-// reports it; plugins/browser/api.ts openPopup) becomes a browser tab. A
-// page asked for it, not the user: it leads into no machine. A loopback
+// A window that a page shown in a pane opens (the desktop app's native browser
+// view reports it; plugins/browser/api.ts openNativePopup) becomes a browser
+// tab. A page asked for it, not the user: it leads into no machine. A loopback
 // address is this computer's own, an address on a forward's local port is
 // that forward's while it exists, and no forward is made for either.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { APP_SLUG } from '../brand';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
@@ -16,7 +17,16 @@ import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
 import { definePlugins } from '../plugins/registry';
 import { browserPlugin } from '../plugins/browser';
-import { forwardGranted, grantForward, openBrowserTab, openPopup, resetGrants, revokeForward, useForwards } from '../plugins/browser/api';
+import {
+  forwardGranted,
+  grantForward,
+  openBrowserTab,
+  openNativePopup,
+  resetGrants,
+  revokeForward,
+  useForwards,
+} from '../plugins/browser/api';
+import { resetFrames } from '../plugins/browser/frames';
 import { t } from '../i18n';
 import { FakeHub, settle } from './fakeTerms';
 import { click, fakeBrowserApi, flush, json, mountPane, type Call, type Harness } from './browserHarness';
@@ -27,13 +37,16 @@ const tabs = (m: string) => hub.model.layout(m)!.workspaces[0].tabs;
 const views = (m: string) => L.pluginViews(hub.model.layout(m)!.workspaces[0], 'browser', 'page').map((v) => v.view);
 const machine = (id: string, kind: 'local' | 'ssh') =>
   ({ id, label: id, kind, status: 'ready', info: { home: '/home/u' } }) as unknown as MachineState;
-const popup = async (url: string) => {
-  await openPopup(url);
+let popupSeq = 0;
+const popup = async (url: string, profile?: string) => {
+  await openNativePopup({ viewId: `popup-${++popupSeq}`, openerViewId: 'a|opener', url, ...(profile ? { profile } : {}) });
   await settle();
 };
 
 describe('a popup of a page in a pane', () => {
   beforeEach(async () => {
+    popupSeq = 0;
+    resetFrames();
     definePlugins([browserPlugin]);
     resetGrants();
     useForwards.setState({ forwards: [], available: true });
@@ -82,6 +95,18 @@ describe('a popup of a page in a pane', () => {
     expect(forwardGranted('a', 2375)).toBe(true);
   });
 
+  it('opens an agent’s page (openPage) behind, as the pane the hub named, its machine’s port forwarded only once the user says so', async () => {
+    const key = await browserPlugin.openPage!('a', 'http://localhost:3000/app', { id: 'bview_1', workspace: 'w1', select: false });
+    await settle();
+    expect(key).toBe('view:bview_1');
+    expect(views('a').at(-1)).toMatchObject({ id: 'bview_1', url: 'http://localhost:3000/app', m: 'a', port: 3000 });
+    expect(forwardGranted('a', 3000)).toBe(false);
+    // Behind: the tab shown stays.
+    expect(tabs('a').length).toBe(2);
+    expect(hub.model.layout('a')!.workspaces[0].selected).toBe(0);
+    expect(calls).toEqual([]);
+  });
+
   it('opens an address on the local port of a forward that exists as that forward’s machine and port', async () => {
     useForwards.setState({
       forwards: [
@@ -124,14 +149,14 @@ describe('a popup of a page in a pane', () => {
       'file:///etc/passwd',
       'data:text/html,<script>alert(1)</script>',
       'about:blank',
-      'blob:http://127.0.0.1:5173/x',
+      `blob:https://${APP_SLUG}.localhost/x`,
       'ws://localhost:3000/',
       '',
       'not a url',
-      // The UI is on 127.0.0.1:5173.
-      'http://127.0.0.1:5173/',
-      'http://localhost:5173/api/m/a/hc/stop',
-      'http://[::1]:5173/',
+      // The UI is at the app's own https://<slug>.localhost.
+      `https://${APP_SLUG}.localhost/`,
+      `http://${APP_SLUG}.localhost:5173/api/m/a/hc/stop`,
+      `https://h1.hub.${APP_SLUG}.localhost/`,
     ])
       await popup(url);
     expect(tabs('a').length).toBe(1);
@@ -142,19 +167,26 @@ describe('a popup of a page in a pane', () => {
 
 describe('the pane of a popup’s view', () => {
   let h: Harness | undefined;
+  let desktop: ReturnType<typeof import('./browserHarness').createFakeDesktopHost> | undefined;
+  beforeEach(async () => {
+    const { createFakeDesktopHost } = await import('./browserHarness');
+    desktop = createFakeDesktopHost();
+    desktop.install();
+  });
   afterEach(() => {
     h?.unmount();
     h = undefined;
+    desktop?.uninstall();
+    desktop = undefined;
     vi.unstubAllGlobals();
   });
-  const iframe = () => document.querySelector<HTMLIFrameElement>('.browser-layer iframe');
 
   it('loads a loopback address from this computer, with no forward and no question', async () => {
     const calls = fakeBrowserApi();
     // Machine a of the harness is a remote one.
     h = await mountPane({ url: 'http://localhost:2375/containers/json' });
     await flush();
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:2375/containers/json');
+    expect(desktop!.browserCreates.at(-1)?.url).toBe('http://localhost:2375/containers/json');
     expect(h.host.querySelector('.browser-chip')).toBeNull();
     expect(calls).toEqual([]);
   });
@@ -164,11 +196,11 @@ describe('the pane of a popup’s view', () => {
     h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
     await flush();
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(['GET /api/p/browser/forwards']);
-    expect(iframe()).toBeNull();
+    expect(desktop!.browserCreates).toEqual([]);
     expect(h.host.querySelector('.browser-slot')?.textContent).toContain(t('browser.ask', { machine: 'Box', port: 3000 }));
     await click([...h.host.querySelectorAll('button')].find((b) => b.textContent === t('browser.askForward')));
     await flush();
-    expect(iframe()?.getAttribute('src')).toBe('http://localhost:41000/');
+    expect(desktop!.browserCreates.at(-1)?.url).toBe('http://localhost:41000/');
   });
 });
 

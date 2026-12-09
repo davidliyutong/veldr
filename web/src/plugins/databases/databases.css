@@ -1,0 +1,821 @@
+/* The database viewer (web/src/plugins/databases): its pane, a sidebar of
+   the connections (or the SQLite file) and their tables beside the table
+   shown, as a grid between a toolbar and a status row; and its dialogs.
+   The rows of the sidebar are the app's trees (styles/tree.css), its
+   headings the panels' sections, its fields and buttons the controls of
+   styles/controls.css. */
+.db-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  container-type: inline-size;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: var(--fs-md);
+}
+.db-layout {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+.db-pane button.sm,
+.db-dialog button.sm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.db-pane .icon.danger:hover:not(:disabled) {
+  color: var(--error);
+}
+
+/* ---- sidebar ---- */
+.db-side {
+  flex: none;
+  width: clamp(13rem, 30%, 19rem);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-1);
+  border-right: 1px solid var(--line);
+  overflow: hidden;
+}
+.db-side[hidden] {
+  display: none;
+}
+.db-side .tree-section {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.db-side .section-head {
+  padding: 0 4px 0 6px;
+}
+/* The first heading lines up with the toolbar beside it. */
+.db-side > :first-child > .section-head,
+.db-source > .db-side-head {
+  height: var(--h-toolbar);
+}
+.db-side > * + * {
+  border-top: 1px solid var(--line);
+}
+.db-conns {
+  flex: none;
+  max-height: 40%;
+}
+.db-conns .section-body {
+  min-height: 0;
+  overflow: auto;
+}
+.db-objects.open {
+  flex: 1;
+}
+.db-objects .section-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.db-tree {
+  padding-bottom: 4px;
+}
+.db-objects .db-tree {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+/* The rows follow each other rather than being placed by number. */
+.db-tree .tree-row {
+  position: relative;
+  padding-left: 8px;
+}
+.db-tree .tree-row .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+/* A connection's engine, colored as the file explorer colors kinds of files. */
+.db-engine.postgres {
+  color: var(--ds-file-icon-blue);
+}
+.db-engine.mysql {
+  color: var(--ds-file-icon-orange);
+}
+.db-engine.mongodb {
+  color: var(--ds-file-icon-green);
+}
+.db-engine.sqlite {
+  color: var(--ds-file-icon-sky);
+}
+.db-kind {
+  color: var(--fg-dim);
+}
+.db-pk {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--ds-chart-yellow);
+}
+.db-col-icon {
+  flex: none;
+  width: var(--ic-sm);
+}
+/* A schema's name above its tables, when the database has several. */
+.db-group {
+  padding: 6px 12px 2px;
+  color: var(--fg-mute);
+  font-size: var(--fs-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.db-search {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--ctl);
+  margin: 0 8px 4px;
+  padding: 0 6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--field);
+  color: var(--fg-mute);
+}
+.db-search:focus-within {
+  border-color: var(--accent);
+}
+.db-search .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.db-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: none;
+  color: var(--fg);
+  font: inherit;
+}
+.db-search input::placeholder {
+  color: var(--fg-mute);
+}
+.db-side-note {
+  padding: 4px 12px;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.db-side-error {
+  margin: 2px 8px 6px;
+  padding: 6px 8px;
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+.db-side-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 2px 12px 10px;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  line-height: 1.45;
+}
+/* The SQLite file: a heading with its mode, then the file. */
+.db-source {
+  flex: none;
+  padding-bottom: 8px;
+}
+.db-side-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--h-row);
+  padding: 0 8px 0 12px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+}
+.db-side-head .tag {
+  margin-left: auto;
+  height: 1.5em;
+  font-size: var(--fs-xs);
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.db-side-head .tag.warn {
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 50%, transparent);
+}
+.db-source-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--card);
+}
+.db-source-file .db-engine {
+  flex: none;
+  width: var(--ic);
+  height: var(--ic);
+}
+.db-source-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.db-source-path {
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+}
+
+/* ---- main: toolbar and notes ---- */
+.db-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* A toolbar that hides what does not fit rather than stacking letters. */
+.db-toolbar {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--h-toolbar);
+  padding: 0 4px;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.db-toolbar > * {
+  flex-shrink: 0;
+}
+.db-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 1;
+  min-width: 0;
+  margin-left: 2px;
+  font-weight: 600;
+}
+.db-title .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.db-title-schema {
+  color: var(--fg-dim);
+  font-weight: 400;
+}
+.db-toolbar .tag {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.db-toolbar .tag .lucide {
+  flex: none;
+  width: 0.9em;
+  height: 0.9em;
+}
+.db-edit-toggle[aria-pressed='true'] {
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 50%, transparent);
+}
+/* Rows or the schema loading: a bar along the toolbar's bottom edge. */
+.db-busy {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+}
+.db-busy::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -40%;
+  width: 40%;
+  background: var(--accent);
+  animation: db-progress 1.2s ease-in-out infinite;
+}
+@keyframes db-progress {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(350%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .db-busy::after {
+    left: 0;
+    width: 100%;
+    opacity: 0.5;
+    animation: none;
+  }
+}
+.db-note {
+  flex: none;
+  margin: 6px 8px 0;
+  padding: 6px 10px;
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+/* What an empty place says, and why it could not be read: the kit's
+   states, in the middle of the pane, off its edges. */
+.db-main > .empty-note,
+.db-grid-wrap > .empty-note,
+.db-main > .ui-loading,
+.db-grid-wrap > .ui-loading {
+  flex: 1;
+  justify-content: center;
+}
+.db-main > .ui-loading,
+.db-grid-wrap > .ui-loading {
+  padding: 12px;
+}
+.db-main > .ui-error,
+.db-grid-wrap > .ui-error {
+  margin: 12px;
+  overflow-wrap: anywhere;
+}
+
+/* ---- a write conflict ---- */
+/* Its heading in the error's color, what it says in the text's. */
+.callout.error.db-conflict {
+  flex: none;
+  margin: 6px 8px 0;
+  color: var(--fg);
+}
+.db-conflict strong {
+  color: var(--error);
+}
+.db-dialog .callout.db-conflict {
+  margin: 12px 16px 0;
+}
+.db-conflict-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.db-conflict-label {
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.db-conflict-values {
+  margin: 0;
+  max-height: 6.5rem;
+  overflow: auto;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.db-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+/* ---- filters ---- */
+.db-filter-bar {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-height: var(--h-toolbar);
+  padding: 3px 6px 3px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.db-filter-icon {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  margin-right: 2px;
+  color: var(--fg-mute);
+}
+.db-filter-bar .picker-button,
+.db-filter-bar .input {
+  min-height: var(--ctl-sm);
+  height: var(--ctl-sm);
+}
+.db-filter-column {
+  max-width: 12rem;
+}
+.db-filter-op {
+  max-width: 8rem;
+}
+.db-filter-value {
+  flex: 0 1 12rem;
+  width: 12rem;
+  min-width: 5rem;
+  font-family: var(--mono);
+}
+.db-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 20rem;
+  height: var(--ctl-sm);
+  padding-left: 6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+}
+.db-chip:first-of-type {
+  margin-left: 6px;
+}
+.db-chip > b {
+  font-weight: 600;
+}
+.db-chip-op {
+  color: var(--accent);
+}
+.db-chip-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.db-chip .icon.sm {
+  min-width: calc(var(--ctl-sm) - 2px);
+  height: calc(var(--ctl-sm) - 2px);
+}
+
+/* ---- the grid ---- */
+.db-grid-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.db-grid-wrap.busy tbody {
+  opacity: 0.55;
+}
+.db-grid {
+  min-width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: var(--fs-md);
+  font-variant-numeric: tabular-nums;
+}
+/* The header stays in view: each column's key, name and sort, its type below. */
+.db-th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 0;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line-2);
+  background: var(--bg-1);
+  font-weight: 400;
+  text-align: left;
+  vertical-align: bottom;
+}
+.db-th-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  width: 100%;
+  max-width: 22rem;
+  min-height: 0;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--fg);
+  line-height: 1.3;
+  text-align: left;
+}
+.db-th-btn:hover {
+  background: var(--bg-2);
+}
+.db-th.num .db-th-btn {
+  align-items: flex-end;
+  margin-left: auto;
+}
+.db-th-name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  font-weight: 600;
+}
+.db-th-type {
+  max-width: 100%;
+  color: var(--fg-mute);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+}
+.db-sort {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--accent);
+}
+.db-td {
+  height: var(--h-row);
+  padding: 0 8px;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+.db-cell {
+  max-width: 22rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.db-td.num {
+  text-align: right;
+}
+.db-td.num .db-cell {
+  margin-left: auto;
+}
+.db-td.null .db-cell {
+  color: var(--fg-mute);
+  font-size: var(--fs-xs);
+  letter-spacing: 0.04em;
+}
+.db-td.bytes .db-cell,
+.db-td.object .db-cell {
+  color: var(--fg-dim);
+}
+.db-grid tbody tr:hover > td {
+  background: var(--bg-2);
+}
+/* Row numbers stay in view, a row's edit and delete over its number while
+   it is pointed at or has the keyboard. */
+.db-gutter {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  min-width: 3.6rem;
+  padding: 0 6px;
+  border-right: 1px solid var(--line-2);
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-1);
+  color: var(--fg-mute);
+  font-size: var(--fs-xs);
+  text-align: right;
+}
+.db-th.db-gutter {
+  z-index: 2;
+  vertical-align: middle;
+}
+.db-row-actions {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 2px;
+  background: inherit;
+  opacity: 0;
+}
+.db-grid tbody tr:hover .db-row-actions,
+.db-row-actions:focus-within {
+  opacity: 1;
+}
+/* A number selects its row (a press dragged down the numbers, several). */
+.db-grid tbody .db-gutter {
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.db-grid tbody .db-gutter:focus {
+  outline: none;
+}
+.db-grid-wrap:focus-within tbody .db-gutter:focus {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+/* Rows selected together, as the kit marks them (ui.css .ui-row.picked). */
+.db-grid tbody tr.picked > td {
+  background: var(--accent-soft);
+}
+/* The number stays opaque over the cells scrolled under it. */
+.db-grid tbody tr.picked > .db-gutter {
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--bg-1);
+  box-shadow: inset 2px 0 0 var(--accent);
+  color: var(--fg);
+}
+.db-selection {
+  flex: none;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-1);
+}
+/* Takes the width the columns leave, so they keep theirs. */
+.db-fill {
+  width: 100%;
+  padding: 0;
+  border-bottom: 1px solid var(--line);
+}
+.db-th.db-fill {
+  border-right: 0;
+  border-bottom-color: var(--line-2);
+}
+
+/* ---- status row ---- */
+.db-status {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--h-toolbar);
+  padding: 0 4px 0 10px;
+  border-top: 1px solid var(--line);
+  background: var(--bg-1);
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.db-status > * {
+  flex-shrink: 0;
+}
+.db-status .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.db-status-rows {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--fg);
+}
+.db-status-time::before {
+  content: '·';
+  margin-right: 6px;
+}
+.db-page-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.db-page {
+  min-width: 3.5em;
+  text-align: center;
+  color: var(--fg);
+}
+
+/* ---- narrow panes ---- */
+@container (max-width: 640px) {
+  .db-label,
+  .db-hide-narrow {
+    display: none;
+  }
+}
+/* Too narrow for both: the sidebar above the table. */
+@container (max-width: 560px) {
+  .db-layout {
+    flex-direction: column;
+  }
+  .db-side {
+    width: auto;
+    max-height: 45%;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+}
+
+/* ---- dialogs ---- */
+/* The dialog fits the window, its fields scrolling. */
+.modal.dialog.db-dialog {
+  width: min(560px, 94vw);
+  max-height: 84vh;
+  display: flex;
+  flex-direction: column;
+}
+.db-dialog > .dialog-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.db-dialog .modal-head,
+.db-dialog .dialog-actions,
+.db-dialog .db-conflict {
+  flex: none;
+}
+.modal.dialog.db-row-dialog {
+  width: min(640px, 94vw);
+}
+.db-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 12px;
+}
+.db-form-grid input {
+  min-width: 0;
+}
+.db-switches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+  margin-top: 2px;
+}
+.dialog-body.form label.db-switch {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.dialog-body.form label.db-switch > span {
+  color: var(--fg);
+}
+.db-row-fields {
+  display: grid;
+  grid-template-columns: minmax(7rem, 28%) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 12px;
+  padding-bottom: 8px;
+}
+.db-row-field {
+  display: contents;
+}
+.db-row-label {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.db-row-name {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-family: var(--mono);
+}
+.db-row-type {
+  color: var(--fg-mute);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+}
+.db-row-input {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.db-row-input .input {
+  flex: 1;
+  min-width: 0;
+  height: var(--h-toolbar);
+  font-family: var(--mono);
+}
+.db-row-input .input:disabled {
+  opacity: 0.6;
+}
+.db-null-toggle {
+  flex: none;
+  min-height: 0;
+  height: var(--ctl-sm);
+  padding: 0 6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-mute);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  letter-spacing: 0.04em;
+  line-height: 1;
+}
+.db-null-toggle[aria-pressed='true'] {
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+@media (max-width: 520px) {
+  .db-form-grid,
+  .db-row-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

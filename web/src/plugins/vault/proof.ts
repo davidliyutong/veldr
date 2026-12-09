@@ -9,11 +9,12 @@
 // app answers sealed for the hub; a credential's PRF output), and only
 // within vault.passphraseDays of the passphrase.
 import { APP_NAME } from '../../brand';
-import type { DesktopVerifyUser } from '../../shell';
+import { host, type VaultVerifyUser } from '../../host';
 import {
   addAuthenticator,
   openSessionWithUnlock,
   vaultApi,
+  VaultCode,
   VaultError,
   type DesktopProof,
   type Proof,
@@ -48,41 +49,29 @@ export function b64urlDecode(s: string): Uint8Array<ArrayBuffer> {
 
 // ---- what this page can do ----
 
-export type WebAuthnState = 'ready' | 'ip-host' | 'untrusted' | 'unavailable';
+export type WebAuthnState = 'ready' | 'untrusted' | 'unavailable';
 
 /** Whether the browser can make WebAuthn assertions on this page. */
 function browserCan(): boolean {
   return window.isSecureContext && typeof PublicKeyCredential !== 'undefined' && !!navigator.credentials;
 }
 
-/** What this page can do with WebAuthn credentials:
- * - 'ip-host': the page is on an IP address (a LAN address, 127.0.0.1),
- *   where the browser refuses them; opened by name (localhost for the same
- *   computer) it may work;
- * - 'unavailable': the browser or the connection has no WebAuthn;
+/** What this page can do with WebAuthn credentials (the page is the
+ * desktop app's, at a `.localhost` name, never an IP address):
+ * - 'unavailable': the page or the connection has no WebAuthn;
  * - 'untrusted': the hub does not vouch for this origin, so a credential
  *   is neither added nor taken here (another program may answer on a
  *   localhost address, and its page would collect the user's touch);
  * - 'ready': credentials can be added and used from this origin. */
 export function webauthnState(guard?: VaultGuard | null): WebAuthnState {
-  const host = location.hostname;
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':')) return 'ip-host';
   if (!browserCan()) return 'unavailable';
   return guard?.webauthn ? 'ready' : 'untrusted';
 }
 
-/** This page's address under localhost, when it is on a loopback IP: the
- * same server, a name WebAuthn accepts. Null on any other address. */
-export function localhostUrl(): string | null {
-  const host = location.hostname;
-  if (!/^127(\.\d{1,3}){3}$/.test(host) && host !== '[::1]' && host !== '::1') return null;
-  return `http://localhost${location.port ? ':' + location.port : ''}${location.pathname}${location.search}`;
-}
-
 /** The desktop app's prompt, when this page runs in the app. Read at the
  * call, not at load, which is also what lets a test supply one. */
-export function verifyUser(): DesktopVerifyUser | undefined {
-  return (globalThis as { desktopShell?: { verifyUser?: DesktopVerifyUser } }).desktopShell?.verifyUser;
+export function verifyUser(): VaultVerifyUser | undefined {
+  return host().vault.verifyUser;
 }
 
 export interface Ways {
@@ -195,7 +184,7 @@ export async function prove(purpose: ProofPurpose): Promise<Proof | null> {
   const ch = await vaultApi.proof(purpose);
   if (ch.desktop && verifyUser()) return desktopMac(ch.nonce);
   if (browserCan() && ch.credentials.length) return webauthnGet(ch, ch.credentials);
-  throw new VaultError('vault_proof');
+  throw new VaultError(VaultCode.Proof);
 }
 
 // ---- unlocking a locked vault ----
@@ -356,7 +345,7 @@ export async function withFresh<T>(o: {
   try {
     return await sent(undefined);
   } catch (e) {
-    if (!(e instanceof VaultError && e.code === 'vault_proof')) throw e;
+    if (!(e instanceof VaultError && e.code === VaultCode.Proof)) throw e;
     const f = await make();
     if (f === null) return { done: false, reason: 'cancelled' };
     if (f === 'passphrase') return { done: false, reason: 'passphrase' };

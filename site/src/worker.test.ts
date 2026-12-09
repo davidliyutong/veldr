@@ -66,15 +66,20 @@ function expectAllSecurityHeaders(res: Response) {
 describe('veldr.app worker routes', () => {
   const rawInstall = readFileSync(INSTALL_SH_PATH, 'utf8');
 
-  test('wrangler.jsonc routes all asset requests through the worker first', () => {
+  test('wrangler.jsonc routes all asset requests through the worker first and contains no personal IDs or live routes', () => {
     const raw = readFileSync(WRANGLER_PATH, 'utf8');
-    // Strip trailing commas (JSONC) before parsing.
-    const parsed = JSON.parse(raw.replace(/,\s*([}\]])/g, '$1')) as {
+    // Strip single-line comments and trailing commas (JSONC) before parsing.
+    const stripped = raw.replace(/^\s*\/\/.*$/gm, '').replace(/,\s*([}\]])/g, '$1');
+    const parsed = JSON.parse(stripped) as {
+      account_id?: unknown;
+      routes?: unknown;
       workers_dev?: boolean;
       assets?: { run_worker_first?: unknown };
     };
     expect(parsed.assets?.run_worker_first).toBe(true);
     expect(parsed.workers_dev).toBe(false);
+    expect(parsed.account_id).toBeUndefined();
+    expect(parsed.routes).toBeUndefined();
   });
 
   test('serves the shared install.sh at /cli/install.sh for GET and HEAD', async () => {
@@ -139,12 +144,16 @@ describe.skipIf(process.platform === 'win32')('shared CLI install.sh execution',
     const platform = 'linux-amd64';
     const fakeCli = `#!/bin/sh\nif [ "\${1:-}" = "version" ]; then echo "${SLUG} v0.6.0-test"; exit 0; fi\nexit 0\n`;
     const member = `${SLUG}-${platform}/${SLUG}`;
+    const rtcMember = `${SLUG}-${platform}/${SLUG}-rtc`;
+    const fakeRtc = '#!/bin/sh\nexit 0\n';
     const archiveName = `${SLUG}-${platform}.tar.gz`;
     const aiArchiveName = `${SLUG}-ai-runtime-${platform}.tar.gz`;
-    const validArchive = await new Bun.Archive({ [member]: fakeCli }, { compress: 'gzip' }).bytes();
-    const validSums = `${sha256(validArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n${'a'.repeat(64)}  ${aiArchiveName}\n`;
+    const validArchive = await new Bun.Archive({ [member]: fakeCli, [rtcMember]: fakeRtc }, { compress: 'gzip' }).bytes();
+    const validSums = `${sha256(validArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n${sha256(fakeRtc)}  ${rtcMember}\n${'a'.repeat(64)}  ${aiArchiveName}\n`;
+    // A release from before the WebRTC helper was packaged: no member, no line.
+    const olderArchive = await new Bun.Archive({ [member]: fakeCli }, { compress: 'gzip' }).bytes();
 
-    let mode: 'valid' | 'bad-archive' | 'bad-exe' = 'valid';
+    let mode: 'valid' | 'bad-archive' | 'bad-exe' | 'bad-rtc' | 'older' = 'valid';
     const seenPaths: string[] = [];
 
     const srv = Bun.serve({
@@ -156,9 +165,14 @@ describe.skipIf(process.platform === 'win32')('shared CLI install.sh execution',
         if (p.endsWith('/SHA256SUMS')) {
           if (mode === 'bad-archive') return new Response(`${'0'.repeat(64)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n`);
           if (mode === 'bad-exe') return new Response(`${sha256(validArchive)}  ${archiveName}\n${'f'.repeat(64)}  ${member}\n`);
+          if (mode === 'bad-rtc')
+            return new Response(
+              `${sha256(validArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n${'e'.repeat(64)}  ${rtcMember}\n`,
+            );
+          if (mode === 'older') return new Response(`${sha256(olderArchive)}  ${archiveName}\n${sha256(fakeCli)}  ${member}\n`);
           return new Response(validSums);
         }
-        if (p.endsWith(`/${archiveName}`)) return new Response(validArchive);
+        if (p.endsWith(`/${archiveName}`)) return new Response(mode === 'older' ? olderArchive : validArchive);
         return new Response('not found', { status: 404 });
       },
     });
@@ -186,6 +200,9 @@ describe.skipIf(process.platform === 'win32')('shared CLI install.sh execution',
       expect(existsSync(installed)).toBe(true);
       expect(statSync(installed).mode & 0o777).toBe(0o755);
       expect(ok.stdout).toContain(`${SLUG} v0.6.0-test`);
+      // The WebRTC helper beside it, as the release names it.
+      expect(readFileSync(join(binDir, `${SLUG}-rtc`), 'utf8')).toBe(fakeRtc);
+      expect(statSync(join(binDir, `${SLUG}-rtc`)).mode & 0o777).toBe(0o755);
 
       // 2. Explicit --version normalizes bare semver to v<semver>.
       seenPaths.length = 0;
@@ -208,6 +225,21 @@ describe.skipIf(process.platform === 'win32')('shared CLI install.sh execution',
       expect(bad2.exitCode).not.toBe(0);
       expect(bad2.stderr).toContain('SHA-256 mismatch');
       expect(existsSync(join(badDir2, SLUG))).toBe(false);
+
+      // 5. A tampered WebRTC helper is rejected before anything is installed.
+      const badDir3 = join(tmp, 'bad3');
+      mode = 'bad-rtc';
+      const bad3 = await runInstall(['--bin-dir', badDir3], baseEnv);
+      expect(bad3.exitCode).not.toBe(0);
+      expect(bad3.stderr).toContain('SHA-256 mismatch');
+      expect([existsSync(join(badDir3, SLUG)), existsSync(join(badDir3, `${SLUG}-rtc`))]).toEqual([false, false]);
+
+      // 6. A release from before the helper was packaged installs the hub alone.
+      const olderDir = join(tmp, 'older');
+      mode = 'older';
+      const older = await runInstall(['--bin-dir', olderDir], baseEnv);
+      expect(older.exitCode).toBe(0);
+      expect([existsSync(join(olderDir, SLUG)), existsSync(join(olderDir, `${SLUG}-rtc`))]).toEqual([true, false]);
     } finally {
       await srv.stop(true);
       rmSync(tmp, { recursive: true, force: true });

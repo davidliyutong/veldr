@@ -1,6 +1,6 @@
-// The machine's side of program windows, which the Go agent serves (op
-// gui): the display's status and its preparation, the attach stream, the
-// shells of panes, the video encoder. Tests stand in for it.
+// The hub's side of the agent protocol's op gui, which the node serves
+// (machine.ts): the display's status and its preparation, the attach
+// stream, the shells of panes, the video encoder. Tests stand in for it.
 import { ChunkWriter, Op, readLine, type GUIProc, type GUIStatus, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
@@ -22,8 +22,13 @@ export interface DisplayAgent {
   installVideo(m: Machine, digest: string, gz: Uint8Array, o: Bounds): Promise<GUIStatus | undefined>;
 }
 
-/** What ends a request: signal, and the longest its reply may take (as
- * the Go hub's context deadline did; the session's default without). */
+/** What ends a request: signal, and the longest its reply may take (the
+ * session's default without). */
+/** The attach stream carries frames: on a link of large bandwidth-delay
+ * product a stream window of the session's default (1 MiB) would bound
+ * them before the flow does. */
+export const ATTACH_WINDOW = 8 << 20;
+
 export interface Bounds {
   signal: AbortSignal;
   timeoutMs?: number;
@@ -59,6 +64,7 @@ export const machineAgent: DisplayAgent = {
   async attach(m, signal) {
     const { conn, reply } = await m.open(header('attach'), { signal });
     try {
+      conn.stream.growWindow?.(ATTACH_WINDOW);
       return { status: statusOf(reply), conn };
     } catch (e) {
       conn.reader.release();

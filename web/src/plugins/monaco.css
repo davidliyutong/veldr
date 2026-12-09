@@ -1,11 +1,15 @@
 /* Standalone Monaco overrides (web/src/plugins/monaco.ts).
-   Monaco's context menu uses VS Code workbench layout variables that
-   StandaloneThemeService does not emit, and light-DOM menus (useShadowDOM:
-   false, required so fixedOverflowWidgets inherits .monaco-editor theme
-   variables) must be insulated from app-wide button/.icon rules. */
+   Monaco's menus use VS Code workbench layout variables that
+   StandaloneThemeService does not emit, and a light-DOM menu (useShadowDOM:
+   false: a .monaco-component, which the theme's variables are set on) must be
+   insulated from app-wide button/.icon rules. A menu is a sibling of
+   .monaco-editor in the editor's container, not inside it. The editor's
+   context menu is the app's (monacoMenu.tsx); these rules are for the menus
+   Monaco still opens. */
 
 .monaco-editor,
-.monaco-diff-editor {
+.monaco-diff-editor,
+.monaco-component {
   --vscode-cornerRadius-small: var(--radius-sm);
   --vscode-cornerRadius-medium: var(--radius-sm);
   --vscode-cornerRadius-large: var(--radius);
@@ -13,8 +17,9 @@
   --vscode-shadow-lg: 0 12px 32px var(--shadow);
 }
 
-.monaco-editor .context-view.monaco-menu-container,
-.monaco-diff-editor .context-view.monaco-menu-container {
+/* Monaco's own rule for the menu is .context-view.monaco-menu-container,
+   injected after this file: this one weighs more. */
+.context-view.monaco-component.monaco-menu-container {
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans CJK SC', sans-serif;
   border-radius: var(--radius);
   box-shadow: 0 12px 32px var(--shadow);

@@ -1,0 +1,49 @@
+/* Colored brand vector icons for coding agents (available eagerly before lazy
+   plugins like usage.css load). */
+:root {
+  --usage-claude: #d97757;
+  --usage-codex: #4aa8b8;
+  --usage-grok: var(--fg);
+  --usage-antigravity: #5cb85f;
+  --usage-kimi: #f0663c;
+  --usage-deepseek: #6b84ff;
+  --usage-opencode: var(--ds-chart-purple);
+  --usage-gemini: #4285f4;
+  --usage-cursor: #38bdf8;
+  --usage-copilot: #8b949e;
+  --usage-qwen: #7c6bff;
+  --usage-amp: #f59e0b;
+}
+:root[data-theme='light'] {
+  --usage-claude: #c15f3c;
+  --usage-codex: #1f7f8f;
+  --usage-grok: var(--fg);
+  --usage-antigravity: #2f8a35;
+  --usage-kimi: #c9461d;
+  --usage-deepseek: #3f5ae0;
+  --usage-gemini: #1a73e8;
+  --usage-cursor: #0284c7;
+  --usage-copilot: #4b5563;
+  --usage-qwen: #5b45e0;
+  --usage-amp: #d97706;
+}
+
+.ai-logo {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+  line-height: 1;
+}
+.ai-logo svg,
+.ai-logo .lucide {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.ai-logo.lg {
+  width: var(--ic-md);
+  height: var(--ic-md);
+}

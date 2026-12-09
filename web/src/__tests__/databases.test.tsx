@@ -1,0 +1,1131 @@
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+
+vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, api: () => Promise.resolve({}) } }));
+
+import { actions } from '../actions';
+import { useDialog } from '../dialog';
+import { t } from '../i18n';
+import { builtinDefaults, useSettings } from '../settings';
+import { useStore } from '../state/store';
+import { terms } from '../state/terms';
+import * as L from '../term/layout';
+import { fileMenuEntries } from '../plugins/files/ops';
+import { useMenu, isItem } from '../contextMenu';
+import {
+  formatCellCopy,
+  formatRowCsv,
+  formatRowJson,
+  formatRowsInsert,
+  formatRowsJson,
+  formatRowsTsv,
+} from '../plugins/databases/RowsGrid';
+import { isMac } from '../keys';
+import { DatabasePane } from '../plugins/databases/DatabasePane';
+import {
+  DatabaseError,
+  databasesApi,
+  dbErrorText,
+  formatCellValue,
+  openDatabaseTab,
+  parseCellInput,
+  showSqliteInPane,
+  type DbObject,
+} from '../plugins/databases/api';
+import { hasSqliteExtension, hasSqliteHeader, sniffSqliteFile, SQLITE_HEADER } from '../plugins/databases/sqliteFile';
+import {
+  connectionViewFields,
+  connIdOf,
+  DATABASES_PLUGIN,
+  databaseViewTitle,
+  sqlitePathOf,
+  sqliteViewFields,
+} from '../plugins/databases/view';
+import {
+  cellKind,
+  createBody,
+  emptyForm,
+  formFromSummary,
+  groupObjects,
+  isNumericType,
+  matchRanges,
+  pageCount,
+  rowRange,
+  updateBody,
+} from '../plugins/databases/model';
+import { loadPref, savePref } from '../state/store';
+import '../plugins';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+function setPluginEnabled(id: string, on: boolean) {
+  useSettings.setState((s) => ({
+    values: { ...s.values, [`plugins.${id}.enabled`]: { value: on, source: 'global' } },
+  }));
+}
+
+async function flush() {
+  for (let i = 0; i < 4; i++) {
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+  }
+}
+
+describe('databases failures', () => {
+  it('say their code in the plugin’s words or the common ones, not the hub’s message', () => {
+    expect(dbErrorText(new DatabaseError('forbidden', 'not allowed', 403))).toBe(t('databases.error.forbidden'));
+    // A code without a text of the plugin's has the common one.
+    expect(dbErrorText(new DatabaseError('credential_corrupt', 'malformed sealed credential', 500))).toBe(t('error.credential_corrupt'));
+  });
+
+  it('keep what the database engine said, its own words', async () => {
+    const detail = 'UNIQUE constraint failed: users.email';
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ error: 'constraint', message: 'the hub’s log', detail }), { status: 409 })),
+    );
+    const e = await databasesApi.insertRow('db_0123456789abcdef', { table: 'users', values: { id: 1 } }).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(DatabaseError);
+    expect((e as DatabaseError).detail).toBe(detail);
+    expect((e as DatabaseError).status).toBe(409);
+    const text = dbErrorText(e);
+    expect(text).toContain(t('databases.error.constraint'));
+    expect(text).not.toContain('the hub’s log');
+    vi.unstubAllGlobals();
+  });
+
+  it('say a hub that cannot be reached in the common words', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        throw new TypeError('Failed to fetch');
+      }),
+    );
+    const e = await databasesApi.listConnections().catch((x: unknown) => x);
+    expect(dbErrorText(e)).toBe(t('error.network'));
+    vi.unstubAllGlobals();
+  });
+});
+
+describe('databases plugin integration & utilities', () => {
+  afterEach(() => {
+    useSettings.setState({ values: {} });
+    useStore.setState({ viewOnly: false, toasts: [] });
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('defaults to OFF in settings registry', () => {
+    expect(builtinDefaults['plugins.databases.enabled']).toBe(false);
+    expect(builtinDefaults['databases.sessionIdle']).toBe(10);
+    expect(builtinDefaults['databases.maxSessions']).toBe(16);
+  });
+
+  it('takes a file for a SQLite database by its header, its name being a hint only', () => {
+    const header = new TextEncoder().encode('SQLite format 3\0');
+    expect(SQLITE_HEADER).toEqual(header);
+    expect(hasSqliteHeader(new Uint8Array([...header, 0x10, 0x00, 0x01]))).toBe(true);
+    expect(hasSqliteHeader(header.subarray(0, 15))).toBe(false);
+    expect(hasSqliteHeader(new TextEncoder().encode('SQLite format 2\0'))).toBe(false);
+    expect(hasSqliteHeader(new Uint8Array(0))).toBe(false);
+
+    expect(hasSqliteExtension('/data/app.db')).toBe(true);
+    expect(hasSqliteExtension('/data/app.sqlite')).toBe(true);
+    expect(hasSqliteExtension('/data/APP.SQLITE3')).toBe(true);
+    expect(hasSqliteExtension('/data/readme.md')).toBe(false);
+    expect(hasSqliteExtension('/data/archive.db.bak')).toBe(false);
+  });
+
+  it('reads no more of a file than SQLite’s header, as a range, to tell a database', async () => {
+    const asked: Array<{ url: string; range: string | null }> = [];
+    let cancelled = false;
+    let body: () => ReadableStream<Uint8Array>;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        asked.push({ url: String(input), range: new Headers(init?.headers).get('Range') });
+        return new Response(body(), { status: 206 });
+      }),
+    );
+    // A server that ignores the range and sends the header in pieces, then more.
+    body = () => {
+      const chunks = [SQLITE_HEADER.subarray(0, 6), SQLITE_HEADER.subarray(6), new Uint8Array(1 << 16)];
+      return new ReadableStream({
+        pull(c) {
+          const next = chunks.shift();
+          if (next) c.enqueue(next);
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+    };
+    expect(await sniffSqliteFile('m1', '/data/History')).toBe(true);
+    expect(asked).toEqual([{ url: '/api/m/m1/file?path=%2Fdata%2FHistory', range: `bytes=0-${SQLITE_HEADER.length - 1}` }]);
+    expect(cancelled).toBe(true);
+
+    body = () => new Blob([new TextEncoder().encode('PK\x03\x04 not a database')]).stream();
+    expect(await sniffSqliteFile('m1', '/data/app.db')).toBe(false);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('forbidden', { status: 403 })),
+    );
+    expect(await sniffSqliteFile('m1', '/data/app.db')).toBe(false);
+  });
+
+  it('offers Open in Database Viewer in the File Explorer for files named as SQLite databases while the plugin is on', () => {
+    const openSpy = vi.spyOn(actions, 'openView').mockResolvedValue('view:db1');
+    const offered = (menu: ReturnType<typeof fileMenuEntries>) =>
+      menu.find((e) => typeof e === 'object' && e.label === t('files.openInDatabaseViewer'));
+
+    // Hidden while plugin is off.
+    setPluginEnabled(DATABASES_PLUGIN, false);
+    expect(offered(fileMenuEntries('m1', ['/proj/dev.sqlite3']))).toBeUndefined();
+
+    // Visible when enabled for SQLite files, hidden for non-SQLite files and folders.
+    setPluginEnabled(DATABASES_PLUGIN, true);
+    expect(offered(fileMenuEntries('m1', ['/proj/notes.txt']))).toBeUndefined();
+    expect(offered(fileMenuEntries('m1', ['/proj/dir.db'], { isDir: () => true }))).toBeUndefined();
+
+    const item = offered(fileMenuEntries('m1', ['/proj/dev.sqlite3']));
+    expect(item && typeof item === 'object').toBe(true);
+    if (item && typeof item === 'object' && 'run' in item) item.run?.();
+    expect(openSpy).toHaveBeenCalledWith(
+      'm1',
+      { plugin: 'databases', kind: 'explorer', source: 'sqlite', path: '/proj/dev.sqlite3' },
+      { tab: true, reuse: expect.any(Function) },
+    );
+    // The tab of the same file is shown again rather than another opened.
+    const reuse = openSpy.mock.calls[0][2]!.reuse!;
+    expect(reuse({ id: 'a', ...sqliteViewFields('/proj/dev.sqlite3') })).toBe(true);
+    expect(reuse({ id: 'b', ...sqliteViewFields('/proj/other.sqlite3') })).toBe(false);
+    expect(reuse({ id: 'c', ...connectionViewFields('db_0123456789abcdef') })).toBe(false);
+  });
+
+  it('stores only connId in workspace layout when opening a saved database connection', async () => {
+    const openSpy = vi.spyOn(actions, 'openView').mockResolvedValue('view:db2');
+    await openDatabaseTab('m1', { connId: 'db_0123456789abcdef' });
+    expect(openSpy).toHaveBeenCalledWith('m1', { plugin: 'databases', kind: 'explorer', connId: 'db_0123456789abcdef' }, { tab: true });
+  });
+
+  it('turns an editor pane into the database viewer of its SQLite file, in its place', () => {
+    let layout = L.createWorkspace(L.emptyLayout, 'w', 'site', '/srv');
+    layout = L.openPane(layout, { view: { id: 'e1', plugin: 'files', kind: 'editor', path: '/srv/app.db', preview: true } }, 'w');
+    const mutate = vi.spyOn(terms, 'mutate').mockImplementation((_m, change) => {
+      layout = change(layout);
+      return true;
+    });
+    showSqliteInPane('m1', L.viewKey('e1'), '/srv/app.db');
+    expect(mutate).toHaveBeenCalledTimes(1);
+    expect(L.findLeaf(layout, L.viewKey('e1'))).toMatchObject({
+      view: { id: 'e1', plugin: 'databases', kind: 'explorer', source: 'sqlite', path: '/srv/app.db' },
+    });
+    const view = (L.findLeaf(layout, L.viewKey('e1')) as L.PluginLeaf).view;
+    expect(view.preview).toBeUndefined();
+    expect(sqlitePathOf(view)).toBe('/srv/app.db');
+    expect(connIdOf(view)).toBe('');
+    expect(databaseViewTitle(view)).toBe('app.db');
+  });
+
+  it('reads a pane’s source from its leaf, trusting only what has the right shape', () => {
+    expect(sqlitePathOf({ id: 'a', plugin: 'databases', kind: 'explorer', source: 'sqlite', path: 42 })).toBeUndefined();
+    expect(sqlitePathOf({ id: 'a', plugin: 'databases', kind: 'explorer', path: '/x.db' })).toBeUndefined();
+    expect(connIdOf({ id: 'a', ...connectionViewFields('db_0123456789abcdef') })).toBe('db_0123456789abcdef');
+    expect(connIdOf({ id: 'a', plugin: 'databases', kind: 'explorer', connId: 7 })).toBe('');
+    expect(databaseViewTitle({ id: 'a', ...connectionViewFields() })).toBe(t('databases.title'));
+    expect(databaseViewTitle({ id: 'a', ...connectionViewFields('db_0123456789abcdef') }, 'Prod')).toBe('Prod');
+    expect(databaseViewTitle({ id: 'a', ...sqliteViewFields('/data/dir/') })).toBe('dir');
+  });
+
+  it('formats and parses cell values cleanly across types', () => {
+    expect(formatCellValue(null)).toEqual({ text: t('databases.rows.null'), isNull: true });
+    expect(formatCellValue({ $oid: '507f1f77bcf86cd799439011' })).toEqual({
+      text: '507f1f77bcf86cd799439011',
+      isNull: false,
+    });
+    expect(formatCellValue({ $type: 'bytes', base64: 'aGVsbG8=' }).text).toContain('5');
+    expect(parseCellInput('42', 'integer', false, 'postgres')).toBe(42);
+    expect(parseCellInput('true', 'boolean', false, 'postgres')).toBe(true);
+    expect(parseCellInput('anything', 'text', true, 'sqlite')).toBeNull();
+    expect(parseCellInput('{"a":1}', 'jsonb', false, 'postgres')).toEqual({ a: 1 });
+  });
+});
+
+describe('DatabasePane UI', () => {
+  let host: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+    useStore.setState({ viewOnly: false, toasts: [] });
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('browses connections, filters, sorts, edits and displays 409 conflict warnings', async () => {
+    const mutateSpy = vi.spyOn(terms, 'mutate').mockImplementation(() => true);
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+      calls.push({ method, url, body });
+
+      if (url === '/api/p/databases/connections' && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            connections: [
+              {
+                id: 'db_0123456789abcdef',
+                name: 'Analytics PG',
+                engine: 'postgres',
+                host: '127.0.0.1',
+                port: 5432,
+                database: 'analytics',
+                username: 'app',
+                ssl: false,
+                hasPassword: true,
+                readOnly: false,
+                createdAt: '2026-01-01T00:00:00Z',
+                updatedAt: '2026-01-01T00:00:00Z',
+              },
+            ],
+            sessions: [],
+            maxSessions: 16,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/schema')) {
+        return new Response(
+          JSON.stringify({
+            engine: 'postgres',
+            database: 'analytics',
+            readOnly: false,
+            objects: [
+              {
+                schema: 'public',
+                name: 'users',
+                kind: 'table',
+                columns: [
+                  { name: 'id', type: 'integer', nullable: false, primaryKey: true },
+                  { name: 'name', type: 'text', nullable: false, primaryKey: false },
+                ],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes('/rows?') && method === 'GET') {
+        return new Response(
+          JSON.stringify({
+            columns: [
+              { name: 'id', type: 'integer', nullable: false, primaryKey: true },
+              { name: 'name', type: 'text', nullable: false, primaryKey: false },
+            ],
+            rows: [{ id: 1, name: 'Alice' }],
+            page: 1,
+            pageSize: 50,
+            total: 1,
+            hasMore: false,
+            primaryKeys: ['id'],
+            readOnly: false,
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/rows') && method === 'PATCH') {
+        return new Response(
+          JSON.stringify({
+            error: 'conflict',
+            message: 'row was modified concurrently',
+            current: { id: 1, name: 'Alice Remote' },
+          }),
+          { status: 409 },
+        );
+      }
+      return new Response('{}', { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await act(async () => {
+      root.render(
+        createElement(DatabasePane, {
+          m: 'm1',
+          pane: 'view:db1',
+          view: { id: 'db1', plugin: 'databases', kind: 'explorer', connId: 'db_0123456789abcdef' },
+          focused: true,
+        }),
+      );
+    });
+    await flush();
+
+    expect(host.textContent).toContain('Analytics PG');
+    // A connection's tools are named with it.
+    for (const k of ['databases.testNamed', 'databases.editNamed', 'databases.deleteNamed'] as const) {
+      expect(host.querySelector(`button[aria-label="${t(k, { name: 'Analytics PG' })}"]`)).not.toBeNull();
+    }
+    expect(host.textContent).toContain('public.users');
+    expect(host.textContent).toContain('Alice');
+
+    // Click column header to sort.
+    const nameSortBtn = [...host.querySelectorAll<HTMLButtonElement>('.db-th-btn')].find((b) => b.textContent?.includes('name'))!;
+    await act(async () => nameSortBtn.click());
+    await flush();
+    expect(calls.some((c) => c.url.includes('sort=') && decodeURIComponent(c.url).includes('"dir":"asc"'))).toBe(true);
+
+    // Edit row and trigger optimistic 409 conflict warning.
+    const editBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.edit')}"]`)!;
+    await act(async () => editBtn.click());
+    // The row's dialog is a portal to the body, over the whole window.
+    const nameInput = document.querySelector<HTMLInputElement>('#db-field-name')!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      setter.call(nameInput, 'Alice Local');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const editorForm = document.querySelector<HTMLFormElement>('.db-row-editor')!;
+    await act(async () => {
+      editorForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    // The conflict shows in the dialog, which stays open.
+    const alert = document.querySelector('.db-row-dialog .db-conflict');
+    expect(alert).not.toBeNull();
+    expect(alert?.textContent).toContain(t('databases.conflict.title'));
+    expect(alert?.textContent).toContain('Alice Remote');
+
+    // Selecting connection updates layout with connId only.
+    const connBtn = host.querySelector<HTMLElement>('.db-conn-row')!;
+    await act(async () => connBtn.click());
+    expect(mutateSpy).toHaveBeenCalled();
+  });
+
+  it('opens SQLite files read-only by default and requires explicit toggle to enable editing', async () => {
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+        calls.push({ method, url, body });
+
+        if (url.includes('/sqlite/schema')) {
+          return new Response(
+            JSON.stringify({
+              engine: 'sqlite',
+              database: 'app.sqlite3',
+              readOnly: true,
+              objects: [
+                {
+                  name: 'items',
+                  kind: 'table',
+                  columns: [
+                    { name: 'id', type: 'INTEGER', nullable: false, primaryKey: true },
+                    { name: 'title', type: 'TEXT', nullable: false, primaryKey: false },
+                  ],
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/sqlite/rows') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              columns: [
+                { name: 'id', type: 'INTEGER', nullable: false, primaryKey: true },
+                { name: 'title', type: 'TEXT', nullable: false, primaryKey: false },
+              ],
+              rows: [{ id: 1, title: 'One' }],
+              page: 1,
+              pageSize: 50,
+              total: 1,
+              hasMore: false,
+              primaryKeys: ['id'],
+              readOnly: true,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ inserted: 1, row: { id: 2, title: 'Two' } }), { status: 201 });
+      }),
+    );
+
+    await act(async () => {
+      root.render(
+        createElement(DatabasePane, {
+          m: 'm1',
+          pane: 'view:sq1',
+          view: { id: 'sq1', plugin: 'databases', kind: 'explorer', source: 'sqlite', path: '/data/app.sqlite3' },
+          focused: true,
+        }),
+      );
+    });
+    await flush();
+
+    // Default read-only: no Add Row or row edit buttons rendered.
+    expect(host.textContent).toContain('/data/app.sqlite3');
+    expect(host.textContent).toContain(t('databases.sqlite.readOnly'));
+    expect(host.querySelector(`button[aria-label="${t('databases.rows.edit')}"]`)).toBeNull();
+
+    // Explicitly toggle editing on.
+    const toggleBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+      b.textContent?.includes(t('databases.sqlite.enableEdit')),
+    )!;
+    await act(async () => toggleBtn.click());
+    await flush();
+
+    expect(host.textContent).toContain(t('databases.sqlite.editable'));
+    expect(host.querySelector(`button[aria-label="${t('databases.rows.edit')}"]`)).not.toBeNull();
+
+    // Insert a row and confirm allowWrite: true is sent.
+    const addBtn = [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes(t('databases.rows.add')))!;
+    await act(async () => addBtn.click());
+    const idInput = document.querySelector<HTMLInputElement>('#db-field-id')!;
+    const titleInput = document.querySelector<HTMLInputElement>('#db-field-title')!;
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setter.call(idInput, '2');
+      idInput.dispatchEvent(new Event('input', { bubbles: true }));
+      setter.call(titleInput, 'Two');
+      titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const form = document.querySelector<HTMLFormElement>('.db-row-editor')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+
+    const postCall = calls.find((c) => c.method === 'POST' && c.url.includes('/sqlite/rows'));
+    expect(postCall).toBeDefined();
+    expect(postCall?.body).toMatchObject({ path: '/data/app.sqlite3', table: 'items', allowWrite: true });
+  });
+});
+
+describe('database viewer model', () => {
+  const obj = (name: string, schema?: string): DbObject => ({ name, kind: 'table', ...(schema ? { schema } : {}) });
+
+  it('groups tables under their schema only when the database has several, filtering by name or schema', () => {
+    const one = [obj('users', 'public'), obj('orders', 'public')];
+    expect(groupObjects(one, '')).toEqual([{ objects: one }]);
+    expect(groupObjects([obj('a'), obj('b')], 'B')).toEqual([{ objects: [obj('b')] }]);
+    const many = [obj('users', 'public'), obj('events', 'analytics'), obj('orders', 'public')];
+    expect(groupObjects(many, '')).toEqual([
+      { schema: 'public', objects: [obj('users', 'public'), obj('orders', 'public')] },
+      { schema: 'analytics', objects: [obj('events', 'analytics')] },
+    ]);
+    expect(groupObjects(many, 'analy')).toEqual([{ schema: 'analytics', objects: [obj('events', 'analytics')] }]);
+    expect(groupObjects(many, 'nothing')).toEqual([]);
+  });
+
+  it('marks where the filter is in a name', () => {
+    expect(matchRanges('order_items', 'ITEM')).toEqual([[6, 10]]);
+    expect(matchRanges('orders', ' ')).toBeUndefined();
+    expect(matchRanges('orders', 'x')).toBeUndefined();
+  });
+
+  it('right-aligns the columns that hold numbers', () => {
+    const numeric = [
+      'integer',
+      'bigint',
+      'INT(11)',
+      'int4',
+      'smallserial',
+      'numeric(12,2)',
+      'double precision',
+      'REAL',
+      'float8',
+      'money',
+      'number',
+    ];
+    for (const type of numeric) expect(isNumericType(type), type).toBe(true);
+    const other = ['interval', 'point', 'text', 'character varying(255)', 'number | string', 'timestamp with time zone', 'jsonb'];
+    for (const type of other) expect(isNumericType(type), type).toBe(false);
+  });
+
+  it('marks NULL, binary values and documents', () => {
+    expect(cellKind(null)).toBe('null');
+    expect(cellKind(undefined)).toBe('null');
+    expect(cellKind(0)).toBe('value');
+    expect(cellKind('')).toBe('value');
+    expect(cellKind({ $oid: '507f1f77bcf86cd799439011' })).toBe('value');
+    expect(cellKind({ $type: 'bytes', base64: 'aGk=' })).toBe('bytes');
+    expect(cellKind({ a: 1 })).toBe('object');
+    expect(cellKind([1, 2])).toBe('object');
+  });
+
+  it('counts the rows a page shows and the pages', () => {
+    const rows = (n: number) => Array.from({ length: n }, () => ({}));
+    expect(rowRange({ page: 3, pageSize: 50, rows: rows(50), total: 1240 })).toEqual({ from: 101, to: 150, total: 1240 });
+    expect(rowRange({ page: 25, pageSize: 50, rows: rows(40), total: 1240 })).toEqual({ from: 1201, to: 1240, total: 1240 });
+    expect(rowRange({ page: 2, pageSize: 25, rows: rows(25), total: null })).toEqual({ from: 26, to: 50, total: null });
+    expect(rowRange({ page: 1, pageSize: 50, rows: [], total: 0 })).toEqual({ from: 0, to: 0, total: 0 });
+    expect(pageCount({ page: 1, pageSize: 50, total: 1240 })).toBe(25);
+    expect(pageCount({ page: 1, pageSize: 50, total: 0 })).toBe(1);
+    expect(pageCount({ page: 4, pageSize: 50, total: null })).toBe(4);
+  });
+
+  it('sends a new connection’s password once and keeps or clears an edited one', () => {
+    const form = { ...emptyForm(), name: ' Analytics ', host: ' db ', port: 'x', password: 's3cret', authSource: ' admin ' };
+    expect(createBody(form)).toEqual({
+      name: 'Analytics',
+      engine: 'postgres',
+      host: 'db',
+      port: 5432,
+      database: '',
+      username: '',
+      ssl: false,
+      readOnly: false,
+      authSource: 'admin',
+      password: 's3cret',
+    });
+    const saved = formFromSummary({
+      id: 'db_1',
+      name: 'A',
+      engine: 'mysql',
+      host: 'h',
+      port: 3307,
+      database: 'd',
+      username: 'u',
+      ssl: true,
+      hasPassword: true,
+      readOnly: true,
+      createdAt: '',
+      updatedAt: '',
+    });
+    expect(updateBody(saved)).not.toHaveProperty('password');
+    expect(updateBody(saved)).toMatchObject({ engine: 'mysql', port: 3307, ssl: true, readOnly: true });
+    expect(updateBody({ ...saved, password: 'new' })).toMatchObject({ password: 'new' });
+    expect(updateBody({ ...saved, clearPassword: true })).toMatchObject({ password: null });
+  });
+});
+
+describe('DatabasePane navigation and editing', () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  const columns = [
+    { name: 'id', type: 'integer', nullable: false, primaryKey: true },
+    { name: 'name', type: 'text', nullable: true, primaryKey: false },
+  ];
+
+  type Failure = { status: number; body: Record<string, unknown> };
+  const forbidden: Failure = { status: 403, body: { error: 'forbidden', message: 'permission denied for table users' } };
+
+  /** A PostgreSQL connection with two tables, whose rows are users' unless
+   * they fail (failRows), as the saved connections may (failConnections). */
+  function stubHub(opts: { failRows?: Failure; failConnections?: Failure; rows?: Record<string, unknown>[] } = {}) {
+    const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        calls.push({ method, url, body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined });
+        const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status });
+        if (url === '/api/p/databases/connections') {
+          if (opts.failConnections) return json(opts.failConnections.body, opts.failConnections.status);
+          return json({ connections: [], sessions: [], maxSessions: 16 });
+        }
+        if (url.endsWith('/schema'))
+          return json({
+            engine: 'postgres',
+            database: 'app',
+            readOnly: false,
+            objects: [
+              { schema: 'public', name: 'users', kind: 'table', columns },
+              { schema: 'public', name: 'orders', kind: 'table', columns },
+            ],
+          });
+        if (url.includes('/rows?')) {
+          if (opts.failRows) return json(opts.failRows.body, opts.failRows.status);
+          const rows = opts.rows ?? [{ id: 1, name: 'Alice' }];
+          return json({ columns, rows, page: 1, pageSize: 50, total: 1, hasMore: false, primaryKeys: ['id'], readOnly: false });
+        }
+        if (url.endsWith('/rows/delete-many'))
+          return json({ deleted: (JSON.parse(String(init?.body)) as { rows: unknown[] }).rows.length });
+        return json({ ok: true, updated: 1, deleted: 1 });
+      }),
+    );
+    return calls;
+  }
+
+  async function render(connId = 'db_0123456789abcdef') {
+    await act(async () => {
+      root.render(
+        createElement(DatabasePane, {
+          m: 'm1',
+          pane: 'view:db1',
+          view: { id: 'db1', plugin: 'databases', kind: 'explorer', ...(connId ? { connId } : {}) },
+          focused: true,
+        }),
+      );
+    });
+    await flush();
+  }
+
+  const tablesRead = (calls: Array<{ url: string }>) =>
+    calls.filter((c) => c.url.includes('/rows?')).map((c) => new URL(c.url, 'http://hub').searchParams.get('table'));
+
+  beforeEach(() => {
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+    useStore.setState({ viewOnly: false, toasts: [] });
+    vi.spyOn(terms, 'mutate').mockImplementation(() => true);
+    // What a pane kept of its table in its window (sessionStorage).
+    sessionStorage.clear();
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    savePref('databases.sidebar', true);
+    useDialog.setState({ current: undefined });
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('hides the sidebar and remembers it', async () => {
+    stubHub();
+    await render();
+    const side = host.querySelector<HTMLElement>('.db-side')!;
+    expect(side.hidden).toBe(false);
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.sidebar.hide')}"]`)!.click());
+    expect(side.hidden).toBe(true);
+    expect(loadPref('databases.sidebar', true)).toBe(false);
+    expect(host.querySelector(`button[aria-label="${t('databases.sidebar.show')}"]`)).not.toBeNull();
+  });
+
+  it('opens the next table from the keyboard', async () => {
+    const calls = stubHub();
+    await render();
+    expect(tablesRead(calls)).toEqual(['users']);
+    const tree = host.querySelector<HTMLElement>(`[role="tree"][aria-label="${t('databases.tables')}"]`)!;
+    const key = (k: string) => act(async () => void tree.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true })));
+    await act(async () => tree.focus());
+    await key('ArrowDown');
+    expect(tree.querySelector('.tree-row.cursor')?.getAttribute('data-id')).toBe('public.orders');
+    await key('Enter');
+    await flush();
+    expect(tablesRead(calls)).toEqual(['users', 'orders']);
+    expect(host.querySelector('.db-title')?.textContent).toBe('public.orders');
+  });
+
+  it('shows the table, page, filters and sort it showed when the pane comes back', async () => {
+    const calls = stubHub();
+    await render();
+    const tree = host.querySelector<HTMLElement>(`[role="tree"][aria-label="${t('databases.tables')}"]`)!;
+    await act(async () => tree.focus());
+    await act(async () => void tree.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })));
+    await act(async () => void tree.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    await flush();
+    const cell = host.querySelectorAll<HTMLElement>('.db-grid tbody td.db-td')[1]!;
+    await act(async () => cell.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })));
+    await act(async () =>
+      (useMenu.getState().menu?.entries ?? []).filter(isItem).find((e) => e.label === t('databases.rows.filterBy'))!.run!(),
+    );
+    await flush();
+    act(() => root.unmount());
+    root = createRoot(host);
+    calls.length = 0;
+    await render();
+    const read = calls.filter((c) => c.url.includes('/rows?')).map((c) => new URL(c.url, 'http://hub').searchParams);
+    expect(read[0]?.get('table')).toBe('orders');
+    expect(decodeURIComponent(read[0]!.toString())).toContain('"op":"eq","value":"Alice"');
+    useMenu.setState({ menu: undefined });
+  });
+
+  it('says why the rows could not be read instead of showing an empty table', async () => {
+    stubHub({ failRows: forbidden });
+    await render();
+    const grid = host.querySelector('.db-grid-wrap')!;
+    expect(grid.textContent).toContain(t('databases.error.forbidden'));
+    // The hub's message is the log's.
+    expect(grid.textContent).not.toContain('permission denied');
+    expect(grid.textContent).not.toContain(t('databases.rows.none'));
+    expect(grid.querySelector('[role="alert"] button')?.textContent).toBe(t('ui.retry'));
+  });
+
+  it('says a failure of the query by its code', async () => {
+    const detail = 'no such column: nickname';
+    stubHub({ failRows: { status: 400, body: { error: 'query_failed', message: `query_failed: ${detail}`, detail } } });
+    await render();
+    const text = host.querySelector('.db-grid-wrap')!.textContent;
+    expect(text).toContain(t('databases.error.query_failed'));
+    expect(text).not.toContain('query_failed:');
+  });
+
+  it('says why the saved connections could not be read, and reads them again', async () => {
+    const calls = stubHub({
+      failConnections: { status: 500, body: { error: 'credential_corrupt', message: 'malformed sealed credential' } },
+    });
+    await render('');
+    const main = host.querySelector('.db-main')!;
+    expect(main.textContent).toContain(t('error.credential_corrupt'));
+    expect(main.textContent).not.toContain('malformed');
+    expect(host.querySelector('.db-side-error')?.textContent).toBe(t('error.credential_corrupt'));
+    const reads = () => calls.filter((c) => c.url === '/api/p/databases/connections').length;
+    const before = reads();
+    await act(async () => main.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
+    await flush();
+    expect(reads()).toBe(before + 1);
+  });
+
+  it('aligns numbers and sets a value to NULL in the row dialog', async () => {
+    const calls = stubHub();
+    await render();
+    expect(host.querySelector('.db-grid tbody td.db-td')!.className).toContain('num');
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.edit')}"]`)!.click());
+    const toggle = document.querySelector<HTMLButtonElement>(`.db-row-dialog button[aria-label="${t('databases.rows.setNull')}"]`)!;
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(document.querySelector<HTMLInputElement>('#db-field-name')!.disabled).toBe(true);
+    await act(async () => {
+      document.querySelector('.db-row-editor')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(calls.find((c) => c.method === 'PATCH')?.body).toMatchObject({ table: 'users', key: { id: 1 }, changes: { name: null } });
+    expect(document.querySelector('.db-row-dialog')).toBeNull();
+  });
+
+  it('asks before Escape or Close drops what was typed in the row dialog; its Cancel button does not', async () => {
+    stubHub();
+    await render();
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.edit')}"]`)!.click());
+    const dialog = () => document.querySelector<HTMLElement>('.db-row-dialog');
+    const escape = () =>
+      act(async () => dialog()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    // Nothing typed: Escape closes it.
+    await escape();
+    expect(dialog()).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.edit')}"]`)!.click());
+    const input = document.querySelector<HTMLInputElement>('#db-field-name')!;
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      set.call(input, 'Bob');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await escape();
+    const ask = useDialog.getState().current;
+    expect(ask).toMatchObject({ kind: 'confirm', title: t('databases.discardTitle') });
+    await act(async () => {
+      if (ask?.kind === 'confirm') ask.resolve(false);
+    });
+    expect(dialog()).not.toBeNull();
+    // Cancel, said on purpose, closes it.
+    await act(async () =>
+      [...dialog()!.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t('databases.cancel'))!.click(),
+    );
+    expect(dialog()).toBeNull();
+  });
+
+  it('asks with the app’s dialog before deleting a row', async () => {
+    const calls = stubHub();
+    await render();
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.delete')}"]`)!.click());
+    const ask = useDialog.getState().current;
+    expect(ask).toMatchObject({
+      kind: 'confirm',
+      title: t('databases.rows.delete'),
+      danger: true,
+      // Which row: by its key's values.
+      message: t('databases.rows.deleteConfirmKey', { key: 'id = 1', table: 'public.users' }),
+    });
+    expect(calls.some((c) => c.url.endsWith('/rows/delete'))).toBe(false);
+    await act(async () => {
+      if (ask?.kind === 'confirm') ask.resolve(true);
+    });
+    await flush();
+    const del = calls.find((c) => c.url.endsWith('/rows/delete'));
+    expect(del?.body).toMatchObject({ table: 'users', key: { id: 1 }, original: { id: 1, name: 'Alice' } });
+  });
+
+  describe('rows selected together', () => {
+    const three = [
+      { id: 1, name: 'Alice' },
+      { id: 2, name: 'Bob' },
+      { id: 3, name: 'Carol' },
+    ];
+    const mod = isMac ? { metaKey: true } : { ctrlKey: true };
+    const gutter = (i: number) => host.querySelectorAll<HTMLElement>('.db-grid tbody td.db-gutter')[i]!;
+    const click = (el: HTMLElement, init: MouseEventInit = {}) =>
+      act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init })));
+    const picked = () => [...host.querySelectorAll('.db-grid tbody tr')].map((tr) => tr.getAttribute('aria-selected') === 'true');
+    const items = () => (useMenu.getState().menu?.entries ?? []).filter(isItem);
+
+    it('selects by the rows’ numbers: alone, a range with Shift, one more with ⌘/Ctrl; a cell’s plain click ends it', async () => {
+      stubHub({ rows: three });
+      await render();
+      await click(gutter(0));
+      expect(picked()).toEqual([true, false, false]);
+      // One row alone shows no bar: its own buttons act on it.
+      expect(host.querySelector('.db-selection')).toBeNull();
+      await click(gutter(2), { shiftKey: true });
+      expect(picked()).toEqual([true, true, true]);
+      expect(host.querySelector('.db-selection')?.textContent).toContain(t('ui.selection.count', { n: 3 }));
+      await click(gutter(1), mod);
+      expect(picked()).toEqual([true, false, true]);
+      // A cell's click with ⌘/Ctrl selects too; without, it ends the selection.
+      await click(host.querySelectorAll<HTMLElement>('.db-grid tbody tr')[1]!.querySelector<HTMLElement>('td.db-td')!, mod);
+      expect(picked()).toEqual([true, true, true]);
+      await click(host.querySelector<HTMLElement>('.db-grid tbody td.db-td')!);
+      expect(picked()).toEqual([false, false, false]);
+    });
+
+    it('keeps the row at the keyboard in view below the header that stays at the top', async () => {
+      stubHub({ rows: three });
+      await render();
+      const wrap = host.querySelector<HTMLElement>('.db-grid-wrap')!;
+      const rect = (top: number, height: number) =>
+        ({ top, left: 0, right: 400, bottom: top + height, width: 400, height, x: 0, y: top, toJSON() {} }) as DOMRect;
+      // A 70 px view: a 30 px header, rows 20 px high below it.
+      Object.defineProperty(wrap, 'clientHeight', { value: 70 });
+      wrap.getBoundingClientRect = () => rect(0, 70);
+      host.querySelector<HTMLElement>('.db-grid thead')!.getBoundingClientRect = () => rect(0, 30);
+      host.querySelectorAll<HTMLElement>('.db-grid tbody tr').forEach((tr, i) => {
+        tr.getBoundingClientRect = () => rect(30 + i * 20 - wrap.scrollTop, 20);
+      });
+      const key = (k: string) =>
+        act(async () => void wrap.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })));
+      await click(gutter(0));
+      await key('ArrowDown');
+      expect(wrap.scrollTop).toBe(0);
+      await key('ArrowDown');
+      expect(wrap.scrollTop).toBe(20);
+      await key('ArrowUp');
+      expect(wrap.scrollTop).toBe(20);
+      // The first row is under the header at 20: not shown.
+      await key('ArrowUp');
+      expect(wrap.scrollTop).toBe(0);
+    });
+
+    it('takes every row of the page with ⌘/Ctrl+A and drops them with Escape', async () => {
+      stubHub({ rows: three });
+      await render();
+      const wrap = host.querySelector<HTMLElement>('.db-grid-wrap')!;
+      const key = (k: string, init: KeyboardEventInit = {}) =>
+        act(async () => void wrap.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init })));
+      await key('a', mod);
+      expect(picked()).toEqual([true, true, true]);
+      await key('Escape');
+      expect(picked()).toEqual([false, false, false]);
+    });
+
+    it('sweeps over the rows dragged down their numbers', async () => {
+      stubHub({ rows: three });
+      await render();
+      vi.stubGlobal('requestAnimationFrame', () => 1);
+      vi.stubGlobal('cancelAnimationFrame', () => {});
+      const wrap = host.querySelector<HTMLElement>('.db-grid-wrap')!;
+      Object.defineProperty(wrap, 'clientWidth', { value: 400 });
+      Object.defineProperty(wrap, 'clientHeight', { value: 400 });
+      wrap.getBoundingClientRect = () => ({ top: 0, left: 0, right: 400, bottom: 400, width: 400, height: 400, x: 0, y: 0, toJSON() {} });
+      // Rows 20 px high below a 30 px header.
+      host.querySelectorAll<HTMLElement>('.db-grid tbody tr').forEach((tr, i) => {
+        const top = 30 + i * 20;
+        tr.getBoundingClientRect = () => ({
+          top,
+          left: 0,
+          right: 400,
+          bottom: top + 20,
+          width: 400,
+          height: 20,
+          x: 0,
+          y: top,
+          toJSON() {},
+        });
+      });
+      const pointer = (el: EventTarget, type: string, y: number) =>
+        act(
+          async () => void el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: 5, clientY: y })),
+        );
+      await pointer(gutter(0), 'pointerdown', 35);
+      await pointer(window, 'pointermove', 55);
+      await pointer(window, 'pointermove', 60);
+      await pointer(window, 'pointerup', 60);
+      expect(picked()).toEqual([true, true, false]);
+    });
+
+    it('acts on all of them from a row’s menu, and deletes them after one question that names them', async () => {
+      const writeText = vi.fn(() => Promise.resolve());
+      Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+      useMenu.setState({ menu: undefined });
+      const calls = stubHub({ rows: three });
+      await render();
+      await click(gutter(0));
+      await click(gutter(1), { shiftKey: true });
+      await act(async () =>
+        host
+          .querySelectorAll<HTMLElement>('.db-grid tbody td.db-td')[3]!
+          .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })),
+      );
+      expect(items().map((e) => e.label)).toEqual([
+        t('databases.rows.copyCell'),
+        t('databases.rows.filterBy'),
+        t('databases.rows.filterOut'),
+        t('databases.rows.copyRowsTsv', { n: 2 }),
+        t('databases.rows.copyRowsJson', { n: 2 }),
+        t('databases.rows.copyRowsInsert', { n: 2 }),
+        t('databases.rows.deleteN', { n: 2 }),
+      ]);
+      await act(async () => items().find((e) => e.label === t('databases.rows.copyRowsTsv', { n: 2 }))!.run!());
+      expect(writeText).toHaveBeenLastCalledWith('id\tname\n1\tAlice\n2\tBob');
+      // A right click on a row outside the selection is that row's menu.
+      await act(async () =>
+        gutter(2).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })),
+      );
+      expect(items().map((e) => e.label)).toContain(t('databases.rows.delete'));
+      expect(picked()).toEqual([false, false, true]);
+
+      await click(gutter(0), { shiftKey: true });
+      await act(async () => host.querySelector<HTMLButtonElement>('.db-selection button.danger')!.click());
+      const ask = useDialog.getState().current;
+      expect(ask).toMatchObject({
+        kind: 'confirm',
+        danger: true,
+        title: t('databases.rows.deleteManyTitle', { n: 3, table: 'public.users' }),
+        message: t('databases.rows.deleteManyMessage', { n: 3, table: 'public.users', keys: 'id = 1; id = 2; id = 3' }),
+      });
+      expect(calls.some((c) => c.url.endsWith('/rows/delete-many'))).toBe(false);
+      await act(async () => {
+        if (ask?.kind === 'confirm') ask.resolve(true);
+      });
+      await flush();
+      const del = calls.filter((c) => c.url.endsWith('/rows/delete-many'));
+      expect(del).toHaveLength(1);
+      expect(del[0]!.body).toEqual({
+        schema: 'public',
+        table: 'users',
+        rows: three.map((r) => ({ key: { id: r.id }, original: r })),
+      });
+      expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('databases.rows.deletedN', { n: 3 }));
+      useMenu.setState({ menu: undefined });
+    });
+
+    it('keeps a double click on a row for its editor', async () => {
+      stubHub({ rows: three });
+      await render();
+      await act(async () =>
+        host
+          .querySelectorAll('.db-grid tbody tr')[1]!
+          .querySelector('td.db-td')!
+          .dispatchEvent(new MouseEvent('dblclick', { bubbles: true })),
+      );
+      expect(document.querySelector<HTMLInputElement>('#db-field-name')?.value).toBe('Bob');
+    });
+
+    it('copies rows as tab-separated values, JSON and INSERT statements of the engine', () => {
+      const cols = [
+        { name: 'id', type: 'integer', nullable: false, primaryKey: true },
+        { name: 'note', type: 'text', nullable: true, primaryKey: false },
+        { name: 'raw', type: 'bytea', nullable: true, primaryKey: false },
+      ];
+      const rows = [
+        { id: 1, note: 'it\'s\ta "tab"', raw: { $type: 'bytes', base64: 'AQI=' } },
+        { id: 2, note: null, raw: null },
+      ];
+      expect(formatRowsTsv(rows, cols)).toBe('id\tnote\traw\n1\t"it\'s\ta ""tab"""\tAQI=\n2\t\t');
+      expect(JSON.parse(formatRowsJson(rows, cols))).toEqual(rows);
+      expect(formatRowsInsert(rows, cols, { table: 'notes', schema: 'public', engine: 'postgres' })).toBe(
+        `INSERT INTO "public"."notes" ("id", "note", "raw") VALUES (1, 'it''s\ta "tab"', '\\x0102');\n` +
+          `INSERT INTO "public"."notes" ("id", "note", "raw") VALUES (2, NULL, NULL);`,
+      );
+      expect(formatRowsInsert([{ id: 1, note: 'a\\b', raw: null }], cols, { table: 'notes', engine: 'mysql' })).toBe(
+        "INSERT INTO `notes` (`id`, `note`, `raw`) VALUES (1, 'a\\\\b', NULL);",
+      );
+      // A SQLite table's synthetic rowid is no column an INSERT names.
+      const rowid = [
+        { name: '__rowid__', type: 'integer', nullable: false, primaryKey: true },
+        { name: 'v', type: 'boolean', nullable: true, primaryKey: false },
+      ];
+      expect(formatRowsInsert([{ __rowid__: 7, v: true }], rowid, { table: 't', engine: 'sqlite' })).toBe(
+        'INSERT INTO "t" ("v") VALUES (1);',
+      );
+      expect(formatRowsInsert(rows, cols, { table: 'c', engine: 'mongodb' })).toBeUndefined();
+    });
+  });
+
+  it('opens a cell context menu with Copy Cell, Copy Row (JSON) and Copy Row (CSV)', async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    useMenu.setState({ menu: undefined });
+    stubHub();
+    await render();
+
+    const cells = host.querySelectorAll<HTMLElement>('.db-grid tbody td.db-td');
+    expect(cells.length).toBeGreaterThanOrEqual(2);
+    // Right-click the "Alice" cell.
+    await act(async () => {
+      cells[1]!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }));
+    });
+    const entries = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(entries.map((e) => e.label)).toEqual([
+      t('databases.rows.copyCell'),
+      t('databases.rows.filterBy'),
+      t('databases.rows.filterOut'),
+      t('databases.rows.copyRowJson'),
+      t('databases.rows.copyRowCsv'),
+      t('databases.rows.edit'),
+      t('databases.rows.delete'),
+    ]);
+    const item = (label: string) => entries.find((e) => e.label === t(label as 'databases.rows.copyCell'))!;
+
+    await act(async () => item('databases.rows.copyCell').run!());
+    expect(writeText).toHaveBeenLastCalledWith('Alice');
+    expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('databases.rows.copiedCell'));
+
+    await act(async () => item('databases.rows.copyRowJson').run!());
+    expect(writeText).toHaveBeenLastCalledWith(JSON.stringify({ id: 1, name: 'Alice' }, null, 2));
+    expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('databases.rows.copiedRowJson'));
+
+    await act(async () => item('databases.rows.copyRowCsv').run!());
+    expect(writeText).toHaveBeenLastCalledWith('1,Alice');
+    expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('databases.rows.copiedRowCsv'));
+
+    // Pure serialization helpers handle NULL, ObjectId, bytes, JSON objects, and RFC 4180 CSV escaping.
+    const cols = [
+      { name: 'id', type: 'integer', nullable: false, primaryKey: true },
+      { name: 'note', type: 'text', nullable: true, primaryKey: false },
+      { name: 'meta', type: 'jsonb', nullable: true, primaryKey: false },
+      { name: 'raw', type: 'bytea', nullable: true, primaryKey: false },
+      { name: 'oid', type: 'objectid', nullable: true, primaryKey: false },
+    ];
+    const row = {
+      id: 7,
+      note: 'Hello, "world"\nline2',
+      meta: { ok: true },
+      raw: { $type: 'bytes', base64: 'aGVsbG8=' },
+      oid: { $oid: '507f1f77bcf86cd799439011' },
+    };
+    expect(formatCellCopy(null)).toBe(t('databases.rows.null'));
+    expect(formatCellCopy(row.raw)).toBe('aGVsbG8=');
+    expect(formatCellCopy(row.oid)).toBe('507f1f77bcf86cd799439011');
+    expect(formatRowCsv(row, cols)).toBe('7,"Hello, ""world""\nline2","{""ok"":true}",aGVsbG8=,507f1f77bcf86cd799439011');
+    expect(formatRowCsv({ id: 1, note: null, meta: undefined, raw: null, oid: null }, cols)).toBe('1,,,,');
+    expect(JSON.parse(formatRowJson(row, cols))).toEqual(row);
+
+    // Filter by This Value: the rows are read again with that filter.
+    const calls = stubHub();
+    await act(async () => item('databases.rows.filterBy').run!());
+    await flush();
+    const read = decodeURIComponent(calls.filter((c) => c.url.includes('/rows?')).at(-1)!.url);
+    expect(read).toContain('"column":"name","op":"eq","value":"Alice"');
+    useMenu.setState({ menu: undefined });
+  });
+});

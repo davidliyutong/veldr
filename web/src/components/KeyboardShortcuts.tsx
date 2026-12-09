@@ -2,8 +2,12 @@
 // with the keys in effect on this platform, grouped by section, where they
 // come from (default or the user's) and conflicts. Double-clicking a row (or
 // its menu's Change) records keys that replace its own; + records one more;
-// × removes a key; reset returns to the defaults. The search matches
-// commands, ids and key names, or the keys pressed while "record keys" is on.
+// × removes a key; reset returns to the defaults. A command held down
+// (push-to-talk) also records a modifier held alone or tapped twice. The
+// search matches commands, ids and key names, or the keys pressed while
+// "record keys" is on. While a recorder or that search has the keyboard,
+// keys are being recorded (keymap.ts recordKeys): push-to-talk leaves them
+// to it.
 // Changes replace the user's rules (PUT /api/keybindings), which the hub
 // turns into the bindings of every platform. Only the rows in view of the
 // settings' scrolling page are drawn (useTableWindow).
@@ -11,10 +15,24 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { AlertTriangle, Keyboard, Plus, RotateCcw, X } from 'lucide-react';
 import { hasMessage, t } from '../i18n';
-import { commandLabel, commandShown } from '../keymap';
-import { altOnly, keyLabel, MAX_STROKES, strokeOf, tryNormalize, KeyError, normalizeKeys } from '../keys';
+import { bindingLabel, commandLabel, commandShown, recordKeys } from '../keymap';
+import {
+  altOnly,
+  GESTURE_DOUBLE_MS,
+  gestureOf,
+  keyLabel,
+  MAX_STROKES,
+  modifierOfKey,
+  strokeOf,
+  tryNormalize,
+  KeyError,
+  normalizeKeys,
+  type Modifier,
+} from '../keys';
 import { keysOf, resetRules, rulesFor, saveUserRules, useKeys, type Conflict } from '../keybindings';
 import { openMenu, type MenuEntry } from '../contextMenu';
+import { confirmDialog } from '../dialog';
+import { copyWithFeedback, undoToast } from '../ui';
 import { rowOffsets, visibleRows } from '../lib/windowed';
 
 function sectionLabel(id: string): string {
@@ -52,7 +70,7 @@ export function conflictsOf(conflicts: Conflict[], command: string, key: string)
 /** Whether a command matches a search of words: its label, id or keys. */
 export function commandMatches(label: string, id: string, keys: string[], q: string): boolean {
   const words = q.toLowerCase().split(/\s+/).filter(Boolean);
-  const text = [label, id, ...keys.map((k) => keyLabel(k)), ...keys].join(' ').toLowerCase();
+  const text = [label, id, ...keys.map((k) => bindingLabel(k)), ...keys].join(' ').toLowerCase();
   return words.every((w) => text.includes(w));
 }
 
@@ -139,27 +157,61 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
   );
   const table = useRef<HTMLDivElement>(null);
   const win = useTableWindow(table, entries, !!recording);
+  const held = useMemo(() => new Set(k.commands.filter((c) => c.gestures).map((c) => c.id)), [k.commands]);
   if (embedded && commands.length === 0) return null;
   const save = async (rules: Parameters<typeof saveUserRules>[0]) => {
     setError(undefined);
     const err = await saveUserRules(rules);
     if (err) setError(err);
+    return !err;
+  };
+  /** Takes keys away at once, with Undo that puts the rules back as they were. */
+  const saveWithUndo = async (rules: Parameters<typeof saveUserRules>[0], done: string) => {
+    const before = k.user;
+    if (!(await save(rules))) return;
+    undoToast(done, async () => {
+      const err = await saveUserRules(before);
+      if (err) throw new Error(err);
+    });
+  };
+  /** Every rule of the user's, after a question naming how many are lost. */
+  const resetAll = async () => {
+    const ok = await confirmDialog({
+      title: t('keys.resetAllTitle'),
+      message: t('keys.resetAllConfirm', { n: k.user.length }),
+      confirm: t('keys.resetAll'),
+      danger: true,
+    });
+    if (ok) void saveWithUndo([], t('keys.resetAllDone'));
   };
   const changed = (id: string) => k.user.some((r) => r.command === id || r.command === `-${id}`);
   const menu = (id: string, keys: string[]): MenuEntry[] => [
     { label: t('keys.change'), disabled: viewOnly, run: () => setRecording({ command: id, replace: true }) },
     { label: t('keys.add'), disabled: viewOnly, run: () => setRecording({ command: id, replace: false }) },
-    { label: t('keys.removeAll'), disabled: viewOnly || keys.length === 0, run: () => void save(rulesFor(k.user, k.defaults, id, [])) },
-    { label: t('keys.reset'), disabled: viewOnly || !changed(id), run: () => void save(resetRules(k.user, id)) },
+    {
+      label: t('keys.removeAll'),
+      disabled: viewOnly || keys.length === 0,
+      run: () => void saveWithUndo(rulesFor(k.user, k.defaults, id, []), t('keys.removedAll', { command: commandLabel(id) })),
+    },
+    {
+      label: t('keys.reset'),
+      disabled: viewOnly || !changed(id),
+      run: () => void saveWithUndo(resetRules(k.user, id), t('keys.resetDone', { command: commandLabel(id) })),
+    },
     'sep',
-    { label: t('keys.copyId'), run: () => void navigator.clipboard?.writeText(id).catch(() => {}) },
+    { label: t('keys.copyId'), run: () => void copyWithFeedback(id) },
   ];
 
   return (
-    <section className="settings-section keys-page">
+    <section className="settings-section">
       {embedded ? <h3>{t('settings.section.keyboard')}</h3> : <h2 className="settings-page-title">{t('settings.section.keyboard')}</h2>}
       {!embedded && (
         <div className="keys-toolbar">
+          {!viewOnly && k.user.length > 0 && (
+            <button type="button" className="sm" data-keys-reset-all="" onClick={() => void resetAll()}>
+              {t('keys.resetAll')}
+            </button>
+          )}
           <span className="spacer" />
           <KeySearch
             active={byKeys}
@@ -219,7 +271,7 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
               }
               onContextMenu={(e) => openMenu(e, menu(c.id, keys))}
             >
-              <span className="keys-label ellipsis" role="cell">
+              <span className="ellipsis" role="cell">
                 {commandLabel(c.id)}
               </span>
               <span className="keys-keys" role="cell">
@@ -234,19 +286,20 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
                             <AlertTriangle />
                           </span>
                         )}
-                        <kbd>{keyLabel(key)}</kbd>
+                        <kbd>{bindingLabel(key)}</kbd>
                         {!viewOnly && (
                           <button
                             className="icon key-remove"
                             title={t('keys.remove')}
                             onClick={() =>
-                              void save(
+                              void saveWithUndo(
                                 rulesFor(
                                   k.user,
                                   k.defaults,
                                   c.id,
                                   keys.filter((x) => x !== key),
                                 ),
+                                t('keys.removedKey', { key: bindingLabel(key), command: commandLabel(c.id) }),
                               )
                             }
                           >
@@ -258,6 +311,7 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
                   })}
                 {rec ? (
                   <Recorder
+                    gestures={held.has(c.id)}
                     onDone={(seq) => {
                       setRecording(undefined);
                       if (!seq) return;
@@ -276,7 +330,11 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
               <span className="keys-source muted small" role="cell">
                 {user ? t('keys.sourceUser') : keys.length ? t('keys.sourceDefault') : ''}
                 {!viewOnly && user && (
-                  <button className="icon" title={t('keys.reset')} onClick={() => void save(resetRules(k.user, c.id))}>
+                  <button
+                    className="icon"
+                    title={t('keys.reset')}
+                    onClick={() => void saveWithUndo(resetRules(k.user, c.id), t('keys.resetDone', { command: commandLabel(c.id) }))}
+                  >
                     <RotateCcw />
                   </button>
                 )}
@@ -306,8 +364,16 @@ function KeySearch({
   onPress(seq: string | undefined): void;
 }) {
   const field = useRef<HTMLSpanElement>(null);
+  // Keys are recorded while the field has the keyboard.
+  const recording = useRef<() => void>(undefined);
+  const endRecording = () => {
+    recording.current?.();
+    recording.current = undefined;
+  };
+  useEffect(() => endRecording, []);
   useEffect(() => {
     if (active) field.current?.focus();
+    else endRecording();
   }, [active]);
   return (
     <span className="key-search">
@@ -321,6 +387,11 @@ function KeySearch({
           tabIndex={0}
           role="textbox"
           aria-label={t('keys.searchByKeys')}
+          onFocus={() => {
+            endRecording();
+            recording.current = recordKeys();
+          }}
+          onBlur={endRecording}
           onKeyDown={(e) => {
             e.preventDefault();
             e.stopPropagation();
@@ -339,21 +410,37 @@ function KeySearch({
   );
 }
 
+/** The modifier a key press is when it is pressed alone, else undefined. */
+function aloneModifier(e: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean }): Modifier | undefined {
+  const mod = modifierOfKey(e.key);
+  const others = [e.metaKey && 'cmd', e.ctrlKey && 'ctrl', e.altKey && 'alt', e.shiftKey && 'shift'].filter((m) => m && m !== mod);
+  return others.length === 0 ? mod : undefined;
+}
+
 /** Records a key sequence: strokes as they are pressed, Enter to keep it,
- * Escape (or leaving the field) to cancel. Every key is cancelled, so in the
- * desktop app its menu (Cmd+Q included) does not act on it. */
-function Recorder({ onDone }: { onDone(seq?: string): void }) {
+ * Escape (or leaving the field) to cancel. With gestures, a modifier pressed
+ * and let go alone records it held ("alt"), and once more soon after,
+ * tapped twice ("alt alt"). Every key is cancelled, so in the desktop app
+ * its menu (Cmd+Q included) does not act on it; while it is open keys are
+ * being recorded (recordKeys), so push-to-talk neither takes a bound key
+ * nor starts on a modifier held or tapped twice. */
+export function Recorder({ onDone, gestures }: { onDone(seq?: string): void; gestures?: boolean }) {
   const [strokes, setStrokes] = useState<string[]>([]);
   const field = useRef<HTMLSpanElement>(null);
   const done = useRef(onDone);
   done.current = onDone;
+  // The modifier down alone, and when the last one alone was let go.
+  const lone = useRef<{ mod: Modifier; at: number } | undefined>(undefined);
+  const lastTap = useRef<{ mod: Modifier; at: number } | undefined>(undefined);
   const seq = strokes.join(' ');
   const error = strokes.length ? recordError(seq) : undefined;
-  const add = (stroke: string) => setStrokes((s) => (s.length >= MAX_STROKES ? [stroke] : [...s, stroke]));
+  // A stroke after a gesture starts again: a gesture goes with no other key.
+  const add = (stroke: string) => setStrokes((s) => (s.length >= MAX_STROKES || gestureOf(s.join(' ')) ? [stroke] : [...s, stroke]));
 
   useEffect(() => {
     field.current?.focus();
   }, []);
+  useEffect(() => recordKeys(), []);
 
   return (
     <span
@@ -363,10 +450,28 @@ function Recorder({ onDone }: { onDone(seq?: string): void }) {
       role="textbox"
       aria-label={t('keys.record')}
       onBlur={() => done.current()}
+      onKeyUp={(e) => {
+        if (!gestures) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const l = lone.current;
+        lone.current = undefined;
+        const mod = modifierOfKey(e.key);
+        if (!l || l.mod !== mod) return;
+        const tap = lastTap.current;
+        const twice = seq === mod && tap?.mod === mod && l.at - tap.at <= GESTURE_DOUBLE_MS;
+        lastTap.current = { mod, at: Date.now() };
+        setStrokes(twice ? [mod, mod] : [mod]);
+      }}
       onKeyDown={(e) => {
         e.preventDefault();
         e.stopPropagation();
         e.nativeEvent.stopImmediatePropagation();
+        if (gestures && !e.repeat) {
+          const mod = aloneModifier(e);
+          lone.current = mod ? { mod, at: Date.now() } : undefined;
+          if (!mod) lastTap.current = undefined;
+        }
         const plain = !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey;
         if (plain && e.key === 'Escape') return done.current();
         if (plain && e.key === 'Enter' && strokes.length) {
@@ -378,7 +483,7 @@ function Recorder({ onDone }: { onDone(seq?: string): void }) {
         if (stroke) add(stroke);
       }}
     >
-      {strokes.length ? keyLabel(seq) : t('keys.press')}
+      {strokes.length ? bindingLabel(seq) : t(gestures ? 'keys.pressGesture' : 'keys.press')}
       {error && <span className="error small"> · {error}</span>}
       {!error && strokes.length > 0 && altOnly(strokes[0]) && <span className="muted small"> · {t('keys.altOnly')}</span>}
     </span>

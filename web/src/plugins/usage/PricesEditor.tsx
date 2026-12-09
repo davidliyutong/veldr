@@ -9,6 +9,7 @@
 // price (no discount); cache write left empty costs the input price, as
 // the built-in table's entries without one. The models the spend found
 // without a price are offered as rows to add.
+import { undoToast } from '../../ui/toast';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, X } from 'lucide-react';
 import { t, type MessageKey } from '../../i18n';
@@ -117,10 +118,18 @@ export function PricesEditor({ value, disabled, onChange }: SettingControlProps)
     setTried(false);
     setRows((rs) => [...rs, { ...EMPTY, model }]);
   };
+  // At once, with Undo that puts the row back where it was.
   const remove = (i: number) => {
+    const before = rows;
+    const gone = rows[i];
     const next = rows.filter((_, j) => j !== i);
     setRows(next);
     save(next);
+    if (gone?.model.trim())
+      undoToast(t('usage.prices.removed', { model: gone.model.trim() }), () => {
+        setRows(before);
+        save(before);
+      });
   };
 
   // The models the spend found without a price, not in a row yet.

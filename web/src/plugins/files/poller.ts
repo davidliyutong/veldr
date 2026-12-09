@@ -4,29 +4,13 @@
 // failure the wait doubles (up to MAX_BACKOFF_MS) until one succeeds.
 // Nothing runs while the page is hidden.
 
+import { startVisiblePolling } from '../../lib/scheduler';
+
 /** The longest wait between polls after failures. */
 export const MAX_BACKOFF_MS = 60_000;
 
 /** Runs poll every ms (more after failures, a rejected promise) while the
  * page is visible, one run at a time; returns the function that stops it. */
 export function startPolling(ms: number, poll: () => Promise<unknown>): () => void {
-  let stopped = false;
-  let wait = ms;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const tick = async () => {
-    if (document.visibilityState === 'visible') {
-      try {
-        await poll();
-        wait = ms;
-      } catch {
-        wait = Math.min(wait * 2, Math.max(ms, MAX_BACKOFF_MS));
-      }
-    }
-    if (!stopped) timer = setTimeout(tick, wait);
-  };
-  timer = setTimeout(tick, ms);
-  return () => {
-    stopped = true;
-    clearTimeout(timer);
-  };
+  return startVisiblePolling(ms, poll, { maxBackoffMs: MAX_BACKOFF_MS, immediate: false, runOnShow: true });
 }

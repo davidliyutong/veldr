@@ -1,19 +1,22 @@
 // The AI provider registry as the hub's routes show it
 // (backend/features/providers/types.ts; docs/features/44-ai-providers.md).
 
-export type ProviderType = 'openai' | 'anthropic' | 'openai-compatible' | 'agent' | 'local';
-export type ApiType = 'openai' | 'anthropic' | 'openai-compatible';
-export type AgentKind = 'claude' | 'codex' | 'agy' | 'kimi' | 'grok';
+export type ProviderType = 'openai' | 'anthropic' | 'gemini' | 'openai-compatible' | 'agent' | 'local';
+export type ApiType = 'openai' | 'anthropic' | 'gemini' | 'openai-compatible';
+/** A coding agent's kind (conversation/kinds.ts, the registry's agents
+ * with a chat); an agent entry's id is its kind. */
+export type AgentKind = string;
 export type FimStyle = 'completions-suffix' | 'mistral-fim';
 export type Capability = 'text' | 'fim' | 'speech' | `chat:${AgentKind}`;
 
-export const API_TYPES: readonly ApiType[] = ['openai', 'anthropic', 'openai-compatible'];
+export const API_TYPES: readonly ApiType[] = ['openai', 'anthropic', 'gemini', 'openai-compatible'];
 export const FIM_STYLES: readonly FimStyle[] = ['completions-suffix', 'mistral-fim'];
 export const isApiType = (t: string): t is ApiType => (API_TYPES as readonly string[]).includes(t);
 
-export const DEFAULT_BASE_URLS: Record<'openai' | 'anthropic', string> = {
+export const DEFAULT_BASE_URLS: Record<'openai' | 'anthropic' | 'gemini', string> = {
   openai: 'https://api.openai.com/v1',
   anthropic: 'https://api.anthropic.com/v1',
+  gemini: 'https://generativelanguage.googleapis.com/v1beta',
 };
 
 export interface EntryStatus {
@@ -74,13 +77,17 @@ export interface ModelList {
   fetchedAt?: string;
 }
 
-/** What a provider failure's answer carries (backend errors.ts). */
-export interface ProviderErrorDetail {
-  provider?: string;
+/** Which entry and model a provider's failure is of, and how its endpoint
+ * answered: the answer's provider (backend/features/providers/errors.ts
+ * ProviderInfo); what the endpoint said is the failure's detail. */
+export interface ProviderInfo {
+  /** The registry entry's id. */
+  id?: string;
   model?: string;
+  /** The endpoint's HTTP status. */
   status?: number;
-  upstreamCode?: string;
-  message?: string;
+  /** The endpoint's own error code or type. */
+  code?: string;
 }
 
 /** The model a chat starts with when it is the one chosen last. */

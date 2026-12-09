@@ -56,6 +56,23 @@ for (const [what, dir, get] of [
   });
 }
 
+// A node on musl gets musl's encoder, never glibc's.
+test("the video encoder of musl's machines", async () => {
+  const glibc = gzipSync(Buffer.from('glibc'));
+  const musl = gzipSync(Buffer.from('musl'));
+  const p = payloads({
+    files: mapFiles(
+      new Map([
+        ['encoder/encoder-linux-arm64.gz', glibc],
+        ['encoder/encoder-linux-arm64-musl.gz', musl],
+      ]),
+    ),
+  });
+  expect((await p.encoder('linux', 'arm64', 'musl')).gz.equals(musl)).toBe(true);
+  expect((await p.encoder('linux', 'arm64')).gz.equals(glibc)).toBe(true);
+  await expect(p.encoder('linux', 'amd64', 'musl')).rejects.toThrow();
+});
+
 test('the bridge extension, when the build has it', async () => {
   const vsix = Buffer.from('PK vsix');
   expect(await payloads({ files: mapFiles(new Map([[`ext/${BRIDGE_EXT}.vsix`, vsix]])) }).bridgeVSIX()).toEqual(vsix);
@@ -96,10 +113,9 @@ test('the machine side: the release recorded, the own executable carried, every 
   expect(await p.embeddedHC('linux', 'amd64')).toBe('c'.repeat(64));
   expect(await p.embeddedHC('linux', 'arm64')).toBeNull();
   const b = await p.machine({ os: 'linux', arch: 'amd64', libc: 'glibc' });
-  if (b.kind !== 'ts') throw new Error('not the TypeScript build');
   expect(b.url).toBe(`https://releases.example/download/v1.2.3/${HUB_BIN}-linux-amd64.tar.gz`);
   const m = await p.machine({ os: 'linux', arch: 'amd64', libc: 'musl' });
-  expect(m.kind === 'ts' && m.url).toBe(`https://releases.example/download/v1.2.3/${HUB_BIN}-linux-amd64-musl.tar.gz`);
+  expect(m.url).toBe(`https://releases.example/download/v1.2.3/${HUB_BIN}-linux-amd64-musl.tar.gz`);
   await expect(p.machine({ os: 'linux', arch: 'riscv64' })).rejects.toThrow(/^platform_unsupported/);
   // A build that records no release has no machine build to give.
   await expect(payloads({ files: mapFiles(new Map()) }).machine({ os: 'linux', arch: 'amd64' })).rejects.toThrow(/^build_unavailable/);

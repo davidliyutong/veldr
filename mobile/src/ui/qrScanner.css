@@ -1,0 +1,22 @@
+/* The camera's view while it looks for a pairing QR code (QrScanner.tsx). */
+.qr-scanner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px var(--page-x) 0;
+}
+.qr-video {
+  width: 100%;
+  max-height: 50dvh;
+  border-radius: var(--radius-lg);
+  background: var(--bg-1);
+  object-fit: cover;
+}
+.qr-scanner-note {
+  margin: 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+}
+.qr-scanner-note.error {
+  color: var(--error);
+}

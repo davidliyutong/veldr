@@ -1,8 +1,9 @@
-// What the hub carries for others: the web UI, the record of its
-// release, where machines get their build, the video encoder it installs
-// on machines, the VS Code extension it installs into code-server. The host provides them: the command line from the archive
-// embedded in its executable (or development directories), the desktop
-// app from its resources.
+// What the hub carries for others: the record of its release, where
+// machines get their build, the video encoder it installs on machines, the
+// VS Code extension it installs into code-server. The host provides them:
+// the command line from the archive embedded in its executable (or
+// development directories), the desktop app from its resources. The UI's
+// files are no payload of the hub: the desktop shell carries them.
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -13,24 +14,23 @@ import { DeployCode, Unsupported } from './machines/transport/errors.ts';
 import { bareName, MACHINE_TARGETS, machineKey, type BuildSource, type MachineBuild } from './machines/transport/builds.ts';
 import { ownFile, ownGz, Release, type OwnExecutable } from './machines/transport/release.ts';
 
-/** Files by their path relative to a root ("index.html",
- * "assets/x.js"). */
+/** Files by their path relative to a root ("machine/release.json",
+ * "ext/x.vsix"). */
 export interface Files {
   get(path: string): Promise<Uint8Array | null>;
 }
 
 export interface Payloads {
-  /** The web UI's built files; null when this build has none. */
-  readonly web: Files | null;
   /** The machine build for a machine: the program for the machine's
    * platform and C library, from the release this build records. */
   machine: BuildSource;
   /** The SHA-256 of the herdr-core the build carries for a platform, as
    * the build recorded it (null when it did not). */
   embeddedHC(os: string, arch: string): Promise<string | null>;
-  /** The video encoder for a platform, gzip-compressed, and the SHA-256 of
-   * the executable, which the machine's install checks. */
-  encoder(os: string, arch: string): Promise<{ gz: Buffer; digest: string }>;
+  /** The video encoder for a platform (musl's for libc 'musl'),
+   * gzip-compressed, and the SHA-256 of the executable, which the
+   * machine's install checks. */
+  encoder(os: string, arch: string, libc?: string): Promise<{ gz: Buffer; digest: string }>;
   /** The bridge extension (VSIX); null when this build has none. */
   bridgeVSIX(): Promise<Buffer | null>;
 }
@@ -86,14 +86,13 @@ interface ReleaseInfo {
 
 /** Payloads laid out as the build writes them: machine/release.json and
  * machine/hc.json (each machine gets its platform's build from the
- * release, release.ts), encoder/encoder-<os>-<arch>.gz, ext/<bridge>.vsix
- * and web/…; agentDir (--agent-dir) holds machine builds searched first:
+ * release, release.ts), encoder/encoder-<os>-<arch>[-musl].gz and
+ * ext/<bridge>.vsix; agentDir (--agent-dir) holds machine builds searched first:
  * the release's archives or executables with their SHA256SUMS (offline
  * sites, development). own is the running executable
  * (the command line's, compiled). Results are cached. */
 export function payloads(o: {
   files: Files;
-  web?: Files | null;
   agentDir?: string;
   /** The cache of machine executables the hub downloaded (default
    * ~/<DATA_DIR_NAME>/cache/machine). */
@@ -124,7 +123,7 @@ export function payloads(o: {
   const releaseInfo = () => (info ??= json<ReleaseInfo>(RELEASE_PATH));
   let hcs: Promise<Record<string, string> | null> | undefined;
   let release: Promise<Release> | undefined;
-  const tsRelease = (r: ReleaseInfo) =>
+  const releaseOf = (r: ReleaseInfo) =>
     (release ??= (async () => {
       const key = r.key ?? '';
       let own: OwnExecutable | null = null;
@@ -142,16 +141,14 @@ export function payloads(o: {
       });
     })());
   return {
-    web: o.web === undefined ? null : o.web,
     async machine(t): Promise<MachineBuild> {
       const r = await releaseInfo();
       if (!r) throw new Unsupported(DeployCode.BuildUnavailable, `this build records no release (${RELEASE_PATH})`);
       const key = machineKey(t);
       if (!MACHINE_TARGETS[key]) throw new Unsupported(DeployCode.PlatformUnsupported, `no machine build for ${key}`);
-      const rel = await tsRelease(r);
+      const rel = await releaseOf(r);
       const url = rel.url(`${bareName(key)}.tar.gz`);
       const b: MachineBuild = {
-        kind: 'ts',
         key,
         ...(url ? { url } : {}),
         digests: (x) => rel.digests(key, x),
@@ -163,7 +160,10 @@ export function payloads(o: {
       hcs ??= json<Record<string, string>>(HC_PATH);
       return (await hcs)?.[`${os}-${arch}`] ?? null;
     },
-    encoder: (os, arch) => gzEntry(`encoder/encoder-${os}-${arch}.gz`, `video encoder for ${os}-${arch}`),
+    encoder: (os, arch, libc) => {
+      const plat = `${os}-${arch}${libc === 'musl' ? '-musl' : ''}`;
+      return gzEntry(`encoder/encoder-${plat}.gz`, `video encoder for ${plat}`);
+    },
     async bridgeVSIX() {
       const b = await o.files.get(`ext/${BRIDGE_EXT}.vsix`);
       return b ? Buffer.from(b) : null;

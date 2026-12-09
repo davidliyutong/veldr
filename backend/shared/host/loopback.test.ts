@@ -16,7 +16,7 @@ async function hasIPv6(): Promise<boolean> {
 
 // The other loopback address of a listener's port is taken, so "localhost"
 // leads here; held by another program it is not, and the caller is told.
-test.skipIf(!(await hasIPv6()))('TestOther', async () => {
+test.skipIf(!(await hasIPv6()))('the other loopback address', async () => {
   const ln = await listenTCP('127.0.0.1', 0);
   try {
     const r = await other(ln.address());
@@ -73,7 +73,7 @@ const failing =
 // Without the second listener the port is this program's on "localhost"
 // only when the host has no such address or family: any other failure
 // leaves the address to whoever holds or takes it, and the caller is told.
-test('TestOtherNotTaken', async () => {
+test('the other loopback address not taken', async () => {
   const ln: AddressInfo = { address: '127.0.0.1', family: 'IPv4', port: 4242 };
   for (const code of ['EADDRNOTAVAIL', 'EAFNOSUPPORT', 10049, 10047]) {
     const e = sysErr(code);

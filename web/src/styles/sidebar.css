@@ -7,6 +7,8 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
+  -webkit-user-select: none;
+  user-select: none;
 }
 /* Folders from Finder dragged over the sidebar (desktop app). */
 .sidebar-drop {
@@ -19,8 +21,9 @@
   padding: 16px;
   border: 2px dashed var(--accent);
   border-radius: var(--radius);
-  background: var(--accent-soft);
-  backdrop-filter: blur(2px);
+  /* The accent's tint on an opaque sidebar rather than a blur: a
+     backdrop-filter breaks see-through windows (24-design-tokens.md#materials). */
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), var(--ds-color-sidebar);
   color: var(--fg);
   text-align: center;
   pointer-events: none;
@@ -98,6 +101,27 @@ body.resizing .sidebar-resizer::after {
   overflow: auto;
   padding-bottom: 6px;
 }
+.inbox-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.inbox-head-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.inbox-clear {
+  flex: none;
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 500;
+  font-size: var(--fs-xs);
+  padding: 0 6px;
+  margin: -2px -6px -2px 0;
+}
 .inbox-item {
   display: flex;
   gap: 8px;
@@ -116,6 +140,18 @@ body.resizing .sidebar-resizer::after {
 .inbox-title {
   font-size: var(--fs-base);
 }
+.inbox-dismiss {
+  flex: none;
+  margin: -2px -6px -2px 0;
+  opacity: 0;
+  transition: opacity 0.1s ease;
+}
+.inbox-item:hover .inbox-dismiss,
+.inbox-item:focus-visible .inbox-dismiss,
+.inbox-item:focus-within .inbox-dismiss,
+.inbox-dismiss:focus-visible {
+  opacity: 1;
+}
 
 .machine {
   margin-top: 4px;
@@ -132,6 +168,11 @@ body.resizing .sidebar-resizer::after {
 }
 .machine-platform {
   font-weight: 400;
+}
+/* A machine's state and workspaces, under its head: never wider than the
+   sidebar, whatever a workspace's name. */
+.machine-body {
+  min-width: 0;
 }
 .machine-head:hover {
   background: var(--bg-2);
@@ -245,8 +286,12 @@ body.resizing .sidebar-resizer::after {
   }
 }
 @media (prefers-reduced-motion: reduce) {
+  .ms-connecting,
   .sidebar-switcher {
     animation: none;
+  }
+  .inbox-dismiss {
+    transition: none;
   }
 }
 .sidebar-switcher-at {
@@ -259,7 +304,8 @@ body.resizing .sidebar-resizer::after {
 }
 /* Workspaces and machines selected together (state/multiSelect.ts). */
 .ws-item.multi,
-.machine-head.multi {
+.machine-head.multi,
+.inbox-item.multi {
   background: var(--accent-soft);
   color: var(--fg);
 }
@@ -284,4 +330,13 @@ body.resizing .sidebar-resizer::after {
   display: flex;
   gap: 6px;
   align-items: center;
+}
+/* Plugin sections anchored at the bottom of the sidebar (PluginDef.sidebar). */
+.sidebar-plugins {
+  flex: none;
+  border-top: 1px solid var(--line);
+  max-height: 40%;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }

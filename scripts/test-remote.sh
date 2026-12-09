@@ -109,7 +109,7 @@ else
       body='pnpm -C backend install --frozen-lockfile && make it'
       ;;
     e2e)
-      body='make deps && E2E_REQUIRE_DOCKER=1 make e2e'
+      body='make deps && if [ "$(uname -s)" = Linux ] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then command -v xvfb-run >/dev/null 2>&1 || { echo "xvfb-run is required for headless Linux Electron E2E" >&2; exit 1; }; xvfb-run -a -s "-screen 0 2200x1300x24" env E2E_REQUIRE_DOCKER=1 E2E_REQUIRE_DESKTOP=1 make e2e; else E2E_REQUIRE_DOCKER=1 E2E_REQUIRE_DESKTOP=1 make e2e; fi'
       ;;
     ci-e2e)
       body='make ci-local JOB=e2e'

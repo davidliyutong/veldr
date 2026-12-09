@@ -3,7 +3,7 @@
 // (backend/shared/proto/chatproto), relayed by the chat plugin, whose ChatSource
 // implements this interface. The view (its reducer, model.ts, and its
 // components) knows only this interface.
-import type { ReactNode } from 'react';
+import type { MouseEvent, ReactNode } from 'react';
 import type { MarkdownBase } from '../markdown/links';
 import type { BackgroundTask, Delivery } from '../plugins/chat/protocol';
 import type { ContentBlock, SourceEvent } from './model';
@@ -80,8 +80,19 @@ export interface ConversationExtras {
   compactOptions?: boolean;
   /** Fork the conversation up to `upToSeq` (or its end when omitted) (#6). */
   onFork?(upToSeq?: number): void | Promise<void>;
+  /** Opens a side chat (`/btw`): a fork of the conversation through its
+   * newest finished reply, beside it, with question as its first message
+   * (none: empty). Resolves once it opened and has the question; rejects
+   * with why not (a command's error). Without it there are no side chats. */
+  onSideChat?(question: string): Promise<void>;
   /** Open a referenced chat (e.g. the source chat of a cross-agent handoff). */
   onOpenChat?(chatId: string, kind?: string): void;
+  /** The menu of the project folder named below the composer (a chat's
+   * folder menu); without it the name is text. */
+  onProjectMenu?(e: MouseEvent): void;
+  /** Shows the branch named below the composer (the Git panel); without it
+   * the name is text. */
+  onBranchOpen?(): void;
 }
 
 /** Shared optional props forwarded from Conversation.tsx into Composer.tsx. */
@@ -101,6 +112,12 @@ export interface ComposerExtras {
   /** Show focus-instructions input and confirmation before compacting from the
    * context ring popover (chat.compactOptions; off by default). */
   compactOptions?: boolean;
+  /** The menu of the project folder named below the composer (a chat's
+   * folder menu); without it the name is text. */
+  onProjectMenu?(e: MouseEvent): void;
+  /** Shows the branch named below the composer (the Git panel); without it
+   * the name is text. */
+  onBranchOpen?(): void;
 }
 
 /** Directory entry shape consumed by FilePicker (compatible with lib/files RemoteStat). */
@@ -146,14 +163,37 @@ export interface WindowState {
   hasLater: boolean;
 }
 
+/** What the composer offers beside a refused message: a button's label
+ * and what it does (the terminal preview's Show Terminal). */
+export interface FailureAction {
+  label: string;
+  run(): void;
+}
+
+/** `/btw`: a side chat, a fork of the conversation through its newest
+ * finished reply that opens beside it while it goes on. */
+export interface SideChat {
+  /** The agent forks no session: it has no side chats. */
+  unsupported: boolean;
+  /** Why none can start now, in the user's words; undefined when one can. */
+  notReady?: string;
+  /** Opens one and sends question there (none: it opens empty); resolves
+   * once it opened and has the question, rejects with why it did not (a
+   * command's error). */
+  open(question: string): Promise<void>;
+}
+
 /** A chat as the view uses it. Every command resolves once the host took
  * it, and rejects with an error whose code (a string member, chatproto's
  * Error codes and the hub's: forbidden, offline, …) says why it did not;
- * the view explains the codes it knows (conversation.error.<code>). An
- * error whose member unsure is true says that the command was sent and may
- * have been carried out all the same (the connection ended before the
- * answer): a message then shows in the conversation once the host has it,
- * and sending it again under its clientId does not send it twice. */
+ * the view explains the codes it knows (conversation.error.<code>). A
+ * refused message's error may instead carry the source's own words for it
+ * (a string member text) and an action (FailureAction), which the composer
+ * shows. An error whose member unsure is true says that the command was
+ * sent and may have been carried out all the same (the connection ended
+ * before the answer): a message then shows in the conversation once the
+ * host has it, and sending it again under its clientId does not send it
+ * twice. */
 export interface ChatSource {
   /** A name of the chat that outlives the view (the user's draft is kept
    * by it); without one, the draft is kept by the source object. */

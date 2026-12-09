@@ -32,13 +32,14 @@ if (process.env.TEST_HOST_SILENT) {
   const fake = new FakeAdapter();
   // TEST_HOST_PROCS: each session runs a program in a group of its own
   // (sh reading its input; with TEST_HOST_STUBBORN one that ignores
-  // SIGTERM, its input's end and a program it left in its group), which
-  // only the host's signals end.
+  // SIGTERM, its input's end and a program it left in its group; with
+  // TEST_HOST_SCRIPT that script), which only the host's signals end.
   if (process.env.TEST_HOST_PROCS) {
     fake.proc = true;
     fake.pid = true;
     fake.closeWait = 3600_000;
     if (process.env.TEST_HOST_STUBBORN) fake.procScript = "trap '' TERM HUP INT; (trap '' TERM; sleep 60) & while :; do sleep 1; done";
+    if (process.env.TEST_HOST_SCRIPT) fake.procScript = process.env.TEST_HOST_SCRIPT;
   }
   await serveHost({
     base,
@@ -49,7 +50,13 @@ if (process.env.TEST_HOST_SILENT) {
     client: { name: 'test', version: 'test' },
     hostEnv: { PATH: '/usr/bin:/bin', HOME: process.env.HOME ?? '/', SHELL: '/bin/sh' },
     environ: async () => ({ PATH: '/usr/bin:/bin' }),
-    timing: { closeGrace: 1000, stopDeadline: 3000 },
+    // TEST_HOST_LOOK_MS: how often the agents' groups are looked at.
+    timing: {
+      closeGrace: 1000,
+      stopDeadline: 3000,
+      groupsTerm: 1000,
+      ...(process.env.TEST_HOST_LOOK_MS ? { groupsLook: Number(process.env.TEST_HOST_LOOK_MS) } : {}),
+    },
     signals: (on) => {
       const sigs = ['SIGHUP', 'SIGTERM', 'SIGINT'] as const;
       const hs = sigs.map((s) => [s, () => on(s)] as const);

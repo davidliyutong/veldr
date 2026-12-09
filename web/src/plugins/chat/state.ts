@@ -17,8 +17,9 @@
 import { create } from 'zustand';
 import { chatKinds, type AgentKind } from '../../conversation/kinds';
 import type { ChatInfo, Usage } from '../../conversation/model';
+import type { MachineState } from '../../lib/machine';
 import { isPluginOn } from '../registry';
-import { useSettings } from '../../settings';
+import { settingValue, useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { ChatFailure, chatApi, isChatProviderEnabled, MAX_CHATS, readStates, type States } from './api';
 import { CHAT_PLUGIN } from './view';
@@ -32,6 +33,10 @@ const MAX_DELETED = 500;
 const MAX_WAITING = 200;
 /** The least time between two reads of the snapshot after a gap. */
 export const SNAPSHOT_GAP_MS = 2_000;
+/** Bounded exponential backoff when GET states fails transiently. */
+export const SNAPSHOT_RETRY_BASE_MS = 2_000;
+export const SNAPSHOT_RETRY_MAX_MS = 30_000;
+export const SNAPSHOT_MAX_RETRIES = 6;
 
 /** Where an attached chat's subscription is: attaching, attached, waiting
  * for the page's connection or the machine (offline), the chat is no more
@@ -95,6 +100,13 @@ export function chatState(m: string, chat: string | undefined): ChatState | unde
 /** A chat's directory: what its attached source states, else its state. */
 export function chatCwd(m: string, chat: string): string | undefined {
   return useChats.getState().live[liveKey(m, chat)]?.info?.cwd || chatState(m, chat)?.cwd || undefined;
+}
+
+/** A chat's title: what its attached source states (a rename's info event
+ * comes before the states that follow it), else its state's; '' when it
+ * has none. */
+export function chatTitle(m: string, chat: string, s: ChatsState = useChats.getState()): string {
+  return s.live[liveKey(m, chat)]?.info?.title || s.states[m]?.[chat]?.title || '';
 }
 
 /** Whether a chat is no more: the host said so, a full list came without
@@ -161,6 +173,10 @@ const revs = new Map<string, number>();
 const waiting = new Map<string, States[]>();
 let snapshot: Promise<void> | undefined;
 let snapshotAt = 0;
+/** Machines that received a live states message while `snapshot` was in flight. */
+let snapshotArrived: Set<string> | undefined;
+/** Consecutive failed GET states retries since last success or reconnect. */
+let snapshotRetries = 0;
 /** Another read is owed once the one under way ended. */
 let owed = false;
 /** The next snapshot read replaces every machine's states (follow's
@@ -187,6 +203,7 @@ function wantSnapshot() {
 function take(m: string, st: States) {
   const have = revs.get(m);
   if (have !== undefined && st.rev !== 0 && st.rev <= have) return;
+  snapshotArrived?.add(m);
   if (have === undefined && !st.full) {
     const list = waiting.get(m) ?? [];
     list.push(st);
@@ -220,8 +237,11 @@ export function applyMessage(m: string, data: unknown) {
 export function loadSnapshot(): Promise<void> {
   snapshot ??= (async () => {
     snapshotAt = Date.now();
+    const arrived = new Set<string>();
+    snapshotArrived = arrived;
     try {
       const machines = await chatApi.states();
+      snapshotRetries = 0;
       const replacing = replaceAll;
       replaceAll = false;
       for (const [m, st] of Object.entries(machines)) {
@@ -232,10 +252,21 @@ export function loadSnapshot(): Promise<void> {
           revs.set(m, st.rev);
         }
       }
-      if (replacing) forgetMachines((m) => !Object.hasOwn(machines, m) && !revs.has(m));
+      if (replacing) forgetMachines((m) => !Object.hasOwn(machines, m) && !arrived.has(m));
     } catch {
-      // The messages that come keep what the page has.
+      // Retry with bounded backoff so a transient GET states failure never
+      // leaves stale chat states stranded until a manual page reload.
+      if (following && isPluginOn(CHAT_PLUGIN) && snapshotRetries < SNAPSHOT_MAX_RETRIES) {
+        const delay = Math.min(SNAPSHOT_RETRY_BASE_MS * 2 ** snapshotRetries, SNAPSHOT_RETRY_MAX_MS);
+        snapshotRetries++;
+        clearTimeout(owedTimer);
+        owedTimer = setTimeout(() => {
+          owedTimer = undefined;
+          if (following && isPluginOn(CHAT_PLUGIN)) void loadSnapshot();
+        }, delay);
+      }
     } finally {
+      if (snapshotArrived === arrived) snapshotArrived = undefined;
       snapshot = undefined;
       for (const [m, list] of [...waiting]) {
         if (!revs.has(m)) continue;
@@ -251,19 +282,27 @@ export function loadSnapshot(): Promise<void> {
   return snapshot;
 }
 
-/** Forgets the states of the machines gone says (not their chats that are
- * no more): the page does not know them now. */
+/** Forgets the states, revs and host metadata of the machines `gone` matches
+ * (keeping `deleted` tombstones intact): the page does not know them now. */
 function forgetMachines(gone: (m: string) => boolean) {
+  for (const m of [...revs.keys()]) if (gone(m)) revs.delete(m);
+  for (const m of [...waiting.keys()]) if (gone(m)) waiting.delete(m);
   useChats.setState((s) => {
-    const ms = Object.keys(s.states).filter(gone);
-    if (!ms.length) return s;
+    const ms = new Set<string>([
+      ...Object.keys(s.states).filter(gone),
+      ...Object.keys(s.full).filter(gone),
+      ...Object.keys(s.hosts ?? {}).filter(gone),
+    ]);
+    if (!ms.size) return s;
     const states = { ...s.states };
     const full = { ...s.full };
+    const hosts = s.hosts ? { ...s.hosts } : undefined;
     for (const m of ms) {
       delete states[m];
       delete full[m];
+      if (hosts) delete hosts[m];
     }
-    return { states, full };
+    return hosts ? { states, full, hosts } : { states, full };
   });
 }
 
@@ -359,6 +398,11 @@ export function offeredKinds(m: string): AgentKind[] {
   return enabled.filter((k) => ok.has(k.id));
 }
 
+/** Whether the tab bar's new-tab menu lists agent kind (chat.newTabMenu.<kind>,
+ * on its page in Settings › AI): the user may keep the menu short; the
+ * Chats panel and New Agent Chat offer the agent all the same. */
+export const inNewTabMenu = (kind: string): boolean => settingValue(`chat.newTabMenu.${kind}`) !== false;
+
 /** Whether machine m said which agents it can start. */
 export const agentsKnown = (m: string): boolean => !!useChats.getState().agents[m];
 
@@ -373,26 +417,63 @@ let following: (() => void) | undefined;
 export function follow() {
   if (following) return;
   const ready = new Set<string>();
+  const seenNotReady = new Set<string>();
   let on = isPluginOn(CHAT_PLUGIN);
-  const machines = () => {
+  const machines = (prev?: Record<string, MachineState>) => {
     const all = useStore.getState().machines;
+    if (prev) {
+      const removed = Object.keys(prev).filter((m) => !all[m]);
+      if (removed.length) {
+        const gone = new Set(removed);
+        forgetMachines((m) => gone.has(m));
+        for (const m of removed) {
+          ready.delete(m);
+          seenNotReady.delete(m);
+        }
+      }
+    }
+    let reconnected = false;
     for (const [m, st] of Object.entries(all)) {
       const now = on && st.status === 'ready';
       if (now && !ready.has(m)) {
         ready.add(m);
         void loadAgents(m, { force: true });
-      } else if (!now) ready.delete(m);
+        if (seenNotReady.delete(m)) {
+          revs.delete(m);
+          reconnected = true;
+        }
+      } else if (!now) {
+        ready.delete(m);
+        if (st.status !== 'ready') {
+          seenNotReady.add(m);
+          revs.delete(m);
+        }
+      }
     }
     for (const m of [...ready]) if (!all[m]) ready.delete(m);
+    if (reconnected && on) {
+      snapshotRetries = 0;
+      clearTimeout(owedTimer);
+      owedTimer = undefined;
+      replaceAll = true;
+      if (snapshot) owed = true;
+      else void loadSnapshot();
+    }
   };
   const again = () => {
     revs.clear();
     replaceAll = true;
-    if (on) void loadSnapshot();
+    snapshotRetries = 0;
+    clearTimeout(owedTimer);
+    owedTimer = undefined;
+    if (on) {
+      if (snapshot) owed = true;
+      else void loadSnapshot();
+    }
   };
   const offs = [
     useStore.subscribe((s, prev) => {
-      if (s.machines !== prev.machines) machines();
+      if (s.machines !== prev.machines) machines(prev.machines);
       if (s.connected && !prev.connected) again();
     }),
     useSettings.subscribe(() => {
@@ -417,6 +498,8 @@ export function resetChats() {
   asking.clear();
   snapshot = undefined;
   snapshotAt = 0;
+  snapshotArrived = undefined;
+  snapshotRetries = 0;
   owed = false;
   replaceAll = false;
   clearTimeout(owedTimer);

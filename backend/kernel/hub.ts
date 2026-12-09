@@ -5,13 +5,14 @@ import { Hono, type MiddlewareHandler } from 'hono';
 import type { Logger } from '#shared/lib/log.ts';
 import { writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Access } from './access/index.ts';
+import { Caller } from './access/caller.ts';
 import { call, open } from './agent.ts';
 import type { Audit } from './audit.ts';
 import type { Store as Settings } from './config/settings/index.ts';
-import { enableSetting, type FeatureContext, type FeatureDef } from './feature.ts';
+import { enableSetting, type FeatureContext, type FeatureDef, type ServiceOptions } from './feature.ts';
 import { Fail, featureOff } from './fail.ts';
 import { Http } from './http/app.ts';
-import type { Client, Env, Peer } from './http/env.ts';
+import type { Env, Peer } from './http/env.ts';
 import type { Guard } from './http/guard.ts';
 import type { Machine } from './machines/machine.ts';
 import type { Machines } from './machines/manager.ts';
@@ -23,8 +24,6 @@ export interface HubOptions {
   audit: Audit;
   /** The grants that give each request its level. */
   access: Access;
-  /** The header naming the authenticated user (--user-header). */
-  userHeader?: string;
   logger: Logger;
   machines: Machines;
   settings: Settings;
@@ -34,6 +33,9 @@ export interface HubOptions {
 export interface Hub {
   readonly http: Http;
   readonly pages: Pages;
+  /** The UI-side event channel (/api/ui/ws): UI settings and keybindings
+   * only, with no backend feature events. */
+  readonly uiPages: Pages;
   readonly machines: Machines;
   /** Answers a request. */
   fetch(req: Request, peer: Peer): Promise<Response>;
@@ -81,12 +83,13 @@ export function createHub(o: HubOptions): Hub {
     guard: o.guard,
     audit: o.audit,
     access: o.access,
-    userHeader: o.userHeader,
     logger: o.logger,
     machine: (id) => o.machines.get(id),
   });
   const pages = new Pages({ logger: o.logger, audit: o.audit });
-  const services: Array<{ name: string; fn: (signal: AbortSignal) => Promise<void> }> = [];
+  const uiPages = new Pages({ logger: o.logger, audit: o.audit, trackActive: false });
+  const services: Array<{ name: string; feature: FeatureDef; fn: (signal: AbortSignal) => Promise<void>; whileEnabled: boolean }> = [];
+  const enabledCleanups = new Set<() => void>();
   const forgetters: Array<(id: string) => void> = [];
   const streams = new Map<string, { feature: FeatureDef; serve: AgentServe }>();
   const mounts: Array<{ feature: FeatureDef; prefix: string; sub: Hono<Env>; pre: MiddlewareHandler<Env>[] }> = [];
@@ -100,16 +103,115 @@ export function createHub(o: HubOptions): Hub {
       }
     }
   };
-  const enabledFor = (f: FeatureDef, c: Client): boolean => {
-    const key = enableSetting(f, c);
+  const enabled = (f: FeatureDef): boolean => {
+    const key = enableSetting(f);
     return key === undefined || o.settings.bool(key);
   };
-  /** On for any client: the features' streams and services. */
-  const enabled = (f: FeatureDef) => enabledFor(f, 'desktop') || enabledFor(f, 'browser');
+
+  /** Runs a feature's background service only while the feature is enabled:
+   * waits when disabled at startup, aborts its child signal and awaits clean
+   * shutdown when toggled off, and respawns with a fresh AbortController when
+   * toggled back on (or exits cleanly once hubSignal aborts). */
+  async function runWhileEnabled(
+    serviceName: string,
+    f: FeatureDef,
+    fn: (signal: AbortSignal) => Promise<void>,
+    hubSignal: AbortSignal,
+  ): Promise<void> {
+    if (hubSignal.aborted) return;
+    if (enableSetting(f) === undefined) {
+      await Promise.resolve()
+        .then(() => fn(hubSignal))
+        .catch((e) => o.logger(`${serviceName}: ${(e as Error).message}`));
+      return;
+    }
+
+    let childAc: AbortController | null = null;
+    let activeRun: Promise<void> | null = null;
+    // Prevents busy-restarting a service that returned or threw on its own
+    // until the feature is toggled off and back on.
+    let ranForCurrentEnable = false;
+
+    let dirty = false;
+    let wake: (() => void) | null = null;
+    const nudge = () => {
+      dirty = true;
+      const w = wake;
+      wake = null;
+      w?.();
+    };
+    const waitChange = () => {
+      if (dirty) {
+        dirty = false;
+        return Promise.resolve();
+      }
+      return new Promise<void>((resolve) => {
+        wake = () => {
+          dirty = false;
+          resolve();
+        };
+      });
+    };
+
+    const onSettings = () => {
+      if (!enabled(f)) {
+        ranForCurrentEnable = false;
+        childAc?.abort();
+      }
+      nudge();
+    };
+    const onHubAbort = () => {
+      childAc?.abort();
+      nudge();
+    };
+
+    const offSettings = o.settings.onChange(onSettings);
+    hubSignal.addEventListener('abort', onHubAbort, { once: true });
+
+    try {
+      while (!hubSignal.aborted) {
+        dirty = false;
+        if (enabled(f)) {
+          if (!activeRun && !ranForCurrentEnable) {
+            const ac = new AbortController();
+            childAc = ac;
+            ranForCurrentEnable = true;
+            const run = Promise.resolve()
+              .then(() => fn(ac.signal))
+              .catch((e) => {
+                o.logger(`${serviceName}: ${(e as Error).message}`);
+              })
+              .finally(() => {
+                if (childAc === ac) childAc = null;
+                if (activeRun === run) activeRun = null;
+                nudge();
+              });
+            activeRun = run;
+            if (hubSignal.aborted || !enabled(f)) ac.abort();
+          }
+          await waitChange();
+        } else {
+          if (childAc) childAc.abort();
+          if (activeRun) {
+            await activeRun;
+            continue;
+          }
+          ranForCurrentEnable = false;
+          if (hubSignal.aborted) break;
+          await waitChange();
+        }
+      }
+      if (childAc) childAc.abort();
+      if (activeRun) await activeRun;
+    } finally {
+      offSettings();
+      hubSignal.removeEventListener('abort', onHubAbort);
+    }
+  }
 
   for (const f of o.features) {
-    const gate: MiddlewareHandler<Env> = async (c, next) => {
-      if (!enabledFor(f, c.var.client)) throw featureOff();
+    const gate: MiddlewareHandler<Env> = async (_c, next) => {
+      if (!enabled(f)) throw featureOff();
       await next();
     };
     const route = (prefix: string): Hono<Env> => {
@@ -128,7 +230,7 @@ export function createHub(o: HubOptions): Hub {
       settings: o.settings,
       pages,
       audit: o.audit,
-      enabledFor: (c) => enabledFor(f, c),
+      enabledFor: () => enabled(f),
       api: route(`/api/p/${f.id}`),
       machineApi: route(`/api/m/:id/p/${f.id}`),
       route,
@@ -138,15 +240,44 @@ export function createHub(o: HubOptions): Hub {
       admin: (event) =>
         http.mutating((c) => [prefix, c.var.event ?? event].filter(Boolean).join('.'), f.toggle === false ? {} : { plugin: f.id }, 'admin'),
       writable: http.writable,
+      caller: (c) => new Caller(o.access, c.var.who, c.var.client, c.var.deviceClass),
       forget: (machine) => forget(machine),
-      broadcast: (data, machine = '') => pages.broadcast({ t: 'plugin', plugin: f.id, m: machine, data }),
+      // Each page whose caller may read what the message is of: the
+      // plugin's routes of that machine, or the hub's own (Caller.mayHear).
+      broadcast: (data, machine = '') =>
+        pages.broadcast({ t: 'plugin', plugin: f.id, m: machine, data }, (p) => !p.caller || p.caller.mayHear(f.id, machine)),
       call: (m, proto, action, params, opts) => call(m, proto, action, params, opts),
       open: (m, proto, action, params, opts) => open(m, proto, action, params, opts),
       agentStream: (op, serve) => {
         if (streams.has(op)) throw new Error(`agent op ${op} is served by ${streams.get(op)!.feature.id} already`);
         streams.set(op, { feature: f, serve });
       },
-      service: (name, fn) => services.push({ name: `${f.id}: ${name}`, fn }),
+      onEnabledChange: (fn) => {
+        if (enableSetting(f) === undefined) return () => {};
+        let cur = enabled(f);
+        let unsubscribed = false;
+        const offSettings = o.settings.onChange(() => {
+          if (unsubscribed) return;
+          const next = enabled(f);
+          if (next === cur) return;
+          cur = next;
+          try {
+            fn(next);
+          } catch (e) {
+            o.logger(`${f.id}: onEnabledChange: ${(e as Error).message}`);
+          }
+        });
+        const off = () => {
+          if (unsubscribed) return;
+          unsubscribed = true;
+          enabledCleanups.delete(off);
+          offSettings();
+        };
+        enabledCleanups.add(off);
+        return off;
+      },
+      service: (name, fn, opts?: ServiceOptions) =>
+        services.push({ name: `${f.id}: ${name}`, feature: f, fn, whileEnabled: opts?.whileEnabled === true }),
       onForget: (fn) => forgetters.push(fn),
     };
     f.setup(ctx);
@@ -172,7 +303,10 @@ export function createHub(o: HubOptions): Hub {
   // The pages' event channel (pages.ts).
   http.app.get('/ws', (c) => {
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
-    return c.env.upgrade((ch) => pages.connect(ch, { client: c.var.client, level: c.var.level, who: c.var.who }), { compress: true });
+    const caller = new Caller(o.access, c.var.who, c.var.client, c.var.deviceClass);
+    return c.env.upgrade((ch) => pages.connect(ch, { client: c.var.client, level: c.var.level, who: c.var.who, caller }), {
+      compress: true,
+    });
   });
 
   o.machines.setStreamHandler((m, conn, h) => {
@@ -190,13 +324,22 @@ export function createHub(o: HubOptions): Hub {
   return {
     http,
     pages,
+    uiPages,
     machines: o.machines,
     fetch: (req, peer) => Promise.resolve(http.app.fetch(req, peer)),
     async run(signal) {
-      await Promise.all([
-        o.machines.run(signal),
-        ...services.map(({ name, fn }) => fn(signal).catch((e) => o.logger(`${name}: ${(e as Error).message}`))),
-      ]);
+      try {
+        await Promise.all([
+          o.machines.run(signal),
+          ...services.map(({ name, feature, fn, whileEnabled }) =>
+            whileEnabled
+              ? runWhileEnabled(name, feature, fn, signal)
+              : fn(signal).catch((e) => o.logger(`${name}: ${(e as Error).message}`)),
+          ),
+        ]);
+      } finally {
+        for (const off of [...enabledCleanups]) off();
+      }
     },
     forget,
   };

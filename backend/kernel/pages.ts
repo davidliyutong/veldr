@@ -2,9 +2,13 @@
 // browser UI, the desktop app's page and shell): machines, program windows,
 // agents, settings, keybindings, VS Code's bridge, downloads. Terminals
 // have their own channel (/api/v1/term). Messages are JSON objects with a
-// type t; what arrives is dispatched by t to whoever handles it.
+// type t; what arrives is dispatched by t to whoever handles it. A message
+// about a machine or a plugin reaches only the pages whose caller may read
+// it as a request would (docs/features/08-web-access-and-security.md): each
+// sender asks the page's caller.
 import type { Logger } from '#shared/lib/log.ts';
-import type { Level } from './access/index.ts';
+import type { Access, AccessChangeEvent, Level } from './access/index.ts';
+import type { Caller } from './access/caller.ts';
 import type { Audit, Who } from './audit.ts';
 import { CloseCode, parseJSON, type Channel, type ChannelHandlers } from './channel.ts';
 import type { Client } from './http/env.ts';
@@ -18,6 +22,10 @@ export interface Page {
    * reconnects, no theme changes. */
   readonly level: Level;
   readonly who: Who;
+  /** Its level on each machine now, as a request to the machine's routes
+   * gets it (access/caller.ts): what a message naming a machine may do.
+   * Without it, no such message is served. */
+  readonly caller?: Caller;
   send(msg: object): void;
   close(): void;
 }
@@ -27,6 +35,7 @@ export interface PageInfo {
   client: Client;
   level: Level;
   who: Who;
+  caller?: Caller;
 }
 
 export interface PagesOptions {
@@ -38,12 +47,16 @@ export interface PagesOptions {
   maxBuffered?: number;
   /** Bounds the idle time a page reports. */
   maxIdleMs?: number;
+  /** Whether to handle client "active" reports (true on /ws for
+   * notification sound selection; false on /api/ui/ws). */
+  trackActive?: boolean;
 }
 
 class PageImpl implements Page {
   readonly client: Client;
-  readonly level: Level;
+  private _level: Level;
   readonly who: Who;
+  readonly caller?: Caller;
   /** When the user last used this page (ms); 0 before it reported. */
   active = 0;
   activeSeq = 0;
@@ -54,9 +67,18 @@ class PageImpl implements Page {
   constructor(ch: Channel, info: PageInfo, pages: Pages) {
     this.ch = ch;
     this.client = info.client;
-    this.level = info.level;
+    this._level = info.level;
     this.who = info.who;
+    this.caller = info.caller;
     this.pages = pages;
+  }
+
+  get level(): Level {
+    return this._level;
+  }
+
+  setLevel(level: Level): void {
+    this._level = level;
   }
 
   send(msg: object): void {
@@ -92,7 +114,12 @@ export class Pages {
     this.options = o;
     this.maxBuffered = o.maxBuffered ?? 8 << 20;
     this.on('ping', (p, m) => p.send({ t: 'pong', rid: m.rid }));
-    this.on('active', (p, m) => this.markActive(p, typeof m.idle === 'number' ? m.idle : 0));
+    if (o.trackActive !== false) this.on('active', (p, m) => this.markActive(p, typeof m.idle === 'number' ? m.idle : 0));
+  }
+
+  /** Inbound message types currently registered via on(), sorted. */
+  handledTypes(): readonly string[] {
+    return [...this.handlers.keys()].sort();
   }
 
   /** Handles the messages of type t. */
@@ -141,6 +168,27 @@ export class Pages {
   broadcast(msg: object, to?: (p: Page) => boolean): void {
     const text = JSON.stringify(msg);
     for (const p of this.pages) if (!to || to(p)) p.sendText(text);
+  }
+
+  /** Runs fn for every connected page: what differs by its caller's grants
+   * (the machines it may know of). */
+  each(fn: (p: Page) => void): void {
+    for (const p of [...this.pages]) fn(p);
+  }
+
+  /** Re-evaluates live authorization for every connected page immediately
+   * after an access mutation: revoked or disabled users are closed at once,
+   * while remaining pages receive an updated live level and {t: 'access'} push. */
+  reconcileAccess(access: Access, ev: AccessChangeEvent): void {
+    for (const p of [...this.pages]) {
+      if (!access.hasAnyGrant(p.who, p.client)) {
+        p.close(CloseCode.PolicyViolation);
+        continue;
+      }
+      const next = access.levelOf(p.who, p.client, []);
+      p.setLevel(next ?? 'view');
+      p.send({ t: 'access', rev: ev.rev, kind: ev.kind, level: next ?? null });
+    }
   }
 
   /** Records that the user used page p idleMs ago. Pages report durations

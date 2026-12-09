@@ -1,10 +1,10 @@
 // Coordinates initial page bootstrap requests so settings, keybindings, hub
 // config and the bundled terminal font load in parallel from module startup
 // instead of waiting sequentially on first mount or font decoding.
-import { canOperate } from './access';
+import { applyConfigCapabilities, canOperate } from './access';
 import { currentAppearance } from './appearance';
 import { storage } from './brand';
-import { setLocale } from './i18n';
+import { loadLocale } from './i18n';
 import { loadKeybindings } from './keybindings';
 import { getPrefs } from './prefs';
 import { loadSettings } from './settings';
@@ -36,6 +36,7 @@ export async function loadConfig(): Promise<boolean> {
     if (!r.ok) return false;
     const c = await r.json();
     if (c && typeof c === 'object') {
+      applyConfigCapabilities(c);
       useStore.setState({ viewOnly: !canOperate(c.level), sshLogin: c.ssh_login !== false });
     }
     return true;
@@ -59,12 +60,17 @@ export function startBootstrap(opts: { preloadFont?: boolean } = {}): BootstrapL
   if (loads) return loads;
   const guessedWeight = cachedFontWeight();
   if (opts.preloadFont) void loadTermFont(guessedWeight);
-  const settings = loadSettings().then((ok) => {
+  // Preload the browser-detected locale in parallel with /api/settings so only
+  // the active language bundle is fetched on startup.
+  const initialLocale = loadLocale('auto');
+  const settings = loadSettings().then(async (ok) => {
     if (ok) {
-      setLocale(getPrefs().locale);
+      await loadLocale(getPrefs().locale);
       const actualWeight = currentAppearance().fontWeight;
       rememberFontWeight(actualWeight);
       if (opts.preloadFont && actualWeight !== guessedWeight) void loadTermFont(actualWeight);
+    } else {
+      await initialLocale;
     }
     return ok;
   });
@@ -81,9 +87,9 @@ export async function retryFailedBootstrap(boot: BootstrapLoads): Promise<void> 
   const retries: Promise<unknown>[] = [];
   if (!settingsOk) {
     retries.push(
-      loadSettings().then((ok) => {
+      loadSettings().then(async (ok) => {
         if (ok) {
-          setLocale(getPrefs().locale);
+          await loadLocale(getPrefs().locale);
           rememberFontWeight(currentAppearance().fontWeight);
         }
       }),

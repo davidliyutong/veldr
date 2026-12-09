@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
-import type { ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
+import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { MessageChannel, type MessagePort } from 'node:worker_threads';
+import { nativeDevFile } from '../../backend/shared/lib/nativefile';
 import {
   nodePort,
   serveChannel,
@@ -14,15 +18,18 @@ import {
   type ToHub,
 } from '../../backend/hosts/desktop/bridge';
 import { muxChild } from '../../backend/hosts/desktop/mux';
-import { APP_SLUG } from '../../web/src/brand';
+import { SLUG } from '../../backend/shared/lib/brand';
 import {
   channelHead,
+  ENV_PREFIX,
   HubHost,
   hubEnv,
   hubInstance,
+  hubSpawnSpec,
   DesktopError,
   isChannelId,
   nodeInstance,
+  resolveRtcBin,
   stdioChild,
   userHome,
   verifyKey,
@@ -94,8 +101,8 @@ test('PATH gains the usual installations on macOS and Linux; Windows keeps its o
 });
 
 test("the app's origin: https under .localhost, named after the product", () => {
-  assert.equal(APP_HOST, `${APP_SLUG}.localhost`);
-  assert.equal(APP_ORIGIN, `https://${APP_SLUG}.localhost`);
+  assert.equal(APP_HOST, `${SLUG}.localhost`);
+  assert.equal(APP_ORIGIN, `https://${SLUG}.localhost`);
 });
 
 test('the key of the system prompts: 32 random bytes as hex, for one launch', () => {
@@ -111,11 +118,10 @@ test('the key of the system prompts: 32 random bytes as hex, for one launch', ()
 const START: HubStart = {
   instance: 'e2e-x',
   nodeInstance: 'e2e-x',
-  localOnly: true,
+  localMachineOnly: true,
   origin: APP_ORIGIN,
   verifyKey: 'k'.repeat(64),
   payload: '/p',
-  web: '/w',
 };
 
 type Behavior = 'ready' | 'failed' | 'silent';
@@ -415,4 +421,317 @@ test('stdioChild triggers hub recovery when stdout closes while the child proces
   // Graceful stop lets stdout close without SIGKILLing the stopping child.
   await host.stop();
   assert.equal(procs[1]!.killedWith, undefined);
+});
+
+test('HubHost.restart stops the old child before spawning a new one, skips crash budget, and recovers from failed dev boots', async () => {
+  const events: string[] = [];
+  let seq = 0;
+  let nextBehavior: Behavior = 'ready';
+  const children: FakeChild[] = [];
+  const s: HubSpawner = {
+    fork() {
+      const id = ++seq;
+      events.push(`fork:${id}`);
+      const child = new FakeChild(nextBehavior, async () => Response.json({ id }));
+      child.on('exit', () => events.push(`exit:${id}`));
+      children.push(child);
+      return child;
+    },
+    pair() {
+      const { port1, port2 } = new MessageChannel();
+      port1.unref();
+      port2.unref();
+      return [port1, port2];
+    },
+    port: (end) => nodePort(end as NodePort),
+  };
+
+  let lostCalled = 0;
+  const host = new HubHost({ spawner: s, start: START, lost: () => lostCalled++, maxRestarts: 1, restartWindowMs: 60_000 });
+  await host.start();
+  assert.deepEqual(await (await host.fetch('/id')).json(), { id: 1 });
+
+  // Multiple deliberate restarts never trip maxRestarts and always stop the old child before forking the replacement.
+  for (let i = 2; i <= 4; i++) {
+    const restarting = host.restart();
+    const pendingReq = host.fetch('/id');
+    await restarting;
+    assert.deepEqual(await (await pendingReq).json(), { id: i });
+  }
+  assert.equal(lostCalled, 0);
+  // Every fork after #1 occurs strictly after the previous child exited (hub lock handoff).
+  assert.ok(events.indexOf('exit:1') < events.indexOf('fork:2'), events.join(', '));
+  assert.ok(events.indexOf('exit:2') < events.indexOf('fork:3'), events.join(', '));
+  assert.ok(events.indexOf('exit:3') < events.indexOf('fork:4'), events.join(', '));
+
+  // A syntax-error boot failure during restart rejects restart() without calling lost(), and a subsequent restart recovers.
+  nextBehavior = 'failed';
+  await assert.rejects(host.restart(), (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubFailed');
+  assert.equal(lostCalled, 0);
+  assert.equal((await host.fetch('/id')).status, 503);
+
+  nextBehavior = 'ready';
+  await host.restart();
+  assert.deepEqual(await (await host.fetch('/id')).json(), { id: 6 });
+  assert.equal(lostCalled, 0);
+
+  // A runtime crash AFTER a successful restart still triggers normal crash recovery.
+  children.at(-1)!.exit(9);
+  assert.deepEqual(await (await host.fetch('/id')).json(), { id: 7 });
+
+  // Calling stop() while restart() is stopping the old child cancels the restart without spawning another child.
+  const beforeStopCount = children.length;
+  const abortedRestart = host.restart();
+  await host.stop();
+  await assert.rejects(abortedRestart, (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubLost');
+  assert.equal(children.length, beforeStopCount);
+});
+
+test('HubHost.restart cancels a pending crash-backoff retry without forking a duplicate child', async () => {
+  let seq = 0;
+  const children: FakeChild[] = [];
+  const s: HubSpawner = {
+    fork() {
+      const id = ++seq;
+      const child = new FakeChild('ready', async () => Response.json({ id }));
+      children.push(child);
+      return child;
+    },
+    pair() {
+      const { port1, port2 } = new MessageChannel();
+      port1.unref();
+      port2.unref();
+      return [port1, port2];
+    },
+    port: (end) => nodePort(end as NodePort),
+  };
+
+  const host = new HubHost({ spawner: s, start: START, lost: () => assert.fail('lost'), maxRestarts: 3, restartWindowMs: 60_000 });
+  await host.start();
+  assert.equal(children.length, 1);
+
+  // Crash schedules a backoff timer (~80-120 ms). Trigger restart() immediately while that timer is pending.
+  children[0].exit(9);
+  const waitingReq = host.fetch('/id');
+  await host.restart();
+  // Give the cancelled backoff microtask / timer window a chance to misfire if broken.
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(children.length, 2, 'only one replacement child should be forked');
+  assert.deepEqual(await (await waitingReq).json(), { id: 2 });
+  assert.deepEqual(await (await host.fetch('/id')).json(), { id: 2 });
+
+  await host.stop();
+});
+
+test('resolveRtcBin follows ENV -> hub sibling -> dev dist/native priority across platforms and degrades gracefully', () => {
+  const rtcEnvKey = `${ENV_PREFIX}RTC_BIN`;
+  const envPath = `/custom/${SLUG}-rtc`;
+  const macHubBin = `/Applications/App.app/Contents/Helpers/${SLUG}`;
+  const macSibling = `/Applications/App.app/Contents/Helpers/${SLUG}-rtc`;
+  const devPath = '/repo/dist/native/rtc-darwin-arm64';
+
+  // 1. Explicit env var wins when present and existing.
+  assert.equal(
+    resolveRtcBin({
+      env: { [rtcEnvKey]: `  ${envPath}  ` },
+      hubBin: macHubBin,
+      repoRoot: '/repo',
+      isPackaged: false,
+      platform: 'darwin',
+      arch: 'arm64',
+      exists: (p) => p === envPath || p === macSibling || p === devPath,
+    }),
+    envPath,
+  );
+
+  // 2. Missing or blank env var falls through to bundled sibling next to hub executable.
+  assert.equal(
+    resolveRtcBin({
+      env: { [rtcEnvKey]: '/missing/rtc' },
+      hubBin: macHubBin,
+      repoRoot: '/repo',
+      isPackaged: false,
+      platform: 'darwin',
+      arch: 'arm64',
+      exists: (p) => p === macSibling || p === devPath,
+    }),
+    macSibling,
+  );
+  assert.equal(
+    resolveRtcBin({
+      env: { [rtcEnvKey]: '   ' },
+      hubBin: `/opt/app/resources/bin/${SLUG}`,
+      repoRoot: '/repo',
+      isPackaged: true,
+      platform: 'linux',
+      exists: (p) => p === `/opt/app/resources/bin/${SLUG}-rtc`,
+    }),
+    `/opt/app/resources/bin/${SLUG}-rtc`,
+  );
+
+  // 3. Windows uses .exe extension and win32 path semantics.
+  const winHubBin = `C:\\Program Files\\App\\resources\\bin\\${SLUG}.exe`;
+  const winSibling = `C:\\Program Files\\App\\resources\\bin\\${SLUG}-rtc.exe`;
+  const winDev = 'C:\\repo\\dist\\native\\rtc-windows-amd64.exe';
+  assert.equal(
+    resolveRtcBin({
+      env: {},
+      hubBin: winHubBin,
+      repoRoot: 'C:\\repo',
+      isPackaged: true,
+      platform: 'win32',
+      arch: 'x64',
+      exists: (p) => p === winSibling,
+    }),
+    winSibling,
+  );
+  assert.equal(
+    resolveRtcBin({
+      env: {},
+      hubBin: winHubBin,
+      repoRoot: 'C:\\repo',
+      isPackaged: false,
+      platform: 'win32',
+      arch: 'x64',
+      exists: (p) => p === winDev,
+    }),
+    winDev,
+  );
+
+  // 4. Dev fallback is used when unpackaged, but skipped when packaged.
+  assert.equal(
+    resolveRtcBin({
+      env: {},
+      hubBin: macHubBin,
+      repoRoot: '/repo',
+      isPackaged: false,
+      platform: 'darwin',
+      arch: 'arm64',
+      exists: (p) => p === devPath,
+    }),
+    devPath,
+  );
+  assert.equal(
+    resolveRtcBin({
+      env: {},
+      hubBin: macHubBin,
+      repoRoot: '/repo',
+      isPackaged: true,
+      platform: 'darwin',
+      arch: 'arm64',
+      exists: (p) => p === devPath,
+    }),
+    undefined,
+  );
+
+  // 5. Returns undefined cleanly when absent everywhere.
+  assert.equal(
+    resolveRtcBin({
+      env: {},
+      hubBin: macHubBin,
+      repoRoot: '/repo',
+      isPackaged: false,
+      platform: 'darwin',
+      arch: 'arm64',
+      exists: () => false,
+    }),
+    undefined,
+  );
+});
+
+test('resolveRtcBin checks real regular files on disk and HubHost forwards optional rtcBin in HubStart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hub-rtc-bin-'));
+  try {
+    const binName = nativeDevFile('rtc');
+    const webrtcDir = join(dir, 'dist', 'native');
+    mkdirSync(webrtcDir, { recursive: true });
+    // A directory at the candidate path must not be mistaken for a binary.
+    const fakeDirAsEnv = join(dir, 'not-a-file');
+    mkdirSync(fakeDirAsEnv);
+    assert.equal(
+      resolveRtcBin({
+        env: { [`${ENV_PREFIX}RTC_BIN`]: fakeDirAsEnv },
+        repoRoot: dir,
+        isPackaged: false,
+      }),
+      undefined,
+    );
+
+    const rtcPath = join(webrtcDir, binName);
+    writeFileSync(rtcPath, '#!/bin/sh\n');
+    const resolved = resolveRtcBin({ env: {}, repoRoot: dir, isPackaged: false });
+    assert.equal(resolved, rtcPath);
+
+    // HubHost forwards rtcBin in HubStart when found.
+    const withRtc = spawner(['ready']);
+    const startWithRtc: HubStart = { ...START, ...(resolved ? { rtcBin: resolved } : {}) };
+    const hostA = new HubHost({ spawner: withRtc.s, start: startWithRtc, lost: () => assert.fail('lost') });
+    await hostA.start();
+    assert.deepEqual(withRtc.children[0].got[0], { t: 'start', start: { ...START, rtcBin: rtcPath } });
+    await hostA.stop();
+
+    // HubHost starts cleanly without rtcBin when absent (graceful degradation).
+    const absent = resolveRtcBin({ env: {}, repoRoot: join(dir, 'empty'), isPackaged: false });
+    assert.equal(absent, undefined);
+    const withoutRtc = spawner(['ready']);
+    const startWithoutRtc: HubStart = { ...START, ...(absent ? { rtcBin: absent } : {}) };
+    const hostB = new HubHost({ spawner: withoutRtc.s, start: startWithoutRtc, lost: () => assert.fail('lost') });
+    await hostB.start();
+    assert.deepEqual(withoutRtc.children[0].got[0], { t: 'start', start: START });
+    await hostB.stop();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('hubSpawnSpec passes through on macOS/Windows and closes inherited fds >= 3 on Linux', async () => {
+  assert.deepEqual(hubSpawnSpec('/opt/hub-bin', ['desktop', '--flag'], 'darwin'), {
+    command: '/opt/hub-bin',
+    args: ['desktop', '--flag'],
+  });
+  assert.deepEqual(hubSpawnSpec('C:\\hub.exe', ['desktop'], 'win32'), {
+    command: 'C:\\hub.exe',
+    args: ['desktop'],
+  });
+
+  const linux = hubSpawnSpec('/opt/hub-bin', ['desktop', 'arg with space $HOME'], 'linux', (p) => p === '/bin/bash');
+  assert.equal(linux.command, '/bin/bash');
+  assert.equal(linux.args[0], '-c');
+  assert.equal(linux.args[2], 'bash');
+  assert.deepEqual(linux.args.slice(3), ['/opt/hub-bin', 'desktop', 'arg with space $HOME']);
+  assert.deepEqual(
+    hubSpawnSpec('/opt/hub-bin', ['desktop'], 'linux', () => false),
+    { command: '/opt/hub-bin', args: ['desktop'] },
+  );
+
+  if (process.platform === 'linux') {
+    const dir = mkdtempSync(join(tmpdir(), 'hub-spawn-fds-'));
+    const marker = join(dir, 'leaked-marker');
+    writeFileSync(marker, 'secret');
+    const fdA = openSync(marker, 'r');
+    const fdB = openSync(marker, 'r');
+    try {
+      const probe = 'for f in /proc/self/fd/*; do readlink "$f" 2>/dev/null || :; done; printf "ARG=%s\\n" "$1"';
+      const spec = hubSpawnSpec('/bin/sh', ['-c', probe, 'probe', 'keep $HOME literal'], 'linux');
+      // Pass marker on both a low fd (3) and a high fd (15, beyond dash's 0-9 limit).
+      const stdio: Array<'pipe' | 'ignore' | number> = ['pipe', 'pipe', 'pipe', fdA];
+      while (stdio.length < 15) stdio.push('ignore');
+      stdio.push(fdB);
+      const out = await new Promise<string>((resolve, reject) => {
+        const child = spawn(spec.command, spec.args, { stdio });
+        let stdout = '';
+        let stderr = '';
+        child.stdout?.on('data', (d: Buffer) => (stdout += d.toString('utf8')));
+        child.stderr?.on('data', (d: Buffer) => (stderr += d.toString('utf8')));
+        child.on('error', reject);
+        child.on('close', (code) => (code === 0 ? resolve(stdout) : reject(new Error(`exit ${code}: ${stderr}`))));
+      });
+      assert.ok(!out.includes('leaked-marker'), `child inherited marker fd:\n${out}`);
+      assert.ok(out.includes('ARG=keep $HOME literal'), `argument was mangled:\n${out}`);
+    } finally {
+      closeSync(fdA);
+      closeSync(fdB);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
 });

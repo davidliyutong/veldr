@@ -6,7 +6,6 @@
 // asked about them and nothing typed into them.
 import { HCError, type Conn } from '#shared/proto/hc/index.ts';
 import type { Backend } from './backend.ts';
-import { goQuote } from './messages.ts';
 import { hiddenRecord, isObject, otherMachine, type Rec } from './records.ts';
 
 export interface Shells {
@@ -20,7 +19,7 @@ export interface Shells {
   send(addr: string, text: string, signal?: AbortSignal): Promise<void>;
 }
 
-const notFound = (addr: string) => new HCError(-32000, `no terminal ${goQuote(addr)}`, 'not_found', '');
+const notFound = (addr: string) => new HCError(-32000, `no terminal ${JSON.stringify(addr)}`, 'not_found', '');
 
 /** The shells of a backend's terminals. */
 export function shells(b: Backend): Shells {

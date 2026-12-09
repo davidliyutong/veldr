@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { Fail } from '../fail.ts';
 import { agentDialer, localSpec, running, sleep, sshSpec, testMachines, waitFor, TEST_INFO } from '../testing.ts';
 import { Op, readLine, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
@@ -11,7 +11,7 @@ import { SSHTimeoutError } from './transport/ssh.ts';
 import { Registry } from './registry.ts';
 import { LOCAL_ID, loadSpecs, sortByOrder, validTarget, type Deploy, type Spec, type State } from './spec.ts';
 
-const tempFile = () => join(mkdtempSync(join(tmpdir(), 'machines-')), 'machines.json');
+const tempFile = () => join(tempDir('machines-'), 'machines.json');
 
 const failCode = (fn: () => unknown): string => {
   try {
@@ -161,7 +161,7 @@ describe('registry', () => {
 
   // A change whose write fails is undone.
   test.skipIf(process.platform === 'win32')('a failed write changes nothing', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'machines-'));
+    const dir = tempDir('machines-');
     const blocked = Registry.open(join(dir, 'machines.json'));
     // A directory where the file should be: the rename fails.
     mkdirSync(join(dir, 'machines.json', 'x'), { recursive: true });
@@ -214,8 +214,7 @@ describe('specs', () => {
     expect(v.reject.length).toBeGreaterThanOrEqual(30);
     for (const ok of [...v.accept, 'user+tag@host', 'me@[fe80::1%en0]:2222', 'ssh://u@h:22', '~alias', '日本'])
       expect([ok, validTarget(ok)]).toEqual([ok, true]);
-    // Go's invalid UTF-8 ("h\xff") has no JS string; lone surrogates are
-    // what a JS string holds instead.
+    // A string that is not UTF-8: lone surrogates.
     for (const bad of [...v.reject, '-oProxyCommand=x', 'a b', 'h`id`', '$(x)', 'h\uD800', 'h\uDC00x', 'x'.repeat(256)])
       expect([bad, validTarget(bad)]).toEqual([bad, false]);
     expect(validTarget('é'.repeat(127))).toBe(true);
@@ -803,7 +802,7 @@ describe('machines', () => {
     const dial = agentDialer();
     const path = tempFile();
     const reg = Registry.open(path);
-    // Stored, but left out of this run (--local-only).
+    // Stored, but left out of this run (the local machine only).
     reg.put(sshSpec('off', 'u@elsewhere', 'elsewhere'));
     const mg = testMachines([localSpec()], { registry: reg, dial });
     let removed = false;

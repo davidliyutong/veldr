@@ -42,7 +42,8 @@ function hasBackdrops(systemVersion: string): boolean {
 
 /** The materials the shell draws on a system (process.platform and
  * process.getSystemVersion()), the opaque one not among them. */
-export function materialsFor(platform: string, systemVersion: string): string[] {
+export function materialsFor(platform: string, systemVersion: string, opts?: { disabled?: boolean }): string[] {
+  if (opts?.disabled) return [];
   if (platform === 'darwin') return MATERIALS.filter((m) => m.mac).map((m) => m.id);
   if (platform === 'win32' && hasBackdrops(systemVersion)) return MATERIALS.filter((m) => m.windows).map((m) => m.id);
   return [];
@@ -55,8 +56,9 @@ export function windowMaterial(
   platform: string,
   systemVersion: string,
   id: string,
+  opts?: { disabled?: boolean },
 ): { vibrancy?: Vibrancy; backdrop?: Backdrop } | undefined {
-  if (!materialsFor(platform, systemVersion).includes(id)) return undefined;
+  if (!materialsFor(platform, systemVersion, opts).includes(id)) return undefined;
   const m = MATERIALS.find((x) => x.id === id)!;
   return platform === 'darwin' ? { vibrancy: m.mac as Vibrancy } : { backdrop: m.windows as Backdrop };
 }

@@ -9,14 +9,16 @@
 //     directory or a directory chosen there);
 //   - the file explorer (filesFeature, docs/features/28-file-explorer.md),
 //     a feature the user can switch off: below /api/m/:id/p/files the
-//     changes it makes, the stat it polls, saving an editor's text,
-//     uploads into its folders and Reveal in Finder, each an action of its
-//     machine side (protocol.ts), and its settings.
+//     changes it makes, the stat it polls, what a selection holds
+//     (Properties), saving an editor's text, uploads into its folders and
+//     Reveal in Finder, each an action of its machine side (protocol.ts),
+//     and its settings.
 //
-// What a file is answered with is the Go hub's: the editor and the
-// previews read these answers as they were, with their errors (a listing's
-// and an upload's error is the agent's text, which the UI shows and
-// matches; a file's is plain text).
+// A file and a download fail with plain text, which the editor shows and
+// a browser tab opened on the URL displays; a listing and an upload fail
+// as every route does, with the agent's code and its text, which the UI
+// shows and matches (web/src/lib/paths.ts folderProblem).
+import { posix } from 'node:path';
 import { createMiddleware } from 'hono/factory';
 import { z } from 'zod';
 import { Op, type Reply, type Stat } from '#shared/proto/agentproto/index.ts';
@@ -24,21 +26,22 @@ import type { ParamsOf } from '#shared/proto/protocol.ts';
 import { agentFail, open } from '#kernel/agent.ts';
 import type { AuditFields } from '#kernel/audit.ts';
 import { defineFeature, type FeatureContext } from '#kernel/feature.ts';
-import { Fail, failOf, forbidden } from '#kernel/fail.ts';
-import { jsonBody, readBody } from '#kernel/http/app.ts';
+import { ERROR_CODE_HEADER, Fail, failOf, forbidden } from '#kernel/fail.ts';
+import { jsonBody } from '#kernel/http/app.ts';
 import { breakableResponse } from '#kernel/http/breakable.ts';
 import type { Ctx, Env } from '#kernel/http/env.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
 import { agentBody, sendChunks, type Transfer } from './body.ts';
 import { Downloads, DownloadCode, type Download } from './downloads.ts';
-import { assertLocalHubPathAllowed, isLocalHubPathDenied } from './guard.ts';
-import { archiveName, baseName, downloadPaths, uploadTarget } from './names.ts';
+import { assertLocalHubPathAllowed, HubFileAction, isLocalHubPathDenied, localHubReadDenier } from './guard.ts';
+import { archiveName, downloadPaths, uploadTarget } from './names.ts';
 import {
   CHANGES,
   MAX_FIND_LIMIT,
   MAX_STAT,
   MAX_UPLOAD,
+  MAX_USAGE_PATHS,
   MAX_WRITE,
   entry,
   filesProtocol,
@@ -49,6 +52,9 @@ import {
 } from './protocol.ts';
 import { FILE_CSP, TransferFail, attachment, failCode, serveFile, serveFileDirect } from './serve.ts';
 import { excludeProblem, settings } from './settings.ts';
+import { FileWatches, WatchUnsupported, type WatchMessage, type Watcher } from './watch.ts';
+import { atLeast } from '#kernel/access/index.ts';
+import type { Page } from '#kernel/pages.ts';
 
 /** How long a stat or a listing may take (a machine that does not answer). */
 const STAT_MS = 20_000;
@@ -67,22 +73,37 @@ function contentLength(req: Request): number {
   return req.body ? -1 : 0;
 }
 
-/** A failure whose error is the agent's text (a listing's, an upload's):
- * the UI shows it and matches it (dialog.ts folderProblem). */
-const prose = (status: number, e: unknown) => {
-  const text = e instanceof Error ? e.message : String(e);
-  return new Fail(text, status, text);
-};
+/** A listing's failure: the agent's code (not_found, denied…) and text
+ * with the status of a stat's failure, not_dir for a path that is there
+ * but no folder (the agent says not_found for any ENOTDIR), the machine's
+ * own failure (offline) as it is, transport for a machine that did not
+ * answer. */
+async function listFailure(m: Machine, path: string, e: unknown, signal: AbortSignal): Promise<Fail> {
+  if (e instanceof Fail) return e;
+  const text = (e as Error).message;
+  if (!(e instanceof AgentError && e.reply)) return new Fail('transport', 502, text);
+  if (e.reply.code === 'not_found' && path) {
+    const st = await statOf(m, path, signal).catch(() => undefined);
+    if (st && !st.is_dir) return new Fail('not_dir', 400, text);
+  }
+  return new Fail(e.reply.code || 'failed', statStatus(e), text, { detail: e.reply.detail });
+}
 
-/** Answers the failures of a route as plain text, as the Go hub's
- * http.Error did: the editor shows that text (EditorPane readFailure). */
+/** Answers the failures of a route as plain text, which a browser tab
+ * opened on it shows, with the code in ERROR_CODE_HEADER, which the UI
+ * shows the text of (EditorPane readFailure, download.ts). */
 const plainErrors = createMiddleware<Env>(async (c, next) => {
   await next();
   if (!c.error) return;
   const f = failOf(c.error);
   c.res = new Response(`${f.message}\n`, {
     status: f.status,
-    headers: { 'Content-Type': 'text/plain; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store' },
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
+      [ERROR_CODE_HEADER]: f.code,
+    },
   });
 });
 
@@ -98,13 +119,7 @@ async function statOf(m: Machine, path: string, signal: AbortSignal): Promise<St
  * permission, 502 when the machine did not answer or failed otherwise. */
 export function statStatus(e: unknown): number {
   if (!(e instanceof AgentError) || !e.reply || e.reply.ok) return 502;
-  let code = e.reply.code ?? '';
-  if (!code) {
-    // An agent from before the codes.
-    const text = e.reply.error ?? '';
-    if (text.includes('no such file or directory') || text.includes('not a directory')) code = 'not_found';
-    else if (text.includes('permission denied')) code = 'denied';
-  }
+  const code = e.reply.code;
   return code === 'not_found' ? 404 : code === 'denied' ? 403 : 502;
 }
 
@@ -113,6 +128,10 @@ export interface FileTransfersOptions {
   now?: () => Date;
   /** The downloads pages follow (a new one by default). */
   downloads?: Downloads;
+  /** Maximum upload body size in bytes (default MAX_UPLOAD; injectable for tests). */
+  maxUpload?: number;
+  /** Notified after an upload writes a file on a machine. */
+  onMutate?: (machineId: string, paths: readonly string[]) => void;
 }
 
 export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
@@ -123,6 +142,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
     setup(ctx) {
       const downloads = o.downloads ?? new Downloads();
       const now = o.now ?? (() => new Date());
+      const maxUpload = o.maxUpload ?? MAX_UPLOAD;
 
       // The downloads a page follows; also a viewer's, who may download.
       ctx.pages.onOpen((p) => () => downloads.forget(p));
@@ -151,7 +171,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           isLocalHubPathDenied({
             machine: c.var.machine,
             level: c.var.level,
-            action: 'read',
+            action: HubFileAction.Read,
             paths: [path],
             settingsPath: ctx.settings.path,
           })
@@ -186,7 +206,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           isLocalHubPathDenied({
             machine: c.var.machine,
             level: c.var.level,
-            action: 'read',
+            action: HubFileAction.Read,
             paths: [path],
             settingsPath: ctx.settings.path,
           })
@@ -199,7 +219,7 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           rep = await c.var.machine.request({ op: Op.FsList, ...(path ? { path } : {}) }, { signal: c.req.raw.signal, timeoutMs: STAT_MS });
           if (!rep.stat) throw new Error('missing stat');
         } catch (e) {
-          throw prose(e instanceof Fail ? e.status : statStatus(e), e);
+          throw await listFailure(c.var.machine, path, e, c.req.raw.signal);
         }
         noStore(c);
         return c.json({ dir: rep.stat, entries: rep.entries ?? [] });
@@ -212,19 +232,19 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
       one.post('/upload', ctx.writable, async (c) => {
         const m = c.var.machine;
         const uploadDir = m.state().info?.upload_dir;
-        if (!uploadDir) throw prose(503, 'machine not connected');
+        if (!uploadDir) throw new Fail('offline', 503, 'machine not connected');
         const q = queryOf(c);
         let target;
         try {
           target = uploadTarget({ name: q.get('name') ?? '', dir: q.get('dir') ?? '' }, uploadDir, now());
         } catch (e) {
-          throw prose(400, e);
+          throw new Fail('bad_request', 400, (e as Error).message);
         }
         if (
           isLocalHubPathDenied({
             machine: m,
             level: c.var.level,
-            action: 'upload',
+            action: HubFileAction.Upload,
             paths: [target.path, ...(q.get('dir') ? [q.get('dir')!] : [])],
             settingsPath: ctx.settings.path,
           })
@@ -232,15 +252,22 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
           ctx.audit.log(c.var.who, 'denied.hub_file', { machine: m.id, path: target.path });
           throw forbidden();
         }
-        ctx.audit.log(c.var.who, 'file.upload', { machine: m.id, path: target.path, size: contentLength(c.req.raw) });
+        const size = contentLength(c.req.raw);
+        ctx.audit.log(c.var.who, 'file.upload', { machine: m.id, path: target.path, size });
+        if (size > maxUpload) throw new Fail('too_large', 413, `more than ${maxUpload} bytes`);
         let rep: Reply;
         try {
           const { conn } = await m.open({ op: Op.FsWrite, ...target }, { signal: c.req.raw.signal });
-          rep = await sendChunks(conn, c.req.raw, MAX_UPLOAD);
+          rep = await sendChunks(conn, c.req.raw, maxUpload);
         } catch (e) {
-          throw prose(502, e);
+          if (e instanceof Fail) throw e;
+          throw new Fail('transport', 502, (e as Error).message);
         }
-        if (!rep.ok) throw prose(502, rep.error ?? '');
+        if (!rep.ok) {
+          if (rep.code === 'too_large') throw new Fail('too_large', 413, rep.error ?? 'file too large');
+          throw new Fail(rep.code || 'failed', 502, rep.error ?? '');
+        }
+        o.onMutate?.(m.id, [rep.stat?.path ?? target.path]);
         noStore(c);
         return c.json(rep.stat ?? null);
       });
@@ -281,7 +308,7 @@ async function download(ctx: FeatureContext, c: Ctx, t: Followed): Promise<Respo
     isLocalHubPathDenied({
       machine: m,
       level: c.var.level,
-      action: 'download',
+      action: HubFileAction.Download,
       paths,
       settingsPath: ctx.settings.path,
     })
@@ -299,7 +326,7 @@ async function download(ctx: FeatureContext, c: Ctx, t: Followed): Promise<Respo
       throw new TransferFail(404, (e as Error).message, failCode(e));
     }
     if (!st.is_dir) {
-      t.describe?.(baseName(st.path ?? paths[0]), st.size);
+      t.describe?.(posix.basename(st.path ?? paths[0]), st.size);
       return serveFile(m, c.req.raw, st, true, t);
     }
   }
@@ -332,28 +359,34 @@ async function download(ctx: FeatureContext, c: Ctx, t: Followed): Promise<Respo
 const MAX_AUDIT_PATHS = 50;
 
 /** Adds the paths a change acts on to its audit record. */
-export function auditTargets(fields: AuditFields, p: { path?: string; paths?: string[]; to?: string; dir?: string }): void {
+export function auditTargets(
+  fields: AuditFields,
+  p: { path?: string; paths?: string[]; dests?: string[]; to?: string; dir?: string },
+): void {
   if (p.path) fields.path = p.path;
   if (p.paths?.length) {
     fields.paths = p.paths.slice(0, MAX_AUDIT_PATHS);
     fields.count = p.paths.length;
   }
+  if (p.dests?.length) fields.dests = p.dests.slice(0, MAX_AUDIT_PATHS);
   if (p.to) fields.to = p.to;
   if (p.dir) fields.dir = p.dir;
 }
 
-/** A whole number as Go's strconv.ParseInt reads it; undefined otherwise. */
-const goInt = (s: string | null) => (s !== null && /^[+-]?\d+$/.test(s) ? Number(s) : undefined);
+/** A whole number, signed when signed; undefined otherwise. */
+const wholeNumber = (s: string | null, signed = false) =>
+  s !== null && (signed ? /^-?\d+$/ : /^\d+$/).test(s) && Number.isSafeInteger(Number(s)) ? Number(s) : undefined;
 
 /** A save's query: path, and the state the editor loaded the file in
- * (mtime and size), or new=1 for a file that must not exist, or force=1. */
+ * (mtime, in milliseconds since 1970, before it for an older file; size),
+ * or new=1 for a file that must not exist, or force=1. */
 export function writeParams(q: URLSearchParams): { path: string; expect?: Entry; force?: true } {
   const path = q.get('path') ?? '';
   if (!path) throw new Fail('bad_request', 400, 'path required');
   if (q.get('force') === '1') return { path, force: true };
   if (q.get('new') === '1') return { path };
-  const mtime = goInt(q.get('mtime'));
-  const size = goInt(q.get('size'));
+  const mtime = wholeNumber(q.get('mtime'), true);
+  const size = wholeNumber(q.get('size'));
   if (mtime === undefined || size === undefined) throw new Fail('bad_request', 400, 'mtime and size, new=1 or force=1 required');
   return { path, expect: { path, exists: true, size, mtime } };
 }
@@ -411,9 +444,13 @@ async function send(
   try {
     rep = await sendChunks(conn, body, limit);
   } catch (e) {
+    if (e instanceof Fail) throw e;
     throw new Fail('transport', 502, (e as Error).message);
   }
-  if (!rep.ok) throw agentFail(rep.code || 'failed', rep.error ?? '');
+  if (!rep.ok) {
+    if (rep.code === 'too_large') throw new Fail('too_large', 413, rep.error ?? 'file too large');
+    throw agentFail(rep.code || 'failed', rep.error ?? '', rep.detail);
+  }
   const r = result.safeParse(rep.plugin ?? {});
   if (!r.success) throw new Fail('invalid_result', 502, `files.${action}: ${r.error.message}`);
   return r.data;
@@ -422,15 +459,98 @@ async function send(
 export interface FilesOptions {
   /** The platform of the hub's host, whose file manager Reveal opens. */
   platform?: string;
+  /** Maximum save body size in bytes (default MAX_WRITE; injectable for tests). */
+  maxWrite?: number;
+  /** Maximum upload body size in bytes (default MAX_UPLOAD; injectable for tests). */
+  maxUpload?: number;
+  /** Notified after a file or directory mutation succeeds on a machine. */
+  onMutate?: (machineId: string, paths: readonly string[]) => void;
 }
 
-export const filesFeature = (o: FilesOptions = {}) =>
-  defineFeature({
+export interface FilesFeature extends ReturnType<typeof defineFeature> {
+  /** Re-stats unwatched subscribed paths on machineId after external Hub writes. */
+  nudge(machineId: string, paths: readonly string[]): void;
+}
+
+export const filesFeature = (o: FilesOptions = {}): FilesFeature => {
+  let nudgeFn: ((machineId: string, paths: readonly string[]) => void) | undefined;
+  const def = defineFeature({
     id: 'files',
     settings,
     setup(ctx) {
       const api = ctx.machineApi;
       const platform = o.platform ?? process.platform;
+      const maxWrite = o.maxWrite ?? MAX_WRITE;
+      const maxUpload = o.maxUpload ?? MAX_UPLOAD;
+
+      // The paths pages follow (watch.ts): what the machines' nodes tell of
+      // them goes to the pages that follow each, checked as a stat of them
+      // would be (the page's level on the machine for the explorer, the
+      // hub's own files) when they ask and whenever something is sent.
+      const watches = new FileWatches({
+        ready: (id) => ctx.machines.get(id)?.ready ?? false,
+        open: async (id, signal) => {
+          const m = ctx.machines.get(id);
+          if (!m) throw new Error('unknown machine');
+          try {
+            return (await open(m, filesProtocol, 'watch', {}, { signal })).conn;
+          } catch (e) {
+            // A node of an earlier release does not know the action.
+            if (e instanceof Fail && e.code === 'bad_params' && e.message.includes('unknown action')) throw new WatchUnsupported(e.message);
+            throw e;
+          }
+        },
+      });
+      const watchers = new WeakMap<Page, Watcher>();
+      const watcherOf = (p: Page): Watcher => {
+        let w = watchers.get(p);
+        if (!w)
+          watchers.set(
+            p,
+            (w = {
+              send: (m: string, data: WatchMessage) => p.send({ t: 'plugin', plugin: 'files', m, data }),
+              may: (m: string, path?: string) => {
+                const machine = ctx.machines.get(m);
+                if (!machine || !p.caller || !ctx.enabledFor(p.client)) return false;
+                const level = p.caller.machineLevel(m, 'files', 'files');
+                if (!level || !atLeast(level, 'view')) return false;
+                return (
+                  path === undefined ||
+                  !isLocalHubPathDenied({ machine, level, action: HubFileAction.Read, paths: [path], settingsPath: ctx.settings.path })
+                );
+              },
+            }),
+          );
+        return w;
+      };
+      ctx.pages.on('files.watch', (p, msg) => {
+        if (typeof msg.m !== 'string' || !Array.isArray(msg.paths)) return;
+        watches.set(watcherOf(p), msg.m, msg.paths);
+      });
+      ctx.pages.onOpen((p) => () => {
+        const w = watchers.get(p);
+        if (w) watches.drop(w);
+      });
+      ctx.machines.subscribe({ state: (st) => watches.machineChanged(st.id) });
+      ctx.onForget((m) => watches.forget(m));
+      ctx.service('watches', async (signal) => {
+        await new Promise((r) => signal.addEventListener('abort', r, { once: true }));
+        watches.close();
+      });
+
+      const nudgeUnwatched = (machineId: string, paths: readonly string[]) => {
+        const m = ctx.machines.get(machineId);
+        if (!m || !paths.length) return;
+        watches.nudgeUnwatched(machineId, paths, (ps) =>
+          ctx.call(m, filesProtocol, 'stat', { paths: ps.slice(0, MAX_STAT) }, { signal: AbortSignal.timeout(STAT_MS) }),
+        );
+      };
+      nudgeFn = nudgeUnwatched;
+      const noteMutated = (machineId: string, paths: readonly string[]) => {
+        if (!paths.length) return;
+        nudgeUnwatched(machineId, paths);
+        o.onMutate?.(machineId, paths);
+      };
 
       // The state of paths (1 to MAX_STAT), which the explorer polls for the
       // directories it shows. A POST for the length of its paths (more than
@@ -441,7 +561,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
         assertLocalHubPathAllowed({
           machine: c.var.machine,
           level: c.var.level,
-          action: 'read',
+          action: HubFileAction.Read,
           paths,
           settingsPath: ctx.settings.path,
         });
@@ -460,7 +580,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
         assertLocalHubPathAllowed({
           machine: c.var.machine,
           level: c.var.level,
-          action: 'read',
+          action: HubFileAction.Read,
           paths: [dir],
           settingsPath: ctx.settings.path,
         });
@@ -511,8 +631,39 @@ export const filesFeature = (o: FilesOptions = {}) =>
           },
           { signal: c.req.raw.signal },
         );
+        // A search of home (or /) reaches the hub's state directory below
+        // it: its entries leave the answer as its own reads are refused.
+        const denied = localHubReadDenier({ machine: c.var.machine, level: c.var.level, settingsPath: ctx.settings.path });
         noStore(c);
-        return c.json(res);
+        return c.json(denied ? { ...res, matches: res.matches.filter((m) => !denied(m.path)) } : res);
+      });
+
+      // Properties: what paths hold (how many files and folders, their
+      // bytes), walked on the machine when asked and bounded there (partial
+      // beyond). It changes nothing, as the stat: a POST for the length of
+      // its paths, which a viewer may send; the request's end stops the walk.
+      api.post('/usage', jsonBody(z.object({ paths: z.array(z.string()).optional() }), { limit: MAX_BODY }), async (c) => {
+        const { paths = [] } = c.req.valid('json');
+        if (paths.length === 0 || paths.length > MAX_USAGE_PATHS || paths.some((p) => !p || p.includes('\0')))
+          throw new Fail('bad_request', 400, `between 1 and ${MAX_USAGE_PATHS} paths`);
+        assertLocalHubPathAllowed({
+          machine: c.var.machine,
+          level: c.var.level,
+          action: HubFileAction.Read,
+          paths,
+          settingsPath: ctx.settings.path,
+        });
+        let r;
+        try {
+          r = await ctx.call(c.var.machine, filesProtocol, 'usage', { paths }, { signal: c.req.raw.signal });
+        } catch (e) {
+          // A node of an earlier release, until one of this build takes over.
+          if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message))
+            throw new Fail('outdated', 400, "the machine's node does not measure folders");
+          throw e;
+        }
+        noStore(c);
+        return c.json(r);
       });
 
       // The changes: their JSON is the action's parameters.
@@ -526,40 +677,61 @@ export const filesFeature = (o: FilesOptions = {}) =>
           if ('paths' in p && Array.isArray(p.paths)) targets.push(...p.paths);
           if ('to' in p && typeof p.to === 'string') targets.push(p.to);
           if ('dir' in p && typeof p.dir === 'string') targets.push(p.dir);
+          if ('dests' in p && Array.isArray(p.dests)) targets.push(...p.dests);
           assertLocalHubPathAllowed({
             machine: c.var.machine,
             level: c.var.level,
-            action: 'mutate',
+            action: HubFileAction.Mutate,
             paths: targets,
             settingsPath: ctx.settings.path,
           });
-          const r = await ctx.call(c.var.machine, filesProtocol, action, p, { signal: c.req.raw.signal });
+          let r;
+          try {
+            r = await ctx.call(c.var.machine, filesProtocol, action, p, { signal: c.req.raw.signal });
+          } catch (e) {
+            // An action a node of an earlier release does not have (untrash),
+            // until one of this build takes over.
+            if (e instanceof Fail && e.code === 'bad_params' && /unknown action/.test(e.message))
+              throw new Fail('outdated', 400, `the machine's node does not ${action}`);
+            throw e;
+          }
+          noteMutated(c.var.machine.id, [...targets, ...(r.paths ?? [])]);
           noStore(c);
           return c.json(r);
         });
       for (const action of CHANGES) change(action);
 
-      // Saves an editor's text (the body, at most MAX_WRITE bytes). A file
-      // that changed since the editor loaded it is a Conflict.
+      // Saves an editor's text (the body, at most MAX_WRITE bytes). Streams
+      // directly to the node without buffering the full body in hub RAM; a
+      // file that changed since the editor loaded it is a Conflict.
       api.post('/write', ctx.mutating('write'), async (c) => {
         const p = writeParams(queryOf(c));
+        const size = contentLength(c.req.raw);
         auditTargets(c.var.audit, p);
         if (p.force) c.var.audit.force = true;
         assertLocalHubPathAllowed({
           machine: c.var.machine,
           level: c.var.level,
-          action: 'write',
+          action: HubFileAction.Write,
           paths: [p.path],
           settingsPath: ctx.settings.path,
         });
-        const text = await readBody(c.req.raw, MAX_WRITE);
+        if (size > maxWrite) throw new Fail('too_large', 413, `more than ${maxWrite} bytes`);
         let r: Result;
         try {
-          r = await send(c.var.machine, 'write', p, text, MAX_WRITE, AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(WRITE_MS)]));
+          r = await send(
+            c.var.machine,
+            'write',
+            p,
+            c.req.raw,
+            maxWrite,
+            AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(WRITE_MS)]),
+          );
         } catch (e) {
           if (e instanceof Fail && e.code === 'conflict') throw new Conflict(conflictOf(e.message));
           throw e;
         }
+        noteMutated(c.var.machine.id, [p.path, ...(r.paths ?? [])]);
         noStore(c);
         return c.json(r);
       });
@@ -577,13 +749,13 @@ export const filesFeature = (o: FilesOptions = {}) =>
         assertLocalHubPathAllowed({
           machine: c.var.machine,
           level: c.var.level,
-          action: 'upload',
+          action: HubFileAction.Upload,
           paths: [p.path],
           settingsPath: ctx.settings.path,
         });
-        if (size > MAX_UPLOAD) throw new Fail('too_large', 413, 'more than 4 GiB');
-        // One byte over the limit reaches the agent, which refuses it.
-        const r = await send(c.var.machine, 'upload', p, c.req.raw, MAX_UPLOAD + 1, c.req.raw.signal);
+        if (size > maxUpload) throw new Fail('too_large', 413, `more than ${maxUpload} bytes`);
+        const r = await send(c.var.machine, 'upload', p, c.req.raw, maxUpload, c.req.raw.signal);
+        noteMutated(c.var.machine.id, [p.path, ...(r.paths ?? [])]);
         noStore(c);
         return c.json(r);
       });
@@ -616,7 +788,7 @@ export const filesFeature = (o: FilesOptions = {}) =>
             assertLocalHubPathAllowed({
               machine: c.var.machine,
               level: c.var.level,
-              action: 'read',
+              action: HubFileAction.Read,
               paths: [path],
               settingsPath: ctx.settings.path,
             });
@@ -630,3 +802,8 @@ export const filesFeature = (o: FilesOptions = {}) =>
       );
     },
   });
+  return {
+    ...def,
+    nudge: (machineId, paths) => nudgeFn?.(machineId, paths),
+  };
+};

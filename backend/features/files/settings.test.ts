@@ -24,7 +24,7 @@ test('exclude patterns', () => {
   expect(validate(exclude, ['node_modules'])).toEqual({ ok: true, value: ['node_modules'] });
 });
 
-test('patterns as Go path.Match parses them', () => {
+test('well-formed patterns', () => {
   const cases: Record<string, boolean> = {
     '*': true,
     'a?c': true,
@@ -47,7 +47,7 @@ test('patterns as Go path.Match parses them', () => {
 // Every setting is in the feature's section, which names the feature.
 test('settings section', () => {
   for (const [key, s] of Object.entries(settings.settings ?? {})) expect([key, s.section]).toEqual([key, 'files']);
-  expect(settings.sections).toEqual([{ id: 'files', order: 66, plugin: 'files' }]);
+  expect(settings.sections).toEqual([{ id: 'files', order: 61, domain: 'plugins', plugin: 'files' }]);
 });
 
 test('files.openLinks defaults to editor and accepts vscode', () => {

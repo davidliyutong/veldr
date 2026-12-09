@@ -1,6 +1,6 @@
 // What a machine is to the hub: its record (Spec), and what the pages see
 // of it (State).
-import type { Info } from '#shared/proto/agentproto/index.ts';
+import type { CoreKind, Info } from '#shared/proto/agentproto/index.ts';
 
 /** The id of the machine the hub runs on. */
 export const LOCAL_ID = 'local';
@@ -19,6 +19,8 @@ export interface Spec {
 
 export type Status = 'connecting' | 'ready' | 'auth_required' | 'error' | 'disabled';
 
+export type MachineTransport = 'local' | 'yamux' | 'quic';
+
 /** Why a machine in error is never dialed. */
 export const Unusable = {
   /** A stored ssh target validTarget refuses. */
@@ -32,6 +34,9 @@ export interface HCState {
   state: 'starting' | 'ready' | 'error';
   code?: string;
   version?: string;
+  /** Which terminal core answers: the node's own or herdr-core (from its
+   * hello, which also tells nodes of earlier releases apart). */
+  kind?: CoreKind;
 }
 
 /** What a connecting machine's dial is doing (dialSSH): probing the
@@ -63,6 +68,8 @@ export interface State extends Spec {
    * for manual Retry or Disable. */
   stopped?: boolean;
   platform?: string;
+  /** Active transport when ready ('local', 'yamux', or 'quic'). */
+  transport?: MachineTransport;
   info?: Info;
   hc?: HCState;
   /** Milliseconds since the epoch. */

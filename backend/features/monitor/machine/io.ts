@@ -4,7 +4,7 @@
 // path is still stuck no other starts, so a dead mount or a process stuck
 // in the kernel holds one thread of the pool, not one per sample. Reads are
 // asynchronous: the agent's other sessions go on meanwhile.
-import { access, constants, readdir, readFile, stat, statfs } from 'node:fs/promises';
+import { access, constants, readdir, readFile, readlink, stat, statfs } from 'node:fs/promises';
 import { delimiter, join } from 'node:path';
 import { execa } from 'execa';
 
@@ -53,6 +53,11 @@ export class Bounded {
   /** A directory's names, null when it cannot be read within ms. */
   names(path: string, ms: number): Promise<string[] | null> {
     return this.run(`readdir:${path}`, ms, () => readdir(path));
+  }
+
+  /** Where a link points, null when it cannot be read within ms. */
+  link(path: string, ms: number): Promise<string | null> {
+    return this.run(`readlink:${path}`, ms, () => readlink(path));
   }
 
   /** The owner of a path, null when it cannot be read within ms. */

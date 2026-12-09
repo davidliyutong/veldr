@@ -11,10 +11,13 @@
 #   5. README.md and README.zh-CN.md have the same section structure
 #   6. CHANGELOG.md's [Unreleased] is one list without subsections
 #   7. the files generated from spec/tokens.json and the settings
-#      registry are current
-#   8. the pinned native submodule releases (vt, encoder, gpupick,
-#      gui-helper in backend/scripts/deps.ts) and the staged vt Wasm,
-#      gpupick libraries and GUI helpers match their recorded SHA-256 digests
+#      registry are current, and every var(--...) in web/src/**/*.css resolves
+#      to a defined CSS custom property or allowlisted runtime property
+#   8. the pinned native submodule releases (vt, encoder in
+#      backend/scripts/deps.ts) and the staged vt Wasm match their recorded
+#      SHA-256 digests; the helpers of native/ have well-formed toolchain
+#      pins and license notices for every Go module, and built ones match
+#      dist/native/SHA256SUMS (backend/scripts/native.ts)
 #   9. every shared test vector (spec/vectors) is run by the web UI's
 #      tests
 #  10. Bun's APIs (Bun.*, bun:*) are used only by what runs under Bun alone:
@@ -25,6 +28,27 @@
 #      backend/scripts/codex-schema.ts)
 #  13. Anthropic's Agent SDK is imported for its types only outside the
 #      tests, and is no production dependency: no executable carries it
+#  14. desktopShell is referenced only inside web/src/host/desktop/ (plus
+#      web/src/host/contract.ts and test mocks under web/src/__tests__/), and
+#      web/src/host/contract.ts has zero imports
+#  15. hub UI vs backend split: every HTTP route, WebSocket endpoint, /ws
+#      event and setting carries an explicit owner ('ui' | 'backend'),
+#      UI-owned settings have scope 'app', and UI-side modules do not
+#      import backend internal modules (backend/scripts/ownership.ts)
+#  16. hublink (`backend/shared/proto/hublink`) uses Node built-in modules
+#      only, and L1+ modules depend only on the L0 `Transport` interface
+#      (no concrete transports, no backend app imports)
+#  17. backend API contract snapshot (`spec/hub-api/snapshot.json`,
+#      `backend/scripts/hub-api.ts`) stays in sync with live backend routes,
+#      WS protocols and error codes, requiring an `api` version bump on
+#      breaking removals or changes
+#  18. committed Wrangler deployment templates (cloud/wrangler.toml,
+#      mobile/wrangler.toml, site/wrangler.jsonc) contain no non-commented
+#      account_id, no non-placeholder database_id, and no custom-domain
+#      routes, and no wrangler.local.* files are tracked in git
+#  19. web plugin import boundaries (backend/scripts/plugin-boundaries.ts):
+#      no plugin under web/src/plugins/<id>/ imports from another plugin's
+#      directory, and web/src/plugins/platform/ imports no plugin directory
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
@@ -37,11 +61,19 @@ slug=$(sed -n "s/^export const SLUG = '\(.*\)';$/\1/p" backend/shared/lib/brand.
 echo "==> brand literals"
 # String literals containing the slug outside the brand files, ignoring
 # comments.
-hits=$(grep -rnE --include='*.ts' --include='*.tsx' "[\"'\`][^\"'\`]*\b${slug}\b" web/src extensions/*/src desktop/src backend site/src --exclude-dir=node_modules 2>/dev/null \
-  | grep -vE '(web/src/brand\.ts|backend/shared/lib/brand\.ts|extensions/[^/]+/src/brand\.ts|\.test\.ts:|__tests__/|/testdata/|/testing\.ts:)' \
+hits=$(grep -rnE --include='*.ts' --include='*.tsx' "[\"'\`][^\"'\`]*\b${slug}\b" web/src extensions/*/src desktop/src backend site/src cloud/src cloud/web/src mobile/src --exclude-dir=node_modules 2>/dev/null \
+  | grep -vE '(web/src/brand\.ts|backend/shared/lib/brand\.ts|extensions/[^/]+/src/brand\.ts|cloud/src/brand\.ts|cloud/web/src/brand\.ts|mobile/src/brand\.ts|\.test\.tsx?:|__tests__/|/testdata/|/testing\.ts:)' \
   | grep -vE '^[^:]+:[0-9]+:\s*(//|/?\*)' || true)
 if [[ -n "$hits" ]]; then
-  echo "hardcoded '${slug}' (use backend/shared/lib/brand.ts, web/src/brand.ts or the extension's src/brand.ts):"
+  echo "hardcoded '${slug}' (use the package's brand.ts):"
+  echo "$hits"
+  fail=1
+fi
+# The helpers of native/ carry no product name: the hub's build and the
+# desktop packaging name them.
+hits=$(grep -rniE --include='*.go' --include='*.zig' --include='*.c' --include='*.h' --include='*.sh' "\b${slug}\b" native 2>/dev/null || true)
+if [[ -n "$hits" ]]; then
+  echo "the product name in native/ (helpers carry none):"
   echo "$hits"
   fail=1
 fi
@@ -79,10 +111,163 @@ if grep -qE '"@anthropic-ai/claude-agent-sdk"' <(sed -n '/"dependencies"/,/}/p' 
   fail=1
 fi
 
+echo "==> desktopShell confined to web/src/host/desktop"
+# The web UI talks to the desktop shell exclusively through web/src/host/ ports.
+# Direct desktopShell references are permitted only in web/src/host/desktop/,
+# web/src/host/contract.ts and web/src/host/contract/ (its derived interface),
+# and test mocks under web/src/__tests__/.
+hits=$(grep -rnE --include='*.ts' --include='*.tsx' '\bdesktopShell\b' web/src --exclude-dir=node_modules 2>/dev/null \
+  | grep -vE '^web/src/(host/desktop/|host/contract(\.ts:|/)|__tests__/)' \
+  | grep -vE '^[^:]+:[0-9]+:\s*(//|/?\*)' || true)
+if [[ -n "$hits" ]]; then
+  echo "desktopShell referenced outside web/src/host/desktop/ (use web/src/host/ ports instead):"
+  echo "$hits"
+  fail=1
+fi
+
+echo "==> host contract has zero external imports"
+# web/src/host/contract.ts and web/src/host/contract/*.ts must stay strictly
+# self-contained: zero require(), zero dynamic import(), zero bare side-effect
+# imports, and every static import/export-from must point only to ./contract/<m>
+# (from contract.ts) or a sibling ./<m> (from contract/*.ts).
+contract_bad=0
+while IFS= read -r f; do
+  [[ -f "$f" ]] || continue
+  dyn=$(grep -nE '(^|[^A-Za-z0-9_$])(require|import)[[:space:]]*\(|^[[:space:]]*import[[:space:]]+["'\'']' "$f" 2>/dev/null \
+    | grep -vE '^[0-9]+:[[:space:]]*(//|/?\*)' || true)
+  if [[ -n "$dyn" ]]; then
+    echo "$f: forbidden require()/dynamic/side-effect import in host contract:"
+    echo "$dyn"
+    contract_bad=1
+  fi
+  specs=$(grep -nE '(^|[[:space:]}])from[[:space:]]+["'\''][^"'\'']+["'\'']' "$f" 2>/dev/null \
+    | grep -vE '^[0-9]+:[[:space:]]*(//|/?\*)' \
+    | sed -E "s/^([0-9]+):.*from[[:space:]]+['\"]([^'\"]+)['\"].*/\1:\2/" || true)
+  while IFS= read -r entry; do
+    [[ -z "$entry" ]] && continue
+    line=${entry%%:*}
+    spec=${entry#*:}
+    if [[ "$f" == "web/src/host/contract.ts" ]]; then
+      if [[ ! "$spec" =~ ^\./contract/[A-Za-z0-9_-]+$ ]]; then
+        echo "$f:$line: host contract barrel must only re-export ./contract/<module> (found '$spec')"
+        contract_bad=1
+      fi
+    else
+      if [[ ! "$spec" =~ ^\./[A-Za-z0-9_-]+$ ]]; then
+        echo "$f:$line: host contract module must only import sibling ./<module> (found '$spec')"
+        contract_bad=1
+      fi
+    fi
+  done <<< "$specs"
+done < <(find web/src/host/contract.ts web/src/host/contract -type f -name '*.ts' 2>/dev/null | sort)
+if [[ "$contract_bad" -ne 0 ]]; then
+  fail=1
+fi
+
+echo "==> cross references between the renderer, the shell, the hub and the Mobile PWA"
+# web/ (the renderer), desktop/ (the shell), backend/ (the hub) and mobile/
+# (the Mobile PWA) meet at named modules only. The shell takes from the
+# renderer the host contract, the key parser (keys), the PortSocket it hands
+# the pages (lib/portSocket) and its own messages (i18n/shell); keys and
+# portSocket import nothing, i18n/shell only its dictionaries. The renderer
+# takes nothing of the hub, the shell or the Mobile PWA (spec/'s JSON is
+# shared data); the hub takes nothing of the renderer or the shell; the
+# Mobile PWA may take the renderer's modules but nothing of the shell.
+# Runtime code only: tests, their helpers and testdata, and the build's
+# scripts (backend/scripts, which write web/src's generated files) may reach
+# further.
+xref_bad=0
+# The repository path of spec relative to file f's directory.
+xref_resolve() {
+  local IFS=/ part
+  local -a parts out=()
+  read -ra parts <<< "$(dirname "$1")/$2"
+  for part in "${parts[@]}"; do
+    case "$part" in
+      '' | .) ;;
+      ..) [[ ${#out[@]} -gt 0 ]] && unset 'out[${#out[@]}-1]' ;;
+      *) out+=("$part") ;;
+    esac
+  done
+  echo "${out[*]}"
+}
+# "file:line:spec" of every relative import, export-from, import() and
+# require() of the files on stdin, comments aside.
+xref_specs() {
+  xargs grep -HnE "(\bfrom[[:space:]]+|^[[:space:]]*import[[:space:]]+|import\(|require\()[[:space:]]*['\"]\.[^'\"]*['\"]" 2>/dev/null \
+    | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|/?\*)' \
+    | sed -E "s/^([^:]+:[0-9]+):.*(from[[:space:]]+|import[[:space:]]+|import\(|require\()[[:space:]]*['\"](\.[^'\"]*)['\"].*/\1:\3/"
+}
+xref_runtime() { grep -vE '(\.test\.tsx?$|/__tests__/|/testdata/|/testing\.ts$|/node_modules/)'; }
+while IFS= read -r entry; do
+  f=${entry%%:*}; rest=${entry#*:}; line=${rest%%:*}; spec=${rest#*:}
+  target=$(xref_resolve "$f" "$spec")
+  case "$f" in
+    desktop/*)
+      if [[ "$target" == web/* && ! "$target" =~ ^web/src/(host/contract(\.ts|/[A-Za-z0-9_-]+(\.ts)?)?|keys(\.ts)?|lib/portSocket(\.ts)?|i18n/shell(\.ts)?)$ ]]; then
+        echo "$f:$line: the shell imports '$spec' of the renderer (only host/contract, keys, lib/portSocket and i18n/shell)"
+        xref_bad=1
+      fi ;;
+    web/*)
+      if [[ "$target" =~ ^(backend|desktop|mobile)/ || ( "$target" == spec/* && "$target" != *.json ) ]]; then
+        echo "$f:$line: the renderer imports '$spec' (nothing of backend/, desktop/ or mobile/; spec/'s JSON only)"
+        xref_bad=1
+      fi ;;
+    backend/*)
+      if [[ "$target" =~ ^(web|desktop)/ ]]; then
+        echo "$f:$line: '$spec' is the renderer's or the shell's (the hub imports neither)"
+        xref_bad=1
+      fi ;;
+    mobile/*)
+      if [[ "$target" == desktop/* ]]; then
+        echo "$f:$line: '$spec' is the shell's (the Mobile PWA imports nothing of desktop/)"
+        xref_bad=1
+      fi ;;
+  esac
+done < <(
+  {
+    find desktop/src desktop/helper -type f \( -name '*.ts' -o -name '*.mjs' \) 2>/dev/null
+    ls desktop/*.cjs desktop/*.mjs 2>/dev/null
+    find web/src -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null
+    find backend -type f -name '*.ts' -not -path 'backend/scripts/*' -not -path '*/node_modules/*' 2>/dev/null
+    find mobile/src -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null
+  } | xref_runtime | sort | xref_specs | grep -E ":[^:]*(^|/)(web|desktop|backend|mobile|spec)/[^:]*$"
+)
+for f in web/src/keys.ts web/src/lib/portSocket.ts; do
+  hits=$(grep -nE "(\bfrom[[:space:]]+|^[[:space:]]*import[[:space:]]|import\(|require\()" "$f" | grep -vE '^[0-9]+:[[:space:]]*(//|/?\*)' || true)
+  if [[ -n "$hits" ]]; then
+    echo "$f imports (the shell takes it as it is: it imports nothing):"
+    echo "$hits"
+    xref_bad=1
+  fi
+done
+while IFS= read -r entry; do
+  spec=${entry##*:}
+  if [[ ! "$spec" =~ ^\./shell\.(en|zh-CN)$ ]]; then
+    echo "${entry%:*}: the shell's messages import '$spec' (only ./shell.en and ./shell.zh-CN)"
+    xref_bad=1
+  fi
+done < <(ls web/src/i18n/shell.ts web/src/i18n/shell.en.ts web/src/i18n/shell.zh-CN.ts | xref_specs)
+if [[ "$xref_bad" -ne 0 ]]; then
+  fail=1
+fi
+
 echo "==> flags and endpoints documented"
 # Every flag of the command line and every route of the hub, composed as
 # serve composes it (backend/scripts/reference.ts).
 (cd backend && bun scripts/reference.ts) || fail=1
+
+echo "==> hub UI vs backend ownership and dependency direction"
+# Every HTTP route, WebSocket endpoint, /ws event and setting carries an
+# explicit owner, UI settings have scope 'app', and UI-side modules do not
+# import backend internals (backend/scripts/ownership.ts).
+(cd backend && bun scripts/ownership.ts) || fail=1
+
+echo "==> backend API contract snapshot"
+# Every backend-owned route, /api/v1/term, chat WS, GUI WS, /ws backend event,
+# proxy subtree, capability and error code matches spec/hub-api/snapshot.json;
+# breaking removals or changes require bumping HUBLINK_API_VERSION.
+(cd backend && bun scripts/hub-api.ts --check) || fail=1
 
 echo "==> third-party notices"
 scripts/notices.sh --check || fail=1
@@ -100,6 +285,7 @@ fi
 
 echo "==> design tokens and settings keys"
 bun backend/scripts/tokens.ts --check || fail=1
+bun backend/scripts/css-tokens.ts --check || fail=1
 (cd backend && bun scripts/registry.ts --check) || fail=1
 
 echo "==> Codex's app-server types"
@@ -108,8 +294,156 @@ echo "==> Codex's app-server types"
 echo "==> pinned native submodules"
 bun backend/scripts/fetch-deps.ts --check || fail=1
 
+echo "==> native helpers"
+bun backend/scripts/native.ts --check || fail=1
+
 echo "==> CLI installer shell syntax"
 sh -n scripts/install.sh || fail=1
+
+echo "==> wrangler templates free of personal IDs"
+# Committed Wrangler templates must remain safe for open-source distribution:
+# no non-commented account_id, no real non-zero database_id (placeholder
+# 00000000-0000-0000-0000-000000000000 only), and no non-commented routes.
+bun - <<'EOF' || fail=1
+import { readFileSync } from 'node:fs';
+
+const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
+const templates = ['cloud/wrangler.toml', 'mobile/wrangler.toml', 'site/wrangler.jsonc'];
+let bad = false;
+
+function inspect(file: string, value: unknown, path: string): void {
+  if (Array.isArray(value)) {
+    value.forEach((item, i) => inspect(file, item, `${path}[${i}]`));
+    return;
+  }
+  if (!value || typeof value !== 'object') return;
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const loc = path ? `${path}.${k}` : k;
+    if (k === 'account_id') {
+      console.error(`${file}: forbidden non-commented ${loc} (move personal account IDs to git-ignored wrangler.local.*)`);
+      bad = true;
+    } else if (k === 'database_id' || k === 'preview_database_id') {
+      if (v !== ZERO_UUID) {
+        console.error(`${file}: forbidden non-placeholder ${loc}=${JSON.stringify(v)} (template must use ${ZERO_UUID})`);
+        bad = true;
+      }
+    } else if (k === 'routes' || k === 'route' || k === 'custom_domain') {
+      console.error(`${file}: forbidden non-commented ${loc} (move live custom-domain routes to git-ignored wrangler.local.*)`);
+      bad = true;
+    }
+    inspect(file, v, loc);
+  }
+}
+
+for (const file of templates) {
+  let raw: string;
+  try {
+    raw = readFileSync(file, 'utf8');
+  } catch (err) {
+    console.error(`${file}: failed to read template (${(err as Error).message})`);
+    bad = true;
+    continue;
+  }
+  let parsed: unknown;
+  try {
+    parsed = file.endsWith('.toml') ? Bun.TOML.parse(raw) : Bun.JSONC.parse(raw);
+  } catch (err) {
+    console.error(`${file}: failed to parse template (${(err as Error).message})`);
+    bad = true;
+    continue;
+  }
+  inspect(file, parsed, '');
+}
+
+if (bad) process.exit(1);
+EOF
+if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  tracked_local=$(git ls-files '*wrangler.local.toml' '*wrangler.local.jsonc' '*.dev.vars*' 2>/dev/null || true)
+  if [[ -n "$tracked_local" ]]; then
+    echo "git tracks local Wrangler config or secret file(s) (remove from index; must stay git-ignored):"
+    echo "$tracked_local"
+    fail=1
+  fi
+fi
+
+echo "==> hublink L1+ import boundary"
+# L0 files (and the top-level barrel index.ts) may use Node built-ins and
+# zero-import shared constants (brand, bunenv). Every other non-test module in
+# backend/shared/proto/hublink/ is L1+ and may import ONLY node:* built-ins,
+# ./transport, and other L1+ modules (never concrete L0 transports or app code).
+hl_dir="backend/shared/proto/hublink"
+if [[ -d "$hl_dir" ]]; then
+  for f in "$hl_dir"/*.ts; do
+    base=$(basename "$f")
+    case "$base" in
+      *.test.ts) continue ;;
+    esac
+    # Extract module specifiers from single-line, multi-line, side-effect, and dynamic imports/exports (ignoring comments).
+    specs=$(grep -nE "(\bfrom[[:space:]]+|^[[:space:]]*import[[:space:]]+|import\(|require\()[[:space:]]*['\"][^'\"]+['\"]" "$f" \
+      | grep -vE '^[0-9]+:[[:space:]]*(//|/?\*)' \
+      | sed -E "s/^([0-9]+):.*(from[[:space:]]+|import[[:space:]]+|import\(|require\()[[:space:]]*['\"]([^'\"]+)['\"].*/\1:\3/" || true)
+    while IFS= read -r entry; do
+      [[ -z "$entry" ]] && continue
+      line=${entry%%:*}
+      spec=${entry#*:}
+      case "$base" in
+        transport.ts|framing.ts|stdio.ts|socket.ts|ssh.ts|memory.ts|index.ts)
+          # L0 + barrel: allow node:*, relative ./*, (for ssh.ts) zero-import brand/bunenv,
+          # and (for index.ts barrel) ../hublink-transports/* re-exports only.
+          if [[ "$spec" == node:* || "$spec" == ./* ]]; then
+            continue
+          fi
+          if [[ "$base" == "ssh.ts" && ( "$spec" == "../../lib/brand" || "$spec" == "../../lib/bunenv" ) ]]; then
+            continue
+          fi
+          if [[ "$base" == "index.ts" && "$spec" == ../hublink-transports/* ]]; then
+            continue
+          fi
+          echo "$f:$line: forbidden import '$spec' in hublink L0 (Node built-ins only)"
+          fail=1
+          ;;
+        *)
+          # L1+ modules: allow node:* and ./transport or peer L1+ modules only (no concrete L0 transports).
+          if [[ "$spec" == node:* ]]; then
+            continue
+          fi
+          if [[ "$spec" == ./* ]]; then
+            target=${spec#./}
+            target=${target%.ts}
+            case "$target" in
+              framing|stdio|socket|ssh|memory|rtc|wss|index)
+                echo "$f:$line: hublink L1+ module imports concrete L0 transport '$spec' (must depend only on ./transport)"
+                fail=1
+                ;;
+              *) ;;
+            esac
+            continue
+          fi
+          echo "$f:$line: forbidden import '$spec' in hublink L1+ (must depend only on node:* and ./transport)"
+          fail=1
+          ;;
+      esac
+    done <<< "$specs"
+  done
+fi
+
+echo "==> hublink L0 transports' imports"
+# The concrete transports beside hublink (WSS, WebRTC, the candidate
+# fallback) may use Node built-ins, the ws package, each other and hublink's
+# transport interface, never the layers above it or app code.
+for f in backend/shared/proto/hublink-transports/*.ts; do
+  case "$f" in *.test.ts) continue ;; esac
+  while IFS= read -r spec; do
+    [[ -z "$spec" ]] && continue
+    case "$spec" in
+      node:* | ./* | ws | ../hublink/transport | ../hublink/transport.ts) ;;
+      *) echo "$f: forbidden import '$spec' in a hublink L0 transport"; fail=1 ;;
+    esac
+  done < <(grep -vE '^\s*(//|/?\*)' "$f" | grep -oE "(from|import)\s+['\"][^'\"]+['\"]" | sed -E "s/.*['\"]([^'\"]+)['\"]/\1/")
+done
+
+echo "==> web plugin import boundaries"
+bun backend/scripts/plugin-boundaries.ts --check || fail=1
 
 echo "==> shared test vectors"
 # The web UI's tests, or the desktop shell's for vectors the hub shares

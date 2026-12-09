@@ -31,7 +31,7 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
   // private, named after the data directory and a hash of its path, so two
   // homes (tests) never share one; else in the data directory, named after
   // the host's id.
-  test('TestRunDir', () => {
+  test('the runtime directory', () => {
     const root = temp();
     withRuntimeRoot(root);
     const base = join(temp(), '.app-dev');
@@ -55,7 +55,7 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
 
   // makeDirs creates the directories private, fixes looser modes and
   // refuses a link in the runtime directory's place.
-  test('TestMake', () => {
+  test('makeDirs', () => {
     withRuntimeRoot(join(temp(), 'none'));
     const d = dirsOf(join(temp(), '.app'));
     mkdirSync(d.run, { recursive: true, mode: 0o755 });
@@ -63,7 +63,7 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
     makeDirs(d);
     for (const p of [d.base, d.host, d.run]) expect([p, statSync(p).mode & 0o777]).toEqual([p, 0o700]);
     expect(dirname(d.host)).toBe(join(d.base, HOSTS_DIR));
-    expect(basename(d.host)).toBe(hostid.key());
+    expect(basename(d.host)).toBe(hostid.fileKey());
     const target = temp();
     const run = join(temp(), 'run');
     symlinkSync(target, run);

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { badgeCount, lookedAt, notifyAgent, requestNotifyPermission, resetNotifyForTests, updateBadge } from '../notify';
+import { dismissAttentionItem, resetDismissed } from '../dismissedAttention';
 import * as L from '../term/layout';
 import { builtinDefaults, useSettings, type SettingValue } from '../settings';
 import { useStore } from '../state/store';
@@ -63,6 +64,7 @@ describe('the page', () => {
     useTerms.setState({ machines: { m: { terminals: { t1: rec('t1', 'blocked'), t2: rec('t2', 'blocked'), t3: rec('t3', 'working') } } } });
   });
   afterEach(() => {
+    resetDismissed();
     resetNotifyForTests();
     shown.length = 0;
     badge.length = 0;
@@ -203,5 +205,19 @@ describe('the page', () => {
     useTerms.setState({ machines: { m: { ...termsState, layout: unmuted } } });
     expect(badge.at(-1)).toBe(2);
     expect(document.title).toMatch(/^\(2\) /);
+  });
+
+  it('excludes client-dismissed blocked items and offline machines from the badge', () => {
+    updateBadge(true);
+    expect(badge.at(-1)).toBe(2);
+    const t1 = useTerms.getState().machines.m.terminals.t1;
+    dismissAttentionItem({ m: 'm', terminal: 't1', record: t1, status: 'blocked' });
+    expect(badge.at(-1)).toBe(1);
+    expect(document.title).toMatch(/^\(1\) /);
+
+    // Offline/disabled machine clears remaining badge immediately.
+    useStore.getState().setMachines([{ id: 'm', label: 'gpu', kind: 'ssh', status: 'error' } as unknown as MachineState]);
+    expect(badge.at(-1)).toBe('clear');
+    expect(document.title).not.toMatch(/^\(/);
   });
 });

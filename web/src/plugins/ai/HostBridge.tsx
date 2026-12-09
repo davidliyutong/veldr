@@ -1,65 +1,91 @@
 // Background host bridge mounted while plugins.ai.enabled is on:
 // attaches cycle-free hooks into Monaco editors (Explain, Translate and
-// Dictate menu actions, editors as dictation targets, FIM inline
-// completion), GitPanel/DiffPane/GraphDetail, Conversation, global
-// push-to-talk, tab-switch/unmount speech teardown, and renders the shared
+// Dictate actions of the command palette, Dictate in the editor's menu,
+// editors as dictation targets, FIM inline completion), the menus of
+// selected text in terminals, chat transcripts, Markdown previews and
+// editors (Explain, Translate: selectionActions.ts, monacoMenu.tsx),
+// GitPanel/DiffPane/GraphDetail, Conversation, push-to-talk
+// (the keys of ai.pushToTalk), tab-switch/unmount speech teardown, and renders the shared
 // Explain/Translate and Dictation HUD floats (portals to the body: this is
 // a status bar item, whose styles must not reach them).
 import { useEffect, useRef } from 'react';
-import type * as MonacoNs from 'monaco-editor';
+import { Languages, Mic, Sparkles } from 'lucide-react';
 import { APP_SLUG } from '../../brand';
 import { t } from '../../i18n';
 import { useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import { shownRect } from '../../components/anchoredFloat';
+import { registerSelectionAction, type SelectionAction, type SelectionContext, type SelectionSurface } from '../../selectionActions';
 import { registerConversationAiHooks, useConversationAiHooks } from '../../conversation/aiHooks';
 import { useTerminalAiHooks } from '../../term/aiHooks';
 import { useProviders } from '../../ai/providers';
-import { registerGitAiHooks } from '../git/aiHooks';
+import { GitAiHooksService, serviceRegistry } from '../platform';
 import { registerMonacoEditorHook } from '../monacoHooks';
+import { addEditorMenuItems, editorSelection } from '../monacoMenu';
 import { sliceUtf8Head, sliceUtf8Tail } from './api';
+import { dictationAvailable } from './available';
 import { BatchReviewButton } from './BatchReview';
 import { CommitButton } from './CommitButton';
 import { DictationHud } from './DictationHud';
 import { DiffHunkOverlay, DiffToolbarReview } from './DiffReview';
+import { resetDiffReviews } from './diffReviews';
 import { dictationComposerSent, useDictation } from './dictation';
-import { attachEditorDictation, editorPointRect, useEditorDictationTargets, watchEditor } from './editorDictation';
+import { attachEditorDictation, useEditorDictationTargets } from './editorDictation';
 import { createInlineCompleteManager } from './inlineComplete';
 import { toggleDictation } from './MicButton';
 import { installPushToTalk } from './pushToTalk';
 import { ResultOverlay } from './ResultOverlay';
 import { SpeechButton } from './SpeechButton';
-import { useAi, type OverlayAnchor } from './state';
+import { editorSourceHint, useAi } from './state';
 import './ai.css';
 
 const MAX_SURROUNDING_BYTES = 4 << 10;
 
+/** What a translation of text selected on a surface keeps: a chat's
+ * Markdown, a document's prose, a terminal's text as it is, an editor's by
+ * its language (a Markdown file's whole, code's comments). */
+const SELECTION_SOURCE_HINT: Record<Exclude<SelectionSurface, 'editor'>, 'chat_message' | 'text'> = {
+  terminal: 'text',
+  chat: 'chat_message',
+  document: 'text',
+};
+const sourceHintOf = (at: SelectionContext) =>
+  at.surface === 'editor' ? editorSourceHint(at.codeLanguage ?? '') : SELECTION_SOURCE_HINT[at.surface];
+
 /** The editors' context key the Dictate action shows by. */
 const DICTATION_KEY = 'aiDictationAvailable';
 
-const dictationAvailable = () => !useStore.getState().viewOnly && Boolean(useSettings.getState().values['purpose.ai.speech']?.value);
-
-/** The overlay of an editor's selection: below its end. */
-function selectionAnchor(editor: MonacoNs.editor.ICodeEditor, sel: MonacoNs.Selection): OverlayAnchor {
-  const end = { lineNumber: sel.endLineNumber, column: sel.endColumn };
-  return {
-    rect: () => editorPointRect(editor, end),
-    watch: (changed) => watchEditor(editor, changed),
-    align: 'start',
-  };
-}
-
-function surroundingContext(model: { getLineCount(): number; getLineContent(n: number): string }, startLine: number, endLine: number) {
-  const beforeLines: string[] = [];
-  for (let i = Math.max(1, startLine - 12); i < startLine; i++) beforeLines.push(model.getLineContent(i));
-  const afterLines: string[] = [];
-  for (let i = endLine + 1; i <= Math.min(model.getLineCount(), endLine + 12); i++) afterLines.push(model.getLineContent(i));
-  return {
-    before: sliceUtf8Tail(beforeLines.join('\n'), MAX_SURROUNDING_BYTES) || undefined,
-    after: sliceUtf8Head(afterLines.join('\n'), MAX_SURROUNDING_BYTES) || undefined,
-  };
-}
+/** Explain and Translate on selected text, in the menus of selected text
+ * and as the editors' actions. */
+const EXPLAIN: SelectionAction = {
+  id: `${APP_SLUG}.ai.explain`,
+  label: 'ai.menu.explain',
+  icon: <Sparkles />,
+  run: (text, at) =>
+    useAi.getState().openExplain({
+      text,
+      filePath: at.filePath,
+      codeLanguage: at.codeLanguage,
+      surrounding: at.surrounding && {
+        before: sliceUtf8Tail(at.surrounding.before, MAX_SURROUNDING_BYTES) || undefined,
+        after: sliceUtf8Head(at.surrounding.after, MAX_SURROUNDING_BYTES) || undefined,
+      },
+      anchor: at.anchor,
+    }),
+};
+const TRANSLATE: SelectionAction = {
+  id: `${APP_SLUG}.ai.translate`,
+  label: 'ai.menu.translate',
+  icon: <Languages />,
+  run: (text, at) =>
+    useAi.getState().openTranslate({
+      text,
+      sourceHint: sourceHintOf(at),
+      codeLanguage: at.codeLanguage,
+      anchor: at.anchor,
+    }),
+};
 
 export function AiHostBridge() {
   const refreshStatus = useAi((s) => s.refreshStatus);
@@ -99,51 +125,26 @@ export function AiHostBridge() {
     const inlineMgr = createInlineCompleteManager();
     const offMonaco = registerMonacoEditorHook((mount) => {
       const { editor } = mount;
-      const d1 = editor.addAction({
-        id: `${APP_SLUG}.ai.explain`,
-        label: t('ai.menu.explain'),
-        contextMenuGroupId: '9_ai',
-        contextMenuOrder: 1,
-        precondition: 'editorHasSelection',
-        run(ed) {
-          const model = ed.getModel();
-          const sel = ed.getSelection();
-          if (!model || !sel || sel.isEmpty()) return;
-          const text = model.getValueInRange(sel);
-          if (!text.trim()) return;
-          useAi.getState().openExplain({
-            text,
-            filePath: model.uri.path,
-            codeLanguage: model.getLanguageId(),
-            surrounding: surroundingContext(model, sel.startLineNumber, sel.endLineNumber),
-            anchor: selectionAnchor(ed, sel),
-          });
-        },
-      });
-      const d2 = editor.addAction({
-        id: `${APP_SLUG}.ai.translate`,
-        label: t('ai.menu.translate'),
-        contextMenuGroupId: '9_ai',
-        contextMenuOrder: 2,
-        precondition: 'editorHasSelection',
-        run(ed) {
-          const model = ed.getModel();
-          const sel = ed.getSelection();
-          if (!model || !sel || sel.isEmpty()) return;
-          const text = model.getValueInRange(sel);
-          if (!text.trim()) return;
-          useAi.getState().openTranslate({
-            text,
-            sourceHint: 'code_comment',
-            anchor: selectionAnchor(ed, sel),
-          });
-        },
-      });
+      // Explain and Translate for the command palette; the editor's menu
+      // lists them as actions on its selection (monacoMenu.tsx).
+      const [d1, d2] = [EXPLAIN, TRANSLATE].map((a) =>
+        editor.addAction({
+          id: a.id,
+          label: t(a.label),
+          precondition: 'editorHasSelection',
+          run(ed) {
+            const s = editorSelection(ed);
+            if (s) a.run(s.text, s.at);
+          },
+        }),
+      );
       // Dictation into the editor (file, working tree diff, scratchpad):
-      // a target, and "Dictate" beside Explain and Translate while voice
-      // dictation is on and the editor takes text.
+      // a target, and "Dictate" in the palette and in the editor's menu
+      // after Explain and Translate while voice dictation is on and the
+      // editor takes text.
       const dictation = attachEditorDictation(mount);
       let d3: { dispose(): void } | undefined;
+      let offMenu: (() => void) | undefined;
       let offAvailable: (() => void) | undefined;
       if (dictation) {
         const key = editor.createContextKey?.(DICTATION_KEY, dictationAvailable());
@@ -158,30 +159,38 @@ export function AiHostBridge() {
           offSettings();
           offStore();
         };
+        const dictate = () => {
+          if (!dictationAvailable() || dictation.target.readOnly()) return;
+          toggleDictation({ kind: 'editor', id: dictation.target.id, label: dictation.target.label });
+        };
         d3 = editor.addAction({
           id: `${APP_SLUG}.ai.dictate`,
           label: t('ai.menu.dictate'),
-          contextMenuGroupId: '9_ai',
-          contextMenuOrder: 3,
           precondition: `!editorReadonly && ${DICTATION_KEY}`,
-          run() {
-            if (!dictationAvailable() || dictation.target.readOnly()) return;
-            toggleDictation({ kind: 'editor', id: dictation.target.id, label: dictation.target.label });
-          },
+          run: dictate,
         });
+        offMenu = addEditorMenuItems(editor, () =>
+          dictationAvailable() && !dictation.target.readOnly() ? [{ label: t('ai.menu.dictate'), icon: <Mic />, run: dictate }] : [],
+        );
       }
       const offInline = inlineMgr.attach(mount);
       return () => {
         d1.dispose();
         d2.dispose();
         d3?.dispose();
+        offMenu?.();
         offAvailable?.();
         dictation?.dispose();
         offInline?.();
       };
     });
 
-    const offGit = registerGitAiHooks({
+    // Explain and Translate in the menus of selected text (a terminal's, a
+    // chat transcript's, a Markdown preview's, an editor's): for any
+    // selection that is not only white space.
+    const offSelection = [registerSelectionAction(EXPLAIN), registerSelectionAction(TRANSLATE)];
+
+    const offGit = serviceRegistry.get(GitAiHooksService)?.register({
       commitAction: CommitButton,
       diffToolbarAction: DiffToolbarReview,
       diffOverlay: DiffHunkOverlay,
@@ -225,13 +234,10 @@ export function AiHostBridge() {
     });
 
     const offPtt = installPushToTalk({
-      isEnabled: () => {
-        if (useStore.getState().viewOnly) return false;
-        const vals = useSettings.getState().values;
-        return Boolean(vals['purpose.ai.speech']?.value) && (vals['ai.speech.pushToTalk']?.value ?? 'option') === 'option';
-      },
-      // Holding the key listens (a dictation already open goes on);
-      // releasing it pauses; Esc ends it.
+      isEnabled: dictationAvailable,
+      isListening: () => ['connecting', 'listening'].includes(useDictation.getState().phase),
+      // Listening goes on in a dictation already open; letting a held key
+      // go pauses; Esc ends it.
       onStart: () => void useDictation.getState().start(),
       onStop: () => void useDictation.getState().pause(),
       onCancel: () => useDictation.getState().cancel(),
@@ -243,8 +249,11 @@ export function AiHostBridge() {
       offTermWatch();
       offEditorWatch();
       offMonaco();
+      for (const off of offSelection) off();
       inlineMgr.dispose();
-      offGit();
+      offGit?.();
+      // Reviews of diffs that went on while their panes were away end with the plugin.
+      resetDiffReviews();
       offConv();
       useAi.getState().closeOverlay();
       useDictation.getState().cancel();

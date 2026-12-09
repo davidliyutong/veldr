@@ -23,6 +23,8 @@ import { UsageStatusItem } from '../plugins/usage/StatusItem';
 import {
   resetSessionReads,
   SESSION_KEEP,
+  SESSION_NOT_FOUND_MAX_MS,
+  SESSION_NOT_FOUND_MAX_RETRIES,
   SESSION_NOT_FOUND_RECHECK_MS,
   SESSION_RETRY_MS,
   SESSION_TIMEOUT_MS,
@@ -281,7 +283,7 @@ describe('usage session item', () => {
     Object.defineProperty(e, 'pointerType', { value: 'mouse' });
     await set(() => void anchor.dispatchEvent(e));
     await advance(HOVER_OPEN_MS);
-    const card = host.querySelector<HTMLElement>('.usage-session-hover')!;
+    const card = host.querySelector<HTMLElement>('[data-session-hover]')!;
     expect(card.getAttribute('role')).toBe('tooltip');
     expect(item()!.getAttribute('aria-describedby')).toBe(card.id);
     const facts = [...card.querySelectorAll('dt')].map((dt) => [dt.textContent, dt.nextElementSibling!.textContent]);
@@ -305,7 +307,7 @@ describe('usage session item', () => {
     await set(() => item()!.click());
     expect(useStore.getState().panel).toBe('usage');
     expect(useUsage.getState().tab).toBe('claude');
-    expect(host.querySelector('.usage-session-hover')).toBeNull();
+    expect(host.querySelector('[data-session-hover]')).toBeNull();
   });
 
   it('says when a model has no price and lists the reasoning when there is some', async () => {
@@ -317,7 +319,7 @@ describe('usage session item', () => {
     Object.defineProperty(e, 'pointerType', { value: 'mouse' });
     await set(() => void anchor.dispatchEvent(e));
     await advance(HOVER_OPEN_MS);
-    const card = host.querySelector<HTMLElement>('.usage-session-hover')!;
+    const card = host.querySelector<HTMLElement>('[data-session-hover]')!;
     const facts = Object.fromEntries([...card.querySelectorAll('dt')].map((dt) => [dt.textContent, dt.nextElementSibling!.textContent]));
     expect(facts.Model).toBeUndefined();
     expect(facts['Cost at API prices']).toBe('— · a model has no price');
@@ -583,14 +585,53 @@ describe('usage session reads', () => {
     await set(() => both('t1'));
     expect(reads).toEqual([S1, S2]);
     expect(item()).toBeNull();
-    // While focused and still not_found, re-checks after SESSION_NOT_FOUND_RECHECK_MS.
+    // While focused and still not_found, re-checks after SESSION_NOT_FOUND_RECHECK_MS (15s),
+    // then backs off exponentially (2x = 30s) before checking again.
     await advance(SESSION_NOT_FOUND_RECHECK_MS);
     expect(reads).toEqual([S1, S2, S1]);
-    // Its agent works: asked, and the transcript is there.
     answers.delete(S1);
+    await advance(SESSION_NOT_FOUND_RECHECK_MS);
+    expect(reads).toEqual([S1, S2, S1]);
     await advance(SESSION_NOT_FOUND_RECHECK_MS);
     expect(reads).toEqual([S1, S2, S1, S1]);
     expect(item()!.querySelector('.usage-session-cost')!.textContent).toBe('$1.23');
+  });
+
+  it('backs off not_found rechecks up to 5m with capped retries and pauses timers when hidden', async () => {
+    answers.set(S1, { status: 404, body: { error: 'not_found' } });
+    const vis = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    try {
+      show([rec('t1', { agent_status: 'idle' })], 't1');
+      await render();
+      expect(reads).toEqual([S1]);
+
+      // Hiding clears the not_found timer completely (zero wakeups while hidden).
+      vis.mockReturnValue('hidden');
+      await set(() => void document.dispatchEvent(new Event('visibilitychange')));
+      expect(vi.getTimerCount()).toBe(0);
+      await advance(10 * 60_000);
+      expect(reads).toEqual([S1]);
+
+      // Returning to visible resumes the backoff schedule: 15s, 30s, 60s, 120s, 240s, 300s (6 retries).
+      vis.mockReturnValue('visible');
+      await set(() => void document.dispatchEvent(new Event('visibilitychange')));
+      let expected = 1;
+      let delay = SESSION_NOT_FOUND_RECHECK_MS;
+      for (let i = 0; i < SESSION_NOT_FOUND_MAX_RETRIES; i++) {
+        await advance(delay - 1);
+        expect(reads).toHaveLength(expected);
+        await advance(1);
+        expected++;
+        expect(reads).toHaveLength(expected);
+        delay = Math.min(delay * 2, SESSION_NOT_FOUND_MAX_MS);
+      }
+      // After capped retries, stops polling completely (0 timers, 0 reads over an hour).
+      expect(vi.getTimerCount()).toBe(0);
+      await advance(60 * 60_000);
+      expect(reads).toHaveLength(expected);
+    } finally {
+      vis.mockRestore();
+    }
   });
 
   it('shows nothing while the provider is off, and never asks again for an agent whose sessions are not priced', async () => {
@@ -780,7 +821,7 @@ describe('usage session reads', () => {
     Object.defineProperty(over, 'pointerType', { value: 'mouse' });
     await set(() => void anchor.dispatchEvent(over));
     await advance(HOVER_OPEN_MS + 10);
-    expect(host.querySelector('.usage-session-hover')).not.toBeNull();
+    expect(host.querySelector('[data-session-hover]')).not.toBeNull();
     // Transient foreground pid change does not change targetKey, refetch, or close the hover card.
     await set(() =>
       show(
@@ -797,7 +838,7 @@ describe('usage session reads', () => {
       ),
     );
     expect(reads).toEqual(['grok:/work/g']);
-    expect(host.querySelector('.usage-session-hover')).not.toBeNull();
+    expect(host.querySelector('[data-session-hover]')).not.toBeNull();
 
     // P2-16: hover card passes cost report to AccountLine so hybrid member sub-row shows blended 50% (not raw 100%).
     const cHyb = account('claude:hyb', ['m1'], [], {

@@ -26,6 +26,26 @@
   .panel-resizer {
     display: none;
   }
+  /* What a panel lays out in columns scrolls sideways inside it rather than
+     widening it: tables, and the rows of a grid wider than the screen. */
+  :is(.panel-body, .panel-pane) table {
+    display: block;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+  /* The commit graph keeps the message and the date. */
+  .git-graph-author,
+  .git-graph-hash {
+    display: none;
+  }
+  /* Dialogs nearer the top, scrolling when taller than the screen. */
+  .modal-backdrop {
+    padding-top: 4vh;
+  }
+  .modal {
+    max-height: 92vh;
+    overflow: auto;
+  }
   .panel-backdrop {
     display: block;
     position: fixed;
@@ -39,13 +59,6 @@
     width: 82vw;
     z-index: 40;
     box-shadow: 8px 0 30px var(--shadow);
-  }
-  .settings-row {
-    flex-direction: column;
-    align-items: stretch;
-  }
-  .settings-control {
-    max-width: none;
   }
   .settings-main {
     flex-direction: column;

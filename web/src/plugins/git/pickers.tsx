@@ -5,22 +5,108 @@
 // refs when opened and stay fast with thousands of them (only the rows in
 // view are drawn). With them, what acts on a chosen remote: Fetch From…,
 // Pull From…, Push To… and publishing a branch, which asks for the remote
-// when there are several; and the question before a pull or push that
-// the setting git.confirmSync asks.
+// when there are several; the question before a pull or push that the
+// setting git.confirmSync asks; and the rows of the panel's list of
+// repositories.
 
-import { Cloud, GitBranch, GitBranchPlus, GitCommitHorizontal, Plus, Tag as TagIcon } from 'lucide-react';
+import {
+  Cloud,
+  FolderGit2,
+  GitBranch,
+  GitBranchPlus,
+  GitCommitHorizontal,
+  GitFork,
+  Package,
+  Pencil,
+  Plus,
+  Tag as TagIcon,
+  Trash2,
+} from 'lucide-react';
 import { confirmDialog } from '../../dialog';
+import { confirmOrStopAsking } from '../../askAgain';
 import { settingValue } from '../../settings';
 import { pick, type PickAnchor, type PickerItem } from '../../components/Picker';
 import { useStore } from '../../state/store';
 import { t } from '../../i18n';
-import { gitApi, errorText, type Branch, type RepoInfo, type Tag } from './api';
+import { gitApi, errorText, type Branch, type NestedKind, type RepoInfo, type Tag, type WorktreeInfo } from './api';
 import { ago } from './shared';
-import { checkoutRemote, createBranch } from './ops';
+import { baseName, checkoutRemote, createBranch, deleteBranch, renameBranch, short } from './ops';
 import { badRefName } from './prompt';
 import { runGit } from './state';
 
 const toast = (e: unknown) => useStore.getState().toast(errorText(e), undefined, undefined, 'error');
+
+const inside = (p: string, dir: string) => p.startsWith(dir === '/' ? '/' : dir + '/');
+
+/** What a repository's own reading says it is: a linked worktree's git
+ * directory is not the common one, a submodule's is in its parent's
+ * .git/modules. */
+export function kindOfInfo(info: Pick<RepoInfo, 'gitDir' | 'commonDir'>): NestedKind {
+  if (info.gitDir !== info.commonDir) return 'worktree';
+  return info.gitDir.split('/').includes('modules') ? 'submodule' : 'repo';
+}
+
+const KIND_GROUP: Record<NestedKind, 'git.repos.nested' | 'git.repos.submodules' | 'git.repos.worktrees'> = {
+  repo: 'git.repos.nested',
+  submodule: 'git.repos.submodules',
+  worktree: 'git.repos.worktrees',
+};
+
+/** The rows of the panel's list of repositories (the one it follows, those
+ * it is nested in, those nested in them). Each is named by its folder,
+ * which a narrow list never cuts first, beside its path from the outermost
+ * one (that one's own with ~ for home), cut at its start when long so the
+ * end that tells them apart stays, and its branch when the panel read it;
+ * the full path is its tooltip, and the search matches name and path. The
+ * outermost comes first; the others are grouped by what their .git is
+ * (nested repositories, submodules, worktrees), as kinds (from the
+ * outermost's reading) or their own reading say; one of neither is listed
+ * after the outermost. */
+export function repoItems(
+  roots: readonly string[],
+  o: {
+    kinds?: Readonly<Record<string, NestedKind>>;
+    worktrees?: Readonly<Record<string, WorktreeInfo>>;
+    info?: (root: string) => RepoInfo | undefined;
+    home?: string;
+  } = {},
+): PickerItem[] {
+  const wts = o.worktrees;
+  const top =
+    roots.find((r) => roots.every((x) => x === r || inside(x, r) || (!!wts?.[x] && !wts[x].main))) ??
+    roots.find((r) => wts?.[r]?.main) ??
+    roots[0];
+  const home = o.home && o.home !== '/' ? o.home.replace(/\/+$/, '') : undefined;
+  const where = (r: string) =>
+    r !== top && top && inside(r, top)
+      ? r.slice(top === '/' ? 1 : top.length + 1)
+      : home && (r === home || inside(r, home))
+        ? '~' + r.slice(home.length)
+        : r;
+  const hasLinkedWorktrees = !!wts && roots.some((x) => !!wts[x] && !wts[x].main);
+  const rows = roots.map((r) => {
+    const info = o.info?.(r);
+    const wt = wts?.[r];
+    const kind = r === top ? undefined : (o.kinds?.[r] ?? (wt && !wt.main ? 'worktree' : info?.gitDir ? kindOfInfo(info) : undefined));
+    const branch = info?.branch ?? wt?.branch;
+    const detached = !branch && wt?.head ? `${t('git.worktree.detached')} ${short(wt.head)}` : undefined;
+    const refLabel = branch ?? detached;
+    const mainTag = wt?.main && hasLinkedWorktrees ? t('git.repos.mainWorktree') : undefined;
+    return {
+      value: r,
+      label: baseName(r),
+      description: [where(r), refLabel, mainTag].filter(Boolean).join(' · '),
+      clipStart: true,
+      title: [r, refLabel, mainTag].filter(Boolean).join('\n'),
+      keywords: [r, branch, wt?.head, mainTag].filter(Boolean).join(' '),
+      icon: kind === 'worktree' ? <GitFork /> : kind === 'submodule' ? <Package /> : <FolderGit2 />,
+      group: kind && t(KIND_GROUP[kind]),
+    };
+  });
+  // The outermost first: the list puts the rows of no group with it, then
+  // each group (Picker's groups keep the order of their first row).
+  return [...rows.filter((x) => x.value === top), ...rows.filter((x) => x.value !== top)];
+}
 
 /** A remote branch's remote: the longest of the remotes its name starts
  * with (a remote's name may have a /), else what is before the first /. */
@@ -95,7 +181,8 @@ const refName = (v: string) => v.slice(2);
 /** The panel's branch picker: check out a local branch, a remote branch
  * (its local branch, or a new one that tracks it), a tag (detached), or
  * create a branch named by what is typed; Create Branch…, Create Branch
- * From… and Checkout Detached… first. */
+ * From…, Checkout Detached…, Rename Branch… (the current one) and Delete
+ * Branch… (one chosen, after asking) first. */
 export async function pickBranch(m: string, repo: string, anchor: PickAnchor, o: { current?: string; remotes: readonly string[] }) {
   const r = await refs(m, repo);
   if (!r) return;
@@ -103,6 +190,8 @@ export async function pickBranch(m: string, repo: string, anchor: PickAnchor, o:
     { value: 'a:create', label: t('git.branch.create'), icon: <Plus /> },
     { value: 'a:createFrom', label: t('git.branch.createFrom'), icon: <GitBranchPlus /> },
     { value: 'a:detach', label: t('git.branch.checkoutDetached'), icon: <GitCommitHorizontal /> },
+    ...(o.current ? [{ value: 'a:rename', label: t('git.branch.rename'), icon: <Pencil /> }] : []),
+    { value: 'a:delete', label: t('git.branch.deleteItem'), icon: <Trash2 /> },
     ...refItems(r.branches, r.tags, o.remotes),
   ];
   const chosen = await pick(anchor, {
@@ -131,6 +220,8 @@ export async function pickBranch(m: string, repo: string, anchor: PickAnchor, o:
       return;
   }
   if (chosen === 'a:create') return createBranch(m, repo);
+  if (chosen === 'a:rename') return o.current ? renameBranch(m, repo, o.current) : undefined;
+  if (chosen === 'a:delete') return pickBranchToDelete(m, repo, anchor, { ...o, branches: r.branches });
   const ref = await pickRef(m, repo, anchor, {
     remotes: o.remotes,
     placeholder: t(chosen === 'a:detach' ? 'git.pick.detach' : 'git.pick.from'),
@@ -139,6 +230,31 @@ export async function pickBranch(m: string, repo: string, anchor: PickAnchor, o:
   if (!ref) return;
   if (chosen === 'a:detach') await runGit(m, repo, 'checkout', { rev: ref });
   else await createBranch(m, repo, ref);
+}
+
+/** Delete Branch…: a local branch other than the current one, or a remote
+ * one, deleted after asking (deleteBranch). */
+export async function pickBranchToDelete(
+  m: string,
+  repo: string,
+  anchor: PickAnchor,
+  o: { current?: string; remotes: readonly string[]; branches?: readonly Branch[] },
+) {
+  const branches = o.branches ?? (await refs(m, repo))?.branches;
+  if (!branches) return;
+  const items = refItems(
+    branches.filter((b) => b.remote || b.name !== o.current),
+    [],
+    o.remotes,
+  ).filter((i) => !i.value.endsWith('/HEAD'));
+  const chosen = await pick(anchor, { items, placeholder: t('git.pick.delete'), label: t('git.pick.delete') });
+  if (!chosen || typeof chosen === 'object') return;
+  const name = refName(chosen);
+  if (chosen.startsWith('r:')) {
+    const remote = remoteOf(name, o.remotes);
+    return deleteBranch(m, repo, name.slice(remote.length + 1), remote);
+  }
+  return deleteBranch(m, repo, name);
 }
 
 /** A branch, remote branch or tag (or a commit's hash typed): its name. */
@@ -167,10 +283,24 @@ export const CONFIRM_SYNC = 'git.confirmSync';
  * on. */
 export async function confirmSync(kind: 'pull' | 'push' | 'sync', target: string): Promise<boolean> {
   if (settingValue(CONFIRM_SYNC) !== true) return true;
-  return confirmDialog({
+  return confirmOrStopAsking({
+    setting: CONFIRM_SYNC,
+    page: 'git',
     title: t(`git.${kind}` as 'git.pull'),
     message: t(`git.confirm.${kind}` as 'git.confirm.pull', { target }),
     confirm: t(`git.${kind}` as 'git.pull'),
+  });
+}
+
+/** Asks, always, before a force push (with lease) to target: it replaces
+ * the remote branch with the local one, so commits pushed there that the
+ * local branch does not have are lost. Cancel has the keyboard. */
+export function confirmForcePush(target: string): Promise<boolean> {
+  return confirmDialog({
+    title: t('git.confirm.forcePushTitle', { target }),
+    message: t('git.confirm.forcePush', { target }),
+    confirm: t('git.forcePush'),
+    danger: true,
   });
 }
 

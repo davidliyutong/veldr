@@ -31,6 +31,10 @@ export function libcPath(maps: string | null = readMaps()): string {
   return 'libc.so.6';
 }
 
+/** Whether this process (the one of maps) runs on musl: its loader is
+ * mapped (libcPath). */
+export const onMusl = (maps?: string | null): boolean => linux && libcPath(maps) !== 'libc.so.6';
+
 function readMaps(): string | null {
   try {
     return readFileSync('/proc/self/maps', 'utf8');
@@ -78,11 +82,32 @@ export function sys(): Syscalls {
   return syscalls;
 }
 
+const darwinStatfsSym = process.arch === 'x64' ? 'statfs$INODE64' : 'statfs';
+
 const darwinOnly = {
   __error: { args: [], returns: FFIType.ptr },
   renamex_np: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
   sysctl: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+  /** libproc's proc_pidinfo(pid, flavor, arg, buffer, size) */
+  proc_pidinfo: { args: [FFIType.i32, FFIType.i32, FFIType.u64, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+  /** libproc's proc_pidfdinfo(pid, fd, flavor, buffer, size) */
+  proc_pidfdinfo: { args: [FFIType.i32, FFIType.i32, FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
 } as const;
+
+type DarwinStatfsLib = { statfs64: (path: Buffer, buf: Buffer) => number };
+let darwinStatfsLib: DarwinStatfsLib | undefined;
+
+/** 64-bit struct statfs binding on macOS (statfs$INODE64 on x64, statfs on arm64). */
+export function darwinStatfs(path: Buffer, buf: Buffer): number {
+  if (!darwin) throw new Error('darwinStatfs is macOS-only');
+  if (!darwinStatfsLib) {
+    const syms = dlopen(libcPath(), {
+      [darwinStatfsSym]: { args: [FFIType.ptr, FFIType.ptr], returns: FFIType.i32 },
+    }).symbols as Record<string, (p: Buffer, b: Buffer) => number>;
+    darwinStatfsLib = { statfs64: syms[darwinStatfsSym] };
+  }
+  return darwinStatfsLib.statfs64(path, buf);
+}
 
 type Lib = ReturnType<typeof dlopen<typeof common & typeof linuxOnly & typeof darwinOnly>>['symbols'];
 

@@ -71,12 +71,47 @@ function join(pieces: Piece[]): Piece[] {
   return out;
 }
 
+const MAX_HIGHLIGHT_CACHE = 256;
+const MAX_CACHE_CODE = 100_000;
+const highlightCache = new Map<string, Piece[][]>();
+
+function getCached(lang: string, code: string): Piece[][] | undefined {
+  const key = `${lang}\0${code}`;
+  const hit = highlightCache.get(key);
+  if (hit) {
+    highlightCache.delete(key);
+    highlightCache.set(key, hit);
+  }
+  return hit;
+}
+
+function putCached(lang: string, code: string, lines: Piece[][]) {
+  if (code.length > MAX_CACHE_CODE) return;
+  const key = `${lang}\0${code}`;
+  if (highlightCache.has(key)) highlightCache.delete(key);
+  else if (highlightCache.size >= MAX_HIGHLIGHT_CACHE) {
+    const oldest = highlightCache.keys().next().value;
+    if (oldest !== undefined) highlightCache.delete(oldest);
+  }
+  highlightCache.set(key, lines);
+}
+
+/** Synchronous cache lookup for previously highlighted code so remounted blocks
+ * (e.g. virtualized chat messages) render highlighted on the very first frame. */
+export function highlightCached(code: string, id: string | undefined): Piece[][] | undefined {
+  const l = langOf(id);
+  if (!l || code.length > MAX_HIGHLIGHT) return undefined;
+  return getCached(l.id, code);
+}
+
 /** Code as lines of pieces by role, in the language of id (languages.ts).
  * Undefined for a language that is none of ours and for code too long to
  * color. */
 export async function highlight(code: string, id: string | undefined): Promise<Piece[][] | undefined> {
   const l = langOf(id);
   if (!l || code.length > MAX_HIGHLIGHT) return undefined;
+  const cached = getCached(l.id, code);
+  if (cached) return cached;
   const hl = await withLanguage(l);
   const lines = hl.codeToTokensBase(code, {
     lang: nameOf(l),
@@ -84,7 +119,9 @@ export async function highlight(code: string, id: string | undefined): Promise<P
     tokenizeMaxLineLength: MAX_LINE,
     tokenizeTimeLimit: LINE_TIME,
   });
-  return lines.map((line) => join(line.map((t) => ({ text: t.content, role: roleOfColor(t.color) }))));
+  const result = lines.map((line) => join(line.map((t) => ({ text: t.content, role: roleOfColor(t.color) }))));
+  putCached(l.id, code, result);
+  return result;
 }
 
 /** A language's tokenizer line by line, for an editor that keeps a state
@@ -97,29 +134,125 @@ export interface LineTokenizer<S = unknown> {
   same(a: S, b: S): boolean;
 }
 
+const tokenizerPromises = new Map<string, Promise<LineTokenizer>>();
+const resolvedTokenizers = new Map<string, LineTokenizer>();
+
 /** The line tokenizer of the language of id; undefined when it is none of
  * ours. */
 export async function lineTokenizer(id: string): Promise<LineTokenizer | undefined> {
   const l = langOf(id);
   if (!l) return undefined;
-  const [hl, { EncodedTokenMetadata, INITIAL }] = await Promise.all([withLanguage(l), import('shiki/textmate')]);
-  const grammar = hl.getLanguage(nameOf(l));
-  const roles = hl.setTheme(ROLE_THEME).colorMap.map(roleOfColor);
-  type Stack = typeof INITIAL;
-  const t: LineTokenizer<Stack> = {
-    initial: INITIAL,
-    line(text, state) {
-      if (text.length >= MAX_LINE) return { state, tokens: [{ start: 0 }] };
-      const r = grammar.tokenizeLine2(text, state, LINE_TIME);
-      const tokens: { start: number; role?: Role }[] = [];
-      for (let i = 0; i < r.tokens.length; i += 2) {
-        const role = roles[EncodedTokenMetadata.getForeground(r.tokens[i + 1])];
-        const last = tokens[tokens.length - 1];
-        if (!last || last.role !== role) tokens.push({ start: r.tokens[i], role });
+  const ready = resolvedTokenizers.get(l.id);
+  if (ready) return ready;
+  let pending = tokenizerPromises.get(l.id);
+  if (!pending) {
+    pending = (async () => {
+      const [hl, { EncodedTokenMetadata, INITIAL }] = await Promise.all([withLanguage(l), import('shiki/textmate')]);
+      const grammar = hl.getLanguage(nameOf(l));
+      const roles = hl.setTheme(ROLE_THEME).colorMap.map(roleOfColor);
+      type Stack = typeof INITIAL;
+      const t: LineTokenizer<Stack> = {
+        initial: INITIAL,
+        line(text, state) {
+          if (text.length >= MAX_LINE) return { state, tokens: [{ start: 0 }] };
+          const r = grammar.tokenizeLine2(text, state, LINE_TIME);
+          const tokens: { start: number; role?: Role }[] = [];
+          for (let i = 0; i < r.tokens.length; i += 2) {
+            const role = roles[EncodedTokenMetadata.getForeground(r.tokens[i + 1])];
+            const last = tokens[tokens.length - 1];
+            if (!last || last.role !== role) tokens.push({ start: r.tokens[i], role });
+          }
+          return { state: r.ruleStack, tokens };
+        },
+        same: (a, b) => a === b || a.equals(b),
+      };
+      const tok = t as LineTokenizer;
+      resolvedTokenizers.set(l.id, tok);
+      return tok;
+    })().catch((e) => {
+      tokenizerPromises.delete(l.id);
+      throw e;
+    });
+    tokenizerPromises.set(l.id, pending);
+  }
+  return pending;
+}
+
+/** Per-line incremental Shiki tokenization state for streaming code blocks. */
+export interface IncrementalHighlightState {
+  readonly lang: string;
+  readonly rawLines: string[];
+  readonly states: unknown[];
+  readonly lines: Piece[][];
+}
+
+function tokensToPieces(lineText: string, tokens: { start: number; role?: Role }[]): Piece[] {
+  if (!lineText) return [];
+  const pieces: Piece[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const start = tokens[i].start;
+    const end = i + 1 < tokens.length ? tokens[i + 1].start : lineText.length;
+    if (end > start) pieces.push({ text: lineText.slice(start, end), role: tokens[i].role });
+  }
+  return join(pieces);
+}
+
+function runIncremental(lang: string, code: string, tok: LineTokenizer, prev?: IncrementalHighlightState): IncrementalHighlightState {
+  const rawLines = code.split(/\r?\n/);
+  const canReuse = prev && prev.lang === lang;
+  let prefix = 0;
+  if (canReuse) {
+    const limit = Math.min(prev.rawLines.length, rawLines.length);
+    while (prefix < limit && prev.rawLines[prefix] === rawLines[prefix]) prefix++;
+    if (prefix === rawLines.length && rawLines.length === prev.rawLines.length) return prev;
+  }
+  const lines: Piece[][] = canReuse ? prev.lines.slice(0, prefix) : [];
+  const states: unknown[] = canReuse ? prev.states.slice(0, prefix) : [];
+  let state = prefix > 0 ? states[prefix - 1] : tok.initial;
+  for (let i = prefix; i < rawLines.length; i++) {
+    const lineText = rawLines[i];
+    if (canReuse && i < prev.rawLines.length && prev.rawLines[i] === lineText) {
+      const prevIn = i > 0 ? prev.states[i - 1] : tok.initial;
+      if (tok.same(state, prevIn)) {
+        lines.push(prev.lines[i]);
+        state = prev.states[i];
+        states.push(state);
+        continue;
       }
-      return { state: r.ruleStack, tokens };
-    },
-    same: (a, b) => a === b || a.equals(b),
-  };
-  return t as LineTokenizer;
+    }
+    const r = tok.line(lineText, state);
+    lines.push(tokensToPieces(lineText, r.tokens));
+    state = r.state;
+    states.push(state);
+  }
+  putCached(lang, code, lines);
+  return { lang, rawLines, states, lines };
+}
+
+/** Synchronous incremental tokenization when the language's line tokenizer is
+ * already loaded; returns undefined before the grammar has loaded. */
+export function highlightIncrementalSync(
+  code: string,
+  id: string | undefined,
+  prev?: IncrementalHighlightState,
+): IncrementalHighlightState | undefined {
+  const l = langOf(id);
+  if (!l || code.length > MAX_HIGHLIGHT) return undefined;
+  const tok = resolvedTokenizers.get(l.id);
+  if (!tok) return undefined;
+  return runIncremental(l.id, code, tok, prev);
+}
+
+/** Incrementally highlights code by reusing unchanged prefix lines and Shiki
+ * rule stacks from `prev`, tokenizing only newly appended or edited lines. */
+export async function highlightIncremental(
+  code: string,
+  id: string | undefined,
+  prev?: IncrementalHighlightState,
+): Promise<IncrementalHighlightState | undefined> {
+  const l = langOf(id);
+  if (!l || code.length > MAX_HIGHLIGHT) return undefined;
+  const tok = await lineTokenizer(l.id);
+  if (!tok) return undefined;
+  return runIncremental(l.id, code, tok, prev);
 }

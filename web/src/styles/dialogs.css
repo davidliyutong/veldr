@@ -14,16 +14,6 @@
 .dialog-check input {
   margin-top: 4px;
 }
-.risk-dialog p,
-.risk-dialog ul {
-  margin: 0 0 8px;
-}
-.risk-dialog ul {
-  padding-left: 20px;
-}
-.risk-dialog .dialog-check {
-  font-weight: 600;
-}
 .dialog-body.form {
   display: flex;
   flex-direction: column;
@@ -93,9 +83,13 @@
 .dir-suggestion .lucide {
   color: var(--fg-mute);
 }
-.dir-suggestion:hover,
 .dir-suggestion.sel {
   background: var(--bg-3);
+}
+@media (hover: hover) {
+  .dir-suggestion:hover {
+    background: var(--bg-3);
+  }
 }
 /* The Add Machine dialog's hosts of ~/.ssh/config: alias, then where it
    connects, dimmed at the right. */
@@ -138,9 +132,13 @@
   padding: 2px 8px;
   min-width: 0;
 }
-.download-row:hover,
 .download-row.sel {
   background: var(--bg-3);
+}
+@media (hover: hover) {
+  .download-row:hover {
+    background: var(--bg-3);
+  }
 }
 .download-row .lucide {
   flex: none;
@@ -166,8 +164,10 @@ button.download-name {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-button.download-name:hover {
-  text-decoration: underline;
+@media (hover: hover) {
+  button.download-name:hover {
+    text-decoration: underline;
+  }
 }
 .dialog-actions {
   display: flex;
@@ -183,6 +183,39 @@ button.download-name:hover {
 .dialog-actions .dialog-extra {
   margin-right: auto;
 }
+/* The ssh sign-in prompt: ssh's own words over the field, the box that
+   remembers the answer under it. */
+.ssh-prompt .dialog-body.form label.dialog-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  margin-top: 0;
+}
+.ssh-prompt .dialog-body.form label.dialog-check input {
+  height: auto;
+  margin: 0;
+  padding: 0;
+}
+.ssh-hostkey {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+/* A fingerprint read and compared character by character. */
+.ssh-hostkey-fp {
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.ssh-prompt-text,
+.ssh-prompt-failed {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 button.primary,
 .btn.primary {
   background: var(--accent);
@@ -193,10 +226,12 @@ button.primary.danger {
   background: var(--error);
   border-color: var(--error);
 }
-button.primary:hover,
-.btn.primary:hover {
-  background: var(--accent);
-  filter: brightness(1.1);
+@media (hover: hover) {
+  button.primary:hover,
+  .btn.primary:hover {
+    background: var(--accent);
+    filter: brightness(1.1);
+  }
 }
 /* The Save As dialog's folder, browsed below its fields. */
 .save-as-browser {
@@ -233,7 +268,11 @@ button.primary:hover,
 .save-as-row.file {
   color: var(--fg-dim);
 }
-.save-as-row:hover,
 .save-as-row[aria-selected='true'] {
   background: var(--bg-2);
+}
+@media (hover: hover) {
+  .save-as-row:hover {
+    background: var(--bg-2);
+  }
 }

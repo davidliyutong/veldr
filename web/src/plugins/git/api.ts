@@ -1,7 +1,21 @@
 // The Git plugin's requests to the hub (backend/features/git): reads are
 // GETs with their parameters in the query, changes POSTs with a JSON body.
 // The types are those of the machine side (backend/features/git/protocol.ts).
-import { answer, failureOf, jsonInit, makeErrorText, PluginError } from '../../lib/pluginApi';
+import { answer, ApiError, failureOf, httpCode, jsonInit, makeErrorText, request } from '../../lib/api';
+import { GitRepoService, serviceRegistry, type GitDiffView, type GitRepoApi } from '../platform';
+
+/** A nested repository's own .git directory, a linked worktree, or a
+ * submodule in its parent's .git/modules. */
+export type NestedKind = 'repo' | 'worktree' | 'submodule';
+
+/** A worktree reported by `git worktree list --porcelain`. */
+export interface WorktreeInfo {
+  path: string;
+  branch?: string;
+  head?: string;
+  bare?: boolean;
+  main?: boolean;
+}
 
 export interface RepoInfo {
   root: string;
@@ -22,14 +36,19 @@ export interface RepoInfo {
   parents?: string[];
   /** Repositories nested inside this one (submodules and nested repos). */
   nested?: string[];
+  /** What each nested one's .git is (a node of an earlier release says nothing). */
+  nestedKinds?: Record<string, NestedKind>;
   /** The search for them stopped at its bounds: there may be more. */
   nestedTruncated?: boolean;
+  /** Worktrees of this repository (main first, including external/sibling
+   * linked worktrees), present when linked worktrees exist. */
+  worktrees?: WorktreeInfo[];
 }
 
 /** The repositories below a directory that is in none (repos);
  * truncated: the search stopped at its bounds. */
 export interface ReposBelow {
-  repos: string[] | null;
+  repos: string[];
   truncated?: boolean;
 }
 
@@ -127,6 +146,9 @@ export interface Change {
   added: number;
   deleted: number;
   binary?: boolean;
+  submodule?: boolean;
+  oldSha?: string;
+  newSha?: string;
 }
 
 export interface Shown {
@@ -143,6 +165,20 @@ export interface Blob {
   text: string;
   size: number;
   mtime?: number;
+  /** A binary file's contents' SHA-256 (a node of an earlier release says
+   * nothing). */
+  digest?: string;
+  /** True when the entry is a gitlink submodule (mode 160000). */
+  submodule?: boolean;
+  /** Submodule commit SHA when submodule is true. */
+  commit?: string;
+}
+
+export interface DiffStat {
+  worktree: Record<string, [number, number]>;
+  staged: Record<string, [number, number]>;
+  worktreeBinary?: string[];
+  stagedBinary?: string[];
 }
 
 export interface Branch {
@@ -176,10 +212,11 @@ export interface Watch {
   config?: string;
 }
 
-/** A failure with the code the hub or the machine gave. */
-export class GitError extends PluginError {
-  constructor(code: string, message: string) {
-    super(code, message);
+/** A failure with the code the hub or the machine gave, and what git said
+ * (detail). */
+export class GitError extends ApiError {
+  constructor(code: string, message: string, detail?: string) {
+    super(code, message, 0, detail);
     this.name = 'GitError';
   }
 }
@@ -192,26 +229,23 @@ export function noRepo(e: unknown): boolean {
 }
 
 /** Whether a failure says the machine's agent does not have the action:
- * one of an earlier release answers bad_params "unknown action" (the Go
- * agent's and the TypeScript node's), a hub without the route not_found. */
+ * one of an earlier release answers bad_params "unknown action", a hub
+ * without the route not_found. */
 export function unknownAction(e: unknown): boolean {
   if (!(e instanceof GitError)) return false;
   if (e.code === 'bad_params') return /unknown action/i.test(e.message);
   if (e.code === 'not_found') return /no route/i.test(e.message);
-  return e.code === 'bad_action' || e.code === 'unknown_action' || e.code === 'http_404' || e.code === 'http_405';
+  return e.code === 'unknown_action' || e.code === httpCode(404) || e.code === httpCode(405);
 }
 
-/** A failure as the user reads it: the code's text, with what git said. */
-export const errorText = makeErrorText(GitError, 'git.error', {
-  detail: (e, text) => {
-    const detail = e.code === 'git_failed' || e.code === 'conflicts' ? e.message.replace(/^[a-z_]+: /, '') : '';
-    return detail ? `${text} ${detail}` : text;
-  },
-});
+/** A failure as the user reads it: the code's text, with what git said
+ * (the failure's detail: a refusal, the conflicts, a sign-in it could not
+ * do). */
+export const errorText = makeErrorText(GitError, 'git.error');
 
 const base = (m: string) => `/api/m/${encodeURIComponent(m)}/p/git`;
 
-const failure = failureOf((code, message) => new GitError(code, message));
+const failure = failureOf((code, message, _status, detail) => new GitError(code, message, detail));
 
 /** Whether e is a fetch AbortError from a cancelled request. */
 export const isAbortError = (e: unknown): boolean => e instanceof Error && e.name === 'AbortError';
@@ -274,12 +308,12 @@ async function get<T>(m: string, action: string, q: Query, signal?: AbortSignal)
     if (Array.isArray(v)) for (const x of v) p.append(k, x);
     else p.set(k, v === true ? '1' : String(v));
   }
-  return answer<T>(await fetch(`${base(m)}/${action}?${p}`, signal ? { cache: 'no-store', signal } : { cache: 'no-store' }), failure);
+  return answer<T>(await request(`${base(m)}/${action}?${p}`, signal ? { cache: 'no-store', signal } : { cache: 'no-store' }), failure);
 }
 
 async function post<T = { output?: string }>(m: string, action: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
   const init = jsonInit('POST', body);
-  return answer<T>(await fetch(`${base(m)}/${action}`, signal ? { ...init, cache: 'no-store', signal } : init), failure);
+  return answer<T>(await request(`${base(m)}/${action}`, signal ? { ...init, cache: 'no-store', signal } : init), failure);
 }
 
 /** Where a blob comes from: the working tree, the index, HEAD or a
@@ -293,8 +327,18 @@ export const gitApi = {
     get<LogPage>(m, 'log', { repo, skip: o.skip, limit: o.limit, branch: o.branches, remotes: o.remotes }, o.signal),
   show: (m: string, repo: string, rev: string, o: { parent?: number; rev2?: string; noFiles?: boolean; signal?: AbortSignal } = {}) =>
     get<Shown>(m, 'show', { repo, rev, parent: o.parent, rev2: o.rev2, noFiles: o.noFiles }, o.signal),
-  blob: (m: string, repo: string, path: string, source: Source, parent?: number, signal?: AbortSignal) =>
-    get<Blob>(m, 'blob', { repo, path, source, parent }, signal),
+  blob: (m: string, repo: string, path: string, source: Source, parent?: number, signal?: AbortSignal, maxBytes?: number) =>
+    get<Blob>(m, 'blob', { repo, path, source, parent, maxBytes }, signal),
+  diffStat: (m: string, repo: string, o: { stagedOnly?: boolean; signal?: AbortSignal } = {}) =>
+    get<DiffStat>(m, 'diffStat', { repo, stagedOnly: o.stagedOnly }, o.signal),
+  /** The URL of a file's bytes in the index, HEAD or a revision (not the
+   * working tree: the file route), typed by its name, its ETag the blob's
+   * id; the hub refuses one over 64 MiB (413). */
+  rawUrl: (m: string, repo: string, path: string, source: Exclude<Source, 'worktree'>, parent?: number) => {
+    const q = new URLSearchParams({ repo, path, source });
+    if (parent) q.set('parent', String(parent));
+    return `${base(m)}/raw?${q}`;
+  },
   branches: (m: string, repo: string, signal?: AbortSignal) => get<Branch[]>(m, 'branches', { repo }, signal),
   tags: (m: string, repo: string, signal?: AbortSignal) => get<Tag[]>(m, 'tags', { repo }, signal),
   stashes: (m: string, repo: string, signal?: AbortSignal) => get<Stash[]>(m, 'stashes', { repo }, signal),
@@ -304,7 +348,46 @@ export const gitApi = {
   repos: (m: string, dir: string, o: { hidden?: boolean; signal?: AbortSignal } = {}) =>
     get<ReposBelow>(m, 'repos', { dir, hidden: o.hidden }, o.signal),
   /** The changes of repositories counted (at most 64; a read with a body). */
-  summaries: (m: string, repos: string[], signal?: AbortSignal) => post<Summary[] | null>(m, 'summaries', { repos }, signal),
+  summaries: (m: string, repos: string[], signal?: AbortSignal) => post<Summary[]>(m, 'summaries', { repos }, signal),
   /** A change (Params of backend/features/git/protocol.ts). */
   run: (m: string, repo: string, action: string, params: Record<string, unknown> = {}) => post(m, action, { ...params, repo }),
 };
+
+interface GitStateBridge {
+  useRepoBranch: GitRepoApi['useRepoBranch'];
+  useReposOf: GitRepoApi['useReposOf'];
+  getRepoBranch: NonNullable<GitRepoApi['getRepoBranch']>;
+  watchRepoBranch: NonNullable<GitRepoApi['watchRepoBranch']>;
+  getReposOf: NonNullable<GitRepoApi['getReposOf']>;
+  watchReposOf: NonNullable<GitRepoApi['watchReposOf']>;
+}
+
+let gitStateBridge: GitStateBridge | undefined;
+let openDiffHook:
+  ((m: string, view: GitDiffView, from?: string, opts?: { own?: boolean; beside?: boolean }) => void | Promise<unknown>) | undefined;
+
+/** Wires git/state.ts hooks into GitRepoService without an import cycle. */
+export function attachGitState(bridge: GitStateBridge): void {
+  gitStateBridge = bridge;
+}
+
+/** Wires git/ops.ts openDiff into GitRepoService without an import cycle. */
+export function attachGitOps(openDiff: GitRepoApi['openDiff']): void {
+  openDiffHook = openDiff;
+}
+
+const EMPTY_REPOS_RESULT: { roots?: string[]; error?: string } = Object.freeze({});
+
+export const gitRepoApi: GitRepoApi = {
+  useRepoBranch: (m, root) => (gitStateBridge ? gitStateBridge.useRepoBranch(m, root) : undefined),
+  useReposOf: (m, dir) => (gitStateBridge ? gitStateBridge.useReposOf(m, dir) : EMPTY_REPOS_RESULT),
+  getRepoBranch: (m, root) => gitStateBridge?.getRepoBranch(m, root),
+  watchRepoBranch: (m, root, onChange) => gitStateBridge?.watchRepoBranch(m, root, onChange) ?? (() => {}),
+  getReposOf: (m, dir) => gitStateBridge?.getReposOf(m, dir) ?? EMPTY_REPOS_RESULT,
+  watchReposOf: (m, dir, onChange) => gitStateBridge?.watchReposOf(m, dir, onChange) ?? (() => {}),
+  openDiff: (m, view, from, opts) => openDiffHook?.(m, view, from, opts),
+  readBlob: (...args) => gitApi.blob(...args),
+  diffStat: (...args) => gitApi.diffStat(...args),
+};
+
+serviceRegistry.provide(GitRepoService, gitRepoApi);

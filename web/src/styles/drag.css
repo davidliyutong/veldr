@@ -44,7 +44,7 @@ body.dragging * {
 /* Insertion bar between two tabs or workspaces. */
 .drop-marker[data-zone='slot'] {
   border: none;
-  border-radius: 1px;
+  border-radius: var(--radius-xs);
   background: var(--accent);
 }
 .tab,

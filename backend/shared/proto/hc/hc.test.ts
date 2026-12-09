@@ -1,7 +1,21 @@
 import { describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import { duplexPair, type Duplex } from 'node:stream';
 import { EOFError, Reader } from '#shared/lib/streamio.ts';
-import { Conn, ERR_CLOSED, HCError, hasFeature, isolatedRun, probe, type Hello } from './index.ts';
+import {
+  Conn,
+  ERR_CLOSED,
+  HCError,
+  PATH_SCRIPT,
+  SH_BIN,
+  hasFeature,
+  isolatedRun,
+  probe,
+  stripPath,
+  validPathDir,
+  withPath,
+  type Hello,
+} from './index.ts';
 import { HEADER_LEN, Kind, MAX_HELLO, MAX_PAYLOAD, MAX_QUEUED, encodeFrame, readFrame, type Frame } from './wire.ts';
 
 const helloOK =
@@ -343,4 +357,36 @@ test("isolatedRun starts the program without the core's session and socket; what
   expect(isolatedRun({ keep: true }, undefined)).toEqual({ keep: true });
   for (const p of [{ argv: ['sh'], line: 'x' }, { argv: 'sh' }, { argv: [''] }, { argv: [1] }, { line: 5 }])
     expect(isolatedRun(p, ['/bin/sh'])).toBe(p);
+});
+
+test("isolatedRun puts the node's command directory first in PATH through the shell, which clients do not see", () => {
+  const env = ['/usr/bin/env', '-u', 'HC_SESSION', '-u', 'HC_SOCKET'];
+  const dir = '/home/u/.x/bin';
+  const path = [SH_BIN, '-c', PATH_SCRIPT, 'sh', dir];
+  expect(isolatedRun({ argv: ['vim', 'a b'] }, ['/bin/bash'], dir)).toEqual({ argv: [...env, ...path, 'vim', 'a b'] });
+  expect(isolatedRun({ line: 'make' }, undefined, dir)).toEqual({ argv: [...env, ...path, 'sh', '-c', 'make'] });
+  expect(isolatedRun({}, ['/bin/zsh', '-l'], dir)).toEqual({ argv: [...env, ...path, '/bin/zsh', '-l'] });
+  // Without a program (a node naming no shell) the core picks it, as
+  // before; a directory PATH cannot hold is not added.
+  expect(isolatedRun({ keep: true }, undefined, dir)).toEqual({ keep: true });
+  for (const bad of ['rel/bin', '/a:b', '/a\nb', '']) {
+    expect(validPathDir(bad)).toBe(false);
+    expect(isolatedRun({ argv: ['vim'] }, undefined, bad)).toEqual({ argv: [...env, 'vim'] });
+  }
+  expect(stripPath([...env, ...path, 'vim', 'a b'])).toEqual([...env, 'vim', 'a b']);
+  expect(stripPath(withPath(['/bin/zsh'], dir))).toEqual(['/bin/zsh']);
+  expect(stripPath([...env, 'vim'])).toBeUndefined();
+});
+
+test.skipIf(process.platform === 'win32')('the PATH shell puts the directory first once and execs the program', () => {
+  const run = (path: string | undefined, target: string[]) => {
+    const [bin, ...args] = withPath(target, '/opt/x bin');
+    return execFileSync(bin, args, { encoding: 'utf8', env: path === undefined ? {} : { PATH: path } });
+  };
+  expect(run('/usr/bin:/bin', ['/bin/sh', '-c', 'echo "$PATH"'])).toBe('/opt/x bin:/usr/bin:/bin\n');
+  expect(run('/usr/bin:/opt/x bin:/bin', ['/bin/sh', '-c', 'echo "$PATH"'])).toBe('/usr/bin:/opt/x bin:/bin\n');
+  // A program named without a path is still found when PATH was empty.
+  expect(run('', ['sh', '-c', 'echo "$PATH"'])).toBe('/opt/x bin:/usr/bin:/bin\n');
+  // The program gets its arguments as given.
+  expect(run(undefined, ['/bin/sh', '-c', 'echo "$0" "$1"', 'a b', 'c'])).toBe('a b c\n');
 });

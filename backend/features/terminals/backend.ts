@@ -5,18 +5,34 @@
 // the events describe them and passes the events on to the subscribers;
 // it retries with backoff after a failure, at once when its machine
 // connects, and closes its connection idleMs after its last subscriber
-// left (the terminal core and its programs keep running).
+// left (the terminal core and its programs keep running). The hub itself
+// may hold a backend (setHeld: its agents are observed for its remote
+// devices, Switchboard.observe), and a client may subscribe passively (a
+// phone reading the layouts of its home list): either way, without a
+// subscriber that is not passive, the backend keeps its connection but
+// connects only to a terminal core that runs and starts none; it tells
+// passive subscribers that none runs (no_core, with a snapshot of no
+// terminals) and nobody else why it has no connection.
 import type { Duplex } from 'node:stream';
 import type { Logger } from '#shared/lib/log.ts';
 import { retryDelay } from '#shared/lib/wait.ts';
-import { isChatHostName, Op } from '#shared/proto/agentproto/index.ts';
-import { Conn, type CoreInfo, type Events, type Hello, type Notification, type Stream, type Subscribed } from '#shared/proto/hc/index.ts';
+import { isChatHostName, Op, type CoreChoice, type CoreKind } from '#shared/proto/agentproto/index.ts';
+import {
+  Conn,
+  coreKindOf,
+  type CoreInfo,
+  type Events,
+  type Hello,
+  type Notification,
+  type Stream,
+  type Subscribed,
+} from '#shared/proto/hc/index.ts';
 import { pairDuplex } from '#shared/proto/yamux.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import type { HCState } from '#kernel/machines/spec.ts';
 import { Agents, followAgents, type AgentHost } from './agents.ts';
-import { ensure, hcAction, type LifecycleDeps } from './lifecycle.ts';
+import { ensure, hcAction, hcStatus, online, type LifecycleDeps } from './lifecycle.ts';
 import { Code, type BackendState } from './messages.ts';
 import {
   cleanForeground,
@@ -61,9 +77,30 @@ export interface BackendDeps extends LifecycleDeps {
   onSessionsChange: (changed: () => void) => () => void;
   /** Told whether the machine's terminal core is ready, at each state. */
   onReady?: (m: Machine, ready: boolean) => void;
+  /** Told that a document of the machine's terminal core changed (its
+   * name), or, without a name, that any may have: the connection that
+   * follows the core's events came, went or missed some. */
+  onDoc?: (machine: string, name?: string) => void;
+  /** The terminal core a machine's setting asks for when none runs. */
+  coreChoice?: (m: Machine) => CoreChoice;
   timing: Timing;
   /** Ends every backend: the hub stops. */
   signal: AbortSignal;
+}
+
+/** A document of machine m's terminal core (doc.get's answer), read over a
+ * connection of its own that ends with the read: it starts no core and fails
+ * when none runs. */
+export async function readDocOnce(m: Machine, name: string, signal: AbortSignal, timeoutMs: number): Promise<unknown> {
+  const { conn } = await m.open({ op: Op.HCAPI }, { signal, timeoutMs });
+  const rest = conn.reader.release();
+  const rw = rest === conn.stream ? conn.stream : pairDuplex(rest, conn.stream);
+  const { conn: hc } = await Conn.dial(rw, signal);
+  try {
+    return await hc.call('doc.get', { name }, { signal });
+  } finally {
+    hc.close();
+  }
 }
 
 /** Why a terminal a client names is none of the clients': a hidden one
@@ -79,6 +116,11 @@ export class NotClients extends Error {
     this.reason = reason;
   }
 }
+
+/** Why a backend that only the hub or passive subscribers follow has no
+ * connection: no terminal core runs, and none is started for them. Told to
+ * passive subscribers only: any other has one started. */
+const NO_CORE = Code.NoCore;
 
 /** A wait that wake() or an abort ends early; a wake while nobody waits
  * ends the next wait at once. */
@@ -122,6 +164,7 @@ export class Backend implements AgentHost {
   private state: BackendState = 'starting';
   private code = '';
   private version = '';
+  private kind: CoreKind | '' = '';
   /** The machine was removed: the backend publishes nothing more (a machine
    * added again under the same id has a backend of its own). */
   private gone = false;
@@ -138,6 +181,9 @@ export class Backend implements AgentHost {
   /** The addresses of the hidden terminals, which are not in terms. */
   private hidden = new Set<string>();
   private readonly subs = new Set<Subscriber>();
+  /** The subscribers that follow the machine only while a terminal core
+   * runs (sub with passive): the backend starts none for them. */
+  private readonly passive = new Set<Subscriber>();
   /** typing counts, by terminal, the clients' streams that set its size
    * (the ones not observing). parked is the stream of the last of them to
    * leave, kept attached and unread until the next one has attached or the
@@ -151,6 +197,12 @@ export class Backend implements AgentHost {
   private readonly tracked = new Set<ClientStream>();
   /** The running connection loop; null while the backend rests. */
   private run: AbortController | null = null;
+  /** The hub holds the backend (setHeld). */
+  private held = false;
+  /** The connection's terminal core was brought up as a subscriber's is
+   * (lifecycle.ensure); one the backend connected to while only held was
+   * not, and is once a client subscribes. */
+  private ensured = false;
   private readonly wakeup = new Wake();
   private idle: ReturnType<typeof setTimeout> | undefined;
   private readonly d: BackendDeps;
@@ -158,7 +210,7 @@ export class Backend implements AgentHost {
   constructor(id: string, d: BackendDeps) {
     this.id = id;
     this.d = d;
-    this.agents = new Agents(this);
+    this.agents = new Agents(this, { timing: d.timing });
   }
 
   /** How the terminal core calls itself (its hello's core). */
@@ -207,36 +259,135 @@ export class Backend implements AgentHost {
   // Subscribers
 
   private stateMsg(): object {
-    return { t: 'backend', m: this.id, state: this.state, code: this.code, version: this.version };
+    return {
+      t: 'backend',
+      m: this.id,
+      state: this.state,
+      code: this.code,
+      version: this.version,
+      ...(this.kind ? { kind: this.kind } : {}),
+    };
   }
 
   private snapshotMsg(): object {
     return { t: 'snapshot', m: this.id, terminals: [...this.terms.values()] };
   }
 
-  /** Adds c and tells it the backend's state and, when it is ready, its
-   * terminals; the first subscriber starts the backend. */
-  subscribe(c: Subscriber): void {
-    if (this.subs.has(c)) return;
-    this.subs.add(c);
-    clearTimeout(this.idle);
-    this.idle = undefined;
-    c.send(JSON.stringify(this.stateMsg()));
-    if (this.state === 'ready') c.send(JSON.stringify(this.snapshotMsg()));
-    if (!this.run) this.start();
+  /** The subscribers that are not passive. */
+  private active(): number {
+    return this.subs.size - this.passive.size;
   }
 
-  /** Removes c; a backend without subscribers closes its connection after
-   * idleMs. */
+  /** Whether the backend tells passive subscribers that no terminal core
+   * runs. */
+  private coreless(): boolean {
+    return this.state === 'error' && this.code === NO_CORE;
+  }
+
+  /** Adds c and tells it the backend's state and, when it is ready (or no
+   * core runs, to a passive one), its terminals. The first subscriber that
+   * is not passive starts the backend, or has the terminal core of a
+   * backend that only the hub or passive subscribers followed brought up; a
+   * passive one starts a backend that connects only to a core that runs,
+   * and has one that waits for a core ask again now. A passive subscriber
+   * that subscribes again without passive is one that is not from then on. */
+  subscribe(c: Subscriber, passive = false): void {
+    if (this.subs.has(c) && (passive || !this.passive.has(c))) return;
+    const first = !passive && this.active() === 0;
+    if (this.subs.has(c)) this.passive.delete(c);
+    else {
+      this.subs.add(c);
+      if (passive) this.passive.add(c);
+    }
+    clearTimeout(this.idle);
+    this.idle = undefined;
+    if (first && this.run && this.state !== 'ready') {
+      // Without a connection while only the hub or passive subscribers
+      // followed (no core ran, none was started for them): the
+      // subscriber's try starts one, now, which the others hear of too.
+      const told = this.state !== 'starting' || this.code !== '';
+      this.state = 'starting';
+      this.code = '';
+      this.wakeup.wake();
+      if (told) for (const o of this.subs) if (o !== c) o.send(JSON.stringify(this.stateMsg()));
+    } else if (passive && this.run && this.state !== 'ready') this.wakeup.wake();
+    c.send(JSON.stringify(this.stateMsg()));
+    if (this.state === 'ready' || this.coreless()) c.send(JSON.stringify(this.snapshotMsg()));
+    if (!this.run) this.start(!passive);
+    else if (first) {
+      this.publish();
+      if (this.state === 'ready' && !this.ensured) this.ensureNow();
+    }
+  }
+
+  /** Makes c, a subscriber, passive (its client may no longer start a
+   * terminal core: it observes now); nothing is sent, as its state and
+   * terminals stay what it has. */
+  demote(c: Subscriber): void {
+    if (this.subs.has(c)) this.passive.add(c);
+  }
+
+  /** Tells c, a subscriber, the backend's state and, when it is ready, its
+   * terminals again: its client's streams of the machine ended without the
+   * backend's doing (what the client may do there changed), and it attaches
+   * anew, as after the machine came back. */
+  resend(c: Subscriber): void {
+    if (!this.subs.has(c)) return;
+    c.send(JSON.stringify(this.stateMsg()));
+    if (this.state === 'ready' || this.coreless()) c.send(JSON.stringify(this.snapshotMsg()));
+  }
+
+  /** Removes c; a backend without subscribers that the hub does not hold
+   * closes its connection after idleMs. */
   unsubscribe(c: Subscriber): void {
-    if (!this.subs.delete(c) || this.subs.size > 0 || !this.run) return;
+    if (!this.subs.delete(c)) return;
+    const passive = this.passive.delete(c);
+    if (!passive && this.active() === 0) this.publish();
+    if (this.subs.size === 0) this.idleLater();
+  }
+
+  /** Holds the backend for the hub (on), which observes the machine's
+   * agents for its remote devices, or lets it go: held, it keeps its
+   * connection, and the detection of the agents, without subscribers, and
+   * starts no terminal core; let go without subscribers, it closes its
+   * connection after idleMs. */
+  setHeld(on: boolean): void {
+    if (this.gone || this.held === on) return;
+    this.held = on;
+    if (!on) return this.idleLater();
+    clearTimeout(this.idle);
+    this.idle = undefined;
+    if (!this.run) this.start(false);
+  }
+
+  /** Whether the hub holds the backend. */
+  isHeld(): boolean {
+    return this.held;
+  }
+
+  /** Closes the connection idleMs from now unless a subscriber or the hub
+   * follows the machine by then. */
+  private idleLater(): void {
+    if (this.subs.size > 0 || this.held || !this.run || this.idle) return;
     this.idle = setTimeout(() => {
       this.idle = undefined;
-      if (this.subs.size > 0 || !this.run) return;
+      if (this.subs.size > 0 || this.held || !this.run) return;
       this.run.abort();
       this.run = null;
       this.publish();
     }, this.d.timing.idleMs);
+  }
+
+  /** Brings up the terminal core of a connection made while the backend
+   * was only held, as for a subscriber (a core of another build is
+   * restarted onto this build's, keeping its programs). */
+  private ensureNow(): void {
+    this.ensured = true;
+    const run = this.run;
+    if (!run) return;
+    void this.ensure(false, AbortSignal.any([run.signal, this.d.signal])).then((code) => {
+      if (code) this.d.logger(`term ${this.id}: ${code}`);
+    });
   }
 
   /** Ends the wait before the next try (the machine connected, or its core
@@ -262,6 +413,7 @@ export class Backend implements AgentHost {
     this.run = null;
     const subs = [...this.subs];
     this.subs.clear();
+    this.passive.clear();
     for (const c of subs) c.dropped(this.id, this);
   }
 
@@ -271,7 +423,11 @@ export class Backend implements AgentHost {
     return this.coreAction(async () => {
       const m = this.d.machines.get(this.id);
       if (!m || signal.aborted) return Code.Offline;
-      return ensure(m, { restart, stopped: () => this.stopped, id: this.id, signal, timeoutMs: this.d.timing.ensureMs }, this.d);
+      return ensure(
+        m,
+        { restart, stopped: () => this.stopped, id: this.id, core: this.d.coreChoice?.(m), signal, timeoutMs: this.d.timing.ensureMs },
+        this.d,
+      );
     });
   }
 
@@ -290,12 +446,20 @@ export class Backend implements AgentHost {
     return result;
   }
 
-  /** Shows the backend's state in its machine's state. */
+  /** Shows the backend's state in its machine's state: while a client that
+   * is not passive follows the machine, or the backend is ready; one that
+   * only the hub or passive clients follow shows nothing of why it is not. */
   private publish(): void {
     if (this.gone) return;
-    const st: HCState | undefined = this.run
-      ? { state: this.state, ...(this.code ? { code: this.code } : {}), ...(this.version ? { version: this.version } : {}) }
-      : undefined;
+    const st: HCState | undefined =
+      this.run && (this.active() > 0 || this.state === 'ready')
+        ? {
+            state: this.state,
+            ...(this.code ? { code: this.code } : {}),
+            ...(this.version ? { version: this.version } : {}),
+            ...(this.kind ? { kind: this.kind } : {}),
+          }
+        : undefined;
     const m = this.d.machines.get(this.id);
     if (!m) return;
     m.setHC(st);
@@ -314,7 +478,10 @@ export class Backend implements AgentHost {
   /** Forgets what was of the connection; the streams kept for terminals'
    * sizes went with it. */
   private disconnected(): void {
+    const had = this.conn !== null;
     this.conn = null;
+    // What was read of the core's documents is no longer followed.
+    if (had) this.d.onDoc?.(this.id);
     this.terms = new Map();
     this.hidden = new Set();
     for (const st of this.parked.values()) st.close();
@@ -322,10 +489,13 @@ export class Backend implements AgentHost {
     this.typing.clear();
   }
 
-  private start(): void {
+  /** Starts the connection loop; a subscriber's start clears a stop from
+   * the UI (the hub's own and a passive subscriber's do not: they start no
+   * core). */
+  private start(bySubscriber: boolean): void {
     const ac = new AbortController();
     this.run = ac;
-    this.stopped = false;
+    if (bySubscriber) this.stopped = false;
     void this.loop(ac, AbortSignal.any([ac.signal, this.d.signal]));
   }
 
@@ -353,6 +523,21 @@ export class Backend implements AgentHost {
         backoff = t.backoffMinMs;
         continue;
       }
+      if (code === NO_CORE) {
+        backoff = t.backoffMinMs;
+        // A client that is not passive subscribed meanwhile: its try
+        // starts one, now.
+        if (this.active() > 0) continue;
+        // Followed only by the hub or passive subscribers, without a core:
+        // none is started for them; the passive ones are told so, with no
+        // terminals. Asked again when a client subscribes, the machine
+        // connects or a core is started from the UI, else coreWaitMs later.
+        const told = this.coreless();
+        this.setState('error', NO_CORE);
+        if (!told) this.broadcast(this.snapshotMsg());
+        await this.wakeup.until(t.coreWaitMs, signal);
+        continue;
+      }
       this.setState('error', code);
       if (Date.now() - started > t.stableMs) backoff = t.backoffMinMs;
       const why = await this.wakeup.until(retryDelay(backoff), signal);
@@ -362,6 +547,9 @@ export class Backend implements AgentHost {
     // A run that another took the place of leaves the state to it.
     if (this.run !== ac && this.run !== null) return;
     this.run = null;
+    // Nothing observes the machine's agents any more: what is known of
+    // them waits for the next connection.
+    this.agents.suspend(false);
     this.disconnected();
     this.state = 'starting';
     this.code = '';
@@ -374,9 +562,14 @@ export class Backend implements AgentHost {
     const t = this.d.timing;
     const m = this.d.machines.get(this.id);
     if (!m) return Code.Offline;
-    this.setState('starting', '');
-    const code = await this.ensure(false, signal);
+    // The hub and passive subscribers alone connect only to a core that
+    // runs; asking whether one does tells the passive ones nothing new.
+    const forClients = this.active() > 0;
+    if (forClients || !this.coreless()) this.setState('starting', '');
+    const code = forClients ? await this.ensure(false, signal) : await this.coreRuns(m, signal);
     if (code || signal.aborted) return code;
+    if (!forClients) this.setState('starting', '');
+    this.ensured = forClients;
     const dial = AbortSignal.any([signal, AbortSignal.timeout(t.dialMs)]);
     let rw: Duplex;
     try {
@@ -408,9 +601,13 @@ export class Backend implements AgentHost {
       if (signal.aborted) return '';
       this.conn = conn;
       this.version = hello.version ?? '';
+      this.kind = coreKindOf(hello);
       this.core = hello.core ?? { id: '', name: '' };
       ({ terms: this.terms, hidden: this.hidden } = indexTerminals(subscribed.terminals ?? []));
-      this.agents.reset();
+      // The agents known before stand in the records until the detection
+      // reports them again (or not: they are gone then).
+      for (const addr of this.hidden) this.agents.forget(addr);
+      for (const addr of this.terms.keys()) this.agents.merge(addr);
       this.state = 'ready';
       this.code = '';
       if (this.subs.size) {
@@ -422,6 +619,11 @@ export class Backend implements AgentHost {
         }
       }
       this.publish();
+      // A client that subscribed while only the hub or passive clients
+      // followed.
+      if (this.active() > 0 && !this.ensured) this.ensureNow();
+      // The core's documents are followed from now on.
+      this.d.onDoc?.(this.id);
       // Which coding agents run in the terminals, while this connection
       // lasts.
       const gen = ++this.generation;
@@ -454,6 +656,23 @@ export class Backend implements AgentHost {
       clearTimeout(watchdog);
       detect.abort();
       conn.close();
+      // A connection lost while the machine is followed: its agents stand
+      // until the next one confirms them, or for agentsStaleMs. Its end on
+      // purpose is the loop's to tell.
+      if (!signal.aborted) this.agents.suspend(true);
+    }
+  }
+
+  /** "" when the machine runs a terminal core, NO_CORE when it runs none,
+   * else why it cannot tell: the hub alone starts none. */
+  private async coreRuns(m: Machine, signal: AbortSignal): Promise<string> {
+    if (!online(m) || !m.state().info) return Code.Offline;
+    const t = this.d.timing;
+    try {
+      const st = await hcStatus(m, AbortSignal.any([signal, AbortSignal.timeout(t.statusMs)]), t.statusMs, this.d.coreChoice?.(m));
+      return st.running ? '' : NO_CORE;
+    } catch {
+      return Code.Offline;
     }
   }
 
@@ -476,6 +695,8 @@ export class Backend implements AgentHost {
       // gone or over ends too.
       for (const addr of [...this.parked.keys()]) if (this.terms.get(addr)?.state !== 'live') this.unpark(addr);
       this.broadcast(this.snapshotMsg());
+      // So may have documents.
+      this.d.onDoc?.(this.id);
       return;
     }
     if (n.method !== 'event') return;
@@ -484,6 +705,7 @@ export class Backend implements AgentHost {
     const data = isObject(n.data) ? n.data : null;
     let outData: unknown = n.data;
     const addr = n.terminal;
+    if (n.type === 'doc' && !addr) this.d.onDoc?.(this.id, typeof data?.name === 'string' && data.name ? data.name : undefined);
     if (addr) {
       if (this.conceal(n, data)) return;
       const t = this.terms.get(addr);

@@ -325,16 +325,22 @@ describe('lazyPlugin', () => {
     expect(el?.title).toBe('a.txt · deleted');
   });
 
-  it('loads git alongside files so decorations and quickDiff are registered before files resolves', async () => {
+  it('activates git declaratively via onView:files when files loads so decorations and quickDiff register without hardcoding git in files', async () => {
     await import('../plugins');
     expect(isPluginPending('files')).toBe(true);
     expect(isPluginPending('git')).toBe(true);
+    expect(isPluginPending('usage')).toBe(true);
+    expect(isPluginPending('chat')).toBe(true);
 
     await ensurePluginLoaded('files');
 
     expect(isPluginPending('files')).toBe(false);
-    expect(isPluginPending('git')).toBe(false);
+    await vi.waitFor(() => expect(isPluginPending('git')).toBe(false));
     expect(quickDiff()).toBeDefined();
-    expect(allPlugins().find((p) => p.id === 'git')?.statusItems?.length).toBeGreaterThan(0);
+    expect(allPlugins().find((p) => p.id === 'git')?.overlays?.length).toBeGreaterThan(0);
+
+    await Promise.all([ensurePluginLoaded('usage'), ensurePluginLoaded('chat')]);
+    expect(isPluginPending('usage')).toBe(false);
+    expect(isPluginPending('chat')).toBe(false);
   });
 });

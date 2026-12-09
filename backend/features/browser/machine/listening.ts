@@ -3,21 +3,31 @@
 // Linux: the kernel's tables (/proc/net/tcp, tcp6), the programs named by
 // finding the sockets among the descriptors of the user's processes;
 // macOS: lsof.
-import { opendir, readFile, readlink, stat } from 'node:fs/promises';
+import { readFile, readlink, stat } from 'node:fs/promises';
 import { isIPv4, isIPv6 } from 'node:net';
 import { execa } from 'execa';
+import { folders, type DirEntry } from '#machine/sys/dirnames.ts';
 
 /** A TCP port something of the user listens on; process names the
- * listening program when it is known. */
+ * listening program and pid is its process, when they are known. */
 export interface Port {
   port: number;
   process?: string;
+  pid?: number;
+}
+
+/** A program holding a listening socket. */
+export interface Holder {
+  process: string;
+  pid: number;
 }
 
 /** Bounds the list of ports. */
 export const MAX_PORTS = 200;
 /** Bounds the descriptors looked at to name the listening programs. */
-const MAX_FDS = 20_000;
+export const MAX_FDS = 20_000;
+/** Bounds the processes looked at (the names of /proc read). */
+export const MAX_PROCS = 1 << 16;
 
 /** The ports sorted, one entry per port (the one that names its program),
  * no number that is no port, at most MAX_PORTS. */
@@ -31,7 +41,11 @@ export function tidy(ports: Port[]): Port[] {
   return [...by.values()]
     .sort((a, b) => a.port - b.port)
     .slice(0, MAX_PORTS)
-    .map((p) => (p.process ? { port: p.port, process: p.process } : { port: p.port }));
+    .map((p) => ({
+      port: p.port,
+      ...(p.process ? { process: p.process } : {}),
+      ...(p.process && Number.isInteger(p.pid) && p.pid! > 1 ? { pid: p.pid } : {}),
+    }));
 }
 
 /** Whether a socket bound to the kernel's hex address answers on loopback:
@@ -67,33 +81,48 @@ export function listeners(table: string, uid: string, inodes: Map<string, number
   }
 }
 
+export interface ProcessesOptions {
+  /** Where /proc is (tests give a tree of their own). */
+  root?: string;
+  /** At most max entries of a directory (default: the node's readers). */
+  list?: (dir: string, max: number) => Promise<DirEntry[]>;
+  maxFds?: number;
+}
+
 /** The programs holding the sockets of these inodes, by inode: the user's
- * processes' descriptors, at most MAX_FDS of them, until signal ends. */
-async function processes(inodes: Map<string, number>, signal: AbortSignal, uid: number): Promise<Map<string, string>> {
-  const names = new Map<string, string>();
+ * processes' descriptors, at most MAX_FDS of them, until signal ends. /proc
+ * and each process's fd directory are read no further than MAX_PROCS and
+ * the descriptors left (#machine/sys/dirnames.ts; Bun's opendir reads a
+ * whole directory at its first read). */
+export async function processes(
+  inodes: Map<string, number>,
+  signal: AbortSignal,
+  uid: number,
+  o: ProcessesOptions = {},
+): Promise<Map<string, Holder>> {
+  const names = new Map<string, Holder>();
   if (inodes.size === 0) return names;
-  const pids = await opendir('/proc').catch(() => null);
+  const root = o.root ?? '/proc';
+  const list = o.list ?? ((dir: string, max: number) => folders.list(dir, max));
+  const maxFds = o.maxFds ?? MAX_FDS;
+  const pids = await list(root, MAX_PROCS).catch(() => null);
   if (!pids) return names;
   let seen = 0;
-  for await (const pid of pids) {
-    if (signal.aborted || names.size === inodes.size || seen >= MAX_FDS) break;
+  for (const pid of pids) {
+    if (signal.aborted || names.size === inodes.size || seen >= maxFds) break;
     if (!/^\d+$/.test(pid.name)) continue;
-    const dir = `/proc/${pid.name}`;
+    const dir = `${root}/${pid.name}`;
     if ((await stat(dir).catch(() => null))?.uid !== uid || signal.aborted) continue;
-    const fds = await opendir(`${dir}/fd`).catch(() => null);
-    if (!fds) continue;
-    try {
-      for await (const fd of fds) {
-        if (signal.aborted || names.size === inodes.size || seen >= MAX_FDS) break;
-        seen++;
-        const link = await readlink(`${dir}/fd/${fd.name}`).catch(() => '');
-        const m = /^socket:\[(\d+)\]$/.exec(link);
-        if (!m || !inodes.has(m[1]) || names.has(m[1]) || signal.aborted) continue;
-        const name = await readFile(`${dir}/comm`, { encoding: 'utf8', signal }).catch(() => '');
-        if (name) names.set(m[1], name.trim());
-      }
-    } catch {
-      // gone, or not ours to read
+    // gone, or not ours to read: none
+    const fds = await list(`${dir}/fd`, maxFds - seen).catch((): DirEntry[] => []);
+    for (const fd of fds) {
+      if (signal.aborted || names.size === inodes.size) break;
+      seen++;
+      const link = await readlink(`${dir}/fd/${fd.name}`).catch(() => '');
+      const m = /^socket:\[(\d+)\]$/.exec(link);
+      if (!m || !inodes.has(m[1]) || names.has(m[1]) || signal.aborted) continue;
+      const name = await readFile(`${dir}/comm`, { encoding: 'utf8', signal }).catch(() => '');
+      if (name) names.set(m[1], { process: name.trim(), pid: Number(pid.name) });
     }
   }
   return names;
@@ -110,8 +139,8 @@ async function listeningLinux(signal: AbortSignal): Promise<Port[]> {
       // no IPv6, or no /proc
     }
   }
-  const names = signal.aborted ? new Map<string, string>() : await processes(inodes, signal, uid);
-  return [...inodes].map(([inode, port]) => ({ port, ...(names.get(inode) ? { process: names.get(inode) } : {}) }));
+  const names = signal.aborted ? new Map<string, Holder>() : await processes(inodes, signal, uid);
+  return [...inodes].map(([inode, port]) => ({ port, ...names.get(inode) }));
 }
 
 /** The address of lsof's n field is one a dial to loopback reaches. */
@@ -130,23 +159,27 @@ function reachableName(host: string): boolean {
 export function parseLsof(out: string): Port[] {
   const ports: Port[] = [];
   let command = '';
+  let pid = 0;
   for (const line of out.split('\n')) {
     if (line === '') continue;
-    if (line[0] === 'c') command = line.slice(1);
+    if (line[0] === 'p') {
+      pid = /^\d+$/.test(line.slice(1)) ? Number(line.slice(1)) : 0;
+      command = '';
+    } else if (line[0] === 'c') command = line.slice(1);
     else if (line[0] === 'n') {
       const at = line.lastIndexOf(':');
       if (at < 0) continue;
       const host = line.slice(1, at);
       const port = line.slice(at + 1);
       if (!/^\d+$/.test(port) || !reachableName(host)) continue;
-      ports.push({ port: Number(port), process: command });
+      ports.push({ port: Number(port), process: command, ...(pid > 1 ? { pid } : {}) });
     }
   }
   return ports;
 }
 
 async function listeningDarwin(signal: AbortSignal): Promise<Port[]> {
-  const r = await execa('/usr/sbin/lsof', ['-nP', '-iTCP', '-sTCP:LISTEN', '-a', '-u', String(process.getuid!()), '-F', 'pcn'], {
+  const r = await execa('/usr/sbin/lsof', ['+c', '0', '-nP', '-iTCP', '-sTCP:LISTEN', '-a', '-u', String(process.getuid!()), '-F', 'pcn'], {
     env: { PATH: '/usr/sbin:/usr/bin:/bin', LC_ALL: 'C' },
     extendEnv: false,
     reject: false,

@@ -2,19 +2,22 @@
 // repositories it is nested in and those inside it), the status, the log,
 // a commit's or a compare's changes, a file's contents at a side, the
 // branches, tags and stashes, the lines changed per path, and the token the
-// panel polls. Results are written as the Go agent wrote them, which the
-// hub passes on to the page: a member Go wrote with omitempty is left out
-// when empty, a list it always wrote is a list.
+// panel polls. The hub passes the results on to the page: an optional
+// member is left out when empty, which the page reads as empty, and a list
+// the page always reads is a list, also an empty one.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, readdir, readlink, realpath, stat } from 'node:fs/promises';
+import { lstat, open, readlink, realpath, stat } from 'node:fs/promises';
 import { isUtf8 } from 'node:buffer';
 import { posix } from 'node:path';
+import type { Writable } from 'node:stream';
 import { Fail } from '#shared/lib/fail.ts';
-import { MAX_IGNORED, MAX_STATUS, badParams, cleanPath, remoteURLs } from './check.ts';
+import { DirNames, folders } from '#machine/sys/dirnames.ts';
+import { MAX_IGNORED, MAX_STATUS, badParams, cleanPath, literal, remoteURLs } from './check.ts';
 import { MAX_OUTPUT } from './run.ts';
+import type { RawResult } from '../protocol.ts';
 import { Repo, gitDirs, progress, readSmall, text, type GitContext } from './repo.ts';
-import { MAX_SCAN_DIRS, SKIPPED_DIRS } from './repos.ts';
+import { MAX_SCAN_DIRS, SKIPPED_DIRS, folderEntries } from './repos.ts';
 
 /** Bounds a file's contents the diff pane gets. */
 export const MAX_BLOB = 8 << 20;
@@ -28,12 +31,26 @@ export const MAX_TRACKED = 300;
 export const MAX_NESTED_DEPTH = 8;
 export const MAX_NESTED_REPOS = 256;
 /** Bounds the entries of refs/ a watch looks at. */
-const MAX_WATCHED = 4000;
+export const MAX_WATCHED = 4000;
+
+/** A worktree reported by `git worktree list --porcelain`. */
+export interface WorktreeInfo {
+  path: string;
+  branch?: string;
+  head?: string;
+  bare?: boolean;
+  main?: boolean;
+}
 
 type Obj = Record<string, unknown>;
 
-/** v without the members of keys that are empty (Go's omitempty: "", 0,
- * false, an empty list or map, none). */
+/** What a nested repository's .git is: a directory of its own (repo), a
+ * linked worktree of another repository's, or a submodule's in its
+ * parent's .git/modules. */
+export type NestedKind = 'repo' | 'worktree' | 'submodule';
+
+/** v without the members of keys that are empty ("", 0, false, an empty
+ * list or object, none). */
 export function omitEmpty<T extends Obj>(v: T, keys: readonly (keyof T)[]): T {
   for (const k of keys) {
     const x = v[k];
@@ -107,7 +124,8 @@ export async function repoInfo(ctx: GitContext, dir: string | undefined): Promis
   if (!isDir) throw new Fail('not_found', 404, `${abs} is not a directory`);
   let root = await toplevel(ctx, abs);
   if (root === '') throw new Fail('not_a_repo', 400, `${abs} is not in a repository`);
-  const info = await infoOf(new Repo(ctx, root, true));
+  const repo = new Repo(ctx, root, true);
+  const info = await infoOf(repo);
   const parents: string[] = [];
   for (let up = posix.dirname(root), i = 0; up !== root && i < 8; i++) {
     let outer: string;
@@ -124,8 +142,86 @@ export async function repoInfo(ctx: GitContext, dir: string | undefined): Promis
   info.parents = parents;
   const nested = await nestedRepos(info.root as string);
   info.nested = nested.repos;
+  info.nestedKinds = nested.kinds;
   info.nestedTruncated = nested.truncated;
-  return omitEmpty(info, ['parents', 'nested', 'nestedTruncated']);
+  info.worktrees = await listWorktrees(repo);
+  return omitEmpty(info, ['parents', 'nested', 'nestedKinds', 'nestedTruncated', 'worktrees']);
+}
+
+const ZERO_OID = /^0+$/;
+
+/** Parses `git worktree list --porcelain` output into worktree records. The
+ * first stanza is always the main worktree per git-worktree(1). */
+export function parseWorktrees(out: string): Array<WorktreeInfo & { prunable?: boolean }> {
+  const list: Array<WorktreeInfo & { prunable?: boolean }> = [];
+  let cur: (WorktreeInfo & { prunable?: boolean }) | null = null;
+  const flush = () => {
+    if (!cur?.path) return;
+    if (list.length === 0) cur.main = true;
+    list.push(cur);
+    cur = null;
+  };
+  for (const raw of out.split('\n')) {
+    const line = raw.replace(/\r$/, '');
+    if (line === '') {
+      flush();
+      continue;
+    }
+    if (line.startsWith('worktree ')) {
+      flush();
+      cur = { path: line.slice('worktree '.length) };
+      continue;
+    }
+    if (!cur) continue;
+    if (line.startsWith('HEAD ')) {
+      const sha = line.slice('HEAD '.length).trim();
+      if (sha && !ZERO_OID.test(sha)) cur.head = sha;
+    } else if (line.startsWith('branch ')) {
+      const ref = line.slice('branch '.length).trim();
+      if (ref) cur.branch = ref.replace(/^refs\/heads\//, '');
+    } else if (line === 'bare') {
+      cur.bare = true;
+    } else if (line === 'prunable' || line.startsWith('prunable ')) {
+      cur.prunable = true;
+    }
+  }
+  flush();
+  return list;
+}
+
+/** Discovers the repository's worktrees (main + linked, including external /
+ * sibling worktrees outside root) via `git worktree list --porcelain`. Returns
+ * an empty list when there are no linked worktrees. */
+async function listWorktrees(r: Repo): Promise<WorktreeInfo[]> {
+  let out = '';
+  try {
+    const res = await r.git({ args: ['worktree', 'list', '--porcelain'], ok: [128] });
+    if (res.code !== 0) return [];
+    out = text(res.out);
+  } catch {
+    return [];
+  }
+  const parsed = parseWorktrees(out);
+  if (parsed.length <= 1) return [];
+  const rootReal = await realpath(r.root).catch(() => r.root);
+  const worktrees: WorktreeInfo[] = [];
+  for (const entry of parsed) {
+    if (worktrees.length >= MAX_NESTED_REPOS) break;
+    if (entry.prunable) continue;
+    let p = entry.path;
+    let entryReal = p;
+    try {
+      const st = await stat(p);
+      if (!st.isDirectory()) continue;
+      entryReal = await realpath(p).catch(() => p);
+    } catch {
+      continue;
+    }
+    if (entryReal === rootReal) p = r.root;
+    const wt: WorktreeInfo = { path: p, branch: entry.branch, head: entry.head, bare: entry.bare, main: entry.main };
+    worktrees.push(omitEmpty(wt as unknown as Obj, ['branch', 'head', 'bare', 'main']) as unknown as WorktreeInfo);
+  }
+  return worktrees.length > 1 ? worktrees : [];
 }
 
 /** The repository's branch, HEAD, upstream, operation in progress and
@@ -188,44 +284,49 @@ async function infoOf(r: Repo): Promise<Obj> {
  * MAX_SCAN_DIRS directories, MAX_NESTED_REPOS repositories; truncated when
  * the last two stopped it with more to look at), never through a link nor
  * into SKIPPED_DIRS, so deep or huge trees and link loops neither hang the
- * search nor leave root; in lexical order. */
-export async function nestedRepos(root: string): Promise<{ repos: string[]; truncated: boolean }> {
-  const out = new Set<string>();
+ * search nor leave root; in lexical order, with what each one's .git is. */
+export async function nestedRepos(root: string): Promise<{ repos: string[]; kinds: Record<string, NestedKind>; truncated: boolean }> {
+  const out = new Map<string, NestedKind>();
   let truncated = false;
-  /** Adds a repository; false when it is one too many. */
-  const add = (p: string) => {
-    if (out.has(p)) return true;
+  /** Adds a repository (none when kind is undefined); false when it is one too many. */
+  const add = (p: string, kind: NestedKind | undefined) => {
+    if (!kind || out.has(p)) return true;
     if (out.size >= MAX_NESTED_REPOS) return !(truncated = true);
-    out.add(p);
+    out.set(p, kind);
     return true;
   };
   for (const p of await gitmodulesPaths(root)) {
     const cand = posix.join(root, p);
-    if ((await noLinkOnPath(root, p)) && (await isGitRoot(cand)) && !add(cand)) break;
+    if ((await noLinkOnPath(root, p)) && !add(cand, await gitRootKind(cand))) break;
   }
   const queue: Array<{ dir: string; depth: number }> = [{ dir: root, depth: 0 }];
   let scanned = 0;
-  search: while (queue.length > 0 && !truncated) {
-    const cur = queue.shift()!;
-    let entries;
-    try {
-      entries = (await readdir(cur.dir, { withFileTypes: true })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    } catch {
-      continue;
+  const reader = new DirNames();
+  try {
+    while (queue.length > 0 && !truncated) {
+      const cur = queue.shift()!;
+      const more = await folderEntries(
+        reader,
+        cur.dir,
+        cur.depth === 0,
+        () => MAX_SCAN_DIRS - scanned + 1,
+        async (e) => {
+          if (e.kind !== 'dir' || SKIPPED_DIRS.has(e.name)) return true;
+          if (scanned >= MAX_SCAN_DIRS) return !(truncated = true);
+          scanned++;
+          const sub = posix.join(cur.dir, e.name);
+          if (!add(sub, await gitRootKind(sub))) return false;
+          if (cur.depth + 1 < MAX_NESTED_DEPTH) queue.push({ dir: sub, depth: cur.depth + 1 });
+          return true;
+        },
+      );
+      if (!more) break;
     }
-    for (const e of entries) {
-      if (e.isSymbolicLink() || !e.isDirectory() || SKIPPED_DIRS.has(e.name)) continue;
-      if (scanned >= MAX_SCAN_DIRS) {
-        truncated = true;
-        break search;
-      }
-      scanned++;
-      const sub = posix.join(cur.dir, e.name);
-      if ((await isGitRoot(sub)) && !add(sub)) break search;
-      if (cur.depth + 1 < MAX_NESTED_DEPTH) queue.push({ dir: sub, depth: cur.depth + 1 });
-    }
+  } finally {
+    void reader.end();
   }
-  return { repos: [...out].sort(), truncated };
+  const repos = [...out.keys()].sort();
+  return { repos, kinds: Object.fromEntries(repos.map((r) => [r, out.get(r)!])), truncated };
 }
 
 /** The submodules' paths of root/.gitmodules, read without following a
@@ -277,17 +378,18 @@ async function noLinkOnPath(root: string, rel: string): Promise<boolean> {
   return true;
 }
 
-/** Whether dir has a .git directory, not a link, with HEAD, or a gitdir
- * file naming a git directory with HEAD. */
-async function isGitRoot(dir: string): Promise<boolean> {
+/** What dir's .git is when dir is a repository's root (a .git directory,
+ * not a link, with HEAD, or a gitdir file naming a git directory with
+ * HEAD), else undefined. */
+async function gitRootKind(dir: string): Promise<NestedKind | undefined> {
   const dot = posix.join(dir, '.git');
   let st;
   try {
     st = await lstat(dot);
   } catch {
-    return false;
+    return undefined;
   }
-  if (st.isSymbolicLink()) return false;
+  if (st.isSymbolicLink()) return undefined;
   const exists = async (p: string, follow: boolean) => {
     try {
       if (follow) await stat(p);
@@ -297,10 +399,15 @@ async function isGitRoot(dir: string): Promise<boolean> {
       return false;
     }
   };
-  if (st.isDirectory()) return exists(posix.join(dot, 'HEAD'), false);
-  if (!st.isFile()) return false;
-  const { gitDir } = await gitDirs(dir);
-  return gitDir !== '' && (await exists(posix.join(gitDir, 'HEAD'), true));
+  if (st.isDirectory()) return (await exists(posix.join(dot, 'HEAD'), false)) ? 'repo' : undefined;
+  if (!st.isFile()) return undefined;
+  const { gitDir, common } = await gitDirs(dir);
+  if (gitDir === '' || !(await exists(posix.join(gitDir, 'HEAD'), true))) return undefined;
+  // A linked worktree's git directory names the common one; a submodule's
+  // is in its parent's .git/modules; another .git file (git init
+  // --separate-git-dir) is a repository of its own.
+  if (common !== gitDir) return 'worktree';
+  return gitDir.split('/').includes('modules') ? 'submodule' : 'repo';
 }
 
 // ---- status ----
@@ -449,8 +556,7 @@ export function parseStatus(out: Buffer, cut: boolean): { st: Obj & { files: Obj
   return { st, whole: false };
 }
 
-/** s split at sep into at most n parts, the last with the rest (Go's
- * strings.SplitN). */
+/** s split at sep into at most n parts, the last with the rest. */
 function splitN(s: string, sep: string, n: number): string[] {
   const out: string[] = [];
   let rest = s;
@@ -600,28 +706,45 @@ async function emptyTree(r: Repo): Promise<string> {
   return text((await r.git({ args: ['hash-object', '-t', 'tree', '/dev/null'] })).out).trim();
 }
 
-/** The files that differ between two commits (or trees). */
+/** The files that differ between two commits (or trees), including gitlink
+ * submodule commit pointers (mode 160000). */
 async function changes(r: Repo, base: string, target: string): Promise<Obj[]> {
   const diff = ['diff', '--no-ext-diff', '--no-textconv', '-z', '-M'];
-  const ns = await r.git({ args: [...diff, '--name-status', base, target, '--'] });
+  const raw = await r.git({ args: [...diff, '--raw', '--no-abbrev', base, target, '--'] });
   const num = await r.git({ args: [...diff, '--numstat', base, target, '--'] });
   const counts = parseNumstat(text(num.out));
-  return parseNameStatus(text(ns.out)).map((c) => {
+  return parseRawDiff(text(raw.out)).map((c) => {
     const n = counts.get(c.path as string);
     if (n) Object.assign(c, { added: n.added, deleted: n.deleted, binary: n.binary });
-    return omitEmpty(c, ['orig', 'binary']);
+    return omitEmpty(c, ['orig', 'binary', 'submodule', 'oldSha', 'newSha']);
   });
 }
 
-/** Reads diff --name-status -z: "M\0path\0" and "R100\0orig\0path\0". */
-function parseNameStatus(out: string): Obj[] {
+/** Reads diff --raw --no-abbrev -z: ":<oldmode> <newmode> <oldsha> <newsha> <status>\0path\0"
+ * (and "\0orig\0path\0" for renames/copies). */
+export function parseRawDiff(out: string): Obj[] {
   const f = out.split('\0');
   const files: Obj[] = [];
   for (let i = 0; i + 1 < f.length; i++) {
-    const st = f[i];
-    if (st === '') continue;
-    const c: Obj = { path: '', orig: '', status: st.slice(0, 1), added: 0, deleted: 0, binary: false };
-    if ((c.status === 'R' || c.status === 'C') && i + 2 < f.length) {
+    const meta = f[i];
+    if (meta === '' || !meta.startsWith(':')) continue;
+    const parts = meta.slice(1).split(' ');
+    if (parts.length < 5) continue;
+    const [oldMode, newMode, oldSha, newSha, st] = parts;
+    const status = st.slice(0, 1);
+    const submodule = oldMode === '160000' || newMode === '160000';
+    const c: Obj = {
+      path: '',
+      orig: '',
+      status,
+      added: 0,
+      deleted: 0,
+      binary: false,
+      submodule,
+      oldSha: oldMode === '160000' && !ZERO_OID.test(oldSha) ? oldSha : '',
+      newSha: newMode === '160000' && !ZERO_OID.test(newSha) ? newSha : '',
+    };
+    if ((status === 'R' || status === 'C') && i + 2 < f.length) {
       c.orig = f[i + 1];
       c.path = f[i + 2];
       i += 2;
@@ -660,47 +783,139 @@ interface BlobParams {
   path?: string;
   source?: string;
   parent?: number;
+  maxBytes?: number;
 }
 
-const blob = (v: Obj): Obj => omitEmpty<Obj>({ exists: false, text: '', size: 0, ...v }, ['binary', 'tooLarge', 'mtime']);
+const blob = (v: Obj): Obj =>
+  omitEmpty<Obj>({ exists: false, text: '', size: 0, ...v }, ['binary', 'tooLarge', 'mtime', 'digest', 'submodule', 'commit']);
 
-/** A file's contents in the working tree, the index or a commit. */
-export async function readBlob(r: Repo, p: BlobParams): Promise<Obj> {
-  const rel = cleanPath(p.path ?? '');
-  // A directory (an untracked repository inside this one).
-  if (rel.endsWith('/')) return blob({});
-  let obj: string;
+/** Synthetic text representation for a submodule gitlink (mode 160000), matching
+ * `git diff`'s `Subproject commit <sha>` format so DiffPane displays pointer updates. */
+const submoduleBlob = (sha: string, dirty = false): Obj => {
+  const body = `Subproject commit ${sha}${dirty ? '-dirty' : ''}\n`;
+  return blob({ exists: true, text: body, size: Buffer.byteLength(body), submodule: true, commit: sha });
+};
+
+/** Resolves a submodule gitlink SHA (mode 160000) in the index at stage 0 (or any stage
+ * when anyStage is true), else null. */
+async function gitlinkInIndex(r: Repo, rel: string, anyStage = false): Promise<string | null> {
+  const res = await r.git({ args: ['ls-files', '--stage', '-z', '--', literal(rel)], ok: [128] });
+  if (res.code !== 0) return null;
+  for (const rec of text(res.out).split('\0')) {
+    if (!rec) continue;
+    const tab = rec.indexOf('\t');
+    if (tab < 0) continue;
+    const filePath = rec.slice(tab + 1);
+    if (filePath !== rel) continue;
+    const [mode, sha, stage] = rec.slice(0, tab).split(' ');
+    if (mode === '160000' && OID.test(sha ?? '') && (anyStage || stage === '0')) return sha!;
+  }
+  return null;
+}
+
+/** Resolves a submodule gitlink SHA (mode 160000) in a commit/tree, else null. */
+async function gitlinkInTree(r: Repo, tree: string, rel: string): Promise<string | null> {
+  const res = await r.git({ args: ['ls-tree', '-z', tree, '--', literal(rel)], ok: [128] });
+  if (res.code !== 0) return null;
+  for (const rec of text(res.out).split('\0')) {
+    if (!rec) continue;
+    const tab = rec.indexOf('\t');
+    if (tab < 0) continue;
+    const filePath = rec.slice(tab + 1);
+    if (filePath !== rel) continue;
+    const [mode, type, sha] = rec.slice(0, tab).split(' ');
+    if (mode === '160000' && type === 'commit' && OID.test(sha ?? '')) return sha!;
+  }
+  return null;
+}
+
+/** The name git reads the file rel of the index (stage 0), HEAD (no
+ * source) or a revision (with parent: its parent's) by, and its tree spec
+ * (null for the index). */
+async function objectTarget(r: Repo, rel: string, p: BlobParams): Promise<{ obj: string; tree: string | null }> {
   switch (p.source ?? '') {
-    case 'worktree':
-      return await worktreeBlob(r.root, rel);
     case 'index':
-      obj = `:0:${rel}`;
-      break;
+      return { obj: `:0:${rel}`, tree: null };
     case 'head':
     case '':
-      obj = `HEAD:${rel}`;
-      break;
+      return { obj: `HEAD:${rel}`, tree: 'HEAD' };
     default: {
       let rev = await r.rev(p.source);
       if ((p.parent ?? 0) > 0) rev += `^${p.parent}`;
-      obj = `${rev}:${rel}`;
+      return { obj: `${rev}:${rel}`, tree: rev };
     }
   }
+}
+
+/** The name git reads the file rel of the index (stage 0), HEAD (no
+ * source) or a revision (with parent: its parent's) by. */
+async function objectName(r: Repo, rel: string, p: BlobParams): Promise<string> {
+  return (await objectTarget(r, rel, p)).obj;
+}
+
+/** A file's contents in the working tree, the index or a commit; for a
+ * submodule gitlink (160000), returns its commit pointer summary text. */
+export async function readBlob(r: Repo, p: BlobParams): Promise<Obj> {
+  const rel = cleanPath(p.path ?? '');
+  let limit = MAX_BLOB;
+  if (p.maxBytes !== undefined) {
+    if (!Number.isInteger(p.maxBytes) || p.maxBytes <= 0) throw badParams('maxBytes must be a positive integer');
+    limit = Math.min(p.maxBytes, MAX_BLOB);
+  }
+  // A directory (an untracked repository inside this one).
+  if (rel.endsWith('/')) return blob({});
+  if (p.source === 'worktree') return await worktreeBlob(r, rel, limit);
+  const { obj, tree } = await objectTarget(r, rel, p);
+  const gitlink = async () => {
+    const sha = tree === null ? await gitlinkInIndex(r, rel) : await gitlinkInTree(r, tree, rel);
+    return sha ? submoduleBlob(sha) : blob({});
+  };
   let res = await r.git({ args: ['cat-file', '-s', obj], ok: [128] });
-  if (res.code !== 0) return blob({});
+  if (res.code !== 0) return await gitlink();
   const size = int(text(res.out).trim());
-  if (size > MAX_BLOB) return blob({ exists: true, tooLarge: true, size });
-  res = await r.git({ args: ['cat-file', 'blob', obj], limit: MAX_BLOB + 1, ok: [128] });
-  if (res.code !== 0) return blob({});
+  if (size > limit) return blob({ exists: true, tooLarge: true, size });
+  res = await r.git({ args: ['cat-file', 'blob', obj], limit: limit + 1, ok: [128] });
+  if (res.code !== 0) return await gitlink();
+  if (res.out.length > limit) return blob({ exists: true, tooLarge: true, size: Math.max(size, res.out.length) });
   return blobOf(res.out, size, 0);
+}
+
+/** Reads the checked-out commit pointer (and dirty marker) for a tracked
+ * submodule directory inside the working tree, else empty blob. */
+async function worktreeSubmoduleBlob(r: Repo, full: string, rel: string): Promise<Obj> {
+  // Only treat directories tracked as 160000 gitlinks in index or HEAD as submodules.
+  const tracked = (await gitlinkInIndex(r, rel, true)) ?? (await gitlinkInTree(r, 'HEAD', rel));
+  if (!tracked) return blob({});
+  try {
+    const dot = await lstat(posix.join(full, '.git'));
+    if (!dot.isDirectory() && !dot.isFile()) return blob({});
+  } catch {
+    return blob({});
+  }
+  try {
+    const headRes = await r.ctx.run(full, true, { args: ['rev-parse', '-q', '--verify', 'HEAD'], ok: [1, 128] });
+    const sha = text(headRes.out).trim();
+    if (headRes.code !== 0 || !OID.test(sha)) return blob({});
+    let dirty = false;
+    try {
+      const stRes = await r.ctx.run(full, true, { args: ['status', '--porcelain'], limit: 64, keep: true, ok: [128] });
+      dirty = stRes.code === 0 && stRes.out.length > 0;
+    } catch {
+      // keep clean flag on failure
+    }
+    return submoduleBlob(sha, dirty);
+  } catch {
+    return blob({});
+  }
 }
 
 /** A file of the working tree. A link is shown as its target; a directory
  * on the way that is a link must lead into the repository, so a link to
  * "/" does not make the rest of the machine a part of it. The file is
  * opened without following a link put there meanwhile, without blocking on
- * a FIFO, and read up to MAX_BLOB. */
-async function worktreeBlob(top: string, rel: string): Promise<Obj> {
+ * a FIFO, and read up to limit (at most MAX_BLOB). */
+async function worktreeBlob(r: Repo, rel: string, limit = MAX_BLOB): Promise<Obj> {
+  const top = r.root;
   let root: string;
   let dir: string;
   try {
@@ -717,11 +932,13 @@ async function worktreeBlob(top: string, rel: string): Promise<Obj> {
   } catch {
     return blob({});
   }
-  if (st.isDirectory()) return blob({});
+  if (st.isDirectory()) return await worktreeSubmoduleBlob(r, full, rel);
   if (st.isSymbolicLink()) {
     try {
       const target = await readlink(full);
-      return blobOf(Buffer.from(target), Buffer.byteLength(target), millis(st.mtimeMs));
+      const len = Buffer.byteLength(target);
+      if (len > limit) return blob({ exists: true, tooLarge: true, size: len, mtime: millis(st.mtimeMs) });
+      return blobOf(Buffer.from(target), len, millis(st.mtimeMs));
     } catch {
       return blob({});
     }
@@ -739,13 +956,13 @@ async function worktreeBlob(top: string, rel: string): Promise<Obj> {
     const fst = await fh.stat();
     if (!fst.isFile()) return blob({});
     const mtime = millis(fst.mtimeMs);
-    if (fst.size > MAX_BLOB) return blob({ exists: true, tooLarge: true, size: fst.size, mtime });
-    // Up to MAX_BLOB and one byte more: the file may grow while it is read.
+    if (fst.size > limit) return blob({ exists: true, tooLarge: true, size: fst.size, mtime });
+    // Up to limit and one byte more: the file may grow while it is read.
     const parts: Buffer[] = [];
     let n = 0;
     try {
-      for (let k = 1; k > 0 && n <= MAX_BLOB;) {
-        const chunk = Buffer.allocUnsafe(Math.min(256 << 10, MAX_BLOB + 1 - n));
+      for (let k = 1; k > 0 && n <= limit;) {
+        const chunk = Buffer.allocUnsafe(Math.min(256 << 10, limit + 1 - n));
         k = (await fh.read(chunk, 0, chunk.length, null)).bytesRead;
         if (k > 0) parts.push(chunk.subarray(0, k));
         n += k;
@@ -753,7 +970,7 @@ async function worktreeBlob(top: string, rel: string): Promise<Obj> {
     } catch (e) {
       throw new Fail('denied', 403, (e as Error).message);
     }
-    if (n > MAX_BLOB) return blob({ exists: true, tooLarge: true, size: n, mtime });
+    if (n > limit) return blob({ exists: true, tooLarge: true, size: n, mtime });
     return blobOf(Buffer.concat(parts, n), n, mtime);
   } finally {
     await fh.close();
@@ -761,10 +978,41 @@ async function worktreeBlob(top: string, rel: string): Promise<Obj> {
 }
 
 /** A blob of b: text unless it has a NUL in its first 8000 bytes or is not
- * UTF-8. */
+ * UTF-8; a binary one with its digest. */
 function blobOf(b: Buffer, size: number, mtime: number): Obj {
-  if (b.subarray(0, 8000).includes(0) || !isUtf8(b)) return blob({ exists: true, binary: true, size, mtime });
+  if (b.subarray(0, 8000).includes(0) || !isUtf8(b))
+    return blob({ exists: true, binary: true, size, mtime, digest: createHash('sha256').update(b).digest('hex') });
   return blob({ exists: true, text: text(b), size, mtime });
+}
+
+// ---- raw ----
+
+const OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+
+/** The blob raw sends of a file of the index, HEAD or a revision: its
+ * object id and size; not there for a directory, a submodule's commit or a
+ * path the version does not have. */
+export async function rawObject(r: Repo, p: BlobParams): Promise<RawResult> {
+  const rel = cleanPath(p.path ?? '');
+  if (p.source === 'worktree') throw badParams('raw reads the index, HEAD or a revision: the working tree is the file route');
+  const none = { exists: false, size: 0 };
+  if (rel.endsWith('/')) return none;
+  const obj = await objectName(r, rel, p);
+  let res = await r.git({ args: ['rev-parse', '--verify', '--quiet', obj], ok: [1, 128] });
+  const oid = text(res.out).trim();
+  if (res.code !== 0 || !OID.test(oid)) return none;
+  // The id read from stdin: it is hex, unlike a path, which may hold a newline.
+  res = await r.git({ args: ['cat-file', '--batch-check'], stdin: `${oid}\n` });
+  const [id, type, n] = text(res.out).trim().split(' ');
+  if (id !== oid || type !== 'blob') return none;
+  const size = int(n);
+  return { exists: true, oid, size };
+}
+
+/** Sends the bytes of blob oid (size bytes) to sink as git prints them,
+ * within timeoutMs. */
+export async function sendBlob(r: Repo, oid: string, size: number, sink: Writable, timeoutMs: number): Promise<void> {
+  await r.git({ args: ['cat-file', 'blob', oid], limit: size, sink, timeoutMs });
 }
 
 // ---- refs ----
@@ -851,26 +1099,52 @@ export async function tags(r: Repo): Promise<Obj[]> {
 }
 
 /** The lines added and deleted per path in the working tree (against the
- * index) and in the index (against HEAD). */
-export async function diffStat(r: Repo): Promise<Obj> {
+ * index, skipped when stagedOnly is set) and in the index (against HEAD),
+ * plus paths git diff --numstat marked binary. */
+export async function diffStat(r: Repo, p: { stagedOnly?: boolean } = {}): Promise<Obj> {
   const side = async (cached: boolean) => {
     const res = await r.git({ args: ['diff', '--no-ext-diff', '--no-textconv', '-z', '--numstat', ...(cached ? ['--cached'] : []), '--'] });
     const m: Record<string, [number, number]> = {};
-    for (const [p, c] of parseNumstat(text(res.out))) m[p] = [c.added, c.deleted];
-    return m;
+    const binary: string[] = [];
+    for (const [path, c] of parseNumstat(text(res.out))) {
+      m[path] = [c.added, c.deleted];
+      if (c.binary) binary.push(path);
+    }
+    return { m, binary };
   };
-  const worktree = await side(false);
-  return { worktree, staged: await side(true) };
+  const worktree = p.stagedOnly ? { m: {}, binary: [] } : await side(false);
+  const staged = await side(true);
+  return {
+    worktree: worktree.m,
+    staged: staged.m,
+    ...(worktree.binary.length > 0 ? { worktreeBinary: worktree.binary } : {}),
+    // Always include stagedBinary (even []) so callers can tell newer nodes
+    // with explicit git binary detection apart from older nodes.
+    stagedBinary: staged.binary,
+  };
 }
 
 // ---- watch ----
+
+/** Validates a symbolic ref target read from HEAD (must stay cleanly under refs/). */
+function safeHeadRef(raw: string): string | null {
+  const line = raw.split('\n')[0]?.trim() ?? '';
+  if (!line.startsWith('ref:')) return null;
+  const target = line.slice(4).trim();
+  if (!target.startsWith('refs/') || target.includes('\0')) return null;
+  const parts = target.split('/');
+  if (parts.some((p) => p === '' || p === '.' || p === '..')) return null;
+  return target;
+}
 
 /** A token that changes when the repository's index, HEAD, refs,
  * configuration or an operation in progress change; the panel polls it and
  * reads the status again when it changed. refs changes only with HEAD, the
  * refs (also in reftable) and the stashes: what the history shows; config
- * with the configuration (remotes). */
-export async function watch(root: string): Promise<Obj> {
+ * with the configuration (remotes). Critical refs, the current branch ref,
+ * and ref directory mtimes are always included so >MAX_WATCHED-ref monorepos
+ * remain responsive past the walk cap. */
+export async function watch(root: string, maxWatched = MAX_WATCHED): Promise<Obj> {
   const { gitDir, common } = await gitDirs(root);
   if (gitDir === '') throw new Fail('not_a_repo', 400, `${root} has no git directory`);
   type Hash = ReturnType<typeof createHash>;
@@ -883,44 +1157,102 @@ export async function watch(root: string): Promise<Obj> {
     }
   };
   const refsHash = createHash('sha256');
-  for (const name of ['HEAD', 'logs/HEAD']) await add(refsHash, posix.join(gitDir, name));
-  for (const name of ['packed-refs', 'logs/refs/stash']) await add(refsHash, posix.join(common, name));
+  const headPath = posix.join(gitDir, 'HEAD');
+  await add(refsHash, headPath);
+  const headBuf = await readSmall(headPath, 4096);
+  if (headBuf) {
+    refsHash.update(`HEAD:${text(headBuf)}\n`);
+    const headRef = safeHeadRef(text(headBuf));
+    if (headRef) {
+      const refPath = posix.join(common, headRef);
+      await add(refsHash, refPath);
+      await add(refsHash, posix.dirname(refPath));
+      await add(refsHash, posix.join(common, 'logs', headRef));
+      if (gitDir !== common) {
+        await add(refsHash, posix.join(gitDir, headRef));
+        await add(refsHash, posix.join(gitDir, 'logs', headRef));
+      }
+    }
+  }
+  await add(refsHash, posix.join(gitDir, 'logs/HEAD'));
+  // Always watch packed-refs, stash ref/reflog, and top-level ref directories
+  // before the capped scan so large monorepos never miss updates past MAX_WATCHED.
+  for (const name of ['packed-refs', 'refs/stash', 'logs/refs/stash', 'refs', 'refs/heads', 'refs/remotes', 'refs/tags']) {
+    await add(refsHash, posix.join(common, name));
+  }
   // Refs in reftable: every update writes a table and names it in
   // tables.list.
   for (const d of gitDir === common ? [gitDir] : [gitDir, common]) {
     const b = await readSmall(posix.join(d, 'reftable', 'tables.list'), 64 << 10);
     if (b) refsHash.update(`${d} ${createHash('sha256').update(b).digest('hex')}\n`);
   }
+  // Two-queue BFS over common/refs: subdirectories are visited before leaf
+  // files so every ref namespace directory's mtime is captured before the
+  // entry budget is spent on loose ref files.
   let n = 0;
-  const walk = async (p: string, root = false): Promise<boolean> => {
-    if (++n > MAX_WATCHED) return false;
-    let names: string[];
+  const dirQueue: Array<{ path: string; isRoot: boolean }> = [{ path: posix.join(common, 'refs'), isRoot: true }];
+  const fileQueue: string[] = [];
+  while ((dirQueue.length > 0 || fileQueue.length > 0) && n < maxWatched) {
+    const fromDir = dirQueue.length > 0;
+    const cur = fromDir ? dirQueue.shift()! : { path: fileQueue.shift()!, isRoot: false };
+    n++;
+    let entries;
     try {
-      const st = await lstat(p, { bigint: true, throwIfNoEntry: false });
+      const st = await lstat(cur.path, { bigint: true, throwIfNoEntry: false });
       if (!st) {
-        if (!root) refsHash.update(`${p} -\n`);
-        return true;
+        if (!cur.isRoot) refsHash.update(`${cur.path} -\n`);
+        continue;
       }
-      if (st.isSymbolicLink()) await add(refsHash, p);
-      else refsHash.update(`${p} ${st.mtimeNs} ${st.size}\n`);
-      if (!st.isDirectory()) return true;
-      names = (await readdir(p)).sort();
+      if (st.isSymbolicLink()) await add(refsHash, cur.path);
+      else refsHash.update(`${cur.path} ${st.mtimeNs} ${st.size}\n`);
+      if (!st.isDirectory()) continue;
+      // No more names than the entries left to look at (Bun's readdir
+      // holds a whole folder: #machine/sys/dirnames.ts).
+      const left = maxWatched - n + 1;
+      if (left <= 0) continue;
+      entries = await folders.list(cur.path, left);
     } catch {
-      return true;
+      continue;
     }
-    for (const name of names) if (!(await walk(posix.join(p, name)))) return false;
-    return true;
-  };
-  await walk(posix.join(common, 'refs'), true);
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const e of entries) {
+      const child = posix.join(cur.path, e.name);
+      if (e.kind === 'dir' || e.kind === 'unknown') {
+        if (dirQueue.length < maxWatched) dirQueue.push({ path: child, isRoot: false });
+      } else if (fileQueue.length < maxWatched) {
+        fileQueue.push(child);
+      }
+    }
+  }
   const refsSum = refsHash.digest();
   const configHash = createHash('sha256');
   await add(configHash, posix.join(common, 'config'));
   await add(configHash, posix.join(gitDir, 'config.worktree'));
+  await add(configHash, posix.join(root, '.gitmodules'));
+  const worktreesDir = posix.join(common, 'worktrees');
+  await add(configHash, worktreesDir);
+  try {
+    const wtEntries = await folders.list(worktreesDir, 64);
+    wtEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const e of wtEntries) await add(configHash, posix.join(worktreesDir, e.name));
+  } catch {
+    // no linked worktrees directory
+  }
   const configSum = configHash.digest();
   const all = createHash('sha256').update(refsSum).update(configSum);
-  for (const name of ['index', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'])
+  for (const name of [
+    'index',
+    'ORIG_HEAD',
+    'MERGE_HEAD',
+    'REBASE_HEAD',
+    'CHERRY_PICK_HEAD',
+    'REVERT_HEAD',
+    'FETCH_HEAD',
+    'rebase-merge',
+    'rebase-apply',
+  ])
     await add(all, posix.join(gitDir, name));
-  await add(all, posix.join(common, 'FETCH_HEAD'));
+  if (common !== gitDir) await add(all, posix.join(common, 'FETCH_HEAD'));
   const hex12 = (b: Buffer) => b.subarray(0, 12).toString('hex');
   return { token: hex12(all.digest()), refs: hex12(refsSum), config: hex12(configSum) };
 }

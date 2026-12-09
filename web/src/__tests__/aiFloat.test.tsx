@@ -19,7 +19,14 @@ import { useDictation } from '../plugins/ai/dictation';
 import { canonicalLanguageTag, languageLabel, nativeLanguageName } from '../plugins/ai/languages';
 import { LanguagePicker, languagePickerItems } from '../plugins/ai/LanguagePicker';
 import { ResultOverlay } from '../plugins/ai/ResultOverlay';
-import { useAi } from '../plugins/ai/state';
+import { editorSourceHint, useAi } from '../plugins/ai/state';
+import { TranslateLanguageItem } from '../plugins/ai/TranslateLanguageItem';
+import { defaultTargetLanguage, sourceLabel } from '../plugins/ai/api';
+import { useProviders } from '../ai/providers';
+import { containSelections } from '../selectionScope';
+import { useSettings } from '../settings';
+import { locale } from '../i18n';
+import { isMac } from '../keys';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -182,6 +189,50 @@ describe('result overlay and dictation HUD', () => {
     expect(host.querySelector('.ai-result, .ai-dictation')).toBeNull();
   });
 
+  // Portals pass React events to their React parent, the status bar, whose
+  // right click opens the bar's menu: a right click in a float stays there.
+  it('keep a right click to themselves, never the status bar’s menu', async () => {
+    const barMenu = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => {}));
+    await act(async () => {
+      root.render(createElement('div', { onContextMenu: barMenu }, createElement(ResultOverlay), createElement(DictationHud)));
+    });
+    await act(async () => {
+      useAi.getState().openExplain({ text: 'x' });
+      useDictation.setState({ phase: 'listening', target: { kind: 'chat', id: 'c', label: 'Claude' }, recent: ['hello'] });
+    });
+    for (const sel of ['.ai-result .ai-overlay-body', '.ai-dictation .ai-dictation-live']) {
+      const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      document.querySelector(sel)!.dispatchEvent(ev);
+      // The browser's own menu (copy the text) is left alone.
+      expect(ev.defaultPrevented).toBe(false);
+    }
+    expect(barMenu).not.toHaveBeenCalled();
+  });
+
+  it('names the provider by its name in the registry and the model that answered', async () => {
+    useProviders.setState({ providers: [{ id: 'oai', type: 'openai', name: 'Work OpenAI' } as never] });
+    try {
+      vi.spyOn(globalThis, 'fetch').mockImplementation(
+        async () =>
+          new Response(JSON.stringify({ task: 'explain', provider: 'oai', model: 'gpt-5-mini', text: 'ok', durationMs: 1 }), {
+            status: 200,
+          }),
+      );
+      await render(ResultOverlay);
+      await act(async () => {
+        useAi.getState().openExplain({ text: 'x' });
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(document.querySelector('.ai-result .ai-overlay-foot')!.textContent).toBe('Work OpenAI · gpt-5-mini');
+      // An entry the registry does not list goes by its id.
+      expect(sourceLabel('gone', 'm')).toBe('gone · m');
+      expect(sourceLabel('oai', '')).toBe('Work OpenAI');
+    } finally {
+      useProviders.setState({ providers: [] });
+    }
+  });
+
   it('places the card below an anchor it is given, else at the bottom right of the workspace', async () => {
     measureFloats(300, 200);
     const ws = document.createElement('div');
@@ -300,6 +351,74 @@ describe('result overlay and dictation HUD', () => {
     expect(document.querySelector('.ai-result .ai-overlay-md')).toBeTruthy();
   });
 
+  it("sends an editor's language with its text, translating prose files whole and code's comments only", async () => {
+    const sent: Record<string, unknown>[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+      sent.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify({ task: 'translate', provider: 'openai', model: 'm', text: '# 标题\n\n正文', durationMs: 1 }), {
+        status: 200,
+      });
+    });
+    await render(ResultOverlay);
+    const translate = async (lang: string) =>
+      act(async () => {
+        useAi.getState().openTranslate({ text: 'x', sourceHint: editorSourceHint(lang), codeLanguage: lang, targetLanguage: 'zh-CN' });
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    await translate('markdown');
+    expect(sent.at(-1)).toMatchObject({ task: 'translate', sourceHint: 'text', codeLanguage: 'markdown', targetLanguage: 'zh-CN' });
+    expect(document.querySelector('.ai-result .ai-overlay-md')).toBeTruthy();
+    await translate('plaintext');
+    expect(sent.at(-1)).toMatchObject({ sourceHint: 'text', codeLanguage: 'plaintext' });
+    expect(document.querySelector('.ai-result .ai-overlay-plain')?.textContent).toBe('# 标题\n\n正文');
+    await translate('typescript');
+    expect(sent.at(-1)).toMatchObject({ sourceHint: 'code_comment', codeLanguage: 'typescript' });
+    expect(document.querySelector('.ai-result .ai-overlay-plain')).toBeTruthy();
+  });
+
+  it("keeps select-all and a drag that starts in the result to the result's text", async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ task: 'explain', provider: 'openai', model: 'm', text: 'the answer', durationMs: 1 }), {
+          status: 200,
+        }),
+    );
+    const page = document.createElement('div');
+    page.textContent = 'the rest of the window';
+    document.body.prepend(page);
+    const off = containSelections(window);
+    try {
+      await render(ResultOverlay);
+      await act(async () => {
+        useAi.getState().openExplain({ text: 'x' });
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      const body = document.querySelector<HTMLElement>('.ai-result .ai-overlay-body')!;
+      // A click in the result leaves the keyboard on the page and a caret in the result.
+      const text = body.querySelector('p')!.firstChild!;
+      document.getSelection()!.collapse(text, 3);
+      const key = new KeyboardEvent('keydown', { key: 'a', metaKey: isMac, ctrlKey: !isMac, bubbles: true, cancelable: true });
+      document.body.dispatchEvent(key);
+      expect(key.defaultPrevented).toBe(true);
+      expect(document.getSelection()!.toString().trim()).toBe('the answer');
+
+      // A drag from the result: nothing else can be selected while it lasts.
+      const pointer = (type: string, target: Element, buttons: number) =>
+        target.dispatchEvent(new MouseEvent(type, { bubbles: true, button: 0, buttons }));
+      pointer('pointerdown', body.querySelector('p')!, 1);
+      expect(document.documentElement.classList.contains('select-scoped')).toBe(false);
+      pointer('pointermove', page, 1);
+      expect(document.documentElement.classList.contains('select-scoped')).toBe(true);
+      expect(body.hasAttribute('data-select-active')).toBe(true);
+      pointer('pointerup', page, 0);
+      expect(document.documentElement.classList.contains('select-scoped')).toBe(false);
+      expect(body.hasAttribute('data-select-active')).toBe(false);
+    } finally {
+      off();
+      page.remove();
+    }
+  });
+
   it('closes only the float opened last on Escape, then the one under it', async () => {
     vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => {}));
     await render(ResultOverlay, DictationHud);
@@ -381,6 +500,56 @@ describe('language picker', () => {
     expect(pickerRows(zh, 'Korean').find((r) => r.kind === 'item')).toMatchObject({ item: { value: 'ko' } });
     // A language chosen by a tag of its own stays listed.
     expect(languagePickerItems('eo', false, 'en')[0]).toMatchObject({ value: 'eo', label: 'Esperanto' });
+  });
+
+  it('switches the translation language from the status bar while translation has a model', async () => {
+    const saved = useSettings.getState();
+    const put = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response('{}', { status: 200 }));
+    try {
+      useSettings.setState({
+        viewOnly: false,
+        values: {
+          ...saved.values,
+          'purpose.ai.translate': { value: '', source: 'default' },
+          'ai.translate.defaultLanguage': { value: '', source: 'default' },
+        },
+      });
+      await act(async () => {
+        root.render(createElement(TranslateLanguageItem));
+      });
+      expect(host.querySelector('.ai-translate-status')).toBeNull();
+      await act(async () => {
+        useSettings.setState((s) => ({
+          values: { ...s.values, 'purpose.ai.translate': { value: 'openai/gpt-4.1-mini', source: 'global' } },
+        }));
+      });
+      const button = host.querySelector<HTMLButtonElement>('.ai-translate-status')!;
+      // Following the interface's language.
+      expect(button.textContent).toBe(languageLabel(defaultTargetLanguage(locale, '')));
+      await act(async () => {
+        button.click();
+      });
+      const search = document.querySelector<HTMLInputElement>('.picker-search')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, 'Japanese');
+        search.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        [...document.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent?.includes('Japanese'))!.click();
+      });
+      expect(put).toHaveBeenCalledWith(
+        '/api/settings',
+        expect.objectContaining({ method: 'PUT', body: JSON.stringify({ key: 'ai.translate.defaultLanguage', value: 'ja' }) }),
+      );
+      expect(host.querySelector('.ai-translate-status')!.textContent).toBe('Japanese');
+      // A viewer sees it and cannot change it.
+      await act(async () => {
+        useSettings.setState({ viewOnly: true });
+      });
+      expect(host.querySelector<HTMLButtonElement>('.ai-translate-status')!.disabled).toBe(true);
+    } finally {
+      useSettings.setState(saved, true);
+    }
   });
 
   it('offers a row for any valid tag not listed, and none for other text', async () => {

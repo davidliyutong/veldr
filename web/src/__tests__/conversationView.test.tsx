@@ -7,9 +7,11 @@
 // stopping a turn, read-only), the empty state, the list's earlier items,
 // and events of shapes no parser makes.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement, createRef } from 'react';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { act, createElement, createRef, Profiler } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+// The desktop app's transcript menu, find, links and machines' images.
+import '../desktopHosts';
 import {
   clearSavedScrolls,
   Conversation,
@@ -18,7 +20,11 @@ import {
   type ConversationHandle,
   type ConversationProps,
 } from '../conversation/Conversation';
+import { conversationHost, setConversationHost } from '../conversation/host';
 import { MAX_DIFF_LINES } from '../conversation/diff';
+import { MARK_TEXT_MAX, minimapMarks } from '../conversation/Minimap';
+import { buildVirtualLayout } from '../conversation/virtual';
+import { minimapEnabled } from '../plugins/chat/api';
 import {
   CHAT_NOTICES,
   NOTICES,
@@ -213,6 +219,19 @@ describe('the conversation view’s messages', () => {
   });
 
   it('uses unified compact Markdown in Agent Native View: hides HTML comments, renders safe HTML & alerts, resolves relative links/images, and strips XSS', async () => {
+    // The image beside the transcript's directory is read through the media
+    // cache (MachineImage).
+    const asked: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        asked.push(input);
+        return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { ETag: 'W/"3-1"' } });
+      }),
+    );
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
     const s = new FakeSource();
     const onOpenFile = vi.fn();
     s.emit(
@@ -257,7 +276,8 @@ describe('the conversation view’s messages', () => {
     expect(md.querySelector('mark')?.textContent).toBe('result');
     expect(md.querySelector('table td')?.textContent).toBe('Val');
     const img = md.querySelector('img')!;
-    expect(img.getAttribute('src')).toBe('/api/m/box/file?path=%2Fhome%2Fu%2Fproj%2Fplot.png');
+    await vi.waitFor(() => expect(img.getAttribute('src')).toMatch(/^blob:/));
+    expect(asked[0]).toMatch(/^\/api\/m\/box\/file\?path=%2Fhome%2Fu%2Fproj%2Fplot\.png&/);
     expect(img.getAttribute('width')).toBe('240');
     expect(img.getAttribute('onerror')).toBeNull();
     const docLink = [...md.querySelectorAll('a')].find((a) => a.textContent === 'Open doc')!;
@@ -277,7 +297,7 @@ describe('the conversation view’s messages', () => {
       update({ sessionUpdate: 'agent_thought_chunk', content: text('Let me see') }),
     );
     await show(s);
-    const [hidden, shown] = qa('.conv-thought');
+    const [hidden, shown] = qa('[data-thought]');
     expect(hidden.querySelector('button')).toBeNull();
     expect(hidden.textContent).toContain(t('conversation.thought'));
     const btn = shown.querySelector('button')!;
@@ -297,7 +317,7 @@ describe('the conversation view’s messages', () => {
       update({ sessionUpdate: 'agent_thought_chunk', content: text(''), ...estimate('many') }),
     );
     await show(s);
-    expect(qa('.conv-thought .conv-tool-label').map((l) => l.textContent)).toEqual([
+    expect(qa('[data-thought] .conv-tool-label').map((l) => l.textContent)).toEqual([
       t('conversation.thoughtTokens', { tokens: '1.23k' }),
       t('conversation.thought'),
       t('conversation.thought'),
@@ -352,7 +372,7 @@ describe('the conversation view’s messages', () => {
       t('conversation.notice.importedLossy'),
       t('conversation.notice.imported'),
       '/compact',
-      t('conversation.notice.restartedFor', { mode: t('conversation.mode.full') }),
+      t('conversation.notice.restartedFor', { mode: t('vocab.chat.mode.full') }),
       t('conversation.notice.restartedFor', { mode: 'yolo' }),
       t('conversation.notice.handedOff'),
       t('conversation.notice.forked'),
@@ -412,6 +432,16 @@ describe('the conversation view’s messages', () => {
     expect(opened).toEqual([['c0123456789abcdef', 'claude']]);
   });
 
+  it('links a fork’s notice to the chat it was forked from', async () => {
+    const s = new FakeSource();
+    const opened: Array<[string, string | undefined]> = [];
+    s.emit(notice(CHAT_NOTICES.forked, { fromChat: 'cfeedfacefeedface', native: true }));
+    await show(s, { onOpenChat: (id, kind) => opened.push([id, kind]) });
+    expect(q('.conv-notice-text')?.textContent).toBe(t('conversation.notice.forked'));
+    await click(q('.conv-notice .conv-link'));
+    expect(opened).toEqual([['cfeedfacefeedface', undefined]]);
+  });
+
   it('says how to start while there is no conversation, and that entries are not shown', async () => {
     const s = new FakeSource();
     await show(s);
@@ -437,7 +467,7 @@ describe('the conversation view’s tool calls', () => {
       const status = TOOL_STATUSES[i % TOOL_STATUSES.length];
       expect(r.dataset.status).toBe(status);
       expect(r.querySelector('.conv-sr')?.textContent).toContain(t(`conversation.toolStatus.${status}`));
-      expect(!!r.querySelector('.conv-spin')).toBe(status === 'in_progress');
+      expect(!!r.querySelector('.ui-spinner')).toBe(status === 'in_progress');
     });
   });
 
@@ -469,6 +499,42 @@ describe('the conversation view’s tool calls', () => {
     expect(q('.conv-tool-body')?.textContent).toContain(t('conversation.tool.exitCode', { code: 1 }));
     await click(toggle('execute'));
     expect(q('.conv-term')).toBeNull();
+  });
+
+  it('keeps a tool call the user opened open when the chat is drawn again, per chat', async () => {
+    const make = (id: string) => {
+      const s = new FakeSource();
+      s.id = id;
+      s.emit(
+        call({
+          toolCallId: 'k1',
+          title: 'List',
+          kind: 'execute',
+          status: 'completed',
+          rawInput: { command: 'ls' },
+          content: [{ type: 'content', content: text('a b c\n') }],
+        }),
+      );
+      return s;
+    };
+    await show(make('chat-open-1'));
+    await click(toggle('execute'));
+    expect(toggle('execute')?.getAttribute('aria-expanded')).toBe('true');
+    // The pane goes and comes back (a new source of the same chat).
+    await act(async () => root.render(createElement('div')));
+    await show(make('chat-open-1'));
+    expect(toggle('execute')?.getAttribute('aria-expanded')).toBe('true');
+    // Another chat's item of the same id is its own.
+    await act(async () => root.render(createElement('div')));
+    await show(make('chat-open-2'));
+    expect(toggle('execute')?.getAttribute('aria-expanded')).toBe('false');
+    // Closed again, it comes back closed.
+    await act(async () => root.render(createElement('div')));
+    await show(make('chat-open-1'));
+    await click(toggle('execute'));
+    await act(async () => root.render(createElement('div')));
+    await show(make('chat-open-1'));
+    expect(toggle('execute')?.getAttribute('aria-expanded')).toBe('false');
   });
 
   it('names what a read, a search and a fetch act on in one line, and opens a location', async () => {
@@ -782,6 +848,8 @@ describe('the conversation view’s composer', () => {
 
   it('stops the agent’s turn while it works, with its button or Escape', async () => {
     const s = new FakeSource();
+    // A chat's source says the chat first (ChatSource.subscribe).
+    s.emit({ seq: next(), t: 'info', chat: { state: 'idle' } });
     await show(s);
     expect(q('.conv-stop')).toBeNull();
     await key({ key: 'Escape' });
@@ -847,7 +915,7 @@ describe('the conversation view’s composer', () => {
     // No size: tokens; rate-limit windows are rendered in the status bar by the AI Usage plugin, not here (#1).
     expect(q('[role="meter"]')).toBeNull();
     await click(q('.conv-ctx-ring-btn')!);
-    const pop = document.body.querySelector<HTMLElement>('.conv-ctx-popover')!;
+    const pop = document.body.querySelector<HTMLElement>('[data-popover="context"]')!;
     expect(pop.querySelector('.conv-usage-tokens')?.textContent).toBe(t('conversation.usage.tokens', { n: '1k' }));
     expect(pop.querySelector('.conv-usage-cost')?.textContent).toBe('$1.50');
     expect(pop.querySelector('.conv-usage-limit')).toBeNull();
@@ -940,7 +1008,7 @@ const LONG_LIST_MS = 30_000;
 
 describe('the conversation view’s list', () => {
   it(
-    'draws the last items, then earlier ones, then asks the source for more',
+    'virtualizes long lists to viewport + overscan, scrolls up to earlier items, and asks the source for more',
     async () => {
       const s = new FakeSource();
       for (let i = 0; i < SHOWN_ITEMS + 10; i++) s.emit(prompt(`p${i}`));
@@ -950,17 +1018,38 @@ describe('the conversation view’s list', () => {
         return (more = false);
       });
       await show(s);
-      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS);
-      expect(q('.conv-user-text')?.textContent).toBe('p10');
-      await click(q('.conv-earlier button'));
-      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 10);
+      // Only a viewport + overscan slice mounts at the tail (far fewer than 300),
+      // with a top spacer representing unmounted earlier items.
+      const tailNodes = qa('.conv-item');
+      expect(tailNodes.length).toBeGreaterThan(0);
+      expect(tailNodes.length).toBeLessThan(60);
+      expect(q('.conv-spacer-top')).not.toBeNull();
+      expect(qa('.conv-user-text').at(-1)?.textContent).toBe(`p${SHOWN_ITEMS + 9}`);
       expect(s.loadEarlier).not.toHaveBeenCalled();
+
+      // Scrolling to the top mounts the first items and exposes the source's Load earlier button.
+      const log = q('[role="log"]')!;
+      let top = 0;
+      Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 26000 });
+      Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+      Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
+      await act(async () => void log.dispatchEvent(new Event('scroll')));
+      expect(qa('.conv-item').length).toBeLessThan(60);
+      expect(q('.conv-user-text')?.textContent).toBe('p0');
+      expect(q('.conv-spacer-top')).toBeNull();
+      expect(q('.conv-spacer-bottom')).not.toBeNull();
+      expect(s.loadEarlier).not.toHaveBeenCalled();
+
+      // Requesting earlier from the source prepends the older item and hides the button once exhausted.
       await click(q('.conv-earlier button'));
       await settle();
       expect(s.loadEarlier).toHaveBeenCalledTimes(1);
       expect(more).toBe(false);
+      // Re-anchor to top in jsdom where scrollHeight is mocked flat.
+      top = 0;
+      await act(async () => void log.dispatchEvent(new Event('scroll')));
       expect(q('.conv-user-text')?.textContent).toBe('the very first');
-      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 11);
+      expect(qa('.conv-item').length).toBeLessThan(60);
       expect(q('.conv-earlier')).toBeNull();
     },
     LONG_LIST_MS,
@@ -983,6 +1072,56 @@ describe('the conversation view’s list', () => {
     await click(q('.conv-jump'));
     expect(top).toBe(2000);
     await act(async () => void log.dispatchEvent(new Event('scroll')));
+    expect(q('.conv-jump')).toBeNull();
+  });
+
+  // Sending is going on with the conversation: the list goes to its end
+  // and follows the message as it arrives, a queued one too; the handle's
+  // scrollToEnd does the same (the terminal preview's, after it sent).
+  it('goes to its end when the user sends a message, queued too, and when its handle asks', async () => {
+    const s = new FakeSource();
+    s.emit(prompt('a'), say('b'));
+    const ref = createRef<ConversationHandle>();
+    await show(s, { ref });
+    const log = q('[role="log"]')!;
+    let height = 2000;
+    let top = 0;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => height });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+    Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = Math.min(v, height - 500)) });
+    const away = async () => {
+      top = 0;
+      await act(async () => void log.dispatchEvent(new Event('scroll')));
+      expect(q('.conv-jump')).not.toBeNull();
+    };
+    const sendText = async (value: string) => {
+      const ta = q<HTMLTextAreaElement>('textarea')!;
+      await act(async () => setValue(ta, value));
+      await act(async () => void ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+      await settle();
+    };
+
+    await away();
+    await sendText('next');
+    expect(s.send).toHaveBeenCalledTimes(1);
+    expect(top).toBe(1500);
+    expect(q('.conv-jump')).toBeNull();
+    // The message arrives after the send: the list follows it.
+    height = 2400;
+    await emit(s, prompt('next'));
+    expect(top).toBe(1900);
+
+    // Queued while a turn runs: the same.
+    await emit(s, { seq: next(), t: 'info', chat: { state: 'working', capabilities: { queue: true } } } as ChatEvent);
+    await away();
+    await sendText('later');
+    expect((s.send.mock.calls[1] as unknown[])[2]).toBe('queue');
+    expect(top).toBe(1900);
+    expect(q('.conv-jump')).toBeNull();
+
+    await away();
+    await act(async () => ref.current!.scrollToEnd());
+    expect(top).toBe(1900);
     expect(q('.conv-jump')).toBeNull();
   });
 
@@ -1094,7 +1233,7 @@ describe('the conversation view’s list', () => {
   });
 
   it(
-    'keeps the item read away from the end drawn while items come past the window',
+    'keeps the item read away from the end mounted while new items arrive without growing DOM count',
     async () => {
       const s = new FakeSource();
       for (let i = 0; i < SHOWN_ITEMS; i++) s.emit(prompt(`p${i}`));
@@ -1107,17 +1246,61 @@ describe('the conversation view’s list', () => {
       await act(async () => void log.dispatchEvent(new Event('scroll')));
       expect(q('.conv-jump')).not.toBeNull();
       expect(q('.conv-user-text')?.textContent).toBe('p0');
+      const countBefore = qa('.conv-item').length;
+      expect(countBefore).toBeLessThan(60);
       for (let i = SHOWN_ITEMS; i < SHOWN_ITEMS + 5; i++) await emit(s, prompt(`p${i}`));
-      // The reader's item stays; the window grew instead.
+      // The reader's item stays anchored at the top and mounted DOM count stays bounded.
       expect(q('.conv-user-text')?.textContent).toBe('p0');
-      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS + 5);
-      // Back at the end the window holds the newest again.
+      expect(qa('.conv-item')).toHaveLength(countBefore);
+      // Back at the end the window holds the newest tail again.
       await click(q('.conv-jump'));
-      expect(qa('.conv-item')).toHaveLength(SHOWN_ITEMS);
-      expect(q('.conv-user-text')?.textContent).toBe('p5');
+      expect(qa('.conv-item').length).toBeLessThan(60);
+      expect(qa('.conv-user-text').at(-1)?.textContent).toBe(`p${SHOWN_ITEMS + 4}`);
     },
     LONG_LIST_MS,
   );
+
+  it('pauses event flushing while hidden and catches up in one commit when shown again', async () => {
+    const s = new FakeSource();
+    s.emit(prompt('initial'));
+    let commits = 0;
+    const render = async (shown: boolean) => {
+      await act(async () => {
+        root.render(
+          createElement(
+            Profiler,
+            { id: 'conv', onRender: () => void commits++ },
+            createElement(Conversation, { source: s, kind: 'claude', shown }),
+          ),
+        );
+      });
+    };
+    await render(true);
+    expect(qa('.conv-user-text').map((e) => e.textContent)).toEqual(['initial']);
+
+    // Hide the pane.
+    await render(false);
+    commits = 0;
+
+    // Stream stored and live events while hidden: zero React commits should occur.
+    await act(async () => {
+      for (let i = 0; i < 10; i++) s.emit(prompt(`queued-${i}`));
+      s.emit({ ...say('live-1'), live: true });
+      s.emit({ ...say('-2'), live: true });
+      await Promise.resolve();
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(commits).toBe(0);
+    // DOM still shows pre-hide content until shown again.
+    expect(qa('.conv-user-text').map((e) => e.textContent)).toEqual(['initial']);
+
+    // Show the pane again: catches up all queued events synchronously in one catch-up commit
+    // (1 commit for the prop change + 1 synchronous flush commit = <= 2 total).
+    await render(true);
+    expect(commits).toBeLessThanOrEqual(2);
+    expect(qa('.conv-user-text').at(-1)?.textContent).toBe('queued-9');
+    expect(host.textContent).toContain('live-1-2');
+  });
 
   it('starts over when its source starts over', async () => {
     const s = new FakeSource();
@@ -1231,6 +1414,153 @@ describe('the conversation view’s list', () => {
   });
 });
 
+// The minimap (chat.minimap): a mark for each of the user's messages and
+// for each reply of the agent (its last message before the user's next),
+// placed by the virtual layout; a click shows the message at the list's top,
+// the keyboard staying on the rail (one Tab stop, its arrows moving along
+// it); a tooltip with the first line and the time; a mark at its top that
+// loads earlier messages; hidden while all is in view, absent when off.
+describe('the minimap', () => {
+  const at = '2026-01-02T03:04:05Z';
+  const user = (text: string): ChatEvent => ({ seq: next(), t: 'user', content: [{ type: 'text', text }], at }) as ChatEvent;
+  const marks = () => qa<HTMLButtonElement>('.conv-minimap-mark');
+
+  it('is on unless the setting is off', () => {
+    expect(minimapEnabled({})).toBe(true);
+    expect(minimapEnabled({ 'chat.minimap': { value: false } } as never)).toBe(false);
+    expect(minimapEnabled({ 'chat.minimap': { value: true } } as never)).toBe(true);
+  });
+
+  it('marks the user’s messages and the agent’s replies where the layout has them', () => {
+    const items = [
+      { kind: 'message', id: 'u1', role: 'user', content: [text('  \n first question \nmore')], at },
+      { kind: 'message', id: 'a1', role: 'agent', content: [text('looking')] },
+      { kind: 'tool', id: 'tool:t1', title: 'ls', content: [], locations: [] },
+      { kind: 'message', id: 'a2', role: 'agent', content: [text('the answer')] },
+      { kind: 'message', id: 'u2', role: 'user', content: [{ type: 'image', mimeType: 'image/png', data: '' }] },
+      { kind: 'message', id: 'a3', role: 'agent', content: [text('x'.repeat(500))] },
+    ] as never;
+    const measured = new Map([
+      ['u1', 100],
+      ['a1', 100],
+      ['tool:t1', 100],
+      ['a2', 100],
+      ['u2', 100],
+      ['a3', 500],
+    ]);
+    const got = minimapMarks(items, buildVirtualLayout(items, measured));
+    expect(got.map((m) => [m.id, m.role, m.pos])).toEqual([
+      ['u1', 'user', 0],
+      ['a2', 'agent', 0.3],
+      ['u2', 'user', 0.4],
+      ['a3', 'agent', 0.5],
+    ]);
+    expect(got[0]).toMatchObject({ text: 'first question', at });
+    expect(got[2].text).toBe('');
+    expect(got[3].text).toHaveLength(MARK_TEXT_MAX);
+    expect(minimapMarks([], buildVirtualLayout([], new Map()))).toEqual([]);
+  });
+
+  it('shows a message on a click, moves along the rail by the keyboard and tells each mark in a tooltip', async () => {
+    const s = new FakeSource();
+    s.emit(
+      user('first question\nmore'),
+      say('looking'),
+      call({ toolCallId: 't1', title: 'ls', kind: 'read', status: 'completed' }),
+      say('the answer'),
+      user('second'),
+      say('reply two'),
+    );
+    await show(s, { minimap: true });
+    expect(qa('.conv-minimap')).toHaveLength(1);
+    expect(q('.conv-minimap [role="toolbar"]')?.getAttribute('aria-label')).toBe(t('conversation.minimap.label'));
+    expect(marks().map((m) => m.dataset.role)).toEqual(['user', 'agent', 'user', 'agent']);
+    expect(marks()[0].getAttribute('aria-label')).toContain('first question');
+    expect(marks()[0].getAttribute('aria-label')).not.toContain('more');
+    expect(marks()[1].getAttribute('aria-label')).toContain('the answer');
+    // One stop of the Tab key: the newest mark.
+    expect(marks().map((m) => m.tabIndex)).toEqual([-1, -1, -1, 0]);
+
+    // All in view: hidden; with more than the view, the part in view drawn.
+    const rail = q('.conv-minimap')!;
+    expect(rail.hasAttribute('data-fits')).toBe(true);
+    const log = q('[role="log"]')!;
+    let top = 1500;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 2000 });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+    Object.defineProperty(log, 'scrollTop', {
+      configurable: true,
+      get: () => top,
+      set: (v: number) => (top = Math.max(0, Math.min(v, 1500))),
+    });
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    expect(rail.hasAttribute('data-fits')).toBe(false);
+    const view = q('.conv-minimap-view')!;
+    expect(view.style.top).toBe('75%');
+    expect(view.style.height).toBe('25%');
+
+    // A click shows the message at the list's top, the keyboard staying.
+    const id = marks()[1].dataset.mark!;
+    const item = q(`[data-item="${CSS.escape(id)}"]`)!;
+    item.getBoundingClientRect = () => ({
+      top: -700,
+      bottom: -600,
+      left: 0,
+      right: 0,
+      width: 0,
+      height: 100,
+      x: 0,
+      y: -700,
+      toJSON: () => ({}),
+    });
+    marks()[1].focus();
+    await click(marks()[1]);
+    expect(top).toBe(1500 - 700 - 12);
+    expect(document.activeElement).toBe(marks()[1]);
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    expect(q('.conv-jump')).not.toBeNull();
+
+    // The arrows move along the rail; Home and End to its ends.
+    const press = async (k: string) => {
+      const ev = new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true });
+      await act(async () => void (document.activeElement as HTMLElement).dispatchEvent(ev));
+      return ev.defaultPrevented;
+    };
+    expect(await press('ArrowUp')).toBe(true);
+    expect(document.activeElement).toBe(marks()[0]);
+    expect(marks().map((m) => m.tabIndex)).toEqual([0, -1, -1, -1]);
+    expect(await press('End')).toBe(true);
+    expect(document.activeElement).toBe(marks()[3]);
+    expect(await press('a')).toBe(false);
+
+    // The tooltip: who, when, and the first line.
+    await act(async () => void marks()[0].dispatchEvent(new PointerEvent('pointerover', { bubbles: true })));
+    const tip = q('.conv-minimap-tip')!;
+    expect(tip.textContent).toContain(t('conversation.you'));
+    expect(tip.textContent).toContain('first question');
+    expect(q('.conv-minimap-tip-time')?.textContent).toBeTruthy();
+  });
+
+  it('loads earlier messages from its top, and is not drawn when off', async () => {
+    const s = new FakeSource();
+    s.enableWindow({ loading: false, hasEarlier: true, hasLater: false });
+    s.loadEarlier = vi.fn(async () => false);
+    s.emit(user('one'), say('two'));
+    const props = await show(s, { minimap: true });
+    const earlier = q<HTMLButtonElement>('.conv-minimap-earlier')!;
+    expect(earlier.getAttribute('aria-label')).toBe(t('conversation.loadEarlier'));
+    // Earlier messages to go to: shown although all loaded is in view.
+    expect(q('.conv-minimap')!.hasAttribute('data-fits')).toBe(false);
+    await click(earlier);
+    await settle();
+    expect(s.loadEarlier).toHaveBeenCalledTimes(1);
+    expect(q('.conv-minimap-earlier')).toBeNull();
+
+    await act(async () => root.render(createElement(Conversation, { ...props, minimap: false })));
+    expect(q('.conv-minimap')).toBeNull();
+  });
+});
+
 describe('user message edit & rewind and fork-from-here (#6)', () => {
   it('offers Edit & Rewind (with optional restoreFiles) and Fork from here when idle and capable', async () => {
     const s = new FakeSource();
@@ -1297,14 +1627,19 @@ describe('user message edit & rewind and fork-from-here (#6)', () => {
     });
     expect(q('.conv-user-edit')).toBeNull();
 
-    // Hidden while working.
+    // Edit/rewind/fork buttons are hidden while working, while built-in Copy stays available.
     await emit(s, { seq: next(), t: 'state', state: 'working' });
-    expect(q('.conv-user-actions')).toBeNull();
+    expect(q(`button[aria-label="${t('conversation.user.editRewind')}"]`)).toBeNull();
+    expect(q(`button[aria-label="${t('conversation.user.rewind')}"]`)).toBeNull();
+    expect(q(`button[aria-label="${t('conversation.user.forkHere')}"]`)).toBeNull();
+    expect(q(`button[aria-label="${t('conversation.copyMessage')}"]`)).not.toBeNull();
 
-    // Hidden when viewOnly.
+    // Edit/rewind/fork buttons are hidden when viewOnly, while built-in Copy stays available.
     await emit(s, { seq: next(), t: 'state', state: 'idle' });
     await show(s, { onFork, viewOnly: true });
-    expect(q('.conv-user-actions')).toBeNull();
+    expect(q(`button[aria-label="${t('conversation.user.editRewind')}"]`)).toBeNull();
+    expect(q(`button[aria-label="${t('conversation.user.forkHere')}"]`)).toBeNull();
+    expect(q(`button[aria-label="${t('conversation.copyMessage')}"]`)).not.toBeNull();
   });
 
   it('supports truncate-only native rewind prefilling the composer, reports unsupported rewind on ACP, and warns before lossy in-message fork', async () => {
@@ -1322,7 +1657,7 @@ describe('user message edit & rewind and fork-from-here (#6)', () => {
     await show(nativeSrc, { kind: 'claude' });
 
     await click(q<HTMLButtonElement>(`button[aria-label="${t('conversation.user.rewind')}"]`));
-    expect(q('.conv-user-rewind')).not.toBeNull();
+    expect(q('[data-edit="rewind"]')).not.toBeNull();
     await click(q('.conv-edit-actions .primary'));
     await settle();
     expect(nativeRewind).toHaveBeenCalledWith(turn.seq, {});
@@ -1350,10 +1685,10 @@ describe('user message edit & rewind and fork-from-here (#6)', () => {
     expect(unsupBtn).not.toBeNull();
     expect(unsupBtn.classList.contains('is-unsupported')).toBe(true);
     await click(unsupBtn);
-    expect(q('.conv-user-info')?.textContent).toContain(t('conversation.rewind.unsupported', { agent: 'Antigravity' }));
+    expect(q('[data-edit="info"]')?.textContent).toContain(t('conversation.rewind.unsupported', { agent: 'Antigravity' }));
     expect(agyRewind).not.toHaveBeenCalled();
-    await click(q('.conv-user-info .conv-edit-actions button'));
-    expect(q('.conv-user-info')).toBeNull();
+    await click(q('[data-edit="info"] .conv-edit-actions button'));
+    expect(q('[data-edit="info"]')).toBeNull();
 
     // Clicking Fork on a lossy turn opens inline confirmation rather than forking immediately.
     const forkBtn = q<HTMLButtonElement>(`button[aria-label="${t('conversation.user.forkHere')}"]`)!;
@@ -1389,5 +1724,180 @@ describe('user message edit & rewind and fork-from-here (#6)', () => {
     await click(forkBtns[0]);
     expect(onKimiFork).toHaveBeenCalledTimes(1);
     expect(q('.conv-user-fork-lossy')).not.toBeNull();
+  });
+});
+
+describe('Batch 2 chat UX: copy buttons, tool path links, and virtualizer selection preservation', () => {
+  it('provides built-in Copy buttons on AgentMessage, UserMessage, Plan, and ToolCallView even without AI plugin', async () => {
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+    });
+
+    const s = new FakeSource();
+    s.emit(
+      prompt('Check **src/a.ts**'),
+      say('Reply with `code` and **bold**.', 'm1'),
+      update({
+        sessionUpdate: 'plan',
+        entries: [
+          { content: 'Step one', status: 'completed', priority: 'high' },
+          { content: 'Step two', status: 'pending', priority: 'medium' },
+        ],
+      }),
+      call({
+        toolCallId: 't1',
+        title: 'Run tests',
+        kind: 'execute',
+        status: 'completed',
+        rawInput: { command: 'pnpm test' },
+      }),
+      callUpdate({
+        toolCallId: 't1',
+        content: [{ type: 'content', content: text('\x1b[32mPASS\x1b[0m src/a.ts:12:4\n') }],
+      }),
+    );
+    await show(s);
+    await until(() => q('.conv-agent .conv-agent-actions button'));
+
+    // Agent message copy button copies raw Markdown and shows copied state.
+    const agentCopy = q<HTMLButtonElement>(`.conv-agent button[aria-label="${t('conversation.copyMessage')}"]`)!;
+    expect(agentCopy).not.toBeNull();
+    await click(agentCopy);
+    expect(writeText).toHaveBeenLastCalledWith('Reply with `code` and **bold**.');
+    expect(agentCopy.dataset.copied).toBe('true');
+
+    // User message copy button copies raw Markdown.
+    const userCopy = q<HTMLButtonElement>(`.conv-user button[aria-label="${t('conversation.copyMessage')}"]`)!;
+    await click(userCopy);
+    expect(writeText).toHaveBeenLastCalledWith('Check **src/a.ts**');
+
+    // Plan copy button copies Markdown task list.
+    const planCopy = q<HTMLButtonElement>(`.conv-plan button[aria-label="${t('conversation.copyPlan')}"]`)!;
+    await click(planCopy);
+    expect(writeText).toHaveBeenLastCalledWith('- [x] Step one\n- [ ] Step two');
+
+    // Tool call copy button copies cleaned command output lazily even before expanding.
+    const toolCopy = q<HTMLButtonElement>(`.conv-tool button[aria-label="${t('conversation.copyTool')}"]`)!;
+    await click(toolCopy);
+    expect(writeText).toHaveBeenLastCalledWith('PASS src/a.ts:12:4\n');
+  });
+
+  it('linkifies compiler and stack-trace file locations inside tool output <pre> blocks', async () => {
+    const onOpenFile = vi.fn();
+    const s = new FakeSource();
+    s.emit(
+      call({
+        toolCallId: 'exec1',
+        title: 'Build',
+        kind: 'execute',
+        status: 'failed',
+        rawInput: { command: 'tsc' },
+      }),
+      callUpdate({
+        toolCallId: 'exec1',
+        content: [
+          {
+            type: 'content',
+            content: text('src/foo.ts:42:10 - error TS2345\n  File "/abs/app.py", line 7\n'),
+          },
+        ],
+      }),
+    );
+    await show(s, { base: { m: 'box', dir: '/home/u/proj', home: '/home/u' }, onOpenFile });
+    await click(toggle('execute'));
+    const pre = q('.conv-tool .conv-pre')!;
+    expect(pre.textContent).toBe('src/foo.ts:42:10 - error TS2345\n  File "/abs/app.py", line 7\n');
+    const links = qa<HTMLAnchorElement>('.conv-tool .conv-pre .conv-file-link');
+    expect(links.map((a) => a.textContent)).toEqual(['src/foo.ts:42:10', '/abs/app.py']);
+
+    await click(links[0]);
+    expect(onOpenFile).toHaveBeenLastCalledWith('/home/u/proj/src/foo.ts', 42, 10);
+
+    await click(links[1]);
+    expect(onOpenFile).toHaveBeenLastCalledWith('/abs/app.py', 7);
+  });
+
+  it('places data-select-scope on .conv-scroll and preserves selection-anchored items across virtualizer scroll', async () => {
+    const s = new FakeSource();
+    const count = 120;
+    for (let i = 0; i < count; i++) s.emit(prompt(`msg-${i}`));
+    await show(s);
+
+    const log = q('.conv-scroll')!;
+    const list = q('.conv-list')!;
+    expect(log.hasAttribute('data-select-scope')).toBe(true);
+    expect(list.hasAttribute('data-select-scope')).toBe(false);
+
+    const totalH = 12_000;
+    let top = 0;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => totalH });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+    Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
+
+    // Scroll to the top so item 0 is mounted.
+    top = 0;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    await settle();
+    const firstItem = q('[data-item]')!;
+    expect(firstItem.textContent).toContain('msg-0');
+
+    // Select text inside item 0, then scroll far down (where virtualizer would otherwise unmount item 0).
+    const range = document.createRange();
+    range.selectNodeContents(firstItem);
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    onTestFinished(() => window.getSelection()?.removeAllRanges());
+
+    top = 7000;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    await settle();
+
+    // Item 0 stays mounted and selection anchor remains connected!
+    expect(firstItem.isConnected).toBe(true);
+    expect(sel.anchorNode?.isConnected).toBe(true);
+
+    // Clearing the selection relaxes the virtualizer back to bounded O(viewport) items.
+    sel.removeAllRanges();
+    await act(async () => void document.dispatchEvent(new Event('selectionchange')));
+    await settle();
+    expect(firstItem.isConnected).toBe(false);
+    expect(qa('.conv-item').length).toBeLessThan(60);
+
+    // Active pointer-down drag also pins the item even before a selection range forms.
+    const currentTopItem = q('[data-item]')!;
+    await act(async () => {
+      currentTopItem.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, buttons: 1 }));
+    });
+    top = 0;
+    await act(async () => void log.dispatchEvent(new Event('scroll')));
+    await settle();
+    expect(currentTopItem.isConnected).toBe(true);
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, button: 0, buttons: 0 }));
+    });
+    await settle();
+    expect(currentTopItem.isConnected).toBe(false);
+  });
+
+  it('offers an Open Settings link on fullAccessOff notices when conversationHost.openSettings is set', async () => {
+    const openSettings = vi.fn();
+    const prev = conversationHost.openSettings;
+    setConversationHost({ openSettings });
+    try {
+      const s = new FakeSource();
+      s.emit(notice(CHAT_NOTICES.fullAccessOff));
+      await show(s, { base: { m: 'm1', dir: '/w' } });
+      const btn = [...qa<HTMLButtonElement>('.conv-notice .conv-link')].find(
+        (b) => b.textContent === t('conversation.notice.openSettings'),
+      )!;
+      expect(btn).not.toBeNull();
+      await click(btn);
+      expect(openSettings).toHaveBeenCalledWith({ page: 'chat', machine: 'm1', row: 'chat.allowFullAccess' });
+    } finally {
+      setConversationHost({ openSettings: prev });
+    }
   });
 });

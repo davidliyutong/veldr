@@ -1,7 +1,10 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { lstat, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Pending } from '#shared/lib/wait.ts';
+import type { DirEntry, Kind, TypedFolder } from '#machine/sys/dirnames.ts';
 import { findFiles } from './find.ts';
 
 const dirs: string[] = [];
@@ -184,5 +187,145 @@ describe('findFiles', () => {
       exclude: ['x[\\]]y', 'x[a\\-z]y', 'x[\\\\]y'],
     });
     expect(res.matches.map((m) => m.name)).toEqual(['xby']);
+  });
+});
+
+/** A made-up folder whose entries are handed as asked, the sizes asked
+ * kept: those given in their order, else endless files. */
+function madeUp(asked: number[], given?: Array<[string, Kind]>): TypedFolder {
+  let i = 0;
+  return {
+    entries: async (n) => {
+      asked.push(n);
+      if (given && i >= given.length) return null;
+      const out: DirEntry[] = given
+        ? given.slice(i, i + n).map(([name, kind]) => ({ name, kind }))
+        : Array.from({ length: n }, (_, k) => ({ name: `f${i + k}`, kind: 'file' }));
+      i += out.length;
+      return out;
+    },
+    close: () => {},
+  };
+}
+
+describe('bounds', () => {
+  test('reads a folder no further than the entries it may still visit, and takes them in name order', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'veldr-find-'));
+    dirs.push(root);
+    // A folder of a million names, made up as they are read.
+    const asked: number[] = [];
+    const huge = madeUp(asked);
+    const r = await findFiles({ dir: root, query: 'f', match: 'name', maxVisited: 100, opendir: async () => huge });
+    expect(r.truncated).toBe(true);
+    // The bound, and the one more name that says there is more.
+    expect(asked.reduce((a, b) => a + b, 0)).toBe(101);
+
+    // Handed in another order, the names visited are the first by name.
+    const reversed = madeUp(
+      [],
+      ['e', 'd', 'c', 'b', 'a'].map((n) => [n, 'file']),
+    );
+    const first = await findFiles({ dir: root, limit: 1, opendir: async () => reversed });
+    expect([first.matches.map((m) => m.name), first.truncated]).toEqual([['a'], true]);
+  });
+
+  test('a file system that does not say what an entry is: lstat tells, links still not followed', async () => {
+    const root = makeTree();
+    const seen: string[] = [];
+    const r = await findFiles({
+      dir: root,
+      query: 'm',
+      match: 'name',
+      opendir: async (p) =>
+        madeUp(
+          [],
+          p === root
+            ? [
+                ['README.md', 'unknown'],
+                ['link.md', 'unknown'],
+                ['gone.md', 'unknown'],
+              ]
+            : [],
+        ),
+      lstat: (p) => {
+        seen.push(p);
+        return lstat(p);
+      },
+    });
+    expect(r.matches.map((m) => m.rel)).toEqual(['README.md']);
+    expect(seen.sort()).toEqual([join(root, 'README.md'), join(root, 'gone.md'), join(root, 'link.md')]);
+  });
+
+  test('once stopped it starts no call: not for the folder searched, not for another folder', async () => {
+    const calls: string[] = [];
+    const counted = {
+      stat: (p: string) => {
+        calls.push(`stat ${p}`);
+        return stat(p);
+      },
+      lstat: (p: string) => {
+        calls.push(`lstat ${p}`);
+        return lstat(p);
+      },
+    };
+    // The hub had given up before it started: not even the folder's stat
+    // (which would say it is not there).
+    const gone = new AbortController();
+    gone.abort(new Error('gave up'));
+    const r = await findFiles({
+      dir: '/no-such-dir-veldr-find-xyz',
+      query: 'a',
+      signal: gone.signal,
+      ...counted,
+      opendir: async (p) => {
+        calls.push(`opendir ${p}`);
+        return madeUp([]);
+      },
+    });
+    expect([r, calls]).toEqual([{ matches: [], truncated: true }, []]);
+
+    // It gives up while a folder opens: no other folder, no .gitignore.
+    const root = makeTree();
+    const ac = new AbortController();
+    let opened = 0;
+    const res = await findFiles({
+      dir: root,
+      signal: ac.signal,
+      ...counted,
+      opendir: async (p) => {
+        calls.push(`opendir ${p}`);
+        if (++opened === 2) ac.abort(new Error('gave up'));
+        return madeUp(
+          [],
+          ['a', 'b', 'c', 'd'].map((n) => [n, 'dir']),
+        );
+      },
+    });
+    expect(res.truncated).toBe(true);
+    const at = calls.findIndex((c) => c.startsWith('opendir') && c !== `opendir ${root}`);
+    expect(at).toBeGreaterThan(0);
+    expect(calls.slice(at + 1)).toEqual([]);
+  });
+
+  test('answers in time without a folder a dead mount does not open; counts that call until it returns', async () => {
+    const root = makeTree();
+    let answer!: (f: TypedFolder) => void;
+    const late = new Promise<TypedFolder>((r) => (answer = r));
+    const pending = new Pending();
+    const t0 = performance.now();
+    const r = await findFiles({
+      dir: root,
+      query: 'zzz',
+      match: 'name',
+      timeoutMs: 100,
+      pending,
+      opendir: async (p) => (p === join(root, 'src') ? late : madeUp([], p === root ? [['src', 'dir']] : [])),
+    });
+    expect(performance.now() - t0).toBeLessThan(5_000);
+    expect([r.matches, r.truncated]).toEqual([[], true]);
+    expect(pending.count).toBe(1);
+    answer(madeUp([]));
+    await pending.idle();
+    expect(pending.count).toBe(0);
   });
 });

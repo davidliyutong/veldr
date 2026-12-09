@@ -39,15 +39,14 @@
   padding: 14px 18px 18px;
 }
 
-/* Older items outside the recent tail lay out lazily and keep their height as
-   placeholder; the recent tail lays out eagerly so opening or returning to a
-   chat snaps straight to its position without multi-frame scroll chasing. */
+/* Virtualized timeline: only viewport + overscan items mount; spacers hold the
+   vertical height of offscreen items above and below. */
 .conv-item {
   min-width: 0;
 }
-.conv-item:nth-last-child(n + 21) {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 2.5rem;
+.conv-spacer {
+  flex-shrink: 0;
+  pointer-events: none;
 }
 .conv-item + .conv-item {
   margin-top: 12px;
@@ -95,9 +94,11 @@
   line-height: inherit;
   cursor: pointer;
 }
-.conv-link:hover:not(:disabled) {
-  background: none;
-  text-decoration: underline;
+@media (hover: hover) {
+  .conv-link:hover:not(:disabled) {
+    background: none;
+    text-decoration: underline;
+  }
 }
 .conv-note {
   color: var(--fg-mute);
@@ -128,9 +129,20 @@
   opacity: 0;
   transition: opacity 0.12s;
 }
-.conv-user:hover .conv-user-actions,
-.conv-user:focus-within .conv-user-actions {
+.conv-user:focus-within .conv-user-actions,
+.conv-user-actions:has([data-copied='true']) {
   opacity: 1;
+}
+@media (hover: hover) {
+  .conv-user:hover .conv-user-actions {
+    opacity: 1;
+  }
+}
+/* A touch screen has no pointer to reveal them: always shown. */
+@media (hover: none) {
+  .conv-user-actions {
+    opacity: 1;
+  }
 }
 .conv-user-action {
   display: inline-flex;
@@ -146,16 +158,23 @@
   color: var(--fg-mute);
   cursor: pointer;
 }
-.conv-user-action:hover:not(:disabled) {
-  border-color: var(--line-2);
-  background: var(--bg-2);
-  color: var(--fg);
+@media (hover: hover) {
+  .conv-user-action:hover:not(:disabled) {
+    border-color: var(--line-2);
+    background: var(--bg-2);
+    color: var(--fg);
+  }
+}
+.conv-user-action[data-copied='true'] {
+  color: var(--done);
 }
 .conv-user-action.is-unsupported {
   opacity: 0.45;
 }
-.conv-user-action.is-unsupported:hover {
-  opacity: 0.8;
+@media (hover: hover) {
+  .conv-user-action.is-unsupported:hover {
+    opacity: 0.8;
+  }
 }
 .conv-user-action > .lucide {
   width: var(--ic-sm);
@@ -301,6 +320,88 @@
 .conv-agent {
   line-height: 1.6;
 }
+.conv-agent-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 2px;
+  margin-top: 4px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.conv-agent:focus-within .conv-agent-actions,
+.conv-agent-actions:has([data-copied='true']) {
+  opacity: 1;
+}
+@media (hover: hover) {
+  .conv-agent:hover .conv-agent-actions {
+    opacity: 1;
+  }
+}
+@media (hover: none) {
+  .conv-agent-actions {
+    opacity: 1;
+  }
+}
+
+/* Clickable auto-detected file links inside conversation Markdown and tool output. */
+.conv .md-file-link-code {
+  text-decoration: none;
+}
+.conv .md-file-link-code > code {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+  cursor: pointer;
+  transition:
+    border-color 0.12s ease,
+    background-color 0.12s ease;
+}
+@media (hover: hover) {
+  .conv .md-file-link-code:hover > code {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg-2));
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+}
+.conv-pre .conv-file-link {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .conv-pre .conv-file-link:hover {
+    color: var(--accent);
+    text-decoration-color: var(--accent);
+  }
+}
+
+/* Tool row & plan inline copy buttons: quiet until hovered or focused (shown
+   on a touch screen). */
+.conv-tool-copy,
+.conv-plan-copy {
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+.conv-tool:focus-within .conv-tool-copy,
+.conv-tool-copy[data-copied='true'],
+.conv-plan:focus-within .conv-plan-copy,
+.conv-plan-copy[data-copied='true'] {
+  opacity: 1;
+}
+@media (hover: hover) {
+  .conv-tool:hover .conv-tool-copy,
+  .conv-plan:hover .conv-plan-copy {
+    opacity: 1;
+  }
+}
+@media (hover: none) {
+  .conv-tool-copy,
+  .conv-plan-copy {
+    opacity: 1;
+  }
+}
 
 /* ---- quiet rows: thoughts and tool calls ---- */
 .conv-row {
@@ -332,9 +433,11 @@
   text-align: left;
   cursor: pointer;
 }
-.conv-toggle:hover:not(.static) {
-  background: var(--bg-2);
-  color: var(--fg);
+@media (hover: hover) {
+  .conv-toggle:hover:not(.static) {
+    background: var(--bg-2);
+    color: var(--fg);
+  }
 }
 .conv-toggle.static {
   cursor: default;
@@ -389,18 +492,7 @@
   color: var(--fg-mute);
   text-decoration: line-through;
 }
-.conv-spin {
-  animation: conv-spin 1s linear infinite;
-}
-@keyframes conv-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
 @media (prefers-reduced-motion: reduce) {
-  .conv-spin {
-    animation: none;
-  }
   .conv-chevron {
     transition: none;
   }
@@ -426,11 +518,15 @@
   line-height: 1.4;
   text-overflow: ellipsis;
 }
-button.conv-path:hover {
-  background: var(--bg-2);
+@media (hover: hover) {
+  button.conv-path:hover {
+    background: var(--bg-2);
+  }
 }
-button.conv-path:hover .conv-path-name {
-  text-decoration: underline;
+@media (hover: hover) {
+  button.conv-path:hover .conv-path-name {
+    text-decoration: underline;
+  }
 }
 .conv-path-name {
   font-family: var(--mono);
@@ -452,26 +548,6 @@ button.conv-path:hover .conv-path-name {
   flex: none;
   color: var(--fg-mute);
   font-size: var(--fs-sm);
-}
-.conv-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border: 1px solid var(--line-2);
-  border-radius: 999px;
-  background: var(--bg-1);
-  color: var(--fg-dim);
-  font-size: var(--fs-xs);
-  line-height: 1.3;
-  white-space: nowrap;
-}
-.conv-bg-badge {
-  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  color: var(--accent);
-}
-.conv-model-badge {
-  color: var(--fg-mute);
 }
 .conv-task-live {
   max-width: 12rem;
@@ -505,21 +581,27 @@ button.conv-path:hover .conv-path-name {
   white-space: nowrap;
   cursor: pointer;
 }
-.conv-task-stop:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--error) 45%, transparent);
-  background: color-mix(in srgb, var(--error) 12%, transparent);
-  color: var(--error);
+@media (hover: hover) {
+  .conv-task-stop:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--error) 45%, transparent);
+    background: color-mix(in srgb, var(--error) 12%, transparent);
+    color: var(--error);
+  }
 }
 .conv-task-stop:disabled {
   cursor: wait;
   opacity: 0.7;
+}
+/* Keeps the button's clicks from the row around it, adding no box. */
+.conv-task-stop-wrap {
+  display: contents;
 }
 .conv-task-stop > .lucide {
   flex: none;
   width: 10px;
   height: 10px;
 }
-.conv-task-stop > svg:not(.conv-spin) {
+.conv-task-stop > svg:not(.spin) {
   fill: currentColor;
 }
 .conv-stat {
@@ -646,6 +728,15 @@ button.conv-path:hover .conv-path-name {
 .conv-dl.del::before {
   color: var(--ds-git-deleted);
 }
+/* A line that opens its file there. */
+.conv-diff-lines.linked .conv-dl[data-line] {
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .conv-diff-lines.linked .conv-dl[data-line]:hover {
+    box-shadow: inset 2px 0 0 var(--accent);
+  }
+}
 .conv-dl.hunk {
   margin: 2px 0;
   background: var(--bg-1);
@@ -707,6 +798,22 @@ button.conv-path:hover .conv-path-name {
   max-height: 20rem;
   border: 1px solid var(--line);
   border-radius: var(--radius);
+}
+.conv-image-placeholder {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-1);
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.conv-image-placeholder .lucide {
+  width: var(--ic);
+  height: var(--ic);
+  flex: none;
 }
 
 /* ---- the plan ---- */
@@ -882,14 +989,21 @@ button.conv-path:hover .conv-path-name {
   font-size: var(--fs-md);
   line-height: 1;
 }
-.conv-jump:hover {
-  background: var(--bg-3);
+@media (hover: hover) {
+  .conv-jump:hover {
+    background: var(--bg-3);
+  }
 }
 
 /* ---- the composer ---- */
 .conv-composer {
   flex: none;
   padding: 6px 18px 10px;
+}
+/* The agent's own queue (AgentQueue.tsx): where a composer's queue is. */
+.conv-agent-queue {
+  flex: none;
+  padding: 6px 18px 0;
 }
 .conv-box {
   position: relative;
@@ -899,7 +1013,7 @@ button.conv-path:hover .conv-path-name {
   margin: 0 auto;
   background: var(--bg-1);
   border: 1px solid var(--line-2);
-  border-radius: 14px;
+  border-radius: calc(var(--radius-lg) + var(--radius-sm));
   transition: border-color 0.12s;
 }
 .conv-box:focus-within {
@@ -917,8 +1031,8 @@ button.conv-path:hover .conv-path-name {
   box-shadow: inset 3px 0 0 var(--blocked);
 }
 .conv-box > .conv-banner:first-child {
-  border-top-left-radius: 13px;
-  border-top-right-radius: 13px;
+  border-top-left-radius: calc(var(--radius-lg) + var(--radius-sm) - var(--ds-metric-divider));
+  border-top-right-radius: calc(var(--radius-lg) + var(--radius-sm) - var(--ds-metric-divider));
 }
 .conv-banner > span:first-of-type {
   flex: 1;
@@ -939,11 +1053,35 @@ button.conv-path:hover .conv-path-name {
   width: var(--ic-sm);
   height: var(--ic-sm);
 }
+/* The field on the box's full width, and a toolbar below it: the `+` menu
+   at its left, dictation, Stop, Steer and Send at its right. The layout is
+   the same at every length of the text, so nothing moves as the text wraps
+   or grows (the caret, focus and an IME composition stay put). */
 .conv-input-row {
-  display: flex;
-  align-items: flex-end;
-  gap: 6px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    'field field field'
+    'plus . actions';
+  align-items: center;
+  gap: 4px 6px;
   padding: 6px 8px;
+}
+/* A field of text alone (the terminal preview's, no `+` menu): one row, its
+   few actions beside it at its last line. */
+.conv-input-row[data-layout='inline'] {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas: 'field actions';
+  align-items: end;
+}
+.conv-input-row > .conv-field {
+  grid-area: field;
+}
+.conv-input-row > .conv-plus-btn {
+  grid-area: plus;
+}
+.conv-input-row > .conv-input-actions {
+  grid-area: actions;
 }
 .conv-input {
   position: relative;
@@ -954,8 +1092,15 @@ button.conv-path:hover .conv-path-name {
   min-height: 28px;
   max-height: 40vh;
   margin: 0;
-  padding: 4px 4px;
-  overflow-y: auto;
+  /* The slash highlight behind the text (.conv-input-backdrop) has the
+     same padding. */
+  padding: var(--conv-input-pad);
+  /* Hidden until the text passes the max-height (Composer.tsx grow), and
+     no scrollbar even then (a wheel, the keys and a selection scroll it):
+     one would narrow the text (and the slash highlight behind it no longer
+     lines up) and wrap it anew. */
+  overflow-y: hidden;
+  scrollbar-width: none;
   resize: none;
   border: none;
   outline: none;
@@ -963,6 +1108,9 @@ button.conv-path:hover .conv-path-name {
   color: var(--fg);
   font: inherit;
   line-height: 1.45;
+}
+.conv-input::-webkit-scrollbar {
+  display: none;
 }
 .conv-input:focus-visible {
   outline: none;
@@ -983,10 +1131,20 @@ button.conv-path:hover .conv-path-name {
   gap: 6px;
   flex: none;
 }
+/* A press on an action's icon or label is the button's: Send's icon changes
+   as a turn starts or ends (Queue's, the spinner's), and a browser dispatches
+   no click when the node pressed left the page before the release. */
+.conv-input-actions button > * {
+  pointer-events: none;
+}
 .conv-stop {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+}
+.conv-stop,
+.conv-steer {
+  white-space: nowrap;
 }
 button.conv-stop > .lucide {
   width: 10px;
@@ -1013,7 +1171,7 @@ button.conv-stop > .lucide {
   width: 44px;
   height: 4px;
   overflow: hidden;
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
   background: var(--line-2);
 }
 .conv-meter-bar > span {
@@ -1109,20 +1267,6 @@ button.conv-stop > .lucide {
 }
 .conv-ask-badge {
   margin-left: auto;
-  padding: 1px 7px;
-  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  color: var(--accent);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  white-space: nowrap;
-}
-.conv-ask[data-state='done'] .conv-ask-badge,
-.conv-ask[data-state='stale'] .conv-ask-badge {
-  border-color: var(--line-2);
-  background: transparent;
-  color: var(--fg-mute);
 }
 .conv-ask-from {
   color: var(--fg-mute);
@@ -1261,8 +1405,10 @@ button.conv-stop > .lucide {
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
-.conv-q-option:hover {
-  background: var(--bg-2);
+@media (hover: hover) {
+  .conv-q-option:hover {
+    background: var(--bg-2);
+  }
 }
 .conv-q-option.selected {
   background: color-mix(in srgb, var(--accent) 10%, transparent);
@@ -1349,8 +1495,6 @@ button.conv-stop > .lucide {
 }
 .conv-queued-tag {
   flex: none;
-  color: var(--fg-mute);
-  font-size: var(--fs-xs);
 }
 .conv-box[data-drop] {
   border-color: var(--accent);
@@ -1400,8 +1544,8 @@ button.conv-stop > .lucide {
   height: 12px;
 }
 .conv-field {
+  --conv-input-pad: 4px 6px;
   position: relative;
-  flex: 1;
   min-width: 0;
 }
 .conv-menu {
@@ -1446,7 +1590,7 @@ button.conv-stop > .lucide {
 .conv-menu-match {
   background: color-mix(in srgb, var(--accent) 22%, transparent);
   color: var(--accent);
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
   padding: 0 1px;
 }
 .conv-menu-hint {
@@ -1480,10 +1624,15 @@ button.conv-stop > .lucide {
   line-height: 1;
   cursor: pointer;
 }
-.conv-meta-bar .conv-select:hover:not(:disabled),
 .conv-meta-bar .conv-select[aria-expanded='true'] {
   background: var(--bg-2);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .conv-meta-bar .conv-select:hover:not(:disabled) {
+    background: var(--bg-2);
+    color: var(--fg);
+  }
 }
 .conv-meta-bar .conv-select[aria-expanded='true'] {
   border-color: var(--line-2);
@@ -1604,9 +1753,11 @@ button.conv-stop > .lucide {
   text-align: left;
   cursor: pointer;
 }
-.conv-tasks-head:hover {
-  background: var(--bg-2);
-  color: var(--fg);
+@media (hover: hover) {
+  .conv-tasks-head:hover {
+    background: var(--bg-2);
+    color: var(--fg);
+  }
 }
 .conv-tasks-head[aria-expanded='true'] {
   border-bottom-left-radius: 0;
@@ -1676,8 +1827,10 @@ button.conv-stop > .lucide {
   box-sizing: border-box;
   font-size: var(--fs-sm);
 }
-.conv-task-row:hover {
-  background: var(--bg-2);
+@media (hover: hover) {
+  .conv-task-row:hover {
+    background: var(--bg-2);
+  }
 }
 .conv-task-icon {
   flex: none;
@@ -1707,8 +1860,10 @@ button.conv-stop > .lucide {
   background: transparent;
   cursor: pointer;
 }
-.conv-task-jump:hover .conv-task-title {
-  text-decoration: underline;
+@media (hover: hover) {
+  .conv-task-jump:hover .conv-task-title {
+    text-decoration: underline;
+  }
 }
 .conv-task-agent {
   flex: none;
@@ -1741,10 +1896,30 @@ button.conv-stop > .lucide {
   .conv-composer {
     padding: 4px 10px 10px;
   }
+  .conv-agent-queue {
+    padding: 4px 10px 0;
+  }
   .conv-bubble {
     max-width: 92%;
   }
-  .conv-user-actions {
+  .conv-user-actions,
+  .conv-agent-actions,
+  .conv-tool-copy,
+  .conv-plan-copy {
     opacity: 1;
+  }
+}
+
+/* A pane too narrow for the toolbar's labels: Stop and Steer by their icons
+   (and their names, aria-label and title). */
+@container (max-width: 300px) {
+  .conv-input-actions .conv-action-label {
+    display: none;
+  }
+  .conv-input-actions > .conv-stop,
+  .conv-input-actions > .conv-steer {
+    justify-content: center;
+    width: var(--ctl-sm);
+    padding: 0;
   }
 }

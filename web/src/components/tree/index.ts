@@ -6,17 +6,24 @@ export { TreeRow, type TreeRowProps, type RowDecoration } from './TreeRow';
 export { Section, useSectionOpen, type SectionProps } from './Section';
 export {
   TypeAhead,
+  clearKeepCursor,
+  clickAdds,
   clickSelection,
   navigationKey,
+  prune,
   rangeOf,
+  selectAddRange,
   selectAll,
+  selectBand,
+  selectForMenu,
   selectOnly,
   selectRange,
   selectToggle,
   stepId,
+  targetsOf,
   type KeyLike,
   type NavAction,
   type NavOptions,
   type NavRow,
   type Selection,
-} from './selection';
+} from '../../ui/selection';

@@ -11,7 +11,7 @@
 // (and the hub's cached explanation, tasks/review.ts); the same change in
 // another file gets another hunkId (the hub keys its cache by path too).
 // Identical hunks of one file are told apart by `~2`, `~3`… in their order.
-import { matchLines } from '../files/quickDiff';
+import { matchLines } from '../../lib/lineDiff';
 import { sliceUtf8Head, sliceUtf8Tail, type ReviewFileInput } from './api';
 
 export const MAX_REVIEW_HUNK_BYTES = 16 << 10;
@@ -48,7 +48,8 @@ export interface ReviewHunk {
   oldLines: number;
   newStart: number;
   newLines: number;
-  /** 1-based line in the modified editor where the hunk ends (anchor for viewZone). */
+  /** The modified editor's line the hunk's card follows: its last added
+   * line, or the line its deletion follows (0: the top of the file). */
   anchorLine: number;
   /** 1-based first line in the modified editor for glyph/widget placement. */
   startLine: number;
@@ -226,7 +227,7 @@ export async function extractReviewHunks(o: { path: string; leftText: string; ri
     // card follows (its last added line, or the line a deletion follows).
     const newEnd = newLines > 0 ? newStart + newLines - 1 : newStart;
     const startLine = Math.max(1, newStart);
-    const anchorLine = Math.max(1, newEnd);
+    const anchorLine = Math.max(0, newEnd);
     const beforeEnd = Math.max(0, newLines > 0 ? newStart - 1 : newStart);
     const beforeStart = Math.max(0, beforeEnd - CONTEXT_LINES);
     const afterStart = newLines > 0 ? newEnd : newStart;

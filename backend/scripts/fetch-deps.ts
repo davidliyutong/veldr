@@ -1,16 +1,14 @@
 // Fetches and verifies the pinned native submodule releases (deps.ts) into
-// dist/deps/ and web/src/vt/:
+// dist/deps/ and web/src/vt/ (the helpers built from native/ are not
+// fetched: native/build.sh builds them, backend/scripts/native.ts checks them):
 //   - vt:         web/src/vt/{ghostty-vt.wasm,LICENSE}
-//   - encoder:    dist/deps/encoder/encoder-linux-{amd64,arm64}.gz
+//   - encoder:    dist/deps/encoder/encoder-linux-{amd64,arm64}{,-musl}.gz
 //                 dist/deps/licenses/encoder/*
-//   - gpupick:    dist/deps/gpupick/gpupick-linux-{amd64,arm64}.so + gpupick.sha256
-//   - gui-helper: dist/deps/gui-helper/gui-helper-linux-{amd64,arm64} + gui-helper.sha256
-//                 dist/deps/licenses/gui-helper/THIRD-PARTY-NOTICES
 //   - ai-runtime: dist/deps/ai-runtime/<platform>/* (plus .staged-<platform>.json beside it)
 //                 or dist/deps/ai-runtime-archives/<slug>-ai-runtime-<platform>.{tar.gz,zip}
 //                 when --archives-only is passed
 //
-//   bun backend/scripts/fetch-deps.ts [--only vt,encoder,gpupick,gui-helper,ai-runtime] [--platform <plat|host|all>] [--archives-only]
+//   bun backend/scripts/fetch-deps.ts [--only vt,encoder,ai-runtime] [--platform <plat|host|all>] [--archives-only]
 //   bun backend/scripts/fetch-deps.ts --check
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -41,6 +39,7 @@ import { SLUG } from '../shared/lib/brand.ts';
 import {
   ALL_SUBMODULES,
   ENCODER_LICENSES,
+  ENCODER_PLATFORMS,
   MAX_AI_RUNTIME_ARCHIVE,
   MAX_DEP_ARCHIVE,
   MAX_DEP_BINARY,
@@ -56,7 +55,7 @@ const REPO = join(import.meta.dir, '..', '..');
 export const DEPS_DIR = join(REPO, 'dist', 'deps');
 const CACHE_DIR = join(DEPS_DIR, 'cache');
 
-export const CORE_SUBMODULES = ['vt', 'encoder', 'gpupick', 'gui-helper'] as const;
+export const CORE_SUBMODULES = ['vt', 'encoder'] as const;
 type CoreSubmoduleKind = (typeof CORE_SUBMODULES)[number];
 
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
@@ -518,8 +517,6 @@ export async function stageDeps(
   if (coreKinds.length > 0) {
     const vt = submodules.vt;
     const encoder = submodules.encoder;
-    const gpupick = submodules.gpupick;
-    const guiHelper = submodules['gui-helper'];
     const depsDir = join(root, 'dist', 'deps');
     const cacheDir = join(depsDir, 'cache');
     const vtDir = join(root, 'web', 'src', 'vt');
@@ -544,9 +541,9 @@ export async function stageDeps(
           record(join(vtDir, 'LICENSE'), lic);
           if (!opts.quiet) console.log(`    ${vt.repo} ${vt.version} (verified, ${Math.floor(wasm.length / 1000)} kB wasm)`);
         } else if (kind === 'encoder') {
-          for (const [i, arch] of (['amd64', 'arm64'] as const).entries()) {
-            const key = `linux-${arch}`;
-            const a = encoder.artifacts[key]!;
+          for (const [i, key] of ENCODER_PLATFORMS.entries()) {
+            const a = encoder.artifacts[key];
+            if (!a) throw new Error(`${encoder.repo} ${encoder.version}: no archive pinned for ${key}`);
             const archive = await fetchDepArchive(encoder, a, cacheDir, opts.fetchFn);
             const bin = await extract(a, archive, 'encoder', MAX_DEP_BINARY);
             const gz = gzipSync(bin, { level: 9 });
@@ -559,36 +556,6 @@ export async function stageDeps(
             }
             if (!opts.quiet) console.log(`    ${encoder.repo} ${encoder.version} ${key} (verified, ${Math.floor(gz.length / 1000)} kB gz)`);
           }
-        } else if (kind === 'gpupick') {
-          const lines: string[] = [];
-          for (const arch of ['amd64', 'arm64'] as const) {
-            const key = `linux-${arch}`;
-            const a = gpupick.artifacts[key]!;
-            const archive = await fetchDepArchive(gpupick, a, cacheDir, opts.fetchFn);
-            const so = await extract(a, archive, 'gpupick.so', MAX_DEP_BINARY);
-            const fileName = `gpupick-linux-${arch}.so`;
-            record(join(depsDir, 'gpupick', fileName), so);
-            lines.push(`${sha256(so)}  ${fileName}`);
-          }
-          record(join(depsDir, 'gpupick', 'gpupick.sha256'), Buffer.from(lines.join('\n') + '\n', 'utf8'));
-          if (!opts.quiet) console.log(`    ${gpupick.repo} ${gpupick.version} linux-{amd64,arm64} (verified)`);
-        } else if (kind === 'gui-helper') {
-          const lines: string[] = [];
-          for (const [i, arch] of (['amd64', 'arm64'] as const).entries()) {
-            const key = `linux-${arch}`;
-            const a = guiHelper.artifacts[key]!;
-            const archive = await fetchDepArchive(guiHelper, a, cacheDir, opts.fetchFn);
-            const bin = await extract(a, archive, 'gui-helper', MAX_DEP_BINARY);
-            const fileName = `gui-helper-linux-${arch}`;
-            record(join(depsDir, 'gui-helper', fileName), bin, 0o755);
-            lines.push(`${sha256(bin)}  ${fileName}`);
-            if (i === 0) {
-              const notices = await extract(a, archive, 'THIRD-PARTY-NOTICES', MAX_DEP_LICENSE);
-              record(join(depsDir, 'licenses', 'gui-helper', 'THIRD-PARTY-NOTICES'), notices);
-            }
-          }
-          record(join(depsDir, 'gui-helper', 'gui-helper.sha256'), Buffer.from(lines.join('\n') + '\n', 'utf8'));
-          if (!opts.quiet) console.log(`    ${guiHelper.repo} ${guiHelper.version} linux-{amd64,arm64} (verified)`);
         }
       }
 
@@ -613,17 +580,15 @@ export async function stageDeps(
   }
 }
 
-/** Verifies pinned manifest definitions and ensures staged vt Wasm, gpupick
- * libraries, GUI helpers, and any staged AI runtime directories/archives
- * match their pinned submodule releases. */
+/** Verifies pinned manifest definitions and ensures the staged vt Wasm and
+ * any staged AI runtime directories/archives match their pinned submodule
+ * releases. */
 export async function checkDeps(
   opts: { repoRoot?: string; submodules?: Record<SubmoduleKind, SubmoduleRelease>; fetchFn?: typeof fetch } = {},
 ): Promise<void> {
   const root = opts.repoRoot ?? REPO;
   const submodules = opts.submodules ?? ALL_SUBMODULES;
   const vt = submodules.vt;
-  const gpupick = submodules.gpupick;
-  const guiHelper = submodules['gui-helper'];
   const aiRuntime = submodules['ai-runtime'];
   const depsDir = join(root, 'dist', 'deps');
   const cacheDir = join(depsDir, 'cache');
@@ -653,58 +618,6 @@ export async function checkDeps(
   const wantLic = await extract(vtArt, vtArchive, 'LICENSE', MAX_DEP_LICENSE);
   if (sha256(wasmBuf) !== sha256(wantWasm) || sha256(licBuf) !== sha256(wantLic)) {
     throw new Error(`web/src/vt/ghostty-vt.wasm does not match pinned ${vt.repo} v${vt.version}; run 'make deps'`);
-  }
-
-  const gpuLines: string[] = [];
-  for (const arch of ['amd64', 'arm64'] as const) {
-    const key = `linux-${arch}`;
-    const fileName = `gpupick-linux-${arch}.so`;
-    const actual = requireFile(join(depsDir, 'gpupick', fileName), `dist/deps/gpupick/${fileName}`);
-    const a = gpupick.artifacts[key]!;
-    const archive = await fetchDepArchive(gpupick, a, cacheDir, opts.fetchFn);
-    const want = await extract(a, archive, 'gpupick.so', MAX_DEP_BINARY);
-    const wantDigest = sha256(want);
-    if (sha256(actual) !== wantDigest) {
-      throw new Error(`dist/deps/gpupick/${fileName} does not match pinned ${gpupick.repo} v${gpupick.version}; run 'make deps'`);
-    }
-    gpuLines.push(`${wantDigest}  ${fileName}`);
-  }
-  const gpuList = requireFile(join(depsDir, 'gpupick', 'gpupick.sha256'), 'dist/deps/gpupick/gpupick.sha256').toString('utf8');
-  if (gpuList !== gpuLines.join('\n') + '\n') {
-    throw new Error(`dist/deps/gpupick/gpupick.sha256 does not match pinned ${gpupick.repo} v${gpupick.version}; run 'make deps'`);
-  }
-
-  const guiLines: string[] = [];
-  for (const [i, arch] of (['amd64', 'arm64'] as const).entries()) {
-    const key = `linux-${arch}`;
-    const fileName = `gui-helper-linux-${arch}`;
-    const actual = requireFile(join(depsDir, 'gui-helper', fileName), `dist/deps/gui-helper/${fileName}`);
-    const a = guiHelper.artifacts[key]!;
-    const archive = await fetchDepArchive(guiHelper, a, cacheDir, opts.fetchFn);
-    const want = await extract(a, archive, 'gui-helper', MAX_DEP_BINARY);
-    const wantDigest = sha256(want);
-    if (sha256(actual) !== wantDigest) {
-      throw new Error(`dist/deps/gui-helper/${fileName} does not match pinned ${guiHelper.repo} v${guiHelper.version}; run 'make deps'`);
-    }
-    guiLines.push(`${wantDigest}  ${fileName}`);
-    if (i === 0) {
-      const actualNotices = requireFile(
-        join(depsDir, 'licenses', 'gui-helper', 'THIRD-PARTY-NOTICES'),
-        'dist/deps/licenses/gui-helper/THIRD-PARTY-NOTICES',
-      );
-      const wantNotices = await extract(a, archive, 'THIRD-PARTY-NOTICES', MAX_DEP_LICENSE);
-      if (sha256(actualNotices) !== sha256(wantNotices)) {
-        throw new Error(
-          `dist/deps/licenses/gui-helper/THIRD-PARTY-NOTICES does not match pinned ${guiHelper.repo} v${guiHelper.version}; run 'make deps'`,
-        );
-      }
-    }
-  }
-  const guiList = requireFile(join(depsDir, 'gui-helper', 'gui-helper.sha256'), 'dist/deps/gui-helper/gui-helper.sha256').toString('utf8');
-  if (guiList !== guiLines.join('\n') + '\n') {
-    throw new Error(
-      `dist/deps/gui-helper/gui-helper.sha256 does not match pinned ${guiHelper.repo} v${guiHelper.version}; run 'make deps'`,
-    );
   }
 
   // Verify any staged AI runtime platform directories on disk without forcing

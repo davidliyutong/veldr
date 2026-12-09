@@ -13,25 +13,17 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 import { ACK_TIMEOUT_MS, CommandError, IDLE_CLOSE_MS, RETRY_MIN_MS, type SubHandler } from '../plugins/chat/connection';
 import {
   ChatSourceImpl,
-  DESKTOP_DETACHED_MAX,
-  DESKTOP_KEEP_IDLE,
-  DESKTOP_KEEP_MS,
-  DETACHED_MAX,
   detachedCacheSize,
-  detachedMaxLimit,
   dropSources,
   holdSource,
   INITIAL_TAIL_EVENTS,
-  KEEP_IDLE,
   KEEP_MS,
-  keepIdleLimit,
-  keepMsLimit,
   chatSource,
 } from '../plugins/chat/source';
 import { clearSavedScrolls, setSavedScroll } from '../conversation/scrollState';
 import { liveKey, resetChats, useChats } from '../plugins/chat/state';
 import { MAX_CLIENT_MESSAGE, MAX_SUBS, MAX_SUBS_PER_MACHINE } from '../plugins/chat/protocol';
-import type { ChatEvent, SourceEvent } from '../conversation/model';
+import { emptyConversation, reduceAll, type ChatEvent, type SourceEvent } from '../conversation/model';
 import { useStore } from '../state/store';
 import { FakeChatHub } from './chatFake';
 
@@ -615,6 +607,39 @@ describe('the chat source', () => {
     source.stop();
   });
 
+  // A message still waiting from before the window the host replayed comes
+  // with the answer (the host's Response.queued): given after the chat, it
+  // shows queued, to later subscribers too, until the agent takes it.
+  it('gives the queued messages waiting from before its window after the chat', async () => {
+    hub.auto = false;
+    const source = new ChatSourceImpl('m', A);
+    const seen: SourceEvent[] = [];
+    source.subscribe((ev) => seen.push(ev));
+    hub.open();
+    const att = hub.ops('attach')[0];
+    const waiting = { seq: 3, t: 'queued', message: 'q1', clientId: 'k1', state: 'queued', content: [{ type: 'text', text: 'later' }] };
+    hub.push({
+      t: 'attached',
+      sub: att.sub,
+      chat: { id: A, kind: 'claude', state: 'working', seq: 20 },
+      first: 1,
+      replayFrom: 19,
+      replayTo: 20,
+      queued: [waiting, { t: 'user' }],
+    });
+    hub.push({ t: 'event', sub: att.sub, ev: { seq: 19, t: 'user', content: [{ type: 'text', text: 'u19' }] } });
+    hub.push({ t: 'event', sub: att.sub, ev: { seq: 20, t: 'user', content: [{ type: 'text', text: 'u20' }] } });
+    expect(ts(seen)).toEqual(['info', 'queued3', 'user19', 'user20']);
+    const later: SourceEvent[] = [];
+    source.subscribe((ev) => later.push(ev));
+    expect(ts(later)).toEqual(['info', 'queued3', 'user19', 'user20']);
+    const conv = reduceAll(emptyConversation(), later);
+    expect(conv.queued?.map((q) => q.message)).toEqual(['q1']);
+    hub.push({ t: 'event', sub: att.sub, ev: { seq: 21, t: 'queued', message: 'q1', state: 'taken' } });
+    expect(reduceAll(emptyConversation(), seen).queued).toEqual([]);
+    source.stop();
+  });
+
   it('attaches around saved reading position, supports loadEarlier/loadLater -> live upgrade, and zero-flash jumpToLatest', async () => {
     hub.auto = false;
     setSavedScroll(A, { atEnd: false, scrollTop: 300, anchorItemId: 'message:user:50', anchorSeq: 50, limit: 300 });
@@ -769,18 +794,5 @@ describe('the chat source', () => {
     hub.push({ t: 'event', sub: deltaAtt.sub, ev: { seq: 3, t: 'user', content: [{ type: 'text', text: 'three' }] } });
     expect(ts(got)).toEqual(['info', 'user1', 'user2', 'info', 'user3']);
     release2();
-
-    // Desktop app exposes higher retention caps.
-    const g = globalThis as { desktopShell?: unknown };
-    const prev = g.desktopShell;
-    try {
-      delete g.desktopShell;
-      expect([keepMsLimit(), keepIdleLimit(), detachedMaxLimit()]).toEqual([KEEP_MS, KEEP_IDLE, DETACHED_MAX]);
-      g.desktopShell = {};
-      expect([keepMsLimit(), keepIdleLimit(), detachedMaxLimit()]).toEqual([DESKTOP_KEEP_MS, DESKTOP_KEEP_IDLE, DESKTOP_DETACHED_MAX]);
-    } finally {
-      if (prev === undefined) delete g.desktopShell;
-      else g.desktopShell = prev;
-    }
   });
 });

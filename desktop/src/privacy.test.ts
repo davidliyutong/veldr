@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { APP_SLUG } from '../../web/src/brand';
+import { SLUG } from '../../backend/shared/lib/brand';
 import { bundleOf, FULL_DISK_ACCESS_URL, privacyActions, reopenCommand, terminalCoreExecutable, type PrivacyOptions } from './privacy';
 
-const exe = `/Users/u/.${APP_SLUG}-desktop/hosts/mac-1/hc/herdr-core`;
-const app = `/Applications/${APP_SLUG}.app`;
+const exe = `/Users/u/.${SLUG}-desktop/hosts/mac-1/hc/herdr-core`;
+const holder = `/Users/u/.${SLUG}-desktop/hosts/mac-1/pty-holder`;
+const app = `/Applications/${SLUG}.app`;
 
 /** The privacy actions of a platform, with every effect recorded. */
 function actions(over: Partial<PrivacyOptions> = {}, exists = true) {
@@ -12,7 +13,7 @@ function actions(over: Partial<PrivacyOptions> = {}, exists = true) {
   const a = privacyActions(
     {
       platform: 'darwin',
-      executable: exe,
+      executable: (kind) => (kind === 'internal' ? holder : exe),
       bundle: app,
       pid: 4242,
       dev: false,
@@ -38,21 +39,24 @@ test('System Settings opens at Full Disk Access, the only URL, on macOS only', (
   for (const platform of ['win32', 'linux'] as const) {
     const other = actions({ platform });
     other.a.openFullDiskAccess();
-    other.a.revealTerminalCore();
+    other.a.revealTerminalCore('internal');
     other.a.relaunch();
     assert.deepEqual(other.done, [], platform);
   }
 });
 
 test(
-  "Finder shows the instance's terminal core executable, when it is installed",
+  'Finder shows the program of the kind of core the hub reports, when it is installed',
   { skip: process.platform === 'win32' && 'POSIX paths: macOS only' },
   () => {
     // The newest host directory's executable (a renamed Mac has two).
     const files: Record<string, number> = {
       [exe]: 2,
-      [`/Users/u/.${APP_SLUG}-desktop/hosts/old-1/hc/herdr-core`]: 1,
-      [`/Users/u/.${APP_SLUG}/hosts/mac-1/hc/herdr-core`]: 3,
+      [`/Users/u/.${SLUG}-desktop/hosts/old-1/hc/herdr-core`]: 1,
+      [`/Users/u/.${SLUG}/hosts/mac-1/hc/herdr-core`]: 3,
+      // Both programs installed: the kind decides, not which changed last.
+      [`/Users/u/.${SLUG}-pty/hosts/mac-1/hc/herdr-core`]: 9,
+      [`/Users/u/.${SLUG}-pty/hosts/mac-1/pty-holder`]: 5,
     };
     const fs = {
       readdirSync: (dir: string) => {
@@ -69,14 +73,20 @@ test(
         return { isFile: () => true, mtimeMs: files[p] };
       },
     } as never;
-    assert.equal(terminalCoreExecutable('/Users/u', 'desktop', fs), exe);
-    assert.equal(terminalCoreExecutable('/Users/u', '', fs), `/Users/u/.${APP_SLUG}/hosts/mac-1/hc/herdr-core`);
-    assert.equal(terminalCoreExecutable('/Users/u', 'fda', fs), '');
+    assert.equal(terminalCoreExecutable('/Users/u', 'desktop', 'herdr-core', fs), exe);
+    assert.equal(terminalCoreExecutable('/Users/u', '', 'herdr-core', fs), `/Users/u/.${SLUG}/hosts/mac-1/hc/herdr-core`);
+    assert.equal(terminalCoreExecutable('/Users/u', 'fda', 'herdr-core', fs), '');
+    assert.equal(terminalCoreExecutable('/Users/u', 'pty', 'internal', fs), `/Users/u/.${SLUG}-pty/hosts/mac-1/pty-holder`);
+    assert.equal(terminalCoreExecutable('/Users/u', 'pty', 'herdr-core', fs), `/Users/u/.${SLUG}-pty/hosts/mac-1/hc/herdr-core`);
+    assert.equal(terminalCoreExecutable('/Users/u', 'desktop', 'internal', fs), '');
     const { a, done } = actions();
-    a.revealTerminalCore();
-    assert.deepEqual(done, [`showItemInFolder ${exe}`]);
+    a.revealTerminalCore('herdr-core');
+    a.revealTerminalCore('internal');
+    // Anything else from the page: nothing.
+    a.revealTerminalCore('/etc/passwd' as never);
+    assert.deepEqual(done, [`showItemInFolder ${exe}`, `showItemInFolder ${holder}`]);
     const missing = actions({}, false);
-    missing.a.revealTerminalCore();
+    missing.a.revealTerminalCore('internal');
     assert.deepEqual(missing.done, []);
   },
 );
@@ -85,7 +95,7 @@ test(
   'the packaged app reopens through Launch Services after it quit, development through Electron',
   { skip: process.platform === 'win32' && 'POSIX paths: macOS only' },
   () => {
-    assert.equal(bundleOf(`${app}/Contents/MacOS/${APP_SLUG}`), app);
+    assert.equal(bundleOf(`${app}/Contents/MacOS/${SLUG}`), app);
     for (const path of ['/usr/local/bin/electron', '/Applications/x/Contents/MacOS/x', '/a.app/Contents/Resources/x'])
       assert.equal(bundleOf(path), '', path);
     const [file, args] = reopenCommand(4242, app);
@@ -111,7 +121,7 @@ test('a smoke test sees what would open, and nothing opens or quits', () => {
   const lines: string[] = [];
   const { a, done } = actions({ dev: true, log: (line) => lines.push(line) });
   a.openFullDiskAccess();
-  a.revealTerminalCore();
+  a.revealTerminalCore('herdr-core');
   a.relaunch();
   assert.deepEqual(done, []);
   assert.deepEqual(lines, [`open ${FULL_DISK_ACCESS_URL}`, `reveal ${exe}`, 'relaunch']);

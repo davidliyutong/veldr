@@ -6,25 +6,33 @@
 // opens one fixed URL, a path it works out itself, and its own bundle.
 
 import * as nodeFs from 'node:fs';
-import { join, resolve } from 'node:path';
-import { APP_SLUG } from '../../web/src/brand';
+import { posix } from 'node:path';
+import { SLUG } from '../../backend/shared/lib/brand';
 import type { Platform } from './platform';
+
+const { join, resolve } = posix;
 
 /** System Settings at Privacy & Security › Full Disk Access. */
 export const FULL_DISK_ACCESS_URL = 'x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles';
 
-/** The terminal core's executable of an instance on this computer: the
- * agent's ~/.<slug>[-<instance>]/hosts/<host>/hc/herdr-core
- * (backend/shared/lib/brand.ts dataDir, shared/host/hostdirs.ts, machine/hc.ts), of
- * this host's directory: the most recently changed of the instance's
- * hosts' (a renamed Mac has another host directory); '' for none. macOS
- * gives the programs of its terminals what this file was granted. */
+/** Which terminal core runs the terminals, as the hub reports it. */
+export type TerminalCoreKind = 'internal' | 'herdr-core';
+
+/** The program the terminals' Full Disk Access is granted to, of an
+ * instance on this computer, for the kind of core the hub reports: the node's
+ * own core's pty-holder, ~/.<slug>[-<instance>]/hosts/<host>/pty-holder, or
+ * herdr-core's executable, hosts/<host>/hc/herdr-core, the fallback
+ * (backend/shared/lib/brand.ts dataDir, shared/host/hostdirs.ts,
+ * machine/core.ts): of the instance's hosts' the most recently changed (a
+ * renamed Mac has another host directory); '' for none. macOS gives the
+ * programs of its terminals what this file was granted. */
 export function terminalCoreExecutable(
   home: string,
   instance: string,
+  kind: TerminalCoreKind,
   fs: Pick<typeof import('node:fs'), 'readdirSync' | 'statSync'> = nodeFs,
 ): string {
-  const hosts = join(home, `.${APP_SLUG}${instance ? `-${instance}` : ''}`, 'hosts');
+  const hosts = join(home, `.${SLUG}${instance ? `-${instance}` : ''}`, 'hosts');
   let best = '';
   let at = -1;
   let names: string[];
@@ -34,12 +42,12 @@ export function terminalCoreExecutable(
     return '';
   }
   for (const name of names) {
-    const p = join(hosts, name, 'hc', 'herdr-core');
+    const p = kind === 'internal' ? join(hosts, name, 'pty-holder') : join(hosts, name, 'hc', 'herdr-core');
     try {
       const st = fs.statSync(p);
       if (st.isFile() && st.mtimeMs > at) [best, at] = [p, st.mtimeMs];
     } catch {
-      // no executable of this host
+      // no such program of this host
     }
   }
   return best;
@@ -76,8 +84,8 @@ export interface PrivacyEffects {
 
 export interface PrivacyOptions {
   platform: Platform;
-  /** The terminal core's executable (terminalCoreExecutable). */
-  executable: string;
+  /** The terminal core's program for a kind (terminalCoreExecutable). */
+  executable: (kind: TerminalCoreKind) => string;
   /** The packaged app's bundle; '' unpackaged. */
   bundle: string;
   pid: number;
@@ -89,7 +97,8 @@ export interface PrivacyOptions {
 }
 
 /** What the shell does for the page's Full Disk Access requests: only on
- * macOS, with nothing taken from the page. */
+ * macOS, taking from the page no more than which of two fixed programs to
+ * show. */
 export function privacyActions(o: PrivacyOptions, effects: PrivacyEffects) {
   const mac = o.platform === 'darwin';
   return {
@@ -98,8 +107,9 @@ export function privacyActions(o: PrivacyOptions, effects: PrivacyEffects) {
       if (o.log) o.log(`open ${FULL_DISK_ACCESS_URL}`);
       else effects.openExternal(FULL_DISK_ACCESS_URL);
     },
-    revealTerminalCore() {
-      const exe = o.executable;
+    revealTerminalCore(kind: TerminalCoreKind) {
+      if (kind !== 'internal' && kind !== 'herdr-core') return;
+      const exe = o.executable(kind);
       if (!mac || !exe || !effects.exists(exe)) return;
       if (o.log) o.log(`reveal ${exe}`);
       else effects.showItemInFolder(exe);

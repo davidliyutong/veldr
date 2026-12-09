@@ -11,10 +11,13 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { storage } from '../brand';
+import { t } from '../i18n';
+import { useDialog } from '../dialog';
 import { useStore } from '../state/store';
 import { useSettings } from '../settings';
 import type { MachineState } from '../lib/machine';
 import { groupWindows, UsagePanel } from '../plugins/usage/UsagePanel';
+import { inPanel } from './inPanel';
 import { formatStatusBarLabel, UsageStatusItem } from '../plugins/usage/StatusItem';
 import {
   COLLAPSED_ACCOUNTS_KEY,
@@ -27,6 +30,7 @@ import {
   useUsage,
 } from '../plugins/usage/state';
 import {
+  accountStaleReason,
   accountUsedPct,
   costOf,
   daily,
@@ -36,11 +40,13 @@ import {
   estimateAccountValue,
   estimatePlanUsd,
   estimatePlanWeight,
+  isAccountStale,
   isMergedAccount,
   mergeProviderAccounts,
   pickAccountWindows,
   previewAccounts,
   primaryWindowsOf,
+  providerMachineDiagnostics,
   rank,
   rankTokens,
   sortAccounts,
@@ -423,7 +429,7 @@ describe('usage panel and status item', () => {
         account('claude:b', [90, 50], { status: 'stale', code: 'token_expired', machines: ['local', 'box'] }),
       ]),
     });
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
     expect(calls).toContain('GET /api/p/usage?watch=1');
     // The overview, Claude and Codex (in the services' order), and Claude
     // from its spend.
@@ -440,14 +446,14 @@ describe('usage panel and status item', () => {
     expect(card.querySelectorAll('.usage-window')).toHaveLength(2);
     expect(card.querySelector('.usage-window-name')!.textContent).toContain('5 hours');
     expect(card.querySelector('.usage-window')!.classList.contains('level-warn')).toBe(true);
-    expect(card.querySelector('.usage-hint')!.textContent).toContain('Run Claude once');
+    expect(card.querySelector('[data-hint]')!.textContent).toContain('Run Claude once');
     expect(card.querySelector('.usage-machines')!.textContent).toContain('local, box');
     // Remaining instead of used.
     const left = [...host.querySelectorAll<HTMLButtonElement>('.usage-meta [role=radio]')].find((b) => b.textContent === 'Remaining')!;
     await act(async () => left.click());
     expect(card.querySelector('.usage-pct')!.textContent).toBe('10% left');
     // Refresh asks the hub.
-    await act(async () => host.querySelector<HTMLButtonElement>('.usage-refresh')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-action="refresh"]')!.click());
     expect(calls).toContain('POST /api/p/usage/refresh');
     // A wallet in another currency says which.
     await act(async () =>
@@ -487,7 +493,7 @@ describe('usage panel and status item', () => {
         rows: [row('opencode', 'deepseek-v4-flash', 0.25), row('opencode', 'glm-5', 0), row('claude', 'claude-opus-4-6', 1)],
       },
     });
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
     const tiles = [...host.querySelectorAll<HTMLButtonElement>('.usage-tile')];
     expect(tiles.map((b) => b.dataset.provider ?? 'overview')).toEqual(['overview', 'claude', 'opencode']);
     // A log the machine could not read says so, with why.
@@ -509,7 +515,8 @@ describe('usage panel and status item', () => {
     vi.useFakeTimers();
     const vis = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
     try {
-      await act(async () => root.render(createElement(UsagePanel)));
+      await act(async () => root.render(inPanel(UsagePanel)));
+      expect(vi.getTimerCount()).toBe(0);
       await act(async () => {
         vi.advanceTimersByTime(5 * 60_000);
       });
@@ -529,7 +536,7 @@ describe('usage panel and status item', () => {
     vi.useFakeTimers();
     try {
       useSettings.setState({ values: { 'usage.costRefresh': { value: 2, source: 'global' } } });
-      await act(async () => root.render(createElement(UsagePanel)));
+      await act(async () => root.render(inPanel(UsagePanel)));
       const costs = () => calls.filter((c) => c.startsWith('GET /api/p/usage/cost')).length;
       expect(costs()).toBe(1);
       await act(async () => {
@@ -552,20 +559,55 @@ describe('usage panel and status item', () => {
     });
     applySnapshot({ ...snapshot([a]), updatedAt: now + 2 });
     setView({ tab: 'kimi' });
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
     expect(host.querySelector('.usage-issues')?.textContent).toContain('box');
-    const select = host.querySelector<HTMLSelectElement>('.usage-interval')!;
-    await act(async () => {
-      select.value = '30';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
+    // How often to read: the kit's list, as every choice of many.
+    await act(async () => host.querySelector<HTMLButtonElement>('.usage-interval')!.click());
+    const every30 = [...document.body.querySelectorAll<HTMLElement>('.picker-row')].find(
+      (r) => r.textContent === t('settings.usage.refresh.30'),
+    )!;
+    await act(async () => every30.click());
+    expect(calls).toContain('PUT /api/settings');
+    useUsage.setState({ snapshot: undefined });
+  });
+
+  it('says plainly where Antigravity is not open, and offers to read it with agy once', async () => {
+    const a = account('antigravity:a1', [20], {
+      issues: [{ machine: 'local', status: 'missing', code: 'not_running' }],
     });
+    applySnapshot({ ...snapshot([a]), updatedAt: now + 2 });
+    setView({ tab: 'antigravity' });
+    await act(async () => root.render(inPanel(UsagePanel)));
+    // Not a problem: no warning, and it says Refresh cannot help.
+    expect(host.querySelector('.usage-issues')).toBeNull();
+    const note = () => host.querySelector('.usage-unavailable')?.textContent ?? '';
+    expect(note()).toContain('local');
+    expect(note()).toContain(t('usage.notOpen', { provider: 'Antigravity', machines: 'local' }));
+    // Without agy there, a way to the setting rather than a button that cannot work.
+    expect(note()).toContain(t('usage.agy.about'));
+    expect(host.querySelector('.usage-unavailable-actions button.sm')).toBeNull();
+
+    // With agy there: read once, after saying what agy does; keep doing so if asked.
+    applySnapshot({
+      ...snapshot([{ ...a, issues: [{ machine: 'local', status: 'missing', code: 'not_running', cli: true }] }]),
+      updatedAt: now + 3,
+    });
+    await act(async () => root.render(inPanel(UsagePanel)));
+    await act(async () => host.querySelector<HTMLButtonElement>('.usage-unavailable-actions button.sm')!.click());
+    const req = useDialog.getState().current;
+    expect(req?.kind === 'confirm' && req.message).toBe(t('usage.agy.message'));
+    await act(async () => {
+      useDialog.setState({ current: undefined });
+      if (req?.kind === 'confirm') req.resolve(true, true);
+    });
+    await vi.waitFor(() => expect(calls).toContain('POST /api/m/local/p/usage/agy-read'));
     expect(calls).toContain('PUT /api/settings');
     useUsage.setState({ snapshot: undefined });
   });
 
   it('opens DeepSeek’s key form without a DeepSeek account', async () => {
     applySnapshot({ ...snapshot([account('claude:a', [10])]), updatedAt: now + 1 });
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
     const add = host.querySelector<HTMLButtonElement>('.usage-add-key');
     expect(add).not.toBeNull();
     await act(async () => add!.click());
@@ -573,7 +615,7 @@ describe('usage panel and status item', () => {
     expect(host.querySelector('.usage-provider')).not.toBeNull();
     // Turned off: neither.
     useSettings.setState({ values: { 'usage.providers.deepseek': { value: false } } as never });
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
     expect(host.querySelector('.usage-provider')).toBeNull();
   });
 
@@ -602,12 +644,29 @@ describe('usage panel and status item', () => {
         ]);
       useUsage.setState({ snapshot: snapshot([account('claude:b', [30], { machines: ['local', 'box'] }), account('deepseek:k', [])]) });
       setView({ tab: 'deepseek' });
-      await act(async () => root.render(createElement(UsagePanel)));
+      await act(async () => root.render(inPanel(UsagePanel)));
       await act(async () => {});
       expect(host.querySelector('.usage-card')).not.toBeNull();
-      const options = [...host.querySelectorAll<HTMLOptionElement>('.usage-deepseek option')].map((o) => o.textContent);
+      const machine = host.querySelector<HTMLButtonElement>(`[data-deepseek] .picker-button[aria-label="${t('usage.deepseek.machine')}"]`)!;
+      expect(machine.textContent).toBe('This Mac');
+      await act(async () => machine.click());
+      const options = [...document.querySelectorAll<HTMLElement>('.picker-row .picker-label')].map((o) => o.textContent);
       expect(options).toEqual(['This Mac', 'box']);
       expect(errors).not.toHaveBeenCalled();
+
+      // DeepSeek key status badge & Remove button disabled state when not saved.
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          if (url === '/api/m/local/p/usage/deepseek-key') return new Response(JSON.stringify({ saved: false }), { status: 200 });
+          return new Response('{}', { status: 200 });
+        }),
+      );
+      await act(async () => root.render(createElement('div')));
+      await act(async () => root.render(inPanel(UsagePanel)));
+      await act(async () => {});
+      expect(host.querySelector('[data-deepseek-status]')?.getAttribute('data-deepseek-status')).toBe('none');
+      expect(host.querySelector<HTMLButtonElement>('[data-deepseek-remove]')?.disabled).toBe(true);
     } finally {
       errors.mockRestore();
       useStore.getState().setMachines([]);
@@ -615,7 +674,7 @@ describe('usage panel and status item', () => {
   });
 
   it("shows the spend: total, daily bars in the services' colors, ranking and machines that failed", async () => {
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
     await act(async () => {});
     expect(calls.some((c) => c.startsWith('GET /api/p/usage/cost?days=90&tz='))).toBe(true);
     expect(host.querySelector('.usage-big')!.textContent).toBe('~$12.50');
@@ -629,10 +688,10 @@ describe('usage panel and status item', () => {
   });
 
   it('switches to tokens: kinds, the model without a price, kept per browser', async () => {
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
     await act(async () => {});
-    const sw = () => [...host.querySelectorAll<HTMLButtonElement>('.usage-spend [aria-pressed]')];
-    expect(sw().map((b) => b.getAttribute('aria-pressed'))).toEqual(['true', 'false']);
+    const sw = () => [...host.querySelectorAll<HTMLButtonElement>(`.usage-spend [aria-label="${t('usage.metric')}"] [role="radio"]`)];
+    expect(sw().map((b) => b.getAttribute('aria-checked'))).toEqual(['true', 'false']);
     await act(async () => sw()[1].click());
     expect(host.querySelector('.usage-big')!.textContent).toBe('~5.0k');
     const legend = host.querySelector('.usage-kind-legend')!.textContent!;
@@ -665,7 +724,7 @@ describe('usage panel and status item', () => {
     // A service shows its tokens by kind.
     await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="claude"]')!.click());
     expect(host.querySelector('.usage-kind-legend')).not.toBeNull();
-    await act(async () => host.querySelectorAll<HTMLButtonElement>('.usage-spend [aria-pressed]')[0].click());
+    await act(async () => sw()[0].click());
     expect(useUsage.getState().metric).toBe('spend');
   });
 
@@ -739,7 +798,7 @@ describe('usage panel and status item', () => {
   });
 
   it('shows immediate custom daily tooltip with breakdown on bar hover and pointer move', async () => {
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
     await act(async () => {});
     const svg = host.querySelector<SVGSVGElement>('.usage-daily')!;
     const box = host.querySelector<HTMLElement>('.usage-daily-box')!;
@@ -830,7 +889,7 @@ describe('usage panel and status item', () => {
         ],
       },
     });
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
     expect(host.querySelector('.usage-big')!.textContent).toBe('~$7.50');
     const byMachine = [...host.querySelectorAll('.usage-spend [role="radio"]')].find((b) => b.textContent === 'Machines')!;
     await act(async () => (byMachine as HTMLButtonElement).click());
@@ -874,7 +933,7 @@ describe('usage panel and status item', () => {
         rows: [],
       },
     });
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
     expect(host.querySelector('.callout.error')).toBeNull();
     expect(host.querySelector('.usage-disabled-note')?.textContent).toContain('Disabled GPU');
     await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="claude"]')!.click());
@@ -1412,7 +1471,7 @@ describe('usage panel and status item', () => {
     // while expanded account cards still list both Gemini Models and Claude and GPT groups.
     useUsage.setState({ snapshot: snapshot([agCli, agUltra]), cost: agCost, remaining: false });
     await act(async () => setView({ tab: 'overview', remaining: false }));
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
     const tile = host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="antigravity"]')!;
     expect(tile.title).toContain('89%');
     expect(tile.title).toContain('$1200 / $1350');
@@ -1477,7 +1536,7 @@ describe('usage panel and status item', () => {
 
     useUsage.setState({ snapshot: snapshot([cPro, cMax, ag1, ag2, soloCodex]), cost: demoCost, remaining: false });
     await act(async () => setView({ tab: 'overview', remaining: false }));
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
 
     // Tiles show empirical API-value-weighted remaining % for Claude (~87% left) and equal-weight remaining % for Antigravity (~60% left).
     const claudeTile = host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="claude"]')!;
@@ -1545,7 +1604,7 @@ describe('usage panel and status item', () => {
     useUsage.setState({ snapshot: snapshot([c1, c2, x1, x2]), remaining: false });
     setView({ tab: 'claude', remaining: false });
 
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
 
     const card1 = () => host.querySelector<HTMLElement>('.usage-card[data-account="claude:a1"]')!;
     const card2 = () => host.querySelector<HTMLElement>('.usage-card[data-account="claude:a2"]')!;
@@ -1588,7 +1647,7 @@ describe('usage panel and status item', () => {
     // Simulate closing/reopening panel or reloading the app: unmount and remount fresh root.
     act(() => root.unmount());
     root = createRoot(host);
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
     expect(toggle1().getAttribute('aria-expanded')).toBe('false');
     expect(card1().querySelectorAll('.usage-window')).toHaveLength(0);
     expect(toggle2().getAttribute('aria-expanded')).toBe('true');
@@ -1776,7 +1835,7 @@ describe('usage panel and status item', () => {
     // while per-account cards show 38% left and 72% left!
     useUsage.setState({ snapshot: snapshot([accClaudeOnly, accGeminiOnly]), cost: mixedCost, remaining: true });
     await act(async () => setView({ tab: 'antigravity', remaining: true }));
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
     const summaryBar = host.querySelector<HTMLElement>('.usage-summary-bar[data-merged-summary="antigravity"]')!;
     expect(summaryBar.textContent).toContain('~70% left');
     expect(summaryBar.textContent).toContain('$1060 / $1519');
@@ -2079,7 +2138,7 @@ describe('usage panel and status item', () => {
     };
     useUsage.setState({ snapshot: snapshot([hybrid]), cost, remaining: false });
     await act(async () => setView({ tab: 'overview', remaining: false }));
-    await act(async () => root.render(createElement(UsagePanel)));
+    await act(async () => root.render(inPanel(UsagePanel)));
     const row = host.querySelector<HTMLElement>('.usage-row[data-account="claude:hyb"]')!;
     expect(row.textContent).toContain('50%');
     expect(row.querySelector('[role="meter"]')?.getAttribute('aria-valuenow')).toBe('50');
@@ -2088,5 +2147,93 @@ describe('usage panel and status item', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="claude"]')!.click());
     const head = host.querySelector<HTMLElement>('.usage-card[data-account="claude:hyb"] .usage-card-head')!;
     expect(head.textContent!.match(/2m ago/g) ?? []).toHaveLength(1);
+  });
+
+  it('surfaces stale indicators and per-machine probe diagnostics in the overview and provider view', async () => {
+    // Pure model checks: past_reset vs fresh fetchedAt, server staleReason, providerMachineDiagnostics.
+    const pastUnrefreshed = account('antigravity:p1', [40], {
+      fetchedAt: now - 7200,
+      windows: [{ kind: 'session', usedPct: 40, resetsAt: now - 60, windowSec: 18000 }],
+    });
+    expect(accountStaleReason(pastUnrefreshed, now)).toBe('past_reset');
+    expect(isAccountStale(pastUnrefreshed, now)).toBe(true);
+
+    // If a fresh poll happened after resetsAt, do not falsely mark past_reset.
+    const freshAfterReset = account('antigravity:p2', [40], {
+      fetchedAt: now,
+      windows: [{ kind: 'session', usedPct: 40, resetsAt: now - 60, windowSec: 18000 }],
+    });
+    expect(accountStaleReason(freshAfterReset, now)).toBeUndefined();
+    expect(isAccountStale(freshAfterReset, now)).toBe(false);
+
+    // UI test: stale badge + callout on overview row and provider card + per-machine diagnostics card.
+    const agOk = account('antigravity:a1', [30], {
+      email: 'ag@example.com',
+      machines: ['local'],
+      status: 'stale',
+      stale: true,
+      staleReason: 'past_reset',
+      fetchedAt: now - 7200,
+      windows: [{ kind: 'session', usedPct: 30, resetsAt: now - 120, windowSec: 18000 }],
+    });
+    const snap: UsageSnapshot = {
+      ...snapshot([agOk]),
+      machines: {
+        local: { status: 'ok', at: now, providers: { antigravity: { status: 'ok', source: 'ls' } } },
+        box: { status: 'ok', at: now, providers: { antigravity: { status: 'missing', code: 'not_running' } } },
+        gpu: { status: 'ok', at: now, providers: { antigravity: { status: 'error', code: 'no_answer' } } },
+        off: { status: 'disabled', at: now },
+      },
+    };
+    const diags = providerMachineDiagnostics(snap, 'antigravity', [agOk]);
+    expect(diags).toEqual([
+      { machine: 'box', status: 'missing', code: 'not_running' },
+      { machine: 'gpu', status: 'error', code: 'no_answer' },
+    ]);
+
+    useUsage.setState({ snapshot: snap, cost: undefined });
+    await act(async () => setView({ tab: 'overview', remaining: false }));
+    await act(async () => root.render(inPanel(UsagePanel)));
+
+    // Overview row displays Stale badge.
+    const row = host.querySelector<HTMLElement>('.usage-row[data-account="antigravity:a1"]')!;
+    expect(row.querySelector('[data-account-status="stale"]')?.textContent).toBe(t('usage.status.stale'));
+
+    // Provider detail shows stale badge, is-stale class, stale past-reset hint, and Machine diagnostics.
+    await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="antigravity"]')!.click());
+    const card = host.querySelector<HTMLElement>('.usage-card[data-account="antigravity:a1"]')!;
+    expect(card.classList.contains('is-stale')).toBe(true);
+    expect(card.querySelector('[data-account-status="stale"]')?.textContent).toBe(t('usage.status.stale'));
+    expect(card.querySelector('[data-hint]')?.textContent).toContain(t('usage.hint.stalePastReset'));
+
+    const diagBox = host.querySelector<HTMLElement>('.usage-diagnostics')!;
+    expect(diagBox).not.toBeNull();
+    // A machine where the app is not open is drawn neutral, one that did not
+    // answer as failed; their codes are in the badges' titles, not their text.
+    const diag = (m: string) => diagBox.querySelector<HTMLElement>(`.usage-diag-row[data-machine="${m}"]`)!;
+    expect(diag('box').classList.contains('tone-neutral')).toBe(true);
+    expect(diag('box').querySelector('.ui-badge')?.textContent).toBe(t('usage.diagnostic.unavailable'));
+    expect(diag('box').querySelector('.ui-badge')?.getAttribute('title')).toBe('not_running');
+    expect(diag('gpu').classList.contains('tone-danger')).toBe(true);
+    expect(diag('gpu').querySelector('.ui-badge')?.getAttribute('title')).toBe('no_answer');
+    expect(diagBox.textContent).toContain(t('usage.issue.noAnswer'));
+    expect(diagBox.textContent).not.toContain('off');
+
+    // A provider with 0 accounts but an active error probe (e.g. no_ports) still gets a tile so the diagnostic is reachable.
+    const errOnlySnap: UsageSnapshot = {
+      ...snapshot([]),
+      machines: {
+        local: { status: 'ok', at: now, providers: { antigravity: { status: 'error', code: 'no_ports' } } },
+      },
+    };
+    await act(async () => {
+      useUsage.setState({ snapshot: errOnlySnap, cost: undefined });
+      setView({ tab: 'overview' });
+    });
+    const agTile = host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="antigravity"]');
+    expect(agTile).not.toBeNull();
+    await act(async () => agTile!.click());
+    expect(host.querySelector('.usage-diagnostics .ui-badge')?.getAttribute('title')).toBe('no_ports');
+    expect(host.querySelector('.usage-diagnostics')?.textContent).toContain(t('usage.issue.noPorts'));
   });
 });

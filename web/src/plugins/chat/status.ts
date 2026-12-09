@@ -10,9 +10,9 @@
 // done asks again.
 import { useStore } from '../../state/store';
 import type { AgentStatus } from '../../lib/machine';
-import type { UnopenedAgent, ViewStatusDef } from '../api';
+import type { UnopenedAgent, ViewSeenOptions, ViewStatusDef } from '../api';
 import { chatApi } from './api';
-import { agentName, openChat } from './ops';
+import { agentName, openChat, renameChat } from './ops';
 import { CHAT_STATUSES, isChatId } from './protocol';
 import { chatState, follow, liveKey, useChats } from './state';
 import { chatPane, chatRef } from './view';
@@ -39,8 +39,8 @@ function tell(m: string, chat: string, seq: number, tries: number) {
   const k = `${m}\n${chat}`;
   chatApi.seen(m, chat, seq).catch(() => {
     if (told.get(k) !== seq) return;
-    if (tries + 1 >= SEEN_TRIES) {
-      // Given up: the next state that says done asks again.
+    if (!useStore.getState().machines[m] || tries + 1 >= SEEN_TRIES) {
+      // Machine gone or given up: the next state that says done asks again.
       told.delete(k);
       return;
     }
@@ -50,7 +50,7 @@ function tell(m: string, chat: string, seq: number, tries: number) {
       setTimeout(
         () => {
           retries.delete(k);
-          if (told.get(k) === seq && !useStore.getState().viewOnly) tell(m, chat, seq, tries + 1);
+          if (told.get(k) === seq && !useStore.getState().viewOnly && useStore.getState().machines[m]) tell(m, chat, seq, tries + 1);
         },
         Math.min(SEEN_RETRY_MS * 2 ** tries, SEEN_RETRY_MAX_MS),
       ),
@@ -58,11 +58,36 @@ function tell(m: string, chat: string, seq: number, tries: number) {
   });
 }
 
+/** Marks a `done` chat seen locally and notifies the host (`POST seen`). When
+ * `opts.force` is true (explicit user click/dismiss), bypasses the `told`
+ * dedup cache so a watch-stream race can never strand a stale `done` alert. */
+function markChatSeen(m: string, chat: string, opts?: ViewSeenOptions) {
+  const st = useChats.getState().states[m]?.[chat];
+  if (!st || st.status !== 'done' || useStore.getState().viewOnly) return;
+  const k = `${m}\n${chat}`;
+  if (!opts?.force && (told.get(k) ?? -1) >= st.seq) return;
+  told.set(k, st.seq);
+  // Done ends here at once; the host's watch says so to every page.
+  useChats.setState((s) => {
+    const cur = s.states[m]?.[chat];
+    return cur?.status === 'done' ? { states: { ...s.states, [m]: { ...s.states[m], [chat]: { ...cur, status: 'idle' } } } } : s;
+  });
+  if (told.size > MAX_TOLD) told.delete(told.keys().next().value!);
+  clearTimeout(retries.get(k));
+  retries.delete(k);
+  tell(m, chat, st.seq, 0);
+}
+
 export const chatViewStatus: ViewStatusDef = {
   status(m, view) {
     const chat = chatRef(view).chat;
     const st = chat ? useChats.getState().states[m]?.[chat] : undefined;
     return st && (CHAT_STATUSES as readonly string[]).includes(st.status) ? (st.status as AgentStatus) : undefined;
+  },
+  fingerprint(m, view) {
+    const chat = chatRef(view).chat;
+    const st = chat ? useChats.getState().states[m]?.[chat] : undefined;
+    return st ? `${st.status}:${st.seq}` : undefined;
   },
   isActive(m, view) {
     const chat = chatRef(view).chat;
@@ -82,22 +107,9 @@ export const chatViewStatus: ViewStatusDef = {
   paneOf(m, data) {
     return isChatId(data.chat) ? chatPane(m, data.chat) : undefined;
   },
-  seen(m, view) {
+  seen(m, view, opts) {
     const chat = chatRef(view).chat;
-    const st = chat ? useChats.getState().states[m]?.[chat] : undefined;
-    if (!chat || !st || st.status !== 'done' || useStore.getState().viewOnly) return;
-    const k = `${m}\n${chat}`;
-    if ((told.get(k) ?? -1) >= st.seq) return;
-    told.set(k, st.seq);
-    // Done ends here at once; the host's watch says so to every page.
-    useChats.setState((s) => {
-      const cur = s.states[m]?.[chat];
-      return cur?.status === 'done' ? { states: { ...s.states, [m]: { ...s.states[m], [chat]: { ...cur, status: 'idle' } } } } : s;
-    });
-    if (told.size > MAX_TOLD) told.delete(told.keys().next().value!);
-    clearTimeout(retries.get(k));
-    retries.delete(k);
-    tell(m, chat, st.seq, 0);
+    if (chat) markChatSeen(m, chat, opts);
   },
   unopened(m) {
     const states = useChats.getState().states[m];
@@ -111,15 +123,21 @@ export const chatViewStatus: ViewStatusDef = {
         title: st.title || agentName(st.kind),
         directory: st.cwd || undefined,
         status: st.status as AgentStatus,
+        seq: st.seq,
         open: () => void openChat(m, st.id, st.kind),
+        dismiss: () => markChatSeen(m, st.id, { force: true }),
       });
     }
     return out;
   },
-  openTarget(target) {
+  openTarget(target, o) {
     if (target.kind !== 'chat') return;
     const kind = target.agent || chatState(target.machine, target.chat)?.kind || '';
-    return openChat(target.machine, target.chat, kind).then(() => {});
+    return openChat(target.machine, target.chat, kind, undefined, o);
+  },
+  renameTarget(target, title) {
+    if (target.kind !== 'chat') return;
+    return renameChat(target.machine, target.chat, title);
   },
 };
 

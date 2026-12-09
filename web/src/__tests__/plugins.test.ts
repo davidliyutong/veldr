@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 //
 // The plugin framework: plugins on and off by their setting, the right
-// sidebar's rail and panels, commands that plugins run, their panes and
-// their messages from the hub.
+// sidebar's rail and panels, commands that plugins run, their panes, their
+// messages from the hub and their kinds of tab in the new-tab menu.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -13,11 +13,14 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { moveRailId, orderRailItems, useStore } from '../state/store';
 import { useSettings } from '../settings';
+import { resetAccessForTests, useAccess, type CallerCapabilities } from '../access';
 import {
   activePanels,
+  activePlugins,
   allPlugins,
   definePlugins,
   describeView,
+  newTabGroups,
   pluginCommand,
   pluginMessage,
   pluginOn,
@@ -28,8 +31,11 @@ import { RightBar } from '../components/RightBar';
 import { PluginPane } from '../components/PluginPane';
 import { commandEnabled, runCommand } from '../keymap';
 import '../commands';
+import { newTabMenu } from '../menus';
 import { fakeSettingsApi } from './fakeSettings';
-import type { PluginDef } from '../plugins/api';
+import { NewTabGroup, type NewTabItem, type PluginDef } from '../plugins/api';
+import { FILES_PLUGIN, SCRATCH_KIND } from '../plugins/files/view';
+import { WHITEBOARD_PLUGIN } from '../plugins/whiteboard/view';
 import '../plugins';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -89,6 +95,32 @@ describe('plugins', () => {
     vi.unstubAllGlobals();
   });
 
+  // A viewer's plugins of operations it may not use are off as if switched
+  // off, and come back when its level rises.
+  it('are off for a viewer whose level does not reach their operation', () => {
+    const caps = (level: 'view' | 'operate'): CallerCapabilities => ({
+      rev: 1,
+      user: 'bob',
+      client: 'remote',
+      deviceClass: 'desktop',
+      level,
+      canAdmin: false,
+      operations: {},
+      viewOperations: ['hub', 'attention', 'chat', 'terminal'],
+      machines: {},
+      workspaces: {},
+      plugins: { files: { level, tags: [], canView: true, canOperate: level === 'operate', canAdmin: false, operation: 'files' } },
+    });
+    try {
+      useAccess.setState({ loaded: true, rev: 1, capabilities: caps('view') });
+      expect(activePlugins().map((p) => p.id)).toEqual(['git']);
+      useAccess.setState({ loaded: true, rev: 2, capabilities: caps('operate') });
+      expect(activePlugins().map((p) => p.id)).toEqual(['files', 'git']);
+    } finally {
+      resetAccessForTests();
+    }
+  });
+
   it('are on unless their setting is false; the built-in ones are listed', () => {
     expect(saved.map((p) => p.id)).toEqual([
       'transfers',
@@ -105,6 +137,9 @@ describe('plugins', () => {
       'chat',
       'history',
       'ai',
+      'whiteboard',
+      'databases',
+      'collab',
     ]);
     expect(pluginOn(git)).toBe(true);
     setValue('plugins.git.enabled', false);
@@ -167,11 +202,13 @@ describe('plugins', () => {
     expect(host.querySelector('.editor')).not.toBeNull();
     await act(async () => setValue('plugins.files.enabled', false));
     expect(host.querySelector('.editor')).toBeNull();
-    expect(host.textContent).toContain('files');
+    expect(host.textContent).toContain('Program Windows');
+    expect(host.querySelector('.plugin-pane-off button')?.textContent).toContain('Turn On');
     await act(async () =>
       root.render(createElement(PluginPane, { m: 'm', pane: 'view:v2', view: { ...view, plugin: 'gone' }, focused: false })),
     );
     expect(host.textContent).toContain('gone');
+    expect(host.querySelector('.plugin-pane-off button')).toBeNull();
   });
 
   it('customizes right sidebar rail order and icon visibility independently of disabling plugins', async () => {
@@ -326,5 +363,72 @@ describe('plugins', () => {
     await new Promise((r) => setTimeout(r, 0));
     expect(useStore.getState().toasts).toHaveLength(0);
     expect(warn).toHaveBeenCalled();
+  });
+
+  it('puts new-tab items in a group per plugin, and the items naming a group of every plugin in one, where the first is', () => {
+    const item = (id: string, group?: NewTabGroup): NewTabItem => ({
+      id,
+      title: 'plugins.gui.title',
+      icon: Files,
+      ...(group ? { group } : {}),
+      run() {},
+    });
+    const plugin = (id: string, items: NewTabItem[], enableSetting?: string): PluginDef => ({
+      id,
+      title: 'plugins.gui.title',
+      icon: Files,
+      ...(enableSetting ? { enableSetting } : {}),
+      newTabItems: () => items,
+    });
+    // Not loaded yet: its stub's item names the group.
+    const later = lazyPlugin(
+      {
+        id: 'later',
+        title: 'plugins.gui.title',
+        icon: Files,
+        newTabItems: [{ id: 'later.note', title: 'plugins.gui.title', icon: Files, group: NewTabGroup.Notes }],
+      },
+      () => new Promise<PluginDef>(() => {}),
+    );
+    definePlugins([
+      plugin('a', [item('a1'), item('a2')]),
+      plugin('b', [item('b1', NewTabGroup.Notes)], 'b.enabled'),
+      plugin('c', [item('c1')]),
+      later,
+      plugin('d', [item('d1', NewTabGroup.Notes), item('d2')]),
+    ]);
+    const ids = () => newTabGroups('m').map((g) => g.map((i) => i.id));
+    expect(ids()).toEqual([['a1', 'a2'], ['b1', 'later.note', 'd1'], ['c1'], ['d2']]);
+    // The menu: Terminal, then a separator before each group.
+    useStore.setState({ viewOnly: false });
+    expect(newTabMenu('m', 'ws').map((e) => (e === 'sep' ? '|' : 'item'))).toEqual([
+      'item',
+      '|',
+      'item',
+      'item',
+      '|',
+      'item',
+      'item',
+      'item',
+      '|',
+      'item',
+      '|',
+      'item',
+    ]);
+    // A plugin off: the group stands where the first that is on puts it.
+    setValue('b.enabled', false);
+    expect(ids()).toEqual([['a1', 'a2'], ['c1'], ['later.note', 'd1'], ['d2']]);
+  });
+
+  it('shows the scratchpad and the whiteboard together in the new-tab menu, before and after their plugins load', async () => {
+    definePlugins(saved);
+    const group = () =>
+      newTabGroups('local')
+        .find((g) => g.some((i) => i.id === SCRATCH_KIND))
+        ?.map((i) => i.id);
+    expect(group()).toEqual([SCRATCH_KIND, WHITEBOARD_PLUGIN]);
+    const [{ filesPlugin }, { whiteboardPlugin }] = await Promise.all([import('../plugins/files'), import('../plugins/whiteboard')]);
+    definePlugins(saved.map((p) => (p.id === FILES_PLUGIN ? filesPlugin : p.id === WHITEBOARD_PLUGIN ? whiteboardPlugin : p)));
+    expect(group()).toEqual([SCRATCH_KIND, WHITEBOARD_PLUGIN]);
   });
 });

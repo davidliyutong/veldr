@@ -17,15 +17,21 @@
 // watch reads what the other hubs change.
 import type { Node } from 'jsonc-parser';
 import { getNodeValue, parseTree } from 'jsonc-parser';
+import { watchFile } from '#shared/host/userfile.ts';
 import { ConfigFail, detailed, saveFailed } from '../fail.ts';
 import { members, parseText, removeValue, setValue, UserFile } from '../jsonc.ts';
 import {
   validate,
+  type Control,
   type Defs,
+  type Effect,
+  type Entity,
   type Module,
+  type Requirement,
   type Scope,
   type Section,
   type Setting,
+  type SettingOwner,
   type SettingType,
   type SettingValue,
   type ValueOf,
@@ -67,11 +73,30 @@ export interface DefJSON {
   item?: SettingType;
   length?: number;
   options?: string[];
+  owner: SettingOwner;
+  multiline?: boolean;
   scope: Scope;
   section: string;
   group?: string;
   order: number;
   flag?: string;
+  /** Only an administrator of the hub may change it. */
+  admin?: boolean;
+  /** What it needs of other settings to matter (define.ts Requirement). */
+  requires?: Requirement[];
+  /** When a change applies, if not at once. */
+  effect?: Effect;
+  advanced?: boolean;
+  /** The member of a family it is about. */
+  entity?: Entity;
+  /** An enum's vocabulary, control, what its "inherit" follows and what
+   * its values need. */
+  vocab?: string;
+  control?: Control;
+  inheritsFrom?: string;
+  optionRequires?: Record<string, Requirement[]>;
+  /** A number setting its value may not exceed. */
+  atMost?: string;
 }
 
 /** A setting's state for the API: its global value and source, machines'
@@ -152,7 +177,7 @@ function definitions(modules: readonly Module[]): { sections: Section[]; defs: D
       const sec: Section = {
         id: s.id,
         order: s.order,
-        ...(s.advanced ? { advanced: true } : {}),
+        ...(s.domain ? { domain: s.domain } : {}),
         ...(s.plugin ? { plugin: s.plugin } : {}),
       };
       const had = sections.find((x) => x.id === s.id);
@@ -170,6 +195,9 @@ function definitions(modules: readonly Module[]): { sections: Section[]; defs: D
   for (const m of modules) {
     for (const [key, s] of Object.entries(m.settings ?? {})) {
       if (keys.has(key) || key === '' || key.startsWith('[')) throw new Error(`settings: invalid or duplicate key ${key}`);
+      if (s.owner !== 'ui' && s.owner !== 'backend') throw new Error(`settings: ${key}: missing or invalid owner ${String(s.owner)}`);
+      if (s.owner === 'ui' && s.scope !== 'app')
+        throw new Error(`settings: ${key}: UI-owned setting must have scope 'app' (got ${s.scope})`);
       if (index(s.section) < 0) throw new Error(`settings: ${key} is in unknown section ${s.section}`);
       const r = validate(s, s.default);
       if (!r.ok) throw new Error(`settings: ${key}: default ${JSON.stringify(s.default)}: ${r.why}`);
@@ -177,8 +205,46 @@ function definitions(modules: readonly Module[]): { sections: Section[]; defs: D
       defs.push({ ...s, key, default: r.value });
     }
   }
+  checkRelations(defs);
   defs.sort((a, b) => index(a.section) - index(b.section) || a.order - b.order);
   return { sections, defs };
+}
+
+/** What a setting says of others names settings that exist, with values
+ * they can have. */
+function checkRelations(defs: readonly Def[]): void {
+  const byKey = new Map(defs.map((d) => [d.key, d]));
+  const needs = (key: string, rs: readonly Requirement[] | undefined) => {
+    for (const r of rs ?? []) {
+      const other = byKey.get(r.key);
+      if (!other) throw new Error(`settings: ${key} requires unknown setting ${r.key}`);
+      for (const v of r.values) {
+        const ok = validate(other, v);
+        if (!ok.ok || JSON.stringify(ok.value) !== JSON.stringify(v))
+          throw new Error(`settings: ${key} requires ${r.key} = ${JSON.stringify(v)}: not one of its values`);
+      }
+    }
+  };
+  for (const d of defs) {
+    needs(d.key, d.requires);
+    for (const [o, rs] of Object.entries(d.optionRequires ?? {})) {
+      if (!d.enum?.includes(o)) throw new Error(`settings: ${d.key}: optionRequires names ${o}, not one of its values`);
+      needs(`${d.key}=${o}`, rs);
+    }
+    if (d.inheritsFrom) {
+      const from = byKey.get(d.inheritsFrom);
+      if (!from || from.type !== d.type) throw new Error(`settings: ${d.key} inherits from ${d.inheritsFrom}, not an enum setting`);
+      for (const v of d.enum ?? [])
+        if (v !== 'inherit' && !from.enum?.includes(v)) throw new Error(`settings: ${d.key}: ${v} is not a value of ${d.inheritsFrom}`);
+    }
+    if (d.entity && !d.key.endsWith(`.${d.entity.id}`)) throw new Error(`settings: ${d.key} is not about ${d.entity.id}`);
+    if (d.atMost) {
+      const bound = byKey.get(d.atMost);
+      if (d.type !== 'number' || bound?.type !== 'number')
+        throw new Error(`settings: ${d.key} at most ${d.atMost}: not two number settings`);
+      if (bound.scope !== d.scope) throw new Error(`settings: ${d.key} at most ${d.atMost}: their scopes differ`);
+    }
+  }
 }
 
 /** A value the way its flag takes it. */
@@ -214,6 +280,25 @@ function fromFlag(d: Def, text: string): SettingValue {
   return r.value;
 }
 
+/** What the UIs need to render a setting beyond its type and place
+ * (define.ts): only what is set. */
+export function hintsOf(
+  d: Def,
+): Pick<DefJSON, 'requires' | 'effect' | 'advanced' | 'entity' | 'vocab' | 'control' | 'inheritsFrom' | 'optionRequires' | 'atMost'> {
+  const copy = (rs: readonly Requirement[]) => rs.map((r) => ({ key: r.key, values: r.values.map((v) => clone(v)) }));
+  return {
+    ...(d.requires?.length ? { requires: copy(d.requires) } : {}),
+    ...(d.effect ? { effect: d.effect } : {}),
+    ...(d.advanced ? { advanced: true } : {}),
+    ...(d.entity ? { entity: { ...d.entity } } : {}),
+    ...(d.vocab ? { vocab: d.vocab } : {}),
+    ...(d.control ? { control: d.control } : {}),
+    ...(d.inheritsFrom ? { inheritsFrom: d.inheritsFrom } : {}),
+    ...(d.atMost ? { atMost: d.atMost } : {}),
+    ...(d.optionRequires ? { optionRequires: Object.fromEntries(Object.entries(d.optionRequires).map(([o, rs]) => [o, copy(rs)])) } : {}),
+  };
+}
+
 /** Holds the definitions and the current values. S types the keys of a
  * store made of known modules (of). */
 export class Settings<S extends Defs = Defs> {
@@ -222,6 +307,8 @@ export class Settings<S extends Defs = Defs> {
   readonly #defs: readonly Def[];
   readonly #defsByName: readonly Def[];
   readonly #byKey: ReadonlyMap<string, Def>;
+  /** The number settings that may not exceed each one (atMost). */
+  readonly #atMostOf = new Map<string, Def[]>();
   #defsJSON?: DefJSON[];
   readonly #flags = new Map<string, SettingValue>();
   readonly #subs = new Set<(changes: Change[]) => void>();
@@ -252,6 +339,7 @@ export class Settings<S extends Defs = Defs> {
     this.#defs = defs;
     this.#defsByName = [...defs].sort((a, b) => byName(a.key, b.key));
     this.#byKey = new Map(defs.map((d) => [d.key, d]));
+    for (const d of defs) if (d.atMost) this.#atMostOf.set(d.atMost, [...(this.#atMostOf.get(d.atMost) ?? []), d]);
     for (const d of defs) {
       const text = d.flag ? o.flags?.[d.flag] : undefined;
       if (typeof text === 'string') this.#flags.set(d.key, fromFlag(d, text));
@@ -270,14 +358,17 @@ export class Settings<S extends Defs = Defs> {
     return this as unknown as Settings<T>;
   }
 
-  /** The sections in UI order. */
-  sections(): Section[] {
-    return this.#sections.map((s) => ({ ...s }));
+  /** The sections in UI order (when owner is given, only those with at
+   * least one setting of that owner). */
+  sections(owner?: SettingOwner): Section[] {
+    if (!owner) return this.#sections.map((s) => ({ ...s }));
+    const used = new Set(this.#defs.filter((d) => d.owner === owner).map((d) => d.section));
+    return this.#sections.filter((s) => used.has(s.id)).map((s) => ({ ...s }));
   }
 
-  /** The definitions in UI order. */
-  defs(): readonly Def[] {
-    return this.#defs;
+  /** The definitions in UI order (optionally filtered by owner). */
+  defs(owner?: SettingOwner): readonly Def[] {
+    return owner ? this.#defs.filter((d) => d.owner === owner) : this.#defs;
   }
 
   /** A setting's definition. */
@@ -285,8 +376,8 @@ export class Settings<S extends Defs = Defs> {
     return this.#byKey.get(key);
   }
 
-  /** The definitions for the API, in UI order. */
-  definitions(): DefJSON[] {
+  /** The definitions for the API, in UI order (optionally filtered by owner). */
+  definitions(owner?: SettingOwner): DefJSON[] {
     this.#defsJSON ??= this.#defs.map((d) => ({
       key: d.key,
       type: d.type,
@@ -299,13 +390,18 @@ export class Settings<S extends Defs = Defs> {
       ...(d.item ? { item: d.item } : {}),
       ...(d.length ? { length: d.length } : {}),
       ...(d.options?.length ? { options: [...d.options] } : {}),
+      owner: d.owner,
+      ...(d.multiline ? { multiline: true } : {}),
       scope: d.scope,
       section: d.section,
       ...(d.group ? { group: d.group } : {}),
       order: d.order,
       ...(d.flag ? { flag: d.flag } : {}),
+      ...(d.admin ? { admin: true } : {}),
+      ...hintsOf(d),
     }));
-    return structuredClone(this.#defsJSON);
+    const list = owner ? this.#defsJSON.filter((d) => d.owner === owner) : this.#defsJSON;
+    return structuredClone(list);
   }
 
   /** Reads the file (a missing one is empty); throws when it cannot be
@@ -341,20 +437,50 @@ export class Settings<S extends Defs = Defs> {
     if (changes.length > 0 || JSON.stringify(this.#problems) !== problems) this.#notify(changes);
   }
 
-  /** Reloads the file when it is edited by hand, looking every pollMs (or
-   * everyMs) until signal aborts. */
+  /** Reloads the file when it is edited by hand, watching its directory until
+   * signal aborts (falling back to polling every pollMs / everyMs only when
+   * filesystem watching is unavailable). */
   watch(signal: AbortSignal, everyMs = this.#pollMs): Promise<void> {
-    return new Promise((resolve) => {
-      if (signal.aborted) return resolve();
-      const t = setInterval(() => this.reload(), everyMs);
-      signal.addEventListener(
-        'abort',
-        () => {
-          clearInterval(t);
+    if (signal.aborted) return Promise.resolve();
+    if (!this.path) {
+      return new Promise((resolve) => {
+        const onAbort = () => {
+          signal.removeEventListener('abort', onAbort);
           resolve();
-        },
-        { once: true },
-      );
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+    let recheck: ReturnType<typeof setTimeout> | undefined;
+    const clearRecheck = () => {
+      if (recheck !== undefined) {
+        clearTimeout(recheck);
+        recheck = undefined;
+      }
+    };
+    const onAbort = () => {
+      clearRecheck();
+      signal.removeEventListener('abort', onAbort);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    const check = () => {
+      clearRecheck();
+      this.reload();
+      // A half-written or broken edit is seen once (#unsure) before falling
+      // back to defaults; arm one single-shot confirmation check only then.
+      if (this.#unsure !== undefined && !signal.aborted) {
+        recheck = setTimeout(
+          () => {
+            recheck = undefined;
+            if (!signal.aborted && this.#unsure !== undefined) this.reload();
+          },
+          Math.min(everyMs, 500),
+        );
+      }
+    };
+    return watchFile(signal, this.path, check, { fallbackPollMs: everyMs }).finally(() => {
+      clearRecheck();
+      signal.removeEventListener('abort', onAbort);
     });
   }
 
@@ -388,6 +514,7 @@ export class Settings<S extends Defs = Defs> {
     if (machine && (d.scope === 'app' || !validMachine(machine))) throw detailed('scope', 400, `setting has no per-machine values: ${key}`);
     const r = validate(d, value);
     if (!r.ok) throw detailed('invalid', 400, `invalid value: ${key}: ${r.why}`);
+    this.#bounded(d, machine, r.value);
     this.#change(d, machine, r.value);
   }
 
@@ -396,7 +523,50 @@ export class Settings<S extends Defs = Defs> {
   reset(key: string, machine: string): void {
     const d = this.#known(key);
     if (machine && !validMachine(machine)) throw detailed('scope', 400, `setting has no per-machine values: ${key}`);
+    // What it falls back to must keep the limits too.
+    const back = machine ? this.#valueFor(d, '')[0] : (this.#flags.get(d.key) ?? d.default);
+    this.#bounded(d, machine, back);
     this.#change(d, machine, undefined);
+  }
+
+  /** Refuses value of d for machine ("" for the global value, which every
+   * machine without its own takes) that would break a limit between two
+   * number settings (atMost): above the setting it may not exceed, or
+   * below a setting that may not exceed it. */
+  #bounded(d: Def, machine: string, value: SettingValue): void {
+    if (d.type !== 'number' || typeof value !== 'number') return;
+    // The machines the value applies to: one, or all those without their own.
+    const own = (m: string) => this.#values.machines.get(m)?.has(d.key) ?? false;
+    const machines = machine ? [machine] : ['', ...[...this.#values.machines.keys()].filter((m) => !own(m))];
+    for (const m of machines) {
+      if (d.atMost) {
+        const limit = this.#valueFor(this.#known(d.atMost), m)[0];
+        if (typeof limit === 'number' && value > limit)
+          throw detailed('invalid', 400, `invalid value: ${d.key}: must be at most ${d.atMost} (${limit})`);
+      }
+      for (const below of this.#atMostOf.get(d.key) ?? []) {
+        const v = this.#valueFor(below, m)[0];
+        if (typeof v === 'number' && value < v)
+          throw detailed('invalid', 400, `invalid value: ${d.key}: must be at least ${below.key} (${v})`);
+      }
+    }
+  }
+
+  /** Gives a machine's own values to the machine that replaces it (an SSH
+   * machine whose address changed gets a new id): its entry is moved to
+   * the new id's, unless that one has an entry already. Returns how many
+   * values moved. Throws as set. */
+  moveMachine(from: string, to: string): number {
+    if (!validMachine(from) || !validMachine(to) || from === to) return 0;
+    this.#fresh();
+    const top = members(parseTree(this.#text));
+    const entry = top?.get(machineKey(from));
+    if (!entry || entry.type !== 'object' || !entry.children?.length || top?.has(machineKey(to))) return 0;
+    const own = getNodeValue(entry) as Record<string, SettingValue>;
+    let text = removeValue(this.#text, [machineKey(from)]);
+    text = setValue(text, [machineKey(to)], own, machineSlot(machineKey(to)));
+    this.#save(text, []);
+    return Object.keys(own).length;
   }
 
   /** Removes from the file the keys no setting has (globally and in
@@ -424,11 +594,15 @@ export class Settings<S extends Defs = Defs> {
     return () => this.#subs.delete(fn);
   }
 
-  /** The current values (keys sorted) and the file's problems. */
-  state(): State {
+  /** The current values (keys sorted) and the file's problems; when owner
+   * is given, only that owner's settings and their problems (parse errors
+   * apply to both halves; unknown keys and invalid machine blocks belong
+   * to the backend half). */
+  state(owner?: SettingOwner): State {
     const values: Record<string, Value> = {};
     const machines = [...this.#values.machines.keys()].sort(byName);
     for (const d of this.#defsByName) {
+      if (owner && d.owner !== owner) continue;
       const [value, source] = this.#valueFor(d, '');
       const e: Value = { value: clone(value), source };
       if (d.scope !== 'app') {
@@ -440,7 +614,17 @@ export class Settings<S extends Defs = Defs> {
       if (source === 'flag') e.locked = true;
       values[d.key] = e;
     }
-    return { values, problems: this.#problems.map((p) => ({ ...p })) };
+    const problems = owner
+      ? this.#problems
+          .filter((p) => {
+            if (p.code === 'parse') return true;
+            const d = p.key !== undefined ? this.#byKey.get(p.key) : undefined;
+            if (d) return d.owner === owner;
+            return owner === 'backend';
+          })
+          .map((p) => ({ ...p }))
+      : this.#problems.map((p) => ({ ...p }));
+    return { values, problems };
   }
 
   #def(key: string): Def {
@@ -630,8 +814,8 @@ function diff(a: Map<string, { change: Change; value: SettingValue }>, b: Map<st
   return out.sort((x, y) => byName(x.key, y.key) || byName(x.machine, y.machine));
 }
 
-// Where a new member goes, so that a file the UIs write reads as the Go
-// hub wrote it: global values sorted, then each machine's entry, sorted.
+// Where a new member goes, so that a file the UIs write stays in order:
+// global values sorted, then each machine's entry, sorted.
 const sortedSlot = (key: string) => (names: string[]) => slot(names, (n) => n > key);
 const globalSlot = (key: string) => (names: string[]) => slot(names, (n) => machineOf(n) !== undefined || n > key);
 const machineSlot = (mk: string) => (names: string[]) => slot(names, (n) => machineOf(n) !== undefined && n > mk);

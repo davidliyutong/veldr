@@ -17,7 +17,7 @@ import { GUIMessage, readGUI, writeGUI, type GUIEvent } from '#shared/proto/agen
 import { machineOf, rig, until, type Rig } from '#machine/testing.ts';
 import { machineAgent } from './agent.ts';
 import { guiMachine, parseCommand } from './machine.ts';
-import { HelperInput, In, input, JOB_LEN, Out, type Proc } from './machine/helper.ts';
+import { HelperCaps, HelperInput, In, input, JOB_LEN, Out, type Proc } from './machine/helper.ts';
 
 test('helper input coalesces pointer motion while the pipe is full', async () => {
   const sent: Buffer[] = [];
@@ -103,14 +103,13 @@ function windowMsg(id: number, title: string, w = 320, h = 200): Buffer {
 
 /** The frame of a job: its header fields, the encoding, the data. */
 function frameMsg(job: Buffer, enc: number, data: Buffer): Buffer {
-  const b = Buffer.alloc(34 + 2);
+  const b = Buffer.alloc(33 + 2);
   job.copy(b, 0, 0, 20); // window, drawable, x, y, w, h, seq
   b[20] = enc;
   b.writeUInt32LE(100, 21); // capture µs
   b.writeUInt32LE(200, 25); // encode µs
   b.writeUInt32LE(0, 29); // stream
-  b[33] = 0; // not started
-  b.writeUInt16LE(0, 34); // no error
+  b.writeUInt16LE(0, 33); // no error
   return Buffer.concat([b, data]);
 }
 
@@ -222,21 +221,35 @@ describe('two hubs of one display', () => {
     await until(() => fake.ended(), 'the window manager to end');
   });
 
+  // It turns off the Lock it set, which the next one assumes off.
   test('a newer node taking over, or the agent ending, ends the window manager', async () => {
     for (const how of ['hand over', 'close'] as const) {
       const fake = fakeHelper();
       const r = await guiRig({
         startWM: () => {
           fake.emit(Out.Ready, Buffer.from([0, 0, 10, 0, 6]));
+          fake.emit(Out.Window, windowMsg(5, 'helper window'));
           return fake.proc;
         },
       });
       const a = await attach(r);
       await a.role(true);
+      await until(() => a.events.some((e) => e.ev === 'window'), 'the window');
+      const keys = () => fake.got.filter((m) => m.t === In.Key).map((m) => [m.p[4], m.p[5]]);
+      await a.send({ cmd: 'key', id: 5, keycode: 38, down: true, capsLock: true });
+      await until(() => keys().length === 3, 'the Lock and the key');
       expect(fake.ended()).toBe(false);
       if (how === 'hand over') r.agent.drain({ pid: 1, version: 'next' } as never);
       else await r.agent.close();
       await until(() => fake.ended(), `the window manager to end (${how})`);
+      await until(() => keys().length === 5, `the Lock turned off (${how})`);
+      expect(keys()).toEqual([
+        [66, 1],
+        [66, 0],
+        [38, 1],
+        [66, 1],
+        [66, 0],
+      ]);
     }
   });
 
@@ -255,6 +268,47 @@ describe('two hubs of one display', () => {
     await until(() => roles().every(Boolean), 'both roles');
     expect(roles().filter((e) => e!.control)).toHaveLength(1);
     expect(started).toBe(1);
+  });
+
+  test('a live Ready update replaces the Unicode pool without restarting the window manager', async () => {
+    const fake = fakeHelper();
+    let started = 0;
+    const ready = (keycode?: number) => {
+      const keys = keycode === undefined ? [] : [keycode];
+      const payload = Buffer.from([1, 0, 10, 0, 6, 0, 0, 0, 0, keys.length, ...keys]);
+      payload.writeUInt32LE(HelperCaps.Clipboard | (keys.length ? HelperCaps.UnicodeKeymap : 0), 5);
+      fake.emit(Out.Ready, payload);
+    };
+    const r = await guiRig({
+      startWM: () => {
+        started++;
+        ready(200);
+        fake.emit(Out.Window, windowMsg(5, 'helper window'));
+        return fake.proc;
+      },
+    });
+    const a = await attach(r);
+    const unicode = () => a.events.filter((e) => e.ev === 'caps').map((e) => e.caps?.unicode);
+    const remaps = () => fake.got.filter((m) => m.t === In.KeySymMap).map((m) => m.p[0]);
+    const sendText = () => a.send({ cmd: 'text', id: 5, text: '你', mode: 'keysym' });
+
+    await a.role(true);
+    await until(() => unicode().length === 1, 'initial capabilities');
+    await sendText();
+    await until(() => remaps().length === 1, 'initial Unicode mapping');
+
+    ready();
+    await until(() => unicode().length === 2, 'capabilities with no Unicode slots');
+    ready(210);
+    await until(() => unicode().length === 3, 'capabilities with new Unicode slots');
+    await sendText();
+    await until(() => remaps().length === 2, 'remapping into the new pool');
+
+    expect(unicode()).toEqual([true, false, true]);
+    expect(remaps()).toEqual([200, 210]);
+    expect(started).toBe(1);
+    expect(fake.ended()).toBe(false);
+    a.close();
   });
 
   test('a display that ends ends the streams', async () => {
@@ -324,15 +378,24 @@ test('the encoder is installed only as its digest says', async () => {
   expect((await machineAgent.video(m, 'f'.repeat(64), { signal }))?.video).toBeUndefined();
 });
 
-test('commands are read as Go reads them', () => {
+test('a command of a hub: unknown members are ignored, a member of the wrong type fails it', () => {
   const p = (o: unknown) => parseCommand(Buffer.from(JSON.stringify(o)));
   expect(p({ cmd: 'ack', id: 5, seq: 7, extra: 1 })).toEqual({ cmd: 'ack', id: 5, seq: 7 });
   expect(p({ cmd: 'watch', id: 5, codecs: ['avc1'] })).toEqual({ cmd: 'watch', id: 5, codecs: ['avc1'] });
+  expect(p({ cmd: 'key', id: 5, keycode: 38, down: true, capsLock: false })).toEqual({
+    cmd: 'key',
+    id: 5,
+    keycode: 38,
+    down: true,
+    capsLock: false,
+  });
+  expect(p({ cmd: 'key', id: 5, keycode: 38, down: true, capsLock: 1 })).toBeNull();
   expect(p({ cmd: 'ack', id: -1 })).toBeNull();
   expect(p({ cmd: 'ack', id: 1.5 })).toBeNull();
   expect(p({ cmd: 5 })).toBeNull();
   expect(p({ cmd: 'button', id: 1, down: 'yes' })).toBeNull();
   expect(p({ cmd: 'watch', id: 1, codecs: [1] })).toBeNull();
+  expect(p({ cmd: 'ack', id: 1, seq: null })).toBeNull();
   expect(p([1])).toBeNull();
   expect(parseCommand(Buffer.from('{'))).toBeNull();
 });

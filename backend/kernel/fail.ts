@@ -2,7 +2,7 @@
 // throws too) and the ones the kernel answers with.
 import { Fail } from '#shared/lib/fail.ts';
 
-export { Fail, failOf } from '#shared/lib/fail.ts';
+export { ERROR_CODE_HEADER, Fail, failOf, type FailBody, type FailOptions } from '#shared/lib/fail.ts';
 
 /** The machine has no agent session. */
 export const offline = () => new Fail('offline', 409, 'machine not connected');

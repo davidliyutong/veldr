@@ -46,6 +46,7 @@ const response = z.object({
   first: z.number().nullish(),
   replayFrom: z.number().nullish(),
   replayTo: z.number().nullish(),
+  queued: z.array(object).nullish(),
   last: z.number().nullish(),
   hasEarlier: z.boolean().nullish(),
   hasLater: z.boolean().nullish(),
@@ -59,6 +60,7 @@ const response = z.object({
   fetchedAt: z.string().nullish(),
   markdown: z.string().nullish(),
   data: object.nullish(),
+  restarted: z.boolean().nullish(),
 });
 export type Response = z.output<typeof response>;
 

@@ -13,7 +13,7 @@ import { SpeechWorkerManager } from './native/speech.ts';
 import type { Registry } from '#features/providers/registry.ts';
 import type { Capability, ModelInfo } from '#features/providers/types.ts';
 import { MODEL_CATALOG } from './models/catalog.ts';
-import type { SubscriptionRunner } from './providers/subscription.ts';
+import { DEFAULT_SUBSCRIPTION_ISOLATION, type SubscriptionRunner } from './providers/subscription.ts';
 import type { FetchLike } from './providers/types.ts';
 import { registerAiRoutes, type AiRoutesDeps, type RuntimeController } from './routes.ts';
 import { settings } from './settings.ts';
@@ -83,7 +83,12 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
           seedDirs: o.seedDirs,
           offline: o.offline,
           fetch: o.fetch,
-          onBroadcast: (ev) => ctx.broadcast(ev),
+          onBroadcast: (ev) => {
+            ctx.broadcast(ev);
+            if (ev.state === 'installed' || ev.state === 'not_installed' || ev.state === 'bundled') {
+              registry.notifyChanged('local');
+            }
+          },
           onBeforeRemove: async () => {
             await Promise.all([llama.stopWorker(), speech.stopWorker()]);
           },
@@ -111,7 +116,12 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
         seedDirs: o.seedDirs,
         offline: o.offline,
         fetch: o.fetch,
-        onBroadcast: (ev) => ctx.broadcast(ev),
+        onBroadcast: (ev) => {
+          ctx.broadcast(ev);
+          if (ev.state === 'installed' || ev.state === 'not_installed') {
+            registry.notifyChanged('local');
+          }
+        },
         onBeforeRemove: async (model) => {
           if (model.role === 'fim' || model.role === 'text') {
             await llama.unloadModel(model.role);
@@ -131,20 +141,38 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
 
       let hubSignal: AbortSignal | undefined;
       // What the registry's agent and local entries can do through the
-      // assistant: one-shot text from agents whose isolation is verified,
-      // and the local engine's models (each model one capability).
+      // assistant: one-shot text from agents allowed by the 3-tier isolation
+      // model (strict, ephemeral_home, or opted-in opt_in), and the local
+      // engine's models (each model one capability). A run fails with the
+      // chosen agent's own failure (an SDK that cannot be set up stays
+      // sdk_missing): it never moves to another provider.
       const subscriptions = o.subscriptions;
+      const allowOptIn = (): boolean => {
+        try {
+          return ctx.settings.bool('ai.allowOptInSubscriptions' as never);
+        } catch {
+          return false;
+        }
+      };
+      subscriptions?.setAllowOptIn?.(allowOptIn);
+
+      const unsubSettings = ctx.settings.onChange((changes) => {
+        if (!changes.some((c) => c.key === 'ai.allowOptInSubscriptions')) return;
+        registry.notifyChanged();
+        if (!allowOptIn()) {
+          void subscriptions?.evictWarm?.('agy').catch(() => {});
+        }
+      });
+
       const role: Record<string, Capability | undefined> = { fim: 'fim', text: 'text', asr: 'speech' };
       registry.extend('agent', {
         caps: (e) => (e.type === 'agent' && subscriptions?.verified(e.kind) ? ['text'] : []),
-        missing: (e, cap) =>
-          e.type === 'agent' && cap === 'text'
-            ? subscriptions
-              ? 'isolation_unverified'
-              : process.platform === 'win32'
-                ? 'unsupported_os'
-                : undefined
-            : undefined,
+        isolation: (e) => (e.type === 'agent' ? (subscriptions?.isolation?.(e.kind) ?? DEFAULT_SUBSCRIPTION_ISOLATION[e.kind]) : undefined),
+        missing: (e, cap) => {
+          if (e.type !== 'agent' || cap !== 'text') return undefined;
+          if (!subscriptions) return process.platform === 'win32' ? 'unsupported_os' : undefined;
+          return subscriptions.gateReason?.(e.kind) ?? 'isolation_unverified';
+        },
         // Read by the CLI on the hub's host (when chats, which ask a
         // machine's chat host, are off), kept in the registry's cache.
         models: async (e, x) => {
@@ -162,7 +190,8 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
           for (const m of MODEL_CATALOG) {
             const cap = role[m.role];
             if (!cap) continue;
-            const installed = Boolean(models.installedFile(m.id)) && (m.role !== 'asr' || Boolean(models.installedFile('silero-vad')));
+            // The speech model counts with the voice detection model it requires.
+            const installed = models.ready(m.id);
             out.push({ id: m.id, name: m.title, caps: [cap], installed, ...(m.recommendedFor ? { recommended: m.recommendedFor } : {}) });
           }
           return { models: out };
@@ -172,7 +201,7 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
       registerAiRoutes(ctx, {
         store,
         registry,
-        subscriptions: o.subscriptions,
+        subscriptions,
         models,
         runtime,
         llama,
@@ -190,6 +219,7 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
           if (signal.aborted) return resolve();
           signal.addEventListener('abort', () => resolve(), { once: true });
         });
+        unsubSettings();
         models.close();
         runtime.close?.();
         await Promise.allSettled([o.subscriptions?.close(), llama.close(), speech.close(), store.close?.()]);
@@ -197,6 +227,7 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
 
       ctx.onForget((machine) => {
         onCacheCleared({ scope: 'machine', machine });
+        ctx.broadcast({ type: 'cache_changed', scope: 'machine', machine });
         void Promise.resolve(store.forgetMachine(machine)).catch(() => {});
       });
     },

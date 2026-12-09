@@ -119,30 +119,15 @@ describe('features', () => {
     expect(seen).toEqual(['/api/p/a/x']);
   });
 
-  // A feature whose content runs on the UI's origin has a switch of its own
-  // for browsers; the desktop app's windows use its toggle.
-  test('browserRisk', async () => {
-    const t = testHub({
-      features: [apiFeature('vs', { browserRisk: true })],
-      settings: { 'plugins.vs.enabled': true, 'plugins.vs.browser': false },
-    });
-    expect((await t.request('GET', '/api/p/vs', { desktop: true })).status).toBe(200);
-    expect((await t.request('GET', '/api/p/vs')).status).toBe(404);
-    t.settings['plugins.vs.enabled'] = false;
-    t.settings['plugins.vs.browser'] = true;
-    expect((await t.request('GET', '/api/p/vs', { desktop: true })).status).toBe(404);
-    expect((await t.request('GET', '/api/p/vs')).status).toBe(200);
-  });
-
   test('enabledFor', () => {
     let ctx!: FeatureContext;
     const t = testHub({
-      features: [defineFeature({ id: 'vs', browserRisk: true, setup: (c) => void (ctx = c) })],
+      features: [defineFeature({ id: 'vs', setup: (c) => void (ctx = c) })],
       settings: { 'plugins.vs.enabled': true },
     });
-    expect([ctx.enabledFor('desktop'), ctx.enabledFor('browser')]).toEqual([true, false]);
-    t.settings['plugins.vs.browser'] = true;
-    expect(ctx.enabledFor('browser')).toBe(true);
+    expect([ctx.enabledFor('desktop'), ctx.enabledFor('remote')]).toEqual([true, true]);
+    t.settings['plugins.vs.enabled'] = false;
+    expect([ctx.enabledFor('desktop'), ctx.enabledFor('remote')]).toEqual([false, false]);
   });
 
   // Two features may not serve the same agent op.
@@ -216,37 +201,57 @@ describe('mutating routes', () => {
   });
 
   // For a viewer (a user below operate) both refuse, before the body is
-  // read, and nothing is audited.
+  // read, and nothing is audited, on the routes of an operation a viewer
+  // may use (the chats'). A route of another operation, or of none, access
+  // refuses a viewer before them, audited as denied.access.
   test('a viewer', async () => {
-    const t = testHub({ features: [feature({})], settings: { 'plugins.thing.enabled': true }, level: 'view' });
-    expect(await json(await t.request('PUT', '/api/m/local/things/n1', { body: '{' }))).toEqual([
+    const chat = defineFeature({
+      id: 'chat',
+      setup(ctx) {
+        ctx.machineApi.put('/things/:name', ctx.mutating('put'), jsonBody(z.object({ v: z.number() })), (c) => c.json({ ok: true }));
+        ctx.api.post('/w', ctx.writable, (c) => c.json({ ok: true }));
+      },
+    });
+    const t = testHub({ features: [chat], settings: { 'plugins.chat.enabled': true }, level: 'view' });
+    expect(await json(await t.request('PUT', '/api/m/local/p/chat/things/n1', { body: '{' }))).toEqual([
       403,
       { error: 'forbidden', message: 'not allowed' },
     ]);
-    expect(await json(await t.request('POST', '/api/p/thing/w'))).toEqual([403, { error: 'forbidden', message: 'not allowed' }]);
+    expect(await json(await t.request('POST', '/api/p/chat/w'))).toEqual([403, { error: 'forbidden', message: 'not allowed' }]);
     expect(t.audit.lines).toEqual([]);
+
+    const other = testHub({ features: [feature({})], settings: { 'plugins.thing.enabled': true }, level: 'view' });
+    expect(await json(await other.request('PUT', '/api/m/local/things/n1', { body: '{' }))).toEqual([
+      403,
+      { error: 'forbidden', message: 'not allowed' },
+    ]);
+    expect(await json(await other.request('POST', '/api/p/thing/w'))).toEqual([403, { error: 'forbidden', message: 'not allowed' }]);
+    expect(other.audit.records().map((r) => [r.event, r.path])).toEqual([
+      ['denied.access', '/api/m/local/things/n1'],
+      ['denied.access', '/api/p/thing/w'],
+    ]);
   });
 
-  // Who did it: the proxy's X-Forwarded-For and the user named by the single
-  // configured --user-header (unconfigured headers are ignored).
+  // Who did it: authenticated Peer.user only (HTTP proxy headers are ignored).
   test('who', async () => {
-    const t = testHub({ features: [feature({ toggle: false })], userHeader: 'Remote-User' });
+    const t = testHub({ features: [feature({ toggle: false })] });
     await t.request('PUT', '/api/m/local/things/n1', {
       body: '{"v":1}',
-      headers: { 'X-Forwarded-For': '10.1.1.1', 'Tailscale-User-Login': 'spoofed', 'Remote-User': 'ann' },
+      user: 'ann',
+      headers: { 'X-Forwarded-For': '10.1.1.1', 'Tailscale-User-Login': 'spoofed', 'Remote-User': 'spoofed' },
       host: 'localhost:7780',
     });
     const r = t.audit.records()[0];
-    expect([r.remote, r.forwarded_for, r.user]).toEqual(['127.0.0.1', '10.1.1.1', 'ann']);
+    expect([r.remote, r.user]).toEqual(['127.0.0.1', 'ann']);
 
-    const noHeader = testHub({ features: [feature({ toggle: false })] });
-    await noHeader.request('PUT', '/api/m/local/things/n1', {
+    const noUser = testHub({ features: [feature({ toggle: false })] });
+    await noUser.request('PUT', '/api/m/local/things/n1', {
       body: '{"v":1}',
       headers: { 'X-Forwarded-For': '10.1.1.1', 'Remote-User': 'ann' },
       host: 'localhost:7780',
     });
-    const r2 = noHeader.audit.records()[0];
-    expect([r2.remote, r2.forwarded_for, r2.user]).toEqual(['127.0.0.1', '10.1.1.1', undefined]);
+    const r2 = noUser.audit.records()[0];
+    expect([r2.remote, r2.user]).toEqual(['127.0.0.1', undefined]);
   });
 });
 
@@ -310,7 +315,7 @@ describe('the rest of the context', () => {
     const t = testHub({ features: [f], machines: testMachines([localSpec()]) });
     const { a, b } = channelPair();
     const received: Message[] = [];
-    a.adopt((ch) => t.hub.pages.connect(ch, { client: 'browser', level: 'admin', who: {} }));
+    a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', level: 'admin', who: {} }));
     b.adopt(() => ({ message: (m) => void received.push(m) }));
     ctx.broadcast({ hello: 1 }, 'm1');
     ctx.broadcast('two');
@@ -328,6 +333,222 @@ describe('the rest of the context', () => {
     expect(serviceEnded).toBe(false);
     await stop();
     expect(serviceEnded).toBe(true);
+  });
+
+  test('onEnabledChange tracks transitions, ignores always-on features, and cleans up on unsubscribe and shutdown', async () => {
+    const eventsA: boolean[] = [];
+    const eventsB: boolean[] = [];
+    const eventsCustom: boolean[] = [];
+    const eventsAlwaysOn: boolean[] = [];
+    let unsubA!: () => void;
+
+    const fA = defineFeature({
+      id: 'fa',
+      setup(ctx) {
+        unsubA = ctx.onEnabledChange((on) => void eventsA.push(on));
+        ctx.onEnabledChange(() => {
+          throw new Error('listener boom');
+        });
+        ctx.onEnabledChange((on) => void eventsB.push(on));
+      },
+    });
+    const fCustom = defineFeature({
+      id: 'fc',
+      toggle: 'custom.fc',
+      setup(ctx) {
+        ctx.onEnabledChange((on) => void eventsCustom.push(on));
+      },
+    });
+    const fAlways = defineFeature({
+      id: 'fw',
+      toggle: false,
+      setup(ctx) {
+        ctx.onEnabledChange((on) => void eventsAlwaysOn.push(on));
+      },
+    });
+
+    const t = testHub({
+      features: [fA, fCustom, fAlways],
+      settings: { 'plugins.fa.enabled': false, 'custom.fc': true },
+    });
+
+    // Unrelated setting changes and no-op writes do not fire.
+    t.setSetting('unrelated.key', true);
+    t.setSetting('plugins.fa.enabled', false);
+    expect(eventsA).toEqual([]);
+    expect(eventsB).toEqual([]);
+    expect(eventsCustom).toEqual([]);
+    expect(eventsAlwaysOn).toEqual([]);
+
+    // Transition false -> true -> false fires both listeners even when one throws.
+    t.setSetting('plugins.fa.enabled', true);
+    t.setSetting('plugins.fa.enabled', false);
+    t.setSetting('custom.fc', false);
+    expect(eventsA).toEqual([true, false]);
+    expect(eventsB).toEqual([true, false]);
+    expect(eventsCustom).toEqual([false]);
+    expect(eventsAlwaysOn).toEqual([]);
+
+    // Unsubscribing stops delivery for that listener only.
+    unsubA();
+    unsubA();
+    t.setSetting('plugins.fa.enabled', true);
+    expect(eventsA).toEqual([true, false]);
+    expect(eventsB).toEqual([true, false, true]);
+
+    // Hub shutdown cleans up remaining listeners.
+    const stop = running(t.hub);
+    await sleep(10);
+    await stop();
+    t.setSetting('plugins.fa.enabled', false);
+    t.setSetting('custom.fc', true);
+    expect(eventsB).toEqual([true, false, true]);
+    expect(eventsCustom).toEqual([false]);
+  });
+
+  test('service with whileEnabled waits when disabled, aborts cleanly on disable, respawns on re-enable, and stops on hub abort', async () => {
+    const timeline: string[] = [];
+    const signals: AbortSignal[] = [];
+    let releaseCleanup: (() => void) | undefined;
+    let alwaysRunning = false;
+
+    const fToggle = defineFeature({
+      id: 'worker',
+      setup(ctx) {
+        ctx.service(
+          'gated',
+          async (signal) => {
+            const runId = signals.length + 1;
+            signals.push(signal);
+            timeline.push(`start:${runId}`);
+            await new Promise<void>((resolve) => {
+              if (signal.aborted) return resolve();
+              signal.addEventListener('abort', () => resolve(), { once: true });
+            });
+            timeline.push(`aborted:${runId}`);
+            // On run 1, pause cleanup so we can verify re-enable waits for clean shutdown.
+            if (runId === 1) {
+              await new Promise<void>((resolve) => {
+                releaseCleanup = resolve;
+              });
+            }
+            timeline.push(`stopped:${runId}`);
+          },
+          { whileEnabled: true },
+        );
+        // Default service (without whileEnabled) still runs even while feature starts disabled.
+        ctx.service('always', async (signal) => {
+          alwaysRunning = true;
+          await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+          alwaysRunning = false;
+        });
+      },
+    });
+
+    const t = testHub({
+      features: [fToggle],
+      settings: { 'plugins.worker.enabled': false },
+    });
+
+    // 1. Starts disabled: gated service must NOT start, while default service runs.
+    const stop = running(t.hub);
+    await waitFor('default service started', () => alwaysRunning);
+    await sleep(20);
+    expect(timeline).toEqual([]);
+    expect(signals).toHaveLength(0);
+
+    // 2. Enable: gated service spawns run 1 with an active signal.
+    t.setSetting('plugins.worker.enabled', true);
+    await waitFor('run 1 started', () => timeline.includes('start:1'));
+    expect(signals[0]!.aborted).toBe(false);
+
+    // 3. Disable: child signal aborts and waits for async cleanup; rapid re-enable
+    //    during cleanup must NOT overlap run 2 until run 1 finishes stopping.
+    t.setSetting('plugins.worker.enabled', false);
+    await waitFor('run 1 aborted', () => timeline.includes('aborted:1'));
+    expect(signals[0]!.aborted).toBe(true);
+    expect(timeline).toEqual(['start:1', 'aborted:1']);
+
+    // Toggle back on BEFORE run 1 finishes its cleanup.
+    t.setSetting('plugins.worker.enabled', true);
+    await sleep(20);
+    expect(timeline).toEqual(['start:1', 'aborted:1']);
+
+    // Finish run 1 cleanup -> run 2 spawns immediately with a fresh AbortController.
+    releaseCleanup!();
+    await waitFor('run 2 started', () => timeline.includes('start:2'));
+    expect(timeline).toEqual(['start:1', 'aborted:1', 'stopped:1', 'start:2']);
+    expect(signals[1]).not.toBe(signals[0]);
+    expect(signals[1]!.aborted).toBe(false);
+
+    // 4. Disable cleanly again, then re-enable (run 3) and test hub abort.
+    t.setSetting('plugins.worker.enabled', false);
+    await waitFor('run 2 stopped', () => timeline.includes('stopped:2'));
+    t.setSetting('plugins.worker.enabled', true);
+    await waitFor('run 3 started', () => timeline.includes('start:3'));
+    expect(signals[2]!.aborted).toBe(false);
+
+    // 5. Hub abort aborts active run 3 and awaits its clean shutdown before stop() resolves.
+    await stop();
+    expect(signals[2]!.aborted).toBe(true);
+    expect(alwaysRunning).toBe(false);
+    expect(timeline).toEqual([
+      'start:1',
+      'aborted:1',
+      'stopped:1',
+      'start:2',
+      'aborted:2',
+      'stopped:2',
+      'start:3',
+      'aborted:3',
+      'stopped:3',
+    ]);
+  });
+
+  test('service with whileEnabled resolves cleanly on hub abort while disabled, and runs immediately for always-on features', async () => {
+    let gatedStarted = false;
+    let alwaysStarted = false;
+    let alwaysStopped = false;
+
+    const fDisabled = defineFeature({
+      id: 'off',
+      setup(ctx) {
+        ctx.service(
+          'never',
+          async () => {
+            gatedStarted = true;
+          },
+          { whileEnabled: true },
+        );
+      },
+    });
+    const fAlways = defineFeature({
+      id: 'core',
+      toggle: false,
+      setup(ctx) {
+        ctx.service(
+          'core-svc',
+          async (signal) => {
+            alwaysStarted = true;
+            await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
+            alwaysStopped = true;
+          },
+          { whileEnabled: true },
+        );
+      },
+    });
+
+    const t = testHub({
+      features: [fDisabled, fAlways],
+      settings: { 'plugins.off.enabled': false },
+    });
+    const stop = running(t.hub);
+    await waitFor('always-on service started', () => alwaysStarted);
+    await sleep(15);
+    expect(gatedStarted).toBe(false);
+    await stop();
+    expect(gatedStarted).toBe(false);
+    expect(alwaysStopped).toBe(true);
   });
 });
 

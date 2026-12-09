@@ -53,7 +53,7 @@
   white-space: pre-wrap;
   word-break: break-word;
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: var(--fs-md);
   max-height: 160px;
   overflow: auto;
 }
@@ -99,7 +99,8 @@
 }
 
 .ai-result > .ai-overlay {
-  max-height: inherit;
+  /* Its own bound (min(65vh, 520px)) stays: the card shrinks to the room
+     its placement gives (.ai-result's max-height) and never grows past it. */
   flex: 0 1 auto;
 }
 
@@ -157,7 +158,7 @@
 
 .ai-overlay-error {
   color: var(--error);
-  font-size: 12.5px;
+  font-size: var(--fs-md);
   overflow-wrap: anywhere;
 }
 
@@ -181,7 +182,7 @@
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   font-family: var(--mono);
-  font-size: 12.5px;
+  font-size: var(--fs-md);
   line-height: 1.55;
 }
 
@@ -203,16 +204,6 @@
   gap: 16px;
 }
 
-.ai-privacy-callout {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-}
-
-.ai-privacy-callout p {
-  margin: 4px 0 0;
-}
-
 .ai-settings-block {
   display: flex;
   flex-direction: column;
@@ -226,38 +217,16 @@
   gap: 8px;
   flex-wrap: wrap;
 }
-
-.ai-provider-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-  gap: 8px;
+/* The heading's own top margin goes to the row, so its button lines up. */
+.ai-settings-head {
+  margin-top: 22px;
 }
-
-.ai-provider-card {
-  padding: 8px 10px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  background: var(--card);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.ai-provider-card.is-ready {
-  border-color: color-mix(in srgb, var(--done) 45%, var(--line-2));
-}
-
-.ai-provider-name {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 12.5px;
-  font-weight: 500;
+.ai-settings-head > .settings-group {
+  margin: 0;
 }
 
 .ai-badge {
-  font-size: 11px;
+  font-size: var(--fs-sm);
   padding: 1px 6px;
   border-radius: 999px;
   white-space: nowrap;
@@ -302,34 +271,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 13px;
-}
-
-.ai-task-controls {
-  display: grid;
-  grid-template-columns: minmax(160px, 1fr) minmax(180px, 1.3fr);
-  gap: 8px;
-}
-
-.ai-task-controls select,
-.ai-task-controls input {
-  padding: 5px 8px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  background: var(--field);
-  color: var(--fg);
-  font-size: 12.5px;
-}
-
-.ai-field-error {
-  color: var(--error);
-  font-size: 12px;
-}
-
-.ai-cache-scopes {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  font-size: var(--fs-base);
 }
 
 .ai-cache-machine {
@@ -346,14 +288,6 @@
   display: flex;
   align-items: center;
   gap: 8px;
-}
-
-.ai-cache-scope-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 4px 6px;
-  border-top: 1px solid var(--line);
 }
 
 .ai-usage-kpis {
@@ -373,7 +307,7 @@
 }
 
 .ai-kpi strong {
-  font-size: 16px;
+  font-size: var(--fs-xl);
 }
 
 .ai-usage-table {
@@ -386,21 +320,6 @@
   text-align: left;
   padding: 5px 8px;
   border-bottom: 1px solid var(--line);
-}
-
-/* Conversation agent message hover action */
-.conv-agent-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 4px;
-  margin-top: 4px;
-  opacity: 0;
-  transition: opacity 0.12s ease;
-}
-
-.conv-agent:hover .conv-agent-actions,
-.conv-agent:focus-within .conv-agent-actions {
-  opacity: 1;
 }
 
 /* Git DiffPane hunk-by-hunk & batch review */
@@ -435,38 +354,40 @@
   opacity: 1;
 }
 
-.ai-hunk-glyph {
-  display: inline-flex;
+/* A hunk's header row (DiffReview.tsx HunkHeaders): a view zone of its own
+   above the hunk, so its chip covers no code. Monaco sets the zone's node's
+   display and size; .ai-hunk-row inside lays the chip out within that
+   height. The zone is as wide as the longest line; the chip stays at its
+   start. */
+.ai-hunk-head {
+  /* Above the editor's text layer, which spans the zones' rows too: the
+     chip takes the pointer (as .ai-viewzone-host). */
+  pointer-events: auto;
+  z-index: 5;
+}
+
+.ai-hunk-row {
+  display: flex;
   align-items: center;
-  justify-content: center;
-  cursor: pointer;
-}
-
-.ai-hunk-glyph::before {
-  content: '✦';
-  font-size: 11px;
-  color: var(--accent);
-}
-
-.ai-hunk-glyph.has-summary::before {
-  color: var(--done);
-}
-
-.ai-hunk-glyph.is-unavail::before {
-  color: var(--fg-mute);
+  height: 100%;
+  box-sizing: border-box;
+  padding: 2px 8px 2px 4px;
 }
 
 .ai-hunk-chip {
-  font-size: 11px;
-  line-height: 1.2;
-  padding: 2px 7px;
+  flex: none;
+  height: 100%;
+  min-height: 0;
+  box-sizing: border-box;
+  font-size: var(--fs-sm);
+  line-height: 1;
+  padding: 0 8px;
   border-radius: 999px;
   border: 1px solid var(--line-2);
   background: var(--bg-1);
   color: var(--fg);
   cursor: pointer;
   white-space: nowrap;
-  box-shadow: 0 2px 6px var(--shadow);
 }
 
 .ai-hunk-chip:hover:not(:disabled) {
@@ -514,7 +435,7 @@
   color: var(--ds-color-foreground);
   box-shadow: 0 1px 4px var(--shadow);
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans CJK SC', sans-serif;
-  font-size: 12.5px;
+  font-size: var(--fs-md);
   line-height: 1.5;
   letter-spacing: normal;
   white-space: normal;
@@ -558,10 +479,18 @@
   flex: 0 1 auto;
 }
 
+/* The provider and model that wrote an explanation ("OpenAI · gpt-4.1-mini"):
+   beside a card's badge, in the batch drawer's header. */
+.ai-review-source {
+  min-width: 0;
+  flex: 0 1 auto;
+  font-size: var(--fs-sm);
+}
+
 .ai-review-card-body {
   min-width: 0;
   line-height: 1.45;
-  font-size: 12.5px;
+  font-size: var(--fs-md);
 }
 
 /* The batch drawer's "n cached · Clear". */
@@ -574,7 +503,8 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Markdown in review cards wraps; its code blocks and tables scroll sideways. */
+/* Markdown in review cards wraps; its code blocks scroll sideways, its
+   tables wrap as everywhere (markdown.css). */
 .ai-review-card-body .markdown {
   white-space: normal;
   overflow-wrap: anywhere;
@@ -595,23 +525,7 @@
   white-space: break-spaces;
 }
 
-.ai-review-card-body .markdown table {
-  display: block;
-  max-width: 100%;
-  overflow-x: auto;
-}
-
-/* Local engines & pinned model manager */
-.ai-engine-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 16px;
-  padding: 6px 10px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  background: var(--card);
-}
-
+/* Local models (LocalModels.tsx) */
 .ai-model-list {
   display: flex;
   flex-direction: column;
@@ -633,12 +547,6 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-
-.ai-model-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
 }
 
 .ai-model-progress-row {
@@ -762,9 +670,12 @@
 
 .ai-dictation-meter-fill {
   display: block;
+  width: 100%;
   height: 100%;
   background: var(--accent);
-  transition: width 0.08s linear;
+  transform-origin: left center;
+  will-change: transform;
+  transition: transform 0.08s linear;
 }
 
 .ai-dictation-target {
@@ -774,6 +685,14 @@
   min-width: 0;
   color: var(--fg-dim);
   font-size: var(--fs-sm);
+}
+
+/* How push-to-talk's key pauses ("Release ⌥ to pause"): one line of the
+   head, cut short before the target's label is, so neither row grows. */
+.ai-dictation-hint {
+  flex: 0 1000 auto;
+  min-width: 0;
+  white-space: nowrap;
 }
 
 .ai-dictation-target .lucide {
@@ -824,13 +743,20 @@
   border-top: 1px solid var(--line);
 }
 
+/* Buttons keep their labels on one line (a CJK label would otherwise break
+   between characters as the row fills). */
+.ai-dictation-foot > button {
+  flex: none;
+  white-space: nowrap;
+}
+
 .ai-dictation-foot kbd {
   margin-left: 4px;
   padding: 0 4px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
   font: inherit;
-  font-size: 0.85em;
+  font-size: var(--fs-xs);
   line-height: 1.35;
   opacity: 0.75;
 }
@@ -846,6 +772,17 @@
   gap: 6px;
 }
 
+.ai-habits-list li {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.ai-habit-text {
+  flex: 1;
+  min-width: 0;
+}
+
 .ai-habits-list {
   flex-basis: 100%;
   display: flex;
@@ -856,4 +793,92 @@
   padding-left: 1.5em;
   overflow: auto;
   overflow-wrap: anywhere;
+}
+
+.ai-isolation-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--card);
+  font-weight: 400;
+  vertical-align: middle;
+}
+
+/* ---- Settings › AI Assistant: statistics and review cache ---- */
+/* The period every statistic of the tab counts. */
+.ai-stats-range {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0 4px;
+}
+.ai-stats-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+.ai-stats-hint {
+  color: var(--warning);
+}
+/* What keeps a task from running, under its model. */
+.ai-task-why {
+  color: var(--warning);
+}
+/* The latency buckets as bars: each column as high as its count. */
+.ai-latency {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  align-items: end;
+  gap: 6px;
+  height: 7rem;
+  padding-top: 4px;
+}
+.ai-latency-col {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: stretch;
+  gap: 4px;
+  height: 100%;
+  min-width: 0;
+}
+.ai-latency-bar {
+  min-height: 2px;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  background: var(--accent);
+}
+.ai-latency-label {
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Cached explanations: machine › repository › file, each with its size and
+   a Clear button at the end of its row. */
+.ai-cache-tree {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ai-cache-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ai-cache-row > .ellipsis {
+  flex: 1;
+  min-width: 0;
+}
+.ai-cache-repo {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 12px;
+}
+.ai-cache-file {
+  padding-left: 12px;
 }

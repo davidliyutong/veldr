@@ -1,0 +1,9 @@
+{
+  // The tests and their rigs. They import the hub's modules (../backend) and
+  // the Cloud's (../cloud/src), which use Node's types: those of the backend's
+  // own installation, the one the modules they import resolve against.
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "types": ["vite/client", "../backend/node_modules/@types/node"] },
+  "include": ["src/__tests__"],
+  "exclude": []
+}

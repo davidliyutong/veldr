@@ -1,0 +1,113 @@
+// The renderer's i18n runtime: dynamically imports only the active locale
+// bundle (`en.ts` or `zh-CN.ts`) so the inactive language stays out of the
+// startup bundle and is never parsed. `vite.config.ts` aliases
+// `src/i18n/index.ts` here for the UI's build, while the desktop shell (Node)
+// and unit tests keep the synchronous `src/i18n/index.ts` entry.
+
+import type { MessageKey, Messages } from './en';
+
+export type Locale = 'en' | 'zh-CN';
+
+export const locales: { id: Locale; label: string }[] = [
+  { id: 'en', label: 'English' },
+  { id: 'zh-CN', label: '简体中文' },
+];
+
+const SUPPORTED: Record<Locale, true> = { en: true, 'zh-CN': true };
+
+const loaders: Record<Locale, () => Promise<Messages>> = {
+  en: () => import('./en').then((m) => m.en),
+  'zh-CN': () => import('./zh-CN').then((m) => m.zhCN),
+};
+
+const dicts: Partial<Record<Locale, Messages>> = {};
+const inflight = new Map<Locale, Promise<Messages>>();
+
+export function detectLocale(saved: string | null, languages: readonly string[]): Locale {
+  if (saved && saved in SUPPORTED) return saved as Locale;
+  for (const l of languages) {
+    const x = l.toLowerCase();
+    if (x.startsWith('zh')) return 'zh-CN';
+    if (x.startsWith('en')) return 'en';
+  }
+  return 'en';
+}
+
+const browserLanguages = (): readonly string[] =>
+  typeof navigator === 'undefined' ? [] : navigator.languages?.length ? navigator.languages : [navigator.language];
+
+export let locale: Locale = detectLocale(null, browserLanguages());
+
+function fetchDict(l: Locale): Promise<Messages> {
+  const existing = dicts[l];
+  if (existing) return Promise.resolve(existing);
+  let p = inflight.get(l);
+  if (!p) {
+    p = loaders[l]()
+      .then((dict) => {
+        dicts[l] = dict;
+        inflight.delete(l);
+        return dict;
+      })
+      .catch((err) => {
+        inflight.delete(l);
+        throw err;
+      });
+    inflight.set(l, p);
+  }
+  return p;
+}
+
+/** Loads the active locale chunk dynamically and activates it before first paint. */
+export async function loadLocale(setting: string): Promise<Locale> {
+  const target = detectLocale(setting === 'auto' ? null : setting, browserLanguages());
+  locale = target;
+  if (typeof document !== 'undefined') document.documentElement.lang = target;
+  try {
+    await fetchDict(target);
+  } catch {
+    if (target !== 'en') {
+      locale = 'en';
+      await fetchDict('en').catch(() => undefined);
+    }
+  }
+  return locale;
+}
+
+/** Updates the active locale synchronously and triggers loading its chunk if absent. */
+export function setLocale(setting: string) {
+  const target = detectLocale(setting === 'auto' ? null : setting, browserLanguages());
+  locale = target;
+  if (typeof document !== 'undefined') document.documentElement.lang = target;
+  if (!dicts[target]) void fetchDict(target).catch(() => undefined);
+}
+
+export function t(key: MessageKey, vars?: Record<string, string | number>): string {
+  return translate(locale, key, vars);
+}
+
+export function translate(l: Locale, key: MessageKey, vars?: Record<string, string | number>): string {
+  const dict = dicts[l] ?? dicts.en;
+  let s: string = dict?.[key] ?? dicts.en?.[key] ?? key;
+  if (vars) for (const [k, v] of Object.entries(vars)) s = s.split(`{${k}}`).join(String(v));
+  return s;
+}
+
+export function hasMessage(key: string): key is MessageKey {
+  const dict = dicts[locale] ?? dicts.en;
+  return !!dict && key in dict;
+}
+
+/** Returns which locale bundles have been dynamically loaded (for tests). */
+export function loadedLocales(): Locale[] {
+  return Object.keys(dicts) as Locale[];
+}
+
+/** Resets loaded locale cache (for tests). */
+export function resetRendererI18nForTests() {
+  for (const k of Object.keys(dicts) as Locale[]) delete dicts[k];
+  inflight.clear();
+  locale = detectLocale(null, browserLanguages());
+}
+
+export type { MessageKey };

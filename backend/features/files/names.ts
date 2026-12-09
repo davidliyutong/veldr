@@ -1,23 +1,14 @@
 // Names and paths of transfers: the names uploads get on a machine, the
 // paths of a download and the name of its archive. Paths on machines are
-// POSIX (node:path's posix), cleaned as Go's path.Clean does.
+// POSIX (node:path's posix).
 import { randomBytes } from 'node:crypto';
 import { posix } from 'node:path';
 
-/** p cleaned as Go's path.Clean: no ".", "..", repeated or trailing "/";
- * "." for an empty path. */
+/** p normalized without a trailing "/": no ".", "..", repeated or
+ * trailing "/"; "." for an empty path. */
 export function cleanPath(p: string): string {
-  if (p === '') return '.';
   const n = posix.normalize(p);
   return n.length > 1 && n.endsWith('/') ? n.slice(0, -1) : n;
-}
-
-/** The last element of p as Go's path.Base names it: "." for an empty
- * path, "/" for the root. */
-export function baseName(p: string): string {
-  if (p === '') return '.';
-  const t = p.replace(/\/+$/, '');
-  return t === '' ? '/' : t.slice(t.lastIndexOf('/') + 1);
 }
 
 /** Bounds the paths of one download (the agent's limit). */
@@ -43,11 +34,11 @@ export function archiveName(paths: readonly string[]): string {
     dir = posix.dirname(paths[0]);
     for (const p of paths.slice(1)) while (dir !== '/' && !p.startsWith(dir + '/')) dir = posix.dirname(dir);
   }
-  const base = baseName(dir);
-  return base !== '/' && base !== '.' ? `${base}.zip` : 'download.zip';
+  const base = posix.basename(dir);
+  return base ? `${base}.zip` : 'download.zip';
 }
 
-/** The local time as Go writes "20060102-150405". */
+/** The local time as YYYYMMDD-hhmmss. */
 function stamp(t: Date): string {
   const d2 = (n: number) => String(n).padStart(2, '0');
   return `${t.getFullYear()}${d2(t.getMonth() + 1)}${d2(t.getDate())}-${d2(t.getHours())}${d2(t.getMinutes())}${d2(t.getSeconds())}`;
@@ -57,7 +48,8 @@ function stamp(t: Date): string {
  * directory: several clipboard images are all called "image.png", so a
  * time alone would let one overwrite another. */
 export function uploadName(original: string, now: Date): string {
-  let base = baseName(original)
+  let base = posix
+    .basename(original)
     .replace(/[^A-Za-z0-9._-]+/g, '_')
     .replace(/^[._]+|[._]+$/g, '');
   if (base === '') base = 'upload';
@@ -65,11 +57,8 @@ export function uploadName(original: string, now: Date): string {
   return `${stamp(now)}-${randomBytes(4).toString('hex')}-${base}`;
 }
 
-/** Control characters (Go's unicode.IsControl): C0, DEL and C1. */
-const CONTROL = /[\u0000-\u001f\u007f-\u009f]/g;
-/** White space at either end (Go's strings.TrimSpace). */
-const EDGE_SPACE =
-  /^[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+/** Control characters: C0, DEL and C1. */
+const CONTROL = /\p{Cc}/gu;
 /** Bounds a name kept in a directory the user chose. */
 const MAX_KEPT = 200;
 
@@ -77,8 +66,8 @@ const MAX_KEPT = 200;
  * without control characters (at most MAX_KEPT bytes, keeping the end), or
  * "upload". */
 export function keptName(original: string): string {
-  let base = baseName(original).replace(CONTROL, '').replace(EDGE_SPACE, '');
-  if (base === '.' || base === '..' || base === '/' || base === '') base = 'upload';
+  let base = posix.basename(original).replace(CONTROL, '').trim();
+  if (base === '.' || base === '..' || base === '') base = 'upload';
   let chars = [...base];
   while (Buffer.byteLength(base) > MAX_KEPT) {
     chars = chars.slice(1);

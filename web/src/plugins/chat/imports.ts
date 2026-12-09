@@ -21,6 +21,7 @@ import { chatAdapter } from '../../conversation/kinds';
 import { t } from '../../i18n';
 import { useSettings } from '../../settings';
 import { useStore } from '../../state/store';
+import { ChatImportService, serviceRegistry, type ChatImportApi } from '../platform';
 import { ChatFailure, chatApi, isChatProviderEnabled, reasonText } from './api';
 import { chatWorkspaceFor, openChat, reportChatVault } from './ops';
 import type { ChatState, Session } from './protocol';
@@ -60,6 +61,8 @@ export interface PastSession {
   updated?: number;
   /** The chat that has it. */
   chat?: string;
+  /** The user hid it from their list. */
+  hidden?: boolean;
 }
 
 function pastSession(s: Session, cwd: string): PastSession {
@@ -68,6 +71,7 @@ function pastSession(s: Session, cwd: string): PastSession {
   const updated = s.updatedAt ? Date.parse(s.updatedAt) : NaN;
   if (Number.isFinite(updated) && updated > 0) out.updated = updated;
   if (s.chat) out.chat = s.chat;
+  if (s.hidden) out.hidden = true;
   return out;
 }
 
@@ -82,10 +86,10 @@ export async function chatSessions(
   cwd: string,
   cursor?: string,
   o?: { refresh?: boolean; signal?: AbortSignal },
-): Promise<{ sessions: PastSession[]; next?: string }> {
+): Promise<{ sessions: PastSession[]; next?: string; hides: boolean }> {
   const page = await chatApi.sessions(m, kind, cwd, cursor, o);
   const sessions = page.sessions.map((s) => pastSession(s, cwd));
-  return page.nextCursor ? { sessions, next: page.nextCursor } : { sessions };
+  return page.nextCursor ? { sessions, next: page.nextCursor, hides: page.hides } : { sessions, hides: page.hides };
 }
 
 /** Imports under way, by machine and session: a second ask while one is
@@ -195,3 +199,9 @@ export async function importSession(m: string, target: ImportTarget, from?: stri
     importing.delete(key);
   }
 }
+
+export const chatImportApi: ChatImportApi = {
+  importSession,
+};
+
+serviceRegistry.provide(ChatImportService, chatImportApi);

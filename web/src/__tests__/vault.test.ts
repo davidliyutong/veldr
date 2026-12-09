@@ -15,7 +15,9 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { useStore } from '../state/store';
 import { useDialog } from '../dialog';
+import { isItem, useMenu } from '../contextMenu';
 import { t } from '../i18n';
+import { inPanel } from './inPanel';
 import { VaultPanel, passStrength } from '../plugins/vault/VaultPanel';
 import { VaultApprovals } from '../plugins/vault/Approvals';
 import { SetupGuide } from '../plugins/vault/SetupGuide';
@@ -75,6 +77,8 @@ describe('vault', () => {
   }>;
 
   beforeEach(async () => {
+    // The panel's tab and the log's filters are remembered: each test starts afresh.
+    localStorage.clear();
     calls = [];
     status = { mode: 'passphrase', locked: false };
     hold = undefined;
@@ -148,14 +152,14 @@ describe('vault', () => {
   };
 
   it('lists variables without values; behind the gate reveals one after confirming', async () => {
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     const names = [...host.querySelectorAll<HTMLElement>('.vault-row')].map((r) => r.dataset.name);
     expect(names).toEqual(['GITHUB_TOKEN', 'DB_PASS']);
     expect(host.textContent).not.toContain('ghp_secret');
     expect(host.textContent).toContain(t('vault.injectOnly.badge'));
-    expect(host.querySelector('.vault-access.all')).not.toBeNull();
-    expect(host.querySelector('.vault-access.ask')).not.toBeNull();
+    expect(host.querySelector('.vault-access[data-access="all"]')).not.toBeNull();
+    expect(host.querySelector('.vault-access[data-access="ask"]')).not.toBeNull();
     // Without a session nothing can be revealed, edited or added.
     expect(host.querySelector<HTMLButtonElement>('[data-action="reveal"]')!.disabled).toBe(true);
     expect(host.querySelector<HTMLButtonElement>('[data-action="edit"]')!.disabled).toBe(true);
@@ -188,7 +192,7 @@ describe('vault', () => {
       order: ['local', 'gpu'],
       machines: { local: { label: 'Local', kind: 'local' }, gpu: { label: 'GPU box' } } as never,
     });
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await unlock();
     await act(async () =>
@@ -227,7 +231,7 @@ describe('vault', () => {
   });
 
   it('renames a variable and saves what else changed in one call', async () => {
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await unlock();
     await act(async () => host.querySelector<HTMLButtonElement>('[data-name="DB_PASS"] [data-action="edit"]')!.click());
@@ -256,7 +260,7 @@ describe('vault', () => {
 
   it('says why the vault did not load, and loads it again on retry', async () => {
     listError = { code: 503, error: 'version' };
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     expect(host.querySelector('[data-error="version"]')?.textContent).toContain(t('vault.error.version'));
     listError = { code: 503, error: 'invalid' };
@@ -282,7 +286,7 @@ describe('vault', () => {
 
   it('loads the requests and the vault again when the connection to the hub comes back', async () => {
     useStore.setState({ connected: true });
-    await act(async () => root.render(createElement('div', null, createElement(VaultPanel), createElement(VaultApprovals))));
+    await act(async () => root.render(createElement('div', null, inPanel(VaultPanel), createElement(VaultApprovals))));
     await flush();
     await unlock();
     expect(useVault.getState().session).toBe(true);
@@ -326,7 +330,7 @@ describe('vault', () => {
   });
 
   it('tells a check that waits for another from wrong passphrases', async () => {
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     sessionError = { code: 429, error: 'busy' };
     await unlock();
@@ -343,7 +347,7 @@ describe('vault', () => {
   });
 
   it('shows no auto-lock countdown or time of its own in the session bar', async () => {
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await unlock();
     const bar = host.querySelector<HTMLElement>('.vault-session')!;
@@ -357,7 +361,7 @@ describe('vault', () => {
 
   it('creates the passphrase of a new vault', async () => {
     status = { mode: '', locked: false, setup: true };
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     expect(host.querySelector('.vault-gate')?.textContent).toContain(t('vault.gate.create.title'));
     const [pass, repeat] = [...host.querySelectorAll<HTMLInputElement>('.vault-gate input[type="password"]')];
@@ -395,7 +399,7 @@ describe('vault', () => {
 
   it('cannot reveal or answer when view only', async () => {
     useStore.setState({ viewOnly: true });
-    await act(async () => root.render(createElement('div', null, createElement(VaultPanel), createElement(VaultApprovals))));
+    await act(async () => root.render(createElement('div', null, inPanel(VaultPanel), createElement(VaultApprovals))));
     await flush();
     expect(host.querySelector<HTMLButtonElement>('[data-action="reveal"]')!.disabled).toBe(true);
     act(() => vaultMessage('m1', { type: 'request', request: { id: 'r1', m: 'm1', tool: 'get', names: ['X'], created: '', expires: '' } }));
@@ -461,9 +465,9 @@ describe('vault', () => {
         result: 'allowed',
       },
     ];
-    await act(async () => root.render(createElement('div', null, createElement(VaultPanel), createElement(VaultApprovals))));
+    await act(async () => root.render(createElement('div', null, inPanel(VaultPanel), createElement(VaultApprovals))));
     await flush();
-    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-tab="log"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="log"]')!.click());
     // Without a session the log is not asked for: the hub shows it to a
     // session only.
     expect(calls.some((c) => c.url === '/api/p/vault/log')).toBe(false);
@@ -479,7 +483,18 @@ describe('vault', () => {
     expect(entries[0].textContent).toContain(t('vault.result.revealed'));
     expect(entries[1].textContent).toContain(t('vault.log.count', { count: 3 }));
     expect(entries[2].textContent).toContain('/srv/app');
-    expect(entries[2].querySelector('.vault-entry-process')?.textContent).toBe('veldr-mcp (4242) ← claude (4200)');
+    expect(entries[2].querySelector('[data-process]')?.textContent).toBe('veldr-mcp (4242) ← claude (4200)');
+    // The machine opens its settings; a name shows its variable on the
+    // Variables tab, found by its name; an entry's menu filters by its machine.
+    await act(async () => [...entries[2].querySelectorAll<HTMLButtonElement>('.vault-entry-who button.link')][0]!.click());
+    expect(useStore.getState().settingsTab?.view).toEqual({ machine: 'm1' });
+    await act(async () => void entries[1].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(items.map((i) => i.label)).toEqual([t('vault.log.copyNames'), t('vault.log.copyEntry'), t('vault.log.onlyMachine')]);
+    await act(async () => entries[2].querySelector<HTMLButtonElement>('.vault-entry-names button.link')!.click());
+    expect(host.querySelector('[role="tab"][data-value="variables"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(host.querySelector<HTMLInputElement>('.vault-search input')?.value).toBe('A');
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="log"]')!.click());
     // Pages are a choice of the machine filter.
     const filter = host.querySelector<HTMLButtonElement>(`.picker-button[aria-label="${t('vault.log.machine')}"]`)!;
     expect(filter.textContent).toBe(t('vault.log.allMachines'));
@@ -499,7 +514,7 @@ describe('vault', () => {
   it('copies a variable’s name, not its value, without a session', async () => {
     const writeText = vi.fn(async () => undefined);
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     const button = host.querySelector<HTMLButtonElement>('[data-name="GITHUB_TOKEN"] .vault-row-head [data-action="copy-name"]')!;
     expect(button.getAttribute('aria-label')).toBe(t('vault.copyName'));
@@ -535,24 +550,26 @@ describe('vault', () => {
     expect(setupSnippets({ home: '/home/a b' }).claude).toContain("'/home/a b/.veldr/bin/veldr-mcp'");
   });
 
-  it('maps overloaded server error codes to distinct localized messages', () => {
-    expect(errorText(new VaultError('busy', 'another passphrase is being checked'))).toBe(t('vault.error.busy'));
-    expect(errorText(new VaultError('busy', 'another file is being encrypted or read; try again in a moment'))).toBe(
-      t('vault.error.file_busy'),
-    );
-    expect(errorText(new VaultError('full', 'too many variables'))).toBe(t('vault.error.full'));
-    expect(errorText(new VaultError('full', 'too many groups'))).toBe(t('vault.error.full_groups'));
-    expect(errorText(new VaultError('full', 'too many presets'))).toBe(t('vault.error.full_presets'));
-    expect(errorText(new VaultError('full', 'too many workspace links'))).toBe(t('vault.error.full_links'));
-    expect(errorText(new VaultError('not_found', 'no such variable'))).toBe(t('vault.error.not_found'));
-    expect(errorText(new VaultError('not_found', 'no such group'))).toBe(t('vault.error.group_not_found'));
-    expect(errorText(new VaultError('not_found', 'no such preset'))).toBe(t('vault.error.preset_not_found'));
-    expect(errorText(new VaultError('not_found', 'no such authenticator'))).toBe(t('vault.error.authenticator_not_found'));
-    expect(errorText(new VaultError('not_found', 'no such exemption'))).toBe(t('vault.error.exemption_not_found'));
-    expect(errorText(new VaultError('not_found', 'no such request (answered or expired)'))).toBe(t('vault.error.request_not_found'));
-    expect(errorText(new VaultError('exists', 'a variable of that name exists'))).toBe(t('vault.error.exists'));
-    expect(errorText(new VaultError('exists', 'a group of that name exists'))).toBe(t('vault.error.group_exists'));
-    expect(errorText(new VaultError('exists', 'a preset of that name exists'))).toBe(t('vault.error.preset_exists'));
+  it('maps overloaded server error codes to distinct localized messages by their subject', () => {
+    const e = (code: string, subject?: string) => new VaultError(code, 'the hub’s words', undefined, subject);
+    expect(errorText(e('busy'))).toBe(t('vault.error.busy'));
+    expect(errorText(e('busy', 'file'))).toBe(t('vault.error.file_busy'));
+    expect(errorText(e('full'))).toBe(t('vault.error.full'));
+    expect(errorText(e('full', 'group'))).toBe(t('vault.error.full_groups'));
+    expect(errorText(e('full', 'preset'))).toBe(t('vault.error.full_presets'));
+    expect(errorText(e('full', 'workspace_link'))).toBe(t('vault.error.full_links'));
+    expect(errorText(e('not_found'))).toBe(t('vault.error.not_found'));
+    expect(errorText(e('not_found', 'group'))).toBe(t('vault.error.group_not_found'));
+    expect(errorText(e('not_found', 'preset'))).toBe(t('vault.error.preset_not_found'));
+    expect(errorText(e('not_found', 'authenticator'))).toBe(t('vault.error.authenticator_not_found'));
+    expect(errorText(e('not_found', 'exemption'))).toBe(t('vault.error.exemption_not_found'));
+    expect(errorText(e('not_found', 'request'))).toBe(t('vault.error.request_not_found'));
+    expect(errorText(e('exists'))).toBe(t('vault.error.exists'));
+    expect(errorText(e('exists', 'group'))).toBe(t('vault.error.group_exists'));
+    expect(errorText(e('exists', 'preset'))).toBe(t('vault.error.preset_exists'));
+    // The message says nothing: a subject the code has no text for is the code's.
+    expect(errorText(new VaultError('full', 'too many groups'))).toBe(t('vault.error.full'));
+    expect(errorText(e('exists', 'nonsense'))).toBe(t('vault.error.exists'));
   });
 
   it('prevents an earlier slow loadVault() from overwriting a newer loadVault()', async () => {
@@ -569,5 +586,16 @@ describe('vault', () => {
     releaseFirst();
     await first;
     expect(useVault.getState().variables.map((v) => v.name)).toContain('NEW_VAR');
+  });
+
+  it('shows LoadingState while initial vault status is loading', async () => {
+    let release!: () => void;
+    hold = new Promise((r) => (release = r));
+    useVault.setState({ status: undefined, error: undefined });
+    await act(async () => root.render(inPanel(VaultPanel)));
+    expect(host.querySelector('.ui-loading')).not.toBeNull();
+    hold = undefined;
+    release();
+    await flush();
   });
 });

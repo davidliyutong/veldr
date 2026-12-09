@@ -11,6 +11,21 @@ const FENCE = /^ {0,3}(`{3,}|~{3,})([^\r]*)\r?$/;
 const DETAILS_OPEN = /<details(?:\s[^>]*)?>/gi;
 const DETAILS_CLOSE = /<\/details\s*>/gi;
 
+/** A fence's opening and closing lines, inside list items and quotes too. */
+const OPEN_FENCE = /^[ \t>]*(`{3,}|~{3,})/;
+const CLOSE_FENCE = /^[ \t>]*(`{3,}|~{3,})[ \t]*$/;
+
+/** Whether the Markdown source of a code block is a fenced block not closed
+ * yet: text still arriving that has not reached its closing fence. */
+export function isOpenFence(segment: string): boolean {
+  const lines = segment.split(/\r?\n/);
+  const open = OPEN_FENCE.exec(lines[0]);
+  if (!open) return false;
+  if (lines.length < 2) return true;
+  const close = CLOSE_FENCE.exec(lines[lines.length - 1]);
+  return !(close && close[1][0] === open[1][0] && close[1].length >= open[1].length);
+}
+
 /** Updates the unclosed HTML comment state across a line, ignoring `<!--`
  * inside inline code spans when outside an already-open comment. */
 function trackComment(line: string, inComment: boolean): boolean {

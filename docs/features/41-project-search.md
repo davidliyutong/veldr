@@ -1,53 +1,35 @@
 # 41 · Project Search
 
+A **Search** panel in the right sidebar, as VS Code's search view, over the folder of the focused pane on its machine.
+
 ## Context
 
-Finding where a name is used across a project otherwise takes a VS Code pane or `grep -rn` in a terminal; the file explorer ([28](28-file-explorer.md)) filters names, not contents. The files are on remote machines, so the search runs there and only its result crosses the ssh link.
+The files are on remote machines, so the search runs there and only its result crosses the ssh link. The walker runs in the node, which serves every hub's terminals on one thread. A search needs `operate`: a viewer only observes ([08](08-web-access-and-security.md)).
 
-## Goals / non-goals
+## Decisions
 
-- A **Search** panel in the right sidebar, as VS Code's search view: Match Case, Match Whole Word, regular expressions, include and exclude globs, results by file opening at the match; the folder follows the focused pane, as the explorer's and the Git panel's do, or is typed in.
-- Fast with ripgrep, working without it; bounded in time, matches and result size; never writing on the machine.
-- Non-goals: replacing across files, searching file names, indexing, several machines at once, multi-line matches.
+### ripgrep when the machine has it, a walker otherwise
 
-## Design
+ripgrep runs when it is on the agent's `PATH` or shipped by a code-server the agent installed; otherwise a walker of our own gives the same result shape, saying so in the status line (it honors only the top-level `.gitignore`). Rejected: downloading ripgrep to machines (another pinned artifact per platform for a tool many machines have) and `grep -rn` or `git grep` (`grep` differs between GNU and BSD and has no structured output; `git grep` searches only repositories).
 
-Plugin `search`: `web/src/plugins/search`, `backend/features/search/hub.ts` (`POST /api/m/{id}/p/search/search`, [reference.md](../reference.md#plugins)), `backend/features/search/machine.ts` and `machine/`.
+### No option from the request or the machine
 
-### Machine side
+ripgrep runs without a shell, with the query after `--` and globs as `--glob=<value>`, and without a configuration file (`--no-config`, `RIPGREP_CONFIG_PATH` removed), so no preprocessor (`--pre`) or other option comes from the request or the machine (`machine/rg.ts`).
 
-The action `search` checks its parameters (`dir` expanded as the explorer's paths are) and runs one of two engines with the same result shape:
+### Linear-time matching in the walker
 
-- **ripgrep** (`machine/rg.ts`): `rg` on the agent's `PATH`, else the copy a code-server the agent installed ships. It runs with `--json --no-config`, the query after `--`, globs as `--glob=<value>`, in a session of its own whose process group is killed when the search ends; it respects ignore files, skips binary files and follows no links.
-- **The walker** (`machine/walk.ts`) otherwise: regular files up to a size limit, opened without blocking, binary ones skipped, no links followed; the query is a regular expression in RE2's syntax (re2js; ripgrep's own engine is of the same family: no backreferences or lookaround, which are refused as `bad_regex`) or quoted text, matched in time linear in the text, as are the include and exclude globs, so no query or pattern can stall the node; only the top-level `.gitignore` is honored.
+The walker matches queries and globs with RE2's syntax (re2js), in time linear in the text, so no viewer's query or pattern can hold the node's thread; backreferences and lookaround, which RE2 lacks as ripgrep's engine does, are refused as `bad_regex`.
 
-Both skip version control folders and `node_modules` and read globs alike (`machine/glob.ts`). A result lists files by path with their matching lines, a bounded preview and match ranges in UTF-16 code units, as Monaco counts them (`machine/excerpt.ts`). A search stops at `maxResults` matches, a time limit or (the walker) a number of files, answering what it found with `truncated`, `reason` and the `engine` that ran. Searches per machine are limited (`busy` beyond); closing the hub's stream stops one.
+### Bounded, not streamed
 
-The hub's route only reads: it is not mutating, so viewers search too and nothing is audited. A search the machine does not answer in time is `504 timeout`.
+A search stops at a number of matches, a time limit or (the walker) a number of files and answers what it found marked incomplete; a bounded JSON result arrives within the search's time, so streaming was rejected. Searches per machine are limited, and closing the hub's stream stops one.
 
-### Web UI
+### Non-goals
 
-`SearchPanel.tsx` searches after a pause in typing, at once on Enter, and each new search aborts the one in flight (`state.ts`), so only the last answer is shown. The folder comes from the explorer's `followedDir` and `recentDirectory`. Results are windowed tree rows (`components/tree/TreeRow`); the status line gives counts, why the search stopped early and the engine. Opening a line (`openMatch`) goes through `actions.openPath`, as a terminal's path does ([06](06-quick-look-and-files.md)): by default the explorer's editor at the line and column.
+Replacing across files, searching file names, indexing, several machines at once, multi-line matches.
 
-## Alternatives considered
+## Invariants
 
-- **`grep -rn` or `git grep`**: `grep` differs between GNU and BSD and has no structured output; `git grep` only searches repositories.
-- **Downloading ripgrep to machines**: another pinned artifact per platform for a tool many machines have; the walker covers the rest and says so.
-- **Streaming results**: a bounded JSON result arrives within the search's time.
-
-## Failure modes
-
-- No ripgrep: the walker runs and the status line says so (large files and nested `.gitignore` files are not taken into account).
-- A slow tree or too many matches: what was found is shown, marked incomplete.
-- A refused regular expression or glob (`bad_regex`, `bad_glob`), or a folder that is not there: the message is shown, nothing searched.
-- Machine offline or not answering, or too many searches: `offline`, `timeout` or `busy`, shown as messages.
-
-## Security
-
-A search reads what the agent's user can read and writes nothing. ripgrep runs without a shell, with the query and patterns as values, never options, and without a configuration file (`--no-config`, `RIPGREP_CONFIG_PATH` removed), so no preprocessor (`--pre`) or other option comes from the request or the machine. The walker, which runs in the node that serves the terminals, matches queries and globs with RE2 (re2js), in linear time: a viewer's search cannot hold its thread. See [SECURITY.md](../../SECURITY.md).
-
-## Testing
-
-- `backend/features/search/machine.test.ts`: the same searches with the walker and, where `rg` is installed, ripgrep; recorded `--json` output; globs, previews, limits, parameter checks; expressions and globs that backtrack catastrophically in JavaScript finish quickly in the walker, and backreferences and lookaround are refused.
-- `backend/features/search/search.test.ts`: the route, viewers, an offline machine, the timeout.
-- `web/src/__tests__/search.test.ts` (rows, params, the followed folder, aborting, opening a match); `filesEditor.test.ts` (the editor at the requested line).
+- A search reads what the agent's user can read and writes nothing; the route is not mutating, so nothing is audited but a refusal of the hub's state directory.
+- On the hub's own machine a search stays out of the hub's state directory as the file routes do: a folder there is refused below `admin`; a search above it always excludes the state directory (an administrator's, its secret files), ahead of the caller's own patterns, so the machine never reads it; a search where the hub cannot (the patterns leave no room, or a pattern cannot name the directory) is refused rather than filtered, as what the machine read would still show in whether it stopped early. The hub filters the answer again for hard links elsewhere.
+- Match ranges are in UTF-16 code units, as Monaco counts them (`machine/excerpt.ts`).

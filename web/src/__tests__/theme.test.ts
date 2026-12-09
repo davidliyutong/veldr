@@ -16,10 +16,8 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 const shell = vi.hoisted(() => ({ current: undefined as undefined | { materials?: readonly string[] } }));
-vi.mock('../shell', () => ({
-  get desktopShell() {
-    return shell.current;
-  },
+vi.mock('../host/desktop/bridge', () => ({
+  readDesktopShell: () => shell.current,
 }));
 
 import { usePrefs } from '../prefs';
@@ -95,6 +93,39 @@ describe('useThemeKind', () => {
     });
     expect(rootStyle.fontFamily).toBe('');
     expect(rootStyle.getPropertyValue('--mono')).toBe('');
+  });
+
+  it('registers the bundled faces when the UI font names the bundled family, as no computer has it installed', async () => {
+    const added: Array<{ family: string; weight?: string; style?: string }> = [];
+    class FakeFace {
+      constructor(
+        readonly family: string,
+        readonly source: string,
+        readonly desc: { weight?: string; style?: string } = {},
+      ) {}
+      load() {
+        return Promise.resolve(this);
+      }
+    }
+    vi.stubGlobal('FontFace', FakeFace);
+    Object.defineProperty(document, 'fonts', {
+      configurable: true,
+      value: { add: (f: FakeFace) => added.push({ family: f.family, ...f.desc }) },
+    });
+    try {
+      initAppearance();
+      await act(async () => usePrefs.getState().setPref('uiFontFamily', 'Inter'));
+      expect(added).toEqual([]);
+      await act(async () => usePrefs.getState().setPref('uiFontFamily', 'JetBrains Mono'));
+      expect(document.documentElement.style.fontFamily).toContain('JetBrains Mono');
+      expect(added.map((f) => `${f.family} ${f.weight} ${f.style}`).sort()).toEqual(
+        ['400 italic', '400 normal', '500 italic', '500 normal', '700 italic', '700 normal'].map((w) => `JetBrains Mono ${w}`),
+      );
+    } finally {
+      await act(async () => usePrefs.getState().setPref('uiFontFamily', ''));
+      delete (document as { fonts?: unknown }).fonts;
+      vi.unstubAllGlobals();
+    }
   });
 });
 
@@ -187,6 +218,22 @@ describe('window materials', () => {
     expect(placed.filter((sel) => !kept.includes(sel))).toEqual([]);
   });
 
+  // Under a material, one element with a backdrop filter anywhere in a
+  // window makes Chromium on macOS composite the whole window without
+  // clearing its see-through parts between frames: scrolled terminals and
+  // panes leave ghosts of earlier frames and the material darkens.
+  it('use no backdrop filter', () => {
+    const files = fs
+      .readdirSync('src', { recursive: true })
+      .map((f) => f.replace(/\\/g, '/'))
+      .filter((f) => /\.(css|tsx?)$/.test(f) && !f.startsWith('__tests__/'));
+    expect(files.length).toBeGreaterThan(100);
+    const bad = files.filter((f) =>
+      /backdrop-filter\s*:|['"]backdrop-filter['"]|backdropFilter\s*[:=]/.test(fs.readFileSync(`src/${f}`, 'utf8')),
+    );
+    expect(bad).toEqual([]);
+  });
+
   // A float of its own (a portal) lies wherever its portal puts it, and
   // inside a see-through region (a status bar item's, a pane's) it would
   // take that region's films for its backgrounds. The root of each portal
@@ -201,6 +248,7 @@ describe('window materials', () => {
     const byFile: Record<string, string> = {
       'plugins/ai/BatchReview.tsx': 'its drawer (a variable) is .ai-overlay-backdrop, kept opaque',
       'plugins/ai/DiffReview.tsx': 'review cards portaled into Monaco view zones by renderCard: .ai-viewzone-card, kept opaque',
+      'ui/PanelActions.tsx': "a panel's actions put in its own header (PanelActions): no float, they take the header's look",
     };
     const sources = fs
       .readdirSync('src', { recursive: true })
@@ -227,6 +275,18 @@ describe('window materials', () => {
     }
     expect(portals).toBeGreaterThan(10);
     expect(bad).toEqual([]);
+  });
+
+  // On macOS the window's top strip drags the window: a float over it must
+  // say no-drag, or its buttons move the window instead (an AI result card
+  // grown over the tab bar). The result card keeps its own height bound.
+  it('stay clickable over the window drag strip', () => {
+    const app = fs.readFileSync('src/styles/app.css', 'utf8');
+    const rule = /:root\[data-titlebar='mac'\] :is\(([^)]*)\)\s*\{\s*-webkit-app-region:\s*no-drag;/.exec(app);
+    expect(rule?.[1].split(/,\s*/)).toEqual(expect.arrayContaining(['[data-float]', '.modal-backdrop', '.context-menu', '.picker']));
+    const ai = fs.readFileSync('src/plugins/ai/ai.css', 'utf8');
+    expect(/\.ai-result > \.ai-overlay\s*\{[^}]*max-height\s*:/.test(ai)).toBe(false);
+    expect(/\.ai-overlay\s*\{[^}]*max-height:\s*min\(65vh, 520px\)/.test(ai)).toBe(true);
   });
 
   it('mark the page and its terminals where the shell draws them', async () => {

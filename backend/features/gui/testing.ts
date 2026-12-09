@@ -71,6 +71,9 @@ export class FakeDisplay {
   video = false;
   /** The processes action shells knows. */
   procs: Array<{ pid: number; comm: string; display?: boolean }> = [];
+  /** Programs using the display: a display of another kind or GPU is
+   * pending while there are any (restart-display replaces it anyway). */
+  busy: Array<{ pid: number; comm: string }> = [];
 
   constructor(status: Partial<GUIStatus> = {}) {
     this.status = { supported: true, running: false, xvfb: '/usr/bin/Xvfb', display: ':20', xauthority: '/h/xauth', ...status };
@@ -91,8 +94,22 @@ export class FakeDisplay {
     }
     switch (action) {
       case 'start':
-        this.status = { ...this.status, running: true, kind: h.args?.[0] === 'xvfb' || !this.status.gpu_display ? 'xvfb' : 'xwayland' };
+      case 'restart-display': {
+        const kind = h.args?.[0] === 'xvfb' || !this.status.gpu_display ? 'xvfb' : 'xwayland';
+        const blocked = (h.args?.[2] ?? '').split(',');
+        const usable = (this.status.gpus ?? []).filter((g) => !blocked.includes(g.uuid)).sort((a, b) => a.minor - b.minor);
+        const gpu = kind === 'xwayland' ? (usable.find((g) => g.uuid === h.args?.[1]) ?? usable[0])?.uuid : undefined;
+        const { pending: _p, display_gpu: _g, ...rest } = this.status;
+        const same = this.status.running && this.status.kind === kind && this.status.display_gpu === gpu;
+        if (!same && this.status.running && this.busy.length && action === 'start') {
+          this.status = { ...this.status, pending: { kind, ...(gpu ? { gpu } : {}), procs: this.busy } };
+          break;
+        }
+        // The window manager of a display replaced ends.
+        if (!same && this.status.running) for (const a of this.attaches) if (!a.closed) a.end();
+        this.status = { ...rest, running: true, kind, ...(gpu ? { display_gpu: gpu } : {}) };
         break;
+      }
       case 'install':
         this.status = { ...this.status, xvfb: '/h/xvfb/Xvfb' };
         break;

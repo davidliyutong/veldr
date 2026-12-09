@@ -4,7 +4,9 @@
 // headers, per-item icons, descriptions and details, disabled items, an
 // optional row that creates what the query names, and single or multiple
 // choice (check boxes, select all shown, clear). Long lists stay fast:
-// only the rows in view are drawn (lib/windowed.ts).
+// only the rows in view are drawn (lib/windowed.ts). A row too narrow for
+// its text cuts the description first, the label only once that is gone;
+// a description may be cut at its start (a path, whose end tells it apart).
 //
 // Two forms: <Picker>, a button showing the current value(s) that opens
 // the list below it (where a <select> would be), and pick() / pickMany(),
@@ -32,6 +34,12 @@ export interface PickerItem<V extends string = string> {
   label: string;
   /** Muted text after the label (a branch's upstream, a path). */
   description?: string;
+  /** Cut a description too long at its start, keeping its end (a path's
+   * last folders), rather than at its end. */
+  clipStart?: boolean;
+  /** The row's tooltip (else, when the row is cut, its label and
+   * description in full). */
+  title?: string;
   /** A second line (a commit's subject). */
   detail?: string;
   icon?: ReactNode;
@@ -58,6 +66,8 @@ export interface PickerOptions<V extends string = string> {
   keepOrder?: boolean;
   /** The list's accessible name. */
   label?: string;
+  /** Context menu on a selectable item row. */
+  onItemContextMenu?(ev: React.MouseEvent, value: V): void;
 }
 
 // ---- rows ----
@@ -284,6 +294,7 @@ function PickerList<V extends string>(p: ListProps<V>) {
   };
   useDismiss(true, box, p.onCancel, p.owner);
 
+  const anchorKey = useRef<V | undefined>(undefined);
   const values = (set: Set<string>): V[] => {
     const inItems = p.items.filter((i) => set.has(i.value)).map((i) => i.value);
     return [...inItems, ...p.selected.filter((v) => !inItems.includes(v) && set.has(v))];
@@ -295,7 +306,7 @@ function PickerList<V extends string>(p: ListProps<V>) {
     p.onSelect(values(next));
   };
   const shown = rows.flatMap((r) => (r.kind === 'item' && !r.item.disabled ? [r.item.value] : []));
-  const run = (i: number) => {
+  const run = (i: number, shift = false) => {
     const r = rows[i];
     if (!selectable(r)) return;
     if (r.kind === 'create') {
@@ -304,8 +315,27 @@ function PickerList<V extends string>(p: ListProps<V>) {
         setQuery('');
       } else finish(() => p.onCreate(r.query));
     } else if (r.kind === 'item') {
-      if (p.multiple) toggle(r.item.value);
-      else finish(() => p.onChoose(r.item.value));
+      if (p.multiple) {
+        if (shift && anchorKey.current !== undefined) {
+          const anchorIdx = rows.findIndex((x) => x.kind === 'item' && !x.item.disabled && x.item.value === anchorKey.current);
+          if (anchorIdx >= 0) {
+            const [lo, hi] = anchorIdx < i ? [anchorIdx, i] : [i, anchorIdx];
+            const turnOn = !selected.has(r.item.value);
+            const next = new Set(selected);
+            for (let idx = lo; idx <= hi; idx++) {
+              const row = rows[idx];
+              if (row?.kind === 'item' && !row.item.disabled) {
+                if (turnOn) next.add(row.item.value);
+                else next.delete(row.item.value);
+              }
+            }
+            p.onSelect(values(next));
+            return;
+          }
+        }
+        anchorKey.current = r.item.value;
+        toggle(r.item.value);
+      } else finish(() => p.onChoose(r.item.value));
     }
   };
 
@@ -363,6 +393,7 @@ function PickerList<V extends string>(p: ListProps<V>) {
     <div
       ref={box}
       className="picker"
+      data-float=""
       style={place ? { ...place } : { visibility: 'hidden' }}
       onKeyDown={onKeyDown}
       onBlur={(e) => {
@@ -448,11 +479,20 @@ function PickerList<V extends string>(p: ListProps<V>) {
                   onMouseEnter={(e) => {
                     // A label or description cut by an ellipsis is the row's tooltip in full.
                     const el = e.currentTarget;
+                    if (r.kind === 'item' && r.item.title) return void (el.title = r.item.title);
                     const cut = [...el.querySelectorAll<HTMLElement>('.ellipsis')].some((x) => x.scrollWidth > x.clientWidth);
                     if (!cut || r.kind !== 'item') return el.removeAttribute('title');
                     el.title = [r.item.label, r.item.description].filter(Boolean).join(' · ') + (r.item.detail ? `\n${r.item.detail}` : '');
                   }}
-                  onClick={() => run(i)}
+                  onClick={(e) => run(i, e.shiftKey)}
+                  onContextMenu={(e) => {
+                    if (!disabled && r.kind === 'item' && p.onItemContextMenu) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      finish(p.onCancel);
+                      p.onItemContextMenu(e, r.item.value);
+                    }
+                  }}
                 >
                   {r.kind === 'create' ? (
                     <>
@@ -469,8 +509,15 @@ function PickerList<V extends string>(p: ListProps<V>) {
                             <Highlight text={r.item.label} ranges={r.ranges} />
                           </span>
                           {r.item.description && (
-                            <span className="picker-description ellipsis">
-                              <Highlight text={r.item.description} ranges={r.descriptionRanges} />
+                            <span className={`picker-description ellipsis${r.item.clipStart ? ' clip-start' : ''}`}>
+                              {r.item.clipStart ? (
+                                // Laid out right to left so that the start overflows; the text itself left to right.
+                                <bdi dir="ltr">
+                                  <Highlight text={r.item.description} ranges={r.descriptionRanges} />
+                                </bdi>
+                              ) : (
+                                <Highlight text={r.item.description} ranges={r.descriptionRanges} />
+                              )}
                             </span>
                           )}
                         </span>

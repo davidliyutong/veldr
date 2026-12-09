@@ -100,9 +100,7 @@ describe('history', () => {
       const { at: _, ...rest } = e;
       return JSON.parse(JSON.stringify(rest)) as Event;
     });
-    // Go writes the whole of an info event's chat; it has a title only.
-    expect(got[0]).toEqual({ t: EventType.Info, chat: { title: want[0]!.chat!.title } } as Event);
-    expect(got.slice(1)).toEqual(want.slice(1));
+    expect(got).toEqual(want);
     // The items of the live session: the thinking and the reply of the first
     // response are its blocks 0 and 1.
     const items = new Set(evs.map((e) => e.item));

@@ -8,8 +8,8 @@
 import { create } from 'zustand';
 import registry from '../../spec/generated/registry.json';
 import { canOperate } from './access';
-import { desktopShell } from './shell';
-import { hasMessage, t } from './i18n';
+import { ApiError, ClientCode, codeText, jsonBody, jsonInit, request } from './lib/api';
+import { SETTINGS_ERRORS, settingsFailure } from './settings';
 
 export type When = 'terminal' | 'editor' | 'vscode' | 'dialog' | 'always';
 
@@ -23,6 +23,9 @@ export interface Command {
   id: string;
   section: string;
   when: When;
+  /** A command held down (push-to-talk): its keys may also be a modifier
+   * held alone ("alt") or tapped twice ("alt alt"), keys.ts gestureOf. */
+  gestures?: boolean;
 }
 
 export interface Conflict {
@@ -40,16 +43,15 @@ export interface KeyProblem {
 /** A rule of the user's file, as written there. */
 export type UserRule = { key?: string; command?: string; when?: string } & Record<string, unknown>;
 
-export type Platform = 'mac' | 'windows' | 'linux' | 'mac-browser' | 'windows-browser' | 'linux-browser';
+export type Platform = 'mac' | 'windows' | 'linux';
 
 export { isMac, isWindows, osPlatform, type OS } from './keys';
 import { osPlatform, type OS } from './keys';
 
-/** The platform whose bindings apply: the desktop app or a browser, on
- * macOS, Windows or Linux. Browsers keep Cmd+T and the like for themselves. */
-export function platform(os: OS | boolean = osPlatform, app = !!desktopShell): Platform {
-  const kind: OS = typeof os === 'boolean' ? (os ? 'mac' : 'linux') : os;
-  return app ? kind : `${kind}-browser`;
+/** The platform whose bindings apply: the desktop app on macOS, Windows or
+ * Linux. */
+export function platform(os: OS | boolean = osPlatform): Platform {
+  return typeof os === 'boolean' ? (os ? 'mac' : 'linux') : os;
 }
 
 interface KeyStore {
@@ -116,20 +118,13 @@ export async function loadKeybindings(): Promise<boolean> {
 /** Replaces the user's rules; resolves to an error message, or undefined. */
 export async function saveUserRules(rules: UserRule[]): Promise<string | undefined> {
   try {
-    const r = await fetch('/api/keybindings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(rules),
-    });
-    const j = await r.json();
-    if (!r.ok) {
-      const code = `settings.error.${j.error}`;
-      return (hasMessage(code) ? t(code) : String(j.error)) + (j.detail ? `: ${j.detail}` : '');
-    }
-    applyKeybindings(j);
+    const r = await request('/api/keybindings', jsonInit('PUT', rules));
+    const j = await jsonBody(r);
+    if (!r.ok) return settingsFailure(r, j, () => true);
+    applyKeybindings(j as { user?: unknown });
     return undefined;
-  } catch {
-    return t('settings.error.network');
+  } catch (e) {
+    return codeText(e instanceof ApiError ? e.code : ClientCode.Network, SETTINGS_ERRORS);
   }
 }
 

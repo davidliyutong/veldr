@@ -5,10 +5,23 @@
 import type { FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { validSessionId } from '#shared/agents/kinds.ts';
-import { parseRFC3339 } from '#shared/lib/gotime.ts';
-import { SessionFrom } from '#shared/proto/agentproto/index.ts';
+import { parseRFC3339 } from '#shared/lib/times.ts';
+import { CandidateReason, SessionFrom } from '#shared/proto/agentproto/index.ts';
 import type { FileId } from './files.ts';
-import { LIMITS, Search, TIMING, mtimeOf, recordPid, sameDir, uniq, type Found, type Info, type Location, type Proc } from './common.ts';
+import {
+  LIMITS,
+  Search,
+  TIMING,
+  mtimeOf,
+  recordPid,
+  sameDir,
+  uniq,
+  type Candidate,
+  type Found,
+  type Info,
+  type Location,
+  type Proc,
+} from './common.ts';
 import type { Resolver } from './sessions.ts';
 
 /** The longest project directory name Claude Code makes from a directory
@@ -165,6 +178,41 @@ async function claudeGuess(r: Resolver, kind: string, p: Proc, cands: number[], 
     }
   }
   return null;
+}
+
+/** The sessions the user may choose from for the Claude Code of p
+ * (Resolver.candidates): the transcripts of p's directory in the
+ * configuration directories, the most recently written first, at most
+ * LIMITS.offered. Why each is offered: the record of p's process names it
+ * (open), it was written since the process started (active), or earlier
+ * (recent). */
+export async function claudeCandidates(r: Resolver, p: Proc, signal: AbortSignal): Promise<Candidate[]> {
+  if (p.cwd === '') return [];
+  const start = p.pid > 0 ? await r.startOf(p.pid) : null;
+  const since = start === null ? Infinity : start - TIMING.startSlackMs;
+  const own = p.pid > 0 ? (await claudeRecord(r, p, signal)).rec?.id : undefined;
+  const dirs = uniq(...(await claudeDirsOf(r, p.pid, p.cwd)).dirs, ...r.claudeDirs());
+  const cs: Array<{ id: string; mod: number }> = [];
+  const ids = new Set<string>();
+  for (const d of dirs)
+    for (const dir of await claudeProjectDirs(r, posix.join(d, 'projects'), p.cwd))
+      for (const e of await r.files.readDir(dir, LIMITS.entries)) {
+        if (signal.aborted) break;
+        const id = e.name.endsWith('.jsonl') ? e.name.slice(0, -'.jsonl'.length) : '';
+        if (!validSessionId(id) || !e.isFile() || ids.has(id)) continue;
+        const st = await r.files.lstat(posix.join(dir, e.name));
+        if (!st) continue;
+        ids.add(id);
+        cs.push({ id, mod: mtimeOf(st) });
+      }
+  cs.sort((a, b) => b.mod - a.mod);
+  return cs.slice(0, LIMITS.offered).map((c) => ({
+    id: c.id,
+    reason: c.id === own ? CandidateReason.Open : c.mod >= since ? CandidateReason.Active : CandidateReason.Recent,
+    cwd: p.cwd,
+    started: null,
+    modified: c.mod,
+  }));
 }
 
 /** The name Claude Code gives a directory's projects directory: every

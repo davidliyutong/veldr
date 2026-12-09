@@ -1,10 +1,9 @@
 // What crosses the feature's boundaries: the display status and the events
 // the agent sends (validated where they enter), the commands a browser
 // window sends (only the fields a command may carry are kept) and the
-// commands and events the hub writes, as the Go hub wrote them (members
-// in the same order, zero values left out).
+// commands and events the hub writes.
 import { z } from 'zod';
-import type { GUICommand, GUIStatus, GUIWindow } from '#shared/proto/agentproto/index.ts';
+import { MAX_GUI_CLIPBOARD_BYTES, type GUICommand, type GUIStatus, type GUIWindow } from '#shared/proto/agentproto/index.ts';
 
 const int = z.number().int();
 const u32 = int.min(0).max(0xffffffff);
@@ -15,9 +14,12 @@ const gpu = z.object({
   uuid: z.string(),
   model: z.string().optional(),
   pci: z.string().optional(),
+  card: z.string().optional(),
 });
 
 const proc = z.object({ pid: int, comm: z.string(), display: z.boolean().optional() });
+
+const pending = z.object({ kind: z.string(), gpu: z.string().optional(), procs: z.array(proc).max(256) });
 
 const errorDetail = z.object({
   code: z.string().max(64),
@@ -40,6 +42,8 @@ export const guiStatus = z.object({
   gpu_display: z.boolean().optional(),
   gpus: z.array(gpu).optional(),
   display_minor: int.optional(),
+  display_gpu: z.string().optional(),
+  pending: pending.optional(),
   pick: z.string().optional(),
   vgl: z.string().optional(),
   gpu: z.boolean().optional(),
@@ -81,12 +85,14 @@ const agentEvent = z.object({
   stats: z.looseObject({ window: u32 }).optional(),
   video: z.looseObject({ window: u32, codec: z.string().default('') }).optional(),
   control: z.boolean().default(false),
+  clipboard: z.object({ text: z.string() }).optional(),
+  caps: z.object({ clipboard: z.boolean().optional(), unicode: z.boolean().optional() }).optional(),
 });
 
 export type AgentEvent = z.output<typeof agentEvent>;
 
 /** Parses an event of the agent; undefined for one that does not parse
- * (ignored, as the Go hub did). */
+ * (ignored). */
 export function parseAgentEvent(payload: Uint8Array): AgentEvent | undefined {
   let raw: unknown;
   try {
@@ -98,8 +104,7 @@ export function parseAgentEvent(payload: Uint8Array): AgentEvent | undefined {
   return r.success ? r.data : undefined;
 }
 
-/** A window record with the members Go's GUIWindow had, zero values left
- * out. */
+/** A window record: pid, terminal and transient only when known. */
 export function windowOf(w: z.output<typeof window> | GUIWindow): GUIWindow {
   return {
     id: w.id,
@@ -116,39 +121,37 @@ export function windowOf(w: z.output<typeof window> | GUIWindow): GUIWindow {
 export const windowEvent = (ev: 'window' | 'child', w: GUIWindow): string => JSON.stringify({ ev, window: w });
 
 /** Tells a browser window whether its hub controls the windows. */
-export const roleEvent = (control: boolean): string => JSON.stringify(control ? { ev: 'role', control } : { ev: 'role' });
+export const roleEvent = (control: boolean): string => JSON.stringify({ ev: 'role', control });
 
 /** Tells a browser window its program window is gone. */
-export const goneEvent = (id: number): string => JSON.stringify(id ? { ev: 'gone', id } : { ev: 'gone' });
+export const goneEvent = (id: number): string => JSON.stringify({ ev: 'gone', id });
 
-/** A command for the agent as one JSON object: cmd and id always, the
- * others when set. */
-export function marshalCommand(c: GUICommand): string {
-  const o: Record<string, unknown> = { cmd: c.cmd, id: c.id };
-  for (const k of ['seq', 'x', 'y', 'button', 'down', 'keycode', 'dx', 'dy'] as const) if (c[k]) o[k] = c[k];
-  if (c.codecs?.length) o.codecs = c.codecs;
-  return JSON.stringify(o);
-}
-
-const field = <T extends z.ZodType>(t: T) => t.nullish().transform((v) => v ?? undefined);
+/** A command for the agent as one JSON object. */
+export const marshalCommand = (c: GUICommand): string => JSON.stringify(c);
 
 /** What a browser window sends: a command and its input fields. */
 const viewerCommand = z.object({
-  cmd: field(z.string()),
-  id: field(u32),
-  seq: field(u32),
-  x: field(int),
-  y: field(int),
-  button: field(int),
-  down: field(z.boolean()),
-  keycode: field(int),
-  dx: field(int),
-  dy: field(int),
-  codecs: field(z.array(z.string())),
+  cmd: z.string().optional(),
+  id: u32.optional(),
+  seq: u32.optional(),
+  x: int.optional(),
+  y: int.optional(),
+  button: int.optional(),
+  down: z.boolean().optional(),
+  keycode: int.optional(),
+  capsLock: z.boolean().optional(),
+  dx: int.optional(),
+  dy: int.optional(),
+  codecs: z.array(z.string()).optional(),
+  text: z
+    .string()
+    .refine((s) => Buffer.byteLength(s, 'utf8') <= MAX_GUI_CLIPBOARD_BYTES)
+    .optional(),
+  mode: z.enum(['keysym', 'paste']).optional(),
 });
 
 /** Parses a browser window's message; undefined for one that is not a
- * command (ignored). null members count as absent. */
+ * command (ignored). */
 export function parseViewerCommand(text: string): GUICommand | undefined {
   let raw: unknown;
   try {
@@ -156,13 +159,15 @@ export function parseViewerCommand(text: string): GUICommand | undefined {
   } catch {
     return undefined;
   }
-  if (raw === null) raw = {};
   const r = viewerCommand.safeParse(raw);
   if (!r.success) return undefined;
   const c: GUICommand = { cmd: r.data.cmd ?? '', id: r.data.id ?? 0 };
   for (const k of ['seq', 'x', 'y', 'button', 'keycode', 'dx', 'dy'] as const) if (r.data[k] !== undefined) c[k] = r.data[k];
   if (r.data.down !== undefined) c.down = r.data.down;
+  if (r.data.capsLock !== undefined) c.capsLock = r.data.capsLock;
   if (r.data.codecs !== undefined) c.codecs = r.data.codecs;
+  if (r.data.text !== undefined) c.text = r.data.text;
+  if (r.data.mode !== undefined) c.mode = r.data.mode;
   return c;
 }
 

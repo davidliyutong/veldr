@@ -8,8 +8,10 @@
 // (--disable-proxy: it would serve any program of the machine on the UI's
 // origin), telemetry and update checks off.
 //
-// Ownership: <run>/cs.pid names the process and the agent (its process,
-// the node) that started it, as the Go machine build writes it. The node
+// Ownership: <run>/cs.pid names the process, when it started, and the
+// agent (its process, the node) that started it; a node that takes over
+// reads it. No process is signalled by the number alone: it may name
+// another program by now (the system restarted, numbers came round). The node
 // that owns it ends it when the node ends (close), when a hub asks (stop)
 // or lets it go (release, its idle end) while no other hub of the node has
 // a connection to it; a node that gives way hands it to the next (handOver);
@@ -17,6 +19,7 @@
 // (reapOrphan), or adopted when that node finds it serving. code-server
 // also exits by itself after IDLE_SECONDS without connections.
 import { spawn } from 'node:child_process';
+import { constants } from 'node:fs';
 import { mkdir, open, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { request } from 'node:http';
 import { connect } from 'node:net';
@@ -25,7 +28,7 @@ import { env as brandEnv } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import type { CSStatus, Header } from '#shared/proto/agentproto/index.ts';
 import { inode } from '#machine/sockets.ts';
-import { peerCred, socketFd } from '#machine/sys/proc.ts';
+import { peerCred, pgidOf, socketFd, startToken } from '#machine/sys/proc.ts';
 import { releaseBin, releaseDir, type Layout } from './layout.ts';
 import { alive, isExecutable, lastN, lookPath, stopGroup } from './process.ts';
 
@@ -47,7 +50,8 @@ export interface ServerTiming {
 
 export const SERVER_TIMING: ServerTiming = { startMs: 90_000, pollMs: 250, probeMs: 10_000, termMs: 5000 };
 
-/** The pid file, as both machine builds write it. */
+/** The pid file (JSON), which every node serving the instance reads and
+ * writes, a node of another release included. */
 export interface PidRecord {
   pid: number;
   /** The agent's process that started it, or took it over. */
@@ -55,6 +59,9 @@ export interface PidRecord {
   version: string;
   /** Unix seconds. */
   started: number;
+  /** When pid started (#machine/sys/proc.ts startToken); absent in a
+   * record of an earlier release. */
+  start?: string;
 }
 
 export interface ServerOptions {
@@ -151,10 +158,10 @@ export function probe(path: string, timeoutMs: number): Promise<number | null> {
   });
 }
 
-/** Ends the process listening on the unix socket path, if any: the
- * socket's peer is the process that accepted the connection. */
-async function stopListener(path: string, termMs: number): Promise<void> {
-  const pid = await new Promise<number>((res) => {
+/** The process listening on the unix socket path (the socket's peer is
+ * the process that accepted the connection); 0 for none. */
+function listenerPid(path: string): Promise<number> {
+  return new Promise<number>((res) => {
     const c = connect(path);
     const t = setTimeout(() => {
       c.destroy();
@@ -176,6 +183,11 @@ async function stopListener(path: string, termMs: number): Promise<void> {
       res(0);
     });
   });
+}
+
+/** Ends the process listening on the unix socket path, if any. */
+async function stopListener(path: string, termMs: number): Promise<void> {
+  const pid = await listenerPid(path);
   if (pid > 0) await stopGroup(pid, termMs);
 }
 
@@ -213,14 +225,28 @@ export class CodeServer {
     await writeFile(this.layout.pidFile, JSON.stringify(p), { mode: 0o600 }).catch(() => {});
   }
 
-  /** Ends the recorded process group and removes its pid file and socket,
-   * while they are still its own: another node of the instance may have
-   * started a code-server meanwhile. */
+  /** Whether the process p names is still the code-server it recorded: it
+   * started when the record says, or, for a record of an earlier release,
+   * which does not say, its process group listens on the socket. */
+  private async ours(p: PidRecord): Promise<boolean> {
+    if (!alive(p.pid)) return false;
+    if (p.start !== undefined) return startToken(p.pid) === p.start;
+    const peer = await listenerPid(this.layout.socket);
+    return peer > 0 && (peer === p.pid || pgidOf(peer) === p.pid);
+  }
+
+  /** Ends the recorded process group, while it is still the code-server
+   * recorded, and removes its pid file and socket while they are still its
+   * own: another node of the instance may have started a code-server
+   * meanwhile. A process that has another program's number by now is left
+   * alone; only the record goes. */
   private async kill(p: PidRecord): Promise<void> {
     const sock = inode(this.layout.socket);
-    await stopGroup(p.pid, this.t.termMs);
+    const mine = await this.ours(p);
+    if (mine) await stopGroup(p.pid, this.t.termMs);
     if ((await this.readPid())?.pid === p.pid) await rm(this.layout.pidFile, { force: true });
-    if (sock !== null && inode(this.layout.socket) === sock) await rm(this.layout.socket, { force: true });
+    if (sock !== null && inode(this.layout.socket) === sock && (mine || !(await this.alive())))
+      await rm(this.layout.socket, { force: true });
   }
 
   /** Whether something answers on the socket. */
@@ -240,7 +266,7 @@ export class CodeServer {
    * socket's peer (a code-server this node has no pid file for). */
   private async replace(): Promise<void> {
     const p = await this.readPid();
-    if (p && alive(p.pid)) return this.kill(p);
+    if (p && (await this.ours(p))) return this.kill(p);
     await stopListener(this.layout.socket, this.t.termMs);
     await rm(this.layout.pidFile, { force: true });
     await rm(this.layout.socket, { force: true });
@@ -378,7 +404,9 @@ export class CodeServer {
       }
       await rm(l.socket, { force: true });
       for (const d of [l.data, l.ext]) await mkdir(d, { recursive: true, mode: 0o700 });
-      const log = await open(l.log, 'w', 0o600);
+      // Appended to: the node empties it in place past its bound
+      // (#machine/logbound.ts), and code-server goes on at its start.
+      const log = await open(l.log, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_APPEND, 0o600);
       let child;
       try {
         child = spawn(bin, serveArgs(l), {
@@ -400,7 +428,14 @@ export class CodeServer {
       child.unref();
       const pid = child.pid ?? 0;
       if (pid > 0) {
-        await this.writePid({ pid, owner: process.pid, version: h.version ?? '', started: Math.floor(Date.now() / 1000) });
+        const start = startToken(pid);
+        await this.writePid({
+          pid,
+          owner: process.pid,
+          version: h.version ?? '',
+          started: Math.floor(Date.now() / 1000),
+          ...(start !== null ? { start } : {}),
+        });
         // The pid file goes with the process, while it still names it.
         void exited.then(() =>
           this.locked(async () => {

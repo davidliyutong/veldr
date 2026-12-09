@@ -1,25 +1,10 @@
-/* The browser plugin's panes (web/src/plugins/browser): the layer of their
- * frames over the panes (BrowserLayer.tsx, as .code-layer), and a pane's
- * toolbar and the states in its body. */
+/* The browser plugin's panes, popovers, Port Forwards panel, Web Apps sidebar
+ * launcher, and Web Apps & Profiles settings page. */
 .browser-layer {
   grid-area: main;
   position: relative;
   overflow: hidden;
   z-index: 2;
-  pointer-events: none;
-}
-.browser-frame {
-  position: absolute;
-  display: none;
-  border: 0;
-  background: var(--bg);
-  pointer-events: auto;
-}
-/* A webview takes pointer events from the page's own splitters as iframes
- * do (styles.css). */
-body.resizing webview,
-body.resizing-row webview,
-body.dragging webview {
   pointer-events: none;
 }
 .browser-pane {
@@ -35,6 +20,7 @@ body.dragging webview {
   gap: 4px;
   padding: 0 4px;
   border-bottom: 1px solid var(--line);
+  container-type: inline-size;
 }
 .browser-address {
   flex: 1 1 auto;
@@ -42,17 +28,66 @@ body.dragging webview {
   height: calc(var(--h-toolbar) - 8px);
   font-size: var(--fs-md);
 }
+/* Where the page is: a badge (ui Badge), cut short where the bar is narrow. */
 .browser-chip {
-  flex: none;
   max-width: 40%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 1px 8px;
+}
+.browser-chip > .ellipsis {
+  min-width: 0;
+}
+.browser-profile-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  max-width: 140px;
+  /* As high as the address field beside it, not a control's minimum. */
+  height: calc(var(--h-toolbar) - 8px);
+  min-height: 0;
+  padding: 0 8px;
   border: 1px solid var(--line);
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg);
   font-size: var(--fs-sm);
-  color: var(--fg-dim);
+  line-height: 1;
+  cursor: pointer;
+}
+.browser-profile-btn:hover,
+.browser-profile-btn.on {
+  background: var(--bg-2);
+}
+.browser-profile-dot {
+  display: inline-block;
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.browser-profile-dot.is-default {
+  background: var(--fg-mute);
+}
+.browser-profile-name {
+  min-width: 0;
+}
+.browser-more-btn:not(.always) {
+  display: none;
+}
+/* Container query: when toolbar is narrow, collapse machine:port chip and
+ * external-open button into the overflow "⋯" menu. */
+@container (max-width: 34rem) {
+  .browser-bar .browser-chip,
+  .browser-bar .browser-outside-btn {
+    display: none;
+  }
+  .browser-bar .browser-more-btn {
+    display: inline-flex;
+  }
+}
+@container (max-width: 24rem) {
+  .browser-bar .browser-profile-name {
+    display: none;
+  }
 }
 .browser-note {
   flex: none;
@@ -63,7 +98,6 @@ body.dragging webview {
 .browser-error {
   color: var(--error);
 }
-/* A page that did not load: what happened, and the way outside. */
 .browser-failed {
   display: flex;
   align-items: center;
@@ -74,13 +108,28 @@ body.dragging webview {
   flex: none;
   margin-left: auto;
 }
+.browser-slot-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.browser-find-strip {
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-1);
+}
 .browser-slot {
   position: relative;
   flex: 1;
   min-height: 0;
   background: var(--bg);
 }
-/* In place of the page: a start page, a failure, a notice. */
 .browser-cover {
   position: absolute;
   inset: 0;
@@ -105,19 +154,7 @@ body.dragging webview {
 .browser-failure {
   white-space: pre-wrap;
 }
-/* An empty pane: the machine's listening ports, a column near the top. */
-.browser-home {
-  align-items: flex-start;
-  padding-top: 40px;
-  text-align: left;
-}
-.browser-home > .browser-ports {
-  width: min(420px, 100%);
-}
-/* Lists of ports (the start page, Ports): a head, then rows as a tree's
-   (styles/tree.css): a row high, no frame, the fill on hover; the columns
-   are the port, a name (the program, the machine), the local port of a
-   forward and its stop button. */
+/* Lists of listening ports inside the Ports popover. */
 .browser-ports {
   display: flex;
   flex-direction: column;
@@ -147,13 +184,13 @@ body.dragging webview {
 }
 .browser-port {
   display: grid;
-  grid-template-columns: 5ch minmax(0, 1fr);
+  grid-template-columns: 5ch minmax(0, 1fr) auto;
   align-items: center;
-  column-gap: 12px;
+  column-gap: 10px;
   width: 100%;
   height: var(--h-row);
   min-height: 0;
-  padding: 0 4px 0 8px;
+  padding: 0 8px;
   border: none;
   border-radius: var(--radius-sm);
   background: transparent;
@@ -171,28 +208,50 @@ body.dragging webview {
 .browser-port-n {
   font-variant-numeric: tabular-nums;
 }
-.browser-port-name,
-.browser-port-local {
+.browser-port-name {
   color: var(--fg-dim);
   font-size: var(--fs-md);
 }
-.browser-port-local {
-  font-variant-numeric: tabular-nums;
+.browser-proto {
+  font-size: var(--fs-xs);
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  color: var(--fg-dim);
 }
-.browser-forward {
-  grid-template-columns: 5ch minmax(0, 1fr) auto auto;
-  cursor: default;
+.browser-proto.proto-http,
+.browser-proto.proto-https {
+  border-color: var(--accent);
+  color: var(--accent);
 }
-/* A forward's stop button, as a tree row's actions: shown while the row is
-   pointed at or has the keyboard. */
-.browser-port-stop {
-  visibility: hidden;
+.browser-ports-other {
+  display: flex;
+  flex-direction: column;
+  margin-top: 2px;
 }
-.browser-forward:hover .browser-port-stop,
-.browser-forward:focus-within .browser-port-stop {
-  visibility: visible;
+.browser-ports-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: var(--h-row);
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  cursor: pointer;
 }
-/* Ports, under its toolbar button: a floating list as a picker's. */
+.browser-ports-toggle:hover {
+  background: var(--bg-3);
+  color: var(--fg);
+}
+.browser-ports-toggle .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+/* Floating popovers under toolbar buttons (listed in material.css). */
 .browser-popover {
   position: absolute;
   top: 100%;
@@ -209,15 +268,479 @@ body.dragging webview {
   border-radius: var(--radius);
   box-shadow: 0 12px 32px var(--shadow);
 }
-.browser-popover .browser-ports + .browser-ports {
+.browser-profile-menu {
+  right: auto;
+  left: 4px;
+  width: min(240px, calc(100% - 8px));
+}
+.browser-more-menu {
+  width: min(220px, calc(100% - 8px));
+}
+.browser-more-chip {
+  padding: 4px 8px;
+  font-size: var(--fs-xs);
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 4px;
+}
+.browser-popover-foot {
   margin-top: 4px;
   padding-top: 4px;
   border-top: 1px solid var(--line);
 }
+.browser-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: var(--h-row);
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--fs-md);
+  text-align: left;
+  cursor: pointer;
+}
+.browser-menu-item:hover:not(:disabled) {
+  background: var(--bg-3);
+}
+.browser-menu-item:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.browser-menu-item .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+  color: var(--fg-dim);
+}
+.browser-menu-check {
+  margin-left: auto;
+  color: var(--accent) !important;
+}
 .browser-popover .browser-port:hover {
   background: var(--bg-3);
 }
-/* On the row's fill, the stop button's own as a button's (controls.css). */
-.browser-popover .browser-port-stop:hover {
-  background: color-mix(in srgb, var(--fg) 8%, var(--bg-3));
+
+/* ---------- The Ports right panel (ForwardsPanel.tsx) ---------- */
+.forwards-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+.forwards-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 0 12px;
+}
+.forwards-body > .callout,
+.forwards-body > .ui-error {
+  margin: 2px 10px;
+}
+/* A group: its name and how many rows, folded with a press. */
+.ports-group {
+  display: flex;
+  flex-direction: column;
+}
+.ports-group-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px 10px 4px 6px;
+  border: none;
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  text-align: start;
+}
+.ports-group-head > .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.ports-group-count {
+  flex: none;
+  margin-left: auto;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-mute);
+}
+/* A row: the port's number, then its label or its program; a click with a
+   modifier selects, so the text is not. */
+.ports-row {
+  user-select: none;
+}
+.ports-port {
+  flex: none;
+  font-family: var(--mono);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ports-port::before {
+  content: ':';
+  color: var(--fg-mute);
+}
+.ports-name {
+  margin-left: 6px;
+}
+.ports-name.dim {
+  color: var(--fg-dim);
+  font-weight: 400;
+}
+.ports-state {
+  flex: none;
+}
+.ports-state > .ui-spinner {
+  width: 1em;
+  height: 1em;
+}
+/* The label being renamed, beside its port. */
+.ports-rename {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  padding-left: 10px;
+}
+.ports-rename-input {
+  flex: 1;
+  min-width: 0;
+}
+/* Under a row: why it answers on another port here, or why it failed. */
+.ports-row-note {
+  margin: 0 10px 4px 20px;
+  font-size: var(--fs-sm);
+}
+.ports-row-note.callout {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 4px 4px 8px;
+}
+.ports-row-note-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* Several rows selected: the kit's bar, inset as the rows are. */
+.ports-selection {
+  margin: 0 10px;
+}
+.ports-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  outline: none;
+}
+/* Forwarding a port, changing a forward (ForwardDialog.tsx). */
+.forward-dialog-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.forward-dialog-field > span {
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+}
+.forward-dialog-machine.picker-button {
+  width: 100%;
+  min-width: 0;
+  color: var(--fg);
+}
+.forward-dialog .dialog-actions .ui-spinner {
+  margin-right: 6px;
+}
+
+/* ---------- Web Apps sidebar section ---------- */
+.webapps-sidebar {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.webapps-sidebar-head {
+  display: flex;
+  align-items: center;
+  padding: 2px 6px 2px 4px;
+}
+.webapps-sidebar-toggle {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 2px 4px;
+  cursor: pointer;
+  text-align: left;
+}
+.webapps-sidebar-toggle .section-title {
+  padding: 4px 2px;
+}
+.webapps-sidebar-list {
+  overflow: auto;
+  padding-bottom: 6px;
+}
+.webapps-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: var(--h-row);
+  padding: 2px 12px 2px 20px;
+  border: none;
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: var(--fs-base);
+  text-align: left;
+  cursor: pointer;
+}
+.webapps-item:hover {
+  background: var(--bg-2);
+  color: var(--fg);
+}
+/* Apps selected together, as the kit's rows show it. */
+.webapps-item.picked {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+/* An app's name edited in place. */
+.webapps-item-rename {
+  margin: 2px 12px 2px 20px;
+}
+.webapps-item-icon {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+  color: var(--fg-mute);
+}
+/* An app's icon, its profile's color as a dot on its corner. */
+.webapps-item-mark {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+.webapps-item-profile {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 7px;
+  height: 7px;
+  box-shadow: 0 0 0 1.5px var(--bg-1);
+}
+.webapps-empty {
+  display: block;
+  width: 100%;
+  padding: 4px 20px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  font-size: var(--fs-sm);
+  cursor: pointer;
+}
+.webapps-empty:hover {
+  color: var(--fg);
+}
+
+/* ---------- Browser & Web Apps settings page ---------- */
+.browser-settings > [role='tablist'] {
+  margin-bottom: 12px;
+}
+.webapps-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  container-type: inline-size;
+}
+.webapps-settings-desc {
+  margin: 0;
+}
+/* The list on one side, the one chosen on the other; stacked when narrow. */
+.webapps-md {
+  display: grid;
+  grid-template-columns: minmax(15rem, 2fr) minmax(0, 3fr);
+  gap: 20px;
+  align-items: start;
+}
+@container (max-width: 40rem) {
+  .webapps-md {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.webapps-master {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.webapps-master .ui-section-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.webapps-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 2px 1px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--field);
+  color: var(--fg-mute);
+}
+.webapps-search:focus-within {
+  border-color: var(--focus-ring);
+}
+.webapps-search > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+}
+.webapps-search input {
+  flex: 1;
+  min-width: 0;
+  height: 1.75rem;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font: inherit;
+}
+.webapps-count {
+  font-size: var(--fs-xs);
+  font-weight: 400;
+}
+.webapps-no-match {
+  margin: 4px 0;
+  font-size: var(--fs-sm);
+}
+/* A row that is chosen as a whole (ListRow onOpen). */
+.webapps-pickable[data-selected] {
+  border-color: var(--accent);
+  background: var(--bg-2);
+}
+.webapps-pickable:has(.ui-row-main:focus-visible) {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+.webapps-pickable .ui-row-main:focus-visible {
+  outline: none;
+}
+.webapps-detail {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-1);
+}
+.webapps-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.webapps-detail-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.webapps-detail-title {
+  flex: 1;
+  min-width: 6rem;
+  margin: 0;
+  font-size: var(--fs-lg);
+  font-weight: 600;
+}
+.webapps-saving {
+  font-size: var(--fs-sm);
+}
+.webapps-users {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.webapps-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.webapps-form-title {
+  font-weight: 600;
+  font-size: var(--fs-lg);
+}
+.webapps-field {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  font-size: var(--fs-sm);
+}
+.webapps-field > input[type='text'] {
+  align-self: stretch;
+}
+.webapps-swatches {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.webapps-swatch {
+  width: 22px;
+  height: 22px;
+  min-height: 0;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  padding: 0;
+  cursor: pointer;
+}
+.webapps-swatch.selected {
+  border-color: var(--fg);
+}
+/* A Web App's icon: how it is chosen, a preview, and the symbols to pick from. */
+.webapps-icon-choice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.webapps-icon-preview {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: calc(var(--ic-sm) + 10px);
+  height: calc(var(--ic-sm) + 10px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+}
+.webapps-icon-grid {
+  display: grid;
+  align-self: stretch;
+  grid-template-columns: repeat(auto-fill, minmax(28px, 1fr));
+  gap: 2px;
+  max-height: 136px;
+  overflow: auto;
+}
+.webapps-icon-grid .selected {
+  background: var(--bg-3);
+  color: var(--accent);
+}
+.webapps-hint {
+  font-size: var(--fs-sm);
+}
+.webapps-color-input {
+  width: 96px;
+  font-family: var(--mono);
+}
+.webapps-form-actions {
+  display: flex;
+  gap: 8px;
 }

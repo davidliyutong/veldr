@@ -18,13 +18,10 @@ export const chatProtocol = defineProtocol('chat', {
    * starts one when none does, within 15 s (start_failed), or answers
    * upgrading while a host of another build makes way. */
   open: { params: z.object({ start: z.boolean().optional() }), result: z.unknown(), stream: true },
-  /** Anthropic's Agent SDK, which the TypeScript build's chat host loads for
-   * Claude Code's chats (claudesdk.ts): whether the pinned version is
-   * installed; given url, a machine without it downloads the pinned tarball
-   * from there itself (curl or wget), fetched saying it did, error saying
-   * why it could not. The Go machine build of earlier releases, whose chat host spoke Claude
-   * Code's protocol itself, serves neither this nor sdkUpload (bad_params,
-   * an unknown action). */
+  /** Anthropic's Agent SDK, which the chat host loads for Claude Code's
+   * chats (claudesdk.ts): whether the pinned version is installed; given
+   * url, a machine without it downloads the pinned tarball from there itself
+   * (curl or wget), fetched saying it did, error saying why it could not. */
   sdk: {
     params: z.object({ url: z.string().max(2048).optional() }),
     result: z.object({ installed: z.boolean(), fetched: z.boolean().optional(), error: z.string().optional() }),

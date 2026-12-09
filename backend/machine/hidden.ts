@@ -91,7 +91,7 @@ export interface HiddenOptions {
  * the user's home, removed from the terminal core's records once its
  * program exits. A live terminal of our helper holding the name is success;
  * a user's terminal holding CHAT_HOST_NAME is left alone and a fallback
- * name taken instead. */
+ * name taken instead. Either terminal core runs it alike. */
 export async function runHidden(name: string, argv: string[], o: HiddenOptions): Promise<void> {
   const conn = await dialHC(o.sock, o.signal);
   const timeout = AbortSignal.timeout(TIMEOUT_MS);

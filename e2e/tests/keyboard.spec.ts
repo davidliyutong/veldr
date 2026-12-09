@@ -3,10 +3,13 @@ import { leafTerminals } from '../harness/term';
 import { focusTerminal, focusedTerminal, newTerminalTab, run, terminalOfPane } from '../harness/ui';
 import { waitFor } from '../harness/wait';
 
-test('Close Pane leaves the last pane of a pinned tab', async ({ app, instance, term }) => {
-  // Browsers keep Cmd+W, so the desktop app's binding of pane.close is
-  // given to a key the page gets, through the keybindings API.
-  await instance.api('PUT', '/api/keybindings', [{ key: 'ctrl+alt+w', command: 'pane.close' }]);
+// Mutates UI-side keybindings on the desktop's built-in local Hub: run in an
+// isolated Electron app instance (PLAN.md §2.2).
+test.use({ appOptions: { isolated: true } });
+
+test('Close Pane leaves the last pane of a pinned tab', async ({ app, remoteClient, term }) => {
+  // Bind pane.close to an explicit keybinding on the desktop's UI-side store.
+  await remoteClient.setKeybindings([{ key: 'ctrl+alt+w', command: 'pane.close' }]);
   await newTerminalTab(app);
   const first = await terminalOfPane(term, 1);
   const tab = app.getByRole('tab', { name: /^Tab 1/ });
@@ -51,8 +54,12 @@ test("Ctrl+B is the program's in a terminal", async ({ app, term }) => {
   await expect(app.locator('.pane-header.focused')).not.toBeFocused();
 });
 
-test('Ctrl+B bound in terminals moves the keyboard to the pane header, whose buttons Enter presses', async ({ app, instance, term }) => {
-  await instance.api('PUT', '/api/keybindings', [{ key: 'ctrl+b', command: 'pane.leave', when: 'terminal' }]);
+test('Ctrl+B bound in terminals moves the keyboard to the pane header, whose buttons Enter presses', async ({
+  app,
+  remoteClient,
+  term,
+}) => {
+  await remoteClient.setKeybindings([{ key: 'ctrl+b', command: 'pane.leave', when: 'terminal' }]);
   await newTerminalTab(app);
   await terminalOfPane(term, 1);
   const input = focusedTerminal(app);

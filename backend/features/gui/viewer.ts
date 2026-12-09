@@ -16,8 +16,8 @@ interface SentFrame {
 export class Viewer {
   readonly send: ViewerSend;
   /** The video streams the browser decodes ("avc1", "vp8"); none means
-   * pictures only. */
-  readonly codecs: readonly string[];
+   * pictures only (also once its decoder failed: command pictures). */
+  codecs: readonly string[];
 
   /** Frames sent and not acknowledged, and their size. */
   sent: SentFrame[] = [];
@@ -31,6 +31,9 @@ export class Viewer {
   needKey = false;
   /** When a key frame was last asked for it (ms). */
   keyAsked = -Infinity;
+  /** True while the viewer's browser tab or pane is hidden: receives no frames
+   * and does not keep machine-side encoding running. */
+  paused = false;
 
   constructor(send: ViewerSend, codecs: readonly string[] = []) {
     this.send = send;

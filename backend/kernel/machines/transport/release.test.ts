@@ -6,8 +6,12 @@
 // testdata/), refused when it is another build's; never the machine's own
 // download of it. What the hub uploads from the directory, the cache, its
 // own executable or a download, each checked against the manifest. The
-// executables are fakes; nothing leaves this host.
-import { afterAll, describe, expect, test } from 'bun:test';
+// executables are fakes. Releases and proxies are servers on loopback; an
+// unreachable release is a fetch that fails as one does, so no name is
+// looked up and no port dialled but the tests' own servers'. The
+// environment's proxy settings are cleared for this file and restored after
+// it; the proxy's test sets its own.
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -35,9 +39,18 @@ import { CACHE_RETENTION_MS, ownFile, ownGz, parseSums, Release, SUMS, unreachab
 
 const dirs: string[] = [];
 const servers: Server[] = [];
+const PROXY_ENV = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'].flatMap((k) => [k, k.toLowerCase()]);
+const savedProxyEnv = new Map<string, string | undefined>();
+beforeAll(() => {
+  for (const k of PROXY_ENV) {
+    savedProxyEnv.set(k, process.env[k]);
+    delete process.env[k];
+  }
+});
 afterAll(() => {
   dirs.forEach((d) => rmSync(d, { recursive: true, force: true }));
   servers.forEach((s) => s.close());
+  for (const [k, v] of savedProxyEnv) v === undefined ? delete process.env[k] : (process.env[k] = v);
 });
 const temp = () => {
   const d = mkdtempSync(join(tmpdir(), 'rel-'));
@@ -87,6 +100,21 @@ async function release(files: Record<string, Buffer | string>) {
  * the manifest by ownExe. */
 const OWN_EXE = Buffer.from('#!/bin/sh\necho the hub\n');
 const ownOther = (): OwnExecutable => ownGz(OTHER, async () => gzipSync(OWN_EXE))!;
+
+/** A fetch that finds every host unreachable with the error fail makes,
+ * recording the URLs it was asked for. */
+function unreachableFetch(fail: () => Error) {
+  const asked: string[] = [];
+  const f = Object.assign(async (input: string | URL | Request): Promise<Response> => {
+    asked.push(input instanceof Request ? input.url : String(input));
+    throw fail();
+  }, fetch);
+  return { fetch: f, asked };
+}
+/** No name (Bun's form: the code on the error). */
+const notFound = () => Object.assign(new TypeError('fetch failed'), { code: 'ENOTFOUND' });
+/** A refused connection (Node's form: the code on the cause). */
+const refused = () => Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } });
 
 test('parseSums reads sha256sum lines, text and binary mode', () => {
   const m = parseSums(`${'A'.repeat(64)}  a.tar.gz\n${'b'.repeat(64)} *dir/b\nnot a line\n\n`);
@@ -172,8 +200,10 @@ describe('the manifest', () => {
   test("the operator's directory's comes first", async () => {
     const dir = temp();
     writeFileSync(join(dir, SUMS), sums());
-    const rel = new Release({ version: 'v1', url: 'http://127.0.0.1:9/v1', dir, cacheDir: temp() });
+    const f = unreachableFetch(refused);
+    const rel = new Release({ version: 'v1', url: 'https://releases.test/v1', dir, cacheDir: temp(), fetch: f.fetch });
     expect((await rel.digests(KEY)).source).toBe(join(dir, SUMS));
+    expect(f.asked).toEqual([]);
   });
 
   test("the build's own (a desktop app built from a release's executables without its URL): every platform's digests, if it names this hub's executable", async () => {
@@ -204,15 +234,22 @@ describe('the manifest', () => {
   test("an unreachable release: the hub's own HTTPS through the machine, verified against the release's host name, then cached", async () => {
     const t = await tlsRelease({ [SUMS]: sums() });
     const cacheDir = temp();
-    const rel = new Release({ version: 'v1', url: 'https://releases.test/v1', cacheDir, tunnelCA: TEST_CA });
+    const f = unreachableFetch(notFound);
+    const rel = new Release({ version: 'v1', url: 'https://releases.test/v1', cacheDir, tunnelCA: TEST_CA, fetch: f.fetch });
     const opened: string[] = [];
     const d = await rel.digests(KEY, { tunnel: t.open(opened) });
     expect(d).toEqual({ exe: sha256(EXE), archive: sha256(ARCHIVE), source: 'https://releases.test/v1/SHA256SUMS (through the machine)' });
+    expect(f.asked).toEqual(['https://releases.test/v1/SHA256SUMS']);
     expect(opened).toEqual(['releases.test:443']);
     expect(t.hits).toEqual(['/v1/SHA256SUMS']);
     expect(readFileSync(join(cacheDir, `${SUMS}-v1`), 'utf8')).toBe(sums());
     // Without the test authority (the default ones) the server is refused.
-    const e = await new Release({ version: 'v1', url: 'https://releases.test/v1', cacheDir: temp() })
+    const e = await new Release({
+      version: 'v1',
+      url: 'https://releases.test/v1',
+      cacheDir: temp(),
+      fetch: unreachableFetch(notFound).fetch,
+    })
       .digests(KEY, { tunnel: t.open([]) })
       .catch((x) => x as Error);
     expect(deployCode(e)).toBe('build_unavailable');
@@ -234,7 +271,13 @@ describe('the manifest', () => {
 
   test('a machine whose ssh does not forward: build_unavailable, saying so', async () => {
     const logged: string[] = [];
-    const rel = new Release({ version: 'v1', url: 'https://releases.test/v1', cacheDir: temp(), logger: (l) => logged.push(l) });
+    const rel = new Release({
+      version: 'v1',
+      url: 'https://releases.test/v1',
+      cacheDir: temp(),
+      logger: (l) => logged.push(l),
+      fetch: unreachableFetch(notFound).fetch,
+    });
     const e = await rel
       .digests(KEY, {
         tunnel: async () => {
@@ -278,13 +321,15 @@ describe('the manifest', () => {
 
   test('the hub does not try again for 10 minutes after the release was unreachable; nothing anywhere: build_unavailable, saying what was tried', async () => {
     let now = 0;
-    const rel = new Release({ version: 'v1', url: 'http://127.0.0.1:1/v1', cacheDir: temp(), now: () => now });
+    const f = unreachableFetch(refused);
+    const rel = new Release({ version: 'v1', url: 'https://releases.test/v1', cacheDir: temp(), now: () => now, fetch: f.fetch });
     const e = await rel.digests(KEY).catch((x) => x as Error);
     expect(deployCode(e)).toBe('build_unavailable');
     expect((e as Error).message).toContain('the hub cannot reach');
     expect((e as Error).message).toContain('--agent-dir');
     now += 60_000;
     expect(((await rel.digests(KEY).catch((x) => x)) as Error).message).toContain('lately');
+    expect(f.asked).toEqual(['https://releases.test/v1/SHA256SUMS']);
     const none = await new Release({ version: 'v1', cacheDir: temp() }).digests(KEY).catch((x) => x as Error);
     expect((none as Error).message).toContain('no release');
   });

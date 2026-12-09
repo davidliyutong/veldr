@@ -73,6 +73,8 @@ interface InstalledMeta {
   installedAt: string;
 }
 
+/** One install: the models it downloads (those the requested model requires
+ * and lacks first, then the model), its progress over all of them. */
 interface ActiveRun {
   ac: AbortController;
   state: 'downloading' | 'verifying';
@@ -80,6 +82,10 @@ interface ActiveRun {
   total: number;
   tmpPaths: string[];
   closeStream?: () => void;
+  models: readonly CatalogModel[];
+  /** The models it stands for, in `active` and its events: those it
+   * downloads and the requested one, last. */
+  ids: readonly ModelId[];
 }
 
 export interface ModelManagerOptions {
@@ -205,7 +211,7 @@ export class ModelManager {
   private readonly onBeforeRemove?: (model: ModelCatalogEntry, paths: readonly string[]) => Promise<void> | void;
   private readonly logger: Logger;
 
-  /** At most one active download per model id. */
+  /** At most one active download per model id (an install's every model). */
   private readonly active = new Map<ModelId, ActiveRun>();
   private readonly lastErrors = new Map<ModelId, string>();
 
@@ -222,6 +228,26 @@ export class ModelManager {
 
   private spec(id: string): CatalogModel | undefined {
     return this.catalog.find((m) => m.id === id);
+  }
+
+  /** The models m requires (catalog.ts `requires`). */
+  private requirements(m: CatalogModel): CatalogModel[] {
+    return (m.requires ?? []).map((id) => this.spec(id)).filter((r): r is CatalogModel => r !== undefined);
+  }
+
+  /** Whether the model and every model it requires are installed. */
+  ready(id: ModelId): boolean {
+    const m = this.spec(id);
+    return !!m && [m, ...this.requirements(m)].every((x) => this.readInstalled(x.id) !== undefined);
+  }
+
+  /** Whether run is still the install of its models (not cancelled or replaced). */
+  private owns(run: ActiveRun): boolean {
+    return this.active.get(run.ids[0]!) === run;
+  }
+
+  private release(run: ActiveRun): void {
+    for (const id of run.ids) if (this.active.get(id) === run) this.active.delete(id);
   }
 
   private metaPath(id: ModelId): string {
@@ -289,7 +315,7 @@ export class ModelManager {
       const run = this.active.get(m.id);
       const installed = this.readInstalled(m.id);
       const err = this.lastErrors.get(m.id);
-      const state: ModelInstallState = run ? run.state : installed ? 'installed' : err ? 'error' : 'not_installed';
+      const state: ModelInstallState = run ? run.state : this.ready(m.id) ? 'installed' : err ? 'error' : 'not_installed';
       return {
         id: m.id,
         role: m.role,
@@ -308,31 +334,40 @@ export class ModelManager {
     });
   }
 
-  /** Starts downloading (or seeding) & verifying model id in the background (single-flight per id). */
+  /** Starts downloading (or seeding) & verifying model id in the background
+   * (single-flight per id), with the models it requires that are not
+   * installed, as one install whose progress covers them all: when only
+   * those are missing, only they are downloaded. */
   startInstall(id: string): ModelStatusView {
     const m = this.spec(id);
     if (!m) throw new Fail('not_found', 404, `unknown model: ${id}`);
-    if (m.files.some((f) => !/^[a-f0-9]{64}$/.test(f.sha256))) {
-      throw new Fail('not_configured', 503, `model ${m.id} digest is not pinned yet`);
+    const missing = [...this.requirements(m), m].filter((x) => !this.readInstalled(x.id));
+    const models = missing.length > 0 ? missing : [m];
+    for (const x of models) {
+      if (x.files.some((f) => !/^[a-f0-9]{64}$/.test(f.sha256))) {
+        throw new Fail('not_configured', 503, `model ${x.id} digest is not pinned yet`);
+      }
     }
-    if (this.active.has(m.id)) {
+    const ids = [...new Set([...models.map((x) => x.id), m.id])];
+    if (ids.some((x) => this.active.has(x))) {
       throw new Fail('already_downloading', 409, `model ${m.id} is already downloading`);
     }
-    if (this.offline && !this.hasAllSeedCandidates(m)) {
-      throw new Fail('offline', 503, `model ${m.id} is unavailable offline (no matching seed file)`);
+    const unseeded = this.offline ? models.find((x) => !this.hasAllSeedCandidates(x)) : undefined;
+    if (unseeded) {
+      throw new Fail('offline', 503, `model ${unseeded.id} is unavailable offline (no matching seed file)`);
     }
 
     ensurePrivateDir(this.dir);
     ensurePrivateDir(join(this.dir, '.tmp'));
-    this.lastErrors.delete(m.id);
+    for (const x of ids) this.lastErrors.delete(x);
 
     const ac = new AbortController();
-    const total = m.files.reduce((sum, f) => sum + f.sizeBytes, 0);
-    const run: ActiveRun = { ac, state: 'downloading', received: 0, total, tmpPaths: [] };
-    this.active.set(m.id, run);
-    this.emit({ type: 'model_download', id: m.id, state: 'downloading', received: 0, total });
+    const total = models.reduce((sum, x) => sum + x.files.reduce((n, f) => n + f.sizeBytes, 0), 0);
+    const run: ActiveRun = { ac, state: 'downloading', received: 0, total, tmpPaths: [], models, ids };
+    for (const x of ids) this.active.set(x, run);
+    this.emitRun(run, { state: 'downloading', received: 0, total });
 
-    void this.performDownload(m, run);
+    void this.performDownload(run);
     return this.list().find((x) => x.id === m.id)!;
   }
 
@@ -342,6 +377,11 @@ export class ModelManager {
     } catch {
       // ignore broadcast errors
     }
+  }
+
+  /** The event of every model the install stands for. */
+  private emitRun(run: ActiveRun, ev: Omit<ModelDownloadEvent, 'type' | 'id'>): void {
+    for (const id of run.ids) this.emit({ type: 'model_download', id, ...ev });
   }
 
   private cleanupTmp(paths: readonly string[]): void {
@@ -404,137 +444,145 @@ export class ModelManager {
     return false;
   }
 
-  private async performDownload(m: CatalogModel, run: ActiveRun): Promise<void> {
+  private async performDownload(run: ActiveRun): Promise<void> {
     const nonce = randomBytes(6).toString('hex');
-    const stageDir = join(this.dir, '.tmp', `${m.id}-${nonce}`);
-    run.tmpPaths.push(stageDir);
     let lastEmit = 0;
+    const staged: Array<{ m: CatalogModel; stageDir: string; files: Record<string, string> }> = [];
 
     try {
-      ensurePrivateDir(stageDir);
-      const fileMap: Record<string, string> = {};
+      for (const m of run.models) {
+        const stageDir = join(this.dir, '.tmp', `${m.id}-${nonce}`);
+        run.tmpPaths.push(stageDir);
+        ensurePrivateDir(stageDir);
+        const fileMap: Record<string, string> = {};
 
-      for (const f of m.files) {
-        run.ac.signal.throwIfAborted();
-        if (!isSafeSegment(f.filename)) throw new Fail('io', 500, 'invalid model filename');
-        run.state = 'downloading';
-        const dst = join(stageDir, f.filename);
+        for (const f of m.files) {
+          run.ac.signal.throwIfAborted();
+          if (!isSafeSegment(f.filename)) throw new Fail('io', 500, 'invalid model filename');
+          run.state = 'downloading';
+          const dst = join(stageDir, f.filename);
 
-        // Prefer verified local seed file before hitting upstream network.
-        const seeded = await this.tryInstallFromSeed(m, f, dst, run);
-        if (seeded) {
+          // Prefer verified local seed file before hitting upstream network.
+          const seeded = await this.tryInstallFromSeed(m, f, dst, run);
+          if (seeded) {
+            run.state = 'verifying';
+            if (this.owns(run)) this.emitRun(run, { state: 'verifying', received: run.received, total: run.total });
+            fileMap[f.key] = f.filename;
+            continue;
+          }
+          if (this.offline) {
+            throw new Fail('offline', 503, `model ${m.id} is unavailable offline (no verified seed matched)`);
+          }
+
+          const res = await this.doFetch(f.url, { method: 'GET', signal: run.ac.signal });
+          if (!res.ok || !res.body) {
+            throw new Fail('provider_error', 502, `download failed (HTTP ${res.status})`);
+          }
+          const ws = createWriteStream(dst, { mode: 0o600 });
+          let streamErr: Error | null = null;
+          ws.on('error', (err) => {
+            streamErr = err;
+          });
+          const hash = createHash('sha256');
+          const reader = res.body.getReader();
+          run.closeStream = () => {
+            ws.destroy();
+            void reader.cancel().catch(() => {});
+          };
+          let fileBytes = 0;
+          const maxAllowed = Math.max(f.sizeBytes + (16 << 20), Math.ceil(f.sizeBytes * 1.05));
+
+          try {
+            for (;;) {
+              run.ac.signal.throwIfAborted();
+              const { done, value } = await reader.read();
+              if (done) break;
+              fileBytes += value.byteLength;
+              run.received += value.byteLength;
+              if (fileBytes > maxAllowed) {
+                throw new Fail('too_large', 413, 'downloaded model exceeded pinned size limit');
+              }
+              hash.update(value);
+              await writeChunkSafe(ws, value, () => streamErr);
+              const now = Date.now();
+              if (now - lastEmit >= 250 && this.owns(run)) {
+                lastEmit = now;
+                this.emitRun(run, { state: 'downloading', received: run.received, total: run.total });
+              }
+            }
+            await finishStreamSafe(ws, () => streamErr);
+            if (process.platform !== 'win32') chmodSync(dst, 0o600);
+          } catch (e) {
+            ws.destroy();
+            await reader.cancel().catch(() => {});
+            throw e;
+          } finally {
+            run.closeStream = undefined;
+          }
+
           run.state = 'verifying';
-          if (this.active.get(m.id) === run) {
-            this.emit({ type: 'model_download', id: m.id, state: 'verifying', received: run.received, total: run.total });
+          if (this.owns(run)) this.emitRun(run, { state: 'verifying', received: run.received, total: run.total });
+          const digest = hash.digest('hex');
+          if (digest !== f.sha256) {
+            throw new Fail('checksum_mismatch', 502, `SHA-256 mismatch for ${f.filename}`);
           }
           fileMap[f.key] = f.filename;
-          continue;
         }
-        if (this.offline) {
-          throw new Fail('offline', 503, `model ${m.id} is unavailable offline (no verified seed matched)`);
-        }
-
-        const res = await this.doFetch(f.url, { method: 'GET', signal: run.ac.signal });
-        if (!res.ok || !res.body) {
-          throw new Fail('provider_error', 502, `download failed (HTTP ${res.status})`);
-        }
-        const ws = createWriteStream(dst, { mode: 0o600 });
-        let streamErr: Error | null = null;
-        ws.on('error', (err) => {
-          streamErr = err;
-        });
-        const hash = createHash('sha256');
-        const reader = res.body.getReader();
-        run.closeStream = () => {
-          ws.destroy();
-          void reader.cancel().catch(() => {});
-        };
-        let fileBytes = 0;
-        const maxAllowed = Math.max(f.sizeBytes + (16 << 20), Math.ceil(f.sizeBytes * 1.05));
-
-        try {
-          for (;;) {
-            run.ac.signal.throwIfAborted();
-            const { done, value } = await reader.read();
-            if (done) break;
-            fileBytes += value.byteLength;
-            run.received += value.byteLength;
-            if (fileBytes > maxAllowed) {
-              throw new Fail('too_large', 413, 'downloaded model exceeded pinned size limit');
-            }
-            hash.update(value);
-            await writeChunkSafe(ws, value, () => streamErr);
-            const now = Date.now();
-            if (now - lastEmit >= 250 && this.active.get(m.id) === run) {
-              lastEmit = now;
-              this.emit({ type: 'model_download', id: m.id, state: 'downloading', received: run.received, total: run.total });
-            }
-          }
-          await finishStreamSafe(ws, () => streamErr);
-          if (process.platform !== 'win32') chmodSync(dst, 0o600);
-        } catch (e) {
-          ws.destroy();
-          await reader.cancel().catch(() => {});
-          throw e;
-        } finally {
-          run.closeStream = undefined;
-        }
-
-        run.state = 'verifying';
-        if (this.active.get(m.id) === run) {
-          this.emit({ type: 'model_download', id: m.id, state: 'verifying', received: run.received, total: run.total });
-        }
-        const digest = hash.digest('hex');
-        if (digest !== f.sha256) {
-          throw new Fail('checksum_mismatch', 502, `SHA-256 mismatch for ${f.filename}`);
-        }
-        fileMap[f.key] = f.filename;
+        staged.push({ m, stageDir, files: fileMap });
       }
 
-      if (run.ac.signal.aborted || this.active.get(m.id) !== run) {
+      if (run.ac.signal.aborted || !this.owns(run)) {
         throw new Fail('cancelled', 499, 'download cancelled');
       }
 
-      // Atomic enable: move verified version dir into place, then atomically replace installed.json.
-      const modelRoot = join(this.dir, m.id);
-      ensurePrivateDir(modelRoot);
-      const targetVerDir = join(modelRoot, m.version);
-      if (existsSync(targetVerDir)) rmSync(targetVerDir, { recursive: true, force: true });
-      renameSync(stageDir, targetVerDir);
-      run.tmpPaths.length = 0;
+      // Every model verified: enable each (those required first).
+      for (const { m, stageDir, files } of staged) {
+        this.activate(m, stageDir, files, nonce);
+        run.tmpPaths.splice(run.tmpPaths.indexOf(stageDir), 1);
+      }
 
-      const meta: InstalledMeta = {
-        id: m.id,
-        version: m.version,
-        abi: m.abi,
-        sha256: m.files[0]!.sha256,
-        files: fileMap,
-        installedAt: new Date().toISOString(),
-      };
-      const tmpMeta = join(modelRoot, `.installed-${nonce}.json`);
-      writeFileSync(tmpMeta, JSON.stringify(meta, null, 2) + '\n', { mode: 0o600 });
-      if (process.platform !== 'win32') chmodSync(tmpMeta, 0o600);
-      renameSync(tmpMeta, this.metaPath(m.id));
-
-      if (this.active.get(m.id) === run) {
-        this.active.delete(m.id);
-        this.emit({ type: 'model_download', id: m.id, state: 'installed', received: run.total, total: run.total });
+      if (this.owns(run)) {
+        this.release(run);
+        this.emitRun(run, { state: 'installed', received: run.total, total: run.total });
       }
     } catch (e) {
       run.closeStream?.();
       run.closeStream = undefined;
       this.cleanupTmp(run.tmpPaths);
-      const stillCurrent = this.active.get(m.id) === run;
-      if (stillCurrent) this.active.delete(m.id);
+      const stillCurrent = this.owns(run);
+      if (stillCurrent) this.release(run);
       if (run.ac.signal.aborted || !stillCurrent) {
-        if (stillCurrent) this.emit({ type: 'model_download', id: m.id, state: 'not_installed' });
+        if (stillCurrent) this.emitRun(run, { state: 'not_installed' });
         return;
       }
       const code = e instanceof Fail ? e.code : 'provider_error';
-      this.lastErrors.set(m.id, code);
-      this.logger(`ai model ${m.id}: download failed (${code})`);
-      this.emit({ type: 'model_download', id: m.id, state: 'error', error: code });
+      for (const id of run.ids) this.lastErrors.set(id, code);
+      this.logger(`ai model ${run.ids.join(' + ')}: download failed (${code})`);
+      this.emitRun(run, { state: 'error', error: code });
     }
+  }
+
+  /** Atomic enable: moves the verified version dir into place, then
+   * atomically replaces installed.json. */
+  private activate(m: CatalogModel, stageDir: string, files: Record<string, string>, nonce: string): void {
+    const modelRoot = join(this.dir, m.id);
+    ensurePrivateDir(modelRoot);
+    const targetVerDir = join(modelRoot, m.version);
+    if (existsSync(targetVerDir)) rmSync(targetVerDir, { recursive: true, force: true });
+    renameSync(stageDir, targetVerDir);
+
+    const meta: InstalledMeta = {
+      id: m.id,
+      version: m.version,
+      abi: m.abi,
+      sha256: m.files[0]!.sha256,
+      files,
+      installedAt: new Date().toISOString(),
+    };
+    const tmpMeta = join(modelRoot, `.installed-${nonce}.json`);
+    writeFileSync(tmpMeta, JSON.stringify(meta, null, 2) + '\n', { mode: 0o600 });
+    if (process.platform !== 'win32') chmodSync(tmpMeta, 0o600);
+    renameSync(tmpMeta, this.metaPath(m.id));
   }
 
   /** Cancels an active download and cleans temporary files. */
@@ -543,19 +591,29 @@ export class ModelManager {
     if (!m) throw new Fail('not_found', 404, `unknown model: ${id}`);
     const run = this.active.get(m.id);
     if (!run) return false;
-    this.active.delete(m.id);
+    this.release(run);
     run.ac.abort();
     run.closeStream?.();
     run.closeStream = undefined;
     this.cleanupTmp(run.tmpPaths);
-    this.emit({ type: 'model_download', id: m.id, state: 'not_installed' });
+    this.emitRun(run, { state: 'not_installed' });
     return true;
   }
 
-  /** Unloads any active worker holding this model and removes its files from disk. */
+  /** Unloads any active worker holding this model and removes its files from
+   * disk, with the models it requires that no other installed model requires. */
   async remove(id: string): Promise<boolean> {
     const m = this.spec(id);
     if (!m) throw new Fail('not_found', 404, `unknown model: ${id}`);
+    const removed = await this.removeOne(m);
+    for (const r of this.requirements(m)) {
+      const needed = this.catalog.some((o) => o.id !== m.id && o.requires?.includes(r.id) && this.readInstalled(o.id));
+      if (!needed) await this.removeOne(r);
+    }
+    return removed;
+  }
+
+  private async removeOne(m: CatalogModel): Promise<boolean> {
     if (this.active.has(m.id)) this.cancelInstall(m.id);
     const meta = this.readInstalled(m.id);
     const paths = meta ? Object.values(meta.files).map((rel) => join(this.dir, m.id, meta.version, rel)) : [];
@@ -571,7 +629,7 @@ export class ModelManager {
   }
 
   close(): void {
-    for (const run of this.active.values()) {
+    for (const run of new Set(this.active.values())) {
       run.ac.abort();
       run.closeStream?.();
       this.cleanupTmp(run.tmpPaths);

@@ -1,12 +1,26 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { existsSync, lutimesSync, mkdirSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  lutimesSync,
+  mkdirSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { createServer } from 'node:net';
 import { join } from 'node:path';
 import { Access } from '#shared/proto/agentproto/index.ts';
 import { dirsOf } from '#shared/host/hostdirs.ts';
 import { discard } from '#shared/lib/log.ts';
 import { cleanEnv, hiddenEnv } from './env.ts';
-import { TerminalCore } from './hc.ts';
-import { housekeepOnce, ownDirs, pruneHosts, pruneOlder, pruneStaged } from './housekeeping.ts';
+import { TerminalCore } from './core.ts';
+import { housekeepOnce, ownDirs, pruneHosts, pruneOlder, pruneStaged, pruneTermcoreDBs } from './housekeeping.ts';
+import { notePending, PENDING_DIR, sweepPending, UPLOAD_TEMP_PREFIX } from './pending.ts';
+import { pruneTempSockets } from './sockets.ts';
 import { FDA_SCRIPT, accessOf, filesAccess, privacyStatus, terminalsAccess } from './privacy.ts';
 import { FakeCore } from './testdata/fakehc.ts';
 import { tempHome } from './testing.ts';
@@ -42,17 +56,121 @@ describe('housekeeping', () => {
     const dir = join(h.home, 'hosts');
     for (const name of ['me', 'idle', 'gone', 'recent']) mkdirSync(join(dir, name, 'hc'), { recursive: true });
     for (const name of ['idle', 'gone']) writeFileSync(join(dir, name, 'node.log'), '');
+    writeFileSync(join(dir, 'idle', 'pty-holder'), '');
     age(join(dir, 'idle'), 40 * DAY);
     age(join(dir, 'gone'), 200 * DAY);
     age(join(dir, 'me'), 400 * DAY);
     await pruneHosts(dir, 'me', new Date(), discard);
     expect(existsSync(join(dir, 'idle', 'hc'))).toBe(true);
+    expect(existsSync(join(dir, 'idle', 'pty-holder'))).toBe(true);
     expect(existsSync(join(dir, 'idle', 'node.log'))).toBe(false);
     expect(Date.now() - statSync(join(dir, 'idle')).mtimeMs).toBeGreaterThan(39 * DAY);
     expect(existsSync(join(dir, 'gone'))).toBe(false);
     expect(existsSync(join(dir, 'me'))).toBe(true);
     expect(existsSync(join(dir, 'recent'))).toBe(true);
   });
+
+  test('ambiguous multi-candidate legacy host directories of another machine stay untouched', async () => {
+    const dir = join(h.home, 'hosts-ambiguous');
+    for (const name of ['me', 'alpha-11223344', 'alpha-2-11223344', 'solo-55667788']) {
+      mkdirSync(join(dir, name), { recursive: true });
+      writeFileSync(join(dir, name, 'node.log'), 'log');
+      age(join(dir, name), 200 * DAY);
+    }
+    await pruneHosts(dir, 'me', new Date(), discard);
+    expect(existsSync(join(dir, 'alpha-11223344', 'node.log'))).toBe(true);
+    expect(existsSync(join(dir, 'alpha-2-11223344', 'node.log'))).toBe(true);
+    expect(existsSync(join(dir, 'solo-55667788'))).toBe(false);
+  });
+
+  test('housekeepOnce wires sweepPending against host/pending', async () => {
+    const base = join(h.home, '.hk-pend');
+    const host = join(base, 'hosts', 'me');
+    const user = join(h.home, '.hk-pend-user');
+    mkdirSync(join(host, PENDING_DIR), { recursive: true });
+    mkdirSync(user, { recursive: true });
+    const tmp = join(user, `${UPLOAD_TEMP_PREFIX}deadbeef`);
+    writeFileSync(tmp, 'partial');
+    const note = join(host, PENDING_DIR, 'stale.json');
+    writeFileSync(note, JSON.stringify({ path: tmp, pid: process.pid, start: 'other-start' }));
+    age(note, 2 * DAY);
+    await housekeepOnce(base, host, discard, new Date(), []);
+    expect(existsSync(tmp)).toBe(false);
+    expect(existsSync(note)).toBe(false);
+  });
+});
+
+test("another host's terminal core state goes with its directory, after 180 days unused; this host's is touched", async () => {
+  const base = join(h.home, '.tc');
+  mkdirSync(base, { recursive: true });
+  for (const f of ['termcore-me.db', 'termcore-me.db-wal', 'termcore-old.db', 'termcore-old.db-shm', 'termcore-new.db'])
+    writeFileSync(join(base, f), '');
+  for (const f of ['termcore-me.db', 'termcore-old.db', 'termcore-old.db-shm']) age(join(base, f), 200 * DAY);
+  writeFileSync(join(base, 'termcore-idle.db'), '');
+  age(join(base, 'termcore-idle.db'), 40 * DAY);
+  await pruneTermcoreDBs(base, 'me', new Date(), discard);
+  expect(existsSync(join(base, 'termcore-old.db'))).toBe(false);
+  expect(existsSync(join(base, 'termcore-old.db-shm'))).toBe(false);
+  expect(existsSync(join(base, 'termcore-new.db'))).toBe(true);
+  // 40 days: its host's pty-holders may still run.
+  expect(existsSync(join(base, 'termcore-idle.db'))).toBe(true);
+  expect(Date.now() - statSync(join(base, 'termcore-me.db')).mtimeMs).toBeLessThan(DAY);
+});
+
+// What the sweep of uploads' temporary files removes: a regular file of
+// this user named as they are, whose writer is gone; never a running
+// writer's, another name, or what a link names; a note it cannot read
+// goes after a day.
+test("uploads' temporary files whose writers are gone go, and nothing else", async () => {
+  const host = join(h.home, '.pend', 'host');
+  const dir = join(h.home, '.pend', 'user');
+  mkdirSync(join(host, PENDING_DIR), { recursive: true });
+  mkdirSync(dir, { recursive: true });
+  const left = join(dir, `${UPLOAD_TEMP_PREFIX}0a`);
+  const live = join(dir, `${UPLOAD_TEMP_PREFIX}0b`);
+  const other = join(dir, 'report.txt');
+  const link = join(dir, `${UPLOAD_TEMP_PREFIX}0c`);
+  for (const p of [left, live, other]) writeFileSync(p, 'x');
+  symlinkSync(other, link);
+  await notePending(host, live);
+  const gone = { pid: process.pid, start: 'another' };
+  for (const [name, path] of [
+    ['a', left],
+    ['b', other],
+    ['c', link],
+  ])
+    writeFileSync(join(host, PENDING_DIR, `${name}.json`), JSON.stringify({ path, ...gone }));
+  writeFileSync(join(host, PENDING_DIR, 'torn.json'), '{"pa');
+  writeFileSync(join(host, PENDING_DIR, 'old.json'), '{"pa');
+  age(join(host, PENDING_DIR, 'old.json'), 2 * DAY);
+  await sweepPending(host, discard);
+  expect([existsSync(left), existsSync(live), existsSync(other), lstatSync(link).isSymbolicLink()]).toEqual([false, true, true, true]);
+  // The running writer's note and the torn one stay.
+  expect(readdirSync(join(host, PENDING_DIR)).length).toBe(2);
+  expect(readdirSync(join(host, PENDING_DIR))).toContain('torn.json');
+});
+
+// A socket listenUnix bound under its temporary name and a process that
+// ended before renaming it left goes after 10 minutes; nothing else of the
+// run directory does.
+test("listenUnix's temporary sockets left behind go", async () => {
+  const run = join(h.home, '.run-tmp');
+  mkdirSync(run, { recursive: true });
+  /** A socket file at name, its server gone. */
+  const leave = async (name: string) => {
+    const at = join(run, 'bind.sock');
+    const srv = createServer();
+    await new Promise<void>((res) => srv.listen(at, res));
+    renameSync(at, join(run, name));
+    await new Promise((res) => srv.close(res));
+  };
+  await leave('.0a1b2c3d4e5f60');
+  await leave('.0a1b');
+  await leave('node.sock');
+  writeFileSync(join(run, '.0abc'), '');
+  for (const f of ['.0a1b2c3d4e5f60', 'node.sock', '.0abc']) age(join(run, f), 20 * 60_000);
+  await pruneTempSockets(run, Date.now(), discard);
+  expect(readdirSync(run).sort()).toEqual(['.0a1b', '.0abc', 'node.sock']);
 });
 
 describe('housekeeping follows no link', () => {
@@ -159,6 +277,11 @@ describe('Full Disk Access', () => {
       core.close();
     }
     const hc = new TerminalCore('', dirsOf(join(h.home, '.p')));
-    expect(await privacyStatus(h.home, hc, undefined, 'linux')).toEqual({ files: Access.Unknown, terminals: Access.Unknown, hc: hc.bin });
+    expect(await privacyStatus(h.home, hc, undefined, 'linux')).toEqual({
+      files: Access.Unknown,
+      terminals: Access.Unknown,
+      hc: hc.herdr.bin,
+      kind: 'herdr-core',
+    });
   });
 });

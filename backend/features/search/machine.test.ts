@@ -9,9 +9,10 @@ import { rig, machineOf, type Rig } from '#machine/testing.ts';
 import { searchMachine, type SearchMachineOptions } from './machine.ts';
 import { Collector } from './machine/collector.ts';
 import { MAX_PREVIEW, excerpt } from './machine/excerpt.ts';
-import { Matcher, SKIPPED, rgGlobs, splitGlobs } from './machine/glob.ts';
+import { DEFAULT_IGNORED_DIRS, Matcher, SKIPPED, VCS_DIRS, rgGlobs, splitGlobs } from './machine/glob.ts';
 import { MAX_FILE_SIZE } from './machine/query.ts';
-import { RgParser, bundledRg, lookPath, rgArgs, rgEnviron, rgPlatform } from './machine/rg.ts';
+import { CHUNK_SIZE, MAX_WALK_LINE } from './machine/walk.ts';
+import { MAX_RG_LINE, RgParser, bundledRg, lookPath, rgArgs, rgEnviron, rgPlatform } from './machine/rg.ts';
 import { MAX_GLOBS, MAX_QUERY, MAX_RESULTS, searchProtocol, type SearchParams } from './protocol.ts';
 
 let r: Rig | undefined;
@@ -130,6 +131,58 @@ describe('search', () => {
     expect(await codeOf(search({ dir, query: '(', regex: true }))).toBe('bad_regex');
   });
 
+  async function noIgnoreCases(rg: string) {
+    const rr = await start({ findRg: () => rg });
+    const dir = join(rr.home, 'repo');
+    tree(dir, {
+      '.git/HEAD': 'ref: refs/heads/main\n',
+      '.git/config': 'needle\n',
+      '.gitignore': 'dist/\nignored.log\n',
+      'src/app.ts': 'needle\n',
+      'dist/bundle.js': 'needle\n',
+      'ignored.log': 'needle\n',
+      'node_modules/pkg/index.js': 'needle\n',
+      'excluded/skip.txt': 'needle\n',
+    });
+    // Default (noIgnore omitted or false): .gitignore, node_modules and .git are skipped.
+    const def = await search({ dir, query: 'needle' });
+    expect(summary(def)).toEqual(['excluded/skip.txt:1:1', 'src/app.ts:1:1']);
+    expect(summary(await search({ dir, query: 'needle', noIgnore: false }))).toEqual(['excluded/skip.txt:1:1', 'src/app.ts:1:1']);
+
+    // noIgnore: true searches .gitignore-ignored files and node_modules, while .git stays skipped.
+    const all = await search({ dir, query: 'needle', noIgnore: true });
+    expect(summary(all)).toEqual([
+      'dist/bundle.js:1:1',
+      'excluded/skip.txt:1:1',
+      'ignored.log:1:1',
+      'node_modules/pkg/index.js:1:1',
+      'src/app.ts:1:1',
+    ]);
+    // Explicit user excludes still apply even when noIgnore is true.
+    const filtered = await search({ dir, query: 'needle', noIgnore: true, exclude: 'excluded' });
+    expect(summary(filtered)).toEqual(['dist/bundle.js:1:1', 'ignored.log:1:1', 'node_modules/pkg/index.js:1:1', 'src/app.ts:1:1']);
+  }
+
+  test('noIgnore includes .gitignore and node_modules in the walker while keeping .git skipped', () => noIgnoreCases(''));
+
+  test.skipIf(!rg)('noIgnore includes .gitignore and node_modules in ripgrep while keeping .git skipped', () => noIgnoreCases(rg));
+
+  test.skipIf(!rg)('ripgrep skips huge minified lines safely and reports long_line truncation', async () => {
+    const rr = await start({ findRg: () => rg });
+    const dir = join(rr.home, 'minified');
+    tree(dir, {
+      'src/ok.ts': 'const x = "needle";\n',
+      // Exceeds MAX_RG_LINE (256 KiB) on a single line while staying under RG_MAX_FILE_SIZE (4 MiB).
+      'dist/bundle.min.js': 'a'.repeat(MAX_RG_LINE + 4096) + 'needle' + 'b'.repeat(1024) + '\n',
+    });
+    const res = await search({ dir, query: 'needle', noIgnore: true });
+    expect(res.engine).toBe('rg');
+    expect(summary(res)).toEqual(['src/ok.ts:1:12']);
+    expect(res.truncated).toBe(true);
+    expect(res.reason).toBe('long_line');
+    expect(res.skippedLongLines).toBe(1);
+  });
+
   test('the walker’s expressions are RE2’s: no expression or text holds the node; lookaround and backreferences are bad_regex', async () => {
     const rr = await start({ findRg: () => '' });
     const dir = join(rr.home, 'p');
@@ -138,8 +191,8 @@ describe('search', () => {
       // many ways through (a+)+ and (a|aa)* before it fails.
       'run.txt': 'a'.repeat(200_000) + '\n',
       'crlf.txt': 'one\r\nend needle\r\n',
-      // One line of near a megabyte with a match every few bytes.
-      'wide.txt': 'ab '.repeat(300_000),
+      // One wide line (within MAX_WALK_LINE) with a match every few bytes.
+      'wide.txt': 'ab '.repeat(80_000),
     });
     const timed = async (p: Partial<SearchParams>) => {
       const began = performance.now();
@@ -164,7 +217,49 @@ describe('search', () => {
       expect([query, await codeOf(search({ dir, query, regex: true }))]).toEqual([query, 'bad_regex']);
   });
 
-  test('the walker reads a line that is not UTF-8 as the Go agent did', async () => {
+  test('the walker streams 1–4 MiB files, handles UTF-8/CRLF chunk boundaries, aborts binary early, and skips overlong lines', async () => {
+    expect(MAX_FILE_SIZE).toBe(4 << 20);
+    const rr = await start({ findRg: () => '' });
+    const dir = join(rr.home, 'stream');
+    // 1. A 2 MiB text file (between the old 1 MiB cap and the new 4 MiB cap) is searched in chunks.
+    const line64 = 'x'.repeat(63) + '\n';
+    const twoMiB = line64.repeat(32_768) + 'found needle near end\n';
+    // 2. A 2 MiB binary file with NUL inside the first 8 KiB is aborted immediately.
+    const binTwoMiB = Buffer.concat([Buffer.from('hdr\x00'), Buffer.alloc(2 << 20, 0x61), Buffer.from('\nneedle\n')]);
+    // 3. A 4-byte emoji and CRLF split directly across the 64 KiB chunk boundary.
+    const beforeBoundary = 'p'.repeat(CHUNK_SIZE - 2);
+    const splitUtf8 = Buffer.from(beforeBoundary + '😀needle\r\n');
+    const crlfPad = 'q'.repeat(CHUNK_SIZE - 7);
+    const splitCrlf = Buffer.from(crlfPad + 'needle\r\nafter\n');
+    // 4. An overlong minified line (> MAX_WALK_LINE = 256 KiB) is dropped in O(1) memory while subsequent lines match.
+    const overlong = 'a'.repeat(MAX_WALK_LINE + 4096) + 'needle\nsecond line needle\n';
+    tree(dir, {
+      'big2m.txt': twoMiB,
+      'bin2m.dat': binTwoMiB,
+      'utf8-boundary.txt': splitUtf8,
+      'crlf-boundary.txt': splitCrlf,
+      'minified.js': overlong,
+      'over4m.txt': 'a'.repeat(MAX_FILE_SIZE) + '\nneedle\n',
+    });
+
+    const res = await search({ dir, query: 'needle' });
+    expect(res.engine).toBe('builtin');
+    expect(summary(res)).toEqual([
+      'big2m.txt:32769:7',
+      `crlf-boundary.txt:1:${CHUNK_SIZE - 6}`,
+      'minified.js:2:13',
+      `utf8-boundary.txt:1:${CHUNK_SIZE + 1}`,
+    ]);
+    expect(res.truncated).toBe(true);
+    expect(res.reason).toBe('long_line');
+    expect(res.skippedLongLines).toBe(1);
+
+    // Regex end-of-line anchor matches across the split CRLF boundary without trailing '\r'.
+    const eol = await search({ dir, query: 'needle$', regex: true, include: 'crlf-boundary.txt' });
+    expect(summary(eol)).toEqual([`crlf-boundary.txt:1:${CHUNK_SIZE - 6}`]);
+  });
+
+  test('the walker reads a byte that is not UTF-8 as one replacement character', async () => {
     const rr = await start({ findRg: () => '' });
     tree(rr.home, { 'bad.txt': Buffer.from([0x61, 0xff, ...Buffer.from('needle 😀needle\n')]) });
     const res = await search({ query: 'needle' });
@@ -282,13 +377,43 @@ describe('ripgrep', () => {
     p.push(Buffer.from('x'.repeat(200 << 10) + '\n' + RG_OUTPUT.split('\n')[1] + '\n'));
     p.end();
     expect(c.res.matchCount).toBe(2);
+    expect(p.skippedLongLines).toBe(0);
   });
 
-  test('its arguments: the query after --, no configuration, the globs', () => {
+  test('overlong ripgrep match JSON lines are dropped before JSON.parse and counted', () => {
+    const c = new Collector('rg', 100);
+    const p = new RgParser(c, 8 << 10);
+    const hugeMatch =
+      '{"type":"match","data":{"path":{"text":"./bundle.min.js"},"lines":{"text":"' +
+      'z'.repeat(64 << 10) +
+      'needle"},"line_number":1,"submatches":[{"match":{"text":"needle"},"start":65536,"end":65542}]}}\n';
+    const nextMatch = RG_OUTPUT.split('\n')[1] + '\n';
+    const raw = Buffer.from(hugeMatch + nextMatch);
+    // Feed in small chunks to verify streaming O(1) discard across chunk boundaries.
+    for (let i = 0; i < raw.length; i += 512) p.push(raw.subarray(i, i + 512));
+    p.end();
+    expect(p.seen).toBe(true);
+    expect(p.skippedLongLines).toBe(1);
+    expect(c.res.matchCount).toBe(2);
+    expect(c.res.files.map((f) => f.path)).toEqual(['src/a.go']);
+  });
+
+  test('its arguments: the query after --, no configuration, the globs, and noIgnore', () => {
     const args = rgArgs({ query: '-e', includes: [], excludes: [] });
     expect(args.slice(-3)).toEqual(['--', '-e', '.']);
-    for (const a of ['--no-config', '--fixed-strings', '--ignore-case', '--json']) expect(args).toContain(a);
+    for (const a of ['--no-config', '--fixed-strings', '--ignore-case', '--json', '--max-filesize']) expect(args).toContain(a);
+    expect(args).not.toContain('--no-ignore');
+    for (const d of SKIPPED) expect(args).toContain(`--glob=!${d}`);
     expect(rgEnviron({ A: '1', RIPGREP_CONFIG_PATH: '/x' })).toEqual({ A: '1' });
+
+    const ignoredArgs = rgArgs({ query: '-e', noIgnore: true, includes: [], excludes: ['dist'] });
+    expect(ignoredArgs).toContain('--no-ignore');
+    expect(ignoredArgs).toContain('--no-config');
+    expect(ignoredArgs).toContain('--max-filesize');
+    for (const d of VCS_DIRS) expect(ignoredArgs).toContain(`--glob=!${d}`);
+    for (const d of DEFAULT_IGNORED_DIRS) expect(ignoredArgs).not.toContain(`--glob=!${d}`);
+    expect(ignoredArgs).toContain('--glob=!dist');
+    expect(ignoredArgs.slice(-3)).toEqual(['--', '-e', '.']);
   });
 
   test("the copy of code-server's newest install", async () => {
@@ -344,6 +469,12 @@ describe('patterns', () => {
       '--glob=!*.min.js',
       '--glob=!/out',
     ]);
+    expect(rgGlobs(['src'], ['dist'], true)).toEqual([
+      ...VCS_DIRS.map((d) => `--glob=!${d}`),
+      '--glob=src',
+      '--glob=**/src/**',
+      '--glob=!dist',
+    ]);
   });
 });
 
@@ -355,7 +486,7 @@ describe('previews', () => {
     expect(preview.startsWith('…')).toBe(true);
     expect(preview.endsWith('…')).toBe(true);
     expect([...preview].length).toBe(MAX_PREVIEW + 2);
-    expect(preview.slice(ranges![0][0], ranges![0][1])).toBe('needle');
+    expect(preview.slice(ranges[0][0], ranges[0][1])).toBe('needle');
     // A match past the preview's end is not marked.
     expect(
       excerpt(line, [

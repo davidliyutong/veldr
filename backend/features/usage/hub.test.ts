@@ -1,6 +1,5 @@
 // The feature's routes in a hub whose machines' agents answer the usage
-// actions as the Go agent does (the Go hub's session_test.go and the
-// routes of usage_test.go): what is guarded, the ETags, the refresh, the
+// actions as a node does: what is guarded, the ETags, the refresh, the
 // DeepSeek key, and a session's numbers.
 import { afterEach, expect, test } from 'bun:test';
 import { discard } from '#shared/lib/log.ts';
@@ -32,7 +31,7 @@ test('guards', async () => {
     });
   const { problems, checked } = await checkGuarded(hub('admin'), hub('view'), { machine: 'x' });
   expect(problems).toEqual([]);
-  expect(checked.sort()).toEqual(['POST /api/p/usage/refresh', 'PUT /api/m/:id/p/usage/deepseek-key']);
+  expect(checked.sort()).toEqual(['POST /api/m/:id/p/usage/agy-read', 'POST /api/p/usage/refresh', 'PUT /api/m/:id/p/usage/deepseek-key']);
 });
 
 test('the kinds whose sessions are priced', () => {
@@ -53,7 +52,7 @@ type Answer = (action: string, params: Record<string, unknown>) => Reply | Promi
 
 /** A hub with the feature whose machines box and gpu answer with answer
  * (far is off); every call is recorded. */
-async function withHub(answer: Answer, level: Level = 'admin') {
+async function withHub(answer: Answer, level: Level = 'admin', opts: { now?: () => number; useEventDriven?: boolean } = {}) {
   const calls: Array<[string, Record<string, unknown>]> = [];
   const serve = async (h: Header, conn: AgentStream) => {
     try {
@@ -76,7 +75,13 @@ async function withHub(answer: Answer, level: Level = 'admin') {
     logger: discard,
     machines,
     settings: st,
-    features: [usageFeature({ tickMs: 20, status: () => Promise.reject(new Error('no status pages in tests')) })],
+    features: [
+      usageFeature({
+        ...(opts.useEventDriven ? {} : { tickMs: 20 }),
+        ...(opts.now ? { now: opts.now } : {}),
+        status: () => Promise.reject(new Error('no status pages in tests')),
+      }),
+    ],
   });
   stops.push(running(hub));
   await waitFor('machines ready', () => machines.get('box')!.ready && machines.get('gpu')!.ready);
@@ -120,8 +125,11 @@ const answers: Answer = (action) => {
 test('snapshot and spend', async () => {
   const { request, of } = await withHub(answers);
   await waitFor('a poll', () => of('limits').length >= 2);
+  // Startup background poll omits claudeKeychain (no Keychain prompt at Hub boot).
+  expect(of('limits')[0]?.claudeKeychain).toBeUndefined();
   // The second machine is told to skip the account the first read.
   expect(of('limits')[1]).toMatchObject({ skip: ['claude:acc-1'] });
+  expect(of('limits')[1]?.claudeKeychain).toBeUndefined();
   let res = await request('GET', '/api/p/usage?watch=1');
   const etag = res.headers.get('ETag')!;
   const s = (await res.json()) as { accounts: { key: string; machines: string[] }[] };
@@ -142,18 +150,41 @@ test('snapshot and spend', async () => {
 });
 
 test('refresh and the DeepSeek key', async () => {
-  const { request, of, audit } = await withHub(answers);
-  let res = await request('POST', '/api/p/usage/refresh');
+  let savedKey = false;
+  const { request, of, audit } = await withHub((action, p) => {
+    if (action === 'setDeepseekKey') {
+      savedKey = Boolean(p.key);
+      return { ok: true, plugin: { set: savedKey } };
+    }
+    if (action === 'deepseekKeyStatus') return { ok: true, plugin: { saved: savedKey } };
+    return answers(action, p);
+  });
+  let res = await request('GET', '/api/m/box/p/usage/deepseek-key');
+  expect([res.status, await res.json()]).toEqual([200, { saved: false }]);
+  res = await request('POST', '/api/p/usage/refresh');
   const r = (await res.json()) as { queued: boolean; at: number };
   expect([res.status, r.queued, typeof r.at]).toEqual([202, true, 'number']);
   res = await request('PUT', '/api/m/box/p/usage/deepseek-key', { body: JSON.stringify({ key: 'sk-secret' }) });
   expect([res.status, await res.json()]).toEqual([200, { ok: true }]);
   expect(of('setDeepseekKey')).toEqual([{ key: 'sk-secret' }]);
+  res = await request('GET', '/api/m/box/p/usage/deepseek-key');
+  expect([res.status, await res.json()]).toEqual([200, { saved: true }]);
   res = await request('PUT', '/api/m/box/p/usage/deepseek-key', { body: 'x'.repeat(5000) });
   expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_request']);
+  // A body without its key is not one that removes it.
+  res = await request('PUT', '/api/m/box/p/usage/deepseek-key', { body: 'null' });
+  expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_request']);
+  expect(of('setDeepseekKey')).toHaveLength(1);
   // The key is not audited.
   expect(audit.text()).not.toContain('sk-secret');
-  expect(audit.records().map((a) => a.event)).toEqual(['usage.refresh', 'usage.deepseek_key', 'usage.deepseek_key']);
+  expect(audit.records().map((a) => a.event)).toEqual(['usage.refresh', 'usage.deepseek_key', 'usage.deepseek_key', 'usage.deepseek_key']);
+
+  // Older node without deepseekKeyStatus degrades gracefully to { saved: false }.
+  const old = await withHub((action, p) =>
+    action === 'deepseekKeyStatus' ? { ok: false, code: 'bad_params', error: 'unknown action "deepseekKeyStatus"' } : answers(action, p),
+  );
+  const oldRes = await old.request('GET', '/api/m/box/p/usage/deepseek-key');
+  expect([oldRes.status, await oldRes.json()]).toEqual([200, { saved: false }]);
 });
 
 const session = (request: Awaited<ReturnType<typeof withHub>>['request'], kind: string, id: string, m = 'box') =>
@@ -202,7 +233,7 @@ test('a session’s numbers', async () => {
 
 // Only a kind whose sessions are priced and a valid session id (or absolute cwd) reach the machine.
 test('a session’s params', async () => {
-  const { request, of, st } = await withHub(answers, 'view');
+  const { request, of, st } = await withHub(answers, 'operate');
   for (const [kind, id] of [
     ['', SESSION],
     ['nope', SESSION],
@@ -226,7 +257,7 @@ test('a session’s params', async () => {
     expect([qs, res.status, ((await res.json()) as { error: string }).error]).toEqual([qs, 400, 'bad_request']);
   }
   expect(of('session')).toEqual([]);
-  // Valid ones are asked, also by a viewer.
+  // Valid ones are asked, also by one who operates.
   for (const kind of ['claude', 'codex', 'grok', 'kimi', 'agy']) expect((await session(request, kind, SESSION)).status).toBe(200);
   expect((await session(request, 'opencode', 'ses_test1234')).status).toBe(200);
   expect((await request('GET', '/api/m/box/p/usage/session?kind=grok&cwd=/work/repo&pid=42')).status).toBe(200);
@@ -242,6 +273,11 @@ test('a session’s params', async () => {
     { kind: 'grok', session: '', cwd: '/work/repo', pid: 42 },
     { kind: 'codex', session: '', cwd: '/work/repo', codexHomes: ['/srv/codex-alt'] },
   ]);
+  // A viewer is refused usage (no operation of a viewer): nothing is asked.
+  const viewer = await withHub(answers, 'view');
+  const res = await session(viewer.request, 'claude', SESSION);
+  expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
+  expect(viewer.of('session')).toEqual([]);
 });
 
 test('a session of a provider turned off', async () => {
@@ -313,4 +349,49 @@ test('session cache key is injective across codexHomes and prices', async () => 
   st.set('usage.codexHomes', '', ['/a']);
   const r2 = (await (await request('GET', '/api/m/box/p/usage/session?kind=codex&cwd=/work')).json()) as { model: string };
   expect([r1.model, r2.model]).toEqual(['model-1', 'model-2']);
+});
+
+// Reading Antigravity with agy, which the user asked for on one machine
+// (usage.antigravityCli off): that machine, in the next forced poll, once.
+test('a read with agy is asked of one machine, once', async () => {
+  let now = 1_800_000_000_000;
+  const { request, of } = await withHub(answers, 'admin', { now: () => now, useEventDriven: true });
+  await waitFor('startup poll', () => of('limits').length >= 2);
+  now += 60_000;
+  const res = await request('POST', '/api/m/box/p/usage/agy-read');
+  expect(res.status).toBe(202);
+  await waitFor('the poll with agy', () => of('limits').length >= 4);
+  const poll = of('limits').slice(2, 4);
+  expect(poll.every((p) => p.force === true)).toBe(true);
+  expect(poll.filter((p) => p.antigravityCli === true)).toHaveLength(1);
+  now += 60_000;
+  await request('POST', '/api/p/usage/refresh');
+  await waitFor('the next poll', () => of('limits').length >= 6);
+  expect(
+    of('limits')
+      .slice(4, 6)
+      .some((p) => p.antigravityCli === true),
+  ).toBe(false);
+});
+
+test('event-driven hub scheduler omits claudeKeychain at startup and enables it on manual refresh', async () => {
+  let now = 1_800_000_000_000;
+  const { request, of } = await withHub(answers, 'admin', { now: () => now, useEventDriven: true });
+  await waitFor('startup poll without tickMs', () => of('limits').length >= 2);
+  expect(
+    of('limits')
+      .slice(0, 2)
+      .every((p) => p.claudeKeychain === undefined && p.force === undefined),
+  ).toBe(true);
+
+  // Advance past MIN_REFRESH_GAP and trigger POST /api/p/usage/refresh: wakes immediately with claudeKeychain + force.
+  now += 60_000;
+  const res = await request('POST', '/api/p/usage/refresh');
+  expect(res.status).toBe(202);
+  await waitFor('refresh poll', () => of('limits').length >= 4);
+  expect(
+    of('limits')
+      .slice(2, 4)
+      .every((p) => p.claudeKeychain === true && p.force === true),
+  ).toBe(true);
 });

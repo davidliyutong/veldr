@@ -113,9 +113,9 @@ describe('the plugin framework', () => {
     });
     await render(createElement(PluginsPage, { viewOnly: false }));
     const row = host.querySelector('[data-plugin="gui"]')!;
-    const box = row.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const box = row.querySelector<HTMLButtonElement>('[role="switch"]')!;
     // The User value, though one machine has program windows on.
-    expect(box.checked).toBe(false);
+    expect(box.getAttribute('aria-checked')).toBe('false');
     expect(row.textContent).toContain(t('plugins.page.perMachine'));
     expect(host.querySelector('[data-plugin="files"]')?.textContent).not.toContain(t('plugins.page.perMachine'));
     await act(async () => box.click());

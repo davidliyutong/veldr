@@ -438,7 +438,20 @@ export class CostScanner {
     let lastSave = performance.now();
     const logs = await costLogs(e, o);
     // The databases' reads, in a worker of this scan's.
-    const db: DBRead = { signal: e.signal, limits: this.limits, uid: e.uid, worker: new SQLiteWorker(this.limits.requestMs) };
+    let driftWarned = false;
+    const db: DBRead = {
+      signal: e.signal,
+      limits: this.limits,
+      uid: e.uid,
+      worker: new SQLiteWorker(this.limits.requestMs),
+      warn: e.log
+        ? (msg) => {
+            if (driftWarned) return;
+            driftWarned = true;
+            e.log!(msg);
+          }
+        : undefined,
+    };
     try {
       for (const lf of logs) {
         e.signal.throwIfAborted();
@@ -490,7 +503,7 @@ export class CostScanner {
     if (this.dirty && this.base && (await this.persistDue(e, read))) await this.save();
     const fails = [...failed].sort();
     const etag = this.etag(o, fails);
-    if (this.base && o.ifNoneMatch && o.ifNoneMatch === etag) return { since: o.since, rows: null, files: 0, etag, notModified: true };
+    if (this.base && o.ifNoneMatch && o.ifNoneMatch === etag) return { since: o.since, rows: [], files: 0, etag, notModified: true };
     const rep = await aggregate(files, seen, o, e.signal);
     if (fails.length) rep.failed = fails;
     rep.etag = etag;

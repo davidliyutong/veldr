@@ -8,27 +8,33 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from 'react';
 import { CircleAlert, TriangleAlert } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
-import { allUnsaved, onUnsavedChange, paneHandle } from '../state/panes';
+import { allUnsaved, onUnsavedChange, withPane } from '../state/panes';
 import { conn } from '../lib/conn';
+import { openChannel } from '../lib/transport';
 import { TabView } from './Workspace';
 import { CodeLayer } from './CodeLayer';
 import { ContextMenu } from './ContextMenu';
-import { quitDialog, useDialog } from '../dialog';
+import { choiceDialog, quitDialog, useDialog } from '../dialog';
+import { rememberClosed, undoMs } from '../closedPanes';
 import { setLeaving, warnOnUnload } from '../unsaved';
-import { closeWindowPane, handleKey, handleEditorKey, leaveWindowPane } from '../keymap';
+import { closeWindowPane, installPageKeys, leaveWindowPane } from '../keymap';
 import { runMenuCommand } from '../desktop';
-import { desktopShell } from '../shell';
-import { applySettings, loadSettings } from '../settings';
+import { host, hostCaps } from '../host';
+import { frameKey as codeFrameKey, windowFocused } from '../codeFrames';
+import { frameKey as browserFrameKey, nativeViewId as browserNativeViewId } from '../plugins/browser/frames';
+import { loadWebApps } from '../plugins/browser/webApps';
+import { BROWSER_PLUGIN, isBrowserView } from '../plugins/browser/view';
+import { applySettings, loadSettings, useSettings } from '../settings';
+import { canOperate, loadCapabilities, notifyAccessChanged } from '../access';
 import { applyKeybindings, loadKeybindings, useKeys, type Binding } from '../keybindings';
 import { t } from '../i18n';
 import * as L from '../term/layout';
 import { useGui } from '../gui/state';
 import { bridgeDownload, downloadEvent, resyncDownloads } from '../download';
 import { sendTarget } from '../lib/bridge';
-import { windowFocused } from '../codeFrames';
-import { followVSCodeSwitch } from '../plugins/vscode/workers';
-import { pluginMessage, usePluginOn } from '../plugins/registry';
-import { actions, paneTitle, tabName, terminalPlace, workspaceTitle } from '../actions';
+import { activateByEvent } from '../plugins/platform';
+import { pluginMessage, PluginOverlays, usePluginOn, useViewsOf } from '../plugins/registry';
+import { actions, closeCount, lostText, paneTitle, tabName, terminalPlace, workspaceTitle } from '../actions';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from '../bootstrap';
 import {
   DETACHED_ALLOWED_COMMANDS,
@@ -46,28 +52,25 @@ const Palette = lazy(() => import('./Palette').then((m) => ({ default: m.Palette
 const AuthDialog = lazy(() => import('./AuthDialog').then((m) => ({ default: m.AuthDialog })));
 const Dialogs = lazy(() => import('./Dialogs').then((m) => ({ default: m.Dialogs })));
 
-/** Maximum time to wait for remote terminal.close calls when closing a detached window. */
+/** Maximum time to wait for the terminals' closing to be arranged when closing a detached window. */
 const TERMINAL_CLOSE_WAIT_MS = 1500;
 
-function pasteToAgent(m: string, text: string, window?: string, folders?: string[]) {
+function pasteToAgent(m: string, text: string, window?: string, folders?: string[], onDone?: () => void): (() => void) | undefined {
   const s = useStore.getState();
   const target = sendTarget(m, window, folders);
-  if (!target) return;
+  if (!target) return undefined;
   const { terminal, workspace } = target;
   if (!terminal) {
     const ws = workspace ? terms.layout(m)?.workspaces.find((w) => w.id === workspace) : undefined;
     s.toast(ws ? t('app.noAgentInWorkspace', { workspace: workspaceTitle(m, ws) }) : t('app.noAgentPane'));
-    return;
+    return undefined;
   }
   actions.focusPane(m, terminal);
-  const paste = () => {
-    const h = paneHandle(m, terminal);
-    if (!h) return false;
+  return withPane(m, terminal, (h) => {
     h.paste(text);
     h.focus();
-    return true;
-  };
-  if (!paste()) setTimeout(paste, 300);
+    onDone?.();
+  });
 }
 
 /** Finds the workspace and tab in `layout` that holds any pane of `panes`. */
@@ -91,7 +94,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
   const machine = useStore((s) => s.machines[m]);
   const mt = useTerms((s) => s.machines[m]);
   const toasts = useStore((s) => s.toasts);
-  const browserOn = usePluginOn('browser');
+  const browserOn = usePluginOn(BROWSER_PLUGIN);
   const paletteOpen = useStore((s) => !!s.palette);
   const authOpen = useStore((s) => !!s.auth);
   const dialogOpen = useDialog((s) => !!s.current);
@@ -116,31 +119,36 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
 
   /** Checks unsaved changes for this tab's panes; returns true if transitioning
    * or closing may proceed. Brings this window forward when asking the user. */
-  const confirmTabUnsaved = useCallback(async (): Promise<boolean> => {
-    const panes = new Set(knownPanesRef.current);
-    const files = allUnsaved().filter((f) => f.m === m && panes.has(f.pane));
-    if (!files.length) return true;
-    window.focus();
-    if (desktopShell?.windows) {
-      void desktopShell.windows.openTab({ m, pane });
-    }
-    const machineLabel = useStore.getState().machines[m]?.label ?? m;
-    const answer = await quitDialog(
-      files.map((f) => ({
-        name: f.name,
-        place: [machineLabel, terminalPlace(f.m, f.pane)].filter(Boolean).join(' · '),
-      })),
-    );
-    if (answer === 'discard') return true;
-    if (answer === 'save') {
-      for (const f of files) if (!(await f.save())) return false;
-      return true;
-    }
-    if (typeof answer === 'object' && files[answer.show]) {
-      actions.focusPane(files[answer.show].m, files[answer.show].pane);
-    }
-    return false;
-  }, [m, pane]);
+  const confirmTabUnsaved = useCallback(
+    async (switching?: boolean): Promise<boolean> => {
+      const panes = new Set(knownPanesRef.current);
+      const files = allUnsaved().filter((f) => f.m === m && panes.has(f.pane));
+      if (!files.length) return true;
+      window.focus();
+      const winPort = host().window;
+      if (winPort.canOpenTab) {
+        void winPort.openTab({ m, pane });
+      }
+      const machineLabel = useStore.getState().machines[m]?.label ?? m;
+      const answer = await quitDialog(
+        files.map((f) => ({
+          name: f.name,
+          place: [machineLabel, terminalPlace(f.m, f.pane)].filter(Boolean).join(' · '),
+        })),
+        switching,
+      );
+      if (answer === 'discard') return true;
+      if (answer === 'save') {
+        for (const f of files) if (!(await f.save())) return false;
+        return true;
+      }
+      if (typeof answer === 'object' && files[answer.show]) {
+        actions.focusPane(files[answer.show].m, files[answer.show].pane);
+      }
+      return false;
+    },
+    [m, pane],
+  );
 
   /** Docks this tab back into the main window without closing it, confirming
    * any unsaved edits first so in-memory edits are never silently discarded. */
@@ -152,8 +160,26 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       dockingRef.current = true;
       const live = locateTabByPanes(terms.layout(m), knownPanesRef.current);
       const targetPane = live?.tab.focused || knownPanesRef.current[0] || pane;
+      // Reparent live native browser and VS Code views back to the main window
+      // BEFORE closing this detached window so main-process close teardown does
+      // not destroy them.
+      if (live) {
+        const caps = hostCaps();
+        const h = host();
+        const tasks: Promise<unknown>[] = [];
+        for (const leaf of L.leavesOf(live.tab.root)) {
+          if (caps.nativeBrowser && L.isPluginLeaf(leaf) && isBrowserView(leaf.view)) {
+            const viewId = browserNativeViewId(browserFrameKey(m, leaf.view.id));
+            tasks.push(h.browser.reparent({ viewId, target: { window: 'main' } }));
+          } else if (caps.isolatedVscode && L.isCodeLeaf(leaf)) {
+            const viewId = codeFrameKey(m, leaf.code.id);
+            tasks.push(h.vscode.reparent({ viewId, target: { window: 'main' } }));
+          }
+        }
+        if (tasks.length) await Promise.allSettled(tasks);
+      }
       syncRef.current?.notifyDock(targetPane);
-      desktopShell?.windows?.focusMain();
+      host().window.focusMain();
       setLeaving(true);
       window.close();
     } finally {
@@ -164,24 +190,63 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
   const dockRef = useRef(dock);
   dockRef.current = dock;
 
-  /** Closes the tab in the machine's layout and terminates its terminals. */
-  const closeOwnedTab = useCallback(async () => {
-    if (closingTabRef.current || dockingRef.current) return;
-    closingTabRef.current = true;
+  /** Closes this window's tab as the main window closes one: it leaves the
+   * machine's layout, its terminals end when the undo time is over (their
+   * closing label says when, so the main window ends them once this page
+   * is gone), and the main window offers Undo. Agents at work ask first,
+   * with moving the tab back as the other answer. A terminal whose closing
+   * could not be arranged is ended now, and one that could not be ended
+   * is reported to the main window, never left running unseen. Resolves
+   * with whether the window may close. */
+  const closeOwnedTab = useCallback(async (): Promise<boolean> => {
+    if (closingTabRef.current || dockingRef.current) return true;
+    const before = locateTabByPanes(terms.layout(m), knownPanesRef.current);
+    if (!before) return true;
+    const count = closeCount(m, L.tabPanes(before.tab));
+    if (count.working) {
+      window.focus();
+      const s = Math.round(undoMs() / 1000);
+      const { answer } = await choiceDialog({
+        title: t('guard.closeTabTitle'),
+        message: `${t('guard.closeWorking', { what: lostText(count) })} ${s > 0 ? t('guard.undoFor', { s }) : t('guard.noUndo')}`,
+        confirm: t('command.tab.close'),
+        alt: t('window.returnToMain'),
+        danger: true,
+      });
+      if (answer === 'alt') {
+        void dockRef.current();
+        return false;
+      }
+      if (answer !== 'confirm') return false;
+    }
+    // Read again: the dialog took time.
     const layout = terms.layout(m);
     const live = locateTabByPanes(layout, knownPanesRef.current);
-    if (!live) return;
-    const terminals = L.tabTerminals(live.tab);
+    if (!layout || !live) return true;
+    closingTabRef.current = true;
+    const record = rememberClosed(m, layout, L.tabPanes(live.tab));
     terms.mutate(m, (l) => {
       const cur = locateTabByPanes(l, knownPanesRef.current);
       return cur ? L.closeTab(l, cur.ws.id, cur.index) : l;
     });
-    if (terminals.length) {
-      await Promise.race([
-        Promise.allSettled(terminals.map((addr) => terms.call(m, 'terminal.close', { terminal: addr }))),
-        new Promise((r) => setTimeout(r, TERMINAL_CLOSE_WAIT_MS)),
-      ]);
-    }
+    if (!record) return true;
+    const { group: _group, ...handed } = record;
+    if (undoMs() > 0) syncRef.current?.notifyTabClosed(handed);
+    if (!record.terminals.length) return true;
+    const unknown = Symbol('unknown');
+    const ended = await Promise.race([
+      Promise.all(
+        record.terminals.map(async (addr) => {
+          if (await terms.closeLater(m, addr, record.deadline)) return undefined;
+          return (await terms.kill(m, addr)) ? undefined : addr;
+        }),
+      ),
+      new Promise<typeof unknown>((r) => setTimeout(() => r(unknown), TERMINAL_CLOSE_WAIT_MS)),
+    ]);
+    // Without an answer in time the main window looks at each of them.
+    const failed = ended === unknown ? record.terminals : ended.filter((a) => a !== undefined);
+    if (failed.length) syncRef.current?.notifyCloseFailed(failed);
+    return true;
   }, [m]);
 
   // Core startup: connect event channel, subscribe to this machine's terminals,
@@ -190,7 +255,9 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     const s = useStore.getState();
     s.selectMachine(m);
     const boot = startBootstrap();
+    if (hostCaps().webApps) void loadWebApps();
     let hadConnection = false;
+    const pendingPastes = new Set<() => void>();
     conn.start({
       onMachines: (list) => s.setMachines(list),
       onMachine: (st) => useStore.getState().upsertMachine(st),
@@ -203,23 +270,74 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
             void loadSettings();
             void loadKeybindings();
             void loadConfig();
+            if (hostCaps().webApps) void loadWebApps({ fresh: true });
+            notifyAccessChanged({});
+            void loadCapabilities().then((caps) => {
+              if (!caps) return;
+              const viewOnly = !canOperate(caps.level);
+              useStore.setState({ viewOnly });
+              useSettings.setState({ viewOnly, level: caps.level ?? 'view' });
+            });
           } else {
             void retryFailedBootstrap(boot);
           }
           hadConnection = true;
         }
       },
-      onBridgeSend: (bm, text, win, folders) => pasteToAgent(bm, text, win, folders),
+      onBridgeSend: (bm, text, win, folders) => {
+        let settled = false;
+        const cancel = pasteToAgent(bm, text, win, folders, () => {
+          settled = true;
+          if (cancel) pendingPastes.delete(cancel);
+        });
+        if (cancel && !settled) pendingPastes.add(cancel);
+      },
       onBridgeDownload: (bm, paths, win) => bridgeDownload(bm, paths, win),
       onBridgeFocus: (bm, win, folders) => void windowFocused(bm, win, folders),
       onBridgeClose: (bm, win, folders) => closeWindowPane(bm, win, folders),
       onBridgeLeave: (bm, win, folders) => leaveWindowPane(bm, win, folders),
       onDownload: (ev) => downloadEvent(ev),
       onGui: (st) => useGui.getState().setState(st),
-      onSettings: (msg) => applySettings(msg),
-      onKeybindings: (msg) => applyKeybindings(msg),
+      onSettings: (msg) => applySettings(msg, 'backend'),
+      onAccess: (msg) => {
+        notifyAccessChanged(msg);
+        void loadCapabilities().then((caps) => {
+          if (!caps) return;
+          const viewOnly = !canOperate(caps.level);
+          useStore.setState({ viewOnly });
+          useSettings.setState({ viewOnly, level: caps.level ?? 'view' });
+        });
+      },
       onPlugin: (plugin, pm, data) => pluginMessage(plugin, pm, data),
     });
+    let uiWs: WebSocket | undefined;
+    let uiReconnect: ReturnType<typeof setTimeout> | undefined;
+    let uiClosed = false;
+    const connectUiWs = () => {
+      if (uiClosed) return;
+      try {
+        const ws = openChannel('/api/ui/ws');
+        uiWs = ws;
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+            if (msg.t === 'ui.settings') applySettings(msg, 'ui');
+            else if (msg.t === 'keybindings') applyKeybindings(msg);
+            else if (msg.t === 'webApps' && hostCaps().webApps) void loadWebApps({ fresh: true });
+          } catch {
+            // Ignore malformed UI channel frames.
+          }
+        };
+        ws.onclose = () => {
+          if (uiWs === ws) uiWs = undefined;
+          if (!uiClosed) uiReconnect = setTimeout(connectUiWs, 2000);
+        };
+      } catch {
+        if (!uiClosed) uiReconnect = setTimeout(connectUiWs, 2000);
+      }
+    };
+    connectUiWs();
+    void activateByEvent('onStartupFinished');
     terms.start();
     terms.subscribe(m);
 
@@ -257,51 +375,41 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     syncRef.current = sync;
     setDockHandler(() => void dockRef.current());
     setDetachedCloseHandler(() => {
-      if (desktopShell) {
-        window.close();
-        return;
-      }
-      void (async () => {
-        if (dockingRef.current || closingTabRef.current) return;
-        if (!(await confirmTabUnsaved())) return;
-        setLeaving(true);
-        await closeOwnedTab();
-        syncRef.current?.notifyClosed();
-        window.close();
-      })();
+      window.close();
     });
 
     const offUnload = warnOnUnload();
-    const offWorkers = followVSCodeSwitch();
 
     // Sync unsaved count & handle close requests from Electron shell.
     let offUnsaved = () => {};
     let offCloseReq = () => {};
     let offMenuCmd = () => {};
-    const shell = desktopShell;
-    if (shell) {
+    const h = host();
+    if (h.closeConfirm.available) {
       let told = -1;
       const tell = () => {
         const panes = new Set(knownPanesRef.current);
         const n = allUnsaved().filter((f) => f.m === m && panes.has(f.pane)).length;
-        if (n !== told) shell.setUnsaved((told = n));
+        if (n !== told) h.closeConfirm.setUnsaved((told = n));
       };
       tell();
       offUnsaved = onUnsavedChange(tell);
-      offCloseReq = shell.onCloseRequest((reason) => {
+      offCloseReq = h.closeConfirm.onCloseRequest((reason) => {
         void (async () => {
           if (dockingRef.current) {
             setLeaving(true);
-            shell.answerClose('close');
+            h.closeConfirm.answerClose('close');
             return;
           }
           setLeaving(false);
-          shell.answerClose('asking');
+          h.closeConfirm.answerClose('asking');
           let ok = false;
           try {
-            ok = await confirmTabUnsaved();
-            if (ok && reason !== 'quit') {
-              await closeOwnedTab();
+            ok = await confirmTabUnsaved(reason === 'switch');
+            // A quit keeps the tab; so does a hub switch, which replaces the
+            // main window too and may not happen (another window's page stays).
+            if (ok && reason !== 'quit' && reason !== 'switch') {
+              ok = await closeOwnedTab();
             }
           } catch (e) {
             console.warn(e);
@@ -309,14 +417,16 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
           }
           if (ok) {
             setLeaving(true);
-            sync.notifyClosed();
-            shell.answerClose('close');
+            if (reason !== 'switch') sync.notifyClosed();
+            h.closeConfirm.answerClose('close');
           } else {
-            shell.answerClose('stay');
+            h.closeConfirm.answerClose('stay');
           }
         })();
       });
-      offMenuCmd = shell.onCommand((cmd) => {
+    }
+    if (h.menu.available) {
+      offMenuCmd = h.menu.onCommand((cmd) => {
         if (cmd === 'tab.close') {
           window.close();
           return;
@@ -326,29 +436,19 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       });
     }
 
-    // Browser mode: closing the popup closes the tab unless docking back.
     const onPageHide = () => {
-      if (!desktopShell && !dockingRef.current && !closingTabRef.current) {
-        void closeOwnedTab();
-      }
       if (!dockingRef.current) sync.notifyClosed();
     };
     window.addEventListener('pagehide', onPageHide);
 
-    const onCaptureKey = (ev: KeyboardEvent) => {
-      const el = ev.target as HTMLElement | null;
-      if (!el || el.closest('.term-host') || el.closest('.pane-header') || el.closest('.inline-edit')) return;
-      if (el.closest('.pane')) handleEditorKey(ev);
-    };
-    const onKey = (ev: KeyboardEvent) => {
-      const el = ev.target as HTMLElement | null;
-      if (el?.closest('.term-host') || el?.closest('.monaco-editor') || el?.closest('input, textarea, iframe, [contenteditable]')) return;
-      handleKey(ev);
-    };
-    window.addEventListener('keydown', onCaptureKey, true);
-    window.addEventListener('keydown', onKey);
+    const offPageKeys = installPageKeys(window);
 
     return () => {
+      uiClosed = true;
+      if (uiReconnect) clearTimeout(uiReconnect);
+      uiWs?.close();
+      for (const cancel of pendingPastes) cancel();
+      pendingPastes.clear();
       offKeys();
       if (savedEffective) useKeys.setState({ effective: savedEffective });
       setDetachedCurrentGetter(undefined);
@@ -357,13 +457,11 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       sync.dispose();
       syncRef.current = undefined;
       offUnload();
-      offWorkers();
       offUnsaved();
       offCloseReq();
       offMenuCmd();
       window.removeEventListener('pagehide', onPageHide);
-      window.removeEventListener('keydown', onCaptureKey, true);
-      window.removeEventListener('keydown', onKey);
+      offPageKeys();
     };
   }, [m, pane, confirmTabUnsaved, closeOwnedTab]);
 
@@ -373,16 +471,22 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     if (panesSig) syncRef.current?.announce();
   }, [panesSig]);
 
-  // Keep native window title synced to the active pane / tab title.
+  // Keep native window title synced to the active pane / tab title, which
+  // for a plugin's pane follows its plugin's state too (a chat renamed).
+  const windowLabel = (): string => {
+    if (!found) return '';
+    const leaf = L.leafOf(found.tab.root, found.tab.focused);
+    return found.tab.name || (leaf ? paneTitle(m, leaf, found.tab.focused) : tabName(m, found.tab));
+  };
+  const viewLabel = useViewsOf(windowLabel);
   useEffect(() => {
     if (!found) {
       document.title = machine?.label ? `${machine.label} · ${APP_NAME}` : APP_NAME;
       return;
     }
-    const leaf = L.leafOf(found.tab.root, found.tab.focused);
-    const label = found.tab.name || (leaf ? paneTitle(m, leaf, found.tab.focused) : tabName(m, found.tab));
+    const label = windowLabel();
     document.title = machine?.label ? `${label} · ${machine.label}` : label;
-  }, [m, found, machine?.label, mt?.terminals]);
+  }, [m, found, machine?.label, mt?.terminals, viewLabel]);
 
   // If the tab disappeared after we showed it (e.g. its last pane was closed),
   // close this detached window automatically.
@@ -408,6 +512,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
         </div>
       </main>
       <CodeLayer />
+      <PluginOverlays />
       {browserOn && (
         <Suspense fallback={null}>
           <BrowserLayer />
@@ -432,7 +537,12 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       {toasts.length > 0 && (
         <div className="toasts">
           {toasts.map((toast) => (
-            <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'}>
+            <div
+              key={toast.id}
+              className={`toast ${toast.kind ?? ''}`}
+              role={toast.kind === 'error' ? 'alert' : 'status'}
+              data-float="edge"
+            >
               {toast.kind === 'error' && <CircleAlert />}
               {toast.kind === 'warning' && <TriangleAlert />}
               <span>{toast.msg}</span>

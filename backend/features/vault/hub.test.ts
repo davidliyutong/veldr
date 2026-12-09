@@ -13,6 +13,7 @@ import type { Spec } from '#kernel/machines/spec.ts';
 import { openShared } from '#shared/store/index.ts';
 import { readLine, type VaultResponse } from '#shared/proto/agentproto/index.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
+import { deriveSessionVerifyKey } from '#shared/proto/hublink/verify.ts';
 import { hubDBBeside } from './accesslog.ts';
 import { relayKey } from './desktop.ts';
 import { openExport, sealExport } from './exportfile.ts';
@@ -320,6 +321,28 @@ describe('the gate', () => {
     });
   });
 
+  test('several variables are deleted in one request, behind the gate', async () => {
+    const v = await vault();
+    for (const name of ['A', 'B', 'C']) await v.call('PUT', `/vars/${name}`, { value: `v-${name}` });
+    // Without a session nothing goes.
+    expect(await v.call('POST', '/vars/delete', { names: ['A', 'B'] }, { token: 'nope' })).toMatchObject({
+      status: 401,
+      json: { error: 'vault_session' },
+    });
+    expect((await v.call('GET', '')).json.variables.map((x: { name: string }) => x.name)).toEqual(['A', 'B', 'C']);
+    // A name that is not there (or named twice) is said, and the others go.
+    const r = await v.call('POST', '/vars/delete', { names: ['A', 'NOPE', 'C', 'A'] });
+    expect(r).toMatchObject({ status: 200, json: { deleted: ['A', 'C'], missing: ['NOPE'] } });
+    expect((await v.call('GET', '')).json.variables.map((x: { name: string }) => x.name)).toEqual(['B']);
+    // Each deletion is audited by name.
+    const audit = v.t.audit.text();
+    expect(audit.match(/"event":"vault\.deleted"/g)).toHaveLength(2);
+    // Too many names, or none that parse, are refused whole.
+    expect((await v.call('POST', '/vars/delete', { names: 'B' })).status).toBe(400);
+    expect((await v.call('POST', '/vars/delete', { names: [] })).json).toEqual({ deleted: [], missing: [] });
+    expect((await v.call('GET', '')).json.variables).toHaveLength(1);
+  });
+
   test('routes that change state are guarded', async () => {
     const rw = await vault();
     const viewer = testHub({
@@ -329,7 +352,7 @@ describe('the gate', () => {
     });
     const { problems, checked } = await checkGuarded(rw.t, viewer, { machine: 'm1' });
     expect(problems).toEqual([]);
-    expect(checked.length).toBe(25);
+    expect(checked.length).toBe(26);
   });
 });
 
@@ -904,6 +927,9 @@ describe('groups, presets and workspace env injection routes', () => {
     const gRes = await v.call('POST', '/groups', { name: 'LLM', description: 'Model API keys' });
     expect(gRes.status).toBe(200);
     const gid = gRes.json.id as string;
+    // A code several things share says what it is about (the UI's text).
+    const again = await v.call('POST', '/groups', { name: 'LLM' });
+    expect([again.status, again.json.error, again.json.subject]).toEqual([409, 'exists', 'group']);
 
     await v.call('PUT', '/vars/LLM_KEY', { value: 'super-secret-llm', group: gid });
     await v.call('PUT', '/vars/OTHER_KEY', { value: 'super-secret-other' });
@@ -1135,5 +1161,234 @@ describe('groups, presets and workspace env injection routes', () => {
       locked: false,
       logFailed: true,
     });
+  });
+});
+
+describe('remote hublink session verify key (PLAN.md §6.8)', () => {
+  const macWith = (key: string, nonce: string, p: { for: string; request?: string; answer?: string }) =>
+    createHmac('sha256', key)
+      .update(`vault-proof\n${nonce}\n${p.for}\n${p.request ?? ''}\n${p.answer ?? ''}`)
+      .digest('hex');
+
+  const relayWith = (key: string, ad: string, plain: object) => {
+    const iv = randomBytes(12);
+    const c = createCipheriv('aes-256-gcm', relayKey(key), iv).setAAD(Buffer.from(ad));
+    const ct = Buffer.concat([c.update(JSON.stringify(plain)), c.final()]);
+    return Buffer.concat([iv, ct, c.getAuthTag()]).toString('base64url');
+  };
+
+  test('accepts proof and relay under paired session verifyKey, rejects wrong purpose, wrong session key, and non-paired browser', async () => {
+    // Headless remote hub: no built-in desktop launch verifyKey.
+    const v = await vault({ verifyKey: '' });
+    const sessionKeyA = deriveSessionVerifyKey(new Uint8Array(Buffer.alloc(32, 0xaa)));
+    const sessionKeyB = deriveSessionVerifyKey(new Uint8Array(Buffer.alloc(32, 0xbb)));
+
+    const callAs = async (
+      method: string,
+      path: string,
+      body: unknown,
+      peer: { deviceId?: string; verifyKey?: string; deviceClass?: 'desktop' | 'mobile'; user?: string },
+      token = v.token,
+    ) => {
+      const isRemote = !!peer.deviceId;
+      const host = isRemote ? 'remote-hub.hub.localhost' : HOST;
+      const origin = isRemote ? 'https://remote-hub.hub.localhost' : ORIGIN;
+      const res = await v.t.hub.fetch(
+        new Request(`${origin}/api/p/vault${path}`, {
+          method,
+          headers: {
+            Host: host,
+            Origin: origin,
+            'X-Vault-Session': token,
+            ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+        {
+          desktop: false,
+          remote: isRemote ? undefined : '127.0.0.1',
+          user: peer.user ?? 'owner',
+          deviceId: peer.deviceId,
+          verifyKey: peer.verifyKey,
+          deviceClass: peer.deviceClass ?? 'desktop',
+        },
+      );
+      return { status: res.status, json: (await res.json()) as any };
+    };
+
+    const sessA = { deviceId: 'dev-a', verifyKey: sessionKeyA, deviceClass: 'desktop' as const };
+    const sessB = { deviceId: 'dev-b', verifyKey: sessionKeyB, deviceClass: 'desktop' as const };
+    const browser = {};
+    const mobile = { deviceId: 'dev-m', verifyKey: sessionKeyA, deviceClass: 'mobile' as const };
+
+    // Add a variable and enable strict mode.
+    expect((await callAs('PUT', '/vars/TOKEN', { value: 's3cr3t', machines: ['m1'] }, sessA)).status).toBe(200);
+    expect((await callAs('POST', '/guard', { verifyEachAllow: true }, sessA)).status).toBe(200);
+
+    // 1. Mobile paired device is rejected by device-class policy.
+    const mobRes = await callAs('GET', '', undefined, mobile);
+    expect(mobRes.status).toBe(403);
+    expect(mobRes.json.error).toBe('device_class_denied');
+
+    // 2. Enroll desktop authenticator + Secure Enclave unlock entry over remote session A.
+    const regProof = await callAs('POST', '/proof', { for: 'register' }, sessA);
+    expect(regProof.status).toBe(200);
+    const regNonce = regProof.json.nonce as string;
+
+    // Session B and plain browser cannot peek Session A's nonce.
+    expect((await callAs('GET', `/proof/${regNonce}`, undefined, sessB)).status).toBe(404);
+    expect((await callAs('GET', `/proof/${regNonce}`, undefined, browser)).status).toBe(404);
+    expect((await callAs('GET', `/proof/${regNonce}`, undefined, sessA)).status).toBe(200);
+
+    const enc = enclaveVector();
+    const regRelay = relayWith(sessionKeyA, `vault-relay\nregister\n${regNonce}\n`, {
+      kind: 'enclave',
+      install: 'install-0123456789ab',
+      sePub: enc.sePub,
+      blob: 'YmxvYg',
+      shellSecret: enc.shellSecret,
+    });
+    const addRes = await callAs(
+      'POST',
+      '/authenticators',
+      {
+        kind: 'desktop',
+        label: 'Remote Touch ID',
+        passphrase: PASS,
+        nonce: regNonce,
+        mac: macWith(sessionKeyA, regNonce, { for: 'register' }),
+        relay: regRelay,
+      },
+      sessA,
+    );
+    expect(addRes.status).toBe(200);
+    expect(addRes.json.guard.desktop).toBe(true);
+
+    // 3. Reveal proof: wrong purpose & wrong session key rejected; valid sessionKeyA proof accepted.
+    const badPurposeP = await callAs('POST', '/proof', { for: 'reveal', request: 'TOKEN' }, sessA);
+    const badPurposeRes = await callAs(
+      'POST',
+      '/vars/TOKEN/reveal',
+      { proof: { nonce: badPurposeP.json.nonce, mac: macWith(sessionKeyA, badPurposeP.json.nonce, { for: 'session' }) } },
+      sessA,
+    );
+    expect(badPurposeRes.status).toBe(401);
+    expect(badPurposeRes.json.error).toBe('vault_proof');
+
+    const wrongKeyP = await callAs('POST', '/proof', { for: 'reveal', request: 'TOKEN' }, sessA);
+    const wrongKeyRes = await callAs(
+      'POST',
+      '/vars/TOKEN/reveal',
+      { proof: { nonce: wrongKeyP.json.nonce, mac: macWith(sessionKeyB, wrongKeyP.json.nonce, { for: 'reveal', request: 'TOKEN' }) } },
+      sessA,
+    );
+    expect(wrongKeyRes.status).toBe(401);
+    expect(wrongKeyRes.json.error).toBe('vault_proof');
+
+    const crossSessP = await callAs('POST', '/proof', { for: 'reveal', request: 'TOKEN' }, sessA);
+    const crossSessRes = await callAs(
+      'POST',
+      '/vars/TOKEN/reveal',
+      { proof: { nonce: crossSessP.json.nonce, mac: macWith(sessionKeyB, crossSessP.json.nonce, { for: 'reveal', request: 'TOKEN' }) } },
+      sessB,
+    );
+    expect(crossSessRes.status).toBe(401);
+
+    // Browser-issued nonce (sessionKey === undefined) MUST fail closed for paired hublink desktop sessions.
+    const browserRevealP = await callAs('POST', '/proof', { for: 'reveal', request: 'TOKEN' }, browser);
+    expect(browserRevealP.status).toBe(200);
+    expect((await callAs('GET', `/proof/${browserRevealP.json.nonce}`, undefined, sessA)).status).toBe(404);
+    const hijackBrowserRes = await callAs(
+      'POST',
+      '/vars/TOKEN/reveal',
+      {
+        proof: {
+          nonce: browserRevealP.json.nonce,
+          mac: macWith(sessionKeyA, browserRevealP.json.nonce, { for: 'reveal', request: 'TOKEN' }),
+        },
+      },
+      sessA,
+    );
+    expect(hijackBrowserRes.status).toBe(401);
+    expect(hijackBrowserRes.json.error).toBe('vault_proof');
+
+    const okRevealP = await callAs('POST', '/proof', { for: 'reveal', request: 'TOKEN' }, sessA);
+    const okReveal = await callAs(
+      'POST',
+      '/vars/TOKEN/reveal',
+      { proof: { nonce: okRevealP.json.nonce, mac: macWith(sessionKeyA, okRevealP.json.nonce, { for: 'reveal', request: 'TOKEN' }) } },
+      sessA,
+    );
+    expect(okReveal.status).toBe(200);
+    expect(okReveal.json.value).toBe('s3cr3t');
+
+    // 4. Lock vault and unlock via remote relay under sessionKeyA (rejecting sessionKeyB relay).
+    expect((await callAs('POST', '/lock', {}, sessA)).status).toBe(200);
+
+    // Browser gets desktop=false on locked proof request, and its nonce cannot be peeked or used by sessA.
+    const brUnlockP = await callAs('POST', '/proof', { for: 'session' }, browser, '');
+    expect(brUnlockP.status).toBe(200);
+    expect(brUnlockP.json.desktop).toBe(false);
+    expect((await callAs('GET', `/proof/${brUnlockP.json.nonce}`, undefined, sessA, '')).status).toBe(404);
+
+    const unlockP1 = await callAs('POST', '/proof', { for: 'session' }, sessA, '');
+    expect(unlockP1.status).toBe(200);
+    expect(unlockP1.json.desktop).toBe(true);
+    const peekUnlock = await callAs('GET', `/proof/${unlockP1.json.nonce}`, undefined, sessA, '');
+    expect(peekUnlock.status).toBe(200);
+    const entry = peekUnlock.json.unlock[0] as { id: string; enclave: { ephPub: string } };
+    expect(entry).toBeDefined();
+
+    // Compute real P-256 ECDH Z against the stored ephemeral public key.
+    const se = createECDH('prime256v1');
+    se.setPrivateKey(Buffer.from(enc.sePriv, 'base64url'));
+    const z = se.computeSecret(Buffer.from(entry.enclave.ephPub, 'base64url')).toString('base64url');
+
+    // Relay sealed under wrong session key (sessionKeyB) is rejected.
+    const badRelay = relayWith(sessionKeyB, `vault-relay\nsession\n${unlockP1.json.nonce}\n${entry.id}`, {
+      z,
+      shellSecret: enc.shellSecret,
+    });
+    const badUnlock = await callAs(
+      'POST',
+      '/session',
+      { unlock: { nonce: unlockP1.json.nonce, id: entry.id, relay: badRelay } },
+      sessA,
+      '',
+    );
+    expect(badUnlock.status).toBe(401);
+    expect(badUnlock.json.error).toBe('vault_proof');
+
+    // Relay sealed under wrong purpose (register instead of session) is rejected.
+    const unlockP2 = await callAs('POST', '/proof', { for: 'session' }, sessA, '');
+    const wrongAdRelay = relayWith(sessionKeyA, `vault-relay\nregister\n${unlockP2.json.nonce}\n${entry.id}`, {
+      z,
+      shellSecret: enc.shellSecret,
+    });
+    const badUnlock2 = await callAs(
+      'POST',
+      '/session',
+      { unlock: { nonce: unlockP2.json.nonce, id: entry.id, relay: wrongAdRelay } },
+      sessA,
+      '',
+    );
+    expect(badUnlock2.status).toBe(401);
+
+    // Valid relay under sessionKeyA unlocks the remote vault!
+    const unlockP3 = await callAs('POST', '/proof', { for: 'session' }, sessA, '');
+    const goodRelay = relayWith(sessionKeyA, `vault-relay\nsession\n${unlockP3.json.nonce}\n${entry.id}`, {
+      z,
+      shellSecret: enc.shellSecret,
+    });
+    const okUnlock = await callAs(
+      'POST',
+      '/session',
+      { unlock: { nonce: unlockP3.json.nonce, id: entry.id, relay: goodRelay } },
+      sessA,
+      '',
+    );
+    expect(okUnlock.status).toBe(200);
+    expect(okUnlock.json.proof).toBe(true);
+    expect(okUnlock.json.status.locked).toBe(false);
   });
 });

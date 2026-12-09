@@ -10,15 +10,16 @@
 // not the node), and a file is opened to be read without blocking on a
 // FIFO (O_NONBLOCK) and read only when it is a regular file.
 import { randomBytes } from 'node:crypto';
-import { constants, type Dirent, type Stats } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
 import { PassThrough, type Readable } from 'node:stream';
 import { ZipFile } from 'yazl';
-import { SLUG } from '#shared/lib/brand.ts';
 import { write } from '#shared/lib/streamio.ts';
 import { ChunkReader, ChunkWriter, MAX_INLINE, writeLine, type Header, type Reply, type Stat } from '#shared/proto/agentproto/index.ts';
+import { notePending, UPLOAD_TEMP_PREFIX } from './pending.ts';
 import type { Conn } from './stream.ts';
+import { folders, type DirEntry } from './sys/dirnames.ts';
 
 const { basename, dirname, extname, join } = posix;
 
@@ -84,8 +85,10 @@ export async function openRegular(path: string): Promise<{ fh: fsp.FileHandle; f
   }
 }
 
-/** Serves fs.stat, fs.list, fs.read and fs.write for path (expanded). */
-export async function serveFS(conn: Conn, h: Header, path: string, fs: FsCalls = FS_CALLS): Promise<void> {
+/** Serves fs.stat, fs.list, fs.read and fs.write for path (expanded);
+ * pending is this host's directory of the agent, where an upload's
+ * temporary file is noted while it exists (pending.ts). */
+export async function serveFS(conn: Conn, h: Header, path: string, fs: FsCalls = FS_CALLS, pending?: string): Promise<void> {
   const st = conn.stream;
   switch (h.op) {
     case 'fs.stat': {
@@ -106,16 +109,21 @@ export async function serveFS(conn: Conn, h: Header, path: string, fs: FsCalls =
       return writeLine(st, { ok: true, stat: statOf(path, fi, lfi.isSymbolicLink()) });
     }
     case 'fs.list': {
-      let ents: Dirent[];
+      // The first MAX_LIST names, read no further (Bun's readdir holds a
+      // whole folder: #machine/sys/dirnames.ts).
+      let ents: DirEntry[];
       try {
-        ents = await fsp.readdir(path, { withFileTypes: true });
+        ents = await folders.list(path, MAX_LIST);
       } catch (e) {
         return writeLine(st, failFS(e));
       }
-      const readEntry = async (e: Dirent) => {
+      const readEntry = async (e: DirEntry) => {
         const full = join(path, e.name);
+        let link = e.kind === 'link';
         let fi: Stats;
         try {
+          // A file system that does not say what it is (DT_UNKNOWN).
+          if (e.kind === 'unknown') link = (await fs.lstat(full)).isSymbolicLink();
           fi = await fs.stat(full);
         } catch {
           try {
@@ -124,12 +132,12 @@ export async function serveFS(conn: Conn, h: Header, path: string, fs: FsCalls =
             return null;
           }
         }
-        const s = statOf('', fi, e.isSymbolicLink());
+        const s = statOf('', fi, link);
         s.name = e.name;
         return { stat: s, name: Buffer.from(e.name) };
       };
       const entries = [];
-      const count = Math.min(ents.length, MAX_LIST);
+      const count = ents.length;
       for (let i = 0; i < count; i += 16) {
         if (st.destroyed) return;
         const batch = await Promise.all(ents.slice(i, Math.min(i + 16, count)).map(readEntry));
@@ -172,7 +180,7 @@ export async function serveFS(conn: Conn, h: Header, path: string, fs: FsCalls =
       return;
     }
     case 'fs.write':
-      return writeUpload(conn, h, path);
+      return writeUpload(conn, h, path, pending);
   }
   return writeLine(st, fail(`unknown fs op ${JSON.stringify(h.op)}`));
 }
@@ -189,7 +197,7 @@ async function copyOut(r: Readable, w: Conn['stream']): Promise<void> {
 /** fs.write: the reply, then the file as chunks (ChunkWriter) into a
  * temporary file beside path, renamed over it once complete (with unique,
  * onto the first free name), then a second reply with its state. */
-async function writeUpload(conn: Conn, h: Header, path: string): Promise<void> {
+async function writeUpload(conn: Conn, h: Header, path: string, pending?: string): Promise<void> {
   const st = conn.stream;
   const dir = dirname(path);
   if (h.mkdirs) {
@@ -199,14 +207,18 @@ async function writeUpload(conn: Conn, h: Header, path: string): Promise<void> {
       return writeLine(st, fail(e));
     }
   }
-  const tmp = join(dir, `.${SLUG}-upload-${randomBytes(6).toString('hex')}`);
+  const tmp = join(dir, `${UPLOAD_TEMP_PREFIX}${randomBytes(6).toString('hex')}`);
   let fh: fsp.FileHandle;
   try {
     fh = await fsp.open(tmp, 'wx', 0o600);
   } catch (e) {
     return writeLine(st, fail(e));
   }
+  const unnote = await notePending(pending, tmp);
   let done = false;
+  // Every reply is awaited here: one that fails (the hub closed the
+  // stream) while the finally block below awaits would be a rejection
+  // nobody handles, which ends the node.
   try {
     try {
       await writeLine(st, { ok: true });
@@ -230,17 +242,18 @@ async function writeUpload(conn: Conn, h: Header, path: string): Promise<void> {
       await fsp.rename(tmp, target);
       done = true;
     } catch (e) {
-      return writeLine(st, fail(e));
+      return await writeLine(st, fail(e));
     }
     let fi: Stats;
     try {
       fi = await fsp.stat(target);
     } catch (e) {
-      return writeLine(st, fail(e));
+      return await writeLine(st, fail(e));
     }
-    return writeLine(st, { ok: true, stat: statOf(target, fi, false) });
+    return await writeLine(st, { ok: true, stat: statOf(target, fi, false) });
   } finally {
     if (!done) await fsp.rm(tmp, { force: true });
+    await unnote();
   }
 }
 

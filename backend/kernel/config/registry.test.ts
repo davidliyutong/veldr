@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildRegistry, hubModules, fillReference, registryInput, translationKeys, updateRegistry } from './registry.ts';
+import { REMOTE } from './remote.ts';
 import { bool, defineModule, enumOf, Settings } from './settings/index.ts';
 import { UI } from './ui/index.ts';
 
@@ -15,8 +16,19 @@ const extra = {
   settings: defineModule({
     sections: [{ id: 'extra', order: 80, plugin: 'extra' }],
     settings: {
-      'extra.on': bool({ default: true, section: 'extra', order: 10, flag: 'extra-on', usage: 'turns it on' }),
-      'extra.mode': enumOf(['a', 'b'], { default: 'a', section: 'extra', order: 20 }),
+      'extra.on': bool({ owner: 'backend', default: true, section: 'extra', order: 10, flag: 'extra-on', usage: 'turns it on' }),
+      'extra.mode': enumOf(['a', 'b'], { owner: 'ui', default: 'a', section: 'extra', order: 20 }),
+      // A member of a family, in a vocabulary, following the family's default.
+      'extra.mode.claude': enumOf(['inherit', 'a', 'b'], {
+        owner: 'ui',
+        default: 'inherit',
+        section: 'extra',
+        order: 30,
+        vocab: 'extra.mode',
+        inheritsFrom: 'extra.mode',
+        optionRequires: { b: [{ key: 'extra.on', values: [true] }] },
+        entity: { kind: 'agent', id: 'claude' },
+      }),
     },
   }),
 };
@@ -29,20 +41,21 @@ describe('hub modules', () => {
   test("the features' modules and switches, in their order", () => {
     const files = defineModule({
       sections: [{ id: 'files', order: 66, plugin: 'files' }],
-      settings: { 'files.showHidden': bool({ default: true, section: 'files', order: 10 }) },
+      settings: { 'files.showHidden': bool({ owner: 'ui', default: true, section: 'files', order: 10 }) },
     });
     const modules = hubModules([
       { id: 'machines', toggle: false },
-      { id: 'vscode', defaultOff: true, browserRisk: true },
+      { id: 'vscode', defaultOff: true },
       { id: 'files', settings: files },
       extra,
     ]);
     expect(modules[0]).toBe(UI);
-    expect(modules.slice(2)).toEqual([files, extra.settings]);
+    // The hub's remote publishing comes last.
+    expect(modules.slice(2)).toEqual([files, extra.settings, REMOTE]);
     const s = new Settings('', { modules });
     expect(s.lookup('plugins.machines.enabled')).toBeUndefined();
     expect(s.lookup('plugins.vscode.enabled')).toMatchObject({ default: false, order: 10 });
-    expect(s.lookup('plugins.vscode.browser')).toMatchObject({ default: false, order: 15 });
+    expect(s.lookup('plugins.vscode.browser')).toBeUndefined();
     expect(s.lookup('plugins.files.enabled')).toMatchObject({ default: true, order: 20 });
     expect(s.lookup('plugins.extra.enabled')).toMatchObject({ default: true, order: 30 });
     expect(s.lookup('files.showHidden')?.default).toBe(true);
@@ -65,6 +78,37 @@ describe('registry', () => {
       expect(keys).toContain(k);
     }
     expect(keys).toEqual([...keys].sort());
+    // A member of a family is named by the family's words with its name; a
+    // vocabulary's options by its words; the option following another
+    // setting by that setting's value.
+    expect(keys).toContain('settings.extra.mode.$agent');
+    expect(keys).toContain('vocab.extra.mode.a');
+    expect(keys).not.toContain('settings.extra.mode.claude');
+    expect(keys.filter((k) => k.includes('inherit'))).toEqual([]);
+  });
+
+  // What the UIs need beyond a default, for a hub of an earlier release.
+  test('setting hints', () => {
+    const doc = JSON.parse(buildRegistry(input)) as { settingHints: Record<string, unknown> };
+    expect(doc.settingHints['extra.mode.claude']).toEqual({
+      entity: { kind: 'agent', id: 'claude' },
+      vocab: 'extra.mode',
+      inheritsFrom: 'extra.mode',
+      optionRequires: { b: [{ key: 'extra.on', values: [true] }] },
+    });
+    expect(doc.settingHints['extra.mode']).toBeUndefined();
+  });
+
+  // Each section's place in the navigation, for a hub of an earlier
+  // release: its domain (a feature's section without one is a plugin's)
+  // and its order there.
+  test('section placement', () => {
+    const doc = JSON.parse(buildRegistry(input)) as { sections: Record<string, { domain: string; order: number }> };
+    expect(doc.sections.extra).toEqual({ domain: 'plugins', order: 80 });
+    expect(doc.sections.colors).toEqual({ domain: 'terminal', order: 40 });
+    expect(doc.sections.layout).toEqual({ domain: 'general', order: 20 });
+    expect(doc.sections.remote).toEqual({ domain: 'remote', order: 80 });
+    expect(Object.keys(doc.sections)).toEqual(Object.keys(doc.sections).sort());
   });
 
   // The tables are written between their markers, list every setting and
@@ -83,17 +127,29 @@ describe('registry', () => {
     ].join('\n');
     const out = fillReference(doc, input);
     for (const want of [
-      'intro\n<!-- make tokens: settings -->\n\n| Setting |',
+      'intro\n<!-- make tokens: settings -->\n\n| Setting | Values | Default | Flag | Scope | Owner |',
       '| `terminal.fontSize` |',
-      '| `extra.on` |',
+      '| `extra.on` | `true`, `false` | `true` | `--extra-on` | – | `backend` |',
+      '| `extra.mode` | `a`, `b` | `"a"` | – | – | `ui` |',
       '`--extra-on`',
-      '| `tab.new` | `terminal` | `cmd+t` | – | `ctrl+t` | – | `ctrl+t` | – |',
+      '| `tab.new` | `terminal` | `cmd+t` | `ctrl+t` | `ctrl+t` |',
       '<!-- end of make tokens: settings -->\nmiddle\n',
       '\nend\n',
     ]) {
       expect(out).toContain(want);
     }
+    const reg = JSON.parse(buildRegistry(input)) as { settingOwners: Record<string, string> };
+    expect(reg.settingOwners['terminal.fontSize']).toBe('ui');
+    expect(reg.settingOwners['extra.on']).toBe('backend');
+    expect(reg.settingOwners['extra.mode']).toBe('ui');
+    expect(reg.settingOwners['plugins.extra.enabled']).toBe('backend');
     expect(out).not.toContain('STALE-TABLE');
+    // In the navigation's order: the terminal's colors (Terminal) before
+    // the notifications (General & Appearance) though their section's order
+    // is lower, a plugin's section after both.
+    const at = (key: string) => out.indexOf(`| \`${key}\` |`);
+    expect(at('terminal.colorScheme.dark')).toBeGreaterThan(at('notifications.sound'));
+    expect(at('extra.on')).toBeGreaterThan(at('terminal.colorScheme.dark'));
     expect(fillReference(out, input)).toBe(out);
     expect(() => fillReference('no markers', input)).toThrow();
   });

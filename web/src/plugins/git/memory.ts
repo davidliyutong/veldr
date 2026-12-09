@@ -7,10 +7,13 @@
 // box's height and the Amend box, the lists' scroll positions, the
 // history's commits and the one opened, the stashes. Sections' open or
 // closed state is kept per browser apart from these (components/tree
-// useSectionOpen).
+// useSectionOpen). The commit message and the Amend box outlive the page
+// too, in this browser, while there is one: committing (or emptying the
+// box) forgets it; so do the last repositories picked among nested ones.
 
 import { useCallback, useState } from 'react';
 import type { Selection } from '../../components/tree';
+import { readPersistent, writePersistent } from '../../lib/persistentState';
 import type { Change, Commit, Ref, Stash } from './api';
 
 export interface PanelMemory {
@@ -52,11 +55,39 @@ export function panelMemory(m: string, root: string): PanelMemory {
     // The most recent last.
     kept.delete(k);
   } else {
-    mem = { collapsed: new Set(), selection: { selection: [] }, draft: '', amend: false, scroll: 0, historyScroll: 0 };
+    mem = { collapsed: new Set(), selection: { selection: [] }, draft: '', amend: false, scroll: 0, historyScroll: 0, ...keptDraft(k) };
   }
   kept.set(k, mem);
   while (kept.size > MAX_REPOS) kept.delete(kept.keys().next().value!);
   return mem;
+}
+
+/** Where this browser keeps a repository's commit message. */
+const DRAFT_KEY = 'git.commitDraft';
+/** The repositories whose message this page kept (forgetPanels). */
+const draftsKept = new Set<string>();
+
+/** The commit message and Amend box kept for a repository, if any. */
+function keptDraft(k: string): Partial<Pick<PanelMemory, 'draft' | 'amend' | 'amendPrefill'>> {
+  const v = readPersistent<Record<string, unknown> | undefined>(DRAFT_KEY, undefined, { scope: k });
+  if (!v || typeof v !== 'object' || typeof v.draft !== 'string') return {};
+  const p = v.amendPrefill as PanelMemory['amendPrefill'];
+  const prefill = p && typeof p.head === 'string' && typeof p.filled === 'string' && typeof p.prior === 'string' ? p : undefined;
+  return { draft: v.draft, amend: v.amend === true, ...(prefill ? { amendPrefill: prefill } : {}) };
+}
+
+/** Keeps the repository's commit message and Amend box in this browser;
+ * an empty box and Amend off keep nothing. */
+export function keepDraft(m: string, root: string) {
+  const mem = panelMemory(m, root);
+  const k = key(m, root);
+  if (!mem.draft && !mem.amend) {
+    writePersistent(DRAFT_KEY, undefined, { scope: k });
+    draftsKept.delete(k);
+  } else {
+    writePersistent(DRAFT_KEY, { draft: mem.draft, amend: mem.amend, amendPrefill: mem.amendPrefill }, { scope: k });
+    draftsKept.add(k);
+  }
 }
 
 type Field = 'collapsed' | 'view' | 'selection' | 'draft' | 'amend' | 'opened';
@@ -72,9 +103,12 @@ export function useKept<F extends Field>(
   const set = useCallback(
     (v: PanelMemory[F] | ((cur: PanelMemory[F]) => PanelMemory[F])) => {
       if (typeof v !== 'function') panelMemory(m, root)[field] = v;
+      const keep = field === 'draft' || field === 'amend';
+      if (keep && typeof v !== 'function') keepDraft(m, root);
       setValue((cur) => {
         const next = typeof v === 'function' ? (v as (cur: PanelMemory[F]) => PanelMemory[F])(cur) : v;
         panelMemory(m, root)[field] = next;
+        if (keep) keepDraft(m, root);
         return next;
       });
     },
@@ -86,12 +120,37 @@ export function useKept<F extends Field>(
 /** The repositories the panel last showed per machine and workspace
  * (innermost first, none outside repositories). */
 export const lastShown = new Map<string, string[]>();
-/** The repository picked among nested ones, by machine and innermost
- * repository. */
-export const pickedRepo = new Map<string, string>();
+/** Where this browser keeps the repositories picked, and how many. */
+const PICKED_KEY = 'git.pickedRepo';
+const PICKED_MAX = 32;
 
-/** Forgets what the panel keeps (tests). */
-export function forgetPanels() {
+/** The repository picked among nested ones, by machine and innermost
+ * repository: kept in this browser too, the last PICKED_MAX picks. */
+class PickedRepos extends Map<string, string> {
+  constructor() {
+    super();
+    const v = readPersistent<unknown>(PICKED_KEY, []);
+    if (Array.isArray(v))
+      for (const e of v) if (Array.isArray(e) && typeof e[0] === 'string' && typeof e[1] === 'string') super.set(e[0], e[1]);
+  }
+  override set(k: string, v: string): this {
+    this.delete(k);
+    super.set(k, v);
+    while (this.size > PICKED_MAX) this.delete(this.keys().next().value!);
+    writePersistent(PICKED_KEY, [...this]);
+    return this;
+  }
+}
+export const pickedRepo: Map<string, string> = new PickedRepos();
+
+/** Forgets what the panel keeps (tests); with reload, as a reload does:
+ * what the browser keeps stays. */
+export function forgetPanels(reload = false) {
+  if (!reload) {
+    for (const k of draftsKept) writePersistent(DRAFT_KEY, undefined, { scope: k });
+    writePersistent(PICKED_KEY, undefined);
+  }
+  draftsKept.clear();
   kept.clear();
   lastShown.clear();
   pickedRepo.clear();

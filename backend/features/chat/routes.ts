@@ -9,11 +9,17 @@
 //   - GET    /api/m/{id}/p/chat/chats: its chats, closed ones included
 //     ({chats}), from a chat host that serves (not_running otherwise);
 //   - POST   /api/m/{id}/p/chat/sessions?kind=&cwd=&cursor=: the sessions
-//     an agent kept for a directory ({sessions, nextCursor}); a change, as
-//     listing them may run the agent; audited as chat.sessions;
+//     an agent kept for a directory ({sessions, nextCursor, hides}, those
+//     the caller hid marked hidden); a change, as listing them may run the
+//     agent; audited as chat.sessions;
+//   - POST   /api/m/{id}/p/chat/sessions/hide: hides one of them from the
+//     caller's list, or shows it again (the body {kind, sessionId, hidden};
+//     hidden.ts); audited as chat.sessions_hide;
 //   - POST   /api/m/{id}/p/chat/new: a new chat from the body {kind, cwd,
-//     resume?, import?, options?{model, effort, mode, models}} ({chat}), audited as
-//     chat.new;
+//     resume?, import?, workspace?, options?{model, effort, mode, models}}
+//     ({chat}), audited as chat.new; in a workspace whose Collaboration MCP
+//     is on, the chat collaborates (CollabChats), as do the chats fork and
+//     switch make there;
 //   - POST   /api/m/{id}/p/chat/close?chat=: ends a chat's agent and keeps
 //     the chat ({}), audited as chat.close;
 //   - DELETE /api/m/{id}/p/chat/chat?chat=: forgets a chat and its log
@@ -37,9 +43,10 @@
 //     ({}), refused with busy while a chat works or waits, audited as
 //     chat.host_stop;
 //   - GET    /api/p/chat/hosts: every machine with its chat host
-//     (overview.ts);
-//   - GET    /api/p/chat/states: the chats' states of every machine as the
-//     hub last read them (StatesSnapshot);
+//     (overview.ts), of the machines whose chats the caller may view;
+//   - GET    /api/p/chat/states: the chats' states of every machine whose
+//     chats the caller may view, as the hub last read them (StatesSnapshot;
+//     a discovery read, as the WebSocket);
 //   - GET    /api/p/chat/ws: the page's WebSocket (wire.ts).
 //
 // Errors are {error: code, message} (errors.ts). A viewer (a user below
@@ -57,6 +64,7 @@ import type { Client, Ctx } from '#kernel/http/env.ts';
 import { auditText } from './audit.ts';
 import { badRequest, failOf, protocolError } from './errors.ts';
 import type { ChatSwitchboard } from './switchboard.ts';
+import type { HiddenSessions } from './hidden.ts';
 import { invalidateOverviews, overviews } from './overview.ts';
 import type { Timing } from './timing.ts';
 import { HubCode } from './wire.ts';
@@ -75,8 +83,8 @@ const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 /** The ids of the agent kinds with a chat. */
 const chatKinds = (): string[] => agentkinds.chatKinds().map((k) => k.id);
 
-/** Whether s is a clean absolute path of a machine (POSIX): what Go's
- * path.Clean leaves as it is. */
+/** Whether s is a clean absolute path of a machine (POSIX): "/", or "/"
+ * and names, none of them empty, "." or "..". */
 export function validCwd(s: string): boolean {
   if (!s.startsWith('/') || Buffer.byteLength(s) > MAX_PATH || s.includes('\0')) return false;
   if (s === '/') return true;
@@ -139,7 +147,11 @@ const forkBody = z.object({
   title: opt,
   maxBytes: optMaxBytes,
   workspace: opt,
+  side: z.boolean().nullish(),
 });
+
+/** The body of POST collab. */
+const collabBody = z.object({ chat: opt, workspace: opt });
 
 const switchBody = z.object({
   chat: opt,
@@ -166,6 +178,23 @@ export interface WorkspaceEnvLookup {
   }>;
 }
 
+export type CollabEnvLookup = (machine: string, workspace: string) => Promise<Record<string, string>>;
+
+/** How chats collaborate (docs/features/47-agent-collab.md), as compose.ts
+ * wires the collab feature: a chat made in a workspace whose Collaboration
+ * MCP is on collaborates (chatproto Request.collab), and is registered as
+ * the agent session of its id once made. */
+export interface CollabChats {
+  /** Whether a chat made in the machine's workspace collaborates. */
+  enabled(machine: string, workspace: string): boolean;
+  /** Registers chat, which collaborates, made on the machine for the caller
+   * of c: the agent session of its id, bound to the machine's node, its
+   * chain started by the caller. */
+  started(c: Ctx, chat: { machine: string; workspace: string; id: string; kind: string; cwd: string }): void;
+  /** Ends the agent session of a chat of the machine that was deleted. */
+  deleted(machine: string, chat: string): void;
+}
+
 const OK = {};
 
 /** The request's own signal, bounded by ms. */
@@ -174,8 +203,47 @@ const bounded = (c: Ctx, ms: number) => AbortSignal.any([c.req.raw.signal, Abort
 /** The request's user is below operate (kernel/access). */
 const viewer = (c: Ctx): boolean => !atLeast(c.var.level, 'operate');
 
-export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timing, workspaceEnv?: WorkspaceEnvLookup): void {
+export function routes(
+  ctx: FeatureContext,
+  board: ChatSwitchboard,
+  timing: Timing,
+  workspaceEnv?: WorkspaceEnvLookup,
+  collabEnv?: CollabEnvLookup,
+  collabChats?: CollabChats,
+  hidden?: HiddenSessions,
+): void {
   const api = ctx.machineApi;
+  /** Whose hidden sessions a request reads: the paired device's user, ""
+   * for the desktop app's own windows. */
+  const hiddenKey = (c: Ctx, kind: string) => ({ user: c.var.who?.user ?? '', machine: c.var.machine.id, kind });
+  /** Whether the chat a route makes in workspace collaborates: the
+   * workspace's collaboration is on and the caller may collaborate there
+   * (operate on the machine for the collab plugin, which a mobile device
+   * may not), as registering an agent session itself asks. */
+  const collaborates = (c: Ctx, workspace: string): boolean =>
+    workspace !== '' &&
+    collabChats !== undefined &&
+    collabChats.enabled(c.var.machine.id, workspace) &&
+    atLeast(ctx.caller(c).machineLevel(c.var.machine.id, 'collab', 'collab'), 'operate');
+  /** Registers the collaborating chat a route made, audited; the chat is
+   * made either way, and its agent's calls are refused while its session is
+   * not registered. */
+  const registerCollab = (c: Ctx, workspace: string, made: Record<string, unknown>) => {
+    const id = typeof made.id === 'string' ? made.id : '';
+    try {
+      collabChats!.started(c, {
+        machine: c.var.machine.id,
+        workspace,
+        id,
+        kind: typeof made.kind === 'string' ? made.kind : '',
+        cwd: typeof made.cwd === 'string' ? made.cwd : '',
+      });
+      c.var.audit.collab = true;
+    } catch (e) {
+      c.var.audit.collab = false;
+      ctx.logger(`chat ${id}: no collaboration session: ${(e as Error).message}`);
+    }
+  };
   const query = (c: Ctx, name: string) => c.req.query(name) ?? '';
   /** One request of the machine's chat host within ms: start starts the
    * host when none serves, agent configures it first. */
@@ -214,22 +282,33 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
   }> => {
     if (workspace && (Buffer.byteLength(workspace) > 128 || /[\x00-\x1f\x7f]/.test(workspace)))
       throw badRequest('workspace: a workspace id');
-    if (!workspace || !workspaceEnv) return { env: undefined, vault: undefined };
-    const resolved = await workspaceEnv(c.var.machine.id, workspace, c.var.client);
-    if (resolved.presets.length === 0 && !resolved.corrupt) return { env: undefined, vault: undefined };
+    if (!workspace) return { env: undefined, vault: undefined };
     let env: Record<string, string> | undefined;
-    if (resolved.names.length) {
-      env = resolved.env;
-      c.var.audit.vault_env = resolved.names;
-      c.var.audit.vault_presets = resolved.presets;
+    let vault: { injected: number; locked?: boolean; missing?: string[]; logFailed?: boolean; corrupt?: boolean } | undefined;
+    if (workspaceEnv) {
+      const resolved = await workspaceEnv(c.var.machine.id, workspace, c.var.client);
+      if (resolved.presets.length > 0 || resolved.corrupt) {
+        if (resolved.names.length) {
+          env = { ...resolved.env };
+          c.var.audit.vault_env = resolved.names;
+          c.var.audit.vault_presets = resolved.presets;
+        }
+        vault = {
+          injected: resolved.names.length,
+          ...(resolved.locked ? { locked: true } : {}),
+          ...(resolved.missing.length ? { missing: resolved.missing } : {}),
+          ...(resolved.logFailed ? { logFailed: true } : {}),
+          ...(resolved.corrupt ? { corrupt: true } : {}),
+        };
+      }
     }
-    const vault = {
-      injected: resolved.names.length,
-      ...(resolved.locked ? { locked: true } : {}),
-      ...(resolved.missing.length ? { missing: resolved.missing } : {}),
-      ...(resolved.logFailed ? { logFailed: true } : {}),
-      ...(resolved.corrupt ? { corrupt: true } : {}),
-    };
+    if (collabEnv) {
+      const extra = await collabEnv(c.var.machine.id, workspace);
+      if (Object.keys(extra).length > 0) {
+        // Vault env takes precedence if a key overlaps; collab config vars only inject into chat-host sessions.
+        env = { ...extra, ...(env ?? {}) };
+      }
+    }
     return { env, vault };
   };
 
@@ -282,10 +361,35 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
         refresh,
         signal: bounded(c, timing.sessionsMs),
       });
-      return c.json({ sessions: res.sessions, nextCursor: res.nextCursor });
+      if (!hidden) return c.json({ sessions: res.sessions, nextCursor: res.nextCursor });
+      const mine = hidden.list(hiddenKey(c, kind));
+      const sessions = mine.size
+        ? res.sessions.map((s) => (mine.has(String((s as { sessionId?: unknown }).sessionId)) ? { ...s, hidden: true } : s))
+        : res.sessions;
+      return c.json({ sessions, nextCursor: res.nextCursor, hides: true });
     } catch (e) {
       throw failOf(e);
     }
+  });
+
+  // Hides one of the agent's sessions from the caller's list, or shows it
+  // again: the hub's list alone, never the agent's files.
+  const hideBody = z.object({ kind: z.string(), sessionId: z.string(), hidden: z.boolean() }).strict();
+  api.post('/sessions/hide', ctx.mutating('sessions_hide'), async (c) => {
+    if (!hidden) throw new Fail('not_found', 404, 'hidden sessions are not kept here');
+    let b: z.output<typeof hideBody>;
+    try {
+      const r = hideBody.safeParse(JSON.parse(Buffer.from(await readBody(c.req.raw, 4 << 10)).toString('utf8')));
+      if (!r.success) throw r.error;
+      b = r.data;
+    } catch {
+      throw badRequest('the body: {kind, sessionId, hidden}');
+    }
+    if (!chatKinds().includes(b.kind)) throw badRequest('kind: an agent kind with a chat');
+    if (!SESSION_ID.test(b.sessionId)) throw badRequest('sessionId: a session id');
+    Object.assign(c.var.audit, { kind: b.kind, session: b.sessionId, hidden: b.hidden });
+    hidden.set(hiddenKey(c, b.kind), b.sessionId, b.hidden);
+    return c.json({ ok: true });
   });
 
   api.post('/new', ctx.mutating('new'), async (c) => {
@@ -325,6 +429,7 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
     } catch (e) {
       throw failOf(e);
     }
+    const collab = collaborates(c, b.workspace);
     const res = await ask(
       c,
       {
@@ -335,12 +440,14 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
         ...(b.import ? { import: true } : {}),
         ...(options ? { options } : {}),
         ...(env ? { env } : {}),
+        ...(collab ? { collab: true } : {}),
       },
       { start: true, agent: true },
     );
     const id = res.chat?.id;
     if (typeof id !== 'string' || !chat.validChatID(id)) throw failOf(protocolError("the chat host's answer has no chat"));
     c.var.audit.chat = id;
+    if (collab) registerCollab(c, b.workspace, res.chat!);
     return c.json({ chat: res.chat, ...(vault ? { vault } : {}) });
   });
 
@@ -350,7 +457,13 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
     return c.json(OK);
   };
   api.post('/close', ctx.mutating('close'), simple(chat.Op.Close));
-  api.delete('/chat', ctx.mutating('delete'), simple(chat.Op.Delete));
+  api.delete('/chat', ctx.mutating('delete'), async (c) => {
+    const id = chatParam(c);
+    await ask(c, { op: chat.Op.Delete, chat: id }, { start: true });
+    // A deleted chat's agent session ends with it.
+    collabChats?.deleted(c.var.machine.id, id);
+    return c.json(OK);
+  });
   api.post('/archive', ctx.mutating('archive'), simple(chat.Op.Archive));
   api.post('/unarchive', ctx.mutating('unarchive'), simple(chat.Op.Unarchive));
 
@@ -448,7 +561,7 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
 
   /** Forks a chat (optionally up to upToSeq) into a new chat. */
   api.post('/fork', ctx.mutating('fork'), async (c) => {
-    let b: z.output<typeof forkBody> = { chat: '', upToSeq: undefined, title: '', maxBytes: undefined, workspace: '' };
+    let b: z.output<typeof forkBody> = { chat: '', upToSeq: undefined, title: '', maxBytes: undefined, workspace: '', side: undefined };
     const raw = Buffer.from(await readBody(c.req.raw, MAX_BODY))
       .toString('utf8')
       .trim();
@@ -458,7 +571,7 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
         if (!r.success) throw r.error;
         b = r.data;
       } catch {
-        throw badRequest('the body: {chat, upToSeq?, title?, workspace?}');
+        throw badRequest('the body: {chat, upToSeq?, title?, workspace?, side?}');
       }
     }
     const id = b.chat || query(c, 'chat');
@@ -469,7 +582,9 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
     if (title && Buffer.byteLength(title) > 512) throw badRequest('title: too long');
     const { env, vault } = await resolveWorkspaceEnv(c, b.workspace);
     c.var.audit.chat = id;
-    if (upToSeq) c.var.audit.upToSeq = upToSeq;
+    const side = b.side === true;
+    if (upToSeq && !side) c.var.audit.upToSeq = upToSeq;
+    if (side) c.var.audit.side = true;
     let kind = board.watch.snapshot().machines[c.var.machine.id]?.states.find((s) => s.id === id)?.kind;
     if (!kind) {
       try {
@@ -490,21 +605,25 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
         throw failOf(e);
       }
     }
+    const collab = collaborates(c, b.workspace);
     const res = await ask(
       c,
       {
         op: chat.Op.Fork,
         chat: id,
-        ...(upToSeq ? { upToSeq } : {}),
+        ...(upToSeq && !side ? { upToSeq } : {}),
+        ...(side ? { side: true } : {}),
         ...(title ? { title } : {}),
         ...(maxBytes !== undefined ? { maxBytes } : {}),
         ...(env ? { env } : {}),
+        ...(collab ? { collab: true } : {}),
       },
       { ms: timing.sessionsMs, start: true, agent: true },
     );
     const newId = res.chat?.id;
     if (typeof newId !== 'string' || !chat.validChatID(newId)) throw failOf(protocolError("the chat host's answer has no chat"));
     c.var.audit.forked_chat = newId;
+    if (collab) registerCollab(c, b.workspace, res.chat!);
     return c.json({ chat: res.chat, ...(vault ? { vault } : {}) });
   });
 
@@ -541,6 +660,7 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
     } catch (e) {
       throw failOf(e);
     }
+    const collab = collaborates(c, b.workspace);
     const res = await ask(
       c,
       {
@@ -551,13 +671,62 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
         ...(b.maxBytes != null ? { maxBytes: b.maxBytes } : {}),
         ...(options ? { options } : {}),
         ...(env ? { env } : {}),
+        ...(collab ? { collab: true } : {}),
       },
       { ms: timing.sessionsMs, start: true, agent: true },
     );
     const newId = res.chat?.id;
     if (typeof newId !== 'string' || !chat.validChatID(newId)) throw failOf(protocolError("the chat host's answer has no chat"));
     c.var.audit.switched_chat = newId;
+    if (collab) registerCollab(c, b.workspace, res.chat!);
     return c.json({ chat: res.chat, ...(vault ? { vault } : {}) });
+  });
+
+  /** Lets a chat made while its workspace's Collaboration MCP was off
+   * collaborate (docs/features/47-agent-collab.md): in a workspace whose
+   * switch is on now, by a caller who may collaborate there. The chat host
+   * keeps it with the chat and starts its agent again with the
+   * collaboration server if it runs (chatproto Op.Collab; restarted), and
+   * the chat is registered as the agent session of its id. A chat host of
+   * an earlier build cannot (409 chat_host_outdated). */
+  api.post('/collab', ctx.mutating('collab'), async (c) => {
+    let b: z.output<typeof collabBody>;
+    try {
+      const r = collabBody.safeParse(JSON.parse(Buffer.from(await readBody(c.req.raw, MAX_BODY)).toString('utf8')));
+      if (!r.success) throw r.error;
+      b = r.data;
+    } catch {
+      throw badRequest('the body: {chat, workspace}');
+    }
+    if (!chat.validChatID(b.chat)) throw badRequest("chat: a chat's id");
+    if (!b.workspace || Buffer.byteLength(b.workspace) > 128 || /[\x00-\x1f\x7f]/.test(b.workspace))
+      throw badRequest('workspace: a workspace id');
+    c.var.audit.chat = b.chat;
+    c.var.audit.workspace = b.workspace;
+    if (!collabChats?.enabled(c.var.machine.id, b.workspace))
+      throw new Fail('collab_mcp_disabled', 409, "the workspace's Collaboration MCP is off");
+    if (!collaborates(c, b.workspace)) throw new Fail('forbidden', 403, 'the caller may not collaborate here');
+    let res: Awaited<ReturnType<typeof ask>>;
+    try {
+      res = await ask(c, { op: chat.Op.Collab, chat: b.chat }, { start: true });
+    } catch (e) {
+      // A host of an earlier build knows no such op.
+      if (e instanceof Fail && e.code === chat.Code.BadRequest)
+        throw new Fail('chat_host_outdated', 409, "the machine's chat host is of an earlier build");
+      throw e;
+    }
+    const made = res.chat;
+    if (!made || made.id !== b.chat) throw failOf(protocolError("the chat host's answer has no chat"));
+    collabChats.started(c, {
+      machine: c.var.machine.id,
+      workspace: b.workspace,
+      id: b.chat,
+      kind: typeof made.kind === 'string' ? made.kind : '',
+      cwd: typeof made.cwd === 'string' ? made.cwd : '',
+    });
+    c.var.audit.collab = true;
+    c.var.audit.restarted = res.restarted === true;
+    return c.json({ chat: made, restarted: res.restarted === true });
   });
 
   /** Exports a chat's conversation as a bounded Markdown digest (default) or
@@ -659,14 +828,28 @@ export function routes(ctx: FeatureContext, board: ChatSwitchboard, timing: Timi
     });
   });
 
-  ctx.api.get('/hosts', async (c) =>
-    c.json({ hosts: await overviews(board, c.req.raw.signal, timing.overviewMs, { refresh: query(c, 'refresh') === '1' }) }),
-  );
-  ctx.api.get('/states', (c) => c.json(board.watch.snapshot()));
+  // What serves several machines tells each caller of the machines whose
+  // chats it may view, as their routes would let it (and /ws its states).
+  const mayView = (c: Ctx) => {
+    const caller = ctx.caller(c);
+    return (m: string) => caller.machineLevel(m, 'chat', 'chat') !== undefined;
+  };
+  ctx.api.get('/hosts', async (c) => {
+    const may = mayView(c);
+    const hosts = await overviews(board, c.req.raw.signal, timing.overviewMs, { refresh: query(c, 'refresh') === '1' });
+    return c.json({ hosts: hosts.filter((h) => may(h.machine)) });
+  });
+  ctx.api.get('/states', (c) => {
+    const may = mayView(c);
+    const { machines } = board.watch.snapshot();
+    return c.json({ machines: Object.fromEntries(Object.entries(machines).filter(([m]) => may(m))) });
+  });
+  // The page's WebSocket serves every machine's chats: what it may do is
+  // its level on the machine each attach and command names, asked then and
+  // again when the grants change (page.ts), never the request's.
   ctx.api.get('/ws', (c) => {
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
-    const who = c.var.who;
-    const viewOnly = viewer(c);
-    return c.env.upgrade((ch) => board.connectPage(ch, who, viewOnly), { compress: true });
+    const caller = ctx.caller(c);
+    return c.env.upgrade((ch) => board.connectPage(ch, caller), { compress: true });
   });
 }

@@ -2,8 +2,9 @@
 // of a test's own (never the user's ~/.claude, ~/.codex or keychain), the
 // machine as the readers see it at a fixed clock, fake providers on
 // loopback, and fake programs (security, ps, lsof, agy) as scripts.
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { DEFAULT_PROGRAMS, DEFAULT_URLS, Memo, USAGE_TIMING, type UsageEnv, type Urls } from '../machine/env.ts';
 
 /** The tests' clock: 2026-11-16 12:00 UTC. */
@@ -12,9 +13,10 @@ export const testNowSec = TEST_NOW / 1000;
 
 const homes: string[] = [];
 
-/** A new temporary home (short, below /tmp), removed by removeHomes. */
+/** A new temporary home (short, below /tmp), removed by removeHomes, or
+ * else when the test run ends. */
 export function tempHome(): string {
-  const h = realpathSync(mkdtempSync('/tmp/uh-'));
+  const h = realpathSync(tempDir('/tmp/uh-'));
   homes.push(h);
   return h;
 }

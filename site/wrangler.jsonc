@@ -1,14 +1,20 @@
+// Cloudflare Workers deployment template for the marketing site & /cli/install.sh.
+//
+// Commit-safe open-source template: contains NO account_id and NO live routes.
+// Generate git-ignored `site/wrangler.local.jsonc` with `scripts/site-cf-config.sh`:
+//
+//   SITE_DOMAIN=veldr.app scripts/site-cf-config.sh
+//   make site-deploy
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "veldr-site",
-  "account_id": "6dcf4c92a4c4d0252663ce501ad5dcf3",
   "main": "src/index.ts",
   "compatibility_date": "2025-09-01",
   "workers_dev": false,
-  "routes": [
-    { "pattern": "veldr.app", "custom_domain": true },
-    { "pattern": "www.veldr.app", "custom_domain": true },
-  ],
+  // "routes": [
+  //   { "pattern": "veldr.app", "custom_domain": true },
+  //   { "pattern": "www.veldr.app", "custom_domain": true },
+  // ],
   "assets": {
     "directory": "./public",
     "binding": "ASSETS",

@@ -4,6 +4,7 @@
 import type { BigIntStats } from 'node:fs';
 import { posix } from 'node:path';
 import { byId } from '#shared/agents/kinds.ts';
+import { SessionFrom, type CandidateReason } from '#shared/proto/agentproto/index.ts';
 import type { FileId, Files } from './files.ts';
 
 /** The foreground program of a terminal, as the terminal core reports it. */
@@ -20,6 +21,45 @@ export interface Found {
 }
 
 export const NO_SESSION: Found = Object.freeze({ id: '', source: '' });
+
+/** Sources that identify the terminal's own session (never a guess): the
+ * exact ones (agentproto's EXACT_SESSION_SOURCES) and the confident
+ * heuristics (start, recent), which the page shows as correctable. */
+export const UNAMBIGUOUS_SOURCES: ReadonlySet<string> = new Set([
+  SessionFrom.Argv,
+  SessionFrom.PID,
+  SessionFrom.FD,
+  SessionFrom.Start,
+  SessionFrom.Hook,
+  SessionFrom.Recent,
+]);
+
+/** Whether source unambiguously identifies the terminal's session. */
+export const isUnambiguousSource = (source: string): boolean => UNAMBIGUOUS_SOURCES.has(source);
+
+/** Strict session resolution outcome: renders transcripts only on 'resolved',
+ * offers the candidates on 'ambiguous', and waits on 'none'. seen, when a
+ * driver tells it, holds the root sessions of the directory its heuristic
+ * looked at (made or written since the process started): one that was not
+ * there when the user chose a session is a session started since, which
+ * ends that choice (features/agents/machine/choices.ts). */
+export type ResolutionResult =
+  | { status: 'resolved'; found: Found; seen?: readonly string[] }
+  | { status: 'ambiguous'; found: null; reason: 'peers' | 'multiple_sessions'; candidates?: number; seen?: readonly string[] }
+  | { status: 'none'; found: null; seen?: readonly string[] };
+
+/** A session the user may choose for a terminal's agent, as a driver
+ * finds it (Resolver.candidates ranks them, cuts them to
+ * CandidateLimits.max and adds their titles): cwd is absolute, times are
+ * ms, title is what the driver knows without reading the transcript. */
+export interface Candidate {
+  id: string;
+  reason: CandidateReason;
+  cwd: string;
+  started: number | null;
+  modified: number | null;
+  title?: string;
+}
 
 /** What a transcript says of itself: the directory the session ran in and
  * when it started (ms); empty when it does not say. */
@@ -38,13 +78,22 @@ export class SessionError extends Error {
 }
 
 /** The transcript formats with sessions (Kind.transcript). */
-export const Format = { Claude: 'claude', Codex: 'codex', Agy: 'agy' } as const;
+export const Format = {
+  Claude: 'claude',
+  Codex: 'codex',
+  Agy: 'agy',
+  Kimi: 'kimi',
+  Grok: 'grok',
+  OpenCode: 'opencode',
+} as const;
 export type Format = (typeof Format)[keyof typeof Format];
+
+const FORMATS: ReadonlySet<string> = new Set(Object.values(Format));
 
 /** The format of a kind with sessions; null for any other kind. */
 export function formatOf(kind: string): Format | null {
   const t = byId(kind)?.transcript;
-  return t === Format.Claude || t === Format.Codex || t === Format.Agy ? t : null;
+  return t && FORMATS.has(t) ? (t as Format) : null;
 }
 
 /** Bounds of what one call reads. */
@@ -84,6 +133,8 @@ export const LIMITS = {
    * script, a launcher and the agent), in generations and processes. */
   depth: 3,
   candidates: 32,
+  /** Root sessions a candidates listing looks at before ranking. */
+  offered: 64,
 } as const;
 
 export const TIMING = {
@@ -103,6 +154,11 @@ export const TIMING = {
    * the dated directories of now and of the id's time; Claude Code, which
    * has no others: every project directory). */
   missRecheckMs: 1000,
+  /** A session made this long after its process started was still made
+   * as the process started (Codex makes its first thread once its
+   * configuration and tools are loaded, Antigravity its first
+   * conversation once its language server runs). */
+  nearStartMs: 60_000,
 } as const;
 
 /** A transcript found and the session root it lies in, both resolved
@@ -139,8 +195,8 @@ export class Search {
 /** When a file was last written, in ms (with its fraction). */
 export const mtimeOf = (st: BigIntStats): number => Number(st.mtimeNs / 1000n) / 1000;
 
-/** The pid of a record's name, <pid>.json with the pid as Go writes a
- * number; null for any other name. */
+/** The pid of a record's name, <pid>.json with the pid in decimal without
+ * leading zeros; null for any other name. */
 export function recordPid(name: string): number | null {
   const m = /^([1-9]\d{0,9})\.json$/.exec(name);
   if (!m) return null;
@@ -148,7 +204,7 @@ export function recordPid(name: string): number | null {
   return pid <= 0x7fffffff ? pid : null;
 }
 
-/** p cleaned as Go's path.Clean does. */
+/** p normalized, without a trailing slash (but the root's). */
 export function clean(p: string): string {
   const n = posix.normalize(p);
   return n.length > 1 ? n.replace(/\/+$/, '') : n;

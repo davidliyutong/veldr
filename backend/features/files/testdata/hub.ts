@@ -5,12 +5,13 @@ import type { Channel } from '#kernel/channel.ts';
 import { isBreakable } from '#kernel/http/breakable.ts';
 import { abortable } from '#hosts/bun/abortable.ts';
 import type { Hub } from '#kernel/hub.ts';
-import { agentDialer, localSpec, running, testHub, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
+import { agentDialer, localSpec, running, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import type { Spec } from '#kernel/machines/spec.ts';
 import type { Level } from '#kernel/access/index.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import type { Info } from '#shared/proto/agentproto/index.ts';
 import { fileTransfersFeature, filesFeature } from '../hub.ts';
+import { MAX_UPLOAD } from '../protocol.ts';
 import { Downloads, type DownloadEvent } from '../downloads.ts';
 import { fsAgent, type FsRootMap, type PluginHandler } from './agent.ts';
 
@@ -24,10 +25,14 @@ export interface FilesHubOptions {
   platform?: string;
   /** Switches the explorer on (true). */
   explorer?: boolean;
+  /** Maximum save body size in bytes (default MAX_WRITE). */
+  maxWrite?: number;
+  /** Maximum upload body size in bytes (default MAX_UPLOAD). */
+  maxUpload?: number;
 }
 
 export interface FilesHub {
-  tc: TestHub;
+  tc: ReturnType<typeof testHub>;
   machines: Machines;
   dial: ReturnType<typeof agentDialer>;
   downloads: Downloads;
@@ -41,7 +46,10 @@ export async function filesHub(o: FilesHubOptions = {}): Promise<FilesHub> {
   const dial = agentDialer({ serve: fsAgent(o.plugin, o.root), ...(o.info ? { info: o.info } : {}) });
   const machines = testMachines(o.specs ?? [localSpec()], { dial });
   const tc = testHub({
-    features: [fileTransfersFeature({ downloads }), filesFeature({ platform: o.platform ?? 'linux' })],
+    features: [
+      fileTransfersFeature({ downloads, maxUpload: o.maxUpload }),
+      filesFeature({ platform: o.platform ?? 'linux', maxWrite: o.maxWrite, maxUpload: o.maxUpload }),
+    ],
     machines,
     level: o.level,
     settings: { 'plugins.files.enabled': o.explorer ?? true },
@@ -52,7 +60,7 @@ export async function filesHub(o: FilesHubOptions = {}): Promise<FilesHub> {
     hostname: '127.0.0.1',
     idleTimeout: 0,
     // As the host's: past the uploads' limit, which the hub answers itself.
-    maxRequestBodySize: 8 * 2 ** 30,
+    maxRequestBodySize: MAX_UPLOAD * 2,
     // As the Bun host passes them on (hosts/bun/serve.ts).
     fetch: async (req, srv) => {
       const res = await tc.hub.fetch(req, { remote: srv.requestIP(req)?.address, desktop: false });
@@ -81,7 +89,7 @@ export function testPage(hub: Hub) {
     buffered: 0,
     close() {},
   };
-  const h = hub.pages.connect(ch, { client: 'browser', level: 'admin', who: { remote: '127.0.0.1' } });
+  const h = hub.pages.connect(ch, { client: 'remote', level: 'admin', who: { remote: '127.0.0.1' } });
   const seen = new Map<string, number>();
   const events = (id: string) => sent.filter((m) => m.t === 'download' && m.id === id) as unknown as DownloadEvent[];
   return {

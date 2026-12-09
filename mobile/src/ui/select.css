@@ -1,0 +1,63 @@
+/* A list selecting its rows (Selecting.tsx): its rows' check marks, the
+   bar's text buttons (Cancel, Select all) and the actions at the foot, on
+   the bars' grey with the divider above, clear of the home indicator and
+   the sides. A checked row is the accent's tint, its mark the accent; no
+   shadow (the kit's stripe is the desktop's). */
+.m-check {
+  display: inline-flex;
+  flex: none;
+  color: var(--fg-mute);
+}
+.m-check.on {
+  color: var(--accent);
+}
+.m-check .lucide {
+  width: var(--ic);
+  height: var(--ic);
+}
+.m-rows.ui-list > .ui-row.picked {
+  background: var(--accent-soft);
+  box-shadow: none;
+}
+
+/* A bar's text button (Cancel, Select all): a bar high, in the accent. */
+.m-bar-text {
+  flex: none;
+  min-width: var(--touch-bar);
+  min-height: var(--touch-bar);
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 500;
+}
+.m-bar-text:active {
+  background: var(--bg-2);
+}
+.m-bar-text:disabled {
+  color: var(--fg-mute);
+}
+
+.m-select-foot {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: var(--touch-bar);
+  padding: 8px calc(var(--page-x) + var(--safe-right)) calc(8px + var(--safe-bottom)) calc(var(--page-x) + var(--safe-left));
+  border-top: var(--ds-metric-divider) solid var(--line);
+  background: var(--bg-1);
+}
+.m-select-foot > button {
+  min-height: var(--touch-ctl);
+  padding: 0 14px;
+  border-radius: var(--radius);
+}
+.m-select-hint {
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+}

@@ -1,13 +1,13 @@
-// UTF-8 as the Go agent read it (unicode/utf8): a byte that does not start
-// a valid sequence is one replacement character, so byte offsets map to
-// the text and its UTF-16 code units as an editor counts them, also in
+// UTF-8 read a byte at a time where it is not valid: a byte that does not
+// start a valid sequence is one replacement character, so byte offsets map
+// to the text and its UTF-16 code units as an editor counts them, also in
 // lines that are not UTF-8.
 
 /** The replacement character a byte that is not UTF-8 decodes to. */
 export const RUNE_ERROR = 0xfffd;
 
-/** The code point at i of b (below end) and its width in bytes (Go's
- * DecodeRune): [RUNE_ERROR, 1] for a byte that starts no valid sequence. */
+/** The code point at i of b (below end) and its width in bytes:
+ * [RUNE_ERROR, 1] for a byte that starts no valid sequence. */
 export function decodeRune(b: Uint8Array, i: number, end = b.length): [number, number] {
   if (i >= end) return [RUNE_ERROR, 0];
   const c0 = b[i];
@@ -39,6 +39,11 @@ export function runeStart(b: Uint8Array, i: number): number {
 export function u16(b: Uint8Array, lo = 0, hi = b.length): number {
   let n = 0;
   for (let i = lo; i < hi;) {
+    if (b[i] < 0x80) {
+      n++;
+      i++;
+      continue;
+    }
     const [r, w] = decodeRune(b, i, hi);
     n += r >= 0x10000 ? 2 : 1;
     i += w;

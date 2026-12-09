@@ -18,9 +18,14 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import registry from '../../../spec/generated/registry.json';
 import { SettingsPage, formatNumber, machineScoped } from '../components/SettingsPage';
+import { activeFindTarget, SETTINGS_FIND_KEY } from '../findTarget';
 import { registerCorePage } from '../components/settings/pages';
 import { Workspace } from '../components/Workspace';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
+import { resetAccessForTests, useAccess } from '../access';
+import { useKeys } from '../keybindings';
+import { allPlugins, definePlugins } from '../plugins/registry';
+import { Globe } from 'lucide-react';
 import { colors } from '../prefs';
 import { schemeColors, schemes } from '../terminal/schemes';
 import { useStore } from '../state/store';
@@ -124,10 +129,10 @@ beforeEach(async () => {
     loaded: true,
     defs,
     sections: [
-      { id: 'terminal', order: 30 },
-      { id: 'notifications', order: 50 },
-      { id: 'codeServer', order: 60, advanced: true },
-      { id: 'gui', order: 70, advanced: true },
+      { id: 'terminal', order: 30, domain: 'terminal' },
+      { id: 'notifications', order: 50, domain: 'general' },
+      { id: 'codeServer', order: 65, domain: 'plugins' },
+      { id: 'gui', order: 66, domain: 'plugins' },
     ],
     values: state(),
     problems: [],
@@ -144,6 +149,7 @@ afterEach(async () => {
   await act(async () => useStore.getState().openSettings(false));
   await act(async () => root.unmount());
   host.remove();
+  resetAccessForTests();
   applySettings({ values: state(), problems: [] });
   vi.unstubAllGlobals();
 });
@@ -167,11 +173,13 @@ describe('settings page', () => {
     expect(button.textContent).toBe('Terminal');
     await act(async () => button.click());
     expect([...document.body.querySelectorAll<HTMLElement>('.picker-row, .picker-group')].map((r) => r.textContent)).toEqual([
-      'Terminal',
-      'Notifications',
-      'Plugins',
+      'General & Appearance',
       'Keyboard Shortcuts',
-      'Advanced',
+      'Notifications',
+      'Terminal',
+      'Terminal',
+      'Plugins & Tools',
+      'Plugins',
       'VS Code',
       'Program Windows',
     ]);
@@ -201,6 +209,40 @@ describe('settings page', () => {
     expect(q('.settings-page')).not.toBeNull();
   });
 
+  it('offers the search again after one of its results was opened', async () => {
+    await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
+    const search = q<HTMLInputElement>('.settings-search input')!;
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      set.call(search, 'scroll');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(q('[data-settings-back]')).toBeNull();
+    // A result's page opened: the search is gone, a way back to it is not.
+    await act(async () => q<HTMLButtonElement>('.settings-section h3 button')!.click());
+    expect(useStore.getState().settingsTab?.view.query).toBe('');
+    const back = q<HTMLButtonElement>('[data-settings-back]')!;
+    expect(back.textContent).toContain('scroll');
+    await act(async () => back.click());
+    expect(useStore.getState().settingsTab?.view.query).toBe('scroll');
+    // A page chosen in the navigation ends it.
+    await act(async () => q<HTMLButtonElement>('.settings-section h3 button')!.click());
+    await act(async () => byText('.settings-nav button', 'Notifications').click());
+    expect(q('[data-settings-back]')).toBeNull();
+  });
+
+  it('registers FindTarget that focuses and selects the settings search input', async () => {
+    await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
+    const search = q<HTMLInputElement>('.settings-search input')!;
+    search.blur();
+    expect(document.activeElement).not.toBe(search);
+    const target = activeFindTarget();
+    expect(target?.id).toBe(SETTINGS_FIND_KEY);
+    await act(async () => target!.open('font'));
+    expect(document.activeElement).toBe(search);
+    expect(useStore.getState().settingsTab?.view.query).toBe('font');
+  });
+
   it('opens again where it was asked to, or as it was when asked for nothing in particular', async () => {
     const s = useStore.getState();
     await act(async () => s.openSettings({ page: 'terminal' }));
@@ -227,10 +269,10 @@ describe('settings page', () => {
     try {
       await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
       expect(qa('.settings-nav button').map((b) => b.textContent)).toEqual([
-        'Terminal',
-        'Assistant',
-        'Plugins',
         'Keyboard Shortcuts',
+        'Assistant',
+        'Terminal',
+        'Plugins',
         'VS Code',
         'Program Windows',
       ]);
@@ -248,17 +290,17 @@ describe('settings page', () => {
     }
   });
 
-  it('lists sections, the advanced ones last, and one scope per machine', async () => {
+  it('lists sections grouped into logical domains, and one scope per machine', async () => {
     await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
     expect(qa('.settings-nav button').map((b) => b.textContent)).toEqual([
-      'Terminal',
-      'Notifications',
-      'Plugins',
       'Keyboard Shortcuts',
+      'Notifications',
+      'Terminal',
+      'Plugins',
       'VS Code',
       'Program Windows',
     ]);
-    expect(q('.settings-nav-heading')?.textContent).toBe('Advanced');
+    expect(qa('.settings-nav-heading').map((h) => h.textContent)).toEqual(['General & Appearance', 'Terminal', 'Plugins & Tools']);
     // User, and the machines in a searchable list, whatever their number.
     expect(qa('.settings-scopes button').map((b) => b.textContent)).toEqual(['User', 'Machine']);
     await act(async () => q<HTMLButtonElement>('.settings-scope-machine')!.click());
@@ -331,29 +373,51 @@ describe('settings page', () => {
     expect(requests.at(-1)?.body).toMatchObject({ value: ['droid', 'my-agent'] });
   });
 
+  it('edits a string of several lines in a text area, saved with Cmd/Ctrl+Enter or when left', async () => {
+    useSettings.setState({
+      defs: [
+        ...defs,
+        { key: 'notifications.template', type: 'string', multiline: true, default: '', scope: 'app', section: 'notifications', order: 30 },
+      ],
+    });
+    await act(async () => useStore.getState().openSettings({ page: 'notifications' }));
+    const area = q<HTMLTextAreaElement>('.setting[data-key="notifications.template"] textarea')!;
+    expect(area).not.toBeNull();
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    await act(async () => {
+      set.call(area, 'one\ntwo\n');
+      area.dispatchEvent(new Event('input', { bubbles: true }));
+      // Enter alone starts a line.
+      area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(requests.filter((r) => r.method === 'PUT')).toEqual([]);
+    await act(async () => area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true })));
+    expect(requests.at(-1)).toMatchObject({ method: 'PUT', body: { key: 'notifications.template', value: 'one\ntwo' } });
+  });
+
   it("shows a machine's own settings, which follow the user's until set", async () => {
     await act(async () => useStore.getState().openSettings({ machine: 'gpu' }));
     expect(q('.settings-scopes .on')?.textContent).toBe('gpu-box');
     expect(qa('.settings-nav button').map((b) => b.textContent)).toEqual(['Overview', 'VS Code', 'Program Windows']);
     expect(q('.settings-body')?.textContent).toContain('u@gpu');
     await act(async () => byText('.settings-nav button', 'VS Code').click());
-    const select = q<HTMLSelectElement>('.setting[data-key="codeServer.install"] select')!;
-    expect(select.options[0].textContent).toBe('Same as User (Upload from this computer)');
-    await act(async () => {
-      select.value = 'existing';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    // The same control as the user's, showing the value it follows, marked so.
+    const row = () => q('.setting[data-key="codeServer.install"]')!;
+    expect(row().querySelector('select')).toBeNull();
+    expect(row().querySelector('[role=radiogroup]')?.classList.contains('inherited')).toBe(true);
+    expect(row().querySelector('.setting-head')?.textContent).toContain('From User settings');
+    expect(row().querySelector('[role=radio][aria-checked=true]')?.getAttribute('data-value')).toBe('push');
+    await act(async () => row().querySelector<HTMLButtonElement>('[role=radio][data-value=existing]')!.click());
     expect(requests.at(-1)).toMatchObject({ method: 'PUT', body: { key: 'codeServer.install', value: 'existing', machine: 'gpu' } });
-    // Back to the user's value: the machine's own is removed.
-    await act(async () => {
-      select.value = '';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    // Shown at once as the machine's own, with a way back to the user's.
+    expect(row().querySelector('[role=radiogroup]')?.classList.contains('inherited')).toBe(false);
+    expect(row().querySelector('.setting-head')?.textContent).toContain('Set for this machine');
+    await act(async () => byText('.setting[data-key="codeServer.install"] .setting-foot button', 'Use the User setting').click());
     expect(requests.at(-1)).toMatchObject({ method: 'DELETE', url: '/api/settings?key=codeServer.install&machine=gpu' });
-    // On, Off and a few options stay a native select.
-    expect(q('.setting[data-key="gui.enabled"] select')).toBeNull();
+    // On and Off is a switch here as everywhere, its description shown.
     await act(async () => byText('.settings-nav button', 'Program Windows').click());
-    expect(q<HTMLSelectElement>('.setting[data-key="gui.enabled"] select')!.options).toHaveLength(3);
+    expect(q('.setting[data-key="gui.enabled"] select')).toBeNull();
+    expect(q('.setting[data-key="gui.enabled"] [role=switch]')).not.toBeNull();
     // The local machine has no program windows of its own.
     expect(machineScoped(defs[5], machines[0])).toBe(false);
     expect(machineScoped(defs[4], machines[0])).toBe(true);
@@ -467,6 +531,216 @@ describe('settings page', () => {
     expect(q('.settings-scopes .on')?.textContent).toBe('gpu-box');
     expect(targetSetting().querySelector('code')?.textContent).toBe('u@gpu-new');
   });
+  it('shows Local vs Hub owner badges on setting rows and dual file buttons when uiFile and file differ', async () => {
+    useSettings.setState({
+      file: '/remote/settings.json',
+      uiFile: '/local/settings.json',
+      defs: [
+        ...defs,
+        { key: 'chat.lastModel.claude', type: 'string', default: '', owner: 'backend', scope: 'app', section: 'notifications', order: 99 },
+      ],
+    });
+    await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
+    // One line says where the page's settings are saved: its rows carry no
+    // badge of their own.
+    expect(q('[data-page-owner]')?.textContent).toBe('These settings are saved on this computer.');
+    expect(q('.setting[data-key="terminal.fontSize"] [data-owner]')).toBeNull();
+    await act(async () => byText('.settings-nav button', 'VS Code').click());
+    expect(q('[data-page-owner]')?.textContent).toBe('These settings are saved on the Hub and shared by every device connected to it.');
+    expect(q('.setting[data-key="codeServer.install"] [data-owner]')).toBeNull();
+
+    // Dual remote settings file buttons in the header.
+    expect(q('[data-file="ui"]')?.textContent).toBe('UI settings.json');
+    expect(q('[data-file="hub"]')?.textContent).toBe('Hub settings.json');
+    expect(q('[data-file="settings"]')).toBeNull();
+
+    // Matching files collapse back to a single file icon button.
+    await act(async () => useSettings.setState({ uiFile: '/remote/settings.json' }));
+    expect(q('[data-file="ui"]')).toBeNull();
+    expect(q('[data-file="settings"]')).not.toBeNull();
+
+    // Internal chat.lastModel.* MRU keys stay hidden from generic rows and search.
+    const search = q<HTMLInputElement>('.settings-search input')!;
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      set.call(search, 'lastModel');
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(q('[data-key="chat.lastModel.claude"]')).toBeNull();
+  });
+
+  it('expands unified search across pages/domains, plugins, and keyboard shortcuts', async () => {
+    const prevPlugins = [...allPlugins()];
+    const prevKeys = useKeys.getState();
+    definePlugins([
+      {
+        id: 'browser',
+        title: 'browser.title',
+        description: 'browser.description',
+        icon: Globe,
+        settings: { section: 'browser' },
+      },
+    ]);
+    useSettings.setState((s) => ({
+      defs: [
+        ...s.defs,
+        {
+          key: 'browser.openLinks',
+          type: 'enum',
+          enum: ['loopback', 'all', 'external'],
+          default: 'loopback',
+          owner: 'ui',
+          scope: 'app',
+          section: 'browser',
+          order: 10,
+        },
+      ],
+      sections: [...s.sections, { id: 'browser', order: 65, plugin: 'browser' }],
+    }));
+    useKeys.setState({
+      sections: [{ id: 'pane', order: 10 }],
+      commands: [{ id: 'pane.splitRight', section: 'pane', when: 'terminal' }],
+      effective: [{ key: 'cmd+d', command: 'pane.splitRight', when: 'terminal' }],
+      user: [],
+      defaults: [{ key: 'cmd+d', command: 'pane.splitRight', when: 'terminal' }],
+      conflicts: [],
+      problems: [],
+    });
+    try {
+      await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
+      const search = q<HTMLInputElement>('.settings-search input')!;
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      const typeSearch = (v: string) =>
+        act(async () => {
+          set.call(search, v);
+          search.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+
+      // 1. Matching Pages/Domains + Plugins appear with quick-jump & gear/toggle.
+      await typeSearch('browser');
+      expect(q('[data-search-group="pages"] [data-jump-page="browser"]')).not.toBeNull();
+      expect(q('[data-search-group="plugins"] [data-plugin="browser"]')).not.toBeNull();
+      expect(q('[data-search-group="plugins"] [data-plugin="browser"] .plugin-settings')).not.toBeNull();
+      await act(async () => q<HTMLButtonElement>('[data-search-group="pages"] [data-jump-page="browser"]')!.click());
+      expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'browser', query: '' });
+
+      // 2. Matching Keyboard Shortcuts surfaces with jump to Keys page filtered by query and NO false "No settings found."
+      await typeSearch('split right');
+      expect(q('[data-search-group="shortcuts"] [data-command="pane.splitRight"]')).not.toBeNull();
+      expect(host.textContent).not.toContain('No settings found.');
+      await act(async () => q<HTMLButtonElement>('[data-open-shortcuts]')!.click());
+      expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'keys', query: 'split right' });
+    } finally {
+      definePlugins(prevPlugins);
+      useKeys.setState(prevKeys);
+    }
+  });
+
+  it('mounts DependenciesPanel on the deps page under System & Maintenance alongside deps settings', async () => {
+    const depsStatus = {
+      channel: 'stable',
+      manifestUrl: '',
+      autoCheck: false,
+      offline: false,
+      lastCheckedAt: '2026-12-05T00:00:00Z',
+      manifestSeq: 7,
+      manifestPublishedAt: '2026-12-04T00:00:00Z',
+      manifestExpiresAt: '2027-01-01T00:00:00Z',
+      manifestChannel: 'stable',
+      manifestActive: true,
+      overrides: {},
+      effective: {
+        'claude-agent-sdk': {
+          version: '0.3.322',
+          file: 'claude-agent-sdk-0.3.322.tgz',
+          integrity: 'sha512-abc',
+          entrySha256: 'a'.repeat(64),
+          source: 'compiled',
+        },
+        'subscription-gates': { version: 'claude>=2.1.0', gates: {}, source: 'compiled' },
+        'code-server': { version: '4.144.0', source: 'compiled' },
+        'ai-runtime': { version: '0.1.0', source: 'compiled' },
+        'model-catalog': { version: 'abi-1', sha256: 'b'.repeat(64), source: 'compiled' },
+      },
+    };
+    const depsDoctor = {
+      generatedAt: '2026-12-05T00:00:00Z',
+      channel: 'stable',
+      manifestUrl: '',
+      autoCheck: false,
+      offline: false,
+      manifest: {
+        seq: 7,
+        channel: 'stable',
+        publishedAt: '2026-12-04T00:00:00Z',
+        expiresAt: '2027-01-01T00:00:00Z',
+        checkedAt: '2026-12-05T00:00:00Z',
+        keyId: 'release-2026-v1',
+        active: true,
+      },
+      dependencies: [
+        {
+          id: 'code-server',
+          compiledVersion: '4.144.0',
+          manifestVersion: null,
+          overrideVersion: null,
+          effectiveVersion: '4.144.0',
+          source: 'compiled',
+          status: 'ok',
+        },
+      ],
+      hubProviders: [],
+      machines: [],
+    };
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u === '/api/p/deps/status') return new Response(JSON.stringify(depsStatus), { status: 200 });
+      if (u === '/api/p/deps/doctor') return new Response(JSON.stringify(depsDoctor), { status: 200 });
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      requests.push({ method: init?.method ?? 'GET', url: u, body });
+      return new Response(JSON.stringify({ values: useSettings.getState().values, problems: [] }), { status: 200 });
+    });
+    useAccess.setState({ loaded: true, rev: 1, capabilities: { canAdmin: true } as never });
+    useSettings.setState((s) => ({
+      defs: [
+        ...s.defs,
+        {
+          key: 'deps.channel',
+          type: 'enum',
+          enum: ['pinned', 'stable', 'beta'],
+          default: 'pinned',
+          owner: 'backend',
+          admin: true,
+          scope: 'app',
+          section: 'deps',
+          group: 'depsChannel',
+          order: 10,
+        },
+        {
+          key: 'deps.autoCheck',
+          type: 'bool',
+          default: false,
+          owner: 'backend',
+          admin: true,
+          scope: 'app',
+          section: 'deps',
+          group: 'depsChannel',
+          order: 12,
+        },
+      ],
+      sections: [...s.sections, { id: 'deps', order: 92, domain: 'system' }],
+    }));
+
+    await act(async () => useStore.getState().openSettings({ page: 'deps' }));
+    expect(q('[data-domain="system"] [data-page="deps"]')?.textContent).toBe('Dependencies');
+    expect(q('.setting[data-key="deps.channel"]')).not.toBeNull();
+    expect(q('.setting[data-key="deps.autoCheck"]')).not.toBeNull();
+    await vi.waitFor(() => expect(q('[data-deps-panel]')).not.toBeNull());
+    expect(q('[data-deps-manifest-seq]')?.textContent).toBe('#7');
+    expect(q('[data-dep-row="code-server"]')).not.toBeNull();
+    expect(q('[data-deps-fallback-section]')).toBeNull();
+    expect(q<HTMLButtonElement>('[data-deps-check-btn]')!.disabled).toBe(false);
+  });
 });
 
 describe('long lists of options', () => {
@@ -524,16 +798,18 @@ describe('long lists of options', () => {
     expect(document.activeElement).toBe(q(`.setting[data-key="${many.key}"] .picker-button`));
   });
 
-  it("offers a machine's own value of many options in a list that starts with the user's", async () => {
+  it("offers a machine's own value of many options in the same list as the user's", async () => {
     await act(async () => useStore.getState().openSettings({ machine: 'gpu', page: 'codeServer' }));
-    const button = q<HTMLButtonElement>(`.setting[data-key="${modes.key}"] .picker-button`)!;
-    expect(button.textContent).toBe('Same as User (a)');
-    await act(async () => button.click());
-    expect(pickerRows().map((r) => r.textContent)).toEqual(['Same as User (a)', 'a', 'b', 'c', 'd', 'e']);
+    const button = () => q<HTMLButtonElement>(`.setting[data-key="${modes.key}"] .picker-button`)!;
+    // The user's value it follows, marked so; no extra "Same as User" row.
+    expect(button().textContent).toBe('a');
+    expect(button().classList.contains('inherited')).toBe(true);
+    await act(async () => button().click());
+    expect(pickerRows().map((r) => r.textContent)).toEqual(['a', 'b', 'c', 'd', 'e']);
     await pickRow('d');
     expect(requests.at(-1)).toMatchObject({ method: 'PUT', body: { key: modes.key, value: 'd', machine: 'gpu' } });
-    await act(async () => q<HTMLButtonElement>(`.setting[data-key="${modes.key}"] .picker-button`)!.click());
-    await pickRow('Same as User (a)');
+    expect(button().classList.contains('inherited')).toBe(false);
+    await act(async () => byText(`.setting[data-key="${modes.key}"] .setting-foot button`, 'Use the User setting').click());
     expect(requests.at(-1)).toMatchObject({ method: 'DELETE', url: `/api/settings?key=${modes.key}&machine=gpu` });
   });
 });

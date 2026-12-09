@@ -2,10 +2,10 @@
 //
 // The Git panel (plugins/git/GitPanel.tsx) with the hub's routes stubbed:
 // VS Code's groups, their rows and actions, the commit box, the file
-// explorer's decorations, and view only.
+// explorer's decorations, the list of repositories, and view only.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
@@ -16,6 +16,7 @@ import type { MachineState } from '../lib/machine';
 import { useDialog } from '../dialog';
 import { t } from '../i18n';
 import { GitPanel, groupFiles, groupRows, rowId } from '../plugins/git/GitPanel';
+import { HISTORY_REMOTES_KEY, HISTORY_SCOPE_KEY } from '../plugins/git/History';
 import { useMenu, isItem, type MenuEntry, type MenuItem } from '../contextMenu';
 import { fileMenuEntries } from '../plugins/files/ops';
 import { useSettings } from '../settings';
@@ -25,8 +26,16 @@ import { forgetRepos, repoKey, useGit } from '../plugins/git/state';
 import { useTree } from '../plugins/files/tree';
 import { forgetPanels } from '../plugins/git/memory';
 import { ago } from '../plugins/git/shared';
+import { kindOfInfo, repoItems } from '../plugins/git/pickers';
+import { remoteWebUrl } from '../plugins/git/Remotes';
+import { pickerRows } from '../components/Picker';
 import type { StatusFile } from '../plugins/git/api';
 import { settle } from './fakeTerms';
+import { inPanel } from './inPanel';
+
+/** The repository the panel shows (its name, which the picker shows when
+ * there are several). */
+const shownRepo = (host: HTMLElement) => host.querySelector<HTMLElement>('.git-branch')?.dataset.repo?.split('/').pop();
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -41,6 +50,18 @@ const files: StatusFile[] = [
   { path: 'conflict.c', x: 'U', y: 'U', kind: 'unmerged' },
   { path: 'renamed.txt', orig: 'before.txt', x: 'R', y: '.', kind: 'renamed' },
 ];
+
+describe('a remote’s web page', () => {
+  it('is its host’s page for https, scp-like and ssh URLs, none for a path or with a credential', () => {
+    expect(remoteWebUrl('https://github.com/o/r.git')).toBe('https://github.com/o/r');
+    expect(remoteWebUrl('https://user:secret@gitlab.com/g/s/r.git')).toBe('https://gitlab.com/g/s/r');
+    expect(remoteWebUrl('git@github.com:o/r.git')).toBe('https://github.com/o/r');
+    expect(remoteWebUrl('ssh://git@example.com:2222/o/r.git')).toBe('https://example.com/o/r');
+    expect(remoteWebUrl('/srv/git/r.git')).toBeUndefined();
+    expect(remoteWebUrl('file:///srv/git/r.git')).toBeUndefined();
+    expect(remoteWebUrl(undefined)).toBeUndefined();
+  });
+});
 
 describe('grouping', () => {
   it('puts files in the groups VS Code shows, with the side’s letter', () => {
@@ -127,6 +148,86 @@ describe('grouping', () => {
   });
 });
 
+// A workspace of many worktrees and nested repositories: each row names
+// its folder beside its path from the outermost repository (cut at its
+// start when long), grouped by what its .git is; the search matches both.
+describe('the list of repositories', () => {
+  const top = '/home-ldap/u/Projects/shake';
+  const at = (p: string) => `${top}/${p}`;
+  const roots = [top, at('.worktrees/speedup'), at('.worktrees/d'), at('mvtrack'), at('mvtrack/third_party/pym'), at('writing/latex')];
+  const kinds = {
+    [at('.worktrees/speedup')]: 'worktree',
+    [at('.worktrees/d')]: 'worktree',
+    [at('mvtrack')]: 'repo',
+    [at('mvtrack/third_party/pym')]: 'submodule',
+  } as const;
+
+  it('names each by its folder beside its path from the outermost, grouped by kind', () => {
+    const items = repoItems(roots, {
+      kinds,
+      home: '/home-ldap/u',
+      info: (r) => (r === top ? { branch: 'main', gitDir: `${top}/.git`, commonDir: `${top}/.git` } : undefined) as never,
+    });
+    expect(items.map((i) => [i.label, i.description, i.group])).toEqual([
+      ['shake', '~/Projects/shake · main', undefined],
+      ['speedup', '.worktrees/speedup', t('git.repos.worktrees')],
+      ['d', '.worktrees/d', t('git.repos.worktrees')],
+      ['mvtrack', 'mvtrack', t('git.repos.nested')],
+      ['pym', 'mvtrack/third_party/pym', t('git.repos.submodules')],
+      // A kind no reading told: with the outermost, no group.
+      ['latex', 'writing/latex', undefined],
+    ]);
+    expect(items.every((i) => i.clipStart && i.title?.startsWith(i.value))).toBe(true);
+    // Listed under their groups; the search matches a path and the absolute one.
+    expect(
+      pickerRows(items, '', { keepOrder: true }).map((r) => (r.kind === 'group' ? `[${r.label}]` : r.kind === 'item' ? r.item.label : '')),
+    ).toEqual([
+      'shake',
+      'latex',
+      `[${t('git.repos.worktrees')}]`,
+      'speedup',
+      'd',
+      `[${t('git.repos.nested')}]`,
+      'mvtrack',
+      `[${t('git.repos.submodules')}]`,
+      'pym',
+    ]);
+    const found = (q: string) => pickerRows(items, q, { keepOrder: true }).flatMap((r) => (r.kind === 'item' ? [r.item.label] : []));
+    expect(found('third')).toEqual(['pym']);
+    expect(found('home-ldap/u/Projects/shake/writing')).toEqual(['latex']);
+  });
+
+  it('puts the outermost first when the panel follows a nested one, and reads a kind from a repository’s own reading', () => {
+    const items = repoItems([at('mvtrack'), top, at('.worktrees/d')], {
+      info: (r) => (r === at('.worktrees/d') ? ({ gitDir: `${top}/.git/worktrees/d`, commonDir: `${top}/.git` } as never) : undefined),
+    });
+    expect(items.map((i) => [i.label, i.description])).toEqual([
+      ['shake', top],
+      ['mvtrack', 'mvtrack'],
+      ['d', '.worktrees/d'],
+    ]);
+    expect(items[2].group).toBe(t('git.repos.worktrees'));
+    expect(kindOfInfo({ gitDir: `${top}/.git/modules/pym`, commonDir: `${top}/.git/modules/pym` })).toBe('submodule');
+    expect(kindOfInfo({ gitDir: `${top}/.git`, commonDir: `${top}/.git` })).toBe('repo');
+  });
+
+  it('surfaces external sibling worktrees with branch labels and places main worktree first', () => {
+    const sib = '/home-ldap/u/Projects/shake-feat';
+    const det = '/home-ldap/u/Projects/shake-det';
+    const wts = {
+      [top]: { path: top, branch: 'main', head: '1111111', main: true },
+      [sib]: { path: sib, branch: 'feat', head: '2222222' },
+      [det]: { path: det, head: 'abcdef1234567890' },
+    };
+    const items = repoItems([sib, top, det], { worktrees: wts, home: '/home-ldap/u' });
+    expect(items.map((i) => [i.label, i.description, i.group])).toEqual([
+      ['shake', `~/Projects/shake · main · ${t('git.repos.mainWorktree')}`, undefined],
+      ['shake-feat', '~/Projects/shake-feat · feat', t('git.repos.worktrees')],
+      ['shake-det', `~/Projects/shake-det · ${t('git.worktree.detached')} abcdef1`, t('git.repos.worktrees')],
+    ]);
+  });
+});
+
 describe('GitPanel', () => {
   let host: HTMLDivElement;
   let root: Root;
@@ -134,6 +235,7 @@ describe('GitPanel', () => {
   let status: StatusFile[];
   let parents: string[] | undefined;
   let nested: string[] | undefined;
+  let worktrees: Array<{ path: string; branch?: string; head?: string; bare?: boolean; main?: boolean }> | undefined;
   /** The repository's remotes and the branch's upstream. */
   let remotes: string[];
   let upstream: string | undefined;
@@ -158,6 +260,7 @@ describe('GitPanel', () => {
     status = files.slice(0, 4);
     parents = undefined;
     nested = undefined;
+    worktrees = undefined;
     remotes = ['origin'];
     upstream = 'origin/main';
     head = 'h1';
@@ -166,6 +269,8 @@ describe('GitPanel', () => {
     postImpl = undefined;
     forgetRepos();
     forgetPanels();
+    localStorage.removeItem(HISTORY_SCOPE_KEY);
+    localStorage.removeItem(HISTORY_REMOTES_KEY);
     useGit.setState({ repos: {} });
     vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
       const url = new URL(input, 'http://x');
@@ -192,6 +297,7 @@ describe('GitPanel', () => {
               remoteUrls: Object.fromEntries(remotes.map((r) => [r, `https://example.com/${r}.git`])),
               parents,
               nested,
+              worktrees,
             }),
           );
         case 'status': {
@@ -262,13 +368,15 @@ describe('GitPanel', () => {
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
-    await act(async () => root.render(createElement(GitPanel)));
+    await act(async () => root.render(inPanel(GitPanel)));
     await flush();
   });
   afterEach(async () => {
     await act(async () => root.unmount());
     host.remove();
     vi.unstubAllGlobals();
+    localStorage.removeItem(HISTORY_SCOPE_KEY);
+    localStorage.removeItem(HISTORY_REMOTES_KEY);
     useMenu.setState({ menu: undefined });
     useSettings.setState((st) => {
       const values = { ...st.values };
@@ -381,11 +489,29 @@ describe('GitPanel', () => {
       box.dispatchEvent(new Event('input', { bubbles: true }));
     });
     await act(async () => button(t('git.commit.button'))!.click());
-    const req = useDialog.getState().current as { resolve(ok: boolean): void };
-    await act(async () => req.resolve(true));
+    const req = useDialog.getState().current as { check?: string; resolve(ok: boolean, checked?: boolean): void };
+    expect(req.check).toBe(t('dialog.dontAsk'));
+    // Not to be asked again: the setting goes off, and the next commit stages at once.
+    useDialog.setState({ current: undefined });
+    await act(async () => req.resolve(true, true));
     await flush();
     expect(posts.map((p) => p.action)).toEqual(['stage', 'commit']);
     expect(posts[0].body).toEqual({ all: true, repo: ROOT });
+    expect(useSettings.getState().values['git.confirmCommitAll']?.value).toBe(false);
+    await act(async () => {
+      const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      set.call(box, 'Again');
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => button(t('git.commit.button'))!.click());
+    await flush();
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(posts.map((p) => p.action)).toEqual(['stage', 'commit', 'stage', 'commit']);
+    useSettings.setState((st) => {
+      const values = { ...st.values };
+      delete values['git.confirmCommitAll'];
+      return { values };
+    });
   });
 
   it('hides changes when view only', async () => {
@@ -404,6 +530,8 @@ describe('GitPanel', () => {
     // The list is short: the next page loads at once, after the first.
     await flush();
     expect(logs.map((q) => q.get('skip'))).toContain('1');
+    // Passes remotes=1 by default on both initial load and pagination.
+    expect(logs.every((q) => q.get('remotes') === '1')).toBe(true);
     expect([...history.querySelectorAll('.git-history-row')].map((r) => r.textContent)).toEqual([
       expect.stringContaining('first commit'),
       expect.stringContaining('older commit'),
@@ -411,6 +539,111 @@ describe('GitPanel', () => {
     await act(async () => history.querySelector<HTMLElement>('.git-history-row')!.click());
     await flush();
     expect(history.querySelector('.git-history-file')?.textContent).toContain('a.ts');
+  });
+
+  it('filters Recent Commits by All branches vs Current branch and Remotes toggle, persisted cleanly', async () => {
+    logImpl = async (q) => {
+      logs.push(q);
+      const skip = Number(q.get('skip') ?? 0);
+      const branches = q.getAll('branch');
+      const withRemotes = q.get('remotes') === '1';
+      const refs = [
+        { name: 'refs/heads/main', hash: 'h1' },
+        { name: 'refs/remotes/origin/feature', hash: 'h2' },
+      ];
+      if (branches.includes('HEAD')) {
+        if (!head) return new Response(JSON.stringify({ error: 'bad_ref', message: 'HEAD is not a commit' }), { status: 400 });
+        return new Response(
+          JSON.stringify({
+            commits: skip === 0 ? [commit('h1', 'h0')] : [commit('h0')],
+            more: skip === 0,
+            refs: skip === 0 ? refs : undefined,
+          }),
+        );
+      }
+      if (withRemotes) {
+        return new Response(
+          JSON.stringify({
+            commits: skip === 0 ? [commit('h2', 'h1'), commit('h1', 'h0')] : [commit('h0')],
+            more: skip === 0,
+            refs: skip === 0 ? refs : undefined,
+          }),
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          commits: skip === 0 ? [commit('h1', 'h0')] : [],
+          more: false,
+          refs: skip === 0 ? refs : undefined,
+        }),
+      );
+    };
+
+    // Remount to observe fresh filter responses from custom logImpl.
+    logs.length = 0;
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(inPanel(GitPanel)));
+    await flush();
+    await flush();
+
+    const hSec = () => section(t('git.group.recent'));
+    expect(button(t('git.history.allBranches'), hSec())!.getAttribute('aria-checked')).toBe('true');
+    expect(hSec().querySelector<HTMLInputElement>('.git-history-remotes input')!.checked).toBe(true);
+    // All branches + Remotes includes origin/feature commit and remote badge across pages.
+    expect(logs.every((q) => q.get('remotes') === '1' && q.getAll('branch').length === 0)).toBe(true);
+    expect([...hSec().querySelectorAll('.git-history-row')].map((r) => r.textContent)).toEqual([
+      expect.stringContaining('origin/feature'),
+      expect.stringContaining('commit h1'),
+      expect.stringContaining('commit h0'),
+    ]);
+
+    // Unchecking Remotes omits remotes param, hides remote badges, and persists to localStorage.
+    logs.length = 0;
+    await act(async () => hSec().querySelector<HTMLInputElement>('.git-history-remotes input')!.click());
+    await flush();
+    expect(localStorage.getItem(HISTORY_REMOTES_KEY)).toBe('false');
+    expect(logs.every((q) => q.get('remotes') === null && q.getAll('branch').length === 0)).toBe(true);
+    expect(hSec().querySelector('.git-ref.remote')).toBeNull();
+    expect([...hSec().querySelectorAll('.git-history-row')]).toHaveLength(1);
+
+    // Switching to Current branch passes branch=HEAD on both first page and pagination, and persists.
+    logs.length = 0;
+    await act(async () => button(t('git.history.currentBranch'), hSec())!.click());
+    await flush();
+    await flush();
+    expect(localStorage.getItem(HISTORY_SCOPE_KEY)).toBe('"current"');
+    expect(button(t('git.history.currentBranch'), hSec())!.getAttribute('aria-checked')).toBe('true');
+    expect(logs.length).toBeGreaterThanOrEqual(2);
+    expect(logs.every((q) => q.getAll('branch').join(',') === 'HEAD' && q.get('remotes') === null)).toBe(true);
+    expect(logs.map((q) => q.get('skip'))).toContain('1');
+    expect([...hSec().querySelectorAll('.git-history-row')].map((r) => r.textContent)).toEqual([
+      expect.stringContaining('commit h1'),
+      expect.stringContaining('commit h0'),
+    ]);
+
+    // Refresh (refs version bump) preserves Current branch filter.
+    logs.length = 0;
+    const k = Object.keys(useGit.getState().repos).find((x) => x.endsWith(ROOT))!;
+    await act(async () => useGit.setState((s) => ({ repos: { ...s.repos, [k]: { ...s.repos[k], refs: s.repos[k].refs + 1 } } })));
+    await flush();
+    expect(logs.length).toBeGreaterThanOrEqual(1);
+    expect(logs[0].getAll('branch')).toEqual(['HEAD']);
+
+    // Unborn repository on Current branch shows empty state cleanly without an error banner.
+    head = undefined;
+    await act(async () => useGit.setState((s) => ({ repos: { ...s.repos, [k]: { ...s.repos[k], refs: s.repos[k].refs + 1 } } })));
+    await flush();
+    expect(hSec().querySelector('.callout.error')).toBeNull();
+    expect(hSec().textContent).toContain(t('git.noCommits'));
+
+    // Persistence survives remount.
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(inPanel(GitPanel)));
+    await flush();
+    expect(button(t('git.history.currentBranch'), section(t('git.group.recent')))!.getAttribute('aria-checked')).toBe('true');
+    expect(section(t('git.group.recent')).querySelector<HTMLInputElement>('.git-history-remotes input')!.checked).toBe(false);
   });
 
   // A page asked before the list was read again (new commits) belongs to
@@ -430,7 +663,7 @@ describe('GitPanel', () => {
     useGit.setState({ repos: {} });
     await act(async () => root.unmount());
     root = createRoot(host);
-    await act(async () => root.render(createElement(GitPanel)));
+    await act(async () => root.render(inPanel(GitPanel)));
     await flush();
     // The second page of [h1, h0] is on its way; a commit arrives and the
     // list is read again.
@@ -462,7 +695,7 @@ describe('GitPanel', () => {
     const row = [...document.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent?.startsWith('u'))!;
     await act(async () => row.click());
     await flush();
-    expect(host.querySelector('.git-title')!.textContent).toBe('u');
+    expect(shownRepo(host)).toBe('u');
     expect(amend().checked).toBe(false);
   });
 
@@ -509,6 +742,67 @@ describe('GitPanel', () => {
     await act(async () => list.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', shiftKey: true, bubbles: true })));
     expect(host.querySelectorAll('.git-row.selected')).toHaveLength(2);
   });
+
+  /** Lays the list out as a browser would: 300×box px, each group's rows
+   * below a 30 px head; their rows' height. */
+  const layOut = (box: number) => {
+    const list = host.querySelector<HTMLElement>('.git-groups')!;
+    Object.defineProperty(list, 'clientWidth', { value: 300, configurable: true });
+    Object.defineProperty(list, 'clientHeight', { value: box, configurable: true });
+    list.getBoundingClientRect = () => ({ top: 0, left: 0, right: 300, bottom: box, width: 300, height: box, x: 0, y: 0, toJSON() {} });
+    const rowH = parseFloat(list.querySelector<HTMLElement>('.git-row')!.style.height);
+    const tops: number[] = [];
+    let at = 0;
+    for (const rows of list.querySelectorAll<HTMLElement>('.git-rows')) {
+      at += 30;
+      tops.push(at);
+      Object.defineProperty(rows, 'offsetTop', { value: at, configurable: true });
+      at += rows.querySelectorAll('.git-row').length * rowH;
+    }
+    return { list, rowH, tops };
+  };
+
+  it('selects the rows a band covers, across groups, and Escape puts the selection back', async () => {
+    vi.stubGlobal('requestAnimationFrame', () => 1);
+    vi.stubGlobal('cancelAnimationFrame', () => {});
+    try {
+      const { list, rowH, tops } = layOut(600);
+      expect(list.classList.contains('ui-marquee-host')).toBe(true);
+      const groups = [...list.querySelectorAll<HTMLElement>('.git-rows')].map((g) =>
+        [...g.querySelectorAll('.git-row')].map((r) => r.textContent),
+      );
+      const pointer = (el: EventTarget, type: string, y: number) =>
+        act(
+          async () => void el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: 5, clientY: y })),
+        );
+      // From inside the first group's last row to inside the second's first.
+      const from = tops[1] - 30 - rowH + 2;
+      await pointer(list, 'pointerdown', from);
+      await pointer(window, 'pointermove', from + 10);
+      await pointer(window, 'pointermove', tops[1] + 2);
+      const picked = () => [...list.querySelectorAll('.git-row.selected')].map((r) => r.textContent);
+      expect(picked()).toEqual([groups[0].at(-1), groups[1][0]]);
+      await act(async () => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+      await pointer(window, 'pointerup', tops[1] + 2);
+      expect(picked()).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('scrolls to a row out of view, which has no element', async () => {
+    const { list, rowH, tops } = layOut(rowH0());
+    list.focus();
+    await key(list, 'End');
+    // Where the row at the keyboard ends, in the list's content.
+    const cursor = list.querySelector<HTMLElement>('.git-row.cursor')!;
+    const group = cursor.closest<HTMLElement>('.git-rows')!;
+    const bottom = group.offsetTop + ([...group.querySelectorAll('.git-row')].indexOf(cursor) + 1) * rowH;
+    expect(list.scrollTop).toBe(bottom - list.clientHeight);
+    await key(list, 'Home');
+    expect(list.scrollTop).toBe(tops[0]);
+  });
+  const rowH0 = () => parseFloat(host.querySelector<HTMLElement>('.git-row')!.style.height) * 2;
 
   it('shows the changes as a tree of folders, collapsed together', async () => {
     await act(async () => button(t('git.viewTree'))!.click());
@@ -592,6 +886,24 @@ describe('GitPanel', () => {
     );
     await flush();
     expect(posts[3]).toEqual({ action: 'branchCreate', body: { name: 'new-thing', checkout: true, repo: ROOT } });
+    // Delete Branch…: a branch other than the current one, after asking.
+    await open();
+    await act(async () =>
+      rows()
+        .find((r) => r.textContent === t('git.branch.deleteItem'))!
+        .click(),
+    );
+    await flush();
+    expect(rows().map((r) => r.textContent?.split(/\s|origin\/main/)[0])).not.toContain('main');
+    await act(async () =>
+      rows()
+        .find((r) => r.textContent?.startsWith('topic'))!
+        .click(),
+    );
+    await flush();
+    await act(async () => (useDialog.getState().current as { resolve(ok: boolean): void }).resolve(true));
+    await flush();
+    expect(posts[4]).toEqual({ action: 'branchDelete', body: { name: 'topic', repo: ROOT } });
   });
 
   // Several remotes: the one to push to, fetch from or pull from is asked
@@ -669,19 +981,94 @@ describe('GitPanel', () => {
     useSettings.setState((st) => ({ values: { ...st.values, 'git.confirmSync': { value: false, source: 'global' } } }));
   });
 
-  it('fetches every remote now and then when told to', async () => {
+  it('always asks before a force push, naming the remote branch, with Cancel first', async () => {
+    await act(async () => button(t('git.more'))!.click());
+    await act(async () => menuItem(t('git.forcePush'))!.run!());
+    const req = useDialog.getState().current as { kind: string; title: string; danger?: boolean; resolve(ok: boolean): void };
+    expect(req.title).toBe(t('git.confirm.forcePushTitle', { target: 'origin/main' }));
+    expect(req.danger).toBe(true);
+    await act(async () => req.resolve(false));
+    await flush();
+    expect(posts).toEqual([]);
+    await act(async () => button(t('git.more'))!.click());
+    await act(async () => menuItem(t('git.forcePush'))!.run!());
+    await act(async () => (useDialog.getState().current as { resolve(ok: boolean): void }).resolve(true));
+    await flush();
+    expect(posts[0]).toEqual({ action: 'push', body: { forceWithLease: true, repo: ROOT } });
+  });
+
+  it('offers the graph’s commit menu on a commit of the history, and its files’ menu', async () => {
+    const history = section(t('git.group.recent'));
+    if (!history.classList.contains('open')) await act(async () => history.querySelector<HTMLElement>('.section-toggle, button')!.click());
+    await flush();
+    const commit = history.querySelector<HTMLElement>('.git-history-row')!;
+    await act(async () => commit.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })));
+    for (const l of [
+      t('git.graph.checkout'),
+      t('git.graph.cherryPick'),
+      t('git.graph.revert'),
+      t('git.graph.copyHash'),
+      t('git.graph.showInGraph'),
+    ])
+      expect(menuItem(l)).toBeDefined();
+    useMenu.setState({ menu: undefined });
+    await act(async () => commit.click());
+    await flush();
+    const file = history.querySelector<HTMLElement>('.git-history-file')!;
+    await act(async () => file.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })));
+    expect(menuItem(t('git.openDiff'))).toBeDefined();
+  });
+
+  it('asks before aborting a merge, naming what is lost', async () => {
+    // Through the hub's answer: a repository in the middle of a merge.
+    useGit.setState((s) => {
+      const k = Object.keys(s.repos)[0];
+      const r = s.repos[k];
+      return { repos: { ...s.repos, [k]: { ...r, status: { ...r.status!, state: 'merge' } } } };
+    });
+    await flush();
+    await act(async () => button(t('git.abort'))!.click());
+    const req = useDialog.getState().current as { message: string; danger?: boolean; resolve(ok: boolean): void };
+    expect(req.message).toBe(t('git.abort.merge'));
+    expect(req.danger).toBe(true);
+    await act(async () => req.resolve(false));
+    await flush();
+    expect(posts.filter((p) => p.action === 'abort')).toEqual([]);
+    await act(async () => button(t('git.abort'))!.click());
+    await act(async () => (useDialog.getState().current as { resolve(ok: boolean): void }).resolve(true));
+    await flush();
+    expect(posts.find((p) => p.action === 'abort')).toEqual({ action: 'abort', body: { op: 'merge', repo: ROOT } });
+  });
+
+  it('fetches every remote now and then when told to, pausing while hidden and resuming when visible', async () => {
     await act(async () => root.unmount());
     useSettings.setState((st) => ({ values: { ...st.values, 'git.autoFetch': { value: 1, source: 'global' } } }));
-    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const setVis = (hidden: boolean) => {
+      Object.defineProperty(document, 'hidden', { value: hidden, configurable: true });
+      Object.defineProperty(document, 'visibilityState', { value: hidden ? 'hidden' : 'visible', configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    };
+    vi.useFakeTimers();
     try {
       root = createRoot(host);
-      await act(async () => root.render(createElement(GitPanel)));
-      await flush();
+      await act(async () => root.render(inPanel(GitPanel)));
+      await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
       expect(posts).toEqual([]);
-      await act(async () => vi.advanceTimersByTime(60_000));
-      await flush();
+      await act(async () => void (await vi.advanceTimersByTimeAsync(60_000)));
       expect(posts).toEqual([{ action: 'fetch', body: { all: true, prune: true, repo: ROOT } }]);
+
+      // Hide page: pauses autoFetch (and watch timers) cleanly -> zero fetches while hidden.
+      setVis(true);
+      expect(vi.getTimerCount()).toBe(0);
+      await act(async () => void (await vi.advanceTimersByTimeAsync(5 * 60_000)));
+      expect(posts).toHaveLength(1);
+
+      // Show page: resumes autoFetch cleanly on its 1-minute cadence.
+      setVis(false);
+      await act(async () => void (await vi.advanceTimersByTimeAsync(60_000)));
+      expect(posts).toHaveLength(2);
     } finally {
+      setVis(false);
       vi.useRealTimers();
       useSettings.setState((st) => ({ values: { ...st.values, 'git.autoFetch': { value: 0, source: 'global' } } }));
     }
@@ -700,7 +1087,7 @@ describe('GitPanel', () => {
     expect(button(t('git.openRepo'), subRow)).toBeDefined();
     await act(async () => button(t('git.openRepo'), subRow)!.click());
     await flush();
-    expect(host.querySelector('.git-title')!.textContent).toBe('sub');
+    expect(shownRepo(host)).toBe('sub');
     expect(host.querySelector('.git-branch')!.textContent).toContain('sub-branch');
     // Staging acts against the selected nested repository.
     await act(async () => button(t('git.stage'), rowOf(t('git.group.changes'), 'sub.txt'))!.click());
@@ -711,16 +1098,16 @@ describe('GitPanel', () => {
     const parentRow = [...document.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent?.startsWith('repo'))!;
     await act(async () => parentRow.click());
     await flush();
-    expect(host.querySelector('.git-title')!.textContent).toBe('repo');
+    expect(shownRepo(host)).toBe('repo');
     // Keyboard Space on submodule row does not open a diff; Enter opens the submodule repository.
     const list = host.querySelector<HTMLElement>('.git-groups')!;
     await act(async () => rowOf(t('git.group.changes'), 'sub').click());
     await key(list, ' ');
     await flush();
-    expect(host.querySelector('.git-title')!.textContent).toBe('repo');
+    expect(shownRepo(host)).toBe('repo');
     await key(list, 'Enter');
     await flush();
-    expect(host.querySelector('.git-title')!.textContent).toBe('sub');
+    expect(shownRepo(host)).toBe('sub');
   });
 
   it('says how long ago a commit was', () => {
@@ -849,7 +1236,7 @@ describe('GitPanel', () => {
       // Remount keeps both the prefill and the ability to restore when unchecked.
       await act(async () => root.unmount());
       root = createRoot(host);
-      await act(async () => root.render(createElement(GitPanel)));
+      await act(async () => root.render(inPanel(GitPanel)));
       await flush();
       expect(amend().checked).toBe(true);
       expect(box().value).toBe('Second commit');
@@ -881,7 +1268,7 @@ describe('GitPanel', () => {
 
       showImpl = async (q) => commitResp(q.get('rev')!, 'Recovered amend message');
       root = createRoot(host);
-      await act(async () => root.render(createElement(GitPanel)));
+      await act(async () => root.render(inPanel(GitPanel)));
       await flush();
       expect(amend().checked).toBe(true);
       expect(box().value).toBe('Recovered amend message');
@@ -1037,7 +1424,7 @@ describe('GitPanel', () => {
       expect(groupsEl.scrollTop).toBe(144);
     });
 
-    it('renders the busy indicator inside the toolbar for non-inline actions without shifting layout', async () => {
+    it('shows that a non-inline action runs in the panel header, beside its actions', async () => {
       let releasePost!: () => void;
       postImpl = async () => {
         await new Promise<void>((r) => (releasePost = r));
@@ -1046,7 +1433,8 @@ describe('GitPanel', () => {
       await act(async () => button(t('git.pull'))!.click());
       const busyEl = host.querySelector('.git-busy');
       expect(busyEl).not.toBeNull();
-      expect(busyEl!.closest('.git-toolbar')).not.toBeNull();
+      expect(busyEl!.closest('[data-panel-actions]')).not.toBeNull();
+      expect(busyEl!.getAttribute('aria-label')).toMatch(/…$/);
       await act(async () => releasePost());
       await flush();
       expect(host.querySelector('.git-busy')).toBeNull();
@@ -1086,5 +1474,85 @@ describe('GitPanel', () => {
       await flush();
       expect(groupsEl.scrollTop).toBe(144);
     });
+  });
+
+  it('opens an interactive +N ref-badge overflow menu in History to act on crowded commit refs', async () => {
+    logImpl = async () =>
+      new Response(
+        JSON.stringify({
+          commits: [commit('h1')],
+          more: false,
+          refs: [
+            { name: 'refs/heads/main', hash: 'h1' },
+            { name: 'refs/heads/release', hash: 'h1' },
+            { name: 'refs/heads/hotfix', hash: 'h1' },
+            { name: 'refs/tags/v2.0', hash: 'h1' },
+          ],
+        }),
+      );
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(inPanel(GitPanel)));
+    await flush();
+
+    const history = section(t('git.group.recent'));
+    const moreBtn = history.querySelector<HTMLButtonElement>('.git-ref-more')!;
+    expect(moreBtn).not.toBeNull();
+    expect(moreBtn.textContent).toBe('+2');
+
+    await act(async () => moreBtn.click());
+    const entries = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(entries.map((e) => e.label)).toEqual(['main', 'release', 'hotfix', 'v2.0']);
+    // Check out an overflowed local branch directly from its submenu.
+    const hotfixActions = (entries[2].submenu ?? []).filter(isItem);
+    await act(async () => hotfixActions.find((a) => a.label === t('git.graph.checkoutBranch', { branch: 'hotfix' }))!.run!());
+    await flush();
+    expect(posts[0]).toEqual({ action: 'checkout', body: { name: 'hotfix', repo: ROOT } });
+  });
+
+  it('surfaces external sibling worktrees in the repo picker and displays the worktree badge when switched', async () => {
+    const SIB = '/home/u/repo-side';
+    worktrees = [
+      { path: ROOT, branch: 'main', head: 'h1', main: true },
+      { path: SIB, branch: 'side', head: 'h1' },
+    ];
+    await act(async () => button(t('git.refresh'))!.click());
+    await flush();
+
+    // Repo picker is visible with the external sibling worktree grouped under Worktrees.
+    const pickerBtn = host.querySelector<HTMLButtonElement>('.git-repo-pick')!;
+    expect(pickerBtn).not.toBeNull();
+    expect(host.querySelector('[data-worktree]')).toBeNull();
+
+    await act(async () => pickerBtn.click());
+    expect([...document.querySelectorAll('.picker-group')].map((g) => g.textContent)).toContain(t('git.repos.worktrees'));
+    const sibRow = [...document.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent?.includes('repo-side'))!;
+    expect(sibRow.textContent).toContain('side');
+    await act(async () => sibRow.click());
+    await flush();
+
+    expect(shownRepo(host)).toBe('repo-side');
+    expect(host.querySelector('[data-worktree]')!.textContent).toBe(t('git.worktree.badge'));
+  });
+
+  it('discards selected unstaged changes on Delete key after confirming, but ignores staged rows', async () => {
+    const groupsEl = host.querySelector<HTMLElement>('.git-groups')!;
+    const unstagedRow = section(t('git.group.changes')).querySelector<HTMLElement>('.git-row')!;
+    await act(async () => unstagedRow.click());
+    await act(async () => groupsEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true })));
+    const req = useDialog.getState().current as { title: string; resolve(ok: boolean): void } | undefined;
+    expect(req?.title).toBe(t('git.discard.title'));
+    await act(async () => req!.resolve(true));
+    useDialog.setState({ current: undefined });
+    await flush();
+    expect(posts.some((p) => p.action === 'discard')).toBe(true);
+
+    // Staged rows are not discarded by Delete key.
+    posts.length = 0;
+    const stagedRow = section(t('git.group.staged')).querySelector<HTMLElement>('.git-row')!;
+    await act(async () => stagedRow.click());
+    await act(async () => groupsEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true })));
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(posts).toEqual([]);
   });
 });

@@ -24,6 +24,7 @@ import {
   MAX_MODELS,
   MAX_NAME,
   MODEL_ID_RE,
+  type AgentIsolation,
   type AgentKind,
   type ApiEntry,
   type ApiType,
@@ -51,6 +52,8 @@ export interface Extension {
   caps?(entry: Entry): Capability[];
   /** Why the entry cannot be used now through this feature (undefined: it can). */
   status?(entry: Entry): EntryStatus | undefined;
+  /** Isolation tier of an agent entry when one-shot subscriptions know it. */
+  isolation?(entry: Entry): AgentIsolation | undefined;
   /** Why the entry lacks a capability through this feature (an error
    * code), when it has a reason to say. */
   missing?(entry: Entry, cap: Capability): string | undefined;
@@ -107,11 +110,11 @@ const bad = (why: string) => new Fail('bad_request', 400, why);
 
 /** Whether the entry needs a key to be used: the official APIs do; a
  * compatible endpoint (a local server) may not. */
-const needsKey = (e: Entry) => e.type === 'openai' || e.type === 'anthropic';
+const needsKey = (e: Entry) => e.type === 'openai' || e.type === 'anthropic' || e.type === 'gemini';
 
 /** The official default baseUrl allowed for legacy unbound credential records. */
 const legacyBaseUrl = (e: ApiEntry): string | undefined =>
-  e.type === 'openai' || e.type === 'anthropic' ? DEFAULT_BASE_URLS[e.type] : undefined;
+  e.type === 'openai' || e.type === 'anthropic' || e.type === 'gemini' ? DEFAULT_BASE_URLS[e.type] : undefined;
 
 function cleanModels(list: unknown, what: string): string[] {
   if (!Array.isArray(list)) throw bad(`${what} must be a list`);
@@ -140,7 +143,8 @@ export class Registry {
   readonly #log: Logger;
   readonly #now: () => number;
   readonly #ext: { agent: Extension[]; local: Extension[] } = { agent: [], local: [] };
-  readonly #listeners = new Set<() => void>();
+  readonly #listeners = new Set<(providerId?: string) => void>();
+  #dynamicRev = 0;
   #settings?: Settings;
 
   constructor(o: RegistryOptions) {
@@ -165,27 +169,41 @@ export class Registry {
   }
 
   /** Calls fn after every change of the entries (an edit or the file's). */
-  onChange(fn: () => void): () => void {
+  onChange(fn: (providerId?: string) => void): () => void {
     this.#listeners.add(fn);
     return () => this.#listeners.delete(fn);
   }
 
-  #changed(): void {
+  #changed(providerId?: string): void {
     for (const fn of this.#listeners) {
       try {
-        fn();
+        fn(providerId);
       } catch (e) {
         this.#log(`ai providers: ${(e as Error).message}`);
       }
     }
   }
 
-  /** Reads the file again when someone edited it. */
+  /** Current revision across file edits and dynamic extension state changes. */
+  get rev(): number {
+    return this.file.rev + this.#dynamicRev;
+  }
+
+  /** Notifies listeners (e.g. routes broadcast) after dynamic extension state
+   * changes such as toggling `ai.allowOptInSubscriptions` or refreshing models. */
+  notifyChanged(providerId?: string): void {
+    this.#dynamicRev++;
+    this.#changed(providerId);
+  }
+
+  /** Reads ai-providers.json and ai-credentials.json again when edited on disk. */
   reload(): boolean {
-    if (!this.file.changedOnDisk()) return false;
-    const changed = this.file.load();
-    if (changed) this.#changed();
-    return changed;
+    const fileChanged = this.file.changedOnDisk() ? this.file.load() : false;
+    const credsChanged = this.credentials.reload();
+    if (!fileChanged && !credsChanged) return false;
+    if (credsChanged && !fileChanged) this.#dynamicRev++;
+    this.#changed();
+    return true;
   }
 
   entries(): readonly Entry[] {
@@ -212,6 +230,15 @@ export class Registry {
       for (const x of this.#ext[e.type]) for (const c of x.caps?.(e) ?? []) out.add(c);
     }
     return [...out];
+  }
+
+  isolation(e: Entry): AgentIsolation | undefined {
+    if (e.type !== 'agent') return undefined;
+    for (const x of this.#ext.agent) {
+      const tier = x.isolation?.(e);
+      if (tier) return tier;
+    }
+    return undefined;
   }
 
   status(e: Entry): EntryStatus {
@@ -247,7 +274,11 @@ export class Registry {
       const set = this.credentials.has(e.id, e.baseUrl, legacy);
       v.key = { set, ...(admin && set ? { hint: this.credentials.hint(e.id, e.baseUrl, legacy) } : {}) };
     }
-    if (e.type === 'agent') v.kind = e.kind;
+    if (e.type === 'agent') {
+      v.kind = e.kind;
+      const tier = this.isolation(e);
+      if (tier) v.isolation = tier;
+    }
     return v;
   }
 
@@ -371,9 +402,9 @@ export class Registry {
     const cred = this.credentials.resolve(e.id, e.baseUrl, legacyBaseUrl(e));
     if (cred.status === 'mismatch') {
       this.#log(`ai providers: refusing credential for ${e.id}: endpoint does not match bound baseUrl`);
-      throw new ProviderFail('auth_required', 503, { provider: e.id, message: 'credential bound to another endpoint' });
+      throw new ProviderFail('auth_required', 503, { id: e.id }, { message: 'credential bound to another endpoint' });
     }
-    if (needsKey(e) && cred.status !== 'ok') throw new ProviderFail('auth_required', 503, { provider: e.id });
+    if (needsKey(e) && cred.status !== 'ok') throw new ProviderFail('auth_required', 503, { id: e.id });
     return cred.status === 'ok' ? cred.apiKey : '';
   }
 
@@ -383,8 +414,8 @@ export class Registry {
 
   #apiEntry(id: string): ApiEntry {
     const e = this.get(id);
-    if (!e || !isApiEntry(e)) throw new ProviderFail('provider_missing', 400, { provider: id });
-    if (!e.enabled) throw new ProviderFail('provider_disabled', 503, { provider: id });
+    if (!e || !isApiEntry(e)) throw new ProviderFail('provider_missing', 400, { id });
+    if (!e.enabled) throw new ProviderFail('provider_disabled', 503, { id });
     this.#resolveKey(e);
     return e;
   }
@@ -437,12 +468,15 @@ export class Registry {
       }
       case 'openai':
       case 'anthropic':
+      case 'gemini':
       case 'openai-compatible': {
         const type: ApiType = n.type;
         const raw = n.baseUrl?.trim() || (type === 'openai-compatible' ? '' : DEFAULT_BASE_URLS[type]);
         const u = checkBaseUrl(raw);
         if (!u.ok) throw bad(`baseUrl: ${u.why}`);
-        const name = cleanName(n.name ?? '') || (type === 'openai' ? 'OpenAI' : type === 'anthropic' ? 'Anthropic' : new URL(u.url).host);
+        const name =
+          cleanName(n.name ?? '') ||
+          (type === 'openai' ? 'OpenAI' : type === 'anthropic' ? 'Anthropic' : type === 'gemini' ? 'Google Gemini' : new URL(u.url).host);
         const id = this.#newId(type, name);
         e = { id, type, name, enabled: true, baseUrl: u.url, visibleModels: [], manualModels: [] };
         if (n.fim) {
@@ -537,6 +571,7 @@ export class Registry {
     return [
       { type: 'openai' },
       { type: 'anthropic' },
+      { type: 'gemini' },
       { type: 'openai-compatible' },
       ...AGENT_KINDS.map((kind) => ({ type: 'agent' as const, kind, ...(this.get(kind) ? { exists: true } : {}) })),
       { type: 'local', ...(this.get(LOCAL_ID) ? { exists: true } : {}) },

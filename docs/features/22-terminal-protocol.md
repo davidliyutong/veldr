@@ -1,62 +1,67 @@
 # 22 · Terminal protocol for clients
 
+`GET /api/v1/term` is one WebSocket from a client to the hub for every machine's terminals: the terminal core's records and events, each terminal's raw output, and input the client encodes itself ([architecture](../architecture.md#terminals)).
+
 ## Context
 
-A client that emulates terminals itself (the browser UI) needs each terminal's raw output, several viewers per terminal, and input it encodes itself. herdr-core provides that per machine ([21](21-terminal-core.md)), but only through the machine's agent, and it can also run commands and read files, which clients must not get.
+A client that emulates terminals itself (the web UI, [26](26-web-terminals.md); the Mobile PWA) needs each terminal's raw output, several viewers per terminal, and input it encodes itself. The terminal core provides that per machine ([21](21-terminal-core.md)), but only through the machine's node, and its protocol also runs commands, reads files and stops the server, which clients must not get. Out of scope: emulating terminals in the hub, a layout model in the hub, replacing `/ws`.
 
-## Goals / non-goals
+## Decisions
 
-Goals: one connection from a client to the hub for every machine's terminals; herdr-core's records and events passed on unchanged, so clients follow its API as it grows; backpressure from the drawing client to the program; the hub's guards and the users' levels.
+### A channel of its own, beside `/ws`
 
-Non-goals: emulating terminals in the hub; a layout model in the hub; replacing `/ws`.
+Terminal output is busy; as new message types on `/ws` it would delay machine, settings and agent messages in the shared queue.
 
-## Design
+### Allowlisted calls, records passed through
 
-**Endpoint** (`backend/features/terminals/client.ts`): `GET /api/v1/term`, a WebSocket behind the usual guards; messages in [architecture](../architecture.md#terminal-clients--hub-protocol-apiv1term).
+Calls pass only an allowlist of terminal and document methods (`backend/features/terminals/allowlist.ts`); anything else, and any call carrying the core's machine-routing parameter `on`, is refused and audited. Passing the core's protocol through was rejected because clients could then call `machine.exec`, `file.*` and `server.stop`. Records and events otherwise pass through unchanged, plus the detected agents ([25](25-agent-detection.md)), so clients follow the core's API as it grows without the hub changing.
 
-**Backends** (`backend.ts`, `lifecycle.ts`), one per machine, started by the first `sub {m}`: bring up the terminal core ([21](21-terminal-core.md)), for any subscriber, subscribe to its events, and send subscribers a `snapshot`, then every `event`, under one lock, so a later subscriber loses or duplicates nothing. Records pass through unchanged, plus detected agents ([25](25-agent-detection.md)). 10 s after the last subscriber leaves, the backend disconnects; programs keep running.
+### Levels per machine, per message
 
-**Calls** pass an allowlisted method (`allowlist.ts`):
+One channel serves every machine, and a user with a grant on any machine opens it ([08](08-web-access-and-security.md#users-and-authorization)), so the level is asked at each subscription, call, attach and input frame for the machine the message names, never once for the channel. Below `view` nothing of the machine's core is asked; below `operate` the client is a viewer: writes refused, every attach an observer, its subscription passive (it starts no terminal core), and `terminal.read` without history `lines`, since with them herdr-core scrolls a program on the alternate screen for every viewer. A change of the grants applies to open channels at once: what no longer fits the client's level ends, and it attaches anew in the mode it has now.
 
-- reading: `terminal.list`, `terminal.get`, `terminal.read`, `doc.get`, `templates.list`;
-- writing (refused below `operate`): `terminal.run`, `terminal.kill`, `terminal.rm`, `terminal.keep`, `terminal.label`, `terminal.interrupt`, `doc.set`.
+### One backend per machine
 
-Anything else, and any call with herdr-core's machine-routing parameter `on`, is refused and audited as `denied.term`. The hub adds the virtual display's ([14](14-gui-windows.md)) and the ssh session's variables to `terminal.run`'s `env`; vault variables never go there, since herdr-core persists it ([30](30-variable-vault.md)). A viewer's `terminal.read` reaches herdr-core without `lines` (`readScreenOnly`), since with history lines herdr-core scrolls a program on the alternate screen, which every viewer would see.
+The hub keeps one connection to each machine's core however many clients follow it, so the core sees one viewer per hub, not one per client, and every client sees the same event order; a snapshot and the events after it go out under one lock, so a later subscriber loses or duplicates nothing. The backend disconnects a little after its last subscriber leaves; programs keep running.
 
-**Terminals kept from clients**: the product's hidden terminals (the chat host, [37](37-agent-chats.md); by reserved name and label together, since any program can set a label) and other machines' terminals of the core. No snapshot, event or list holds them; a call or attach naming one is answered `not_found` and audited as `denied.term`.
+### Credit from the drawing client to the program
 
-**Streams.** The client sends `ack {s, n}` for bytes it has drawn; the hub forwards it as herdr-core credit, capped at what it sent, so a client that stops drawing stops the program. Observers (requested, or every attach of a viewer) send nothing. Pending attaches and calls per client are bounded (`busy`).
+The client acknowledges bytes it has drawn; the hub forwards that as the core's credit, capped at what it sent, so a client that stops drawing stops the program. Acknowledging the core as soon as the hub read was rejected: a slow client's backlog would queue in the hub. Observers send nothing.
 
-**The last viewer's stream** (`backend.ts`). herdr-core sets a terminal's size only through streams; without a viewer it jumps to the headless size, and full-screen programs lay out twice. So the hub keeps the last size-setting stream of a live terminal attached but unread (*parked*, returning no credit, owned by no client) until another size-setting viewer attaches, the terminal ends or the backend disconnects. Why not another way: [26](26-web-terminals.md#alternatives-considered).
+### Passive subscriptions
 
-**Layout document.** Clients arrange a machine's terminals in herdr-core's document `layout` (`web/src/term/layout.ts`). Written with `doc.set` and the version last read, it is the same in every client of the machine; unknown fields and node kinds are kept and written back, so a newer client's additions survive an older client's edit, and a version 1 document reads as one workspace. Version 2:
+A client that only reads a machine's terminals (the Mobile PWA reading the layouts of its home list, [53](53-mobile-pwa.md)) subscribes with `passive`: the backend connects only to a core that runs and starts none, telling the subscriber `no_core` meanwhile. Starting a core for every subscription was rejected because a phone reading its home list would start a core on every machine it can see; attaching a terminal brings one up. Subscribing again without `passive` upgrades the subscription, never the other way round. A hub of an earlier release ignores the member and brings the core up as for any subscription, so neither side needs a capability.
 
-- `{"version": 2, "workspaces": […], "selected"}`; a workspace has an `id`, a `name`, the `cwd` new terminals start in, `tabs` and its `selected` tab; a tab a `root` node and its `focused` pane;
-- a node is a split `{"split": "horizontal" | "vertical", "ratio", "children": [a, b]}` or a leaf: `{"terminal": address}` (with what restoring its agent needs, [33](33-workspace-restore.md)), `{"code": {"id", "folder"}}`, `{"preview": {"id", "path"}}` or a plugin's `{"view": {"id", "plugin", "kind", …}}`; a view keeps its `id` wherever it moves.
+### The hub's own observers
 
-The contract is `spec/vectors/layout/*.json`, run by the web tests.
+A phone's home list hears agents on `/ws`, and its lock-screen notifications need them while it is not connected at all ([53](53-mobile-pwa.md#notifications)). So the hub itself holds the backend of each machine whose terminals a device with an open hublink session, or a phone with an enabled push target, may view (`backend/kernel/devices/watch.ts`), keeping its agent detection without subscribers. Like a passive subscriber it connects only to a core that runs and does not clear a stop from the UI. Rejected: starting cores when machines connect (a long-lived process on machines nobody uses terminals on), and holding every machine's backend while the hub runs (a connection and a detection per machine that nobody needs).
 
-## Alternatives considered
+### Typing without sizing
 
-| Option | Why not |
-| --- | --- |
-| New message types on `/ws` | Busy terminal output would delay machine, settings and agent messages in the shared queue. |
-| Passing herdr-core's protocol through | Clients could call `machine.exec`, `file.*` and `server.stop`. |
-| Acknowledging herdr-core on read | A slow client's backlog would queue in the hub. |
-| One backend connection per client | Each would count as a viewer; one per machine keeps event order identical for all clients. |
-| Starting terminal cores when machines connect | Machines nobody uses terminals on would get a long-lived process. |
+An attach's `cols` and `rows` are the size the viewer sets; 0 × 0 sets none, and the viewer still types. The Mobile PWA attaches so, to show a terminal the desktop sizes without laying its programs out again ([53](53-mobile-pwa.md)).
 
-## Failure modes
+### The last viewer's stream is parked
 
-- **Machine offline / agent session lost** → `machine_offline` or `disconnected`; streams close; the backend returns with a new snapshot and the UI reattaches ([26](26-web-terminals.md)).
-- **Client stops reading** → its send buffer overflows and the connection closes.
-- **No subscriber for 10 s** → terminals take the headless size; the next attach resizes once.
+A core sets a terminal's size only through streams; without a viewer it jumps to the headless size and full-screen programs lay out twice. So the hub keeps the last size-setting stream of a live terminal attached but unread, owned by no client, until another size-setting viewer attaches, the terminal ends or the backend disconnects. Holding the size by `terminal.run`'s size (it applies only until the first viewer) or by herdr-core's `config.toml` (the user's own file) was rejected.
+
+### Hub-added environment, never secrets
+
+The hub adds the program windows' display variables ([14](14-gui-windows.md)) and the ssh session's to `terminal.run`'s `env`, the display's replacing the client's. Vault variables never go there, because herdr-core persists that environment ([30](30-variable-vault.md)).
+
+### `veldr open` reaches the client that typed
+
+A file `veldr open` names in a terminal ([49](49-terminal-command.md)) goes to the client that typed into that terminal last, or another window of that user, and only to a client that asked for opens; never to another user's.
+
+### The layout document
+
+Clients arrange a machine's terminals in the core's document `layout` (`web/src/term/layout.ts`), written with `doc.set` against the version last read, so it is the same in every client of the machine. The hub never writes it; it reads it only to know where sessions are, for collab's tools ([47](47-agent-collab.md)) and the phones' notifications ([53](53-mobile-pwa.md#notifications)).
+
+## Invariants
+
+- Unknown fields and node kinds of the layout document are kept and written back, so a newer client's additions survive an older client's edit; a version 1 document reads as one workspace. The contract is `spec/vectors/layout/*.json`, run by the web tests.
+- No snapshot, event or list holds the product's hidden terminals (by reserved name and label together) or another machine's terminals of the core; a call or attach naming one is answered `not_found` and audited.
+- Pending attaches and calls per client are bounded.
 
 ## Security
 
-Clients get only the allowlisted methods, never herdr-core's exec, file or server methods, and never hidden or other machines' terminals; a viewer (below `operate`, [08](08-web-access-and-security.md#users-and-authorization)) is refused writes, reads screens without history and observes every terminal it attaches. See the terminal clients row in [SECURITY.md](../../SECURITY.md).
-
-## Testing
-
-- `backend/features/terminals/*.test.ts`: a scripted core behind a simulated agent (`testing.ts`): calls and audit, credit, viewers, hidden terminals, `the last viewer`; `integration.test.ts` (`make it`) against a real herdr-core.
-- `web/src/__tests__/term.test.ts` (the client and every layout vector), `terms.test.ts`.
+Clients get only the allowlisted methods, never the core's exec, file or server methods, and never hidden or other machines' terminals; nothing of a machine whose terminals the user may not view; on a machine where the user is a viewer, no writes, screens without history, and every attach an observer. See the terminal clients rows in [SECURITY.md](../../SECURITY.md).

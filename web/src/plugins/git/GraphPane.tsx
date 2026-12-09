@@ -8,36 +8,35 @@
 // and context menus on commits, badges and stashes act on them.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronUp, GitBranch, RefreshCw, Search, Tag as TagIcon } from 'lucide-react';
+import { Archive, ChevronDown, ChevronUp, GitBranch, GitCommitHorizontal, RefreshCw, Search, Tag as TagIcon } from 'lucide-react';
 import { loadPref, savePref, useStore } from '../../state/store';
 import { useSettings } from '../../settings';
 import { Picker, type PickerItem } from '../../components/Picker';
 import { useSize } from '../../lib/sizes';
 import { useScrollView } from '../../lib/windowed';
 import { openMenu, type MenuEntry } from '../../contextMenu';
+import { paneFindKey, useFindTarget } from '../../findTarget';
 import { t } from '../../i18n';
+import * as L from '../../term/layout';
 import type { PaneViewProps } from '../api';
-import { gitApi, errorText, GitError, type Commit, type Ref, type Stash, type StatusFile } from './api';
-import { appendCommits, layoutGraph, newPaging, type GraphCommit, type Paging } from './graph';
+import type { Commit, Ref, Stash, StatusFile } from './api';
+import { layoutGraph, type GraphCommit } from './graph';
 import { GraphCell, LANE_COLORS, laneColor } from './GraphCell';
-import {
-  checkoutRemote,
-  copy,
-  createBranch,
-  createTag,
-  deleteBranch,
-  deleteTag,
-  renameBranch,
-  reset,
-  short,
-  stashDrop,
-  stashParams,
-} from './ops';
-import { badgesOf, fmtDate, type Badge } from './shared';
+import { GRAPH_MAX_BADGES, badgeRef, badgeSummary, menuAnchorOf, refOverflowEntries, splitBadges, useGitLog } from './logModel';
+import { checkoutRemote, copy, discard, deleteBranch, deleteTag, renameBranch, short, stashDrop, stashParams, stashPush } from './ops';
+import { fmtDate, type Badge } from './shared';
 import { changed, runGit, useRepo } from './state';
 import { pushTag, pushTo, remoteOf } from './pickers';
 import { Detail } from './GraphDetail';
+import { commitEntries, rebaseOnto } from './commitMenu';
+import { requestJump, useGraphJump } from './graphJump';
+import { showPanel } from '../../panelPanes';
+import { isMac } from '../../keys';
+import { RefBadge } from './RefBadge';
+import { EmptyState, ErrorState, LoadingState, usePersistentState } from '../../ui';
 import './git.css';
+
+export { badgeRef };
 
 export const LANE_W = 14;
 export const DETAIL_H = 300;
@@ -57,20 +56,6 @@ export const MAX_FILTER = 100;
 
 /** Where a repository's branch filter is kept, per browser. */
 export const filterKey = (m: string, repo: string) => `git.graphFilter:${m}:${repo}`;
-
-/** A ref's full name from a badge: what the branch filter holds (full
- * names, which no branch and tag of one name confuse). */
-export function badgeRef(b: Badge): string | undefined {
-  switch (b.kind) {
-    case 'branch':
-      return `refs/heads/${b.name}`;
-    case 'remote':
-      return `refs/remotes/${b.name}`;
-    case 'tag':
-      return `refs/tags/${b.name}`;
-  }
-  return undefined;
-}
 
 /** The branch filter's rows: local branches, each remote's branches under
  * its name, tags; values are the refs' full names. */
@@ -97,9 +82,10 @@ export type Row =
   | { kind: 'commit'; hash: string; parents: string[]; c: Commit }
   | { kind: 'stash'; hash: string; parents: string[]; s: Stash };
 
-/** The graph's rows: the working tree's changes (when there are some) on
- * HEAD, the commits, and the stashes whose base is shown, each above the
- * first commit older than it and never below its base. */
+/** The graph's rows: the working tree's changes (always visible at the top
+ * when non-ignored changes exist, linked to HEAD when present in commits else
+ * standalone parent []), the commits, and the stashes whose base is shown,
+ * each above the first commit older than it and never below its base. */
 export function graphRows(commits: Commit[], stashes: Stash[], head: string | undefined, changes: StatusFile[]): Row[] {
   const rows: Row[] = commits.map((c) => ({ kind: 'commit', hash: c.hash, parents: c.parents, c }));
   const index = new Map(commits.map((c, i) => [c.hash, i]));
@@ -114,8 +100,18 @@ export function graphRows(commits: Commit[], stashes: Stash[], head: string | un
     .sort((a, b) => b.at - a.at || a.s.index - b.s.index);
   for (const { at, s } of placed) rows.splice(at, 0, { kind: 'stash', hash: s.hash, parents: [s.base], s });
   const shown = changes.filter((f) => f.kind !== 'ignored');
-  if (shown.length && head && index.has(head)) rows.unshift({ kind: 'uncommitted', hash: UNCOMMITTED, parents: [head], files: shown });
+  if (shown.length) {
+    const parents = head && index.has(head) ? [head] : [];
+    rows.unshift({ kind: 'uncommitted', hash: UNCOMMITTED, parents, files: shown });
+  }
   return rows;
+}
+
+/** Stashes whose base commit is not present in the currently loaded/filtered commits. */
+export function hiddenStashes(stashes: readonly Stash[], commits: readonly Commit[]): Stash[] {
+  if (!stashes.length) return [];
+  const hashes = new Set(commits.map((c) => c.hash));
+  return stashes.filter((s) => !hashes.has(s.base));
 }
 
 /** Whether a row matches a search (subject, author, e-mail, hash). */
@@ -132,23 +128,12 @@ export function matches(r: Row, q: string): boolean {
   return false;
 }
 
-interface Loaded {
-  commits: Commit[];
-  more: boolean;
-  refs: Ref[];
-  stashes: Stash[];
-  head?: string;
-  branch?: string;
-}
-
 export function GraphPane({ m, view }: PaneViewProps) {
   // Rows are --h-row high, which scales with the UI font size.
   const ROW_H = useSize('row');
   const repo = String(view.repo ?? '');
   const st = useRepo(m, repo);
   const viewOnly = useStore((s) => s.viewOnly);
-  const [data, setData] = useState<Loaded>();
-  const [error, setError] = useState<string>();
   // The refs shown (none: every branch), kept per repository.
   const [filter, setFilterNow] = useState<string[]>(() => loadPref<string[]>(filterKey(m, repo), []));
   const setFilter = (f: string[]) => {
@@ -162,105 +147,93 @@ export function GraphPane({ m, view }: PaneViewProps) {
   };
   const filterKeyNow = filter.join('\n');
   const pageLimit = pageSize(useSettings((s) => s.values[GRAPH_PAGE_SIZE]?.value));
-  const [remotes, setRemotes] = useState(true);
+  // Remote branches shown or not, kept in this browser; the commit selected,
+  // kept for this pane in this window.
+  const [remotes, setRemotes] = usePersistentState('git.graph.remotes', true);
   const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState<string>();
+  const [selected, setSelected] = usePersistentState<string | undefined>('git.graph.selected', undefined, {
+    backing: 'session',
+    scope: view.id,
+  });
   const [compare, setCompare] = useState<string>();
   // Drawn for a view 600 high until the list is measured.
-  const scroll = useScrollView(600);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const scroll = useScrollView(600, ROW_H, 10);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   // The log follows the refs (HEAD, branches, tags, stashes), not the
   // working tree: the uncommitted row comes from the status.
   const version = st?.refs ?? 0;
 
-  // The first page when the repository, the filter or the remotes' switch
-  // change, and when the refs did (then as many commits as were loaded, at
-  // most 1000). Each read replaces the paging: answers for an earlier one
-  // (another filter's, an older list's) are dropped.
-  const page = useRef<Paging>(newPaging());
-  const pageAbort = useRef<AbortController | undefined>(undefined);
-  const scope = useRef('');
-  useEffect(() => {
-    pageAbort.current?.abort();
-    const ac = new AbortController();
-    pageAbort.current = ac;
-    const sc = `${m}\u0000${repo}\u0000${filterKeyNow}\u0000${remotes}`;
-    const limit = scope.current === sc ? Math.min(1000, Math.max(pageLimit, page.current.next)) : pageLimit;
-    scope.current = sc;
-    const pg = newPaging();
-    page.current = pg;
-    setLoadingMore(false);
-    gitApi
-      .log(m, repo, { limit, branches: filter.length ? filter : undefined, remotes, signal: ac.signal })
-      .then((l) => {
-        if (page.current !== pg || ac.signal.aborted) return;
-        pg.next = l.commits.length;
-        pg.ready = true;
-        setData({ commits: l.commits, more: l.more, refs: l.refs ?? [], stashes: l.stashes ?? [], head: l.head, branch: l.branch });
-        setError(undefined);
-      })
-      .catch((e) => {
-        if (page.current !== pg || ac.signal.aborted) return;
-        // A ref of the filter is gone (deleted elsewhere): every branch.
-        if (filter.length && e instanceof GitError && e.code === 'bad_ref') {
-          setFilter([]);
-          useStore.getState().toast(t('git.graph.filterGone'));
-          return;
-        }
-        setError(errorText(e));
-      });
-    return () => ac.abort();
-    // The filter is in filterKeyNow.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [m, repo, filterKeyNow, remotes, version, pageLimit]);
+  const log = useGitLog({
+    m,
+    repo,
+    version,
+    pageSize: pageLimit,
+    scopeKey: `${m}\u0000${repo}\u0000${filterKeyNow}\u0000${remotes}`,
+    branches: filter.length ? filter : undefined,
+    fetchRemotes: remotes,
+    badgeRemotes: remotes,
+    // A ref of the filter is gone (deleted elsewhere): reset to every branch.
+    onBadRef: () => {
+      if (!filter.length) return undefined;
+      setFilter([]);
+      useStore.getState().toast(t('git.graph.filterGone'));
+      return 'handled';
+    },
+  });
+  const { commits, refs, stashes, more, head, branch: current, loaded, loadingMore, error, badges, loadMore } = log;
 
   // Refs of the filter deleted since: dropped from it.
   useEffect(() => {
-    if (!data || !filter.length) return;
-    const known = new Set(data.refs.map((r) => r.name));
+    if (!loaded || !filter.length) return;
+    const known = new Set(refs.map((r) => r.name));
     const kept = filter.filter((f) => known.has(f));
     if (kept.length !== filter.length) setFilter(kept);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data]);
-
-  const loadMore = async () => {
-    const pg = page.current;
-    if (!data?.more || !pg.ready || pg.loading || pg.failed) return;
-    pg.loading = true;
-    setLoadingMore(true);
-    const signal = pageAbort.current?.signal;
-    try {
-      const l = await gitApi.log(m, repo, {
-        skip: pg.next,
-        limit: pageLimit,
-        branches: filter.length ? filter : undefined,
-        remotes,
-        signal,
-      });
-      if (page.current !== pg || signal?.aborted) return;
-      pg.next += l.commits.length;
-      setData((d) => d && { ...d, commits: appendCommits(d.commits, l.commits), more: l.more && l.commits.length > 0 });
-    } catch (e) {
-      if (page.current !== pg || signal?.aborted) return;
-      // Not asked again until the list is read again.
-      pg.failed = true;
-      setError(errorText(e));
-    } finally {
-      pg.loading = false;
-      if (page.current === pg) setLoadingMore(false);
-    }
-  };
+  }, [loaded, refs]);
 
   const rows = useMemo(
-    () =>
-      data ? graphRows(data.commits, filter.length ? [] : data.stashes, data.head, filter.length ? [] : (st?.status?.files ?? [])) : [],
-    [data, filterKeyNow, st?.status],
+    () => (loaded ? graphRows(commits, stashes, head, st?.status?.files ?? []) : []),
+    [loaded, commits, stashes, head, st?.status],
   );
+  const unplacedStashes = useMemo(() => (loaded ? hiddenStashes(stashes, commits) : []), [loaded, stashes, commits]);
   const graph = useMemo(() => layoutGraph(rows as GraphCommit[], LANE_COLORS), [rows]);
-  const badges = useMemo(() => badgesOf(data?.refs ?? [], data?.branch, data?.head, remotes), [data, remotes]);
   const hits = useMemo(() => (query ? rows.flatMap((r, i) => (matches(r, query) ? [i] : [])) : []), [rows, query]);
   const [hit, setHit] = useState(0);
+
+  useFindTarget(paneFindKey(m, L.viewKey(view.id)), rootRef, {
+    open(seed?: string) {
+      if (seed) {
+        setQuery(seed);
+        setHit(0);
+      }
+      searchRef.current?.focus({ preventScroll: true });
+      searchRef.current?.select();
+    },
+    next() {
+      if (!query) {
+        searchRef.current?.focus({ preventScroll: true });
+        searchRef.current?.select();
+        return;
+      }
+      if (hits.length) setHit((h) => (h + 1) % hits.length);
+    },
+    previous() {
+      if (!query) {
+        searchRef.current?.focus({ preventScroll: true });
+        searchRef.current?.select();
+        return;
+      }
+      if (hits.length) setHit((h) => (h + hits.length - 1) % hits.length);
+    },
+    close() {
+      if (query) {
+        setQuery('');
+        setHit(0);
+      }
+    },
+  });
 
   // Layout: rows of ROW_H, the selected row's details under it.
   const selIndex = selected ? rows.findIndex((r) => r.hash === selected) : -1;
@@ -274,6 +247,19 @@ export function GraphPane({ m, view }: PaneViewProps) {
     const y = top(i);
     if (y < el.scrollTop || y + ROW_H > el.scrollTop + el.clientHeight) el.scrollTop = Math.max(0, y - el.clientHeight / 3);
   };
+  // Show in Graph of a commit or stash (graphJump.ts): selected once its
+  // row is there.
+  const jump = useGraphJump((s) => s.jump);
+  useEffect(() => {
+    if (!jump || jump.m !== m || jump.repo !== repo || !loaded) return;
+    const i = rows.findIndex((r) => r.hash === jump.hash);
+    requestJump(undefined);
+    if (i < 0) return;
+    setCompare(undefined);
+    setSelected(jump.hash);
+    scrollTo(i);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [jump, m, repo, loaded, rows]);
   useEffect(() => {
     if (hits.length) scrollTo(hits[Math.min(hit, hits.length - 1)]);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -288,19 +274,18 @@ export function GraphPane({ m, view }: PaneViewProps) {
   );
   // Near the end: the next page.
   useEffect(() => {
-    if (data?.more && scroll.top + scroll.height > total - 20 * ROW_H) void loadMore();
+    if (more && scroll.top + scroll.height > total - 20 * ROW_H) void loadMore();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scroll.top, scroll.height, total, data?.more]);
+  }, [scroll.top, scroll.height, total, more]);
 
   const first = Math.max(0, Math.floor((scroll.top - (selIndex >= 0 && scroll.top > top(selIndex) ? DETAIL_H : 0)) / ROW_H) - 10);
   const visible: number[] = [];
   for (let i = first; i < rows.length && top(i) < scroll.top + scroll.height + 10 * ROW_H; i++) visible.push(i);
 
   const remoteList = st?.info?.remotes;
-  const refItems = useMemo(() => filterItems(data?.refs ?? [], remoteList ?? []), [data, remoteList]);
+  const refItems = useMemo(() => filterItems(refs, remoteList ?? []), [refs, remoteList]);
 
   const run = (action: string, params: Record<string, unknown> = {}) => void runGit(m, repo, action, params);
-  const current = data?.branch;
   const remoteNames = st?.info?.remotes ?? [];
   /** Push to the only remote, or To… one chosen (several). */
   const pushLabel = (key: 'git.graph.pushBranch' | 'git.graph.pushTag') =>
@@ -308,49 +293,45 @@ export function GraphPane({ m, view }: PaneViewProps) {
 
   const commitMenu = (e: React.MouseEvent, c: Commit) => {
     e.preventDefault();
-    const merge = c.parents.length > 1;
-    const items: MenuEntry[] = [
-      { label: t('git.graph.checkout'), disabled: viewOnly, run: () => run('checkout', { rev: c.hash }) },
-      { label: t('git.branch.createHere'), disabled: viewOnly, run: () => void createBranch(m, repo, c.hash) },
-      { label: t('git.tag.createHere'), disabled: viewOnly, run: () => void createTag(m, repo, c.hash) },
-      'sep',
-      {
-        label: t('git.graph.merge', { branch: current ?? 'HEAD' }),
-        disabled: viewOnly || c.hash === data?.head,
-        run: () => run('merge', { ref: c.hash }),
-      },
-      {
-        label: t('git.graph.cherryPick'),
-        disabled: viewOnly,
-        run: () => run('cherryPick', { rev: c.hash, parent: merge ? 1 : undefined }),
-      },
-      { label: t('git.graph.revert'), disabled: viewOnly, run: () => run('revert', { rev: c.hash, parent: merge ? 1 : undefined }) },
-      {
-        label: t('git.graph.reset', { branch: current ?? 'HEAD' }),
-        disabled: viewOnly,
-        submenu: (['soft', 'mixed', 'hard'] as const).map((mode) => ({
-          label: t(`git.reset.${mode}` as 'git.reset.soft'),
-          danger: mode === 'hard',
-          run: () => void reset(m, repo, c.hash, mode, current),
-        })),
-      },
-      'sep',
-      {
-        label: t('git.graph.compareHead'),
-        disabled: c.hash === data?.head || !data?.head,
-        run: () => (setSelected(c.hash), setCompare(data!.head)),
-      },
-      { label: t('git.graph.copyHash'), run: () => copy(c.hash) },
-      { label: t('git.graph.copySubject'), run: () => copy(c.subject) },
-    ];
-    openMenu(e, items);
+    // Another commit selected: compare with it (as ⌘/Ctrl+click does).
+    const other = selected && selected !== c.hash && selected !== UNCOMMITTED ? selected : undefined;
+    openMenu(
+      e,
+      commitEntries(m, repo, c, {
+        viewOnly,
+        current,
+        head,
+        more: [
+          {
+            label: t('git.graph.compareHead'),
+            disabled: c.hash === head || !head,
+            run: () => (setSelected(c.hash), setCompare(head)),
+          },
+          ...(other ? [{ label: t('git.graph.compareSelected', { hash: short(other) }), run: () => setCompare(c.hash) }] : []),
+        ],
+      }),
+    );
   };
 
-  const badgeMenu = (e: React.MouseEvent, b: Badge) => {
+  /** The working tree's row: stage, unstage or discard everything, stash
+   * it, or show it in the Git panel. */
+  const uncommittedMenu = (e: React.MouseEvent, files: StatusFile[]) => {
     e.preventDefault();
-    e.stopPropagation();
+    const staged = files.some((f) => f.x !== '.' && f.x !== '?' && f.kind !== 'unmerged');
+    const unstaged = files.filter((f) => f.y !== '.');
+    openMenu(e, [
+      { label: t('git.stageAll'), disabled: viewOnly || !unstaged.length, run: () => run('stage', { all: true }) },
+      { label: t('git.unstageAll'), disabled: viewOnly || !staged, run: () => run('unstage', { all: true }) },
+      { label: t('git.stash.push'), disabled: viewOnly, run: () => void stashPush(m, repo) },
+      'sep',
+      { label: t('git.discardAll'), danger: true, disabled: viewOnly || !unstaged.length, run: () => void discard(m, repo, unstaged) },
+      'sep',
+      { label: t('git.graph.showInPanel'), run: () => showPanel('git') },
+    ]);
+  };
+
+  const badgeActions = (b: Badge, at: { x: number; y: number }): MenuEntry[] => {
     let items: MenuEntry[] = [];
-    const at = { x: e.clientX, y: e.clientY };
     const ref = badgeRef(b);
     const inFilter = !!ref && filter.includes(ref);
     const filterEntries: MenuEntry[] = ref
@@ -377,7 +358,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
         {
           label: t('git.graph.rebaseOnto', { branch: b.name, current: current ?? 'HEAD' }),
           disabled: viewOnly || b.current || !current,
-          run: () => run('rebase', { onto: b.name }),
+          run: () => void (current && rebaseOnto(m, repo, b.name, current)),
         },
         'sep',
         { label: t('git.branch.rename'), disabled: viewOnly, run: () => void renameBranch(m, repo, b.name) },
@@ -423,18 +404,75 @@ export function GraphPane({ m, view }: PaneViewProps) {
         },
         { label: t('git.graph.copyName'), run: () => copy(b.name) },
       ];
-    } else return;
-    openMenu(e, [...items, ...filterEntries]);
+    } else {
+      return [{ label: t('git.graph.copyName'), run: () => copy(b.name) }];
+    }
+    return [...items, ...filterEntries];
   };
+
+  const badgeMenu = (e: React.MouseEvent, b: Badge) => {
+    if (b.kind === 'head') return;
+    e.preventDefault();
+    e.stopPropagation();
+    openMenu(e, badgeActions(b, { x: e.clientX, y: e.clientY }));
+  };
+
+  const refIcon = (b: Badge) => (b.kind === 'tag' ? <TagIcon /> : b.kind === 'head' ? <GitCommitHorizontal /> : <GitBranch />);
+
+  const openRefOverflow = (e: React.MouseEvent<HTMLButtonElement>, all: readonly Badge[]) => {
+    e.stopPropagation();
+    const anchor = menuAnchorOf(e);
+    const at = { x: anchor.clientX, y: anchor.clientY };
+    openMenu(anchor, refOverflowEntries(all, { actionsFor: (b) => badgeActions(b, at), iconFor: refIcon }));
+  };
+
+  const stashEntries = (s: Stash): MenuEntry[] => [
+    { label: t('git.stash.apply'), disabled: viewOnly, run: () => run('stashApply', stashParams(s)) },
+    { label: t('git.stash.pop'), disabled: viewOnly, run: () => run('stashPop', stashParams(s)) },
+    { label: t('git.stash.drop'), danger: true, disabled: viewOnly, run: () => void stashDrop(m, repo, s) },
+    { label: t('git.graph.copyHash'), run: () => copy(s.hash) },
+  ];
 
   const stashMenu = (e: React.MouseEvent, s: Stash) => {
     e.preventDefault();
-    openMenu(e, [
-      { label: t('git.stash.apply'), disabled: viewOnly, run: () => run('stashApply', stashParams(s)) },
-      { label: t('git.stash.pop'), disabled: viewOnly, run: () => run('stashPop', stashParams(s)) },
-      { label: t('git.stash.drop'), danger: true, disabled: viewOnly, run: () => void stashDrop(m, repo, s) },
-      { label: t('git.graph.copyHash'), run: () => copy(s.hash) },
-    ]);
+    openMenu(e, stashEntries(s));
+  };
+
+  const openStashesMenu = (e: React.MouseEvent<HTMLButtonElement>) => {
+    const placedIndex = new Map<string, number>();
+    rows.forEach((r, i) => {
+      if (r.kind === 'stash') placedIndex.set(r.hash, i);
+    });
+    const entries: MenuEntry[] = stashes.map((s) => {
+      const idx = placedIndex.get(s.hash);
+      const submenu: MenuEntry[] = [
+        ...(idx !== undefined
+          ? [
+              {
+                label: t('git.graph.jumpToStash'),
+                run: () => {
+                  setCompare(undefined);
+                  setSelected(s.hash);
+                  scrollTo(idx);
+                },
+              },
+              'sep' as const,
+            ]
+          : []),
+        ...stashEntries(s),
+      ];
+      return {
+        label: `stash@{${s.index}}: ${s.message}`,
+        hint: short(s.hash),
+        icon: <Archive />,
+        keywords: `${s.message} ${s.hash}`,
+        submenu,
+      };
+    });
+    if (filter.length > 0 && unplacedStashes.length > 0) {
+      entries.push('sep', { label: t('git.graph.showAllBranches'), run: () => setFilter([]) });
+    }
+    openMenu(menuAnchorOf(e), entries);
   };
 
   const click = (e: React.MouseEvent, r: Row) => {
@@ -447,7 +485,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
   };
 
   return (
-    <div className="git-graph">
+    <div className="git-graph" ref={rootRef}>
       <div className="git-graph-bar">
         <GitBranch className="muted" />
         <Picker
@@ -464,10 +502,27 @@ export function GraphPane({ m, view }: PaneViewProps) {
         <label className="small git-check">
           <input type="checkbox" checked={remotes} onChange={(e) => setRemotes(e.target.checked)} /> {t('git.graph.showRemotes')}
         </label>
+        {stashes.length > 0 && (
+          <button
+            type="button"
+            className={`git-graph-stashes${unplacedStashes.length > 0 ? ' filtered' : ''}`}
+            aria-haspopup="menu"
+            title={
+              unplacedStashes.length > 0
+                ? t('git.graph.stashesFiltered', { shown: stashes.length - unplacedStashes.length, hidden: unplacedStashes.length })
+                : t('git.graph.stashesTitle')
+            }
+            onClick={openStashesMenu}
+          >
+            <Archive />
+            <span>{stashes.length === 1 ? t('git.graph.stashOne') : t('git.graph.stashes', { n: stashes.length })}</span>
+          </button>
+        )}
         <span className="spacer" />
         <span className="git-search">
           <Search />
           <input
+            ref={searchRef}
             value={query}
             placeholder={t('git.graph.search')}
             aria-label={t('git.graph.search')}
@@ -508,44 +563,64 @@ export function GraphPane({ m, view }: PaneViewProps) {
           <RefreshCw />
         </button>
       </div>
-      {error && <div className="git-error small">{error}</div>}
-      {!data && !error && <div className="git-note muted">{t('git.loading')}</div>}
-      {data && !rows.length && <div className="git-note muted">{t('git.noCommits')}</div>}
+      {error && <ErrorState onRetry={() => void changed(m, repo, { all: true })}>{error}</ErrorState>}
+      {!loaded && !error && <LoadingState>{t('git.loading')}</LoadingState>}
+      {loaded && !rows.length && <EmptyState>{t('git.noCommits')}</EmptyState>}
       <div className="git-graph-list" ref={setList} onScroll={scroll.onScroll}>
         <div style={{ height: total, position: 'relative' }}>
           {visible.map((i) => {
             const r = rows[i];
             const dim = !!query && !matches(r, query);
             const sel = r.hash === selected || r.hash === compare;
-            const kind =
-              r.kind === 'uncommitted' ? 'uncommitted' : r.kind === 'stash' ? 'stash' : r.hash === data?.head ? 'head' : 'commit';
+            const kind = r.kind === 'uncommitted' ? 'uncommitted' : r.kind === 'stash' ? 'stash' : r.hash === head ? 'head' : 'commit';
+            const allBadges = r.kind === 'commit' ? (badges.get(r.hash) ?? []) : [];
+            const { visible: visibleBadges, overflow: overflowBadges } = splitBadges(allBadges, GRAPH_MAX_BADGES);
             return [
               <div
                 key={r.hash}
                 className={`git-graph-row${sel ? ' sel' : ''}${dim ? ' dim' : ''}${hits[hit] === i && query ? ' hit' : ''}`}
                 style={{ top: top(i), height: ROW_H }}
                 onClick={(e) => click(e, r)}
-                onContextMenu={(e) => (r.kind === 'commit' ? commitMenu(e, r.c) : r.kind === 'stash' ? stashMenu(e, r.s) : undefined)}
+                title={
+                  r.kind === 'commit' && selected && selected !== r.hash && selected !== UNCOMMITTED
+                    ? t('git.graph.compareHint', { key: isMac ? '⌘' : 'Ctrl' })
+                    : undefined
+                }
+                onContextMenu={(e) =>
+                  r.kind === 'commit' ? commitMenu(e, r.c) : r.kind === 'stash' ? stashMenu(e, r.s) : uncommittedMenu(e, r.files)
+                }
               >
                 <span className="git-graph-lanes" style={{ width: graphW }}>
                   <GraphCell row={graph.rows[i]} width={graph.width} height={ROW_H} lane={LANE_W} kind={kind} />
                 </span>
                 <span className="git-graph-desc ellipsis">
                   {r.kind === 'commit' &&
-                    (badges.get(r.hash) ?? []).map((b) => (
-                      <span
+                    visibleBadges.map((b) => (
+                      <RefBadge
                         key={b.kind + b.name}
-                        className={`git-badge ${b.kind}${b.current ? ' current' : ''}`}
-                        style={{ borderColor: laneColor(graph.rows[i].color) }}
+                        b={b}
+                        color={laneColor(graph.rows[i].color)}
                         onContextMenu={(e) => badgeMenu(e, b)}
                         onDoubleClick={(e) => (e.stopPropagation(), b.kind === 'branch' && !viewOnly && run('checkout', { name: b.name }))}
-                        title={b.name}
-                      >
-                        {b.kind === 'tag' ? <TagIcon /> : null}
-                        {b.name}
-                      </span>
+                        hint={b.kind === 'branch' && !b.current && !viewOnly ? t('git.graph.checkoutHint') : undefined}
+                      />
                     ))}
-                  {r.kind === 'stash' && <span className="git-badge stash">{`stash@{${r.s.index}}`}</span>}
+                  {overflowBadges.length > 0 && (
+                    <button
+                      type="button"
+                      className="git-ref-more"
+                      aria-label={t('git.refs.more', { n: allBadges.length })}
+                      aria-haspopup="menu"
+                      title={t('git.refs.moreTitle', { n: overflowBadges.length, refs: badgeSummary(overflowBadges) })}
+                      onClick={(e) => openRefOverflow(e, allBadges)}
+                      onContextMenu={(e) => openRefOverflow(e, allBadges)}
+                    >
+                      +{overflowBadges.length}
+                    </button>
+                  )}
+                  {r.kind === 'stash' && (
+                    <RefBadge b={{ kind: 'stash', name: `stash@{${r.s.index}}` }} color={laneColor(graph.rows[i].color)} />
+                  )}
                   <span className={r.kind === 'uncommitted' ? 'muted' : ''}>
                     {r.kind === 'commit'
                       ? r.c.subject
@@ -578,7 +653,7 @@ export function GraphPane({ m, view }: PaneViewProps) {
             ];
           })}
         </div>
-        {loadingMore && <div className="git-note muted">{t('git.loading')}</div>}
+        {loadingMore && <LoadingState>{t('git.loading')}</LoadingState>}
       </div>
     </div>
   );

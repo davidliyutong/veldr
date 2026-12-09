@@ -1,11 +1,10 @@
 // What the feature keeps in the hub's database
 // (hub-<host>[-<id>].db beside the settings file, shared with the other
-// features and the other hubs of the namespace; the Go hub's tables, so either hub reads what the
-// other wrote): the points of each account's window (usage_windows), the
-// accounts of the last poll (usage_accounts), the alerts fired
-// (usage_alerts) and each machine's last cost report (usage_machine_costs).
-// Values are JSON, written as blobs as Go wrote them. Tables of a newer
-// version are read, not written.
+// features and the other hubs of the namespace): the points of each
+// account's window (usage_windows), the accounts of the last poll
+// (usage_accounts), the alerts fired (usage_alerts) and each machine's last
+// cost report (usage_machine_costs). Values are JSON, written as blobs.
+// Tables of a newer version are read, not written.
 import { z } from 'zod';
 import { hubDBBeside, NewerError, openShared, type DB } from '#shared/store/index.ts';
 import { History, type AlertRecord, type Kept, type Point } from './history.ts';
@@ -77,12 +76,13 @@ export type UsageStore = { file: string } & {
   [K in keyof StoreMethods]: (...args: Parameters<StoreMethods[K]>) => ReturnType<StoreMethods[K]> | Promise<ReturnType<StoreMethods[K]>>;
 };
 
-/** The account as the Go hub kept it: its windows with an empty id. */
+/** An account as it is kept (usage_accounts) and the base of its view:
+ * its windows, its key, where and when it was seen. */
 export const keptJSON = (a: Kept) => {
   const { windows, ...rest } = a.account;
   return {
     ...rest,
-    windows: (windows ?? []).map((w) => ({ ...w, id: '' })),
+    windows: windows ?? [],
     key: a.key,
     machines: a.machines,
     fetchedAt: a.fetchedAt || undefined,

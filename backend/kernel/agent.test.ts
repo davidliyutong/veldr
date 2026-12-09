@@ -98,6 +98,30 @@ describe('agent actions', () => {
     expect(err?.message).toBe('said denied');
   });
 
+  // What a program on the machine said (a Fail's detail, which the agent's
+  // refusal carries: machine/dispatch.ts refusal) reaches the hub's failure.
+  test('a refusal keeps its detail', async () => {
+    const { m } = await connected(async (_h, c) => {
+      const said = {
+        ok: false,
+        code: 'git_failed',
+        error: 'git_failed: git push: rejected',
+        detail: '! [rejected] main -> main (fetch first)',
+      };
+      await writeLine(c.stream, said satisfies Reply);
+      closeStream(c.stream);
+    });
+    const err = await call(m, proto, 'echo', { text: '' }).then(
+      () => null,
+      (e: Fail) => e,
+    );
+    expect(err?.body()).toEqual({
+      error: 'git_failed',
+      message: 'git_failed: git push: rejected',
+      detail: '! [rejected] main -> main (fetch first)',
+    });
+  });
+
   // A stream that breaks before its reply, or whose result body does not
   // arrive, fails with transport.
   test('transport', async () => {

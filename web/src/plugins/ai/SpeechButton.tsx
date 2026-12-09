@@ -24,8 +24,8 @@ export function SpeechButton({ targetId, label, disabled, viewOnly }: ComposerSp
   return <MicButton kind="chat" id={targetId} target={() => ({ kind: 'chat', id: targetId, label })} disabled={disabled} />;
 }
 
-/** Terminal pane header mic button so voice dictation works even when global
- * Option/Alt push-to-talk is turned off. */
+/** Terminal pane header mic button so voice dictation works without
+ * push-to-talk's keys (ai.pushToTalk), or with them unbound. */
 export const TerminalSpeechButton: HeaderActionsComponent = ({ m, terminal }) => {
   const viewOnly = useStore((s) => s.viewOnly);
   const speechEnabled = useSettings((s) => Boolean(s.values['purpose.ai.speech']?.value));

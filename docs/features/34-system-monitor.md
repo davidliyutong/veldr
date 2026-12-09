@@ -1,46 +1,35 @@
 # 34 · System Monitor and Task Manager
 
-## Context
+The `monitor` plugin shows which machine is busy, short of memory or holding a GPU (a live card per machine and a status bar item) and a Task Manager with each machine's process tree and guarded signals, without root or extra binaries on the machines.
 
-Across several machines it is easy to lose sight of which host is busy, short of memory or holding a GPU. The `monitor` plugin shows a resource dashboard and a process tree, without root or extra binaries on the machines.
+## Decisions
 
-## Goals / non-goals
+### Polled only while shown
 
-- **Dashboard**: a live card (CPU, memory, GPUs, network, disk, sensors), shown by holding ⌘ (Ctrl or Meta on Windows and Linux) over a machine in the sidebar, and from a status bar item (`monitor.statusBar`).
-- **Task Manager** (`view.panel.monitor`, also a pane or tab): a process tree or list with search, sorting by subtree totals, details and guarded signals (`monitor.confirmKill`).
-- Polling every `monitor.refreshSeconds` only while one of them is visible; nothing runs on machines otherwise.
-- Non-goals: stored history, alerting.
+The card, the overlay and the Task Manager poll while open; the status bar item samples a lighter summary less often and pauses while the window is unfocused; nothing runs on a machine while nothing shows it. Rejected: always-on streaming from every machine, which spends ssh bandwidth and CPU on idle machines.
 
-## Design
+### One sample shared
 
-**Machine side** (`backend/features/monitor/machine.ts`, `machine/linux.ts`, `machine/darwin.ts`), actions of the agent's `plugin` op:
+A node shares one sample among its hubs and a hub one among its pages, so rates and CPU shares cover one interval whoever asks (`machine.ts`). A hung sensor read leaves a sample without sensors rather than delaying it.
 
-- `metrics`: Linux reads `/proc`, `/sys` (GPUs, hwmon, thermal zones) and `statfs`, NVIDIA GPUs through `nvidia-smi`; macOS runs `sysctl`, `vm_stat`, `top`, `netstat`, `ioreg` and `df`, all without a shell. Without root a Mac reports only its battery's temperature. A hung sensor read leaves a sample without sensors instead of delaying it.
-- `processes`: the process table with interval CPU% and, on NVIDIA Linux, GPU memory.
-- `signal`: one of `TERM`, `KILL`, `INT`, `HUP`, `STOP`, `CONT` (`machine/signal.ts`), never to `pid <= 1` or the agent itself.
+### What the system already has
 
-A node shares one sample among its hubs and the hub one among its pages, so rates cover one interval.
+Linux is read from `/proc`, `/sys` and `statfs`, NVIDIA GPUs through `nvidia-smi`; macOS from `node:os` and its own tools without a shell (no `top` process). Rejected: a third-party metrics library, more dependencies for numbers these already give. Without root a Mac reports only its battery's temperature.
 
-**UI** (`web/src/plugins/monitor`): `DashboardCard.tsx`, `StatusItem.tsx` (the status item and the ⌘+hover overlay, which finds sidebar rows by `[data-machine-head]` so `Sidebar.tsx` imports nothing from the plugin) and `TaskManagerPanel.tsx`, a windowed list for thousands of processes.
+### Ending the product's own processes always asks
 
-## Alternatives considered
+The product's own processes (its node, terminal core, `pty-holder`s, chat host) hold terminals and agents, so ending one asks whatever `monitor.confirmKill` says, and the question names them. With the question off, a kill is a held press ([52](52-ui-components.md#guards)) instead.
 
-| Alternative | Why not |
-| --- | --- |
-| Always-on streaming from every machine | Wastes ssh bandwidth and CPU on idle machines; polling while visible costs nearly nothing. |
-| A third-party metrics library | More dependencies for numbers `/proc`, `/sys` and the macOS tools already give. |
+### A process's pane, from its terminal
 
-## Failure modes
+A process with a terminal tells its tty, and the user's own also its working directory; the Task Manager finds the pane it runs in from the terminal records' pids, since a terminal's program leads its session and owns its tty (`pty-holder` makes it so), else through its parents. No terminal core is asked: herdr-core and the node's own core report the same pid, and nodes of earlier releases, which tell no tty, are matched by parents alone. Directories are read only for processes with a terminal, which keeps a poll from reading every process's.
 
-- Machine offline: `offline` (409); other machines are unaffected.
-- No `nvidia-smi` or an unsupported driver: no GPUs; other metrics continue.
-- Process gone before a signal: `not_found` (404), shown as a toast.
+### Non-goals
 
-## Security
+Stored history and alerting.
 
-`POST /api/m/{id}/p/monitor/signal` is mutating: refused below `operate`, behind the hub's guards, audited as `monitor.signal` with `pid` and `signal`. The agent allows only the six signals and uses no shell ([SECURITY.md](../../SECURITY.md)).
+## Invariants
 
-## Testing
-
-- `backend/features/monitor/machine.test.ts`, `machine/parsers.test.ts`, `machine/sensors.test.ts` (parsers, sensor trees in a temporary directory, a hung scan, signal guards); `monitor.test.ts` (routes, guards, audit).
-- `web/src/__tests__/monitor.test.ts`: the card, tree, search, overlay and Task Manager.
+- The machine sends only `TERM`, `KILL`, `INT`, `HUP`, `STOP` or `CONT`, never to a pid at or below 1 or to the agent itself, and runs no shell (`machine/signal.ts`).
+- The signal route is mutating: refused below `operate` and audited with pid and signal.
+- The ⌘-hover overlay finds the sidebar's machine rows by `[data-machine-head]`, so the sidebar imports nothing from the plugin.

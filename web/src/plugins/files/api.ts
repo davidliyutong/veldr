@@ -1,9 +1,10 @@
 // The file explorer's requests to the hub (backend/features/files): the
-// changes, the stat it polls and saving an editor's text. Listings and
+// changes, the stat it polls, what a selection holds (Properties) and
+// saving an editor's text. Listings and
 // file contents come from the hub's own routes (lib/files.ts).
 import { t } from '../../i18n';
 import { sendBody, type UploadOptions } from '../../lib/files';
-import { answer, failureCode, jsonInit, makeErrorText, PluginError, type AnswerBody } from '../../lib/pluginApi';
+import { answer, type AnswerBody, ApiError, failureCode, failureDetail, httpCode, jsonInit, makeErrorText, request } from '../../lib/api';
 
 /** The state of a path on a machine. */
 export interface Entry {
@@ -49,16 +50,45 @@ export interface FindParams {
   limit?: number;
 }
 
-/** A failure with the code the hub or the machine gave. */
-export class FilesError extends PluginError {
-  constructor(code: string, message: string) {
-    super(code, message);
-    this.name = 'FilesError';
-  }
+/** A path of a usage as it is itself (a link's own state). */
+export interface UsageItem {
+  path: string;
+  exists: boolean;
+  is_dir?: boolean;
+  is_link?: boolean;
+  size: number;
+  /** Unix milliseconds. */
+  mtime: number;
+  /** The permission bits. */
+  mode?: number;
+  error?: string;
+}
 
-  /** The failure as the user reads it (the uploads panel asks). */
-  userText(): string {
-    return errorText(this);
+/** What paths hold, themselves included (backend/features/files/protocol.ts
+ * usage): partial (entries, time) when the machine stopped counting at its
+ * bounds, the totals then at least these. */
+export interface Usage {
+  items: UsageItem[];
+  files: number;
+  dirs: number;
+  links: number;
+  others: number;
+  /** Bytes of the files and links, a file with several hard links once. */
+  size: number;
+  /** Bytes allocated on disk. */
+  disk: number;
+  /** Folders on another file system, counted but not entered. */
+  skipped: number;
+  /** Entries and folders that could not be read. */
+  unreadable: number;
+  partial?: string;
+}
+
+/** A failure with the code the hub or the machine gave. */
+export class FilesError extends ApiError {
+  constructor(code: string, message: string, detail?: string) {
+    super(code, message, 0, detail);
+    this.name = 'FilesError';
   }
 }
 
@@ -71,7 +101,8 @@ export class ConflictError extends FilesError {
   }
 }
 
-/** A failure as the user reads it. */
+/** A failure as the user reads it (also errorText's of lib/api, which the
+ * uploads panel shows). */
 export const errorText = makeErrorText(FilesError, 'files.error', {
   // The message is the cause's code; legacy agents send EROFS as code
   // 'read_only' (the hub refuses with forbidden).
@@ -89,13 +120,13 @@ const base = (m: string) => `/api/m/${encodeURIComponent(m)}/p/files`;
  * save's conflict. */
 function failure(r: Response, j: AnswerBody): Error {
   if (r.status === 409 && j.error === 'conflict' && j.current) return new ConflictError(j.current as Entry);
-  return new FilesError(failureCode(r, j), j.message ?? r.statusText);
+  return new FilesError(failureCode(r, j), j.message ?? r.statusText, failureDetail(j));
 }
 
-const post = async <T>(m: string, action: string, body: Record<string, unknown>): Promise<T> =>
-  answer<T>(await fetch(`${base(m)}/${action}`, jsonInit('POST', body)), failure);
+const post = async <T>(m: string, action: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<T> =>
+  answer<T>(await request(`${base(m)}/${action}`, { ...jsonInit('POST', body), signal }), failure);
 
-const change = (m: string, action: string, body: Record<string, unknown>) => post<Result>(m, action, body);
+const change = (m: string, action: string, body: Record<string, unknown>, signal?: AbortSignal) => post<Result>(m, action, body, signal);
 
 export const filesApi = {
   /** A new folder; a taken name fails, or with unique becomes name-1… */
@@ -107,17 +138,27 @@ export const filesApi = {
   /** Renames or moves one path; never replaces anything. */
   rename: (m: string, path: string, to: string) => change(m, 'rename', { path, to }),
   /** Moves paths into dir under their names; taken names fail. */
-  move: (m: string, paths: string[], dir: string) => change(m, 'move', { paths, dir }),
+  move: (m: string, paths: string[], dir: string, signal?: AbortSignal) => change(m, 'move', { paths, dir }, signal),
   /** Copies paths into dir ("name copy" when the name is taken). */
-  copy: (m: string, paths: string[], dir: string) => change(m, 'copy', { paths, dir }),
+  copy: (m: string, paths: string[], dir: string, signal?: AbortSignal) => change(m, 'copy', { paths, dir }, signal),
   trash: (m: string, paths: string[]) => change(m, 'trash', { paths }),
+  /** Puts back what trash moved: paths (in the trash, as trash answered)
+   * to dests, replacing nothing. A node of an earlier release: outdated. */
+  untrash: (m: string, paths: string[], dests: string[]) => change(m, 'untrash', { paths, dests }),
   /** Deletes for good. */
-  remove: (m: string, paths: string[]) => change(m, 'remove', { paths }),
+  remove: (m: string, paths: string[], signal?: AbortSignal) => change(m, 'remove', { paths }, signal),
 
   /** The state of paths (at most 200; a POST, as their URL would be too
    * long for proxies, that changes nothing). */
   async stat(m: string, paths: string[]): Promise<Entry[]> {
     return (await post<{ entries?: Entry[] }>(m, 'stat', { paths })).entries ?? [];
+  },
+
+  /** What paths hold (Properties): walked on the machine, bounded there;
+   * aborting signal stops the walk. */
+  async usage(m: string, paths: string[], signal?: AbortSignal): Promise<Usage> {
+    const r = await request(`${base(m)}/usage`, { ...jsonInit('POST', { paths }), cache: 'no-store', signal });
+    return answer<Usage>(r, failure);
   },
 
   /** Bounded recursive file/directory search below dir. */
@@ -132,7 +173,7 @@ export const filesApi = {
       if (p.exclude.length === 0) q.append('exclude', '');
       else for (const pat of p.exclude) q.append('exclude', pat);
     }
-    const r = await fetch(`${base(m)}/find?${q}`, { cache: 'no-store', signal });
+    const r = await request(`${base(m)}/find?${q}`, { cache: 'no-store', signal });
     const data = await answer<FindResult>(r, failure);
     return { matches: Array.isArray(data.matches) ? data.matches : [], truncated: data.truncated };
   },
@@ -143,7 +184,7 @@ export const filesApi = {
 
   /** Whether reveal is offered to this page for machine m's paths. */
   async revealAvailable(m: string): Promise<boolean> {
-    const r = await fetch(`${base(m)}/reveal`, { cache: 'no-store' });
+    const r = await request(`${base(m)}/reveal`, { cache: 'no-store' });
     return !!(await answer<{ available?: boolean }>(r, failure)).available;
   },
 
@@ -156,7 +197,7 @@ export const filesApi = {
     if (o.replace) q.set('replace', '1');
     const r = (await sendBody(`${base(m)}/upload?${q}`, file, {
       ...o,
-      failure: (status, j) => new FilesError(j.error === 'too_large' ? 'upload_too_large' : (j.error ?? `http_${status}`), j.message ?? ''),
+      failure: (status, j) => new FilesError(j.error === 'too_large' ? 'upload_too_large' : (j.error ?? httpCode(status)), j.message ?? ''),
     })) as Result;
     return r.paths?.[0] ?? path;
   },
@@ -172,7 +213,7 @@ export const filesApi = {
       q.set('mtime', String(expect.mtime));
       q.set('size', String(expect.size));
     }
-    const r = await fetch(`${base(m)}/write?${q}`, {
+    const r = await request(`${base(m)}/write?${q}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/octet-stream' },
       body: new TextEncoder().encode(text),

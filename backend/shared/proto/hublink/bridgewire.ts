@@ -1,0 +1,104 @@
+// The stream bridge's wire: how an HTTP request and a WebSocket channel ride
+// a port, the desktop app's in-process one (backend/hosts/desktop/bridge.ts)
+// or a hublink L1 stream (the hub's side, backend/kernel/hublink/bridge; the
+// desktop shell's, desktop/src/remoteRouter.ts and streamport.ts; the Mobile
+// PWA's, mobile/src/transport/bridge.ts).
+//
+// On a hublink stream the OPEN payload is `{t: 'request', head}` or
+// `{t: 'channel', head}` (UTF-8 JSON), and each DATA frame tags its kind in
+// `aux` (AUX_*). Without imports: each side takes it as it is.
+
+/** One end of a port: a MessagePort, a virtual port of the hub process's
+ * stdio, or a hublink stream (streamport.ts). */
+export interface Port {
+  post(msg: unknown): void;
+  /** Starts delivering: each message's data to message, then closed once
+   * the port is closed (by either side, or the other side's process
+   * ending). */
+  listen(message: (data: unknown) => void, closed: () => void): void;
+  close(): void;
+}
+
+/** A DATA frame's kind on a bridged hublink stream: a JSON control object
+ * (BridgeFrame, ChannelControl). */
+export const AUX_JSON = 0;
+/** A channel's text message. */
+export const AUX_TEXT = 1;
+/** A channel's binary message. */
+export const AUX_BYTES = 2;
+/** A chunk of an HTTP body. */
+export const AUX_CHUNK = 3;
+
+// ---- requests
+
+/** Chunks a side may send that the other has not taken yet. */
+export const WINDOW = 8;
+
+export interface RequestHead {
+  method: string;
+  url: string;
+  headers: [string, string][];
+  /** A body follows. */
+  body: boolean;
+}
+
+export interface ResponseHead {
+  status: number;
+  statusText: string;
+  headers: [string, string][];
+}
+
+/** Frames of a request (both ways): its body or the response's, credit for
+ * chunks taken, the request's end. */
+export type BridgeFrame =
+  | { t: 'head'; head: ResponseHead }
+  | { t: 'chunk'; data: Uint8Array }
+  | { t: 'end' }
+  | { t: 'error'; message: string }
+  | { t: 'credit'; n: number }
+  | { t: 'abort' };
+
+// ---- channels
+
+export interface ChannelHead {
+  url: string;
+  headers: [string, string][];
+}
+
+/** The control frames of a channel; anything else is a message: a string,
+ * or bytes. open is the hub's word that the channel is up (protocol: the
+ * subprotocol chosen); close ends it (from either side; the other side
+ * answers with its own close, then the client closes the port); ack counts
+ * what the client took in (strings by their length, bytes by theirs);
+ * oversize says a message was too big to send. */
+export type ChannelControl =
+  { t: 'open'; protocol: string } | { t: 'close'; code: number; reason: string } | { t: 'ack'; n: number } | { t: 'oversize' };
+
+/** The client acks once it took in this much, and what it took in less
+ * than that at its next turn. */
+export const ACK_BYTES = 64 << 10;
+
+/** How long a side that closed waits for the other's close before it
+ * closes the port itself. */
+export const CLOSE_WAIT_MS = 5000;
+
+/** A close code for a channel the hub refused or lost, as a browser
+ * reports a failed WebSocket. */
+export const ABNORMAL = 1006;
+/** The close code of a channel whose handlers failed in the hub. */
+export const INTERNAL = 1011;
+/** WebSocket's close code for a message too big to take. */
+export const TOO_BIG = 1009;
+/** The largest message a channel takes from a client, as the command line
+ * takes over a WebSocket (Bun.serve's maxPayloadLength, hosts/bun/serve.ts),
+ * and the most a client may send before the hub takes the channel. */
+export const MAX_MESSAGE = 64 << 20;
+
+/** Data that came through a port as bytes: a Uint8Array (Node and
+ * Electron keep the view), an ArrayBuffer, or another view. */
+export function asBytes(data: unknown): Uint8Array {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return new Uint8Array(0);
+}

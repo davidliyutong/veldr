@@ -14,7 +14,7 @@ afterAll(() => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
 });
 
-test('TestFileAndVerify', async () => {
+test('file and verify', async () => {
   const dir = temp();
   const path = join(dir, 'f');
   writeFileSync(path, 'abc', { mode: 0o600 });

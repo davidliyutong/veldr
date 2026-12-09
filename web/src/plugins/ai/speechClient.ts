@@ -5,7 +5,7 @@
 // muted GainNode(0) to AudioContext.destination so WebKit/Safari and Chromium
 // both pull audio frames reliably without speaker output. Releases microphone
 // tracks, AudioContext, and Hub session immediately on stop, cancel, or disconnect.
-import { openChannel } from '../../lib/transport';
+import { host, SPEECH_WS_PATH } from '../../host';
 import { AiError, aiErrorText } from './api';
 
 export interface SpeechClientCallbacks {
@@ -28,7 +28,7 @@ export interface SpeechSession {
 }
 
 export async function startSpeechSession(cb: SpeechClientCallbacks, deps: SpeechClientDeps = {}): Promise<SpeechSession> {
-  const openSocket = deps.openSocket ?? openChannel;
+  const openSocket = deps.openSocket ?? ((path: string) => host().speech.openSocket(path));
   const getUserMedia =
     deps.getUserMedia ??
     ((c) => {
@@ -137,7 +137,7 @@ export async function startSpeechSession(cb: SpeechClientCallbacks, deps: Speech
     await audioCtx.audioWorklet.addModule(workletUrl);
     if (audioCtx.state === 'suspended') await audioCtx.resume();
 
-    ws = openSocket('/api/p/ai/speech/ws');
+    ws = openSocket(SPEECH_WS_PATH);
     ws.binaryType = 'arraybuffer';
 
     const pendingFrames: ArrayBuffer[] = [];

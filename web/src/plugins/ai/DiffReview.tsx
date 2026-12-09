@@ -1,53 +1,57 @@
 // Git DiffPane hunk-by-hunk AI review integration:
 // - Hydrates cached hunk explanations on open/update (cacheOnly: true, 0 LLM calls).
-// - Renders per-hunk gutter glyphs, clickable Explain/Show/Hide chips, and
-//   inline expandable Markdown review cards in Monaco view zones (works in
-//   side-by-side and inline diff modes and across hideUnchangedRegions toggles).
+// - Renders a header row above each hunk with its Explain/Show/Hide chip,
+//   and inline expandable Markdown review cards below it, both in Monaco
+//   view zones: they take rows of their own (the diff editor gives the
+//   other side as much room), so nothing covers code, in side-by-side and
+//   inline diff modes and across hideUnchangedRegions toggles. The chips are
+//   updated in place as reviews run. (The diff editor's modified side has no
+//   glyph margin: the rows are the hunks' only controls.)
 // - Hunks come from the editor's two models through the same algorithm as
 //   batch review (hunks.ts) and are matched strictly by (hunkId, contentHash)
 //   against the active snapshot, dropping stale annotations on diff update/edit.
 // - Shows the file's cached explanations: the toolbar's "Cached n" (the hub's
-//   entries for the file, which it clears) and each card's "Cached · age ·
-//   model" badge; "Review File" sends ONLY cache misses.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+//   entries for the file, which it clears) and each card's "Cached · age"
+//   badge; every card names the provider and model that wrote it. "Review
+//   File" sends ONLY cache misses.
+// - Reviews run in diffReviews.ts, not in the pane's components: they go on
+//   while the pane is not shown and show in any pane of the same diff.
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Copy, Database, RefreshCw, Sparkles, Square, X } from 'lucide-react';
+import { Database, RefreshCw, Sparkles, Square, X } from 'lucide-react';
 import type * as MonacoNs from 'monaco-editor';
+import { confirmDialog } from '../../dialog';
 import { locale, t } from '../../i18n';
 import { Markdown } from '../../markdown/Markdown';
+import { selectScope } from '../../selectionScope';
 import { useStore } from '../../state/store';
-import { consumeDiffJump, useGitAiHooks, type GitDiffReviewContext } from '../git/aiHooks';
-import { AiError, aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings, type ReviewItemResult } from './api';
+import { hasBinaryNul, isDiffSafeText, MAX_DIFF_BYTES } from '../../lib/lineDiff';
+import { GitAiHooksService, serviceRegistry, useService, type GitDiffReviewContext } from '../platform';
+import { AiError, aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings, sourceLabel, type ReviewItemResult } from './api';
 import { chunkReviewFiles, extractReviewHunks, hunkKey, type ReviewHunk } from './hunks';
 import { useAi } from './state';
+import { Badge } from '../../ui/Badge';
+import { CopyButton } from '../../ui/CopyButton';
+import { cancelDiffReview, diffReview, reviewKey, startReview, updateDiffReview, useDiffReview, watchDiffReview } from './diffReviews';
 
-interface FileReviewStore {
-  /** Keyed strictly by hunkKey(hunkId, contentHash). */
-  items: Record<string, ReviewItemResult>;
-  loadingKeys: Set<string>;
-  fileBusy: boolean;
-  error?: string;
+/** A pane's toolbar and overlay: one bus per pane and diff. */
+const fileKey = (c: GitDiffReviewContext) => `${c.pane ?? ''}\0${reviewKey(c)}`;
+
+/** Fast guard before running synchronous extractReviewHunks / matchLines in DiffReview. */
+export function classifyReviewTexts(left: string, right: string): 'ok' | 'binary' | 'tooLarge' {
+  if (hasBinaryNul(left) || hasBinaryNul(right)) return 'binary';
+  if (!isDiffSafeText(left) || !isDiffSafeText(right)) return 'tooLarge';
+  return 'ok';
 }
-
-const emptyStore = (): FileReviewStore => ({
-  items: {},
-  loadingKeys: new Set(),
-  fileBusy: false,
-  error: undefined,
-});
-
-const fileKey = (c: GitDiffReviewContext) =>
-  `${c.machine}\0${c.pane ?? ''}\0${c.repo}\0${c.path}\0${c.mode}\0${c.rev ?? ''}\0${c.rev2 ?? ''}\0${c.parent ?? ''}`;
 
 /** Shared controller map per mounted DiffPane key so toolbar and overlay stay in sync. */
 interface ReviewBus {
   reviewFile: () => void;
   clearFile: () => void;
-  cancel: () => void;
-  fileBusy: boolean;
   /** The file's cached explanations on the hub (what clearFile removes). */
   cacheCount: number;
   hunkCount: number;
+  unavailable?: 'binary' | 'tooLarge';
 }
 
 const buses = new Map<string, ReviewBus>();
@@ -87,15 +91,32 @@ export function relativeAge(at: number, now = Date.now(), loc = locale): string 
   }
 }
 
-/** A cached item's badge ("Cached · 3 hours ago · gpt-4.1-mini"); undefined for others. */
+/** A cached item's badge ("Cached · 3 hours ago"); undefined for others. */
 export function cachedBadge(item: ReviewItemResult, now = Date.now()): { label: string; title?: string } | undefined {
   if (item.status !== 'cached') return undefined;
   if (!item.createdAt) return { label: t('ai.review.cached') };
-  const age = relativeAge(item.createdAt, now);
   return {
-    label: item.model ? t('ai.review.cachedAgeModel', { age, model: item.model }) : t('ai.review.cachedAge', { age }),
+    label: t('ai.review.cachedAge', { age: relativeAge(item.createdAt, now) }),
     title: t('ai.review.cachedAt', { date: new Date(item.createdAt).toLocaleString(locale) }),
   };
+}
+
+/** Which provider and model wrote an explanation ("OpenAI · gpt-4.1-mini"),
+ * for every item with one (computed, joined or cached); undefined for others. */
+export function reviewSource(item: ReviewItemResult): string | undefined {
+  if (!item.summary) return undefined;
+  return sourceLabel(item.provider, item.model) || undefined;
+}
+
+/** The provider and model of an explanation, beside its badge. */
+export function ReviewSource({ item }: { item: ReviewItemResult }) {
+  const source = reviewSource(item);
+  if (!source) return null;
+  return (
+    <span className="ai-review-source muted ellipsis" title={t('ai.generatedBy', { source })}>
+      {source}
+    </span>
+  );
 }
 
 /** Toolbar buttons mounted inside DiffPane's `.git-diff-bar`. */
@@ -103,10 +124,15 @@ export function DiffToolbarReview({ ctx }: { ctx: GitDiffReviewContext }) {
   const viewOnly = useStore((s) => s.viewOnly);
   const reviewTask = useAi((s) => s.status?.tasks.review);
   const bus = useBus(fileKey(ctx));
+  const busy = useDiffReview(reviewKey(ctx)).fileBusy;
 
-  if (ctx.binary || ctx.tooLarge) {
+  const unavailable = ctx.binary ? 'binary' : ctx.tooLarge ? 'tooLarge' : bus?.unavailable;
+  if (unavailable) {
     return (
-      <span className="muted small ai-diff-unavail" title={t(ctx.binary ? 'ai.review.unavailableBinary' : 'ai.review.unavailableLarge')}>
+      <span
+        className="muted small ai-diff-unavail"
+        title={t(unavailable === 'binary' ? 'ai.review.unavailableBinary' : 'ai.review.unavailableLarge')}
+      >
         {t('ai.review.unavailable')}
       </span>
     );
@@ -114,7 +140,6 @@ export function DiffToolbarReview({ ctx }: { ctx: GitDiffReviewContext }) {
   if (!ctx.ready) return null;
 
   const ready = reviewTask?.ready ?? false;
-  const busy = bus?.fileBusy ?? false;
   const setup = !busy && !ready && fixedInSettings(reviewTask?.reason ?? 'not_configured');
   const disabled = !setup && (!bus || bus.hunkCount === 0 || (!busy && !ready));
   const title = busy ? t('ai.cancel') : !ready ? notReadyTitle('review', reviewTask?.reason) : t('ai.review.fileHint');
@@ -130,7 +155,7 @@ export function DiffToolbarReview({ ctx }: { ctx: GitDiffReviewContext }) {
         disabled={disabled && !busy}
         title={title}
         aria-label={title}
-        onClick={() => (setup ? openTaskSettings('review') : busy ? bus?.cancel() : bus?.reviewFile())}
+        onClick={() => (setup ? openTaskSettings('review') : busy ? cancelDiffReview(reviewKey(ctx)) : bus?.reviewFile())}
       >
         {busy ? <Square size={11} /> : <Sparkles size={12} />}
         <span>{t(busy ? 'ai.cancel' : 'ai.review.file')}</span>
@@ -142,7 +167,17 @@ export function DiffToolbarReview({ ctx }: { ctx: GitDiffReviewContext }) {
           disabled={cached === 0 || viewOnly}
           title={cacheTitle}
           aria-label={cacheTitle}
-          onClick={() => bus.clearFile()}
+          onClick={() =>
+            // The explanations cost model calls to get back: asked first.
+            void confirmDialog({
+              title: t('ai.review.clearFileTitle'),
+              message: t('ai.review.clearFileBody', { n: cached }),
+              confirm: t('ai.review.clearConfirm'),
+              danger: true,
+            }).then((ok) => {
+              if (ok) bus.clearFile();
+            })
+          }
         >
           <Database size={12} />
           <span>{t('ai.review.cacheCount', { n: cached })}</span>
@@ -157,32 +192,34 @@ interface ReviewCardProps {
   hunk: ReviewHunk;
   item: ReviewItemResult;
   viewOnly: boolean;
-  copied: boolean;
   inline: boolean;
   cardRef?: (el: HTMLDivElement | null) => void;
   onJump: () => void;
-  onCopy: () => void;
   onRegenerate: () => void;
   onClose: () => void;
 }
 
-function ReviewCard({ hunk, item, viewOnly, copied, inline, cardRef, onJump, onCopy, onRegenerate, onClose }: ReviewCardProps) {
+function ReviewCard({ hunk, item, viewOnly, inline, cardRef, onJump, onRegenerate, onClose }: ReviewCardProps) {
   const badge = cachedBadge(item);
   return (
-    <div ref={cardRef} className={inline ? 'ai-viewzone-card' : 'ai-review-card'} data-hunk-key={hunkKey(hunk.hunkId, hunk.contentHash)}>
+    <div
+      ref={cardRef}
+      className={inline ? 'ai-viewzone-card' : 'ai-review-card'}
+      data-hunk-key={hunkKey(hunk.hunkId, hunk.contentHash)}
+      {...selectScope}
+    >
       <div className="ai-review-card-head small">
         <button type="button" className="link" onClick={onJump}>
           @@ -{hunk.oldStart},{hunk.oldLines} +{hunk.newStart},{hunk.newLines} @@
         </button>
         {badge && (
-          <span className="ai-badge ok ai-review-cached" title={badge.title}>
+          <Badge tone="success" className="ai-review-cached" title={badge.title}>
             {badge.label}
-          </span>
+          </Badge>
         )}
+        <ReviewSource item={item} />
         <span className="spacer" />
-        <button type="button" className="icon" title={t(copied ? 'ai.copied' : 'ai.copy')} aria-label={t('ai.copy')} onClick={onCopy}>
-          {copied ? <Check size={12} /> : <Copy size={12} />}
-        </button>
+        <CopyButton text={item.summary ?? ''} />
         {!viewOnly && (
           <button
             type="button"
@@ -200,7 +237,7 @@ function ReviewCard({ hunk, item, viewOnly, copied, inline, cardRef, onJump, onC
       </div>
       {item.summary && (
         <div className="ai-review-card-body small">
-          <Markdown text={item.summary} variant="compact" className="ai-review-md" />
+          <Markdown text={item.summary} variant="compact" />
         </div>
       )}
     </div>
@@ -238,6 +275,18 @@ export function canScrollWithin(target: Element | null, root: Element, dx: numbe
     if (el === root) break;
   }
   return false;
+}
+
+/** Zones at one line go in ordinal order: a hunk's header above the diff
+ * editor's own (the inline diff's deleted lines, the side-by-side spacer of
+ * a deletion, ordinal 10000), its card below them. */
+export const HEADER_ORDINAL = 0;
+export const CARD_ORDINAL = 20_000;
+
+/** The line a hunk's header follows: the one above its first added line,
+ * or the line its deletion follows (0: the top of the file). */
+export function headerAfterLine(h: Pick<ReviewHunk, 'newStart' | 'newLines'>): number {
+  return Math.max(0, h.newLines > 0 ? h.newStart - 1 : h.newStart);
 }
 
 /** What ReviewZones needs of the modified editor. */
@@ -312,6 +361,8 @@ export class ReviewZones {
         if (this.cardMax) domNode.style.setProperty('--ai-zone-card-max', this.cardMax);
         const spec: MonacoNs.editor.IViewZone = {
           afterLineNumber: e.afterLine,
+          // Below the diff editor's own zones at the line (a deletion's lines).
+          ordinal: CARD_ORDINAL,
           heightInPx: this.heights.get(e.key) ?? clampZone(e.estimate),
           domNode,
           // The editor leaves the card's clicks and text selection to the page.
@@ -424,91 +475,227 @@ export class ReviewZones {
   }
 }
 
+export interface HeaderEntry {
+  key: string;
+  /** The modified editor's line the header follows (headerAfterLine). */
+  afterLine: number;
+}
+
+/** What a hunk's chip shows. */
+export interface ChipState {
+  text: string;
+  className: string;
+  disabled: boolean;
+}
+
+/** The hunks' header rows in one editor, keyed by hunk key: a view zone of
+ * one row above each hunk holding its chip, so the chip has a row of its
+ * own and never covers code (a content widget floats over the text). sync
+ * adds, moves and removes only what changed, and update changes the chips
+ * in place, so reviews that run neither re-create nor flicker them. */
+export class HunkHeaders {
+  private readonly zones = new Map<string, { id: string; spec: MonacoNs.editor.IViewZone; chip: HTMLButtonElement }>();
+  private height = 0;
+  private disposed = false;
+
+  constructor(
+    private readonly editor: ZoneEditor,
+    private readonly onChip: (key: string) => void,
+  ) {}
+
+  /** Gives exactly `entries` a header of heightInPx. */
+  sync(entries: readonly HeaderEntry[], heightInPx: number): void {
+    if (this.disposed) return;
+    const want = new Map(entries.map((e) => [e.key, e]));
+    const removed = [...this.zones.keys()].filter((k) => !want.has(k));
+    const added = entries.filter((e) => !this.zones.has(e.key));
+    const resized = heightInPx !== this.height;
+    this.height = heightInPx;
+    const moved = entries.filter((e) => {
+      const z = this.zones.get(e.key);
+      return z && (z.spec.afterLineNumber !== e.afterLine || resized);
+    });
+    if (removed.length === 0 && added.length === 0 && moved.length === 0) return;
+    this.editor.changeViewZones((acc) => {
+      for (const k of removed) {
+        acc.removeZone(this.zones.get(k)!.id);
+        this.zones.delete(k);
+      }
+      for (const e of moved) {
+        const z = this.zones.get(e.key)!;
+        z.spec.afterLineNumber = e.afterLine;
+        z.spec.heightInPx = heightInPx;
+        acc.layoutZone(z.id);
+      }
+      for (const e of added) {
+        // Monaco sets the zone's node's display (and size): the row inside lays the chip out.
+        const domNode = document.createElement('div');
+        domNode.className = 'ai-hunk-head';
+        domNode.dataset.hunkKey = e.key;
+        const row = document.createElement('div');
+        row.className = 'ai-hunk-row';
+        domNode.appendChild(row);
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'ai-hunk-chip';
+        chip.onclick = (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          this.onChip(e.key);
+        };
+        row.appendChild(chip);
+        const spec: MonacoNs.editor.IViewZone = {
+          afterLineNumber: e.afterLine,
+          ordinal: HEADER_ORDINAL,
+          heightInPx,
+          domNode,
+          // The editor leaves the row's clicks to the page (true would have it
+          // take the mouse down: focus, place the cursor and capture the
+          // pointer, so that the chip never got its click).
+          suppressMouseDown: false,
+        };
+        this.zones.set(e.key, { id: acc.addZone(spec), spec, chip });
+      }
+    });
+  }
+
+  /** Shows state on the chip of key. */
+  update(key: string, state: ChipState): void {
+    const chip = this.zones.get(key)?.chip;
+    if (!chip) return;
+    if (chip.textContent !== state.text) chip.textContent = state.text;
+    if (chip.className !== state.className) chip.className = state.className;
+    chip.disabled = state.disabled;
+  }
+
+  /** The chip of key (tests, focus). */
+  chip(key: string): HTMLButtonElement | undefined {
+    return this.zones.get(key)?.chip;
+  }
+
+  /** Lays every header out again (the diff's inline/fold options changed). */
+  relayout(): void {
+    if (this.disposed || this.zones.size === 0) return;
+    this.editor.changeViewZones((acc) => {
+      for (const z of this.zones.values()) acc.layoutZone(z.id);
+    });
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    const all = [...this.zones.values()];
+    this.zones.clear();
+    if (all.length > 0) {
+      this.editor.changeViewZones((acc) => {
+        for (const z of all) acc.removeZone(z.id);
+      });
+    }
+  }
+}
+
+/** The height of a hunk's header row: a line of the editor's, a little more
+ * for the chip's border. */
+export const headerHeight = (lineHeight: number | undefined) => Math.max(22, Math.round((lineHeight || 18) + 4));
+
 /** Overlay + Monaco inline hunk controls/zones mounted beside DiffPane's editor. */
 export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
   const viewOnly = useStore((s) => s.viewOnly);
   const reviewTask = useAi((s) => s.status?.tasks.review);
-  const pendingJump = useGitAiHooks((s) => s.pendingJump);
+  const gitAiHooks = useService(GitAiHooksService);
+  const pendingJump = useSyncExternalStore(
+    useCallback((onChange) => gitAiHooks?.useHooks.subscribe(onChange) ?? (() => {}), [gitAiHooks]),
+    () => gitAiHooks?.useHooks.getState().pendingJump,
+    () => undefined,
+  );
   const key = fileKey(ctx);
+  // The diff's reviews (diffReviews.ts): they outlive this component and
+  // show in every pane of the diff.
+  const rkey = reviewKey(ctx);
+  const state = useDiffReview(rkey);
+  const cacheRev = useAi((s) => s.cacheRev);
+  const prevCacheRevRef = useRef(cacheRev);
+  const expanded = state.expanded;
   const lang = locale.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
 
   const [hunks, setHunks] = useState<ReviewHunk[]>([]);
-  const [state, setState] = useState<FileReviewStore>(emptyStore);
-  const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
-  const [copiedKey, setCopiedKey] = useState<string>();
   // The hub's cached explanations of this file (undefined: not known), read
   // again after each review and clear (cacheTick).
   const [cacheCount, setCacheCount] = useState<number>();
   const [cacheTick, setCacheTick] = useState(0);
   const refreshCacheCount = useCallback(() => setCacheTick((n) => n + 1), []);
 
-  const abortsRef = useRef<Set<AbortController>>(new Set());
   const keyRef = useRef(key);
   keyRef.current = key;
   const hunksRef = useRef<ReviewHunk[]>([]);
   hunksRef.current = hunks;
-  const stateRef = useRef<FileReviewStore>(state);
-  stateRef.current = state;
   // Measured zone heights by hunk key, kept across re-renders and zone re-creation.
   const zoneHeights = useRef(new Map<string, number>());
 
-  const abortAll = useCallback(() => {
-    for (const ac of abortsRef.current) ac.abort();
-    abortsRef.current.clear();
-  }, []);
+  const setExpanded = useCallback(
+    (fn: (prev: ReadonlySet<string>) => ReadonlySet<string>) => updateDiffReview(rkey, (s) => ({ ...s, expanded: fn(s.expanded) })),
+    [rkey],
+  );
 
-  // Reset per-file state & abort in-flight reviews whenever the reused DiffPane switches files/modes.
+  // The pane shows this diff: its reviews are kept while it does.
+  useEffect(() => watchDiffReview(rkey), [rkey]);
+
+  // A reused DiffPane switched files or modes: what this pane holds of the
+  // previous one goes (its reviews go on, diffReviews.ts).
   useEffect(() => {
-    abortAll();
     setHunks([]);
-    setState(emptyStore());
-    setExpanded(new Set());
-    setCopiedKey(undefined);
     setCacheCount(undefined);
     zoneHeights.current.clear();
-    return () => {
-      abortAll();
-    };
-  }, [key, abortAll]);
+  }, [key]);
+
+  // Classify editor texts synchronously before running extractReviewHunks or
+  // fetching cache counts so binary/oversized/minified files never touch Myers
+  // or trigger wasted requests.
+  const textState = useMemo((): { kind: 'ok'; origVal: string; modVal: string } | { kind: 'binary' | 'tooLarge' } | { kind: 'none' } => {
+    if (!ctx.ready || !ctx.editor) return { kind: 'none' };
+    if (ctx.binary) return { kind: 'binary' };
+    if (ctx.tooLarge) return { kind: 'tooLarge' };
+    const origModel = ctx.editor.getOriginalEditor().getModel();
+    const modModel = ctx.editor.getModifiedEditor().getModel();
+    // Fast O(1) length guard before materializing huge Monaco model strings.
+    const origLen = origModel?.getValueLength?.() ?? ctx.leftText.length;
+    const modLen = modModel?.getValueLength?.() ?? ctx.rightText.length;
+    if (origLen > MAX_DIFF_BYTES || modLen > MAX_DIFF_BYTES) return { kind: 'tooLarge' };
+    const origVal = origModel?.getValue() ?? ctx.leftText;
+    const modVal = modModel?.getValue() ?? ctx.rightText;
+    const kind = classifyReviewTexts(origVal, modVal);
+    if (kind !== 'ok') return { kind };
+    return { kind: 'ok', origVal, modVal };
+  }, [ctx.ready, ctx.binary, ctx.tooLarge, ctx.editor, ctx.leftText, ctx.rightText, ctx.diffVersion]);
+
+  const unavailable = textState.kind === 'binary' || textState.kind === 'tooLarge' ? textState.kind : undefined;
 
   // Extract hunks from the editor's two models (what it shows, unsaved edits
   // included) whenever the diff updates: the same algorithm as batch review.
   useEffect(() => {
-    if (!ctx.ready || ctx.binary || ctx.tooLarge || !ctx.editor) {
+    if (textState.kind !== 'ok') {
       setHunks([]);
       return;
     }
     let cancelled = false;
-    const origVal = ctx.editor.getOriginalEditor().getModel()?.getValue() ?? ctx.leftText;
-    const modVal = ctx.editor.getModifiedEditor().getModel()?.getValue() ?? ctx.rightText;
-    void extractReviewHunks({ path: ctx.path, leftText: origVal, rightText: modVal }).then((list) => {
+    void extractReviewHunks({ path: ctx.path, leftText: textState.origVal, rightText: textState.modVal }).then((list) => {
       if (cancelled) return;
       setHunks(list);
       // Drop any cached/expanded entries whose (hunkId, contentHash) no longer matches current snapshot.
       const valid = new Set(list.map((h) => hunkKey(h.hunkId, h.contentHash)));
-      setState((prev) => {
-        const nextItems: Record<string, ReviewItemResult> = {};
-        let dropped = false;
-        for (const [k, item] of Object.entries(prev.items)) {
-          if (valid.has(k)) nextItems[k] = item;
-          else dropped = true;
-        }
-        return dropped ? { ...prev, items: nextItems } : prev;
-      });
-      setExpanded((prev) => {
-        let changed = false;
-        const next = new Set<string>();
-        for (const k of prev) {
-          if (valid.has(k)) next.add(k);
-          else changed = true;
-        }
-        return changed ? next : prev;
-      });
+      const s = diffReview(rkey);
+      const stale = Object.keys(s.items).some((k) => !valid.has(k)) || [...s.expanded].some((k) => !valid.has(k));
+      if (!stale) return;
+      updateDiffReview(rkey, (prev) => ({
+        ...prev,
+        items: Object.fromEntries(Object.entries(prev.items).filter(([k]) => valid.has(k))),
+        expanded: new Set([...prev.expanded].filter((k) => valid.has(k))),
+      }));
     });
     return () => {
       cancelled = true;
     };
-  }, [ctx.ready, ctx.binary, ctx.tooLarge, ctx.editor, ctx.path, ctx.leftText, ctx.rightText, ctx.diffVersion]);
+  }, [rkey, ctx.path, textState]);
 
   // The hunk set's identity: a diff update that keeps every hunk asks nothing again.
   const hunkSig = useMemo(() => hunks.map((h) => hunkKey(h.hunkId, h.contentHash)).join('\n'), [hunks]);
@@ -541,33 +728,48 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
           allItems.push(...res.items);
         }
         if (ac.signal.aborted || keyRef.current !== reqKey) return;
+        const cacheChanged = prevCacheRevRef.current !== cacheRev;
+        prevCacheRevRef.current = cacheRev;
         const valid = new Set(hunksRef.current.map((h) => hunkKey(h.hunkId, h.contentHash)));
+        const have = diffReview(rkey).items;
         const hits: Record<string, ReviewItemResult> = {};
-        const openKeys: string[] = [];
+        const stillCached = new Set<string>();
         for (const it of allItems) {
           const hk = hunkKey(it.hunkId, it.contentHash);
-          if (it.status === 'cached' && it.summary && valid.has(hk) && !stateRef.current.items[hk]?.summary) {
-            hits[hk] = it;
-            openKeys.push(hk);
+          if (it.status === 'cached' && it.summary && valid.has(hk)) {
+            stillCached.add(hk);
+            if (!have[hk]?.summary) hits[hk] = it;
           }
         }
-        if (openKeys.length > 0) {
-          setState((prev) => ({ ...prev, items: { ...prev.items, ...hits } }));
-          setExpanded((prev) => {
-            const next = new Set(prev);
-            for (const k of openKeys) next.add(k);
-            return next;
+        const evicted = cacheChanged
+          ? Object.entries(have)
+              .filter(([hk, it]) => it.status === 'cached' && !stillCached.has(hk))
+              .map(([hk]) => hk)
+          : [];
+        if (Object.keys(hits).length > 0 || evicted.length > 0) {
+          const evictedSet = new Set(evicted);
+          updateDiffReview(rkey, (prev) => {
+            const nextItems = { ...prev.items, ...hits };
+            for (const hk of evictedSet) {
+              if (nextItems[hk]?.status === 'cached') delete nextItems[hk];
+            }
+            const nextExpanded = new Set([...prev.expanded, ...Object.keys(hits)]);
+            for (const hk of evictedSet) {
+              if (!nextItems[hk]) nextExpanded.delete(hk);
+            }
+            return { ...prev, items: nextItems, expanded: nextExpanded };
           });
         }
       } catch (e) {
         if (ac.signal.aborted || keyRef.current !== reqKey) return;
         if (e instanceof AiError && (e.code === 'not_configured' || e.code === 'not_implemented' || e.code === 'plugin_disabled')) return;
-        setState((prev) => ({ ...prev, error: aiErrorText(e) }));
+        updateDiffReview(rkey, (prev) => ({ ...prev, error: aiErrorText(e) }));
       }
     })();
     return () => ac.abort();
   }, [
     key,
+    rkey,
     ctx.ready,
     ctx.machine,
     ctx.repo,
@@ -580,11 +782,14 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
     reviewTask?.provider,
     reviewTask?.model,
     reviewTask?.reason,
+    cacheRev,
   ]);
 
-  // The hub's count of this file's cached explanations (every language, model and earlier version).
+  // The hub's count of this file's cached explanations (every language, model
+  // and earlier version), read again when a review wrote some (also one that
+  // ended while the pane was not shown).
   useEffect(() => {
-    if (!ctx.ready || ctx.binary || ctx.tooLarge) return;
+    if (!ctx.ready || ctx.binary || ctx.tooLarge || unavailable) return;
     const reqKey = key;
     const ac = new AbortController();
     aiApi
@@ -597,12 +802,12 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
         if (!ac.signal.aborted && keyRef.current === reqKey) setCacheCount(undefined);
       });
     return () => ac.abort();
-  }, [key, ctx.ready, ctx.binary, ctx.tooLarge, ctx.machine, ctx.repo, ctx.path, cacheTick]);
+  }, [key, ctx.ready, ctx.binary, ctx.tooLarge, unavailable, ctx.machine, ctx.repo, ctx.path, cacheTick, cacheRev, state.wrote]);
 
   // Jump to a clicked hunk opened from BatchReview and expand it if cached.
   useEffect(() => {
     if (!ctx.ready || !ctx.editor || hunks.length === 0) return;
-    const jump = consumeDiffJump({
+    const jump = serviceRegistry.get(GitAiHooksService)?.consumeDiffJump({
       machine: ctx.machine,
       repo: ctx.repo,
       path: ctx.path,
@@ -611,130 +816,70 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
       rev2: ctx.rev2,
     });
     if (!jump) return;
-    const mod = ctx.editor.getModifiedEditor();
-    mod?.revealLineInCenter?.(jump.startLine);
     const targetHunk =
       (jump.hunkId && jump.contentHash ? hunks.find((h) => h.hunkId === jump.hunkId && h.contentHash === jump.contentHash) : undefined) ??
       hunks.find((h) => h.startLine === jump.startLine);
+    // The hunk's line as this diff has it (unsaved edits move it from where
+    // the batch read it).
+    ctx.editor.getModifiedEditor()?.revealLineInCenter?.(targetHunk?.startLine ?? jump.startLine);
     if (targetHunk) {
       const hk = hunkKey(targetHunk.hunkId, targetHunk.contentHash);
       setExpanded((prev) => new Set([...prev, hk]));
     }
-  }, [ctx.ready, ctx.editor, ctx.machine, ctx.repo, ctx.path, ctx.mode, ctx.rev, ctx.rev2, hunks, pendingJump]);
+  }, [ctx.ready, ctx.editor, ctx.machine, ctx.repo, ctx.path, ctx.mode, ctx.rev, ctx.rev2, hunks, pendingJump, setExpanded]);
 
+  /** Explains hunks of this diff (diffReviews.ts: it goes on while the pane is away). */
   const runForHunks = useCallback(
-    async (targets: ReviewHunk[], scope: 'hunk' | 'file') => {
-      if (targets.length === 0) return;
-      const reqKey = keyRef.current;
-      const ac = new AbortController();
-      abortsRef.current.add(ac);
-      const keys = targets.map((h) => hunkKey(h.hunkId, h.contentHash));
-      setState((prev) => ({
-        ...prev,
-        fileBusy: prev.fileBusy || scope === 'file',
-        error: undefined,
-        loadingKeys: new Set([...prev.loadingKeys, ...keys]),
-      }));
-      try {
-        const chunks = chunkReviewFiles([{ path: ctx.path, mode: ctx.mode, rev: ctx.rev, rev2: ctx.rev2, hunks: targets }]);
-        let wroteFresh = false;
-        for (const chunk of chunks) {
-          if (ac.signal.aborted || keyRef.current !== reqKey) return;
-          const res = await aiApi.runReview(
-            {
-              machine: ctx.machine,
-              repo: ctx.repo,
-              language: lang,
-              scope,
-              files: chunk,
-            },
-            ac.signal,
-          );
-          if (ac.signal.aborted || keyRef.current !== reqKey) return;
-          const currentValid = new Set(hunksRef.current.map((h) => hunkKey(h.hunkId, h.contentHash)));
-          const updates: Record<string, ReviewItemResult> = {};
-          const openNow: string[] = [];
-          for (const it of res.items) {
-            const hk = hunkKey(it.hunkId, it.contentHash);
-            // Attach strictly to hunks whose (hunkId, contentHash) still matches the active snapshot.
-            if (!currentValid.has(hk)) continue;
-            updates[hk] = it;
-            if (it.summary) openNow.push(hk);
-          }
-          if (Object.keys(updates).length > 0) {
-            setState((prev) => ({ ...prev, items: { ...prev.items, ...updates } }));
-          }
-          if (openNow.length > 0) {
-            setExpanded((prev) => {
-              const next = new Set(prev);
-              for (const k of openNow) next.add(k);
-              return next;
-            });
-          }
-          // A fresh explanation was written to the hub's cache (not a viewer's).
-          if (res.items.some((it) => it.status === 'ok')) wroteFresh = true;
-        }
-        if (wroteFresh) refreshCacheCount();
-      } catch (e) {
-        if (ac.signal.aborted || keyRef.current !== reqKey) return;
-        setState((prev) => ({ ...prev, error: aiErrorText(e) }));
-      } finally {
-        abortsRef.current.delete(ac);
-        if (keyRef.current === reqKey) {
-          setState((prev) => {
-            const nextLoad = new Set(prev.loadingKeys);
-            for (const k of keys) nextLoad.delete(k);
-            return {
-              ...prev,
-              fileBusy: scope === 'file' ? false : prev.fileBusy,
-              loadingKeys: nextLoad,
-            };
-          });
-        }
-      }
-    },
-    [ctx.machine, ctx.repo, ctx.path, ctx.mode, ctx.rev, ctx.rev2, lang, refreshCacheCount],
+    (targets: ReviewHunk[], scope: 'hunk' | 'file') =>
+      startReview(rkey, {
+        machine: ctx.machine,
+        repo: ctx.repo,
+        path: ctx.path,
+        mode: ctx.mode,
+        rev: ctx.rev,
+        rev2: ctx.rev2,
+        language: lang,
+        scope,
+        hunks: targets,
+      }),
+    [rkey, ctx.machine, ctx.repo, ctx.path, ctx.mode, ctx.rev, ctx.rev2, lang],
   );
 
   const clearHunk = useCallback(
     async (hunk: ReviewHunk, regenerate: boolean) => {
       const hk = hunkKey(hunk.hunkId, hunk.contentHash);
-      const reqKey = keyRef.current;
       if (!viewOnly) {
         try {
           await aiApi.clearCache({ scope: 'hunk', machine: ctx.machine, repo: ctx.repo, path: ctx.path, hunkDigest: hunk.contentHash });
           refreshCacheCount();
         } catch (e) {
-          if (keyRef.current === reqKey) setState((prev) => ({ ...prev, error: aiErrorText(e) }));
+          updateDiffReview(rkey, (prev) => ({ ...prev, error: aiErrorText(e) }));
           return;
         }
       }
-      setState((prev) => {
-        const nextItems = { ...prev.items };
-        delete nextItems[hk];
-        return { ...prev, items: nextItems };
+      updateDiffReview(rkey, (prev) => {
+        const items = { ...prev.items };
+        delete items[hk];
+        return { ...prev, items };
       });
       if (regenerate) void runForHunks([hunk], 'hunk');
     },
-    [ctx.machine, ctx.repo, ctx.path, viewOnly, runForHunks, refreshCacheCount],
+    [rkey, ctx.machine, ctx.repo, ctx.path, viewOnly, runForHunks, refreshCacheCount],
   );
 
   const reviewFile = useCallback(() => {
     const eligible = hunksRef.current.filter((h) => !h.tooLarge);
     if (eligible.length === 0) return;
     // Batch-review sends ONLY cache-missed eligible hunks.
-    const missed = eligible.filter((h) => !stateRef.current.items[hunkKey(h.hunkId, h.contentHash)]?.summary);
+    const have = diffReview(rkey).items;
+    const missed = eligible.filter((h) => !have[hunkKey(h.hunkId, h.contentHash)]?.summary);
     if (missed.length === 0) {
       // All hunks are already cached: expand them so the action gives immediate feedback.
-      setExpanded((prev) => {
-        const next = new Set(prev);
-        for (const h of eligible) next.add(hunkKey(h.hunkId, h.contentHash));
-        return next;
-      });
+      setExpanded((prev) => new Set([...prev, ...eligible.map((h) => hunkKey(h.hunkId, h.contentHash))]));
       return;
     }
     void runForHunks(missed, 'file');
-  }, [runForHunks]);
+  }, [rkey, runForHunks, setExpanded]);
 
   const clearFile = useCallback(() => {
     if (viewOnly) return;
@@ -742,20 +887,14 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
     void aiApi
       .clearCache({ scope: 'file', machine: ctx.machine, repo: ctx.repo, path: ctx.path })
       .then((res) => {
+        updateDiffReview(rkey, (prev) => ({ ...prev, items: {}, expanded: new Set(), error: undefined }));
         if (keyRef.current !== reqKey) return;
-        setState((prev) => ({ ...prev, items: {}, error: undefined }));
-        setExpanded(new Set());
         setCacheCount(0);
         refreshCacheCount();
         useStore.getState().toast(t('ai.review.cacheCleared', { n: res.removed }));
       })
-      .catch((e) => setState((prev) => ({ ...prev, error: aiErrorText(e) })));
-  }, [ctx.machine, ctx.repo, ctx.path, viewOnly, refreshCacheCount]);
-
-  const cancel = useCallback(() => {
-    abortAll();
-    setState((prev) => ({ ...prev, fileBusy: false, loadingKeys: new Set() }));
-  }, [abortAll]);
+      .catch((e) => updateDiffReview(rkey, (prev) => ({ ...prev, error: aiErrorText(e) })));
+  }, [rkey, ctx.machine, ctx.repo, ctx.path, viewOnly, refreshCacheCount]);
 
   // The file's cached explanations: the hub's count, at least those shown
   // here as stored (until the count is read again after a review).
@@ -770,24 +909,23 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
     buses.set(key, {
       reviewFile,
       clearFile,
-      cancel,
-      fileBusy: state.fileBusy,
       cacheCount: shownCacheCount,
       hunkCount: hunks.filter((h) => !h.tooLarge).length,
+      unavailable,
     });
     notifyBuses();
     return () => {
       buses.delete(key);
       notifyBuses();
     };
-  }, [key, reviewFile, clearFile, cancel, state.fileBusy, shownCacheCount, hunks]);
+  }, [key, reviewFile, clearFile, shownCacheCount, hunks, unavailable]);
 
   const triggerHunkAction = useCallback(
     (h: ReviewHunk) => {
       const hk = hunkKey(h.hunkId, h.contentHash);
-      if (h.tooLarge || stateRef.current.loadingKeys.has(hk)) return;
-      const item = stateRef.current.items[hk];
-      if (item?.summary) {
+      const s = diffReview(rkey);
+      if (h.tooLarge || s.loadingKeys.has(hk)) return;
+      if (s.items[hk]?.summary) {
         setExpanded((prev) => {
           const next = new Set(prev);
           if (next.has(hk)) next.delete(hk);
@@ -798,109 +936,68 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
         void runForHunks([h], 'hunk');
       }
     },
-    [reviewTask?.ready, runForHunks],
+    [rkey, reviewTask?.ready, runForHunks, setExpanded],
   );
+  const triggerRef = useRef(triggerHunkAction);
+  triggerRef.current = triggerHunkAction;
 
-  // Attach per-hunk gutter glyphs (createDecorationsCollection) and content widget chips.
-  // Re-runs when inline/fold diff options toggle so placements stay accurate.
+  const modEditor = ctx.editor?.getModifiedEditor?.();
+  const supportsViewZones = typeof modEditor?.changeViewZones === 'function';
+
+  // The hunks' header rows (their chips), one manager per modified editor
+  // and file.
+  const [headers, setHeaders] = useState<HunkHeaders>();
   useEffect(() => {
-    const mod = ctx.editor?.getModifiedEditor();
-    const monaco = ctx.monaco;
-    if (!mod || !monaco || !ctx.ready || hunks.length === 0) return;
+    if (!modEditor || !supportsViewZones || !ctx.ready) return;
+    const hh = new HunkHeaders(modEditor, (hk) => {
+      const h = hunksRef.current.find((x) => hunkKey(x.hunkId, x.contentHash) === hk);
+      if (h) triggerRef.current(h);
+    });
+    setHeaders(hh);
+    return () => {
+      hh.dispose();
+      setHeaders(undefined);
+    };
+  }, [modEditor, supportsViewZones, ctx.ready, key]);
 
-    const glyphs =
-      typeof mod.createDecorationsCollection === 'function'
-        ? mod.createDecorationsCollection(
-            hunks.map((h) => {
-              const hk = hunkKey(h.hunkId, h.contentHash);
-              const item = state.items[hk];
-              const cls = h.tooLarge ? 'ai-hunk-glyph is-unavail' : item?.summary ? 'ai-hunk-glyph has-summary' : 'ai-hunk-glyph';
-              return {
-                range: new monaco.Range(h.startLine, 1, h.startLine, 1),
-                options: {
-                  isWholeLine: false,
-                  glyphMarginClassName: cls,
-                  glyphMarginHoverMessage: {
-                    value: h.tooLarge
-                      ? t('ai.review.unavailableLarge')
-                      : item?.summary
-                        ? t(expanded.has(hk) ? 'ai.review.hideHunk' : 'ai.review.showHunk')
-                        : t('ai.review.explainHunk'),
-                  },
-                },
-              };
-            }),
-          )
-        : undefined;
-
-    const mouseSub =
-      typeof mod.onMouseDown === 'function'
-        ? mod.onMouseDown((e) => {
-            if (e.target.type !== monaco.editor.MouseTargetType?.GUTTER_GLYPH_MARGIN) return;
-            const line = e.target.position?.lineNumber;
-            if (!line) return;
-            const found = hunks.find((h) => h.startLine === line);
-            if (found) triggerHunkAction(found);
-          })
-        : undefined;
-
-    const widgets: MonacoNs.editor.IContentWidget[] = [];
-    if (typeof mod.addContentWidget === 'function') {
-      for (const h of hunks) {
-        const hk = hunkKey(h.hunkId, h.contentHash);
-        const item = state.items[hk];
-        const loading = state.loadingKeys.has(hk);
-        const isOpen = expanded.has(hk);
-        const node = document.createElement('button');
-        node.type = 'button';
-        node.className = `ai-hunk-chip${item?.summary ? ' has-summary' : ''}${loading ? ' is-loading' : ''}${h.tooLarge ? ' is-unavail' : ''}`;
-        node.textContent = h.tooLarge
+  // A hunk has a header while the review can run or it has something to
+  // show: where the purpose is not set up, a row of disabled chips over
+  // every hunk would only take room (Review File offers to set it up).
+  const reviewReady = reviewTask?.ready ?? false;
+  const lineHeight =
+    ctx.monaco && typeof modEditor?.getOption === 'function' ? modEditor.getOption(ctx.monaco.editor.EditorOption.lineHeight) : undefined;
+  useEffect(() => {
+    if (!headers) return;
+    const shown = hunks.filter((h) => {
+      const hk = hunkKey(h.hunkId, h.contentHash);
+      return reviewReady || Boolean(state.items[hk]?.summary) || state.loadingKeys.has(hk);
+    });
+    headers.sync(
+      shown.map((h) => ({ key: hunkKey(h.hunkId, h.contentHash), afterLine: headerAfterLine(h) })),
+      headerHeight(lineHeight),
+    );
+    for (const h of shown) {
+      const hk = hunkKey(h.hunkId, h.contentHash);
+      const item = state.items[hk];
+      const loading = state.loadingKeys.has(hk);
+      headers.update(hk, {
+        text: h.tooLarge
           ? t('ai.review.unavailable')
           : loading
             ? t('ai.running')
             : item?.summary
-              ? isOpen
-                ? t('ai.review.hideHunk')
-                : t('ai.review.showHunk')
-              : t('ai.review.explainHunk');
-        node.disabled = h.tooLarge || (!item?.summary && !loading && !(reviewTask?.ready ?? false));
-        node.onclick = (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          triggerHunkAction(h);
-        };
-
-        const widget: MonacoNs.editor.IContentWidget = {
-          getId: () => `ai.hunk.${h.hunkId}`,
-          getDomNode: () => node,
-          getPosition: () => ({
-            position: { lineNumber: h.startLine, column: 1 },
-            preference: [monaco.editor.ContentWidgetPositionPreference.ABOVE, monaco.editor.ContentWidgetPositionPreference.EXACT],
-          }),
-        };
-        mod.addContentWidget(widget);
-        widgets.push(widget);
-      }
+              ? t(expanded.has(hk) ? 'ai.review.hideHunk' : 'ai.review.showHunk')
+              : t('ai.review.explainHunk'),
+        className: `ai-hunk-chip${item?.summary ? ' has-summary' : ''}${loading ? ' is-loading' : ''}${h.tooLarge ? ' is-unavail' : ''}`,
+        disabled: h.tooLarge || (!item?.summary && !loading && !reviewReady),
+      });
     }
+  }, [headers, hunks, state.items, state.loadingKeys, expanded, reviewReady, lineHeight]);
 
-    return () => {
-      glyphs?.clear();
-      mouseSub?.dispose();
-      for (const w of widgets) mod.removeContentWidget(w);
-    };
-  }, [
-    ctx.editor,
-    ctx.monaco,
-    ctx.ready,
-    ctx.inline,
-    ctx.fold,
-    hunks,
-    state.items,
-    state.loadingKeys,
-    expanded,
-    reviewTask?.ready,
-    triggerHunkAction,
-  ]);
+  // The diff's inline/fold options move lines: the headers are laid out again.
+  useEffect(() => {
+    headers?.relayout();
+  }, [headers, ctx.inline, ctx.fold]);
 
   const openItems = useMemo(
     () =>
@@ -915,9 +1012,6 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
         }),
     [hunks, expanded, state.items],
   );
-
-  const modEditor = ctx.editor?.getModifiedEditor?.();
-  const supportsViewZones = typeof modEditor?.changeViewZones === 'function';
 
   // The cards' view zones, one manager per modified editor and file.
   const [zones, setZones] = useState<ReviewZones>();
@@ -963,17 +1057,9 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
       hunk={hunk}
       item={item}
       viewOnly={viewOnly}
-      copied={copiedKey === hk}
       inline={inlineCard}
       cardRef={inlineCard ? zones?.cardRef(hk) : undefined}
       onJump={() => ctx.editor?.getModifiedEditor().revealLineInCenter(hunk.startLine)}
-      onCopy={() => {
-        if (!item.summary) return;
-        void navigator.clipboard?.writeText(item.summary).then(() => {
-          setCopiedKey(hk);
-          setTimeout(() => setCopiedKey(undefined), 1500);
-        });
-      }}
       onRegenerate={() => void clearHunk(hunk, true)}
       onClose={() =>
         setExpanded((prev) => {
@@ -1004,7 +1090,7 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
                 type="button"
                 className="icon"
                 aria-label={t('ai.close')}
-                onClick={() => setState((p) => ({ ...p, error: undefined }))}
+                onClick={() => updateDiffReview(rkey, (p) => ({ ...p, error: undefined }))}
               >
                 <X size={12} />
               </button>

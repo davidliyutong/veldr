@@ -13,6 +13,7 @@ import { Conversation, type ConversationProps } from '../conversation/Conversati
 import { emptyConversation, reduceAll, type ChatEvent, type SourceEvent } from '../conversation/model';
 import type { ChatSource } from '../conversation/source';
 import { t } from '../i18n';
+import { HOLD_MS } from '../ui/HoldButton';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -73,6 +74,20 @@ async function emit(source: FakeSource, ...evs: SourceEvent[]) {
   await settle();
 }
 const click = (el: Element | null | undefined) => act(async () => void (el as HTMLElement).click());
+/** Holds a hold button (HoldButton) for its time, then lets go. */
+async function hold(el: Element) {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    await act(async () => void el.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })));
+    await act(async () => void vi.advanceTimersByTime(HOLD_MS + 10));
+    await act(async () => {
+      el.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
+      (el as HTMLElement).click();
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+}
 
 describe('activeBackgroundTasks', () => {
   it('merges authoritative chat.tasks with running background/subagent timeline items without duplicates', () => {
@@ -202,12 +217,12 @@ describe('BackgroundTasksBar and inline task controls', () => {
 
     // Inline badges, live stats & stop buttons on both timeline rows.
     const shRow = q('.conv-tool[data-item="tool:sh1"]')!;
-    expect(q('.conv-bg-badge', shRow)?.textContent).toBe(t('conversation.task.background'));
+    expect(q('[data-badge="background"]', shRow)?.textContent).toBe(t('conversation.task.background'));
     expect(q('.conv-task-stop', shRow)).not.toBeNull();
 
-    const subRow = q('.conv-subagent[data-item="tool:sub1"]')!;
-    expect(q('.conv-bg-badge', subRow)?.textContent).toBe(t('conversation.task.background'));
-    expect(q('.conv-model-badge', subRow)?.textContent).toBe('haiku');
+    const subRow = q('[data-subagent][data-item="tool:sub1"]')!;
+    expect(q('[data-badge="background"]', subRow)?.textContent).toBe(t('conversation.task.background'));
+    expect(q('[data-badge="model"]', subRow)?.textContent).toBe('haiku');
     expect(q('.conv-task-live', subRow)?.textContent).toBe(t('conversation.task.runningTool', { tool: 'Grep' }));
     expect(subRow.textContent).toContain(t('conversation.subagent.steps', { n: 4 }));
     expect(subRow.textContent).toContain(t('conversation.task.tokens', { tokens: '2.4k' }));
@@ -244,16 +259,20 @@ describe('BackgroundTasksBar and inline task controls', () => {
     let release!: () => void;
     s.stopTask.mockImplementationOnce(() => new Promise<void>((r) => (release = r)));
     const stopBtn = q<HTMLButtonElement>('.conv-task-stop', reopened[0])!;
+    // A click alone only says to hold: it ends a program.
     await click(stopBtn);
+    expect(s.stopTask).not.toHaveBeenCalled();
+    expect(q('.ui-hold-hint', stopBtn)?.textContent).toBe(t('conversation.task.stopHold', { name: 'Watch tests' }));
+    await hold(stopBtn);
     expect(s.stopTask).toHaveBeenCalledWith('task-shell');
     expect(stopBtn.disabled).toBe(true);
-    expect(q('.conv-spin', stopBtn)).not.toBeNull();
+    expect(q('.ui-spinner', stopBtn)).not.toBeNull();
     await act(async () => release());
     await settle();
     expect(stopBtn.disabled).toBe(false);
 
     // Inline stop button on subagent also invokes stopTask.
-    await click(q('.conv-task-stop', subRow));
+    await hold(q('.conv-task-stop', subRow)!);
     expect(s.stopTask).toHaveBeenCalledWith('task-agent');
   });
 
@@ -305,14 +324,14 @@ describe('BackgroundTasksBar and inline task controls', () => {
     await show(s, { kind: 'codex' });
 
     // Codex subagent renders as SubagentView with its agentPath label and Stop button.
-    const sub = q('.conv-subagent[data-item="tool:codex-sub1"]')!;
+    const sub = q('[data-subagent][data-item="tool:codex-sub1"]')!;
     expect(sub).not.toBeNull();
     expect(q('.conv-tool-label', sub)?.textContent).toBe('/root/reviewer');
     expect(q('.conv-task-stop', sub)).not.toBeNull();
 
     // Failed stop displays dismissible error banner in BackgroundTasksBar.
     const bar = q('.conv-tasks')!;
-    await click(q('.conv-task-row[data-task="proc-7"] .conv-task-stop', bar));
+    await hold(q('.conv-task-row[data-task="proc-7"] .conv-task-stop', bar)!);
     await settle();
     const err = q('.conv-tasks-error', bar)!;
     expect(err.textContent).toContain(t('conversation.error.offline'));
@@ -325,7 +344,7 @@ describe('BackgroundTasksBar and inline task controls', () => {
     s.stopTask.mockImplementationOnce(async () => {
       throw Object.assign(new Error('no such task'), { code: 'not_found' });
     });
-    await click(q('.conv-task-row[data-task="proc-7"] .conv-task-stop', bar));
+    await hold(q('.conv-task-row[data-task="proc-7"] .conv-task-stop', bar)!);
     await settle();
     const forget = [...(q('.conv-tasks-error', bar)?.querySelectorAll('button') ?? [])].find(
       (b) => b.textContent === t('conversation.task.forget'),
@@ -356,10 +375,10 @@ describe('BackgroundTasksBar and inline task controls', () => {
       } as ChatEvent['update'],
     });
     // Opening completed subagent shows fallback task summary when content is empty.
-    await click(q('.conv-subagent[data-item="tool:codex-sub1"] .conv-toggle'));
+    await click(q('[data-subagent][data-item="tool:codex-sub1"] .conv-toggle'));
     await vi.waitFor(async () => {
       await settle();
-      expect(q('.conv-subagent[data-item="tool:codex-sub1"] .conv-subagent-body')?.textContent).toContain('All auth checks passed.');
+      expect(q('[data-subagent][data-item="tool:codex-sub1"] .conv-tool-body')?.textContent).toContain('All auth checks passed.');
     });
   });
 
@@ -438,7 +457,7 @@ describe('BackgroundTasksBar and inline task controls', () => {
     );
     await show(s, { kind: 'agy' });
 
-    const active = q('.conv-subagent[data-item="tool:agy-sub1"]')!;
+    const active = q('[data-subagent][data-item="tool:agy-sub1"]')!;
     expect(active).not.toBeNull();
     expect(q('.conv-tool-label', active)?.textContent).toBe('self');
     expect(q('.conv-subagent-desc', active)?.textContent).toBe('Shell Command Runner');
@@ -449,10 +468,10 @@ describe('BackgroundTasksBar and inline task controls', () => {
       expect(q('.conv-subagent-items .conv-tool[data-kind="execute"]', active)).not.toBeNull();
     });
 
-    const legacy = q('.conv-subagent[data-item="tool:agy-legacy"]')!;
+    const legacy = q('[data-subagent][data-item="tool:agy-legacy"]')!;
     expect(legacy).not.toBeNull();
     expect(q('.conv-tool-label', legacy)?.textContent).toBe('research');
     expect(q('.conv-subagent-desc', legacy)?.textContent).toBe('Code Explorer');
-    expect(q('.conv-model-badge', legacy)).toBeNull();
+    expect(q('[data-badge="model"]', legacy)).toBeNull();
   });
 });

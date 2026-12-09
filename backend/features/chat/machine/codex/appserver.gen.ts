@@ -119,6 +119,7 @@ export interface ClientRequests {
   initialize: { params: InitializeParams; result: InitializeResponse };
   'model/list': { params: ModelListParams; result: ModelListResponse };
   'account/read': { params: GetAccountParams; result: GetAccountResponse };
+  'config/read': { params: ConfigReadParams; result: ConfigReadResponse };
   'thread/start': { params: ThreadStartParams; result: ThreadStartResponse };
   'thread/resume': { params: ThreadResumeParams; result: ThreadResumeResponse };
   'thread/fork': { params: ThreadForkParams; result: ThreadForkResponse };
@@ -312,6 +313,13 @@ export type AgentMessageModeration = {
 
 export type AgentPath = string;
 
+export type AllowDenyRequirement = 'allow' | 'deny';
+
+export type AnalyticsConfig = {
+  enabled?: boolean | null;
+  [key: string]: unknown;
+};
+
 export type AnswerAnnotation = {
   kind: 'wellbeingHelpline';
   subject: HelplineSubject;
@@ -320,6 +328,8 @@ export type AnswerAnnotation = {
 export type AnswerReplacement = {
   kind: 'wellbeingPromptHelpline';
 };
+
+export type AppToolApproval = 'auto' | 'prompt' | 'writes' | 'approve';
 
 export type ApplyPatchApprovalParams = {
   /**
@@ -348,6 +358,18 @@ export type ApplyPatchApprovalResponse = {
  * Configures who approval requests are routed to for review. Examples include sandbox escapes, blocked network access, MCP approval prompts, and ARC escalations. Defaults to `user`. `auto_review` uses a carefully prompted subagent to gather relevant context and apply a risk-based decision framework before approving or denying the request. The legacy value `guardian_subagent` is accepted for compatibility.
  */
 export type ApprovalsReviewer = 'user' | 'auto_review' | 'guardian_subagent';
+
+export type AppsConfig = {
+  _default?: AppsDefaultConfig | null;
+};
+
+export type AppsDefaultConfig = {
+  approvals_reviewer?: ApprovalsReviewer | null;
+  default_tools_approval_mode?: AppToolApproval | null;
+  destructive_enabled?: boolean;
+  enabled?: boolean;
+  open_world_enabled?: boolean;
+};
 
 export type AskForApproval =
   | 'untrusted'
@@ -379,6 +401,11 @@ export type AttestationGenerateResponse = {
   token: string;
 };
 
+/**
+ * Selects which part of the active context is charged against `model_auto_compact_token_limit`.
+ */
+export type AutoCompactTokenLimitScope = 'total' | 'body_after_prefix';
+
 export type BlockReason =
   | {
       kind: 'protection';
@@ -391,6 +418,21 @@ export type BlockReason =
       kind: 'cyber';
       trustedAccess?: boolean | null;
     };
+
+export type BrowserUseConfig = {
+  allow_history_access?: boolean | null;
+  default_origin_policy?: BrowserUseOriginPolicyConfig | null;
+  origins?: {
+    [key: string]: BrowserUseOriginPolicyConfig;
+  } | null;
+};
+
+export type BrowserUseOriginPolicyConfig = {
+  access?: AllowDenyRequirement | null;
+  downloads?: AllowDenyRequirement | null;
+  full_cdp_access?: AllowDenyRequirement | null;
+  uploads?: AllowDenyRequirement | null;
+};
 
 export type ByteRange = {
   end: number;
@@ -631,6 +673,156 @@ export type CommandExecutionSource = 'agent' | 'userShell' | 'unifiedExecStartup
 
 export type CommandExecutionStatus = 'inProgress' | 'completed' | 'failed' | 'declined';
 
+export type ComputerUseConfig = {
+  default_app_access?: AllowDenyRequirement | null;
+  macos?: ComputerUseMacosConfig | null;
+  windows?: ComputerUseWindowsConfig | null;
+};
+
+export type ComputerUseMacosConfig = {
+  bundle_ids?: {
+    [key: string]: AllowDenyRequirement;
+  } | null;
+};
+
+export type ComputerUseWindowsConfig = {
+  aumids?: {
+    [key: string]: AllowDenyRequirement;
+  } | null;
+  exes?: Array<ComputerUseWindowsExeConfig> | null;
+};
+
+export type ComputerUseWindowsExeConfig = {
+  access: AllowDenyRequirement;
+  binary_name?: string | null;
+  product_name: string;
+  publisher_name: string;
+};
+
+export type Config = {
+  analytics?: AnalyticsConfig | null;
+  approval_policy?: AskForApproval | null;
+  /**
+   * [UNSTABLE] Optional default for where approval requests are routed for review.
+   */
+  approvals_reviewer?: ApprovalsReviewer | null;
+  apps?: AppsConfig | null;
+  browser_use?: BrowserUseConfig | null;
+  /**
+   * Effective tools.client_search_provider hint. Model-selected providers take precedence.
+   */
+  client_search_provider?: WebSearchProvider | null;
+  compact_prompt?: string | null;
+  computer_use?: ComputerUseConfig | null;
+  desktop?: {
+    [key: string]: unknown;
+  } | null;
+  developer_instructions?: string | null;
+  forced_chatgpt_workspace_id?: ForcedChatgptWorkspaceIds | null;
+  forced_login_method?: ForcedLoginMethod | null;
+  instructions?: string | null;
+  model?: string | null;
+  model_auto_compact_token_limit?: number | null;
+  model_auto_compact_token_limit_scope?: AutoCompactTokenLimitScope | null;
+  model_context_window?: number | null;
+  model_provider?: string | null;
+  model_reasoning_effort?: ReasoningEffort | null;
+  model_reasoning_summary?: ReasoningSummary | null;
+  model_verbosity?: Verbosity | null;
+  review_model?: string | null;
+  sandbox_mode?: SandboxMode | null;
+  sandbox_workspace_write?: SandboxWorkspaceWrite | null;
+  service_tier?: string | null;
+  tools?: ToolsV2 | null;
+  web_search?: WebSearchMode | null;
+  [key: string]: unknown;
+};
+
+export type ConfigLayer = {
+  config: unknown;
+  disabledReason?: string | null;
+  name: ConfigLayerSource;
+  version: string;
+};
+
+export type ConfigLayerMetadata = {
+  name: ConfigLayerSource;
+  version: string;
+};
+
+export type ConfigLayerSource =
+  | {
+      /**
+       * Path to the packaged default configuration file.
+       */
+      file: AbsolutePathBuf;
+      type: 'packagedDefaults';
+    }
+  | {
+      domain: string;
+      key: string;
+      type: 'mdm';
+    }
+  | {
+      /**
+       * This is the path to the system config.toml file, though it is not guaranteed to exist.
+       */
+      file: AbsolutePathBuf;
+      type: 'system';
+    }
+  | {
+      /**
+       * Stable identifier for the delivered layer.
+       */
+      id: string;
+      /**
+       * Admin-facing name for the delivered layer. This is surfaced in diagnostics so users know which cloud layer needs administrator attention.
+       */
+      name: string;
+      type: 'enterpriseManaged';
+    }
+  | {
+      /**
+       * This is the path to the user's config.toml file, though it is not guaranteed to exist.
+       */
+      file: AbsolutePathBuf;
+      /**
+       * Name of the selected profile-v2 config layered on top of the base user config, when this layer represents one.
+       */
+      profile?: string | null;
+      type: 'user';
+    }
+  | {
+      dotCodexFolder: AbsolutePathBuf;
+      type: 'project';
+    }
+  | {
+      type: 'sessionFlags';
+    }
+  | {
+      file: AbsolutePathBuf;
+      type: 'legacyManagedConfigTomlFromFile';
+    }
+  | {
+      type: 'legacyManagedConfigTomlFromMdm';
+    };
+
+export type ConfigReadParams = {
+  /**
+   * Optional working directory to resolve project config layers. If specified, return the effective config as seen from that directory (i.e., including any project layers between `cwd` and the project/repo root).
+   */
+  cwd?: string | null;
+  includeLayers?: boolean;
+};
+
+export type ConfigReadResponse = {
+  config: Config;
+  layers?: Array<ConfigLayer> | null;
+  origins: {
+    [key: string]: ConfigLayerMetadata;
+  };
+};
+
 /**
  * Reasoning settings interpreted by the backend for the routed model.
  */
@@ -850,6 +1042,13 @@ export type FileUpdateChange = {
   kind: PatchChangeKind;
   path: string;
 };
+
+/**
+ * Backward-compatible API shape for ChatGPT workspace login restrictions.
+ */
+export type ForcedChatgptWorkspaceIds = string | Array<string>;
+
+export type ForcedLoginMethod = 'chatgpt' | 'api';
 
 export type FunctionCallOutputBody = string | Array<FunctionCallOutputContentItem>;
 
@@ -1886,6 +2085,13 @@ export type SandboxPolicy =
       type: 'workspaceWrite';
       writableRoots?: Array<AbsolutePathBuf>;
     };
+
+export type SandboxWorkspaceWrite = {
+  exclude_slash_tmp?: boolean;
+  exclude_tmpdir_env_var?: boolean;
+  network_access?: boolean;
+  writable_roots?: Array<string>;
+};
 
 /**
  * A user-selected root that can expose one or more runtime capabilities.
@@ -3144,6 +3350,10 @@ export type ToolRequestUserInputResponse = {
   };
 };
 
+export type ToolsV2 = {
+  web_search?: WebSearchToolConfig | null;
+};
+
 export type TrustedContacts = 'check' | 'skip';
 
 export type Turn = {
@@ -3451,6 +3661,11 @@ export type UserInput =
       type: 'mention';
     };
 
+/**
+ * Controls output length/detail on GPT-5 models via the Responses API. Serialized with lowercase values to match the OpenAI API.
+ */
+export type Verbosity = 'low' | 'medium' | 'high';
+
 export type WebSearchAction =
   | {
       queries?: Array<string> | null;
@@ -3469,6 +3684,28 @@ export type WebSearchAction =
   | {
       type: 'other';
     };
+
+export type WebSearchContextSize = 'low' | 'medium' | 'high';
+
+export type WebSearchLocation = {
+  city?: string | null;
+  country?: string | null;
+  region?: string | null;
+  timezone?: string | null;
+};
+
+export type WebSearchMode = 'disabled' | 'cached' | 'indexed' | 'live';
+
+/**
+ * Provider preference selected by the resolved model catalog entry.
+ */
+export type WebSearchProvider = 'standalone' | 'search_mcp';
+
+export type WebSearchToolConfig = {
+  allowed_domains?: Array<string> | null;
+  context_size?: WebSearchContextSize | null;
+  location?: WebSearchLocation | null;
+};
 
 export type WorkspaceRouting = {
   accountRoutingOverride: AccountRoutingOverride;

@@ -1,7 +1,9 @@
 // Key sequences of keybindings, as the hub's backend/kernel/config/keybindings writes
 // them: strokes separated by spaces ("ctrl+b c"), each modifiers and a key
 // joined by "+", canonically in the order cmd, ctrl, alt, shift with keys
-// named after the US layout's unshifted keys ("?" is "shift+slash").
+// named after the US layout's unshifted keys ("?" is "shift+slash"). A
+// modifier alone is a gesture, for commands held down (push-to-talk): "alt"
+// is Option/Alt held alone, "alt alt" it tapped twice.
 // backend/kernel/config/keybindings does the same; spec/vectors/keys holds the vectors
 // both are tested with. Shared by the page and the desktop
 // app's shell, whose menu shows the keys (desktop/src/menu.ts).
@@ -22,7 +24,7 @@ export interface Stroke {
 
 export const MAX_STROKES = 4;
 
-/** Why a key sequence was refused: empty, modifier, key, repeat, typing, length. */
+/** Why a key sequence was refused: empty, modifier, key, repeat, typing, length, gesture. */
 export class KeyError extends Error {
   constructor(
     readonly code: string,
@@ -116,8 +118,41 @@ export function isKeyName(name: string): boolean {
   return plainKey.test(name) || Object.hasOwn(named, name);
 }
 
+export type Modifier = 'cmd' | 'ctrl' | 'alt' | 'shift';
+
+/** A modifier is held ("alt") once it has been down alone this long. */
+export const GESTURE_HOLD_MS = 220;
+/** A tap of a modifier: down alone for less than this. */
+export const GESTURE_TAP_MS = 300;
+/** Tapped twice ("alt alt"): the second press at most this long after the
+ * first tap was let go. */
+export const GESTURE_DOUBLE_MS = 400;
+
+/** A modifier gesture: the modifier held alone, or tapped twice. */
+export interface Gesture {
+  modifier: Modifier;
+  double: boolean;
+}
+
+const MODIFIERS: ReadonlySet<string> = new Set<Modifier>(['cmd', 'ctrl', 'alt', 'shift']);
+
+/** The gesture a canonical key sequence is ("alt", "alt alt"), or undefined
+ * for keys. */
+export function gestureOf(seq: string): Gesture | undefined {
+  const [first, second] = seq.split(' ');
+  if (!MODIFIERS.has(first)) return undefined;
+  return { modifier: first as Modifier, double: second !== undefined };
+}
+
+/** The modifier a key event's key is ("Alt" is alt), or undefined. */
+export function modifierOfKey(key: string): Modifier | undefined {
+  return ({ Meta: 'cmd', Control: 'ctrl', Alt: 'alt', Shift: 'shift' } as Record<string, Modifier>)[key];
+}
+
 function parseStroke(text: string): Stroke {
   const lower = text.toLowerCase();
+  // A modifier alone (a gesture's stroke).
+  if (Object.hasOwn(modifierNames, lower)) return { cmd: false, ctrl: false, alt: false, shift: false, key: modifierNames[lower] };
   let parts: string[];
   if (lower === '+') parts = ['+'];
   else if (lower.endsWith('++')) parts = [...lower.slice(0, -2).split('+'), '+'];
@@ -143,12 +178,19 @@ function parseStroke(text: string): Stroke {
 }
 
 /** Reads a key sequence. The first stroke must hold cmd, ctrl or alt (or be
- * a function key), so a binding never takes a key that types text. */
+ * a function key), so a binding never takes a key that types text. A
+ * modifier alone is a gesture: once ("alt", held) or twice ("alt alt",
+ * tapped twice), with no other stroke. */
 export function parseKeys(text: string): Stroke[] {
   const fields = text.split(/\s+/).filter(Boolean);
   if (fields.length === 0) throw new KeyError('empty');
   if (fields.length > MAX_STROKES) throw new KeyError('length');
   const seq = fields.map(parseStroke);
+  const alone = seq.filter((s) => MODIFIERS.has(s.key)).length;
+  if (alone > 0) {
+    if (seq.length === 1 || (seq.length === 2 && alone === 2 && seq[0].key === seq[1].key)) return seq;
+    throw new KeyError('gesture', seq.map(strokeString).join(' '));
+  }
   const first = seq[0];
   if (!first.cmd && !first.ctrl && !first.alt && !functionKey.test(first.key)) throw new KeyError('typing', strokeString(first));
   return seq;
@@ -269,7 +311,9 @@ const pcMods: [string, string][] = [
 /** How a key sequence is shown to the user: as macOS menus show keys
  * ("⇧⌘P", "⌥⌘←") on macOS, else as Windows and Linux do ("Ctrl+Shift+P").
  * A shifted punctuation key shows the character it types ("⌘}", "Ctrl+?");
- * the strokes of a chord are separated by a space. */
+ * the strokes of a chord are separated by a space, a modifier alone is its
+ * symbol or name ("⌥ ⌥", "Alt"; keymap.ts bindingLabel says held or
+ * tapped twice). */
 export function keyLabel(seq: string, mac = isMac): string {
   return seq
     .split(' ')
@@ -277,6 +321,8 @@ export function keyLabel(seq: string, mac = isMac): string {
     .map((stroke) => {
       const parts = stroke.split('+');
       const name = parts.pop()!;
+      const alone = (mac ? macMods : pcMods).find(([m]) => !parts.length && m === name);
+      if (alone) return alone[1];
       const shifted = parts.includes('shift') ? shiftedChar(name) : undefined;
       const mods = shifted ? parts.filter((p) => p !== 'shift') : parts;
       const key =

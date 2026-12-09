@@ -19,9 +19,11 @@ import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import type { TerminalLeaf } from '../../term/layout';
 import { isLive, type TerminalRecord } from '../../term/protocol';
+import { Spinner } from '../../ui';
 import type { HeaderActionsComponent } from '../api';
-import { importSession } from '../chat/imports';
+import { ChatImportService, resolveService, serviceRegistry } from '../platform';
 import { usePluginOn } from '../registry';
+import { activeChatTarget, switchActiveCliToChat } from './switchToChat';
 
 /** The agent's kind and session a terminal's pane can continue in a chat:
  * the leaf's, when its kind has chats and the session is a session id,
@@ -37,9 +39,10 @@ export function chatTarget(leaf: TerminalLeaf, record: TerminalRecord | undefine
  * chat that has it already, else a new one in the directory the terminal
  * is in (where the agent ran), in a new tab of the terminal's workspace
  * (importSession). */
-export function continueInChat(m: string, terminal: string, target: { kind: string; session: string }): Promise<string | undefined> {
+export async function continueInChat(m: string, terminal: string, target: { kind: string; session: string }): Promise<string | undefined> {
   const cwd = terms.directory(m, terminal) ?? useStore.getState().machines[m]?.info?.home ?? '';
-  return importSession(m, { ...target, cwd }, terminal);
+  const chatImport = serviceRegistry.get(ChatImportService) ?? (await resolveService(ChatImportService));
+  return chatImport?.importSession(m, { ...target, cwd }, terminal);
 }
 
 export const ContinueInChat: HeaderActionsComponent = ({ m, terminal, leaf }) => {
@@ -47,23 +50,28 @@ export const ContinueInChat: HeaderActionsComponent = ({ m, terminal, leaf }) =>
   const viewOnly = useStore((s) => s.viewOnly);
   const chatOn = usePluginOn('chat');
   const [busy, setBusy] = useState(false);
-  const target = chatTarget(leaf, record);
+  const quitTarget = chatTarget(leaf, record);
+  const liveTarget = quitTarget ? undefined : activeChatTarget(record);
+  const target = quitTarget ?? liveTarget;
   if (!target || viewOnly || !chatOn) return null;
-  const label = t('agents.continueInChat');
+  const agentName = agentKind(target.kind)?.title ?? target.kind;
+  const label = liveTarget ? t('agents.switchToChat.label') : t('agents.continueInChat');
+  const title = liveTarget ? t('agents.switchToChat.title', { agent: agentName }) : t('agents.continueInChat.title', { agent: agentName });
   return (
     <button
       type="button"
-      className="agents-continue"
+      data-agents-continue=""
       aria-label={label}
-      title={t('agents.continueInChat.title', { agent: agentKind(target.kind)?.title ?? target.kind })}
+      title={title}
       disabled={busy}
       tabIndex={-1}
       onClick={() => {
         setBusy(true);
-        void continueInChat(m, terminal, target).finally(() => setBusy(false));
+        const run = liveTarget ? switchActiveCliToChat(m, terminal, liveTarget) : continueInChat(m, terminal, target);
+        void run.finally(() => setBusy(false));
       }}
     >
-      <MessagesSquare aria-hidden />
+      {busy ? <Spinner /> : <MessagesSquare aria-hidden />}
     </button>
   );
 };

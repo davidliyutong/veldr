@@ -4,9 +4,10 @@
 // keymap.ts looks both up. The app imports this module at its start
 // (App.tsx), which defines the table.
 
-import { actions, attentionList, current, spotOpen } from './actions';
+import { actions, attentionList, current, placeOpen } from './actions';
 import { hasClosed } from './closedPanes';
 import { closeDetachedWindow, DETACHED_ALLOWED_COMMANDS, detachedRecordForTab, isDetachedWindow, useDetachedTabs } from './detachedWindow';
+import { activeFindMatch, type ActiveFindMatch, type FindTarget } from './findTarget';
 import { fullDiskAccessAvailable, openFullDiskAccess } from './fullDiskAccess';
 import { defineCommands } from './keymap';
 import { openPaneMenu } from './menus';
@@ -14,8 +15,10 @@ import { canGo } from './paneHistory';
 import type { CommandDef } from './plugins/api';
 import { activePanels } from './plugins/registry';
 import { railPool, sidebarPanel } from './railPool';
+import { singleLineSeedWithin } from './selectionActions';
 import { paneHandle } from './state/panes';
 import { useStore } from './state/store';
+import { closeSelectedTabs, hasMultiSelectedTabs } from './state/tabSelection';
 import * as L from './term/layout';
 import { findStep, openFind, useFind } from './vt/find';
 import { currentZoom, zoom, zoomAvailable, ZOOM_LEVELS } from './zoom';
@@ -118,13 +121,41 @@ const withTab = (fn: (m: string, ws: string, index: number) => void) => () => {
   if (c) fn(c.m, c.ws, c.index);
 };
 
-/** The next or previous match of the open search, or the search opened in
- * the focused terminal. */
-const find = (forward: boolean) => () => {
-  const c = focused();
-  if (useFind.getState().terminal) findStep(forward);
-  else if (c?.terminal) openFind(c.m, c.terminal);
+/** Synthesizes a FindTarget for the focused terminal when no registered
+ * surface owns Find right now. */
+function terminalFindTarget(): FindTarget | undefined {
+  if (!hasTerminal()) return undefined;
+  return {
+    id: 'terminal',
+    isActive: hasTerminal,
+    open(seed?: string) {
+      const c = focused();
+      if (!c?.terminal) return;
+      const h = paneHandle(c.m, c.terminal);
+      if (h) h.openFind();
+      else openFind(c.m, c.terminal, seed);
+    },
+    next() {
+      const c = focused();
+      if (useFind.getState().terminal) findStep(true);
+      else if (c?.terminal) openFind(c.m, c.terminal);
+    },
+    previous() {
+      const c = focused();
+      if (useFind.getState().terminal) findStep(false);
+      else if (c?.terminal) openFind(c.m, c.terminal);
+    },
+  };
+}
+
+const resolveFindMatch = (): ActiveFindMatch | undefined => {
+  const active = activeFindMatch();
+  if (active) return active;
+  const term = terminalFindTarget();
+  return term ? { target: term, container: null } : undefined;
 };
+
+const resolveFind = (): FindTarget | undefined => resolveFindMatch()?.target;
 
 /** tab.select1 to tab.select9; the ninth is the last tab, as in browsers
  * (the settings tab, when open). */
@@ -219,6 +250,8 @@ export const commands: Record<string, CommandDef> = {
   'tab.previous': { enabled: () => barTabCount() > 1, run: () => stepTab(-1) },
   'tab.close': {
     // The settings tab shown closes, for viewers too: it is this page's own.
+    // When multiple tabs are selected together in the current workspace, close
+    // the entire selection at once (with one Undo entry).
     enabled: () => settingsShown() || (changes() && hasTab()),
     run() {
       if (isDetachedWindow()) {
@@ -227,7 +260,24 @@ export const commands: Record<string, CommandDef> = {
       }
       if (settingsShown()) return store().openSettings(false);
       const c = actions.currentTab();
-      if (c) void actions.closeTab(c.m, c.ws, c.index);
+      if (!c) return;
+      if (hasMultiSelectedTabs(c.m, c.ws)) {
+        void closeSelectedTabs(c.m, c.ws);
+        return;
+      }
+      void actions.closeTab(c.m, c.ws, c.index);
+    },
+  },
+  'tab.closeSelected': {
+    enabled() {
+      if (isDetachedWindow() || settingsShown() || !changes()) return false;
+      const c = actions.currentTab();
+      return !!c && hasMultiSelectedTabs(c.m, c.ws);
+    },
+    run() {
+      if (isDetachedWindow() || settingsShown()) return;
+      const c = actions.currentTab();
+      if (c && hasMultiSelectedTabs(c.m, c.ws)) void closeSelectedTabs(c.m, c.ws);
     },
   },
   'tab.closeOthers': {
@@ -281,7 +331,7 @@ export const commands: Record<string, CommandDef> = {
     },
   },
   'pane.leave': {
-    enabled: hasPane,
+    enabled: () => hasPane() || (typeof document !== 'undefined' && !!document.activeElement?.closest?.('.pane, .pane-header')),
     run() {
       const active = document.activeElement as HTMLElement | null;
       const header = active?.closest<HTMLElement>('.pane-header');
@@ -293,7 +343,7 @@ export const commands: Record<string, CommandDef> = {
           return;
         }
       }
-      const paneEl = active?.closest<HTMLElement>('.pane');
+      const paneEl = active?.closest<HTMLElement>('.pane:not(.kept)');
       const paneHeader = paneEl?.querySelector<HTMLElement>('.pane-header');
       if (paneHeader && active !== paneHeader) {
         paneHeader.focus({ preventScroll: true });
@@ -359,22 +409,29 @@ export const commands: Record<string, CommandDef> = {
   'pane.focusDown': { enabled: () => paneCount() > 1, run: () => actions.focusDirection('down') },
   'pane.focusNext': { enabled: () => paneCount() > 1, run: () => actions.cyclePane(1) },
   'pane.focusPrevious': { enabled: () => paneCount() > 1, run: () => actions.cyclePane(-1) },
-  'pane.back': { enabled: () => canGo(-1, spotOpen), run: () => actions.goPane(-1) },
-  'pane.forward': { enabled: () => canGo(1, spotOpen), run: () => actions.goPane(1) },
+  'pane.back': { enabled: () => canGo(-1, placeOpen), run: () => actions.goPane(-1) },
+  'pane.forward': { enabled: () => canGo(1, placeOpen), run: () => actions.goPane(1) },
   'pane.undoClose': { enabled: () => changes() && hasClosed(), run: () => actions.undoClose() },
 
   'find.open': {
-    enabled: hasTerminal,
+    enabled: () => !!resolveFind(),
     run() {
-      const c = focused();
-      if (!c?.terminal) return;
-      const h = paneHandle(c.m, c.terminal);
-      if (h) h.openFind();
-      else openFind(c.m, c.terminal);
+      const match = resolveFindMatch();
+      match?.target.open(singleLineSeedWithin(match.container));
     },
   },
-  'find.next': { enabled: hasTerminal, run: find(true) },
-  'find.previous': { enabled: hasTerminal, run: find(false) },
+  'find.next': {
+    enabled: () => !!resolveFind()?.next,
+    run() {
+      resolveFind()?.next?.();
+    },
+  },
+  'find.previous': {
+    enabled: () => !!resolveFind()?.previous,
+    run() {
+      resolveFind()?.previous?.();
+    },
+  },
 };
 
 // Gate main-window-only commands so shortcuts, menu commands or palette calls

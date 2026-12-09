@@ -2,6 +2,8 @@
 // parameters of its threads and turns, and its configuration options (the
 // models model/list offers, their efforts, the modes).
 import * as chat from '#shared/proto/chatproto/index.ts';
+import type { McpServer } from '../adapter.ts';
+import { isObj } from './mapping.ts';
 import { Mode, MODES, type Capabilities, type ConfigOption, type ModelOption, type SlashCommand } from '#shared/proto/chatproto/index.ts';
 import type {
   AskForApproval,
@@ -95,11 +97,67 @@ export function turnParams(thread: string, cwd: string, clientMessage: string, i
   return p;
 }
 
+/** The configuration overrides that give a thread the session's own MCP
+ * servers (StartParams.mcpServers): a key of its own each
+ * (mcp_servers.<name>), so that the user's servers stay. Overrides go with
+ * the request: nothing is written to ~/.codex/config.toml. */
+export function mcpConfig(servers: readonly McpServer[]): Record<string, unknown> | undefined {
+  if (servers.length === 0) return undefined;
+  return Object.fromEntries(
+    servers.map((s) => [
+      `mcp_servers.${s.name}`,
+      {
+        command: s.command,
+        args: [...s.args],
+        ...(Object.keys(s.env).length > 0 ? { env: { ...s.env } } : {}),
+        ...(s.toolTimeoutSec ? { tool_timeout_sec: s.toolTimeoutSec } : {}),
+        ...(s.startupTimeoutSec ? { startup_timeout_sec: s.startupTimeoutSec } : {}),
+      },
+    ]),
+  );
+}
+
+/** The overrides that keep the MCP servers of the user's configuration
+ * named off for a thread (mcp_servers.<name>.enabled), as a side chat's:
+ * by request, nothing written to ~/.codex/config.toml. */
+export function mcpOffConfig(names: readonly string[]): Record<string, unknown> | undefined {
+  if (names.length === 0) return undefined;
+  return Object.fromEntries(names.map((n) => [`mcp_servers.${n}.enabled`, false]));
+}
+
+/** The names of the MCP servers config/read's answer says the user's
+ * configuration has, but those of own (the session's own). */
+export function userMcpNames(res: unknown, own: readonly McpServer[] = []): string[] {
+  const servers = isObj(res) && isObj(res.config) && isObj(res.config.mcp_servers) ? res.config.mcp_servers : {};
+  const mine = new Set(own.map((s) => s.name));
+  return Object.keys(servers).filter((n) => !mine.has(n) && /^[A-Za-z0-9_-]{1,64}$/.test(n));
+}
+
 /** thread/start's parameters (resume "") or thread/resume's: always
- * read-only, asking the user (the real policy goes with each turn). */
-export function threadParams(resume: '', cwd: string, model: string): ThreadStartParams;
-export function threadParams(resume: string, cwd: string, model: string): ThreadResumeParams;
-export function threadParams(resume: string, cwd: string, model: string): ThreadStartParams | ThreadResumeParams {
+ * read-only, asking the user (the real policy goes with each turn), with
+ * the session's own MCP servers, and those of the user's named in off
+ * kept off. */
+export function threadParams(
+  resume: '',
+  cwd: string,
+  model: string,
+  mcp?: readonly McpServer[],
+  off?: readonly string[],
+): ThreadStartParams;
+export function threadParams(
+  resume: string,
+  cwd: string,
+  model: string,
+  mcp?: readonly McpServer[],
+  off?: readonly string[],
+): ThreadResumeParams;
+export function threadParams(
+  resume: string,
+  cwd: string,
+  model: string,
+  mcp: readonly McpServer[] = [],
+  off: readonly string[] = [],
+): ThreadStartParams | ThreadResumeParams {
   const p: ThreadStartParams & Partial<ThreadResumeParams> = {
     cwd,
     approvalPolicy: 'on-request',
@@ -107,6 +165,8 @@ export function threadParams(resume: string, cwd: string, model: string): Thread
     sandbox: 'read-only',
   };
   if (model !== '') p.model = model;
+  const config = { ...mcpOffConfig(off), ...mcpConfig(mcp) };
+  if (Object.keys(config).length > 0) p.config = config;
   if (resume !== '') return { ...p, threadId: resume, excludeTurns: true } satisfies ThreadResumeParams;
   return p;
 }
@@ -199,14 +259,14 @@ export class Models {
       options: [],
     };
     for (const m of this.list) {
-      model.options!.push({
+      model.options.push({
         value: Models.slug(m),
         name: m.displayName || Models.slug(m),
         ...(m.description ? { description: m.description } : {}),
       });
     }
-    if (st.model !== '' && !this.find(st.model)) model.options!.push({ value: st.model, name: st.model });
-    if (model.options!.length > 0) out.push(model);
+    if (st.model !== '' && !this.find(st.model)) model.options.push({ value: st.model, name: st.model });
+    if (model.options.length > 0) out.push(model);
     const efforts = this.efforts(st.model) ?? [];
     if (efforts.length > 0) {
       out.push({

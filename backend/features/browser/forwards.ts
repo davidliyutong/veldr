@@ -7,16 +7,33 @@
 //
 // The listeners are on loopback only and exist only while their forward
 // does: the Forwards own them, and a forward ends when it is stopped,
-// unused for the idle time (reap), its machine removed, the feature
-// turned off, its listener failed for good, or the Forwards closed (the
-// hub stopped); its connections end with it. At most maxForwards
-// forwards, maxConns connections each.
+// unused for the idle time (auto forwards only: manual forwards are exempt
+// from browser.forwardIdle), its machine removed, the feature turned off,
+// its listener failed for good, or the Forwards closed (the hub stopped);
+// its connections end with it. At most maxForwards forwards, maxConns
+// connections each.
+//
+// A manual forward is kept (ForwardStore: the machine, its port, the local
+// port it has, its label, when it was made and the machine's target then)
+// and made again by restore: when the hub starts, when the feature is
+// turned on again, and after its listener failed. It is made on the local
+// port it had and no other, for the machine of that id only while its
+// target is the one kept. One that cannot be made stays listed
+// (unrestored) with why, is tried again after retryDelaysMs, a bounded
+// number of times, and again when its machine connects (retry) or the user
+// asks. Its record goes when it is stopped, its machine removed, or it
+// becomes an auto forward, which is never kept: it ends when unused.
 import { createServer, type AddressInfo, type Server, type Socket } from 'node:net';
 import type { Readable, Writable } from 'node:stream';
-import { formatRFC3339 } from '#shared/lib/gotime.ts';
+import { formatRFC3339 } from '#shared/lib/times.ts';
 import type { Logger } from '#shared/lib/log.ts';
-import { other } from '#shared/host/loopback.ts';
+import { inUse, other } from '#shared/host/loopback.ts';
 import { Fail } from '#kernel/fail.ts';
+
+/** Whether a forward expires when idle ('auto') or stays until explicitly
+ * stopped, its machine removed, the plugin disabled, or the hub exits
+ * ('manual'). */
+export type ForwardMode = 'auto' | 'manual';
 
 /** A forward as clients see it: port on machine m is reachable on the hub
  * host's loopback port local. */
@@ -24,9 +41,65 @@ export interface Forward {
   m: string;
   port: number;
   local: number;
-  /** RFC 3339, as Go's time.Time. */
+  mode: ForwardMode;
+  label?: string;
+  /** RFC 3339, in UTC. */
   created: string;
   connections: number;
+}
+
+/** A forward as it is kept: what makes it again. */
+export interface SavedForward {
+  m: string;
+  port: number;
+  /** The local port it had, the only one it is made on again. */
+  local: number;
+  label?: string;
+  /** RFC 3339, in UTC. */
+  created: string;
+  /** The machine's target when the forward was kept: a machine of the
+   * same id with another target is another machine. */
+  target: string;
+  /** The machine's ssh host keys' fingerprints when it was kept (its
+   * node's Info.host_keys): a machine none of whose keys is among them is
+   * another machine behind the same target. Absent when they were not
+   * known (a node of an earlier release, a forward kept before). */
+  hostKeys?: string[];
+}
+
+/** Where the manual forwards are kept (saved.ts: the hub's database). */
+export interface ForwardStore {
+  list(): SavedForward[];
+  put(f: SavedForward): void;
+  remove(m: string, port: number): void;
+  removeMachine(m: string): void;
+}
+
+/** A kept forward that is not made: why, and whether it is tried again by
+ * itself. */
+export interface Unrestored {
+  m: string;
+  port: number;
+  local: number;
+  mode: ForwardMode;
+  label?: string;
+  created: string;
+  /** port_in_use, listen, too_many, unknown_machine, machine_changed; ""
+   * before the first try ended. */
+  error: string;
+  detail?: string;
+  attempts: number;
+  retrying: boolean;
+}
+
+/** When a kept forward that could not be made is tried again, after each
+ * failure in turn; then it waits for its machine to connect or the user. */
+export const RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000, 15_000, 30_000, 60_000, 120_000];
+
+/** Identifies a forward that was explicitly stopped. */
+export interface StoppedForward {
+  m: string;
+  port: number;
 }
 
 /** A connection to a machine's port: what its agent sends comes from
@@ -39,6 +112,32 @@ export interface Dialed {
 
 export const MAX_FORWARDS = 32;
 export const MAX_CONNS = 128;
+export const MAX_LABEL_LEN = 64;
+/** Where a privileged port (below 1024) is forwarded when free: 80 on 10080. */
+export const PRIVILEGED_OFFSET = 10_000;
+
+/** Strips control and format characters, trims whitespace, and caps at
+ * MAX_LABEL_LEN code points. Empty strings normalize to undefined. */
+export function sanitizeLabel(raw: string | null | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.replace(/[\p{Cc}\p{Cf}]/gu, '').trim();
+  if (!cleaned) return undefined;
+  return Array.from(cleaned).slice(0, MAX_LABEL_LEN).join('');
+}
+
+/** The local port a forward of port tries first: the same number, a
+ * privileged one PRIVILEGED_OFFSET above it; 0 when it is no port. */
+export function preferredLocal(port: number): number {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return 0;
+  return port >= 1024 ? port : port + PRIVILEGED_OFFSET;
+}
+
+export interface ListenLoopbackOptions {
+  /** When true, bind pref strictly (must be 1024..65535) and fail with
+   * 409 port_in_use if either loopback address is occupied instead of
+   * falling back to an ephemeral port. */
+  strict?: boolean;
+}
 
 export interface ForwardsOptions {
   /** Connects to port of machine m through its agent; the connection ends
@@ -51,7 +150,29 @@ export interface ForwardsOptions {
   /** How often at most the bytes a forward carries are noted as a use. */
   useEveryMs?: number;
   /** Listens on the hub host's loopback (listenLoopback). */
-  listen?: (pref: number) => Promise<Listening>;
+  listen?: (pref: number, opts?: ListenLoopbackOptions) => Promise<Listening>;
+  /** Called whenever forwards change; stopped is set only when forwards
+   * were explicitly stopped via stop(). */
+  onChange?: (rev: number, stopped?: StoppedForward[]) => void;
+  /** Keeps the manual forwards; without it nothing is kept. */
+  store?: ForwardStore;
+  /** The target of machine m as it is now; undefined for a machine that
+   * is not there or needs no forward. A kept forward is made again only
+   * while it is the target kept with it. */
+  identity?: (m: string) => string | undefined;
+  /** The fingerprints of machine m's ssh host keys as its node tells them
+   * now; undefined while unknown. */
+  hostKeys?: (m: string) => string[] | undefined;
+  /** RETRY_DELAYS_MS. */
+  retryDelaysMs?: readonly number[];
+  /** A kept forward was made again. */
+  onRestored?: (f: Forward) => void;
+}
+
+export interface ForwardChangeOptions {
+  local?: number;
+  label?: string | null;
+  mode?: ForwardMode;
 }
 
 export interface Listening {
@@ -73,25 +194,42 @@ function listenOn(host: string, port: number): Promise<Server> {
 
 /** Listens on the hub host's loopback, on port pref when it is free (so
  * the page's address is the one the service expects), else on one the
- * system picks. The same port is taken on ::1, where "localhost" may lead
- * first: a port whose ::1 side another program holds, or that cannot be
- * taken for any other reason, is not used, since a browser could then
- * reach another program in the forward's stead. Only a host without IPv6
- * loopback listens on 127.0.0.1 alone. Ports below 1024 are the system's
- * to give: never asked for. */
-export async function listenLoopback(pref: number): Promise<Listening> {
-  const attempt = async (port: number): Promise<Listening> => {
-    const l4 = await listenOn('127.0.0.1', port);
+ * system picks (unless strict is true, in which case an occupied port
+ * fails with 409 port_in_use). The same port is taken on ::1, where
+ * "localhost" may lead first: a port whose ::1 side another program holds,
+ * or that cannot be taken for any other reason, is not used, since a
+ * browser could then reach another program in the forward's stead. Only a
+ * host without IPv6 loopback listens on 127.0.0.1 alone. Ports below 1024
+ * are the system's to give: never asked for; such a port is tried at
+ * PRIVILEGED_OFFSET above it first (80 on 10080), a number the user can
+ * tell it by. */
+export async function listenLoopback(pref: number, opts?: ListenLoopbackOptions): Promise<Listening> {
+  const attempt = async (port: number, strict: boolean): Promise<Listening> => {
+    let l4: Server;
+    try {
+      l4 = await listenOn('127.0.0.1', port);
+    } catch (e) {
+      if (strict && inUse(e)) throw new Fail('port_in_use', 409, `local port ${port} is already in use`);
+      throw e;
+    }
     const local = (l4.address() as AddressInfo).port;
     const o = await other(l4.address(), listenOn);
     if (o.other) return { servers: [l4, o.other], local };
     if (o.owned) return { servers: [l4], local };
     l4.close();
+    if (strict && inUse(o.err)) throw new Fail('port_in_use', 409, `local port ${port} is already in use`);
     throw o.err ?? new Error("the other loopback address of the port is not this program's");
   };
-  if (pref >= 1024) {
+  if (opts?.strict) {
+    if (!Number.isInteger(pref) || pref < 1024 || pref > 65535) {
+      throw new Fail('bad_request', 400, 'local port must be 1024 to 65535');
+    }
+    return attempt(pref, true);
+  }
+  const first = preferredLocal(pref);
+  if (first) {
     try {
-      return await attempt(pref);
+      return await attempt(first, false);
     } catch {
       // another port
     }
@@ -99,7 +237,7 @@ export async function listenLoopback(pref: number): Promise<Listening> {
   let err: unknown;
   for (let i = 0; i < 5; i++) {
     try {
-      return await attempt(0);
+      return await attempt(0, false);
     } catch (e) {
       err = e;
     }
@@ -121,6 +259,8 @@ class Entry {
   readonly local: number;
   readonly servers: Server[];
   readonly created: Date;
+  mode: ForwardMode;
+  label?: string;
   /** When the forward was last used (ms). */
   used: number;
   conns = 0;
@@ -128,17 +268,27 @@ class Entry {
   /** Ends with the forward: its dials and connections end with it. */
   readonly ac = new AbortController();
 
-  constructor(m: string, port: number, l: Listening, now: number) {
+  constructor(m: string, port: number, l: Listening, now: number, o: { mode: ForwardMode; label?: string; created?: Date }) {
     this.m = m;
     this.port = port;
     this.local = l.local;
     this.servers = l.servers;
-    this.created = new Date(now);
+    this.mode = o.mode;
+    this.label = o.label;
+    this.created = o.created ?? new Date(now);
     this.used = now;
   }
 
   public(): Forward {
-    return { m: this.m, port: this.port, local: this.local, created: formatRFC3339(this.created), connections: this.conns };
+    return {
+      m: this.m,
+      port: this.port,
+      local: this.local,
+      mode: this.mode,
+      ...(this.label ? { label: this.label } : {}),
+      created: formatRFC3339(this.created),
+      connections: this.conns,
+    };
   }
 
   /** Ends the listeners and the connections. */
@@ -154,8 +304,26 @@ const key = (m: string, port: number) => `${m}\n${port}`;
 interface PendingForward {
   m: string;
   port: number;
+  mode: ForwardMode;
   cancel: AbortController;
   result: Promise<Entry>;
+}
+
+/** A kept forward that is not made. */
+interface Waiting {
+  rec: SavedForward;
+  error: string;
+  detail?: string;
+  attempts: number;
+  busy: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+interface PendingRebind {
+  m: string;
+  port: number;
+  cancel: AbortController;
+  done: Promise<void>;
 }
 
 export class Forwards {
@@ -164,6 +332,11 @@ export class Forwards {
   private readonly entries = new Map<string, Entry>();
   /** Forwards being made: a second ask waits for the first. */
   private readonly making = new Map<string, PendingForward>();
+  /** Forwards currently rebinding their local port: concurrent ops wait. */
+  private readonly rebinding = new Map<string, PendingRebind>();
+  /** Kept forwards that are not made, by key. */
+  private readonly waiting = new Map<string, Waiting>();
+  private _rev = 0;
   private closed = false;
 
   constructor(o: ForwardsOptions) {
@@ -171,28 +344,317 @@ export class Forwards {
     this.now = o.now ?? Date.now;
   }
 
+  /** Monotonically increasing revision of the forwards table. */
+  get rev(): number {
+    return this._rev;
+  }
+
+  private notify(stopped?: StoppedForward[]): void {
+    this._rev++;
+    this.o.onChange?.(this._rev, stopped?.length ? stopped : undefined);
+  }
+
   /** The forward of port on machine m, made if there is none yet; it counts
-   * as a use. Fails too_many beyond maxForwards, listen when no port can
-   * be taken. */
-  async ensure(m: string, port: number): Promise<Forward> {
+   * as a use. Fails too_many beyond maxForwards, port_in_use (409) when a
+   * requested local port is occupied, listen when no port can be taken. */
+  async ensure(m: string, port: number, opts: ForwardChangeOptions = {}): Promise<Forward> {
     const k = key(m, port);
-    // One forward per port: a second ask waits for the one being made, and
-    // makes it itself only when that failed.
-    for (let pending = this.making.get(k); pending; pending = this.making.get(k)) {
-      await pending.result.catch(() => undefined);
-      if (pending.cancel.signal.aborted) throw new Fail('listen', 400, 'the forward was stopped');
+    // One forward per port: a second ask waits for the one being made or
+    // rebinding, without yielding a microtask when nothing is in flight so
+    // making.set runs synchronously for the first caller.
+    while (this.making.has(k) || this.rebinding.has(k)) {
+      const pending = this.making.get(k);
+      if (pending) {
+        await pending.result.catch(() => undefined);
+        if (pending.cancel.signal.aborted) throw new Fail('listen', 400, 'the forward was stopped');
+        continue;
+      }
+      const rebind = this.rebinding.get(k);
+      if (rebind) await rebind.done.catch(() => undefined);
     }
     const have = this.entries.get(k);
     if (have) {
+      const hasMutation = opts.local !== undefined || 'label' in opts || opts.mode !== undefined;
+      if (hasMutation) return this.updateExisting(k, have, opts);
       have.used = this.now();
       return have.public();
     }
+    const kept = this.waiting.get(k);
+    if (kept) return this.revive(k, kept, opts);
+    return this.createNew(m, port, {
+      local: opts.local,
+      label: 'label' in opts ? sanitizeLabel(opts.label) : undefined,
+      mode: opts.mode ?? 'auto',
+    });
+  }
+
+  /** Creates or updates the forward of port on machine m (PUT semantics).
+   * When creating without mode, defaults to 'manual'; when updating an
+   * existing forward without mode, keeps its current mode. Changing local
+   * binds the new port strictly first, swaps on success, and preserves the
+   * existing forward unchanged on failure (409 port_in_use). */
+  async set(m: string, port: number, opts: ForwardChangeOptions = {}): Promise<Forward> {
+    const k = key(m, port);
+    while (this.making.has(k) || this.rebinding.has(k)) {
+      const pending = this.making.get(k);
+      if (pending) {
+        await pending.result.catch(() => undefined);
+        if (pending.cancel.signal.aborted) throw new Fail('listen', 400, 'the forward was stopped');
+        continue;
+      }
+      const rebind = this.rebinding.get(k);
+      if (rebind) await rebind.done.catch(() => undefined);
+    }
+    const have = this.entries.get(k);
+    if (have) return this.updateExisting(k, have, opts);
+    const kept = this.waiting.get(k);
+    if (kept) return this.revive(k, kept, opts);
+    return this.createNew(m, port, {
+      local: opts.local,
+      label: 'label' in opts ? sanitizeLabel(opts.label) : undefined,
+      mode: opts.mode ?? 'manual',
+    });
+  }
+
+  // ---- Kept forwards ----
+
+  private stored(what: string, fn: (s: ForwardStore) => void): void {
+    if (!this.o.store) return;
+    try {
+      fn(this.o.store);
+    } catch (e) {
+      this.o.logger(`browser: ${what}: ${(e as Error).message}`);
+    }
+  }
+
+  /** Keeps a manual forward as it is now; an auto forward is not kept. */
+  private save(f: Entry): void {
+    this.stored('keeping a forward', (s) => {
+      if (f.mode !== 'manual') return s.remove(f.m, f.port);
+      s.put({
+        m: f.m,
+        port: f.port,
+        local: f.local,
+        ...(f.label ? { label: f.label } : {}),
+        created: formatRFC3339(f.created),
+        target: this.o.identity?.(f.m) ?? '',
+        ...this.keysOf(f.m),
+      });
+    });
+  }
+
+  /** The host keys a record keeps of machine m, while they are known. */
+  private keysOf(m: string): { hostKeys?: string[] } {
+    const keys = this.o.hostKeys?.(m);
+    return keys?.length ? { hostKeys: keys } : {};
+  }
+
+  private dropWaiting(k: string): boolean {
+    const w = this.waiting.get(k);
+    if (!w) return false;
+    clearTimeout(w.timer);
+    this.waiting.delete(k);
+    return true;
+  }
+
+  /** Makes again the kept forwards that are neither made nor waiting. */
+  restore(): void {
+    if (this.closed || !this.o.store) return;
+    let recs: SavedForward[] = [];
+    this.stored('reading the kept forwards', (s) => {
+      recs = s.list();
+    });
+    for (const rec of recs) {
+      const k = key(rec.m, rec.port);
+      if (this.entries.has(k) || this.making.has(k) || this.waiting.has(k)) continue;
+      this.waiting.set(k, { rec, error: '', attempts: 0, busy: false });
+      void this.attempt(k);
+    }
+  }
+
+  /** Tries the kept forwards of machine m that are not made once more,
+   * with their tries counted anew: the machine connected. */
+  retry(m: string): void {
+    for (const [k, w] of this.waiting) {
+      if (w.rec.m !== m || w.busy) continue;
+      w.attempts = 0;
+      void this.attempt(k);
+    }
+  }
+
+  /** The kept forwards that are not made, by machine and port. */
+  unrestored(): Unrestored[] {
+    return [...this.waiting.values()]
+      .sort((a, b) => (a.rec.m !== b.rec.m ? (a.rec.m < b.rec.m ? -1 : 1) : a.rec.port - b.rec.port))
+      .map((w) => ({
+        m: w.rec.m,
+        port: w.rec.port,
+        local: w.rec.local,
+        mode: 'manual' as const,
+        ...(w.rec.label ? { label: w.rec.label } : {}),
+        created: w.rec.created,
+        error: w.error,
+        ...(w.detail ? { detail: w.detail } : {}),
+        attempts: w.attempts,
+        retrying: w.busy || w.timer !== undefined,
+      }));
+  }
+
+  /** Why a kept forward is not for the machine of its id as it is now. */
+  private stranger(rec: SavedForward): Fail | undefined {
+    if (!this.o.identity) return undefined;
+    const now = this.o.identity(rec.m);
+    if (now === undefined) return new Fail('unknown_machine', 404, 'the machine of the forward is not there');
+    if (now !== rec.target) return new Fail('machine_changed', 409, 'the machine has another target than when the forward was kept');
+    // The same target may lead elsewhere (another address behind a name,
+    // an alias changed): with both sides' keys known, none in common is
+    // another machine. Unknown on either side, the target decides.
+    const keys = this.o.hostKeys?.(rec.m);
+    if (rec.hostKeys?.length && keys?.length && !keys.some((k) => rec.hostKeys!.includes(k)))
+      return new Fail('machine_changed', 409, "the machine's host keys are not those it had when the forward was kept");
+    return undefined;
+  }
+
+  /** One try of a kept forward: on the local port it had, for the machine
+   * it was kept for. A failure stays with the record, which is tried again
+   * after the next delay while there is one. */
+  private async attempt(k: string): Promise<void> {
+    const w = this.waiting.get(k);
+    if (!w || w.busy || this.closed) return;
+    clearTimeout(w.timer);
+    w.timer = undefined;
+    w.busy = true;
+    let err: unknown;
+    try {
+      const not = this.stranger(w.rec);
+      if (not) throw not;
+      const created = new Date(w.rec.created);
+      const f = await this.createNew(w.rec.m, w.rec.port, {
+        local: w.rec.local,
+        label: w.rec.label,
+        mode: 'manual',
+        ...(Number.isNaN(created.getTime()) ? {} : { created }),
+      });
+      this.o.onRestored?.(f);
+      return;
+    } catch (e) {
+      err = e;
+    } finally {
+      w.busy = false;
+    }
+    // Stopped or forgotten meanwhile: nothing to note.
+    if (this.waiting.get(k) !== w || this.closed) return;
+    this.failed(w, k, err, true);
+  }
+
+  private failed(w: Waiting, k: string, err: unknown, counted: boolean): void {
+    w.error = err instanceof Fail ? err.code : 'listen';
+    w.detail = err instanceof Error ? err.message : String(err);
+    if (counted) w.attempts++;
+    const delays = this.o.retryDelaysMs ?? RETRY_DELAYS_MS;
+    // Another machine under the id is no failure that passes.
+    const delay = w.error === 'machine_changed' ? undefined : delays[w.attempts - 1];
+    clearTimeout(w.timer);
+    w.timer = undefined;
+    if (delay !== undefined) {
+      w.timer = setTimeout(() => {
+        w.timer = undefined;
+        void this.attempt(k);
+      }, delay);
+      w.timer.unref?.();
+    }
+    this.notify();
+  }
+
+  /** The user asks for a kept forward that is not made: as it was kept
+   * unless opts say otherwise, so on the local port it had. A failure
+   * stays with the record. */
+  private async revive(k: string, w: Waiting, opts: ForwardChangeOptions): Promise<Forward> {
+    clearTimeout(w.timer);
+    w.timer = undefined;
+    w.busy = true;
+    const created = new Date(w.rec.created);
+    try {
+      return await this.createNew(w.rec.m, w.rec.port, {
+        local: opts.local ?? w.rec.local,
+        label: 'label' in opts ? sanitizeLabel(opts.label) : w.rec.label,
+        mode: opts.mode ?? 'manual',
+        ...(Number.isNaN(created.getTime()) ? {} : { created }),
+      });
+    } catch (e) {
+      w.busy = false;
+      if (this.waiting.get(k) === w && !this.closed) this.failed(w, k, e, false);
+      throw e;
+    } finally {
+      w.busy = false;
+    }
+  }
+
+  private async bind(pref: number, strict: boolean): Promise<Listening> {
+    if (strict && (!Number.isInteger(pref) || pref < 1024 || pref > 65535)) {
+      throw new Fail('bad_request', 400, 'local port must be 1024 to 65535');
+    }
+    try {
+      return await (this.o.listen ?? listenLoopback)(pref, strict ? { strict: true } : undefined);
+    } catch (e) {
+      if (e instanceof Fail) throw e;
+      if (strict && inUse(e)) throw new Fail('port_in_use', 409, `local port ${pref} is already in use`);
+      const said = e instanceof Error ? e.message : String(e);
+      throw new Fail('listen', 400, said, { detail: said });
+    }
+  }
+
+  private attach(f: Entry): void {
+    for (const s of f.servers) {
+      s.on('connection', (sock) => this.accept(f, sock));
+      // A failure that passes is the runtime's to retry; any other ends the
+      // forward, which would else stay listed with a listener nobody serves.
+      s.on('error', (err) => {
+        if (temporary(err)) return;
+        const k = key(f.m, f.port);
+        if (this.entries.get(k) !== f) return;
+        // A kept forward stays listed, not made, and is tried again.
+        const kept = f.mode === 'manual' && !!this.o.store && !this.closed;
+        this.closeWhere((x) => x === f, { silent: kept });
+        this.o.logger(`browser: the forward of port ${f.port} of ${f.m} ended: ${err.message}`);
+        if (!kept) return;
+        const w: Waiting = {
+          rec: {
+            m: f.m,
+            port: f.port,
+            local: f.local,
+            ...(f.label ? { label: f.label } : {}),
+            created: formatRFC3339(f.created),
+            target: this.o.identity?.(f.m) ?? '',
+            ...this.keysOf(f.m),
+          },
+          error: '',
+          attempts: 0,
+          busy: false,
+        };
+        this.waiting.set(k, w);
+        this.failed(w, k, new Fail('listen', 400, err.message), true);
+      });
+    }
+  }
+
+  private async createNew(
+    m: string,
+    port: number,
+    o: { local?: number; label?: string; mode: ForwardMode; created?: Date },
+  ): Promise<Forward> {
+    const k = key(m, port);
     if (this.closed) throw new Fail('listen', 400, 'the hub is stopping');
     const max = this.o.maxForwards ?? MAX_FORWARDS;
-    if (this.entries.size + this.making.size >= max) throw new Fail('too_many', 400, `at most ${max} forwards`);
+    // The kept forwards that are not made count: each has its place.
+    const others = this.waiting.size - (this.waiting.has(k) ? 1 : 0);
+    if (this.entries.size + this.making.size + others >= max) throw new Fail('too_many', 400, `at most ${max} forwards`);
+    if (o.local !== undefined && (!Number.isInteger(o.local) || o.local < 1024 || o.local > 65535)) {
+      throw new Fail('bad_request', 400, 'local port must be 1024 to 65535');
+    }
     const cancel = new AbortController();
-    const result = this.make(m, port, cancel.signal);
-    this.making.set(k, { m, port, cancel, result });
+    const result = this.make(m, port, cancel.signal, o);
+    this.making.set(k, { m, port, mode: o.mode, cancel, result });
     try {
       const entry = await result;
       if (cancel.signal.aborted) throw new Fail('listen', 400, 'the forward was stopped');
@@ -202,29 +664,73 @@ export class Forwards {
     }
   }
 
-  private async make(m: string, port: number, signal: AbortSignal): Promise<Entry> {
-    let l: Listening;
-    try {
-      l = await (this.o.listen ?? listenLoopback)(port);
-    } catch (e) {
-      throw new Fail('listen', 400, e instanceof Error ? e.message : String(e));
-    }
+  private async make(
+    m: string,
+    port: number,
+    signal: AbortSignal,
+    o: { local?: number; label?: string; mode: ForwardMode; created?: Date },
+  ): Promise<Entry> {
+    const strict = o.local !== undefined;
+    const l = await this.bind(o.local ?? port, strict);
     if (signal.aborted) {
       for (const s of l.servers) s.close();
       throw new Fail('listen', 400, 'the forward was stopped');
     }
-    const f = new Entry(m, port, l, this.now());
+    const f = new Entry(m, port, l, this.now(), { mode: o.mode, label: o.label, created: o.created });
     this.entries.set(key(m, port), f);
-    for (const s of l.servers) {
-      s.on('connection', (sock) => this.accept(f, sock));
-      // A failure that passes is the runtime's to retry; any other ends the
-      // forward, which would else stay listed with a listener nobody serves.
-      s.on('error', (err) => {
-        if (temporary(err)) return;
-        if (this.closeWhere((x) => x === f) > 0) this.o.logger(`browser: the forward of port ${f.port} of ${f.m} ended: ${err.message}`);
-      });
-    }
+    this.dropWaiting(key(m, port));
+    this.attach(f);
+    this.save(f);
+    this.notify();
     return f;
+  }
+
+  private async updateExisting(k: string, have: Entry, opts: ForwardChangeOptions): Promise<Forward> {
+    const nextMode = opts.mode ?? have.mode;
+    const nextLabel = 'label' in opts ? sanitizeLabel(opts.label) : have.label;
+    if (opts.local !== undefined && opts.local !== have.local) {
+      if (!Number.isInteger(opts.local) || opts.local < 1024 || opts.local > 65535) {
+        throw new Fail('bad_request', 400, 'local port must be 1024 to 65535');
+      }
+      const cancel = new AbortController();
+      let finish!: () => void;
+      const done = new Promise<void>((r) => {
+        finish = r;
+      });
+      this.rebinding.set(k, { m: have.m, port: have.port, cancel, done });
+      try {
+        // Bind the new local port first; if this fails, the existing forward
+        // stays intact and serving on its old local port.
+        const l = await this.bind(opts.local, true);
+        if (this.closed || cancel.signal.aborted || have.ac.signal.aborted || this.entries.get(k) !== have) {
+          for (const s of l.servers) s.close();
+          throw new Fail('listen', 400, 'the forward was stopped');
+        }
+        const next = new Entry(have.m, have.port, l, this.now(), {
+          mode: nextMode,
+          label: nextLabel,
+          created: have.created,
+        });
+        this.entries.set(k, next);
+        this.attach(next);
+        have.end();
+        this.save(next);
+        this.notify();
+        return next.public();
+      } finally {
+        this.rebinding.delete(k);
+        finish();
+      }
+    }
+    const changed = nextMode !== have.mode || nextLabel !== have.label;
+    have.mode = nextMode;
+    have.label = nextLabel;
+    have.used = this.now();
+    if (changed) {
+      this.save(have);
+      this.notify();
+    }
+    return have.public();
   }
 
   /** The forwards, by machine and port. */
@@ -232,45 +738,83 @@ export class Forwards {
     return [...this.entries.values()].sort((a, b) => (a.m !== b.m ? (a.m < b.m ? -1 : 1) : a.port - b.port)).map((f) => f.public());
   }
 
-  /** Ends the forwards match picks; how many. */
-  closeWhere(match: (f: { m: string; port: number; used?: number }) => boolean): number {
-    let cancelled = 0;
+  /** Ends the forwards match picks, the kept ones that are not made among
+   * them; how many. With forget their records go too: else a kept forward
+   * is made again by the next restore. */
+  closeWhere(
+    match: (f: { m: string; port: number; mode?: ForwardMode; used?: number }) => boolean,
+    opts?: { explicit?: boolean; silent?: boolean; forget?: boolean },
+  ): number {
+    const removed = new Map<string, StoppedForward>();
     for (const [k, pending] of this.making) {
       if (!pending.cancel.signal.aborted && match(pending)) {
         pending.cancel.abort();
-        if (!this.entries.has(k)) cancelled++;
+        if (!this.entries.has(k)) removed.set(k, { m: pending.m, port: pending.port });
+      }
+    }
+    for (const [, rebind] of this.rebinding) {
+      if (!rebind.cancel.signal.aborted && match(rebind)) {
+        rebind.cancel.abort();
       }
     }
     const gone = [...this.entries].filter(([, f]) => match(f));
     for (const [k, f] of gone) {
       this.entries.delete(k);
       f.end();
+      removed.set(k, { m: f.m, port: f.port });
     }
-    return gone.length + cancelled;
+    for (const [k, w] of [...this.waiting]) {
+      if (!match({ m: w.rec.m, port: w.rec.port, mode: 'manual' })) continue;
+      this.dropWaiting(k);
+      removed.set(k, { m: w.rec.m, port: w.rec.port });
+    }
+    if (opts?.forget) {
+      for (const f of removed.values()) this.stored('forgetting a forward', (s) => s.remove(f.m, f.port));
+    }
+    const total = removed.size;
+    if (total > 0 && !opts?.silent && !this.closed) {
+      this.notify(opts?.explicit ? [...removed.values()] : undefined);
+    }
+    return total;
   }
 
   /** Ends the forward of port on machine m; whether there was one. */
   stop(m: string, port: number): boolean {
-    return this.closeWhere((f) => f.m === m && f.port === port) > 0;
+    return this.closeWhere((f) => f.m === m && f.port === port, { explicit: true, forget: true }) > 0;
   }
 
-  /** Ends the forwards unused for idleMs (0: none), and all of them while
-   * off. A forward's open connections do not keep it: one that carried
-   * nothing for that long ends with it, so a program that holds a
-   * connection open cannot keep a way into the machine. */
-  reap(idleMs: number, off = false): void {
+  /** Ends the forwards of machine m, which was removed, and forgets the
+   * kept ones, made or not (the feature may be off). */
+  forget(m: string): number {
+    const n = this.closeWhere((f) => f.m === m, { forget: true });
+    this.stored('forgetting a machine', (s) => s.removeMachine(m));
+    return n;
+  }
+
+  /** Ends the auto forwards unused for idleMs (0: none), and all forwards
+   * (manual included) while off; the kept ones stay kept, for restore.
+   * Manual forwards are exempt from idleMs.
+   * A forward's open connections do not keep it: one that carried nothing
+   * for that long ends with it, so a program that holds a connection open
+   * cannot keep a way into the machine. */
+  reap(idleMs: number, off = false): number {
     const now = this.now();
-    this.closeWhere((f) => off || (idleMs > 0 && f.used !== undefined && now - f.used > idleMs));
+    return this.closeWhere((f) => off || (f.mode !== 'manual' && idleMs > 0 && f.used !== undefined && now - f.used > idleMs));
   }
 
-  /** Ends every forward and makes no more. */
+  /** Ends every forward and makes no more; the kept ones stay kept. */
   close(): void {
     this.closed = true;
-    this.closeWhere(() => true);
+    this.closeWhere(() => true, { silent: true });
   }
 
   /** The forward of port on machine m, for tests. */
-  entry(m: string, port: number): { readonly used: number; readonly conns: number; readonly servers: Server[] } | undefined {
+  entry(
+    m: string,
+    port: number,
+  ):
+    | { readonly used: number; readonly conns: number; readonly servers: Server[]; readonly mode: ForwardMode; readonly label?: string }
+    | undefined {
     return this.entries.get(key(m, port));
   }
 

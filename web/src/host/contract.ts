@@ -1,0 +1,147 @@
+// Shared IPC contract between the Electron desktop shell (main process and
+// preload) and the web UI. Kept strictly free of external imports so desktop
+// preload, desktop main process, and the web UI can all import it directly
+// without pulling runtime or bundler dependencies across process boundaries.
+//
+// Domain modules under ./contract/ hold the wire types, parameter limits,
+// schemas, and endpoint slices; this barrel preserves the full public surface.
+
+export {
+  CONTRACT_LIMITS,
+  type DecodeResult,
+  type EndpointKind,
+  type EndpointSpec,
+  type HostMode,
+  type HostPlatform,
+  type HostWindow,
+  type ReparentTarget,
+  type Schema,
+  type SchemaType,
+  type ViewRect,
+} from './contract/schema';
+
+export {
+  CHANNEL_PORT,
+  decodeOpenTabOptions,
+  type CloseAnswer,
+  type CloseReason,
+  type DesktopChannels,
+  type DesktopTitlebarMeta,
+  type OpenedFolders,
+  type OpenTabWindowOptions,
+  type ProcessUsage,
+  type ScreenPoint,
+} from './contract/window';
+
+export {
+  decodeNotificationOptions,
+  decodeNotificationTarget,
+  type DesktopNotificationOptions,
+  type NotificationTarget,
+} from './contract/notifications';
+
+export type { DesktopEnroll, DesktopUnlock, VerifyKind } from './contract/auth';
+
+export {
+  isWebAppIcon,
+  WEB_APP_ICON_DATA_URL_RE,
+  type BrowserCreateOptions,
+  type BrowserNavigateArgs,
+  type BrowserPlaceArgs,
+  type BrowserReparentArgs,
+  type BrowserViewError,
+  type BrowserViewResult,
+  type ProfileSyncResult,
+  type SwipeKey,
+  type WebAppIconList,
+  type WebAppIconUpdate,
+} from './contract/browser';
+
+export type {
+  BrowserFindInPageArgs,
+  BrowserFoundInPageEvent,
+  BrowserNavError,
+  BrowserNavState,
+  BrowserPopupClosed,
+  BrowserPopupOpen,
+  BrowserShortcutEvent,
+  BrowserStopFindAction,
+  BrowserStopFindInPageArgs,
+  BrowserViewFocus,
+} from './contract/browserEvents';
+
+export type { VscodeOpenArgs, VscodePlaceArgs, VscodeReparentArgs, VscodeViewFocus } from './contract/vscode';
+
+export {
+  isValidHubBinary,
+  isValidHubKey,
+  isValidSpkiPin,
+  isValidWssHubUrl,
+  type HubAddress,
+  type HubConnectionState,
+  type HubListSnapshot,
+  type HubNotificationsArgs,
+  type HubStatusEvent,
+  type KnownHubAddress,
+  type PairedHubSummary,
+  type UnknownHubAddress,
+} from './contract/hubs';
+
+export {
+  HubPairStage,
+  type HubPairProgress,
+  type PairOfferArgs,
+  type PairOfferResult,
+  type PairSshArgs,
+  type PairSshResult,
+} from './contract/hubPairing';
+
+export type {
+  RemoteForward,
+  RemoteForwardError,
+  RemoteForwardListResult,
+  RemoteForwardMode,
+  RemoteForwardOpenArgs,
+  RemoteForwardResult,
+  RemoteForwardsChangedEvent,
+  RemoteForwardSetArgs,
+  RemoteForwardStopArgs,
+  RemoteUnrestoredForward,
+} from './contract/forwards';
+
+export { DOWNLOAD_ID_RE, type DownloadOpenResult, type DownloadRevealResult, type DownloadSaved } from './contract/downloads';
+
+export {
+  decodeEndpointParams,
+  decodeEndpointResult,
+  endpointPermits,
+  HOST_ENDPOINT_LIST,
+  HOST_ENDPOINTS,
+  HOST_ENDPOINTS_BY_CHANNEL,
+  type CallEndpointName,
+  type EndpointChannel,
+  type EndpointEntry,
+  type EndpointName,
+  type EndpointParams,
+  type EndpointResult,
+  type EndpointTable,
+  type EventEndpointName,
+  type InboundEndpointName,
+  type SendEndpointName,
+} from './contract/endpoints';
+
+export type {
+  DesktopBrowser,
+  DesktopDownloads,
+  DesktopForwards,
+  DesktopHubs,
+  DesktopNotifications,
+  DesktopPrivacy,
+  DesktopProfiles,
+  DesktopShell,
+  DesktopTitlebar,
+  DesktopVerifyUser,
+  DesktopVscode,
+  DesktopWindows,
+  DetachedDesktopShell,
+} from './contract/shell';

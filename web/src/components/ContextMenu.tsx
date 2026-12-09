@@ -1,7 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChevronRight, Search } from 'lucide-react';
 import { closeMenu, FILTER_FIELD_AT, filterMenu, isItem, stepIndex, useMenu, type MenuEntry, type MenuState } from '../contextMenu';
+import { confirmDialog } from '../dialog';
 import { t } from '../i18n';
+import { HOLD_MS } from '../ui/HoldButton';
 import { Highlight } from './Highlight';
 
 export function ContextMenu() {
@@ -65,6 +67,12 @@ function MenuList({
   const field = useRef<HTMLInputElement>(null);
   // The keyboard's item is scrolled into view; the pointer's is not.
   const reveal = useRef(false);
+  // An item that acts when held (MenuItem.hold): the one the pointer holds,
+  // and the one let go too early, which says to keep holding.
+  const [holding, setHolding] = useState(-1);
+  const [nudged, setNudged] = useState(-1);
+  const holdTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(holdTimer.current), []);
 
   // Keep the menu inside the window, then take the keyboard.
   useLayoutEffect(() => {
@@ -150,7 +158,29 @@ function MenuList({
     if (e.submenu) return openSub(i);
     // Focus goes back first, so an item that moves it (rename, split) wins.
     closeMenu(true);
-    e.run?.();
+    if (e.hold === undefined) return void e.run?.();
+    // A key cannot be held on a menu: it asks instead.
+    void confirmDialog({ title: e.label, message: e.hold, confirm: e.label, danger: true }).then((ok) => ok && e.run?.());
+  };
+
+  const stopHold = (early: boolean) => {
+    if (holdTimer.current === undefined) return;
+    window.clearTimeout(holdTimer.current);
+    holdTimer.current = undefined;
+    if (early) setNudged(holding);
+    setHolding(-1);
+  };
+
+  const startHold = (i: number) => {
+    const e = list[i];
+    if (!isItem(e) || e.disabled || e.hold === undefined || holdTimer.current !== undefined) return;
+    setNudged(-1);
+    setHolding(i);
+    holdTimer.current = window.setTimeout(() => {
+      holdTimer.current = undefined;
+      closeMenu(true);
+      e.run?.();
+    }, HOLD_MS);
   };
 
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -226,6 +256,7 @@ function MenuList({
       <div
         ref={ref}
         className="context-menu"
+        data-float=""
         role="menu"
         tabIndex={-1}
         style={{ left: pos.left, top: pos.top, minWidth: pos.width }}
@@ -259,20 +290,44 @@ function MenuList({
                 aria-disabled={e.disabled || undefined}
                 aria-haspopup={e.submenu ? 'menu' : undefined}
                 aria-expanded={e.submenu ? sub?.index === i : undefined}
-                className={`context-item ${i === active ? 'sel' : ''} ${e.danger ? 'danger' : ''} ${e.disabled ? 'disabled' : ''}`}
+                className={`context-item ${i === active ? 'sel' : ''} ${e.danger ? 'danger' : ''} ${e.disabled ? 'disabled' : ''} ${e.hold !== undefined ? 'hold' : ''}`}
+                data-holding={holding === i || undefined}
+                style={e.hold !== undefined ? { ['--hold-ms' as string]: `${HOLD_MS}ms` } : undefined}
+                onPointerDown={(ev) => ev.button === 0 && startHold(i)}
+                onPointerUp={() => stopHold(true)}
+                onPointerLeave={() => stopHold(true)}
+                onPointerCancel={() => stopHold(false)}
                 onMouseEnter={(ev) => {
                   titleIfCut(ev);
                   setActive(e.disabled ? -1 : i);
                   if (e.submenu) openSub(i);
                   else setSub(undefined);
                 }}
-                onClick={() => run(i)}
+                // A held item's click is the end of a press: only the hold
+                // itself runs it. A click no press came before (assistive
+                // technology) asks, as the keyboard does.
+                onClick={(ev) => (e.hold === undefined || ev.detail === 0) && run(i)}
               >
                 <span className="context-icon">{e.icon}</span>
-                <span className="ellipsis">
-                  <Highlight text={e.label} ranges={ranges} />
-                </span>
-                {e.hint && <span className="hint muted small">{e.hint}</span>}
+                {e.hold === undefined ? (
+                  <span className="ellipsis">
+                    <Highlight text={e.label} ranges={ranges} />
+                  </span>
+                ) : (
+                  <span className="context-hold">
+                    <span className="ellipsis">
+                      <Highlight text={e.label} ranges={ranges} />
+                    </span>
+                    {e.hold && <span className="context-hold-what small">{e.hold}</span>}
+                  </span>
+                )}
+                {e.hold !== undefined ? (
+                  <span className="hint muted small" role={nudged === i ? 'status' : undefined}>
+                    {t(nudged === i ? 'menu.holdMore' : 'menu.hold')}
+                  </span>
+                ) : (
+                  e.hint && <span className="hint muted small">{e.hint}</span>
+                )}
                 {e.submenu && (
                   <span className="hint context-chevron">
                     <ChevronRight />

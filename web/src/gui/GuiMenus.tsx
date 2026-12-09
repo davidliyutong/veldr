@@ -1,10 +1,18 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { AppWindow, MonitorUp, MonitorX } from 'lucide-react';
+import { AppWindow, Cpu, ExternalLink, MonitorUp, MonitorX, SquareTerminal, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../state/store';
+import { terms } from '../state/terms';
+import { isLive } from '../term/protocol';
 import { t } from '../i18n';
-import { guiKey, openGuiWindow, terminalWindows, useGui, type GuiErrorDetail, type GuiWindow } from './state';
+import { selectScope } from '../selectionScope';
+import { openMenu, type MenuEntry } from '../contextMenu';
+import { showToast } from '../ui/toast';
+import { closeGuiWindow, guiKey, openGuiWindow, terminalWindows, useGui, type GuiErrorDetail, type GuiGpu, type GuiWindow } from './state';
 import { enableGui } from './enable';
+import { gpuLabel, GuiOverridesNote, overridden } from './GuiGpus';
+import { actions } from '../actions';
+import { Badge } from '../ui';
 import { useDismiss } from '../components/useDismiss';
 import { pick } from '../components/Picker';
 
@@ -13,57 +21,138 @@ interface Entry {
   w: GuiWindow;
 }
 
+const windowTitle = (w: GuiWindow) => w.title || t('gui.untitled');
+
+/** Opens the browser window showing a program window, or says that the
+ * browser blocked it. */
+function openWindow(m: string, w: GuiWindow) {
+  if (!openGuiWindow(m, w)) useStore.getState().toast(t('gui.popupBlocked'), undefined, undefined, 'warning');
+}
+
+/** A program window's menu: open it, show the terminal its program runs
+ * in (its pane, or a tab of its own when it is in none), and ask it to
+ * close as its own close button does (not for a viewer). */
+export function guiWindowMenu(m: string, w: GuiWindow): MenuEntry[] {
+  const source = w.terminal ? terms.terminal(m, w.terminal) : undefined;
+  const title = windowTitle(w);
+  return [
+    { label: t('gui.menu.open'), icon: <ExternalLink />, run: () => openWindow(m, w) },
+    {
+      label: t('gui.menu.showTerminal'),
+      icon: <SquareTerminal />,
+      disabled: !w.terminal || !source || !isLive(source),
+      run: () => w.terminal && void actions.showTerminal(m, w.terminal),
+    },
+    ...(useStore.getState().viewOnly
+      ? []
+      : [
+          'sep' as const,
+          {
+            label: t('gui.menu.close'),
+            icon: <X />,
+            danger: true,
+            run: () =>
+              void closeGuiWindow(m, w.id).then((ok) =>
+                ok ? showToast(t('gui.closeAsked', { title })) : showToast(t('gui.closeFailed', { title }), 'error'),
+              ),
+          },
+        ]),
+  ];
+}
+
+/** The menu of a list of program windows: the window's own items, or one
+ * submenu of them per window. */
+function windowsMenu(entries: readonly Entry[]): MenuEntry[] {
+  if (entries.length === 1) return guiWindowMenu(entries[0].m, entries[0].w);
+  return entries.map((e) => ({ label: windowTitle(e.w), icon: <AppWindow />, submenu: guiWindowMenu(e.m, e.w) }));
+}
+
 /** A button listing program windows (one opens directly) in a searchable
- * list, grouped by machine when they are on several. */
-function WindowsButton({ entries, className, label }: { entries: Entry[]; className?: string; label?: string }) {
+ * list, grouped by machine when they are on several; a pane's also offers
+ * new panes on each of its machine's GPUs (gpus). Its context menu has
+ * each window's own items (guiWindowMenu). */
+function WindowsButton({
+  entries,
+  className,
+  label,
+  gpus,
+}: {
+  entries: Entry[];
+  className?: string;
+  label?: string;
+  gpus?: { m: string; pane: string; list: GuiGpu[] };
+}) {
   const [open, setOpen] = useState(false);
   const unseen = useGui((g) => entries.some((e) => g.unseen[guiKey(e.m, e.w.id)]));
+  const collapsed = useGui((g) => g.collapsed);
   const labels = useStore(useShallow((s) => Object.fromEntries(Object.entries(s.machines).map(([id, st]) => [id, st.label]))));
-  if (entries.length === 0) return null;
-  const title = (e: Entry) => e.w.title || t('gui.untitled');
+  const gpuItems = (gpus?.list ?? []).map((g) => ({
+    value: `gpu:${g.uuid}`,
+    label: t('gui.gpu.newPane', { gpu: gpuLabel(g) }),
+    icon: <Cpu />,
+    group: t('gui.gpu.choice'),
+  }));
+  if (entries.length === 0 && gpuItems.length === 0) return null;
+  const title = (e: Entry) => windowTitle(e.w);
   const machines = new Set(entries.map((e) => e.m));
-  const openOne = (e: Entry) => {
-    if (!openGuiWindow(e.m, e.w)) useStore.getState().toast(t('gui.popupBlocked'), undefined, undefined, 'warning');
-  };
+  const openOne = (e: Entry) => openWindow(e.m, e.w);
   const choose = async (anchor: HTMLElement) => {
     setOpen(true);
     const key = await pick(anchor, {
-      items: entries.map((e) => ({
-        value: guiKey(e.m, e.w.id),
-        label: title(e),
-        description: `${e.w.w}×${e.w.h}`,
-        icon: <AppWindow />,
-        group: machines.size > 1 ? (labels[e.m] ?? e.m) : undefined,
-      })),
+      items: [
+        ...entries.map((e) => ({
+          value: guiKey(e.m, e.w.id),
+          label: title(e),
+          description: collapsed[guiKey(e.m, e.w.id)] ? `${e.w.w}×${e.w.h} · ${t('gui.collapsedMark')}` : `${e.w.w}×${e.w.h}`,
+          icon: <AppWindow />,
+          group: machines.size > 1 || gpuItems.length ? (labels[e.m] ?? e.m) : undefined,
+        })),
+        ...gpuItems,
+      ],
       keepOrder: true,
       label: t('gui.windows'),
       placeholder: t('gui.findWindow'),
+      onItemContextMenu: (ev, k) => {
+        const entry = entries.find((x) => guiKey(x.m, x.w.id) === k);
+        if (entry) openMenu(ev, guiWindowMenu(entry.m, entry.w));
+      },
     });
     setOpen(false);
+    if (key?.startsWith('gpu:') && gpus) return void actions.split(gpus.m, gpus.pane, 'right', undefined, key.slice(4));
     const e = entries.find((x) => guiKey(x.m, x.w.id) === key);
     if (e) openOne(e);
   };
+  const direct = entries.length === 1 && gpuItems.length === 0;
   return (
     <span className="gui-menu-anchor">
       <button
         className={`${className ?? ''} ${unseen ? 'attention' : ''}`}
-        title={entries.length === 1 ? t('gui.openTitle', { title: title(entries[0]) }) : t('gui.windows')}
-        aria-haspopup={entries.length > 1 ? 'listbox' : undefined}
-        aria-expanded={entries.length > 1 ? open : undefined}
-        onClick={(ev) => (entries.length === 1 ? openOne(entries[0]) : void choose(ev.currentTarget))}
+        title={direct ? t('gui.openTitle', { title: title(entries[0]) }) : t('gui.windows')}
+        aria-haspopup={direct ? undefined : 'listbox'}
+        aria-expanded={direct ? undefined : open}
+        onClick={(ev) => (direct ? openOne(entries[0]) : void choose(ev.currentTarget))}
+        onContextMenu={(ev) => entries.length > 0 && openMenu(ev, windowsMenu(entries))}
       >
-        <AppWindow />
+        {entries.length === 0 ? <Cpu /> : <AppWindow />}
         {(label || entries.length > 1) && <span className="gui-count">{label ?? entries.length}</span>}
       </button>
     </span>
   );
 }
 
-/** Pane header button for the windows of programs started in the terminal. */
+/** Pane header button for the windows of programs started in the
+ * terminal; on a machine with several NVIDIA GPUs its menu also opens a
+ * new pane on one of them (its programs get that GPU when they name
+ * none). */
 export function PaneGuiButton({ m, terminal }: { m: string; terminal: string }) {
   const windows = useGui(useShallow((g) => terminalWindows(g, m, terminal)));
   const entries = useMemo(() => windows.map((w) => ({ m, w })), [windows, m]);
-  return <WindowsButton entries={entries} />;
+  const st = useGui((g) => g.machines[m]);
+  const viewOnly = useStore((s) => s.viewOnly);
+  const list = st?.phase === 'ready' && !viewOnly && !st.overrides?.no_gpu && (st.gpus?.length ?? 0) > 1 ? st.gpus! : [];
+  const blocked = st?.overrides?.blocked ?? [];
+  const gpus = list.length ? { m, pane: terminal, list: list.filter((g) => !blocked.includes(g.uuid)) } : undefined;
+  return <WindowsButton entries={entries} gpus={gpus} />;
 }
 
 const X11_UNIX_DIR = '/tmp/.X11-unix';
@@ -130,10 +219,14 @@ export function GuiErrorNote({ m, label, error, detail }: { m: string; label: st
         {title}
       </button>
       {open && (
-        <div className="gui-menu gui-error" role="dialog" aria-label={title}>
+        <div className="gui-menu gui-error" data-float="" role="dialog" aria-label={title}>
           <div className="gui-error-title">{title}</div>
           {view.hint && <div className="gui-error-hint">{view.hint}</div>}
-          {preText && <pre className="gui-error-text">{preText}</pre>}
+          {preText && (
+            <pre className="gui-error-text" {...selectScope}>
+              {preText}
+            </pre>
+          )}
           <div className="muted small">{t('gui.errorRetry')}</div>
           <div className="gui-error-actions">
             {copyText && (
@@ -192,8 +285,15 @@ export function GuiTray() {
     [machines, dismissed, connected],
   );
   const labels = useStore(useShallow((s) => Object.fromEntries(Object.entries(s.machines).map(([id, st]) => [id, st.label]))));
+  const temporary = useMemo(
+    () => Object.values(machines).filter((st) => connected.includes(st.m) && (overridden(st.overrides) || st.pending)),
+    [machines, connected],
+  );
   return (
     <>
+      {temporary.map((st) => (
+        <GuiOverridesNote key={`o-${st.m}`} m={st.m} label={labels[st.m] ?? st.m} />
+      ))}
       {notes.map((n) =>
         n.phase === 'error' ? (
           <GuiErrorNote key={n.m} m={n.m} label={labels[n.m] ?? n.m} error={n.error} detail={n.error_detail} />
@@ -219,6 +319,14 @@ export function GuiMachineStatus({ m }: { m: string }) {
       {t(`gui.state.${st.phase}` as 'gui.state.ready')}
       {st.phase === 'ready' && st.display === 'xwayland' && ` · ${t('gui.state.gpuDisplay')}`}
       {st.phase === 'ready' && st.view_only && ` · ${t('gui.state.viewOnly')}`}
+      {overridden(st.overrides) && (
+        <>
+          {' '}
+          <Badge tone="warning" title={t('gui.override.temporary.desc')}>
+            {t('gui.override.temporary')}
+          </Badge>
+        </>
+      )}
       {st.gpu && st.phase === 'ready' && ' · VirtualGL'}
       {st.phase === 'ready' && st.vulkan_gpu !== undefined && (
         <span

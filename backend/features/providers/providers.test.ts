@@ -8,12 +8,14 @@ import { defineModule, Settings } from '#kernel/config/settings/index.ts';
 import { defineFeature } from '#kernel/feature.ts';
 import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
-import { localSpec, memoryAudit, running, testMachines } from '#kernel/testing.ts';
+import { localSpec, memoryAudit, running, TEST_HOST, TEST_ORIGIN, testMachines, testPeer } from '#kernel/testing.ts';
 import { discard } from '#shared/lib/log.ts';
 import { listModels, MAX_MODELS_ANSWER, readBoundedText } from './clients.ts';
-import { parseErrorBody, ProviderFail, sanitize, upstreamFail } from './errors.ts';
+import { MAX_EXTERNAL_TEXT, sanitize } from '#shared/lib/redact.ts';
+import { parseErrorBody, ProviderFail, upstreamFail } from './errors.ts';
 import { parseEntries } from './files.ts';
-import { providersFeature, waitPollTick } from './hub.ts';
+import { hooks as userfileHooks } from '#shared/host/userfile.ts';
+import { providersFeature } from './hub.ts';
 import { MemoryModelCache } from './modelcache.ts';
 import { checkPurpose, parsePurpose, purposeSettings } from './purpose.ts';
 import { Registry } from './registry.ts';
@@ -69,18 +71,15 @@ function makeHub(o: { level?: Level; dir?: string; fetch?: FetchLike } = {}) {
   });
   const stop = running(hub);
   const request = (method: string, path: string, body?: unknown) => {
-    const headers = new Headers({ Host: '127.0.0.1:7780', Origin: 'http://127.0.0.1:7780' });
+    const headers = new Headers({ Host: TEST_HOST, Origin: TEST_ORIGIN });
     if (body !== undefined) headers.set('Content-Type', 'application/json');
     return hub.fetch(
-      new Request(`http://127.0.0.1:7780/api/p/providers${path === '/' ? '' : path}`, {
+      new Request(`${TEST_ORIGIN}/api/p/providers${path === '/' ? '' : path}`, {
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
       }),
-      {
-        remote: '127.0.0.1',
-        desktop: false,
-      },
+      testPeer(),
     );
   };
   return { hub, settings, audit, registry: feature.registry(), stop, request };
@@ -106,12 +105,12 @@ describe('base URLs', () => {
 
 describe('errors', () => {
   test('sanitize drops keys, bearer tokens and control characters', () => {
-    const s = sanitize('Incorrect API key provided: sk-abcdefghijklmnop\u0007 Bearer xyz.abc key=SECRET', 'SECRET');
+    const s = sanitize('Incorrect API key provided: sk-abcdefghijklmnop\u0007 Bearer xyz.abc key=SECRET', { key: 'SECRET' });
     expect(s).not.toContain('sk-abcdefghijklmnop');
     expect(s).not.toContain('xyz.abc');
     expect(s).not.toContain('SECRET');
     expect(s).not.toMatch(/[\u0000-\u001f]/);
-    expect(sanitize('x'.repeat(1000)).length).toBeLessThanOrEqual(300);
+    expect(sanitize('x'.repeat(1000)).length).toBeLessThanOrEqual(MAX_EXTERNAL_TEXT);
   });
 
   test('parses OpenAI and Anthropic error bodies', () => {
@@ -129,13 +128,18 @@ describe('errors', () => {
       model: 'm',
     });
     expect(auth.code).toBe('auth_failed');
-    expect(auth.detail).toMatchObject({ provider: 'work', model: 'm', status: 401 });
-    expect(auth.detail.message).not.toContain('sk-1234567890abcdef');
+    expect(auth.provider).toMatchObject({ id: 'work', model: 'm', status: 401 });
+    expect(auth.detail).toBe('Incorrect API key [key]');
+    expect(auth.body()).toMatchObject({ error: 'auth_failed', detail: 'Incorrect API key [key]', provider: { id: 'work', status: 401 } });
     expect((await upstreamFail(res(429, '{}'), { provider: 'p' })).code).toBe('rate_limited');
     expect((await upstreamFail(res(429, '{"error":{"code":"insufficient_quota"}}'), { provider: 'p' })).code).toBe('quota_exceeded');
     expect((await upstreamFail(res(404, '{"error":{"message":"no such model"}}'), { provider: 'p' })).code).toBe('upstream_rejected');
     expect((await upstreamFail(res(503, 'busy'), { provider: 'p' })).code).toBe('upstream_error');
-    expect(new ProviderFail('auth_failed', 502, { provider: 'p' }).body().detail).toEqual({ provider: 'p' });
+    expect(new ProviderFail('auth_failed', 502, { id: 'p' }).body()).toEqual({
+      error: 'auth_failed',
+      message: 'auth_failed',
+      provider: { id: 'p' },
+    });
   });
 });
 
@@ -365,7 +369,7 @@ describe('streaming response byte cap', () => {
         },
         AbortSignal.timeout(5000),
       ),
-    ).rejects.toMatchObject({ code: 'invalid_response', detail: { message: 'answer too large' } });
+    ).rejects.toMatchObject({ code: 'invalid_response', message: 'answer too large', provider: { id: 'p' } });
 
     expect(cancelled).toBe(true);
     // Stopped immediately once chunk 5 crossed MAX_MODELS_ANSWER (1 MiB), without consuming trailing chunks up to 20.
@@ -407,7 +411,7 @@ describe('streaming response byte cap', () => {
   });
 });
 
-describe('file poll abort listener lifecycle', () => {
+describe('file watch lifecycle', () => {
   type AbortListener = Parameters<AbortSignal['addEventListener']>[1];
 
   function spyAbortSignal() {
@@ -444,32 +448,76 @@ describe('file poll abort listener lifecycle', () => {
     };
   }
 
-  test('waitPollTick removes its abort listener on every tick and cleans up on abort', async () => {
-    const spy = spyAbortSignal();
-    for (let i = 0; i < 10; i++) {
-      await waitPollTick(2, spy.sig);
-      expect(spy.active()).toBe(0);
-    }
-    expect(spy.added()).toBe(10);
-    expect(spy.removed()).toBe(10);
-    expect(spy.peak()).toBe(1);
+  test('providersFeature files service uses one directory watcher for both files and cleans up abort listeners & watcher on abort', async () => {
+    const dir = tempDir();
+    const origWatch = userfileHooks.watch;
+    let opened = 0;
+    let closed = 0;
+    userfileHooks.watch = (d, o, l) => {
+      opened++;
+      const w = origWatch(d, o, l);
+      const origClose = w.close.bind(w);
+      w.close = () => {
+        closed++;
+        return origClose();
+      };
+      return w;
+    };
+    try {
+      const feature = providersFeature({ purposes: PURPOSES, cache: new MemoryModelCache() });
+      const demo = defineFeature({
+        id: 'demo',
+        toggle: false,
+        settings: defineModule({ settings: purposeSettings(PURPOSES) }),
+        setup() {},
+      });
+      const settings = new Settings(join(dir, 'settings.json'), { modules: hubModules([feature, demo]) });
+      let filesService: ((signal: AbortSignal) => Promise<void>) | undefined;
+      const origSetup = feature.setup.bind(feature);
+      const wrapped = {
+        ...feature,
+        setup(ctx: Parameters<typeof feature.setup>[0]) {
+          origSetup({
+            ...ctx,
+            service(name, fn) {
+              if (name === 'files') filesService = fn;
+              ctx.service(name, fn);
+            },
+          });
+        },
+      };
+      createHub({
+        guard: new Guard(),
+        audit: memoryAudit().audit,
+        access: new Access([{ subject: '*', tag: '*', level: 'admin' }]),
+        logger: discard,
+        machines: testMachines([]),
+        settings,
+        features: [wrapped, demo],
+      });
+      expect(filesService).toBeDefined();
 
-    // Abort mid-tick: listener removed and resolves immediately without waiting 60s.
-    const pending = waitPollTick(60_000, spy.sig);
-    expect(spy.active()).toBe(1);
-    spy.ac.abort();
-    await pending;
-    expect(spy.active()).toBe(0);
-    expect(spy.peak()).toBe(1);
-    expect(spy.added()).toBe(11);
-    expect(spy.removed()).toBe(11);
+      const spy = spyAbortSignal();
+      const done = filesService!(spy.sig);
+      await new Promise((r) => setTimeout(r, 40));
+      expect(opened).toBe(1);
+      expect(spy.added()).toBe(1);
+      expect(spy.peak()).toBe(1);
+      expect(spy.active()).toBe(1);
+      spy.ac.abort();
+      await done;
+      expect(closed).toBe(1);
+      expect(spy.active()).toBe(0);
+      expect(spy.removed()).toBe(spy.added());
+    } finally {
+      userfileHooks.watch = origWatch;
+    }
   });
 
-  test('providersFeature file poll loop keeps abort listeners bounded at <= 1 and returns to 0 on abort', async () => {
-    const feature = providersFeature({ purposes: PURPOSES, cache: new MemoryModelCache(), pollMs: 5 });
+  test('providersFeature files service with in-memory settings attaches no fs watcher and cleans up on abort', async () => {
+    const feature = providersFeature({ purposes: PURPOSES, cache: new MemoryModelCache() });
     const demo = defineFeature({ id: 'demo', toggle: false, settings: defineModule({ settings: purposeSettings(PURPOSES) }), setup() {} });
     const settings = new Settings('', { modules: hubModules([feature, demo]) });
-    // Capture the exact 'files' service registered by providersFeature.
     let filesService: ((signal: AbortSignal) => Promise<void>) | undefined;
     const origSetup = feature.setup.bind(feature);
     const wrapped = {
@@ -497,10 +545,9 @@ describe('file poll abort listener lifecycle', () => {
 
     const spy = spyAbortSignal();
     const done = filesService!(spy.sig);
-    await new Promise((r) => setTimeout(r, 60));
-    expect(spy.added()).toBeGreaterThanOrEqual(5);
-    expect(spy.peak()).toBeLessThanOrEqual(1);
-    expect(spy.active()).toBeLessThanOrEqual(1);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(spy.added()).toBe(1);
+    expect(spy.peak()).toBe(1);
     spy.ac.abort();
     await done;
     expect(spy.active()).toBe(0);
@@ -514,9 +561,26 @@ describe('routes', () => {
     try {
       const res = await h.request('GET', '/');
       expect(res.status).toBe(200);
-      const j = (await res.json()) as { providers: { id: string }[]; purposes: { id: string; value: string }[] };
+      const j = (await res.json()) as {
+        rev: number;
+        providers: { id: string; isolation?: string }[];
+        purposes: { id: string; value: string }[];
+      };
       expect(j.providers.map((p) => p.id)).toEqual(['claude', 'codex', 'agy', 'kimi', 'grok', 'local']);
       expect(j.purposes.find((p) => p.id === 'chat.claude')?.value).toBe('claude/');
+
+      // Extensions surface agent isolation tier and notifyChanged() bumps rev.
+      h.registry.extend('agent', {
+        isolation: (e) => (e.type === 'agent' && e.kind === 'kimi' ? 'ephemeral_home' : undefined),
+      });
+      let changed = 0;
+      h.registry.onChange(() => changed++);
+      const prevRev = j.rev;
+      h.registry.notifyChanged();
+      expect(changed).toBe(1);
+      const j2 = (await (await h.request('GET', '/')).json()) as { rev: number; providers: { id: string; isolation?: string }[] };
+      expect(j2.rev).toBe(prevRev + 1);
+      expect(j2.providers.find((p) => p.id === 'kimi')?.isolation).toBe('ephemeral_home');
     } finally {
       await h.stop();
     }
@@ -558,10 +622,13 @@ describe('routes', () => {
       expect((await op.request('DELETE', '/claude')).status).toBe(403);
       expect((await op.request('PATCH', '/claude', { visibleModels: ['opus'] })).status).toBe(200);
       expect((await op.request('PATCH', '/claude', { name: 'Renamed' })).status).toBe(403);
+      expect((await op.request('GET', '/')).status).toBe(200);
+      // A viewer is refused the providers, reads too (AI is no operation of
+      // a viewer).
       const viewer = makeHub({ level: 'view' });
       try {
         expect((await viewer.request('PATCH', '/claude', { enabled: false })).status).toBe(403);
-        expect((await viewer.request('GET', '/')).status).toBe(200);
+        expect((await viewer.request('GET', '/')).status).toBe(403);
       } finally {
         await viewer.stop();
       }
@@ -650,6 +717,150 @@ describe('routes', () => {
       expect(changes).toBeGreaterThan(0);
       const j = (await (await h.request('GET', '/')).json()) as { providers: { id: string }[] };
       expect(j.providers.map((p) => p.id)).toEqual(['mine']);
+    } finally {
+      await h.stop();
+    }
+  });
+
+  test('Google Gemini provider lists generateContent models, sends x-goog-api-key header only, strips thoughts, and falls back on 422 schema', async () => {
+    let calls = 0;
+    const f = fakeFetch((url, init) => {
+      calls++;
+      if (url.endsWith('/models?pageSize=1000')) {
+        return new Response(
+          JSON.stringify({
+            models: [
+              { name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/text-embedding-004', displayName: 'Embedding', supportedGenerationMethods: ['embedContent'] },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as { generationConfig?: { responseJsonSchema?: unknown } };
+      if (body.generationConfig?.responseJsonSchema) {
+        return new Response(JSON.stringify({ error: { code: 422, message: 'schema unsupported', status: 'INVALID_ARGUMENT' } }), {
+          status: 422,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          modelVersion: 'gemini-2.5-flash-001',
+          candidates: [
+            {
+              content: {
+                parts: [
+                  { text: 'internal reasoning', thought: true },
+                  { text: '{"items":[{"hunkId":"p0_h1","summary":"Gemini review."}]}' },
+                ],
+              },
+            },
+          ],
+          usageMetadata: { promptTokenCount: 15, candidatesTokenCount: 9 },
+        }),
+        { status: 200 },
+      );
+    });
+    const h = makeHub({ fetch: f });
+    try {
+      const created = (await (await h.request('POST', '/', { type: 'gemini', apiKey: 'AIzaSyTestKey1234567890abcdef' })).json()) as {
+        id: string;
+        baseUrl: string;
+        type: string;
+      };
+      expect(created.type).toBe('gemini');
+      expect(created.baseUrl).toBe('https://generativelanguage.googleapis.com/v1beta');
+
+      const modelsRes = await h.request('POST', `/${created.id}/models`, {});
+      expect(modelsRes.status).toBe(200);
+      expect(((await modelsRes.json()) as { models: { id: string }[] }).models.map((m) => m.id)).toEqual(['gemini-2.5-flash']);
+
+      const out = await h.registry.generate(created.id, {
+        model: 'gemini-2.5-flash',
+        system: 'review',
+        user: 'diff',
+        maxOutputTokens: 128,
+        jsonSchema: { name: 'review', schema: { type: 'object' } },
+        signal: AbortSignal.timeout(5000),
+      });
+      expect(out.text).toBe('{"items":[{"hunkId":"p0_h1","summary":"Gemini review."}]}');
+      expect(out.model).toBe('gemini-2.5-flash-001');
+      expect(out.inputTokens).toBe(15);
+      expect(out.outputTokens).toBe(9);
+      expect(calls).toBe(3); // listModels + schema attempt (422) + plain fallback
+      for (const s of f.sent) {
+        expect(s.url).not.toContain('AIzaSy');
+        expect((s.init?.headers as Record<string, string>)['x-goog-api-key']).toBe('AIzaSyTestKey1234567890abcdef');
+      }
+      expect(sanitize('bad key AIzaSyTestKey1234567890abcdef x-goog-api-key: secret')).not.toContain('AIzaSy');
+      expect(parseErrorBody('{"error":{"code":400,"message":"bad","status":"INVALID_ARGUMENT"}}')).toEqual({
+        code: 'INVALID_ARGUMENT',
+        message: 'bad',
+      });
+    } finally {
+      await h.stop();
+    }
+  });
+
+  test('openai-compatible and openai clients fall back on 422/501 schema rejections and read content-part arrays', async () => {
+    const f = fakeFetch((url, init) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { response_format?: unknown; text?: unknown };
+      if (url.endsWith('/chat/completions')) {
+        if (body.response_format) {
+          return new Response(JSON.stringify({ error: { message: 'json_schema not implemented' } }), { status: 501 });
+        }
+        return new Response(
+          JSON.stringify({
+            model: 'deepseek-chat',
+            choices: [
+              {
+                message: {
+                  content: [
+                    { type: 'text', text: 'Part 1 ' },
+                    { type: 'text', text: 'Part 2' },
+                  ],
+                },
+              },
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith('/responses')) {
+        if (body.text) return new Response(JSON.stringify({ error: { message: 'schema unsupported' } }), { status: 422 });
+        return new Response(JSON.stringify({ model: 'gpt-5-mini', output_text: 'fallback ok' }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    });
+    const h = makeHub({ fetch: f });
+    try {
+      const compat = h.registry.create({
+        type: 'openai-compatible',
+        name: 'DeepSeek',
+        baseUrl: 'https://api.deepseek.com/v1',
+        apiKey: 'sk-ds-1234567890',
+      });
+      const res1 = await h.registry.generate(compat.id, {
+        model: 'deepseek-chat',
+        system: 's',
+        user: 'u',
+        maxOutputTokens: 64,
+        jsonSchema: { name: 'r', schema: { type: 'object' } },
+        signal: AbortSignal.timeout(5000),
+      });
+      expect(res1.text).toBe('Part 1 Part 2');
+
+      const oa = h.registry.create({ type: 'openai', name: 'OpenAI', apiKey: 'sk-oa-1234567890' });
+      const res2 = await h.registry.generate(oa.id, {
+        model: 'gpt-5-mini',
+        system: 's',
+        user: 'u',
+        maxOutputTokens: 64,
+        jsonSchema: { name: 'r', schema: { type: 'object' } },
+        signal: AbortSignal.timeout(5000),
+      });
+      expect(res2.text).toBe('fallback ok');
     } finally {
       await h.stop();
     }

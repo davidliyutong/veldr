@@ -1,20 +1,24 @@
 // Program windows' machine side (docs/features/14-gui-windows.md): the
-// agent protocol's op gui, as the Go machine build serves it. The display
+// agent protocol's op gui, which the hub's agent.ts drives. The display
 // (machine/display.ts), its GPU (gpu.ts), the GPU selection library
 // (pick.ts), the video encoder (video.ts) and the routing of windows,
 // frames and input between the hubs and the display (wm.ts) are here; the
 // X client that manages and captures the windows, the GPU display's
 // Wayland compositor and the display keeper are the GUI helper, a native
 // executable the machine build carries (machine/helper.ts,
-// scripts/gui-helper).
+// native/gui-helper).
 //
 // Actions (the header's action; every reply carries the display's status):
 //
-//   status, install (fetch Xvfb), start [kind], pick (the GPU selection
-//   library), keep (the keeper), shells <pids> (which panes' shells have
-//   the display), video <digest> and video-install <digest> (the encoder,
-//   its gzip-compressed bytes in chunks after a first reply), attach (the
-//   window stream: agentproto's GUI messages both ways until it ends).
+//   status, install (fetch Xvfb), start [kind [gpu [blocked]]] (gpu:
+//   auto or the UUID of the GPU to draw with; blocked: UUIDs never taken,
+//   comma-separated), restart-display [kind [gpu [blocked]]] (start, also
+//   while programs use the display: their windows go), pick (the GPU
+//   selection library), keep (the keeper), shells <pids> (which panes'
+//   shells have the display), video <digest> and video-install <digest>
+//   (the encoder, its gzip-compressed bytes in chunks after a first reply),
+//   attach (the window stream: agentproto's GUI messages both ways until it
+//   ends).
 import { closeSync, constants, openSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { posix } from 'node:path';
@@ -23,6 +27,7 @@ import {
   ChunkReader,
   GUIDisplay,
   GUIMessage,
+  MAX_GUI_CLIPBOARD_BYTES,
   Op,
   readGUI,
   writeGUI,
@@ -36,7 +41,7 @@ import { closeStream } from '#shared/proto/yamux.ts';
 import { defineMachine, type ActionContext, type MachineEnv } from '#machine/feature.ts';
 import type { Conn } from '#machine/stream.ts';
 import { Display, keeperFree, linux } from './machine/display.ts';
-import type { GPUPaths } from './machine/gpu.ts';
+import { GPU_PATHS, nvidiaGPUs, wantOf, type GPUPaths, type GPUWant } from './machine/gpu.ts';
 import { HelperFile, HelperInput, lastLine, messages, Out, pruneHelpers, startHelper, type Carried, type Proc } from './machine/helper.ts';
 import { Pick } from './machine/pick.ts';
 import { Video } from './machine/video.ts';
@@ -73,8 +78,8 @@ interface Running {
   ready: Promise<void>;
 }
 
-/** Turns a command of a hub into GUICommand, as Go's decoder takes it: a
- * member of the wrong type fails the command, unknown members are ignored. */
+/** Turns a command of a hub into GUICommand: a member of the wrong type
+ * fails the command, unknown members are ignored. */
 export function parseCommand(b: Buffer): GUICommand | null {
   let v: unknown;
   try {
@@ -86,27 +91,39 @@ export function parseCommand(b: Buffer): GUICommand | null {
   const o = v as Record<string, unknown>;
   const c: GUICommand = { cmd: '', id: 0 };
   const int = (x: unknown, min: number, max: number) => typeof x === 'number' && Number.isInteger(x) && x >= min && x <= max;
-  if (o.cmd !== undefined && o.cmd !== null) {
+  if (o.cmd !== undefined) {
     if (typeof o.cmd !== 'string') return null;
     c.cmd = o.cmd;
   }
   for (const k of ['id', 'seq'] as const) {
-    if (o[k] === undefined || o[k] === null) continue;
+    if (o[k] === undefined) continue;
     if (!int(o[k], 0, 0xffffffff)) return null;
     c[k] = o[k] as number;
   }
   for (const k of ['x', 'y', 'button', 'keycode', 'dx', 'dy'] as const) {
-    if (o[k] === undefined || o[k] === null) continue;
+    if (o[k] === undefined) continue;
     if (!int(o[k], -(2 ** 53), 2 ** 53)) return null;
     c[k] = o[k] as number;
   }
-  if (o.down !== undefined && o.down !== null) {
+  if (o.down !== undefined) {
     if (typeof o.down !== 'boolean') return null;
     c.down = o.down;
   }
-  if (o.codecs !== undefined && o.codecs !== null) {
+  if (o.capsLock !== undefined) {
+    if (typeof o.capsLock !== 'boolean') return null;
+    c.capsLock = o.capsLock;
+  }
+  if (o.codecs !== undefined) {
     if (!Array.isArray(o.codecs) || !o.codecs.every((x) => typeof x === 'string')) return null;
     c.codecs = o.codecs as string[];
+  }
+  if (o.text !== undefined) {
+    if (typeof o.text !== 'string' || Buffer.byteLength(o.text, 'utf8') > MAX_GUI_CLIPBOARD_BYTES) return null;
+    c.text = o.text;
+  }
+  if (o.mode !== undefined) {
+    if (o.mode !== 'keysym' && o.mode !== 'paste') return null;
+    c.mode = o.mode;
   }
   return c;
 }
@@ -121,6 +138,13 @@ export class GUI {
   private keepTimer: ReturnType<typeof setTimeout> | null = null;
   private attaching = 0;
   private closing = false;
+  /** What H.264 encoders on NVIDIA GPUs may use (CUDA_VISIBLE_DEVICES):
+   * the GPU chosen, or the GPUs not blocked; '' for any. */
+  private encoderGPUs = '';
+  /** The render node VA-API encodes on first: the display's GPU when it
+   * is not NVIDIA's (H.264 then follows the GPU the windows are drawn
+   * with); 0 for none. */
+  private encoderRender = 0;
 
   private readonly env: MachineEnv;
   private readonly o: GUIMachineOptions;
@@ -169,6 +193,7 @@ export class GUI {
     const r = this.running;
     if (!r) return;
     this.running = null;
+    r.wm.releaseLock();
     r.wm.end();
     r.proc.end();
   }
@@ -187,8 +212,16 @@ export class GUI {
           await this.display.locked(() => this.display.install(ctx.signal));
           break;
         case 'start':
-          await this.display.start(h.args?.[0] ?? GUIDisplay.Auto);
+        case 'restart-display': {
+          const want = wantOf(h.args?.[1], h.args?.[2]);
+          this.encoderGPUs = await this.encoderGPUsFor(want);
+          // A display that restarts takes the window manager along: the
+          // hubs attach again to the next one.
+          if (h.action === 'restart-display') this.endWM();
+          await this.display.start(h.args?.[0] ?? GUIDisplay.Auto, want, h.action === 'restart-display');
+          this.encoderRender = await this.display.vaapiNode();
           break;
+        }
         case 'pick':
           await this.pick.install();
           break;
@@ -224,6 +257,15 @@ export class GUI {
       return fail(e);
     }
     return ok(await this.display.status());
+  }
+
+  /** The GPUs encoders may use for want: the chosen one, else those not
+   * blocked when some are; '' (any) otherwise. */
+  private async encoderGPUsFor(want: GPUWant): Promise<string> {
+    const gpus = await nvidiaGPUs(this.o.gpu ?? GPU_PATHS);
+    const usable = gpus.filter((g) => !want.blocked.includes(g.uuid));
+    if (usable.some((g) => g.uuid === want.choice)) return want.choice;
+    return want.blocked.length && usable.length ? usable.map((g) => g.uuid).join(',') : '';
   }
 
   /** The display's status with whether the encoder of digest is installed
@@ -270,9 +312,15 @@ export class GUI {
     const lock = posix.join(this.env.run, 'gui-keep.lock');
     if (!(await keeperFree(lock))) return false; // one runs
     const bin = await this.helper.path();
-    const log = openSync(posix.join(this.env.host, 'gui-keep.log'), constants.O_CREAT | constants.O_WRONLY | constants.O_TRUNC, 0o600);
+    // Appended to: the node empties it in place past its bound
+    // (#machine/logbound.ts), and the keeper goes on at its start.
+    const log = openSync(
+      posix.join(this.env.host, 'gui-keep.log'),
+      constants.O_CREAT | constants.O_WRONLY | constants.O_TRUNC | constants.O_APPEND,
+      0o600,
+    );
     try {
-      const args = ['gui-keep', '--socket', d.xSocket(st.display), '--pid', String(st.pid), '--xauth', await d.serverAuth()];
+      const args = ['gui-keep', '--socket', d.xSocket(st.display), '--pid', String(st.pid), '--xauth', d.serverAuthPath()];
       if (this.closing) return true;
       args.push('--hc-socket', this.env.hcSocket, '--lock', lock, '--display', `:${st.display}`);
       // Its own session: it outlives the agent and the ssh connection.
@@ -296,7 +344,7 @@ export class GUI {
       if (!r.wm.ended) return r.wm;
     }
     const st = await this.display.readState();
-    const args = ['gui-wm', '--socket', this.display.xSocket(n), '--pid', String(st.pid ?? 0), '--xauth', await this.display.serverAuth()];
+    const args = ['gui-wm', '--socket', this.display.xSocket(n), '--pid', String(st.pid ?? 0), '--xauth', this.display.serverAuthPath()];
     args.push('--hc-socket', this.env.hcSocket, '--name', NAME);
     const bin = this.o.startWM ? '' : await this.helper.path();
     if (this.closing) throw new Error('gui: the node is closing');
@@ -312,7 +360,7 @@ export class GUI {
       });
     const wm = new WindowManager({
       send: (b) => input?.send(b),
-      tools: () => this.video.tools(),
+      tools: () => ({ ...this.video.tools(), gpus: this.encoderGPUs, render: this.encoderRender }),
       logger: this.env.logger,
     });
     let ready!: () => void;
@@ -320,6 +368,7 @@ export class GUI {
     void (async () => {
       try {
         for await (const m of messages(proc.reader)) {
+          // The first Ready resolves startup. Later ones refresh the helper's capabilities.
           if (m.t === Out.Ready) ready();
           wm.onHelper(m);
         }
@@ -357,7 +406,8 @@ export class GUI {
     return wm;
   }
 
-  /** The Go agent's words for why the window manager did not start. */
+  /** Why the window manager did not start: the helper's last line, naming
+   * the display. */
   private helperError(stderr: string, n: number): string {
     const l = lastLine(stderr);
     if (!l) return 'the window manager ended';
@@ -414,7 +464,7 @@ export class GUI {
   /** The retention of what the feature put on the machine: the helpers of
    * other builds, and the downloads and installs that did not finish
    * (other Xvfb packages, encoders and libraries go when one is
-   * installed, as with the Go agent). */
+   * installed). */
   async housekeep(now: Date): Promise<void> {
     const c = await this.o.helper?.().catch(() => null);
     await pruneHelpers(this.env.base, c ? c.digest.slice(0, 16) : '', now.getTime());
@@ -431,6 +481,9 @@ export function guiMachine(o: GUIMachineOptions = {}) {
       actions: {},
       ops: { [Op.GUI]: (conn, h, ctx) => gui.serve(conn, h, ctx) },
       housekeep: (now) => gui.housekeep(now),
+      // The display servers' and the keeper's output (display/server.ts,
+      // startKeeper).
+      logs: ['xvfb.log', 'xwayland.log', 'gui-keep.log'].map((f) => posix.join(env.host, f)),
       handOver: () => gui.handOver(),
       close: () => gui.close(),
     };

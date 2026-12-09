@@ -8,11 +8,12 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Options, Query } from '@anthropic-ai/claude-agent-sdk';
+import type { Options, Query, SDKAssistantMessageError, SDKRateLimitInfo } from '@anthropic-ai/claude-agent-sdk';
 import type { ChatSpec } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
 import { AgentProcesses, type StopTiming } from '../agentproc.ts';
 import { agentEnv, type Env } from '../host/env.ts';
+import { httpStatusCode, OneshotCode, oneshotFail } from '../oneshotfail.ts';
 import { modelOptionsOf } from './config.ts';
 import type { SdkModule, SdkSource } from './load.ts';
 import { AgentSpawn, Prompts, spawner } from './sdk.ts';
@@ -22,6 +23,47 @@ const CLAUDE_ONESHOT_TIMING: StopTiming = { grace: 2000, term: 3000, drain: 1000
 const SDK_VARIABLE = 'CLAUDE_AGENT_SDK_VERSION';
 /** How long Claude Code may take to start and list its models. */
 const MODELS_TIMEOUT_MS = 30_000;
+/** The agent's name in the failures' messages. */
+const AGENT = 'claude';
+
+/** The kinds of an assistant message's error (the SDK's
+ * SDKAssistantMessageError) a failure's code is read from. */
+const ClaudeError = {
+  AuthenticationFailed: 'authentication_failed',
+  CloudCredentialError: 'cloud_credential_error',
+  BillingError: 'billing_error',
+  RateLimit: 'rate_limit',
+  /** The answer was cut at the output limit: an answer, not a failure. */
+  MaxOutputTokens: 'max_output_tokens',
+} as const satisfies Record<string, SDKAssistantMessageError>;
+
+/** A rate limit event's status when the request was refused. */
+const RATE_LIMIT_REJECTED: SDKRateLimitInfo['status'] = 'rejected';
+
+/** What a failed run states about why: its assistant message's error kind,
+ * the endpoint's HTTP status of its result (api_error_status), and whether
+ * a rate limit event said the subscription refused the request. */
+export interface ClaudeFailure {
+  error?: string;
+  apiStatus?: number;
+  limitRejected?: boolean;
+}
+
+/** The code of a failed run, from what it states (the chat adapter reads
+ * a refused sign-in the same way: claude/session.ts); anything else is
+ * provider_error. */
+export function claudeFailureCode(f: ClaudeFailure): OneshotCode {
+  switch (f.error) {
+    case ClaudeError.AuthenticationFailed:
+    case ClaudeError.CloudCredentialError:
+      return OneshotCode.AuthRequired;
+    case ClaudeError.BillingError:
+      return OneshotCode.QuotaExceeded;
+    case ClaudeError.RateLimit:
+      return OneshotCode.RateLimited;
+  }
+  return httpStatusCode(f.apiStatus) ?? (f.limitRejected ? OneshotCode.RateLimited : OneshotCode.ProviderError);
+}
 
 export interface ClaudeOneshotRequest {
   argv: readonly string[];
@@ -172,47 +214,61 @@ export async function runClaudeOneshot(req: ClaudeOneshotRequest): Promise<Claud
     let model = req.model || 'claude';
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
-    let authFailed = false;
-    let errorDetail = '';
+    // A failed run: what it states about why, and what Claude Code said.
+    let failed = false;
+    const failure: ClaudeFailure = {};
+    let said = '';
+    let why = '';
 
     for await (const frame of q) {
       if (req.signal.aborted) break;
       const f = frame as Record<string, unknown>;
       if (f.type === 'assistant') {
-        if (f.error === 'authentication_failed') authFailed = true;
         const msg = f.message as { model?: unknown; usage?: { input_tokens?: unknown; output_tokens?: unknown } } | undefined;
         if (typeof msg?.model === 'string' && msg.model) model = msg.model;
         if (typeof msg?.usage?.input_tokens === 'number') inputTokens = msg.usage.input_tokens;
         if (typeof msg?.usage?.output_tokens === 'number') outputTokens = msg.usage.output_tokens;
         const t = textOfMessage(f);
-        if (t) assistantText += t;
+        if (typeof f.error === 'string' && f.error !== ClaudeError.MaxOutputTokens) {
+          // The message is the API error's text (a usage limit with its
+          // reset time, a refused sign-in), not an answer.
+          failed = true;
+          failure.error = f.error;
+          if (t.trim()) said = t.trim();
+        } else if (t) assistantText += t;
+      } else if (f.type === 'rate_limit_event') {
+        const info = f.rate_limit_info as { status?: unknown } | undefined;
+        if (info?.status === RATE_LIMIT_REJECTED) failure.limitRejected = true;
       } else if (f.type === 'result') {
-        if (f.is_error === true) {
-          const errs = Array.isArray(f.errors) ? f.errors.filter((x): x is string => typeof x === 'string').join('; ') : '';
-          const lower = errs.toLowerCase();
-          if (lower.includes('not logged in') || lower.includes('authentication') || lower.includes('unauthorized')) {
-            authFailed = true;
-          }
-          errorDetail = errs || String(f.subtype ?? 'failed');
-        }
         const usage = f.usage as { input_tokens?: unknown; output_tokens?: unknown } | undefined;
         if (typeof usage?.input_tokens === 'number') inputTokens = usage.input_tokens;
         if (typeof usage?.output_tokens === 'number') outputTokens = usage.output_tokens;
-        const t = textOfMessage(f);
-        if (t) resultText = t;
+        if (f.is_error === true) {
+          failed = true;
+          why = typeof f.subtype === 'string' ? f.subtype : '';
+          if (typeof f.api_error_status === 'number') failure.apiStatus = f.api_error_status;
+          // A turn that ended on an API error has its text as the result;
+          // the other error subtypes have theirs in errors.
+          const errs = Array.isArray(f.errors) ? f.errors.filter((x): x is string => typeof x === 'string').join('; ') : '';
+          const text = (typeof f.result === 'string' ? f.result : '').trim() || errs.trim();
+          if (text) said = text;
+        } else {
+          const t = textOfMessage(f);
+          if (t) resultText = t;
+        }
       }
     }
 
     if (req.signal.aborted) throw req.signal.reason;
-    if (authFailed) throw new Fail('auth_required', 503, 'Claude Code subscription requires login');
-    if (errorDetail) throw new Fail('provider_error', 502, `claude: ${errorDetail}`);
+    if (failed) throw oneshotFail(claudeFailureCode(failure), AGENT, said, why || failure.error);
     const text = (resultText || assistantText).trim();
-    if (!text) throw new Fail('provider_error', 502, 'claude: empty output');
+    if (!text) throw oneshotFail(OneshotCode.ProviderError, AGENT, '', 'empty output');
     return { text, model, inputTokens, outputTokens };
   } catch (e) {
     if (req.signal.aborted) throw e;
     if (e instanceof Fail) throw e;
-    throw new Fail('provider_error', 502, `claude: ${(e as Error).message}`);
+    // What the SDK or Claude Code failed with (it did not start, it ended).
+    throw oneshotFail(OneshotCode.ProviderError, AGENT, (e as Error).message);
   } finally {
     req.signal.removeEventListener('abort', onAbort);
     // Stop gracefully (stdin EOF -> grace -> SIGTERM -pgid -> SIGKILL -pgid)
@@ -294,7 +350,7 @@ export async function listClaudeModels(req: ClaudeModelsRequest): Promise<{ id: 
   } catch (e) {
     if (req.signal.aborted) throw e;
     if (e instanceof Fail) throw e;
-    throw new Fail('provider_error', 502, `claude: models: ${(e as Error).message}`);
+    throw oneshotFail(OneshotCode.ProviderError, `${AGENT}: models`, (e as Error).message);
   } finally {
     clearTimeout(timer);
     if (onAbort) req.signal.removeEventListener('abort', onAbort);

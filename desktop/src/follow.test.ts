@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bindingsOf, followHub, settingsOf, type HubLink, type ShellSettings } from './follow';
+import { bindingsOf, followHub, settingsOf, UI_SHELL_SETTINGS, type HubLink, type ShellSettings } from './follow';
 import type { Binding } from './menu';
 
 test('the bindings of the platform, well-formed ones only', () => {
@@ -48,6 +48,30 @@ test('the theme, language, zoom, UI font size and material settings, defaults fo
     assert.equal(settingsOf(values('dark', 'en', 100, 13, m))?.material, 'opaque', String(m));
   assert.deepEqual(settingsOf({ values: {} }), defaults);
   assert.equal(settingsOf(null), undefined);
+
+  // If definitions are present, non-UI-owned keys are ignored even if present in values.
+  assert.deepEqual(
+    settingsOf({
+      definitions: [
+        { key: 'appearance.theme', owner: 'backend' },
+        { key: 'appearance.language', owner: 'ui' },
+        { key: 'window.zoom', owner: 'backend' },
+      ],
+      values: {
+        'appearance.theme': { value: 'dark' },
+        'appearance.language': { value: 'zh-CN' },
+        'window.zoom': { value: 150 },
+      },
+    }),
+    { ...defaults, language: 'zh-CN' },
+  );
+  assert.deepEqual(UI_SHELL_SETTINGS, [
+    'appearance.theme',
+    'appearance.language',
+    'window.zoom',
+    'appearance.uiFontSize',
+    'window.material',
+  ]);
 });
 
 /** A stand-in for the hub: its event channel and its API. */
@@ -76,31 +100,46 @@ function fakeHub(replies: Record<string, unknown>) {
 
 const settle = () => new Promise((r) => setImmediate(r));
 
-test('reads the state once the channel is open, then follows its messages', async (t) => {
+test('reads local UI-side settings and keybindings once /api/ui/ws is open, then follows UI messages only', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { hub, sockets, fetched } = fakeHub({
-    '/api/settings': { values: { 'appearance.theme': { value: 'dark' } } },
+    '/api/ui/settings': {
+      definitions: [{ key: 'appearance.theme', owner: 'ui' }],
+      values: { 'appearance.theme': { value: 'dark' } },
+    },
     '/api/keybindings': { commands: [], effective: { mac: [{ key: 'cmd+t', command: 'tab.new', when: 'terminal' }] } },
   });
-  const got: { bindings: Binding[][]; settings: ShellSettings[] } = { bindings: [], settings: [] };
-  const stop = followHub(hub, 'mac', { bindings: (b) => got.bindings.push(b), settings: (s) => got.settings.push(s) });
-  assert.equal(sockets[0].path, '/ws');
+  const got: { bindings: Binding[][]; settings: ShellSettings[]; webApps: number } = { bindings: [], settings: [], webApps: 0 };
+  const stop = followHub(hub, 'mac', {
+    bindings: (b) => got.bindings.push(b),
+    settings: (s) => got.settings.push(s),
+    webApps: () => {
+      got.webApps++;
+    },
+  });
+  assert.equal(sockets[0].path, '/api/ui/ws');
   assert.deepEqual(fetched, []);
   sockets[0].on.open();
   await settle();
-  assert.deepEqual(fetched.sort(), ['/api/keybindings', '/api/settings']);
+  assert.deepEqual(fetched.sort(), ['/api/keybindings', '/api/ui/settings']);
   assert.deepEqual(got.settings, [{ theme: 'dark', language: 'auto', zoom: 1, uiFontSize: 13, material: 'opaque' }]);
   assert.deepEqual(got.bindings, [[{ key: 'cmd+t', command: 'tab.new', when: 'terminal' }]]);
+  assert.equal(got.webApps, 1);
 
-  // A rebinding arrives as a push, with the bindings of every platform.
+  // A rebinding or UI settings change arrives as a push on /api/ui/ws.
   sockets[0].push({ t: 'keybindings', effective: { mac: [{ key: 'cmd+shift+t', command: 'tab.new', when: 'terminal' }], pc: [] } });
-  sockets[0].push({ t: 'settings', values: { 'appearance.language': { value: 'zh-CN' }, 'window.zoom': { value: 90 } } });
+  sockets[0].push({ t: 'ui.settings', values: { 'appearance.language': { value: 'zh-CN' }, 'window.zoom': { value: 90 } } });
+  // Backend-side events (including legacy combined 'settings' and 'machines') are ignored.
+  sockets[0].push({ t: 'settings', values: { 'appearance.theme': { value: 'light' } } });
+  sockets[0].push({ t: 'webApps', rev: 2 });
   sockets[0].push({ t: 'machines', list: [] });
   sockets[0].on.message('not json');
   sockets[0].on.message(new Uint8Array([1]));
   assert.deepEqual(got.bindings.at(-1), [{ key: 'cmd+shift+t', command: 'tab.new', when: 'terminal' }]);
   assert.deepEqual(got.settings.at(-1), { theme: 'system', language: 'zh-CN', zoom: 0.9, uiFontSize: 13, material: 'opaque' });
+  assert.equal(got.settings.length, 2);
   assert.equal(got.bindings.length, 2);
+  assert.equal(got.webApps, 2);
 
   stop();
   assert.ok(sockets[0].closed);

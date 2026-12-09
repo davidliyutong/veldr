@@ -10,8 +10,12 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Cpu, KeyRound, Terminal } from 'lucide-react';
+import { actions } from '../../actions';
 import { useStore } from '../../state/store';
+import { useTerms } from '../../state/terms';
+import * as L from '../../term/layout';
 import { t } from '../../i18n';
+import { useSecondTick } from '../../lib/scheduler';
 import {
   answerRequest,
   dropRequest,
@@ -43,7 +47,7 @@ export function VaultApprovals() {
   const list = Object.values(requests).sort((a, b) => a.created.localeCompare(b.created));
   if (!list.length) return null;
   return createPortal(
-    <div className="vault-approvals" role="region" aria-label={t('vault.requests')}>
+    <div className="vault-approvals" data-float="" role="region" aria-label={t('vault.requests')}>
       {list.map((r) => (
         <RequestCard key={r.id} req={r} />
       ))}
@@ -64,12 +68,8 @@ export function requestText(r: VaultRequest): string {
 /** Seconds left before a request expires (a denial). */
 function useLeft(expires: string): number {
   const end = Date.parse(expires);
-  const [left, setLeft] = useState(() => Math.max(0, Math.round((end - Date.now()) / 1000)));
-  useEffect(() => {
-    const id = setInterval(() => setLeft(Math.max(0, Math.round((end - Date.now()) / 1000))), 1000);
-    return () => clearInterval(id);
-  }, [end]);
-  return left;
+  const now = useSecondTick(Number.isFinite(end));
+  return Number.isFinite(end) ? Math.max(0, Math.round((end - now) / 1000)) : 0;
 }
 
 export function RequestCard({ req }: { req: VaultRequest }) {
@@ -114,6 +114,10 @@ export function RequestCard({ req }: { req: VaultRequest }) {
       setBusy(false);
     }
   };
+  const shown = useTerms((st) => {
+    const layout = req.terminal ? st.machines[req.m]?.layout : undefined;
+    return !!layout && !!L.locate(layout, req.terminal!);
+  });
   return (
     <div className="vault-request" role="alertdialog" aria-label={t('vault.request.title')} data-request={req.id}>
       <div className="vault-request-head">
@@ -131,6 +135,12 @@ export function RequestCard({ req }: { req: VaultRequest }) {
           <Terminal />
           {req.terminal && <span>{t('vault.request.terminal', { terminal: req.terminal })}</span>}
           {req.cwd && <span className="ellipsis">{req.cwd}</span>}
+          {/* The terminal that asked, when a pane of this page shows it. */}
+          {req.terminal && shown && (
+            <button type="button" className="link" data-show-terminal="" onClick={() => actions.focusPane(req.m, req.terminal!)}>
+              {t('vault.request.showTerminal')}
+            </button>
+          )}
         </div>
       )}
       {(req.process ?? []).length > 0 && (

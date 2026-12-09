@@ -1,0 +1,35 @@
+/* A chat's page body (ui/ChatPage.tsx): the conversation view filling the
+   page under its bar, its list scrolling, its composer at the foot clear of
+   the home indicator (or right above the keyboard), both inset to the
+   screen's side safe areas. The view's own narrow layout does the rest. */
+.chat-page {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+.chat-page > .conv {
+  flex: 1;
+}
+.chat-page > .ui-loading {
+  justify-content: center;
+  padding: 48px var(--page-x);
+}
+.chat-page .conv-list {
+  padding-left: calc(var(--page-x) + var(--safe-left));
+  padding-right: calc(var(--page-x) + var(--safe-right));
+}
+.chat-page .conv-composer {
+  padding: 4px calc(10px + var(--safe-right)) calc(8px + var(--safe-bottom)) calc(10px + var(--safe-left));
+  background: var(--bg);
+}
+.chat-page .conv-agent-queue {
+  padding-left: calc(10px + var(--safe-left));
+  padding-right: calc(10px + var(--safe-right));
+}
+/* Code and tables scroll sideways inside their block, not the page. */
+.chat-page pre,
+.chat-page table {
+  max-width: 100%;
+  overflow-x: auto;
+}

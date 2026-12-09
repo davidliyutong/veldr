@@ -3,7 +3,7 @@ import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
 import yauzl from 'yauzl';
-import { ChunkReader, Op } from '#shared/proto/agentproto/index.ts';
+import { ChunkReader, Op, type Stat } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
 import { archiveNames } from './fsops.ts';
 import { rig, type Rig } from './testing.ts';
@@ -115,6 +115,34 @@ test('a reader that goes away stops the archive; the agent goes on', async () =>
   await conn.reader.exactly(1000);
   conn.stream.destroy();
   expect((await r.session.request({ op: Op.Hello })).ok).toBe(true);
+});
+
+test('a listing: entries with what they are, through a link at its name; a file or a missing path is not found', async () => {
+  r = await rig();
+  const d = join(r.home, 'listed');
+  mkdirSync(join(d, 'sub'), { recursive: true });
+  writeFileSync(join(d, 'f'), 'abc');
+  symlinkSync(join(d, 'f'), join(d, 'l'));
+  symlinkSync(join(d, 'nowhere'), join(d, 'dangling'));
+  symlinkSync(d, join(r.home, 'via'));
+  const list = async (path: string) => {
+    const rep = await r!.session
+      .request({ op: Op.FsList, path })
+      .catch((e: { reply?: { code?: string } }) => ({ ok: false, code: e.reply?.code }));
+    return rep.ok
+      ? Object.fromEntries((rep as { entries: Stat[] }).entries.map((e) => [e.name, [e.is_dir, e.is_link ?? false, e.size]]))
+      : rep.code;
+  };
+  const want = {
+    sub: [true, false, expect.any(Number)],
+    f: [false, false, 3],
+    l: [false, true, 3],
+    dangling: [false, true, expect.any(Number)],
+  };
+  expect(await list(d)).toEqual(want);
+  expect(await list(join(r.home, 'via'))).toEqual(want);
+  expect(await list(join(r.home, 'missing'))).toBe('not_found');
+  expect(await list(join(d, 'f'))).toBe('not_found');
 });
 
 test('names at the root of an archive', () => {

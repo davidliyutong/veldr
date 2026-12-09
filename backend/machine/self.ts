@@ -18,9 +18,10 @@ export const buildFile = (): string => (compiled() ? process.execPath : Bun.main
 
 let info: NodeInfo | undefined;
 
-/** This process's build: a digest of its file (12 hex digits, as the Go
- * build names its executable's), the version and when the file was written
- * (Unix nanoseconds, which order two builds of one version). */
+/** This process's build: a digest of its file (the first 12 hex digits of
+ * its SHA-256, as the hub names a node's build: nodeBuild of
+ * #kernel/machines/transport/builds.ts), the version and when the file was
+ * written (Unix nanoseconds, which order two builds of one version). */
 export function selfInfo(): NodeInfo {
   if (!info) {
     const file = buildFile();

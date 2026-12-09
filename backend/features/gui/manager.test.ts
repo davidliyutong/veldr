@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { GUIEnc, parseFrameHeader, type GUIStatus } from '#shared/proto/agentproto/index.ts';
-import { agentDialer, localSpec, memoryAudit, running, sleep, sshSpec, testMachines, waitFor } from '#kernel/testing.ts';
+import { GUIEnc, parseFrameHeader, type GUIStatus, type Info } from '#shared/proto/agentproto/index.ts';
+import { agentDialer, localSpec, memoryAudit, running, sleep, sshSpec, TEST_INFO, testMachines, waitFor } from '#kernel/testing.ts';
 import type { Session } from '#kernel/machines/transport/session.ts';
 import { Display } from './display.ts';
 import { EnableError, type Shells } from './enable.ts';
@@ -18,14 +18,16 @@ afterEach(async () => {
 interface SetupOptions {
   flags?: Record<string, string>;
   status?: Partial<GUIStatus>;
-  encoder?: (os: string, arch: string) => Promise<{ gz: Uint8Array; digest: string }>;
+  encoder?: (os: string, arch: string, libc?: string) => Promise<{ gz: Uint8Array; digest: string }>;
+  /** What m1's node tells of itself beyond the fake agent's. */
+  info?: Partial<Info>;
 }
 
 /** A manager over a local machine and an ssh machine m1, whose agents
  * serve a fake display, running until the test ends. */
 function setup(o: SetupOptions = {}) {
   const disp = new FakeDisplay(o.status);
-  const dial = agentDialer({ serve: disp.serve });
+  const dial = agentDialer({ serve: disp.serve, ...(o.info ? { info: { ...TEST_INFO, ...o.info } } : {}) });
   const machines = testMachines([localSpec(), sshSpec('m1')], { dial });
   const settings = testSettings(o.flags);
   const audit = memoryAudit();
@@ -38,7 +40,7 @@ function setup(o: SetupOptions = {}) {
     logger: (l) => void logs.push(l),
     publish: (st) => void states.push(st),
     encoder: o.encoder,
-    timing: { retryMinMs: 30, retryMaxMs: 200, detachMs: 300, interruptPauseMs: 1 },
+    timing: { retryMinMs: 30, retryMaxMs: 200, detachMs: 300, interruptPauseMs: 1, pendingMs: 50 },
   });
   stops.push(running(machines), running(mgr));
   const m1 = () => machines.get('m1')!;
@@ -211,6 +213,14 @@ describe('preparing a display', () => {
     await waitFor('the log', () => t.logs.includes('gui m1: video encoders [libvpx]'));
   });
 
+  // A node on musl gets musl's encoder.
+  test("musl's video encoder", async () => {
+    const gz = Buffer.alloc(16, 7);
+    const t = setup({ info: { libc: 'musl' }, encoder: async (os, arch, libc) => ({ gz, digest: `${os}-${arch}-${libc}-digest` }) });
+    await waitFor('the install', () => t.disp.installed !== null);
+    expect(t.disp.actions).toContain('video-install linux-amd64-musl-digest');
+  });
+
   // A build without the machine's encoder uses the one the machine build
   // carries (the TypeScript machine build's), asked for without a digest.
   test("the machine's own encoder", async () => {
@@ -220,7 +230,8 @@ describe('preparing a display', () => {
     expect(t.disp.count('video-install')).toBe(0);
   });
 
-  // With gpupick on, a machine with several NVIDIA GPUs gets the library.
+  // A machine with several NVIDIA GPUs gets the library (a GPU chosen for
+  // it or for a pane needs it); panes get it with gpupick on.
   test('GPU selection', async () => {
     const gpus = [
       { index: 0, minor: 0, uuid: 'GPU-a' },
@@ -228,12 +239,72 @@ describe('preparing a display', () => {
     ];
     const t = setup({ status: { gpus } });
     await t.phase('ready');
-    await sleep(30);
-    expect(t.disp.count('pick')).toBe(0);
+    await waitFor('the library', () => t.disp.count('pick') === 1);
+    expect(t.mgr.paneEnv(t.m1())?.LD_PRELOAD).toBeUndefined();
     t.settings.set('gui.gpuPick', 'm1', true);
     await waitFor('pick', () => t.last()?.pick === true);
     expect(t.mgr.paneEnv(t.m1())).toMatchObject({ LD_PRELOAD: '/h/gpupick.so', GPUPICK_TABLE: 'GPU-a=0,GPU-b=1' });
     expect(t.audit.records().find((r) => r.event === 'gui.pick')).toMatchObject({ machine: 'm1' });
+  });
+});
+
+describe('GPU choice and overrides', () => {
+  const gpus = [
+    { index: 0, minor: 0, uuid: 'GPU-aaaaaaaa' },
+    { index: 1, minor: 1, uuid: 'GPU-bbbbbbbb' },
+  ];
+
+  // Choosing another GPU while a program uses the display leaves it
+  // pending (with the programs named) and attached; Switch now restarts it
+  // on that GPU; the programs ending lets it switch by itself.
+  test('pending, Switch now, and switching once free', async () => {
+    const t = setup({ status: { gpu_display: true, gpus } });
+    await t.phase('ready');
+    expect(t.last()?.display_gpu).toBe('GPU-aaaaaaaa');
+    t.disp.busy = [{ pid: 7, comm: 'isaac-sim' }];
+    t.settings.set('gui.gpuChoice', 'm1', 'GPU-bbbbbbbb');
+    await waitFor('pending', () => t.last()?.pending?.gpu === 'GPU-bbbbbbbb');
+    expect(t.last()?.pending?.procs).toEqual([{ pid: 7, comm: 'isaac-sim' }]);
+    expect(t.disp.attaches.length).toBe(1);
+    await t.mgr.restartDisplay(t.m1());
+    await waitFor('the display on the chosen GPU', () => t.last()?.phase === 'ready' && t.last()?.display_gpu === 'GPU-bbbbbbbb');
+    expect(t.disp.actions).toContain('restart-display auto GPU-bbbbbbbb');
+    expect(t.audit.records().find((r) => r.event === 'gui.restart-display')).toMatchObject({ machine: 'm1' });
+    expect(t.last()?.pending).toBeUndefined();
+    expect(t.disp.attaches.length).toBe(2);
+    // Back to auto while busy: pending; the program ends: switched.
+    t.settings.reset('gui.gpuChoice', 'm1');
+    await waitFor('pending', () => t.last()?.pending?.gpu === 'GPU-aaaaaaaa');
+    t.disp.busy = [];
+    await waitFor('switched once free', () => t.last()?.phase === 'ready' && t.last()?.display_gpu === 'GPU-aaaaaaaa', 3000);
+  });
+
+  // Pausing detaches (panes get no display) and resuming attaches again;
+  // no GPU asks for the plain display and VP8 only; a blocked GPU is not
+  // the display's.
+  test('overrides', async () => {
+    const t = setup({ status: { gpu_display: true, gpus } });
+    await t.phase('ready');
+    t.mgr.setOverrides(t.m1(), { paused: true });
+    await t.phase('paused');
+    expect(t.mgr.paneEnv(t.m1())).toBeUndefined();
+    await waitFor('detached', () => t.disp.attaches[0].closed);
+    t.mgr.setOverrides(t.m1(), { paused: false });
+    await t.phase('ready');
+    expect(t.disp.attaches.length).toBe(2);
+    t.mgr.setOverrides(t.m1(), { blockedGPUs: ['GPU-aaaaaaaa'] });
+    await waitFor('the other GPU', () => t.last()?.phase === 'ready' && t.last()?.display_gpu === 'GPU-bbbbbbbb');
+    expect(t.disp.actions).toContain('start auto auto GPU-aaaaaaaa');
+    t.mgr.setOverrides(t.m1(), { noGPU: true });
+    await waitFor('the plain display', () => t.last()?.phase === 'ready' && t.last()?.display === 'xvfb');
+    const a = await t.disp.attached(t.disp.attaches.length - 1);
+    const d = t.mgr.display(t.m1());
+    await a.event({ ev: 'window', window: { id: 1, title: 'sim', w: 640, h: 480 } });
+    await waitFor('the window', () => d.router.windows.has(1));
+    d.router.attach(1, new Viewer(() => true, ['avc1', 'vp8']));
+    await waitFor('watch', () => a.commands.some((c) => c.cmd === 'watch'));
+    expect(a.commands.find((c) => c.cmd === 'watch')?.codecs).toEqual(['vp8']);
+    expect(t.last()?.overrides).toEqual({ no_gpu: true, blocked: ['GPU-aaaaaaaa'] });
   });
 });
 

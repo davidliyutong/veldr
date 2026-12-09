@@ -12,8 +12,8 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { DesktopShell, OpenedFolders } from '../shell';
-import { FakeXhr } from './fakeXhr';
+import type { DesktopShell, OpenedFolders } from '../host/contract';
+import { FakeUpload } from './fakeUpload';
 import { workspaceTitle } from '../term/layout';
 
 vi.mock('../lib/conn', () => ({
@@ -64,14 +64,14 @@ function dragEvent(type: string, items: DataTransferItem[]) {
 }
 
 /** Upload replies; a directory named /readonly takes no file. */
-vi.stubGlobal('XMLHttpRequest', FakeXhr);
+vi.stubGlobal('fetch', FakeUpload.fetch);
 function answer(url: string): [number, unknown] {
   const q = new URL(url, 'http://hub').searchParams;
   const dir = q.get('dir') ?? '/home/u/uploads';
-  if (dir === '/readonly') return [502, { error: 'agent fs.write: open /readonly/.tmp-1: permission denied' }];
+  if (dir === '/readonly') return [403, { error: 'denied', message: 'agent fs.write: open /readonly/.tmp-1: permission denied' }];
   return [200, { name: q.get('name'), size: 0, path: `${dir}/${q.get('name')}` }];
 }
-const uploads = () => FakeXhr.requests.map((r) => r.url);
+const uploads = () => FakeUpload.requests.map((r) => r.url);
 
 let store: typeof import('../state/store');
 let drop: typeof import('../drop');
@@ -96,8 +96,8 @@ beforeEach(() => {
   hub.machine('local');
   hub.machine('ws2');
   hub.install();
-  FakeXhr.reset();
-  FakeXhr.reply = answer;
+  FakeUpload.reset();
+  FakeUpload.reply = answer;
   store.useStore.setState({
     viewOnly: false,
     toasts: [],
@@ -183,18 +183,17 @@ describe('dropped folders', () => {
     act(() => store.useStore.setState({ machines }));
   });
 
-  it('are not taken in a browser, which has no desktop bridge', async () => {
-    vi.resetModules();
-    delete (globalThis as { desktopShell?: unknown }).desktopShell;
-    const browser = await import('../drop');
-    const fresh = await import('../state/store');
-    fresh.useStore.setState({ machines: store.useStore.getState().machines });
+  it('are not taken in a browser, which has no desktop bridge', () => {
     expect(drop.folderDropTarget()?.id).toBe('local');
-    expect(browser.folderDropTarget()).toBeUndefined();
-    // Nor are files dropped on a local pane where they are: they are uploaded.
     expect(drop.filesAreOn('local')).toBe(true);
-    expect(browser.filesAreOn('local')).toBe(false);
-    (globalThis as { desktopShell?: unknown }).desktopShell = shell;
+    try {
+      delete (globalThis as { desktopShell?: unknown }).desktopShell;
+      expect(drop.folderDropTarget()).toBeUndefined();
+      // Nor are files dropped on a local pane where they are: they are uploaded.
+      expect(drop.filesAreOn('local')).toBe(false);
+    } finally {
+      (globalThis as { desktopShell?: unknown }).desktopShell = shell;
+    }
   });
 });
 
@@ -284,7 +283,7 @@ describe('files dropped on a pane', () => {
       '/api/m/ws2/upload?name=a.png&dir=%2Freadonly',
       '/api/m/ws2/upload?name=a.png',
     ]);
-    expect(toasts()).toContain('Could not save into /readonly (permission denied); uploading to the upload folder instead.');
+    expect(toasts()).toContain('Could not save into /readonly: Permission denied. Uploading to the upload folder instead.');
   });
 });
 

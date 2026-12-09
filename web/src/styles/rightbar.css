@@ -10,6 +10,8 @@
   background: var(--bg-1);
   border-left: 1px solid var(--line);
   min-height: 0;
+  -webkit-user-select: none;
+  user-select: none;
 }
 .rail-button {
   position: relative;
@@ -41,7 +43,7 @@
   top: 6px;
   bottom: 6px;
   width: 2px;
-  border-radius: 1px;
+  border-radius: var(--radius-xs);
   background: var(--accent);
 }
 .rail-button svg {
@@ -134,25 +136,83 @@
   border-left: 1px solid var(--line);
 }
 .panel-head {
+  /* One line of the header (its whole height but the top inset of a
+     macOS window's title bar). */
+  --panel-line: calc(var(--h-header) - var(--titlebar-top, 0px));
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+  flex: none;
+  min-height: var(--h-header);
+  padding: 0 4px 0 12px;
+  -webkit-user-select: none;
+  user-select: none;
+}
+/* The title and the actions: one line while they fit; else the actions go
+   below the title, right-aligned, Open in Pane and Hide staying on the
+   first line. The title keeps 6em beside the actions before they wrap. */
+.panel-head-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  column-gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.panel-head-end {
   display: flex;
   align-items: center;
   gap: 2px;
   flex: none;
-  height: var(--h-header);
-  padding: 0 4px 0 12px;
+  height: var(--panel-line);
 }
 .panel-title {
-  flex: 1;
+  flex: 1 1 6em;
+  min-width: 0;
+  line-height: var(--panel-line);
   font-weight: 600;
   font-size: var(--fs-sm);
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--fg-dim);
 }
+/* A panel's actions (PanelDef.actions, and PanelActions of its body),
+   right of its title, in the sidebar and in its pane's header. */
+.panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 2px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.panel-head .panel-actions {
+  min-height: var(--panel-line);
+}
+.panel-actions-slot {
+  display: contents;
+}
+.pane-header .panel-actions {
+  height: 100%;
+  margin-left: auto;
+}
+.pane-header .panel-actions + .pane-actions {
+  margin-left: 0;
+}
 .panel-body {
   flex: 1;
   min-height: 0;
   overflow: auto;
+}
+/* The kit's states in a panel (in the sidebar or a pane) keep off its edges. */
+:is(.panel-body, .panel-pane) .ui-error {
+  margin: 8px;
+}
+:is(.panel-body, .panel-pane) .ui-loading {
+  padding: 12px;
 }
 .panel-resizer {
   position: absolute;

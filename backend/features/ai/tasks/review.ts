@@ -7,6 +7,10 @@
 // its explanation when it is staged or its lines move, and gets a new one
 // in another file. Its surroundings (contextBefore/After) go into the
 // prompt only; neither they nor the diff's mode are part of the key.
+//
+// An explanation names the model that wrote it: the one the provider
+// reported (an agent on its own default model names it only then), else
+// the one the purpose chose. The cache key keeps the purpose's choice.
 import { createHash } from 'node:crypto';
 import { Fail } from '#kernel/fail.ts';
 import {
@@ -17,7 +21,7 @@ import {
   type ReviewRunRequest,
   type ReviewRunResponse,
 } from '../protocol.ts';
-import { buildReviewPrompt, PROMPT_VERSION } from '../prompts.ts';
+import { buildReviewPrompt, PROMPT_VERSION, stripThinkingBlocks } from '../prompts.ts';
 import type { ReviewExecContext } from '../routes.ts';
 import type { AiPersistence, ReviewCacheEntry } from '../store.ts';
 
@@ -76,8 +80,14 @@ interface EpochSnapshot {
   hunk: number;
 }
 
+/** A hunk's explanation and the model that wrote it. */
+interface Explained {
+  summary: string;
+  model: string;
+}
+
 interface InFlightEntry {
-  promise: Promise<string>;
+  promise: Promise<Explained>;
   machine: string;
   repo: string;
   path: string;
@@ -102,23 +112,94 @@ function raceSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+/** Scans text for balanced top-level JSON object/array slices while respecting
+ * JSON string escapes (so embedded code fences or trailing prose braces do not
+ * break extraction from ACP / local / compatible providers). */
+function balancedJsonCandidates(text: string): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch !== '{' && ch !== '[') continue;
+    const stack: string[] = [ch === '{' ? '}' : ']'];
+    let inString = false;
+    let escaped = false;
+    for (let j = i + 1; j < text.length; j++) {
+      const c = text[j]!;
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (c === '\\') escaped = true;
+        else if (c === '"') inString = false;
+        continue;
+      }
+      if (c === '"') {
+        inString = true;
+      } else if (c === '{') {
+        stack.push('}');
+      } else if (c === '[') {
+        stack.push(']');
+      } else if (c === '}' || c === ']') {
+        if (stack.at(-1) !== c) break;
+        stack.pop();
+        if (stack.length === 0) {
+          out.push(text.slice(i, j + 1));
+          i = j;
+          break;
+        }
+      }
+    }
+  }
+  return out;
+}
+
 /** Parses structured {"items":[{"hunkId","summary"}]} from model output,
- * tolerating markdown code fences when a provider (e.g. Anthropic) wraps JSON. */
+ * tolerating BOMs, reasoning blocks (<think>...</think>), outer and multiple
+ * markdown code fences (backtick or tilde, even with nested backticks inside
+ * summary strings), surrounding prose with braces, and bare array or
+ * single-item JSON fallbacks from ACP/compatible/local models. */
 export function parseReviewOutput(raw: string): Map<string, string> {
-  const trimmed = raw.trim();
-  const candidates = [trimmed];
-  const fenced = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed);
-  if (fenced?.[1]) candidates.push(fenced[1].trim());
-  const firstBrace = trimmed.indexOf('{');
-  const lastBrace = trimmed.lastIndexOf('}');
-  if (firstBrace >= 0 && lastBrace > firstBrace) candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+  const cleaned = stripThinkingBlocks(raw.replace(/^\uFEFF/, ''));
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  const add = (s: string) => {
+    const trimmed = s.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      candidates.push(trimmed);
+    }
+  };
+
+  add(cleaned);
+  // Unwrap a single outer fence first so inner code blocks in summaries stay intact.
+  const outerFence = /^\s*(```|~~~)(?:json[c5]?|js|javascript)?[ \t]*\r?\n([\s\S]*?)\r?\n\1\s*$/i.exec(cleaned);
+  if (outerFence?.[2]) add(outerFence[2]);
+  for (const m of cleaned.matchAll(/(```|~~~)(?:json[c5]?|js|javascript)?[ \t]*\r?\n?([\s\S]*?)\1/gi)) {
+    if (m[2]) add(m[2]);
+  }
+  for (const slice of balancedJsonCandidates(cleaned)) {
+    add(slice);
+  }
+  const firstBrace = cleaned.indexOf('{');
+  const lastBrace = cleaned.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) add(cleaned.slice(firstBrace, lastBrace + 1));
+  const firstBracket = cleaned.indexOf('[');
+  const lastBracket = cleaned.lastIndexOf(']');
+  if (firstBracket >= 0 && lastBracket > firstBracket) add(cleaned.slice(firstBracket, lastBracket + 1));
 
   for (const text of candidates) {
     try {
-      const parsed = JSON.parse(text) as { items?: Array<{ hunkId?: unknown; summary?: unknown }> };
-      if (!parsed || !Array.isArray(parsed.items)) continue;
+      const parsed = JSON.parse(text) as
+        | { items?: Array<{ hunkId?: unknown; summary?: unknown }>; hunkId?: unknown; summary?: unknown }
+        | Array<{ hunkId?: unknown; summary?: unknown }>;
+      const list = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray(parsed.items)
+          ? parsed.items
+          : parsed && typeof parsed === 'object' && typeof parsed.hunkId === 'string' && typeof parsed.summary === 'string'
+            ? [parsed]
+            : undefined;
+      if (!list) continue;
       const out = new Map<string, string>();
-      for (const item of parsed.items) {
+      for (const item of list) {
         if (typeof item?.hunkId === 'string' && typeof item?.summary === 'string' && item.summary.trim()) {
           out.set(item.hunkId, item.summary.trim());
         }
@@ -306,11 +387,10 @@ export class ReviewService {
       };
     }
 
-    // Step 1: Read cache hits first (never mutating last_accessed_at for a viewer's review).
+    // Step 1: Read cache hits first.
     const cachedMap = await this.store.getReviewBatch(
       candidates.map((c) => c.cacheKey),
       this.now(),
-      exec.readOnly,
     );
 
     const misses: PlannedHunk[] = [];
@@ -352,9 +432,12 @@ export class ReviewService {
 
     // Step 2: Coalesce against already in-flight keys, and deduplicate within
     // this request (identical hunks of one file, `~2` ids, share a key).
-    const joinExisting: Array<{ item: PlannedHunk; promise: Promise<string> }> = [];
+    const joinExisting: Array<{ item: PlannedHunk; promise: Promise<Explained> }> = [];
     const toCompute: PlannedHunk[] = [];
-    const localResolvers = new Map<string, { promise: Promise<string>; resolve: (s: string) => void; reject: (e: unknown) => void }>();
+    const localResolvers = new Map<
+      string,
+      { promise: Promise<Explained>; resolve: (e: Explained) => void; reject: (e: unknown) => void }
+    >();
     const firstOfKey = new Map<string, PlannedHunk>();
     const duplicates: Array<{ item: PlannedHunk; of: PlannedHunk }> = [];
 
@@ -370,9 +453,9 @@ export class ReviewService {
         joinExisting.push({ item, promise: existing.promise });
         continue;
       }
-      let resolve!: (s: string) => void;
+      let resolve!: (e: Explained) => void;
       let reject!: (e: unknown) => void;
-      const p = new Promise<string>((res, rej) => {
+      const p = new Promise<Explained>((res, rej) => {
         resolve = res;
         reject = rej;
       });
@@ -393,13 +476,15 @@ export class ReviewService {
       toCompute.push(item);
     }
 
-    const releaseInFlight = (key: string, ownPromise: Promise<string>) => {
+    const releaseInFlight = (key: string, ownPromise: Promise<Explained>) => {
       if (this.inFlight.get(key)?.promise === ownPromise) {
         this.inFlight.delete(key);
       }
     };
 
     const fileManifest = req.files.length > 1 ? req.files.map((f) => f.path).join('\n') : undefined;
+    /** The model the provider reported last (the response's model). */
+    let reportedModel = exec.model;
 
     try {
       // Step 3: Batch uncached hunks into structured LLM prompts.
@@ -445,6 +530,8 @@ export class ReviewService {
         });
 
         const parsed = parseReviewOutput(gen.text);
+        const model = gen.model || exec.model;
+        reportedModel = model;
         const toPersist: ReviewCacheEntry[] = [];
 
         for (const [pid, item] of promptIds) {
@@ -458,11 +545,11 @@ export class ReviewService {
               contentHash: item.contentHash,
               status: 'ok',
               summary,
-              model: exec.model,
+              model,
             };
-            ctl?.resolve(summary);
-            // Persist ONLY if not a viewer's review and no matching clear occurred since start.
-            if (!exec.readOnly && !this.wasClearedSince(item.epoch, req.machine, req.repo, item.path, item.contentHash)) {
+            ctl?.resolve({ summary, model });
+            // Persist only if no matching clear occurred since start.
+            if (!this.wasClearedSince(item.epoch, req.machine, req.repo, item.path, item.contentHash)) {
               toPersist.push({
                 cacheKey: item.cacheKey,
                 machine: req.machine,
@@ -471,7 +558,7 @@ export class ReviewService {
                 hunkDigest: item.contentHash,
                 language,
                 provider: exec.provider,
-                model: exec.model,
+                model,
                 promptVersion,
                 explanation: summary,
               });
@@ -512,23 +599,25 @@ export class ReviewService {
       await Promise.all(
         joinExisting.map(async ({ item, promise }) => {
           try {
-            const summary = await raceSignal(promise, exec.signal);
+            const { summary, model } = await raceSignal(promise, exec.signal);
             results[item.index] = {
               path: item.path,
               hunkId: item.hunkId,
               contentHash: item.contentHash,
               status: 'joined',
               summary,
-              model: exec.model,
+              model,
             };
           } catch (e) {
             if (exec.signal.aborted) throw e;
+            // The other request's failure, as it was.
             results[item.index] = {
               path: item.path,
               hunkId: item.hunkId,
               contentHash: item.contentHash,
               status: 'error',
-              reason: 'provider_error',
+              reason: e instanceof Fail ? e.code : 'provider_error',
+              ...(e instanceof Fail && e.detail ? { detail: e.detail } : {}),
             };
           }
         }),
@@ -543,7 +632,7 @@ export class ReviewService {
     return {
       task: 'review',
       provider: exec.provider,
-      model: exec.model,
+      model: reportedModel,
       promptVersion,
       items: results,
       durationMs: Math.max(0, this.now() - started),

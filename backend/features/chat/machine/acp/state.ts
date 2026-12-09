@@ -1,8 +1,8 @@
 // What a chat states of its ACP agent's session: its configuration options
 // (and the session modes of the protocol's older way, as an option of the
 // chat's own), its slash commands, its usage; each read from the agent's
-// JSON leniently, as Go's decoding of the same members does (a member of
-// another type than the protocol's leaves out what holds it), and bounded.
+// JSON leniently (a member of another type than the protocol's leaves out
+// what holds it), and bounded.
 import * as chat from '#shared/proto/chatproto/index.ts';
 
 // Bounds of what a chat keeps of its agent's state.
@@ -59,16 +59,15 @@ export const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== nu
 /** Whether a member holds a value: there and not null. */
 export const present = (v: unknown): boolean => v !== undefined && v !== null;
 
-/** A string member as Go decodes one into a string: "" for none (or
- * null), undefined for a value of another type, which fails the decoding of
- * what holds it. */
+/** A string member: "" for none (or null), undefined for a value of
+ * another type, which leaves out what holds it. */
 export function str(v: unknown): string | undefined {
   if (v === undefined || v === null) return '';
   return typeof v === 'string' ? v : undefined;
 }
 
-/** An integer member as Go decodes one into an int64: undefined for none,
- * NaN for a value of another type (a fraction, a string). */
+/** An integer member: undefined for none, NaN for a value of another type
+ * (a fraction, a string). */
 export function int(v: unknown): number | undefined {
   if (v === undefined || v === null) return undefined;
   return typeof v === 'number' && Number.isInteger(v) ? v : NaN;
@@ -79,8 +78,8 @@ function strings(o: Obj, ...keys: string[]): boolean {
   return keys.every((k) => str(o[k]) !== undefined);
 }
 
-/** An array member as Go decodes one into a slice: [] for none, undefined
- * for a value of another type. */
+/** An array member: [] for none (or null), undefined for a value of
+ * another type. */
 function arr(v: unknown): unknown[] | undefined {
   if (v === undefined || v === null) return [];
   return Array.isArray(v) ? v : undefined;
@@ -97,12 +96,12 @@ export function configOptions(raw: unknown): chat.ConfigOption[] | null {
     const values = arr(w.options);
     const id = str(w.id)!;
     // Boolean options need a capability this client does not state; a
-    // current value of null is Go's "", none at all no option.
+    // current value of null is "", none at all no option.
     const current = w.currentValue === null ? '' : w.currentValue;
     if (values === undefined || id === '' || w.type !== chat.CONFIG_SELECT || typeof current !== 'string') continue;
     const description = clip(str(w.description)!, MAX_TEXT);
     const category = clip(str(w.category)!, MAX_NAME);
-    // The members in the order Go writes them.
+    // The members in ConfigOption's order.
     const o: chat.ConfigOption = {
       id: clip(id, MAX_NAME),
       name: clip(str(w.name)!, MAX_NAME),
@@ -122,7 +121,7 @@ export function configOptions(raw: unknown): chat.ConfigOption[] | null {
 /** Adds an option's values, and those of its groups (one level). */
 function addValues(o: chat.ConfigOption, raw: unknown[], depth: number): void {
   for (const v of raw) {
-    if (o.options!.length === MAX_CONFIG_VALUES) return;
+    if (o.options.length === MAX_CONFIG_VALUES) return;
     if (!isObj(v) || !strings(v, 'name', 'description', 'group') || (present(v.value) && typeof v.value !== 'string')) continue;
     const group = arr(v.options);
     if (group === undefined) continue;
@@ -130,7 +129,7 @@ function addValues(o: chat.ConfigOption, raw: unknown[], depth: number): void {
       const cv: chat.ConfigValue = { value: v.value, name: clip(str(v.name)!, MAX_NAME) };
       const description = clip(str(v.description)!, MAX_TEXT);
       if (description) cv.description = description;
-      o.options!.push(cv);
+      o.options.push(cv);
     } else if (present(v.options) && depth === 0) {
       addValues(o, group, depth + 1);
     }
@@ -155,11 +154,11 @@ export function modesOption(raw: unknown, id: string): chat.ConfigOption | null 
   for (const m of modes) {
     if (!isObj(m)) continue;
     const value = str(m.id)!;
-    if (value !== '' && o.options!.length < MAX_CONFIG_VALUES) {
+    if (value !== '' && o.options.length < MAX_CONFIG_VALUES) {
       const cv: chat.ConfigValue = { value, name: clip(str(m.name)!, MAX_NAME) };
       const description = clip(str(m.description)!, MAX_TEXT);
       if (description) cv.description = description;
-      o.options!.push(cv);
+      o.options.push(cv);
     }
   }
   return o;
@@ -173,11 +172,11 @@ export const optionOf = (opts: readonly chat.ConfigOption[], category: string): 
 export const optionByID = (opts: readonly chat.ConfigOption[], id: string): chat.ConfigOption | undefined => opts.find((o) => o.id === id);
 
 /** Whether value is one of the option's. */
-export const hasValue = (o: chat.ConfigOption, value: string): boolean => (o.options ?? []).some((v) => v.value === value);
+export const hasValue = (o: chat.ConfigOption, value: string): boolean => o.options.some((v) => v.value === value);
 
 /** A copy of opts that shares nothing with it. */
 export const cloneConfig = (opts: readonly chat.ConfigOption[]): chat.ConfigOption[] =>
-  opts.map((o) => ({ ...o, options: (o.options ?? []).map((v) => ({ ...v })) }));
+  opts.map((o) => ({ ...o, options: o.options.map((v) => ({ ...v })) }));
 
 /** For each of the host's permission modes, the ids an agent's mode of that
  * meaning has, as the agents name them. A mode the agent has none of is
@@ -204,7 +203,7 @@ export const safeMode = (v: string): boolean =>
 export function markFull(opts: chat.ConfigOption[]): void {
   for (const o of opts) {
     if (o.category !== chat.Category.Mode) continue;
-    for (const v of o.options ?? []) {
+    for (const v of o.options) {
       if (safeMode(v.value)) delete v.full;
       else v.full = true;
     }

@@ -1,0 +1,405 @@
+/* Terminal Advanced Preview Roll-Down Curtain (PLAN.md §11.1).
+   Renders as an absolute overlay inside .term-host so the underlying terminal's
+   dimensions and PTY cols/rows are ALWAYS preserved untouched.
+
+   --tp-f on the layer is the fraction of the pane the curtain covers, written
+   each frame while it is dragged or springs (TerminalPreviewCurtain.tsx): the
+   curtain's height and the pull pill's place follow it, without transitions
+   (the spring is the motion). The pill's and the handle's own changes ease
+   over 0.2 s, as the app's other small transitions do. */
+
+.tp-layer {
+  --tp-f: 0;
+  --tp-ease: cubic-bezier(0.2, 0, 0, 1);
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 12;
+  overflow: hidden;
+}
+
+/* Hangs below the curtain's edge (the pane's top while folded) and rides it:
+   under the pointer that drags it. While the curtain is open it slips up
+   under the edge, into the curtain's handle, and comes back out as the
+   curtain folds. */
+.tp-pull-pill {
+  position: absolute;
+  top: calc(var(--tp-f) * 100% + 4px);
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  /* Opaque, not blurred: a backdrop-filter breaks see-through windows
+     (docs/features/24-design-tokens.md#materials). */
+  background: var(--bg);
+  color: var(--fg);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: ns-resize;
+  user-select: none;
+  touch-action: none;
+  box-shadow: 0 2px 8px var(--shadow);
+  transition:
+    border-color 0.15s ease,
+    opacity 0.16s ease,
+    transform 0.2s var(--tp-ease);
+}
+
+.tp-layer[data-dragging='true'] .tp-pull-pill {
+  border-color: var(--accent);
+}
+@media (hover: hover) {
+  .tp-pull-pill:hover {
+    border-color: var(--accent);
+  }
+}
+
+.tp-pull-pill[data-shown='false'] {
+  opacity: 0;
+  transform: translate(-50%, calc(-100% - 6px)) scale(0.9);
+  pointer-events: none;
+}
+
+.tp-pull-pill .lucide {
+  width: 12px;
+  height: 12px;
+  color: var(--fg-dim);
+}
+
+/* Its bottom 12 px are the handle's (.tp-handle), drawn over whatever of the
+   content is left there at any height: the handle never scrolls or clips
+   away, even while the curtain is only a few pixels tall. */
+.tp-curtain {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: calc(var(--tp-f) * 100%);
+  padding-bottom: 12px;
+  box-sizing: border-box;
+  pointer-events: auto;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border-bottom: 1px solid var(--line);
+  box-shadow: 0 8px 24px var(--shadow);
+  overflow: hidden;
+}
+
+.tp-curtain[data-curtain-mode='fullscreen'] {
+  border-bottom: none;
+  box-shadow: none;
+}
+
+.tp-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--card);
+  flex: none;
+}
+
+.tp-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tp-bar-title {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tp-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.tp-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--fg);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .tp-action-btn:hover:not(:disabled) {
+    border-color: var(--accent);
+  }
+}
+
+.tp-action-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.tp-action-btn .lucide {
+  width: 12px;
+  height: 12px;
+}
+
+.tp-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tp-notice {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 20px 24px;
+  text-align: center;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+
+.tp-notice-title {
+  color: var(--fg);
+  font-weight: 600;
+  font-size: var(--fs-md);
+}
+
+.tp-notice-body {
+  max-width: 420px;
+  line-height: 1.5;
+}
+
+.tp-notice .lucide {
+  width: 22px;
+  height: 22px;
+  color: var(--warning);
+}
+
+/* Choosing the session (SessionPicker.tsx): a list in the curtain, never a
+   dialog over the terminal. */
+.tp-notice-action {
+  margin-top: 4px;
+}
+
+.tp-picker {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 20px;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+
+.tp-picker-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  text-align: center;
+}
+
+.tp-picker-head .lucide {
+  width: 20px;
+  height: 20px;
+  color: var(--warning);
+}
+
+.tp-picker-list {
+  list-style: none;
+  margin: 0 auto;
+  padding: 0;
+  width: 100%;
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tp-picker-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'title badge'
+    'meta badge';
+  align-items: center;
+  column-gap: 8px;
+  padding: 6px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--fg);
+  text-align: start;
+  cursor: pointer;
+  font: inherit;
+}
+
+@media (hover: hover) {
+  .tp-picker-row:hover:not(:disabled) {
+    border-color: var(--accent);
+  }
+}
+
+.tp-picker-row:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.tp-picker-row[aria-current='true'] {
+  border-color: var(--accent);
+}
+
+.tp-picker-title {
+  grid-area: title;
+  font-weight: 600;
+}
+
+.tp-picker-meta {
+  grid-area: meta;
+  color: var(--fg-dim);
+  font-size: var(--fs-xs);
+}
+
+.tp-picker-row .tp-picker-badge {
+  grid-area: badge;
+}
+
+.tp-picker-status,
+.tp-picker-failure {
+  text-align: center;
+}
+
+.tp-picker-failure {
+  color: var(--error);
+}
+
+.tp-picker-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+}
+
+/* How the transcript's session was found when the user may correct it
+   (a confident heuristic, the user's choice). */
+.tp-session-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-xs);
+  color: var(--fg-dim);
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .tp-session-chip:hover {
+    border-color: var(--accent);
+    color: var(--fg);
+  }
+}
+
+/* The pane header's preview button while the session is to be chosen. */
+.agents-preview-toggle[data-needs-choice='true'] {
+  color: var(--warning);
+}
+
+/* The Send to Terminal bar: the chat composer (conversation/Composer.tsx),
+   with its own box and padding. */
+.tp-send-bar {
+  flex: none;
+  background: var(--bg);
+}
+
+.tp-handle {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 1;
+  height: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ns-resize;
+  user-select: none;
+  touch-action: none;
+  background: var(--card);
+}
+
+.tp-handle-grip {
+  width: 40px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--line-2);
+  transition:
+    background-color 0.12s ease,
+    width 0.2s var(--tp-ease);
+}
+
+.tp-handle[data-dragging='true'] .tp-handle-grip {
+  background: var(--accent);
+  width: 56px;
+}
+@media (hover: hover) {
+  .tp-handle:hover .tp-handle-grip {
+    background: var(--accent);
+    width: 56px;
+  }
+}
+
+.tp-blocked-toast {
+  position: absolute;
+  top: 32px;
+  left: 50%;
+  transform: translateX(-50%);
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--warning);
+  background: color-mix(in srgb, var(--bg) 94%, var(--warning) 6%);
+  color: var(--fg);
+  font-size: var(--fs-xs);
+  box-shadow: 0 2px 8px var(--shadow);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tp-pull-pill,
+  .tp-handle-grip {
+    transition: none;
+  }
+}

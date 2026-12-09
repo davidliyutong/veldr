@@ -7,6 +7,7 @@ import { REPO_ROOT } from '#shared/lib/repo.ts';
 import {
   conflicts,
   functionKey,
+  gestureOf,
   Keybindings,
   normalize,
   parse,
@@ -124,6 +125,14 @@ describe('keys', () => {
     expect(() => parse('ctrl+ctrl+x')).toThrow('key: repeat: ctrl');
     expect(normalize('f5')).toBe('f5');
     expect(normalize('Ctrl+B\u00a0C')).toBe('ctrl+b c');
+    expect(() => parse('alt shift')).toThrow('key: gesture: alt shift');
+  });
+
+  // A modifier alone is a gesture: held, or tapped twice.
+  test('gestures', () => {
+    expect(gestureOf('alt')).toEqual({ modifier: 'alt', double: false });
+    expect(gestureOf('cmd cmd')).toEqual({ modifier: 'cmd', double: true });
+    for (const key of ['alt+a', 'ctrl+k c', 'f5', 'ctrl+alt+left']) expect(gestureOf(key), key).toBeUndefined();
   });
 
   // The strokes the other vectors name are canonical by the hub's rules.
@@ -157,28 +166,18 @@ describe('keybindings', () => {
       ['mac', 'tab.new', ['cmd+t']],
       ['windows', 'tab.new', ['ctrl+t']],
       ['linux', 'tab.new', ['ctrl+t']],
-      ['mac-browser', 'tab.new', []],
-      ['windows-browser', 'find.open', ['ctrl+shift+f']],
-      ['linux-browser', 'find.open', ['ctrl+shift+f']],
-      ['mac-browser', 'find.open', ['cmd+f']],
+      ['mac', 'view.panel.search', ['cmd+shift+f']],
+      ['windows', 'view.panel.search', ['ctrl+alt+f']],
+      ['linux', 'view.panel.search', ['ctrl+alt+f']],
       ['mac', 'pane.close', ['cmd+w']],
       ['windows', 'tab.close', ['ctrl+shift+w']],
       ['linux', 'tab.close', ['ctrl+shift+w']],
       ['mac', 'app.commandPalette', ['cmd+shift+p']],
       ['windows', 'app.commandPalette', ['ctrl+shift+p']],
       ['linux', 'app.commandPalette', ['ctrl+shift+p']],
-      ['mac-browser', 'app.commandPalette', ['cmd+k']],
-      ['windows-browser', 'app.commandPalette', []],
-      ['linux-browser', 'app.commandPalette', []],
       ['mac', 'app.keyboardShortcuts', ['cmd+slash']],
-      ['mac-browser', 'app.keyboardShortcuts', ['cmd+slash']],
       ['windows', 'app.keyboardShortcuts', ['ctrl+shift+slash']],
       ['linux', 'app.keyboardShortcuts', ['ctrl+shift+slash']],
-      ['windows-browser', 'app.keyboardShortcuts', ['ctrl+shift+slash']],
-      ['linux-browser', 'app.keyboardShortcuts', ['ctrl+shift+slash']],
-      ['windows-browser', 'tab.select9', []],
-      ['linux-browser', 'tab.select9', []],
-      ['mac-browser', 'tab.select1', []],
       ['mac', 'tab.select1', ['cmd+1']],
       ['mac', 'tab.select9', ['cmd+9']],
       ['windows', 'tab.select2', ['alt+2']],
@@ -191,9 +190,6 @@ describe('keybindings', () => {
       ['mac', 'pane.leave', ['ctrl+b']],
       ['windows', 'pane.leave', ['ctrl+b']],
       ['linux', 'pane.leave', ['ctrl+b']],
-      ['mac-browser', 'pane.leave', ['ctrl+b']],
-      ['windows-browser', 'pane.leave', ['ctrl+b']],
-      ['linux-browser', 'pane.leave', ['ctrl+b']],
       ['mac', 'pane.splitRight', ['cmd+d']],
       ['windows', 'pane.splitRight', ['alt+shift+equal']],
       ['linux', 'pane.splitRight', ['ctrl+shift+d']],
@@ -211,21 +207,22 @@ describe('keybindings', () => {
       ['windows', 'pane.forward', ['alt+right']],
       ['linux', 'pane.forward', ['alt+right']],
       ['mac', 'pane.undoClose', ['cmd+shift+t']],
+      // Ctrl+Shift+V pastes in terminals on Windows and Linux.
+      ['mac', 'agents.preview.cycle', ['cmd+shift+v']],
+      ['windows', 'agents.preview.cycle', []],
+      ['linux', 'agents.preview.cycle', []],
       ['windows', 'pane.undoClose', ['ctrl+shift+t']],
       ['linux', 'pane.undoClose', ['ctrl+shift+t']],
       ['windows', 'workspace.next', ['ctrl+shift+pagedown']],
       ['linux', 'workspace.next', ['ctrl+alt+down']],
-      ['mac-browser', 'pane.zoom', []],
       ['mac', 'code.open', ['cmd+j']],
       ['windows', 'code.open', ['ctrl+shift+j']],
       ['linux', 'code.open', ['ctrl+shift+j']],
-      ['linux-browser', 'code.open', []],
-      // Browsers zoom pages with these keys themselves.
       ['mac', 'view.zoomIn', ['cmd+shift+equal', 'cmd+equal']],
       ['windows', 'view.zoomOut', ['ctrl+minus']],
       ['linux', 'view.zoomReset', ['ctrl+0']],
-      ['mac-browser', 'view.zoomIn', []],
-      ['linux-browser', 'view.zoomReset', []],
+      // Option/Alt held alone dictates everywhere.
+      ...PLATFORMS.map((p): [Platform, string, string[]] => [p, 'ai.pushToTalk', ['alt']]),
     ];
     for (const [platform, command, keys] of cases) expect(find(platform, command), `${platform} ${command}`).toEqual(keys);
     for (const p of PLATFORMS) {
@@ -237,16 +234,18 @@ describe('keybindings', () => {
         // Tab's ctrl+t, the browsers' key (the user's choice over the
         // shells' transpose and fzf's file search).
         const k = seq[0];
-        const terminalKey = ((k.ctrl || k.alt) && !k.cmd && !k.shift && /^[a-z]$/.test(k.key)) || functionKey.test(k.key);
-        const taken = r.command === 'pane.leave' || (r.command === 'tab.new' && r.key === 'ctrl+t');
+        const terminalKey = (k.ctrl !== k.alt && !k.cmd && !k.shift && /^[a-z]$/.test(k.key)) || functionKey.test(k.key);
+        const taken =
+          r.command === 'pane.leave' ||
+          (r.command === 'browser.focusAddress' && r.when === 'editor') ||
+          (r.command === 'tab.new' && r.key === 'ctrl+t');
         expect(!taken && terminalKey, `${p}: ${r.command}'s default ${r.key} is a key of terminal programs`).toBe(false);
       }
       // No platform has conflicting defaults.
       expect(conflicts(s.defaults(p)), p).toEqual([]);
-      // The command palette and the list of shortcuts are on the keyboard
-      // wherever a key is left for them.
+      // The command palette and the list of shortcuts are on the keyboard.
       expect(find(p, 'app.keyboardShortcuts').length, p).toBeGreaterThan(0);
-      if (p !== 'windows-browser' && p !== 'linux-browser') expect(find(p, 'app.commandPalette').length, p).toBeGreaterThan(0);
+      expect(find(p, 'app.commandPalette').length, p).toBeGreaterThan(0);
     }
   });
 
@@ -296,7 +295,7 @@ describe('keybindings', () => {
       expect(effective(st, p, 'tab.new'), p).toContain('ctrl+b c@terminal');
       expect(st.conflicts[p], p).toEqual([]);
     }
-    expect(effective(st, 'linux-browser', 'app.keyboardShortcuts')).toEqual(['ctrl+shift+slash@terminal', 'ctrl+b shift+slash@terminal']);
+    expect(effective(st, 'linux', 'app.keyboardShortcuts')).toEqual(['ctrl+shift+slash@terminal', 'ctrl+b shift+slash@terminal']);
     // Keeping ctrl+b bound to pane.leave while adding a ctrl+b chord reports
     // a prefix conflict.
     s.setUser([{ key: 'ctrl+b c', command: 'tab.new' }]);
@@ -328,8 +327,10 @@ describe('keybindings', () => {
     expect(effective(st, 'linux', 'tab.new')).toEqual(['ctrl+t@terminal', 'cmd+alt+t@terminal']);
     expect(effective(st, 'mac', 'pane.zoom')).toEqual(['ctrl+k z@always']);
     expect(st.problems).toEqual([{ index: 4, code: 'unknown', detail: 'future.command' }]);
-    // cmd+w closes the pane and the tab now.
-    expect(st.conflicts['mac']).toEqual([{ key: 'cmd+w', commands: ['pane.close', 'tab.close'] }]);
+    // cmd+w is bound to the pane's close and the user's tab close: reported,
+    // and the user's runs where both apply.
+    expect(st.conflicts['mac']).toEqual([{ key: 'cmd+w', commands: ['tab.close', 'pane.close'] }]);
+    expect(run(st.effective['mac'], ['cmd+w'], 'terminal')).toEqual(['run:tab.close']);
     expect(changed).toBe(1);
 
     // The file keeps every entry as written, unknown ones included.
@@ -489,8 +490,50 @@ describe('keybindings', () => {
     await done;
   });
 
+  // Only a command held down takes a modifier gesture; one in the file for
+  // another command is reported and does nothing. Holding a modifier and
+  // tapping it twice are different keys, not a chord and its prefix.
+  test('gestures only for commands held down', () => {
+    const path = join(tempDir(), 'keybindings.json');
+    const s = new Keybindings(path);
+    s.load();
+    expect(
+      s
+        .commands()
+        .filter((c) => c.gestures)
+        .map((c) => c.id),
+    ).toEqual(['ai.pushToTalk']);
+    expect(s.commands().find((c) => c.id === 'tab.new')).toEqual({ id: 'tab.new', section: 'tab', when: 'terminal' });
+    s.setUser([
+      { key: 'alt', command: '-ai.pushToTalk' },
+      { key: 'Option Option', command: 'ai.pushToTalk' },
+      { key: 'cmd+shift+space', command: 'ai.pushToTalk' },
+    ]);
+    for (const p of PLATFORMS) {
+      expect(effective(s.state(), p, 'ai.pushToTalk'), p).toEqual(['alt alt@always', 'cmd+shift+space@always']);
+      expect(s.state().conflicts[p], p).toEqual([]);
+    }
+    expect(errorOf(() => s.setUser([{ key: 'alt alt', command: 'tab.new' }]))).toBe('invalid');
+    expect(errorOf(() => s.setUser([{ key: 'shift', command: '-tab.new' }]))).toBe('');
+    writeFileSync(path, `[{"key": "alt alt", "command": "tab.new"}, {"key": "ctrl", "command": "ai.pushToTalk"}]`);
+    const future = new Date(Date.now() + 60_000);
+    utimesSync(path, future, future);
+    s.reload();
+    expect(s.state().problems).toEqual([{ index: 0, code: 'gesture', detail: 'tab.new: alt alt' }]);
+    expect(effective(s.state(), 'mac', 'tab.new')).toEqual(['cmd+t@terminal']);
+    expect(effective(s.state(), 'mac', 'ai.pushToTalk')).toEqual(['alt@always', 'ctrl@always']);
+    expect(
+      conflicts([
+        { key: 'alt', command: 'a', when: 'always' },
+        { key: 'alt alt', command: 'b', when: 'always' },
+        { key: 'alt alt', command: 'c', when: 'terminal' },
+      ]),
+    ).toEqual([{ key: 'alt alt', commands: ['b', 'c'] }]);
+  });
+
   test('invalid commands refused', () => {
     const bad: Command[][] = [
+      [{ id: 'a', section: 'app', when: 'terminal', defaults: [{ key: 'alt', platforms: [] }] }],
       [{ id: 'a b', section: 'app', when: 'terminal', defaults: [] }],
       [{ id: '-a', section: 'app', when: 'terminal', defaults: [] }],
       [{ id: 'a', section: 'app', when: 'sometimes' as When, defaults: [] }],

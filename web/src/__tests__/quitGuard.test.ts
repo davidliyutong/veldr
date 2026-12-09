@@ -16,12 +16,13 @@ import { useStore } from '../state/store';
 import { terms } from '../state/terms';
 import * as L from '../term/layout';
 import { actions } from '../actions';
-import type { DesktopShell } from '../shell';
+import { createDesktopHost } from '../host';
+import type { CloseReason, DesktopShell } from '../host/contract';
 
 function fakeShell() {
   const counts: number[] = [];
   const answers: string[] = [];
-  let request: (() => void) | undefined;
+  let request: ((reason?: CloseReason) => void) | undefined;
   const shell: DesktopShell = {
     onCommand: () => () => {},
     pathForFile: () => '',
@@ -34,7 +35,7 @@ function fakeShell() {
     },
     answerClose: (a) => answers.push(a),
   };
-  return { shell, counts, answers, ask: () => request?.() };
+  return { shell: createDesktopHost(shell).closeConfirm, counts, answers, ask: (reason?: CloseReason) => request?.(reason) };
 }
 
 /** The question shown, answered with v. */
@@ -169,6 +170,29 @@ describe('closing the desktop app with unsaved changes', () => {
     const off = followDesktopClose(f.shell);
     f.ask();
     await reply('save');
+    await vi.waitFor(() => expect(f.answers).toEqual(['asking', 'stay']));
+    off();
+  });
+
+  it('asks about a hub switch in its own words, and a switch it cancels keeps the files unsaved', async () => {
+    const save = vi.fn(async () => true);
+    setUnsaved('m', 'view:a', { name: 'a.go', save });
+    const f = fakeShell();
+    const off = followDesktopClose(f.shell);
+    f.ask('switch');
+    await vi.waitFor(() => expect(useDialog.getState().current?.kind).toBe('unsaved'));
+    const req = useDialog.getState().current;
+    expect(req?.kind === 'unsaved' && req.switching).toBe(true);
+    await reply('cancel');
+    await vi.waitFor(() => expect(f.answers).toEqual(['asking', 'stay']));
+    expect(save).not.toHaveBeenCalled();
+    // A close asks in the words of closing.
+    f.answers.length = 0;
+    f.ask('close');
+    await vi.waitFor(() => expect(useDialog.getState().current?.kind).toBe('unsaved'));
+    const closing = useDialog.getState().current;
+    expect(closing?.kind === 'unsaved' && closing.switching).toBe(false);
+    await reply('cancel');
     await vi.waitFor(() => expect(f.answers).toEqual(['asking', 'stay']));
     off();
   });

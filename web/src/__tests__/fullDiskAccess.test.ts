@@ -6,13 +6,11 @@
 // with the matching action after asking. The command opens System Settings
 // and the row.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DesktopShell } from '../shell';
+import type { DesktopShell } from '../host/contract';
 
 const bridge = vi.hoisted(() => ({ shell: undefined as DesktopShell | undefined }));
-vi.mock('../shell', () => ({
-  get desktopShell() {
-    return bridge.shell;
-  },
+vi.mock('../host/desktop/bridge', () => ({
+  readDesktopShell: () => bridge.shell,
 }));
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, api: () => Promise.resolve({}), retry: () => {} } }));
 
@@ -44,7 +42,7 @@ const mac: DesktopShell = {
   ...base,
   privacy: {
     openFullDiskAccess: () => asked.push('open'),
-    revealTerminalCore: () => asked.push('reveal'),
+    revealTerminalCore: (kind) => asked.push(`reveal ${kind}`),
     relaunch: () => asked.push('relaunch'),
   },
 };
@@ -76,7 +74,7 @@ let privacy: PrivacyState;
 beforeEach(async () => {
   asked.length = 0;
   requests = [];
-  privacy = { files: 'granted', terminals: 'denied', hc: '/Users/u/.veldr-desktop/hc/herdr-core' };
+  privacy = { files: 'granted', terminals: 'denied', hc: '/Users/u/.veldr-desktop/hc/herdr-core', kind: 'herdr-core' };
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     requests.push({ method: init?.method ?? 'GET', url: String(url) });
     if (String(url) === '/api/m/local/privacy') return new Response(JSON.stringify(privacy), { status: 200 });
@@ -89,9 +87,9 @@ beforeEach(async () => {
     loaded: true,
     defs,
     sections: [
-      { id: 'terminal', order: 30 },
-      { id: 'notifications', order: 50 },
-      { id: 'codeServer', order: 60, advanced: true },
+      { id: 'terminal', order: 30, domain: 'terminal' },
+      { id: 'notifications', order: 50, domain: 'general' },
+      { id: 'codeServer', order: 65, domain: 'plugins' },
     ],
     values,
     problems: [],
@@ -167,12 +165,20 @@ describe('Full Disk Access in the settings', () => {
     expect(row()).toBeNull();
   });
 
+  it("names the built-in terminal service's pty-holder when terminals run in it", async () => {
+    bridge.shell = mac;
+    privacy = { ...privacy, hc: '/Users/u/.veldr-desktop/hosts/mac-1/pty-holder', kind: 'internal' };
+    await open({ page: 'terminal' });
+    expect(qa('.fda-access code').map((c) => c.textContent)).toEqual(['pty-holder', 'veldr']);
+    expect(button('Show pty-holder in Finder')).toBeDefined();
+  });
+
   it('asks the shell to open System Settings and to show herdr-core in Finder', async () => {
     bridge.shell = mac;
     await open({ page: 'terminal' });
     await act(async () => button('Open System Settings…')!.click());
     await act(async () => button('Show herdr-core in Finder')!.click());
-    expect(asked).toEqual(['open', 'reveal']);
+    expect(asked).toEqual(['open', 'reveal herdr-core']);
   });
 
   it('reads the state again when the window comes back, and says what to restart while one lacks it', async () => {

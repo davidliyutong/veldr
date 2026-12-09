@@ -5,29 +5,75 @@
 // that keep the chat from going on (deleted, offline, attach failure, failed
 // agent stderr) and the conversation itself.
 import { useProviders } from '../../ai/providers';
-import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createElement, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { TriangleAlert, WifiOff } from 'lucide-react';
 import { actions } from '../../actions';
+import { openMenu } from '../../contextMenu';
+import { showPanel } from '../../panelPanes';
+import { paneFindKey } from '../../findTarget';
 import { Conversation, type ConversationHandle } from '../../conversation/Conversation';
 import type { ModelPickerConfig } from '../../conversation/source';
 import { t } from '../../i18n';
+import { selectionWithin } from '../../selectionActions';
+import { selectScope } from '../../selectionScope';
 import { useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import type { PluginView } from '../../term/layout';
 import type { PaneViewProps } from '../api';
-import { useRepo, useReposOf } from '../git/state';
+import { GitRepoService, serviceRegistry } from '../platform';
 import { pluginOn, usePluginList } from '../registry';
-import { compactOptionsEnabled, failureText, fullAccessAllowed, rememberModel } from './api';
-import { stateLabel, useChatKind } from './ChatHeader';
-import { agentName, brandKindIcon, forkChat, openChat, useChatUi } from './ops';
+import { compactOptionsEnabled, failureText, fullAccessAllowed, minimapEnabled, rememberModel } from './api';
+import { folderMenu, stateLabel, useChatKind } from './ChatHeader';
+import { agentName, brandKindIcon, chatPaneClosed, forkChat, openChat, openSideChat, useChatUi } from './ops';
+import { FINAL } from './chatSource';
 import { useChatSource } from './source';
-import { chatGone, follow, liveKey, useChats } from './state';
+import { chatGone, chatTitle, follow, liveKey, useChats } from './state';
 import { chatRef } from './view';
-import './chat.css';
 
 export { stateLabel, useChatKind };
+
+/** Consumes GitRepoService reactively without importing the Git plugin,
+ * degrading cleanly to undefined while Git is disabled, suspended, or loading. */
+function useChatGitBranch(m: string | undefined, cwd: string | undefined, enabled: boolean): string | undefined {
+  const git = useSyncExternalStore(
+    useCallback(
+      (onChange: () => void) => {
+        const off = serviceRegistry.subscribe(GitRepoService, () => onChange());
+        if (enabled && cwd && !serviceRegistry.has(GitRepoService)) serviceRegistry.request(GitRepoService);
+        return off;
+      },
+      [enabled, cwd],
+    ),
+    () => (enabled ? serviceRegistry.peek(GitRepoService) : undefined),
+    () => undefined,
+  );
+
+  const root = useSyncExternalStore(
+    useCallback(
+      (onChange: () => void) => {
+        if (!enabled || !git?.watchReposOf || !m || !cwd) return () => {};
+        return git.watchReposOf(m, cwd, onChange);
+      },
+      [enabled, git, m, cwd],
+    ),
+    () => (enabled && git?.getReposOf && m && cwd ? git.getReposOf(m, cwd).roots?.[0] : undefined),
+    () => undefined,
+  );
+
+  return useSyncExternalStore(
+    useCallback(
+      (onChange: () => void) => {
+        if (!enabled || !git?.watchRepoBranch || !m || !root) return () => {};
+        return git.watchRepoBranch(m, root, onChange);
+      },
+      [enabled, git, m, root],
+    ),
+    () => (enabled && git?.getRepoBranch && m && root ? git.getRepoBranch(m, root) : undefined),
+    () => undefined,
+  );
+}
 
 export function ChatPane({ m, pane, view, shown = true }: PaneViewProps) {
   const chat = chatRef(view).chat;
@@ -51,25 +97,37 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
   const viewOnly = useStore((s) => s.viewOnly);
   const allowFull = useSettings((s) => fullAccessAllowed(s.values, m));
   const compactOptions = useSettings((s) => compactOptionsEnabled(s.values));
+  const minimap = useSettings((s) => minimapEnabled(s.values));
   const visibleModels = useProviders((s) => (kind ? s.providers.find((p) => p.id === kind)?.visibleModels : undefined));
   const rewindReq = useChatUi((s) => (s.rewind?.pane === `${m}\n${view.id}` ? s.rewind : undefined));
   const rewindRequest = useMemo(() => (rewindReq ? { seq: rewindReq.seq, nonce: rewindReq.nonce } : undefined), [rewindReq]);
   const conv = useRef<ConversationHandle>(null);
 
-  const title = live?.info?.title || st?.title || '';
+  const title = useChats((s) => chatTitle(m, chat, s));
   const cwd = live?.info?.cwd || st?.cwd || '';
-  const mdBase = useMemo(() => (cwd ? { m, dir: cwd } : undefined), [m, cwd]);
+  const home = useStore((s) => s.machines[m]?.info?.home);
+  const mdBase = useMemo(() => (cwd ? { m, dir: cwd, ...(home ? { home } : {}) } : undefined), [m, cwd, home]);
+  const transcriptPointer = useRef(false);
+
+  useEffect(() => {
+    const clear = () => {
+      if (!transcriptPointer.current) return;
+      queueMicrotask(() => {
+        transcriptPointer.current = false;
+      });
+    };
+    window.addEventListener('pointerup', clear, true);
+    window.addEventListener('pointercancel', clear, true);
+    window.addEventListener('mouseup', clear, true);
+    return () => {
+      window.removeEventListener('pointerup', clear, true);
+      window.removeEventListener('pointercancel', clear, true);
+      window.removeEventListener('mouseup', clear, true);
+    };
+  }, []);
   const gitPluginDef = usePluginList((s) => s.list.find((p) => p.id === 'git'));
-  const gitEnabled = useSettings((s) => !!gitPluginDef && pluginOn(gitPluginDef, s.values, s.client));
-  const { roots: gitRoots } = useReposOf(gitEnabled && cwd ? m : undefined, gitEnabled && cwd ? cwd : undefined);
-  const gitRoot = gitRoots?.[0];
-  const gitRepo = useRepo(gitEnabled ? m : undefined, gitRoot);
-  const branch = useMemo(() => {
-    const b = gitRepo?.status?.branch ?? gitRepo?.info?.branch;
-    if (b) return b;
-    const head = gitRepo?.status?.head ?? gitRepo?.info?.head;
-    return head ? head.slice(0, 7) : undefined;
-  }, [gitRepo?.status?.branch, gitRepo?.info?.branch, gitRepo?.status?.head, gitRepo?.info?.head]);
+  const gitEnabled = useSettings((s) => !!gitPluginDef && pluginOn(gitPluginDef, s.values));
+  const branch = useChatGitBranch(m, cwd || undefined, gitEnabled);
   const state = live?.state ?? st?.state;
   const offline = live?.link === 'offline' || (!!st?.stale && st.state !== 'closed');
   const failed = !gone && live?.link === 'failed' ? live.linkError : undefined;
@@ -85,7 +143,7 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
     if (Object.keys(patch).length) terms.mutate(m, (l) => L.setViewFields(l, pane, patch));
   }, [m, pane, title, kind, view.title, view.agent, viewOnly, gone]);
 
-  const agentIcon = useMemo(() => (kind ? createElement(brandKindIcon(kind), { className: 'conv-agent-logo' }) : undefined), [kind]);
+  const agentIcon = useMemo(() => (kind ? createElement(brandKindIcon(kind)) : undefined), [kind]);
 
   const modelPicker = useMemo<ModelPickerConfig | undefined>(() => {
     if (!kind) return undefined;
@@ -104,11 +162,28 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
     [m, chat, pane],
   );
 
+  const onSideChat = useCallback(
+    async (question: string) => {
+      await openSideChat(m, chat, { question, from: pane });
+    },
+    [m, chat, pane],
+  );
+  // The pane closed (not the page): a side chat ends what it started.
+  useEffect(() => () => chatPaneClosed(m, chat), [m, chat]);
+
   const onOpenChat = useCallback(
     (chatId: string, chatKind?: string) => {
       void openChat(m, chatId, chatKind ?? '', pane);
     },
     [m, pane],
+  );
+
+  const onOpenFile = useCallback(
+    (path: string, line?: number, col?: number) => {
+      const resolved = path.startsWith('~/') && home ? home + path.slice(1) : path;
+      void actions.openPath(m, resolved, { line, col, from: pane });
+    },
+    [m, pane, home],
   );
 
   return (
@@ -133,6 +208,12 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
         <div className="chat-banner error" role="alert">
           <TriangleAlert aria-hidden />
           <span>{failureText(failed, agent, 'chat.attachFailed')}</span>
+          {/* It is tried again by itself, later and later: Retry Now does it now. */}
+          {source && !FINAL.has(failed.code) && (
+            <button type="button" className="ghost sm" onClick={() => source.wake()}>
+              {t('chat.retryNow')}
+            </button>
+          )}
         </div>
       )}
       {stderr && <Stderr text={stderr} />}
@@ -141,8 +222,24 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
           className="chat-body"
           data-autofocus
           tabIndex={-1}
+          onPointerDownCapture={(e) => {
+            transcriptPointer.current = e.target instanceof Element && !!e.target.closest('.conv-scroll');
+          }}
+          onMouseDownCapture={(e) => {
+            if (e.target instanceof Element && e.target.closest('.conv-scroll')) transcriptPointer.current = true;
+          }}
           onFocus={(e) => {
-            if (e.target === e.currentTarget) conv.current?.focus();
+            if (e.target !== e.currentTarget) return;
+            if (transcriptPointer.current) return;
+            if (
+              e.relatedTarget instanceof Element &&
+              e.currentTarget.contains(e.relatedTarget) &&
+              e.relatedTarget.closest('.conv-scroll')
+            ) {
+              return;
+            }
+            if (selectionWithin(e.currentTarget)) return;
+            conv.current?.focus();
           }}
         >
           <Conversation
@@ -150,17 +247,22 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
             source={source}
             kind={kind ?? ''}
             shown={shown}
+            findKey={paneFindKey(m, pane)}
             rewindRequest={rewindRequest}
             base={mdBase}
             branch={branch}
+            onProjectMenu={cwd ? (e) => openMenu(e, folderMenu(m, cwd)) : undefined}
+            onBranchOpen={gitEnabled ? () => showPanel('git') : undefined}
             viewOnly={viewOnly}
             allowFull={allowFull}
             compactOptions={compactOptions}
+            minimap={minimap}
             agentIcon={agentIcon}
             modelPicker={modelPicker}
             onFork={viewOnly ? undefined : onFork}
+            onSideChat={viewOnly || gone ? undefined : onSideChat}
             onOpenChat={onOpenChat}
-            onOpenFile={(path, line) => void actions.openPath(m, path, { line, from: pane })}
+            onOpenFile={onOpenFile}
           />
         </div>
       )}
@@ -174,7 +276,7 @@ function Stderr({ text }: { text: string }) {
   return (
     <details className="chat-stderr" open={open} onToggle={(e) => setOpen((e.currentTarget as HTMLDetailsElement).open)}>
       <summary>{t('chat.stderr')}</summary>
-      {open && <pre>{text}</pre>}
+      {open && <pre {...selectScope}>{text}</pre>}
     </details>
   );
 }

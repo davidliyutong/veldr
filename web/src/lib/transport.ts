@@ -1,16 +1,8 @@
-// Channels to the hub that served the page: a WebSocket in a browser; in
-// the desktop app, whose hub runs in process and does not listen, a
-// channel its shell opens to the hub (DesktopChannels), with the same
-// interface. Requests need nothing of this: the app's shell answers its
-// origin's fetches itself.
-import type { DesktopChannels } from '../shell';
+// Channels to the hub: the desktop app's shell opens each one
+// (DesktopChannels) and hands the page its MessagePort, which PortSocket
+// wraps with a WebSocket's interface. Requests need nothing of this: the
+// shell answers its windows' fetches itself.
 import { installPortSocket, type PortSocketClass } from './portSocket';
-
-const desktopChannels = (globalThis as { desktopChannels?: DesktopChannels }).desktopChannels;
-
-/** Whether the page's requests and channels go through the desktop app's
- * shell rather than the network. */
-export const viaDesktop = !!desktopChannels;
 
 let PortSocket: PortSocketClass | undefined;
 
@@ -21,9 +13,7 @@ export function wsURL(path: string): string {
 
 /** Opens a channel to the hub at path (with its query). */
 export function openChannel(path: string): WebSocket {
-  if (desktopChannels) {
-    PortSocket ??= installPortSocket(false);
-    if (PortSocket) return new PortSocket(wsURL(path));
-  }
-  return new WebSocket(wsURL(path));
+  PortSocket ??= installPortSocket(false);
+  if (!PortSocket) throw new Error('no channel to the hub: the UI runs in the desktop app');
+  return new PortSocket(wsURL(path));
 }

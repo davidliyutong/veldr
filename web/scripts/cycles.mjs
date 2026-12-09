@@ -1,110 +1,26 @@
 #!/usr/bin/env node
 // Fails when the web UI's production modules import each other in a cycle.
 //
-// An edge is an import that exists at run time: `import … from`, a
-// side-effect `import '…'`, `export … from` and a dynamic `import('…')` of a
-// relative path that resolves to a .ts or .tsx file below src. Imports the
-// compiler erases are no edges: `import type`, `export type … from`, and a
-// clause whose specifiers are all `type` ones. Tests (__tests__) are not
-// production modules. The strongly connected components with more than one
-// module (or a module importing itself) are the cycles; each is printed with
-// one import path through it.
+// An edge is an import that exists at run time (scripts/imports.mjs) of a
+// relative path that resolves to a .ts or .tsx file below src. Tests
+// (__tests__) are not production modules. The strongly connected components
+// with more than one module (or a module importing itself) are the cycles;
+// each is printed with one import path through it.
 //
 // Usage: node scripts/cycles.mjs [src directory]
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { imports, resolveModule, sources } from './imports.mjs';
 
 const root = resolve(process.argv[2] ?? join(dirname(fileURLToPath(import.meta.url)), '..', 'src'));
-
-function sources(dir) {
-  const out = [];
-  for (const name of readdirSync(dir).sort()) {
-    const path = join(dir, name);
-    if (statSync(path).isDirectory()) {
-      if (name !== '__tests__' && name !== 'node_modules') out.push(...sources(path));
-    } else if (/\.tsx?$/.test(name) && !name.endsWith('.d.ts')) {
-      out.push(path);
-    }
-  }
-  return out;
-}
-
-// The text without comments, and with the contents of template literals
-// blanked, so that an import named in either is not taken for one. String
-// literals stay: module specifiers are strings.
-function code(text) {
-  let out = '';
-  let i = 0;
-  const n = text.length;
-  while (i < n) {
-    const c = text[i];
-    const d = text[i + 1];
-    if (c === '/' && d === '/') {
-      while (i < n && text[i] !== '\n') i++;
-    } else if (c === '/' && d === '*') {
-      const end = text.indexOf('*/', i + 2);
-      i = end < 0 ? n : end + 2;
-      out += ' ';
-    } else if (c === "'" || c === '"') {
-      let j = i + 1;
-      while (j < n && text[j] !== c && text[j] !== '\n') j += text[j] === '\\' ? 2 : 1;
-      out += text.slice(i, j + 1);
-      i = j + 1;
-    } else if (c === '`') {
-      let j = i + 1;
-      while (j < n && text[j] !== '`') j += text[j] === '\\' ? 2 : 1;
-      out += '``';
-      i = j + 1;
-    } else {
-      out += c;
-      i++;
-    }
-  }
-  return out;
-}
-
-// Whether an import or export clause (the text between the keyword and
-// `from`) names nothing that exists at run time.
-function erased(clause) {
-  const text = clause.trim();
-  if (/^type\b/.test(text) && !/^type\s*(,|$)/.test(text)) return true;
-  const braces = /^\{([^}]*)\}$/.exec(text);
-  if (!braces) return false;
-  const names = braces[1]
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return names.length > 0 && names.every((s) => /^type\s/.test(s));
-}
-
-function specifiers(text) {
-  const out = [];
-  const src = code(text);
-  const from = /(?:^|[\n;}])\s*(?:import|export)\b([^'";]*?)\bfrom\s*(['"])([^'"\n]+)\2/g;
-  for (let m; (m = from.exec(src));) if (!erased(m[1])) out.push(m[3]);
-  const bare = /(?:^|[\n;}])\s*import\s*(['"])([^'"\n]+)\1/g;
-  for (let m; (m = bare.exec(src));) out.push(m[2]);
-  const dynamic = /\bimport\s*\(\s*(['"])([^'"\n]+)\1\s*\)/g;
-  for (let m; (m = dynamic.exec(src));) out.push(m[2]);
-  return out;
-}
-
-function resolveModule(file, spec) {
-  if (!spec.startsWith('.')) return null;
-  const base = resolve(dirname(file), spec.replace(/\?.*$/, ''));
-  for (const path of [base, `${base}.ts`, `${base}.tsx`, join(base, 'index.ts'), join(base, 'index.tsx')]) {
-    if (/\.tsx?$/.test(path) && existsSync(path) && statSync(path).isFile()) return path;
-  }
-  return null;
-}
 
 const files = sources(root);
 const known = new Set(files);
 const graph = new Map();
 for (const file of files) {
   const targets = new Set();
-  for (const spec of specifiers(readFileSync(file, 'utf8'))) {
+  for (const { spec } of imports(readFileSync(file, 'utf8'))) {
     const target = resolveModule(file, spec);
     if (target && known.has(target)) targets.add(target);
   }

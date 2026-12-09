@@ -63,7 +63,7 @@ async function asking<T>(c: Ctx, ms: number, fn: (signal: AbortSignal, timeoutMs
   }
 }
 
-/** An entry as the Go hub wrote it: its snapshot's fields, restored only
+/** An entry as the page gets it: its snapshot's fields, restored only
  * when set, previous only when there is one. */
 const entryOut = (e: Entry) => ({
   terminal: e.terminal,
@@ -112,7 +112,7 @@ export const historyFeature = (o: HistoryOptions = {}) =>
           });
         },
         settings: ctx.settings,
-        enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('browser'),
+        enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('remote'),
         switchKey: `plugins.${ctx.id}.enabled`,
         audit: ctx.audit,
         logger: ctx.logger,
@@ -175,6 +175,9 @@ export const historyFeature = (o: HistoryOptions = {}) =>
           ctx.call(c.var.machine, historyProtocol, HistoryAction.Clear, terminal ? { terminal } : {}, { signal, timeoutMs }),
         );
         c.var.audit.removed = r.removed;
+        if (r.removed > 0) {
+          ctx.broadcast({ t: 'changed', kind: 'cleared', ...(terminal ? { terminal } : {}) }, c.var.machine.id);
+        }
         return json(c, { removed: r.removed });
       });
 
@@ -187,6 +190,9 @@ export const historyFeature = (o: HistoryOptions = {}) =>
           ctx.call(c.var.machine, historyProtocol, HistoryAction.Adopt, p, { signal, timeoutMs }),
         );
         c.var.audit.adopted = r.adopted;
+        if (r.adopted) {
+          ctx.broadcast({ t: 'changed', kind: 'adopted', ...p }, c.var.machine.id);
+        }
         return json(c, { adopted: r.adopted });
       });
     },

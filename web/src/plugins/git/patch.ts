@@ -1,6 +1,8 @@
 // Patches of selected ranges (the diff pane's Stage, Unstage and Discard
-// Selected Ranges): a unified diff that git apply takes, made from the
-// diff editor's line changes that the selection touches.
+// Selected Ranges) and of whole changes (Stage and Unstage beside a change
+// in the diff's gutter): a unified diff that git apply takes, made from
+// the diff editor's line changes that the selection touches, or the one
+// change.
 //
 // A diff shows `original` (left) and `modified` (right). Forward, the
 // patch turns the original into the original with the selected changes
@@ -145,7 +147,35 @@ export function rangePatch(
   side: Side,
   direction: Direction,
 ): string | undefined {
-  const spans = selectChanges(changes, ranges, side, direction);
+  return spansPatch(path, original, modified, selectChanges(changes, ranges, side, direction), direction);
+}
+
+/** The patch for a whole change (the diff gutter's Stage and Unstage of a
+ * change), undefined when it changes nothing. */
+export function changePatch(
+  path: string,
+  original: string,
+  modified: string,
+  change: LineChange,
+  direction: Direction,
+): string | undefined {
+  return spansPatch(path, original, modified, [spanOf(change)], direction);
+}
+
+/** A change as Monaco's diff gutter gives it: line ranges whose end is
+ * exclusive, an empty range being the place before its start. */
+export function lineChangeOf(m: {
+  original: { startLineNumber: number; endLineNumberExclusive: number };
+  modified: { startLineNumber: number; endLineNumberExclusive: number };
+}): LineChange {
+  const side = (r: { startLineNumber: number; endLineNumberExclusive: number }) =>
+    r.endLineNumberExclusive > r.startLineNumber ? [r.startLineNumber, r.endLineNumberExclusive - 1] : [r.startLineNumber - 1, 0];
+  const [originalStartLineNumber, originalEndLineNumber] = side(m.original);
+  const [modifiedStartLineNumber, modifiedEndLineNumber] = side(m.modified);
+  return { originalStartLineNumber, originalEndLineNumber, modifiedStartLineNumber, modifiedEndLineNumber };
+}
+
+function spansPatch(path: string, original: string, modified: string, spans: Span[], direction: Direction): string | undefined {
   if (!spans.length) return undefined;
   const o = lines(original);
   const m = lines(modified);

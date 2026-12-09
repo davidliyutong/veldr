@@ -6,37 +6,59 @@
 // other hosts left go with pruneHostFiles.
 import * as fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 import * as hostid from '#shared/host/hostid.ts';
+import { machineEntries, resolveHostEntry, type HostEntry } from '#shared/host/hostentry.ts';
 import { owned, sameFile } from './owner.ts';
 import { pools } from './shared.ts';
 
-/** The database name of this host in dir: name with this host's key
+/** The database of this host in dir: name with what names this host
  * before its extension (machine.db → <dir>/machine-<host>.db; a name
- * without an extension gets -<host> at its end). The key is the host's
- * whole name and, when the system has one, a hash of its machine id
- * (hostid.key): two hosts of one name (cloned machines, or node01 of two
- * clusters that share a home) do not share a database. */
+ * without an extension gets -<host> at its end). A new one is named with
+ * the host's id (hostid.fileKey), which its name does not change; one
+ * this machine made under a key of an earlier release, whatever its name
+ * was then, is adopted where it is, the one written last of several
+ * (#shared/host/hostentry.ts has the rule): two hosts of one name (cloned
+ * machines, or node01 of two clusters that share a home) do not share a
+ * database, and a host whose name changed keeps its own. */
 export function hostFile(dir: string, name: string): string {
-  return join(dir, hostFileName(name, thisHost()));
+  return hostFileEntry(dir, name).path;
 }
 
-/** This host's key as database names have it (hostid.key). */
-export const thisHost = (): string => hostid.key();
+/** hostFile with the other databases of this machine it left alone. */
+export function hostFileEntry(dir: string, name: string): HostEntry {
+  const [prefix, e] = hostFileParts(name);
+  return resolveHostEntry(dir, prefix, e, { skip: otherInstance(name), stamps: ['-wal'] });
+}
+
+/** The names of this machine's databases of name in dir, under every key
+ * it had. */
+export function machineFiles(dir: string, name: string): string[] {
+  const [prefix, e] = hostFileParts(name);
+  return machineEntries(dir, prefix, e, { skip: otherInstance(name) }).map((f) => f.name);
+}
+
+const hostFileParts = (name: string): [string, string] => {
+  const e = extname(name);
+  return [name.slice(0, name.length - e.length) + '-', e];
+};
+
+/** Whether a name that matches name's is another instance's file
+ * (instancesBeside). */
+const otherInstance =
+  (name: string) =>
+  (host: string, names: readonly string[]): boolean =>
+    hasInstancePrefix(host, instancesBeside(names, name));
+
+/** What names this host in the databases it makes (hostid.fileKey). */
+export const thisHost = (): string => hostid.fileKey();
 
 /** The key of host name h with machine id id ("" for none). */
 export const hostKey = (h: string, id: hostid.MachineID): string => hostid.keyOf(h, id);
 
-/** The extension of name as Go's filepath.Ext has it: from its last dot
- * (".db" of "machine.db", "" of "chat"). */
-function ext(name: string): string {
-  const i = name.lastIndexOf('.');
-  return i >= 0 ? name.slice(i) : '';
-}
-
 /** name with host before its extension. */
 export function hostFileName(name: string, host: string): string {
-  const e = ext(name);
+  const e = extname(name);
   return name.slice(0, name.length - e.length) + '-' + host + e;
 }
 
@@ -67,8 +89,10 @@ export class PruneError extends Error {
 
 /** Removes from dir the databases of name (hostFile) of other hosts that
  * no process opened for retention (ms) and no process holds, with their
- * journal files; this host's stays. It returns the names of the databases
- * it removed.
+ * journal files; this machine's stay, also those it made under another
+ * name (hostid.ofThisMachine: the one in use, and the ones hostFile did
+ * not adopt, which only their user removes). It returns the names of the
+ * databases it removed.
  *
  * A database is opened when its file's modification time is that of its
  * last use: open sets it, at most once an hour, and a write sets it or its
@@ -91,15 +115,20 @@ export function pruneHostFiles(dir: string, name: string, retention = HOST_FILE_
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw e;
   }
-  const e = ext(name);
+  const e = extname(name);
   const stem = name.slice(0, name.length - e.length) + '-';
-  const mine = hostFileName(name, thisHost());
   const otherInstances = instancesBeside(names, name);
-  const removed: string[] = [];
+  const candidates: Array<{ name: string; host: string }> = [];
   for (const n of names) {
-    if (n === mine || !n.startsWith(stem) || !n.endsWith(e) || n.length < stem.length + e.length) continue;
+    if (!n.startsWith(stem) || !n.endsWith(e) || n.length < stem.length + e.length) continue;
     const host = n.slice(stem.length, n.length - e.length);
     if (!validHostKey(host) || hasInstancePrefix(host, otherInstances)) continue;
+    candidates.push({ name: n, host });
+  }
+  const ambiguous = hostid.ambiguousLegacySuffixes(candidates.map((c) => c.host));
+  const removed: string[] = [];
+  for (const { name: n, host } of candidates) {
+    if (hostid.ofThisMachine(host) || ambiguous.has(hostid.legacyKeySuffix(host))) continue;
     const p = join(dir, n);
     if (!stale(p, retention, now) || openHere(p)) continue;
     let ok: boolean;
@@ -129,9 +158,9 @@ function readNames(dir: string): string[] {
   return names;
 }
 
-/** The hub's databases of the default instance: hub.db, and core.db as
- * releases before the rename named it (hubdb.ts). */
-const DEFAULT_HUB_DBS: readonly string[] = ['hub.db', 'core.db'];
+/** The hub's files of the default instance: hub.db, core.db as releases
+ * before the rename named it (hubdb.ts), and the hub's lock. */
+const DEFAULT_HUB_DBS: readonly string[] = ['hub.db', 'core.db', 'hub.lock'];
 
 /** The instance suffixes (e.g. "dev", "desktop") of dir's configuration
  * files when target is the default instance's hub database, so that
@@ -205,14 +234,12 @@ export function removeFiles(p: string): void {
  * suffixes) that were not there before the lock was taken: SQLite's
  * connection that holds it creates the write-ahead log, just modified.
  *
- * Go takes that lock itself: a POSIX write lock (fcntl F_SETLK) on SQLite's
- * lock bytes (512 bytes from 1 GiB), which conflicts with the shared lock
- * every connection holds. Node cannot call fcntl, so SQLite takes it here:
- * a connection of its own that does not wait (timeout 0), in exclusive
- * locking mode, begins an exclusive transaction. Exclusive locking mode
- * matters: for a database in write-ahead logging BEGIN EXCLUSIVE alone
- * takes the log's write lock only, which an idle connection elsewhere does
- * not hold; in exclusive locking mode the first read takes the exclusive
+ * SQLite takes that lock: a connection of its own that does not wait
+ * (timeout 0), in exclusive locking mode, begins an exclusive transaction.
+ * Exclusive locking mode matters: for a database in write-ahead logging
+ * BEGIN EXCLUSIVE alone takes the log's write lock only, which an idle
+ * connection elsewhere does not hold; in exclusive locking mode the first
+ * read takes the exclusive
  * lock of the database file itself (instead of using the -shm file), which
  * fails while any connection anywhere holds its shared lock, also an idle
  * one, and in this process too (SQLite counts its own connections' locks).
@@ -314,6 +341,14 @@ export const MARK_GRACE = 60 * 1000;
 export const marked = new Map<string, number>();
 let markTimer: ReturnType<typeof setInterval> | undefined;
 
+function hasWal(p: string): boolean {
+  try {
+    return fs.lstatSync(p + '-wal').isFile();
+  } catch {
+    return false;
+  }
+}
+
 /** Has the database at p marked used every USED_EVERY while it is open: a
  * database a process holds open for longer than the retention without
  * writing would otherwise look unused to another host's pruneHostFiles,
@@ -321,6 +356,17 @@ let markTimer: ReturnType<typeof setInterval> | undefined;
  * hosts (a home on NFS without a lock manager). The timer does not keep
  * the process running. */
 export function keepMarked(p: string): void {
+  if (!marked.has(p) && marked.size >= MAX_MARKED) {
+    refreshMarked(new Date());
+    // If still full (for instance when more than MAX_MARKED databases were
+    // opened and closed within MARK_GRACE in one process), drop entries that
+    // no longer have a write-ahead log so newly opened databases stay marked.
+    if (marked.size >= MAX_MARKED) {
+      for (const k of [...marked.keys()]) {
+        if (!hasWal(k)) marked.delete(k);
+      }
+    }
+  }
   if (marked.has(p) || marked.size < MAX_MARKED) marked.set(p, Date.now());
   if (!markTimer) {
     markTimer = setInterval(() => refreshMarked(new Date()), USED_EVERY);
@@ -339,13 +385,9 @@ export function keepMarked(p: string): void {
  * process runs. */
 export function refreshMarked(now: Date): void {
   for (const [p, at] of [...marked]) {
-    try {
-      if (fs.lstatSync(p + '-wal').isFile()) {
-        markOld(p, now);
-        continue;
-      }
-    } catch {
-      // no log
+    if (hasWal(p)) {
+      markOld(p, now);
+      continue;
     }
     if (now.getTime() - at < MARK_GRACE) continue;
     if (marked.get(p) === at) marked.delete(p);

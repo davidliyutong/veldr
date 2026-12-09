@@ -10,12 +10,27 @@ import { openMenu } from '../../contextMenu';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
 import type { PaneViewProps, PluginDef, PluginSettingsLayoutProps, PluginSettingsProps } from '../api';
+import { ChatImportService } from '../platform';
 import { ChatHeader } from './ChatHeader';
+import { ChatsActions } from './ChatsActions';
+import { chatImportApi } from './imports';
 import { agentName, brandKindIcon, chatMenu, kindIcon, kindsMenu, machineLabel, newChat, newTabTitle, startRename } from './ops';
 import { chatViewStatus } from './status';
-import { agentsKnown, applyMessage, chatCwd, chatGone, follow, loadAgents, offeredKinds, probeAgents, useChats } from './state';
+import {
+  agentsKnown,
+  applyMessage,
+  chatCwd,
+  chatGone,
+  chatTitle,
+  follow,
+  inNewTabMenu,
+  loadAgents,
+  offeredKinds,
+  probeAgents,
+  useChats,
+} from './state';
 import { watchHosts } from './hostReminder';
-import { CHAT_PLUGIN, CHAT_VIEW, chatRef } from './view';
+import { CHAT_PLUGIN, CHAT_VIEW, chatRef, keptTitle } from './view';
 
 export interface ChatPluginComponents {
   ChatPane: ComponentType<PaneViewProps>;
@@ -53,8 +68,17 @@ export function makeChatPlugin(ui: ChatPluginComponents): PluginDef {
     title: 'chat.title',
     description: 'chat.description',
     icon: BotMessageSquare,
-    settings: { section: 'chat', ...(ui.ChatSettingsLayout ? { layout: ui.ChatSettingsLayout } : {}), extra: ui.ChatSettingsExtra },
-    panels: [{ id: CHAT_PLUGIN, title: 'chat.panel.chats', icon: MessagesSquare, component: ui.ChatsPanel }],
+    activationEvents: ['onStartupFinished', 'onService:chat.import'],
+    activate(ctx) {
+      ctx.services.provide(ChatImportService, chatImportApi);
+    },
+    settings: {
+      section: 'chat',
+      ...(ui.ChatSettingsLayout ? { layout: ui.ChatSettingsLayout } : {}),
+      extra: ui.ChatSettingsExtra,
+      extraInMachineScope: true,
+    },
+    panels: [{ id: CHAT_PLUGIN, title: 'chat.panel.chats', icon: MessagesSquare, component: ui.ChatsPanel, actions: ChatsActions }],
     paneViews: {
       [CHAT_VIEW]: {
         icon: BotMessageSquare,
@@ -65,15 +89,21 @@ export function makeChatPlugin(ui: ChatPluginComponents): PluginDef {
         },
         title(m, v) {
           const ref = chatRef(v);
-          const st = ref.chat ? useChats.getState().states[m]?.[ref.chat] : undefined;
-          // The leaf's copy (ChatPane keeps it) while the states have none.
-          const kept = typeof v.title === 'string' ? v.title.slice(0, 500) : '';
-          return st?.title || kept || (ref.agent ? agentName(ref.agent) : t('chat.pane'));
+          // As its header has it (ChatHeader): what its attached source
+          // stated last (a rename's info event comes before the states),
+          // else its state's, else the leaf's copy (ChatPane keeps it).
+          return (ref.chat && chatTitle(m, ref.chat)) || keptTitle(v) || (ref.agent ? agentName(ref.agent) : t('chat.pane'));
         },
         directory: (m, v) => {
           const chat = chatRef(v).chat;
           return chat ? chatCwd(m, chat) : undefined;
         },
+        // The title, icon and directory read the states and what attached
+        // chats stated: the tabs and headers follow both.
+        subscribe: (fn) =>
+          useChats.subscribe((s, prev) => {
+            if (s.states !== prev.states || s.live !== prev.live) fn();
+          }),
         useGone(m, v) {
           const chat = chatRef(v).chat;
           const gone = useChats((s) => !!chat && chatGone(s, m, chat));
@@ -98,12 +128,14 @@ export function makeChatPlugin(ui: ChatPluginComponents): PluginDef {
     newTabItems(m) {
       follow();
       void loadAgents(m);
-      return offeredKinds(m).map((k) => ({
-        id: `chat.${k.id}`,
-        title: newTabTitle(k.id),
-        icon: kindIcon(k.id),
-        run: (machine: string, ws: string) => void newChat(machine, k.id, { workspace: ws }),
-      }));
+      return offeredKinds(m)
+        .filter((k) => inNewTabMenu(k.id))
+        .map((k) => ({
+          id: `chat.${k.id}`,
+          title: newTabTitle(k.id),
+          icon: kindIcon(k.id),
+          run: (machine: string, ws: string) => void newChat(machine, k.id, { workspace: ws }),
+        }));
     },
     // A new workspace's agents are known before the user picks one: its
     // machine is asked, starting its chat host (which idles out).

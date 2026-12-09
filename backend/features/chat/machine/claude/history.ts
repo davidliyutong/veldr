@@ -4,12 +4,11 @@
 // asynchronously and mapped by the transcript's mapping
 // (#shared/agents/transcript), the one the live session's messages go
 // through, so that items are named alike.
-import type { Dirent } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { validSessionId } from '#shared/agents/kinds.ts';
 import { MAX_LINE as TRANSCRIPT_MAX_LINE, claudeFrame, eachClaude, type ReadAt } from '#shared/agents/transcript/index.ts';
-import { formatRFC3339 } from '#shared/lib/gotime.ts';
+import { formatRFC3339 } from '#shared/lib/times.ts';
 import { Notice, Transcript, noticeMethod } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { ChatProtoError, Code, EventType, TurnState, type Event } from '#shared/proto/chatproto/index.ts';
@@ -178,7 +177,7 @@ async function transcriptsOf(r: Resolver, d: string, cwd: string): Promise<Liste
   for (const dir of await claudeProjectDirs(r, root, cwd)) {
     const st = await r.files.lstat(dir);
     if (!st?.isDirectory()) continue;
-    const ents: Dirent[] = await r.files.readDir(dir, MAX_LISTED);
+    const ents = await r.files.readDir(dir, MAX_LISTED);
     for (const e of ents) {
       if (!e.name.endsWith('.jsonl') || !e.isFile()) continue;
       const id = e.name.slice(0, -'.jsonl'.length);
@@ -467,6 +466,8 @@ async function walk(
       let base = previous ?? 0;
       if (fr.first >= 0) base = fr.first;
       fr.events.forEach((tev, k) => {
+        // The program's own queue: a chat has its own (queued events).
+        if (tev.t === Transcript.Queue) return;
         const ev = eventOf(tev);
         if (tev.at) ev.at = tev.at;
         if (ev.t === EventType.Turn) {

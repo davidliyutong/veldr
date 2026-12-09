@@ -13,11 +13,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { APP_SLUG } from '../brand';
-import { clearDrafts, Composer, matchSlashCommands, placeConfigMenu, UsageLine, type ComposerProps } from '../conversation/Composer';
+import {
+  clearDrafts,
+  Composer,
+  grow,
+  GROW_SLACK_PX,
+  matchSlashCommands,
+  placeConfigMenu,
+  UsageLine,
+  type ComposerProps,
+} from '../conversation/Composer';
+import { DRAFT_RETENTION_MS, draftOf, flushKeptDrafts, keepDraft, MAX_KEPT_DRAFTS } from '../conversation/composer/drafts';
+import { forgetClientScope } from '../lib/clientScope';
+import { setToastSink } from '../ui/toast';
 import { inPopoverCorridor } from '../conversation/ComposerControls';
 import { HOVER_CLOSE_MS } from '../components/useHoverOpen';
 import { errorText } from '../conversation/parts';
 import { Conversation } from '../conversation/Conversation';
+import { clearInputHistory } from '../conversation/inputHistory';
 import { MAX_IMAGE, type ChatEvent, type ContentBlock, type SourceEvent } from '../conversation/model';
 import type { ChatSource, Delivery, FileSuggestion } from '../conversation/source';
 import { setLocale, t } from '../i18n';
@@ -151,6 +164,67 @@ async function until(fn: () => unknown) {
   );
 }
 
+describe('a draft kept in the browser’s storage', () => {
+  const kept = () => JSON.parse(localStorage.getItem(`${APP_SLUG}.composerDrafts`) ?? '[]') as [string, Record<string, unknown>][];
+
+  it('outlives a reload as text and file chips, never images, and goes when sent', async () => {
+    const s = new FakeSource('chat-keep');
+    s.emit(info({ capabilities: caps({ images: true }) }));
+    await show(s);
+    await paste([png('shot.png')]);
+    await until(() => qa('.conv-attachment').length === 1);
+    await type('half a thought');
+    flushKeptDrafts();
+    expect(kept()).toHaveLength(1);
+    expect(kept()[0]![0]).toBe('chat-keep');
+    expect(kept()[0]![1]).toMatchObject({ text: 'half a thought', files: [], mentions: [] });
+    expect(JSON.stringify(kept())).not.toContain('shot.png');
+
+    // A page loaded again (a fresh module) finds the text, without the image.
+    vi.resetModules();
+    const fresh = await import('../conversation/composer/drafts');
+    expect(fresh.draftOf({ id: 'chat-keep' } as ChatSource)).toEqual({
+      text: 'half a thought',
+      attachments: [],
+      attachedFiles: [],
+      mentions: [],
+    });
+
+    // Sending empties it at once: a reload right after brings nothing back.
+    await key({ key: 'Enter' });
+    expect(s.send).toHaveBeenCalledTimes(1);
+    expect(kept()).toEqual([]);
+  });
+
+  it('is bounded, dropped after its retention, and forgotten with the client’s scope', async () => {
+    const old = Date.now() - DRAFT_RETENTION_MS - 1000;
+    localStorage.setItem(
+      `${APP_SLUG}.composerDrafts`,
+      JSON.stringify([
+        ['chat-stale', { text: 'long ago', files: [], mentions: [], at: old }],
+        ['hubA\u001fchat-1', { text: 'of hub A', files: [], mentions: [], at: Date.now() }],
+      ]),
+    );
+    expect(draftOf({ id: 'chat-stale' } as ChatSource).text).toBe('');
+    expect(draftOf({ id: 'hubA\u001fchat-1' } as ChatSource).text).toBe('of hub A');
+
+    for (let i = 0; i < MAX_KEPT_DRAFTS + 5; i++) {
+      keepDraft({ id: `chat-n${i}` } as ChatSource, { text: `draft ${i}`, attachments: [], attachedFiles: [], mentions: [] }, false);
+    }
+    flushKeptDrafts();
+    const ids = kept().map(([id]) => id);
+    expect(ids).toHaveLength(MAX_KEPT_DRAFTS);
+    expect(ids).not.toContain('chat-n0');
+    expect(ids).toContain(`chat-n${MAX_KEPT_DRAFTS + 4}`);
+
+    keepDraft({ id: 'hubA\u001fchat-2' } as ChatSource, { text: 'also hub A', attachments: [], attachedFiles: [], mentions: [] }, false);
+    flushKeptDrafts();
+    forgetClientScope('hubA');
+    expect(kept().some(([id]) => id.startsWith('hubA'))).toBe(false);
+    expect(draftOf({ id: 'hubA\u001fchat-2' } as ChatSource).text).toBe('');
+  });
+});
+
 describe('images', () => {
   it('are attached by pasting, dropping or picking them, shown, removable, and sent before the text', async () => {
     const s = new FakeSource();
@@ -167,7 +241,7 @@ describe('images', () => {
     await act(async () => void input.dispatchEvent(new Event('change', { bubbles: true })));
     await until(() => qa('.conv-attachment').length === 3);
     expect(qa<HTMLImageElement>('.conv-attachment img').map((i) => i.alt)).toEqual(['shot.png', 'dropped.png', 'picked.png']);
-    expect(q<HTMLImageElement>('.conv-attachment img')!.src).toMatch(/^data:image\/png;base64,/);
+    expect(q<HTMLImageElement>('.conv-attachment img')!.src).toMatch(/^blob:/);
     await click(q(`[aria-label="${t('conversation.attach.remove', { name: 'dropped.png' })}"]`));
     expect(qa('.conv-attachment')).toHaveLength(2);
     await type('what is this?');
@@ -367,7 +441,7 @@ describe('the chat’s options', () => {
     expect(s.setConfig).toHaveBeenCalledWith('mode', 'bypassPermissions');
     await emit(s, info({ config: [{ ...modeConfig, currentValue: 'bypassPermissions' }] }));
     expect(mode.textContent).toBe(names[2]);
-    expect(t('settings.chat.permissionMode.plan')).toBe(names[0]);
+    expect(t('vocab.chat.mode.plan')).toBe(names[0]);
   });
 
   it('are chosen with custom selectors: the model, the effort where there is a choice, the mode in the view’s words', async () => {
@@ -384,10 +458,10 @@ describe('the chat’s options', () => {
     await click(model); // close
     await click(mode);
     expect(menuOptions('mode').map((o) => o.textContent)).toEqual([
-      t('conversation.mode.default'),
-      t('conversation.mode.acceptEdits'),
-      t('conversation.mode.plan'),
-      t('conversation.mode.full'),
+      t('vocab.chat.mode.default'),
+      t('vocab.chat.mode.acceptEdits'),
+      t('vocab.chat.mode.plan'),
+      t('vocab.chat.mode.full'),
       'agent custom',
     ]);
     await click(mode); // close
@@ -545,9 +619,9 @@ describe('the chat’s options', () => {
     };
     await show(s, false, false);
     let { mode, options } = await shown();
-    const fullName = t('conversation.mode.full');
+    const fullName = t('vocab.chat.mode.full');
     expect(options).toEqual([
-      ['default', t('conversation.mode.default'), false],
+      ['default', t('vocab.chat.mode.default'), false],
       ['full', t('conversation.config.fullOff', { name: fullName }), true],
       ['yolo', t('conversation.config.fullOff', { name: 'YOLO' }), true],
     ]);
@@ -562,7 +636,7 @@ describe('the chat’s options', () => {
     await show(s, false, true);
     ({ mode, options } = await shown());
     expect(options).toEqual([
-      ['default', t('conversation.mode.default'), false],
+      ['default', t('vocab.chat.mode.default'), false],
       ['full', fullName, false],
       ['yolo', 'YOLO', false],
     ]);
@@ -623,6 +697,64 @@ describe('a message sent while a turn runs', () => {
     await emit(s, info({ state: 'idle', capabilities: caps({ compact: true }) }));
     await type('/compact');
     expect(q<HTMLButtonElement>('.conv-send')!.disabled).toBe(false);
+  });
+});
+
+describe('what is withdrawn from the queue, or stopped by Esc', () => {
+  type Shown = { msg: string; kind?: string; action?: { label: string; run(): void } };
+  let shown: Shown[];
+  beforeEach(() => {
+    shown = [];
+    setToastSink((msg, action, _ttl, kind) => (shown.push({ msg, kind, action }), shown.length));
+  });
+  afterEach(() => setToastSink(undefined));
+  const queuedEv = (message: string, text: string): SourceEvent => ({
+    seq: next(),
+    t: 'queued',
+    message,
+    clientId: `c-${message}`,
+    state: 'queued',
+    content: [{ type: 'text', text }],
+  });
+
+  it('comes back by Undo, sent again in its order, queued while the turn runs', async () => {
+    const s = new FakeSource();
+    s.emit(
+      info({ state: 'working', capabilities: caps({ queue: true, cancelQueued: true }) }),
+      queuedEv('q1', 'one'),
+      queuedEv('q2', 'two'),
+      queuedEv('q3', 'three'),
+    );
+    await show(s);
+
+    // One withdrawn.
+    await click(qa('.conv-queued-item')[0]!.querySelector('button[data-action="withdraw"]'));
+    expect(s.cancelQueued).toHaveBeenCalledWith('q1');
+    expect(shown.at(-1)).toMatchObject({ msg: t('conversation.queued.withdrawn'), action: { label: t('ui.undo') } });
+    await act(async () => shown.at(-1)!.action!.run());
+    await settle();
+    expect(s.send.mock.calls.at(-1)!.slice(0, 1)).toEqual([[{ type: 'text', text: 'one' }]]);
+    expect(s.send.mock.calls.at(-1)![2]).toBe('queue');
+
+    // All cleared, then put back in their order.
+    s.send.mockClear();
+    await click(q('.conv-queued-clear'));
+    await settle();
+    expect(s.cancelQueued.mock.calls.map((c) => c[0])).toEqual(['q1', 'q1', 'q2', 'q3']);
+    expect(shown.at(-1)).toMatchObject({ msg: t('conversation.queued.cleared', { n: 3 }) });
+    await act(async () => shown.at(-1)!.action!.run());
+    await settle();
+    expect(s.send.mock.calls.map((c) => (c[0][0] as { text: string }).text)).toEqual(['one', 'two', 'three']);
+  });
+
+  it('Esc stops the turn and says so', async () => {
+    const s = new FakeSource();
+    s.emit(info({ state: 'working', capabilities: caps({}) }));
+    await show(s);
+    await key({ key: 'Escape' });
+    await settle();
+    expect(s.cancel).toHaveBeenCalledTimes(1);
+    expect(shown.at(-1)?.msg).toBe(t('conversation.stoppedByKey', { agent: 'Claude Code' }));
   });
 });
 
@@ -690,6 +822,322 @@ describe('a message whose outcome is not known', () => {
     await key({ key: 'Enter' });
     expect(q('.conv-banner.error')?.textContent).toContain(t('conversation.error.busy', { agent: 'Claude Code' }));
     expect(field().value).toBe('three');
+  });
+});
+
+// A source may say a refusal in its own words, with an action beside them
+// (the terminal preview's Show Terminal); a field may take text only, with
+// a placeholder, a name and an input history of the caller's (the terminal
+// preview's), and tells its view of each message sent.
+describe('a composer of another source', () => {
+  it('says a refusal in the source’s own words, with its action, and keeps the text', async () => {
+    const s = new FakeSource();
+    const run = vi.fn();
+    s.send.mockRejectedValueOnce(
+      Object.assign(new Error('menu'), { code: 'menu', text: 'A list is open.', action: { label: 'Show it', run } }),
+    );
+    await renderComposer({ source: s });
+    await type('hello');
+    await key({ key: 'Enter' });
+    expect(q('.conv-banner.error')?.textContent).toContain('A list is open.');
+    expect(q('[data-failure-action]')?.textContent).toBe('Show it');
+    await click(q('[data-failure-action]'));
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(field().value).toBe('hello');
+    await type('hello!');
+    expect(q('.conv-banner.error')).toBeNull();
+    // A refusal with a code only says the code's text, with no action.
+    s.send.mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'busy' }));
+    await key({ key: 'Enter' });
+    expect(q('.conv-banner.error')?.textContent).toContain(t('conversation.error.busy', { agent: 'Claude Code' }));
+    expect(q('[data-failure-action]')).toBeNull();
+  });
+
+  it('takes text only, with its own placeholder and name, tells of each message sent and recalls by the caller’s key', async () => {
+    clearInputHistory();
+    const s = new FakeSource('field-1');
+    const onSend = vi.fn();
+    await renderComposer({ source: s, textOnly: true, placeholder: 'Type here', label: 'Send it', historyKey: 'shared', onSend });
+    expect(q('.conv-plus-btn')).toBeNull();
+    expect(field().placeholder).toBe('Type here');
+    expect(field().getAttribute('aria-label')).toBe('Send it');
+    // Files dropped on the box are not taken, nor is the Markdown preview.
+    const over = new Event('dragover', { bubbles: true, cancelable: true });
+    Object.defineProperty(over, 'dataTransfer', { value: { files: [png('a.png')], types: ['Files'], dropEffect: 'none' } });
+    await act(async () => void q('.conv-box')!.dispatchEvent(over));
+    expect(over.defaultPrevented).toBe(false);
+    await key({ key: 'p', metaKey: true, shiftKey: true });
+    expect(q('.conv-composer-preview')).toBeNull();
+    // Nothing to send tells nothing.
+    await key({ key: 'Enter' });
+    expect(onSend).not.toHaveBeenCalled();
+    await type('first');
+    await key({ key: 'Enter' });
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(s.send).toHaveBeenCalledWith([{ type: 'text', text: 'first' }], expect.any(String));
+    // Another field of the same key recalls what was sent from this one.
+    await act(async () => root.render(createElement('div')));
+    await renderComposer({ source: new FakeSource('field-2'), textOnly: true, historyKey: 'shared' });
+    await key({ key: 'ArrowUp' });
+    expect(field().value).toBe('first');
+  });
+
+  // A turn, its queue and what they offer are a chat's (what its ChatInfo
+  // states), never inferred from a working flag: a composer without a chat
+  // (the terminal preview's) sends each message at once.
+  it('without a chat has no turn: no queue, steering or Stop, and each message sent at once', async () => {
+    const s = new FakeSource('terminal:m\nt1');
+    const queued = [{ message: 'q1', content: [{ type: 'text' as const, text: 'held' }] }];
+    await renderComposer({ source: s, textOnly: true, working: true, waiting: true, queued });
+    expect(q('.conv-queued')).toBeNull();
+    expect(q('.conv-stop')).toBeNull();
+    expect(q('.conv-steer')).toBeNull();
+    expect(q('.conv-banner')).toBeNull();
+    const send = q<HTMLButtonElement>('.conv-send')!;
+    expect(send.getAttribute('aria-label')).toBe(t('conversation.send'));
+    await type('now');
+    expect(send.disabled).toBe(false);
+    const esc = await key({ key: 'Escape' });
+    expect(esc.defaultPrevented).toBe(false);
+    expect(s.cancel).not.toHaveBeenCalled();
+    await click(send);
+    // Sent without a delivery: nothing queued, nothing held for a turn.
+    expect(s.send).toHaveBeenCalledTimes(1);
+    expect(s.send.mock.calls[0]).toEqual([[{ type: 'text', text: 'now' }], expect.any(String)]);
+    expect(field().value).toBe('');
+    // A chat's composer, its turn running, queues instead.
+    await act(async () => root.render(createElement('div')));
+    const c = new FakeSource();
+    await renderComposer({ source: c, working: true, queued, chat: { config: [], commands: [], capabilities: caps({ queue: true }) } });
+    expect(qa('.conv-queued-item')).toHaveLength(1);
+    expect(q('.conv-stop')).not.toBeNull();
+    expect(q('.conv-send')!.getAttribute('aria-label')).toBe(t('conversation.queue'));
+    await type('later');
+    await click(q('.conv-send'));
+    expect(c.send.mock.calls[0][2]).toBe('queue');
+  });
+});
+
+// The field grows with its text: measured at its one-row height with its
+// overflow hidden (no scrollbar narrows what is measured), a pixel to spare
+// for text of more rows (scrollHeight is whole pixels), scrolling only past
+// its max-height, whose share of the viewport is measured again when the
+// window's height changes.
+describe('the field’s height', () => {
+  /** A field whose text measures scrollH at its one-row height of rowH. */
+  function measured(scrollH: number, rowH = 28) {
+    const ta = document.createElement('textarea');
+    host.append(ta);
+    Object.defineProperty(ta, 'scrollHeight', { configurable: true, get: () => scrollH });
+    Object.defineProperty(ta, 'clientHeight', { configurable: true, get: () => rowH });
+    return ta;
+  }
+
+  it('keeps one row for what one row holds, fits more rows with a pixel to spare and scrolls only past its max-height', () => {
+    const one = measured(28);
+    one.style.overflowY = 'auto';
+    one.style.height = '80px';
+    grow(one);
+    expect(one.style.height).toBe('auto');
+    expect(one.style.overflowY).toBe('hidden');
+    const two = measured(46);
+    grow(two);
+    expect(two.style.height).toBe(`${46 + GROW_SLACK_PX}px`);
+    expect(two.style.overflowY).toBe('hidden');
+    const bordered = measured(46);
+    bordered.style.borderTop = '1px solid';
+    bordered.style.borderBottom = '1px solid';
+    grow(bordered);
+    expect(bordered.style.height).toBe(`${48 + GROW_SLACK_PX}px`);
+    const tall = measured(900);
+    tall.style.maxHeight = '300px';
+    grow(tall);
+    expect(tall.style.height).toBe('300px');
+    expect(tall.style.overflowY).toBe('auto');
+    // Hidden (no layout): left as it is measured.
+    const hidden = measured(0, 0);
+    grow(hidden);
+    expect(hidden.style.height).toBe('auto');
+  });
+
+  it('measures its max-height again when the window’s height changes', async () => {
+    const innerHeight = window.innerHeight;
+    try {
+      await renderComposer({ source: new FakeSource() });
+      const ta = field();
+      Object.defineProperty(ta, 'scrollHeight', { configurable: true, get: () => 900 });
+      Object.defineProperty(ta, 'clientHeight', { configurable: true, get: () => 28 });
+      const resize = (h: number) =>
+        act(async () => {
+          Object.defineProperty(window, 'innerHeight', { configurable: true, value: h });
+          window.dispatchEvent(new Event('resize'));
+        });
+      ta.style.maxHeight = '300px';
+      await resize(innerHeight + 100);
+      expect(ta.style.height).toBe('300px');
+      // Measured once: typing, or a resize of the same height, keeps it.
+      ta.style.maxHeight = '400px';
+      await type('a\nb\nc');
+      expect(ta.style.height).toBe('300px');
+      await resize(innerHeight + 100);
+      expect(ta.style.height).toBe('300px');
+      await resize(innerHeight + 200);
+      expect(ta.style.height).toBe('400px');
+    } finally {
+      Object.defineProperty(window, 'innerHeight', { configurable: true, value: innerHeight });
+    }
+  });
+});
+
+const fsModule = 'node:fs';
+const fs = (await import(/* @vite-ignore */ fsModule)) as { readFileSync(p: string, enc: 'utf8'): string };
+/** The declarations of the top-level rule of selector in a stylesheet. */
+function ruleBody(file: string, selector: string): string {
+  const css = fs.readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+  const re = /([^{}]+)\{([^{}]*)\}/g;
+  for (let m = re.exec(css); m; m = re.exec(css)) if (m[1].trim() === selector) return m[2].replace(/\s+/g, ' ');
+  throw new Error(`no rule ${selector} in ${file}`);
+}
+
+// The field spans the box's width on a row of its own, above a toolbar of
+// the `+` menu (left) and the actions (right), so the actions never narrow
+// the text; a text-only field keeps its few actions beside it. The keyboard
+// goes in that order. No native scrollbar shows (a wheel, the keys and a
+// selection still scroll the field), and the slash highlight behind the
+// text has the field's padding.
+describe('the box’s layout', () => {
+  it('puts the field above a toolbar of the `+` menu and the actions, a text-only field beside its actions', async () => {
+    await renderComposer({
+      source: new FakeSource(),
+      working: true,
+      chat: { config: [], commands: [], capabilities: caps({ queue: true, cancelQueued: true, steer: true }) },
+    });
+    const row = q('.conv-input-row')!;
+    expect(row.dataset.layout).toBe('stacked');
+    const shown = Array.from(row.children).filter((c) => !(c as HTMLElement).hidden);
+    expect(shown.map((c) => c.className)).toEqual(['conv-field', 'conv-plus-btn', 'conv-input-actions']);
+    // Stop and Steer keep their names where a narrow pane shows their icons only.
+    expect(q('.conv-stop')!.getAttribute('aria-label')).toBe(t('conversation.stop'));
+    expect(q('.conv-stop .conv-action-label')!.textContent).toBe(t('conversation.stop'));
+    expect(q('.conv-steer')!.getAttribute('aria-label')).toBe(t('conversation.steer'));
+    expect(q('.conv-steer .conv-action-label')!.textContent).toBe(t('conversation.steer'));
+    // A press on the toolbar's blank space puts the caret in the field; one
+    // on a button is the button's.
+    const blank = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    await act(async () => void row.dispatchEvent(blank));
+    expect(blank.defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(field());
+    field().blur();
+    const onButton = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
+    await act(async () => void q('.conv-plus-btn')!.dispatchEvent(onButton));
+    expect(onButton.defaultPrevented).toBe(false);
+    expect(document.activeElement).not.toBe(field());
+
+    await act(async () => root.render(createElement('div')));
+    await renderComposer({ source: new FakeSource(), textOnly: true });
+    const inline = q('.conv-input-row')!;
+    expect(inline.dataset.layout).toBe('inline');
+    expect(Array.from(inline.children).map((c) => c.className)).toEqual(['conv-field', 'conv-input-actions']);
+  });
+
+  it('shows no scrollbar, and lines the slash highlight up with the text (its stylesheets)', () => {
+    const conv = 'src/conversation/conversation.css';
+    const composer = 'src/conversation/composer.css';
+    expect(ruleBody(conv, '.conv-input-row')).toMatch(/grid-template-areas: 'field field field' 'plus \. actions'/);
+    expect(ruleBody(conv, ".conv-input-row[data-layout='inline']")).toMatch(/grid-template-areas: 'field actions'/);
+    expect(ruleBody(conv, '.conv-input-row > .conv-field')).toMatch(/grid-area: field/);
+    const input = ruleBody(conv, '.conv-input');
+    expect(input).toMatch(/scrollbar-width: none/);
+    expect(ruleBody(conv, '.conv-input::-webkit-scrollbar')).toMatch(/display: none/);
+    expect(ruleBody(conv, '.conv-field')).toMatch(/--conv-input-pad: /);
+    expect(input).toMatch(/padding: var\(--conv-input-pad\)/);
+    expect(ruleBody(composer, '.conv-input-backdrop')).toMatch(/padding: var\(--conv-input-pad\)/);
+  });
+
+  // Send's icon is another element as a turn starts or ends (Queue's) or a
+  // message goes (the spinner's): a press on the icon whose element left
+  // the page before the release gets no click from the browser (Chromium),
+  // and the message was not sent. A press on an action's icon or label is
+  // the button's own.
+  it('takes a press on an action’s icon as the button’s, so a click lands while the icon changes', async () => {
+    expect(ruleBody('src/conversation/conversation.css', '.conv-input-actions button > *')).toMatch(/pointer-events: none/);
+    const s = new FakeSource();
+    s.emit(info({ state: 'working', capabilities: caps({ queue: true }) }));
+    await show(s);
+    const send = q<HTMLButtonElement>('.conv-send')!;
+    const icon = send.firstElementChild!;
+    expect(icon.tagName.toLowerCase()).toBe('svg');
+    // The turn ends: the same button, another icon element.
+    await emit(s, info({ state: 'idle', capabilities: caps({ queue: true }) }));
+    expect(q('.conv-send')).toBe(send);
+    expect(send.firstElementChild).not.toBe(icon);
+    expect(icon.isConnected).toBe(false);
+  });
+});
+
+// ArrowUp recalls the user's earlier prompts of the chat (conversation/
+// inputHistory.ts) where it would not move the caret, ArrowDown goes back
+// to the draft; the keys stay the field's with a modifier, in an IME
+// composition and while the `/` list is open.
+describe('the user’s earlier prompts', () => {
+  beforeEach(() => clearInputHistory());
+
+  it('come back with ArrowUp, and ArrowDown brings the draft back', async () => {
+    const s = new FakeSource('c00000000000000e1');
+    s.emit(
+      info({ capabilities: caps({}), commands: [{ name: 'review', description: 'Review a PR' }] }),
+      { seq: next(), t: 'user', content: [{ type: 'text', text: 'first prompt' }] },
+      { seq: next(), t: 'user', content: [{ type: 'text', text: 'second\nprompt' }] },
+    );
+    await show(s);
+    const caretAt = (n: number) => act(async () => field().setSelectionRange(n, n));
+    // From an empty field: the latest, the caret at its start.
+    expect((await key({ key: 'ArrowUp' })).defaultPrevented).toBe(true);
+    expect(field().value).toBe('second\nprompt');
+    expect(field().selectionStart).toBe(0);
+    await key({ key: 'ArrowUp' });
+    expect(field().value).toBe('first prompt');
+    // Nothing earlier: the field's.
+    expect((await key({ key: 'ArrowUp' })).defaultPrevented).toBe(false);
+    expect((await key({ key: 'ArrowDown' })).defaultPrevented).toBe(true);
+    expect(field().value).toBe('second\nprompt');
+    // ArrowDown on a recalled entry's first line moves the caret; from its
+    // last line it goes on, to the draft.
+    await caretAt(0);
+    expect((await key({ key: 'ArrowDown' })).defaultPrevented).toBe(false);
+    await caretAt(field().value.length);
+    await key({ key: 'ArrowDown' });
+    expect(field().value).toBe('');
+
+    // A draft: ArrowUp after its start is the caret's; from its start it
+    // recalls, and ArrowDown brings the draft back.
+    await type('my draft');
+    await caretAt(5);
+    expect((await key({ key: 'ArrowUp' })).defaultPrevented).toBe(false);
+    expect(field().value).toBe('my draft');
+    await caretAt(0);
+    await key({ key: 'ArrowUp' });
+    expect(field().value).toBe('second\nprompt');
+    await caretAt(field().value.length);
+    await key({ key: 'ArrowDown' });
+    expect(field().value).toBe('my draft');
+
+    await type('');
+    expect((await key({ key: 'ArrowUp', shiftKey: true })).defaultPrevented).toBe(false);
+    expect((await key({ key: 'ArrowUp', isComposing: true })).defaultPrevented).toBe(false);
+    expect(field().value).toBe('');
+    await type('/');
+    expect(options()).toEqual(['/review']);
+    await key({ key: 'ArrowUp' });
+    expect(field().value).toBe('/');
+
+    // What is sent is recalled at once, before the conversation shows it.
+    await type('third');
+    await key({ key: 'Enter' });
+    expect(s.send).toHaveBeenCalledTimes(1);
+    expect(field().value).toBe('');
+    await key({ key: 'ArrowUp' });
+    expect(field().value).toBe('third');
   });
 });
 
@@ -784,7 +1232,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     expect(ring.getAttribute('role')).toBe('meter');
     expect(ring.getAttribute('aria-valuenow')).toBe('30');
     await click(ring);
-    const pop = document.body.querySelector<HTMLElement>('.conv-ctx-popover')!;
+    const pop = document.body.querySelector<HTMLElement>('[data-popover="context"]')!;
     expect(pop).not.toBeNull();
     expect(pop.querySelector('.conv-ctx-pct')?.textContent).toBe('30%');
     expect(pop.querySelector('.conv-usage-cost')?.textContent).toBe('$0.75');
@@ -908,16 +1356,15 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     expect(s.cancelQueued).toHaveBeenCalledWith('q-img');
     expect(field().value).toBe('check screenshot');
     expect(qa('.conv-file-chip').map((c) => c.textContent)).toEqual(['src/a.ts']);
-    expect(qa<HTMLImageElement>('.conv-attachment img').map((i) => i.src)).toEqual(['data:image/png;base64,AAAAAAAAAAA=']);
+    expect(qa<HTMLImageElement>('.conv-attachment img')).toHaveLength(1);
+    expect(qa<HTMLImageElement>('.conv-attachment img')[0].src).toMatch(/^blob:/);
 
     // Image-only queued message also restores without inserting empty newlines.
     await click(q('.conv-queued-item[data-message="q-img-only"] button[data-action="edit"]'));
     await settle();
     expect(field().value).toBe('check screenshot');
-    expect(qa<HTMLImageElement>('.conv-attachment img').map((i) => i.src)).toEqual([
-      'data:image/jpeg;base64,BBBB',
-      'data:image/png;base64,AAAAAAAAAAA=',
-    ]);
+    expect(qa<HTMLImageElement>('.conv-attachment img')).toHaveLength(2);
+    expect(qa<HTMLImageElement>('.conv-attachment img').every((i) => i.src.startsWith('blob:'))).toBe(true);
 
     // Re-sending includes the restored images, file chip, and text.
     await key({ key: 'Enter' });
@@ -1010,9 +1457,9 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
 
       // Attach-file item lives inside the `+` menu and works even when caps.images is false.
       await click(q<HTMLButtonElement>('.conv-plus-btn')!);
-      const pickBtn = document.body.querySelector<HTMLButtonElement>('.conv-plus-menu .conv-attach-file')!;
+      const pickBtn = document.body.querySelector<HTMLButtonElement>('.conv-plus-menu [data-action="attach-files"]')!;
       expect(pickBtn).not.toBeNull();
-      expect(document.body.querySelector('.conv-plus-menu .conv-attach')).toBeNull();
+      expect(document.body.querySelector('.conv-plus-menu [data-action="attach-images"]')).toBeNull();
       await click(pickBtn);
       await until(() => document.body.querySelector('.file-picker-row[data-path="/w/notes.md"]'));
       await click(document.body.querySelector('.file-picker-row[data-path="/w/notes.md"]'));
@@ -1088,14 +1535,19 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     await key({ key: 'b', ctrlKey: true });
     expect(field().value).toBe('hello **world**');
 
-    // Toggle Markdown preview from the + menu.
+    // Toggle Markdown preview from the + menu: preview carries data-select-scope,
+    // receives focus, and toggles back on Ctrl/Cmd+Shift+P.
     await click(q<HTMLButtonElement>('.conv-plus-btn')!);
     const toggle = document.body.querySelector<HTMLButtonElement>('.conv-plus-menu .conv-preview-toggle')!;
     await click(toggle);
     expect(field().hidden).toBe(true);
-    expect(q('.conv-composer-preview')).not.toBeNull();
-    await click(q<HTMLButtonElement>('.conv-plus-btn')!);
-    await click(document.body.querySelector<HTMLButtonElement>('.conv-plus-menu .conv-preview-toggle')!);
+    const previewEl = q<HTMLElement>('.conv-composer-preview')!;
+    expect(previewEl).not.toBeNull();
+    expect(previewEl.hasAttribute('data-select-scope')).toBe(true);
+    expect(document.activeElement).toBe(previewEl);
+    await act(async () => {
+      previewEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    });
     expect(field().hidden).toBe(false);
     expect(q('.conv-composer-preview')).toBeNull();
   });
@@ -1109,9 +1561,31 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       base: { m: 'local', dir: '/home/u/projects/webherdr' },
       branch: 'main',
     });
-    expect(q('.conv-meta-left .conv-project')?.textContent).toBe('webherdr');
-    expect(q('.conv-meta-left .conv-project')?.getAttribute('title')).toContain('/home/u/projects/webherdr');
+    expect(q('.conv-meta-left [data-meta="project"]')?.textContent).toBe('webherdr');
+    expect(q('.conv-meta-left [data-meta="project"]')?.getAttribute('title')).toContain('/home/u/projects/webherdr');
     expect(q('.conv-meta-left .conv-branch')?.textContent).toBe('main');
+    // As text unless the pane gives what they open.
+    expect(q('.conv-meta-left button')).toBeNull();
+  });
+
+  it('#8 opens the project folder’s menu and the Git panel from the meta bar when the pane offers them', async () => {
+    const s = new FakeSource();
+    const onProjectMenu = vi.fn();
+    const onBranchOpen = vi.fn();
+    await renderComposer({
+      source: s,
+      base: { m: 'local', dir: '/home/u/projects/webherdr' },
+      branch: 'main',
+      onProjectMenu,
+      onBranchOpen,
+    });
+    const project = q<HTMLButtonElement>('.conv-meta-left button[data-meta="project"]')!;
+    await click(project);
+    expect(onProjectMenu).toHaveBeenCalledTimes(1);
+    await act(async () => void project.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    expect(onProjectMenu).toHaveBeenCalledTimes(2);
+    await click(q<HTMLButtonElement>('.conv-meta-left button.conv-branch')!);
+    expect(onBranchOpen).toHaveBeenCalledTimes(1);
   });
 
   it('#9 compacts context immediately by default and via options popover when compactOptions is enabled, plus /compact instructions', async () => {
@@ -1121,7 +1595,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       usage: { used: 100_000, size: 200_000 },
       chat: { config: [], commands: [], capabilities: caps({ compact: true }) },
     });
-    const btn = q<HTMLButtonElement>('.conv-compact-btn')!;
+    const btn = q<HTMLButtonElement>('[data-compact]')!;
     expect(btn.disabled).toBe(false);
     expect(btn.title).toContain(t('conversation.compact.clickHint'));
 
@@ -1162,7 +1636,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       compactOptions: true,
       chat: { config: [], commands: [], capabilities: caps({ compact: true }) },
     });
-    await click(q<HTMLButtonElement>('.conv-compact-btn')!);
+    await click(q<HTMLButtonElement>('[data-compact]')!);
     pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
     expect(pop).not.toBeNull();
     const input = pop.querySelector<HTMLInputElement>('.conv-compact-input')!;
@@ -1187,9 +1661,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     // With compactOptions enabled: hovering and clicking the link expands the options form instead of compacting immediately.
     s.compact.mockClear();
     await act(async () => {
-      q<HTMLButtonElement>('.conv-compact-btn')!.dispatchEvent(
-        new MouseEvent('pointerover', { bubbles: true, clientX: 1172, clientY: 772 }),
-      );
+      q<HTMLButtonElement>('[data-compact]')!.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, clientX: 1172, clientY: 772 }));
     });
     pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
     await click(pop.querySelector<HTMLButtonElement>('.conv-ctx-compact-link')!);
@@ -1205,10 +1677,10 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       activity: 'compacting',
       chat: { config: [], commands: [], capabilities: caps({ compact: true }) },
     });
-    expect(q('.conv-compact-btn .conv-spin')).not.toBeNull();
-    await click(q('.conv-compact-btn')!);
-    expect(document.body.querySelector('.conv-ctx-popover')?.textContent).toContain(t('conversation.compact.running'));
-    await click(q('.conv-compact-btn')!);
+    expect(q('[data-compact] .ui-spinner')).not.toBeNull();
+    await click(q('[data-compact]')!);
+    expect(document.body.querySelector('[data-popover="context"]')?.textContent).toContain(t('conversation.compact.running'));
+    await click(q('[data-compact]')!);
 
     // Slash command with instructions forwards them too even when compactOptions is off.
     s.compact.mockClear();
@@ -1226,12 +1698,12 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       usage: { used: 0, size: 1_048_576, stale: true },
       chat: { config: [], commands: [], capabilities: caps({ compact: true }) },
     });
-    const staleBtn = q<HTMLButtonElement>('.conv-compact-btn')!;
+    const staleBtn = q<HTMLButtonElement>('[data-compact]')!;
     expect(staleBtn.dataset.stale).toBe('true');
     expect(staleBtn.getAttribute('aria-valuenow')).toBe('0');
     expect(staleBtn.title).toContain(t('conversation.usage.stale'));
     await click(staleBtn);
-    const stalePop = document.body.querySelector<HTMLElement>('.conv-ctx-popover')!;
+    const stalePop = document.body.querySelector<HTMLElement>('[data-popover="context"]')!;
     expect(stalePop.textContent).toContain('0%');
     expect(stalePop.textContent).toContain(t('conversation.usage.stale'));
   });
@@ -1265,7 +1737,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
         ),
       );
 
-      const ring = q<HTMLButtonElement>('.conv-compact-btn')!;
+      const ring = q<HTMLButtonElement>('[data-compact]')!;
       vi.spyOn(ring, 'getBoundingClientRect').mockReturnValue({
         left: 1160,
         right: 1184,
@@ -1464,6 +1936,63 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       expect(qa<HTMLImageElement>('.conv-attachment img').map((i) => i.alt)).toEqual(['peer.png']);
       peer.close();
     } finally {
+      clearDrafts();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('revokes attachment object URLs on remove and unmount, and throttles draft broadcast without base64', async () => {
+    const revokeSpy = vi.spyOn(URL, 'revokeObjectURL');
+    const posted: unknown[] = [];
+    const channels = new Set<{ name: string; onmessage: ((ev: MessageEvent) => void) | null }>();
+    class FakeBroadcastChannel {
+      onmessage: ((ev: MessageEvent) => void) | null = null;
+      constructor(readonly name: string) {
+        channels.add(this);
+      }
+      postMessage(data: unknown) {
+        posted.push(data);
+        for (const ch of channels) {
+          if (ch !== this && ch.name === this.name) ch.onmessage?.({ data } as MessageEvent);
+        }
+      }
+      close() {
+        channels.delete(this);
+      }
+    }
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    try {
+      clearDrafts();
+      const s = new FakeSource('chat-throttle');
+      s.emit(info({ capabilities: caps({ images: true }) }));
+      await show(s);
+      await paste([png('a.png'), png('b.png')]);
+      await until(() => qa('.conv-attachment').length === 2);
+      const urls = qa<HTMLImageElement>('.conv-attachment img').map((i) => i.src);
+      expect(urls.every((u) => u.startsWith('blob:'))).toBe(true);
+
+      // Removing one attachment revokes its object URL immediately.
+      await click(q(`[aria-label="${t('conversation.attach.remove', { name: 'a.png' })}"]`));
+      expect(revokeSpy).toHaveBeenCalledWith(urls[0]);
+
+      // Rapid typing is throttled into one broadcast and never includes base64 image payloads.
+      posted.length = 0;
+      await type('one');
+      await type('one two');
+      await type('one two three');
+      expect(posted).toHaveLength(0);
+      await settle(300);
+      expect(posted).toHaveLength(1);
+      const msg = posted[0] as { type: string; draft: { text: string; attachments: unknown[] } };
+      expect(msg.type).toBe('draft');
+      expect(msg.draft.text).toBe('one two three');
+      expect(msg.draft.attachments).toEqual([]);
+
+      // Unmounting revokes the remaining attachment's object URL.
+      await act(async () => root.unmount());
+      expect(revokeSpy).toHaveBeenCalledWith(urls[1]);
+    } finally {
+      revokeSpy.mockRestore();
       clearDrafts();
       vi.unstubAllGlobals();
     }

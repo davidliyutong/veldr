@@ -169,6 +169,53 @@ describe('the chat host', () => {
     a.close();
   });
 
+  // A page that attaches with a window of the latest events while a message
+  // waits in the queue gets the window from that message's queued event on,
+  // within QUEUED_WINDOW_MAX events of its end, and the queued event with
+  // the answer past it: without either the composer would not show the
+  // message waiting, which the agent takes later as if sent on its own.
+  test('a tail window starts at the queued messages still waiting, or brings them past its bound', async () => {
+    const h = await host();
+    const { chat: c, s } = await h.newChat();
+    const a = await h.attach(c.id);
+    await eventually('idle', () => h.chat(c.id).r.chat.state === 'idle');
+    await a.command({ op: 'prompt', content: text('first') });
+    await s.expect('prompt:first');
+    expect(await a.command({ op: 'prompt', content: text('second'), clientId: 'k2' })).toBeUndefined();
+    const q = await a.until((e) => e.t === 'queued');
+    for (let i = 1; i <= 6; i++) s.say(`m${i}`, `msg ${i}`);
+    await eventually('stored', () => h.chat(c.id).r.chat.seq === h.chat(c.id).madeSeq() && h.chat(c.id).r.chat.seq >= q.seq! + 6);
+    const total = h.chat(c.id).r.chat.seq;
+    const w = await h.attach(c.id, 0, { tail: 3 });
+    expect(w.head.replayFrom).toBe(q.seq);
+    expect(w.head.replayTo).toBe(total);
+    expect(w.head.queued).toBeUndefined();
+    expect(await w.event()).toMatchObject({ t: 'queued', state: 'queued', clientId: 'k2', content: text('second') });
+    w.close();
+    // Past the bound: the latest events only, the queued event with the answer.
+    h.host.opts.queuedWindowMax = total - q.seq!;
+    const far = await h.attach(c.id, 0, { tail: 3 });
+    expect(far.head.replayFrom).toBe(total - 2);
+    expect(far.head.queued).toEqual([
+      expect.objectContaining({ seq: q.seq, t: 'queued', state: 'queued', clientId: 'k2', content: text('second') }),
+    ]);
+    expect((await far.event()).seq).toBe(total - 2);
+    far.close();
+    // Just within it, the window reaches the message again.
+    h.host.opts.queuedWindowMax = total - q.seq! + 1;
+    const near = await h.attach(c.id, 0, { tail: 3 });
+    expect(near.head.replayFrom).toBe(q.seq);
+    expect(near.head.queued).toBeUndefined();
+    near.close();
+    // Taken, it waits no more: the window is the latest events again.
+    s.sink.event({ t: chat.EventType.Queued, message: q.message!, state: chat.QueuedState.Taken });
+    await eventually('taken', () => h.chat(c.id).queued.size === 0);
+    const after = await h.attach(c.id, 0, { tail: 3 });
+    expect(after.head.replayFrom).toBe(h.chat(c.id).r.chat.seq - 2);
+    after.close();
+    a.close();
+  });
+
   test('a permission: the first answer wins, and the answer reaches the agent', async () => {
     const h = await host();
     const { chat: c, s } = await h.newChat();
@@ -412,6 +459,42 @@ describe('the chat host', () => {
     expect((await a.until((e) => e.t === 'update')).item).toBe('m-2');
     await s2.expect('prompt:back');
     expect(h.chat(c.id).r.chat.handedOff).toBeUndefined();
+    a.close();
+  });
+
+  // The hub hands a chat off on a connection attached after every stored
+  // event (chat.AFTER_ALL, features/chat/switchboard.ts handoffAttach): the
+  // host takes that attach, replays nothing and answers the handoff.
+  test('handoff as the hub asks for it: an attach after every stored event', async () => {
+    const h = await host();
+    const { chat: c, s } = await h.newChat();
+    const a = await h.attach(c.id);
+    await eventually('idle', () => h.chat(c.id).r.chat.state === 'idle');
+    await a.command({ op: 'prompt', content: text('go') });
+    s.say('m-1', 'done here');
+    s.endTurn('end_turn');
+    await eventually('idle', () => h.chat(c.id).r.chat.state === 'idle');
+    // The reply is in the log before the hub attaches: an event after the
+    // attach goes to it live, as it should.
+    await a.until((e) => e.t === chat.EventType.Update && e.item === 'm-1', 'the reply');
+    expect(h.chat(c.id).r.chat.seq).toBeGreaterThan(0);
+    // A sequence number beyond a safe integer is refused.
+    const refused = await h.request({ op: chat.Op.Attach, chat: c.id, from: 2 ** 64 });
+    expect(refused.error?.code).toBe(chat.Code.BadRequest);
+    const hub = await h.attach(c.id, chat.AFTER_ALL);
+    expect(hub.head.ok).toBe(true);
+    expect(await hub.command({ op: 'handoff', id: 'handoff' })).toBeUndefined();
+    await s.expect('prompt:go');
+    await s.expect('close');
+    // It gets what comes after the handoff, nothing of the log before.
+    const seen: chat.Event[] = [];
+    await hub.until((e) => {
+      seen.push(e);
+      return e.t === chat.EventType.Notice && e.method === noticeMethod(Notice.HandedOff);
+    }, 'the handoff notice');
+    expect(seen.filter((e) => e.t === chat.EventType.User || e.t === chat.EventType.Update)).toEqual([]);
+    expect(h.chat(c.id).r.chat.handedOff).toBe(true);
+    hub.close();
     a.close();
   });
 
@@ -1330,7 +1413,9 @@ describe('the chat host', () => {
     const h = await host((t) => {
       const origSpec = t.o.spec;
       t.o.spec = (kind) =>
-        kind === 'grok' ? { adapter: AdapterKind.ACP, argv: ['/bin/sh', '--grok'], newSessionMeta: { yoloMode: false } } : origSpec(kind);
+        kind === 'grok'
+          ? { adapter: AdapterKind.ACP, modes: ['default'], argv: ['/bin/sh', '--grok'], newSessionMeta: { yoloMode: false } }
+          : origSpec(kind);
       (t.fake as Adapter).prepareConfig = acpAdapter().prepareConfig;
       t.o.adapters = { ...t.o.adapters, [AdapterKind.ACP]: t.fake };
       t.fake.config = [
@@ -1613,7 +1698,8 @@ describe('the chat host', () => {
     let embeddedAvailable = false;
     const hEmb = await host((t) => {
       const origSpec = t.o.spec;
-      t.o.spec = (kind) => (kind === 'pi' ? { adapter: AdapterKind.ACP, argv: [], runtime: 'embedded' } : origSpec(kind));
+      t.o.spec = (kind) =>
+        kind === 'pi' ? { adapter: AdapterKind.ACP, modes: ['default'], argv: [], runtime: 'embedded' } : origSpec(kind);
       const embAdapter: Adapter = {
         meta: { runtime: 'embedded', handoffInjection: 'attributed_context', partialForkBy: 'none' },
         available: async () => embeddedAvailable,
@@ -1792,3 +1878,90 @@ describe('the chat host', () => {
 void writeFileSync;
 void mkdtempSync;
 void tmpdir;
+
+// A collaborating chat (chatproto Request.collab, docs/features/47): its
+// agent gets the collaboration MCP server for the agent session of the
+// chat's id at every start, after the host started again too; the chats a
+// fork or a switch makes collaborate when their request says so.
+describe('collaborating chats', () => {
+  const server = (id: string) => ({ name: 'test-collab', command: '/bin/test', args: ['collab-mcp', '--session', id], env: {} });
+
+  test("a collaborating chat's agent gets the collaboration server at each start; another chat's none", async () => {
+    const h = await host((t) => (t.o.collabMcp = server));
+    const { chat: c, s } = await h.newChat({ collab: true });
+    expect(h.fake.starts.at(-1)!.mcpServers).toEqual([server(c.id)]);
+    await h.newChat();
+    expect(h.fake.starts.at(-1)!.mcpServers).toBeUndefined();
+
+    // A fork and a switch: as their requests say.
+    const a = await h.attach(c.id, 0);
+    await a.until((e) => e.t === chat.EventType.State && e.state === chat.State.Idle);
+    await a.command({ op: chat.CommandOp.Prompt, content: text('one') });
+    await s.expect('prompt:one');
+    s.endTurn('end_turn');
+    await a.until((e) => e.t === chat.EventType.State && e.state === chat.State.Idle);
+    a.close();
+    h.fake.forkErr = { code: chat.Code.Unsupported, message: 'no native fork' };
+    const forked = await h.request({ op: chat.Op.Fork, chat: c.id, collab: true });
+    await h.fake.session();
+    expect(h.fake.starts.at(-1)!.mcpServers).toEqual([server(forked.chat!.id)]);
+    const plainFork = await h.request({ op: chat.Op.Fork, chat: c.id });
+    expect(plainFork.ok).toBe(true);
+    await h.fake.session();
+    expect(h.fake.starts.at(-1)!.mcpServers).toBeUndefined();
+    const switched = await h.request({ op: chat.Op.Switch, chat: c.id, targetKind: FAKE_KIND, collab: true });
+    await h.fake.session();
+    expect(h.fake.starts.at(-1)!.mcpServers).toEqual([server(switched.chat!.id)]);
+
+    // The journal keeps it: the agent started again after the host did.
+    await h.restart();
+    const starts = h.fake.starts.length;
+    const b = await h.attach(c.id);
+    expect(await b.command({ op: chat.CommandOp.Prompt, content: text('again') })).toBeUndefined();
+    await eventually('the agent to start again', () => h.fake.starts.length > starts);
+    expect(h.fake.starts.at(-1)!.resume).not.toBe('');
+    expect(h.fake.starts.at(-1)!.mcpServers).toEqual([server(c.id)]);
+    b.close();
+  });
+
+  test('a chat made without it collaborates from Op.Collab on: an agent that runs starts again with the server, a closed one at its next start', async () => {
+    const h = await host((t) => (t.o.collabMcp = server));
+    const { chat: c } = await h.newChat();
+    expect(h.fake.starts.at(-1)!.mcpServers).toBeUndefined();
+    const a = await h.attach(c.id, 0);
+    await a.until((e) => e.t === chat.EventType.State && e.state === chat.State.Idle);
+    a.close();
+    const starts = h.fake.starts.length;
+    expect(await h.request({ op: chat.Op.Collab, chat: c.id })).toMatchObject({ ok: true, restarted: true, chat: { id: c.id } });
+    await eventually('the agent to start again', () => h.fake.starts.length > starts);
+    expect(h.fake.starts.at(-1)!.mcpServers).toEqual([server(c.id)]);
+    // Once is enough: nothing starts again.
+    expect(await h.request({ op: chat.Op.Collab, chat: c.id })).toMatchObject({ ok: true, restarted: false });
+    expect(h.fake.starts.length).toBe(starts + 1);
+
+    // A closed chat stays closed, and gets the server at its next start,
+    // after the host started again too.
+    const { chat: d } = await h.newChat();
+    const ad = await h.attach(d.id, 0);
+    await ad.until((e) => e.t === chat.EventType.State && e.state === chat.State.Idle);
+    ad.close();
+    expect((await h.request({ op: chat.Op.Close, chat: d.id })).ok).toBe(true);
+    const before = h.fake.starts.length;
+    expect(await h.request({ op: chat.Op.Collab, chat: d.id })).toMatchObject({ ok: true, restarted: false });
+    expect(h.fake.starts.length).toBe(before);
+    await h.restart();
+    const b = await h.attach(d.id);
+    expect(await b.command({ op: chat.CommandOp.Prompt, content: text('go') })).toBeUndefined();
+    await eventually('the agent to start', () => h.fake.starts.length > before);
+    expect(h.fake.starts.at(-1)!.mcpServers).toEqual([server(d.id)]);
+    b.close();
+
+    expect((await h.request({ op: chat.Op.Collab, chat: chat.newChatID() })).error?.code).toBe(chat.Code.UnknownChat);
+  });
+
+  test('a host with no collaboration server gives a collaborating chat none', async () => {
+    const h = await host();
+    await h.newChat({ collab: true });
+    expect(h.fake.starts.at(-1)!.mcpServers).toBeUndefined();
+  });
+});

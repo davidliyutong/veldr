@@ -2,21 +2,39 @@
 // streams it attached, whose output it gets as binary frames and returns
 // credit for as it draws. Calls reach the terminal core only through the
 // allowlist; terminals that are none of the clients' are answered as
-// terminals that do not exist; a viewer (a user below operate) only
-// observes.
+// terminals that do not exist.
+//
+// What the client may do is its user's level on the machine a message names
+// (kernel/access/caller.ts), asked at each message, not at the channel's
+// opening: a machine it may not view is forbidden (its subscription waits
+// for a grant), and below operate it only observes. When the grants change,
+// what it follows and holds is made to fit (reconcile).
 import { isForeignRuntimeVar } from '#shared/lib/bunenv.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import {
+  GPU_UUID,
   HIDDEN_LABEL,
   isChatHostName,
   MAX_BODY,
   MAX_INLINE,
   Op,
   type Header,
+  type OpenFile,
   type TermEnvStageParams,
 } from '#shared/proto/agentproto/index.ts';
-import { HCError, isolatedRun, type AttachParams, type Conn, type Output, type Stream } from '#shared/proto/hc/index.ts';
-import type { Audit, AuditFields, Who } from '#kernel/audit.ts';
+import {
+  HCError,
+  isolatedRun,
+  validPathDir,
+  withPath,
+  type AttachParams,
+  type Conn,
+  type Output,
+  type Stream,
+} from '#shared/proto/hc/index.ts';
+import { atLeast, type Level } from '#kernel/access/index.ts';
+import type { Caller } from '#kernel/access/caller.ts';
+import type { Audit, AuditFields } from '#kernel/audit.ts';
 import { CloseCode, type Channel, type ChannelHandlers, type Message } from '#kernel/channel.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
@@ -35,7 +53,7 @@ import {
   type Params,
 } from './allowlist.ts';
 import { NotClients, type Backend, type ClientStream, type Subscriber } from './backend.ts';
-import { Code, frame, FrameKind, goQuote, parseInbound, resizeFrame, type Inbound } from './messages.ts';
+import { Code, frame, FrameKind, parseInbound, resizeFrame, type Inbound } from './messages.ts';
 import { cleanRecord, hiddenRecord, isObject, otherMachine } from './records.ts';
 import type { Timing } from './timing.ts';
 
@@ -47,7 +65,7 @@ export interface ClientDeps {
   logger: Logger;
   /** The variables of the machine's virtual display for new terminals
    * (feature 14); they replace the client's. */
-  paneEnv(m: Machine): Record<string, string> | undefined;
+  paneEnv(m: Machine, o?: { gpu?: string }): Record<string, string> | undefined;
   /** The variables of the machine's ssh session for new terminals
    * (sshenv.ts); the client's own stay. */
   sshEnv(m: Machine): Record<string, string> | null;
@@ -67,6 +85,9 @@ export interface ClientDeps {
 
 interface TermStream extends ClientStream {
   readonly observe: boolean;
+  /** An observer only because the client's level was below operate when
+   * it attached (it asked to type). */
+  readonly forced: boolean;
   /** The connection it is attached through. */
   readonly conn: Conn;
   /** Ends its pump without closing it. */
@@ -79,6 +100,9 @@ interface TermStream extends ClientStream {
    * while it lasts (Backend.track). */
   readonly backend: Backend;
   focused: boolean;
+  /** When the client last typed into it (performance.now()), 0 before it
+   * did: where `<slug> open` in the terminal shows files (opener). */
+  typed: number;
   /** Output sent to the client that it has not returned as credit; an ack
    * returns at most this much. */
   unacked: number;
@@ -92,19 +116,27 @@ const MAX_PENDING_ATTACHES = 16;
 
 interface Subscription {
   b: Backend;
+  /** Ends the machine's attaches under way. */
   pending: AbortController;
+  /** The client may view the machine's terminals: the backend counts it as
+   * a subscriber. One it may not view is kept and told forbidden, and is
+   * served once a grant lets it. */
+  allowed: boolean;
+  /** The client follows the machine only while a terminal core runs (sub
+   * with passive): the backend starts none for it. */
+  passive: boolean;
 }
 
 export class TermClient implements Subscriber {
   private readonly ch: Channel;
-  private readonly who: Who;
-  /** Which kind of client this is: vault presets reach its terminals only
-   * where the vault is enabled for it. */
-  private readonly client: Client;
-  /** The user's level is below operate (kernel/access): the client only
-   * observes, calls no write method and reads no history lines. */
-  private readonly viewOnly: boolean;
+  /** Who the client is, which kind of client (vault presets reach its
+   * terminals only where the vault is enabled for it), and its level on a
+   * machine now (kernel/access): below view it gets nothing of the
+   * machine; below operate it only observes, calls no write method and
+   * reads no history lines. */
+  private readonly caller: Caller;
   private readonly d: ClientDeps;
+  private readonly offAccess: () => void;
   private readonly life = new AbortController();
   private readonly attached = new Map<number, TermStream>();
   private readonly subs = new Map<string, Subscription>();
@@ -113,14 +145,27 @@ export class TermClient implements Subscriber {
   private next = 0;
   private closed = false;
   private overflowed = false;
+  /** The client shows the files its terminals ask to open (it sent
+   * `opens`): the hub sends `open` to no other. */
+  private opens = false;
 
-  constructor(ch: Channel, who: Who, client: Client, viewOnly: boolean, d: ClientDeps) {
+  constructor(ch: Channel, caller: Caller, d: ClientDeps) {
     this.ch = ch;
-    this.who = who;
-    this.client = client;
-    this.viewOnly = viewOnly;
+    this.caller = caller;
     this.d = d;
-    d.audit.log(who, 'term.connect');
+    d.audit.log(caller.who, 'term.connect');
+    this.offAccess = caller.onChange(() => this.reconcile());
+  }
+
+  /** The client's level on machine's terminals now; undefined: none. */
+  private level(machine: string): Level | undefined {
+    return this.caller.machineLevel(machine, 'terminal');
+  }
+
+  /** Whether what the client sends on stream ts reaches its program (input,
+   * size, focus, display facts): it attached to type, and may still. */
+  private types(ts: TermStream): boolean {
+    return !ts.observe && atLeast(this.level(ts.machine), 'operate');
   }
 
   /** The channel's handlers. */
@@ -152,6 +197,48 @@ export class TermClient implements Subscriber {
     if (this.subs.get(machine)?.b === b) this.unsubscribe(machine);
   }
 
+  // `<slug> open` in a terminal (Switchboard.opener)
+
+  /** When the client last typed into machine's terminal (performance.now()),
+   * through a stream it may still type on; 0 when it did not. */
+  typedAt(machine: string, terminal: string): number {
+    let at = 0;
+    for (const ts of this.attached.values())
+      if (ts.machine === machine && ts.terminal === terminal && ts.typed > at && this.types(ts)) at = ts.typed;
+    return at;
+  }
+
+  /** Whether the client's window may show the files machine's terminals ask
+   * to open: it asked for them (opens), and its user may read the machine's
+   * files (a phone may not, kernel/access), which the window reads with its
+   * own access. */
+  opensFiles(machine: string): boolean {
+    return this.opens && !this.closed && this.caller.machineLevel(machine, 'files') !== undefined;
+  }
+
+  /** Whom the client acts for: its kind and its user. Of the windows that
+   * may show files, only that user's stand in for the one that typed. */
+  get user(): string {
+    return `${this.caller.client}\0${this.caller.who.user ?? ''}`;
+  }
+
+  /** Whether the client has a stream of machine's terminal. */
+  shows(machine: string, terminal: string): boolean {
+    for (const ts of this.attached.values()) if (ts.machine === machine && ts.terminal === terminal) return true;
+    return false;
+  }
+
+  /** Whether the client follows machine's terminals and may view them. */
+  follows(machine: string): boolean {
+    return this.subs.get(machine)?.allowed === true;
+  }
+
+  /** Shows files of machine's terminal in the client's window. */
+  open(machine: string, terminal: string, files: OpenFile[]): void {
+    this.audit('term.open', { machine, terminal, files: files.length });
+    this.sendJSON({ t: 'open', m: machine, terminal, files });
+  }
+
   private sendJSON(v: object): void {
     this.send(JSON.stringify(v));
   }
@@ -166,13 +253,14 @@ export class TermClient implements Subscriber {
   }
 
   private audit(event: string, fields?: AuditFields): void {
-    this.d.audit.log(this.who, event, fields);
+    this.d.audit.log(this.caller.who, event, fields);
   }
 
   /** The channel ended: the client's streams and subscriptions go. */
   end(): void {
     if (this.closed) return;
     this.closed = true;
+    this.offAccess();
     this.life.abort();
     const streams = [...this.attached.values()];
     const subs = [...this.subs.values()];
@@ -197,9 +285,10 @@ export class TermClient implements Subscriber {
 
   /** Forwards a binary frame from the client to its stream. */
   private input(f: Buffer): void {
-    if (f.length < 5 || this.viewOnly) return;
+    if (f.length < 5) return;
     const ts = this.attached.get(f.readUInt32LE(0));
-    if (!ts || ts.observe) return;
+    if (!ts || !this.types(ts)) return;
+    if (f[4] === FrameKind.Data) ts.typed = performance.now();
     try {
       if (f[4] === FrameKind.Data) ts.stream.write(f.subarray(5));
       else if (f[4] === FrameKind.Automatic) ts.stream.writeAutomatic(f.subarray(5));
@@ -213,10 +302,28 @@ export class TermClient implements Subscriber {
       case 'ping':
         return this.sendJSON({ t: 'pong', rid: m.rid });
       case 'sub': {
-        if (!this.d.machines.get(m.m) || this.subs.has(m.m)) return;
-        const b = this.d.backend(m.m);
-        this.subs.set(m.m, { b, pending: new AbortController() });
-        return b.subscribe(this);
+        if (!this.d.machines.get(m.m)) return;
+        const had = this.subs.get(m.m);
+        if (had) {
+          // A passive subscription subscribed again without passive: the
+          // client uses the machine's terminals now, and has its core
+          // brought up (never the other way round); an observer's stays
+          // passive, as it starts nothing.
+          if (had.passive && !m.passive && atLeast(this.level(m.m), 'operate')) {
+            had.passive = false;
+            if (had.allowed) had.b.subscribe(this);
+          }
+          return;
+        }
+        // An observer (below operate) follows a machine's terminals but
+        // starts no terminal core for them: its subscription is passive.
+        const level = this.level(m.m);
+        const passive = m.passive || !atLeast(level, 'operate');
+        const sub: Subscription = { b: this.d.backend(m.m), pending: new AbortController(), allowed: false, passive };
+        this.subs.set(m.m, sub);
+        if (level) return this.allow(sub);
+        this.audit('denied.term', { machine: m.m, reason: Code.Forbidden });
+        return this.forbid(m.m);
       }
       case 'unsub':
         return this.unsubscribe(m.m)?.unsubscribe(this);
@@ -236,14 +343,14 @@ export class TermClient implements Subscriber {
       }
       case 'resize': {
         const ts = this.attached.get(m.s);
-        if (ts && !ts.observe) this.quietly(() => ts.stream.resize(m.cols, m.rows));
+        if (ts && this.types(ts)) this.quietly(() => ts.stream.resize(m.cols, m.rows));
         return;
       }
       case 'focus': {
         // An observer's focus changes nothing: neither the terminal core's
         // viewer nor whether a finished turn counts as seen.
         const ts = this.attached.get(m.s);
-        if (!ts || ts.observe) return;
+        if (!ts || !this.types(ts)) return;
         ts.focused = m.focused;
         const b = this.subs.get(ts.machine)?.b;
         this.quietly(() => ts.stream.focus(m.focused));
@@ -253,7 +360,7 @@ export class TermClient implements Subscriber {
       }
       case 'facts': {
         const ts = this.attached.get(m.s);
-        if (ts && !ts.observe && m.display) this.quietly(() => ts.stream.facts(m.display!));
+        if (ts && this.types(ts) && m.display) this.quietly(() => ts.stream.facts(m.display!));
         return;
       }
       case 'detach': {
@@ -262,6 +369,10 @@ export class TermClient implements Subscriber {
         if (ts) this.release(ts);
         return;
       }
+      case 'opens':
+        // The client shows the files its terminals ask to open (open).
+        this.opens = true;
+        return;
     }
   }
 
@@ -286,6 +397,63 @@ export class TermClient implements Subscriber {
     this.subs.delete(machine);
     sub?.pending.abort();
     return sub?.b;
+  }
+
+  /** Serves a subscription the client may view: the backend tells it its
+   * state and terminals, then every event. */
+  private allow(sub: Subscription): void {
+    sub.allowed = true;
+    sub.b.subscribe(this, sub.passive);
+  }
+
+  /** Tells the client it may not view machine's terminals, as a backend
+   * tells why it is not ready: the client drops what it had of them. */
+  private forbid(machine: string): void {
+    this.sendJSON({ t: 'backend', m: machine, state: 'error', code: Code.Forbidden, version: '' });
+  }
+
+  /** The hub's grants, users or tags changed: what the client follows and
+   * holds is made to fit what it may do now. A stream of a machine it may
+   * no longer view ends, and so does one that no longer fits its level
+   * there (one that types for a client below operate, one made an observer
+   * for a client that may operate now), as disconnected. A subscription to
+   * a machine it may no longer view is told forbidden and gets nothing more
+   * of it; one it may view again is served from the backend's state and
+   * terminals; one whose streams ended is sent them again, after which the
+   * client attaches anew. */
+  private reconcile(): void {
+    if (this.closed) return;
+    const changed = new Set<string>();
+    for (const [id, ts] of [...this.attached]) {
+      const level = this.level(ts.machine);
+      const fits = ts.observe ? level !== undefined && !(ts.forced && atLeast(level, 'operate')) : atLeast(level, 'operate');
+      if (fits) continue;
+      this.attached.delete(id);
+      this.release(ts);
+      this.sendJSON({ t: 'closed', s: id, reason: Code.Lost });
+      changed.add(ts.machine);
+    }
+    for (const [machine, sub] of this.subs) {
+      const level = this.level(machine);
+      // An observer now starts no terminal core: its subscription becomes
+      // passive (never the other way round: the client asks for that).
+      if (level && !atLeast(level, 'operate') && !sub.passive) {
+        sub.passive = true;
+        if (sub.allowed) sub.b.demote(this);
+      }
+      if (!level && sub.allowed) {
+        sub.allowed = false;
+        sub.pending.abort();
+        sub.pending = new AbortController();
+        sub.b.unsubscribe(this);
+        this.forbid(machine);
+        changed.add(machine);
+      } else if (level && !sub.allowed) {
+        this.allow(sub);
+        changed.add(machine);
+      } else if (level && changed.has(machine)) sub.b.resend(this);
+    }
+    for (const machine of changed) this.audit('term.access', { machine, level: this.level(machine) ?? null });
   }
 
   /** Runs a stream's write, whose failure (the connection ended) the
@@ -315,8 +483,15 @@ export class TermClient implements Subscriber {
    * when it is ready. */
   private subscribed(machine: string): (Subscription & { conn: Conn }) | null {
     const sub = this.subs.get(machine);
-    const conn = sub?.b.connection();
+    const conn = sub?.allowed ? sub.b.connection() : null;
     return sub && conn ? { ...sub, conn } : null;
+  }
+
+  /** Answers a call or an attach on a machine the client may not view
+   * forbidden, and audits it. */
+  private forbidden(m: Inbound, method: string): void {
+    this.audit('denied.term', { machine: m.m, method, reason: Code.Forbidden });
+    this.fail(m.rid, Code.Forbidden);
   }
 
   /** Answers a call or an attach that names a terminal that is none of the
@@ -325,7 +500,7 @@ export class TermClient implements Subscriber {
   private noTerminal(m: Inbound, method: string, param: string, target: string, why: NotClients): void {
     this.audit('denied.term', { machine: m.m, method, param, terminal: target, reason: why.reason });
     const i = target.indexOf('/');
-    this.fail(m.rid, 'not_found', `no terminal ${goQuote(i >= 0 ? target.slice(i + 1) : target)}`);
+    this.fail(m.rid, 'not_found', `no terminal ${JSON.stringify(i >= 0 ? target.slice(i + 1) : target)}`);
   }
 
   /** Answers a call that would reach a terminal that is none of the
@@ -376,7 +551,9 @@ export class TermClient implements Subscriber {
       this.audit('denied.term', { machine: m.m, method: m.method });
       return this.fail(m.rid, 'refused');
     }
-    if (write && this.viewOnly) return this.fail(m.rid, 'forbidden');
+    const level = this.level(m.m);
+    if (!level) return this.forbidden(m, m.method);
+    if (write && !atLeast(level, 'operate')) return this.fail(m.rid, Code.Forbidden);
     // Absent: an empty object; null: null, as the client sent it.
     let params: Params | null = {};
     if (m.params !== undefined) {
@@ -388,7 +565,6 @@ export class TermClient implements Subscriber {
       this.audit('denied.term', { machine: m.m, method: m.method, param: ROUTING_PARAM });
       return this.fail(m.rid, 'refused');
     }
-    if (this.viewOnly && m.method === 'terminal.read') readScreenOnly(params);
     const sub = this.subscribed(m.m);
     if (!sub) return this.fail(m.rid, 'unavailable');
     const signal = AbortSignal.any([this.life.signal, AbortSignal.timeout(this.d.timing.callMs)]);
@@ -406,6 +582,15 @@ export class TermClient implements Subscriber {
         workspace = params.workspace;
         delete params.workspace;
       }
+      // Hub-only parameter naming the NVIDIA GPU (UUID) the pane's programs
+      // get when they name none (program windows' gpupick); stripped too.
+      let gpu: string | undefined;
+      if (params && 'gpu' in params) {
+        if (typeof params.gpu !== 'string' || !GPU_UUID.test(params.gpu)) return this.fail(m.rid, 'usage');
+        gpu = params.gpu;
+        delete params.gpu;
+        ev.gpu = gpu;
+      }
       // The audit entry names the variables the client gave, not their
       // values, which may be secrets.
       const given = envOf(params?.env);
@@ -415,7 +600,7 @@ export class TermClient implements Subscriber {
       if (mc) {
         const p: Params = { ...(params ?? {}) };
         const added: string[] = [];
-        const display = this.d.paneEnv(mc);
+        const display = this.d.paneEnv(mc, { gpu });
         const ssh = this.d.sshEnv(mc);
         // Workspace-linked vault presets (feature 30): staged in memory on the
         // machine's node (Op.TermEnv) and consumed once via <run>/env.sock +
@@ -425,7 +610,7 @@ export class TermClient implements Subscriber {
         const vaultEnv: Record<string, string> = {};
         let vaultPresets: string[] = [];
         if (workspace && this.d.workspaceEnv) {
-          const resolved = await this.d.workspaceEnv(mc, workspace, this.client);
+          const resolved = await this.d.workspaceEnv(mc, workspace, this.caller.client);
           if (resolved && Object.keys(resolved.env).length) {
             for (const [k, val] of Object.entries(resolved.env)) {
               if ((given && k in given) || (display && k in display)) continue;
@@ -476,6 +661,17 @@ export class TermClient implements Subscriber {
             runLine = p.line;
           }
           if (runArgv && runLine !== undefined) return this.fail(m.rid, 'usage');
+          // The trampoline execs the program through the shell that puts the
+          // product's command first in PATH (withPath), as isolatedRun does
+          // for the others.
+          const cliDir = mc.state().info?.cli_dir;
+          if (cliDir && validPathDir(cliDir)) {
+            const target = runArgv ?? (runLine !== undefined ? ['sh', '-c', runLine] : mc.state().info?.shell);
+            if (target?.length) {
+              runArgv = withPath(target, cliDir);
+              runLine = undefined;
+            }
+          }
           const stageEnv: Record<string, string> = { ...vaultEnv };
           const coreGiven: Record<string, string> = {};
           if (given) {
@@ -551,20 +747,33 @@ export class TermClient implements Subscriber {
         if (!staged && !plain()) return this.fail(m.rid, 'usage');
         // The program does not see the core's session and socket, so that a
         // herdr-core run in the terminal (an app of its own, `hc`) uses its
-        // own core (isolatedRun); a staged one's trampoline drops them.
-        if (!staged) params = isolatedRun(params ?? {}, mc.state().info?.shell);
+        // own core (isolatedRun); a staged one's trampoline drops them. It
+        // finds the product's command first in PATH (the node's cli_dir).
+        if (!staged) params = isolatedRun(params ?? {}, mc.state().info?.shell, mc.state().info?.cli_dir);
       }
     }
+    const drop = () => {
+      if (stagedToken && mc)
+        void mc.request({ op: Op.TermEnv, action: 'drop', params: { token: stagedToken } }, { timeoutMs: 5000 }).catch(() => {});
+    };
+    // The grants may have changed while the call was prepared: it reaches
+    // the terminal core as the client's level is now.
+    const now = this.level(m.m);
+    if (!now || (write && !atLeast(now, 'operate'))) {
+      drop();
+      return this.fail(m.rid, Code.Forbidden);
+    }
+    if (!atLeast(now, 'operate') && m.method === 'terminal.read') readScreenOnly(params);
     if (AUDITED_METHODS.has(m.method)) this.audit(m.method, ev);
     let result: unknown;
     try {
       result = await sub.conn.call(m.method, params ?? NULL_PARAMS, { signal });
     } catch (e) {
-      if (stagedToken && mc) {
-        void mc.request({ op: Op.TermEnv, action: 'drop', params: { token: stagedToken } }, { timeoutMs: 5000 }).catch(() => {});
-      }
+      drop();
       return this.failErr(m.rid, e);
     }
+    // Nothing of a machine reaches a client that may no longer view it.
+    if (!this.level(m.m)) return this.fail(m.rid, Code.Forbidden);
     if ((m.method === 'terminal.run' || m.method === 'terminal.get') && isObject(result)) {
       result = cleanRecord(result);
     }
@@ -576,6 +785,8 @@ export class TermClient implements Subscriber {
   }
 
   private async attach(m: Inbound): Promise<void> {
+    const level = this.level(m.m);
+    if (!level) return this.forbidden(m, 'terminal.attach');
     const sub = this.subscribed(m.m);
     if (!sub) return this.fail(m.rid, 'unavailable');
     const { b, conn } = sub;
@@ -589,7 +800,8 @@ export class TermClient implements Subscriber {
       if (e instanceof NotClients) return this.noTerminal(m, 'terminal.attach', 'terminal', m.terminal, e);
       return this.failErr(m.rid, e);
     }
-    const observe = m.observe || this.viewOnly;
+    const forced = !m.observe && !atLeast(level, 'operate');
+    const observe = m.observe || forced;
     const p: AttachParams = { terminal: addr, cols: m.cols, rows: m.rows };
     if (m.history) p.history = m.history;
     if (observe) {
@@ -619,6 +831,13 @@ export class TermClient implements Subscriber {
       stream.close();
       return this.noTerminal(m, 'terminal.attach', 'terminal', m.terminal, new NotClients('hidden'));
     }
+    // The grants changed while it attached (reconcile did not see the
+    // stream): one that no longer fits the client's level ends unread.
+    const now = this.level(m.m);
+    if (!now || (!observe && !atLeast(now, 'operate'))) {
+      stream.close();
+      return this.fail(m.rid, now ? 'unavailable' : Code.Forbidden);
+    }
     // The terminal has this viewer now: the one kept for its size ends. It
     // is counted before the client has the stream, so that a client leaving
     // meanwhile hands back one that is counted.
@@ -635,6 +854,7 @@ export class TermClient implements Subscriber {
     const ts: TermStream = {
       stream,
       observe,
+      forced,
       conn,
       pumping: new AbortController(),
       sizing,
@@ -642,6 +862,7 @@ export class TermClient implements Subscriber {
       machine: m.m,
       terminal: addr,
       focused: false,
+      typed: 0,
       unacked: 0,
     };
     this.attached.set(id, ts);

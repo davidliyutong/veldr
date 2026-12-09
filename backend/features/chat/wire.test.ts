@@ -26,7 +26,7 @@ import {
 
 describe('wire', () => {
   // The WebSocket's messages as the page reads and writes them
-  // (web/src/plugins/chat/protocol.ts), as the Go hub wrote them.
+  // (web/src/plugins/chat/protocol.ts).
   test('messages', () => {
     expect(attached('s1', { id: 'c1' }, 1)).toBe('{"t":"attached","sub":"s1","chat":{"id":"c1"},"first":1}');
     expect(attached('s1', { id: 'c1' }, 1, { replayFrom: 10, replayTo: 20, hasLater: true })).toBe(
@@ -48,20 +48,22 @@ describe('wire', () => {
       cwd: '',
       state: 'working',
       status: 'working',
-      updated: '0001-01-01T00:00:00Z',
+      updated: '2026-01-02T03:04:05Z',
       seq: 0,
       sessionId: '',
     });
     expect(JSON.stringify({ t: 'states', states: [st], full: true, rev: 4 })).toBe(
-      '{"t":"states","states":[{"id":"c1","kind":"claude","title":"","cwd":"","state":"working","status":"working","updated":"0001-01-01T00:00:00Z","seq":0,"sessionId":""}],"full":true,"rev":4}',
+      '{"t":"states","states":[{"id":"c1","kind":"claude","title":"","cwd":"","state":"working","status":"working","updated":"2026-01-02T03:04:05Z","seq":0,"sessionId":""}],"full":true,"rev":4}',
     );
+    // A side chat's state keeps whose it is, through the hub's reading of it.
+    expect(JSON.stringify(stateOf({ ...st, sideOf: 'c2' }))).toEndWith('"sessionId":"","sideOf":"c2"}');
     expect(MAX_CLIENT_MESSAGE).toBeGreaterThan(chat.MAX_PROMPT);
     expect([MAX_SUBS, MAX_SUBS_PER_MACHINE, MAX_PAGE_ID]).toEqual([64, 32, 64]);
   });
 
-  // A page's message is taken as the Go hub took it: members of other
-  // types make it none; a command keeps chatproto's members only, those
-  // that are empty left out, under the hub's id.
+  // A page's message with members of other types is none; a command keeps
+  // chatproto's members only, those that are empty left out, under the
+  // hub's id.
   test('a page message', () => {
     const m = clientMessage.parse({ op: 'command', id: 'p1', m: 'gpu', chat: 'c1', cmd: { op: 'cancel', id: 'x', extra: 1, title: null } });
     expect(m).toMatchObject({ op: 'command', id: 'p1', m: 'gpu', chat: 'c1', sub: '', from: 0 });
@@ -213,17 +215,27 @@ describe('settings', () => {
         continue;
       }
       const wantScope =
-        /^chat\.lastModel\./.test(d.key) || d.key === 'chat.handoffMaxKB' || d.key === 'chat.compactOptions' ? 'app' : 'machine';
+        /^chat\.(lastModel|newTabMenu)\./.test(d.key) ||
+        d.key === 'chat.handoffMaxKB' ||
+        d.key === 'chat.compactOptions' ||
+        d.key === 'chat.minimap'
+          ? 'app'
+          : 'machine';
       expect([d.key, d.scope, d.section]).toEqual([d.key, wantScope, 'chat']);
     }
     expect(st.get('chat.compactOptions', '')).toBe(false);
     expect(isHostSettingKey('chat.compactOptions')).toBe(false);
+    expect(st.get('chat.minimap', '')).toBe(true);
+    expect(isHostSettingKey('chat.minimap')).toBe(false);
     // Per-provider visible model allowlists default to empty (= show all),
     // and per-provider permission modes default to 'inherit'.
     for (const k of ['claude', 'codex', 'agy', 'kimi', 'grok']) {
       expect(st.get(`chat.permissionMode.${k}`, 'm')).toBe('inherit');
       // On, with the agent's own default model; '' hides the agent in chats.
       expect([st.get(`purpose.chat.${k}` as never, ''), st.get(`chat.lastModel.${k}`, '')]).toEqual([`${k}/`, '']);
+      // Listed in the new-tab menu, a client's own choice the host never sees.
+      expect(st.get(`chat.newTabMenu.${k}`, '')).toBe(true);
+      expect(isHostSettingKey(`chat.newTabMenu.${k}`)).toBe(false);
     }
     st.set('purpose.chat.claude', '', 'claude/@last');
     st.set('purpose.chat.codex', '', 'codex/gpt-6-luna');

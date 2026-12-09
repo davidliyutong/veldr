@@ -1,0 +1,263 @@
+/* A screen (Page.tsx): a bar, then its body to the foot of the shell. The
+   kit's sections and lists at a finger's size: groups are a small heading
+   and space, rows have no frames, a press shows the hover grey and the
+   row picked the selection grey. */
+.m-page {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  background: var(--bg);
+}
+/* A layer covers the page under it, which stays mounted. */
+.m-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+}
+.m-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.m-content {
+  max-width: var(--page-max);
+  margin: 0 auto;
+  padding: 4px var(--safe-right) calc(24px + var(--safe-bottom)) var(--safe-left);
+}
+.m-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+/* ---- groups: a small heading over the rows, as the desktop app's sidebar ---- */
+.m-group.ui-section {
+  margin: 14px 0 2px;
+}
+.m-group .ui-section-head {
+  min-height: var(--h-row);
+  padding: 0 var(--page-x);
+}
+.m-group .ui-section-title {
+  min-width: 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.m-group-sub {
+  margin-left: 6px;
+  color: var(--fg-mute);
+  font-weight: 500;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+/* ---- rows ---- */
+.m-rows.ui-list > .ui-row {
+  min-height: var(--touch-row);
+  padding: 0 var(--page-x);
+  gap: 8px;
+  border-radius: 0;
+}
+.m-rows.ui-list > .ui-row.openable {
+  padding: 0 calc(var(--page-x) - 8px) 0 0;
+}
+.m-rows .ui-row-main {
+  gap: 12px;
+  min-height: var(--touch-row);
+  padding: 8px 0 8px var(--page-x);
+}
+.m-rows .ui-row-title {
+  font-weight: 500;
+}
+.m-rows .ui-row-meta {
+  margin-top: 1px;
+}
+.m-rows .ui-row-icon {
+  color: var(--fg-dim);
+}
+/* Marks of one size: lucide's, an agent's, a color theme's swatch. */
+.m-rows .ui-row-icon .lucide,
+.m-rows .ui-row-icon .ai-logo {
+  width: var(--ic);
+  height: var(--ic);
+}
+/* A press is the hover grey, the row picked the selection grey (the kit's
+   hover tint applies only where a pointer hovers, web/src/ui/ui.css). */
+.m-rows.ui-list > .ui-row.openable:active {
+  background: var(--bg-2);
+}
+.m-rows.ui-list > .ui-row.selected {
+  background: var(--bg-3);
+}
+/* A row's lead: its state's dot, then its icon. */
+.m-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+/* Where a row without a state has no dot. */
+.m-dot-space {
+  display: inline-block;
+  flex: none;
+  width: 8px;
+}
+/* A row's time at the end of its title line. */
+.m-time {
+  flex: none;
+  margin-left: auto;
+  padding-left: 8px;
+  color: var(--fg-mute);
+  font-size: var(--fs-sm);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+.m-chevron.lucide {
+  flex: none;
+  margin-left: auto;
+  color: var(--fg-mute);
+}
+/* Actions that do not fit beside a row's text go under it. */
+.m-rows.ui-list > .ui-row.m-row-wrap {
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+}
+.m-row-wrap > .ui-row-actions {
+  flex-basis: 100%;
+  gap: 8px;
+  padding-left: calc(var(--page-x) + 2 * var(--ic) + 16px);
+}
+.m-row-plain {
+  color: var(--fg-dim);
+}
+
+/* ---- controls at a finger's size (a chat's own keep theirs) ---- */
+.m-content button:not(.icon):not(.ui-row-main):not(.switch),
+.m-content .btn {
+  min-height: var(--touch-ctl);
+  line-height: calc(var(--touch-ctl) - 2px);
+  padding: 0 14px;
+  border-radius: var(--radius);
+}
+.m-content .segmented button {
+  padding: 0 12px;
+  border-radius: 0;
+}
+.m-content .icon {
+  min-width: var(--touch-ctl);
+  height: var(--touch-ctl);
+}
+
+/* ---- notes and forms ---- */
+.m-note {
+  margin: 6px 0 0;
+  padding: 0 var(--page-x);
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+  line-height: 1.45;
+}
+.m-note.error {
+  color: var(--error);
+}
+.m-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 8px var(--page-x) 0;
+}
+.m-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.m-field > span {
+  color: var(--fg-dim);
+  font-size: var(--fs-md);
+}
+/* Fields at the text's own size: iOS zooms into a smaller one. */
+.m-content .input {
+  width: 100%;
+  min-height: var(--touch-ctl);
+  padding: 6px 10px;
+  font-size: var(--fs-base);
+  border-radius: var(--radius);
+}
+.m-content textarea.input {
+  min-height: 6rem;
+  resize: vertical;
+}
+.m-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+/* A setting: its name, and its control at the end of the row. */
+.m-setting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: var(--touch-row);
+  padding: 4px var(--page-x);
+}
+.m-setting > span {
+  min-width: 0;
+}
+.m-setting .segmented button {
+  min-height: var(--touch-ctl);
+  line-height: calc(var(--touch-ctl) - 2px);
+}
+/* The kit's empty, loading and failed states inside a page. */
+.m-content > .empty-note,
+.m-content > .ui-loading {
+  padding: 48px var(--page-x);
+  font-size: var(--fs-base);
+}
+.m-content > .ui-loading {
+  justify-content: center;
+}
+.m-content > .ui-error {
+  margin: 12px var(--page-x);
+}
+/* Session-level error strip with dismiss control (SessionPages.tsx). */
+.m-session-error {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--touch-ctl);
+  padding: 4px calc(var(--page-x) - 4px) 4px var(--page-x);
+  border-bottom: var(--ds-metric-divider) solid var(--line);
+  background: var(--bg-1);
+  color: var(--error);
+  font-size: var(--fs-md);
+  line-height: 1.35;
+}
+.m-session-error-text {
+  flex: 1;
+  min-width: 0;
+}
+.m-session-error > button.icon {
+  flex: none;
+  min-width: var(--touch-ctl);
+  height: var(--touch-ctl);
+}
+/* A hint of a gesture (GestureHint.tsx): a quiet line, dismissed with ×. */
+.m-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 16px 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.m-hint > span {
+  flex: 1;
+  min-width: 0;
+}

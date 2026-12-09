@@ -11,7 +11,7 @@ import { Resolver, claudeEscape } from './sessions.ts';
 /** A session id made from n. */
 export const sid = (n: number): string => `${n.toString(16).padStart(8, '0')}-abcd-4ef0-8abc-${n.toString(16).padStart(12, '0')}`;
 
-/** A local time, as Go's time.Date(…, time.Local). */
+/** A local time in ms, its month counted from 1. */
 export const local = (y: number, mo: number, d: number, h = 0, mi = 0, s = 0, ms = 0): number =>
   new Date(y, mo - 1, d, h, mi, s, ms).getTime();
 

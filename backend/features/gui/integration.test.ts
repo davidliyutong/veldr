@@ -5,7 +5,7 @@
 // display; on the GPU display too where the machine has Xwayland and a
 // render node it may open. Linux with Xvfb; the X program is
 // e2e/fakes/xclient.ts (GUI_TEST_XCLIENT, else compiled now with bun build
-// --compile):
+// --compile). GUI_TEST_HELPER exercises a local helper build.
 //
 //	bun test features/gui/integration.test.ts        (make it)
 //	scripts/gui-it.sh                                (in Docker, from any host)
@@ -33,7 +33,8 @@ import { guiMachine } from './machine.ts';
 import { lookPath } from './machine/gpu.ts';
 
 const arch = process.arch === 'x64' ? 'amd64' : process.arch;
-const helperBin = posix.join(import.meta.dir, '..', '..', '..', 'dist', 'deps', 'gui-helper', `gui-helper-linux-${arch}`);
+const helperBin =
+  process.env.GUI_TEST_HELPER ?? posix.join(import.meta.dir, '..', '..', '..', 'dist', 'native', `gui-helper-linux-${arch}`);
 
 /** The X program: GUI_TEST_XCLIENT, else e2e/fakes/xclient.ts compiled now. */
 function xclient(): string {
@@ -172,7 +173,7 @@ async function windowsOn(kind: string) {
   })();
   const send = (c: object) => writeGUI(conn.stream, GUIMessage.JSON, Buffer.from(JSON.stringify(c)));
 
-  const prog = spawn(xprog, [], {
+  const prog = spawn(xprog, ['--clipboard-ime'], {
     env: {
       PATH: '/usr/bin:/bin',
       DISPLAY: st.display!,
@@ -208,6 +209,74 @@ async function windowsOn(kind: string) {
   await send({ cmd: 'key', id: w.id, keycode: 38, down: true });
   await send({ cmd: 'key', id: w.id, keycode: 38 });
   expect(await out.next('key')).toBe('key 38');
+  // The display's Lock follows each key press's Caps Lock: the window
+  // manager presses and releases Caps Lock (66) before the key; a client's
+  // own Caps Lock key is dropped.
+  await send({ cmd: 'key', id: w.id, keycode: 66, down: true });
+  await send({ cmd: 'key', id: w.id, keycode: 66 });
+  await send({ cmd: 'key', id: w.id, keycode: 38, down: true, capsLock: true });
+  await send({ cmd: 'key', id: w.id, keycode: 38 });
+  expect(await out.next('key')).toBe('key 66');
+  expect(await out.next('key')).toBe('key 38 lock');
+  await send({ cmd: 'key', id: w.id, keycode: 38, down: true, capsLock: false });
+  await send({ cmd: 'key', id: w.id, keycode: 38 });
+  expect(await out.next('key')).toBe('key 66 lock');
+  expect(await out.next('key')).toBe('key 38');
+
+  const caps = events.find((e) => e.ev === 'caps')?.caps;
+  if (kind === GUIDisplay.Xvfb || process.env.GUI_TEST_HELPER) expect(caps).toEqual({ clipboard: true, unicode: true });
+  if (caps?.clipboard && caps.unicode) {
+    const chord = async (keycode: number) => {
+      await send({ cmd: 'key', id: w.id, keycode: 37, down: true });
+      await send({ cmd: 'key', id: w.id, keycode, down: true });
+      await send({ cmd: 'key', id: w.id, keycode });
+      await send({ cmd: 'key', id: w.id, keycode: 37 });
+    };
+    await chord(54);
+    await out.next('key 37');
+    await out.next('key 54');
+    const clipboard = () => events.filter((e) => e.ev === 'clipboard');
+    await until(() => clipboard().length === 1, 'XFIXES clipboard notification');
+    expect(clipboard()[0]?.clipboard?.text).toBe('远端复制𠮷');
+    await send({ cmd: 'clipboard_request', id: w.id });
+    await until(() => clipboard().length === 2, 'clipboard request response');
+    expect(clipboard()[1]?.clipboard?.text).toBe('远端复制𠮷');
+    await chord(31);
+    await out.next('key 37');
+    await out.next('key 31');
+    await until(() => clipboard().length === 3, 'incremental clipboard notification from the same owner');
+    expect(clipboard()[2]?.clipboard?.text).toBe('远端复制𠮷');
+
+    await send({ cmd: 'text', id: w.id, mode: 'keysym', text: '你𠮷你' });
+    for (const sym of ['1004f60', '1020bb7', '1004f60']) {
+      expect(await out.next('keysym')).toBe(`keysym ${sym}`);
+      await out.next('key');
+    }
+    await chord(45);
+    await out.next('key 37');
+    await out.next('key 45');
+    await send({ cmd: 'clipboard_request', id: w.id });
+    await until(() => clipboard().length === 4, 'clipboard response after external keymap change');
+    await send({ cmd: 'text', id: w.id, mode: 'keysym', text: '你' });
+    expect(await out.next('keysym')).toBe('keysym 1004f60');
+    await out.next('key');
+
+    // Switch to a direct selection for the X client, whose paste only reads direct properties.
+    await chord(54);
+    await out.next('key 37');
+    await out.next('key 54');
+    await until(() => clipboard().length === 5, 'direct clipboard notification');
+    await chord(55);
+    await out.next('key 37');
+    await out.next('key 55');
+    expect(await out.next('paste')).toBe('paste 远端复制𠮷');
+
+    await send({ cmd: 'text', id: w.id, mode: 'paste', text: '本地粘贴' });
+    await out.next('key 37');
+    await out.next('key 55');
+    expect(await out.next('paste')).toBe('paste 本地粘贴');
+    expect(clipboard()).toHaveLength(5);
+  }
 
   // The keeper holds the display.
   await machineAgent.request(m, 'keep', { signal });
@@ -240,8 +309,40 @@ describe.skipIf(!!why)('a real display', () => {
     spawnSync('sh', ['-c', 'for n in /dev/dri/renderD*; do [ -r "$n" ] && [ -w "$n" ] && exit 0; done; exit 1']).status === 0;
   test.skipIf(!gpu)('windows on the GPU display', async () => windowsOn(GUIDisplay.Xwayland), 90_000);
 
-  // The Go agent's TestGPUDisplayFallsBack: an Xwayland that does not come
-  // up (here one that exits at once), on a machine whose GPU's render node
+  // Another kind asked for while a program uses the display: it stays,
+  // and the status says what is pending and which program holds it;
+  // restart-display replaces it anyway (the program loses its window).
+  test.skipIf(!gpu)(
+    'a display switches when free, or at once on restart',
+    async () => {
+      const r = await guiRig();
+      const m = machineOf(r.session);
+      const signal = new AbortController().signal;
+      const st = await machineAgent.request(m, 'start', { args: [GUIDisplay.Auto], signal, timeoutMs: 60_000 });
+      const first = JSON.parse(readFileSync(posix.join(r.dirs.run, 'gui.json'), 'utf8')).pid;
+      kill.push(first);
+      expect(st.kind).toBe(GUIDisplay.Xwayland);
+      const prog = spawn(xprog, [], {
+        env: { PATH: '/usr/bin:/bin', DISPLAY: st.display!, XAUTHORITY: st.xauthority! },
+        stdio: ['ignore', 'pipe', 'inherit'],
+      });
+      kill.push(prog.pid!);
+      await lines(prog).next('mapped');
+      const held = await machineAgent.request(m, 'start', { args: [GUIDisplay.Xvfb], signal, timeoutMs: 60_000 });
+      expect(held.kind).toBe(GUIDisplay.Xwayland);
+      expect(held.pending).toMatchObject({ kind: GUIDisplay.Xvfb });
+      expect(held.pending!.procs.map((p) => p.pid)).toContain(prog.pid!);
+      const replaced = await machineAgent.request(m, 'restart-display', { args: [GUIDisplay.Xvfb], signal, timeoutMs: 60_000 });
+      kill.push(JSON.parse(readFileSync(posix.join(r.dirs.run, 'gui.json'), 'utf8')).pid);
+      expect(replaced).toMatchObject({ running: true, kind: GUIDisplay.Xvfb });
+      expect(replaced.pending).toBeUndefined();
+      expect(JSON.parse(readFileSync(posix.join(r.dirs.run, 'gui.json'), 'utf8')).pid).not.toBe(first);
+      prog.kill();
+    },
+    90_000,
+  );
+
+  // An Xwayland that does not come up (here one that exits at once), on a machine whose GPU's render node
   // opens, leaves the plain display, and the next start keeps it.
   test('the GPU display falls back to Xvfb', async () => {
     const dir = mkdtempSync('/tmp/gx-');

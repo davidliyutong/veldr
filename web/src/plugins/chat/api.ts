@@ -10,10 +10,11 @@
 // protocol's shapes (protocol.ts), and lists are cut to their bounds.
 import { useProviders } from '../../ai/providers';
 import { parsePurpose } from '../../ai/types';
+import { chatKinds } from '../../conversation/kinds';
 import { hasMessage, t, type MessageKey } from '../../i18n';
-import { answer, failureOf, jsonInit, makeErrorText, PluginError } from '../../lib/pluginApi';
-import { builtinDefaults, setSetting, useSettings } from '../../settings';
-import { useStore } from '../../state/store';
+import { answer, ApiError, ClientCode, failureOf, jsonInit, makeErrorText } from '../../lib/api';
+import { builtinDefaults, useSettings } from '../../settings';
+import { loadPref, savePref, useStore } from '../../state/store';
 import {
   MODES,
   STATES_PATH,
@@ -32,7 +33,7 @@ import {
 
 /** A failure with the hub's or the chat host's code (chatproto's codes,
  * forbidden, offline, …), or network when the hub did not answer. */
-export class ChatFailure extends PluginError {
+export class ChatFailure extends ApiError {
   constructor(code: string, message: string) {
     super(code, message);
     this.name = 'ChatFailure';
@@ -47,7 +48,7 @@ async function send<T>(url: string, init?: RequestInit): Promise<T> {
     r = await fetch(url, init);
   } catch (e) {
     if (init?.signal?.aborted || (e instanceof DOMException && e.name === 'AbortError')) throw e;
-    throw new ChatFailure('network', e instanceof Error ? e.message : String(e));
+    throw new ChatFailure(ClientCode.Network, e instanceof Error ? e.message : String(e));
   }
   return answer<T>(r, failure);
 }
@@ -61,8 +62,9 @@ export const MAX_AGENTS = 64;
 export const MAX_CHATS = 2000;
 export const MAX_SESSION_PAGE = 200;
 export const MAX_MODELS = 256;
-/** Chat agent kinds that have per-provider visible model settings, in UI order. */
-export const CHAT_PROVIDERS = ['claude', 'codex', 'agy', 'kimi', 'grok'] as const;
+/** The agent kinds with chats (the registry's kinds with a chat adapter),
+ * each with its own settings, in UI order. */
+export const CHAT_PROVIDERS: readonly string[] = chatKinds().map((k) => k.id);
 /** The most characters of a title, and of a path, kept; the longest
  * session id taken. */
 const MAX_TITLE = 500;
@@ -117,6 +119,7 @@ export function readState(v: unknown): ChatState | undefined {
   if (v.unread === true) out.unread = true;
   if (v.stale === true) out.stale = true;
   if (v.archived === true || (typeof v.archived === 'string' && v.archived !== '')) out.archived = true;
+  if (isChatId(v.sideOf)) out.sideOf = v.sideOf;
   return out;
 }
 
@@ -202,6 +205,7 @@ export function readSession(v: unknown): Session | undefined {
   if (title) out.title = title;
   if (typeof v.updatedAt === 'string' && v.updatedAt) out.updatedAt = v.updatedAt.slice(0, 64);
   if (isChatId(v.chat)) out.chat = v.chat;
+  if (v.hidden === true) out.hidden = true;
   return out;
 }
 
@@ -323,11 +327,11 @@ export const chatApi = {
     cwd: string,
     cursor = '',
     o?: { refresh?: boolean; signal?: AbortSignal },
-  ): Promise<{ sessions: Session[]; nextCursor: string }> {
+  ): Promise<{ sessions: Session[]; nextCursor: string; hides: boolean }> {
     const q: Record<string, string> = { kind, cwd };
     if (cursor) q.cursor = cursor;
     if (o?.refresh) q.refresh = '1';
-    const r = await send<{ sessions?: unknown; nextCursor?: unknown }>(`${base(m)}/sessions?${query(q)}`, {
+    const r = await send<{ sessions?: unknown; nextCursor?: unknown; hides?: unknown }>(`${base(m)}/sessions?${query(q)}`, {
       method: 'POST',
       ...(o?.signal ? { signal: o.signal } : {}),
     });
@@ -337,8 +341,16 @@ export const chatApi = {
       seen.add(s.sessionId);
       return true;
     });
-    return { sessions, nextCursor: plain(r.nextCursor, 4096) ?? '' };
+    return { sessions, nextCursor: plain(r.nextCursor, 4096) ?? '', hides: r.hides === true };
   },
+  /** Hides one of the agent's sessions from this user's list, or shows it
+   * again (hubs whose list says hides). */
+  hideSession: (m: string, kind: string, sessionId: string, hidden: boolean) =>
+    send<unknown>(`${base(m)}/sessions/hide`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind, sessionId, hidden }),
+    }).then(() => {}),
   /** Makes a chat; resolves to its state and optional vault injection summary. */
   async createChat(m: string, body: NewChat): Promise<{ chat: ChatState; vault?: NewChatVault }> {
     const r = await send<{ chat?: unknown; vault?: unknown }>(`${base(m)}/new`, jsonInit('POST', body));
@@ -406,7 +418,7 @@ export const chatApi = {
   /** Forks an existing chat (up to upToSeq, or its end) into a new chat, returning optional vault summary. */
   async forkWithVault(
     m: string,
-    body: { chat: string; upToSeq?: number; title?: string; maxBytes?: number; workspace?: string },
+    body: { chat: string; upToSeq?: number; title?: string; maxBytes?: number; workspace?: string; side?: boolean },
   ): Promise<{ chat: ChatState; vault?: NewChatVault }> {
     const r = await send<{ chat?: unknown; vault?: unknown }>(`${base(m)}/fork`, jsonInit('POST', body));
     const chat = readState(r.chat);
@@ -543,8 +555,17 @@ const stringOf = (values: Values, key: string): string => {
  * last, else a model. */
 export const startModelSetting = (values: Values, kind: string): string => parsePurpose(chatPurpose(values, kind))?.model ?? '';
 
-/** The model chosen last in a chat of agent kind (chat.lastModel.<kind>). */
-export const lastModelFor = (values: Values, kind: string): string => stringOf(values, `chat.lastModel.${kind}`);
+/** Client-local pref key for a chat agent's most recently chosen model. */
+const lastModelPrefKey = (kind: string) => `chat.lastModel.${kind}`;
+
+/** The model chosen last in a chat of agent kind: reads client-local MRU pref
+ * (`loadPref('chat.lastModel.<kind>')`) first, falling back one-way to any
+ * legacy value stored in `settings.json` (`values['chat.lastModel.<kind>']`). */
+export const lastModelFor = (values: Values, kind: string): string => {
+  const saved = loadPref<string>(lastModelPrefKey(kind), '');
+  if (typeof saved === 'string' && saved) return saved;
+  return stringOf(values, lastModelPrefKey(kind));
+};
 
 /** Why a model of agent kind cannot start a chat: (offered known) no longer
  * listed by the agent, else hidden by the kind's visible models. */
@@ -586,20 +607,25 @@ export function startModelOptions(values: Values, kind: string, offered?: readon
 }
 
 /** Remembers the model chosen in a chat of agent kind, for its new chats
- * while purpose.chat.<kind> starts with LAST_MODEL (only then: a choice is no setting
- * otherwise). Says nothing of a failure: the choice itself was made. */
+ * while purpose.chat.<kind> starts with LAST_MODEL (only then: a choice is no
+ * setting otherwise). Persists to client-local prefs (`savePref`) rather than
+ * `settings.json` so ephemeral MRU selections never modify the user's config file. */
 export async function rememberModel(kind: string, model: string): Promise<void> {
   const values = useSettings.getState().values;
-  const key = `chat.lastModel.${kind}`;
+  const key = lastModelPrefKey(kind);
   if (startModelSetting(values, kind) !== LAST_MODEL || lastModelFor(values, kind) === model || values[key]?.locked) return;
   if (useStore.getState().viewOnly) return;
-  await setSetting(key, model);
+  savePref(key, model);
 }
 
 /** Whether compacting from the context ring popover expands the focus-instructions
  * input and confirmation first (chat.compactOptions, off by default). */
 export const compactOptionsEnabled = (values: Values): boolean =>
   (values['chat.compactOptions']?.value ?? builtinDefaults['chat.compactOptions']) === true;
+
+/** Whether chats and the terminal preview draw the messages' minimap
+ * (chat.minimap, on by default). */
+export const minimapEnabled = (values: Values): boolean => (values['chat.minimap']?.value ?? builtinDefaults['chat.minimap']) !== false;
 
 /** Whether machine m's chats may give an agent full access: its setting
  * chat.allowFullAccess (off by default). */

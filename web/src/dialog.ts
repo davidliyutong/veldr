@@ -6,6 +6,8 @@ import { create } from 'zustand';
 import { t } from './i18n';
 
 export interface NewWorkspace {
+  /** The machine chosen, where the dialog offered a choice (pickMachine). */
+  m?: string;
   cwd: string;
   label: string;
   /** Vault preset ids to link to this workspace (omitted when unset/unchanged). */
@@ -36,6 +38,10 @@ export type DialogRequest =
       kind: 'workspace';
       m: string;
       cwd: string;
+      /** A new workspace whose machine may be chosen among the connected
+       * ones (m first); the folder then starts as this gives it for the
+       * machine chosen. */
+      pickMachine?: (m: string) => string;
       /** Set when an existing workspace is edited: its name (and id, to load
        * linked vault presets). Its directory may then be left empty. */
       edit?: { name: string; id?: string };
@@ -55,27 +61,17 @@ export type DialogRequest =
       kind: 'unsaved';
       /** The files with unsaved changes, and where each is. */
       files: { name: string; place: string }[];
+      /** A hub switch replaces the window, rather than its closing. */
+      switching?: boolean;
       /** Save all, Don't Save, Cancel, or show the file at that index. */
       resolve(v: UnsavedAnswer | undefined): void;
-    }
-  | {
-      kind: 'risk';
-      title: string;
-      /** The paragraph before the list of what is at risk, and those after. */
-      intro: string;
-      points: string[];
-      outro: string[];
-      /** The box to tick before the confirm button can be pressed. */
-      check: string;
-      confirm: string;
-      resolve(ok: boolean): void;
     };
 
 export const useDialog = create<{ current?: DialogRequest }>(() => ({}));
 
 function show(req: DialogRequest) {
   const prev = useDialog.getState().current;
-  if (prev?.kind === 'confirm' || prev?.kind === 'risk') prev.resolve(false);
+  if (prev?.kind === 'confirm') prev.resolve(false);
   else if (prev) prev.resolve(undefined);
   useDialog.setState({ current: req });
 }
@@ -116,6 +112,8 @@ export function choiceDialog(opts: {
   extra?: string;
   check?: string;
   checked?: boolean;
+  /** Confirming destroys something: Cancel has the keyboard. */
+  danger?: boolean;
 }): Promise<{ answer: 'confirm' | 'alt' | 'extra' | 'cancel'; checked: boolean }> {
   return new Promise((resolve) =>
     show({
@@ -125,20 +123,6 @@ export function choiceDialog(opts: {
         resolve({ answer: ok ? 'confirm' : alt ? 'alt' : extra ? 'extra' : 'cancel', checked: !!checked }),
     }),
   );
-}
-
-/** Asks the user to accept a risk: what is at risk, a box to tick (I
- * understand…) and the confirm button, which works only once it is
- * ticked. Resolves true when accepted; Cancel and Escape resolve false. */
-export function riskDialog(opts: {
-  title: string;
-  intro: string;
-  points: string[];
-  outro: string[];
-  check: string;
-  confirm: string;
-}): Promise<boolean> {
-  return new Promise((resolve) => show({ kind: 'risk', ...opts, resolve }));
 }
 
 /** Asks whether to save changes before they are closed: save, discard
@@ -159,15 +143,18 @@ export function saveChangesDialog(opts: { title: string; message: string }): Pro
  * the window (cancel), or keep it and show a file (its index). */
 export type UnsavedAnswer = 'save' | 'discard' | 'cancel' | { show: number };
 
-/** Asks, before the app closes, about the files with unsaved changes it
- * lists with where each is (Escape cancels). */
-export function quitDialog(files: { name: string; place: string }[]): Promise<UnsavedAnswer> {
-  return new Promise((resolve) => show({ kind: 'unsaved', files, resolve: (v) => resolve(v ?? 'cancel') }));
+/** Asks, before the app closes (or switching shows another hub in its
+ * window), about the files with unsaved changes it lists with where each
+ * is (Escape cancels). */
+export function quitDialog(files: { name: string; place: string }[], switching = false): Promise<UnsavedAnswer> {
+  return new Promise((resolve) => show({ kind: 'unsaved', files, switching, resolve: (v) => resolve(v ?? 'cancel') }));
 }
 
-/** Asks for the working directory and name of a new workspace on machine m. */
-export function newWorkspaceDialog(m: string, cwd: string): Promise<NewWorkspace | undefined> {
-  return new Promise((resolve) => show({ kind: 'workspace', m, cwd, resolve }));
+/** Asks for the working directory and name of a new workspace on machine
+ * m; with pickMachine, on another connected machine if the user chooses
+ * it (NewWorkspace.m), its folder starting as pickMachine gives it. */
+export function newWorkspaceDialog(m: string, cwd: string, pickMachine?: (m: string) => string): Promise<NewWorkspace | undefined> {
+  return new Promise((resolve) => show({ kind: 'workspace', m, cwd, ...(pickMachine ? { pickMachine } : {}), resolve }));
 }
 
 /** Asks for a workspace's new name, directory (empty: its new terminals

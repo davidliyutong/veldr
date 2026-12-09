@@ -18,20 +18,42 @@
 // messages; the rest are control frames (ChannelControl). The client acks
 // what it took in, so the hub sees what is buffered as on a WebSocket.
 //
-// Without imports: the desktop shell's main process, the hub host, the web
-// UI's tests and the tests of both import it as it is.
+// The wire (heads, frames, limits) is the stream bridge's, which hublink
+// streams carry too (backend/shared/proto/hublink/bridgewire.ts). Its only
+// import, which imports nothing: the desktop shell's main process, the hub
+// host, the web UI's tests and the tests of both import it as it is.
 
-/** One end of a port, whichever transport gives it (Electron's
- * MessagePortMain, Node's worker_threads MessagePort, or mux.ts's stdio
- * virtual port). */
-export interface Port {
-  post(msg: unknown): void;
-  /** Starts delivering: each message's data to message, then closed once
-   * the port is closed (by either side, or the other side's process
-   * ending). */
-  listen(message: (data: unknown) => void, closed: () => void): void;
-  close(): void;
-}
+import {
+  ABNORMAL,
+  ACK_BYTES,
+  CLOSE_WAIT_MS,
+  INTERNAL,
+  MAX_MESSAGE,
+  TOO_BIG,
+  WINDOW,
+  asBytes,
+  type BridgeFrame as Frame,
+  type ChannelControl,
+  type ChannelHead,
+  type Port,
+  type RequestHead,
+  type ResponseHead,
+} from '../../shared/proto/hublink/bridgewire';
+
+export {
+  ABNORMAL,
+  ACK_BYTES,
+  MAX_MESSAGE,
+  TOO_BIG,
+  WINDOW,
+  asBytes as bytes,
+  type ChannelControl,
+  type ChannelHead,
+  type Frame,
+  type Port,
+  type RequestHead,
+  type ResponseHead,
+};
 
 /** What the bridge uses of Electron's MessagePortMain. */
 export interface ElectronPort {
@@ -118,8 +140,8 @@ export interface HubStart {
    * host holds the hub's files (settings, machines, vault, database),
    * shared with every hub of the namespace. */
   nodeInstance: string;
-  /** Connects the local machine only (development). */
-  localOnly: boolean;
+  /** Connects the local machine only (development instances). */
+  localMachineOnly: boolean;
   /** The app's origin, https://<slug>.localhost: the one origin the
    * hub's guard allows besides its own. */
   origin: string;
@@ -129,52 +151,130 @@ export interface HubStart {
   /** Optional directory override for payloads (development / tests); a
    * compiled hub reads its embedded archive by default. */
   payload?: string;
-  /** Optional directory override for the web UI's built files. */
-  web?: string;
   /** Directory of Stage 1 machine archives and SHA256SUMS. */
   agentDir?: string;
   /** Directories with code-server releases and extensions (offline). */
   seedDirs?: string[];
   /** Optional directory containing Hub-only native AI runtime executables. */
   aiRuntimeDir?: string;
+  /** Optional path to the Go/Pion WebRTC L0 transport helper binary (`<slug>-rtc`). */
+  rtcBin?: string;
+}
+
+/** RPC call sent from the hub to the desktop main process over the stdio
+ * control channel (or over a hublink session in remote mode). */
+export interface DesktopRpcRequest {
+  id: string;
+  method: string;
+  params: Record<string, unknown>;
+}
+
+/** Reply sent from the desktop main process back to the hub for a DesktopRpcRequest. */
+export interface DesktopRpcResponse {
+  id: string;
+  ok: boolean;
+  result?: unknown;
+  error?: { code: string; message: string };
+}
+
+/** Unsolicited event pushed from the desktop main process to the hub (e.g. user takeover). */
+export interface DesktopRpcEvent {
+  event: string;
+  data: Record<string, unknown>;
+}
+
+/** Transport-agnostic hub<->desktop control channel for RPC requests, responses,
+ * and unsolicited desktop events (implemented over local stdio mux or remote hublink). */
+export interface DesktopControlChannel {
+  readonly connected: boolean;
+  readonly transportKind: 'stdio' | 'hublink';
+  sendRpc(req: DesktopRpcRequest): void;
+  onRpcResponse(fn: (res: DesktopRpcResponse) => void): () => void;
+  onEvent(fn: (ev: DesktopRpcEvent) => void): () => void;
+  onDisconnect(fn: () => void): () => void;
+}
+
+/** A paired desktop app's browser control channel over its hublink session
+ * (`GET /api/p/collab/desktop`, docs/features/48): the hub's calls, the
+ * app's answers and its takeover events, each a JSON text message. */
+export type DesktopControlMessage =
+  { t: 'rpc'; req: DesktopRpcRequest } | { t: 'rpc_res'; res: DesktopRpcResponse } | { t: 'rpc_event'; event: DesktopRpcEvent };
+
+/** The largest message the hub takes on it: an answer with a screenshot
+ * (2 MiB, base64) and its envelope. */
+export const MAX_DESKTOP_CONTROL_MESSAGE = 4 * 1024 * 1024;
+
+/** The hub's side of a paired desktop app's control channel ch: the
+ * DesktopControlChannel the hub calls the app on (hublink), and the
+ * channel's handlers, which pass the app's answers and events on. */
+export function desktopControlOverChannel(ch: HubChannel): { control: DesktopControlChannel; handlers: HubChannelHandlers } {
+  const responses = new Set<(res: DesktopRpcResponse) => void>();
+  const events = new Set<(ev: DesktopRpcEvent) => void>();
+  const disconnects = new Set<() => void>();
+  let connected = true;
+  const control: DesktopControlChannel = {
+    get connected() {
+      return connected;
+    },
+    transportKind: 'hublink',
+    sendRpc(req) {
+      if (connected) ch.send(JSON.stringify({ t: 'rpc', req } satisfies DesktopControlMessage));
+    },
+    onRpcResponse(fn) {
+      responses.add(fn);
+      return () => responses.delete(fn);
+    },
+    onEvent(fn) {
+      events.add(fn);
+      return () => events.delete(fn);
+    },
+    onDisconnect(fn) {
+      disconnects.add(fn);
+      return () => disconnects.delete(fn);
+    },
+  };
+  const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+  return {
+    control,
+    handlers: {
+      message(data) {
+        if (typeof data !== 'string' || data.length > MAX_DESKTOP_CONTROL_MESSAGE) return;
+        let msg: unknown;
+        try {
+          msg = JSON.parse(data);
+        } catch {
+          return;
+        }
+        if (!isRecord(msg)) return;
+        if (msg.t === 'rpc_res' && isRecord(msg.res) && typeof msg.res.id === 'string') {
+          for (const fn of [...responses]) fn(msg.res as unknown as DesktopRpcResponse);
+        } else if (msg.t === 'rpc_event' && isRecord(msg.event)) {
+          for (const fn of [...events]) fn(msg.event as unknown as DesktopRpcEvent);
+        }
+      },
+      close() {
+        if (!connected) return;
+        connected = false;
+        for (const fn of [...disconnects]) fn();
+      },
+    },
+  };
 }
 
 /** The main process's messages to the hub; request and channel carry a
  * virtual port. */
 export type ToHub =
-  { t: 'start'; start: HubStart } | { t: 'request'; head: RequestHead } | { t: 'channel'; head: ChannelHead } | { t: 'stop' };
+  | { t: 'start'; start: HubStart }
+  | { t: 'request'; head: RequestHead }
+  | { t: 'channel'; head: ChannelHead }
+  | { t: 'rpc_res'; res: DesktopRpcResponse }
+  | { t: 'rpc_event'; event: DesktopRpcEvent }
+  | { t: 'stop' };
 
-/** The hub process's: started, or why not. */
-export type FromHub = { t: 'ready' } | { t: 'failed'; message: string };
+/** The hub process's: started, or why not, plus hub->desktop RPC calls. */
+export type FromHub = { t: 'ready' } | { t: 'failed'; message: string } | { t: 'rpc'; req: DesktopRpcRequest };
 
 // ---- requests
-
-/** Chunks a side may send that the other has not taken yet. */
-export const WINDOW = 8;
-
-export interface RequestHead {
-  method: string;
-  url: string;
-  headers: [string, string][];
-  /** A body follows. */
-  body: boolean;
-}
-
-export interface ResponseHead {
-  status: number;
-  statusText: string;
-  headers: [string, string][];
-}
-
-/** Frames on a request's port (both ways): its body or the response's,
- * credit for chunks taken, the request's end. */
-export type Frame =
-  | { t: 'head'; head: ResponseHead }
-  | { t: 'chunk'; data: Uint8Array }
-  | { t: 'end' }
-  | { t: 'error'; message: string }
-  | { t: 'credit'; n: number }
-  | { t: 'abort' };
 
 const isFrame = (m: unknown): m is Frame => typeof m === 'object' && m !== null && typeof (m as { t?: unknown }).t === 'string';
 
@@ -251,7 +351,7 @@ class Inbound {
   push(data: unknown): void {
     if (this.done) return;
     this.received++;
-    this.controller.enqueue(bytes(data));
+    this.controller.enqueue(asBytes(data));
   }
 
   end(): void {
@@ -265,15 +365,6 @@ class Inbound {
     this.done = true;
     this.controller.error(e);
   }
-}
-
-/** Data that came through a port as bytes: a Uint8Array (Node and
- * Electron keep the view), an ArrayBuffer, or another view. */
-export function bytes(data: unknown): Uint8Array {
-  if (data instanceof Uint8Array) return data;
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  return new Uint8Array(0);
 }
 
 /** A copy of exactly the view's bytes: a port clones a view's whole
@@ -440,79 +531,52 @@ export async function serveRequest(port: Port, head: RequestHead, handle: (req: 
       gone();
     },
   );
-  let res: Response;
   try {
-    const req = new Request(head.url, {
-      method: head.method,
-      headers: head.headers,
-      body: body?.stream,
-      signal: aborted.signal,
-      // A streamed body (Node's fetch types know the member).
-      ...({ duplex: 'half' } as object),
+    let res: Response;
+    try {
+      const req = new Request(head.url, {
+        method: head.method,
+        headers: head.headers,
+        body: body?.stream,
+        signal: aborted.signal,
+        // A streamed body (Node's fetch types know the member).
+        ...({ duplex: 'half' } as object),
+      });
+      res = await handle(req);
+    } catch (e) {
+      res = Response.json({ error: 'internal', message: message(e) }, { status: 500 });
+    }
+    if (closed || aborted.signal.aborted) {
+      void res.body?.cancel().catch(() => {});
+      return;
+    }
+    // Set-Cookie lines go one by one (Headers.forEach joins them in some
+    // runtimes).
+    const headers: [string, string][] = [];
+    res.headers.forEach((v, k) => {
+      if (k !== 'set-cookie') headers.push([k, v]);
     });
-    res = await handle(req);
-  } catch (e) {
-    res = Response.json({ error: 'internal', message: message(e) }, { status: 500 });
-  }
-  if (closed || aborted.signal.aborted) {
-    void res.body?.cancel().catch(() => {});
-    return;
-  }
-  // Set-Cookie lines go one by one (Headers.forEach joins them in some
-  // runtimes).
-  const headers: [string, string][] = [];
-  res.headers.forEach((v, k) => {
-    if (k !== 'set-cookie') headers.push([k, v]);
-  });
-  for (const c of res.headers.getSetCookie()) headers.push(['set-cookie', c]);
-  port.post({ t: 'head', head: { status: res.status, statusText: res.statusText, headers } } satisfies Frame);
-  if (head.method === 'HEAD' || NULL_BODY.has(res.status)) {
-    void res.body?.cancel().catch(() => {});
-    return;
-  }
-  if (!res.body) {
-    port.post({ t: 'end' } satisfies Frame);
-    return;
-  }
-  try {
-    if (await pump(res.body, credit, (data) => port.post({ t: 'chunk', data } satisfies Frame))) port.post({ t: 'end' } satisfies Frame);
-  } catch (e) {
-    if (!closed) port.post({ t: 'error', message: message(e) } satisfies Frame);
+    for (const c of res.headers.getSetCookie()) headers.push(['set-cookie', c]);
+    port.post({ t: 'head', head: { status: res.status, statusText: res.statusText, headers } } satisfies Frame);
+    if (head.method === 'HEAD' || NULL_BODY.has(res.status)) {
+      void res.body?.cancel().catch(() => {});
+      return;
+    }
+    if (!res.body) {
+      port.post({ t: 'end' } satisfies Frame);
+      return;
+    }
+    try {
+      if (await pump(res.body, credit, (data) => port.post({ t: 'chunk', data } satisfies Frame))) port.post({ t: 'end' } satisfies Frame);
+    } catch (e) {
+      if (!closed) port.post({ t: 'error', message: message(e) } satisfies Frame);
+    }
+  } finally {
+    port.close();
   }
 }
 
 // ---- channels
-
-export interface ChannelHead {
-  url: string;
-  headers: [string, string][];
-}
-
-/** The control frames of a channel; anything else on its port is a
- * message: a string, or bytes. open is the hub's word that the channel
- * is up (protocol: the subprotocol chosen); close ends it (from either
- * side; the other side answers with its own close, then the client closes
- * the port); ack counts what the client took in (strings by their length,
- * bytes by theirs). */
-export type ChannelControl =
-  { t: 'open'; protocol: string } | { t: 'close'; code: number; reason: string } | { t: 'ack'; n: number } | { t: 'oversize' };
-
-/** The client acks once it took in this much, and what it took in less
- * than that at its next turn. */
-export const ACK_BYTES = 64 << 10;
-
-/** A close code for a channel the hub refused or lost, as a browser
- * reports a failed WebSocket. */
-export const ABNORMAL = 1006;
-
-/** The close code of a channel whose handlers failed in the hub. */
-const INTERNAL = 1011;
-/** WebSocket's close code for a message too big to take. */
-export const TOO_BIG = 1009;
-/** The largest message a channel takes from a client, as the command line
- * takes over a WebSocket (Bun.serve's maxPayloadLength, hosts/bun/serve.ts),
- * and the most a client may send before the hub takes the channel. */
-export const MAX_MESSAGE = 64 << 20;
 
 const isControl = (m: unknown): m is ChannelControl =>
   typeof m === 'object' && m !== null && !ArrayBuffer.isView(m) && !(m instanceof ArrayBuffer);
@@ -546,10 +610,6 @@ export interface HubChannelHandlers {
 /** How a host upgrades a request to a channel (kernel/http/env.ts
  * Peer.upgrade). */
 export type Upgrade = (open: (ch: HubChannel) => HubChannelHandlers, opts?: { compress?: boolean }) => Response;
-
-/** How long a side that closed waits for the other's close before it
- * closes the port itself. */
-const CLOSE_WAIT_MS = 5000;
 
 /** Gives the peer time to receive a refusal before releasing this port. */
 export function refuseChannel(port: Port, reason: string): void {
@@ -674,7 +734,7 @@ export async function serveChannel(
   };
   receive = (m) => {
     if (typeof m === 'string') return take(m);
-    if (m instanceof ArrayBuffer || ArrayBuffer.isView(m)) return take(bytes(m));
+    if (m instanceof ArrayBuffer || ArrayBuffer.isView(m)) return take(asBytes(m));
     if (!isControl(m)) return;
     if (m.t === 'ack') {
       if (Number.isFinite(m.n) && m.n > 0) acked = Math.min(sent, acked + m.n);
@@ -738,7 +798,7 @@ export function channelClient(
     (m) => {
       if (state === 'closed') return;
       if (typeof m === 'string' || m instanceof ArrayBuffer || ArrayBuffer.isView(m)) {
-        const d = typeof m === 'string' ? m : bytes(m);
+        const d = typeof m === 'string' ? m : asBytes(m);
         unacked += channelSize(d);
         if (unacked >= ACK_BYTES) ack();
         else ackTimer ??= later(ack, 0);

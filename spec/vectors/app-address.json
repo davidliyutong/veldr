@@ -1,0 +1,48 @@
+{
+  "description": "The app's own address: what no browser pane, popup, web app or link may load or open, since it is the app's or a hub's window. An address is the app's when its host, lowercased and without trailing dots, is <slug>.localhost or a name below it (remote hubs' and VS Code's windows), under any scheme and port, or it is the window's own origin. No hub listens on a loopback port for pages: every loopback address is another program's. {slug} stands for the product's slug. Run by web/src/__tests__/browserAddress.test.ts (isOwnAddress), desktop/src/policy.test.ts (leadsToHub) and backend/kernel/webapps/webapps.test.ts (isHubAddress), each with the window's origin.",
+  "windows": [
+    {
+      "origin": "https://{slug}.localhost",
+      "own": [
+        "https://{slug}.localhost/",
+        "https://{slug}.localhost/api/m/x/hc/stop",
+        "http://{slug}.localhost/",
+        "http://{slug}.localhost:8080/api/x",
+        "https://{slug}.localhost:8443/",
+        "https://{slug}.localhost./",
+        "https://{slug}.localhost../x",
+        "HTTPS://{SLUG}.LOCALHOST/",
+        "https://h1.hub.{slug}.localhost/",
+        "http://h1.hub.{slug}.localhost:3000/",
+        "https://m1.code.h1.{slug}.localhost/"
+      ],
+      "other": [
+        "https://localhost/",
+        "http://localhost:5173/",
+        "http://localhost:7780/api/m/x/hc/stop",
+        "http://127.0.0.1:7780/",
+        "https://127.0.0.1/",
+        "http://[::1]:3000/",
+        "http://0.0.0.0:5173/",
+        "http://[::]:5173/",
+        "https://other.localhost/",
+        "https://x{slug}.localhost/",
+        "https://{slug}.localhost.example.com/",
+        "https://{slug}.example.com/",
+        "https://example.com/",
+        "http://192.168.1.5:7780/"
+      ]
+    },
+    {
+      "origin": "https://h1.hub.{slug}.localhost",
+      "own": [
+        "https://h1.hub.{slug}.localhost/",
+        "http://h1.hub.{slug}.localhost:8080/api/x",
+        "https://{slug}.localhost/",
+        "https://h2.hub.{slug}.localhost/",
+        "https://m1.code.h1.{slug}.localhost/"
+      ],
+      "other": ["https://localhost/", "http://127.0.0.1:3000/", "https://h1.hub.example.com/", "https://example.com/"]
+    }
+  ]
+}

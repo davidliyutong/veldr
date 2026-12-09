@@ -1,35 +1,23 @@
-# Documentation screenshot generator
+# Documentation screenshots
 
-Builds the real hub and web UI, then drives them with Playwright to produce the English and Simplified Chinese screenshots in `docs/images`. Every image is a 2000×1141 PNG in the dark theme. `manifest.ts` assigns every feature document number to a scene. The run replaces the selected images only after the tests pass and all selected pairs have the expected dimensions.
+`make screenshots` builds the hub, the web UI, the desktop app and the Mobile PWA, then drives the desktop app in its screenshot mode against isolated demo hubs to make the English and Simplified Chinese images of `docs/images`, all in the dark theme. `manifest.ts` assigns every feature document to a scene and gives each scene's shots and size. Images are replaced only once their scene's tests passed and every image has its scene's size. They are documentation, not golden files: `make e2e` does not run this configuration.
 
 ## Run
 
 ```sh
 make screenshots
-```
-
-A full run needs Bun, the e2e packages, Playwright Chromium, Docker, and a display for the isolated Electron app. Docker is required rather than silently skipping the SSH scenes. The generator uses only `e2e-*` instances and containers, temporary homes, throwaway SSH keys, and the mock desktop keychain; it never attaches to a default, development, or desktop user instance.
-
-Useful variants:
-
-```sh
-SCREENSHOT_ONLY=overview,git make screenshots
-SCREENSHOT_DIR=dist/screenshots make screenshots
-SKIP_BUILD=1 make screenshots                 # reuse dist/e2e, as with make e2e
+SCREENSHOT_ONLY=overview,git make screenshots      # some scenes; a scene's name selects all its shots
+SKIP_BUILD=1 make screenshots                      # reuse dist/e2e, as with make e2e
+SCREENSHOT_DIR=dist/screenshots make screenshots   # write elsewhere than docs/images
 E2E_CODE_SERVER_SEED=/path/to/seed make screenshots
 ```
 
-The first VS Code run uses the hub's `fetch-assets` command to download the pinned code-server release and extensions, verified by the project digests, into `dist/e2e/code-server`. Later runs reuse them. The matplotlib image is a Docker-cached derivative of the e2e SSH image. These are the only preparation steps that need external access; the demo pages and agents themselves make no external requests.
+A run needs Docker (the SSH scenes fail rather than being skipped) and a display (`xvfb-run` on headless Linux). It uses only `e2e-*` instances and containers, temporary homes and throwaway keys, never a user's instance. Only two preparations reach the network: the first VS Code run downloads the pinned code-server and extensions into `dist/e2e/code-server`, and the matplotlib image is built once in Docker; the demo pages and agents make no requests.
 
-## Scenes and fixed data
+## Writing a scene
 
-- `manifest.ts`: scene names, feature coverage, selected scenes, output paths, and image dimensions.
-- `demo.ts`: the fixed clock, training project, SVG plot, remote web page, monitor metrics, process table, subscription windows, token counts, and prices. The fake Claude in `../fakes/claude.ts` uses a fixed UUID. Accounts use `example.com`; vault values and passphrases are dummy data in temporary homes.
-- `support.ts`: shared setup, localized panel helpers, English/Chinese capture, and state restoration after the language reload.
-- `core.spec.ts`, `panels.spec.ts`, `overview.spec.ts`, `remote.spec.ts`, `vscode.spec.ts`, `desktop.spec.ts`: the actual user interactions and assertions for each scene.
-
-The Git scene creates its commits with fixed authors and timestamps. Monitor and AI usage APIs are answered with the fixed JSON from `demo.ts` so GPU and subscription details do not depend on the host. Files, chats, searches, diffs, port forwarding, program windows, terminal history, VS Code, and the desktop shell use the real feature paths. The terminal-history scene waits for actual snapshots before restarting only its own terminal core.
-
-`windows.png` is an explicit composite of the main UI and a screenshot of the real remote matplotlib window, assembled by `composite` in `remote.spec.ts`; it is not represented as a single-page capture. All other images are direct page screenshots. Each pair uses the same data and layout, with only the UI language changed.
-
-Generated images are documentation artifacts, not golden files for behavior tests. The regular `make e2e` suite does not run this separate Playwright configuration.
+- Its data is fixed (`demo.ts`, fixed authors and times, fake accounts at `example.com`, dummy secrets), and both languages show the same data and layout.
+- A capture names what must be on screen (`subject`) and brings each language's state back after the language's reload (`again`); otherwise the scene fails and publishes nothing.
+- A scene whose images show times from `demo.ts` runs in a desktop app of its own with its windows' clock fixed (`test.use({ appOptions: { fixedTime: DEMO_NOW } })`); every other scene runs on the real clock. Playwright's clock holds for every window of an app and cannot be taken back, so no scene fixes the shared app's clock (the fixture fails such a test); that keeps a scene the same in a full run as alone.
+- Native views (browser panes, VS Code, a program's window) are composited into the window's capture at their bounds.
+- Times the hub stamps on the real clock (terminal history, chats, the phone's rows) and the monitor's sparklines vary from run to run.

@@ -18,7 +18,7 @@
 // Vectors: spec/vectors/vault-unlock/kek.json.
 import { createHash } from 'node:crypto';
 import { SLUG } from '#shared/lib/brand.ts';
-import { b64url, goJSON, hkdf, unb64, validPoint, type Sealed } from './crypto.ts';
+import { b64url, hkdf, htmlSafeJSON, unb64, validPoint, type Sealed } from './crypto.ts';
 
 export const UNLOCK_ENCLAVE = 'enclave';
 export const UNLOCK_HELLO = 'hello';
@@ -42,7 +42,7 @@ const VALID_CHECK = /^[0-9a-f]{64}$/;
 export const validInstall = (s: string) => VALID_INSTALL.test(s);
 export const helloKeyName = (install: string) => `${SLUG}-vault-${install}`;
 
-/** Binary members are base64 (standard, padded), as in the Go store's file. */
+/** Binary members are base64 (standard, padded), as elsewhere in the file. */
 export interface EnclaveParams {
   install: string;
   blob: string;
@@ -80,8 +80,8 @@ export interface UnlockEntry {
 export const isDesktop = (e: { kind: string }) => e.kind === UNLOCK_ENCLAVE || e.kind === UNLOCK_HELLO;
 export const installOf = (e: UnlockEntry) => e.enclave?.install ?? e.hello?.install ?? '';
 
-/** The wrap's additional data: the canonical JSON (keys sorted, binary
- * members base64url) of the file's version, the entry's id, authenticator,
+/** The wrap's additional data: the canonical HTML-safe JSON (keys sorted,
+ * binary members base64url) of the file's version, the entry's id, authenticator,
  * kind, check and its kind's parameters. */
 export function entryAD(e: UnlockEntry, version: number): string {
   const u = (s: string) => b64url(unb64(s));
@@ -97,7 +97,7 @@ export function entryAD(e: UnlockEntry, version: number): string {
     });
   else if (e.kind === UNLOCK_PRF && e.prf)
     Object.assign(m, { origin: e.prf.origin, rpId: e.prf.rpId, credential: u(e.prf.credential), salt: u(e.prf.salt) });
-  return goJSON(Object.fromEntries(Object.entries(m).sort(([a], [b]) => (a < b ? -1 : 1))));
+  return htmlSafeJSON(Object.fromEntries(Object.entries(m).sort(([a], [b]) => (a < b ? -1 : 1))));
 }
 
 /** The hex SHA-256 of the check's ciphertext ("" for none). */

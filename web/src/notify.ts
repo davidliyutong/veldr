@@ -1,14 +1,16 @@
 // Agent attention & unified notification dispatcher:
-// - Routes OS notifications through Electron's native Notification bridge when
-//   running in the desktop app, or the browser Web Notification API otherwise.
+// - Routes OS notifications through the shell's native Notification bridge
+//   (the main window's), or the page's Web Notification API in a window
+//   without that port (a detached tab's, which may take usage alerts).
 // - Suppresses duplicate OS/Web notifications via tags and focus checks
 //   (never spamming when the window or target pane is already focused).
 // - Counts blocked agents (terminals, plugin panes, and unopened chats) on the
 //   app's icon (the Badging API) and in the window title.
 
-import type { AgentStatusEvent } from './lib/machine';
+import { agentStatus, emitAgentActivity, onAgentActivity, type AgentStatusEvent } from './lib/machine';
+
+export { onAgentActivity };
 import { useTerms } from './state/terms';
-import { agentStatus } from './lib/machine';
 import { useStore, type ToastKind } from './state/store';
 import { actions, terminalPlace } from './actions';
 import { t } from './i18n';
@@ -16,9 +18,10 @@ import { APP_NAME } from './brand';
 import { getPrefs, usePrefs } from './prefs';
 import { followViewsSeen, paneFocused, terminalOnScreen } from './seen';
 import { mutedAgents, playSound, soundFor } from './sound';
-import { onViewStatus, viewOpenTarget, viewPaneOf, viewStatus, viewUnopened } from './plugins/registry';
+import { onViewStatus, viewFingerprint, viewOpenTarget, viewPaneOf, viewStatus, viewUnopened } from './plugins/registry';
+import { isAttentionDismissed, subscribeDismissed } from './dismissedAttention';
 import { showPanel } from './panelPanes';
-import { desktopShell, type NotificationTarget } from './shell';
+import { host, hostCaps, type NotificationTarget } from './host';
 import { isDetachedWindow } from './detachedWindow';
 import { parseGuiPath } from './gui/state';
 import * as L from './term/layout';
@@ -74,16 +77,17 @@ export function onPermissionChange(fn: () => void): () => void {
 
 /** Current notification permission state for UI feedback. */
 export function notificationPermission(): NotificationPermission | 'desktop' | 'unsupported' {
-  if (desktopShell?.notifications) return 'desktop';
+  if (hostCaps().notifications) return 'desktop';
   if (typeof Notification === 'undefined') return 'unsupported';
   return Notification.permission;
 }
 
-/** Asks for browser Notification permission when notifications.system is on
- * (once per session on first pointer gesture, or immediately when force=true
- * from an explicit user action in Settings). Never prompts in Electron desktop. */
+/** Asks for the page's Notification permission when notifications.system is
+ * on (once per session on first pointer gesture, or immediately when
+ * force=true from an explicit user action in Settings), in a window without
+ * the shell's notification port. */
 export async function requestNotifyPermission(opts?: { force?: boolean }): Promise<NotificationPermission | 'unsupported'> {
-  if (desktopShell?.notifications) return 'granted';
+  if (hostCaps().notifications) return 'granted';
   if (typeof Notification === 'undefined') return 'unsupported';
   if (!getPrefs().notifySystem) return Notification.permission;
   if (Notification.permission !== 'default') return Notification.permission;
@@ -132,9 +136,10 @@ export function focusNotificationTarget(target: NotificationTarget) {
 /** Closes an active OS/Web notification by tag, if tracked. */
 export function closeNotification(tag: string) {
   if (!tag) return;
-  if (desktopShell?.notifications) {
+  const native = host().notifications;
+  if (native.available) {
     activeDesktopTags.delete(tag);
-    desktopShell.notifications.close(tag);
+    native.close(tag);
   }
   const existing = activeWeb.get(tag);
   if (existing) {
@@ -197,13 +202,16 @@ function showFallbackToast(opts: NotifyOptions, visible: boolean, targetFocused:
   if (visible && suppress && targetFocused) return;
   if (!visible && !opts.toastFallback) return;
   const s = useStore.getState();
-  if (opts.visibleToastKind) s.toast(opts.visibleToast, undefined, undefined, opts.visibleToastKind);
-  else s.toast(opts.visibleToast);
+  // The toast leads where the notification would: Show goes to its pane or chat.
+  const target = opts.target;
+  const show = target && !targetFocused ? { label: t('notify.show'), run: () => focusNotificationTarget(target) } : undefined;
+  s.toast(opts.visibleToast, show, undefined, opts.visibleToastKind);
 }
 
-/** Unified notification dispatcher: chooses Electron native notifications in the
- * desktop app and Web Notifications in browsers, suppresses OS notifications when
- * focused (per settings), and falls back cleanly when unavailable or denied. */
+/** Unified notification dispatcher: chooses the shell's native notifications
+ * where the window has the port and the page's Web Notifications elsewhere,
+ * suppresses OS notifications when focused (per settings), and falls back
+ * cleanly when unavailable or denied. */
 export async function dispatchNotification(opts: NotifyOptions): Promise<boolean> {
   const prefs = getPrefs();
   const visible = isPageVisible();
@@ -211,8 +219,8 @@ export async function dispatchNotification(opts: NotifyOptions): Promise<boolean
   const suppress = opts.suppressWhenFocused ?? true;
 
   if (prefs.notifySystem && !(suppress && visible)) {
-    const native = desktopShell?.notifications;
-    if (native) {
+    const native = host().notifications;
+    if (native.available) {
       const shown = await native
         .show({
           title: opts.title,
@@ -262,6 +270,7 @@ export function lookedAt(key: string) {
 
 /** sound: the hub chose this page to play sounds (see soundClient). */
 export function notifyAgent(m: string, ev: AgentStatusEvent, sound: boolean) {
+  emitAgentActivity(m, ev);
   if (ev.agent_status !== 'blocked' && ev.agent_status !== 'done') return;
   const s = useStore.getState();
   const pane = notifiedPane(m, ev);
@@ -275,7 +284,7 @@ export function notifyAgent(m: string, ev: AgentStatusEvent, sound: boolean) {
   if (ev.agent_status === 'blocked' && key && !firstBlocked(key, Date.now())) return;
   // Where the agent is: its machine, workspace and tab.
   const label = [s.machines[m]?.label ?? m, pane && terminalPlace(m, pane)].filter(Boolean).join(' · ');
-  const who = ev.display_agent || ev.agent || 'agent';
+  const who = ev.display_agent || ev.agent || t('notify.anAgent');
   const title = t(ev.agent_status === 'blocked' ? 'notify.blocked' : 'notify.done', { who });
   const visible = isPageVisible();
   const prefs = getPrefs();
@@ -314,8 +323,9 @@ export function notifyAgent(m: string, ev: AgentStatusEvent, sound: boolean) {
  * for the pane currently focused by the user. */
 export function initNotifications(): () => void {
   const offs: Array<() => void> = [];
-  if (desktopShell?.notifications) {
-    offs.push(desktopShell.notifications.onClick((target) => focusNotificationTarget(target)));
+  const native = host().notifications;
+  if (native.available) {
+    offs.push(native.onClick((target) => focusNotificationTarget(target)));
   }
   const clearFocused = () => {
     if (!isPageVisible()) return;
@@ -378,23 +388,76 @@ export function updateBadge(force = false) {
   let blocked = 0;
   const tm = useTerms.getState().machines;
   for (const id of s.order) {
-    const layout = tm[id]?.layout;
-    for (const r of Object.values(tm[id]?.terminals ?? {})) {
-      if (agentStatus(r) === 'blocked' && !L.unplaced(layout, r.address) && !(layout && L.paneMuted(layout, r.address))) blocked++;
+    if (s.machines[id]?.status !== 'ready') continue;
+    const mt = tm[id];
+    const layout = mt?.layout;
+    if (!mt?.backend || mt.backend.phase === 'ready') {
+      for (const r of Object.values(mt?.terminals ?? {})) {
+        if (
+          agentStatus(r) === 'blocked' &&
+          !L.unplaced(layout, r.address) &&
+          !(layout && L.paneMuted(layout, r.address)) &&
+          !isAttentionDismissed({ m: id, terminal: r.address, record: r, status: 'blocked' })
+        )
+          blocked++;
+      }
     }
     for (const { key, view } of layout ? L.layoutViews(layout) : []) {
-      if (viewStatus(id, view) === 'blocked' && !(layout && L.paneMuted(layout, key))) blocked++;
+      if (viewStatus(id, view) === 'blocked' && !(layout && L.paneMuted(layout, key))) {
+        const fingerprint = viewFingerprint(id, view);
+        if (!isAttentionDismissed({ m: id, terminal: key, view, status: 'blocked', ...(fingerprint ? { fingerprint } : {}) })) blocked++;
+      }
     }
-    for (const item of viewUnopened(id)) if (item.status === 'blocked') blocked++;
+    for (const item of viewUnopened(id)) {
+      if (item.status === 'blocked' && !isAttentionDismissed({ m: id, terminal: item.id, unopened: item, status: 'blocked' })) blocked++;
+    }
   }
   const n = badgeCount(blocked, getPrefs().notifyBadge);
-  document.title = n ? `(${n}) ${APP_NAME}` : APP_NAME;
+  const title = n ? `(${n}) ${APP_NAME}` : APP_NAME;
+  if (document.title !== title) document.title = title;
   if (!force && n === shown) return;
   shown = n;
-  desktopShell?.notifications?.setBadgeCount?.(n);
+  host().notifications.setBadgeCount(n);
   const nav = navigator as BadgeNavigator;
   if (n) nav.setAppBadge?.(n).catch(() => {});
   else nav.clearAppBadge?.().catch(() => {});
+}
+
+type StoreMachines = ReturnType<typeof useStore.getState>['machines'];
+
+function machinesStatusChanged(next: StoreMachines, prev: StoreMachines): boolean {
+  if (next === prev) return false;
+  const ids = new Set([...Object.keys(next), ...Object.keys(prev)]);
+  for (const id of ids) {
+    if (next[id]?.status !== prev[id]?.status) return true;
+  }
+  return false;
+}
+
+type TermsMachines = ReturnType<typeof useTerms.getState>['machines'];
+
+/** True only when a layout changed (muting/placing/closing) or a terminal
+ * entered or left the 'blocked' status — skips unrelated terminal churn. */
+function termsAffectBadge(next: TermsMachines, prev: TermsMachines): boolean {
+  if (next === prev) return false;
+  const ids = new Set([...Object.keys(next), ...Object.keys(prev)]);
+  for (const id of ids) {
+    const a = next[id];
+    const b = prev[id];
+    if (a === b) continue;
+    if (!a || !b || a.layout !== b.layout) return true;
+    const ta = a.terminals;
+    const tb = b.terminals;
+    if (ta === tb) continue;
+    const addrs = new Set([...Object.keys(ta), ...Object.keys(tb)]);
+    for (const addr of addrs) {
+      const ra = ta[addr];
+      const rb = tb[addr];
+      if (ra === rb) continue;
+      if ((!!ra && agentStatus(ra) === 'blocked') !== (!!rb && agentStatus(rb) === 'blocked')) return true;
+    }
+  }
+  return false;
 }
 
 if (isMainWindowPage()) {
@@ -403,18 +466,21 @@ if (isMainWindowPage()) {
     if (st.prefs.notifyBadge !== prev.prefs.notifyBadge) updateBadge();
   });
 
-  // Layout changes (including toggling mute on a workspace or tab) and terminal
-  // or machine updates refresh the badge immediately.
+  // Refresh the badge only when a layout or a terminal's blocked state changed.
   useTerms.subscribe((st, prev) => {
-    if (st.machines !== prev.machines && typeof document !== 'undefined') updateBadge();
+    if (typeof document !== 'undefined' && termsAffectBadge(st.machines, prev.machines)) updateBadge();
   });
   useStore.subscribe((st, prev) => {
-    if (st.order !== prev.order && typeof document !== 'undefined') updateBadge();
+    if ((st.order !== prev.order || machinesStatusChanged(st.machines, prev.machines)) && typeof document !== 'undefined') updateBadge();
   });
+  subscribeDismissed(() => typeof document !== 'undefined' && updateBadge());
 
-  // The plugins' panes change the count as terminals do (App.tsx updates it
-  // on theirs), and those the user looks at while done are seen (seen.ts).
+  // The plugins' panes change the count as terminals do.
   onViewStatus(() => typeof document !== 'undefined' && updateBadge());
+}
+// Both main and detached tab windows mark their own visible done plugin views
+// seen (seen.ts skips standalone GUI program windows).
+if (typeof location === 'undefined' || !parseGuiPath(location.pathname)) {
   followViewsSeen();
 }
 

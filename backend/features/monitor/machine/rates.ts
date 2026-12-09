@@ -24,8 +24,11 @@ export function cpuDeltaPct(prev: Ticks, cur: Ticks): number {
 const rated = (prev: number, now: number, min = 10): boolean => prev > 0 && now - prev > min && now - prev < 60_000;
 
 export class Rates {
-  /** The previous CPU ticks (Linux), all and per core. */
+  /** The previous CPU ticks (Linux and macOS), all and per core, plus the
+   * last computed percentages for back-to-back reads within the same tick. */
   cpu: { total: Ticks; cores: Ticks[] } | null = null;
+  cpuPct: number | null = null;
+  cpuPerCore: number[] | undefined = undefined;
   private net = new Map<string, NetCounter>();
   private netAt = 0;
   private disk = { read: 0, write: 0, at: 0 };

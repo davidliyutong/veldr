@@ -5,7 +5,7 @@
 // text diff's comparison, the input as JSON) is made when it is opened, so
 // that a long conversation of closed calls costs little to draw.
 
-import { useContext, useMemo, useState, type ReactNode } from 'react';
+import { useContext, useMemo, type ReactNode } from 'react';
 import {
   ArrowRightLeft,
   Ban,
@@ -15,20 +15,25 @@ import {
   FileSymlink,
   FileText,
   Globe,
-  LoaderCircle,
   Search,
   SquareTerminal,
   Trash2,
   Workflow,
   Wrench,
 } from 'lucide-react';
+import { resolveMarkdownFileHref, type MarkdownFileTarget } from '../markdown/links';
 import { Markdown } from '../markdown/Markdown';
+import { findFilePaths, formatPathLocation } from '../terminal/links';
 import { t } from '../i18n';
+import { Spinner } from '../ui/Spinner';
+import { Badge } from '../ui/Badge';
+import { CopyButton } from '../ui/CopyButton';
 import { diffStat, hunks, lineDiff, patchLines, type DiffRow, type LineDiff, type Patch } from './diff';
 import { commandOf, exitCodeOf, formatTokens, inputText, interrupted, jsonText, plainOutput, splitPath, subjectOf } from './format';
 import { asText, isDiffV2, taskMeta, type ToolCallContent, type ToolDiff, type ToolItem, type ToolKind } from './model';
 import { Blocks, formatDuration, isShortened, TaskStopButton, TimelineActionsContext, type ItemContext } from './parts';
 import type { TaskMeta } from './source';
+import { useItemOpen } from './view/openItems';
 
 const KIND_ICONS: Record<ToolKind, typeof Wrench> = {
   read: FileText,
@@ -120,11 +125,107 @@ function counts(changes: readonly Change[], open: boolean): { added: number; rem
 }
 
 export function StatusIcon({ kind, status }: { kind: ToolKind; status: string }) {
-  if (status === 'in_progress') return <LoaderCircle className="conv-kind-icon conv-spin" aria-hidden />;
+  if (status === 'in_progress') return <Spinner className="conv-kind-icon" />;
   if (status === 'failed') return <CircleX className="conv-kind-icon" aria-hidden />;
   if (status === 'cancelled') return <Ban className="conv-kind-icon" aria-hidden />;
   const Icon = KIND_ICONS[kind];
   return <Icon className="conv-kind-icon" aria-hidden />;
+}
+
+/** Bounds for linkifying file paths inside tool `<pre>` blocks. */
+const MAX_PRE_LINK_CHARS = 64_000;
+const MAX_PRE_LINK_LINES = 400;
+const MAX_PRE_LINKS_PER_LINE = 8;
+const MAX_PRE_LINKS_TOTAL = 200;
+
+type OpenFileWithCol = (path: string, line?: number, col?: number) => void;
+
+function openFileTarget(openFile: ItemContext['openFile'], target: MarkdownFileTarget): void {
+  if (!openFile) return;
+  const fn = openFile as OpenFileWithCol;
+  if (target.col !== undefined) fn(target.path, target.line, target.col);
+  else fn(target.path, target.line);
+}
+
+/** Linkifies file paths and compiler/stack-trace locations (`path:line:col`) in
+ * a `<pre className="conv-pre">` block, bounded for performance. */
+function LinkedPre({ text, className, ctx }: { text: string; className: string; ctx: ItemContext }) {
+  const content = useMemo<ReactNode>(() => {
+    if (!ctx.openFile || !text || (!text.includes('/') && !text.includes('.'))) return text;
+    const open = ctx.openFile;
+    const opts = { dir: ctx.base?.dir, home: ctx.base?.home, allowAbsolute: true };
+    const head = text.length > MAX_PRE_LINK_CHARS ? text.slice(0, MAX_PRE_LINK_CHARS) : text;
+    const tail = text.length > MAX_PRE_LINK_CHARS ? text.slice(MAX_PRE_LINK_CHARS) : '';
+    const lines = head.split('\n');
+    const out: ReactNode[] = [];
+    let totalLinks = 0;
+    let linkedAny = false;
+    let plainBuf = '';
+
+    const flushPlain = () => {
+      if (plainBuf) {
+        out.push(plainBuf);
+        plainBuf = '';
+      }
+    };
+
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li];
+      const suffix = li < lines.length - 1 ? '\n' : '';
+      if (li >= MAX_PRE_LINK_LINES || totalLinks >= MAX_PRE_LINKS_TOTAL || (!line.includes('/') && !line.includes('.'))) {
+        plainBuf += line + suffix;
+        continue;
+      }
+      const matches = findFilePaths(line, {
+        mode: 'output',
+        maxLinks: Math.min(MAX_PRE_LINKS_PER_LINE, MAX_PRE_LINKS_TOTAL - totalLinks),
+      });
+      if (!matches.length) {
+        plainBuf += line + suffix;
+        continue;
+      }
+      let cursor = 0;
+      for (let mi = 0; mi < matches.length; mi++) {
+        const m = matches[mi];
+        const resolved = resolveMarkdownFileHref(m.text, opts);
+        if (!resolved) continue;
+        const target: MarkdownFileTarget = {
+          ...resolved,
+          ...(resolved.line === undefined && m.line !== undefined ? { line: m.line } : {}),
+          ...(resolved.col === undefined && m.col !== undefined ? { col: m.col } : {}),
+        };
+        linkedAny = true;
+        totalLinks++;
+        if (m.start > cursor) plainBuf += line.slice(cursor, m.start);
+        flushPlain();
+        out.push(
+          <a
+            key={`${li}:${mi}`}
+            href="#"
+            className="conv-file-link"
+            title={formatPathLocation(target)}
+            data-file-path={target.path}
+            data-file-line={target.line}
+            data-file-col={target.col}
+            onClick={(e) => {
+              e.preventDefault();
+              openFileTarget(open, target);
+            }}
+          >
+            {m.text}
+          </a>,
+        );
+        cursor = m.end;
+      }
+      plainBuf += line.slice(cursor) + suffix;
+    }
+    if (!linkedAny) return text;
+    if (tail) plainBuf += tail;
+    flushPlain();
+    return out;
+  }, [text, ctx.openFile, ctx.base?.dir, ctx.base?.home]);
+
+  return <pre className={className}>{content}</pre>;
 }
 
 /** A path the call acts on: its name, and the directories above it apart,
@@ -142,31 +243,63 @@ export function PathButton({ path, line, ctx }: { path: string; line?: number | 
   );
   if (!ctx.openFile) {
     return (
-      <span className="conv-path" title={path}>
+      <span className="conv-path" title={path} data-file-path={path} data-file-line={line ?? undefined}>
         {body}
       </span>
     );
   }
   const open = ctx.openFile;
   return (
-    <button type="button" className="conv-path" title={t('conversation.tool.open', { path })} onClick={() => open(path, line ?? undefined)}>
+    <button
+      type="button"
+      className="conv-path"
+      title={t('conversation.tool.open', { path })}
+      data-file-path={path}
+      data-file-line={line ?? undefined}
+      onClick={() => open(path, line ?? undefined)}
+    >
       {body}
     </button>
   );
 }
 
-function DiffRows({ rows }: { rows: readonly DiffRow[] }) {
+/** The click on a diff's line that opens its file at that line: a line
+ * that knows where it is (data-line, and data-path when not the change's
+ * file), never while text of the diff is selected. */
+function lineOpener(path: string | undefined, ctx: ItemContext) {
+  const open = ctx.openFile;
+  if (!open) return undefined;
+  return (e: React.MouseEvent) => {
+    const el = (e.target as Element).closest<HTMLElement>('[data-line]');
+    const p = el?.dataset.path || path;
+    if (!el || !p || window.getSelection()?.toString()) return;
+    open(p, Number(el.dataset.line));
+  };
+}
+
+/** A line's place in its file, as the line's attributes. */
+const placed = (line: number | undefined, path?: string) =>
+  line ? { 'data-line': line, ...(path ? { 'data-path': path } : {}), title: t('conversation.diff.openLine', { line }) } : {};
+
+/** numbered: the rows are a whole file's (a new one), numbered from 1. */
+function DiffRows({ rows, path, ctx, numbered }: { rows: readonly DiffRow[]; path?: string; ctx: ItemContext; numbered?: boolean }) {
   const shown = rows.length > MAX_DIFF_ROWS ? rows.slice(0, MAX_DIFF_ROWS) : rows;
+  const onClick = numbered ? lineOpener(path, ctx) : undefined;
   return (
     <div className="conv-diff">
-      <div className="conv-diff-lines">
+      <div className={onClick ? 'conv-diff-lines linked' : 'conv-diff-lines'} onClick={onClick}>
         {shown.map((r, i) =>
           r.op === 'skip' ? (
             <div key={i} className="conv-dl skip">
               {t('conversation.diff.unchanged', { n: r.count })}
             </div>
           ) : (
-            <div key={i} className={`conv-dl ${r.op === '+' ? 'add' : r.op === '-' ? 'del' : 'ctx'}`} data-op={r.op}>
+            <div
+              key={i}
+              className={`conv-dl ${r.op === '+' ? 'add' : r.op === '-' ? 'del' : 'ctx'}`}
+              data-op={r.op}
+              {...(onClick ? placed(i + 1) : {})}
+            >
               {r.text || ' '}
             </div>
           ),
@@ -179,13 +312,15 @@ function DiffRows({ rows }: { rows: readonly DiffRow[] }) {
 
 const PATCH_OPS = { add: '+', del: '-', ctx: ' ', hunk: '', meta: '' } as const;
 
-function PatchRows({ patch }: { patch: Patch }) {
+function PatchRows({ patch, path, ctx }: { patch: Patch; path?: string; ctx: ItemContext }) {
   const shown = patch.lines.length > MAX_DIFF_ROWS ? patch.lines.slice(0, MAX_DIFF_ROWS) : patch.lines;
+  // Lines its hunks number open their file there.
+  const onClick = patch.lines.some((l) => l.line) ? lineOpener(path, ctx) : undefined;
   return (
     <div className="conv-diff">
-      <div className="conv-diff-lines">
+      <div className={onClick ? 'conv-diff-lines linked' : 'conv-diff-lines'} onClick={onClick}>
         {shown.map((l, i) => (
-          <div key={i} className={`conv-dl ${l.kind}`} data-op={PATCH_OPS[l.kind]}>
+          <div key={i} className={`conv-dl ${l.kind}`} data-op={PATCH_OPS[l.kind]} {...(onClick ? placed(l.line, l.path) : {})}>
             {(l.marked ? l.text.slice(1) : l.text) || ' '}
           </div>
         ))}
@@ -213,14 +348,14 @@ export function ChangeView({ change, header, ctx }: { change: Change; header: bo
   return (
     <div className="conv-change">
       {head}
-      {change.type === 'patch' ? <PatchRows patch={change.patch} /> : <TextChange change={change} />}
+      {change.type === 'patch' ? <PatchRows patch={change.patch} path={change.path} ctx={ctx} /> : <TextChange change={change} ctx={ctx} />}
     </div>
   );
 }
 
 /** A text diff: a new file whole, else its changes with the lines around
  * them. */
-function TextChange({ change }: { change: TextDiff }) {
+function TextChange({ change, ctx }: { change: TextDiff; ctx: ItemContext }) {
   const created = change.oldText === null;
   const diff = useMemo(() => textDiff(change), [change]);
   const rows = useMemo(() => (created ? diff.lines : hunks(diff.lines)), [diff, created]);
@@ -228,7 +363,11 @@ function TextChange({ change }: { change: TextDiff }) {
     <>
       {created && <div className="conv-note">{t('conversation.diff.newFile')}</div>}
       {!diff.exact && <div className="conv-note">{t('conversation.diff.notCompared')}</div>}
-      {rows.length ? <DiffRows rows={rows} /> : <div className="conv-note">{t('conversation.diff.noChanges')}</div>}
+      {rows.length ? (
+        <DiffRows rows={rows} path={change.path} ctx={ctx} numbered={created} />
+      ) : (
+        <div className="conv-note">{t('conversation.diff.noChanges')}</div>
+      )}
     </>
   );
 }
@@ -246,14 +385,15 @@ export function Results({ content, kind, ctx }: { content: readonly ToolCallCont
   const out: ReactNode[] = [];
   if (text.trim()) {
     if (PROSE.has(kind))
-      out.push(
-        <Markdown key="md" text={text} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-tool-md" />,
-      );
+      out.push(<Markdown key="md" text={text} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-tool-md" />);
     else
       out.push(
-        <pre key="pre" className={kind === 'execute' ? 'conv-pre conv-term' : 'conv-pre'}>
-          {kind === 'execute' ? plainOutput(text) : text}
-        </pre>,
+        <LinkedPre
+          key="pre"
+          text={kind === 'execute' ? plainOutput(text) : text}
+          className={kind === 'execute' ? 'conv-pre conv-term' : 'conv-pre'}
+          ctx={ctx}
+        />,
       );
   }
   out.push(<Blocks key="blocks" blocks={blocks} ctx={ctx} />);
@@ -308,7 +448,11 @@ function ToolTaskControls({
   if (!isBg && !tm?.lastTool && !durationMs && !tokens && !stoppable) return null;
   return (
     <>
-      {isBg && <span className="conv-badge conv-bg-badge">{t('conversation.task.background')}</span>}
+      {isBg && (
+        <Badge tone="accent" data-badge="background">
+          {t('conversation.task.background')}
+        </Badge>
+      )}
       {status === 'in_progress' && tm?.lastTool && (
         <span className="conv-task-live">{t('conversation.task.runningTool', { tool: tm.lastTool })}</span>
       )}
@@ -321,8 +465,44 @@ function ToolTaskControls({
   );
 }
 
+/** Builds the copyable text for a tool call lazily on click: output first,
+ * else diff/patch, summary/error, plan/prompt/command, or JSON input. */
+function buildToolCopyText(
+  item: ToolItem,
+  kind: ToolKind,
+  changes: readonly Change[],
+  results: readonly ToolCallContent[],
+  command: string | undefined,
+  prompt: string | undefined,
+  plan: string | undefined,
+  summary: string | undefined,
+  error: string | undefined,
+): string {
+  const blocks = results.flatMap((c) => (c.type === 'content' ? [c.content] : []));
+  const rawText = blocks.flatMap((b) => (b.type === 'text' ? (asText(b.text) ?? []) : [])).join('\n');
+  const outText = kind === 'execute' ? plainOutput(rawText) : rawText;
+  if (outText.trim()) return outText;
+  if (changes.length > 0) {
+    const parts = changes
+      .map((c) => {
+        if (c.type === 'patch') return c.patch.lines.map((l) => l.text).join('\n');
+        if (c.type === 'list') return c.changes.map((x) => `${x.operation} ${x.path}`).join('\n');
+        return c.newText;
+      })
+      .filter((s) => s.trim().length > 0);
+    if (parts.length) return parts.join('\n\n');
+  }
+  if (summary?.trim()) return summary;
+  if (error?.trim()) return error;
+  if (plan?.trim()) return plan;
+  if (prompt?.trim()) return prompt;
+  if (command?.trim()) return command;
+  if (item.rawInput !== undefined) return jsonText(item.rawInput);
+  return '';
+}
+
 export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useItemOpen(item.id);
   const kind: ToolKind = item.toolKind ?? 'other';
   const status = item.status ?? 'pending';
   const changes = useMemo(() => item.content.filter(isDiff).map(readDiff), [item.content]);
@@ -403,6 +583,10 @@ export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }
     </>
   );
 
+  const canCopy =
+    results.length > 0 || changes.length > 0 || !!command || !!prompt || !!plan || item.rawInput !== undefined || hasSummary || hasError;
+  const getCopyText = () => buildToolCopyText(item, kind, changes, results, command, prompt, plan, tm?.summary, tm?.error);
+
   return (
     <div className="conv-item conv-quiet conv-tool" data-item={item.id} data-kind={kind} data-status={status} tabIndex={-1}>
       <div className="conv-row">
@@ -419,12 +603,13 @@ export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }
           <PathButton key={i} path={l.path} line={l.line} ctx={ctx} />
         ))}
         {paths.length > shownPaths.length && <span className="conv-more">+{paths.length - shownPaths.length}</span>}
-        {(meta.length > 0 || watchTask) && (
+        {(meta.length > 0 || watchTask || canCopy) && (
           <span className="conv-meta">
             {watchTask && (
               <ToolTaskControls toolCallId={rawToolCallId} tm={tm} status={status} label={subject ?? label} agent={ctx.agent} />
             )}
             {meta}
+            {canCopy && <CopyButton text={getCopyText} label={t('conversation.copyTool')} className="conv-user-action conv-tool-copy" />}
           </span>
         )}
       </div>
@@ -436,7 +621,7 @@ export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }
               <div className="conv-prompt">{prompt}</div>
             </Section>
           )}
-          {plan && <Markdown text={plan} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-tool-md" />}
+          {plan && <Markdown text={plan} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-tool-md" />}
           {rawInput && (
             <Section title={t('conversation.tool.input')}>
               <pre className="conv-pre">{rawInput}</pre>
@@ -455,7 +640,7 @@ export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }
             ))}
           {hasSummary && (
             <Section title={t('conversation.tool.result')}>
-              <Markdown text={tm!.summary!} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-md conv-tool-md" />
+              <Markdown text={tm!.summary!} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-tool-md" />
             </Section>
           )}
           {hasError && <div className="conv-ask-error">{tm!.error}</div>}

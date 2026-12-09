@@ -1,4 +1,5 @@
 import { createRoot } from 'react-dom/client';
+import './desktopHosts';
 import { App } from './App';
 import { requestNotifyPermission } from './notify';
 import './tokens.css';
@@ -10,7 +11,7 @@ import { useStore } from './state/store';
 import { APP_SLUG } from './brand';
 import { initAppearance } from './appearance';
 import { applyTitlebar } from './desktop';
-import { desktopShell } from './shell';
+import { hostCaps } from './host';
 import { initGuiAuto } from './gui/auto';
 import { initUpdateCheck } from './update';
 import { parseGuiPath, useGui } from './gui/state';
@@ -22,7 +23,11 @@ import { refuseStrayFileDrops } from './drop';
 import { useFrames } from './codeFrames';
 import { actions } from './actions';
 import { guardImeKeys } from './ime';
+import { containSelections } from './selectionScope';
 import { startBootstrap } from './bootstrap';
+import { initLongTaskObserver, pageUsage, renderMetrics, resetPerfMetrics, startFrameCollector } from './perf';
+
+initLongTaskObserver();
 
 // Debug handle for the browser console (also used by end-to-end tests).
 (window as unknown as Record<string, unknown>)[`__${APP_SLUG}`] = {
@@ -33,11 +38,18 @@ import { startBootstrap } from './bootstrap';
   gui: useGui,
   frames: useFrames,
   actions,
+  perf: {
+    snapshot: renderMetrics,
+    pageUsage,
+    reset: resetPerfMetrics,
+    startFrames: startFrameCollector,
+  },
 };
 
 initAppearance();
 refuseStrayFileDrops();
 guardImeKeys();
+containSelections();
 // A browser window showing one program window (see gui/), or a detached tab
 // window showing only the tab's core panes (see detachedWindow.ts).
 const guiPage = parseGuiPath(location.pathname);
@@ -70,8 +82,8 @@ if (guiPage) {
   initUpdateCheck();
   void settings.then(() => {
     createRoot(document.getElementById('root')!).render(<App />);
-    // Notification permission needs a user gesture (browsers only; Electron uses native notifications).
-    if (!desktopShell?.notifications) window.addEventListener('pointerdown', () => void requestNotifyPermission(), { once: true });
+    // The page's Notification permission needs a user gesture (windows without the shell's notification port).
+    if (!hostCaps().notifications) window.addEventListener('pointerdown', () => void requestNotifyPermission(), { once: true });
   });
   // Input tells the hub which page is in use (it plays the sounds), and
   // lets the page start audio.

@@ -1,0 +1,8 @@
+node_modules
+.wrangler
+dist
+web
+pnpm-lock.yaml
+wrangler.local.toml
+*.sqlite
+*.db

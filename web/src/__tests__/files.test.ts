@@ -6,7 +6,7 @@
 // view-only pages.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
@@ -25,6 +25,8 @@ import {
   crumbs,
   excluded,
   filterHighlight,
+  flushKeptTrees,
+  forgetPageTreeMemory,
   fromSettings,
   getScrollMemory,
   poll,
@@ -33,6 +35,7 @@ import {
   setFilter,
   setFilterRegex,
   setHidden,
+  setScrollMemory,
   showRoot,
   shownDirs,
   sortEntries,
@@ -41,19 +44,38 @@ import {
   useTree,
   MAX_EXPANDED,
   MAX_POLLED,
+  MAX_TREE_MEMORY,
   type SortOrder,
   type TreeState,
 } from '../plugins/files/tree';
 import { useSettings } from '../settings';
-import { badName, fileMenuEntries, menuFor, revealInExplorer, trash } from '../plugins/files/ops';
+import { readPersistent } from '../lib/persistentState';
+import {
+  badName,
+  busy,
+  BUSY_AFTER_MS,
+  copyInto,
+  fileMenuEntries,
+  menuFor,
+  moveInto,
+  openFileMenu,
+  openFolderInExplorer,
+  rename,
+  revealInExplorer,
+  trash,
+} from '../plugins/files/ops';
+import { movedTo, resetMoves, sameFile } from '../plugins/files/moved';
 import { registerQuickDiff } from '../plugins/files/quickDiff';
 import { actions } from '../actions';
 import { definePlugins } from '../plugins/registry';
 import { filesPlugin } from '../plugins/files';
 import { MAX_BACKOFF_MS, startPolling } from '../plugins/files/poller';
+import { closeProperties, selectionText } from '../plugins/files/properties';
 import { decorationsOf, registerFileDecorations } from '../plugins/files/decorations';
+import { watchMessage } from '../plugins/files/gone';
 import { FakeHub, settle } from './fakeTerms';
 import type { RemoteStat } from '../lib/files';
+import { inPanel } from './inPanel';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 // The explorer is on (Reveal in Explorer asks).
@@ -100,10 +122,9 @@ function stubFetch() {
       const p = url.searchParams.get('path')!;
       const gate = held.get(p);
       if (gate) await gate;
-      if (failList.has(p)) return json({ error: 'input/output error' }, 404);
+      if (failList.has(p)) return json({ error: 'io', message: 'input/output error' }, 500);
       if (!tree[p]) return json({ error: 'no such directory' }, 404);
-      // An empty directory's entries came as null.
-      return json({ dir: { name: p, path: p, is_dir: true }, entries: tree[p].length ? tree[p] : null });
+      return json({ dir: { name: p, path: p, is_dir: true }, entries: tree[p] });
     }
     if (url.pathname === '/api/m/m/p/files/stat') {
       return json({
@@ -161,6 +182,72 @@ const changes = () =>
   calls.filter((c) => c.method === 'POST' && !c.url.endsWith('/stat')).map((c) => [c.url.replace('/api/m/m/p/files/', ''), c.body]);
 const lists = (p?: string) =>
   calls.filter((c) => c.url.startsWith('/api/m/m/list') && (!p || c.url.endsWith(new URLSearchParams({ path: p }).toString()))).length;
+
+describe('a long change', () => {
+  it('says that it runs once it ran a second, until it ends', async () => {
+    vi.useFakeTimers();
+    try {
+      useStore.setState({ toasts: [] });
+      let end!: () => void;
+      const done = busy(
+        () => 'Copying x…',
+        () => new Promise<void>((r) => (end = r)),
+      );
+      await vi.advanceTimersByTimeAsync(BUSY_AFTER_MS - 1);
+      expect(useStore.getState().toasts).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(useStore.getState().toasts.map((x) => x.msg)).toEqual(['Copying x…']);
+      end();
+      await done;
+      expect(useStore.getState().toasts).toEqual([]);
+      // A quick one says nothing.
+      await busy(
+        () => 'quick',
+        async () => {},
+      );
+      await vi.advanceTimersByTimeAsync(BUSY_AFTER_MS * 2);
+      expect(useStore.getState().toasts).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it('offers Cancel on cancellable busy toasts and aborts copy without an error toast', async () => {
+    vi.useFakeTimers();
+    try {
+      useStore.setState({ toasts: [] });
+      let gotSignal: AbortSignal | undefined;
+      vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
+        // Whether the name is taken there: it is not.
+        if (input.endsWith('/stat'))
+          return new Response(JSON.stringify({ entries: [] }), { headers: { 'Content-Type': 'application/json' } });
+        gotSignal = init?.signal ?? undefined;
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+        });
+      });
+      const done = copyInto('m', ['/a/big'], '/b');
+      await vi.advanceTimersByTimeAsync(BUSY_AFTER_MS);
+      const toast = useStore.getState().toasts[0];
+      expect(toast?.action?.label).toBe(t('files.busy.cancel'));
+      toast!.action!.run();
+      await done;
+      expect(gotSignal?.aborted).toBe(true);
+      expect(useStore.getState().toasts).toEqual([]);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
+
+  it('openFolderInExplorer opens the folder directly as root, not its parent', () => {
+    useTree.setState({ m: 'm', root: '/other', follow: true, dirs: {}, expanded: {} });
+    openFolderInExplorer('m', '/home/u/.veldr/collab-config');
+    expect(useTree.getState().root).toBe('/home/u/.veldr/collab-config');
+    expect(useTree.getState().follow).toBe(false);
+  });
+});
 
 describe('file tree rows', () => {
   const state = (over: Partial<TreeState>): TreeState => ({
@@ -436,6 +523,7 @@ describe('FilesPanel', () => {
     held = new Map();
     answers = {};
     calls.length = 0;
+    resetMoves();
     stubFetch();
     hub = new FakeHub();
     hub.machine('m', [FakeHub.term('p1', { cwd: '/home/u/src' })], {
@@ -469,7 +557,7 @@ describe('FilesPanel', () => {
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
-    await act(async () => root.render(createElement(FilesPanel)));
+    await act(async () => root.render(inPanel(FilesPanel)));
     await flush();
   });
   afterEach(async () => {
@@ -582,6 +670,13 @@ describe('FilesPanel', () => {
     expect(changes()[3]).toEqual(['remove', { paths: ['/home/u/src/main.go'] }]);
   });
 
+  it("says in a row's tooltip what it takes, which a viewer is not told", async () => {
+    expect(row('/home/u/src/main.go').title).toBe(t('files.fileHint', { path: '/home/u/src/main.go' }));
+    expect(row('/home/u/src/lib').title).toBe(t('files.folderHint', { path: '/home/u/src/lib' }));
+    await act(async () => useStore.getState().setViewOnly(true));
+    expect(row('/home/u/src/main.go').title).toBe('/home/u/src/main.go');
+  });
+
   it('offers no changes when view only', async () => {
     useStore.getState().setViewOnly(true);
     const labels = menuFor('m', ['/home/u/src/main.go'], () => false)
@@ -653,7 +748,7 @@ describe('FilesPanel', () => {
   });
 
   it('says nothing of a listing that failed once, and why one failed again or left nothing to show', async () => {
-    const note = () => host.querySelector('.files-note.error')?.textContent;
+    const note = () => host.querySelector('[role="alert"] .ui-error-body')?.textContent;
     await act(async () => poll());
     await flush();
     // The root changes (an archive unpacked into it) and its listing fails
@@ -668,7 +763,7 @@ describe('FilesPanel', () => {
     await act(async () => poll());
     await flush();
     expect(rows()).toContain('/home/u/src/main.go');
-    expect(note()).toBe('input/output error');
+    expect(note()).toBe(t('error.io'));
     // Once it answers, the error goes: the folder unchanged since is listed
     // again, as a failed listing forgot its time.
     failList.clear();
@@ -697,7 +792,7 @@ describe('FilesPanel', () => {
     await act(async () => poll());
     await flush();
     expect(rows()).toEqual(['/home/u/src/lib', '/home/u/src/lib/a.go', '/home/u/src/lib/b.go', '/home/u/src/main.go']);
-    // Emptied (its entries come as null), then filled again: still polled.
+    // Emptied, then filled again: still polled.
     tree['/home/u/src/lib'] = [];
     mtimes['/home/u/src/lib'] = 2;
     await act(async () => poll());
@@ -786,6 +881,42 @@ describe('FilesPanel', () => {
       for (const l of ['files.quickLook', 'files.openInTerminal', 'files.rename'] as const) expect(labels).not.toContain(t(l));
     } finally {
       open.mockRestore();
+    }
+  });
+
+  it('counts the rows selected under the tree once there are several, and shows their Properties', async () => {
+    const status = () => host.querySelector<HTMLElement>('.files-status');
+    expect(status()).toBeNull();
+    await act(async () => useTree.setState({ selection: ['/home/u/src/main.go'] }));
+    expect(status()).toBeNull();
+    // lib/a.go is in a collapsed folder: not shown, not counted.
+    await act(async () => useTree.setState({ selection: ['/home/u/src/main.go', '/home/u/src/lib', '/home/u/src/lib/a.go'] }));
+    expect(status()?.getAttribute('role')).toBe('status');
+    expect(status()?.textContent).toBe(selectionText({ files: 1, folders: 1 }));
+    answers.usage = (b) => ({
+      status: 200,
+      json: {
+        items: (b as { paths: string[] }).paths.map((path) => ({ path, exists: true, size: 1, mtime: 1 })),
+        files: 3,
+        dirs: 1,
+        links: 0,
+        others: 0,
+        size: 3,
+        disk: 0,
+        skipped: 0,
+        unreadable: 0,
+      },
+    });
+    try {
+      await act(async () =>
+        status()!
+          .querySelector<HTMLButtonElement>(`button[aria-label="${t('files.properties')}"]`)!
+          .click(),
+      );
+      await flush();
+      expect(changes().at(-1)).toEqual(['usage', { paths: ['/home/u/src/main.go', '/home/u/src/lib'] }]);
+    } finally {
+      closeProperties();
     }
   });
 
@@ -899,6 +1030,58 @@ describe('FilesPanel', () => {
     expect(useTree.getState()).toMatchObject({ cursor: '/home/u/src/lib/b.go', selection: ['/home/u/src/lib/b.go'] });
   });
 
+  it('clears the selection with Escape after the clipboard and the filter, and with a click on empty space', async () => {
+    await act(async () => row('/home/u/src/lib').click());
+    await flush();
+    await key('a', { metaKey: true, ctrlKey: false });
+    await key('a', { ctrlKey: true, metaKey: false });
+    await act(async () => useTree.setState({ clipboard: { m: 'm', paths: ['/home/u/src/main.go'], cut: false } }));
+    await key('Escape');
+    expect(useTree.getState().clipboard).toBeUndefined();
+    expect(useTree.getState().selection).toHaveLength(4);
+    await key('Escape');
+    expect(useTree.getState().selection).toEqual([]);
+    // The keyboard stays on its row.
+    expect(useTree.getState().cursor).toBeDefined();
+    // Ctrl+Space adds the keyboard's row, and takes it out again.
+    await key(' ', { ctrlKey: true });
+    expect(useTree.getState().selection).toEqual([useTree.getState().cursor]);
+    await act(async () =>
+      row('/home/u/src/main.go').dispatchEvent(new MouseEvent('click', { bubbles: true, metaKey: true, ctrlKey: true })),
+    );
+    expect(useTree.getState().selection.length).toBeGreaterThan(0);
+    await act(async () => treeEl().dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(useTree.getState().selection).toEqual([]);
+  });
+
+  it('selects the rows a band dragged from empty space covers, and Escape puts the selection back', async () => {
+    await act(async () => row('/home/u/src/lib').click());
+    await flush();
+    const el = treeEl();
+    Object.defineProperty(el, 'clientWidth', { value: 300, configurable: true });
+    Object.defineProperty(el, 'clientHeight', { value: 600, configurable: true });
+    const height = Number.parseFloat(row('/home/u/src/lib').style.height);
+    const at = (type: string, target: EventTarget, y: number) =>
+      act(
+        async () =>
+          void target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: 150, clientY: y })),
+      );
+    const shown = rows();
+    // From below the last row up into the second one.
+    await at('pointerdown', el, shown.length * height + 30);
+    await at('pointermove', window, height * 1.5);
+    expect(useTree.getState().selection).toEqual(shown.slice(1));
+    expect(host.querySelector('.ui-marquee')).not.toBeNull();
+    await act(async () => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    expect(useTree.getState().selection).toEqual(['/home/u/src/lib']);
+    expect(host.querySelector('.ui-marquee')).toBeNull();
+    // A press on a row drags the row, not a band.
+    await at('pointerdown', row('/home/u/src/main.go'), 5);
+    await at('pointermove', window, 80);
+    await at('pointerup', window, 80);
+    expect(useTree.getState().selection).toEqual(['/home/u/src/lib']);
+  });
+
   it('keeps a cut on the clipboard until it is moved', async () => {
     const main = '/home/u/src/main.go';
     await key('End');
@@ -916,6 +1099,159 @@ describe('FilesPanel', () => {
     await act(async () => treeEl().dispatchEvent(new Event('paste', { bubbles: true, cancelable: true })));
     await flush();
     expect(useTree.getState().clipboard).toEqual({ m: 'm', paths: ['/home/u/src/.hidden'], cut: true });
+  });
+
+  /** The editors' and previews' paths in m's layout, by pane. */
+  const shownPaths = () =>
+    Object.fromEntries(
+      hub.model
+        .layout('m')!
+        .workspaces[0].tabs.map((tb) => tb.root as { view?: { id: string; path?: string }; preview?: { id: string; path: string } })
+        .flatMap((r) => (r.view?.path ? [[r.view.id, r.view.path]] : r.preview ? [[r.preview.id, r.preview.path]] : [])),
+    );
+  const openViews = async () => {
+    hub.model.mutate('m', (l) => ({
+      ...l,
+      workspaces: [
+        {
+          ...l.workspaces[0],
+          tabs: [
+            l.workspaces[0].tabs[0],
+            { root: { view: { id: 'ed1', plugin: 'files', kind: 'editor', path: '/home/u/src/main.go' } }, focused: 'view:ed1' },
+            { root: { view: { id: 'ed2', plugin: 'files', kind: 'editor', path: '/home/u/src/lib/a.go' } }, focused: 'view:ed2' },
+            { root: { preview: { id: 'pv1', path: '/home/u/src/lib/b.go' } }, focused: 'preview:pv1' },
+            {
+              root: { view: { id: 'db1', plugin: 'databases', kind: 'explorer', source: 'sqlite', path: '/home/u/src/lib/c.db' } },
+              focused: 'view:db1',
+            },
+            {
+              root: { view: { id: 'cmp1', plugin: 'files', kind: 'compare', left: '/home/u/src/main.go', right: '/home/u/src/lib/a.go' } },
+              focused: 'view:cmp1',
+            },
+          ],
+        },
+      ],
+    }));
+    await flush();
+  };
+  const lastToast = () => useStore.getState().toasts.at(-1);
+
+  it('moves the editors and previews of a renamed or moved file along, and offers to undo it', async () => {
+    await openViews();
+    useStore.setState({ toasts: [] });
+    await act(async () => rename('m', '/home/u/src/main.go', 'app.go'));
+    await flush();
+    expect(shownPaths()).toMatchObject({ ed1: '/home/u/src/app.go', ed2: '/home/u/src/lib/a.go' });
+    // Two files compared: the side of the file renamed goes along.
+    const compared = () => (hub.model.layout('m')!.workspaces[0].tabs.at(-1)!.root as { view: { left: string; right: string } }).view;
+    expect(compared()).toMatchObject({ left: '/home/u/src/app.go', right: '/home/u/src/lib/a.go' });
+    // Text an editor kept for the old path is its own still (the pane's save writes the new one).
+    expect(movedTo('m', '/home/u/src/main.go')).toBe('/home/u/src/app.go');
+    expect(sameFile('m', '/home/u/src/main.go', '/home/u/src/app.go')).toBe(true);
+    expect(lastToast()?.msg).toBe(t('files.renamed', { from: 'main.go', to: 'app.go' }));
+    await act(async () => lastToast()!.action!.run());
+    await flush();
+    expect(changes().at(-1)).toEqual(['rename', { path: '/home/u/src/app.go', to: '/home/u/src/main.go' }]);
+    expect(shownPaths().ed1).toBe('/home/u/src/main.go');
+
+    // A folder moved: what is open below it moves too; Undo moves it back.
+    answers.move = () => ({ status: 200, json: { paths: ['/home/u/lib'] } });
+    await act(async () => moveInto('m', ['/home/u/src/lib'], '/home/u'));
+    await flush();
+    // A SQLite file's pane of the database viewer moves too.
+    expect(shownPaths()).toMatchObject({ ed2: '/home/u/lib/a.go', pv1: '/home/u/lib/b.go', db1: '/home/u/lib/c.db' });
+    expect(compared().right).toBe('/home/u/lib/a.go');
+    expect(lastToast()?.msg).toBe(t('files.moved', { what: 'lib', dir: 'u' }));
+    await act(async () => lastToast()!.action!.run());
+    await flush();
+    expect(changes().at(-1)).toEqual(['rename', { path: '/home/u/lib', to: '/home/u/src/lib' }]);
+    expect(shownPaths()).toMatchObject({ ed2: '/home/u/src/lib/a.go', pv1: '/home/u/src/lib/b.go', db1: '/home/u/src/lib/c.db' });
+  });
+
+  it('offers to put back what it moved to the trash, also with a node that has no untrash', async () => {
+    useStore.setState({ toasts: [] });
+    const inTrash = '/home/u/.local/share/Trash/files/main.go';
+    answers.trash = () => ({ status: 200, json: { paths: [inTrash] } });
+    await act(async () => trash('m', ['/home/u/src/main.go']));
+    await flush();
+    expect(lastToast()?.msg).toBe(t('files.trashed', { what: 'main.go' }));
+    await act(async () => lastToast()!.action!.run());
+    await flush();
+    expect(changes().at(-1)).toEqual(['untrash', { paths: [inTrash], dests: ['/home/u/src/main.go'] }]);
+    // A node of an earlier release: moved back by name.
+    answers.untrash = () => ({ status: 400, json: { error: 'outdated', message: 'old node' } });
+    await act(async () => trash('m', ['/home/u/src/main.go']));
+    await flush();
+    await act(async () => lastToast()!.action!.run());
+    await flush();
+    expect(changes().slice(-2)).toEqual([
+      ['untrash', { paths: [inTrash], dests: ['/home/u/src/main.go'] }],
+      ['rename', { path: inTrash, to: '/home/u/src/main.go' }],
+    ]);
+    // An Undo that fails says so.
+    answers.untrash = () => ({ status: 409, json: { error: 'exists', message: 'taken' } });
+    await act(async () => trash('m', ['/home/u/src/main.go']));
+    await flush();
+    await act(async () => lastToast()!.action!.run());
+    await flush();
+    expect(lastToast()?.kind).toBe('error');
+  });
+
+  it('duplicates a row, copies its name, cancels a cut, and offers the root’s path and download on the background', async () => {
+    const labels = (entries: ReturnType<typeof menuFor>) => entries.filter(isItem).map((e) => e.label);
+    const main = '/home/u/src/main.go';
+    const item = (entries: ReturnType<typeof menuFor>, label: string) => entries.filter(isItem).find((e) => e.label === label)!;
+    let menu = menuFor('m', [main], () => false);
+    await act(async () => item(menu, t('files.duplicate')).run!());
+    await flush();
+    expect(changes().at(-1)).toEqual(['copy', { paths: [main], dir: '/home/u/src' }]);
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    await act(async () => item(menu, t('files.copyName')).run!());
+    expect(writeText).toHaveBeenCalledWith('main.go');
+    useTree.setState({ clipboard: { m: 'm', paths: [main], cut: true } });
+    menu = menuFor('m', [main], () => false);
+    await act(async () => item(menu, t('files.cancelCut')).run!());
+    expect(useTree.getState().clipboard).toBeUndefined();
+    const background = menuFor('m', [], () => true);
+    expect(labels(background)).toEqual(expect.arrayContaining([t('files.copyPath'), t('files.downloadFolder')]));
+    await act(async () => item(background, t('files.copyPath')).run!());
+    expect(writeText).toHaveBeenLastCalledWith('/home/u/src');
+  });
+
+  it("offers an open file's actions on its tab, its pane's header and its media", async () => {
+    await openViews();
+    const labels = (entries: ReturnType<typeof openFileMenu>) => entries.filter(isItem).map((e) => e.label);
+    const menu = filesPlugin.paneViews!.editor.menu!('m', { id: 'ed1', plugin: 'files', kind: 'editor', path: '/home/u/src/main.go' });
+    expect(labels(menu)).toEqual([
+      t('files.openInTerminal'),
+      t('files.revealInExplorer'),
+      t('files.copyPath'),
+      t('files.copyRelativePath'),
+      t('files.download'),
+      t('files.renameFile'),
+      t('files.properties'),
+    ]);
+    // Copy Relative Path counts from the explorer's root (or a workspace's folder) that holds the file.
+    const writeText = vi.fn(async () => {});
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } });
+    await act(async () => menu.filter(isItem).find((e) => e.label === t('files.copyRelativePath'))!.run!());
+    expect(writeText).toHaveBeenCalledWith('main.go');
+    expect(lastToast()?.msg).toBe(t('ui.copied'));
+    // Outside every such folder there is no relative path.
+    expect(labels(openFileMenu('m', '/etc/hosts'))).not.toContain(t('files.copyRelativePath'));
+    // Rename File… names it in the explorer's tree.
+    await act(async () => menu.filter(isItem).find((e) => e.label === t('files.renameFile'))!.run!());
+    expect(useTree.getState().edit).toEqual({ kind: 'rename', path: '/home/u/src/main.go' });
+    // View only: nothing that changes or runs anything.
+    useStore.getState().setViewOnly(true);
+    expect(labels(openFileMenu('m', '/home/u/src/main.go'))).toEqual([
+      t('files.revealInExplorer'),
+      t('files.copyPath'),
+      t('files.copyRelativePath'),
+      t('files.download'),
+      t('files.properties'),
+    ]);
   });
 
   it('auto-reveals, highlights and scrolls to the active editor file within the root', async () => {
@@ -1000,7 +1336,7 @@ describe('FilesPanel', () => {
     // 1) Unmount and remount on the same root (e.g. panel switch or pane-mounted explorer tab switch).
     await act(async () => root.unmount());
     root = createRoot(host);
-    await act(async () => root.render(createElement(FilesPanel)));
+    await act(async () => root.render(inPanel(FilesPanel)));
     await flush();
     expect(useTree.getState()).toMatchObject({
       expanded: { '/home/u/src/lib': true },
@@ -1027,6 +1363,47 @@ describe('FilesPanel', () => {
       filter: 'f2',
     });
     expect(treeEl().scrollTop).toBe(180);
+  });
+
+  it('keeps the expanded folders and the scroll of each root across a reload, without the folders that went', async () => {
+    tree['/home/u/src'] = [d('lib'), d('old'), f('main.go')];
+    tree['/home/u/src/old'] = [f('x.txt')];
+    await act(async () => showRoot('m', '/home/u'));
+    await act(async () => showRoot('m', '/home/u/src'));
+    await flush();
+    await act(async () => row('/home/u/src/lib').click());
+    await act(async () => row('/home/u/src/old').click());
+    await flush();
+    setScrollMemory('m', '/home/u/src', 42);
+    flushKeptTrees();
+    const keptOf = (k: string) =>
+      new Map(readPersistent<Array<[string, { expanded: string[]; scrollTop: number }]>>('files.tree', [])).get(k);
+    expect(keptOf('m\u0000/home/u/src')).toEqual({ expanded: ['/home/u/src/lib', '/home/u/src/old'], scrollTop: 42 });
+    // Another root shown, then the page reloads, and old is gone meanwhile.
+    await act(async () => showRoot('m', '/home/u'));
+    await act(async () => root.unmount());
+    forgetPageTreeMemory();
+    delete tree['/home/u/src/old'];
+    tree['/home/u/src'] = [d('lib'), f('main.go')];
+    useTree.setState({ m: 'n', root: '/elsewhere', expanded: {}, dirs: {}, mtimes: {}, selection: [], cursor: undefined });
+    root = createRoot(host);
+    await act(async () => root.render(inPanel(FilesPanel)));
+    await act(async () => showRoot('m', '/home/u/src'));
+    await flush();
+    await flush();
+    expect(useTree.getState().expanded).toEqual({ '/home/u/src/lib': true });
+    expect(rows()).toEqual(['/home/u/src/lib', '/home/u/src/lib/a.go', '/home/u/src/lib/b.go', '/home/u/src/main.go']);
+    expect(getScrollMemory('m', '/home/u/src')).toBe(42);
+    flushKeptTrees();
+    expect(keptOf('m\u0000/home/u/src')?.expanded).toEqual(['/home/u/src/lib']);
+    // At most MAX_TREE_MEMORY roots are kept, the oldest shown going first.
+    for (let i = 0; i < MAX_TREE_MEMORY; i++) await act(async () => showRoot('m', `/r${i}`));
+    flushKeptTrees();
+    const roots = readPersistent<Array<[string, unknown]>>('files.tree', []).map(([k]) => k);
+    expect(roots).toHaveLength(MAX_TREE_MEMORY);
+    expect(roots).not.toContain('m\u0000/home/u');
+    // The root shown is kept once it changes or another is shown.
+    expect(roots.slice(-2)).toEqual([`m\u0000/r${MAX_TREE_MEMORY - 3}`, `m\u0000/r${MAX_TREE_MEMORY - 2}`]);
   });
 
   it('remembers where the user scrolled a directory, not where the browser clamped it under the next one', async () => {
@@ -1187,7 +1564,7 @@ describe('FilesPanel', () => {
     answers.find = () => ({ status: 503, json: { error: 'offline', message: 'raw server offline prose' } });
     await act(async () => setFilter('main'));
     await vi.waitFor(() => {
-      expect(host.querySelector('.files-note.error')?.textContent).toBe(t('files.error.offline'));
+      expect(host.querySelector('[role="alert"] .ui-error-body')?.textContent).toBe(t('files.error.offline'));
     });
     expect(host.textContent).not.toContain('raw server offline prose');
 
@@ -1199,7 +1576,7 @@ describe('FilesPanel', () => {
       setFilter('(?=main)');
     });
     await vi.waitFor(() => {
-      expect(host.querySelector('.files-note.error')?.textContent).toBe(t('files.error.bad_regex'));
+      expect(host.querySelector('[role="alert"] .ui-error-body')?.textContent).toBe(t('files.error.bad_regex'));
     });
     expect(rows()).toEqual([]);
 
@@ -1217,5 +1594,61 @@ describe('FilesPanel', () => {
     expect(libRow?.expanded).toBe(false);
 
     await act(async () => setFilter(''));
+  });
+
+  it('auto-refreshes after FilesPanel remounts following while-closed disk changes, updates active filterSearch, and clears deleted root ghost rows', async () => {
+    // Seed initial mtime for /home/u/src via initial watch snapshot.
+    act(() => {
+      watchMessage('m', { t: 'watch', path: '/home/u/src', state: 'watching' });
+      watchMessage('m', { t: 'change', path: '/home/u/src', exists: true, size: 64, mtime: 1, rev: 0 });
+    });
+    await flush();
+    expect(useTree.getState().mtimes['/home/u/src']).toBe(1);
+
+    // 1. Close FilesPanel, add a file on disk (mtime advances to 2), and reopen FilesPanel.
+    await act(async () => root.unmount());
+    tree['/home/u/src'] = [...tree['/home/u/src'], f('added_while_closed.go')];
+    mtimes['/home/u/src'] = 2;
+    root = createRoot(host);
+    await act(async () => root.render(inPanel(FilesPanel)));
+    act(() => {
+      watchMessage('m', { t: 'watch', path: '/home/u/src', state: 'watching' });
+      watchMessage('m', { t: 'change', path: '/home/u/src', exists: true, size: 96, mtime: 2, rev: 0 });
+    });
+    await vi.waitFor(() => {
+      expect(rows()).toContain('/home/u/src/added_while_closed.go');
+    });
+
+    // 2. Active recursive filterSearch refreshes automatically when an external file is created via push watch.
+    await act(async () => setFilter('fresh_match'));
+    await vi.waitFor(() => {
+      expect(useTree.getState().filterSearch?.loading).toBe(false);
+    });
+    expect(rows()).toEqual([]);
+    tree['/home/u/src/lib'] = [...tree['/home/u/src/lib'], f('fresh_match.go')];
+    mtimes['/home/u/src'] = 3;
+    act(() => {
+      watchMessage('m', { t: 'change', path: '/home/u/src', exists: true, size: 128, mtime: 3, rev: 1 });
+    });
+    await vi.waitFor(
+      () => {
+        expect(rows()).toContain('/home/u/src/lib/fresh_match.go');
+      },
+      { timeout: 2500 },
+    );
+    await act(async () => setFilter(''));
+
+    // 3. External deletion of root while push-watched removes ghost rows and shows missing error.
+    delete tree['/home/u/src'];
+    act(() => {
+      watchMessage('m', { t: 'change', path: '/home/u/src', exists: false, size: 0, mtime: 0 });
+    });
+    await vi.waitFor(
+      () => {
+        expect(rows()).toEqual([]);
+        expect(host.querySelector('[role="alert"]')).not.toBeNull();
+      },
+      { timeout: 2500 },
+    );
   });
 });

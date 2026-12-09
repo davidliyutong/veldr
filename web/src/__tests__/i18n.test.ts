@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { detectLocale, t } from '../i18n';
+import * as rendererI18n from '../i18n/renderer';
 import { en } from '../i18n/en';
 import { zhCN } from '../i18n/zh-CN';
+import { depsEn } from '../i18n/deps.en';
+import { depsZhCN } from '../i18n/deps.zh-CN';
 
 // A plugin's messages live in its own directory (plugins/<id>/i18n).
 const pluginMessages = import.meta.glob<{ en: Record<string, string> }>('../plugins/*/i18n/en.ts', { eager: true });
@@ -39,5 +42,30 @@ describe('i18n', () => {
         expect(en[k as keyof typeof en], k).toBe(mod.en[k]);
       }
     }
+  });
+  it('loads only the active locale dynamically in the browser runtime', async () => {
+    rendererI18n.resetRendererI18nForTests();
+    expect(rendererI18n.loadedLocales()).toEqual([]);
+
+    await rendererI18n.loadLocale('zh-CN');
+    expect(rendererI18n.loadedLocales()).toEqual(['zh-CN']);
+    expect(rendererI18n.t('settings.title')).toBe(zhCN['settings.title']);
+    expect(rendererI18n.hasMessage('perf.rendering')).toBe(true);
+
+    rendererI18n.resetRendererI18nForTests();
+    await rendererI18n.loadLocale('en');
+    expect(rendererI18n.loadedLocales()).toEqual(['en']);
+    expect(rendererI18n.t('settings.title')).toBe(en['settings.title']);
+  });
+  it('merges deps and suspended-plugin keys into both locales with exact parity', () => {
+    for (const k of Object.keys(depsEn) as (keyof typeof depsEn)[]) {
+      expect(en[k], k).toBe(depsEn[k]);
+      expect(zhCN[k], k).toBe(depsZhCN[k]);
+    }
+    expect(en['settings.section.deps']).toBe(depsEn['settings.section.deps']);
+    expect(en['plugins.suspended']).toContain('{plugin}');
+    expect(zhCN['plugins.suspended']).toContain('{plugin}');
+    expect(en['plugins.resume'].trim().length).toBeGreaterThan(0);
+    expect(zhCN['plugins.resume'].trim().length).toBeGreaterThan(0);
   });
 });

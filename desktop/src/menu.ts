@@ -24,7 +24,8 @@
 // the menu.
 
 import type { MenuItemConstructorOptions } from 'electron';
-import type { MessageKey } from '../../web/src/i18n/en';
+import { decodeEndpointParams } from '../../web/src/host/contract';
+import type { ShellKey } from '../../web/src/i18n/shell';
 import { acceleratorKey, parseKeys, shiftedChar, type Stroke } from '../../web/src/keys';
 import type { Platform } from './platform';
 
@@ -34,8 +35,11 @@ export interface Binding {
   when: string;
 }
 
-/** A title: desktop.menu.<title> in the web UI's strings. */
-export type Title = { [K in MessageKey]: K extends `desktop.menu.${infer T}` ? T : never }[MessageKey];
+/** A title: desktop.menu.<title> in the shell's strings. */
+export type Title = { [K in ShellKey]: K extends `desktop.menu.${infer T}` ? T : never }[ShellKey];
+
+/** A command the menu lists: command.<id> in the shell's strings. */
+export type MenuCommand = { [K in ShellKey]: K extends `command.${infer C}` ? C : never }[ShellKey];
 
 export type Role =
   | 'about'
@@ -56,7 +60,7 @@ export type Role =
 
 /** An item: a command of the keybindings, one Electron implements, or a
  * separator. */
-export type Item = { command: string } | { title: Title; role: Role } | '-';
+export type Item = { command: MenuCommand } | { title: Title; role: Role } | '-';
 
 /** A menu; the Window menu is macOS's (it lists the windows). */
 export type Menu = { title: Title | 'app'; items: Item[]; role?: 'windowMenu' };
@@ -203,10 +207,10 @@ export function menuCommands(): string[] {
  * most 200 command ids, of which those of the menu's items count; undefined
  * for anything else. */
 export function parseDisabled(value: unknown): Set<string> | undefined {
-  if (!Array.isArray(value) || value.length > 200) return undefined;
-  if (!value.every((v) => typeof v === 'string' && /^[a-z]+\.[A-Za-z0-9]+$/.test(v))) return undefined;
+  const decoded = decodeEndpointParams('menu.setDisabled', value);
+  if (!decoded.ok) return undefined;
   const known = new Set(menuCommands());
-  return new Set((value as string[]).filter((v) => known.has(v)));
+  return new Set(decoded.value.filter((v) => known.has(v)));
 }
 
 /** Keys of text fields and editors (Monaco, VS Code) on macOS: the menu
@@ -234,7 +238,7 @@ const EDIT_KEYS: ReadonlySet<string> = new Set([
 export function menuTemplate(
   bindings: readonly Binding[],
   appName: string,
-  text: (key: MessageKey, vars?: Record<string, string>) => string,
+  text: (key: ShellKey, vars?: Record<string, string>) => string,
   run: (command: string) => MenuItemConstructorOptions['click'],
   platform: Platform,
   disabled: ReadonlySet<string> = new Set(),
@@ -252,7 +256,7 @@ export function menuTemplate(
     const key = bound && { ...accelerator(bound.key)!, binding: bound.key };
     return {
       id: it.command,
-      label: text(`command.${it.command}` as MessageKey),
+      label: text(`command.${it.command}`),
       click: run(it.command),
       enabled: !disabled.has(it.command),
       // A key an Edit item holds (cmd+z for Undo) is only shown: the page

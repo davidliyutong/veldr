@@ -1,61 +1,67 @@
 # Feature design documents
 
-One document per feature. Each records why the feature exists, how it works, which alternatives were rejected and why, how it fails, and how it is tested. [architecture.md](../architecture.md) is the map of components and protocols; these documents are the reasoning behind them. Reference material (flags, shortcuts, paths) lives in [reference.md](../reference.md).
+One document per feature, recording the decisions behind it and their reasons. [architecture.md](../architecture.md) is the map of components and protocols; these documents are the reasoning behind them. Reference material (flags, shortcuts, paths) lives in [reference.md](../reference.md).
 
-The [screenshot gallery](../../README.md#screenshots) shows every user-facing feature and representative results of the underlying ones. [The generator's manifest](../../e2e/screenshots/manifest.ts) maps every feature number here to a reproducible scene; internal transport, storage and lifecycle guarantees remain behavior tested by their suites rather than claimed by an image.
+The [screenshot gallery](../../README.md#screenshots) shows every user-facing feature and representative results of the underlying ones. [The generator's manifest](../../e2e/screenshots/manifest.ts) maps every feature number here to a reproducible scene.
 
 | # | Feature | Summary |
 | --- | --- | --- |
-| 02 | [Multi-machine transport](02-multi-machine-transport.md) | One ssh session per machine to its node, every stream over yamux; the machine build downloaded or uploaded and verified; machine states, the machines file and the ssh login. |
-| 04 | [Layout and keyboard](04-layout-and-keyboard.md) | Workspaces, tabs and split panes of the machine's layout document; direct shortcuts that leave other keys to the terminal; command palette. |
-| 05 | [VS Code panes](05-vscode-panes.md) | code-server per machine behind the hub's proxy as a pane of the split tree, off by default with a switch per client kind; bridge extension; Git Graph and diffs. |
-| 06 | [Quick Look and files](06-quick-look-and-files.md) | Path detection in terminals, media preview with range streaming, uploads for agents, downloads with folders as zips. |
-| 07 | [Agent-native workflow](07-agent-native-workflow.md) | Attention inbox, notifications, starting agents, sending code to agents; chats count as agents do. |
-| 08 | [Web access, users and authorization](08-web-access-and-security.md) | Browser/PWA delivery, several users of one hub behind an authenticating proxy, tag-based grants in the hub's database, and the guardrails around them. |
-| 09 | [Air-gapped installs](09-air-gapped-installs.md) | Artifact resolution on the hub host, seed directories, mirrors, pinned checksums. |
-| 10 | [Remote resource lifecycle](10-remote-resource-lifecycle.md) | Ownership and reclamation of every process and file created on machines. |
-| 11 | [Naming and renames](11-naming-and-renames.md) | Centralized product names, one-step renames; a renamed version starts with namespaces of its own. |
-| 12 | [Internationalization](12-internationalization.md) | English and Chinese UI, translated extension, codes instead of server prose. |
-| 13 | [Settings, keybindings and appearance](13-settings-and-appearance.md) | One settings and one keybinding system in the hub, VS Code style files and a generated settings UI; themes, terminal font and colors. |
-| 14 | [GUI windows](14-gui-windows.md) | Windows of programs on remote Linux machines in browser windows: one X display per instance and machine (Xwayland on the GPU, else Xvfb), each window captured as pictures or video. |
-| 16 | [Desktop app](16-desktop-packaging.md) | The web UI in an Electron shell for macOS, Windows and Linux with a hub of its own, each system's menus and installers. |
-| 19 | [Formulas in panes](19-formulas-in-panes.md) | LaTeX under the resting pointer typeset by KaTeX in a popover. |
-| 21 | [herdr-core terminal core](21-terminal-core.md) | A herdr-core of the instance's own on each machine, carried by the machine build, in a session apart from the user's; terminals as raw byte streams with credit. |
-| 22 | [Terminal protocol for clients](22-terminal-protocol.md) | `/api/v1/term`: a machine's terminals, events and byte streams for clients that emulate terminals themselves, and the shared layout document. |
-| 24 | [Design tokens and design language](24-design-tokens.md) | One file of colors, themes, sizes and terminal palettes, generated into the web UI's CSS variables and the settings' defaults. |
-| 25 | [Agent detection in terminals](25-agent-detection.md) | herdr's rules in the agent: the foreground process names the agent, the screen gives its state; the session Claude Code, Codex or Antigravity runs. |
-| 26 | [Web terminals](26-web-terminals.md) | Ghostty's terminal library as WebAssembly emulates the terminals, WebGL2 draws them; input encoded for each program's modes. |
-| 27 | [Plugins](27-plugins.md) | Built-in features with one shape: routes, the agent's `plugin` op, sidebar panels, panes with agent statuses, commands and status bar items; a switch per plugin. |
-| 28 | [File explorer](28-file-explorer.md) | A tree of the machine's files following the focused terminal, and an editor whose saves never overwrite a change made on the machine. |
-| 29 | [AI usage](29-ai-usage.md) | The AI subscriptions signed in on the machines, merged per account: windows, pace, balances and alerts; the logs' cost at API prices; the focused agent session's cost. |
-| 30 | [Variable vault](30-variable-vault.md) | Environment variables encrypted on the hub host, in groups and presets, read by coding agents through an MCP server (allowed per machine or approved in the UI) or injected into new terminals and chats of linked workspaces. |
-| 31 | [Git](31-git.md) | Source Control and Git Graph without VS Code: a panel, a graph pane and diffs in Monaco; git run with fixed arguments on machines. |
-| 32 | [Browser pane and port forwards](32-browser-and-ports.md) | A tab that shows a machine's `localhost` service through a loopback forward on the hub host, kept another origin than the UI. |
-| 33 | [Workspaces after the terminal core starts again](33-workspace-restore.md) | The layout's tabs come back as shells in their directories, and Claude Code, Codex and Antigravity resume their own session, else the directory's latest. |
-| 34 | [System monitor and task manager](34-system-monitor.md) | Live CPU, memory, GPU, network and disk per machine, and a task manager with a process tree and guarded signals. |
-| 35 | [Coding agents' sessions and transcripts](35-agent-native-view.md) | The agent kind registry; the session an agent's process runs; transcripts read on the machine into ACP-shaped events; the conversation view's components. |
-| 36 | [Terminal history](36-terminal-history.md) | Opt-in snapshots of terminal output on each machine's disk, within limits, shown above the new shell after the terminal core restarted. |
-| 37 | [Agent chats](37-agent-chats.md) | Claude Code, Codex and ACP agents (Antigravity, Kimi Code, Grok) run headless by a chat host on each machine, drawn in panes; a bounded journal; fork, rewind, switching agents, sessions moved between terminals and chats. |
-| 38 | [State in SQLite](38-sqlite-state.md) | One private SQLite database per owner, named per host on shared homes, schemas versioned per feature. |
-| 39 | [Nodes](39-nodes.md) | One program on every machine: a stateless node behind a local socket that several hubs attach to, directly on the hub's host or over ssh; the terminal core and chat host run as services of their own; upgrades without interrupting panes. |
-| 40 | [Homes several hosts share](40-shared-homes.md) | Hosts sharing one home (NFS) keep their sockets, locks, executables, logs and terminal cores apart: a host-local runtime directory, a directory per host, a terminal core session per host, and retention for hosts gone. |
-| 41 | [Project Search](41-project-search.md) | A Search panel that finds text in a folder of a machine, as VS Code's search view does; ripgrep where the machine has it, a bounded walker of the agent's otherwise. |
-| 42 | [The backend in TypeScript](42-typescript-backend.md) | The hub and the agent in TypeScript: one Bun executable per platform that is both hub and machine build, run by the desktop app as a child process without a listener; the chat host's adapters on official SDKs. |
-| 43 | [AI Assistant](43-ai-assistant.md) | Default-off AI helpers (commit descriptions, hunk/batch diff review with a visible cache, explain and translate, inline completion with tuning and statistics, voice dictation in chats, terminals and editors with polish, undo and statistics), each task on the model its purpose names. |
-| 44 | [AI providers](44-ai-providers.md) | Every way to reach a model in one list (API endpoints with keys kept on the hub, coding agents, the local engine) and the purposes features assign to them; shared model visibility. |
+| 02 | [Multi-machine transport](02-multi-machine-transport.md) | One ssh session per machine to its node; the machine build installed and verified. |
+| 04 | [Layout and keyboard](04-layout-and-keyboard.md) | Workspaces, tabs and split panes; shortcuts that leave other keys to the terminal. |
+| 05 | [VS Code panes](05-vscode-panes.md) | code-server per machine as a pane behind the hub's proxy. |
+| 06 | [Quick Look and files](06-quick-look-and-files.md) | Paths in terminals, media preview, uploads and downloads. |
+| 07 | [Agent-native workflow](07-agent-native-workflow.md) | The attention list, notifications and sending work to agents. |
+| 08 | [Remote access, users and authorization](08-web-access-and-security.md) | Who may reach a hub and what each user and device may do there. |
+| 09 | [Air-gapped installs](09-air-gapped-installs.md) | Installing without internet access: seeds, mirrors, pinned digests. |
+| 10 | [Remote resource lifecycle](10-remote-resource-lifecycle.md) | An owner and an end for everything started on machines. |
+| 11 | [Naming and renames](11-naming-and-renames.md) | Product names in one place; a renamed version keeps namespaces of its own. |
+| 12 | [Internationalization](12-internationalization.md) | English and Chinese UI; codes, not prose, from the server. |
+| 13 | [Settings, keybindings and appearance](13-settings-and-appearance.md) | One settings and keybinding system in the hub, with a generated settings UI. |
+| 14 | [GUI windows](14-gui-windows.md) | Windows of programs on Linux machines, each shown in a window of its own. |
+| 16 | [Desktop app](16-desktop-packaging.md) | The UI in an Electron shell with a hub of its own. |
+| 19 | [Formulas in panes](19-formulas-in-panes.md) | LaTeX under the pointer, typeset in a popover. |
+| 21 | [Terminal core](21-terminal-core.md) | The server of a machine's terminals, which outlives the node. |
+| 22 | [Terminal protocol for clients](22-terminal-protocol.md) | `/api/v1/term`: terminals and their byte streams for clients that emulate them. |
+| 24 | [Design tokens and design language](24-design-tokens.md) | One file of design tokens, generated into CSS and the settings' defaults. |
+| 25 | [Agent detection in terminals](25-agent-detection.md) | Which coding agent runs in a terminal, its state and its session. |
+| 26 | [Web terminals](26-web-terminals.md) | Ghostty's emulator as WebAssembly, drawn with WebGL2. |
+| 27 | [Plugins](27-plugins.md) | Built-in features with one shape and a switch each. |
+| 28 | [File explorer](28-file-explorer.md) | A tree of a machine's files and an editor that never overwrites a change made there. |
+| 29 | [AI usage](29-ai-usage.md) | AI subscriptions' limits and costs, merged per account. |
+| 30 | [Variable vault](30-variable-vault.md) | Encrypted environment variables for coding agents and terminals. |
+| 31 | [Git](31-git.md) | Source Control and Git Graph without VS Code. |
+| 32 | [Browser pane and port forwards](32-browser-and-ports.md) | A machine's `localhost` services in a pane, through a forward on the hub host. |
+| 33 | [Workspaces after the terminal core starts again](33-workspace-restore.md) | Tabs and agents' sessions back after the terminal core restarts. |
+| 34 | [System monitor and task manager](34-system-monitor.md) | Live resource use per machine and a task manager. |
+| 35 | [Coding agents' sessions and transcripts](35-agent-native-view.md) | The agent kinds, their sessions and transcripts, and the conversation view. |
+| 36 | [Terminal history](36-terminal-history.md) | Opt-in snapshots of terminal output, shown after the terminal core restarts. |
+| 37 | [Agent chats](37-agent-chats.md) | Coding agents run headless on each machine, drawn as conversations. |
+| 38 | [State in SQLite](38-sqlite-state.md) | One private SQLite database per owner, its schema versioned per feature. |
+| 39 | [Nodes](39-nodes.md) | One stateless program on every machine, shared by several hubs. |
+| 40 | [Homes several hosts share](40-shared-homes.md) | Hosts sharing one home keep their runtime files apart. |
+| 41 | [Project Search](41-project-search.md) | Text search in a machine's folders. |
+| 42 | [The backend in TypeScript](42-typescript-backend.md) | The hub and the machine side as one Bun executable per platform. |
+| 43 | [AI Assistant](43-ai-assistant.md) | Default-off AI helpers, each on the model its purpose names. |
+| 44 | [AI providers](44-ai-providers.md) | Every way to reach a model in one list, chosen per purpose. |
+| 45 | [Desktop Web Apps and identity pools](45-web-apps.md) | Browser panes and Web Apps of the desktop app, with sessions per profile. |
+| 46 | [Remote mode and hublink](46-remote-mode.md) | hublink: paired devices reaching a hub over SSH, WSS or WebRTC. |
+| 47 | [Agent collaboration](47-agent-collab.md) | Coding agents of a workspace working together through MCP, with approvals. |
+| 48 | [Agent browser extraction and CDP automation](48-agent-browser-cdp.md) | Coding agents reading and driving browser panes, each action approved. |
+| 49 | [The command in terminals](49-terminal-command.md) | `veldr open PATH` in a terminal shows files in the window that typed there last. |
+| 50 | [Database viewer](50-database-viewer.md) | Database connections and SQLite files in tabs, read-only until asked. |
+| 51 | [Whiteboard](51-whiteboard.md) | Excalidraw boards the hub keeps, in tabs. |
+| 52 | [UI components and interaction rules](52-ui-components.md) | The UI kit and what each state means. |
+| 53 | [Mobile PWA](53-mobile-pwa.md) | The phone's client of a hub, with lock-screen notifications through the Cloud. |
 
 ## Writing a feature document
 
-Use the same sections so documents stay comparable:
+A feature document records what the code cannot: the decisions behind the feature and why they were made. Use these sections, leaving out any that would be empty:
 
-1. **Context** – the problem and the constraints that shaped the design.
-2. **Goals / non-goals.**
-3. **Design** – behavior and the important mechanisms, with file pointers.
-4. **Alternatives considered** – each rejected option and the reason.
-5. **Failure modes** – what breaks, how it is detected and recovered.
-6. **Security** – only when the feature affects the threat model in [SECURITY.md](../../SECURITY.md).
-7. **Testing** – where the behavior is covered.
+1. **Context** – the problem, in a few sentences, and the constraints from outside the code that shaped the design (platforms, protocols, the threat model, compatibility across releases).
+2. **Decisions** – one subsection or item per choice: what was chosen, why, and the alternatives rejected with their reasons. Deliberate non-goals and deliberate failure behavior (failing closed, giving up rather than retrying) are decisions too.
+3. **Invariants** – rules that must keep holding and that a change could break without knowing them, each with where it is enforced.
+4. **Security** – only when the feature affects the threat model in [SECURITY.md](../../SECURITY.md).
 
-Keep documents short. State what the feature does for the user, the design and its key decisions with their reasons, the invariants that must hold, and where the code lives. Leave out what the code and tests already state line by line, edge-case enumerations, history and trivia such as exact timeouts; link to another document instead of repeating it.
+Leave out what the code, its tests or the UI already state: mechanisms step by step, fields and messages, defaults, limits and timeouts, file maps, lists of tests, edge-case enumerations and history. Link to another document instead of repeating it.
 
-On `main`, describe the system as it is. Open questions and planned work are tracked in the issue tracker, not in these documents. A feature built in stages may have its document describe the goal on its branch, which merges once the code matches it. Update the document in the same pull request as the behavior it describes.
+On `main`, describe the system as it is. Open questions and planned work are tracked in the issue tracker, not in these documents. A feature built in stages may have its document describe the goal on its branch, which merges once the code matches it. Update the document in the same pull request as the decision it records.

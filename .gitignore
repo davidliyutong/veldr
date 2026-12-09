@@ -15,6 +15,8 @@ web/.deps/
 /web/src/vt/LICENSE
 
 TODO.md
+PLAN.md
+FIXME.md
 .codegraph
 
 # What bun build --compile leaves when it is interrupted.
@@ -29,3 +31,10 @@ TODO.md
 .env.*.local
 /.machines-work/
 .wrangler/
+
+# Local Cloudflare Wrangler configs and secrets (never commit).
+wrangler.local.toml
+wrangler.local.jsonc
+.dev.vars
+.dev.vars.*
+/.toolchains/

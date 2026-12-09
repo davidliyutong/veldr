@@ -17,6 +17,7 @@ import { SettingsPage } from '../components/SettingsPage';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
 import { useStore } from '../state/store';
 import { allPlugins, definePlugins, pluginSection, sectionPlugin } from '../plugins/registry';
+import { FAULT_THRESHOLD, isPluginSuspended, resetPluginHost } from '../plugins/platform';
 import type { PluginDef } from '../plugins/api';
 import type { MachineState } from '../lib/machine';
 import { t } from '../i18n';
@@ -68,10 +69,10 @@ describe("plugins' settings pages", () => {
       loaded: true,
       defs,
       sections: [
-        { id: 'terminal', order: 30 },
-        { id: 'plugins', order: 65 },
-        { id: 'usage', order: 66, plugin: 'usage' },
-        { id: 'filesx', order: 67, plugin: 'files' },
+        { id: 'terminal', order: 30, domain: 'terminal' },
+        { id: 'plugins', order: 60, domain: 'plugins' },
+        { id: 'usage', order: 78, domain: 'ai', plugin: 'usage' },
+        { id: 'filesx', order: 67, domain: 'plugins', plugin: 'files' },
       ],
       values: state(),
       problems: [],
@@ -88,9 +89,11 @@ describe("plugins' settings pages", () => {
     await act(async () => useStore.getState().openSettings(false));
     await act(async () => root.unmount());
     host.remove();
+    resetPluginHost();
     definePlugins(saved);
     applySettings({ values: state(), problems: [] });
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
   });
 
   it('knows which plugin a section belongs to, either way round', () => {
@@ -102,42 +105,50 @@ describe("plugins' settings pages", () => {
     expect(sectionPlugin('terminal')).toBeUndefined();
   });
 
-  it('lists the sections of plugins under the Plugins page, in the plugins’ order', () => {
+  it('places plugin pages where their sections say', () => {
     const labels = nav().map((b) => b.textContent);
     // The vault's, chat's and terminal history's pages have their extra alone
-    // here (their sections have no settings in this stand-in).
-    // Settings › AI is a core page (web/src/ai), placed by its order among the hub's sections.
+    // here (their sections have no settings in this stand-in, nor does the
+    // hub list them: the build's registry places them). Terminal History is
+    // the Terminal's; AI Providers, Chats and AI Usage are AI & Agents';
+    // Plugins and tool plugins are Plugins & Tools'.
     expect(labels).toEqual([
+      'Keyboard Shortcuts',
       'Terminal',
+      t('history.title'),
       t('settings.section.aiproviders'),
+      t('chat.title'),
+      t('usage.title'),
       'Plugins',
       t('files.title'),
-      t('usage.title'),
       t('plugins.vault.title'),
-      t('chat.title'),
-      t('history.title'),
       t('plugins.transfers.title'),
-      'Keyboard Shortcuts',
     ]);
-    expect(navButton(t('usage.title')).classList.contains('sub')).toBe(true);
-    expect(navButton('Plugins').classList.contains('sub')).toBe(false);
+    expect([...host.querySelectorAll('.settings-nav-heading')].map((h) => h.textContent)).toEqual([
+      t('settings.domain.general'),
+      t('settings.domain.terminal'),
+      t('settings.domain.ai'),
+      t('settings.domain.plugins'),
+    ]);
+    expect(host.querySelector('[data-domain="ai"] [data-page="usage"]')).not.toBeNull();
+    expect(host.querySelector('[data-domain="plugins"] [data-page="plugins"]')).not.toBeNull();
   });
 
   it("opens a plugin's page from its row, with its switch, and says when it is off", async () => {
     await act(async () => navButton('Plugins').click());
-    const row = host.querySelector('.plugins-page [data-plugin="usage"]')!;
+    const row = host.querySelector('[data-plugins-page] [data-plugin="usage"]')!;
     const open = row.querySelector<HTMLButtonElement>('.plugin-settings')!;
     expect(open.getAttribute('aria-label')).toBe(t('plugins.page.settings', { plugin: t('usage.title') }));
     // Plugins without a page of settings have no button.
-    expect(host.querySelector('.plugins-page [data-plugin="git"] .plugin-settings')).toBeNull();
+    expect(host.querySelector('[data-plugins-page] [data-plugin="git"] .plugin-settings')).toBeNull();
     await act(async () => open.click());
     expect(host.querySelector('.settings-page-title')?.textContent).toBe(t('usage.title'));
-    expect(host.querySelector('[data-key="usage.claudeKeychain"]')).not.toBeNull();
+    await vi.waitFor(() => expect(host.querySelector('[data-key="usage.claudeKeychain"]')).not.toBeNull());
     const header = host.querySelector<HTMLElement>('.plugin-header[data-plugin="usage"]')!;
-    expect(header.querySelector('.plugin-off')).toBeNull();
-    await act(async () => header.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
+    expect(header.querySelector('[data-plugin-off]')).toBeNull();
+    await act(async () => header.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
     await vi.waitFor(() => expect(useSettings.getState().values['plugins.usage.enabled']?.value).toBe(false));
-    expect(header.querySelector('.plugin-off')?.textContent).toBe(t('plugins.page.off', { plugin: t('usage.title') }));
+    expect(header.querySelector('[data-plugin-off]')?.textContent).toBe(t('plugins.page.off', { plugin: t('usage.title') }));
     expect(navButton(t('usage.title')).classList.contains('off')).toBe(true);
     // Its settings stay where they are.
     expect(host.querySelector('[data-key="usage.claudeKeychain"]')).not.toBeNull();
@@ -150,7 +161,7 @@ describe("plugins' settings pages", () => {
     // Always on: no off note, "Always on" for a switch.
     expect(host.querySelector('.plugin-header[data-plugin="demo"]')?.textContent).toContain(t('plugins.page.always'));
     await act(async () => navButton('Plugins').click());
-    expect(host.querySelector('.plugins-page [data-plugin="demo"] .plugin-settings')).not.toBeNull();
+    expect(host.querySelector('[data-plugins-page] [data-plugin="demo"] .plugin-settings')).not.toBeNull();
   });
 
   it("finds a plugin's settings by search", async () => {
@@ -164,13 +175,117 @@ describe("plugins' settings pages", () => {
     expect(host.querySelector('[data-key="usage.claudeKeychain"]')).not.toBeNull();
   });
 
+  it('shows a working Settings gear button for gui even when its backend section omits plugin metadata', async () => {
+    useSettings.setState((s) => ({
+      defs: [
+        ...s.defs,
+        { key: 'gui.enabled', type: 'bool', default: true, owner: 'backend', scope: 'remote-machine', section: 'gui', order: 10 },
+      ],
+      sections: [...s.sections, { id: 'gui', order: 70, advanced: true }],
+    }));
+    await act(async () => navButton('Plugins').click());
+    const guiRow = host.querySelector('[data-plugins-page] [data-plugin="gui"]')!;
+    const gear = guiRow.querySelector<HTMLButtonElement>('.plugin-settings');
+    expect(gear).not.toBeNull();
+    await act(async () => gear!.click());
+    expect(host.querySelector('.settings-page-title')?.textContent).toBe(t('settings.section.gui'));
+    expect(host.querySelector('[data-key="gui.enabled"]')).not.toBeNull();
+    // PluginHeader omits duplicate switch since gui.enabled is already rendered in the section rows.
+    expect(host.querySelector('.plugin-header[data-plugin="gui"] [role="switch"]')).toBeNull();
+  });
+
   it("lists a plugin's sections under a heading in a machine's scope", async () => {
     await act(async () => useStore.getState().openSettings({ machine: 'gpu' }));
     expect(nav().map((b) => b.textContent)).toEqual([t('settings.machine.overview'), t('files.title')]);
-    expect(host.querySelector('.settings-nav-heading')?.textContent).toBe(t('settings.section.plugins'));
+    expect(host.querySelector('.settings-nav-heading')?.textContent).toBe(t('settings.domain.plugins'));
     await act(async () => navButton(t('files.title')).click());
     // No switch in a machine's scope: the switch is the User setting.
-    expect(host.querySelector('.plugin-header[data-plugin="files"] input')).toBeNull();
+    expect(host.querySelector('.plugin-header[data-plugin="files"] [role="switch"]')).toBeNull();
     expect(host.querySelector('[data-key="files.thing"]')).not.toBeNull();
+  });
+
+  it('contains crashing plugin settings layout, extra, and custom control inside PluginSettingsBoundary and supports suspended recovery', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    let crashLayout = true;
+    const BadLayout = () => {
+      if (crashLayout) throw new Error('layout boom');
+      return createElement('div', { className: 'ok-layout' }, 'Recovered layout');
+    };
+    const BadExtra = () => {
+      throw new Error('extra boom');
+    };
+    const BadControl = () => {
+      throw new Error('control boom');
+    };
+
+    const badLayoutPlugin: PluginDef = {
+      id: 'badlayout',
+      title: 'plugins.gui.title',
+      icon: Box,
+      enableSetting: null,
+      settings: { section: 'badlayout', layout: BadLayout },
+    };
+    const badExtraPlugin: PluginDef = {
+      id: 'badextra',
+      title: 'plugins.transfers.title',
+      icon: Box,
+      enableSetting: null,
+      settings: { section: 'badextra', extra: BadExtra },
+    };
+    const badControlPlugin: PluginDef = {
+      id: 'badctrl',
+      title: 'files.title',
+      icon: Box,
+      enableSetting: null,
+      settings: { section: 'badctrl', controls: { 'badctrl.custom': BadControl } },
+    };
+
+    definePlugins([...saved, badLayoutPlugin, badExtraPlugin, badControlPlugin]);
+    useSettings.setState((s) => ({
+      defs: [
+        ...s.defs,
+        { key: 'badlayout.flag', type: 'bool', default: true, scope: 'app', section: 'badlayout', order: 10 },
+        { key: 'badextra.flag', type: 'bool', default: true, scope: 'app', section: 'badextra', order: 10 },
+        { key: 'badctrl.custom', type: 'string', default: 'x', scope: 'app', section: 'badctrl', order: 10 },
+        { key: 'badctrl.normal', type: 'bool', default: false, scope: 'app', section: 'badctrl', order: 20 },
+      ],
+      sections: [
+        ...s.sections,
+        { id: 'badlayout', order: 80, plugin: 'badlayout' },
+        { id: 'badextra', order: 81, plugin: 'badextra' },
+        { id: 'badctrl', order: 82, plugin: 'badctrl' },
+      ],
+    }));
+
+    // 1. Crashing layout is isolated; Settings nav stays alive; 5 faults trip circuit breaker into suspended recovery UI.
+    await act(async () => useStore.getState().openSettings({ page: 'badlayout' }));
+    expect(host.querySelector('.settings-nav')).not.toBeNull();
+    expect(host.querySelector('.plugin-error')?.textContent).toContain('layout boom');
+    for (let i = 1; i < FAULT_THRESHOLD; i++) {
+      expect(isPluginSuspended('badlayout')).toBe(false);
+      await act(async () => host.querySelector<HTMLButtonElement>('.plugin-error button')!.click());
+    }
+    expect(isPluginSuspended('badlayout')).toBe(true);
+    const suspended = host.querySelector('[data-plugin-suspended="badlayout"]')!;
+    expect(suspended).not.toBeNull();
+    expect(suspended.textContent).toContain(t('plugins.suspended', { plugin: t('plugins.gui.title') }));
+    expect(suspended.querySelector('button')?.textContent).toContain(t('plugins.resume'));
+
+    crashLayout = false;
+    await act(async () => suspended.querySelector<HTMLButtonElement>('button')!.click());
+    expect(isPluginSuspended('badlayout')).toBe(false);
+    expect(host.querySelector('.ok-layout')?.textContent).toBe('Recovered layout');
+
+    // 2. Crashing extra is isolated while section header and setting rows keep rendering.
+    await act(async () => useStore.getState().openSettings({ page: 'badextra' }));
+    expect(host.querySelector('[data-key="badextra.flag"]')).not.toBeNull();
+    expect(host.querySelector('.plugin-error')?.textContent).toContain('extra boom');
+
+    // 3. Crashing custom setting control is isolated while sibling setting rows keep rendering.
+    await act(async () => useStore.getState().openSettings({ page: 'badctrl' }));
+    expect(host.querySelector('[data-key="badctrl.custom"] .plugin-error')?.textContent).toContain('control boom');
+    expect(host.querySelector('[data-key="badctrl.normal"] [role=switch]')).not.toBeNull();
   });
 });

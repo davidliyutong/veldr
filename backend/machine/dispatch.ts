@@ -12,10 +12,17 @@ import { closeStream } from '#shared/proto/yamux.ts';
 import type { ActionContext, ActionStream, Served } from './feature.ts';
 import type { Conn } from './stream.ts';
 
-/** The refusal of err: a Fail's code ("code: message" as the error, as the
- * Go agent wrote its errors), anything else failed. */
+/** The refusal of err: a Fail's code, with "code: message" as the error
+ * (the message alone when it is the code) and its detail, anything else
+ * failed. */
 export function refusal(err: unknown): Reply {
-  if (err instanceof Fail) return { ok: false, code: err.code, error: err.message === err.code ? err.code : `${err.code}: ${err.message}` };
+  if (err instanceof Fail)
+    return {
+      ok: false,
+      code: err.code,
+      error: err.message === err.code ? err.code : `${err.code}: ${err.message}`,
+      ...(err.detail ? { detail: err.detail } : {}),
+    };
   return { ok: false, code: 'failed', error: err instanceof Error ? err.message : String(err) };
 }
 

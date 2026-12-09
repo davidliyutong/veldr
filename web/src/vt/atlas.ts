@@ -145,6 +145,36 @@ export function isShape(ch: string): boolean {
   return ch.length === 1 && code >= 0x2580 && code <= 0x259f;
 }
 
+// Precomputed codepoint set for zero-allocation shape checks on the hot path.
+const shapeCodes = new Set<number>([...Object.keys(box), ...Object.keys(rounded), ...Object.keys(quads)].map((c) => c.codePointAt(0)!));
+
+/** Whether a single Unicode codepoint is drawn as a vector shape. */
+export function isShapeCode(code: number): boolean {
+  if (code < 0x2500 || code > 0x259f) return false;
+  return code >= 0x2580 || shapeCodes.has(code);
+}
+
+/** Stable string key for a Metrics configuration (used to partition the shared atlas). */
+export function metricsKey(m: Metrics): string {
+  return `${m.cw}|${m.ch}|${m.fontPx}|${m.family}|${m.cjkFamily ?? ''}|${m.weight}|${m.baseline}|${m.dpr}`;
+}
+
+/** True when two Metrics have identical rasterization geometry and font stack. */
+export function sameMetrics(a: Metrics | undefined, b: Metrics | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.cw === b.cw &&
+    a.ch === b.ch &&
+    a.fontPx === b.fontPx &&
+    a.family === b.family &&
+    a.cjkFamily === b.cjkFamily &&
+    a.weight === b.weight &&
+    a.baseline === b.baseline &&
+    a.dpr === b.dpr
+  );
+}
+
 type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
 /** Draws a box-drawing or block character; false if it is not one. */
@@ -407,4 +437,325 @@ function hasColor(ctx: Ctx2D, x: number, y: number, w: number, h: number): boole
     if (Math.abs(px[i] - px[i + 1]) > 24 || Math.abs(px[i + 1] - px[i + 2]) > 24) return true;
   }
   return false;
+}
+
+/** Numeric line-glyph styles (1..5 match Ghostty underline styles). */
+export const LINE_STRIKE = 6;
+export const LINE_OVERLINE = 7;
+
+/** Numeric cursor-glyph styles. */
+export const CURSOR_BLOCK = 0;
+export const CURSOR_BAR = 1;
+export const CURSOR_UNDERLINE = 2;
+export const CURSOR_HOLLOW = 3;
+
+const CURSOR_STYLE_NAMES = ['block', 'bar', 'underline', 'hollow'] as const;
+
+const KIND_SHAPE = 1 << 24;
+const KIND_LINE = 2 << 24;
+const KIND_CURSOR = 3 << 24;
+
+/** One metric partition inside a SharedAtlas (one shelf stream per distinct Metrics). */
+export class MetricPartition {
+  readonly key: string;
+  readonly m: Metrics;
+  /** Direct O(1) numeric glyph IDs for single-cell ASCII (regular/bold/italic). */
+  readonly asciiIds = new Int32Array(512);
+  /** Numeric glyph IDs for non-ASCII single codepoints, shapes, lines, cursors. */
+  readonly packedIds = new Map<number, number>();
+  /** Numeric glyph IDs for multi-codepoint grapheme clusters. */
+  readonly graphemeIds = new Map<string, number>();
+  shelfX = 0;
+  shelfY = -1;
+
+  constructor(key: string, m: Metrics) {
+    this.key = key;
+    this.m = m;
+  }
+
+  clear() {
+    this.asciiIds.fill(0);
+    this.packedIds.clear();
+    this.graphemeIds.clear();
+    this.shelfX = 0;
+    this.shelfY = -1;
+  }
+}
+
+/** Window-shared, metric-partitioned glyph atlas with numeric glyph IDs and
+ * tight sub-rectangle dirty tracking for WebGL2 texSubImage2D uploads. */
+export class SharedAtlas {
+  readonly canvas: HTMLCanvasElement | OffscreenCanvas;
+  readonly ctx: Ctx2D;
+  private readonly partitions = new Map<string, MetricPartition>();
+  private nextShelfY = 0;
+  /** Number of allocated glyph IDs (valid IDs are 1..slotCount). */
+  slotCount = 0;
+  private slotCap = 1024;
+  slotX = new Uint16Array(1024);
+  slotY = new Uint16Array(1024);
+  slotW = new Uint16Array(1024);
+  slotH = new Uint16Array(1024);
+  slotColored = new Uint8Array(1024);
+  /** Newly rasterized sub-rectangles packed as [x, y, w, h, ...] for texSubImage2D. */
+  dirtyRects = new Int32Array(64 * 4);
+  dirtyCount = 0;
+  /** Incremented whenever the atlas clears or grows (existing numeric IDs become stale). */
+  generation = 0;
+
+  constructor(size = 1024, doc?: Document) {
+    this.canvas =
+      typeof OffscreenCanvas !== 'undefined'
+        ? new OffscreenCanvas(size, size)
+        : Object.assign((doc ?? document).createElement('canvas'), { width: size, height: size });
+    this.ctx = this.canvas.getContext('2d', { willReadFrequently: true }) as Ctx2D;
+  }
+
+  get size(): number {
+    return this.canvas.width;
+  }
+
+  /** Number of distinct metric partitions currently registered. */
+  get partitionCount(): number {
+    return this.partitions.size;
+  }
+
+  /** Highest Y pixel currently occupied by shelves in the atlas. */
+  get usedHeight(): number {
+    return this.nextShelfY;
+  }
+
+  /** Returns (creating if absent) the partition for `m`. */
+  partition(m: Metrics): MetricPartition {
+    const key = metricsKey(m);
+    let p = this.partitions.get(key);
+    if (!p) {
+      p = new MetricPartition(key, m);
+      this.partitions.set(key, p);
+    }
+    return p;
+  }
+
+  /** Clears all cached glyphs across every partition and bumps generation. */
+  reset() {
+    for (const p of this.partitions.values()) p.clear();
+    this.nextShelfY = 0;
+    this.slotCount = 0;
+    this.dirtyCount = 0;
+    this.ctx?.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    this.generation++;
+  }
+
+  /** Marks the entire used region dirty (e.g. after WebGL texture recreation). */
+  markAllDirty() {
+    this.dirtyCount = 0;
+    const h = Math.min(this.nextShelfY, this.canvas.height);
+    if (h > 0) this.pushDirty(0, 0, this.canvas.width, h);
+  }
+
+  clearDirty() {
+    this.dirtyCount = 0;
+  }
+
+  private pushDirty(x: number, y: number, w: number, h: number) {
+    if (w <= 0 || h <= 0) return;
+    if (this.dirtyCount > 0) {
+      const prev = (this.dirtyCount - 1) * 4;
+      // Coalesce horizontally adjacent glyphs added on the same shelf into one sub-rect.
+      if (this.dirtyRects[prev + 1] === y && this.dirtyRects[prev + 3] === h && this.dirtyRects[prev] + this.dirtyRects[prev + 2] === x) {
+        this.dirtyRects[prev + 2] += w;
+        return;
+      }
+    }
+    const idx = this.dirtyCount * 4;
+    if (idx + 4 > this.dirtyRects.length) {
+      const next = new Int32Array(this.dirtyRects.length * 2);
+      next.set(this.dirtyRects);
+      this.dirtyRects = next;
+    }
+    this.dirtyRects[idx] = x;
+    this.dirtyRects[idx + 1] = y;
+    this.dirtyRects[idx + 2] = w;
+    this.dirtyRects[idx + 3] = h;
+    this.dirtyCount++;
+  }
+
+  private ensureSlotCap(id: number) {
+    if (id < this.slotCap) return;
+    const cap = this.slotCap * 2;
+    const growU16 = (a: Uint16Array) => {
+      const n = new Uint16Array(cap);
+      n.set(a);
+      return n;
+    };
+    const growU8 = (a: Uint8Array) => {
+      const n = new Uint8Array(cap);
+      n.set(a);
+      return n;
+    };
+    this.slotX = growU16(this.slotX);
+    this.slotY = growU16(this.slotY);
+    this.slotW = growU16(this.slotW);
+    this.slotH = growU16(this.slotH);
+    this.slotColored = growU8(this.slotColored);
+    this.slotCap = cap;
+  }
+
+  /** Allocates space on partition `p`'s shelf; grows or resets the atlas if full. */
+  private allocBox(p: MetricPartition, w: number, h: number): number {
+    const cw = this.canvas.width;
+    const ch = this.canvas.height;
+    const clampedW = Math.min(w, cw);
+    const clampedH = Math.min(h, ch);
+    if (p.shelfY < 0 || p.shelfX + clampedW > cw) {
+      if (this.nextShelfY + clampedH > ch) {
+        if (cw < 4096) {
+          const next = cw * 2;
+          this.canvas.width = next;
+          this.canvas.height = next;
+        }
+        this.reset();
+        return this.allocBox(p, w, h);
+      }
+      p.shelfY = this.nextShelfY;
+      this.nextShelfY += clampedH;
+      p.shelfX = 0;
+    }
+    const x = p.shelfX;
+    const y = p.shelfY;
+    p.shelfX += clampedW;
+    const id = ++this.slotCount;
+    this.ensureSlotCap(id);
+    this.slotX[id] = x;
+    this.slotY[id] = y;
+    this.slotW[id] = clampedW;
+    this.slotH[id] = clampedH;
+    this.slotColored[id] = 0;
+    this.pushDirty(x, y, clampedW, clampedH);
+    return id;
+  }
+
+  private rasterizeText(p: MetricPartition, text: string, span: number, bold: boolean, italic: boolean, ascii: boolean): number {
+    const m = p.m;
+    const w = span * m.cw + textPad(m);
+    const h = m.ch;
+    const id = this.allocBox(p, w, h);
+    const x = this.slotX[id];
+    const y = this.slotY[id];
+    const rw = this.slotW[id];
+    const rh = this.slotH[id];
+    const ctx = this.ctx;
+    if (ctx) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, rw, rh);
+      ctx.clip();
+      ctx.fillStyle = '#fff';
+      const fontFamily = m.cjkFamily && isCjkText(text) ? m.cjkFamily : m.family;
+      ctx.font = `${italic ? 'italic ' : ''}${bold ? 700 : m.weight} ${m.fontPx}px ${fontFamily}`;
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(text, x, y + m.baseline);
+      if (!ascii && hasColor(ctx, x, y, rw, rh)) this.slotColored[id] = 1;
+      ctx.restore();
+    }
+    return id;
+  }
+
+  /** Numeric glyph ID for a single codepoint (text or vector shape). Zero allocation on hit. */
+  getCodeId(p: MetricPartition, code: number, span: number, bold: boolean, italic: boolean): number {
+    const isAscii = code >= 0x20 && code <= 0x7e;
+    if (isAscii && span === 1) {
+      const idx = ((bold ? 2 : 0) | (italic ? 1 : 0)) * 128 + code;
+      let id = p.asciiIds[idx];
+      if (id) return id;
+      id = this.rasterizeText(p, String.fromCharCode(code), 1, bold, italic, true);
+      p.asciiIds[idx] = id;
+      return id;
+    }
+    const shape = isShapeCode(code);
+    const key = shape
+      ? KIND_SHAPE | (code & 0x1fffff) | (span > 1 ? 1 << 21 : 0)
+      : (code & 0x1fffff) | (span > 1 ? 1 << 21 : 0) | (bold ? 1 << 22 : 0) | (italic ? 1 << 23 : 0);
+    let id = p.packedIds.get(key);
+    if (id !== undefined) return id;
+    const text = String.fromCodePoint(code);
+    if (shape) {
+      const m = p.m;
+      id = this.allocBox(p, span * m.cw, m.ch);
+      const ctx = this.ctx;
+      if (ctx) {
+        const x = this.slotX[id];
+        const y = this.slotY[id];
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(x, y, this.slotW[id], this.slotH[id]);
+        ctx.clip();
+        ctx.fillStyle = '#fff';
+        drawShape(ctx, text, x, y, span * m.cw, m.ch);
+        ctx.restore();
+      }
+    } else {
+      id = this.rasterizeText(p, text, span, bold, italic, isAscii);
+    }
+    p.packedIds.set(key, id);
+    return id;
+  }
+
+  /** Numeric glyph ID for a multi-codepoint grapheme cluster. */
+  getGraphemeId(p: MetricPartition, text: string, span: number, bold: boolean, italic: boolean): number {
+    const key = `${bold ? 1 : 0}${italic ? 1 : 0}${span}${text}`;
+    let id = p.graphemeIds.get(key);
+    if (id !== undefined) return id;
+    id = this.rasterizeText(p, text, span, bold, italic, false);
+    p.graphemeIds.set(key, id);
+    return id;
+  }
+
+  /** Numeric glyph ID for underline (1..5), strike (LINE_STRIKE), or overline (LINE_OVERLINE). */
+  getLineId(p: MetricPartition, style: number, span: number): number {
+    const key = KIND_LINE | (style & 0xff) | (span > 1 ? 1 << 21 : 0);
+    let id = p.packedIds.get(key);
+    if (id !== undefined) return id;
+    const m = p.m;
+    id = this.allocBox(p, span * m.cw, m.ch);
+    const ctx = this.ctx;
+    if (ctx) {
+      const x = this.slotX[id];
+      const y = this.slotY[id];
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, this.slotW[id], this.slotH[id]);
+      ctx.clip();
+      ctx.fillStyle = '#fff';
+      const specStyle = style === LINE_STRIKE ? 'strike' : style === LINE_OVERLINE ? 'overline' : style;
+      drawLine(ctx, { kind: 'line', style: specStyle }, x, y, span * m.cw, m);
+      ctx.restore();
+    }
+    p.packedIds.set(key, id);
+    return id;
+  }
+
+  /** Numeric glyph ID for a cursor shape (CURSOR_BLOCK/BAR/UNDERLINE/HOLLOW). */
+  getCursorId(p: MetricPartition, styleIdx: number, widthCss: number, span: number): number {
+    const wq = Math.max(0, Math.min(0xffff, Math.round(widthCss * 16)));
+    const key = KIND_CURSOR | ((styleIdx & 3) << 16) | wq | (span > 1 ? 1 << 21 : 0);
+    let id = p.packedIds.get(key);
+    if (id !== undefined) return id;
+    const m = p.m;
+    id = this.allocBox(p, span * m.cw, m.ch);
+    const ctx = this.ctx;
+    if (ctx) {
+      const x = this.slotX[id];
+      const y = this.slotY[id];
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, this.slotW[id], this.slotH[id]);
+      ctx.clip();
+      ctx.fillStyle = '#fff';
+      drawLine(ctx, { kind: 'cursor', style: CURSOR_STYLE_NAMES[styleIdx] ?? 'block', width: widthCss }, x, y, span * m.cw, m);
+      ctx.restore();
+    }
+    p.packedIds.set(key, id);
+    return id;
+  }
 }

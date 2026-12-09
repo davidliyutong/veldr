@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 # Runs the program windows' integration test (backend/features/gui/
-# integration.test.ts: the TypeScript machine side and the GUI helper
+# integration.test.ts: the machine side and the GUI helper
 # against a real Xvfb) in a Linux container, from any host with Docker:
 # Bun's image with Xvfb, the repository mounted, the X program
 # (e2e/fakes/xclient.ts) compiled by Bun for the container's architecture,
 # as a user without privileges. `make it` runs the same test directly on a
 # Linux host with Xvfb.
 #
-#   scripts/gui-it.sh
+#   scripts/gui-it.sh [test file...]       (default features/gui/integration.test.ts)
+#   GUI_TEST_HELPER=/absolute/path/to/gui-helper-linux-arm64 scripts/gui-it.sh
+#   EXTENDED_TESTS=1 GUI_LATENCY_REPORT=1 scripts/gui-it.sh features/gui/latency.test.ts
+#
+# GUI_TEST_ENCODER names a gzip-compressed video encoder for the
+# container's architecture (dist/deps/encoder/encoder-linux-<arch>.gz) for
+# the latency test; EXTENDED_TESTS, GUI_LATENCY_REPORT and
+# GUI_TEST_ENCODER_START_MS are passed on.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
@@ -22,7 +29,27 @@ if [[ ! -d backend/node_modules ]]; then
   echo "backend/node_modules is missing; run 'make deps' or 'pnpm -C backend install'" >&2
   exit 1
 fi
-bun backend/scripts/fetch-deps.ts --only gui-helper
+tests=("$@")
+[[ ${#tests[@]} -gt 0 ]] || tests=(features/gui/integration.test.ts)
+helper_args=()
+if [[ -n "${GUI_TEST_HELPER:-}" ]]; then
+  helper_dir=$(cd "$(dirname "$GUI_TEST_HELPER")" && pwd)
+  helper="$helper_dir/$(basename "$GUI_TEST_HELPER")"
+  [[ -x "$helper" ]] || { echo "GUI_TEST_HELPER is not executable: $helper" >&2; exit 1; }
+  helper_args=(-v "$helper:/x-helper:ro" -e GUI_TEST_HELPER=/x-helper)
+else
+  [[ -n "${SKIP_NATIVE:-}" ]] || native/build.sh release gui-helper
+fi
+enc_args=()
+if [[ -n "${GUI_TEST_ENCODER:-}" ]]; then
+  enc=$(cd "$(dirname "$GUI_TEST_ENCODER")" && pwd -P)/$(basename "$GUI_TEST_ENCODER")
+  [[ -f "$enc" ]] || { echo "GUI_TEST_ENCODER is not a file: $enc" >&2; exit 1; }
+  enc_args=(-v "$enc:/x-encoder.gz:ro" -e GUI_TEST_ENCODER=/x-encoder.gz)
+fi
+pass_env=()
+for v in EXTENDED_TESTS GUI_LATENCY_REPORT GUI_TEST_ENCODER_START_MS; do
+  if [[ -n "${!v:-}" ]]; then pass_env+=(-e "$v=${!v}"); fi
+done
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/x" "$tmp/stage"
@@ -45,6 +72,7 @@ if [[ "$(uname -s)" == Linux && "$(id -u)" != 0 ]]; then
   home_env=(-e HOME=/tmp/it-home)
 fi
 docker run --rm --label "${SLUG}.gui-it=1" -v "$PWD:/w:ro" -v "$tmp/x:/x:ro" \
-  -e GUI_TEST_XCLIENT=/x/e2e-xclient "${home_env[@]+"${home_env[@]}"}" "${user_args[@]}" \
+  -e GUI_TEST_XCLIENT=/x/e2e-xclient "${helper_args[@]+"${helper_args[@]}"}" "${enc_args[@]+"${enc_args[@]}"}" \
+  "${pass_env[@]+"${pass_env[@]}"}" "${home_env[@]+"${home_env[@]}"}" "${user_args[@]}" \
   -w /w/backend "$image" \
-  sh -c 'mkdir -p "${HOME:-/tmp}" && exec bun test features/gui/integration.test.ts'
+  sh -c 'mkdir -p "${HOME:-/tmp}" && exec bun test "$@"' sh "${tests[@]}"

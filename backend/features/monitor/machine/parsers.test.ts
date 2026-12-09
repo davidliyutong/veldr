@@ -28,11 +28,12 @@ import {
   parsePasswd,
   parsePidStat,
   parseProcStat,
+  ttyName,
   wholeDisk,
 } from './linux.ts';
 import { clampPct, parseNum, round1, truncateBytes } from './num.ts';
 import { cpuDeltaPct, Rates } from './rates.ts';
-import { normalizeState } from './sample.ts';
+import { normalizeState, osCpuTicks } from './sample.ts';
 
 describe('numbers', () => {
   test('one decimal, halves away from zero; percentages within 0–100; strict parsing', () => {
@@ -46,7 +47,8 @@ describe('numbers', () => {
       1000,
       null,
     ]);
-    expect(truncateBytes('aé', 2)).toBe('a�');
+    expect(truncateBytes('aé', 2)).toBe('a');
+    expect(truncateBytes('aéb', 3)).toBe('aé');
     expect(truncateBytes('abc', 5)).toBe('abc');
   });
 });
@@ -152,8 +154,17 @@ overlay /var/lib/docker/overlay2/x/merged overlay rw 0 0
     const st = parsePidStat(
       '4242 (my (odd) prog) S 1 4242 4242 0 -1 4194560 100 0 0 0 250 50 0 0 20 0 1 0 12345 1000000 256 18446744073709551615',
     )!;
-    expect(st).toEqual({ comm: 'my (odd) prog', state: 'S', ppid: 1, utime: 250, stime: 50, start: 12345, rssPages: 256 });
+    expect(st).toEqual({ comm: 'my (odd) prog', state: 'S', ppid: 1, ttyNr: 0, utime: 250, stime: 50, start: 12345, rssPages: 256 });
     expect(parsePidStat('1 (x) S 0')).toBeNull();
+    // Its terminal: pts/N (majors 136-143), ttyN and ttySN (major 4), none.
+    expect([ttyName(0x8803), ttyName((137 << 8) | 1), ttyName(0x0401), ttyName(0x0441), ttyName(0), ttyName(5 << 8)]).toEqual([
+      'pts/3',
+      'pts/257',
+      'tty1',
+      'ttyS1',
+      undefined,
+      undefined,
+    ]);
     expect(formatCmdline(Buffer.from('python3\0train.py\0--epochs\0\0'))).toBe('python3 train.py --epochs');
     expect([formatElapsed(83), formatElapsed(3723), formatElapsed(2 * 86400 + 3723), formatElapsed(0)]).toEqual([
       '01:23',
@@ -211,6 +222,18 @@ Pages occupied by compressor:                 100000.
     expect(parseLoadAvg('{ 1.25 2.50 3.75 }')).toEqual([1.3, 2.5, 3.8]);
     expect(parseBoottime('{ sec = 1000, usec = 156604 } Thu Jan  1 00:16:40 1970', 4_000_000)).toBe(3000);
     expect(parseBoottime('garbage', 4_000_000)).toBe(0);
+    expect(osCpuTicks([])).toBeNull();
+    const t0 = osCpuTicks([
+      { model: 'M4', speed: 2400, times: { user: 100, nice: 10, sys: 80, irq: 10, idle: 800 } },
+      { model: 'M4', speed: 2400, times: { user: 50, nice: 0, sys: 50, irq: 0, idle: 900 } },
+    ])!;
+    const t1 = osCpuTicks([
+      { model: 'M4', speed: 2400, times: { user: 200, nice: 10, sys: 130, irq: 10, idle: 950 } },
+      { model: 'M4', speed: 2400, times: { user: 100, nice: 0, sys: 50, irq: 0, idle: 950 } },
+    ])!;
+    // Core 0: busy +150, idle +150 -> 50%; Core 1: busy +50, idle +50 -> 50%
+    expect(cpuDeltaPct(t0.total, t1.total)).toBe(50);
+    expect(t1.cores.map((c, i) => cpuDeltaPct(t0.cores[i], c))).toEqual([50, 50]);
   });
 
   test("the GPUs of the IOAccelerator registry, the drives' bytes, netstat's interfaces", () => {
@@ -264,12 +287,12 @@ map auto_home 0 0 0 100% /System/Volumes/Data/home
       ['/', 60],
       ['/Volumes/My Disk', 50],
     ]);
-    expect(parseDF('Filesystem 1024-blocks Used Available Capacity Mounted on\n')).toBeNull();
+    expect(parseDF('Filesystem 1024-blocks Used Available Capacity Mounted on\n')).toEqual([]);
   });
 
   test("ps's processes with their whole command lines", () => {
     const procs = parsePS(
-      '  100     1 alice  12.5  3.2  65536 R   01:23 /usr/bin/python3\n  101   100 bob 0.0 0.1 10 Ss 1-02:03:04 /Applications/My App.app/Contents/MacOS/My App\n',
+      '  100     1 alice  12.5  3.2  65536 R   01:23 ttys003 /usr/bin/python3\n  101   100 bob 0.0 0.1 10 Ss 1-02:03:04 ?? /Applications/My App.app/Contents/MacOS/My App\n',
       '  100 /usr/bin/python3 train.py --epochs 10\n',
     );
     expect(procs[0]).toEqual({
@@ -283,8 +306,10 @@ map auto_home 0 0 0 100% /System/Volumes/Data/home
       rssBytes: 65536 * 1024,
       state: 'R',
       elapsed: '01:23',
+      tty: 'ttys003',
     });
     expect(procs[1]).toMatchObject({ name: 'My App', command: '/Applications/My App.app/Contents/MacOS/My App', state: 'S' });
+    expect(procs[1].tty).toBeUndefined();
     expect(splitN('a  b\tc d e', 3)).toEqual(['a', 'b', 'c d e']);
   });
 });

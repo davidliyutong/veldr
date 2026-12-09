@@ -16,6 +16,8 @@
 // left at the end stays there, and one on the alternate screen has no
 // history: what it shows is its program's, which draws it again.
 
+import { inClientScope, onForgetClientScope, scopedKey } from '../lib/clientScope';
+
 /** A scrollbar's numbers: rows in all, the first row shown, rows shown. */
 export interface Bar {
   total: number;
@@ -44,7 +46,12 @@ export const MAX_SCREENS = 200;
 
 const places = new Map<string, Place>();
 
-const key = (m: string, address: string) => `${m}\n${address}`;
+/** A terminal's key, in the client's scope (lib/clientScope.ts). */
+const key = (m: string, address: string) => scopedKey(`${m}\n${address}`);
+
+onForgetClientScope((scope) => {
+  for (const k of [...places.keys()]) if (inClientScope(k, scope)) places.delete(k);
+});
 
 /** Notes where a terminal's view is; one at the end is forgotten. */
 export function noteScroll(m: string, address: string, place: Place | undefined) {

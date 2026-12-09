@@ -12,14 +12,23 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn() } }));
 
+import { storage } from '../brand';
 import { setLocale, t } from '../i18n';
+import { ChatAgentPanel } from '../plugins/chat/AgentPanel';
 import { ChatSettingsPage } from '../plugins/chat/SettingsPage';
-import { isChatProviderEnabled, modelUnavailable, startModelOptions, visibleModelsFor } from '../plugins/chat/api';
+import {
+  isChatProviderEnabled,
+  lastModelFor,
+  modelUnavailable,
+  rememberModel,
+  startModelOptions,
+  visibleModelsFor,
+} from '../plugins/chat/api';
 import { offeredKinds, resetChats } from '../plugins/chat/state';
 import { useProviders } from '../ai/providers';
 import type { ProviderView } from '../ai/types';
-import { useSettings, type SettingDef } from '../settings';
-import { useStore } from '../state/store';
+import { useSettings, type SettingDef, type SettingState, type SettingValue } from '../settings';
+import { loadPref, useStore } from '../state/store';
 import { settle } from './fakeTerms';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -37,10 +46,22 @@ const DEFS: SettingDef[] = [
     default: 'inherit',
     scope: 'machine',
     section: 'chat',
-    group: 'chatModels',
+    group: 'chatAgents',
     order: 80,
+    inheritsFrom: 'chat.permissionMode',
+    entity: { kind: 'agent', id: 'claude' },
   },
-  { key: 'chat.lastModel.claude', type: 'string', default: '', scope: 'app', section: 'chat', group: 'chatModels', order: 120 },
+  {
+    key: 'chat.newTabMenu.claude',
+    type: 'bool',
+    default: true,
+    scope: 'app',
+    section: 'chat',
+    group: 'chatAgents',
+    order: 100,
+    entity: { kind: 'agent', id: 'claude' },
+  },
+  { key: 'chat.lastModel.claude', type: 'string', default: '', scope: 'app', section: 'chat', group: 'chatAgents', order: 120 },
 ];
 
 const agent = (kind: string, o: Partial<ProviderView> = {}): ProviderView => ({
@@ -56,11 +77,12 @@ const agent = (kind: string, o: Partial<ProviderView> = {}): ProviderView => ({
   ...o,
 });
 
-const values = (v: Record<string, unknown>) =>
+const values = (v: Record<string, SettingValue>): Record<string, SettingState> =>
   Object.fromEntries(Object.entries(v).map(([k, x]) => [k, { value: x, source: 'global' as const }]));
 
 beforeEach(() => {
   setLocale('en');
+  storage.remove('chat.lastModel.claude');
   resetChats();
   useSettings.setState({ values: {}, defs: DEFS, loaded: true });
   useProviders.setState({
@@ -79,33 +101,79 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  storage.remove('chat.lastModel.claude');
   useStore.getState().openSettings(false);
   resetChats();
   vi.unstubAllGlobals();
 });
 
 describe('ChatSettingsPage', () => {
-  it("shows the chat settings, each agent's permission mode under its own heading, and where agents and models are set", async () => {
-    await act(async () =>
+  const render = (machine?: string) =>
+    act(async () =>
       root.render(
         createElement(ChatSettingsPage, {
           viewOnly: false,
-          defs: DEFS,
+          // A machine's scope has its settings only (SettingsPage: machineScoped).
+          defs: DEFS.filter((d) => !machine || d.scope !== 'app'),
           rows: (list) => createElement('div', { 'data-rows': list.map((d) => d.key).join(',') }),
           lead: createElement('div', { 'data-lead': '1' }),
           footer: createElement('div', { 'data-footer': '1' }),
           visit: 0,
+          machine,
         }),
       ),
     );
+
+  it('shows the chat settings, then each agent as one row leading to its page', async () => {
+    await render();
     await act(settle);
     const rows = Array.from(host.querySelectorAll('[data-rows]')).map((e) => e.getAttribute('data-rows'));
-    expect(rows).toEqual(['chat.permissionMode,chat.idleStopMinutes', 'chat.permissionMode.claude']);
-    expect(host.textContent).toContain(t('chat.settings.modesTitle'));
-    const open = Array.from(host.querySelectorAll('button')).find((b) => b.textContent === t('chat.settings.registryOpen'))!;
-    await act(async () => open.click());
-    expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'aiproviders', row: 'purpose.chat.claude' });
+    // The plugin's own settings; the model chosen last is no setting to edit,
+    // and an agent's own are on its page.
+    expect(rows).toEqual(['chat.permissionMode,chat.idleStopMinutes']);
+    const claude = host.querySelector<HTMLElement>('[data-chat-agents] [data-agent="claude"]')!;
+    expect(claude.querySelector('.ui-badge')?.textContent).toBe(t('chat.agent.offered'));
+    expect(claude.textContent).toContain(t('settings.followValue', { value: t('vocab.chat.mode.default') }));
+    expect(host.querySelectorAll('[data-chat-agents] [data-agent]').length).toBeGreaterThan(1);
+    await act(async () => claude.querySelector<HTMLButtonElement>('button')!.click());
+    expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'aiproviders', row: 'provider:claude' });
     expect(host.querySelector('[data-footer]')).toBeTruthy();
+  });
+
+  it("lists the agents' modes as rows in a machine's scope, which can have its own", async () => {
+    await render('m1');
+    await act(settle);
+    const rows = Array.from(host.querySelectorAll('[data-rows]')).map((e) => e.getAttribute('data-rows'));
+    expect(rows).toEqual(['chat.permissionMode,chat.idleStopMinutes,chat.permissionMode.claude']);
+    expect(host.querySelector('[data-chat-agents]')).toBeNull();
+  });
+});
+
+describe("an agent's page", () => {
+  it('has its chats’ rows: the start model, the mode and whether the new-tab menu lists it', async () => {
+    await act(async () => root.render(createElement(ChatAgentPanel, { provider: agent('claude'), viewOnly: false })));
+    await act(settle);
+    const row = host.querySelector<HTMLElement>('[data-agent-chats="claude"] [data-key="chat.newTabMenu.claude"]')!;
+    expect(row.textContent).toContain('Show Claude Code in the new tab menu');
+    expect(row.querySelector('[role="switch"]')?.getAttribute('aria-checked')).toBe('true');
+    expect(host.querySelector('[data-key="chat.permissionMode.claude"]')).toBeTruthy();
+  });
+
+  it('links to Plugins settings when the Chats plugin is disabled', async () => {
+    const openSettings = vi.fn();
+    const prev = useStore.getState().openSettings;
+    useStore.setState({ openSettings });
+    useSettings.setState({ values: { ...useSettings.getState().values, 'plugins.chat.enabled': { value: false, source: 'global' } } });
+    try {
+      await act(async () => root.render(createElement(ChatAgentPanel, { provider: agent('claude'), viewOnly: false })));
+      await act(settle);
+      const btn = host.querySelector<HTMLButtonElement>('.chat-agent-why button.link')!;
+      expect(btn).not.toBeNull();
+      await act(async () => btn.click());
+      expect(openSettings).toHaveBeenCalledWith({ page: 'plugins', row: 'chat' });
+    } finally {
+      useStore.setState({ openSettings: prev });
+    }
   });
 });
 
@@ -135,5 +203,23 @@ describe('chat helpers on the registry', () => {
     // All shown: the agent's default when none is chosen.
     useProviders.setState({ providers: [agent('claude')] });
     expect(startModelOptions(values({ 'purpose.chat.claude': 'claude/' }), 'claude')).toEqual({});
+  });
+
+  it('stores chat.lastModel MRU in client prefs with one-way fallback from legacy settings.json', async () => {
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+
+    // Falls back one-way to legacy settings.json value when no client pref exists yet.
+    const legacy = values({ 'purpose.chat.claude': 'claude/@last', 'chat.lastModel.claude': 'opus' });
+    expect(lastModelFor(legacy, 'claude')).toBe('opus');
+
+    // Remembering a new model writes to client prefs only (zero PUT requests to settings.json).
+    useSettings.setState({ values: legacy });
+    await rememberModel('claude', 'sonnet');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(loadPref('chat.lastModel.claude', '')).toBe('sonnet');
+    // Client pref takes precedence over stale legacy settings.json value.
+    expect(lastModelFor(legacy, 'claude')).toBe('sonnet');
+    expect(startModelOptions(legacy, 'claude')).toEqual({ model: 'sonnet' });
   });
 });

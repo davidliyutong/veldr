@@ -1,0 +1,169 @@
+/* The conversation's minimap (Minimap.tsx): a narrow rail over the list's
+   left padding, its marks the user's messages (the accent) and the agent's
+   replies (muted), the part in view behind them. Only its buttons take the
+   pointer: the wheel and presses elsewhere on it reach the list. */
+
+.conv-minimap {
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: 3px;
+  z-index: 2;
+  display: flex;
+  width: 12px;
+  pointer-events: none;
+}
+/* The whole conversation is in view: nothing to go to. */
+.conv-minimap[data-fits] {
+  display: none;
+}
+.conv-minimap-bar {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.conv-minimap-earlier {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 16px;
+  min-height: 0;
+  margin-bottom: 4px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-mute);
+  cursor: pointer;
+  pointer-events: auto;
+}
+@media (hover: hover) {
+  .conv-minimap-earlier:hover:not(:disabled) {
+    background: var(--bg-3);
+    color: var(--fg);
+  }
+}
+.conv-minimap-earlier:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.conv-minimap-earlier > .lucide {
+  width: 12px;
+  height: 12px;
+}
+.conv-minimap-track {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+.conv-minimap-view {
+  position: absolute;
+  left: 0;
+  right: 0;
+  min-height: 6px;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+}
+/* A mark's button is taller than what it draws, so it is easy to hit. */
+.conv-minimap-mark {
+  position: absolute;
+  left: 0;
+  width: 12px;
+  height: 8px;
+  min-height: 0;
+  margin: -4px 0 0;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  cursor: pointer;
+  pointer-events: auto;
+}
+@media (hover: hover) {
+  .conv-minimap-mark:hover {
+    background: transparent;
+  }
+}
+.conv-minimap-mark::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 7px;
+  height: 2px;
+  border-radius: var(--radius-xs);
+  background: var(--fg-mute);
+  opacity: 0.6;
+  transform: translateY(-50%);
+  transition:
+    width 0.12s,
+    opacity 0.12s;
+}
+.conv-minimap-mark[data-role='user']::before {
+  width: 12px;
+  height: 3px;
+  background: var(--accent);
+  opacity: 0.9;
+}
+.conv-minimap-mark:focus-visible::before {
+  width: 12px;
+  opacity: 1;
+}
+@media (hover: hover) {
+  .conv-minimap-mark:hover::before {
+    width: 12px;
+    opacity: 1;
+  }
+}
+.conv-minimap-mark:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.conv-minimap-tip {
+  position: absolute;
+  left: calc(100% + 8px);
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: max-content;
+  max-width: min(320px, 60cqi);
+  padding: 5px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--float);
+  box-shadow: 0 2px 10px var(--shadow);
+  color: var(--fg);
+  font-size: var(--fs-sm);
+  pointer-events: none;
+  transform: translateY(-50%);
+}
+.conv-minimap-tip[data-edge='top'] {
+  transform: none;
+}
+.conv-minimap-tip[data-edge='bottom'] {
+  transform: translateY(-100%);
+}
+.conv-minimap-tip-head {
+  display: flex;
+  gap: 8px;
+  color: var(--fg-dim);
+  font-size: var(--fs-xs);
+}
+.conv-minimap-tip-time {
+  color: var(--fg-mute);
+}
+.conv-minimap-tip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@container (max-width: 520px) {
+  .conv-minimap {
+    display: none;
+  }
+}

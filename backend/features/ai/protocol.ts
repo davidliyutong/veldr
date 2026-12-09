@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { Fail } from '#kernel/fail.ts';
 import type { ModelStatusView } from './models/manager.ts';
 import type { RuntimeInstallStatus } from './native/runtime-manager.ts';
+import type { SubscriptionIsolation } from './providers/subscription.ts';
 import type { AiTextTask } from './settings.ts';
 
 /** Per-task input size caps in UTF-8 bytes. */
@@ -55,6 +56,8 @@ export const translateRunSchema = z.object({
   text: z.string().refine((s) => s.trim().length > 0, 'text is empty'),
   targetLanguage: requiredLang,
   sourceHint: z.enum(['code_comment', 'chat_message', 'text']).optional(),
+  /** The editor's language of a selection from a file (Monaco's id). */
+  codeLanguage: z.string().max(64).optional(),
 });
 
 /** What a dictation that continues says it follows (the text dictated
@@ -226,6 +229,8 @@ export interface TaskAvailability {
   provider: string;
   /** The entry's type (API, agent, local). */
   providerType?: string;
+  /** Isolation tier when the task uses a coding-agent subscription. */
+  isolation?: SubscriptionIsolation;
   model: string;
   reason?: string;
   /** Whether what it sends leaves this computer (an API or a subscription). */
@@ -275,7 +280,10 @@ export interface ReviewItemResult {
   status: ReviewItemStatus;
   summary?: string;
   reason?: string;
-  /** The model that wrote the explanation (items with a summary). */
+  /** What the provider said about an `error` item's failure (Fail.detail). */
+  detail?: string;
+  /** The model that wrote the explanation (items with a summary): the one
+   * the provider reported, else the one the purpose names. */
   model?: string;
   /** When the cached explanation was written (ms since the epoch; `cached` items). */
   createdAt?: number;
@@ -284,6 +292,8 @@ export interface ReviewItemResult {
 export interface ReviewRunResponse {
   task: 'review';
   provider: string;
+  /** The model the provider reported for this request's explanations, else
+   * the one the purpose names ('' for an agent's default model). */
   model: string;
   promptVersion: string;
   items: ReviewItemResult[];

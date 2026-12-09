@@ -14,7 +14,7 @@
 // one's repository.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
 let followed: string | undefined;
@@ -27,10 +27,6 @@ const here = () => {
   const layout = m ? useTerms.getState().machines[m]?.layout : undefined;
   return places?.[`${m}/${layout?.workspaces[layout.selected]?.id}`];
 };
-vi.mock('../plugins/files/FilesPanel', () => ({
-  followedDir: () => (places ? here()?.focused : followed),
-  recentDirectory: () => (places ? here()?.recent : undefined),
-}));
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 vi.mock('../plugins/monaco', () => ({ createEditor: vi.fn(), createDiffEditor: vi.fn(), loadMonaco: vi.fn() }));
 
@@ -40,11 +36,22 @@ import type { Layout } from '../term/layout';
 import type { MachineState } from '../lib/machine';
 import { t } from '../i18n';
 import { useSettings } from '../settings';
+import { FileExplorerService, serviceRegistry, type FileExplorerApi } from '../plugins/platform';
 import { GitPanel } from '../plugins/git/GitPanel';
 import { forgetPanels } from '../plugins/git/memory';
 import { forgetRepos, useGit } from '../plugins/git/state';
 import type { StatusFile } from '../plugins/git/api';
 import { settle } from './fakeTerms';
+import { inPanel } from './inPanel';
+
+/** The repository the panel shows (its name, which the picker shows when
+ * there are several). */
+const shownRepo = (host: HTMLElement) => host.querySelector<HTMLElement>('.git-branch')?.dataset.repo?.split('/').pop();
+
+serviceRegistry.provide(FileExplorerService, {
+  followedDir: () => (places ? here()?.focused : followed),
+  recentDirectory: () => (places ? here()?.recent : undefined),
+} as FileExplorerApi);
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -68,7 +75,7 @@ describe('the Git panel', () => {
   };
   const mount = async () => {
     root = createRoot(host);
-    await act(async () => root.render(createElement(GitPanel)));
+    await act(async () => root.render(inPanel(GitPanel)));
     await flush();
   };
   /** The followed directory moves (a terminal's cd). */
@@ -151,13 +158,13 @@ describe('the Git panel', () => {
   // untouched, nothing loading, also while the new directory's repository
   // is asked or could not be asked.
   it('stays as it is when the directory moves inside the repository', async () => {
-    const view = host.querySelector('.git-toolbar');
-    expect(view?.textContent).toContain('repo');
+    const view = host.querySelector('.git-branch');
+    expect(shownRepo(host)).toBe('repo');
     await type('half a message');
     await act(async () => amend().click());
     await act(async () => row('top.txt')!.click());
     const same = () => {
-      expect(host.querySelector('.git-toolbar')).toBe(view);
+      expect(host.querySelector('.git-branch')).toBe(view);
       expect(host.textContent).not.toContain(t('git.loading'));
       expect(host.textContent).not.toContain(t('git.noRepo'));
       expect(box().value).toBe('half a message');
@@ -193,7 +200,7 @@ describe('the Git panel', () => {
   it('shows a nested repository and a directory outside repositories', async () => {
     await cd(`${INNER}/src`);
     await flush();
-    expect(host.querySelector('.git-title')!.textContent).toBe('lib');
+    expect(shownRepo(host)).toBe('lib');
     expect(host.querySelector('.git-repo-pick')).not.toBeNull();
     await cd('/elsewhere');
     await flush();
@@ -202,7 +209,7 @@ describe('the Git panel', () => {
     // Back in the repository, its view as it was.
     await cd(`${ROOT}/src`);
     await flush();
-    expect(host.querySelector('.git-title')!.textContent).toBe('repo');
+    expect(shownRepo(host)).toBe('repo');
   });
 
   it('shows the view as it was when the panel comes back', async () => {
@@ -245,11 +252,21 @@ describe('the Git panel', () => {
     expect(host.querySelector<HTMLElement>('.git-groups')!.scrollTop).toBe(40);
     expect(host.querySelector<HTMLElement>('.git-history-list')!.scrollTop).toBe(20);
 
+    // A reload: the message and Amend come back from the browser.
+    await act(async () => root.unmount());
+    forgetPanels(true);
+    await mount();
+    expect([box().value, amend().checked]).toEqual(['wip', true]);
+
     // A commit clears the message and Amend, also for the next time.
     await act(async () => button(t('git.commit.amendButton'))!.click());
     await flush();
     expect([box().value, amend().checked]).toEqual(['', false]);
     await act(async () => root.unmount());
+    await mount();
+    expect([box().value, amend().checked]).toEqual(['', false]);
+    await act(async () => root.unmount());
+    forgetPanels(true);
     await mount();
     expect([box().value, amend().checked]).toEqual(['', false]);
     // The stashes closed again (kept per browser).
@@ -266,7 +283,7 @@ describe('the Git panel across machines and workspaces', () => {
   const flush = async () => {
     for (let i = 0; i < 4; i++) await act(async () => settle());
   };
-  const title = () => host.querySelector('.git-title')?.textContent;
+  const title = () => shownRepo(host);
   const layout = (...ids: string[]): Layout => ({
     version: 2,
     workspaces: ids.map((id) => ({ id, name: '', cwd: '', tabs: [], selected: 0 })),
@@ -331,7 +348,7 @@ describe('the Git panel across machines and workspaces', () => {
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
-    await act(async () => root.render(createElement(GitPanel)));
+    await act(async () => root.render(inPanel(GitPanel)));
     await flush();
   });
   afterEach(async () => {
@@ -464,7 +481,7 @@ describe('focused editor and diff pane tracking for nested repositories', () => 
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
-    await act(async () => root.render(createElement(GitPanel)));
+    await act(async () => root.render(inPanel(GitPanel)));
     await flush();
   });
 
@@ -477,7 +494,7 @@ describe('focused editor and diff pane tracking for nested repositories', () => 
 
   it('tracks the innermost repository of a focused editor or diff pane', async () => {
     // Editor in INNER is focused -> GitPanel shows INNER and offers ROOT in picker.
-    expect(host.querySelector('.git-title')!.textContent).toBe('lib');
+    expect(shownRepo(host)).toBe('lib');
     expect(host.querySelector('.git-repo-pick')).not.toBeNull();
     // Switch focus to the diff pane targeting ROOT -> GitPanel switches to ROOT.
     await act(async () =>
@@ -500,6 +517,6 @@ describe('focused editor and diff pane tracking for nested repositories', () => 
       })),
     );
     await flush();
-    expect(host.querySelector('.git-title')!.textContent).toBe('repo');
+    expect(shownRepo(host)).toBe('repo');
   });
 });

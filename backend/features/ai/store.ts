@@ -142,6 +142,8 @@ export interface DictationHabit {
   final: string;
   /** When it was kept (ms). */
   at: number;
+  /** Its row, to forget it alone (listHabits gives it). */
+  id?: number;
 }
 
 /** text cut to HABIT_MAX_CHARS characters (code points). */
@@ -301,6 +303,8 @@ export interface AiPersistence {
   listHabits(user: string, nowMs?: number): DictationHabit[] | Promise<DictationHabit[]>;
   /** Forgets user's dictations; how many. */
   clearHabits(user: string): number | Promise<number>;
+  /** Forgets one of user's dictations; whether it was there. */
+  deleteHabit(user: string, id: number): boolean | Promise<boolean>;
   close?(): Promise<void>;
 }
 
@@ -829,17 +833,27 @@ export class AiStore implements AiPersistence {
   listHabits(user: string, nowMs = Date.now()): DictationHabit[] {
     const query = (db: ReadOnlyDB) =>
       db.all<DictationHabit>(
-        'SELECT surface, raw, final, at FROM ai_dictation_habits WHERE user = ? AND at > ? ORDER BY at DESC, id DESC LIMIT ?',
+        'SELECT id, surface, raw, final, at FROM ai_dictation_habits WHERE user = ? AND at > ? ORDER BY at DESC, id DESC LIMIT ?',
         user,
         nowMs - HABITS_TTL_MS,
         HABITS_PER_USER,
       );
     const rows = (this.readOnly ? this.useReadOnly(query) : this.use((db) => query(db))) ?? [];
-    return rows.map((r) => ({ surface: String(r.surface), raw: String(r.raw), final: String(r.final), at: Number(r.at) }));
+    return rows.map((r) => ({
+      id: Number(r.id),
+      surface: String(r.surface),
+      raw: String(r.raw),
+      final: String(r.final),
+      at: Number(r.at),
+    }));
   }
 
   clearHabits(user: string): number {
     return this.useStrict((db) => Number(db.run('DELETE FROM ai_dictation_habits WHERE user = ?', user).changes) || 0);
+  }
+
+  deleteHabit(user: string, id: number): boolean {
+    return this.useStrict((db) => Number(db.run('DELETE FROM ai_dictation_habits WHERE user = ? AND id = ?', user, id).changes) > 0);
   }
 
   clearCache(req: ClearCacheRequest): number {
@@ -984,7 +998,7 @@ export class MemoryAiStore implements AiPersistence {
     return this.habits
       .filter((h) => h.user === user && h.at > nowMs - HABITS_TTL_MS)
       .slice(0, HABITS_PER_USER)
-      .map(({ surface, raw, final, at }) => ({ surface, raw, final, at }));
+      .map(({ id, surface, raw, final, at }) => ({ id, surface, raw, final, at }));
   }
 
   clearHabits(user: string): number {
@@ -992,6 +1006,13 @@ export class MemoryAiStore implements AiPersistence {
     const before = this.habits.length;
     this.habits = this.habits.filter((h) => h.user !== user);
     return before - this.habits.length;
+  }
+
+  deleteHabit(user: string, id: number): boolean {
+    if (this.readOnly) throw new Fail('read_only', 403, 'AI store is read-only');
+    const before = this.habits.length;
+    this.habits = this.habits.filter((h) => h.user !== user || h.id !== id);
+    return this.habits.length < before;
   }
 
   queryCounters(range: UsageRange, nowMs = Date.now()): CounterRow[] {

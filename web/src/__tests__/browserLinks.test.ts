@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// @vitest-environment-options {"url": "http://127.0.0.1:5173/"}
+// @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
 // Cmd/Ctrl+click on a URL in a terminal (terminal/links.ts openLink): by
 // default a loopback address in a browser pane of a new tab (a remote
@@ -7,12 +7,11 @@
 // browser.openLinks at all, every address a pane can show in one.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { APP_SLUG } from '../brand';
 
 const shell = vi.hoisted(() => ({ current: undefined as undefined | { browser?: object } }));
-vi.mock('../shell', () => ({
-  get desktopShell() {
-    return shell.current;
-  },
+vi.mock('../host/desktop/bridge', () => ({
+  readDesktopShell: () => shell.current,
 }));
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
@@ -102,14 +101,16 @@ describe('a loopback URL in a terminal of a remote machine', () => {
     expect(forwardGranted('a', 3000)).toBe(false);
   });
 
-  it('opens nothing for the hub’s own address, under either loopback name', async () => {
-    // The UI is on 127.0.0.1:5173; a machine's port of that number reads
-    // as the hub's address and is not opened from a text.
-    for (const url of ['http://127.0.0.1:5173/api/m/a/hc/stop', 'http://localhost:5173/', 'http://[::1]:5173/x', 'https://localhost:5173/'])
+  it('opens nothing for the app’s own address, under any scheme and port', async () => {
+    // The UI is at https://<slug>.localhost, which the desktop shell answers.
+    for (const url of [
+      `https://${APP_SLUG}.localhost/api/m/a/hc/stop`,
+      `http://${APP_SLUG}.localhost:5173/`,
+      `https://h1.hub.${APP_SLUG}.localhost/x`,
+    ])
       await click(url);
     expect(open).not.toHaveBeenCalled();
     expect(tabs().length).toBe(1);
-    expect(forwardGranted('a', 5173)).toBe(false);
   });
 
   it('asks the hub whether forwards are available when it does not know yet', async () => {
@@ -144,30 +145,18 @@ describe('a URL below localhost', () => {
     expect(open).not.toHaveBeenCalled();
   });
 
-  it('opens in a pane of the desktop app as written for the local machine, and outside in a browser', async () => {
+  it('opens in a pane as written for the local machine', async () => {
     useStore.getState().selectMachine('l');
     const local = () => L.pluginViews(hub.model.layout('l')!.workspaces[0], 'browser', 'page').map((v) => v.view);
-    // A browser frames the other loopback name only.
     await click('http://app.localhost:3000/x', 'l');
-    expect(open).toHaveBeenCalledWith('http://app.localhost:3000/x', '_blank', 'noopener,noreferrer');
-    expect(local()).toEqual([]);
-    shell.current = { browser: {} };
-    await click('http://app.localhost:3000/x', 'l');
-    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).not.toHaveBeenCalled();
     expect(local()).toMatchObject([{ url: 'http://app.localhost:3000/x' }]);
     expect(local()[0].m).toBeUndefined();
   });
 });
 
 describe('any other URL', () => {
-  it('opens outside in a browser', async () => {
-    await click('https://example.com/a');
-    expect(open).toHaveBeenCalledWith('https://example.com/a', '_blank', 'noopener,noreferrer');
-    expect(tabs().length).toBe(1);
-  });
-
-  it('opens outside in the desktop app too, in the system’s browser', async () => {
-    shell.current = { browser: {} };
+  it('opens outside in the system’s browser by default', async () => {
     for (const url of ['https://example.com/a', 'http://192.168.1.5:3000/', 'http://intranet.corp/x']) await click(url);
     expect(open.mock.calls.map((c: unknown[]) => c[0])).toEqual([
       'https://example.com/a',
@@ -177,15 +166,10 @@ describe('any other URL', () => {
     expect(tabs().length).toBe(1);
   });
 
-  it('opens in a browser pane of the desktop app with the setting at all', async () => {
+  it('opens in a browser pane with the setting at all', async () => {
     set('browser.openLinks', 'all');
-    // A browser cannot frame it: outside still.
     await click('https://example.com/a');
-    expect(open).toHaveBeenCalledTimes(1);
-    expect(tabs().length).toBe(1);
-    shell.current = { browser: {} };
-    await click('https://example.com/a');
-    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).not.toHaveBeenCalled();
     expect(views()).toMatchObject([{ url: 'https://example.com/a' }]);
     expect(views()[0].m).toBeUndefined();
     // Loopback addresses as by default.

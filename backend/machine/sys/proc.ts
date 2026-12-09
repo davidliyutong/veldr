@@ -47,7 +47,7 @@ export function socketPair(): [number, number] {
 }
 
 /** The offsets of struct kinfo_proc (macOS, 64-bit) that parentOf reads. */
-const KINFO = { size: 648, pid: 40, comm: 243, commLen: 17, ppid: 560, pgid: 564 };
+const KINFO = { size: 648, pid: 40, comm: 243, commLen: 17, ppid: 560, pgid: 564, tpgid: 576 };
 
 /** pid's kinfo_proc (sysctl kern.proc.pid), null when the process is gone. */
 function kinfo(pid: number): Buffer | null {
@@ -101,6 +101,37 @@ export function startOf(pid: number): number | null {
   return Number(k.readBigInt64LE(0)) * 1000 + k.readInt32LE(8) / 1000;
 }
 
+let bootId: string | undefined;
+
+/** What tells process pid from a later one given the same number: when it
+ * started, as text (Linux: this boot's id and the clock ticks after boot,
+ * field 22 of /proc/<pid>/stat; macOS: kinfo_proc's p_starttime). It stays
+ * across exec. null when pid is gone or cannot be read. A process that
+ * signals a pid it recorded earlier (a pid file) compares it first: the
+ * number alone may name another program by then. */
+export function startToken(pid: number): string | null {
+  if (!(pid > 0)) return null;
+  if (darwin) {
+    const k = kinfo(pid);
+    return k ? `${k.readBigInt64LE(0)}.${k.readInt32LE(8)}` : null;
+  }
+  if (!linux) return null;
+  let s: string;
+  try {
+    s = readFileSync(`/proc/${pid}/stat`, 'latin1');
+    bootId ??= readFileSync('/proc/sys/kernel/random/boot_id', 'latin1').trim();
+  } catch {
+    return null;
+  }
+  // The fields after the command name (field 2, in parentheses) start
+  // with field 3.
+  const start = s
+    .slice(s.lastIndexOf(')') + 1)
+    .trim()
+    .split(/\s+/)[19];
+  return start && /^\d+$/.test(start) ? `${bootId}:${start}` : null;
+}
+
 /** The processes of process group pgid, at most max (macOS: sysctl
  * kern.proc.pgrp, no program run); null when the table cannot be read. */
 export function processGroup(pgid: number, max: number): Array<{ pid: number; ppid: number; pgid: number }> | null {
@@ -124,6 +155,130 @@ export function processGroup(pgid: number, max: number): Array<{ pid: number; pp
     procs.push({ pid: k.readInt32LE(KINFO.pid), ppid: k.readInt32LE(KINFO.ppid), pgid: k.readInt32LE(KINFO.pgid) });
   }
   return procs;
+}
+
+/** libproc's flavors and sizes (sys/proc_info.h) that openFiles reads:
+ * PROC_PIDLISTFDS lists struct proc_fdinfo { int32 proc_fd; uint32
+ * proc_fdtype; }, PROC_PIDFDVNODEPATHINFO fills struct
+ * vnode_fdinfowithpath { proc_fileinfo (24 bytes); vnode_info (152 bytes);
+ * char vip_path[MAXPATHLEN] }. */
+const LIBPROC = { listFds: 1, fdInfoSize: 8, vnodeType: 1, vnodePathInfo: 2, vnodePathSize: 1200, pathOffset: 176, maxPath: 1024 };
+
+/** The absolute paths of the files and directories pid holds open (macOS:
+ * libproc, which lsof uses; the user's own processes only), at most max of
+ * them; null when they cannot be read (another user's process, or gone). */
+export function openFiles(pid: number, max: number): string[] | null {
+  if (!darwin) throw new Error(`no libproc on ${process.platform}`);
+  const l = libc();
+  // With no buffer: the size the list needs now; a few more may open
+  // before the second call, which reads what fits.
+  const need = l.proc_pidinfo(pid, LIBPROC.listFds, 0n, null, 0);
+  if (need <= 0) return null;
+  const n = Math.min(Math.floor(need / LIBPROC.fdInfoSize) + 16, max);
+  const list = Buffer.alloc(n * LIBPROC.fdInfoSize);
+  const got = l.proc_pidinfo(pid, LIBPROC.listFds, 0n, list, list.length);
+  if (got <= 0) return null;
+  const info = Buffer.alloc(LIBPROC.vnodePathSize);
+  const out: string[] = [];
+  for (let i = 0; i < Math.floor(got / LIBPROC.fdInfoSize) && out.length < max; i++) {
+    const fd = list.readInt32LE(i * LIBPROC.fdInfoSize);
+    if (list.readUInt32LE(i * LIBPROC.fdInfoSize + 4) !== LIBPROC.vnodeType) continue;
+    // Closed meanwhile, or not a vnode with a path: passed over.
+    if (l.proc_pidfdinfo(pid, fd, LIBPROC.vnodePathInfo, info, info.length) !== LIBPROC.vnodePathSize) continue;
+    const p = info.subarray(LIBPROC.pathOffset, LIBPROC.pathOffset + LIBPROC.maxPath);
+    const end = p.indexOf(0);
+    const path = p.subarray(0, end < 0 ? p.length : end).toString('utf8');
+    if (path.startsWith('/')) out.push(path);
+  }
+  return out;
+}
+
+/** libproc's PROC_PIDVNODEPATHINFO (sys/proc_info.h): struct
+ * proc_vnodepathinfo { vnode_info_path pvi_cdir, pvi_rdir }, each a
+ * vnode_info (152 bytes) and its path (MAXPATHLEN). */
+const CWDINFO = { flavor: 9, size: 2 * (152 + 1024), pathOffset: 152, maxPath: 1024 };
+
+/** pid's working directory (macOS: libproc, the user's own processes only;
+ * Linux reads /proc/<pid>/cwd itself); null when it cannot be read. */
+export function cwdOf(pid: number): string | null {
+  if (!darwin) throw new Error(`no libproc on ${process.platform}`);
+  const info = Buffer.alloc(CWDINFO.size);
+  if (libc().proc_pidinfo(pid, CWDINFO.flavor, 0n, info, info.length) !== CWDINFO.size) return null;
+  const p = info.subarray(CWDINFO.pathOffset, CWDINFO.pathOffset + CWDINFO.maxPath);
+  const end = p.indexOf(0);
+  const path = p.subarray(0, end < 0 ? p.length : end).toString('utf8');
+  return path.startsWith('/') ? path : null;
+}
+
+/** What pid was started with (sysctl kern.procargs2, the user's own
+ * processes only), within max bytes: its arguments and its environment;
+ * null when they cannot be read. The buffer holds argc, the executable's
+ * path, argv and then the environment, each NUL-terminated. */
+function procargs(pid: number, max: number): { argv: string[]; env: Map<string, string> } | null {
+  // CTL_KERN, KERN_PROCARGS2, pid
+  const mib = Buffer.alloc(12);
+  mib.writeInt32LE(1, 0);
+  mib.writeInt32LE(49, 4);
+  mib.writeInt32LE(pid, 8);
+  const size = Buffer.alloc(8);
+  if (libc().sysctl(mib, 3, null, size, null, 0n) !== 0) return null;
+  const n = Math.min(Number(size.readBigUInt64LE(0)), max);
+  if (n < 4) return null;
+  const out = Buffer.alloc(n);
+  size.writeBigUInt64LE(BigInt(n));
+  if (libc().sysctl(mib, 3, out, size, null, 0n) !== 0) return null;
+  const b = out.subarray(0, Math.min(Number(size.readBigUInt64LE(0)), n));
+  if (b.length < 4) return null;
+  const argc = b.readInt32LE(0);
+  let i = 4;
+  const next = (): string | null => {
+    const end = b.indexOf(0, i);
+    if (end < 0) return null;
+    const s = b.subarray(i, end).toString('utf8');
+    i = end + 1;
+    return s;
+  };
+  // The executable's path, then the NULs that pad it.
+  if (next() === null) return null;
+  while (i < b.length && b[i] === 0) i++;
+  const argv: string[] = [];
+  for (let a = 0; a < argc; a++) {
+    const v = next();
+    if (v === null) return null;
+    argv.push(v);
+  }
+  const env = new Map<string, string>();
+  for (let s = next(); s !== null && s !== ''; s = next()) {
+    const eq = s.indexOf('=');
+    if (eq > 0) env.set(s.slice(0, eq), s.slice(eq + 1));
+  }
+  return { argv, env };
+}
+
+/** The environment pid was started with (macOS), within max bytes; null
+ * when it cannot be read. */
+export function environOf(pid: number, max: number): Map<string, string> | null {
+  if (!darwin) throw new Error(`no kern.procargs2 on ${process.platform}`);
+  return procargs(pid, max)?.env ?? null;
+}
+
+/** The foreground process group of pid's controlling terminal (macOS:
+ * kinfo_proc's e_tpgid; Linux reads /proc/<pid>/stat itself); null when pid
+ * is gone or has no terminal. */
+export function tpgidOf(pid: number): number | null {
+  if (!darwin) throw new Error(`no kinfo_proc on ${process.platform}`);
+  const k = kinfo(pid);
+  if (!k) return null;
+  const v = k.readInt32LE(KINFO.tpgid);
+  return v > 0 ? v : null;
+}
+
+/** The arguments pid was started with (macOS; Linux reads
+ * /proc/<pid>/cmdline itself), within max bytes; null when they cannot be
+ * read. */
+export function argvOf(pid: number, max = 64 << 10): string[] | null {
+  if (!darwin) throw new Error(`no kern.procargs2 on ${process.platform}`);
+  return procargs(pid, max)?.argv ?? null;
 }
 
 /** pid's process group on macOS (kinfo_proc's e_pgid), null when gone. */

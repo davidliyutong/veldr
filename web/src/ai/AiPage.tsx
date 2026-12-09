@@ -12,6 +12,8 @@ import { Suspense, useEffect, useMemo, useRef, useState, type MouseEvent, type R
 import { KeyRound, PlugZap, Trash2 } from 'lucide-react';
 import { t, type MessageKey } from '../i18n';
 import { openMenu, type MenuEntry } from '../contextMenu';
+import { confirmDialog } from '../dialog';
+import { Select, StatusBadge, Switch, TabPanel, Tabs, undoToast, type Status } from '../ui';
 import { setSetting, useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { pluginSwitch, usePluginList, usePluginOn } from '../plugins/registry';
@@ -20,7 +22,7 @@ import { agentMachine, ModelPicker, reasonLabel } from './ModelPicker';
 import { ModelChecklist } from './ModelChecklist';
 import { ProviderPageHead, ProviderRows, type ProviderRow } from './ProviderRows';
 import { agentTitle, capsLabel, logoOf, nameOf, purposeDescription, purposeTitle, typeLabel } from './labels';
-import { useProviderPanels } from './panels';
+import { ProviderRowStatus, useProviderPanels } from './panels';
 import { providerErrorText, providersApi, useModels, useProviders } from './providers';
 import {
   DEFAULT_BASE_URLS,
@@ -28,16 +30,20 @@ import {
   isApiType,
   parsePurpose,
   purposeKey,
+  shows,
+  LAST,
   type Addable,
   type ApiType,
   type FimStyle,
   type ProviderView,
   type PurposeView,
 } from './types';
+import { anyString, oneOf, useSettingsMemory } from '../components/settings/memory';
 import type { CorePageProps } from '../components/settings/pages';
 
 export const AI_PAGE = 'aiproviders';
 type Tab = 'providers' | 'purposes';
+const TABS: readonly Tab[] = ['providers', 'purposes'];
 
 /** Where a row of openSettings({page: 'aiproviders', row}) is. */
 function placeOf(row: string | undefined): { tab: Tab; provider?: string } | undefined {
@@ -49,9 +55,15 @@ function placeOf(row: string | undefined): { tab: Tab; provider?: string } | und
 
 export function AiPage({ viewOnly, visit }: CorePageProps) {
   const asked = useStore((s) => s.settingsTab?.view.row);
-  const [tab, setTab] = useState<Tab>(() => placeOf(asked)?.tab ?? 'providers');
-  const [open, setOpen] = useState<string | undefined>(() => placeOf(asked)?.provider);
+  // The tab and provider shown last are shown again (settings/memory.ts),
+  // unless asked for a place; a provider removed since is not.
+  const [tab, setTab] = useSettingsMemory<Tab>('ai.tab', 'providers', oneOf(TABS), placeOf(asked)?.tab);
+  const [remembered, setOpen] = useSettingsMemory<string>('ai.provider', '', anyString, placeOf(asked)?.provider);
+  const gone = useProviders((s) => s.loaded && !!remembered && !s.providers.some((x) => x.id === remembered));
+  const open = remembered && !(gone && remembered !== placeOf(asked)?.provider) ? remembered : undefined;
   const [draft, setDraft] = useState<ApiType>();
+  // The purpose a provider was opened from: Back returns to it.
+  const [from, setFrom] = useState<string>();
   const loaded = useProviders((s) => s.loaded);
   const error = useProviders((s) => s.error);
 
@@ -68,48 +80,62 @@ export function AiPage({ viewOnly, visit }: CorePageProps) {
   const seen = useRef(visit);
   useEffect(() => {
     if (seen.current !== visit) {
-      setOpen(undefined);
+      setOpen('');
       setDraft(undefined);
     }
     seen.current = visit;
   }, [visit]);
 
   return (
-    <div className="ai-page">
-      <div className="segmented ai-page-tabs" role="tablist" aria-label={t('settings.section.aiproviders')}>
-        {(['providers', 'purposes'] as const).map((id) => (
-          <button
-            key={id}
-            type="button"
-            role="tab"
-            aria-selected={tab === id}
-            className={tab === id ? 'on' : ''}
-            onClick={() => {
-              setTab(id);
-              setOpen(undefined);
-              setDraft(undefined);
-            }}
-          >
-            {t(`aiProviders.tab.${id}` as MessageKey)}
-          </button>
-        ))}
-      </div>
+    <div>
+      <h2 className="settings-page-title">{t('settings.section.aiproviders')}</h2>
+      <Tabs<Tab>
+        idBase="ai-page"
+        tabs={(['providers', 'purposes'] as const).map((id) => ({ value: id, label: t(`aiProviders.tab.${id}` as MessageKey) }))}
+        value={tab}
+        aria-label={t('settings.section.aiproviders')}
+        onChange={(id) => {
+          setTab(id);
+          setOpen('');
+          setDraft(undefined);
+          setFrom(undefined);
+        }}
+      />
       {error && (
         <p className="error small" role="alert">
           {error}
         </p>
       )}
-      {!loaded ? (
-        <p className="muted small">{t('aiProviders.loading')}</p>
-      ) : tab === 'purposes' ? (
-        <PurposesTab viewOnly={viewOnly} onOpenProvider={(id) => (setTab('providers'), setOpen(id))} />
-      ) : draft ? (
-        <AddApiProvider type={draft} onDone={(id) => (setDraft(undefined), setOpen(id))} onCancel={() => setDraft(undefined)} />
-      ) : open ? (
-        <ProviderPage id={open} viewOnly={viewOnly} onBack={() => setOpen(undefined)} onPurposes={() => setTab('purposes')} />
-      ) : (
-        <ProvidersTab viewOnly={viewOnly} onOpen={setOpen} onAddApi={setDraft} />
-      )}
+      <TabPanel idBase="ai-page" value={tab}>
+        {!loaded ? (
+          <p className="muted small">{t('aiProviders.loading')}</p>
+        ) : tab === 'purposes' ? (
+          <PurposesTab
+            viewOnly={viewOnly}
+            back={from}
+            onOpenProvider={(id, purpose) => {
+              setFrom(purpose);
+              setTab('providers');
+              setOpen(id);
+            }}
+          />
+        ) : draft ? (
+          <AddApiProvider type={draft} onDone={(id) => (setDraft(undefined), setOpen(id))} onCancel={() => setDraft(undefined)} />
+        ) : open ? (
+          <ProviderPage
+            id={open}
+            viewOnly={viewOnly}
+            backLabel={from ? t('aiProviders.purposes.backTo') : undefined}
+            onBack={() => {
+              setOpen('');
+              if (from) setTab('purposes');
+            }}
+            onPurposes={() => setTab('purposes')}
+          />
+        ) : (
+          <ProvidersTab viewOnly={viewOnly} onOpen={setOpen} onAddApi={setDraft} />
+        )}
+      </TabPanel>
     </div>
   );
 }
@@ -122,12 +148,16 @@ function ProvidersTab({ viewOnly, onOpen, onAddApi }: { viewOnly: boolean; onOpe
   const problems = useProviders((s) => s.problems);
   const level = useSettings((s) => s.level);
   const admin = level === 'admin' && !viewOnly;
-  const rows: ProviderRow[] = providers.map((p) => ({
+  const groupOf = (p: ProviderView) => (p.type === 'agent' ? 0 : isApiType(p.type) ? 1 : 2);
+  const sorted = [...providers].sort((a, b) => groupOf(a) - groupOf(b) || (groupOf(a) === 1 ? nameOf(a).localeCompare(nameOf(b)) : 0));
+  const rows: ProviderRow[] = sorted.map((p) => ({
     id: p.id,
+    group: t(`aiProviders.group.${['agent', 'api', 'local'][groupOf(p)]}` as MessageKey),
     logo: logoOf(p),
     name: nameOf(p),
     summary: [typeLabel(p.type), capsLabel(p.caps)].filter(Boolean).join(' · '),
     note: p.enabled && !p.status.available ? reasonLabel(p.status.reason) : undefined,
+    status: <ProviderRowStatus provider={p} viewOnly={viewOnly} />,
     on: p.enabled,
     locked: viewOnly,
     modified: p.visibleModels.length > 0 || p.manualModels.length > 0,
@@ -158,10 +188,41 @@ function ProvidersTab({ viewOnly, onOpen, onAddApi }: { viewOnly: boolean; onOpe
         toggleLabel={(r) => t('aiProviders.toggle', { provider: r.name })}
         onAdd={admin ? add : undefined}
         addLabel={t('aiProviders.add')}
+        // Removing is the administrators', as adding is.
+        menu={(r) => {
+          const p = providers.find((x) => x.id === r.id);
+          return admin && p ? [{ label: t('aiProviders.remove'), danger: true, run: () => void removeProvider(p) }] : [];
+        }}
       />
       {!admin && !viewOnly && <p className="muted small">{t('aiProviders.adminOnly')}</p>}
     </>
   );
+}
+
+/** Removes a provider after asking, naming the purposes that use it;
+ * then done (its page goes back to the list). */
+async function removeProvider(p: ProviderView, done: () => void = () => {}) {
+  const values = useSettings.getState().values;
+  const used = useProviders
+    .getState()
+    .purposes.filter((pp) => parsePurpose(String(values[pp.key]?.value ?? pp.value))?.provider === p.id)
+    .map(purposeTitle);
+  if (
+    !(await confirmDialog({
+      title: t('aiProviders.remove.title', { provider: nameOf(p) }),
+      message: used.length ? t('aiProviders.remove.messageUsed', { purposes: used.join(', ') }) : t('aiProviders.remove.message'),
+      confirm: t('aiProviders.remove'),
+      danger: true,
+    }))
+  )
+    return;
+  try {
+    await providersApi.remove(p.id);
+    useProviders.setState((s) => ({ providers: s.providers.filter((x) => x.id !== p.id) }));
+    done();
+  } catch (e) {
+    useProviders.setState({ error: providerErrorText(e) });
+  }
 }
 
 async function toggle(id: string, enabled: boolean) {
@@ -193,14 +254,19 @@ function addMenu(addable: readonly Addable[], onAddApi: (t: ApiType) => void, on
     })),
     'sep',
     ...agents.map((a): MenuEntry => ({
-      label:
-        a.kind === 'claude' || a.kind === 'codex' ? agentTitle(a.kind!) : t('aiProviders.add.chatOnly', { agent: agentTitle(a.kind!) }),
+      label: agentTitle(a.kind!),
+      hint: a.exists ? t('aiProviders.add.exists') : undefined,
       icon: <ProviderLogo provider={logoOf({ type: 'agent', kind: a.kind, name: '' })} />,
       disabled: a.exists,
       run: () => void create(a),
     })),
     'sep',
-    ...local.map((a): MenuEntry => ({ label: t('aiProviders.type.local'), disabled: a.exists, run: () => void create(a) })),
+    ...local.map((a): MenuEntry => ({
+      label: t('aiProviders.type.local'),
+      hint: a.exists ? t('aiProviders.add.exists') : undefined,
+      disabled: a.exists,
+      run: () => void create(a),
+    })),
   ];
 }
 
@@ -225,6 +291,8 @@ function AddApiProvider({ type, onDone, onCancel }: { type: ApiType; onDone(id: 
         fim: fim || undefined,
       });
       useProviders.getState().put(v);
+      // Its models, at once rather than on the first Refresh.
+      void useProviders.getState().refreshModels(v.id);
       onDone(v.id);
     } catch (e) {
       setError(providerErrorText(e));
@@ -261,7 +329,15 @@ function AddApiProvider({ type, onDone, onCancel }: { type: ApiType; onDone(id: 
         label={t('aiProviders.field.apiKey')}
         desc={t(type === 'openai-compatible' ? 'aiProviders.field.apiKey.optional' : 'aiProviders.field.apiKey.desc')}
       >
-        <input className="settings-input" type="password" autoComplete="off" value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
+        <input
+          className="settings-input"
+          type="password"
+          autoComplete="new-password"
+          data-1p-ignore=""
+          data-lpignore="true"
+          value={apiKey}
+          onChange={(e) => setApiKey(e.target.value)}
+        />
       </Field>
       {type === 'openai-compatible' && <FimField value={fim} onChange={setFim} />}
       <p className="muted small">{t('aiProviders.privacy')}</p>
@@ -295,20 +371,35 @@ function Field({ label, desc, children }: { label: string; desc?: string; childr
 function FimField({ value, onChange, disabled }: { value: FimStyle | ''; onChange(v: FimStyle | ''): void; disabled?: boolean }) {
   return (
     <Field label={t('aiProviders.field.fim')} desc={t('aiProviders.field.fim.desc')}>
-      <select className="settings-input" value={value} disabled={disabled} onChange={(e) => onChange(e.target.value as FimStyle | '')}>
-        <option value="">{t('aiProviders.fim.none')}</option>
-        {FIM_STYLES.map((s) => (
-          <option key={s} value={s}>
-            {t(`aiProviders.fim.${s}` as MessageKey)}
-          </option>
-        ))}
-      </select>
+      <Select<FimStyle | 'none'>
+        items={[
+          { value: 'none', label: t('aiProviders.fim.none') },
+          ...FIM_STYLES.map((s) => ({ value: s, label: t(`aiProviders.fim.${s}` as MessageKey) })),
+        ]}
+        value={value || 'none'}
+        disabled={disabled}
+        aria-label={t('aiProviders.field.fim')}
+        onChange={(v) => onChange(v === 'none' ? '' : v)}
+      />
     </Field>
   );
 }
 
 /** One provider's page. */
-function ProviderPage({ id, viewOnly, onBack, onPurposes }: { id: string; viewOnly: boolean; onBack(): void; onPurposes(): void }) {
+function ProviderPage({
+  id,
+  viewOnly,
+  backLabel,
+  onBack,
+  onPurposes,
+}: {
+  id: string;
+  viewOnly: boolean;
+  /** Where Back goes, when not the list (the purpose it was opened from). */
+  backLabel?: string;
+  onBack(): void;
+  onPurposes(): void;
+}) {
   const p = useProviders((s) => s.providers.find((x) => x.id === id));
   const level = useSettings((s) => s.level);
   const admin = level === 'admin' && !viewOnly;
@@ -316,27 +407,20 @@ function ProviderPage({ id, viewOnly, onBack, onPurposes }: { id: string; viewOn
   if (!p) {
     return (
       <>
-        <ProviderPageHead logo="openai-compatible" name={id} onBack={onBack} />
+        <ProviderPageHead logo="openai-compatible" name={id} onBack={onBack} backLabel={backLabel} />
         <p className="muted">{t('aiProviders.gone')}</p>
       </>
     );
   }
   const own = panels.filter((x) => x.type === p.type);
-  const remove = async () => {
-    try {
-      await providersApi.remove(p.id);
-      useProviders.setState((s) => ({ providers: s.providers.filter((x) => x.id !== p.id) }));
-      onBack();
-    } catch (e) {
-      useProviders.setState({ error: providerErrorText(e) });
-    }
-  };
+  const remove = () => removeProvider(p, onBack);
   return (
-    <div className="ai-provider-page" data-provider={p.id}>
+    <div data-provider-page={p.id}>
       <ProviderPageHead
         logo={logoOf(p)}
         name={nameOf(p)}
         onBack={onBack}
+        backLabel={backLabel}
         actions={
           admin && (
             <button type="button" className="sm danger" onClick={() => void remove()}>
@@ -345,18 +429,17 @@ function ProviderPage({ id, viewOnly, onBack, onPurposes }: { id: string; viewOn
           )
         }
       />
-      <div className="setting ai-provider-switch">
+      <div className="setting bool">
         <div className="setting-head">
           <span className="setting-title">{t('aiProviders.enabled')}</span>
-          <button
-            type="button"
-            role="switch"
-            className="switch"
-            aria-checked={p.enabled}
-            aria-label={t('aiProviders.toggle', { provider: nameOf(p) })}
-            disabled={viewOnly}
-            onClick={() => void toggle(p.id, !p.enabled)}
-          />
+          <span className="setting-switch">
+            <Switch
+              checked={p.enabled}
+              aria-label={t('aiProviders.toggle', { provider: nameOf(p) })}
+              disabled={viewOnly}
+              onChange={(on) => void toggle(p.id, on)}
+            />
+          </span>
         </div>
         <div className="setting-desc">
           {[typeLabel(p.type), capsLabel(p.caps)].filter(Boolean).join(' · ')}
@@ -382,7 +465,7 @@ function UsedBy({ provider, onPurposes }: { provider: ProviderView; onPurposes()
   const used = purposes.filter((pp) => parsePurpose(String(values[pp.key]?.value ?? pp.value))?.provider === provider.id);
   if (!used.length) return null;
   return (
-    <div className="setting ai-provider-used">
+    <div className="setting">
       <span className="setting-title">{t('aiProviders.usedBy')}</span>
       <div className="ai-chips">
         {used.map((pp) => (
@@ -429,27 +512,58 @@ function Endpoint({ provider: p, admin }: { provider: ProviderView; admin: boole
       setBusy(false);
     }
   };
-  const save = (patch: Parameters<typeof providersApi.update>[1]) => run(() => providersApi.update(p.id, patch));
+  const save = (patch: Parameters<typeof providersApi.update>[1], ok?: string) => run(() => providersApi.update(p.id, patch), ok);
+  const urlChanged = !!baseUrl.trim() && baseUrl.trim() !== (p.baseUrl ?? '');
+  // A key belongs to its endpoint: another address drops it, which is said
+  // before rather than found after.
+  const saveUrl = async () => {
+    if (
+      p.key?.set &&
+      !(await confirmDialog({
+        title: t('aiProviders.baseUrl.title'),
+        message: t('aiProviders.baseUrl.dropsKey'),
+        confirm: t('aiProviders.baseUrl.save'),
+        danger: true,
+      }))
+    )
+      return;
+    await save({ baseUrl: baseUrl.trim() }, t('aiProviders.saved'));
+  };
   return (
-    <div className="ai-provider-endpoint">
+    <div>
       <Field label={t('aiProviders.field.name')}>
         <input
           className="settings-input"
           value={name}
           disabled={!admin}
           onChange={(e) => setName(e.target.value)}
-          onBlur={() => name.trim() && name.trim() !== p.name && void save({ name: name.trim() })}
+          onBlur={() => name.trim() && name.trim() !== p.name && void save({ name: name.trim() }, t('aiProviders.saved'))}
         />
       </Field>
       <Field label={t('aiProviders.field.baseUrl')}>
-        <input
-          className="settings-input"
-          value={baseUrl}
-          spellCheck={false}
-          disabled={!admin}
-          onChange={(e) => setBaseUrl(e.target.value)}
-          onBlur={() => baseUrl.trim() && baseUrl.trim() !== p.baseUrl && void save({ baseUrl: baseUrl.trim() })}
-        />
+        <span className="row">
+          <input
+            className="settings-input"
+            value={baseUrl}
+            spellCheck={false}
+            disabled={!admin}
+            onChange={(e) => setBaseUrl(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && urlChanged) void saveUrl();
+              if (e.key === 'Escape') setBaseUrl(p.baseUrl ?? '');
+            }}
+          />
+          {admin && urlChanged && (
+            <>
+              <button type="button" className="sm" disabled={busy} onClick={() => void saveUrl()}>
+                {t('aiProviders.baseUrl.save')}
+              </button>
+              <button type="button" className="sm ghost" onClick={() => setBaseUrl(p.baseUrl ?? '')}>
+                {t('aiProviders.cancel')}
+              </button>
+            </>
+          )}
+        </span>
       </Field>
       <div className="setting ai-provider-field">
         <span className="setting-title">{t('aiProviders.field.apiKey')}</span>
@@ -462,7 +576,22 @@ function Endpoint({ provider: p, admin }: { provider: ProviderView; admin: boole
                 <button type="button" className="sm" onClick={() => setReplacing(true)}>
                   {t('aiProviders.key.replace')}
                 </button>
-                <button type="button" className="sm" disabled={busy} onClick={() => void run(() => providersApi.deleteKey(p.id))}>
+                <button
+                  type="button"
+                  className="sm danger"
+                  disabled={busy}
+                  onClick={async () => {
+                    if (
+                      await confirmDialog({
+                        title: t('aiProviders.key.removeTitle', { provider: nameOf(p) }),
+                        message: t('aiProviders.key.removeMessage'),
+                        confirm: t('aiProviders.key.remove'),
+                        danger: true,
+                      })
+                    )
+                      void run(() => providersApi.deleteKey(p.id));
+                  }}
+                >
                   {t('aiProviders.key.remove')}
                 </button>
               </>
@@ -473,13 +602,20 @@ function Endpoint({ provider: p, admin }: { provider: ProviderView; admin: boole
             className="row"
             onSubmit={(e) => {
               e.preventDefault();
-              if (key.trim()) void run(() => providersApi.setKey(p.id, key.trim())).then(() => setKey(''));
+              if (key.trim())
+                void run(() => providersApi.setKey(p.id, key.trim()), t('aiProviders.key.saved')).then(() => {
+                  setKey('');
+                  // Its models, at once rather than on the first Refresh.
+                  void useProviders.getState().refreshModels(p.id);
+                });
             }}
           >
             <input
               className="settings-input"
               type="password"
-              autoComplete="off"
+              autoComplete="new-password"
+              data-1p-ignore=""
+              data-lpignore="true"
               value={key}
               placeholder={t(p.type === 'openai-compatible' ? 'aiProviders.field.apiKey.optional' : 'aiProviders.field.apiKey.desc')}
               onChange={(e) => setKey(e.target.value)}
@@ -491,6 +627,7 @@ function Endpoint({ provider: p, admin }: { provider: ProviderView; admin: boole
         ) : (
           <span className="muted small">{t(p.key?.set ? 'aiProviders.key.set' : 'aiProviders.key.none')}</span>
         )}
+        <span className="setting-desc">{t('aiProviders.key.where')}</span>
       </div>
       {p.type === 'openai-compatible' && <FimField value={p.fim ?? ''} disabled={!admin} onChange={(v) => void save({ fim: v || null })} />}
       {admin && (
@@ -507,7 +644,7 @@ function Endpoint({ provider: p, admin }: { provider: ProviderView; admin: boole
               })
             }
           >
-            <PlugZap aria-hidden /> {t('aiProviders.test')}
+            <PlugZap aria-hidden /> {t(busy ? 'aiProviders.testing' : 'aiProviders.test')}
           </button>
           {notice && <span className={notice.ok ? 'muted small' : 'error small'}>{notice.text}</span>}
         </div>
@@ -537,15 +674,17 @@ function Models({ provider: p, viewOnly }: { provider: ProviderView; viewOnly: b
   useEffect(() => {
     if (!known) useProviders.getState().ensureModels(p.id, m);
   }, [p.id, m, known]);
-  const patch = async (body: Parameters<typeof providersApi.update>[1]) => {
+  const patch = async (body: Parameters<typeof providersApi.update>[1]): Promise<boolean> => {
     try {
       useProviders.getState().put(await providersApi.update(p.id, body));
+      return true;
     } catch (e) {
       useProviders.setState({ error: providerErrorText(e) });
+      return false;
     }
   };
   return (
-    <div className="setting ai-provider-models">
+    <div className="setting" data-provider-models="">
       <ModelChecklist
         models={state?.models ?? []}
         visible={p.visibleModels}
@@ -562,27 +701,32 @@ function Models({ provider: p, viewOnly }: { provider: ProviderView; viewOnly: b
             ...(p.visibleModels.length ? { visibleModels: [...p.visibleModels, id] } : {}),
           })
         }
-        onRemoveManual={(id) =>
-          void patch({ manualModels: p.manualModels.filter((x) => x !== id), visibleModels: p.visibleModels.filter((x) => x !== id) })
-        }
+        onRemoveManual={(id) => {
+          const prevManual = p.manualModels;
+          const prevVisible = p.visibleModels;
+          void patch({
+            manualModels: prevManual.filter((x) => x !== id),
+            visibleModels: prevVisible.filter((x) => x !== id),
+          }).then((ok) => {
+            if (ok) {
+              undoToast(t('aiProviders.models.removedManual', { model: id }), async () => {
+                await patch({ manualModels: prevManual, visibleModels: prevVisible });
+              });
+            }
+          });
+        }}
         onRefresh={() => void useProviders.getState().refreshModels(p.id, m)}
         empty={t(p.type === 'agent' ? 'aiProviders.models.noneAgent' : 'aiProviders.models.noneApi')}
         tools={
           p.type === 'agent' &&
           perMachine &&
           ready.length > 1 && (
-            <select
-              className="settings-input sm"
+            <Select
+              items={ready.map((x) => ({ value: x!.id, label: x!.label || x!.id }))}
+              value={machine}
               aria-label={t('aiProviders.models.machine')}
-              value={machine ?? ''}
-              onChange={(e) => setMachine(e.target.value)}
-            >
-              {ready.map((x) => (
-                <option key={x!.id} value={x!.id}>
-                  {x!.label || x!.id}
-                </option>
-              ))}
-            </select>
+              onChange={setMachine}
+            />
           )
         }
       />
@@ -592,40 +736,85 @@ function Models({ provider: p, viewOnly }: { provider: ProviderView; viewOnly: b
 
 // ---- purposes ----
 
-function PurposesTab({ viewOnly, onOpenProvider }: { viewOnly: boolean; onOpenProvider(id: string): void }) {
+/** Whether a purpose's choice can run now, and if not, why, in the words
+ * of ui/status.ts: off is a choice (neutral); what the user can fix asks
+ * for attention. */
+export function purposeReadiness(
+  value: string,
+  providers: readonly ProviderView[],
+  models: ReturnType<typeof useProviders.getState>['models'],
+): { status: Status; label: string } {
+  const v = parsePurpose(value);
+  if (!v) return { status: 'off', label: t('aiProviders.ready.off') };
+  const e = providers.find((x) => x.id === v.provider);
+  if (!e) return { status: 'attention', label: t('aiProviders.ready.removed') };
+  if (!e.enabled) return { status: 'attention', label: t('aiProviders.ready.providerOff', { provider: nameOf(e) }) };
+  if (!e.status.available) return { status: 'attention', label: reasonLabel(e.status.reason) || t('aiProviders.ready.unavailable') };
+  if (v.model && v.model !== LAST) {
+    const listed = Object.entries(models).find(([k]) => k === e.id || k.startsWith(`${e.id}\n`))?.[1]?.models;
+    const m = listed?.find((x) => x.id === v.model);
+    if (e.type === 'local' && m?.installed === false) return { status: 'attention', label: t('aiProviders.picker.notInstalled') };
+    if (listed && !m && !e.manualModels.includes(v.model)) return { status: 'attention', label: t('aiProviders.picker.unavailable') };
+    if (m && !shows(e, m.id)) return { status: 'attention', label: t('aiProviders.ready.hidden') };
+  }
+  return { status: 'ready', label: t('aiProviders.ready.ready') };
+}
+
+function PurposesTab({
+  viewOnly,
+  back,
+  onOpenProvider,
+}: {
+  viewOnly: boolean;
+  /** The purpose to show again (Back from a provider opened from it). */
+  back?: string;
+  onOpenProvider(id: string, purpose: string): void;
+}) {
   const purposes = useProviders((s) => s.purposes);
+  const providers = useProviders((s) => s.providers);
+  const models = useProviders((s) => s.models);
+  const providerLabel = (id: string) => {
+    const p = providers.find((x) => x.id === id);
+    return p ? nameOf(p) : id;
+  };
   const plugins = usePluginList((s) => s.list);
   const values = useSettings((s) => s.values);
-  const client = useSettings((s) => s.client);
   const asked = useStore((s) => s.settingsTab?.view.row);
   const groups = useMemo(() => {
     const out: { plugin: string; title: string; list: PurposeView[] }[] = [];
     for (const pp of purposes) {
       const def = plugins.find((x) => x.id === pp.plugin);
-      if (def && !pluginSwitch(def, values, client)) continue;
+      if (def && !pluginSwitch(def, values)) continue;
       let g = out.find((x) => x.plugin === pp.plugin);
       if (!g) out.push((g = { plugin: pp.plugin, title: def ? t(def.title) : pp.plugin, list: [] }));
       g.list.push(pp);
     }
     return out;
-  }, [purposes, plugins, values, client]);
+  }, [purposes, plugins, values]);
+  const focus = back ?? asked;
   useEffect(() => {
-    if (!asked?.startsWith('purpose.')) return;
-    document.querySelector<HTMLElement>(`.ai-purpose[data-key="${CSS.escape(asked)}"]`)?.scrollIntoView?.({ block: 'center' });
-  }, [asked, groups.length]);
+    if (!focus?.startsWith('purpose.')) return;
+    document.querySelector<HTMLElement>(`.ai-purpose[data-key="${CSS.escape(focus)}"]`)?.scrollIntoView?.({ block: 'center' });
+  }, [focus, groups.length]);
   if (!groups.length) return <p className="muted">{t('aiProviders.purposes.none')}</p>;
   return (
     <>
       <p className="setting-desc ai-page-intro">{t('aiProviders.purposes.intro')}</p>
       {groups.map((g) => (
-        <section key={g.plugin} className="ai-purpose-group">
+        <section key={g.plugin} data-purpose-group={g.plugin}>
           <h4 className="settings-group">{g.title}</h4>
           {g.list.map((pp) => {
             const value = String(values[purposeKey(pp.id)]?.value ?? pp.value);
             const desc = purposeDescription(pp);
             const v = parsePurpose(value);
+            const ready = purposeReadiness(value, providers, models);
             return (
-              <div key={pp.id} className={`setting ai-purpose ${asked === pp.key ? 'asked' : ''}`} data-key={pp.key}>
+              <div
+                key={pp.id}
+                className={`setting ai-purpose ${focus === pp.key ? 'asked' : ''}`}
+                data-key={pp.key}
+                data-ready={ready.status}
+              >
                 <div className="setting-head">
                   <span className="setting-title">{purposeTitle(pp)}</span>
                   <ModelPicker
@@ -638,11 +827,14 @@ function PurposesTab({ viewOnly, onOpenProvider }: { viewOnly: boolean; onOpenPr
                   />
                 </div>
                 {desc && <div className="setting-desc">{desc}</div>}
-                {v && (
-                  <button type="button" className="link small ai-purpose-provider" onClick={() => onOpenProvider(v.provider)}>
-                    {t('aiProviders.purposes.openProvider')}
-                  </button>
-                )}
+                <div className="ai-purpose-foot small">
+                  <StatusBadge status={ready.status}>{ready.label}</StatusBadge>
+                  {v && providers.some((x) => x.id === v.provider) && (
+                    <button type="button" className="link ai-purpose-provider" onClick={() => onOpenProvider(v.provider, pp.key)}>
+                      {t('aiProviders.purposes.openProviderNamed', { provider: providerLabel(v.provider) })}
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })}

@@ -77,8 +77,8 @@ describe('the mapping', () => {
       { type: 'image', mimeType: 'image/png', data: 'QUJD' },
       { type: 'resource_link', uri: 'file:///w/red.png', name: 'red.png' },
       { type: 'resource_link', uri: 'file:///w/m.go', name: 'm' },
-      // Escaped as Go's url.URL writes a path.
-      { type: 'resource_link', uri: 'file:///w/a%20b%281%29%27s%3F.go', name: "a b(1)'s?.go" },
+      // Escaped as a file: URL's path is.
+      { type: 'resource_link', uri: "file:///w/a%20b(1)'s%3F.go", name: "a b(1)'s?.go" },
     ]);
   });
 

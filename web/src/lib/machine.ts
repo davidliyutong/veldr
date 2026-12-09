@@ -3,7 +3,8 @@
 
 import { hasMessage, t, type MessageKey } from '../i18n';
 import { displayName, statusOf, type TerminalRecord } from '../term/protocol';
-import { isSessionId } from '../conversation/kinds';
+import { agentKind, isSessionId, isSessionIdFor } from '../conversation/kinds';
+import { codeText } from './api';
 import { formatSize } from './files';
 
 /** What a coding agent in a terminal is doing (docs/features/25-agent-detection.md). */
@@ -27,7 +28,14 @@ export interface MachineHC {
   state: 'starting' | 'ready' | 'error';
   code?: string;
   version?: string;
+  /** The core that answers: the node's own (built-in) or herdr-core, the
+   * fallback; absent until one answers. */
+  kind?: 'internal' | 'herdr-core';
 }
+
+/** The version a core reports, without the built-in core's prefix
+ * (internal-<build>). */
+export const coreVersion = (version: string | undefined): string => (version ?? '').replace(/^internal-/, '');
 
 /** What a connecting machine's dial is doing (the hub's State.deploy):
  * probing it, the machine downloading its build, the hub uploading it
@@ -122,6 +130,19 @@ export function agentOf(r: TerminalRecord | undefined): string | undefined {
   return typeof r?.agent === 'string' && r.agent ? r.agent : undefined;
 }
 
+/** Session sources from the agent's own process (agentproto's
+ * EXACT_SESSION_SOURCES): used without a word. */
+export const EXACT_SESSION_SOURCES: ReadonlySet<string> = new Set(['argv', 'pid', 'fd', 'hook']);
+
+/** Session sources of a confident heuristic (the only session of the
+ * directory made since the process started; the most recently active of
+ * those the process holds open) and of the user's own choice: used, and
+ * open to a correction (components/terminalPreview/SessionPicker.tsx). */
+export const CORRECTABLE_SESSION_SOURCES: ReadonlySet<string> = new Set(['start', 'recent', 'user']);
+
+/** Session sources that identify the terminal's session: never a guess. */
+export const UNAMBIGUOUS_SESSION_SOURCES: ReadonlySet<string> = new Set([...EXACT_SESSION_SOURCES, ...CORRECTABLE_SESSION_SOURCES]);
+
 /** The session of the agent detected in a terminal, and how the machine
  * found it (agentproto's session sources: argv, pid, fd, start, hook,
  * guess); undefined when none is known or the id is not a session id. */
@@ -130,6 +151,46 @@ export function agentSession(r: TerminalRecord | undefined): { id: string; sourc
   if (!isSessionId(id)) return undefined;
   const source = r?.agent_session_source;
   return { id, source: typeof source === 'string' ? source : '' };
+}
+
+/** Like agentSession, also accepting agent-specific native IDs (e.g. OpenCode `ses_*`). */
+export function agentSessionFor(r: TerminalRecord | undefined): { id: string; source: string } | undefined {
+  const kind = agentOf(r);
+  const id = r?.agent_session;
+  if (!isSessionIdFor(kind, id)) return undefined;
+  const source = r?.agent_session_source;
+  return { id, source: typeof source === 'string' ? source : '' };
+}
+
+/** True when the terminal's session is explicitly ambiguous (multiple competing
+ * sessions or peer terminals in the same cwd without PID/argv/FD disambiguation). */
+export function isAmbiguousSession(r: TerminalRecord | undefined): boolean {
+  if (!r) return false;
+  if (r.agent_session_status === 'ambiguous') return true;
+  if (r.agent_session_source === 'guess') return true;
+  return false;
+}
+
+/** True when the user said none of the sessions offered is the terminal's
+ * (the machine reports it until the agent's process ends). */
+export function isDeclinedSession(r: TerminalRecord | undefined): boolean {
+  return r?.agent_session_status === 'declined';
+}
+
+/** True when the terminal's session came from a heuristic or the user's
+ * choice, which the user may correct. */
+export function isCorrectableSession(r: TerminalRecord | undefined): boolean {
+  return typeof r?.agent_session_source === 'string' && CORRECTABLE_SESSION_SOURCES.has(r.agent_session_source);
+}
+
+/** Returns `{ kind, session, source }` ONLY when the terminal runs a transcript-capable
+ * agent whose session was unambiguously identified (never on guess or ambiguous). */
+export function confirmedAgentSession(r: TerminalRecord | undefined): { kind: string; session: string; source: string } | undefined {
+  const kind = agentOf(r);
+  if (!kind || !agentKind(kind)?.transcript || isAmbiguousSession(r)) return undefined;
+  const sess = agentSessionFor(r);
+  if (!sess || !UNAMBIGUOUS_SESSION_SOURCES.has(sess.source)) return undefined;
+  return { kind, session: sess.id, source: sess.source };
 }
 
 /** What a terminal's agent is doing: the detected state, else what the
@@ -165,12 +226,12 @@ export function aggregate(list: Array<AgentStatus | undefined>): AgentStatus | u
   return best;
 }
 
-/** What a machine's code means (invalid_target, local_unsupported), else
- * the code. */
-export function codeText(code: string): string {
-  const k = `machine.code.${code}`;
-  return hasMessage(k) ? t(k as MessageKey) : code;
-}
+/** What a machine's code means (invalid_target, local_unsupported). */
+export const machineCodeText = (code: string): string => codeText(code, 'machine.code');
+
+/** What the state of a machine's terminal service says (its code,
+ * features/terminals/messages.ts Code). */
+export const backendText = (code: string): string => codeText(code, 'backend');
 
 /** Whether a machine is actively connecting or waiting to retry automatically
  * (offers Stop only, no manual Retry/Disable intervention). */
@@ -190,7 +251,19 @@ export function machineStatusLabel(m: Pick<MachineState, 'status' | 'stopped'>):
 }
 
 /** What to do about a deployment failure (MachineState.failure). */
-export function failureText(code: string): string {
-  const k = `machine.failure.${code}`;
-  return hasMessage(k) ? t(k as MessageKey) : code;
+export const failureText = (code: string): string => codeText(code, 'machine.failure');
+
+const agentActivityListeners = new Set<(m: string, ev: AgentStatusEvent) => void>();
+
+/** Broadcasts an agent status event (terminal or chat) to in-app subscribers without pulling in notification UI side effects. */
+export function emitAgentActivity(m: string, ev: AgentStatusEvent) {
+  for (const fn of [...agentActivityListeners]) fn(m, ev);
+}
+
+/** Subscribes to agent status events (terminal and chat agents) received from the hub. */
+export function onAgentActivity(fn: (m: string, ev: AgentStatusEvent) => void): () => void {
+  agentActivityListeners.add(fn);
+  return () => {
+    agentActivityListeners.delete(fn);
+  };
 }

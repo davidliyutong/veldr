@@ -86,7 +86,7 @@ describe('the session a leaf remembers', () => {
   });
 
   it('is never a guess, nor a value that is no session id', () => {
-    for (const source of ['argv', 'pid', 'fd', 'start', 'hook'])
+    for (const source of ['argv', 'pid', 'fd', 'start', 'hook', 'recent', 'user'])
       expect(rememberedSession(claude({ agent_session: S1, agent_session_source: source })), source).toBe(S1);
     for (const source of ['guess', '', 'Guess', 'pid ', undefined, 7])
       expect(rememberedSession(claude({ agent_session: S1, agent_session_source: source })), String(source)).toBeUndefined();

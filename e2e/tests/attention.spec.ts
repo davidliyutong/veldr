@@ -163,29 +163,55 @@ test('a chat that waits for an answer draws attention while it is not shown', as
   await expect(app).toHaveTitle(name);
 });
 
-test('a page in the background gets a web notification whose click shows the chat', async ({ app, instance }) => {
-  // The page has no focus, and the browser's notifications are recorded.
+test('a window in the background gets a desktop notification whose click shows the chat', async ({ app, instance, remoteClient }) => {
+  // Stub Electron's native Notification.isSupported/show in the main process so
+  // the test exercises the real desktop notification IPC + click-routing path
+  // deterministically on both macOS and headless Linux without popping OS banners.
+  await remoteClient.desktop.app.evaluate(({ Notification }) => {
+    type NotificationLike = { title: string; body: string; emit(event: string): boolean };
+    const g = globalThis as unknown as {
+      __e2eNotes?: Array<{ title: string; body: string; instance: NotificationLike }>;
+      __e2eOrigNotify?: { isSupported: typeof Notification.isSupported; show: typeof Notification.prototype.show };
+    };
+    g.__e2eNotes = [];
+    g.__e2eOrigNotify = { isSupported: Notification.isSupported, show: Notification.prototype.show };
+    Notification.isSupported = () => true;
+    Notification.prototype.show = function (this: NotificationLike) {
+      g.__e2eNotes!.push({ title: this.title, body: this.body, instance: this });
+    };
+  });
   await app.evaluate(() => {
-    const w = window as unknown as { __notes: { title: string; body?: string; n: { onclick: null | (() => void) } }[] };
-    w.__notes = [];
-    class FakeNotification {
-      static permission = 'granted';
-      static requestPermission = async () => 'granted';
-      onclick: null | (() => void) = null;
-      onclose: null | (() => void) = null;
-      constructor(title: string, o?: NotificationOptions) {
-        w.__notes.push({ title, body: o?.body, n: this });
-      }
-      close() {}
-    }
-    Object.defineProperty(window, 'Notification', { value: FakeNotification, configurable: true });
     document.hasFocus = () => false;
   });
-  await chatWaitingInBackground(app, instance);
+  try {
+    await chatWaitingInBackground(app, instance);
 
-  const notes = () => app.evaluate(() => (window as unknown as { __notes: { title: string }[] }).__notes.map((n) => n.title));
-  await expect.poll(notes).toEqual([`${AGENT} needs your input`]);
-  await app.evaluate(() => (window as unknown as { __notes: { n: { onclick: () => void } }[] }).__notes[0].n.onclick());
-  await expect(app.getByRole('tab', { name: /^Tab 1/ })).toHaveAttribute('aria-selected', 'true');
-  await expect(log(chatPane(app)).getByRole('button', { name: 'Approve once' })).toBeVisible();
+    const titles = () =>
+      remoteClient.desktop.app.evaluate(() =>
+        ((globalThis as unknown as { __e2eNotes?: Array<{ title: string }> }).__e2eNotes ?? []).map((n) => n.title),
+      );
+    await expect.poll(titles).toEqual([`${AGENT} needs your input`]);
+
+    await remoteClient.desktop.app.evaluate(() => {
+      const notes = (globalThis as unknown as { __e2eNotes?: Array<{ instance: { emit(event: string): boolean } }> }).__e2eNotes ?? [];
+      notes[0]?.instance.emit('click');
+    });
+    await expect(app.getByRole('tab', { name: /^Tab 1/ })).toHaveAttribute('aria-selected', 'true');
+    await expect(log(chatPane(app)).getByRole('button', { name: 'Approve once' })).toBeVisible();
+  } finally {
+    await remoteClient.desktop.app
+      .evaluate(({ Notification }) => {
+        const g = globalThis as unknown as {
+          __e2eNotes?: unknown;
+          __e2eOrigNotify?: { isSupported: typeof Notification.isSupported; show: typeof Notification.prototype.show };
+        };
+        if (g.__e2eOrigNotify) {
+          Notification.isSupported = g.__e2eOrigNotify.isSupported;
+          Notification.prototype.show = g.__e2eOrigNotify.show;
+        }
+        delete g.__e2eNotes;
+        delete g.__e2eOrigNotify;
+      })
+      .catch(() => {});
+  }
 });

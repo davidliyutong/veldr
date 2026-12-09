@@ -6,6 +6,7 @@
 // stream not ACKed within the open timeout or an unanswered keepalive
 // closes the session. Node APIs only: it runs under Bun and in Electron.
 import { Duplex } from 'node:stream';
+import type { StreamMux } from './mux.ts';
 
 const VERSION = 0;
 const T_DATA = 0;
@@ -76,6 +77,8 @@ export class Stream extends Duplex {
   state: State;
   private recvWindow = INITIAL_WINDOW;
   private sendWindow = INITIAL_WINDOW;
+  /** The window this stream grows to, when larger than the session's. */
+  private maxWindow = 0;
   private queue: Buffer[] = [];
   private queued = 0;
   private reading = false;
@@ -120,8 +123,17 @@ export class Stream extends Duplex {
     return this.queued + this.readableLength;
   }
 
+  /** Lets the peer send up to bytes unread on this stream (a stream of
+   * bulk data on a link of large bandwidth-delay product): never below the
+   * session's window. The peer learns it with the next window update,
+   * which follows at once on an established stream. */
+  growWindow(bytes: number): void {
+    this.maxWindow = Math.max(this.maxWindow, bytes);
+    if (this.state === 'established' || this.state === 'synReceived') this.sendWindowUpdate();
+  }
+
   sendWindowUpdate(): void {
-    const max = this.session.config.maxStreamWindow;
+    const max = Math.max(this.session.config.maxStreamWindow, this.maxWindow);
     const delta = max - this.unconsumed() - this.recvWindow;
     const flags = this.sendFlags();
     if (delta < max / 2 && flags === 0) return;
@@ -271,7 +283,20 @@ export class Stream extends Duplex {
       const unaccepted = this.session.discardUnaccepted(this);
       this.session.forget(this.id);
       this.wake();
-      this.destroy(unaccepted ? undefined : errReset());
+      if (unaccepted) {
+        this.destroy();
+      } else if (this.listenerCount('error') > 0) {
+        this.destroy(errReset());
+      } else {
+        // A stream handed to an awaiting accept()/open() resolves on a Promise
+        // microtask, whereas destroy(err) emits on process.nextTick (which runs
+        // before Promise microtasks). Defer one microtask so the caller can
+        // attach an 'error' listener, and never emit an unhandled 'error'.
+        queueMicrotask(() => {
+          if (this.destroyed) return;
+          this.destroy(this.listenerCount('error') > 0 ? errReset() : undefined);
+        });
+      }
     }
   }
 
@@ -304,7 +329,8 @@ export class Stream extends Duplex {
   }
 }
 
-export class Session {
+export class Session implements StreamMux {
+  readonly kind = 'yamux' as const;
   readonly config: Config;
   closed = false;
   private streams = new Map<number, Stream>();
@@ -585,14 +611,16 @@ export class Session {
   }
 }
 
-/** Closes a stream as Go's Close does: a FIN, and what still arrives is
- * read and dropped until the other end closes too (a reset, destroy(),
- * would fail the other end while it still writes). */
+/** Closes a stream as hashicorp/yamux's Close does: a FIN, and what still
+ * arrives is read and dropped until the other end closes too (a reset,
+ * destroy(), would fail the other end while it still writes). */
 export function closeStream(st: Duplex): void {
+  // A reset destroys the stream and emits its error on the next tick: a
+  // stream closed meanwhile must not fail the process.
+  st.on('error', () => {});
   if (st.destroyed) return;
   st.end();
   st.resume();
-  st.on('error', () => {});
 }
 
 /** A duplex over a readable and a writable, e.g. a child's stdout/stdin. */

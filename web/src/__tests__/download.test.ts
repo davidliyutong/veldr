@@ -11,6 +11,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { MenuEntry, MenuItem } from '../contextMenu';
+import { t } from '../i18n';
 import { definePlugins } from '../plugins/registry';
 import { vscodePlugin } from '../plugins/vscode';
 import { vscodeOn } from './fakeSettings';
@@ -35,10 +36,8 @@ vi.mock('../lib/conn', () => ({
 }));
 
 let shell: unknown;
-vi.mock('../shell', () => ({
-  get desktopShell() {
-    return shell;
-  },
+vi.mock('../host/desktop/bridge', () => ({
+  readDesktopShell: () => shell,
 }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -72,11 +71,13 @@ beforeAll(async () => {
     if (u.pathname.endsWith('/list')) {
       const path = u.searchParams.get('path')!;
       const entries = dirs[path];
-      if (!entries) return Promise.resolve(new Response(JSON.stringify({ error: 'no such directory' }), { status: 404 }));
+      if (!entries)
+        return Promise.resolve(new Response(JSON.stringify({ error: 'not_found', message: 'no such directory' }), { status: 404 }));
       return Promise.resolve(new Response(JSON.stringify({ dir: { name: '', path, is_dir: true }, entries })));
     }
     const missing = u.searchParams.getAll('path').some((p) => p.includes('missing'));
-    return Promise.resolve(new Response(null, { status: missing ? 404 : 200 }));
+    // A failed download answers its message as text, its code in a header.
+    return Promise.resolve(new Response(null, missing ? { status: 404, headers: { 'X-Error-Code': 'not_found' } } : { status: 200 }));
   });
   store = await import('../state/store');
   menus = await import('../menus');
@@ -124,6 +125,8 @@ describe('pane menu', () => {
       'Download a.txt',
       'Copy full path',
       '-',
+      'Copy Directory',
+      '-',
       'Download files…',
     ]);
     item(entries, 'Download a.txt').run!();
@@ -140,17 +143,17 @@ describe('pane menu', () => {
     item(entries, 'Download missing.txt').run!();
     await flush();
     expect(clicked).toEqual([]);
-    expect(store.useStore.getState().toasts.map((x) => x.msg)).toEqual(['Could not download missing.txt: not found']);
+    expect(store.useStore.getState().toasts.map((x) => x.msg)).toEqual(['Could not download missing.txt: It was not found.']);
   });
 
-  it('has no downloads for the desktop app’s own machine', () => {
-    shell = {};
+  it('has no downloads for the desktop app’s own local machine, and enables them in remote mode', () => {
+    shell = { mode: 'local' };
     const local = menus.surfaceMenu({ ctx: { m: 'local', cwd: '/Users/u' }, link: { kind: 'path', text: 'a.txt' } });
     expect(labels(local).filter((l) => l.startsWith('Download'))).toEqual([]);
     const remote = menus.surfaceMenu({ ctx: { m: 'gpu', cwd: '/home/u' } });
-    expect(labels(remote)).toEqual(['Copy', '-', 'Download files…']);
-    // A browser downloads from every machine, the hub's own too.
-    shell = undefined;
+    expect(labels(remote)).toEqual(['Copy', '-', 'Copy Directory', '-', 'Download files…']);
+    // In remote Hub mode, the remote Hub's `local` machine is remote to this desktop.
+    shell = { mode: 'remote' };
     expect(labels(menus.surfaceMenu({ ctx: { m: 'local', cwd: '/Users/u' } }))).toContain('Download files…');
   });
 });
@@ -164,7 +167,8 @@ describe('download chooser', () => {
     let done = false;
     act(() => void dialog.downloadDialog('gpu', dir).then(() => (done = true)));
     await flush();
-    return { host, closed: () => done };
+    // Dialogs lie over the window: a portal to the body.
+    return { host: document.body, closed: () => done };
   };
   const rows = (host: HTMLElement) => [...host.querySelectorAll('.download-row:not(.download-all)')].map((r) => r.textContent);
   const check = (host: HTMLElement, name: string) =>
@@ -252,7 +256,7 @@ describe('download chooser', () => {
 
   it('shows why a directory cannot be listed and closes on Escape', async () => {
     const { host, closed } = await render('/nope');
-    expect(host.querySelector('.download-list .error')?.textContent).toBe('Could not list /nope: no such directory');
+    expect(host.querySelector('.download-list .error')?.textContent).toBe('Could not list /nope: It was not found.');
     act(() => {
       host.querySelector('.modal')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
@@ -271,6 +275,67 @@ describe('VS Code explorer', () => {
     download.bridgeDownload('gpu', ['/srv/a', '/srv/b']);
     expect(clicked.map(query)).toEqual([['/srv/a', '/srv/b']]);
     focus.mockRestore();
+  });
+});
+
+// The Download buttons of the editor pane (a media file's bar, the note of a
+// file it does not open) and of the preview pane went to /file?download=1,
+// which the downloads panel never heard of: they start the same followed
+// download as the explorer's menu.
+describe('editor and preview panes', () => {
+  let EditorPane: typeof import('../plugins/files/EditorPane').EditorPane;
+  let PreviewPane: typeof import('../components/PreviewPane').PreviewPane;
+  beforeAll(async () => {
+    EditorPane = (await import('../plugins/files/EditorPane')).EditorPane;
+    PreviewPane = (await import('../components/PreviewPane')).PreviewPane;
+  });
+  beforeEach(() => {
+    download.useDownloads.setState({ active: [], history: [], panel: false });
+    localStorage.clear();
+  });
+
+  const mount = async (el: ReturnType<typeof createElement>) => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root!.render(el));
+    await flush();
+    return host;
+  };
+  const editor = (m: string, path: string) =>
+    createElement(EditorPane, { m, pane: 'view:v1', view: { id: 'v1', plugin: 'files', kind: 'editor', path }, focused: true });
+  const downloadButton = (host: HTMLElement) =>
+    [...host.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.getAttribute('aria-label') === 'Download' || b.textContent?.trim() === 'Download',
+    );
+  const expectFollowed = (path: string) => {
+    expect(clicked).toHaveLength(1);
+    expect(query(clicked[0])).toEqual([path]);
+    expect(clicked[0]).toMatch(/^\/api\/m\/gpu\/download\?path=[^&]+&dl=[A-Za-z0-9_-]{22}$/);
+    const dl = new URL(clicked[0], 'http://hub').searchParams.get('dl');
+    expect(sent).toContainEqual({ t: 'download.watch', ids: [dl] });
+    expect(download.useDownloads.getState().active.map((x) => [x.id, x.paths])).toEqual([[dl, [path]]]);
+  };
+
+  it('the editor’s bar of a media file starts a download the panel follows', async () => {
+    const host = await mount(editor('gpu', '/srv/clip.mp4'));
+    expect(host.querySelector('a[href*="download=1"]')).toBeNull();
+    await act(async () => downloadButton(host)!.click());
+    expectFollowed('/srv/clip.mp4');
+  });
+
+  it('the preview pane’s toolbar starts a download the panel follows', async () => {
+    const host = await mount(createElement(PreviewPane, { m: 'gpu', pane: 'preview:p1', path: '/srv/clip.mp4' }));
+    expect(host.querySelector('a[href*="download=1"]')).toBeNull();
+    await act(async () => downloadButton(host)!.click());
+    expectFollowed('/srv/clip.mp4');
+  });
+
+  it('are not offered for the desktop app’s own local machine', async () => {
+    shell = { mode: 'local' };
+    const host = await mount(editor('local', '/Users/u/clip.mp4'));
+    expect(host.querySelector('video')).not.toBeNull();
+    expect(downloadButton(host)).toBeUndefined();
   });
 });
 
@@ -407,6 +472,99 @@ describe('downloads panel', () => {
     expect(history()[0]).toMatchObject({ id: b, status: 'cancelled' });
   });
 
+  it('in the desktop app shows a finished download in the file manager and opens it, by its id only', async () => {
+    const asked: string[][] = [];
+    const revealed: string[] = [];
+    const opened: string[] = [];
+    shell = {
+      downloads: {
+        saved: async (ids: string[]) => {
+          asked.push(ids);
+          return ids.map((x) => ({ id: x, path: `/Users/u/Downloads/${x}.txt`, open: true }));
+        },
+        reveal: async (x: string) => (revealed.push(x), 'shown'),
+        open: async (x: string) => (opened.push(x), 'program'),
+      },
+    };
+    download.startDownload('gpu', ['/srv/a.txt']);
+    const dl = id(clicked[0]);
+    download.downloadEvent({ id: dl, state: 'done', sent: 5, total: 5 });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() => root!.render(createElement(Downloads.DownloadsTray)));
+    act(() => host.querySelector<HTMLButtonElement>('[data-transfers]')!.click());
+    await flush();
+    expect(asked.at(-1)).toEqual([dl]);
+    act(() => host.querySelector<HTMLButtonElement>('[data-download-reveal]')!.click());
+    await flush();
+    expect(revealed).toEqual([dl]);
+    // A program is shown, not opened: the page says so.
+    act(() => host.querySelector<HTMLButtonElement>('[data-download-open]')!.click());
+    await flush();
+    expect(opened).toEqual([dl]);
+    expect(store.useStore.getState().toasts.at(-1)?.msg).toBe(t('downloads.programShown'));
+    // Its menu: the file here, its source on the machine, the row's own.
+    const { closeMenu, useMenu } = await import('../contextMenu');
+    act(() => {
+      host.querySelector('.transfer')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    });
+    expect(labels(useMenu.getState().menu!.entries)).toEqual([
+      t('downloads.open'),
+      Downloads.revealLabel(),
+      t('downloads.copySavedPath'),
+      '-',
+      t('downloads.copySourcePath'),
+      '-',
+      t('downloads.retry'),
+      t('transfers.forget'),
+    ]);
+    act(() => closeMenu(false));
+  });
+
+  it('outside the desktop app offers only the source, and guards Cancel all, Delete and Clear', async () => {
+    download.startDownload('gpu', ['/srv/a.txt']);
+    download.startDownload('gpu', ['/srv/b.txt']);
+    const [a, b] = clicked.map(id);
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    act(() => root!.render(createElement(Dialogs)));
+    const panel = document.createElement('div');
+    document.body.appendChild(panel);
+    const panelRoot = createRoot(panel);
+    act(() => panelRoot.render(createElement(Downloads.DownloadsTray)));
+    act(() => panel.querySelector<HTMLButtonElement>('[data-transfers]')!.click());
+    // Cancel all is held: a click alone cancels nothing.
+    const all = panel.querySelector<HTMLButtonElement>('[data-transfers-cancel-all]')!;
+    act(() => all.click());
+    expect(sent.filter((m) => (m as { t: string }).t === 'download.cancel')).toEqual([]);
+    // Delete on a running one asks first.
+    const row = panel.querySelector<HTMLElement>(`[data-nav="${a}"]`)!;
+    act(() => row.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true })));
+    const req = dialog.useDialog.getState().current;
+    expect(req?.kind).toBe('confirm');
+    await act(async () => {
+      if (req?.kind === 'confirm') req.resolve(true);
+    });
+    expect(sent.at(-1)).toEqual({ t: 'download.cancel', id: a });
+    download.downloadEvent({ id: a, state: 'cancelled', sent: 0 });
+    download.downloadEvent({ id: b, state: 'done', sent: 1, total: 1 });
+    // No record of where it went: no Show or Open.
+    expect(panel.querySelector('[data-download-reveal]')).toBeNull();
+    expect(panel.querySelector('[data-download-open]')).toBeNull();
+    // Clear runs at once, with Undo.
+    act(() => download.useDownloads.getState().setPanel(true));
+    act(() => [...panel.querySelectorAll<HTMLButtonElement>('button')].find((x) => x.textContent === t('transfers.clear'))!.click());
+    expect(history()).toEqual([]);
+    const toast = store.useStore.getState().toasts.at(-1)!;
+    expect(toast.msg).toBe(t('downloads.cleared'));
+    act(() => toast.action!.run());
+    await flush();
+    expect(history().map((x) => x.id)).toEqual([b, a]);
+    act(() => panelRoot.unmount());
+  });
+
   it('shows the downloads in the status bar', async () => {
     download.startDownload('gpu', ['/srv/a.txt']);
     download.downloadEvent({ id: id(clicked[0]), state: 'running', sent: 25, total: 100 });
@@ -417,7 +575,7 @@ describe('downloads panel', () => {
     act(() => root!.render(createElement(Downloads.DownloadsTray)));
     // An archive of unknown size leaves out the percentage.
     expect(host.querySelector('.gui-count')?.textContent).toBe('2');
-    act(() => host.querySelector<HTMLButtonElement>('.transfers-tray')!.click());
+    act(() => host.querySelector<HTMLButtonElement>('[data-transfers]')!.click());
     expect([...host.querySelectorAll('.transfer-name')].map((x) => x.textContent)).toEqual(['a.txt', 'dir']);
     expect(host.querySelectorAll('.transfer-bar.indeterminate')).toHaveLength(1);
     expect(host.querySelector('.transfer-bar:not(.indeterminate) > div')?.getAttribute('style')).toContain('width: 25%');

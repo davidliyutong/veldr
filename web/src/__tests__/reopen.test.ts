@@ -8,12 +8,13 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 import { FakeHub } from './fakeTerms';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
-import { actions } from '../actions';
+import { actions, followShown } from '../actions';
 import { commandEnabled, runCommand } from '../keymap';
 import '../commands';
-import { resetClosed } from '../closedPanes';
+import { MAX_REOPEN, resetClosed, takeClosed } from '../closedPanes';
+import { readPersistent } from '../lib/persistentState';
 import { useDialog } from '../dialog';
-import { canGo, go, noteFocus, resetHistory } from '../paneHistory';
+import { canGo, go, isSettingsSpot, isWorkspaceSpot, noteFocus, recentPanes, recentSpots, resetHistory, type Place } from '../paneHistory';
 import * as L from '../term/layout';
 
 const t = (terminal: string, extra = {}) => ({ terminal, ...extra });
@@ -212,6 +213,66 @@ describe('closing with a way back, and going back, with a terminal core', () => 
     expect(commandEnabled('pane.undoClose')).toBe(false);
   });
 
+  it('reopens closed tabs’ views and the settings tab once the time to undo is over, the newest first', async () => {
+    const view = (id: string, path: string) => ({ view: { id, plugin: 'files', kind: 'editor', path } });
+    hub.model.mutate('m', (l) => ({
+      ...l,
+      workspaces: [
+        {
+          ...l.workspaces[0],
+          tabs: [
+            { root: split('horizontal', 0.5, t('t1'), view('v1', '/srv/a/x.ts')), focused: 'view:v1', name: 'mixed' },
+            { root: view('v2', '/srv/b/y.ts'), focused: 'view:v2', name: 'file' },
+            { root: t('t2'), focused: 't2', name: 'term' },
+          ],
+          selected: 2,
+        },
+      ],
+    }));
+    await tick();
+    await actions.closeTab('m', 'wwwwwwww', 0);
+    await tick(10);
+    await actions.closeTab('m', 'wwwwwwww', 0);
+    await tick(10);
+    useStore.getState().openSettings({ page: 'appearance' });
+    useStore.getState().openSettings(false);
+    await tick(350);
+    // The terminal of the first tab ended; what ended nothing can come back.
+    expect(killed()).toEqual(['t1']);
+    expect(tabs().map((x) => x.name)).toEqual(['term']);
+    expect(commandEnabled('pane.undoClose')).toBe(true);
+    runCommand('pane.undoClose');
+    expect(useStore.getState().settingsTab?.view).toEqual({ page: 'appearance' });
+    runCommand('pane.undoClose');
+    await tick();
+    expect(tabs().map((x) => x.name)).toEqual(['file', 'term']);
+    // A tab whose terminal ended comes back with its views only.
+    runCommand('pane.undoClose');
+    await tick();
+    expect(tabs()[0]).toEqual({ root: view('v1', '/srv/a/x.ts'), focused: 'view:v1', name: 'mixed' });
+    expect(commandEnabled('pane.undoClose')).toBe(false);
+    expect(killed()).toEqual(['t1']);
+  });
+
+  it('keeps the history of closed views in this window’s storage (a reload keeps it), at most MAX_REOPEN of them', async () => {
+    const many = Array.from({ length: MAX_REOPEN + 2 }, (_, i) => ({
+      root: { view: { id: `v${i}`, plugin: 'files', kind: 'editor', path: `/f${i}` } },
+      focused: `view:v${i}`,
+      name: `f${i}`,
+    }));
+    hub.model.mutate('m', (l) => ({ ...l, workspaces: [{ ...l.workspaces[0], tabs: many, selected: 0 }] }));
+    await tick();
+    for (let i = 0; i < many.length; i++) {
+      await actions.closeTab('m', 'wwwwwwww', 0);
+      await tick(1);
+    }
+    await tick(350);
+    // Their time is over: a closing taken by its group finds none, and they went into the history.
+    expect(takeClosed(Date.now(), 0).tabs).toEqual([]);
+    const kept = readPersistent<Array<{ tab: { tab: L.Tab } }>>('closedTabs', [], { backing: 'session' });
+    expect(kept.map((e) => e.tab.tab.name)).toEqual(many.slice(2).map((x) => x.name));
+  });
+
   it('closing the shown tab shows the tab seen before it', async () => {
     await setup([running('t3', '/srv/c'), running('t4', '/srv/d')]);
     hub.model.mutate('m', (l) => L.openTerminal(L.openTerminal(l, 't3', 'wwwwwwww'), 't4', 'wwwwwwww'));
@@ -285,26 +346,31 @@ describe('closing with a way back, and going back, with a terminal core', () => 
   });
 });
 
+/** A place as the tests name it: a pane's key, or settings:<page>[@machine]. */
+const named = (p: Place | undefined) =>
+  p && (isSettingsSpot(p) ? `settings:${p.settings}${p.machine ? `@${p.machine}` : ''}` : isWorkspaceSpot(p) ? `ws:${p.ws}` : p.pane);
+
 describe('paneHistory', () => {
   beforeEach(resetHistory);
   const open =
     (gone: string[] = []) =>
-    (s: { pane: string }) =>
-      !gone.includes(s.pane);
+    (p: Place) =>
+      !gone.includes(named(p)!);
+  const go_ = (step: -1 | 1, o = open()) => named(go(step, o));
 
   it('keeps the panes focused as a browser keeps pages', () => {
     for (const pane of ['a', 'b', 'c']) noteFocus({ m: 'm', pane });
     noteFocus({ m: 'm', pane: 'c' });
-    expect(go(-1, open())?.pane).toBe('b');
+    expect(go_(-1, open())).toBe('b');
     // Arriving there is not a new step.
     noteFocus({ m: 'm', pane: 'b' });
-    expect(go(-1, open())?.pane).toBe('a');
+    expect(go_(-1, open())).toBe('a');
     expect(go(-1, open())).toBeUndefined();
-    expect(go(1, open())?.pane).toBe('b');
+    expect(go_(1, open())).toBe('b');
     // A pane focused otherwise drops what lay ahead.
     noteFocus({ m: 'n', pane: 'd' });
     expect(canGo(1, open())).toBe(false);
-    expect(go(-1, open(['b']))?.pane).toBe('a');
+    expect(go_(-1, open(['b']))).toBe('a');
   });
 
   it('passes over a closed pane and the one beside it that took the focus', () => {
@@ -313,12 +379,185 @@ describe('paneHistory', () => {
     noteFocus({ m: 'm', pane: 'b' });
     const left = open(['c']);
     // Back is a, not c (gone) and not b (where the user is).
-    expect(go(-1, left)?.pane).toBe('a');
+    expect(go_(-1, left)).toBe('a');
     noteFocus({ m: 'm', pane: 'a' });
     expect(canGo(-1, left)).toBe(false);
-    expect(go(1, left)?.pane).toBe('b');
+    expect(go_(1, left)).toBe('b');
     noteFocus({ m: 'm', pane: 'b' });
     // Ahead are only c and b itself.
     expect(canGo(1, left)).toBe(false);
+  });
+
+  it("keeps the settings tab's pages as places, apart from the panes", () => {
+    noteFocus({ m: 'm', pane: 'a' });
+    noteFocus({ m: 'm', pane: 'b' });
+    noteFocus({ settings: 'appearance' });
+    noteFocus({ settings: 'appearance' });
+    noteFocus({ settings: 'keys' });
+    noteFocus({ settings: 'machine', machine: 'm' });
+    // Back from the settings tab is the pane shown before it, not the one
+    // before that: the pane behind the settings tab is not where the user is.
+    expect(go_(-1)).toBe('settings:keys');
+    expect(go_(-1)).toBe('settings:appearance');
+    expect(go_(-1)).toBe('b');
+    expect(go_(1)).toBe('settings:appearance');
+    // The panes' own lists (the Files and Git panels', a closed tab's) are panes only.
+    expect(recentSpots().map((p) => p.pane)).toEqual(['b', 'a']);
+    expect(recentPanes('m')).toEqual(['b', 'a']);
+    // A closed settings tab's pages are passed over.
+    const closed = (p: Place) => !isSettingsSpot(p);
+    expect(go_(1, closed)).toBeUndefined();
+    expect(go_(-1, closed)).toBe('b');
+  });
+});
+
+describe('going back and forward through the settings tab', () => {
+  let hub: FakeHub;
+  let off: () => void;
+  const term = (address: string) => FakeHub.term(address, { pid: 10, cwd: '/srv' });
+  const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+  /** What the main window shows: the settings tab's page, the focused pane,
+   * else the workspace shown (ws:<id>). */
+  const shown = () => {
+    const st = useStore.getState().settingsTab;
+    if (st?.active) return `settings:${st.view.page ?? ''}${st.view.machine ? `@${st.view.machine}` : ''}`;
+    const l = hub.model.layout(useStore.getState().machineId!)!;
+    return L.focusedPane(l) ?? `ws:${l.workspaces[l.selected]?.id}`;
+  };
+  const back = () => {
+    expect(commandEnabled('pane.back')).toBe(true);
+    runCommand('pane.back');
+    return shown();
+  };
+  const forward = () => {
+    expect(commandEnabled('pane.forward')).toBe(true);
+    runCommand('pane.forward');
+    return shown();
+  };
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    resetHistory();
+    useStore.getState().openSettings(false);
+    // The page the settings showed last is kept by the browser: each test starts without one.
+    localStorage.clear();
+    hub = new FakeHub();
+    // Two tabs on m (t1 | t2, and t3), and a machine n focused on u1.
+    hub.machine('m', [term('t1'), term('t2'), term('t3')], {
+      version: 2,
+      workspaces: [
+        {
+          id: 'wwwwwwww',
+          name: 'w',
+          cwd: '',
+          tabs: [
+            { root: { split: 'horizontal', ratio: 0.5, children: [{ terminal: 't1' }, { terminal: 't2' }] }, focused: 't2' },
+            { root: { terminal: 't3' }, focused: 't3' },
+          ],
+          selected: 0,
+        },
+      ],
+      selected: 0,
+    });
+    hub.machine('n', [term('u1'), term('u2')], {
+      version: 2,
+      workspaces: [
+        {
+          id: 'vvvvvvvv',
+          name: 'v',
+          cwd: '',
+          tabs: [{ root: { split: 'vertical', ratio: 0.5, children: [{ terminal: 'u1' }, { terminal: 'u2' }] }, focused: 'u1' }],
+          selected: 0,
+        },
+      ],
+      selected: 0,
+    });
+    hub.install();
+    const s = useStore.getState();
+    s.setViewOnly(false);
+    s.upsertMachine({ id: 'm', label: 'm', kind: 'local', status: 'ready' } as unknown as MachineState);
+    s.upsertMachine({ id: 'n', label: 'n', kind: 'ssh', status: 'ready' } as unknown as MachineState);
+    s.selectMachine('m');
+    hub.model.subscribe('m');
+    hub.model.subscribe('n');
+    await tick();
+    off = followShown();
+  });
+  afterEach(() => {
+    off();
+    useStore.getState().openSettings(false);
+    vi.useRealTimers();
+    document.body.innerHTML = '';
+  });
+
+  it('returns from the settings tab to the tab shown before it, and forward again', () => {
+    actions.focusPane('m', 't3');
+    actions.focusPane('m', 't1');
+    useStore.getState().openSettings({ page: 'terminal' });
+    expect(commandEnabled('pane.forward')).toBe(false);
+    expect(back()).toBe('t1');
+    expect(back()).toBe('t3');
+    expect(forward()).toBe('t1');
+    expect(forward()).toBe('settings:terminal');
+    expect(commandEnabled('pane.forward')).toBe(false);
+  });
+
+  it('takes a workspace without a terminal as a step, as the user showed it', async () => {
+    hub.model.mutate('m', (l) => L.createWorkspace(l, 'eeeeeeee', 'empty'));
+    await tick();
+    actions.focusPane('m', 't3');
+    actions.selectWorkspace('m', 'eeeeeeee');
+    expect(shown()).toBe('ws:eeeeeeee');
+    actions.focusPane('m', 't1');
+    // Back lands on the empty workspace, not on the place before it.
+    expect(back()).toBe('ws:eeeeeeee');
+    expect(back()).toBe('t3');
+    expect(forward()).toBe('ws:eeeeeeee');
+    expect(forward()).toBe('t1');
+  });
+
+  it('takes each page and scope of the settings tab as a step, not a search typed', () => {
+    actions.focusPane('m', 't2');
+    const s = useStore.getState();
+    s.openSettings({});
+    s.setSettingsView({ page: 'keys' });
+    s.setSettingsView({ query: 'font' });
+    s.setSettingsView({ machine: 'n', page: 'machine' });
+    expect(back()).toBe('settings:keys');
+    // The page the tab opened at (none asked for: the first) is one.
+    expect(back()).toBe('settings:appearance');
+    expect(back()).toBe('t2');
+    expect(forward()).toBe('settings:appearance');
+    expect(forward()).toBe('settings:keys');
+    expect(forward()).toBe('settings:machine@n');
+  });
+
+  it('records where a move ends, not the places it passes through', () => {
+    actions.focusPane('m', 't1');
+    useStore.getState().openSettings({ page: 'terminal' });
+    // A tab chosen from the settings tab hides it: one step.
+    actions.selectTab('m', 'wwwwwwww', 1);
+    expect(shown()).toBe('t3');
+    // A pane of another machine: neither n's pane focused before (u1) nor
+    // m's tab on the way is a step.
+    actions.focusPane('n', 'u2');
+    expect(shown()).toBe('u2');
+    expect(back()).toBe('t3');
+    expect(back()).toBe('settings:terminal');
+    expect(back()).toBe('t1');
+    expect(commandEnabled('pane.back')).toBe(false);
+    expect(forward()).toBe('settings:terminal');
+    expect(forward()).toBe('t3');
+    expect(forward()).toBe('u2');
+  });
+
+  it('passes over the settings tab once it is closed', () => {
+    actions.focusPane('m', 't3');
+    useStore.getState().openSettings({ page: 'terminal' });
+    useStore.getState().openSettings(false);
+    actions.focusPane('m', 't1');
+    expect(back()).toBe('t3');
+    expect(commandEnabled('pane.back')).toBe(false);
+    expect(forward()).toBe('t1');
   });
 });

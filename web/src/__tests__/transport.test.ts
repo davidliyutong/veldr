@@ -1,13 +1,12 @@
-// Channels to the hub (lib/transport.ts): a WebSocket in a browser; in the
-// desktop app a PortSocket (lib/portSocket.ts) over the MessagePort the
-// shell hands the page, speaking the bridge's frames with the hub's side
-// of it (backend/hosts/desktop/bridge.ts serveChannel, run here as the
-// hub process runs it). And uploads, which the desktop app
-// streams with fetch.
+// Channels to the hub (lib/transport.ts): a PortSocket (lib/portSocket.ts)
+// over the MessagePort the desktop app's shell hands the page, speaking the
+// bridge's frames with the hub's side of it (backend/hosts/desktop/bridge.ts
+// serveChannel, run here as the hub process runs it). And uploads, which
+// the page streams with fetch.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ACK_BYTES, ABNORMAL, serveChannel, type HubChannel, type Port, type Upgrade } from '../../../backend/hosts/desktop/bridge';
-import { CHANNEL_PORT } from '../shell';
+import { CHANNEL_PORT } from '../host/contract';
 import { installPortSocket } from '../lib/portSocket';
 
 const ORIGIN = 'https://app.localhost';
@@ -91,9 +90,8 @@ afterEach(() => {
 });
 
 describe('openChannel', () => {
-  it('is a WebSocket to the page’s own host in a browser', async () => {
+  it('opens nothing outside the desktop app: no WebSocket of the network stands in', async () => {
     const urls: string[] = [];
-    vi.stubGlobal('location', { origin: 'http://127.0.0.1:7780', host: '127.0.0.1:7780', protocol: 'http:' });
     vi.stubGlobal(
       'WebSocket',
       class {
@@ -102,19 +100,15 @@ describe('openChannel', () => {
         }
       },
     );
-    const { openChannel, viaDesktop } = await import('../lib/transport');
-    expect(viaDesktop).toBe(false);
-    openChannel('/api/v1/term');
-    vi.stubGlobal('location', { origin: 'https://ui.example', host: 'ui.example', protocol: 'https:' });
-    openChannel('/m/a%20b/gui/3/ws?video=vp8');
-    expect(urls).toEqual(['ws://127.0.0.1:7780/api/v1/term', 'wss://ui.example/m/a%20b/gui/3/ws?video=vp8']);
+    const { openChannel } = await import('../lib/transport');
+    expect(() => openChannel('/api/v1/term')).toThrow(/desktop app/);
+    expect(urls).toEqual([]);
   });
 
   it('is a channel of the shell in the desktop app: open, text and bytes both ways, close', async () => {
     const hub = echoing();
     const { opened } = desktop(hub.behave);
-    const { openChannel, viaDesktop } = await import('../lib/transport');
-    expect(viaDesktop).toBe(true);
+    const { openChannel } = await import('../lib/transport');
     const ws = openChannel('/ws?x=1');
     expect(opened[0].path).toBe('/ws?x=1');
     expect(ws.readyState).toBe(WebSocket.CONNECTING);
@@ -242,7 +236,7 @@ describe('uploads in the desktop app', () => {
   it('fail with the answer, are cancelled by their signal, and lose their connection', async () => {
     const { uploadFile, UploadCancelled, UploadDisconnected } = await import('../lib/files');
     vi.stubGlobal('fetch', async () => Response.json({ error: 'too_large' }, { status: 413 }));
-    await expect(uploadFile('local', 'a', new Blob(['x']))).rejects.toThrow('too_large');
+    await expect(uploadFile('local', 'a', new Blob(['x']))).rejects.toMatchObject({ code: 'too_large', status: 413 });
     const cancel = new AbortController();
     vi.stubGlobal('fetch', (_u: string, init: RequestInit) => {
       cancel.abort();

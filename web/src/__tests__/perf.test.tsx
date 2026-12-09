@@ -17,7 +17,7 @@ import { Performance } from '../components/settings/Performance';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const hub = (cpu_ms: number, uptime_ms: number) => ({ cpu_ms, memory: 64 * 1024 * 1024, goroutines: 40, uptime_ms, cpus: 8 });
+const hub = (cpu_ms: number, uptime_ms: number) => ({ cpu_ms, memory: 64 * 1024 * 1024, uptime_ms, cpus: 8 });
 
 describe('performance', () => {
   let answer: unknown;

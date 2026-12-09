@@ -279,4 +279,16 @@ export class Credentials {
     this.#save();
     return true;
   }
+
+  /** Whether ai-credentials.json changed on disk since last read or write. */
+  changedOnDisk(): boolean {
+    return !!this.path && !sameSig(stat(this.path), this.#sig);
+  }
+
+  /** Reloads ai-credentials.json when modified externally on disk. */
+  reload(): boolean {
+    if (!this.changedOnDisk()) return false;
+    this.#load();
+    return true;
+  }
 }

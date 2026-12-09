@@ -4,15 +4,14 @@
 // what it gets; a page's WebSocket over a channel pair whose page can stop
 // taking messages; and a hub with machines gpu (connected) and box
 // (disabled) that runs them.
-import { mkdtempSync, realpathSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { realpathSync } from 'node:fs';
 import { discard } from '#shared/lib/log.ts';
 import { write, type Reader } from '#shared/lib/streamio.ts';
 import { Op, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
-import type { Stream } from '#shared/proto/yamux.ts';
-import { Access, type Level } from '#kernel/access/index.ts';
+import type { MuxStream } from '#shared/proto/mux.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
+import { Access, type DeviceClass, type Grant, type Level } from '#kernel/access/index.ts';
 import { channelPair, type Channel, type ChannelHandlers, type Message } from '#kernel/channel.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { toggles } from '#kernel/config/toggles.ts';
@@ -20,8 +19,9 @@ import { createHub, type Hub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
-import { agentDialer, memoryAudit, running, sshSpec, testMachines, waitFor } from '#kernel/testing.ts';
+import { agentDialer, memoryAudit, running, sshSpec, TEST_HOST, testMachines, testPeer, waitFor } from '#kernel/testing.ts';
 import { chatFeature, type ChatFeature } from './hub.ts';
+import { parseRequest } from './machine/host/requests.ts';
 import type { ChatSwitchboard } from './switchboard.ts';
 import { NOT_RUNNING } from './protocol.ts';
 import type { SdkProvisionOptions } from './sdkprovision.ts';
@@ -33,7 +33,7 @@ export const FAST: Partial<Timing> = { tickMs: 5, retryMs: 10, againMs: 10 };
 
 /** One connection to the fake host. */
 export class HostSide {
-  readonly stream: Stream;
+  readonly stream: MuxStream;
   readonly reader: Reader;
 
   constructor(conn: AgentStream) {
@@ -69,12 +69,11 @@ export class FakeChatHost {
   dropAfterMs = 0;
   /** Fails every open with that code. */
   openErr = '';
-  /** What the machine answers of Anthropic's Agent SDK (action sdk): the
-   * TypeScript build with it installed, one that downloads it when asked
-   * (installed then), without it (and without a way to download it, saying
-   * sdkError), or the Go build (no such action); the urls asked to download
-   * from. */
-  sdk: 'installed' | 'downloads' | 'missing' | 'go' = 'installed';
+  /** What the machine answers of Anthropic's Agent SDK (action sdk): it is
+   * installed, the machine downloads it when asked (installed then), or it
+   * is missing (and there is no way to download it, saying sdkError); the
+   * urls asked to download from. */
+  sdk: 'installed' | 'downloads' | 'missing' = 'installed';
   sdkError = 'no route';
   readonly sdkAsks: Array<string | undefined> = [];
   /** The start flags of the opens; every request; every command. */
@@ -83,7 +82,7 @@ export class FakeChatHost {
   readonly commands: chat.Command[] = [];
   readonly chats = new Map<string, chat.Chat>();
   readonly events = new Map<string, chat.Event[]>();
-  attachWindow?: (req: chat.Request) => { replayFrom?: number; replayTo?: number; hasLater?: boolean } | undefined;
+  attachWindow?: (req: chat.Request) => { replayFrom?: number; replayTo?: number; hasLater?: boolean; queued?: chat.Event[] } | undefined;
   states: chat.ChatState[] = [];
   readonly agents = new Map<string, boolean>();
   sessions: chat.Session[] = [];
@@ -112,7 +111,6 @@ export class FakeChatHost {
     if (h.op === Op.Plugin && h.plugin === 'chat' && h.action === 'sdk') {
       const url = (h.params as { url?: string } | undefined)?.url;
       this.sdkAsks.push(url);
-      if (this.sdk === 'go') return reply({ ok: false, code: 'bad_params', error: 'chat: unknown action "sdk"' });
       if (this.sdk === 'downloads' && url) {
         this.sdk = 'installed';
         return reply({ ok: true, plugin: { installed: true, fetched: true } });
@@ -145,8 +143,13 @@ export class FakeChatHost {
 
   private async session(c: HostSide): Promise<void> {
     if (!(await c.write({ host: { proto: this.proto, version: 'test', pid: this.pid } }))) return;
-    const req = JSON.parse((await chat.readLine(c.reader)).toString('utf8')) as chat.Request;
+    const raw = await chat.readLine(c.reader);
+    const req = JSON.parse(raw.toString('utf8')) as chat.Request;
     this.requests.push(req);
+    // What the chat host refuses (a member of another type, a sequence
+    // number beyond a safe integer), refused here too.
+    if (!parseRequest(raw))
+      return void (await c.write({ error: { code: chat.Code.BadRequest, message: 'the request is not a JSON object of the protocol' } }));
     const refused = this.reqErr.get(req.op);
     if (refused) return void (await c.write({ error: refused }));
     switch (req.op) {
@@ -243,6 +246,12 @@ export class FakeChatHost {
         const hasLater = filtered.length > page.length;
         const hasEarlier = page.length > 0 ? (page[0]!.seq ?? 0) > first : all.some((e) => (e.seq ?? 0) <= (req.after ?? 0));
         return void (await c.write({ ok: true, events: page, first, last, hasEarlier, hasLater }));
+      }
+      case chat.Op.Collab: {
+        const ch = this.chats.get(req.chat ?? '');
+        if (!ch) return void (await c.write({ error: { code: chat.Code.UnknownChat, message: 'no such chat' } }));
+        const restarted = ch.state !== chat.State.Closed && ch.state !== chat.State.Sleeping;
+        return void (await c.write({ ok: true, chat: ch, restarted }));
       }
       case chat.Op.Trusted:
         return void (await c.write({ ok: true, trusted: [...this.trusted] }));
@@ -393,10 +402,12 @@ export class TestPage {
   private paused = false;
   private toPage!: Channel;
 
-  static async open(r: Rig): Promise<TestPage> {
+  /** Opens a page, of user when given (a paired session's). */
+  static async open(r: Rig, user?: string): Promise<TestPage> {
     const p = new TestPage();
     const { a, b } = channelPair();
     const res = await r.request('GET', '/api/p/chat/ws', {
+      user,
       upgrade: (open) => {
         p.toPage = b;
         const side: Channel = {
@@ -496,6 +507,8 @@ export class TestPage {
 export interface RigOptions {
   /** Every user's level (admin by default). */
   level?: Level;
+  /** The grants instead of level. */
+  grants?: readonly Grant[];
   /** How the hub gets the machines the Agent SDK: offline by default,
    * with a cache of its own. */
   sdk?: Partial<SdkProvisionOptions>;
@@ -507,10 +520,14 @@ export interface RigOptions {
   host?: (h: FakeChatHost) => void;
   /** Optional vault workspace env resolver. */
   workspaceEnv?: import('./hub.ts').ChatOptions['workspaceEnv'];
+  /** Whether chats collaborate (feature 47). */
+  collabChats?: import('./hub.ts').ChatOptions['collabChats'];
 }
 
 export interface Rig {
   hub: Hub;
+  /** The hub's grants, which a test changes while pages are open. */
+  access: Access;
   host: FakeChatHost;
   board: ChatSwitchboard;
   machines: Machines;
@@ -524,11 +541,18 @@ export interface Rig {
   request(
     method: string,
     path: string,
-    o?: { body?: string; origin?: string; upgrade?: Parameters<Hub['fetch']>[1]['upgrade'] },
+    o?: {
+      body?: string;
+      origin?: string;
+      user?: string;
+      deviceClass?: DeviceClass;
+      upgrade?: Parameters<Hub['fetch']>[1]['upgrade'];
+    },
   ): Promise<Response>;
   /** Calls a route: its status and its answer. */
   call(method: string, path: string, body?: string): Promise<[number, Record<string, unknown>]>;
-  page(): Promise<TestPage>;
+  /** A page, of user when given. */
+  page(user?: string): Promise<TestPage>;
   /** Runs the watches until stop. */
   start(): void;
   /** Connects or disconnects a machine. */
@@ -548,20 +572,23 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
   const machines = testMachines([sshSpec('gpu'), sshSpec('box', 'box', 'box', false)], { dial });
   let offset = 0;
   const feature: ChatFeature = chatFeature({
-    // Never the registry: the tests are offline, the cache a temporary one.
-    sdk: { offline: true, cacheDir: realpathSync(mkdtempSync(join(tmpdir(), 'chat-sdk-'))), ...o.sdk },
+    // Never the registry: the tests are offline, the cache a temporary one
+    // that the end of the test run removes.
+    sdk: { offline: true, cacheDir: realpathSync(tempDir('chat-sdk-')), ...o.sdk },
     timing: { ...FAST, ...o.timing },
     limits: o.limits,
     now: () => Date.now() + offset,
     version: () => o.version ?? 'test',
     workspaceEnv: o.workspaceEnv,
+    collabChats: o.collabChats,
   });
   const store = new Settings('', { modules: [chatSettings, toggles([feature])] });
   const audit = memoryAudit();
+  const access = new Access(o.grants ?? [{ subject: '*', tag: '*', level: o.level ?? 'admin' }]);
   const hub = createHub({
     guard: new Guard(),
     audit: audit.audit,
-    access: new Access([{ subject: '*', tag: '*', level: o.level ?? 'admin' }]),
+    access,
     logger: discard,
     machines,
     settings: store,
@@ -580,7 +607,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
       buffered: 0,
       close: () => {},
     },
-    { client: 'browser', level: o.level ?? 'admin', who: {} },
+    { client: 'remote', level: o.level ?? 'admin', who: {} },
   );
   const stopMachines = running(machines);
   await waitFor('machine gpu', () => machines.get('gpu')!.ready);
@@ -588,16 +615,16 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
   const stops: Array<() => Promise<void>> = [];
   const pages: TestPage[] = [];
   const request: Rig['request'] = (method, path, r = {}) => {
-    const headers = new Headers({ Host: '127.0.0.1:7780' });
+    const headers = new Headers({ Host: TEST_HOST });
     if (r.origin) headers.set('Origin', r.origin);
-    return hub.fetch(new Request(`http://127.0.0.1:7780${path}`, { method, headers, body: r.body }), {
-      remote: '127.0.0.1',
-      desktop: false,
-      upgrade: r.upgrade,
-    });
+    return hub.fetch(
+      new Request(`https://${TEST_HOST}${path}`, { method, headers, body: r.body }),
+      testPeer({ user: r.user, deviceClass: r.deviceClass, upgrade: r.upgrade }),
+    );
   };
   const r: Rig = {
     hub: hub,
+    access,
     host,
     board,
     machines,
@@ -611,8 +638,8 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
       const res = await request(method, path, { body });
       return [res.status, (await res.json()) as Record<string, unknown>];
     },
-    async page() {
-      const p = await TestPage.open(r);
+    async page(user) {
+      const p = await TestPage.open(r, user);
       pages.push(p);
       return p;
     },

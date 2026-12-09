@@ -1,6 +1,21 @@
 export { Markdown, type MarkdownProps, type MarkdownVariant } from './Markdown';
 export { StreamMarkdown, type StreamMarkdownProps } from './StreamMarkdown';
-export { parseFrontmatter } from './MarkdownBody';
+export { frontmatterLineOffset, parseFrontmatter } from './MarkdownBody';
+export {
+  collectSyncAnchors,
+  createMarkdownScrollSync,
+  DEFAULT_SYNC_LOCK_MS,
+  getEditorTopLine,
+  lineToPreviewScrollTop,
+  previewScrollTopToLine,
+  setEditorTopLine,
+  type MarkdownScrollSync,
+  type MarkdownScrollSyncOptions,
+  type ScrollSyncAdapter,
+  type ScrollSyncEditorLike,
+  type SyncAnchor,
+  type SyncDriver,
+} from './scrollSync';
 export {
   imageSource,
   isMarkdownPath,

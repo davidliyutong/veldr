@@ -65,4 +65,4 @@ export const DEFAULT_TIMING: Timing = {
   bridgeWriteMs: 10_000,
 };
 
-export { parseDuration } from '#shared/lib/gotime.ts';
+export { parseDuration } from '#shared/lib/times.ts';

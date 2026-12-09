@@ -88,15 +88,7 @@
   flex: none;
 }
 .conv-queued-tag {
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--bg-2);
-  color: var(--fg-mute);
-  font-size: var(--fs-xs);
-  white-space: nowrap;
-}
-.conv-queued-tag[data-steering] {
-  color: var(--accent);
+  flex: none;
 }
 .conv-queued-actions {
   display: inline-flex;
@@ -105,9 +97,18 @@
   opacity: 0.72;
   transition: opacity 0.12s;
 }
-.conv-queued-item:hover .conv-queued-actions,
 .conv-queued-item:focus-within .conv-queued-actions {
   opacity: 1;
+}
+@media (hover: hover) {
+  .conv-queued-item:hover .conv-queued-actions {
+    opacity: 1;
+  }
+}
+@media (hover: none) {
+  .conv-queued-actions {
+    opacity: 1;
+  }
 }
 
 /* ---- Attached workspace file chips (#5) ---- */
@@ -152,9 +153,11 @@
   background: transparent;
   color: var(--fg-mute);
 }
-.conv-file-chip-remove:hover {
-  background: var(--bg-3);
-  color: var(--fg);
+@media (hover: hover) {
+  .conv-file-chip-remove:hover {
+    background: var(--bg-3);
+    color: var(--fg);
+  }
 }
 .conv-file-chip-remove > .lucide {
   width: 11px;
@@ -187,12 +190,14 @@
   color: var(--fg);
 }
 
-/* ---- Valid slash-command highlight backdrop ---- */
+/* ---- Valid slash-command highlight backdrop ----
+   Behind the field's text with the field's padding (--conv-input-pad of
+   .conv-field) and width (neither has a scrollbar), so it wraps alike. */
 .conv-input-backdrop {
   position: absolute;
   inset: 0;
   z-index: 0;
-  padding: 4px 4px;
+  padding: var(--conv-input-pad);
   overflow: hidden;
   pointer-events: none;
   color: transparent;
@@ -205,7 +210,7 @@
 .conv-slash-highlight {
   color: transparent;
   background: color-mix(in srgb, var(--accent) 18%, transparent);
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
   box-shadow: inset 0 -1.5px 0 color-mix(in srgb, var(--accent) 80%, transparent);
 }
 
@@ -225,10 +230,15 @@
   color: var(--fg-dim);
   cursor: pointer;
 }
-.conv-plus-btn:hover:not(:disabled),
 .conv-plus-btn[aria-expanded='true'] {
   background: var(--bg-2);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .conv-plus-btn:hover:not(:disabled) {
+    background: var(--bg-2);
+    color: var(--fg);
+  }
 }
 .conv-plus-btn:disabled {
   cursor: default;
@@ -257,8 +267,10 @@
   text-align: left;
   cursor: pointer;
 }
-.conv-plus-item:hover {
-  background: var(--bg-3);
+@media (hover: hover) {
+  .conv-plus-item:hover {
+    background: var(--bg-3);
+  }
 }
 .conv-plus-item > .lucide {
   flex: none;
@@ -310,6 +322,21 @@
   color: var(--fg-dim);
   font-size: var(--fs-sm);
   user-select: none;
+}
+/* A project or branch that opens something: plain as the text it was. */
+button.conv-meta-item {
+  padding: 1px 4px;
+  margin: -1px -4px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  cursor: pointer;
+}
+@media (hover: hover) {
+  button.conv-meta-item:hover {
+    background: var(--bg-3);
+    color: var(--fg);
+  }
 }
 .conv-meta-item > .lucide {
   flex: none;
@@ -409,11 +436,17 @@
   color: var(--fg-dim);
   cursor: pointer;
 }
-.conv-ctx-ring-btn:hover,
 .conv-ctx-ring-btn[aria-expanded='true'] {
   background: var(--bg-2);
   border-color: var(--line-2);
   color: var(--fg);
+}
+@media (hover: hover) {
+  .conv-ctx-ring-btn:hover {
+    background: var(--bg-2);
+    border-color: var(--line-2);
+    color: var(--fg);
+  }
 }
 .conv-ring-svg {
   width: 16px;
@@ -558,8 +591,10 @@
   font-size: var(--fs-xs);
   cursor: pointer;
 }
-.conv-ctx-compact-link:hover {
-  text-decoration: underline;
+@media (hover: hover) {
+  .conv-ctx-compact-link:hover {
+    text-decoration: underline;
+  }
 }
 .conv-compact-desc {
   color: var(--fg-dim);
@@ -680,4 +715,24 @@
     flex-wrap: wrap;
     row-gap: 4px;
   }
+}
+
+/* ---- A side chat's draft (`/btw`): the pill above the field ---- */
+.conv-side-pill {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 0;
+  color: var(--fg-mute);
+  font-size: var(--fs-xs);
+}
+.conv-side-pill > .ui-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.conv-side-pill > .ui-badge > .lucide {
+  width: 12px;
+  height: 12px;
 }

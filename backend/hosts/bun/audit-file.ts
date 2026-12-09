@@ -1,4 +1,4 @@
-import { appendFile, open } from 'node:fs/promises';
+import { appendFile, open, rename, stat } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { auditLog } from '#kernel/audit.ts';
 import type { Logger } from '#shared/lib/log.ts';
@@ -6,10 +6,19 @@ import type { Logger } from '#shared/lib/log.ts';
 const MAX_QUEUED_BYTES = 4 << 20;
 const FLUSH_MS = 5000;
 
+export interface AuditFileOptions {
+  /** Rotates the file before it grows past maxBytes: it becomes
+   * `<path>.1` (replacing the one before), so at most two files of about
+   * maxBytes are kept. Absent: the file grows (`--audit-log`, the
+   * operator's to rotate). */
+  readonly rotateBytes?: number;
+}
+
 /** Writes the CLI audit in order without holding the hub on disk I/O. */
-export async function auditFile(path: string, logger: Logger) {
+export async function auditFile(path: string, logger: Logger, o: AuditFileOptions = {}) {
   const file = await open(path, 'a', 0o600);
   await file.close();
+  let size = o.rotateBytes ? (await stat(path)).size : 0;
   let lines: string[] = [];
   let bytes = 0;
   let draining: Promise<void> | undefined;
@@ -28,14 +37,20 @@ export async function auditFile(path: string, logger: Logger) {
       const batch = lines;
       lines = [];
       const text = batch.join('');
+      const length = Buffer.byteLength(text);
       try {
+        if (o.rotateBytes && size > 0 && size + length > o.rotateBytes) {
+          await rename(path, `${path}.1`);
+          size = 0;
+        }
         await appendFile(path, text, { mode: 0o600 });
+        size += length;
         failed = false;
       } catch (e) {
         if (!failed) logger(`audit log: append failed: ${(e as Error).message}`);
         failed = true;
       } finally {
-        bytes -= Buffer.byteLength(text);
+        bytes -= length;
       }
     }
     draining = undefined;

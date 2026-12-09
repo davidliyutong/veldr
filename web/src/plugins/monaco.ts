@@ -11,13 +11,14 @@
 // Monaco's own coloring stays for the languages that highlighter lacks and
 // for JSON. Its theme follows the app's light or dark theme and its colors
 // (the design tokens), its font the terminal's, also in editors already
-// open when they change.
+// open when they change. Its context menu is the app's (monacoMenu.tsx).
 
 import type * as MonacoNs from 'monaco-editor';
 import { usePrefs } from '../prefs';
 import { locale } from '../i18n';
 import { allowedLocales } from './monacoLocales';
 import { notifyMonacoEditorCreated } from './monacoHooks';
+import { attachEditorMenu } from './monacoMenu';
 import { appearanceOf, resolveTheme, useSystemDark } from '../appearance';
 import { quoteFontFamily } from '../terminal/fonts';
 import { lineTokenizer, type LineTokenizer } from '../highlight/highlighter';
@@ -304,10 +305,20 @@ export const defaultEditorOptions: MonacoNs.editor.IEditorOptions = {
   automaticLayout: true,
   minimap: { enabled: false },
   scrollBeyondLastLine: true,
+  // Hover, suggestions and the like are position: fixed by window
+  // coordinates, so they show beyond the editor's edges; no ancestor may be
+  // their containing block (no transform, filter or layout/paint containment:
+  // .pane in workspace.css).
   fixedOverflowWidgets: true,
-  // Keep context menus in light DOM inside .monaco-editor so fixedOverflowWidgets
-  // inherits StandaloneThemeService's --vscode-* variables instead of mounting an
-  // unstyled shadow-root-host directly on document.body.
+  // The app's menu (monacoMenu.tsx) in place of Monaco's, which went into
+  // the editor's container and chose its side by the window's width: beside
+  // a sidebar it opened under it, cut by the workspace's overflow.
+  contextmenu: false,
+  // The context views Monaco still opens go into the focused editor's
+  // container (StandaloneLayoutService.activeContainer). They are
+  // .monaco-components, which the theme's --vscode-* variables are set on: in
+  // the light DOM the page's theme rule reaches them; in a shadow root it
+  // would not.
   useShadowDOM: false,
   renderWhitespace: 'selection',
 };
@@ -338,11 +349,71 @@ export async function createEditor(
   const monaco = await loadMonaco();
   const editor = monaco.editor.create(el, { ...defaultEditorOptions, ...unicodeOptions(), ...fontOptions(), theme: themeName(), ...opts });
   followFont(editor);
+  attachEditorMenu(monaco, editor);
   notifyMonacoEditorCreated({ monaco, editor, surface });
   return { monaco, editor };
 }
 
-/** A diff editor in el (original left, modified right). */
+/** A change's lines on one side of a diff, as Monaco's diff gutter gives
+ * them (LineRange): startLineNumber up to, not including,
+ * endLineNumberExclusive; an empty range is a place before its start. */
+export interface DiffGutterLines {
+  startLineNumber: number;
+  endLineNumberExclusive: number;
+}
+
+/** What a command of the diff gutter is run with: the change (or the
+ * selected part of changes) and the models' URIs. */
+export interface DiffGutterArg {
+  mapping: { original: DiffGutterLines; modified: DiffGutterLines };
+  originalUri: MonacoNs.Uri;
+  modifiedUri: MonacoNs.Uri;
+}
+
+/** A command of Monaco's diff gutter: the toolbar beside each change, where
+ * Monaco puts Revert Block (→ side by side, a discard icon inline), or the
+ * one beside selected changes (Revert Selection). It shows in the diff
+ * editors whose modified model's URI matches, while their option
+ * renderGutterMenu is on. */
+export interface DiffGutterAction {
+  id: string;
+  title: string;
+  /** A codicon's id (add, remove). */
+  icon: string;
+  menu: 'hunk' | 'selection';
+  modifiedUri: RegExp;
+  /** Its place in the toolbar (Monaco's Revert is 5). */
+  order: number;
+  run(arg: DiffGutterArg): void;
+}
+
+const gutterActions = new Set<string>();
+
+/** Adds commands to the diff gutter, once each. Monaco's API has no menus:
+ * these are Monaco's own registry and context keys (monacoMenus.d.ts), the
+ * modules its editor uses. */
+export async function addDiffGutterActions(actions: readonly DiffGutterAction[]): Promise<void> {
+  const [monaco, { MenuId, MenuRegistry }, { ContextKeyExpr }] = await Promise.all([
+    loadMonaco(),
+    import('monaco-editor/platform/actions/common/actions'),
+    import('monaco-editor/platform/contextkey/common/contextkey'),
+  ]);
+  for (const a of actions) {
+    if (gutterActions.has(a.id)) continue;
+    gutterActions.add(a.id);
+    monaco.editor.registerCommand(a.id, (_accessor, arg: DiffGutterArg) => a.run(arg));
+    MenuRegistry.appendMenuItem(a.menu === 'hunk' ? MenuId.DiffEditorHunkToolbar : MenuId.DiffEditorSelectionToolbar, {
+      command: { id: a.id, title: a.title, icon: { id: a.icon } },
+      when: ContextKeyExpr.regex('diffEditorModifiedUri', a.modifiedUri),
+      group: 'primary',
+      order: a.order,
+    });
+  }
+}
+
+/** A diff editor in el (original left, modified right); whether it
+ * collapses unchanged regions, shows the sides inline, and wraps long lines
+ * is the caller's (the Git plugin's settings). */
 export async function createDiffEditor(
   el: HTMLElement,
   opts: MonacoNs.editor.IStandaloneDiffEditorConstructionOptions = {},
@@ -352,11 +423,13 @@ export async function createDiffEditor(
     ...defaultEditorOptions,
     ...unicodeOptions(),
     ...fontOptions(),
+    diffWordWrap: 'off',
     theme: themeName(),
-    hideUnchangedRegions: { enabled: true },
     ...opts,
   });
   followFont(editor);
+  attachEditorMenu(monaco, editor.getOriginalEditor());
+  attachEditorMenu(monaco, editor.getModifiedEditor());
   notifyMonacoEditorCreated({ monaco, editor: editor.getOriginalEditor(), surface: 'diff-left' });
   notifyMonacoEditorCreated({ monaco, editor: editor.getModifiedEditor(), surface: 'diff-right' });
   return { monaco, editor };

@@ -1,6 +1,4 @@
-// The chat-host command of the command line (hosts/bun/main.ts), as the Go
-// machine build has it (cmd/<slug> chat-host), with the same flags and exit
-// statuses:
+// The chat-host command of the command line (hosts/bun/main.ts):
 //
 //	<slug> chat-host --base DIR --run DIR
 //
@@ -21,6 +19,7 @@ import { chatSpec } from '#shared/agents/kinds.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { RunningError, serveHost } from '#features/chat/machine/host/host.ts';
 import { LogFile, teeLogger } from '#features/chat/machine/host/log.ts';
+import { collabMcpServer } from './collabmcp.ts';
 import { chatAdapters } from './features.ts';
 
 const USAGE = `usage: ${HUB_BIN} chat-host --base DIR --run DIR\n`;
@@ -66,6 +65,7 @@ export async function chatHostCommand(argv: string[]): Promise<number> {
       logger,
       adapters: chatAdapters({ base }),
       spec: chatSpec,
+      collabMcp: (chat) => collabMcpServer(run, chat),
       client: { name: SLUG, version: VERSION },
       signals: (on) => {
         const handlers = SIGNALS.map((sig) => [sig, () => on(sig)] as const);

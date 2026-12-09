@@ -2,17 +2,16 @@
 // data directory, named after the host: hostFile), table
 // history_snapshots: a row per generation of a terminal (prev 0 for the
 // current one, 1 for the previous one) with what describes it and its
-// bytes, as the Go agent keeps them: a Go
-// node and a TypeScript node of the same instance read and write the same
-// rows. Every change is a transaction of its own, so readers (list, read)
-// take no lock and see each generation whole; a written generation is on
-// disk before the write returns (DB.durable).
+// bytes: nodes of different releases of the same instance read and write
+// the same rows. Every change is a transaction of its own, so readers
+// (list, read) take no lock and see each generation whole; a written
+// generation is on disk before the write returns (DB.durable).
 //
 // Writers (capture, clear, adopt, the agent's housekeeping) hold the
 // snapshots' lease, history_lease, which two agents of the same instance
-// share (a Go one and a TypeScript one too): its row names the writer (its
-// process's random id and its own), its process and host and until when it
-// holds it, taken in a transaction and renewed by each of the writer's
+// share (one of an earlier release and its successor too): its row names
+// the writer (its process's random id and its own), its process and host
+// and until when it holds it, taken in a transaction and renewed by each of the writer's
 // changes, which fail once another writer took it. It ends when the writer
 // closes the store, when its process is gone (same host: no process of its
 // pid, or this process while the writer's process id is another's, an
@@ -22,6 +21,7 @@
 import { randomBytes } from 'node:crypto';
 import { hostname as osHostname } from 'node:os';
 import { isAbsolute } from 'node:path';
+import * as hostid from '#shared/host/hostid.ts';
 import { retryDelay } from '#shared/lib/wait.ts';
 import { HistoryLimits, validHistoryTerminal, type HistorySnapshot } from '#shared/proto/agentproto/index.ts';
 import { DB, MACHINE_DB, NewerError, exists, hostFile, openShared } from '#shared/store/index.ts';
@@ -35,7 +35,7 @@ export const LEASE_TTL_MS = 60_000;
 /** How often a writer that waits for the lease asks again. */
 export const LEASE_RETRY_MS = 50;
 
-/** The Go agent's migrations of the snapshots' tables, as they are. */
+/** The migrations of the snapshots' tables, as released (never edited). */
 export const MIGRATIONS: readonly string[] = [
   `CREATE TABLE history_snapshots (
 		terminal TEXT NOT NULL,
@@ -196,6 +196,9 @@ export const PROCESS_ID = randomBytes(8).toString('hex');
 /** Tells this computer's writers from those of another sharing the data
  * directory, whose processes cannot be looked at. */
 export const HOSTNAME = osHostname();
+/** Stable host id written to history_lease.host so DHCP/Bonjour hostname
+ * changes on the same machine do not block dead-lease reclamation. */
+export const HOST_ID = hostid.id();
 
 /** Whether the process of writer owner, pid of this host, is there: this
  * process when owner is one of its writers, not when owner is of an
@@ -321,13 +324,13 @@ export class Store {
       const row = db.get<{ owner: string; host: string; pid: Int; expires: Int }>(
         'SELECT owner, host, pid, expires FROM history_lease WHERE id = 1',
       );
-      if (row && row.owner !== this.owner && Number(row.expires) > now && (row.host !== HOSTNAME || alive(Number(row.pid), row.owner)))
-        return false;
+      const sameHost = row ? row.host === HOST_ID || row.host === HOSTNAME : false;
+      if (row && row.owner !== this.owner && Number(row.expires) > now && (!sameHost || alive(Number(row.pid), row.owner))) return false;
       db.run(
         `INSERT INTO history_lease (id, owner, host, pid, expires) VALUES (1, ?, ?, ?, ?)
 			ON CONFLICT (id) DO UPDATE SET owner = excluded.owner, host = excluded.host, pid = excluded.pid, expires = excluded.expires`,
         this.owner,
-        HOSTNAME,
+        HOST_ID,
         process.pid,
         now + LEASE_TTL_MS,
       );

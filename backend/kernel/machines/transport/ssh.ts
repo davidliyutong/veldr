@@ -15,13 +15,12 @@ import { pairDuplex } from '#shared/proto/yamux.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import {
   archiveMember,
-  tsVersion,
+  buildVersion,
+  type BuildDigests,
+  type BuildPayload,
   type BuildSource,
   type MachineBuild,
   type MachineTarget,
-  type TSBuild,
-  type TSDigests,
-  type TSPayload,
 } from './builds.ts';
 import { MAX_ARCHIVE, MAX_EXECUTABLE } from './release.ts';
 import type { OpenStream } from './tunnel.ts';
@@ -50,6 +49,9 @@ export class SSHTimeoutError extends Error {
 export interface SSHOptions {
   target: string;
   controlDir: string;
+  /** The options every ssh of the hub takes first: its own configuration
+   * (hubssh.ts HubSSH.args); none in tests. */
+  config?: readonly string[];
   builds: BuildSource;
   logger: Logger;
   /** Selects the agent's state directory (brand.dataDir). */
@@ -165,7 +167,7 @@ export class Unsupported extends Error {
   }
 }
 
-/** Refuses a machine the TypeScript build's runtime does not run on. */
+/** Refuses a machine the build's runtime (Bun) does not run on. */
 export function checkRuntimeRuns(p: Probe): void {
   if (p.os !== 'linux') return;
   if (p.arch === 'amd64' && p.sse42 === false)
@@ -178,8 +180,8 @@ export function checkRuntimeRuns(p: Probe): void {
  * an interactive authentication (authCommand) be reused by the BatchMode
  * connections that follow; without a controlDir (Windows) every connection
  * authenticates on its own. */
-export function sshArgs(controlDir: string, batch: boolean): string[] {
-  const args: string[] = [];
+export function sshArgs(controlDir: string, batch: boolean, config: readonly string[] = []): string[] {
+  const args: string[] = [...config];
   if (controlDir) args.push('-o', 'ControlMaster=auto', '-o', `ControlPath=${join(controlDir, '%C')}`, '-o', 'ControlPersist=600');
   args.push('-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4', '-o', 'ConnectTimeout=5');
   if (batch) args.push('-o', 'BatchMode=yes', '-o', 'NumberOfPasswordPrompts=0');
@@ -188,8 +190,8 @@ export function sshArgs(controlDir: string, batch: boolean): string[] {
 }
 
 /** Run in an interactive terminal to authenticate a target. */
-export function authCommand(controlDir: string, target: string): string[] {
-  return ['ssh', ...sshArgs(controlDir, false), '-t', '--', target, `echo ${NAME}: authenticated; sleep 1`];
+export function authCommand(controlDir: string, target: string, config: readonly string[] = []): string[] {
+  return ['ssh', ...sshArgs(controlDir, false, config), '-t', '--', target, `echo ${NAME}: authenticated; sleep 1`];
 }
 
 /** ssh's arguments: options, then "--", so that ssh reads no option after
@@ -205,12 +207,12 @@ export const shQuote = (s: string): string => `'${s.replaceAll("'", `'"'"'`)}'`;
 export const remoteSh = (script: string): string => `exec /bin/sh -c ${shQuote(script)}`;
 
 /** ssh's arguments for running a script on the target. */
-export const runArgs = (o: Pick<SSHOptions, 'controlDir' | 'target'>, script: string): string[] =>
-  sshCommand(['-T', ...sshArgs(o.controlDir, true)], o.target, remoteSh(script));
+export const runArgs = (o: Pick<SSHOptions, 'controlDir' | 'target' | 'config'>, script: string): string[] =>
+  sshCommand(['-T', ...sshArgs(o.controlDir, true, o.config)], o.target, remoteSh(script));
 
 /** ssh's arguments for stopping the target's control master. */
-export const stopArgs = (o: Pick<SSHOptions, 'controlDir' | 'target'>): string[] =>
-  sshCommand(['-o', `ControlPath=${join(o.controlDir, '%C')}`, '-O', 'stop'], o.target);
+export const stopArgs = (o: Pick<SSHOptions, 'controlDir' | 'target' | 'config'>): string[] =>
+  sshCommand([...(o.config ?? []), '-o', `ControlPath=${join(o.controlDir, '%C')}`, '-O', 'stop'], o.target);
 
 const lastLines = (s: string, n: number) => s.trim().split('\n').slice(-n).join('\n');
 
@@ -297,7 +299,15 @@ export function counted(bytes: Buffer, onSent: (sent: number) => void, chunk = 6
  * Sessions already open through it keep running. */
 export async function stopMaster(o: SSHOptions): Promise<void> {
   if (!o.controlDir) return;
-  const r = await execa('ssh', stopArgs(o), { ...SSH_OPTIONS, all: true, timeout: 5000 });
+  let args: string[];
+  try {
+    args = stopArgs(o);
+  } catch (e) {
+    // The hub's ssh configuration is refused (hubssh.ts): no ssh runs.
+    o.logger(`ssh ${o.target}: stopping the control master: ${(e as Error).message}`);
+    return;
+  }
+  const r = await execa('ssh', args, { ...SSH_OPTIONS, all: true, timeout: 5000 });
   if (r.exitCode !== 0)
     o.logger(
       `ssh ${o.target}: stopping the control master: ${r.exitCode === undefined ? r.shortMessage : `exit status ${r.exitCode}`}: ${(r.all ?? '').trim()}`,
@@ -406,7 +416,7 @@ const prelude = (dir: string) =>
 /** How long unpacking may take. */
 const UNPACK_LIMIT_S = 120;
 
-/** The script that installs a TypeScript build as dir/name from the
+/** The script that installs a machine build as dir/name from the
  * release's archive (archive: its SHA-256 and the executable's path in it)
  * or the executable gzip-compressed, read from standard input (the hub's
  * upload) or downloaded from url by the machine itself (fetchInto). An
@@ -452,9 +462,9 @@ export function installScript(o: {
  * connection of its own, non-interactively): for the hub's HTTPS through
  * the machine (tunnel.ts). It fails with ssh's words when the machine's
  * sshd forbids forwarding (AllowTcpForwarding no). */
-export function sshTunnel(o: Pick<SSHOptions, 'controlDir' | 'target'>): OpenStream {
+export function sshTunnel(o: Pick<SSHOptions, 'controlDir' | 'target' | 'config'>): OpenStream {
   return async (host, port) => {
-    const p = spawn('ssh', [...sshArgs(o.controlDir, true), '-W', `${host}:${port}`, '--', o.target], {
+    const p = spawn('ssh', [...sshArgs(o.controlDir, true, o.config), '-W', `${host}:${port}`, '--', o.target], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
@@ -494,11 +504,11 @@ export function parseBuilds(out: string): string[] {
     .filter((v): v is string => !!v && v !== '.' && v !== '..');
 }
 
-/** Where a TypeScript build stands on a machine: its digests (which the
+/** Where a machine build stands on a machine: its digests (which the
  * hub verified), its directory, whether it is there, and the newest other
  * build there, which the machine can be reached through meanwhile. */
 interface Placement {
-  d: TSDigests;
+  d: BuildDigests;
   version: string;
   there: boolean;
   older?: string;
@@ -507,16 +517,16 @@ interface Placement {
 /** The path of a build's executable on a machine. */
 const buildExe = (version: string) => `$HOME/${AGENT_DIR}/${version}/${HUB_BIN}`;
 
-async function placeTS(o: SSHOptions, b: TSBuild, signal?: AbortSignal): Promise<Placement> {
+async function placeBuild(o: SSHOptions, b: MachineBuild, signal?: AbortSignal): Promise<Placement> {
   const allowed = o.machineDownload !== false;
   const d = await b.digests({ ...(signal ? { signal } : {}), ...(allowed ? { tunnel: sshTunnel(o) } : {}) });
-  const version = tsVersion(d.exe);
+  const version = buildVersion(d.exe);
   const builds = parseBuilds(await run(o, BUILDS_SCRIPT, { timeoutMs: 30_000, signal }));
   const older = builds.find((v) => v !== version);
   return { d, version, there: builds.includes(version), ...(older ? { older } : {}) };
 }
 
-/** What a TypeScript build's install does when the machine lacks it: the
+/** What a machine build's install does when the machine lacks it: the
  * digests from the release's manifest, which the hub verified itself
  * (release.ts; through the machine with its own TLS when the release is
  * unreachable from the hub); the machine downloads the release's archive
@@ -526,7 +536,7 @@ async function placeTS(o: SSHOptions, b: TSBuild, signal?: AbortSignal): Promise
  * the upload first, and is asked to download again only when the hub has
  * nothing to upload. Each is checked on the machine before it is put in
  * place (installScript). */
-async function installTS(o: SSHOptions, b: TSBuild, platform: Platform, placed: Placement, signal?: AbortSignal): Promise<string> {
+async function installRemote(o: SSHOptions, b: MachineBuild, platform: Platform, placed: Placement, signal?: AbortSignal): Promise<string> {
   const { d, version } = placed;
   const allowed = o.machineDownload !== false;
   const dir = `$HOME/${AGENT_DIR}/${version}`;
@@ -563,7 +573,7 @@ async function installTS(o: SSHOptions, b: TSBuild, platform: Platform, placed: 
   const remembered = canDownload && !!o.downloadFailures?.recent(o.target);
   if (canDownload && !remembered && (await download())) return `${dir}/${HUB_BIN}`;
   if (remembered) o.logger(`ssh ${o.target}: the machine's own download failed within the last day; the hub uploads its build`);
-  let p: TSPayload;
+  let p: BuildPayload;
   try {
     p = await b.load(d, signal);
   } catch (e) {
@@ -670,7 +680,7 @@ export async function dialSSH(
       ...(code ? { code } : {}),
     });
   }
-  const placed = await placeTS(o, build, signal);
+  const placed = await placeBuild(o, build, signal);
   const key = `${o.target}\n${placed.version}`;
   if (!placed.there && placed.older) {
     o.progress?.({ step: 'start' });
@@ -686,7 +696,7 @@ export async function dialSSH(
   }
   const remotePath = placed.there
     ? buildExe(placed.version)
-    : await (o.installs?.get(key) ?? installTS(o, build, platform, placed, signal));
+    : await (o.installs?.get(key) ?? installRemote(o, build, platform, placed, signal));
   o.progress?.({ step: 'start' });
   return { session: nodeDial(o, remotePath), platform };
 }
@@ -695,11 +705,11 @@ export async function dialSSH(
  * per target and version at a time (installs), without progress: the
  * machine is ready meanwhile. Resolves once it is in place, never when the
  * install fails. */
-function upgrade(o: SSHOptions, b: TSBuild, platform: Platform, placed: Placement, key: string, signal?: AbortSignal): Promise<void> {
+function upgrade(o: SSHOptions, b: MachineBuild, platform: Platform, placed: Placement, key: string, signal?: AbortSignal): Promise<void> {
   let running = o.installs?.get(key);
   if (!running) {
     o.logger(`ssh ${o.target}: reached through its build ${placed.older}; installing ${placed.version} behind it`);
-    running = installTS({ ...o, progress: undefined }, b, platform, placed, signal);
+    running = installRemote({ ...o, progress: undefined }, b, platform, placed, signal);
     const installs = o.installs;
     if (installs) {
       installs.set(key, running);

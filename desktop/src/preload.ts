@@ -1,101 +1,96 @@
-// Preload of the main window (sandboxed, context-isolated), in each of its
-// frames. Every frame of the app's origin gets its channels to the hub
-// (frames.ts); the top frame's page also gets a narrow bridge and nothing
-// else: the commands of the menu items chosen,
-// where a file the user dropped is on disk, which folders were opened with
-// the app, (from the page) which commands' menu items to disable, how many
-// panes have unsaved changes and its answer when the window closes with
-// some (the shell asks it), the addresses the browser panes' webviews open as popups and Cmd or Alt let go in them, the window materials the shell draws (material.ts), and on macOS three requests without arguments
-// for Full Disk Access and one for a tick of the trackpad. verifyUser takes a nonce to the main process, which
-// asks the hub what it is for and shows that in the system's prompt; for
-// the vault's unlock key it answers a relay sealed for the hub, which the
-// page only passes on.
+// Preload of the main window and detached tab windows (sandboxed,
+// context-isolated), in each of their frames. Every frame of the app's origin
+// gets its channels to the hub (frames.ts); the top frame's page also gets the
+// narrow desktopShell bridge derived from web/src/host/contract.ts
+// (HOST_ENDPOINTS), filtered by window kind (main vs detached), hub mode
+// (local vs remote), and OS platform.
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
-import type { DesktopEnroll, DesktopShell, DesktopUnlock, NotificationTarget, OpenedFolders, ProcessUsage } from '../../web/src/shell';
-import { channels } from './bridge';
-import { parseOpenTabRequest } from './detached';
+import {
+  CONTRACT_LIMITS,
+  decodeEndpointParams,
+  decodeEndpointResult,
+  decodeNotificationOptions,
+  decodeOpenTabOptions,
+  endpointPermits,
+  HOST_ENDPOINTS,
+  type CallEndpointName,
+  type CloseReason,
+  type DesktopShell,
+  type DetachedDesktopShell,
+  type EndpointParams,
+  type EndpointResult,
+  type EventEndpointName,
+  type HostMode,
+  type HostWindow,
+  type SendEndpointName,
+} from '../../web/src/host/contract';
 import { setUpFrame } from './frames';
-import { parseBadgeCount, parseNotificationOptions, parseNotificationTarget, sanitizeTag } from './notifications';
-import { MAC_TITLEBAR_INSET, MAC_TITLEBAR_MIN_HEIGHT, MAC_TITLEBAR_TOP_SPACE } from './titlebar';
 import { materialsFor } from './material';
+import { APP_ORIGIN, isRemoteHubOrigin } from './origin';
+import { MAC_TITLEBAR_INSET, MAC_TITLEBAR_MIN_HEIGHT, MAC_TITLEBAR_TOP_SPACE } from './titlebar';
 
 /** The system's version (sandboxed preloads have process.getSystemVersion). */
 const systemVersion = (): string => (process as { getSystemVersion?: () => string }).getSystemVersion?.() ?? '';
 
-/** Listens on channel for payloads that pass valid; returns a function that
- * stops it. */
-function listen<T>(channel: string, valid: (value: unknown) => value is T, fn: (value: T) => void): () => void {
+/** Listens on a contract `event` endpoint, delivering only payloads that pass
+ * its schema; returns a function that unsubscribes. */
+function listenEndpoint<K extends EventEndpointName>(name: K, fn: (value: EndpointParams<K>) => void): () => void {
+  const ep = HOST_ENDPOINTS[name];
   const listener = (_event: IpcRendererEvent, value: unknown) => {
-    if (valid(value)) fn(value);
+    const decoded = decodeEndpointParams(name, value);
+    if (decoded.ok) fn(decoded.value);
   };
-  ipcRenderer.on(channel, listener);
+  ipcRenderer.on(ep.channel, listener);
   return () => {
-    ipcRenderer.removeListener(channel, listener);
+    ipcRenderer.removeListener(ep.channel, listener);
   };
+}
+
+/** Sends a validated argument on a contract `send` endpoint; drops invalid payloads. */
+function sendValidated<K extends SendEndpointName>(name: K, arg: EndpointParams<K>): void {
+  const decoded = decodeEndpointParams(name, arg);
+  if (decoded.ok) ipcRenderer.send(HOST_ENDPOINTS[name].channel, decoded.value);
+}
+
+/** Invokes a contract `call` endpoint with no arguments and decodes the reply
+ * against its result schema, falling back to `ep.fallback` on error/mismatch. */
+async function invokeVoid<K extends CallEndpointName>(name: K): Promise<EndpointResult<K>> {
+  const ep = HOST_ENDPOINTS[name];
+  try {
+    const raw: unknown = await ipcRenderer.invoke(ep.channel);
+    const decoded = decodeEndpointResult(name, raw);
+    return decoded.ok ? decoded.value : (ep.fallback as EndpointResult<K>);
+  } catch {
+    return ep.fallback as EndpointResult<K>;
+  }
+}
+
+/** Invokes a contract `call` endpoint with one validated argument and decodes
+ * the reply against its result schema, falling back on error/mismatch. */
+async function invokeWith<K extends CallEndpointName>(name: K, arg: EndpointParams<K>): Promise<EndpointResult<K>> {
+  const ep = HOST_ENDPOINTS[name];
+  try {
+    const raw: unknown = await ipcRenderer.invoke(ep.channel, arg);
+    const decoded = decodeEndpointResult(name, raw);
+    return decoded.ok ? decoded.value : (ep.fallback as EndpointResult<K>);
+  } catch {
+    return ep.fallback as EndpointResult<K>;
+  }
+}
+
+/** Validates arg before invoking a contract `call` endpoint, returning fallback on invalid input. */
+async function invokeValidated<K extends CallEndpointName>(name: K, arg: EndpointParams<K>): Promise<EndpointResult<K>> {
+  const ep = HOST_ENDPOINTS[name];
+  const decoded = decodeEndpointParams(name, arg);
+  if (!decoded.ok) return ep.fallback as EndpointResult<K>;
+  return await invokeWith(name, decoded.value);
 }
 
 const isString = (v: unknown): v is string => typeof v === 'string';
-const isSwipeKey = (v: unknown): v is 'Meta' | 'Alt' => v === 'Meta' || v === 'Alt';
-const isBoolean = (v: unknown): v is boolean => typeof v === 'boolean';
 
-function isOpened(v: unknown): v is OpenedFolders {
-  const o = v as OpenedFolders | null;
-  return (
-    typeof o === 'object' &&
-    o !== null &&
-    Array.isArray(o.folders) &&
-    o.folders.every(isString) &&
-    Number.isInteger(o.skipped) &&
-    o.skipped >= 0
-  );
-}
-
-const isWebURL = (v: unknown): v is string => {
-  if (typeof v !== 'string') return false;
-  try {
-    return ['http:', 'https:'].includes(new URL(v).protocol);
-  } catch {
-    return false;
-  }
-};
-
-/** A process's usage as the page gets it: text cut short and numbers that are amounts. */
-function processUsage(v: unknown): ProcessUsage | undefined {
-  const o = v as Partial<ProcessUsage> | null;
-  if (typeof o !== 'object' || o === null) return undefined;
-  const amount = (n: unknown) => (typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : 0);
-  const text = (s: unknown) => (typeof s === 'string' ? s.slice(0, 64) : '');
-  return text(o.type) ? { type: text(o.type), name: text(o.name), cpu: amount(o.cpu), memory: amount(o.memory) } : undefined;
-}
-
-const isHex = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
-/** A relay: base64url without padding, at most 8 KiB. */
-const isRelay = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 8192 && /^[A-Za-z0-9_-]+$/.test(v);
-/** An unlock entry's id: 16 bytes in base64url. */
-const isEntryId = (v: unknown): v is string => typeof v === 'string' && /^[A-Za-z0-9_-]{22}$/.test(v);
-
-/** An object with exactly these members. */
-function shaped(v: unknown, keys: string[]): v is Record<string, unknown> {
-  if (typeof v !== 'object' || v === null || Array.isArray(v)) return false;
-  const got = Object.keys(v);
-  return got.length === keys.length && keys.every((k) => Object.hasOwn(v, k));
-}
-
-/** The main process's answer on channel for a string nonce; undefined for
- * anything else or a failure. */
-async function ask(channel: string, nonce: unknown): Promise<unknown> {
-  // Only a string goes on; the main process checks its form.
-  if (typeof nonce !== 'string') return undefined;
-  try {
-    return await ipcRenderer.invoke(channel, nonce);
-  } catch {
-    return undefined;
-  }
-}
-
-const shell: DesktopShell = {
-  onCommand: (fn) => listen(channels.command, isString, fn),
-  pathForFile(file) {
+const shared = {
+  onCommand: (fn: (command: string) => void) => listenEndpoint('menu.command', fn),
+  pathForFile(file: File): string {
     // Only a File backed by a file on disk has a path; anything else throws.
     try {
       return webUtils.getPathForFile(file);
@@ -103,187 +98,225 @@ const shell: DesktopShell = {
       return '';
     }
   },
-  onOpenFolders(fn) {
-    const off = listen(channels.openFolders, isOpened, fn);
-    ipcRenderer.send(channels.foldersWanted, true);
+  onOpenFolders(fn: (opened: EndpointParams<'folderQueue.open'>) => void) {
+    const off = listenEndpoint('folderQueue.open', fn);
+    ipcRenderer.send(HOST_ENDPOINTS['folderQueue.wanted'].channel, true);
     return () => {
       off();
-      ipcRenderer.send(channels.foldersWanted, false);
+      ipcRenderer.send(HOST_ENDPOINTS['folderQueue.wanted'].channel, false);
     };
   },
-  setDisabledCommands(commands) {
+  setDisabledCommands(commands: string[]) {
     // Strings only; the shell checks them against its menu's commands.
-    if (Array.isArray(commands)) ipcRenderer.send(channels.menuState, commands.filter(isString).slice(0, 200));
+    if (Array.isArray(commands)) {
+      ipcRenderer.send(HOST_ENDPOINTS['menu.setDisabled'].channel, commands.filter(isString).slice(0, CONTRACT_LIMITS.maxDisabledCommands));
+    }
   },
-  setUnsaved(count) {
-    if (Number.isInteger(count) && count >= 0) ipcRenderer.send(channels.unsaved, Math.min(count, 10000));
+  setUnsaved(count: number) {
+    if (Number.isInteger(count) && count >= 0) {
+      ipcRenderer.send(HOST_ENDPOINTS['closeConfirm.setUnsaved'].channel, Math.min(count, CONTRACT_LIMITS.maxUnsavedCount));
+    }
   },
-  onCloseRequest: (fn) =>
-    listen(
-      channels.closeRequest,
-      (v): v is 'close' | 'quit' | undefined => v === undefined || v === 'close' || v === 'quit',
-      (reason) => fn(reason),
-    ),
-  answerClose(answer) {
-    if (answer === 'asking' || answer === 'close' || answer === 'stay') ipcRenderer.send(channels.closeAnswer, answer);
+  onCloseRequest: (fn: (reason?: CloseReason) => void) => listenEndpoint('closeConfirm.request', (reason) => fn(reason)),
+  answerClose(answer: EndpointParams<'closeConfirm.answer'>) {
+    sendValidated('closeConfirm.answer', answer);
   },
   windows: {
-    async openTab(opts) {
-      const valid = parseOpenTabRequest(opts);
+    async openTab(opts: EndpointParams<'windows.openTab'>) {
+      const valid = decodeOpenTabOptions(opts, false);
       if (!valid) return false;
-      try {
-        return (await ipcRenderer.invoke(channels.windowOpenTab, valid)) === true;
-      } catch {
-        return false;
-      }
+      return await invokeWith('windows.openTab', valid);
     },
     focusMain() {
-      ipcRenderer.send(channels.windowFocusMain);
+      ipcRenderer.send(HOST_ENDPOINTS['windows.focusMain'].channel);
     },
-    async isOverMain(screenX, screenY) {
-      if (typeof screenX !== 'number' || typeof screenY !== 'number' || !Number.isFinite(screenX) || !Number.isFinite(screenY)) {
-        return false;
-      }
-      try {
-        return (await ipcRenderer.invoke(channels.windowIsOverMain, { x: screenX, y: screenY })) === true;
-      } catch {
-        return false;
-      }
+    async isOverMain(screenX: number, screenY: number) {
+      return await invokeValidated('windows.isOverMain', { x: screenX, y: screenY });
     },
   },
   browser: {
-    onOpen: (fn) => listen(channels.browserOpen, isWebURL, fn),
-    onKeyUp: (fn) => listen(channels.browserKeyUp, isSwipeKey, fn),
+    onKeyUp: (fn: (key: 'Meta' | 'Alt') => void) => listenEndpoint('browser.keyUp', fn),
+    create: (opts: EndpointParams<'browser.create'>) => invokeValidated('browser.create', opts),
+    place: (args: EndpointParams<'browser.place'>) => sendValidated('browser.place', args),
+    navigate: (args: EndpointParams<'browser.navigate'>) => invokeValidated('browser.navigate', args),
+    goBack: (viewId: string) => sendValidated('browser.goBack', viewId),
+    goForward: (viewId: string) => sendValidated('browser.goForward', viewId),
+    reload: (viewId: string) => sendValidated('browser.reload', viewId),
+    stop: (viewId: string) => sendValidated('browser.stop', viewId),
+    devtools: (viewId: string) => invokeValidated('browser.devtools', viewId),
+    setShortcuts: (shortcuts: string[]) => sendValidated('browser.setShortcuts', shortcuts),
+    reparent: (args: EndpointParams<'browser.reparent'>) => invokeValidated('browser.reparent', args),
+    destroy: (viewId: string) => sendValidated('browser.destroy', viewId),
+    closePopup: (viewId: string) => sendValidated('browser.closePopup', viewId),
+    focus: (viewId: string) => sendValidated('browser.focus', viewId),
+    onNavState: (fn: (state: EndpointParams<'browser.navState'>) => void) => listenEndpoint('browser.navState', fn),
+    onPopupOpen: (fn: (popup: EndpointParams<'browser.popupOpen'>) => void) => listenEndpoint('browser.popupOpen', fn),
+    onPopupClosed: (fn: (closed: EndpointParams<'browser.popupClosed'>) => void) => listenEndpoint('browser.popupClosed', fn),
+    onViewFocus: (fn: (focus: EndpointParams<'browser.viewFocus'>) => void) => listenEndpoint('browser.viewFocus', fn),
+    onShortcut: (fn: (shortcut: EndpointParams<'browser.shortcut'>) => void) => listenEndpoint('browser.shortcut', fn),
+    findInPage: (args: EndpointParams<'browser.findInPage'>) => sendValidated('browser.findInPage', args),
+    stopFindInPage: (args: EndpointParams<'browser.stopFindInPage'>) => sendValidated('browser.stopFindInPage', args),
+    onFoundInPage: (fn: (result: EndpointParams<'browser.foundInPage'>) => void) => listenEndpoint('browser.foundInPage', fn),
   },
-  async metrics() {
-    try {
-      const v: unknown = await ipcRenderer.invoke(channels.metrics);
-      return Array.isArray(v) ? v.slice(0, 64).flatMap((p) => processUsage(p) ?? []) : [];
-    } catch {
-      return [];
-    }
+  profilesMain: {
+    deletePartition: (profileId: string) => invokeValidated('profiles.deletePartition', profileId),
+    clearData: (profileId: string) => invokeValidated('profiles.clearData', profileId),
+    sync: () => invokeVoid('profiles.sync'),
+    appIcons: () => invokeVoid('profiles.appIcons'),
+    onAppIcon: (fn: (update: EndpointParams<'profiles.appIcon'>) => void) => listenEndpoint('profiles.appIcon', fn),
   },
+  profilesDetached: {
+    sync: () => invokeVoid('profiles.sync'),
+    appIcons: () => invokeVoid('profiles.appIcons'),
+    onAppIcon: (fn: (update: EndpointParams<'profiles.appIcon'>) => void) => listenEndpoint('profiles.appIcon', fn),
+  },
+  vscode: {
+    open: (opts: EndpointParams<'vscode.open'>) => invokeValidated('vscode.open', opts),
+    place: (args: EndpointParams<'vscode.place'>) => sendValidated('vscode.place', args),
+    destroy: (viewId: string) => sendValidated('vscode.destroy', viewId),
+    focus: (viewId: string) => sendValidated('vscode.focus', viewId),
+    reparent: (args: EndpointParams<'vscode.reparent'>) => invokeValidated('vscode.reparent', args),
+    onFocus: (fn: (focus: EndpointParams<'vscode.viewFocus'>) => void) => listenEndpoint('vscode.viewFocus', fn),
+  },
+  metrics: () => invokeVoid('metrics.sample'),
   notifications: {
-    async supported() {
-      try {
-        return (await ipcRenderer.invoke(channels.notifySupported)) === true;
-      } catch {
-        return false;
-      }
-    },
-    async show(opts) {
-      const valid = parseNotificationOptions(opts);
+    supported: () => invokeVoid('notifications.supported'),
+    async show(opts: EndpointParams<'notifications.show'>) {
+      const valid = decodeNotificationOptions(opts, false);
       if (!valid) return false;
-      try {
-        return (await ipcRenderer.invoke(channels.notifyShow, valid)) === true;
-      } catch {
-        return false;
+      return await invokeWith('notifications.show', valid);
+    },
+    close(tag: string) {
+      sendValidated('notifications.close', tag);
+    },
+    setBadgeCount(count: number) {
+      if (typeof count === 'number' && Number.isInteger(count) && count >= 0) {
+        ipcRenderer.send(HOST_ENDPOINTS['notifications.setBadgeCount'].channel, Math.min(count, CONTRACT_LIMITS.maxBadgeCount));
       }
     },
-    close(tag) {
-      const valid = sanitizeTag(tag);
-      if (valid) ipcRenderer.send(channels.notifyClose, valid);
-    },
-    setBadgeCount(count) {
-      const valid = parseBadgeCount(count);
-      if (valid !== undefined) ipcRenderer.send(channels.notifyBadge, valid);
-    },
-    onClick(fn) {
-      const off = listen(
-        channels.notifyClick,
-        (v): v is NotificationTarget => parseNotificationTarget(v) !== undefined,
-        (t) => {
-          const clean = parseNotificationTarget(t);
-          if (clean) fn(clean);
-        },
-      );
-      ipcRenderer.send(channels.notifyClickWanted, true);
+    onClick(fn: (target: EndpointParams<'notifications.click'>) => void) {
+      const off = listenEndpoint('notifications.click', fn);
+      ipcRenderer.send(HOST_ENDPOINTS['notifications.clickWanted'].channel, true);
       return () => {
         off();
-        ipcRenderer.send(channels.notifyClickWanted, false);
+        ipcRenderer.send(HOST_ENDPOINTS['notifications.clickWanted'].channel, false);
       };
     },
   },
   verifyUser: {
-    async available() {
-      try {
-        const v: unknown = await ipcRenderer.invoke(channels.verifyAvailable);
-        return v === 'touchid' || v === 'hello' ? v : null;
-      } catch {
-        return null;
-      }
-    },
-    async prove(nonce) {
-      const v = await ask(channels.verifyProve, nonce);
-      return isHex(v) ? v : null;
-    },
-    async canUnlock() {
-      try {
-        return (await ipcRenderer.invoke(channels.verifyCanUnlock)) === true;
-      } catch {
-        return false;
-      }
-    },
-    async unlock(nonce): Promise<DesktopUnlock | 'none' | null> {
-      const v = await ask(channels.verifyUnlock, nonce);
-      if (v === 'none') return 'none';
-      return shaped(v, ['id', 'relay']) && isEntryId(v.id) && isRelay(v.relay) ? { id: v.id, relay: v.relay } : null;
-    },
-    async enroll(nonce): Promise<DesktopEnroll | null> {
-      const v = await ask(channels.verifyEnroll, nonce);
-      return shaped(v, ['mac', 'relay']) && isHex(v.mac) && isRelay(v.relay) ? { mac: v.mac, relay: v.relay } : null;
-    },
+    available: () => invokeVoid('vault.available'),
+    prove: (nonce: string) => invokeValidated('vault.prove', nonce),
+    canUnlock: () => invokeVoid('vault.canUnlock'),
+    unlock: (nonce: string) => invokeValidated('vault.unlock', nonce),
+    enroll: (nonce: string) => invokeValidated('vault.enroll', nonce),
+  },
+  hubs: {
+    list: () => invokeVoid('hubs.list'),
+    pairSsh: (args: EndpointParams<'hubs.pairSsh'>) => invokeValidated('hubs.pairSsh', args),
+    pairOffer: (args: EndpointParams<'hubs.pairOffer'>) => invokeValidated('hubs.pairOffer', args),
+    cancelPair: () => invokeVoid('hubs.cancelPair'),
+    onPairProgress: (fn: (p: EndpointParams<'hubs.pairProgress'>) => void) => listenEndpoint('hubs.pairProgress', fn),
+    remove: (hubId: string) => invokeValidated('hubs.remove', hubId),
+    switchWindowHub: (hubId: string) => invokeValidated('hubs.switchWindowHub', hubId),
+    reconnect: (hubId: string) => invokeValidated('hubs.reconnect', hubId),
+    setNotifications: (args: EndpointParams<'hubs.setNotifications'>) => invokeValidated('hubs.setNotifications', args),
+    onStatus: (fn: (ev: EndpointParams<'hubs.status'>) => void) => listenEndpoint('hubs.status', fn),
+  },
+  downloads: {
+    saved: (ids: string[]) => invokeValidated('downloads.saved', ids),
+    reveal: (id: string) => invokeValidated('downloads.reveal', id),
+    open: (id: string) => invokeValidated('downloads.open', id),
+  },
+  forwards: {
+    open: (args: EndpointParams<'forwards.open'>) => invokeValidated('forwards.open', args),
+    set: (args: EndpointParams<'forwards.set'>) => invokeValidated('forwards.set', args),
+    stop: (args: EndpointParams<'forwards.stop'>) => invokeValidated('forwards.stop', args),
+    list: () => invokeVoid('forwards.list'),
+    onChanged: (fn: (ev: EndpointParams<'forwards.changed'>) => void) => listenEndpoint('forwards.changed', fn),
   },
 };
 
-/** Narrow per-window bridge exposed to detached tab windows (least privilege:
- * omits main-window-only privacy, titlebar, vault biometric, notifications,
- * metrics, opened-folder queue, and menu-state controls). */
-export type DetachedDesktopShell = Pick<
-  DesktopShell,
-  'detached' | 'onCommand' | 'pathForFile' | 'setUnsaved' | 'onCloseRequest' | 'answerClose' | 'windows' | 'browser' | 'materials'
->;
+export type { DetachedDesktopShell };
 
-/** The bridge of a system (process.platform, process.getSystemVersion()):
- * Full Disk Access and the integrated title bar are macOS's, the window
- * materials the shell draws its own (material.ts); detached windows receive
- * only the narrow per-window bridge and keep native window frames. */
-export function desktopShellFor(platform: string, detached?: false, version?: string): DesktopShell;
-export function desktopShellFor(platform: string, detached: true, version?: string): DetachedDesktopShell;
-export function desktopShellFor(platform: string, detached?: boolean, version?: string): DesktopShell | DetachedDesktopShell;
-export function desktopShellFor(platform: string, detached = false, version = systemVersion()): DesktopShell | DetachedDesktopShell {
+/** The bridge of a system (process.platform, process.getSystemVersion()) for a
+ * window kind (`detached`) and hub mode (`local` | `remote`): each capability is
+ * exposed only when its contract endpoint permits that window, mode, and OS. */
+export function desktopShellFor(platform: string, detached?: false, version?: string, mode?: HostMode): DesktopShell;
+export function desktopShellFor(platform: string, detached: true, version?: string, mode?: HostMode): DetachedDesktopShell;
+export function desktopShellFor(
+  platform: string,
+  detached?: boolean,
+  version?: string,
+  mode?: HostMode,
+): DesktopShell | DetachedDesktopShell;
+export function desktopShellFor(
+  platform: string,
+  detached = false,
+  version = systemVersion(),
+  mode: HostMode = 'local',
+): DesktopShell | DetachedDesktopShell {
   const materials = Object.freeze(materialsFor(platform, version));
+  const win: HostWindow = detached ? 'detached' : 'main';
+  const permits = (name: keyof typeof HOST_ENDPOINTS) => endpointPermits(HOST_ENDPOINTS[name], win, mode, platform);
+
   if (detached) {
     return {
       detached: true,
-      onCommand: shell.onCommand,
-      pathForFile: shell.pathForFile,
-      setUnsaved: shell.setUnsaved,
-      onCloseRequest: shell.onCloseRequest,
-      answerClose: shell.answerClose,
-      windows: shell.windows,
-      browser: shell.browser,
+      mode,
+      onCommand: shared.onCommand,
+      pathForFile: mode === 'local' ? shared.pathForFile : () => '',
+      setUnsaved: shared.setUnsaved,
+      onCloseRequest: shared.onCloseRequest,
+      answerClose: shared.answerClose,
+      windows: shared.windows,
+      browser: shared.browser,
+      profiles: shared.profilesDetached,
+      vscode: shared.vscode,
+      ...(permits('forwards.list') && { forwards: shared.forwards }),
+      downloads: shared.downloads,
       materials,
     };
   }
+
   return {
-    ...shell,
+    mode,
+    onCommand: shared.onCommand,
+    pathForFile: mode === 'local' ? shared.pathForFile : () => '',
+    ...(permits('folderQueue.open') && { onOpenFolders: shared.onOpenFolders }),
+    setDisabledCommands: shared.setDisabledCommands,
+    setUnsaved: shared.setUnsaved,
+    onCloseRequest: shared.onCloseRequest,
+    answerClose: shared.answerClose,
+    windows: shared.windows,
+    browser: shared.browser,
+    profiles: shared.profilesMain,
+    vscode: shared.vscode,
+    ...(permits('hubs.list') && { hubs: shared.hubs }),
+    ...(permits('forwards.list') && { forwards: shared.forwards }),
+    downloads: shared.downloads,
+    metrics: shared.metrics,
+    notifications: shared.notifications,
+    verifyUser: shared.verifyUser,
     materials,
-    ...(platform === 'darwin' && {
+    ...(permits('fullDiskAccess.open') && {
       privacy: {
-        openFullDiskAccess: () => ipcRenderer.send(channels.openFullDiskAccess),
-        revealTerminalCore: () => ipcRenderer.send(channels.revealTerminalCore),
-        relaunch: () => ipcRenderer.send(channels.relaunch),
+        openFullDiskAccess: () => ipcRenderer.send(HOST_ENDPOINTS['fullDiskAccess.open'].channel),
+        revealTerminalCore: (kind) => sendValidated('fullDiskAccess.revealTerminalCore', kind),
+        relaunch: () => ipcRenderer.send(HOST_ENDPOINTS['fullDiskAccess.relaunch'].channel),
       },
-      haptic: () => ipcRenderer.send(channels.haptic),
+    }),
+    ...(permits('haptics.tick') && {
+      haptic: () => ipcRenderer.send(HOST_ENDPOINTS['haptics.tick'].channel),
+    }),
+    ...(permits('titlebar.fullScreen') && {
       titlebar: {
         kind: 'mac',
         inset: MAC_TITLEBAR_INSET,
         minHeight: MAC_TITLEBAR_MIN_HEIGHT,
         topSpace: MAC_TITLEBAR_TOP_SPACE,
         onFullScreen(fn) {
-          const off = listen(channels.fullScreen, isBoolean, fn);
-          ipcRenderer.send(channels.fullScreenQuery);
+          const off = listenEndpoint('titlebar.fullScreen', fn);
+          ipcRenderer.send(HOST_ENDPOINTS['titlebar.fullScreenQuery'].channel);
           return off;
         },
       },
@@ -291,8 +324,15 @@ export function desktopShellFor(platform: string, detached = false, version = sy
   };
 }
 
-// The shell's bridge is the app window's top frame's, not its subframes' (VS
-// Code's among them).
+// The shell's bridge is the app window's top frame's (exact APP_ORIGIN or a
+// remote hub origin `https://<hubId>.hub.<slug>.localhost`), never its
+// subframes' or isolated VS Code views'.
 const isDetachedPage = location.pathname === '/window/tab' || location.pathname === '/window/tab/';
-if (setUpFrame({ origin: self.origin, pathname: location.pathname }) && window.top === window)
-  contextBridge.exposeInMainWorld('desktopShell', desktopShellFor(process.platform, isDetachedPage));
+const isLocalApp = self.origin === APP_ORIGIN;
+const isRemoteApp = !isLocalApp && isRemoteHubOrigin(self.origin);
+if (setUpFrame({ origin: self.origin, pathname: location.pathname }) && (isLocalApp || isRemoteApp) && window.top === window) {
+  contextBridge.exposeInMainWorld(
+    'desktopShell',
+    desktopShellFor(process.platform, isDetachedPage, undefined, isRemoteApp ? 'remote' : 'local'),
+  );
+}

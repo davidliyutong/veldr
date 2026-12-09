@@ -19,6 +19,47 @@ const m = (path: string) => `/api/m/gpu/p/chat/${path}`;
 const kinds = agentkinds.chatKinds().map((k) => k.id);
 
 describe('routes', () => {
+  test("a user's hidden sessions are left out of their list only, and shown again", async () => {
+    const r = await start({
+      host: (f) =>
+        void (f.sessions = [
+          { sessionId: 's1', cwd: '/w' },
+          { sessionId: 's2', cwd: '/w' },
+        ]),
+    });
+    const as = async (user: string, method: string, path: string, body?: string) => {
+      const res = await r.request(method, path, { body, user });
+      return [res.status, (await res.json()) as Record<string, unknown>] as const;
+    };
+    const list = async (user: string) =>
+      (
+        (await as(user, 'POST', m('sessions?kind=codex&cwd=/w&refresh=1')))[1].sessions as Array<{ sessionId: string; hidden?: boolean }>
+      ).map((s) => `${s.sessionId}${s.hidden ? ' hidden' : ''}`);
+    const hide = (user: string, body: Record<string, unknown>) => as(user, 'POST', m('sessions/hide'), JSON.stringify(body));
+    expect(await hide('ann', { kind: 'codex', sessionId: 's1', hidden: true })).toEqual([200, { ok: true }]);
+    expect(r.lastAudit()).toMatchObject({ event: 'chat.sessions_hide', kind: 'codex', session: 's1', hidden: true });
+    expect(await list('ann')).toEqual(['s1 hidden', 's2']);
+    // Another user, another kind: not hidden.
+    expect(await list('bob')).toEqual(['s1', 's2']);
+    expect(
+      ((await as('ann', 'POST', m('sessions?kind=claude&cwd=/w&refresh=1')))[1].sessions as Array<{ hidden?: boolean }>).some(
+        (s) => s.hidden,
+      ),
+    ).toBe(false);
+    for (const bad of [
+      { kind: 'bash', sessionId: 's1', hidden: true },
+      { kind: 'codex', sessionId: '../x', hidden: true },
+      { kind: 'codex', sessionId: 's1' },
+    ])
+      expect((await hide('ann', bad))[0]).toBe(400);
+    expect(await hide('ann', { kind: 'codex', sessionId: 's1', hidden: false })).toEqual([200, { ok: true }]);
+    expect(await list('ann')).toEqual(['s1', 's2']);
+    // A removed machine takes them.
+    await hide('ann', { kind: 'codex', sessionId: 's2', hidden: true });
+    r.hub.forget('gpu');
+    expect(await list('ann')).toEqual(['s1', 's2']);
+  });
+
   test('the routes, and the guards of those that change', async () => {
     const r = await start();
     const routes = r.hub.http.app.routes
@@ -33,6 +74,7 @@ describe('routes', () => {
       'POST /api/m/:id/p/chat/agents',
       'GET /api/m/:id/p/chat/chats',
       'POST /api/m/:id/p/chat/sessions',
+      'POST /api/m/:id/p/chat/sessions/hide',
       'POST /api/m/:id/p/chat/new',
       'POST /api/m/:id/p/chat/close',
       'DELETE /api/m/:id/p/chat/chat',
@@ -49,13 +91,14 @@ describe('routes', () => {
       'POST /api/m/:id/p/chat/models',
       'POST /api/m/:id/p/chat/fork',
       'POST /api/m/:id/p/chat/switch',
+      'POST /api/m/:id/p/chat/collab',
       'GET /api/m/:id/p/chat/export',
       'GET /api/m/:id/p/chat/events',
     ]);
     const ro = await start({ level: 'view' });
     const { problems, checked } = await checkGuarded(r as unknown as TestHub, ro as unknown as TestHub, { machine: 'gpu' });
     expect(problems).toEqual([]);
-    expect(checked.length).toBe(16);
+    expect(checked.length).toBe(18);
     // Off, every route answers plugin_disabled.
     r.settings.set('plugins.chat.enabled', '', false);
     expect(await r.call('GET', '/api/p/chat/states')).toEqual([404, { error: 'plugin_disabled', message: 'plugin_disabled' }]);
@@ -108,7 +151,7 @@ describe('routes', () => {
     ])
       expect([q, ...(await r.call('POST', m('sessions?' + q)))]).toMatchObject([q, 400, { error: 'bad_request' }]);
     [code, out] = await r.call('POST', m('sessions?kind=codex&cwd=/w/x&cursor=c1'));
-    expect([code, out]).toEqual([200, { sessions: [{ sessionId: '0c1d', cwd: '/w', title: 'earlier' }], nextCursor: 'next' }]);
+    expect([code, out]).toEqual([200, { sessions: [{ sessionId: '0c1d', cwd: '/w', title: 'earlier' }], nextCursor: 'next', hides: true }]);
     expect(r.lastAudit()).toMatchObject({ event: 'chat.sessions', kind: 'codex', cwd: '/w/x', status: 200 });
     expect(f.requests.at(-1)).toEqual({ op: 'sessions', kind: 'codex', cwd: '/w/x', cursor: 'c1' });
     // Listing sessions may run the agent: the host took the settings before.
@@ -260,10 +303,6 @@ describe('routes', () => {
     // Asked once per agent session.
     expect((await r.call('POST', m('new'), '{"kind":"claude","cwd":"/w"}'))[0]).toBe(200);
     expect(r.host.sdkAsks).toHaveLength(1);
-    // A machine of the Go build needs none.
-    r.board.o.sdk.forget('gpu');
-    r.host.sdk = 'go';
-    expect((await r.call('POST', m('new'), '{"kind":"claude","cwd":"/w"}'))[0]).toBe(200);
     // Without it, and with the hub offline and no operator's copy, the
     // chat is refused and the host never asked.
     r.board.o.sdk.forget('gpu');
@@ -352,8 +391,10 @@ describe('routes', () => {
     expect(r.lastAudit()).toMatchObject({ event: 'chat.handoff', chat: id, status: 200 });
     const req = f.requests.at(-1)!;
     expect([req.op, req.chat]).toEqual(['attach', id]);
-    // The last sequence number Go takes, as Go writes it.
-    expect(req.from).toBe(2 ** 64);
+    // After every stored event, as the largest sequence number the chat
+    // host takes (a larger one is refused as bad_request).
+    expect(req.from).toBe(chat.AFTER_ALL);
+    expect(chat.AFTER_ALL).toBe(Number.MAX_SAFE_INTEGER);
     expect(f.commands.map((c) => c.op)).toEqual(['handoff']);
     f.ackErr.set(chat.CommandOp.Handoff, { code: chat.Code.Busy, message: 'a turn runs' });
     expect(await r.call('POST', m(`handoff?chat=${id}`))).toMatchObject([409, { error: 'busy' }]);
@@ -388,7 +429,7 @@ describe('routes', () => {
       version: 'v1.2.3',
       pid: 4242,
       terminalId: 't3',
-      startedAt: '0001-01-01T00:00:00Z',
+      startedAt: '2026-01-01T00:00:00Z',
       conns: 0,
       watchers: 0,
       liveAgents: 1,
@@ -423,6 +464,7 @@ describe('routes', () => {
       version: 'v1.2.3',
       proto: chat.PROTO,
       terminalId: 't3',
+      startedAt: '2026-01-01T00:00:00Z',
       liveAgents: 1,
       totalChats: 2,
       settings: chat.defaultHostSettings(),
@@ -430,38 +472,21 @@ describe('routes', () => {
     });
     expect(box).toMatchObject({ running: false, status: 'offline' });
 
-    // An older host without host_status: its chats and its hello.
-    f.reqErr.set(chat.Op.HostStatus, { code: chat.Code.BadRequest, message: 'unknown op' });
-    const id = chat.newChatID();
-    f.chats.set(id, testChat({ id, state: chat.State.Working, status: chat.Status.Working, agentVersion: '1.0' }));
-    f.chats.set(chat.newChatID(), testChat({ id: chat.newChatID(), state: chat.State.Closed }));
+    // A host that cannot tell its status is an error of its own.
+    f.reqErr.set(chat.Op.HostStatus, { code: chat.Code.Failed, message: 'no status' });
     [code, out] = await r.call('GET', '/api/p/chat/hosts?refresh=1');
     expect((out.hosts as unknown[])[0]).toEqual({
       machine: 'gpu',
       label: 'gpu',
       machineStatus: 'ready',
-      running: true,
-      status: 'running',
-      pid: 1,
-      version: 'test',
-      proto: chat.PROTO,
-      liveAgents: 1,
-      totalChats: 2,
-      sessions: [
-        {
-          chat: id,
-          kind: 'codex',
-          title: '',
-          cwd: '/w',
-          sessionId: '',
-          state: 'working',
-          status: 'working',
-          updated: '2026-01-01T00:00:00Z',
-          bytes: 0,
-          agentVersion: '1.0',
-        },
-      ],
+      running: false,
+      status: 'error',
+      totalChats: 0,
+      sessions: [],
+      error: 'failed',
+      message: 'no status',
     });
+    f.reqErr.delete(chat.Op.HostStatus);
 
     // host/stop ends a host that runs nothing, refused while one works.
     f.reqErr.set(chat.Op.Shutdown, { code: chat.Code.Busy, message: 'working' });
@@ -573,6 +598,12 @@ describe('routes', () => {
     expect(chat.validChatID(forkedId)).toBe(true);
     expect(f.requests.at(-1)).toEqual({ op: chat.Op.Fork, chat: srcId, upToSeq: 4, title: 'Branch A' });
     expect(r.lastAudit()).toMatchObject({ event: 'chat.fork', chat: srcId, upToSeq: 4, forked_chat: forkedId, status: 200 });
+    // A side chat: the host says where it forks, so a bound is not passed on.
+    [code, out] = await r.call('POST', m('fork'), JSON.stringify({ chat: srcId, side: true, upToSeq: 4, title: 'why?' }));
+    expect(code).toBe(200);
+    expect(f.requests.at(-1)).toEqual({ op: chat.Op.Fork, chat: srcId, side: true, title: 'why?' });
+    expect(r.lastAudit()).toMatchObject({ event: 'chat.fork', chat: srcId, side: true, status: 200 });
+    expect((await r.call('POST', m('fork'), JSON.stringify({ chat: srcId, side: 'yes' })))[0]).toBe(400);
 
     expect((await r.call('POST', m('switch'), JSON.stringify({ chat: srcId, targetKind: 'nope' })))[0]).toBe(400);
     [code, out] = await r.call(

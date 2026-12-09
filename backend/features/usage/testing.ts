@@ -52,6 +52,8 @@ export interface View {
   plan?: string;
   machines: string[];
   fetchedAt?: number;
+  stale?: boolean;
+  staleReason?: string;
   issues?: { machine: string; status: string; code?: string }[];
   windows: { id: string; usedPct: number; pace?: { expectedPct: number; exhaustsAt?: number; beforeReset?: boolean } }[];
 }

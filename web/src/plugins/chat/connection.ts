@@ -28,6 +28,7 @@ import {
   type Command,
   type Event,
 } from './protocol';
+import { ApiError } from '../../lib/api';
 import { RETRY_RESET_MS, retryDelay } from '../../lib/retry';
 import { openChannel } from '../../lib/transport';
 
@@ -45,6 +46,9 @@ export interface AttachedWindow {
   replayFrom?: number;
   replayTo?: number;
   hasLater?: boolean;
+  /** The queued events of messages still waiting from before the window
+   * (the host's Response.queued), the oldest first. */
+  queued?: Event[];
 }
 
 /** What a subscription tells its owner, in the order the hub sent it. */
@@ -78,14 +82,14 @@ export interface Subscription {
  * the hub's, or the page's own: offline, timeout, too_many, too_large).
  * unsure: the command was sent and may have been carried out all the
  * same. */
-export class CommandError extends Error {
+export class CommandError extends ApiError {
   constructor(
-    readonly code: string,
+    code: string,
     message = code,
     readonly stderr?: string,
     readonly unsure = false,
   ) {
-    super(message);
+    super(code, message);
     this.name = 'CommandError';
   }
 }
@@ -378,12 +382,16 @@ export class ChatConnection {
         const replayFrom = seqOf(msg.replayFrom);
         const replayTo = seqOf(msg.replayTo);
         const hasLater = msg.hasLater === true;
+        const queued = Array.isArray(msg.queued)
+          ? msg.queued.filter((e): e is Event => isObject(e) && e.t === 'queued' && typeof e.message === 'string')
+          : [];
         const win: AttachedWindow | undefined =
           replayFrom !== undefined || replayTo !== undefined || hasLater
             ? {
                 ...(replayFrom !== undefined ? { replayFrom } : {}),
                 ...(replayTo !== undefined ? { replayTo } : {}),
                 ...(hasLater ? { hasLater: true } : {}),
+                ...(queued.length ? { queued } : {}),
               }
             : undefined;
         sub.handler.attached(isObject(msg.chat) ? msg.chat : {}, seqOf(msg.first), again, win);

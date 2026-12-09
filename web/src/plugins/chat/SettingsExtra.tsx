@@ -1,346 +1,407 @@
-// The Agent Chats management/debug sections on the Settings page:
-// 1) Headless Chat Hosts overview across machines (process status, counts,
-//    active sessions, stop host / stop session / open chat controls).
-// 2) Trusted Folders list per machine (persisted across refreshes, with
-//    per-folder revoke controls).
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { FolderCheck, RefreshCw, Server, ShieldOff, Square, ExternalLink } from 'lucide-react';
-import { relativeTime } from '../../conversation/format';
-import { locale, t, type MessageKey } from '../../i18n';
+// The chat plugin's section at the end of its Settings page.
+//
+// In the user's scope: the machines whose chat host runs, each with its
+// sessions (open one, stop one, stop the host); the machines where none
+// runs are one folded line, since a host starts with the first chat.
+// In a machine's scope: that machine's host, and the folders trusted there
+// (each can be revoked, with Undo): what lives on one machine is managed on
+// its page. A session's or a folder's row has the menu of what it names (its
+// folder copied or revealed, the chat opened or its id copied).
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react';
+import { Copy, ExternalLink, FolderCheck, FolderTree, Server, ShieldOff, Square } from 'lucide-react';
+import { openMenu, type MenuEntry } from '../../contextMenu';
+import { confirmDialog } from '../../dialog';
+import { t } from '../../i18n';
 import { formatSize } from '../../lib/files';
 import { useStore } from '../../state/store';
+import {
+  Card,
+  copyWithFeedback,
+  EmptyState,
+  ErrorState,
+  HoldButton,
+  List,
+  ListRow,
+  LoadingState,
+  RefreshButton,
+  Section,
+  StatusBadge,
+  since,
+  undoToast,
+  useAsyncAction,
+  type Status,
+} from '../../ui';
 import type { PluginSettingsProps } from '../api';
+import { FileExplorerService, serviceRegistry } from '../platform';
+import { isPluginOn } from '../registry';
 import { ChatFailure, chatApi, reasonText } from './api';
 import { stateLabel } from './ChatHeader';
 import { agentName, kindIcon, openChat } from './ops';
 import type { ChatHostOverview, TrustedFolder } from './protocol';
 
-function hostStatusLabel(status: ChatHostOverview['status']): string {
-  const key = `chat.manage.hostStatus.${status}`;
-  return t(key as MessageKey);
+/** A failure's words: the chat host's code, else the message. */
+const errorText = (e: unknown) => (e instanceof ChatFailure ? reasonText(e) : e instanceof Error ? e.message : reasonText(e));
+
+/** The entries of a folder on machine m: Copy Path, and Reveal in Explorer
+ * while the File Explorer is on. */
+function folderEntries(m: string, cwd: string): MenuEntry[] {
+  const out: MenuEntry[] = [{ label: t('chat.manage.copyFolder'), icon: <Copy />, run: () => void copyWithFeedback(cwd) }];
+  const explorer = isPluginOn('files') ? serviceRegistry.peek(FileExplorerService) : undefined;
+  if (explorer)
+    out.push({
+      label: t('chat.manage.revealFolder'),
+      icon: <FolderTree />,
+      run: () => {
+        useStore.getState().showSettingsTab(false);
+        explorer.revealInExplorer(m, cwd);
+      },
+    });
+  return out;
 }
 
-export function ChatSettingsExtra({ viewOnly }: PluginSettingsProps) {
-  const order = useStore((s) => s.order);
-  const machines = useStore((s) => s.machines);
-  const activeMachine = useStore((s) => s.machineId);
+/** A session's state in which stopping it ends a turn. */
+const busyState = (state: string) => state === 'working' || state === 'waiting' || state === 'starting';
 
-  // ---- Headless chat hosts overview ----
+const HOST_STATUS: Record<ChatHostOverview['status'], Status> = {
+  running: 'running',
+  stopped: 'stopped',
+  offline: 'offline',
+  error: 'error',
+};
+
+function HostBadge({ h }: { h: ChatHostOverview }) {
+  return <StatusBadge status={HOST_STATUS[h.status]}>{t(`chat.manage.hostStatus.${h.status}`)}</StatusBadge>;
+}
+
+export function ChatSettingsExtra({ viewOnly, machine }: PluginSettingsProps) {
+  return (
+    <div className="chat-manage" data-chat-manage>
+      {/* Each machine's own: another machine starts over, and what was
+          asked of the one before cannot land. */}
+      <Hosts key={machine ?? ''} viewOnly={viewOnly} machine={machine} />
+      {machine ? <Trusted key={machine} viewOnly={viewOnly} machine={machine} /> : <TrustedElsewhere />}
+    </div>
+  );
+}
+
+function Hosts({ viewOnly, machine }: { viewOnly: boolean; machine?: string }) {
   const [hosts, setHosts] = useState<ChatHostOverview[]>();
-  const [hostsLoading, setHostsLoading] = useState(false);
-  const [hostsError, setHostsError] = useState('');
-  const [busyHost, setBusyHost] = useState<string>();
-  const [busySession, setBusySession] = useState<string>();
-
-  const loadHosts = useCallback(async () => {
-    setHostsLoading(true);
-    setHostsError('');
-    try {
-      setHosts(await chatApi.hosts());
-    } catch (e) {
-      setHostsError(reasonText(e));
-    } finally {
-      setHostsLoading(false);
-    }
-  }, []);
-
+  const [busy, setBusy] = useState<string>();
+  const [error, setError] = useState('');
+  const load = useCallback(async () => {
+    const all = await chatApi.hosts();
+    setHosts(machine ? all.filter((h) => h.machine === machine) : all);
+  }, [machine]);
+  const [refresh, refreshing] = useAsyncAction(load, errorText);
   useEffect(() => {
-    void loadHosts();
-  }, [loadHosts]);
+    void refresh();
+  }, [refresh]);
 
-  const stopHost = async (m: string) => {
-    if (viewOnly || busyHost) return;
-    setBusyHost(m);
-    setHostsError('');
+  const act = async (key: string, run: () => Promise<unknown>) => {
+    if (viewOnly || busy) return;
+    setBusy(key);
+    setError('');
     try {
-      await chatApi.stopHost(m);
-      await loadHosts();
+      await run();
+      await load();
     } catch (e) {
-      setHostsError(reasonText(e));
+      setError(reasonText(e));
     } finally {
-      setBusyHost(undefined);
+      setBusy(undefined);
     }
   };
-
-  const stopSession = async (m: string, chat: string) => {
-    if (viewOnly || busySession) return;
-    const k = `${m}\n${chat}`;
-    setBusySession(k);
-    setHostsError('');
-    try {
-      await chatApi.close(m, chat);
-      await loadHosts();
-    } catch (e) {
-      setHostsError(reasonText(e));
-    } finally {
-      setBusySession(undefined);
-    }
+  const stopHost = async (h: ChatHostOverview) => {
+    const live = h.sessions.filter((s) => s.state !== 'closed').length;
+    if (
+      live > 0 &&
+      !(await confirmDialog({
+        title: t('chat.manage.stopHostTitle', { machine: h.label }),
+        message: t('chat.manage.stopHostMessage', { n: live }),
+        confirm: t('chat.manage.stopHost'),
+        danger: true,
+      }))
+    )
+      return;
+    await act(`host:${h.machine}`, () => chatApi.stopHost(h.machine));
   };
 
-  // ---- Trusted folders management ----
-  const defaultMachine = activeMachine && machines[activeMachine] ? activeMachine : order[0];
-  const [trustedMachine, setTrustedMachine] = useState<string | undefined>(defaultMachine);
-  useEffect(() => {
-    if (!trustedMachine || !machines[trustedMachine]) setTrustedMachine(defaultMachine);
-  }, [defaultMachine, trustedMachine, machines]);
+  const shown = hosts?.filter((h) => machine || h.running || h.status === 'error') ?? [];
+  const idle = machine ? [] : (hosts ?? []).filter((h) => !shown.includes(h));
+  return (
+    <Section
+      title={t('chat.manage.hostsTitle')}
+      description={t(machine ? 'chat.manage.hostDesc' : 'chat.manage.hostsDesc')}
+      actions={<RefreshButton state={refreshing} onRefresh={() => void refresh()} />}
+      data-chat-hosts=""
+    >
+      {error && <ErrorState>{error}</ErrorState>}
+      {!hosts && refreshing.busy && <LoadingState />}
+      {!hosts && refreshing.error && <ErrorState onRetry={() => void refresh()}>{refreshing.error}</ErrorState>}
+      {hosts && !shown.length && !idle.length && <EmptyState>{t('chat.manage.noHosts')}</EmptyState>}
+      {hosts && !machine && !shown.length && idle.length > 0 && <EmptyState>{t('chat.manage.noneRunning')}</EmptyState>}
+      {shown.map((h) => (
+        <HostCard key={h.machine} h={h} viewOnly={viewOnly} busy={busy} onStopHost={stopHost} onAct={act} />
+      ))}
+      {idle.length > 0 && (
+        <details className="chat-idle-hosts">
+          <summary className="muted small">{t('chat.manage.idleSummary', { n: idle.length })}</summary>
+          <List label={t('chat.manage.idleSummary', { n: idle.length })}>
+            {idle.map((h) => (
+              <ListRow
+                key={h.machine}
+                icon={<Server />}
+                title={h.label}
+                badge={<HostBadge h={h} />}
+                data-host={h.machine}
+                data-status={h.status}
+              />
+            ))}
+          </List>
+        </details>
+      )}
+    </Section>
+  );
+}
 
-  const [trustedData, setTrustedData] = useState<{ machine: string; folders: TrustedFolder[] }>();
-  const [trustedLoading, setTrustedLoading] = useState(false);
-  const [trustedError, setTrustedError] = useState('');
+function HostCard({
+  h,
+  viewOnly,
+  busy,
+  onStopHost,
+  onAct,
+}: {
+  h: ChatHostOverview;
+  viewOnly: boolean;
+  busy?: string;
+  onStopHost(h: ChatHostOverview): void;
+  onAct(key: string, run: () => Promise<unknown>): void;
+}) {
+  const started = h.startedAt ? Date.parse(h.startedAt) : NaN;
+  // A host that does not run has no numbers of its own to show.
+  const stats = h.running
+    ? [
+        h.pid ? t('chat.manage.pid', { pid: h.pid }) : undefined,
+        h.version ? t('chat.manage.version', { version: h.version }) : undefined,
+        h.liveAgents !== undefined ? t('chat.manage.liveAgents', { n: h.liveAgents }) : undefined,
+        t('chat.manage.totalChats', { n: h.totalChats }),
+        h.totalBytes !== undefined ? formatSize(h.totalBytes) : undefined,
+        h.conns !== undefined ? t('chat.manage.conns', { n: h.conns }) : undefined,
+        Number.isFinite(started) ? t('chat.manage.started', { when: since(started) }) : undefined,
+      ].filter(Boolean)
+    : [];
+  return (
+    <Card data-host={h.machine} data-status={h.status}>
+      <div className="chat-host-head">
+        <Server className="chat-host-icon" aria-hidden />
+        <span className="chat-host-name ellipsis">{h.label}</span>
+        <HostBadge h={h} />
+        {!viewOnly && h.running && (
+          <button type="button" className="sm danger chat-host-stop" disabled={busy === `host:${h.machine}`} onClick={() => onStopHost(h)}>
+            <Square aria-hidden /> {t('chat.manage.stopHost')}
+          </button>
+        )}
+      </div>
+      {stats.length > 0 && <div className="small muted chat-host-stats">{stats.join(' · ')}</div>}
+      {h.error && <ErrorState>{reasonText(new ChatFailure(h.error, h.message ?? ''))}</ErrorState>}
+      {!h.running && !h.error && <div className="small muted">{t('chat.manage.hostNotStarted')}</div>}
+      {h.sessions.length > 0 ? (
+        <List label={t('chat.manage.sessions')}>
+          {h.sessions.map((s) => {
+            const Icon = kindIcon(s.kind);
+            const key = `session:${h.machine}\n${s.chat}`;
+            const open = () => {
+              // The chat's tab is shown; the settings tab stays open beside it.
+              useStore.getState().showSettingsTab(false);
+              void openChat(h.machine, s.chat, s.kind);
+            };
+            const stop = () => onAct(key, () => chatApi.close(h.machine, s.chat));
+            const busyNow = busyState(s.state) || !!s.starting;
+            const menu = (e: MouseEvent) =>
+              openMenu(e, [
+                { label: t('chat.manage.openChat'), icon: <ExternalLink />, run: open },
+                'sep',
+                ...(s.cwd ? folderEntries(h.machine, s.cwd) : []),
+                { label: t('chat.copyId'), icon: <Copy />, run: () => void copyWithFeedback(s.chat) },
+                ...(!viewOnly && s.state !== 'closed'
+                  ? ([
+                      'sep',
+                      {
+                        label: t('chat.close'),
+                        danger: true,
+                        hold: busyNow ? t('chat.stopHold', { agent: agentName(s.kind) }) : undefined,
+                        run: stop,
+                      },
+                    ] as MenuEntry[])
+                  : []),
+              ]);
+            return (
+              <ListRow
+                key={s.chat}
+                data-chat={s.chat}
+                onContextMenu={menu}
+                icon={<Icon />}
+                title={s.title || agentName(s.kind)}
+                meta={[stateLabel(s.state) ?? s.state, s.pid ? t('chat.manage.pid', { pid: s.pid }) : '', s.cwd, formatSize(s.bytes)]
+                  .filter(Boolean)
+                  .join(' · ')}
+                actions={
+                  <>
+                    <button
+                      type="button"
+                      className="icon sm"
+                      title={t('chat.manage.openChat')}
+                      aria-label={t('chat.manage.openChat')}
+                      onClick={open}
+                    >
+                      <ExternalLink />
+                    </button>
+                    {!viewOnly && s.state !== 'closed' && busyNow && (
+                      // Ending a turn that runs: held (docs/features/52-ui-components.md,
+                      // the guards); a click that cannot be held asks.
+                      <HoldButton
+                        className="sm"
+                        danger
+                        disabled={busy === key}
+                        hint={t('chat.manage.stopSessionHold', { agent: agentName(s.kind) })}
+                        onConfirm={stop}
+                        onFallback={() =>
+                          void confirmDialog({
+                            title: t('chat.manage.stopSession'),
+                            message: t('chat.stopHold', { agent: agentName(s.kind) }),
+                            confirm: t('chat.manage.stopSession'),
+                            danger: true,
+                          }).then((ok) => ok && stop())
+                        }
+                      >
+                        {t('chat.manage.stopSession')}
+                      </HoldButton>
+                    )}
+                    {!viewOnly && s.state !== 'closed' && !busyNow && (
+                      <button type="button" className="sm danger" disabled={busy === key} onClick={stop}>
+                        {t('chat.manage.stopSession')}
+                      </button>
+                    )}
+                  </>
+                }
+              />
+            );
+          })}
+        </List>
+      ) : (
+        h.running && <div className="small muted">{t('chat.manage.noSessions')}</div>
+      )}
+    </Card>
+  );
+}
+
+/** The user's scope: trusted folders are each machine's, managed on its
+ * page. */
+function TrustedElsewhere() {
+  const machine = useStore((s) => (s.machineId && s.machines[s.machineId] ? s.machines[s.machineId] : s.machines[s.order[0]]));
+  if (!machine) return null;
+  return (
+    <Section title={t('chat.manage.trustedTitle')} description={t('chat.manage.trustedPerMachine')}>
+      <div>
+        <button type="button" className="sm" onClick={() => useStore.getState().openSettings({ machine: machine.id, page: 'chat' })}>
+          {t('chat.manage.trustedOpen', { machine: machine.label })}
+        </button>
+      </div>
+    </Section>
+  );
+}
+
+function Trusted({ viewOnly, machine }: { viewOnly: boolean; machine: string }) {
+  const ready = useStore((s) => s.machines[machine]?.status === 'ready');
+  const [folders, setFolders] = useState<TrustedFolder[]>();
   const [revoking, setRevoking] = useState<string>();
-  const trustedReqRef = useRef(0);
-
-  const trusted = trustedData && trustedData.machine === trustedMachine ? trustedData.folders : undefined;
-  const targetState = trustedMachine ? machines[trustedMachine] : undefined;
-  const targetReady = targetState?.status === 'ready';
-
-  const loadTrusted = useCallback(async () => {
-    const reqId = ++trustedReqRef.current;
-    const machine = trustedMachine;
-    if (!machine) {
-      setTrustedData(undefined);
-      setTrustedError('');
-      setTrustedLoading(false);
-      return;
+  const [error, setError] = useState('');
+  const req = useRef(0);
+  const load = useCallback(async () => {
+    const id = ++req.current;
+    if (!ready) {
+      setFolders(undefined);
+      throw new Error(t('chat.manage.machineOffline'));
     }
-    if (!targetReady) {
-      setTrustedData(undefined);
-      setTrustedError(t('chat.manage.machineOffline'));
-      setTrustedLoading(false);
-      return;
-    }
-    setTrustedLoading(true);
-    setTrustedError('');
+    let list: TrustedFolder[];
     try {
-      let list: TrustedFolder[];
-      try {
-        list = await chatApi.trusted(machine);
-      } catch (e) {
-        if (e instanceof ChatFailure && e.code === 'not_running' && !viewOnly) {
-          if (reqId !== trustedReqRef.current) return;
-          list = await chatApi.startTrusted(machine);
-        } else {
-          throw e;
-        }
-      }
-      if (reqId !== trustedReqRef.current) return;
-      setTrustedData({ machine, folders: list });
+      list = await chatApi.trusted(machine);
     } catch (e) {
-      if (reqId !== trustedReqRef.current) return;
-      setTrustedData(undefined);
-      if (e instanceof ChatFailure && e.code === 'not_running' && viewOnly) {
-        setTrustedError(t('chat.manage.hostNotRunning'));
-      } else {
-        setTrustedError(reasonText(e));
-      }
-    } finally {
-      if (reqId === trustedReqRef.current) setTrustedLoading(false);
+      // A host that does not run yet: started to read them (not from a
+      // read-only page, which says so instead).
+      if (!(e instanceof ChatFailure && e.code === 'not_running')) throw e;
+      if (viewOnly) throw new Error(t('chat.manage.hostNotRunning'));
+      list = await chatApi.startTrusted(machine);
     }
-  }, [trustedMachine, targetReady, viewOnly]);
-
+    if (id === req.current) setFolders(list);
+  }, [machine, ready, viewOnly]);
+  const [refresh, state] = useAsyncAction(load, errorText);
   useEffect(() => {
-    void loadTrusted();
-  }, [loadTrusted]);
-
-  const revoke = async (machine: string, cwd: string) => {
-    if (viewOnly || revoking || trustedLoading) return;
-    const reqId = trustedReqRef.current;
+    void refresh();
+  }, [refresh]);
+  const revoke = async (cwd: string) => {
+    if (viewOnly || revoking) return;
     setRevoking(cwd);
-    setTrustedError('');
+    setError('');
     try {
       await chatApi.untrust(machine, cwd);
-      useStore.getState().toast(t('chat.manage.revoked', { cwd }));
-      if (reqId === trustedReqRef.current) await loadTrusted();
+      // Trusting it again puts it back (the host pins the folder anew).
+      undoToast(t('chat.manage.revoked', { cwd }), async () => {
+        await chatApi.trust(machine, cwd);
+        await load();
+      });
+      await load();
     } catch (e) {
-      if (reqId === trustedReqRef.current) setTrustedError(reasonText(e));
+      setError(reasonText(e));
     } finally {
       setRevoking(undefined);
     }
   };
-
-  const now = Date.now();
-
   return (
-    <div className="chat-manage" data-chat-manage>
-      <div className="setting" data-chat-hosts>
-        <div className="setting-head">
-          <span className="setting-title">{t('chat.manage.hostsTitle')}</span>
-          <button
-            type="button"
-            className="icon sm chat-manage-refresh"
-            title={t('chat.manage.refresh')}
-            aria-label={t('chat.manage.refresh')}
-            disabled={hostsLoading}
-            onClick={() => void loadHosts()}
-          >
-            <RefreshCw />
-          </button>
-        </div>
-        <div className="setting-desc">{t('chat.manage.hostsDesc')}</div>
-        {hostsError && <p className="error small">{hostsError}</p>}
-        {hostsLoading && !hosts && <p className="muted small">{t('chat.manage.loading')}</p>}
-        {hosts && hosts.length === 0 && <p className="muted small">{t('chat.manage.noHosts')}</p>}
-        {hosts && hosts.length > 0 && (
-          <div className="chat-manage-hosts">
-            {hosts.map((h) => {
-              const started = h.startedAt ? Date.parse(h.startedAt) : NaN;
-              const stats = [
-                h.pid ? t('chat.manage.pid', { pid: h.pid }) : undefined,
-                h.version ? t('chat.manage.version', { version: h.version }) : undefined,
-                h.liveAgents !== undefined ? t('chat.manage.liveAgents', { n: h.liveAgents }) : undefined,
-                t('chat.manage.totalChats', { n: h.totalChats }),
-                h.totalBytes !== undefined ? formatSize(h.totalBytes) : undefined,
-                h.conns !== undefined ? t('chat.manage.conns', { n: h.conns }) : undefined,
-                h.watchers !== undefined ? t('chat.manage.watchers', { n: h.watchers }) : undefined,
-                Number.isFinite(started) ? t('chat.manage.started', { when: relativeTime(started / 1000, now, locale) }) : undefined,
-              ].filter(Boolean);
-              return (
-                <div key={h.machine} className="chat-host-card" data-host={h.machine} data-status={h.status}>
-                  <div className="chat-host-head">
-                    <Server className="chat-host-icon" aria-hidden />
-                    <span className="chat-host-name ellipsis">{h.label}</span>
-                    <span className={`chat-host-badge st-${h.status}`}>{hostStatusLabel(h.status)}</span>
-                    {!viewOnly && h.running && (
-                      <button
-                        type="button"
-                        className="sm danger-text chat-host-stop"
-                        disabled={busyHost === h.machine}
-                        onClick={() => void stopHost(h.machine)}
-                      >
-                        <Square aria-hidden /> {t('chat.manage.stopHost')}
-                      </button>
-                    )}
-                  </div>
-                  {stats.length > 0 && <div className="chat-host-stats small muted">{stats.join(' · ')}</div>}
-                  {(h.error || h.message) && <div className="error small">{[h.error, h.message].filter(Boolean).join(': ')}</div>}
-                  {h.sessions.length > 0 ? (
-                    <div className="chat-host-sessions" role="list">
-                      {h.sessions.map((s) => {
-                        const Icon = kindIcon(s.kind);
-                        const title = s.title || agentName(s.kind);
-                        const label = stateLabel(s.state) ?? s.state;
-                        const sk = `${h.machine}\n${s.chat}`;
-                        return (
-                          <div key={s.chat} className="chat-host-session" role="listitem" data-chat={s.chat}>
-                            <Icon className="chat-host-session-icon" />
-                            <div className="chat-host-session-info">
-                              <div className="chat-host-session-title ellipsis">
-                                {title}{' '}
-                                <span className="muted small">
-                                  · {label}
-                                  {s.pid ? ` · ${t('chat.manage.pid', { pid: s.pid })}` : ''}
-                                </span>
-                              </div>
-                              <div className="chat-host-session-meta small muted ellipsis">
-                                {[s.cwd, formatSize(s.bytes)].filter(Boolean).join(' · ')}
-                              </div>
-                            </div>
-                            <div className="chat-host-session-actions">
-                              <button
-                                type="button"
-                                className="icon sm"
-                                title={t('chat.manage.openChat')}
-                                aria-label={t('chat.manage.openChat')}
-                                onClick={() => {
-                                  // The chat's tab is shown; the settings tab stays open beside it.
-                                  useStore.getState().showSettingsTab(false);
-                                  void openChat(h.machine, s.chat, s.kind);
-                                }}
-                              >
-                                <ExternalLink />
-                              </button>
-                              {!viewOnly && s.state !== 'closed' && (
-                                <button
-                                  type="button"
-                                  className="sm"
-                                  disabled={busySession === sk}
-                                  onClick={() => void stopSession(h.machine, s.chat)}
-                                >
-                                  {t('chat.manage.stopSession')}
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    h.running && <div className="muted small">{t('chat.manage.noSessions')}</div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      <div className="setting" data-chat-trusted>
-        <div className="setting-head">
-          <span className="setting-title">{t('chat.manage.trustedTitle')}</span>
-          {order.length > 1 && (
-            <select
-              className="chat-trusted-machine"
-              aria-label={t('chat.manage.machine')}
-              value={trustedMachine ?? ''}
-              onChange={(e) => setTrustedMachine(e.target.value)}
-            >
-              {order.map((id) => (
-                <option key={id} value={id}>
-                  {machines[id]?.label ?? id}
-                </option>
-              ))}
-            </select>
-          )}
-          <button
-            type="button"
-            className="icon sm chat-manage-refresh"
-            title={t('chat.manage.refresh')}
-            aria-label={t('chat.manage.refresh')}
-            disabled={trustedLoading || !trustedMachine}
-            onClick={() => void loadTrusted()}
-          >
-            <RefreshCw />
-          </button>
-        </div>
-        <div className="setting-desc">{t('chat.manage.trustedDesc')}</div>
-        {!trustedMachine && <p className="muted small">{t('chat.manage.noMachines')}</p>}
-        {trustedError && <p className="error small">{trustedError}</p>}
-        {trustedLoading && !trusted && <p className="muted small">{t('chat.manage.loading')}</p>}
-        {trusted && trusted.length === 0 && !trustedError && <p className="muted small">{t('chat.manage.noTrusted')}</p>}
-        {trusted && trusted.length > 0 && (
-          <div className="chat-trusted-list" role="list">
-            {trusted.map((f) => {
-              const at = f.at ? Date.parse(f.at) : NaN;
-              const when = Number.isFinite(at) ? t('chat.manage.trustedAt', { when: relativeTime(at / 1000, now, locale) }) : '';
-              return (
-                <div key={f.cwd} className="chat-trusted-row" role="listitem" data-cwd={f.cwd}>
-                  <FolderCheck className="chat-trusted-icon" aria-hidden />
-                  <div className="chat-trusted-info">
-                    <div className="mono ellipsis" title={f.cwd}>
-                      {f.cwd}
-                    </div>
-                    {when && (
-                      <div className="muted small" title={f.at}>
-                        {when}
-                      </div>
-                    )}
-                  </div>
-                  {!viewOnly && trustedMachine && (
-                    <button
-                      type="button"
-                      className="sm danger-text"
-                      disabled={trustedLoading || revoking === f.cwd}
-                      onClick={() => void revoke(trustedMachine, f.cwd)}
-                    >
+    <Section
+      title={t('chat.manage.trustedTitle')}
+      description={t('chat.manage.trustedDesc')}
+      actions={<RefreshButton state={state} onRefresh={() => void refresh()} />}
+      data-chat-trusted=""
+    >
+      {error && <ErrorState>{error}</ErrorState>}
+      {!folders && state.busy && <LoadingState />}
+      {!folders && state.error && <ErrorState onRetry={ready ? () => void refresh() : undefined}>{state.error}</ErrorState>}
+      {folders && folders.length === 0 && <EmptyState icon={<FolderCheck />}>{t('chat.manage.noTrusted')}</EmptyState>}
+      {folders && folders.length > 0 && (
+        <List label={t('chat.manage.trustedTitle')}>
+          {folders.map((f) => {
+            const at = f.at ? Date.parse(f.at) : NaN;
+            return (
+              <ListRow
+                key={f.cwd}
+                data-cwd={f.cwd}
+                onContextMenu={(e) =>
+                  openMenu(e, [
+                    ...folderEntries(machine, f.cwd),
+                    ...(!viewOnly
+                      ? (['sep', { label: t('chat.manage.revoke'), danger: true, run: () => void revoke(f.cwd) }] as MenuEntry[])
+                      : []),
+                  ])
+                }
+                icon={<FolderCheck />}
+                title={
+                  <span className="mono" title={f.cwd}>
+                    {f.cwd}
+                  </span>
+                }
+                meta={Number.isFinite(at) ? t('chat.manage.trustedAt', { when: since(at) }) : undefined}
+                actions={
+                  !viewOnly && (
+                    <button type="button" className="sm danger" disabled={revoking === f.cwd} onClick={() => void revoke(f.cwd)}>
                       <ShieldOff aria-hidden /> {t('chat.manage.revoke')}
                     </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-    </div>
+                  )
+                }
+              />
+            );
+          })}
+        </List>
+      )}
+    </Section>
   );
 }

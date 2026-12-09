@@ -1,0 +1,101 @@
+/* The coding agent's preview over a terminal's page (TerminalPreview.tsx):
+   the web UI's curtain (web/src/components/terminalPreview/terminalPreview.css)
+   at a finger's size. Layers apart by the greys alone: no shadow under the
+   pill or the curtain. The terminal's view takes no text selection or
+   callout; the conversation in the curtain does, as a chat's page. */
+.m-term .tp-curtain,
+.m-term .tp-pull-pill {
+  box-shadow: none;
+}
+.m-term .tp-curtain {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+  touch-action: pan-x pan-y;
+}
+
+/* The pull pill: the agent's mark and the chevron (its name is the page's
+   bar's), its target a finger's. */
+.m-term .tp-pull-pill [data-pull-title] {
+  display: none;
+}
+.m-term .tp-pull-pill::before {
+  content: '';
+  position: absolute;
+  left: -8px;
+  right: -8px;
+  top: calc((100% - var(--touch-row)) / 2);
+  bottom: calc((100% - var(--touch-row)) / 2);
+}
+
+/* The curtain's header: the bars' grey, under the page's bar. */
+.m-term .tp-bar {
+  min-height: var(--touch-ctl);
+  padding: 2px calc(var(--page-x) + var(--safe-right)) 2px calc(var(--page-x) + var(--safe-left));
+  background: var(--bg-1);
+}
+.m-term .tp-session-chip {
+  min-height: calc(var(--touch-ctl) - 8px);
+  padding: 0 10px;
+  font-size: var(--fs-sm);
+}
+.m-term .tp-action-btn {
+  min-height: var(--touch-ctl);
+  padding: 0 14px;
+  font-size: var(--fs-md);
+}
+
+/* The conversation inset to the screen's sides, as a chat's page. */
+.m-term .tp-curtain .conv-list {
+  padding-left: calc(var(--page-x) + var(--safe-left));
+  padding-right: calc(var(--page-x) + var(--safe-right));
+}
+.m-term .tp-curtain .conv-agent-queue {
+  padding-left: calc(10px + var(--safe-left));
+  padding-right: calc(10px + var(--safe-right));
+}
+.m-term .tp-curtain pre,
+.m-term .tp-curtain table {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+/* Send to Terminal: the chat page's composer at the foot, clear of the home
+   indicator (or right above the keyboard). Full, the curtain is the page:
+   no handle under it (the bar's switch folds it), nothing in the home
+   indicator's way. */
+.m-term .tp-send-bar .conv-composer {
+  padding: 4px calc(10px + var(--safe-right)) calc(8px + var(--safe-bottom)) calc(10px + var(--safe-left));
+  background: var(--bg);
+}
+.m-term .tp-curtain[data-curtain-mode='fullscreen'] {
+  padding-bottom: 0;
+}
+.m-term .tp-curtain[data-curtain-mode='fullscreen'] .tp-handle {
+  display: none;
+}
+/* The handle of a split: a finger's height above the curtain's edge. */
+.m-term .tp-handle::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--touch-row);
+}
+
+/* Choosing the session: rows a finger's height. */
+.m-term .tp-picker {
+  padding: 16px calc(var(--page-x) + var(--safe-right)) 16px calc(var(--page-x) + var(--safe-left));
+  font-size: var(--fs-md);
+}
+.m-term .tp-picker-row {
+  min-height: var(--touch-row);
+  padding: 6px 12px;
+}
+.m-term .tp-picker-meta {
+  font-size: var(--fs-sm);
+}
+.m-term .tp-notice {
+  font-size: var(--fs-md);
+}

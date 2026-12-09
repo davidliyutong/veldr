@@ -2,17 +2,18 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { extended } from '#shared/testdata/extended.ts';
-import { AgentError } from '#kernel/machines/transport/session.ts';
-import { MAX_NESTED_DEPTH, MAX_NESTED_REPOS } from './machine/read.ts';
-import { MAX_SCAN_DIRS, MAX_SUMMARIES } from './machine/repos.ts';
+import { AgentError, closeStream } from '#kernel/machines/transport/session.ts';
+import { MAX_NESTED_DEPTH, MAX_NESTED_REPOS, MAX_WATCHED } from './machine/read.ts';
+import { MAX_SCAN_DIRS, MAX_SUMMARIES, folderEntries } from './machine/repos.ts';
 import { openRepo } from './machine/repo.ts';
 import { MAX_STATUS } from './machine/check.ts';
 import { runsOf } from './machine/write.ts';
 import { gitRig, hasGit, script, setupEnv, write, type GitRig } from './machine/testing.ts';
-import type { Params, Write } from './protocol.ts';
+import { MAX_RAW, rawFollows, type Params, type Write } from './protocol.ts';
 import vectors from '../../../spec/vectors/git/range-patches.json';
 
 let g: GitRig | undefined;
@@ -298,6 +299,33 @@ describe('the reads', () => {
       const ds = await g.call('diffStat', { repo: dir });
       expect(ds.worktree['a.txt']).toEqual([1, 0]);
       expect(ds.staged['a.txt']).toEqual([1, 0]);
+      expect(ds.stagedBinary).toEqual([]);
+
+      // stagedOnly skips working-tree diff while keeping staged counts and binary paths.
+      write(join(dir, 'staged-bin'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02]));
+      sh('add', 'staged-bin');
+      const dsStaged = await g.call('diffStat', { repo: dir, stagedOnly: true });
+      expect(dsStaged.worktree).toEqual({});
+      expect(dsStaged.staged['a.txt']).toEqual([1, 0]);
+      expect(dsStaged.stagedBinary).toContain('staged-bin');
+
+      // blob maxBytes fails fast with tooLarge on both index/head objects and worktree files.
+      expect(await g.call('blob', { repo: dir, source: 'index', path: 'a.txt', maxBytes: 5 })).toMatchObject({
+        exists: true,
+        tooLarge: true,
+        text: '',
+      });
+      expect(await g.call('blob', { repo: dir, source: 'worktree', path: 'a.txt', maxBytes: 5 })).toMatchObject({
+        exists: true,
+        tooLarge: true,
+        text: '',
+      });
+      expect((await g.call('blob', { repo: dir, source: 'index', path: 'a.txt', maxBytes: 1024 })).text).toBe(
+        'one\ntwo\nthree\nfour\nfive\n',
+      );
+      expect(await g.fails('blob', { repo: dir, source: 'index', path: 'a.txt', maxBytes: 0 })).toBe('bad_params');
+      sh('rm', '-qf', '--cached', 'staged-bin');
+
       expect((await g.call('stashes', { repo: dir }))[0]).toMatchObject({ index: 0, base: lg.commits[0].hash });
 
       const w1 = await g.call('watch', { repo: dir });
@@ -572,6 +600,105 @@ describe('the reads', () => {
         text: '',
         size: (8 << 20) + 10,
       });
+    },
+    SLOW,
+  );
+});
+
+describe("a file's bytes (raw)", () => {
+  const sha256 = (b: Buffer) => createHash('sha256').update(b).digest('hex');
+  /** A repository whose d/pic.png is v1 in HEAD (its second commit) and
+   * v2 in the index and the working tree; larger than a stream's window
+   * (git is held back while the hub has not taken them). */
+  const picture = (rig: GitRig) => {
+    const dir = rig.newRepo();
+    const v1 = randomBytes(3 << 20);
+    const v2 = Buffer.concat([v1.subarray(0, 1000), Buffer.from([0, 1, 2])]);
+    write(join(dir, 'd/pic.png'), v1);
+    rig.sh(dir, 'add', '.');
+    rig.sh(dir, 'commit', '-q', '-m', 'pic');
+    write(join(dir, 'd/pic.png'), v2);
+    rig.sh(dir, 'add', '.');
+    return { dir, v1, v2, head: rig.sh(dir, 'rev-parse', 'HEAD') };
+  };
+  /** A raw read's reply and what follows it. */
+  const raw = async (rig: GitRig, p: Params) => {
+    const { result, conn } = await rig.open('raw', p);
+    try {
+      return { result, bytes: rawFollows(result, p.hash) ? await conn.reader.exactly(result.size) : await conn.reader.chunk() };
+    } finally {
+      conn.reader.release();
+      closeStream(conn.stream);
+    }
+  };
+
+  // The index's, HEAD's, a revision's and its parent's, as git has them,
+  // with the blob's id and size; nothing for a file the version does not
+  // have or a directory; the reply only for the blob the caller holds;
+  // never the working tree's (the file route's), a path out of the
+  // repository or an option for a revision. The JSON read of a binary
+  // file has the contents' digest.
+  it('the versions of a file', async () => {
+    g = await gitRig();
+    const { dir, v1, v2, head } = picture(g);
+    const oid = g.sh(dir, 'rev-parse', 'HEAD:d/pic.png');
+    const p = { repo: dir, path: 'd/pic.png' };
+    let r = await raw(g, { ...p, source: 'head' });
+    expect(r.result).toEqual({ exists: true, oid, size: v1.length });
+    expect(r.bytes!.equals(v1)).toBe(true);
+    r = await raw(g, { ...p, source: 'index' });
+    expect([r.result.oid, r.bytes!.equals(v2)]).toEqual([g.sh(dir, 'rev-parse', ':0:d/pic.png'), true]);
+    expect((await raw(g, { ...p, source: head })).bytes!.equals(v1)).toBe(true);
+    expect((await raw(g, { ...p, source: head, parent: 1 })).result).toEqual({ exists: false, size: 0 });
+    r = await raw(g, { ...p, source: 'head', hash: oid });
+    expect([r.result, r.bytes]).toEqual([{ exists: true, oid, size: v1.length }, null]);
+    expect((await raw(g, { repo: dir, path: 'd', source: 'head' })).result).toEqual({ exists: false, size: 0 });
+    expect((await raw(g, { repo: dir, path: 'd/', source: 'head' })).result).toEqual({ exists: false, size: 0 });
+    // An empty file: its reply, nothing after it.
+    write(join(dir, 'empty.bin'), '');
+    g.sh(dir, 'add', 'empty.bin');
+    r = await raw(g, { repo: dir, path: 'empty.bin', source: 'index' });
+    expect([r.result.size, r.bytes!.length]).toEqual([0, 0]);
+    expect(await g.fails('raw', { ...p, source: 'worktree' })).toBe('bad_params');
+    expect(await g.fails('raw', { repo: dir, path: '../x', source: 'head' })).toBe('bad_params');
+    expect(await g.fails('raw', { ...p, source: '--output=/tmp/x' })).toBe('bad_ref');
+
+    const blob = (source: string) => g!.call('blob', { ...p, source });
+    expect(await blob('head')).toMatchObject({ exists: true, binary: true, size: v1.length, digest: sha256(v1) });
+    expect(await blob('index')).toMatchObject({ binary: true, digest: sha256(v2) });
+    expect(await blob('worktree')).toMatchObject({ binary: true, digest: sha256(v2) });
+  });
+
+  // A client that goes away mid-file ends git's run at once: the only
+  // slot is free for the next read.
+  extendedGit('ends with the stream', async () => {
+    g = await gitRig({ maxRuns: 1 });
+    const { dir } = picture(g);
+    const { result, conn } = await g.open('raw', { repo: dir, path: 'd/pic.png', source: 'head' });
+    expect(result.exists).toBe(true);
+    await conn.reader.chunk();
+    conn.reader.release();
+    conn.stream.destroy();
+    const t0 = Date.now();
+    expect((await g.call('status', { repo: dir })).files).toEqual([expect.objectContaining({ path: 'd/pic.png' })]);
+    expect(Date.now() - t0).toBeLessThan(2000);
+  });
+
+  extendedGit(
+    'a file over the legacy MAX_RAW threshold still streams without artificial cap',
+    async () => {
+      g = await gitRig();
+      const dir = g.newRepo();
+      const payload = Buffer.alloc(MAX_RAW + 1, 'a');
+      writeFileSync(join(dir, 'big.pdf'), payload);
+      g.sh(dir, 'add', 'big.pdf');
+      const r = await raw(g, { repo: dir, path: 'big.pdf', source: 'index' });
+      expect(r.result).toEqual({
+        exists: true,
+        oid: g.sh(dir, 'rev-parse', ':0:big.pdf'),
+        size: MAX_RAW + 1,
+      });
+      expect(r.bytes?.length).toBe(MAX_RAW + 1);
     },
     SLOW,
   );
@@ -906,11 +1033,16 @@ describe('nested repositories', () => {
       const ignoredNest = join(dir, 'ignored-nest');
       mkdirSync(ignoredNest);
       sh(ignoredNest, 'init', '-q', '-b', 'main');
+      // A linked worktree kept inside the repository (as .worktrees/ often is).
+      const wt = join(dir, '.worktrees', 'speedup');
+      sh(dir, 'worktree', 'add', '-q', '-b', 'speedup', wt);
 
       const info = await g.call('repo', { path: dir });
       expect(info.root).toBe(dir);
       expect(info.parents).toBeUndefined();
-      expect(info.nested).toEqual([ignoredNest, subDir, deep, indep].sort());
+      expect(info.nested).toEqual([ignoredNest, subDir, deep, indep, wt].sort());
+      // What each one's .git is, for the panel's list of repositories.
+      expect(info.nestedKinds).toEqual({ [ignoredNest]: 'repo', [subDir]: 'submodule', [deep]: 'repo', [indep]: 'repo', [wt]: 'worktree' });
 
       // Inside the submodule: it is the root, the parent its parent, its git
       // directory in the parent's .git/modules.
@@ -1029,6 +1161,37 @@ describe('folders of repositories', () => {
     SLOW,
   );
 
+  test('a folder is read no further than the directories the search may still look at, a chunk at a time in name order', async () => {
+    // A folder of a million directories, made up as they are read, in
+    // reverse name order.
+    const asked: number[] = [];
+    let i = 0;
+    const reader = {
+      open: async () => ({
+        entries: async (n: number) => {
+          asked.push(n);
+          const out = Array.from({ length: n }, (_, k) => ({ name: `d${999_999 - i - k}`, kind: 'dir' as const }));
+          i += n;
+          return out;
+        },
+        close: () => {},
+      }),
+    };
+    const seen: string[] = [];
+    let left = 300;
+    const more = await folderEntries(
+      reader,
+      '/made-up',
+      true,
+      () => left + 1,
+      async (e) => {
+        seen.push(e.name);
+        return --left > 0;
+      },
+    );
+    expect([more, asked, seen.length, seen[0], seen[299]]).toEqual([false, [256, 45], 300, 'd999699', 'd999998']);
+  });
+
   it(
     'repos looks at so many directories at most, then says it stopped early',
     async () => {
@@ -1117,6 +1280,247 @@ describe('folders of repositories', () => {
       info = await g.call('repo', { path: dir });
       expect(info.nested).toHaveLength(MAX_NESTED_REPOS);
       expect(info.nestedTruncated).toBe(true);
+    },
+    SLOW,
+  );
+});
+
+describe('worktrees, submodule diffs, and large-repo watch', () => {
+  it(
+    'repoInfo discovers external/sibling worktrees from both main and linked worktrees and omits worktrees on single-worktree repos',
+    async () => {
+      g = await gitRig();
+      const dir = g.newRepo();
+      // Single-worktree repository omits worktrees (backward-compatible).
+      expect((await g.call('repo', { path: dir })).worktrees).toBeUndefined();
+
+      // Add an external sibling worktree outside dir (invisible to nestedRepos) and a detached one.
+      const sib0 = join(g.home, 'sibling-wt');
+      const det0 = join(g.home, 'detached-wt');
+      g.sh(dir, 'worktree', 'add', '-q', '-b', 'side-branch', sib0);
+      g.sh(dir, 'worktree', 'add', '-q', '--detach', det0);
+      const sib = realpathSync(sib0);
+      const det = realpathSync(det0);
+      const head = g.sh(dir, 'rev-parse', 'HEAD');
+
+      const mainInfo = await g.call('repo', { path: dir });
+      expect(mainInfo.nested).toBeUndefined();
+      expect(mainInfo.worktrees).toEqual(
+        [
+          { path: dir, branch: 'main', head, main: true },
+          { path: det, head },
+          { path: sib, branch: 'side-branch', head },
+        ].sort((a, b) => (a.main ? -1 : b.main ? 1 : a.path.localeCompare(b.path))),
+      );
+
+      // Querying from the linked sibling worktree also discovers the main repo and all siblings.
+      const sibInfo = await g.call('repo', { path: sib });
+      expect(sibInfo.root).toBe(sib);
+      expect(sibInfo.worktrees).toHaveLength(3);
+      expect(sibInfo.worktrees.find((w: { main?: boolean }) => w.main)).toEqual({ path: dir, branch: 'main', head, main: true });
+      expect(sibInfo.worktrees.some((w: { path: string; branch?: string }) => w.path === sib && w.branch === 'side-branch')).toBe(true);
+
+      // Symlinked root keeps its logical spelling without duplicating the main worktree.
+      const link = join(g.home, 'repo-link');
+      symlinkSync(dir, link);
+      const linkInfo = await g.call('repo', { path: link });
+      expect(linkInfo.root).toBe(link);
+      expect(linkInfo.worktrees.filter((w: { path: string }) => w.path === link)).toHaveLength(1);
+      expect(linkInfo.worktrees.some((w: { path: string }) => w.path === dir)).toBe(false);
+
+      // A deleted/prunable worktree directory is skipped cleanly.
+      rmSync(det, { recursive: true, force: true });
+      const afterDelete = await g.call('repo', { path: dir });
+      expect(afterDelete.worktrees.map((w: { path: string }) => w.path)).toEqual([dir, sib]);
+    },
+    SLOW,
+  );
+
+  it(
+    'blob and show return submodule 160000 commit pointers for commit, compare, staged and worktree diffs',
+    async () => {
+      g = await gitRig();
+      const dir = g.newRepo();
+      const home = g.home;
+      const sh = (d: string, ...a: string[]) => g!.sh(d, ...a);
+      const subSrc = join(home, 'sub-src');
+      mkdirSync(subSrc);
+      sh(subSrc, 'init', '-q', '-b', 'main');
+      sh(subSrc, 'config', 'user.name', 'Sub');
+      sh(subSrc, 'config', 'user.email', 'sub@example.com');
+      write(join(subSrc, 'f.txt'), 'v1\n');
+      sh(subSrc, 'add', 'f.txt');
+      sh(subSrc, 'commit', '-q', '-m', 'sub v1');
+      const sha1 = sh(subSrc, 'rev-parse', 'HEAD');
+
+      sh(dir, '-c', 'protocol.file.allow=always', 'submodule', '-q', 'add', subSrc, 'libs/sub');
+      sh(dir, 'commit', '-q', '-m', 'add sub');
+      const cAdd = sh(dir, 'rev-parse', 'HEAD');
+
+      // Advance submodule to v2 and commit pointer update in superproject.
+      const subDir = join(dir, 'libs', 'sub');
+      sh(subDir, 'config', 'user.name', 'Sub');
+      sh(subDir, 'config', 'user.email', 'sub@example.com');
+      write(join(subDir, 'f.txt'), 'v2\n');
+      sh(subDir, 'add', 'f.txt');
+      sh(subDir, 'commit', '-q', '-m', 'sub v2');
+      const sha2 = sh(subDir, 'rev-parse', 'HEAD');
+      sh(dir, 'add', 'libs/sub');
+      sh(dir, 'commit', '-q', '-m', 'bump sub to v2');
+      const cBump = sh(dir, 'rev-parse', 'HEAD');
+
+      // show (commit & compare) reports submodule flag and old/new SHAs.
+      const shownAdd = await g.call('show', { repo: dir, rev: cAdd });
+      expect(shownAdd.files.find((f: { path: string }) => f.path === 'libs/sub')).toMatchObject({
+        path: 'libs/sub',
+        status: 'A',
+        submodule: true,
+        newSha: sha1,
+      });
+      const shownBump = await g.call('show', { repo: dir, rev: cBump });
+      expect(shownBump.files.find((f: { path: string }) => f.path === 'libs/sub')).toMatchObject({
+        path: 'libs/sub',
+        status: 'M',
+        submodule: true,
+        oldSha: sha1,
+        newSha: sha2,
+      });
+      const shownCompare = await g.call('show', { repo: dir, rev: cAdd, rev2: cBump });
+      expect(shownCompare.files).toEqual([
+        expect.objectContaining({ path: 'libs/sub', status: 'M', submodule: true, oldSha: sha1, newSha: sha2 }),
+      ]);
+
+      // blob for commit/parent/compare returns Subproject commit <sha>.
+      expect(await g.call('blob', { repo: dir, path: 'libs/sub', source: cBump, parent: 1 })).toEqual({
+        exists: true,
+        text: `Subproject commit ${sha1}\n`,
+        size: `Subproject commit ${sha1}\n`.length,
+        submodule: true,
+        commit: sha1,
+      });
+      expect(await g.call('blob', { repo: dir, path: 'libs/sub', source: cBump })).toEqual({
+        exists: true,
+        text: `Subproject commit ${sha2}\n`,
+        size: `Subproject commit ${sha2}\n`.length,
+        submodule: true,
+        commit: sha2,
+      });
+      // Before the submodule was added, parent returns non-existent.
+      expect(await g.call('blob', { repo: dir, path: 'libs/sub', source: cAdd, parent: 1 })).toEqual({
+        exists: false,
+        text: '',
+        size: 0,
+      });
+
+      // Advance submodule to v3 in worktree (unstaged), then dirty it, then stage it.
+      write(join(subDir, 'f.txt'), 'v3\n');
+      sh(subDir, 'add', 'f.txt');
+      sh(subDir, 'commit', '-q', '-m', 'sub v3');
+      const sha3 = sh(subDir, 'rev-parse', 'HEAD');
+      expect(await g.call('blob', { repo: dir, path: 'libs/sub', source: 'index' })).toMatchObject({
+        exists: true,
+        text: `Subproject commit ${sha2}\n`,
+        submodule: true,
+        commit: sha2,
+      });
+      expect(await g.call('blob', { repo: dir, path: 'libs/sub', source: 'worktree' })).toMatchObject({
+        exists: true,
+        text: `Subproject commit ${sha3}\n`,
+        submodule: true,
+        commit: sha3,
+      });
+      write(join(subDir, 'dirty.txt'), 'wip\n');
+      expect(await g.call('blob', { repo: dir, path: 'libs/sub', source: 'worktree' })).toMatchObject({
+        exists: true,
+        text: `Subproject commit ${sha3}-dirty\n`,
+        submodule: true,
+        commit: sha3,
+      });
+      sh(dir, 'add', 'libs/sub');
+      expect(await g.call('blob', { repo: dir, path: 'libs/sub', source: 'head' })).toMatchObject({
+        exists: true,
+        text: `Subproject commit ${sha2}\n`,
+        submodule: true,
+        commit: sha2,
+      });
+      expect(await g.call('blob', { repo: dir, path: 'libs/sub', source: 'index' })).toMatchObject({
+        exists: true,
+        text: `Subproject commit ${sha3}\n`,
+        submodule: true,
+        commit: sha3,
+      });
+    },
+    SLOW,
+  );
+
+  it(
+    'watch detects current branch, stash, packed-refs, new refs and HEAD/state files in repos with >MAX_WATCHED refs',
+    async () => {
+      g = await gitRig();
+      const dir = g.newRepo();
+      const sh = (...a: string[]) => g!.sh(dir, ...a);
+      // Git 2.56+ defaults auto-maintenance to geometric (including pack-refs),
+      // which would pack the 4050 loose refs and zzz-current during `git commit`
+      // and drop the repo back below MAX_WATCHED. Keep maintenance off in this
+      // fixture so the loose refs stay loose across the test.
+      sh('config', 'maintenance.auto', 'false');
+      sh('config', 'gc.auto', '0');
+      const head = sh('rev-parse', 'HEAD');
+
+      // Populate >MAX_WATCHED (4000) loose refs sorting alphabetically before our current branch.
+      const bulkDir = join(dir, '.git', 'refs', 'heads', 'aaa-bulk');
+      mkdirSync(bulkDir, { recursive: true });
+      const refLine = `${head}\n`;
+      for (let i = 0; i < MAX_WATCHED + 50; i++) {
+        writeFileSync(join(bulkDir, `b${String(i).padStart(4, '0')}`), refLine);
+      }
+      // Checkout a branch whose ref sorts well past the 4000-entry cap.
+      sh('checkout', '-q', '-b', 'zzz-current');
+      const watchTick = async () => {
+        const w = await g!.call('watch', { repo: dir });
+        await sleep(20);
+        return w;
+      };
+
+      let prev = await watchTick();
+      // 1. Commit on current branch past the cap moves refs & token.
+      write(join(dir, 'a.txt'), 'one\ntwo\nthree\nfour\n');
+      sh('add', 'a.txt');
+      const afterStage = await watchTick();
+      expect([afterStage.token !== prev.token, afterStage.refs === prev.refs]).toEqual([true, true]);
+      sh('commit', '-q', '-m', 'commit on zzz-current');
+      const afterCommit = await watchTick();
+      expect([afterCommit.refs !== afterStage.refs, afterCommit.token !== afterStage.token]).toEqual([true, true]);
+      prev = afterCommit;
+
+      // 2. Direct update to refs/stash (even without reflog) moves refs & token.
+      write(join(dir, '.git', 'refs', 'stash'), `${sh('rev-parse', 'HEAD')}\n`);
+      const afterStash = await watchTick();
+      expect([afterStash.refs !== prev.refs, afterStash.token !== prev.token]).toEqual([true, true]);
+      prev = afterStash;
+
+      // 3. Creating a tag past the cap moves refs & token (via refs/tags directory mtime).
+      sh('tag', 'v-beyond-cap');
+      const afterTag = await watchTick();
+      expect([afterTag.refs !== prev.refs, afterTag.token !== prev.token]).toEqual([true, true]);
+      prev = afterTag;
+
+      // 4. Updating packed-refs moves refs & token (preserving any existing entries).
+      const packedPath = join(dir, '.git', 'packed-refs');
+      const existingPacked = existsSync(packedPath) ? readFileSync(packedPath, 'utf8') : '# pack-refs with: peeled\n';
+      const sep = existingPacked.endsWith('\n') ? '' : '\n';
+      write(packedPath, `${existingPacked}${sep}${sh('rev-parse', 'HEAD')} refs/heads/packed-one\n`);
+      const afterPacked = await watchTick();
+      expect([afterPacked.refs !== prev.refs, afterPacked.token !== prev.token]).toEqual([true, true]);
+      prev = afterPacked;
+
+      // 5. Special state files (ORIG_HEAD, REBASE_HEAD, MERGE_HEAD, CHERRY_PICK_HEAD, FETCH_HEAD) move token.
+      for (const special of ['ORIG_HEAD', 'REBASE_HEAD', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'FETCH_HEAD']) {
+        write(join(dir, '.git', special), `${sh('rev-parse', 'HEAD')}\n`);
+        const next = await watchTick();
+        expect([special, next.token !== prev.token]).toEqual([special, true]);
+        prev = next;
+      }
     },
     SLOW,
   );

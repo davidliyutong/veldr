@@ -22,26 +22,37 @@ import {
   type NodeInfo,
   type Reply,
 } from '#shared/proto/agentproto/index.ts';
-import { Session as Yamux, closeStream, type Stream } from '#shared/proto/yamux.ts';
+import { isStreamMux, type MuxStream, type StreamMux } from '#shared/proto/mux.ts';
+import { Session as Yamux, closeStream } from '#shared/proto/yamux.ts';
 import { servePlugin, type Running } from './dispatch.ts';
 import { cleanEnv } from './env.ts';
 import type { ActionContext, MachineEnv, MachineSession, MachineSide, OpHandler } from './feature.ts';
 import { FS_CALLS, serveArchive, serveFS, type FsCalls } from './fsops.ts';
-import { TerminalCore } from './hc.ts';
-import { serveHC, pipeUnix } from './hcop.ts';
+import { TerminalCore } from './core.ts';
+import { serveHC } from './coreop.ts';
+import { pipeUnix } from './pipe.ts';
 import { killHidden, runHidden } from './hidden.ts';
 import { housekeep } from './housekeeping.ts';
+import { boundLogs } from './logbound.ts';
+import { linkCLI, serveOpen } from './open.ts';
 import { privacyStatus } from './privacy.ts';
+import { serveTransportUpgrade } from './quic.ts';
 import { TermEnvStore, serveTermEnv, serveTermEnvOp } from './termenv.ts';
 import { defaultShell } from './shell.ts';
 import { linkMCP, serveVault } from './vault.ts';
 import type { Conn } from './stream.ts';
+import { onMusl } from './sys/libc.ts';
+import { hostKeyFingerprints } from './hostkeys.ts';
 
 /** How long a stream's header may take. */
 const HEADER_MS = 30_000;
 /** How long a session that ended waits for its requests, and the agent's
  * close for what it runs. */
 export const DRAIN_MS = 5000;
+/** How long the agent's close waits for its features' ends (Served.close,
+ * all at once) and then for its terminal core's: a node that ends exits
+ * once it returns, whatever still hangs. */
+export const CLOSE_MS = 15_000;
 
 /** The ops of features, refused as an unknown plugin is when no feature of
  * the agent serves them (the build does not, or a test's agent has not
@@ -68,19 +79,24 @@ export class AgentSession implements MachineSession {
   /** SSH_CONNECTION of the ssh session the hub came through; "" for the
    * local machine. */
   readonly sshConn: string;
-  readonly ys: Yamux;
+  readonly mux: StreamMux;
   /** Its pipes to unix sockets (dial-unix), by path. */
   private readonly pipes = new Map<string, { open: number; last: number }>();
 
-  constructor(id: number, ys: Yamux, client: string, sshConn: string) {
+  constructor(id: number, mux: StreamMux, client: string, sshConn: string) {
     this.id = id;
-    this.ys = ys;
+    this.mux = mux;
     this.client = client;
     this.sshConn = sshConn;
   }
 
+  /** Alias for mux kept for callers inspecting the session multiplexer. */
+  get ys(): StreamMux {
+    return this.mux;
+  }
+
   get live(): boolean {
-    return !this.ys.closed;
+    return !this.mux.closed;
   }
 
   dialed(path: string): { open: number; last: number } {
@@ -106,7 +122,10 @@ export class AgentSession implements MachineSession {
   /** Opens a stream towards the hub with header h and reads its reply
    * within timeoutMs; the stream and its reader after the reply. */
   async ask(h: Header, timeoutMs: number, signal?: AbortSignal): Promise<{ conn: Conn; reply: Reply }> {
-    const stream = await this.ys.open();
+    const stream = await this.mux.open();
+    // Avoid unhandled 'error' events if the peer resets or timeout/abort
+    // destroys the stream after reader.release().
+    stream.on('error', () => {});
     const reader = new Reader(stream);
     const kill = () => stream.destroy(new Error('no answer'));
     const t = setTimeout(kill, timeoutMs);
@@ -132,6 +151,8 @@ export interface AgentOptions {
   features: MachineSide[];
   /** How often the agent applies its retention rules. */
   housekeepMs?: number;
+  /** How often it looks at its logs' sizes (logbound.ts). */
+  logCheckMs?: number;
   /** How often its sockets are checked (sockets.ts). */
   socketWatchMs?: number;
   /** The file system calls of the fs ops (tests replace them). */
@@ -140,10 +161,25 @@ export interface AgentOptions {
   peerCred?: (c: Socket) => { pid: number; uid: number };
   /** The herdr-core this build carries (tests give one). */
   carryHC?: () => { gz: Buffer; digest: string } | null;
-  /** The executable <data dir>/bin's MCP command runs (linkMCP): this
+  /** Gives the pty-holder this build carries (tests give another). */
+  carryPtyHolder?: () => { gz: Buffer; digest: string } | null;
+  /** A pty-holder to run instead of the installed one (tests). */
+  ptyHolderBin?: string;
+  /** Runs when one of its sessions ended (the node counts the sessions
+   * that did not come through its socket, a QUIC one's, as its clients). */
+  onSessionEnd?: () => void;
+  /** How long close waits for the features and the terminal core
+   * (CLOSE_MS). */
+  closeMs?: number;
+  /** The executable the commands of <data dir>/bin run (the vault's MCP
+   * server, linkMCP; the product's command in terminals, linkCLI): this
    * build's, when it is a compiled executable; none for a run from the
    * sources, whose entry module is no program. */
   mcpExe?: string;
+  /** Optional explicit path to the QUIC transport helper binary. */
+  quicBin?: string;
+  /** Optional UDP bind address for ephemeral QUIC listeners (default ':0'). */
+  quicBind?: string;
 }
 
 export class Agent {
@@ -161,12 +197,27 @@ export class Agent {
   private privacyOp: Promise<unknown> = Promise.resolve();
   private readonly fs: FsCalls;
   private readonly termEnvs = new TermEnvStore();
+  /** <data dir>/bin when the agent links its commands there (Info.cli_dir). */
+  private readonly binDir: string | undefined;
+  private readonly quicBin?: string;
+  private readonly quicBind?: string;
+  private readonly onSessionEnd?: () => void;
+  private readonly closeMs: number;
 
   constructor(o: AgentOptions) {
     this.instance = o.instance;
     this.dirs = o.dirs;
     this.logger = o.logger;
-    this.hc = new TerminalCore(o.instance, o.dirs, o.carryHC);
+    this.onSessionEnd = o.onSessionEnd;
+    this.closeMs = o.closeMs ?? CLOSE_MS;
+    this.quicBin = o.quicBin;
+    this.quicBind = o.quicBind;
+    this.hc = new TerminalCore(o.instance, o.dirs, {
+      carryHC: o.carryHC,
+      carryPtyHolder: o.carryPtyHolder,
+      ptyHolderBin: o.ptyHolderBin,
+      logger: o.logger,
+    });
     this.fs = { ...FS_CALLS, ...o.fs };
     const env = this.env();
     for (const side of o.features) {
@@ -179,24 +230,39 @@ export class Agent {
       housekeep({
         base: o.dirs.base,
         host: o.dirs.host,
+        run: o.dirs.run,
         logger: o.logger,
         signal,
         everyMs: o.housekeepMs,
         extra: [...this.features.values()].flatMap((f) => (f.served.housekeep ? [f.served.housekeep.bind(f.served)] : [])),
       }),
     );
+    // The node's log (dial.ts startNode) and the logs of what features
+    // start in sessions of their own grow while those run.
+    const logs = [posix.join(o.dirs.host, 'node.log'), ...[...this.features.values()].flatMap((f) => f.served.logs ?? [])];
+    this.spawn(boundLogs({ paths: () => logs, signal, logger: o.logger, everyMs: o.logCheckMs }));
     this.spawn(serveVault(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
     this.spawn(serveTermEnv(this, this.termEnvs, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
-    if (o.mcpExe) this.spawn(this.linkMCP(o.mcpExe));
+    this.spawn(serveOpen(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
+    this.binDir = o.mcpExe ? posix.join(o.dirs.base, 'bin') : undefined;
+    if (o.mcpExe) this.spawn(this.linkCommands(o.mcpExe));
   }
 
-  /** Points <data dir>/bin's MCP command at exe (its links resolved), so
-   * that the coding agents' configurations run this build's. */
-  private async linkMCP(exe: string): Promise<void> {
+  /** Points <data dir>/bin's commands at exe (its links resolved): the
+   * MCP command, so that the coding agents' configurations run this
+   * build's, and the product's command, which the terminals find in PATH. */
+  private async linkCommands(exe: string): Promise<void> {
+    const dir = posix.join(this.dirs.base, 'bin');
+    const real = await realpath(exe).catch(() => exe);
     try {
-      await linkMCP(posix.join(this.dirs.base, 'bin'), await realpath(exe).catch(() => exe));
+      await linkMCP(dir, real);
     } catch (e) {
       this.logger(`vault: ${(e as Error).message}`);
+    }
+    try {
+      await linkCLI(dir, real);
+    } catch (e) {
+      this.logger(`open: ${(e as Error).message}`);
     }
   }
 
@@ -206,18 +272,34 @@ export class Agent {
   }
 
   /** Ends what the agent runs, waiting at most DRAIN_MS, then what its
-   * features own (Served.close). */
+   * features own (Served.close) and its terminal core, each waited for at
+   * most closeMs: one that hangs is named in the log and left. */
   async close(): Promise<void> {
     this.stop.abort();
     this.termEnvs.clear();
-    for (const s of this.sessions) s.ys.close();
+    for (const s of this.sessions) s.mux.close();
     await Promise.race([Promise.allSettled([...this.running]), new Promise((r) => setTimeout(r, DRAIN_MS))]);
-    for (const [id, f] of this.features)
+    const open = new Set<string>();
+    const ends = [...this.features].map(async ([id, f]) => {
+      open.add(id);
       try {
         await f.served.close?.();
       } catch (e) {
         this.logger(`${id}: close: ${(e as Error).message}`);
+      } finally {
+        open.delete(id);
       }
+    });
+    if (!(await within(Promise.all(ends), this.closeMs)))
+      this.logger(`close: ${[...open].join(', ')} did not end within ${this.closeMs / 1000} s`);
+    const core = this.hc.close().catch((e) => this.logger(`termcore: close: ${(e as Error).message}`));
+    if (!(await within(core, this.closeMs))) this.logger(`termcore: close: did not end within ${this.closeMs / 1000} s`);
+  }
+
+  /** How many sessions it serves, those that came another way than its
+   * node's socket (a QUIC one's) included. */
+  get sessionCount(): number {
+    return this.sessions.size;
   }
 
   get signal(): AbortSignal {
@@ -253,6 +335,7 @@ export class Agent {
       expand: (p) => this.expand(p),
       environ: () => cleanEnv(),
       hcSocket: this.hc.socket,
+      coreKind: (signal) => this.hc.running(signal),
       runHidden: (name, argv, signal) => runHidden(name, argv, hidden(signal)),
       killHidden: (name, argv, kill, signal) => killHidden(name, argv, kill, hidden(signal)),
       sessions: () => this.liveSessions(),
@@ -271,6 +354,7 @@ export class Agent {
       version: VERSION,
       os: process.platform,
       arch: process.arch === 'x64' ? 'amd64' : process.arch,
+      ...(onMusl() ? { libc: 'musl' as const } : {}),
       hostname: hostname(),
       home: this.dirs.home,
       user,
@@ -278,6 +362,11 @@ export class Agent {
       run_dir: this.dirs.run,
       upload_dir: posix.join(this.dirs.base, 'uploads'),
       shell: defaultShell(),
+      ...(this.binDir ? { cli_dir: this.binDir } : {}),
+      ...(() => {
+        const keys = hostKeyFingerprints();
+        return keys.length ? { host_keys: keys } : {};
+      })(),
     };
   }
 
@@ -286,22 +375,23 @@ export class Agent {
     return [...this.sessions].filter((s) => s.live).sort((a, b) => a.id - b.id);
   }
 
-  /** Serves one hub's session over conn until it ends: the hub's process
-   * is client ("" when unknown), and it came through the ssh session
+  /** Serves one hub's session over conn (a raw Duplex wrapped in Yamux, or an
+   * already-established StreamMux such as QuicMux) until it ends: the hub's
+   * process is client ("" when unknown), and it came through the ssh session
    * sshConn ("" for the local machine). */
-  async serve(conn: Duplex, client: string, sshConn: string): Promise<void> {
-    const ys = new Yamux(conn, false, yamuxConfig);
-    const s = new AgentSession(++this.seq, ys, client, sshConn);
+  async serve(conn: Duplex | StreamMux, client: string, sshConn: string): Promise<void> {
+    const mux: StreamMux = isStreamMux(conn) ? conn : new Yamux(conn, false, yamuxConfig);
+    const s = new AgentSession(++this.seq, mux, client, sshConn);
     this.sessions.add(s);
     const ended = new AbortController();
-    const onStop = () => ys.close();
+    const onStop = () => mux.close();
     this.stop.signal.addEventListener('abort', onStop, { once: true });
     const requests = new Set<Promise<void>>();
     try {
       for (;;) {
-        let st: Stream;
+        let st: MuxStream;
         try {
-          st = await ys.accept();
+          st = await mux.accept();
         } catch {
           break;
         }
@@ -313,10 +403,11 @@ export class Agent {
       // The requests still running fail with their streams; they are waited
       // for, so that what they staged is gone.
       ended.abort();
-      ys.close();
+      mux.close();
       this.stop.signal.removeEventListener('abort', onStop);
       await Promise.race([Promise.allSettled([...requests]), new Promise((r) => setTimeout(r, DRAIN_MS))]);
       this.sessions.delete(s);
+      this.onSessionEnd?.();
     }
   }
 
@@ -343,7 +434,11 @@ export class Agent {
     return { ...env, client: s.client, session: s, signal };
   }
 
-  private async handle(s: AgentSession, stream: Stream, ended: AbortSignal): Promise<void> {
+  private async handle(s: AgentSession, stream: MuxStream, ended: AbortSignal): Promise<void> {
+    // A hub may reset any stream at any time (an aborted request): its error
+    // reaches the handler's own listeners, and never fails the node for want
+    // of one, as between a reader's release and the next handler's.
+    stream.on('error', () => {});
     const reader = new Reader(stream);
     const conn: Conn = { stream, reader };
     const t = setTimeout(() => stream.destroy(new Error('no header in time')), HEADER_MS);
@@ -375,7 +470,7 @@ export class Agent {
             await fail(e);
             break;
           }
-          await serveFS(conn, h, path, this.fs);
+          await serveFS(conn, h, path, this.fs, this.dirs.host);
           break;
         }
         case Op.FsArchive:
@@ -401,6 +496,20 @@ export class Agent {
         }
         case Op.TermEnv:
           await serveTermEnvOp(conn, h, this.termEnvs, signal);
+          break;
+        case Op.TransportUpgrade:
+          await serveTransportUpgrade(conn, h, {
+            hostDir: this.dirs.host,
+            quicBin: this.quicBin,
+            quicBind: this.quicBind,
+            client: s.client,
+            sshConn: s.sshConn,
+            logger: this.logger,
+            signal,
+            agentSignal: this.stop.signal,
+            track: (p) => this.spawn(p),
+            serve: (mux, client, sshConn) => this.serve(mux, client, sshConn),
+          });
           break;
         case Op.Plugin:
           close = false;
@@ -445,6 +554,17 @@ export class Agent {
     } finally {
       pipe.closed();
     }
+  }
+}
+
+/** Whether p settled within ms. */
+async function within(p: Promise<unknown>, ms: number): Promise<boolean> {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<false>((r) => (t = setTimeout(() => r(false), ms)));
+  try {
+    return await Promise.race([p.then(() => true), late]);
+  } finally {
+    clearTimeout(t);
   }
 }
 

@@ -1,5 +1,6 @@
 // Keys of the page: every keydown the app sees (terminals route theirs
-// through handleKey, the window the others) is matched against the bindings
+// through handleKey, the window the others, installPageKeys; editors and
+// fields keep theirs but for a few) is matched against the bindings
 // in effect on this platform (keybindings.ts), chords included: "ctrl+k c"
 // is ctrl+k, then c within 3 s. A key no binding takes is left to the
 // terminal; so is the second press of a chord's first stroke, which the
@@ -11,12 +12,13 @@
 import { actions } from './actions';
 import * as L from './term/layout';
 import { hasMessage, t } from './i18n';
-import { keyLabel, strokeOf } from './keys';
-import { platform, useKeys, type Binding, type When } from './keybindings';
+import { gestureOf, keyLabel, strokeOf } from './keys';
+import { useKeys, type Binding, type When } from './keybindings';
 import { fullDiskAccessAvailable } from './fullDiskAccess';
 import type { CommandDef } from './plugins/api';
 import { commandOfOffPlugin, pluginCommand } from './plugins/registry';
-import { useFrames, windowFocused } from './codeFrames';
+import { BrowserCommand } from './plugins/browser/view';
+import { setNativeFocused, useFrames, windowFocused } from './codeFrames';
 import { terms } from './state/terms';
 import { CLOSE_COMMANDS, closeTopDialog } from './dialogClose';
 
@@ -100,6 +102,27 @@ export function pendingChord(): string {
   return pending ? keyLabel(pending) : '';
 }
 
+let recorders = 0;
+
+/** Keys are being recorded from now (a shortcut recorder or the search by
+ * keys has the keyboard, components/KeyboardShortcuts.tsx): what watches
+ * keys before them (push-to-talk) leaves the keys alone until the returned
+ * function ends it. */
+export function recordKeys(): () => void {
+  recorders++;
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    recorders--;
+  };
+}
+
+/** Whether keys are being recorded (recordKeys). */
+export function keysRecording(): boolean {
+  return recorders > 0;
+}
+
 const modifierKeys = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'AltGraph', 'Fn']);
 
 /** Where a key event happens: dialogs and the palette take the keyboard. */
@@ -157,6 +180,14 @@ export function handleKey(ev: KeyboardEvent, ctx: KeyContext = keyContext()): bo
       ev.preventDefault();
       return true;
     case 'run':
+      if (!commandEnabled(step.result.command)) {
+        // Pending chords always swallow their closing stroke, and Close
+        // commands (Cmd+W / Cmd+Shift+W) stay swallowed on pinned tabs or
+        // view-only pages so they never leak to close the window.
+        if (!prev && !CLOSE_COMMANDS.has(step.result.command)) return false;
+        ev.preventDefault();
+        return true;
+      }
       ev.preventDefault();
       // A held key repeats only some commands; a chord's last stroke runs.
       if (ev.repeat && !prev && !REPEATING_COMMANDS.has(step.result.command)) return true;
@@ -178,15 +209,120 @@ export function handleDialogKey(ev: KeyboardEvent): boolean {
   return true;
 }
 
+/** Commands whose keys work wherever the keyboard is: push-to-talk, whose
+ * single keys and gestures its plugin takes on the window's capture phase
+ * (plugins/ai/pushToTalk.ts). A chord of theirs reaches the matcher from
+ * editors, fields and composers too (handleFieldChord), where the page's
+ * other keys are theirs. */
+const EVERYWHERE_COMMANDS: ReadonlySet<string> = new Set(['ai.pushToTalk']);
+
+function passwordField(target: EventTarget | null): boolean {
+  return target instanceof HTMLInputElement && target.type.toLowerCase() === 'password';
+}
+
+/** Used in the capture phase where the page's matcher leaves keys to a
+ * Monaco editor, a field or a composer: the strokes of a chord of one of
+ * EVERYWHERE_COMMANDS are the app's there too. A chord starts only for a
+ * command that can run now (commandEnabled), goes on against those
+ * commands' bindings alone, and runs as handleKey's do. Nothing in a
+ * password field or while keys are recorded. Returns true when the key was
+ * the app's. */
+export function handleFieldChord(ev: KeyboardEvent, ctx: KeyContext = keyContext()): boolean {
+  if (ev.type !== 'keydown' || ev.defaultPrevented || modifierKeys.has(ev.key) || keysRecording() || passwordField(ev.target)) return false;
+  const stroke = strokeOf(ev);
+  if (!stroke) return false;
+  // Their chords: single strokes and gestures are their plugin's.
+  const live = bindings().filter(
+    (b) =>
+      EVERYWHERE_COMMANDS.has(b.command) && b.key.includes(' ') && !gestureOf(b.key) && applies(b.when, ctx) && commandEnabled(b.command),
+  );
+  // A chord of theirs: one that starts here, or goes on from here.
+  const prefix = pending || stroke;
+  if (!live.some((b) => b.key.startsWith(prefix + ' '))) return false;
+  const step = feedStroke(live, pending, stroke, ctx);
+  setPending(step.pending);
+  switch (step.result.kind) {
+    case 'none':
+    case 'literal':
+      return false;
+    case 'run':
+      // A chord's last stroke: it runs.
+      runCommand(step.result.command);
+      break;
+  }
+  ev.preventDefault();
+  ev.stopPropagation();
+  return true;
+}
+
+/** Where the page's matcher (installPageKeys' window listener) leaves the
+ * keys alone: editors, fields and frames take their own; terminals route
+ * theirs to handleKey themselves (TerminalView's appKey). */
+const OWN_KEYS = '.monaco-editor, input, textarea, iframe, [contenteditable]';
+
+/** The page's keys on a window (the main UI's, App.tsx): in the capture
+ * phase, Close Pane's and Close Tab's keys close a dialog (handleDialogKey),
+ * chords of EVERYWHERE_COMMANDS go on from editors and fields
+ * (handleFieldChord), and Ctrl+B (leave), Go Back/Forward and Go to Tab
+ * 1…9 reach the app from editors and pane inputs before they consume the
+ * keys (handleEditorKey), and all but Ctrl+B from the settings tab's fields;
+ * in the bubble phase every key left elsewhere goes to handleKey. Returns a
+ * function that removes them. */
+export function installPageKeys(target: Window = window): () => void {
+  const onCaptureKey = (ev: KeyboardEvent) => {
+    if (handleDialogKey(ev)) return;
+    const el = ev.target as HTMLElement | null;
+    if (!el?.closest || el.closest('.term-host')) return;
+    if (el.closest(OWN_KEYS) && handleFieldChord(ev)) return;
+    if (el.closest('.pane-header') || el.closest('.inline-edit')) return;
+    const allowFind = !el.closest('.monaco-editor, iframe, .find-bar');
+    if (el.closest('.pane, .monaco-editor') || (el.closest('.panel') && el.closest('input, textarea, [contenteditable]'))) {
+      if (handleEditorKey(ev)) return;
+      if (allowFind && el.closest(OWN_KEYS)) handleEditorKey(ev, FIND_COMMANDS);
+    } else if (el.closest('.settings-panel') && el.closest(OWN_KEYS)) {
+      if (handleEditorKey(ev, SETTINGS_FIELD_COMMANDS)) return;
+      if (allowFind) handleEditorKey(ev, FIND_COMMANDS);
+    }
+  };
+  const onKey = (ev: KeyboardEvent) => {
+    const el = ev.target as HTMLElement | null;
+    if (el?.closest?.('.term-host') || el?.closest?.(OWN_KEYS)) return;
+    handleKey(ev);
+  };
+  target.addEventListener('keydown', onCaptureKey, true);
+  target.addEventListener('keydown', onKey);
+  return () => {
+    target.removeEventListener('keydown', onCaptureKey, true);
+    target.removeEventListener('keydown', onKey);
+  };
+}
+
+/** Runs an app shortcut forwarded from an embedded native browser view
+ * (`host().browser.onShortcut`) through the same keybinding matcher as window
+ * keydown events. */
+export function handleForwardedShortcut(stroke: string, ctx: KeyContext = keyContext()): boolean {
+  if (!stroke) return false;
+  const step = feedStroke(bindings(), pending, stroke, ctx);
+  setPending(step.pending);
+  if (step.result.kind === 'run') {
+    if (!commandEnabled(step.result.command)) return false;
+    runCommand(step.result.command);
+    return true;
+  }
+  return step.result.kind === 'pending' || step.result.kind === 'swallow';
+}
+
 /** The commands whose keys the app takes before Monaco editors and pane
  * inputs see them (handleEditorKey): leaving the pane (Ctrl+B), Go Back and
  * Go Forward (Cmd+[ and Cmd+] on macOS, since editors indent with Tab and
- * Shift+Tab), and switching tabs by position (Cmd+1…9 on macOS, Alt+1…9 on
+ * Shift+Tab), browser address bar focus (Cmd/Ctrl+L when a browser pane is
+ * focused), and switching tabs by position (Cmd+1…9 on macOS, Alt+1…9 on
  * Windows and Linux, which are not registered in the application menu). */
 const EDITOR_COMMANDS: ReadonlySet<string> = new Set([
   'pane.leave',
   'pane.back',
   'pane.forward',
+  BrowserCommand.FocusAddress,
   'tab.select1',
   'tab.select2',
   'tab.select3',
@@ -198,17 +334,31 @@ const EDITOR_COMMANDS: ReadonlySet<string> = new Set([
   'tab.select9',
 ]);
 
+/** The keys the settings tab's fields (its search, which has the keyboard
+ * once the tab is shown, and its rows' fields) give up: Go Back and Go
+ * Forward, so the settings tab is a place they leave and come back to, and
+ * Go to Tab 1…9. Ctrl+B leaves a pane, and there is none: the fields keep
+ * it (a caret moved back on macOS). */
+const SETTINGS_FIELD_COMMANDS: ReadonlySet<string> = new Set(
+  [...EDITOR_COMMANDS].filter((c) => c !== 'pane.leave' && c !== BrowserCommand.FocusAddress),
+);
+
+/** Find commands routed from non-Monaco pane/panel/settings inputs when a
+ * FindTarget is active (Monaco and iframes keep their own native Find). */
+const FIND_COMMANDS: ReadonlySet<string> = new Set(['find.open', 'find.next', 'find.previous']);
+
 /** Runs one of EDITOR_COMMANDS when `ev` matches a single-stroke binding for
  * it in the terminal context (used in capture phase inside Monaco editors
  * and pane inputs, so the key reaches the app before the editor consumes
- * it). */
-export function handleEditorKey(ev: KeyboardEvent): boolean {
+ * it); `only` narrows the commands (the settings tab's fields). */
+export function handleEditorKey(ev: KeyboardEvent, only: ReadonlySet<string> = EDITOR_COMMANDS): boolean {
   if (ev.type !== 'keydown' || modifierKeys.has(ev.key)) return false;
   if (keyContext() === 'dialog') return false;
   const stroke = strokeOf(ev);
   if (!stroke) return false;
-  const match = bindings().find((b) => applies(b.when, 'terminal') && b.key === stroke && EDITOR_COMMANDS.has(b.command));
+  const match = bindings().find((b) => applies(b.when, 'terminal') && b.key === stroke && only.has(b.command));
   if (!match) return false;
+  if ((match.command === BrowserCommand.FocusAddress || FIND_COMMANDS.has(match.command)) && !commandEnabled(match.command)) return false;
   ev.preventDefault();
   ev.stopPropagation();
   if (!ev.repeat || REPEATING_COMMANDS.has(match.command)) runCommand(match.command);
@@ -238,6 +388,7 @@ export function leaveWindowPane(m: string, window: string, folders?: string[]) {
   const k = windowFocused(m, window, folders);
   const fr = k ? useFrames.getState().frames[k] : undefined;
   if (!fr || keyContext() === 'dialog') return;
+  setNativeFocused(undefined);
   const pane = L.codeKey(fr.id);
   const header = document.querySelector<HTMLElement>(`.pane-header[data-m="${CSS.escape(fr.m)}"][data-pane="${CSS.escape(pane)}"]`);
   header?.focus({ preventScroll: true });
@@ -249,18 +400,23 @@ export function commandLabel(id: string): string {
   return hasMessage(k) ? t(k) : id;
 }
 
-/** The key shown for a command: in the desktop app its direct shortcut when
- * it has one, else its first key ("cmd+t", "ctrl+k c"); "" when it has
- * none. */
+/** How a binding is shown: its keys (keys.ts keyLabel), a modifier gesture
+ * as held or tapped twice ("Hold ⌥", "Double-tap ⌥"). */
+export function bindingLabel(seq: string): string {
+  const g = gestureOf(seq);
+  if (!g) return keyLabel(seq);
+  return t(g.double ? 'keys.gesture.double' : 'keys.gesture.hold', { key: keyLabel(g.modifier) });
+}
+
+/** The key shown for a command: its direct shortcut when it has one, else
+ * its first key ("cmd+t", "ctrl+k c", "Hold ⌥"); "" when it has none. */
 export function keyHint(command: string): string {
   const keys = useKeys
     .getState()
     .effective.filter((b) => b.command === command)
     .map((b) => b.key);
-  const direct =
-    platform() === 'mac' || platform() === 'windows' || platform() === 'linux' ? keys.find((k) => !k.includes(' ')) : undefined;
-  const key = direct ?? keys[0];
-  return key ? keyLabel(key) : '';
+  const key = keys.find((k) => !k.includes(' ') || gestureOf(k)) ?? keys[0];
+  return key ? bindingLabel(key) : '';
 }
 
 /** A label with the command's key, as tooltips show it ("Split right

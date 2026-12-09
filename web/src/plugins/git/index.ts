@@ -6,19 +6,43 @@
 // backend/features/git/machine.ts.
 import { FileDiff, GitBranch, GitGraph } from 'lucide-react';
 import type { PluginDef } from '../api';
+import { FileDecorationsService, GitRepoService, serviceRegistry, type FileDecorationsApi } from '../platform';
 import { useStore } from '../../state/store';
 import { t } from '../../i18n';
-import { registerFileDecorations } from '../files/decorations';
-import { gitApi, errorText } from './api';
+import { gitApi, gitRepoApi, errorText } from './api';
 import { gitDecorations } from './decorations';
 import './follow';
 import { DiffPane, diffOf, diffTitle } from './DiffPane';
+import { diffMenu } from './diffMenu';
 import { GitPanel, gitFollowedDir, gitRecentDir } from './GitPanel';
 import { GraphPane } from './GraphPane';
 import { baseName, join, openGraph } from './ops';
 import { GitPrompt } from './prompt';
+import { gitWatchMessage } from './state';
 
-registerFileDecorations(gitDecorations);
+let offDecorationsBinding: (() => void) | undefined;
+
+function bindGitDecorations(): () => void {
+  offDecorationsBinding?.();
+  let offProvider: (() => void) | undefined;
+  const attach = (dec: FileDecorationsApi | undefined) => {
+    offProvider?.();
+    offProvider = undefined;
+    if (dec) offProvider = dec.registerProvider(gitDecorations);
+  };
+  const offSub = serviceRegistry.subscribe(FileDecorationsService, attach);
+  attach(serviceRegistry.peek(FileDecorationsService));
+  const cleanup = () => {
+    if (offDecorationsBinding === cleanup) offDecorationsBinding = undefined;
+    offSub();
+    offProvider?.();
+    offProvider = undefined;
+  };
+  offDecorationsBinding = cleanup;
+  return cleanup;
+}
+
+bindGitDecorations();
 
 /** Opens the graph of the focused pane's repository. */
 async function graphOfFocused() {
@@ -43,6 +67,14 @@ export const gitPlugin: PluginDef = {
   description: 'git.description',
   icon: GitBranch,
   settings: { section: 'git' },
+  activationEvents: ['onService:git.repo', 'onView:files', 'onPane:files.editor'],
+  activate(ctx) {
+    ctx.services.provide(GitRepoService, gitRepoApi);
+    ctx.onDeactivate(bindGitDecorations());
+  },
+  onMessage(m, data) {
+    gitWatchMessage(m, data);
+  },
   panels: [{ id: 'git', title: 'git.title', icon: GitBranch, component: GitPanel, command: 'view.panel.git' }],
   paneViews: {
     graph: {
@@ -62,11 +94,13 @@ export const gitPlugin: PluginDef = {
         const d = diffOf(v);
         return d.repo && d.path ? parent(join(d.repo, d.path)) : undefined;
       },
+      // The file's actions, as its row in the Git panel has them.
+      menu: (m, v) => diffMenu(m, v, diffOf(v)),
       component: DiffPane,
     },
   },
   commands: {
     'git.graph': { run: () => void graphOfFocused() },
   },
-  statusItems: [GitPrompt],
+  overlays: [{ id: 'git.prompt', component: GitPrompt }],
 };

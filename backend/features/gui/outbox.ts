@@ -1,12 +1,15 @@
 // What waits to be sent to one browser window: a few messages beyond what
 // its channel holds unsent, handed on in order while the channel takes
-// them. A message that does not fit is refused (the router then skips
-// frames); a window whose channel takes nothing for writeMs is closed.
+// them. A frame (binary) that does not fit is refused (the router then
+// skips frames); an event (text: a window, a stream's start, a role) is
+// never refused, only bounded: a window that leaves maxEvents waiting, or
+// whose channel takes nothing for writeMs, is closed.
 import { CloseCode, type Channel, type Message } from '#kernel/channel.ts';
 
 export interface OutboxOptions {
-  /** Messages kept beyond what the channel holds. */
+  /** Frames kept beyond what the channel holds, and events beyond them. */
   maxMessages: number;
+  maxEvents: number;
   /** Bytes the channel may hold unsent before messages wait here. */
   maxBuffered: number;
   /** How long the channel may take nothing before it is closed. */
@@ -18,6 +21,8 @@ export class Outbox {
   private readonly ch: Channel;
   private readonly o: OutboxOptions;
   private queue: Message[] = [];
+  /** Frames in queue. */
+  private frames = 0;
   private poll: ReturnType<typeof setInterval> | undefined;
   private blockedSince = 0;
   private closed = false;
@@ -27,10 +32,19 @@ export class Outbox {
     this.o = o;
   }
 
-  /** Queues a message without blocking; false when the queue is full. */
+  /** Queues a message without blocking; false when a frame does not fit
+   * (or the window was closed). */
   push(m: Message): boolean {
-    if (this.closed || this.queue.length >= this.o.maxMessages) return false;
+    if (this.closed) return false;
+    const frame = typeof m !== 'string';
+    if (frame && this.frames >= this.o.maxMessages) return false;
+    if (!frame && this.queue.length - this.frames >= this.o.maxEvents) {
+      this.close();
+      this.ch.close(CloseCode.Normal, 'too slow');
+      return false;
+    }
     this.queue.push(m);
+    if (frame) this.frames++;
     this.flush();
     return true;
   }
@@ -40,7 +54,9 @@ export class Outbox {
     if (this.closed) return;
     while (this.queue.length) {
       if (this.ch.buffered >= this.o.maxBuffered) return this.blocked();
-      this.ch.send(this.queue.shift()!);
+      const m = this.queue.shift()!;
+      if (typeof m !== 'string') this.frames--;
+      this.ch.send(m);
       this.blockedSince = 0;
     }
     this.unblocked();
@@ -70,6 +86,7 @@ export class Outbox {
   close(): void {
     this.closed = true;
     this.queue = [];
+    this.frames = 0;
     this.unblocked();
   }
 }

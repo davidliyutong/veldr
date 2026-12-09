@@ -5,6 +5,7 @@
 // the text derived from items (diffs, a patch's lines, display formulas,
 // what is read out), in bounded time.
 import { describe, expect, it } from 'vitest';
+import { extended } from './extended';
 import {
   AGENT_KINDS,
   agentKind,
@@ -12,6 +13,7 @@ import {
   chatAdapter,
   chatKinds,
   isSessionId,
+  oneShotIsolation,
   PLACEHOLDER,
   resumeCommand,
   startArgv,
@@ -49,7 +51,8 @@ import {
 import { diffStat, hunks, lineDiff, MAX_DIFF_LINES, patchLines, splitLines } from '../conversation/diff';
 import { commandOf, displayMath, exitCodeOf, formatTokens, plainOutput, spokenText, splitPath, subjectOf } from '../conversation/format';
 import { agentSession } from '../lib/machine';
-import { PROVIDERS } from '../plugins/usage/model';
+import { PROVIDERS, STATUS_BAR_PROVIDERS } from '../plugins/usage/model';
+import { CHAT_PROVIDERS } from '../plugins/chat/api';
 import { APP_SLUG } from '../brand';
 import registry from '../../../spec/generated/registry.json';
 import { en } from '../i18n/en';
@@ -69,7 +72,10 @@ describe('agent kinds', () => {
     expect(resumeCommand('claude')).toBe('claude --continue');
     expect(resumeCommand('codex')).toBe('codex resume --last');
     expect(resumeCommand('agy')).toBe('agy --continue');
-    expect(AGENT_KINDS.filter((k) => k.continueLatest).map((k) => k.id)).toEqual(['claude', 'codex', 'agy']);
+    expect(resumeCommand('opencode')).toBe('opencode --continue');
+    expect(resumeCommand('kimi')).toBe('kimi --continue');
+    expect(resumeCommand('grok')).toBe('grok --continue');
+    expect(AGENT_KINDS.filter((k) => k.continueLatest).map((k) => k.id)).toEqual(['claude', 'codex', 'agy', 'opencode', 'kimi', 'grok']);
     // The agents the palette starts.
     expect(AGENT_KINDS.filter((k) => k.start).map((k) => k.id)).toEqual([
       'claude',
@@ -95,6 +101,15 @@ describe('agent kinds', () => {
     expect(usageProvider('claude')).toBe('claude');
     expect(usageProvider('droid')).toBeUndefined();
     for (const k of AGENT_KINDS) if (k.usageProvider) expect(PROVIDERS as readonly string[], k.id).toContain(k.usageProvider);
+    for (const k of AGENT_KINDS) if (k.usageLimits) expect(k.usageProvider, k.id).toBeDefined();
+  });
+
+  // The lists of the features are the kinds': the hub's own derive alike
+  // (backend/features/usage/providers.ts, the chat kinds).
+  it('are every feature’s list of agents', () => {
+    expect(CHAT_PROVIDERS).toEqual(['claude', 'codex', 'agy', 'kimi', 'grok']);
+    expect(PROVIDERS).toEqual(['claude', 'codex', 'antigravity', 'kimi', 'grok', 'deepseek', 'opencode']);
+    expect(STATUS_BAR_PROVIDERS).toEqual(['auto', 'claude', 'codex', 'antigravity', 'kimi', 'grok']);
   });
 
   it('put only a session id that is a UUID into a command', () => {
@@ -145,8 +160,21 @@ describe('agent kinds', () => {
     expect(chatAdapter(undefined)).toBeUndefined();
     for (const k of AGENT_KINDS) {
       if (k.chat) expect(CHAT_ADAPTERS as readonly string[], k.id).toContain(k.chat.adapter);
-      expect(Object.keys(k.chat ?? {}), k.id).toEqual(k.chat ? ['adapter'] : []);
+      expect(Object.keys(k.chat ?? {}), k.id).toEqual(k.chat ? ['adapter', 'modes', ...(k.chat.isolation ? ['isolation'] : [])] : []);
+      // The permission modes its chats can start in, the default first.
+      if (k.chat) expect(k.chat.modes?.[0], k.id).toBe('default');
     }
+    expect(agentKind('kimi')?.chat?.modes).toEqual(['default', 'plan', 'full']);
+    expect(agentKind('grok')?.chat?.modes).toEqual(['default', 'acceptEdits', 'full']);
+    // The AI assistant's one-shot tiers: Antigravity is the opt-in one.
+    expect(Object.fromEntries(chatKinds().map((k) => [k.id, oneShotIsolation(k.id)]))).toEqual({
+      claude: 'strict',
+      codex: 'strict',
+      agy: 'opt_in',
+      kimi: 'ephemeral_home',
+      grok: 'ephemeral_home',
+    });
+    expect(oneShotIsolation('opencode')).toBeUndefined();
   });
 });
 
@@ -458,9 +486,9 @@ describe('the conversation’s events taken twice', () => {
     expect(b.items[0]).toBe(a.items[0]);
   });
 
-  it('reduces thousands of events briskly, one at a time or as a batch', () => {
+  it('reduces events identically one at a time or as a batch', () => {
     const events: ChatEvent[] = [];
-    for (let i = 0; i < 5000; i++) {
+    for (let i = 0; i < 200; i++) {
       const seq = (i + 1) * 256;
       if (i % 5 === 0) events.push(prompt(seq, `prompt ${i}`));
       else if (i % 5 === 1) events.push(say(seq, `answer ${i}`, `m${i}`));
@@ -469,17 +497,40 @@ describe('the conversation’s events taken twice', () => {
         events.push(callUpdate(seq, { toolCallId: `t${i - 1}`, status: 'completed', content: [{ type: 'content', content: text('ok') }] }));
       else events.push(say(seq, ` more`, `m${i - 3}`));
     }
-    let t0 = performance.now();
     const one = run(events);
-    const single = performance.now() - t0;
-    t0 = performance.now();
     const all = reduceAll(emptyConversation(), events);
-    const batch = performance.now() - t0;
-    expect(one.items).toHaveLength(3000);
+    expect(one.items).toHaveLength(120);
     expect(all.items).toEqual(one.items);
-    expect(single).toBeLessThan(1500);
-    expect(batch).toBeLessThan(300);
   });
+
+  extended(
+    'reduces thousands of events briskly, one at a time or as a batch',
+    () => {
+      const events: ChatEvent[] = [];
+      for (let i = 0; i < 5000; i++) {
+        const seq = (i + 1) * 256;
+        if (i % 5 === 0) events.push(prompt(seq, `prompt ${i}`));
+        else if (i % 5 === 1) events.push(say(seq, `answer ${i}`, `m${i}`));
+        else if (i % 5 === 2) events.push(call(seq, { toolCallId: `t${i}`, title: 'Run', kind: 'execute', status: 'pending' }));
+        else if (i % 5 === 3)
+          events.push(
+            callUpdate(seq, { toolCallId: `t${i - 1}`, status: 'completed', content: [{ type: 'content', content: text('ok') }] }),
+          );
+        else events.push(say(seq, ` more`, `m${i - 3}`));
+      }
+      let t0 = performance.now();
+      const one = run(events);
+      const single = performance.now() - t0;
+      t0 = performance.now();
+      const all = reduceAll(emptyConversation(), events);
+      const batch = performance.now() - t0;
+      expect(one.items).toHaveLength(3000);
+      expect(all.items).toEqual(one.items);
+      expect(single).toBeLessThan(1500);
+      expect(batch).toBeLessThan(300);
+    },
+    15_000,
+  );
 });
 
 describe('an earlier page of the conversation', () => {
@@ -643,6 +694,29 @@ describe('diffs', () => {
     );
     expect(ap.lines.map((l) => l.kind)).toEqual(['meta', 'meta', 'add', 'meta', 'hunk', 'del', 'add', 'meta']);
     expect(ap.paths).toEqual(['n.txt', 'src/a.py']);
+  });
+
+  it('numbers the lines of hunks whose headers say where they are, by the file after the change', () => {
+    const p = patchLines(
+      ['--- a/x.ts', '+++ b/x.ts', '@@ -10,3 +10,3 @@', ' keep', '-old', '+new', ' end', '+++ b/y.ts', '@@ -1 +5 @@', '-y', '+z'].join(
+        '\n',
+      ),
+    );
+    expect(p.lines.map((l) => (l.line ? `${l.kind} ${l.path}:${l.line}` : l.kind))).toEqual([
+      'meta',
+      'meta',
+      'hunk',
+      'ctx x.ts:10',
+      'del x.ts:11',
+      'add x.ts:11',
+      'ctx x.ts:12',
+      'meta',
+      'hunk',
+      'del y.ts:5',
+      'add y.ts:5',
+    ]);
+    // apply_patch's hunks name no lines.
+    expect(patchLines(['*** Update File: a.py', '@@ def f', '-a', '+b'].join('\n')).lines.some((l) => l.line)).toBe(false);
   });
 
   it('marks the lines whose first character is a mark: in hunks, and apply_patch’s added lines', () => {

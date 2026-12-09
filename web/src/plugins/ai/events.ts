@@ -5,7 +5,7 @@
 // older hub without the route, the plugin off, a viewer) is dropped
 // quietly, one that did not get through is kept for the next. A viewer's
 // page sends none.
-import { jsonInit } from '../../lib/pluginApi';
+import { jsonInit } from '../../lib/api';
 import { useStore } from '../../state/store';
 
 export type AiClientEvent = {

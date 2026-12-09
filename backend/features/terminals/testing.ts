@@ -16,6 +16,7 @@ import {
   writeLine,
   type Header,
   type HCStatus,
+  type Info,
   type PrivacyStatus,
   type Reply,
   type TermEnvStageParams,
@@ -23,10 +24,11 @@ import {
 import { encodeFrame, Kind, readFrame } from '#shared/proto/hc/wire.ts';
 import { pairDuplex } from '#shared/proto/yamux.ts';
 import { channelPair, type Channel } from '#kernel/channel.ts';
+import type { Dialer } from '#kernel/machines/machine.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
-import { agentDialer, running, sshSpec, testHub, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
-import type { Level } from '#kernel/access/index.ts';
+import { agentDialer, running, sshSpec, testHub, testMachines, waitFor, TEST_INFO, type FakeAgent, type TestHub } from '#kernel/testing.ts';
+import type { Grant, Level } from '#kernel/access/index.ts';
 import type { Backend } from './backend.ts';
 import { terminalsFeature, type TerminalsFeature, type TerminalsOptions } from './hub.ts';
 import type { Timing } from './timing.ts';
@@ -79,6 +81,8 @@ export class FakeHC {
   beforeAttach?: () => Promise<void>;
   anyTerminal = true;
   list: unknown = { terminals: [], hidden_finished: 0 };
+  /** The documents doc.get answers (version 1 each), none by default. */
+  readonly docs = new Map<string, unknown>();
   /** The calls it got, events.subscribe and the hello aside. */
   readonly calls: FakeCall[] = [];
   /** "kind:payload" (latin1) of the frames it got on streams. */
@@ -185,6 +189,12 @@ export class FakeHC {
         case 'terminal.list':
           write(reply({ result: this.list }));
           break;
+        case 'doc.get': {
+          const name = typeof p.name === 'string' ? p.name : '';
+          const value = this.docs.get(name);
+          write(reply({ result: { name, version: value === undefined ? 0 : 1, value: value ?? null } }));
+          break;
+        }
         case 'terminal.run':
           write(reply({ result: { address: 't2', ...(Array.isArray(p.argv) ? { argv: p.argv } : {}) } }));
           break;
@@ -234,6 +244,11 @@ export class FakeHC {
   /** The number of streams the client closed. */
   get closes(): number {
     return this.closed.length;
+  }
+
+  /** The number of connections open. */
+  get connections(): number {
+    return this.conns.size;
   }
 }
 
@@ -383,10 +398,12 @@ export class TestClient {
   ended = false;
   private ch!: Channel;
 
-  static async open(tc: TestHub): Promise<TestClient> {
+  /** Opens a client, of user when given (a paired session's). */
+  static async open(tc: TestHub, user?: string): Promise<TestClient> {
     const c = new TestClient();
     const { a, b } = channelPair();
     const res = await tc.request('GET', '/api/v1/term', {
+      user,
       upgrade: (open) => {
         b.adopt(open);
         return new Response(null);
@@ -501,6 +518,10 @@ export const errKind = (m: Msg): string => (m.error as { kind?: string } | undef
 export interface RigOptions {
   /** Every user's level (admin by default). */
   level?: Level;
+  /** The grants instead of level. */
+  grants?: readonly Grant[];
+  /** The machines, each with an agent of its own (x by default). */
+  machines?: readonly string[];
   /** The booleans of the settings. */
   settings?: Record<string, boolean>;
   /** The ssh session the agent reports. */
@@ -508,49 +529,70 @@ export interface RigOptions {
   options?: TerminalsOptions;
   /** Prepares the agent before the machine connects. */
   sim?: (s: AgentSim) => void;
+  /** What the agents' hello says besides TEST_INFO. */
+  info?: Partial<Info>;
 }
 
 export interface Rig {
   tc: ReturnType<typeof testHub>;
   feature: TerminalsFeature;
+  /** The agent of the first machine (x). */
   sim: AgentSim;
+  /** The agent of each machine. */
+  sims: ReadonlyMap<string, AgentSim>;
   machines: Machines;
   /** The /ws agent messages of the machines. */
   ws: object[];
-  client(): Promise<TestClient>;
+  /** A client, of user when given. */
+  client(user?: string): Promise<TestClient>;
+  /** The agent of machine id the hub is connected to now, which opens
+   * streams towards the hub. */
+  agent(id?: string): FakeAgent;
   backend(): Backend;
   stop(): Promise<void>;
 }
 
-/** A hub with ssh machine x, whose agent is an AgentSim, running. */
+/** A hub with ssh machine x (or o.machines), whose agent is an AgentSim,
+ * running. */
 export async function rig(o: RigOptions = {}): Promise<Rig> {
-  const sim = new AgentSim();
+  const ids = o.machines ?? ['x'];
+  const sims = new Map(ids.map((id) => [id, new AgentSim()]));
+  const sim = sims.get(ids[0])!;
   o.sim?.(sim);
-  const dial = agentDialer({ ssh: o.ssh, serve: (h, conn) => sim.serve(h, conn) });
-  const machines = testMachines([sshSpec('x')], { dial });
+  const dialers = new Map(
+    ids.map((id) => [id, agentDialer({ ssh: o.ssh, info: { ...TEST_INFO, ...o.info }, serve: (h, conn) => sims.get(id)!.serve(h, conn) })]),
+  );
+  const dial: Dialer = (spec, signal, progress) => dialers.get(spec.id)!(spec, signal, progress);
+  const machines = testMachines(
+    ids.map((id) => sshSpec(id)),
+    { dial },
+  );
   const feature = terminalsFeature({ ...o.options, timing: { ...FAST, ...o.options?.timing } });
   const tc = testHub({
     features: [feature],
     machines,
     level: o.level,
+    grants: o.grants,
     settings: o.settings ?? { 'terminal.sshEnv': true, 'plugins.agents.enabled': true },
   });
   const ws: object[] = [];
   machines.subscribe({ agent: (ev) => void ws.push(ev.data as object) });
   const stop = running(tc.hub);
   const clients: TestClient[] = [];
-  await waitFor('machine x', () => machines.get('x')!.ready);
+  for (const id of ids) await waitFor(`machine ${id}`, () => machines.get(id)!.ready);
   return {
     tc,
     feature,
     sim,
+    sims,
     machines,
     ws,
-    async client() {
-      const c = await TestClient.open(tc);
+    async client(user) {
+      const c = await TestClient.open(tc, user);
       clients.push(c);
       return c;
     },
+    agent: (id = ids[0]) => dialers.get(id)!.agents.at(-1)!,
     backend: () => feature.existing('x')!,
     async stop() {
       for (const c of clients) if (!c.ended) c.close();

@@ -23,18 +23,24 @@ button,
   text-decoration: none;
   line-height: calc(var(--ctl) - 2px);
 }
-button:hover,
-.btn:hover {
-  background: color-mix(in srgb, var(--fg) 8%, var(--bg-3));
+/* Hover styles only where a pointer hovers: a touch screen leaves the last
+   tapped element in :hover, which would keep it lit. */
+@media (hover: hover) {
+  button:hover,
+  .btn:hover {
+    background: color-mix(in srgb, var(--fg) 8%, var(--bg-3));
+  }
 }
 button.ghost {
   background: transparent;
   border-color: transparent;
   color: var(--fg-dim);
 }
-button.ghost:hover:not(:disabled) {
-  background: var(--bg-3);
-  color: var(--fg);
+@media (hover: hover) {
+  button.ghost:hover:not(:disabled) {
+    background: var(--bg-3);
+    color: var(--fg);
+  }
 }
 button.sm,
 .btn.sm {
@@ -83,9 +89,11 @@ button.icon.sm > .lucide {
   width: var(--ic-sm);
   height: var(--ic-sm);
 }
-.icon:hover:not(:disabled) {
-  color: var(--fg);
-  background: var(--bg-3);
+@media (hover: hover) {
+  .icon:hover:not(:disabled) {
+    color: var(--fg);
+    background: var(--bg-3);
+  }
 }
 /* A toggle among icon buttons that is on. */
 .icon.on,
@@ -114,6 +122,13 @@ select,
 textarea.input {
   padding: 4px 6px;
   line-height: 1.45;
+}
+/* Editable fields always allow text selection, even inside user-select: none chrome. */
+input,
+textarea,
+[contenteditable]:not([contenteditable='false']) {
+  -webkit-user-select: text;
+  user-select: text;
 }
 select:focus-visible,
 .input:focus,
@@ -182,8 +197,10 @@ select:focus-visible,
   cursor: pointer;
   user-select: none;
 }
-.section-head:hover {
-  color: var(--fg);
+@media (hover: hover) {
+  .section-head:hover {
+    color: var(--fg);
+  }
 }
 .section-head .lucide {
   width: var(--ic-sm);
@@ -194,50 +211,20 @@ select:focus-visible,
   display: flex;
   visibility: hidden;
 }
-.section-head:hover .section-actions,
 .section-head:focus-within .section-actions {
   visibility: visible;
 }
-/* An on/off switch, for a setting of a form. */
-.switch {
-  position: relative;
-  display: inline-flex;
-  flex: none;
-  width: 2.15rem;
-  height: 1.2rem;
-  border-radius: 999px;
-  background: var(--line-2);
-  border: none;
-  padding: 0;
-  min-height: 0;
-  cursor: pointer;
-  transition: background 0.12s;
+@media (hover: hover) {
+  .section-head:hover .section-actions {
+    visibility: visible;
+  }
 }
-.switch::after {
-  content: '';
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: calc(1.2rem - 4px);
-  height: calc(1.2rem - 4px);
-  border-radius: 50%;
-  background: var(--fg);
-  transition: transform 0.12s;
+@media (hover: none) {
+  .section-head .section-actions {
+    visibility: visible;
+  }
 }
-.switch[aria-checked='true'] {
-  background: var(--accent);
-}
-.switch[aria-checked='true']::after {
-  background: var(--on-accent);
-  transform: translateX(calc(2.15rem - 1.2rem));
-}
-.switch:hover {
-  background: color-mix(in srgb, var(--fg) 30%, var(--line-2));
-}
-.switch[aria-checked='true']:hover {
-  background: var(--accent);
-  filter: brightness(1.08);
-}
+
 /* A note in a panel or a form: info is plain, .warning and .error have a
    bar of their color. */
 .callout {

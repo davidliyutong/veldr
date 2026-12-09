@@ -1,14 +1,16 @@
 import { describe, expect, test } from 'bun:test';
 import { existsSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { duplexPair } from 'node:stream';
 import { dirsFor } from '#shared/host/hostdirs.ts';
 import { discard } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { NodeOp, Op, newer, readLine, writeLine, type Header, type NodeInfo } from '#shared/proto/agentproto/index.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { Session } from '#kernel/machines/transport/session.ts';
+import type { Agent } from './agent.ts';
 import { dialNodeSocket, nodeSocket, stopNodes } from './dial.ts';
-import { runNode, type NodeOptions } from './node.ts';
+import { nodeWatchHooks, runNode, type NodeOptions } from './node.ts';
 import { until, withHome } from './testing.ts';
 
 const FAST = { idleMs: 300, takeoverWaitMs: 3000, drainMaxMs: 60_000, buildCheckMs: 50 };
@@ -72,6 +74,29 @@ describe('the node', () => {
     }),
   );
 
+  // A hub's session upgraded to QUIC is served by the agent over another
+  // connection, and its connection on the socket ends: it still counts as
+  // a client, and the node ends its idle time after it left.
+  extended('a session that came another way than the socket keeps it', () =>
+    withHome(async () => {
+      let agent: Agent | undefined;
+      const n = startNode({ onAgent: (a) => (agent = a) });
+      await until(() => existsSync(sock()) && agent !== undefined, 'the node to listen');
+      const c = await helloThrough();
+      const [a, b] = duplexPair();
+      const served = agent!.serve(a, 'hub-1', '');
+      const up = new Session(b, () => b.destroy());
+      expect((await up.request({ op: Op.Hello })).ok).toBe(true);
+      c.s.close();
+      await new Promise((r) => setTimeout(r, FAST.idleMs * 3));
+      expect((await up.request({ op: Op.Hello }, { timeoutMs: 2000 })).ok).toBe(true);
+      up.close();
+      await served;
+      await n.done;
+      expect(existsSync(sock())).toBe(false);
+    }),
+  );
+
   test('ends when asked to stop', () =>
     withHome(async () => {
       const n = startNode();
@@ -84,7 +109,8 @@ describe('the node', () => {
     withHome(async (home) => {
       const file = join(home, 'bundle.js');
       writeFileSync(file, '');
-      const n = startNode({ build: file });
+      // Use default relaxed 60s fallback buildCheckMs to prove retirement is driven by fs.watch, not polling.
+      const n = startNode({ build: file, timing: { ...FAST, buildCheckMs: 60_000 } });
       await until(() => existsSync(sock()), 'the node to listen');
       const c = await helloThrough();
       rmSync(file);
@@ -92,6 +118,27 @@ describe('the node', () => {
       expect((await c.s.request({ op: Op.Hello })).ok).toBe(true);
       c.s.close();
       await n.done;
+    }));
+
+  test('falls back to polling build file retirement when fs.watch fails', () =>
+    withHome(async (home) => {
+      const origWatch = nodeWatchHooks.watch;
+      nodeWatchHooks.watch = () => {
+        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+      };
+      try {
+        const file = join(home, 'bundle.js');
+        writeFileSync(file, '');
+        const n = startNode({ build: file, timing: { ...FAST, buildCheckMs: 30 } });
+        await until(() => existsSync(sock()), 'the node to listen');
+        const c = await helloThrough();
+        rmSync(file);
+        await until(() => !existsSync(sock()), 'the node to leave its socket via fallback poll');
+        c.s.close();
+        await n.done;
+      } finally {
+        nodeWatchHooks.watch = origWatch;
+      }
     }));
 
   test('a node taking over gets the socket: the old one tells its hubs to move and ends once they left', () =>

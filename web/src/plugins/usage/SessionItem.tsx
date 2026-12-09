@@ -121,7 +121,7 @@ export function UsageSessionItem() {
         {ctx && <span className="usage-session-ctx">{t('usage.session.context.short', { context: ctx })}</span>}
       </button>
       {open && (
-        <div ref={card} id={id} className="gui-menu usage-hover usage-session-hover" role="tooltip">
+        <div ref={card} id={id} className="gui-menu usage-hover" data-session-hover="" data-float="" role="tooltip">
           <div className="usage-hover-line">
             <ProviderLogo provider={provider} />
             <b className="ellipsis">{agent}</b>

@@ -52,11 +52,11 @@ export async function skipLine(r: Reader, max = Infinity): Promise<boolean> {
   return false;
 }
 
-/** v as one line with its newline. Members left undefined are left out, the
- * characters of HTML are not escaped, and U+2028 and U+2029 are, as Go
- * writes them; a value JSON cannot hold throws. */
+/** v as one line of JSON with its newline (JSON escapes every newline in a
+ * string; members left undefined are left out); a value JSON cannot hold
+ * throws. */
 export function line(v: unknown): string {
   const s = JSON.stringify(v);
   if (s === undefined) throw new TypeError(`chatproto: no JSON for ${typeof v}`);
-  return s.replace(/[\u2028\u2029]/g, (c) => (c === '\u2028' ? '\\u2028' : '\\u2029')) + '\n';
+  return s + '\n';
 }

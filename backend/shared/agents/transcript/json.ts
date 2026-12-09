@@ -5,12 +5,12 @@
 // by scanning (member, pick, elements) and only they are decoded, a value
 // of unknown shape within a budget of values (Decoder). The text is a
 // JavaScript string of the line's UTF-8 (bytes that are no UTF-8 read as
-// U+FFFD, as Go's decoder reads them in strings).
+// U+FFFD).
 
 /** A UTF-16 surrogate without its pair (a JSON escape can make one). */
 const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
-/** s with each lone surrogate as U+FFFD, as Go's decoder reads it. */
+/** s with each lone surrogate as U+FFFD, as UTF-8 can hold it. */
 export const wellFormed = (s: string): string => (LONE.test(s) ? ((LONE.lastIndex = 0), s.replace(LONE, '�')) : s);
 
 const isSpace = (c: number) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d;
@@ -269,7 +269,7 @@ export const MAX_LINE_NODES = 1 << 15;
 
 /** Decodes JSON as JSON.parse does, from a budget of values and no deeper
  * than maxDepth: what is beyond is left out (cut). bad: a number a double
- * does not hold (Go's decoder fails on it, and gives null). */
+ * does not hold (read as null, and the decode fails). */
 export class Decoder {
   cut = false;
   bad = false;

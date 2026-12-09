@@ -5,9 +5,14 @@
 // panes' agent statuses (viewStatus: status, paneOf, seen), the new-tab
 // items (the agents a machine can start; a new chat in the focused
 // terminal's directory, in the setting's permission mode) and the command
-// chat.new, the pane's menu (rename, close, delete), and read-only.
+// chat.new, the pane's menu (rename, close, delete), read-only, and the
+// status an agent's row among the AI providers gets (no connected machine
+// has it).
 
+import { act, createElement } from 'react';
+import { createRoot } from 'react-dom/client';
 import { useProviders } from '../ai/providers';
+import type { ProviderView } from '../ai/types';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: vi.fn() } }));
@@ -23,14 +28,29 @@ import {
   rememberModel,
   startModelOptions,
 } from '../plugins/chat/api';
-import { chatMenu, cleanDir, useChatUi } from '../plugins/chat/ops';
+import { chatMenu, chatPaneClosed, cleanDir, kindsMenu, openSideChat, useChatUi } from '../plugins/chat/ops';
 import { STATES_PATH, type ChatState } from '../plugins/chat/protocol';
 import { chatSource, dropSources } from '../plugins/chat/source';
-import { applyMessage, chatGone, liveKey, loadSnapshot, setLive, resetChats, SNAPSHOT_GAP_MS, useChats } from '../plugins/chat/state';
+import { agentReach, ChatAgentReach } from '../plugins/chat/AgentReach';
+import { ChatsPanel } from '../plugins/chat/ChatsPanel';
+import { ChatUsageItem } from '../plugins/chat/UsageItem';
+import {
+  applyMessage,
+  chatGone,
+  liveKey,
+  loadSnapshot,
+  setLive,
+  resetChats,
+  SNAPSHOT_GAP_MS,
+  SNAPSHOT_RETRY_BASE_MS,
+  useChats,
+} from '../plugins/chat/state';
 import { resetSeen, SEEN_RETRY_MAX_MS, SEEN_RETRY_MS, SEEN_TRIES } from '../plugins/chat/status';
 import { definePlugins } from '../plugins/registry';
 import { useSettings } from '../settings';
-import { useStore } from '../state/store';
+import { storage } from '../brand';
+import { loadPref, useStore } from '../state/store';
+import { terms } from '../state/terms';
 import { useDialog, type DialogRequest } from '../dialog';
 import { isItem, useMenu, closeMenu, type MenuItem } from '../contextMenu';
 import { setLocale, t } from '../i18n';
@@ -336,6 +356,92 @@ describe('the chat panes’ statuses', () => {
     expect(hub.layout('m')!.workspaces[0].tabs).toHaveLength(2);
     expect(chatPlugin.viewStatus!.unopened!('m').map((u) => u.id)).toEqual([`chat:${A}`]);
   });
+
+  it('bypasses told cache when seen is called with force: true and lets unopened chats dismiss without opening a pane', async () => {
+    applyMessage('m', msg([st(A, { status: 'done', seq: 42 })], 1, true));
+    const seen = chatPlugin.viewStatus!.seen!;
+    expect(chatPlugin.viewStatus!.fingerprint!('m', view(A))).toBe('done:42');
+
+    // First auto-seen caches seq=42 in `told` and flips status to idle.
+    seen('m', view(A));
+    expect(status('m', view(A))).toBe('idle');
+    await settle();
+    expect(calls.filter((c) => c.method === 'POST').map((c) => c.url)).toEqual([`/api/m/m/p/chat/seen?chat=${A}&seq=42`]);
+
+    // Watch-stream race replays status='done' at the same seq=42.
+    applyMessage('m', msg([st(A, { status: 'done', seq: 42 })], 2));
+    expect(status('m', view(A))).toBe('done');
+    calls = [];
+
+    // Non-forced auto-seen is deduplicated by `told`.
+    seen('m', view(A));
+    expect(status('m', view(A))).toBe('done');
+    expect(calls).toEqual([]);
+
+    // Explicit user click/dismiss with { force: true } bypasses `told`, clears locally, and re-sends POST seen.
+    seen('m', view(A), { force: true });
+    expect(status('m', view(A))).toBe('idle');
+    await settle();
+    expect(calls.filter((c) => c.method === 'POST').map((c) => c.url)).toEqual([`/api/m/m/p/chat/seen?chat=${A}&seq=42`]);
+
+    // Unopened done chat exposes seq and dismiss() which marks it seen directly without opening a pane.
+    applyMessage('m', msg([st(C, { status: 'done', seq: 77 })], 3));
+    const tabsBefore = hub.layout('m')!.workspaces[0].tabs.length;
+    const u = chatPlugin.viewStatus!.unopened!('m').find((x) => x.id === `chat:${C}`)!;
+    expect(u.seq).toBe(77);
+    calls = [];
+    u.dismiss!();
+    await settle();
+    expect(useChats.getState().states.m[C].status).toBe('idle');
+    expect(hub.layout('m')!.workspaces[0].tabs.length).toBe(tabsBefore);
+    expect(calls.filter((c) => c.method === 'POST').map((c) => c.url)).toEqual([`/api/m/m/p/chat/seen?chat=${C}&seq=77`]);
+  });
+
+  it('prunes removed machines, clears revs for forgotten machines, and retries failed GET states snapshots', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      // Initial snapshot has machines m and n.
+      answers[`GET ${STATES_PATH}`] = () =>
+        new Response(JSON.stringify({ machines: { m: msg([st(A)], 10, true), n: msg([st(B)], 10, true) } }), { status: 200 });
+      useStore
+        .getState()
+        .setMachines([
+          { id: 'm', label: 'box', kind: 'ssh', status: 'ready' } as unknown as MachineState,
+          { id: 'n', label: 'old', kind: 'ssh', status: 'ready' } as unknown as MachineState,
+        ]);
+      chatPlugin.viewStatus!.subscribe(() => {});
+      await vi.advanceTimersByTimeAsync(0);
+      expect(Object.keys(useChats.getState().states).sort()).toEqual(['m', 'n']);
+
+      // Removing machine n immediately prunes its stale chat states and clears its rev so a future rev=1 works.
+      useStore.getState().setMachines([{ id: 'm', label: 'box', kind: 'ssh', status: 'ready' } as unknown as MachineState]);
+      expect(useChats.getState().states.n).toBeUndefined();
+      expect(useChats.getState().full.n).toBeUndefined();
+      // If n later returns with rev=1 (< previous rev=10), it is NOT dropped by a stale rev entry!
+      applyMessage('n', msg([st(C, { status: 'done' })], 1, true));
+      expect(useChats.getState().states.n?.[C]?.status).toBe('done');
+
+      // Reconnect where GET states fails first (503), then succeeds omitting stale n -> retry reconciles n away.
+      let attempt = 0;
+      answers[`GET ${STATES_PATH}`] = () => {
+        attempt++;
+        if (attempt === 1) return new Response('unavailable', { status: 503 });
+        return new Response(JSON.stringify({ machines: { m: msg([st(A)], 2, true) } }), { status: 200 });
+      };
+      useStore.getState().setConnected(false);
+      useStore.getState().setConnected(true);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(attempt).toBe(1);
+      expect(useChats.getState().states.n).toBeDefined();
+
+      await vi.advanceTimersByTimeAsync(SNAPSHOT_RETRY_BASE_MS + 10);
+      expect(attempt).toBe(2);
+      expect(useChats.getState().states.n).toBeUndefined();
+      expect(Object.keys(useChats.getState().states)).toEqual(['m']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('a seen that fails', () => {
@@ -410,6 +516,17 @@ describe('new chats', () => {
     chatPlugin.newTabItems!('n');
     await settle();
     expect(chatPlugin.newTabItems!('n').map((i) => i.id)).toEqual(['chat.codex']);
+  });
+
+  it('leave out of the new-tab menu the agents the user took out of it, which New Agent Chat still offers', () => {
+    useSettings.setState({
+      values: {
+        'chat.newTabMenu.codex': { value: false, source: 'global' },
+        'chat.newTabMenu.kimi': { value: true, source: 'global' },
+      },
+    });
+    expect(chatPlugin.newTabItems!('m').map((i) => i.id)).toEqual(['chat.claude', 'chat.agy', 'chat.kimi', 'chat.grok']);
+    expect(kindsMenu('m').map((e) => (typeof e === 'object' ? e.label : e))).toContain('Codex');
   });
 
   it('start in the focused terminal’s directory, in the setting’s mode, in a new tab', async () => {
@@ -558,13 +675,21 @@ describe('new chats', () => {
     expect(modelUnavailable(values(some), 'claude', 'haiku', offered)).toBeUndefined();
   });
 
-  it('remember the model chosen in a chat only while new chats start with the one chosen last', async () => {
-    const put = () => calls.filter((c) => c.method === 'PUT' && c.url === '/api/settings').map((c) => c.body);
-    await rememberModel('claude', 'opus');
-    expect(put()).toEqual([]);
-    useSettings.setState({ values: { 'purpose.chat.claude': { value: `claude/${LAST_MODEL}`, source: 'global' } } });
-    await rememberModel('claude', 'opus');
-    expect(put()).toEqual([{ key: 'chat.lastModel.claude', value: 'opus' }]);
+  it('remember the model chosen in a chat in client prefs without writing settings.json', async () => {
+    storage.remove('chat.lastModel.claude');
+    const put = () => calls.filter((c) => c.method === 'PUT' && c.url.includes('/settings')).map((c) => c.body);
+    try {
+      await rememberModel('claude', 'opus');
+      expect(put()).toEqual([]);
+      expect(loadPref('chat.lastModel.claude', '')).toBe('');
+      useSettings.setState({ values: { 'purpose.chat.claude': { value: `claude/${LAST_MODEL}`, source: 'global' } } });
+      await rememberModel('claude', 'opus');
+      // Never writes MRU state to settings.json; stores in local prefs instead.
+      expect(put()).toEqual([]);
+      expect(loadPref('chat.lastModel.claude', '')).toBe('opus');
+    } finally {
+      storage.remove('chat.lastModel.claude');
+    }
   });
 
   it('say why one did not start', async () => {
@@ -693,8 +818,8 @@ describe('a chat pane’s menu', () => {
   const labels = (list: ReturnType<typeof chatMenu>) => list.map((e) => (isItem(e) ? e.label : '-'));
   const entry = (list: ReturnType<typeof chatMenu>, label: string) => list.find((e) => isItem(e) && e.label === label) as MenuItem;
 
-  it('renames, forks, switches agent, exports, closes and deletes the chat', async () => {
-    applyMessage('m', msg([st(B, { title: 'Fix it' })], 1, true));
+  it('renames, forks, switches agent, exports, copies its ids, stops its agent, archives and deletes the chat', async () => {
+    applyMessage('m', msg([st(B, { title: 'Fix it', sessionId: 'sess-1' })], 1, true));
     const v = view(B);
     const list = chatMenu('m', v);
     expect(labels(list)).toEqual([
@@ -702,9 +827,17 @@ describe('a chat pane’s menu', () => {
       t('chat.fork'),
       t('chat.switchAgent'),
       t('chat.export'),
+      '-',
+      t('chat.copyId'),
+      t('chat.copySessionId'),
+      '-',
       t('chat.close'),
+      t('chat.archive'),
       t('chat.delete'),
     ]);
+    // An idle agent stops at once; nothing to hold.
+    expect(entry(list, t('chat.close')).hold).toBeUndefined();
+    expect(entry(list, t('chat.archive')).hold).toBeUndefined();
     const sw = entry(list, t('chat.switchAgent'));
     expect((sw.submenu ?? []).filter(isItem).map((e) => e.label)).not.toContain('Claude Code');
     expect((sw.submenu ?? []).filter(isItem).map((e) => e.label)).toContain('Codex');
@@ -728,18 +861,29 @@ describe('a chat pane’s menu', () => {
   });
 
   it('has nothing for a closed chat’s close, a leaf without a chat, or a read-only page', () => {
-    applyMessage('m', msg([st(B, { state: 'closed' })], 1, true));
+    applyMessage('m', msg([st(B, { state: 'closed', archived: true })], 1, true));
     expect(labels(chatMenu('m', view(B)))).toEqual([
       t('chat.rename'),
       t('chat.fork'),
       t('chat.switchAgent'),
       t('chat.export'),
+      '-',
+      t('chat.copyId'),
+      '-',
       t('chat.delete'),
     ]);
     expect(chatMenu('m', view('nope'))).toEqual([]);
     useStore.getState().setViewOnly(true);
     expect(labels(chatMenu('m', view(B)))).toEqual([t('chat.export')]);
     expect(chatMenu('m', view('nope'))).toEqual([]);
+  });
+
+  it('holds Stop Agent and Archive while the agent works, naming what ends', () => {
+    applyMessage('m', msg([st(B, { state: 'working', status: 'working' })], 1, true));
+    const list = chatMenu('m', view(B));
+    expect(entry(list, t('chat.close')).hold).toBe(t('chat.stopHold', { agent: 'Claude Code' }));
+    expect(entry(list, t('chat.archive')).hold).toBe(t('chat.stopHold', { agent: 'Claude Code' }));
+    expect(entry(list, t('chat.fork')).disabled).toBe(true);
   });
 
   it('confirms lossy fork from context menu and passes workspace + reports vault status on fork', async () => {
@@ -816,5 +960,231 @@ describe('a chat pane’s menu', () => {
     expect(pane.directory!('m', view(B))).toBe('/x/y');
     expect(pane.title('m', view(B, { agent: 'nobody' }))).toBe('Fix it');
     expect(pane.title('m', view(A, { agent: 'nobody' }))).toBe(t('chat.pane'));
+  });
+});
+
+describe('an agent’s row among the AI providers', () => {
+  const claude: ProviderView = {
+    id: 'claude',
+    type: 'agent',
+    kind: 'claude',
+    name: '',
+    enabled: true,
+    visibleModels: [],
+    manualModels: [],
+    caps: ['chat:claude'],
+    status: { available: true },
+  };
+  const said = (kind: string, available: boolean) => ({ list: [{ kind, available }], at: Date.now() });
+
+  it('knows an agent on no ready machine that answered, and nothing while none answered', () => {
+    expect(agentReach('claude', ['m'], {})).toBe('unknown');
+    expect(agentReach('claude', ['m'], { m: said('claude', false) })).toBe('none');
+    expect(agentReach('claude', ['m', 'n'], { m: said('claude', false), n: said('claude', true) })).toBe('some');
+    // A machine that is not connected is not asked.
+    expect(agentReach('claude', ['m'], { m: said('claude', false), n: said('claude', true) })).toBe('none');
+    expect(agentReach('claude', [], { m: said('claude', false) })).toBe('unknown');
+  });
+
+  it('says so in a neutral badge, only with the plugin on', async () => {
+    const host = document.createElement('div');
+    const root = createRoot(host);
+    const render = () => act(async () => root.render(createElement(ChatAgentReach, { provider: claude, viewOnly: false })));
+    await render();
+    expect(host.innerHTML).toBe('');
+    useChats.setState({ agents: { m: said('claude', false) } });
+    await render();
+    const badge = host.querySelector('[data-agent-reach=claude]');
+    expect(badge?.getAttribute('data-status')).toBe('unavailable');
+    expect(badge?.textContent).toBe(t('chat.agent.nowhere'));
+    useChats.setState({ agents: { m: said('claude', true) } });
+    await render();
+    expect(host.innerHTML).toBe('');
+    useChats.setState({ agents: { m: said('claude', false) } });
+    useSettings.setState({ values: { 'plugins.chat.enabled': { value: false, source: 'global' } } });
+    await render();
+    expect(host.innerHTML).toBe('');
+    await act(async () => root.unmount());
+  });
+});
+
+describe('a side chat (/btw)', () => {
+  const F = 'c00000000000000f6';
+  const G = 'c00000000000000g7';
+  const from = `view:${view(B).id}`;
+  const forks = () => calls.filter((c) => c.method === 'POST' && c.url === '/api/m/m/p/chat/fork');
+  const panes = (id: string) => hub.layout('m')!.workspaces.find((w) => w.id === id)!;
+  const answerFork = (id: string, then?: () => void) => {
+    chats.chat(id, { kind: 'claude', cwd: '/w', state: 'idle', config: [], commands: [] });
+    answers['POST /api/m/m/p/chat/fork'] = () => {
+      then?.();
+      return new Response(JSON.stringify({ chat: st(id, { title: 'why is X?', sideOf: B }) }), { status: 200 });
+    };
+  };
+  beforeEach(async () => {
+    applyMessage('m', msg([st(B, { title: 'Fix it', state: 'working', status: 'working' })], 1, true));
+    terms.mutate('m', (l) => L.focusPane(l, from));
+    await settle();
+  });
+
+  it('forks beside the chat that goes on, takes the selection, and sends the question there', async () => {
+    answerFork(F);
+    expect(readState({ ...st(F), sideOf: B })!.sideOf).toBe(B);
+    expect(readState({ ...st(F), sideOf: 'nope' })!.sideOf).toBeUndefined();
+    const id = await openSideChat('m', B, { question: '  why is\n X?  ', from });
+    await settle();
+    expect(id).toBe(F);
+    // The host says where the fork ends: the page names no bound.
+    expect(forks().map((c) => c.body)).toEqual([{ chat: B, side: true, title: 'why is X?', workspace: 'w2w2w2w2' }]);
+    expect(useChats.getState().states.m![F]!.sideOf).toBe(B);
+    // Split beside its origin in the origin's tab, and selected.
+    const ws = panes('w2w2w2w2');
+    expect(ws.tabs).toHaveLength(1);
+    expect(L.pluginViews(ws, 'chat').map((v) => v.view.chat)).toEqual([B, F]);
+    const side = L.pluginViews(ws, 'chat').find((v) => v.view.chat === F)!;
+    expect(L.focusedPane(hub.layout('m')!)).toBe(side.key);
+    // The question is the side chat's first message, never the origin's.
+    const prompts = chats.ops('command').filter((m) => (m.cmd as { op: string }).op === 'prompt');
+    expect(prompts.map((m) => [m.chat, (m.cmd as { content: unknown }).content])).toEqual([[F, [{ type: 'text', text: 'why is\n X?' }]]]);
+  });
+
+  it('does not take the selection once the user went elsewhere, and offers to show it', async () => {
+    const toast = vi.fn(() => 0);
+    useStore.setState({ toast });
+    answerFork(F, () => terms.mutate('m', (l) => L.focusPane(l, 'p1')));
+    await openSideChat('m', B, { from });
+    await settle();
+    expect(L.focusedPane(hub.layout('m')!)).toBe('p1');
+    expect(L.pluginViews(panes('w2w2w2w2'), 'chat').map((v) => v.view.chat)).toEqual([B, F]);
+    expect(toast).toHaveBeenCalledWith(t('chat.sideOpened'), expect.objectContaining({ label: t('chat.sideShow') }), undefined, 'info');
+    // Opened empty: nothing was sent.
+    expect(chats.ops('command')).toEqual([]);
+  });
+
+  it('keeps a side chat whose question was not taken, and asks again there instead of forking again', async () => {
+    answerFork(F);
+    chats.refuse.set('prompt', { code: 'busy', message: 'starting' });
+    await expect(openSideChat('m', B, { question: 'why?', from })).rejects.toMatchObject({ code: 'busy' });
+    chats.refuse.delete('prompt');
+    terms.mutate('m', (l) => L.focusPane(l, from));
+    expect(await openSideChat('m', B, { question: 'why?', from })).toBe(F);
+    expect(forks()).toHaveLength(1);
+    expect(chats.ops('command').filter((m) => m.chat === F)).toHaveLength(2);
+  });
+
+  it('says why none opened, and opens none from a read-only page', async () => {
+    answers['POST /api/m/m/p/chat/fork'] = () =>
+      new Response(JSON.stringify({ error: { code: 'unsupported', message: 'the agent does not fork this session' } }), { status: 400 });
+    await expect(openSideChat('m', B, { question: 'why?', from })).rejects.toBeDefined();
+    expect(L.pluginViews(panes('w2w2w2w2'), 'chat').map((v) => v.view.chat)).toEqual([B]);
+    useStore.getState().setViewOnly(true);
+    await expect(openSideChat('m', B, { question: 'why?', from })).rejects.toMatchObject({ code: 'forbidden' });
+    expect(forks()).toHaveLength(1);
+  });
+
+  it('ends its agent when its pane closes; a shown, a closed or an ordinary chat is left alone', async () => {
+    const closes = () => calls.filter((c) => c.method === 'POST' && c.url.startsWith('/api/m/m/p/chat/close')).map((c) => c.url);
+    answerFork(F);
+    await openSideChat('m', B, { from });
+    await settle();
+    // Shown: nothing ends.
+    chatPaneClosed('m', F);
+    // The origin, an ordinary chat, closes its pane without ending.
+    chatPaneClosed('m', A);
+    applyMessage('m', msg([st(A), st(G, { sideOf: B, state: 'closed' })], 2));
+    chatPaneClosed('m', A);
+    chatPaneClosed('m', G);
+    await settle();
+    expect(closes()).toEqual([]);
+    const side = L.pluginViews(panes('w2w2w2w2'), 'chat').find((v) => v.view.chat === F)!;
+    terms.mutate('m', (l) => L.closePane(l, side.key));
+    chatPaneClosed('m', F);
+    await settle();
+    expect(closes()).toEqual([`/api/m/m/p/chat/close?chat=${F}`]);
+  });
+
+  it('reuses an idle side-chat pane of the same origin chat, and splits instead when busy', async () => {
+    answerFork(F);
+    await openSideChat('m', B, { from });
+    await settle();
+    expect(L.pluginViews(panes('w2w2w2w2'), 'chat').map((v) => v.view.chat)).toEqual([B, F]);
+
+    // Refocus origin and open a second side chat while F is idle: F's pane is reused.
+    const F2 = 'c00000000000000a7';
+    const F3 = 'c00000000000000b8';
+    terms.mutate('m', (l) => L.focusPane(l, from));
+    await settle();
+    answerFork(F2);
+    await openSideChat('m', B, { from });
+    await settle();
+    expect(L.pluginViews(panes('w2w2w2w2'), 'chat').map((v) => v.view.chat)).toEqual([B, F2]);
+
+    // Mark F2 as working and open another side chat: F2 must not be stolen, so a new split opens.
+    applyMessage('m', msg([st(F2, { sideOf: B, state: 'working', status: 'working' })], 3));
+    terms.mutate('m', (l) => L.focusPane(l, from));
+    await settle();
+    answerFork(F3);
+    await openSideChat('m', B, { from });
+    await settle();
+    expect(L.pluginViews(panes('w2w2w2w2'), 'chat').map((v) => v.view.chat)).toEqual([B, F3, F2]);
+  });
+
+  it('marks side chats in ChatsPanel rows and shows LoadingState before full state arrives', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      useChats.setState({ states: {}, full: {} });
+      await act(async () => root.render(createElement(ChatsPanel)));
+      expect(host.querySelector('.ui-loading')).not.toBeNull();
+
+      applyMessage('m', msg([st(B, { title: 'Origin Chat' }), st(F, { title: 'Quick side', sideOf: B })], 2, true));
+      await act(async () => root.render(createElement(ChatsPanel)));
+      const sideRow = host.querySelector<HTMLElement>(`[data-chat="${F}"]`)!;
+      const badge = sideRow.querySelector<HTMLElement>('[data-chat-side]')!;
+      expect(badge).not.toBeNull();
+      expect(badge.textContent).toContain(t('chat.side'));
+      expect(badge.title).toBe(t('chat.sideOfHint', { title: 'Origin Chat' }));
+      expect(host.querySelector(`[data-chat="${B}"] [data-chat-side]`)).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('makes ChatUsageItem toggle the usage panel when the usage plugin is enabled', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const prevPanel = useStore.getState().panel;
+    useStore.setState({ panel: undefined });
+    try {
+      setLive('m', B, { usage: { cost: { amount: 0.12, currency: 'USD' }, used: 20_000, size: 100_000 } });
+      definePlugins([
+        chatPlugin,
+        {
+          id: 'usage',
+          title: chatPlugin.title,
+          description: chatPlugin.description,
+          icon: chatPlugin.icon,
+        },
+      ]);
+      await act(async () => root.render(createElement(ChatUsageItem)));
+      const btn = host.querySelector<HTMLButtonElement>('button.chat-usage-item')!;
+      expect(btn).not.toBeNull();
+      await act(async () => btn.click());
+      expect(useStore.getState().panel).toBe('usage');
+
+      // When usage plugin is disabled, renders a non-interactive status span.
+      useSettings.setState({ values: { ...useSettings.getState().values, 'plugins.usage.enabled': { value: false, source: 'global' } } });
+      await act(async () => root.render(createElement(ChatUsageItem)));
+      expect(host.querySelector('button.chat-usage-item')).toBeNull();
+      expect(host.querySelector('span.chat-usage-item')).not.toBeNull();
+    } finally {
+      useStore.setState({ panel: prevPanel });
+      definePlugins([chatPlugin]);
+      await act(async () => root.unmount());
+      host.remove();
+    }
   });
 });

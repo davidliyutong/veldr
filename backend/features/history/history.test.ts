@@ -1,5 +1,5 @@
 // The terminal history feature: its settings, its scheduler (with machines
-// and a clock of the test's) and its routes over a fake of the Go agent's
+// and a clock of the test's) and its routes over a fake of the node's
 // plugin op.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { discard } from '#shared/lib/log.ts';
@@ -37,7 +37,7 @@ afterEach(async () => {
 
 test('feature', () => {
   const f = historyFeature();
-  expect([f.id, enableSetting(f, 'browser'), enableSetting(f, 'desktop')]).toEqual(['history', SWITCH, SWITCH]);
+  expect([f.id, enableSetting(f, 'remote'), enableSetting(f, 'desktop')]).toEqual(['history', SWITCH, SWITCH]);
   expect(newSettings().get(SWITCH)).toBe(true);
 });
 
@@ -400,7 +400,7 @@ async function withMachine(
       const params = (h.params_length ? await readBody(conn.reader, h.params_length) : (h.params ?? {})) as Record<string, unknown>;
       calls.push([h.action ?? '', params]);
       if (o.block) await new Promise((r) => conn.stream.once('close', r));
-      // A large result follows its line as a body, as the Go agent sends it.
+      // A large result follows its line as a body, as the node sends it.
       const rep = reply(h.action ?? '', params);
       const body = rep.ok && rep.plugin !== undefined ? Buffer.from(JSON.stringify(rep.plugin)) : undefined;
       if (body && body.length > MAX_INLINE) {
@@ -501,7 +501,7 @@ test('route guards', async () => {
     expect(audit.records().at(-1)!.terminal).toBeUndefined();
   }
   expect(calls).toEqual([]);
-  // The list without what could not name a terminal, as the Go hub wrote it.
+  // The list without what could not name a terminal; absent members are empty.
   let res = await request('GET', '/api/m/x/p/history');
   expect([res.status, res.headers.get('Cache-Control'), await res.json()]).toEqual([
     200,

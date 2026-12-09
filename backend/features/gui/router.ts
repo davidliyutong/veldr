@@ -5,7 +5,15 @@
 // the agent; one that falls behind skips frames and gets the whole window
 // again (a key frame for video); a frame no viewer got is acknowledged
 // here so that the agent does not wait for it.
-import { GUIEnc, parseFrameHeader, type GUICommand, type GUILayer, type GUIWindow } from '#shared/proto/agentproto/index.ts';
+import {
+  GUIEnc,
+  MAX_GUI_CLIPBOARD_BYTES,
+  MAX_GUI_IME_TEXT_BYTES,
+  parseFrameHeader,
+  type GUICommand,
+  type GUILayer,
+  type GUIWindow,
+} from '#shared/proto/agentproto/index.ts';
 import type { Limits, Timing } from './timing.ts';
 import type { Viewer } from './viewer.ts';
 import { parseAgentEvent, roleEvent, sharedCodecs, windowEvent, windowOf } from './wire.ts';
@@ -13,8 +21,10 @@ import { parseAgentEvent, roleEvent, sharedCodecs, windowEvent, windowOf } from 
 export interface RouterDeps {
   /** Queues a command for the agent; nothing while not attached. */
   send(c: GUICommand): void;
-  /** Whether windows of the machine are sent as video (gui.video). */
+  /** Whether windows of the machine are sent as video (gui.video), and
+   * only as streams the CPU encodes (VP8: no GPU for now). */
   video(): boolean;
+  cpuOnly?(): boolean;
   now(): number;
   timing: Timing;
   limits: Limits;
@@ -22,7 +32,10 @@ export interface RouterDeps {
 
 /** The commands of viewers passed on to the agent as input, only from the
  * hub in control and never from a viewer (a user below operate). */
-const INPUT = new Set(['focus', 'close', 'pointer', 'button', 'wheel', 'key', 'release']);
+const INPUT = new Set(['focus', 'close', 'pointer', 'button', 'wheel', 'key', 'release', 'clipboard', 'clipboard_request', 'text']);
+
+/** The streams machines encode on the CPU. */
+const CPU_CODECS: readonly string[] = ['vp8'];
 
 export class Router {
   /** The windows, in the order they appeared. */
@@ -30,6 +43,8 @@ export class Router {
   readonly layers = new Map<number, GUILayer>();
   /** The pointer image (the agent's cursor event). */
   cursor: string | null = null;
+  /** Helper capabilities advertised by the agent (caps event). */
+  caps: string | null = null;
   /** Each window's current video stream (its video event), for viewers
    * that join; codecs: what its viewers were last said to decode. */
   readonly video = new Map<number, string>();
@@ -53,6 +68,7 @@ export class Router {
    * numbers frames from the start and has no video streams yet. */
   attached(): void {
     this.viewOnly = false;
+    this.caps = null;
     this.windows.clear();
     this.layers.clear();
     this.acked.clear();
@@ -76,6 +92,10 @@ export class Router {
     return [...(this.viewers.get(id) ?? [])];
   }
 
+  private activeViewersOf(id: number): Viewer[] {
+    return this.viewersOf(id).filter((v) => !v.paused);
+  }
+
   private allViewers(): Viewer[] {
     return [...this.viewers.values()].flatMap((vs) => [...vs]);
   }
@@ -93,7 +113,7 @@ export class Router {
         const w = windowOf(ev.window);
         const isNew = !this.windows.has(w.id);
         // Viewers from before a reconnect.
-        if (isNew && this.viewers.get(w.id)?.size) this.d.send({ cmd: 'watch', id: w.id, codecs: this.updateCodecs(w.id) });
+        if (isNew && this.activeViewersOf(w.id).length) this.d.send({ cmd: 'watch', id: w.id, codecs: this.updateCodecs(w.id) });
         this.windows.set(w.id, w);
         text = windowEvent('window', w);
         if (isNew && w.transient) {
@@ -142,16 +162,30 @@ export class Router {
         // This hub controls the windows, or views them while another
         // does: every viewer is told.
         this.viewOnly = !ev.control;
+        text = roleEvent(ev.control);
         changed = true;
         targets = this.allViewers();
         break;
       case 'video':
-        // A new stream, which starts with a key frame, or (no codec) the
-        // end of the window's stream.
+        // A stream, announced with each of its key frames, or (no codec)
+        // the end of the window's stream.
         if (ev.video && this.windows.has(ev.video.window)) {
           if (!ev.video.codec) this.video.delete(ev.video.window);
           else this.video.set(ev.video.window, Buffer.from(payload).toString('utf8'));
           targets = this.viewersOf(ev.video.window);
+        }
+        break;
+      case 'caps':
+        if (ev.caps) {
+          this.caps = Buffer.from(payload).toString('utf8');
+          targets = this.allViewers();
+        }
+        break;
+      case 'clipboard':
+        // Never cached across attaches; forwarded only while this hub controls
+        // the display and bounded to MAX_GUI_CLIPBOARD_BYTES.
+        if (ev.clipboard && !this.viewOnly && Buffer.byteLength(ev.clipboard.text, 'utf8') <= MAX_GUI_CLIPBOARD_BYTES) {
+          targets = this.allViewers();
         }
         break;
     }
@@ -176,7 +210,7 @@ export class Router {
     const now = this.d.now();
     const acked = this.acked.get(h.window) ?? 0;
     let delivered = false;
-    for (const v of this.viewersOf(h.window)) {
+    for (const v of this.activeViewersOf(h.window)) {
       if (video && v.needKey && h.enc !== GUIEnc.VideoKey) {
         // Undecodable without the frames it missed.
         this.askKey(h.window, v, now);
@@ -206,11 +240,12 @@ export class Router {
     this.d.send({ cmd: 'keyframe', id });
   }
 
-  /** The video streams every viewer of window id decodes; none while the
-   * machine's windows are sent as pictures. */
+  /** The video streams every active (unpaused) viewer of window id decodes;
+   * none while the machine's windows are sent as pictures. */
   private codecsOf(id: number): string[] {
     if (!this.d.video()) return [];
-    return sharedCodecs(this.viewersOf(id).map((v) => v.codecs));
+    const c = sharedCodecs(this.activeViewersOf(id).map((v) => v.codecs));
+    return this.d.cpuOnly?.() ? c.filter((k) => CPU_CODECS.includes(k)) : c;
   }
 
   /** Records what the viewers of window id decode, and returns it. */
@@ -223,8 +258,8 @@ export class Router {
   /** Tells the agent what the viewers of each window decode where that
    * changed (the setting gui.video changed). */
   videoChanged(): void {
-    for (const [id, vs] of this.viewers) {
-      if (!vs.size) continue;
+    for (const [id] of this.viewers) {
+      if (!this.activeViewersOf(id).length) continue;
       const old = this.codecs.get(id) ?? '';
       const c = this.updateCodecs(id);
       if (this.codecs.get(id) !== old) this.d.send({ cmd: 'codecs', id, codecs: c });
@@ -246,6 +281,7 @@ export class Router {
     this.stopClosing(id);
     v.send(windowEvent('window', w));
     if (this.cursor) v.send(this.cursor);
+    if (this.caps) v.send(this.caps);
     v.send(roleEvent(!this.viewOnly));
     const stream = this.video.get(id);
     if (stream) {
@@ -253,11 +289,11 @@ export class Router {
       v.needKey = true;
     }
     let vs = this.viewers.get(id);
-    const first = !vs?.size;
+    const hadActive = this.activeViewersOf(id).length > 0;
     if (!vs) this.viewers.set(id, (vs = new Set()));
     vs.add(v);
     // The whole window, and a key frame to start decoding with.
-    this.d.send({ cmd: first ? 'watch' : 'refresh', id, codecs: this.updateCodecs(id) });
+    if (!v.paused) this.d.send({ cmd: hadActive ? 'refresh' : 'watch', id, codecs: this.updateCodecs(id) });
     return true;
   }
 
@@ -266,6 +302,14 @@ export class Router {
     const vs = this.viewers.get(id);
     if (!vs?.delete(v)) return;
     if (vs.size > 0) {
+      const active = this.activeViewersOf(id);
+      if (active.length === 0) {
+        if (!v.paused) {
+          this.codecs.delete(id);
+          this.d.send({ cmd: 'unwatch', id });
+        }
+        return;
+      }
       // Those left may decode more.
       const old = this.codecs.get(id) ?? '';
       const c = this.updateCodecs(id);
@@ -314,26 +358,82 @@ export class Router {
         if (v.needKey && this.video.has(id)) this.askKey(id, v, now);
         return;
       }
-      case 'keyframe':
-        // The browser could not decode the stream.
-        if (this.video.has(id)) {
-          v.needKey = true;
-          this.askKey(id, v, now);
-        }
+      case 'keyframe': {
+        // The browser could not decode the stream, or got a frame of a
+        // stream it was not told of: it is told again, and decodes from
+        // the next key frame (which announces the stream too).
+        const stream = this.video.get(id);
+        if (stream) v.send(stream);
+        v.needKey = true;
+        this.askKey(id, v, now);
         return;
+      }
+      case 'pictures': {
+        // The browser cannot decode video (its decoder does not configure
+        // or keeps failing): the window goes as pictures to its viewers.
+        if (!v.codecs.length) return;
+        v.codecs = [];
+        const old = this.codecs.get(id) ?? '';
+        const codecs = this.updateCodecs(id);
+        if (codecs.join(',') !== old && !v.paused) this.d.send({ cmd: 'codecs', id, codecs });
+        return;
+      }
       case 'refresh':
         if (now - v.refreshed >= this.d.timing.refreshEveryMs) {
           v.refreshed = now;
           this.d.send({ cmd: 'refresh', id, codecs: this.updateCodecs(id) });
         }
         return;
+      case 'pause': {
+        if (v.paused) return;
+        v.paused = true;
+        v.sent = [];
+        v.sentBytes = 0;
+        v.stale = true;
+        v.needKey = true;
+        if (this.activeViewersOf(id).length === 0) {
+          this.codecs.delete(id);
+          this.d.send({ cmd: 'unwatch', id });
+        } else {
+          const old = this.codecs.get(id) ?? '';
+          const codecs = this.updateCodecs(id);
+          if (codecs.join(',') !== old) this.d.send({ cmd: 'codecs', id, codecs });
+        }
+        return;
+      }
+      case 'resume': {
+        if (!v.paused) return;
+        const hadActive = this.activeViewersOf(id).length > 0;
+        v.paused = false;
+        v.stale = false;
+        v.needKey = true;
+        const stream = this.video.get(id);
+        if (stream) v.send(stream);
+        const codecs = this.updateCodecs(id);
+        this.d.send({ cmd: hadActive ? 'refresh' : 'watch', id, codecs });
+        return;
+      }
       case 'control':
         // Taken at once from the hub in control, which then views.
         if (input && this.viewOnly) this.d.send({ cmd: 'control', id: 0 });
         return;
     }
     if (INPUT.has(c.cmd) && input && !this.viewOnly) {
-      const { codecs: _, ...rest } = c;
+      if (c.cmd === 'clipboard') {
+        if (typeof c.text !== 'string' || Buffer.byteLength(c.text, 'utf8') > MAX_GUI_CLIPBOARD_BYTES) return;
+        this.d.send({ cmd: 'clipboard', id, text: c.text });
+        return;
+      }
+      if (c.cmd === 'clipboard_request') {
+        this.d.send({ cmd: 'clipboard_request', id });
+        return;
+      }
+      if (c.cmd === 'text') {
+        if (typeof c.text !== 'string' || c.text.length === 0 || Buffer.byteLength(c.text, 'utf8') > MAX_GUI_IME_TEXT_BYTES) return;
+        this.d.send({ cmd: 'text', id, text: c.text, ...(c.mode ? { mode: c.mode } : {}) });
+        return;
+      }
+      const { codecs: _, text: _t, mode: _m, ...rest } = c;
       this.d.send({ ...rest, id });
     }
   }

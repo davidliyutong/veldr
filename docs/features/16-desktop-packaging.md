@@ -1,81 +1,65 @@
 # 16 · Desktop app
 
+The Electron app: the web UI as an installed app on macOS, Windows and Linux, with a hub of its own that it starts and stops. Installers, file locations, Gatekeeper, SmartScreen and development runs are in [deployment](../deployment.md#desktop-app).
+
 ## Context
 
-Desktop users want an app installed with their system's installer and started from the Dock, Start menu or launcher, with a hub of its own and no terminal to keep open. The Electron shell is the browser UI as such an app on macOS, Windows and Linux; VS Code webviews need Chromium and a secure origin with service workers. The agent is POSIX-only, so on Windows the app reaches SSH machines only ([02](02-multi-machine-transport.md)).
+Desktop users want an app their system installs and launches, with no terminal to keep open. VS Code webviews need Chromium and a secure origin with service workers. The machine side is POSIX-only, so on Windows the app reaches SSH machines only ([02](02-multi-machine-transport.md)). Deliberately out of scope: serving browsers (browsers reach a hub run by `veldr`), a local machine or ssh login on Windows, Windows on arm64, universal macOS binaries, automatic updates, and signed Windows and Linux packages.
 
-## Goals / non-goals
+## Decisions
 
-Goals: one shell for macOS (arm64, x64), Windows (x64) and Linux (x64, arm64) with each system's installers and conventions; a hub the app owns, serving only the app's windows; safe renderers; a menu that never takes a key from a terminal; chrome following the hub's theme and language; macOS Full Disk Access; release builds needing no secret; development that cannot touch the daily instance.
+### Electron
 
-Non-goals: a web service (browsers reach a hub run by `veldr`); a local machine or ssh login on Windows; Windows on arm64; universal macOS binaries; automatic updates; signed Windows and Linux packages.
+Tauri and WKWebView were rejected because VS Code webviews need Chromium's service workers.
 
-## Design
+### The hub is a child on stdio, with no listener
 
-Installers, file locations, Gatekeeper, SmartScreen and development runs are in [deployment](../deployment.md#desktop-app). Everything system-dependent is a function of `process.platform` in `desktop/src/platform.ts`, so every system's rules run in the tests anywhere.
+The main process spawns the hub executable (`<slug> desktop`) and speaks a multiplex over its stdio ([42](42-typescript-backend.md), wire in [architecture](../architecture.md#desktop-app)). The app's session intercepts `https://<slug>.localhost` and hands every request that is not a UI file to the hub; WebSockets are MessagePorts the main process brokers. A hub on a loopback port was rejected: any local process could reach it, and the app's requests would need a launch cookie. A custom scheme was rejected because code-server's resources and CacheStorage need https. The origin is a secure context and the same at every launch, which keeps the page's storage and permissions. A request is the app's (`client: 'desktop'`, always `admin`, [08](08-web-access-and-security.md#users-and-authorization)) because the main process hands it over; the windows otherwise use only the HTTP and WebSocket API that paired devices use.
 
-### Building
+### The UI's files
 
-`scripts/desktop.sh` is Stage 2 of the build: it stages this system's Stage 1 hub executable, all 6 machine archives with `SHA256SUMS`, this host's pinned Hub-only native AI runtime (`STAGE1_AI_RUNTIME`, in-repo `dist/ai-runtime[-<plat>]` or `dist/deps/ai-runtime/<plat>`, Stage 1 `ai-runtime` archive, or auto-fetched via `backend/scripts/fetch-deps.ts`, skipped when `SKIP_AI_RUNTIME=1` and `STAGE1_AI_RUNTIME` is unset: code-only `Contents/Helpers/ai-runtime/` with licenses in `Contents/Resources/licenses/ai-runtime/` on macOS to satisfy Apple `codesign`, `resources/ai-runtime/` on Linux and Windows; [43](43-ai-assistant.md)), and the license notices, builds the shell (`desktop/build.mjs`) and runs electron-builder (`desktop/electron-builder.cjs`, whose `beforePack` refuses an incomplete app). The machine archives stay untouched by signing, so the app and the command line deploy identical builds. On macOS the vault's Secure Enclave helper (`desktop/helper/`) is a signed bundle in `Contents/Helpers/` ([30](30-variable-vault.md)). Beside it, `desktop/helper/haptic.m` is built with clang into `haptic.node`, a universal Node-API module in `Contents/Resources/` that the main process loads at the first tick of the trackpad a swipe through the sidebar's tools or the tabs asks for ([27](27-plugins.md)); it declares the few Node-API functions it calls, so no Node headers are needed, and AppKit's `NSHapticFeedbackManager` runs in the app's own process, which is in front while the user swipes.
+The shell carries the built web UI and serves it to every window itself, from `app.asar/ui`; no hub carries the UI. A remote hub's windows get the same files at their own origin, so a hub of another release never decides what this app's pages run ([46](46-remote-mode.md)). Which requests are the shell's is `isShellAsset` of `backend/kernel/ownership.ts`. Without the UI's files the app reports it and does not start; packaging refuses such an app too.
 
-Artifacts: macOS DMG and zip, hardened runtime, ad hoc signed unless Developer ID credentials are given (then notarized); a per-user NSIS setup on Windows; AppImage and deb on Linux, the deb with a desktop entry for folders and an AppArmor profile for Chromium's sandbox on Ubuntu 24.04+. A release builds each installer on its own system; only the macOS packaging step gets the optional signing credentials, and a final job writes `SHA256SUMS`, attests provenance and publishes.
+### Hub lifetime is tied to the shell
 
-### The hub
+A crashed hub restarts with the windows kept, a bounded number of times a minute, after which the app reports it and quits. The hub also stops when its stdin closes, so it never outlives the shell. Quitting asks the hub to stop and kills it after a deadline, never holding up a logout.
 
-The main process spawns the hub executable as a child (`<slug> desktop`) speaking a multiplex over its stdio (`desktop/src/hub.ts`; process model in [42](42-typescript-backend.md), wire in [architecture](../architecture.md#desktop-app)). Nothing listens on TCP: the app's session intercepts `https://<slug>.localhost` and hands each request to the hub with the requesting frame's Origin; WebSockets are MessagePorts the main process brokers. The origin is a secure context and the same at every launch, which keeps the page's storage and permissions. A request is the app's because the main process hands it over; no browser reaches this hub. The app's windows are `admin` whatever the grants ([08](08-web-access-and-security.md#users-and-authorization)). The windows reach their hub only through its HTTP and WebSocket API, the one browsers use.
+### The production instance shares the CLI's home
 
-- A per-launch verify key in the start message lets the shell sign the vault's presence prompts (Touch ID, Windows Hello), whose text comes from the hub, never the page ([30](30-variable-vault.md)).
-- A crashed hub restarts with the windows kept, a bounded number of times a minute; then the app reports it and quits. Quitting asks the hub to stop and kills it after a deadline, never holding up a logout; the hub also stops when its stdin closes, so it never outlives the shell.
-- Production is instance `desktop` (its ssh control directory and Electron profile) in the default namespace ([39](39-nodes.md#namespaces)): on machines it shares the terminals and chats of the default namespace with that namespace's hubs on other hosts, and on its own host it keeps the settings, keybindings, machines list, vault and hub database in `~/.veldr/`, the files of `veldr` run without `--instance`: while one of them runs the other does not start (the hub's lock, [39](39-nodes.md#namespaces)), and the app's failure dialog says so. Development runs are local-only instances (`dev`, or the one `VELDR_DESKTOP_DEV` names, never `desktop`), each with its own namespace and Electron profile ([reference](../reference.md#environment-variables)).
-- On macOS and Linux the hub's PATH gains `~/.local/bin`, Homebrew's and the system directories, since launchers load no shell startup files.
+Production is instance `desktop` in the default namespace ([39](39-nodes.md#namespaces)): it keeps its state in `~/.veldr/`, the files of `veldr` run without `--instance`, so only one of the two runs at a time (the hub's lock), and the failure dialog says so. Development runs never use `desktop`; each is a local-only instance with its own namespace and Electron profile, so development cannot touch the daily instance. On macOS and Linux the hub's PATH gains `~/.local/bin`, Homebrew's and the system directories, since launchers load no shell startup files.
 
-### Windows and menus
+### The page sees every key first
 
-- Closing the main window leaves the app in the Dock on macOS and quits elsewhere. Quitting with unsaved panes lets the page offer **Save All**, **Don't Save**, **Cancel** (`desktop/src/closeGuard.ts`, `web/src/quitGuard.ts`).
-- On macOS the traffic lights sit in the UI's header row (`desktop/src/titlebar.ts`); other windows keep the native frame. Torn-off tabs open in detached windows with their own close guard (`desktop/src/detached.ts`).
-- The shell follows its hub's settings over `/ws` (`desktop/src/follow.ts`): `appearance.theme` and `appearance.language` drive native chrome, `window.zoom` is the only stored zoom, and `window.material` is drawn behind the main and detached windows where the system has it: macOS vibrancy, Windows 11 22H2's acrylic (`desktop/src/material.ts`, [24](24-design-tokens.md#materials)).
-- The menu (`desktop/src/menu.ts`) shows commands with their first single-stroke key and sends a chosen item to the main window's page, or a focused detached window's for its own panes. **The page sees every key first** ([04](04-layout-and-keyboard.md)): macOS registers Cmd keys only, for where the page does not act (text fields, VS Code); Windows and Linux register none, since Ctrl+C, Ctrl+M or Ctrl+Q belong to terminals.
-- The page's bridge (`desktop/src/preload.ts`, `web/src/shell.ts`) carries menu commands, opened folders, close answers, notifications, the badge, Full Disk Access actions, dropped files' paths ([06](06-quick-look-and-files.md)) and the window materials the shell draws on this system. Folders dropped on the Dock icon (macOS) or opened through the desktop entry (Linux) become workspaces (`desktop/src/folders.ts`).
-- Notifications are native, validated and bounded on both sides (`desktop/src/notifications.ts`), else the web Notification API ([07](07-agent-native-workflow.md)).
+Menu items show their key, but terminals own most chords ([04](04-layout-and-keyboard.md)). macOS registers only Cmd keys, for places where the page does not act (text fields, VS Code); Windows and Linux register none, since Ctrl+C, Ctrl+M or Ctrl+Q belong to programs in terminals.
+
+### Switching hubs is all or nothing
+
+Switching the main window to another hub closes the detached windows, so the shell asks each page with unsaved panes in turn; a cancel or failed save in any of them cancels the whole switch and every window stays as it was.
+
+### Linux: AppImage and deb
+
+On Ubuntu 24.04+ AppArmor keeps Chromium's sandbox from starting in an AppImage, so a deb (which installs the AppArmor profile) ships beside it. `--no-sandbox` was rejected: it would turn off the renderer sandbox for everything the hub serves.
 
 ### Full Disk Access (macOS)
 
-The user grants Full Disk Access in System Settings to the process macOS holds responsible, which children inherit. The hub is the app's child and starts the local node, which starts code-server, so files and VS Code access files as **the app**. Terminals access them as **herdr-core**, a launchd job whose holders disclaim inherited responsibility, so `~/.veldr[-<instance>]/hosts/<host>/hc/herdr-core` needs the grant too.
+macOS grants Full Disk Access to the process it holds responsible, which children inherit. Files and VS Code reach the disk through the hub, the app's child, and so as **the app**. Terminals reach it as their terminal core's program, which disclaims inherited responsibility ([21](21-terminal-core.md)): each terminal's `pty-holder` at its fixed path per host, or herdr-core's executable where it still runs; that file needs the grant too. Running the terminal core as the app's child was rejected: its programs disclaim responsibility anyway, and terminals must outlive the app. **Quit and Reopen** relaunches through Launch Services so the new app is its own responsible process; `app.relaunch()` would make it the old app's child. An ad hoc signature ties a grant to one build; a Developer ID keeps it across updates.
 
-The Terminal settings' **Permissions** row (`web/src/fullDiskAccess.ts`, `desktop/src/privacy.ts`) shows both: `GET /api/m/{id}/privacy` opens and closes a folder only Full Disk Access opens, in the agent and through the terminal core (`backend/machine/privacy.ts`), reading nothing. Its buttons open System Settings, reveal herdr-core in Finder and offer **Restart Terminal Service…** or **Quit and Reopen…**, which relaunches through Launch Services so the new app is its own responsible process. An ad hoc signature ties a grant to one build; a Developer ID keeps it across updates.
+### Release builds need no secret
 
-## Alternatives considered
+Each installer builds on its own system; only the macOS packaging step gets the optional signing credentials (ad hoc signing without them). The machine archives the app carries stay untouched by signing, so the app and the command line deploy identical machine builds.
 
-| Option | Why not |
-| --- | --- |
-| Tauri/WKWebView | VS Code webviews require Chromium's service workers. |
-| The hub on a loopback port | Any local process could reach it, and the app's requests would need a launch cookie. |
-| A custom scheme for the app's origin | code-server's resources and CacheStorage need https. |
-| Menu keys on Windows and Linux | Ctrl+C, Ctrl+M, Ctrl+Q are programs' keys in terminals. |
-| Only an AppImage on Linux | AppArmor blocks its sandbox on Ubuntu 24.04+. |
-| `--no-sandbox` | Turns off the renderer sandbox for everything the hub serves. |
-| The terminal core as the app's child | herdr-core's holders disclaim responsibility anyway, and terminals must outlive the app. |
-| `app.relaunch()` for **Quit and Reopen…** | The new app would be the old one's child, not responsible for itself. |
+## Invariants
 
-## Failure modes
-
-- **The hub cannot start or keeps crashing**: a localized dialog with its log's tail, and the app quits.
-- **Electron crashes**: the hub stops as its stdin closes ([10](10-remote-resource-lifecycle.md)).
-- **Windows**: the local machine shows `local_unsupported`; an SSH machine needing a password, passphrase or host key shows `auth_required` with what to run once.
-- **Linux**: an AppImage needs FUSE 2 and cannot sandbox on Ubuntu 24.04+; notifications need a daemon.
-- **A rebuilt ad hoc app** reads Full Disk Access **Not granted** until re-added.
+- Everything system-dependent is a function of `process.platform` in `desktop/src/platform.ts`, so every system's rules run in the tests on any host.
+- The bridge's preload goes only to the main and detached tab windows and accepts messages only from their top frames on the app's origin.
 
 ## Security
 
 Following [Electron's security guidance](https://www.electronjs.org/docs/latest/tutorial/security) within [SECURITY.md](../../SECURITY.md)'s trust boundaries:
 
-- No Node integration; sandbox, context isolation and web security in every renderer.
-- Only the main and detached tab windows have the shell's preload, which accepts messages only from their top frames on the app's origin and checks their shape; browser-pane webviews get none, in a sandboxed partition of their own (`desktop/src/policy.ts`, [32](32-browser-and-ports.md)).
-- Navigation stays on the app's origin; external links only credential-free HTTP(S); permissions limited to notifications, clipboard, File System Access, local fonts, and audio-only microphone access (`media`) strictly for the top-level app shell frame (excluding `/m/*` subpaths, video, subframes and browser guests; backed on macOS by `desktop/entitlements.mac.plist` with `com.apple.security.device.audio-input` and `systemPreferences.askForMediaAccess('microphone')`, [43](43-ai-assistant.md)).
-- Neither shell nor hub listens on anything; Full Disk Access actions carry nothing from the page; release builds get no secret but the macOS signing credentials.
-
-## Testing
-
-- `desktop/src/*.test.ts` (fake Electron, no network): the hub's lifecycle and channels, per-system menus and keys, the bridge, policies, close guards, notifications, the vault's prompts.
-- `web/src/__tests__/` (`quitGuard`, `desktop`, `zoom`, `drop`, `fullDiskAccess`); `backend/machine/housekeeping.test.ts` (privacy probes).
-- CI packages the unpacked app on Ubuntu, macOS and Windows; `e2e/tests/desktop.spec.ts` runs the unpackaged app on an isolated instance (no TCP listener, a terminal, an ssh login, a hub restart, a VS Code window).
+- No Node integration; sandbox, context isolation and web security in every renderer. Browser-pane webviews get no preload, in a sandboxed partition of their own ([32](32-browser-and-ports.md)).
+- Navigation stays on the app's origin; external links open only credential-free HTTP(S). Permissions are limited to notifications, clipboard, File System Access, local fonts, and audio-only microphone capture for the app's top frame ([43](43-ai-assistant.md)).
+- The UI's files go only to a page of the window's own origin or a navigation the shell starts; a path names a file only when it resolves to a regular file below the UI's root.
+- The shell listens on nothing, and the hub on nothing until an administrator publishes it ([46](46-remote-mode.md#publishing-a-hub-both-hosts)), on the same code path as `veldr serve`. Devices that reach it then are paired devices bound by their users' grants; only the app's windows are `client: 'desktop'`.
+- Full Disk Access actions carry nothing from the page, and the shell signs the vault's presence proofs with a per-launch key only after the system's prompt (Touch ID, Windows Hello), whose text comes from the hub, never the page ([30](30-variable-vault.md)).
+- Packaged builds refuse the remote-debugging switches and ignore the development overrides; unpackaged development builds bind the debugging port to loopback only.

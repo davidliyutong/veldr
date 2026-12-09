@@ -4,13 +4,18 @@
 // timeline, with jump-to-item navigation and one-click termination.
 
 import { useEffect, useState } from 'react';
-import { Activity, Bot, ChevronRight, Cpu, LoaderCircle, SquareTerminal, Workflow, X } from 'lucide-react';
+import { Activity, Bot, ChevronRight, Cpu, SquareTerminal, Workflow, X } from 'lucide-react';
 import { t } from '../i18n';
+import { Spinner } from '../ui/Spinner';
 import { commandOf, formatTokens, inputText } from './format';
 import { isSubagent, subagentType } from './items';
 import { itemById, taskMeta, toolItemId, type Conversation } from './model';
 import { formatDuration, TaskStopButton } from './parts';
 import type { BackgroundTask } from './source';
+import { usePersistentState } from '../lib/persistentState';
+import { openMenu, type MenuEntry } from '../contextMenu';
+import { copyWithFeedback } from '../ui/toast';
+import { conversationHost } from './host';
 
 /** An active task shown in BackgroundTasksBar, enriched with timeline data. */
 export interface ActiveTaskEntry extends BackgroundTask {
@@ -119,7 +124,8 @@ export function BackgroundTasksBar({
   onJumpToItem,
   hasItem,
 }: BackgroundTasksBarProps) {
-  const [open, setOpen] = useState(true);
+  // Folded or not as the user left it, in every chat and after a reload.
+  const [open, setOpen] = usePersistentState('chat.tasksOpen', true);
   /** The last stop that failed: its task, and why. */
   const [failure, setFailure] = useState<{ task: string; message: string }>();
   /** Tasks the user removed from the list after their stop failed (one the
@@ -142,7 +148,7 @@ export function BackgroundTasksBar({
     <div className="conv-tasks" role="region" aria-label={t('conversation.tasks.label')}>
       <button type="button" className="conv-tasks-head" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
         <ChevronRight className="conv-chevron" aria-hidden />
-        <LoaderCircle className="conv-tasks-spin conv-spin" aria-hidden />
+        <Spinner className="conv-tasks-spin" />
         <span className="conv-tasks-count">{heading}</span>
         {!open && (
           <span className="conv-tasks-preview ellipsis">
@@ -181,7 +187,23 @@ export function BackgroundTasksBar({
             const canJump = !!itemId && !!onJumpToItem && (!hasItem || hasItem(itemId));
             const stoppable = !viewOnly && canStop && !!onStopTask && task.stoppable !== false;
             return (
-              <li key={task.id} className="conv-task-row" data-task={task.id} data-kind={task.kind}>
+              <li
+                key={task.id}
+                className="conv-task-row"
+                data-task={task.id}
+                data-kind={task.kind}
+                onContextMenu={(e) => {
+                  // Where the client draws menus of its own: what identifies it, copied.
+                  if (!conversationHost.transcriptMenu) return;
+                  const entries: MenuEntry[] = [];
+                  if (task.command)
+                    entries.push({ label: t('conversation.menu.copyCommand'), run: () => void copyWithFeedback(task.command!) });
+                  if (task.pid !== undefined)
+                    entries.push({ label: t('conversation.task.copyPid'), run: () => void copyWithFeedback(String(task.pid)) });
+                  if (canJump) entries.push({ label: t('conversation.task.menuJump'), run: () => onJumpToItem!(itemId!) });
+                  openMenu(e, entries);
+                }}
+              >
                 <Icon className="conv-task-icon" aria-hidden />
                 {canJump ? (
                   <button

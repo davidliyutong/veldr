@@ -21,18 +21,15 @@
 //   GET    /api/p/ai/speech/ws           — realtime 16 kHz PCM speech dictation WebSocket
 //
 // Security invariants:
-//   - All routes inherit Host/Origin, proxy-secret and plugin_disabled guards.
-//   - A viewer (a user below operate) is refused write/edit-adjacent
-//     operations (commit, complete, polish, model install/remove, speech/ws,
-//     cache clear) while allowed bounded explain, translate and
-//     zero-mutation review queries.
+//   - All routes inherit the Host/Origin and plugin_disabled guards; a
+//     viewer reaches none of them (the ai category needs operate,
+//     kernel/access/types.ts VIEW_OPERATIONS).
 //   - Audit and runtime logs record ONLY metadata (task, provider, model,
 //     duration, cached count and outcome/error code) — never prompts, source
 //     code, responses or API keys.
 import { randomUUID } from 'node:crypto';
 import { estimateAiCostMicros } from '#shared/pricing/index.ts';
-import { atLeast } from '#kernel/access/index.ts';
-import { ProviderFail } from '#features/providers/errors.ts';
+import { ProviderFail, type ProviderInfo } from '#features/providers/errors.ts';
 import { parsePurpose } from '#features/providers/purpose.ts';
 import type { Registry } from '#features/providers/registry.ts';
 import { isApiEntry, type Entry } from '#features/providers/types.ts';
@@ -57,22 +54,36 @@ import {
   type TaskAvailability,
   type TextRunResponse,
 } from './protocol.ts';
-import { buildCommitPrompt, buildExplainPrompt, buildPolishPrompt, buildTranslatePrompt } from './prompts.ts';
+import {
+  buildCommitPrompt,
+  buildExplainPrompt,
+  buildPolishPrompt,
+  buildTranslatePrompt,
+  generatePromptNonce,
+  sanitizeTranslateOutput,
+  stripThinkingBlocks,
+} from './prompts.ts';
 import { modelById, type CatalogModel } from './models/catalog.ts';
 import type { ModelManager } from './models/manager.ts';
 import type { LlamaWorkerManager } from './native/llama.ts';
 import type { RuntimeInstallStatus } from './native/runtime-manager.ts';
 import type { SpeechModels, SpeechWorkerManager } from './native/speech.ts';
-import { SUBSCRIPTION_KINDS, type SubscriptionRunner, type SubscriptionStatus } from './providers/subscription.ts';
+import {
+  DEFAULT_SUBSCRIPTION_ISOLATION,
+  SUBSCRIPTION_KINDS,
+  type SubscriptionIsolation,
+  type SubscriptionRunner,
+  type SubscriptionStatus,
+} from './providers/subscription.ts';
 import type { GenerateRequest, GenerateResult } from './providers/types.ts';
-import { AI_TEXT_TASKS, taskPurpose, type AiTextTask } from './settings.ts';
+import { AI_TEXT_TASKS, commitSettings, taskPurpose, type AiTextTask } from './settings.ts';
 import { completeStats, CompletionLog, latencyBucket, speechStats } from './stats.ts';
 import { HABITS_PER_USER, HABITS_TTL_DAYS, utcDay, type AiPersistence } from './store.ts';
-import { collectStagedDiff } from './tasks/commit.ts';
+import { collectRecentSubjects, collectStagedDiff } from './tasks/commit.ts';
 
-/** Whose dictation habits a request reads and adds to: the user an
- * authenticating proxy names, "" for requests that name none (the desktop
- * app, a hub on loopback). */
+/** Whose dictation habits a request reads and adds to: the user of the
+ * paired device it came from (its hublink session), "" for the desktop
+ * app's own windows, which name none. */
 const habitsUser = (who: Who | undefined): string => who?.user ?? '';
 
 /** Per-user + per-editor FIM lane key so one user can never cancel another
@@ -110,9 +121,6 @@ export interface ReviewExecContext {
   /** The registry entry's id. */
   provider: string;
   model: string;
-  /** The request's user is a viewer (below operate): the review cache is
-   * read without being touched and not written. */
-  readOnly: boolean;
   signal: AbortSignal;
   generate: (req: GenerateRequest) => Promise<GenerateResult>;
 }
@@ -121,6 +129,7 @@ export interface ReviewExecContext {
 interface Exec {
   provider: string;
   providerType: Entry['type'];
+  isolation?: SubscriptionIsolation;
   model: string;
   /** What it sends leaves this computer. */
   cloud: boolean;
@@ -130,14 +139,29 @@ interface Exec {
   lane: ConcurrencyLane;
 }
 
-type Resolved = { ok: true; exec: Exec } | { ok: false; fail: Fail; provider: string; providerType?: Entry['type']; model: string };
+type Resolved =
+  | { ok: true; exec: Exec }
+  | { ok: false; fail: Fail; provider: string; providerType?: Entry['type']; isolation?: SubscriptionIsolation; model: string };
 
 /** The stop strings of a completion: the end of the model's own text,
  * three newlines, and the line's end unless it may go on. */
 const FIM_STOPS = ['<|endoftext|>', '<|file_sep|>', '<|fim_pad|>', '<|repo_name|>', '\n\n\n'];
 
-const pricingOf = (e: Entry): string =>
-  e.type === 'openai' ? 'openai' : e.type === 'anthropic' ? 'anthropic' : e.type === 'agent' ? `sub_${e.kind}` : '';
+function pricingOf(e: Entry): string {
+  if (e.type === 'openai') return 'openai';
+  if (e.type === 'anthropic') return 'anthropic';
+  if (e.type === 'gemini') return 'gemini';
+  if (e.type === 'agent') return `sub_${e.kind}`;
+  if (e.type === 'openai-compatible') {
+    const where = `${e.baseUrl} ${e.name}`.toLowerCase();
+    if (where.includes('generativelanguage.googleapis.com') || where.includes('gemini')) return 'gemini';
+    if (where.includes('moonshot') || where.includes('kimi')) return 'kimi';
+    if (where.includes('x.ai') || where.includes('grok')) return 'grok';
+    if (where.includes('api.openai.com')) return 'openai';
+    if (where.includes('api.anthropic.com')) return 'anthropic';
+  }
+  return '';
+}
 
 export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void {
   const cloudLane = new ConcurrencyLane(deps.limits.maxCloudConcurrent);
@@ -154,6 +178,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
         map.set(kind, {
           kind,
           supportedPlatform: !win,
+          isolation: DEFAULT_SUBSCRIPTION_ISOLATION[kind],
           verified: false,
           available: false,
           reason: win ? 'unsupported_os' : 'isolation_unverified',
@@ -166,11 +191,35 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     return map;
   }
 
-  const failed = (code: string, status: number, e: { id?: string; type?: Entry['type'] } | undefined, model: string): Resolved => ({
+  /** The entry and model a purpose's resolution names. */
+  const infoOf = (d: { provider?: string; model?: string }): ProviderInfo => ({
+    ...(d.provider ? { id: d.provider } : {}),
+    ...(d.model ? { model: d.model } : {}),
+  });
+
+  /** A subscription's failure as a provider's, naming its entry and model
+   * (its code, message and what the agent said kept). */
+  const ofEntry =
+    (info: ProviderInfo) =>
+    (e: unknown): never => {
+      if (e instanceof Fail && !(e instanceof ProviderFail))
+        throw new ProviderFail(e.code, e.status, info, { message: e.message, detail: e.detail });
+      throw e;
+    };
+
+  const failed = (
+    code: string,
+    status: number,
+    e: { id?: string; type?: Entry['type'] } | undefined,
+    model: string,
+    detail?: string,
+    isolation?: SubscriptionIsolation,
+  ): Resolved => ({
     ok: false,
-    fail: new ProviderFail(code, status, { ...(e?.id ? { provider: e.id } : {}), ...(model ? { model } : {}) }, code),
+    fail: new ProviderFail(code, status, { ...(e?.id ? { id: e.id } : {}), ...(model ? { model } : {}) }, detail ? { detail } : {}),
     provider: e?.id ?? '',
     providerType: e?.type,
+    ...(isolation ? { isolation } : {}),
     model,
   });
 
@@ -184,15 +233,22 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     return { spec, path: file.path, version: file.version };
   }
 
-  async function resolveText(task: AiTextTask, signal: AbortSignal): Promise<Resolved> {
+  async function resolveText(
+    task: AiTextTask,
+    signal: AbortSignal,
+    getSubs: (sig: AbortSignal) => Promise<Map<string, SubscriptionStatus>> = subscriptionStatuses,
+  ): Promise<Resolved> {
     const r = await deps.registry.resolve(taskPurpose(task));
     if (!r.ok) {
       const e = r.detail.provider ? deps.registry.get(r.detail.provider) : undefined;
+      const isolation =
+        e?.type === 'agent' ? (deps.subscriptions?.isolation?.(e.kind) ?? DEFAULT_SUBSCRIPTION_ISOLATION[e.kind]) : undefined;
       return {
         ok: false,
-        fail: new ProviderFail(r.code, r.status, r.detail, r.code),
+        fail: new ProviderFail(r.code, r.status, infoOf(r.detail)),
         provider: r.detail.provider ?? '',
         providerType: e?.type,
+        ...(isolation ? { isolation } : {}),
         model: r.detail.model ?? '',
       };
     }
@@ -203,9 +259,27 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     }
     if (e.type === 'agent') {
       const runner = deps.subscriptions;
-      const st = (await subscriptionStatuses(signal)).get(e.kind);
-      if (!runner || !st?.available) return failed(st?.reason ?? 'provider_unavailable', 503, e, r.model);
-      return { ok: true, exec: { ...base, cloud: true, lane: subLane, invoke: (req) => runner.run({ ...req, kind: e.kind }) } };
+      const st = (await getSubs(signal)).get(e.kind);
+      const isolation = st?.isolation ?? runner?.isolation?.(e.kind) ?? DEFAULT_SUBSCRIPTION_ISOLATION[e.kind];
+      if (!runner || !st?.available) {
+        const detail =
+          st?.detail ??
+          (st?.reason === 'version_unsupported' && st.minVersion
+            ? `detected=${st.version ?? 'unknown'} required>=${st.minVersion}`
+            : undefined);
+        return failed(st?.reason ?? 'provider_unavailable', 503, e, r.model, detail, isolation);
+      }
+      const info: ProviderInfo = { id: e.id, ...(r.model ? { model: r.model } : {}) };
+      return {
+        ok: true,
+        exec: {
+          ...base,
+          isolation,
+          cloud: true,
+          lane: subLane,
+          invoke: (req) => runner.run({ ...req, kind: e.kind }).catch(ofEntry(info)),
+        },
+      };
     }
     const m = localModel(r.model, 'text');
     if (typeof m === 'string') return failed(m, m === 'model_unavailable' ? 400 : 503, e, r.model);
@@ -216,14 +290,26 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
   }
 
   /** The readiness of a task as /status reports it. */
-  async function taskStatus(task: AiTextTask, signal: AbortSignal): Promise<TaskAvailability> {
-    const r = await resolveText(task, signal);
+  async function taskStatus(
+    task: AiTextTask,
+    signal: AbortSignal,
+    getSubs: (sig: AbortSignal) => Promise<Map<string, SubscriptionStatus>>,
+  ): Promise<TaskAvailability> {
+    const r = await resolveText(task, signal, getSubs);
     if (r.ok)
-      return { ready: true, provider: r.exec.provider, providerType: r.exec.providerType, model: r.exec.model, cloud: r.exec.cloud };
+      return {
+        ready: true,
+        provider: r.exec.provider,
+        providerType: r.exec.providerType,
+        ...(r.exec.isolation ? { isolation: r.exec.isolation } : {}),
+        model: r.exec.model,
+        cloud: r.exec.cloud,
+      };
     return {
       ready: false,
       provider: r.provider,
       ...(r.providerType ? { providerType: r.providerType } : {}),
+      ...(r.isolation ? { isolation: r.isolation } : {}),
       model: r.model,
       reason: r.fail.code,
       cloud: r.providerType !== undefined && r.providerType !== 'local',
@@ -236,13 +322,13 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     | { ok: false; fail: Fail; entry?: Entry; model: string }
   > {
     const r = await deps.registry.resolve(taskPurpose('complete'));
-    if (!r.ok) return { ok: false, fail: new ProviderFail(r.code, r.status, r.detail, r.code), model: r.detail.model ?? '' };
+    if (!r.ok) return { ok: false, fail: new ProviderFail(r.code, r.status, infoOf(r.detail)), model: r.detail.model ?? '' };
     if (r.entry.type === 'local') {
       const m = localModel(r.model, 'fim');
       if (typeof m === 'string')
         return {
           ok: false,
-          fail: new ProviderFail(m, m === 'model_unavailable' ? 400 : 503, { provider: r.entry.id, model: r.model }, m),
+          fail: new ProviderFail(m, m === 'model_unavailable' ? 400 : 503, { id: r.entry.id, model: r.model }),
           entry: r.entry,
           model: r.model,
         };
@@ -251,7 +337,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     if (!isApiEntry(r.entry))
       return {
         ok: false,
-        fail: new ProviderFail('model_unavailable', 400, { provider: r.entry.id, model: r.model }),
+        fail: new ProviderFail('model_unavailable', 400, { id: r.entry.id, model: r.model }),
         entry: r.entry,
         model: r.model,
       };
@@ -279,12 +365,16 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
   }
 
   ctx.api.get('/status', async (c) => {
-    const ts = linkTaskSignal(c.req.raw.signal, deps.hubSignal(), 5_000);
+    const ts = linkTaskSignal(c.req.raw.signal, deps.hubSignal(), 10_000);
     try {
       const cache = await deps.store.cacheSummary(deps.now());
       const tasks = {} as Record<AiTaskKind, TaskAvailability>;
+      // Deduplicate subscription probe() within a single /status request even
+      // when multiple tasks use agent providers.
+      let subPromise: Promise<Map<string, SubscriptionStatus>> | undefined;
+      const getSubs = (sig: AbortSignal) => (subPromise ??= subscriptionStatuses(sig));
       for (const task of AI_TEXT_TASKS) {
-        const st = await taskStatus(task, ts.signal);
+        const st = await taskStatus(task, ts.signal, getSubs);
         tasks[task] = task === 'review' && !deps.runReview ? { ...st, ready: false, reason: 'not_implemented' } : st;
       }
       const fim = await resolveComplete();
@@ -382,8 +472,8 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
   });
 
   // The user's last dictations (what was heard, what they kept), which
-  // polishing learns their habits from: one list per user the
-  // authenticating proxy names, one for requests that name none.
+  // polishing learns their habits from: one list per user of a paired
+  // device, one for the desktop app's own windows.
   ctx.api.get('/dictation/habits', async (c) => {
     c.header('Cache-Control', 'no-store');
     return c.json({
@@ -395,12 +485,25 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
 
   ctx.api.post('/dictation/habits', ctx.writable, jsonBody(habitSchema, { limit: 32 << 10 }), async (c) => {
     await deps.store.addHabit(habitsUser(c.var.who), c.req.valid('json'), deps.now());
+    ctx.broadcast({ type: 'habits_changed' });
     return c.json({ ok: true });
   });
 
   ctx.api.delete('/dictation/habits', ctx.mutating('habits_clear'), async (c) => {
     const removed = await deps.store.clearHabits(habitsUser(c.var.who));
     c.var.audit.removed = removed;
+    ctx.broadcast({ type: 'habits_changed' });
+    c.header('Cache-Control', 'no-store');
+    return c.json({ removed });
+  });
+
+  // One of them, by the id the list gave; another user's is not there.
+  ctx.api.delete('/dictation/habits/:id', ctx.mutating('habits_delete'), async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isSafeInteger(id) || id < 1) throw new Fail('bad_request', 400, 'id: a dictation habit');
+    const removed = await deps.store.deleteHabit(habitsUser(c.var.who), id);
+    c.var.audit.removed = removed ? 1 : 0;
+    if (removed) ctx.broadcast({ type: 'habits_changed' });
     c.header('Cache-Control', 'no-store');
     return c.json({ removed });
   });
@@ -415,21 +518,19 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
 
   ctx.api.post('/run', jsonBody(runRequestSchema, { limit: MAX_RUN_BODY_BYTES }), async (c) => {
     const body = c.req.valid('json');
-    // A viewer is refused write/edit-adjacent tasks (commit, complete,
-    // polish) while permitted bounded explain, translate and review queries,
-    // which mutate no review cache.
-    const viewer = !atLeast(c.var.level, 'operate');
-    if (viewer && (body.task === 'commit' || body.task === 'complete' || body.task === 'polish')) {
-      throw forbidden();
-    }
+    // A viewer reaches no AI route (the ai category needs operate,
+    // kernel/access/types.ts VIEW_OPERATIONS). A commit message reads the
+    // machine's staged diff and history: only for whoever may read its
+    // repositories there, whatever the AI plugin's grant.
     checkRunPayloadBounds(body);
+    if (body.task === 'commit' && !ctx.caller(c).machineLevel(body.machine, 'git', 'git')) throw forbidden();
 
     // Pure cache-hydration lookups for review never invoke a provider, never
     // occupy a concurrency slot, never emit ai.run audit rows, and never inflate
     // ai_usage_daily request counts.
     if (body.task === 'review' && body.cacheOnly) {
       const chosen = parsePurpose(deps.registry.purposeValue(taskPurpose('review')));
-      if (!chosen) throw new ProviderFail('not_configured', 400, {}, 'no model chosen for review');
+      if (!chosen) throw new ProviderFail('not_configured', 400, {}, { message: 'no model chosen for review' });
       if (!deps.runReview) throw new Fail('provider_unavailable', 503, 'Git review is not enabled in this build');
       const { provider, model } = chosen;
       const ts = linkTaskSignal(c.req.raw.signal, deps.hubSignal(), deps.limits.timeoutMs.review);
@@ -437,7 +538,6 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
         const res = await deps.runReview(body, {
           provider,
           model,
-          readOnly: viewer,
           signal: ts.signal,
           generate: async () => {
             throw new Fail('internal', 500, 'cacheOnly review cannot invoke provider');
@@ -484,7 +584,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
                 .warmFim(fim.local.path, deps.hubSignal() ?? AbortSignal.timeout(120_000))
                 .catch((e) => ctx.logger(`ai: loading the completion model: ${(e as Error).message}`));
             }
-            throw new ProviderFail('warming', 503, { provider: fim.entry.id, model: fim.model }, 'loading the completion model');
+            throw new ProviderFail('warming', 503, { id: fim.entry.id, model: fim.model }, { message: 'loading the completion model' });
           }
           auditModel = `${fim.model}@${fim.local.version}`;
           const out = await deps.llama.completeFim({
@@ -572,7 +672,6 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
           const res = await deps.runReview(body, {
             provider,
             model: exec.model,
-            readOnly: viewer,
             signal: ts.signal,
             generate: async (gReq) => {
               const g = await invoke(gReq);
@@ -583,6 +682,9 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
             },
           });
           cacheHits = res.items.filter((i) => i.status === 'cached').length;
+          if (!body.cacheOnly && res.items.some((i) => i.status === 'ok' && i.summary)) {
+            ctx.broadcast({ type: 'cache_changed', scope: 'file' });
+          }
           if (res.items.length > 0 && res.items.every((i) => i.status === 'error')) {
             outcome = 'error';
             errorCode = res.items[0]?.reason ?? 'provider_error';
@@ -602,18 +704,29 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
         let user: string;
         let truncated: boolean | undefined;
         let stagedFiles: number | undefined;
+        let translateNonce: string | undefined;
 
         if (body.task === 'commit') {
           const m = ctx.machines.get(body.machine);
           if (!m) throw unknownMachine();
           if (m.state().status !== 'ready') throw offline();
-          const staged = await collectStagedDiff(ctx, m, body.repo, ts.signal);
+          // The settings (ai.commit.*): the format, the user's
+          // instructions, the language (else the interface's), the recent
+          // commits shown and how much of the staged diff is sent.
+          const cs = commitSettings(ctx.settings);
+          const [staged, history] = await Promise.all([
+            collectStagedDiff(ctx, m, body.repo, ts.signal, { maxDiffBytes: cs.maxDiffBytes }),
+            collectRecentSubjects(ctx, m, body.repo, cs.historyCommits, ts.signal),
+          ]);
           const prompt = buildCommitPrompt({
             branch: staged.branch,
             diff: staged.diff,
             statSummary: staged.statSummary,
             truncated: staged.truncated,
-            language: body.language,
+            language: cs.language || body.language,
+            format: cs.format,
+            instructions: cs.instructions,
+            history,
           });
           system = prompt.system;
           user = prompt.user;
@@ -624,7 +737,8 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
           system = prompt.system;
           user = prompt.user;
         } else if (body.task === 'translate') {
-          const prompt = buildTranslatePrompt(body);
+          translateNonce = generatePromptNonce();
+          const prompt = buildTranslatePrompt(body, translateNonce);
           system = prompt.system;
           user = prompt.user;
         } else {
@@ -642,6 +756,13 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
           signal: ts.signal,
         });
 
+        const text =
+          body.task === 'translate'
+            ? sanitizeTranslateOutput(gen.text, translateNonce)
+            : body.task === 'polish'
+              ? stripThinkingBlocks(gen.text)
+              : gen.text;
+
         inputTokens = gen.inputTokens ?? 0;
         outputTokens = gen.outputTokens ?? 0;
         auditModel = gen.model || exec.model;
@@ -651,7 +772,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
           task: body.task,
           provider,
           model: auditModel,
-          text: gen.text,
+          text,
           ...(truncated ? { truncated } : {}),
           ...(stagedFiles !== undefined ? { stagedFiles } : {}),
           ...(inputTokens > 0 || outputTokens > 0 ? { usage: { inputTokens, outputTokens } } : {}),
@@ -740,6 +861,8 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     // A repository's cached explanations per file (only the given paths).
     const q = cacheFilesQuerySchema.safeParse({ machine, repo, paths });
     if (!q.success) throw new Fail('bad_request', 400, 'machine and repo are required; path is repeated at most 64 times');
+    // Explanations of a machine's files: only for whoever may read its repositories.
+    if (!ctx.caller(c).machineLevel(q.data.machine, 'git', 'git')) throw forbidden();
     const [summary, listing] = await Promise.all([
       deps.store.cacheSummary(deps.now()),
       deps.store.cacheFiles(q.data.machine, q.data.repo, q.data.paths, deps.now()),
@@ -760,6 +883,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     }
     deps.onCacheCleared?.(req);
     const removed = await deps.store.clearCache(req);
+    ctx.broadcast({ type: 'cache_changed', scope: req.scope });
     c.var.audit.scope = req.scope;
     c.var.audit.removed = removed;
     c.header('Cache-Control', 'no-store');
@@ -821,7 +945,7 @@ export function registerAiRoutes(ctx: FeatureContext, deps: AiRoutesDeps): void 
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
     const ready = speechReady();
     if (!ready.ok && (ready.code === 'not_configured' || ready.code === 'provider_missing' || ready.code === 'provider_disabled')) {
-      throw new ProviderFail(ready.code, 400, {}, 'dictation is not set up');
+      throw new ProviderFail(ready.code, 400, {}, { message: 'dictation is not set up' });
     }
     const who = c.var.who;
     const speechModels = resolveSpeechModels();

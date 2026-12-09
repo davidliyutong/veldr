@@ -112,6 +112,8 @@ interface DictationState {
   finish(): Promise<void>;
   /** Esc: it ends now; what was heard and not added yet is dropped. */
   cancel(): void;
+  /** Reopens the paused HUD with previously discarded buffer text on target. */
+  restore(target: DictationTargetInfo, text: string): void;
   /** Ends the session of target (it went away). */
   endIfTarget(target: { kind: DictationTargetKind; id: string }): void;
   setBuffer(text: string): void;
@@ -129,9 +131,8 @@ let speechSeq = 0;
 /** Utterances are added one after another, in the order heard. */
 let chain: Promise<void> = Promise.resolve();
 let polishAbort: AbortController | undefined;
-let silenceTimer: ReturnType<typeof setInterval> | undefined;
+let silenceTimer: ReturnType<typeof setTimeout> | undefined;
 let rotateTimer: ReturnType<typeof setTimeout> | undefined;
-let lastSpeechAt = 0;
 let speechDeps: SpeechClientDeps | undefined;
 /** Chats whose session ended, waiting for their message to be sent. */
 const waitingChats = new Map<string, { before: string; raws: string[]; until: number }>();
@@ -356,7 +357,7 @@ async function addUtterance(sess: Session, raw: string): Promise<void> {
 function heard(sess: Session, text: string): void {
   const raw = text.trim();
   if (!raw || session !== sess) return;
-  lastSpeechAt = Date.now();
+  resetSilenceTimer();
   useDictation.setState((s) => ({ working: s.working + 1 }));
   chain = chain
     .then(() => addUtterance(sess, raw))
@@ -365,24 +366,30 @@ function heard(sess: Session, text: string): void {
 }
 
 function stopTimers(): void {
-  if (silenceTimer !== undefined) clearInterval(silenceTimer);
+  if (silenceTimer !== undefined) clearTimeout(silenceTimer);
   if (rotateTimer !== undefined) clearTimeout(rotateTimer);
   silenceTimer = undefined;
   rotateTimer = undefined;
 }
 
-function startTimers(): void {
-  stopTimers();
-  silenceTimer = setInterval(() => {
+function resetSilenceTimer(): void {
+  if (!speech) return;
+  if (silenceTimer !== undefined) clearTimeout(silenceTimer);
+  silenceTimer = setTimeout(() => {
+    silenceTimer = undefined;
     if (!speech || useDictation.getState().phase !== 'listening') return;
-    if (Date.now() - lastSpeechAt < SILENCE_PAUSE_MS) return;
     void useDictation
       .getState()
       .pause()
       .then(() => {
         if (session && useDictation.getState().phase === 'paused') useDictation.setState({ autoPaused: true });
       });
-  }, 5_000);
+  }, SILENCE_PAUSE_MS);
+}
+
+function startTimers(): void {
+  stopTimers();
+  resetSilenceTimer();
   rotateTimer = setTimeout(() => {
     const s = speech;
     if (!s || !session) return;
@@ -399,7 +406,6 @@ async function listen(again = false): Promise<void> {
   if (!sess) return;
   const seq = ++speechSeq;
   if (!again) useDictation.setState({ phase: 'connecting', autoPaused: false, error: undefined, rms: 0 });
-  lastSpeechAt = Date.now();
   try {
     const s = await startSpeechSession(
       {
@@ -413,7 +419,7 @@ async function listen(again = false): Promise<void> {
         onFinal: (text) => heard(sess, text),
         onLevel: (rms) => {
           if (seq !== speechSeq) return;
-          if (rms > SPEECH_RMS) lastSpeechAt = Date.now();
+          if (rms > SPEECH_RMS) resetSilenceTimer();
           if (useDictation.getState().phase === 'listening') useDictation.setState({ rms });
         },
         onError: (msg) => {
@@ -623,6 +629,12 @@ export const useDictation = create<DictationState>((set, get) => ({
   cancel() {
     if (session) end(session);
     else set(IDLE);
+  },
+
+  restore(target, text) {
+    if (useStore.getState().viewOnly || get().phase !== 'idle' || !text.trim()) return;
+    session = { target, raws: [], steps: [], before: beginning(target) };
+    set({ ...IDLE, phase: 'paused', target, buffer: text });
   },
 
   endIfTarget(target) {

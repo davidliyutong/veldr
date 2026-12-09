@@ -1,12 +1,13 @@
 // restore_screen of the user's herdr-core configuration: herdr-core then
 // shows a kept terminal's last screen above the new shell itself, after a
-// stop of the terminal core but not after the machine lost its power. The
+// stop of the terminal core but not after the machine lost its power. Read
+// only while herdr-core, the fallback, is the machine's core: the
+// node's own core restores no screen. The
 // answer is advisory: a page uses it only until a capture of the new
 // shell tells (the generation's restored).
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { posix } from 'node:path';
-import { trimSpace as goTrim } from '#shared/host/hostid.ts';
 
 /** Bounds the configuration file as read here. */
 export const MAX_CONFIG = 64 << 10;
@@ -76,12 +77,12 @@ export function parseRestoreScreen(raw: Buffer): boolean {
   let found = false;
   let on = false;
   for (const raw of text.split('\n')) {
-    const line = goTrim(raw);
+    const line = raw.trim();
     if (line === '' || line[0] === '#') continue;
     if (line[0] === '[') break;
     const eq = line.indexOf('=');
     if (eq < 0) continue; // a line of a value that spans lines
-    let key = goTrim(line.slice(0, eq));
+    let key = line.slice(0, eq).trim();
     let val = line.slice(eq + 1);
     if (key.length >= 2 && (key[0] === '"' || key[0] === "'") && key[key.length - 1] === key[0]) key = key.slice(1, -1);
     if (key !== 'restore_screen') continue;
@@ -89,7 +90,7 @@ export function parseRestoreScreen(raw: Buffer): boolean {
     if (hash >= 0) val = val.slice(0, hash);
     if (found) return false;
     found = true;
-    switch (goTrim(val)) {
+    switch (val.trim()) {
       case 'true':
         on = true;
         break;

@@ -28,10 +28,18 @@ export const Code = {
   Connect: 'connect_failed',
   Lost: 'disconnected',
   Stopped: 'stopped',
+  /** The client's user may not see the machine's terminals (kernel/access):
+   * what the hub tells that client of the machine, whatever its backend
+   * does, until a grant lets it. */
+  Forbidden: 'forbidden',
+  /** No terminal core runs on the machine, and none is started for the
+   * clients that follow it: told only to a passive subscription (sub with
+   * passive), with a snapshot of no terminals. */
+  NoCore: 'no_core',
 } as const;
 
-/** A text message from a client, as the Go hub read it into its struct:
- * absent members and nulls are their zero values. */
+/** A text message from a client: absent members and nulls are empty (0,
+ * "", false). */
 export interface Inbound {
   t: string;
   rid: number;
@@ -50,10 +58,12 @@ export interface Inbound {
   display: Display | null;
   focused: boolean;
   n: number;
+  /** sub: follow the machine only while a terminal core runs, starting
+   * none (a client that only reads, the phone's home list). */
+  passive: boolean;
 }
 
-const INT64 = 2 ** 63;
-const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && Math.abs(v) < INT64;
+const isInt = (v: unknown): v is number => Number.isSafeInteger(v);
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** A display's facts as the hub passes them on: the colors that are
@@ -78,7 +88,7 @@ function display(v: unknown): Display | null | undefined {
 }
 
 /** Reads a text message; null for one that is not JSON or whose members
- * have the wrong types (the Go hub ignored those as a whole). */
+ * have the wrong types, which is ignored as a whole. */
 export function parseInbound(text: string): Inbound | null {
   let v: unknown;
   try {
@@ -92,7 +102,7 @@ export function parseInbound(text: string): Inbound | null {
     const x = o[k];
     return x === undefined || x === null ? '' : typeof x === 'string' ? x : undefined;
   };
-  const int = (k: string, min = -INT64, max = INT64): number | undefined => {
+  const int = (k: string, min = Number.MIN_SAFE_INTEGER, max = Number.MAX_SAFE_INTEGER): number | undefined => {
     const x = o[k];
     return x === undefined || x === null ? 0 : isInt(x) && x >= min && x <= max ? x : undefined;
   };
@@ -115,6 +125,7 @@ export function parseInbound(text: string): Inbound | null {
     display: display(o.display),
     focused: bool('focused'),
     n: int('n'),
+    passive: bool('passive'),
   };
   for (const [k, x] of Object.entries(m)) if (x === undefined && k !== 'params') return null;
   return m as Inbound;
@@ -137,35 +148,4 @@ export function resizeFrame(s: number, cols: number, rows: number): Buffer {
   b.writeUInt16LE(cols & 0xffff, 5);
   b.writeUInt16LE(rows & 0xffff, 7);
   return b;
-}
-
-const printable = /^[\p{L}\p{M}\p{N}\p{P}\p{S} ]$/u;
-const shortEscapes: Record<string, string> = {
-  '\x07': '\\a',
-  '\b': '\\b',
-  '\f': '\\f',
-  '\n': '\\n',
-  '\r': '\\r',
-  '\t': '\\t',
-  '\v': '\\v',
-};
-
-/** s quoted as Go's strconv.Quote does: the error messages name terminals
- * as the Go hub named them. */
-export function goQuote(s: string): string {
-  let out = '"';
-  for (const ch of s) {
-    if (ch === '"' || ch === '\\') out += '\\' + ch;
-    else if (printable.test(ch)) out += ch;
-    else if (shortEscapes[ch]) out += shortEscapes[ch];
-    else {
-      const cp = ch.codePointAt(0)!;
-      if (cp < 0x80) out += '\\x' + cp.toString(16).padStart(2, '0');
-      // A lone surrogate: Go's JSON decoder had made it U+FFFD.
-      else if (cp >= 0xd800 && cp < 0xe000) out += '\ufffd';
-      else if (cp < 0x10000) out += '\\u' + cp.toString(16).padStart(4, '0');
-      else out += '\\U' + cp.toString(16).padStart(8, '0');
-    }
-  }
-  return out + '"';
 }

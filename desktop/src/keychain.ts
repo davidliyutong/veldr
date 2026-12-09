@@ -25,7 +25,7 @@ import { createDecipheriv, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, readdir, rm } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
-import { APP_SLUG } from '../../web/src/brand';
+import { SLUG } from '../../backend/shared/lib/brand';
 import {
   readSmall,
   readUnlockFile,
@@ -42,7 +42,7 @@ export const SECURITY = '/usr/bin/security';
 export const CODESIGN = '/usr/bin/codesign';
 /** The record of the code identity of the build that made the item, in the
  * app data directory beside every instance's user data. */
-export const KEYCHAIN_RECORD = `${APP_SLUG}-desktop-keychain.json`;
+export const KEYCHAIN_RECORD = `${SLUG}-desktop-keychain.json`;
 /** How long a read of the old item may wait for the user's answer. */
 export const READ_TIMEOUT_MS = 2 * 60_000;
 /** How long any other run of security or codesign may take. */
@@ -232,7 +232,7 @@ export function oscryptDecrypt(password: string, sealed: Buffer): string | undef
 /** The vault-unlock.json of every instance's user data in appData
  * (`<slug>-desktop`, `<slug>-desktop-<instance>`): directories only, never
  * links, at most MAX_INSTANCES. */
-export async function instanceFiles(appData: string, slug: string = APP_SLUG): Promise<string[]> {
+export async function instanceFiles(appData: string, slug: string = SLUG): Promise<string[]> {
   const name = new RegExp(`^${slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}-desktop(-[a-z0-9][a-z0-9-]{0,31})?$`);
   const entries = await readdir(appData, { withFileTypes: true }).catch(() => []);
   return entries

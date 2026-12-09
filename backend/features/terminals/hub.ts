@@ -5,17 +5,23 @@
 // connection to the machine's terminal core (backend.ts). The terminal
 // core's status, its start, stop and restart from the UI, and what macOS's
 // Full Disk Access lets a machine's processes do are routes of their own.
-import { Op, type PrivacyStatus } from '#shared/proto/agentproto/index.ts';
-import { atLeast } from '#kernel/access/index.ts';
+// The hub reads the cores' documents itself too (readDoc, onDocChange: the
+// layout, for the phones' notifications), and follows machines itself
+// (observe) so that their terminals' agents are detected while no client
+// follows them (the phones' notifications and home list).
+import { Op, type CoreChoice, type PrivacyStatus } from '#shared/proto/agentproto/index.ts';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
+import type { Machines } from '#kernel/machines/manager.ts';
 import { SSH_ENV } from '#kernel/config/ui/index.ts';
+import { TERMINAL_CORE } from '#features/machines/settings.ts';
 import type { Client } from '#kernel/http/env.ts';
-import { Backend } from './backend.ts';
+import { readDocOnce, type Backend } from './backend.ts';
 import { Switchboard } from './switchboard.ts';
 import { hcStatus, online, type HCSource } from './lifecycle.ts';
 import { Code } from './messages.ts';
+import { Opens } from './open.ts';
 import { shells, type Shells } from './shells.ts';
 import { sshEnv } from './sshenv.ts';
 import { DEFAULT_TIMING, type Timing } from './timing.ts';
@@ -31,7 +37,7 @@ export interface TerminalsOptions {
   embeddedHC?: (os: string, arch: string) => Promise<string | null>;
   /** The variables of a machine's virtual display that new terminals get
    * (program windows, feature 14); none by default. */
-  paneEnv?: (m: Machine) => Record<string, string> | undefined;
+  paneEnv?: (m: Machine, o?: { gpu?: string }) => Record<string, string> | undefined;
   /** Optional vault preset environment variables for a workspace's new
    * terminals (feature 30); none by default. */
   workspaceEnv?: (
@@ -53,6 +59,19 @@ export interface TerminalsFeature extends FeatureDef {
   existing(machine: string): Backend | undefined;
   /** The shells of a machine's terminals, while its backend is connected. */
   shells(machine: string): Shells | undefined;
+  /** A document of a machine's terminal core (doc.get's answer): over its
+   * backend's connection while that is ready (watched: onDocChange tells of
+   * the document's changes from then on), else over a connection of its own
+   * that ends with the read and starts no core. */
+  readDoc(machine: string, name: string, signal: AbortSignal): Promise<{ doc: unknown; watched: boolean }>;
+  /** Calls fn when a document of a machine's terminal core changed (its
+   * name), or, without a name, when any may have: the backend's connection
+   * came, went or missed events. Returns what stops it. */
+  onDocChange(fn: (machine: string, name?: string) => void): () => void;
+  /** Follows a machine for the hub until the function returned is called:
+   * its terminals' agents are detected, and told on /ws, while no client
+   * follows it; no terminal core is started for it. */
+  observe(machine: string): () => void;
 }
 
 const ACTIONS = new Set(['start', 'stop', 'restart']);
@@ -67,12 +86,37 @@ function mustBeOnline(m: Machine): void {
 
 export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
   let board: Switchboard | undefined;
+  let machines: Machines | undefined;
+  let dialMs = DEFAULT_TIMING.dialMs;
+  const docListeners = new Set<(machine: string, name?: string) => void>();
+  let passiveDocNotify: ((machine: string, name?: string) => void) | undefined;
+  const docChanged = (machine: string, name?: string) => {
+    passiveDocNotify?.(machine, name);
+    for (const fn of [...docListeners]) {
+      try {
+        fn(machine, name);
+      } catch {
+        // a listener's failure is its own
+      }
+    }
+  };
   const def = defineFeature({
     id: 'terminals',
     toggle: false,
     audit: 'term',
     setup(ctx) {
       const timing: Timing = { ...DEFAULT_TIMING, ...o.timing };
+      machines = ctx.machines;
+      dialMs = timing.dialMs;
+      // The machines feature's setting; a hub without it starts auto.
+      const coreChoice = (m: Machine): CoreChoice => {
+        try {
+          const v = ctx.settings.string(TERMINAL_CORE, m.id);
+          return v === 'internal' || v === 'herdr-core' ? v : 'auto';
+        } catch {
+          return 'auto';
+        }
+      };
       // A setting the hub does not have takes its default: on.
       const setting = (key: string, machine = '') => {
         try {
@@ -98,17 +142,20 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
             if (changes.some((c) => c.key === 'plugins.agents.enabled' && c.machine === '')) changed();
           }),
         onReady: o.onReady,
+        onDoc: docChanged,
+        coreChoice,
         timing,
         maxBuffered: o.maxBuffered ?? 64 << 20,
       });
       board = h;
 
+      // The channel serves every machine: what the client may do is its
+      // level on the machine a message names, asked at each message and
+      // again when the grants change (client.ts), never the request's.
       ctx.route('/api/v1').get('/term', (c) => {
         if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
-        const who = c.var.who;
-        const client = c.var.client;
-        const viewOnly = !atLeast(c.var.level, 'operate');
-        return c.env.upgrade((ch) => h.connect(ch, who, client, viewOnly));
+        const caller = ctx.caller(c);
+        return c.env.upgrade((ch) => h.connect(ch, caller));
       });
 
       const api = ctx.route('/api');
@@ -118,7 +165,7 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
         const m = c.var.machine;
         mustBeOnline(m);
         try {
-          return c.json(await hcStatus(m, bounded(c.req.raw, timing.statusMs), timing.statusMs));
+          return c.json(await hcStatus(m, bounded(c.req.raw, timing.statusMs), timing.statusMs, coreChoice(m)));
         } catch {
           throw new Fail('transport', 502);
         }
@@ -150,7 +197,7 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
         ctx.audit.log(c.var.who, `hc.${action}`, { machine: m.id, ...(code ? { error: code } : {}) });
         if (code) throw new Fail(code, 502);
         try {
-          return c.json(await hcStatus(m, signal, timing.actionMs));
+          return c.json(await hcStatus(m, signal, timing.actionMs, coreChoice(m)));
         } catch {
           throw new Fail('transport', 502);
         }
@@ -176,8 +223,40 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
         return c.json(privacy);
       });
 
+      // `<slug> open` in a machine's terminal: its node asks where to show
+      // the files, and the window that typed into the terminal last shows
+      // them (open.ts).
+      const opens = new Opens(h);
+      ctx.agentStream(Op.TermOpen, (m, conn, hdr) => void opens.serve(m.id, conn, hdr));
+
+      const docTimers = new Map<string, ReturnType<typeof setTimeout>>();
+      let docClosed = false;
+      const clearDocTimers = (machine?: string) => {
+        for (const [k, t] of docTimers) {
+          if (machine === undefined || k.startsWith(`${machine}\0`)) {
+            clearTimeout(t);
+            docTimers.delete(k);
+          }
+        }
+      };
+      passiveDocNotify = (machine, name) => {
+        if (docClosed) return;
+        const key = `${machine}\0${name ?? ''}`;
+        if (docTimers.has(key)) return;
+        const t = setTimeout(() => {
+          docTimers.delete(key);
+          if (!docClosed) ctx.broadcast(name ? { t: 'doc', name } : { t: 'doc' }, machine);
+        }, 500);
+        t.unref?.();
+        docTimers.set(key, t);
+      };
+
       // A removed machine's backend goes; one added again starts afresh.
-      ctx.onForget((id) => h.forget(id));
+      ctx.onForget((id) => {
+        clearDocTimers(id);
+        h.forget(id);
+        opens.forget(id);
+      });
 
       ctx.service('backends', async (signal) => {
         // A machine that connects (again) ends the wait of its backend; a
@@ -194,6 +273,8 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
           },
         });
         await new Promise<void>((r) => (signal.aborted ? r() : signal.addEventListener('abort', () => r(), { once: true })));
+        docClosed = true;
+        clearDocTimers();
         unsubscribe();
         h.close();
       });
@@ -204,6 +285,21 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
     shells: (machine: string) => {
       const b = board?.existing(machine);
       return b?.connection() ? shells(b) : undefined;
+    },
+    async readDoc(machine: string, name: string, signal: AbortSignal) {
+      const conn = board?.existing(machine)?.connection();
+      if (conn) return { doc: await conn.call('doc.get', { name }, { signal }), watched: true };
+      const m = machines?.get(machine);
+      if (!m) throw new Fail('unknown_machine', 404, `unknown machine ${machine}`);
+      mustBeOnline(m);
+      return { doc: await readDocOnce(m, name, signal, dialMs), watched: false };
+    },
+    onDocChange(fn: (machine: string, name?: string) => void) {
+      docListeners.add(fn);
+      return () => void docListeners.delete(fn);
+    },
+    observe(machine: string) {
+      return board?.observe(machine) ?? (() => {});
     },
   });
 }

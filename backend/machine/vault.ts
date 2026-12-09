@@ -10,10 +10,7 @@
 // CLIs under a stable path their configurations name, which outlives
 // upgrades: <data dir>/bin/<slug>-mcp, a script running the link of the
 // host's system and architecture beside it, which the agent points at its
-// own executable when it starts (linkMCP), as the Go agent does.
-import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, readdir, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
-import { machine, type } from 'node:os';
+// own executable when it starts (linkMCP).
 import { posix } from 'node:path';
 import type { Socket } from 'node:net';
 import { SLUG, dataDir } from '#shared/lib/brand.ts';
@@ -31,6 +28,7 @@ import {
 } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
 import type { Agent, AgentSession } from './agent.ts';
+import { linkCommand, platformName } from './links.ts';
 import { serveSocket } from './sockets.ts';
 import { parentOf, peerCred, socketFd } from './sys/proc.ts';
 
@@ -235,10 +233,10 @@ export const MCP_LINK_NAME = `${SLUG}-mcp`;
 /** The name of the link to the executable of a system and architecture
  * (uname -s, uname -m) beside the stable command: a home that hosts of
  * several architectures share has a link for each. */
-export const platformLink = (system: string, arch: string): string => `${MCP_LINK_NAME}-${system}-${arch}`;
+export const platformLink = (system: string, arch: string): string => platformName(MCP_LINK_NAME, system, arch);
 
 /** The stable command, a POSIX shell script that runs this host's
- * platformLink; the Go agent writes the same bytes. */
+ * platformLink. */
 export const MCP_LINK_SCRIPT = `#!/bin/sh
 # The variable vault's MCP server: the agent of this host's system and
 # architecture, linked beside this script.
@@ -262,44 +260,9 @@ export function mcpSocketPath(argv0: string, home: string, instance: string): st
   return posix.join(runDir(posix.join(home, dataDir(instance))), 'vault.sock');
 }
 
-/** Host machine name matching `uname -m` (Bun's os.machine() returns "arm64"
- * on Linux aarch64 where `uname -m` prints "aarch64"). */
-function hostMachine(): string {
-  const m = machine();
-  return process.platform === 'linux' && m === 'arm64' ? 'aarch64' : m;
-}
-
 /** Makes dir/<slug>-mcp the script that runs this host's platform link
  * (MCP_LINK_SCRIPT), and that link, beside it, a link to exe; each
- * replaced atomically (a file beside it renamed into place). */
-export async function linkMCP(dir: string, exe: string): Promise<void> {
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const cutoff = Date.now() - 24 * 60 * 60_000;
-  for (const name of await readdir(dir).catch(() => [])) {
-    if (!name.startsWith(MCP_LINK_NAME) || !/\.\d+\.[0-9a-f-]{36}\.new$/.test(name)) continue;
-    const p = posix.join(dir, name);
-    const st = await lstat(p).catch(() => null);
-    if (st && st.mtimeMs < cutoff) await rm(p, { force: true }).catch(() => {});
-  }
-  const link = posix.join(dir, platformLink(type(), hostMachine()));
-  const cur = await readlink(link).catch(() => null);
-  if (cur !== exe) {
-    const tmp = `${link}.${process.pid}.${randomUUID()}.new`;
-    try {
-      await symlink(exe, tmp);
-      await rename(tmp, link);
-    } finally {
-      await rm(tmp, { force: true });
-    }
-  }
-  const script = posix.join(dir, MCP_LINK_NAME);
-  const st = await lstat(script).catch(() => null);
-  if (st?.isFile() && (await readFile(script, 'utf8').catch(() => '')) === MCP_LINK_SCRIPT) return;
-  const tmp = `${script}.${process.pid}.${randomUUID()}.new`;
-  try {
-    await writeFile(tmp, MCP_LINK_SCRIPT, { mode: 0o700, flag: 'wx' });
-    await rename(tmp, script);
-  } finally {
-    await rm(tmp, { force: true });
-  }
+ * replaced atomically (links.ts). */
+export function linkMCP(dir: string, exe: string): Promise<void> {
+  return linkCommand(dir, MCP_LINK_NAME, MCP_LINK_SCRIPT, exe);
 }

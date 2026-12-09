@@ -5,11 +5,8 @@
       "description": "ctrl+b escapes focus to app chrome while other keys of shells and editors reach the terminal on their first press",
       "platforms": [
         "mac",
-        "mac-browser",
         "windows",
-        "windows-browser",
-        "linux",
-        "linux-browser"
+        "linux"
       ],
       "context": "terminal",
       "strokes": [
@@ -93,29 +90,6 @@
       ]
     },
     {
-      "description": "browsers on macOS keep cmd+t; the palette is cmd+k",
-      "platforms": [
-        "mac-browser"
-      ],
-      "context": "terminal",
-      "strokes": [
-        "cmd+k",
-        "cmd+slash",
-        "cmd+f",
-        "cmd+t",
-        "cmd+shift+p",
-        "ctrl+b"
-      ],
-      "results": [
-        "run:app.commandPalette",
-        "run:app.keyboardShortcuts",
-        "run:find.open",
-        "none",
-        "none",
-        "run:pane.leave"
-      ]
-    },
-    {
       "description": "the desktop app on Windows: ctrl+shift keys, Windows Terminal splits and Alt+Left/Right back/forward",
       "platforms": [
         "windows"
@@ -175,28 +149,6 @@
         "run:workspace.next",
         "run:pane.back",
         "run:tab.new",
-        "none",
-        "run:pane.leave"
-      ]
-    },
-    {
-      "description": "browsers on Windows and Linux: find, keyboard shortcuts and ctrl+b focus escape",
-      "platforms": [
-        "windows-browser",
-        "linux-browser"
-      ],
-      "context": "terminal",
-      "strokes": [
-        "ctrl+shift+slash",
-        "ctrl+shift+f",
-        "ctrl+shift+p",
-        "ctrl+shift+t",
-        "ctrl+b"
-      ],
-      "results": [
-        "run:app.keyboardShortcuts",
-        "run:find.open",
-        "none",
         "none",
         "run:pane.leave"
       ]
@@ -277,35 +229,6 @@
         "run:view.zoomIn",
         "run:view.zoomOut",
         "run:view.zoomReset",
-        "none"
-      ]
-    },
-    {
-      "description": "browsers keep their zoom keys: no default takes them",
-      "platforms": [
-        "mac-browser",
-        "windows-browser",
-        "linux-browser"
-      ],
-      "context": "terminal",
-      "strokes": [
-        "cmd+equal",
-        "cmd+shift+equal",
-        "cmd+minus",
-        "cmd+0",
-        "ctrl+equal",
-        "ctrl+shift+equal",
-        "ctrl+minus",
-        "ctrl+0"
-      ],
-      "results": [
-        "none",
-        "none",
-        "none",
-        "none",
-        "none",
-        "none",
-        "none",
         "none"
       ]
     }

@@ -4,21 +4,17 @@
 // HTTP goes through Node's client over a pool of such streams per machine;
 // WebSockets are relayed message by message (relay.ts).
 //
-// What crosses the proxy is limited (SECURITY.md): the proxy's secret and
-// the desktop app's cookie stay in the hub; code-server's answers may not
-// widen a service worker's scope to the UI's pages, nor set the desktop
-// app's cookie, and only the UI's own pages frame them. code-server's port
-// proxy (/proxy/<port>/, /absproxy/<port>/) is refused: it would serve any
-// program of the machine on the UI's origin.
+// What crosses the proxy is limited (SECURITY.md): code-server's port proxy
+// (/proxy/<port>/, /absproxy/<port>/) is refused so code-server never proxies
+// arbitrary machine ports, and responses keep X-Frame-Options: SAMEORIGIN and
+// drop Service-Worker-Allowed.
 import http from 'node:http';
 import type { Duplex } from 'node:stream';
 import { Readable } from 'node:stream';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Op } from '#shared/proto/agentproto/index.ts';
 import { breakableResponse } from '#kernel/http/breakable.ts';
-import { PROXY_SECRET_HEADER } from '#kernel/http/guard.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
-import { keepSetCookie, stripDesktopCookie } from './cookies.ts';
 import { CODE_SOCKET } from './protocol.ts';
 import type { Timing } from './timing.ts';
 
@@ -83,18 +79,14 @@ export interface Inbound {
   scheme: string;
 }
 
-/** The headers sent to code-server: the request's, without those of the
- * connection, the proxy's secret, the desktop app's cookie and the
- * client's X-Forwarded-*, which are set anew (as Go's
- * httputil.ProxyRequest.SetXForwarded). A WebSocket's own headers are the
- * relay's to make. */
+/** The headers sent to code-server: the request's, without hop-by-hop
+ * headers and the client's X-Forwarded-*, which are set anew. A WebSocket's
+ * own headers are the relay's to make. */
 export function requestHeaders(i: Inbound, o: { websocket?: boolean } = {}): Record<string, string> {
   const drop = new Set([
     ...HOP_BY_HOP,
     ...connectionTokens(i.headers.get('Connection')),
     'host',
-    'cookie',
-    PROXY_SECRET_HEADER.toLowerCase(),
     'x-forwarded-for',
     'x-forwarded-host',
     'x-forwarded-proto',
@@ -105,8 +97,6 @@ export function requestHeaders(i: Inbound, o: { websocket?: boolean } = {}): Rec
     if (!drop.has(k.toLowerCase())) out[k.toLowerCase()] = v;
   });
   out.host = i.host;
-  const cookie = stripDesktopCookie(i.headers.get('Cookie'));
-  if (cookie) out.cookie = cookie;
   if (i.remote) out['x-forwarded-for'] = i.remote;
   out['x-forwarded-host'] = i.host;
   out['x-forwarded-proto'] = i.scheme;
@@ -114,12 +104,9 @@ export function requestHeaders(i: Inbound, o: { websocket?: boolean } = {}): Rec
   return out;
 }
 
-/** The headers of code-server's answer as the browser gets them (raw:
- * name, value, name, value…): without those of the connection, without
- * Service-Worker-Allowed (a worker of code-server's may not claim a scope
- * above its script's path, where it would control the UI's pages and
- * outlast VS Code's switch) and the desktop app's cookie; only the UI's own
- * pages frame them. */
+/** The headers of code-server's answer (raw: name, value, name, value…):
+ * without hop-by-hop headers and Service-Worker-Allowed, keeping
+ * X-Frame-Options: SAMEORIGIN. */
 export function responseHeaders(raw: readonly string[]): Headers {
   let connection = '';
   for (let i = 0; i < raw.length; i += 2) if (raw[i].toLowerCase() === 'connection') connection += `,${raw[i + 1]}`;
@@ -128,7 +115,7 @@ export function responseHeaders(raw: readonly string[]): Headers {
   for (let i = 0; i < raw.length; i += 2) {
     const [k, v] = [raw[i], raw[i + 1]];
     const l = k.toLowerCase();
-    if (drop.has(l) || (l === 'set-cookie' && !keepSetCookie(v))) continue;
+    if (drop.has(l)) continue;
     try {
       h.append(k, v);
     } catch {
@@ -151,8 +138,8 @@ function asSocket(st: Duplex): Duplex {
 }
 
 /** Streams of the agent to code-server's socket, kept open between
- * requests for a while (Go's transport kept them 90 s; code-server closes
- * one unused for 5 s). */
+ * requests for freeSocketMs, before code-server closes one unused for
+ * 5 s. */
 class Pool extends http.Agent {
   private readonly dial: () => Promise<Duplex>;
   private readonly freeMs: number;
