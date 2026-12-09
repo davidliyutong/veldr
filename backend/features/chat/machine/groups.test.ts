@@ -125,7 +125,12 @@ describe('records', () => {
     // This process stands for a program: nothing here signals it.
     const p = { pid: process.pid, gone: false };
     ledger.add(p);
-    await eventually('the record is written', () => existsSync(dir) && readdirSync(dir).length === 1, 5000);
+    // Written under a temporary name, then renamed: wait for the record's own.
+    await eventually(
+      'the record is written',
+      () => existsSync(dir) && readdirSync(dir).length === 1 && readdirSync(dir)[0]!.endsWith('.json'),
+      5000,
+    );
     expect(statSync(dir).mode & 0o777).toBe(0o700);
     const [name] = readdirSync(dir);
     expect(name).toMatch(/^[0-9a-f]{16}\.json$/);
