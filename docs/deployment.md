@@ -20,7 +20,7 @@ curl -fsSL https://veldr.app/cli/install.sh | sh   # into ~/.local/bin; `sh -s -
 veldr                                              # the hub (`veldr serve`)
 ```
 
-The installer checks the archive and the executable against the release's `SHA256SUMS` and installs the hub's executable only; the hub downloads its optional local AI runtime itself when asked to in its settings. To build from source, run `scripts/build.sh` and start `dist/packages/veldr-$(scripts/platform.sh)/veldr`.
+The installer checks the archive and the executable against the release's `SHA256SUMS` and installs the hub's executable and, beside it, `veldr-rtc`, the WebRTC helper that publishing through a [Cloud](#remote-mode-hublink) needs (`VELDR_RTC_BIN` names another place); a hub without it runs, its Cloud status saying the helper is missing. The hub downloads its optional local AI runtime itself when asked to in its settings. To build from source, run `scripts/build.sh` and start `dist/packages/veldr-$(scripts/platform.sh)/veldr`.
 
 Releases are for Linux (amd64 and arm64, each for glibc and for musl) and macOS (amd64 and arm64). On Windows the hub runs only inside the [desktop app](#desktop-app). The executable is its own platform's machine build too; machines of other platforms get theirs from the release ([air-gapped networks](#air-gapped-networks)).
 
@@ -208,6 +208,12 @@ The hub starts the local machine's node in a session of its own, but under syste
 ## Upgrading
 
 Install the newer desktop app over the old one, or run the installer again and restart a headless hub. Machines take the new build at their next connection: its node takes over from the older one, whose terminals keep running ([39](features/39-nodes.md)); builds unused for 14 days are removed. A chat host of another build keeps serving while a chat runs; once none does, **Restart Chat Host** in the Chats panel replaces it, and the chats go on with their sessions at their next message.
+
+What the newer hub keeps changes on its first start, so an upgrade cannot be undone by installing the older build again:
+
+- Databases are migrated forward, never back. An older build opens a newer one read-only: an older chat host refuses to serve a newer chat journal, so the machine's chats stay unavailable until its `chat-<host>.db` is moved away.
+- The hub's own `known_hosts` is filled once, at its first start, from the lines `~/.ssh/known_hosts` and the system's file hold for the stored machines and their jump hosts (as `ssh -G` resolves them). Start the hub with `ssh` installed and without `--machine`, or each machine left out asks for its key again. From then on the hub's ssh asks before trusting a new or changed key, whatever `StrictHostKeyChecking` in `~/.ssh/config` says, and keys a system's `ssh_known_hosts` rotates later are not picked up.
+- Settings that no longer exist are listed under Settings › Problems and ignored; their values are not carried to the settings that replaced them.
 
 ## Several hubs and development builds
 

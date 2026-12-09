@@ -14,10 +14,11 @@ env:
 
 jobs:
   # Stage 1: Full-featured headless Bun executables for all 6 POSIX platforms
-  # (with pinned encoders, herdr-core, the helpers built from native/, web UI
-  # and VS Code bridge embedded), packaged with licenses and SHA256SUMS, plus
-  # the Windows hub executable and the native helpers (the transport helpers
-  # Stage 2 stages beside the hub) for Stage 2's installers.
+  # (with pinned encoders, herdr-core, the helpers built from native/ and the
+  # VS Code bridge embedded; veldr-rtc beside the executable), packaged with
+  # licenses and SHA256SUMS, plus the Windows hub executable and the native
+  # helpers (the transport helpers Stage 2 stages beside the hub) for Stage 2's
+  # installers.
   archives:
     runs-on: ubuntu-24.04
     steps:

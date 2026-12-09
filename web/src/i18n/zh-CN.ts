@@ -1887,6 +1887,7 @@ export const zhCN: Messages = {
   'hubs.pairError.ssh_unavailable': '无法在这台电脑上启动 ssh。',
   'hubs.pairError.invalid_pubkey': 'Hub 公钥无效。',
   'hubs.pairError.restricted_ssh_requires_pubkey': '这个 SSH 密钥只允许应用连接 Hub：请输入 Hub 的公钥以发送配对请求。',
+  'hubs.pairError.hub_too_old': '这台主机上的 Hub 是不支持远程访问的旧版本：请先在那里升级 Hub。',
   'hubs.pairError.invalid_pair_reply': '无法理解 Hub 对配对的回应。',
   'hubs.pairError.save_failed': '无法在这台电脑上保存已配对的 Hub。',
   'hubs.pairError.already_paired': '这个 Hub 已经配对过了。',

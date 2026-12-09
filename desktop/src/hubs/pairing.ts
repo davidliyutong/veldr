@@ -140,6 +140,17 @@ export async function runSshPairing(ctx: HubPairingContext, args: PairSshArgs): 
   if (res.code !== 0) {
     // Detect when remote authorized_keys forced `command="<slug> dial",restrict`.
     const combined = `${res.stderr}\n${res.stdout}`;
+    // A hub of a release before remote access (0.7 and earlier) has no `pair`:
+    // it prints its usage line, whose `node serve|dial|stop` would otherwise
+    // read as a dial-only key below.
+    if (res.code === 2 && /^usage: /m.test(res.stderr) && !/\bpair\b/.test(res.stderr)) {
+      return {
+        ok: false,
+        error: 'hub_too_old',
+        message: 'The Hub on this host is a release without remote access; upgrade it.',
+        stderr: res.stderr || undefined,
+      };
+    }
     if (/bad_hello|dial|restricted|forced/i.test(combined) && !/hub_not_running|Permission denied|Connection refused/i.test(combined)) {
       return {
         ok: false,
