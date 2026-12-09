@@ -113,6 +113,7 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
     expect(statSync(s).mode & 0o777).toBe(0o700);
 
     const target = temp();
+    chmodSync(target, 0o755);
     const link = join(root, 'link-dir');
     symlinkSync(target, link);
     await expect(ensurePrivateDir(link, 'artifact directory')).rejects.toMatchObject({
@@ -121,6 +122,31 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
       message: 'artifact directory is unsafe',
     });
     expect(() => ensurePrivateDirSync(link, 'model directory')).toThrow('model directory is unsafe');
+
+    // Trailing separators must not bypass lstat symlink detection or chmod the target.
+    await expect(ensurePrivateDir(link + '/', 'artifact directory')).rejects.toMatchObject({
+      code: 'io',
+      status: 500,
+      message: 'artifact directory is unsafe',
+    });
+    await expect(ensurePrivateDir(link + '///', 'artifact directory')).rejects.toMatchObject({
+      code: 'io',
+      status: 500,
+      message: 'artifact directory is unsafe',
+    });
+    expect(() => ensurePrivateDirSync(link + '/', 'model directory')).toThrow('model directory is unsafe');
+    expect(() => makeRun(link + '/')).toThrow('is not a directory');
+    expect(statSync(target).mode & 0o777).toBe(0o755);
+
+    // Dangling symlinks (with or without trailing slash) are rejected with Fail('io', 500).
+    const dangling = join(root, 'dangling-link');
+    symlinkSync(join(root, 'does-not-exist'), dangling);
+    await expect(ensurePrivateDir(dangling, 'artifact directory')).rejects.toMatchObject({
+      code: 'io',
+      status: 500,
+      message: 'artifact directory is unsafe',
+    });
+    expect(() => ensurePrivateDirSync(dangling + '/', 'model directory')).toThrow('model directory is unsafe');
   });
 });
 

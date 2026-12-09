@@ -662,6 +662,20 @@ function ownerOfCssClass(
   return undefined;
 }
 
+const CLASS_WORD_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/;
+const CLASSLIST_METHODS = new Set(['add', 'remove', 'toggle', 'contains', 'replace']);
+
+/** Whether token `j` is immediately adjacent to a JS equality operator (`==`, `!=`, `===`, `!==`). */
+function isEqualityOperand(toks: Token[], j: number): boolean {
+  if (isTok(toks[j - 1], 'punct', '=') && (isTok(toks[j - 2], 'punct', '=') || isTok(toks[j - 2], 'punct', '!'))) {
+    return true;
+  }
+  if ((isTok(toks[j + 1], 'punct', '=') || isTok(toks[j + 1], 'punct', '!')) && isTok(toks[j + 2], 'punct', '=')) {
+    return true;
+  }
+  return false;
+}
+
 /** Checks Rule 3b: no core module or other plugin may reference a plugin's owned
  * CSS class prefix via selectors (`.pdf-next`), `classList.*`, or `className`. */
 export function checkPluginCssBoundaries(root: string, known?: ReadonlySet<string>): StringBoundaryReport {
@@ -698,48 +712,74 @@ export function checkPluginCssBoundaries(root: string, known?: ReadonlySet<strin
         });
       };
 
+      const recordWords = (text: string, line: number, how: string) => {
+        for (const word of text.split(/\s+/)) {
+          if (CLASS_WORD_RE.test(word)) record(word, line, how);
+        }
+      };
+
       for (let i = 0; i < toks.length; i++) {
         const tok = toks[i]!;
-        if (tok.kind !== 'string' && tok.kind !== 'template') continue;
 
         // 1. Selector `.cls` inside string or template literal (e.g. `.pdf-next`, `.git-row`).
         //    To avoid false positives on dotfiles like `.git-blame-ignore-revs`, require
         //    either that `cls` is actually defined in a plugin stylesheet OR that the string
         //    is passed to a DOM selector API (`querySelector`, `closest`, `matches`).
-        const inSelectorApi = isInsideDomSelectorCall(toks, i);
-        for (const m of tok.value.matchAll(/(?:^|[^A-Za-z0-9_-])\.([a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?![A-Za-z0-9_-])/g)) {
-          const cls = m[1]!;
-          if (inSelectorApi || pluginDefinedClasses.has(cls)) {
-            record(cls, tok.line, 'CSS selector');
+        if (tok.kind === 'string' || tok.kind === 'template') {
+          const inSelectorApi = isInsideDomSelectorCall(toks, i);
+          for (const m of tok.value.matchAll(/(?:^|[^A-Za-z0-9_-])\.([a-z][a-z0-9]*(?:-[a-z0-9]+)+)(?![A-Za-z0-9_-])/g)) {
+            const cls = m[1]!;
+            if (inSelectorApi || pluginDefinedClasses.has(cls)) {
+              record(cls, tok.line, 'CSS selector');
+            }
           }
+          continue;
         }
 
-        // 2. `classList.add/remove/toggle/contains('cls')`
+        // 2. `classList.add/remove/toggle/contains/replace(...)` (inspecting all arguments)
         if (
-          tok.kind === 'string' &&
-          i >= 4 &&
-          toks[i - 1]?.kind === 'punct' &&
-          toks[i - 1]?.value === '(' &&
-          toks[i - 2]?.kind === 'ident' &&
-          ['add', 'remove', 'toggle', 'contains'].includes(toks[i - 2]!.value) &&
-          toks[i - 3]?.kind === 'punct' &&
-          toks[i - 3]?.value === '.' &&
-          toks[i - 4]?.kind === 'ident' &&
-          toks[i - 4]?.value === 'classList'
+          tok.kind === 'ident' &&
+          tok.value === 'classList' &&
+          isTok(toks[i + 1], 'punct', '.') &&
+          toks[i + 2]?.kind === 'ident' &&
+          CLASSLIST_METHODS.has(toks[i + 2]!.value) &&
+          isTok(toks[i + 3], 'punct', '(')
         ) {
-          record(tok.value, tok.line, `classList.${toks[i - 2]!.value}`);
+          const method = toks[i + 2]!.value;
+          let pDepth = 1;
+          for (let j = i + 4; j < toks.length && pDepth > 0; j++) {
+            const t = toks[j]!;
+            if (isTok(t, 'punct', '(')) pDepth++;
+            else if (isTok(t, 'punct', ')')) pDepth--;
+            else if ((t.kind === 'string' || t.kind === 'template') && !isEqualityOperand(toks, j)) {
+              recordWords(t.value, t.line, `classList.${method}`);
+            }
+          }
+          continue;
         }
 
         // 3. `className="..."` / `className: "..."` / `className={...}`
-        if (
-          i >= 2 &&
-          toks[i - 1]?.kind === 'punct' &&
-          (toks[i - 1]?.value === '=' || toks[i - 1]?.value === ':') &&
-          toks[i - 2]?.kind === 'ident' &&
-          toks[i - 2]?.value === 'className'
-        ) {
-          for (const word of tok.value.split(/\s+/)) {
-            if (/^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$/.test(word)) record(word, tok.line, 'className');
+        if (tok.kind === 'ident' && tok.value === 'className' && (isTok(toks[i + 1], 'punct', '=') || isTok(toks[i + 1], 'punct', ':'))) {
+          const valTok = toks[i + 2];
+          if (valTok && (valTok.kind === 'string' || valTok.kind === 'template')) {
+            recordWords(valTok.value, valTok.line, 'className');
+          } else if (isTok(toks[i + 1], 'punct', '=') && isTok(valTok, 'punct', '{')) {
+            let bDepth = 1;
+            for (let j = i + 3; j < toks.length && bDepth > 0; j++) {
+              const t = toks[j]!;
+              if (isTok(t, 'punct', '{')) {
+                bDepth++;
+              } else if (isTok(t, 'punct', '}')) {
+                bDepth--;
+              } else if ((t.kind === 'string' || t.kind === 'template') && !isEqualityOperand(toks, j)) {
+                // Skip nested object property keys (`{ 'key': val }`), but keep ternary branches (`cond ? 'a' : 'b'`).
+                const isObjPropKey =
+                  bDepth > 1 && isTok(toks[j + 1], 'punct', ':') && (isTok(toks[j - 1], 'punct', '{') || isTok(toks[j - 1], 'punct', ','));
+                if (!isObjPropKey) {
+                  recordWords(t.value, t.line, 'className');
+                }
+              }
+            }
           }
         }
       }
@@ -824,6 +864,36 @@ function enclosingSwitchTarget(toks: Token[], caseIdx: number): string | undefin
   return undefined;
 }
 
+/** Whether `toks[strIdx]` is the 2nd argument of a call to `fnName(..., <arg>)`,
+ * allowing arbitrary member, index, or call expressions in the 1st argument. */
+function isSecondArgOf(toks: Token[], strIdx: number, fnName: string): boolean {
+  if (!isTok(toks[strIdx - 1], 'punct', ',')) return false;
+  let pDepth = 0;
+  let bDepth = 0;
+  let cDepth = 0;
+  for (let k = strIdx - 2; k >= 0; k--) {
+    const t = toks[k]!;
+    if (t.kind !== 'punct') continue;
+    if (t.value === ')') pDepth++;
+    else if (t.value === '(') {
+      if (pDepth === 0 && bDepth === 0 && cDepth === 0) return isTok(toks[k - 1], 'ident', fnName);
+      if (pDepth === 0) return false;
+      pDepth--;
+    } else if (t.value === ']') bDepth++;
+    else if (t.value === '[') {
+      if (bDepth === 0) return false;
+      bDepth--;
+    } else if (t.value === '}') cDepth++;
+    else if (t.value === '{') {
+      if (cDepth === 0) return false;
+      cDepth--;
+    } else if ((t.value === ',' || t.value === ';') && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+      return false;
+    }
+  }
+  return false;
+}
+
 /** Checks Rule 3c: core code (`web/src` outside `plugins/`, `mobile/src`) must
  * not hardcode plugin IDs in plugin-host calls, `plugin === '<id>'` checks,
  * `{ plugin: '<id>' }` literals, or `'plugins.<id>.enabled'` setting keys. */
@@ -858,35 +928,46 @@ export function checkCorePluginIds(root: string, known?: ReadonlySet<string>): S
           if (isTok(toks[i - 1], 'punct', '(') && toks[i - 2]?.kind === 'ident' && PLUGIN_API_FNS.has(toks[i - 2]!.value)) {
             matchedPlugin = val;
             context = `${toks[i - 2]!.value}('${val}')`;
-          } else if (
-            // `canUsePlugin(caps, '<id>')` (2nd arg)
-            isTok(toks[i - 1], 'punct', ',') &&
-            toks[i - 2]?.kind === 'ident' &&
-            isTok(toks[i - 3], 'punct', '(') &&
-            isTok(toks[i - 4], 'ident', 'canUsePlugin')
-          ) {
+          } else if (isSecondArgOf(toks, i, 'canUsePlugin')) {
+            // `canUsePlugin(<any expr>, '<id>')` (2nd arg)
             matchedPlugin = val;
             context = `canUsePlugin(..., '${val}')`;
           } else {
-            // 3. `plugin === '<id>'` / `plugin !== '<id>'` / `pluginId === '<id>'` /
-            //    `x.id === '<id>'` / `'<id>' === x.plugin` / `'<id>' === x.id`
+            // 3. `plugin|pluginId|page|section|x.id === '<id>'` (strict or loose, either side, dotted chains;
+            //    `.page` is excluded to match `isPluginSwitchTarget` and avoid mobile `NavEntry.page`).
             const isPluginIdent = (t: Token | undefined) => isTok(t, 'ident', 'plugin') || isTok(t, 'ident', 'pluginId');
-            const isPluginOrDotIdLeft = (idx: number) =>
-              isPluginIdent(toks[idx]) || (isTok(toks[idx], 'ident', 'id') && isTok(toks[idx - 1], 'punct', '.'));
-            const isRightTarget = (base: number) =>
-              isPluginIdent(toks[base]) ||
-              (isTok(toks[base + 1], 'punct', '.') && (isPluginIdent(toks[base + 2]) || isTok(toks[base + 2], 'ident', 'id')));
+            const isBareTarget = (t: Token | undefined) => isPluginIdent(t) || isTok(t, 'ident', 'page') || isTok(t, 'ident', 'section');
+            const isDottedTarget = (t: Token | undefined) => isPluginIdent(t) || isTok(t, 'ident', 'section') || isTok(t, 'ident', 'id');
+            const isLeftTarget = (idx: number) =>
+              isTok(toks[idx - 1], 'punct', '.') ? isDottedTarget(toks[idx]) : isBareTarget(toks[idx]);
+            const isRightTarget = (base: number): boolean => {
+              if (toks[base]?.kind !== 'ident') return false;
+              let cur = base;
+              let dotted = false;
+              while (cur < n) {
+                if (isTok(toks[cur + 1], 'punct', '.') && toks[cur + 2]?.kind === 'ident') {
+                  cur += 2;
+                  dotted = true;
+                } else if (isTok(toks[cur + 1], 'punct', '?') && isTok(toks[cur + 2], 'punct', '.') && toks[cur + 3]?.kind === 'ident') {
+                  cur += 3;
+                  dotted = true;
+                } else {
+                  break;
+                }
+              }
+              return dotted ? isDottedTarget(toks[cur]) : isBareTarget(toks[cur]);
+            };
             const eqLeft =
               (isTok(toks[i - 1], 'punct', '=') &&
                 isTok(toks[i - 2], 'punct', '=') &&
                 isTok(toks[i - 3], 'punct', '=') &&
-                isPluginOrDotIdLeft(i - 4)) ||
+                isLeftTarget(i - 4)) ||
               (isTok(toks[i - 1], 'punct', '=') &&
                 isTok(toks[i - 2], 'punct', '=') &&
                 isTok(toks[i - 3], 'punct', '!') &&
-                isPluginOrDotIdLeft(i - 4)) ||
-              (isTok(toks[i - 1], 'punct', '=') && isTok(toks[i - 2], 'punct', '=') && isPluginOrDotIdLeft(i - 3)) ||
-              (isTok(toks[i - 1], 'punct', '=') && isTok(toks[i - 2], 'punct', '!') && isPluginOrDotIdLeft(i - 3));
+                isLeftTarget(i - 4)) ||
+              (isTok(toks[i - 1], 'punct', '=') && isTok(toks[i - 2], 'punct', '=') && isLeftTarget(i - 3)) ||
+              (isTok(toks[i - 1], 'punct', '=') && isTok(toks[i - 2], 'punct', '!') && isLeftTarget(i - 3));
 
             const eqRight =
               (isTok(toks[i + 1], 'punct', '=') &&
@@ -896,7 +977,15 @@ export function checkCorePluginIds(root: string, known?: ReadonlySet<string>): S
               (isTok(toks[i + 1], 'punct', '!') &&
                 isTok(toks[i + 2], 'punct', '=') &&
                 isTok(toks[i + 3], 'punct', '=') &&
-                isRightTarget(i + 4));
+                isRightTarget(i + 4)) ||
+              (isTok(toks[i + 1], 'punct', '=') &&
+                isTok(toks[i + 2], 'punct', '=') &&
+                !isTok(toks[i + 3], 'punct', '=') &&
+                isRightTarget(i + 3)) ||
+              (isTok(toks[i + 1], 'punct', '!') &&
+                isTok(toks[i + 2], 'punct', '=') &&
+                !isTok(toks[i + 3], 'punct', '=') &&
+                isRightTarget(i + 3));
 
             if (eqLeft || eqRight) {
               matchedPlugin = val;

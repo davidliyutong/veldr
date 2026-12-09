@@ -158,7 +158,7 @@ describe('checkLayers', () => {
     ]);
   });
 
-  it('forbids hosts/bun/ from importing chat machine internals except state-worker -> journal-worker', () => {
+  it('forbids hosts/bun/ from importing chat machine internals except oneshot-runtime and state-worker -> journal-worker', () => {
     const root = makeBackend({
       'hosts/bun/state-worker.ts': [
         "import { serveJournal } from '#features/chat/machine/host/journal-worker.ts';",
@@ -171,7 +171,10 @@ describe('checkLayers', () => {
         "import type { SdkSource } from '#features/chat/machine/claude/load.ts';",
         "import { runCodexOneshot } from '../../features/chat/machine/codex/oneshot.ts';",
         "import { AcpWarmPool } from '#features/chat/machine/acp/oneshot.ts';",
-        'export const r = [createChatOneshotRuntime, runClaudeOneshot, runCodexOneshot, AcpWarmPool];',
+        "import { AgentProcesses } from '#features/chat/machine/agentproc.ts';",
+        "import { SdkStore } from '#features/chat/machine/sdkstore.ts';",
+        "import { runNext } from '#features/chat/machine/newadapter/oneshot.ts';",
+        'export const r = [createChatOneshotRuntime, runClaudeOneshot, runCodexOneshot, AcpWarmPool, AgentProcesses, SdkStore, runNext];',
         'export type S = SdkSource;',
       ].join('\n'),
       'hosts/machine/features.ts':
@@ -184,6 +187,9 @@ describe('checkLayers', () => {
       'hosts/bun/ai-subscriptions.ts:3 -> features/chat/machine/claude/load.ts',
       'hosts/bun/ai-subscriptions.ts:4 -> features/chat/machine/codex/oneshot.ts',
       'hosts/bun/ai-subscriptions.ts:5 -> features/chat/machine/acp/oneshot.ts',
+      'hosts/bun/ai-subscriptions.ts:6 -> features/chat/machine/agentproc.ts',
+      'hosts/bun/ai-subscriptions.ts:7 -> features/chat/machine/sdkstore.ts',
+      'hosts/bun/ai-subscriptions.ts:8 -> features/chat/machine/newadapter/oneshot.ts',
       'hosts/bun/state-worker.ts:2 -> features/chat/machine/host/env.ts',
     ]);
   });

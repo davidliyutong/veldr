@@ -11,7 +11,7 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { NotRegular, readRegularSync } from '#shared/host/regular.ts';
+import { FileTooLarge, NotRegular, readRegularSync } from '#shared/host/regular.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import type { ChatSpec } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -163,7 +163,7 @@ function prepareIsolatedCodexHome(userEnv: Env, scratchDir: string): string {
     if (e instanceof NotRegular) {
       throw new Fail('isolation_failed', 503, 'codex auth.json must be a regular file');
     }
-    if (e instanceof Error && e.message.startsWith('larger than ')) {
+    if (e instanceof FileTooLarge) {
       throw new Fail('isolation_failed', 503, 'codex auth.json is empty or exceeds size limit');
     }
     throw new Fail('isolation_failed', 503, 'codex failed to read auth.json for isolated run');

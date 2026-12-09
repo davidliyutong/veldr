@@ -7,7 +7,6 @@
 import { chmodSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { SLUG } from '#shared/lib/brand.ts';
-import type { Logger } from '#shared/lib/log.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { Adapter, chatSpec, oneShots } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -61,7 +60,6 @@ const MAX_VERSION_OUTPUT = 4096;
 export interface SubscriptionRunnerOptions {
   scratchRoot: string;
   runtime: SubscriptionExecutionRuntime;
-  logger?: Logger;
   /** Override acceptance gate (tests / verification harness). */
   gate?: SubscriptionGateOverride;
   /** Allow opt-in shared-auth subscriptions such as `agy` (also bound dynamically via setAllowOptIn). */

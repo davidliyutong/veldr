@@ -97,38 +97,69 @@ export function makeDirs(d: Dirs): void {
   makeRun(d.run);
 }
 
+/** Strips trailing path separators so POSIX lstat(2) inspects the final
+ * component itself instead of following a symlink, while preserving
+ * filesystem roots ('/' and Windows drive roots like 'C:\'). */
+function stripTrailingSep(dir: string): string {
+  if (dir.length <= 1) return dir;
+  if (process.platform === 'win32' && /^[A-Za-z]:[/\\]+$/.test(dir)) return dir.slice(0, 3);
+  const stripped = dir.replace(process.platform === 'win32' ? /[/\\]+$/ : /\/+$/, '');
+  return stripped || dir[0]!;
+}
+
 /** Creates the runtime directory dir, a directory of the user's alone with
  * mode 0700, and refuses one that is a link or another user's. */
 export function makeRun(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const fi = lstatSync(dir);
-  if (!fi.isDirectory()) throw new Error(`${dir} is not a directory`);
-  if (!ownDir(fi)) throw new Error(`${dir} is another user's`);
-  if ((fi.mode & 0o777) !== 0o700) chmodSync(dir, 0o700);
+  const clean = stripTrailingSep(dir);
+  let fi: Stats;
+  try {
+    fi = lstatSync(clean);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    mkdirSync(clean, { recursive: true, mode: 0o700 });
+    fi = lstatSync(clean);
+  }
+  if (fi.isSymbolicLink() || !fi.isDirectory()) throw new Error(`${clean} is not a directory`);
+  if (!ownDir(fi)) throw new Error(`${clean} is another user's`);
+  if ((fi.mode & 0o777) !== 0o700) chmodSync(clean, 0o700);
 }
 
 /** Creates dir with mode 0700, refuses symlinks, non-directories, or another
  * user's directory, and tightens looser modes to 0700 off Windows. */
 export async function ensurePrivateDir(dir: string, label?: string): Promise<void> {
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const st = await lstat(dir);
+  const clean = stripTrailingSep(dir);
+  let st: Stats;
+  try {
+    st = await lstat(clean);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    await mkdir(clean, { recursive: true, mode: 0o700 });
+    st = await lstat(clean);
+  }
   if (st.isSymbolicLink() || !st.isDirectory() || !ownDir(st)) {
-    throw new Fail('io', 500, `${label ?? dir} is unsafe`);
+    throw new Fail('io', 500, `${label ?? clean} is unsafe`);
   }
   if (process.platform !== 'win32' && (st.mode & 0o777) !== 0o700) {
-    await chmod(dir, 0o700);
+    await chmod(clean, 0o700);
   }
 }
 
 /** Synchronous counterpart to ensurePrivateDir. */
 export function ensurePrivateDirSync(dir: string, label?: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = lstatSync(dir);
+  const clean = stripTrailingSep(dir);
+  let st: Stats;
+  try {
+    st = lstatSync(clean);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    mkdirSync(clean, { recursive: true, mode: 0o700 });
+    st = lstatSync(clean);
+  }
   if (st.isSymbolicLink() || !st.isDirectory() || !ownDir(st)) {
-    throw new Fail('io', 500, `${label ?? dir} is unsafe`);
+    throw new Fail('io', 500, `${label ?? clean} is unsafe`);
   }
   if (process.platform !== 'win32' && (st.mode & 0o777) !== 0o700) {
-    chmodSync(dir, 0o700);
+    chmodSync(clean, 0o700);
   }
 }
 

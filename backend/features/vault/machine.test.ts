@@ -1,22 +1,24 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { connect } from 'node:net';
+import { connect, createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Duplex } from 'node:stream';
 import { runDir } from '#shared/host/hostdirs.ts';
 import { dataDir } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
-import { Op, readLine, writeLine, type Header, type VaultResponse } from '#shared/proto/agentproto/index.ts';
+import { Op, readLine, writeLine, type Header, type VaultProcess, type VaultResponse } from '#shared/proto/agentproto/index.ts';
 import { extended, extendedDescribe } from '#shared/testdata/extended.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import type { Session } from '#kernel/machines/transport/session.ts';
 import { Agent } from '#machine/agent.ts';
 import { inode } from '#machine/sockets.ts';
 import { rig, until, type Rig } from '#machine/testing.ts';
 import { vaultMachine } from './machine.ts';
 import { MCP_LINK_NAME, MCP_LINK_SCRIPT, isMcpLink, linkMCP, mcpSocketPath, platformLink } from './machine/link.ts';
-import { mergeLists, processChain, vaultRefusal } from './machine/socket.ts';
+import { mergeLists, processChain, relayVault, serveVault, vaultRefusal } from './machine/socket.ts';
 import { VAULT_SOCKET } from './protocol.ts';
 
 let r: Rig | undefined;
@@ -151,6 +153,142 @@ describe('the vault socket', () => {
     expect(chain[0].pid).toBe(process.pid);
     expect(chain.every((p) => p.pid > 1)).toBe(true);
     expect(chain.length).toBeLessThanOrEqual(8);
+  });
+
+  test('serveVault captures processChain on accept, caps waiting queue, and evicts closed waiters', async () => {
+    const run = tempDir('vault-queue-');
+    const sock = join(run, VAULT_SOCKET);
+    const ac = new AbortController();
+    const logs: string[] = [];
+    const chainsCaptured: number[] = [];
+    const closedServerPids: number[] = [];
+    const seenChains: Array<VaultProcess[] | undefined> = [];
+    let nextPid = 1000;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((res) => (releaseFirst = res));
+    let firstAskStarted!: () => void;
+    const firstStarted = new Promise<void>((res) => (firstAskStarted = res));
+    let askCount = 0;
+
+    const fakeSession = {
+      async ask(header: Header, _timeoutMs: number, signal: AbortSignal) {
+        askCount++;
+        const idx = askCount;
+        seenChains.push(header.process);
+        if (idx === 1) {
+          firstAskStarted();
+          await Promise.race([firstGate, new Promise<void>((res) => signal.addEventListener('abort', () => res(), { once: true }))]);
+        }
+        const st = new Duplex({
+          read() {},
+          write(_chunk, _enc, cb) {
+            cb();
+            this.push(JSON.stringify({ ok: true, values: { IDX: String(idx) } }) + '\n');
+            this.push(null);
+          },
+        });
+        const reader = new Reader(st);
+        return { reply: { ok: true }, conn: { stream: st as never, reader } };
+      },
+    };
+
+    const serving = serveVault({
+      run,
+      sessions: () => [fakeSession],
+      signal: ac.signal,
+      logger: (l) => logs.push(l),
+      everyMs: 50,
+      maxConns: 1,
+      maxWaiting: 2,
+      peerCred: (srvSock) => {
+        const pid = ++nextPid;
+        srvSock.once('close', () => closedServerPids.push(pid));
+        return { pid, uid: process.getuid!() };
+      },
+      chainOf: (pid) => {
+        chainsCaptured.push(pid);
+        return [{ pid, name: `proc-${pid}` }];
+      },
+    });
+
+    try {
+      await until(() => existsSync(sock), 'the vault socket');
+
+      // 1. First connection holds the single active slot.
+      const p1 = ask(sock, { tool: 'get', names: ['A'] });
+      await firstStarted;
+      expect(chainsCaptured).toEqual([1001]);
+
+      // 2. Second & third connections fill the wait queue (maxWaiting = 2);
+      //    their processChain must be captured immediately on accept, before slot 1 finishes.
+      const c2 = connect(sock);
+      await new Promise((res, rej) => c2.once('connect', res).once('error', rej));
+      await until(() => chainsCaptured.length === 2, 'second chain captured while queued');
+
+      const p3 = ask(sock, { tool: 'get', names: ['B'] });
+      await until(() => chainsCaptured.length === 3, 'third chain captured while queued');
+      expect(chainsCaptured).toEqual([1001, 1002, 1003]);
+      expect(askCount).toBe(1);
+
+      // 3. Fourth connection exceeds maxWaiting -> refused immediately with busy.
+      const resp4 = await ask(sock, { tool: 'get', names: ['C'] });
+      expect(resp4).toMatchObject({ ok: false, code: 'busy' });
+      expect(logs.some((l) => l.includes('queue full'))).toBe(true);
+
+      // 4. Closing queued c2 evicts it from waiting so a fifth connection fits in the queue.
+      c2.destroy();
+      await until(() => closedServerPids.includes(1002), 'c2 closed on server and evicted from waiting queue');
+      const p5 = ask(sock, { tool: 'get', names: ['D'] });
+      await until(() => chainsCaptured.length === 5, 'fifth chain captured while queued');
+
+      // 5. Release slot 1: p1, p3, and p5 all succeed with their accept-time chains.
+      releaseFirst();
+      const [r1, r3, r5] = await Promise.all([p1, p3, p5]);
+      expect(r1.ok).toBe(true);
+      expect(r3.ok).toBe(true);
+      expect(r5.ok).toBe(true);
+      expect(seenChains).toEqual([
+        [{ pid: 1001, name: 'proc-1001' }],
+        [{ pid: 1003, name: 'proc-1003' }],
+        [{ pid: 1005, name: 'proc-1005' }],
+      ]);
+    } finally {
+      ac.abort();
+      await serving;
+    }
+  });
+
+  test('relayVault stops immediately when signal is already aborted', async () => {
+    const srv = createServer();
+    await new Promise<void>((res) => srv.listen(0, '127.0.0.1', res));
+    const port = (srv.address() as { port: number }).port;
+    const serverSockP = new Promise<Socket>((res) => srv.once('connection', res));
+    const client = connect(port, '127.0.0.1');
+    const serverSock = await serverSockP;
+
+    let asked = 0;
+    const ac = new AbortController();
+    ac.abort();
+    try {
+      await relayVault(
+        [
+          {
+            ask() {
+              asked++;
+              return new Promise(() => {});
+            },
+          },
+        ],
+        serverSock,
+        [{ pid: process.pid, name: 'test' }],
+        ac.signal,
+      );
+      expect(asked).toBe(0);
+    } finally {
+      client.destroy();
+      serverSock.destroy();
+      await new Promise<void>((res) => srv.close(() => res()));
+    }
   });
 });
 

@@ -9,7 +9,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { NotRegular, readRegularSync } from '#shared/host/regular.ts';
+import { FileTooLarge, NotRegular, readRegularSync } from '#shared/host/regular.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import type { ChatSpec } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -133,7 +133,7 @@ export function readVerifiedCredentialFile(src: string, label: string): Buffer {
     if (e instanceof NotRegular) {
       throw new Fail('isolation_failed', 503, `${label} must be a regular file`);
     }
-    if (e instanceof Error && e.message.startsWith('larger than ')) {
+    if (e instanceof FileTooLarge) {
       throw new Fail('isolation_failed', 503, `${label} is empty or exceeds size limit`);
     }
     throw new Fail('isolation_failed', 503, `failed to read ${label} for isolated run`);

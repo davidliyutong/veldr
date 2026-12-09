@@ -152,8 +152,8 @@ export class ArtifactStore {
 
     const dest = this.pathOf(namespace, filename);
     const dir = join(this.rootDir, namespace);
-    await ensurePrivateDir(this.rootDir);
-    await ensurePrivateDir(dir);
+    await ensurePrivateDir(this.rootDir, 'artifact directory');
+    await ensurePrivateDir(dir, 'artifact directory');
 
     const tmp = join(dir, `.tmp-${filename}-${randomBytes(6).toString('hex')}`);
     let fh: FileHandle | undefined;

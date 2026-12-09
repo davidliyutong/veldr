@@ -11,10 +11,10 @@
 // and no reverse-proxy authentication or proxy secret header is accepted.
 import { isLoopbackIP } from '#shared/host/loopback.ts';
 
-/** The host part of a Host header or host:port, without brackets. */
+/** The host part of a Host header or host:port, without IPv6 brackets. */
 export function hostOnly(hostport: string): string {
   const m = /^\[([^\]]*)\](?::\d*)?$/.exec(hostport);
-  if (m) return m[1];
+  if (m && m[1].includes(':')) return m[1];
   const i = hostport.lastIndexOf(':');
   // One colon: host:port; more: a bare IPv6 address.
   if (i >= 0 && hostport.indexOf(':') === i) return hostport.slice(0, i);

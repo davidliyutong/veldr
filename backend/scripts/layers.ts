@@ -12,9 +12,10 @@
 //   - hosts/common/ never imports feature-private wire protocols
 //     (#shared/proto/hc/*, #shared/proto/chatproto/*), reaching terminals
 //     and chats through their exported control APIs instead;
-//   - hosts/bun/ never imports chat's internal machine modules
-//     (#features/chat/machine/{claude,codex,acp,host}/*), except the single
-//     worker entrypoint hosts/bun/state-worker.ts ->
+//   - hosts/bun/ never imports chat's machine internals
+//     (#features/chat/machine/*), except the public oneshot runtime
+//     (features/chat/machine/oneshot-runtime.ts) and the single worker
+//     entrypoint hosts/bun/state-worker.ts ->
 //     features/chat/machine/host/journal-worker.ts.
 //
 // Pre-existing cross-boundary imports are tracked in
@@ -61,8 +62,8 @@ export const KNOWN: readonly string[] = loadKnownLayerImports(DEFAULT_REPO_ROOT)
 
 /** Feature-private wire protocol prefixes forbidden from hosts/common/. */
 const HOST_COMMON_FORBIDDEN_PROTOS = ['shared/proto/hc', 'shared/proto/chatproto'] as const;
-/** Chat's internal machine subdirectories forbidden from hosts/bun/. */
-const CHAT_MACHINE_INTERNAL_RE = /^features\/chat\/machine\/(?:claude|codex|acp|host)\//;
+/** Chat machine modules that hosts/bun/ may import directly. */
+const HOST_BUN_CHAT_MACHINE_ALLOWED = new Set(['features/chat/machine/oneshot-runtime.ts']);
 /** Single worker-entrypoint exception for hosts/bun/ -> chat host internals. */
 const HOST_BUN_CHAT_INTERNAL_EXCEPTIONS = new Set(['hosts/bun/state-worker.ts -> features/chat/machine/host/journal-worker.ts']);
 
@@ -162,7 +163,8 @@ export function checkLayers(
         reason = 'hosts/common/ imports feature-private wire protocol (use the feature’s exported control API instead)';
       } else if (
         file.startsWith('hosts/bun/') &&
-        CHAT_MACHINE_INTERNAL_RE.test(target) &&
+        target.startsWith('features/chat/machine/') &&
+        !HOST_BUN_CHAT_MACHINE_ALLOWED.has(target) &&
         !HOST_BUN_CHAT_INTERNAL_EXCEPTIONS.has(`${file} -> ${target}`)
       ) {
         reason = 'hosts/bun/ imports chat machine internals (use features/chat/machine/oneshot-runtime.ts instead)';

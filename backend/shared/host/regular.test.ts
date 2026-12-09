@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { sha256File } from './checksum.ts';
-import { NotRegular, openRegular, readHandleMax, readRegular, readRegularStream, readRegularSync } from './regular.ts';
+import { FileTooLarge, NotRegular, openRegular, readHandleMax, readRegular, readRegularStream, readRegularSync } from './regular.ts';
 
 const isPosix = process.platform !== 'win32';
 
@@ -40,8 +40,32 @@ describe('shared/host/regular', () => {
     expect((await readRegular(empty, 0))?.length).toBe(0);
     expect(readRegularSync(empty, 0)?.length).toBe(0);
 
-    await expect(readRegular(file, 10)).rejects.toThrow('larger than 10 bytes');
-    expect(() => readRegularSync(file, 10)).toThrow('larger than 10 bytes');
+    const tooBigAsync = await catchErr(readRegular(file, 10));
+    expect(tooBigAsync).toBeInstanceOf(FileTooLarge);
+    expect((tooBigAsync as FileTooLarge).max).toBe(10);
+    expect((tooBigAsync as FileTooLarge).message).toBe('larger than 10 bytes');
+    expect((tooBigAsync as { code?: unknown }).code).toBeUndefined();
+
+    let tooBigSync: unknown;
+    try {
+      readRegularSync(file, 10);
+    } catch (e) {
+      tooBigSync = e;
+    }
+    expect(tooBigSync).toBeInstanceOf(FileTooLarge);
+    expect((tooBigSync as FileTooLarge).max).toBe(10);
+    expect((tooBigSync as FileTooLarge).message).toBe('larger than 10 bytes');
+    expect((tooBigSync as { code?: unknown }).code).toBeUndefined();
+
+    const { fh: fhTooBig } = await openRegular(file);
+    try {
+      const tooBigHandle = await catchErr(readHandleMax(fhTooBig, 10));
+      expect(tooBigHandle).toBeInstanceOf(FileTooLarge);
+      expect((tooBigHandle as FileTooLarge).max).toBe(10);
+      expect((tooBigHandle as FileTooLarge).message).toBe('larger than 10 bytes');
+    } finally {
+      await fhTooBig.close();
+    }
 
     expect(await readRegular(missing, 1024)).toBeNull();
     expect(readRegularSync(missing, 1024)).toBeNull();
@@ -84,8 +108,13 @@ describe('shared/host/regular', () => {
     const link = join(root, 'link.txt');
     const dangling = join(root, 'dangling.txt');
     writeFileSync(target, 'secret');
-    symlinkSync(target, link);
-    symlinkSync(join(root, 'absent.txt'), dangling);
+    try {
+      symlinkSync(target, link);
+      symlinkSync(join(root, 'absent.txt'), dangling);
+    } catch (e) {
+      if (!isPosix && (e as NodeJS.ErrnoException).code === 'EPERM') return;
+      throw e;
+    }
 
     expect((await readRegular(link, 1024))?.toString('utf8')).toBe('secret');
     expect(readRegularSync(link, 1024)?.toString('utf8')).toBe('secret');

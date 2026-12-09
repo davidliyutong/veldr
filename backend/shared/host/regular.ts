@@ -33,6 +33,19 @@ export class NotRegular extends Error {
   }
 }
 
+/** Raised when a regular file exceeds the caller's byte bound. Deliberately has
+ * no `.code` property so callers inspecting errno codes treat it as a non-errno
+ * failure. */
+export class FileTooLarge extends Error {
+  readonly max: number;
+
+  constructor(max: number) {
+    super(`larger than ${max} bytes`);
+    this.name = 'FileTooLarge';
+    this.max = max;
+  }
+}
+
 export interface OpenRegularOptions {
   /** Refuse a symbolic link at the final path component (throws ELOOP/EMLINK). */
   noFollow?: boolean;
@@ -99,10 +112,10 @@ export async function readRegularStream(path: string, opts: ReadRegularStreamOpt
   }
 }
 
-/** Reads up to max bytes from an open FileHandle; throws if the content
- * exceeds max bytes. */
+/** Reads up to max bytes from an open FileHandle; throws FileTooLarge if the
+ * content exceeds max bytes. */
 export async function readHandleMax(fh: FileHandle, max: number): Promise<Buffer> {
-  if (max < 0) throw new Error(`larger than ${max} bytes`);
+  if (max < 0) throw new FileTooLarge(max);
   const parts: Buffer[] = [];
   let total = 0;
   for (;;) {
@@ -111,7 +124,7 @@ export async function readHandleMax(fh: FileHandle, max: number): Promise<Buffer
     const { bytesRead } = await fh.read(chunk, 0, want, null);
     if (bytesRead === 0) break;
     total += bytesRead;
-    if (total > max) throw new Error(`larger than ${max} bytes`);
+    if (total > max) throw new FileTooLarge(max);
     parts.push(chunk.subarray(0, bytesRead));
   }
   return Buffer.concat(parts, total);
@@ -119,9 +132,9 @@ export async function readHandleMax(fh: FileHandle, max: number): Promise<Buffer
 
 /** Reads a regular file up to max bytes without blocking on FIFOs/devices;
  * returns null when ENOENT, throws NotRegular for non-regular files, or
- * throws when larger than max bytes. */
+ * throws FileTooLarge when larger than max bytes. */
 export async function readRegular(path: string, max: number, opts: OpenRegularOptions = {}): Promise<Buffer | null> {
-  if (max < 0) throw new Error(`larger than ${max} bytes`);
+  if (max < 0) throw new FileTooLarge(max);
   let fh: FileHandle;
   let stat: Stats;
   try {
@@ -131,7 +144,7 @@ export async function readRegular(path: string, max: number, opts: OpenRegularOp
     throw e;
   }
   try {
-    if (stat.size > max) throw new Error(`larger than ${max} bytes`);
+    if (stat.size > max) throw new FileTooLarge(max);
     return await readHandleMax(fh, max);
   } finally {
     await fh.close().catch(() => {});
@@ -141,7 +154,7 @@ export async function readRegular(path: string, max: number, opts: OpenRegularOp
 /** Synchronous counterpart to readRegular: non-blocking open, fstat regular
  * check, and bounded read capped at max bytes; returns null on ENOENT. */
 export function readRegularSync(path: string, max: number, opts: OpenRegularOptions = {}): Buffer | null {
-  if (max < 0) throw new Error(`larger than ${max} bytes`);
+  if (max < 0) throw new FileTooLarge(max);
   if (WIN32 && opts.noFollow) {
     let lst: Stats;
     try {
@@ -164,7 +177,7 @@ export function readRegularSync(path: string, max: number, opts: OpenRegularOpti
   try {
     const st = fstatSync(fd);
     assertRegular(st, opts);
-    if (st.size > max) throw new Error(`larger than ${max} bytes`);
+    if (st.size > max) throw new FileTooLarge(max);
     const parts: Buffer[] = [];
     let total = 0;
     for (;;) {
@@ -173,7 +186,7 @@ export function readRegularSync(path: string, max: number, opts: OpenRegularOpti
       const bytesRead = readSync(fd, chunk, 0, want, null);
       if (bytesRead === 0) break;
       total += bytesRead;
-      if (total > max) throw new Error(`larger than ${max} bytes`);
+      if (total > max) throw new FileTooLarge(max);
       parts.push(chunk.subarray(0, bytesRead));
     }
     return Buffer.concat(parts, total);

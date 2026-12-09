@@ -11,7 +11,7 @@
 //     background reads never scroll programs on the alternate screen
 //     (AGENTS.md).
 import { LAYOUT_DOCUMENT, layoutTerminalWorkspaces } from '#shared/lib/layout.ts';
-import type { Conn } from '#shared/proto/hc/index.ts';
+import { HCError, type Conn } from '#shared/proto/hc/index.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { Backend } from './backend.ts';
 import { hiddenRecord, isObject, otherMachine, type Rec } from './records.ts';
@@ -102,9 +102,9 @@ export function createTerminalControl(getBackend: (machine: string) => Backend |
       const placed = await placedTerminals(b.connection(), signal);
       const out: TerminalSummary[] = [];
       for (const addr of b.live()) {
-        if (b.isHidden(addr)) continue;
+        if (otherMachine(addr) || b.isHidden(addr)) continue;
         const rec = b.record(addr);
-        if (!rec || hiddenRecord(rec)) continue;
+        if (!rec || hiddenRecord(rec) || (typeof rec.address === 'string' && otherMachine(rec.address))) continue;
         const labels = isObject(rec.labels) ? rec.labels : {};
         out.push({
           id: addr,
@@ -132,10 +132,22 @@ export function createTerminalControl(getBackend: (machine: string) => Backend |
     },
 
     async writeInput(machine, terminalId, data, signal) {
-      const b = getBackend(machine);
-      const sh = b?.connection() ? shells(b) : undefined;
-      if (!sh) throw new Fail('terminals_unavailable', 503, 'terminal core is not connected');
-      await sh.send(terminalId, data, signal);
+      const { b } = requireConn(machine);
+      const local = b.localTarget(terminalId);
+      if (local === null || b.isHidden(local)) throw new Fail('not_found', 404, 'terminal not found');
+      try {
+        await shells(b).send(terminalId, data, signal);
+      } catch (e) {
+        if (e instanceof Fail) throw e;
+        if (e instanceof HCError) {
+          if (e.kind === 'not_found') throw new Fail('not_found', 404, 'terminal not found');
+          if (e.kind === 'unavailable') throw new Fail('terminals_unavailable', 503, 'terminal core is not connected');
+        }
+        if (e instanceof Error && e.message === 'the terminal core is not connected') {
+          throw new Fail('terminals_unavailable', 503, 'terminal core is not connected');
+        }
+        throw e;
+      }
     },
 
     async spawn(machine, opts) {

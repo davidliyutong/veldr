@@ -1,5 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { CHAT_HOST_NAME, HIDDEN_LABEL, hiddenValue } from '#shared/proto/agentproto/index.ts';
+import { HCError } from '#shared/proto/hc/index.ts';
+import { Fail } from '#kernel/fail.ts';
 import type { Backend } from './backend.ts';
 import { createTerminalControl } from './control.ts';
 
@@ -9,12 +11,18 @@ function fakeRig(
     hidden?: readonly string[];
     layout?: unknown;
     runReply?: Record<string, unknown>;
+    missing?: readonly string[];
+    attachedOverride?: Record<string, Record<string, unknown>>;
+    connectionSeq?: Array<boolean>;
   } = {},
 ) {
   const calls: Array<{ method: string; params: unknown }> = [];
   const written: Buffer[] = [];
   const hiddenSet = new Set(o.hidden ?? []);
+  const missingSet = new Set(o.missing ?? []);
   const records = o.records ?? {};
+  const attachedOverride = o.attachedOverride ?? {};
+  let connCall = 0;
 
   const conn = {
     async call(method: string, params: unknown) {
@@ -22,6 +30,7 @@ function fakeRig(
       if (method === 'doc.get') return o.layout ?? null;
       if (method === 'terminal.get') {
         const target = (params as { terminal: string }).terminal;
+        if (missingSet.has(target)) throw new HCError(-32000, `no terminal ${target}`, 'not_found', '');
         if (records[target]) return records[target];
         return { address: target, name: 'bash', labels: {} };
       }
@@ -33,7 +42,9 @@ function fakeRig(
     async attach(params: { terminal: string }) {
       calls.push({ method: 'terminal.attach', params });
       return {
-        attached: { terminal: records[params.terminal] ?? { address: params.terminal, name: 'bash', labels: {} } },
+        attached: {
+          terminal: attachedOverride[params.terminal] ?? records[params.terminal] ?? { address: params.terminal, name: 'bash', labels: {} },
+        },
         stream: {
           write: (b: Buffer) => void written.push(b),
           close: () => {},
@@ -46,7 +57,13 @@ function fakeRig(
     live: () => Object.keys(records),
     isHidden: (addr: string) => hiddenSet.has(addr),
     record: (addr: string) => records[addr],
-    connection: () => conn,
+    connection: () => {
+      if (o.connectionSeq) {
+        const idx = Math.min(connCall++, o.connectionSeq.length - 1);
+        return o.connectionSeq[idx] ? conn : null;
+      }
+      return conn;
+    },
     localTarget: (addr: string) => (addr.includes('/') ? null : addr),
   } as unknown as Backend;
 
@@ -61,6 +78,8 @@ describe('TerminalControl', () => {
         t_vis: { address: 't_vis', title: 'shell', state: 'live', cols: 80, rows: 24, labels: { workspace: 'ws1', protected: '1' } },
         t_hidden: { address: 't_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: hiddenValue(CHAT_HOST_NAME) } },
         t_hidden_rec: { address: 't_hidden_rec', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: hiddenValue(CHAT_HOST_NAME) } },
+        'box/t9': { address: 'box/t9', title: 'remote', state: 'live', labels: {} },
+        t_other_rec: { address: 'box/t10', title: 'remote-rec', state: 'live', labels: {} },
         t_user: { address: 't_user', name: 'zsh', state: 'live', cwd: '/work', labels: { protected: 'true' } },
         t_run: { address: 't_run', title: 'build', state: 'live', labels: { workspace: 'ws1' } },
         t_none: { address: 't_none', title: 'stray', state: 'live', labels: {} },
@@ -135,18 +154,50 @@ describe('TerminalControl', () => {
     await expect(r3.control.spawn('local', { workspaceId: 'ws1' })).rejects.toMatchObject({ code: 'spawn_failed', status: 502 });
   });
 
-  test('writeInput writes bytes through shells and close kills visible terminals while refusing hidden/other-machine ones', async () => {
+  test('writeInput writes bytes through shells and maps hidden, other-machine, missing, and disconnect errors to Fail', async () => {
     const { calls, written, control } = fakeRig({
       hidden: ['t_hidden'],
+      missing: ['t_gone'],
       records: {
         t_vis: { address: 't_vis', name: 'bash', cols: 80, rows: 24, labels: {} },
         t_hidden: { address: 't_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: hiddenValue(CHAT_HOST_NAME) } },
+        t_hidden_rec: { address: 't_hidden_rec', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: hiddenValue(CHAT_HOST_NAME) } },
+        t_becomes_hidden: { address: 't_becomes_hidden', name: 'bash', cols: 80, rows: 24, labels: {} },
         t_other: { address: 'box/t9', name: 'bash', labels: {} },
+      },
+      attachedOverride: {
+        t_becomes_hidden: { address: 't_becomes_hidden', name: CHAT_HOST_NAME, labels: { [HIDDEN_LABEL]: hiddenValue(CHAT_HOST_NAME) } },
       },
     });
 
     await control.writeInput('local', 't_vis', 'echo hi\n');
     expect(Buffer.concat(written).toString('utf8')).toBe('echo hi\n');
+
+    for (const target of ['t_hidden', 't_hidden_rec', 't_becomes_hidden', 't_other', 'box/t9', 't_gone']) {
+      let err: unknown;
+      try {
+        await control.writeInput('local', target, 'should-not-write\n');
+      } catch (e) {
+        err = e;
+      }
+      expect(err).toBeInstanceOf(Fail);
+      expect(err).toMatchObject({ code: 'not_found', status: 404, message: 'terminal not found' });
+    }
+    expect(Buffer.concat(written).toString('utf8')).toBe('echo hi\n');
+
+    // Mid-call core disconnect between requireConn and shells.send maps to 503 Fail.
+    const dropRig = fakeRig({
+      records: { t_vis: { address: 't_vis', name: 'bash', cols: 80, rows: 24, labels: {} } },
+      connectionSeq: [true, false],
+    });
+    let dropErr: unknown;
+    try {
+      await dropRig.control.writeInput('local', 't_vis', 'x');
+    } catch (e) {
+      dropErr = e;
+    }
+    expect(dropErr).toBeInstanceOf(Fail);
+    expect(dropErr).toMatchObject({ code: 'terminals_unavailable', status: 503 });
 
     await control.close('local', 't_vis');
     expect(calls.find((c) => c.method === 'terminal.kill')?.params).toEqual({ terminal: 't_vis' });

@@ -118,13 +118,19 @@ test('loopback addresses', () => {
     ['10.0.0.1', null],
     ['127.999.999.999', null],
     ['127.0.0.1%lo0', null],
+    ['::1%lo0', 6],
+    ['::1%eth0.100', 6],
+    ['::1%', null],
+    ['::1% foo', null],
+    ['::1%lo0%extra', null],
     ['fe80::1%lo0', null],
     ['localhost', null],
   ];
   for (const [a, want] of cases) expect([a, loopbackFamily(a)]).toEqual([a, want]);
+  expect(loopbackFamily('::1%lo0', { allowZone: false })).toBeNull();
 });
 
-test('isLoopbackIP handles bare and bracketed loopback IPs', () => {
+test('isLoopbackIP handles bare and bracketed loopback IPs and rejects invalid brackets or zones', () => {
   const cases: Array<[string, boolean]> = [
     ['127.0.0.1', true],
     ['127.255.255.254', true],
@@ -136,8 +142,16 @@ test('isLoopbackIP handles bare and bracketed loopback IPs', () => {
     ['[::ffff:127.0.0.1]', true],
     ['::ffff:7f00:1', true],
     ['[::ffff:7f00:1]', true],
-    ['::1%lo0', true],
-    ['[::1%lo0]', true],
+    ['[127.0.0.1]', false],
+    ['[127.255.255.254]', false],
+    ['[]', false],
+    ['::1%', false],
+    ['::1%lo0', false],
+    ['[::1%lo0]', false],
+    ['::1%evil.com', false],
+    ['[::1%evil.com]', false],
+    ['::1% foo', false],
+    ['::ffff:127.0.0.1%eth0', false],
     ['[::1', false],
     ['::1]', false],
     ['127.999.999.999', false],
@@ -149,4 +163,12 @@ test('isLoopbackIP handles bare and bracketed loopback IPs', () => {
     ['', false],
   ];
   for (const [h, want] of cases) expect([h, isLoopbackIP(h)]).toEqual([h, want]);
+
+  // Explicit allowZone: true accepts valid RFC 4007 zones on IPv6 only.
+  expect(isLoopbackIP('::1%lo0', { allowZone: true })).toBe(true);
+  expect(isLoopbackIP('[::1%lo0]', { allowZone: true })).toBe(true);
+  expect(isLoopbackIP('::1%', { allowZone: true })).toBe(false);
+  expect(isLoopbackIP('::1% foo', { allowZone: true })).toBe(false);
+  expect(isLoopbackIP('[127.0.0.1]', { allowZone: true })).toBe(false);
+  expect(isLoopbackIP('127.0.0.1%lo0', { allowZone: true })).toBe(false);
 });

@@ -25,8 +25,10 @@ import { servePeerSocket } from '#machine/sockets.ts';
 import { parentOf } from '#machine/sys/proc.ts';
 import { VAULT_SOCKET } from '../protocol.ts';
 
-/** Bounds the MCP server connections relayed at once; more wait. */
-const MAX_CONNS = 16;
+/** Bounds the MCP server connections relayed at once; more wait up to MAX_WAITING. */
+export const MAX_CONNS = 16;
+/** Bounds the number of accepted connections queued behind MAX_CONNS. */
+export const MAX_WAITING = 64;
 /** How long a request waits for the MCP server's request, and each hub
  * for its reply to the stream. */
 const ASK_MS = 30_000;
@@ -38,6 +40,12 @@ export interface VaultSocketOptions {
   logger: Logger;
   everyMs?: number;
   peerCred?: (c: Socket) => { pid: number; uid: number };
+  /** Override max active concurrent relays (tests). */
+  maxConns?: number;
+  /** Override max queued connections behind maxConns (tests). */
+  maxWaiting?: number;
+  /** Override process-chain lookup (tests). */
+  chainOf?: (pid: number) => VaultProcess[];
 }
 
 /** The process pid (connected to vault.sock) and its parents, up to
@@ -58,35 +66,113 @@ export function processChain(pid: number): VaultProcess[] {
 /** Serves vault.sock until signal ends; the newest agent of the instance
  * serves it (sockets.ts). */
 export function serveVault(o: VaultSocketOptions): Promise<void> {
+  const maxConns = Math.max(1, o.maxConns ?? MAX_CONNS);
+  const maxWaiting = Math.max(0, o.maxWaiting ?? MAX_WAITING);
+  const chainOf = o.chainOf ?? processChain;
   let active = 0;
-  const waiting: Array<() => void> = [];
-  const slot = async () => {
-    if (active < MAX_CONNS) {
+  interface Waiter {
+    c: Socket;
+    wake: (acquired: boolean) => void;
+    cancel: () => void;
+  }
+  const waiting: Waiter[] = [];
+
+  const wakeAllCancelled = () => {
+    for (const w of waiting.splice(0)) w.cancel();
+  };
+  o.signal.addEventListener('abort', wakeAllCancelled, { once: true });
+
+  const acquire = (c: Socket): Promise<boolean> | boolean => {
+    if (o.signal.aborted || c.destroyed) return false;
+    if (active < maxConns) {
       active++;
+      return true;
+    }
+    if (waiting.length >= maxWaiting) return false;
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const watchClose = () => {};
+      const done = (acquired: boolean) => {
+        if (settled) return;
+        settled = true;
+        c.off('readable', watchClose);
+        c.off('close', onGone);
+        c.off('error', onGone);
+        const idx = waiting.indexOf(entry);
+        if (idx >= 0) waiting.splice(idx, 1);
+        resolve(acquired);
+      };
+      const onGone = () => done(false);
+      const entry: Waiter = {
+        c,
+        wake: (acquired) => done(acquired),
+        cancel: () => done(false),
+      };
+      waiting.push(entry);
+      // listenUnix sets pauseOnConnect: true; attaching a 'readable' listener
+      // keeps the socket paused (buffering up to highWaterMark without losing
+      // bytes) while enabling EOF/close delivery so disconnected waiters evict.
+      c.on('readable', watchClose);
+      c.once('close', onGone);
+      c.once('error', onGone);
+      if (o.signal.aborted || c.destroyed) done(false);
+    });
+  };
+
+  const release = () => {
+    while (waiting.length > 0) {
+      const next = waiting.shift()!;
+      if (o.signal.aborted || next.c.destroyed) {
+        next.cancel();
+        continue;
+      }
+      next.wake(true);
       return;
     }
-    await new Promise<void>((r) => waiting.push(r));
+    active--;
   };
-  const release = () => {
-    const next = waiting.shift();
-    if (next) next();
-    else active--;
-  };
+
   return servePeerSocket(
     'vault',
     posix.join(o.run, VAULT_SOCKET),
     (c, cred) => {
+      if (o.signal.aborted || c.destroyed) {
+        c.destroy();
+        return;
+      }
+      // Capture the caller's process chain immediately on accept, before waiting
+      // in the concurrency queue, to avoid PID recycling or parent exit windows.
+      const chain = chainOf(cred.pid);
+      const slot = acquire(c);
+      if (slot === false) {
+        o.logger('vault: refused a connection: queue full');
+        void writeLine(c, { ok: false, code: 'busy', error: 'too many vault requests queued' } satisfies VaultResponse)
+          .catch(() => {})
+          .finally(() => c.end());
+        return;
+      }
       void (async () => {
-        await slot();
+        const acquired = slot === true ? true : await slot;
+        if (!acquired) {
+          c.destroy();
+          return;
+        }
         try {
-          await relayVault(o.sessions(), c, processChain(cred.pid), o.signal);
+          if (o.signal.aborted || c.destroyed) {
+            c.destroy();
+            return;
+          }
+          await relayVault(o.sessions(), c, chain, o.signal);
         } finally {
           release();
         }
       })();
     },
     { signal: o.signal, logger: o.logger, everyMs: o.everyMs, peerCred: o.peerCred },
-  );
+  ).finally(() => {
+    o.signal.removeEventListener('abort', wakeAllCancelled);
+    wakeAllCancelled();
+  });
 }
 
 /** Asks every session's hub for one MCP server request (once it sent it,
@@ -101,10 +187,16 @@ export async function relayVault(
   chain: VaultProcess[],
   signal: AbortSignal,
 ): Promise<void> {
+  if (signal.aborted) {
+    c.destroy();
+    return;
+  }
   const reader = new Reader(c);
   const answer = (r: VaultResponse) => writeLine(c, r).catch(() => {});
   try {
     const t = setTimeout(() => c.destroy(), ASK_MS);
+    const abortRead = () => c.destroy();
+    signal.addEventListener('abort', abortRead, { once: true });
     let line: string;
     try {
       line = await reader.line(1 << 20);
@@ -112,7 +204,9 @@ export async function relayVault(
       return;
     } finally {
       clearTimeout(t);
+      signal.removeEventListener('abort', abortRead);
     }
+    if (signal.aborted) return;
     let raw: unknown;
     let req: VaultRequest;
     try {
@@ -126,9 +220,11 @@ export async function relayVault(
     const ac = new AbortController();
     const stop = () => ac.abort();
     signal.addEventListener('abort', stop, { once: true });
+    if (signal.aborted) stop();
     // The MCP server sends nothing more: its leaving is the end.
     const rest = reader.release();
     rest.on('end', stop).on('close', stop).on('error', stop);
+    if (c.destroyed) stop();
     rest.resume();
     try {
       const refusals: VaultResponse[] = [];
@@ -172,6 +268,7 @@ async function askVault(s: Pick<MachineSession, 'ask'>, chain: VaultProcess[], r
   const st = conn.stream;
   const end = () => st.destroy();
   signal.addEventListener('abort', end, { once: true });
+  if (signal.aborted) end();
   try {
     await writeLine(st, raw);
     // The hub bounds the wait for the user's answer itself.

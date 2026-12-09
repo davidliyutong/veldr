@@ -81,11 +81,23 @@ export async function other<T = Server>(addr: AddressInfo | string | null, liste
   }
 }
 
+/** Valid RFC 4007 IPv6 zone identifier characters (non-empty). */
+const ZONE_ID_RE = /^[A-Za-z0-9._-]+$/;
+
 /** 4 or 6 for a loopback address of that family (an IPv4-mapped one is of
- * IPv4), null for any other address. */
-export function loopbackFamily(address: string): 4 | 6 | null {
+ * IPv4), null for any other address. Accepts valid RFC 4007 IPv6 `%zone`
+ * suffixes by default; pass `{ allowZone: false }` to reject zones (e.g. for
+ * HTTP Host or URL validation). */
+export function loopbackFamily(address: string, opts: { allowZone?: boolean } = {}): 4 | 6 | null {
   if (isIPv4(address)) return address.startsWith('127.') ? 4 : null;
-  const a = address.replace(/%.*$/, ''); // a zone (IPv6 only)
+  let a = address;
+  const pct = address.indexOf('%');
+  if (pct >= 0) {
+    if (opts.allowZone === false) return null;
+    const zone = address.slice(pct + 1);
+    if (!ZONE_ID_RE.test(zone)) return null;
+    a = address.slice(0, pct);
+  }
   if (!isIPv6(a)) return null;
   const groups = expandIPv6(a);
   if (groups === null) return null;
@@ -94,10 +106,16 @@ export function loopbackFamily(address: string): 4 | 6 | null {
   return groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1 ? 6 : null;
 }
 
-/** Whether host is a loopback IPv4 or IPv6 address (with optional `[brackets]`). */
-export function isLoopbackIP(host: string): boolean {
-  const h = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
-  return loopbackFamily(h) !== null;
+/** Whether host is a loopback IPv4 or IPv6 address (with optional `[brackets]`
+ * for IPv6 literals only). Disallows IPv6 `%zone` suffixes by default for HTTP
+ * Host / URL validation; pass `{ allowZone: true }` to accept valid zones. */
+export function isLoopbackIP(host: string, opts: { allowZone?: boolean } = {}): boolean {
+  let h = host;
+  if (host.startsWith('[') && host.endsWith(']')) {
+    h = host.slice(1, -1);
+    if (!h.includes(':')) return false;
+  }
+  return loopbackFamily(h, { allowZone: opts.allowZone ?? false }) !== null;
 }
 
 /** The eight 16-bit groups of IPv6 address a (which isIPv6 accepted). */

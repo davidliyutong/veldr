@@ -77,8 +77,13 @@ describe('shared/host/path', () => {
 
     const goodLink = join(bin, 'linked');
     const badLink = join(bin, 'dangling');
-    symlinkSync(target, goodLink);
-    symlinkSync(join(root, 'does-not-exist'), badLink);
+    try {
+      symlinkSync(target, goodLink);
+      symlinkSync(join(root, 'does-not-exist'), badLink);
+    } catch (e) {
+      if (!isPosix && (e as NodeJS.ErrnoException).code === 'EPERM') return;
+      throw e;
+    }
 
     expect(await lookPath('linked', bin)).toBe(goodLink);
     expect(lookPathSync('linked', bin)).toBe(goodLink);

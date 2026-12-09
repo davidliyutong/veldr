@@ -412,6 +412,70 @@ describe('string-level plugin boundaries (P3 #9)', () => {
     ]);
   });
 
+  it('catches JSX className={...} expressions and 2nd+ classList arguments without false positives on comparisons', () => {
+    const root = makeRepo({
+      'web/src/plugins/vscode/vscode.css': '.code-slot { position: relative; }\n.code-frame { inset: 0; }\n',
+      'web/src/plugins/git/git.css': '.git-row { display: flex; }\n',
+      'web/src/components/Bypass.tsx': [
+        'export function Bypass(el: HTMLElement, ok: boolean, mode: string, x: string) {',
+        "  el.classList.add('active', 'code-slot');",
+        "  el.classList.remove('active', 'code-frame');",
+        "  el.classList.toggle('active', mode === 'git-row');",
+        "  el.classList.toggle(ok ? 'active' : 'git-row', true);",
+        '  return (',
+        "    <div className={'code-slot'}>",
+        "      <span className={ok ? 'code-frame' : 'other'} />",
+        '      <span className={`git-row ${x}`} />',
+        "      <span className={mode === 'code-slot' ? 'plain' : 'other'} />",
+        '    </div>',
+        '  );',
+        '}',
+      ].join('\n'),
+    });
+
+    const report = checkPluginCssBoundaries(root, new Set());
+    expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.value}`)).toEqual([
+      'web/src/components/Bypass.tsx:2 -> code-slot',
+      'web/src/components/Bypass.tsx:3 -> code-frame',
+      'web/src/components/Bypass.tsx:5 -> git-row',
+      'web/src/components/Bypass.tsx:7 -> code-slot',
+      'web/src/components/Bypass.tsx:8 -> code-frame',
+      'web/src/components/Bypass.tsx:9 -> git-row',
+    ]);
+  });
+
+  it('catches canUsePlugin with arbitrary 1st arg, page/section comparisons, loose right-hand ==/!=, and nested dotted targets', () => {
+    const root = makeRepo({
+      'web/src/plugins/vscode/index.ts': "export const id = 'vscode';\n",
+      'web/src/plugins/chat/index.ts': "export const id = 'chat';\n",
+      'web/src/components/BypassIds.tsx': [
+        "export const a = canUsePlugin(state.caps, 'vscode');",
+        "export const b = canUsePlugin(useAccess.getState().capabilities, 'chat');",
+        "export const c = page === 'vscode';",
+        "export const d = section !== 'chat';",
+        "export const e = 'vscode' == p.id;",
+        "export const f = 'chat' != a.b.plugin;",
+        "export const g = 'vscode' === a.b.plugin;",
+        "export const h = 'chat' === a?.b?.id;",
+        "export const ok1 = otherFn(canUsePlugin(caps, 'other'), 'vscode');",
+        "export const ok2 = 'vscode' === a.b.kind;",
+        "export const ok3 = nav.page === 'chat';",
+      ].join('\n'),
+    });
+
+    const report = checkCorePluginIds(root, new Set());
+    expect(report.violations.map((v) => `${v.file}:${v.line} -> ${v.plugin}`)).toEqual([
+      'web/src/components/BypassIds.tsx:1 -> vscode',
+      'web/src/components/BypassIds.tsx:2 -> chat',
+      'web/src/components/BypassIds.tsx:3 -> vscode',
+      'web/src/components/BypassIds.tsx:4 -> chat',
+      'web/src/components/BypassIds.tsx:5 -> vscode',
+      'web/src/components/BypassIds.tsx:6 -> chat',
+      'web/src/components/BypassIds.tsx:7 -> vscode',
+      'web/src/components/BypassIds.tsx:8 -> chat',
+    ]);
+  });
+
   it('passes all string-level plugin boundary checks on the live repository with zero leaks in Workspace/TerminalPreviewCurtain/selectionScope', () => {
     const i18n = checkPluginI18nBoundaries(REPO_ROOT);
     const css = checkPluginCssBoundaries(REPO_ROOT);

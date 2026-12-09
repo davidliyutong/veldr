@@ -8,7 +8,7 @@ import { createSubscriptionRunner, type SubscriptionRunnerOptions } from '#featu
 import { createChatOneshotRuntime, type ChatOneshotRuntimeOptions } from '#features/chat/machine/oneshot-runtime.ts';
 
 export interface BunSubscriptionOptions
-  extends Omit<SubscriptionRunnerOptions, 'scratchRoot' | 'runtime' | 'logger'>, Omit<ChatOneshotRuntimeOptions, 'baseDir' | 'home'> {
+  extends Omit<SubscriptionRunnerOptions, 'scratchRoot' | 'runtime'>, Omit<ChatOneshotRuntimeOptions, 'baseDir' | 'home'> {
   nodeInstance: string;
   /** Override base data directory (tests). */
   baseDir?: string;
@@ -38,7 +38,6 @@ export function createBunSubscriptionRunner(o: BunSubscriptionOptions): Subscrip
   return createSubscriptionRunner({
     scratchRoot,
     runtime,
-    logger: o.logger,
     gate: o.gate,
     allowOptIn: o.allowOptIn,
     resolveBin: o.resolveBin,
