@@ -826,6 +826,11 @@
       "kind": "http"
     },
     {
+      "method": "POST",
+      "path": "/api/machines/resume",
+      "kind": "http"
+    },
+    {
       "method": "DELETE",
       "path": "/api/p/ai/cache",
       "kind": "http"

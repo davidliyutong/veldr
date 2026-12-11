@@ -415,11 +415,18 @@ function NativeBrowserFrame({ k, page }: { k: string; page: Page }) {
   }, [k, viewId, page.src, page.profile, page.isApp]);
 
   // Bind the mounted slot DOM element to the document's NativeViewCoordinator
-  // for rAF-coalesced `browser.place(viewId, rect | null)` & `[data-float]` occlusion.
+  // for pre-paint microtask-coalesced `browser.place(viewId, rect | null)` & `[data-float]` occlusion.
+  const hadHandleRef = useRef(false);
   useLayoutEffect(() => {
     const el = shown ? slotElement(k) : undefined;
     if (!el || !ready) {
-      host().browser.place(viewId, null);
+      // When a previously registered coordinator handle just disposed, the
+      // coordinator already coalesced its hide after any incoming tab's show;
+      // avoid firing a duplicate synchronous hide ahead of the incoming view.
+      if (!hadHandleRef.current && ready) {
+        host().browser.place(viewId, null);
+      }
+      hadHandleRef.current = false;
       return;
     }
     const coord = nativeViewsFor(el.ownerDocument);
@@ -428,6 +435,7 @@ function NativeBrowserFrame({ k, page }: { k: string; page: Page }) {
       visible: true,
       place: (rect) => host().browser.place(viewId, rect),
     });
+    hadHandleRef.current = true;
     return () => handle.dispose();
   }, [k, viewId, shown, ready]);
 
@@ -510,7 +518,7 @@ function useKeepAlive(k: string, page: Page) {
 /** The body of a browser pane on screen: the layer places the pane's native
  * WebContentsView over it, with an inline top-right <PaneFindBar /> strip when
  * find-in-page is active so the native view resizes beneath it without occlusion. */
-export function BrowserSlot({ m, id, children }: { m: string; id: string; children?: ReactNode }) {
+export function BrowserSlot({ m, id, shown = true, children }: { m: string; id: string; shown?: boolean; children?: ReactNode }) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const ref = useRef<HTMLDivElement>(null);
   const k = frameKey(m, id);
@@ -525,10 +533,10 @@ export function BrowserSlot({ m, id, children }: { m: string; id: string; childr
   const findingRef = useRef(false);
   findingRef.current = finding;
 
-  useLayoutEffect(() => showSlot({ m, id }, ref.current!), [m, id]);
+  useLayoutEffect(() => (shown ? showSlot({ m, id }, ref.current!) : undefined), [m, id, shown]);
   // The pane may have moved or toggled the find strip without changing outer size.
   useLayoutEffect(() => {
-    if (ref.current) nudgeNativeViews(ref.current.ownerDocument);
+    if (shown && ref.current) nudgeNativeViews(ref.current.ownerDocument);
   });
 
   // Subscribe to Chromium `found-in-page` updates while the find bar is open.

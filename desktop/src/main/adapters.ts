@@ -154,6 +154,7 @@ export class ElectronAdapters {
       rawWebContents: raw.webContents,
       setBounds: (rect) => raw.setBounds(rect),
       setVisible: (visible) => raw.setVisible(visible),
+      setBackgroundColor: (color) => raw.setBackgroundColor(color),
     };
     this.rawViews.set(wrapper, raw);
     return wrapper;
@@ -211,6 +212,7 @@ export class ElectronAdapters {
       webContents: this.adaptVscodeContents(raw.webContents),
       setBounds: (rect) => raw.setBounds(rect),
       setVisible: (visible) => raw.setVisible(visible),
+      setBackgroundColor: (color) => raw.setBackgroundColor(color),
     };
     this.rawViews.set(wrapper, raw);
     return wrapper;

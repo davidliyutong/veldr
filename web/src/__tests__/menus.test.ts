@@ -829,16 +829,25 @@ describe('machineMenu', () => {
         expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'PUT', body: JSON.stringify({ enabled: false }) });
       }
 
-      // Connecting / auto-retrying machines offer Stop (not Retry); parked/stopped machines offer Retry (not Stop).
+      // Connecting machines offer Stop (not Retry); error machines waiting in slow/auto retry offer BOTH Stop and Retry;
+      // explicitly stopped machines offer Retry (not Stop).
       connMock.stop.mockClear();
       connMock.retry.mockClear();
+      useStore.getState().setMachines([ssh('connecting')]);
+      const connectingLabels = labels(tidy(machineMenu('gpu')));
+      expect(connectingLabels).toContain('Stop');
+      expect(connectingLabels).not.toContain('Retry');
+
       useStore.getState().setMachines([{ ...ssh('error'), retrying: true }]);
       const retryingLabels = labels(tidy(machineMenu('gpu')));
       expect(retryingLabels).toContain('Stop');
-      expect(retryingLabels).not.toContain('Retry');
+      expect(retryingLabels).toContain('Retry');
       find(machineMenu('gpu'), 'Stop').run!();
       expect(connMock.stop).toHaveBeenCalledWith('gpu');
+      find(machineMenu('gpu'), 'Retry').run!();
+      expect(connMock.retry).toHaveBeenCalledWith('gpu');
 
+      connMock.retry.mockClear();
       useStore.getState().setMachines([{ ...ssh('error'), stopped: true }]);
       const stoppedLabels = labels(tidy(machineMenu('gpu')));
       expect(stoppedLabels).toContain('Retry');

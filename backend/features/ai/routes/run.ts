@@ -18,11 +18,14 @@ export function registerRunRoutes(rctx: AiRouteContext): void {
   ctx.api.post('/run', jsonBody(runRequestSchema, { limit: MAX_RUN_BODY_BYTES }), async (c) => {
     const body = c.req.valid('json');
     // A viewer reaches no AI route (the ai category needs operate,
-    // kernel/access/types.ts VIEW_OPERATIONS). A commit message reads the
-    // machine's staged diff and history: only for whoever may read its
-    // repositories there, whatever the AI plugin's grant.
+    // kernel/access/types.ts VIEW_OPERATIONS). Commit messages read a
+    // machine's staged diff and history, and reviews read and write its
+    // review cache (live and cacheOnly): only for whoever may use git on
+    // that machine, whatever the AI plugin's grant.
     checkRunPayloadBounds(body);
-    if (body.task === 'commit' && !ctx.caller(c).machineLevel(body.machine, 'git', 'git')) throw forbidden();
+    if ((body.task === 'commit' || body.task === 'review') && !ctx.caller(c).machineLevel(body.machine, 'git', 'git')) {
+      throw forbidden();
+    }
 
     // Pure cache-hydration lookups for review never invoke a provider, never
     // occupy a concurrency slot, never emit ai.run audit rows, and never inflate

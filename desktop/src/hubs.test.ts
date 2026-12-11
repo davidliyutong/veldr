@@ -1497,6 +1497,191 @@ test('HublinkStreamPort closes both ends so sequential requests leave zero open 
   await assertSequentialRequestsLeaveZeroStreams(16);
 });
 
+test('RemoteHubManager client keepAlive and onSystemResume recover half-open and backed-off sessions', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-resume-'));
+  try {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const settle = async (turns = 6) => {
+      for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r));
+    };
+
+    const remote = createMockRemoteHub('resume-hub');
+    let dials = 0;
+    let failDials = false;
+    let dropTraffic = false;
+
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: '1.0.0-test',
+      defaultDeviceName: 'Test Desktop',
+      reconnectMinMs: 1_000,
+      reconnectMaxMs: 30_000,
+      keepAliveIntervalMs: 30_000,
+      keepAliveTimeoutMs: 15_000,
+      keepAliveMisses: 2,
+      resumeProbeTimeoutMs: 5_000,
+      dialTransport: async () => {
+        dials++;
+        if (failDials) throw new Error('vpn handshaking');
+        const { client, server } = createMemoryTransportPair();
+        // Wrap both ends' lane sends to blackhole traffic on demand (simulates a half-open VPN tunnel).
+        for (const end of [client, server]) {
+          for (const lane of [end.lanes.control, end.lanes.events, end.lanes.bulk]) {
+            const orig = lane.send.bind(lane);
+            lane.send = (data) => (dropTraffic ? true : orig(data));
+          }
+        }
+        void remote.acceptTransport(server).catch(() => {});
+        return client;
+      },
+    });
+    await mgr.start();
+    await mgr.store.upsert({
+      id: remote.hubId,
+      name: 'Resume Hub',
+      address: { kind: 'ssh', target: 'dev@resume' },
+      pubkey: remote.pubkeyHex,
+      notifications: true,
+    });
+
+    // 1. Connect, then blackhole traffic: client-side keepAlive tears down the dead session after 2 misses and reconnects.
+    const snap1 = await mgr.connect(remote.hubId);
+    assert.equal(snap1.state, 'connected');
+    const firstSess = snap1.session!;
+    await settle();
+
+    dropTraffic = true;
+    // Miss 1: interval 30s + timeout 15s
+    t.mock.timers.tick(30_000);
+    await settle();
+    t.mock.timers.tick(15_000);
+    await settle();
+    assert.equal(firstSess.mux.closed, false);
+    // Miss 2: interval 30s + timeout 15s -> onDead closes session & schedules reconnect in 1s.
+    t.mock.timers.tick(30_000);
+    await settle();
+    t.mock.timers.tick(15_000);
+    await settle();
+    assert.equal(firstSess.mux.closed, true);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
+
+    // Reconnect timer fires after 1s and establishes a fresh session.
+    dropTraffic = false;
+    t.mock.timers.tick(1_000);
+    await settle(12);
+    const secondSess = mgr.snapshot(remote.hubId).session!;
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connected');
+    assert.ok(secondSess && secondSess !== firstSess);
+
+    // 2. onSystemResume() immediately probes a half-open session and tears it down in 5s (not 90s keepAlive).
+    dropTraffic = true;
+    failDials = true;
+    mgr.onSystemResume();
+    await settle();
+    t.mock.timers.tick(5_000);
+    await settle();
+    assert.equal(secondSess.mux.closed, true);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
+
+    // 3. Let reconnect backoff grow (1s -> 2s -> 4s), then onSystemResume() cancels backoff and connects at once.
+    t.mock.timers.tick(1_000);
+    await settle();
+    t.mock.timers.tick(2_000);
+    await settle();
+    const dialsBeforeWake = dials;
+    dropTraffic = false;
+    failDials = false;
+    mgr.onSystemResume();
+    await settle(12);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connected');
+    assert.equal(dials, dialsBeforeWake + 1);
+
+    mgr.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('RemoteHubManager onSystemResume resets stale backoff during an in-flight pre-sleep dial', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-resume-inflight-'));
+  try {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const settle = async (turns = 6) => {
+      for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r));
+    };
+
+    const remote = createMockRemoteHub('resume-inflight-hub');
+    let dials = 0;
+    let mode: 'fail' | 'hang' | 'succeed' = 'fail';
+    let rejectInFlight: ((err: Error) => void) | undefined;
+
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: '1.0.0-test',
+      defaultDeviceName: 'Test Desktop',
+      reconnectMinMs: 1_000,
+      reconnectMaxMs: 30_000,
+      dialTransport: async () => {
+        dials++;
+        if (mode === 'fail') throw new Error('pre-sleep network down');
+        if (mode === 'hang') {
+          return await new Promise<Transport>((_resolve, reject) => {
+            rejectInFlight = reject;
+          });
+        }
+        const { client, server } = createMemoryTransportPair();
+        void remote.acceptTransport(server).catch(() => {});
+        return client;
+      },
+    });
+    await mgr.start();
+    await mgr.store.upsert({
+      id: remote.hubId,
+      name: 'Resume Inflight Hub',
+      address: { kind: 'ssh', target: 'dev@resume-inflight' },
+      pubkey: remote.pubkeyHex,
+      notifications: true,
+    });
+
+    // Escalate reconnect backoff all the way to 30s (1s -> 2s -> 4s -> 8s -> 16s -> 30s).
+    await mgr.connect(remote.hubId);
+    for (const delay of [1_000, 2_000, 4_000, 8_000]) {
+      t.mock.timers.tick(delay);
+      await settle();
+    }
+    assert.equal(dials, 5);
+
+    // Start the next pre-sleep dial after 16s (next backoff is now 30s) and leave it in flight.
+    mode = 'hang';
+    t.mock.timers.tick(16_000);
+    await settle();
+    assert.equal(dials, 6);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connecting');
+    assert.ok(rejectInFlight);
+
+    // OS wakes while the pre-sleep dial is still in flight: backoff must reset to reconnectMinMs (1s).
+    mgr.onSystemResume();
+    assert.equal(dials, 6);
+
+    // Pre-sleep dial fails moments after wake; next dial succeeds after 1s (not 30s).
+    mode = 'succeed';
+    rejectInFlight!(new Error('stale pre-sleep socket closed'));
+    await settle();
+    assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
+
+    t.mock.timers.tick(1_000);
+    await settle(12);
+    assert.equal(dials, 7);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connected');
+
+    mgr.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 extended('HublinkStreamPort closes both ends so >1024 sequential requests leave zero open mux streams', async () => {
   await assertSequentialRequestsLeaveZeroStreams(1100);
 });

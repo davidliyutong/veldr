@@ -11,6 +11,8 @@ import { AgentProcesses } from './agentproc.ts';
 import { runAcpOneshot } from './acp/oneshot.ts';
 import { listClaudeModels, runClaudeOneshot } from './claude/oneshot.ts';
 import { listCodexModels, runCodexOneshot } from './codex/oneshot.ts';
+import { createChatOneshotRuntime } from './oneshot-runtime.ts';
+import { fakeSdk } from './sdktesting.ts';
 
 function writeScript(dir: string, name: string, body: string): string {
   const p = join(dir, name);
@@ -721,6 +723,43 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
     } finally {
       rmSync(scratchRoot, { recursive: true, force: true });
       rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  test('createChatOneshotRuntime wraps seed tarball receive failure in Fail(sdk_missing, 503) with detail', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ai-oneshot-seed-'));
+    const baseDir = join(dir, 'base');
+    const seedDir = join(dir, 'seed');
+    mkdirSync(baseDir, { recursive: true });
+    mkdirSync(seedDir, { recursive: true });
+    try {
+      const f = await fakeSdk(dir, { version: '9.2.0', entry: 'export const query = () => {};\n' });
+      // Write a seed tarball matching pin.integrity, but pin expects a different entrySha256 so sdkStore.receive fails.
+      writeFileSync(join(seedDir, f.pin.file), f.bytes);
+      const badEntryPin = { ...f.pin, entrySha256: '0'.repeat(64) };
+      const rt = createChatOneshotRuntime({
+        baseDir,
+        logger: discard,
+        seedDirs: [seedDir],
+        offline: true,
+        resolveClaudeSdk: () => badEntryPin,
+      });
+      await expect(
+        rt.claude.listModels({
+          argv: [process.execPath],
+          spec: chatSpec('claude')!,
+          userEnv: { PATH: process.env.PATH ?? '/usr/bin' },
+          scratchRoot: join(dir, 'scratch'),
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toMatchObject({
+        code: 'sdk_missing',
+        status: 503,
+        message: 'claude SDK provisioning failed',
+        detail: expect.stringContaining('is not the pinned one'),
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

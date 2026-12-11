@@ -265,15 +265,13 @@ export function MachineSettingsOverview({ m, viewOnly, onReplaced }: MachineSett
           {!viewOnly && !m.code && m.status === 'disabled' && (
             <button onClick={() => void actions.setMachineEnabled(m.id, true)}>{t('menu.enableMachine')}</button>
           )}
-          {!viewOnly && attempting && <button onClick={() => conn.stop(m.id)}>{t('sidebar.stop')}</button>}
           {!viewOnly && !m.code && m.status === 'auth_required' && m.kind === 'ssh' && sshLogin && (
             <button onClick={() => useStore.getState().openAuth(m.id)}>{t('sidebar.authenticate')}</button>
           )}
+          {!viewOnly && stoppedOrFailed && <button onClick={() => conn.retry(m.id)}>{t('sidebar.retry')}</button>}
+          {!viewOnly && attempting && <button onClick={() => conn.stop(m.id)}>{t('sidebar.stop')}</button>}
           {!viewOnly && stoppedOrFailed && (
-            <>
-              <button onClick={() => conn.retry(m.id)}>{t('sidebar.retry')}</button>
-              <button onClick={() => void actions.setMachineEnabled(m.id, false)}>{t('menu.disableMachine')}</button>
-            </>
+            <button onClick={() => void actions.setMachineEnabled(m.id, false)}>{t('menu.disableMachine')}</button>
           )}
           {!viewOnly && !m.code && m.kind === 'ssh' && m.status === 'ready' && (
             <button onClick={() => void actions.setMachineEnabled(m.id, false)}>{t('menu.disableMachine')}</button>

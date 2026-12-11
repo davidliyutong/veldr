@@ -443,4 +443,114 @@ describe('Hub AI RuntimeManager & manifest', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('tracks target release on active download, cancels stale download on release change, populates seed total when sizeBytes omitted, and prunes superseded versions', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'ai-rt-dyn-'));
+    const cacheDir = join(root, 'cache');
+    const seedDir = join(root, 'seeds');
+    try {
+      mkdirSync(seedDir, { recursive: true });
+      const arch1 = await makeTarGz({ [`${SLUG}-llama-worker`]: 'v1-bin-payload'.repeat(64) });
+      const arch2 = await makeTarGz({ [`${SLUG}-llama-worker`]: 'v2-bin-payload'.repeat(64) });
+      const ext = TEST_PLAT.startsWith('windows-') ? 'zip' : 'tar.gz';
+      const fileName = `${SLUG}-ai-runtime-${TEST_PLAT}.${ext}`;
+      const rel1: AiRuntimeRelease = {
+        repo: 'veldr-ai-runtime',
+        version: '0.1.0',
+        artifacts: { [TEST_PLAT]: { name: fileName, sha256: sha256(arch1), sizeBytes: arch1.byteLength } },
+      };
+      // Single-sha256 override omits sizeBytes.
+      const rel2NoSize: AiRuntimeRelease = {
+        repo: 'veldr-ai-runtime',
+        version: '0.2.0',
+        artifacts: { [TEST_PLAT]: { name: fileName, sha256: sha256(arch2) } },
+      };
+      const relUnsupported: AiRuntimeRelease = {
+        repo: 'veldr-ai-runtime',
+        version: '0.3.0',
+        artifacts: {},
+      };
+
+      // 1. Mid-download release switch: status() keeps target release version/sizeBytes until cancelIfStale().
+      let currentRel = rel1;
+      const gate = Promise.withResolvers<void>();
+      const events: RuntimeDownloadEvent[] = [];
+      const mgr = new RuntimeManager({
+        runtimeDir: '',
+        cacheDir,
+        platform: TEST_PLAT,
+        resolveRelease: () => currentRel,
+        seedDirs: [seedDir],
+        fetch: makeStreamFetch(arch1, { chunkSize: 32, gate: gate.promise }).fetch,
+        onBroadcast: (ev) => events.push(ev),
+        logger: discard,
+      });
+
+      mgr.startInstall();
+      expect(mgr.status()).toMatchObject({ version: '0.1.0', state: 'downloading', supported: true, sizeBytes: arch1.byteLength });
+      // Unchanged release: cancelIfStale() is a no-op.
+      expect(mgr.cancelIfStale()).toEqual({ cancelled: false });
+
+      // Switch release mid-download to unsupported 0.3.0: status() still reports the in-flight 0.1.0 run.
+      currentRel = relUnsupported;
+      expect(mgr.status()).toMatchObject({ version: '0.1.0', state: 'downloading', supported: true, sizeBytes: arch1.byteLength });
+
+      // cancelIfStale() aborts the stale 0.1.0 download and cleans .tmp.
+      expect(mgr.cancelIfStale()).toEqual({ cancelled: true });
+      expect(mgr.status()).toMatchObject({ version: '0.3.0', state: 'unsupported', supported: false });
+      await waitFor('tmp cleaned after cancelIfStale', () => readdirSync(join(cacheDir, '.tmp')).length === 0);
+
+      // 2. Complete install of 0.1.0, and also plant a legacy 0.0.9 dir with another platform beside TEST_PLAT.
+      currentRel = rel1;
+      const gateDone = Promise.resolve();
+      const mgr2 = new RuntimeManager({
+        runtimeDir: '',
+        cacheDir,
+        platform: TEST_PLAT,
+        resolveRelease: () => currentRel,
+        seedDirs: [seedDir],
+        fetch: makeStreamFetch(arch1, { chunkSize: 64, gate: gateDone }).fetch,
+        onBroadcast: (ev) => events.push(ev),
+        logger: discard,
+      });
+      mgr2.startInstall();
+      await waitFor('v0.1.0 installed', () => !busy(mgr2));
+      expect(mgr2.resolvedDir()).toBe(join(cacheDir, '0.1.0', TEST_PLAT));
+
+      const otherPlat = TEST_PLAT === 'darwin-arm64' ? 'linux-amd64' : 'darwin-arm64';
+      mkdirSync(join(cacheDir, '0.0.9', TEST_PLAT), { recursive: true });
+      writeFileSync(join(cacheDir, '0.0.9', `${TEST_PLAT}.installed.json`), '{}');
+      mkdirSync(join(cacheDir, '0.0.9', otherPlat), { recursive: true });
+      writeFileSync(join(cacheDir, '0.0.9', otherPlat, 'keep'), 'other');
+
+      // 3. Upgrade to 0.2.0 from seed with sizeBytes omitted: run.total populated from seed file size,
+      //    and superseded 0.1.0/ + 0.0.9/<TEST_PLAT> pruned while 0.0.9/<otherPlat> stays intact.
+      //    Also place a wrong-size corrupt seed at a higher-priority path to verify rewind resets total.
+      mkdirSync(join(seedDir, 'ai-runtime', '0.2.0'), { recursive: true });
+      writeFileSync(join(seedDir, 'ai-runtime', '0.2.0', fileName), Buffer.from('corrupt-short'));
+      writeFileSync(join(seedDir, fileName), arch2);
+      currentRel = rel2NoSize;
+      events.length = 0;
+      mgr2.startInstall();
+      await waitFor('v0.2.0 seeded install', () => !busy(mgr2));
+
+      expect(mgr2.status()).toMatchObject({ version: '0.2.0', state: 'installed' });
+      expect(mgr2.resolvedDir()).toBe(join(cacheDir, '0.2.0', TEST_PLAT));
+      const verifyingEv = events.find((e) => e.state === 'verifying');
+      const installedEv = events.find((e) => e.state === 'installed');
+      expect(verifyingEv).toMatchObject({ received: arch2.byteLength, total: arch2.byteLength });
+      expect(installedEv).toMatchObject({ received: arch2.byteLength, total: arch2.byteLength });
+
+      // Old 0.1.0 dir completely removed; 0.0.9/<TEST_PLAT> removed; 0.0.9/<otherPlat> preserved.
+      expect(existsSync(join(cacheDir, '0.1.0'))).toBe(false);
+      expect(existsSync(join(cacheDir, '0.0.9', TEST_PLAT))).toBe(false);
+      expect(existsSync(join(cacheDir, '0.0.9', `${TEST_PLAT}.installed.json`))).toBe(false);
+      expect(existsSync(join(cacheDir, '0.0.9', otherPlat, 'keep'))).toBe(true);
+
+      mgr.close();
+      mgr2.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

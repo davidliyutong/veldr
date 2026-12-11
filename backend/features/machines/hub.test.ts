@@ -8,6 +8,8 @@ import { defineFeature } from '#kernel/feature.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import { loadSpecs, LOCAL_ID, type State } from '#kernel/machines/spec.ts';
 import { authCommand } from '#kernel/machines/transport/ssh.ts';
+import type { Askpass } from '#kernel/machines/transport/askpass.ts';
+import type { SSHSecrets } from '#features/vault/ops/ssh.ts';
 import type { Pty, SpawnPty } from '#kernel/pty.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
@@ -398,6 +400,7 @@ test('mutating routes are guarded', async () => {
     'GET /api/ssh/hosts',
     'POST /api/m/:id/auth/login',
     'POST /api/machines',
+    'POST /api/machines/resume',
     'PUT /api/m/:id/enabled',
     'PUT /api/m/:id/label',
     'PUT /api/m/:id/target',
@@ -902,5 +905,119 @@ describe('pages', () => {
     const count = dials;
     await new Promise((r) => setTimeout(r, 0));
     expect([dials, m.state().enabled]).toEqual([count, true]);
+  });
+
+  // POST /api/machines/resume requires operate+, resumes only SSH machines the
+  // caller may manage, and skips viewers.
+  test('POST /api/machines/resume resumes permitted SSH machines and refuses viewers', async () => {
+    const f = fixture();
+    const resumed: string[] = [];
+    for (const m of f.machines.list()) {
+      const orig = m.resume.bind(m);
+      m.resume = () => {
+        const ok = orig();
+        if (ok) resumed.push(m.id);
+        return ok;
+      };
+    }
+    const denied = await f.viewer().request('POST', '/api/machines/resume');
+    expect(denied.status).toBe(403);
+    expect(resumed).toEqual([]);
+
+    const ok = await f.rw.request('POST', '/api/machines/resume');
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ ok: true, resumed: 2 });
+    expect(resumed.sort()).toEqual(['extra', 'gpu']);
+  });
+
+  // POST /api/machines/resume skips disabled, stopped and unusable SSH machines
+  // without counting them or clearing their saved-secret quiet cooldowns; active
+  // SSH machines have their cooldown cleared, and WS retry clears quiet on retry.
+  test('POST /api/machines/resume skips disabled/stopped/unusable SSH machines and clears quiet only for resumed ones and on retry', async () => {
+    const loginCalls: string[] = [];
+    const fakeAskpass = {
+      supported: true,
+      login: async (o: { target: string }) => {
+        loginCalls.push(o.target);
+        // Fail before reaching any prompt so SSHLogins puts the machine into quiet cooldown.
+        return { ok: false, code: 'failed' as const, detail: 'unreachable' };
+      },
+    } as unknown as Askpass;
+    const fakeSecrets = {
+      state: () => 'open',
+      infos: () => [],
+      save: async () => {},
+      forget: async () => false,
+      use: async (_id: string, target: string) => [{ kind: 'password' as const, prompt: `${target}'s password:`, take: async () => 'pw' }],
+    } as unknown as SSHSecrets;
+
+    const specs = [
+      localSpec(),
+      sshSpec('gpu', 'u@gpu'),
+      sshSpec('stopped', 'u@stopped'),
+      { ...sshSpec('off', 'u@off'), enabled: false },
+      sshSpec('bad', '-oProxyCommand=x'),
+    ];
+    const machines = testMachines(specs);
+    machines.get('stopped')!.stop();
+
+    const t = testHub({
+      features: [
+        machinesFeature({
+          home: () => '',
+          controlDir: '/tmp/ctl',
+          askpass: fakeAskpass,
+          secrets: () => fakeSecrets,
+          loginTiming: { autoRetryMs: 60_000 },
+        }),
+      ],
+      machines,
+    });
+    const ac = new AbortController();
+    const tryAuto = (id: string) => machines.storedLogin!(machines.get(id)!.spec(), ac.signal);
+
+    // Put active, stopped and disabled SSH machines into quiet cooldown.
+    for (const id of ['gpu', 'stopped', 'off']) expect(await tryAuto(id)).toBe(false);
+    expect(loginCalls).toEqual(['u@gpu', 'u@stopped', 'u@off']);
+    // Second call is suppressed by quiet cooldown for all three.
+    for (const id of ['gpu', 'stopped', 'off']) expect(await tryAuto(id)).toBe(false);
+    expect(loginCalls).toEqual(['u@gpu', 'u@stopped', 'u@off']);
+
+    // POST /api/machines/resume only resumes 'gpu' (skips local, stopped, off, bad).
+    const res = await t.request('POST', '/api/machines/resume');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, resumed: 1 });
+
+    // Only 'gpu' had its quiet cooldown cleared; 'stopped' and 'off' stay quiet.
+    loginCalls.length = 0;
+    for (const id of ['gpu', 'stopped', 'off']) expect(await tryAuto(id)).toBe(false);
+    expect(loginCalls).toEqual(['u@gpu']);
+
+    // A viewer's WS retry is refused and does not clear quiet on 'stopped'.
+    const page = (level: Level) => {
+      const { a, b } = channelPair();
+      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', level, who: { remote: '10.0.0.1' } }));
+      b.adopt(() => ({ message: () => {} }));
+      return (msg: object) => b.send(JSON.stringify(msg));
+    };
+    page('view')({ t: 'retry', m: 'stopped' });
+    await waitFor('denied.retry audited', () => t.audit.records().some((r) => r.event === 'denied.retry'));
+    loginCalls.length = 0;
+    expect(await tryAuto('stopped')).toBe(false);
+    expect(loginCalls).toEqual([]);
+
+    // An operator/admin WS retry clears quiet cooldown and wakes 'stopped'.
+    const stoppedM = machines.get('stopped')!;
+    let woken = 0;
+    const origWake = stoppedM.wake.bind(stoppedM);
+    stoppedM.wake = () => {
+      woken++;
+      origWake();
+    };
+    page('operate')({ t: 'retry', m: 'stopped' });
+    await waitFor('stopped woken by retry', () => woken === 1);
+    loginCalls.length = 0;
+    expect(await tryAuto('stopped')).toBe(false);
+    expect(loginCalls).toEqual(['u@stopped']);
   });
 });

@@ -381,25 +381,27 @@ export function useMedia(
 ): MediaSnapshot | undefined {
   const type = mediaType(path);
   const { src } = o;
-  const [snap, setSnap] = useState<MediaSnapshot | undefined>(() =>
-    type ? (entries.get(keyOf(m, path, src))?.snap ?? { status: 'loading' }) : undefined,
-  );
+  const key = type ? keyOf(m, path, src) : undefined;
+  const [state, setState] = useState<{ key: string | undefined; snap: MediaSnapshot | undefined }>(() => ({
+    key,
+    snap: key ? (entries.get(key)?.snap ?? { status: 'loading' }) : undefined,
+  }));
   const entry = useRef<MediaEntry | undefined>(undefined);
   useEffect(() => {
-    if (!type) {
-      setSnap(undefined);
+    if (!type || !key) {
+      setState({ key: undefined, snap: undefined });
       return;
     }
     const e = acquire(m, path, type, src);
     entry.current = e;
-    setSnap(e.snap);
-    const off = subscribe(e, () => setSnap(e.snap));
+    setState({ key, snap: e.snap });
+    const off = subscribe(e, () => setState({ key, snap: e.snap }));
     return () => {
       off();
       if (entry.current === e) entry.current = undefined;
       release(e);
     };
-  }, [m, path, type, src]);
+  }, [m, path, type, src, key]);
   // Shown (again), or asked to load again: verified.
   useEffect(() => {
     const e = entry.current;
@@ -411,5 +413,11 @@ export function useMedia(
     if (!e || !shown || !follow || src) return;
     return follow(m, path, (s) => noteState(e, s));
   }, [m, path, type, src, shown, follow]);
-  return snap;
+  // Synchronously derive the snapshot for the current key when (m, path, src)
+  // changed before the effect ran so consumers never pair a previous file's
+  // Blob with the new path's storageKey.
+  if (state.key !== key) {
+    return key ? (entries.get(key)?.snap ?? { status: 'loading' }) : undefined;
+  }
+  return state.snap;
 }

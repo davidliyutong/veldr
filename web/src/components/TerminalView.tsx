@@ -3,7 +3,7 @@
 // the pointer, where dropped files go, the scrollbar, and the end of the
 // program.
 
-import { memo, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import * as L from '../term/layout';
@@ -78,6 +78,8 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
   const endScrollDrag = useRef<() => void>(undefined);
   const activate = useRef(onActivate);
   activate.current = onActivate;
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
   const titleRef = useRef('');
 
   useEffect(() => {
@@ -184,6 +186,7 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
       appearanceOf(getPrefs()),
     );
     paneRef.current = pane;
+    if (!shownRef.current) pane.setShown(false);
     // Sync non-visual terminal prefs imperatively (zero re-render, zero atlas flush).
     let prevScrollback = getPrefs().scrollback;
     let prevOptionIsMeta = getPrefs().optionIsMeta;
@@ -217,7 +220,7 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
     };
   }, [m, terminal]);
 
-  useEffect(() => paneRef.current?.setShown(shown), [shown, m, terminal]);
+  useLayoutEffect(() => paneRef.current?.setShown(shown), [shown, m, terminal]);
 
   // A terminal that lost its agent with its core gets it back (restore.ts):
   // asked for while the pane is attached here, and in onAttached otherwise.

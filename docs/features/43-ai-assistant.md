@@ -61,7 +61,7 @@ The hub reaches remote machines over ssh, and its users work in the desktop app 
 
 - Hub start, status and probes never start Antigravity or read the macOS keychain; it runs only for a task or a model-list refresh the user asked for (`backend/features/ai/providers/subscription-runner.ts`, `backend/features/deps/hub.ts`).
 - A task runs on the entry and model its purpose names or fails; nothing chooses another.
-- A viewer (below `operate`) reaches no AI Assistant route or task; every read, task, dictation, install and cache clear is refused (`routes.ts`'s header, `VIEW_OPERATIONS` in `backend/kernel/access/types.ts`).
+- A viewer (below `operate`) reaches no AI Assistant route or task; every read, task, dictation, install and cache clear is refused (`routes.ts`'s header, `VIEW_OPERATIONS` in `backend/kernel/access/types.ts`). Machine-scoped `commit`/`review` tasks (live and `cacheOnly`) and review-cache reads or clears also require per-machine `git` authorization (hub-wide `git` access for `scope=all` clears), and `GET /api/p/ai/cache` lists only scopes on machines the caller may access via `git`.
 
 ## Security
 

@@ -410,7 +410,7 @@ describe('Sidebar machines', () => {
     expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'PUT', body: JSON.stringify({ label: 'GPU box' }) });
   });
 
-  it('offers only Stop while connecting or auto-retrying, and Retry/Disable once stopped', async () => {
+  it('offers Stop while connecting, Retry/Stop/Disable/Copy Error while auto-retrying, and Retry/Disable once stopped', async () => {
     const buttons = () => Array.from(host.querySelectorAll<HTMLButtonElement>('.machine-status button')).map((b) => b.textContent);
     const set = (m: Partial<MachineState>) =>
       act(async () =>
@@ -423,21 +423,25 @@ describe('Sidebar machines', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('.machine-status button')!.click());
     expect(connMock.stop).toHaveBeenCalledWith('gpu');
 
-    // Auto-retrying after error: Stop only, plus retrying notice and error text.
+    // Auto-retrying after error: Retry (immediate wake), Stop, Disable, and Copy Error alongside retrying notice.
     connMock.stop.mockClear();
+    connMock.retry.mockClear();
     await set({ status: 'error', retrying: true, error: 'ssh: connection refused' });
-    expect(buttons()).toEqual(['Stop']);
+    expect(buttons()).toEqual(['Retry', 'Stop', 'Disable', 'Copy Error']);
     expect(host.querySelector('.machine-status')?.textContent).toContain('Retrying automatically…');
     expect(host.querySelector('.machine-status')?.textContent).toContain('connection refused');
-    await act(async () => host.querySelector<HTMLButtonElement>('.machine-status button')!.click());
+    await act(async () => host.querySelectorAll<HTMLButtonElement>('.machine-status button')[0].click());
+    expect(connMock.retry).toHaveBeenCalledWith('gpu');
+    await act(async () => host.querySelectorAll<HTMLButtonElement>('.machine-status button')[1].click());
     expect(connMock.stop).toHaveBeenCalledWith('gpu');
 
-    // View only hides Stop as well.
+    // View only hides Stop/Retry/Disable while keeping Copy Error when an error message exists.
     await act(async () => useStore.getState().setViewOnly(true));
-    expect(buttons()).toEqual([]);
+    expect(buttons()).toEqual(['Copy Error']);
     await act(async () => useStore.getState().setViewOnly(false));
 
     // Once interrupted (stopped: true): shows Stopped + Retry, Disable, and Copy Error choices.
+    connMock.retry.mockClear();
     await set({ status: 'error', stopped: true, error: 'ssh: connection refused' });
     expect(host.querySelector('.machine-status')?.textContent).toContain('Stopped');
     expect(host.querySelector('.machine-status')?.textContent).toContain('connection refused');

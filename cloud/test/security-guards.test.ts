@@ -10,7 +10,7 @@ import { registerDevice } from '../src/core/devices';
 import { clearOidcCaches, discoverOidc } from '../src/core/oidc';
 import { deliverPushJob, enqueuePushRelay, registerPushSubscription, validatePushEndpoint } from '../src/core/push';
 import { totpCode, verifyTotp } from '../src/core/totp';
-import { assertSafeOutboundUrl } from '../src/core/urlGuard';
+import { assertSafeOutboundUrl, isExactLoopbackHost } from '../src/core/urlGuard';
 import type { FetchLike } from '../src/types';
 import { createTestAdmin, createTestHarness, createTestUser, type TestHarness } from './helpers';
 import { extendedDescribe } from './extended';
@@ -275,7 +275,14 @@ describe('Security Audit Regressions (#3, #4, #5, #6, #7, #9, #10)', () => {
       'https://[::ffff:10.0.0.1]/path',
       'https://[::7f00:1]/path',
       'https://[64:ff9b::127.0.0.1]/path',
+      'https://[64:ff9b:1::1]/path',
       'https://[2002:7f00:1::1]/path',
+      'https://[2001:0000::1]/path',
+      'https://[2001:db8::1]/path',
+      'https://192.0.2.1/path',
+      'https://198.18.0.1/path',
+      'https://198.51.100.1/path',
+      'https://203.0.113.1/path',
       'https://localhost/path',
       'https://sub.localhost/path',
       'https://printer.local/path',
@@ -286,6 +293,40 @@ describe('Security Audit Regressions (#3, #4, #5, #6, #7, #9, #10)', () => {
     for (const u of blockedUrls) {
       expect(() => assertSafeOutboundUrl(u)).toThrow();
     }
+
+    // Shared spec/vectors/ip-hosts.json assertions across private/reserved, mapped public, and public IPs
+    const ipVectors = JSON.parse(readFileSync(resolve(REPO_ROOT, 'spec/vectors/ip-hosts.json'), 'utf8')) as {
+      privateOrReservedIps: string[];
+      publicIps: string[];
+      mappedPublicIpv4: string[];
+    };
+    const asUrlHost = (ip: string) => {
+      const bare = ip.replace(/^\[|\]$/g, '');
+      return bare.includes(':') ? `[${bare}]` : bare;
+    };
+    for (const ip of [...ipVectors.privateOrReservedIps, ...ipVectors.mappedPublicIpv4]) {
+      expect(() => assertSafeOutboundUrl(`https://${asUrlHost(ip)}/path`)).toThrow();
+    }
+    for (const ip of ipVectors.publicIps) {
+      expect(assertSafeOutboundUrl(`https://${asUrlHost(ip)}/path`).protocol).toBe('https:');
+    }
+
+    // Reject bare trailing `?` and `#` (empty URL.search / URL.hash) when rejectQueryOrFragment is enabled
+    for (const qfUrl of [
+      'https://auth.example.com/oidc?',
+      'https://auth.example.com/oidc#',
+      'https://auth.example.com/oidc?a=1',
+      'https://auth.example.com/oidc#frag',
+    ]) {
+      expect(() => assertSafeOutboundUrl(qfUrl, { rejectQueryOrFragment: true })).toThrow();
+    }
+
+    // Exact loopback helper never strips trailing dots off IPv6/IPv4 literals
+    expect(isExactLoopbackHost('[::1]')).toBe(true);
+    expect(isExactLoopbackHost('[::1].')).toBe(false);
+    expect(isExactLoopbackHost('::1.')).toBe(false);
+    expect(isExactLoopbackHost('127.0.0.1.')).toBe(false);
+    expect(isExactLoopbackHost('localhost.')).toBe(true);
 
     // Public HTTPS URLs and public IPs are allowed
     expect(assertSafeOutboundUrl('https://auth.example.com/oidc').origin).toBe('https://auth.example.com');
@@ -313,7 +354,14 @@ describe('Security Audit Regressions (#3, #4, #5, #6, #7, #9, #10)', () => {
     });
     const { ctx } = harness;
 
-    for (const badIssuer of ['http://169.254.169.254', 'http://127.0.0.1:8788', 'https://[::ffff:127.0.0.1]', 'http://idp.example.com']) {
+    for (const badIssuer of [
+      'http://169.254.169.254',
+      'http://127.0.0.1:8788',
+      'https://[::ffff:127.0.0.1]',
+      'http://idp.example.com',
+      'https://idp.example.com?',
+      'https://idp.example.com#',
+    ]) {
       await expect(
         adminUpdateSettings(ctx, { publicOrigin: 'https://cloud.example.test', oidc: { issuer: badIssuer } }),
       ).rejects.toMatchObject({ status: 400, code: 'invalid_oidc_issuer' });

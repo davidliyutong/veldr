@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MAX_WEB_APP_ICON_BYTES } from '../../backend/kernel/webapps/icons';
+import ipHostVectors from '../../spec/vectors/ip-hosts.json';
 import type { WebAppIconUpdate } from '../../web/src/host/contract';
 import { APP_ORIGIN } from './origin';
 import { EventEmitter } from 'node:events';
@@ -296,13 +297,29 @@ test('isLocalWebHost: loopback, private, link-local, .local and single-label hos
     'http://[fe80::1]/',
     'http://[fd12:3456::1]/',
     'http://[::ffff:127.0.0.1]/',
+    'http://[::ffff:7f00:1]/',
     'http://[::ffff:10.0.0.1]/',
+    'http://[::ffff:0:127.0.0.1]/',
+    'http://[2002:7f00:1::1]/',
+    'http://[2001:0000::1]/',
+    'http://[64:ff9b:1::1]/',
+    'http://[100::1]/',
+    'http://metadata.google.internal/',
     'http://printer.local/',
     'http://nas/',
   ]) {
     assert.equal(isLocalWebHost(url), true, url);
     assert.equal(iconUrlAllowed(url, 'https://app.example.com/', APP_ORIGIN), false, url);
     assert.equal(iconUrlAllowed(url, 'http://192.168.1.20:8080/', APP_ORIGIN), true, url);
+  }
+  for (const ip of ipHostVectors.privateOrReservedIps) {
+    const bare = ip.replace(/^\[|\]$/g, '');
+    const host = bare.includes(':') ? `[${bare}]` : bare;
+    assert.equal(isLocalWebHost(`http://${host}/`), true, ip);
+  }
+  for (const ip of ipHostVectors.publicIps) {
+    const host = ip.includes(':') ? `[${ip}]` : ip;
+    assert.equal(isLocalWebHost(`http://${host}/`), false, ip);
   }
   for (const url of [
     'https://example.com/',
@@ -315,6 +332,24 @@ test('isLocalWebHost: loopback, private, link-local, .local and single-label hos
     assert.equal(iconUrlAllowed(url, 'https://app.example.com/', APP_ORIGIN), true, url);
   }
   assert.equal(iconUrlAllowed(`${APP_ORIGIN}/x.png`, 'http://localhost:3000/', APP_ORIGIN), false);
+  // Invalid, non-web, app-origin, credentialed, or malformed (`..` / leading-dot) appUrls must never unlock local icon fetches.
+  for (const badAppUrl of [
+    '',
+    'not-a-url',
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    `${APP_ORIGIN}/`,
+    'https://user:pass@localhost:3000/',
+    'https://evil..example.com/',
+    'https://app.example.com../',
+    'https://..example.com/',
+    'https://.example.com/',
+  ]) {
+    assert.equal(iconUrlAllowed('http://127.0.0.1:8080/admin', badAppUrl, APP_ORIGIN), false, `local icon for ${badAppUrl}`);
+    assert.equal(iconUrlAllowed('https://example.com/icon.png', badAppUrl, APP_ORIGIN), false, `public icon for ${badAppUrl}`);
+  }
+  assert.equal(iconUrlAllowed('https://evil..example.com/icon.png', 'https://app.example.com/', APP_ORIGIN), false);
+  assert.equal(isLocalWebHost('https://app.example.com../'), true);
 });
 
 /** What electronIconFetcher asks of Electron's net.request: a request that

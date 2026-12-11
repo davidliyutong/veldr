@@ -1,7 +1,7 @@
 // Shared utilities for scripts/check-all.ts, scripts/test-all.ts, and scripts/test-changed.ts:
 // product brand slug lookup, JUnit XML parsing/merging, duration & table formatting,
 // GitHub Actions annotations, and $GITHUB_STEP_SUMMARY Markdown generation.
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve } from 'node:path';
 
 export const REPO_ROOT = resolve(import.meta.dir, '../..');
@@ -38,6 +38,12 @@ export function toRepoRelPath(filePath: string, pkgDir: string, root = REPO_ROOT
   // Map desktop/test.mjs temporary esbuild bundle path back to desktop/src/<name>.test.ts
   const desktopTemp = cleaned.match(/desktop-tests-[^/]+\/([^/]+)\.test\.cjs$/);
   if (desktopTemp) return `desktop/src/${desktopTemp[1]}.test.ts`;
+  if (!isAbsolute(filePath)) {
+    const pkgRel = relative(root, pkgDir).replaceAll('\\', '/');
+    if (pkgRel && !pkgRel.startsWith('..') && cleaned.startsWith(`${pkgRel}/`) && !existsSync(resolve(pkgDir, cleaned))) {
+      return cleaned;
+    }
+  }
   const abs = isAbsolute(filePath) ? filePath : resolve(pkgDir, filePath);
   const rel = relative(root, abs).replaceAll('\\', '/');
   if (!rel.startsWith('..') && !isAbsolute(rel)) return rel;
@@ -80,18 +86,25 @@ export function decodeXmlEntities(s: string): string {
     if (ent === 'apos') return "'";
     if (ent.startsWith('#x')) {
       const code = Number.parseInt(ent.slice(2), 16);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : _m;
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _m;
     }
     if (ent.startsWith('#')) {
       const code = Number.parseInt(ent.slice(1), 10);
-      return Number.isFinite(code) ? String.fromCodePoint(code) : _m;
+      return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : _m;
     }
     return _m;
   });
 }
 
 export function escapeXml(s: string): string {
-  return s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&apos;');
+  // eslint-disable-next-line no-control-regex
+  return s
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
 }
 
 function parseXmlAttrs(attrText: string): Record<string, string> {
@@ -124,12 +137,51 @@ function extractTagContent(body: string, tagName: string): { attrs: Record<strin
 }
 
 /**
+ * Guarantees unique, deterministic `case.key` identifiers across a parsed suite run
+ * so merging, retry matching, and repeat aggregation never fold duplicate
+ * same-file testcases (e.g. duplicate names in one file, loop-generated tests,
+ * or Bun's skipped `(unnamed)` placeholders).
+ *
+ * Unique base keys stay unchanged (`file::name`). Colliding base keys first
+ * disambiguate by source `line` (`@L<line>`) when lines differ (order-independent
+ * under concurrent execution), then fall back to 1-based occurrence order (`#1`,
+ * `#2`, ...) within the colliding group.
+ */
+export function disambiguateTestCaseKeys(cases: ParsedTestCase[]): void {
+  const byBase = new Map<string, ParsedTestCase[]>();
+  for (const c of cases) {
+    const group = byBase.get(c.key);
+    if (group) group.push(c);
+    else byBase.set(c.key, [c]);
+  }
+  for (const [baseKey, group] of byBase) {
+    if (group.length <= 1) continue;
+    const byLineKey = new Map<string, ParsedTestCase[]>();
+    for (const c of group) {
+      const lineKey = c.line !== undefined ? `${baseKey}@L${c.line}` : baseKey;
+      const bucket = byLineKey.get(lineKey);
+      if (bucket) bucket.push(c);
+      else byLineKey.set(lineKey, [c]);
+    }
+    for (const [lineKey, bucket] of byLineKey) {
+      if (bucket.length === 1 && lineKey !== baseKey) {
+        bucket[0]!.key = lineKey;
+      } else {
+        for (let i = 0; i < bucket.length; i++) {
+          bucket[i]!.key = `${lineKey}#${i + 1}`;
+        }
+      }
+    }
+  }
+}
+
+/**
  * Parses JUnit XML emitted by Bun (`bun test --reporter=junit`), Vitest (`--reporter=junit`),
- * and Node (`node --test --test-reporter=junit`) without external dependencies.
+ * and Node (`node --test` / `desktop/junit-reporter.mjs`) without external dependencies.
  */
 export function parseJUnitXml(xml: string, pkgDir: string, root = REPO_ROOT): ParsedJUnit {
   const cases: ParsedTestCase[] = [];
-  const suiteStack: Array<{ name: string; file: string }> = [];
+  const suiteStack: Array<{ name: string; file: string; isFile: boolean }> = [];
 
   // Walk tags in document order so nested <testsuite> ancestors pass file/suite context to <testcase>.
   const tagRe = new RegExp(
@@ -150,9 +202,12 @@ export function parseJUnitXml(xml: string, pkgDir: string, root = REPO_ROOT): Pa
       if (!selfClosed) {
         const attrs = parseXmlAttrs(attrText);
         const parent = suiteStack.at(-1);
+        const rawSuiteName = attrs.name ?? '';
+        const isFile = Boolean(rawSuiteName && (/\.[cm]?[jt]sx?$/.test(rawSuiteName) || (attrs.file && rawSuiteName === attrs.file)));
         suiteStack.push({
-          name: attrs.name ?? parent?.name ?? '',
-          file: attrs.file ?? (attrs.name && /\.[cm]?[jt]sx?$/.test(attrs.name) ? attrs.name : (parent?.file ?? '')),
+          name: rawSuiteName,
+          file: attrs.file ?? (isFile ? rawSuiteName : (parent?.file ?? '')),
+          isFile,
         });
       }
       continue;
@@ -188,18 +243,19 @@ export function parseJUnitXml(xml: string, pkgDir: string, root = REPO_ROOT): Pa
       status = 'skipped';
     }
 
-    const fullName =
-      classname &&
-      classname !== 'test' &&
-      classname !== file &&
-      !classname.endsWith('.test.ts') &&
-      !classname.endsWith('.test.tsx') &&
-      !name.startsWith(classname)
-        ? `${classname} > ${name}`
-        : name;
+    const suitePath = suiteStack
+      .filter((s) => !s.isFile && s.name && s.name !== 'test' && s.name !== 'bun test')
+      .map((s) => s.name)
+      .join(' > ');
+    const hasMeaningfulClassname = Boolean(classname && classname !== 'test' && classname !== file && !/\.[cm]?[jt]sx?$/.test(classname));
+    const fullName = hasMeaningfulClassname && !name.startsWith(classname) ? `${classname} > ${name}` : name;
+    // Key keeps the enclosing suite/classname scope even when `classname === "test"`
+    // (Node --test nested describes) or `name.startsWith(classname)`.
+    const keyScope = suitePath || (hasMeaningfulClassname ? classname : '');
+    const baseKey = keyScope ? `${file}::${keyScope} > ${name}` : `${file}::${name}`;
 
     cases.push({
-      key: `${file}::${fullName}`,
+      key: baseKey,
       file,
       name: fullName,
       classname,
@@ -210,6 +266,8 @@ export function parseJUnitXml(xml: string, pkgDir: string, root = REPO_ROOT): Pa
       failureDetail,
     });
   }
+
+  disambiguateTestCaseKeys(cases);
 
   let passed = 0;
   let failed = 0;
@@ -375,4 +433,24 @@ export function truncateLines(text: string, maxLines = 25, maxChars = 2000): str
 /** Escapes Markdown table cell values. */
 export function mdCell(s: string): string {
   return s.replaceAll('|', '\\|').replaceAll(/\r?\n/g, ' ');
+}
+
+/**
+ * Resolves the file-level worker count (`bun test --parallel=N`) for backend suites.
+ * Local standard runs default to 2 workers (nearly halving wall-clock time without
+ * cross-suite contention); CI and extended runs default to 1 unless overridden.
+ */
+export function resolveBackendParallel(opts: {
+  explicit?: string | number;
+  extended: boolean;
+  env?: Readonly<Record<string, string | undefined>>;
+}): number {
+  const env = opts.env ?? process.env;
+  const raw = opts.explicit !== undefined ? String(opts.explicit) : env.TEST_BACKEND_PARALLEL;
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+  }
+  const inCi = env.CI === 'true' || env.CI === '1';
+  return !inCi && !opts.extended ? 2 : 1;
 }

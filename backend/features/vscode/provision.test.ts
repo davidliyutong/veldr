@@ -3,14 +3,20 @@
 // forgotten machine.
 import { afterEach, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { BRIDGE_EXT, SLUG } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
+import { Op } from '#shared/proto/agentproto/index.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
+import type { Machine } from '#kernel/machines/machine.ts';
 import { agentDialer, localSpec, running, testMachines, waitFor } from '#kernel/testing.ts';
-import { Artifacts, tarballFile } from './artifacts.ts';
+import { machineOf, rig } from '#machine/testing.ts';
+import { Artifacts, tarballFile, type CodeServerPinResolution } from './artifacts.ts';
+import { vscodeMachine } from './machine.ts';
+import { layoutOf, releaseDir } from './machine/layout.ts';
+import { alive } from './machine/process.ts';
 import { CodeServers, Phase } from './provision.ts';
 import { INSTALL, Install, PATH, settings } from './settings.ts';
 import { agentState, codeServerAgent, type AgentState } from './testdata/hub.ts';
@@ -196,3 +202,238 @@ test('settings as registered', () => {
   expect(() => s.set(PATH, '', 'bin/code-server')).toThrow();
   expect(() => s.set(INSTALL, '', 'other')).toThrow();
 });
+
+test('managed version switch stops old version before starting new one and keeps machine tracked until released', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vsc-switch-'));
+  dirs.push(dir);
+  const seed = join(dir, 'seed');
+  mkdirSync(seed);
+  for (const [v, body] of [
+    ['9.9.9', 'release-v1'],
+    ['9.10.0', 'release-v2'],
+  ] as const) {
+    const file = tarballFile(v, 'linux-amd64');
+    writeFileSync(join(seed, file), body);
+    writeFileSync(join(seed, `${file}.sha256`), `${sha(body)}  ${file}\n`);
+  }
+  let pin: CodeServerPinResolution = { version: '9.9.9', sha256: {}, source: 'override' };
+  const agent = agentState();
+  const dial = agentDialer({ serve: codeServerAgent(agent) });
+  const machines = testMachines([localSpec()], { dial });
+  stops.push(running(machines));
+  const m = machines.get('local')!;
+  await waitFor('ready', () => m.ready);
+
+  const artifacts = new Artifacts({
+    logger: discard,
+    resolvePin: () => pin,
+    seedDirs: [seed],
+    cacheDir: join(dir, 'cache'),
+    offline: true,
+    extensions: [],
+  });
+  const cs = new CodeServers({
+    artifacts,
+    logger: discard,
+    timing: DEFAULT_TIMING,
+    install: () => ({ mode: Install.Push, bin: '' }),
+  });
+
+  await cs.ensure(m, AbortSignal.timeout(5000));
+  expect(cs.ready(m)).toBe(true);
+  expect(cs.running()).toEqual(['local']);
+
+  // Override to 9.10.0: invalidate marks ready=false, but keeps machine in running() so idle release still cleans it up.
+  pin = { version: '9.10.0', sha256: {}, source: 'override' };
+  expect(cs.invalidateOnVersionChange()).toEqual(['local']);
+  expect(cs.ready(m)).toBe(false);
+  expect(cs.running()).toEqual(['local']);
+
+  // Preparing 9.10.0 explicitly sends stop before start (so even older nodes restart onto 9.10.0).
+  agent.installed = false;
+  agent.headers.length = 0;
+  await cs.ensure(m, AbortSignal.timeout(5000));
+  expect(actions(agent)).toEqual(['status', 'install', 'stop', 'start']);
+  expect(agent.headers.every((h) => h.version === '9.10.0')).toBe(true);
+  expect(cs.ready(m)).toBe(true);
+  expect(cs.running()).toEqual(['local']);
+});
+
+test('ensure snapshots code-server pin once across concurrent pin changes mid-download', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vsc-snap-'));
+  dirs.push(dir);
+  const v1Body = 'tarball-v1';
+  const v2Body = 'tarball-v2';
+  const v1File = tarballFile('9.9.9', 'linux-amd64');
+  const v2File = tarballFile('9.10.0', 'linux-amd64');
+  let pin: CodeServerPinResolution = {
+    version: '9.9.9',
+    sha256: {},
+    fallbackSha256: sha(v1Body),
+    source: 'override',
+  };
+  const v1Started = Promise.withResolvers<void>();
+  const releaseV1 = Promise.withResolvers<Response>();
+  const requestedURLs: string[] = [];
+
+  const agent = agentState();
+  const dial = agentDialer({ serve: codeServerAgent(agent) });
+  const machines = testMachines([localSpec()], { dial });
+  stops.push(running(machines));
+  const m = machines.get('local')!;
+  await waitFor('ready', () => m.ready);
+
+  const artifacts = new Artifacts({
+    logger: discard,
+    resolvePin: () => pin,
+    tarballURL: 'https://mirror.example/v{version}/{file}',
+    cacheDir: join(dir, 'cache'),
+    offline: false,
+    extensions: [],
+    fetch: Object.assign(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      requestedURLs.push(url);
+      if (url.endsWith(v1File)) {
+        v1Started.resolve();
+        return releaseV1.promise;
+      }
+      if (url.endsWith(v2File)) return new Response(v2Body);
+      return new Response('missing', { status: 404 });
+    }, fetch),
+  });
+  const cs = new CodeServers({
+    artifacts,
+    logger: discard,
+    timing: DEFAULT_TIMING,
+    install: () => ({ mode: Install.Push, bin: '' }),
+  });
+
+  const first = cs.ensure(m, AbortSignal.timeout(5000));
+  await v1Started.promise;
+  // Flip pin mid-download to 9.10.0 with a different digest.
+  pin = {
+    version: '9.10.0',
+    sha256: {},
+    fallbackSha256: sha(v2Body),
+    source: 'override',
+  };
+  releaseV1.resolve(new Response(v1Body));
+  await first;
+
+  // The in-flight ensure used v1 consistently: v1 URL, v1 digest, v1 version on upload & start.
+  expect(requestedURLs).toEqual([`https://mirror.example/v9.9.9/${v1File}`]);
+  expect(agent.uploads.get('install')?.toString()).toBe(v1Body);
+  expect(agent.headers.find((h) => h.action === 'install')).toMatchObject({ version: '9.9.9', digest: sha(v1Body) });
+  expect(agent.headers.find((h) => h.action === 'start')).toMatchObject({ version: '9.9.9' });
+  // Because the active pin moved to 9.10.0, ready() is false while running() still tracks the v1 process.
+  expect(cs.ready(m)).toBe(false);
+  expect(cs.running()).toEqual(['local']);
+
+  // Next ensure switches cleanly to v2, stopping v1 first.
+  agent.installed = false;
+  agent.headers.length = 0;
+  await cs.ensure(m, AbortSignal.timeout(5000));
+  expect(requestedURLs).toEqual([`https://mirror.example/v9.9.9/${v1File}`, `https://mirror.example/v9.10.0/${v2File}`]);
+  expect(agent.uploads.get('install')?.toString()).toBe(v2Body);
+  expect(actions(agent)).toEqual(['status', 'install', 'stop', 'start']);
+  expect(agent.headers.every((h) => h.version === '9.10.0')).toBe(true);
+  expect(agent.headers.find((h) => h.action === 'install')?.digest).toBe(sha(v2Body));
+  expect(cs.ready(m)).toBe(true);
+});
+
+test.skipIf(process.platform === 'win32')(
+  'live managed code-server version switch against vscodeMachine replaces running process',
+  async () => {
+    const rr = await rig({
+      features: [vscodeMachine({ socketWatchMs: 50, timing: { termMs: 2000 } })],
+    });
+    const l = layoutOf({ home: rr.home, run: rr.dirs.run, host: rr.dirs.host });
+    const readPid = (): { pid: number; owner: number; version: string } | null => {
+      try {
+        return JSON.parse(readFileSync(l.pidFile, 'utf8'));
+      } catch {
+        return null;
+      }
+    };
+    stops.push(async () => {
+      const p = readPid();
+      await rr.close();
+      if (p && alive(p.pid)) {
+        try {
+          process.kill(-p.pid, 'SIGKILL');
+        } catch {
+          // already gone
+        }
+      }
+    });
+
+    const record = realpathSync(mkdtempSync('/tmp/vsc-live-'));
+    dirs.push(record);
+    const fake = posix.join(import.meta.dir, 'testdata', 'fakecs.ts');
+    const installFakeRelease = (ver: string) => {
+      const binDir = posix.join(releaseDir(l, ver), 'bin');
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(posix.join(binDir, 'code-server'), `#!/bin/sh\nexec '${process.execPath}' '${fake}' '${record}' "$@"\n`, {
+        mode: 0o755,
+      });
+    };
+    installFakeRelease('9.9.9');
+    installFakeRelease('9.10.0');
+
+    let pin: CodeServerPinResolution = { version: '9.9.9', sha256: {}, source: 'override' };
+    const artifacts = new Artifacts({
+      logger: discard,
+      resolvePin: () => pin,
+      cacheDir: join(record, 'cache'),
+      offline: true,
+      extensions: [],
+    });
+    const cs = new CodeServers({
+      artifacts,
+      logger: discard,
+      timing: DEFAULT_TIMING,
+      install: () => ({ mode: Install.Push, bin: '' }),
+    });
+    const info = { os: process.platform === 'darwin' ? 'darwin' : 'linux', arch: process.arch === 'arm64' ? 'arm64' : 'amd64' };
+    const m = Object.assign(machineOf(rr.session), {
+      id: 'local',
+      label: 'local',
+      connected: true,
+      live: () => rr.session,
+      state: () => ({ info }),
+    }) as unknown as Machine;
+
+    // 1. Start managed 9.9.9 via CodeServers.
+    await cs.ensure(m, AbortSignal.timeout(15_000));
+    const p1 = readPid()!;
+    expect(p1).toMatchObject({ version: '9.9.9' });
+    expect(alive(p1.pid)).toBe(true);
+
+    // 2. Override pin to 9.10.0 -> CodeServers switches live process to 9.10.0.
+    pin = { version: '9.10.0', sha256: {}, source: 'override' };
+    cs.invalidateOnVersionChange();
+    expect(cs.running()).toEqual(['local']);
+    await cs.ensure(m, AbortSignal.timeout(15_000));
+    const p2 = readPid()!;
+    expect(p2).toMatchObject({ version: '9.10.0' });
+    expect(p2.pid).not.toBe(p1.pid);
+    expect(alive(p1.pid)).toBe(false);
+    expect(alive(p2.pid)).toBe(true);
+
+    // 3. Direct CodeServer.start with a different managed version (no prior stop) also replaces it.
+    await rr.session.request({ op: Op.CodeServer, action: 'start', version: '9.9.9' }, { timeoutMs: 15_000 });
+    const p3 = readPid()!;
+    expect(p3).toMatchObject({ version: '9.9.9' });
+    expect(p3.pid).not.toBe(p2.pid);
+    expect(alive(p2.pid)).toBe(false);
+    expect(alive(p3.pid)).toBe(true);
+
+    // 4. Direct start for an uninstalled version fails without killing the running server.
+    await expect(rr.session.request({ op: Op.CodeServer, action: 'start', version: '9.99.0' }, { timeoutMs: 10_000 })).rejects.toThrow(
+      'code-server is not installed',
+    );
+    expect(alive(p3.pid)).toBe(true);
+    expect(existsSync(l.pidFile)).toBe(true);
+  },
+  30_000,
+);

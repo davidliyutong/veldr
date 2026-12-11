@@ -15,10 +15,13 @@
 //
 // The config file sits in the private control directory, whose path has
 // no spaces (ssh writes the -F path unquoted into the command of a
-// ProxyJump); a hub without one (Windows) keeps it beside its settings.
+// ProxyJump); a hub without one (Windows) keeps it beside its settings, and
+// whenever that path contains whitespace or ProxyJump-unsafe characters,
+// spawnConfig() runs ssh with cwd set to that directory and passes relative
+// `-F ssh_config`, so ProxyJump hops inherit a clean `-F` argument.
 import { execa } from 'execa';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { delimiter, dirname, join } from 'node:path';
+import { basename, delimiter, dirname, join } from 'node:path';
 import { settingsPath } from '#kernel/config/paths.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { NAME } from '#shared/lib/brand.ts';
@@ -26,6 +29,26 @@ import type { Logger } from '#shared/lib/log.ts';
 import { checkPrivateDir } from './controldir.ts';
 import { DeployCode, Unsupported } from './errors.ts';
 import { importKnownHosts, knownName, type Resolved } from './knownhosts.ts';
+
+/** Conservative allowlist of characters safe when OpenSSH pastes `-F <path>`
+ * unquoted into a ProxyJump shell command (`ssh -F <path> -W ...`). Any path
+ * outside this set (whitespace, Windows backslashes under MSYS2 `/bin/sh -c`,
+ * `%` tokens, quotes, or POSIX shell/glob/brace/tilde metacharacters) is
+ * passed as a relative `-F ssh_config` with `cwd: dirname(path)`. */
+const SAFE_PROXYJUMP_PATH_RE = /^[A-Za-z0-9._/:+-]+$/;
+
+/** Whether `-F <path>` must be passed as a relative filename with `cwd` set to
+ * `dirname(path)` so OpenSSH's ProxyJump does not split or expand the path. */
+export function sshConfigNeedsRelative(p: string): boolean {
+  return !SAFE_PROXYJUMP_PATH_RE.test(p);
+}
+
+/** How the hub's ssh subprocesses receive `-F`: relative `-F ssh_config` plus
+ * `cwd` when the config path has whitespace or ProxyJump-unsafe characters. */
+export interface HubSSHSpawnConfig {
+  readonly args: string[];
+  readonly cwd?: string;
+}
 
 /** The most targets resolved for the import, and jump hops followed. */
 const MAX_TARGETS = 128;
@@ -184,14 +207,10 @@ export class HubSSH {
     this.config = config;
   }
 
-  /** The options every ssh the hub runs takes first. The config file is
-   * checked first: ssh does not check a -F file's owner or mode, and a
-   * cleaner of /tmp may remove the control directory while the hub runs,
-   * which another user could then make again. A directory that is not the
-   * user's alone refuses the ssh (throws); a file that is not as written
-   * is written again. */
-  args(): string[] {
-    if (!this.config) return [];
+  /** Ensures the config file (and its private directory, when POSIX) is intact
+   * before spawning ssh. */
+  private ensureConfig(): void {
+    if (!this.config) return;
     if (this.privateDir) {
       for (const d of [dirname(this.privateDir), this.privateDir]) {
         try {
@@ -209,8 +228,41 @@ export class HubSSH {
         // gone: written again
       }
       if (!same) writePrivateText(this.config, this.text);
+      return;
     }
+    if (!this.text) return;
+    let same = false;
+    try {
+      const st = lstatSync(this.config);
+      same = st.isFile() && readFileSync(this.config, 'utf8') === this.text;
+    } catch {
+      // gone or unreadable: written again
+    }
+    if (!same) writePrivateText(this.config, this.text);
+  }
+
+  /** The options every ssh the hub runs takes first. The config file is
+   * checked first: ssh does not check a -F file's owner or mode, and a
+   * cleaner of /tmp may remove the control directory while the hub runs,
+   * which another user could then make again. A directory that is not the
+   * user's alone refuses the ssh (throws); a file that is not as written
+   * is written again. */
+  args(): string[] {
+    if (!this.config) return [];
+    this.ensureConfig();
     return ['-F', this.config];
+  }
+
+  /** Like args(), plus `cwd` when the config path contains whitespace or
+   * metacharacters that OpenSSH's unquoted ProxyJump command would split
+   * (notably Windows %USERPROFILE% usernames with spaces). */
+  spawnConfig(): HubSSHSpawnConfig {
+    if (!this.config) return { args: [] };
+    this.ensureConfig();
+    if (sshConfigNeedsRelative(this.config)) {
+      return { args: ['-F', basename(this.config)], cwd: dirname(this.config) };
+    }
+    return { args: ['-F', this.config] };
   }
 
   /** Starts the one-time import of the known hosts of the hub's machines'
@@ -258,6 +310,7 @@ export function hubSSHFor(nodeInstance: string, controlDir: string, logger: Logg
 
 /** Writes text to a file private to the user (0600), by a rename. */
 function writePrivateText(file: string, text: string): void {
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}`;
   rmSync(tmp, { force: true });
   writeFileSync(tmp, text, { mode: 0o600, flag: 'wx' });

@@ -9,11 +9,13 @@ import { join } from 'node:path';
 import { SLUG } from '#shared/lib/brand.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import { Adapter, chatSpec, oneShots } from '#shared/agents/kinds.ts';
+import type { SubscriptionGatePin } from '#shared/artifacts/manifest.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { ModelInfo } from '#features/providers/types.ts';
 import {
   DEFAULT_SUBSCRIPTION_ISOLATION,
   SUBSCRIPTION_KINDS,
+  type ClaudeSdkPin,
   type SubscriptionExecutionRuntime,
   type SubscriptionIsolation,
   type SubscriptionKind,
@@ -81,21 +83,63 @@ export function versionDetail(detected: string | undefined, required: string): s
   return `detected=${detected ?? 'unknown'} required>=${required}`;
 }
 
-/** Extracts the first semver triplet (X.Y.Z) from CLI --version output. */
+const SEMVER_PARTS_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/;
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+  prerelease: readonly string[];
+}
+
+function parseSemver(raw: string): ParsedSemver | null {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > 256) return null;
+  const m = SEMVER_PARTS_RE.exec(raw);
+  if (!m) return null;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) return null;
+  return { major, minor, patch, prerelease: m[4] ? m[4].split('.') : [] };
+}
+
+/** Extracts the first semver version (X.Y.Z with optional prerelease/build) from CLI --version output. */
 export function parseCliVersion(raw: string): string | undefined {
-  const m = /\b(\d+\.\d+\.\d+)\b/.exec(raw);
+  const m = /\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?)\b/.exec(raw);
   return m?.[1];
 }
 
-/** Compares two X.Y.Z version strings (-1, 0, 1). */
+/** Compares two SemVer 2.0.0 version strings (-1, 0, 1). Build metadata is
+ * ignored for precedence; malformed inputs fail closed by returning -1. */
 export function compareVersions(a: string, b: string): number {
-  const pa = a.split('.').map((n) => Number(n));
-  const pb = b.split('.').map((n) => Number(n));
-  for (let i = 0; i < 3; i++) {
-    const da = pa[i] ?? 0;
-    const db = pb[i] ?? 0;
-    if (da !== db) return da < db ? -1 : 1;
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return -1;
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+  const aPre = pa.prerelease;
+  const bPre = pb.prerelease;
+  if (aPre.length === 0 && bPre.length === 0) return 0;
+  if (aPre.length === 0) return 1;
+  if (bPre.length === 0) return -1;
+  const len = Math.min(aPre.length, bPre.length);
+  for (let i = 0; i < len; i++) {
+    const ia = aPre[i]!;
+    const ib = bPre[i]!;
+    if (ia === ib) continue;
+    const aNum = /^\d+$/.test(ia);
+    const bNum = /^\d+$/.test(ib);
+    if (aNum && bNum) {
+      const na = BigInt(ia);
+      const nb = BigInt(ib);
+      if (na !== nb) return na < nb ? -1 : 1;
+      continue;
+    }
+    if (aNum !== bNum) return aNum ? -1 : 1;
+    return ia < ib ? -1 : 1;
   }
+  if (aPre.length !== bPre.length) return aPre.length < bPre.length ? -1 : 1;
   return 0;
 }
 
@@ -126,7 +170,8 @@ export function createSubscriptionRunner(o: SubscriptionRunnerOptions): Subscrip
   const now = o.now ?? Date.now;
   sweepStaleScratch(o.scratchRoot, now());
 
-  const gate = o.gate ?? DEFAULT_SUBSCRIPTION_GATE;
+  let gateFn: () => Readonly<Record<string, { verified?: boolean; isolation?: SubscriptionIsolation; minVersion?: string }>> = () =>
+    o.gate ?? DEFAULT_SUBSCRIPTION_GATE;
   const resolveBin = o.resolveBin ?? ((cmd: string, env: Record<string, string>) => o.runtime.resolveBin(cmd, env));
   const closeGraceMs = o.closeGraceMs ?? 7500;
   const versionProbeTimeoutMs = o.versionProbeTimeoutMs ?? VERSION_PROBE_TIMEOUT_MS;
@@ -145,14 +190,15 @@ export function createSubscriptionRunner(o: SubscriptionRunnerOptions): Subscrip
     | { allowed: true; isolation: SubscriptionIsolation; minVersion?: string }
     | { allowed: false; isolation: SubscriptionIsolation; reason: 'opt_in_required' | 'isolation_unverified' } {
     // A kind the gate does not name is not verified.
-    const raw = gate[kind] ?? { verified: false };
+    const raw = gateFn()[kind] ?? { verified: false };
     const isolation: SubscriptionIsolation = raw.isolation ?? DEFAULT_SUBSCRIPTION_ISOLATION[kind] ?? 'opt_in';
+    const minVersion = raw.minVersion;
     if (raw.verified) {
-      return { allowed: true, isolation, ...(raw.minVersion ? { minVersion: raw.minVersion } : {}) };
+      return { allowed: true, isolation, ...(minVersion ? { minVersion } : {}) };
     }
     if (isolation === 'opt_in') {
       if (allowOptInFn()) {
-        return { allowed: true, isolation, ...(raw.minVersion ? { minVersion: raw.minVersion } : {}) };
+        return { allowed: true, isolation, ...(minVersion ? { minVersion } : {}) };
       }
       return { allowed: false, isolation, reason: 'opt_in_required' };
     }
@@ -305,6 +351,12 @@ export function createSubscriptionRunner(o: SubscriptionRunnerOptions): Subscrip
     },
     setAllowOptIn(fn: () => boolean) {
       allowOptInFn = fn;
+    },
+    setGate(fn: () => Readonly<Record<string, SubscriptionGatePin>>) {
+      gateFn = fn;
+    },
+    setClaudeSdkPin(resolve: () => ClaudeSdkPin, extraSeedDirs?: () => readonly string[]) {
+      o.runtime.setClaudeSdkPin?.(resolve, extraSeedDirs);
     },
     async evictWarm(kind?: SubscriptionKind): Promise<void> {
       await o.runtime.acp.evictWarm(kind);

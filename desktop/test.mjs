@@ -84,10 +84,11 @@ try {
   const nodeArgs = ['--test'];
   if (junitOut) {
     await mkdir(dirname(junitOut), { recursive: true });
+    const junitReporter = new URL('./junit-reporter.mjs', import.meta.url).href;
     nodeArgs.push(
       '--test-reporter=spec',
       '--test-reporter-destination=stdout',
-      '--test-reporter=junit',
+      `--test-reporter=${junitReporter}`,
       `--test-reporter-destination=${junitOut}`,
     );
   }

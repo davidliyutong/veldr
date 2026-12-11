@@ -133,6 +133,10 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     sdk: {
       ...o.chatSdk,
       resolvePin: () => deps.effectiveClaudeSdk(),
+      extraSeedDirs: () => {
+        const dir = deps.artifactDir('claude-agent-sdk');
+        return dir ? [dir] : [];
+      },
     },
     registry: providers.registry,
     workspaceEnv: (m, ws, client) => vault.workspaceEnv(m, ws, 'chat', client),
@@ -158,7 +162,12 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     machinesFeature({ home: () => userHomeDir(), controlDir: o.controlDir, hubSSH: o.hubSSH, pty: o.pty, secrets: () => vault.ssh() }),
     terminals,
     gui,
-    ...vscodeFeatures({ ...o.codeServer, bridgeVSIX: () => payloads.bridgeVSIX() }),
+    ...vscodeFeatures({
+      ...o.codeServer,
+      resolvePin: () => deps.effectiveCodeServer(),
+      onDepsChange: (fn) => deps.onChange(fn),
+      bridgeVSIX: () => payloads.bridgeVSIX(),
+    }),
     browserFeature(),
     fileTransfersFeature({ onMutate: (m, paths) => git.notifyFilesMutated(m, paths) }),
     filesFeature({ onMutate: (m, paths) => git.notifyFilesMutated(m, paths) }),
@@ -170,7 +179,23 @@ export function hubFeatures(o: FeatureInputs): FeatureDef[] {
     agentsFeature(),
     chat,
     historyFeature(),
-    aiFeature({ ...o.ai, registry: providers.registry }),
+    aiFeature({
+      ...o.ai,
+      registry: providers.registry,
+      resolveAiRuntime: () => deps.effectiveAiRuntime().release,
+      aiRuntimeExtraSeedDirs: () => {
+        const dir = deps.artifactDir('ai-runtime');
+        return dir ? [dir] : [];
+      },
+      resolveModelCatalog: () => deps.effectiveModelCatalog().models,
+      resolveSubscriptionGates: () => deps.effectiveSubscriptionGate().gates,
+      resolveClaudeSdk: () => deps.effectiveClaudeSdk(),
+      claudeSdkExtraSeedDirs: () => {
+        const dir = deps.artifactDir('claude-agent-sdk');
+        return dir ? [dir] : [];
+      },
+      onDepsChange: (fn) => deps.onChange(fn),
+    }),
     whiteboardFeature(),
     databasesFeature(),
     collab,
@@ -568,12 +593,14 @@ export function composeHub(o: ComposeOptions): Composed {
       // No ssh on the hub's host: said by its code, which the UI explains.
       requireSSH();
       await o.hubSSH?.ready();
-      const ssh = () =>
-        dialSSH(
+      const ssh = () => {
+        const cfg = o.hubSSH?.spawnConfig();
+        return dialSSH(
           {
             target: spec.target ?? '',
             controlDir,
-            config: o.hubSSH?.args(),
+            config: cfg?.args,
+            configCwd: cfg?.cwd,
             builds,
             logger,
             instance: nodeInstance,
@@ -584,6 +611,7 @@ export function composeHub(o: ComposeOptions): Composed {
           },
           signal,
         );
+      };
       // When ssh could not authenticate without the user: one attempt with
       // the secret they saved for the machine, if any (the machines feature's
       // storedLogin), then the dial again; else the machine asks as before.

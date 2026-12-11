@@ -442,7 +442,7 @@ describe('settings page', () => {
     expect(machineScoped(defs[4], machines[0])).toBe(true);
   });
 
-  it('shows only Stop while connecting/retrying, and Retry/Disable once stopped on the machine page', async () => {
+  it('shows Stop while connecting, Retry/Stop/Disable while retrying, and Retry/Disable once stopped on the machine page', async () => {
     const statusButtons = () => {
       const settings = qa('.setting');
       const statusSetting = settings.find((el) => el.querySelector('.setting-title')?.textContent === 'Connection')!;
@@ -463,7 +463,7 @@ describe('settings page', () => {
     expect(connMock.stop).toHaveBeenCalledWith('gpu');
 
     await setGpu({ status: 'error', retrying: true, error: 'timed out' });
-    expect(statusButtons()).toEqual(['Stop']);
+    expect(statusButtons()).toEqual(['Retry', 'Stop', 'Disable Machine…']);
     expect(q('.settings-body')?.textContent).toContain('Retrying automatically…');
 
     await setGpu({ status: 'error', stopped: true, retrying: undefined, error: 'timed out' });

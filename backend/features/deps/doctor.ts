@@ -108,10 +108,17 @@ export const COMPILED_SUBSCRIPTION_GATES: Readonly<Record<string, { readonly min
 export function summarizeSubscriptionGates(
   gates: Readonly<Record<string, { readonly minVersion?: string; readonly verified?: boolean }>>,
 ): string {
-  const parts = Object.entries(gates)
-    .filter(([, g]) => Boolean(g.minVersion))
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, g]) => `${k}>=${g.minVersion}`);
+  const parts: string[] = [];
+  for (const [k, g] of Object.entries(gates).sort(([a], [b]) => a.localeCompare(b))) {
+    const compiledVerified = COMPILED_SUBSCRIPTION_GATES[k]?.verified;
+    if (g.verified === false && compiledVerified !== false) {
+      parts.push(`${k}:off`);
+    } else if (g.verified === true && compiledVerified === false) {
+      parts.push(g.minVersion ? `${k}:on(>=${g.minVersion})` : `${k}:on`);
+    } else if (g.minVersion) {
+      parts.push(`${k}>=${g.minVersion}`);
+    }
+  }
   return parts.length > 0 ? parts.join(', ') : 'default';
 }
 
@@ -206,16 +213,33 @@ export function buildDependencyDoctor(input: BuildDoctorInput): DependencyDoctor
 
   const anySdkFailed = machineItems.some((mi) => mi.sdk.state === 'failed');
 
-  const gatesManifestVersion = m?.artifacts['subscription-gates'] ? summarizeSubscriptionGates(m.artifacts['subscription-gates']) : null;
+  const mergedManifestGates = (() => {
+    const mg = m?.artifacts['subscription-gates'];
+    if (!mg) return undefined;
+    const merged: Record<string, { readonly minVersion?: string; readonly verified?: boolean }> = {};
+    for (const [k, v] of Object.entries(COMPILED_SUBSCRIPTION_GATES)) merged[k] = { ...v };
+    for (const [k, v] of Object.entries(mg)) merged[k] = { ...merged[k], ...v };
+    return merged;
+  })();
+  const gatesManifestVersion = mergedManifestGates ? summarizeSubscriptionGates(mergedManifestGates) : null;
   const gatesOverride = input.overrides['subscription-gates'];
+  const mergedOverrideGates = (() => {
+    if (!gatesOverride) return undefined;
+    const merged: Record<string, { readonly minVersion?: string; readonly verified?: boolean }> = {};
+    const base = input.manifestActive && mergedManifestGates ? mergedManifestGates : COMPILED_SUBSCRIPTION_GATES;
+    for (const [k, v] of Object.entries(base)) merged[k] = { ...v };
+    if (gatesOverride.minVersion) {
+      merged.claude = { ...merged.claude, minVersion: gatesOverride.minVersion };
+    }
+    if (gatesOverride.gates) {
+      for (const [k, v] of Object.entries(gatesOverride.gates)) merged[k] = { ...merged[k], ...v };
+    }
+    return merged;
+  })();
   const gatesOverrideForDisplay: DepOverrideRecord | undefined = gatesOverride
     ? {
         ...gatesOverride,
-        version: gatesOverride.gates
-          ? summarizeSubscriptionGates(gatesOverride.gates)
-          : gatesOverride.minVersion
-            ? `>=${gatesOverride.minVersion}`
-            : gatesOverride.version,
+        version: mergedOverrideGates ? summarizeSubscriptionGates(mergedOverrideGates) : gatesOverride.version,
       }
     : undefined;
 

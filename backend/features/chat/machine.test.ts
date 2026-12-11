@@ -12,6 +12,8 @@ import type { Stream } from '#shared/proto/yamux.ts';
 import type { ActionContext, MachineEnv } from '#machine/feature.ts';
 import { chatMachine } from './machine.ts';
 import { Client, eventually, text } from './machine/host/testing.ts';
+import { readActiveSdkPin } from './machine/sdkstore.ts';
+import { fakeSdk } from './machine/sdktesting.ts';
 
 setDefaultTimeout(30_000);
 
@@ -161,6 +163,50 @@ describe('the chat feature on a machine', () => {
     await expect(open(m, { start: false })).rejects.toMatchObject({ code: 'not_running' });
     m.noCore = true;
     await expect(open(m)).rejects.toMatchObject({ code: 'no_terminal_core' });
+  });
+
+  test('sdk action returns version, rejects invalid pins, and distinguishes pins differing only in files/entry/file/name', async () => {
+    const m = new FakeMachine();
+    machines.push(m);
+    const f = await fakeSdk(m.home);
+    const side = chatMachine({ timing, sdkPin: f.pin });
+    const served = side.start(m.machineEnv());
+    const ctx = { ...m.machineEnv(), client: 'hub-1', signal: new AbortController().signal } as ActionContext;
+
+    // Default pin reports its version.
+    expect(await served.actions.sdk({}, ctx)).toEqual({ installed: false, version: f.pin.version });
+
+    // Invalid pin (bad name or empty files) is rejected with 400 bad_request.
+    await expect(served.actions.sdk({ pin: { ...f.pin, name: '../bad' } as never }, ctx)).rejects.toMatchObject({
+      code: 'bad_request',
+      status: 400,
+    });
+    await expect(served.actions.sdk({ pin: { ...f.pin, files: [] } as never }, ctx)).rejects.toMatchObject({
+      code: 'bad_request',
+      status: 400,
+    });
+
+    // Pin with same version/integrity/entrySha256 but different entry does NOT match default store.
+    const altEntryPin = { ...f.pin, entry: 'other.mjs', files: [...f.pin.files] };
+    expect(await served.actions.sdk({ pin: altEntryPin }, ctx)).toEqual({ installed: false, version: f.pin.version });
+
+    // Installing f.pin makes default installed, while altEntryPin (different entry) is still NOT installed.
+    const { SdkStore } = await import('./machine/sdkstore.ts');
+    await new SdkStore({ base: m.base, logger: () => {}, pin: f.pin }).receive(
+      (async function* () {
+        yield f.bytes;
+      })(),
+    );
+    expect(await served.actions.sdk({ pin: { ...f.pin, files: [...f.pin.files] } }, ctx)).toEqual({
+      installed: true,
+      version: f.pin.version,
+    });
+    expect(await served.actions.sdk({ pin: altEntryPin }, ctx)).toEqual({ installed: false, version: f.pin.version });
+
+    // Pin differing only in files writes active pin instead of collapsing into defaultPin.
+    const altFilesPin = { ...f.pin, files: ['package.json', 'sdk.mjs'] };
+    expect(await served.actions.sdk({ pin: altFilesPin }, ctx)).toEqual({ installed: true, version: f.pin.version });
+    expect((await readActiveSdkPin(m.base))?.files).toEqual(['package.json', 'sdk.mjs']);
   });
 });
 

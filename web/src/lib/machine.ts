@@ -234,15 +234,16 @@ export const machineCodeText = (code: string): string => codeText(code, 'machine
 export const backendText = (code: string): string => codeText(code, 'backend');
 
 /** Whether a machine is actively connecting or waiting to retry automatically
- * (offers Stop only, no manual Retry/Disable intervention). */
+ * (offers Stop to interrupt dialing or park retries). */
 export function isMachineAttempting(m: Pick<MachineState, 'status' | 'retrying' | 'code'>): boolean {
   return !m.code && (m.status === 'connecting' || (m.status === 'error' && !!m.retrying));
 }
 
-/** Whether a machine is parked waiting for the user to choose Retry or Disable
- * (stopped by the user, timed out after its recovery window, or needs sign-in). */
+/** Whether a machine is in an error or auth_required state and can accept an
+ * immediate manual Retry, Disable, or error inspection (including while
+ * waiting between automatic slow retries). */
 export function isMachineStoppedOrFailed(m: Pick<MachineState, 'status' | 'retrying' | 'code'>): boolean {
-  return !m.code && ((m.status === 'error' && !m.retrying) || m.status === 'auth_required');
+  return !m.code && (m.status === 'error' || m.status === 'auth_required');
 }
 
 /** Human-readable label for a machine's connection status. */

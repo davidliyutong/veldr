@@ -98,8 +98,49 @@ describe('base URLs', () => {
     expect(checkBaseUrl('file:///etc/passwd').ok).toBe(false);
     expect(privateHost('172.20.0.1')).toBe(true);
     expect(privateHost('172.32.0.1')).toBe(false);
+    expect(privateHost('100.64.0.1')).toBe(true);
+    expect(privateHost('100.127.255.254')).toBe(true);
+    expect(privateHost('100.128.0.1')).toBe(false);
+    expect(privateHost('0.0.0.0')).toBe(true);
+    expect(privateHost('[::ffff:7f00:1]')).toBe(true);
+    expect(privateHost('::ffff:7f00:1')).toBe(true);
+    expect(privateHost('[::ffff:6440:1]')).toBe(true);
+    expect(privateHost('[::ffff:0:0]')).toBe(true);
+    expect(privateHost('[::ffff:808:808]')).toBe(false);
+    expect(privateHost('::')).toBe(true);
     expect(privateHost('fd00::1')).toBe(true);
     expect(privateHost('printer.local')).toBe(true);
+    expect(privateHost('printer.local.')).toBe(true);
+    expect(privateHost('localhost.')).toBe(true);
+    expect(checkBaseUrl('http://100.64.0.5:11434/v1').ok).toBe(true);
+    expect(checkBaseUrl('http://0.0.0.0:11434/v1').ok).toBe(true);
+    expect(checkBaseUrl('http://[::ffff:127.0.0.1]:11434/v1').ok).toBe(true);
+    expect(checkBaseUrl('http://[::ffff:8.8.8.8]:11434/v1').ok).toBe(false);
+    // Non-private special-use ranges (Teredo, documentation, benchmarking, multicast, discard) and empty-label hosts must NOT allow cleartext http://
+    for (const badHttp of [
+      'http://[2001:0000::1]:11434/v1',
+      'http://[2001:db8::1]:11434/v1',
+      'http://[3fff::1]:11434/v1',
+      'http://[2001:2::1]:11434/v1',
+      'http://[100::1]:11434/v1',
+      'http://[ff02::1]:11434/v1',
+      'http://[2002:7f00:1::1]:11434/v1',
+      'http://192.0.2.1:11434/v1',
+      'http://198.18.0.1:11434/v1',
+      'http://198.51.100.1:11434/v1',
+      'http://203.0.113.1:11434/v1',
+      'http://224.0.0.1:11434/v1',
+      'http://[::ffff:192.0.2.1]:11434/v1',
+      'http://.local:11434/v1',
+      'http://.localhost:11434/v1',
+    ]) {
+      expect(checkBaseUrl(badHttp).ok).toBe(false);
+    }
+    expect(privateHost('.local')).toBe(false);
+    expect(privateHost('.localhost')).toBe(false);
+    expect(privateHost('.foo.local')).toBe(false);
+    expect(checkBaseUrl('https://api.example.com/v1?').ok).toBe(false);
+    expect(checkBaseUrl('https://api.example.com/v1#').ok).toBe(false);
   });
 });
 

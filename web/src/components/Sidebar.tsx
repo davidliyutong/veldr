@@ -897,24 +897,22 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
                   <button onClick={() => void actions.setMachineEnabled(m.id, true)}>{t('menu.enableMachine')}</button>
                 </div>
               )}
-              {isMachineAttempting(m) && !viewOnly && (
-                <div className="row">
-                  <button onClick={() => conn.stop(m.id)}>{t('sidebar.stop')}</button>
-                </div>
-              )}
               {m.status === 'auth_required' && m.kind === 'ssh' && !sshLogin && <div className="small">{t('sidebar.signInElsewhere')}</div>}
-              {isMachineStoppedOrFailed(m) && (
+              {((isMachineAttempting(m) && !viewOnly) ||
+                (isMachineStoppedOrFailed(m) &&
+                  (!viewOnly || Boolean(m.error) || (m.status === 'auth_required' && m.kind === 'ssh' && sshLogin)))) && (
                 <div className="row">
                   {m.status === 'auth_required' && m.kind === 'ssh' && sshLogin && (
                     <button onClick={() => useStore.getState().openAuth?.(m.id)}>{t('sidebar.authenticate')}</button>
                   )}
-                  {!viewOnly && (
-                    <>
-                      <button onClick={() => conn.retry(m.id)}>{t('sidebar.retry')}</button>
-                      <button onClick={() => void actions.setMachineEnabled(m.id, false)}>{t('sidebar.disable')}</button>
-                    </>
+                  {!viewOnly && isMachineStoppedOrFailed(m) && <button onClick={() => conn.retry(m.id)}>{t('sidebar.retry')}</button>}
+                  {!viewOnly && isMachineAttempting(m) && <button onClick={() => conn.stop(m.id)}>{t('sidebar.stop')}</button>}
+                  {!viewOnly && isMachineStoppedOrFailed(m) && (
+                    <button onClick={() => void actions.setMachineEnabled(m.id, false)}>{t('sidebar.disable')}</button>
                   )}
-                  {m.error && <button onClick={() => void copyWithFeedback(m.error!)}>{t('sidebar.copyError')}</button>}
+                  {isMachineStoppedOrFailed(m) && m.error && (
+                    <button onClick={() => void copyWithFeedback(m.error!)}>{t('sidebar.copyError')}</button>
+                  )}
                 </div>
               )}
             </div>

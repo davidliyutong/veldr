@@ -223,6 +223,10 @@ export function browserViewPreferences(partition: string): WebPreferences {
     webviewTag: false,
     plugins: false,
     experimentalFeatures: false,
+    // Keep hot unfrozen background tabs (capped at MAX_UNFROZEN_HIDDEN = 3 and
+    // frozen via CDP after FREEZE_AFTER_MS) unthrottled so repeated tab switches
+    // do not stall renderer commits behind a blank frame.
+    backgroundThrottling: false,
     partition,
   };
 }

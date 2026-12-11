@@ -175,7 +175,10 @@ class FakeView implements BrowserWebContentsViewLike {
   readonly createOpts: CreateBrowserViewOptions;
   readonly adopted: boolean;
   bounds: ViewRect | null = null;
+  boundsCalls = 0;
   visible = false;
+  visibleCalls: boolean[] = [];
+  backgroundColor?: string;
 
   constructor(opts: CreateBrowserViewOptions) {
     this.createOpts = opts;
@@ -191,9 +194,14 @@ class FakeView implements BrowserWebContentsViewLike {
   }
   setBounds(rect: ViewRect) {
     this.bounds = { ...rect };
+    this.boundsCalls++;
   }
   setVisible(visible: boolean) {
     this.visible = visible;
+    this.visibleCalls.push(visible);
+  }
+  setBackgroundColor(color: string) {
+    this.backgroundColor = color;
   }
 }
 
@@ -1073,4 +1081,35 @@ test('hidden browser view ignores focus, frozen view awaits unfreeze before visi
   assert.equal(f.host.inspect('hid')?.state, 'unloaded', 'hidden view in cleared profile is unloaded');
   assert.equal(visView!.webContents.reloadCount, reloadsBefore + 1, 'visible view in cleared profile is reloaded');
   assert.equal(defView!.webContents.reloadCount, defReloadsBefore, 'other partition view is untouched');
+});
+
+test('deduplicates unchanged setBounds and redundant setVisible calls and updates view background colors', async () => {
+  const f = await createFixture();
+  const rect = { x: 10, y: 20, width: 900, height: 700 };
+  f.host.create('main', { viewId: 'chatgpt', url: 'https://chatgpt.com/', isApp: true });
+
+  // First show materializes (initial setVisible(false) + setBounds + setVisible(true)).
+  f.host.place('main', 'chatgpt', rect);
+  const view = f.createdViews[0]!;
+  assert.equal(view.boundsCalls, 1);
+  assert.deepEqual(view.visibleCalls, [false, true]);
+
+  // Repeating identical show rect does NOT call setBounds or setVisible again.
+  f.host.place('main', 'chatgpt', rect);
+  assert.equal(view.boundsCalls, 1);
+  assert.deepEqual(view.visibleCalls, [false, true]);
+
+  // Repeated hide calls setVisible(false) only once.
+  f.host.place('main', 'chatgpt', null);
+  f.host.place('main', 'chatgpt', null);
+  assert.deepEqual(view.visibleCalls, [false, true, false]);
+
+  // Switching back to the same rect skips redundant setBounds and calls setVisible(true) once.
+  f.host.place('main', 'chatgpt', rect);
+  assert.equal(view.boundsCalls, 1);
+  assert.deepEqual(view.visibleCalls, [false, true, false, true]);
+
+  // Theme background color propagates to live views.
+  f.host.applyBackgroundColor('#111214');
+  assert.equal(view.backgroundColor, '#111214');
 });

@@ -742,32 +742,62 @@ describe('new chats', () => {
 
   const notRunning = () => new Response('{"error":"not_running","message":"no chat host"}', { status: 409 });
 
-  it('a new workspace asks the machine which agents it can start, starting its host; the others are not offered', async () => {
+  const agentPosts = () => calls.filter((c) => c.method === 'POST' && c.url.includes('/chat/agents')).map((c) => c.url);
+
+  it('a ready machine is asked which agents it can start, its host started to ask; the others are not offered', async () => {
     answers['GET /api/m/m/p/chat/agents'] = notRunning;
     answers['POST /api/m/m/p/chat/agents'] = agents([
       { kind: 'codex', available: true },
       { kind: 'claude', available: false, reason: 'not_found' },
     ]);
-    // While no host serves, nothing is known: every enabled kind.
-    await chatPlugin.newTabItems!('m');
-    await settle();
+    // Until it answers, nothing is known: every enabled kind.
     expect(chatPlugin.newTabItems!('m')).toHaveLength(5);
-    expect(calls.some((c) => c.method === 'POST' && c.url.includes('/chat/agents'))).toBe(false);
+    await settle();
+    expect(agentPosts()).toEqual(['/api/m/m/p/chat/agents']);
+    expect(chatPlugin.newTabItems!('m').map((i) => i.id)).toEqual(['chat.codex']);
+  });
+
+  it('a new workspace asks its machine again, past the hub’s cache', async () => {
+    answers['GET /api/m/m/p/chat/agents'] = notRunning;
+    answers['POST /api/m/m/p/chat/agents'] = agents([{ kind: 'codex', available: true }]);
+    chatPlugin.newTabItems!('m');
+    await settle();
+    answers['POST /api/m/m/p/chat/agents'] = agents([
+      { kind: 'codex', available: true },
+      { kind: 'claude', available: true },
+    ]);
+    calls = [];
     const { actions } = await import('../../../actions');
     await actions.newWorkspace('m', '/src/new', 'new');
     await settle();
-    const post = calls.find((c) => c.method === 'POST' && c.url.includes('/chat/agents'))!;
-    expect(post.url).toBe('/api/m/m/p/chat/agents?refresh=1');
-    expect(chatPlugin.newTabItems!('m').map((i) => i.id)).toEqual(['chat.codex']);
+    expect(agentPosts()).toEqual(['/api/m/m/p/chat/agents?refresh=1']);
+    expect(chatPlugin.newTabItems!('m').map((i) => i.id)).toEqual(['chat.claude', 'chat.codex']);
   });
 
   it('a read-only page starts no host to ask', async () => {
     answers['GET /api/m/m/p/chat/agents'] = notRunning;
     useStore.getState().setViewOnly(true);
+    chatPlugin.newTabItems!('m');
     chatPlugin.workspaceCreated!('m', 'w1w1w1w1');
     await settle();
-    expect(calls.filter((c) => c.url.includes('/chat/agents')).map((c) => c.method)).toEqual(['GET']);
+    const asked = calls.filter((c) => c.url.includes('/chat/agents')).map((c) => c.method);
+    expect(asked.length).toBeGreaterThan(0);
+    expect(agentPosts()).toEqual([]);
     expect(useChats.getState().agents.m).toBeUndefined();
+  });
+
+  it('starts no host while the plugin is off, and asks the ready machines once it is turned on', async () => {
+    answers['GET /api/m/m/p/chat/agents'] = notRunning;
+    answers['POST /api/m/m/p/chat/agents'] = agents([{ kind: 'codex', available: true }]);
+    useSettings.setState({ values: { 'plugins.chat.enabled': { value: false, source: 'global' } } });
+    chatPlugin.newTabItems!('m');
+    chatPlugin.workspaceCreated!('m', 'w1w1w1w1');
+    await settle();
+    expect(agentPosts()).toEqual([]);
+    useSettings.setState({ values: {} });
+    await settle();
+    expect(agentPosts()).toEqual(['/api/m/m/p/chat/agents']);
+    expect(chatPlugin.newTabItems!('m').map((i) => i.id)).toEqual(['chat.codex']);
   });
 
   it('a chat whose agent is not found has the machine asked again, past the hub’s cache', async () => {

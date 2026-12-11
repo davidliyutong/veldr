@@ -122,6 +122,13 @@ export class SSHLogins {
     this.quiet.delete(machine);
   }
 
+  /** Clears the saved-secret retry cooldown for one machine, or all machines
+   * when omitted (manual Retry or OS wake-from-sleep). */
+  clearQuiet(machine?: string): void {
+    if (machine === undefined) this.quiet.clear();
+    else this.quiet.delete(machine);
+  }
+
   /** Starts a page's sign-in to a machine, ending the one under way for
    * it; resolves with ssh's first prompt, or how it ended without one. */
   start(m: { id: string; target: string }): Promise<LoginStep> {

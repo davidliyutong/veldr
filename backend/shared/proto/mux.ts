@@ -21,6 +21,7 @@ export interface StreamMux {
   accept(): Promise<MuxStream>;
   close(): void;
   onClose(fn: () => void): void;
+  ping?(timeoutMs?: number): Promise<number>;
   sendDatagram?(data: Uint8Array): boolean;
   onDatagram?(fn: (data: Uint8Array) => void): () => void;
 }

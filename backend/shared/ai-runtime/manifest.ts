@@ -18,7 +18,8 @@ export type AiRuntimePlatform = (typeof AI_RUNTIME_PLATFORMS)[number];
 export interface AiRuntimeArtifact {
   readonly name: string;
   readonly sha256: string;
-  readonly sizeBytes: number;
+  /** Expected archive byte length when known (enforced against MAX_AI_RUNTIME_ARCHIVE regardless). */
+  readonly sizeBytes?: number;
 }
 
 export interface AiRuntimeRelease {
@@ -58,6 +59,11 @@ export const AI_RUNTIME: AiRuntimeRelease = {
     },
   },
 };
+
+/** Default release archive filename for a host AI runtime platform. */
+export function aiRuntimeDefaultArchiveName(platform: AiRuntimePlatform): string {
+  return AI_RUNTIME.artifacts[platform]!.name;
+}
 
 /** GitHub release asset URL for a pinned AI runtime archive. */
 export function aiRuntimeUrlOf(a: { readonly name: string }, rel: AiRuntimeRelease = AI_RUNTIME): string {

@@ -12,6 +12,8 @@
 //     artifact retention pruning.
 //   - macOS Lazy Keychain: GET /status and GET /doctor NEVER read macOS
 //     Keychain and NEVER spawn `agy` or any external CLI binary.
+import { createHash } from 'node:crypto';
+import { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import {
@@ -19,15 +21,26 @@ import {
   DEFAULT_RETENTION_MS,
   MANAGED_DEP_IDS,
   MANIFEST_CHANNELS,
+  MODEL_CATALOG,
   PINNED_MANIFEST_PUBKEYS,
+  catalogModelsSchema,
+  isSafeFilename,
+  validateCatalogModels,
   verifySignedManifest,
+  type CatalogModel,
   type DepsManifestV1,
   type ManagedDepId,
   type ManifestChannel,
   type ManifestPublicKey,
   type SubscriptionGatePin,
 } from '#shared/artifacts/index.ts';
-import { AI_RUNTIME, type AiRuntimeRelease } from '#shared/ai-runtime/manifest.ts';
+import {
+  AI_RUNTIME,
+  aiRuntimeDefaultArchiveName,
+  detectHostAiRuntimePlatform,
+  type AiRuntimeArtifact,
+  type AiRuntimeRelease,
+} from '#shared/ai-runtime/manifest.ts';
 import { watchFile } from '#shared/host/userfile.ts';
 import { shownURL } from '#shared/lib/urls.ts';
 import { besideSettings } from '#kernel/config/paths.ts';
@@ -55,9 +68,43 @@ import { DEPS_CHANNELS, DepsKey, settings, type DepsChannel } from './settings.t
 /** Daily opt-in manifest auto-check cadence (24 hours). */
 export const DEFAULT_AUTO_CHECK_MS = 24 * 60 * 60 * 1000;
 
+const WIN32 = process.platform === 'win32';
+const MAX_MODEL_CATALOG_BYTES = 512 << 10;
+// Match #shared/host/regular.ts: non-blocking no-follow open without O_NOFOLLOW_ANY
+// (macOS rejects O_NOFOLLOW | O_NOFOLLOW_ANY with EINVAL).
+const CATALOG_OPEN_FLAGS =
+  fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0) | (fsConstants.O_NOCTTY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0);
+
+interface CatalogFileSig {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly size: bigint;
+}
+
+interface CachedModelCatalog {
+  readonly path: string;
+  readonly version: string;
+  readonly expectedSha256: string;
+  readonly sig: CatalogFileSig;
+  readonly models: readonly CatalogModel[];
+}
+
+function catalogSigOf(st: { dev: bigint; ino: bigint; mtimeNs: bigint; ctimeNs: bigint; size: bigint }): CatalogFileSig {
+  return { dev: st.dev, ino: st.ino, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, size: st.size };
+}
+
+function sameCatalogSig(a: CatalogFileSig, b: CatalogFileSig): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && a.size === b.size;
+}
+
 export interface EffectiveCodeServerPin {
   readonly version: string;
   readonly sha256: Readonly<Record<string, string>>;
+  /** Single-archive SHA-256 supplied by an admin override when per-filename
+   * `sha256ByFile` was omitted (matches only the archive whose digest equals it). */
+  readonly fallbackSha256?: string;
   readonly source: PinSource;
 }
 
@@ -69,6 +116,7 @@ export interface EffectiveAiRuntimePin {
 export interface EffectiveModelCatalogPin {
   readonly version: string;
   readonly sha256: string;
+  readonly models: readonly CatalogModel[];
   readonly source: PinSource;
 }
 
@@ -167,8 +215,10 @@ export interface DepsFeature extends FeatureDef {
   effectiveCodeServer(): EffectiveCodeServerPin;
   /** Effective Hub AI runtime pin (override -> verified manifest -> compiled defaults). */
   effectiveAiRuntime(): EffectiveAiRuntimePin;
-  /** Effective model catalog version pin (override -> verified manifest -> compiled defaults). */
+  /** Effective model catalog version & model list (override -> verified manifest -> compiled defaults). */
   effectiveModelCatalog(): EffectiveModelCatalogPin;
+  /** Disk directory for cached dependency artifacts (optional namespace subdir), or '' when in-memory. */
+  artifactDir(namespace?: string): string;
   /** Current summary status (same payload as GET /api/p/deps/status). */
   status(): DepsStatusResponse;
   /** Full read-only Dependency Doctor report (same payload as GET /api/p/deps/doctor). */
@@ -211,6 +261,7 @@ const overrideRequestSchema = z.object({
       }),
     )
     .optional(),
+  models: catalogModelsSchema.optional(),
   reason: z.string().max(256).optional(),
   resolveFromRegistry: z.boolean().optional(),
   confirmUnverifiedPin: z.boolean().optional(),
@@ -225,6 +276,7 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
   let ctxRef: FeatureContext | undefined;
   let store: ArtifactStore | undefined;
   let overrides: OverridesStore | undefined;
+  let cachedCatalog: CachedModelCatalog | undefined;
 
   const notify = () => {
     ctxRef?.broadcast({ t: 'changed' });
@@ -278,9 +330,17 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
     return cached;
   }
 
+  function filesWithEntry(entry: string, explicitFiles?: readonly string[]): readonly string[] {
+    if (explicitFiles) {
+      return explicitFiles.includes(entry) ? Object.freeze([...explicitFiles]) : Object.freeze([...explicitFiles, entry]);
+    }
+    return CLAUDE_SDK.files.includes(entry) ? CLAUDE_SDK.files : Object.freeze([...CLAUDE_SDK.files, entry]);
+  }
+
   function effectiveClaudeSdkWithSource(): { readonly pin: NpmTarball; readonly source: PinSource } {
     const ov = overrides?.get('claude-agent-sdk');
     if (ov && ov.integrity && ov.entrySha256) {
+      const entry = ov.entry ?? CLAUDE_SDK.entry;
       return {
         source: 'override',
         pin: Object.freeze({
@@ -288,14 +348,15 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
           version: ov.version,
           file: ov.file ?? `claude-agent-sdk-${ov.version}.tgz`,
           integrity: ov.integrity,
-          entry: ov.entry ?? CLAUDE_SDK.entry,
+          entry,
           entrySha256: ov.entrySha256,
-          files: CLAUDE_SDK.files,
+          files: filesWithEntry(entry),
         }),
       };
     }
     const m = activeManifest()?.artifacts['claude-agent-sdk'];
     if (m) {
+      const entry = m.entry ?? CLAUDE_SDK.entry;
       return {
         source: 'manifest',
         pin: Object.freeze({
@@ -303,9 +364,9 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
           version: m.version,
           file: m.file,
           integrity: m.integrity,
-          entry: m.entry ?? CLAUDE_SDK.entry,
+          entry,
           entrySha256: m.entrySha256,
-          files: m.files ? Object.freeze([...m.files]) : CLAUDE_SDK.files,
+          files: filesWithEntry(entry, m.files),
         }),
       };
     }
@@ -328,12 +389,13 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
     const ov = overrides?.get('subscription-gates');
     if (ov) {
       source = 'override';
+      if (ov.minVersion) {
+        merged.claude = { ...merged.claude, minVersion: ov.minVersion };
+      }
       if (ov.gates) {
         for (const [k, v] of Object.entries(ov.gates)) {
           merged[k] = { ...merged[k], ...v };
         }
-      } else if (ov.minVersion) {
-        merged.claude = { ...merged.claude, minVersion: ov.minVersion };
       }
     }
 
@@ -343,8 +405,21 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
   function effectiveCodeServer(): EffectiveCodeServerPin {
     const ov = overrides?.get('code-server');
     if (ov) {
-      const sha256: Record<string, string> = { ...CODE_SERVER_PINNED, ...(ov.sha256ByFile ?? {}) };
-      return { version: ov.version, sha256, source: 'override' };
+      const basePinned: Record<string, string> = {};
+      for (const [file, digest] of Object.entries(CODE_SERVER_PINNED)) {
+        // When a single-archive sha256 override is set, omit compiled release tarball
+        // digests so fallbackSha256 is not shadowed (including for DEFAULT_VERSION);
+        // keep extension VSIX digests intact.
+        if (ov.sha256 && file.startsWith('code-server-') && file.endsWith('.tar.gz')) continue;
+        basePinned[file] = digest;
+      }
+      const sha256: Record<string, string> = { ...basePinned, ...(ov.sha256ByFile ?? {}) };
+      return {
+        version: ov.version,
+        sha256,
+        ...(ov.sha256 ? { fallbackSha256: ov.sha256 } : {}),
+        source: 'override',
+      };
     }
     const m = activeManifest()?.artifacts['code-server'];
     if (m) {
@@ -360,12 +435,24 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
   function effectiveAiRuntime(): EffectiveAiRuntimePin {
     const ov = overrides?.get('ai-runtime');
     if (ov) {
+      let artifacts: Readonly<Record<string, AiRuntimeArtifact>>;
+      if (ov.artifacts) {
+        artifacts = ov.artifacts;
+      } else if (ov.sha256) {
+        const plat = detectHostAiRuntimePlatform();
+        artifacts = plat ? { [plat]: { name: aiRuntimeDefaultArchiveName(plat), sha256: ov.sha256 } } : {};
+      } else if (ov.version === AI_RUNTIME.version) {
+        artifacts = AI_RUNTIME.artifacts;
+      } else {
+        // Never pair a new runtime version with compiled v0.1.0 checksums.
+        artifacts = {};
+      }
       return {
         source: 'override',
         release: {
           repo: AI_RUNTIME.repo,
           version: ov.version,
-          artifacts: ov.artifacts ?? AI_RUNTIME.artifacts,
+          artifacts,
         },
       };
     }
@@ -383,17 +470,123 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
     return { source: 'compiled', release: AI_RUNTIME };
   }
 
+  function loadCachedModelCatalog(version: string, expectedSha256?: string): readonly CatalogModel[] | undefined {
+    // Never trust an unverified disk catalog file: a pinned expectedSha256 is mandatory.
+    if (!expectedSha256) return undefined;
+    const dir = store?.rootDir ? join(store.rootDir, 'model-catalog') : '';
+    const file = `${version}.json`;
+    if (!dir || !isSafeFilename(file)) return undefined;
+    const full = join(dir, file);
+
+    // Fast path: reuse verified catalog when (path, version, expectedSha256, file sig) match.
+    if (
+      cachedCatalog &&
+      cachedCatalog.path === full &&
+      cachedCatalog.version === version &&
+      cachedCatalog.expectedSha256 === expectedSha256
+    ) {
+      try {
+        const lst = lstatSync(full, { bigint: true });
+        if (lst.isFile() && sameCatalogSig(cachedCatalog.sig, catalogSigOf(lst))) {
+          return cachedCatalog.models;
+        }
+      } catch {
+        // File vanished or changed; fall through to clear cache and re-verify.
+      }
+      cachedCatalog = undefined;
+    }
+
+    // On Windows (where O_NOFOLLOW is unavailable), refuse symlinks via lstat before open.
+    if (WIN32) {
+      try {
+        const lst = lstatSync(full);
+        if (lst.isSymbolicLink() || !lst.isFile()) return undefined;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+        ctxRef?.logger(`deps: failed to stat model-catalog ${file}: ${(e as Error).message}`);
+        return undefined;
+      }
+    }
+
+    let fd: number;
+    try {
+      fd = openSync(full, CATALOG_OPEN_FLAGS);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      ctxRef?.logger(`deps: failed to open model-catalog ${file}: ${(e as Error).message}`);
+      return undefined;
+    }
+
+    let raw: Buffer;
+    let sig: CatalogFileSig;
+    try {
+      const st = fstatSync(fd, { bigint: true });
+      if (!st.isFile() || st.size > BigInt(MAX_MODEL_CATALOG_BYTES)) return undefined;
+      if (!WIN32 && typeof process.getuid === 'function' && st.uid !== BigInt(process.getuid())) {
+        ctxRef?.logger(`deps: model-catalog ${file} is not owned by current user`);
+        return undefined;
+      }
+      sig = catalogSigOf(st);
+      const parts: Buffer[] = [];
+      let total = 0;
+      for (;;) {
+        const want = Math.min(64 << 10, MAX_MODEL_CATALOG_BYTES + 1 - total);
+        const chunk = Buffer.allocUnsafe(want);
+        const bytesRead = readSync(fd, chunk, 0, want, null);
+        if (bytesRead === 0) break;
+        total += bytesRead;
+        if (total > MAX_MODEL_CATALOG_BYTES) return undefined;
+        parts.push(chunk.subarray(0, bytesRead));
+      }
+      raw = Buffer.concat(parts, total);
+    } catch (e) {
+      ctxRef?.logger(`deps: failed to read model-catalog ${file}: ${(e as Error).message}`);
+      return undefined;
+    } finally {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+
+    try {
+      const digest = createHash('sha256').update(raw).digest('hex');
+      if (digest !== expectedSha256) {
+        ctxRef?.logger(`deps: model-catalog ${file} sha256 mismatch (got ${digest.slice(0, 12)})`);
+        return undefined;
+      }
+      const parsed: unknown = JSON.parse(raw.toString('utf8'));
+      const list = Array.isArray(parsed) ? parsed : (parsed as { models?: unknown } | null)?.models;
+      const models = Object.freeze([...validateCatalogModels(list)]);
+      cachedCatalog = { path: full, version, expectedSha256, sig, models };
+      return models;
+    } catch (e) {
+      ctxRef?.logger(`deps: failed to load model-catalog ${file}: ${(e as Error).message}`);
+      return undefined;
+    }
+  }
+
   function effectiveModelCatalog(): EffectiveModelCatalogPin {
     const compiled = compiledModelCatalogVersion();
     const ov = overrides?.get('model-catalog');
     if (ov) {
-      return { version: ov.version, sha256: ov.sha256 ?? compiled.sha256, source: 'override' };
+      const models = ov.models ?? loadCachedModelCatalog(ov.version, ov.sha256) ?? MODEL_CATALOG;
+      const sha256 =
+        ov.sha256 ??
+        (ov.models
+          ? createHash('sha256')
+              .update(JSON.stringify(ov.models.map((x) => ({ id: x.id, version: x.version, abi: x.abi }))))
+              .digest('hex')
+          : compiled.sha256);
+      return { version: ov.version, sha256, models, source: 'override' };
     }
     const m = activeManifest()?.artifacts['model-catalog'];
     if (m) {
-      return { version: m.version, sha256: m.sha256, source: 'manifest' };
+      const models = m.models ?? loadCachedModelCatalog(m.version, m.sha256) ?? MODEL_CATALOG;
+      return { version: m.version, sha256: m.sha256, models, source: 'manifest' };
     }
-    return { version: compiled.version, sha256: compiled.sha256, source: 'compiled' };
+    return { version: compiled.version, sha256: compiled.sha256, models: MODEL_CATALOG, source: 'compiled' };
   }
 
   /** Collects read-only Hub provider status items for Dependency Doctor (zero subprocesses, zero Keychain). */
@@ -505,6 +698,8 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
       keep.add(`ai-runtime/${a.name}`);
       keep.add(a.name);
     }
+    const mc = effectiveModelCatalog();
+    keep.add(`model-catalog/${mc.version}.json`);
     return keep;
   }
 
@@ -643,7 +838,7 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
       });
 
       // PUT /api/p/deps/override — admin-only manual version/pin override.
-      ctx.api.put('/override', ctx.admin('override'), jsonBody(overrideRequestSchema, { limit: 32 << 10 }), async (c) => {
+      ctx.api.put('/override', ctx.admin('override'), jsonBody(overrideRequestSchema, { limit: 128 << 10 }), async (c) => {
         const body = c.req.valid('json');
         let input: SetOverrideInput = body;
 
@@ -786,6 +981,11 @@ export function depsFeature(o: DepsOptions = {}): DepsFeature {
     effectiveCodeServer,
     effectiveAiRuntime,
     effectiveModelCatalog,
+    artifactDir(namespace?: string): string {
+      const root = store?.rootDir ?? '';
+      if (!root) return '';
+      return namespace ? join(root, namespace) : root;
+    },
     status: buildStatus,
     doctor: buildDoctor,
     onChange(fn: () => void): () => void {

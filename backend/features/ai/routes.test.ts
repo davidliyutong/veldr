@@ -29,6 +29,9 @@ import { discard } from '#shared/lib/log.ts';
 import type { Channel, ChannelHandlers } from '#kernel/channel.ts';
 import { aiFeature, type AiOptions } from './hub.ts';
 import { RUNTIME_ABI_VERSION, type CatalogModel } from './models/catalog.ts';
+import { detectHostAiRuntimePlatform, type AiRuntimeRelease } from '#shared/ai-runtime/manifest.ts';
+import { SLUG } from '#shared/lib/brand.ts';
+import type { SubscriptionGatePin } from '#shared/artifacts/manifest.ts';
 import type { RuntimeInstallStatus } from './native/runtime-manager.ts';
 import type { SubscriptionRunner } from './providers/subscription.ts';
 import { fimSessionKey } from './routes.ts';
@@ -2041,25 +2044,372 @@ describe('AI feature routes & security guardrails', () => {
   });
 });
 
-// The AI routes read a machine's repositories only for whoever may read them
-// there: operate on the AI plugin alone does not reach a machine viewed.
-test("AI reads a machine's repositories only for whoever may read them there", async () => {
+// The AI routes read/write a machine's repositories and review cache only for
+// whoever may use git on that machine: operate on plugin:ai alone does not
+// reach a machine viewed or ungranted, nor clear its review cache (including
+// via scope=all).
+test('AI enforces per-machine git authorization on commit, review (live & cacheOnly), and cache read/clear', async () => {
+  const store = new MemoryAiStore();
+  let fetched = 0;
+  const clearedReqs: Array<{ scope: string; machine?: string }> = [];
+  const fakeFetch = async (_url: string, init?: RequestInit) => {
+    fetched++;
+    const reqBody = String(init?.body ?? '');
+    const summary = reqBody.includes('p0_h1') ? 'Secret review summary.' : 'ok';
+    return new Response(
+      JSON.stringify({
+        output_text: JSON.stringify({ items: [{ hunkId: 'p0_h1', summary }] }),
+        usage: { input_tokens: 10, output_tokens: 5 },
+      }),
+      { status: 200 },
+    );
+  };
   const h = makeAiHub({
     grants: [
-      { subject: '*', tag: 'plugin:ai', level: 'operate' },
-      { subject: '*', tag: 'machine:local', level: 'view' },
+      { subject: 'owner', tag: '*', level: 'admin' },
+      { subject: 'alice', tag: 'plugin:ai', level: 'operate' },
+      { subject: 'alice', tag: 'machine:local', level: 'view' },
+      { subject: 'alice', tag: 'machine:m2', level: 'operate' },
+      { subject: 'bob', tag: 'plugin:ai', level: 'operate' },
+      { subject: 'bob', tag: 'machine:*', level: 'operate' },
+      { subject: 'carol', tag: 'plugin:ai', level: 'operate' },
+      { subject: 'carol', tag: 'plugin:git', level: 'operate' },
     ],
+    keys: { openai: 'sk-test' },
+    settings: {
+      'ai.review.provider': 'openai',
+      'ai.commit.provider': 'openai',
+    },
+    ai: {
+      store,
+      fetch: fakeFetch,
+      onCacheCleared: (req) => clearedReqs.push({ scope: req.scope, machine: req.machine }),
+    },
   });
   try {
-    const run = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify({ task: 'commit', machine: 'local', repo: '/repo' }) });
-    const runBody = await run.text();
-    expect([run.status, runBody]).toEqual([403, runBody]);
-    expect(JSON.parse(runBody).error).toBe('forbidden');
-    const cache = await h.request('GET', '/api/p/ai/cache?machine=local&repo=%2Frepo&path=a.ts');
-    expect(cache.status).toBe(403);
-    // Its summary of every machine's cache tells no machine's files.
-    expect((await h.request('GET', '/api/p/ai/cache')).status).toBe(200);
+    // Owner seeds cached review summaries on both `local` and `m2`.
+    const seedLocal = await h.request('POST', '/api/p/ai/run', {
+      user: 'owner',
+      body: JSON.stringify(sampleReviewBody({ machine: 'local', repo: '/repo/secret' })),
+    });
+    expect(seedLocal.status).toBe(200);
+    const seedM2 = await h.request('POST', '/api/p/ai/run', {
+      user: 'owner',
+      body: JSON.stringify(sampleReviewBody({ machine: 'm2', repo: '/repo/m2' })),
+    });
+    expect(seedM2.status).toBe(200);
+    const fetchedAfterSeed = fetched;
+    const auditAfterSeed = h.audit.records().filter((r) => r.event === 'ai.run').length;
+    const usageAfterSeed = store.queryUsage('30d').totals.requests;
+
+    // 1. Alice has only view on `local` and no grant on `m3`: commit, review
+    //    cacheOnly, and live review on `local`/`m3` are all refused with 403
+    //    without touching the provider, cache, usage counters, or ai.run audit log.
+    for (const body of [
+      { task: 'commit', machine: 'local', repo: '/repo/secret' },
+      sampleReviewBody({ machine: 'local', repo: '/repo/secret', cacheOnly: true }),
+      sampleReviewBody({ machine: 'local', repo: '/repo/secret' }),
+      sampleReviewBody({ machine: 'm3', repo: '/repo/other', cacheOnly: true }),
+      sampleReviewBody({ machine: 'm3', repo: '/repo/other' }),
+    ]) {
+      const res = await h.request('POST', '/api/p/ai/run', { user: 'alice', body: JSON.stringify(body) });
+      expect([body.task, body.machine, res.status]).toEqual([body.task, body.machine, 403]);
+      expect(await res.json()).toMatchObject({ error: 'forbidden' });
+    }
+    expect(fetched).toBe(fetchedAfterSeed);
+    expect(h.audit.records().filter((r) => r.event === 'ai.run')).toHaveLength(auditAfterSeed);
+    expect(store.queryUsage('30d').totals.requests).toBe(usageAfterSeed);
+
+    // 2. GET /cache?machine=local is refused; unscoped GET /cache returns 200
+    //    while filtering `scopes` and recomputing `totalEntries`/`totalBytes`
+    //    to machines Alice may use git on (`m2` only).
+    expect((await h.request('GET', '/api/p/ai/cache?machine=local&repo=%2Frepo%2Fsecret&path=src%2Fa.ts', { user: 'alice' })).status).toBe(
+      403,
+    );
+    const summaryRes = await h.request('GET', '/api/p/ai/cache', { user: 'alice' });
+    expect(summaryRes.status).toBe(200);
+    const summary = (await summaryRes.json()) as {
+      totalEntries: number;
+      totalBytes: number;
+      scopes: Array<{ machine: string; repo: string; entries: number; bytes: number }>;
+    };
+    expect(summary.scopes.map((s) => `${s.machine}:${s.repo}`)).toEqual(['m2:/repo/m2']);
+    expect(summary.totalEntries).toBe(1);
+    expect(summary.totalBytes).toBe(summary.scopes[0]!.bytes);
+    expect(summary.totalBytes).toBeLessThan(store.cacheSummary().totalBytes);
+
+    const m2FilesRes = await h.request('GET', '/api/p/ai/cache?machine=m2&repo=%2Frepo%2Fm2', { user: 'alice' });
+    expect(m2FilesRes.status).toBe(200);
+    const m2Files = (await m2FilesRes.json()) as {
+      totalEntries: number;
+      totalBytes: number;
+      scopes: Array<{ machine: string; repo: string; bytes: number }>;
+      files: Array<{ path: string }>;
+    };
+    expect(m2Files.totalEntries).toBe(1);
+    expect(m2Files.totalBytes).toBe(m2Files.scopes[0]!.bytes);
+    expect(m2Files.scopes.map((s) => s.machine)).toEqual(['m2']);
+    expect(m2Files.files.map((f) => f.path)).toEqual(['src/a.ts']);
+
+    // 3. DELETE /cache on `local` (all machine-scoped scopes) and `scope: all`
+    //    (including with an extra `machine` field) are refused for Alice without
+    //    notifying onCacheCleared or removing any cached row.
+    for (const delBody of [
+      { scope: 'machine', machine: 'local' },
+      { scope: 'repo', machine: 'local', repo: '/repo/secret' },
+      { scope: 'file', machine: 'local', repo: '/repo/secret', path: 'src/a.ts' },
+      { scope: 'hunk', machine: 'local', repo: '/repo/secret', path: 'src/a.ts', hunkDigest: H1 },
+      { scope: 'machine', machine: 'm3' },
+      { scope: 'all' },
+      { scope: 'all', machine: 'm2' },
+    ]) {
+      const res = await h.request('DELETE', '/api/p/ai/cache', { user: 'alice', body: JSON.stringify(delBody) });
+      expect([delBody.scope, delBody.machine ?? '', res.status]).toEqual([delBody.scope, delBody.machine ?? '', 403]);
+      expect(await res.json()).toMatchObject({ error: 'forbidden' });
+    }
+    expect(clearedReqs).toEqual([]);
+    expect(store.cacheSummary().totalEntries).toBe(2);
+
+    // 4. Alice CAN hydrate cacheOnly review and clear cache on `m2` (leaving `local` intact).
+    const m2Hit = await h.request('POST', '/api/p/ai/run', {
+      user: 'alice',
+      body: JSON.stringify(sampleReviewBody({ machine: 'm2', repo: '/repo/m2', cacheOnly: true })),
+    });
+    expect(m2Hit.status).toBe(200);
+    expect(await m2Hit.json()).toMatchObject({ items: [{ status: 'cached', summary: 'Secret review summary.' }] });
+
+    const m2Del = await h.request('DELETE', '/api/p/ai/cache', {
+      user: 'alice',
+      body: JSON.stringify({ scope: 'hunk', machine: 'm2', repo: '/repo/m2', path: 'src/a.ts', hunkDigest: H1 }),
+    });
+    expect(m2Del.status).toBe(200);
+    expect(await m2Del.json()).toEqual({ ok: true, removed: 1 });
+    expect(store.cacheSummary().scopes.map((s) => s.machine)).toEqual(['local']);
+    const aliceEmpty = (await (await h.request('GET', '/api/p/ai/cache', { user: 'alice' })).json()) as {
+      totalEntries: number;
+      totalBytes: number;
+      scopes: unknown[];
+    };
+    expect(aliceEmpty).toMatchObject({ totalEntries: 0, totalBytes: 0, scopes: [] });
+
+    // 5. Callers with hub-wide git access (`machine:*` or `plugin:git`) CAN clear `scope: all`.
+    const bobClear = await h.request('DELETE', '/api/p/ai/cache', {
+      user: 'bob',
+      body: JSON.stringify({ scope: 'all' }),
+    });
+    expect(bobClear.status).toBe(200);
+    expect(await bobClear.json()).toEqual({ ok: true, removed: 1 });
+    expect(store.cacheSummary().totalEntries).toBe(0);
+
+    const carolClear = await h.request('DELETE', '/api/p/ai/cache', {
+      user: 'carol',
+      body: JSON.stringify({ scope: 'all' }),
+    });
+    expect(carolClear.status).toBe(200);
+    expect(await carolClear.json()).toEqual({ ok: true, removed: 0 });
   } finally {
     await h.close();
+  }
+});
+
+test('onDepsChange syncs installed runtimeDir to stop stale workers, cancels stale downloads, and evicts warm ACP workers on gate changes', async () => {
+  const plat = detectHostAiRuntimePlatform();
+  if (!plat) return;
+  const dir = mkdtempSync(join(tmpdir(), 'ai-deps-sync-'));
+  const ext = plat.startsWith('windows-') ? 'zip' : 'tar.gz';
+  const archiveName = `${SLUG}-ai-runtime-${plat}.${ext}`;
+  const workerExt = process.platform === 'win32' ? '.exe' : '';
+  const archV1 = await new Bun.Archive({ [`${SLUG}-llama-worker${workerExt}`]: 'v1-placeholder' }, { compress: 'gzip' }).bytes();
+  const archV2 = await new Bun.Archive({ [`${SLUG}-llama-worker${workerExt}`]: 'v2-placeholder' }, { compress: 'gzip' }).bytes();
+  const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+
+  const rel1: AiRuntimeRelease = {
+    repo: 'veldr-ai-runtime',
+    version: '0.1.0-deps',
+    artifacts: { [plat]: { name: archiveName, sha256: sha(archV1), sizeBytes: archV1.byteLength } },
+  };
+  const rel2: AiRuntimeRelease = {
+    repo: 'veldr-ai-runtime',
+    version: '0.2.0-deps',
+    artifacts: { [plat]: { name: archiveName, sha256: sha(archV2), sizeBytes: archV2.byteLength } },
+  };
+  const rel3: AiRuntimeRelease = {
+    repo: 'veldr-ai-runtime',
+    version: '0.3.0-deps',
+    artifacts: { [plat]: { name: archiveName, sha256: sha(archV2), sizeBytes: archV2.byteLength } },
+  };
+  let currentRel: AiRuntimeRelease = rel1;
+
+  const fimBytes = Buffer.from('fim-deps-weights');
+  const catalog: CatalogModel[] = [
+    {
+      id: 'qwen2.5-coder-1.5b-fim',
+      role: 'fim',
+      title: 'FIM',
+      version: 'v1',
+      abi: RUNTIME_ABI_VERSION,
+      sizeBytes: fimBytes.length,
+      license: 'Apache-2.0',
+      fimTokens: { prefix: '<|fim_prefix|>', suffix: '<|fim_suffix|>', middle: '<|fim_middle|>' },
+      files: [{ key: 'main', filename: 'fim.gguf', url: 'https://example.test/fim', sizeBytes: fimBytes.length, sha256: sha(fimBytes) }],
+    },
+  ];
+  const startedMarker = join(dir, 'worker.started');
+  const stoppedMarker = join(dir, 'worker.stopped');
+  const llamaScript = join(dir, 'llama-deps.ts');
+  writeFileSync(
+    llamaScript,
+    `import { writeFileSync } from 'node:fs';
+     import { createInterface } from 'node:readline';
+     const rl = createInterface({ input: process.stdin });
+     rl.on('line', (l) => {
+       const m = JSON.parse(l);
+       if (m.op === 'hello') {
+         writeFileSync(${JSON.stringify(startedMarker)}, '1');
+         process.stdout.write(JSON.stringify({ id: m.id, ok: true, activeBackend: 'cpu' }) + '\\n');
+       } else if (m.op === 'load') {
+         process.stdout.write(JSON.stringify({ id: m.id, ok: true }) + '\\n');
+       } else if (m.op === 'shutdown') {
+         writeFileSync(${JSON.stringify(stoppedMarker)}, '1');
+         process.exit(0);
+       }
+     });
+     rl.on('close', () => {
+       writeFileSync(${JSON.stringify(stoppedMarker)}, '1');
+       process.exit(0);
+     });`,
+  );
+
+  let gates: Record<string, SubscriptionGatePin> = {
+    claude: { verified: true, minVersion: '2.1.0' },
+    codex: { verified: true, minVersion: '0.172.0' },
+    kimi: { verified: true },
+    grok: { verified: true },
+    agy: { verified: false },
+  };
+  const evicted: string[] = [];
+  const subs: SubscriptionRunner = {
+    verified: (k) => Boolean(gates[k]?.verified),
+    evictWarm: async (kind) => {
+      evicted.push(kind ?? '*');
+    },
+    probe: async () => [],
+    run: async () => ({ text: 'ok', model: 'm' }),
+    close: async () => {},
+  };
+
+  const depsListeners = new Set<() => void>();
+  const fireDepsChange = () => {
+    for (const fn of depsListeners) fn();
+  };
+  let holdV2Gate = Promise.withResolvers<void>();
+  let v2FetchAborted = false;
+
+  const h = makeAiHub({
+    settings: { 'ai.complete.enabled': true },
+    ai: {
+      runtimeDir: '',
+      runtimeCacheDir: join(dir, 'rt-cache'),
+      modelsDir: join(dir, 'models'),
+      modelCatalog: catalog,
+      llamaBin: process.execPath,
+      llamaArgs: ['run', llamaScript],
+      subscriptions: subs,
+      resolveAiRuntime: () => currentRel,
+      resolveSubscriptionGates: () => gates,
+      onDepsChange: (fn) => {
+        depsListeners.add(fn);
+        return () => depsListeners.delete(fn);
+      },
+      fetch: async (url, init) => {
+        if (url === 'https://example.test/fim') return new Response(fimBytes, { status: 200 });
+        if (url.includes('v0.1.0-deps')) return new Response(archV1, { status: 200 });
+        if (url.includes('v0.2.0-deps')) {
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              controller.enqueue(archV2.subarray(0, 16));
+              const aborted = new Promise<void>((resolve) =>
+                init?.signal?.addEventListener(
+                  'abort',
+                  () => {
+                    v2FetchAborted = true;
+                    resolve();
+                  },
+                  { once: true },
+                ),
+              );
+              await Promise.race([holdV2Gate.promise, aborted]);
+              if (init?.signal?.aborted) {
+                controller.error(new Error('aborted'));
+                return;
+              }
+              controller.enqueue(archV2.subarray(16));
+              controller.close();
+            },
+          });
+          return new Response(stream, { status: 200 });
+        }
+        return new Response('missing', { status: 404 });
+      },
+    },
+  });
+
+  try {
+    // 1. Install runtime v0.1.0 AFTER hub setup (when initial lastRuntimeDir was undefined).
+    expect((await h.request('POST', '/api/p/ai/runtime/install')).status).toBe(202);
+    let rtState = '';
+    let rtChecking = false;
+    await waitFor('runtime v0.1.0 installed', () => {
+      if (rtState === 'installed') return true;
+      if (!rtChecking) {
+        rtChecking = true;
+        void h
+          .request('GET', '/api/p/ai/status')
+          .then((r) => r.json() as Promise<{ runtime: RuntimeInstallStatus }>)
+          .then((j) => {
+            rtState = j.runtime.state;
+          })
+          .finally(() => {
+            rtChecking = false;
+          });
+      }
+      return false;
+    });
+
+    // Install FIM model & start the llama worker.
+    expect((await h.request('POST', '/api/p/ai/models/qwen2.5-coder-1.5b-fim/install')).status).toBe(202);
+    await waitAllModelsInstalled(h);
+    await h.request('POST', '/api/p/ai/complete/warm');
+    await waitFor('llama worker started', () => existsSync(startedMarker));
+    expect(existsSync(stoppedMarker)).toBe(false);
+
+    // 2. Switch deps runtime release to uninstalled v0.2.0 and fire onDepsChange:
+    //    synced lastRuntimeDir detects the change and stops the stale llama worker!
+    currentRel = rel2;
+    fireDepsChange();
+    await waitFor('stale llama worker stopped on deps runtime change', () => existsSync(stoppedMarker));
+
+    // 3. Start downloading v0.2.0, then switch to v0.3.0 mid-download:
+    //    onDepsChange cancels the stale v0.2.0 download cleanly.
+    const dlRes = await h.request('POST', '/api/p/ai/runtime/install');
+    expect(dlRes.status).toBe(202);
+    expect(await dlRes.json()).toMatchObject({ version: '0.2.0-deps', state: 'downloading' });
+    currentRel = rel3;
+    fireDepsChange();
+    await waitFor('v0.2.0 download aborted', () => v2FetchAborted);
+    const afterCancel = (await (await h.request('GET', '/api/p/ai/status')).json()) as { runtime: RuntimeInstallStatus };
+    expect(afterCancel.runtime).toMatchObject({ version: '0.3.0-deps', state: 'not_installed' });
+
+    // 4. Raising minVersion on kimi while keeping verified=true evicts warm kimi ACP worker,
+    //    without unnecessarily evicting untouched verified grok.
+    evicted.length = 0;
+    gates = { ...gates, kimi: { verified: true, minVersion: '2.0.0' } };
+    fireDepsChange();
+    expect(evicted).toContain('kimi');
+    expect(evicted).not.toContain('grok');
+  } finally {
+    holdV2Gate.resolve();
+    await h.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

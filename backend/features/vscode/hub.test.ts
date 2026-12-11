@@ -235,6 +235,31 @@ extended('per-machine idle timer arms when refs drop to 0 and cancels on new con
   expect(vc.audit.records().find((r) => r.event === 'code_server.idle_stop')).toMatchObject({ machine: 'local' });
 });
 
+// Changing the pinned code-server version invalidates readiness without
+// orphaning the running old code-server from idle release.
+test('version override invalidation still releases idle code-server instead of orphaning it', async () => {
+  let version = '9.9.9';
+  const listeners = new Set<() => void>();
+  const vc = await newHub({
+    idle: 80,
+    resolvePin: () => ({ version, sha256: {}, source: 'override' }),
+    onDepsChange: (fn) => {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+  });
+  await ready(vc);
+  const ws = await vc.websocket('/m/local/code/stable');
+  // Override version while a WS is still connected, then close the WS.
+  version = '9.10.0';
+  for (const fn of listeners) fn();
+  const st = (await (await vc.request('GET', '/api/m/local/code/status')).json()) as { ready: boolean; phase: string };
+  expect(st).toEqual({ phase: 'idle', ready: false });
+  ws.ch!.close(1000, '');
+  await waitFor('idle release after version override', () => vc.agent.headers.some((h) => h.action === 'release'), 2000);
+  expect(vc.audit.records().find((r) => r.event === 'code_server.idle_stop')).toMatchObject({ machine: 'local' });
+});
+
 // The browsers' WebSocket channel holds code-server back while it is
 // behind: code-server's stream is not read until the channel drains.
 extended('backpressure', async () => {

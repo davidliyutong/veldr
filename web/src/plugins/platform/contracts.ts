@@ -353,10 +353,15 @@ export interface PdfViewerProps {
   /** Changes when the file does: the new version takes the old one's place. */
   version?: string;
   title: string;
+  /** Whether the hosting pane is currently visible (false while kept hidden
+   * in an inactive tab or behind Settings). Defaults to true. */
+  shown?: boolean;
   /** The views it scrolls with (the Git diff's two versions). */
   scroll?: ScrollLink;
   /** Where the reader's place (page, zoom, scroll) is kept, if anywhere. */
   storageKey?: DocKey;
+  /** Explicit opt-out from reading-position persistence (e.g. Git binary diffs). */
+  persist?: boolean;
   /** The file's own entries (Download, Copy Path, Reveal…), after the
    * document's in its context menu. */
   menu?: () => MenuEntry[];

@@ -145,7 +145,7 @@ function Body({ m, repo, side, reload, scroll }: { m: string; repo: string; side
       path={join(repo, spec.path)}
       src={src}
       reload={reload}
-      pdf={scroll ? { scroll } : undefined}
+      pdf={{ ...(scroll ? { scroll } : {}), persist: false }}
       menu={() => downloadEntries(m, repo, spec)}
     />
   );

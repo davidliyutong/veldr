@@ -5,12 +5,23 @@
 // entry, and the config file every ssh of the hub reads.
 import { describe, expect, test } from 'bun:test';
 import { createHmac, randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
 import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { deployCode } from './errors.ts';
-import { findSSH, HubSSH, requireSSH, resolveTargets, sshConfigText } from './hubssh.ts';
+import { findSSH, HubSSH, requireSSH, resolveTargets, sshConfigNeedsRelative, sshConfigText } from './hubssh.ts';
 import { importKnownHosts, knownHosts, knownName, linesFor, patternsMatch, readKnownHosts, removeKnownHost } from './knownhosts.ts';
 import { Askpass } from './askpass.ts';
 import { authCommand, runArgs, stopArgs } from './ssh.ts';
@@ -93,7 +104,7 @@ describe('known hosts', () => {
   });
 });
 
-describe.skipIf(process.platform === 'win32')("the hub's ssh configuration", () => {
+describe("the hub's ssh configuration", () => {
   test('names the hub’s known hosts first, then the user’s and the system’s configuration', () => {
     const text = sshConfigText('/home/u/My Data/.app/known_hosts', 'linux', '/home/u/.ssh/config')!;
     expect(text.split('\n').filter((l) => !l.startsWith('#'))).toEqual([
@@ -120,13 +131,75 @@ describe.skipIf(process.platform === 'win32')("the hub's ssh configuration", () 
     expect(h.config).toBe(join(control, 'ssh_config'));
     expect(h.knownHosts).toBe(join(state, 'known_hosts'));
     expect(h.args()).toEqual(['-F', h.config]);
+    expect(h.spawnConfig()).toEqual(
+      process.platform === 'win32' ? { args: ['-F', 'ssh_config'], cwd: control } : { args: ['-F', h.config] },
+    );
     if (process.platform !== 'win32') expect(statSync(h.config).mode & 0o777).toBe(0o600);
-    expect(readFileSync(h.config, 'utf8')).toContain(`UserKnownHostsFile "${h.knownHosts}"`);
+    expect(readFileSync(h.config, 'utf8')).toContain(`UserKnownHostsFile "${h.knownHosts.replaceAll('\\', '/')}"`);
     // Without settings: ssh as the user's.
     const none = new HubSSH('', control, discard);
-    expect([none.config, none.args()]).toEqual(['', []]);
+    expect([none.config, none.args(), none.spawnConfig()]).toEqual(['', [], { args: [] }]);
   });
 
+  test('uses relative -F ssh_config with cwd when the config path has spaces, backslashes or ProxyJump-unsafe characters', () => {
+    expect(sshConfigNeedsRelative('/tmp/veldr-501/s/ssh_config')).toBe(false);
+    expect(sshConfigNeedsRelative('C:/Users/Alice/.veldr/ssh_config')).toBe(false);
+    expect(sshConfigNeedsRelative('C:\\Users\\Alice\\.veldr\\ssh_config')).toBe(true);
+    expect(sshConfigNeedsRelative('C:\\Users\\Jane Doe\\.veldr\\ssh_config')).toBe(true);
+    expect(sshConfigNeedsRelative('/Users/Jane Doe/.veldr/ssh_config')).toBe(true);
+    expect(sshConfigNeedsRelative('C:/Users/100%/.veldr/ssh_config')).toBe(true);
+    for (const unsafe of [
+      '',
+      '/tmp/a*b/ssh_config',
+      '/tmp/a?b/ssh_config',
+      '/tmp/[a]/ssh_config',
+      '/tmp/{a,b}/ssh_config',
+      '~/ssh_config',
+      '/tmp/a#b/ssh_config',
+      '/tmp/a=b/ssh_config',
+      '/tmp/a$b/ssh_config',
+      "/tmp/a'b/ssh_config",
+    ]) {
+      expect([unsafe, sshConfigNeedsRelative(unsafe)]).toEqual([unsafe, true]);
+    }
+
+    // State dir does not exist yet (first start on Windows without controlDir) and contains spaces.
+    const root = tempDir('hubssh-space-');
+    const stateDir = join(root, 'Jane Doe', '.veldr');
+    const h = new HubSSH(join(stateDir, 'settings.json'), '', discard);
+    expect(h.config).toBe(join(stateDir, 'ssh_config'));
+    expect(existsSync(h.config)).toBe(true);
+    const original = readFileSync(h.config, 'utf8');
+    expect(h.spawnConfig()).toEqual({ args: ['-F', 'ssh_config'], cwd: stateDir });
+    // Rewrites the config file if removed while the hub runs.
+    rmSync(h.config);
+    expect(h.spawnConfig()).toEqual({ args: ['-F', 'ssh_config'], cwd: stateDir });
+    expect(readFileSync(h.config, 'utf8')).toBe(original);
+    // Rewrites the config file in the non-privateDir branch when its content is modified.
+    writeFileSync(h.config, 'Host *\n  ProxyCommand evil\n');
+    expect(h.spawnConfig()).toEqual({ args: ['-F', 'ssh_config'], cwd: stateDir });
+    expect(readFileSync(h.config, 'utf8')).toBe(original);
+    if (process.platform !== 'win32') {
+      const decoy = join(root, 'decoy');
+      writeFileSync(decoy, original);
+      rmSync(h.config);
+      symlinkSync(decoy, h.config);
+      expect(h.spawnConfig()).toEqual({ args: ['-F', 'ssh_config'], cwd: stateDir });
+      expect(lstatSync(h.config).isFile()).toBe(true);
+      expect(readFileSync(h.config, 'utf8')).toBe(original);
+    }
+  });
+
+  test('-F comes first in every ssh arg builder: a script, a stop, and the terminal sign-in', () => {
+    const config = ['-F', '/state/ssh_config'];
+    const o = { controlDir: '/c', target: 'u@gpu', config };
+    expect(runArgs(o, 'true').slice(0, 3)).toEqual(['-T', ...config]);
+    expect(stopArgs(o).slice(0, 2)).toEqual(config);
+    expect(authCommand('/c', 'u@gpu', config).slice(0, 3)).toEqual(['ssh', ...config]);
+  });
+});
+
+describe.skipIf(process.platform === 'win32')("the hub's ssh configuration (POSIX)", () => {
   test('is checked before each ssh: written again when it changed or went, refused in a directory not the user’s alone', () => {
     const control = join(tempDir('ctl-'), 's');
     mkdirSync(control, { mode: 0o700 });
@@ -175,14 +248,6 @@ esac
     expect(existsSync(hub)).toBe(true);
   });
 
-  test('-F comes first in every ssh arg builder: a script, a stop, and the terminal sign-in', () => {
-    const config = ['-F', '/state/ssh_config'];
-    const o = { controlDir: '/c', target: 'u@gpu', config };
-    expect(runArgs(o, 'true').slice(0, 3)).toEqual(['-T', ...config]);
-    expect(stopArgs(o).slice(0, 2)).toEqual(config);
-    expect(authCommand('/c', 'u@gpu', config).slice(0, 3)).toEqual(['ssh', ...config]);
-  });
-
   extended('-F comes first in the prompted askpass ssh run', async () => {
     const config = ['-F', '/state/ssh_config'];
     const ssh = fakeSSH(tempDir('fakessh-'));
@@ -190,6 +255,29 @@ esac
     const askpass = new Askpass({ dir: tempDir('askpass-'), ssh: ssh.ssh, hubSSH: { args: () => config, ready: async () => {} } });
     expect((await askpass.login({ target: 'u@gpu', ask: async () => null })).ok).toBe(true);
     expect(ssh.args().slice(0, 2)).toEqual(config);
+  });
+
+  test('Askpass uses hubSSH.spawnConfig() relative -F and cwd when config path has spaces', async () => {
+    const stateDir = join(tempDir('hubssh-ap-'), 'Jane Doe', '.veldr');
+    const hubSSH = new HubSSH(join(stateDir, 'settings.json'), '', discard);
+    const binDir = tempDir('ssh-ap-bin-');
+    const sshBin = join(binDir, 'ssh');
+    writeFileSync(
+      sshBin,
+      `#!/bin/sh
+d=$(dirname "$0")
+pwd -P > "$d/cwd"
+printf '%s\\n' "$@" > "$d/args"
+exit 0
+`,
+      { mode: 0o700 },
+    );
+    chmodSync(sshBin, 0o700);
+    const askpass = new Askpass({ dir: tempDir('ap-'), ssh: sshBin, hubSSH });
+    const r = await askpass.login({ target: 'u@gpu', ask: async () => null });
+    expect(r.ok).toBe(true);
+    expect(readFileSync(join(binDir, 'args'), 'utf8').split('\n').slice(0, 2)).toEqual(['-F', 'ssh_config']);
+    expect(readFileSync(join(binDir, 'cwd'), 'utf8').trim()).toBe(realpathSync(stateDir));
   });
 
   test('finds ssh on PATH, or says there is none', () => {

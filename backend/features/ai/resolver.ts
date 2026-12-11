@@ -154,7 +154,7 @@ export function createAiResolver(deps: AiResolverDeps, lanes: AiLanes): AiResolv
   /** The local engine's model file of a role, or why not. */
   function localModel(id: string, role: CatalogModel['role']): { spec: CatalogModel; path: string; version: string } | string {
     if (!deps.llama.status().available) return 'engine_unavailable';
-    const spec = modelById(id);
+    const spec = typeof deps.models.spec === 'function' ? deps.models.spec(id) : modelById(id);
     if (!spec || spec.role !== role) return 'model_unavailable';
     const file = deps.models.installedFile(spec.id);
     if (!file) return 'model_not_installed';

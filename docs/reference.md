@@ -406,6 +406,7 @@ Authorization ([08](features/08-web-access-and-security.md)) and remote publishi
 | `GET /api/machines` | The machines the caller may see, with their state. |
 | `POST /api/machines` | Adds an SSH machine. |
 | `PUT /api/machines/order` | The machines' order. |
+| `POST /api/machines/resume` | Probes live SSH sessions and wakes retrying machines after OS wake-from-sleep. |
 | `GET /api/ssh/hosts` | The hub host's ssh configuration's host aliases not yet machines. |
 | `DELETE /api/m/{id}`, `PUT /api/m/{id}/label`, `PUT /api/m/{id}/target`, `PUT /api/m/{id}/enabled` | Removes, renames, retargets, enables or disables a machine. |
 | `GET /api/m/{id}/auth` | Interactive ssh login in a terminal (WebSocket). |

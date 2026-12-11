@@ -124,6 +124,7 @@ export interface BrowserWebContentsViewLike {
   readonly rawWebContents?: unknown;
   setBounds(rect: ViewRect): void;
   setVisible(visible: boolean): void;
+  setBackgroundColor?(color: string): void;
 }
 
 export interface BrowserHostWindowLike {
@@ -205,6 +206,7 @@ export interface BrowserViewEntry {
   openerViewId?: string;
   isPopup: boolean;
   view?: BrowserWebContentsViewLike;
+  lastBounds?: ViewRect;
   state: ViewLifecycleState;
   visible: boolean;
   hiddenAt: number | undefined;

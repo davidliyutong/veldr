@@ -5,13 +5,25 @@
 // the entry's own digest is checked again before each load, the chat host
 // loads it from there, and versions unused for 14 days go.
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { create } from 'tar';
 import { ChatProtoError, Code } from '#shared/proto/chatproto/index.ts';
-import { SDK_DIR, sdkDir } from '../claudesdk.ts';
+import { CLAUDE_SDK, SDK_DIR, sdkDir, type NpmTarball } from '../claudesdk.ts';
 import { tempDir } from './claude/testing.ts';
 import { installedSdk } from './claude/load.ts';
-import { SDK_RETENTION_MS, SDK_STAGING_MS, SdkStore } from './sdkstore.ts';
+import {
+  ACTIVE_SDK_PIN_FILE,
+  normalizeSdkPin,
+  readActiveSdkPin,
+  sameSdkPin,
+  SDK_RETENTION_MS,
+  SDK_STAGING_MS,
+  sdkPinKey,
+  SdkStore,
+  writeActiveSdkPin,
+} from './sdkstore.ts';
 import { FAKE_ENTRY, fakeRegistry, fakeSdk } from './sdktesting.ts';
 
 const stops: Array<() => void> = [];
@@ -114,6 +126,126 @@ describe('the store', () => {
     await store.prune(new Date(now));
     expect(readdirSync(root)).toEqual([]);
   });
+
+  test('install unpacks custom entry even when omitted from pin.files', async () => {
+    const dir = tempDir('sdk-custom-entry-');
+    const src = join(dir, 'src');
+    const pkg = join(src, 'package');
+    mkdirSync(pkg, { recursive: true });
+    const entryText = "export const query = () => 'custom-entry';\n";
+    writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: '@fake/sdk', version: '9.1.0', type: 'module', main: 'custom.mjs' }));
+    writeFileSync(join(pkg, 'LICENSE.md'), 'MIT\n');
+    writeFileSync(join(pkg, 'README.md'), '# custom\n');
+    writeFileSync(join(pkg, 'custom.mjs'), entryText);
+    const tgz = join(dir, 'fake-sdk-9.1.0.tgz');
+    await create({ gzip: true, cwd: src, file: tgz, portable: true }, ['package']);
+    const bytes = readFileSync(tgz);
+    const pin: NpmTarball = {
+      name: '@fake/sdk',
+      version: '9.1.0',
+      file: 'fake-sdk-9.1.0.tgz',
+      integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64'),
+      entry: 'custom.mjs',
+      entrySha256: createHash('sha256').update(entryText).digest('hex'),
+      // Deliberately omit custom.mjs from files to verify install() always keeps pin.entry.
+      files: ['package.json', 'LICENSE.md', 'README.md'],
+    };
+    const base = join(dir, 'base');
+    const store = new SdkStore({ base, logger: () => {}, pin });
+    await store.receive(chunks(bytes));
+    expect(await store.installed()).toBe(true);
+    expect(readdirSync(store.dir).sort()).toEqual(['LICENSE.md', 'README.md', 'custom.mjs', 'package.json']);
+  });
+
+  test('normalizeSdkPin validates npm package name and rejects invalid non-undefined files', async () => {
+    const dir = tempDir('sdk-norm-');
+    const { pin } = await fakeSdk(dir);
+
+    expect(normalizeSdkPin(pin)).toEqual(pin);
+    // Omitted optional name and files fall back to CLAUDE_SDK defaults.
+    const { name: _n, files: _f, ...minimal } = pin;
+    expect(normalizeSdkPin(minimal)).toEqual({ ...pin, name: CLAUDE_SDK.name, files: CLAUDE_SDK.files });
+
+    // Invalid package names are rejected instead of falling back.
+    for (const badName of ['', 'UPPER/pkg', '@scope/../../evil', '../escape', 'a/b/c', 'pkg?x=1', 'a'.repeat(129), 42, null]) {
+      expect(normalizeSdkPin({ ...pin, name: badName })).toBeUndefined();
+    }
+
+    // Invalid non-undefined files are rejected instead of silently falling back to CLAUDE_SDK.files.
+    for (const badFiles of [
+      [],
+      'sdk.mjs',
+      null,
+      123,
+      Array.from({ length: 33 }, (_, i) => `f${i}.mjs`),
+      ['package.json', '../evil.mjs'],
+      ['package.json', 'sub/file.mjs'],
+      ['package.json', 123],
+    ]) {
+      expect(normalizeSdkPin({ ...pin, files: badFiles })).toBeUndefined();
+    }
+  });
+
+  test('sameSdkPin and sdkPinKey incorporate all pin fields', async () => {
+    const dir = tempDir('sdk-key-');
+    const { pin } = await fakeSdk(dir);
+    const variants: NpmTarball[] = [
+      { ...pin, name: '@other/sdk' },
+      { ...pin, version: '9.9.8' },
+      { ...pin, file: 'other-9.9.9.tgz' },
+      { ...pin, integrity: 'sha512-' + createHash('sha512').update('other').digest('base64') },
+      { ...pin, entry: 'alt.mjs' },
+      { ...pin, entrySha256: 'a'.repeat(64) },
+      { ...pin, files: ['package.json', 'sdk.mjs'] },
+      { ...pin, files: ['sdk.mjs', 'package.json', 'LICENSE.md', 'README.md'] },
+    ];
+    expect(sameSdkPin(pin, { ...pin, files: [...pin.files] })).toBe(true);
+    expect(sdkPinKey(pin)).toBe(sdkPinKey({ ...pin, files: [...pin.files] }));
+    for (const v of variants) {
+      expect(sameSdkPin(pin, v)).toBe(false);
+      expect(sdkPinKey(pin)).not.toBe(sdkPinKey(v));
+    }
+  });
+
+  test('writeActiveSdkPin handles concurrent writes safely and cleans up temp files on error', async () => {
+    const dir = tempDir('sdk-pin-');
+    const base = join(dir, 'base');
+    const f1 = await fakeSdk(join(dir, 'a'), { version: '9.1.1', entry: 'export const v = 1;\n' });
+    const f2 = await fakeSdk(join(dir, 'b'), { version: '9.1.2', entry: 'export const v = 2;\n' });
+
+    // Run 20 concurrent writes; unique nonces + wx flag avoid collisions and leave zero temp files.
+    await Promise.all(Array.from({ length: 20 }, (_, i) => writeActiveSdkPin(base, i % 2 === 0 ? f1.pin : f2.pin)));
+    const active = await readActiveSdkPin(base);
+    expect(active && (sameSdkPin(active, f1.pin) || sameSdkPin(active, f2.pin))).toBe(true);
+    expect(readdirSync(base)).toEqual([ACTIVE_SDK_PIN_FILE]);
+
+    // Error cleanup: make destination a directory so rename fails and verify no .tmp file leaks.
+    const errBase = join(dir, 'errbase');
+    mkdirSync(join(errBase, ACTIVE_SDK_PIN_FILE), { recursive: true });
+    await expect(writeActiveSdkPin(errBase, f1.pin)).rejects.toThrow();
+    expect(readdirSync(errBase)).toEqual([ACTIVE_SDK_PIN_FILE]);
+  });
+
+  test('concurrent installs across separate SdkStore instances for the same (base, version) serialize cleanly', async () => {
+    const dir = tempDir('sdk-lock-');
+    const base = join(dir, 'base');
+    const f1 = await fakeSdk(join(dir, 'v1'), { version: '9.9.9', entry: "export const marker = 'one';\n" });
+    const f2 = await fakeSdk(join(dir, 'v2'), { version: '9.9.9', entry: "export const marker = 'two';\n" });
+    const s1 = new SdkStore({ base, logger: () => {}, pin: f1.pin });
+    const s2 = new SdkStore({ base, logger: () => {}, pin: f2.pin });
+
+    // Trigger many overlapping installs targeting the same directory with different digests.
+    await Promise.all([
+      s1.receive(chunks(f1.bytes, 256)),
+      s2.receive(chunks(f2.bytes, 256)),
+      s1.receive(chunks(f1.bytes, 256)),
+      s2.receive(chunks(f2.bytes, 256)),
+    ]);
+
+    // The final state matches the last serialized install (f2) with no leftover staging directories.
+    expect(await s2.installed()).toBe(true);
+    expect(readdirSync(join(base, SDK_DIR))).toEqual(['9.9.9']);
+  });
 });
 
 describe('the load', () => {
@@ -141,5 +273,24 @@ describe('the load', () => {
       .load()
       .catch((e: unknown) => e);
     expect((changed as ChatProtoError).code).toBe(Code.SdkUnavailable);
+  });
+
+  test('installedSdk busts ESM module cache when entrySha256 changes for the same version path', async () => {
+    const dir = tempDir('sdk-esm-');
+    const base = join(dir, 'base');
+    const f1 = await fakeSdk(join(dir, 'v1'), { version: '9.9.9', entry: "export const marker = 'digest-one';\n" });
+    const f2 = await fakeSdk(join(dir, 'v2'), { version: '9.9.9', entry: "export const marker = 'digest-two';\n" });
+
+    const loader = installedSdk(base);
+    await new SdkStore({ base, logger: () => {}, pin: f1.pin }).receive(chunks(f1.bytes));
+    await writeActiveSdkPin(base, f1.pin);
+    const m1 = (await loader.load()) as unknown as { marker: string };
+    expect(m1.marker).toBe('digest-one');
+
+    // Replace the same version directory with a new entrySha256 and update active pin.
+    await new SdkStore({ base, logger: () => {}, pin: f2.pin }).receive(chunks(f2.bytes));
+    await writeActiveSdkPin(base, f2.pin);
+    const m2 = (await loader.load()) as unknown as { marker: string };
+    expect(m2.marker).toBe('digest-two');
   });
 });

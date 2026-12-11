@@ -110,7 +110,7 @@ export interface AskpassOptions {
   /** The private directory of ssh's control sockets (controldir.ts). */
   dir: string;
   /** The hub's own ssh configuration (hubssh.ts), read before a sign-in. */
-  hubSSH?: Pick<HubSSH, 'args' | 'ready'>;
+  hubSSH?: Pick<HubSSH, 'args' | 'ready'> & Partial<Pick<HubSSH, 'spawnConfig'>>;
   /** Tests: another ssh, another command line of the askpass command. */
   ssh?: string;
   command?: readonly string[];
@@ -260,8 +260,9 @@ export class Askpass {
     try {
       chmodSync(sock, 0o600);
       await this.o.hubSSH?.ready();
+      const sshCfg = this.o.hubSSH?.spawnConfig ? this.o.hubSSH.spawnConfig() : { args: this.o.hubSSH?.args() ?? [] };
       const args = [
-        ...sshArgs(this.o.dir, false, this.o.hubSSH?.args()),
+        ...sshArgs(this.o.dir, false, sshCfg.args),
         ...(o.tries ? ['-o', `NumberOfPasswordPrompts=${o.tries}`] : []),
         '-x',
         '-T',
@@ -276,6 +277,7 @@ export class Askpass {
         stdio: ['ignore', 'ignore', 'pipe'],
         detached: true,
         windowsHide: true,
+        ...(sshCfg.cwd ? { cwd: sshCfg.cwd } : {}),
         env: {
           ...process.env,
           SSH_ASKPASS: this.script(),

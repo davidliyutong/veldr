@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { duplexPair } from 'node:stream';
+import { duplexPair, PassThrough } from 'node:stream';
 import { Op, readLine, writeLine, type Header } from '#shared/proto/agentproto/index.ts';
 import { SLUG, validInstance } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
+import type { MuxStream, StreamMux } from '#shared/proto/mux.ts';
 import { Session as Yamux } from '#shared/proto/yamux.ts';
 import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
@@ -99,6 +100,75 @@ describe('session', () => {
     expect(reply.entries).toEqual([{ name: 'a' } as never]);
     expect((await conn.reader.exactly(3)).toString()).toBe('RAW');
     s.close();
+  });
+
+  // On a QUIC mux (no ping()), probeLiveness() runs Op.Hello via Session.open();
+  // timeoutMs must bound mux.open() itself and close any stream that arrives late.
+  test('probeLiveness honors timeoutMs when QUIC mux.open() hangs and closes late streams', async () => {
+    const openDef = Promise.withResolvers<MuxStream>();
+    const closeListeners: Array<() => void> = [];
+    let closed = false;
+    const fakeQuicMux: StreamMux = {
+      kind: 'quic',
+      get closed() {
+        return closed;
+      },
+      open: () => openDef.promise,
+      accept: () => new Promise<MuxStream>(() => {}),
+      close: () => {
+        if (closed) return;
+        closed = true;
+        for (const fn of closeListeners) fn();
+      },
+      onClose: (fn) => void closeListeners.push(fn),
+    };
+    let lost = 0;
+    const s = new Session(fakeQuicMux, undefined, () => void lost++);
+    const t0 = performance.now();
+    const alive = await s.probeLiveness(40);
+    const elapsed = performance.now() - t0;
+    expect(alive).toBe(false);
+    expect(elapsed).toBeGreaterThanOrEqual(25);
+    expect(elapsed).toBeLessThan(500);
+    expect([s.closed, closed, lost]).toEqual([true, true, 1]);
+    expect(s.err?.message).toContain('no reply in time');
+
+    // A stream resolving after the timeout must be closed instead of leaking.
+    const lateStream = new PassThrough();
+    openDef.resolve(lateStream);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(lateStream.writableEnded).toBe(true);
+  });
+
+  // Session.open() also enforces opts.signal while mux.open() is pending and
+  // closes any late-resolving stream (and ignores late rejections cleanly).
+  test('open honors signal abort while mux.open() is pending and closes late streams', async () => {
+    const makeMux = (openFn: () => Promise<MuxStream>): StreamMux => ({
+      kind: 'quic',
+      closed: false,
+      open: openFn,
+      accept: () => new Promise<MuxStream>(() => {}),
+      close: () => {},
+      onClose: () => {},
+    });
+
+    const openDef = Promise.withResolvers<MuxStream>();
+    const s1 = new Session(makeMux(() => openDef.promise));
+    const ac = new AbortController();
+    const p1 = s1.open({ op: Op.Hello }, { signal: ac.signal, timeoutMs: 5_000 });
+    ac.abort(new Error('cancelled-open'));
+    await expect(p1).rejects.toThrow('cancelled-open');
+    const lateStream = new PassThrough();
+    openDef.resolve(lateStream);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(lateStream.writableEnded).toBe(true);
+
+    const openErr = Promise.withResolvers<MuxStream>();
+    const s2 = new Session(makeMux(() => openErr.promise));
+    const p2 = s2.open({ op: Op.Hello }, { timeoutMs: 25 });
+    await expect(p2).rejects.toThrow('no reply in time');
+    openErr.reject(new Error('late mux failure'));
+    await new Promise((r) => setTimeout(r, 0));
   });
 });
 

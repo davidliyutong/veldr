@@ -11,15 +11,15 @@ import { lookPath } from '#shared/host/path.ts';
 import { readRegular } from '#shared/host/regular.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { Fail } from '#kernel/fail.ts';
-import type { SubscriptionExecutionRuntime } from '#features/ai/providers/subscription.ts';
-import { CLAUDE_SDK, MAX_SDK_TARBALL, NPM_REGISTRY, integrityRefusal, tarballURL } from '../claudesdk.ts';
+import type { ClaudeSdkPin, SubscriptionExecutionRuntime } from '#features/ai/providers/subscription.ts';
+import { CLAUDE_SDK, MAX_SDK_TARBALL, NPM_REGISTRY, integrityRefusal, tarballURL, type NpmTarball } from '../claudesdk.ts';
 import { AcpWarmPool, listAcpModels, runAcpOneshot } from './acp/oneshot.ts';
 import { AgentProcesses } from './agentproc.ts';
 import { installedSdk, type SdkSource } from './claude/load.ts';
 import { listClaudeModels, runClaudeOneshot } from './claude/oneshot.ts';
 import { listCodexModels, runCodexOneshot } from './codex/oneshot.ts';
 import { Environment, type Env } from './host/env.ts';
-import { SdkStore } from './sdkstore.ts';
+import { sdkPinKey, SdkStore } from './sdkstore.ts';
 
 export type { Env, SdkSource };
 
@@ -34,8 +34,12 @@ export interface ChatOneshotRuntimeOptions {
   environ?: (signal: AbortSignal) => Promise<Env>;
   /** Override Claude SDK source (tests). */
   claudeSdk?: SdkSource;
+  /** Dynamic Claude Agent SDK pin resolver (e.g. depsFeature.effectiveClaudeSdk). */
+  resolveClaudeSdk?: () => NpmTarball;
   /** Operator seed directories for offline/air-gapped Claude Agent SDK tarball provisioning. */
   seedDirs?: readonly string[];
+  /** Additional dynamic seed directories (e.g. deps ArtifactStore claude-agent-sdk cache). */
+  extraSeedDirs?: () => readonly string[];
   /** Disable outbound network fetches for Claude Agent SDK provisioning (--offline). */
   offline?: boolean;
   /** Custom npm registry URL (--npm-registry). */
@@ -48,30 +52,67 @@ function sha512Base64(b: Uint8Array): string {
   return createHash('sha512').update(b).digest('base64');
 }
 
+function pinCacheKey(pin: NpmTarball): string {
+  return sdkPinKey(pin);
+}
+
 export function createChatOneshotRuntime(o: ChatOneshotRuntimeOptions): SubscriptionExecutionRuntime {
   const home = o.home ?? userHomeDir();
   const procs = new AgentProcesses();
   const hostEnv: Env = Object.fromEntries(Object.entries(process.env).filter((e): e is [string, string] => typeof e[1] === 'string'));
   const envCache = new Environment({ logger: o.logger, procs, hostEnv, home, lookup: o.environ });
-  const sdk = o.claudeSdk ?? installedSdk(o.baseDir);
-  const sdkStore = new SdkStore({ base: o.baseDir, pin: CLAUDE_SDK, logger: o.logger });
+  let resolvePin: () => NpmTarball = o.resolveClaudeSdk ?? (() => CLAUDE_SDK);
+  let extraSeedDirsFn: (() => readonly string[]) | undefined = o.extraSeedDirs;
+  const storesByPin = new Map<string, SdkStore>();
+  const loadersByPin = new Map<string, SdkSource>();
   const acpPool = new AcpWarmPool({ idleTimeoutMs: o.acpPoolIdleMs ?? DEFAULT_ACP_WARM_IDLE_MS });
   const seedDirs = (o.seedDirs ?? []).filter((d) => Boolean(d && d.trim()));
   const offline = Boolean(o.offline);
   const registry = o.registry || NPM_REGISTRY;
 
-  function hasSeededClaudeSdk(): boolean {
-    return seedDirs.some((dir) => existsSync(join(dir, CLAUDE_SDK.file)));
+  function currentPin(): NpmTarball {
+    return resolvePin();
   }
 
-  async function ensureClaudeSdk(userEnv: Env, signal: AbortSignal): Promise<void> {
+  function allSeedDirs(): string[] {
+    const extra = extraSeedDirsFn?.().filter((d) => Boolean(d && d.trim())) ?? [];
+    return extra.length > 0 ? [...seedDirs, ...extra] : [...seedDirs];
+  }
+
+  function storeFor(pin: NpmTarball): SdkStore {
+    const key = pinCacheKey(pin);
+    let s = storesByPin.get(key);
+    if (!s) {
+      s = new SdkStore({ base: o.baseDir, pin, logger: o.logger });
+      storesByPin.set(key, s);
+    }
+    return s;
+  }
+
+  function sdkSourceFor(pin: NpmTarball): SdkSource {
+    if (o.claudeSdk) return o.claudeSdk;
+    const key = pinCacheKey(pin);
+    let src = loadersByPin.get(key);
+    if (!src) {
+      src = installedSdk(o.baseDir, pin);
+      loadersByPin.set(key, src);
+    }
+    return src;
+  }
+
+  function hasSeededClaudeSdk(pin: NpmTarball): boolean {
+    return allSeedDirs().some((dir) => existsSync(join(dir, pin.file)));
+  }
+
+  async function ensureClaudeSdk(pin: NpmTarball, userEnv: Env, signal: AbortSignal): Promise<void> {
     if (o.claudeSdk) return;
+    const sdkStore = storeFor(pin);
     if (await sdkStore.installed()) return;
 
-    // 1. Check operator --seed-dir tarballs first (verified against pinned SHA-512 & entrySha256).
-    for (const dir of seedDirs) {
+    // 1. Check operator --seed-dir and deps ArtifactStore tarballs first (verified against pinned SHA-512 & entrySha256).
+    for (const dir of allSeedDirs()) {
       signal.throwIfAborted();
-      const tarballPath = join(dir, CLAUDE_SDK.file);
+      const tarballPath = join(dir, pin.file);
       let buf: Buffer | null = null;
       try {
         buf = await readRegular(tarballPath, MAX_SDK_TARBALL);
@@ -79,12 +120,16 @@ export function createChatOneshotRuntime(o: ChatOneshotRuntimeOptions): Subscrip
         continue;
       }
       if (!buf) continue;
-      if (integrityRefusal(CLAUDE_SDK, sha512Base64(buf))) continue;
-      await sdkStore.receive(
-        (async function* () {
-          yield buf;
-        })(),
-      );
+      if (integrityRefusal(pin, sha512Base64(buf))) continue;
+      try {
+        await sdkStore.receive(
+          (async function* () {
+            yield buf;
+          })(),
+        );
+      } catch (e) {
+        throw new Fail('sdk_missing', 503, 'claude SDK provisioning failed', { detail: (e as Error).message });
+      }
       if (await sdkStore.installed()) return;
     }
 
@@ -94,7 +139,7 @@ export function createChatOneshotRuntime(o: ChatOneshotRuntimeOptions): Subscrip
 
     // 2. Fetch pinned tarball locally into <base>/claude-agent-sdk/<version>/ (SHA-512 + entrySha256 checked).
     try {
-      const url = tarballURL(CLAUDE_SDK, registry);
+      const url = tarballURL(pin, registry);
       await sdkStore.fetch(url, { env: userEnv, signal });
     } catch (e) {
       throw new Fail('sdk_missing', 503, 'claude SDK provisioning failed', { detail: (e as Error).message });
@@ -113,19 +158,31 @@ export function createChatOneshotRuntime(o: ChatOneshotRuntimeOptions): Subscrip
 
     spawn: (argv, opts) => procs.spawn(argv, opts),
 
+    setClaudeSdkPin(resolve: () => ClaudeSdkPin, extraSeedDirs?: () => readonly string[]) {
+      resolvePin = resolve;
+      extraSeedDirsFn = extraSeedDirs;
+    },
+
     async claudeSdkCanProvision(): Promise<boolean> {
-      const sdkInstalled = o.claudeSdk ? true : await sdkStore.installed().catch(() => false);
-      return sdkInstalled || !offline || hasSeededClaudeSdk();
+      const pin = currentPin();
+      const sdkInstalled = o.claudeSdk
+        ? true
+        : await storeFor(pin)
+            .installed()
+            .catch(() => false);
+      return sdkInstalled || !offline || hasSeededClaudeSdk(pin);
     },
 
     claude: {
       async listModels(req) {
-        await ensureClaudeSdk(req.userEnv, req.signal);
-        return listClaudeModels({ ...req, procs, sdk });
+        const pin = currentPin();
+        await ensureClaudeSdk(pin, req.userEnv, req.signal);
+        return listClaudeModels({ ...req, procs, sdk: sdkSourceFor(pin) });
       },
       async run(req) {
-        await ensureClaudeSdk(req.userEnv, req.signal);
-        return runClaudeOneshot({ ...req, procs, sdk });
+        const pin = currentPin();
+        await ensureClaudeSdk(pin, req.userEnv, req.signal);
+        return runClaudeOneshot({ ...req, procs, sdk: sdkSourceFor(pin) });
       },
     },
 

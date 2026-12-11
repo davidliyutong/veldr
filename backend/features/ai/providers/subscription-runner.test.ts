@@ -225,6 +225,9 @@ describe('subscription-runner', () => {
 
     expect(parseCliVersion('2.1.42 (Claude Code)')).toBe('2.1.42');
     expect(parseCliVersion('codex-cli 0.172.1 (abc)')).toBe('0.172.1');
+    expect(parseCliVersion('2.1.99-rc.1 (Claude Code)')).toBe('2.1.99-rc.1');
+    expect(parseCliVersion('codex-cli 0.172.1-beta.2+sha.abc123 (abc)')).toBe('0.172.1-beta.2+sha.abc123');
+    expect(parseCliVersion('2.1.99+hotfix')).toBe('2.1.99+hotfix');
     expect(parseCliVersion('no semver here')).toBeUndefined();
     expect(compareVersions('2.1.0', '2.1.0')).toBe(0);
     expect(compareVersions('2.0.99', '2.1.0')).toBe(-1);
@@ -232,6 +235,111 @@ describe('subscription-runner', () => {
     expect(compareVersions('1.2.3', '1.2.10')).toBe(-1);
     expect(versionDetail('2.0.99', '2.1.0')).toBe('detected=2.0.99 required>=2.1.0');
     expect(versionDetail(undefined, '2.1.0')).toBe('detected=unknown required>=2.1.0');
+  });
+
+  test('compareVersions handles SemVer prerelease/build precedence and fails closed on malformed inputs', async () => {
+    // Regression: prerelease/build suffix on minVersion must never turn patch into NaN and let older CLIs pass.
+    expect(compareVersions('2.1.0', '2.1.99-rc.1')).toBe(-1);
+    expect(compareVersions('2.1.0', '2.1.99+hotfix')).toBe(-1);
+    expect(compareVersions('2.1.99-rc.1', '2.1.99')).toBe(-1);
+    expect(compareVersions('2.1.99', '2.1.99-rc.1')).toBe(1);
+    expect(compareVersions('2.1.99-rc.1', '2.1.99-rc.1')).toBe(0);
+    expect(compareVersions('2.1.99-rc.2', '2.1.99-rc.10')).toBe(-1);
+    expect(compareVersions('2.1.99-rc.10', '2.1.99-rc.2')).toBe(1);
+    expect(compareVersions('2.1.99-alpha.1', '2.1.99-beta.1')).toBe(-1);
+    expect(compareVersions('2.1.99-beta.1', '2.1.99-rc.1')).toBe(-1);
+    expect(compareVersions('2.1.99-1', '2.1.99-alpha')).toBe(-1);
+    expect(compareVersions('2.1.99-alpha', '2.1.99-1')).toBe(1);
+    expect(compareVersions('2.1.99-alpha', '2.1.99-alpha.1')).toBe(-1);
+    expect(compareVersions('2.1.99-alpha.1', '2.1.99-alpha')).toBe(1);
+    expect(compareVersions('1.0.0-20261211080104000001', '1.0.0-20261211080104000002')).toBe(-1);
+
+    // Build metadata does not affect precedence (SemVer 2.0.0 §10).
+    expect(compareVersions('2.1.99', '2.1.99+hotfix')).toBe(0);
+    expect(compareVersions('2.1.99+build.1', '2.1.99+build.2')).toBe(0);
+    expect(compareVersions('2.1.99-rc.1+a', '2.1.99-rc.1+b')).toBe(0);
+
+    // Malformed versions fail closed by returning -1 (never >= 0).
+    for (const [a, b] of [
+      ['', '2.1.0'],
+      ['2.1.0', ''],
+      ['bad', '2.1.0'],
+      ['2.1.0', 'bad'],
+      ['bad', 'bad'],
+      ['2.1', '2.1.0'],
+      ['2.1.0', '2.1'],
+      ['2.1.0.1', '2.1.0'],
+      ['2.1.0-', '2.1.0'],
+      ['2.1.0', '2.1.0-'],
+      ['2.1.0+', '2.1.0'],
+      ['2.1.0', '2.1.0+'],
+      ['2.1.0-rc..1', '2.1.0'],
+      ['2.1.0-rc.', '2.1.0'],
+      ['2.1.0+.build', '2.1.0'],
+      ['v2.1.0', '2.1.0'],
+    ] as const) {
+      expect(compareVersions(a, b)).toBe(-1);
+    }
+
+    // End-to-end gate check via probe() and run(): CLI 2.1.0 cannot bypass minVersion 2.1.99-rc.1 / +hotfix / malformed.
+    const scratchRoot = join(tempDir('ai-sub-semver-'), 'scratch');
+    let cliOutput = '2.1.0 (Claude Code)\n';
+    let minVersion = '2.1.99-rc.1';
+    const fake = makeFakeRuntime({
+      bins: { claude: '/fake/bin/claude' },
+      onSpawn: () => makeFakeProcess({ stdout: cliOutput }).proc,
+    });
+    let clock = 1_000_000;
+    const runner = createSubscriptionRunner({
+      scratchRoot,
+      runtime: fake.runtime,
+      now: () => clock,
+    });
+    runner.setGate?.(() => ({ claude: { verified: true, minVersion } }));
+
+    try {
+      // 2.1.0 < 2.1.99-rc.1 -> blocked in probe() and run().
+      let st = (await runner.probe(new AbortController().signal)).find((s) => s.kind === 'claude')!;
+      expect(st).toMatchObject({ available: false, reason: 'version_unsupported', version: '2.1.0', minVersion: '2.1.99-rc.1' });
+      await expect(
+        runner.run({
+          kind: 'claude',
+          task: 'explain',
+          model: '',
+          system: 's',
+          user: 'u',
+          maxOutputTokens: 32,
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toMatchObject({ code: 'version_unsupported', status: 503 });
+
+      // 2.1.0 < 2.1.99+hotfix -> blocked.
+      minVersion = '2.1.99+hotfix';
+      st = (await runner.probe(new AbortController().signal)).find((s) => s.kind === 'claude')!;
+      expect(st).toMatchObject({ available: false, reason: 'version_unsupported' });
+
+      // 2.1.99-alpha.1 < 2.1.99-rc.1 -> blocked (prerelease tag preserved by parseCliVersion).
+      clock += 10 * 60_000;
+      cliOutput = '2.1.99-alpha.1 (Claude Code)\n';
+      minVersion = '2.1.99-rc.1';
+      st = (await runner.probe(new AbortController().signal)).find((s) => s.kind === 'claude')!;
+      expect(st).toMatchObject({ available: false, reason: 'version_unsupported', version: '2.1.99-alpha.1' });
+
+      // 2.1.99-rc.1 >= 2.1.99-rc.1 -> allowed.
+      clock += 10 * 60_000;
+      cliOutput = '2.1.99-rc.1 (Claude Code)\n';
+      st = (await runner.probe(new AbortController().signal)).find((s) => s.kind === 'claude')!;
+      expect(st).toMatchObject({ available: true, verified: true, version: '2.1.99-rc.1' });
+
+      // Malformed minVersion fails closed even for 9.9.9.
+      clock += 10 * 60_000;
+      cliOutput = '9.9.9 (Claude Code)\n';
+      minVersion = 'not-a-semver';
+      st = (await runner.probe(new AbortController().signal)).find((s) => s.kind === 'claude')!;
+      expect(st).toMatchObject({ available: false, reason: 'version_unsupported', version: '9.9.9' });
+    } finally {
+      await runner.close();
+    }
   });
 
   test('3-tier gate, dynamic setAllowOptIn, and unknown-kind refusal across verified/listModels/run', async () => {

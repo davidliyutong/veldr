@@ -5,15 +5,20 @@ import { join } from 'node:path';
 import {
   REPO_ROOT,
   buildAnnotatedJUnitXml,
+  decodeXmlEntities,
+  disambiguateTestCaseKeys,
+  escapeXml,
   formatDuration,
   parseJUnitXml,
   readBrandSlug,
   renderTable,
+  resolveBackendParallel,
   toRepoRelPath,
   type FlakyRecord,
 } from './lib/runner-utils.ts';
 import { runSuiteOnce, runSuiteRepeated } from './test-all.ts';
 import { planChangedTests } from './test-changed.ts';
+import { isKnownRuntimeWarning } from '../desktop/src/testConsoleGuard.ts';
 
 describe('runner-utils', () => {
   test('reads product slug dynamically from brand.ts', () => {
@@ -35,6 +40,103 @@ describe('runner-utils', () => {
     expect(toRepoRelPath('/var/folders/xx/desktop-tests-abc123/hubPairing.test.cjs', pkgDir, REPO_ROOT)).toBe(
       'desktop/src/hubPairing.test.ts',
     );
+    expect(toRepoRelPath('C:\\Temp\\desktop-tests-abc123\\hub.test.cjs', pkgDir, REPO_ROOT)).toBe('desktop/src/hub.test.ts');
+    // Already repo-relative paths emitted by desktop/junit-reporter.mjs must not double-prefix desktop/.
+    expect(toRepoRelPath('desktop/src/hub.test.ts', pkgDir, REPO_ROOT)).toBe('desktop/src/hub.test.ts');
+  });
+
+  test('disambiguates duplicate same-file JUnit testcases across suites, lines, and loops', () => {
+    const backendDir = join(REPO_ROOT, 'backend');
+    const desktopDir = join(REPO_ROOT, 'desktop');
+    const bunXml = `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="6" failures="1" skipped="2" time="0.1">
+  <testsuite name="shared/sample.test.ts" file="shared/sample.test.ts" tests="6" failures="1" skipped="2" time="0.1">
+    <testsuite name="groupA" file="shared/sample.test.ts" line="1" tests="2">
+      <testcase name="same" classname="groupA" time="0.01" file="shared/sample.test.ts" line="10" />
+      <testcase name="same" classname="groupA" time="0.01" file="shared/sample.test.ts" line="20">
+        <failure message="boom">boom</failure>
+      </testcase>
+    </testsuite>
+    <testsuite name="groupB" file="shared/sample.test.ts" line="30" tests="2">
+      <testcase name="loop" classname="groupB" time="0.01" file="shared/sample.test.ts" line="35" />
+      <testcase name="loop" classname="groupB" time="0.01" file="shared/sample.test.ts" line="35" />
+    </testsuite>
+    <testsuite name="gated" file="shared/sample.test.ts" line="40" tests="2">
+      <testcase name="(unnamed)" classname="gated" time="0" file="shared/sample.test.ts"><skipped /></testcase>
+      <testcase name="(unnamed)" classname="gated" time="0" file="shared/sample.test.ts"><skipped /></testcase>
+    </testsuite>
+  </testsuite>
+</testsuites>`;
+    const parsedBun = parseJUnitXml(bunXml, backendDir, REPO_ROOT);
+    expect(parsedBun.total).toBe(6);
+    expect(parsedBun.passed).toBe(3);
+    expect(parsedBun.failed).toBe(1);
+    expect(parsedBun.skipped).toBe(2);
+    expect(new Set(parsedBun.cases.map((c) => c.key)).size).toBe(6);
+    expect(parsedBun.cases[0]!.key).toBe('backend/shared/sample.test.ts::groupA > same@L10');
+    expect(parsedBun.cases[1]!.key).toBe('backend/shared/sample.test.ts::groupA > same@L20');
+    expect(parsedBun.cases[2]!.key).toBe('backend/shared/sample.test.ts::groupB > loop@L35#1');
+    expect(parsedBun.cases[3]!.key).toBe('backend/shared/sample.test.ts::groupB > loop@L35#2');
+    expect(parsedBun.cases[4]!.key).toBe('backend/shared/sample.test.ts::gated > (unnamed)#1');
+    expect(parsedBun.cases[5]!.key).toBe('backend/shared/sample.test.ts::gated > (unnamed)#2');
+
+    // Node --test nested describes keep classname="test" on leaves; suiteStack separates them.
+    const nodeXml = `<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="alpha" file="desktop/src/hub.test.ts">
+    <testcase name="works" classname="test" time="0.001" file="desktop/src/hub.test.ts" />
+  </testsuite>
+  <testsuite name="beta" file="desktop/src/hub.test.ts">
+    <testcase name="works" classname="test" time="0.001" file="desktop/src/hub.test.ts" />
+  </testsuite>
+</testsuites>`;
+    const parsedNode = parseJUnitXml(nodeXml, desktopDir, REPO_ROOT);
+    expect(parsedNode.total).toBe(2);
+    expect(new Set(parsedNode.cases.map((c) => c.key)).size).toBe(2);
+    expect(parsedNode.cases[0]!.key).not.toBe(parsedNode.cases[1]!.key);
+
+    // Direct helper check for Vitest-style cases without line numbers.
+    const raw = [
+      {
+        key: 'web/a.test.ts::dup',
+        file: 'web/a.test.ts',
+        name: 'dup',
+        classname: 'web/a.test.ts',
+        timeSec: 0,
+        status: 'passed' as const,
+      },
+      {
+        key: 'web/a.test.ts::dup',
+        file: 'web/a.test.ts',
+        name: 'dup',
+        classname: 'web/a.test.ts',
+        timeSec: 0,
+        status: 'failed' as const,
+      },
+    ];
+    disambiguateTestCaseKeys(raw);
+    expect(raw.map((c) => c.key)).toEqual(['web/a.test.ts::dup#1', 'web/a.test.ts::dup#2']);
+  });
+
+  test('resolveBackendParallel defaults to 2 locally for standard runs and 1 in CI or extended', () => {
+    expect(resolveBackendParallel({ extended: false, env: {} })).toBe(2);
+    expect(resolveBackendParallel({ extended: true, env: {} })).toBe(1);
+    expect(resolveBackendParallel({ extended: false, env: { CI: 'true' } })).toBe(1);
+    expect(resolveBackendParallel({ extended: false, env: { CI: '1' } })).toBe(1);
+    expect(
+      resolveBackendParallel({
+        extended: false,
+        env: { CI: 'true', TEST_BACKEND_PARALLEL: '3' },
+      }),
+    ).toBe(3);
+    expect(
+      resolveBackendParallel({
+        explicit: '4',
+        extended: true,
+        env: { CI: 'true' },
+      }),
+    ).toBe(4);
+    expect(resolveBackendParallel({ explicit: '1', extended: false, env: {} })).toBe(1);
   });
 
   test('parses Bun JUnit XML including failures, skipped tests, and XML entities', () => {
@@ -143,6 +245,49 @@ describe('runner-utils', () => {
     expect(xml).toContain('<flakyFailure message="Timed out waiting for element">');
   });
 
+  test('escapeXml strips illegal XML 1.0 control chars and decodeXmlEntities guards out-of-range codepoints', () => {
+    expect(escapeXml('a\x00b\x07c\x08\x0b\x0c\x0e\x1b\x1f\x7fd & <tag> "\' \t\r\n')).toBe('abcd &amp; &lt;tag&gt; &quot;&apos; \t\r\n');
+
+    const annotated = buildAnnotatedJUnitXml(
+      'backend',
+      [
+        {
+          key: 'backend/a.test.ts::ctrl',
+          file: 'backend/a.test.ts',
+          name: 'ctrl\x00case',
+          classname: 'backend/a.test.ts',
+          timeSec: 0.01,
+          status: 'failed',
+          failureMessage: 'bad\x07msg\x1b[31m',
+          failureDetail: 'line1\nline2\x00\x7f\tend',
+        },
+      ],
+      new Map(),
+      0.01,
+    );
+    // eslint-disable-next-line no-control-regex
+    expect(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/.test(annotated)).toBe(false);
+    expect(annotated).toContain('name="ctrlcase"');
+    expect(annotated).toContain('line1\nline2\tend');
+
+    expect(decodeXmlEntities('&lt;&gt;&amp;&quot;&apos; &#10; &#x41; &#128512; &#x1F600;')).toBe('<>&"\' \n A 😀 😀');
+    expect(decodeXmlEntities('keep &#99999999; and &#x110000; and &#xFFFFFFFF; intact')).toBe(
+      'keep &#99999999; and &#x110000; and &#xFFFFFFFF; intact',
+    );
+
+    const xmlWithBadEntities = `<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testcase name="entity &#99999999;" classname="suite" time="0.001" file="shared/x.test.ts">
+    <failure message="bad &#x110000; codepoint">detail &#99999999; &#x10FFFF;</failure>
+  </testcase>
+</testsuites>`;
+    const parsed = parseJUnitXml(xmlWithBadEntities, join(REPO_ROOT, 'backend'), REPO_ROOT);
+    expect(parsed.failed).toBe(1);
+    expect(parsed.cases[0]!.name).toBe('suite > entity &#99999999;');
+    expect(parsed.cases[0]!.failureMessage).toBe('bad &#x110000; codepoint');
+    expect(parsed.cases[0]!.failureDetail).toContain('detail &#99999999;');
+  });
+
   test('renders aligned ASCII table with separator rows', () => {
     const table = renderTable(
       ['suite', 'status', 'duration'],
@@ -218,6 +363,290 @@ describe('test-changed selection', () => {
   test('maps orchestration script edits to scripts/runner.test.ts', () => {
     const plan = planChangedTests(['scripts/test-all.ts'], REPO_ROOT);
     expect(plan.selections.find((s) => s.suite === 'scripts')?.tests).toEqual(['scripts/runner.test.ts']);
+  });
+
+  test('maps mobile/public/_headers to mobile CSP test (standalone and alongside mobile/src changes)', () => {
+    const onlyHeaders = planChangedTests(['mobile/public/_headers'], REPO_ROOT);
+    const mOnly = onlyHeaders.selections.find((s) => s.suite === 'mobile');
+    expect(mOnly).toBeDefined();
+    expect(mOnly!.mode).toBe('targeted');
+    expect(mOnly!.tests).toEqual(['mobile/src/__tests__/csp.test.ts']);
+    expect(mOnly!.extraTests).toEqual(['mobile/src/__tests__/csp.test.ts']);
+
+    const withSrc = planChangedTests(['mobile/public/_headers', 'mobile/src/config.ts'], REPO_ROOT);
+    const mWithSrc = withSrc.selections.find((s) => s.suite === 'mobile');
+    expect(mWithSrc?.mode).toBe('vitest-related');
+    expect(mWithSrc?.relatedInputs).toContain('mobile/src/config.ts');
+    expect(mWithSrc?.extraTests).toContain('mobile/src/__tests__/csp.test.ts');
+    expect(mWithSrc?.tests).toContain('mobile/src/__tests__/csp.test.ts');
+  });
+
+  test('maps spec/hub-api/snapshot.json to targeted backend hub-api and web api tests (not full backend)', () => {
+    const plan = planChangedTests(['spec/hub-api/snapshot.json'], REPO_ROOT);
+    const be = plan.selections.find((s) => s.suite === 'backend');
+    expect(be).toBeDefined();
+    expect(be!.mode).toBe('targeted');
+    expect(be!.tests).toEqual(['backend/scripts/hub-api.test.ts']);
+
+    const web = plan.selections.find((s) => s.suite === 'web');
+    expect(web).toBeDefined();
+    expect(web!.mode).toBe('targeted');
+    expect(web!.tests).toEqual(['web/src/__tests__/api.test.ts']);
+    expect(web!.extraTests).toEqual(['web/src/__tests__/api.test.ts']);
+
+    const combined = planChangedTests(['spec/hub-api/snapshot.json', 'web/src/lib/docViewState.ts'], REPO_ROOT);
+    const webCombined = combined.selections.find((s) => s.suite === 'web');
+    expect(webCombined?.mode).toBe('vitest-related');
+    expect(webCombined?.extraTests).toContain('web/src/__tests__/api.test.ts');
+    expect(webCombined?.tests).toContain('web/src/__tests__/api.test.ts');
+  });
+
+  test('traces cross-package backend/shared/lib/ip.ts changes to cloud urlGuard tests (not site or cloud-web)', () => {
+    const plan = planChangedTests(['backend/shared/lib/ip.ts'], REPO_ROOT);
+    const cloud = plan.selections.find((s) => s.suite === 'cloud');
+    expect(cloud).toBeDefined();
+    expect(cloud!.mode).toBe('targeted');
+    expect(cloud!.tests).toContain('cloud/test/security-guards.test.ts');
+    expect(cloud!.tests).toContain('cloud/test/oidc.test.ts');
+    expect(cloud!.tests).toContain('cloud/test/admin.test.ts');
+    expect(cloud!.tests).toContain('cloud/test/push-relay.test.ts');
+    expect(cloud!.tests.every((t) => t.startsWith('cloud/') && !t.startsWith('cloud/web/'))).toBe(true);
+    expect(plan.selections.find((s) => s.suite === 'site')).toBeUndefined();
+    expect(plan.selections.find((s) => s.suite === 'cloud-web')).toBeUndefined();
+  });
+
+  test('traces cross-package backend/shared/lib/brand.ts changes to cloud, site, and cloud-web', () => {
+    const plan = planChangedTests(['backend/shared/lib/brand.ts'], REPO_ROOT);
+    const site = plan.selections.find((s) => s.suite === 'site');
+    expect(site).toBeDefined();
+    expect(site!.mode).toBe('targeted');
+    expect(site!.tests).toContain('site/src/worker.test.ts');
+
+    const cloud = plan.selections.find((s) => s.suite === 'cloud');
+    expect(cloud).toBeDefined();
+    expect(cloud!.mode).toBe('targeted');
+    expect(cloud!.tests.length).toBeGreaterThan(0);
+    expect(cloud!.tests.every((t) => t.startsWith('cloud/') && !t.startsWith('cloud/web/'))).toBe(true);
+
+    const cloudWeb = plan.selections.find((s) => s.suite === 'cloud-web');
+    expect(cloudWeb).toBeDefined();
+    expect(cloudWeb!.mode).toBe('vitest-related');
+    expect(cloudWeb!.relatedInputs).toContain('cloud/web/src/brand.ts');
+    expect(cloudWeb!.tests).toContain('cloud/web/src/__tests__/i18n.test.ts');
+  });
+
+  test('maps desktop/junit-reporter.mjs to full desktop suite and scripts/runner.test.ts', () => {
+    const plan = planChangedTests(['desktop/junit-reporter.mjs'], REPO_ROOT);
+    expect(plan.selections.find((s) => s.suite === 'desktop')?.mode).toBe('full');
+    expect(plan.selections.find((s) => s.suite === 'scripts')?.tests).toEqual(['scripts/runner.test.ts']);
+  });
+});
+
+describe('desktop runtime warning filter and JUnit reporter', () => {
+  test('isKnownRuntimeWarning ignores only Node 22 MockTimers and SQLite ExperimentalWarnings', () => {
+    expect(
+      isKnownRuntimeWarning('error', [
+        '(node:12345) ExperimentalWarning: MockTimers is an experimental feature and might change at any time\n(Use `node --trace-warnings ...` to show where the warning was created)',
+      ]),
+    ).toBe(true);
+    expect(
+      isKnownRuntimeWarning('error', ['(node:99) ExperimentalWarning: SQLite is an experimental feature and might change at any time']),
+    ).toBe(true);
+    expect(
+      isKnownRuntimeWarning('error', [
+        '(node:99) ExperimentalWarning: SQLite is an experimental feature and might change at any time\r\n    at node:sqlite:1:1',
+      ]),
+    ).toBe(true);
+
+    // Other warnings, methods, or plain console errors must still fail tests.
+    expect(isKnownRuntimeWarning('error', ['(node:99) DeprecationWarning: Buffer() is deprecated'])).toBe(false);
+    expect(
+      isKnownRuntimeWarning('error', [
+        '(node:99) ExperimentalWarning: CommonJS module loading is an experimental feature and might change at any time',
+      ]),
+    ).toBe(false);
+    expect(
+      isKnownRuntimeWarning('warn', ['(node:99) ExperimentalWarning: SQLite is an experimental feature and might change at any time']),
+    ).toBe(false);
+    expect(isKnownRuntimeWarning('error', ['SQLite is an experimental feature and might change at any time'])).toBe(false);
+    expect(
+      isKnownRuntimeWarning('error', [
+        '(node:99) ExperimentalWarning: SQLite is an experimental feature and might change at any time',
+        'extra arg',
+      ]),
+    ).toBe(false);
+  });
+
+  test('desktop/junit-reporter.mjs emits repo source paths on passes, hook failures, and allows known Node 22 warnings', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'desktop-tests-reporter-'));
+    const junitOut = join(tmp, 'desktop.junit.xml');
+    try {
+      // Bundle a synthetic test using desktop/src/testConsoleGuard.ts via esbuild just like desktop/test.mjs,
+      // and execute it under node --test with desktop/junit-reporter.mjs.
+      const passSrc = join(tmp, 'okWarn.test.ts');
+      const failSrc = join(tmp, 'badWarn.test.ts');
+      const afterSrc = join(tmp, 'afterHook.test.ts');
+      writeFileSync(
+        passSrc,
+        `import { test } from 'node:test';
+test('ignores Node 22 MockTimers and SQLite ExperimentalWarnings', async () => {
+  process.emitWarning('MockTimers is an experimental feature and might change at any time', 'ExperimentalWarning');
+  process.emitWarning('SQLite is an experimental feature and might change at any time', 'ExperimentalWarning');
+  await new Promise((r) => setTimeout(r, 0));
+});
+`,
+      );
+      writeFileSync(
+        failSrc,
+        `import { test } from 'node:test';
+test('still fails on unexpected DeprecationWarning', async () => {
+  process.emitWarning('unexpected deprecation', 'DeprecationWarning');
+  await new Promise((r) => setTimeout(r, 0));
+});
+`,
+      );
+      writeFileSync(
+        afterSrc,
+        `import { after, test } from 'node:test';
+after(() => { throw new Error('after hook boom'); });
+test('passes before after fails', () => {});
+`,
+      );
+
+      const { build } = await import('../desktop/node_modules/esbuild/lib/main.js');
+      await build({
+        entryPoints: [passSrc, failSrc, afterSrc],
+        inject: [join(REPO_ROOT, 'desktop/src/testConsoleGuard.ts')],
+        outdir: tmp,
+        bundle: true,
+        platform: 'node',
+        format: 'cjs',
+        outExtension: { '.js': '.cjs' },
+      });
+
+      const reporterUrl = new URL('../desktop/junit-reporter.mjs', import.meta.url).href;
+      const nodeExe = Bun.which('node') ?? 'node';
+      const proc = Bun.spawnSync(
+        [
+          nodeExe,
+          '--test',
+          `--test-reporter=${reporterUrl}`,
+          `--test-reporter-destination=${junitOut}`,
+          join(tmp, 'okWarn.test.cjs'),
+          join(tmp, 'badWarn.test.cjs'),
+          join(tmp, 'afterHook.test.cjs'),
+        ],
+        { cwd: join(REPO_ROOT, 'desktop'), stdout: 'pipe', stderr: 'pipe' },
+      );
+
+      expect(proc.exitCode).toBe(1);
+      const xml = readFileSync(junitOut, 'utf8');
+      expect(xml).not.toContain('<undefined');
+      expect(xml).toContain('file="desktop/src/okWarn.test.ts"');
+      expect(xml).toContain('file="desktop/src/badWarn.test.ts"');
+      expect(xml).toContain('file="desktop/src/afterHook.test.ts"');
+
+      const parsed = parseJUnitXml(xml, join(REPO_ROOT, 'desktop'), REPO_ROOT);
+      const okCase = parsed.cases.find((c) => c.file === 'desktop/src/okWarn.test.ts');
+      expect(okCase?.status).toBe('passed');
+      const badCase = parsed.cases.find((c) => c.file === 'desktop/src/badWarn.test.ts');
+      expect(badCase?.status).toBe('failed');
+      expect(badCase?.failureDetail).toContain('DeprecationWarning');
+      const afterFail = parsed.cases.find((c) => c.file === 'desktop/src/afterHook.test.ts' && c.status === 'failed');
+      expect(afterFail).toBeDefined();
+      expect(afterFail!.failureMessage).toContain('after hook boom');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('desktop/junit-reporter.mjs emits throwing todo tests as skipped rather than failure', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'desktop-tests-todo-'));
+    const junitOut = join(tmp, 'todo.junit.xml');
+    try {
+      const todoCjs = join(tmp, 'todoCase.test.cjs');
+      writeFileSync(
+        todoCjs,
+        `const { test } = require('node:test');
+test('passing case', () => {});
+test('todo throwing bool', { todo: true }, () => { throw new Error('not implemented'); });
+test('todo throwing reason', { todo: 'pending impl' }, () => { throw new Error('still wip'); });
+`,
+      );
+      const reporterUrl = new URL('../desktop/junit-reporter.mjs', import.meta.url).href;
+      const nodeExe = Bun.which('node') ?? 'node';
+      const proc = Bun.spawnSync(
+        [nodeExe, '--test', `--test-reporter=${reporterUrl}`, `--test-reporter-destination=${junitOut}`, todoCjs],
+        { cwd: join(REPO_ROOT, 'desktop'), stdout: 'pipe', stderr: 'pipe' },
+      );
+      expect(proc.exitCode).toBe(0);
+      const xml = readFileSync(junitOut, 'utf8');
+      expect(xml).not.toContain('<failure');
+      expect(xml).toContain('<skipped type="todo" />');
+      expect(xml).toContain('<skipped type="todo" message="pending impl" />');
+
+      const parsed = parseJUnitXml(xml, join(REPO_ROOT, 'desktop'), REPO_ROOT);
+      expect(parsed.total).toBe(3);
+      expect(parsed.passed).toBe(1);
+      expect(parsed.failed).toBe(0);
+      expect(parsed.skipped).toBe(2);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('desktop/junit-reporter.mjs omits file-level root suite name from nested describe classname', async () => {
+    const reporterHref = new URL('../desktop/junit-reporter.mjs', import.meta.url).href;
+    const mod = (await import(reporterHref)) as {
+      default: (src: AsyncIterable<unknown>) => AsyncGenerator<string>;
+    };
+    const bundleFile = '/tmp/desktop-tests-nested/hub.test.cjs';
+    async function* events() {
+      yield { type: 'test:start', data: { name: bundleFile, file: bundleFile, nesting: 0 } };
+      yield { type: 'test:start', data: { name: 'top', file: bundleFile, nesting: 1 } };
+      yield { type: 'test:pass', data: { name: 'top', file: bundleFile, nesting: 1, details: { duration_ms: 1 } } };
+      yield { type: 'test:start', data: { name: 'alpha', file: bundleFile, nesting: 1 } };
+      yield { type: 'test:start', data: { name: 'works', file: bundleFile, nesting: 2 } };
+      yield { type: 'test:pass', data: { name: 'works', file: bundleFile, nesting: 2, details: { duration_ms: 2 } } };
+      yield { type: 'test:start', data: { name: 'beta', file: bundleFile, nesting: 2 } };
+      yield { type: 'test:start', data: { name: 'deep', file: bundleFile, nesting: 3 } };
+      yield { type: 'test:pass', data: { name: 'deep', file: bundleFile, nesting: 3, details: { duration_ms: 3 } } };
+      yield { type: 'test:pass', data: { name: 'beta', file: bundleFile, nesting: 2, details: { duration_ms: 3 } } };
+      yield { type: 'test:pass', data: { name: 'alpha', file: bundleFile, nesting: 1, details: { duration_ms: 5 } } };
+      yield { type: 'test:pass', data: { name: bundleFile, file: bundleFile, nesting: 0, details: { duration_ms: 6 } } };
+    }
+
+    let xml = '';
+    for await (const chunk of mod.default(events())) xml += chunk;
+
+    expect(xml).toContain('classname="alpha"');
+    expect(xml).toContain('classname="alpha &gt; beta"');
+    expect(xml).not.toContain('desktop/src/hub.test.ts &gt; alpha');
+
+    const parsed = parseJUnitXml(xml, join(REPO_ROOT, 'desktop'), REPO_ROOT);
+    expect(parsed.total).toBe(3);
+    expect(parsed.passed).toBe(3);
+    expect(parsed.failed).toBe(0);
+    expect(parsed.cases.map((c) => ({ file: c.file, classname: c.classname, name: c.name, key: c.key }))).toEqual([
+      {
+        file: 'desktop/src/hub.test.ts',
+        classname: 'test',
+        name: 'top',
+        key: 'desktop/src/hub.test.ts::top',
+      },
+      {
+        file: 'desktop/src/hub.test.ts',
+        classname: 'alpha',
+        name: 'alpha > works',
+        key: 'desktop/src/hub.test.ts::alpha > works',
+      },
+      {
+        file: 'desktop/src/hub.test.ts',
+        classname: 'alpha > beta',
+        name: 'alpha > beta > deep',
+        key: 'desktop/src/hub.test.ts::alpha > beta > deep',
+      },
+    ]);
   });
 });
 
@@ -350,6 +779,107 @@ test('fails on run 2 of 3', () => {
       expect(res.flakyTests[0]!.firstFailure).toContain('Failed 1/3 runs');
       const xml = readFileSync(res.junitFile!, 'utf8');
       expect(xml).toContain('<flakyFailure');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('preserves duplicate same-file same-name tests across parallel runs, retries, and repeats without folding', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'test-all-dup-'));
+    const pkgDir = join(tmp, 'pkg');
+    const workDir = join(tmp, 'work');
+    const reportDir = join(tmp, 'reports');
+    const markerFile = join(tmp, 'dup-marker');
+    try {
+      const { mkdirSync } = await import('node:fs');
+      mkdirSync(pkgDir, { recursive: true });
+      mkdirSync(workDir, { recursive: true });
+      mkdirSync(reportDir, { recursive: true });
+
+      // File 1: two passing tests sharing the exact same name and describe block, plus a flaky duplicate pair.
+      writeFileSync(
+        join(pkgDir, 'dup1.test.ts'),
+        `import { describe, expect, test } from 'bun:test';
+import { existsSync, writeFileSync } from 'node:fs';
+const marker = ${JSON.stringify(markerFile)};
+describe('same', () => {
+  test('case', () => { expect(1).toBe(1); });
+  test('case', () => {
+    if (!existsSync(marker)) {
+      writeFileSync(marker, '1');
+      expect('a').toBe('b');
+    }
+    expect(1).toBe(1);
+  });
+});
+`,
+      );
+      // File 2: second file so backendParallel=2 exercises bun test --parallel=2.
+      writeFileSync(
+        join(pkgDir, 'dup2.test.ts'),
+        `import { describe, expect, test } from 'bun:test';
+describe('same', () => {
+  test('case', () => { expect(2).toBe(2); });
+  test('case', () => { expect(3).toBe(3); });
+});
+`,
+      );
+
+      const res = await runSuiteOnce({
+        spec: {
+          id: 'backend',
+          kind: 'bun',
+          dir: 'pkg',
+          supportsExtended: false,
+        },
+        root: tmp,
+        workDir,
+        reportDir,
+        extended: false,
+        retry: 1,
+        maxRetryFiles: 15,
+        backendParallel: 2,
+        verbose: false,
+        tagSuffix: '-dup',
+      });
+
+      expect(res.status).toBe('flaky');
+      expect(res.attempts).toBe(2);
+      expect(res.total).toBe(4);
+      expect(res.passed).toBe(4);
+      expect(res.failed).toBe(0);
+      expect(res.flaky).toBe(1);
+      expect(res.retriedFiles).toEqual(['pkg/dup1.test.ts']);
+
+      // Deterministic 1-pass + 1-fail duplicate pair in runSuiteRepeated must report 1 pass + 1 fail (0 flaky).
+      writeFileSync(
+        join(pkgDir, 'dup1.test.ts'),
+        `import { describe, expect, test } from 'bun:test';
+describe('same', () => {
+  test('case', () => { expect(1).toBe(1); });
+  test('case', () => { expect(1).toBe(2); });
+});
+`,
+      );
+      const rep = await runSuiteRepeated({
+        spec: {
+          id: 'backend',
+          kind: 'bun',
+          dir: 'pkg',
+          supportsExtended: false,
+        },
+        root: tmp,
+        workDir,
+        reportDir,
+        extended: false,
+        repeat: 2,
+        files: ['pkg/dup1.test.ts'],
+        verbose: false,
+      });
+      expect(rep.status).toBe('fail');
+      expect(rep.passed).toBe(1);
+      expect(rep.failed).toBe(1);
+      expect(rep.flaky).toBe(0);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

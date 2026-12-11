@@ -7,6 +7,7 @@
 
 import { describe, expect, it } from 'vitest';
 import appAddress from '../../../../../spec/vectors/app-address.json';
+import ipHostVectors from '../../../../../spec/vectors/ip-hosts.json';
 import { APP_SLUG } from '../../../brand';
 import { isLoopbackName, isOwnAddress, safeWebUrl } from '../../../lib/webUrl';
 import { forwardedSrc, hostPort, loopbackSrc, meantUrl, parseAddress } from '../api';
@@ -131,9 +132,12 @@ describe('the app’s own address (spec/vectors/app-address.json)', () => {
     expect(isOwnAddress(new URL('http://ide.example.com/api/x'), remote)).toBe(false);
   });
 
-  it('normalizes trailing dots of loopback names', () => {
-    for (const host of ['localhost.', 'LOCALHOST..', 'app.localhost.', 'sub.localhost..']) {
+  it('normalizes trailing dots and validates loopback names (spec/vectors/ip-hosts.json)', () => {
+    for (const host of ['localhost.', 'LOCALHOST..', 'app.localhost.', 'sub.localhost..', ...ipHostVectors.loopbackHostnames]) {
       expect(isLoopbackName(host), host).toBe(true);
+    }
+    for (const host of ipHostVectors.nonLoopbackHostnames) {
+      expect(isLoopbackName(host), host).toBe(false);
     }
   });
 });

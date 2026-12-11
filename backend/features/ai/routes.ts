@@ -24,6 +24,9 @@
 //   - All routes inherit the Host/Origin and plugin_disabled guards; a
 //     viewer reaches none of them (the ai category needs operate,
 //     kernel/access/types.ts VIEW_OPERATIONS).
+//   - Machine-scoped git tasks (commit, review live & cacheOnly) and review
+//     cache operations enforce per-machine git authorization (hub-wide git
+//     access for scope=all clears; GET /cache filters scopes by git access).
 //   - Audit and runtime logs record ONLY metadata (task, provider, model,
 //     duration, cached count and outcome/error code) — never prompts, source
 //     code, responses or API keys.

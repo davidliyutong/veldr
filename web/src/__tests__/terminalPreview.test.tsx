@@ -1744,6 +1744,101 @@ describe('createTranscriptSource polling, backoff, terminal error stop, and disp
       src.dispose();
     }
   });
+
+  it('re-initializes from ~0~b when a live poll observes a new transcript file id', async () => {
+    vi.useFakeTimers();
+    const urls: string[] = [];
+    let switched = false;
+    const fetchTail = vi.fn((url: string, signal: AbortSignal) => {
+      urls.push(url);
+      if (url.includes('~0~b')) {
+        if (!switched) {
+          return Promise.resolve({
+            tails: [
+              {
+                kind: 'agy',
+                session: S1,
+                file: 'compact-id',
+                first: 0,
+                next: 50,
+                more: false,
+                events: [
+                  {
+                    seq: 0,
+                    t: 'update',
+                    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Compact reply' } },
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        return Promise.resolve({
+          tails: [
+            {
+              kind: 'agy',
+              session: S1,
+              file: 'full-id',
+              first: 0,
+              next: 120,
+              more: false,
+              events: [
+                {
+                  seq: 0,
+                  t: 'update',
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Full reply from start' } },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (!switched) {
+        switched = true;
+        // File identity changed (compact -> full): backend returns mid-file slice at old cursor 50.
+        return Promise.resolve({
+          tails: [
+            {
+              kind: 'agy',
+              session: S1,
+              file: 'full-id',
+              first: 60,
+              next: 120,
+              more: false,
+              events: [
+                {
+                  seq: 60,
+                  t: 'update',
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Mid-file slice' } },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return new Promise<never>((_res, rej) => {
+        signal.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')), { once: true });
+      });
+    });
+
+    const received: Array<{ t: string; update?: { content?: { text?: string } } }> = [];
+    const src = createTranscriptSource('m', 'agy', S1, { fetchTail, waitMs: 10_000, active: false });
+    const unsub = src.subscribe((ev) => received.push(ev as { t: string; update?: { content?: { text?: string } } }));
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(urls).toHaveLength(1);
+      src.wake();
+      await vi.advanceTimersByTimeAsync(0);
+      // Wake hits old cursor 50 -> sees full-id -> resets & immediately re-fetches ~0~b for full-id!
+      expect(urls.map((u) => u.split('?s=')[1])).toEqual([`agy~${S1}~0~b`, `agy~${S1}~50`, `agy~${S1}~0~b`]);
+      const texts = received.map((e) => (e.t === 'reset' ? 'RESET' : e.update?.content?.text));
+      expect(texts).toEqual(['Compact reply', 'RESET', 'Full reply from start']);
+    } finally {
+      unsub();
+      src.dispose();
+      vi.useRealTimers();
+    }
+  });
 });
 
 // Node's file system, without its types in the browser project; the tests

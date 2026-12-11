@@ -12,6 +12,18 @@ import { defineProtocol } from '#shared/proto/protocol.ts';
  * (start false) when none serves. */
 export const NOT_RUNNING = 'not_running';
 
+const sdkPinSchema = z.object({
+  name: z.string().max(128).optional(),
+  version: z.string().max(64),
+  file: z.string().max(128),
+  integrity: z.string().max(128),
+  entry: z.string().max(128),
+  entrySha256: z.string().max(64),
+  files: z.array(z.string().max(128)).min(1).max(32).optional(),
+});
+
+export type SdkWirePin = z.infer<typeof sdkPinSchema>;
+
 export const chatProtocol = defineProtocol('chat', {
   /** A connection to the machine's chat host. Without start (false), only
    * to a host that serves already (else not_running); with it the machine
@@ -21,14 +33,21 @@ export const chatProtocol = defineProtocol('chat', {
   /** Anthropic's Agent SDK, which the chat host loads for Claude Code's
    * chats (claudesdk.ts): whether the pinned version is installed; given
    * url, a machine without it downloads the pinned tarball from there itself
-   * (curl or wget), fetched saying it did, error saying why it could not. */
+   * (curl or wget), fetched saying it did, error saying why it could not.
+   * Optional pin carries an active deps override/manifest pin (older nodes
+   * ignore unknown fields). */
   sdk: {
-    params: z.object({ url: z.string().max(2048).optional() }),
-    result: z.object({ installed: z.boolean(), fetched: z.boolean().optional(), error: z.string().optional() }),
+    params: z.object({ url: z.string().max(2048).optional(), pin: sdkPinSchema.optional() }),
+    result: z.object({
+      installed: z.boolean(),
+      fetched: z.boolean().optional(),
+      version: z.string().max(64).optional(),
+      error: z.string().optional(),
+    }),
     timeoutMs: 6 * 60_000,
   },
   /** The hub's upload of the SDK's pinned tarball: after the reply, the
    * tarball in chunks (agentproto's ChunkWriter), then a second line,
    * {ok} once it is installed, else {ok: false, error}. */
-  sdkUpload: { params: z.object({}), result: z.unknown(), stream: true },
+  sdkUpload: { params: z.object({ pin: sdkPinSchema.optional() }), result: z.unknown(), stream: true },
 });

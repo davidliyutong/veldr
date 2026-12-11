@@ -15,7 +15,7 @@
 //
 // Views joined by a ScrollLink (lib/scrollLink.ts) scroll together.
 
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Copy, MoveHorizontal, RotateCcw, Search, ZoomIn, ZoomOut } from 'lucide-react';
 import { PaneFindBar } from '../../components/FindBar';
 import { openMenu, type MenuEntry } from '../../contextMenu';
@@ -51,6 +51,17 @@ interface Gen {
   link: InstanceType<PdfJs['viewer']['PDFLinkService']>;
   docIdentity: string;
   doc?: Doc;
+  /** True while programmatic restore/resize is adjusting scroll & scale so
+   * synthetic pdf.js scroll/pagechanging events cannot overwrite saved progress. */
+  restoring: boolean;
+  /** True once the reader interacted with this document (disables late pagesloaded re-anchor). */
+  userScrolled: boolean;
+  /** Saved state applied on load (used to re-anchor once async pagesloaded finishes). */
+  restoredTarget?: PdfDocViewState;
+  /** Latest page-anchored PDF user-space coordinates reported by pdf.js updateviewarea. */
+  anchor?: { page: number; top?: number; left?: number };
+  /** Clears any pending restore-settle frame. */
+  cancelSettle?: () => void;
   destroy(): void;
 }
 
@@ -60,6 +71,15 @@ interface Place {
   page: number;
   top: number;
   left: number;
+  pageTop?: number;
+  pageLeft?: number;
+}
+
+const FIT_PRESET_SCALES = new Set(['auto', 'page-width', 'page-fit', 'page-height']);
+const HEIGHT_FIT_PRESET_SCALES = new Set(['auto', 'page-fit', 'page-height']);
+
+function isScrollBoxLaidOut(box: HTMLElement): boolean {
+  return box.clientHeight > 0 && box.scrollHeight > 0;
 }
 
 function readPdfScaleValue(viewer: Viewer, override?: string): string {
@@ -74,38 +94,75 @@ function readPdfScaleValue(viewer: Viewer, override?: string): string {
   return 'auto';
 }
 
-function savePdfProgress(
-  key: DocKey | undefined,
-  g: Gen | undefined,
-  flush: boolean,
-  overrides?: { page?: number; scaleValue?: string },
-): void {
-  if (!key || !g?.doc) return;
+function capturePdfState(
+  g: Gen,
+  previous?: PdfDocViewState,
+  overrides?: { page?: number; scaleValue?: string; pageTop?: number; pageLeft?: number },
+): PdfDocViewState {
   const rawPage = overrides?.page ?? g.viewer.currentPageNumber;
   const page = Number.isInteger(rawPage) && rawPage >= 1 ? rawPage : 1;
   const scaleValue = readPdfScaleValue(g.viewer, overrides?.scaleValue);
-  const maxTop = Math.max(0, g.box.scrollHeight - g.box.clientHeight);
-  const maxLeft = Math.max(0, g.box.scrollWidth - g.box.clientWidth);
-  const scrollTopRatio = fraction(Math.max(0, g.box.scrollTop), maxTop);
-  const scrollLeftRatio = fraction(Math.max(0, g.box.scrollLeft), maxLeft);
-  docViewState.set(
-    key,
-    {
-      kind: 'pdf',
-      page,
-      scaleValue,
-      scrollTopRatio,
-      scrollLeftRatio,
-    },
-    flush ? { flush: true } : undefined,
-  );
+  const laidOut = isScrollBoxLaidOut(g.box);
+  let scrollTopRatio: number;
+  let scrollLeftRatio: number;
+  if (laidOut) {
+    const maxTop = Math.max(0, g.box.scrollHeight - g.box.clientHeight);
+    const maxLeft = Math.max(0, g.box.scrollWidth - g.box.clientWidth);
+    scrollTopRatio = fraction(Math.max(0, g.box.scrollTop), maxTop);
+    scrollLeftRatio = fraction(Math.max(0, g.box.scrollLeft), maxLeft);
+  } else if (previous) {
+    // Hidden/collapsed box (content-visibility: hidden or display: none) reports
+    // 0/0 dimensions in Chromium: preserve last known scroll ratios rather than
+    // clobbering saved progress with zeros.
+    scrollTopRatio = previous.scrollTopRatio;
+    scrollLeftRatio = previous.scrollLeftRatio;
+  } else {
+    scrollTopRatio = 0;
+    scrollLeftRatio = 0;
+  }
+  const anchorMatches = g.anchor && g.anchor.page === page ? g.anchor : undefined;
+  const pageTop = overrides?.pageTop ?? anchorMatches?.top ?? (!laidOut && previous?.page === page ? previous.pageTop : undefined);
+  const pageLeft = overrides?.pageLeft ?? anchorMatches?.left ?? (!laidOut && previous?.page === page ? previous.pageLeft : undefined);
+  return {
+    kind: 'pdf',
+    page,
+    scaleValue,
+    scrollTopRatio,
+    scrollLeftRatio,
+    ...(pageTop !== undefined ? { pageTop } : {}),
+    ...(pageLeft !== undefined ? { pageLeft } : {}),
+  };
+}
+
+function applySavedPdfLocation(g: Gen, saved: PdfDocViewState, numPages: number): void {
+  const clampedPage = Math.min(Math.max(1, saved.page), Math.max(1, numPages));
+  const viewerWithScroll = g.viewer as Viewer & {
+    scrollPageIntoView?: (params: { pageNumber: number; destArray?: unknown[]; allowNegativeOffset?: boolean }) => void;
+  };
+  let usedXyz = false;
+  if (saved.page <= numPages && saved.pageTop !== undefined && typeof viewerWithScroll.scrollPageIntoView === 'function') {
+    try {
+      viewerWithScroll.scrollPageIntoView({
+        pageNumber: clampedPage,
+        destArray: [null, { name: 'XYZ' }, saved.pageLeft ?? null, saved.pageTop, null],
+        allowNegativeOffset: true,
+      });
+      usedXyz = true;
+    } catch {
+      // Fall back to page + ratio scroll below.
+    }
+  }
+  if (!usedXyz) {
+    if (clampedPage > 1) g.viewer.currentPageNumber = clampedPage;
+    applySavedPdfScroll(g, saved, numPages);
+  } else if (g.viewer.currentPageNumber !== clampedPage) {
+    g.viewer.currentPageNumber = clampedPage;
+  }
 }
 
 function applySavedPdfState(g: Gen, saved: PdfDocViewState, numPages: number): void {
   g.viewer.currentScaleValue = isValidPdfScaleValue(saved.scaleValue) ? saved.scaleValue : 'auto';
-  const clampedPage = Math.min(Math.max(1, saved.page), Math.max(1, numPages));
-  if (clampedPage > 1) g.viewer.currentPageNumber = clampedPage;
-  applySavedPdfScroll(g, saved, numPages);
+  applySavedPdfLocation(g, saved, numPages);
 }
 
 function applySavedPdfScroll(g: Gen, saved: PdfDocViewState, numPages: number): void {
@@ -119,7 +176,60 @@ function applySavedPdfScroll(g: Gen, saved: PdfDocViewState, numPages: number): 
   }
 }
 
-const once = (bus: Bus, name: string) => new Promise<void>((resolve) => bus.on(name, () => resolve(), { once: true }));
+/** Waits until `targetPage` finishes rendering or `timeoutMs` elapses, always
+ * cleaning up both the EventBus listener and timer on render, timeout, or
+ * cancellation. When restoring `targetPage > 1`, ignores earlier Page-1 draws
+ * triggered by `currentScaleValue` before navigation. */
+function waitForPageRendered(bus: Bus, targetPage: number, timeoutMs = SWAP_MS): { promise: Promise<void>; cancel: () => void } {
+  let done = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let resolvePromise!: () => void;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    bus.off?.('pagerendered', onRendered);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    resolvePromise();
+  };
+  const onRendered = (e?: { pageNumber?: number }) => {
+    if (targetPage <= 1 || e?.pageNumber === undefined || e.pageNumber === targetPage) {
+      finish();
+    }
+  };
+  const promise = new Promise<void>((resolve) => {
+    resolvePromise = resolve;
+    bus.on('pagerendered', onRendered);
+    timer = setTimeout(finish, timeoutMs);
+  });
+  return { promise, cancel: finish };
+}
+
+function scheduleAfterRestoreSettle(g: Gen, fn: () => void): void {
+  g.cancelSettle?.();
+  if (typeof requestAnimationFrame !== 'function') {
+    const id = setTimeout(fn, 0);
+    g.cancelSettle = () => clearTimeout(id);
+    return;
+  }
+  let raf1 = 0;
+  let raf2 = 0;
+  raf1 = requestAnimationFrame(() => {
+    raf1 = 0;
+    raf2 = requestAnimationFrame(() => {
+      raf2 = 0;
+      g.cancelSettle = undefined;
+      fn();
+    });
+  });
+  g.cancelSettle = () => {
+    if (raf1) cancelAnimationFrame(raf1);
+    if (raf2) cancelAnimationFrame(raf2);
+    g.cancelSettle = undefined;
+  };
+}
 
 function makeGen(pdf: PdfJs, parent: HTMLElement, hidden: boolean, docIdentity: string): Gen {
   const box = document.createElement('div');
@@ -157,7 +267,10 @@ function makeGen(pdf: PdfJs, parent: HTMLElement, hidden: boolean, docIdentity: 
     bus,
     link,
     docIdentity,
+    restoring: false,
+    userScrolled: false,
     destroy() {
+      g.cancelSettle?.();
       viewer.setDocument(null as never);
       link.setDocument(null);
       box.remove();
@@ -168,18 +281,32 @@ function makeGen(pdf: PdfJs, parent: HTMLElement, hidden: boolean, docIdentity: 
   return g;
 }
 
-export function PdfView({ blob, url, version, title, scroll, storageKey, menu }: PdfViewerProps) {
+export function PdfView({ blob, url, version, title, shown = true, scroll, storageKey, persist, menu }: PdfViewerProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const host = useRef<HTMLDivElement>(null);
   const targetKey = `pdf:${useId()}`;
   const link = useRef(scroll);
   link.current = scroll;
-  const keyM = storageKey?.m;
-  const keyPane = storageKey?.pane;
-  const keyPath = storageKey?.path;
+  const shownRef = useRef(shown);
+  shownRef.current = shown;
+  const effectiveKey = persist === false ? undefined : storageKey;
+  const keyM = effectiveKey?.m;
+  const keyPane = effectiveKey?.pane;
+  const keyPath = effectiveKey?.path;
   const docKeyRef = useRef<DocKey | undefined>(undefined);
   docKeyRef.current = keyM && keyPath ? { m: keyM, pane: keyPane, path: keyPath } : undefined;
   const docIdentity = keyM && keyPath ? `${keyM}\0${keyPath}` : title;
+  // Last known valid reading state captured while the pane was visible and laid
+  // out. Used when flushing on hide/unmount/pagehide (where hidden containers
+  // report 0x0 scroll dimensions) and when re-applying after display:none reset.
+  const lastStateRef = useRef<{ docIdentity: string; state: PdfDocViewState } | undefined>(undefined);
+  // Last PDF source committed to `gen.current`, so hidden-pane version updates
+  // defer until `shown` is true again without reloading unchanged versions.
+  const loadedSourceRef = useRef<{ blob?: Blob; url?: string; version?: string; docIdentity: string } | undefined>(undefined);
+  // Set when a container resize arrives while a restore/load is settling;
+  // drained by `finishRestore` once `g.restoring` clears.
+  const pendingResizeRef = useRef(false);
+  const refitOnResizeRef = useRef<() => void>(() => {});
   const [pdf, setPdf] = useState<PdfJs>();
   const gen = useRef<Gen | undefined>(undefined);
   const [failed, setFailed] = useState(false);
@@ -197,25 +324,195 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
   const queryRef = useRef('');
   queryRef.current = finding ? query : '';
 
-  // Persist scroll progress and flush on document switch or unmount (declared
-  // before the pdf.js teardown effect so cleanup runs while `gen.current` is live).
+  const saveProgress = (
+    key: DocKey | undefined,
+    g: Gen | undefined,
+    flush: boolean,
+    overrides?: { page?: number; scaleValue?: string; pageTop?: number; pageLeft?: number },
+  ): void => {
+    if (!key || !g?.doc) return;
+    const prev = lastStateRef.current?.docIdentity === g.docIdentity ? lastStateRef.current.state : undefined;
+    // Never read 0/0 scroll dimensions from a hidden pane; flush last known good state instead.
+    if (!shownRef.current) {
+      if (flush && prev) docViewState.set(key, prev, { flush: true });
+      return;
+    }
+    if (g.restoring && !flush) return;
+    // During an active restore, flushing must preserve the saved/last-known state.
+    if (g.restoring && flush) {
+      if (prev) docViewState.set(key, prev, { flush: true });
+      return;
+    }
+    const nextState = capturePdfState(g, prev, overrides);
+    lastStateRef.current = { docIdentity: g.docIdentity, state: nextState };
+    docViewState.set(key, nextState, flush ? { flush: true } : undefined);
+  };
+
+  const finishRestore = (g: Gen, afterSettle?: () => void): void => {
+    scheduleAfterRestoreSettle(g, () => {
+      if (gen.current !== g) return;
+      g.restoring = false;
+      afterSettle?.();
+      if (pendingResizeRef.current) {
+        pendingResizeRef.current = false;
+        refitOnResizeRef.current();
+      }
+    });
+  };
+
+  // Persist scroll progress and flush on document switch, unmount, or pagehide
+  // (declared before the pdf.js teardown effect so cleanup runs while `gen.current` is live).
   useEffect(() => {
     const parent = host.current;
     if (!parent || !keyM || !keyPath) return;
     const key: DocKey = { m: keyM, pane: keyPane, path: keyPath };
     const expectedId = `${keyM}\0${keyPath}`;
+    const markUserInput = () => {
+      const g = gen.current;
+      if (!g || g.docIdentity !== expectedId) return;
+      g.userScrolled = true;
+      if (g.restoring) {
+        g.cancelSettle?.();
+        g.restoring = false;
+      }
+    };
     const onScroll = (e: Event) => {
       const g = gen.current;
       if (!g?.doc || g.docIdentity !== expectedId || e.target !== g.box) return;
-      savePdfProgress(key, g, false);
+      if (!shownRef.current || g.restoring) return;
+      saveProgress(key, g, false);
+    };
+    const onPageHide = () => {
+      const g = gen.current;
+      if (g?.doc && g.docIdentity === expectedId) {
+        saveProgress(key, g, true);
+      } else if (lastStateRef.current?.docIdentity === expectedId) {
+        docViewState.set(key, lastStateRef.current.state, { flush: true });
+      }
     };
     parent.addEventListener('scroll', onScroll, true);
+    parent.addEventListener('wheel', markUserInput, { capture: true, passive: true });
+    parent.addEventListener('pointerdown', markUserInput, { capture: true, passive: true });
+    parent.addEventListener('keydown', markUserInput, true);
+    window.addEventListener('pagehide', onPageHide);
     return () => {
       parent.removeEventListener('scroll', onScroll, true);
+      parent.removeEventListener('wheel', markUserInput, true);
+      parent.removeEventListener('pointerdown', markUserInput, true);
+      parent.removeEventListener('keydown', markUserInput, true);
+      window.removeEventListener('pagehide', onPageHide);
       const g = gen.current;
-      if (g?.doc && g.docIdentity === expectedId) savePdfProgress(key, g, true);
+      if (g?.doc && g.docIdentity === expectedId) {
+        saveProgress(key, g, true);
+      } else if (lastStateRef.current?.docIdentity === expectedId) {
+        docViewState.set(key, lastStateRef.current.state, { flush: true });
+      }
     };
   }, [keyM, keyPane, keyPath]);
+
+  // Flush last known position when hiding a kept pane, and restore position
+  // synchronously before paint (plus an rAF follow-up) when returning from
+  // `display: none` (Settings) or `content-visibility: hidden` where Chromium
+  // resets scrollTop to 0.
+  const prevShownRef = useRef(shown);
+  useLayoutEffect(() => {
+    const wasShown = prevShownRef.current;
+    prevShownRef.current = shown;
+    if (wasShown === shown) return;
+    const g = gen.current;
+    const key = docKeyRef.current;
+    if (!shown) {
+      if (key && lastStateRef.current?.docIdentity === docIdentity) {
+        docViewState.set(key, lastStateRef.current.state, { flush: true });
+      }
+      return;
+    }
+    if (!g?.doc || g.docIdentity !== docIdentity) return;
+    const target =
+      lastStateRef.current?.docIdentity === docIdentity ? lastStateRef.current.state : key ? docViewState.get(key, pdfDocView) : undefined;
+    const scaleBroken = !Number.isFinite(g.viewer.currentScale) || g.viewer.currentScale <= 0;
+    if (!target && !scaleBroken) return;
+    let cancelled = false;
+    const restoreAfterShow = () => {
+      if (cancelled || gen.current !== g || !shownRef.current || !g.doc) return;
+      const numPages = g.doc.numPages;
+      const lostScale = !Number.isFinite(g.viewer.currentScale) || g.viewer.currentScale <= 0;
+      if (!target) {
+        if (!lostScale) return;
+        g.restoring = true;
+        g.viewer.currentScaleValue = readPdfScaleValue(g.viewer);
+        setScale(g.viewer.currentScale);
+        finishRestore(g);
+        return;
+      }
+      const expectedPage = Math.min(Math.max(1, target.page), Math.max(1, numPages));
+      const maxTop = Math.max(0, g.box.scrollHeight - g.box.clientHeight);
+      const maxLeft = Math.max(0, g.box.scrollWidth - g.box.clientWidth);
+      const lostScroll =
+        (maxTop > 0 && Math.round(target.scrollTopRatio * maxTop) > 1 && g.box.scrollTop === 0) ||
+        (maxLeft > 0 && Math.round(target.scrollLeftRatio * maxLeft) > 1 && g.box.scrollLeft === 0);
+      const lostPage = expectedPage > 1 && g.viewer.currentPageNumber !== expectedPage;
+      if (!lostScroll && !lostPage && !lostScale) return;
+      g.restoring = true;
+      applySavedPdfState(g, target, numPages);
+      setPage(g.viewer.currentPageNumber);
+      setPageText(String(g.viewer.currentPageNumber));
+      setScale(g.viewer.currentScale);
+      finishRestore(g);
+    };
+    restoreAfterShow();
+    if (typeof requestAnimationFrame === 'function') {
+      const id = requestAnimationFrame(restoreAfterShow);
+      return () => {
+        cancelled = true;
+        cancelAnimationFrame(id);
+      };
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [shown, docIdentity]);
+
+  // Re-fit preset zoom modes ('auto', 'page-width', 'page-fit', 'page-height')
+  // on pane resize while preserving the current reading anchor.
+  useEffect(() => {
+    const parent = host.current;
+    if (!parent || typeof ResizeObserver !== 'function') return;
+    let prevWidth = parent.clientWidth;
+    let prevHeight = parent.clientHeight;
+    const refitOnResize = () => {
+      if (!shownRef.current) return;
+      const width = parent.clientWidth;
+      const height = parent.clientHeight;
+      const widthChanged = width > 0 && width !== prevWidth;
+      const heightChanged = height > 0 && height !== prevHeight;
+      if (!widthChanged && !heightChanged) return;
+      const g = gen.current;
+      if (!g?.doc || g.restoring) {
+        if (g?.restoring || (prevWidth > 0 && widthChanged) || (prevHeight > 0 && heightChanged)) {
+          pendingResizeRef.current = true;
+        }
+        return;
+      }
+      if (width > 0) prevWidth = width;
+      if (height > 0) prevHeight = height;
+      const scaleVal = readPdfScaleValue(g.viewer);
+      const needsRefit = (widthChanged && FIT_PRESET_SCALES.has(scaleVal)) || (heightChanged && HEIGHT_FIT_PRESET_SCALES.has(scaleVal));
+      if (!needsRefit) return;
+      const anchorState = lastStateRef.current?.docIdentity === g.docIdentity ? lastStateRef.current.state : capturePdfState(g);
+      g.restoring = true;
+      g.viewer.currentScaleValue = scaleVal;
+      applySavedPdfLocation(g, anchorState, g.doc.numPages);
+      finishRestore(g);
+    };
+    refitOnResizeRef.current = refitOnResize;
+    const ro = new ResizeObserver(refitOnResize);
+    ro.observe(parent);
+    return () => {
+      ro.disconnect();
+      refitOnResizeRef.current = () => {};
+    };
+  }, []);
 
   useEffect(() => {
     let dead = false;
@@ -227,14 +524,27 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
       dead = true;
       gen.current?.destroy();
       gen.current = undefined;
+      loadedSourceRef.current = undefined;
     };
   }, []);
 
   useEffect(() => {
     const parent = host.current;
-    if (!pdf || !parent || (!blob && !url)) return;
+    if (!pdf || !parent || !shown || (!blob && !url)) return;
+    const loaded = loadedSourceRef.current;
+    if (
+      loaded &&
+      gen.current?.doc &&
+      loaded.blob === blob &&
+      loaded.url === url &&
+      loaded.version === version &&
+      loaded.docIdentity === docIdentity
+    ) {
+      return;
+    }
     let cancelled = false;
     let next: Gen | undefined;
+    let cancelWait: (() => void) | undefined;
     (async () => {
       const data = blob ? new Uint8Array(await blob.arrayBuffer()) : undefined;
       if (cancelled) return;
@@ -254,14 +564,29 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
       if (cancelled) return void task.destroy();
       const prev = gen.current;
       const sameDoc = !!prev?.doc && prev.docIdentity === docIdentity;
-      const place: Place | undefined = sameDoc
-        ? {
-            scale: readPdfScaleValue(prev.viewer),
-            page: prev.viewer.currentPageNumber || 1,
-            top: prev.box.scrollTop,
-            left: prev.box.scrollLeft,
-          }
-        : undefined;
+      const prevSaved = lastStateRef.current?.docIdentity === docIdentity ? lastStateRef.current.state : undefined;
+      const prevLaidOut = !!prev && shownRef.current && isScrollBoxLaidOut(prev.box);
+      let place: Place | undefined;
+      if (sameDoc) {
+        const rawPage = prevLaidOut
+          ? prev.viewer.currentPageNumber || prevSaved?.page || 1
+          : prevSaved?.page || prev.viewer.currentPageNumber || 1;
+        const page = Number.isInteger(rawPage) && rawPage >= 1 ? rawPage : 1;
+        const prevAnchor = prev.anchor?.page === page ? prev.anchor : undefined;
+        const savedForPage = prevSaved?.page === page ? prevSaved : undefined;
+        const scaleOverride =
+          !prevLaidOut && (!isValidPdfScaleValue(prev.viewer.currentScaleValue) || prev.viewer.currentScale <= 0)
+            ? prevSaved?.scaleValue
+            : undefined;
+        place = {
+          scale: readPdfScaleValue(prev.viewer, scaleOverride),
+          page,
+          top: shownRef.current ? prev.box.scrollTop : 0,
+          left: shownRef.current ? prev.box.scrollLeft : 0,
+          pageTop: prevAnchor?.top ?? savedForPage?.pageTop,
+          pageLeft: prevAnchor?.left ?? savedForPage?.pageLeft,
+        };
+      }
       const saved: PdfDocViewState | undefined =
         !place && !link.current?.last && docKeyRef.current ? docViewState.get(docKeyRef.current, pdfDocView) : undefined;
       const doubleBuffered = !!prev || !!saved;
@@ -273,12 +598,32 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
         if (!current()) return;
         setPage(e.pageNumber);
         setPageText(String(e.pageNumber));
-        savePdfProgress(docKeyRef.current, g, false, { page: e.pageNumber });
+        if (!shownRef.current || g.restoring) return;
+        saveProgress(docKeyRef.current, g, false, { page: e.pageNumber });
       });
       g.bus.on('scalechanging', (e: { scale: number; presetValue?: string }) => {
         if (!current()) return;
         setScale(e.scale);
-        savePdfProgress(docKeyRef.current, g, false, { scaleValue: e.presetValue });
+        if (!shownRef.current || g.restoring) return;
+        saveProgress(docKeyRef.current, g, false, { scaleValue: e.presetValue });
+      });
+      g.bus.on('updateviewarea', (e: { location?: { pageNumber?: number; top?: number; left?: number } }) => {
+        if (!current() || !shownRef.current || g.restoring) return;
+        const loc = e?.location;
+        if (!loc || !Number.isInteger(loc.pageNumber) || (loc.pageNumber ?? 0) < 1) return;
+        const pageTop = typeof loc.top === 'number' && Number.isFinite(loc.top) ? loc.top : undefined;
+        const pageLeft = typeof loc.left === 'number' && Number.isFinite(loc.left) ? loc.left : undefined;
+        g.anchor = { page: loc.pageNumber!, top: pageTop, left: pageLeft };
+        saveProgress(docKeyRef.current, g, false, { page: loc.pageNumber!, pageTop, pageLeft });
+      });
+      g.bus.on('pagesloaded', () => {
+        if (!current() || g.userScrolled || !g.restoredTarget || !shownRef.current || !g.doc) return;
+        // Re-anchor once async getPage(2..N) finishes resizing heterogeneous pages.
+        g.restoring = true;
+        applySavedPdfLocation(g, g.restoredTarget, g.doc.numPages);
+        setPage(g.viewer.currentPageNumber);
+        setPageText(String(g.viewer.currentPageNumber));
+        finishRestore(g);
       });
       g.bus.on(
         'updatefindmatchescount',
@@ -287,6 +632,35 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
       g.bus.on('updatefindcontrolstate', (e: { matchesCount?: { current: number; total: number } }) => {
         if (current() && e.matchesCount) setMatches(e.matchesCount);
       });
+      const targetPage = place
+        ? Math.min(Math.max(1, place.page), Math.max(1, doc.numPages))
+        : saved
+          ? Math.min(Math.max(1, saved.page), Math.max(1, doc.numPages))
+          : 1;
+      const applyPlaceLocation = (p: Place) => {
+        if (p.page <= doc.numPages && p.pageTop !== undefined) {
+          applySavedPdfLocation(
+            g,
+            {
+              kind: 'pdf',
+              page: targetPage,
+              scaleValue: p.scale,
+              scrollTopRatio: prevSaved?.scrollTopRatio ?? 0,
+              scrollLeftRatio: prevSaved?.scrollLeftRatio ?? 0,
+              pageTop: p.pageTop,
+              pageLeft: p.pageLeft,
+            },
+            doc.numPages,
+          );
+        } else if (!prevLaidOut && p.top === 0 && p.left === 0 && prevSaved?.page === p.page) {
+          if (targetPage > 1) g.viewer.currentPageNumber = targetPage;
+          applySavedPdfScroll(g, prevSaved, doc.numPages);
+        } else {
+          if (targetPage > 1) g.viewer.currentPageNumber = targetPage;
+          if (p.top > 0 || targetPage <= 1) g.box.scrollTop = p.top;
+          if (p.left > 0 || targetPage <= 1) g.box.scrollLeft = p.left;
+        }
+      };
       // Restore scale, page and scroll synchronously inside `pagesinit` BEFORE
       // pdf.js triggers its first render pass and BEFORE `.pdf-next` swaps in,
       // eliminating any page-1 flash on reopen or reload.
@@ -296,12 +670,18 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
           () => {
             if (!cancelled) {
               if (place) {
+                g.restoring = true;
                 g.viewer.currentScaleValue = place.scale;
-                const clampedPage = Math.min(Math.max(1, place.page), Math.max(1, doc.numPages));
-                if (clampedPage > 1) g.viewer.currentPageNumber = clampedPage;
-                g.box.scrollTop = place.top;
-                g.box.scrollLeft = place.left;
+                if (place.page <= doc.numPages && (place.pageTop !== undefined || place.pageLeft !== undefined)) {
+                  g.anchor = { page: targetPage, top: place.pageTop, left: place.pageLeft };
+                }
+                applyPlaceLocation(place);
               } else if (saved) {
+                g.restoring = true;
+                g.restoredTarget = saved;
+                if (saved.page <= doc.numPages && (saved.pageTop !== undefined || saved.pageLeft !== undefined)) {
+                  g.anchor = { page: targetPage, top: saved.pageTop, left: saved.pageLeft };
+                }
                 applySavedPdfState(g, saved, doc.numPages);
               } else {
                 g.viewer.currentScaleValue = 'auto';
@@ -322,21 +702,32 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
       await init;
       if (cancelled) return;
       if (place) {
-        // Behind the one shown until the page in view is drawn.
-        await Promise.race([once(g.bus, 'pagerendered'), new Promise((r) => setTimeout(r, SWAP_MS))]);
+        // Behind the one shown until the target page in view is drawn.
+        const wait = waitForPageRendered(g.bus, targetPage, SWAP_MS);
+        cancelWait = wait.cancel;
+        await wait.promise;
+        cancelWait = undefined;
         if (cancelled) return;
-        g.box.scrollTop = place.top;
-        g.box.scrollLeft = place.left;
+        applyPlaceLocation(place);
       } else if (saved) {
-        // Stay hidden behind `.pdf-next` until the restored page renders (or SWAP_MS).
-        await Promise.race([once(g.bus, 'pagerendered'), new Promise((r) => setTimeout(r, SWAP_MS))]);
+        // Stay hidden behind `.pdf-next` until the restored target page renders (or SWAP_MS).
+        const wait = waitForPageRendered(g.bus, targetPage, SWAP_MS);
+        cancelWait = wait.cancel;
+        await wait.promise;
+        cancelWait = undefined;
         if (cancelled) return;
-        applySavedPdfScroll(g, saved, doc.numPages);
+        applySavedPdfLocation(g, saved, doc.numPages);
+        // Seed lastStateRef so immediately hiding/unmounting before any user scroll preserves saved state.
+        lastStateRef.current = {
+          docIdentity,
+          state: { ...saved, page: targetPage },
+        };
       }
       g.box.classList.remove('pdf-next');
       g.box.toggleAttribute('inert', false);
       g.box.setAttribute(SELECT_SCOPE, '');
       gen.current = g;
+      loadedSourceRef.current = { blob, url, version, docIdentity };
       next = undefined;
       prev?.destroy();
       setFailed(false);
@@ -345,7 +736,17 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
       setPage(g.viewer.currentPageNumber);
       setPageText(String(g.viewer.currentPageNumber));
       setScale(g.viewer.currentScale);
-      if (place) savePdfProgress(docKeyRef.current, g, false);
+      if (g.restoring) {
+        finishRestore(g, () => {
+          if (place) saveProgress(docKeyRef.current, g, false);
+        });
+      } else {
+        if (place) saveProgress(docKeyRef.current, g, false);
+        if (pendingResizeRef.current) {
+          pendingResizeRef.current = false;
+          refitOnResizeRef.current();
+        }
+      }
       // A search open goes on in the new version.
       if (queryRef.current) g.bus.dispatch('find', findParams(queryRef.current, ''));
     })().catch(() => {
@@ -356,9 +757,10 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
     });
     return () => {
       cancelled = true;
+      cancelWait?.();
       next?.destroy();
     };
-  }, [pdf, blob, url, version, docIdentity]);
+  }, [pdf, blob, url, version, docIdentity, shown]);
 
   // Scrolling with the linked views: the box shown tells where the reader
   // went; a place another view told is taken, and the scroll it causes is
@@ -396,21 +798,28 @@ export function PdfView({ blob, url, version, title, scroll, storageKey, menu }:
     };
   }, [scroll]);
 
-  const v = () => gen.current?.viewer;
   const go = (n: number) => {
-    const viewer = v();
-    if (!viewer || !pages) return;
+    const g = gen.current;
+    const viewer = g?.viewer;
+    if (!g || !viewer || !pages) return;
+    g.userScrolled = true;
+    g.cancelSettle?.();
+    g.restoring = false;
     viewer.currentPageNumber = Math.min(Math.max(1, n), pages);
-    savePdfProgress(docKeyRef.current, gen.current, false);
+    saveProgress(docKeyRef.current, g, false);
   };
   const zoom = (how: 'in' | 'out' | 'width' | 'reset') => {
-    const viewer = v();
-    if (!viewer) return;
+    const g = gen.current;
+    const viewer = g?.viewer;
+    if (!g || !viewer) return;
+    g.userScrolled = true;
+    g.cancelSettle?.();
+    g.restoring = false;
     if (how === 'in') viewer.increaseScale();
     else if (how === 'out') viewer.decreaseScale();
     else if (how === 'reset') viewer.currentScaleValue = 'auto';
     else viewer.currentScaleValue = 'page-width';
-    savePdfProgress(docKeyRef.current, gen.current, false);
+    saveProgress(docKeyRef.current, g, false);
   };
   const findParams = (q: string, type: '' | 'again', previous = false, cs = caseSensitive, ww = wholeWord) => ({
     source: null,

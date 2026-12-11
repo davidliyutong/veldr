@@ -20,11 +20,13 @@ import { parseArgs } from 'node:util';
 import {
   REPO_ROOT,
   buildAnnotatedJUnitXml,
+  disambiguateTestCaseKeys,
   emitGitHubAnnotation,
   formatDuration,
   mdCell,
   parseJUnitXml,
   renderTable,
+  resolveBackendParallel,
   stripAnsi,
   toPkgRelPath,
   toRepoRelPath,
@@ -230,6 +232,7 @@ function parseVitestJson(jsonPath: string, pkgDir: string, root: string): Parsed
       });
     }
   }
+  disambiguateTestCaseKeys(cases);
   let passed = 0;
   let failed = 0;
   let skipped = 0;
@@ -300,9 +303,10 @@ async function runAttempt(opts: {
   attemptTag: string;
   extended: boolean;
   files?: string[]; // repo-relative paths (or desktop test names)
+  backendParallel?: number;
   verbose: boolean;
 }): Promise<AttemptOutput> {
-  const { spec, root, workDir, attemptTag, extended, files, verbose } = opts;
+  const { spec, root, workDir, attemptTag, extended, files, backendParallel = 1, verbose } = opts;
   const pkgDir = resolve(root, spec.dir);
   const junitPath = join(workDir, `${spec.id.replace(':', '-')}-${attemptTag}.junit.xml`);
   const jsonPath = join(workDir, `${spec.id.replace(':', '-')}-${attemptTag}.vitest.json`);
@@ -316,13 +320,15 @@ async function runAttempt(opts: {
   let cmd: string[];
   if (spec.kind === 'bun') {
     const bunExe = process.execPath;
+    const useParallel = (spec.id === 'backend' || spec.id === 'backend:hub') && backendParallel > 1 && (!files || files.length > 1);
+    const parallelArgs = useParallel ? [`--parallel=${backendParallel}`] : [];
     if (files && files.length > 0) {
       const pkgRel = files.map((f) => toPkgRelPath(f, pkgDir, root));
-      cmd = [bunExe, 'test', '--reporter=junit', `--reporter-outfile=${junitPath}`, ...pkgRel];
+      cmd = [bunExe, 'test', ...parallelArgs, '--reporter=junit', `--reporter-outfile=${junitPath}`, ...pkgRel];
     } else if (spec.bunScript) {
-      cmd = [bunExe, spec.bunScript, '--reporter=junit', `--reporter-outfile=${junitPath}`];
+      cmd = [bunExe, spec.bunScript, ...parallelArgs, '--reporter=junit', `--reporter-outfile=${junitPath}`];
     } else {
-      cmd = [bunExe, 'test', '--reporter=junit', `--reporter-outfile=${junitPath}`, ...(spec.bunEntry ?? [])];
+      cmd = [bunExe, 'test', ...parallelArgs, '--reporter=junit', `--reporter-outfile=${junitPath}`, ...(spec.bunEntry ?? [])];
     }
   } else if (spec.kind === 'vitest') {
     const base = resolveVitestCmd(pkgDir);
@@ -400,10 +406,11 @@ export async function runSuiteOnce(opts: {
   retry: number;
   maxRetryFiles: number;
   files?: string[];
+  backendParallel?: number;
   verbose: boolean;
   tagSuffix?: string;
 }): Promise<SuiteResult> {
-  const { spec, root, workDir, reportDir, extended, retry, maxRetryFiles, files, verbose, tagSuffix = '' } = opts;
+  const { spec, root, workDir, reportDir, extended, retry, maxRetryFiles, files, backendParallel = 1, verbose, tagSuffix = '' } = opts;
   const attempt1 = await runAttempt({
     spec,
     root,
@@ -411,6 +418,7 @@ export async function runSuiteOnce(opts: {
     attemptTag: `a1${tagSuffix}`,
     extended,
     files,
+    backendParallel,
     verbose,
   });
 
@@ -449,6 +457,7 @@ export async function runSuiteOnce(opts: {
           attemptTag: `r${r}${tagSuffix}`,
           extended,
           files: filesToRetry,
+          backendParallel: 1,
           verbose,
         });
         totalDurationMs += attemptR.durationMs;
@@ -636,9 +645,10 @@ export async function runSuiteRepeated(opts: {
   extended: boolean;
   repeat: number;
   files?: string[];
+  backendParallel?: number;
   verbose: boolean;
 }): Promise<SuiteResult> {
-  const { spec, root, workDir, reportDir, extended, repeat, files, verbose } = opts;
+  const { spec, root, workDir, reportDir, extended, repeat, files, backendParallel = 1, verbose } = opts;
   const caseStats = new Map<
     string,
     {
@@ -661,6 +671,7 @@ export async function runSuiteRepeated(opts: {
       attemptTag: `iter${i}`,
       extended,
       files,
+      backendParallel,
       verbose,
     });
     totalDurationMs += attempt.durationMs;
@@ -868,6 +879,7 @@ if (import.meta.main) {
       retry: { type: 'string' },
       repeat: { type: 'string' },
       'max-retry-files': { type: 'string' },
+      'backend-parallel': { type: 'string' },
       'fail-on-flaky': { type: 'boolean', default: false },
       'report-dir': { type: 'string' },
       'summary-md': { type: 'string' },
@@ -891,6 +903,7 @@ Options:
   --retry <n>              Retry failing test files up to n times and classify passes as FLAKY (default: 0)
   --repeat <n>             Run each suite n times to hunt flakiness (disables retry)
   --max-retry-files <n>    Skip retry if more than n files fail in one suite (default: 15)
+  --backend-parallel <n>   File-level worker count for backend bun test (default: 2 locally, 1 in CI/extended)
   --fail-on-flaky          Exit non-zero if any flaky tests are detected
   --report-dir <dir>       Write per-suite JUnit XML, report.json, and summary.md to dir
   --summary-md <path>      Write Markdown summary to path
@@ -923,6 +936,10 @@ Options:
   const retryRaw = values.retry ?? process.env.TEST_RETRY ?? '0';
   const retry = repeat > 1 ? 0 : Math.max(0, Number.parseInt(retryRaw, 10) || 0);
   const maxRetryFiles = values['max-retry-files'] ? Math.max(1, Number.parseInt(values['max-retry-files'], 10) || 15) : 15;
+  const backendParallel = resolveBackendParallel({
+    explicit: values['backend-parallel'],
+    extended,
+  });
   const reportDir = values['report-dir'] ? resolve(values['report-dir']) : undefined;
 
   const workDir = mkdtempSync(join(tmpdir(), 'test-all-'));
@@ -935,7 +952,12 @@ Options:
       const spec = SUITES[sid];
       const targetFiles = suiteFiles.get(sid);
       const fileHint = targetFiles ? ` [${targetFiles.length} file(s)]` : '';
-      const modeHint = repeat > 1 ? ` (repeat ${repeat}x)` : extended && spec.supportsExtended ? ' (extended)' : '';
+      const useParallel = (sid === 'backend' || sid === 'backend:hub') && backendParallel > 1 && (!targetFiles || targetFiles.length > 1);
+      const modeParts: string[] = [];
+      if (repeat > 1) modeParts.push(`repeat ${repeat}x`);
+      else if (extended && spec.supportsExtended) modeParts.push('extended');
+      if (useParallel) modeParts.push(`parallel=${backendParallel}`);
+      const modeHint = modeParts.length > 0 ? ` (${modeParts.join(', ')})` : '';
       console.log(`==> [${i + 1}/${selectedSuites.length}] ${sid}${modeHint}${fileHint}`);
 
       const res =
@@ -948,6 +970,7 @@ Options:
               extended,
               repeat,
               files: targetFiles,
+              backendParallel,
               verbose: values.verbose,
             })
           : await runSuiteOnce({
@@ -959,6 +982,7 @@ Options:
               retry,
               maxRetryFiles,
               files: targetFiles,
+              backendParallel,
               verbose: values.verbose,
             });
 

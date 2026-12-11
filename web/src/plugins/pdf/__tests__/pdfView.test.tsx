@@ -26,6 +26,12 @@ class FakeBus {
   on(name: string, fn: Handler, o?: { once?: boolean }) {
     this.handlers.set(name, [...(this.handlers.get(name) ?? []), { fn, once: !!o?.once }]);
   }
+  off(name: string, fn: Handler) {
+    this.handlers.set(
+      name,
+      (this.handlers.get(name) ?? []).filter((h) => h.fn !== fn),
+    );
+  }
   dispatch(name: string, e: unknown = {}) {
     this.dispatched.push([name, e]);
     const hs = this.handlers.get(name) ?? [];
@@ -42,13 +48,26 @@ class FakeViewer {
   container: HTMLDivElement;
   eventBus: FakeBus;
   doc: unknown;
-  currentScaleValue = '';
+  private _currentScaleValue = '';
+  scaleAssignments: string[] = [];
   currentScale = 1;
   currentPageNumber = 1;
+  scrollCalls: Array<{ pageNumber: number; destArray?: unknown[]; allowNegativeOffset?: boolean }> = [];
+  get currentScaleValue() {
+    return this._currentScaleValue;
+  }
+  set currentScaleValue(v: string) {
+    this._currentScaleValue = v;
+    this.scaleAssignments.push(v);
+  }
   constructor(o: { container: HTMLDivElement; eventBus: FakeBus }) {
     this.container = o.container;
     this.eventBus = o.eventBus;
     viewers.push(this);
+  }
+  scrollPageIntoView(params: { pageNumber: number; destArray?: unknown[]; allowNegativeOffset?: boolean }) {
+    this.scrollCalls.push(params);
+    this.currentPageNumber = params.pageNumber;
   }
   setDocument(doc: unknown) {
     this.doc = doc;
@@ -97,7 +116,7 @@ vi.mock('../pdfjs', () => ({
   }),
 }));
 
-import { PdfView } from '../PdfView';
+import { PdfView, SWAP_MS } from '../PdfView';
 
 let host: HTMLDivElement;
 let root: Root;
@@ -462,6 +481,634 @@ describe('PdfView', () => {
     await flush();
     expect(viewerB.container.classList.contains('pdf-next')).toBe(false);
     expect(host.querySelector<HTMLInputElement>('.pdf-page')?.value).toBe('5');
+  });
+
+  it('preserves reading position when hidden/unmounted (0x0 kept pane) and restores after display:none scroll reset', async () => {
+    docNumPages = 12;
+    let layoutCollapsed = false;
+    const proto = HTMLElement.prototype;
+    Object.defineProperty(proto, 'scrollHeight', { get: () => (layoutCollapsed ? 0 : 2100), configurable: true });
+    Object.defineProperty(proto, 'clientHeight', { get: () => (layoutCollapsed ? 0 : 100), configurable: true });
+    Object.defineProperty(proto, 'scrollWidth', { get: () => (layoutCollapsed ? 0 : 1100), configurable: true });
+    Object.defineProperty(proto, 'clientWidth', { get: () => (layoutCollapsed ? 0 : 100), configurable: true });
+
+    const blob = new Blob(['paper-v1']);
+    try {
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob,
+            version: '1-1',
+            title: '/docs/paper.pdf',
+            shown: true,
+            storageKey: { m: 'm1', pane: 'editor:p1', path: '/docs/paper.pdf' },
+          }),
+        ),
+      );
+      await flush();
+      const v = viewers[0];
+      v.currentPageNumber = 6;
+      v.currentScaleValue = 'page-width';
+      v.container.scrollTop = 1000; // 1000 / 2000 = 0.5
+      v.container.scrollLeft = 200; // 200 / 1000 = 0.2
+      await act(async () => {
+        v.eventBus.dispatch('updateviewarea', { location: { pageNumber: 6, top: 540.5, left: 12 } });
+      });
+
+      // Simulate switching to Settings or inactive tab: shown=false and browser collapses layout + resets scrollTop to 0.
+      layoutCollapsed = true;
+      v.container.scrollTop = 0;
+      v.currentPageNumber = 1;
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob,
+            version: '1-1',
+            title: '/docs/paper.pdf',
+            shown: false,
+            storageKey: { m: 'm1', pane: 'editor:p1', path: '/docs/paper.pdf' },
+          }),
+        ),
+      );
+      // Spurious pagechanging(1) while hidden must NOT overwrite saved position.
+      await act(async () => v.eventBus.dispatch('pagechanging', { pageNumber: 1 }));
+      expect(docViewState.getTier2('m1', '/docs/paper.pdf', pdfDocView)).toEqual({
+        kind: 'pdf',
+        page: 6,
+        scaleValue: 'page-width',
+        scrollTopRatio: 0.5,
+        scrollLeftRatio: 0.2,
+        pageTop: 540.5,
+        pageLeft: 12,
+      });
+
+      // Returning from Settings (shown=true, layout restored, scrollTop still 0 from display:none): restores page 6 via XYZ!
+      layoutCollapsed = false;
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob,
+            version: '1-1',
+            title: '/docs/paper.pdf',
+            shown: true,
+            storageKey: { m: 'm1', pane: 'editor:p1', path: '/docs/paper.pdf' },
+          }),
+        ),
+      );
+      await flush();
+      expect(v.currentPageNumber).toBe(6);
+      expect(v.scrollCalls.at(-1)).toEqual({
+        pageNumber: 6,
+        destArray: [null, { name: 'XYZ' }, 12, 540.5, null],
+        allowNegativeOffset: true,
+      });
+
+      // Hide again (collapsed 0x0) and unmount while hidden: MUST NOT clobber Tier 2 with scrollTopRatio=0.
+      layoutCollapsed = true;
+      v.container.scrollTop = 0;
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob,
+            version: '1-1',
+            title: '/docs/paper.pdf',
+            shown: false,
+            storageKey: { m: 'm1', pane: 'editor:p1', path: '/docs/paper.pdf' },
+          }),
+        ),
+      );
+      await act(async () => root.unmount());
+      expect(docViewState.getTier2('m1', '/docs/paper.pdf', pdfDocView)).toEqual({
+        kind: 'pdf',
+        page: 6,
+        scaleValue: 'page-width',
+        scrollTopRatio: 0.5,
+        scrollLeftRatio: 0.2,
+        pageTop: 540.5,
+        pageLeft: 12,
+      });
+    } finally {
+      delete (proto as { scrollHeight?: number }).scrollHeight;
+      delete (proto as { clientHeight?: number }).clientHeight;
+      delete (proto as { scrollWidth?: number }).scrollWidth;
+      delete (proto as { clientWidth?: number }).clientWidth;
+    }
+  });
+
+  it('waits for target page pagerendered (ignoring Page-1 early render) and defers loading while initially hidden', async () => {
+    docNumPages = 10;
+    docViewState.set(
+      { m: 'm1', path: '/docs/long.pdf' },
+      { kind: 'pdf', page: 8, scaleValue: 'page-width', scrollTopRatio: 0.7, scrollLeftRatio: 0, pageTop: 610, pageLeft: 0 },
+      { flush: true },
+    );
+
+    // Mounted in a background tab (shown=false): does not load pdf.js into a 0x0 box yet.
+    await act(async () =>
+      root.render(
+        createElement(PdfView, {
+          blob: new Blob(['long-pdf']),
+          version: '1-1',
+          title: '/docs/long.pdf',
+          shown: false,
+          storageKey: { m: 'm1', pane: 'editor:bg', path: '/docs/long.pdf' },
+        }),
+      ),
+    );
+    await flush();
+    expect(viewers.length).toBe(0);
+
+    // Becoming visible triggers load & restores page 8 via XYZ.
+    await act(async () =>
+      root.render(
+        createElement(PdfView, {
+          blob: new Blob(['long-pdf']),
+          version: '1-1',
+          title: '/docs/long.pdf',
+          shown: true,
+          storageKey: { m: 'm1', pane: 'editor:bg', path: '/docs/long.pdf' },
+        }),
+      ),
+    );
+    await flush();
+    expect(viewers.length).toBe(1);
+    const v = viewers[0];
+    expect(v.container.classList.contains('pdf-next')).toBe(true);
+    expect(v.scrollCalls[0]).toEqual({
+      pageNumber: 8,
+      destArray: [null, { name: 'XYZ' }, 0, 610, null],
+      allowNegativeOffset: true,
+    });
+
+    // Page-1 rendering first (from currentScaleValue setter) must NOT prematurely reveal .pdf-next!
+    await act(async () => v.eventBus.dispatch('pagerendered', { pageNumber: 1 }));
+    await flush();
+    expect(v.container.classList.contains('pdf-next')).toBe(true);
+
+    // Once target page 8 renders, .pdf-next is revealed.
+    await act(async () => v.eventBus.dispatch('pagerendered', { pageNumber: 8 }));
+    await flush();
+    expect(v.container.classList.contains('pdf-next')).toBe(false);
+    expect(host.querySelector<HTMLInputElement>('.pdf-page')?.value).toBe('8');
+  });
+
+  it('defers ResizeObserver refit across g.restoring without advancing prevWidth and tracks prevHeight for height-dependent presets', async () => {
+    docNumPages = 10;
+    const roCallbacks = new Set<() => void>();
+    class FakeRO {
+      private readonly cb: () => void;
+      constructor(cb: () => void) {
+        this.cb = cb;
+        roCallbacks.add(cb);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {
+        roCallbacks.delete(this.cb);
+      }
+    }
+    let rafId = 0;
+    const rafMap = new Map<number, FrameRequestCallback>();
+    const origRO = globalThis.ResizeObserver;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancelRaf = globalThis.cancelAnimationFrame;
+    vi.stubGlobal('ResizeObserver', FakeRO);
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      const id = ++rafId;
+      rafMap.set(id, cb);
+      return id;
+    });
+    vi.stubGlobal('cancelAnimationFrame', (id: number) => {
+      rafMap.delete(id);
+    });
+    const drainRafs = () => {
+      for (let guard = 0; guard < 10 && rafMap.size > 0; guard++) {
+        const entries = [...rafMap.entries()];
+        rafMap.clear();
+        for (const [, cb] of entries) cb(0);
+      }
+    };
+
+    let width = 800;
+    let height = 600;
+    const proto = HTMLElement.prototype;
+    Object.defineProperty(proto, 'clientWidth', { get: () => width, configurable: true });
+    Object.defineProperty(proto, 'clientHeight', { get: () => height, configurable: true });
+    Object.defineProperty(proto, 'scrollWidth', { value: 1200, configurable: true });
+    Object.defineProperty(proto, 'scrollHeight', { value: 2600, configurable: true });
+
+    try {
+      docViewState.set(
+        { m: 'm1', path: '/docs/resize.pdf' },
+        { kind: 'pdf', page: 4, scaleValue: 'page-width', scrollTopRatio: 0.4, scrollLeftRatio: 0, pageTop: 320, pageLeft: 0 },
+        { flush: true },
+      );
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob: new Blob(['resize-v1']),
+            version: '1-1',
+            title: '/docs/resize.pdf',
+            storageKey: { m: 'm1', pane: 'preview:r1', path: '/docs/resize.pdf' },
+          }),
+        ),
+      );
+      await flush();
+      const v = viewers[0];
+      await act(async () => v.eventBus.dispatch('pagerendered', { pageNumber: 4 }));
+      await flush();
+      // g.restoring is still true until the 2-rAF settle fires!
+      v.scaleAssignments.length = 0;
+      v.scrollCalls.length = 0;
+
+      // Resize width while g.restoring is true: must NOT refit yet and must NOT overwrite prevWidth.
+      width = 500;
+      act(() => {
+        for (const cb of roCallbacks) cb();
+      });
+      expect(v.scaleAssignments).toEqual([]);
+
+      // Once g.restoring settles (2 rAFs), the pending resize refit runs automatically.
+      act(() => drainRafs());
+      expect(v.scaleAssignments).toEqual(['page-width']);
+      expect(v.scrollCalls.at(-1)).toEqual({
+        pageNumber: 4,
+        destArray: [null, { name: 'XYZ' }, 0, 320, null],
+        allowNegativeOffset: true,
+      });
+
+      // Height-only resize with page-width does NOT unnecessarily refit.
+      v.scaleAssignments.length = 0;
+      height = 450;
+      act(() => {
+        for (const cb of roCallbacks) cb();
+      });
+      expect(v.scaleAssignments).toEqual([]);
+
+      // Height-only resizes DO refit height-dependent presets ('page-fit', 'page-height', 'auto').
+      for (const preset of ['page-fit', 'page-height', 'auto'] as const) {
+        v.currentScaleValue = preset;
+        v.scaleAssignments.length = 0;
+        height += 50;
+        act(() => {
+          for (const cb of roCallbacks) cb();
+          drainRafs();
+        });
+        expect(v.scaleAssignments, preset).toEqual([preset]);
+      }
+    } finally {
+      delete (proto as { clientWidth?: number }).clientWidth;
+      delete (proto as { clientHeight?: number }).clientHeight;
+      delete (proto as { scrollWidth?: number }).scrollWidth;
+      delete (proto as { scrollHeight?: number }).scrollHeight;
+      vi.stubGlobal('ResizeObserver', origRO);
+      vi.stubGlobal('requestAnimationFrame', origRaf);
+      vi.stubGlobal('cancelAnimationFrame', origCancelRaf);
+    }
+  });
+
+  it('defers hidden-pane version reloads after everShown, avoids reloading unchanged versions, and heals currentScale <= 0 on show', async () => {
+    docNumPages = 10;
+    const blob1 = new Blob(['v1']);
+    const blob2 = new Blob(['v2']);
+    const proto = HTMLElement.prototype;
+    Object.defineProperty(proto, 'scrollHeight', { value: 2100, configurable: true });
+    Object.defineProperty(proto, 'clientHeight', { value: 100, configurable: true });
+    Object.defineProperty(proto, 'scrollWidth', { value: 1100, configurable: true });
+    Object.defineProperty(proto, 'clientWidth', { value: 100, configurable: true });
+
+    try {
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob: blob1,
+            version: '1-1',
+            title: '/docs/latex.pdf',
+            shown: true,
+            storageKey: { m: 'm1', pane: 'preview:l1', path: '/docs/latex.pdf' },
+          }),
+        ),
+      );
+      await flush();
+      expect(viewers).toHaveLength(1);
+      const v1 = viewers[0];
+      v1.currentPageNumber = 5;
+      v1.currentScaleValue = 'page-width';
+      v1.container.scrollTop = 1000;
+      await act(async () => {
+        v1.eventBus.dispatch('updateviewarea', { location: { pageNumber: 5, top: 420, left: 10 } });
+      });
+
+      // Hide pane, then deliver v2 while hidden: must defer loading v2 until visible.
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob: blob1,
+            version: '1-1',
+            title: '/docs/latex.pdf',
+            shown: false,
+            storageKey: { m: 'm1', pane: 'preview:l1', path: '/docs/latex.pdf' },
+          }),
+        ),
+      );
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob: blob2,
+            version: '1-2',
+            title: '/docs/latex.pdf',
+            shown: false,
+            storageKey: { m: 'm1', pane: 'preview:l1', path: '/docs/latex.pdf' },
+          }),
+        ),
+      );
+      await flush();
+      expect(viewers).toHaveLength(1);
+
+      // Showing again triggers deferred v2 load at real layout dimensions.
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob: blob2,
+            version: '1-2',
+            title: '/docs/latex.pdf',
+            shown: true,
+            storageKey: { m: 'm1', pane: 'preview:l1', path: '/docs/latex.pdf' },
+          }),
+        ),
+      );
+      await flush();
+      expect(viewers).toHaveLength(2);
+      const v2 = viewers[1];
+      await act(async () => v2.eventBus.dispatch('pagerendered', { pageNumber: 5 }));
+      await flush();
+      expect(v2.container.classList.contains('pdf-next')).toBe(false);
+
+      // Hide & show again with UNCHANGED blob2/version '1-2': must NOT create a 3rd viewer.
+      // Simulate corrupted negative scale (-0.05) while hidden: restoreAfterShow heals it!
+      v2.currentScale = -0.05;
+      v2.scaleAssignments.length = 0;
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob: blob2,
+            version: '1-2',
+            title: '/docs/latex.pdf',
+            shown: false,
+            storageKey: { m: 'm1', pane: 'preview:l1', path: '/docs/latex.pdf' },
+          }),
+        ),
+      );
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob: blob2,
+            version: '1-2',
+            title: '/docs/latex.pdf',
+            shown: true,
+            storageKey: { m: 'm1', pane: 'preview:l1', path: '/docs/latex.pdf' },
+          }),
+        ),
+      );
+      await flush();
+      expect(viewers).toHaveLength(2);
+      expect(v2.scaleAssignments).toContain('page-width');
+    } finally {
+      delete (proto as { scrollHeight?: number }).scrollHeight;
+      delete (proto as { clientHeight?: number }).clientHeight;
+      delete (proto as { scrollWidth?: number }).scrollWidth;
+      delete (proto as { clientWidth?: number }).clientWidth;
+    }
+  });
+
+  it('constructs place with matching page/anchor (preferring prevSaved when unlaid out) and preserves XYZ coords after reload settles', async () => {
+    docNumPages = 10;
+    let laidOut = true;
+    const proto = HTMLElement.prototype;
+    Object.defineProperty(proto, 'scrollHeight', { get: () => (laidOut ? 2100 : 0), configurable: true });
+    Object.defineProperty(proto, 'clientHeight', { get: () => (laidOut ? 100 : 0), configurable: true });
+    Object.defineProperty(proto, 'scrollWidth', { get: () => (laidOut ? 1100 : 0), configurable: true });
+    Object.defineProperty(proto, 'clientWidth', { get: () => (laidOut ? 100 : 0), configurable: true });
+
+    try {
+      const storageKey = { m: 'm1', pane: 'preview:p1', path: '/docs/anchor.pdf' };
+      await act(async () =>
+        root.render(createElement(PdfView, { blob: new Blob(['v1']), version: '1-1', title: '/docs/anchor.pdf', storageKey })),
+      );
+      await flush();
+      const v1 = viewers[0];
+      v1.currentPageNumber = 6;
+      v1.currentScaleValue = 'page-width';
+      v1.container.scrollTop = 1000;
+      await act(async () => {
+        v1.eventBus.dispatch('updateviewarea', { location: { pageNumber: 6, top: 540.5, left: 12 } });
+      });
+
+      // 1. Unlaid-out container with viewer page reset to 1: reload prefers prevSaved.page (6) and its XYZ anchor.
+      laidOut = false;
+      v1.currentPageNumber = 1;
+      await act(async () =>
+        root.render(createElement(PdfView, { blob: new Blob(['v2']), version: '1-2', title: '/docs/anchor.pdf', storageKey })),
+      );
+      await flush();
+      const v2 = viewers[1];
+      expect(v2.scrollCalls[0]).toEqual({
+        pageNumber: 6,
+        destArray: [null, { name: 'XYZ' }, 12, 540.5, null],
+        allowNegativeOffset: true,
+      });
+
+      // Layout returns, page 6 renders, and post-settle saveProgress runs (after 2 rAFs) WITHOUT a new updateviewarea:
+      // g.anchor was seeded from place, so pageTop/pageLeft are preserved in docViewState!
+      laidOut = true;
+      await act(async () => v2.eventBus.dispatch('pagerendered', { pageNumber: 6 }));
+      await flush();
+      // Wait for requestAnimationFrame settle (jsdom rAF is ~16ms, so drive via fake timers or unmount after settle).
+      await act(async () => void (await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))))));
+      expect(docViewState.get(storageKey, pdfDocView)).toMatchObject({
+        page: 6,
+        pageTop: 540.5,
+        pageLeft: 12,
+      });
+
+      // 2. When viewer advances to page 8 while anchor is still on page 6, reload must NOT pair page 8 with page 6's XYZ.
+      v2.currentPageNumber = 8;
+      await act(async () =>
+        root.render(createElement(PdfView, { blob: new Blob(['v3']), version: '1-3', title: '/docs/anchor.pdf', storageKey })),
+      );
+      await flush();
+      const v3 = viewers[2];
+      expect(v3.currentPageNumber).toBe(8);
+      expect(v3.scrollCalls).toEqual([]);
+      await act(async () => v3.eventBus.dispatch('pagerendered', { pageNumber: 8 }));
+      await flush();
+
+      // 3. Reopening from saved state seeds g.anchor when saved.page <= numPages so an immediate reload preserves XYZ.
+      await act(async () => root.unmount());
+      docViewState.set(
+        storageKey,
+        { kind: 'pdf', page: 4, scaleValue: 'page-width', scrollTopRatio: 0.3, scrollLeftRatio: 0, pageTop: 711.5, pageLeft: 8 },
+        { flush: true },
+      );
+      root = createRoot(host);
+      await act(async () =>
+        root.render(createElement(PdfView, { blob: new Blob(['v4']), version: '1-4', title: '/docs/anchor.pdf', storageKey })),
+      );
+      await flush();
+      const v4 = viewers[3];
+      await act(async () => v4.eventBus.dispatch('pagerendered', { pageNumber: 4 }));
+      await flush();
+      await act(async () => void (await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(undefined))))));
+
+      // Reload without any user scroll / updateviewarea: v5 still receives page 4's XYZ from seeded g.anchor.
+      await act(async () =>
+        root.render(createElement(PdfView, { blob: new Blob(['v5']), version: '1-5', title: '/docs/anchor.pdf', storageKey })),
+      );
+      await flush();
+      const v5 = viewers[4];
+      expect(v5.scrollCalls[0]).toEqual({
+        pageNumber: 4,
+        destArray: [null, { name: 'XYZ' }, 8, 711.5, null],
+        allowNegativeOffset: true,
+      });
+    } finally {
+      delete (proto as { scrollHeight?: number }).scrollHeight;
+      delete (proto as { clientHeight?: number }).clientHeight;
+      delete (proto as { scrollWidth?: number }).scrollWidth;
+      delete (proto as { clientWidth?: number }).clientWidth;
+    }
+  });
+
+  it('restores small-ratio tall vertical scroll and horizontal scroll on show, cleans up waitForPageRendered, and honors persist=false', async () => {
+    docNumPages = 10;
+    const proto = HTMLElement.prototype;
+    Object.defineProperty(proto, 'scrollHeight', { value: 100100, configurable: true });
+    Object.defineProperty(proto, 'clientHeight', { value: 100, configurable: true });
+    Object.defineProperty(proto, 'scrollWidth', { value: 1100, configurable: true });
+    Object.defineProperty(proto, 'clientWidth', { value: 100, configurable: true });
+
+    try {
+      const blob = new Blob(['tall-pdf']);
+      const storageKey = { m: 'm1', pane: 'preview:tall', path: '/docs/tall.pdf' };
+      await act(async () =>
+        root.render(createElement(PdfView, { blob, version: '1-1', title: '/docs/tall.pdf', shown: true, storageKey })),
+      );
+      await flush();
+      const v = viewers[0];
+
+      // 1a. Tall document: scrollTop = 500 -> ratio = 0.005 (< 0.01), yet displacement is 500px (> 1px): must restore!
+      v.container.scrollTop = 500;
+      v.container.scrollLeft = 0;
+      await act(async () => v.container.dispatchEvent(new Event('scroll')));
+      await act(async () =>
+        root.render(createElement(PdfView, { blob, version: '1-1', title: '/docs/tall.pdf', shown: false, storageKey })),
+      );
+      v.container.scrollTop = 0;
+      await act(async () =>
+        root.render(createElement(PdfView, { blob, version: '1-1', title: '/docs/tall.pdf', shown: true, storageKey })),
+      );
+      await flush();
+      expect(v.container.scrollTop).toBe(500);
+
+      // 1b. Horizontal-only scroll on page 1 (scrollTop = 0, scrollLeft = 200): must restore on show!
+      v.container.scrollTop = 0;
+      v.container.scrollLeft = 200;
+      await act(async () => {
+        v.container.dispatchEvent(new Event('wheel'));
+        v.container.dispatchEvent(new Event('scroll'));
+      });
+      await act(async () =>
+        root.render(createElement(PdfView, { blob, version: '1-1', title: '/docs/tall.pdf', shown: false, storageKey })),
+      );
+      v.container.scrollLeft = 0;
+      await act(async () =>
+        root.render(createElement(PdfView, { blob, version: '1-1', title: '/docs/tall.pdf', shown: true, storageKey })),
+      );
+      await flush();
+      expect(v.container.scrollLeft).toBe(200);
+
+      // 2. persist === false ignores storageKey for both reading and writing.
+      await act(async () => root.unmount());
+      const diffKey = { m: 'm1', pane: 'diff:p1', path: '/docs/diff.pdf' };
+      docViewState.set(diffKey, { kind: 'pdf', page: 7, scaleValue: '1.5', scrollTopRatio: 0.6, scrollLeftRatio: 0 }, { flush: true });
+      root = createRoot(host);
+      await act(async () =>
+        root.render(
+          createElement(PdfView, {
+            blob: new Blob(['diff-pdf']),
+            version: '1-1',
+            title: '/docs/diff.pdf',
+            storageKey: diffKey,
+            persist: false,
+          }),
+        ),
+      );
+      await flush();
+      const diffViewer = viewers.at(-1)!;
+      expect(diffViewer.currentPageNumber).toBe(1);
+      expect(diffViewer.currentScaleValue).toBe('auto');
+      diffViewer.currentPageNumber = 3;
+      await act(async () => diffViewer.eventBus.dispatch('pagechanging', { pageNumber: 3 }));
+      await act(async () => root.unmount());
+      expect(docViewState.getTier2('m1', '/docs/diff.pdf', pdfDocView)).toMatchObject({ page: 7, scaleValue: '1.5' });
+
+      // 3. waitForPageRendered cleans up both pagerendered listener and SWAP_MS timer on render, timeout, and cancel.
+      vi.useFakeTimers();
+      const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+      try {
+        const waitKey = { m: 'm1', pane: 'preview:w', path: '/docs/wait.pdf' };
+        docViewState.set(waitKey, { kind: 'pdf', page: 3, scaleValue: 'auto', scrollTopRatio: 0, scrollLeftRatio: 0 }, { flush: true });
+
+        // 3a. Render path: cleans up listener and timer.
+        root = createRoot(host);
+        await act(async () => {
+          root.render(createElement(PdfView, { blob: new Blob(['w1']), version: '1-1', title: '/docs/wait.pdf', storageKey: waitKey }));
+        });
+        await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+        const vw1 = viewers.at(-1)!;
+        expect(vw1.eventBus.handlers.get('pagerendered')).toHaveLength(1);
+        clearSpy.mockClear();
+        await act(async () => {
+          vw1.eventBus.dispatch('pagerendered', { pageNumber: 3 });
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(vw1.eventBus.handlers.get('pagerendered')).toHaveLength(0);
+        expect(clearSpy).toHaveBeenCalled();
+
+        // 3b. Timeout path (SWAP_MS elapses without pagerendered): swaps in and removes listener.
+        await act(async () => {
+          root.render(createElement(PdfView, { blob: new Blob(['w2']), version: '1-2', title: '/docs/wait.pdf', storageKey: waitKey }));
+        });
+        await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+        const vw2 = viewers.at(-1)!;
+        expect(vw2.eventBus.handlers.get('pagerendered')).toHaveLength(1);
+        expect(vw2.container.classList.contains('pdf-next')).toBe(true);
+        await act(async () => void (await vi.advanceTimersByTimeAsync(SWAP_MS)));
+        expect(vw2.container.classList.contains('pdf-next')).toBe(false);
+        expect(vw2.eventBus.handlers.get('pagerendered')).toHaveLength(0);
+
+        // 3c. Cancellation path (unmount while waiting): removes listener and clears timer.
+        await act(async () => {
+          root.render(createElement(PdfView, { blob: new Blob(['w3']), version: '1-3', title: '/docs/wait.pdf', storageKey: waitKey }));
+        });
+        await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+        const vw3 = viewers.at(-1)!;
+        expect(vw3.eventBus.handlers.get('pagerendered')).toHaveLength(1);
+        clearSpy.mockClear();
+        await act(async () => root.unmount());
+        expect(vw3.eventBus.handlers.get('pagerendered')).toHaveLength(0);
+        expect(clearSpy).toHaveBeenCalled();
+        root = createRoot(host);
+      } finally {
+        clearSpy.mockRestore();
+        vi.useRealTimers();
+      }
+    } finally {
+      delete (proto as { scrollHeight?: number }).scrollHeight;
+      delete (proto as { clientHeight?: number }).clientHeight;
+      delete (proto as { scrollWidth?: number }).scrollWidth;
+      delete (proto as { clientWidth?: number }).clientWidth;
+    }
   });
 });
 

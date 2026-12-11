@@ -8,7 +8,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import * as L from '../../../term/layout';
-import { flushNativeViews, resetNativeViews } from '../../../lib/nativeViews';
+import { flushNativeViews, nativeViewsFor, resetNativeViews } from '../../../lib/nativeViews';
 import { resetFindTargets } from '../../../findTarget';
 import { useKeys, type Binding } from '../../../keybindings';
 import { KEEPALIVE_MS, collectBrowserShortcuts } from '../BrowserLayer';
@@ -334,6 +334,128 @@ describe('a native browser view lifecycle', () => {
       if (origVis) Object.defineProperty(document, 'visibilityState', origVis);
       else delete (document as { visibilityState?: unknown }).visibilityState;
       vi.useRealTimers();
+    }
+  });
+
+  it('coalesces tab-switch hides and shows in a pre-paint microtask and places incoming views before hiding outgoing ones', async () => {
+    const slotA = document.createElement('div');
+    const slotB = document.createElement('div');
+    document.body.append(slotA, slotB);
+    const rectA = { left: 0, top: 40, width: 800, height: 600, right: 800, bottom: 640, x: 0, y: 40, toJSON: () => ({}) } as DOMRect;
+    const rectB = { left: 0, top: 40, width: 800, height: 600, right: 800, bottom: 640, x: 0, y: 40, toJSON: () => ({}) } as DOMRect;
+    slotA.getBoundingClientRect = () => rectA;
+    slotB.getBoundingClientRect = () => rectB;
+
+    const events: Array<{ view: string; rect: unknown }> = [];
+    const coord = nativeViewsFor(document);
+    try {
+      const handleA = coord.register('browser:a', slotA, {
+        ready: true,
+        visible: true,
+        place: (r) => events.push({ view: 'a', rect: r }),
+      });
+      // Placed on pre-paint microtask (before any rAF).
+      await Promise.resolve();
+      expect(events).toEqual([{ view: 'a', rect: { x: 0, y: 40, width: 800, height: 600 } }]);
+      events.length = 0;
+
+      // Simulate React commit switching from Web App A -> Web App B: A disposes first, B registers second.
+      handleA.dispose();
+      const handleB = coord.register('browser:b', slotB, {
+        ready: true,
+        visible: true,
+        place: (r) => events.push({ view: 'b', rect: r }),
+      });
+      // Neither fired synchronously mid-commit.
+      expect(events).toEqual([]);
+
+      // On the pre-paint microtask, B is placed FIRST and A is hidden SECOND (zero blank gap).
+      await Promise.resolve();
+      expect(events).toEqual([
+        { view: 'b', rect: { x: 0, y: 40, width: 800, height: 600 } },
+        { view: 'a', rect: null },
+      ]);
+      handleB.dispose();
+      await Promise.resolve();
+    } finally {
+      slotA.remove();
+      slotB.remove();
+    }
+  });
+
+  it('commits place(null) when a re-registered slot (after dispose or in-place replace) resolves to null', async () => {
+    const slotA = document.createElement('div');
+    const floatEl = document.createElement('div');
+    document.body.append(slotA, floatEl);
+    const rectA = { left: 0, top: 40, width: 800, height: 600, right: 800, bottom: 640, x: 0, y: 40, toJSON: () => ({}) } as DOMRect;
+    const rectZero = { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    let currentRect = rectA;
+    slotA.getBoundingClientRect = () => currentRect;
+    floatEl.getBoundingClientRect = () => rectA;
+
+    const events: Array<{ tag: string; rect: unknown }> = [];
+    const coord = nativeViewsFor(document);
+    try {
+      // 1. Place slot A visibly.
+      const handle1 = coord.register('browser:a', slotA, {
+        ready: true,
+        visible: true,
+        place: (r) => events.push({ tag: 'h1', rect: r }),
+      });
+      await Promise.resolve();
+      expect(events).toEqual([{ tag: 'h1', rect: { x: 0, y: 40, width: 800, height: 600 } }]);
+      events.length = 0;
+
+      // 2. Dispose (queuing pendingHide), then re-register same key in same commit while occluded by [data-float].
+      floatEl.setAttribute('data-float', '');
+      handle1.dispose();
+      const handle2 = coord.register('browser:a', slotA, {
+        ready: true,
+        visible: true,
+        place: (r) => events.push({ tag: 'h2', rect: r }),
+      });
+      await Promise.resolve();
+      expect(events).toEqual([{ tag: 'h2', rect: null }]);
+      events.length = 0;
+
+      // 3. Remove occlusion -> shows again; then replace in-place (without dispose) when slot collapses to 0x0.
+      floatEl.removeAttribute('data-float');
+      coord.flushNow();
+      expect(events).toEqual([{ tag: 'h2', rect: { x: 0, y: 40, width: 800, height: 600 } }]);
+      events.length = 0;
+
+      currentRect = rectZero;
+      const handle3 = coord.register('browser:a', slotA, {
+        ready: true,
+        visible: true,
+        place: (r) => events.push({ tag: 'h3', rect: r }),
+      });
+      await Promise.resolve();
+      expect(events).toEqual([{ tag: 'h3', rect: null }]);
+      events.length = 0;
+
+      // 4. Restore visible rect, then dispose + re-register at the same visible rect (fresh closure): no spurious hide.
+      currentRect = rectA;
+      coord.flushNow();
+      expect(events).toEqual([{ tag: 'h3', rect: { x: 0, y: 40, width: 800, height: 600 } }]);
+      events.length = 0;
+
+      handle3.dispose();
+      const handle4 = coord.register('browser:a', slotA, {
+        ready: true,
+        visible: true,
+        place: (r) => events.push({ tag: 'h4', rect: r }),
+      });
+      await Promise.resolve();
+      expect(events).toEqual([]);
+
+      handle2.dispose();
+      handle4.dispose();
+      await Promise.resolve();
+      expect(events).toEqual([{ tag: 'h4', rect: null }]);
+    } finally {
+      slotA.remove();
+      floatEl.remove();
     }
   });
 });

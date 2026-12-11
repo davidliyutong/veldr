@@ -53,7 +53,7 @@ export function MediaView({
   src?: string;
   reload?: number;
   /** The PDF viewer's own options. */
-  pdf?: Pick<PdfViewerProps, 'scroll' | 'storageKey'>;
+  pdf?: Pick<PdfViewerProps, 'scroll' | 'storageKey' | 'persist'>;
   /** The file's entries of its context menu (Download, Copy Path,
    * Reveal…), after an image's Copy Image. */
   menu?: () => MenuEntry[];
@@ -73,8 +73,8 @@ export function MediaView({
   // (the Git diff's) or one of views scrolled together, unless they name
   // where to keep it.
   const pdfStorageKey = useMemo(
-    () => pdf?.storageKey ?? (src || pdf?.scroll ? undefined : { m, pane, path }),
-    [pdf?.storageKey, pdf?.scroll, src, m, pane, path],
+    () => (pdf?.persist === false ? undefined : (pdf?.storageKey ?? (src || pdf?.scroll ? undefined : { m, pane, path }))),
+    [pdf?.persist, pdf?.storageKey, pdf?.scroll, src, m, pane, path],
   );
   useEffect(() => setVideoError(false), [path, reloadKey]);
   useEffect(() => {
@@ -151,6 +151,7 @@ export function MediaView({
             url={media.status === 'direct' ? url : undefined}
             version={media.version}
             title={path}
+            shown={shown}
             {...pdf}
             storageKey={pdfStorageKey}
             menu={menu}

@@ -107,7 +107,7 @@ type DevFields = { url?: string; m?: string; port?: number; title?: string; prof
 
 const outside = (url: string) => void window.open(url, '_blank', 'noopener,noreferrer');
 
-export function BrowserPane({ m, pane, view }: PaneViewProps) {
+export function BrowserPane({ m, pane, view, shown }: PaneViewProps) {
   const appId = typeof view.app === 'string' && view.app ? view.app : undefined;
   const appTab = isAppView(view);
   const viewUrl = typeof view.url === 'string' ? view.url : '';
@@ -189,7 +189,7 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
     const shown = sameSession && (appTab || cur.nav[k]?.url === url || curPage.url === url);
 
     const load = (src: string, forward?: { m: string; port: number; local: number }) => {
-      if (shown) return setStatus({ s: 'ready' });
+      if (shown) return setStatus((prev) => (prev.s === 'ready' ? prev : { s: 'ready' }));
       // When switching profiles on a live page, reload the currently viewed URL
       // in the target session rather than jumping back to the initial App URL.
       const liveNavUrl = cur.nav[k]?.url;
@@ -374,7 +374,7 @@ export function BrowserPane({ m, pane, view }: PaneViewProps) {
         <div className="browser-note muted">{t('browser.portNotice', { local, port: port! })}</div>
       )}
       {note ? <div className="browser-note browser-error">{note}</div> : nav?.error && <LoadFailed failure={nav.error} />}
-      <BrowserSlot m={m} id={view.id}>
+      <BrowserSlot m={m} id={view.id} shown={shown}>
         <Body
           label={label}
           port={port}

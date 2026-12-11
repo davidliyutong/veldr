@@ -8,6 +8,7 @@ import {
   chmodSync,
   mkdtempSync,
   mkdirSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -461,7 +462,7 @@ describe('OpenCode SessionDriver (Read-Only SQLite Worker)', () => {
 });
 
 describe('Antigravity (agy) main transcript & strict ambiguity across Claude/Codex/agy', () => {
-  test('agy openTranscript opens brain/<id>/.system_generated/logs/transcript.jsonl while locate returns conversations/<id>.db', async () => {
+  test('agy openTranscript prefers transcript_full.jsonl over compact transcript.jsonl and falls back when absent', async () => {
     const e = makeTempEnv();
     const s1 = sid(51);
     const convDir = join(e.home, '.gemini', 'antigravity', 'conversations');
@@ -469,21 +470,41 @@ describe('Antigravity (agy) main transcript & strict ambiguity across Claude/Cod
     mkdirSync(convDir, { recursive: true });
     mkdirSync(logDir, { recursive: true });
     writeFileSync(join(convDir, `${s1}.db`), 'placeholder');
+    const compact = join(logDir, 'transcript.jsonl');
     writeFileSync(
-      join(logDir, 'transcript.jsonl'),
+      compact,
       JSON.stringify({ type: 'USER_INPUT', content: 'Fix preview' }) +
         '\n' +
-        JSON.stringify({ type: 'PLANNER_RESPONSE', thinking: 'Checking', content: 'Done fixing!' }) +
+        JSON.stringify({ type: 'PLANNER_RESPONSE', thinking: 'Checking', content: 'Compact <truncated 1000 bytes> tail' }) +
         '\n',
     );
 
     const loc = await e.r.locate('agy', s1);
     expect(loc.path.endsWith(`/conversations/${s1}.db`)).toBe(true);
 
-    const tail = await tailOneTranscript(e.r, { kind: 'agy', session: s1, from: 0, back: true });
-    expect(tail.code).toBeUndefined();
-    expect(JSON.stringify(tail.events)).toContain('Fix preview');
-    expect(JSON.stringify(tail.events)).toContain('Done fixing!');
+    // Without transcript_full.jsonl, falls back cleanly to transcript.jsonl.
+    const fallbackTail = await tailOneTranscript(e.r, { kind: 'agy', session: s1, from: 0, back: true });
+    expect(fallbackTail.code).toBeUndefined();
+    expect(JSON.stringify(fallbackTail.events)).toContain('Fix preview');
+    expect(JSON.stringify(fallbackTail.events)).toContain('Compact <truncated 1000 bytes> tail');
+
+    // Once transcript_full.jsonl exists, prefer it even if compact transcript.jsonl has a newer mtime.
+    const full = join(logDir, 'transcript_full.jsonl');
+    writeFileSync(
+      full,
+      JSON.stringify({ type: 'USER_INPUT', content: 'Fix preview' }) +
+        '\n' +
+        JSON.stringify({ type: 'PLANNER_RESPONSE', thinking: 'Checking', content: 'Full untruncated reply!' }) +
+        '\n',
+    );
+    setMtime(full, e.now - 5_000);
+    setMtime(compact, e.now);
+
+    const fullTail = await tailOneTranscript(e.r, { kind: 'agy', session: s1, from: 0, back: true });
+    expect(fullTail.code).toBeUndefined();
+    expect(JSON.stringify(fullTail.events)).toContain('Full untruncated reply!');
+    expect(JSON.stringify(fullTail.events)).not.toContain('<truncated');
+    expect(fullTail.file).not.toBe(fallbackTail.file);
   });
 
   test('Claude and Codex resolveStatus return explicit ambiguous on guesses and peers, never guessing wrong', async () => {
@@ -689,6 +710,84 @@ describe('tailTranscripts fs.watch directory wakeup & cleanup', () => {
 
     const grown = await pending;
     expect(JSON.stringify(grown[0]?.events)).toContain('Live SQLite reply');
+    expect(openWatchers).toBe(0);
+  });
+
+  test('wakes immediately on Antigravity promotion from transcript.jsonl to transcript_full.jsonl and watches .system_generated before logs exists', async () => {
+    const e = makeTempEnv();
+    const s1 = sid(91);
+    const convDir = join(e.home, '.gemini', 'antigravity', 'conversations');
+    const sysGenDir = join(e.home, '.gemini', 'antigravity', 'brain', s1, '.system_generated');
+    const logsDir = join(sysGenDir, 'logs');
+    mkdirSync(convDir, { recursive: true });
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(join(convDir, `${s1}.db`), 'placeholder');
+
+    const compactPath = join(logsDir, 'transcript.jsonl');
+    writeFileSync(compactPath, JSON.stringify({ type: 'USER_INPUT', content: 'Start prompt' }) + '\n');
+
+    const init = await tailOneTranscript(e.r, { kind: 'agy', session: s1, from: 0, back: true });
+    expect(init.events.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.stringify(init.events)).toContain('Start prompt');
+
+    let openWatchers = 0;
+    const watchedDirs: string[] = [];
+    let watchReady = Promise.withResolvers<void>();
+    const trackedWatch = ((dir: string, opts: { persistent?: boolean }, cb: (ev: string, fn: string | null) => void) => {
+      watchedDirs.push(dir);
+      const real: FSWatcher = fsWatch(dir, opts, cb);
+      openWatchers++;
+      watchReady.resolve();
+      let closed = false;
+      const origClose = real.close.bind(real);
+      real.close = () => {
+        if (!closed) {
+          closed = true;
+          openWatchers--;
+        }
+        origClose();
+      };
+      return real;
+    }) as unknown as typeof fsWatch;
+
+    // 1. While tailing compact transcript.jsonl, creating transcript_full.jsonl (without modifying transcript.jsonl)
+    // must wake fs.watch immediately well before the 5000ms waitMs deadline.
+    const startedAt = Date.now();
+    const pending = tailTranscripts(e.r, [{ kind: 'agy', session: s1, from: init.next }], 5000, { watchDir: trackedWatch });
+    await watchReady.promise;
+    const fullPath = join(logsDir, 'transcript_full.jsonl');
+    writeFileSync(
+      fullPath,
+      JSON.stringify({ type: 'USER_INPUT', content: 'Start prompt' }) +
+        '\n' +
+        JSON.stringify({ type: 'PLANNER_RESPONSE', content: 'Promoted untruncated response!' }) +
+        '\n',
+    );
+    const promoted = await pending;
+    expect(Date.now() - startedAt).toBeLessThan(1500);
+    expect(promoted[0]?.file).not.toBe(init.file);
+    expect(JSON.stringify(promoted[0]?.events)).toContain('Promoted untruncated response!');
+    expect(openWatchers).toBe(0);
+
+    // 2. When .system_generated exists without logs/, resolveWatchTargets watches .system_generated directly
+    // so creating logs/transcript_full.jsonl wakes immediately.
+    const s2 = sid(92);
+    const sysGen2 = join(e.home, '.gemini', 'antigravity', 'brain', s2, '.system_generated');
+    mkdirSync(sysGen2, { recursive: true });
+    writeFileSync(join(convDir, `${s2}.db`), 'placeholder');
+
+    watchedDirs.length = 0;
+    watchReady = Promise.withResolvers<void>();
+    const started2 = Date.now();
+    const pending2 = tailTranscripts(e.r, [{ kind: 'agy', session: s2, from: 0 }], 5000, { watchDir: trackedWatch });
+    await watchReady.promise;
+    expect(watchedDirs).toContain(realpathSync(sysGen2));
+    const logs2 = join(sysGen2, 'logs');
+    mkdirSync(logs2, { recursive: true });
+    writeFileSync(join(logs2, 'transcript_full.jsonl'), JSON.stringify({ type: 'USER_INPUT', content: 'Fresh logs dir' }) + '\n');
+    const created = await pending2;
+    expect(Date.now() - started2).toBeLessThan(1500);
+    expect(JSON.stringify(created[0]?.events)).toContain('Fresh logs dir');
     expect(openWatchers).toBe(0);
   });
 });

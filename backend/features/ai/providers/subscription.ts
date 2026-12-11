@@ -2,8 +2,12 @@
 // subscription runners (policy in ./subscription-runner.ts; wired in
 // backend/hosts/bun/ for macOS/Linux; undefined on Windows).
 import { ONE_SHOT_ISOLATIONS, oneShots, type ChatSpec } from '#shared/agents/kinds.ts';
+import type { NpmTarballPin, SubscriptionGatePin } from '#shared/artifacts/manifest.ts';
 import type { AgentIsolation, ModelInfo } from '#features/providers/types.ts';
 import type { GenerateRequest, GenerateResult } from './types.ts';
+
+/** Resolved npm tarball pin used by Claude subscription one-shot runs. */
+export type ClaudeSdkPin = Required<Pick<NpmTarballPin, 'name' | 'version' | 'file' | 'integrity' | 'entry' | 'entrySha256' | 'files'>>;
 
 /** The agents the AI assistant runs one-shot: the kinds whose chat spec has
  * a oneShot (shared/agents/kinds.ts), in the order the UIs offer them. */
@@ -53,6 +57,10 @@ export interface SubscriptionRunner {
   gateReason?(kind: string): 'opt_in_required' | 'isolation_unverified' | undefined;
   /** Binds the live `ai.allowOptInSubscriptions` reader from `aiFeature.setup()`. */
   setAllowOptIn?(fn: () => boolean): void;
+  /** Binds dynamic subscription isolation gate pins (depsFeature.effectiveSubscriptionGate). */
+  setGate?(fn: () => Readonly<Record<string, SubscriptionGatePin>>): void;
+  /** Binds dynamic Claude Agent SDK pin & optional artifact cache dirs (depsFeature.effectiveClaudeSdk). */
+  setClaudeSdkPin?(resolve: () => ClaudeSdkPin, extraSeedDirs?: () => readonly string[]): void;
   /** Tears down any warm pooled ACP worker for kind (or all kinds when omitted). */
   evictWarm?(kind?: SubscriptionKind): Promise<void>;
   /** The models kind offers, asked of its CLI with the one-shot's
@@ -94,6 +102,8 @@ export interface SubscriptionExecutionRuntime {
   /** Whether Claude's dynamically loaded Agent SDK is installed or provisionable
    * (used by probe() to report `sdk_missing` without spawning claude). */
   claudeSdkCanProvision(): Promise<boolean>;
+  /** Binds a dynamic Claude Agent SDK pin & optional extra seed/artifact cache dirs. */
+  setClaudeSdkPin?(resolve: () => ClaudeSdkPin, extraSeedDirs?: () => readonly string[]): void;
   /** Isolated one-shot model listing and text execution per adapter family.
    * For Claude, implementations ensure the pinned Agent SDK before running. */
   claude: {

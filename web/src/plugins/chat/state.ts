@@ -368,17 +368,19 @@ export function loadAgents(m: string, o: AgentsAsk = {}): Promise<void> {
   return p;
 }
 
-/** Asks machine m which agents it can start, starting its chat host to
- * ask when none serves, so that the menus offer only those (offeredKinds)
- * before the user picks one: when a workspace is made. Nothing while the
- * plugin is off. */
+/** Asks machine m which agents it can start, past the hub's cache,
+ * starting its chat host to ask when none serves, so that the menus offer
+ * only those (offeredKinds) before the user picks one: when a workspace is
+ * made (follow asks when the machine is ready). Nothing while the plugin
+ * is off. */
 export function probeAgents(m: string): Promise<void> {
   if (!isPluginOn(CHAT_PLUGIN)) return Promise.resolve();
   return loadAgents(m, { force: true, fresh: true, start: true });
 }
 
 /** The chat kinds to offer on machine m: enabled providers that it can start
- * once it said which; every enabled kind with a chat until then (an agent
+ * once it said which (follow asks when it is ready); every enabled kind with
+ * a chat until then, or when its host could not be started to ask (an agent
  * that is missing then fails its chat with not_found, which asks again). */
 export function offeredKinds(m: string): AgentKind[] {
   const values = useSettings.getState().values;
@@ -404,7 +406,9 @@ let following: (() => void) | undefined;
 /** Starts, once per page: reads the snapshot now and each time the
  * page's event channel comes back (the revs start over with a hub that
  * started again) or the plugin is turned on, and each machine's agents
- * when it is ready; all of it while the plugin is on. */
+ * when it is ready, starting its chat host to ask when none serves (it
+ * idles out), so that the menus offer only what the machine can start
+ * (offeredKinds); all of it while the plugin is on. */
 export function follow() {
   if (following) return;
   const ready = new Set<string>();
@@ -428,7 +432,7 @@ export function follow() {
       const now = on && st.status === 'ready';
       if (now && !ready.has(m)) {
         ready.add(m);
-        void loadAgents(m, { force: true });
+        void loadAgents(m, { force: true, start: true });
         if (seenNotReady.delete(m)) {
           revs.delete(m);
           reconnected = true;

@@ -74,11 +74,18 @@ export function drawnMaterial(state: MainState) {
   });
 }
 
+/** Solid opaque theme background (color.background in spec/tokens.json) for
+ * embedded WebContentsViews (browser / Web Apps / VS Code), which otherwise
+ * default to opaque white `#FFFFFF` and flash on tab switches in dark mode. */
+export function viewBackground(): string {
+  return tokens.color.background[nativeTheme.shouldUseDarkColors ? 'dark' : 'light'];
+}
+
 /** The page's background (color.background in spec/tokens.json), shown
  * before it paints; transparent over a material. */
 export function windowBackground(state: MainState): string {
   if (drawnMaterial(state)) return TRANSPARENT;
-  return tokens.color.background[nativeTheme.shouldUseDarkColors ? 'dark' : 'light'];
+  return viewBackground();
 }
 
 /** Draws the material behind a window's page, or takes it away, and the

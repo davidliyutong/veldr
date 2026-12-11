@@ -1312,4 +1312,48 @@ describe('Cloud QR pairing lifecycle', () => {
     expect(h.devices.list()).toHaveLength(1);
     expect(h.devices.list()[0]!.deviceClass).toBe('mobile');
   });
+
+  test('closes and reconnects a half-open signaling WebSocket after missed pongs', async () => {
+    const credFile = join(tempDir(), 'hub-cloud.json');
+    saveCloudCredentials(credFile, {
+      url: 'https://cloud.example.com',
+      token: 'hubtok_pong',
+      user: { id: 'u1', username: 'alice', email: null, displayName: null },
+      savedAt: Date.now(),
+    });
+    let ticketCalls = 0;
+    const h = makeHarness({
+      credentialsFile: credFile,
+      pingIntervalMs: 100,
+      reconnectBaseMs: 25,
+      fetch: async (input, init) => {
+        const u = new URL(input);
+        if (u.pathname.startsWith('/v1/hubs/') && init?.method === 'PUT') {
+          return jsonRes({ hub: { hubId: h.identity.hubId, published: true } });
+        }
+        if (u.pathname === '/v1/signal/tickets') {
+          ticketCalls++;
+          return jsonRes({ ticket: `tk_${ticketCalls}`, expiresAt: Date.now() + 60_000 }, 201);
+        }
+        return jsonRes({ ok: true });
+      },
+    });
+    await h.cloud.reconcile({ url: 'https://cloud.example.com', publish: true, locked: false, endpoints: {} });
+    await waitUntil(() => h.sockets.length === 1, 2_000, 'first signaling socket');
+    const ws1 = h.sockets[0]!;
+    ws1.open();
+    ws1.deliver({ type: 'welcome', hubId: h.identity.hubId });
+
+    // Answer the first ping with a pong -> socket stays healthy.
+    await waitUntil(() => ws1.sent.some((m) => m.type === 'ping'), 2_000, 'first ping');
+    ws1.deliver({ type: 'pong', ts: Date.now() });
+    expect(ws1.readyState).toBe(1);
+
+    // Stop answering pongs -> after 2 missed pongs, socket closes with pong_timeout and reconnects.
+    await waitUntil(() => ws1.readyState === 3 && h.sockets.length >= 2, 2_000, 'pong timeout reconnect');
+    const ws2 = h.sockets[1]!;
+    ws2.open();
+    ws2.deliver({ type: 'welcome', hubId: h.identity.hubId });
+    expect(h.cloud.status().connected).toBe(true);
+  });
 });

@@ -247,8 +247,9 @@ export class Resolver {
   }
 
   /** Locates and opens the readable transcript file for a session (for Antigravity,
-   * brain/<id>/.system_generated/logs/transcript.jsonl; for all other JSONL formats,
-   * the session's located transcript file). */
+   * brain/<id>/.system_generated/logs/transcript_full.jsonl with fallback to
+   * transcript.jsonl; for all other JSONL formats, the session's located
+   * transcript file). */
   async openTranscript(kind: string, id: string): Promise<{ fh: FileHandle; file: SessionFile }> {
     const f = this.check(kind, id);
     const driver = driverOf(f);
