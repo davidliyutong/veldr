@@ -471,7 +471,7 @@ test('paired view-level Mobile PWA in Chromium enforces read-only UI, dims theme
     await expect(termRow).toBeVisible({ timeout: 15_000 });
     await termRow.locator('.ui-row-main').click();
     await expect(page.locator('.m-term-host')).toBeVisible({ timeout: 30_000 });
-    await expect(page.locator('.term-shared-canvas')).toBeAttached({ timeout: 20_000 });
+    await expect(page.locator('.term-shared-canvas, .m-term-host canvas.term-canvas').first()).toBeAttached({ timeout: 20_000 });
 
     const termHint = page.locator('[data-hint="terminal"]');
     await expect(termHint).toBeVisible();

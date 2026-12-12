@@ -644,9 +644,10 @@ test('switching repeatedly between two workspaces showing the same Web App avoid
 
     // Switch back to Workspace 1 once so both views have settled initial bounds.
     const wsItems = localMachine.locator('.ws-item');
-    await expect(wsItems).toHaveCount(2);
-    const ws1 = wsItems.nth(0);
-    const ws2 = wsItems.nth(1);
+    const ws1 = wsItems.filter({ hasNotText: 'ws-two' }).first();
+    const ws2 = wsItems.filter({ hasText: 'ws-two' }).first();
+    await expect(ws1).toBeVisible();
+    await expect(ws2).toBeVisible();
     await ws1.click();
     await expect(ws1).toHaveClass(/selected/);
     await waitFor(

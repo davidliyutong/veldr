@@ -172,7 +172,9 @@ test('tab × closes only itself while keeping other selected tabs, and multi-sel
   expect(scopedSel.text).not.toContain('Machines');
 
   // Pointer drag starting in the preview and moving across the sidebar activates select-scoped
-  // and keeps the selection strictly inside the preview scope.
+  // and keeps the selection strictly inside the preview scope. Clear the prior Ctrl/Cmd+A
+  // selection first so Chromium starts a selection drag rather than a native text drag-and-drop.
+  await app.evaluate(() => window.getSelection()?.removeAllRanges());
   const pBox = (await preview.locator('p').first().boundingBox())!;
   const sidebarBox = (await app.locator('aside.sidebar').boundingBox())!;
   await app.mouse.move(pBox.x + 4, pBox.y + pBox.height / 2);
@@ -230,7 +232,7 @@ test('tab × closes only itself while keeping other selected tabs, and multi-sel
 test('Ports panel new row: Forward a Port validates, forwards live HTTP traffic, and cleans up on Stop', async ({ app }) => {
   const srv = await startHttpServer('ports-panel-e2e-ok');
   const panel = app.locator('.panel[data-panel="browser.forwards"]');
-  const row = panel.getByTestId(`port-row-local-${srv.port}`);
+  const row = panel.locator(`[data-testid="port-row-local-${srv.port}"][data-group="forwarded"]`);
   try {
     // Open Browser tab -> Ports popover -> Port Forwards panel.
     await app.locator('[data-new-tab-kinds]').first().click();
