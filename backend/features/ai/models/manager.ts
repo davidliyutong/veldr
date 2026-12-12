@@ -18,6 +18,7 @@ import {
   type WriteStream,
 } from 'node:fs';
 import { join } from 'node:path';
+import { DEFAULT_PART_RETENTION_MS, downloadArtifactResumable, pruneArtifactCache } from '#shared/artifacts/downloader.ts';
 import { ensurePrivateDirSync, userCacheDir } from '#shared/host/hostdirs.ts';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
@@ -85,6 +86,7 @@ interface ActiveRun {
   received: number;
   total: number;
   tmpPaths: string[];
+  partPaths: string[];
   closeStream?: () => void;
   models: readonly CatalogModel[];
   /** The models it stands for, in `active` and its events: those it
@@ -379,10 +381,11 @@ export class ModelManager {
 
     const ac = new AbortController();
     const total = models.reduce((sum, x) => sum + x.files.reduce((n, f) => n + f.sizeBytes, 0), 0);
-    const run: ActiveRun = { ac, state: 'downloading', received: 0, total, tmpPaths: [], models, ids };
+    const run: ActiveRun = { ac, state: 'downloading', received: 0, total, tmpPaths: [], partPaths: [], models, ids };
     for (const x of ids) this.active.set(x, run);
     this.emitRun(run, { state: 'downloading', received: 0, total });
 
+    void pruneArtifactCache(join(this.dir, '.tmp'), { partRetentionMs: DEFAULT_PART_RETENTION_MS, retentionMs: DEFAULT_PART_RETENTION_MS });
     void this.performDownload(run);
     return this.list().find((x) => x.id === m.id)!;
   }
@@ -490,58 +493,38 @@ export class ModelManager {
             throw new Fail('offline', 503, `model ${m.id} is unavailable offline (no verified seed matched)`);
           }
 
-          const res = await this.doFetch(f.url, { method: 'GET', signal: run.ac.signal });
-          if (!res.ok || !res.body) {
-            throw new Fail('provider_error', 502, `download failed (HTTP ${res.status})`);
-          }
-          const ws = createWriteStream(dst, { mode: 0o600 });
-          let streamErr: Error | null = null;
-          ws.on('error', (err) => {
-            streamErr = err;
-          });
-          const hash = createHash('sha256');
-          const reader = res.body.getReader();
-          run.closeStream = () => {
-            ws.destroy();
-            void reader.cancel().catch(() => {});
-          };
-          let fileBytes = 0;
           const maxAllowed = Math.max(f.sizeBytes + (16 << 20), Math.ceil(f.sizeBytes * 1.05));
+          const partPath = join(this.dir, '.tmp', `${m.id}-${m.version}-${f.filename}.part`);
+          run.partPaths.push(partPath, `${partPath}.json`);
+          const baseReceived = run.received;
 
-          try {
-            for (;;) {
-              run.ac.signal.throwIfAborted();
-              const { done, value } = await reader.read();
-              if (done) break;
-              fileBytes += value.byteLength;
-              run.received += value.byteLength;
-              if (fileBytes > maxAllowed) {
-                throw new Fail('too_large', 413, 'downloaded model exceeded pinned size limit');
-              }
-              hash.update(value);
-              await writeChunkSafe(ws, value, () => streamErr);
+          const dl = await downloadArtifactResumable({
+            url: f.url,
+            dest: dst,
+            partPath,
+            maxBytes: maxAllowed,
+            expectedSha256: f.sha256,
+            fetch: this.doFetch,
+            signal: run.ac.signal,
+            keepPartOnError: true,
+            removePartOnAbort: true,
+            fileMode: 0o600,
+            dirMode: 0o700,
+            onProgress: (fileRecv) => {
+              run.received = baseReceived + fileRecv;
               const now = Date.now();
               if (now - lastEmit >= 250 && this.owns(run)) {
                 lastEmit = now;
                 this.emitRun(run, { state: 'downloading', received: run.received, total: run.total });
               }
-            }
-            await finishStreamSafe(ws, () => streamErr);
-            if (process.platform !== 'win32') chmodSync(dst, 0o600);
-          } catch (e) {
-            ws.destroy();
-            await reader.cancel().catch(() => {});
-            throw e;
-          } finally {
-            run.closeStream = undefined;
-          }
-
-          run.state = 'verifying';
-          if (this.owns(run)) this.emitRun(run, { state: 'verifying', received: run.received, total: run.total });
-          const digest = hash.digest('hex');
-          if (digest !== f.sha256) {
-            throw new Fail('checksum_mismatch', 502, `SHA-256 mismatch for ${f.filename}`);
-          }
+            },
+            onVerifying: (fileRecv) => {
+              run.received = baseReceived + fileRecv;
+              run.state = 'verifying';
+              if (this.owns(run)) this.emitRun(run, { state: 'verifying', received: run.received, total: run.total });
+            },
+          });
+          run.received = baseReceived + dl.bytes;
           fileMap[f.key] = f.filename;
         }
         staged.push({ m, stageDir, files: fileMap });
@@ -662,7 +645,7 @@ export class ModelManager {
     run.ac.abort();
     run.closeStream?.();
     run.closeStream = undefined;
-    this.cleanupTmp(run.tmpPaths);
+    this.cleanupTmp([...run.tmpPaths, ...run.partPaths]);
     this.emitRun(run, { state: 'not_installed' });
     return true;
   }

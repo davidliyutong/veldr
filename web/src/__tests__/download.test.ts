@@ -636,4 +636,58 @@ describe('downloads in the status bar’s transfers', () => {
     act(() => tasks()[1].querySelector<HTMLButtonElement>('[data-action="cancel"]')!.click());
     expect(sent.at(-1)).toEqual({ t: 'download.cancel', id: id(clicked[1]) });
   });
+
+  it('keeps interrupted single-file downloads resumable through Electron downloads.resume() and falls back if not resumable', async () => {
+    const resumed: string[] = [];
+    let resumeResult: 'resumed' | 'not_resumable' = 'resumed';
+    shell = {
+      downloads: {
+        saved: async () => [],
+        reveal: async () => 'unknown',
+        open: async () => 'unknown',
+        resume: async (x: string) => {
+          resumed.push(x);
+          return resumeResult;
+        },
+      },
+    };
+    download.startDownload('gpu', ['/srv/huge.iso']);
+    const dl = id(clicked[0]);
+    download.downloadEvent({ id: dl, state: 'running', sent: 4000, total: 10_000, name: 'huge.iso' });
+    download.downloadEvent({ id: dl, state: 'interrupted', sent: 4000, total: 10_000, name: 'huge.iso', error: 'interrupted' });
+    expect(active()).toMatchObject([{ id: dl, status: 'interrupted', sent: 4000, size: 10_000 }]);
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    root = renderPanel(host);
+    const resumeBtn = popover().querySelector<HTMLButtonElement>('[data-download-resume]')!;
+    expect(resumeBtn).not.toBeNull();
+
+    // Clicking Resume calls desktop downloads.resume(id) without creating a brand-new <a> download.
+    const clickedBefore = clicked.length;
+    await act(async () => resumeBtn.click());
+    await flush();
+    expect(resumed).toEqual([dl]);
+    expect(clicked.length).toBe(clickedBefore);
+    expect(active()).toMatchObject([{ id: dl, status: 'downloading', sent: 4000 }]);
+
+    // Progress resumes to completion on the same entry.
+    act(() => download.downloadEvent({ id: dl, state: 'done', sent: 10_000, total: 10_000, name: 'huge.iso' }));
+    expect(active()).toEqual([]);
+    expect(history()[0]).toMatchObject({ id: dl, status: 'done', sent: 10_000 });
+
+    // If Electron reports not_resumable, resumeDownload falls back cleanly to starting a fresh download.
+    resumeResult = 'not_resumable';
+    act(() => {
+      download.startDownload('gpu', ['/srv/fallback.iso']);
+    });
+    const dl2 = id(clicked.at(-1)!);
+    act(() => download.downloadEvent({ id: dl2, state: 'interrupted', sent: 1000, total: 5000, name: 'fallback.iso' }));
+    await act(async () => {
+      await download.resumeDownload(active()[0]);
+    });
+    expect(resumed).toEqual([dl, dl2]);
+    expect(clicked.length).toBe(clickedBefore + 2);
+    expect(id(clicked.at(-1)!)).not.toBe(dl2);
+  });
 });

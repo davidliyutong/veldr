@@ -18,6 +18,7 @@ import { refusal } from '#machine/dispatch.ts';
 import { defineMachine, type ActionContext, type ActionStream } from '#machine/feature.ts';
 import { Guard, codeOf, errCode, holds, within } from '#machine/guard.ts';
 import { renameNoReplace } from '#machine/sys/fs.ts';
+import { LeasedUploadStore } from '#machine/uploads.ts';
 import { MAX_UPLOAD, MAX_WRITE, filesProtocol, watchCommand, type Entry, type FindResult, type Result, type Usage } from './protocol.ts';
 import { Revealer, revealCommand } from './machine/reveal.ts';
 import {
@@ -203,6 +204,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
     const guardOf = (ctx: ActionContext) => new Guard({ home: ctx.home, base: ctx.base, expand: ctx.expand });
     // Shared by every watch stream of the agent (machine/watch.ts).
     const dirWatches = new DirWatches(o.watch);
+    const uploadStore = env.uploads ?? new LeasedUploadStore({ hostDir: env.host, baseDir: env.base, logger: env.logger });
 
     /** Runs f on every path: the paths it made, and the codes of those it
      * failed on. One path that fails alone fails the action. */
@@ -454,34 +456,61 @@ export const filesMachine = (o: FilesOptions = {}) =>
           // A free name (path, else name-1.ext…), or with replace written
           // there (through a link its target: atomically swapped in place for
           // single-link files, or rewritten in place for hard-linked /
-          // read-only-dir files). Streamed directly into a 0600 temp file
-          // beside the target so one cut short leaves nothing behind and large
-          // uploads avoid 2x staging copies.
+          // read-only-dir files). Delegated to the unified LeasedUploadStore so
+          // leased uploads survive disconnects and node restarts, and earlyReply
+          // hubs stop streaming immediately on ENOSPC.
           const g = guardOf(ctx);
           let abs = g.resolve(p.path);
-          if (p.replace) {
+          const replace = p.mode ? p.mode === 'overwrite' : Boolean(p.replace);
+          if (replace) {
             abs = g.resolve(await target(abs));
             await checkUploadReplaceTarget(abs);
           }
-          s.stream.growWindow?.(BULK_STREAM_WINDOW);
-          await s.reply();
+          let replied = false;
           let e: Entry;
           try {
             e = await uploadFile({
               base: ctx.base,
               pending: ctx.host,
+              store: ctx.uploads ?? uploadStore,
               path: abs,
               chunks: new ChunkReader(s.reader),
               limit: maxUpload,
               replace: p.replace,
+              mode: p.mode,
+              mtimeMs: p.mtimeMs,
+              uploadId: p.uploadId,
+              offset: p.offset,
+              totalBytes: p.totalBytes,
+              sourceFingerprint: p.sourceFingerprint,
+              earlyReply: p.earlyReply,
+              onReady: async (lease) => {
+                s.stream.growWindow?.(BULK_STREAM_WINDOW);
+                await s.reply(lease ? { upload: lease } : undefined);
+                replied = true;
+              },
               rename,
               fill,
               checkDir: (p2) => void g.resolve(p2),
             });
           } catch (err) {
-            return answer(s, saveErr(err));
+            const fail = saveErr(err);
+            if (!replied) throw fail;
+            return answer(s, fail).catch(() => {});
           }
           return answer(s, { paths: [e.path], entry: e });
+        },
+
+        uploadQuery: async (p, ctx) => {
+          const store = ctx.uploads ?? uploadStore;
+          const lease = await store.query(p.uploadId, ctx.host);
+          return { lease };
+        },
+
+        uploadAbort: async (p, ctx) => {
+          const store = ctx.uploads ?? uploadStore;
+          const removed = await store.abort(p.uploadId, ctx.host);
+          return { removed };
         },
 
         watch: async (_p, ctx, s) => {

@@ -39,7 +39,7 @@ export async function confirmCancel(name: string, cancel: () => void): Promise<v
   if (ok) cancel();
 }
 
-const icons: Record<string, LucideIcon> = { done: CircleCheck, failed: CircleAlert, cancelled: Ban };
+const icons: Record<string, LucideIcon> = { done: CircleCheck, failed: CircleAlert, interrupted: CircleAlert, cancelled: Ban };
 
 export interface RowProps {
   status: string;
@@ -60,7 +60,7 @@ export const FINISHED = new Set(['done', 'failed', 'cancelled']);
  * ended (a running one's own row is its TaskProgress). */
 export function TransferRow(p: RowProps) {
   const finished = FINISHED.has(p.status);
-  const Icon = (finished && icons[p.status]) || p.icon;
+  const Icon = icons[p.status] ?? p.icon;
   return (
     <div className={`transfer ${p.status}`} data-transfer={p.status}>
       <Icon className="transfer-icon" aria-hidden />

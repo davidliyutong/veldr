@@ -291,13 +291,13 @@ On the hub's host:
 
 On machines (the node's housekeeping runs at its start and daily):
 
-- **Machine builds** (`~/.veldr/agent/<build>/`): put in place only with the expected SHA-256; removed unused for 14 days (a running node touches its own); an interrupted install's files after an hour.
+- **Machine builds** (`~/.veldr/agent/<build>/`): put in place only with the expected SHA-256; removed unused for 14 days (a running node touches its own); scratch `.upload.*` files after an hour; content-addressed resumable build partials (`.partial.<sha256>`) after 24 hours, and stale `.partial.<sha256>.lock` directories once their holder exits or after 30 minutes.
 - **A host's directory** (`<data>/hosts/<host>/`): touched by each node; another host's loses all but its executables after 30 days unused and goes whole after 180. Its executables (`pty-holder`, the QUIC helper, `hc/herdr-core`) are replaced by the next build's; running programs keep the file they started from.
 - **The terminal core's database** (`<data>/termcore-<host id>.db`): finished terminals' records go a day after they finished; another host's database after 180 days unused, since its `pty-holder`s may run on without a node. herdr-core's state (`~/.local/state/herdr-core/`) stays until the user removes it.
 - **code-server** (`~/.veldr/code-server/`): versions unused for 14 days; logs after 7 days; an interrupted install after a day.
 - **Agent SDK** (`<data>/claude-agent-sdk/<version>/`): unused for 14 days.
 - **Program windows' files** (Xvfb packages in the host directory, `~/.veldr/video/`, `~/.veldr/gpupick/`, `<data>/gui/`): unused for 14 days. Display and code-server logs are replaced at each start and cut at 1 MiB.
-- **Uploads**: a temporary file beside its target goes when the upload ends, and one a node that ended left (noted in `<data>/hosts/<host>/pending/`) at the next node's housekeeping; the fallback `<data>/staging/` and pasted files in `<data>/uploads/` after 7 days. Dropped files and the Trash are the user's.
+- **Uploads**: an unleased temporary file beside its target goes when the upload ends or when its writer exits; a leased resumable upload (noted in `<data>/hosts/<host>/pending/` with `uploadId` and `leaseUntil`) survives disconnects and node idle exits for 24 hours up to 32 GiB total staged bytes per host (oldest leases evicted first when over quota) and is removed at once on explicit cancel (`DELETE .../uploads/:uploadId`); the fallback `<data>/staging/` and pasted files in `<data>/uploads/` go after 7 days. Dropped files and the Trash are the user's.
 - **Commands** (`<data>/bin/`): rewritten at each node's start; the user's shell startup files are never written.
 - **Machine database** (`<data>/machine-<host>.db`): terminal history within the `history.*` settings, removed with its terminal or when capture is turned off ([36](features/36-terminal-history.md)); AI usage cost records after 90 days.
 - **Chat journal** (`<data>/chat-<host>.db`): within the `chat.max*` settings; closed chats after `chat.retentionDays`, a deleted chat at once. The agents' own session files are never touched.
@@ -308,9 +308,9 @@ On machines (the node's housekeeping runs at its start and daily):
 
 On the hub's host:
 
-- **Caches** (`~/.veldr/cache/` with the machines' builds and the Agent SDK, `<data>/artifacts/`): unused for 14 days.
+- **Caches** (`~/.veldr/cache/` with the machines' builds and the Agent SDK, `<data>/artifacts/`): unused artifacts go after 14 days; incomplete resumable `.part` and `.part.json` files go after 24 hours.
 - **Hub database** (`hub-<host>.db`): the vault's access log keeps the last 1000 releases and 500 other records; the AI review cache 30 days and 1 GiB; dictation habits 20 per user and 30 days; agent collaboration's messages and ended sessions 7 days; pending pair requests 24 hours; each user's hidden agent sessions 500 per user (the oldest are listed again), until shown again or their machine is removed; the managed config's list of versions until an administrator removes one (its commit stays in the repository); users, grants, paired devices, whiteboards and providers' model lists until removed or replaced.
-- **Local AI models and runtime** (`veldr/models/`, `veldr/ai-runtime/` in the user cache directory): the active version stays until removed in the settings, and superseded versions are pruned once a newer one activates; never on machines.
+- **Local AI models and runtime** (`veldr/models/`, `veldr/ai-runtime/` in the user cache directory): the active version stays until removed in the settings, and superseded versions are pruned once a newer one activates; incomplete resumable `.part` / `.part.json` files in `.tmp/` are pruned after 24 hours and deleted immediately on explicit cancellation; never on machines.
 - **Audit logs**: the desktop app's `audit.log` rotated at 5 MiB with one earlier file; `--audit-log` grows until you rotate it.
 - **Identity and credentials** (`hub-identity.json`; `hub-wss.json`, certified again with the same key before it expires; `hub-cloud.json`, removed on sign-out or when the Cloud URL changes): until removed.
 - **The desktop app's profile**: the favicon and Web App icon caches and the download records are bounded, the oldest dropped first; remote forwards go when stopped or with their hub; a deleted browser profile's or removed hub's storage goes at once or at the next start.

@@ -1,7 +1,18 @@
 // The transfers through a hub whose machine's agent serves the real file
 // system (testdata/agent.ts), behind Bun.serve: what a browser gets.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  truncateSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
@@ -167,13 +178,35 @@ describe('file', () => {
     // The editor reads the size of a file before it loads it.
     expect(res.headers.get('Content-Length')).toBe('5');
     const etag = res.headers.get('ETag')!;
-    expect(etag).toMatch(/^W\/"5-[0-9a-f]+"$/);
+    expect(etag).toMatch(/^"[0-9a-f]+-5-[0-9a-f]+"$/);
     expect(res.headers.get('Accept-Ranges')).toBe('bytes');
     expect(res.headers.get('Content-Security-Policy')).toContain('sandbox');
     expect(res.headers.get('Content-Disposition')).toBeNull();
 
     res = await file(at('proj/a.txt'), { headers: { Range: 'bytes=1-2' } });
     expect([res.status, res.headers.get('Content-Range'), await res.text()]).toEqual([206, 'bytes 1-2/5', 'lp']);
+    // Matching strong ETag in If-Range honors Range with 206.
+    res = await file(at('proj/a.txt'), { headers: { Range: 'bytes=2-4', 'If-Range': etag } });
+    expect([res.status, res.headers.get('Content-Range'), await res.text()]).toEqual([206, 'bytes 2-4/5', 'pha']);
+    // Weak ETag in If-Range MUST NOT match (RFC 9110 §13.1.5): falls back to full 200 OK.
+    res = await file(at('proj/a.txt'), { headers: { Range: 'bytes=2-4', 'If-Range': `W/${etag}` } });
+    expect([res.status, res.headers.get('Content-Range'), await res.text()]).toEqual([200, null, 'alpha']);
+    // Same-size in-place modification with stale If-Range falls back safely to full 200 OK with new bytes.
+    const mutablePath = join(dir, 'mutable.txt');
+    writeFileSync(mutablePath, 'AAAAA');
+    const t0 = new Date(1_700_000_000_000);
+    utimesSync(mutablePath, t0, t0);
+    const oldEtag = (await file(at('mutable.txt'), { method: 'HEAD' })).headers.get('ETag')!;
+    writeFileSync(mutablePath, 'BBBBB');
+    const t1 = new Date(1_700_000_060_000);
+    utimesSync(mutablePath, t1, t1);
+    res = await file(at('mutable.txt'), { headers: { Range: 'bytes=2-4', 'If-Range': oldEtag } });
+    expect([res.status, res.headers.get('Content-Range'), await res.text()]).toEqual([200, null, 'BBBBB']);
+    // Matching new strong ETag resumes with 206.
+    const newEtag = res.headers.get('ETag')!;
+    expect(newEtag).not.toBe(oldEtag);
+    res = await file(at('mutable.txt'), { headers: { Range: 'bytes=2-4', 'If-Range': newEtag } });
+    expect([res.status, res.headers.get('Content-Range'), await res.text()]).toEqual([206, 'bytes 2-4/5', 'BBB']);
     res = await file(at('proj/a.txt'), { headers: { 'If-None-Match': etag } });
     expect(res.status).toBe(304);
     res = await file(at('proj/a.txt'), {}, '&download=1');
@@ -589,4 +622,106 @@ describe('downloads panel', () => {
       rmSync(twoDir, { recursive: true, force: true });
     }
   }, 15_000);
+
+  test('multi-request resumable download reports interrupted then cumulative progress to done, and cancel refuses resume', async () => {
+    const page = testPage(fc.tc.hub);
+    try {
+      const id = 'resume-dl-000001';
+      page.send({ t: 'download.watch', ids: [id] });
+      expect((await page.next(id)).state).toBe('unknown');
+
+      // First segment stops at byte 2 of 5 (partial Range -> interrupted, keeping watch token).
+      const part1 = await get(id, [at('proj/a.txt')], { headers: { Range: 'bytes=0-1' } });
+      expect([part1.status, await part1.text()]).toEqual([206, 'al']);
+      const etag = part1.headers.get('ETag')!;
+      await waitFor('interrupted event', () => page.events(id).some((e) => e.state === 'interrupted'));
+      const ev1 = page.events(id).find((e) => e.state === 'interrupted');
+      expect(ev1).toMatchObject({ state: 'interrupted', sent: 2, total: 5, name: 'a.txt' });
+
+      // Resumed segment with matching strong If-Range completes bytes 2..4 -> done with sent: 5.
+      const part2 = await get(id, [at('proj/a.txt')], { headers: { Range: 'bytes=2-', 'If-Range': etag } });
+      expect([part2.status, await part2.text()]).toEqual([206, 'pha']);
+      await waitFor('done event', () => page.events(id).some((e) => e.state === 'done'));
+      const evDone = page.events(id).find((e) => e.state === 'done');
+      expect(evDone).toEqual({ t: 'download', id, state: 'done', sent: 5, total: 5, name: 'a.txt' });
+
+      // Cancelling an interrupted download transitions it to cancelled and refuses subsequent GET with 410.
+      const id2 = 'resume-dl-000002';
+      page.send({ t: 'download.watch', ids: [id2] });
+      expect((await page.next(id2)).state).toBe('unknown');
+      const seg = await get(id2, [at('proj/a.txt')], { headers: { Range: 'bytes=0-1' } });
+      expect([seg.status, await seg.text()]).toEqual([206, 'al']);
+      await waitFor('second interrupted', () => page.events(id2).some((e) => e.state === 'interrupted'));
+      page.send({ t: 'download.cancel', id: id2 });
+      await waitFor('cancelled after interrupt', () => page.events(id2).some((e) => e.state === 'cancelled'));
+      const refused = await get(id2, [at('proj/a.txt')], { headers: { Range: 'bytes=2-' } });
+      expect(refused.status).toBe(410);
+    } finally {
+      page.close();
+    }
+  });
+
+  test('leased upload query, resume and explicit abort routes work end-to-end', async () => {
+    const into = join(dir, 'leased-http');
+    mkdirSync(into, { recursive: true });
+    const uploadId = 'http-lease-000001';
+    const payload = Buffer.from('0123456789abcdefghij');
+
+    // Cut first upload at 10 bytes using raw TCP socket.
+    const port = Number(new URL(fc.url).port);
+    const s = connect(port, '127.0.0.1');
+    s.on('error', () => {});
+    const pathParam = encodeURIComponent(`${REMOTE}/leased-http`);
+    s.write(
+      `POST /api/m/local/upload?name=resumed.bin&dir=${pathParam} HTTP/1.1\r\n` +
+        `Host: 127.0.0.1:${port}\r\n` +
+        `X-Upload-Id: ${uploadId}\r\n` +
+        `X-Upload-Total: ${payload.length}\r\n` +
+        `X-Upload-Fingerprint: fp-http-1\r\n` +
+        `Content-Length: ${payload.length}\r\n\r\n`,
+    );
+    s.write(payload.subarray(0, 10));
+    await waitFor('partial temp written to 10 bytes', () => {
+      const f = readdirSync(into).find((n) => n.startsWith(`.${SLUG}-upload-`));
+      return !!f && readFileSync(join(into, f)).length === 10;
+    });
+    s.destroy();
+
+    const qRes = await fetch(`${fc.url}/api/m/local/uploads/${uploadId}`);
+    expect(qRes.status).toBe(200);
+    const lease = (await qRes.json()) as { uploadId: string; offset: number; totalBytes: number };
+    expect(lease).toMatchObject({ uploadId, offset: 10, totalBytes: payload.length });
+
+    // Resume the remaining 10 bytes.
+    const rRes = await fetch(
+      `${fc.url}/api/m/local/upload?name=resumed.bin&dir=${pathParam}&uploadId=${uploadId}&offset=10&totalBytes=${payload.length}&fingerprint=fp-http-1`,
+      { method: 'POST', body: payload.subarray(10) },
+    );
+    expect(rRes.status).toBe(200);
+    const done = (await rRes.json()) as { path: string; size: number };
+    expect([done.path, done.size]).toEqual([`${REMOTE}/leased-http/resumed.bin`, payload.length]);
+    expect(readFileSync(join(into, 'resumed.bin'), 'utf8')).toBe(payload.toString('utf8'));
+
+    // Explicit DELETE /uploads/:uploadId aborts and deletes an active/staged partial upload.
+    const abortId = 'http-lease-abort2';
+    const s2 = connect(port, '127.0.0.1');
+    s2.on('error', () => {});
+    s2.write(
+      `POST /api/m/local/upload?name=aborted.bin&dir=${pathParam} HTTP/1.1\r\n` +
+        `Host: 127.0.0.1:${port}\r\n` +
+        `X-Upload-Id: ${abortId}\r\n` +
+        `X-Upload-Total: ${payload.length}\r\n` +
+        `Content-Length: ${payload.length}\r\n\r\n`,
+    );
+    s2.write(payload.subarray(0, 6));
+    await waitFor('abort temp written to 6 bytes', () => {
+      const f = readdirSync(into).find((n) => n.startsWith(`.${SLUG}-upload-`));
+      return !!f && readFileSync(join(into, f)).length === 6;
+    });
+    s2.destroy();
+    const del = await fetch(`${fc.url}/api/m/local/uploads/${abortId}`, { method: 'DELETE' });
+    expect(del.status).toBe(200);
+    expect((await fetch(`${fc.url}/api/m/local/uploads/${abortId}`)).status).toBe(404);
+    expect(existsSync(join(into, 'aborted.bin'))).toBe(false);
+  });
 });

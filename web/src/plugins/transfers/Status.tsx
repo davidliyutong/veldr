@@ -81,7 +81,8 @@ export function TransfersStatusItem() {
   const [keyboard, setKeyboard] = useState(false);
   const [, tick] = useState(0);
 
-  const running = upActive.length + downActive.length;
+  const downRunning = downActive.filter((x) => x.status !== 'interrupted');
+  const running = upActive.length + downRunning.length;
   const now = Date.now();
   const finished = [...upHistory, ...downHistory];
   const failed = finished.filter((x) => x.status === 'failed' && (x.ended ?? 0) > seenAt).length;
@@ -190,7 +191,7 @@ export function TransfersList() {
     ...upHistory.map((x): Entry => ({ kind: 'upload', x })),
     ...downHistory.map((x): Entry => ({ kind: 'download', x })),
   ].sort((a, b) => (b.x.ended ?? 0) - (a.x.ended ?? 0));
-  const running = new Set(active.map(keyOf));
+  const running = new Set(active.filter((e) => e.x.status !== 'interrupted').map(keyOf));
   const items = [...active, ...history];
   const cancellable = active.filter((e) => withSection(e, (s, x) => s.cancellable(x)));
   const canCancelAll = cancellable.length > 1;

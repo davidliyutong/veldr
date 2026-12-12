@@ -52,6 +52,8 @@ import type { Session } from './session.ts';
 import {
   BUILDS_SCRIPT,
   DownloadFailures,
+  INSTALL_EXIT_LOCK_BUSY,
+  INSTALL_EXIT_NO_SPACE,
   PROBE_SCRIPT,
   checkRuntimeRuns,
   counted,
@@ -59,7 +61,9 @@ import {
   installScript,
   parseBuilds,
   parseProbe,
+  runResumableUpload,
   setMachineDownloadLimit,
+  setUploadTimeouts,
   type Installs,
   type SSHOptions,
 } from './ssh.ts';
@@ -810,19 +814,208 @@ s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
     }
   }, 60_000);
 
-  test('an upload that breaks off (the connection went) leaves no partial file', async () => {
-    const dir = join(work, 'interrupted');
-    const sh = spawn('/bin/sh', ['-c', installScript({ dir, name: HUB_BIN, exe: 'f'.repeat(64) })], {
-      detached: true,
-      stdio: ['pipe', 'ignore', 'ignore'],
+  test('an interrupted resumable upload at 80% preserves .partial.<sha256> and second attempt sends only remaining 20%', async () => {
+    const dir = mkdtempSync(join(work, 'resume-upload-'));
+    const payload = archive;
+    const payloadSha = sha256(payload);
+    const exeSha = sha256(exe);
+    const script = installScript({
+      dir,
+      name: HUB_BIN,
+      exe: exeSha,
+      archive: { digest: payloadSha, member: archiveMember(key) },
+      resume: { sha256: payloadSha, size: payload.length },
     });
-    sh.stdin!.write(gzipSync(Buffer.alloc(8 << 20, 7)).subarray(0, 4096));
-    await new Promise((r) => setTimeout(r, 300));
-    expect(readdirSync(dir).filter((n) => n.startsWith('.upload.'))).toHaveLength(1);
-    const exited = new Promise((r) => sh.once('exit', r));
-    // The input ends, as when the connection goes.
-    sh.stdin!.end();
-    await exited;
-    expect(readdirSync(dir)).toEqual([]);
+
+    // Attempt 1: send 80% then EOF (disconnect).
+    const cut = Math.floor(payload.length * 0.8);
+    const sh1 = spawn('/bin/sh', ['-c', script], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let out1 = '';
+    const gotOff1 = new Promise<number>((resolve) => {
+      sh1.stdout!.setEncoding('utf8').on('data', (c: string) => {
+        out1 += c;
+        const m = /@offset=(\d+)/.exec(out1);
+        if (m) resolve(Number(m[1]));
+      });
+    });
+    expect(await gotOff1).toBe(0);
+    sh1.stdin!.end(payload.subarray(0, cut));
+    const code1 = await new Promise<number | null>((r) => sh1.once('close', r));
+    expect(code1).toBe(1);
+
+    // Partial file preserved at 80%; lock released; final binary not yet present.
+    const partialPath = join(dir, `.partial.${payloadSha}`);
+    expect(existsSync(partialPath)).toBe(true);
+    expect(readFileSync(partialPath).length).toBe(cut);
+    expect(existsSync(`${partialPath}.lock`)).toBe(false);
+    expect(existsSync(join(dir, HUB_BIN))).toBe(false);
+
+    // Attempt 2 via runResumableUpload: observes @offset=80%, sends only remaining 20%, installs & deletes .partial.
+    const progress: number[] = [];
+    const res2 = await runResumableUpload(options(build()), script, payload, {
+      spawnCmd: { file: '/bin/sh', args: ['-c', script] },
+      onProgress: (sent) => progress.push(sent),
+    });
+    expect(res2.offset).toBe(cut);
+    expect(res2.stdout).toContain(`@sha256=${exeSha}`);
+    expect(progress[0]).toBe(cut);
+    expect(existsSync(partialPath)).toBe(false);
+    expect(readFileSync(join(dir, HUB_BIN)).equals(exe)).toBe(true);
   });
+
+  test('corrupt .partial.<sha256> prefix auto-heals once full size is reached', async () => {
+    const dir = mkdtempSync(join(work, 'corrupt-heal-'));
+    const payload = archive;
+    const payloadSha = sha256(payload);
+    const exeSha = sha256(exe);
+    const partialPath = join(dir, `.partial.${payloadSha}`);
+    const cut = Math.floor(payload.length * 0.5);
+    writeFileSync(partialPath, Buffer.alloc(cut, 0xaa), { mode: 0o600 });
+
+    const script = installScript({
+      dir,
+      name: HUB_BIN,
+      exe: exeSha,
+      archive: { digest: payloadSha, member: archiveMember(key) },
+      resume: { sha256: payloadSha, size: payload.length },
+    });
+
+    // First attempt appends remaining bytes, detects SHA-256 mismatch, deletes corrupt .partial, exits 3.
+    let err: (Error & { exitCode?: number; offset?: number }) | undefined;
+    try {
+      await runResumableUpload(options(build()), script, payload, {
+        spawnCmd: { file: '/bin/sh', args: ['-c', script] },
+      });
+    } catch (e) {
+      err = e as Error & { exitCode?: number; offset?: number };
+    }
+    expect(err?.exitCode).toBe(3);
+    expect(err?.offset).toBe(cut);
+    expect(existsSync(partialPath)).toBe(false);
+
+    // Next attempt sees @offset=0 and succeeds cleanly.
+    const ok = await runResumableUpload(options(build()), script, payload, {
+      spawnCmd: { file: '/bin/sh', args: ['-c', script] },
+    });
+    expect(ok.offset).toBe(0);
+    expect(ok.stdout).toContain(`@sha256=${exeSha}`);
+    expect(readFileSync(join(dir, HUB_BIN)).equals(exe)).toBe(true);
+  });
+
+  test('exit 5 (no_space) stops immediately without upload fallback or DownloadFailures entry, while exit 4 still records and falls back', async () => {
+    reset();
+    const noSpaceCurl = join(work, 'curl-nospace');
+    writeFileSync(noSpaceCurl, '#!/bin/sh\necho "curl: (23) Failed writing body: No space left on device" >&2\nexit 23\n', {
+      mode: 0o755,
+    });
+    const failures = new DownloadFailures();
+    machine(tools({ curl: noSpaceCurl }));
+    const b1 = build();
+    const e1 = await dialSSH(options(b1, { downloadFailures: failures })).then(
+      () => new Error('dialed'),
+      (x: unknown) => x as Error,
+    );
+    expect(deployCode(e1)).toBe('no_space');
+    expect(b1.loads).toBe(0);
+    expect(failures.recent('box')).toBe(false);
+
+    // A machine lacking curl and wget (exit 4) still falls back to hub upload, records in DownloadFailures, and is NOT no_space.
+    const failures2 = new DownloadFailures();
+    const home2 = machine(tools());
+    const b2 = build();
+    const { session } = await dialSSH(options(b2, { downloadFailures: failures2 }));
+    try {
+      expect((await session.request({ op: Op.Hello })).ok).toBe(true);
+      expect(b2.loads).toBe(1);
+      expect(failures2.recent('box')).toBe(true);
+      expect(readFileSync(join(installed(home2), HUB_BIN)).equals(exe)).toBe(true);
+    } finally {
+      session.close();
+    }
+  }, 60_000);
+
+  test('concurrent installs on the same .partial.<sha256> serialize via lock (exit 6) and reclaim stale locks', async () => {
+    const dir = mkdtempSync(join(work, 'concurrent-lock-'));
+    const payload = archive;
+    const payloadSha = sha256(payload);
+    const exeSha = sha256(exe);
+    const partialPath = join(dir, `.partial.${payloadSha}`);
+    const script = installScript({
+      dir,
+      name: HUB_BIN,
+      exe: exeSha,
+      archive: { digest: payloadSha, member: archiveMember(key) },
+      resume: { sha256: payloadSha, size: payload.length },
+    });
+
+    // Holder 1 acquires lock and pauses after @offset=0 before receiving bytes.
+    const sh1 = spawn('/bin/sh', ['-c', script], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let out1 = '';
+    await new Promise<void>((resolve) => {
+      sh1.stdout!.setEncoding('utf8').on('data', (c: string) => {
+        out1 += c;
+        if (out1.includes('@offset=0')) resolve();
+      });
+    });
+    sh1.stdin!.write(payload.subarray(0, Math.floor(payload.length / 2)));
+
+    // Contender 2 runs concurrently while sh1 holds the lock: must exit 6 without deleting .partial.
+    const sh2 = spawn('/bin/sh', ['-c', script], { stdio: ['pipe', 'pipe', 'pipe'] });
+    sh2.stdin!.end();
+    const code2 = await new Promise<number | null>((r) => sh2.once('close', r));
+    expect(code2).toBe(INSTALL_EXIT_LOCK_BUSY);
+    expect(existsSync(`${partialPath}.lock`)).toBe(true);
+
+    // Finish holder 1 -> succeeds and releases lock.
+    sh1.stdin!.end(payload.subarray(Math.floor(payload.length / 2)));
+    const code1 = await new Promise<number | null>((r) => sh1.once('close', r));
+    expect(code1).toBe(0);
+    expect(out1).toContain(`@sha256=${exeSha}`);
+    expect(existsSync(`${partialPath}.lock`)).toBe(false);
+    expect(readFileSync(join(dir, HUB_BIN)).equals(exe)).toBe(true);
+
+    // Stale lock (dead PID) is reclaimed cleanly on a fresh directory.
+    const dirStale = mkdtempSync(join(work, 'stale-lock-'));
+    const staleLock = join(dirStale, `.partial.${payloadSha}.lock`);
+    mkdirSync(staleLock, { recursive: true });
+    writeFileSync(join(staleLock, 'pid'), '999999999\n');
+    const scriptStale = installScript({
+      dir: dirStale,
+      name: HUB_BIN,
+      exe: exeSha,
+      archive: { digest: payloadSha, member: archiveMember(key) },
+      resume: { sha256: payloadSha, size: payload.length },
+    });
+    setUploadTimeouts(60_000, 4 * 60 * 60_000, [50, 100]);
+    try {
+      const ok = await runResumableUpload(options(build()), scriptStale, payload, {
+        spawnCmd: { file: '/bin/sh', args: ['-c', scriptStale] },
+      });
+      expect(ok.stdout).toContain(`@sha256=${exeSha}`);
+      expect(existsSync(staleLock)).toBe(false);
+      expect(readFileSync(join(dirStale, HUB_BIN)).equals(exe)).toBe(true);
+    } finally {
+      setUploadTimeouts(60_000);
+    }
+  });
+});
+
+test('installScript emits content-addressed .partial.<sha256>, atomic lock, @offset handshake, and exit 5/6 codes', () => {
+  const sha = 'a'.repeat(64);
+  const exeSha = 'b'.repeat(64);
+  const uploadSh = installScript({
+    dir: '/tmp/b',
+    name: HUB_BIN,
+    exe: exeSha,
+    archive: { digest: sha, member: archiveMember(key) },
+    resume: { sha256: sha, size: 12345 },
+  });
+  expect(uploadSh).toContain(`.partial.${sha}`);
+  expect(uploadSh).toContain('acquire_lock "$p"');
+  expect(uploadSh).toContain('echo "@offset=$off"');
+  expect(uploadSh).toContain(`exit ${INSTALL_EXIT_NO_SPACE}`);
+  expect(uploadSh).toContain(`exit ${INSTALL_EXIT_LOCK_BUSY}`);
+  // EXIT trap must never delete $p (incomplete .partial.<sha>).
+  const trapLine = uploadSh.split('\n').find((l) => l.startsWith('trap '))!;
+  expect(trapLine).not.toContain('"$p"');
 });

@@ -6,7 +6,7 @@
 // and on the hub's own machine shows it in the system's file manager. See
 // transfers.ts.
 
-import { ArrowUpFromLine, Copy, Eye, FilePen, FolderSearch, X } from 'lucide-react';
+import { ArrowUpFromLine, Copy, Eye, FilePen, FolderSearch, Play, X } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { actions } from '../../actions';
 import { t } from '../../i18n';
@@ -19,9 +19,11 @@ import {
   cancelAllUploads,
   cancelUpload,
   cancellable,
+  canResumeUpload,
   clearUploadHistory,
   forgetUpload,
   restoreUploadHistory,
+  resumeUpload,
   type Transfer,
 } from '../../transfers';
 import { duration } from '../../ui/time';
@@ -68,7 +70,9 @@ export function uploadMenu(x: Transfer): MenuEntry[] {
   const known = !!useStore.getState().machines[x.m];
   const opener = serviceRegistry.peek(FileOpenerService);
   const path = x.status === 'done' ? x.path : undefined;
+  const resumable = x.status === 'failed' && canResumeUpload(x.id);
   return [
+    ...(resumable && known ? [{ label: t('transfers.resume'), icon: <Play />, run: () => void resumeUpload(x.id) }] : []),
     ...(path && known
       ? [
           { label: t('transfers.preview'), icon: <Eye />, run: () => preview(x, path) },
@@ -130,9 +134,19 @@ function Row({ x }: { x: Transfer }) {
 function Actions({ x }: { x: Transfer }) {
   const known = useStore((s) => !!s.machines[x.m]);
   const path = x.status === 'done' ? x.path : undefined;
+  const resumable = x.status === 'failed' && canResumeUpload(x.id);
   const explorer = !!serviceRegistry.peek(FileOpenerService);
   return (
     <>
+      {resumable && (
+        <IconButton
+          icon={Play}
+          label={t('transfers.resume')}
+          disabledReason={known ? undefined : 'offline'}
+          data-upload-resume=""
+          onPress={() => void resumeUpload(x.id)}
+        />
+      )}
       {path && (
         <>
           <IconButton

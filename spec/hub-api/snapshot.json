@@ -556,6 +556,16 @@
       "kind": "http"
     },
     {
+      "method": "DELETE",
+      "path": "/api/m/:id/p/files/uploads/:uploadId",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/p/files/uploads/:uploadId",
+      "kind": "http"
+    },
+    {
       "method": "POST",
       "path": "/api/m/:id/p/files/usage",
       "kind": "http"
@@ -828,6 +838,16 @@
     {
       "method": "POST",
       "path": "/api/m/:id/upload",
+      "kind": "http"
+    },
+    {
+      "method": "DELETE",
+      "path": "/api/m/:id/uploads/:uploadId",
+      "kind": "http"
+    },
+    {
+      "method": "GET",
+      "path": "/api/m/:id/uploads/:uploadId",
       "kind": "http"
     },
     {
@@ -1887,6 +1907,7 @@
     "bad_regex",
     "bad_reply",
     "bad_request",
+    "bad_url",
     "bad_window",
     "busy",
     "cancelled",
@@ -1945,6 +1966,7 @@
     "host_key_mismatch",
     "host_not_allowed",
     "hub_not_running",
+    "incomplete",
     "internal",
     "invalid",
     "invalid_config_encoding",
@@ -1988,8 +2010,6 @@
     "machine_offline",
     "machines_changed",
     "manifest_fetch_failed",
-    "manifest_redirect_refused",
-    "manifest_too_large",
     "manifest_url_refused",
     "message_not_found",
     "message_too_large",
@@ -2021,6 +2041,7 @@
     "notification_too_large",
     "off",
     "offline",
+    "offset_mismatch",
     "opt_in_required",
     "origin_not_allowed",
     "outdated",
@@ -2060,6 +2081,7 @@
     "read_only",
     "read_only_fs",
     "recipient_not_found",
+    "redirect_refused",
     "refused",
     "registry_fetch_failed",
     "release_in_use",
@@ -2110,9 +2132,11 @@
     "unsupported_agent_kind",
     "upgrade_required",
     "upgrading",
+    "upload_mismatch",
     "upstream_error",
     "upstream_rejected",
     "upstream_unreachable",
+    "url_refused",
     "user_disabled",
     "user_takeover",
     "value_required",

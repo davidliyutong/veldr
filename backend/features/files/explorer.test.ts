@@ -47,7 +47,13 @@ test('the routes that change things are guarded', async () => {
     'reveal',
   ];
   expect(checked.sort()).toEqual(
-    ['POST /api/m/:id/upload', 'POST /api/m/:id/copy-from', ...want.map((a) => `POST /api/m/:id/p/files/${a}`)].sort(),
+    [
+      'POST /api/m/:id/upload',
+      'POST /api/m/:id/copy-from',
+      'DELETE /api/m/:id/uploads/:uploadId',
+      'DELETE /api/m/:id/p/files/uploads/:uploadId',
+      ...want.map((a) => `POST /api/m/:id/p/files/${a}`),
+    ].sort(),
   );
 });
 
@@ -370,7 +376,11 @@ describe('through the machine', () => {
     const before = calls.length;
     let res = await post('upload', 'file bytes', '?path=/in/f.bin&replace=1');
     expect([res.status, ((await res.json()) as { paths: string[] }).paths]).toEqual([200, ['/in/f.bin']]);
-    expect(calls.at(-1)).toEqual({ action: 'upload', params: { path: '/in/f.bin', replace: true }, body: 'file bytes' });
+    expect(calls.at(-1)).toEqual({
+      action: 'upload',
+      params: { path: '/in/f.bin', replace: true, earlyReply: true },
+      body: 'file bytes',
+    });
     expect(lastAudit()).toMatchObject({ event: 'files.upload', path: '/in/f.bin', replace: true, size: 10, status: 200 });
 
     // Over the limit: refused before anything reaches the machine.

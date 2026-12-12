@@ -43,6 +43,7 @@ import { defaultShell } from './shell.ts';
 import type { Conn } from './stream.ts';
 import { onMusl } from './sys/libc.ts';
 import { hostKeyFingerprints } from './hostkeys.ts';
+import { LeasedUploadStore } from './uploads.ts';
 
 /** How long a stream's header may take. */
 const HEADER_MS = 30_000;
@@ -205,6 +206,7 @@ export class Agent {
   private readonly onSessionEnd?: () => void;
   private readonly closeMs: number;
   private readonly logPaths: readonly string[];
+  readonly uploads: LeasedUploadStore;
 
   constructor(o: AgentOptions) {
     this.instance = o.instance;
@@ -214,6 +216,7 @@ export class Agent {
     this.closeMs = o.closeMs ?? CLOSE_MS;
     this.quicBin = o.quicBin;
     this.quicBind = o.quicBind;
+    this.uploads = new LeasedUploadStore({ hostDir: o.dirs.host, baseDir: o.dirs.base, logger: o.logger });
     this.hc = new TerminalCore(o.instance, o.dirs, {
       carryHC: o.carryHC,
       carryPtyHolder: o.carryPtyHolder,
@@ -237,6 +240,7 @@ export class Agent {
         logger: o.logger,
         signal,
         everyMs: o.housekeepMs,
+        activeUploadIds: () => this.uploads.activeIds(),
         extra: [...this.features.values()].flatMap((f) => (f.served.housekeep ? [f.served.housekeep.bind(f.served)] : [])),
       }),
     );
@@ -338,6 +342,7 @@ export class Agent {
       killHidden: (name, argv, kill, signal) => killHidden(name, argv, kill, hidden(signal)),
       sessions: () => this.liveSessions(),
       signal: this.stop.signal,
+      uploads: this.uploads,
     };
   }
 
@@ -461,6 +466,10 @@ export class Agent {
         case Op.FsList:
         case Op.FsRead:
         case Op.FsWrite: {
+          if (h.op === Op.FsWrite && (h.action === 'query' || h.action === 'abort')) {
+            await serveFS(conn, h, '', this.fs, this.dirs.host, this.uploads);
+            break;
+          }
           let path: string;
           try {
             path = this.expand(h.path ?? '');
@@ -468,7 +477,7 @@ export class Agent {
             await fail(e);
             break;
           }
-          await serveFS(conn, h, path, this.fs, this.dirs.host);
+          await serveFS(conn, h, path, this.fs, this.dirs.host, this.uploads);
           break;
         }
         case Op.FsArchive:

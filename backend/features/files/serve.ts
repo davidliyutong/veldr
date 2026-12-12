@@ -77,10 +77,44 @@ export class TransferFail extends Fail {
  * connected, or the path is not there. */
 export const failCode = (e: unknown): string => (e instanceof Fail && e.code === 'offline' ? 'unavailable' : 'not_found');
 
+/** Strong ETag for a regular file: inode (or 0 when an older node omits it),
+ * size and mtime in hex. RFC 9110 §13.1.5 requires a strong validator for
+ * If-Range so browsers and Electron can safely resume downloads. */
+export function fileEtag(st: Stat): string {
+  const ino = typeof st.ino === 'number' && Number.isFinite(st.ino) && st.ino >= 0 ? Math.trunc(st.ino) : 0;
+  return `"${ino.toString(16)}-${st.size.toString(16)}-${st.mtime.toString(16)}"`;
+}
+
+/** RFC 9110 §13.1.2 If-None-Match matching (weak comparison). */
+export function matchesIfNoneMatch(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const trimmed = header.trim();
+  if (trimmed === '*') return true;
+  for (const raw of trimmed.split(',')) {
+    const tag = raw.trim().replace(/^W\//, '');
+    if (tag === etag) return true;
+  }
+  return false;
+}
+
+/** RFC 9110 §13.1.5 If-Range evaluation: strong ETag comparison (weak tags
+ * W/"..." MUST NOT match) or HTTP-date match at whole-second precision.
+ * Returns true when no If-Range header is present or when the condition holds. */
+export function matchesIfRange(header: string | null, etag: string, mtimeMs: number): boolean {
+  if (!header) return true;
+  const trimmed = header.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith('W/') || trimmed.startsWith('w/')) return false;
+  if (trimmed.startsWith('"')) return trimmed === etag;
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed)) return false;
+  return Math.floor(parsed / 1000) === Math.floor(mtimeMs / 1000);
+}
+
 /** Builds standard security, caching and content-type headers for a served file. */
 function fileHeaders(st: Stat, download: boolean): { headers: Headers; etag: string } {
   const path = st.path ?? '';
-  const etag = `W/"${st.size.toString(16)}-${st.mtime.toString(16)}"`;
+  const etag = fileEtag(st);
   const h = new Headers({
     ETag: etag,
     'Last-Modified': new Date(st.mtime).toUTCString(),
@@ -107,13 +141,14 @@ export async function serveFile(m: Machine, req: Request, st: Stat, download: bo
     t.ended?.(how);
     return new Response(body, { status, headers: h });
   };
-  if (req.headers.get('If-None-Match') === etag) return answer(304);
+  if (matchesIfNoneMatch(req.headers.get('If-None-Match'), etag)) return answer(304);
 
   let start = 0;
   let length = st.size;
   let partial = false;
   const range = req.headers.get('Range');
-  if (range) {
+  const ifRange = req.headers.get('If-Range');
+  if (range && matchesIfRange(ifRange, etag, st.mtime)) {
     const r = parseRange(range, st.size);
     if (r) ({ start, length, partial } = { ...r, partial: true });
     else if (st.size > 0) {
@@ -125,6 +160,7 @@ export async function serveFile(m: Machine, req: Request, st: Stat, download: bo
       return answer(416, 'broken', 'invalid range\n');
     }
   }
+  t.range?.(start, length, st.size);
   h.set('Content-Length', String(length));
   if (partial) h.set('Content-Range', `bytes ${start}-${start + length - 1}/${st.size}`);
   const status = partial ? 206 : 200;
@@ -197,6 +233,7 @@ export async function serveFileDirect(
     throw new Fail('too_large', 413, 'file too large');
   }
   const { headers: h } = fileHeaders({ ...st, path: st.path || path }, download);
+  t.range?.(0, st.size, st.size);
   h.set('Content-Length', String(st.size));
   if (st.size === 0) {
     conn.reader.release();

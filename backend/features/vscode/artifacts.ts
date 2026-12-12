@@ -19,11 +19,12 @@
 // it is a regular file (openRegular): a FIFO or a device under a seed's or
 // the cache's name answers at once instead of holding a thread of the
 // hub's file I/O until something writes to it.
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import type { ReadStream } from 'node:fs';
-import { copyFile, mkdir, open, rename, rm, writeFile, type FileHandle } from 'node:fs/promises';
+import { copyFile, mkdir, rename, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { ArtifactChecksumError, ArtifactHttpError, ArtifactNetworkError, downloadArtifactResumable } from '#shared/artifacts/downloader.ts';
 import { sha256File } from '#shared/host/checksum.ts';
 import { userCacheDir } from '#shared/host/hostdirs.ts';
 import { NotRegular, openRegular as openRegularStat, readRegularStream } from '#shared/host/regular.ts';
@@ -365,51 +366,49 @@ export class Artifacts {
     pin: CodeServerPinResolution,
     progress?: (done: number, total: number) => void,
   ): Promise<string> {
-    // The file as it is: a decoded body would not match its digest.
-    const res = await this.fetch(url, { signal, redirect: 'follow', headers: { 'Accept-Encoding': 'identity' } }).catch((cause) => {
-      throw new RetryDownload(`GET ${shownURL(url)} failed`, { cause });
-    });
-    if (res.status !== 200 || !res.body) {
-      await res.body?.cancel().catch(() => {});
-      const message = `GET ${shownURL(url)}: ${res.status} ${res.statusText}`;
-      throw res.status === 408 || res.status === 429 || res.status >= 500 ? new RetryDownload(message) : new Error(message);
-    }
-    const total = Number(res.headers.get('Content-Length') ?? -1);
-    const tmp = join(this.cacheDir, `.dl-${randomBytes(6).toString('hex')}`);
-    const h = createHash('sha256');
-    let f: FileHandle | undefined;
-    const reader = res.body.getReader();
+    const want = await this.expected(this.cacheDir, file, pin);
+    const path = join(this.cacheDir, file);
+    const partPath = join(this.cacheDir, `${file}.part`);
+    let dl;
     try {
-      f = await open(tmp, 'wx', 0o644);
-      let done = 0;
-      for (;;) {
-        const { done: end, value } = await reader.read().catch((cause) => {
-          throw new RetryDownload(`GET ${shownURL(url)}: response ended early`, { cause });
-        });
-        if (end) break;
-        signal.throwIfAborted();
-        await f.write(value);
-        h.update(value);
-        done += value.length;
-        progress?.(done, Number.isFinite(total) && total >= 0 ? total : -1);
-      }
-      await f.close();
-      if (total >= 0 && done !== total) throw new RetryDownload(`GET ${shownURL(url)}: response had ${done} of ${total} bytes`);
-      const got = h.digest('hex');
-      const want = await this.expected(this.cacheDir, file, pin);
+      // The file as it is: a decoded body would not match its digest.
+      dl = await downloadArtifactResumable({
+        url,
+        dest: path,
+        partPath,
+        maxBytes: 512 << 20,
+        expectedSha256: want || undefined,
+        computeSha256: true,
+        headers: { 'Accept-Encoding': 'identity' },
+        fileMode: 0o644,
+        dirMode: 0o755,
+        fetch: this.fetch,
+        signal,
+        keepPartOnError: true,
+        removePartOnAbort: false,
+        onProgress: progress,
+      });
+    } catch (e) {
       signal.throwIfAborted();
-      if (want && got !== want) throw new Error(`${file}: downloaded sha256 ${got} does not match expected ${want}`);
-      if (!want) this.logger(`warning: no pinned checksum for ${file}; recorded sha256 ${got} (trust on first use)`);
-      const path = join(this.cacheDir, file);
-      await rename(tmp, path);
-      await this.recordDigest(file, got);
-      return path;
-    } finally {
-      await reader.cancel().catch(() => {});
-      reader.releaseLock();
-      await f?.close().catch(() => {});
-      await rm(tmp, { force: true });
+      if (e instanceof ArtifactHttpError) {
+        const message = e.message;
+        if (e.httpStatus === 408 || e.httpStatus === 429 || e.httpStatus >= 500) {
+          throw new RetryDownload(message);
+        }
+        throw new Error(message);
+      }
+      if (e instanceof ArtifactNetworkError) {
+        throw new RetryDownload(e.message, { cause: (e as { cause?: unknown }).cause });
+      }
+      if (e instanceof ArtifactChecksumError) {
+        throw new Error(`${file}: downloaded sha256 ${e.got} does not match expected ${e.expected}`);
+      }
+      throw e;
     }
+    const got = dl.sha256!;
+    if (!want) this.logger(`warning: no pinned checksum for ${file}; recorded sha256 ${got} (trust on first use)`);
+    await this.recordDigest(file, got);
+    return path;
   }
 
   /** Downloads (or verifies) the releases of assets and the extensions

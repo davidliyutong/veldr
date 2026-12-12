@@ -47,6 +47,7 @@ const statOf = (path: string, fi: Stats, link = false): Stat => ({
   size: fi.size,
   mode: fi.mode & 0o777,
   mtime: Math.floor(fi.mtimeMs),
+  ...(Number.isSafeInteger(fi.ino) ? { ino: fi.ino } : {}),
   is_dir: fi.isDirectory(),
   ...(link ? { is_link: true } : {}),
 });
@@ -88,6 +89,7 @@ export interface FsRootMap {
 
 /** Serves the streams of the hub (the fake agent's serve). */
 export function fsAgent(plugin?: PluginHandler, root?: FsRootMap) {
+  const leases = new Map<string, { tmp: string; target: string; totalBytes: number; fingerprint?: string; leaseExpiresAt: number }>();
   const toLocal = (p: string): string => {
     if (!root) return p;
     if (p === root.posix) return root.local;
@@ -163,22 +165,105 @@ export function fsAgent(plugin?: PluginHandler, root?: FsRootMap) {
           break;
         }
         case Op.FsWrite: {
+          if (h.action === 'query') {
+            const id = h.upload_id ?? '';
+            const rec = leases.get(id);
+            if (!rec) {
+              await reply({ ok: false, code: 'not_found', error: 'upload not found' });
+              break;
+            }
+            const fi = await stat(rec.tmp).catch(() => null);
+            if (!fi) {
+              leases.delete(id);
+              await reply({ ok: false, code: 'not_found', error: 'upload not found' });
+              break;
+            }
+            await reply({
+              ok: true,
+              upload: { upload_id: id, offset: fi.size, total_bytes: rec.totalBytes, lease_expires_at: rec.leaseExpiresAt },
+            });
+            break;
+          }
+          if (h.action === 'abort') {
+            const id = h.upload_id ?? '';
+            const rec = leases.get(id);
+            if (rec) {
+              await rm(rec.tmp, { force: true }).catch(() => {});
+              leases.delete(id);
+            }
+            await reply({ ok: true });
+            break;
+          }
           const p = h.path ?? '';
           const lp = toLocal(p);
           if (h.mkdirs) await mkdir(dirname(lp), { recursive: true });
-          const tmp = join(dirname(lp), `.${SLUG}-upload-${randomBytes(4).toString('hex')}`);
-          const f = await open(tmp, 'wx');
-          await reply({ ok: true });
+          const uploadId = h.upload_id;
+          const existing = uploadId ? leases.get(uploadId) : undefined;
+          let tmp: string;
+          let f;
+          let startOffset = 0;
+          if (existing) {
+            const fi = await stat(existing.tmp).catch(() => null);
+            if (!fi) {
+              leases.delete(uploadId!);
+              await reply({ ok: false, code: 'offset_mismatch', error: 'staged file missing', detail: '0' });
+              break;
+            }
+            const reqOff = h.offset ?? 0;
+            if (reqOff !== fi.size) {
+              await reply({ ok: false, code: 'offset_mismatch', error: `staged ${fi.size}, requested ${reqOff}`, detail: String(fi.size) });
+              break;
+            }
+            tmp = existing.tmp;
+            startOffset = fi.size;
+            f = await open(tmp, 'r+');
+          } else {
+            if ((h.offset ?? 0) > 0) {
+              await reply({ ok: false, code: 'offset_mismatch', error: 'no active lease', detail: '0' });
+              break;
+            }
+            tmp = join(dirname(lp), `.${SLUG}-upload-${randomBytes(4).toString('hex')}`);
+            f = await open(tmp, 'wx');
+            if (uploadId) {
+              leases.set(uploadId, {
+                tmp,
+                target: lp,
+                totalBytes: h.total_bytes ?? 0,
+                fingerprint: h.source_fingerprint,
+                leaseExpiresAt: Date.now() + 24 * 60 * 60_000,
+              });
+            }
+          }
+          const leaseReply = uploadId
+            ? {
+                upload: {
+                  upload_id: uploadId,
+                  offset: startOffset,
+                  total_bytes: h.total_bytes ?? 0,
+                  lease_expires_at: leases.get(uploadId)?.leaseExpiresAt ?? Date.now() + 24 * 60 * 60_000,
+                },
+              }
+            : {};
+          await reply({ ok: true, ...leaseReply });
+          let pos = startOffset;
           try {
             const cr = new ChunkReader(conn.reader);
-            for (let b = await cr.read(); b !== null; b = await cr.read()) await f.write(b);
+            for (let b = await cr.read(); b !== null; b = await cr.read()) {
+              await f.write(b, 0, b.length, pos);
+              pos += b.length;
+            }
           } catch (e) {
             await f.close();
-            await rm(tmp, { force: true });
+            if (!uploadId) await rm(tmp, { force: true });
             await reply(failure(e));
             break;
           }
           await f.close();
+          if (h.total_bytes !== undefined && pos !== h.total_bytes) {
+            await reply({ ok: false, code: 'incomplete', error: `received ${pos} of ${h.total_bytes} bytes` });
+            break;
+          }
+          if (uploadId) leases.delete(uploadId);
           const to = h.unique ? await freeName(lp) : lp;
           await rename(tmp, to);
           await reply({ ok: true, stat: statOf(toPosix(to), await stat(to)) });

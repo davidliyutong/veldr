@@ -165,9 +165,27 @@ describe('copying from another machine', () => {
     expect(there['/r/run']).toBe(true);
     expect(there['/r/run/out']).toBe(true);
     expect(directCopies).toEqual([
-      { from: 'gpu', fromPath: '/data/run/out/b.png', path: '/r/run/out/b.png' },
-      { from: 'gpu', fromPath: '/data/run/a.csv', path: '/r/run/a.csv' },
-      { from: 'gpu', fromPath: '/data/log.txt', path: '/r/log.txt' },
+      expect.objectContaining({
+        from: 'gpu',
+        fromPath: '/data/run/out/b.png',
+        path: '/r/run/out/b.png',
+        uploadId: expect.any(String),
+        sourceFingerprint: 'remote:gpu:/data/run/out/b.png:3',
+      }),
+      expect.objectContaining({
+        from: 'gpu',
+        fromPath: '/data/run/a.csv',
+        path: '/r/run/a.csv',
+        uploadId: expect.any(String),
+        sourceFingerprint: 'remote:gpu:/data/run/a.csv:2',
+      }),
+      expect.objectContaining({
+        from: 'gpu',
+        fromPath: '/data/log.txt',
+        path: '/r/log.txt',
+        uploadId: expect.any(String),
+        sourceFingerprint: 'remote:gpu:/data/log.txt:4',
+      }),
     ]);
     expect(uploads()).toEqual([]);
     expect(reads).toEqual([]);

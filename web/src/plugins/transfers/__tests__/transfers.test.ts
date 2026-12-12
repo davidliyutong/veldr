@@ -19,9 +19,11 @@ import { actions } from '../../../actions';
 import {
   cancelAllUploads,
   cancelUpload,
+  canResumeUpload,
   clearUploadHistory,
   forgetUpload,
   HISTORY_MAX,
+  resumeUpload,
   uploadFiles,
   uploadPasted,
   useTransfers,
@@ -385,5 +387,54 @@ describe('the status bar’s transfers', () => {
     expect(await done).toEqual([undefined, undefined, undefined]);
     expect(FakeUpload.requests).toHaveLength(1);
     expect(history().map((x) => x.status)).toEqual(['cancelled', 'cancelled', 'cancelled']);
+  });
+
+  it('resumes a failed upload with file.slice(offset) after querying the lease, and explicit cancel aborts the remote lease', async () => {
+    const f = new File(['0123456789abcdefghij'], 'big-resume.bin', { lastModified: 1_700_000_000_000 });
+    let firstDone!: Promise<unknown>;
+    await act(async () => {
+      firstDone = uploadFiles('ws2', [f], '/home/u/proj');
+    });
+    const req1 = FakeUpload.requests[0]!;
+    const uploadId = req1.headers.get('X-Upload-Id');
+    expect(uploadId).toBeTruthy();
+
+    // Simulate network drop before progress tick (lands immediately in failed history with Resume retained).
+    FakeUpload.leases.set(uploadId!, { offset: 10, totalBytes: 20, leaseExpiresAt: Date.now() + 60_000 });
+    await act(async () => req1.fail());
+    await act(async () => void (await firstDone));
+    const failed = history().find((x) => x.name === 'big-resume.bin')!;
+    expect(failed.status).toBe('failed');
+    expect(canResumeUpload(failed.id)).toBe(true);
+
+    // Manual resume queries GET /uploads/:uploadId -> gets offset 10 -> slices last 10 bytes and completes!
+    const req1Fp = req1.headers.get('X-Upload-Fingerprint');
+    expect(req1Fp).toBeTruthy();
+    let resumedDone!: Promise<unknown>;
+    await act(async () => {
+      resumedDone = resumeUpload(failed.id);
+      await vi.waitFor(() => expect(FakeUpload.requests.at(-1)?.url).toContain('offset=10'));
+    });
+    const resumeReq = FakeUpload.requests.at(-1)!;
+    expect(resumeReq.url).toContain(`uploadId=${encodeURIComponent(uploadId!)}`);
+    expect(resumeReq.headers.get('X-Upload-Fingerprint')).toBe(req1Fp);
+    await act(async () => resumeReq.sent());
+    expect(resumeReq.pulled).toBe(10);
+    await act(async () => {
+      resumeReq.respond(...ok('/home/u/proj/big-resume.bin'));
+      expect(await resumedDone).toBe('/home/u/proj/big-resume.bin');
+    });
+    expect(history()[0]).toMatchObject({ name: 'big-resume.bin', status: 'done', path: '/home/u/proj/big-resume.bin' });
+
+    // Explicit cancel destroys the remote lease via DELETE /uploads/:uploadId.
+    let cancelDone!: Promise<unknown>;
+    await act(async () => {
+      cancelDone = uploadFiles('ws2', [file('drop.bin', 50)], '/home/u/proj');
+    });
+    const cancelReq = FakeUpload.requests.at(-1)!;
+    const cancelUploadId = cancelReq.headers.get('X-Upload-Id')!;
+    await act(async () => cancelUpload(active()[0].id));
+    await act(async () => void (await cancelDone));
+    expect(FakeUpload.abortedLeases).toContain(cancelUploadId);
   });
 });

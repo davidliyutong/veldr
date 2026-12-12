@@ -215,6 +215,44 @@ describe('housekeeping follows no link', () => {
     expect(existsSync(join(v, '.upload.new'))).toBe(true);
     expect(existsSync(join(v, '.upload.456'))).toBe(true); // recent: an upload running
   });
+
+  test('content-addressed .partial.<sha256> goes after 24h and stale .partial.*.lock goes once holder exits or past 30m', async () => {
+    const agents = join(h.home, 'p', 'agent');
+    const v = join(agents, 'v2');
+    mkdirSync(v, { recursive: true });
+    const shaOld = 'a'.repeat(64);
+    const shaFresh = 'b'.repeat(64);
+    const shaDeadLock = 'c'.repeat(64);
+    const shaLiveLock = 'd'.repeat(64);
+    const shaAgedLock = 'e'.repeat(64);
+
+    writeFileSync(join(v, `.partial.${shaOld}`), 'old');
+    writeFileSync(join(v, `.partial.${shaFresh}`), 'fresh');
+    age(join(v, `.partial.${shaOld}`), 25 * 60 * 60_000);
+    age(join(v, `.partial.${shaFresh}`), 2 * 60 * 60_000);
+
+    mkdirSync(join(v, `.partial.${shaDeadLock}.lock`));
+    writeFileSync(join(v, `.partial.${shaDeadLock}.lock`, 'pid'), '999999999\n');
+
+    mkdirSync(join(v, `.partial.${shaLiveLock}.lock`));
+    writeFileSync(join(v, `.partial.${shaLiveLock}.lock`, 'pid'), `${process.pid}\n`);
+
+    mkdirSync(join(v, `.partial.${shaAgedLock}.lock`));
+    writeFileSync(join(v, `.partial.${shaAgedLock}.lock`, 'pid'), `${process.pid}\n`);
+    age(join(v, `.partial.${shaAgedLock}.lock`), 45 * 60_000);
+
+    const now = Date.now();
+    await pruneStaged([agents], now - 60 * 60_000, discard, {
+      nowMs: now,
+      partialCutoff: now - 24 * 60 * 60_000,
+      lockCutoff: now - 30 * 60_000,
+    });
+    expect(existsSync(join(v, `.partial.${shaOld}`))).toBe(false);
+    expect(existsSync(join(v, `.partial.${shaFresh}`))).toBe(true);
+    expect(existsSync(join(v, `.partial.${shaDeadLock}.lock`))).toBe(false);
+    expect(existsSync(join(v, `.partial.${shaLiveLock}.lock`))).toBe(true);
+    expect(existsSync(join(v, `.partial.${shaAgedLock}.lock`))).toBe(false);
+  });
 });
 
 describe('the environment of what the agent starts', () => {

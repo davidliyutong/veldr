@@ -39,9 +39,14 @@ export class FakeUpload {
   static requests: FakeUpload[] = [];
   /** Answers each request on the next tick when set: [status, JSON body]. */
   static reply: ((url: string) => [number, unknown]) | undefined;
+  /** Optional simulated server-side lease offsets keyed by uploadId (for resume tests). */
+  static leases = new Map<string, { offset: number; totalBytes: number; leaseExpiresAt: number }>();
+  /** Upload IDs explicitly aborted via DELETE .../uploads/:uploadId. */
+  static abortedLeases: string[] = [];
 
   readonly url: string;
   readonly method: string;
+  readonly headers: Headers;
   /** Whether the page cancelled it (its signal). */
   aborted = false;
   /** Bytes of the body pulled so far. */
@@ -54,11 +59,27 @@ export class FakeUpload {
   static reset() {
     FakeUpload.requests = [];
     FakeUpload.reply = undefined;
+    FakeUpload.leases.clear();
+    FakeUpload.abortedLeases = [];
   }
 
-  /** fetch for an upload: records it and answers when the test says. */
+  /** fetch for an upload: records POST uploads and handles GET/DELETE lease calls. */
   static fetch = (input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> => {
-    const req = new FakeUpload(String(input), init);
+    const url = String(input);
+    const method = (init.method ?? 'GET').toUpperCase();
+    const leaseMatch = /\/uploads\/([^/?#]+)$/.exec(url);
+    if (leaseMatch && (method === 'GET' || method === 'DELETE')) {
+      const uploadId = decodeURIComponent(leaseMatch[1]);
+      if (method === 'DELETE') {
+        FakeUpload.leases.delete(uploadId);
+        FakeUpload.abortedLeases.push(uploadId);
+        return Promise.resolve(Response.json({ removed: true }, { status: 200 }));
+      }
+      const lease = FakeUpload.leases.get(uploadId);
+      if (!lease) return Promise.resolve(Response.json({ error: 'not_found' }, { status: 404 }));
+      return Promise.resolve(Response.json({ uploadId, ...lease }, { status: 200 }));
+    }
+    const req = new FakeUpload(url, init);
     FakeUpload.requests.push(req);
     return req.answer;
   };
@@ -66,6 +87,7 @@ export class FakeUpload {
   private constructor(url: string, init: RequestInit) {
     this.url = url;
     this.method = init.method ?? 'GET';
+    this.headers = new Headers(init.headers);
     this.reader = (init.body as ReadableStream<Uint8Array>).getReader();
     this.answer = new Promise<Response>((resolve, reject) => {
       this.resolve = resolve;

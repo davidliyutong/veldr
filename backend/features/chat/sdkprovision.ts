@@ -17,8 +17,9 @@
 // install is audited (chat.sdk_install): the machine, where its copy came
 // from, whether it was installed.
 import { createHash } from 'node:crypto';
-import { mkdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
+import { rm, utimes } from 'node:fs/promises';
 import { join } from 'node:path';
+import { downloadArtifactResumable } from '#shared/artifacts/downloader.ts';
 import { readRegular } from '#shared/host/regular.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
@@ -30,7 +31,7 @@ import { closeStream } from '#shared/proto/yamux.ts';
 import type { AuditFields } from '#kernel/audit.ts';
 import { call, open as openStream } from '#kernel/agent.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
-import { download, pruneCache } from '#kernel/machines/transport/release.ts';
+import { pruneCache } from '#kernel/machines/transport/release.ts';
 import { auditText } from './audit.ts';
 import { CLAUDE_SDK, MAX_SDK_TARBALL, NPM_REGISTRY, integrityRefusal, tarballURL, type NpmTarball } from './claudesdk.ts';
 import { chatProtocol } from './protocol.ts';
@@ -428,13 +429,25 @@ export class SdkProvision {
     if (this.o.offline) throw new NoTarball(`the hub is offline and has no ${t.file} in a --seed-dir or its cache`, tried);
     let b: Buffer;
     try {
-      b = check((await download(url, MAX_SDK_TARBALL, this.o.downloadMs ?? DOWNLOAD_MS)).bytes);
+      await downloadArtifactResumable({
+        url,
+        dest: cached,
+        maxBytes: MAX_SDK_TARBALL,
+        expectedSha512Sri: t.integrity.startsWith('sha512-') ? t.integrity : undefined,
+        computeSha256: false,
+        computeSha512Sri: true,
+        timeoutMs: this.o.downloadMs ?? DOWNLOAD_MS,
+        keepPartOnError: true,
+        fileMode: 0o600,
+        dirMode: 0o700,
+      });
+      const loaded = await readRegular(cached, MAX_SDK_TARBALL);
+      if (!loaded) throw new Error('cached tarball disappeared');
+      b = check(loaded);
     } catch (e) {
+      await rm(cached, { force: true }).catch(() => {});
       throw new NoTarball(`the hub could not download ${shownURL(url)}: ${redactURLs(messageOf(e))}`, 'download');
     }
-    await mkdir(this.o.cacheDir, { recursive: true, mode: 0o700 });
-    await writeFile(`${cached}.${process.pid}`, b, { mode: 0o600 });
-    await rename(`${cached}.${process.pid}`, cached);
     return { bytes: b, source: 'download' };
   }
 

@@ -55,6 +55,7 @@ export {
   type DesktopVscode,
   type DesktopWindows,
   type DownloadOpenResult,
+  type DownloadResumeResult,
   type DownloadRevealResult,
   type DownloadSaved,
   type EndpointChannel,

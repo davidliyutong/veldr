@@ -9,11 +9,9 @@ import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
-  closeSync,
   createReadStream,
   existsSync,
   lstatSync,
-  openSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -21,10 +19,11 @@ import {
   renameSync,
   rmSync,
   writeFileSync,
-  writeSync,
 } from 'node:fs';
+import { chmod, open, type FileHandle } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { DEFAULT_PART_RETENTION_MS, downloadArtifactResumable, pruneArtifactCache, writeAllAsync } from '#shared/artifacts/downloader.ts';
 import { classifySystemError } from '#shared/lib/syserr.ts';
 import {
   AI_RUNTIME,
@@ -116,6 +115,7 @@ interface ActiveRuntimeRun {
   received: number;
   total: number;
   tmpPaths: string[];
+  partPaths: string[];
   closeStream?: () => void;
 }
 
@@ -284,13 +284,6 @@ function walkAndHardenExtractedDir(rootDir: string, archiveName: string): Verifi
 
   visit(rootDir);
   return { files, symlinks };
-}
-
-function writeAllSync(fd: number, chunk: Uint8Array): void {
-  let off = 0;
-  while (off < chunk.byteLength) {
-    off += writeSync(fd, chunk, off, chunk.byteLength - off);
-  }
 }
 
 export class RuntimeManager {
@@ -558,10 +551,15 @@ export class RuntimeManager {
       received: 0,
       total: art.sizeBytes ?? 0,
       tmpPaths: [],
+      partPaths: [],
     };
     this.active = run;
     this.emit({ type: 'runtime_download', state: 'downloading', received: 0, total: run.total });
 
+    void pruneArtifactCache(join(this.cacheDir, '.tmp'), {
+      partRetentionMs: DEFAULT_PART_RETENTION_MS,
+      retentionMs: DEFAULT_PART_RETENTION_MS,
+    });
     void this.performInstall(rel, this.platform, art, run);
     return this.status();
   }
@@ -586,17 +584,13 @@ export class RuntimeManager {
       if (art.sizeBytes === undefined && candidateSize > 0) {
         run.total = candidateSize;
       }
-      let fd: number | undefined = openSync(dst, 'w', 0o600);
+      let fh: FileHandle | undefined = await open(dst, 'w', 0o600);
       const rs = createReadStream(candidate);
       run.closeStream = () => {
         rs.destroy();
-        if (fd !== undefined) {
-          try {
-            closeSync(fd);
-          } catch {
-            // already closed
-          }
-          fd = undefined;
+        if (fh !== undefined) {
+          void fh.close().catch(() => {});
+          fh = undefined;
         }
       };
       const hash = createHash('sha256');
@@ -612,20 +606,20 @@ export class RuntimeManager {
             throw new Fail('too_large', 413, 'seed AI runtime archive exceeded size limit');
           }
           hash.update(chunk);
-          if (fd === undefined) throw new Error('stream closed');
-          writeAllSync(fd, chunk);
+          if (fh === undefined) throw new Error('stream closed');
+          await writeAllAsync(fh, chunk);
           const now = Date.now();
           if (now - lastEmit >= 200 && this.active === run) {
             lastEmit = now;
             this.emit({ type: 'runtime_download', state: 'downloading', received: run.received, total: run.total });
           }
         }
-        if (fd !== undefined) {
-          closeSync(fd);
-          fd = undefined;
+        if (fh !== undefined) {
+          await fh.close();
+          fh = undefined;
         }
         run.closeStream = undefined;
-        if (process.platform !== 'win32') chmodSync(dst, 0o600);
+        if (process.platform !== 'win32') await chmod(dst, 0o600).catch(() => {});
         const digest = hash.digest('hex');
         if (digest === art.sha256) return true;
         run.received = 0;
@@ -634,13 +628,9 @@ export class RuntimeManager {
       } catch (e) {
         run.closeStream = undefined;
         rs.destroy();
-        if (fd !== undefined) {
-          try {
-            closeSync(fd);
-          } catch {
-            // ignore
-          }
-          fd = undefined;
+        if (fh !== undefined) {
+          await fh.close().catch(() => {});
+          fh = undefined;
         }
         rmSync(dst, { force: true });
         run.received = 0;
@@ -671,78 +661,39 @@ export class RuntimeManager {
           throw new Fail('offline', 503, 'AI runtime is unavailable offline (no verified seed matched)');
         }
         const url = aiRuntimeUrlOf(art, rel);
-        const res = await this.doFetch(url, { method: 'GET', redirect: 'follow', signal: run.ac.signal });
-        if (!res.ok || !res.body) {
-          throw new Fail('provider_error', 502, `AI runtime download failed (HTTP ${res.status})`);
-        }
-        const cl = Number(res.headers.get('content-length') ?? '');
-        if (Number.isFinite(cl) && cl > this.maxArchiveBytes) {
-          await res.body.cancel().catch(() => {});
-          throw new Fail('too_large', 413, 'AI runtime archive exceeded maximum size limit');
-        }
-        if (Number.isFinite(cl) && cl > 0) run.total = cl;
-
-        let fd: number | undefined = openSync(archiveTmp, 'w', 0o600);
-        const hash = createHash('sha256');
-        const reader = res.body.getReader();
-        run.closeStream = () => {
-          void reader.cancel().catch(() => {});
-          if (fd !== undefined) {
-            try {
-              closeSync(fd);
-            } catch {
-              // ignore
-            }
-            fd = undefined;
-          }
-        };
-        try {
-          for (;;) {
-            run.ac.signal.throwIfAborted();
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (!value || value.byteLength === 0) continue;
-            run.received += value.byteLength;
-            if (run.received > this.maxArchiveBytes) {
-              throw new Fail('too_large', 413, 'AI runtime archive exceeded maximum size limit');
-            }
-            hash.update(value);
-            if (fd === undefined) throw new Error('stream closed');
-            writeAllSync(fd, value);
+        const partPath = join(this.cacheDir, '.tmp', `${rel.version}-${platform}.${ext}.part`);
+        run.partPaths.push(partPath, `${partPath}.json`);
+        const dl = await downloadArtifactResumable({
+          url,
+          dest: archiveTmp,
+          partPath,
+          maxBytes: this.maxArchiveBytes,
+          expectedSha256: art.sha256,
+          fetch: this.doFetch,
+          signal: run.ac.signal,
+          keepPartOnError: true,
+          removePartOnAbort: true,
+          fileMode: 0o600,
+          dirMode: 0o700,
+          onProgress: (received, total) => {
+            run.received = received;
+            if (total > 0) run.total = total;
             const now = Date.now();
             if (now - lastEmit >= 200 && this.active === run) {
               lastEmit = now;
               this.emit({ type: 'runtime_download', state: 'downloading', received: run.received, total: run.total });
             }
-          }
-          if (fd !== undefined) {
-            closeSync(fd);
-            fd = undefined;
-          }
-          run.closeStream = undefined;
-          if (process.platform !== 'win32') chmodSync(archiveTmp, 0o600);
-        } catch (e) {
-          run.closeStream = undefined;
-          void reader.cancel().catch(() => {});
-          if (fd !== undefined) {
-            try {
-              closeSync(fd);
-            } catch {
-              // ignore
+          },
+          onVerifying: (received, total) => {
+            run.received = received;
+            if (total > 0) run.total = total;
+            run.state = 'verifying';
+            if (this.active === run) {
+              this.emit({ type: 'runtime_download', state: 'verifying', received: run.received, total: run.total });
             }
-            fd = undefined;
-          }
-          throw e;
-        }
-
-        run.state = 'verifying';
-        if (this.active === run) {
-          this.emit({ type: 'runtime_download', state: 'verifying', received: run.received, total: run.total });
-        }
-        const digest = hash.digest('hex');
-        if (digest !== art.sha256) {
-          throw new Fail('checksum_mismatch', 502, `AI runtime SHA-256 mismatch (got ${digest.slice(0, 12)})`);
-        }
+          },
+        });
+        run.received = dl.bytes;
       } else {
         run.state = 'verifying';
         if (this.active === run) {
@@ -867,7 +818,7 @@ export class RuntimeManager {
     this.lastError = undefined;
     run.ac.abort();
     run.closeStream?.();
-    this.cleanupTmp(run.tmpPaths);
+    this.cleanupTmp([...run.tmpPaths, ...run.partPaths]);
     const next = this.status().state;
     const state: RuntimeInstallState = next === 'installed' || next === 'bundled' ? next : 'not_installed';
     this.emit({ type: 'runtime_download', state });

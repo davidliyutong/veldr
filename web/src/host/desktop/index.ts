@@ -382,6 +382,9 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       open(id) {
         return shell.downloads ? shell.downloads.open(id) : Promise.resolve('unknown' as const);
       },
+      resume(id) {
+        return shell.downloads?.resume ? shell.downloads.resume(id) : Promise.resolve('unknown' as const);
+      },
     },
 
     forwards: {

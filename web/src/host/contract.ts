@@ -110,7 +110,13 @@ export type {
   RemoteUnrestoredForward,
 } from './contract/forwards';
 
-export { DOWNLOAD_ID_RE, type DownloadOpenResult, type DownloadRevealResult, type DownloadSaved } from './contract/downloads';
+export {
+  DOWNLOAD_ID_RE,
+  type DownloadOpenResult,
+  type DownloadResumeResult,
+  type DownloadRevealResult,
+  type DownloadSaved,
+} from './contract/downloads';
 
 export {
   decodeEndpointParams,

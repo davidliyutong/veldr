@@ -459,11 +459,12 @@ Authorization ([08](features/08-web-access-and-security.md)) and remote publishi
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /api/m/{id}/file` | A file, with HTTP ranges. |
+| `GET /api/m/{id}/file` | A file, with HTTP ranges, strong ETags, and `If-Range`. |
 | `GET /api/m/{id}/list` | A directory's entries. |
-| `GET /api/m/{id}/download` | A file, or several paths as a zip. |
-| `POST /api/m/{id}/upload` | Writes the body to a file. |
-| `POST /api/m/{id}/copy-from` | Copies a file directly from another machine on the hub, streaming NDJSON progress. |
+| `GET /api/m/{id}/download` | A file (resumable with `Range` + `If-Range`), or several paths as a zip. |
+| `POST /api/m/{id}/upload` | Writes the body to a file (optional resumable `uploadId`, `offset`, `totalBytes`, `fingerprint` query params or `X-Upload-*` headers). |
+| `GET /api/m/{id}/uploads/{uploadId}`, `DELETE /api/m/{id}/uploads/{uploadId}` | Queries the committed byte offset of a leased upload or aborts it and deletes its staged file. |
+| `POST /api/m/{id}/copy-from` | Copies a file directly from another machine on the hub (optionally resumable), streaming NDJSON progress. |
 
 ### VS Code and program windows
 
@@ -489,8 +490,9 @@ A plugin's routes are below `/api/p/<plugin>/` and `/api/m/{id}/p/<plugin>/` ([2
 | `GET /api/m/{id}/p/files/find` | Files and folders below a directory, by name. |
 | `POST /api/m/{id}/p/files/{action}` | `mkdir`, `mkdirs`, `create`, `rename`, `move`, `copy`, `trash`, `untrash`, `remove`. |
 | `POST /api/m/{id}/p/files/write` | Saves a file unless it changed since it was read. |
-| `POST /api/m/{id}/p/files/upload` | Uploads a file. |
-| `POST /api/m/{id}/p/files/copy-from` | Copies a file directly from another machine into a path (optionally replacing it), streaming NDJSON progress. |
+| `POST /api/m/{id}/p/files/upload` | Uploads a file (optional resumable `uploadId`, `offset`, `totalBytes`, `fingerprint` query params or `X-Upload-*` headers). |
+| `GET /api/m/{id}/p/files/uploads/{uploadId}`, `DELETE /api/m/{id}/p/files/uploads/{uploadId}` | Queries the committed byte offset of a leased explorer upload or aborts it and deletes its staged file. |
+| `POST /api/m/{id}/p/files/copy-from` | Copies a file directly from another machine into a path (optionally replacing or resuming it), streaming NDJSON progress. |
 | `GET /api/m/{id}/p/files/reveal`, `POST /api/m/{id}/p/files/reveal` | Whether Reveal in Finder is offered; shows a path in the hub host's file manager. |
 | `POST /api/m/{id}/p/search/search` | Searches the contents of the files below a directory ([41](features/41-project-search.md)). |
 | `GET /api/m/{id}/p/git/{read}` | Git reads ([31](features/31-git.md)): `repo`, `status`, `log`, `show`, `blob`, `branches`, `tags`, `stashes`, `diffStat`, `watch`, `repos`. |

@@ -164,8 +164,22 @@ describe('a terminal’s drop', () => {
     });
     expect(text).toBe(`/home/u/proj/notes.md '/home/u/proj/it’s.txt' `);
     expect(directCopies).toEqual([
-      { from: 'local', path: '/w/notes.md', name: 'notes.md', dir: '/home/u/proj' },
-      { from: 'local', path: '/w/it’s.txt', name: 'it’s.txt', dir: '/home/u/proj' },
+      expect.objectContaining({
+        from: 'local',
+        path: '/w/notes.md',
+        name: 'notes.md',
+        dir: '/home/u/proj',
+        uploadId: expect.any(String),
+        sourceFingerprint: 'remote:local:/w/notes.md:5',
+      }),
+      expect.objectContaining({
+        from: 'local',
+        path: '/w/it’s.txt',
+        name: 'it’s.txt',
+        dir: '/home/u/proj',
+        uploadId: expect.any(String),
+        sourceFingerprint: 'remote:local:/w/it’s.txt:3',
+      }),
     ]);
     expect(uploads()).toEqual([]);
     expect(reads).toEqual([]);

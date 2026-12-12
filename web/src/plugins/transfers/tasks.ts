@@ -75,7 +75,12 @@ export function startTransferTasks(): () => void {
   const uploads: Kept = new Map();
   const downloads: Kept = new Map();
   const up = () => sync(uploads, useTransfers.getState().active, uploadTask);
-  const down = () => sync(downloads, useDownloads.getState().active, downloadTask);
+  const down = () =>
+    sync(
+      downloads,
+      useDownloads.getState().active.filter((x) => x.status !== 'interrupted'),
+      downloadTask,
+    );
   up();
   down();
   const offs = [

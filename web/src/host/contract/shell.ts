@@ -117,6 +117,7 @@ export interface DesktopDownloads {
   saved: CallMethod<'downloads.saved'>;
   reveal: CallMethod<'downloads.reveal'>;
   open: CallMethod<'downloads.open'>;
+  resume?: CallMethod<'downloads.resume'>;
 }
 
 /** Bounded desktop shell diagnostics (contract/diagnostics.ts). */

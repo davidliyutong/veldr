@@ -178,6 +178,8 @@ export const channels = {
   downloadsReveal: HOST_ENDPOINTS['downloads.reveal'].channel,
   /** page → shell, answered: open a recorded download (never a program). */
   downloadsOpen: HOST_ENDPOINTS['downloads.open'].channel,
+  /** page → shell, answered: resume an interrupted download in place. */
+  downloadsResume: HOST_ENDPOINTS['downloads.resume'].channel,
   /** page → shell, answered: snapshot of desktop shell diagnostic entries. */
   diagnosticsList: HOST_ENDPOINTS['diagnostics.list'].channel,
   /** main page → shell, answered: clear desktop shell diagnostic entries. */

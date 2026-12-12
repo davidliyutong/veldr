@@ -20,20 +20,42 @@ const REMOTE = 'https://h1.hub.example.localhost';
 const ID = 'AbCdEfGhIjKlMnOpQrStUv';
 const ID2 = 'ZyXwVuTsRqPoNmLkJiHgFe';
 
-/** A download item that finishes when told. */
-function item(url: string, savePath: string) {
+/** A download item that finishes when told, with optional resume support. */
+function item(url: string, savePath: string, opts: { resumable?: boolean } = {}) {
   let done: ((ev: unknown, state: 'completed' | 'cancelled' | 'interrupted') => void) | undefined;
+  let updated: ((ev: unknown, state: 'progressing' | 'interrupted') => void) | undefined;
+  let canResume = opts.resumable ?? false;
+  let resumed = 0;
   const it: DownloadItemLike = {
     getURL: () => url,
     getSavePath: () => savePath,
+    on: (_event, fn) => {
+      updated = fn;
+      return it;
+    },
     once: (_event, fn) => {
       done = fn;
       return it;
     },
+    canResume: () => canResume,
+    resume: () => {
+      resumed++;
+    },
   };
   return {
     it,
-    finish: (state: 'completed' | 'cancelled' | 'interrupted') => done?.({}, state),
+    update: (state: 'progressing' | 'interrupted') => updated?.({}, state),
+    finish: (state: 'completed' | 'cancelled' | 'interrupted') => {
+      const fn = done;
+      done = undefined;
+      fn?.({}, state);
+    },
+    setResumable: (v: boolean) => {
+      canResume = v;
+    },
+    get resumed() {
+      return resumed;
+    },
     get followed() {
       return done !== undefined;
     },
@@ -214,4 +236,42 @@ test('the IPC endpoints take an id, never a path, from the main or a detached wi
   const tooMany = Array.from({ length: 201 }, () => ID);
   assert.equal((await router.dispatch('desktop:downloads-saved', 'call', ev, tooMany)).allowed, false);
   assert.equal((await router.dispatch('desktop:downloads-saved', 'call', ev, [ID, '/etc/passwd'])).allowed, false);
+});
+
+test('interrupted downloads resume in place via DownloadItem.resume() and record once completed', async () => {
+  const f = fakeHost({ '/d/big.txt': false });
+  const records = new DownloadRecords(f.host);
+  const dlItem = item(dl(ID), '/d/big.txt', { resumable: true });
+  records.track('local', ORIGIN, dlItem.it);
+
+  // Interrupted mid-download (done fires with interrupted while canResume() is true).
+  dlItem.update('interrupted');
+  dlItem.finish('interrupted');
+  assert.deepEqual(records.saved('local', [ID]), []);
+
+  // Another hub cannot resume this hub's download.
+  assert.equal(records.resume('h1', ID), 'unknown');
+
+  // Same hub resumes in place -> re-attaches done listener -> completes and records path.
+  assert.equal(records.resume('local', ID), 'resumed');
+  assert.equal(dlItem.resumed, 1);
+  dlItem.finish('completed');
+  assert.deepEqual(records.saved('local', [ID]), [{ id: ID, path: '/d/big.txt', open: true }]);
+  // Once completed, no longer tracked as resumable.
+  assert.equal(records.resume('local', ID), 'unknown');
+
+  // When Electron reports canResume() === false, returns not_resumable.
+  const dl2 = item(dl(ID2), '/d/other.bin', { resumable: true });
+  records.track('local', ORIGIN, dl2.it);
+  dl2.update('interrupted');
+  dl2.setResumable(false);
+  assert.equal(records.resume('local', ID2), 'not_resumable');
+  assert.equal(dl2.resumed, 0);
+
+  // forgetHub clears tracked resumable handles too.
+  const dl3 = item(dl(ID, REMOTE), '/d/remote.bin', { resumable: true });
+  records.track('h1', REMOTE, dl3.it);
+  dl3.update('interrupted');
+  records.forgetHub('h1');
+  assert.equal(records.resume('h1', ID), 'unknown');
 });

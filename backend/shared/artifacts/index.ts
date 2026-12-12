@@ -60,3 +60,27 @@ export {
   type PruneResult,
   type ArtifactStoreOptions,
 } from './store.ts';
+
+export {
+  DEFAULT_CACHE_RETENTION_MS,
+  DEFAULT_PART_RETENTION_MS,
+  ArtifactChecksumError,
+  ArtifactHttpError,
+  ArtifactNetworkError,
+  assertPublicDns,
+  downloadArtifactResumable,
+  entryMode,
+  isDisallowedPublicHost,
+  isLoopbackHost,
+  isPrivateOrReservedIp,
+  pruneArtifactCache,
+  readBoundedResponse,
+  refusal,
+  strictUrlRefusal,
+  unpackTarGzSafe,
+  writeAllAsync,
+  type DnsLookupLike,
+  type DownloadArtifactOptions,
+  type DownloadArtifactResult,
+  type FetchLike,
+} from './downloader.ts';

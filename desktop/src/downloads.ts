@@ -22,7 +22,12 @@ import { dirname, join } from 'node:path';
 export interface DownloadItemLike {
   getURL(): string;
   getSavePath(): string;
+  on?(event: 'updated', listener: (event: unknown, state: 'progressing' | 'interrupted') => void): unknown;
   once(event: 'done', listener: (event: unknown, state: 'completed' | 'cancelled' | 'interrupted') => void): unknown;
+  canResume?(): boolean;
+  resume?(): void;
+  getState?(): 'progressing' | 'completed' | 'cancelled' | 'interrupted';
+  isPaused?(): boolean;
 }
 
 /** The file system and the system's shell, as the records use them. */
@@ -47,6 +52,8 @@ export interface DownloadRecord {
 
 /** How many downloads are remembered, across hubs (the page keeps fewer). */
 export const MAX_RECORDS = 200;
+/** Maximum in-progress or interrupted DownloadItems retained for in-place resume. */
+const MAX_LIVE = 64;
 
 /** A download id as the page makes them (web/src/host/contract/downloads.ts). */
 const ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
@@ -88,8 +95,17 @@ export function downloadIdOf(url: string, origin: string): string | undefined {
   return id && ID_RE.test(id) ? id : undefined;
 }
 
+interface LiveDownload {
+  item: DownloadItemLike;
+  doneFired: boolean;
+  attachDone: () => void;
+}
+
 export class DownloadRecords {
   private records: DownloadRecord[] | undefined;
+  /** In-progress or interrupted Electron DownloadItems keyed by `${hub}\0${id}`
+   * so the page can call downloads.resume(id) without restarting from byte 0. */
+  private readonly live = new Map<string, LiveDownload>();
 
   constructor(
     private readonly host: DownloadsHost,
@@ -101,11 +117,64 @@ export class DownloadRecords {
   track(hub: string, origin: string, item: DownloadItemLike): void {
     const id = downloadIdOf(item.getURL(), origin);
     if (!id) return;
-    item.once('done', (_ev, state) => {
-      const path = item.getSavePath();
-      if (state !== 'completed' || !path) return;
-      this.put({ hub, id, path, at: this.host.now() });
+    const key = `${hub}\0${id}`;
+    const attachDone = () => {
+      item.once('done', (_ev, state) => {
+        const entry = this.live.get(key);
+        if (entry) entry.doneFired = true;
+        if (state === 'completed') {
+          this.live.delete(key);
+          const path = item.getSavePath();
+          if (!path) return;
+          this.put({ hub, id, path, at: this.host.now() });
+          return;
+        }
+        if (state === 'interrupted' && item.canResume?.()) {
+          return;
+        }
+        this.live.delete(key);
+      });
+    };
+    this.rememberLive(key, { item, doneFired: false, attachDone });
+    attachDone();
+    item.on?.('updated', (_ev, state) => {
+      if (state === 'interrupted' && item.canResume?.()) {
+        const cur = this.live.get(key);
+        if (!cur) this.rememberLive(key, { item, doneFired: false, attachDone });
+      }
     });
+  }
+
+  /** Resumes an interrupted Electron DownloadItem in place on its existing
+   * partial file when Chromium reports `canResume()`. */
+  resume(hub: string, id: string): 'resumed' | 'not_resumable' | 'unknown' {
+    const key = `${hub}\0${id}`;
+    const entry = this.live.get(key);
+    if (!entry) return 'unknown';
+    if (!entry.item.canResume?.() || typeof entry.item.resume !== 'function') {
+      if (entry.doneFired) this.live.delete(key);
+      return 'not_resumable';
+    }
+    if (entry.doneFired) {
+      entry.doneFired = false;
+      entry.attachDone();
+    }
+    try {
+      entry.item.resume();
+      return 'resumed';
+    } catch {
+      this.live.delete(key);
+      return 'not_resumable';
+    }
+  }
+
+  private rememberLive(key: string, entry: LiveDownload): void {
+    this.live.delete(key);
+    if (this.live.size >= MAX_LIVE) {
+      const oldest = this.live.keys().next().value;
+      if (oldest !== undefined) this.live.delete(oldest);
+    }
+    this.live.set(key, entry);
   }
 
   /** The downloads of `ids` recorded for `hub` whose file is still there. */
@@ -144,6 +213,10 @@ export class DownloadRecords {
 
   /** Forgets a paired hub's downloads (the hub was removed). */
   forgetHub(hub: string): void {
+    const prefix = `${hub}\0`;
+    for (const key of this.live.keys()) {
+      if (key.startsWith(prefix)) this.live.delete(key);
+    }
     const list = this.list();
     const kept = list.filter((r) => r.hub !== hub);
     if (kept.length === list.length) return;

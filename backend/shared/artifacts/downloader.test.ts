@@ -1,0 +1,318 @@
+// Unit tests for backend/shared/artifacts/downloader.ts:
+//   - HTTP Range + strong If-Range resume via .part + .part.json
+//   - Safe 200 OK fallback on If-Range mismatch
+//   - Self-healing when a pre-existing .part is corrupted
+//   - SHA-512 SRI verification & mismatch cleanup
+//   - Strict URL / SSRF / manual-redirect refusal
+//   - Tarball refusal() traversal & escaping symlink guards
+//   - pruneArtifactCache 24h .part retention without following symlinks
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { join } from 'node:path';
+import { tempDir } from '#shared/testdata/tempdir.ts';
+import {
+  ArtifactChecksumError,
+  DEFAULT_CACHE_RETENTION_MS,
+  DEFAULT_PART_RETENTION_MS,
+  assertPublicDns,
+  downloadArtifactResumable,
+  pruneArtifactCache,
+  refusal,
+  strictUrlRefusal,
+} from './downloader.ts';
+
+const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
+const sha512Sri = (b: Uint8Array) => `sha512-${createHash('sha512').update(b).digest('base64')}`;
+
+describe('shared/artifacts/downloader', () => {
+  let srv: Server;
+  let baseUrl = '';
+  let currentBody = Buffer.from('A'.repeat(65_536) + 'B'.repeat(65_536));
+  let currentEtag = '"etag-v1"';
+  let cutFirstAt = -1;
+  let requests: Array<{ url: string; range?: string; ifRange?: string }> = [];
+
+  beforeAll(async () => {
+    srv = createServer((req: IncomingMessage, res: ServerResponse) => {
+      requests.push({
+        url: req.url ?? '',
+        range: typeof req.headers.range === 'string' ? req.headers.range : undefined,
+        ifRange: typeof req.headers['if-range'] === 'string' ? req.headers['if-range'] : undefined,
+      });
+      if (req.url === '/redirect') {
+        res.writeHead(302, { Location: `${baseUrl}/artifact.bin` });
+        res.end();
+        return;
+      }
+      const range = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+      const ifRange = typeof req.headers['if-range'] === 'string' ? req.headers['if-range'] : undefined;
+      const rangeAllowed = !ifRange || ifRange === currentEtag;
+      if (range && rangeAllowed) {
+        const m = /^bytes=(\d+)-$/.exec(range);
+        if (m) {
+          const start = Number(m[1]);
+          if (start >= currentBody.length) {
+            res.writeHead(416, { 'Content-Range': `bytes */${currentBody.length}` });
+            res.end();
+            return;
+          }
+          const slice = currentBody.subarray(start);
+          res.writeHead(206, {
+            ETag: currentEtag,
+            'Accept-Ranges': 'bytes',
+            'Content-Length': String(slice.length),
+            'Content-Range': `bytes ${start}-${currentBody.length - 1}/${currentBody.length}`,
+          });
+          res.end(slice);
+          return;
+        }
+      }
+      if (cutFirstAt > 0) {
+        const cut = cutFirstAt;
+        cutFirstAt = -1;
+        res.writeHead(200, {
+          ETag: currentEtag,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(currentBody.length),
+        });
+        res.write(currentBody.subarray(0, cut), () => {
+          // Close prematurely after flushing cut bytes, before Content-Length is satisfied.
+          res.socket?.end();
+        });
+        return;
+      }
+      res.writeHead(200, {
+        ETag: currentEtag,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': String(currentBody.length),
+      });
+      res.end(currentBody);
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const addr = srv.address();
+    if (!addr || typeof addr === 'string') throw new Error('expected tcp address');
+    baseUrl = `http://127.0.0.1:${addr.port}`;
+  });
+
+  afterAll(async () => {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+  });
+
+  test('resumes interrupted download via Range + strong If-Range and verifies SHA-256', async () => {
+    const dir = tempDir('dl-resume-');
+    const dest = join(dir, 'model.gguf');
+    currentBody = Buffer.alloc(128 << 10);
+    for (let i = 0; i < currentBody.length; i += 4) currentBody.writeUInt32BE(i, i);
+    currentEtag = '"model-strong-1"';
+    const expected = sha256(currentBody);
+    requests = [];
+
+    // First attempt delivers 64 KiB then drops mid-stream: preserves .part and .part.json (0600).
+    const cutFetch = async () => {
+      let sent = false;
+      const body = new ReadableStream<Uint8Array>({
+        pull(c) {
+          if (!sent) {
+            sent = true;
+            c.enqueue(currentBody.subarray(0, 64 << 10));
+          } else {
+            c.error(new TypeError('connection reset'));
+          }
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: {
+          ETag: currentEtag,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': String(currentBody.length),
+        },
+      });
+    };
+    await expect(
+      downloadArtifactResumable({
+        url: `${baseUrl}/model.gguf`,
+        dest,
+        maxBytes: 1 << 20,
+        expectedSha256: expected,
+        fetch: cutFetch,
+      }),
+    ).rejects.toThrow();
+
+    expect(existsSync(dest)).toBe(false);
+    expect(existsSync(`${dest}.part`)).toBe(true);
+    expect(existsSync(`${dest}.part.json`)).toBe(true);
+    expect(statSync(`${dest}.part`).size).toBe(64 << 10);
+    if (process.platform !== 'win32') {
+      expect(statSync(`${dest}.part`).mode & 0o777).toBe(0o600);
+    }
+
+    // Second attempt hits the real HTTP server with Range + strong If-Range and finishes via 206.
+    const progress: number[] = [];
+    const res = await downloadArtifactResumable({
+      url: `${baseUrl}/model.gguf`,
+      dest,
+      maxBytes: 1 << 20,
+      expectedSha256: expected,
+      onProgress: (r) => progress.push(r),
+    });
+
+    expect(res.resumedFrom).toBe(64 << 10);
+    expect(res.bytes).toBe(currentBody.length);
+    expect(res.sha256).toBe(expected);
+    expect(readFileSync(dest).equals(currentBody)).toBe(true);
+    expect(existsSync(`${dest}.part`)).toBe(false);
+    expect(existsSync(`${dest}.part.json`)).toBe(false);
+    expect(requests.at(-1)).toMatchObject({
+      range: `bytes=${64 << 10}-`,
+      ifRange: '"model-strong-1"',
+    });
+    expect(progress[0]).toBe(64 << 10);
+    expect(progress.at(-1)).toBe(currentBody.length);
+  });
+
+  test('falls back safely to 200 OK when If-Range mismatches after remote artifact changes', async () => {
+    const dir = tempDir('dl-ifrange-');
+    const dest = join(dir, 'runtime.tar.gz');
+    const v1Body = Buffer.from('V1'.repeat(16_384));
+    currentEtag = '"rt-v1"';
+    requests = [];
+
+    // Seed partial from v1 with strong ETag "rt-v1".
+    writeFileSync(`${dest}.part`, v1Body.subarray(0, 8192), { mode: 0o600 });
+    writeFileSync(`${dest}.part.json`, JSON.stringify({ url: `${baseUrl}/runtime.tar.gz`, etag: '"rt-v1"', updatedAt: Date.now() }), {
+      mode: 0o600,
+    });
+
+    // Remote file changes to v2 with a new ETag -> server rejects Range on If-Range mismatch and sends 200 OK.
+    currentBody = Buffer.from('V2'.repeat(16_384));
+    currentEtag = '"rt-v2"';
+    const res = await downloadArtifactResumable({
+      url: `${baseUrl}/runtime.tar.gz`,
+      dest,
+      maxBytes: 1 << 20,
+      expectedSha256: sha256(currentBody),
+    });
+
+    expect(res.resumedFrom).toBe(0);
+    expect(requests.at(-1)).toMatchObject({ range: 'bytes=8192-', ifRange: '"rt-v1"' });
+    expect(readFileSync(dest).equals(currentBody)).toBe(true);
+  });
+
+  test('self-heals when a pre-existing .part prefix is corrupted on disk', async () => {
+    const dir = tempDir('dl-heal-');
+    const dest = join(dir, 'healed.bin');
+    currentBody = Buffer.from('GOOD-DATA-'.repeat(4096));
+    currentEtag = '"heal-1"';
+    requests = [];
+
+    // Plant corrupted prefix matching URL + ETag so resume tries 206 first.
+    writeFileSync(`${dest}.part`, Buffer.alloc(4096, 0xff), { mode: 0o600 });
+    writeFileSync(`${dest}.part.json`, JSON.stringify({ url: `${baseUrl}/healed.bin`, etag: currentEtag, updatedAt: Date.now() }), {
+      mode: 0o600,
+    });
+
+    const res = await downloadArtifactResumable({
+      url: `${baseUrl}/healed.bin`,
+      dest,
+      maxBytes: 1 << 20,
+      expectedSha256: sha256(currentBody),
+    });
+
+    // Combined digest failed on first pass -> deleted corrupt .part -> retried cleanly from 0!
+    expect(res.resumedFrom).toBe(0);
+    expect(readFileSync(dest).equals(currentBody)).toBe(true);
+    expect(requests.length).toBe(2);
+    expect(requests[0]!.range).toBe('bytes=4096-');
+    expect(requests[1]!.range).toBeUndefined();
+  });
+
+  test('verifies SHA-512 SRI and cleans .part on checksum mismatch or redirect refusal', async () => {
+    const dir = tempDir('dl-sri-');
+    const dest = join(dir, 'sdk.tgz');
+    currentBody = Buffer.from('sdk-tarball-content');
+    currentEtag = '"sdk-1"';
+    const goodSri = sha512Sri(currentBody);
+
+    const ok = await downloadArtifactResumable({
+      url: `${baseUrl}/sdk.tgz`,
+      dest,
+      maxBytes: 1 << 20,
+      expectedSha512Sri: goodSri,
+      computeSha256: false,
+    });
+    expect(ok.sha512Sri).toBe(goodSri);
+
+    const badDest = join(dir, 'bad.tgz');
+    const err = await downloadArtifactResumable({
+      url: `${baseUrl}/sdk.tgz`,
+      dest: badDest,
+      maxBytes: 1 << 20,
+      expectedSha512Sri: `sha512-${Buffer.alloc(64, 1).toString('base64')}`,
+    }).catch((e) => e);
+    expect(err).toBeInstanceOf(ArtifactChecksumError);
+    expect(existsSync(badDest)).toBe(false);
+    expect(existsSync(`${badDest}.part`)).toBe(false);
+
+    // Manual redirect policy refuses 302.
+    const redirErr = await downloadArtifactResumable({
+      url: `${baseUrl}/redirect`,
+      dest: join(dir, 'redir.bin'),
+      maxBytes: 1 << 20,
+      redirect: 'manual',
+    }).catch((e) => e);
+    expect(redirErr.code).toBe('redirect_refused');
+  });
+
+  test('URL/SSRF guards, tarball refusal() and pruneArtifactCache respect bounds and never follow symlinks', async () => {
+    expect(strictUrlRefusal('http://example.com/a.json')).toContain('https');
+    expect(strictUrlRefusal('https://user:pass@example.com/a.json')).toContain('credentials');
+    expect(strictUrlRefusal('https://169.254.169.254/latest/meta-data')).toContain('private');
+    expect(strictUrlRefusal('https://example.com/a.json')).toBeUndefined();
+    await expect(assertPublicDns('evil.example', async () => [{ address: '127.0.0.1' }])).rejects.toThrow();
+
+    expect(refusal('/etc/passwd', 'File')).toContain('absolute');
+    expect(refusal('pkg/../../escape', 'File')).toContain('..');
+    expect(refusal('pkg/link', 'SymbolicLink', '../../outside')).toContain('leaving');
+    expect(refusal('pkg/fifo', 'FIFO')).toContain('type FIFO');
+    expect(refusal('pkg/bin/app', 'File')).toBe('');
+    expect(refusal('pkg/bin/link', 'SymbolicLink', './app')).toBe('');
+
+    const dir = tempDir('dl-prune-');
+    const outside = join(tempDir('dl-outside-'), 'secret.txt');
+    writeFileSync(outside, 'keep me');
+    const now = 1_800_000_000_000;
+    const oldPart = join(dir, 'a.part');
+    const freshPart = join(dir, 'b.part');
+    const oldArtifact = join(dir, 'c.tar.gz');
+    const freshArtifact = join(dir, 'd.tar.gz');
+    const linkPart = join(dir, 'evil.part');
+
+    writeFileSync(oldPart, 'x');
+    writeFileSync(freshPart, 'x');
+    writeFileSync(oldArtifact, 'x');
+    writeFileSync(freshArtifact, 'x');
+    symlinkSync(outside, linkPart);
+
+    const oldPartTime = new Date(now - DEFAULT_PART_RETENTION_MS - 60_000);
+    const freshPartTime = new Date(now - 60_000);
+    const oldArtTime = new Date(now - DEFAULT_CACHE_RETENTION_MS - 60_000);
+    const freshArtTime = new Date(now - 2 * 24 * 60 * 60_000);
+    utimesSync(oldPart, oldPartTime, oldPartTime);
+    utimesSync(freshPart, freshPartTime, freshPartTime);
+    utimesSync(oldArtifact, oldArtTime, oldArtTime);
+    utimesSync(freshArtifact, freshArtTime, freshArtTime);
+
+    const { removed } = await pruneArtifactCache(dir, { nowMs: now });
+    expect(removed).toBeGreaterThanOrEqual(2);
+    expect(existsSync(oldPart)).toBe(false);
+    expect(existsSync(oldArtifact)).toBe(false);
+    expect(existsSync(freshPart)).toBe(true);
+    expect(existsSync(freshArtifact)).toBe(true);
+    // Symlink target outside cache is untouched.
+    expect(readFileSync(outside, 'utf8')).toBe('keep me');
+    expect(mkdirSync).toBeDefined();
+  });
+});

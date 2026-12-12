@@ -3,7 +3,17 @@
 // saving an editor's text. Listings and
 // file contents come from the hub's own routes (lib/files.ts).
 import { t } from '../../i18n';
-import { COPY_FROM_UNSUPPORTED, copyFromHub, isRemoteFile, sendBody, type UploadBody, type UploadOptions } from '../../lib/files';
+import {
+  abortUploadLease,
+  COPY_FROM_UNSUPPORTED,
+  copyFromHub,
+  isRemoteFile,
+  queryUploadLease,
+  sendBody,
+  type UploadBody,
+  type UploadLeaseInfo,
+  type UploadOptions,
+} from '../../lib/files';
 import { answer, type AnswerBody, ApiError, failureCode, failureDetail, httpCode, jsonInit, makeErrorText, request } from '../../lib/api';
 
 /** The state of a path on a machine. */
@@ -199,7 +209,15 @@ export const filesApi = {
     if (isRemoteFile(file) && file.machine && file.path) {
       const direct = await copyFromHub<Result>(
         `${base(m)}/copy-from`,
-        { from: file.machine, fromPath: file.path, path, ...(o.replace ? { replace: true } : {}) },
+        {
+          from: file.machine,
+          fromPath: file.path,
+          path,
+          ...(o.replace ? { replace: true } : {}),
+          ...(o.uploadId ? { uploadId: o.uploadId } : {}),
+          ...(o.offset ? { offset: o.offset } : {}),
+          ...(o.sourceFingerprint ? { sourceFingerprint: o.sourceFingerprint } : {}),
+        },
         { ...o, failure },
         (d) => d.result as Result,
       );
@@ -207,9 +225,22 @@ export const filesApi = {
     }
     const q = new URLSearchParams({ path });
     if (o.replace) q.set('replace', '1');
+    if (o.uploadId && o.offset && o.offset > 0) {
+      q.set('uploadId', o.uploadId);
+      q.set('offset', String(o.offset));
+      if (o.totalBytes !== undefined) q.set('totalBytes', String(o.totalBytes));
+      if (o.sourceFingerprint) q.set('sourceFingerprint', o.sourceFingerprint);
+    }
     const r = (await sendBody(`${base(m)}/upload?${q}`, file, { ...o, failure })) as Result;
     return r.paths?.[0] ?? path;
   },
+
+  /** Queries persisted byte offset of a resumable explorer upload. */
+  queryUpload: (m: string, uploadId: string, signal?: AbortSignal): Promise<UploadLeaseInfo | null> =>
+    queryUploadLease(base(m), uploadId, signal),
+
+  /** Explicitly aborts and deletes a resumable explorer upload's staged file. */
+  abortUpload: (m: string, uploadId: string): Promise<void> => abortUploadLease(base(m), uploadId),
 
   /** Saves text into path: the file must be as loaded (mtime and size), or
    * not exist ('new'), unless 'force'. A file changed meanwhile throws
