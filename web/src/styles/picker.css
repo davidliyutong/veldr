@@ -301,7 +301,14 @@ svg.picker-icon {
   white-space: nowrap;
 }
 /* The scope selector (ui/ScopeSelector.tsx): compact, as wide as what it
-   shows, in a panel's header. */
+   shows, in a panel's header, paired with a one-click Lock/Follow toggle. */
+.ui-scope-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+}
 .picker-button.ui-scope {
   min-width: 0;
   max-width: 16rem;
@@ -311,4 +318,18 @@ svg.picker-icon {
 }
 .picker-button.ui-scope .picker-icon > svg {
   color: var(--fg-dim);
+}
+.picker-button.ui-scope-locked {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--fg);
+}
+.picker-button.ui-scope-locked .picker-icon > svg {
+  color: var(--accent);
+}
+.ui-scope-group [data-scope-lock] {
+  flex: none;
+}
+.ui-scope-group[data-scope-mode='locked'] [data-scope-lock] {
+  color: var(--accent);
 }

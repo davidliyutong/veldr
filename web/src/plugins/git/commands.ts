@@ -14,11 +14,11 @@ import { Archive, GitBranchPlus, Minus, Plus, Tag } from 'lucide-react';
 import { t } from '../../i18n';
 import { refsOf, type GitChangeRef, type RepoRef } from '../../objects';
 import { useStore } from '../../state/store';
+import { followedDir, recentDirectory } from '../../state/panelScope';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import type { CommandDef, CommandTargets, IconComponent, RunOptions } from '../api';
 import { errorText, gitApi } from './api';
-import { gitFollowedDir, gitRecentDir } from './GitPanel';
 import { createBranch, createTag, diffOf, dirtyDiffs, renameBranch, stashPush } from './ops';
 import { notifyChangeAction, shownRepo } from './shownRepo';
 import { repoKey, runGit, useGit } from './state';
@@ -44,7 +44,7 @@ export async function focusedRepo(): Promise<Target | undefined> {
   const s = useStore.getState();
   const m = s.machineId;
   if (!m) return undefined;
-  const dir = gitFollowedDir() ?? gitRecentDir() ?? s.machines[m]?.info?.home;
+  const dir = followedDir(m, undefined, 'any') ?? recentDirectory(m, undefined, 'any') ?? s.machines[m]?.info?.home;
   if (!dir) return undefined;
   try {
     const info = await gitApi.repo(m, dir);

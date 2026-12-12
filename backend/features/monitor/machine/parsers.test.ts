@@ -341,4 +341,87 @@ describe('rates', () => {
     expect(r.diskIO(t0 + 120_000, 1 << 20, 0).readBytesPerSec).toBe(0);
     expect(r.diskIO(t0 + 121_000, 2 << 20, 512).readBytesPerSec).toBe(1 << 20);
   });
+
+  test('windowed accumulator holds cached rates across interleaved sub-window polls (t=0, 4ms, 12ms, 1000ms) without dropping to zero', () => {
+    const r = new Rates(500);
+    const t0 = 1_000_000;
+
+    // Cold start: t=0, t=4ms (summary), t=12ms (full) must NOT advance anchor,
+    // so t=1000ms computes the full 1 s rate cleanly.
+    expect(r.diskIO(t0, 0, 0).readBytesPerSec).toBe(0);
+    expect(r.diskIO(t0 + 4, 4_000, 1_000)).toEqual({
+      readBytesPerSec: 0,
+      writeBytesPerSec: 0,
+      readBytes: 4_000,
+      writeBytes: 1_000,
+    });
+    expect(r.diskIO(t0 + 12, 12_000, 3_000)).toEqual({
+      readBytesPerSec: 0,
+      writeBytesPerSec: 0,
+      readBytes: 12_000,
+      writeBytes: 3_000,
+    });
+    const at1s = r.diskIO(t0 + 1000, 1_000_000, 250_000);
+    expect(at1s).toEqual({
+      readBytesPerSec: 1_000_000,
+      writeBytesPerSec: 250_000,
+      readBytes: 1_000_000,
+      writeBytes: 250_000,
+    });
+
+    // Interleaved back-to-back calls (t+1004ms, t+1012ms) reuse cached rate,
+    // keep fresh cumulative bytes, and leave the anchor at t0+1000ms so t0+2000ms
+    // measures the full next second accurately.
+    expect(r.diskIO(t0 + 1004, 1_004_000, 251_000)).toEqual({
+      readBytesPerSec: 1_000_000,
+      writeBytesPerSec: 250_000,
+      readBytes: 1_004_000,
+      writeBytes: 251_000,
+    });
+    expect(r.diskIO(t0 + 1012, 1_012_000, 253_000)).toEqual({
+      readBytesPerSec: 1_000_000,
+      writeBytesPerSec: 250_000,
+      readBytes: 1_012_000,
+      writeBytes: 253_000,
+    });
+    expect(r.diskIO(t0 + 2000, 3_000_000, 750_000)).toEqual({
+      readBytesPerSec: 2_000_000,
+      writeBytesPerSec: 500_000,
+      readBytes: 3_000_000,
+      writeBytes: 750_000,
+    });
+
+    // Same anti-zeroing guarantee for per-interface network rates.
+    const netAt = (dt: number, rx: number, tx: number) => r.network(t0 + dt, new Map([['eth0', { rx, tx }]]));
+    expect(netAt(0, 0, 0).rxBytesPerSec).toBe(0);
+    expect(netAt(4, 2_000, 1_000).rxBytesPerSec).toBe(0);
+    expect(netAt(12, 6_000, 3_000).rxBytesPerSec).toBe(0);
+    expect(netAt(1000, 500_000, 200_000)).toMatchObject({
+      rxBytesPerSec: 500_000,
+      txBytesPerSec: 200_000,
+      interfaces: [{ name: 'eth0', rxBytesPerSec: 500_000, txBytesPerSec: 200_000 }],
+    });
+    expect(netAt(1004, 502_000, 201_000)).toMatchObject({
+      rxBytesPerSec: 500_000,
+      txBytesPerSec: 200_000,
+      rxBytes: 502_000,
+      interfaces: [{ name: 'eth0', rxBytesPerSec: 500_000, txBytesPerSec: 200_000, rxBytes: 502_000 }],
+    });
+    expect(netAt(1012, 506_000, 203_000)).toMatchObject({ rxBytesPerSec: 500_000, txBytesPerSec: 200_000 });
+    expect(netAt(2000, 1_500_000, 400_000)).toMatchObject({ rxBytesPerSec: 1_000_000, txBytesPerSec: 200_000 });
+
+    // Same anti-zeroing guarantee for CPU ticks.
+    const cpuTicks = (busy: number, idle: number) => ({
+      total: { total: busy + idle, idle },
+      cores: [{ total: busy + idle, idle }],
+    });
+    r.seedCpu(t0, cpuTicks(100, 900));
+    expect(r.sampleCpu(t0 + 1000, cpuTicks(200, 1000))).toEqual({ usagePct: 50, perCore: [50] });
+    // 4 ms later with identical ticks: must NOT drop to 0%.
+    expect(r.sampleCpu(t0 + 1004, cpuTicks(200, 1000))).toEqual({ usagePct: 50, perCore: [50] });
+    // 12 ms later with +1 busy tick: still holds cached 50% without advancing anchor.
+    expect(r.sampleCpu(t0 + 1012, cpuTicks(201, 1000))).toEqual({ usagePct: 50, perCore: [50] });
+    // 1000 ms after anchor: computes fresh 25% (+50 busy / +200 total).
+    expect(r.sampleCpu(t0 + 2000, cpuTicks(250, 1150))).toEqual({ usagePct: 25, perCore: [25] });
+  });
 });

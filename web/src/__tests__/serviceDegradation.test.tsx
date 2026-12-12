@@ -149,21 +149,13 @@ const ALL_TOKEN_SPECS: readonly TokenSpec[] = [
     token: FileExplorerService,
     makeHealthy: (): FileExplorerApi => ({
       fileMenuEntries: () => [],
-      followedDir: () => '/home/u',
-      recentDirectory: () => '/home/u',
       copyText: async () => {},
       stat: async () => [],
       write: async () => ({}),
     }),
-    invokeService: (api) => (api as FileExplorerApi).followedDir(),
+    invokeService: (api) => (api as FileExplorerApi).fileMenuEntries('m', ['/home/u']),
     makeThrowing: (err): FileExplorerApi => ({
       fileMenuEntries: () => {
-        throw err;
-      },
-      followedDir: () => {
-        throw err;
-      },
-      recentDirectory: () => {
         throw err;
       },
       copyText: async () => {

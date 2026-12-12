@@ -14,6 +14,7 @@ import { linuxMetrics, linuxProcesses } from './machine/linux.ts';
 import { Rates } from './machine/rates.ts';
 import { MONITOR_DEFAULTS, baseMetrics, osCpuTicks, type MonitorOptions, type Sampling } from './machine/sample.ts';
 import { sendSignal } from './machine/signal.ts';
+import { actOnRemovableVolume, listRemovableVolumes, type VolumeContext } from './machine/volumes.ts';
 
 export type { MonitorOptions } from './machine/sample.ts';
 
@@ -48,7 +49,8 @@ export const monitorMachine = (opts: Partial<MonitorOptions> = {}) =>
     const io = new Bounded();
     const rates = new Rates();
     if (o.platform === 'darwin') {
-      rates.cpu = osCpuTicks(o.cpus());
+      const seed = osCpuTicks(o.cpus());
+      if (seed) rates.seedCpu(Date.now(), seed);
     }
     const sampling = (summary = false): Sampling => ({ io, rates, o, env: env.environ(), signal: env.signal, summary });
     const fullMetrics = sampler(o.sampleTtlMs, () => {
@@ -66,11 +68,28 @@ export const monitorMachine = (opts: Partial<MonitorOptions> = {}) =>
       if (o.platform === 'darwin') return darwinProcesses(sampling());
       return { processes: [], total: 0, cores: 0, memTotalBytes: 0, timestampMs: Date.now() };
     });
+    const volumeCtx = (signal: AbortSignal): VolumeContext => ({
+      platform: o.platform,
+      io,
+      procRoot: o.procRoot,
+      sysRoot: o.sysRoot,
+      statfsMs: o.statfsMs,
+      readMs: o.readMs,
+      cmdTimeoutMs: o.cmdTimeoutMs,
+      env: env.environ(),
+      signal,
+      protectedRoots: [env.home],
+      dataRoots: [env.base, env.host, env.run],
+      ...(o.volumeRunner ? { run: o.volumeRunner } : {}),
+      ...(o.volumeHasBinary ? { hasBinary: o.volumeHasBinary } : {}),
+    });
     return {
       actions: {
         metrics: (p, ctx) => (p.summary ? summaryMetrics(ctx.signal) : fullMetrics(ctx.signal)),
         processes: (_, ctx) => processes(ctx.signal),
         signal: (p) => sendSignal(p.pid, p.signal),
+        volumesList: (_, ctx) => listRemovableVolumes(volumeCtx(ctx.signal)),
+        volumeAct: (p, ctx) => actOnRemovableVolume(volumeCtx(ctx.signal), p.id, p.action),
       },
     };
   });

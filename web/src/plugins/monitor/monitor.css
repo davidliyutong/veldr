@@ -33,6 +33,9 @@
   color: var(--fg);
   background: var(--bg-3);
 }
+.monitor-status-item.locked {
+  color: var(--accent);
+}
 .monitor-status-item .lucide {
   width: var(--ic-sm);
   height: var(--ic-sm);
@@ -104,6 +107,12 @@
 .monitor-card-empty {
   padding: 10px 2px;
   font-size: var(--fs-sm);
+}
+.monitor-card-scope {
+  display: flex;
+  align-items: center;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
 }
 
 .monitor-sections {
@@ -178,6 +187,17 @@
   width: 52px;
   height: 14px;
   flex: none;
+}
+.monitor-rate-spark {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.monitor-rate-scale {
+  font-size: var(--fs-xs);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 /* One line under a meter (load, what is available, swap): what does not
    fit is cut, never a second line. */
@@ -399,6 +419,192 @@
   gap: 6px;
   min-width: 0;
   margin: 0;
+}
+.monitor-tm-summary-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.monitor-tm-summary-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* ---- Task Manager Disk I/O & Network cards ---- */
+.monitor-tm-io-cards {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-1);
+}
+.monitor-tm-io-cards.wide {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.monitor-tm-io-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--card);
+}
+.monitor-tm-io-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-xs);
+}
+.monitor-tm-io-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-weight: 600;
+  color: var(--fg);
+  flex: none;
+}
+.monitor-tm-io-label .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--fg-dim);
+}
+.monitor-tm-io-rates {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+  font-size: var(--fs-xs);
+}
+.monitor-io-read {
+  color: var(--ds-chart-cyan);
+}
+.monitor-io-write {
+  color: var(--ds-chart-orange);
+}
+.monitor-tm-io-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--fs-xs);
+}
+.monitor-ifaces-toggle {
+  flex: none;
+  padding: 0 4px;
+  height: 16px;
+  min-height: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+.monitor-ifaces-toggle:hover,
+.monitor-ifaces-toggle[aria-expanded='true'] {
+  color: var(--fg);
+  border-color: var(--line-2);
+  background: var(--bg-2);
+}
+.monitor-ifaces-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 15rem;
+}
+
+/* ---- Removable storage volumes drawer ---- */
+.monitor-volumes {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--line-2);
+  background: var(--bg-1);
+}
+.monitor-volumes-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.monitor-volumes-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  font-size: var(--fs-sm);
+  color: var(--fg);
+}
+.monitor-volumes-title .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--fg-dim);
+}
+.monitor-volumes-empty {
+  padding: 6px 2px;
+  font-size: var(--fs-xs);
+}
+.monitor-volumes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.monitor-volume-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  background: var(--card);
+}
+.monitor-volume-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: var(--fs-xs);
+}
+.monitor-volume-label {
+  flex: 1;
+  min-width: 0;
+  font-weight: 600;
+  font-size: var(--fs-sm);
+}
+.monitor-volume-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: var(--fs-xs);
+}
+.monitor-volume-path {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+}
+.monitor-volume-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
 }
 
 /* The filter of the processes, and how many it shows. */

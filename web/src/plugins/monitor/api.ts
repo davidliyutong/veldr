@@ -137,6 +137,36 @@ export interface SignalReply {
   signal: SignalName;
 }
 
+export type VolumeBus = 'usb' | 'mmc' | 'thunderbolt' | 'external';
+export type VolumeAction = 'mount' | 'unmount' | 'eject';
+
+export interface RemovableVolume {
+  id: string;
+  wholeDisk?: string;
+  label: string;
+  model?: string;
+  fsType?: string;
+  bus: VolumeBus;
+  mounted: boolean;
+  mountPoint?: string;
+  readOnly?: boolean;
+  ejectable: boolean;
+  totalBytes: number;
+  usedBytes?: number;
+  availBytes?: number;
+}
+
+export interface VolumesListReply {
+  supported: boolean;
+  toolMissing?: boolean;
+  volumes: RemovableVolume[];
+}
+
+export interface VolumeActReply {
+  volume?: RemovableVolume;
+  mountPoint?: string;
+}
+
 export class MonitorError extends ApiError {}
 
 const fail = failureOf((code, message) => new MonitorError(code, message));
@@ -160,5 +190,15 @@ export const monitorApi = {
   async signal(m: string, pid: number, sig: SignalName): Promise<SignalReply> {
     const r = await request(`${base(m)}/signal`, jsonInit('POST', { pid, signal: sig }));
     return answer<SignalReply>(r, fail);
+  },
+
+  async volumes(m: string, signal?: AbortSignal): Promise<VolumesListReply> {
+    const r = await request(`${base(m)}/volumes`, { signal });
+    return answer<VolumesListReply>(r, fail);
+  },
+
+  async volumeAct(m: string, id: string, action: VolumeAction): Promise<VolumeActReply> {
+    const r = await request(`${base(m)}/volumes/${action}`, jsonInit('POST', { id }));
+    return answer<VolumeActReply>(r, fail);
   },
 };

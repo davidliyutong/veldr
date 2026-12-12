@@ -141,10 +141,48 @@ describe('request categories', () => {
     expect(op('GET', '/api/m/local/privacy')).toBe('machines');
     expect(op('POST', '/api/m/local/p/chat/host/stop')).toBe('machines');
     expect(op('GET', '/api/p/chat/hosts')).toBe('machines');
+    expect(op('GET', '/api/m/local/p/monitor/volumes')).toBe('machines');
+    for (const action of ['mount', 'unmount', 'eject']) expect(op('POST', `/api/m/local/p/monitor/volumes/${action}`)).toBe('machines');
     expect(op('GET', '/api/v1/term')).toBe('terminal');
     for (const path of ['/api/p/collab', '/api/p/collab/mcp', '/api/p/collab/sessions', '/api/p/collab/config/publish'])
       expect(op('POST', path)).toBe('collab');
     for (const o of ['machines', 'collab'] as const) expect(deviceClassAllows('mobile', o)).toBe(false);
+  });
+
+  test('monitor/volumes requires machine-level access, denying users who only hold monitor:operate while metrics and signal stay allowed', () => {
+    const access = new Access([
+      { subject: 'mon-only', tag: 'plugin:monitor', level: 'operate' },
+      { subject: 'mon-scoped', tag: 'machine:x,plugin:monitor', level: 'operate' },
+      { subject: 'mach-ops', tag: 'machine:x', level: 'operate' },
+    ]);
+    const check = (user: string, method: string, path: string, requiredLevel: 'view' | 'operate' = 'operate') => {
+      const target = requestTarget(method, path, access);
+      return access.evaluate({
+        user,
+        client: 'remote',
+        deviceClass: 'desktop',
+        resourceTags: target.tags,
+        requiredLevel,
+        operation: target.operation,
+      });
+    };
+
+    for (const u of ['mon-only', 'mon-scoped']) {
+      // Metrics and process signals remain allowed for monitor:operate users.
+      expect(check(u, 'GET', '/api/m/x/p/monitor/metrics', 'view').allowed).toBe(true);
+      expect(check(u, 'POST', '/api/m/x/p/monitor/signal', 'operate').allowed).toBe(true);
+      // Removable volume listing and mutations are denied (machines category without plugin:monitor tag).
+      expect(check(u, 'GET', '/api/m/x/p/monitor/volumes', 'view').allowed).toBe(false);
+      for (const action of ['mount', 'unmount', 'eject']) {
+        expect(check(u, 'POST', `/api/m/x/p/monitor/volumes/${action}`, 'operate').allowed).toBe(false);
+      }
+    }
+
+    // Machine operators can list and act on removable volumes.
+    expect(check('mach-ops', 'GET', '/api/m/x/p/monitor/volumes', 'view').allowed).toBe(true);
+    for (const action of ['mount', 'unmount', 'eject']) {
+      expect(check('mach-ops', 'POST', `/api/m/x/p/monitor/volumes/${action}`, 'operate').allowed).toBe(true);
+    }
   });
 
   test('a path without a category fails closed for mobile clients only', () => {

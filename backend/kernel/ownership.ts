@@ -253,6 +253,10 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('GET', '/api/m/:id/p/monitor/metrics', 'backend'),
   r('GET', '/api/m/:id/p/monitor/processes', 'backend'),
   r('POST', '/api/m/:id/p/monitor/signal', 'backend'),
+  r('GET', '/api/m/:id/p/monitor/volumes', 'backend'),
+  r('POST', '/api/m/:id/p/monitor/volumes/mount', 'backend'),
+  r('POST', '/api/m/:id/p/monitor/volumes/unmount', 'backend'),
+  r('POST', '/api/m/:id/p/monitor/volumes/eject', 'backend'),
 
   // AI usage.
   r('GET', '/api/p/usage', 'backend'),

@@ -34,9 +34,8 @@ import {
   Undo2,
 } from 'lucide-react';
 import { useStore } from '../../state/store';
-import { usePanelScope } from '../../state/panelScope';
+import { useWorkbenchTarget } from '../../state/panelScope';
 import { useGitAiHooks } from './aiHooks';
-import { useTerms } from '../../state/terms';
 import { openMenu, type MenuEntry, type MenuItem } from '../../contextMenu';
 import { commandItem, commandsFor } from '../../commandItem';
 import { runCommand } from '../../keymap';
@@ -73,9 +72,7 @@ import { FileIcon } from '../../fileIcons';
 import { findFiles } from '../../mentions/files';
 import { useMentionField } from '../../mentions/useMentions';
 import { confirmForcePush, confirmSync, fetchFrom, pickBranch, pickBranchToDelete, pullFrom, pushTo, repoItems } from './pickers';
-import { actions, current, paneDirectory } from '../../actions';
-import { recentSpots } from '../../paneHistory';
-import * as L from '../../term/layout';
+import { actions } from '../../actions';
 import { FileExplorerService, FileOpenerService, resolveService, serviceRegistry } from '../platform';
 import { pluginMenuEntries } from '../registry';
 import { gitApi, type Stash, type StatusFile, type WorktreeInfo } from './api';
@@ -225,13 +222,6 @@ export function rowFiles(rows: readonly ChangeRow[]): GroupedFile[] {
   return out;
 }
 
-/** The machine and workspace shown (as files/FilesPanel followedDir
- * reads them): what the panel follows belongs to them. */
-function placeOf(): string {
-  const m = useStore.getState().machineId;
-  return m ? `${m}\u0000${current()?.ws?.id ?? ''}` : '';
-}
-
 /** The repositories of the directory the panel follows: the answer for
  * it, else (while it is asked, or after a failure that says nothing about
  * it) what the panel last showed in this workspace of this machine
@@ -246,76 +236,6 @@ function useShownRepos(m: string | undefined, place: string, dir: string | undef
   if (known) return found;
   const last = place ? lastShown.get(place) : undefined;
   return last ? { roots: last } : found;
-}
-
-/** Directory a pane targets for Git: a Git diff/graph pane's repository,
- * else the pane's directory (terminal, VS Code, file editor, preview). */
-function gitPaneDir(m: string, leaf: L.Leaf): string | undefined {
-  if (L.isPluginLeaf(leaf) && leaf.view.plugin === 'git' && typeof leaf.view.repo === 'string' && leaf.view.repo) {
-    return leaf.view.repo;
-  }
-  const dir = paneDirectory(m, leaf);
-  if (dir) return dir;
-  if (L.isPluginLeaf(leaf) && leaf.view.plugin === 'files' && leaf.view.kind === 'editor' && typeof leaf.view.path === 'string') {
-    const p = leaf.view.path;
-    const i = p.lastIndexOf('/');
-    return i > 0 ? p.slice(0, i) : p ? '/' : undefined;
-  }
-  return undefined;
-}
-
-function fallbackFollowedDir(): string | undefined {
-  const c = current();
-  if (!c) return undefined;
-  const leaf = c.tab && c.focused ? L.leafOf(c.tab.root, c.focused) : null;
-  if (!leaf) return c.ws?.cwd || undefined;
-  if (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf)) return paneDirectory(c.m, leaf) ?? (c.ws?.cwd || undefined);
-  return undefined;
-}
-
-function fallbackRecentDirectory(): string | undefined {
-  const c = current();
-  if (!c?.ws) return undefined;
-  for (const s of recentSpots()) {
-    if (s.m !== c.m) continue;
-    const leaf = c.ws.tabs.map((tab) => L.leafOf(tab.root, s.pane)).find(Boolean);
-    if (leaf && (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf))) {
-      const dir = paneDirectory(c.m, leaf);
-      if (dir) return dir;
-    }
-  }
-  return c.ws.cwd || undefined;
-}
-
-/** Focused directory for Git tracking: terminals and VS Code panes (from
- * FileExplorerService.followedDir when present), plus file editors, previews,
- * and Git diff/graph panes. */
-export function gitFollowedDir(): string | undefined {
-  const explorer = serviceRegistry.peek(FileExplorerService);
-  const dir = explorer ? explorer.followedDir() : fallbackFollowedDir();
-  if (dir) return dir;
-  const c = current();
-  if (!c?.tab || !c.focused) return undefined;
-  const leaf = L.leafOf(c.tab.root, c.focused);
-  return leaf ? gitPaneDir(c.m, leaf) : undefined;
-}
-
-/** Directory of the pane focused last in this workspace that has one
- * (terminal, VS Code, editor, preview, or Git pane). */
-export function gitRecentDir(): string | undefined {
-  const c = current();
-  if (c?.ws) {
-    for (const s of recentSpots()) {
-      if (s.m !== c.m) continue;
-      const leaf = c.ws.tabs.map((tab) => L.leafOf(tab.root, s.pane)).find(Boolean);
-      if (leaf) {
-        const dir = gitPaneDir(c.m, leaf);
-        if (dir) return dir;
-      }
-    }
-  }
-  const explorer = serviceRegistry.peek(FileExplorerService);
-  return explorer ? explorer.recentDirectory() : fallbackRecentDirectory();
 }
 
 /** The panel's view of a repository: its tab, kept in this browser. */
@@ -335,36 +255,20 @@ const CHANGE_LABELS: Record<string, [MessageKey, MessageKey]> = {
 };
 export function GitPanel() {
   // What it shows (docs/features/31-git.md): the repository of the pane it
-  // follows (the focused pane's directory, on the machine shown), or the
-  // one pinned in its header's scope row.
-  const scope = usePanelScope('git');
-  const shownMachine = useStore((s) => s.machineId) ?? undefined;
+  // follows (via unified WorkbenchTargetScope), or the one pinned in its
+  // header's scope row (including repositories on other machines).
+  const scope = useWorkbenchTarget('git', { paneKinds: 'any', followOnly: true });
+  const machines = useStore((s) => s.machines);
   // The machine followed: the pane's.
   const fm = scope.followed.m ?? undefined;
-  const followHome = useStore((s) => (fm ? s.machines[fm]?.info?.home : undefined));
-  // Warm lazy FileExplorerService when GitPanel mounts so file menus and
-  // followedDir work even when the user opens Git before Files.
+  const followHome = scope.home;
+  // Warm lazy FileExplorerService when GitPanel mounts so file context menus
+  // work even when the user opens Git before Files.
   useEffect(() => {
     if (!serviceRegistry.peek(FileExplorerService)) void resolveService(FileExplorerService);
   }, []);
-  const paneDir = useTerms(gitFollowedDir);
-  const paneDir2 = useStore(gitFollowedDir);
-  // The panes followed are the machine shown's.
-  const followsShown = fm === shownMachine;
-  const dir = followsShown ? (paneDir ?? paneDir2) : undefined;
-  // The workspace selected is in the layout (the machine shown, m, in the
-  // UI's store).
-  const place = useTerms(placeOf);
-  // The directory followed last in this workspace of this machine, kept
-  // while another pane (a browser, a panel) has the focus; never another
-  // machine's or workspace's.
-  const [lastDir, setLastDir] = useState<{ place: string; dir: string }>();
-  useEffect(() => {
-    if (dir) setLastDir({ place, dir });
-  }, [dir, place]);
-  const kept = lastDir?.place === place ? lastDir.dir : undefined;
-  const shownDir = followsShown ? (dir ?? kept ?? gitRecentDir() ?? followHome) : followHome;
-  const { roots, error } = useShownRepos(fm, followsShown ? place : '', shownDir);
+  const shownDir = scope.cwd;
+  const { roots, error } = useShownRepos(fm, scope.place, shownDir);
   const reposMap = useGit((s) => s.repos);
   const { allRoots, worktreesMap } = useMemo(() => {
     if (!fm || !roots?.length) return { allRoots: roots, worktreesMap: {} as Record<string, WorktreeInfo> };
@@ -403,9 +307,10 @@ export function GitPanel() {
   const followedRoot = allRoots?.[0];
   const root = pinnedRepo ?? followedRoot;
   const st = useRepo(m, root);
-  const machineLabel = useStore((s) => (pinned && pinned.m !== fm ? s.machines[pinned.m]?.label : undefined));
+  const pinnedValue = pinnedRepo && pinned ? (pinned.m === fm ? pinnedRepo : `${pinned.m}\0${pinnedRepo}`) : undefined;
   // The repositories it may be pinned to: the one followed with those
-  // nested in it and its worktrees, and the one pinned.
+  // nested in it and its worktrees, known repositories on other connected
+  // machines (so the user can lock directly across machines), and the one pinned.
   const options = useMemo(() => {
     const items = repoItems(allRoots ?? [], {
       kinds: fm ? Object.assign({}, ...(allRoots ?? []).map((r) => reposMap[repoKey(fm, r)]?.info?.nestedKinds)) : undefined,
@@ -413,28 +318,61 @@ export function GitPanel() {
       info: (r) => (fm ? reposMap[repoKey(fm, r)]?.info : undefined),
       home: followHome,
     });
-    if (pinnedRepo && !(m === fm && items.some((i) => i.value === pinnedRepo)))
+    const seenOther = new Set<string>();
+    for (const [key, entry] of Object.entries(reposMap)) {
+      const sep = key.indexOf('\0');
+      if (sep <= 0) continue;
+      const otherM = key.slice(0, sep);
+      const otherRepo = entry.info?.root ?? key.slice(sep + 1);
+      if (!otherRepo || otherM === fm || !machines[otherM]) continue;
+      const val = `${otherM}\0${otherRepo}`;
+      if (seenOther.has(val)) continue;
+      seenOther.add(val);
       items.push({
-        value: pinnedRepo,
+        value: val,
+        label: baseName(otherRepo),
+        description: [machines[otherM]?.label ?? otherM, otherRepo].filter(Boolean).join(' · '),
+        clipStart: true,
+        icon: <FolderGit2 />,
+      });
+    }
+    if (pinnedValue && pinnedRepo && !items.some((i) => i.value === pinnedValue))
+      items.push({
+        value: pinnedValue,
         label: baseName(pinnedRepo),
-        description: [machineLabel, pinnedRepo].filter(Boolean).join(' · '),
+        description: [pinned && pinned.m !== fm ? machines[pinned.m]?.label : undefined, pinnedRepo].filter(Boolean).join(' · '),
         clipStart: true,
         icon: <FolderGit2 />,
       });
     return items;
-  }, [allRoots, fm, m, reposMap, worktreesMap, followHome, pinnedRepo, machineLabel]);
-  /** Pins the repository repo (of the machine it is listed for), or
+  }, [allRoots, fm, reposMap, worktreesMap, followHome, machines, pinned, pinnedRepo, pinnedValue]);
+  /** Pins the repository (on the followed machine or another machine), or
    * follows again. */
-  const pin = (repo: string | undefined) => {
-    if (!repo) return scope.pin(undefined);
-    const on = repo === pinnedRepo && pinned ? pinned.m : (fm ?? m);
-    if (on) scope.pin({ m: on, repo });
+  const pin = (val: string | undefined) => {
+    if (!val) return scope.pin(undefined);
+    const sep = val.indexOf('\0');
+    if (sep > 0) {
+      scope.pin({ m: val.slice(0, sep), repo: val.slice(sep + 1) });
+      return;
+    }
+    const on = fm ?? m;
+    if (on) scope.pin({ m: on, repo: val });
   };
   // A repository nested in the one shown: opened (pinned) from its row.
   const nested = m && root ? reposMap[repoKey(m, root)]?.info?.nested : undefined;
   const openable = useMemo(() => [...new Set([...(m === fm ? (allRoots ?? []) : []), ...(nested ?? [])])], [m, fm, allRoots, nested]);
+  const shownWorktrees = useMemo(() => {
+    if (m === fm) return worktreesMap;
+    const wts: Record<string, WorktreeInfo> = {};
+    const list = m && root ? reposMap[repoKey(m, root)]?.info?.worktrees : undefined;
+    for (const w of list ?? []) {
+      if (w.bare || !w.path) continue;
+      if (!wts[w.path] || w.main) wts[w.path] = w;
+    }
+    return wts;
+  }, [m, fm, root, reposMap, worktreesMap]);
   const repoScope = (
-    <ScopeSelector<string> options={options} pinned={pinnedRepo} followed={followedRoot} label={t('git.repository')} onChange={pin} />
+    <ScopeSelector<string> options={options} pinned={pinnedValue} followed={followedRoot} label={t('git.repository')} onChange={pin} />
   );
 
   if (!m) return <GitState repoScope={repoScope}>{<EmptyState>{t('git.noMachine')}</EmptyState>}</GitState>;
@@ -463,7 +401,7 @@ export function GitPanel() {
       root={root}
       st={st}
       allRoots={openable}
-      worktrees={worktreesMap}
+      worktrees={shownWorktrees}
       onOpenRepo={(r) => scope.pin({ m, repo: r })}
       repoScope={repoScope}
       cutShort={cutShort ? (cutShort.nested?.length ?? 0) : undefined}

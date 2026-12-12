@@ -328,52 +328,32 @@ async function darwinCPU(s: Sampling, m: Metrics): Promise<void> {
     return;
   }
 
-  let prev = rates.cpu;
+  const now = Date.now();
+  const sampled = rates.sampleCpu(now, cur0);
+  if (sampled) {
+    m.cpu.usagePct = sampled.usagePct;
+    if (sampled.perCore) m.cpu.perCore = sampled.perCore;
+    return;
+  }
+
+  // Very first cold sample (no prior anchor or 0 ticks elapsed since startup seed).
   let cur = cur0;
-
-  if (prev && cur.total.total > prev.total.total) {
-    rates.cpu = cur;
-    m.cpu.usagePct = cpuDeltaPct(prev.total, cur.total);
-    m.cpu.perCore =
-      cur.cores.length > 0 && cur.cores.length === prev.cores.length ? cur.cores.map((c, i) => cpuDeltaPct(prev!.cores[i], c)) : undefined;
-    rates.cpuPct = m.cpu.usagePct;
-    rates.cpuPerCore = m.cpu.perCore;
-    return;
-  }
-
-  // Back-to-back read within the same kernel tick after an earlier sample.
-  if (prev && rates.cpuPct !== null) {
-    m.cpu.usagePct = rates.cpuPct;
-    if (rates.cpuPerCore) m.cpu.perCore = rates.cpuPerCore;
-    return;
-  }
-
-  // Very first cold sample (no prior baseline or 0 ticks elapsed since startup seed).
   if (o.cpuGapMs > 0 && !s.signal.aborted) {
     await new Promise((r) => setTimeout(r, o.cpuGapMs));
     const again = s.signal.aborted ? null : osCpuTicks(o.cpus());
     if (again && again.total.total > cur.total.total) {
-      prev = cur;
-      cur = again;
-      rates.cpu = again;
-      m.cpu.usagePct = cpuDeltaPct(prev.total, cur.total);
-      m.cpu.perCore =
-        cur.cores.length > 0 && cur.cores.length === prev.cores.length
-          ? cur.cores.map((c, i) => cpuDeltaPct(prev!.cores[i], c))
-          : undefined;
-      rates.cpuPct = m.cpu.usagePct;
-      rates.cpuPerCore = m.cpu.perCore;
+      const rate = rates.recordCpuPair(Date.now(), cur, again);
+      m.cpu.usagePct = rate.usagePct;
+      if (rate.perCore) m.cpu.perCore = rate.perCore;
       return;
     }
     if (again) cur = again;
   }
 
   // Fallback baseline when delta is still 0 (e.g. cpuGapMs === 0): cumulative share since boot.
-  rates.cpu = cur;
+  rates.seedCpu(Date.now(), cur);
   m.cpu.usagePct = cpuDeltaPct({ total: 0, idle: 0 }, cur.total);
   if (cur.cores.length > 0) m.cpu.perCore = cur.cores.map((c) => cpuDeltaPct({ total: 0, idle: 0 }, c));
-  rates.cpuPct = m.cpu.usagePct;
-  rates.cpuPerCore = m.cpu.perCore;
 }
 
 /** One sample of a Mac's metrics: CPU, load, total RAM and uptime in-process,

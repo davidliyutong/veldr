@@ -107,6 +107,35 @@ export const processes = z.looseObject({
   timestampMs: num,
 });
 
+export const removableVolume = z.looseObject({
+  id: z.string(),
+  wholeDisk: z.string().optional(),
+  label: z.string(),
+  model: z.string().optional(),
+  fsType: z.string().optional(),
+  bus: z.enum(['usb', 'mmc', 'thunderbolt', 'external']),
+  mounted: z.boolean(),
+  mountPoint: z.string().optional(),
+  readOnly: z.boolean().optional(),
+  ejectable: z.boolean(),
+  totalBytes: num,
+  usedBytes: opt,
+  availBytes: opt,
+});
+
+export const volumesList = z.looseObject({
+  supported: z.boolean(),
+  toolMissing: z.boolean().optional(),
+  volumes: list(removableVolume),
+});
+
+export const volumeAction = z.enum(['mount', 'unmount', 'eject']);
+
+export const volumeActResult = z.looseObject({
+  volume: removableVolume.optional(),
+  mountPoint: z.string().optional(),
+});
+
 /** The largest pid: kill(2)'s pid_t is 32 bits, and a larger number would
  * wrap on a machine that passes it on as an int (4294967295 is -1, every
  * process of the user). */
@@ -122,5 +151,14 @@ export const monitorProtocol = defineProtocol('monitor', {
     params: z.object({ pid: z.int().min(2).max(MAX_PID), signal: z.string() }),
     result: z.looseObject({ ok: z.boolean(), pid: num, signal: z.string() }),
     timeoutMs: 10_000,
+  },
+  /** On-demand listing of external/removable storage volumes (USB, SD/MMC,
+   * Thunderbolt, hotplug). Separate from high-frequency metrics polling. */
+  volumesList: { params: z.object({}), result: volumesList, timeoutMs: 15_000 },
+  /** Mounts, unmounts or safely ejects a verified removable volume. */
+  volumeAct: {
+    params: z.object({ id: z.string().min(1).max(256), action: volumeAction }),
+    result: volumeActResult,
+    timeoutMs: 30_000,
   },
 });

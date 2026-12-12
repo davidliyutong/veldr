@@ -1023,6 +1023,70 @@ describe('monitor UI components', () => {
       setVis(false);
     }
   });
+
+  it('omits throughput history points on summary=1 polls and supports locking MonitorStatusItem to a remote machine', async () => {
+    const cpuMetrics: Metrics = {
+      ...sampleMetrics,
+      hostname: 'cpu-box',
+      cpu: { ...sampleMetrics.cpu, usagePct: 11 },
+      gpus: [],
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const m = /\/api\/m\/([^/]+)\//.exec(url)?.[1];
+        const base = m === 'cpu' ? cpuMetrics : sampleMetrics;
+        const body = url.includes('summary=1')
+          ? {
+              ...base,
+              network: { rxBytesPerSec: 0, txBytesPerSec: 0, rxBytes: 0, txBytes: 0 },
+              diskIO: { readBytesPerSec: 0, writeBytesPerSec: 0, readBytes: 0, writeBytes: 0 },
+              disks: [],
+            }
+          : base;
+        return new Response(JSON.stringify(body), { status: 200 });
+      }),
+    );
+
+    useStore.setState({
+      order: ['gpu', 'cpu'],
+      machineId: 'gpu',
+      panelScopes: {},
+      machines: {
+        gpu: { id: 'gpu', label: 'GPU Server', kind: 'ssh', status: 'ready', platform: 'linux/amd64', enabled: true, updated_at: 0 },
+        cpu: { id: 'cpu', label: 'CPU Box', kind: 'ssh', status: 'ready', platform: 'linux/amd64', enabled: true, updated_at: 0 },
+      },
+    });
+
+    await act(async () => root.render(createElement(MonitorStatusItem)));
+    // Summary poll records CPU/mem in history, but must NOT inject 0s into rx/tx/diskRead/diskWrite.
+    const sumPt = useMonitor.getState().machines.gpu?.history.at(-1);
+    expect(sumPt?.cpu).toBe(42.3);
+    expect(sumPt?.rx).toBeUndefined();
+    expect(sumPt?.diskRead).toBeUndefined();
+
+    // Open status popover -> upgrades to full metrics (populates rx/tx/diskRead/diskWrite) and exposes machine lock switch.
+    const btn = host.querySelector<HTMLButtonElement>('.monitor-status-item')!;
+    await act(async () => btn.click());
+    const fullPt = useMonitor.getState().machines.gpu?.history.at(-1);
+    expect(fullPt?.rx).toBe(sampleMetrics.network.rxBytesPerSec);
+    expect(fullPt?.diskRead).toBe(sampleMetrics.diskIO.readBytesPerSec);
+
+    // Lock status bar to GPU Server, then switch active machine to CPU Box: status bar stays on GPU Server!
+    const lockBtn = document.body.querySelector<HTMLButtonElement>('[data-monitor-status-scope] [data-scope-lock]')!;
+    await act(async () => lockBtn.click());
+    expect(host.querySelector('[data-monitor-locked]')).not.toBeNull();
+    await act(async () => useStore.getState().selectMachine('cpu'));
+    expect(host.querySelector('.monitor-status-item')!.textContent).toContain('42%');
+    expect(document.body.querySelector('[data-monitor-card="status"]')?.getAttribute('data-machine')).toBe('gpu');
+
+    // Unlock -> follows active machine (CPU Box) again.
+    await act(async () => document.body.querySelector<HTMLButtonElement>('[data-monitor-status-scope] [data-scope-lock]')!.click());
+    await act(async () => void (await vi.advanceTimersByTimeAsync(0)));
+    expect(host.querySelector('[data-monitor-locked]')).toBeNull();
+    expect(host.querySelector('.monitor-status-item')!.textContent).toContain('11%');
+    useStore.setState({ panelScopes: {} });
+  });
 });
 
 describe('monitor state abort and loading-flag races', () => {

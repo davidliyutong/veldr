@@ -22,7 +22,7 @@ import { Puzzle } from 'lucide-react';
 import { PluginBoundary } from '../components/PluginBoundary';
 import { t } from '../i18n';
 import type { MenuEntry } from '../contextMenu';
-import { PanelInstance } from '../state/panelScope';
+import { PanelInstance } from '../state/panelInstance';
 import type { ActionBarItem } from '../ui/ActionBar';
 import { PanelActionsSlot } from '../ui/PanelActions';
 import { EmptyState } from '../ui/States';

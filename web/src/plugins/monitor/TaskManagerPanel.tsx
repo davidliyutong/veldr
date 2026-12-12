@@ -16,7 +16,25 @@
 // `monitor.confirmKill` is on (and always for the product's own), else a
 // kill under the pointer is held; ending several is held, or asked.
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { Check, ChevronsDownUp, ChevronsUpDown, Pause, Play, RefreshCw, Search, Skull, Square, UserRound } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  FolderOpen,
+  HardDrive,
+  Network,
+  Pause,
+  Play,
+  RefreshCw,
+  Search,
+  Skull,
+  Square,
+  Usb,
+  UserRound,
+  X,
+} from 'lucide-react';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import { usePanelScope } from '../../state/panelScope';
@@ -41,9 +59,11 @@ import {
   HoldButton,
   HoverCard,
   IconButton,
+  LoadingState,
   NoticeBar,
   runBatch,
   Segmented,
+  Spinner,
   Table,
   Tooltip,
   Truncate,
@@ -56,8 +76,9 @@ import {
   type TableColumn,
   type Tone,
 } from '../../ui';
+import { FileOpenerService, serviceRegistry } from '../platform';
 import { APP_NAME } from '../../brand';
-import { errorText, monitorApi, type Metrics, type ProcessInfo, type SignalName } from './api';
+import { errorText, monitorApi, type Metrics, type ProcessInfo, type RemovableVolume, type SignalName, type VolumeAction } from './api';
 import {
   branchPids,
   buildFlatProcessList,
@@ -66,6 +87,7 @@ import {
   collectSubtreeProcesses,
   formatBytes,
   formatPct,
+  formatRate,
   formatUptime,
   metricLevel,
   peakGpuPct,
@@ -75,7 +97,19 @@ import {
   type SortDir,
   type SortKey,
 } from './model';
-import { fetchMetrics, fetchProcesses, sendProcessSignal, subscribeMetrics, subscribeProcesses, useMonitor } from './state';
+import { RateSparkline } from './DashboardCard';
+import {
+  actOnVolume,
+  fetchMetrics,
+  fetchProcesses,
+  fetchVolumes,
+  sendProcessSignal,
+  subscribeMetrics,
+  subscribeProcesses,
+  useMonitor,
+  type HistoryPoint,
+  type MachineMonitorState,
+} from './state';
 
 /** The panel's id, and its scope's (state/panelScope.ts). */
 const PANEL = 'monitor';
@@ -177,6 +211,7 @@ export function TaskManagerPanel() {
 
   const st = useMonitor((s) => (m ? s.machines[m] : undefined));
   const metrics = st?.metrics;
+  const history = st?.history ?? [];
   const procReply = st?.processes;
 
   // How the list is shown and sorted is kept for the next visit (the panel
@@ -186,6 +221,7 @@ export function TaskManagerPanel() {
   const [sortDir, setSortDir] = usePersistentState<SortDir>('monitor.sortDir', 'desc');
   const [query, setQuery] = useState('');
   const [paused, setPaused] = useState(false);
+  const [volumesOpen, setVolumesOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<ReadonlySet<number>>(() => new Set());
   /** The process whose details show: the one last clicked or focused. */
   const [current, setCurrent] = useState<number>();
@@ -233,6 +269,14 @@ export function TaskManagerPanel() {
       stopProcesses();
     };
   }, [m, machine?.status, paused, intervalMs]);
+
+  // Fetch removable volumes strictly on demand when the drawer is opened.
+  useEffect(() => {
+    if (!volumesOpen || !m || machine?.status !== 'ready') return;
+    const ac = new AbortController();
+    void fetchVolumes(m, ac.signal);
+    return () => ac.abort();
+  }, [volumesOpen, m, machine?.status]);
 
   const processes = useMemo(() => procReply?.processes ?? [], [procReply]);
   // The machine's terminals: which a process runs in (terminals.ts).
@@ -491,6 +535,15 @@ export function TaskManagerPanel() {
   usePanelHeader({
     actions: [
       {
+        id: 'monitor.volumes',
+        label: t('monitor.volumes.toggle'),
+        icon: Usb,
+        pressed: volumesOpen,
+        priority: 20,
+        disabledReason: machine?.status !== 'ready' ? 'offline' : undefined,
+        onPress: () => setVolumesOpen((v) => !v),
+      },
+      {
         id: 'monitor.pause',
         label: paused ? t('monitor.resume') : t('monitor.pause'),
         icon: paused ? Play : Pause,
@@ -515,7 +568,7 @@ export function TaskManagerPanel() {
             { value: 'list', label: t('monitor.tm.list'), title: t('monitor.tm.listView') },
           ]}
         />
-        {machine && metrics && <MachineSummary machine={machine.label} metrics={metrics} processes={processes.length} />}
+        {machine && metrics && <MachineSummary machine={machine.label} metrics={metrics} history={history} processes={processes.length} />}
       </>
     ),
   });
@@ -699,6 +752,8 @@ export function TaskManagerPanel() {
         <EmptyState>{t('monitor.offline', { status: t(`machine.${machine.status}` as MessageKey) })}</EmptyState>
       ) : (
         <>
+          {metrics && <IoNetworkCards metrics={metrics} history={history} wide={wide} />}
+          {volumesOpen && <VolumesDrawer m={m} st={st} viewOnly={viewOnly} onClose={() => setVolumesOpen(false)} />}
           {procReply && st?.processesError && (
             <NoticeBar
               status="error"
@@ -842,16 +897,334 @@ function ProcActions({
   );
 }
 
-/** The machine's load beside its scope: CPU, memory and the busiest GPU;
- * its hover card says more (cores, load, swap, each GPU, the processes). */
-function MachineSummary({ machine, metrics, processes }: { machine: string; metrics: Metrics; processes: number }) {
+/** Compact on-demand drawer for removable USB / external storage volumes:
+ * mount, unmount, safe-eject, capacity bar and "Open in File Explorer". */
+function VolumesDrawer({
+  m,
+  st,
+  viewOnly,
+  onClose,
+}: {
+  m: string;
+  st: MachineMonitorState | undefined;
+  viewOnly: boolean;
+  onClose(): void;
+}) {
+  const volumes = st?.volumes;
+  const loading = Boolean(st?.volumesLoading);
+  const error = st?.volumesError;
+  const busyMap = st?.volumeBusy ?? {};
+  const opener = serviceRegistry.peek(FileOpenerService);
+
+  const openInExplorer = (path: string) => {
+    serviceRegistry.peek(FileOpenerService)?.openFolderInExplorer(m, path);
+  };
+
+  const runAction = async (v: RemovableVolume, action: VolumeAction) => {
+    try {
+      const reply = await actOnVolume(m, v.id, action);
+      const store = useStore.getState();
+      if (action === 'mount') {
+        const mp = reply.mountPoint ?? reply.volume?.mountPoint;
+        if (mp) {
+          store.toast(
+            t('monitor.volumes.mountedToast', { label: v.label, path: mp }),
+            opener ? { label: t('monitor.volumes.openInFiles'), run: () => openInExplorer(mp) } : undefined,
+          );
+        }
+      } else if (action === 'unmount') {
+        store.toast(t('monitor.volumes.unmountedToast', { label: v.label }));
+      } else {
+        store.toast(t('monitor.volumes.ejectedToast', { label: v.label }));
+      }
+    } catch (err) {
+      useStore.getState().toast(errorText(err), undefined, undefined, 'error');
+    }
+  };
+
+  return (
+    <section className="monitor-volumes" data-monitor-volumes="">
+      <div className="monitor-volumes-head">
+        <span className="monitor-volumes-title">
+          <Usb aria-hidden />
+          <span>{t('monitor.volumes.title')}</span>
+        </span>
+        <span className="spacer" />
+        <IconButton
+          icon={loading ? <Spinner /> : RefreshCw}
+          label={t('monitor.refresh')}
+          data-volumes-refresh=""
+          onPress={() => void fetchVolumes(m)}
+        />
+        <IconButton icon={X} label={t('ui.hoverCard.close')} data-volumes-close="" onPress={onClose} />
+      </div>
+
+      {error && (
+        <NoticeBar
+          status="error"
+          text={error}
+          data-volumes-error=""
+          actions={[{ label: t('ui.retry'), onPress: () => void fetchVolumes(m) }]}
+        />
+      )}
+
+      {!volumes && loading ? (
+        <LoadingState>{t('monitor.volumes.loading')}</LoadingState>
+      ) : volumes && !volumes.supported ? (
+        <div className="monitor-volumes-empty muted">{t('monitor.volumes.unsupported')}</div>
+      ) : (
+        <>
+          {volumes?.toolMissing && <NoticeBar status="attention" text={t('monitor.volumes.toolMissing')} data-volumes-tool-missing="" />}
+          {volumes && volumes.volumes.length === 0 ? (
+            <div className="monitor-volumes-empty muted" data-volumes-empty="">
+              {t('monitor.volumes.empty')}
+            </div>
+          ) : (
+            <div className="monitor-volumes-list">
+              {(volumes?.volumes ?? []).map((v) => {
+                const busy = Boolean(busyMap[v.id]);
+                const pct = v.mounted && v.totalBytes > 0 && v.usedBytes !== undefined ? (v.usedBytes / v.totalBytes) * 100 : undefined;
+                const level = pct !== undefined ? metricLevel(pct) : 'ok';
+                const canMutate = !viewOnly && !volumes?.toolMissing && !busy;
+                return (
+                  <div key={v.id} className="monitor-volume-row" data-volume-id={v.id} data-volume-mounted={v.mounted ? 'true' : 'false'}>
+                    <div className="monitor-volume-top">
+                      <Badge>{t(`monitor.volumes.bus.${v.bus}` as MessageKey)}</Badge>
+                      <Truncate text={v.label} className="monitor-volume-label" />
+                      {v.fsType && <Badge>{v.fsType}</Badge>}
+                      {v.readOnly && <Badge tone="warning">{t('monitor.volumes.readOnly')}</Badge>}
+                      <Badge tone={v.mounted ? 'success' : 'neutral'}>
+                        {v.mounted ? t('monitor.volumes.mounted') : t('monitor.volumes.unmounted')}
+                      </Badge>
+                    </div>
+                    <div className="monitor-volume-meta muted">
+                      <Truncate text={v.mountPoint ?? v.id} className="monitor-volume-path" />
+                      <span className="monitor-nums">
+                        {v.mounted && v.usedBytes !== undefined
+                          ? `${formatBytes(v.usedBytes)} / ${formatBytes(v.totalBytes)}`
+                          : formatBytes(v.totalBytes)}
+                      </span>
+                    </div>
+                    {pct !== undefined && (
+                      <div className="monitor-meter small">
+                        <i
+                          style={{
+                            width: `${Math.max(0, Math.min(100, pct))}%`,
+                            background: level === 'hot' ? 'var(--error)' : level === 'warn' ? 'var(--warning)' : 'var(--ds-chart-cyan)',
+                          }}
+                        />
+                      </div>
+                    )}
+                    <div className="monitor-volume-actions">
+                      {v.mounted && v.mountPoint && opener && (
+                        <IconButton
+                          icon={FolderOpen}
+                          label={t('monitor.volumes.openInFiles')}
+                          data-volume-open=""
+                          onPress={() => openInExplorer(v.mountPoint!)}
+                        />
+                      )}
+                      {!viewOnly && !v.mounted && (
+                        <button
+                          type="button"
+                          className="sm"
+                          data-volume-mount=""
+                          disabled={!canMutate}
+                          onClick={() => void runAction(v, 'mount')}
+                        >
+                          {t('monitor.volumes.mount')}
+                        </button>
+                      )}
+                      {!viewOnly && v.mounted && (
+                        <button
+                          type="button"
+                          className="sm"
+                          data-volume-unmount=""
+                          disabled={!canMutate}
+                          onClick={() => void runAction(v, 'unmount')}
+                        >
+                          {t('monitor.volumes.unmount')}
+                        </button>
+                      )}
+                      {!viewOnly && v.ejectable && (
+                        <button
+                          type="button"
+                          className="sm"
+                          data-volume-eject=""
+                          disabled={!canMutate}
+                          onClick={() => void runAction(v, 'eject')}
+                        >
+                          {t('monitor.volumes.eject')}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+/** Compact Disk I/O and Network cards in the Task Manager: live rates,
+ * cumulative bytes, adaptive bidirectional sparklines and active interface
+ * details on hover or expand. */
+function IoNetworkCards({ metrics, history, wide }: { metrics: Metrics; history: readonly HistoryPoint[]; wide: boolean }) {
+  const [ifacesOpen, setIfacesOpen] = useState(false);
+  const ioHistory = history.filter((h) => h.diskRead !== undefined && h.diskWrite !== undefined);
+  const netHistory = history.filter((h) => h.rx !== undefined && h.tx !== undefined);
+  const ifaces = metrics.network.interfaces ?? [];
+
+  return (
+    <div className={`monitor-tm-io-cards${wide ? ' wide' : ''}`} data-monitor-io-cards="">
+      <div className="monitor-tm-io-card" data-monitor-card-kind="diskIO">
+        <div className="monitor-tm-io-head">
+          <span className="monitor-tm-io-label">
+            <HardDrive aria-hidden />
+            <span>{t('monitor.diskIOLabel')}</span>
+          </span>
+          <span className="monitor-tm-io-rates monitor-nums">
+            <Tooltip content={t('monitor.diskRead')}>
+              <span className="monitor-io-read" data-io-read="">
+                R {formatRate(metrics.diskIO.readBytesPerSec)}
+              </span>
+            </Tooltip>
+            <Tooltip content={t('monitor.diskWrite')}>
+              <span className="monitor-io-write" data-io-write="">
+                W {formatRate(metrics.diskIO.writeBytesPerSec)}
+              </span>
+            </Tooltip>
+          </span>
+        </div>
+        <div className="monitor-tm-io-sub muted">
+          <span className="ellipsis monitor-nums">
+            {t('monitor.diskIOTotal', {
+              r: formatBytes(metrics.diskIO.readBytes),
+              w: formatBytes(metrics.diskIO.writeBytes),
+            })}
+          </span>
+          {ioHistory.length >= 2 && (
+            <RateSparkline
+              primary={ioHistory.map((h) => h.diskRead!)}
+              secondary={ioHistory.map((h) => h.diskWrite!)}
+              primaryColor="var(--ds-chart-cyan)"
+              secondaryColor="var(--ds-chart-orange)"
+              showScale
+            />
+          )}
+        </div>
+      </div>
+
+      <div className="monitor-tm-io-card" data-monitor-card-kind="network">
+        <div className="monitor-tm-io-head">
+          <span className="monitor-tm-io-label">
+            <Network aria-hidden />
+            <span>{t('monitor.network')}</span>
+          </span>
+          <span className="monitor-tm-io-rates monitor-nums">
+            <Tooltip content={t('monitor.netRx')}>
+              <span className="monitor-net-rx" data-net-rx="">
+                <ArrowDown aria-hidden />
+                {formatRate(metrics.network.rxBytesPerSec)}
+              </span>
+            </Tooltip>
+            <Tooltip content={t('monitor.netTx')}>
+              <span className="monitor-net-tx" data-net-tx="">
+                <ArrowUp aria-hidden />
+                {formatRate(metrics.network.txBytesPerSec)}
+              </span>
+            </Tooltip>
+          </span>
+        </div>
+        <div className="monitor-tm-io-sub muted">
+          <span className="ellipsis monitor-nums">
+            {t('monitor.netTotal', {
+              rx: formatBytes(metrics.network.rxBytes),
+              tx: formatBytes(metrics.network.txBytes),
+            })}
+          </span>
+          {netHistory.length >= 2 && (
+            <RateSparkline
+              primary={netHistory.map((h) => h.rx!)}
+              secondary={netHistory.map((h) => h.tx!)}
+              primaryColor="var(--ds-chart-green)"
+              secondaryColor="var(--ds-chart-blue)"
+              showScale
+            />
+          )}
+          {ifaces.length > 0 && (
+            <HoverCard
+              label={t('monitor.netIfacesLabel')}
+              title={t('monitor.netIfacesLabel')}
+              content={
+                <div className="monitor-ifaces-popover" data-monitor-ifaces-popover="">
+                  {ifaces.map((ni) => (
+                    <div key={ni.name} className="monitor-iface">
+                      <span className="ellipsis">{ni.name}</span>
+                      <span className="monitor-nums muted">
+                        ↓ {formatRate(ni.rxBytesPerSec)} · ↑ {formatRate(ni.txBytesPerSec)} ({formatBytes(ni.rxBytes)} /{' '}
+                        {formatBytes(ni.txBytes)})
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              }
+            >
+              <button
+                type="button"
+                className="monitor-ifaces-toggle"
+                data-monitor-ifaces-toggle=""
+                aria-expanded={ifacesOpen}
+                onClick={() => setIfacesOpen((v) => !v)}
+              >
+                {t('monitor.netIfaces', { n: ifaces.length })}
+              </button>
+            </HoverCard>
+          )}
+        </div>
+        {ifacesOpen && ifaces.length > 0 && (
+          <div className="monitor-ifaces" data-monitor-ifaces-list="">
+            {ifaces.map((ni) => (
+              <div key={ni.name} className="monitor-iface muted">
+                <span className="ellipsis">{ni.name}</span>
+                <span className="monitor-nums">
+                  ↓ {formatRate(ni.rxBytesPerSec)} · ↑ {formatRate(ni.txBytesPerSec)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** The machine's load beside its scope: CPU, memory, the busiest GPU, disk
+ * I/O and network throughput; its hover card says more (cores, load, swap,
+ * each GPU, Disk I/O, Network with active interfaces, processes and uptime). */
+function MachineSummary({
+  machine,
+  metrics,
+  history,
+  processes,
+}: {
+  machine: string;
+  metrics: Metrics;
+  history: readonly HistoryPoint[];
+  processes: number;
+}) {
   const gpuPeak = peakGpuPct(metrics.gpus);
   const level = (pct: number) => `level-${metricLevel(pct)}`;
+  const ioRate = metrics.diskIO.readBytesPerSec + metrics.diskIO.writeBytesPerSec;
+  const netRate = metrics.network.rxBytesPerSec + metrics.network.txBytesPerSec;
   return (
     <HoverCard
       label={t('monitor.tm.summaryOf', { machine })}
       title={machine}
-      content={() => <SummaryCard metrics={metrics} processes={processes} />}
+      content={() => <SummaryCard metrics={metrics} history={history} processes={processes} />}
     >
       <button type="button" className="monitor-tm-summary" data-monitor-summary="">
         <span data-metric="cpu" className={level(metrics.cpu.usagePct)}>
@@ -865,15 +1238,24 @@ function MachineSummary({ machine, metrics, processes }: { machine: string; metr
             {t('monitor.gpu')} {formatPct(gpuPeak)}
           </span>
         )}
+        <span data-metric="diskIO">
+          {t('monitor.ioShort')} {formatRate(ioRate)}
+        </span>
+        <span data-metric="network">
+          {t('monitor.netShort')} {formatRate(netRate)}
+        </span>
       </button>
     </HoverCard>
   );
 }
 
-/** The summary card: each figure with its tone. */
-function SummaryCard({ metrics, processes }: { metrics: Metrics; processes: number }) {
+/** The summary card: each figure with its tone, plus Disk I/O and Network. */
+function SummaryCard({ metrics, history, processes }: { metrics: Metrics; history: readonly HistoryPoint[]; processes: number }) {
   const mem = metrics.memory;
   const tone = (pct: number) => LEVEL_TONE[metricLevel(pct)];
+  const ioHistory = history.filter((h) => h.diskRead !== undefined && h.diskWrite !== undefined);
+  const netHistory = history.filter((h) => h.rx !== undefined && h.tx !== undefined);
+  const ifaces = metrics.network.interfaces ?? [];
   const rows: [string, ReactNode][] = [
     [
       t('monitor.cpu'),
@@ -918,6 +1300,69 @@ function SummaryCard({ metrics, processes }: { metrics: Metrics; processes: numb
         </span>
       </>,
     ]),
+    [
+      t('monitor.diskIOLabel'),
+      <div className="monitor-tm-summary-stack">
+        <div className="monitor-tm-summary-line monitor-nums">
+          <span>
+            {t('monitor.diskIO', {
+              r: formatRate(metrics.diskIO.readBytesPerSec),
+              w: formatRate(metrics.diskIO.writeBytesPerSec),
+            })}
+          </span>
+          {ioHistory.length >= 2 && (
+            <RateSparkline
+              primary={ioHistory.map((h) => h.diskRead!)}
+              secondary={ioHistory.map((h) => h.diskWrite!)}
+              primaryColor="var(--ds-chart-cyan)"
+              secondaryColor="var(--ds-chart-orange)"
+            />
+          )}
+        </div>
+        <span className="muted monitor-nums">
+          {t('monitor.diskIOTotal', {
+            r: formatBytes(metrics.diskIO.readBytes),
+            w: formatBytes(metrics.diskIO.writeBytes),
+          })}
+        </span>
+      </div>,
+    ],
+    [
+      t('monitor.network'),
+      <div className="monitor-tm-summary-stack">
+        <div className="monitor-tm-summary-line monitor-nums">
+          <span>
+            ↓ {formatRate(metrics.network.rxBytesPerSec)} · ↑ {formatRate(metrics.network.txBytesPerSec)}
+          </span>
+          {netHistory.length >= 2 && (
+            <RateSparkline
+              primary={netHistory.map((h) => h.rx!)}
+              secondary={netHistory.map((h) => h.tx!)}
+              primaryColor="var(--ds-chart-green)"
+              secondaryColor="var(--ds-chart-blue)"
+            />
+          )}
+        </div>
+        <span className="muted monitor-nums">
+          {t('monitor.netTotal', {
+            rx: formatBytes(metrics.network.rxBytes),
+            tx: formatBytes(metrics.network.txBytes),
+          })}
+        </span>
+        {ifaces.length > 0 && (
+          <div className="monitor-ifaces">
+            {ifaces.slice(0, 4).map((ni) => (
+              <div key={ni.name} className="monitor-iface muted">
+                <span className="ellipsis">{ni.name}</span>
+                <span className="monitor-nums">
+                  ↓ {formatRate(ni.rxBytesPerSec)} · ↑ {formatRate(ni.txBytesPerSec)}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>,
+    ],
     [t('monitor.tm.processes'), <span className="muted">{t('monitor.tm.procs', { n: processes })}</span>],
     ...(metrics.uptimeSec
       ? [[t('monitor.uptimeLabel'), <span className="muted">{formatUptime(metrics.uptimeSec)}</span>] as [string, ReactNode]]

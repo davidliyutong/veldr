@@ -6,6 +6,8 @@
 // machine) and Open in Pane.
 import { Activity, ArrowDown, ArrowUp, Cpu, HardDrive, MemoryStick, Network, RefreshCw, Fan, Thermometer } from 'lucide-react';
 import { t, type MessageKey } from '../../i18n';
+import { MachineScope } from '../../components/MachineScope';
+import type { PanelScope } from '../../state/panelScope';
 import { useStore } from '../../state/store';
 import type { DiskMetric, GPUMetric, Metrics, Sensors, TempSensor } from './api';
 import { formatBytes, formatPct, formatRate, formatTemp, formatUptime, groupByChip, hottestTemp, metricLevel, tempLevel } from './model';
@@ -47,7 +49,7 @@ export function DashboardTitle({ machineId }: { machineId: string }) {
 
 /** A machine's dashboard (see the header); `where` names the card for the
  * page's tests and styles. */
-export function DashboardCard({ machineId, where }: { machineId: string; where: 'status' | 'machine' }) {
+export function DashboardCard({ machineId, where, scope }: { machineId: string; where: 'status' | 'machine'; scope?: PanelScope }) {
   const machine = useStore((s) => s.machines[machineId]);
   const st = useMonitor((s) => s.machines[machineId]);
   const metrics = st?.metrics;
@@ -56,6 +58,11 @@ export function DashboardCard({ machineId, where }: { machineId: string; where: 
   if (!machine) {
     return (
       <div className="monitor-card" data-machine={machineId} data-monitor-card={where}>
+        {scope && (
+          <div className="monitor-card-scope" data-monitor-status-scope="">
+            <MachineScope scope={scope} />
+          </div>
+        )}
         <div className="muted small">{t('monitor.noMachine')}</div>
       </div>
     );
@@ -63,6 +70,11 @@ export function DashboardCard({ machineId, where }: { machineId: string; where: 
 
   return (
     <div className="monitor-card" data-machine={machineId} data-monitor-card={where}>
+      {scope && (
+        <div className="monitor-card-scope" data-monitor-status-scope="">
+          <MachineScope scope={scope} />
+        </div>
+      )}
       {machine.status !== 'ready' ? (
         <div className="monitor-card-empty muted">{t('monitor.offline', { status: t(`machine.${machine.status}` as MessageKey) })}</div>
       ) : !metrics ? (
@@ -93,6 +105,8 @@ function MetricsBody({
   const memLevel = metricLevel(metrics.memory.usedPct);
   const hasSwap = metrics.memory.swapTotalBytes > 0;
   const swapPct = hasSwap ? (metrics.memory.swapUsedBytes / metrics.memory.swapTotalBytes) * 100 : 0;
+  const netHistory = history.filter((h) => h.rx !== undefined && h.tx !== undefined);
+  const ioHistory = history.filter((h) => h.diskRead !== undefined && h.diskWrite !== undefined);
 
   return (
     <div className="monitor-sections">
@@ -195,6 +209,14 @@ function MetricsBody({
               tx: formatBytes(metrics.network.txBytes),
             })}
           </span>
+          {netHistory.length >= 2 && (
+            <RateSparkline
+              primary={netHistory.map((h) => h.rx!)}
+              secondary={netHistory.map((h) => h.tx!)}
+              primaryColor="var(--ds-chart-green)"
+              secondaryColor="var(--ds-chart-blue)"
+            />
+          )}
         </div>
         {metrics.network.interfaces && metrics.network.interfaces.length > 1 && (
           <div className="monitor-ifaces">
@@ -223,6 +245,22 @@ function MetricsBody({
               w: formatRate(metrics.diskIO.writeBytesPerSec),
             })}
           </span>
+        </div>
+        <div className="monitor-subline muted">
+          <span>
+            {t('monitor.diskIOTotal', {
+              r: formatBytes(metrics.diskIO.readBytes),
+              w: formatBytes(metrics.diskIO.writeBytes),
+            })}
+          </span>
+          {ioHistory.length >= 2 && (
+            <RateSparkline
+              primary={ioHistory.map((h) => h.diskRead!)}
+              secondary={ioHistory.map((h) => h.diskWrite!)}
+              primaryColor="var(--ds-chart-cyan)"
+              secondaryColor="var(--ds-chart-orange)"
+            />
+          )}
         </div>
         {metrics.disks.length > 0 && (
           <div className="monitor-disk-list">
@@ -363,6 +401,76 @@ function Meter({ pct, color, level, small }: { pct: number; color: string; level
     <div className={`monitor-meter ${small ? 'small' : ''}`}>
       <i style={{ width: `${clamped}%`, background: fillColor }} />
     </div>
+  );
+}
+
+/** Adaptive scale ceiling (at least 1 KiB/s) and its human unit for a
+ * bidirectional throughput sparkline (KB/s · MB/s · GB/s). */
+export function rateScale(peakBytesPerSec: number): { ceiling: number; unit: string } {
+  const peak = Number.isFinite(peakBytesPerSec) && peakBytesPerSec > 0 ? peakBytesPerSec : 0;
+  if (peak >= 1024 ** 3) return { ceiling: peak, unit: 'GB/s' };
+  if (peak >= 1024 ** 2) return { ceiling: peak, unit: 'MB/s' };
+  return { ceiling: Math.max(1024, peak), unit: 'KB/s' };
+}
+
+/** Bidirectional adaptive throughput sparkline (e.g. Disk Read/Write or
+ * Network Down/Up) that scales automatically across KB/s, MB/s and GB/s. */
+export function RateSparkline({
+  primary,
+  secondary,
+  primaryColor,
+  secondaryColor,
+  showScale = false,
+}: {
+  primary: readonly number[];
+  secondary: readonly number[];
+  primaryColor: string;
+  secondaryColor: string;
+  showScale?: boolean;
+}) {
+  const n = Math.min(primary.length, secondary.length);
+  if (n < 2) return null;
+  const w = 56;
+  const h = 16;
+  let peak = 0;
+  for (let i = 0; i < n; i++) {
+    if (primary[i]! > peak) peak = primary[i]!;
+    if (secondary[i]! > peak) peak = secondary[i]!;
+  }
+  const { ceiling, unit } = rateScale(peak);
+  const toPoints = (vals: readonly number[]) =>
+    vals
+      .slice(0, n)
+      .map((v, i) => {
+        const x = (i / (n - 1)) * w;
+        const clamped = Math.max(0, Math.min(ceiling, Number.isFinite(v) ? v : 0));
+        const y = h - (clamped / ceiling) * (h - 2) - 1;
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(' ');
+  return (
+    <span className="monitor-rate-spark" data-rate-spark="" data-rate-unit={unit}>
+      <svg className="monitor-spark" viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
+        <polyline
+          fill="none"
+          stroke={secondaryColor}
+          strokeWidth="1.2"
+          strokeOpacity="0.85"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          points={toPoints(secondary)}
+        />
+        <polyline
+          fill="none"
+          stroke={primaryColor}
+          strokeWidth="1.4"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          points={toPoints(primary)}
+        />
+      </svg>
+      {showScale && <span className="monitor-rate-scale muted">{peak >= 1024 ? formatRate(peak) : unit}</span>}
+    </span>
   );
 }
 

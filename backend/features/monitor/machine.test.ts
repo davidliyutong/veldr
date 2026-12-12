@@ -35,6 +35,8 @@ async function start(o: Partial<MonitorOptions> = {}) {
       call(m, monitorProtocol, 'metrics', summary ? { summary: true } : {}, { timeoutMs }),
     processes: (timeoutMs?: number) => call(m, monitorProtocol, 'processes', {}, { timeoutMs }),
     signal: (pid: number, signal: string) => call(m, monitorProtocol, 'signal', { pid, signal }),
+    volumesList: () => call(m, monitorProtocol, 'volumesList', {}),
+    volumeAct: (id: string, action: 'mount' | 'unmount' | 'eject') => call(m, monitorProtocol, 'volumeAct', { id, action }),
     /** The machine's own answer to any pid (the hub's schema bounds it
      * before it sends). */
     rawSignal: async (pid: number, signal: string) => {
@@ -281,10 +283,13 @@ describe('Linux', () => {
       expect(m2.diskIO.readBytes).toBe(100 * 512);
       expect(m2.diskIO.readBytesPerSec).toBeGreaterThan(0);
 
-      // Summary mode skips /sys sensor/fan walks and statfs disk table walks while keeping CPU, RAM, and GPUs.
+      // Summary mode skips /sys sensor/fan walks, statfs disk table walks, and net/diskIO counter reads while keeping CPU, RAM, and GPUs.
       const mSummary = await a.metrics(undefined, true);
       expect(mSummary.disks).toEqual([]);
       expect(mSummary.sensors).toBeUndefined();
+      expect(mSummary.cpu.usagePct).toBe(50);
+      expect(mSummary.network.rxBytes).toBe(0);
+      expect(mSummary.diskIO.readBytes).toBe(0);
       expect(mSummary.memory.totalBytes).toBe(1024e6);
       expect(mSummary.gpus).toHaveLength(2);
     } finally {
@@ -479,5 +484,82 @@ describe('signals', () => {
     );
     if (!theirs) return;
     expect(await refusal(a.signal(theirs.pid, 'CONT'))).toBe('permission_denied');
+  });
+});
+
+describe('removable volumes wire protocol', () => {
+  test('volumesList and volumeAct round-trip over agentproto and protect the node data directory', async () => {
+    const calls: string[][] = [];
+    const lsblkJson = JSON.stringify({
+      blockdevices: [
+        {
+          name: 'sdb',
+          kname: 'sdb',
+          path: '/dev/sdb',
+          tran: 'usb',
+          rm: false,
+          hotplug: true,
+          type: 'disk',
+          model: 'USB Drive',
+          size: 32_000_000_000,
+          ro: false,
+          children: [
+            {
+              name: 'sdb1',
+              kname: 'sdb1',
+              pkname: 'sdb',
+              path: '/dev/sdb1',
+              type: 'part',
+              fstype: 'exfat',
+              label: 'DATA',
+              size: 32_000_000_000,
+              mountpoints: [null],
+              ro: false,
+            },
+          ],
+        },
+      ],
+    });
+    let mounted = false;
+    const root = tree({ 'self/mountinfo': '', mounts: '' });
+    const a = await start({
+      platform: 'linux',
+      procRoot: root,
+      sysRoot: root,
+      volumeHasBinary: (p) => p === '/usr/bin/lsblk' || p === '/usr/bin/udisksctl',
+      volumeRunner: async (file, args) => {
+        calls.push([file, ...args]);
+        if (file === '/usr/bin/lsblk' && args[0] === '--help') {
+          return {
+            exitCode: 0,
+            stdout:
+              ' -J, --json\nAvailable output columns:\n  NAME\n  KNAME\n  PKNAME\n  PATH\n  TRAN\n  RM\n  HOTPLUG\n  TYPE\n  FSTYPE\n  LABEL\n  SIZE\n  FSUSED\n  FSAVAIL\n  MOUNTPOINTS\n  MODEL\n  RO\n',
+            stderr: '',
+          };
+        }
+        if (file === '/usr/bin/lsblk') {
+          const parsed = JSON.parse(lsblkJson);
+          if (mounted) parsed.blockdevices[0].children[0].mountpoints = ['/media/test/DATA'];
+          return { exitCode: 0, stdout: JSON.stringify(parsed), stderr: '' };
+        }
+        if (file === '/usr/bin/udisksctl' && args[0] === 'mount') {
+          mounted = true;
+          return { exitCode: 0, stdout: 'Mounted /dev/sdb1 at /media/test/DATA.\n', stderr: '' };
+        }
+        return { exitCode: 0, stdout: '', stderr: '' };
+      },
+    });
+    const list = await a.volumesList();
+    expect(list.supported).toBe(true);
+    expect(list.volumes).toHaveLength(1);
+    expect(list.volumes[0]!.id).toBe('/dev/sdb1');
+
+    const res = await a.volumeAct('/dev/sdb1', 'mount');
+    expect(res.mountPoint).toBe('/media/test/DATA');
+    expect(res.volume?.mounted).toBe(true);
+    expect(calls).toContainEqual(['/usr/bin/udisksctl', 'mount', '--no-user-interaction', '-b', '/dev/sdb1']);
+
+    // Unknown/non-removable device is refused over the wire with structured not_removable.
+    expect(await refusal(a.volumeAct('/dev/sda1', 'unmount'))).toBe('not_removable');
   });
 });

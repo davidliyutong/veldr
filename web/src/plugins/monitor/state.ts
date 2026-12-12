@@ -10,7 +10,16 @@ import { PANEL_VIEW } from '../registry';
 import { panelScopeKey, SIDEBAR } from '../../state/panelScope';
 import { panelPlace, panelShown, useStore } from '../../state/store';
 import * as L from '../../term/layout';
-import { errorText, monitorApi, type Metrics, type ProcessesReply, type SignalName } from './api';
+import {
+  errorText,
+  monitorApi,
+  type Metrics,
+  type ProcessesReply,
+  type SignalName,
+  type VolumeActReply,
+  type VolumeAction,
+  type VolumesListReply,
+} from './api';
 import { peakGpuPct } from './model';
 
 /** How many metric samples to retain per machine for sparklines. */
@@ -21,8 +30,11 @@ export interface HistoryPoint {
   cpu: number;
   mem: number;
   gpu?: number;
-  rx: number;
-  tx: number;
+  /** Network and disk throughput rates (bytes/sec), recorded on full samples only. */
+  rx?: number;
+  tx?: number;
+  diskRead?: number;
+  diskWrite?: number;
 }
 
 export interface MachineMonitorState {
@@ -33,6 +45,10 @@ export interface MachineMonitorState {
   processes?: ProcessesReply;
   processesLoading: boolean;
   processesError?: string;
+  volumes?: VolumesListReply;
+  volumesLoading?: boolean;
+  volumesError?: string;
+  volumeBusy?: Record<string, VolumeAction>;
 }
 
 const emptyMachine = (): MachineMonitorState => ({
@@ -67,6 +83,7 @@ interface InFlight {
 
 const inflightMetrics = new Map<string, InFlight>();
 const inflightProcesses = new Map<string, InFlight>();
+const inflightVolumes = new Map<string, InFlight>();
 const latestMetricsSeq = new Map<string, number>();
 let nextMetricsSeq = 0;
 
@@ -144,12 +161,28 @@ export function fetchMetrics(m: string, signal?: AbortSignal, opts?: MetricsPoll
           cpu: metrics.cpu.usagePct,
           mem: metrics.memory.usedPct,
           gpu: peakGpuPct(metrics.gpus),
-          rx: metrics.network.rxBytesPerSec,
-          tx: metrics.network.txBytesPerSec,
+          ...(wantSummary
+            ? {}
+            : {
+                rx: metrics.network.rxBytesPerSec,
+                tx: metrics.network.txBytesPerSec,
+                diskRead: metrics.diskIO.readBytesPerSec,
+                diskWrite: metrics.diskIO.writeBytesPerSec,
+              }),
         };
         const history = [...cur.history, pt].slice(-HISTORY_LIMIT);
         const stillLoading = Boolean(inflightMetrics.get(m) && inflightMetrics.get(m) !== flight);
-        return { ...cur, metrics, history, metricsLoading: stillLoading, metricsError: undefined };
+        const nextMetrics: Metrics =
+          wantSummary && cur.metrics
+            ? {
+                ...metrics,
+                network: cur.metrics.network,
+                diskIO: cur.metrics.diskIO,
+                disks: cur.metrics.disks.length ? cur.metrics.disks : metrics.disks,
+                sensors: cur.metrics.sensors ?? metrics.sensors,
+              }
+            : metrics;
+        return { ...cur, metrics: nextMetrics, history, metricsLoading: stillLoading, metricsError: undefined };
       });
     })
     .catch((err) => {
@@ -304,6 +337,60 @@ export function subscribeMetrics(m: string, intervalMs: number, opts?: MetricsPo
  * sharing one poller across all mounted TaskManager views. */
 export function subscribeProcesses(m: string, intervalMs: number): () => void {
   return subscribePoller(processPollers, m, intervalMs, (machine, signal) => fetchProcesses(machine, signal));
+}
+
+/** Fetches removable storage volumes for machine m on demand (never polled
+ * alongside 2 s metrics; deduplicated in flight). */
+export function fetchVolumes(m: string, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  const existing = inflightVolumes.get(m);
+  if (existing) return attachSignal(inflightVolumes, m, existing, signal);
+  const ac = new AbortController();
+  patchMachine(m, (cur) => ({ ...cur, volumesLoading: true }));
+  const flight: InFlight = { promise: undefined as unknown as Promise<void>, ac, waiters: 0 };
+  const clearIfIdle = () => {
+    const active = inflightVolumes.get(m);
+    if (!active || active === flight) patchMachine(m, (cur) => ({ ...cur, volumesLoading: false }));
+  };
+  flight.promise = monitorApi
+    .volumes(m, ac.signal)
+    .then((volumes) => {
+      if (ac.signal.aborted) {
+        clearIfIdle();
+        return;
+      }
+      patchMachine(m, (cur) => ({ ...cur, volumes, volumesLoading: false, volumesError: undefined }));
+    })
+    .catch((err) => {
+      if (ac.signal.aborted) {
+        clearIfIdle();
+        return;
+      }
+      patchMachine(m, (cur) => ({ ...cur, volumesLoading: false, volumesError: errorText(err) }));
+    })
+    .finally(() => {
+      if (inflightVolumes.get(m) === flight) inflightVolumes.delete(m);
+    });
+  inflightVolumes.set(m, flight);
+  return attachSignal(inflightVolumes, m, flight, signal);
+}
+
+/** Runs mount / unmount / safe-eject on a removable volume, tracks per-volume
+ * busy state, and refreshes the volumes list and metrics cache on completion. */
+export async function actOnVolume(m: string, id: string, action: VolumeAction): Promise<VolumeActReply> {
+  patchMachine(m, (cur) => ({ ...cur, volumeBusy: { ...cur.volumeBusy, [id]: action } }));
+  try {
+    const reply = await monitorApi.volumeAct(m, id, action);
+    void fetchVolumes(m);
+    void fetchMetrics(m);
+    return reply;
+  } finally {
+    patchMachine(m, (cur) => {
+      const next = { ...cur.volumeBusy };
+      delete next[id];
+      return { ...cur, volumeBusy: next };
+    });
+  }
 }
 
 /** Sends an allowlisted signal to a process and refreshes the process list. */

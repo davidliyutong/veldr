@@ -23,8 +23,9 @@ import { PanelInstance } from '../../../state/panelScope';
 import { useStore } from '../../../state/store';
 import { inPanel } from '../../../__tests__/inPanel';
 import { flushMicrotasks } from '../../../__tests__/fixtures';
+import { FileOpenerService, serviceRegistry, type FileOpenerApi } from '../../platform';
 import { PANEL_VIEW } from '../../registry';
-import type { Metrics, ProcessInfo } from '../api';
+import type { Metrics, ProcessInfo, RemovableVolume } from '../api';
 import { openTaskManagerFor, openTaskManagerTab, useMonitor } from '../state';
 import { TaskManagerPanel } from '../TaskManagerPanel';
 
@@ -68,8 +69,21 @@ const metrics = (cpu: number): Metrics => ({
     swapUsedBytes: 512 * 1024 ** 2,
   },
   gpus: [{ index: 0, name: 'NVIDIA RTX 4090', utilPct: 78, memUsedBytes: 14 * 1024 ** 3, memTotalBytes: 24 * 1024 ** 3, memPct: 58.3 }],
-  network: { rxBytesPerSec: 0, txBytesPerSec: 0, rxBytes: 0, txBytes: 0, interfaces: [] },
-  diskIO: { readBytesPerSec: 0, writeBytesPerSec: 0, readBytes: 0, writeBytes: 0 },
+  network: {
+    rxBytesPerSec: 12 * 1024 ** 2,
+    txBytesPerSec: 3 * 1024 ** 2,
+    rxBytes: 4 * 1024 ** 3,
+    txBytes: 1 * 1024 ** 3,
+    interfaces: [
+      { name: 'eth0', rxBytesPerSec: 12 * 1024 ** 2, txBytesPerSec: 3 * 1024 ** 2, rxBytes: 4 * 1024 ** 3, txBytes: 1 * 1024 ** 3 },
+    ],
+  },
+  diskIO: {
+    readBytesPerSec: 40 * 1024 ** 2,
+    writeBytesPerSec: 10 * 1024 ** 2,
+    readBytes: 20 * 1024 ** 3,
+    writeBytes: 8 * 1024 ** 3,
+  },
   disks: [],
 });
 
@@ -186,8 +200,17 @@ describe('the Task Manager panel', () => {
     expect(summary.textContent).toContain(`${t('monitor.cpu')} 42%`);
     expect(summary.textContent).toContain(`${t('monitor.memoryShort')} 44%`);
     expect(summary.textContent).toContain(`${t('monitor.gpu')} 78%`);
+    expect(summary.textContent).toContain(`${t('monitor.ioShort')} 50.0 MB/s`);
+    expect(summary.textContent).toContain(`${t('monitor.netShort')} 15.0 MB/s`);
     // Not in the header's first row: the actions' row.
     expect(summary.closest('.ui-panel-header-tools')).not.toBeNull();
+    // Compact Disk I/O and Network cards render directly in the Task Manager with expandable interfaces.
+    const ioCards = host.querySelector('[data-monitor-io-cards]')!;
+    expect(ioCards).not.toBeNull();
+    expect(ioCards.textContent).toContain('40.0 MB/s');
+    expect(ioCards.textContent).toContain('12.0 MB/s');
+    await act(async () => ioCards.querySelector<HTMLButtonElement>('[data-monitor-ifaces-toggle]')!.click());
+    expect(ioCards.querySelector('[data-monitor-ifaces-list]')?.textContent).toContain('eth0');
     await act(async () => summary.click());
     const card = document.body.querySelector('[data-monitor-summary-card]')!;
     expect(card).not.toBeNull();
@@ -196,14 +219,119 @@ describe('the Task Manager panel', () => {
       t('monitor.memory'),
       t('monitor.swap'),
       `${t('monitor.gpu')} 0`,
+      t('monitor.diskIOLabel'),
+      t('monitor.network'),
       t('monitor.tm.processes'),
       t('monitor.uptimeLabel'),
     ]);
     expect(card.textContent).toContain(t('monitor.cores', { n: 16 }));
     expect(card.textContent).toContain(t('monitor.tm.procs', { n: 5 }));
+    expect(card.textContent).toContain('40.0 MB/s');
+    expect(card.textContent).toContain('eth0');
     await act(async () => summary.click());
     await act(async () => void (await vi.advanceTimersByTimeAsync(500)));
     expect(document.body.querySelector('[data-monitor-summary-card]')).toBeNull();
+  });
+
+  it('loads removable USB volumes strictly on demand, mounts/unmounts/ejects them, opens mounted paths in Files, and surfaces errors', async () => {
+    const openFolderInExplorer = vi.fn();
+    const openerReg = serviceRegistry.provide(FileOpenerService, { openFolderInExplorer } as unknown as FileOpenerApi);
+    let volumesState: RemovableVolume[] = [
+      {
+        id: '/dev/sdb1',
+        wholeDisk: '/dev/sdb',
+        label: 'WORK_USB',
+        fsType: 'exfat',
+        bus: 'usb',
+        mounted: false,
+        ejectable: true,
+        totalBytes: 64 * 1024 ** 3,
+      },
+    ];
+    let volumeError: string | undefined;
+    const volumeCalls: Array<{ url: string; body?: unknown }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        fetched.push(url);
+        if (url.includes('/metrics')) return new Response(JSON.stringify(metrics(42.3)), { status: 200 });
+        if (url.endsWith('/processes')) {
+          return new Response(
+            JSON.stringify({ processes: PROCS.gpu, total: PROCS.gpu.length, cores: 16, memTotalBytes: 1, timestampMs: 0 }),
+            {
+              status: 200,
+            },
+          );
+        }
+        if (url.endsWith('/volumes')) {
+          volumeCalls.push({ url });
+          return new Response(JSON.stringify({ supported: true, volumes: volumesState }), { status: 200 });
+        }
+        if (url.includes('/volumes/')) {
+          const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+          volumeCalls.push({ url, body });
+          if (volumeError) return new Response(JSON.stringify({ error: volumeError, message: volumeError }), { status: 403 });
+          if (url.endsWith('/mount')) {
+            volumesState = [
+              {
+                ...volumesState[0]!,
+                mounted: true,
+                mountPoint: '/media/alice/WORK_USB',
+                usedBytes: 16 * 1024 ** 3,
+                availBytes: 48 * 1024 ** 3,
+              },
+            ];
+            return new Response(JSON.stringify({ volume: volumesState[0], mountPoint: '/media/alice/WORK_USB' }), { status: 200 });
+          }
+          if (url.endsWith('/eject')) {
+            volumesState = [];
+            return new Response(JSON.stringify({}), { status: 200 });
+          }
+          return new Response(JSON.stringify({}), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      }),
+    );
+
+    try {
+      await act(async () => root.render(inPanel(TaskManagerPanel)));
+      await settle();
+      // Never polls /volumes until the drawer is explicitly opened.
+      expect(volumeCalls).toEqual([]);
+      expect(host.querySelector('[data-monitor-volumes]')).toBeNull();
+
+      // Open Removable Storage drawer.
+      const usbBtn = host.querySelector<HTMLButtonElement>(`[data-panel-header] button[aria-label="${t('monitor.volumes.toggle')}"]`)!;
+      await act(async () => usbBtn.click());
+      await settle();
+      expect(volumeCalls.map((c) => c.url)).toEqual(['/api/m/gpu/p/monitor/volumes']);
+      const drawer = host.querySelector('[data-monitor-volumes]')!;
+      expect(drawer.textContent).toContain('WORK_USB');
+
+      // Click Mount -> mounts volume and offers Open in File Explorer button + toast action.
+      await act(async () => drawer.querySelector<HTMLButtonElement>('[data-volume-mount]')!.click());
+      await settle();
+      expect(volumeCalls.some((c) => c.url.endsWith('/volumes/mount'))).toBe(true);
+      const openBtn = host.querySelector<HTMLButtonElement>('[data-volume-open]')!;
+      expect(openBtn).not.toBeNull();
+      await act(async () => openBtn.click());
+      expect(openFolderInExplorer).toHaveBeenCalledWith('gpu', '/media/alice/WORK_USB');
+
+      // Polkit denial surfaces localized polkit_denied error toast.
+      volumeError = 'polkit_denied';
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-volume-unmount]')!.click());
+      await settle();
+      expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('monitor.error.polkit_denied'));
+
+      // Safe Eject removes volume cleanly.
+      volumeError = undefined;
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-volume-eject]')!.click());
+      await settle();
+      expect(volumeCalls.some((c) => c.url.endsWith('/volumes/eject'))).toBe(true);
+      expect(host.querySelector('[data-volumes-empty]')).not.toBeNull();
+    } finally {
+      openerReg.dispose();
+    }
   });
 
   it('has the empty space’s menu: Filter by User, Expand All, Collapse All, Pause Updates, Refresh', async () => {

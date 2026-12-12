@@ -1,6 +1,7 @@
 // The vault panel's setup guide: how to connect a coding agent's CLI on
 // each machine.
 import { useState } from 'react';
+import { usePanelScope } from '../../state/panelScope';
 import { useStore } from '../../state/store';
 import { t } from '../../i18n';
 import { selectScope } from '../../selectionScope';
@@ -12,8 +13,10 @@ import { CopyButton, Dropdown } from '../../ui';
 export function SetupGuide() {
   const machines = useStore((s) => s.machines);
   const order = useStore((s) => s.order);
+  const scope = usePanelScope('vault');
   const [m, setM] = useState('');
-  const id = m && machines[m] ? m : order[0];
+  const defaultId = scope.m && machines[scope.m] ? scope.m : order[0];
+  const id = m && machines[m] ? m : defaultId;
   const info = id ? machines[id]?.info : undefined;
   const s = setupSnippets(info);
   const block = (title: string, text: string, kind: string) => (

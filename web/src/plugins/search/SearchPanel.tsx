@@ -20,20 +20,15 @@ import {
   Eraser,
   ExternalLink,
   EyeOff,
+  FolderSync,
   ListFilter,
-  LocateFixed,
   Regex,
   RefreshCw,
   SearchX,
   WholeWord,
   X,
 } from 'lucide-react';
-import { useStore } from '../../state/store';
-import { useTerms } from '../../state/terms';
-import { usePanelScope } from '../../state/panelScope';
-import { current, paneDirectory } from '../../actions';
-import { recentSpots } from '../../paneHistory';
-import * as L from '../../term/layout';
+import { useWorkbenchTarget } from '../../state/panelScope';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { panelFindKey, useFindTarget } from '../../findTarget';
 import { t } from '../../i18n';
@@ -64,77 +59,19 @@ export const DEBOUNCE_MS = 300;
 /** Debounce window before auto-refreshing active search results after external file activity. */
 export const FILE_ACTIVITY_DEBOUNCE_MS = 500;
 
-/** The workspace shown (its id), of the machine shown. */
-const placeOf = (): string => {
-  const m = useStore.getState().machineId;
-  return m ? `${m}\u0000${current()?.ws?.id ?? ''}` : '';
-};
-
-const fallbackFollowedDir = (): string | undefined => {
-  const c = current();
-  if (!c) return undefined;
-  const leaf = c.tab && c.focused ? L.leafOf(c.tab.root, c.focused) : null;
-  if (!leaf) return c.ws?.cwd || undefined;
-  if (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf)) return paneDirectory(c.m, leaf) ?? (c.ws?.cwd || undefined);
-  return undefined;
-};
-
-const fallbackRecentDirectory = (): string | undefined => {
-  const c = current();
-  if (!c?.ws) return undefined;
-  for (const s of recentSpots()) {
-    if (s.m !== c.m) continue;
-    const leaf = c.ws.tabs.map((tab) => L.leafOf(tab.root, s.pane)).find(Boolean);
-    if (leaf && (L.isTerminalLeaf(leaf) || L.isCodeLeaf(leaf))) {
-      const dir = paneDirectory(c.m, leaf);
-      if (dir) return dir;
-    }
-  }
-  return c.ws.cwd || undefined;
-};
-
-const followedDir = () => {
-  const explorer = serviceRegistry.peek(FileExplorerService);
-  return explorer ? explorer.followedDir() : fallbackFollowedDir();
-};
-
-const recentDirectory = () => {
-  const explorer = serviceRegistry.peek(FileExplorerService);
-  return explorer ? explorer.recentDirectory() : fallbackRecentDirectory();
-};
-
-/** The folder the panel follows: the focused terminal's or VS Code pane's,
- * kept while another pane (an editor) has the focus, else the one focused
- * last, the workspace's, the home directory (as the Git panel's). */
-function useFollowed(home: string | undefined): string | undefined {
-  // Both stores: the focused pane is in the layout, the shown machine in the UI's.
-  const paneDir = useTerms(followedDir);
-  const paneDir2 = useStore(followedDir);
-  const dir = paneDir ?? paneDir2;
-  const place = useTerms(placeOf);
-  const [last, setLast] = useState<{ place: string; dir: string }>();
-  useEffect(() => {
-    if (dir) setLast({ place, dir });
-  }, [dir, place]);
-  return dir ?? (last?.place === place ? last.dir : undefined) ?? recentDirectory() ?? home;
-}
-
 export function SearchPanel() {
   // Warm lazy explorer/decorations services when Search mounts so file context
   // menus and file-activity staleness tracking work before FilesPanel opens.
   useEffect(() => {
     if (!serviceRegistry.peek(FileExplorerService)) void resolveService(FileExplorerService);
   }, []);
-  // The machine searched: the pane's (the one shown, in the sidebar), or
-  // the one pinned in the header.
-  const scope = usePanelScope('search');
+  // Target machine and workspace directory from the unified platform scope:
+  // tracks the target machine's active workspace directory even when locked
+  // to a background machine.
+  const scope = useWorkbenchTarget('search');
   const m = scope.m ?? undefined;
-  const shown = useStore((s) => s.machineId) ?? undefined;
-  const home = useStore((s) => (m ? s.machines[m]?.info?.home : undefined));
-  const followedHere = useFollowed(home);
-  // The panes followed are the machine shown's: another machine pinned
-  // searches its home until a folder is typed.
-  const followed = m === shown ? followedHere : home;
+  const home = scope.home;
+  const followed = scope.cwd;
   const s = useSearch();
   const scoped = s.scope && s.scope.m === m ? s.scope.dir : undefined;
   const dir = scoped ?? followed;
@@ -287,7 +224,7 @@ export function SearchPanel() {
               onEnter={now}
             />
             <IconButton
-              icon={LocateFixed}
+              icon={FolderSync}
               label={t('search.follow')}
               pressed={scoped === undefined}
               onPress={() => setSearch({ scope: undefined })}

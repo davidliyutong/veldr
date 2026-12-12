@@ -43,14 +43,16 @@ const PLUGIN_OPS: Record<string, Operation> = {
 
 /** The routes of a plugin below /api/m/:id/p/<plugin>/<sub> (and
  * /api/p/<plugin>/<sub>) whose category is not the plugin's: the chat host's
- * lifecycle (stopping it ends every chat's agent on the machine) and the
- * hosts' overview (their processes, sockets and settings) are the machines'
- * management, as the terminal core's is; letting a chat join its workspace's
- * collaboration is collaboration's, which phones do not reach. */
+ * lifecycle (stopping it ends every chat's agent on the machine), the hosts'
+ * overview (their processes, sockets and settings), and removable-volume
+ * mounting/unmounting/ejecting (monitor/volumes) are the machines' management,
+ * as the terminal core's is; letting a chat join its workspace's collaboration
+ * is collaboration's, which phones do not reach. */
 const PLUGIN_SUB_OPS: Record<string, Operation> = {
   'chat/host': 'machines',
   'chat/hosts': 'machines',
   'chat/collab': 'collab',
+  'monitor/volumes': 'machines',
 };
 
 /** The operation category of a plugin's routes (of sub's, below a
@@ -75,9 +77,13 @@ export function requestTarget(method: string, path: string, access: Access): Req
   const mp = /^\/api\/m\/([^/]+)\/p\/([^/]+)(?:\/([^/]+))?(?:\/|$)/.exec(path);
   if (mp) {
     const [, machineId, plugin, sub] = mp;
+    const operation = pluginOperation(plugin, sub);
+    // Machine-management sub-routes (e.g. monitor/volumes, chat/host) require a
+    // grant covering the machine itself — never a plugin-only grant such as
+    // plugin:monitor.
     return {
-      tags: dedupe([access.tagsFor('machine', machineId), access.tagsFor('plugin', plugin)]),
-      operation: pluginOperation(plugin, sub),
+      tags: dedupe([access.tagsFor('machine', machineId), ...(operation === 'machines' ? [] : [access.tagsFor('plugin', plugin)])]),
+      operation,
       isBootstrapRead: false,
     };
   }
