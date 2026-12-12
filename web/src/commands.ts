@@ -3,37 +3,57 @@
 // it, by id. Plugins bring theirs in their definitions (plugins/api.ts);
 // keymap.ts looks both up. The app imports this module at its start
 // (App.tsx), which defines the table.
+//
+// The commands of panes, tabs and workspaces also act on the objects a menu
+// gives them (CommandDef.targets: the pane, tab or workspace right-clicked,
+// or several selected together), with the same checks and guards as on the
+// focused pane or the tab and workspace shown, which they act on without
+// targets: menus.tsx builds their items from here (commandItem.ts).
 
-import { actions, attentionList, current, placeOpen } from './actions';
+import { Bell, BellOff, Columns2, FolderPlus, Maximize2, Pencil, Pin, PinOff, Plus, Rows2, ServerPlus, Undo2, X } from 'lucide-react';
+import { actions, attentionList, current, holdFor, holdForAll, placeOpen, tabsPanes, workspacesPanes } from './actions';
 import { hasClosed } from './closedPanes';
 import { closeDetachedWindow, detachedRecordForTab, isDetachedWindow, useDetachedTabs } from './detachedWindow';
 import { activeFindMatch, type ActiveFindMatch, type FindTarget } from './findTarget';
 import { fullDiskAccessAvailable, openFullDiskAccess } from './fullDiskAccess';
+import { t, type MessageKey } from './i18n';
+import { keyHintsSoon } from './keyHints';
 import { defineCommands } from './keymap';
 import { openPaneMenu } from './menus';
+import { refsOf, type ObjectRef, type TabRef, type WorkspaceRef } from './objects';
 import { canGo } from './paneHistory';
-import type { CommandDef } from './plugins/api';
+import type { CommandDef, CommandTargets, RunOptions } from './plugins/api';
 import { activePanels, isDetachedCommandAllowed } from './plugins/registry';
-import { railPool, sidebarPanel } from './railPool';
+import { dockPanel, railPool, sidebarPanel, swipePlace } from './railPool';
 import { singleLineSeedWithin } from './selectionActions';
+import { tabId, wsKey } from './state/multiSelect';
 import { paneHandle } from './state/panes';
 import { useStore } from './state/store';
-import { closeSelectedTabs, hasMultiSelectedTabs } from './state/tabSelection';
+import { closeSelectedTabs, hasMultiSelectedTabs, selectedTabKeys } from './state/tabSelection';
+import { terms } from './state/terms';
 import * as L from './term/layout';
+import type { DisabledReason } from './ui/disabled';
+import { showToast } from './ui/toast';
+import { canUndo, undoEntries, undoLatest } from './ui/undoHistory';
+import { undoHistoryDialog } from './dialog';
 import { findStep, openFind, useFind } from './vt/find';
-import { currentZoom, zoom, zoomAvailable, ZOOM_LEVELS } from './zoom';
+import { currentZoom, paneZoomed, resetPaneZoom, zoom, zoomAvailable, ZOOM_LEVELS } from './zoom';
 
 const store = () => useStore.getState();
 
-/** Shows the sidebar's next (1) or previous (-1) tool in the rail's order,
- * from the last after the first and back; a hidden sidebar opens on the
- * tool it showed last instead. */
+/** Shows the next (1) or previous (-1) tool of the rail's group shown last
+ * (the right sidebar's or the dock's), in the rail's order, from the last
+ * after the first and back; a hidden sidebar or dock opens on the tool it
+ * showed last instead. */
 export function cyclePanel(step: 1 | -1) {
   const s = store();
-  const pool = railPool();
+  // The group of the panel shown last, as a swipe steps (railPool.ts).
+  const place = swipePlace();
+  const pool = railPool(place);
   if (!pool.length) return;
-  const at = pool.findIndex((p) => p.id === s.panel);
-  if (!s.panel || at < 0) return s.setPanel(sidebarPanel(pool));
+  const shown = place === 'bottom' ? s.dock : s.panel;
+  const at = pool.findIndex((p) => p.id === shown);
+  if (!shown || at < 0) return s.setPanel(place === 'bottom' ? dockPanel(pool) : sidebarPanel(pool));
   s.setPanel(pool[(at + step + pool.length) % pool.length].id);
 }
 /** Whether the page may change things. */
@@ -84,6 +104,15 @@ const hasTerminal = () => !!focused()?.terminal;
 const hasTab = () => !!current()?.tab;
 const hasWorkspace = () => !!current()?.ws;
 const zoomable = () => zoomAvailable(store().viewOnly);
+/** The focused pane's element, whose content may have a zoom of its own
+ * (zoom.ts); none while the settings tab lies over it. */
+const focusedPaneEl = (): Element | undefined => {
+  const c = current();
+  if (!c?.focused || settingsShown() || typeof document === 'undefined') return undefined;
+  return [...document.querySelectorAll<HTMLElement>('.pane[data-pane]')].find(
+    (el) => el.dataset.m === c.m && el.dataset.pane === c.focused,
+  );
+};
 
 /** When pane.close last ran, and how soon after it another run counts as
  * the key held (the desktop app's menu repeats without saying so; the first
@@ -121,6 +150,149 @@ const withTab = (fn: (m: string, ws: string, index: number) => void) => () => {
   if (c) fn(c.m, c.ws, c.index);
 };
 
+/** Why a command that changes things cannot run: the page is view only. */
+const viewOnlyReason = (): DisabledReason | undefined => (changes() ? undefined : 'viewOnly');
+
+/** A reason in words of its own (ui/disabled.ts). */
+const because = (key: MessageKey): DisabledReason => ({ text: t(key) });
+
+/** Why a command that changes things cannot run: view only, else the
+ * reason of its own. Asked only while it cannot (keymap.ts). */
+const unlessViewOnly = (key: MessageKey) => (): DisabledReason | undefined => viewOnlyReason() ?? because(key);
+
+/** Whether machine m is connected (one with a code never is). */
+function machineReady(m: string): boolean {
+  const st = store().machines[m];
+  return !!st && !st.code && st.status === 'ready';
+}
+
+/** Where a tab is now: a TabRef names it by its first pane, which stays
+ * with it when tabs move. */
+function tabOf(ref: TabRef): { m: string; ws: string; index: number; tab: L.Tab } | undefined {
+  const w = terms.layout(ref.m)?.workspaces.find((x) => x.id === ref.ws);
+  const index = w ? w.tabs.findIndex((tb) => tabId(tb) === ref.tab) : -1;
+  return w && index >= 0 ? { m: ref.m, ws: ref.ws, index, tab: w.tabs[index] } : undefined;
+}
+
+/** Whether every target tab is in the layout and passes ok. */
+const everyTab = (targets: CommandTargets, ok: (at: NonNullable<ReturnType<typeof tabOf>>) => boolean = () => true) =>
+  refsOf(targets, 'tab').every((r) => {
+    const at = tabOf(r);
+    return !!at && ok(at);
+  });
+
+/** The workspace a reference names, as the layout has it now. */
+const workspaceOf = (ref: WorkspaceRef) => terms.layout(ref.m)?.workspaces.find((w) => w.id === ref.ws);
+
+/** Runs fn with each target pane, else with the focused one. */
+const onPanes =
+  (fn: (m: string, pane: string) => void) =>
+  (targets?: CommandTargets): void => {
+    if (!targets) return withPane(fn)();
+    for (const r of refsOf(targets, 'pane')) fn(r.m, r.pane);
+  };
+
+/** Runs fn with each target tab where it is now, else with the tab shown. */
+const onTabs =
+  (fn: (m: string, ws: string, index: number) => void) =>
+  (targets?: CommandTargets): void => {
+    if (!targets) return withTab(fn)();
+    for (const r of refsOf(targets, 'tab')) {
+      const at = tabOf(r);
+      if (at) fn(at.m, at.ws, at.index);
+    }
+  };
+
+/** The tab shown, which the tab commands' keys act on. */
+function shownTabRef(): ObjectRef[] | undefined {
+  const c = current();
+  return c?.ws && c.tab ? [{ kind: 'tab', m: c.m, ws: c.ws.id, tab: tabId(c.tab) }] : undefined;
+}
+
+/** The workspace shown, which the workspace commands' keys act on. */
+function shownWorkspaceRef(): ObjectRef[] | undefined {
+  const c = current();
+  return c?.ws ? [{ kind: 'workspace', m: c.m, ws: c.ws.id }] : undefined;
+}
+
+/** Keys of references by their machine, in their order. */
+function byMachine<T extends { m: string }>(refs: readonly T[], key: (r: T) => string): [m: string, keys: string[]][] {
+  const out = new Map<string, string[]>();
+  for (const r of refs) out.set(r.m, [...(out.get(r.m) ?? []), key(r)]);
+  return [...out];
+}
+
+/** What closing these tabs, several at once, holds for (none for one). */
+function holdTabs(targets?: CommandTargets): string | undefined {
+  const tabs = refsOf(targets ?? [], 'tab');
+  return tabs.length > 1 ? holdForAll(byMachine(tabs, (r) => r.tab).map(([m, keys]) => [m, tabsPanes(m, keys)])) : undefined;
+}
+
+/** What closing these workspaces, several at once, holds for (none for one). */
+function holdWorkspaces(targets?: CommandTargets): string | undefined {
+  const ws = refsOf(targets ?? [], 'workspace');
+  return ws.length > 1 ? holdForAll(byMachine(ws, (r) => r.ws).map(([m, ids]) => [m, workspacesPanes(m, ids)])) : undefined;
+}
+
+/** Closes target tabs: one where it is now, several of a machine at once
+ * with one Undo (asking first, unless held, when terminals end). */
+function closeTabs(targets: CommandTargets, opts?: RunOptions) {
+  const tabs = refsOf(targets, 'tab');
+  if (tabs.length === 1) {
+    const at = tabOf(tabs[0]);
+    if (at) void actions.closeTab(at.m, at.ws, at.index, opts);
+    return;
+  }
+  for (const [m, keys] of byMachine(tabs, (r) => r.tab)) void actions.closeTabs(m, keys, opts);
+}
+
+/** Whether a pane is a terminal's in its machine's layout. */
+function isTerminalPane(r: { m: string; pane: string }): boolean {
+  const layout = terms.layout(r.m);
+  const leaf = layout && L.findLeaf(layout, r.pane);
+  return !!leaf && L.isTerminalLeaf(leaf);
+}
+
+/** Mutes or unmutes target workspaces: one as the shown one is, several
+ * of any machines together. */
+function muteWorkspaces(targets: CommandTargets, muted: boolean) {
+  const list = refsOf(targets, 'workspace');
+  if (list.length === 1) actions.muteWorkspace(list[0].m, list[0].ws, muted);
+  else
+    actions.muteWorkspaces(
+      list.map((r) => wsKey(r.m, r.ws)),
+      muted,
+    );
+}
+
+/** Closes the tabs beside a target tab (others, right), held when that
+ * ends terminals (tabsBeside leaves pinned and detached tabs). */
+const besideTabs = (which: 'others' | 'right'): Pick<CommandDef, 'hold' | 'run'> => ({
+  hold(targets) {
+    const at = refsOf(targets ?? [], 'tab').map(tabOf)[0];
+    return at ? holdFor(at.m, tabsPanes(at.m, actions.tabsBeside(at.m, at.ws, at.index, which))) : undefined;
+  },
+  run(targets, opts) {
+    if (!targets) return withTab((m, ws, index) => void actions.closeTabsBeside(m, ws, index, which))();
+    for (const r of refsOf(targets, 'tab')) {
+      const at = tabOf(r);
+      if (at) void actions.closeTabsBeside(at.m, at.ws, at.index, which, opts);
+    }
+  },
+});
+
+/** Whether what has the keyboard undoes its own changes with Undo's key
+ * (the whiteboard's canvas, data-own-undo): the window's history leaves it
+ * the key. Fields, editors and terminals never pass it to the page. */
+const ownsUndo = () => typeof document !== 'undefined' && !!document.activeElement?.closest?.('.excalidraw, [data-own-undo]');
+
+/** Undoes the newest entry of the window's undo history, and says what it
+ * undid (it may be out of view: a file of a hidden panel). */
+async function undoNewest() {
+  const entry = undoEntries().find((e) => e.state === 'ready');
+  if (entry && (await undoLatest())) showToast(t('undo.done', { what: entry.label }), 'success');
+}
+
 /** Synthesizes a FindTarget for the focused terminal when no registered
  * surface owns Find right now. */
 function terminalFindTarget(): FindTarget | undefined {
@@ -157,6 +329,9 @@ const resolveFindMatch = (): ActiveFindMatch | undefined => {
 
 const resolveFind = (): FindTarget | undefined => resolveFindMatch()?.target;
 
+/** Why moving between panes cannot run: the tab has one pane, or none. */
+const onePane = () => because(paneCount() ? 'menu.disabled.onePane' : 'menu.disabled.noPane');
+
 /** tab.select1 to tab.select9; the ninth is the last tab, as in browsers
  * (the settings tab, when open). */
 const selectTab: Record<string, CommandDef> = Object.fromEntries(
@@ -173,15 +348,37 @@ export const commands: Record<string, CommandDef> = {
   // The settings tab as it was, else opened on its first page.
   'app.settings': { run: () => store().openSettings({}) },
   'app.agentAttention': { enabled: () => attentionList().length > 0, run: () => actions.openAttention() },
-  'app.addMachine': { enabled: changes, run: () => store().openAddMachine(true) },
+  'app.addMachine': { icon: ServerPlus, enabled: changes, disabledReason: viewOnlyReason, run: () => store().openAddMachine(true) },
   'app.fullDiskAccess': { enabled: fullDiskAccessAvailable, run: () => openFullDiskAccess() },
+  // The window's undo history (ui/undoHistory.ts): its key reaches the page
+  // only outside fields, editors and terminals (when 'editor').
+  'app.undo': {
+    icon: Undo2,
+    enabled: () => canUndo() && !ownsUndo(),
+    disabledReason: () => because(canUndo() ? 'undo.disabled.own' : 'undo.disabled.nothing'),
+    run: () => void undoNewest(),
+  },
+  'app.undoHistory': { run: () => void undoHistoryDialog() },
+  'app.keyHints': { run: () => keyHintsSoon() },
 
   'view.togglePanel': {
-    enabled: () => activePanels().length > 0,
+    enabled: () => railPool('right').length > 0,
+    disabledReason: () => because('menu.disabled.noRightPanel'),
     run() {
       const s = store();
       if (s.panel && activePanels().some((p) => p.id === s.panel)) s.setPanel(undefined);
-      else s.setPanel(sidebarPanel(railPool()));
+      else s.setPanel(sidebarPanel(railPool('right')));
+    },
+  },
+  // The dock under the panes, with the panel it showed last; there only
+  // while a panel is placed at the bottom.
+  'view.toggleDock': {
+    enabled: () => railPool('bottom').length > 0,
+    disabledReason: () => because('menu.disabled.noBottomPanel'),
+    run() {
+      const s = store();
+      if (s.dock && activePanels().some((p) => p.id === s.dock)) s.setDock(undefined);
+      else s.setDock(dockPanel(railPool('bottom')));
     },
   },
   'view.panel.next': { enabled: () => activePanels().length > 0, run: () => cyclePanel(1) },
@@ -189,71 +386,191 @@ export const commands: Record<string, CommandDef> = {
   'view.toggleSidebar': { run: () => actions.toggleSidebar() },
   'view.zoomIn': { enabled: () => zoomable() && currentZoom() < ZOOM_LEVELS[ZOOM_LEVELS.length - 1], run: () => zoom(1) },
   'view.zoomOut': { enabled: () => zoomable() && currentZoom() > ZOOM_LEVELS[0], run: () => zoom(-1) },
-  'view.zoomReset': { enabled: () => zoomable() && currentZoom() !== 100, run: () => zoom(0) },
+  // The focused pane's own zoom (a pinch's) first, else the window's.
+  'view.zoomReset': {
+    enabled: () => paneZoomed(focusedPaneEl()) || (zoomable() && currentZoom() !== 100),
+    run: () => void (resetPaneZoom(focusedPaneEl()) || zoom(0)),
+  },
 
   'workspace.switch': {
     enabled: () => Object.values(store().machines).length > 0,
     run: () => store().setPalette?.('workspaces'),
   },
-  'workspace.next': { enabled: () => workspaceCount() > 1, run: () => actions.cycleWorkspace(1) },
-  'workspace.previous': { enabled: () => workspaceCount() > 1, run: () => actions.cycleWorkspace(-1) },
+  'workspace.next': {
+    enabled: () => workspaceCount() > 1,
+    disabledReason: () => because('menu.disabled.noOtherWorkspaces'),
+    run: () => actions.cycleWorkspace(1),
+  },
+  'workspace.previous': {
+    enabled: () => workspaceCount() > 1,
+    disabledReason: () => because('menu.disabled.noOtherWorkspaces'),
+    run: () => actions.cycleWorkspace(-1),
+  },
+  // On a machine of its targets; without, its dialog asks which (starting
+  // on a connected one), so its key acts on no machine of its own and runs
+  // while any machine is connected.
   'workspace.new': {
-    enabled() {
-      const s = store();
-      return changes() && !!s.machineId && s.machines[s.machineId]?.status === 'ready';
+    targets: ['machine'],
+    icon: FolderPlus,
+    enabled(targets) {
+      if (targets) return changes() && refsOf(targets, 'machine').every((r) => machineReady(r.m));
+      return changes() && store().order.some(machineReady);
     },
-    run: () => actions.newWorkspace(),
+    disabledReason: (targets) => viewOnlyReason() ?? (targets || store().order.length ? 'offline' : undefined),
+    keyTargets: () => [],
+    run(targets) {
+      if (!targets) return void actions.newWorkspace();
+      for (const r of refsOf(targets, 'machine')) void actions.newWorkspace(r.m);
+    },
   },
   'workspace.edit': {
-    enabled: () => changes() && hasWorkspace(),
-    run() {
+    targets: ['workspace'],
+    icon: Pencil,
+    enabled: (targets) => changes() && (targets ? refsOf(targets, 'workspace').every((r) => !!workspaceOf(r)) : hasWorkspace()),
+    disabledReason: viewOnlyReason,
+    keyTargets: shownWorkspaceRef,
+    run(targets) {
+      if (targets) {
+        for (const r of refsOf(targets, 'workspace')) void actions.editWorkspace(r.m, r.ws);
+        return;
+      }
       const s = store();
       if (s.machineId && s.workspaceId) void actions.editWorkspace(s.machineId, s.workspaceId);
     },
   },
   'workspace.mute': {
-    enabled: () => changes() && hasWorkspace() && !current()?.ws?.muted,
-    run() {
+    targets: ['workspace'],
+    multiple: true,
+    labelMany: 'menu.muteWorkspaces',
+    icon: BellOff,
+    // Several: while one of them is not muted yet.
+    enabled: (targets) =>
+      changes() &&
+      (targets
+        ? refsOf(targets, 'workspace').some((r) => {
+            const w = workspaceOf(r);
+            return !!w && !w.muted;
+          })
+        : hasWorkspace() && !current()?.ws?.muted),
+    disabledReason: viewOnlyReason,
+    keyTargets: shownWorkspaceRef,
+    run(targets) {
+      if (targets) return muteWorkspaces(targets, true);
       const s = store();
       if (s.machineId && s.workspaceId) actions.muteWorkspace(s.machineId, s.workspaceId, true);
     },
   },
   'workspace.unmute': {
-    enabled: () => changes() && !!current()?.ws?.muted,
-    run() {
+    targets: ['workspace'],
+    multiple: true,
+    labelMany: 'menu.unmuteWorkspaces',
+    icon: Bell,
+    enabled: (targets) =>
+      changes() && (targets ? refsOf(targets, 'workspace').some((r) => !!workspaceOf(r)?.muted) : !!current()?.ws?.muted),
+    disabledReason: viewOnlyReason,
+    keyTargets: shownWorkspaceRef,
+    run(targets) {
+      if (targets) return muteWorkspaces(targets, false);
       const s = store();
       if (s.machineId && s.workspaceId) actions.muteWorkspace(s.machineId, s.workspaceId, false);
     },
   },
   'workspace.close': {
-    enabled: () => changes() && hasWorkspace(),
-    run() {
+    targets: ['workspace'],
+    multiple: true,
+    labelMany: 'menu.closeWorkspaces',
+    icon: X,
+    danger: true,
+    enabled: (targets) => changes() && (targets ? true : hasWorkspace()),
+    disabledReason: unlessViewOnly('menu.disabled.nothingToClose'),
+    keyTargets: shownWorkspaceRef,
+    // One closes at once (Undo brings it back); several are held while
+    // terminals end.
+    hold: holdWorkspaces,
+    run(targets, opts) {
+      if (targets) {
+        const list = refsOf(targets, 'workspace');
+        if (list.length === 1) void actions.closeWorkspace(list[0].m, list[0].ws, opts);
+        else
+          void actions.closeWorkspacesOf(
+            list.map((r) => wsKey(r.m, r.ws)),
+            opts,
+          );
+        return;
+      }
       const s = store();
       if (s.machineId && s.workspaceId) void actions.closeWorkspace(s.machineId, s.workspaceId);
     },
   },
   'workspace.closeOthers': {
-    enabled: () => changes() && workspaceCount() > 1,
-    run() {
+    targets: ['workspace'],
+    icon: X,
+    danger: true,
+    enabled: (targets) =>
+      changes() &&
+      (targets ? refsOf(targets, 'workspace').every((r) => (terms.layout(r.m)?.workspaces.length ?? 0) > 1) : workspaceCount() > 1),
+    disabledReason: unlessViewOnly('menu.disabled.noOtherWorkspaces'),
+    keyTargets: shownWorkspaceRef,
+    hold(targets) {
+      const r = refsOf(targets ?? [], 'workspace')[0];
+      const others = r ? (terms.layout(r.m)?.workspaces ?? []).filter((w) => w.id !== r.ws).map((w) => w.id) : [];
+      return r ? holdFor(r.m, workspacesPanes(r.m, others)) : undefined;
+    },
+    run(targets, opts) {
+      if (targets) {
+        for (const r of refsOf(targets, 'workspace')) void actions.closeOtherWorkspaces(r.m, r.ws, opts);
+        return;
+      }
       const cur = current();
       if (cur?.ws) void actions.closeOtherWorkspaces(cur.m, cur.ws.id);
     },
   },
 
   ...selectTab,
-  'tab.new': { enabled: () => changes() && !!current()?.layout, run: () => void actions.newTab() },
-  'tab.rename': {
-    enabled: () => changes() && hasTab(),
-    run: withTab((m, ws, index) => actions.startRename('tab', m, `${ws}:${index}`)),
+  // In a workspace of its targets; without, in the one shown.
+  'tab.new': {
+    targets: ['workspace'],
+    icon: Plus,
+    enabled: (targets) => changes() && (targets ? refsOf(targets, 'workspace').every((r) => !!workspaceOf(r)) : !!current()?.layout),
+    disabledReason: viewOnlyReason,
+    keyTargets: shownWorkspaceRef,
+    run(targets) {
+      if (!targets) return void actions.newTab();
+      for (const r of refsOf(targets, 'workspace')) void actions.newTab(r.m, r.ws);
+    },
   },
-  'tab.next': { enabled: () => barTabCount() > 1, run: () => stepTab(1) },
-  'tab.previous': { enabled: () => barTabCount() > 1, run: () => stepTab(-1) },
+  'tab.rename': {
+    targets: ['tab'],
+    icon: Pencil,
+    enabled: (targets) => changes() && (targets ? everyTab(targets) : hasTab()),
+    disabledReason: viewOnlyReason,
+    keyTargets: shownTabRef,
+    run: onTabs((m, ws, index) => actions.startRename('tab', m, `${ws}:${index}`)),
+  },
+  'tab.next': { enabled: () => barTabCount() > 1, disabledReason: () => because('menu.disabled.oneTab'), run: () => stepTab(1) },
+  'tab.previous': { enabled: () => barTabCount() > 1, disabledReason: () => because('menu.disabled.oneTab'), run: () => stepTab(-1) },
   'tab.close': {
     // The settings tab shown closes, for viewers too: it is this page's own.
     // When multiple tabs are selected together in the current workspace, close
-    // the entire selection at once (with one Undo entry).
-    enabled: () => settingsShown() || (changes() && hasTab()),
-    run() {
+    // the entire selection at once (with one Undo entry), as the selection's
+    // menu does: several are held there while terminals end.
+    targets: ['tab'],
+    multiple: true,
+    labelMany: 'menu.closeTabs',
+    icon: X,
+    danger: true,
+    enabled: (targets) => (targets ? changes() && everyTab(targets) : settingsShown() || (changes() && hasTab())),
+    disabledReason: unlessViewOnly('menu.disabled.nothingToClose'),
+    keyTargets() {
+      const c = current();
+      const ws = c?.ws?.id;
+      if (c && ws && hasMultiSelectedTabs(c.m, ws))
+        return selectedTabKeys(c.m, ws).map((tab): ObjectRef => ({ kind: 'tab', m: c.m, ws, tab }));
+      return shownTabRef();
+    },
+    hold: holdTabs,
+    run(targets, opts) {
+      if (targets) return closeTabs(targets, opts);
       if (isDetachedWindow()) {
         closeDetachedWindow();
         return;
@@ -280,52 +597,95 @@ export const commands: Record<string, CommandDef> = {
       if (c && hasMultiSelectedTabs(c.m, c.ws)) void closeSelectedTabs(c.m, c.ws);
     },
   },
+  // Pinned and detached tabs stay (actions.tabsBeside).
   'tab.closeOthers': {
-    enabled() {
+    targets: ['tab'],
+    icon: X,
+    danger: true,
+    enabled(targets) {
+      if (targets) return changes() && everyTab(targets, (at) => actions.tabsBeside(at.m, at.ws, at.index, 'others').length > 0);
       const cur = current();
       const records = useDetachedTabs.getState().records;
       return (
         changes() && !!cur?.ws && cur.ws.tabs.some((tb, i) => i !== cur.tabIndex && !tb.pinned && !detachedRecordForTab(cur.m, tb, records))
       );
     },
-    run: withTab((m, ws, index) => void actions.closeTabsBeside(m, ws, index, 'others')),
+    disabledReason: unlessViewOnly('menu.disabled.noOtherTabs'),
+    keyTargets: shownTabRef,
+    ...besideTabs('others'),
   },
   'tab.closeRight': {
-    enabled() {
+    targets: ['tab'],
+    icon: X,
+    danger: true,
+    enabled(targets) {
+      if (targets) return changes() && everyTab(targets, (at) => actions.tabsBeside(at.m, at.ws, at.index, 'right').length > 0);
       const cur = current();
       const records = useDetachedTabs.getState().records;
       return (
         changes() && !!cur?.ws && cur.ws.tabs.some((tb, i) => i > cur.tabIndex && !tb.pinned && !detachedRecordForTab(cur.m, tb, records))
       );
     },
-    run: withTab((m, ws, index) => void actions.closeTabsBeside(m, ws, index, 'right')),
+    disabledReason: unlessViewOnly('menu.disabled.noTabsRight'),
+    keyTargets: shownTabRef,
+    ...besideTabs('right'),
   },
   'tab.pin': {
-    enabled() {
+    targets: ['tab'],
+    icon: Pin,
+    enabled(targets) {
+      if (targets) return changes() && everyTab(targets, (at) => !at.tab.pinned);
       const tab = current()?.tab;
       return changes() && !!tab && !tab.pinned;
     },
-    run: withTab((m, ws, index) => actions.pinTab(m, ws, index, true)),
+    disabledReason: viewOnlyReason,
+    keyTargets: shownTabRef,
+    run: onTabs((m, ws, index) => actions.pinTab(m, ws, index, true)),
   },
   'tab.unpin': {
-    enabled: () => changes() && !!current()?.tab?.pinned,
-    run: withTab((m, ws, index) => actions.pinTab(m, ws, index, false)),
+    targets: ['tab'],
+    icon: PinOff,
+    enabled: (targets) => changes() && (targets ? everyTab(targets, (at) => !!at.tab.pinned) : !!current()?.tab?.pinned),
+    disabledReason: viewOnlyReason,
+    keyTargets: shownTabRef,
+    run: onTabs((m, ws, index) => actions.pinTab(m, ws, index, false)),
   },
   'tab.mute': {
-    enabled() {
+    targets: ['tab'],
+    icon: BellOff,
+    enabled(targets) {
+      if (targets) return changes() && everyTab(targets, (at) => !at.tab.muted);
       const tab = current()?.tab;
       return changes() && !!tab && !tab.muted;
     },
-    run: withTab((m, ws, index) => actions.muteTab(m, ws, index, true)),
+    disabledReason: viewOnlyReason,
+    keyTargets: shownTabRef,
+    run: onTabs((m, ws, index) => actions.muteTab(m, ws, index, true)),
   },
   'tab.unmute': {
-    enabled: () => changes() && !!current()?.tab?.muted,
-    run: withTab((m, ws, index) => actions.muteTab(m, ws, index, false)),
+    targets: ['tab'],
+    icon: Bell,
+    enabled: (targets) => changes() && (targets ? everyTab(targets, (at) => !!at.tab.muted) : !!current()?.tab?.muted),
+    disabledReason: viewOnlyReason,
+    keyTargets: shownTabRef,
+    run: onTabs((m, ws, index) => actions.muteTab(m, ws, index, false)),
   },
 
+  // A terminal's pane; its key acts on the focused pane.
   'pane.rename': {
-    enabled: () => changes() && hasTerminal(),
-    run() {
+    targets: ['pane'],
+    icon: Pencil,
+    enabled: (targets) => changes() && (targets ? refsOf(targets, 'pane').every(isTerminalPane) : hasTerminal()),
+    disabledReason: viewOnlyReason,
+    keyTargets() {
+      const c = current();
+      return c?.focused ? [{ kind: 'pane', m: c.m, pane: c.focused }] : undefined;
+    },
+    run(targets) {
+      if (targets) {
+        for (const r of refsOf(targets, 'pane')) actions.startRename('pane', r.m, r.pane);
+        return;
+      }
       const c = focused();
       if (c?.terminal) actions.startRename('pane', c.m, c.terminal);
     },
@@ -357,20 +717,38 @@ export const commands: Record<string, CommandDef> = {
     },
   },
   'pane.actions': { enabled: () => changes() && hasPane(), run: withPane((m, pane) => openPaneMenu(m, pane)) },
+  // The pane commands' keys act on the focused pane, and a pane's menu is
+  // opened from the pane (a press on its header focuses it): they give no
+  // keyTargets, their items show their keys.
   'pane.splitRight': {
-    enabled: () => changes() && hasPane(),
-    run: withPane((m, pane) => void actions.split(m, pane, 'right')),
+    targets: ['pane'],
+    icon: Columns2,
+    enabled: (targets) => changes() && (targets ? true : hasPane()),
+    disabledReason: viewOnlyReason,
+    run: onPanes((m, pane) => void actions.split(m, pane, 'right')),
   },
   'pane.splitDown': {
-    enabled: () => changes() && hasPane(),
-    run: withPane((m, pane) => void actions.split(m, pane, 'down')),
+    targets: ['pane'],
+    icon: Rows2,
+    enabled: (targets) => changes() && (targets ? true : hasPane()),
+    disabledReason: viewOnlyReason,
+    run: onPanes((m, pane) => void actions.split(m, pane, 'down')),
   },
   'pane.close': {
     // With no pane left, it closes the empty workspace. A pinned tab keeps
     // its last pane: Close Tab closes it. The settings tab shown, a tab
     // without panes, closes (cmd+w, as a Mac closes its settings window).
-    enabled: () => settingsShown() || (changes() && ((hasPane() && !pinnedLastPane()) || emptyWorkspace())),
-    run() {
+    // A pane's menu closes that pane, at once (Undo brings it back).
+    targets: ['pane'],
+    icon: X,
+    danger: true,
+    enabled: (targets) => (targets ? changes() : settingsShown() || (changes() && ((hasPane() && !pinnedLastPane()) || emptyWorkspace()))),
+    disabledReason: () => viewOnlyReason() ?? because(pinnedLastPane() ? 'menu.disabled.pinnedLastPane' : 'menu.disabled.nothingToClose'),
+    run(targets) {
+      if (targets) {
+        for (const r of refsOf(targets, 'pane')) void actions.closePane(r.m, r.pane);
+        return;
+      }
       const c = focused();
       const now = Date.now();
       const held = now - lastPaneClose < HELD_CLOSE_MS;
@@ -402,16 +780,27 @@ export const commands: Record<string, CommandDef> = {
       }
     },
   },
-  'pane.zoom': { enabled: () => hasPane() && paneCount() > 1, run: withPane((m, pane) => actions.zoom(m, pane)) },
-  'pane.focusLeft': { enabled: () => paneCount() > 1, run: () => actions.focusDirection('left') },
-  'pane.focusRight': { enabled: () => paneCount() > 1, run: () => actions.focusDirection('right') },
-  'pane.focusUp': { enabled: () => paneCount() > 1, run: () => actions.focusDirection('up') },
-  'pane.focusDown': { enabled: () => paneCount() > 1, run: () => actions.focusDirection('down') },
-  'pane.focusNext': { enabled: () => paneCount() > 1, run: () => actions.cyclePane(1) },
-  'pane.focusPrevious': { enabled: () => paneCount() > 1, run: () => actions.cyclePane(-1) },
+  // A pane's menu offers it for any pane, as its header's button does.
+  'pane.zoom': {
+    targets: ['pane'],
+    icon: Maximize2,
+    enabled: (targets) => (targets ? true : hasPane() && paneCount() > 1),
+    disabledReason: () => because(hasPane() ? 'menu.disabled.onePane' : 'menu.disabled.noPane'),
+    run: onPanes((m, pane) => actions.zoom(m, pane)),
+  },
+  'pane.focusLeft': { enabled: () => paneCount() > 1, disabledReason: onePane, run: () => actions.focusDirection('left') },
+  'pane.focusRight': { enabled: () => paneCount() > 1, disabledReason: onePane, run: () => actions.focusDirection('right') },
+  'pane.focusUp': { enabled: () => paneCount() > 1, disabledReason: onePane, run: () => actions.focusDirection('up') },
+  'pane.focusDown': { enabled: () => paneCount() > 1, disabledReason: onePane, run: () => actions.focusDirection('down') },
+  'pane.focusNext': { enabled: () => paneCount() > 1, disabledReason: onePane, run: () => actions.cyclePane(1) },
+  'pane.focusPrevious': { enabled: () => paneCount() > 1, disabledReason: onePane, run: () => actions.cyclePane(-1) },
   'pane.back': { enabled: () => canGo(-1, placeOpen), run: () => actions.goPane(-1) },
   'pane.forward': { enabled: () => canGo(1, placeOpen), run: () => actions.goPane(1) },
-  'pane.undoClose': { enabled: () => changes() && hasClosed(), run: () => actions.undoClose() },
+  'pane.undoClose': {
+    enabled: () => changes() && hasClosed(),
+    disabledReason: unlessViewOnly('menu.disabled.nothingClosed'),
+    run: () => actions.undoClose(),
+  },
 
   'find.open': {
     enabled: () => !!resolveFind(),
@@ -439,12 +828,15 @@ export const commands: Record<string, CommandDef> = {
 for (const [id, def] of Object.entries(commands)) {
   if (isDetachedCommandAllowed(id)) continue;
   const prevEnabled = def.enabled;
+  const prevReason = def.disabledReason;
   const prevRun = def.run;
   commands[id] = {
-    enabled: () => !isDetachedWindow() && (prevEnabled ? prevEnabled() : true),
-    run() {
+    ...def,
+    enabled: (targets) => !isDetachedWindow() && (prevEnabled ? prevEnabled(targets) : true),
+    disabledReason: (targets) => (isDetachedWindow() ? because('menu.disabled.mainWindow') : prevReason?.(targets)),
+    run(targets, opts) {
       if (isDetachedWindow()) return;
-      prevRun();
+      prevRun(targets, opts);
     },
   };
 }

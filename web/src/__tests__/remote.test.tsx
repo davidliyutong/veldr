@@ -322,7 +322,10 @@ const settle = () =>
   });
 // Remote Access's tabs, and Users & Access's own (the kit's Tabs).
 const tab = (id: string) => q<HTMLButtonElement>(`[role="tab"][data-tab="${id}"], [role="tab"][data-value="${id}"]`)!;
-const dialog = (sel = '') => q<HTMLElement>(`[data-testid="pair-dialog"] ${sel}`.trim());
+// The pair dialog is the kit's: a portal to the body.
+const dialog = (sel = '') => document.body.querySelector<HTMLElement>(`[data-testid="pair-dialog"] ${sel}`.trim());
+/** A control that cannot act now: disabled, or aria-disabled with its reason. */
+const off = (el: HTMLButtonElement) => el.disabled || el.getAttribute('aria-disabled') === 'true';
 const click = async (el: HTMLElement | null) => {
   expect(el).not.toBeNull();
   await act(async () => el!.click());
@@ -475,9 +478,9 @@ describe('Settings › Remote Access', () => {
     // A loopback address typed while off: nothing saved until the switch turns WSS on with it.
     await type(address(), 'nonsense');
     expect(q('[data-testid="remote-wss"]')?.textContent).toContain('Write the address as host:port');
-    expect(sw().disabled).toBe(true);
+    expect(off(sw())).toBe(true);
     await type(address(), '127.0.0.1:9443');
-    expect(sw().disabled).toBe(false);
+    expect(off(sw())).toBe(false);
     expect(puts()).toHaveLength(2);
     await click(sw());
     expect(puts().at(-1)?.body).toEqual({ key: 'remote.wss.listen', value: '127.0.0.1:9443' });
@@ -506,7 +509,7 @@ describe('Settings › Remote Access', () => {
     );
     await settle();
     expect(q('[data-testid="remote-wss-locked"]')).not.toBeNull();
-    expect(sw().disabled).toBe(true);
+    expect(off(sw())).toBe(true);
     expect(q<HTMLInputElement>('#remote-wss-listen')!.disabled).toBe(true);
     expect(q<HTMLInputElement>('#remote-wss-listen')!.value).toBe('[::]:9443');
     expect(q('[data-testid="remote-wss-status"]')?.textContent).toContain('wss://lab.tail.ts.net:9443/hublink');
@@ -526,9 +529,9 @@ describe('Settings › Remote Access', () => {
     // A phone needs Cloud or WSS, both of which are off.
     await click(dialog('[role="radio"][data-value="mobile"]'));
     expect(dialog()!.textContent).toContain('Phones reach the Hub over Cloud or WSS');
-    expect((dialog('[data-action="issue"]') as HTMLButtonElement).disabled).toBe(true);
+    expect(dialog('[data-action="issue"]')?.getAttribute('aria-disabled')).toBe('true');
     await click(dialog('[role="radio"][data-value="desktop"]'));
-    expect((dialog('[data-action="issue"]') as HTMLButtonElement).disabled).toBe(false);
+    expect(dialog('[data-action="issue"]')?.hasAttribute('aria-disabled')).toBe(false);
 
     await click(dialog('[data-action="issue"]'));
     expect(hub.calls.find((c) => c.method === 'POST')).toEqual({
@@ -567,6 +570,8 @@ describe('Settings › Remote Access', () => {
     expect(dialog('[data-testid="pair-fingerprint"]')?.textContent).toBe('QX2A 7K3M 9PDW 4HJR');
     expect(dialog('[data-testid="pair-claim"]')?.textContent).toContain('100.64.0.7');
     expect(dialog('[data-testid="pair-claim"]')?.textContent).toContain('Compare this fingerprint');
+    // The keyboard is on the claim to compare, not on Approve.
+    expect(document.activeElement).toBe(dialog('[data-testid="pair-claim"]'));
 
     await click(dialog('[data-action="approve"]'));
     expect(hub.calls.some((x) => x.method === 'POST' && x.url === '/api/access/pair-codes/c1/approve')).toBe(true);
@@ -598,7 +603,7 @@ describe('Settings › Remote Access', () => {
     await click(q('[data-action="pair"]'));
     // Known before asking: the warning once, and the button off.
     expect(dialog()!.textContent?.match(/The Hub is not open to other devices\./g)).toHaveLength(1);
-    expect((dialog('[data-action="issue"]') as HTMLButtonElement).disabled).toBe(true);
+    expect(dialog('[data-action="issue"]')?.getAttribute('aria-disabled')).toBe('true');
     await click(dialog('[data-action="issue"]'));
     expect(hub.calls.some((c) => c.method === 'POST')).toBe(false);
     expect(dialog('[data-error]')).toBeNull();
@@ -631,11 +636,19 @@ describe('Settings › Remote Access', () => {
     const hub = fakeHub();
     await renderPage();
     await click(tab('devices'));
-    expect(q('[data-device-id="dev-mac"] .remote-dot')?.getAttribute('data-online')).toBe('true');
-    expect(q('[data-device-id="dev-phone"] .remote-dot')?.getAttribute('data-online')).toBe('false');
+    const device = (id: string) => q(`[data-table="devices"] [role="row"][data-sel-id="${id}"]`);
+    expect(device('dev-mac')?.querySelector('.remote-dot')?.getAttribute('data-online')).toBe('true');
+    expect(device('dev-phone')?.querySelector('.remote-dot')?.getAttribute('data-online')).toBe('false');
     expect(host.textContent).toContain('7K3M 9QX2 4HJD 8WPA');
 
-    await click(q('[data-testid="revoke-device-dev-mac"]'));
+    // Revoked from its row's menu (its "⋯").
+    const { isItem, useMenu } = await import('../contextMenu');
+    await click(device('dev-mac')!.querySelector('[data-row-menu]'));
+    const revoke = useMenu
+      .getState()
+      .menu!.entries.filter(isItem)
+      .find((e) => e.label === 'Revoke…')!;
+    await act(async () => revoke.run!());
     const req = useDialog.getState().current;
     expect(req?.kind).toBe('confirm');
     expect(hub.calls.some((c) => c.method === 'DELETE')).toBe(false);
@@ -835,7 +848,7 @@ describe('Settings › Remote Access', () => {
     expect(methodGroup).not.toBeNull();
     expect(methodGroup.querySelector('[data-value="cloud"]')?.getAttribute('aria-checked')).toBe('true');
     expect(methodGroup.querySelector('[data-value="wss"]')?.getAttribute('aria-checked')).toBe('false');
-    expect((dialog('[data-action="issue"]') as HTMLButtonElement).disabled).toBe(false);
+    expect(dialog('[data-action="issue"]')?.hasAttribute('aria-disabled')).toBe(false);
     // Cloud QR does not require pairing codes to be turned on; switching to Direct WSS shows the codesOff warning.
     expect(dialog()!.textContent).not.toContain('Pairing codes are off');
     await act(async () => methodGroup.querySelector<HTMLButtonElement>('[data-value="wss"]')!.click());
@@ -943,7 +956,7 @@ describe('Settings › Remote Access', () => {
 
     // Only Cloud is available -> no segmented choice, not blocked, directly issues Cloud QR.
     expect(dialog('[data-testid="pair-mobile-method"]')).toBeNull();
-    expect((dialog('[data-action="issue"]') as HTMLButtonElement).disabled).toBe(false);
+    expect(dialog('[data-action="issue"]')?.hasAttribute('aria-disabled')).toBe(false);
 
     await act(async () => dialog('[data-action="issue"]')!.click());
     await flush();
@@ -1014,7 +1027,8 @@ describe('Settings › Remote Access', () => {
     expect(dialog('[data-testid="cloud-pair-class-mismatch"]')?.textContent).toContain('Desktop');
     expect(dialog('[data-testid="cloud-pair-class-mismatch"]')?.textContent).toContain('Mobile');
     const approveBtn = dialog('[data-action="approve"]') as HTMLButtonElement;
-    expect(approveBtn.disabled).toBe(true);
+    expect(approveBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(dialog('[data-testid="cloud-pair-claim"]'));
     await act(async () => approveBtn.click());
     await flush();
     expect(hub.calls.some((c) => c.url.endsWith('/confirm'))).toBe(false);
@@ -1045,11 +1059,11 @@ describe('admin-only setting rows', () => {
       root.render(createElement(SettingsPage));
     });
     const box = () => q<HTMLButtonElement>('[data-key="remote.pairing.code"] [role="switch"]')!;
-    expect(box().disabled).toBe(true);
+    expect(off(box())).toBe(true);
     expect(q('[data-key="remote.pairing.code"] [data-admin-only]')?.textContent).toContain('Only an administrator of the Hub');
 
     await act(async () => useAccess.setState({ capabilities: caps(true) }));
-    expect(box().disabled).toBe(false);
+    expect(off(box())).toBe(false);
     expect(q('[data-key="remote.pairing.code"] [data-admin-only]')).toBeNull();
   });
 });

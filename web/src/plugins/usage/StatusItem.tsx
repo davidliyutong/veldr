@@ -2,16 +2,17 @@
 // that counts the coding agent in the focused pane (its service's, on its
 // machine, its model's among the windows of models; useFocusedAgent), else
 // the tightest of all accounts, in the warning color from the first
-// threshold on; a click
-// shows the panel, and the mouse resting on it shows a card with a line per
-// account (the tightest first) and today's spend once the cost report is
-// loaded.
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+// threshold on; a click shows the panel, and the mouse resting on it shows
+// a hover card (the kit's: a press in it pins it, Alt+Down on the item opens
+// it pinned, Pin as Panel shows the panel) with a line per account (the
+// tightest first) and today's spend once the cost report is loaded.
+import { useEffect, useState } from 'react';
 import { Gauge } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { useSettings } from '../../settings';
 import { togglePanel } from '../../components/RightBar';
-import { useHoverOpen } from '../../components/useHoverOpen';
+import { showPanel } from '../../panelPanes';
+import { HoverCard } from '../../ui';
 import { t } from '../../i18n';
 import { useMinuteClock } from '../../lib/scheduler';
 import { costStale, fetchCost, fetchSnapshot, useUsage } from './state';
@@ -61,18 +62,6 @@ export const pctText = (used: number, remaining: boolean) =>
 
 /** The first threshold of usage.thresholds (default 80). */
 export const useWarnAt = () => parseThresholds(useSettings((s) => s.values['usage.thresholds']?.value))[0] ?? 80;
-
-/** Keeps a status bar item's card right-aligned to the item, moved in where
- * the screen's left edge cuts it. */
-export function useCardOnScreen(card: RefObject<HTMLDivElement | null>) {
-  useLayoutEffect(() => {
-    const el = card.current;
-    if (!el) return;
-    el.style.transform = '';
-    const left = el.getBoundingClientRect().left;
-    if (left < 8) el.style.transform = `translateX(${8 - left}px)`;
-  });
-}
 
 /** An account's line in a status bar card: the service's mark and name,
  * the email when asked, its window's share, name and reset, and a thin bar
@@ -177,10 +166,8 @@ export function UsageStatusItem() {
     return typeof v === 'string' && VALID_PROVIDERS.has(v as StatusBarProvider) ? (v as StatusBarProvider) : 'auto';
   });
   const machineId = useStore((s) => s.machineId);
+  // Whether its card shows: the cost report is read for it.
   const [open, setOpen] = useState(false);
-  const hover = useHoverOpen(open, setOpen);
-  const id = useId();
-  const card = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!useUsage.getState().snapshot) void fetchSnapshot();
   }, []);
@@ -188,11 +175,6 @@ export function UsageStatusItem() {
     if (open && costStale()) void fetchCost();
   }, [open]);
   useMinuteClock(shown && !!snapshot);
-  useCardOnScreen(card);
-  const close = useCallback(() => {
-    hover.cancel();
-    setOpen(false);
-  }, [hover]);
   const agent = useFocusedAgent();
   const nowSec = Date.now() / 1000;
   const top = statusBarSelection(snapshot, { agent, defaultProvider, windowMode, machineId, now: nowSec, cost });
@@ -229,22 +211,17 @@ export function UsageStatusItem() {
   // The email tells apart accounts of one service only.
   const shared = new Set(rows.map((r) => r.account.provider).filter((p, i, all) => all.indexOf(p) !== i));
   const today = cost ? t('usage.hover.today', { cost: money(costOf(cost.rows, 1)), tokens: tokens(tokensOf(cost.rows, 1)) }) : '';
+  const label_ = t('usage.statusTitle', { what, pct: label });
   return (
-    <span className="gui-menu-anchor" {...hover.anchor}>
-      <button
-        className={`usage-status-item ${level}`}
-        aria-label={t('usage.statusTitle', { what, pct: label })}
-        aria-describedby={open ? id : undefined}
-        onClick={() => {
-          close();
-          togglePanel('usage');
-        }}
-      >
-        {top.showLogo ? <ProviderLogo provider={top.account.provider} /> : <Gauge />}
-        <span>{label}</span>
-      </button>
-      {open && (
-        <div ref={card} id={id} className="gui-menu usage-hover" data-float="" role="tooltip">
+    <HoverCard
+      label={label_}
+      title={t('usage.title')}
+      placement="top end"
+      className="usage-hover"
+      onOpenChange={setOpen}
+      onPinAsPanel={() => showPanel('usage')}
+      content={
+        <div className="usage-hover-list" data-usage-hover="">
           {rows.map(({ account: a, window: w }) => (
             <AccountLine
               key={a.key}
@@ -259,7 +236,12 @@ export function UsageStatusItem() {
           ))}
           {today && <div className="usage-hover-today">{today}</div>}
         </div>
-      )}
-    </span>
+      }
+    >
+      <button type="button" className={`usage-status-item ${level}`} aria-label={label_} onClick={() => togglePanel('usage')}>
+        {top.showLogo ? <ProviderLogo provider={top.account.provider} /> : <Gauge />}
+        <span>{label}</span>
+      </button>
+    </HoverCard>
   );
 }

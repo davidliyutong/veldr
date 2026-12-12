@@ -22,7 +22,7 @@ import { mediaLimits, mediaType } from '../../lib/mediaCache';
 import { MediaView } from '../../components/MediaView';
 import { ScrollLink } from '../../lib/scrollLink';
 import { gitApi, type Blob, type Source } from './api';
-import { Badge, EmptyState, Segmented } from '../../ui';
+import { Badge, EmptyState, IconButton, PaneHeaderSlot, Segmented, Tooltip } from '../../ui';
 import { baseName, join, short } from './ops';
 
 /** Download of a version: the working tree's as the file's download (not
@@ -139,15 +139,19 @@ function Body({ m, repo, side, reload, scroll }: { m: string; repo: string; side
   if (spec.source !== 'worktree' && blob.size > mediaLimits.file)
     return <EmptyState>{t('git.diff.previewTooLarge', { size: formatSize(blob.size) })}</EmptyState>;
   const src = spec.source === 'worktree' ? undefined : gitApi.rawUrl(m, repo, spec.path, spec.source, spec.parent);
+  // Each version is a PDF of its own: its pages and zoom over it, not in
+  // the diff pane's header, which has one place for them.
   return (
-    <MediaView
-      m={m}
-      path={join(repo, spec.path)}
-      src={src}
-      reload={reload}
-      pdf={{ ...(scroll ? { scroll } : {}), persist: false }}
-      menu={() => downloadEntries(m, repo, spec)}
-    />
+    <PaneHeaderSlot.Provider value={null}>
+      <MediaView
+        m={m}
+        path={join(repo, spec.path)}
+        src={src}
+        reload={reload}
+        pdf={{ ...(scroll ? { scroll } : {}), persist: false }}
+        menu={() => downloadEntries(m, repo, spec)}
+      />
+    </PaneHeaderSlot.Provider>
   );
 }
 
@@ -169,17 +173,18 @@ export function MediaDiff({ m, repo, sides, inline, reload }: { m: string; repo:
               <button className={`git-media-pick${fade === 0 ? ' on' : ''}`} aria-pressed={fade === 0} onClick={() => setFade(0)}>
                 <Head side={old} />
               </button>
-              <input
-                className="git-media-fade"
-                type="range"
-                min={0}
-                max={1}
-                step={0.01}
-                value={fade}
-                aria-label={t('git.diff.fade')}
-                title={t('git.diff.fade')}
-                onChange={(e) => setFade(Number(e.target.value))}
-              />
+              <Tooltip content={t('git.diff.fade')}>
+                <input
+                  className="git-media-fade"
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  value={fade}
+                  aria-label={t('git.diff.fade')}
+                  onChange={(e) => setFade(Number(e.target.value))}
+                />
+              </Tooltip>
               <button className={`git-media-pick${fade === 1 ? ' on' : ''}`} aria-pressed={fade === 1} onClick={() => setFade(1)}>
                 <Head side={now} />
               </button>
@@ -249,11 +254,7 @@ export function BinaryNote({ m, repo, name, sides }: { m: string; repo: string; 
               <td>
                 {r.blob.exists &&
                   downloadEntries(m, repo, r.spec).map((e) =>
-                    e === 'sep' ? null : (
-                      <button key={e.label} type="button" className="icon sm" title={e.label} aria-label={e.label} onClick={e.run}>
-                        <Download />
-                      </button>
-                    ),
+                    e === 'sep' ? null : <IconButton key={e.label} icon={Download} label={e.label} onPress={() => e.run?.()} />,
                   )}
               </td>
             </tr>

@@ -25,7 +25,7 @@ async function remote(inst: Instance, status = 'ready', timeout = 60_000) {
   );
 }
 
-/** Adds the container as a machine through the API, as the dialog does. */
+/** Adds the container as a machine through the API, as the Add Machine dialog does. */
 async function addMachine(inst: Instance): Promise<string> {
   await inst.api('POST', '/api/machines', { target: ALIAS, label: '' });
   return (await remote(inst)).id;
@@ -54,18 +54,25 @@ async function pidOf(sshd: SSHMachine, re: RegExp): Promise<string[]> {
   return (await sshd.processes()).filter((p) => re.test(p));
 }
 
-/** A terminal of the node's own terminal core, the default: its pty-holder. */
-const HOLDER = /\/pty-holder .*--sock /;
+/** A terminal of the node's own terminal core, the default: its pty-holder;
+ * not the chat host's, the product's own hidden terminal, which the page
+ * starts whenever the machine is ready. */
+const HOLDER = /\/pty-holder (?!.*\schat-host\s).*--sock /;
 
 test('an SSH machine added from the sidebar runs terminals and shows its files', async ({ app, instance, sshd }) => {
-  // The dialog offers the alias of the ssh configuration.
-  await app.getByRole('button', { name: 'Add Machine…' }).click();
+  // The sidebar head's Add Machine opens its dialog, which offers the alias
+  // of the ssh configuration.
+  await app.locator('.sidebar-head').getByRole('button', { name: 'Add Machine…' }).click();
   const dialog = app.getByRole('dialog', { name: 'Add machine' });
-  const option = dialog.getByRole('option', { name: new RegExp(ALIAS) });
+  // The hosts are suggestions of the field the dialog focuses, in a list
+  // drawn under it.
+  await expect(dialog.getByRole('combobox')).toBeFocused();
+  const option = app.getByRole('listbox').getByRole('option', { name: new RegExp(ALIAS) });
   await expect(option).toContainText(`${USER}@127.0.0.1`);
   await option.click();
   await dialog.getByRole('button', { name: 'Add', exact: true }).click();
-  await expect(app.locator('.toasts-left, .toasts')).toContainText(`Added ${ALIAS}.`);
+  await expect(dialog).toBeHidden();
+  await expect(app.locator('[data-toasts]')).toContainText(`Added ${ALIAS}.`);
   const m = await remote(instance);
   expect(m.platform).toMatch(/^linux\//);
   await expect(machineRow(app).head.locator('.mstatus.ms-ready')).toBeVisible();
@@ -87,7 +94,10 @@ test('an SSH machine added from the sidebar runs terminals and shows its files',
     const tree = await explorer(app);
     await expect(tree.getByRole('treeitem', { name: 'remote-notes.txt' })).toBeVisible();
     await expect(tree.getByRole('treeitem', { name: 'projects' })).toBeVisible();
-    await expect(app.getByRole('navigation', { name: 'Folder shown' })).toHaveAttribute('title', HOME);
+    await expect(app.getByRole('navigation', { name: 'Folder shown' }).locator('[aria-current="location"]')).toHaveAttribute(
+      'data-path',
+      HOME,
+    );
   } finally {
     term.close();
   }
@@ -134,7 +144,7 @@ test('a chat on an SSH machine shows it offline and goes on, and nothing stays w
   const id = await addMachine(instance);
   await showMachine(app);
   // A chat in a new tab on the machine shown.
-  await app.getByRole('tablist', { name: 'Tabs' }).getByRole('button', { name: 'New tab menu' }).click();
+  await app.locator('[data-new-tab-kinds]').first().click();
   await app.getByRole('menuitem', { name: `${AGENT} Chat` }).click();
   const pane = chatPane(app);
   const state = pane.locator('.chat-state');

@@ -12,11 +12,12 @@ import { CurtainMode, previewKey, useTerminalPreviewState } from '../components/
 import { confirmDialog } from '../dialog';
 import { activeChatTarget, EXIT_COMMAND, switchActiveCliToChat } from '../plugins/agents/switchToChat';
 import '../plugins/chat/imports';
-import { ChatHeader } from '../plugins/chat/ChatHeader';
+import { ChatHeaderActions } from '../plugins/chat/ChatHeader';
 import { kindIcon, brandKindIcon } from '../plugins/chat/ops';
 import { applyStates, useChats } from '../plugins/chat/state';
 import { registerPane } from '../state/panes';
 import { useStore } from '../state/store';
+import { createPaneHeaderStore, PaneHeaderActions, PaneHeaderSlot, usePaneHeaderContent } from '../ui/PaneHeaderSlot';
 import type * as L from '../term/layout';
 import { FakeHub, settle } from './fakeTerms';
 
@@ -351,11 +352,29 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
       true,
     );
 
+    // The actions the chat says in its pane's header, drawn as the header
+    // draws them (PaneHeader.tsx).
+    const store = createPaneHeaderStore();
+    function Header() {
+      const { actions } = usePaneHeaderContent(store);
+      return createElement(PaneHeaderActions, { config: { actions }, label: 'Chat' });
+    }
     await act(async () => {
-      root.render(createElement(ChatHeader, { m: 'm', pane: 'view:v1', view: VIEW, home: '/home/u' }));
+      root.render(
+        createElement(
+          'div',
+          null,
+          createElement(Header),
+          createElement(
+            PaneHeaderSlot.Provider,
+            { value: store },
+            createElement(ChatHeaderActions, { m: 'm', pane: 'view:v1', view: VIEW }),
+          ),
+        ),
+      );
     });
 
-    const btn = host.querySelector<HTMLButtonElement>('button[data-chat-action="terminal"]');
+    const btn = host.querySelector<HTMLButtonElement>('button[data-action="chat.terminal"]');
     expect(btn).not.toBeNull();
     expect(btn!.getAttribute('aria-label')).toBe('Continue in Terminal');
   });

@@ -27,6 +27,7 @@ import {
   type OpenEditorOptions,
 } from '../platform';
 import { isPluginOn, pluginMenuEntries } from '../registry';
+import { pathRef } from '../../objects';
 import { errorText, filesApi } from './api';
 import { EDITOR_VIEW, FILES_PLUGIN } from './view';
 
@@ -274,7 +275,7 @@ export function openerFileMenuEntries(m: string, paths: readonly string[], o: Fi
       },
     });
   }
-  if (one) openItems.push(...pluginMenuEntries('filePath', { m, path: one, isDir: isDir(one), includeMedia: true }));
+  if (one) openItems.push(...pluginMenuEntries(pathRef(m, one, isDir(one)), { includeMedia: true }));
   if (one) openItems.push({ label: t('files.openInTerminal'), run: () => void openTerminal(m, dirOfPath(one, isDir(one))) });
 
   const pathItems: MenuEntry[] = [

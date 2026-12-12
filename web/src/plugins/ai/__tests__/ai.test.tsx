@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { useStore } from '../../../state/store';
+import { tooltipText } from '../../../__tests__/tooltipText';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { t } from '../../../i18n';
@@ -229,8 +230,10 @@ describe('CommitButton', () => {
           }),
         );
       });
+      // It cannot act and says why: aria-disabled (focusable), a click does nothing.
       const btn = host.querySelector('button') as HTMLButtonElement;
-      expect(btn.disabled).toBe(true);
+      expect(btn.getAttribute('aria-disabled')).toBe('true');
+      expect(tooltipText(btn)).toBeTruthy();
     }
   });
 
@@ -257,7 +260,7 @@ describe('CommitButton', () => {
       );
     });
     const btn = host.querySelector('button') as HTMLButtonElement;
-    expect(btn.disabled).toBe(false);
+    expect(btn.hasAttribute('aria-disabled')).toBe(false);
     await act(async () => {
       btn.click();
       await new Promise((r) => setTimeout(r, 0));
@@ -338,7 +341,8 @@ describe('CommitButton', () => {
     expect(apply).toHaveBeenCalledWith('feat: add ai helper');
     expect(host.querySelector('.ai-commit-banner.is-info')).toBeTruthy();
     // The tooltip names the provider and model that wrote it; the label stays the action.
-    expect(btn.title).toBe(`${t('ai.commit.generate')}\n${t('ai.generatedBy', { source: 'openai · gpt-4.1-mini' })}`);
+    expect(tooltipText(btn)).toBe(`${t('ai.commit.generate')}\n${t('ai.generatedBy', { source: 'openai · gpt-4.1-mini' })}`);
+    expect(btn.hasAttribute('title')).toBe(false);
     expect(btn.getAttribute('aria-label')).toBe(t('ai.commit.generate'));
   });
 

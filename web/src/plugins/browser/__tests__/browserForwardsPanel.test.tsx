@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 // @vitest-environment-options {"url": "https://veldr.localhost/"}
 //
-// The Ports right-hand panel (`ForwardsPanel.tsx`, `ports.ts`,
-// `ForwardDialog.tsx`):
-// - rows in groups: Forwarded, Listening on the machine shown, Other
-//   machines; each with its port, label or program, state and address;
+// The Port Forwards panel (`ForwardsPanel.tsx`, `ports.ts`):
+// - rows in two groups: Forwarded, every machine's and Hub's forwards, each
+//   naming its machine, whatever machine Listening shows; Listening, the
+//   ports of the machine chosen in its head (following the pane, or pinned;
+//   from the "⋯" too); each row with its port, label or program, state and
+//   address; each group's head says when its ports were read, Refresh is in
+//   the "⋯"; a group without ports says why in their place;
 // - a row's actions: Open (pane; with Ctrl/⌘ the system browser), Forward
 //   and Stop forwarding (no question; Forward gives back what it had), Copy
 //   address, and the context menu with the copy variants;
@@ -12,13 +15,18 @@
 //   answers on another number here says so;
 // - the label renamed in place (Enter saves, Escape and an empty field do
 //   not, an input method's Enter is its own);
+// - a port forwarded by its number in a new row at the top of the list (its
+//   machine Listening's unless another is chosen), and
+//   a forward's local port and label changed in its own row: fields checked
+//   as typed, a local port the hub finds taken said on its field with the
+//   next free one as the fix;
 // - several rows selected and stopped together, counted;
 // - ending a program asks first, naming it;
-// - the empty state's action, the delayed spinner, the read-only view and
-//   remote Hub mode;
+// - the empty state's action, the first read's placeholder rows, the
+//   read-only view and remote Hub mode;
 // - the forwards kept across a restart: one the hub could not make again
 //   is a row with why and the local port it had, Retry (on that port),
-//   Change Local Port… and Remove, on the hub and in remote Hub mode.
+//   Edit… and Remove, on the hub and in remote Hub mode.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
@@ -49,7 +57,7 @@ import {
 } from '../api';
 import { resetFrames } from '../frames';
 import { portRows, portStatus, remapOf, resetPorts, rowId } from '../ports';
-import { SPINNER_DELAY_MS } from '../useDelayed';
+import { nextFreeLocal } from '../ForwardsPanel';
 import { click, fakeBrowserApi, flush, json } from '../../../__tests__/browserHarness';
 
 let hostEl: HTMLDivElement | undefined;
@@ -65,12 +73,30 @@ async function mountPanel() {
 }
 
 const rowOf = (el: HTMLElement, m: string, port: number) => el.querySelector<HTMLElement>(`[data-testid="port-row-${m}-${port}"]`);
-const groupOf = (row: Element | null) => row?.closest('[data-group]')?.getAttribute('data-group');
-const action = (row: Element | null, key: Parameters<typeof t>[0]) =>
-  row?.querySelector<HTMLButtonElement>(`.ui-row-actions [aria-label="${t(key)}"]`);
+/** The list's own row of a port's content (the kit's). */
+const kitRow = (row: Element | null | undefined) => row?.closest<HTMLElement>('[role="row"]') ?? null;
+const groupOf = (row: Element | null) => row?.getAttribute('data-group');
+const action = (row: Element | null, name: 'open' | 'forward' | 'stop') =>
+  kitRow(row)?.querySelector<HTMLButtonElement>(`.ports-actions [data-action="${name}"]`);
+const copyAction = (row: Element | null) =>
+  kitRow(row)?.querySelector<HTMLButtonElement>(`.ports-actions [aria-label="${t('browser.forwardsPanel.copyAddress')}"]`);
 const stateOf = (row: Element | null) => row?.querySelector('.ports-state')?.textContent;
-const dialogEl = () => document.body.querySelector<HTMLFormElement>('[data-testid="forward-dialog"]');
-const field = (key: Parameters<typeof t>[0]) => dialogEl()!.querySelector<HTMLInputElement>(`input[aria-label="${t(key)}"]`)!;
+const heads = (el: HTMLElement) => [...el.querySelectorAll('[data-group-head]')].map((g) => g.getAttribute('data-group-head'));
+const headRow = (el: HTMLElement, g: string) => kitRow(el.querySelector(`[data-group-head="${g}"]`));
+const newForm = () => document.body.querySelector<HTMLFormElement>('[data-testid="ports-new"] form');
+const editForm = (m: string, port: number) => document.body.querySelector<HTMLFormElement>(`[data-testid="port-edit-${m}-${port}"] form`);
+const field = (form: HTMLFormElement | null, key: Parameters<typeof t>[0]) =>
+  form!.querySelector<HTMLInputElement>(`input[aria-label="${t(key)}"]`)!;
+/** What a field says is wrong with it. */
+const said = (input: HTMLInputElement) => document.getElementById(input.getAttribute('aria-describedby') ?? '')?.textContent ?? '';
+const addButton = (el: HTMLElement) =>
+  el.querySelector<HTMLButtonElement>(`[data-panel-header] [aria-label="${t('browser.forwardsPanel.addTitle')}"]`);
+/** The items of the header's "⋯" (the panel's menu). */
+async function moreMenu(el: HTMLElement): Promise<MenuItem[]> {
+  await act(async () => el.querySelector<HTMLButtonElement>('[data-panel-header] [data-action-more]')!.click());
+  return (useMenu.getState().menu?.entries ?? []).filter(isItem);
+}
+const SELECT = t('ui.selection.select');
 
 function setInput(el: HTMLInputElement, value: string) {
   act(() => {
@@ -156,12 +182,18 @@ describe('Ports panel', () => {
     });
     const el = await mountPanel();
 
-    expect([...el.querySelectorAll('[data-group]')].map((g) => g.getAttribute('data-group'))).toEqual(['forwarded', 'detected', 'other']);
-    expect(el.querySelector('[data-group="detected"] .ports-group-head')?.textContent).toContain(
-      t('browser.portsListening', { machine: 'Box A' }),
+    expect(heads(el)).toEqual(['forwarded', 'detected']);
+    // Listening's head names the group and holds its machine.
+    expect(el.querySelector('[data-group-head="detected"] .ports-group-title')?.textContent).toBe(
+      t('browser.forwardsPanel.group.detected'),
+    );
+    expect(el.querySelector('[data-group-head="detected"] .ui-scope')?.textContent).toContain('Box A');
+    // Each group's head says when its ports were read.
+    expect(el.querySelector('[data-group-head="detected"] [data-group-time]')?.textContent).toBe(
+      t('ui.updatedAgo', { when: t('ui.justNow') }),
     );
 
-    // Forwarded: label, state, the local address, the program and its process as evidence.
+    // Forwarded: label, state, its machine, the local address, the program and its process as evidence.
     const web = rowOf(el, 'a', 3000);
     expect(groupOf(web)).toBe('forwarded');
     expect(web!.querySelector('.ports-port')?.textContent).toBe('3000');
@@ -170,6 +202,7 @@ describe('Ports panel', () => {
     expect(web!.getAttribute('data-state')).toBe('running');
     const meta = web!.querySelector('.ui-row-meta')!.textContent!;
     for (const part of [
+      'Box A',
       'localhost:41000',
       'vite',
       t('browser.forwardsPanel.pid', { pid: 4242 }),
@@ -179,7 +212,7 @@ describe('Ports panel', () => {
       expect(meta).toContain(part);
 
     // Listening: web servers first, named by their program, not forwarded.
-    const detected = [...el.querySelectorAll('[data-group="detected"] [data-testid^="port-row-"]')].map((r) =>
+    const detected = [...el.querySelectorAll('[data-testid^="port-row-"][data-group="detected"]')].map((r) =>
       r.getAttribute('data-testid'),
     );
     expect(detected).toEqual(['port-row-a-8080', 'port-row-a-5432']);
@@ -187,18 +220,23 @@ describe('Ports panel', () => {
     expect(stateOf(rowOf(el, 'a', 8080))).toBe(t('browser.forwardsPanel.state.notForwarded'));
     expect(rowOf(el, 'a', 8080)!.getAttribute('data-state')).toBe('off');
 
-    // Other machines: whose it is, and that its machine is away.
+    // Another machine's forward is among the forwards too: whose it is, and
+    // that its machine is away.
     const other = rowOf(el, 'b', 5432);
-    expect(groupOf(other)).toBe('other');
+    expect(groupOf(other)).toBe('forwarded');
     expect(other!.querySelector('.ui-row-meta')?.textContent).toContain('Box B');
     expect(other!.querySelector('.ui-row-meta')?.textContent).toContain(t('browser.forwardsPanel.modeAuto'));
     expect(stateOf(other)).toBe(t('browser.forwardsPanel.state.offline'));
     expect(other!.getAttribute('data-state')).toBe('offline');
 
     // A group folds; its rows are then no rows.
-    await click(el.querySelector('[data-group="detected"] .ports-group-head'));
+    expect(headRow(el, 'detected')?.getAttribute('aria-expanded')).toBe('true');
+    await click(headRow(el, 'detected'));
     expect(rowOf(el, 'a', 8080)).toBeNull();
-    expect(el.querySelector('[data-group="detected"] .ports-group-head')?.getAttribute('aria-expanded')).toBe('false');
+    expect(headRow(el, 'detected')?.getAttribute('aria-expanded')).toBe('false');
+    // A group's head is no port: never selected.
+    await mouse(headRow(el, 'forwarded'), 'click', { ctrlKey: true });
+    expect(headRow(el, 'forwarded')?.hasAttribute('aria-selected')).toBe(false);
   });
 
   it('opens in a pane with a press, in the system browser with Ctrl, and copies the address', async () => {
@@ -221,25 +259,27 @@ describe('Ports panel', () => {
     const web = rowOf(el, 'a', 3000)!;
     const db = rowOf(el, 'a', 5432)!;
 
-    // The tooltip names the modifier; a port that is no web server has no Open.
-    expect(action(web, 'browser.forwardsPanel.openBrowser')?.title).toBe(t('browser.forwardsPanel.openHint', { mod: 'Ctrl' }));
-    expect(action(db, 'browser.forwardsPanel.openBrowser')).toBeFalsy();
-    expect(db.querySelector('.ui-row-main')).toBeNull();
+    // Its name names the modifier; a port that is no web server has no Open,
+    // and a press on its row opens nothing.
+    expect(action(web, 'open')?.getAttribute('aria-label')).toBe(t('browser.forwardsPanel.openHint', { mod: 'Ctrl' }));
+    expect(action(db, 'open')).toBeFalsy();
+    await click(kitRow(db));
+    expect(openView).not.toHaveBeenCalled();
 
-    await click(action(web, 'browser.forwardsPanel.openBrowser'));
+    await click(action(web, 'open'));
     expect(openView).toHaveBeenCalledTimes(1);
     expect(openView.mock.calls[0][1]).toMatchObject({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
     expect(open).not.toHaveBeenCalled();
 
-    await mouse(action(web, 'browser.forwardsPanel.openBrowser'), 'click', { ctrlKey: true });
+    await mouse(action(web, 'open'), 'click', { ctrlKey: true });
     expect(open).toHaveBeenCalledWith('https://localhost:41000/', '_blank', 'noopener,noreferrer');
     expect(openView).toHaveBeenCalledTimes(1);
 
     // The row itself is its primary action.
-    await click(web.querySelector('.ui-row-main'));
+    await click(kitRow(web));
     expect(openView).toHaveBeenCalledTimes(2);
 
-    await click(action(web, 'browser.forwardsPanel.copyAddress'));
+    await click(copyAction(web));
     expect(writeText).toHaveBeenCalledWith('localhost:41000');
 
     // The context menu has the same actions and the copy variants.
@@ -247,12 +287,13 @@ describe('Ports panel', () => {
     expect(items.map((i) => i.label)).toEqual([
       t('browser.forwardsPanel.openBrowser'),
       t('browser.forwardsPanel.openOsBrowser'),
-      t('browser.forwardsPanel.changeLocal'),
+      t('browser.forwardsPanel.edit'),
       t('browser.forwardsPanel.rename'),
       t('browser.forwardsPanel.copyAddress'),
       t('browser.forwardsPanel.copyUrl'),
       t('browser.forwardsPanel.copyDetails'),
       t('browser.forwardsPanel.stop'),
+      SELECT,
     ]);
     await act(async () => pick(items, t('browser.forwardsPanel.copyUrl'))!.run!());
     expect(writeText).toHaveBeenLastCalledWith('https://localhost:41000/');
@@ -284,7 +325,7 @@ describe('Ports panel', () => {
     const row = () => rowOf(el, 'a', 5432);
     expect(groupOf(row())).toBe('detected');
 
-    await click(action(row(), 'browser.forwardsPanel.forward'));
+    await click(action(row(), 'forward'));
     await flush();
     // Not silent: the row stays, among the forwards, failed, with the reason.
     expect(groupOf(row())).toBe('forwarded');
@@ -324,7 +365,7 @@ describe('Ports panel', () => {
     const el = await mountPanel();
     const row = () => rowOf(el, 'a', 3000);
 
-    await click(action(row(), 'browser.forwardsPanel.stop'));
+    await click(action(row(), 'stop'));
     await flush();
     // Cheap and undone with one press: no dialog, though it had a label and connections.
     expect(useDialog.getState().current).toBeUndefined();
@@ -424,7 +465,7 @@ describe('Ports panel', () => {
     expect(row().querySelector('.inline-edit-error')?.textContent).toBe(t('browser.error.offline', { machine: 'Box A', port: 3000 }));
   });
 
-  it('forwards a port by its number in a dialog, granting it only once the hub made the forward', async () => {
+  it('forwards a port by its number in a new row at the top, granting it only once the hub made the forward', async () => {
     let failAdd = true;
     const calls = fakeBrowserApi({
       forwards: () => json({ forwards: [], available: true, rev: 1 }),
@@ -434,50 +475,150 @@ describe('Ports panel', () => {
           : json(fwd('a', port, { local: (body.local as number | undefined) ?? port, label: body.label as string })),
     });
     const el = await mountPanel();
+    const puts = () => calls.filter((c) => c.method === 'PUT');
 
-    // Nothing listens and nothing is forwarded: the empty state offers the way out.
-    expect(el.querySelector('.empty-note')?.textContent).toContain(t('browser.forwardsPanel.empty', { machine: 'Box A' }));
-    await click(el.querySelector('[data-testid="ports-add"]'));
-    expect(dialogEl()).not.toBeNull();
-    expect(dialogEl()!.querySelector('select')).toBeNull();
-    expect(dialogEl()!.querySelector('.picker-button')?.textContent).toBe('Box A');
-    expect(field('browser.forwardsPanel.localPort').placeholder).toBe(t('browser.forwardsPanel.localPortSame'));
+    // Nothing listens and nothing is forwarded: each group says so in place of its ports.
+    expect(el.querySelector('[data-note="forwarded"]')?.textContent).toBe(t('browser.forwardsPanel.noneForwarded'));
+    expect(el.querySelector('[data-note="detected"]')?.textContent).toBe(t('browser.forwardsPanel.noneListening', { machine: 'Box A' }));
+    await click(addButton(el));
+    // A row of the list, not a dialog: the machine (Listening's), the port there, the port here, a label.
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    const form = () => newForm()!;
+    expect(form().closest('.ui-collection-head')).not.toBeNull();
+    expect(document.querySelector('[data-testid="ports-new-machine"]')?.textContent).toContain('Box A');
+    expect(form().getAttribute('aria-label')).toBe(t('browser.forwardsPanel.addNamed', { machine: 'Box A' }));
+    const remote = () => field(form(), 'browser.forwardsPanel.remotePort');
+    const local = () => field(form(), 'browser.forwardsPanel.localPort');
+    expect(document.activeElement).toBe(remote());
+    expect(local().placeholder).toBe(t('browser.forwardsPanel.localShort'));
 
-    // What is no port is said before the hub is asked.
-    setInput(field('browser.forwardsPanel.remotePort'), '70000');
-    await submit(dialogEl());
-    expect(dialogEl()!.querySelector('[role="alert"]')?.textContent).toBe(t('browser.forwardsPanel.invalidPort'));
-    expect(calls.filter((c) => c.method === 'PUT')).toEqual([]);
+    // What is no port is said as it is typed, before the hub is asked.
+    setInput(remote(), '70000');
+    expect(remote().getAttribute('aria-invalid')).toBe('true');
+    expect(said(remote())).toBe(t('ui.valid.range', { min: 1, max: 65535 }));
+    setInput(local(), '80');
+    expect(said(local())).toBe(t('ui.valid.range', { min: 1024, max: 65535 }));
+    await submit(form());
+    expect(puts()).toEqual([]);
+    setInput(local(), '');
 
     // A privileged port says where it will answer.
-    setInput(field('browser.forwardsPanel.remotePort'), '80');
-    expect(dialogEl()!.querySelector('[data-testid="forward-dialog-privileged"]')?.textContent).toBe(
+    setInput(remote(), '80');
+    expect(form().querySelector('[data-testid="forward-privileged"]')?.textContent).toBe(
       t('browser.forwardsPanel.privilegedHint', { port: 80, local: 10080 }),
     );
 
-    setInput(field('browser.forwardsPanel.remotePort'), '8080');
-    setInput(field('browser.forwardsPanel.localPort'), '18080');
-    setInput(field('browser.forwardsPanel.label'), 'Dashboard');
-    await submit(dialogEl());
-    // The local port is taken: said in the dialog, which stays, and no grant.
-    expect(dialogEl()!.querySelector('[data-testid="forward-dialog-error"]')?.textContent).toBe(
-      t('browser.error.port_in_use', { port: 18080 }),
-    );
-    expect(field('browser.forwardsPanel.label').value).toBe('Dashboard');
+    setInput(remote(), '8080');
+    setInput(local(), '18080');
+    setInput(field(form(), 'browser.forwardsPanel.label'), 'Dashboard');
+    await submit(form());
+    await flush();
+    // The local port is taken: said on its field with the next port no
+    // forward holds as the fix; the row stays with what was typed, no grant.
+    expect(local().getAttribute('aria-invalid')).toBe('true');
+    expect(said(local())).toContain(t('browser.error.port_in_use', { port: 18080 }));
+    const fix = form().querySelector<HTMLButtonElement>('[data-fix="local"]')!;
+    expect(fix.textContent).toBe(t('browser.forwardsPanel.useLocal', { port: 18081 }));
+    expect(field(form(), 'browser.forwardsPanel.label').value).toBe('Dashboard');
     expect(forwardGranted('a', 8080)).toBe(false);
 
     failAdd = false;
-    await submit(dialogEl());
-    expect(dialogEl()).toBeNull();
+    await click(fix);
+    expect(local().value).toBe('18081');
+    expect(local().hasAttribute('aria-invalid')).toBe(false);
+    await submit(form());
+    await flush();
+    expect(newForm()).toBeNull();
     expect(forwardGranted('a', 8080)).toBe(true);
-    expect(calls.filter((c) => c.method === 'PUT').at(-1)).toMatchObject({
+    expect(puts().at(-1)).toMatchObject({
       url: '/api/m/a/p/browser/forwards/8080',
-      body: { mode: 'manual', local: 18080, label: 'Dashboard' },
+      body: { mode: 'manual', local: 18081, label: 'Dashboard' },
     });
-    expect(rowOf(el, 'a', 8080)?.querySelector('.ui-row-meta')?.textContent).toContain('localhost:18080');
+    expect(rowOf(el, 'a', 8080)?.querySelector('.ui-row-meta')?.textContent).toContain('localhost:18081');
+
+    // The header's "+" opens it again; Escape closes it.
+    await click(addButton(el));
+    expect(newForm()).not.toBeNull();
+    await key(remote(), 'Escape');
+    expect(newForm()).toBeNull();
   });
 
-  it('changes a forward’s local port from its menu, keeping the forward when the port is taken', async () => {
+  it('offers no new row where ports need no forward, and says why', async () => {
+    const s = useStore.getState();
+    s.setMachines([{ id: 'local', label: 'This Mac', kind: 'local', status: 'ready' } as unknown as MachineState]);
+    s.selectMachine('local');
+    fakeBrowserApi({ forwards: () => json({ forwards: [], available: true, rev: 1 }), listening: () => json({ ports: [] }) });
+    const el = await mountPanel();
+    const add = addButton(el)!;
+    expect(add.getAttribute('aria-disabled')).toBe('true');
+    await click(add);
+    expect(newForm()).toBeNull();
+    const item = (await moreMenu(el)).find((i) => i.label === t('browser.forwardsPanel.addTitle'))!;
+    expect(item.disabled).toBe(true);
+    expect(item.disabledReason).toEqual({ text: t('browser.forwardsPanel.addLocal', { machine: 'This Mac' }) });
+    act(() => useMenu.setState({ menu: undefined }));
+  });
+
+  it('lists the ports of the machine chosen in Listening’s head, the forwards of every machine whatever it is', async () => {
+    const s = useStore.getState();
+    s.setMachines([
+      { id: 'a', label: 'Box A', kind: 'ssh', status: 'ready' } as unknown as MachineState,
+      { id: 'b', label: 'Box B', kind: 'ssh', status: 'ready' } as unknown as MachineState,
+    ]);
+    s.selectMachine('a');
+    const calls = fakeBrowserApi({
+      forwards: () => json({ forwards: [fwd('a', 5173, { local: 45173 }), fwd('b', 8888, { local: 48888 })], available: true, rev: 1 }),
+      listening: (_probe, url) => json({ ports: [{ port: url.includes('/m/b/') ? 9000 : 3000, process: 'vite', protocol: 'http' }] }),
+      setForward: (port, body) => json(fwd(calls.at(-1)!.url.includes('/m/b/') ? 'b' : 'a', port, { label: body.label as string })),
+    });
+    const el = await mountPanel();
+    const scopeOf = () => el.querySelector('[data-group-head="detected"] .ui-scope');
+    expect(rowOf(el, 'a', 3000)).not.toBeNull();
+    // Listening's head: following the pane (the machine shown). The panel's header has no machine of its own.
+    expect(scopeOf()?.textContent).toContain('Box A');
+    expect(el.querySelector('[data-panel-header] .ui-scope')).toBeNull();
+    const forwarded = () =>
+      [...el.querySelectorAll('[data-testid^="port-row-"][data-group="forwarded"]')].map((r) => r.getAttribute('data-testid'));
+    expect(forwarded()).toEqual(['port-row-a-5173', 'port-row-b-8888']);
+
+    // Pinned to another machine: its ports, the same forwards.
+    await act(async () => s.setPanelScope('browser.forwards#sidebar', { m: 'b' }));
+    await flush();
+    expect(rowOf(el, 'a', 3000)).toBeNull();
+    expect(rowOf(el, 'b', 9000)).not.toBeNull();
+    expect(scopeOf()?.textContent).toContain('Box B');
+    expect(forwarded()).toEqual(['port-row-a-5173', 'port-row-b-8888']);
+    // The new row's machine is Listening's; another can be chosen.
+    await click(addButton(el));
+    expect(newForm()!.getAttribute('aria-label')).toBe(t('browser.forwardsPanel.addNamed', { machine: 'Box B' }));
+    setInput(field(newForm(), 'browser.forwardsPanel.remotePort'), '5000');
+    await submit(newForm());
+    expect(calls.filter((c) => c.method === 'PUT').at(-1)?.url).toBe('/api/m/b/p/browser/forwards/5000');
+    await click(addButton(el));
+    await click(document.querySelector('[data-testid="ports-new-machine"]'));
+    await click([...document.querySelectorAll<HTMLElement>('[role="option"]')].find((o) => o.textContent?.includes('Box A')));
+    expect(newForm()!.getAttribute('aria-label')).toBe(t('browser.forwardsPanel.addNamed', { machine: 'Box A' }));
+    setInput(field(newForm(), 'browser.forwardsPanel.remotePort'), '6000');
+    await submit(newForm());
+    expect(calls.filter((c) => c.method === 'PUT').at(-1)?.url).toBe('/api/m/a/p/browser/forwards/6000');
+
+    // From the keyboard: the "⋯" chooses Listening's machine, or follows the pane again.
+    const choose = (await moreMenu(el)).find((i) => i.label === t('browser.forwardsPanel.listenOn'))!;
+    const options = choose.submenu!.filter(isItem);
+    expect(options.map((i) => [i.label, !!i.icon])).toEqual([
+      [t('ui.scope.follow'), false],
+      ['Box A', false],
+      ['Box B', true],
+    ]);
+    expect(options[0]!.hint).toBe('Box A');
+    await act(async () => options[0]!.run!());
+    act(() => useMenu.setState({ menu: undefined }));
+    await flush();
+    expect(scopeOf()?.textContent).toContain('Box A');
+    expect(rowOf(el, 'a', 3000)).not.toBeNull();
+  });
+
+  it('changes a forward’s local port and label in its own row, keeping the forward when the port is taken', async () => {
     let forwards = [fwd('a', 3000, { mode: 'auto' })];
     const calls = fakeBrowserApi({
       forwards: () => json({ forwards, available: true, rev: 1 }),
@@ -489,21 +630,44 @@ describe('Ports panel', () => {
     });
     const el = await mountPanel();
     const row = () => rowOf(el, 'a', 3000)!;
+    const puts = () => calls.filter((c) => c.method === 'PUT').map((c) => c.body);
 
     let items = await menuOn(row());
-    act(() => pick(items, t('browser.forwardsPanel.changeLocal'))!.run!());
-    expect(dialogEl()!.getAttribute('aria-label')).toBe(t('browser.forwardsPanel.editTitle', { port: 3000 }));
-    expect(field('browser.forwardsPanel.localPort').value).toBe('3000');
-    setInput(field('browser.forwardsPanel.localPort'), '9999');
-    await submit(dialogEl());
-    expect(dialogEl()!.querySelector('[role="alert"]')?.textContent).toBe(t('browser.error.port_in_use', { port: 9999 }));
-    expect(row().querySelector('.ui-row-meta')?.textContent).toContain('localhost:3000');
+    act(() => pick(items, t('browser.forwardsPanel.edit'))!.run!());
+    // In its row, in place of its content.
+    const form = () => editForm('a', 3000)!;
+    expect(row()).toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(form().getAttribute('aria-label')).toBe(t('browser.forwardsPanel.editTitle', { port: 3000 }));
+    const local = () => field(form(), 'browser.forwardsPanel.localPort');
+    expect(local().value).toBe('3000');
+    expect(document.activeElement).toBe(local());
+    setInput(local(), '9999');
+    await submit(form());
+    await flush();
+    expect(said(local())).toContain(t('browser.error.port_in_use', { port: 9999 }));
+    expect(form().querySelector('[data-fix="local"]')?.textContent).toBe(t('browser.forwardsPanel.useLocal', { port: 10000 }));
 
-    setInput(field('browser.forwardsPanel.localPort'), '4123');
-    await submit(dialogEl());
-    expect(dialogEl()).toBeNull();
+    setInput(local(), '4123');
+    await submit(form());
+    await flush();
+    expect(editForm('a', 3000)).toBeNull();
     expect(row().querySelector('.ui-row-meta')?.textContent).toContain('localhost:4123');
-    expect(calls.filter((c) => c.method === 'PUT').map((c) => c.body)).toEqual([{ local: 9999 }, { local: 4123 }]);
+    expect(puts()).toEqual([{ local: 9999 }, { local: 4123 }]);
+
+    // Its label too; Escape leaves it as it was.
+    items = await menuOn(row());
+    act(() => pick(items, t('browser.forwardsPanel.edit'))!.run!());
+    setInput(field(form(), 'browser.forwardsPanel.label'), 'API');
+    await submit(form());
+    await flush();
+    expect(puts().at(-1)).toEqual({ label: 'API' });
+    items = await menuOn(row());
+    act(() => pick(items, t('browser.forwardsPanel.edit'))!.run!());
+    setInput(local(), '5000');
+    await key(local(), 'Escape');
+    expect(editForm('a', 3000)).toBeNull();
+    expect(puts()).toHaveLength(3);
 
     // An automatic forward can be kept.
     items = await menuOn(row());
@@ -511,6 +675,12 @@ describe('Ports panel', () => {
     await flush();
     expect(calls.filter((c) => c.method === 'PUT').at(-1)?.body).toEqual({ mode: 'manual' });
     expect((await menuOn(row())).some((i) => i.label === t('browser.forwardsPanel.keep'))).toBe(false);
+  });
+
+  it('finds the next local port no forward holds', () => {
+    expect(nextFreeLocal(3000, new Set([3001, 3002]))).toBe(3003);
+    expect(nextFreeLocal(80, new Set())).toBe(1024);
+    expect(nextFreeLocal(65535, new Set())).toBeUndefined();
   });
 
   it('selects rows with Ctrl and Shift and stops them together, counted; a plain click is the row’s own', async () => {
@@ -525,8 +695,11 @@ describe('Ports panel', () => {
     });
     const openView = vi.spyOn(actions, 'openView').mockResolvedValue('pane');
     const el = await mountPanel();
-    const main = (port: number) => rowOf(el, 'a', port)!.querySelector('.ui-row-main');
-    const picked = () => [...el.querySelectorAll('.ui-row.picked')].map((r) => r.getAttribute('data-testid'));
+    const main = (port: number) => kitRow(rowOf(el, 'a', port));
+    const picked = () =>
+      [...el.querySelectorAll('[role="row"][aria-selected="true"]')].map((r) =>
+        r.querySelector('[data-testid^="port-row-"]')?.getAttribute('data-testid'),
+      );
 
     await mouse(main(3000), 'click', { ctrlKey: true });
     await mouse(main(8080), 'click', { shiftKey: true });
@@ -538,7 +711,8 @@ describe('Ports panel', () => {
 
     // The bar counts what each action takes: two forwards to stop, one port to forward.
     const bar = el.querySelector('.ui-selection-bar')!;
-    expect([...bar.querySelectorAll('button')].map((b) => b.textContent).filter(Boolean)).toEqual([
+    expect(bar.textContent).toContain(t('ui.selection.count', { n: 3 }));
+    expect([...bar.querySelectorAll('[data-batch]')].map((b) => b.textContent)).toEqual([
       t('browser.forwardsPanel.forwardN', { n: 1 }),
       t('browser.forwardsPanel.stopN', { n: 2 }),
     ]);
@@ -549,9 +723,10 @@ describe('Ports panel', () => {
       t('browser.forwardsPanel.stopN', { n: 2 }),
       t('browser.forwardsPanel.copyAddressN', { n: 2 }),
       t('browser.forwardsPanel.copyDetailsN', { n: 3 }),
+      SELECT,
     ]);
 
-    await click([...bar.querySelectorAll('button')].find((b) => b.textContent === t('browser.forwardsPanel.stopN', { n: 2 })));
+    await click(bar.querySelector('[data-batch="stop"]'));
     await flush();
     expect(useDialog.getState().current).toBeUndefined();
     expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.url)).toEqual([
@@ -567,6 +742,52 @@ describe('Ports panel', () => {
     await click(main(4000));
     expect(picked()).toEqual([]);
     expect(openView).toHaveBeenCalledTimes(1);
+  });
+
+  it('selects ports in the selection mode from the header’s Select, never a group’s head, and stops them from the bar', async () => {
+    let forwards = [fwd('a', 3000), fwd('a', 4000)];
+    const calls = fakeBrowserApi({
+      forwards: () => json({ forwards, available: true, rev: 1 }),
+      stop: (port) => {
+        forwards = forwards.filter((f) => f.port !== port);
+        return json({ ok: true });
+      },
+    });
+    const openView = vi.spyOn(actions, 'openView').mockResolvedValue('pane');
+    const el = await mountPanel();
+    await click(el.querySelector('[data-panel-header] [data-select-toggle]'));
+    // Check boxes on the ports only; a click checks, opens nothing.
+    expect(kitRow(rowOf(el, 'a', 3000))!.querySelector('[data-check]')).not.toBeNull();
+    expect(headRow(el, 'forwarded')!.querySelector('[data-check]')).toBeNull();
+    await click(kitRow(rowOf(el, 'a', 3000)));
+    await click(kitRow(rowOf(el, 'a', 4000)));
+    expect(openView).not.toHaveBeenCalled();
+    const bar = el.querySelector('.ui-selection-bar')!;
+    expect(bar.querySelector<HTMLInputElement>('[data-select-all]')!.checked).toBe(true);
+    await click(bar.querySelector('[data-batch="stop"]'));
+    await flush();
+    expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.url.split('/').pop())).toEqual(['3000', '4000']);
+    // Done ends it.
+    await click(el.querySelector('[data-selection-done]'));
+    expect(el.querySelector('.ui-selection-bar')).toBeNull();
+  });
+
+  it('has the empty space’s menu: Forward a Port, Refresh, and Listening’s machine', async () => {
+    fakeBrowserApi({
+      forwards: () => json({ forwards: [fwd('a', 3000), fwd('b', 5432)], available: true, rev: 1 }),
+      listening: () => json({ ports: [] }),
+    });
+    const el = await mountPanel();
+    expect(heads(el)).toEqual(['forwarded', 'detected']);
+    await mouse(el.querySelector('[data-collection-rows]'), 'contextmenu');
+    const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(items.map((i) => i.label)).toEqual([t('browser.forwardsPanel.addTitle'), t('ui.refresh'), t('browser.forwardsPanel.listenOn')]);
+    // The header's "⋯" has the same, and so has a group's head.
+    expect((await moreMenu(el)).map((i) => i.label)).toEqual(items.map((i) => i.label));
+    expect((await menuOn(headRow(el, 'detected'))).map((i) => i.label)).toEqual(items.map((i) => i.label));
+    await act(async () => pick(items, t('browser.forwardsPanel.addTitle'))!.run!());
+    expect(newForm()).not.toBeNull();
+    act(() => useMenu.setState({ menu: undefined }));
   });
 
   it('ends the program on the machine only after asking, naming it, and says why it could not', async () => {
@@ -631,8 +852,8 @@ describe('Ports panel', () => {
     expect(el.querySelector('[data-testid="port-error"]')).toBeNull();
   });
 
-  it('shows a spinner only once reading the ports has lasted, and a failed read with Try Again', async () => {
-    vi.useFakeTimers();
+  it('holds the ports’ place with placeholder rows while they are first read, and says when a read fails, with Retry', async () => {
+    const s = useStore.getState();
     let answer: ((r: Response) => void) | undefined;
     let fail = false;
     vi.stubGlobal('fetch', async (url: string) => {
@@ -642,32 +863,43 @@ describe('Ports panel', () => {
       }
       return json({ forwards: [], available: true, rev: 1 });
     });
-    hostEl = document.createElement('div');
-    document.body.append(hostEl);
-    root = createRoot(hostEl);
-    await act(async () => root!.render(inPanel(ForwardsPanel)));
-    await act(async () => void (await vi.advanceTimersByTimeAsync(SPINNER_DELAY_MS - 50)));
-    expect(hostEl.querySelector('.ui-loading')).toBeNull();
-    expect(hostEl.querySelector('.empty-note')).toBeNull();
-    await act(async () => void (await vi.advanceTimersByTimeAsync(60)));
-    expect(hostEl.querySelector('.ui-loading')?.textContent).toContain(t('browser.portsLoading'));
+    const el = await mountPanel();
+    // Listening holds the place of its ports; Forwarded says it has none.
+    expect(el.querySelectorAll('[data-placeholder]')).toHaveLength(1);
+    expect(el.querySelector('[data-note="detected"]')).toBeNull();
+    expect(el.querySelector('[data-note="forwarded"]')).not.toBeNull();
+    expect(el.querySelector('.empty-note')).toBeNull();
+    expect(el.querySelector('[aria-busy="true"]')).not.toBeNull();
 
-    await act(async () => {
-      answer!(json({ ports: [{ port: 3000, process: 'vite', protocol: 'http' }] }));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(hostEl.querySelector('.ui-loading')).toBeNull();
-    expect(rowOf(hostEl, 'a', 3000)).not.toBeNull();
+    await act(async () => answer!(json({ ports: [{ port: 3000, process: 'vite', protocol: 'http' }] })));
+    await flush();
+    expect(el.querySelector('[data-placeholder]')).toBeNull();
+    expect(rowOf(el, 'a', 3000)).not.toBeNull();
 
-    // A read that fails keeps the ports read before, and says so.
+    // A read that fails keeps the ports read before, and says so on a line
+    // under the header.
     fail = true;
-    await act(async () => {
-      hostEl!.querySelector<HTMLButtonElement>(`[data-panel-actions] [aria-label="${t('ui.refresh')}"]`)!.click();
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(rowOf(hostEl, 'a', 3000)).not.toBeNull();
-    expect(hostEl.querySelector('.ui-error')?.textContent).toContain(t('browser.portsFailed'));
-    expect(hostEl.querySelector('.ui-error button')?.textContent).toBe(t('ui.retry'));
+    const refresh = (await moreMenu(el)).find((i) => i.label === t('ui.refresh'))!;
+    await act(async () => refresh.run!());
+    await flush();
+    expect(rowOf(el, 'a', 3000)).not.toBeNull();
+    const notice = el.querySelector('[data-testid="ports-scan-error"]')!;
+    expect(notice.textContent).toContain(t('browser.portsFailed'));
+    expect(notice.querySelector('button')?.textContent).toBe(t('ui.retry'));
+
+    // With no ports read before, the group says it in their place; a press reads again.
+    await act(async () => s.setMachines([{ id: 'b', label: 'Box B', kind: 'ssh', status: 'ready' } as unknown as MachineState]));
+    await act(async () => s.selectMachine('b'));
+    await flush();
+    const note = el.querySelector('[data-note="detected"]')!;
+    expect(note.textContent).toBe(t('browser.portsFailed'));
+    expect(note.getAttribute('role')).toBe('alert');
+    expect(el.querySelector('[data-testid="ports-scan-error"]')).toBeNull();
+    fail = false;
+    await click(kitRow(note));
+    await act(async () => answer!(json({ ports: [{ port: 4000, process: 'node', protocol: 'http' }] })));
+    await flush();
+    expect(rowOf(el, 'b', 4000)).not.toBeNull();
   });
 
   it('is read-only where forwards cannot be used: no forwarding, stopping, renaming or ending programs', async () => {
@@ -677,14 +909,16 @@ describe('Ports panel', () => {
     });
     const el = await mountPanel();
 
-    expect(el.querySelector('[data-testid="forwards-readonly"]')?.textContent).toBe(t('browser.forwardsPanel.readOnly'));
-    expect(el.querySelector(`[data-panel-actions] [aria-label="${t('browser.forwardsPanel.addTitle')}"]`)).toBeNull();
+    expect(el.querySelector('[data-testid="forwards-readonly"]')?.textContent).toContain(t('browser.forwardsPanel.readOnly'));
+    expect(addButton(el)).toBeNull();
+    expect((await moreMenu(el)).map((i) => i.label)).not.toContain(t('browser.forwardsPanel.addTitle'));
+    act(() => useMenu.setState({ menu: undefined }));
     const row = rowOf(el, 'a', 3000)!;
-    expect(action(row, 'browser.forwardsPanel.copyAddress')).not.toBeNull();
-    expect(action(row, 'browser.forwardsPanel.stop')).toBeFalsy();
-    expect(action(rowOf(el, 'a', 8080), 'browser.forwardsPanel.forward')).toBeFalsy();
-    expect(action(rowOf(el, 'a', 8080), 'browser.forwardsPanel.openBrowser')).toBeFalsy();
-    expect((await menuOn(rowOf(el, 'a', 8080))).map((i) => i.label)).toEqual([t('browser.forwardsPanel.copyDetails')]);
+    expect(copyAction(row)).not.toBeNull();
+    expect(action(row, 'stop')).toBeFalsy();
+    expect(action(rowOf(el, 'a', 8080), 'forward')).toBeFalsy();
+    expect(action(rowOf(el, 'a', 8080), 'open')).toBeFalsy();
+    expect((await menuOn(rowOf(el, 'a', 8080))).map((i) => i.label)).toEqual([t('browser.forwardsPanel.copyDetails'), SELECT]);
   });
 
   it('hides local listening ports by default without calling /listening, and unfolds them without probing', async () => {
@@ -713,23 +947,23 @@ describe('Ports panel', () => {
     const el = await mountPanel();
     // Local listening ports start collapsed and make ZERO /listening calls.
     expect(localListeningProbes).toEqual([]);
-    const groupOrder = [...el.querySelectorAll('[data-group]')].map((g) => g.getAttribute('data-group'));
-    expect(groupOrder).toEqual(['other', 'detected']);
-    const detectedHead = el.querySelector<HTMLButtonElement>('[data-group="detected"] .ports-group-head')!;
+    expect(heads(el)).toEqual(['forwarded', 'detected']);
+    const detectedHead = headRow(el, 'detected')!;
     expect(detectedHead.getAttribute('aria-expanded')).toBe('false');
     expect(rowOf(el, 'local', 5173)).toBeNull();
-    // Active forwards on other machines remain expanded above the collapsed local section.
-    expect(groupOf(rowOf(el, 'a', 3000))).toBe('other');
+    // The forwards of other machines remain expanded above the collapsed local section.
+    expect(groupOf(rowOf(el, 'a', 3000))).toBe('forwarded');
 
     // Expanding reads /listening WITHOUT probe=1 and reveals local ports (excluding the hub's own listener).
     await click(detectedHead);
+    await flush();
     expect(localListeningProbes).toEqual([false]);
-    expect(detectedHead.getAttribute('aria-expanded')).toBe('true');
+    expect(headRow(el, 'detected')!.getAttribute('aria-expanded')).toBe('true');
     const row = rowOf(el, 'local', 5173)!;
     expect(stateOf(row)).toBe(t('browser.forwardsPanel.state.local'));
     expect(row.getAttribute('data-state')).toBe('ready');
     expect(row.querySelector('.ui-row-meta')?.textContent).toContain('localhost:5173');
-    expect(action(row, 'browser.forwardsPanel.forward')).toBeFalsy();
+    expect(action(row, 'forward')).toBeFalsy();
     // The forward of Box A listens on 41000 of this computer: the hub's own.
     expect(rowOf(el, 'local', 41000)).toBeNull();
   });
@@ -748,9 +982,10 @@ describe('Ports panel', () => {
     });
     const el = await mountPanel();
     expect(localListeningProbes).toEqual([]);
-    const head = el.querySelector<HTMLButtonElement>('[data-group="detected"] .ports-group-head');
+    const head = headRow(el, 'detected');
     expect(head?.getAttribute('aria-expanded')).toBe('false');
     await click(head);
+    await flush();
     expect(localListeningProbes).toEqual([false]);
     expect(rowOf(el, 'local', 3000)).not.toBeNull();
   });
@@ -774,18 +1009,23 @@ describe('Ports panel', () => {
       },
       remote: () => true,
     });
-    expect(rows.forwarded.map((r) => [r.port, !!r.forward, !!r.failure])).toEqual([
-      [3000, true, false],
-      [7000, false, true],
-      [9000, false, true],
+    // Every machine's forwards and failures, this Hub's first, by machine and port.
+    expect(rows.forwarded.map((r) => [r.m, r.port, !!r.forward, !!r.failure])).toEqual([
+      ['a', 3000, true, false],
+      ['a', 7000, false, true],
+      ['a', 9000, false, true],
+      ['b', 1, false, true],
+      ['b', 8080, true, false],
+      ['a', 4000, true, false],
     ]);
     expect(rows.detected.map((r) => r.port)).toEqual([80, 22]);
-    // Another Hub's machine "a" is not this Hub's: among the others, without this machine's program.
-    expect(rows.other.map((r) => [r.hubId, r.m, r.port, r.listening])).toEqual([
-      ['hub-gpu', 'a', 4000, undefined],
-      ['hub-lab', 'b', 8080, undefined],
+    // Another Hub's machine "a" is not this Hub's: last, without this machine's program.
+    expect([rows.forwarded[5]!.hubId, rows.forwarded[5]!.id, rows.forwarded[5]!.listening]).toEqual([
+      'hub-gpu',
+      rowId('a', 4000, 'hub-gpu'),
+      undefined,
     ]);
-    expect(new Set(Object.values(rows).flatMap((g) => g.map((r) => r.id))).size).toBe(7);
+    expect(new Set(Object.values(rows).flatMap((g) => g.map((r) => r.id))).size).toBe(8);
 
     const st = (i: number, o: { busy?: boolean; machineReady?: boolean } = {}) =>
       portStatus(rows.forwarded[i], { machineReady: true, ...o }).status;
@@ -793,7 +1033,7 @@ describe('Ports panel', () => {
     expect(st(1)).toBe('error');
     expect(portStatus(rows.detected[0], { machineReady: true, busy: true }).status).toBe('busy');
     expect(portStatus(rows.detected[0], { machineReady: true }).status).toBe('off');
-    expect(portStatus(rows.other[1], { machineReady: false }).status).toBe('offline');
+    expect(portStatus(rows.forwarded[4]!, { machineReady: false }).status).toBe('offline');
   });
 
   it('in remote Hub mode goes through host().forwards, names the other Hub, and does not change its forwards', async () => {
@@ -914,25 +1154,23 @@ describe('Ports panel', () => {
 
     grantForward('local', 3000);
     const el = await mountPanel();
-    // This Hub's host among the forwards; the other machine and the other Hub among the others, the Hub named.
-    expect(groupOf(rowOf(el, 'local', 3000))).toBe('forwarded');
-    const others = [...el.querySelectorAll('[data-group="other"] .ui-row')];
-    expect(others.map((r) => r.querySelector('.ui-row-meta')?.textContent?.split(' · ').slice(0, 2).join(' · '))).toEqual([
+    // Every forward, each naming its machine, another Hub's its Hub too, last.
+    const rows = [...el.querySelectorAll('[data-testid^="port-row-"][data-group="forwarded"]')];
+    expect(rows.map((r) => r.getAttribute('data-testid'))).toEqual(['port-row-b-8888', 'port-row-local-3000', 'port-row-b-6006']);
+    expect(rows.map((r) => r.querySelector('.ui-row-meta')?.textContent?.split(' · localhost')[0])).toEqual([
+      'GPU Node',
+      'Lab Host',
       'GPU Cluster · GPU Node',
-      'Lab Server · GPU Node',
     ]);
     // Another Hub's forward is shown, not changed from this window.
-    expect(action(others[0], 'browser.forwardsPanel.stop')).toBeFalsy();
-    expect(action(others[0], 'browser.forwardsPanel.copyAddress')).not.toBeNull();
-    expect(action(others[1], 'browser.forwardsPanel.stop')).not.toBeNull();
-    // The dialog offers the remote Hub's own host too.
-    await click(el.querySelector(`[data-panel-actions] [aria-label="${t('browser.forwardsPanel.addTitle')}"]`));
-    await click(dialogEl()!.querySelector('.picker-button'));
-    expect([...document.body.querySelectorAll('.picker .picker-row .picker-label')].map((r) => r.textContent)).toEqual([
-      'Lab Host',
-      'GPU Node',
-    ]);
-    await key(document.activeElement, 'Escape');
+    expect(action(rows[2]!, 'stop')).toBeFalsy();
+    expect(copyAction(rows[2]!)).not.toBeNull();
+    expect(action(rows[0]!, 'stop')).not.toBeNull();
+    // The remote Hub's own host's ports are forwarded too: its new row opens.
+    expect(addButton(el)!.hasAttribute('aria-disabled')).toBe(false);
+    await click(addButton(el));
+    expect(newForm()!.getAttribute('aria-label')).toBe(t('browser.forwardsPanel.addNamed', { machine: 'Lab Host' }));
+    await key(field(newForm(), 'browser.forwardsPanel.remotePort'), 'Escape');
 
     // The host's change events are applied, an explicit stop revoking the grant.
     expect(onChangedCb).toBeDefined();
@@ -981,19 +1219,20 @@ describe('Ports panel', () => {
     expect(row!.getAttribute('data-state')).toBe('error');
     expect(row!.querySelector('[data-testid="port-name"]')?.textContent).toBe('Web UI');
     expect(row!.querySelector('.ui-row-meta')?.textContent).toContain(t('browser.forwardsPanel.savedLocal', { local: 41000 }));
-    const note = row!.parentElement!.querySelector('[data-testid="port-error"]')!;
+    const note = row!.querySelector('[data-testid="port-error"]')!;
     expect(note.textContent).toContain(t('browser.forwardsPanel.unrestored.port_in_use', { local: 41000, port: 3000, machine: 'Box A' }));
     // No address to copy or open: nothing answers here.
-    expect(action(row, 'browser.forwardsPanel.copyAddress')).toBeFalsy();
+    expect(copyAction(row)).toBeFalsy();
 
-    // Another machine's: among the others, with its own reason.
+    // Another machine's: among the forwards too, with its own reason.
     const other = rowOf(el, 'b', 5432);
-    expect(groupOf(other)).toBe('other');
+    expect(groupOf(other)).toBe('forwarded');
     expect(el.textContent).toContain(t('browser.forwardsPanel.unrestored.machine_changed', { local: 5432, port: 5432, machine: 'Box B' }));
 
     // Retry asks for the forward as it is kept: no other local port is named.
     const retry = [...note.querySelectorAll('button')].find((b) => b.textContent === t('browser.forwardsPanel.retry'));
     await click(retry);
+    await flush();
     await flush();
     const puts = () => calls.filter((c) => c.method === 'PUT');
     expect(puts().map((c) => [c.url.split('/').pop(), c.body])).toEqual([['3000', {}]]);
@@ -1002,7 +1241,8 @@ describe('Ports panel', () => {
 
     // The port is free again: Retry makes it where it was.
     refuse = false;
-    await click([...note.querySelectorAll('button')].find((b) => b.textContent === t('browser.forwardsPanel.retry')));
+    const note2 = rowOf(el, 'a', 3000)!.querySelector('[data-testid="port-error"]')!;
+    await click([...note2.querySelectorAll('button')].find((b) => b.textContent === t('browser.forwardsPanel.retry')));
     await flush();
     expect(puts().length).toBe(2);
     expect(puts()[1]!.body).toEqual({});
@@ -1030,7 +1270,7 @@ describe('Ports panel', () => {
     const el = await mountPanel();
 
     // Remove forgets it at the hub: the row goes.
-    const note = rowOf(el, 'a', 4000)!.parentElement!.querySelectorAll('[data-testid="port-error"]');
+    const note = el.querySelectorAll('[data-testid="port-error"]');
     const remove = [...note]
       .flatMap((n) => [...n.querySelectorAll('button')])
       .filter((b) => b.textContent === t('browser.forwardsPanel.remove'));
@@ -1047,10 +1287,12 @@ describe('Ports panel', () => {
     expect(pick(items, t('browser.forwardsPanel.remove'))).toBeTruthy();
     expect(pick(items, t('browser.forwardsPanel.stop'))).toBeUndefined();
     expect(pick(items, t('browser.forwardsPanel.rename'))).toBeUndefined();
-    await act(async () => pick(items, t('browser.forwardsPanel.changeLocal'))!.run?.());
-    expect(field('browser.forwardsPanel.localPort').value).toBe('41000');
-    setInput(field('browser.forwardsPanel.localPort'), '41001');
-    await submit(dialogEl());
+    await act(async () => pick(items, t('browser.forwardsPanel.edit'))!.run?.());
+    const local = field(editForm('a', 3000), 'browser.forwardsPanel.localPort');
+    expect(local.value).toBe('41000');
+    setInput(local, '41001');
+    await submit(editForm('a', 3000));
+    await flush();
     expect(calls.filter((c) => c.method === 'PUT').map((c) => c.body)).toEqual([{ local: 41001 }]);
     expect(rowOf(el, 'a', 3000)!.querySelector('.ui-row-meta')?.textContent).toContain('localhost:41001');
   });
@@ -1092,18 +1334,18 @@ describe('Ports panel', () => {
       remote: () => true,
     });
     // One that is made is its forward's row; the listening port is the kept one's.
-    expect(rows.forwarded.map((r) => [r.port, !!r.forward, !!r.saved, r.listening?.process])).toEqual([
-      [3000, true, false, undefined],
-      [4000, false, true, 'node'],
+    expect(rows.forwarded.map((r) => [r.id, !!r.forward, !!r.saved, r.listening?.process, r.saved?.error])).toEqual([
+      [rowId('a', 3000), true, false, undefined, undefined],
+      [rowId('a', 4000), false, true, 'node', 'port_in_use'],
+      [rowId('a', 4000, 'hub-gpu'), false, true, undefined, 'disconnected'],
     ]);
     expect(rows.detected).toEqual([]);
-    expect(rows.other.map((r) => [r.id, r.saved?.error])).toEqual([[rowId('a', 4000, 'hub-gpu'), 'disconnected']]);
     expect(portStatus(rows.forwarded[1]!, { machineReady: true })).toEqual({
       status: 'error',
       label: 'browser.forwardsPanel.state.notRestored',
     });
     expect(portStatus(rows.forwarded[1]!, { busy: true, machineReady: true }).label).toBe('browser.forwardsPanel.state.restoring');
-    expect(portStatus(rows.other[0]!, { machineReady: true })).toEqual({
+    expect(portStatus(rows.forwarded[2]!, { machineReady: true })).toEqual({
       status: 'busy',
       label: 'browser.forwardsPanel.state.reconnecting',
     });
@@ -1167,9 +1409,7 @@ describe('Ports panel', () => {
     expect(el.textContent).toContain(t('browser.forwardsPanel.unrestored.disconnected', { local: 18888, port: 8888, machine: 'Box A' }));
     await act(async () => onChangedCb!({ hubId: 'hub-lab', rev: 3, forwards: [], unrestored: [waiting] }));
 
-    const buttons = () => [
-      ...rowOf(el, 'a', 8888)!.parentElement!.querySelectorAll<HTMLButtonElement>('[data-testid="port-error"] button'),
-    ];
+    const buttons = () => [...rowOf(el, 'a', 8888)!.querySelectorAll<HTMLButtonElement>('[data-testid="port-error"] button')];
     await click(buttons().find((b) => b.textContent === t('browser.forwardsPanel.retry')));
     await flush();
     expect(setCalls).toEqual([{ m: 'a', port: 8888 }]);
@@ -1179,7 +1419,7 @@ describe('Ports panel', () => {
     expect(rowOf(el, 'a', 8888)).toBeNull();
   });
 
-  it('polls both active and otherReady machines only while visible, refreshes on show, and wires the listening section Refresh button', async () => {
+  it('polls both active and otherReady machines only while visible, refreshes on show, and refreshes both from the panel’s menu', async () => {
     vi.useFakeTimers();
     const origHidden = Object.getOwnPropertyDescriptor(document, 'hidden');
     const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState');
@@ -1237,15 +1477,17 @@ describe('Ports panel', () => {
       expect(scanned.sort()).toEqual(['a', 'b']);
       scanned.length = 0;
 
-      // Clicking the manual Refresh button in the Listening section refreshes forwards + both machines.
-      const detectedRefresh = el.querySelector<HTMLButtonElement>('[data-group="detected"] [data-testid="ports-refresh-detected"]');
-      expect(detectedRefresh).not.toBeNull();
-      expect(detectedRefresh?.getAttribute('aria-label')).toBe(t('ui.refresh'));
+      // Refresh, in the header's "⋯" and the empty space's menu, reads both
+      // machines again; no group has a Refresh of its own (Listening's head
+      // holds only its machine).
+      expect([...el.querySelectorAll('[data-group-head] button')].every((b) => b.classList.contains('ui-scope'))).toBe(true);
+      const refresh = (await moreMenu(el)).find((i) => i.label === t('ui.refresh'))!;
       await act(async () => {
-        detectedRefresh!.click();
+        refresh.run!();
         await vi.advanceTimersByTimeAsync(0);
       });
       expect(scanned.sort()).toEqual(['a', 'b']);
+      act(() => useMenu.setState({ menu: undefined }));
     } finally {
       if (origHidden) Object.defineProperty(document, 'hidden', origHidden);
       else delete (document as { hidden?: unknown }).hidden;
@@ -1317,7 +1559,8 @@ describe('Ports panel', () => {
       await act(async () => void (await vi.advanceTimersByTimeAsync(PORTS_TERM_DEBOUNCE_MS * 4)));
       expect(scanned).toEqual([]);
     } finally {
-      useTerms.setState({ connected: false, machines: {} });
+      // The panel's scope follows the terminals' layouts: their end is its update.
+      act(() => useTerms.setState({ connected: false, machines: {} }));
       if (origHidden) Object.defineProperty(document, 'hidden', origHidden);
       else delete (document as { hidden?: unknown }).hidden;
       if (origVis) Object.defineProperty(document, 'visibilityState', origVis);

@@ -1,191 +1,170 @@
-import { useEffect, useState } from 'react';
+// The Add Machine dialog, open while the store's addMachine is (the command
+// app.addMachine: the sidebar head's button, its menus, the empty tree's
+// Add Machine): an ssh destination, the hosts of the hub host's ssh
+// configuration offered as it is typed, and an optional name. What is
+// wrong with the destination shows under it as it is typed; the hub's
+// refusals come back to the field they are about (the destination, the
+// name), any other failure under the form. Added, the machine appears in
+// the sidebar and connects; one that needs a password, a key's passphrase
+// or a host key confirmed opens its sign-in (docs/features/02).
+import { useEffect, useId, useRef, useState } from 'react';
 import { Server } from 'lucide-react';
-import { useStore } from '../state/store';
 import { actions } from '../actions';
 import { t } from '../i18n';
-import { validTarget } from '../lib/machine';
-import { Dialog } from '../ui/Dialog';
+import { addMachineProblem, hostDetail, loadHosts, matchHosts, type SSHHost } from '../lib/sshHosts';
+import { useStore } from '../state/store';
+import { Combobox, Dialog, disabledTriggerProps, failureCode, Presence, Tooltip, type DisabledReason } from '../ui';
 
-export interface AddMachineForm {
-  target: string;
-  label: string;
-}
+/** The hub's codes about the destination, and about the name. */
+const TARGET_CODES = new Set(['machine_exists', 'invalid_target']);
+const NAME_CODES = new Set(['label_taken', 'invalid']);
 
-/** A Host alias of the hub host's ssh configuration (GET /api/ssh/hosts). */
-export interface SSHHost {
-  alias: string;
-  hostname?: string;
-  user?: string;
-}
+type Field = 'target' | 'label';
 
-/** Why the form cannot be sent, as the hub checks it too: a target is an
- * ssh destination that does not read as an option and holds no whitespace,
- * control character or shell metacharacter (validTarget). */
-export function addMachineProblem(f: AddMachineForm): 'target' | undefined {
-  return validTarget(f.target.trim()) ? undefined : 'target';
-}
-
-/** What a host connects to, as shown beside its alias: user@hostname. */
-export function hostDetail(h: SSHHost): string {
-  const host = h.hostname && h.hostname !== h.alias ? h.hostname : '';
-  return h.user ? `${h.user}@${host || h.alias}` : host;
-}
-
-/** The hosts offered for what is typed: all of them for nothing typed,
- * else those whose alias starts with it, then those whose alias, host name
- * or user holds it; none once the alias is typed out. */
-export function matchHosts(hosts: readonly SSHHost[], typed: string): SSHHost[] {
-  const q = typed.trim().toLowerCase();
-  if (!q) return [...hosts];
-  if (hosts.some((h) => h.alias.toLowerCase() === q)) return [];
-  const starts = hosts.filter((h) => h.alias.toLowerCase().startsWith(q));
-  const holds = hosts.filter(
-    (h) => !starts.includes(h) && [h.alias, h.hostname ?? '', h.user ?? ''].some((v) => v.toLowerCase().includes(q)),
-  );
-  return [...starts, ...holds];
-}
-
-/** The hub host's ssh aliases that are no machine yet; none when the hub
- * cannot say. */
-export async function loadHosts(): Promise<SSHHost[]> {
-  try {
-    const r = await fetch('/api/ssh/hosts');
-    const list = r.ok ? ((await r.json()) as unknown) : [];
-    return Array.isArray(list) ? list.filter((h): h is SSHHost => typeof h?.alias === 'string') : [];
-  } catch {
-    return [];
-  }
-}
-
-/** Adds an SSH machine to the hub's machines: it appears in the sidebar
- * and connects; one that needs a password, a key's passphrase or a host
- * key confirmed opens the authentication terminal (docs/features/02). The
- * target is typed, or picked from the Host aliases of the hub host's ssh
- * configuration, listed below the field and narrowed as one types. */
 export function AddMachineDialog() {
-  const open = useStore((s) => s.addMachine);
-  const [form, setForm] = useState<AddMachineForm>({ target: '', label: '' });
-  const [problem, setProblem] = useState<'target'>();
-  const [sending, setSending] = useState(false);
+  const open = useStore((s) => s.addMachine && !s.viewOnly);
+  return <Presence value={open}>{() => <AddMachineForm />}</Presence>;
+}
+
+function AddMachineForm() {
+  const [target, setTarget] = useState('');
+  const [label, setLabel] = useState('');
   const [hosts, setHosts] = useState<SSHHost[]>([]);
-  const [listed, setListed] = useState(true);
-  const [sel, setSel] = useState(-1);
-  // The list shows while the target field has the keyboard.
-  const [focused, setFocused] = useState(true);
+  // A submit was tried: an empty destination is called wrong from then on.
+  const [tried, setTried] = useState(false);
+  const [sending, setSending] = useState(false);
+  // The hub's refusal: about a field, or the form's; it stands until that
+  // field (any, for the form's) is typed again.
+  const [served, setServed] = useState<{ field?: Field; message: string }>();
+  const targetRef = useRef<HTMLInputElement>(null);
+  const labelRef = useRef<HTMLInputElement>(null);
+  const id = useId();
   const close = () => useStore.getState().openAddMachine(false);
 
   useEffect(() => {
-    if (!open) return;
-    setForm({ target: '', label: '' });
-    setProblem(undefined);
-    setSending(false);
-    setListed(true);
-    setSel(-1);
-    setFocused(true);
     let live = true;
     void loadHosts().then((h) => live && setHosts(h));
     return () => {
       live = false;
     };
-  }, [open]);
+  }, []);
 
-  if (!open) return null;
-  const shown = listed && focused ? matchHosts(hosts, form.target) : [];
-  const set = (k: keyof AddMachineForm) => (e: React.ChangeEvent<HTMLInputElement>) => {
-    setForm({ ...form, [k]: e.target.value });
-    setProblem(undefined);
-    if (k === 'target') {
-      setListed(true);
-      setSel(-1);
+  const shown = matchHosts(hosts, target);
+  const targetProblem =
+    served?.field === 'target'
+      ? served.message
+      : target.trim()
+        ? addMachineProblem({ target, label })
+          ? t('addMachine.badTarget')
+          : undefined
+        : tried
+          ? t('ui.valid.required')
+          : undefined;
+  const labelProblem = served?.field === 'label' ? served.message : undefined;
+  const why: DisabledReason | undefined = sending
+    ? 'running'
+    : targetProblem
+      ? { text: t('ui.form.fix', { field: t('addMachine.target'), message: targetProblem }) }
+      : !target.trim()
+        ? { text: t('ui.form.fill', { field: t('addMachine.target') }) }
+        : labelProblem
+          ? { text: t('ui.form.fix', { field: t('addMachine.label'), message: labelProblem }) }
+          : undefined;
+
+  const focus = (field: Field) => {
+    const el = (field === 'target' ? targetRef : labelRef).current;
+    el?.focus({ preventScroll: true });
+    el?.select();
+  };
+  const change = (field: Field, value: string) => {
+    (field === 'target' ? setTarget : setLabel)(value);
+    if (served && (!served.field || served.field === field)) setServed(undefined);
+  };
+  const submit = async () => {
+    setTried(true);
+    if (why) {
+      if (why !== 'running') focus(labelProblem && !targetProblem && target.trim() ? 'label' : 'target');
+      return;
+    }
+    setSending(true);
+    try {
+      await actions.requestAddMachine({ target, label });
+      close();
+    } catch (e) {
+      const code = failureCode(e)?.code ?? '';
+      const field: Field | undefined = TARGET_CODES.has(code) ? 'target' : NAME_CODES.has(code) ? 'label' : undefined;
+      setServed({ field, message: e instanceof Error ? e.message : String(e) });
+      if (field) requestAnimationFrame(() => focus(field));
+    } finally {
+      setSending(false);
     }
   };
-  const pick = (h: SSHHost) => {
-    setForm({ ...form, target: h.alias });
-    setProblem(undefined);
-    setListed(false);
-    setSel(-1);
-  };
-  const add = async () => {
-    const p = addMachineProblem(form);
-    if (p) return setProblem(p);
-    setSending(true);
-    if (await actions.addMachine(form)) close();
-    else setSending(false);
-  };
-  const enter = (e: React.KeyboardEvent) => e.key === 'Enter' && !sending && void add();
-  const title = t('addMachine.title');
+
   return (
-    <Dialog title={title} onCancel={close}>
+    <Dialog title={t('addMachine.title')} onCancel={close} onSubmit={() => void submit()} data-add-machine="">
       <div className="dialog-body form">
         <label>
           <span>{t('addMachine.target')}</span>
-          <input
-            autoFocus
-            spellCheck={false}
+          <Combobox<string>
+            inputRef={targetRef}
+            name="target"
+            value={target}
+            onChange={(v) => change('target', v)}
+            placeholder={t('addMachine.targetPlaceholder')}
+            readOnly={sending}
             autoCapitalize="off"
             autoCorrect="off"
-            role="combobox"
-            aria-expanded={shown.length > 0}
-            aria-controls="ssh-hosts"
-            aria-autocomplete="list"
-            value={form.target}
-            placeholder={t('addMachine.targetPlaceholder')}
-            onChange={set('target')}
-            onFocus={() => setFocused(true)}
-            onBlur={() => setFocused(false)}
-            onKeyDown={(e) => {
-              if (e.key === 'ArrowDown' && shown.length) {
-                e.preventDefault();
-                setSel((sel + 1) % shown.length);
-              } else if (e.key === 'ArrowUp' && shown.length) {
-                e.preventDefault();
-                setSel((sel - 1 + shown.length) % shown.length);
-              } else if (e.key === 'Tab' && !e.shiftKey && shown.length && (sel >= 0 || form.target.trim())) {
-                e.preventDefault();
-                pick(shown[Math.max(sel, 0)]);
-              } else if (e.key === 'Enter' && sel >= 0 && shown[sel]) {
-                e.preventDefault();
-                pick(shown[sel]);
-              } else enter(e);
-            }}
+            aria-required
+            aria-invalid={targetProblem ? true : undefined}
+            aria-describedby={targetProblem ? `${id}-target` : undefined}
+            caption={t('addMachine.fromConfig')}
+            items={shown.map((h) => ({ value: h.alias, label: h.alias, description: hostDetail(h) || undefined, icon: <Server /> }))}
+            onPick={(alias) => change('target', alias)}
+            onEnter={() => void submit()}
+            // Typed in, Tab completes the first host that matches.
+            tabPick={() => (target.trim() ? shown[0]?.alias : undefined)}
           />
         </label>
-        {shown.length > 0 && (
-          <div className="dir-suggestions ssh-hosts" id="ssh-hosts" role="listbox" aria-label={t('addMachine.fromConfig')}>
-            <div className="ssh-hosts-caption muted small">{t('addMachine.fromConfig')}</div>
-            {shown.map((h, i) => (
-              <div
-                key={h.alias}
-                role="option"
-                aria-selected={i === sel}
-                className={`dir-suggestion ${i === sel ? 'sel' : ''}`}
-                onMouseDown={(e) => (e.preventDefault(), pick(h))}
-              >
-                <Server />
-                <span className="ellipsis">{h.alias}</span>
-                {hostDetail(h) && <span className="muted small ellipsis ssh-host-detail">{hostDetail(h)}</span>}
-              </div>
-            ))}
+        {targetProblem && (
+          <div id={`${id}-target`} className="error small" data-problem="target">
+            {targetProblem}
           </div>
         )}
-        {problem === 'target' && <div className="error small">{t('addMachine.badTarget')}</div>}
         <label>
           <span>{t('addMachine.label')}</span>
           <input
+            ref={labelRef}
+            name="label"
             spellCheck={false}
-            value={form.label}
+            value={label}
             placeholder={t('addMachine.labelPlaceholder')}
-            onChange={set('label')}
-            onKeyDown={enter}
+            readOnly={sending}
+            aria-invalid={labelProblem ? true : undefined}
+            aria-describedby={labelProblem ? `${id}-label` : undefined}
+            onChange={(e) => change('label', e.target.value)}
           />
         </label>
+        {labelProblem && (
+          <div id={`${id}-label`} className="error small" data-problem="label">
+            {labelProblem}
+          </div>
+        )}
+        {served && !served.field && (
+          <div className="error small" role="alert" data-problem="form">
+            {served.message}
+          </div>
+        )}
         <div className="muted small">{t('addMachine.explain')}</div>
       </div>
       <div className="dialog-actions">
-        <button onClick={close}>{t('dialog.cancel')}</button>
-        <button className="primary" disabled={sending} onClick={() => void add()}>
-          {t('addMachine.start')}
+        <button type="button" onClick={close}>
+          {t('dialog.cancel')}
         </button>
+        <Tooltip disabledReason={why}>
+          <button type="submit" className="primary" aria-busy={sending || undefined} {...disabledTriggerProps(why)}>
+            {t('addMachine.start')}
+          </button>
+        </Tooltip>
       </div>
     </Dialog>
   );

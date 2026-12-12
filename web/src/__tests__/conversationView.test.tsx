@@ -771,7 +771,7 @@ describe('the conversation view’s composer', () => {
     expect(ta.readOnly).toBe(true);
     expect(ta.classList.contains('pending')).toBe(true);
     expect(ta.value).toBe('do it');
-    expect(q<HTMLButtonElement>('.conv-send')!.disabled).toBe(true);
+    expect(q('.conv-send')!.getAttribute('aria-disabled')).toBe('true');
     await act(async () => fail(new Error('no')));
     await settle();
     expect(ta.readOnly).toBe(false);
@@ -824,7 +824,7 @@ describe('the conversation view’s composer', () => {
     const ta = q<HTMLTextAreaElement>('textarea')!;
     expect(ta.disabled).toBe(true);
     expect(ta.placeholder).toBe(t('conversation.composer.viewOnly'));
-    expect(q<HTMLButtonElement>('.conv-send')!.disabled).toBe(true);
+    expect(q('.conv-send')!.getAttribute('aria-disabled')).toBe('true');
     const ro = new FakeSource();
     ro.viewOnly = true;
     await show(ro);
@@ -894,8 +894,12 @@ describe('the conversation view’s composer', () => {
     await show(s);
     const meter = q('[role="meter"]')!;
     expect(meter.getAttribute('aria-valuenow')).toBe('25');
-    expect(meter.getAttribute('title')).toBe(t('conversation.context', { used: '50k', size: '200k' }));
-    expect(q('.conv-usage-cost')).toBeNull();
+    // Its card (the kit's hover card, pinned by a press) says it in full.
+    await click(meter);
+    const card = document.body.querySelector<HTMLElement>('[data-popover="context"]')!;
+    expect(card.textContent).toContain(t('conversation.context', { used: '50k', size: '200k' }));
+    expect(card.querySelector('.conv-usage-cost')).toBeNull();
+    await click(meter);
     const resets = Math.round(Date.now() / 1000) + 2 * 3600 + 60;
     await emit(s, {
       seq: next(),
@@ -997,7 +1001,7 @@ describe('the conversation view with events of shapes no parser makes', () => {
     expect(q('.conv-user-text')?.textContent).toBe('real prompt');
     // The image without its data is a chip; of the links, only the one with a URI as text.
     expect(qa('.conv-user .conv-chip').map((c) => c.textContent)).toEqual([t('conversation.image')]);
-    expect(qa('.conv-agent .conv-chip').map((c) => c.getAttribute('title'))).toEqual(['file:///p/a.txt']);
+    expect(qa('.conv-agent .conv-chip').map((c) => c.getAttribute('data-tip'))).toEqual(['file:///p/a.txt']);
     expect(host.innerHTML).not.toContain('[object Object]');
     expect(host.textContent).toContain('step');
   });

@@ -42,7 +42,7 @@ import {
   type UsageAccount,
   type UsageSnapshot,
 } from '../model';
-import { HOVER_OPEN_MS } from '../../../components/useHoverOpen';
+import { HOVER_OPEN_MS } from '../../../ui/useHoverOpen';
 import type { TerminalRecord } from '../../../term/protocol';
 import type * as L from '../../../term/layout';
 import { t } from '../../../i18n';
@@ -276,14 +276,17 @@ describe('usage session item', () => {
   it('lists the session’s numbers and the account’s tightest window on hover; a click shows the service', async () => {
     show([rec('t1')], 't1');
     await render();
-    const anchor = item()!.parentElement!;
+    const anchor = item()!;
     const e = new MouseEvent('pointerover', { bubbles: true });
     Object.defineProperty(e, 'pointerType', { value: 'mouse' });
     await set(() => void anchor.dispatchEvent(e));
     await advance(HOVER_OPEN_MS);
-    const card = host.querySelector<HTMLElement>('[data-session-hover]')!;
-    expect(card.getAttribute('role')).toBe('tooltip');
-    expect(item()!.getAttribute('aria-describedby')).toBe(card.id);
+    const card = document.querySelector<HTMLElement>('[data-session-hover]')!;
+    // The kit's hover card: a dialog the item details (its press opens the panel).
+    const root = card.closest<HTMLElement>('.ui-hover-card')!;
+    expect(root.getAttribute('role')).toBe('dialog');
+    expect(item()!.getAttribute('aria-details')).toBe(root.id);
+    expect(item()!.getAttribute('aria-keyshortcuts')).toBe('Alt+ArrowDown');
     const facts = [...card.querySelectorAll('dt')].map((dt) => [dt.textContent, dt.nextElementSibling!.textContent]);
     expect(facts).toEqual([
       ['Session', S1.slice(0, 8)],
@@ -305,19 +308,19 @@ describe('usage session item', () => {
     await set(() => item()!.click());
     expect(useStore.getState().panel).toBe('usage');
     expect(useUsage.getState().tab).toBe('claude');
-    expect(host.querySelector('[data-session-hover]')).toBeNull();
+    expect(document.querySelector('[data-session-hover]')).toBeNull();
   });
 
   it('says when a model has no price and lists the reasoning when there is some', async () => {
     answers.set(S2, { status: 200, body: usage({ priced: false, reasoning: 300, contextSize: 0, model: undefined }) });
     show([rec('t1', { agent: 'codex', agent_session: S2 })], 't1');
     await render();
-    const anchor = item()!.parentElement!;
+    const anchor = item()!;
     const e = new MouseEvent('pointerover', { bubbles: true });
     Object.defineProperty(e, 'pointerType', { value: 'mouse' });
     await set(() => void anchor.dispatchEvent(e));
     await advance(HOVER_OPEN_MS);
-    const card = host.querySelector<HTMLElement>('[data-session-hover]')!;
+    const card = document.querySelector<HTMLElement>('[data-session-hover]')!;
     const facts = Object.fromEntries([...card.querySelectorAll('dt')].map((dt) => [dt.textContent, dt.nextElementSibling!.textContent]));
     expect(facts.Model).toBeUndefined();
     expect(facts['Cost at API prices']).toBe('— · a model has no price');
@@ -382,12 +385,12 @@ describe('usage window in the status bar', () => {
     });
     expect(limit()!.textContent!.trim()).toBe('40% used');
     // Hovering the status bar item shows merged Antigravity with per-account breakdown.
-    const statusAnchor = limit()!.parentElement!;
+    const statusAnchor = limit()!;
     const hoverEvt = new MouseEvent('pointerover', { bubbles: true });
     Object.defineProperty(hoverEvt, 'pointerType', { value: 'mouse' });
     await set(() => void statusAnchor.dispatchEvent(hoverEvt));
     await advance(HOVER_OPEN_MS);
-    const mergedLine = host.querySelector<HTMLElement>('.usage-hover [data-account="antigravity:merged"]')!;
+    const mergedLine = document.querySelector<HTMLElement>('.usage-hover [data-account="antigravity:merged"]')!;
     expect(mergedLine.textContent).toContain('2 accounts');
     expect(mergedLine.textContent).toContain('40% used');
     expect([...mergedLine.querySelectorAll('.usage-hover-sub')].map((el) => el.textContent)).toEqual([
@@ -816,12 +819,12 @@ describe('usage session reads', () => {
     await render();
     expect(reads).toEqual(['grok:/work/g']);
     // Open hover card.
-    const anchor = item()!.parentElement!;
+    const anchor = item()!;
     const over = new MouseEvent('pointerover', { bubbles: true });
     Object.defineProperty(over, 'pointerType', { value: 'mouse' });
     await set(() => void anchor.dispatchEvent(over));
     await advance(HOVER_OPEN_MS + 10);
-    expect(host.querySelector('[data-session-hover]')).not.toBeNull();
+    expect(document.querySelector('[data-session-hover]')).not.toBeNull();
     // Transient foreground pid change does not change targetKey, refetch, or close the hover card.
     await set(() =>
       show(
@@ -838,7 +841,7 @@ describe('usage session reads', () => {
       ),
     );
     expect(reads).toEqual(['grok:/work/g']);
-    expect(host.querySelector('[data-session-hover]')).not.toBeNull();
+    expect(document.querySelector('[data-session-hover]')).not.toBeNull();
 
     // P2-16: hover card passes cost report to AccountLine so hybrid member sub-row shows blended 50% (not raw 100%).
     const cHyb = account('claude:hyb', ['m1'], [], {
@@ -869,12 +872,12 @@ describe('usage session reads', () => {
       });
       show([rec('t1', { agent: 'claude', agent_session: S1 })], 't1');
     });
-    const anchor2 = item()!.parentElement!;
+    const anchor2 = item()!;
     const over2 = new MouseEvent('pointerover', { bubbles: true });
     Object.defineProperty(over2, 'pointerType', { value: 'mouse' });
     await set(() => void anchor2.dispatchEvent(over2));
     await advance(HOVER_OPEN_MS + 10);
-    expect(host.querySelector('[data-member="claude:hyb"]')?.textContent).toContain('50% used');
+    expect(document.querySelector('[data-member="claude:hyb"]')?.textContent).toContain('50% used');
   });
 });
 

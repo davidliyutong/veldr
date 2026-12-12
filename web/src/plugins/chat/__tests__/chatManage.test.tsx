@@ -25,6 +25,7 @@ import * as L from '../../../term/layout';
 import { HOLD_MS } from '../../../ui/HoldButton';
 import { FakeHub, settle } from '../../../__tests__/fakeTerms';
 import { withPlugins } from '../../../__tests__/fixtures';
+import { tooltipText } from '../../../__tests__/tooltipText';
 
 const A = 'c00000000000000a1';
 const B = 'c00000000000000b2';
@@ -187,7 +188,7 @@ describe('the chat section of Settings', () => {
     // Stopping a session whose agent works is held; a click that cannot be
     // held asks, and cancelling stops nothing.
     const stopBtn = () => qa('[data-host="m1"] [data-chat]')[0]!.querySelector<HTMLButtonElement>('button.ui-hold')!;
-    expect(stopBtn().title).toBe(t('chat.manage.stopSessionHold', { agent: 'Claude Code' }));
+    expect(tooltipText(stopBtn())).toBe(t('chat.manage.stopSessionHold', { agent: 'Claude Code' }));
     await act(async () => stopBtn().click());
     await answer(false);
     expect(calls.some((c) => c.url.includes('/p/chat/close'))).toBe(false);
@@ -260,7 +261,7 @@ describe('the chat section of Settings', () => {
     answers['GET /api/p/chat/hosts'] = () => new Response(JSON.stringify({ hosts: [] }), { status: 200 });
     await renderPanel();
     expect(q('[data-chat-trusted]')).toBeNull();
-    await act(async () => q<HTMLButtonElement>('.chat-manage button:not(.icon)')!.click());
+    await act(async () => q<HTMLButtonElement>('.chat-manage button:not(.icon):not(.ui-icon-button)')!.click());
     expect(useStore.getState().settingsTab?.view).toMatchObject({ machine: 'm1', page: 'chat' });
   });
 

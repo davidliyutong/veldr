@@ -13,8 +13,13 @@
 ## 功能
 
 - **终端**：编译成 WebAssembly 的 Ghostty 终端库模拟每个终端，并用 WebGL 绘制；支持 kitty 键盘协议、鼠标、输入法、滚动回看、查找和 OSC 52 复制（[26](docs/features/26-web-terminals.md)）。
-- **工作区、标签页和分屏**：每台机器一份布局，所有窗口和客户端共享；可以拖动、分屏、固定，把标签页移到独立窗口，关闭后还能撤销，原来的程序仍在运行（[04](docs/features/04-layout-and-keyboard.md)）。
-- **按键留给程序**：默认快捷键很少，几乎所有按键都留给终端；每个快捷键都可以重新绑定或取消（[04](docs/features/04-layout-and-keyboard.md)）。
+- **工作区、标签页和分屏**：每台机器一份布局，所有窗口和客户端共享；可以拖动、分屏、固定，把标签页移到独立窗口；面板可以放在右侧栏，也可以放在窗格下方的底部面板里（[04](docs/features/04-layout-and-keyboard.md)）。
+  面板的标签（Git 的历史、变量库的预设）可以拖出来，作为单独的一节上下排列（[52](docs/features/52-ui-components.md#panels)）。
+- **键盘**：默认快捷键很少，几乎所有按键都留给终端；每个快捷键都可以重新绑定或取消。
+  按住 ⌘（Ctrl）时，每个可点的控件旁会出现一个字母，按这个字母就是点它；按下组合键的第一个键后，会列出可以接着按的键（[04](docs/features/04-layout-and-keyboard.md)）。
+- **撤销**：关闭窗格、标签页和工作区，移动标签页，把文件移到废纸篓，归档对话，都会立即生效并可以撤销；还能撤销时，关闭的终端里的程序仍在运行。
+  在终端、编辑器和输入框之外按 ⌘Z（Ctrl+Z）撤销最近的一项，“撤销历史”列出其余各项（[04](docs/features/04-layout-and-keyboard.md)）。
+- **通知历史**：toast 和请求消失后仍留在状态栏的铃铛里，铃铛显示你没看到的条数；还能撤销的操作也可以从那里撤销（[52](docs/features/52-ui-components.md#feedback)）。
 - **终端比应用活得久**：每个终端由所在机器上的一个小进程托管，应用、Hub 或机器上的节点停止或升级时，程序都继续运行（[21](docs/features/21-terminal-core.md)）。
   机器重启后，标签页恢复为各自目录里的 shell，Claude Code、Codex 和 Antigravity 回到各自的会话（[33](docs/features/33-workspace-restore.md)）。
 - **多机器**：可以添加 `~/.ssh/config` 里的任意主机或任意 ssh 目标：每台机器一条 ssh 连接，无需预先安装任何东西，也不在机器上开放网络端口（[02](docs/features/02-multi-machine-transport.md)）。
@@ -22,11 +27,14 @@
 - **为智能体而设计**：汇总所有机器上等待你或已完成的智能体，并发出通知；能在终端里识别 Claude Code、Codex、Antigravity、Gemini、OpenCode 等，并显示其会话的上下文用量（[07](docs/features/07-agent-native-workflow.md)、[35](docs/features/35-agent-native-view.md)）。
 - **对话**：标签页可以是与 Claude Code、Codex、Antigravity、Kimi Code 或 Grok 的对话，智能体在任意机器上不经终端运行：含公式和图表的 Markdown、在卡片里回答的权限请求和提问、图片和文件、排队消息、旁聊、分叉、回退和切换智能体。
   会话可以在终端和对话之间双向切换（[37](docs/features/37-agent-chats.md)）。
+- **交给智能体**：右键文件、文件夹、终端、Git 改动、提交、进程或选中的文字，即可把它交给某个对话或终端里的编程智能体，内容停在输入框里，由你发送。
+  也可以先从各个面板把这些东西收进上下文篮，再一起交出去（[07](docs/features/07-agent-native-workflow.md#handing-work-to-agents)）。
+- **@ 提及**：在对话或提交信息里输入 `@`，即可提及文件、机器或终端，终端会把屏幕上的文字带进来（[52](docs/features/52-ui-components.md#lists-dropdowns-and-fields)）。
 - **终端历史**：为某台机器开启后，终端服务重启后，每个终端会在新 shell 上方显示之前的输出（[36](docs/features/36-terminal-history.md)）。
 - **VS Code**：可选插件：每台机器一个 code-server，作为窗格显示在终端旁边，由 Hub 所在主机安装，机器无需外网（[05](docs/features/05-vscode-panes.md)）。
 - **程序窗口**：远端 Linux 机器上程序的窗口（matplotlib、MuJoCo、Isaac Sim）在应用窗口中打开；机器有 GPU 时用 GPU 绘制，只在你看着时传输（[14](docs/features/14-gui-windows.md)）。
 - **快速预览**：在终端里 ⌘/Ctrl+点击路径，即可在旁边预览图片、视频、音频、PDF、代码或 Markdown；构建重新写出文件后，预览随之更新（[06](docs/features/06-quick-look-and-files.md)）。
-- **与机器互传文件**：把文件粘贴或拖到窗格里即可上传；任何路径都可以下载，文件夹打包成 zip（[06](docs/features/06-quick-look-and-files.md)）。
+- **与机器互传文件**：把文件粘贴或拖到窗格里即可上传；把一台机器的文件拖到另一台机器的终端或文件资源管理器（或剪切后到那里粘贴），就会复制过去；任何路径都可以下载，文件夹打包成 zip；所有传输都可以在状态栏里查看（[06](docs/features/06-quick-look-and-files.md)、[52](docs/features/52-ui-components.md#drops-and-cut-and-paste)）。
 - **每个终端里都有 `veldr`**：在应用启动的终端里运行 `veldr FILE`，就会在你的窗口的编辑器里打开该文件，就像 VS Code 的 `code FILE`（[49](docs/features/49-terminal-command.md)）。
 - **公式**：鼠标停在智能体输出的 LaTeX 公式上，即可看到排版后的公式并复制源码（[19](docs/features/19-formulas-in-panes.md)）。
 - **文件资源管理器**：跟随当前终端的机器文件树，以及保存时绝不覆盖机器上修改的编辑器（[28](docs/features/28-file-explorer.md)）。
@@ -43,11 +51,13 @@
 - **AI 助手**：可选插件：提交说明、差异审查、解释和翻译选中的文字、行内补全和语音听写（[43](docs/features/43-ai-assistant.md)）。
 - **智能体协作**：按工作区开启：在该工作区开始的对话会获得一个 MCP 服务器，可以互相发消息，并在你控制的权限和审批下使用该工作区的终端和桌面应用的浏览器标签页；还有用 Git 管理版本、不修改 `$HOME` 的共享智能体配置（[47](docs/features/47-agent-collab.md)、[48](docs/features/48-agent-browser-cdp.md)）。
 - **插件**：以插件形式提供的功能都可以在「设置 › 插件」中单独关闭（[27](docs/features/27-plugins.md)）。
-- **设置**：一个可搜索的设置标签页（界面语言、主题、终端字体和配色、通知、所有快捷键），每台机器可以有自己的值；保存在 Hub 所在主机上的 JSON 文件里，也可以直接手改（[13](docs/features/13-settings-and-appearance.md)）。
+- **设置**：一个可搜索的设置标签页（界面语言、主题、密度、对比度与动态效果、终端字体和配色、通知、所有快捷键），每台机器可以有自己的值；保存在 Hub 所在主机上的 JSON 文件里，也可以直接手改（[13](docs/features/13-settings-and-appearance.md)）。
 - **远程访问与多用户**：在常开的 Linux 或 macOS 主机上运行无头 Hub，或发布桌面应用的内置 Hub，让已配对的桌面应用和手机连接。
   已配对的客户端共享终端、布局和对话，每个用户能看到和做什么由授权决定（[46](docs/features/46-remote-mode.md)、[08](docs/features/08-web-access-and-security.md)）。
 - **Mobile PWA**：在手机上，需要处理的事项排在最前，对话与桌面应用中一样，终端里的智能体 CLI 读成对话，桌面的终端带快捷键栏。
   经你的 Cloud 配对的手机会在智能体等待或完成时收到端到端加密的锁屏通知（[53](docs/features/53-mobile-pwa.md)）。
+- **云端管理面板**：你自建的 Cloud 带有一个管理面板，用来管理你的账户、会话、已配对设备和 Hub，以及 Cloud 的用户和系统设置。
+  宽窗口里的排法和桌面应用的设置页一样，窄窗口里和 Mobile PWA 一样（[52](docs/features/52-ui-components.md#the-cloud-portal)）。
 
 ## 截图
 

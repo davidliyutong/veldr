@@ -25,6 +25,7 @@ import { quickDiff } from '../plugins/files/quickDiff';
 import type { PluginDef } from '../plugins/api';
 import { useSettings } from '../settings';
 import { useStore } from '../state/store';
+import { tooltipText } from './tooltipText';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -319,7 +320,7 @@ describe('lazyPlugin', () => {
       });
       const el = host.querySelector<HTMLElement>('.tab-label');
       expect(el?.classList.contains('is-gone')).toBe(true);
-      expect(el?.title).toBe('a.txt · deleted');
+      expect(tooltipText(el!)).toBe('a.txt · deleted');
     } finally {
       offReq.dispose();
       await act(async () => disposeWatch?.dispose());
@@ -340,7 +341,8 @@ describe('lazyPlugin', () => {
     expect(serviceRegistry.peek(FileExplorerService)).toBeDefined();
     await vi.waitFor(() => expect(isPluginPending('git')).toBe(false));
     expect(quickDiff()).toBeDefined();
-    expect(allPlugins().find((p) => p.id === 'git')?.overlays?.length).toBeGreaterThan(0);
+    // The plugin itself, not its stub (which takes no messages).
+    expect(typeof allPlugins().find((p) => p.id === 'git')?.onMessage).toBe('function');
 
     await Promise.all([ensurePluginLoaded('usage'), ensurePluginLoaded('chat')]);
     expect(isPluginPending('usage')).toBe(false);

@@ -2,7 +2,7 @@
 // new or existing workspace. Owns preset loading, verifyEachAllow passphrase
 // confirmation, untouched-save safety, and post-save commit error reporting.
 import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
-import { Picker, type PickerItem } from '../../components/Picker';
+import { Dropdown, type DropdownItem } from '../../ui';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
 import type { WorkspaceDialogSectionProps } from '../api';
@@ -52,8 +52,8 @@ export function VaultWorkspaceSection({ m, workspaceId, viewOnly, onStateChange,
   const valid = !(needPassphrase && !passphrase);
   const shouldCommit = showPresets && canEditPresets && (edit ? presetsTouched && presetsChanged : pickedPresets.length > 0);
 
-  const presetItems: PickerItem[] = useMemo(() => {
-    const items: PickerItem[] = presets.map((p) => {
+  const presetItems: DropdownItem[] = useMemo(() => {
+    const items: DropdownItem[] = presets.map((p) => {
       const summary = resolvePresetSummary(p, variables);
       return {
         value: p.id,
@@ -93,7 +93,7 @@ export function VaultWorkspaceSection({ m, workspaceId, viewOnly, onStateChange,
   return (
     <div className="vault-workspace-presets">
       <span>{t('vault.workspace.presets')}</span>
-      <Picker
+      <Dropdown
         multiple
         disabled={!canEditPresets}
         aria-label={t('vault.workspace.presets')}

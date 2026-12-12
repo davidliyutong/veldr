@@ -86,6 +86,8 @@ interface AiStore {
     anchor?: OverlayAnchor;
   }): void;
   setTranslateLanguage(lang: string): void;
+  /** Asks again for the result shown (a new answer of the same request). */
+  regenerateOverlay(): void;
   cancelOverlay(): void;
   closeOverlay(): void;
 }
@@ -259,6 +261,11 @@ export const useAi = create<AiStore>((set, get) => ({
     const cur = get().overlay;
     if (!cur || cur.task !== 'translate') return;
     runOverlay({ ...cur, targetLanguage: lang });
+  },
+
+  regenerateOverlay() {
+    const cur = get().overlay;
+    if (cur) runOverlay(cur);
   },
 
   cancelOverlay() {

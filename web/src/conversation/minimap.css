@@ -41,12 +41,12 @@
   pointer-events: auto;
 }
 @media (hover: hover) {
-  .conv-minimap-earlier:hover:not(:disabled) {
+  .conv-minimap-earlier:hover:not([aria-disabled='true']) {
     background: var(--bg-3);
     color: var(--fg);
   }
 }
-.conv-minimap-earlier:disabled {
+.conv-minimap-earlier[aria-disabled='true'] {
   cursor: default;
   opacity: 0.5;
 }

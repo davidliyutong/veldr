@@ -24,6 +24,8 @@ import {
 } from '../plugins/databases/RowsGrid';
 import { isMac } from '../keys';
 import { DatabasePane } from '../plugins/databases/DatabasePane';
+import { chipsShown, FilterBar } from '../plugins/databases/FilterBar';
+import { TOOLTIP_TIMING } from '../ui';
 import {
   DatabaseError,
   databasesApi,
@@ -404,11 +406,19 @@ describe('DatabasePane UI', () => {
     });
     await flush();
 
-    // The conflict shows in the dialog, which stays open.
-    const alert = document.querySelector('.db-row-dialog .db-conflict');
-    expect(alert).not.toBeNull();
-    expect(alert?.textContent).toContain(t('databases.conflict.title'));
-    expect(alert?.textContent).toContain('Alice Remote');
+    // The conflict shows in the dialog, which stays open: the kit's one-line
+    // notice (an alert) with Reload, and the row as it is now under it.
+    const conflict = document.querySelector('.db-row-dialog .db-conflict')!;
+    const notice = conflict.querySelector('.ui-notice[data-notice="conflict"]')!;
+    expect(notice.getAttribute('role')).toBe('alert');
+    expect(notice.textContent).toContain(t('databases.conflict.modified'));
+    expect(notice.querySelector('button[data-action="reload"]')?.textContent).toBe(t('databases.conflict.reload'));
+    expect(notice.querySelector(`button[aria-label="${t('databases.conflict.dismiss')}"]`)).not.toBeNull();
+    expect(conflict.querySelector('.db-conflict-values')?.textContent).toContain('Alice Remote');
+    // Dismissed, it goes; the dialog and the edit stay.
+    await act(async () => notice.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.conflict.dismiss')}"]`)!.click());
+    expect(document.querySelector('.db-row-dialog .db-conflict')).toBeNull();
+    expect(document.querySelector<HTMLInputElement>('#db-field-name')?.value).toBe('Alice Local');
 
     // Selecting connection updates layout with connId only.
     const connBtn = host.querySelector<HTMLElement>('.db-conn-row')!;
@@ -732,6 +742,118 @@ describe('DatabasePane navigation and editing', () => {
     vi.unstubAllGlobals();
   });
 
+  it('puts the table and its actions in the pane’s header: the sidebar, Add Row, Refresh, Disconnect', async () => {
+    stubHub();
+    await render();
+    // Under no header (as here) they are the pane's own line.
+    const bar = host.querySelector<HTMLElement>('[data-pane-bar]')!;
+    expect(bar.querySelector('.db-title')?.textContent).toBe('public.users');
+    expect(
+      [...bar.querySelectorAll<HTMLElement>('[data-action]')]
+        .filter((b) => b.closest('.ui-action-measure') === null)
+        .map((b) => b.dataset.action),
+    ).toEqual(['databases.sidebar', 'databases.addRow', 'databases.refresh', 'databases.disconnect']);
+    expect(host.querySelector('.db-toolbar')).toBeNull();
+  });
+
+  it('keeps its filters on one line, the ones that do not fit behind “+N conditions”, whose menu removes them', async () => {
+    // What fits: all when they do, else as many as leave room for "+N".
+    expect(chipsShown([50, 50, 50], 200, 40, 4)).toBe(3);
+    expect(chipsShown([50, 50, 50], 150, 40, 4)).toBe(1);
+    expect(chipsShown([200], 100, 40, 4)).toBe(0);
+
+    const filters = ['a', 'b', 'c', 'd'].map((v) => ({ column: 'name', op: 'eq' as const, value: v }));
+    const removed: number[] = [];
+    let cleared = 0;
+    // Each chip 60 px wide, "+N" 40, in a place 150 px wide: one chip, then "+3".
+    const rect = (w: number) => ({ width: w, height: 20, top: 0, left: 0, right: w, bottom: 20, x: 0, y: 0, toJSON: () => ({}) });
+    const original = HTMLElement.prototype.getBoundingClientRect;
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains('db-chips')) return rect(150) as DOMRect;
+      if (this.dataset.chip !== undefined) return rect(60) as DOMRect;
+      if (this.dataset.chipMore !== undefined) return rect(40) as DOMRect;
+      return original.call(this);
+    });
+    await act(async () =>
+      root.render(
+        createElement(FilterBar, {
+          columns,
+          engine: 'postgres',
+          filters,
+          onAdd: () => {},
+          onRemove: (i: number) => removed.push(i),
+          onClear: () => cleared++,
+        }),
+      ),
+    );
+    const chips = () => [...host.querySelectorAll('.db-chips > [role="listitem"]')].map((c) => c.textContent);
+    expect(chips()).toEqual([expect.stringContaining('a')]);
+    const more = host.querySelector<HTMLButtonElement>('[data-filters-more]')!;
+    expect(more.textContent).toBe(t('databases.filter.more', { n: 3 }));
+    await act(async () => more.click());
+    const entries = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    expect(entries.map((e) => e.label)).toEqual([
+      t('databases.filter.removeNamed', { filter: 'name = b' }),
+      t('databases.filter.removeNamed', { filter: 'name = c' }),
+      t('databases.filter.removeNamed', { filter: 'name = d' }),
+      t('databases.filter.clear'),
+    ]);
+    await act(async () => entries[1].run!());
+    await act(async () => entries[3].run!());
+    expect(removed).toEqual([2]);
+    expect(cleared).toBe(1);
+    useMenu.setState({ menu: undefined });
+  });
+
+  it('says which fields of a new connection must be filled when it is saved without them, and saves nothing', async () => {
+    const calls = stubHub();
+    await render('');
+    await act(async () => host.querySelector<HTMLButtonElement>('.empty-note button')!.click());
+    const form = document.querySelector<HTMLFormElement>('.db-conn-form')!;
+    // The port is the kit's number field, the engine's own to start with.
+    expect(form.querySelector<HTMLInputElement>(`input[aria-label="${t('databases.field.port')}"]`)?.value).toBe('5432');
+    // The host is filled for a start; emptied and left, it says so at once.
+    const host_ = [...form.querySelectorAll<HTMLInputElement>('input[aria-required="true"]')][1]!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(host_, '');
+      host_.dispatchEvent(new Event('input', { bubbles: true }));
+      host_.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    });
+    expect([...form.querySelectorAll('.db-field-error')].map((e) => e.textContent)).toEqual([t('ui.valid.required')]);
+    // Saved with the name empty too: both say so, the first takes the keyboard, nothing is sent.
+    await act(async () => void form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    expect([...form.querySelectorAll('.db-field-error')].map((e) => e.textContent)).toEqual([
+      t('ui.valid.required'),
+      t('ui.valid.required'),
+    ]);
+    expect(form.querySelector('input[aria-invalid="true"]')).toBe(document.activeElement);
+    expect(calls.filter((c) => c.method === 'POST')).toEqual([]);
+    // The switches are a column, each the kit's.
+    expect([...form.querySelectorAll('.db-switches [role="switch"]')].length).toBe(2);
+  });
+
+  it('shows a value cut by its column whole in its hint, and none for one that fits', async () => {
+    stubHub({ rows: [{ id: 1, name: 'A rather long name that does not fit its column' }] });
+    await render();
+    vi.useFakeTimers();
+    try {
+      const cells = host.querySelectorAll<HTMLElement>('.db-grid tbody .db-cell');
+      // The name's cell is cut, the id's fits.
+      Object.defineProperty(cells[1], 'scrollWidth', { value: 400 });
+      Object.defineProperty(cells[1], 'clientWidth', { value: 100 });
+      const over = (el: Element) =>
+        act(() => void el.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse', pointerId: 1 })));
+      over(cells[0]);
+      act(() => void vi.advanceTimersByTime(TOOLTIP_TIMING.delay));
+      expect(document.querySelector('[role=tooltip]')).toBeNull();
+      over(cells[1]);
+      act(() => void vi.advanceTimersByTime(TOOLTIP_TIMING.delay));
+      expect(document.querySelector('[role=tooltip]')?.textContent).toBe('A rather long name that does not fit its column');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('hides the sidebar and remembers it', async () => {
     stubHub();
     await render();
@@ -823,10 +945,13 @@ describe('DatabasePane navigation and editing', () => {
     await render();
     expect(host.querySelector('.db-grid tbody td.db-td')!.className).toContain('num');
     await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('databases.rows.edit')}"]`)!.click());
-    const toggle = document.querySelector<HTMLButtonElement>(`.db-row-dialog button[aria-label="${t('databases.rows.setNull')}"]`)!;
-    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    // NULL is the kit's switch, named with its column.
+    const toggle = document.querySelector<HTMLButtonElement>(
+      `.db-row-dialog [role="switch"][aria-label="${t('databases.rows.setNullNamed', { column: 'name' })}"]`,
+    )!;
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
     await act(async () => toggle.click());
-    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
     expect(document.querySelector<HTMLInputElement>('#db-field-name')!.disabled).toBe(true);
     await act(async () => {
       document.querySelector('.db-row-editor')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
@@ -1026,7 +1151,7 @@ describe('DatabasePane navigation and editing', () => {
       expect(picked()).toEqual([false, false, true]);
 
       await click(gutter(0), { shiftKey: true });
-      await act(async () => host.querySelector<HTMLButtonElement>('.db-selection button.danger')!.click());
+      await act(async () => host.querySelector<HTMLButtonElement>('.db-selection [data-action="databases.rows.delete"]')!.click());
       const ask = useDialog.getState().current;
       expect(ask).toMatchObject({
         kind: 'confirm',

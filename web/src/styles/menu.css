@@ -1,7 +1,7 @@
 /* ---------- context menu ---------- */
 .context-menu {
   position: fixed;
-  z-index: 90;
+  z-index: var(--ds-layer-popover);
   /* Its own width also near the window's right edge, where it is measured
      before being moved inside. */
   width: max-content;
@@ -88,6 +88,13 @@
   color: var(--fg-mute);
   cursor: default;
 }
+/* A disabled item the pointer or the keyboard is on, which says why it
+   cannot run under its label (MenuItem.disabledReason): marked, never as
+   an item that runs. */
+.context-item.disabled.sel {
+  background: var(--bg-2);
+  color: var(--fg-mute);
+}
 .context-icon {
   display: inline-flex;
   width: 1.15em;
@@ -130,18 +137,16 @@
 .context-item.hold[data-holding]::before {
   animation: ui-hold-fill var(--hold-ms, 700ms) linear forwards;
 }
-@media (prefers-reduced-motion: reduce) {
-  .context-item.hold[data-holding]::before {
-    animation-timing-function: steps(3, jump-end);
-  }
-  /* The countdown (ui.css ui-hold-count) at the item's end. */
-  .context-item.hold[data-holding]::after {
-    content: counter(hold-left);
-    counter-reset: hold-left var(--hold-left);
-    margin-left: 8px;
-    font-variant-numeric: tabular-nums;
-    animation: ui-hold-count var(--hold-ms, 700ms) steps(3, jump-end) forwards;
-  }
+:root[data-motion='reduced'] .context-item.hold[data-holding]::before {
+  animation-timing-function: steps(3, jump-end);
+}
+/* The countdown (ui.css ui-hold-count) at the item's end. */
+:root[data-motion='reduced'] .context-item.hold[data-holding]::after {
+  content: counter(hold-left);
+  counter-reset: hold-left var(--hold-left);
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+  animation: ui-hold-count var(--hold-ms, 700ms) steps(3, jump-end) forwards;
 }
 .context-chevron {
   display: inline-flex;

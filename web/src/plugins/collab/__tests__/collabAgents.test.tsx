@@ -248,6 +248,26 @@ describe('the Agents and Activity tabs', () => {
     expect(row('chat_1').querySelector('[data-state]')?.textContent).toBe('Waiting for you');
     // A session whose chat is gone offers only to be removed.
     expect([...row('chat_2').querySelectorAll('[data-action]')].map((b) => (b as HTMLElement).dataset.action)).toEqual(['end', 'settings']);
+    // The card at the panel's narrowest width: its name and its badges
+    // flow (the badges together onto the next line when the name leaves
+    // them no room); its buttons are a bar in a row of their own, whose
+    // width is the bar's flex basis (in the card's column of lines that
+    // basis would be its height); Permissions keeps its text, never an
+    // icon alone.
+    const head = row('chat_1').querySelector('.collab-flow-head')!;
+    expect(head.classList.contains('ui-flow')).toBe(true);
+    expect(head.querySelector('.collab-item-name .collab-row-title')?.textContent).toBe('Reviewer');
+    expect(head.querySelector('.collab-badges [data-state]')).not.toBeNull();
+    const bar = row('chat_1').querySelector<HTMLElement>('.ui-action-bar')!;
+    expect(bar.parentElement!.classList.contains('collab-item-actions')).toBe(true);
+    expect(bar.parentElement!.parentElement).toBe(row('chat_1'));
+    expect(row('chat_1').querySelector('[data-action="settings"] svg')).toBeNull();
+    // Its settings, each a line that puts the control under its name when
+    // the line has no room for both.
+    await act(async () => row('chat_1').querySelector<HTMLButtonElement>('[data-action="settings"]')!.click());
+    const settings = [...row('chat_1').querySelectorAll('.collab-setting')];
+    expect(settings).toHaveLength(3);
+    expect(settings.every((s) => s.classList.contains('ui-flow'))).toBe(true);
   });
 
   it('shows, stops, deletes (after asking) and removes agents', async () => {
@@ -281,18 +301,16 @@ describe('the Agents and Activity tabs', () => {
       act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
     // A plain click selects nothing; jsdom is no Mac, so Ctrl toggles.
     await click(row('lead'));
-    expect(host.querySelectorAll('.collab-row.picked')).toHaveLength(0);
+    expect(host.querySelectorAll('[role="row"][aria-selected="true"]')).toHaveLength(0);
     await click(row('lead'), { ctrlKey: true });
     await click(row('chat_2'), { shiftKey: true });
-    expect([...host.querySelectorAll<HTMLElement>('.collab-row.picked')].map((r) => r.dataset.session)).toEqual([
-      'lead',
-      'chat_1',
-      'chat_2',
-    ]);
+    expect(
+      [...host.querySelectorAll<HTMLElement>('[role="row"][aria-selected="true"] [data-session]')].map((r) => r.dataset.session),
+    ).toEqual(['lead', 'chat_1', 'chat_2']);
     expect(host.querySelector('.ui-selection-bar')?.textContent).toContain('3 selected');
     // A row's own button is not a selection click.
     await click(row('chat_1').querySelector('[data-action="settings"]')!, { ctrlKey: true });
-    expect(host.querySelectorAll('.collab-row.picked')).toHaveLength(3);
+    expect(host.querySelectorAll('[role="row"][aria-selected="true"]')).toHaveLength(3);
     // Delete: the ones with a chat to delete (one here), asked once.
     const before = calls.length;
     await act(async () => void row('lead').dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true })));
@@ -300,7 +318,7 @@ describe('the Agents and Activity tabs', () => {
     expect(calls.slice(before)).toEqual([{ url: '/api/m/gpu/p/chat/chat?chat=chat_1', method: 'DELETE' }]);
     // Escape clears the selection.
     await act(async () => void row('lead').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
-    expect(host.querySelectorAll('.collab-row.picked')).toHaveLength(0);
+    expect(host.querySelectorAll('[role="row"][aria-selected="true"]')).toHaveLength(0);
   });
 
   it('lists what agents did, the latest first, filtered by agent', async () => {

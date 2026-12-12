@@ -13,6 +13,7 @@ import {
   APPEARANCE_KEY,
   BACKDROP,
   applyAppearance,
+  applySystemAccess,
   DEFAULT_APPEARANCE,
   readAppearance,
   resolveTheme,
@@ -131,6 +132,46 @@ describe('the theme on the page', () => {
       expect(listeners.size).toBe(0);
     } finally {
       window.matchMedia = original;
+      delete document.documentElement.dataset.contrast;
+      delete document.documentElement.dataset.motion;
+    }
+  });
+
+  it('follows the system’s increased contrast and reduced motion, which the tokens key on', () => {
+    const queries = new Map<string, { matches: boolean; listeners: Set<() => void> }>();
+    const original = window.matchMedia;
+    window.matchMedia = ((q: string) => {
+      const entry = queries.get(q) ?? { matches: false, listeners: new Set<() => void>() };
+      queries.set(q, entry);
+      return {
+        get matches() {
+          return entry.matches;
+        },
+        addEventListener: (_: string, fn: () => void) => entry.listeners.add(fn),
+        removeEventListener: (_: string, fn: () => void) => entry.listeners.delete(fn),
+      };
+    }) as unknown as typeof window.matchMedia;
+    const root = document.documentElement;
+    try {
+      const stop = startAppearance();
+      expect(root.dataset.contrast).toBeUndefined();
+      expect(root.dataset.motion).toBeUndefined();
+      for (const q of ['(prefers-contrast: more)', '(prefers-reduced-motion: reduce)']) {
+        const entry = queries.get(q)!;
+        entry.matches = true;
+        for (const fn of entry.listeners) fn();
+      }
+      expect(root.dataset.contrast).toBe('high');
+      expect(root.dataset.motion).toBe('reduced');
+      applySystemAccess(false, false);
+      expect(root.dataset.contrast).toBeUndefined();
+      expect(root.dataset.motion).toBeUndefined();
+      stop();
+      expect([...queries.values()].every((e) => e.listeners.size === 0)).toBe(true);
+    } finally {
+      window.matchMedia = original;
+      delete root.dataset.contrast;
+      delete root.dataset.motion;
     }
   });
 });

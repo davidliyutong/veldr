@@ -11,9 +11,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
-vi.mock('../components/Picker', () => ({ pick: vi.fn() }));
+vi.mock('../ui/Dropdown', async (original) => ({ ...(await original<typeof import('../ui/Dropdown')>()), pick: vi.fn() }));
 
-import { pick } from '../components/Picker';
+import { pick } from '../ui/Dropdown';
 import { comboCodes, formatCombo, parseCombo, PRESETS, recentCombos, rememberCombo } from '../plugins/gui/combos';
 import { announceCollapsed, announceShown, onCollapsed } from '../plugins/gui/collapsed';
 import { GuiKeyboard } from '../plugins/gui/GuiKeyboard';
@@ -21,7 +21,8 @@ import { GuiToolbar } from '../plugins/gui/GuiToolbar';
 import type { GuiSession } from '../plugins/gui/session';
 import { guiKey, useGui, type GuiState } from '../plugins/gui/state';
 import { xKeycode } from '../plugins/gui/keycodes';
-import { setLocale } from '../i18n';
+import { setLocale, t } from '../i18n';
+import { tooltipText } from './tooltipText';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -155,13 +156,18 @@ describe('the toolbar', () => {
 
   it('keys and the keyboard are off for a viewer; Collapse is not, once connected', () => {
     const { s, raw } = fakeSession();
+    // The kit's icon buttons: off with why in their hints (aria-disabled, still focusable).
+    const off = (b: HTMLButtonElement) => b.getAttribute('aria-disabled') === 'true';
     let host = render(createElement(GuiToolbar, { ...props(undefined), input: false }));
-    expect(button(host, 'Collapse').disabled).toBe(true);
+    expect(off(button(host, 'Collapse'))).toBe(true);
     act(() => root!.unmount());
     host = render(createElement(GuiToolbar, { ...props(s), input: false }));
-    expect(button(host, 'Send keys').disabled).toBe(true);
-    expect(button(host, 'Virtual keyboard').disabled).toBe(true);
-    expect(button(host, 'Collapse').disabled).toBe(false);
+    expect(off(button(host, 'Send keys'))).toBe(true);
+    expect(tooltipText(button(host, 'Send keys'))).toContain(t('gui.toolbar.viewOnly'));
+    expect(off(button(host, 'Virtual keyboard'))).toBe(true);
+    expect(off(button(host, 'Collapse'))).toBe(false);
+    // Collapse says what it does at length.
+    expect(tooltipText(button(host, 'Collapse'))).toBe(t('gui.collapse.desc'));
     act(() => button(host, 'Collapse').click());
     expect(raw.collapse).toHaveBeenCalledOnce();
   });

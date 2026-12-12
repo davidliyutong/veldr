@@ -1,13 +1,15 @@
-// The Git panel in the right sidebar, as VS Code's Source Control view:
-// the repository of the focused pane's directory (a picker when
-// repositories are nested), its branch with ahead/behind and fetch, pull
-// and push, a commit message box (Cmd/Ctrl+Enter commits; amend), the
-// groups Merge Changes, Staged Changes, Changes (and Untracked Changes
-// when shown apart) as collapsible sections, as a list or a tree of
-// folders, whose rows behave as the file explorer's (selection, keys,
-// context menu, file icons, the Git marks' colors); the stashes; the
-// history of every commit is docked at the bottom (History.tsx), as VS
-// Code's Source Control Graph.
+// The Git panel, as VS Code's Source Control view in four views (docs/
+// features/31-git.md), each a tab or a section of its own stacked with the
+// tabs (the kit's PanelViews): Changes (the commit box, then the groups
+// Merge Changes, Staged Changes, Changes and Untracked Changes when shown
+// apart, as collapsible sections, as a list or a tree of folders, whose rows
+// behave as the file explorer's: selection and its mode, keys, context
+// menu, file icons, the Git marks' colors), History (every commit, in the
+// kit's Table, as VS Code's Source Control Graph), Stashes and Remotes.
+// What it shows, in its header's scope row: the repository of the focused
+// pane's directory (or one pinned) and its branch, with ahead and behind;
+// fetch, pull and push are in its "⋯". Each view says its own part of a
+// header (Select, New, its actions); the panel's part is the same for all.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
@@ -17,7 +19,7 @@ import {
   Check,
   ChevronsDownUp,
   CloudUpload,
-  Ellipsis,
+  FileDiff,
   FileText,
   FolderGit2,
   GitBranch,
@@ -31,9 +33,12 @@ import {
   Undo2,
 } from 'lucide-react';
 import { useStore } from '../../state/store';
+import { usePanelScope } from '../../state/panelScope';
 import { useGitAiHooks } from './aiHooks';
 import { useTerms } from '../../state/terms';
-import { openMenu, type MenuEntry } from '../../contextMenu';
+import { openMenu, type MenuEntry, type MenuItem } from '../../contextMenu';
+import { commandItem, commandsFor } from '../../commandItem';
+import { runCommand } from '../../keymap';
 import { confirmDialog } from '../../dialog';
 import { isMac } from '../../keys';
 import { isDeleteKey } from '../../rowKeys';
@@ -42,7 +47,9 @@ import { setSetting, settingValue, useSettings } from '../../settings';
 import { confirmOrStopAsking } from '../../askAgain';
 import { startVisiblePolling } from '../../lib/scheduler';
 import { useSize } from '../../lib/sizes';
+import { usePersistentState } from '../../lib/persistentState';
 import { revealTop, useScrollView, visibleRange } from '../../lib/windowed';
+import type { ObjectRef } from '../../objects';
 import {
   Section,
   TreeRow,
@@ -62,22 +69,47 @@ import {
   type Selection,
 } from '../../components/tree';
 import { FileIcon } from '../../fileIcons';
-import { Picker } from '../../components/Picker';
+import { findFiles } from '../../mentions/files';
+import { useMentionField } from '../../mentions/useMentions';
 import { confirmForcePush, confirmSync, fetchFrom, pickBranch, pickBranchToDelete, pullFrom, pushTo, repoItems } from './pickers';
 import { actions, current, paneDirectory } from '../../actions';
 import { recentSpots } from '../../paneHistory';
 import * as L from '../../term/layout';
 import { FileExplorerService, FileOpenerService, resolveService, serviceRegistry } from '../platform';
-import { gitApi, type StatusFile, type WorktreeInfo } from './api';
+import { pluginMenuEntries } from '../registry';
+import { gitApi, type Stash, type StatusFile, type WorktreeInfo } from './api';
 import { folderOf, leafName, letterColor, letterMark } from './shared';
-import { baseName, createBranch, discard, join, openGraph, openStatusDiff, renameBranch, short, stashPush } from './ops';
+import { baseName, discard, join, openGraph, openStatusDiff, short } from './ops';
+import { showRepo } from './shownRepo';
 import { fileEntries } from './fileMenu';
 import { History } from './History';
 import { changed, forgetRepos, repoKey, runGit, useGit, useRepo, useReposOf, type RepoState } from './state';
-import { lastShown, panelMemory, pickedRepo, useKept } from './memory';
+import { lastShown, panelMemory, useKept } from './memory';
 import { Remotes } from './Remotes';
-import { Stashes } from './Stashes';
-import { Badge, EmptyState, ErrorState, LoadingState, Marquee, PanelActions, Spinner, useMarquee } from '../../ui';
+import { Stashes, useStashes } from './Stashes';
+import {
+  Badge,
+  disabledTriggerProps,
+  EmptyState,
+  ErrorState,
+  IconButton,
+  LoadingState,
+  Marquee,
+  NoticeBar,
+  PanelViews,
+  PlaceholderRows,
+  ScopeSelector,
+  SelectionBar,
+  Spinner,
+  Tooltip,
+  useMarquee,
+  usePanelHeader,
+  useSelectionMode,
+  type ActionBarItem,
+  type DisabledReason,
+  type PanelHeaderConfig,
+  type PanelView,
+} from '../../ui';
 import './git.css';
 
 export type Group = 'merge' | 'staged' | 'changes' | 'untracked';
@@ -285,9 +317,26 @@ export function gitRecentDir(): string | undefined {
   return explorer ? explorer.recentDirectory() : fallbackRecentDirectory();
 }
 
+/** The panel's view of a repository: its tab, kept in this browser. */
+export type GitTab = 'changes' | 'history' | 'stashes' | 'remotes';
+export const GIT_TAB_KEY = 'git.panelTab';
+const TABS: readonly GitTab[] = ['changes', 'history', 'stashes', 'remotes'];
+
+/** The names of the commands on changes that the files' entries of a
+ * change's menu also have, one change and several. */
+const CHANGE_LABELS: Record<string, [MessageKey, MessageKey]> = {
+  'agent.handTo': ['git.change.handTo', 'git.change.handToMany'],
+  'basket.add': ['git.change.addToBasket', 'git.change.addToBasketMany'],
+};
 export function GitPanel() {
-  const m = useStore((s) => s.machineId);
-  const home = useStore((s) => (s.machineId ? s.machines[s.machineId]?.info?.home : undefined));
+  // What it shows (docs/features/31-git.md): the repository of the pane it
+  // follows (the focused pane's directory, on the machine shown), or the
+  // one pinned in its header's scope row.
+  const scope = usePanelScope('git');
+  const shownMachine = useStore((s) => s.machineId) ?? undefined;
+  // The machine followed: the pane's.
+  const fm = scope.followed.m ?? undefined;
+  const followHome = useStore((s) => (fm ? s.machines[fm]?.info?.home : undefined));
   // Warm lazy FileExplorerService when GitPanel mounts so file menus and
   // followedDir work even when the user opens Git before Files.
   useEffect(() => {
@@ -295,7 +344,9 @@ export function GitPanel() {
   }, []);
   const paneDir = useTerms(gitFollowedDir);
   const paneDir2 = useStore(gitFollowedDir);
-  const dir = paneDir ?? paneDir2;
+  // The panes followed are the machine shown's.
+  const followsShown = fm === shownMachine;
+  const dir = followsShown ? (paneDir ?? paneDir2) : undefined;
   // The workspace selected is in the layout (the machine shown, m, in the
   // UI's store).
   const place = useTerms(placeOf);
@@ -307,16 +358,16 @@ export function GitPanel() {
     if (dir) setLastDir({ place, dir });
   }, [dir, place]);
   const kept = lastDir?.place === place ? lastDir.dir : undefined;
-  const shownDir = dir ?? kept ?? gitRecentDir() ?? home;
-  const { roots, error } = useShownRepos(m ?? undefined, place, shownDir);
+  const shownDir = followsShown ? (dir ?? kept ?? gitRecentDir() ?? followHome) : followHome;
+  const { roots, error } = useShownRepos(fm, followsShown ? place : '', shownDir);
   const reposMap = useGit((s) => s.repos);
   const { allRoots, worktreesMap } = useMemo(() => {
-    if (!m || !roots?.length) return { allRoots: roots, worktreesMap: {} as Record<string, WorktreeInfo> };
+    if (!fm || !roots?.length) return { allRoots: roots, worktreesMap: {} as Record<string, WorktreeInfo> };
     const seen = new Set(roots);
     const out = [...roots];
     const wts: Record<string, WorktreeInfo> = {};
     const collect = (r: string) => {
-      const info = reposMap[repoKey(m, r)]?.info;
+      const info = reposMap[repoKey(fm, r)]?.info;
       for (const n of info?.nested ?? []) {
         if (!seen.has(n)) {
           seen.add(n);
@@ -336,67 +387,93 @@ export function GitPanel() {
     // Also inspect worktrees reported by the currently selected repo (e.g. a nested repo with sibling worktrees).
     for (let i = roots.length; i < out.length; i++) collect(out[i]);
     return { allRoots: out, worktreesMap: wts };
-  }, [m, roots, reposMap]);
+  }, [fm, roots, reposMap]);
   // A repository whose search for nested ones stopped at its bounds.
-  const cutShort = m ? roots?.map((r) => reposMap[repoKey(m, r)]?.info).find((i) => i?.nestedTruncated) : undefined;
-  const pickKey = m && allRoots?.length ? `${m}\u0000${allRoots[0]}` : '';
-  const [, pickedAgain] = useState(0);
-  const picked = pickedRepo.get(pickKey);
-  const setPicked = (r: string) => {
-    pickedRepo.set(pickKey, r);
-    pickedAgain((n) => n + 1);
+  const cutShort = fm ? roots?.map((r) => reposMap[repoKey(fm, r)]?.info).find((i) => i?.nestedTruncated) : undefined;
+  // Pinned: that repository, on its machine; following: the innermost of
+  // the directory followed.
+  const pinned = scope.following ? undefined : scope.pinned;
+  const pinnedRepo = pinned?.repo;
+  const m = pinnedRepo ? pinned!.m : fm;
+  const followedRoot = allRoots?.[0];
+  const root = pinnedRepo ?? followedRoot;
+  const st = useRepo(m, root);
+  const machineLabel = useStore((s) => (pinned && pinned.m !== fm ? s.machines[pinned.m]?.label : undefined));
+  // The repositories it may be pinned to: the one followed with those
+  // nested in it and its worktrees, and the one pinned.
+  const options = useMemo(() => {
+    const items = repoItems(allRoots ?? [], {
+      kinds: fm ? Object.assign({}, ...(allRoots ?? []).map((r) => reposMap[repoKey(fm, r)]?.info?.nestedKinds)) : undefined,
+      worktrees: Object.keys(worktreesMap).length ? worktreesMap : undefined,
+      info: (r) => (fm ? reposMap[repoKey(fm, r)]?.info : undefined),
+      home: followHome,
+    });
+    if (pinnedRepo && !(m === fm && items.some((i) => i.value === pinnedRepo)))
+      items.push({
+        value: pinnedRepo,
+        label: baseName(pinnedRepo),
+        description: [machineLabel, pinnedRepo].filter(Boolean).join(' · '),
+        clipStart: true,
+        icon: <FolderGit2 />,
+      });
+    return items;
+  }, [allRoots, fm, m, reposMap, worktreesMap, followHome, pinnedRepo, machineLabel]);
+  /** Pins the repository repo (of the machine it is listed for), or
+   * follows again. */
+  const pin = (repo: string | undefined) => {
+    if (!repo) return scope.pin(undefined);
+    const on = repo === pinnedRepo && pinned ? pinned.m : (fm ?? m);
+    if (on) scope.pin({ m: on, repo });
   };
-  const root = allRoots && allRoots.length ? (picked && allRoots.includes(picked) ? picked : allRoots[0]) : undefined;
-  const st = useRepo(m ?? undefined, root);
+  // A repository nested in the one shown: opened (pinned) from its row.
+  const nested = m && root ? reposMap[repoKey(m, root)]?.info?.nested : undefined;
+  const openable = useMemo(() => [...new Set([...(m === fm ? (allRoots ?? []) : []), ...(nested ?? [])])], [m, fm, allRoots, nested]);
+  const repoScope = (
+    <ScopeSelector<string> options={options} pinned={pinnedRepo} followed={followedRoot} label={t('git.repository')} onChange={pin} />
+  );
 
-  if (!m) return <EmptyState>{t('git.noMachine')}</EmptyState>;
-  if (allRoots === undefined) return <LoadingState>{t('git.loading')}</LoadingState>;
-  if (!root && error) return <ErrorState onRetry={forgetRepos}>{error}</ErrorState>;
+  if (!m) return <GitState repoScope={repoScope}>{<EmptyState>{t('git.noMachine')}</EmptyState>}</GitState>;
+  if (!pinnedRepo && allRoots === undefined)
+    return <GitState repoScope={repoScope}>{<LoadingState>{t('git.loading')}</LoadingState>}</GitState>;
+  if (!root && error)
+    return (
+      <GitState repoScope={repoScope}>
+        <ErrorState onRetry={forgetRepos}>{error}</ErrorState>
+      </GitState>
+    );
   if (!root)
     return (
-      <EmptyState
-        icon={<FolderGit2 />}
-        action={
-          <button className="btn git-look-again" onClick={forgetRepos}>
-            <RefreshCw /> {t('git.refresh')}
-          </button>
-        }
-      >
-        {t('git.noRepo')}
-        {shownDir && <div className="git-dir ellipsis">{shownDir}</div>}
-      </EmptyState>
+      <GitState repoScope={repoScope}>
+        <EmptyState icon={<FolderGit2 />} action={{ label: t('git.refresh'), onPress: forgetRepos, 'data-look-again': '' }}>
+          {t('git.noRepo')}
+          {shownDir && <div className="git-dir ellipsis">{shownDir}</div>}
+        </EmptyState>
+      </GitState>
     );
+  // Its own state (the amend box, the history, the stashes) per repository.
   return (
-    <div className="git-panel">
-      {allRoots.length > 1 && (
-        <Picker
-          className="git-repo-pick"
-          aria-label={t('git.repository')}
-          label={t('git.repository')}
-          items={repoItems(allRoots, {
-            kinds: Object.assign({}, ...allRoots.map((r) => reposMap[repoKey(m, r)]?.info?.nestedKinds)),
-            worktrees: Object.keys(worktreesMap).length ? worktreesMap : undefined,
-            info: (r) => reposMap[repoKey(m, r)]?.info,
-            home,
-          })}
-          value={root}
-          keepOrder
-          onChange={setPicked}
-        />
-      )}
-      {cutShort && <div className="git-cut muted small">{t('git.reposTruncated', { n: cutShort.nested?.length ?? 0 })}</div>}
-      {/* Its own state (the amend box, the history, the stashes) per repository. */}
-      <RepoView
-        key={`${m}\u0000${root}`}
-        m={m}
-        root={root}
-        st={st}
-        allRoots={allRoots}
-        worktrees={worktreesMap}
-        onOpenRepo={allRoots.length > 1 ? setPicked : undefined}
-      />
-    </div>
+    <RepoView
+      key={`${m}\u0000${root}`}
+      m={m}
+      root={root}
+      st={st}
+      allRoots={openable}
+      worktrees={worktreesMap}
+      onOpenRepo={(r) => scope.pin({ m, repo: r })}
+      repoScope={repoScope}
+      cutShort={cutShort ? (cutShort.nested?.length ?? 0) : undefined}
+    />
   );
+}
+
+/** The panel without a repository to show: why, under its header with the
+ * scope row (where one can be pinned) and Refresh. */
+function GitState({ repoScope, children }: { repoScope: ReactNode; children: ReactNode }) {
+  usePanelHeader({
+    scope: <div className="git-scope">{repoScope}</div>,
+    menu: () => [{ label: t('git.refresh'), icon: <RefreshCw />, run: forgetRepos }],
+  });
+  return <div className="git-panel">{children}</div>;
 }
 
 const GROUP_TITLE: Record<Group, MessageKey> = {
@@ -427,16 +504,355 @@ function RepoView({
   allRoots,
   worktrees,
   onOpenRepo,
+  repoScope,
+  cutShort,
 }: {
   m: string;
   root: string;
   st?: RepoState;
+  /** The repositories a row (a submodule's, a nested one's) opens. */
   allRoots?: readonly string[];
   worktrees?: Readonly<Record<string, WorktreeInfo>>;
   onOpenRepo?(repo: string): void;
+  /** The repository's scope selector, first in the header's scope row. */
+  repoScope: ReactNode;
+  /** How many nested repositories were found when their search stopped
+   * at its bounds. */
+  cutShort?: number;
+}) {
+  const viewOnly = useStore((s) => s.viewOnly);
+  const panelEl = useRef<HTMLDivElement>(null);
+  // The repository the Git commands act on from the palette while this
+  // panel is the one used last (shownRepo.ts).
+  const shownRepo = useRef<ReturnType<typeof showRepo>>(undefined);
+  useEffect(() => {
+    const s = showRepo({ kind: 'repo', m, repo: root });
+    shownRepo.current = s;
+    return () => s.end();
+  }, [m, root]);
+  // The tab shown, the same for every repository, in this browser.
+  const [tabValue, setTab] = usePersistentState<string>(GIT_TAB_KEY, 'changes');
+  const tab: GitTab = (TABS as readonly string[]).includes(tabValue) ? (tabValue as GitTab) : 'changes';
+  const separate = useSettings((s) => s.values[UNTRACKED_CHANGES]?.value) === 'separate';
+  const status = st?.status;
+  const info = st?.info;
+  const stashes = useStashes(m, root, st?.refs ?? 0);
+  const groups = useMemo(() => groupFiles(status?.files ?? [], separate), [status, separate]);
+  const changeCount = groups.merge.length + groups.staged.length + groups.changes.length + groups.untracked.length;
+  // The status has the branch (none when detached/unborn); the info only
+  // until the first status.
+  const branch = status ? status.branch : info?.branch;
+  const busy = st?.busy;
+
+  const sync = async () => {
+    if (!status?.upstream || !(await confirmSync('sync', status.upstream))) return;
+    if (status.behind && !(await runGit(m, root, 'pull', {}))) return;
+    if (status.ahead || status.behind) await runGit(m, root, 'push', {});
+  };
+  /** Pull from the upstream, else from a remote's branch chosen. */
+  const pull = async (anchor: Element, rebase = false) => {
+    if (!status?.upstream) return pullFrom(m, root, anchor, info, { branch, rebase });
+    if (await confirmSync('pull', status.upstream)) await runGit(m, root, 'pull', rebase ? { rebase } : {});
+  };
+  /** Push to the upstream, else publish the branch (to a remote chosen
+   * when there are several). */
+  const push = async (anchor: Element, force = false) => {
+    if (!status?.upstream) return branch ? pushTo(m, root, anchor, info, branch) : undefined;
+    // A force push always asks, whatever git.confirmSync says.
+    if (force ? await confirmForcePush(status.upstream) : await confirmSync('push', status.upstream))
+      await runGit(m, root, 'push', force ? { forceWithLease: true } : {});
+  };
+
+  // Fetches every remote now and then while the panel shows the
+  // repository and the page is visible (git.autoFetch, minutes); pauses
+  // completely when hidden and resumes cleanly on visible.
+  const autoFetch = Number(useSettings((s) => s.values[AUTO_FETCH]?.value) ?? 0);
+  const hasRemotes = !!info?.remotes.length;
+  useEffect(() => {
+    if (!(autoFetch > 0) || viewOnly || !hasRemotes) return;
+    const intervalMs = autoFetch * 60_000;
+    return startVisiblePolling(
+      intervalMs,
+      () => {
+        if (useGit.getState().repos[repoKey(m, root)]?.busy) return;
+        return gitApi.run(m, root, 'fetch', { all: true, prune: true }).then(
+          () => changed(m, root),
+          () => undefined,
+        );
+      },
+      { maxBackoffMs: intervalMs, immediate: false, runOnShow: false },
+    );
+  }, [m, root, autoFetch, viewOnly, hasRemotes]);
+
+  const refreshRepo = () => (forgetRepos(), void changed(m, root, { all: true }));
+
+  /** Where what a menu item asks (a remote, a name) opens: at what had the
+   * keyboard when the menu closed (its button), else the panel. */
+  const anchorNow = (): Element => {
+    const at = document.activeElement;
+    return at instanceof HTMLElement && at !== document.body && at.isConnected ? at : (panelEl.current ?? document.body);
+  };
+
+  // ---- the panel's menu: its header's "⋯" and the empty space's ----
+  const ro: DisabledReason | undefined = viewOnly ? 'viewOnly' : undefined;
+  // The repository, as the Git commands take it (objects.ts).
+  const repoRefs: ObjectRef[] = [{ kind: 'repo', m, repo: root }];
+  const repoItem = (id: string, label: MessageKey) => commandItem(id, repoRefs, { label: t(label), anchor: anchorNow });
+  const panelMenu = (): MenuEntry[] => {
+    const remotes = info?.remotes ?? [];
+    const noRemotes: DisabledReason | undefined = remotes.length ? undefined : { text: t('git.reason.noRemotes') };
+    const noUpstream: DisabledReason | undefined = status?.upstream ? undefined : { text: t('git.reason.noUpstream') };
+    const noBranch: DisabledReason | undefined = branch ? undefined : { text: t('git.reason.noBranch') };
+    const item = (label: string, reason: DisabledReason | undefined, run: () => void, o: Partial<MenuItem> = {}): MenuItem => ({
+      label,
+      disabled: reason !== undefined,
+      disabledReason: reason,
+      run,
+      ...o,
+    });
+    return [
+      item(t('git.fetch'), ro ?? noRemotes, () => void runGit(m, root, 'fetch', { all: true, prune: true })),
+      item(t('git.fetchFrom'), ro ?? noRemotes, () => void fetchFrom(m, root, anchorNow(), info)),
+      'sep',
+      item(t('git.pull'), ro ?? noUpstream, () => void pull(anchorNow()), { icon: <ArrowDown /> }),
+      item(t('git.pullRebase'), ro ?? noUpstream, () => void pull(anchorNow(), true)),
+      item(t('git.pullFrom'), ro ?? noRemotes, () => void pullFrom(m, root, anchorNow(), info, { branch })),
+      'sep',
+      item(t('git.push'), ro ?? noUpstream, () => void push(anchorNow()), { icon: <ArrowUp /> }),
+      item(t('git.pushTo'), ro ?? noRemotes ?? noBranch, () => void pushTo(m, root, anchorNow(), info, branch!, true)),
+      item(t('git.forcePush'), ro ?? noUpstream, () => void push(anchorNow(), true), { danger: true }),
+      'sep',
+      // The commands that ask a name (commands.ts), on this repository,
+      // named shorter here, where the panel says Git.
+      repoItem('git.branch.create', 'git.branch.create'),
+      repoItem('git.branch.createNoCheckout', 'git.branch.createStay'),
+      repoItem('git.branch.rename', 'git.branch.rename'),
+      item(t('git.branch.deleteItem'), ro, () => void pickBranchToDelete(m, root, anchorNow(), { current: branch, remotes }), {
+        danger: true,
+      }),
+      repoItem('git.tag.create', 'git.tag.create'),
+      repoItem('git.stash.push', 'git.stash.push'),
+      repoItem('git.stash.pushTracked', 'git.stash.pushTracked'),
+      'sep',
+      { label: t('git.openGraph'), icon: <GitGraph />, run: () => void openGraph(m, root) },
+      { label: t('git.refresh'), icon: <RefreshCw />, run: refreshRepo },
+    ];
+  };
+
+  // ---- the header: what the panel owns whichever view is the tab shown
+  // (its actions folding into the "⋯", New, the scope row); each view says
+  // its own (views below) ----
+  const headerActions: ActionBarItem[] = [];
+  if (busy)
+    headerActions.push({
+      id: 'git.busy',
+      kind: 'custom',
+      label: t('git.running', { action: busy }),
+      priority: 50,
+      render: () => <Spinner className="git-busy" label={t('git.running', { action: busy })} />,
+    });
+  headerActions.push(
+    { id: 'git.graph', label: t('git.openGraph'), icon: GitGraph, priority: 30, inMenu: true, onPress: () => void openGraph(m, root) },
+    { id: 'git.refresh', label: t('git.refresh'), icon: RefreshCw, priority: 0, inMenu: true, onPress: refreshRepo },
+  );
+  const isLinkedWorktree =
+    (!!info?.gitDir && !!info?.commonDir && info.gitDir !== info.commonDir) || (!!worktrees?.[root] && !worktrees[root].main);
+  const mainWorktreePath = Object.values(worktrees ?? {}).find((w) => w.main)?.path;
+  // New: a command on this repository (a branch, the panel's; a stash, the
+  // Stashes view's).
+  const newOf = (id: string, label: MessageKey): NewOne => ({
+    onNew: () => runCommand(id, repoRefs, { anchor: anchorNow() }),
+    newLabel: t(label),
+    newCommand: id,
+    newDisabledReason: ro,
+  });
+  const scope = (
+    <div className="git-scope">
+      {/* The repository's folder: Open in Terminal or VS Code, Copy Path, Reveal… */}
+      <span
+        className="git-scope-repo"
+        onContextMenu={(e) =>
+          openMenu(e, fileEntries(m, { paths: [root], root: root.slice(0, root.lastIndexOf('/')) || '/', dirs: new Set([root]) }))
+        }
+      >
+        {repoScope}
+      </span>
+      <div className="git-branch" data-repo={root}>
+        {isLinkedWorktree && (
+          <Badge
+            title={mainWorktreePath ? t('git.worktree.badgeTitle', { main: baseName(mainWorktreePath) }) : t('git.worktree.badge')}
+            data-worktree=""
+          >
+            <GitFork />
+            {t('git.worktree.badge')}
+          </Badge>
+        )}
+        <Tooltip
+          content={viewOnly ? (branch ?? status?.head) : t('git.pick.title', { branch: branch ?? short(status?.head ?? '') })}
+          disabledReason={ro}
+        >
+          <button
+            type="button"
+            className="git-branch-pick"
+            {...disabledTriggerProps(ro)}
+            onClick={(e) => void pickBranch(m, root, e.currentTarget, { current: branch, remotes: info?.remotes ?? [] })}
+          >
+            <GitBranch aria-hidden />
+            <span className="ellipsis">
+              {branch ?? (status?.head ? t('git.detached', { commit: short(status.head) }) : t('git.noCommits'))}
+            </span>
+          </button>
+        </Tooltip>
+        {status?.upstream ? (
+          <Tooltip content={t('git.syncTitle', { upstream: status.upstream })} disabledReason={ro ?? (busy ? 'running' : undefined)}>
+            <button
+              type="button"
+              className="git-sync"
+              {...disabledTriggerProps(ro ?? (busy ? 'running' : undefined))}
+              onClick={() => void sync()}
+            >
+              <ArrowUpDown aria-hidden />
+              <span>
+                {status.behind}↓ {status.ahead}↑
+              </span>
+            </button>
+          </Tooltip>
+        ) : (
+          branch &&
+          !!info?.remotes.length && (
+            <Tooltip content={t('git.publish')} disabledReason={ro ?? (busy ? 'running' : undefined)}>
+              <button
+                type="button"
+                className="git-sync"
+                {...disabledTriggerProps(ro ?? (busy ? 'running' : undefined))}
+                onClick={(e) => void pushTo(m, root, e.currentTarget, info, branch)}
+              >
+                <CloudUpload aria-hidden />
+                <span>{t('git.publish')}</span>
+              </button>
+            </Tooltip>
+          )
+        )}
+      </div>
+    </div>
+  );
+
+  // The panel's views (docs/features/31-git.md): each a tab, or a section
+  // of its own stacked with the tabs (the kit's PanelViews).
+  const views: PanelView[] = [
+    {
+      id: 'changes',
+      label: t('git.tab.changes'),
+      badge: changeCount || undefined,
+      render: () => (
+        <ChangesView
+          m={m}
+          root={root}
+          st={st}
+          groups={groups}
+          separate={separate}
+          allRoots={allRoots}
+          onOpenRepo={onOpenRepo}
+          panelMenu={panelMenu}
+        />
+      ),
+    },
+    {
+      id: 'history',
+      label: t('git.tab.history'),
+      render: () => <HistoryView m={m} root={root} version={st?.refs ?? 0} branch={branch} head={status?.head} />,
+    },
+    {
+      id: 'stashes',
+      label: t('git.tab.stashes'),
+      badge: stashes.length || undefined,
+      render: () => <StashesView m={m} root={root} stashes={stashes} newStash={newOf('git.stash.push', 'git.stash.push')} />,
+    },
+    {
+      id: 'remotes',
+      label: t('git.tab.remotes'),
+      badge: info?.remotes.length || undefined,
+      render: () => (
+        <div className="git-tab">
+          <Remotes m={m} root={root} info={info} branch={branch} upstream={status?.upstream} />
+        </div>
+      ),
+    },
+  ];
+
+  return (
+    <div
+      className="git-panel"
+      ref={panelEl}
+      onFocusCapture={() => shownRepo.current?.use()}
+      onPointerDownCapture={() => shownRepo.current?.use()}
+    >
+      {cutShort !== undefined && <div className="git-cut muted small">{t('git.reposTruncated', { n: cutShort })}</div>}
+      {status?.state && <StateBanner m={m} root={root} state={status.state} />}
+      {st?.error && <ErrorState onRetry={() => void changed(m, root, { all: true })}>{st.error}</ErrorState>}
+      <PanelViews
+        id="git"
+        idBase="git"
+        label={t('git.tabs')}
+        views={views}
+        value={tab}
+        onChange={setTab}
+        header={{ ...newOf('git.branch.create', 'git.branch.create'), actions: headerActions, menu: panelMenu, scope }}
+      />
+    </div>
+  );
+}
+
+type NewOne = Pick<PanelHeaderConfig, 'onNew' | 'newLabel' | 'newCommand' | 'newDisabledReason'>;
+
+/** The History view: its selection mode is the header's Select. */
+function HistoryView(p: { m: string; root: string; version: number; branch?: string; head?: string }) {
+  const mode = useSelectionMode();
+  usePanelHeader({ selection: mode });
+  return (
+    <div className="git-tab">
+      <History {...p} mode={mode} />
+    </div>
+  );
+}
+
+/** The Stashes view: New stashes the changes. */
+function StashesView({ m, root, stashes, newStash }: { m: string; root: string; stashes: readonly Stash[]; newStash: NewOne }) {
+  usePanelHeader(newStash);
+  return (
+    <div className="git-tab">
+      <Stashes m={m} root={root} stashes={stashes} />
+    </div>
+  );
+}
+
+/** The Changes view: the commit box, then the groups of changes as a list
+ * or a tree; its header has Select (its selection mode), Collapse All and
+ * the list or the tree, also in its menu. */
+function ChangesView({
+  m,
+  root,
+  st,
+  groups,
+  separate,
+  allRoots,
+  onOpenRepo,
+  panelMenu,
+}: {
+  m: string;
+  root: string;
+  st?: RepoState;
+  groups: Record<Group, GroupedFile[]>;
+  separate: boolean;
+  allRoots?: readonly string[];
+  onOpenRepo?(repo: string): void;
+  /** The panel's menu, after the view's in the empty space's. */
+  panelMenu(): MenuEntry[];
 }) {
   const viewOnly = useStore((s) => s.viewOnly);
   const rowH = useSize('row');
+  // The list's selection mode (the header's Select).
+  const mode = useSelectionMode();
   // The list or the tree: the setting, which the toolbar's button sets
   // (when view only, where settings stay as they are, for this view).
   const viewSetting = useSettings((s) => s.values[CHANGES_VIEW]?.value);
@@ -444,7 +860,6 @@ function RepoView({
   // (memory.ts): collapsed folders, the selection, the commit box.
   const [viewHere, setViewHere] = useKept(m, root, 'view');
   const tree = (viewHere ?? viewSetting) === 'tree';
-  const separate = useSettings((s) => s.values[UNTRACKED_CHANGES]?.value) === 'separate';
   const [collapsed, setCollapsed] = useKept(m, root, 'collapsed');
   const [sel, setSel] = useKept(m, root, 'selection');
   const [message, setDraft] = useKept(m, root, 'draft');
@@ -460,7 +875,6 @@ function RepoView({
   }, [m, root, viewOnly]);
   const status = st?.status;
   const info = st?.info;
-  const groups = useMemo(() => groupFiles(status?.files ?? [], separate), [status, separate]);
   const stagedFingerprint = useMemo(
     () =>
       `${st?.version ?? 0}\n${groups.staged
@@ -470,8 +884,6 @@ function RepoView({
   );
   const CommitAiAction = useGitAiHooks((s) => s.commitAction);
   const BatchReviewAction = useGitAiHooks((s) => s.batchReviewAction);
-  // The status has the branch and HEAD (none when detached/unborn); the info
-  // only until the first status.
   const branch = status ? status.branch : info?.branch;
   const head = status ? status.head : info?.head;
   const busy = st?.busy;
@@ -482,7 +894,8 @@ function RepoView({
     [anchoredTop, view.top, view.height],
   );
   const list = useRef<HTMLDivElement | null>(null);
-  // The list's scroll position, kept (memory.ts) and given back once.
+  // The list's scroll position, kept (memory.ts) and given back once per
+  // time the list is shown.
   const scrolled = useRef(false);
   const setList = useCallback(
     (el: HTMLDivElement | null) => {
@@ -491,6 +904,7 @@ function RepoView({
         scrolled.current = true;
         el.scrollTop = panelMemory(m, root).scroll;
       }
+      if (!el) scrolled.current = false;
       view.ref(el);
     },
     [m, root, view.ref],
@@ -568,6 +982,22 @@ function RepoView({
     prefillAbort.current = undefined;
   }, []);
   useEffect(() => () => cancelPrefill(), [cancelPrefill]);
+  // `@` in the message names a file of the repository, a machine or a
+  // terminal, as plain text (mentions/insert.ts): a commit is read long
+  // after the terminal is gone.
+  const mention = useMentionField({
+    text: message,
+    setText: (v) => {
+      cancelPrefill();
+      setDraft(v);
+    },
+    inputRef: box,
+    ctx: { m, dir: root },
+    files: (q, signal) => findFiles(m, root, q, signal),
+    style: 'plain',
+    placement: 'bottom start',
+    onError: (msg) => useStore.getState().toast(msg, undefined, undefined, 'error'),
+  });
   const prefillAmend = useCallback(
     (targetHead: string, expectedDraft: string, prior: string) => {
       cancelPrefill();
@@ -627,6 +1057,13 @@ function RepoView({
   const byId = new Map(navigable.map((r) => [r.id, r]));
   const selected = new Set(sel.selection);
 
+  // Leaving the changes' selection mode leaves nothing checked.
+  const wasMode = useRef(mode.on);
+  useEffect(() => {
+    if (wasMode.current && !mode.on) setSel((s) => clearKeepCursor(s));
+    wasMode.current = mode.on;
+  }, [mode.on, setSel]);
+
   const commit = async () => {
     if (viewOnly || busy) return;
     if (!message.trim() && !amend) {
@@ -666,46 +1103,6 @@ function RepoView({
     }
   };
 
-  const sync = async () => {
-    if (!status?.upstream || !(await confirmSync('sync', status.upstream))) return;
-    if (status.behind && !(await runGit(m, root, 'pull', {}))) return;
-    if (status.ahead || status.behind) await runGit(m, root, 'push', {});
-  };
-  /** Pull from the upstream, else from a remote's branch chosen. */
-  const pull = async (anchor: Element, rebase = false) => {
-    if (!status?.upstream) return pullFrom(m, root, anchor, info, { branch, rebase });
-    if (await confirmSync('pull', status.upstream)) await runGit(m, root, 'pull', rebase ? { rebase } : {});
-  };
-  /** Push to the upstream, else publish the branch (to a remote chosen
-   * when there are several). */
-  const push = async (anchor: Element, force = false) => {
-    if (!status?.upstream) return branch ? pushTo(m, root, anchor, info, branch) : undefined;
-    // A force push always asks, whatever git.confirmSync says.
-    if (force ? await confirmForcePush(status.upstream) : await confirmSync('push', status.upstream))
-      await runGit(m, root, 'push', force ? { forceWithLease: true } : {});
-  };
-
-  // Fetches every remote now and then while the panel shows the
-  // repository and the page is visible (git.autoFetch, minutes); pauses
-  // completely when hidden and resumes cleanly on visible.
-  const autoFetch = Number(useSettings((s) => s.values[AUTO_FETCH]?.value) ?? 0);
-  const hasRemotes = !!info?.remotes.length;
-  useEffect(() => {
-    if (!(autoFetch > 0) || viewOnly || !hasRemotes) return;
-    const intervalMs = autoFetch * 60_000;
-    return startVisiblePolling(
-      intervalMs,
-      () => {
-        if (useGit.getState().repos[repoKey(m, root)]?.busy) return;
-        return gitApi.run(m, root, 'fetch', { all: true, prune: true }).then(
-          () => changed(m, root),
-          () => undefined,
-        );
-      },
-      { maxBackoffMs: intervalMs, immediate: false, runOnShow: false },
-    );
-  }, [m, root, autoFetch, viewOnly, hasRemotes]);
-
   const toggleChangesView = () => {
     const next = tree ? 'list' : 'tree';
     if (viewOnly) return setViewHere(next);
@@ -713,45 +1110,31 @@ function RepoView({
     void setSetting(CHANGES_VIEW, next).then((err) => err && setViewHere(next));
   };
 
-  const moreMenu = (e: React.MouseEvent) => {
-    const remotes = info?.remotes ?? [];
-    const anchor = e.currentTarget;
-    const items: MenuEntry[] = [
-      { label: t('git.fetch'), disabled: !remotes.length, run: () => void runGit(m, root, 'fetch', { all: true, prune: true }) },
-      { label: t('git.fetchFrom'), disabled: !remotes.length, run: () => void fetchFrom(m, root, anchor, info) },
-      'sep',
-      { label: t('git.pull'), disabled: !status?.upstream, run: () => void pull(anchor) },
-      { label: t('git.pullRebase'), disabled: !status?.upstream, run: () => void pull(anchor, true) },
-      { label: t('git.pullFrom'), disabled: !remotes.length, run: () => void pullFrom(m, root, anchor, info, { branch }) },
-      'sep',
-      { label: t('git.push'), disabled: !status?.upstream, run: () => void push(anchor) },
-      {
-        label: t('git.pushTo'),
-        disabled: !remotes.length || !branch,
-        run: () => void pushTo(m, root, anchor, info, branch!, true),
-      },
-      {
-        label: t('git.forcePush'),
-        disabled: !status?.upstream,
-        danger: true,
-        run: () => void push(anchor, true),
-      },
-      'sep',
-      { label: t('git.branch.create'), run: () => void createBranch(m, root) },
-      { label: t('git.branch.rename'), disabled: !branch, run: () => branch && void renameBranch(m, root, branch) },
-      {
-        label: t('git.branch.deleteItem'),
-        danger: true,
-        run: () => void pickBranchToDelete(m, root, anchor, { current: branch, remotes }),
-      },
-      { label: t('git.stash.push'), run: () => void stashPush(m, root) },
-      'sep',
-      { label: t(tree ? 'git.viewList' : 'git.viewTree'), run: toggleChangesView },
-      { label: t('git.openGraph'), run: () => void openGraph(m, root) },
-    ];
-    openMenu(e, items);
-  };
-
+  const ro: DisabledReason | undefined = viewOnly ? 'viewOnly' : undefined;
+  const viewItem = (): MenuItem => ({
+    label: t(tree ? 'git.viewList' : 'git.viewTree'),
+    icon: tree ? <List /> : <ListTree />,
+    run: toggleChangesView,
+  });
+  // ---- the view's header: Select, Collapse All, the list or the tree ----
+  const viewActions: ActionBarItem[] = [];
+  if (tree)
+    viewActions.push({
+      id: 'git.collapseAll',
+      label: t('git.collapseAll'),
+      icon: ChevronsDownUp,
+      priority: 10,
+      onPress: () => collapseAll(),
+    });
+  viewActions.push({
+    id: 'git.view',
+    label: t(tree ? 'git.viewList' : 'git.viewTree'),
+    icon: tree ? List : ListTree,
+    priority: 20,
+    inMenu: true,
+    onPress: toggleChangesView,
+  });
+  usePanelHeader({ selection: mode, actions: viewActions, menu: () => [viewItem()] });
   // ---- the changes' rows: selection, keys, actions ----
 
   /** The rows an action on row acts on: the selected rows of its group
@@ -806,16 +1189,17 @@ function RepoView({
       else next.add(id);
       return next;
     });
-  const collapseAll = () => {
+  function collapseAll() {
     const all = new Set<string>();
     for (const g of GROUPS) for (const r of groupRows(g, groups[g], true)) if (r.kind === 'dir') all.add(r.id);
     setCollapsed(all);
-  };
+  }
 
   const onRowClick = (ev: React.MouseEvent, row: ChangeRow) => {
     list.current?.focus();
     const how = clickSelection(ev);
-    if (how === 'toggle') return setSel((s) => selectToggle(s, row.id));
+    // In the selection mode a click checks the row, and opens nothing.
+    if (how === 'toggle' || (mode.on && how === 'only')) return setSel((s) => selectToggle(s, row.id));
     if (how === 'range') {
       const ids = navigable.map((r) => r.id);
       // With ⌘/Ctrl too, the range is added to what is selected.
@@ -847,7 +1231,10 @@ function RepoView({
                 navigable.map((r) => r.id),
                 nav.to,
               )
-            : selectOnly(nav.to),
+            : // In the selection mode the keyboard moves without changing what is checked.
+              mode.on
+              ? { ...s, cursor: nav.to, anchor: nav.to }
+              : selectOnly(nav.to),
         );
         reveal(nav.to);
       } else if (nav.kind === 'expand' || nav.kind === 'collapse') toggleDir(nav.id, nav.kind === 'expand');
@@ -860,7 +1247,13 @@ function RepoView({
         );
       return;
     }
-    // Escape selects nothing, as in every list; the keyboard's row stays.
+    // Escape ends the selection mode, else selects nothing, as in every
+    // list; the keyboard's row stays.
+    if (ev.key === 'Escape' && mode.on) {
+      handled();
+      mode.set(false);
+      return;
+    }
     if (ev.key === 'Escape' && sel.selection.length) {
       handled();
       setSel((s) => clearKeepCursor(s));
@@ -868,7 +1261,10 @@ function RepoView({
     }
     const row = sel.cursor ? byId.get(sel.cursor) : undefined;
     if (!row) return;
-    if (ev.key === 'Enter') {
+    if (ev.key === ' ' && mode.on) {
+      handled();
+      setSel((s) => selectToggle(s, row.id));
+    } else if (ev.key === 'Enter') {
       handled();
       // Folders open and close; a single submodule/nested repo opens that
       // repository; otherwise regular files selected open their diffs.
@@ -936,6 +1332,14 @@ function RepoView({
 
   const isDirFile = (f: StatusFile) => !!(f.submodule || f.path.endsWith('/'));
   const entryPathOf = (p: string) => join(root, p.replace(/\/+$/, ''));
+  /** A change's reference (objects.ts), for commands and plugins' items. */
+  const changeRef = (g: GroupedFile, group: Group): ObjectRef => ({
+    kind: 'gitChange',
+    m,
+    repo: root,
+    path: g.file.path,
+    staged: group === 'staged',
+  });
 
   const rowMenu = (ev: React.MouseEvent, row: ChangeRow) => {
     if (!selected.has(row.id)) setSel(selectOnly(row.id));
@@ -954,6 +1358,22 @@ function RepoView({
     else git.push({ label: t('git.stage'), disabled: viewOnly, run: () => stage(files, group) });
     if (group === 'changes' || group === 'untracked')
       git.push({ label: t('git.discard'), danger: true, disabled: viewOnly, run: () => discardFiles(files, group) });
+    // Commands and plugins' items for the changes (objects.ts gitChange).
+    const refs = files.map((g) => changeRef(g, group));
+    // Named as the changes', apart from the same commands on the files
+    // below (the explorer's entries): Hand Change to Agent gives the diff.
+    const changeLabel = (id: string): string | undefined => {
+      const keys = CHANGE_LABELS[id];
+      return keys && (refs.length > 1 ? t(keys[1], { n: refs.length }) : t(keys[0]));
+    };
+    const cmds = refs.length
+      ? commandsFor(refs).map((id) => {
+          const label = changeLabel(id);
+          return commandItem(id, refs, label ? { label } : {});
+        })
+      : [];
+    const plugin = refs.length === 1 ? pluginMenuEntries(refs[0]) : [];
+    if (cmds.length || plugin.length) git.push('sep', ...cmds, ...plugin);
     // The explorer's file entries for the rows: files, submodules, and the tree's folders.
     const paths = targets.map((r) => entryPathOf(r.kind === 'dir' ? r.path : r.g.file.path));
     const dirs = new Set(
@@ -965,12 +1385,15 @@ function RepoView({
 
   const drawRow = (row: ChangeRow, top: number): ReactNode => {
     const style = { top, height: rowH };
+    const path = row.kind === 'dir' ? row.path : row.g.file.path;
     const common = {
       style,
       depth: row.depth,
       selected: selected.has(row.id),
       cursor: sel.cursor === row.id,
+      checked: mode.on ? selected.has(row.id) : undefined,
       'data-id': row.id,
+      'data-path': path,
       onClick: (ev: React.MouseEvent) => onRowClick(ev, row),
       onContextMenu: (ev: React.MouseEvent) => rowMenu(ev, row),
     };
@@ -978,40 +1401,29 @@ function RepoView({
     const act = (files: () => GroupedFile[]) => (
       <>
         {!viewOnly && (group === 'changes' || group === 'untracked') && (
-          <button
-            className="icon danger"
-            title={t('git.discard')}
-            aria-label={t('git.discard')}
-            onClick={() => discardFiles(files(), group)}
-          >
-            <Undo2 />
-          </button>
+          <IconButton icon={Undo2} label={t('git.discard')} danger onPress={() => discardFiles(files(), group)} />
         )}
         {!viewOnly &&
           (group === 'staged' ? (
-            <button className="icon" title={t('git.unstage')} aria-label={t('git.unstage')} onClick={() => unstage(files(), group)}>
-              <Minus />
-            </button>
+            <IconButton icon={Minus} label={t('git.unstage')} onPress={() => unstage(files(), group)} />
           ) : (
-            <button className="icon" title={t('git.stage')} aria-label={t('git.stage')} onClick={() => stage(files(), group)}>
-              <Plus />
-            </button>
+            <IconButton icon={Plus} label={t('git.stage')} onPress={() => stage(files(), group)} />
           ))}
       </>
     );
     if (row.kind === 'dir') {
       return (
-        <TreeRow
-          key={row.id}
-          {...common}
-          className="git-row git-dir-row"
-          expanded={row.expanded}
-          onToggle={() => toggleDir(row.id)}
-          icon={<FileIcon name={leafName(row.label)} kind="dir" open={row.expanded} />}
-          label={row.label}
-          title={row.path}
-          actions={act(() => rowFiles(targetsOf(row)))}
-        />
+        <Tooltip key={row.id} content={row.path} placement="bottom">
+          <TreeRow
+            {...common}
+            className="git-row git-dir-row"
+            expanded={row.expanded}
+            onToggle={() => toggleDir(row.id)}
+            icon={<FileIcon name={leafName(row.label)} kind="dir" open={row.expanded} />}
+            label={row.label}
+            actions={act(() => rowFiles(targetsOf(row)))}
+          />
+        </Tooltip>
       );
     }
     const f = row.g.file;
@@ -1022,40 +1434,34 @@ function RepoView({
     const mark = letterMark(row.g.letter);
     const folder = folderOf(f.path);
     return (
-      <TreeRow
+      <Tooltip
         key={row.id}
-        {...common}
-        className={`git-row${deleted ? ' deleted' : ''}`}
-        icon={<FileIcon name={leafName(f.path)} kind={isDirEntry ? 'dir' : 'file'} />}
-        label={leafName(f.path)}
-        description={!tree && folder ? folder : undefined}
-        decoration={{ badge: row.g.letter, color: letterColor(row.g.letter), tooltip: t(`git.mark.${mark}` as MessageKey) }}
-        title={f.orig ? `${f.orig} → ${f.path}` : f.path}
-        onDoubleClick={() => {
-          if (canOpenRepo) onOpenRepo(subRoot);
-          else if (!isDirEntry) void openDiffs([row.g], group);
-        }}
-        actions={
-          <>
-            {!deleted && canOpenRepo && (
-              <button className="icon" title={t('git.openRepo')} aria-label={t('git.openRepo')} onClick={() => onOpenRepo(subRoot)}>
-                <FolderGit2 />
-              </button>
-            )}
-            {!deleted && !isDirEntry && (
-              <button
-                className="icon"
-                title={t('git.openFile')}
-                aria-label={t('git.openFile')}
-                onClick={() => openFiles(rowFiles(targetsOf(row)))}
-              >
-                <FileText />
-              </button>
-            )}
-            {act(() => rowFiles(targetsOf(row)))}
-          </>
-        }
-      />
+        placement="bottom"
+        content={[f.orig ? `${f.orig} → ${f.path}` : f.path, t(`git.mark.${mark}` as MessageKey)].join('\n')}
+      >
+        <TreeRow
+          {...common}
+          className={`git-row${deleted ? ' deleted' : ''}`}
+          icon={<FileIcon name={leafName(f.path)} kind={isDirEntry ? 'dir' : 'file'} />}
+          label={leafName(f.path)}
+          description={!tree && folder ? folder : undefined}
+          decoration={{ badge: row.g.letter, color: letterColor(row.g.letter), tooltip: t(`git.mark.${mark}` as MessageKey) }}
+          onDoubleClick={() => {
+            if (mode.on) return;
+            if (canOpenRepo) onOpenRepo(subRoot);
+            else if (!isDirEntry) void openDiffs([row.g], group);
+          }}
+          actions={
+            <>
+              {!deleted && canOpenRepo && <IconButton icon={FolderGit2} label={t('git.openRepo')} onPress={() => onOpenRepo(subRoot)} />}
+              {!deleted && !isDirEntry && (
+                <IconButton icon={FileText} label={t('git.openFile')} onPress={() => openFiles(rowFiles(targetsOf(row)))} />
+              )}
+              {act(() => rowFiles(targetsOf(row)))}
+            </>
+          }
+        />
+      </Tooltip>
     );
   };
 
@@ -1078,164 +1484,98 @@ function RepoView({
       <>
         {reviewBtn}
         {(group === 'changes' || group === 'untracked') && (
-          <button
-            className="icon sm danger"
-            title={t('git.discardAll')}
-            aria-label={t('git.discardAll')}
-            onClick={() => discardFiles(files, group)}
-          >
-            <Undo2 />
-          </button>
+          <IconButton icon={Undo2} label={t('git.discardAll')} danger onPress={() => discardFiles(files, group)} />
         )}
         {group === 'staged' ? (
-          <button
-            className="icon sm"
-            title={t('git.unstageAll')}
-            aria-label={t('git.unstageAll')}
-            onClick={() => {
+          <IconButton
+            icon={Minus}
+            label={t('git.unstageAll')}
+            onPress={() => {
               prepareListAction(group, true);
               void runGit(m, root, 'unstage', groupAction(group, files, true));
             }}
-          >
-            <Minus />
-          </button>
+          />
         ) : (
-          <button
-            className="icon sm"
-            title={t('git.stageAll')}
-            aria-label={t('git.stageAll')}
-            onClick={() => {
+          <IconButton
+            icon={Plus}
+            label={t('git.stageAll')}
+            onPress={() => {
               prepareListAction(group, true);
               void runGit(m, root, 'stage', groupAction(group, files, whole, separate));
             }}
-          >
-            <Plus />
-          </button>
+          />
         )}
       </>
     );
   };
 
+  // ---- the selection mode's bar: what the rows checked take, each
+  // counting the rows it applies to (docs/features/52, Selection) ----
+  const checked = navigable.filter((r) => selected.has(r.id));
+  const byGroup = (gs: readonly Group[]) => rowFiles(checked.filter((r) => gs.includes(r.group)));
+  const toStage = byGroup(['merge', 'changes', 'untracked']);
+  const toUnstage = byGroup(['staged']);
+  const toDiscard = byGroup(['changes', 'untracked']);
+  const toOpen = rowFiles(checked.filter((r) => r.kind === 'file' && !isDirFile(r.g.file)));
+  const none: DisabledReason = { text: t('git.reason.none') };
+  const batch: ActionBarItem[] = [
+    {
+      id: 'git.batch.open',
+      label: t('git.batch.open', { n: toOpen.length }),
+      icon: FileDiff,
+      priority: 10,
+      disabledReason: toOpen.length ? undefined : none,
+      onPress: () => void openDiffs(toOpen, checked.find((r) => r.kind === 'file')?.group ?? 'changes'),
+    },
+    {
+      id: 'git.batch.stage',
+      label: t('git.batch.stage', { n: toStage.length }),
+      icon: Plus,
+      priority: 30,
+      disabledReason: ro ?? (toStage.length ? undefined : none),
+      onPress: () => stage(toStage, 'changes'),
+    },
+    {
+      id: 'git.batch.unstage',
+      label: t('git.batch.unstage', { n: toUnstage.length }),
+      icon: Minus,
+      priority: 20,
+      disabledReason: ro ?? (toUnstage.length ? undefined : none),
+      onPress: () => unstage(toUnstage, 'staged'),
+    },
+    {
+      id: 'git.batch.discard',
+      label: t('git.batch.discard', { n: toDiscard.length }),
+      icon: Undo2,
+      priority: 0,
+      danger: true,
+      disabledReason: ro ?? (toDiscard.length ? undefined : none),
+      onPress: () => discardFiles(toDiscard, 'changes'),
+    },
+  ];
+
   const commitKey = isMac ? '⌘↵' : 'Ctrl+Enter';
-  const isLinkedWorktree =
-    (!!info?.gitDir && !!info?.commonDir && info.gitDir !== info.commonDir) || (!!worktrees?.[root] && !worktrees[root].main);
-  const mainWorktreePath = Object.values(worktrees ?? {}).find((w) => w.main)?.path;
 
   return (
-    <>
-      <PanelActions>
-        {busy && <Spinner className="git-busy" label={t('git.running', { action: busy })} />}
-        {tree && (
-          <button className="icon" title={t('git.collapseAll')} aria-label={t('git.collapseAll')} onClick={collapseAll}>
-            <ChevronsDownUp />
-          </button>
-        )}
-        <button
-          className="icon"
-          title={t(tree ? 'git.viewList' : 'git.viewTree')}
-          aria-label={t(tree ? 'git.viewList' : 'git.viewTree')}
-          onClick={toggleChangesView}
-        >
-          {tree ? <List /> : <ListTree />}
-        </button>
-        <button className="icon" title={t('git.openGraph')} aria-label={t('git.openGraph')} onClick={() => void openGraph(m, root)}>
-          <GitGraph />
-        </button>
-        <button
-          className="icon"
-          title={t('git.refresh')}
-          aria-label={t('git.refresh')}
-          onClick={() => (forgetRepos(), void changed(m, root, { all: true }))}
-        >
-          <RefreshCw />
-        </button>
-        <button className="icon" title={t('git.more')} aria-label={t('git.more')} onClick={moreMenu}>
-          <Ellipsis />
-        </button>
-      </PanelActions>
-      <div className="git-branch" data-repo={root}>
-        {/* The repository's name, unless the picker above names it. */}
-        {!onOpenRepo && (
-          <span
-            className="git-title ellipsis"
-            title={root}
-            // The repository's folder: Open in Terminal or VS Code, Copy Path, Reveal…
-            onContextMenu={(e) =>
-              openMenu(e, fileEntries(m, { paths: [root], root: root.slice(0, root.lastIndexOf('/')) || '/', dirs: new Set([root]) }))
-            }
-          >
-            {baseName(root)}
-          </span>
-        )}
-        {isLinkedWorktree && (
-          <Badge
-            title={mainWorktreePath ? t('git.worktree.badgeTitle', { main: baseName(mainWorktreePath) }) : t('git.worktree.badge')}
-            data-worktree=""
-          >
-            <GitFork />
-            {t('git.worktree.badge')}
-          </Badge>
-        )}
-        <GitBranch />
-        <button
-          className="git-branch-pick ellipsis"
-          title={viewOnly ? (branch ?? status?.head) : t('git.pick.title', { branch: branch ?? short(status?.head ?? '') })}
-          disabled={viewOnly}
-          onClick={(e) => void pickBranch(m, root, e.currentTarget, { current: branch, remotes: info?.remotes ?? [] })}
-        >
-          {branch ?? (status?.head ? t('git.detached', { commit: short(status.head) }) : t('git.noCommits'))}
-        </button>
-        {status?.upstream ? (
-          <button
-            className="git-sync"
-            disabled={viewOnly || !!busy}
-            title={t('git.syncTitle', { upstream: status.upstream })}
-            onClick={() => void sync()}
-          >
-            <ArrowUpDown />
-            <span>
-              {status.behind}↓ {status.ahead}↑
-            </span>
-          </button>
-        ) : (
-          branch &&
-          !!info?.remotes.length && (
-            <button
-              className="git-sync"
-              disabled={viewOnly || !!busy}
-              title={t('git.publish')}
-              onClick={(e) => void pushTo(m, root, e.currentTarget, info, branch)}
-            >
-              <CloudUpload />
-              <span>{t('git.publish')}</span>
-            </button>
-          )
-        )}
-        {!!info?.remotes.length && (
-          <>
-            <button
-              className="icon"
-              title={t('git.pull')}
-              aria-label={t('git.pull')}
-              disabled={viewOnly || !!busy || (!status?.upstream && !branch)}
-              onClick={(e) => void pull(e.currentTarget)}
-            >
-              <ArrowDown />
-            </button>
-            <button
-              className="icon"
-              title={t('git.push')}
-              aria-label={t('git.push')}
-              disabled={viewOnly || !!busy || (!status?.upstream && !branch)}
-              onClick={(e) => void push(e.currentTarget)}
-            >
-              <ArrowUp />
-            </button>
-          </>
-        )}
-      </div>
-      {status?.state && <StateBanner m={m} root={root} state={status.state} />}
-      {st?.error && <ErrorState onRetry={() => void changed(m, root, { all: true })}>{st.error}</ErrorState>}
+    <div className="git-tab">
+      {mode.on && (
+        <SelectionBar
+          count={checked.length}
+          total={navigable.length}
+          onSelectAll={(all) =>
+            setSel((s) =>
+              all
+                ? selectAll(
+                    s,
+                    navigable.map((r) => r.id),
+                  )
+                : clearKeepCursor(s),
+            )
+          }
+          onDone={() => mode.set(false)}
+          actions={batch}
+        />
+      )}
       {!viewOnly && (
         <div className="git-commit">
           <textarea
@@ -1246,11 +1586,15 @@ function RepoView({
             spellCheck={false}
             value={message}
             placeholder={t('git.commit.placeholder', { branch: branch ?? 'HEAD', key: commitKey })}
+            {...mention.fieldProps}
             onChange={(e) => {
               cancelPrefill();
               setDraft(e.target.value);
+              mention.onCaret(e.target.selectionStart);
             }}
+            onSelect={(e) => mention.onCaret(e.currentTarget.selectionStart)}
             onKeyDown={(e) => {
+              if (mention.onKeyDown(e)) return;
               if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                 e.preventDefault();
                 e.stopPropagation();
@@ -1258,9 +1602,12 @@ function RepoView({
               }
             }}
           />
-          <div className="git-commit-row" style={{ flexWrap: 'wrap' }}>
+          {mention.popup}
+          {/* One line: the amend box gives way first; nothing wraps. */}
+          <div className="git-commit-row">
             <label className="git-amend small">
-              <input type="checkbox" checked={amend} onChange={(e) => toggleAmend(e.target.checked)} /> {t('git.commit.amend')}
+              <input type="checkbox" checked={amend} onChange={(e) => toggleAmend(e.target.checked)} />
+              <span className="ellipsis">{t('git.commit.amend')}</span>
             </label>
             <span className="spacer" />
             {CommitAiAction && (
@@ -1279,9 +1626,16 @@ function RepoView({
                 }}
               />
             )}
-            <button className="primary" disabled={!!busy} onClick={() => void commit()}>
-              <Check /> {t(amend ? 'git.commit.amendButton' : 'git.commit.button')}
-            </button>
+            <Tooltip content={t('git.commit.button')} shortcut={commitKey} disabledReason={busy ? 'running' : undefined}>
+              <button
+                type="button"
+                className="primary"
+                {...disabledTriggerProps(busy ? 'running' : undefined)}
+                onClick={() => void commit()}
+              >
+                <Check aria-hidden /> {t(amend ? 'git.commit.amendButton' : 'git.commit.button')}
+              </button>
+            </Tooltip>
           </div>
         </div>
       )}
@@ -1292,6 +1646,7 @@ function RepoView({
         tabIndex={0}
         aria-label={t('git.changes')}
         aria-multiselectable
+        data-selecting={mode.on ? '' : undefined}
         onKeyDown={onKey}
         onPointerDown={marquee.onPointerDown}
         onScroll={(e) => {
@@ -1299,26 +1654,31 @@ function RepoView({
           panelMemory(m, root).scroll = e.currentTarget.scrollTop;
           view.onScroll(e);
         }}
+        // The empty space's menu: the view's, then the panel's.
+        onContextMenu={(e) => {
+          if (!e.defaultPrevented && !(e.target as Element).closest('.tree-row')) openMenu(e, [viewItem(), 'sep', ...panelMenu()]);
+        }}
       >
         {status?.truncated && <div className="git-cut muted small">{t('git.truncated')}</div>}
-        {GROUPS.filter(shown).map((g) => (
-          <ChangeSection
-            key={g}
-            group={g}
-            count={groups[g].length}
-            rows={rows[g]}
-            actions={groupActions(g)}
-            view={scrollView}
-            rowH={rowH}
-            drawRow={drawRow}
-          />
-        ))}
-        <Stashes m={m} root={root} version={st?.refs ?? 0} />
-        <Remotes m={m} root={root} info={info} branch={branch} upstream={status?.upstream} />
+        {!status && !st?.error ? (
+          <PlaceholderRows rowHeight={rowH} />
+        ) : (
+          GROUPS.filter(shown).map((g) => (
+            <ChangeSection
+              key={g}
+              group={g}
+              count={groups[g].length}
+              rows={rows[g]}
+              actions={groupActions(g)}
+              view={scrollView}
+              rowH={rowH}
+              drawRow={drawRow}
+            />
+          ))
+        )}
         <Marquee rect={marquee.rect} />
       </div>
-      <History key={`${m}\u0000${root}`} m={m} root={root} version={st?.refs ?? 0} branch={branch} head={status?.head} />
-    </>
+    </div>
   );
 }
 
@@ -1378,19 +1738,18 @@ async function abortOp(m: string, root: string, state: string) {
 function StateBanner({ m, root, state }: { m: string; root: string; state: string }) {
   const viewOnly = useStore((s) => s.viewOnly);
   return (
-    <div className="git-state small" role="status">
-      <span>{t(`git.state.${state}` as 'git.state.merge')}</span>
-      <span className="spacer" />
-      {!viewOnly && (
-        <>
-          <button className="btn" onClick={() => void abortOp(m, root, state)}>
-            {t('git.abort')}
-          </button>
-          <button className="btn" onClick={() => void runGit(m, root, 'continue', { op: state })}>
-            {t('git.continue')}
-          </button>
-        </>
-      )}
-    </div>
+    <NoticeBar
+      data-git-state={state}
+      tone="warning"
+      text={t(`git.state.${state}` as 'git.state.merge')}
+      actions={
+        viewOnly
+          ? []
+          : [
+              { label: t('git.abort'), onPress: () => void abortOp(m, root, state) },
+              { label: t('git.continue'), primary: true, onPress: () => void runGit(m, root, 'continue', { op: state }) },
+            ]
+      }
+    />
   );
 }

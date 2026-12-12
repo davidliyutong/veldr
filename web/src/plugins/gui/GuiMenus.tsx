@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { AppWindow, Cpu, ExternalLink, MonitorUp, MonitorX, SquareTerminal, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../../state/store';
@@ -7,14 +7,12 @@ import { isLive } from '../../term/protocol';
 import { t } from '../../i18n';
 import { selectScope } from '../../selectionScope';
 import { openMenu, type MenuEntry } from '../../contextMenu';
-import { showToast } from '../../ui/toast';
+import { copyWithFeedback, showToast } from '../../ui/toast';
 import { closeGuiWindow, guiKey, openGuiWindow, terminalWindows, useGui, type GuiErrorDetail, type GuiGpu, type GuiWindow } from './state';
 import { enableGui } from './enable';
 import { gpuLabel, GuiOverridesNote, overridden } from './GuiGpus';
 import { actions } from '../../actions';
-import { Badge } from '../../ui';
-import { useDismiss } from '../../components/useDismiss';
-import { pick } from '../../components/Picker';
+import { Badge, IconButton, pick, Popover, Tooltip, usePopoverTrigger } from '../../ui';
 import './gui.css';
 
 interface Entry {
@@ -125,10 +123,11 @@ function WindowsButton({
   };
   const direct = entries.length === 1 && gpuItems.length === 0;
   return (
-    <span className="gui-menu-anchor">
+    <Tooltip content={direct ? t('gui.openTitle', { title: title(entries[0]) }) : t('gui.windows')}>
       <button
-        className={`${className ?? ''} ${unseen ? 'attention' : ''}`}
-        title={direct ? t('gui.openTitle', { title: title(entries[0]) }) : t('gui.windows')}
+        type="button"
+        className={`gui-windows ${className ?? ''} ${unseen ? 'attention' : ''}`}
+        aria-label={direct ? t('gui.openTitle', { title: title(entries[0]) }) : t('gui.windows')}
         aria-haspopup={direct ? undefined : 'listbox'}
         aria-expanded={direct ? undefined : open}
         onClick={(ev) => (direct ? openOne(entries[0]) : void choose(ev.currentTarget))}
@@ -137,7 +136,7 @@ function WindowsButton({
         {entries.length === 0 ? <Cpu /> : <AppWindow />}
         {(label || entries.length > 1) && <span className="gui-count">{label ?? entries.length}</span>}
       </button>
-    </span>
+    </Tooltip>
   );
 }
 
@@ -199,67 +198,69 @@ export function describeGuiError(error?: string, detail?: GuiErrorDetail): GuiEr
   return {};
 }
 
-/** A machine's failed display in the status bar: clicking shows the error
- * the hub reported (the agent's or Xvfb's message); the hub retries on
- * its own. Dismissing hides it until the display fails again after
- * recovering. */
+/** A machine's failed display in the status bar: a press shows the error
+ * the hub reported (the agent's or Xvfb's message) in a popover (the
+ * kit's: Escape or a press outside closes it, the keyboard back on the
+ * note); the hub retries on its own. Dismissing hides it until the display
+ * fails again after recovering. */
 export function GuiErrorNote({ m, label, error, detail }: { m: string; label: string; error?: string; detail?: GuiErrorDetail }) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLSpanElement>(null);
-  const close = useCallback(() => setOpen(false), []);
-  useDismiss(open, ref, close);
+  const pop = usePopoverTrigger<HTMLButtonElement>();
+  const close = () => pop.setOpen(false);
   const title = t('gui.phase.error', { m: label });
   const view = describeGuiError(error, detail);
   const preText = view.command ?? (view.hint ? error : error || t('gui.errorNoDetail'));
   const copyText = view.command ?? error;
   const copyLabel = view.command ? t('gui.copyCommand') : t('gui.copyError');
   return (
-    <span className="gui-menu-anchor" ref={ref}>
-      <button className="gui-note error" aria-expanded={open} title={t('gui.errorShow')} onClick={() => setOpen(!open)}>
-        <MonitorX />
-        {title}
-      </button>
-      {open && (
-        <div className="gui-menu gui-error" data-float="" role="dialog" aria-label={title}>
-          <div className="gui-error-title">{title}</div>
-          {view.hint && <div className="gui-error-hint">{view.hint}</div>}
-          {preText && (
-            <pre className="gui-error-text" {...selectScope}>
-              {preText}
-            </pre>
+    <>
+      <Tooltip content={t('gui.errorShow')}>
+        <button type="button" {...pop.triggerProps} className="gui-note error">
+          <MonitorX />
+          {title}
+        </button>
+      </Tooltip>
+      <Popover {...pop.popoverProps} placement="top end" label={title} className="gui-error">
+        <div className="gui-error-title">{title}</div>
+        {view.hint && <div className="gui-error-hint">{view.hint}</div>}
+        {preText && (
+          <pre className="gui-error-text" {...selectScope}>
+            {preText}
+          </pre>
+        )}
+        <div className="muted small">{t('gui.errorRetry')}</div>
+        <div className="gui-error-actions">
+          {copyText && (
+            <button
+              type="button"
+              onClick={() => {
+                void copyWithFeedback(copyText);
+                close();
+              }}
+            >
+              {copyLabel}
+            </button>
           )}
-          <div className="muted small">{t('gui.errorRetry')}</div>
-          <div className="gui-error-actions">
-            {copyText && (
-              <button
-                onClick={() => {
-                  void navigator.clipboard?.writeText(copyText).catch(() => {});
-                  setOpen(false);
-                }}
-              >
-                {copyLabel}
-              </button>
-            )}
-            <button
-              onClick={() => {
-                setOpen(false);
-                useStore.getState().openSettings({ page: 'gui', machine: m });
-              }}
-            >
-              {t('menu.machineSettings')}
-            </button>
-            <button
-              onClick={() => {
-                setOpen(false);
-                useGui.getState().dismiss(m);
-              }}
-            >
-              {t('gui.dismiss')}
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={() => {
+              close();
+              useStore.getState().openSettings({ page: 'gui', machine: m });
+            }}
+          >
+            {t('menu.machineSettings')}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              close();
+              useGui.getState().dismiss(m);
+            }}
+          >
+            {t('gui.dismiss')}
+          </button>
         </div>
-      )}
-    </span>
+      </Popover>
+    </>
   );
 }
 
@@ -316,28 +317,29 @@ export function GuiMachineStatus({ m }: { m: string }) {
   const view = st.phase === 'error' ? describeGuiError(st.error, st.error_detail) : undefined;
   const errTitle = view?.hint ? (view.command ? `${view.hint} ${view.command}` : view.hint) : st.error;
   return (
-    <span className={`gui-state ${st.phase}`} title={errTitle}>
-      {t(`gui.state.${st.phase}` as 'gui.state.ready')}
-      {st.phase === 'ready' && st.display === 'xwayland' && ` · ${t('gui.state.gpuDisplay')}`}
-      {st.phase === 'ready' && st.view_only && ` · ${t('gui.state.viewOnly')}`}
-      {overridden(st.overrides) && (
-        <>
-          {' '}
-          <Badge tone="warning" title={t('gui.override.temporary.desc')}>
-            {t('gui.override.temporary')}
-          </Badge>
-        </>
-      )}
-      {st.gpu && st.phase === 'ready' && ' · VirtualGL'}
-      {st.phase === 'ready' && st.vulkan_gpu !== undefined && (
-        <span
-          data-vulkan-gpu={st.vulkan_gpu}
-          title={t(st.pick ? 'gui.state.vulkanPick.desc' : 'gui.state.vulkanGpu.desc', { n: st.vulkan_gpu })}
-        >
-          {` · ${t(st.pick ? 'gui.state.vulkanPick' : 'gui.state.vulkanGpu', { n: st.vulkan_gpu })}`}
-        </span>
-      )}
-    </span>
+    <Tooltip content={errTitle}>
+      <span className={`gui-state ${st.phase}`}>
+        {t(`gui.state.${st.phase}` as 'gui.state.ready')}
+        {st.phase === 'ready' && st.display === 'xwayland' && ` · ${t('gui.state.gpuDisplay')}`}
+        {st.phase === 'ready' && st.view_only && ` · ${t('gui.state.viewOnly')}`}
+        {overridden(st.overrides) && (
+          <>
+            {' '}
+            <Badge tone="warning" title={t('gui.override.temporary.desc')}>
+              {t('gui.override.temporary')}
+            </Badge>
+          </>
+        )}
+        {st.gpu && st.phase === 'ready' && ' · VirtualGL'}
+        {st.phase === 'ready' && st.vulkan_gpu !== undefined && (
+          <Tooltip content={t(st.pick ? 'gui.state.vulkanPick.desc' : 'gui.state.vulkanGpu.desc', { n: st.vulkan_gpu })}>
+            <span data-vulkan-gpu={st.vulkan_gpu}>
+              {` · ${t(st.pick ? 'gui.state.vulkanPick' : 'gui.state.vulkanGpu', { n: st.vulkan_gpu })}`}
+            </span>
+          </Tooltip>
+        )}
+      </span>
+    </Tooltip>
   );
 }
 
@@ -346,18 +348,16 @@ export function GuiEnableButton({ m, disabled }: { m: string; disabled?: boolean
   const ready = useGui((g) => g.machines[m]?.phase === 'ready');
   const [busy, setBusy] = useState(false);
   return (
-    <button
-      className="icon"
-      title={t('gui.enableOpen')}
-      aria-label={t('gui.enableOpen')}
-      disabled={disabled || !ready || busy}
-      onClick={async () => {
+    <IconButton
+      icon={MonitorUp}
+      label={t('gui.enableOpen')}
+      busy={busy}
+      disabledReason={disabled ? 'viewOnly' : busy ? 'running' : !ready ? { text: t('gui.enableNotReady') } : undefined}
+      onPress={async () => {
         setBusy(true);
         await enableGui(m);
         setBusy(false);
       }}
-    >
-      <MonitorUp />
-    </button>
+    />
   );
 }

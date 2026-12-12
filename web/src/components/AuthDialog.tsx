@@ -65,7 +65,9 @@ export function AuthDialog() {
 }
 
 /** Interactive ssh authentication for a machine, run in a PTY on the hub
- * host. */
+ * host, in the kit's dialog. Tab is the terminal's (a shell completes with
+ * it), not the dialog's way round its controls; Escape and the close
+ * button leave it. */
 function AuthTerminal({ m, label, onClose }: { m: string; label: string; onClose(): void }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -108,7 +110,13 @@ function AuthTerminal({ m, label, onClose }: { m: string; label: string; onClose
   return (
     <Dialog title={t('auth.title', { machine: label })} onCancel={onClose} className="auth-dialog">
       <div className="muted small pad">{ended ? t('auth.ended') : t('auth.hint')}</div>
-      <div className="auth-term term-host" ref={hostRef}>
+      <div
+        className="auth-term term-host"
+        ref={hostRef}
+        onKeyDown={(e) => {
+          if (e.key === 'Tab') e.stopPropagation();
+        }}
+      >
         <canvas ref={canvasRef} className="term-canvas" />
         <textarea
           ref={inputRef}

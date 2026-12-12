@@ -4,12 +4,18 @@
 // The browser pane (desktop native WebContentsView):
 // forwards are made before pages load on localhost, failures say what happened
 // and retry, blank tabs focus the address bar without probing ports, Ports
-// lazily probes `?probe=1`, groups http(s) ports first, collapses other ports,
-// and opens the Port Forwards right panel.
+// (in the pane's header) lazily probes `?probe=1`, groups http(s) ports first,
+// collapses other ports, says what pressing each does, and opens the Port
+// Forwards panel; the address row says where the page is (machine : port, a
+// dropdown of the machine's ports); covers name the next step.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act } from 'react';
+import { act, createElement } from 'react';
 import { APP_SLUG } from '../../../brand';
+import { fitActions, type ActionBarItem } from '../../../ui';
+import { withService } from '../../../__tests__/fixtures';
+import { CollabLinkService } from '../../platform';
+import { BROWSER_PRIORITY } from '../BrowserPane';
 import { t } from '../../../i18n';
 import { frameKey, reloadPage, useFrames } from '../frames';
 import { browserPaneMenu } from '../paneMenu';
@@ -50,6 +56,11 @@ const button = (label: string) => [...h!.host.querySelectorAll('button')].find((
 const requests = (calls: { method: string; url: string }[]) => calls.map((c) => `${c.method} ${c.url}`);
 const forwardOf = (port: number, local = port) => ({ m: 'a', port, local, created: '', connections: 0 });
 const loadedSrc = () => useFrames.getState().pages['a|p1']?.src;
+/** The address row's origin (machine : port), as drawn. */
+const origin = () => h!.host.querySelector('.browser-bar .browser-origin .ellipsis');
+const notice = (name: string) => h!.host.querySelector(`[data-notice="${name}"]`);
+const popover = () => document.querySelector<HTMLElement>('.browser-popover');
+const portsButton = () => h!.host.querySelector<HTMLButtonElement>(`.pane-header [aria-label="${t('browser.ports')}"]`);
 
 describe('a forwarded page', () => {
   it('makes the forward, then loads the page on localhost at its local port in a native view', async () => {
@@ -64,8 +75,8 @@ describe('a forwarded page', () => {
     await flush();
     expect(document.querySelector('iframe')).toBeNull();
     expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'http://localhost:41000/docs', isApp: false }]);
-    expect(h.host.querySelector('.browser-chip')?.textContent).toBe(t('browser.chipLocal', { machine: 'Box', port: 3000, local: 41000 }));
-    expect(h.host.querySelector('.browser-note')?.textContent).toBe(t('browser.portNotice', { local: 41000, port: 3000 }));
+    // Where the page is: the machine's port, and the port here it answers on.
+    expect(origin()?.textContent).toBe(t('browser.originLocal', { machine: 'Box', port: 3000, local: 41000 }));
     expect(h.host.querySelector<HTMLInputElement>('.browser-address')!.value).toBe('http://localhost:3000/docs');
   });
 
@@ -74,8 +85,7 @@ describe('a forwarded page', () => {
     h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
     await flush();
     expect(desktop!.browserCreates).toEqual([{ viewId: 'a|p1', url: 'http://localhost:3000/', isApp: false }]);
-    expect(h.host.querySelector('.browser-chip')?.textContent).toBe(t('browser.chip', { machine: 'Box', port: 3000 }));
-    expect(h.host.querySelector('.browser-note')).toBeNull();
+    expect(origin()?.textContent).toBe(t('browser.origin', { machine: 'Box', port: 3000 }));
   });
 
   const failures: Array<[string, () => Response | Promise<Response>, string]> = [
@@ -130,6 +140,9 @@ describe('a forwarded page', () => {
       t('browser.copyAddress'),
       t('browser.openOutside'),
       t('browser.devtools'),
+      t('browser.webApps.clearData'),
+      '-',
+      t('browser.manageProfiles'),
     ]);
     const writes: string[] = [];
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (x: string) => void writes.push(x) } });
@@ -157,7 +170,9 @@ describe('a view found in the layout', () => {
     expect(requests(calls)).toEqual(['GET /api/p/browser/forwards']);
     expect(loadedSrc()).toBeUndefined();
     expect(h.host.querySelector('[data-testid="browser-ask"]')).not.toBeNull();
-    expect(text()).toBe(t('browser.ask', { machine: 'Box', port: 3000 }) + t('browser.askForward'));
+    expect(text()).toBe(
+      t('browser.askTitle', { machine: 'Box', port: 3000 }) + t('browser.ask', { machine: 'Box', port: 3000 }) + t('browser.askForward'),
+    );
     expect(forwardGranted('a', 3000)).toBe(false);
     await act(async () => reloadPage(frameKey('a', 'p1')));
     await flush();
@@ -303,9 +318,10 @@ describe('the address field', () => {
         canGoForward: true,
       });
     });
-    const [back, forward] = h.host.querySelectorAll<HTMLButtonElement>('.browser-bar > button');
-    expect(back.disabled).toBe(false);
-    expect(forward.disabled).toBe(false);
+    const back = h.host.querySelector<HTMLButtonElement>('.browser-bar [data-nav="back"]')!;
+    const forward = h.host.querySelector<HTMLButtonElement>('.browser-bar [data-nav="forward"]')!;
+    expect(back.getAttribute('aria-disabled')).toBeNull();
+    expect(forward.getAttribute('aria-disabled')).toBeNull();
     await click(back);
     expect(desktop!.browserBacks).toEqual(['a|p1']);
     await click(forward);
@@ -316,7 +332,7 @@ describe('the address field', () => {
     fakeBrowserApi();
     h = await mountPane({ url: '' });
     await typeAddress(h.host, 'javascript:alert(1)');
-    expect(h.host.querySelector('.browser-error')?.textContent).toBe(t('browser.refused'));
+    expect(notice('refused')?.textContent).toBe(t('browser.refused'));
     expect(h.view().url).toBe('');
     expect(desktop!.browserCreates).toEqual([]);
   });
@@ -336,7 +352,7 @@ describe('the address field', () => {
       `https://${APP_SLUG}.localhost./`,
     ]) {
       await typeAddress(h.host, typed);
-      expect(h.host.querySelector('.browser-error')?.textContent, typed).toBe(t('browser.refusedOwn'));
+      expect(notice('refused')?.textContent, typed).toBe(t('browser.refusedOwn'));
       expect(h.view().url, typed).toBe('');
     }
     expect(desktop!.browserCreates).toEqual([]);
@@ -389,40 +405,44 @@ describe('Ports', () => {
     const calls = fakeBrowserApi(route);
     h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
     await flush();
-    // Not probed until the Ports menu is opened.
+    // Not probed until the Ports popover is opened; its button says it
+    // opens one, and whether it is open.
     expect(calls.some((c) => c.url.includes('/listening'))).toBe(false);
+    expect(portsButton()!.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(portsButton()!.getAttribute('aria-expanded')).toBe('false');
 
-    await click(h.host.querySelector(`[aria-label="${t('browser.ports')}"]`));
+    await click(portsButton());
     await flush();
+    expect(portsButton()!.getAttribute('aria-expanded')).toBe('true');
     expect(calls.some((c) => c.method === 'GET' && c.url === '/api/m/a/p/browser/listening?probe=1')).toBe(true);
 
-    const popover = h.host.querySelector('.browser-popover')!;
-    expect(popover.hasAttribute('data-float')).toBe(true);
-    // HTTP/HTTPS ports are shown immediately; other/unknown ports are collapsed.
-    const visibleButtons = [...popover.querySelectorAll<HTMLButtonElement>('button.browser-port')];
+    expect(popover()!.hasAttribute('data-float')).toBe(true);
+    // HTTP/HTTPS ports are shown immediately; other/unknown ports are
+    // collapsed; each says what pressing it does (none is forwarded yet).
+    const visibleButtons = [...popover()!.querySelectorAll<HTMLButtonElement>('button.browser-port')];
     expect(visibleButtons.map((b) => [...b.children].map((c) => c.textContent))).toEqual([
-      ['5174', 'node', 'HTTP'],
-      ['8443', 'caddy', 'HTTPS'],
+      ['5174', 'node', 'HTTP', t('browser.askForward')],
+      ['8443', 'caddy', 'HTTPS', t('browser.askForward')],
     ]);
     // Expanding "Other ports (2)" reveals the remaining ports.
-    const toggle = popover.querySelector<HTMLButtonElement>('[data-testid="browser-ports-other-toggle"]')!;
+    const toggle = popover()!.querySelector<HTMLButtonElement>('[data-testid="browser-ports-other-toggle"]')!;
     expect(toggle.textContent).toBe(t('browser.portsOther', { n: 2 }));
     await click(toggle);
-    const allButtons = [...popover.querySelectorAll<HTMLButtonElement>('button.browser-port')];
+    const allButtons = [...popover()!.querySelectorAll<HTMLButtonElement>('button.browser-port')];
     expect(allButtons.map((b) => b.querySelector('.browser-port-n')?.textContent)).toEqual(['5174', '8443', '5432', '8080']);
 
-    // Footer shows only "Manage forwards…" which opens the Port Forwards right panel.
-    const manage = popover.querySelector<HTMLButtonElement>('[data-testid="browser-manage-forwards"]')!;
-    expect(manage.textContent).toBe(t('browser.manageForwards'));
+    // Its last item shows the Port Forwards panel, wherever it is placed.
+    const manage = popover()!.querySelector<HTMLButtonElement>('[data-testid="browser-manage-forwards"]')!;
+    expect(manage.textContent).toBe(t('browser.openForwards'));
     await click(manage);
     expect(useStore.getState().panel).toBe('browser.forwards');
-    expect(h.host.querySelector('.browser-popover')).toBeNull();
+    expect(popover()).toBeNull();
 
     // Reopen and pick port 5174 -> grants forward and navigates native view.
-    await click(h.host.querySelector(`[aria-label="${t('browser.ports')}"]`));
+    await click(portsButton());
     await flush();
     expect(forwardGranted('a', 5174)).toBe(false);
-    await click(h.host.querySelector('.browser-popover button.browser-port'));
+    await click(popover()!.querySelector('button.browser-port'));
     await flush();
     expect(h.view()).toMatchObject({ url: 'http://localhost:5174/', m: 'a', port: 5174 });
     expect(forwardGranted('a', 5174)).toBe(true);
@@ -432,10 +452,9 @@ describe('Ports', () => {
 
   it('shows empty and error notes when listening ports cannot be read', async () => {
     const open = async () => {
-      await click(h!.host.querySelector(`[aria-label="${t('browser.ports')}"]`));
+      await click(portsButton());
       await flush();
-      const popover = h!.host.querySelector('.browser-popover')!;
-      return [...popover.querySelectorAll('.browser-ports-note')].map((n) => n.textContent);
+      return [...popover()!.querySelectorAll('.browser-ports-note')].map((n) => n.textContent);
     };
     fakeBrowserApi({ listening: () => json({ ports: [] }), forwards: () => json({ forwards: [], available: true }) });
     h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
@@ -551,11 +570,145 @@ describe('Ports', () => {
     );
     h = await mountPane({ url: '' });
     // Opening the Ports popover starts the lazy probe.
-    await click(h.host.querySelector(`[aria-label="${t('browser.ports')}"]`));
+    await click(portsButton());
     expect(captured).toBeDefined();
     expect(captured?.aborted).toBe(false);
     h.unmount();
     h = undefined;
     expect(captured?.aborted).toBe(true);
+  });
+});
+
+describe('two rows: the pane header with the page’s actions, and the address row', () => {
+  it('puts Ports and Open Outside in the header before the pane’s own, and where the page is, the address and the profile in the address row', async () => {
+    fakeBrowserApi();
+    h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
+    await flush();
+    const header = h.host.querySelector('.pane-header')!;
+    const actions = [...header.querySelectorAll<HTMLElement>('.pane-actions [data-action]')].map((b) => b.dataset.action);
+    expect(actions.slice(0, 2)).toEqual(['browser.ports', 'browser.openOutside']);
+    expect(actions.indexOf('pane.splitRight')).toBeGreaterThan(1);
+    // The address row: navigation, the origin, the address, the profile.
+    const bar = h.host.querySelector('.browser-bar')!;
+    expect([...bar.querySelectorAll('[data-nav]')].map((b) => b.getAttribute('data-nav'))).toEqual(['back', 'forward', 'reload']);
+    expect(bar.querySelector('.browser-origin')).not.toBeNull();
+    expect(bar.querySelector('.browser-address')).not.toBeNull();
+    expect(bar.querySelector('.browser-profile')).not.toBeNull();
+    // No other row of controls: the pane holds its address row, then its slot.
+    const rows = [...h.host.querySelector('.browser-pane')!.children].map((c) => c.className);
+    expect(rows).toEqual(['browser-bar', 'browser-slot-wrap']);
+  });
+
+  it('folds Open Outside first and Ports after Maximize as the header narrows', () => {
+    const items: ActionBarItem[] = [
+      { id: 'browser.ports', label: 'Ports', priority: BROWSER_PRIORITY.ports },
+      { id: 'browser.openOutside', label: 'Outside', priority: BROWSER_PRIORITY.outside },
+      { id: 'pane.splitRight', label: 'Split Right', priority: 20 },
+      { id: 'pane.splitDown', label: 'Split Down', priority: 20 },
+      { id: 'pane.zoom', label: 'Maximize', priority: 30 },
+    ];
+    const widths = (avail: number) => ({ avail, full: new Map(items.map((i) => [i.id, 24])), least: new Map(), icon: 24, end: 24, gap: 0 });
+    // Each step leaves room for one icon fewer (the "⋯" and Close stay).
+    const order = [168, 144, 120, 96, 72, 48].map((avail) => [...fitActions(items, widths(avail), true).folded]);
+    expect(order.map((f) => f.at(-1) ?? '')).toEqual([
+      '',
+      'browser.openOutside',
+      'pane.splitDown',
+      'pane.splitRight',
+      'pane.zoom',
+      'browser.ports',
+    ]);
+  });
+
+  it('says where the page is as machine : port, a dropdown of the machine’s ports read as the keyboard or the pointer comes, choosing one opening it', async () => {
+    const calls = fakeBrowserApi({
+      listening: () =>
+        json({
+          ports: [
+            { port: 5174, process: 'vite' },
+            { port: 3000, process: 'node' },
+          ],
+        }),
+      forwards: () => json({ forwards: [{ m: 'a', port: 3000, local: 3000, created: '', connections: 0 }], available: true }),
+    });
+    h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 }, { asked: true });
+    await flush();
+    const button = h.host.querySelector<HTMLButtonElement>('.browser-bar .browser-origin')!;
+    expect(button.getAttribute('aria-label')).toBe(t('browser.originLabel', { machine: 'Box', port: 3000 }));
+    expect(calls.some((c) => c.url.includes('/listening'))).toBe(false);
+    // The keyboard (or the pointer) coming to it reads the machine's ports.
+    await act(async () => button.focus());
+    await flush();
+    expect(calls.filter((c) => c.url === '/api/m/a/p/browser/listening').length).toBe(1);
+    await click(button);
+    const rows = [...document.querySelectorAll<HTMLElement>('.picker [role="option"]')];
+    expect(rows.map((r) => r.dataset.value)).toEqual(['3000', '5174']);
+    expect(rows[1].textContent).toContain('vite');
+    await click(rows[1]);
+    await flush();
+    expect(h.view()).toMatchObject({ url: 'http://localhost:5174/', m: 'a', port: 5174 });
+    expect(forwardGranted('a', 5174)).toBe(true);
+    h.unmount();
+    // A page of another site has no origin of a machine's port.
+    fakeBrowserApi();
+    h = await mountPane({ url: 'https://example.com/' });
+    await flush();
+    expect(h.host.querySelector('.browser-origin')).toBeNull();
+  });
+
+  it('says in the Ports popover what pressing each port does: shown here, open, forward and open', async () => {
+    fakeBrowserApi({
+      listening: () =>
+        json({
+          ports: [
+            { port: 3000, process: 'node', protocol: 'http' },
+            { port: 5174, process: 'vite', protocol: 'http' },
+            { port: 8888, process: 'jupyter', protocol: 'http' },
+          ],
+        }),
+      forwards: () =>
+        json({
+          forwards: [
+            { m: 'a', port: 3000, local: 3000, created: '', connections: 0 },
+            { m: 'a', port: 5174, local: 5174, created: '', connections: 0 },
+          ],
+          available: true,
+        }),
+    });
+    h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
+    await flush();
+    await click(portsButton());
+    await flush();
+    const rows = [...popover()!.querySelectorAll<HTMLElement>('button.browser-port')];
+    expect(rows.map((r) => [r.dataset.port, r.dataset.state, r.querySelector('.browser-port-action')?.textContent])).toEqual([
+      ['3000', 'current', t('browser.portsCurrent')],
+      ['5174', 'open', t('browser.portsOpenAction')],
+      ['8888', 'forward', t('browser.askForward')],
+    ]);
+  });
+
+  describe('with Agent Collaboration', () => {
+    withService(CollabLinkService, () => ({
+      ChatIndicator: () => null,
+      BrowserAgentNotice: ({ viewId }: { viewId: string }) => createElement('div', { 'data-agent-notice': viewId }),
+    }));
+
+    it('says under the address what the agents do with the page, by its view id', async () => {
+      fakeBrowserApi();
+      h = await mountPane({ url: 'https://example.com/' });
+      await flush();
+      const notice = h.host.querySelector<HTMLElement>('[data-agent-notice]')!;
+      expect(notice.dataset.agentNotice).toBe('a|p1');
+      expect(notice.previousElementSibling?.className).toBe('browser-bar');
+    });
+  });
+
+  it('covers a page it cannot show with what keeps it and the next step', async () => {
+    fakeBrowserApi();
+    h = await mountPane({ url: 'http://localhost:3000/', m: 'a', port: 3000 });
+    await flush();
+    const ask = h.host.querySelector('[data-testid="browser-ask"]')!;
+    expect(ask.querySelector('.ui-empty-title')?.textContent).toBe(t('browser.askTitle', { machine: 'Box', port: 3000 }));
+    expect(ask.querySelector('button.primary')?.textContent).toBe(t('browser.askForward'));
   });
 });

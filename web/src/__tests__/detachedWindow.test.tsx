@@ -75,6 +75,7 @@ import { tabMenu } from '../menus';
 import { isItem } from '../contextMenu';
 import { Workspace } from '../components/Workspace';
 import { DetachedTabApp } from '../components/DetachedTabApp';
+import { undoToast } from '../ui/toast';
 import { Palette } from '../components/Palette';
 import { CodeLayer } from '../plugins/vscode/CodeLayer';
 import { BrowserLayer } from '../plugins/browser/BrowserLayer';
@@ -1075,6 +1076,57 @@ describe('detached tab windows', () => {
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     btn.remove();
+  });
+
+  it('draws its toasts in the one notification area of the window, in its corner, with their dismiss and action', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
+    shellRef.current = {
+      detached: true,
+      onCommand: () => () => {},
+      pathForFile: () => '',
+      setUnsaved: vi.fn(),
+      onCloseRequest: () => () => {},
+      answerClose: vi.fn(),
+      windows: { openTab: vi.fn(async () => true), focusMain: vi.fn(), isOverMain: vi.fn(async () => false) },
+      browser: {},
+    };
+    await act(async () => root.render(createElement(DetachedTabApp, { m: 'local', pane: 't1' })));
+    await flush();
+    const undo = vi.fn();
+    act(() => void undoToast('Archived', undo));
+    const regions = document.querySelectorAll('[data-notifications]');
+    expect(regions).toHaveLength(1);
+    // No status bar in this window: the area sits in its corner.
+    expect(regions[0].hasAttribute('data-corner')).toBe(true);
+    const toast = regions[0].querySelector<HTMLElement>('[data-toast]')!;
+    expect(toast.dataset.kind).toBe('undo');
+    expect(toast.querySelector('[data-action="dismiss"]')?.getAttribute('aria-label')).toBe(t('toast.dismiss'));
+    await act(async () => toast.querySelector<HTMLButtonElement>('[data-toast-action]')!.click());
+    expect(undo).toHaveBeenCalledTimes(1);
+    expect(useStore.getState().toasts).toEqual([]);
+    // No other renderer of toasts is left in the page.
+    expect(document.querySelector('.toasts, .toast')).toBeNull();
+  });
+
+  it('says it waits for the tab with the kit’s loading state while the layout has not come', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
+    shellRef.current = {
+      detached: true,
+      onCommand: () => () => {},
+      pathForFile: () => '',
+      setUnsaved: vi.fn(),
+      onCloseRequest: () => () => {},
+      answerClose: vi.fn(),
+      windows: { openTab: vi.fn(async () => true), focusMain: vi.fn(), isOverMain: vi.fn(async () => false) },
+      browser: {},
+    };
+    await act(async () => root.render(createElement(DetachedTabApp, { m: 'local', pane: 'nowhere' })));
+    await flush();
+    const waiting = document.querySelector<HTMLElement>('.workspace-empty[data-empty="waiting"]')!;
+    expect(waiting.querySelector('.ui-loading')!.getAttribute('role')).toBe('status');
+    expect(waiting.textContent).toBe(t('workspace.waiting'));
   });
 
   it('subscribes to /api/ui/ws in local mode and pastes event-driven via withPane once mounted', async () => {

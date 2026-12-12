@@ -33,8 +33,8 @@ export interface Command {
   section: string;
   when: When;
   defaults: readonly Default[];
-  /** A command held down (push-to-talk): its keys may also be a modifier
-   * gesture (keys.ts), "alt" held alone or "alt alt" tapped twice. */
+  /** A command held down (push-to-talk, key hints): its keys may also be a
+   * modifier gesture (keys.ts), "alt" held alone or "alt alt" tapped twice. */
   gestures?: boolean;
 }
 
@@ -47,6 +47,8 @@ export const SECTIONS: readonly Section[] = [
   { id: 'view', order: 50 },
   { id: 'find', order: 60 },
   { id: 'code', order: 70 },
+  { id: 'git', order: 80 },
+  { id: 'agent', order: 90 },
 ];
 
 const macApp: Platform[] = ['mac'];
@@ -67,8 +69,8 @@ const always = (id: string, section: string, ...defaults: Default[]): Command =>
 /** Every command, with the desktop app's direct shortcuts as defaults: on
  * macOS the Cmd keys of Terminal.app, iTerm, Chrome and VS Code (Cmd+T,
  * Cmd+1…9, Cmd+Option+arrows, Cmd+Shift+Enter…); on Windows and Linux
- * Ctrl+Shift keys (as terminal emulators use, since Ctrl+W and Ctrl+T are
- * keys of shells), Ctrl+Tab and Alt with a digit (as GNOME Terminal,
+ * Ctrl+Shift keys (as terminal emulators use, since Ctrl+W is a key of
+ * shells; New Tab's Ctrl+T is a browser's, below), Ctrl+Tab and Alt with a digit (as GNOME Terminal,
  * Konsole and Windows Terminal switch tabs), platform-native splits and
  * workspace switches (Alt+Shift++/Alt+Shift+- on Windows Terminal;
  * Ctrl+Shift+D/O and Ctrl+Alt+Up/Down on Linux), Alt+Left/Right for pane
@@ -96,6 +98,17 @@ export const COMMANDS: readonly Command[] = [
   // the keyboard is: Option/Alt held alone listens until it is let go. Its
   // keys may be a modifier held or tapped twice ("alt alt") or any key.
   { ...always('ai.pushToTalk', 'app', { key: 'alt', platforms: [] }), gestures: true },
+  // The window's undo history (web/src/ui/undoHistory.ts): the newest of the
+  // app's own actions that can still be undone (a closing, a move, a bulk
+  // action, a removal). Not while a terminal has the keyboard (Ctrl+Z is
+  // the program's suspend), and the page leaves the key to fields and
+  // editors, which undo their own text.
+  editor('app.undo', 'app', on(macApp, 'cmd+z'), on(winLinuxApp, 'ctrl+z')),
+  cmd('app.undoHistory', 'app'),
+  // A letter beside every control in view, typed to press it
+  // (web/src/keyHints.ts): Cmd (Ctrl elsewhere) held alone, the key of
+  // every shortcut, whose press alone takes no key from a terminal.
+  { ...always('app.keyHints', 'app', on(macApp, 'cmd'), on(winLinuxApp, 'ctrl')), gestures: true },
 
   cmd('workspace.switch', 'workspace', on(macApp, 'cmd+p'), on(winLinuxApp, 'ctrl+shift+k')),
   cmd('workspace.next', 'workspace', on(macApp, 'cmd+ctrl+down'), on(winApp, 'ctrl+shift+pagedown'), on(linuxApp, 'ctrl+alt+down')),
@@ -202,6 +215,11 @@ export const COMMANDS: readonly Command[] = [
   // The right sidebar: the plugins' panels (web/src/plugins), with VS
   // Code's key for its secondary sidebar.
   cmd('view.togglePanel', 'view', on(macApp, 'cmd+alt+b'), on(winLinuxApp, 'alt+shift+b')),
+  // The dock under the panes (the panels placed at the bottom), with VS
+  // Code's key for its panel on macOS; ctrl+shift+j on Windows and Linux,
+  // where ctrl+j is a terminal's newline. Inside VS Code its own cmd+j
+  // (its panel) runs instead.
+  cmd('view.toggleDock', 'view', on(macApp, 'cmd+j'), on(winLinuxApp, 'ctrl+shift+j')),
   // The right sidebar's next or previous tool in the rail's order (also
   // Cmd/Alt held with a vertical swipe, web/src/panelSwipe.ts); no keys.
   cmd('view.panel.next', 'view'),
@@ -238,6 +256,10 @@ export const COMMANDS: readonly Command[] = [
   cmd('view.panel.collab', 'view'),
   // The whiteboard plugin's panel of every board (web/src/plugins/whiteboard).
   cmd('view.panel.whiteboard', 'view'),
+  // The status bar's popover of uploads and downloads (web/src/plugins/transfers).
+  cmd('transfers.show', 'view'),
+  // The context basket's panel (web/src/plugins/basket).
+  cmd('view.panel.basket', 'view'),
   // The Browser plugin's Port Forwards right-hand panel (web/src/plugins/browser).
   cmd('browser.forwards', 'view'),
 
@@ -245,12 +267,36 @@ export const COMMANDS: readonly Command[] = [
   cmd('find.next', 'find', on(macApp, 'cmd+g')),
   cmd('find.previous', 'find', on(macApp, 'cmd+shift+g')),
 
-  // Inside VS Code its own cmd+j (its panel) runs instead; on a VS Code
-  // pane whose header has the keyboard (the bridge extension's ctrl+b) it
-  // shows the pane focused before it.
-  cmd('code.open', 'code', on(macApp, 'cmd+j'), on(winLinuxApp, 'ctrl+shift+j')),
+  // No key: cmd+j and ctrl+shift+j are Toggle Bottom Panel's. Run on a VS
+  // Code pane whose header has the keyboard (the bridge extension's
+  // ctrl+b), it shows the pane focused before it.
+  cmd('code.open', 'code'),
   cmd('code.diff', 'code'),
   cmd('code.gitGraph', 'code'),
+  // A VS Code pane's window loaded again, and a machine's code-server
+  // stopped (after asking).
+  cmd('code.reload', 'code'),
+  cmd('code.stop', 'code'),
+
   // The Git plugin's graph pane.
-  cmd('git.graph', 'code'),
+  cmd('git.graph', 'git'),
+  // What the Git panel's menu asks a name for, in a quick input, on the
+  // repository the panel shows or the focused pane's: a branch (checked out
+  // or not), the current branch's new name, a tag at HEAD, a stash (with
+  // untracked files or without). No keys: VS Code has none for them either.
+  cmd('git.branch.create', 'git'),
+  cmd('git.branch.createNoCheckout', 'git'),
+  cmd('git.branch.rename', 'git'),
+  cmd('git.tag.create', 'git'),
+  cmd('git.stash.push', 'git'),
+  cmd('git.stash.pushTracked', 'git'),
+
+  // Hand to Agent and the context basket (web/src/plugins/basket): objects
+  // handed to a chat or a terminal's agent as a draft the user sends, one
+  // at a time from their menus or collected in the basket first. No keys:
+  // they act on what a menu or a selection names.
+  cmd('agent.handTo', 'agent'),
+  cmd('basket.add', 'agent'),
+  cmd('basket.handTo', 'agent'),
+  cmd('basket.clear', 'agent'),
 ];

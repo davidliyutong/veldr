@@ -8,12 +8,24 @@
 // {page: 'aiproviders', row}), it shows that purpose (purpose.<id>) or provider
 // (provider:<id>).
 
-import { Suspense, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState, type InputHTMLAttributes, type MouseEvent, type ReactNode } from 'react';
 import { KeyRound, PlugZap, Trash2 } from 'lucide-react';
 import { t, type MessageKey } from '../i18n';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { confirmDialog } from '../dialog';
-import { Select, StatusBadge, Switch, TabPanel, Tabs, undoToast, type Status } from '../ui';
+import {
+  disabledReasonText,
+  disabledTriggerProps,
+  Select,
+  StatusBadge,
+  Switch,
+  TabPanel,
+  Tabs,
+  Tooltip,
+  undoToast,
+  type DisabledReason,
+  type Status,
+} from '../ui';
 import { setSetting, useSettings } from '../settings';
 import { useStore } from '../state/store';
 import { pluginSwitch, usePluginList, usePluginOn } from '../plugins/registry';
@@ -40,6 +52,7 @@ import {
 } from './types';
 import { anyString, oneOf, useSettingsMemory } from '../components/settings/memory';
 import type { CorePageProps } from '../components/settings/pages';
+import { SettingItem } from '../components/settings/SettingItem';
 
 export const AI_PAGE = 'aiproviders';
 type Tab = 'providers' | 'purposes';
@@ -160,6 +173,7 @@ function ProvidersTab({ viewOnly, onOpen, onAddApi }: { viewOnly: boolean; onOpe
     status: <ProviderRowStatus provider={p} viewOnly={viewOnly} />,
     on: p.enabled,
     locked: viewOnly,
+    lockedReason: viewOnly ? 'viewOnly' : undefined,
     modified: p.visibleModels.length > 0 || p.manualModels.length > 0,
   }));
   const add = (e: MouseEvent<HTMLButtonElement>) => {
@@ -271,7 +285,11 @@ function addMenu(addable: readonly Addable[], onAddApi: (t: ApiType) => void, on
 }
 
 /** The form that adds an API endpoint: its name, base URL, key and (for a
- * compatible one) how it completes code. */
+ * compatible one) how it completes code. It stays a page of its own, its
+ * fields laid out as the settings' rows, rather than the kit's InlineForm:
+ * each field says what it is for, a compatible endpoint has a fourth (how
+ * it completes code, chosen from a list) and the page says where the key
+ * goes, none of which an inline form of up to three fields has. */
 function AddApiProvider({ type, onDone, onCancel }: { type: ApiType; onDone(id: string): void; onCancel(): void }) {
   const [name, setName] = useState('');
   const [baseUrl, setBaseUrl] = useState(type === 'openai-compatible' ? '' : DEFAULT_BASE_URLS[type]);
@@ -279,7 +297,14 @@ function AddApiProvider({ type, onDone, onCancel }: { type: ApiType; onDone(id: 
   const [fim, setFim] = useState<FimStyle | ''>('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  // Why Add cannot act yet: it is adding, or a compatible endpoint has no address.
+  const blocked: DisabledReason | undefined = busy
+    ? 'running'
+    : type === 'openai-compatible' && !baseUrl.trim()
+      ? { text: t('ui.form.fill', { field: t('aiProviders.field.baseUrl') }) }
+      : undefined;
   const submit = async () => {
+    if (blocked) return;
     setBusy(true);
     setError(undefined);
     try {
@@ -310,7 +335,13 @@ function AddApiProvider({ type, onDone, onCancel }: { type: ApiType; onDone(id: 
     >
       <ProviderPageHead logo={logoOf({ type, name: '' })} name={t('aiProviders.addTitle', { type: typeLabel(type) })} onBack={onCancel} />
       <Field label={t('aiProviders.field.name')}>
-        <input className="settings-input" value={name} placeholder={typeLabel(type)} onChange={(e) => setName(e.target.value)} />
+        <input
+          className="settings-input"
+          value={name}
+          placeholder={typeLabel(type)}
+          aria-label={t('aiProviders.field.name')}
+          onChange={(e) => setName(e.target.value)}
+        />
       </Field>
       <Field
         label={t('aiProviders.field.baseUrl')}
@@ -322,6 +353,7 @@ function AddApiProvider({ type, onDone, onCancel }: { type: ApiType; onDone(id: 
           required={type === 'openai-compatible'}
           placeholder="https://…/v1"
           spellCheck={false}
+          aria-label={t('aiProviders.field.baseUrl')}
           onChange={(e) => setBaseUrl(e.target.value)}
         />
       </Field>
@@ -336,6 +368,7 @@ function AddApiProvider({ type, onDone, onCancel }: { type: ApiType; onDone(id: 
           data-1p-ignore=""
           data-lpignore="true"
           value={apiKey}
+          aria-label={t('aiProviders.field.apiKey')}
           onChange={(e) => setApiKey(e.target.value)}
         />
       </Field>
@@ -347,9 +380,11 @@ function AddApiProvider({ type, onDone, onCancel }: { type: ApiType; onDone(id: 
         </p>
       )}
       <div className="row">
-        <button type="submit" className="primary" disabled={busy || (type === 'openai-compatible' && !baseUrl.trim())}>
-          {t('aiProviders.addSubmit')}
-        </button>
+        <Tooltip disabledReason={blocked}>
+          <button type="submit" className="primary" {...disabledTriggerProps(blocked)}>
+            {t('aiProviders.addSubmit')}
+          </button>
+        </Tooltip>
         <button type="button" onClick={onCancel}>
           {t('aiProviders.cancel')}
         </button>
@@ -358,17 +393,39 @@ function AddApiProvider({ type, onDone, onCancel }: { type: ApiType; onDone(id: 
   );
 }
 
-function Field({ label, desc, children }: { label: string; desc?: string; children: ReactNode }) {
+/** A field of a provider as a settings row: its name and what it is for
+ * on the left, its control on the right. */
+function Field({ label, desc, children, className }: { label: string; desc?: ReactNode; children: ReactNode; className?: string }) {
   return (
-    <label className="setting ai-provider-field">
-      <span className="setting-title">{label}</span>
-      {desc && <span className="setting-desc">{desc}</span>}
-      {children}
-    </label>
+    <SettingItem
+      className={['ai-provider-field', className].filter(Boolean).join(' ')}
+      title={label}
+      description={desc}
+      control={children}
+    />
   );
 }
 
-function FimField({ value, onChange, disabled }: { value: FimStyle | ''; onChange(v: FimStyle | ''): void; disabled?: boolean }) {
+/** A text field of a provider's page that the user cannot change now: read
+ * only, its hint saying why (view only, or not the hub's administrator). */
+function LockedInput({ reason, ...props }: { reason: DisabledReason | undefined } & InputHTMLAttributes<HTMLInputElement>) {
+  if (reason === undefined) return <input {...props} />;
+  return (
+    <Tooltip disabledReason={reason}>
+      <input {...props} readOnly aria-disabled />
+    </Tooltip>
+  );
+}
+
+function FimField({
+  value,
+  onChange,
+  disabledReason,
+}: {
+  value: FimStyle | '';
+  onChange(v: FimStyle | ''): void;
+  disabledReason?: DisabledReason;
+}) {
   return (
     <Field label={t('aiProviders.field.fim')} desc={t('aiProviders.field.fim.desc')}>
       <Select<FimStyle | 'none'>
@@ -377,7 +434,7 @@ function FimField({ value, onChange, disabled }: { value: FimStyle | ''; onChang
           ...FIM_STYLES.map((s) => ({ value: s, label: t(`aiProviders.fim.${s}` as MessageKey) })),
         ]}
         value={value || 'none'}
-        disabled={disabled}
+        disabledReason={disabledReason}
         aria-label={t('aiProviders.field.fim')}
         onChange={(v) => onChange(v === 'none' ? '' : v)}
       />
@@ -403,6 +460,9 @@ function ProviderPage({
   const p = useProviders((s) => s.providers.find((x) => x.id === id));
   const level = useSettings((s) => s.level);
   const admin = level === 'admin' && !viewOnly;
+  // Why the endpoint cannot be changed here: view only, or an operator
+  // (the hub's administrators set endpoints and keys).
+  const editReason: DisabledReason | undefined = viewOnly ? 'viewOnly' : admin ? undefined : 'noPermission';
   const panels = useProviderPanels((s) => s.list);
   if (!p) {
     return (
@@ -429,25 +489,28 @@ function ProviderPage({
           )
         }
       />
-      <div className="setting bool">
-        <div className="setting-head">
-          <span className="setting-title">{t('aiProviders.enabled')}</span>
-          <span className="setting-switch">
-            <Switch
-              checked={p.enabled}
-              aria-label={t('aiProviders.toggle', { provider: nameOf(p) })}
-              disabled={viewOnly}
-              onChange={(on) => void toggle(p.id, on)}
-            />
-          </span>
-        </div>
-        <div className="setting-desc">
-          {[typeLabel(p.type), capsLabel(p.caps)].filter(Boolean).join(' · ')}
-          {p.enabled && !p.status.available && <span className="ai-provider-why"> — {reasonLabel(p.status.reason)}</span>}
-        </div>
-      </div>
+      <SettingItem
+        className="bool"
+        data-provider-enabled=""
+        title={t('aiProviders.enabled')}
+        description={
+          <>
+            {[typeLabel(p.type), capsLabel(p.caps)].filter(Boolean).join(' · ')}
+            {p.enabled && !p.status.available && <span className="ai-provider-why"> — {reasonLabel(p.status.reason)}</span>}
+          </>
+        }
+        control={
+          <Switch
+            checked={p.enabled}
+            aria-label={t('aiProviders.toggle', { provider: nameOf(p) })}
+            disabled={viewOnly}
+            title={viewOnly ? disabledReasonText('viewOnly') : undefined}
+            onChange={(on) => void toggle(p.id, on)}
+          />
+        }
+      />
       <UsedBy provider={p} onPurposes={onPurposes} />
-      {isApiType(p.type) && <Endpoint provider={p} admin={admin} />}
+      {isApiType(p.type) && <Endpoint provider={p} reason={editReason} />}
       <Suspense fallback={null}>
         {own.map((x) => (
           <x.component key={x.id} provider={p} viewOnly={viewOnly} />
@@ -465,29 +528,34 @@ function UsedBy({ provider, onPurposes }: { provider: ProviderView; onPurposes()
   const used = purposes.filter((pp) => parsePurpose(String(values[pp.key]?.value ?? pp.value))?.provider === provider.id);
   if (!used.length) return null;
   return (
-    <div className="setting">
-      <span className="setting-title">{t('aiProviders.usedBy')}</span>
-      <div className="ai-chips">
-        {used.map((pp) => (
-          <button
-            key={pp.id}
-            type="button"
-            className="ghost sm ai-chip"
-            onClick={() => {
-              useStore.getState().setSettingsView({ row: pp.key });
-              onPurposes();
-            }}
-          >
-            {purposeTitle(pp)}
-          </button>
-        ))}
-      </div>
-    </div>
+    <SettingItem
+      title={t('aiProviders.usedBy')}
+      data-provider-used-by=""
+      wide={
+        <div className="ui-flow ai-chips">
+          {used.map((pp) => (
+            <button
+              key={pp.id}
+              type="button"
+              className="ghost sm ai-chip"
+              onClick={() => {
+                useStore.getState().setSettingsView({ row: pp.key });
+                onPurposes();
+              }}
+            >
+              {purposeTitle(pp)}
+            </button>
+          ))}
+        </div>
+      }
+    />
   );
 }
 
-/** An API provider's name, base URL, key and code completion. */
-function Endpoint({ provider: p, admin }: { provider: ProviderView; admin: boolean }) {
+/** An API provider's name, base URL, key and code completion; reason says
+ * why they cannot be changed here (view only, not an administrator). */
+function Endpoint({ provider: p, reason }: { provider: ProviderView; reason: DisabledReason | undefined }) {
+  const admin = reason === undefined;
   const [name, setName] = useState(p.name);
   const [baseUrl, setBaseUrl] = useState(p.baseUrl ?? '');
   const [key, setKey] = useState('');
@@ -529,35 +597,43 @@ function Endpoint({ provider: p, admin }: { provider: ProviderView; admin: boole
       return;
     await save({ baseUrl: baseUrl.trim() }, t('aiProviders.saved'));
   };
+  const busyReason: DisabledReason | undefined = busy ? 'running' : undefined;
+  const keyReason: DisabledReason | undefined =
+    busyReason ?? (key.trim() ? undefined : { text: t('ui.form.fill', { field: t('aiProviders.field.apiKey') }) });
   return (
-    <div>
+    <div data-provider-endpoint="">
       <Field label={t('aiProviders.field.name')}>
-        <input
+        <LockedInput
+          reason={reason}
           className="settings-input"
           value={name}
-          disabled={!admin}
+          aria-label={t('aiProviders.field.name')}
           onChange={(e) => setName(e.target.value)}
-          onBlur={() => name.trim() && name.trim() !== p.name && void save({ name: name.trim() }, t('aiProviders.saved'))}
+          onBlur={() => admin && name.trim() && name.trim() !== p.name && void save({ name: name.trim() }, t('aiProviders.saved'))}
         />
       </Field>
       <Field label={t('aiProviders.field.baseUrl')}>
         <span className="row">
-          <input
+          <LockedInput
+            reason={reason}
             className="settings-input"
             value={baseUrl}
             spellCheck={false}
-            disabled={!admin}
+            aria-label={t('aiProviders.field.baseUrl')}
             onChange={(e) => setBaseUrl(e.target.value)}
             onKeyDown={(e) => {
+              if (!admin) return;
               if (e.key === 'Enter' && urlChanged) void saveUrl();
               if (e.key === 'Escape') setBaseUrl(p.baseUrl ?? '');
             }}
           />
           {admin && urlChanged && (
             <>
-              <button type="button" className="sm" disabled={busy} onClick={() => void saveUrl()}>
-                {t('aiProviders.baseUrl.save')}
-              </button>
+              <Tooltip disabledReason={busyReason}>
+                <button type="button" className="sm" onClick={() => void saveUrl()} {...disabledTriggerProps(busyReason)}>
+                  {t('aiProviders.baseUrl.save')}
+                </button>
+              </Tooltip>
               <button type="button" className="sm ghost" onClick={() => setBaseUrl(p.baseUrl ?? '')}>
                 {t('aiProviders.cancel')}
               </button>
@@ -565,8 +641,7 @@ function Endpoint({ provider: p, admin }: { provider: ProviderView; admin: boole
           )}
         </span>
       </Field>
-      <div className="setting ai-provider-field">
-        <span className="setting-title">{t('aiProviders.field.apiKey')}</span>
+      <Field label={t('aiProviders.field.apiKey')} desc={t('aiProviders.key.where')}>
         {p.key?.set && !replacing ? (
           <div className="row">
             <KeyRound aria-hidden className="muted" />
@@ -576,24 +651,26 @@ function Endpoint({ provider: p, admin }: { provider: ProviderView; admin: boole
                 <button type="button" className="sm" onClick={() => setReplacing(true)}>
                   {t('aiProviders.key.replace')}
                 </button>
-                <button
-                  type="button"
-                  className="sm danger"
-                  disabled={busy}
-                  onClick={async () => {
-                    if (
-                      await confirmDialog({
-                        title: t('aiProviders.key.removeTitle', { provider: nameOf(p) }),
-                        message: t('aiProviders.key.removeMessage'),
-                        confirm: t('aiProviders.key.remove'),
-                        danger: true,
-                      })
-                    )
-                      void run(() => providersApi.deleteKey(p.id));
-                  }}
-                >
-                  {t('aiProviders.key.remove')}
-                </button>
+                <Tooltip disabledReason={busyReason}>
+                  <button
+                    type="button"
+                    className="sm danger"
+                    {...disabledTriggerProps(busyReason)}
+                    onClick={async () => {
+                      if (
+                        await confirmDialog({
+                          title: t('aiProviders.key.removeTitle', { provider: nameOf(p) }),
+                          message: t('aiProviders.key.removeMessage'),
+                          confirm: t('aiProviders.key.remove'),
+                          danger: true,
+                        })
+                      )
+                        void run(() => providersApi.deleteKey(p.id));
+                    }}
+                  >
+                    {t('aiProviders.key.remove')}
+                  </button>
+                </Tooltip>
               </>
             )}
           </div>
@@ -602,7 +679,7 @@ function Endpoint({ provider: p, admin }: { provider: ProviderView; admin: boole
             className="row"
             onSubmit={(e) => {
               e.preventDefault();
-              if (key.trim())
+              if (key.trim() && !busy)
                 void run(() => providersApi.setKey(p.id, key.trim()), t('aiProviders.key.saved')).then(() => {
                   setKey('');
                   // Its models, at once rather than on the first Refresh.
@@ -617,39 +694,48 @@ function Endpoint({ provider: p, admin }: { provider: ProviderView; admin: boole
               data-1p-ignore=""
               data-lpignore="true"
               value={key}
+              aria-label={t('aiProviders.field.apiKey')}
               placeholder={t(p.type === 'openai-compatible' ? 'aiProviders.field.apiKey.optional' : 'aiProviders.field.apiKey.desc')}
               onChange={(e) => setKey(e.target.value)}
             />
-            <button type="submit" className="sm" disabled={busy || !key.trim()}>
-              {t('aiProviders.key.save')}
-            </button>
+            <Tooltip disabledReason={keyReason}>
+              <button type="submit" className="sm" {...disabledTriggerProps(keyReason)}>
+                {t('aiProviders.key.save')}
+              </button>
+            </Tooltip>
           </form>
         ) : (
           <span className="muted small">{t(p.key?.set ? 'aiProviders.key.set' : 'aiProviders.key.none')}</span>
         )}
-        <span className="setting-desc">{t('aiProviders.key.where')}</span>
-      </div>
-      {p.type === 'openai-compatible' && <FimField value={p.fim ?? ''} disabled={!admin} onChange={(v) => void save({ fim: v || null })} />}
+      </Field>
+      {p.type === 'openai-compatible' && (
+        <FimField value={p.fim ?? ''} disabledReason={reason} onChange={(v) => void save({ fim: v || null })} />
+      )}
       {admin && (
         <div className="row ai-provider-test">
-          <button
-            type="button"
-            className="sm"
-            disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                const r = await providersApi.test(p.id);
-                setNotice({ ok: true, text: t('aiProviders.test.ok', { ms: r.latencyMs, n: r.models }) });
-                useProviders.setState((s) => ({ models: Object.fromEntries(Object.entries(s.models).filter(([k]) => k !== p.id)) }));
-              })
-            }
-          >
-            <PlugZap aria-hidden /> {t(busy ? 'aiProviders.testing' : 'aiProviders.test')}
-          </button>
-          {notice && <span className={notice.ok ? 'muted small' : 'error small'}>{notice.text}</span>}
+          <Tooltip disabledReason={busyReason}>
+            <button
+              type="button"
+              className="sm"
+              {...disabledTriggerProps(busyReason)}
+              onClick={() =>
+                void run(async () => {
+                  const r = await providersApi.test(p.id);
+                  setNotice({ ok: true, text: t('aiProviders.test.ok', { ms: r.latencyMs, n: r.models }) });
+                  useProviders.setState((s) => ({ models: Object.fromEntries(Object.entries(s.models).filter(([k]) => k !== p.id)) }));
+                })
+              }
+            >
+              <PlugZap aria-hidden /> {t(busy ? 'aiProviders.testing' : 'aiProviders.test')}
+            </button>
+          </Tooltip>
         </div>
       )}
-      {!admin && notice && <p className={notice.ok ? 'muted small' : 'error small'}>{notice.text}</p>}
+      {notice && (
+        <p className={`ai-provider-notice ${notice.ok ? 'muted small' : 'error small'}`} role={notice.ok ? 'status' : 'alert'}>
+          {notice.text}
+        </p>
+      )}
     </div>
   );
 }
@@ -684,12 +770,12 @@ function Models({ provider: p, viewOnly }: { provider: ProviderView; viewOnly: b
     }
   };
   return (
-    <div className="setting" data-provider-models="">
+    <div data-provider-models="">
       <ModelChecklist
         models={state?.models ?? []}
         visible={p.visibleModels}
         manual={p.manualModels}
-        disabled={viewOnly}
+        disabledReason={viewOnly ? 'viewOnly' : undefined}
         loading={state?.loading}
         refreshing={state?.refreshing}
         fetchedAt={state?.fetchedAt}
@@ -809,24 +895,24 @@ function PurposesTab({
             const v = parsePurpose(value);
             const ready = purposeReadiness(value, providers, models);
             return (
-              <div
+              <SettingItem
                 key={pp.id}
-                className={`setting ai-purpose ${focus === pp.key ? 'asked' : ''}`}
+                className={`ai-purpose ${focus === pp.key ? 'asked' : ''}`}
                 data-key={pp.key}
                 data-ready={ready.status}
-              >
-                <div className="setting-head">
-                  <span className="setting-title">{purposeTitle(pp)}</span>
+                title={purposeTitle(pp)}
+                description={desc}
+                control={
                   <ModelPicker
                     purpose={pp}
                     value={value}
-                    disabled={viewOnly}
+                    disabledReason={viewOnly ? 'viewOnly' : undefined}
                     canAdd={!viewOnly}
                     aria-label={purposeTitle(pp)}
                     onChange={(next) => void setSetting(pp.key, next)}
                   />
-                </div>
-                {desc && <div className="setting-desc">{desc}</div>}
+                }
+              >
                 <div className="ai-purpose-foot small">
                   <StatusBadge status={ready.status}>{ready.label}</StatusBadge>
                   {v && providers.some((x) => x.id === v.provider) && (
@@ -835,7 +921,7 @@ function PurposesTab({
                     </button>
                   )}
                 </div>
-              </div>
+              </SettingItem>
             );
           })}
         </section>

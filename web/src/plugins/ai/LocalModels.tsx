@@ -6,14 +6,14 @@
 // use it; cancelling a download under way is held (the guards of
 // docs/features/52-ui-components.md).
 
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Download, Trash2, X } from 'lucide-react';
 import { purposeTitle } from '../../ai/labels';
+import { SettingItem } from '../../components/settings/SettingItem';
 import { confirmDialog } from '../../dialog';
 import { t, type MessageKey } from '../../i18n';
 import { useSettings } from '../../settings';
-import { LoadingState } from '../../ui';
-import { HoldButton } from '../../ui/HoldButton';
+import { Card, disabledTriggerProps, HoldButton, LoadingState, StatusBadge, Tooltip, type DisabledReason, type Status } from '../../ui';
 import type { ProviderPanelProps } from '../../ai/panels';
 import { usePluginOn } from '../registry';
 import { aiApi, aiErrorText, formatBytes, reasonText, type RuntimeInstallStatus } from './api';
@@ -31,6 +31,26 @@ export function purposesUsing(model: string): string[] {
     out.push(purposeTitle({ id: key.slice('purpose.'.length), needs: 'text' }));
   }
   return out;
+}
+
+/** What a download's state means (ui/status.ts): ready once it is here,
+ * busy while it comes, an error when it failed, off otherwise. */
+function installStatus(state: string, failed?: boolean): Status {
+  if (state === 'installed' || state === 'bundled') return 'ready';
+  if (state === 'downloading' || state === 'verifying') return 'busy';
+  if (state === 'error' || failed) return 'error';
+  return 'off';
+}
+
+/** A button of a model's or the runtime's row that cannot act now says why. */
+function ActButton({ reason, onPress, children }: { reason: DisabledReason | undefined; onPress(): void; children: ReactNode }) {
+  return (
+    <Tooltip disabledReason={reason}>
+      <button type="button" className="sm" onClick={onPress} {...disabledTriggerProps(reason)}>
+        {children}
+      </button>
+    </Tooltip>
+  );
 }
 
 /** Asks before removing what is downloaded again to be used. */
@@ -56,7 +76,7 @@ export function AiRuntimeCard({ runtime, viewOnly }: { runtime: RuntimeInstallSt
   const received = runtime.received ?? 0;
   const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0;
   const meta = [runtime.platform, runtime.version, runtime.sizeBytes ? formatBytes(runtime.sizeBytes) : ''].filter(Boolean).join(' · ');
-  const badgeCls = runtime.state === 'bundled' || runtime.state === 'installed' ? 'ok' : runtime.error ? 'err' : 'off';
+  const reason: DisabledReason | undefined = viewOnly ? 'viewOnly' : busy ? 'running' : undefined;
 
   const run = async (fn: () => Promise<unknown>) => {
     if (viewOnly || busy) return;
@@ -73,13 +93,15 @@ export function AiRuntimeCard({ runtime, viewOnly }: { runtime: RuntimeInstallSt
   };
 
   return (
-    <div className="ai-model-card ai-runtime-card" data-ai-runtime="">
+    <Card data-ai-runtime="">
       <div className="ai-model-head">
-        <div>
-          <strong>{t('ai.runtime.title')}</strong>
-          <span className="small muted">{meta ? `${t('ai.runtime.desc')} · ${meta}` : t('ai.runtime.desc')}</span>
+        <div className="ai-model-name">
+          <strong className="ellipsis">{t('ai.runtime.title')}</strong>
+          <span className="small muted ellipsis">{meta ? `${t('ai.runtime.desc')} · ${meta}` : t('ai.runtime.desc')}</span>
         </div>
-        <span className={`ai-badge ${badgeCls}`}>{t(`ai.runtime.state.${runtime.state}` as MessageKey)}</span>
+        <StatusBadge status={installStatus(runtime.state, !!runtime.error)}>
+          {t(`ai.runtime.state.${runtime.state}` as MessageKey)}
+        </StatusBadge>
         {working ? (
           <HoldButton
             className="sm"
@@ -91,11 +113,9 @@ export function AiRuntimeCard({ runtime, viewOnly }: { runtime: RuntimeInstallSt
             <X aria-hidden /> {t('ai.cancel')}
           </HoldButton>
         ) : runtime.canInstall ? (
-          <button
-            type="button"
-            className="sm"
-            disabled={viewOnly || busy}
-            onClick={() =>
+          <ActButton
+            reason={reason}
+            onPress={() =>
               void run(async () => {
                 const next = await aiApi.installRuntime();
                 const cur = useAi.getState().status;
@@ -106,13 +126,11 @@ export function AiRuntimeCard({ runtime, viewOnly }: { runtime: RuntimeInstallSt
             }
           >
             <Download aria-hidden /> {t('ai.runtime.install')}
-          </button>
+          </ActButton>
         ) : runtime.canRemove ? (
-          <button
-            type="button"
-            className="sm"
-            disabled={viewOnly || busy}
-            onClick={() =>
+          <ActButton
+            reason={reason}
+            onPress={() =>
               void confirmRemove(
                 t('ai.runtime.removeTitle'),
                 t('ai.runtime.removeBody', { size: formatBytes(runtime.sizeBytes ?? total) }),
@@ -122,7 +140,7 @@ export function AiRuntimeCard({ runtime, viewOnly }: { runtime: RuntimeInstallSt
             }
           >
             <Trash2 aria-hidden /> {t('ai.runtime.remove')}
-          </button>
+          </ActButton>
         ) : null}
       </div>
       {working && (
@@ -144,7 +162,7 @@ export function AiRuntimeCard({ runtime, viewOnly }: { runtime: RuntimeInstallSt
           {notice ?? reasonText(runtime.error)}
         </div>
       )}
-    </div>
+    </Card>
   );
 }
 
@@ -172,22 +190,20 @@ export function LocalModelsPanel({ viewOnly }: ProviderPanelProps) {
       setBusy(undefined);
     }
   };
-  if (!status) {
-    return (
-      <div className="setting ai-local-models">
-        <div className="setting-title">{t('ai.local.title')}</div>
-        <LoadingState />
-      </div>
-    );
-  }
+  if (!status) return <SettingItem data-ai-local-models="" title={t('ai.local.title')} wide={<LoadingState />} />;
   const backend = status.engines.llama.activeBackend;
   const gpu = backend === 'metal' || backend === 'cuda';
   return (
-    <div className="setting ai-local-models">
-      <div className="setting-title">{t('ai.local.title')}</div>
-      <div className="setting-desc">
-        {t('ai.local.textEngine')}: {engineText(status?.engines.llama)} · {t('ai.local.speechEngine')}: {engineText(status?.engines.speech)}
-      </div>
+    <SettingItem
+      data-ai-local-models=""
+      title={t('ai.local.title')}
+      description={
+        <>
+          {t('ai.local.textEngine')}: {engineText(status?.engines.llama)} · {t('ai.local.speechEngine')}:{' '}
+          {engineText(status?.engines.speech)}
+        </>
+      }
+    >
       {status?.runtime && <AiRuntimeCard runtime={status.runtime} viewOnly={viewOnly} />}
       {notice && (
         <p className="error small" role="alert">
@@ -205,19 +221,18 @@ export function LocalModelsPanel({ viewOnly }: ProviderPanelProps) {
             const total = m.totalBytes && m.totalBytes > 0 ? m.totalBytes : m.sizeBytes;
             const pct = total > 0 ? Math.min(100, Math.round(((m.receivedBytes ?? 0) / total) * 100)) : 0;
             const recommended = m.recommendedFor && (m.recommendedFor === 'gpu') === gpu;
+            const reason: DisabledReason | undefined = viewOnly ? 'viewOnly' : busy === m.id ? 'running' : undefined;
             return (
-              <div key={m.id} className="ai-model-card" data-model={m.id}>
+              <Card key={m.id} data-model={m.id}>
                 <div className="ai-model-head">
-                  <div>
-                    <strong>{m.title}</strong>
-                    <span className="small muted">
+                  <div className="ai-model-name">
+                    <strong className="ellipsis">{m.title}</strong>
+                    <span className="small muted ellipsis">
                       {t(`ai.local.role.${m.role}` as MessageKey)} · {formatBytes(m.sizeBytes)} · {m.license}
                       {recommended ? ` · ${t('ai.local.recommended')}` : ''}
                     </span>
                   </div>
-                  <span className={`ai-badge ${m.state === 'installed' ? 'ok' : m.state === 'error' ? 'err' : 'off'}`}>
-                    {t(`ai.models.state.${m.state}` as MessageKey)}
-                  </span>
+                  <StatusBadge status={installStatus(m.state)}>{t(`ai.models.state.${m.state}` as MessageKey)}</StatusBadge>
                   {working ? (
                     <HoldButton
                       className="sm"
@@ -229,11 +244,9 @@ export function LocalModelsPanel({ viewOnly }: ProviderPanelProps) {
                       <X aria-hidden /> {t('ai.cancel')}
                     </HoldButton>
                   ) : m.state === 'installed' ? (
-                    <button
-                      type="button"
-                      className="sm"
-                      disabled={viewOnly || busy === m.id}
-                      onClick={() => {
+                    <ActButton
+                      reason={reason}
+                      onPress={() => {
                         const used = purposesUsing(m.id);
                         const size = formatBytes(m.sizeBytes);
                         void confirmRemove(
@@ -247,16 +260,11 @@ export function LocalModelsPanel({ viewOnly }: ProviderPanelProps) {
                       }}
                     >
                       <Trash2 aria-hidden /> {t('ai.models.remove')}
-                    </button>
+                    </ActButton>
                   ) : (
-                    <button
-                      type="button"
-                      className="sm"
-                      disabled={viewOnly || busy === m.id}
-                      onClick={() => void act(m.id, () => aiApi.installModel(m.id))}
-                    >
+                    <ActButton reason={reason} onPress={() => void act(m.id, () => aiApi.installModel(m.id))}>
                       <Download aria-hidden /> {t('ai.models.download')}
-                    </button>
+                    </ActButton>
                   )}
                 </div>
                 {working && (
@@ -270,10 +278,10 @@ export function LocalModelsPanel({ viewOnly }: ProviderPanelProps) {
                   </div>
                 )}
                 {m.state === 'error' && m.error && <div className="small error">{reasonText(m.error)}</div>}
-              </div>
+              </Card>
             );
           })}
       </div>
-    </div>
+    </SettingItem>
   );
 }

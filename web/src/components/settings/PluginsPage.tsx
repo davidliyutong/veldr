@@ -7,7 +7,7 @@
 // plugin is off. A switch whose setting machines can have of their own
 // (program windows) sets the value of every machine without one, and says
 // so.
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Search, Settings as SettingsIcon } from 'lucide-react';
 import { useSettings } from '../../settings';
 import { enableSetting, openPanesForPlugin, pluginSwitch, setPluginSwitch, usePluginList } from '../../plugins/registry';
@@ -16,10 +16,11 @@ import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
-import { EmptyState, Switch } from '../../ui';
+import { EmptyState, IconButton, Switch } from '../../ui';
 import { matchesText } from './helpers';
 import { anyString, useSettingsMemory } from './memory';
 import { DOMAIN_LABEL_KEYS, pluginSettingsPage, sectionDomain, SETTINGS_DOMAINS } from './pages';
+import { SettingItem } from './SettingItem';
 
 /** A plugin's switch (its enable setting), or "Always on". */
 export function PluginSwitch({ p, viewOnly, onError }: { p: PluginDef; viewOnly: boolean; onError(e: string | undefined): void }) {
@@ -28,7 +29,7 @@ export function PluginSwitch({ p, viewOnly, onError }: { p: PluginDef; viewOnly:
   return (
     <Switch
       checked={pluginSwitch(p, values)}
-      disabled={viewOnly}
+      disabledReason={viewOnly ? 'viewOnly' : undefined}
       aria-label={t(p.title)}
       onChange={async (on) => {
         if (!on) {
@@ -63,24 +64,46 @@ function SwitchNotes({ p }: { p: PluginDef }) {
   return <>{perMachine && <div className="muted small plugin-per-machine">{t('plugins.page.perMachine')}</div>}</>;
 }
 
+/** A plugin as a row of the settings (SettingItem): its icon and name,
+ * what it does, and its controls at the end. */
+function PluginItem({ p, notes, control }: { p: PluginDef; notes?: ReactNode; control?: ReactNode }) {
+  const Icon = p.icon;
+  return (
+    <SettingItem
+      className="plugin-item"
+      data-plugin={p.id}
+      title={
+        <>
+          <Icon className="plugin-icon" aria-hidden />
+          {t(p.title)}
+        </>
+      }
+      description={
+        (p.description || notes) && (
+          <>
+            {p.description && <div>{t(p.description)}</div>}
+            {notes}
+          </>
+        )
+      }
+      control={control}
+    />
+  );
+}
+
 /** The plugin, its description and switch: the top of its settings page;
  * says when it is off. */
 export function PluginHeader({ p, viewOnly, withSwitch = true }: { p: PluginDef; viewOnly: boolean; withSwitch?: boolean }) {
   const values = useSettings((s) => s.values);
   const [error, setError] = useState<string>();
-  const Icon = p.icon;
   const on = pluginSwitch(p, values);
   return (
     <div className={`plugin-header ${on ? '' : 'off'}`} data-plugin={p.id}>
-      <div className="setting plugin-row">
-        <Icon className="plugin-icon" />
-        <div className="plugin-text">
-          <div className="setting-title">{t(p.title)}</div>
-          {p.description && <div className="muted small">{t(p.description)}</div>}
-          {withSwitch && <SwitchNotes p={p} />}
-        </div>
-        {withSwitch && <PluginSwitch p={p} viewOnly={viewOnly} onError={setError} />}
-      </div>
+      <PluginItem
+        p={p}
+        notes={withSwitch && <SwitchNotes p={p} />}
+        control={withSwitch && <PluginSwitch p={p} viewOnly={viewOnly} onError={setError} />}
+      />
       {!on && (
         <p className="callout warning small" data-plugin-off="">
           {t('plugins.page.off', { plugin: t(p.title) })}
@@ -128,28 +151,20 @@ export function PluginsPage({ viewOnly, onOpen }: { viewOnly: boolean; onOpen?(p
         <div key={g.domain} data-domain={g.domain}>
           <h4 className="settings-group">{t(DOMAIN_LABEL_KEYS[g.domain])}</h4>
           {g.plugins.map((p) => {
-            const Icon = p.icon;
             const page = pluginSettingsPage(p, sections, defs);
+            const settings = t('plugins.page.settings', { plugin: t(p.title) });
             return (
-              <div key={p.id} className="setting plugin-row" data-plugin={p.id}>
-                <Icon className="plugin-icon" />
-                <div className="plugin-text">
-                  <div className="setting-title">{t(p.title)}</div>
-                  {p.description && <div className="muted small">{t(p.description)}</div>}
-                  <SwitchNotes p={p} />
-                </div>
-                {page && (
-                  <button
-                    className="icon plugin-settings"
-                    title={t('plugins.page.settings', { plugin: t(p.title) })}
-                    aria-label={t('plugins.page.settings', { plugin: t(p.title) })}
-                    onClick={() => open(page)}
-                  >
-                    <SettingsIcon />
-                  </button>
-                )}
-                <PluginSwitch p={p} viewOnly={viewOnly} onError={setError} />
-              </div>
+              <PluginItem
+                key={p.id}
+                p={p}
+                notes={<SwitchNotes p={p} />}
+                control={
+                  <>
+                    {page && <IconButton icon={SettingsIcon} label={settings} data-plugin-settings="" onPress={() => open(page)} />}
+                    <PluginSwitch p={p} viewOnly={viewOnly} onError={setError} />
+                  </>
+                }
+              />
             );
           })}
         </div>

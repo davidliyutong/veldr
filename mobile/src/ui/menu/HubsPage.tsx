@@ -5,6 +5,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { ExternalLink, LogOut, Plus, RefreshCw, Server, UserRound } from 'lucide-react';
 import { StatusDot } from '../../../../web/src/ui/Badge.tsx';
 import { Dialog } from '../../../../web/src/ui/Dialog.tsx';
+import { IconButton } from '../../../../web/src/ui/IconButton.tsx';
 import { ListRow } from '../../../../web/src/ui/ListRow.tsx';
 import { useApp } from '../../app/context.ts';
 import { navigate } from '../../app/navigation.ts';
@@ -251,17 +252,7 @@ export function HubsPage() {
                 icon={<UserRound />}
                 title={t('auth.signedInAs', { user: account.display_name || account.username })}
                 meta={identity(account)}
-                actions={
-                  <button
-                    type="button"
-                    className="icon"
-                    aria-label={t('auth.signOut')}
-                    title={t('auth.signOut')}
-                    onClick={() => setSigningOut(true)}
-                  >
-                    <LogOut />
-                  </button>
-                }
+                actions={<IconButton icon={<LogOut aria-hidden />} label={t('auth.signOut')} onPress={() => setSigningOut(true)} />}
                 data-testid="cloud-auth-card"
               />
               {settingsUrl && (
@@ -285,13 +276,12 @@ export function HubsPage() {
         <Group
           title={t('hubs.publishedTitle')}
           actions={
-            <button
-              type="button"
-              className="icon"
-              aria-label={t('hubs.refresh')}
-              title={t('hubs.refresh')}
-              disabled={refreshing}
-              onClick={() => {
+            <IconButton
+              icon={<RefreshCw className={refreshing ? 'spin' : undefined} aria-hidden />}
+              label={t('hubs.refresh')}
+              busy={refreshing}
+              disabledReason={refreshing ? 'running' : undefined}
+              onPress={() => {
                 setRefreshing(true);
                 setRefreshError(null);
                 void auth
@@ -299,9 +289,7 @@ export function HubsPage() {
                   .catch((err: unknown) => setRefreshError(errorText(err)))
                   .finally(() => setRefreshing(false));
               }}
-            >
-              <RefreshCw className={refreshing ? 'spin' : undefined} />
-            </button>
+            />
           }
         >
           <div data-testid="published-hubs-card">

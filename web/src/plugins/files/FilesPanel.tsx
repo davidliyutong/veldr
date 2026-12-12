@@ -1,24 +1,31 @@
-// The file explorer's panel in the right sidebar: a tree of the shown
-// machine's files rooted at the focused terminal's directory (or a
-// directory chosen in the breadcrumb), as VS Code's explorer is: expand and
-// collapse, a filter, hidden files on or off, the keyboard (arrows, Enter,
-// Space, F2, Delete), a context menu, drags that move files and drops from
-// the computer that upload them, and under it how many rows are selected.
-// A click shows a file in Quick Look, a double click (or Enter) opens it in
-// the editor pane.
+// The file explorer's panel: a tree of a machine's files rooted at the
+// focused terminal's directory (or a directory chosen in the crumbs of its
+// header's scope row), as VS Code's explorer is: expand and collapse, a
+// filter, hidden files on or off, the keyboard (arrows, Enter, Space, F2,
+// Delete), a context menu (a row's, and the empty space's with the panel's
+// view), drags that move files (another machine's are copied over) and
+// drops from the computer that upload them, with the kit's line of what a
+// drop does, a selection mode, and under it how many rows are selected. A click
+// shows a file in Quick Look, a double click (or Enter) opens it in the
+// editor pane. Its tree is its own, not the kit's Tree: rows are dragged
+// and dropped on, Space is Quick Look and the selection lives in the tree's
+// store (docs/features/28-file-explorer.md). Each explorer (the sidebar's,
+// each pane's: its PanelInstance) has a tree of its own (tree.ts treeOf),
+// and runs what it does in it (inTree): two explorers show two machines.
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ChevronsDownUp, Ellipsis, Eye, EyeOff, FilePlus, FolderPlus, Info, LocateFixed, RefreshCw, Regex } from 'lucide-react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ChevronsDownUp, Download, Eye, EyeOff, FileText, FolderPlus, Info, LocateFixed, RefreshCw, Regex, Trash2 } from 'lucide-react';
 import { current, paneDirectory } from '../../actions';
 import { recentSpots } from '../../paneHistory';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
+import { PanelInstance, usePanelScope } from '../../state/panelScope';
 import * as L from '../../term/layout';
 import { openMenu } from '../../contextMenu';
-import { carriesFiles } from '../../drop';
-import { carriesPaths, endPathsDrag, PATHS_TYPE, startPathsDrag } from '../../pathsDrag';
 import { InlineRename } from '../../ui/InlineRename';
-import { APP_SLUG } from '../../brand';
+import { pathRef } from '../../objects';
+import { hideDropHint, offerFits, resolveVerdict, showDropHint } from '../../ui/DropTarget';
+import { clipboardObjects, dragOffer, droppedObjects, endObjectDrag, pathRefs, startObjectDrag } from '../../ui/objectTransfer';
 import { t } from '../../i18n';
 import { isMac } from '../../keys';
 import { isDeleteKey, isRenameKey, isToggleKey } from '../../rowKeys';
@@ -29,7 +36,20 @@ import { TypeAhead, clickAdds, clickSelection, navigationKey, selectBand, stepId
 import { Marquee, useMarquee } from '../../ui/useMarquee';
 import { FileIcon } from '../../fileIcons';
 import { PathBar } from '../../components/PathBar';
-import { EmptyState, ErrorState, LoadingState, PanelActions } from '../../ui';
+import { MachineScope } from '../../components/MachineScope';
+import {
+  EmptyState,
+  ErrorState,
+  IconButton,
+  LoadingState,
+  PlaceholderRows,
+  SelectionBar,
+  Tooltip,
+  usePanelHeader,
+  useSelectionMode,
+  type ActionBarItem,
+  type DisabledReason,
+} from '../../ui';
 import { decorationsOf, useDecorationVersion, useShownDirs, useTreeNotes } from './decorations';
 import {
   baseName,
@@ -43,6 +63,7 @@ import {
   navRows,
   parentOf,
   followDirs,
+  inTree,
   refresh,
   revealVisiblePath,
   rowIds,
@@ -62,19 +83,23 @@ import {
   lastRoot,
   shownDirs,
   shownError,
+  treeOf,
   treeRows,
-  useReveal,
-  useTree,
+  useUsedExplorer,
   within,
   type Row,
   type TreeState,
 } from './tree';
 import {
   attachFollowedDir,
+  clip,
+  CLIP_TYPE,
+  copyAcross,
   copyInto,
   create,
   dirOf,
   dropFiles,
+  explorerDropVerdict,
   loadRevealable,
   menuFor,
   moveInto,
@@ -83,13 +108,14 @@ import {
   panelMenu,
   paste,
   pasteFiles,
+  pasteObjects,
   quickLook,
   remove,
   rename,
   trash,
 } from './ops';
 import { hasClipboardFiles } from './upload';
-import { canDownload } from '../../download';
+import { canDownload, startDownload } from '../../download';
 import { downloadUrl } from '../../lib/files';
 import { selectionCounts, selectionText, showProperties } from './properties';
 import { EDITOR_VIEW, FILES_PLUGIN } from './view';
@@ -97,10 +123,6 @@ import './files.css';
 
 /** How often the shown directories are checked for changes. */
 export const POLL_MS = 2000;
-/** Clipboard marker written on in-app copy/cut so an earlier OS file copy
- * does not shadow a more recent in-app copy/cut on paste. */
-const CLIP_TYPE = `application/x-${APP_SLUG}-clipboard`;
-
 /** The DownloadURL of rows dragged out of the page ("type:name:url", as
  * Chromium takes it): one file as itself, anything else as the zip the
  * hub makes, named as the hub names it. */
@@ -178,21 +200,48 @@ export function rootFor(
 }
 
 export function FilesPanel() {
-  const m = useStore((s) => s.machineId);
-  const home = useStore((s) => (s.machineId ? s.machines[s.machineId]?.info?.home : undefined));
-  const machineStatus = useStore((s) => (s.machineId ? s.machines[s.machineId]?.status : undefined));
+  // The machine shown: the pane's (the one the sidebar shows), or the one
+  // pinned in the header's scope row. Only the machine shown has the panes
+  // the tree follows.
+  const scope = usePanelScope('files');
+  const m = scope.m ?? null;
+  const shownMachine = useStore((s) => s.machineId);
+  const here = !!m && m === shownMachine;
+  const home = useStore((s) => (m ? s.machines[m]?.info?.home : undefined));
+  const machineStatus = useStore((s) => (m ? s.machines[m]?.status : undefined));
   const viewOnly = useStore((s) => s.viewOnly);
   const layout = useTerms((s) => (m ? s.machines[m]?.layout : undefined));
   // Both stores: the focused pane is in the layout, the shown machine in the UI's.
   const paneDir = useTerms(followedDir);
   const paneDir2 = useStore(followedDir);
-  const followed = paneDir ?? paneDir2;
+  const followed = here ? (paneDir ?? paneDir2) : undefined;
   const ws1 = useTerms(shownWorkspace);
   const ws2 = useStore(shownWorkspace);
-  const ws = ws1 ?? ws2;
-  const s = useTree();
-  const revealTick = useReveal((r) => r.seq);
-  const revealTarget = useReveal((r) => r.path);
+  const ws = here ? (ws1 ?? ws2) : undefined;
+  // This explorer's tree, and what it does run in it.
+  const instance = useContext(PanelInstance);
+  const tree = useMemo(() => treeOf(instance), [instance]);
+  const T = useCallback(<R,>(fn: () => R): R => inTree(tree, fn), [tree]);
+  const s = tree.store();
+  const revealTick = tree.reveal((r) => r.seq);
+  const revealTarget = tree.reveal((r) => r.path);
+  // The explorer used last is the one the decorations' providers follow
+  // (useShownDirs): one machine's folders at a time.
+  const used = useUsedExplorer((u) => u.id === instance);
+  useEffect(() => {
+    const u = useUsedExplorer.getState();
+    if (!u.id || !u.mounted.includes(u.id)) useUsedExplorer.setState({ id: instance });
+    useUsedExplorer.setState((x) => ({ mounted: [...x.mounted, instance] }));
+    return () =>
+      useUsedExplorer.setState((x) => {
+        const i = x.mounted.indexOf(instance);
+        const mounted = i < 0 ? x.mounted : [...x.mounted.slice(0, i), ...x.mounted.slice(i + 1)];
+        return { mounted, id: x.id === instance && !mounted.includes(instance) ? mounted[mounted.length - 1] : x.id };
+      });
+  }, [instance]);
+  const use = () => {
+    if (useUsedExplorer.getState().id !== instance) useUsedExplorer.setState({ id: instance });
+  };
   useDecorationVersion((d) => d.v);
   const treeNotes = useTreeNotes((n) => n.notes);
   const treeRef = useRef<HTMLDivElement>(null);
@@ -201,6 +250,9 @@ export function FilesPanel() {
   const ROW_HEIGHT = useSize('row');
   const view = useScrollView(0, ROW_HEIGHT);
   const typeahead = useMemo(() => new TypeAhead(), []);
+  // The selection mode (the header's Select): a click checks a row and
+  // opens nothing.
+  const mode = useSelectionMode();
 
   // The active editor file in the currently shown workspace/tab, if any.
   const activeEditor = useMemo(() => {
@@ -214,50 +266,69 @@ export function FilesPanel() {
     return path ? { pane: tab.focused, path } : undefined;
   }, [m, layout]);
 
-  // The directories shown, for decoration providers.
+  // The directories shown, for decoration providers: the explorer used last's.
   const shownKey = s.m === m && s.root ? shownDirs(s).sort().join('\n') : '';
   useEffect(() => {
-    useShownDirs.setState({ m: shownKey ? m : undefined, dirs: shownKey ? shownKey.split('\n') : [] });
-  }, [m, shownKey]);
-  useEffect(() => () => useShownDirs.setState({ m: undefined, dirs: [] }), []);
+    if (used) useShownDirs.setState({ m: shownKey && m ? m : undefined, dirs: shownKey ? shownKey.split('\n') : [] });
+  }, [m, shownKey, used]);
+  useEffect(
+    () => () => {
+      if (!useUsedExplorer.getState().id) useShownDirs.setState({ m: undefined, dirs: [] });
+    },
+    [],
+  );
 
   // The root (rootFor), taken before the panel is painted: another
-  // machine's tree is never drawn, nor asked about, under this one's.
+  // machine's tree is never drawn, nor asked about, under this one's. A
+  // machine pinned that is not shown has no panes to follow: its root is
+  // where it was left, else its home.
   useLayoutEffect(() => {
-    if (m) showRoot(m, rootFor(useTree.getState(), m, ws, followed, home), ws);
-  }, [m, ws, followed, s.follow, home]);
+    if (!m) return;
+    const st = tree.store.getState();
+    T(() => showRoot(m, here ? rootFor(st, m, ws, followed, home) : ((st.m === m ? st.root : lastRoot(m)) ?? home ?? '/'), ws));
+  }, [m, here, ws, followed, s.follow, home, tree]);
 
   // Auto-reveal and highlight the active editor file when it changes (while
   // staying within the current root, without changing the user's root).
-  useEffect(() => {
-    if (!activeEditor) {
-      setLastAutoRevealed(undefined);
-      return;
-    }
-    if (!m || s.m !== m || !s.root) return;
-    if (!within(activeEditor.path, s.root) || activeEditor.path === s.root) {
-      setLastAutoRevealed(undefined);
-      return;
-    }
-    const key = `${m}\u0000${s.root}\u0000${activeEditor.pane}\u0000${activeEditor.path}`;
-    if (key === getLastAutoRevealed()) return;
-    setLastAutoRevealed(key);
-    revealVisiblePath(activeEditor.path);
-  }, [m, s.m, s.root, activeEditor]);
+  useEffect(
+    () =>
+      T(() => {
+        if (!activeEditor) {
+          setLastAutoRevealed(undefined);
+          return;
+        }
+        if (!m || s.m !== m || !s.root) return;
+        if (!within(activeEditor.path, s.root) || activeEditor.path === s.root) {
+          setLastAutoRevealed(undefined);
+          return;
+        }
+        const key = `${m}\u0000${s.root}\u0000${activeEditor.pane}\u0000${activeEditor.path}`;
+        if (key === getLastAutoRevealed()) return;
+        setLastAutoRevealed(key);
+        revealVisiblePath(activeEditor.path);
+      }),
+    [m, s.m, s.root, activeEditor, T],
+  );
 
   // The hub's watches of the shown directories tell their changes sooner,
   // and gone.ts's unified batched fallback poller covers any unpushed
   // directories (older nodes, network file systems, or past MAX_PUSHED)
   // without running a second overlapping stat timer here.
-  useEffect(() => followDirs(), []);
+  useEffect(() => T(followDirs), [T]);
   const prevMachine = useRef({ m, status: machineStatus });
   useEffect(() => {
     const prev = prevMachine.current;
     prevMachine.current = { m, status: machineStatus };
-    if (m && prev.m === m && prev.status !== 'ready' && machineStatus === 'ready') refresh();
-  }, [m, machineStatus]);
+    if (m && prev.m === m && prev.status !== 'ready' && machineStatus === 'ready') T(refresh);
+  }, [m, machineStatus, T]);
   // Whether its menus offer Reveal in Finder.
   useEffect(() => loadRevealable(m ?? undefined), [m]);
+  // Leaving the selection mode leaves nothing checked.
+  const wasMode = useRef(mode.on);
+  useEffect(() => {
+    if (wasMode.current && !mode.on) T(clearSelection);
+    wasMode.current = mode.on;
+  }, [mode.on, T]);
 
   const rows = useMemo(
     () => treeRows(s),
@@ -296,7 +367,7 @@ export function FilesPanel() {
     if (!m || s.m !== m || !s.root) return;
     const saved = getScrollMemory(m, s.root);
     pendingScroll.current = saved;
-    prevCursor.current = useTree.getState().cursor;
+    prevCursor.current = tree.store.getState().cursor;
     const el = treeRef.current;
     if (!el) return;
     // Where the browser left it under this root's rows.
@@ -313,7 +384,7 @@ export function FilesPanel() {
     const saved = pendingScroll.current;
     const el = treeRef.current;
     if (saved === undefined || !el) return;
-    const st = useTree.getState();
+    const st = tree.store.getState();
     const listed = shownDirs(st).every((d) => !st.dirs[d]?.loading && (d === st.root || !!st.dirs[d]));
     if (!reaches(el, saved) && !listed) return;
     restoreScroll(el, saved);
@@ -365,191 +436,312 @@ export function FilesPanel() {
         .filter((r) => !r.creating)
         .map((r) => r.path),
     onStart: () => {
-      const st = useTree.getState();
+      const st = tree.store.getState();
       bandBase.current = { selection: st.selection, cursor: st.cursor, anchor: st.anchor };
       treeRef.current?.focus();
     },
-    onBand: (ids, additive) => setSelection(selectBand(bandBase.current, ids, additive)),
-    onCancel: () => setSelection(bandBase.current),
+    onBand: (ids, additive) => T(() => setSelection(selectBand(bandBase.current, ids, additive))),
+    onCancel: () => T(() => setSelection(bandBase.current)),
   });
 
-  if (!m || !s.root || s.m !== m) return <EmptyState>{t('files.noMachine')}</EmptyState>;
-  const root = s.root;
+  // ---- the header (docs/features/28-file-explorer.md): New File and
+  // Select stay; the view's buttons fold into the "⋯" (its menu, which
+  // offers them too) as the panel narrows; the third row is what is shown,
+  // the machine and the folder. ----
+  const ready = !!m && !!s.root && s.m === m;
+  const root = s.root ?? '';
+  /** Where the header's new file or folder goes: the selected directory,
+   * the selected file's, else the root. */
+  const newDir = (): string => {
+    const cur = tree.store.getState().cursor;
+    return cur && kinds.has(cur) ? dirOf(cur, isDir(cur)) : root;
+  };
+  const ro: DisabledReason | undefined = viewOnly ? 'viewOnly' : undefined;
+  const notFollowable: DisabledReason | undefined = here ? undefined : { text: t('files.followElsewhere') };
+  const goTo = (p: string) =>
+    T(() => {
+      if (!m) return;
+      setFollow(false);
+      showRoot(m, p);
+    });
+  usePanelHeader({
+    onNew: ready ? () => T(() => setEdit({ kind: 'file', path: newDir() })) : undefined,
+    newLabel: t('files.newFile'),
+    newDisabledReason: ro,
+    selection: ready ? mode : undefined,
+    actions: ready
+      ? [
+          {
+            id: 'files.newFolder',
+            label: t('files.newFolder'),
+            icon: FolderPlus,
+            priority: 40,
+            disabledReason: ro,
+            inMenu: true,
+            onPress: () => T(() => setEdit({ kind: 'folder', path: newDir() })),
+          },
+          {
+            id: 'files.collapseAll',
+            label: t('files.collapseAll'),
+            icon: ChevronsDownUp,
+            priority: 30,
+            inMenu: true,
+            onPress: () => T(collapseAll),
+          },
+          {
+            id: 'files.hidden',
+            label: t('files.showHidden'),
+            icon: s.hidden ? Eye : EyeOff,
+            pressed: s.hidden,
+            priority: 20,
+            inMenu: true,
+            onPress: () => T(() => setHidden(!s.hidden)),
+          },
+          {
+            id: 'files.follow',
+            label: t('files.follow'),
+            icon: LocateFixed,
+            pressed: s.follow,
+            priority: 10,
+            disabledReason: notFollowable,
+            inMenu: true,
+            onPress: () => T(() => setFollow(!s.follow)),
+          },
+          { id: 'files.refresh', label: t('files.refresh'), icon: RefreshCw, priority: 0, inMenu: true, onPress: () => T(refresh) },
+        ]
+      : undefined,
+    menu: ready && m ? () => T(() => panelMenu(m, isDir)) : undefined,
+    scope: (
+      <>
+        <MachineScope scope={scope} />
+        {ready && (
+          <PathBar
+            className="files-crumbs"
+            path={root}
+            home={home}
+            label={t('files.breadcrumb')}
+            onGo={goTo}
+            crumb={(p) => ({
+              onDragOver: (ev) => onDragOver(ev, { path: p, name: baseName(p), depth: 0, dir: true, expanded: false }),
+              onDrop: (ev) => onDrop(ev, { path: p, name: baseName(p), depth: 0, dir: true, expanded: false }),
+            })}
+          />
+        )}
+      </>
+    ),
+  });
+
+  // ---- drags: what a drop on a folder (a row's, the root's, a crumb's)
+  // does is said by the kit's line by the pointer (explorerDropVerdict) ----
+  const dropDir = (row?: Row) => (row ? dirOf(row.path, row.dir) : root);
+  const judge = (ev: React.DragEvent, row?: Row) => {
+    const offer = dragOffer(ev.dataTransfer, ev.altKey);
+    if (!m || !offerFits({ kinds: ['file', 'dir'], files: true }, offer)) return undefined;
+    const hint = resolveVerdict(T(() => explorerDropVerdict(m, dropDir(row), offer)));
+    return hint && { offer, hint };
+  };
+  function onDragOver(ev: React.DragEvent<HTMLElement>, row?: Row) {
+    const j = judge(ev, row);
+    if (!j) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    ev.dataTransfer.dropEffect = j.hint.effect;
+    setDrop(j.hint.refused ? undefined : dropDir(row));
+    showDropHint(j.hint.text, ev.clientX, ev.clientY, { refused: j.hint.refused, owner: ev.currentTarget });
+  }
+  function onDrop(ev: React.DragEvent, row?: Row) {
+    const j = judge(ev, row);
+    setDrop(undefined);
+    hideDropHint();
+    if (!m || !j) return;
+    use();
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (j.hint.refused) return;
+    const dir = dropDir(row);
+    const objects = !!j.offer.refs || j.offer.kinds.size > 0;
+    if (!objects) return T(() => void dropFiles(m, dir, ev.dataTransfer.items));
+    const p = pathRefs(droppedObjects(ev.dataTransfer));
+    if (!p) return;
+    if (p.m !== m) return T(() => void copyAcross(p.m, p.paths, m, dir));
+    T(() => void (ev.altKey ? copyInto(m, p.paths, dir) : moveInto(m, p.paths, dir)));
+  }
+
+  if (!m || !ready) return <EmptyState>{t('files.noMachine')}</EmptyState>;
   const rootDir = s.dirs[root];
   const rootError = shownError(rootDir);
 
   const targets = (path?: string): string[] => {
     if (!path) return [];
-    const sel = useTree.getState().selection;
+    const sel = tree.store.getState().selection;
     return sel.includes(path) ? [path, ...sel.filter((p) => p !== path)] : [path];
   };
 
-  const onKey = (ev: React.KeyboardEvent) => {
-    if (ev.target !== ev.currentTarget) return;
-    const st = useTree.getState();
-    const cur = st.cursor;
-    const row = rows.find((r) => r.path === cur);
-    const mod = isMac ? ev.metaKey : ev.ctrlKey;
-    const handled = () => {
-      ev.preventDefault();
-      ev.stopPropagation();
-    };
-    // Arrows, pages, Home, End, ← → on folders, ⌘/Ctrl+A, type-ahead.
-    const height = view.height || treeRef.current?.clientHeight;
-    const page = height ? Math.floor(height / ROW_HEIGHT) - 1 : undefined;
-    const nav = navigationKey(ev, navRows(rows), cur, { page, multi: true, typeahead });
-    if (nav) {
-      handled();
-      if (nav.kind === 'move') select(nav.to, nav.extend ? 'range' : 'only', rows);
-      else if (nav.kind === 'expand' || nav.kind === 'collapse') setExpanded(nav.id, nav.kind === 'expand');
-      else if (nav.kind === 'selectAll') selectAllRows(rows);
-      return;
-    }
-    const plain = !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey;
-    const openKey =
-      (!isMac && plain && ev.key === 'Enter') ||
-      (isMac && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && (ev.key.toLowerCase() === 'o' || ev.key === 'ArrowDown'));
-    switch (true) {
-      case isRenameKey(ev): {
+  const onKey = (ev: React.KeyboardEvent) =>
+    T(() => {
+      if (ev.target !== ev.currentTarget) return;
+      const st = tree.store.getState();
+      const cur = st.cursor;
+      const row = rows.find((r) => r.path === cur);
+      const mod = isMac ? ev.metaKey : ev.ctrlKey;
+      const handled = () => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      };
+      // Arrows, pages, Home, End, ← → on folders, ⌘/Ctrl+A, type-ahead.
+      const height = view.height || treeRef.current?.clientHeight;
+      const page = height ? Math.floor(height / ROW_HEIGHT) - 1 : undefined;
+      const nav = navigationKey(ev, navRows(rows), cur, { page, multi: true, typeahead });
+      if (nav) {
         handled();
-        if (!viewOnly && row) setEdit({ kind: 'rename', path: row.path });
+        // In the selection mode the keyboard moves without changing what is checked.
+        if (nav.kind === 'move') {
+          if (mode.on && !nav.extend) setSelection({ ...st, cursor: nav.to, anchor: nav.to });
+          else select(nav.to, nav.extend ? 'range' : 'only', rows);
+        } else if (nav.kind === 'expand' || nav.kind === 'collapse') setExpanded(nav.id, nav.kind === 'expand');
+        else if (nav.kind === 'selectAll') selectAllRows(rows);
         return;
       }
-      case openKey: {
+      const plain = !ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey;
+      const openKey =
+        (!isMac && plain && ev.key === 'Enter') ||
+        (isMac && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey && (ev.key.toLowerCase() === 'o' || ev.key === 'ArrowDown'));
+      switch (true) {
+        case isRenameKey(ev): {
+          handled();
+          if (!viewOnly && row) setEdit({ kind: 'rename', path: row.path });
+          return;
+        }
+        case openKey: {
+          handled();
+          // On a selection of several, its files open; else the cursor's row.
+          const files = st.selection.filter((p) => kinds.get(p) === false);
+          if (row && st.selection.length > 1 && st.selection.includes(row.path)) void openFiles(m, files);
+          else if (row) void openPath(m, row.path, row.dir);
+          return;
+        }
+        // Ctrl+Space adds the keyboard's row to the selection or takes it out
+        // (Space too, in the selection mode).
+        case isToggleKey(ev) || (mode.on && plain && ev.key === ' '):
+          handled();
+          if (row) select(row.path, 'toggle', rows);
+          return;
+        case ev.key === ' ':
+          handled();
+          if (row && !row.dir) void quickLook(m, row.path, treeRef.current);
+          return;
+        // Escape undoes one thing at a time: the selection mode, what was
+        // copied or cut, then the filter, then the selection.
+        case ev.key === 'Escape':
+          if (mode.on) mode.set(false);
+          else if (st.clipboard) setClipboard(undefined);
+          else if (st.filter) setFilter('');
+          else if (st.selection.length) clearSelection();
+          else return;
+          return handled();
+      }
+      if (viewOnly) return;
+      // Only rows shown: a selection the tree does not show is not acted on.
+      const sel = (st.selection.length ? st.selection : cur ? [cur] : []).filter((p) => kinds.has(p));
+      if (isDeleteKey(ev) && sel.length) {
         handled();
-        // On a selection of several, its files open; else the cursor's row.
-        const files = st.selection.filter((p) => kinds.get(p) === false);
-        if (row && st.selection.length > 1 && st.selection.includes(row.path)) void openFiles(m, files);
-        else if (row) void openPath(m, row.path, row.dir);
+        if (ev.shiftKey) void remove(m, sel);
+        else void trash(m, sel);
+      } else if (mod && !ev.shiftKey && !ev.altKey && ev.key === 'x' && sel.length) {
+        // The page cancels a cut of what is not a field (selectionScope.ts):
+        // the system clipboard is written here.
+        handled();
+        clip(m, sel, true, isDir);
+      } else if (mod && !ev.shiftKey && !ev.altKey && ev.key === 'c' && sel.length) {
+        // Not cancelled: the copy that follows (onCopy) writes the system
+        // clipboard.
+        setClipboard({ m, paths: sel, cut: false });
+      }
+    });
+
+  const onCopyCut = (ev: React.ClipboardEvent<HTMLDivElement>, cut: boolean) =>
+    T(() => {
+      if (useStore.getState().viewOnly) return;
+      if (ev.target instanceof HTMLElement && ev.target.closest('input, textarea, [contenteditable]')) return;
+      const st = tree.store.getState();
+      const cur = st.cursor;
+      const sel = (st.selection.length ? st.selection : cur ? [cur] : []).filter((p) => kinds.has(p));
+      if (!sel.length) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      clip(m, sel, cut, isDir, ev.clipboardData);
+    });
+
+  const onPaste = (ev: React.ClipboardEvent<HTMLDivElement>) =>
+    T(() => {
+      if (useStore.getState().viewOnly) return;
+      if (ev.target instanceof HTMLElement && ev.target.closest('input, textarea, [contenteditable]')) return;
+      const st = tree.store.getState();
+      const cur = st.cursor;
+      const row = cur ? rows.find((r) => r.path === cur) : undefined;
+      const dir = row ? dirOf(row.path, row.dir) : root;
+      const dt = ev.clipboardData;
+      const hasInAppMarker = !!dt?.types && Array.from(dt.types).includes(CLIP_TYPE);
+      // The explorers' own cut or copy (another machine's copied over).
+      if (hasInAppMarker && st.clipboard) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        void paste(m, dir);
         return;
       }
-      // Ctrl+Space adds the keyboard's row to the selection or takes it out.
-      case isToggleKey(ev):
-        handled();
-        if (row) select(row.path, 'toggle', rows);
+      // Files and folders cut elsewhere (a folder's preview, another window).
+      const cutRows = !hasInAppMarker ? pathRefs(clipboardObjects(dt)) : undefined;
+      if (cutRows) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        void pasteObjects(cutRows, m, dir);
         return;
-      case ev.key === ' ':
-        handled();
-        if (row && !row.dir) void quickLook(m, row.path, treeRef.current);
-        return;
-      // Escape undoes one thing at a time: what was copied or cut, then
-      // the filter, then the selection.
-      case ev.key === 'Escape':
-        if (st.clipboard) setClipboard(undefined);
-        else if (st.filter) setFilter('');
-        else if (st.selection.length) clearSelection();
-        else return;
-        return handled();
-    }
-    if (viewOnly) return;
-    // Only rows shown: a selection the tree does not show is not acted on.
-    const sel = (st.selection.length ? st.selection : cur ? [cur] : []).filter((p) => kinds.has(p));
-    if (isDeleteKey(ev) && sel.length) {
-      handled();
-      if (ev.shiftKey) void remove(m, sel);
-      else void trash(m, sel);
-    } else if (mod && !ev.shiftKey && !ev.altKey && (ev.key === 'c' || ev.key === 'x') && sel.length) {
-      // Do not preventDefault: let native copy/cut fire onCopy/onCut to update
-      // the system clipboard marker.
-      setClipboard({ m, paths: sel, cut: ev.key === 'x' });
-    }
-  };
-
-  const onCopyCut = (ev: React.ClipboardEvent<HTMLDivElement>, cut: boolean) => {
-    if (useStore.getState().viewOnly) return;
-    if (ev.target instanceof HTMLElement && ev.target.closest('input, textarea, [contenteditable]')) return;
-    const st = useTree.getState();
-    const cur = st.cursor;
-    const sel = (st.selection.length ? st.selection : cur ? [cur] : []).filter((p) => kinds.has(p));
-    if (!sel.length) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    setClipboard({ m, paths: sel, cut });
-    ev.clipboardData?.setData(CLIP_TYPE, JSON.stringify({ m, paths: sel, cut }));
-  };
-
-  const onPaste = (ev: React.ClipboardEvent<HTMLDivElement>) => {
-    if (useStore.getState().viewOnly) return;
-    if (ev.target instanceof HTMLElement && ev.target.closest('input, textarea, [contenteditable]')) return;
-    const st = useTree.getState();
-    const cur = st.cursor;
-    const row = cur ? rows.find((r) => r.path === cur) : undefined;
-    const dir = row ? dirOf(row.path, row.dir) : root;
-    const dt = ev.clipboardData;
-    const hasInAppMarker = !!dt?.types && Array.from(dt.types).includes(CLIP_TYPE);
-    if (hasInAppMarker && st.clipboard?.m === m) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      void paste(m, dir);
-      return;
-    }
-    if (hasClipboardFiles(dt)) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      void pasteFiles(m, dir, dt);
-      return;
-    }
-    if (st.clipboard?.m === m) {
-      ev.preventDefault();
-      ev.stopPropagation();
-      void paste(m, dir);
-    }
-  };
-
-  const onRowClick = (ev: React.MouseEvent, row: Row) => {
-    treeRef.current?.focus();
-    const how = clickSelection(ev);
-    if (how !== 'only') return select(row.path, how === 'range' && clickAdds(ev) ? 'addRange' : how, rows);
-    select(row.path);
-    if (row.dir) setExpanded(row.path, !row.expanded);
-    // A click shows the file in the preview editor; a double click keeps it
-    // open (onDoubleClick), in the same pane.
-    else void quickLook(m, row.path, treeRef.current);
-  };
-
-  // ---- drags ----
-  const dropDir = (row?: Row) => (row ? dirOf(row.path, row.dir) : root);
-  const onDragStart = (ev: React.DragEvent, row: Row) => {
-    const paths = targets(row.path);
-    const out = canDownload(m) ? dragOutUrl(m, paths, isDir) : undefined;
-    if (viewOnly && !out) return ev.preventDefault();
-    // Rows move or copy inside the tree, and their paths go into a
-    // terminal or chat of the machine they are dropped on (drop.ts);
-    // dropped on the computer (where the browser takes DownloadURL:
-    // Chromium's), they download.
-    if (!viewOnly) startPathsDrag(ev.dataTransfer, { m, paths, dirs: paths.filter(isDir) });
-    if (out) ev.dataTransfer.setData('DownloadURL', out);
-    ev.dataTransfer.effectAllowed = viewOnly ? 'copy' : 'copyMove';
-  };
-  const accepts = (dt: DataTransfer) => !viewOnly && (carriesPaths(dt) || carriesFiles(dt));
-  const onDragOver = (ev: React.DragEvent, row?: Row) => {
-    if (!accepts(ev.dataTransfer)) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    const internal = carriesPaths(ev.dataTransfer);
-    ev.dataTransfer.dropEffect = internal && !ev.altKey ? 'move' : 'copy';
-    setDrop(dropDir(row));
-  };
-  const onDrop = (ev: React.DragEvent, row?: Row) => {
-    if (!accepts(ev.dataTransfer)) return;
-    ev.preventDefault();
-    ev.stopPropagation();
-    setDrop(undefined);
-    const dir = dropDir(row);
-    const raw = ev.dataTransfer.getData(PATHS_TYPE);
-    if (raw) {
-      try {
-        const d = JSON.parse(raw) as { m: string; paths: string[] };
-        if (d.m !== m) return;
-        if (ev.altKey) void copyInto(m, d.paths, dir);
-        else void moveInto(m, d.paths, dir);
-      } catch {
-        /* not ours */
       }
-      return;
-    }
-    void dropFiles(m, dir, ev.dataTransfer.items);
-  };
+      if (hasClipboardFiles(dt)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        void pasteFiles(m, dir, dt);
+        return;
+      }
+      if (st.clipboard?.m === m) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        void paste(m, dir);
+      }
+    });
+
+  const onRowClick = (ev: React.MouseEvent, row: Row) =>
+    T(() => {
+      treeRef.current?.focus();
+      const how = clickSelection(ev);
+      // In the selection mode a click checks the row, and opens nothing.
+      if (mode.on && how === 'only') return select(row.path, 'toggle', rows);
+      if (how !== 'only') return select(row.path, how === 'range' && clickAdds(ev) ? 'addRange' : how, rows);
+      select(row.path);
+      if (row.dir) setExpanded(row.path, !row.expanded);
+      // A click shows the file in the preview editor; a double click keeps it
+      // open (onDoubleClick), in the same pane.
+      else void quickLook(m, row.path, treeRef.current);
+    });
+
+  const onDragStart = (ev: React.DragEvent, row: Row) =>
+    T(() => {
+      const paths = targets(row.path);
+      const out = canDownload(m) ? dragOutUrl(m, paths, isDir) : undefined;
+      if (viewOnly && !out) return ev.preventDefault();
+      // Rows move or copy inside the tree, are copied over to another
+      // machine's, and go into a terminal or a chat as their paths
+      // (objectDrops.ts);
+      // dropped on the computer (where the browser takes DownloadURL:
+      // Chromium's), they download.
+      if (!viewOnly)
+        startObjectDrag(
+          ev.dataTransfer,
+          paths.map((p) => pathRef(m, p, isDir(p))),
+        );
+      if (out) ev.dataTransfer.setData('DownloadURL', out);
+      ev.dataTransfer.effectAllowed = viewOnly ? 'copy' : 'copyMove';
+    });
 
   // ---- rows, windowed: only those in view are drawn (all of them
   // until the tree is measured) ----
@@ -576,6 +768,10 @@ export function FilesPanel() {
   const cut = new Set(s.clipboard?.cut && s.clipboard.m === m ? s.clipboard.paths : []);
   // The rows selected, counted under the tree once there are several.
   const shownSelection = s.selection.filter((p) => kinds.has(p));
+  // A first listing of the root: placeholder rows of the rows' height, not
+  // an empty tree.
+  const firstLoad = !rootError && !rootDir?.entries && !rows.length && !compiledFilter.active;
+  const checkable = rows.filter((r) => !r.creating);
 
   const drawRow = (row: Row, index: number) => {
     const style = { top: index * ROW_HEIGHT, height: ROW_HEIGHT };
@@ -594,11 +790,13 @@ export function FilesPanel() {
             <InlineRename
               value=""
               className="files-edit"
-              onDone={(name) => {
-                setEdit(undefined);
-                treeRef.current?.focus();
-                if (name) void create(m, row.path, name, row.creating!);
-              }}
+              onDone={(name) =>
+                T(() => {
+                  setEdit(undefined);
+                  treeRef.current?.focus();
+                  if (name) void create(m, row.path, name, row.creating!);
+                })
+              }
             />
           }
         />
@@ -607,135 +805,133 @@ export function FilesPanel() {
     const deco = decorationOf(row);
     const renaming = s.edit?.kind === 'rename' && s.edit.path === row.path;
     const isActive = activeEditor?.path === row.path;
+    const icon = <FileIcon name={row.name} kind={row.dir ? 'dir' : 'file'} open={row.dir && row.expanded} link={row.link} />;
     return (
-      <TreeRow
+      <Tooltip
         key={row.path}
-        className={isActive ? 'files-row active' : 'files-row'}
-        style={style}
-        depth={row.depth}
-        expanded={row.dir ? row.expanded : undefined}
-        icon={<FileIcon name={row.name} kind={row.dir ? 'dir' : 'file'} open={row.dir && row.expanded} link={row.link} />}
-        label={row.name}
-        highlight={matched(row.name)}
-        decoration={deco}
-        selected={selected.has(row.path)}
-        cursor={s.cursor === row.path}
-        dropTarget={drop === row.path && row.dir}
-        dimmed={cut.has(row.path)}
-        data-path={row.path}
-        data-active={isActive ? 'true' : undefined}
+        placement="bottom"
         // What a row takes, as tabs say it; a viewer's moves nothing.
-        title={[viewOnly ? row.path : t(row.dir ? 'files.folderHint' : 'files.fileHint', { path: row.path }), deco?.tooltip]
+        content={[viewOnly ? row.path : t(row.dir ? 'files.folderHint' : 'files.fileHint', { path: row.path }), deco?.tooltip]
           .filter(Boolean)
           .join('\n')}
-        draggable={!renaming && (!viewOnly || canDownload(m))}
-        onClick={(ev) => onRowClick(ev, row)}
-        onDoubleClick={() => {
-          if (!row.dir) void openPath(m, row.path, false);
-        }}
-        onContextMenu={(ev) => {
-          if (!useTree.getState().selection.includes(row.path)) select(row.path);
-          openMenu(ev, menuFor(m, targets(row.path), isDir, treeRef.current));
-        }}
-        onDragStart={(ev) => onDragStart(ev, row)}
-        onDragEnd={endPathsDrag}
-        onDragOver={(ev) => onDragOver(ev, row)}
-        onDrop={(ev) => onDrop(ev, row)}
-        editor={
-          renaming ? (
-            <InlineRename
-              value={row.name}
-              className="files-edit"
-              // A file's name without its extension, as Finder and VS Code.
-              select={row.dir ? 'all' : 'stem'}
-              onDone={(name) => {
-                setEdit(undefined);
-                treeRef.current?.focus();
-                if (name) void rename(m, row.path, name);
-              }}
-            />
-          ) : undefined
-        }
-      />
+      >
+        <TreeRow
+          className={isActive ? 'files-row active' : 'files-row'}
+          style={style}
+          depth={row.depth}
+          expanded={row.dir ? row.expanded : undefined}
+          icon={icon}
+          checked={mode.on ? selected.has(row.path) : undefined}
+          label={row.name}
+          highlight={matched(row.name)}
+          decoration={deco}
+          selected={selected.has(row.path)}
+          cursor={s.cursor === row.path}
+          dropTarget={drop === row.path && row.dir}
+          dimmed={cut.has(row.path)}
+          data-path={row.path}
+          data-active={isActive ? 'true' : undefined}
+          draggable={!renaming && (!viewOnly || canDownload(m))}
+          onClick={(ev) => onRowClick(ev, row)}
+          onDoubleClick={() => {
+            if (!row.dir && !mode.on) void openPath(m, row.path, false);
+          }}
+          onContextMenu={(ev) =>
+            T(() => {
+              if (!tree.store.getState().selection.includes(row.path)) select(row.path);
+              openMenu(ev, menuFor(m, targets(row.path), isDir, treeRef.current));
+            })
+          }
+          onDragStart={(ev) => onDragStart(ev, row)}
+          onDragEnd={endObjectDrag}
+          onDragOver={(ev) => onDragOver(ev, row)}
+          onDrop={(ev) => onDrop(ev, row)}
+          editor={
+            renaming ? (
+              <InlineRename
+                value={row.name}
+                className="files-edit"
+                // A file's name without its extension, as Finder and VS Code.
+                select={row.dir ? 'all' : 'stem'}
+                onDone={(name) =>
+                  T(() => {
+                    setEdit(undefined);
+                    treeRef.current?.focus();
+                    if (name) void rename(m, row.path, name);
+                  })
+                }
+              />
+            ) : undefined
+          }
+        />
+      </Tooltip>
     );
   };
 
+  /** The rows the selection's actions act on: those checked the tree shows. */
+  const checked = () => tree.store.getState().selection.filter((p) => kinds.has(p));
+  const batchFiles = shownSelection.filter((p) => kinds.get(p) === false);
+  const batch: ActionBarItem[] = [
+    {
+      id: 'files.open',
+      label: t('files.openSelected', { n: batchFiles.length }),
+      icon: FileText,
+      priority: 40,
+      disabledReason: batchFiles.length ? undefined : { text: t('files.reason.noFiles') },
+      onPress: () =>
+        void openFiles(
+          m,
+          checked().filter((p) => kinds.get(p) === false),
+        ),
+    },
+    ...(canDownload(m)
+      ? [
+          {
+            id: 'files.download',
+            label: t('files.download'),
+            icon: Download,
+            priority: 30,
+            onPress: () => void startDownload(m, checked()),
+          },
+        ]
+      : []),
+    {
+      id: 'files.trash',
+      label: t('files.trash'),
+      icon: Trash2,
+      priority: 20,
+      danger: true,
+      disabledReason: ro,
+      onPress: () => T(() => void trash(m, checked())),
+    },
+    {
+      id: 'files.properties',
+      label: t('files.properties'),
+      icon: Info,
+      priority: 10,
+      onPress: () => {
+        const paths = checked();
+        void showProperties(
+          m,
+          paths,
+          isDir,
+          treeRef.current?.querySelector(`[data-path="${CSS.escape(paths[0] ?? '')}"]`) ?? treeRef.current ?? undefined,
+        );
+      },
+    },
+  ];
+
   return (
-    <div className="files-panel">
-      <PanelActions>
-        {!viewOnly && (
-          <>
-            <button
-              className="icon"
-              title={t('files.newFile')}
-              aria-label={t('files.newFile')}
-              onClick={() => setEdit({ kind: 'file', path: newDir() })}
-            >
-              <FilePlus />
-            </button>
-            <button
-              className="icon"
-              title={t('files.newFolder')}
-              aria-label={t('files.newFolder')}
-              onClick={() => setEdit({ kind: 'folder', path: newDir() })}
-            >
-              <FolderPlus />
-            </button>
-          </>
-        )}
-        <button className="icon" title={t('files.refresh')} aria-label={t('files.refresh')} onClick={refresh}>
-          <RefreshCw />
-        </button>
-        <button className="icon" title={t('files.collapseAll')} aria-label={t('files.collapseAll')} onClick={collapseAll}>
-          <ChevronsDownUp />
-        </button>
-        <button
-          className={`icon ${s.hidden ? 'on' : ''}`}
-          title={t(s.hidden ? 'files.hideHidden' : 'files.showHidden')}
-          aria-label={t('files.showHidden')}
-          aria-pressed={s.hidden}
-          onClick={() => setHidden(!s.hidden)}
-        >
-          {s.hidden ? <Eye /> : <EyeOff />}
-        </button>
-        <button
-          className={`icon ${s.follow ? 'on' : ''}`}
-          title={t('files.follow')}
-          aria-label={t('files.follow')}
-          aria-pressed={s.follow}
-          onClick={() => setFollow(!s.follow)}
-        >
-          <LocateFixed />
-        </button>
-        <button
-          className="icon"
-          title={t('files.more')}
-          aria-label={t('files.more')}
-          aria-haspopup="menu"
-          onClick={(ev) => {
-            const r = ev.currentTarget.getBoundingClientRect();
-            openMenu({ clientX: r.left, clientY: r.bottom, preventDefault: () => {}, stopPropagation: () => {} }, panelMenu(m, isDir));
-          }}
-        >
-          <Ellipsis />
-        </button>
-      </PanelActions>
-      <div className="files-crumbs-row">
-        <PathBar
-          className="files-crumbs"
-          path={root}
-          home={home}
-          label={t('files.breadcrumb')}
-          onGo={(p) => {
-            setFollow(false);
-            showRoot(m, p);
-          }}
-          crumb={(p) => ({
-            onDragOver: (ev) => onDragOver(ev, { path: p, name: baseName(p), depth: 0, dir: true, expanded: false }),
-            onDrop: (ev) => onDrop(ev, { path: p, name: baseName(p), depth: 0, dir: true, expanded: false }),
-          })}
+    <div className="files-panel" onPointerDownCapture={use} onFocusCapture={use}>
+      {mode.on && (
+        <SelectionBar
+          count={shownSelection.length}
+          total={checkable.length}
+          onSelectAll={(all) => T(() => (all ? selectAllRows(rows) : clearSelection()))}
+          onDone={() => mode.set(false)}
+          actions={batch}
         />
-      </div>
+      )}
       <div className={`files-filter-field${filterError ? ' error' : ''}`}>
         <input
           className="files-filter"
@@ -745,30 +941,23 @@ export function FilesPanel() {
           aria-invalid={!!filterError || undefined}
           value={s.filter}
           spellCheck={false}
-          onChange={(e) => setFilter(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') setFilter('');
-            else if (e.key === 'ArrowDown' || e.key === 'Enter') {
-              e.preventDefault();
-              treeRef.current?.focus();
-              const st = useTree.getState();
-              if (!st.cursor || !rows.some((r) => r.path === st.cursor)) {
-                const p = stepId(rowIds(rows), undefined, 1);
-                if (p) select(p);
+          onChange={(e) => T(() => setFilter(e.target.value))}
+          onKeyDown={(e) =>
+            T(() => {
+              if (e.key === 'Escape') setFilter('');
+              else if (e.key === 'ArrowDown' || e.key === 'Enter') {
+                e.preventDefault();
+                treeRef.current?.focus();
+                const st = tree.store.getState();
+                if (!st.cursor || !rows.some((r) => r.path === st.cursor)) {
+                  const p = stepId(rowIds(rows), undefined, 1);
+                  if (p) select(p);
+                }
               }
-            }
-          }}
+            })
+          }
         />
-        <button
-          type="button"
-          className={`icon files-filter-regex ${s.filterRegex ? 'on' : ''}`}
-          title={t('files.regex')}
-          aria-label={t('files.regex')}
-          aria-pressed={s.filterRegex}
-          onClick={() => setFilterRegex(!s.filterRegex)}
-        >
-          <Regex />
-        </button>
+        <IconButton icon={Regex} label={t('files.regex')} pressed={s.filterRegex} onPress={() => T(() => setFilterRegex(!s.filterRegex))} />
       </div>
       <div
         ref={setTreeEl}
@@ -777,34 +966,42 @@ export function FilesPanel() {
         tabIndex={0}
         aria-label={t('files.title')}
         aria-multiselectable
+        aria-busy={firstLoad || undefined}
+        data-selecting={mode.on ? '' : undefined}
         onKeyDown={onKey}
         onCopy={(ev) => onCopyCut(ev, false)}
         onCut={(ev) => onCopyCut(ev, true)}
         onPaste={onPaste}
         onPointerDown={marquee.onPointerDown}
-        // A plain click on the tree's empty space selects nothing.
+        // A plain click on the tree's empty space selects nothing (it keeps
+        // what is checked in the selection mode).
         onClick={(ev) => {
-          if (clickSelection(ev) === 'only' && !(ev.target as HTMLElement).closest('.tree-row, button, input, a')) clearSelection();
+          if (!mode.on && clickSelection(ev) === 'only' && !(ev.target as HTMLElement).closest('.tree-row, button, input, a'))
+            T(clearSelection);
         }}
         onScroll={(e) => {
           const top = e.currentTarget.scrollTop;
           if (top !== lastScroll.current) {
             lastScroll.current = top;
             pendingScroll.current = undefined;
-            setScrollMemory(m, root, top);
+            T(() => setScrollMemory(m, root, top));
           }
           view.onScroll(e);
         }}
+        // The empty space's menu: the root's, with the panel's view.
         onContextMenu={(ev) => {
           if (ev.defaultPrevented) return;
-          openMenu(ev, menuFor(m, [], isDir, treeRef.current));
+          T(() => openMenu(ev, menuFor(m, [], isDir, treeRef.current)));
         }}
         onDragOver={(ev) => onDragOver(ev)}
         onDragLeave={(ev) => {
-          if (!ev.currentTarget.contains(ev.relatedTarget as Node | null)) setDrop(undefined);
+          if (ev.currentTarget.contains(ev.relatedTarget as Node | null)) return;
+          setDrop(undefined);
+          hideDropHint(ev.currentTarget);
         }}
         onDrop={(ev) => onDrop(ev)}
       >
+        {firstLoad && <PlaceholderRows rowHeight={ROW_HEIGHT} />}
         <div className="files-rows" style={{ height: rows.length * ROW_HEIGHT }}>
           {rows.slice(first, last).map((r, i) => drawRow(r, first + i))}
           <Marquee rect={marquee.rect} />
@@ -824,26 +1021,16 @@ export function FilesPanel() {
           </div>
         ))}
       </div>
-      {shownSelection.length > 1 && (
+      {!mode.on && shownSelection.length > 1 && (
         <div className="files-status small muted" role="status">
           <span className="files-status-text ellipsis">{selectionText(selectionCounts(shownSelection, kinds))}</span>
-          <button
-            className="icon"
-            title={t('files.properties')}
-            aria-label={t('files.properties')}
-            onClick={() => void showProperties(m, shownSelection, isDir)}
-          >
-            <Info />
-          </button>
+          <IconButton
+            icon={Info}
+            label={t('files.properties')}
+            onPress={(e) => void showProperties(m, shownSelection, isDir, e.currentTarget)}
+          />
         </div>
       )}
     </div>
   );
-
-  /** Where the toolbar's new file or folder goes: the selected directory,
-   * the selected file's, else the root. */
-  function newDir(): string {
-    const cur = useTree.getState().cursor;
-    return cur && kinds.has(cur) ? dirOf(cur, isDir(cur)) : root;
-  }
 }

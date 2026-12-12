@@ -1,10 +1,11 @@
 // The design tokens' generator: parsing, the generated CSS, its
-// determinism, what it refuses, and the check make check runs.
+// determinism, what it refuses, and the check make check runs; and the
+// contrast the repository's high-contrast colors reach.
 import { afterAll, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { CSS_OUT, HEADER, SOURCE, generate, parse, run } from './tokens.ts';
+import { CSS_OUT, HEADER, SOURCE, generate, parse, run, type Color } from './tokens.ts';
 
 const sample = `{
   "color": {
@@ -35,7 +36,11 @@ const sample = `{
   "metric": { "rowHeight": 26, "radius": 6 },
   "size": { "toolbar": 28 },
   "touch": { "root": 16, "size": { "row": 44, "keyCap": 40 } },
-  "font": { "root": 13, "size": { "base": 13, "small": 11 } }
+  "font": { "root": 13, "size": { "base": 13, "small": 11 } },
+  "layer": { "contentFloat": 40, "tooltip": 100 },
+  "motion": { "enter": 140, "exit": 100 },
+  "density": { "roomy": { "toolbar": 39 } },
+  "contrast": { "high": { "color": { "borderStrong": { "light": "#6b6b6b", "dark": "#8a8a8a" } } } }
 }`;
 
 const dirs: string[] = [];
@@ -49,6 +54,12 @@ test('parse', () => {
   expect(t.touch).toEqual({ root: 16, size: { row: 44, keyCap: 40 } });
   expect(t.terminal.dark.palette[15]!.rgb).toBe(0x100010);
   expect(t.materials).toEqual([{ id: 'solid' }, { id: 'frost', mac: 'under-window', windows: 'acrylic', chrome: 0.5 }]);
+  expect([t.layer, t.motion, t.density]).toEqual([
+    { contentFloat: 40, tooltip: 100 },
+    { enter: 140, exit: 100 },
+    { roomy: { toolbar: 39 } },
+  ]);
+  expect(t.contrast.high!.color.borderStrong).toEqual({ light: { rgb: 0x6b6b6b, alpha: 1 }, dark: { rgb: 0x8a8a8a, alpha: 1 } });
 });
 
 test('generate', () => {
@@ -65,6 +76,9 @@ test('generate', () => {
     '  --ds-font-size-base: 1rem;\n',
     '  --ds-font-size-small: 0.8462rem;\n',
     '  --ds-size-toolbar: 2.1538rem;\n',
+    // The root those rems are of, for a page that picks its root by the
+    // pointer (the Cloud Portal).
+    '  --ds-font-root: 13px;\n',
     // Touch sizes are in rem of the touch root, which the pages that use
     // them set as their root font size.
     '  --ds-touch-root: 16px;\n',
@@ -80,8 +94,9 @@ test('generate', () => {
     ":root[data-accent='second'][data-theme='light'] {\n  --ds-accent: #005fb8;\n  --ds-on-accent: #fffffe;\n}\n",
   ])
     expect(css).toContain(s);
-  // Lengths are written once: the light theme changes only colors.
-  for (const v of ['--ds-metric-radius', '--ds-size-toolbar', '--ds-font-size-base', '--ds-touch-row'])
+  // Lengths are written once: the light theme changes only colors (a
+  // density writes its own size).
+  for (const v of ['--ds-metric-radius', '--ds-size-toolbar: 2.1538rem', '--ds-font-size-base', '--ds-touch-row'])
     expect(css.split(v).length - 1).toBe(1);
   // The first theme is the default: it has no selector of its own.
   expect(css).not.toContain("data-accent='first'");
@@ -89,6 +104,25 @@ test('generate', () => {
   // its chrome's share.
   expect(css).toContain(":root[data-material='frost'] {\n  --ds-material-chrome: 0.5;\n}\n");
   expect(css).not.toContain("data-material='solid'");
+  // Layers and durations are the same in both themes; reduced motion takes
+  // the durations away.
+  for (const s of [
+    '  --ds-layer-content-float: 40;\n',
+    '  --ds-layer-tooltip: 100;\n',
+    '  --ds-motion-enter: 140ms;\n',
+    '  --ds-motion-exit: 100ms;\n',
+  ])
+    expect(css.split(s).length - 1).toBe(1);
+  expect(css).toContain(":root[data-motion='reduced'] {\n  --ds-motion-enter: 0ms;\n  --ds-motion-exit: 0ms;\n}\n");
+  // A density overrides the base's sizes in the same rem.
+  expect(css).toContain(":root[data-density='roomy'] {\n  --ds-size-toolbar: 3rem;\n}\n");
+  // A contrast's colors win over the theme's: its dark ones come after the
+  // light theme's block, which is as specific, and its light ones are more
+  // specific than both.
+  const dark = ":root[data-contrast='high'] {\n  --ds-color-border-strong: #8a8a8a;\n}\n";
+  const light = ":root[data-contrast='high'][data-theme='light'] {\n  --ds-color-border-strong: #6b6b6b;\n}\n";
+  expect(css.indexOf(dark)).toBeGreaterThan(css.indexOf(":root[data-theme='light'] {\n"));
+  expect(css.indexOf(light)).toBeGreaterThan(css.indexOf(dark));
 });
 
 test('refuses', () => {
@@ -119,6 +153,26 @@ test('refuses', () => {
     'negative touch size': ['"row": 44', '"row": -44'],
     'no touch root': ['"root": 16, ', ''],
     'unknown touch field': ['"touch": { "root": 16,', '"touch": { "root": 16, "density": 2,'],
+    'no layers': ['"contentFloat": 40, "tooltip": 100', ''],
+    'fractional layer': ['"tooltip": 100', '"tooltip": 100.5'],
+    'layers on one level': ['"tooltip": 100', '"tooltip": 40'],
+    'stacked layer too close below the next': ['"tooltip": 100', '"tooltip": 100, "popover": 199'],
+    'negative layer': ['"contentFloat": 40', '"contentFloat": -40'],
+    'no motion': ['"enter": 140, "exit": 100', ''],
+    'zero motion': ['"exit": 100', '"exit": 0'],
+    'density of an unknown size': ['"roomy": { "toolbar": 39 }', '"roomy": { "row": 30 }'],
+    'density of an inherited name': ['"roomy": { "toolbar": 39 }', '"roomy": { "toString": 30 }'],
+    'density without sizes': ['"roomy": { "toolbar": 39 }', '"roomy": {}'],
+    'negative density': ['"toolbar": 39', '"toolbar": -39'],
+    'density name': ['"roomy":', '"roomy-er":'],
+    'contrast of an unknown color': ['"color": { "borderStrong"', '"color": { "outline"'],
+    'contrast without colors': [
+      '"high": { "color": { "borderStrong": { "light": "#6b6b6b", "dark": "#8a8a8a" } } }',
+      '"high": { "color": {} }',
+    ],
+    'contrast in one theme': ['{ "light": "#6b6b6b", "dark": "#8a8a8a" }', '{ "light": "#6b6b6b" }'],
+    'unknown contrast field': ['"high": { "color"', '"high": { "metric": {}, "color"'],
+    'contrast name': ['"high":', '"very-high":'],
   };
   for (const [name, [from, to]] of Object.entries(edits)) {
     const data = sample.replace(from, to);
@@ -151,4 +205,58 @@ test('check', () => {
 // The repository's tokens parse and its generated files are current.
 test('the repository', () => {
   run(join(import.meta.dir, '..', '..'), true);
+});
+
+/** c drawn over the opaque bg. */
+const over = (c: Color, bg: Color): number =>
+  [16, 8, 0].reduce((rgb, s) => rgb | (Math.round(((c.rgb >> s) & 0xff) * c.alpha + ((bg.rgb >> s) & 0xff) * (1 - c.alpha)) << s), 0);
+
+/** WCAG 2's relative luminance of an opaque color. */
+function luminance(rgb: number): number {
+  const [r, g, b] = [16, 8, 0].map((s) => {
+    const v = ((rgb >> s) & 0xff) / 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
+}
+
+/** WCAG 2's contrast ratio of c against the opaque bg. */
+function ratio(c: Color, bg: Color): number {
+  const [x, y] = [luminance(over(c, bg)), luminance(bg.rgb)].sort((p, q) => q - p);
+  return (x! + 0.05) / (y! + 0.05);
+}
+
+test('contrast ratio', () => {
+  const black = { rgb: 0, alpha: 1 };
+  const white = { rgb: 0xffffff, alpha: 1 };
+  expect(ratio(white, black)).toBe(21);
+  expect(ratio(black, black)).toBe(1);
+  expect(ratio({ rgb: 0x595959, alpha: 1 }, white)).toBeCloseTo(7, 1);
+  // A see-through color is measured as it shows on the background.
+  expect(ratio({ rgb: 0xffffff, alpha: 0 }, black)).toBe(1);
+});
+
+// High contrast lifts secondary text to 7:1 against the background (WCAG
+// 1.4.6, level AAA) and borders to 3:1 (1.4.11), in both themes, and only
+// raises what the standard contrast gives.
+test('high contrast', () => {
+  const t = parse(readFileSync(join(import.meta.dir, '..', '..', SOURCE), 'utf8'));
+  const high = t.contrast.high!.color;
+  for (const theme of ['light', 'dark'] as const) {
+    const bg = t.color.background![theme];
+    for (const [name, least] of [
+      ['muted', 7],
+      ['faint', 7],
+      ['border', 3],
+      ['borderStrong', 3],
+    ] as const) {
+      const r = ratio(high[name]![theme], bg);
+      expect(r, `${theme} ${name}`).toBeGreaterThanOrEqual(least);
+      expect(r, `${theme} ${name}`).toBeGreaterThan(ratio(t.color[name]![theme], bg));
+    }
+    // The order of emphasis stays: muted over faint, a strong border over
+    // a border.
+    expect(ratio(high.muted![theme], bg)).toBeGreaterThan(ratio(high.faint![theme], bg));
+    expect(ratio(high.borderStrong![theme], bg)).toBeGreaterThan(ratio(high.border![theme], bg));
+  }
 });

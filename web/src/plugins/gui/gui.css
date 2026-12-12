@@ -1,16 +1,50 @@
 /* ---------- program windows (plugins/gui/) ---------- */
-/* Nothing is clipped, so the program windows' menu hangs below the header,
- * over the panes under it. */
-.pane-header:has(.gui-menu) {
-  z-index: 5;
-}
-.pane-plugin-actions .gui-menu-anchor button {
+/* The button of a terminal's program windows in its pane's header, wide
+   enough for their count. */
+.pane-plugin-buttons .gui-windows {
   width: auto;
   min-width: 1.95rem;
   gap: 2px;
   padding: 0 4px;
 }
-.pane-plugin-actions button.attention {
+/* The status bar's button of every program window, with their count. */
+.gui-count {
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.gui-tray {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--ctl-sm);
+  min-height: 0;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  cursor: pointer;
+}
+.gui-tray:hover {
+  color: var(--fg);
+  background: var(--bg-3);
+}
+.gui-tray.attention {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.gui-tray .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+}
+/* A machine's overrides for now, from its note in the status bar. */
+.gui-overrides-card {
+  width: min(360px, calc(100vw - 16px));
+  padding: 8px 10px;
+}
+.pane-plugin-buttons button.attention {
   color: var(--accent);
   background: var(--accent-soft);
 }
@@ -138,19 +172,11 @@ button.gui-note:hover {
   flex-direction: column;
   gap: 6px;
 }
-.gui-banner-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  background: var(--float);
+/* The kit's notices, each a card of its own over the program's picture. */
+.gui-banner > .ui-notice {
   border: 1px solid var(--line-2);
   border-radius: var(--radius);
   box-shadow: 0 8px 24px var(--shadow);
-}
-.gui-banner-row .ellipsis {
-  flex: 1;
-  min-width: 0;
 }
 /* Hidden textarea capturing OS IME composition inside a program window. */
 .gui-ime-input {
@@ -173,7 +199,7 @@ button.gui-note:hover {
   position: absolute;
   top: 0;
   left: 50%;
-  z-index: 20;
+  z-index: 10;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -209,17 +235,8 @@ button.gui-note:hover {
     transform 0.15s ease,
     opacity 0.15s ease;
 }
-.gui-toolbar-bar button.icon {
-  width: var(--ctl-sm);
-  height: var(--ctl-sm);
-  min-height: 0;
-  padding: 0;
-}
-.gui-toolbar-bar button.icon .lucide {
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-}
-.gui-toolbar-bar button[aria-pressed='true'] {
+/* The IME's mode, a text toggle among the kit's icon buttons. */
+.gui-toolbar-bar .gui-ime-toggle[aria-pressed='true'] {
   color: var(--accent);
   background: var(--accent-soft);
 }
@@ -342,10 +359,8 @@ button.gui-note:hover {
   font-size: var(--fs-sm);
   color: var(--warning);
 }
-.gui-gpu-choice .setting-control {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.gui-gpu-choice .gui-gpu-note {
+  margin-top: 4px;
 }
 .gui-pending {
   display: flex;

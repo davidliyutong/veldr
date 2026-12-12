@@ -30,7 +30,7 @@ let host: HTMLDivElement;
 let root: Root;
 const set = (key: string, value: unknown) =>
   useSettings.setState((s) => ({ values: { ...s.values, [key]: { value, source: 'global' } } }) as Partial<typeof s>);
-const button = () => host.querySelector<HTMLElement>('.new-tab')!;
+const button = () => host.querySelector<HTMLElement>('[data-new-tab]')!;
 const labels = (entries: MenuEntry[]) => entries.map((e) => (isItem(e) ? e.label : '-'));
 const menu = () => useMenu.getState().menu?.entries ?? [];
 const tabs = () => hub.model.layout('m')!.workspaces[0].tabs;
@@ -93,8 +93,9 @@ describe('the new-tab button', () => {
     );
     expect(labels(menu())).toEqual(want);
     act(() => closeMenu(false));
-    await act(async () => host.querySelector<HTMLElement>('.new-tab-kinds')!.click());
+    await act(async () => host.querySelector<HTMLElement>('[data-new-tab-kinds]')!.click());
     expect(labels(menu())).toEqual(want);
+    act(() => closeMenu(false));
   });
 
   it('drops the item of a plugin that is off, and the chevron when none is left', async () => {
@@ -106,7 +107,7 @@ describe('the new-tab button', () => {
     act(() => closeMenu(false));
     act(() => set('plugins.vscode.enabled', false));
     await act(async () => void (await settle()));
-    expect(host.querySelector('.new-tab-kinds')).toBeNull();
+    expect(host.querySelector('[data-new-tab-kinds]')).toBeNull();
     // Only Terminal is left: the menu has one item.
     await act(async () =>
       button().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),

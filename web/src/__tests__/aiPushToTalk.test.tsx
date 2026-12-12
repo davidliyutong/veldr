@@ -302,7 +302,7 @@ describe('push-to-talk in the AI settings', () => {
     );
     expect(choices()[2].getAttribute('aria-checked')).toBe('true');
     expect(choices()[2].textContent).toBe(keyLabel('cmd+shift+space'));
-    expect(host.querySelector('.setting-badge')).not.toBeNull();
+    expect(host.querySelector('[data-modified]')).not.toBeNull();
     await act(async () => choices()[2].click());
     expect(host.querySelector('.key-recorder')).not.toBeNull();
   });

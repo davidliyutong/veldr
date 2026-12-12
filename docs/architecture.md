@@ -32,7 +32,7 @@ Mobile PWA ──────────────hublink over WSS/WebRTC─�
 - `web/`: the UI (React), the desktop app's renderer.
 - `desktop/`: the Electron shell and its packaging ([16](features/16-desktop-packaging.md)).
 - `mobile/`: the Mobile PWA ([53](features/53-mobile-pwa.md)).
-- `cloud/`: the optional Cloud Worker, its account portal (`cloud/web`) and a local server for development and tests (`cloud/local`).
+- `cloud/`: the optional Cloud Worker, its account portal (`cloud/web`, drawn with the UI's design tokens and kit from `web/src`, [52](features/52-ui-components.md#the-cloud-portal)) and a local server for development and tests (`cloud/local`).
 - `native/`: helpers of our own whose protocols change with the hub ([its README](../native/README.md)).
 - `extensions/veldr-bridge`: the VS Code extension installed into code-server ([05](features/05-vscode-panes.md)).
 - `spec/`: data several packages share: design tokens, the generated settings registry, the backend API snapshot, the pinned Codex schema, test vectors.

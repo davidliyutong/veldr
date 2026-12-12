@@ -1,7 +1,7 @@
 // One terminal of a machine on screen: a canvas the terminal emulator's
 // renderer draws (vt/pane.ts), and what goes over it: find, a formula under
-// the pointer, where dropped files go, the scrollbar, and the end of the
-// program.
+// the pointer, what a drop does (the kit's drop target: files and folders
+// as paths, objectDrops.ts), the scrollbar, and the end of the program.
 
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useStore } from '../state/store';
@@ -14,9 +14,7 @@ import { usePrefs, getPrefs } from '../prefs';
 import { appearanceOf, terminalAppearanceKey, useThemeKind } from '../appearance';
 import { handleKey, shellKeyContext } from '../keymap';
 import { uploadPasted } from '../transfers';
-import { droppedItems, droppedPaths, filesAreOn } from '../drop';
-import { draggedPathsText, takesPaths } from '../pathsDrag';
-import { shortPath } from '../lib/machine';
+import { terminalDropText, terminalDropVerdict } from '../objectDrops';
 import { TermPane, type ShownMath } from '../vt/pane';
 import { openFind, useFind } from '../vt/find';
 import { whenTermFont } from '../terminal/fonts';
@@ -27,6 +25,9 @@ import { TerminalPreviewCurtain } from './terminalPreview/TerminalPreviewCurtain
 import { hasMessage, t } from '../i18n';
 import { errorText } from '../lib/api';
 import { ErrorState } from '../ui/States';
+import { takePastedObjects, useDropTarget, type DropTargetOptions } from '../ui/DropTarget';
+import { isRegionKey } from '../ui/useRegion';
+import { keepPaneZoom, keptPaneZoom, stepFont, usePaneZoom, zoomedFont } from '../zoom';
 
 interface Props {
   m: string;
@@ -40,14 +41,19 @@ interface Props {
   shown?: boolean;
 }
 
-/** What dropping files on the terminal does: the explorer's rows and files
- * on the machine are pasted where they are, others uploaded first. */
-function dropLabel(m: string, terminal: string, what: 'files' | 'paths'): string {
-  if (what === 'paths' || filesAreOn(m)) return t('surface.dropHere');
-  const st = useStore.getState().machines[m];
-  const dir = terms.directory(m, terminal);
-  const machine = st?.label ?? m;
-  return dir ? t('surface.dropUploadInto', { machine, dir: shortPath(dir, st?.info?.home) }) : t('surface.dropUpload', { machine });
+/** The app's keys in a terminal, before Ghostty encodes the rest: F6 is the
+ * window's regions' (ui/useRegion.ts) in any combination, and never the
+ * program's, also where React Aria's manager left it (no region to go to);
+ * the others are the key bindings'. True: the key is not the program's. */
+export function terminalKey(ev: KeyboardEvent): boolean {
+  return isRegionKey(ev) || handleKey(ev, shellKeyContext());
+}
+
+/** The settings' look of terminals, its font zoomed by steps of 1 px (a
+ * pinch's, zoom.ts). */
+function zoomedLook(steps: number) {
+  const a = appearanceOf(getPrefs());
+  return steps ? { ...a, fontSize: zoomedFont(a.fontSize, steps) } : a;
 }
 
 /** How a program's terminal ended, in words. */
@@ -70,7 +76,6 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
   const [closed, setClosed] = useState<{ reason: string; code?: number }>();
   const [attachError, setAttachError] = useState<string>();
   const [math, setMath] = useState<ShownMath>();
-  const [drop, setDrop] = useState<'files' | 'paths'>();
   const [flash, setFlash] = useState(false);
   const [cell, setCell] = useState({ cw: 8, ch: 16 });
   const findHere = useFind((s) => s.m === m && s.terminal === terminal);
@@ -81,6 +86,25 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
   const shownRef = useRef(shown);
   shownRef.current = shown;
   const titleRef = useRef('');
+  // The pane's own zoom (a pinch, zoom.ts): steps of 1 px from the font
+  // setting, kept while the pane is open, also when this view unmounts.
+  const [fontSteps, setFontSteps] = useState(() => keptPaneZoom(m, terminal) ?? 0);
+  const fontStepsRef = useRef(fontSteps);
+  fontStepsRef.current = fontSteps;
+  usePaneZoom(hostRef, {
+    step: (dir) => setFontSteps((s) => stepFont(getPrefs().termFontSize, s, dir)),
+    zoomed: () => fontStepsRef.current !== 0,
+    reset: () => setFontSteps(0),
+  });
+  useEffect(() => keepPaneZoom(m, terminal, fontSteps || undefined), [m, terminal, fontSteps]);
+  useEffect(
+    () => () => {
+      // Closed: its zoom goes with it.
+      const layout = terms.layout(m);
+      if (!layout || !L.findLeaf(layout, terminal)) keepPaneZoom(m, terminal, undefined);
+    },
+    [m, terminal],
+  );
 
   useEffect(() => {
     let flashTimer: number | undefined;
@@ -120,17 +144,22 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
           });
         },
         viewOnly: () => useStore.getState().viewOnly,
-        appKey: (ev) => handleKey(ev, shellKeyContext()),
+        appKey: terminalKey,
         activate: () => activate.current(),
         linkContext: () => ({ m, pane: terminal, cwd: terms.directory(m, terminal), home: useStore.getState().machines[m]?.info?.home }),
         mathHover: () => getPrefs().mathHover,
         copyOnSelect: () => getPrefs().copyOnSelect,
         scrollback: () => getPrefs().scrollback,
         onPasteFiles: (files) => uploadPasted(m, files),
-        onDropFiles: (items) => droppedPaths(m, droppedItems(items), terms.directory(m, terminal)),
-        takesPaths: (dt) => takesPaths(dt, m),
-        onDropPaths: (dt) => draggedPathsText(dt, m),
-        onDropTarget: setDrop,
+        // Files cut (⌘X) paste as their drop does.
+        onPasteData: (dt) => {
+          let text: Promise<string | undefined> | undefined;
+          const taken = takePastedObjects(
+            { ...dropRef.current, onDrop: (d) => (text = terminalDropText(m, terminal, d)) },
+            { clipboardData: dt, preventDefault: () => {} },
+          );
+          return taken ? (text ?? Promise.resolve(undefined)) : undefined;
+        },
         setTitle: (nextTitle) => {
           titleRef.current = nextTitle;
           if (host.title !== nextTitle) host.title = nextTitle;
@@ -183,7 +212,7 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
           return r && typeof r.cols === 'number' && typeof r.rows === 'number' ? { cols: r.cols, rows: r.rows } : undefined;
         },
       },
-      appearanceOf(getPrefs()),
+      zoomedLook(fontStepsRef.current),
     );
     paneRef.current = pane;
     if (!shownRef.current) pane.setShown(false);
@@ -222,6 +251,22 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
 
   useLayoutEffect(() => paneRef.current?.setShown(shown), [shown, m, terminal]);
 
+  // Files and folders dropped (the explorer's rows, a folder's preview,
+  // the computer's files) go in as paths; the pane takes the keyboard.
+  const dropOptions: DropTargetOptions = {
+    kinds: ['file', 'dir'],
+    files: true,
+    describe: (offer) => terminalDropVerdict(m, terminal, offer),
+    onDrop: (d) => {
+      activate.current();
+      paneRef.current?.focus();
+      void terminalDropText(m, terminal, d).then((text) => text && paneRef.current?.paste(text));
+    },
+  };
+  const dropRef = useRef(dropOptions);
+  dropRef.current = dropOptions;
+  const drop = useDropTarget<HTMLDivElement>(dropOptions);
+
   // A terminal that lost its agent with its core gets it back (restore.ts):
   // asked for while the pane is attached here, and in onAttached otherwise.
   // Also watches the live program and its foreground so a shell that ran
@@ -242,14 +287,15 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
     if (resumeKey && pane?.attached) terms.resumeAgent(m, terminal, pane);
   }, [resumeKey, m, terminal]);
 
-  // Appearance: colors, font and size, cursor, window opacity.
+  // Appearance: colors, font and size (with the pane's own zoom), cursor,
+  // window opacity. A new size fits the terminal's columns and rows again.
   useEffect(() => {
     const pane = paneRef.current;
     if (!pane) return;
-    const a = appearanceOf(getPrefs());
+    const a = zoomedLook(fontSteps);
     pane.setAppearance(a);
-    return whenTermFont(a.fontWeight, () => pane.setAppearance(appearanceOf(getPrefs()), { forceMetrics: true }));
-  }, [appearanceKey, m, terminal]);
+    return whenTermFont(a.fontWeight, () => pane.setAppearance(zoomedLook(fontSteps), { forceMetrics: true }));
+  }, [appearanceKey, m, terminal, fontSteps]);
 
   // Register this terminal as a voice-dictation target ONLY while visible and
   // live (never let hidden keptPanes tabs or exited terminals hijack dictation
@@ -325,7 +371,7 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
   }, [focused, shown, closedLive, m, terminal]);
 
   return (
-    <div className={`term-host ${flash ? 'bell' : ''}`} ref={hostRef}>
+    <div className={`term-host ${flash ? 'bell' : ''}`} ref={hostRef} {...drop.props}>
       <textarea
         ref={inputRef}
         className="term-input"
@@ -364,14 +410,10 @@ export const TerminalView = memo(function TerminalView({ m, terminal, focused, o
       >
         <div ref={thumbRef} className="term-scrollbar-thumb" />
       </div>
-      {math && <MathPopover math={math} cw={cell.cw} ch={cell.ch} />}
+      <MathPopover math={math} cw={cell.cw} ch={cell.ch} host={hostRef} onClosed={() => paneRef.current?.hideMath()} />
       {findHere && <FindBar m={m} terminal={terminal} />}
       <TerminalPreviewCurtain m={m} terminal={terminal} focused={focused} shown={shown} />
-      {drop && (
-        <div className="pane-drop">
-          <span>{dropLabel(m, terminal, drop)}</span>
-        </div>
-      )}
+      {drop.overlay}
       {closed && (
         <div className="term-ended soft">
           <span>{closed.code !== undefined ? t('term.exitedCode', { code: closed.code }) : closedText(closed.reason)}</span>

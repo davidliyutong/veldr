@@ -47,11 +47,14 @@ beforeEach(() => {
   document.body.append(host);
   root = createRoot(host);
   record = undefined;
+  // Motion reduced, as the system's query above asks: the curtain snaps.
+  document.documentElement.dataset.motion = 'reduced';
 });
 
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  delete document.documentElement.dataset.motion;
 });
 
 describe('the terminal preview without a client’s answers', () => {

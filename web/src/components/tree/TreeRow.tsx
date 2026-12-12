@@ -4,12 +4,14 @@
 // the row is pointed at or has the keyboard, and a decoration (a letter in
 // its color, as version control marks files). The state classes
 // (selected, cursor, drop target, dimmed) are styled in styles/tree.css (.tree-row).
+// In a list's selection mode (docs/features/52-ui-components.md#selection)
+// a check box before the icon says whether the row is checked (checked).
 // Every other attribute is the caller's: role, data-*, the handlers of
 // clicks, the context menu and drags (draggable, onDragStart, onDragOver,
 // onDrop), the style that places a windowed row.
 
 import { memo, type HTMLAttributes, type ReactNode } from 'react';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight } from 'lucide-react';
 import { Highlight } from '../Highlight';
 import type { MatchRange } from '../../lib/match';
 
@@ -48,6 +50,9 @@ export interface TreeRowProps extends Omit<HTMLAttributes<HTMLDivElement>, 'chil
   dropTarget?: boolean;
   /** Drawn faint (cut to the clipboard). */
   dimmed?: boolean;
+  /** In the selection mode: its check box, checked or not; none
+   * otherwise. */
+  checked?: boolean;
   /** Indent guides (on by default). */
   guides?: boolean;
 }
@@ -67,6 +72,7 @@ export const TreeRow = memo(function TreeRow({
   cursor,
   dropTarget,
   dimmed,
+  checked,
   guides = true,
   className,
   ...rest
@@ -99,6 +105,11 @@ export const TreeRow = memo(function TreeRow({
       >
         {expanded !== undefined && (expanded ? <ChevronDown /> : <ChevronRight />)}
       </span>
+      {checked !== undefined && (
+        <span className="tree-check" data-check={checked ? 'on' : 'off'} aria-hidden>
+          {checked && <Check />}
+        </span>
+      )}
       {icon}
       {editor ?? (
         <span className="tree-text">

@@ -24,6 +24,7 @@ import type { PluginDef } from '../plugins/api';
 import type { MachineState } from '../lib/machine';
 import { FakeHub, settle } from './fakeTerms';
 import { withPlugins } from './fixtures';
+import { hoverText } from './hoverText';
 import { Sidebar } from '../components/Sidebar';
 import { Workspace } from '../components/Workspace';
 import * as L from '../term/layout';
@@ -169,7 +170,7 @@ describe('drawn', () => {
     // Renamed in the plugin's state alone: the layout is as it was.
     await act(async () => useNamed.setState({ names: { v1: 'Final' } }));
     expect(tab().querySelector('.tab-label')!.textContent).toBe('Final');
-    expect(tab().title).toContain('Final');
+    expect(hoverText(tab())).toContain('Final');
     expect(header().querySelector('.pane-title')!.textContent).toBe('Final');
     // Its icon as well.
     await act(async () => useNamed.setState({ folder: { v1: true } }));

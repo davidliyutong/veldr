@@ -4,8 +4,8 @@
 // 1. A plugin under web/src/plugins/<pluginId>/ imports no other plugin's
 //    directory, and plugins/platform/ imports none. A plugin may import:
 //    - ../platform and ../platform/*
-//    - ../api, ../registry, ../lazy, ../monaco, ../monacoHooks, ../monacoLocales,
-//      ../monacoMenu, ../saveKey
+//    - ../api, ../registry, ../lazy, ../monaco, ../monacoFind, ../monacoHooks,
+//      ../monacoLocales, ../monacoMenu, ../saveKey
 //    - its own files
 //    - the app's modules (../../...) and external packages
 // 2. The app's core (web/src outside plugins/, tests aside) reaches a plugin
@@ -60,6 +60,7 @@ export const ALLOWED_HOST_FILES: ReadonlySet<string> = new Set([
   'registry',
   'lazy',
   'monaco',
+  'monacoFind',
   'monacoHooks',
   'monacoLocales',
   'monacoMenu',

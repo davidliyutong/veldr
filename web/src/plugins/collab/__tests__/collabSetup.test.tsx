@@ -35,6 +35,7 @@ import { useTerms } from '../../../state/terms';
 import type { Layout } from '../../../term/layout';
 import { stubPlugin, withPlugins, withService } from '../../../__tests__/fixtures';
 import { inPanel } from '../../../__tests__/inPanel';
+import { tooltipText } from '../../../__tests__/tooltipText';
 import {
   collabMessage,
   keepView,
@@ -44,9 +45,11 @@ import {
   type CollabSession,
   type CollabWorkspace,
 } from '../api';
+import { PANEL_VIEWS_KEY, TAB_AREA } from '../../../ui';
+import { storage } from '../../../brand';
 import { CollabOverlays } from '../Approvals';
 import { CollabPanel } from '../CollabPanel';
-import { BrowserTakeoverButton, ChatMcpIndicator } from '../McpIndicator';
+import { ChatMcpIndicator } from '../McpIndicator';
 import { MCP_STATUS, reachableAgents, shownLink, workspaceOfPane, workspaceTerminals } from '../reach';
 
 const collabStub = stubPlugin('collab', { title: 'plugins.collab.title' });
@@ -264,7 +267,7 @@ describe('whether a chat’s agent has its collaboration MCP server', () => {
     // A chat made before the switch was on.
     act(() => useCollab.setState({ workspaces: [workspace()] }));
     expect(indicator()?.getAttribute('data-collab-mcp')).toBe('none');
-    expect(indicator()?.title).toContain(t('collab.mcp.reason.not_registered'));
+    expect(tooltipText(indicator()!)).toContain(t('collab.mcp.reason.not_registered'));
 
     act(() => useCollab.setState({ sessions: [session('chat_a', { mcp: { status: 'pending', reason: 'agent_starting' } })] }));
     expect(indicator()?.getAttribute('data-collab-mcp')).toBe('pending');
@@ -334,6 +337,42 @@ describe('whether a chat’s agent has its collaboration MCP server', () => {
     expect(document.querySelector('[data-collab-reach]')).not.toBeNull();
     await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     expect(document.querySelector('[data-collab-reach]')).toBeNull();
+  });
+
+  it('shows the Collaboration panel where it is placed, the right sidebar or the dock, and leaves it shown', async () => {
+    useCollab.setState({ workspaces: [workspace()], sessions: [session('chat_a', { mcp: { status: 'injected', at: 1 } })] });
+    const s = () => useStore.getState();
+    act(() => {
+      s().setPanel(undefined);
+      s().setDock(undefined);
+    });
+    await render();
+    const openPanel = async () => {
+      await act(async () => indicator()!.click());
+      await act(async () => document.querySelector<HTMLButtonElement>('[data-collab-reach] [data-action="panel"]')!.click());
+    };
+    try {
+      await openPanel();
+      expect(s().panel).toBe('collab');
+      // Shown already: it stays.
+      await openPanel();
+      expect(s().panel).toBe('collab');
+      // Placed at the bottom: the dock shows it, and the press leaves it there.
+      act(() => s().setPanelPlace('collab', 'bottom'));
+      expect(s().dock).toBe('collab');
+      await openPanel();
+      expect(s().dock).toBe('collab');
+      act(() => s().setDock(undefined));
+      await openPanel();
+      expect(s().dock).toBe('collab');
+      expect(s().panel).toBeUndefined();
+    } finally {
+      act(() => {
+        s().setPanelPlace('collab', 'right');
+        s().setPanel(undefined);
+        s().setDock(undefined);
+      });
+    }
   });
 });
 
@@ -465,7 +504,9 @@ describe('a workspace’s collaboration setup', () => {
       .getState()
       .menu!.entries.filter(isItem)
       .map((e) => e.label);
-    expect(labels).toEqual([
+    // Then the commands of workspaces (those the registry has), and the
+    // list's Select (the selection mode's way in on touch screens).
+    expect(labels.slice(0, 6)).toEqual([
       t('collab.workspaces.show'),
       t('collab.copyId'),
       t('collab.workspaces.mcpOffOne'),
@@ -473,6 +514,7 @@ describe('a workspace’s collaboration setup', () => {
       t('collab.workspaces.delete'),
       t('collab.rename'),
     ]);
+    expect(labels.at(-1)).toBe(t('ui.selection.select'));
 
     const type = async (value: string, key: string) => {
       await act(async () =>
@@ -531,6 +573,7 @@ describe('a workspace’s collaboration setup', () => {
       t('collab.agents.stop'),
       t('collab.agents.delete'),
       t('collab.rename'),
+      t('ui.selection.select'),
     ]);
 
     await act(async () =>
@@ -595,7 +638,7 @@ describe('a workspace’s collaboration setup', () => {
     const both = async () => {
       await ctrlClick(row()!);
       await ctrlClick(row2());
-      expect(host.querySelectorAll('.collab-row.picked')).toHaveLength(2);
+      expect(host.querySelectorAll('[role="row"][aria-selected="true"]')).toHaveLength(2);
     };
     await both();
     await act(async () => host.querySelector<HTMLButtonElement>('[data-bulk="menu"]')!.click());
@@ -639,7 +682,11 @@ describe('a workspace’s collaboration setup', () => {
     snapshot([], []);
     await act(async () => root.render(inPanel(CollabPanel)));
     await act(flush);
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-configure-workspace] button[type="submit"]')!.click());
+    // None configured: the empty state's next step opens the form, under it.
+    const next = host.querySelector<HTMLButtonElement>('.empty-note button[data-action="configure"]')!;
+    expect(next.textContent).toBe(t('collab.workspaces.configure'));
+    await act(async () => next.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-configure-workspace] button[type="submit"]')!.click());
     await act(flush);
     expect(calls.find((c) => c.method === 'PUT')).toMatchObject({ url: '/api/p/collab/workspaces/local/ws1' });
     expect(toasts()).toContain(t('collab.workspaces.applied', { name: 'Build', machine: 'Studio' }));
@@ -776,7 +823,117 @@ describe('a workspace’s collaboration setup', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="agents"]')!.click());
     expect(host.textContent).toContain(t('collab.agents.empty'));
     await act(async () => host.querySelector<HTMLButtonElement>('[data-action="workspaces"]')!.click());
-    expect(host.querySelector('[data-configure-workspace]')).not.toBeNull();
+    expect(host.querySelector('[role="tab"][data-value="workspaces"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(document.querySelector('[data-configure-workspace]')).not.toBeNull();
+  });
+
+  // Workspaces in a section of its own (the kit's PanelViews) beside Agents:
+  // the next step opens its form under that section's New.
+  it('with no agents and Workspaces in a section of its own, opens its form there', async () => {
+    snapshot([], []);
+    storage.set(PANEL_VIEWS_KEY, JSON.stringify({ collab: [TAB_AREA, 'workspaces'] }));
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    const section = host.querySelector<HTMLElement>('section[data-view-block="workspaces"]')!;
+    const sectionNew = section.querySelector<HTMLButtonElement>('[data-view-head] [data-action="panel.new"]')!;
+    expect(sectionNew.getAttribute('aria-label')).toBe(t('collab.workspaces.addTitle'));
+    // The tab area shows Agents; its New is none.
+    expect(host.querySelector('[role="tab"][aria-selected="true"]')?.getAttribute('data-value')).toBe('agents');
+    expect(host.querySelector('[data-panel-header] [data-action="panel.new"]')).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-action="workspaces"]')!.click());
+    await act(flush);
+    expect(document.querySelector('[data-configure-workspace]')).not.toBeNull();
+    // The section's New closes it, as New does under the header.
+    await act(async () => sectionNew.click());
+    await act(flush);
+    expect(document.querySelector('[data-configure-workspace]')).toBeNull();
+  });
+
+  it('names every tab in the header, one shown, the last to fit Managed Config', async () => {
+    snapshot([workspace()], []);
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    const tabs = [...host.querySelectorAll<HTMLElement>('[data-panel-header] [role="tab"]')];
+    // Each with its name, not an icon alone, on one row.
+    expect(tabs.map((x) => x.textContent)).toEqual([
+      t('collab.tab.workspaces'),
+      t('collab.tab.agents'),
+      t('collab.tab.activity'),
+      t('collab.tab.messages'),
+      t('collab.tab.config'),
+    ]);
+    expect(tabs.filter((x) => x.getAttribute('aria-selected') === 'true').map((x) => x.dataset.value)).toEqual(['workspaces']);
+    expect(tabs.every((x) => x.closest('[role="tablist"]') === tabs[0]!.closest('[role="tablist"]'))).toBe(true);
+    // The tab's panel is the tab's.
+    expect(host.querySelector('[role="tabpanel"]')?.getAttribute('aria-labelledby')).toBe(tabs[0]!.id);
+  });
+
+  it('configures a workspace in a popover under New, which Escape closes', async () => {
+    snapshot([workspace()], []);
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    const plus = host.querySelector<HTMLButtonElement>('[data-panel-header] [data-action="panel.new"]')!;
+    expect(plus.getAttribute('aria-label')).toBe(t('collab.workspaces.addTitle'));
+    expect(document.querySelector('[data-configure-workspace]')).toBeNull();
+    await act(async () => plus.click());
+    const pop = document.querySelector<HTMLElement>('[data-configure-workspace]')!;
+    expect(pop.classList.contains('ui-popover')).toBe(true);
+    expect(pop.getAttribute('aria-label')).toBe(t('collab.workspaces.addTitle'));
+    // Not in the panel: over it, in the popovers' layer.
+    expect(host.contains(pop)).toBe(false);
+    await act(async () => void pop.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    await act(flush);
+    expect(document.querySelector('[data-configure-workspace]')).toBeNull();
+    // New again opens it again; a second press closes it.
+    await act(async () => plus.click());
+    expect(document.querySelector('[data-configure-workspace]')).not.toBeNull();
+    await act(async () => plus.click());
+    await act(flush);
+    expect(document.querySelector('[data-configure-workspace]')).toBeNull();
+    // Other tabs have no New of their own here.
+    await tab('activity');
+    expect(host.querySelector('[data-panel-header] [data-action="panel.new"]')).toBeNull();
+  });
+
+  it('selects workspaces in the selection mode without side effects, the bar acting on them', async () => {
+    const ws2 = workspace({ workspaceId: 'ws2', workspaceKey: 'hub_1/local/ws2' });
+    snapshot([workspace(), ws2], [], { ended: { stoppedAgents: [], closedTerminals: [] } });
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    const toggle = host.querySelector<HTMLButtonElement>('[data-panel-header] [data-select-toggle]')!;
+    await act(async () => toggle.click());
+    // A check box before each row; the tabs give their row to the bar.
+    expect(host.querySelectorAll('[data-check]')).toHaveLength(2);
+    expect(host.querySelector('[data-panel-header] [role="tablist"]')).toBeNull();
+    await act(async () => row()!.click());
+    await act(async () => host.querySelector<HTMLElement>('[data-workspace="hub_1/local/ws2"]')!.click());
+    expect(host.querySelector('.ui-selection-bar')?.textContent).toContain(t('ui.selection.count', { n: 2 }));
+    expect(calls.filter((c) => c.method && c.method !== 'GET')).toEqual([]);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-bulk="menu"]')!.click());
+    expect(menuItems().map((e) => e.label)).toContain(t('collab.workspaces.stopN', { n: 2 }));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-selection-done]')!.click());
+    expect(host.querySelector('[data-check]')).toBeNull();
+    expect(host.querySelector('[data-panel-header] [role="tablist"]')).not.toBeNull();
+  });
+
+  it('has Refresh and the tab’s view options in the empty space’s menu and the header’s "⋯"', async () => {
+    snapshot([workspace()], []);
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    const loads = () => calls.filter((c) => c.url === '/api/p/collab').length;
+    await openMenuOf(host.querySelector('.collab-body')!);
+    expect(menuItems().map((e) => e.label)).toEqual([t('collab.refresh')]);
+    const before = loads();
+    await act(async () => menuItems()[0]!.run!());
+    await act(flush);
+    expect(loads()).toBe(before + 1);
+    // The Activity tab's: Clear, then Refresh; the same in the header's "⋯".
+    await tab('activity');
+    await openMenuOf(host.querySelector('.collab-body')!);
+    expect(menuItems().map((e) => e.label)).toEqual([t('collab.activity.clear'), t('collab.refresh')]);
+    expect(menuItems()[0]!.disabled).toBe(true);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-panel-header] [data-action-more]')!.click());
+    expect(menuItems().map((e) => e.label)).toEqual([t('collab.activity.clear'), t('collab.refresh')]);
   });
 });
 
@@ -850,7 +1007,7 @@ describe('the prompts over the page and a chat that collaborates later', () => {
     await act(async () => card.querySelector<HTMLButtonElement>('[data-link="workspace"]')!.click());
     expect(select).toHaveBeenCalledWith('local', 'ws1');
     // A notification without a title is its agent's.
-    expect(document.querySelector('[data-notification="n1"] .collab-prompt-title')?.textContent).toBe('Lead');
+    expect(document.querySelector('[data-notification="n1"] [data-title]')?.textContent).toBe('Lead');
 
     await act(async () => document.querySelector<HTMLButtonElement>('[data-action="dismiss-all"]')!.click());
     expect(document.querySelector('[data-notification]')).toBeNull();
@@ -1165,7 +1322,10 @@ describe('the managed config as files', () => {
     stub();
     await openTab();
     const add = async (path: string) => {
-      await act(async () => host.querySelector<HTMLButtonElement>('[data-new-config-file]')!.click());
+      // The tab's New, in the panel's header.
+      const plus = host.querySelector<HTMLButtonElement>('[data-panel-header] [data-action="panel.new"]')!;
+      expect(plus.getAttribute('aria-label')).toBe(t('collab.config.newFile'));
+      await act(async () => plus.click());
       const input = host.querySelector<HTMLInputElement>('[data-config-new] input.inline-edit')!;
       expect(input.value).toBe('rules/');
       input.value = path;
@@ -1251,18 +1411,5 @@ describe('the managed config as files', () => {
     expect(host.querySelector('[data-config-file="rules/safety.md"] .collab-file-open')).toBeNull();
     expect(host.textContent).toContain(t('collab.config.editAdmin'));
     expect(host.querySelector('[data-config-file="mcp/tools.json"] [data-config-problem]')).not.toBeNull();
-  });
-
-  it('BrowserTakeoverButton hands back a taken-over browser view and hides when clear or viewOnly', async () => {
-    stub();
-    useCollab.setState({ takeovers: { 'v-1': { viewId: 'v-1', kept: true, at: 1 } } });
-    await act(async () => root.render(createElement(BrowserTakeoverButton, { viewId: 'v-1' })));
-    const btn = host.querySelector<HTMLButtonElement>('[data-collab-give-back="v-1"]')!;
-    expect(btn).not.toBeNull();
-    expect(btn.textContent).toContain(t('collab.takeover.giveBackShort'));
-    await act(async () => btn.click());
-    await act(flush);
-    expect(calls.some((c) => c.url === '/api/p/collab/browser/v-1/reauthorize' && c.method === 'POST')).toBe(true);
-    expect(host.querySelector('[data-collab-give-back="v-1"]')).toBeNull();
   });
 });

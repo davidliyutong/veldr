@@ -78,6 +78,31 @@ describe('the registry', () => {
     expect(selectionMenuItems('hello', at)).toEqual([]);
   });
 
+  it('opens an action’s choices beside its item, and tells a terminal’s machine and pane', () => {
+    const seen: unknown[] = [];
+    const off = registerSelectionAction({
+      id: 'hand',
+      label: 'ai.menu.explain',
+      run: () => {},
+      submenu: (text, at) => {
+        seen.push({ text, m: at.m, pane: at.pane });
+        return [{ label: 'An agent', run: () => {} }];
+      },
+    });
+    try {
+      const entries = surfaceMenu({
+        ctx: { m: 'a', pane: 't1', cwd: '/' },
+        copy: () => {},
+        selection: { text: 'boom', anchor: pointAnchor(0, 0) },
+      });
+      const item = entries.filter(isItem).find((e) => e.label === t('ai.menu.explain'))!;
+      expect(item.submenu).toEqual([{ label: 'An agent', run: expect.any(Function) }]);
+      expect(seen).toEqual([{ text: 'boom', m: 'a', pane: 't1' }]);
+    } finally {
+      off();
+    }
+  });
+
   it('places a result at a point, or by a range while its text is there', () => {
     expect(pointAnchor(10, 20).rect()).toEqual({ left: 10, top: 20, right: 10, bottom: 20 });
     const p = document.createElement('p');

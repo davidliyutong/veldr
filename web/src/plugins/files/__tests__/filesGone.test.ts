@@ -67,6 +67,7 @@ import { actions } from '../../../actions';
 import { useSettings } from '../../../settings';
 import { isItem, type MenuEntry, type MenuItem } from '../../../contextMenu';
 import { FakeHub, settle } from '../../../__tests__/fakeTerms';
+import { tooltipText } from '../../../__tests__/tooltipText';
 
 withPlugins([filesPlugin]);
 
@@ -183,7 +184,7 @@ describe('editors of files gone', () => {
     delete files['/home/u/b.txt'];
     await check();
     expect(tabLabel(1).classList).toContain('is-gone');
-    expect(tabLabel(1).title).toContain(t('files.gone'));
+    expect(tooltipText(tabLabel(1)) ?? '').toContain(t('files.gone'));
     expect(tabLabel(0).classList).not.toContain('is-gone');
     // The shown one's: its tab and its header, and the text stays.
     delete files['/home/u/a.txt'];
@@ -191,13 +192,13 @@ describe('editors of files gone', () => {
     expect(tabLabel(0).classList).toContain('is-gone');
     const header = host.querySelector<HTMLElement>('.pane-title')!;
     expect(header.classList).toContain('is-gone');
-    expect(header.title).toContain(t('files.gone'));
+    expect(tooltipText(header)).toContain(t('files.gone'));
     // Back again: the marks go.
     files['/home/u/a.txt'] = 'alpha';
     files['/home/u/b.txt'] = 'beta';
     await check();
     expect(host.querySelectorAll('.is-gone')).toHaveLength(0);
-    expect(tabLabel(1).title).not.toContain(t('files.gone'));
+    expect(tooltipText(tabLabel(1)) ?? '').not.toContain(t('files.gone'));
   });
 
   it('strikes through the titles of previews of files gone, a tab not shown too, and keeps what they showed', async () => {
@@ -211,7 +212,7 @@ describe('editors of files gone', () => {
     delete files['/home/u/d.js'];
     await check();
     expect(tabLabel(3).classList).toContain('is-gone');
-    expect(tabLabel(3).title).toContain(t('files.gone'));
+    expect(tooltipText(tabLabel(3)) ?? '').toContain(t('files.gone'));
     expect(tabLabel(2).classList).not.toContain('is-gone');
     // The preview shown: its tab and its header.
     await show(2, 'const c = 1;');
@@ -221,7 +222,7 @@ describe('editors of files gone', () => {
     expect(tabLabel(2).classList).toContain('is-gone');
     const header = host.querySelector<HTMLElement>('.pane-title')!;
     expect(header.classList).toContain('is-gone');
-    expect(header.title).toContain(t('files.gone'));
+    expect(tooltipText(header)).toContain(t('files.gone'));
     // What it showed stays, also when it is drawn again: no error instead.
     expect(shown()).toContain('const c = 1;');
     await show(0);
@@ -245,7 +246,7 @@ describe('editors of files gone', () => {
       await act(async () => useGoneFiles.setState({ gone: { 'm\n/home/u/c.js': true, 'm\n/home/u/d.js': true } }));
       await flush();
       expect(tabLabel(3).classList).not.toContain('is-gone');
-      expect(tabLabel(3).title).not.toContain(t('files.gone'));
+      expect(tooltipText(tabLabel(3)) ?? '').not.toContain(t('files.gone'));
     } finally {
       await act(async () => useSettings.setState({ values }));
     }

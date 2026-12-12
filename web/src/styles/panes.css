@@ -8,16 +8,21 @@
   background: var(--bg);
   outline: none;
 }
-.preview-toolbar {
-  display: flex;
-  gap: 6px;
-  align-items: center;
-  height: var(--h-toolbar);
-  padding: 0 4px 0 10px;
-  font-size: var(--fs-md);
-  border-bottom: 1px solid var(--line);
-  -webkit-user-select: none;
-  user-select: none;
+/* Its place among the media of its folder, beside the pane's title
+   (PreviewPane.tsx). */
+.preview-position {
+  flex: none;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+/* What a preview shows in place of its content: why it failed, or a file
+   of bytes and what can be done with it. */
+.preview-note {
+  margin: auto;
+  padding: 16px;
+  max-width: 36rem;
+  overflow-wrap: anywhere;
 }
 .preview-body {
   flex: 1;
@@ -78,28 +83,25 @@
   max-width: 820px;
   margin: 0 auto;
 }
+/* A folder's preview: its crumbs, then its entries (the kit's List). */
 .dir-list {
+  display: flex;
+  flex-direction: column;
   width: 100%;
   background: var(--bg);
   min-height: 100%;
 }
-.dir-list > .path-bar {
+.dir-list .path-bar {
   padding: 4px 8px;
   border-bottom: 1px solid var(--line);
 }
-.dir-entry {
-  display: flex;
-  gap: 8px;
-  min-height: var(--h-row);
-  padding: 2px 12px;
-  cursor: pointer;
-  align-items: center;
-}
-.dir-entry:hover {
-  background: var(--bg-3);
-}
-.dir-entry .ellipsis {
+.dir-entry-name {
   flex: 1;
+}
+.dir-entry-size {
+  flex: none;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
 }
 
 /* Click-to-copy hover pill on the pane header's path subtitle text. */

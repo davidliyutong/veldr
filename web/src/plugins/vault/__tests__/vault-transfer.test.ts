@@ -17,6 +17,7 @@ import { useDialog } from '../../../dialog';
 import { t } from '../../../i18n';
 import { APP_SLUG } from '../../../brand';
 import { withPlugins } from '../../../__tests__/fixtures';
+import { inPanel } from '../../../__tests__/inPanel';
 import { VaultPanel } from '../VaultPanel';
 import { VaultDialogs } from '../Transfer';
 import { endSession, loadVault, openSession, useVault } from '../api';
@@ -177,6 +178,7 @@ describe('vault files and choices', () => {
     await act(async () => openVaultExport());
     await flush();
     expect(document.querySelector('.vault-transfer [role="radiogroup"]')).toBeNull();
+    expect(document.querySelector('.vault-transfer input[type="radio"]')).toBeNull();
     await act(async () => {
       type(field(t('vault.export.passphrase')), 'wrong one');
       type(field(t('vault.export.filePassphrase')), FILE_PASS);
@@ -196,7 +198,9 @@ describe('vault files and choices', () => {
     await flush();
     // The page has a session: no vault passphrase is asked.
     expect(document.querySelectorAll('.vault-transfer input[type="password"]')).toHaveLength(1);
-    const input = document.querySelector<HTMLInputElement>('[data-field="file"]')!;
+    // The file is chosen with the kit's file field: its button, then its name.
+    expect(document.querySelector('[data-field="file"] [data-file-choose]')).not.toBeNull();
+    const input = document.querySelector<HTMLInputElement>('[data-field="file"] input[type="file"]')!;
     Object.defineProperty(input, 'files', { value: [new File([FILE], 'vault.json', { type: 'application/json' })] });
     await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })));
     await flush();
@@ -253,41 +257,53 @@ describe('vault files and choices', () => {
     expect(JSON.stringify(calls)).not.toContain('value');
   });
 
+  // The kit's list: rows by their key, the selection on them, its bar.
+  const rowOf = (name: string) => host.querySelector<HTMLElement>(`[role="row"][data-sel-id="${name}"]`)!;
+  const chosen = () => [...host.querySelectorAll<HTMLElement>('[role="row"][aria-selected="true"]')].map((r) => r.dataset.selId);
+  const count = () => host.querySelector('.ui-selection-count')?.textContent ?? '';
+  const click = (el: Element, o: MouseEventInit = {}) =>
+    act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
+
   it('chooses variables (all, a range with shift) and deletes or changes them together', async () => {
     await openSession(PASS);
-    await act(async () => root.render(createElement('div', null, createElement(VaultPanel), createElement(VaultDialogs))));
+    await act(async () => root.render(createElement('div', null, inPanel(VaultPanel), createElement(VaultDialogs))));
     await flush();
-    const check = (name: string) => host.querySelector<HTMLInputElement>(`[data-name="${name}"] .vault-row-check`)!;
-    await act(async () => check('A').click());
-    await act(async () => check('C').dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })));
-    expect(host.querySelector('.vault-select-bar')?.getAttribute('data-selected')).toBe('3');
-    expect(['A', 'B', 'C', 'D'].map((n) => check(n).checked)).toEqual([true, true, true, false]);
-    const all = host.querySelector<HTMLInputElement>(`.vault-select-bar input[type="checkbox"]`)!;
-    expect(all.indeterminate).toBe(true);
-    await act(async () => all.click());
-    expect(host.querySelector('.vault-select-bar')?.getAttribute('data-selected')).toBe('4');
-    await act(async () => all.click());
-    expect(host.querySelector('.vault-select-bar')?.getAttribute('data-selected')).toBe('0');
+    // No lone Select All: the header's Select starts choosing, its bar has Select All.
+    expect(host.querySelector('[data-select-all]')).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-select-toggle]')!.click());
+    const all = () => host.querySelector<HTMLInputElement>('[data-select-all]')!;
+    expect(all().closest('label')?.textContent).toBe(t('ui.selection.all'));
+    await click(rowOf('A'));
+    await click(rowOf('C'), { shiftKey: true });
+    expect(count()).toBe(t('ui.selection.count', { n: 3 }));
+    expect(chosen()).toEqual(['A', 'B', 'C']);
+    expect(all().indeterminate).toBe(true);
+    await act(async () => all().click());
+    expect(count()).toBe(t('ui.selection.count', { n: 4 }));
+    await act(async () => all().click());
+    expect(count()).toBe(t('ui.selection.count', { n: 0 }));
 
     // Export the chosen.
-    await act(async () => check('B').click());
-    await act(async () => check('D').click());
+    await click(rowOf('B'));
+    await click(rowOf('D'));
     await act(async () => host.querySelector<HTMLButtonElement>('[data-bulk="export"]')!.click());
     expect(useVaultDialog.getState().dialog).toEqual({ kind: 'export', names: ['B', 'D'] });
     act(() => useVaultDialog.setState({ dialog: undefined }));
 
-    // Who may read them: all machines, one call each.
+    // Who may read them: a form under the button; all machines, one call each.
     await act(async () => host.querySelector<HTMLButtonElement>('[data-bulk="access"]')!.click());
-    const dlg = document.querySelector<HTMLFormElement>('.vault-editor')!;
-    await act(async () => dlg.querySelectorAll<HTMLInputElement>('input[type="radio"]')[2].click());
-    await act(async () => dlg.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+    const form = document.querySelector<HTMLElement>('[data-form="access"]')!;
+    expect(form.getAttribute('role')).toBe('dialog');
+    await act(async () => form.querySelectorAll<HTMLButtonElement>('[role="radio"]')[2].click());
+    await act(async () => form.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
     await flush();
     const puts = calls.filter((c) => c.method === 'PUT');
     expect(puts.map((c) => c.url)).toEqual(['/api/p/vault/vars/B', '/api/p/vault/vars/D']);
     for (const p of puts) expect(p.body).toEqual({ machines: ['*'] });
+    expect(document.querySelector('[data-form="access"]')).toBeNull();
 
     // Delete them after one confirmation that says how many and names them: one request.
-    await act(async () => check('C').click());
+    await click(rowOf('C'));
     const del = host.querySelector<HTMLButtonElement>('[data-bulk="delete"]')!;
     expect(del.textContent).toContain(t('vault.bulk.deleteConfirm', { n: 3 }));
     await act(async () => del.click());
@@ -301,9 +317,9 @@ describe('vault files and choices', () => {
     expect(calls.filter((c) => c.method === 'DELETE')).toEqual([]);
     expect(calls.filter((c) => c.url === '/api/p/vault/vars/delete').map((c) => c.body)).toEqual([{ names: ['B', 'C', 'D'] }]);
     expect(host.querySelector('.callout.error')).toBeNull();
-    expect(host.querySelector('.vault-select-bar')?.getAttribute('data-selected')).toBe('0');
+    expect(count()).toBe(t('ui.selection.count', { n: 0 }));
     // A request that fails is said.
-    await act(async () => check('A').click());
+    await click(rowOf('A'));
     await act(async () => host.querySelector<HTMLButtonElement>('[data-bulk="delete"]')!.click());
     const again = useDialog.getState().current;
     await act(async () => {
@@ -311,48 +327,51 @@ describe('vault files and choices', () => {
     });
     await flush();
     expect(host.querySelector('.callout.error')?.textContent).toContain(t('vault.error.failed'));
+    // Done ends choosing; the header's tabs come back.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-selection-done]')!.click());
+    expect(host.querySelector('[data-select-all]')).toBeNull();
   });
 
   it('chooses rows with Ctrl- and Shift-clicks, keeps only rows shown, and clears with Escape', async () => {
     await openSession(PASS);
-    await act(async () => root.render(createElement('div', null, createElement(VaultPanel), createElement(VaultDialogs))));
+    await act(async () => root.render(createElement('div', null, inPanel(VaultPanel), createElement(VaultDialogs))));
     await flush();
-    const row = (name: string) => host.querySelector<HTMLElement>(`.vault-row[data-name="${name}"]`)!;
-    const chosen = () => [...host.querySelectorAll<HTMLElement>('.vault-row.selected')].map((r) => r.dataset.name);
-    const click = (el: Element, o: MouseEventInit = {}) =>
-      act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
-    // A plain click on a row changes nothing; jsdom is no Mac, so Ctrl toggles.
-    await click(row('A'));
+    // A plain click on a row chooses nothing; jsdom is no Mac, so Ctrl toggles.
+    await click(rowOf('A'));
     expect(chosen()).toEqual([]);
-    await click(row('A'), { ctrlKey: true });
-    await click(row('C'), { shiftKey: true });
+    await click(rowOf('A'), { ctrlKey: true });
+    await click(rowOf('C'), { shiftKey: true });
     expect(chosen()).toEqual(['A', 'B', 'C']);
-    await click(row('B'), { ctrlKey: true });
+    await click(rowOf('B'), { ctrlKey: true });
     expect(chosen()).toEqual(['A', 'C']);
     // The keyboard is in the rows now: Ctrl+A takes all, Escape none.
-    const rows = host.querySelector<HTMLElement>('.vault-rows')!;
+    const rows = host.querySelector<HTMLElement>('.vault-list [role="grid"]')!;
     expect(document.activeElement).toBe(rows);
     const key = (k: string, o: KeyboardEventInit = {}) =>
-      act(async () => void rows.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...o })));
+      act(
+        async () =>
+          void document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...o })),
+      );
     await key('a', { ctrlKey: true });
     expect(chosen()).toEqual(['A', 'B', 'C', 'D']);
     // A row the filter hides leaves the choice.
-    const search = host.querySelector<HTMLInputElement>('.vault-search input')!;
+    const search = host.querySelector<HTMLInputElement>('.ui-panel-header-filter')!;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, 'b');
       search.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    expect(host.querySelector('.vault-select-bar')?.getAttribute('data-selected')).toBe('1');
+    expect(count()).toBe(t('ui.selection.count', { n: 1 }));
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(search, '');
       search.dispatchEvent(new Event('input', { bubbles: true }));
     });
     expect(chosen()).toEqual(['B']);
+    rows.focus();
     await key('Escape');
     expect(chosen()).toEqual([]);
     // Delete asks once for the chosen rows.
-    await click(row('B'), { ctrlKey: true });
-    await click(row('D'), { ctrlKey: true });
+    await click(rowOf('B'), { ctrlKey: true });
+    await click(rowOf('D'), { ctrlKey: true });
     await key('Delete');
     expect(useDialog.getState().current).toMatchObject({ kind: 'confirm', title: t('vault.bulk.deleteTitle', { n: 2 }) });
     await act(async () => {
@@ -364,7 +383,7 @@ describe('vault files and choices', () => {
 
   it('renames a variable in its row: a double click on the name; a bad or taken name keeps the field open', async () => {
     await openSession(PASS);
-    await act(async () => root.render(createElement('div', null, createElement(VaultPanel), createElement(VaultDialogs))));
+    await act(async () => root.render(createElement('div', null, inPanel(VaultPanel), createElement(VaultDialogs))));
     await flush();
     const name = (n: string) => host.querySelector<HTMLElement>(`.vault-row[data-name="${n}"] .vault-name`)!;
     const field = () => host.querySelector<HTMLInputElement>('.vault-row input.inline-edit');
@@ -410,9 +429,12 @@ describe('vault files and choices', () => {
     );
     await flush();
     const button = (a: string) => host.querySelector<HTMLButtonElement>(`[data-vault-files] [data-action="${a}"]`)!;
+    const off = (a: string) => button(a).getAttribute('aria-disabled') === 'true';
+    // A setting's row: what it does, its buttons at the end.
+    expect(host.querySelector('[data-vault-files].setting .setting-title')?.textContent).toBe(t('vault.settings.transfer'));
     expect(host.querySelector('[data-vault-files] [data-note]')).toBeNull();
     // Locked, the dialogs ask for the passphrase, which unlocks it.
-    expect(button('import').disabled).toBe(false);
+    expect(off('import')).toBe(false);
     await act(async () => button('export').click());
     expect(useVaultDialog.getState().dialog).toEqual({ kind: 'export', names: undefined });
     expect(document.querySelector('.vault-transfer')?.getAttribute('aria-label')).toBe(t('vault.export.title'));
@@ -423,13 +445,13 @@ describe('vault files and choices', () => {
     // View only: both disabled, and said.
     await act(async () => root.render(createElement(VaultSettingsExtra, { viewOnly: true })));
     await flush();
-    expect(button('import').disabled && button('export').disabled).toBe(true);
+    expect(off('import') && off('export')).toBe(true);
     expect(host.querySelector('[data-vault-files] [data-note]')?.textContent).toBe(t('vault.viewOnly'));
     // A vault without a passphrase yet: nothing to do here.
     vaultStatus = { mode: '', locked: false, setup: true };
     await act(async () => root.render(createElement(VaultSettingsExtra, { viewOnly: false })));
     await act(async () => loadVault());
-    expect(button('import').disabled).toBe(true);
+    expect(off('import')).toBe(true);
     expect(host.querySelector('[data-vault-files] [data-note]')?.textContent).toBe(t('vault.settings.setup'));
   });
 });

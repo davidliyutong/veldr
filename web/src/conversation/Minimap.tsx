@@ -24,6 +24,8 @@ import {
 } from 'react';
 import { ChevronsUp } from 'lucide-react';
 import { locale, t } from '../i18n';
+import { disabledTriggerProps } from '../ui/disabled';
+import { Tooltip } from '../ui/Tooltip';
 import type { Item, MessageItem } from './model';
 import type { VirtualLayout } from './virtual';
 import './minimap.css';
@@ -220,7 +222,7 @@ export const Minimap = memo(function Minimap({ items, layout, scrollRef, agent, 
   };
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
-    const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'));
+    const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button'));
     const at = buttons.indexOf(e.target as HTMLButtonElement);
     if (at < 0) return;
     let to: number;
@@ -264,18 +266,24 @@ export const Minimap = memo(function Minimap({ items, layout, scrollRef, agent, 
         onPointerLeave={() => setTip(undefined)}
       >
         {hasEarlier && (
-          <button
-            type="button"
-            className="conv-minimap-earlier"
-            data-earlier=""
-            tabIndex={tabStop === EARLIER ? 0 : -1}
-            disabled={earlier === 'loading'}
-            aria-label={earlier === 'loading' ? t('conversation.loadingEarlier') : t('conversation.loadEarlier')}
-            title={earlier === 'loading' ? t('conversation.loadingEarlier') : t('conversation.loadEarlier')}
-            onClick={onLoadEarlier}
+          <Tooltip
+            content={earlier === 'loading' ? undefined : t('conversation.loadEarlier')}
+            disabledReason={earlier === 'loading' ? { text: t('conversation.loadingEarlier') } : undefined}
+            placement="left"
           >
-            <ChevronsUp aria-hidden />
-          </button>
+            <button
+              type="button"
+              className="conv-minimap-earlier"
+              data-earlier=""
+              tabIndex={tabStop === EARLIER ? 0 : -1}
+              aria-label={earlier === 'loading' ? t('conversation.loadingEarlier') : t('conversation.loadEarlier')}
+              aria-busy={earlier === 'loading' || undefined}
+              onClick={onLoadEarlier}
+              {...disabledTriggerProps(earlier === 'loading' && { text: t('conversation.loadingEarlier') })}
+            >
+              <ChevronsUp aria-hidden />
+            </button>
+          </Tooltip>
         )}
         <div className="conv-minimap-track">
           <div ref={viewRef} className="conv-minimap-view" aria-hidden="true" />

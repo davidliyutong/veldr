@@ -165,7 +165,7 @@ function fileEntries(
     return out;
   }
   if (m) {
-    out.push(...pluginMenuEntries('filePath', { m, path: filePath, line, col }));
+    out.push(...pluginMenuEntries({ kind: 'file', m, path: filePath }, { line, col }));
   }
   out.push({ label: t('conversation.menu.copyPath'), icon: <Copy />, run: () => copyText(filePath) });
   const dir = ctx?.dir;

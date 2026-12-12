@@ -1,18 +1,25 @@
 // Minimal standalone window showing only the core pane(s) of a single detached
-// tab — no left sidebar, no right sidebar, no tab bar, no status bar.
+// tab — no left sidebar, no right sidebar, no tab bar, no status bar. It
+// draws with the main window's kit: its toasts and requests in the shared
+// notification area (in the window's corner, no status bar here), its
+// empty states, and its own mount of the overlays (palette, dialogs, menu,
+// plugins' overlays), each window having its overlay stack.
 // Closing this window directly closes the tab (asking first if any editor in it
 // has unsaved changes), while docking back returns the tab to the main window
 // untouched and quitting the app preserves tabs across restarts.
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from 'react';
-import { CircleAlert, TriangleAlert } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import { allUnsaved, onUnsavedChange } from '../state/panes';
 import { conn } from '../lib/conn';
 import { onUiEvent, startUiChannel } from '../lib/uiChannel';
 import { TabView } from './Workspace';
-import { ContextMenu } from './ContextMenu';
+import { ContextMenu } from '../ui/Menu';
+import { EmptyState, LoadingState } from '../ui/States';
+import { Notifications } from './Notifications';
+import { ChordHints } from './ChordHints';
+import { KeyHints } from './KeyHints';
 import { choiceDialog, quitDialog, useDialog } from '../dialog';
 import { rememberClosed, undoMs } from '../closedPanes';
 import { setLeaving, warnOnUnload } from '../unsaved';
@@ -61,7 +68,6 @@ function locateTabByPanes(
 export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
   const machine = useStore((s) => s.machines[m]);
   const mt = useTerms((s) => s.machines[m]);
-  const toasts = useStore((s) => s.toasts);
   const paletteOpen = useStore((s) => !!s.palette);
   const authOpen = useStore((s) => !!s.auth);
   const dialogOpen = useDialog((s) => !!s.current);
@@ -420,8 +426,11 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
           {found ? (
             <TabView m={m} ws={found.ws.id} tab={found.tab} />
           ) : (
-            <div className="empty-state muted">
-              <div>{seenTabRef.current ? t('window.tabGone') : t('workspace.waiting')}</div>
+            // The kit's states, as the main window's empty panes: still
+            // waiting for the machine's layout, or the tab is gone (this
+            // window closes itself then).
+            <div className="workspace-empty" data-empty={seenTabRef.current ? 'gone' : 'waiting'}>
+              {seenTabRef.current ? <EmptyState title={t('window.tabGone')} /> : <LoadingState>{t('workspace.waiting')}</LoadingState>}
             </div>
           )}
         </div>
@@ -443,33 +452,10 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
         </Suspense>
       )}
       <ContextMenu />
-      {toasts.length > 0 && (
-        <div className="toasts">
-          {toasts.map((toast) => (
-            <div
-              key={toast.id}
-              className={`toast ${toast.kind ?? ''}`}
-              role={toast.kind === 'error' ? 'alert' : 'status'}
-              data-float="edge"
-            >
-              {toast.kind === 'error' && <CircleAlert />}
-              {toast.kind === 'warning' && <TriangleAlert />}
-              <span>{toast.msg}</span>
-              {toast.action && (
-                <button
-                  className="sm"
-                  onClick={() => {
-                    toast.action!.run();
-                    useStore.setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== toast.id) }));
-                  }}
-                >
-                  {toast.action.label}
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
+      {/* No status bar here: the area sits in the window's corner. */}
+      <Notifications corner />
+      <ChordHints corner />
+      <KeyHints />
     </div>
   );
 }

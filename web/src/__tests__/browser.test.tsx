@@ -20,7 +20,8 @@ import registry from '../../../spec/generated/registry.json';
 import { useKeys, type Binding } from '../keybindings';
 import { collectBrowserShortcuts } from '../plugins/browser/BrowserLayer';
 import { besideFloat, flushNativeViews, resetNativeViews } from '../lib/nativeViews';
-import { ToastList } from '../App';
+import { Notifications } from '../components/Notifications';
+import { closeMenu, isItem, useMenu } from '../contextMenu';
 import { forwardGranted } from '../plugins/browser/api';
 import { useWebApps } from '../plugins/browser/webApps';
 import { CodeLayer, CodeSlot } from '../plugins/vscode/CodeLayer';
@@ -138,10 +139,10 @@ describe('native browser view placement, [data-float] occlusion, shortcuts, DevT
     await act(async () => flushNativeViews(document));
     expect(desktop!.browserPlaces.at(-1)?.rect).toEqual({ x: 100, y: 80, width: 600, height: 400 });
 
-    // Open Ports popover over the slot.
-    await click(h.host.querySelector(`[aria-label="${t('browser.ports')}"]`));
+    // Open the Ports popover (from the pane's header) over the slot.
+    await click(h.host.querySelector(`.pane-header [aria-label="${t('browser.ports')}"]`));
     await flush();
-    const popover = h.host.querySelector('.browser-popover')!;
+    const popover = document.querySelector<HTMLElement>('.browser-popover')!;
     expect(popover.hasAttribute('data-float')).toBe(true);
     mockRect(popover, 380, 90, 300, 260);
     await act(async () => flushNativeViews(document));
@@ -155,12 +156,9 @@ describe('native browser view placement, [data-float] occlusion, shortcuts, DevT
     document.body.append(toastHost);
     const toastRoot = createRoot(toastHost);
     try {
-      await act(async () =>
-        toastRoot.render(
-          createElement(ToastList, { toasts: [{ id: 1, msg: t('closed.tab'), action: { label: t('closed.undo'), run() {} } }] }),
-        ),
-      );
-      const toast = toastHost.querySelector<HTMLElement>('.toast')!;
+      useStore.setState({ toasts: [{ id: 1, msg: t('closed.tab'), action: { label: t('closed.undo'), run() {} } }] });
+      await act(async () => toastRoot.render(createElement(Notifications)));
+      const toast = document.querySelector<HTMLElement>('[data-toast]')!;
       expect(toast.getAttribute('data-float')).toBe('edge');
       mockRect(toast, 460, 420, 230, 40);
 
@@ -179,12 +177,13 @@ describe('native browser view placement, [data-float] occlusion, shortcuts, DevT
       expect(desktop!.browserPlaces.some((p) => p.viewId === 'a|p1' && p.rect !== null)).toBe(true);
 
       // The toast gone, the view has its slot.
-      await act(async () => toastRoot.render(createElement(ToastList, { toasts: [] })));
+      await act(async () => useStore.setState({ toasts: [] }));
       await act(async () => flushNativeViews(document));
       expect(desktop!.browserPlaces.at(-1)).toEqual({ viewId: 'a|p1', rect: { x: 100, y: 80, width: 600, height: 400 } });
     } finally {
       act(() => toastRoot.unmount());
       toastHost.remove();
+      useStore.setState({ toasts: [] });
     }
   });
 
@@ -259,14 +258,17 @@ describe('native browser view placement, [data-float] occlusion, shortcuts, DevT
     }
   });
 
-  it('opens detached Developer Tools from the overflow menu', async () => {
+  it("opens detached Developer Tools from the pane header's menu", async () => {
     fakeBrowserApi();
     h = await mountPane({ url: 'https://example.com/' });
     await flush();
 
-    await click(h.host.querySelector('[data-testid="browser-more"]'));
-    await click(h.host.querySelector('[data-testid="browser-devtools"]'));
+    await click(h.host.querySelector('.pane-header [data-action-more]'));
+    const devtools = useMenu.getState().menu?.entries.find((e) => isItem(e) && e.label === t('browser.devtools'));
+    expect(devtools).toBeDefined();
+    await act(async () => (devtools as { run(): void }).run());
     expect(desktop!.browserDevtools).toEqual(['a|p1']);
+    act(() => closeMenu(false));
   });
 
   it('opens a popup tab inheriting opener profile without granting forwards, and closes + refocuses opener on popupClosed', async () => {
@@ -329,9 +331,9 @@ describe('native browser view placement, [data-float] occlusion, shortcuts, DevT
     expect(desktop!.liveBrowserViews.has('a|p1')).toBe(false);
     expect(h.host.querySelector('[data-testid="browser-deleted-profile"]')).not.toBeNull();
 
-    // "Open with default profile" -> stateful reparent returns false, so browser.create
-    // creates fresh in the Default partition (no `profile` field).
-    await click(h.host.querySelector('[data-testid="browser-open-default-profile"]'));
+    // Open with the profile chosen (Default) -> stateful reparent returns false, so
+    // browser.create creates fresh in the Default partition (no `profile` field).
+    await click(h.host.querySelector('[data-testid="browser-open-profile"]'));
     await flush();
     expect(desktop!.browserCreates.at(-1)).toEqual({ viewId: 'a|p1', url: 'https://example.com/', isApp: false });
   });

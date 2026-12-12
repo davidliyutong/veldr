@@ -1,18 +1,22 @@
 // The keyboard shortcuts page of the settings, as VS Code's: every command
-// with the keys in effect on this platform, grouped by section, where they
-// come from (default or the user's) and conflicts. Double-clicking a row (or
-// its menu's Change) records keys that replace its own; + records one more;
-// × removes a key; reset returns to the defaults. A command held down
-// (push-to-talk) also records a modifier held alone or tapped twice. The
-// search matches commands, ids and key names, or the keys pressed while
-// "record keys" is on. While a recorder or that search has the keyboard,
-// keys are being recorded (keymap.ts recordKeys): push-to-talk leaves them
-// to it.
+// with the keys in effect on this platform, its section, where they come
+// from (default or the user's) and conflicts, in the kit's Table (sorted by
+// a column's header; in the sections' order until one is chosen). A double
+// click on a row, Enter on it or its menu's Change records keys that replace
+// its own; + records one more; × removes a key; reset returns to the
+// defaults. A command held down (push-to-talk) also records a modifier held
+// alone or tapped twice. The search matches commands, ids and key names, or
+// the keys pressed while "record keys" is on. While a recorder or that
+// search has the keyboard, keys are being recorded (keymap.ts recordKeys):
+// push-to-talk leaves them to it.
 // Changes replace the user's rules (PUT /api/keybindings), which the hub
 // turns into the bindings of every platform. Only the rows in view of the
-// settings' scrolling page are drawn (useTableWindow).
+// table are drawn (the Table's windowed rows, a row's height each), the row
+// recording keys among them (it has the keyboard); the page fills the
+// settings' body, where the table scrolls (settings.css keys-page), and in a
+// search's results the table is a few rows high.
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from 'react';
 import { AlertTriangle, Keyboard, Plus, RotateCcw, X } from 'lucide-react';
 import { hasMessage, t } from '../i18n';
 import { bindingLabel, commandLabel, commandShown, recordKeys } from '../keymap';
@@ -30,10 +34,10 @@ import {
   type Modifier,
 } from '../keys';
 import { keysOf, resetRules, rulesFor, saveUserRules, useKeys, type Conflict } from '../keybindings';
-import { openMenu, type MenuEntry } from '../contextMenu';
+import type { MenuEntry } from '../contextMenu';
 import { confirmDialog } from '../dialog';
-import { copyWithFeedback, undoToast } from '../ui';
-import { rowOffsets, visibleRows } from '../lib/windowed';
+import { useSize } from '../lib/sizes';
+import { copyWithFeedback, IconButton, SEL_ID, Table, Tooltip, undoToast, type DisabledReason, type TableColumn } from '../ui';
 
 function sectionLabel(id: string): string {
   const k = `command.section.${id}`;
@@ -77,54 +81,12 @@ export function commandMatches(label: string, id: string, keys: string[], q: str
 /** Which recording a row has open: replacing its keys or adding one. */
 type Recording = { command: string; replace: boolean };
 
-/** A row of the table: a section's heading or a command. */
-type Entry = { key: string; section?: string; command?: string };
-
-/** The rows of a table to draw: those in view of the page that scrolls it
- * (the settings' body) and a few around them, the others standing in as
- * space of their height (measured once drawn, else estimated), so a table
- * of any length scrolls as one of a few rows. All of them while all is
- * set (a row records keys) or before the page is measured (tests). */
-export function useTableWindow(table: RefObject<HTMLElement | null>, entries: readonly Entry[], all: boolean) {
-  const [view, setView] = useState({ top: 0, height: 0 });
-  const measured = useRef(new Map<string, number>());
-  const [, remeasured] = useState(0);
-  useEffect(() => {
-    const scroller = table.current?.closest<HTMLElement>('.settings-body');
-    if (!scroller || !table.current) return;
-    const update = () => {
-      const top = table.current!.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
-      setView((v) => {
-        const next = { top: scroller.scrollTop - top, height: scroller.clientHeight };
-        return v.top === next.top && v.height === next.height ? v : next;
-      });
-    };
-    update();
-    scroller.addEventListener('scroll', update, { passive: true });
-    const ro = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(update);
-    ro?.observe(scroller);
-    return () => {
-      scroller.removeEventListener('scroll', update);
-      ro?.disconnect();
-    };
-  }, [table]);
-  const rem = typeof document === 'undefined' ? 13 : parseFloat(getComputedStyle(document.documentElement).fontSize) || 13;
-  const heights = entries.map((e) => measured.current.get(e.key) ?? Math.round(e.section ? 2.4 * rem : 2.2 * rem + 4));
-  const offsets = rowOffsets(heights);
-  const [from, to] = all || view.height <= 0 ? [0, entries.length] : visibleRows(offsets, Math.max(0, view.top), view.height);
-  // Rows drawn tell their heights, which place the others better.
-  useLayoutEffect(() => {
-    let changed = false;
-    for (const el of table.current?.querySelectorAll<HTMLElement>('[data-entry]') ?? []) {
-      const h = el.offsetHeight;
-      if (h > 0 && measured.current.get(el.dataset.entry!) !== h) {
-        measured.current.set(el.dataset.entry!, h);
-        changed = true;
-      }
-    }
-    if (changed) remeasured((n) => n + 1);
-  });
-  return { from, to, before: offsets[from], after: offsets[entries.length] - offsets[to] };
+/** A row of the table: a command, under its section. */
+interface Row {
+  id: string;
+  section: string;
+  /** Its section's place, then its own, in the order the hub lists them. */
+  rank: number;
 }
 
 export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string; viewOnly: boolean; embedded?: boolean }) {
@@ -134,6 +96,9 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
   // Keys pressed in the record-keys search; it replaces the words.
   const [pressed, setPressed] = useState<string>();
   const [byKeys, setByKeys] = useState(false);
+  const rowHeight = useSize('row');
+  // A plain click on a row opens nothing (Enter on it records): set while one is handled.
+  const clicking = useRef(false);
   const commands = useMemo(
     () =>
       k.commands.filter((c) => {
@@ -144,21 +109,20 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
       }),
     [k.commands, k.effective, query, pressed, byKeys],
   );
-  const sections = (k.sections.length ? k.sections : [...new Set(k.commands.map((c) => c.section))].map((id) => ({ id, order: 0 }))).filter(
-    (s) => commands.some((c) => c.section === s.id),
+  const sections = useMemo(
+    () => (k.sections.length ? k.sections : [...new Set(k.commands.map((c) => c.section))].map((id) => ({ id, order: 0 }))),
+    [k.sections, k.commands],
   );
-  const entries = useMemo<Entry[]>(
+  const rows = useMemo<Row[]>(
     () =>
-      sections.flatMap((s) => [
-        { key: `s:${s.id}`, section: s.id },
-        ...commands.filter((c) => c.section === s.id).map((c) => ({ key: c.id, command: c.id })),
-      ]),
-    [sections.map((s) => s.id).join(), commands],
+      sections.flatMap((s, si) =>
+        commands.filter((c) => c.section === s.id).map((c, ci) => ({ id: c.id, section: s.id, rank: si * 1e6 + ci })),
+      ),
+    [sections, commands],
   );
-  const table = useRef<HTMLDivElement>(null);
-  const win = useTableWindow(table, entries, !!recording);
   const held = useMemo(() => new Set(k.commands.filter((c) => c.gestures).map((c) => c.id)), [k.commands]);
   if (embedded && commands.length === 0) return null;
+  const reason: DisabledReason | undefined = viewOnly ? 'viewOnly' : undefined;
   const save = async (rules: Parameters<typeof saveUserRules>[0]) => {
     setError(undefined);
     const err = await saveUserRules(rules);
@@ -185,25 +149,159 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
     if (ok) void saveWithUndo([], t('keys.resetAllDone'));
   };
   const changed = (id: string) => k.user.some((r) => r.command === id || r.command === `-${id}`);
+  const record = (command: string, replace: boolean) => !viewOnly && setRecording({ command, replace });
   const menu = (id: string, keys: string[]): MenuEntry[] => [
-    { label: t('keys.change'), disabled: viewOnly, run: () => setRecording({ command: id, replace: true }) },
-    { label: t('keys.add'), disabled: viewOnly, run: () => setRecording({ command: id, replace: false }) },
+    { label: t('keys.change'), disabled: viewOnly, disabledReason: reason, run: () => record(id, true) },
+    { label: t('keys.add'), icon: <Plus />, disabled: viewOnly, disabledReason: reason, run: () => record(id, false) },
     {
       label: t('keys.removeAll'),
       disabled: viewOnly || keys.length === 0,
+      disabledReason: reason ?? (keys.length === 0 ? { text: t('keys.noKeys') } : undefined),
       run: () => void saveWithUndo(rulesFor(k.user, k.defaults, id, []), t('keys.removedAll', { command: commandLabel(id) })),
     },
     {
       label: t('keys.reset'),
+      icon: <RotateCcw />,
       disabled: viewOnly || !changed(id),
+      disabledReason: reason ?? (!changed(id) ? { text: t('keys.notChanged') } : undefined),
       run: () => void saveWithUndo(resetRules(k.user, id), t('keys.resetDone', { command: commandLabel(id) })),
     },
     'sep',
     { label: t('keys.copyId'), run: () => void copyWithFeedback(id) },
   ];
 
+  const keysCell = (id: string) => {
+    const keys = keysOf(k.effective, id);
+    const rec = recording?.command === id ? recording : undefined;
+    return (
+      <span className="keys-keys">
+        {!rec && keys.length === 0 && <span className="muted small">—</span>}
+        {!rec?.replace &&
+          keys.map((key) => {
+            const others = conflictsOf(k.conflicts, id, key);
+            return (
+              <span key={key} className={`key-chip ${others.length ? 'conflict' : ''}`} data-key-chip={key}>
+                {others.length > 0 && (
+                  <Tooltip content={t('keys.conflict', { commands: others.map((c) => commandLabel(c)).join(', ') })}>
+                    <span
+                      className="key-conflict"
+                      data-conflict=""
+                      role="img"
+                      aria-label={t('keys.conflict', { commands: others.map((c) => commandLabel(c)).join(', ') })}
+                    >
+                      <AlertTriangle aria-hidden />
+                    </span>
+                  </Tooltip>
+                )}
+                <kbd>{bindingLabel(key)}</kbd>
+                {!viewOnly && (
+                  <IconButton
+                    icon={X}
+                    label={t('keys.remove')}
+                    data-key-remove=""
+                    onPress={() =>
+                      void saveWithUndo(
+                        rulesFor(
+                          k.user,
+                          k.defaults,
+                          id,
+                          keys.filter((x) => x !== key),
+                        ),
+                        t('keys.removedKey', { key: bindingLabel(key), command: commandLabel(id) }),
+                      )
+                    }
+                  />
+                )}
+              </span>
+            );
+          })}
+        {rec ? (
+          <Recorder
+            gestures={held.has(id)}
+            onDone={(seq) => {
+              setRecording(undefined);
+              if (!seq) return;
+              if (rec.replace) void save(rulesFor(k.user, k.defaults, id, [seq]));
+              else if (!keys.includes(seq)) void save(rulesFor(k.user, k.defaults, id, [...keys, seq]));
+            }}
+          />
+        ) : (
+          !viewOnly && <IconButton icon={Plus} label={t('keys.add')} data-key-add="" onPress={() => record(id, false)} />
+        )}
+      </span>
+    );
+  };
+
+  const columns: TableColumn<Row>[] = [
+    {
+      key: 'command',
+      header: t('keys.command'),
+      width: 'minmax(0, 1.3fr)',
+      compare: (a, b) => commandLabel(a.id).localeCompare(commandLabel(b.id)),
+      cell: (r) => (
+        <Tooltip content={r.id}>
+          <span className="keys-command ellipsis" data-modified={changed(r.id) || undefined}>
+            {commandLabel(r.id)}
+          </span>
+        </Tooltip>
+      ),
+    },
+    {
+      key: 'keys',
+      header: t('keys.keybinding'),
+      width: 'minmax(0, 1.3fr)',
+      compare: (a, b) => {
+        const first = (id: string) => keysOf(k.effective, id)[0];
+        const x = first(a.id);
+        const y = first(b.id);
+        // Commands without keys last.
+        return x === undefined ? (y === undefined ? 0 : 1) : y === undefined ? -1 : bindingLabel(x).localeCompare(bindingLabel(y));
+      },
+      cell: (r) => keysCell(r.id),
+    },
+    {
+      key: 'section',
+      header: t('keys.section'),
+      width: 'minmax(0, 0.8fr)',
+      compare: (a, b) => a.rank - b.rank,
+      cell: (r) => <span className="muted small ellipsis">{sectionLabel(r.section)}</span>,
+    },
+    {
+      key: 'source',
+      header: t('keys.source'),
+      width: '7.5rem',
+      compare: (a, b) => Number(changed(b.id)) - Number(changed(a.id)) || a.rank - b.rank,
+      cell: (r) => {
+        const user = changed(r.id);
+        return (
+          <span className="keys-source muted small">
+            <span className="ellipsis">
+              {user ? t('keys.sourceUser') : keysOf(k.effective, r.id).length ? t('keys.sourceDefault') : ''}
+            </span>
+            {!viewOnly && user && (
+              <IconButton
+                icon={RotateCcw}
+                label={t('keys.reset')}
+                data-key-reset=""
+                onPress={() => void saveWithUndo(resetRules(k.user, r.id), t('keys.resetDone', { command: commandLabel(r.id) }))}
+              />
+            )}
+          </span>
+        );
+      },
+    },
+  ];
+
+  /** A double click on a row records keys in place of its own. */
+  const onDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
+    const target = e.target as Element;
+    if (target.closest('button, [role="textbox"]')) return;
+    const id = target.closest(`[role="row"][${SEL_ID}]`)?.getAttribute(SEL_ID);
+    if (id) record(id, true);
+  };
+
   return (
-    <section className="settings-section">
+    <section className={`settings-section ${embedded ? '' : 'keys-page'}`} data-keys-page={embedded ? 'embedded' : 'page'}>
       {embedded ? <h3>{t('settings.section.keyboard')}</h3> : <h2 className="settings-page-title">{t('settings.section.keyboard')}</h2>}
       {!embedded && (
         <div className="keys-toolbar">
@@ -240,110 +338,43 @@ export function KeyboardShortcuts({ query, viewOnly, embedded }: { query: string
         </div>
       )}
       {error && <p className="error small">{error}</p>}
-      <div className="keys-table" role="table" ref={table}>
-        <div className="keys-row keys-head" role="row">
-          <span role="columnheader">{t('keys.command')}</span>
-          <span role="columnheader">{t('keys.keybinding')}</span>
-          <span role="columnheader">{t('keys.source')}</span>
-        </div>
-        {win.before > 0 && <div aria-hidden style={{ height: win.before }} />}
-        {entries.slice(win.from, win.to).map((e) => {
-          if (e.section)
-            return (
-              <div key={e.key} className="keys-section" role="row" data-entry={e.key}>
-                {sectionLabel(e.section)}
-              </div>
-            );
-          const c = { id: e.command! };
-          const keys = keysOf(k.effective, c.id);
-          const user = changed(c.id);
-          const rec = recording?.command === c.id ? recording : undefined;
-          return (
-            <div
-              key={c.id}
-              className={`keys-row ${user ? 'modified' : ''}`}
-              role="row"
-              data-command={c.id}
-              data-entry={c.id}
-              title={c.id}
-              onDoubleClick={(e) =>
-                !viewOnly && !(e.target as HTMLElement).closest('button') && setRecording({ command: c.id, replace: true })
-              }
-              onContextMenu={(e) => openMenu(e, menu(c.id, keys))}
-            >
-              <span className="ellipsis" role="cell">
-                {commandLabel(c.id)}
-              </span>
-              <span className="keys-keys" role="cell">
-                {rec?.replace ? null : keys.length === 0 && !rec ? <span className="muted small">—</span> : null}
-                {!rec?.replace &&
-                  keys.map((key) => {
-                    const others = conflictsOf(k.conflicts, c.id, key);
-                    return (
-                      <span key={key} className={`key-chip ${others.length ? 'conflict' : ''}`}>
-                        {others.length > 0 && (
-                          <span title={t('keys.conflict', { commands: others.map(commandLabel).join(', ') })}>
-                            <AlertTriangle />
-                          </span>
-                        )}
-                        <kbd>{bindingLabel(key)}</kbd>
-                        {!viewOnly && (
-                          <button
-                            className="icon key-remove"
-                            title={t('keys.remove')}
-                            onClick={() =>
-                              void saveWithUndo(
-                                rulesFor(
-                                  k.user,
-                                  k.defaults,
-                                  c.id,
-                                  keys.filter((x) => x !== key),
-                                ),
-                                t('keys.removedKey', { key: bindingLabel(key), command: commandLabel(c.id) }),
-                              )
-                            }
-                          >
-                            <X />
-                          </button>
-                        )}
-                      </span>
-                    );
-                  })}
-                {rec ? (
-                  <Recorder
-                    gestures={held.has(c.id)}
-                    onDone={(seq) => {
-                      setRecording(undefined);
-                      if (!seq) return;
-                      if (rec.replace) void save(rulesFor(k.user, k.defaults, c.id, [seq]));
-                      else if (!keys.includes(seq)) void save(rulesFor(k.user, k.defaults, c.id, [...keys, seq]));
-                    }}
-                  />
-                ) : (
-                  !viewOnly && (
-                    <button className="icon key-add" title={t('keys.add')} onClick={() => setRecording({ command: c.id, replace: false })}>
-                      <Plus />
-                    </button>
-                  )
-                )}
-              </span>
-              <span className="keys-source muted small" role="cell">
-                {user ? t('keys.sourceUser') : keys.length ? t('keys.sourceDefault') : ''}
-                {!viewOnly && user && (
-                  <button
-                    className="icon"
-                    title={t('keys.reset')}
-                    onClick={() => void saveWithUndo(resetRules(k.user, c.id), t('keys.resetDone', { command: commandLabel(c.id) }))}
-                  >
-                    <RotateCcw />
-                  </button>
-                )}
-              </span>
-            </div>
-          );
-        })}
-        {win.after > 0 && <div aria-hidden style={{ height: win.after }} />}
-        {commands.length === 0 && <p className="muted pad">{t('settings.noMatch')}</p>}
+      <div
+        className="keys-table"
+        data-embedded={embedded || undefined}
+        onDoubleClick={onDoubleClick}
+        onClickCapture={() => {
+          // Over once the click's handlers ran, even one that stops it.
+          clicking.current = true;
+          queueMicrotask(() => (clicking.current = false));
+        }}
+      >
+        <Table<Row>
+          label={t('settings.section.keyboard')}
+          items={rows}
+          getKey={(r) => r.id}
+          textValue={(r) => commandLabel(r.id)}
+          columns={columns}
+          windowed={{ rowHeight, initialHeight: embedded ? 320 : 800 }}
+          // Enter records keys in place of the row's own; a click only selects.
+          onAction={(id) => {
+            if (!clicking.current) record(id, true);
+          }}
+          rowMenu={({ keys: [id] }) => (id ? menu(id, keysOf(k.effective, id)) : [])}
+          blankMenu={
+            embedded || viewOnly
+              ? undefined
+              : () => [
+                  {
+                    label: t('keys.resetAll'),
+                    icon: <RotateCcw />,
+                    disabled: k.user.length === 0,
+                    disabledReason: k.user.length === 0 ? { text: t('keys.noneChanged') } : undefined,
+                    run: () => void resetAll(),
+                  },
+                ]
+          }
+          empty={t('settings.noMatch')}
+        />
       </div>
       {!embedded && !viewOnly && <p className="muted small">{t('keys.hint')}</p>}
     </section>
@@ -377,9 +408,7 @@ function KeySearch({
   }, [active]);
   return (
     <span className="key-search">
-      <button className={`icon ${active ? 'on' : ''}`} aria-pressed={active} title={t('keys.searchByKeys')} onClick={onToggle}>
-        <Keyboard />
-      </button>
+      <IconButton icon={Keyboard} label={t('keys.searchByKeys')} pressed={active} data-key-search="" onPress={onToggle} />
       {active && (
         <span
           ref={field}

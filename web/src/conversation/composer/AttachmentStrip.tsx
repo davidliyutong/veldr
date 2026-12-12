@@ -1,13 +1,14 @@
 // Attached file chips, image thumbnail strip (with object-URL cleanup), and workspace FilePicker popover.
 import { lazy, memo, Suspense, useEffect, useMemo, type RefObject } from 'react';
-import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { FileIcon } from '../../fileIcons';
 import { t } from '../../i18n';
 import { attachmentBlob, formatBytes, type Attachment } from '../attach';
 import type { FileSuggestion } from '../source';
 import { baseNameOf } from './drafts';
-import type { ConfigMenuPlace } from './ModeControls';
+import { IconButton, IconButtonSize } from '../../ui/IconButton';
+import { Popover } from '../../ui/Popover';
+import { Tooltip } from '../../ui/Tooltip';
 
 /** The machine's file browser, loaded when the popover first opens: a client
  * that never browses a machine's files (the Mobile PWA) does not load it. */
@@ -37,17 +38,19 @@ const AttachmentThumb = memo(function AttachmentThumb({
   }, [url]);
 
   return (
-    <figure className="conv-attachment" role="listitem" title={`${attachment.name} · ${formatBytes(attachment.size)}`}>
-      <img src={url} alt={attachment.name} />
+    <figure className="conv-attachment" role="listitem">
+      <Tooltip content={`${attachment.name} · ${formatBytes(attachment.size)}`}>
+        <img src={url} alt={attachment.name} />
+      </Tooltip>
       {!viewOnly && (
-        <button
-          type="button"
-          className="conv-attachment-remove"
-          aria-label={t('conversation.attach.remove', { name: attachment.name })}
-          onClick={() => onRemove(attachment.id)}
-        >
-          <X aria-hidden />
-        </button>
+        <span className="conv-attachment-remove">
+          <IconButton
+            icon={X}
+            label={t('conversation.attach.remove', { name: attachment.name })}
+            data-remove=""
+            onPress={() => onRemove(attachment.id)}
+          />
+        </span>
       )}
     </figure>
   );
@@ -66,73 +69,77 @@ export function AttachmentStrip({
   onRemoveFile: (path: string) => void;
   onRemoveAttachment: (id: string) => void;
 }) {
+  // A chip's and a thumbnail's Remove are inline (IconButton's small size).
   return (
-    <>
+    <IconButtonSize.Provider value="sm">
       {attachedFiles.length > 0 && (
-        <div className="conv-file-chips" role="list" aria-label={t('conversation.attach.filesLabel')}>
+        <div className="ui-flow conv-file-chips" role="list" aria-label={t('conversation.attach.filesLabel')}>
           {attachedFiles.map((f) => (
-            <span key={f.path} className="conv-file-chip" role="listitem" title={f.path}>
+            <span key={f.path} className="conv-file-chip" role="listitem">
               <FileIcon name={baseNameOf(f.label)} kind={f.isDir ? 'dir' : 'file'} />
-              <span className="conv-file-chip-label ellipsis">{f.label}</span>
+              <Tooltip content={f.path}>
+                <span className="conv-file-chip-label ellipsis">{f.label}</span>
+              </Tooltip>
               {!viewOnly && (
-                <button
-                  type="button"
-                  className="conv-file-chip-remove"
-                  aria-label={t('conversation.attach.remove', { name: f.label })}
-                  onClick={() => onRemoveFile(f.path)}
-                >
-                  <X aria-hidden />
-                </button>
+                <IconButton
+                  icon={X}
+                  label={t('conversation.attach.remove', { name: f.label })}
+                  data-remove=""
+                  onPress={() => onRemoveFile(f.path)}
+                />
               )}
             </span>
           ))}
         </div>
       )}
       {attachments.length > 0 && (
-        <div className="conv-attachments" role="list" aria-label={t('conversation.attach.label')}>
+        <div className="ui-flow conv-attachments" role="list" aria-label={t('conversation.attach.label')}>
           {attachments.map((a) => (
             <AttachmentThumb key={a.id} attachment={a} viewOnly={viewOnly} onRemove={onRemoveAttachment} />
           ))}
         </div>
       )}
-    </>
+    </IconButtonSize.Provider>
   );
 }
 
+/** The machine's files to attach, in the kit's Popover at the `+` button:
+ * its filter takes the keyboard (a form: Tab goes round it), Escape clears
+ * the filter, then closes it; a press outside closes it; the keyboard goes
+ * back to the `+` button when it closes from the keyboard. */
 export function FilePickerPopover({
-  popRef,
-  place,
+  anchor,
   base,
   attachedFiles,
   onSelect,
   onClose,
 }: {
-  popRef: RefObject<HTMLDivElement | null>;
-  place: ConfigMenuPlace | undefined;
+  anchor: RefObject<HTMLButtonElement | null>;
   base: { m: string; dir: string };
   attachedFiles: readonly FileSuggestion[];
   onSelect: (list: FileSuggestion[]) => void;
-  onClose: () => void;
+  /** keyboard: it closed from the keyboard (the `+` button takes it back). */
+  onClose: (keyboard: boolean) => void;
 }) {
-  return createPortal(
-    <div
-      ref={popRef}
+  return (
+    <Popover
+      open
+      anchor={anchor}
+      placement="top start"
+      role="none"
+      label={t('conversation.filePicker.title')}
       className="conv-file-picker-popover"
-      data-float=""
-      style={
-        place
-          ? {
-              left: place.left,
-              ...(place.top !== undefined ? { top: place.top } : { bottom: place.bottom }),
-            }
-          : { visibility: 'hidden' }
-      }
-      onMouseDown={(e) => e.stopPropagation()}
+      onClose={(reason) => onClose(reason === 'escape')}
     >
       <Suspense fallback={null}>
-        <FilePicker m={base.m} rootDir={base.dir} selected={attachedFiles.map((f) => f.path)} onSelect={onSelect} onClose={onClose} />
+        <FilePicker
+          m={base.m}
+          rootDir={base.dir}
+          selected={attachedFiles.map((f) => f.path)}
+          onSelect={onSelect}
+          onClose={() => onClose(true)}
+        />
       </Suspense>
-    </div>,
-    document.body,
+    </Popover>
   );
 }

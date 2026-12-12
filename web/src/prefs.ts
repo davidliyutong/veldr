@@ -19,7 +19,11 @@ export type { TermColors };
 export const prefKeys = {
   locale: 'appearance.language',
   theme: 'appearance.theme',
+  contrast: 'appearance.contrast',
   colorTheme: 'appearance.colorTheme',
+  density: 'appearance.density',
+  motion: 'appearance.motion',
+  wheelSteps: 'appearance.wheelSteps',
   material: 'window.material',
   windowOpacity: 'window.opacity',
   uiFontSize: 'appearance.uiFontSize',
@@ -55,7 +59,16 @@ export type PrefKey = keyof typeof prefKeys;
 export interface Prefs {
   locale: 'auto' | 'en' | 'zh-CN';
   theme: 'system' | 'dark' | 'light';
+  /** appearance.contrast: "system" follows (prefers-contrast: more). */
+  contrast: 'system' | 'standard' | 'high';
   colorTheme: string;
+  /** appearance.density: the rows' height (lib/sizes.ts). */
+  density: 'compact' | 'comfortable';
+  /** appearance.motion: "system" follows (prefers-reduced-motion: reduce). */
+  motion: 'system' | 'full' | 'reduced';
+  /** appearance.wheelSteps: the wheel over a closed choice steps through
+   * its options (wheelStepsEnabled). */
+  wheelSteps: boolean;
   /** window.material: the desktop app's windows' material (materials.ts). */
   material: string;
   /** window.opacity: how opaque, in percent, a see-through material leaves
@@ -141,4 +154,16 @@ useSettings.subscribe((s, prev) => {
 
 export function getPrefs(): Prefs {
   return usePrefs.getState().prefs;
+}
+
+/** Whether the scroll wheel over a closed choice (a dropdown, a segmented
+ * control, a tab strip, the rail, a scope selector) steps through its
+ * options, read when the wheel turns. */
+export function wheelStepsEnabled(): boolean {
+  return getPrefs().wheelSteps;
+}
+
+/** wheelStepsEnabled for components: it changes with the setting. */
+export function useWheelSteps(): boolean {
+  return usePrefs((s) => s.prefs.wheelSteps);
 }

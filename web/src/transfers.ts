@@ -11,7 +11,7 @@
 
 import { t } from './i18n';
 import { errorText } from './lib/api';
-import { shellQuote, UploadCancelled, UploadDisconnected, uploadFile, uploadName, type UploadOptions } from './lib/files';
+import { shellQuote, UploadCancelled, UploadDisconnected, uploadFile, uploadName, type RemoteFile, type UploadOptions } from './lib/files';
 import { useStore } from './state/store';
 import { Speed, transferList } from './transferList';
 
@@ -81,9 +81,13 @@ function end(id: string, p: Pick<Transfer, 'status'> & Partial<Transfer>) {
   });
 }
 
+/** A file an upload sends: of this computer, or of another machine
+ * (lib/files.ts remoteFile). */
+export type UploadSource = File | RemoteFile;
+
 /** Queues uploads of files to machine m, into the existing directory dir or
  * the machine's upload directory. */
-export function queueUploads(m: string, files: File[], dir?: string): string[] {
+export function queueUploads(m: string, files: readonly UploadSource[], dir?: string): string[] {
   const machine = useStore.getState().machines[m]?.label ?? m;
   const items = files.map((f): Transfer => ({
     id: `${Date.now().toString(36)}-${(seq++).toString(36)}`,
@@ -104,7 +108,7 @@ export function queueUploads(m: string, files: File[], dir?: string): string[] {
 /** Uploads a queued file and returns its path on the machine: into its
  * directory, else (not writable, gone) the upload directory. Undefined when
  * it was cancelled or failed; failures are shown as toasts. */
-export async function runUpload(id: string, file: File): Promise<string | undefined> {
+export async function runUpload(id: string, file: UploadSource): Promise<string | undefined> {
   const x = find(id);
   const l = live.get(id);
   if (!x || !l) return undefined; // cancelled while waiting
@@ -146,7 +150,7 @@ export async function runUpload(id: string, file: File): Promise<string | undefi
 
 /** Uploads files to machine m one after the other (see queueUploads); the
  * paths of those that arrived, in order, undefined for the others. */
-export async function uploadFiles(m: string, files: File[], dir?: string): Promise<Array<string | undefined>> {
+export async function uploadFiles(m: string, files: readonly UploadSource[], dir?: string): Promise<Array<string | undefined>> {
   const ids = queueUploads(m, files, dir);
   const out: Array<string | undefined> = [];
   for (let k = 0; k < files.length; k++) out.push(await runUpload(ids[k], files[k]));
@@ -161,7 +165,7 @@ export interface PlacedUpload {
   name: string;
   /** The folder it goes into. */
   dir: string;
-  files: File[];
+  files: ReadonlyArray<Pick<UploadSource, 'name' | 'size'>>;
   /** Sends files[k]; resolves with where it landed. */
   send(k: number, opts: UploadOptions): Promise<string>;
   /** Where a folder is once its files arrived (else the last file's path). */

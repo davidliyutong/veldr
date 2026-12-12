@@ -3,8 +3,8 @@
 // media beside it in its directory one step away (← →). Stepping or
 // entering a directory shows that path in the same pane.
 
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Code as CodeIcon, Copy, Download, Eye, Search } from 'lucide-react';
+import { createElement, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import { ArrowLeft, ArrowRight, Code as CodeIcon, Copy, Download, Eye, FileQuestion, Search } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms } from '../state/terms';
 import { registerPane } from '../state/panes';
@@ -29,14 +29,27 @@ import { compileFindQuery, findTextMatches } from '../vt/find';
 import { PaneFindBar } from './FindBar';
 import { highlightDomMatches } from './domFind';
 import { MediaView } from './MediaView';
-import { FileBack, useFollowFile } from './PluginPane';
+import { FileBack, paneHeaderKey, useFollowFile } from './PluginPane';
 import { copyWithFeedback } from '../ui/toast';
+import {
+  createPaneHeaderStore,
+  EmptyState,
+  ErrorState,
+  List,
+  LoadingState,
+  PaneHeaderActions,
+  PaneHeaderSlot,
+  registerPaneHeader,
+  type ActionBarItem,
+} from '../ui';
+import { pathRef } from '../objects';
 import { usePersistentState } from '../lib/persistentState';
 import { defineDocViewKind, docViewState, isNonNegFinite, isRatio, roundNonNeg, roundRatio } from '../lib/docViewState';
 import { applyElementScroll, readElementScroll } from '../lib/viewScroll';
 import { PathBar } from './PathBar';
 import { FileIcon } from '../fileIcons';
 import { join, normalizeDir } from '../lib/paths';
+import { keepPaneZoom, keptPaneZoom, usePaneZoom, zoomStep } from '../zoom';
 
 /** Where a text file's or directory's preview was scrolled to
  * (lib/docViewState.ts); ratio places it again when its height changed
@@ -62,6 +75,9 @@ export const previewDocView = defineDocViewKind<PreviewDocViewState>({
     ...(s.ratio !== undefined ? { ratio: roundRatio(s.ratio) } : {}),
   }),
 });
+
+/** A folder's entry's key in its listing: its name. */
+const entryKey = (e: RemoteStat) => e.name;
 
 export function dirname(p: string) {
   const i = p.lastIndexOf('/');
@@ -93,6 +109,20 @@ function keepShown(key: string, shown: Shown) {
 /** Copies, saying that it did or why it could not. */
 const copyText = (value: string) => void copyWithFeedback(value);
 
+/** A preview pane as the workspace draws it: what its body says of its
+ * header (its file's actions, a PDF's page and zoom: ui/PaneHeaderSlot.tsx)
+ * goes into the pane's header (PaneHeader.tsx), which finds it by the pane,
+ * so a preview, Quick Look's PDF included, has one row of controls. */
+export function PreviewPaneInHeader(props: ComponentProps<typeof PreviewPane>) {
+  const [header] = useState(createPaneHeaderStore);
+  useLayoutEffect(() => registerPaneHeader(paneHeaderKey(props.m, props.pane), header), [props.m, props.pane, header]);
+  return (
+    <PaneHeaderSlot.Provider value={header}>
+      <PreviewPane {...props} />
+    </PaneHeaderSlot.Provider>
+  );
+}
+
 export function PreviewPane({
   m,
   pane,
@@ -114,6 +144,10 @@ export function PreviewPane({
   const init = shownLast.get(`${m}\n${path}`);
   const [dirEntries, setDirEntries] = useState<RemoteStat[] | undefined>(() => init?.dirEntries);
   const [error, setError] = useState<string>();
+  // Read for the first time (nothing shown before): its loading state.
+  const [loading, setLoading] = useState(false);
+  // A file of bytes, not text: said with what can be done with it.
+  const [binary, setBinary] = useState(false);
   const [text, setText] = useState<string | undefined>(() => init?.text);
   // Whether a Markdown file shows rendered: per file, kept in this window.
   const [rendered, setRendered] = usePersistentState('preview.rendered', true, { backing: 'session', scope: `${m}:${path}` });
@@ -144,6 +178,27 @@ export function PreviewPane({
   }, [m, machineStatus]);
 
   const isMedia = mediaExt.test(path);
+  // The pane's own zoom (a pinch, zoom.ts): its content's scale in percent,
+  // through the window zoom's levels, kept while the pane is open. A PDF
+  // zooms in its own viewer instead.
+  const isPdf = /\.pdf$/i.test(path);
+  const [scale, setScale] = useState(() => keptPaneZoom(m, pane) ?? 100);
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
+  usePaneZoom(bodyRef, {
+    step: (dir) => setScale((s) => zoomStep(s, dir)),
+    zoomed: () => scaleRef.current !== 100,
+    reset: () => setScale(100),
+  });
+  useEffect(() => keepPaneZoom(m, pane, scale === 100 ? undefined : scale), [m, pane, scale]);
+  useEffect(
+    () => () => {
+      // Closed: its zoom goes with it.
+      const layout = terms.layout(m);
+      if (!layout || !L.findLeaf(layout, pane)) keepPaneZoom(m, pane, undefined);
+    },
+    [m, pane],
+  );
   const url = fileUrl(m, path);
   const show = (next: string) => terms.mutate(m, (l) => L.setPreviewPath(l, pane, next));
   const home = useStore((s) => s.machines[m]?.info?.home);
@@ -343,9 +398,11 @@ export function PreviewPane({
     const key = `${m}\n${path}`;
     const last = shownLast.get(key);
     setError(undefined);
+    setBinary(false);
     // Hydrate immediately from cached content (if any) without blanking the view.
     setText(last?.text);
     setDirEntries(last?.dirEntries);
+    setLoading(!isMedia && !last);
     (async () => {
       // A path without a media extension may be a text file or a directory.
       // Fetch the file first (single round-trip in the common case) and only
@@ -379,7 +436,7 @@ export function PreviewPane({
             shownLast.delete(key);
             setText(undefined);
             setDirEntries(undefined);
-            setError(t('preview.binary'));
+            setBinary(true);
             return;
           }
           if (ac.signal.aborted) return;
@@ -389,6 +446,8 @@ export function PreviewPane({
           keepShown(key, { text: next, etag: r.headers.get('ETag') ?? undefined });
         } catch (e) {
           if (!ac.signal.aborted) setError(errorText(e));
+        } finally {
+          if (!ac.signal.aborted) setLoading(false);
         }
       }
     })();
@@ -430,13 +489,62 @@ export function PreviewPane({
     openMenu(e, entries);
   };
 
-  /** What the shown file offers in its menus: plugin file actions (e.g. Open in
-   * VS Code), Copy Path, Download. */
-  const fileItems = (): MenuEntry[] => [
-    ...(!viewOnly ? pluginMenuEntries('filePath', { m, path, line: 1, from: pane, includeMedia: true }) : []),
-    { label: t('preview.copyPath'), icon: <Copy />, run: () => copyText(path) },
-    ...(canDownload(m) ? [{ label: t('preview.download'), icon: <Download />, run: () => void startDownload(m, [path]) }] : []),
+  /** What a path offers in its menus: plugin file actions (e.g. Open in VS
+   * Code), Copy Path, Download. */
+  const itemsOf = (p: string, isDir: boolean): MenuEntry[] => [
+    ...(!viewOnly ? pluginMenuEntries(pathRef(m, p, isDir), { line: 1, from: pane, includeMedia: true }) : []),
+    { label: t('preview.copyPath'), icon: <Copy />, run: () => copyText(p) },
+    ...(canDownload(m) ? [{ label: t('preview.download'), icon: <Download />, run: () => void startDownload(m, [p]) }] : []),
   ];
+  /** What the shown file offers in its menus. */
+  const fileItems = (): MenuEntry[] => itemsOf(path, dirEntries !== undefined);
+
+  // The header's items (one row, the pane's: PaneHeaderSlot): stepping
+  // through the media of the folder, the Markdown view, then Download and
+  // Open in VS Code, which the pane's "⋯" offers too and fold first. Its
+  // place among the media of the folder is its state, beside the title.
+  const stepping = siblings.length > 1 && index >= 0;
+  const headerItems: ActionBarItem[] = [];
+  if (stepping) {
+    headerItems.push(
+      { id: 'preview.previous', label: t('preview.previous'), icon: ArrowLeft, shortcut: '←', priority: 30, onPress: () => go(-1) },
+      { id: 'preview.next', label: t('preview.next'), icon: ArrowRight, shortcut: '→', priority: 30, onPress: () => go(1) },
+    );
+  }
+  if (isMarkdown && text !== undefined) {
+    headerItems.push({
+      id: 'preview.view',
+      label: rendered ? t('preview.source') : t('preview.rendered'),
+      icon: rendered ? CodeIcon : Eye,
+      priority: 40,
+      onPress: () => setRendered(!rendered),
+    });
+  }
+  if (canDownload(m)) {
+    headerItems.push({
+      id: 'preview.download',
+      label: t('preview.download'),
+      icon: Download,
+      priority: 10,
+      inMenu: true,
+      onPress: () => void startDownload(m, [path]),
+    });
+  }
+  if (!viewOnly && codeEditor) {
+    headerItems.push({
+      id: 'preview.openInCode',
+      label: codeEditor.openLabel,
+      icon: createElement(codeEditor.icon),
+      priority: 5,
+      inMenu: true,
+      onPress: () => void codeEditor.openFile(m, path, { line: 1, from: pane }),
+    });
+  }
+  const position = stepping ? (
+    <span className="preview-position">
+      {index + 1}/{siblings.length}
+    </span>
+  ) : undefined;
 
   const renderPlainHighlighted = () => {
     if (text === undefined) return null;
@@ -476,36 +584,7 @@ export function PreviewPane({
       }}
     >
       <FileBack m={m} path={path} onBack={() => setLoads((n) => n + 1)} />
-      <div className="preview-toolbar">
-        {siblings.length > 1 && index >= 0 && (
-          <>
-            <button className="icon" title={t('preview.previous')} onClick={() => go(-1)}>
-              <ArrowLeft />
-            </button>
-            <span className="muted small">
-              {index + 1}/{siblings.length}
-            </span>
-            <button className="icon" title={t('preview.next')} onClick={() => go(1)}>
-              <ArrowRight />
-            </button>
-          </>
-        )}
-        <span className="spacer" />
-        {isMarkdown && text !== undefined && (
-          <button
-            className="icon"
-            title={rendered ? t('preview.source') : t('preview.rendered')}
-            aria-label={rendered ? t('preview.source') : t('preview.rendered')}
-            onClick={() => setRendered(!rendered)}
-          >
-            {rendered ? <CodeIcon /> : <Eye />}
-          </button>
-        )}
-        {canDownload(m) && <button onClick={() => startDownload(m, [path])}>{t('preview.download')}</button>}
-        {!viewOnly && codeEditor && (
-          <button onClick={() => void codeEditor.openFile(m, path, { line: 1, from: pane })}>{codeEditor.openLabel}</button>
-        )}
-      </div>
+      <PaneHeaderActions config={{ status: position, actions: headerItems, order: 1 }} label={t('pane.actions')} />
       {finding && canFindText && (
         <PaneFindBar
           className="preview-find-bar"
@@ -530,11 +609,32 @@ export function PreviewPane({
       <div
         className="preview-body"
         ref={bodyRef}
+        style={scale === 100 || isPdf ? undefined : { zoom: scale / 100 }}
         {...(!isMedia || error ? selectScope : undefined)}
         onScroll={onBodyScroll}
         onContextMenu={onBodyContextMenu}
       >
-        {error && <div className="error pad">{error}</div>}
+        {loading && !error && text === undefined && !dirEntries && <LoadingState>{t('preview.loading')}</LoadingState>}
+        {error && (
+          <div className="preview-note">
+            <ErrorState onRetry={() => setLoads((n) => n + 1)}>{error}</ErrorState>
+          </div>
+        )}
+        {binary && (
+          <div className="preview-note" data-preview-binary="">
+            <EmptyState
+              icon={<FileQuestion />}
+              action={canDownload(m) ? { label: t('preview.download'), onPress: () => void startDownload(m, [path]) } : undefined}
+              secondary={
+                !viewOnly && codeEditor
+                  ? { label: codeEditor.openLabel, onPress: () => void codeEditor.openFile(m, path, { line: 1, from: pane }) }
+                  : undefined
+              }
+            >
+              {t('preview.binary')}
+            </EmptyState>
+          </div>
+        )}
         {isMedia && <MediaView m={m} path={path} pane={pane} shown={shown} menu={fileItems} />}
         {text !== undefined &&
           (isMarkdown && rendered ? (
@@ -548,14 +648,24 @@ export function PreviewPane({
           ))}
         {dirEntries && (
           <div className="dir-list">
-            <PathBar path={path} home={home} onGo={show} />
-            {dirEntries.map((e) => (
-              <div key={e.name} className="dir-entry" onClick={() => show(join(normalizeDir(path), e.name))}>
-                <FileIcon name={e.name} kind={e.is_dir ? 'dir' : 'file'} />
-                <span className="ellipsis">{e.name}</span>
-                <span className="muted small">{e.is_dir ? '' : formatSize(e.size)}</span>
-              </div>
-            ))}
+            <List<RemoteStat>
+              label={t('preview.folderList', { path })}
+              items={dirEntries}
+              getKey={entryKey}
+              textValue={entryKey}
+              refOf={(e) => pathRef(m, join(normalizeDir(path), e.name), e.is_dir)}
+              onAction={(_key, e) => show(join(normalizeDir(path), e.name))}
+              rowMenu={(tg) => (tg.items[0] ? itemsOf(join(normalizeDir(path), tg.items[0].name), tg.items[0].is_dir) : [])}
+              header={<PathBar path={path} home={home} onGo={show} />}
+              empty={t('preview.emptyFolder')}
+              renderRow={(e) => (
+                <>
+                  <FileIcon name={e.name} kind={e.is_dir ? 'dir' : 'file'} />
+                  <span className="ellipsis dir-entry-name">{e.name}</span>
+                  <span className="dir-entry-size">{e.is_dir ? '' : formatSize(e.size)}</span>
+                </>
+              )}
+            />
           </div>
         )}
       </div>

@@ -30,6 +30,7 @@ import { useStore } from './state/store';
 import { terms, useTerms } from './state/terms';
 import { openLink, openWebLink } from './terminal/openLink';
 import { setVtHost } from './vt/host';
+import { modifierUsed } from './keyHints';
 
 setConversationHost({
   transcriptMenu: transcriptContextMenu,
@@ -40,7 +41,7 @@ setConversationHost({
 
 setMarkdownHost({
   pathMenuEntries: (base, target) =>
-    base?.m ? pluginMenuEntries('filePath', { m: base.m, path: target.path, line: target.line, col: target.col }) : [],
+    base?.m ? pluginMenuEntries({ kind: 'file', m: base.m, path: target.path }, { line: target.line, col: target.col }) : [],
   openWebLink,
   MachineImage,
 });
@@ -65,6 +66,8 @@ setVtHost({
   programClipboard: () => getPrefs().programClipboard,
   toast: (message, action, ttl) => useStore.getState().toast(message, action, ttl),
   dismissToast: (id) => useStore.setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) })),
+  // ⌘/Ctrl held over a link is the link's: no key hints.
+  linkShown: modifierUsed,
 });
 
 setTerminalPreviewHost({

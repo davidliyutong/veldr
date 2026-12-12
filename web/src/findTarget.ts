@@ -23,6 +23,9 @@ import * as L from './term/layout';
 export interface FindTarget {
   id: string;
   open(seed?: string): void;
+  /** Opens find with its replace row, where text can be replaced (an
+   * editor's). */
+  replace?(seed?: string): void;
   next?(): void;
   previous?(): void;
   close?(): void;
@@ -33,6 +36,7 @@ export interface FindTarget {
 /** Handlers passed to `useFindTarget`. */
 export interface FindTargetHandlers {
   open(seed?: string): void;
+  replace?(seed?: string): void;
   next?(): void;
   previous?(): void;
   close?(): void;
@@ -332,6 +336,9 @@ export function useFindTarget(key: string, containerRef: RefObject<HTMLElement |
     const target: FindTarget = {
       id: key,
       open: (seed?: string) => ref.current.handlers.open(seed),
+      get replace() {
+        return ref.current.handlers.replace;
+      },
       get next() {
         return ref.current.handlers.next;
       },

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import * as syncI18n from '../i18n';
 import { detectLocale, t } from '../i18n';
 import * as rendererI18n from '../i18n/renderer';
 import { en } from '../i18n/en';
@@ -15,6 +16,13 @@ describe('i18n', () => {
     expect(detectLocale(null, ['zh-TW', 'en'])).toBe('zh-CN');
     expect(detectLocale(null, ['fr-FR', 'en-GB'])).toBe('en');
     expect(detectLocale('xx', ['de'])).toBe('en');
+  });
+  // The UI's build takes renderer.ts in place of index.ts (vite.config.ts):
+  // whatever the UI imports from one, the other must export too.
+  it('exports from the renderer what the synchronous entry exports', () => {
+    const missing = Object.keys(syncI18n).filter((k) => !(k in rendererI18n));
+    expect(missing).toEqual([]);
+    expect(rendererI18n.locales).toEqual(syncI18n.locales);
   });
   it('substitutes every occurrence of a placeholder', () => {
     expect(t('app.withKey', { label: 'Zoom', key: 'cmd+z' })).not.toMatch(/\{(label|key)\}/);

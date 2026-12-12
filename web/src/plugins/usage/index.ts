@@ -22,8 +22,8 @@ export const usagePlugin: PluginDef = {
   settings: { section: 'usage', layout: UsageSettings, controls: { 'usage.prices': PricesEditor } },
   panels: [{ id: 'usage', title: 'usage.title', icon: Gauge, component: UsagePanel, command: 'view.panel.usage' }],
   statusItems: [
-    { id: 'usage.session', title: 'usage.session.title', component: UsageSessionItem },
-    { id: 'usage', title: 'usage.title', component: UsageStatusItem },
+    { id: 'usage.session', title: 'usage.session.title', component: UsageSessionItem, priority: 25 },
+    { id: 'usage', title: 'usage.title', component: UsageStatusItem, priority: 30 },
   ],
   onMessage(_m, data) {
     if (data && typeof data === 'object') applySnapshot(data as UsageSnapshot);

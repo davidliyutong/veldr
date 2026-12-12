@@ -11,6 +11,7 @@ import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useSta
 import { CornerUpLeft, Maximize2, MessageSquareText, Minimize2, SquareTerminal, X } from 'lucide-react';
 import { AgentIcon } from '../../../web/src/components/AgentIcon.tsx';
 import { Badge } from '../../../web/src/ui/Badge.tsx';
+import { IconButton } from '../../../web/src/ui/IconButton.tsx';
 import { LoadingState } from '../../../web/src/ui/States.tsx';
 import { useApp } from '../app/context.ts';
 import { navigate, navigateBack } from '../app/navigation.ts';
@@ -23,6 +24,7 @@ import { setFitted, useTerminalView } from '../terminal/view.ts';
 import { AppBar, BackButton, MoreButton } from './AppBar.tsx';
 import { Notices } from './Notices.tsx';
 import { Page } from './Page.tsx';
+import { notConnected } from './reasons.ts';
 import { AgentDot } from './rows.tsx';
 
 /** The Markdown renderer's packages, loaded beside a chunk that shows
@@ -92,9 +94,7 @@ function SessionError({ message, onDismiss }: { readonly message: string | null;
   return (
     <div className="m-session-error" role="alert">
       <span className="m-session-error-text">{message}</span>
-      <button type="button" className="icon" aria-label={t('banner.dismiss')} title={t('banner.dismiss')} onClick={onDismiss}>
-        <X />
-      </button>
+      <IconButton icon={<X aria-hidden />} label={t('banner.dismiss')} onPress={onDismiss} />
     </div>
   );
 }
@@ -192,7 +192,8 @@ export function ChatSession({
 /** The bar's switch between the agent's preview and its terminal: the
  * curtain's forms (the preview: split where there is room for it, else
  * full; or folded onto the terminal, which no pill covers). It shows where
- * it goes, and a mark while the preview is held folded (held). */
+ * it goes, its hint says what is there, and a mark shows while the preview
+ * is held folded (held). */
 function PreviewSwitch({
   machineId,
   terminal,
@@ -210,18 +211,19 @@ function PreviewSwitch({
   const open = modes.includes(CurtainMode.Split) ? CurtainMode.Split : CurtainMode.Fullscreen;
   const label = held ? t('preview.ready') : toPreview ? t('preview.preview') : t('preview.terminal');
   return (
-    <button
-      type="button"
-      className="icon m-bar-button"
+    <IconButton
+      icon={
+        <>
+          {toPreview ? <MessageSquareText aria-hidden /> : <SquareTerminal aria-hidden />}
+          {held && <span className="m-bar-badge" aria-hidden />}
+        </>
+      }
+      label={label}
+      tooltip={held ? undefined : toPreview ? t('preview.previewHint') : t('preview.terminalHint')}
+      onPress={() => pickCurtainForm(machineId, terminal, toPreview ? open : CurtainMode.Cli)}
       data-preview-switch={toPreview ? 'preview' : 'terminal'}
       data-held={held || undefined}
-      aria-label={label}
-      title={held ? label : toPreview ? t('preview.previewHint') : t('preview.terminalHint')}
-      onClick={() => pickCurtainForm(machineId, terminal, toPreview ? open : CurtainMode.Cli)}
-    >
-      {toPreview ? <MessageSquareText /> : <SquareTerminal />}
-      {held && <span className="m-bar-badge" aria-hidden />}
-    </button>
+    />
   );
 }
 
@@ -230,30 +232,26 @@ function keyboardOpen(): boolean {
   return typeof document !== 'undefined' && document.documentElement.dataset.keyboard === 'open';
 }
 
-/** Fit to phone, or Restore its size, in the bar. */
+/** Fit to phone, or Restore its size, in the bar: it cannot fit while
+ * the phone is not connected. */
 function FitButton({
   fitted,
-  disabled,
+  connected,
   onToggle,
 }: {
   readonly fitted: boolean;
-  readonly disabled: boolean;
+  readonly connected: boolean;
   readonly onToggle: () => void;
 }) {
-  const label = fitted ? t('terminal.restoreShort') : t('terminal.fitShort');
   return (
-    <button
-      type="button"
-      className="icon m-bar-button"
+    <IconButton
+      icon={fitted ? <Minimize2 aria-hidden /> : <Maximize2 aria-hidden />}
+      label={fitted ? t('terminal.restoreShort') : t('terminal.fitShort')}
+      pressed={fitted}
+      disabledReason={!connected && !fitted ? notConnected() : undefined}
+      onPress={onToggle}
       data-fit=""
-      aria-label={label}
-      title={label}
-      aria-pressed={fitted}
-      disabled={disabled}
-      onClick={onToggle}
-    >
-      {fitted ? <Minimize2 /> : <Maximize2 />}
-    </button>
+    />
   );
 }
 
@@ -341,7 +339,7 @@ export function TerminalSession({
             <>
               {preview && <PreviewSwitch machineId={machineId} terminal={terminal} mode={form.mode} modes={form.modes} held={form.held} />}
               {!full && (fitted || overflow) && (
-                <FitButton fitted={fitted} disabled={!connected && !fitted} onToggle={() => setFitted(key, !fitted)} />
+                <FitButton fitted={fitted} connected={connected} onToggle={() => setFitted(key, !fitted)} />
               )}
               <MoreButton label={t('session.menu')} onOpen={() => navigate({ page: 'sessionMenu' })} />
             </>

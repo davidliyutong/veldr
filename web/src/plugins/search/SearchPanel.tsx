@@ -1,31 +1,36 @@
-// Project Search's panel in the right sidebar, as VS Code's search view: a
-// query with Match Case, Match Whole Word and Use Regular Expression, the
-// files to include and to exclude (shown with the details' toggle), the
-// folder searched (the focused pane's, as the file explorer follows it,
-// or one typed in), and the results by file, each line with its matches
-// marked. Typing searches after a pause (Enter at once), a new search
-// cancels the one in flight. A click on a line, or Enter, opens the file
-// there; the arrows move between rows, ← and → collapse and expand files.
+// Project Search's panel, as VS Code's search view: a query with Match
+// Case, Match Whole Word and Use Regular Expression, the files to include
+// and to exclude (shown with the details' toggle), and the results by file,
+// each line with its matches marked. What it searches is in its header's
+// third row (docs/features/41-project-search.md): the machine (following
+// the pane, or pinned) and the folder (the focused pane's, as the file
+// explorer follows it, or one typed in). Typing searches after a pause
+// (Enter at once), a new search cancels the one in flight. A click on a
+// line, or Enter, opens the file there; the arrows move between rows, ← and
+// → collapse and expand files. Nothing in it assumes the right sidebar: it
+// fills whatever holds it (a pane, the dock).
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CaseSensitive,
+  Check,
   ChevronsDownUp,
   ChevronsUpDown,
   Copy,
-  Ellipsis,
   Eraser,
   ExternalLink,
-  Eye,
   EyeOff,
+  ListFilter,
   LocateFixed,
   Regex,
   RefreshCw,
+  SearchX,
   WholeWord,
   X,
 } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
+import { usePanelScope } from '../../state/panelScope';
 import { current, paneDirectory } from '../../actions';
 import { recentSpots } from '../../paneHistory';
 import * as L from '../../term/layout';
@@ -37,9 +42,20 @@ import { revealTop, useScrollView, visibleRange } from '../../lib/windowed';
 import { TreeRow } from '../../components/tree/TreeRow';
 import { FileIcon } from '../../fileIcons';
 import { PathInput } from '../../components/PathInput';
+import { MachineScope } from '../../components/MachineScope';
 import { FileExplorerService, resolveService, serviceRegistry } from '../platform';
-import { copyWithFeedback, EmptyState, ErrorState, LoadingState, PanelActions } from '../../ui';
-import { joinPath, matchesOf, resultRows, shortDir, splitPath, stepRow, type Row } from './model';
+import {
+  copyWithFeedback,
+  EmptyState,
+  ErrorState,
+  IconButton,
+  LoadingState,
+  Tooltip,
+  usePanelHeader,
+  type ActionBarItem,
+  type DisabledReason,
+} from '../../ui';
+import { allResultsText, joinPath, matchesOf, resultRows, shortDir, splitPath, stepRow, type Row } from './model';
 import { cancelSearch, dismissResult, openMatch, pushHistory, runSearch, setSearch, useSearch } from './state';
 import './search.css';
 
@@ -109,9 +125,16 @@ export function SearchPanel() {
   useEffect(() => {
     if (!serviceRegistry.peek(FileExplorerService)) void resolveService(FileExplorerService);
   }, []);
-  const m = useStore((s) => s.machineId) ?? undefined;
-  const home = useStore((s) => (s.machineId ? s.machines[s.machineId]?.info?.home : undefined));
-  const followed = useFollowed(home);
+  // The machine searched: the pane's (the one shown, in the sidebar), or
+  // the one pinned in the header.
+  const scope = usePanelScope('search');
+  const m = scope.m ?? undefined;
+  const shown = useStore((s) => s.machineId) ?? undefined;
+  const home = useStore((s) => (m ? s.machines[m]?.info?.home : undefined));
+  const followedHere = useFollowed(home);
+  // The panes followed are the machine shown's: another machine pinned
+  // searches its home until a folder is typed.
+  const followed = m === shown ? followedHere : home;
   const s = useSearch();
   const scoped = s.scope && s.scope.m === m ? s.scope.dir : undefined;
   const dir = scoped ?? followed;
@@ -174,13 +197,109 @@ export function SearchPanel() {
     if (i >= 0) el.scrollTop = revealTop(el.scrollTop, el.clientHeight, i * ROW_HEIGHT, (i + 1) * ROW_HEIGHT);
   }, [s.cursor, rows, ROW_HEIGHT]);
 
-  if (!m) return <EmptyState>{t('search.noMachine')}</EmptyState>;
-
   const now = () => {
     setHistIdx(-1);
     if (s.query.trim()) pushHistory(s.query);
-    if (dir) void runSearch(m, dir, true);
+    if (m && dir) void runSearch(m, dir, true);
   };
+  const clear = () => {
+    setHistIdx(-1);
+    setSearch({ query: '' });
+    input.current?.focus();
+  };
+  const files = result?.files.length ?? 0;
+  const allCollapsed = !!files && result!.files.every((f) => s.collapsed[f.path]);
+  const expandAll = () => setSearch({ collapsed: {} });
+  const collapseAll = () => setSearch({ collapsed: Object.fromEntries((result?.files ?? []).map((f) => [f.path, true])) });
+  const noQuery: DisabledReason | undefined = s.query ? undefined : { text: t('search.reason.noQuery') };
+  const noResults: DisabledReason | undefined = files ? undefined : { text: t('search.reason.noResults') };
+
+  // The results' menu (the header's "⋯" and the empty space of the
+  // results): their view, copying them, what is searched, the search.
+  const menu = (): MenuEntry[] => [
+    { label: t('search.expandAll'), icon: <ChevronsUpDown />, disabled: !!noResults, disabledReason: noResults, run: expandAll },
+    { label: t('search.collapseAll'), icon: <ChevronsDownUp />, disabled: !!noResults, disabledReason: noResults, run: collapseAll },
+    {
+      label: t('search.menu.copyAll'),
+      icon: <Copy />,
+      disabled: !!noResults,
+      disabledReason: noResults,
+      run: () => result && void copyWithFeedback(allResultsText(result)),
+    },
+    'sep',
+    { label: t('search.noIgnore'), icon: s.noIgnore ? <Check /> : <EyeOff />, run: () => setSearch({ noIgnore: !s.noIgnore }) },
+    'sep',
+    { label: t('search.refresh'), icon: <RefreshCw />, disabled: !!noQuery, disabledReason: noQuery, run: now },
+    { label: t('search.clear'), icon: <Eraser />, disabled: !!noQuery, disabledReason: noQuery, run: clear },
+  ];
+  const actions: ActionBarItem[] = [
+    s.busy
+      ? { id: 'search.cancel', label: t('search.cancel'), icon: X, priority: 30, onPress: cancelSearch }
+      : {
+          id: 'search.refresh',
+          label: t('search.refresh'),
+          icon: RefreshCw,
+          priority: 30,
+          disabledReason: noQuery,
+          inMenu: true,
+          onPress: now,
+        },
+    allCollapsed
+      ? {
+          id: 'search.expandAll',
+          label: t('search.expandAll'),
+          icon: ChevronsUpDown,
+          priority: 20,
+          disabledReason: noResults,
+          inMenu: true,
+          onPress: expandAll,
+        }
+      : {
+          id: 'search.collapseAll',
+          label: t('search.collapseAll'),
+          icon: ChevronsDownUp,
+          priority: 20,
+          disabledReason: noResults,
+          inMenu: true,
+          onPress: collapseAll,
+        },
+    { id: 'search.clear', label: t('search.clear'), icon: Eraser, priority: 10, disabledReason: noQuery, inMenu: true, onPress: clear },
+  ];
+  usePanelHeader({
+    actions: m ? actions : undefined,
+    menu: m ? menu : undefined,
+    scope: (
+      <>
+        <MachineScope scope={scope} />
+        {m && (
+          <>
+            <PathInput
+              m={m}
+              className="search-dir-field"
+              inputClassName="search-dir"
+              type="text"
+              aria-label={t('search.scope')}
+              value={dir ? shortDir(dir, home) : ''}
+              onChange={(v) => {
+                const abs = home && (v === '~' || v.startsWith('~/')) ? home + v.slice(1) : v;
+                setSearch({ scope: { m, dir: abs } });
+              }}
+              onEnter={now}
+            />
+            <IconButton
+              icon={LocateFixed}
+              label={t('search.follow')}
+              pressed={scoped === undefined}
+              onPress={() => setSearch({ scope: undefined })}
+            />
+          </>
+        )}
+      </>
+    ),
+  });
+
+  if (!m) return <EmptyState>{t('search.noMachine')}</EmptyState>;
+
   const stepHistory = (step: 1 | -1): boolean => {
     const hist = useSearch.getState().history;
     if (!hist.length) return false;
@@ -208,9 +327,6 @@ export function SearchPanel() {
     else collapsed[path] = true;
     setSearch({ collapsed });
   };
-  const allCollapsed = !!result?.files.length && result.files.every((f) => s.collapsed[f.path]);
-  const collapseAll = () =>
-    setSearch({ collapsed: allCollapsed ? {} : Object.fromEntries((result?.files ?? []).map((f) => [f.path, true])) });
 
   const open = (row: Row) => {
     if (!result) return;
@@ -304,140 +420,75 @@ export function SearchPanel() {
 
   const [first, last] = visibleRange(rows.length, ROW_HEIGHT, view.top, view.height || rows.length * ROW_HEIGHT);
 
-  const toggle = (key: 'caseSensitive' | 'wholeWord' | 'regex' | 'noIgnore', label: Parameters<typeof t>[0], Icon: typeof Regex) => (
-    <button
-      className={`icon ${s[key] ? 'on' : ''}`}
-      title={t(label)}
-      aria-label={t(label)}
-      aria-pressed={s[key]}
-      onClick={() => setSearch({ [key]: !s[key] })}
-    >
-      <Icon />
-    </button>
+  // The match options: toggles in the query's field, their names in their
+  // tooltips.
+  const toggle = (key: 'caseSensitive' | 'wholeWord' | 'regex', label: Parameters<typeof t>[0], Icon: typeof Regex) => (
+    <IconButton icon={Icon} label={t(label)} pressed={s[key]} onPress={() => setSearch({ [key]: !s[key] })} />
   );
 
   const matches = result?.matchCount ?? 0;
-  const files = result?.files.length ?? 0;
+  const none = !!result && !s.error && !matches;
   return (
     <div className="search-panel" ref={rootRef}>
-      <PanelActions>
-        {s.busy ? (
-          <button className="icon" title={t('search.cancel')} aria-label={t('search.cancel')} onClick={cancelSearch}>
-            <X />
-          </button>
-        ) : (
-          <button className="icon" title={t('search.refresh')} aria-label={t('search.refresh')} disabled={!s.query} onClick={now}>
-            <RefreshCw />
-          </button>
-        )}
-        <button
-          className="icon"
-          title={t(allCollapsed ? 'search.expandAll' : 'search.collapseAll')}
-          aria-label={t(allCollapsed ? 'search.expandAll' : 'search.collapseAll')}
-          disabled={!files}
-          onClick={collapseAll}
-        >
-          {allCollapsed ? <ChevronsUpDown /> : <ChevronsDownUp />}
-        </button>
-        <button
-          className="icon"
-          title={t('search.clear')}
-          aria-label={t('search.clear')}
-          disabled={!s.query}
-          onClick={() => {
-            setHistIdx(-1);
-            setSearch({ query: '' });
-            input.current?.focus();
-          }}
-        >
-          <Eraser />
-        </button>
-      </PanelActions>
-      <div className={`search-field ${s.error ? 'error' : ''}`}>
-        <input
-          ref={input}
-          className="search-input"
-          type="text"
-          placeholder={t('search.query')}
-          aria-label={t('search.query')}
-          value={s.query}
-          spellCheck={false}
-          onChange={(e) => {
-            setHistIdx(-1);
-            setSearch({ query: e.target.value.replace(/[\r\n]/g, '') });
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              now();
-            } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowUp') {
-              e.preventDefault();
-              stepHistory(1);
-            } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowDown') {
-              e.preventDefault();
-              stepHistory(-1);
-            } else if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowUp') {
-              if (useSearch.getState().history.length) {
+      <div className="search-query">
+        <div className={`search-field ${s.error ? 'error' : ''}`}>
+          <input
+            ref={input}
+            className="search-input"
+            type="text"
+            placeholder={t('search.query')}
+            aria-label={t('search.query')}
+            value={s.query}
+            spellCheck={false}
+            onChange={(e) => {
+              setHistIdx(-1);
+              setSearch({ query: e.target.value.replace(/[\r\n]/g, '') });
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                now();
+              } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowUp') {
                 e.preventDefault();
                 stepHistory(1);
-              }
-            } else if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowDown') {
-              if (histIdx >= 0) {
+              } else if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowDown') {
                 e.preventDefault();
                 stepHistory(-1);
-              } else if (rows.length) {
+              } else if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowUp') {
+                if (useSearch.getState().history.length) {
+                  e.preventDefault();
+                  stepHistory(1);
+                }
+              } else if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === 'ArrowDown') {
+                if (histIdx >= 0) {
+                  e.preventDefault();
+                  stepHistory(-1);
+                } else if (rows.length) {
+                  e.preventDefault();
+                  if (!s.cursor) setSearch({ cursor: rows[0].id });
+                  list.current?.focus();
+                } else if (useSearch.getState().history.length) {
+                  e.preventDefault();
+                }
+              } else if (e.key === 'Escape' && s.query) {
                 e.preventDefault();
-                if (!s.cursor) setSearch({ cursor: rows[0].id });
-                list.current?.focus();
-              } else if (useSearch.getState().history.length) {
-                e.preventDefault();
+                e.stopPropagation();
+                setHistIdx(-1);
+                setSearch({ query: '' });
               }
-            } else if (e.key === 'Escape' && s.query) {
-              e.preventDefault();
-              e.stopPropagation();
-              setHistIdx(-1);
-              setSearch({ query: '' });
-            }
-          }}
+            }}
+          />
+          {toggle('caseSensitive', 'search.matchCase', CaseSensitive)}
+          {toggle('wholeWord', 'search.wholeWord', WholeWord)}
+          {toggle('regex', 'search.regex', Regex)}
+        </div>
+        <IconButton
+          icon={ListFilter}
+          label={t('search.details')}
+          expanded={s.details}
+          pressed={s.details}
+          onPress={() => setSearch({ details: !s.details })}
         />
-        {toggle('caseSensitive', 'search.matchCase', CaseSensitive)}
-        {toggle('wholeWord', 'search.wholeWord', WholeWord)}
-        {toggle('regex', 'search.regex', Regex)}
-        {toggle('noIgnore', 'search.noIgnore', s.noIgnore ? Eye : EyeOff)}
-      </div>
-      <div className="search-scope">
-        <PathInput
-          m={m}
-          className="search-dir-field"
-          inputClassName="search-input search-dir"
-          type="text"
-          aria-label={t('search.scope')}
-          title={t('search.scope')}
-          value={dir ? shortDir(dir, home) : ''}
-          onChange={(v) => {
-            const abs = home && (v === '~' || v.startsWith('~/')) ? home + v.slice(1) : v;
-            setSearch({ scope: { m, dir: abs } });
-          }}
-          onEnter={now}
-        />
-        <button
-          className={`icon ${scoped === undefined ? 'on' : ''}`}
-          title={t('search.follow')}
-          aria-label={t('search.follow')}
-          aria-pressed={scoped === undefined}
-          onClick={() => setSearch({ scope: undefined })}
-        >
-          <LocateFixed />
-        </button>
-        <button
-          className={`icon ${s.details ? 'on' : ''}`}
-          title={t('search.details')}
-          aria-label={t('search.details')}
-          aria-expanded={s.details}
-          onClick={() => setSearch({ details: !s.details })}
-        >
-          <Ellipsis />
-        </button>
       </div>
       {s.details && (
         <div className="search-details">
@@ -446,7 +497,6 @@ export function SearchPanel() {
             type="text"
             placeholder={t('search.include')}
             aria-label={t('search.includeLabel')}
-            title={t('search.includeLabel')}
             value={s.include}
             spellCheck={false}
             onChange={(e) => setSearch({ include: e.target.value })}
@@ -457,7 +507,6 @@ export function SearchPanel() {
             type="text"
             placeholder={t('search.exclude')}
             aria-label={t('search.excludeLabel')}
-            title={t('search.excludeLabel')}
             value={s.exclude}
             spellCheck={false}
             onChange={(e) => setSearch({ exclude: e.target.value })}
@@ -474,10 +523,12 @@ export function SearchPanel() {
           <div className="muted">{t(s.noIgnore ? 'search.hint.noIgnore' : 'search.hint')}</div>
         ) : result ? (
           <>
-            <div className="muted">
-              {matches ? (matches === 1 ? t('search.summary.one') : t('search.summary', { matches, files })) : t('search.noResults')}
-              {s.busy && ` · ${t('search.searching')}`}
-            </div>
+            {matches > 0 && (
+              <div className="muted">
+                {matches === 1 ? t('search.summary.one') : t('search.summary', { matches, files })}
+                {s.busy && ` · ${t('search.searching')}`}
+              </div>
+            )}
             {result.truncated && result.reason && result.reason !== 'long_line' && (
               <div className="search-warning">{t(truncatedKey(result.reason), { n: matches })}</div>
             )}
@@ -519,28 +570,37 @@ export function SearchPanel() {
         onFocus={() => {
           if (!s.cursor && rows.length) setSearch({ cursor: rows[0].id });
         }}
+        // The empty space's menu: the results' (a row's opened its own).
+        onContextMenu={(ev) => {
+          if (!ev.defaultPrevented) openMenu(ev, menu());
+        }}
       >
-        <div className="search-rows" style={{ height: rows.length * ROW_HEIGHT }}>
-          {rows.slice(first, last).map((r, i) => (
-            <SearchResultRow
-              key={r.id}
-              row={r}
-              index={first + i}
-              rowHeight={ROW_HEIGHT}
-              cursor={r.id === s.cursor}
-              onToggleFile={toggleFile}
-              onOpen={open}
-              onContextMenu={onRowContextMenu}
-            />
-          ))}
-        </div>
+        {none ? (
+          <EmptyState icon={<SearchX />}>{t('search.noResults')}</EmptyState>
+        ) : (
+          <div className="search-rows" style={{ height: rows.length * ROW_HEIGHT }}>
+            {rows.slice(first, last).map((r, i) => (
+              <SearchResultRow
+                key={r.id}
+                row={r}
+                index={first + i}
+                rowHeight={ROW_HEIGHT}
+                cursor={r.id === s.cursor}
+                onToggleFile={toggleFile}
+                onOpen={open}
+                onContextMenu={onRowContextMenu}
+              />
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
 }
 
-/** One search result row (file header or line match). Compiled by React
- * Compiler so unchanged rows skip TreeRow reconciliation without manual memo. */
+/** One search result row (file header or line match), its path or line
+ * in its tooltip. Compiled by React Compiler so unchanged rows skip
+ * TreeRow reconciliation without manual memo. */
 function SearchResultRow({
   row,
   index,
@@ -562,44 +622,48 @@ function SearchResultRow({
   if (row.kind === 'file') {
     const { name, folder } = splitPath(row.file.path);
     return (
+      <Tooltip content={row.file.path} placement="bottom">
+        <TreeRow
+          className="search-row"
+          data-row="file"
+          data-path={row.file.path}
+          style={style}
+          depth={0}
+          expanded={row.open}
+          onToggle={() => onToggleFile(row.file.path)}
+          icon={<FileIcon name={name} kind="file" />}
+          label={name}
+          description={folder || undefined}
+          decoration={{ badge: String(matchesOf(row.file)) }}
+          cursor={cursor}
+          selected={cursor}
+          onClick={() => {
+            setSearch({ cursor: row.id });
+            onToggleFile(row.file.path);
+          }}
+          onContextMenu={(ev) => onContextMenu(ev, row)}
+        />
+      </Tooltip>
+    );
+  }
+  return (
+    <Tooltip content={t('search.line', { line: row.match.line })} placement="bottom">
       <TreeRow
-        className="search-row"
-        data-row="file"
+        className="search-row search-match"
+        data-line={row.match.line}
         style={style}
-        depth={0}
-        expanded={row.open}
-        onToggle={() => onToggleFile(row.file.path)}
-        icon={<FileIcon name={name} kind="file" />}
-        label={name}
-        description={folder || undefined}
-        decoration={{ badge: String(matchesOf(row.file)) }}
-        title={row.file.path}
+        depth={1}
+        label={row.match.preview}
+        highlight={row.match.ranges}
         cursor={cursor}
         selected={cursor}
         onClick={() => {
           setSearch({ cursor: row.id });
-          onToggleFile(row.file.path);
+          onOpen(row);
         }}
         onContextMenu={(ev) => onContextMenu(ev, row)}
       />
-    );
-  }
-  return (
-    <TreeRow
-      className="search-row search-match"
-      style={style}
-      depth={1}
-      label={row.match.preview}
-      highlight={row.match.ranges}
-      title={t('search.line', { line: row.match.line })}
-      cursor={cursor}
-      selected={cursor}
-      onClick={() => {
-        setSearch({ cursor: row.id });
-        onOpen(row);
-      }}
-      onContextMenu={(ev) => onContextMenu(ev, row)}
-    />
+    </Tooltip>
   );
 }
 

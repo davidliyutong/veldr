@@ -2,7 +2,7 @@
 // on the page's chat connection (connection.ts), with the page's stores (the
 // chats' states and live state, state.ts; the machines, state/store.ts), the
 // hub's routes for pages of events and folder trust (api.ts), and the `@` files
-// of the chat's directory (lib/files.ts).
+// of the chat's directory (mentions/files.ts).
 //
 // Unmounted sources keep their live subscription for KEEP_MS up to
 // KEEP_IDLE, then detach their WebSocket while keeping a
@@ -13,7 +13,7 @@ import { resourceCapability, useAccess } from '../../access';
 import { ChatSourceCore, CommandError, type ChatConn, type ChatSourceHost, type DetachedSnapshot } from '../../conversation/chatSourceCore';
 import { peekSavedScroll } from '../../conversation/scrollState';
 import type { FileSuggestion } from '../../conversation/source';
-import { listDir } from '../../lib/files';
+import { findFiles } from '../../mentions/files';
 import { useStore } from '../../state/store';
 import { chatApi } from './api';
 import { chatConnection } from './connection';
@@ -39,8 +39,6 @@ export const KEEP_IDLE = 16;
 export const DETACHED_MAX = 64;
 /** Approximate byte cap across all detached in-memory snapshots. */
 export const DETACHED_MAX_BYTES = 48 << 20;
-
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** The page's answers to a source on conn. */
 function pageHost(conn: ChatConn): ChatSourceHost {
@@ -88,9 +86,8 @@ export class ChatSourceImpl extends ChatSourceCore {
   private suggestAbort?: AbortController;
 
   /** The files and folders of the chat's directory that match what the
-   * user typed after `@`. For non-empty relative queries that do not end in
-   * `/`, tries the machine's recursive `/p/files/find` endpoint first and
-   * falls back gracefully to `listDir` on the folder before the last `/`. */
+   * user typed after `@` (mentions/files.ts, as every input that takes
+   * mentions finds them); a newer query aborts the one before. */
   async suggestFiles(query: string, callerSignal?: AbortSignal): Promise<FileSuggestion[]> {
     const cwd = chatCwd(this.m, this.chat);
     if (!cwd?.startsWith('/') || /\s/.test(query)) return [];
@@ -100,47 +97,8 @@ export class ChatSourceImpl extends ChatSourceCore {
     this.suggestAbort = ac;
     const onCallerAbort = () => ac.abort();
     callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
-    const signal = ac.signal;
     try {
-      if (query !== '' && !query.startsWith('/') && !query.endsWith('/')) {
-        try {
-          const params = new URLSearchParams({ dir: cwd, query, limit: '50' });
-          const r = await fetch(`/api/m/${encodeURIComponent(this.m)}/p/files/find?${params}`, { cache: 'no-store', signal });
-          if (r.ok) {
-            const j: unknown = await r.json();
-            if (isObject(j) && Array.isArray(j.matches)) {
-              const out: FileSuggestion[] = [];
-              for (const m of j.matches.slice(0, 50)) {
-                if (!isObject(m) || typeof m.path !== 'string' || !m.path || typeof m.rel !== 'string' || !m.rel) continue;
-                const isDir = m.is_dir === true;
-                const label = isDir && !m.rel.endsWith('/') ? `${m.rel}/` : m.rel;
-                out.push(isDir ? { path: m.path, label, isDir: true } : { path: m.path, label });
-              }
-              return out;
-            }
-          }
-        } catch {
-          if (signal.aborted) return [];
-          // Fall through to directory listing.
-        }
-      }
-      if (signal.aborted) return [];
-      const cut = query.lastIndexOf('/');
-      const head = cut >= 0 ? query.slice(0, cut + 1) : '';
-      const tail = (cut >= 0 ? query.slice(cut + 1) : query).toLowerCase();
-      const dir = head.startsWith('/') ? head : `${cwd.replace(/\/+$/, '')}/${head}`;
-      const listing = await listDir(this.m, dir.length > 1 ? dir.replace(/\/+$/, '') : dir, signal);
-      const entries = (Array.isArray(listing?.entries) ? listing.entries : []).filter(
-        (e) => e && typeof e.name === 'string' && e.name && !/\s/.test(e.name) && (tail.startsWith('.') || !e.name.startsWith('.')),
-      );
-      const starts = entries.filter((e) => e.name.toLowerCase().startsWith(tail));
-      const within = entries.filter((e) => !e.name.toLowerCase().startsWith(tail) && e.name.toLowerCase().includes(tail));
-      const base = dir.endsWith('/') ? dir : `${dir}/`;
-      return [...starts, ...within].slice(0, 50).map((e) => ({
-        path: base + e.name,
-        label: head + e.name + (e.is_dir ? '/' : ''),
-        ...(e.is_dir ? { isDir: true } : {}),
-      }));
+      return await findFiles(this.m, cwd, query, ac.signal);
     } finally {
       callerSignal?.removeEventListener('abort', onCallerAbort);
       if (this.suggestAbort === ac) this.suggestAbort = undefined;

@@ -56,6 +56,12 @@ export type DialogRequest =
       resolve(path: string | undefined): void;
     }
   | {
+      /** The window's undo history (ui/undoHistory.ts), its entries to
+       * undo; resolves when it closes. */
+      kind: 'undoHistory';
+      resolve(v: undefined): void;
+    }
+  | {
       kind: 'unsaved';
       /** The files with unsaved changes, and where each is. */
       files: { name: string; place: string }[];
@@ -167,12 +173,15 @@ export function downloadDialog(m: string, dir: string): Promise<undefined> {
   return new Promise((resolve) => show({ kind: 'download', m, dir, resolve }));
 }
 
+/** Shows the window's undo history: what can be undone, and why the rest
+ * cannot; resolves when the dialog closes. */
+export function undoHistoryDialog(): Promise<undefined> {
+  return new Promise((resolve) => show({ kind: 'undoHistory', resolve }));
+}
+
 /** Asks where on machine m a new file goes: a folder (starting at dir) and
  * a name (offering name); resolves with its path, undefined when
  * cancelled. Whether a file is there already is the caller's to ask. */
 export function saveAsDialog(m: string, dir: string, name: string): Promise<string | undefined> {
   return new Promise((resolve) => show({ kind: 'saveAs', m, dir, name, resolve }));
 }
-
-// The typed folders' helpers, shared by every folder control (lib/paths.ts).
-export { completionParts, expandPath, folderProblem, type FolderProblem } from './lib/paths';

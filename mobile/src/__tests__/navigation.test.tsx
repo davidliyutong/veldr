@@ -308,8 +308,10 @@ describe('the app on the history', () => {
     act(() => navigate({ page: 'sessionMenu' }));
     expect(container!.querySelector('.chat-page, .m-session')).not.toBeNull();
     expect(container!.querySelector('[role="menu"]')).not.toBeNull();
-    act(() => navigateBack());
+    // Escape (a hardware keyboard's) closes it as the back gesture does.
+    act(() => void document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
     await until(() => useMobileStore.getState().nav.length === 2);
+    expect(container!.querySelector('[role="menu"]')).toBeNull();
     act(() => navigateBack());
     await until(() => useMobileStore.getState().nav.length === 1);
     expect(container!.querySelector('.m-home')).not.toBeNull();

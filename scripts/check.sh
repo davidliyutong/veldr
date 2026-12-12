@@ -64,6 +64,18 @@
 #  22. unified shrink-only allowlists (backend/scripts/allowlists.ts): validates
 #      schema/sort-order of every spec/allowlists/*.json file and prints every
 #      allowlist's current entry count
+#  23. the UI kit's rules (web/scripts/kitRules.mjs): React Aria is imported
+#      only under web/src/ui (tests aside), and no DOM element in web/src or
+#      mobile/src has a native title (the kit's Tooltip instead; the files
+#      that still do are spec/allowlists/native-title.json, shrink-only) or
+#      is a hand-written icon button (a <button> of class `icon`: the kit's
+#      IconButton instead; spec/allowlists/icon-buttons.json, shrink-only),
+#      and no stylesheet of web/src wraps a row (`flex-wrap: wrap`: the
+#      kit's ActionBar folds instead, and content that flows takes the
+#      kit's class ui-flow, the one rule that wraps;
+#      spec/allowlists/flex-wrap.json, shrink-only); no menu is drawn by hand outside the kit (role="menu":
+#      the kit's menu instead; spec/allowlists/role-menu.json, shrink-only)
+#      and no plugin imports the old components/Picker (the kit's dropdowns)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
@@ -180,17 +192,23 @@ if [[ "$contract_bad" -ne 0 ]]; then
   fail=1
 fi
 
-echo "==> cross references between the renderer, the shell, the hub and the Mobile PWA"
-# web/ (the renderer), desktop/ (the shell), backend/ (the hub) and mobile/
-# (the Mobile PWA) meet at named modules only. The shell takes from the
-# renderer the host contract, the key parser (keys), the PortSocket it hands
-# the pages (lib/portSocket) and its own messages (i18n/shell); keys and
-# portSocket import nothing, i18n/shell only its dictionaries. The renderer
-# takes nothing of the hub, the shell or the Mobile PWA (spec/'s JSON is
-# shared data); the hub takes nothing of the renderer or the shell; the
-# Mobile PWA may take the renderer's shared modules, never desktop/ or
+echo "==> cross references between the renderer, the shell, the hub, the Mobile PWA and the Cloud"
+# web/ (the renderer), desktop/ (the shell), backend/ (the hub), mobile/
+# (the Mobile PWA) and cloud/ (the Cloud Worker and its portal) meet at
+# named modules only. The shell takes from the renderer the host contract,
+# the key parser (keys), the PortSocket it hands the pages (lib/portSocket)
+# and its own messages (i18n/shell); keys and portSocket import nothing,
+# i18n/shell only its dictionaries. The renderer takes nothing of the hub,
+# the shell, the Mobile PWA or the Cloud (spec/'s JSON is shared data); the
+# hub takes nothing of the renderer, the shell or the Cloud; the Mobile PWA
+# may take the renderer's shared modules, never desktop/, cloud/ or
 # desktop-only renderer code (web/src/plugins/, web/src/host/, lib/transport,
-# lib/portSocket).
+# lib/portSocket). The Cloud Portal (cloud/web) may take the renderer's
+# shared modules (its design tokens, controls and kit) under the same rule,
+# never the renderer's page base (styles/base.css, which keeps a page from
+# scrolling), and of the hub only its brand; the Cloud Worker (cloud/src,
+# cloud/local) takes of the hub backend/shared/ alone, and nothing of the
+# renderer, the shell or the Mobile PWA.
 # Runtime code only: tests, their helpers and testdata, and the build's
 # scripts (backend/scripts, which write web/src's generated files) may reach
 # further.
@@ -227,18 +245,31 @@ while IFS= read -r entry; do
         xref_bad=1
       fi ;;
     web/*)
-      if [[ "$target" =~ ^(backend|desktop|mobile)/ || ( "$target" == spec/* && "$target" != *.json ) ]]; then
-        echo "$f:$line: the renderer imports '$spec' (nothing of backend/, desktop/ or mobile/; spec/'s JSON only)"
+      if [[ "$target" =~ ^(backend|desktop|mobile|cloud)/ || ( "$target" == spec/* && "$target" != *.json ) ]]; then
+        echo "$f:$line: the renderer imports '$spec' (nothing of backend/, desktop/, mobile/ or cloud/; spec/'s JSON only)"
         xref_bad=1
       fi ;;
     backend/*)
-      if [[ "$target" =~ ^(web|desktop)/ ]]; then
-        echo "$f:$line: '$spec' is the renderer's or the shell's (the hub imports neither)"
+      if [[ "$target" =~ ^(web|desktop|cloud)/ ]]; then
+        echo "$f:$line: '$spec' is the renderer's, the shell's or the Cloud's (the hub imports none of them)"
+        xref_bad=1
+      fi ;;
+    cloud/web/*)
+      if [[ "$target" =~ ^(desktop|mobile)/ || ( "$target" == backend/* && ! "$target" =~ ^backend/shared/lib/brand(\.ts)?$ ) || ( "$target" == spec/* && "$target" != *.json ) ]]; then
+        echo "$f:$line: the Cloud Portal imports '$spec' (of backend/ only its brand; nothing of desktop/ or mobile/; spec/'s JSON only)"
+        xref_bad=1
+      elif [[ "$target" =~ ^web/src/(plugins(/|$)|host(/|$)|lib/transport(\.ts)?$|lib/portSocket(\.ts)?$|styles/base\.css$) ]]; then
+        echo "$f:$line: '$spec' is desktop-only renderer code or the renderer's page base (the Cloud Portal must not import web/src/plugins/, web/src/host/, lib/transport, lib/portSocket or styles/base.css)"
+        xref_bad=1
+      fi ;;
+    cloud/*)
+      if [[ "$target" =~ ^(web|desktop|mobile)/ || ( "$target" == backend/* && "$target" != backend/shared/* ) ]]; then
+        echo "$f:$line: the Cloud Worker imports '$spec' (of backend/ only backend/shared/; nothing of web/, desktop/ or mobile/)"
         xref_bad=1
       fi ;;
     mobile/*)
-      if [[ "$target" == desktop/* ]]; then
-        echo "$f:$line: '$spec' is the shell's (the Mobile PWA imports nothing of desktop/)"
+      if [[ "$target" =~ ^(desktop|cloud)/ ]]; then
+        echo "$f:$line: '$spec' is the shell's or the Cloud's (the Mobile PWA imports nothing of desktop/ or cloud/)"
         xref_bad=1
       elif [[ "$target" =~ ^web/src/(plugins(/|$)|host(/|$)|lib/transport(\.ts)?$|lib/portSocket(\.ts)?$) ]]; then
         echo "$f:$line: '$spec' is desktop-only renderer code (the Mobile PWA must not import web/src/plugins/, web/src/host/, lib/transport or lib/portSocket)"
@@ -252,7 +283,8 @@ done < <(
     find web/src -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null
     find backend -type f -name '*.ts' -not -path 'backend/scripts/*' -not -path '*/node_modules/*' 2>/dev/null
     find mobile/src -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null
-  } | xref_runtime | sort | xref_specs | grep -E ":[^:]*(^|/)(web|desktop|backend|mobile|spec)/[^:]*$"
+    find cloud/src cloud/local cloud/web/src -type f \( -name '*.ts' -o -name '*.tsx' \) 2>/dev/null
+  } | xref_runtime | sort | xref_specs | grep -E ":[^:]*(^|/)(web|desktop|backend|mobile|cloud|spec)/[^:]*$"
 )
 for f in web/src/keys.ts web/src/lib/portSocket.ts; do
   hits=$(grep -nE "(\bfrom[[:space:]]+|^[[:space:]]*import[[:space:]]|import\(|require\()" "$f" | grep -vE '^[0-9]+:[[:space:]]*(//|/?\*)' || true)
@@ -474,6 +506,9 @@ bun backend/scripts/test-hygiene.ts --check || fail=1
 
 echo "==> shrink-only allowlists summary"
 bun backend/scripts/allowlists.ts --check || fail=1
+
+echo "==> the UI kit's rules: React Aria in web/src/ui only, no native title, no hand-written icon button, no wrapping row, no hand-drawn menu, no Picker in plugins"
+bun web/scripts/kitRules.mjs --check || fail=1
 
 echo "==> shared test vectors"
 # The web UI's tests (central or co-located under web/src/plugins/), or the

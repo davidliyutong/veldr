@@ -1,4 +1,4 @@
-// The Git plugin's searchable lists (components/Picker.tsx pick): the
+// The Git plugin's searchable lists (ui/Dropdown.tsx pick): the
 // branch picker of the panel (check out a local, remote or tag ref, or
 // create a branch from what is typed), a ref to create a branch from or
 // to check out detached, a remote and a remote's branch. They read the
@@ -25,7 +25,7 @@ import {
 import { confirmDialog } from '../../dialog';
 import { confirmOrStopAsking } from '../../askAgain';
 import { settingValue } from '../../settings';
-import { pick, type PickAnchor, type PickerItem } from '../../components/Picker';
+import { pick, type PickAnchor, type DropdownItem } from '../../ui';
 import { useStore } from '../../state/store';
 import { t } from '../../i18n';
 import { gitApi, errorText, type Branch, type NestedKind, type RepoInfo, type Tag, type WorktreeInfo } from './api';
@@ -70,7 +70,7 @@ export function repoItems(
     info?: (root: string) => RepoInfo | undefined;
     home?: string;
   } = {},
-): PickerItem[] {
+): DropdownItem[] {
   const wts = o.worktrees;
   const top =
     roots.find((r) => roots.every((x) => x === r || inside(x, r) || (!!wts?.[x] && !wts[x].main))) ??
@@ -104,7 +104,7 @@ export function repoItems(
     };
   });
   // The outermost first: the list puts the rows of no group with it, then
-  // each group (Picker's groups keep the order of their first row).
+  // each group (Dropdown's groups keep the order of their first row).
   return [...rows.filter((x) => x.value === top), ...rows.filter((x) => x.value !== top)];
 }
 
@@ -129,8 +129,8 @@ const detailOf = (subject: string | undefined, date: number) => [subject, date ?
 
 /** The rows of refs: local branches, each remote's branches under its
  * name, tags; values b:<name>, r:<name>, t:<name>. */
-export function refItems(branches: readonly Branch[], tags: readonly Tag[], remotes: readonly string[]): PickerItem[] {
-  const items: PickerItem[] = [];
+export function refItems(branches: readonly Branch[], tags: readonly Tag[], remotes: readonly string[]): DropdownItem[] {
+  const items: DropdownItem[] = [];
   for (const b of branches) {
     if (b.remote) continue;
     items.push({
@@ -186,7 +186,7 @@ const refName = (v: string) => v.slice(2);
 export async function pickBranch(m: string, repo: string, anchor: PickAnchor, o: { current?: string; remotes: readonly string[] }) {
   const r = await refs(m, repo);
   if (!r) return;
-  const items: PickerItem[] = [
+  const items: DropdownItem[] = [
     { value: 'a:create', label: t('git.branch.create'), icon: <Plus /> },
     { value: 'a:createFrom', label: t('git.branch.createFrom'), icon: <GitBranchPlus /> },
     { value: 'a:detach', label: t('git.branch.checkoutDetached'), icon: <GitCommitHorizontal /> },
@@ -219,8 +219,8 @@ export async function pickBranch(m: string, repo: string, anchor: PickAnchor, o:
       await runGit(m, repo, 'checkout', { rev: name });
       return;
   }
-  if (chosen === 'a:create') return createBranch(m, repo);
-  if (chosen === 'a:rename') return o.current ? renameBranch(m, repo, o.current) : undefined;
+  if (chosen === 'a:create') return createBranch(m, repo, undefined, anchor);
+  if (chosen === 'a:rename') return o.current ? renameBranch(m, repo, o.current, anchor) : undefined;
   if (chosen === 'a:delete') return pickBranchToDelete(m, repo, anchor, { ...o, branches: r.branches });
   const ref = await pickRef(m, repo, anchor, {
     remotes: o.remotes,
@@ -229,7 +229,7 @@ export async function pickBranch(m: string, repo: string, anchor: PickAnchor, o:
   });
   if (!ref) return;
   if (chosen === 'a:detach') await runGit(m, repo, 'checkout', { rev: ref });
-  else await createBranch(m, repo, ref);
+  else await createBranch(m, repo, ref, anchor);
 }
 
 /** Delete Branch…: a local branch other than the current one, or a remote
@@ -334,7 +334,7 @@ export async function pickRemoteBranch(
     toast(e);
     return undefined;
   }
-  const items: PickerItem[] = branches
+  const items: DropdownItem[] = branches
     .filter((b) => b.remote && remoteOf(b.name, o.remotes) === remote)
     .map((b) => ({
       value: b.name.slice(remote.length + 1),

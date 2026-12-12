@@ -1,41 +1,39 @@
-import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { File, Folder } from 'lucide-react';
-import { closeDialog, useDialog, type DialogRequest, type FolderProblem, type NewWorkspace, type UnsavedAnswer } from '../dialog';
+import { closeDialog, useDialog, type DialogRequest, type NewWorkspace, type UnsavedAnswer } from '../dialog';
+import type { FolderProblem } from '../lib/paths';
 import { startDownload } from '../download';
 import { FileIcon } from '../fileIcons';
 import { formatSize } from '../lib/files';
 import { join, parentOf, tildePath } from '../lib/paths';
 import { useStore } from '../state/store';
 import { forgetDir, recentDirs, rememberDir, rememberWorkspaceMachine } from '../state/recentDirs';
-import type { PluginDef, WorkspaceDialogExtensionHandle, WorkspaceDialogSectionDef } from '../plugins/api';
-import { recordPluginError } from '../plugins/platform';
-import { useWorkspaceDialogSections } from '../plugins/registry';
 import { t } from '../i18n';
 import { match } from '../lib/match';
-import { rangeOf } from '../ui/selection';
+import { disabledTriggerProps, List, Select, Tooltip, Truncate, useSelectionMode, type DisabledReason, type SelectionStore } from '../ui';
 import { Highlight } from './Highlight';
-import { PluginBoundary } from './PluginBoundary';
 import { Dialog as Frame } from '../ui/Dialog';
-import { Select } from '../ui/Select';
+import { Presence } from '../ui/presence';
+import { useWorkspaceSections } from './workspaceSections';
+import { UndoHistoryDialog } from './UndoHistory';
 import { PathBar, folderKey, useFolder } from './PathBar';
-import { FolderCheckNote, PathInput, problemOf, resolveFolder, typedFolder, useFolderCheck } from './PathInput';
+import { FolderCheckNote, folderProblemText, PathInput, problemOf, resolveFolder, typedFolder, useFolderCheck } from './PathInput';
 
-/** Renders the pending dialog request (see dialog.ts). */
+/** Renders the pending dialog request (see dialog.ts), and the one answered
+ * last while its exit plays; the keyboard goes back where it was (usually a
+ * terminal) when it closes (the overlay stack, ui/overlay.ts). */
 export function Dialogs() {
-  const req = useDialog((s) => s.current);
-  // Focus returns to where it was (usually a terminal) when the dialog closes.
-  const returnTo = useRef<Element | null>(null);
-  useEffect(() => {
-    if (!req) return;
-    returnTo.current = document.activeElement;
-    return () => (returnTo.current as HTMLElement | null)?.focus?.();
-  }, [req]);
-  if (!req) return null;
+  const current = useDialog((s) => s.current);
+  return <Presence value={current}>{(req) => <Request req={req} />}</Presence>;
+}
+
+function Request({ req }: { req: DialogRequest }) {
   if (req.kind === 'confirm') return <ConfirmDialog req={req} />;
   if (req.kind === 'download') return <DownloadDialog req={req} />;
   if (req.kind === 'unsaved') return <UnsavedDialog req={req} />;
   if (req.kind === 'saveAs') return <SaveAsDialog req={req} />;
+  if (req.kind === 'undoHistory') return <UndoHistoryDialog req={req} />;
   return <WorkspaceDialog req={req} />;
 }
 
@@ -98,12 +96,8 @@ function UnsavedDialog({ req }: { req: Extract<DialogRequest, { kind: 'unsaved' 
           {req.files.map((f, i) => (
             <li key={i} className="unsaved-file">
               <FileIcon name={f.name} kind="file" />
-              <span className="ellipsis" title={f.name}>
-                {f.name}
-              </span>
-              <span className="unsaved-place muted ellipsis" title={f.place}>
-                {f.place}
-              </span>
+              <Truncate text={f.name} className="unsaved-name" />
+              <Truncate text={f.place} className="unsaved-place muted" />
               <button data-show={i} onClick={() => done({ show: i })}>
                 {t('unsaved.show')}
               </button>
@@ -112,11 +106,14 @@ function UnsavedDialog({ req }: { req: Extract<DialogRequest, { kind: 'unsaved' 
         </ul>
       </div>
       <div className="dialog-actions">
-        <button onClick={() => done('cancel')}>{t('dialog.cancel')}</button>
-        <button data-answer="discard" onClick={() => done('discard')}>
+        <button type="button" onClick={() => done('cancel')}>
+          {t('dialog.cancel')}
+        </button>
+        <button type="button" data-answer="discard" onClick={() => done('discard')}>
           {t('unsaved.discard')}
         </button>
-        <button className="primary" autoFocus onClick={() => done('save')}>
+        {/* Saving loses nothing: the keyboard starts on it. */}
+        <button type="button" className="primary" autoFocus onClick={() => done('save')}>
           {t('unsaved.saveAll')}
         </button>
       </div>
@@ -124,156 +121,37 @@ function UnsavedDialog({ req }: { req: Extract<DialogRequest, { kind: 'unsaved' 
   );
 }
 
-let nextWorkspaceReqId = 0;
-
-interface RegisteredWorkspaceExtension {
-  pluginId: string;
-  handle: WorkspaceDialogExtensionHandle;
-}
-
-function WorkspaceDialogSectionInner({
-  sectionKey,
-  pluginId,
-  component: Section,
-  m,
-  workspaceId,
-  viewOnly,
-  onHandle,
-  onRelease,
-  onSubmit,
-  onCancel,
-}: {
-  sectionKey: string;
-  pluginId: string;
-  component: WorkspaceDialogSectionDef['component'];
-  m: string;
-  workspaceId?: string;
-  viewOnly: boolean;
-  onHandle(key: string, pluginId: string, handle: WorkspaceDialogExtensionHandle): void;
-  onRelease(key: string): void;
-  onSubmit(): void;
-  onCancel(): void;
-}) {
-  const onStateChange = useCallback(
-    (handle: WorkspaceDialogExtensionHandle) => onHandle(sectionKey, pluginId, handle),
-    [onHandle, sectionKey, pluginId],
-  );
-  // Release validity and commit hooks if this section unmounts (including when
-  // PluginBoundary catches a render crash and unmounts the faulting section).
-  useLayoutEffect(() => () => onRelease(sectionKey), [onRelease, sectionKey]);
-  return (
-    <Section m={m} workspaceId={workspaceId} viewOnly={viewOnly} onStateChange={onStateChange} onSubmit={onSubmit} onCancel={onCancel} />
-  );
-}
-
-function WorkspaceDialogSectionSlot({
-  sectionKey,
-  plugin,
-  section,
-  m,
-  workspaceId,
-  viewOnly,
-  onHandle,
-  onRelease,
-  onSubmit,
-  onCancel,
-}: {
-  sectionKey: string;
-  plugin: PluginDef;
-  section: WorkspaceDialogSectionDef;
-  m: string;
-  workspaceId?: string;
-  viewOnly: boolean;
-  onHandle(key: string, pluginId: string, handle: WorkspaceDialogExtensionHandle): void;
-  onRelease(key: string): void;
-  onSubmit(): void;
-  onCancel(): void;
-}) {
-  useLayoutEffect(() => () => onRelease(sectionKey), [onRelease, sectionKey]);
-  return (
-    <PluginBoundary plugin={t(plugin.title)} pluginId={plugin.id} compact>
-      <Suspense fallback={null}>
-        <WorkspaceDialogSectionInner
-          sectionKey={sectionKey}
-          pluginId={plugin.id}
-          component={section.component}
-          m={m}
-          workspaceId={workspaceId}
-          viewOnly={viewOnly}
-          onHandle={onHandle}
-          onRelease={onRelease}
-          onSubmit={onSubmit}
-          onCancel={onCancel}
-        />
-      </Suspense>
-    </PluginBoundary>
-  );
-}
-
-/** A new workspace's directory, name and plugin sections, or an existing
- * one's (req.edit), whose directory may be left empty. */
+/** A new workspace's directory, name and plugin sections, its machine too
+ * when the request offers a choice (req.pickMachine), or an existing one's
+ * (req.edit), whose directory may be left empty (its new terminals start in
+ * the focused pane's): a form the dialog submits (Enter in a field, Create
+ * or Save). */
 function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspace' }> }) {
-  // The machine: req.m, or one the user chooses among the connected ones
-  // when the request offers that (a new workspace from no machine's menu).
+  const edit = req.edit;
+  // The machine: req.m, or one the user chooses among the connected ones.
   const [m, setM] = useState(req.m);
   const machine = useStore((s) => s.machines[m]?.label ?? m);
+  const viewOnly = useStore((s) => s.viewOnly);
   const choices = useStore(
     useShallow((s) => (req.pickMachine ? s.order.filter((id) => !s.machines[id]?.code && s.machines[id]?.status === 'ready') : [])),
   );
-  const machineLabels = useStore(useShallow((s) => Object.fromEntries(choices.map((id) => [id, s.machines[id]?.label ?? id]))));
-  const viewOnly = useStore((s) => s.viewOnly);
-  const edit = !!req.edit;
+  const labels = useStore(useShallow((s) => Object.fromEntries(choices.map((id) => [id, s.machines[id]?.label ?? id]))));
   const [cwd, setCwd] = useState(req.cwd);
-  // The folder typed or chosen by the user, which another machine keeps.
-  const [cwdTouched, setCwdTouched] = useState(false);
+  // The folder was typed or chosen: another machine chosen keeps it.
+  const [touched, setTouched] = useState(false);
+  const [label, setLabel] = useState(edit?.name ?? '');
+  const sections = useWorkspaceSections(req);
   // The folders of earlier workspaces on the machine (state/recentDirs.ts).
   const [recentTick, setRecentTick] = useState(0);
   const recent = useMemo(() => recentDirs(m), [m, recentTick]);
-  const [label, setLabel] = useState(req.edit?.name ?? '');
-  const reqId = useMemo(() => ++nextWorkspaceReqId, [req]);
-  const reqIdRef = useRef(reqId);
-  reqIdRef.current = reqId;
-  const sections = useWorkspaceDialogSections();
-  const handlesRef = useRef(new Map<string, RegisteredWorkspaceExtension>());
-  const [extensionsValid, setExtensionsValid] = useState(true);
-
-  const syncExtensionsValid = useCallback(() => {
-    const prefix = `${reqIdRef.current}:`;
-    let ok = true;
-    for (const [k, entry] of handlesRef.current) {
-      if (!k.startsWith(prefix)) continue;
-      if (entry.handle.valid === false) {
-        ok = false;
-        break;
-      }
-    }
-    setExtensionsValid(ok);
-  }, []);
-
-  const handleExtensionState = useCallback(
-    (key: string, pluginId: string, handle: WorkspaceDialogExtensionHandle) => {
-      handlesRef.current.set(key, { pluginId, handle });
-      syncExtensionsValid();
-    },
-    [syncExtensionsValid],
-  );
-
-  const releaseExtensionState = useCallback(
-    (key: string) => {
-      if (!handlesRef.current.delete(key)) return;
-      syncExtensionsValid();
-    },
-    [syncExtensionsValid],
-  );
 
   // A request that replaces another one shown starts from its own state.
   useEffect(() => {
     setM(req.m);
     setCwd(req.cwd);
-    setCwdTouched(false);
+    setTouched(false);
     setLabel(req.edit?.name ?? '');
-    syncExtensionsValid();
-  }, [req, syncExtensionsValid]);
+  }, [req]);
   // What the machine says of the typed folder: the absolute path it
   // resolves to, or why it cannot be used; undefined while unknown.
   const checked = useFolderCheck(m, cwd);
@@ -288,44 +166,32 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
     closeDialog(req);
     req.resolve(v);
   };
-  const buildResult = (resolvedCwd: string): NewWorkspace => {
-    const out: NewWorkspace = { ...(req.pickMachine ? { m } : {}), cwd: resolvedCwd, label: label.trim() };
+  const result = (resolvedCwd: string): NewWorkspace => {
     // Offered first next time, on this machine (and the machine first, for a new one).
     if (resolvedCwd) rememberDir(m, resolvedCwd);
     if (!edit) rememberWorkspaceMachine(m);
-    const prefix = `${reqIdRef.current}:`;
-    const commits: Array<{ pluginId: string; commit: NonNullable<WorkspaceDialogExtensionHandle['commit']> }> = [];
-    for (const [k, entry] of handlesRef.current) {
-      if (k.startsWith(prefix) && typeof entry.handle.commit === 'function') {
-        commits.push({ pluginId: entry.pluginId, commit: entry.handle.commit });
-      }
-    }
-    if (commits.length) {
-      out.commitExtensions = async (targetM: string, workspaceId: string) => {
-        for (const { pluginId, commit } of commits) {
-          try {
-            await commit(targetM, workspaceId);
-          } catch (err) {
-            console.warn(`plugin ${pluginId}: workspaceDialogSections.commit`, err);
-            recordPluginError(pluginId, err, 'workspaceDialogSections.commit');
-          }
-        }
-      };
-    }
-    return out;
+    const commitExtensions = sections.commits();
+    return {
+      ...(req.pickMachine ? { m } : {}),
+      cwd: resolvedCwd,
+      label: label.trim(),
+      ...(commitExtensions ? { commitExtensions } : {}),
+    };
   };
+  // Create or Save says why it cannot act now; Enter in a field asks the same.
+  const why: DisabledReason | undefined = problem
+    ? { text: folderProblemText(problem) }
+    : !sections.valid
+      ? { text: t('editWorkspace.invalid') }
+      : undefined;
   const submit = async () => {
-    const prefix = `${reqIdRef.current}:`;
-    for (const [k, entry] of handlesRef.current) {
-      if (k.startsWith(prefix) && entry.handle.valid === false) return;
-    }
-    const path = typed;
+    if (why) return;
     // A workspace without a directory follows its focused pane.
-    if (!path) return done(buildResult(''));
+    if (!typed) return done(result(''));
     try {
-      done(buildResult(await resolveFolder(m, path)));
+      done(result(await resolveFolder(m, typed)));
     } catch (err) {
-      setFailed({ path, problem: problemOf(err) });
+      setFailed({ path: typed, problem: problemOf(err) });
     }
   };
 
@@ -333,23 +199,28 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
   submitRef.current = submit;
   const doneRef = useRef(done);
   doneRef.current = done;
-  const onExtensionSubmit = useCallback(() => void submitRef.current(), []);
-  const onExtensionCancel = useCallback(() => doneRef.current(undefined), []);
+  const onSectionSubmit = useCallback(() => void submitRef.current(), []);
+  const onSectionCancel = useCallback(() => doneRef.current(undefined), []);
 
   return (
-    <Frame title={t(edit ? 'editWorkspace.title' : 'newWorkspace.title', { machine })} onCancel={() => done(undefined)}>
+    <Frame
+      title={t(edit ? 'editWorkspace.title' : 'newWorkspace.title', { machine })}
+      onCancel={() => done(undefined)}
+      onSubmit={() => void submit()}
+      data-workspace-dialog={edit ? 'edit' : 'new'}
+    >
       <div className="dialog-body form">
         {choices.length > 1 && choices.includes(m) && (
           <label>
             <span>{t('newWorkspace.machine')}</span>
             <Select
               aria-label={t('newWorkspace.machine')}
-              items={choices.map((id) => ({ value: id, label: machineLabels[id] ?? id }))}
+              items={choices.map((id) => ({ value: id, label: labels[id] ?? id }))}
               value={m}
               onChange={(next) => {
                 if (next === m) return;
                 // The folder starts where it would on that machine, unless one was typed.
-                if (!cwdTouched && req.pickMachine) setCwd(req.pickMachine(next));
+                if (!touched && req.pickMachine) setCwd(req.pickMachine(next));
                 setFailed(undefined);
                 setM(next);
               }}
@@ -365,7 +236,7 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
             value={cwd}
             placeholder={t('editWorkspace.cwdPlaceholder')}
             onChange={(v) => {
-              setCwdTouched(true);
+              setTouched(true);
               setCwd(v);
             }}
             onEnter={() => void submit()}
@@ -384,44 +255,34 @@ function WorkspaceDialog({ req }: { req: Extract<DialogRequest, { kind: 'workspa
             value={label}
             placeholder={t('newWorkspace.labelPlaceholder')}
             onChange={(e) => setLabel(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && submit()}
           />
         </label>
-        {sections.map(({ plugin, section }) => {
-          const sectionKey = `${reqId}:${plugin.id}:${section.id}`;
-          return (
-            <WorkspaceDialogSectionSlot
-              key={sectionKey}
-              sectionKey={sectionKey}
-              plugin={plugin}
-              section={section}
-              m={m}
-              workspaceId={req.edit?.id}
-              viewOnly={viewOnly}
-              onHandle={handleExtensionState}
-              onRelease={releaseExtensionState}
-              onSubmit={onExtensionSubmit}
-              onCancel={onExtensionCancel}
-            />
-          );
-        })}
+        {sections.render({ m, workspaceId: edit?.id, viewOnly, onSubmit: onSectionSubmit, onCancel: onSectionCancel })}
         <div className="muted small">
           {t(edit ? 'editWorkspace.hint' : recent.length ? 'newWorkspace.hintRecent' : 'newWorkspace.hint')}
         </div>
       </div>
       <div className="dialog-actions">
-        <button onClick={() => done(undefined)}>{t('dialog.cancel')}</button>
-        <button className="primary" disabled={!!problem || !extensionsValid} onClick={submit}>
-          {t(edit ? 'editWorkspace.save' : 'newWorkspace.create')}
+        <button type="button" onClick={() => done(undefined)}>
+          {t('dialog.cancel')}
         </button>
+        <Tooltip disabledReason={why}>
+          <button type="submit" className="primary" {...disabledTriggerProps(why)}>
+            {t(edit ? 'editWorkspace.save' : 'newWorkspace.create')}
+          </button>
+        </Tooltip>
       </div>
     </Frame>
   );
 }
 
-/** Chooses entries of a directory of a machine to download: several can be
- * checked, directories entered and left; one download takes them all (the
- * hub zips directories and several entries). */
+/** Chooses entries of a directory of a machine to download: a checklist
+ * (the kit's List, always in its selection mode: Select All and the count
+ * in its bar, Shift for a range), directories entered and left; one
+ * download takes them all (the hub zips directories and several entries).
+ * The filter narrows what is shown and what Select All takes; what was
+ * checked before stays checked, and the foot says how many of the checked
+ * the filter hides, since Download takes them too. */
 function DownloadDialog({ req }: { req: Extract<DialogRequest, { kind: 'download' }> }) {
   const machine = useStore((s) => s.machines[req.m]?.label ?? req.m);
   const home = useStore((s) => s.machines[req.m]?.info?.home);
@@ -429,16 +290,19 @@ function DownloadDialog({ req }: { req: Extract<DialogRequest, { kind: 'download
   const folder = useFolder(req.m, dir);
   const list = folder.entries && folder;
   const error = folder.error ? t('download.listFailed', { dir, error: folder.error }) : '';
-  const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
   const [query, setQuery] = useState('');
-  // The entry checked or unchecked last, where a Shift-click's range starts.
-  const anchor = useRef<string>(undefined);
+  // The list's cursor and a Shift range's anchor.
+  const [cursor, setCursor] = useState<{ cursor?: string; anchor?: string }>({});
+  // A checklist: always choosing, no Done (Download ends it), Escape the dialog's.
+  const checking = useSelectionMode(true);
+  const mode = useMemo(() => ({ ...checking, fixed: true }), [checking]);
 
   // Another folder starts with nothing checked and no filter.
   useEffect(() => {
     setChecked(new Set());
     setQuery('');
-    anchor.current = undefined;
+    setCursor({});
   }, [dir, req.m]);
 
   const done = () => {
@@ -447,38 +311,39 @@ function DownloadDialog({ req }: { req: Extract<DialogRequest, { kind: 'download
   };
   const path = folder.path;
   const full = (name: string) => join(path.replace(/(.)\/$/, '$1'), name);
-  const entries = list?.entries ?? [];
+  const entries = useMemo(() => list?.entries ?? [], [list]);
   // The entries the filter shows, with the characters it matched.
-  const shown = entries.flatMap((e) => {
-    const m = match(query, e.name);
-    return m ? [{ e, ranges: m.ranges }] : [];
-  });
-  /** Checks or unchecks an entry; with Shift, every entry shown from the
-   * one checked or unchecked last, alike. */
-  const toggle = (name: string, shift = false) =>
-    setChecked((c) => {
-      const next = new Set(c);
-      const on = !c.has(name);
-      const names = shown.map((x) => x.e.name);
-      const from = shift && anchor.current && names.includes(anchor.current) ? anchor.current : name;
-      for (const n of rangeOf(names, from, name)) {
-        if (on) next.add(n);
-        else next.delete(n);
-      }
-      anchor.current = name;
-      return next;
-    });
-  const all = shown.length > 0 && shown.every((x) => checked.has(x.e.name));
-  const some = shown.some((x) => checked.has(x.e.name));
-  const setShown = (on: boolean) =>
-    setChecked((c) => {
-      const next = new Set(c);
-      for (const x of shown) {
-        if (on) next.add(x.e.name);
-        else next.delete(x.e.name);
-      }
-      return next;
-    });
+  const shown = useMemo(
+    () =>
+      entries.flatMap((e) => {
+        const m = match(query, e.name);
+        return m ? [{ e, ranges: m.ranges }] : [];
+      }),
+    [entries, query],
+  );
+  // The list's selection is what is checked among the entries shown; what
+  // the filter hides stays checked.
+  const store: SelectionStore = useMemo(() => {
+    const names = new Set(shown.map((x) => x.e.name));
+    const inView = (n: string | undefined) => (n !== undefined && names.has(n) ? n : undefined);
+    return {
+      value: {
+        selection: shown.map((x) => x.e.name).filter((n) => checked.has(n)),
+        cursor: inView(cursor.cursor),
+        anchor: inView(cursor.anchor),
+      },
+      set: (next) => {
+        setCursor({ cursor: next.cursor, anchor: next.anchor });
+        setChecked((prev) => new Set([...[...prev].filter((n) => !names.has(n)), ...next.selection]));
+      },
+    };
+  }, [shown, checked, cursor]);
+  const hidden = [...checked].filter((n) => !shown.some((x) => x.e.name === n)).length;
+  const enter = (name: string) => {
+    const e = entries.find((x) => x.name === name);
+    if (e?.is_dir) setDir(full(e.name));
+  };
+  const why: DisabledReason | undefined = checked.size === 0 ? { text: t('download.pickFirst') } : undefined;
   const download = () => {
     if (checked.size === 0) return;
     startDownload(
@@ -511,79 +376,62 @@ function DownloadDialog({ req }: { req: Extract<DialogRequest, { kind: 'download
         )}
         <div
           className="download-list"
-          role="listbox"
-          aria-multiselectable="true"
-          aria-label={path}
-          onKeyDown={(e) => {
-            const row = (e.target as HTMLElement).closest<HTMLElement>('[data-dir]');
+          onKeyDownCapture={(e) => {
+            // Up a folder, or into the one the keyboard is on (⌘↑ ⌘↓ on
+            // macOS, Alt elsewhere; Backspace outside the filter).
             const k = folderKey(e.nativeEvent);
+            const row = (e.target as HTMLElement).closest<HTMLElement>('[data-sel-id]');
             if (k === 'up') setDir(parentOf(path));
-            else if (k === 'into' && row?.dataset.dir) setDir(full(row.dataset.dir));
+            else if (k === 'into' && row) enter(row.dataset.selId ?? '');
             else return;
             e.preventDefault();
+            e.stopPropagation();
           }}
         >
-          {shown.length > 0 && (
-            <label className="download-row download-all">
-              <input
-                type="checkbox"
-                checked={all}
-                ref={(el) => {
-                  if (el) el.indeterminate = some && !all;
-                }}
-                onChange={() => setShown(!all)}
-              />
-              <span>{t(query ? 'download.selectShown' : 'download.selectAll')}</span>
-            </label>
-          )}
-          {shown.map(({ e, ranges }) => (
-            <div
-              key={e.name}
-              role="option"
-              aria-selected={checked.has(e.name)}
-              className={`download-row ${checked.has(e.name) ? 'sel' : ''}`}
-              title={e.name}
-              data-dir={e.is_dir ? e.name : undefined}
-              onDoubleClick={() => e.is_dir && setDir(full(e.name))}
-            >
-              <input
-                type="checkbox"
-                checked={checked.has(e.name)}
-                aria-label={e.name}
-                // React reports a checkbox's change from its click, which knows Shift.
-                onChange={(ev) => toggle(e.name, (ev.nativeEvent as MouseEvent).shiftKey)}
-              />
-              {e.is_dir ? <Folder /> : <File />}
-              {e.is_dir ? (
-                <button className="link download-name ellipsis" onClick={() => setDir(full(e.name))}>
-                  <Highlight text={e.name} ranges={ranges} />
-                </button>
-              ) : (
-                <span className="download-name ellipsis" onClick={(ev) => toggle(e.name, ev.shiftKey)}>
-                  <Highlight text={e.name} ranges={ranges} />
-                </span>
-              )}
-              <span className="muted small">{e.is_dir ? '' : formatSize(e.size)}</span>
-            </div>
-          ))}
-          {!list && !error && <div className="muted small">{t('download.loading')}</div>}
-          {list && entries.length === 0 && <div className="muted small">{t('download.empty')}</div>}
-          {entries.length > 0 && shown.length === 0 && <div className="muted small">{t('download.noMatch')}</div>}
-          {error && <div className="error small">{error}</div>}
+          <List<(typeof shown)[number]>
+            label={path}
+            items={shown}
+            getKey={(x) => x.e.name}
+            textValue={(x) => x.e.name}
+            multiple
+            selection={store}
+            selectionMode={mode}
+            loading={!list && !error}
+            error={error || undefined}
+            empty={entries.length > 0 ? t('download.noMatch') : list ? t('download.empty') : undefined}
+            onAction={(name) => enter(name)}
+            renderRow={({ e, ranges }) => (
+              <span className="download-row" data-dir={e.is_dir ? e.name : undefined}>
+                {e.is_dir ? <Folder aria-hidden /> : <File aria-hidden />}
+                {e.is_dir ? (
+                  <button type="button" className="link download-name" tabIndex={-1} onClick={() => setDir(full(e.name))}>
+                    <Highlight text={e.name} ranges={ranges} />
+                  </button>
+                ) : (
+                  <span className="download-name">
+                    <Highlight text={e.name} ranges={ranges} />
+                  </span>
+                )}
+                <span className="muted small">{e.is_dir ? '' : formatSize(e.size)}</span>
+              </span>
+            )}
+          />
         </div>
         <div className="muted small">{t('download.hint')}</div>
       </div>
       <div className="dialog-actions">
-        <span className="muted small spacer">{checked.size > 0 && t('download.selected', { n: checked.size })}</span>
-        {checked.size > 0 && (
-          <button type="button" className="ghost" onClick={() => setChecked(new Set())}>
-            {t('download.clear')}
-          </button>
-        )}
-        <button onClick={done}>{t('dialog.cancel')}</button>
-        <button className="primary" disabled={checked.size === 0} onClick={download}>
-          {t('download.button')}
+        <span className="muted small spacer" data-download-count="">
+          {checked.size > 0 &&
+            (hidden > 0 ? t('download.selectedHidden', { n: checked.size, hidden }) : t('download.selected', { n: checked.size }))}
+        </span>
+        <button type="button" onClick={done}>
+          {t('dialog.cancel')}
         </button>
+        <Tooltip disabledReason={why}>
+          <button type="button" className="primary" onClick={download} {...disabledTriggerProps(why)}>
+            {t('download.button')}
+          </button>
+        </Tooltip>
       </div>
     </Frame>
   );
@@ -634,8 +482,14 @@ function SaveAsDialog({ req }: { req: Extract<DialogRequest, { kind: 'saveAs' }>
     closeDialog(req);
     req.resolve(path);
   };
+  // Save says why it cannot save now; Enter in a field asks the same.
+  const why: DisabledReason | undefined = !nameOk
+    ? { text: trimmed ? t('saveAs.badName') : t('saveAs.nameFirst') }
+    : check?.problem
+      ? { text: folderProblemText(check.problem) }
+      : undefined;
   const submit = async () => {
-    if (!nameOk) return;
+    if (why) return;
     try {
       done(join(await resolveFolder(req.m, typed || '~'), trimmed));
     } catch (err) {
@@ -644,23 +498,17 @@ function SaveAsDialog({ req }: { req: Extract<DialogRequest, { kind: 'saveAs' }>
   };
 
   return (
-    <Frame title={t('saveAs.title', { machine })} onCancel={() => done(undefined)}>
+    <Frame title={t('saveAs.title', { machine })} onCancel={() => done(undefined)} onSubmit={() => void submit()}>
       <div className="dialog-body form" data-form="save-as">
         <label>
           <span>{t('saveAs.name')}</span>
-          <input
-            ref={nameRef}
-            spellCheck={false}
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && void submit()}
-          />
+          <input ref={nameRef} spellCheck={false} value={name} onChange={(e) => setName(e.target.value)} />
         </label>
         {trimmed && !nameOk && <div className="error small">{t('saveAs.badName')}</div>}
         {nameOk && there && <div className="muted small">{t('saveAs.there', { name: trimmed })}</div>}
         <label>
           <span>{t('saveAs.folder')}</span>
-          <PathInput m={req.m} value={dirText} onChange={setDirText} onEnter={() => void submit()} />
+          <PathInput m={req.m} value={dirText} onChange={setDirText} />
         </label>
         <FolderCheckNote check={check} typed={dirText} />
         <div className="save-as-browser">
@@ -686,11 +534,10 @@ function SaveAsDialog({ req }: { req: Extract<DialogRequest, { kind: 'saveAs' }>
                 aria-selected={!e.is_dir && e.name === trimmed}
                 className={`save-as-row${e.is_dir ? '' : ' file'}`}
                 data-dir={e.is_dir ? e.name : undefined}
-                title={e.name}
                 onClick={() => (e.is_dir ? go(join(folder.path, e.name)) : setName(e.name))}
               >
                 <FileIcon name={e.name} kind={e.is_dir ? 'dir' : 'file'} />
-                <span className="ellipsis">{e.name}</span>
+                <Truncate text={e.name} />
               </button>
             ))}
             {!folder.entries && !folder.error && <div className="muted small pad">{t('saveAs.loading')}</div>}
@@ -700,10 +547,14 @@ function SaveAsDialog({ req }: { req: Extract<DialogRequest, { kind: 'saveAs' }>
         </div>
       </div>
       <div className="dialog-actions">
-        <button onClick={() => done(undefined)}>{t('dialog.cancel')}</button>
-        <button className="primary" disabled={!nameOk || !!check?.problem} onClick={() => void submit()}>
-          {t('saveAs.save')}
+        <button type="button" onClick={() => done(undefined)}>
+          {t('dialog.cancel')}
         </button>
+        <Tooltip disabledReason={why}>
+          <button type="submit" className="primary" {...disabledTriggerProps(why)}>
+            {t('saveAs.save')}
+          </button>
+        </Tooltip>
       </div>
     </Frame>
   );

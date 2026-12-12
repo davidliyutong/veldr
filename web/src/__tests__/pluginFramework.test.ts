@@ -102,10 +102,28 @@ describe('the plugin framework', () => {
     silenceConsole('error');
     await render(createElement(PluginBoundary, { plugin: 'Flaky', compact: true, children: createElement(Broken) }));
     const b = host.querySelector<HTMLButtonElement>('.plugin-error-item')!;
-    expect(b.title).toContain('kaput');
+    expect(b.getAttribute('aria-label')).toContain('kaput');
     broken = false;
     await act(async () => b.click());
     expect(host.querySelector('.fine')).not.toBeNull();
+  });
+
+  it('says once in a toast that a plugin’s small items failed, its Try Again trying them all', async () => {
+    silenceConsole('error');
+    useStore.setState({ toasts: [] });
+    const item = () =>
+      createElement(PluginBoundary, { plugin: 'Toasty', pluginId: 'toasty', compact: true, children: createElement(Broken) });
+    broken = true;
+    await render(createElement('div', null, item(), item()));
+    expect(host.querySelectorAll('.plugin-error-item')).toHaveLength(2);
+    const toasts = useStore.getState().toasts;
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]).toMatchObject({ kind: 'error', msg: t('plugins.crashedShort', { plugin: 'Toasty', error: 'kaput' }) });
+    broken = false;
+    await act(async () => toasts[0].action!.run());
+    expect(host.querySelectorAll('.plugin-error-item')).toHaveLength(0);
+    expect(host.querySelectorAll('.fine')).toHaveLength(2);
+    useStore.setState({ toasts: [] });
   });
 
   it('switches program windows for every machine without a value of its own, and says so', async () => {

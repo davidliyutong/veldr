@@ -6,6 +6,8 @@ import type { ReactNode } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { t } from '../i18n';
 import { useMinuteClock } from '../lib/scheduler';
+import type { DisabledReason } from './disabled';
+import { IconButton } from './IconButton';
 import { ago } from './time';
 import type { ActionState } from './useAsyncAction';
 
@@ -14,7 +16,7 @@ export function RefreshButton({
   onRefresh,
   updatedAt,
   note,
-  disabled,
+  disabledReason,
   label,
 }: {
   state: ActionState;
@@ -23,7 +25,8 @@ export function RefreshButton({
   updatedAt?: number;
   /** What the last refresh found that refreshing cannot change. */
   note?: ReactNode;
-  disabled?: boolean;
+  /** Why it cannot refresh now (it cannot while a refresh runs). */
+  disabledReason?: DisabledReason;
   label?: string;
 }) {
   const when = state.doneAt ?? updatedAt;
@@ -32,17 +35,13 @@ export function RefreshButton({
   const text = label ?? t('ui.refresh');
   return (
     <span className="ui-refresh">
-      <button
-        type="button"
-        className="icon sm"
-        title={text}
-        aria-label={text}
-        aria-busy={state.busy}
-        disabled={disabled || state.busy}
-        onClick={onRefresh}
-      >
-        <RefreshCw className={state.busy ? 'spin' : undefined} />
-      </button>
+      <IconButton
+        icon={<RefreshCw className={state.busy ? 'spin' : undefined} aria-hidden />}
+        label={text}
+        busy={state.busy}
+        disabledReason={disabledReason ?? (state.busy ? 'running' : undefined)}
+        onPress={() => onRefresh()}
+      />
       <span className={`ui-refresh-status small ${state.error ? 'error' : 'muted'}`} role="status">
         {state.busy
           ? t('ui.refreshing')

@@ -284,6 +284,22 @@
       "gestures": true
     },
     {
+      "id": "app.undo",
+      "section": "app",
+      "when": "editor"
+    },
+    {
+      "id": "app.undoHistory",
+      "section": "app",
+      "when": "terminal"
+    },
+    {
+      "id": "app.keyHints",
+      "section": "app",
+      "when": "always",
+      "gestures": true
+    },
+    {
       "id": "workspace.switch",
       "section": "workspace",
       "when": "terminal"
@@ -559,6 +575,11 @@
       "when": "terminal"
     },
     {
+      "id": "view.toggleDock",
+      "section": "view",
+      "when": "terminal"
+    },
+    {
       "id": "view.panel.next",
       "section": "view",
       "when": "terminal"
@@ -624,6 +645,16 @@
       "when": "terminal"
     },
     {
+      "id": "transfers.show",
+      "section": "view",
+      "when": "terminal"
+    },
+    {
+      "id": "view.panel.basket",
+      "section": "view",
+      "when": "terminal"
+    },
+    {
       "id": "browser.forwards",
       "section": "view",
       "when": "terminal"
@@ -659,20 +690,87 @@
       "when": "terminal"
     },
     {
-      "id": "git.graph",
+      "id": "code.reload",
       "section": "code",
+      "when": "terminal"
+    },
+    {
+      "id": "code.stop",
+      "section": "code",
+      "when": "terminal"
+    },
+    {
+      "id": "git.graph",
+      "section": "git",
+      "when": "terminal"
+    },
+    {
+      "id": "git.branch.create",
+      "section": "git",
+      "when": "terminal"
+    },
+    {
+      "id": "git.branch.createNoCheckout",
+      "section": "git",
+      "when": "terminal"
+    },
+    {
+      "id": "git.branch.rename",
+      "section": "git",
+      "when": "terminal"
+    },
+    {
+      "id": "git.tag.create",
+      "section": "git",
+      "when": "terminal"
+    },
+    {
+      "id": "git.stash.push",
+      "section": "git",
+      "when": "terminal"
+    },
+    {
+      "id": "git.stash.pushTracked",
+      "section": "git",
+      "when": "terminal"
+    },
+    {
+      "id": "agent.handTo",
+      "section": "agent",
+      "when": "terminal"
+    },
+    {
+      "id": "basket.add",
+      "section": "agent",
+      "when": "terminal"
+    },
+    {
+      "id": "basket.handTo",
+      "section": "agent",
+      "when": "terminal"
+    },
+    {
+      "id": "basket.clear",
+      "section": "agent",
       "when": "terminal"
     }
   ],
   "i18n": [
+    "command.agent.handTo",
     "command.agents.preview.cycle",
     "command.ai.pushToTalk",
     "command.app.addMachine",
     "command.app.agentAttention",
     "command.app.commandPalette",
     "command.app.fullDiskAccess",
+    "command.app.keyHints",
     "command.app.keyboardShortcuts",
     "command.app.settings",
+    "command.app.undo",
+    "command.app.undoHistory",
+    "command.basket.add",
+    "command.basket.clear",
+    "command.basket.handTo",
     "command.browser.focusAddress",
     "command.browser.forwards",
     "command.browser.open",
@@ -681,11 +779,19 @@
     "command.code.diff",
     "command.code.gitGraph",
     "command.code.open",
+    "command.code.reload",
+    "command.code.stop",
     "command.databases.open",
     "command.find.next",
     "command.find.open",
     "command.find.previous",
+    "command.git.branch.create",
+    "command.git.branch.createNoCheckout",
+    "command.git.branch.rename",
     "command.git.graph",
+    "command.git.stash.push",
+    "command.git.stash.pushTracked",
+    "command.git.tag.create",
     "command.pane.actions",
     "command.pane.back",
     "command.pane.close",
@@ -702,9 +808,11 @@
     "command.pane.splitRight",
     "command.pane.undoClose",
     "command.pane.zoom",
+    "command.section.agent",
     "command.section.app",
     "command.section.code",
     "command.section.find",
+    "command.section.git",
     "command.section.pane",
     "command.section.tab",
     "command.section.view",
@@ -730,6 +838,8 @@
     "command.tab.select9",
     "command.tab.unmute",
     "command.tab.unpin",
+    "command.transfers.show",
+    "command.view.panel.basket",
     "command.view.panel.collab",
     "command.view.panel.files",
     "command.view.panel.git",
@@ -740,6 +850,7 @@
     "command.view.panel.usage",
     "command.view.panel.vault",
     "command.view.panel.whiteboard",
+    "command.view.toggleDock",
     "command.view.togglePanel",
     "command.view.toggleSidebar",
     "command.view.zoomIn",
@@ -782,10 +893,21 @@
     "settings.appearance.colorTheme.teal",
     "settings.appearance.colorTheme.violet",
     "settings.appearance.colorTheme.vscode",
+    "settings.appearance.contrast",
+    "settings.appearance.contrast.high",
+    "settings.appearance.contrast.standard",
+    "settings.appearance.contrast.system",
+    "settings.appearance.density",
+    "settings.appearance.density.comfortable",
+    "settings.appearance.density.compact",
     "settings.appearance.language",
     "settings.appearance.language.auto",
     "settings.appearance.language.en",
     "settings.appearance.language.zh-CN",
+    "settings.appearance.motion",
+    "settings.appearance.motion.full",
+    "settings.appearance.motion.reduced",
+    "settings.appearance.motion.system",
     "settings.appearance.theme",
     "settings.appearance.theme.dark",
     "settings.appearance.theme.light",
@@ -793,6 +915,7 @@
     "settings.appearance.uiCjkFontFamily",
     "settings.appearance.uiFontFamily",
     "settings.appearance.uiFontSize",
+    "settings.appearance.wheelSteps",
     "settings.browser.forwardIdle",
     "settings.browser.openLinks",
     "settings.browser.openLinks.all",
@@ -1138,6 +1261,16 @@
         "when": "always"
       },
       {
+        "key": "ctrl+z",
+        "command": "app.undo",
+        "when": "editor"
+      },
+      {
+        "key": "ctrl",
+        "command": "app.keyHints",
+        "when": "always"
+      },
+      {
         "key": "ctrl+shift+k",
         "command": "workspace.switch",
         "when": "terminal"
@@ -1303,6 +1436,11 @@
         "when": "terminal"
       },
       {
+        "key": "ctrl+shift+j",
+        "command": "view.toggleDock",
+        "when": "terminal"
+      },
+      {
         "key": "ctrl+shift+e",
         "command": "view.panel.files",
         "when": "terminal"
@@ -1341,11 +1479,6 @@
         "key": "ctrl+shift+f",
         "command": "find.open",
         "when": "terminal"
-      },
-      {
-        "key": "ctrl+shift+j",
-        "command": "code.open",
-        "when": "terminal"
       }
     ],
     "mac": [
@@ -1372,6 +1505,16 @@
       {
         "key": "alt",
         "command": "ai.pushToTalk",
+        "when": "always"
+      },
+      {
+        "key": "cmd+z",
+        "command": "app.undo",
+        "when": "editor"
+      },
+      {
+        "key": "cmd",
+        "command": "app.keyHints",
         "when": "always"
       },
       {
@@ -1550,6 +1693,11 @@
         "when": "terminal"
       },
       {
+        "key": "cmd+j",
+        "command": "view.toggleDock",
+        "when": "terminal"
+      },
+      {
         "key": "cmd+shift+e",
         "command": "view.panel.files",
         "when": "terminal"
@@ -1598,11 +1746,6 @@
         "key": "cmd+shift+g",
         "command": "find.previous",
         "when": "terminal"
-      },
-      {
-        "key": "cmd+j",
-        "command": "code.open",
-        "when": "terminal"
       }
     ],
     "windows": [
@@ -1629,6 +1772,16 @@
       {
         "key": "alt",
         "command": "ai.pushToTalk",
+        "when": "always"
+      },
+      {
+        "key": "ctrl+z",
+        "command": "app.undo",
+        "when": "editor"
+      },
+      {
+        "key": "ctrl",
+        "command": "app.keyHints",
         "when": "always"
       },
       {
@@ -1787,6 +1940,11 @@
         "when": "terminal"
       },
       {
+        "key": "ctrl+shift+j",
+        "command": "view.toggleDock",
+        "when": "terminal"
+      },
+      {
         "key": "ctrl+shift+e",
         "command": "view.panel.files",
         "when": "terminal"
@@ -1824,11 +1982,6 @@
       {
         "key": "ctrl+shift+f",
         "command": "find.open",
-        "when": "terminal"
-      },
-      {
-        "key": "ctrl+shift+j",
-        "command": "code.open",
         "when": "terminal"
       }
     ]
@@ -1936,6 +2089,9 @@
     }
   },
   "settingHints": {
+    "ai.commit.language": {
+      "growing": true
+    },
     "ai.commit.maxDiffKiB": {
       "advanced": true
     },
@@ -1945,8 +2101,21 @@
     "ai.complete.debounceMs": {
       "advanced": true
     },
+    "ai.translate.defaultLanguage": {
+      "growing": true
+    },
+    "appearance.colorTheme": {
+      "growing": true
+    },
     "appearance.language": {
-      "effect": "reload"
+      "effect": "reload",
+      "growing": true
+    },
+    "appearance.uiCjkFontFamily": {
+      "growing": true
+    },
+    "appearance.uiFontFamily": {
+      "growing": true
     },
     "chat.handoffMaxKB": {
       "advanced": true
@@ -1987,7 +2156,7 @@
     "chat.permissionMode": {
       "effect": "newChats",
       "vocab": "chat.mode",
-      "control": "select",
+      "growing": true,
       "optionRequires": {
         "full": [
           {
@@ -2006,7 +2175,7 @@
         "id": "agy"
       },
       "vocab": "chat.mode",
-      "control": "select",
+      "growing": true,
       "inheritsFrom": "chat.permissionMode",
       "optionRequires": {
         "full": [
@@ -2026,7 +2195,7 @@
         "id": "claude"
       },
       "vocab": "chat.mode",
-      "control": "select",
+      "growing": true,
       "inheritsFrom": "chat.permissionMode",
       "optionRequires": {
         "full": [
@@ -2046,7 +2215,7 @@
         "id": "codex"
       },
       "vocab": "chat.mode",
-      "control": "select",
+      "growing": true,
       "inheritsFrom": "chat.permissionMode",
       "optionRequires": {
         "full": [
@@ -2066,7 +2235,7 @@
         "id": "grok"
       },
       "vocab": "chat.mode",
-      "control": "select",
+      "growing": true,
       "inheritsFrom": "chat.permissionMode",
       "optionRequires": {
         "full": [
@@ -2086,7 +2255,7 @@
         "id": "kimi"
       },
       "vocab": "chat.mode",
-      "control": "select",
+      "growing": true,
       "inheritsFrom": "chat.permissionMode",
       "optionRequires": {
         "full": [
@@ -2227,35 +2396,70 @@
       "effect": "reconnect",
       "advanced": true
     },
+    "purpose.ai.commit": {
+      "growing": true
+    },
+    "purpose.ai.complete": {
+      "growing": true
+    },
+    "purpose.ai.explain": {
+      "growing": true
+    },
+    "purpose.ai.polish": {
+      "growing": true
+    },
+    "purpose.ai.review": {
+      "growing": true
+    },
+    "purpose.ai.speech": {
+      "growing": true
+    },
+    "purpose.ai.translate": {
+      "growing": true
+    },
     "purpose.chat.agy": {
       "entity": {
         "kind": "agent",
         "id": "agy"
-      }
+      },
+      "growing": true
     },
     "purpose.chat.claude": {
       "entity": {
         "kind": "agent",
         "id": "claude"
-      }
+      },
+      "growing": true
     },
     "purpose.chat.codex": {
       "entity": {
         "kind": "agent",
         "id": "codex"
-      }
+      },
+      "growing": true
     },
     "purpose.chat.grok": {
       "entity": {
         "kind": "agent",
         "id": "grok"
-      }
+      },
+      "growing": true
     },
     "purpose.chat.kimi": {
       "entity": {
         "kind": "agent",
         "id": "kimi"
-      }
+      },
+      "growing": true
+    },
+    "terminal.cjkFontFamily": {
+      "growing": true
+    },
+    "terminal.colorScheme.dark": {
+      "growing": true
+    },
+    "terminal.colorScheme.light": {
+      "growing": true
     },
     "terminal.cursorWidth": {
       "requires": [
@@ -2267,6 +2471,9 @@
           ]
         }
       ]
+    },
+    "terminal.fontFamily": {
+      "growing": true
     },
     "usage.antigravityCli": {
       "requires": [
@@ -2388,7 +2595,8 @@
             true
           ]
         }
-      ]
+      ],
+      "growing": true
     },
     "usage.statusBarWindow": {
       "requires": [
@@ -2402,6 +2610,9 @@
     },
     "vault.runTimeout": {
       "atMost": "vault.runMaxTimeout"
+    },
+    "window.material": {
+      "growing": true
     },
     "window.opacity": {
       "requires": [
@@ -2428,11 +2639,15 @@
     "ai.speech.autoPolish": "ui",
     "ai.translate.defaultLanguage": "ui",
     "appearance.colorTheme": "ui",
+    "appearance.contrast": "ui",
+    "appearance.density": "ui",
     "appearance.language": "ui",
+    "appearance.motion": "ui",
     "appearance.theme": "ui",
     "appearance.uiCjkFontFamily": "ui",
     "appearance.uiFontFamily": "ui",
     "appearance.uiFontSize": "ui",
+    "appearance.wheelSteps": "ui",
     "browser.forwardIdle": "backend",
     "browser.openLinks": "ui",
     "chat.allowFullAccess": "backend",
@@ -2630,11 +2845,15 @@
     "ai.speech.autoPolish": false,
     "ai.translate.defaultLanguage": "",
     "appearance.colorTheme": "blue",
+    "appearance.contrast": "system",
+    "appearance.density": "compact",
     "appearance.language": "auto",
+    "appearance.motion": "system",
     "appearance.theme": "system",
     "appearance.uiCjkFontFamily": "",
     "appearance.uiFontFamily": "",
     "appearance.uiFontSize": 13,
+    "appearance.wheelSteps": true,
     "browser.forwardIdle": 30,
     "browser.openLinks": "loopback",
     "chat.allowFullAccess": false,

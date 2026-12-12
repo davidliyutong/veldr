@@ -11,6 +11,7 @@ import { useStore } from '../state/store';
 import { gitApi } from '../plugins/git/api';
 import { aiPlugin } from '../plugins/ai';
 import { BatchReviewButton, loadBatchBlobPair } from '../plugins/ai/BatchReview';
+import { useOverlay } from '../ui/overlay';
 import {
   CARD_ORDINAL,
   cachedBadge,
@@ -28,7 +29,7 @@ import {
 } from '../plugins/ai/DiffReview';
 import { MAX_DIFF_BYTES, MAX_DIFF_LINE_LENGTH } from '../plugins/files/quickDiff';
 import { computeRawLineChanges, extractReviewHunks, hunkKey, type ReviewHunk } from '../plugins/ai/hunks';
-import { aiApi, type ReviewRunResponse } from '../plugins/ai/api';
+import { aiApi, notReadyTitle, type ReviewRunResponse } from '../plugins/ai/api';
 import {
   diffReview,
   IDLE_MS,
@@ -43,6 +44,7 @@ import {
 import { useAi } from '../plugins/ai/state';
 import { useProviders } from '../ai/providers';
 import { teardown } from './teardown';
+import { tooltipText } from './tooltipText';
 import { withPlugins } from './fixtures';
 import { useDialog } from '../dialog';
 import { t } from '../i18n';
@@ -564,15 +566,17 @@ describe('review cache visibility', () => {
     await render();
     const btn = () => host.querySelector('.ai-review-cache-btn') as HTMLButtonElement;
     await waitUntil(() => expect(btn().textContent).toBe('Cached 3'));
-    expect(btn().disabled).toBe(false);
-    expect(btn().title).toContain('3 cached explanations for this file');
+    expect(btn().getAttribute('aria-disabled')).toBeNull();
+    expect(tooltipText(btn())).toContain('3 cached explanations for this file');
 
     // Clearing asks first, naming how many go.
     await act(async () => btn().click());
     await confirmShown(t('ai.review.clearFileBody', { n: 3 }));
     await waitUntil(() => expect(btn().textContent).toBe('Cached 0'));
     expect(deletes).toEqual([{ scope: 'file', machine: 'local', repo: '/repo', path: 'src/a.ts' }]);
-    expect(btn().disabled).toBe(true);
+    // Nothing left to clear: it says so, as its reason.
+    expect(btn().getAttribute('aria-disabled')).toBe('true');
+    expect(tooltipText(btn())).toBe(t('ai.review.cacheNone'));
     expect(toast).toHaveBeenCalledWith('Cleared 3 cached explanations.');
     expect(f.zones.size).toBe(0);
 
@@ -583,7 +587,11 @@ describe('review cache visibility', () => {
     root = createRoot(host);
     await render();
     await waitUntil(() => expect(btn().textContent).toBe('Cached 2'));
-    expect(btn().disabled).toBe(true);
+    expect(btn().getAttribute('aria-disabled')).toBe('true');
+    expect(tooltipText(btn())).toContain(t('ui.disabled.viewOnly'));
+    // A click does nothing: no question to clear.
+    await act(async () => btn().click());
+    expect(document.querySelector('.modal')).toBeNull();
   });
 
   it('shows and clears the cached explanations of a batch’s files', async () => {
@@ -714,7 +722,7 @@ describe('reviews in the background', () => {
   it('goes on while its pane is away and shows in a newly opened pane of the same diff', async () => {
     const pending = hub();
     await mount('p1');
-    await waitUntil(() => expect(reviewButton().disabled).toBe(false));
+    await waitUntil(() => expect(reviewButton().getAttribute('aria-disabled')).toBeNull());
     await act(async () => reviewButton().click());
     await waitUntil(() => expect(pending).toHaveLength(1));
     expect(pending[0]!.body.scope).toBe('file');
@@ -737,7 +745,7 @@ describe('reviews in the background', () => {
   it('shows a review still running when its pane comes back, and Cancel stops it', async () => {
     const pending = hub();
     await mount('p1');
-    await waitUntil(() => expect(reviewButton().disabled).toBe(false));
+    await waitUntil(() => expect(reviewButton().getAttribute('aria-disabled')).toBeNull());
     await act(async () => reviewButton().click());
     await waitUntil(() => expect(pending).toHaveLength(1));
     await remount();
@@ -901,6 +909,43 @@ describe('hunk header rows', () => {
     expect([headerAfterLine(added!), added!.anchorLine]).toEqual([1, 3]);
   });
 
+  it('says why Review File cannot act: no change to explain, or the purpose cannot run', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(filesResponse([]));
+    const same = { left: 'a\nb\n', right: 'a\nb\n' };
+    const f = fakeDiffEditor(same);
+    const draw = () =>
+      act(async () =>
+        root.render(
+          createElement(
+            Fragment,
+            null,
+            createElement(DiffToolbarReview, { ctx: ctxOf(f, same) }),
+            createElement(DiffHunkOverlay, { ctx: ctxOf(f, same) }),
+          ),
+        ),
+      );
+    await draw();
+    const reviewFile = () => host.querySelector('.ai-diff-review-btn') as HTMLButtonElement;
+    await waitUntil(() => expect(tooltipText(reviewFile())).toBe(t('ai.review.noChanges')));
+    expect(reviewFile().getAttribute('aria-disabled')).toBe('true');
+    // Focusable, so the reason can be read; a click starts nothing.
+    expect(reviewFile().disabled).toBe(false);
+    const fetched = vi.mocked(globalThis.fetch).mock.calls.length;
+    await act(async () => reviewFile().click());
+    expect(vi.mocked(globalThis.fetch).mock.calls.length).toBe(fetched);
+    // A purpose that cannot run and is not fixed in the settings says why.
+    await act(async () =>
+      useAi.setState({
+        status: {
+          ...status,
+          tasks: { ...status.tasks, review: { ready: false, provider: 'openai', model: '', reason: 'provider_unreachable', cloud: true } },
+        } as never,
+      }),
+    );
+    expect(reviewFile().getAttribute('aria-disabled')).toBe('true');
+    expect(tooltipText(reviewFile())).toBe(notReadyTitle('review', 'provider_unreachable'));
+  });
+
   it('shows no rows where the review is not set up', async () => {
     useAi.setState({
       status: {
@@ -922,7 +967,7 @@ describe('hunk header rows', () => {
     );
     // Review File offers to set it up once the hunks are known.
     const reviewFile = () => host.querySelector('.ai-diff-review-btn') as HTMLButtonElement;
-    await waitUntil(() => expect(reviewFile().disabled).toBe(false));
+    await waitUntil(() => expect(reviewFile().getAttribute('aria-disabled')).toBeNull());
     expect(f.heads.size).toBe(0);
   });
 
@@ -969,15 +1014,23 @@ describe('the batch review drawer', () => {
     await act(async () => button().click());
     await waitUntil(() => expect(dialog()).not.toBeNull());
 
-    // A menu the keyboard is in takes its Escape: the drawer stays.
-    const menu = document.createElement('div');
-    menu.className = 'context-menu';
-    const item = document.createElement('button');
-    menu.appendChild(item);
-    document.body.appendChild(menu);
+    // A menu opened over it that the keyboard is in (an overlay of the
+    // stack, ui/overlay.ts) takes the Escape: the drawer stays.
+    const menuHost = document.createElement('div');
+    document.body.appendChild(menuHost);
+    const menuRoot = createRoot(menuHost);
+    let menuClosed = 0;
+    function Menu() {
+      const o = useOverlay<HTMLDivElement>({ layer: 'popover', onClose: () => void menuClosed++ });
+      return createElement('div', { ref: o.ref, className: 'context-menu', ...o.props }, createElement('button'));
+    }
+    await act(async () => menuRoot.render(createElement(Menu)));
+    const item = menuHost.querySelector('button')!;
     await act(async () => item.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(menuClosed).toBe(1);
     expect(dialog()).not.toBeNull();
-    menu.remove();
+    await act(async () => menuRoot.unmount());
+    menuHost.remove();
 
     // Cancel: nothing was reviewed, and the drawer says it was cancelled, not that nothing was found.
     await act(async () => button().click());

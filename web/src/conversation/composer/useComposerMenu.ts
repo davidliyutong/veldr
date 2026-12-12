@@ -1,10 +1,15 @@
-// Composer slash-command and `@` file-mention autocomplete state and selection hook.
-import { useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
+// Composer slash-command and `@` mention autocomplete state and selection
+// hook: the agent's commands after a `/`, and after an `@` the one mention
+// source's (mentions/): the chat directory's files (its source's), then the
+// page's terminals and machines, offered to a chat's composer only.
+import { useEffect, useMemo, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { t } from '../../i18n';
+import { mentionInsert, placeMention } from '../../mentions/insert';
+import { useMentionItems } from '../../mentions/useMentions';
 import type { ChatInfo, SlashCommand } from '../model';
 import type { ChatSource, FileSuggestion } from '../source';
 import { parentDirOf, type ComposerDraft } from './drafts';
-import { matchSlashCommands, MAX_MENU, menuAt, SIDE_COMMANDS, SUGGEST_MS, type MenuItem } from './mentions';
+import { matchSlashCommands, MAX_MENU, menuAt, SIDE_COMMANDS, type MenuItem } from './mentions';
 
 export function useComposerMenu({
   source,
@@ -24,6 +29,8 @@ export function useComposerMenu({
   setMentions,
   addFileChips,
   change,
+  base,
+  fail,
 }: {
   source: ChatSource;
   chat?: ChatInfo;
@@ -45,10 +52,12 @@ export function useComposerMenu({
   setMentions: Dispatch<SetStateAction<FileSuggestion[]>>;
   addFileChips: (list: FileSuggestion[]) => void;
   change: (v: string, pos?: number) => void;
+  /** The chat's machine and directory: where its mentions are. */
+  base?: { m: string; dir: string };
+  /** Says why a mention could not be inserted. */
+  fail?: (message: string) => void;
 }) {
   const [active, setActive] = useState(0);
-  const [files, setFiles] = useState<{ query: string; items: FileSuggestion[] } | undefined>(undefined);
-  const menuListRef = useRef<HTMLDivElement>(null);
 
   const allCommands = useMemo((): SlashCommand[] => {
     let list = [...(chat?.commands ?? [])];
@@ -81,35 +90,26 @@ export function useComposerMenu({
 
   const at = viewOnly || preview ? undefined : menuAt(text, caret);
   const menuKey = at ? `${at.type}:${at.start}` : undefined;
+  // Mentions are a chat's: its files when its source finds them, and the
+  // page's terminals and machines (a composer without a chat whose source
+  // finds no files, the terminal preview's, has none).
   const suggest = source.suggestFiles?.bind(source);
-  const query = at?.type === 'mention' && suggest ? at.query : undefined;
-
-  useEffect(() => {
-    if (query === undefined || menuKey === dismissed) return;
-    let current = true;
-    const ac = new AbortController();
-    const id = setTimeout(() => {
-      suggest!(query, ac.signal).then(
-        (items) => current && setFiles({ query, items: Array.isArray(items) ? items.slice(0, MAX_MENU) : [] }),
-        () => current && !ac.signal.aborted && setFiles({ query, items: [] }),
-      );
-    }, SUGGEST_MS);
-    return () => {
-      current = false;
-      ac.abort();
-      clearTimeout(id);
-    };
-    // suggest is the source's: a new one comes with a new source.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, menuKey, dismissed, source]);
+  const mentions = useMentionItems({
+    query: at?.type === 'mention' && (chat || suggest) ? at.query : undefined,
+    word: at?.start,
+    enabled: menuKey !== dismissed,
+    ctx: { m: base?.m, dir: base?.dir },
+    files: suggest,
+    filesKey: source,
+  });
 
   const menuItems = useMemo((): MenuItem[] => {
     if (!at) return [];
     if (at.type === 'mention') {
-      if (!files || files.query !== at.query) return [];
-      return files.items
+      if (!mentions.ready) return [];
+      const files = (mentions.files ?? [])
         .filter((f) => f && typeof f.path === 'string' && typeof f.label === 'string' && f.label !== '')
-        .map((f) => {
+        .map((f): MenuItem => {
           const isDir = f.isDir === true || f.label.endsWith('/');
           const hasSpace = /\s/.test(f.label);
           const dirLabel = isDir ? (f.label.endsWith('/') ? f.label : `${f.label}/`) : f.label;
@@ -123,24 +123,30 @@ export function useComposerMenu({
             attachAsChip: !isDir && hasSpace,
           };
         });
+      const others = mentions.others.map((x, i): MenuItem => ({
+        key: `${x.ref.kind}:${i}:${x.label}`,
+        label: x.label,
+        detail: x.detail,
+        insert: '',
+        other: x,
+      }));
+      return [...files, ...others];
     }
     return matchSlashCommands(allCommands, at.query)
       .slice(0, MAX_MENU)
       .map((c) => ({ key: c.name, label: `/${c.name}`, detail: c.description, hint: c.argumentHint, insert: `/${c.name} ` }));
-  }, [at?.type, at?.query, files, allCommands]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [at?.type, at?.query, mentions.ready, mentions.files, mentions.others, allCommands]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const menuOpen = !!at && menuKey !== dismissed && menuItems.length > 0;
   const shown = Math.min(active, Math.max(0, menuItems.length - 1));
   useEffect(() => setActive(0), [menuKey, at?.query]);
 
-  useEffect(() => {
-    if (!menuOpen) return;
-    const row = menuListRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
-    row?.scrollIntoView?.({ block: 'nearest' });
-  }, [menuOpen, shown]);
-
   const choose = (item: MenuItem) => {
     if (!at) return;
+    if (item.other) {
+      chooseOther(item.other, at);
+      return;
+    }
     const tail = item.isDir ? text.slice(at.end) : text.slice(at.end).replace(/^ /, '');
     const caretPos = at.start + item.insert.length;
     nextSelection.current = { start: caretPos, end: caretPos };
@@ -158,6 +164,27 @@ export function useComposerMenu({
     inputRef.current?.focus();
   };
 
+  /** A terminal or a machine: what it inserts is read first (a terminal's
+   * screen), then put in place of its word if the word is still there,
+   * else at the caret. */
+  const chooseOther = (x: NonNullable<MenuItem['other']>, where: { start: number; end: number }) => {
+    const range = { start: where.start, end: where.end };
+    const word = text.slice(range.start, range.end);
+    setDismissed(menuKey);
+    void mentionInsert(x, 'chat', { m: base?.m, dir: base?.dir }).then(
+      (ins) => {
+        const now = draftRef.current.text;
+        const el = inputRef.current;
+        const here = el && document.activeElement === el ? el.selectionStart : now.length;
+        const placed = placeMention(now, now.slice(range.start, range.end) === word ? range : { start: here, end: here }, ins);
+        nextSelection.current = { start: placed.caret, end: placed.caret };
+        change(placed.text, placed.caret);
+        inputRef.current?.focus();
+      },
+      () => fail?.(t('mentions.unreadable', { name: x.label })),
+    );
+  };
+
   return {
     validSlashToken,
     at,
@@ -166,7 +193,6 @@ export function useComposerMenu({
     menuOpen,
     shown,
     setActive,
-    menuListRef,
     choose,
   };
 }

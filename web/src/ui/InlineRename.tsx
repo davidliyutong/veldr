@@ -6,6 +6,7 @@
 // the field open with why.
 import { useEffect, useRef, useState } from 'react';
 import { imeKey } from '../ime';
+import { Tooltip } from './Tooltip';
 
 export interface InlineRenameProps {
   value: string;
@@ -110,38 +111,40 @@ export function InlineRename({
   const stop = (e: React.SyntheticEvent) => e.stopPropagation();
   return (
     <>
-      <input
-        ref={ref}
-        className={`inline-edit ${className ?? ''}`}
-        defaultValue={value}
-        spellCheck={false}
-        maxLength={maxLength}
-        placeholder={placeholder}
-        aria-label={label}
-        aria-invalid={error ? true : undefined}
-        aria-busy={busy || undefined}
-        readOnly={busy}
-        title={error}
-        onChange={() => error && setError(undefined)}
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          // A key an input method takes (Enter commits the letters typed as
-          // they are, Escape drops them) is its own, not the field's.
-          if (imeKey(e.nativeEvent)) return;
-          if (e.key === 'Enter') {
-            e.preventDefault();
-            finish(true, 'key');
-          } else if (e.key === 'Escape') finish(false, 'key');
-        }}
-        // A field left with a name that cannot be saved closes unsaved: an
-        // error nobody is looking at must not keep a row in edit mode.
-        onBlur={() => (error ? close(undefined) : finish(true, 'blur'))}
-        onClick={stop}
-        onDoubleClick={stop}
-        onMouseDown={stop}
-        onPointerDown={stop}
-        onContextMenu={stop}
-      />
+      {/* The whole reason, also when the line beside is cut short. */}
+      <Tooltip content={error}>
+        <input
+          ref={ref}
+          className={`inline-edit ${className ?? ''}`}
+          defaultValue={value}
+          spellCheck={false}
+          maxLength={maxLength}
+          placeholder={placeholder}
+          aria-label={label}
+          aria-invalid={error ? true : undefined}
+          aria-busy={busy || undefined}
+          readOnly={busy}
+          onChange={() => error && setError(undefined)}
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            // A key an input method takes (Enter commits the letters typed as
+            // they are, Escape drops them) is its own, not the field's.
+            if (imeKey(e.nativeEvent)) return;
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              finish(true, 'key');
+            } else if (e.key === 'Escape') finish(false, 'key');
+          }}
+          // A field left with a name that cannot be saved closes unsaved: an
+          // error nobody is looking at must not keep a row in edit mode.
+          onBlur={() => (error ? close(undefined) : finish(true, 'blur'))}
+          onClick={stop}
+          onDoubleClick={stop}
+          onMouseDown={stop}
+          onPointerDown={stop}
+          onContextMenu={stop}
+        />
+      </Tooltip>
       {error && (
         <span className="inline-edit-error" role="alert">
           {error}

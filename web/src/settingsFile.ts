@@ -16,15 +16,36 @@ export function hubMachine(): string | undefined {
   return s.order.map((id) => s.machines[id]).find((m) => m?.kind === 'local' && m.status === 'ready' && !m.code)?.id;
 }
 
-/** Opens file (one of the hub's) in an editor on the hub's machine; false
- * when there is none to open it in. */
-export function openHubFile(file: string): boolean {
+/** Opens file (one of the hub's) in an editor on the hub's machine, at
+ * line; false when there is none to open it in. */
+export function openHubFile(file: string, line = 1): boolean {
   const m = hubMachine();
   if (!m || !file) return false;
   // The file's pane is shown; the settings tab stays in the bar.
   useStore.getState().showSettingsTab(false);
-  void actions.openPath(m, file, { line: 1 });
+  void actions.openPath(m, file, { line });
   return true;
+}
+
+/** The line (from 1) of a setting's key in a settings file's text: in the
+ * block of machine's own values ("[machine:<id>]") for a machine, else the
+ * first at the top level; undefined when the file does not set it. */
+export function lineOfSetting(text: string, key: string, machine?: string): number | undefined {
+  const quoted = (s: string) => JSON.stringify(s);
+  let from = 0;
+  if (machine) {
+    const block = text.indexOf(quoted(`[machine:${machine}]`));
+    if (block < 0) return undefined;
+    from = block;
+  }
+  const re = new RegExp(`${quoted(key).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*:`, 'g');
+  re.lastIndex = from;
+  for (let m = re.exec(text); m; m = re.exec(text)) {
+    // A key of the top level is not inside a machine's block.
+    if (!machine && /"\[machine:[^"]*\]"\s*:\s*\{[^{}]*$/.test(text.slice(0, m.index))) continue;
+    return text.slice(0, m.index).split('\n').length;
+  }
+  return undefined;
 }
 
 /** Whether a settings file of the given owner can be opened directly in an
@@ -35,10 +56,11 @@ export function canOpenSettingsFile(owner: 'ui' | 'backend' | 'all' = 'all'): bo
   return !!hubMachine();
 }
 
-/** Opens a settings file when reachable on the hub's machine; false otherwise. */
-export function openSettingsFile(file: string, owner: 'ui' | 'backend' | 'all' = 'all'): boolean {
+/** Opens a settings file when reachable on the hub's machine, at line;
+ * false otherwise. */
+export function openSettingsFile(file: string, owner: 'ui' | 'backend' | 'all' = 'all', line?: number): boolean {
   if (!canOpenSettingsFile(owner)) return false;
-  return openHubFile(file);
+  return openHubFile(file, line);
 }
 
 const unreadable = (problems: readonly SettingProblem[]) => problems.find((p) => p.code === 'parse' && !p.key);

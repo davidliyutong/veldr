@@ -1,9 +1,13 @@
 // Context menus of pane headers (also their "more" button), tabs,
 // workspaces, machines and the terminals' text, and of several tabs,
-// workspaces or machines selected together (state/multiSelect.ts). They call the same commands as the buttons and bindings;
-// a view-only page has no items that change anything (the terminals' text
-// keeps copying, opening links and the actions on its selection), so
-// elsewhere the browser's menu shows.
+// workspaces or machines selected together (state/multiSelect.ts). An item
+// of a command is the command's (commandItem.ts: its name, icon, key,
+// whether it can run and why not, its guard), given the pane, tab,
+// workspace or machine the menu is of as its targets (objects.ts); the
+// others (copying a path, moving, what a terminal's program does) are
+// built here. A view-only page has no items that change anything (the
+// terminals' text keeps copying, opening links and the actions on its
+// selection), so elsewhere the browser's menu shows.
 
 import {
   ArrowDown,
@@ -11,9 +15,9 @@ import {
   ArrowRight,
   ArrowRightLeft,
   ArrowUp,
+  Check,
   CircleStop,
   ClipboardPaste,
-  Columns2,
   Copy,
   CornerDownLeft,
   Download,
@@ -27,23 +31,15 @@ import {
   FolderSearch,
   KeyRound,
   Link,
-  Maximize2,
   Minimize2,
   PanelRight,
   Pencil,
-  Pin,
-  PinOff,
-  Bell,
-  BellOff,
   Play,
-  Plus,
   Power,
   PowerOff,
   RotateCcw,
   RotateCw,
-  Rows2,
   Search,
-  ServerPlus,
   Skull,
   Settings,
   Square,
@@ -53,10 +49,12 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import { actions, closeCount, current, holdFor, holdForAll, lostText, tabName, tabsAt, workspaceTitle } from './actions';
-import { dockCurrentTab, isDetachedWindow, openDetachedTab } from './detachedWindow';
+import { actions, closeCount, holdFor, lostText, tabCaption, tabName, tabsPanes, workspaceTitle } from './actions';
+import { commandItem } from './commandItem';
+import { detachedRecordForTab, dockCurrentTab, isDetachedWindow, openDetachedTab, useDetachedTabs } from './detachedWindow';
+import type { ObjectRef } from './objects';
 import { describeView, leafView, newTabGroups, paneView, pluginMenuEntries } from './plugins/registry';
-import { openMenu, type MenuEntry, type MenuItem } from './contextMenu';
+import { openMenu, openMenuAt, type MenuEntry, type MenuItem } from './contextMenu';
 import { selectionMenuItems, type SelectionAnchor } from './selectionActions';
 import { downloadDialog } from './dialog';
 import { canDownload, downloadPath } from './download';
@@ -67,6 +65,7 @@ import { openLink } from './terminal/openLink';
 import { lastMachinePage, useStore } from './state/store';
 import { isMachineAttempting, isMachineStoppedOrFailed, terminalTitle } from './lib/machine';
 import { isLive } from './term/protocol';
+import type { DisabledReason } from './ui/disabled';
 import { copyWithFeedback } from './ui/toast';
 import { FileOpenerService, serviceRegistry } from './plugins/platform';
 import { conn } from './lib/conn';
@@ -78,10 +77,20 @@ import { moveToSidebar, panelOfView } from './panelPanes';
 /** A command's key, as menu items show it; none when it is unbound. */
 const hint = (action: string) => keyHint(action) || undefined;
 
-/** Bindings act on the current tab or workspace, so other targets show none. */
-const hintIf = (current: boolean, action: string) => (current ? hint(action) : undefined);
+/** A reason in words of its own (ui/disabled.ts). */
+const because = (key: MessageKey): DisabledReason => ({ text: t(key) });
+
+/** An item disabled while `off`, saying why (every disabled item of these
+ * menus does: docs/features/52-ui-components.md). */
+const unless = (off: boolean, why: DisabledReason): Pick<MenuItem, 'disabled' | 'disabledReason'> =>
+  off ? { disabled: true, disabledReason: why } : { disabled: false };
 
 const workspaceOf = (m: string, ws: string) => terms.layout(m)?.workspaces.find((w) => w.id === ws);
+
+/** The targets of a pane's, a tab's or a workspace's items. */
+const paneRef = (m: string, pane: string): ObjectRef[] => [{ kind: 'pane', m, pane }];
+const tabRefs = (m: string, ws: string, keys: readonly string[]): ObjectRef[] => keys.map((tab) => ({ kind: 'tab', m, ws, tab }));
+const wsRef = (m: string, ws: string): ObjectRef[] => [{ kind: 'workspace', m, ws }];
 
 /** The new-tab button's menu: the kinds of tab, Terminal first, then what
  * each plugin that is on offers (plugin order, a separator between
@@ -89,9 +98,7 @@ const workspaceOf = (m: string, ws: string) => terms.layout(m)?.workspaces.find(
  * opens in workspace ws of machine m. */
 export function newTabMenu(m: string, ws: string): MenuEntry[] {
   if (useStore.getState().viewOnly) return [];
-  const out: MenuEntry[] = [
-    { label: t('tab.newKind.terminal'), icon: <SquareTerminal />, hint: hint('tab.new'), run: () => void actions.newTab(m, ws) },
-  ];
+  const out: MenuEntry[] = [commandItem('tab.new', wsRef(m, ws), { label: t('tab.newKind.terminal'), icon: <SquareTerminal /> })];
   for (const group of newTabGroups(m)) {
     out.push('sep');
     for (const item of group) out.push({ label: item.label ?? t(item.title), icon: <item.icon />, run: () => void item.run(m, ws) });
@@ -147,25 +154,12 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
   // View only: what reads, nothing that changes.
   if (s.viewOnly) return readOnlyEntries(m, leaf, pane);
   const zoomed = s.zoomed?.m === m && s.zoomed.pane === pane;
+  const target = paneRef(m, pane);
   const arrange: MenuEntry[] = [
-    {
-      label: t('command.pane.splitRight'),
-      hint: hint('pane.splitRight'),
-      icon: <Columns2 />,
-      run: () => void actions.split(m, pane, 'right'),
-    },
-    {
-      label: t('command.pane.splitDown'),
-      hint: hint('pane.splitDown'),
-      icon: <Rows2 />,
-      run: () => void actions.split(m, pane, 'down'),
-    },
-    {
-      label: t(zoomed ? 'menu.restorePane' : 'command.pane.zoom'),
-      hint: hint('pane.zoom'),
-      icon: zoomed ? <Minimize2 /> : <Maximize2 />,
-      run: () => actions.zoom(m, pane),
-    },
+    commandItem('pane.splitRight', target),
+    commandItem('pane.splitDown', target),
+    // Maximize Pane of a maximized pane restores it.
+    commandItem('pane.zoom', target, zoomed ? { label: t('menu.restorePane'), icon: <Minimize2 /> } : {}),
   ];
   if (isDetachedWindow()) {
     arrange.push({
@@ -186,13 +180,7 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
       { label: t('command.workspace.new'), icon: <FolderPlus />, run: () => void actions.movePaneToNewWorkspace(m, pane) },
     ],
   });
-  const close: MenuEntry = {
-    label: t('command.pane.close'),
-    hint: hint('pane.close'),
-    icon: <X />,
-    danger: true,
-    run: () => void actions.closePane(m, pane),
-  };
+  const close = commandItem('pane.close', target);
   const adapted = leaf ? leafView(leaf) : undefined;
   if (adapted) {
     const own = viewEntries(m, leaf);
@@ -225,7 +213,7 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
   if (leaf && L.isPreviewLeaf(leaf)) {
     const path = leaf.preview.path;
     return [
-      ...pluginMenuEntries('filePath', { m, path, line: 1, from: pane, includeMedia: true }),
+      ...pluginMenuEntries({ kind: 'file', m, path }, { line: 1, from: pane, includeMedia: true }),
       ...(canDownload(m) ? [{ label: t('preview.download'), icon: <Download />, run: () => void downloadPath(m, path) }] : []),
       ...(path ? [{ label: t('menu.copyPath'), icon: <Copy />, run: () => copyPath(path) }] : []),
       ...revealItems(m, path),
@@ -236,7 +224,7 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
     ];
   }
   const cwd = terms.directory(m, pane);
-  const pluginEntries = pluginMenuEntries('terminalPane', { m, pane, cwd });
+  const pluginEntries = pluginMenuEntries({ kind: 'terminal', m, terminal: pane }, { cwd, from: pane });
   return [
     renameItem(m, pane),
     ...(cwd ? [{ label: t('menu.copyDirectory'), icon: <Copy />, run: () => copyPath(cwd) }] : []),
@@ -252,14 +240,7 @@ export function paneMenu(m: string, pane: string): MenuEntry[] {
 }
 
 /** Renaming a terminal's pane in place (its header's InlineRename). */
-function renameItem(m: string, pane: string): MenuItem {
-  return {
-    label: t('command.pane.rename'),
-    hint: hintIf(current()?.focused === pane && current()?.m === m, 'pane.rename'),
-    icon: <Pencil />,
-    run: () => actions.startRename('pane', m, pane),
-  };
-}
+const renameItem = (m: string, pane: string): MenuItem => commandItem('pane.rename', paneRef(m, pane));
 
 /** A terminal's program, without closing its pane first: Interrupt is what
  * Ctrl+C does; End Program ends it, and the pane with it; Restart ends it
@@ -299,20 +280,11 @@ function terminalPaneEntries(m: string, pane: string | undefined): { arrange: Me
   const layout = terms.layout(m);
   const leaf = pane && layout ? L.findLeaf(layout, pane) : null;
   if (!pane || !leaf || !L.isTerminalLeaf(leaf) || useStore.getState().viewOnly) return none;
+  const target = paneRef(m, pane);
   return {
-    arrange: [
-      {
-        label: t('command.pane.splitRight'),
-        hint: hint('pane.splitRight'),
-        icon: <Columns2 />,
-        run: () => void actions.split(m, pane, 'right'),
-      },
-      { label: t('command.pane.splitDown'), hint: hint('pane.splitDown'), icon: <Rows2 />, run: () => void actions.split(m, pane, 'down') },
-    ],
+    arrange: [commandItem('pane.splitRight', target), commandItem('pane.splitDown', target)],
     program: programEntries(m, pane),
-    close: [
-      { label: t('command.pane.close'), hint: hint('pane.close'), icon: <X />, danger: true, run: () => void actions.closePane(m, pane) },
-    ],
+    close: [commandItem('pane.close', target)],
   };
 }
 
@@ -418,7 +390,9 @@ export function surfaceMenu(o: {
   clear?: () => void;
   selection?: { text: string; anchor: SelectionAnchor };
 }): MenuEntry[] {
-  const out: MenuEntry[] = [{ label: t('surface.copy'), icon: <Copy />, disabled: !o.copy, run: () => o.copy?.() }];
+  const out: MenuEntry[] = [
+    { label: t('surface.copy'), icon: <Copy />, ...unless(!o.copy, because('menu.disabled.noSelection')), run: () => o.copy?.() },
+  ];
   /** A group after the others, with a separator before it; none when empty. */
   const group = (entries: MenuEntry[]) => {
     if (entries.length) out.push('sep', ...entries);
@@ -427,7 +401,8 @@ export function surfaceMenu(o: {
   if (o.paste) out.push({ label: t('surface.paste'), icon: <ClipboardPaste />, run: o.paste });
   if (o.selectAll) out.push({ label: t('surface.selectAll'), icon: <TextSelect />, run: o.selectAll });
   if (o.find) out.push({ label: t('command.find.open'), hint: hint('find.open'), icon: <Search />, run: o.find });
-  if (o.selection) group(selectionMenuItems(o.selection.text, { surface: 'terminal', anchor: o.selection.anchor }));
+  if (o.selection)
+    group(selectionMenuItems(o.selection.text, { surface: 'terminal', anchor: o.selection.anchor, m: o.ctx.m, pane: o.ctx.pane }));
   const l = o.link;
   if (l?.kind === 'url' && safeUrl(l.text)) {
     out.push(
@@ -455,14 +430,7 @@ export function surfaceMenu(o: {
           : actions.openPreview(o.ctx.m, r.path, o.ctx.pane)),
     });
     out.push(
-      ...pluginMenuEntries('filePath', {
-        m: o.ctx.m,
-        path: r.path,
-        line: r.line,
-        col: r.col,
-        from: o.ctx.pane,
-        labelStyle: 'named',
-      }),
+      ...pluginMenuEntries({ kind: 'file', m: o.ctx.m, path: r.path }, { line: r.line, col: r.col, from: o.ctx.pane, labelStyle: 'named' }),
     );
     if (canDownload(o.ctx.m))
       out.push({ label: t('link.menuDownload', { name }), icon: <Download />, run: () => void downloadPath(o.ctx.m, r.path) });
@@ -487,20 +455,18 @@ export function surfaceMenu(o: {
   return out;
 }
 
-/** Adds an SSH machine (AddMachineDialog). */
-const addMachineItem = (): MenuEntry => ({
-  label: t('menu.addMachine'),
-  icon: <ServerPlus />,
-  run: () => useStore.getState().openAddMachine(true),
-});
-
-/** The menu of the sidebar's free space: add a machine, new workspace. */
+/** The menu of the sidebar's free space: new workspace, add a machine.
+ * New Workspace… here is no machine's: its dialog starts on a connected
+ * machine and offers the others (actions/workspaces.ts). */
 export function sidebarMenu(): MenuEntry[] {
   if (useStore.getState().viewOnly) return [];
-  return [
-    { label: t('command.workspace.new'), hint: hint('workspace.new'), icon: <FolderPlus />, run: () => void actions.newWorkspace() },
-    addMachineItem(),
-  ];
+  return [commandItem('workspace.new'), commandItem('app.addMachine')];
+}
+
+/** The menu of the sidebar's head: what its buttons do (New Workspace and
+ * Add Machine, but for a viewer), Settings. */
+export function sidebarHeadMenu(): MenuEntry[] {
+  return [...sidebarMenu(), 'sep', commandItem('app.settings')];
 }
 
 /** A machine's menu in the sidebar, in the order of the other menus: what
@@ -516,9 +482,10 @@ export function machineMenu(m: string): MenuEntry[] {
   const usable = !st.code;
   const ready = usable && st.status === 'ready';
   const ssh = st.kind === 'ssh';
-  const off = !ready || s.hcBusy[m] === true;
+  // The terminal service's actions: on a connected machine, one at a time.
+  const core = unless(!ready || s.hcBusy[m] === true, ready ? because('menu.disabled.coreBusy') : 'offline');
   return [
-    { label: t('command.workspace.new'), icon: <FolderPlus />, disabled: !ready, run: () => void actions.newWorkspace(m) },
+    commandItem('workspace.new', [{ kind: 'machine', m }]),
     'sep',
     // The machine's settings, on the page they showed last.
     { label: t('menu.machineSettings'), icon: <Settings />, run: () => s.openSettings({ machine: m, page: lastMachinePage(m) }) },
@@ -528,7 +495,7 @@ export function machineMenu(m: string): MenuEntry[] {
           {
             label: t('menu.copyTarget'),
             icon: <Copy />,
-            disabled: !st.target,
+            ...unless(!st.target, because('menu.disabled.noTarget')),
             run: () => copyText(st.target ?? ''),
           },
         ]
@@ -540,13 +507,13 @@ export function machineMenu(m: string): MenuEntry[] {
           {
             label: t('menu.moveUp'),
             icon: <ArrowUp />,
-            disabled: s.order.indexOf(m) <= 0,
+            ...unless(s.order.indexOf(m) <= 0, because('menu.disabled.first')),
             run: () => void actions.moveMachine(m, s.order.indexOf(m) - 1),
           },
           {
             label: t('menu.moveDown'),
             icon: <ArrowDown />,
-            disabled: s.order.indexOf(m) >= s.order.length - 1,
+            ...unless(s.order.indexOf(m) >= s.order.length - 1, because('menu.disabled.last')),
             run: () => void actions.moveMachine(m, s.order.indexOf(m) + 2),
           },
           'sep' as const,
@@ -566,10 +533,10 @@ export function machineMenu(m: string): MenuEntry[] {
             label: t('menu.troubleshooting'),
             icon: <Wrench />,
             submenu: [
-              { label: t('menu.restartCore'), icon: <RotateCw />, disabled: off, run: () => void actions.terminalCore(m, 'restart') },
-              { label: t('menu.startCore'), icon: <Play />, disabled: off, run: () => void actions.terminalCore(m, 'start') },
+              { label: t('menu.restartCore'), icon: <RotateCw />, ...core, run: () => void actions.terminalCore(m, 'restart') },
+              { label: t('menu.startCore'), icon: <Play />, ...core, run: () => void actions.terminalCore(m, 'start') },
               'sep',
-              { label: t('menu.stopCore'), icon: <Square />, danger: true, disabled: off, run: () => void actions.terminalCore(m, 'stop') },
+              { label: t('menu.stopCore'), icon: <Square />, danger: true, ...core, run: () => void actions.terminalCore(m, 'stop') },
             ] as MenuEntry[],
           },
           { label: t('menu.disableMachine'), icon: <PowerOff />, run: () => void actions.setMachineEnabled(m, false) },
@@ -577,7 +544,7 @@ export function machineMenu(m: string): MenuEntry[] {
       : []),
     'sep',
     ...otherTerminalsItem(m),
-    ...pluginMenuEntries('machine', { m, label: st.label ?? m, ready }),
+    ...pluginMenuEntries({ kind: 'machine', m }, { label: st.label ?? m, ready }),
     // A machine followed ("Show Terminals") and not the one shown can be
     // left again: its workspaces leave the sidebar, its terminals run on.
     ...(terms.isSubscribed(m) && s.machineId !== m
@@ -589,8 +556,8 @@ export function machineMenu(m: string): MenuEntry[] {
 }
 
 /** Moving tabs (by their first panes) to another workspace of their
- * machine, or into a new one. */
-function moveTabsSubmenu(m: string, ws: string, keys: string[]): MenuEntry[] {
+ * machine, or into a new one (also the tab bar's selection bar's). */
+export function moveTabsSubmenu(m: string, ws: string, keys: string[]): MenuEntry[] {
   const others = (terms.layout(m)?.workspaces ?? []).filter((w) => w.id !== ws);
   return [
     ...others.map((w) => ({ label: workspaceTitle(m, w), keywords: w.cwd, run: () => actions.moveTabsToWorkspace(m, keys, w.id) })),
@@ -611,30 +578,71 @@ function closeItem(m: string, panes: readonly string[], item: MenuItem, close: (
  * to another workspace, close them (one undo; held when terminals end). */
 export function tabsMenu(m: string, ws: string, keys: string[]): MenuEntry[] {
   if (useStore.getState().viewOnly || !workspaceOf(m, ws)) return [];
-  const c = current();
-  const isCurrentWs = c?.m === m && c.ws?.id === ws;
   return [
     { label: t('menu.moveToWorkspace'), icon: <ArrowRightLeft />, submenu: moveTabsSubmenu(m, ws, keys) },
+    'sep',
+    commandItem('tab.close', tabRefs(m, ws, keys)),
+  ];
+}
+
+/** The tabs of a workspace that Close All Tabs closes, each by its first
+ * pane: all but the pinned ones and those in windows of their own (as
+ * Close Other Tabs leaves them). */
+function closableTabs(m: string, ws: string): string[] {
+  const records = useDetachedTabs.getState().records;
+  return (workspaceOf(m, ws)?.tabs ?? []).filter((tb) => !tb.pinned && !detachedRecordForTab(m, tb, records)).map((tb) => tabId(tb));
+}
+
+/** The menu of the tab bar's empty area: New Tab, Undo Close (which
+ * reopens what Close Tab closed last) and Close All Tabs (one Undo; held
+ * while that ends terminals). */
+export function tabBarMenu(m: string, ws: string): MenuEntry[] {
+  if (useStore.getState().viewOnly || !workspaceOf(m, ws)) return [];
+  const keys = closableTabs(m, ws);
+  return [
+    commandItem('tab.new', wsRef(m, ws)),
+    commandItem('pane.undoClose'),
     'sep',
     closeItem(
       m,
       tabsPanes(m, keys),
-      { label: t('menu.closeTabs', { n: keys.length }), hint: hintIf(isCurrentWs, 'tab.close'), icon: <X /> },
+      { label: t('menu.closeAllTabs'), icon: <X />, ...unless(!keys.length, because('menu.disabled.nothingToClose')) },
       (o) => void actions.closeTabs(m, keys, o),
     ),
   ];
 }
 
-/** Every pane of the tabs holding these panes. */
-function tabsPanes(m: string, keys: readonly string[]): string[] {
-  const layout = terms.layout(m);
-  const at = layout && tabsAt(layout, keys);
-  return at ? at.indexes.flatMap((i) => L.tabPanes(at.ws.tabs[i])) : [];
-}
-
-/** Every pane of these workspaces. */
-function workspacesPanes(m: string, ids: readonly string[]): string[] {
-  return (terms.layout(m)?.workspaces ?? []).filter((w) => ids.includes(w.id)).flatMap((w) => w.tabs.flatMap(L.tabPanes));
+/** The tab bar's All Tabs list: every tab of the workspace in this window
+ * by the name its tab shows, the one shown checked, the settings tab while
+ * open; then the empty area's items (tabBarMenu), so the keyboard reaches
+ * them too. */
+export function allTabsMenu(m: string, ws: string, shown: number): MenuEntry[] {
+  const w = workspaceOf(m, ws);
+  if (!w) return [];
+  const records = useDetachedTabs.getState().records;
+  const s = useStore.getState();
+  const settings = s.settingsTab;
+  const out: MenuEntry[] = w.tabs.flatMap((tb, i) =>
+    detachedRecordForTab(m, tb, records)
+      ? []
+      : [
+          {
+            label: tabCaption(m, tb, i),
+            icon: i === shown && !settings?.active ? <Check /> : undefined,
+            keywords: tabName(m, tb),
+            run: () => actions.selectTab(m, ws, i),
+          },
+        ],
+  );
+  if (settings) {
+    out.push({
+      label: t('settings.title'),
+      icon: settings.active ? <Check /> : <Settings />,
+      run: () => useStore.getState().showSettingsTab(true),
+    });
+  }
+  const more = tabBarMenu(m, ws);
+  return more.length ? [...out, 'sep', ...more] : out;
 }
 
 /** The menu of several workspaces selected together, of one machine or
@@ -644,24 +652,10 @@ function workspacesPanes(m: string, ids: readonly string[]): string[] {
 export function workspacesMenu(keys: string[]): MenuEntry[] {
   const by = [...wsByMachine(keys)].filter(([m]) => terms.layout(m));
   if (useStore.getState().viewOnly || !by.length) return [];
-  const n = by.reduce((c, [, ids]) => c + ids.length, 0);
   const muted = by.every(([m, ids]) => ids.every((id) => terms.layout(m)!.workspaces.find((w) => w.id === id)?.muted));
-  const hold = holdForAll(by.map(([m, ids]) => [m, workspacesPanes(m, ids)]));
-  return [
-    {
-      label: t(muted ? 'menu.unmuteWorkspaces' : 'menu.muteWorkspaces', { n }),
-      icon: muted ? <Bell /> : <BellOff />,
-      run: () => actions.muteWorkspaces(keys, !muted),
-    },
-    'sep',
-    {
-      label: t('menu.closeWorkspaces', { n }),
-      icon: <X />,
-      danger: true,
-      ...(hold !== undefined ? { hold } : {}),
-      run: () => void actions.closeWorkspacesOf(keys, { held: hold !== undefined }),
-    },
-  ];
+  // Those of machines with a layout, which the items count.
+  const targets = by.flatMap(([m, ids]) => ids.map((ws): ObjectRef => ({ kind: 'workspace', m, ws })));
+  return [commandItem(muted ? 'workspace.unmute' : 'workspace.mute', targets), 'sep', commandItem('workspace.close', targets)];
 }
 
 /** The menu of several machines selected together: their connections
@@ -728,16 +722,13 @@ export function tabMenu(m: string, ws: string, index: number): MenuEntry[] {
   const w = workspaceOf(m, ws);
   if (!w) return [];
   const shownTab = w.tabs[index];
-  const shownLeaf = shownTab ? L.leafOf(shownTab.root, shownTab.focused) : null;
-  if (s.viewOnly) return shownTab ? readOnlyEntries(m, shownLeaf, shownTab.focused) : [];
-  const c = current();
-  const isCurrent = c?.m === m && c.ws?.id === ws && c.tabIndex === index;
+  if (!shownTab) return [];
+  const shownLeaf = L.leafOf(shownTab.root, shownTab.focused);
+  if (s.viewOnly) return readOnlyEntries(m, shownLeaf, shownTab.focused);
   const n = w.tabs.length;
-  const pinned = !!w.tabs[index]?.pinned;
-  const muted = !!w.tabs[index]?.muted;
-  // Close Others and Close to the Right leave pinned tabs.
-  const others = actions.tabsBeside(m, ws, index, 'others');
-  const right = actions.tabsBeside(m, ws, index, 'right');
+  const target = tabRefs(m, ws, [tabId(shownTab)]);
+  // Close Tabs to the Left (no command's) leaves pinned tabs, as Close
+  // Other Tabs and Close Tabs to the Right do.
   const left = actions.tabsBeside(m, ws, index, 'left');
   // A move uses the position when it runs: another client may have moved tabs.
   const move = (by: -1 | 1) => () => {
@@ -745,66 +736,34 @@ export function tabMenu(m: string, ws: string, index: number): MenuEntry[] {
     const now = workspaceOf(m, ws)?.tabs.indexOf(tab) ?? -1;
     if (now >= 0) terms.mutate(m, (l) => L.moveTab(l, ws, now, now + by));
   };
-  const shown = w.tabs[index];
   return [
     // What the pane the tab shows adds (an editor's file); for the panes
     // whose kind adds nothing, where they are comes below (tabPlaceEntries).
-    ...viewEntries(m, shown ? L.leafOf(shown.root, shown.focused) : null),
-    {
-      label: t('command.tab.rename'),
-      hint: hintIf(isCurrent, 'tab.rename'),
-      icon: <Pencil />,
-      run: () => actions.startRename('tab', m, `${ws}:${index}`),
-    },
-    {
-      label: t(pinned ? 'command.tab.unpin' : 'command.tab.pin'),
-      hint: hintIf(isCurrent, pinned ? 'tab.unpin' : 'tab.pin'),
-      icon: pinned ? <PinOff /> : <Pin />,
-      run: () => actions.pinTab(m, ws, index, !pinned),
-    },
-    {
-      label: t(muted ? 'command.tab.unmute' : 'command.tab.mute'),
-      hint: hintIf(isCurrent, muted ? 'tab.unmute' : 'tab.mute'),
-      icon: muted ? <Bell /> : <BellOff />,
-      run: () => actions.muteTab(m, ws, index, !muted),
-    },
+    ...viewEntries(m, shownLeaf),
+    commandItem('tab.rename', target),
+    commandItem(shownTab.pinned ? 'tab.unpin' : 'tab.pin', target),
+    commandItem(shownTab.muted ? 'tab.unmute' : 'tab.mute', target),
     'sep',
-    ...tabPlaceEntries(m, shownLeaf, shown?.focused ?? ''),
-    { label: t('command.tab.new'), hint: hint('tab.new'), icon: <Plus />, run: () => void actions.newTab(m, ws) },
+    ...tabPlaceEntries(m, shownLeaf, shownTab.focused, target),
+    commandItem('tab.new', wsRef(m, ws)),
     'sep',
-    { label: t('menu.moveLeft'), icon: <ArrowLeft />, disabled: index <= 0, run: move(-1) },
-    { label: t('menu.moveRight'), icon: <ArrowRight />, disabled: index >= n - 1, run: move(1) },
-    { label: t('menu.moveToWorkspace'), icon: <ArrowRightLeft />, submenu: moveTabsSubmenu(m, ws, [tabId(w.tabs[index])]) },
+    { label: t('menu.moveLeft'), icon: <ArrowLeft />, ...unless(index <= 0, because('menu.disabled.first')), run: move(-1) },
+    { label: t('menu.moveRight'), icon: <ArrowRight />, ...unless(index >= n - 1, because('menu.disabled.last')), run: move(1) },
+    { label: t('menu.moveToWorkspace'), icon: <ArrowRightLeft />, submenu: moveTabsSubmenu(m, ws, [tabId(shownTab)]) },
     {
       label: t('menu.openInNewWindow'),
       icon: <ExternalLink />,
-      run: () => void openDetachedTab(m, ws, index, { title: shown ? tabName(m, shown) : undefined }),
+      run: () => void openDetachedTab(m, ws, index, { title: tabName(m, shownTab) }),
     },
     'sep',
-    {
-      label: t('command.tab.close'),
-      hint: hintIf(isCurrent, 'tab.close'),
-      icon: <X />,
-      danger: true,
-      run: () => void actions.closeTab(m, ws, index),
-    },
+    commandItem('tab.close', target),
     // Closing several tabs is held while that ends terminals.
-    closeItem(
-      m,
-      tabsPanes(m, others),
-      { label: t('command.tab.closeOthers'), hint: hintIf(isCurrent, 'tab.closeOthers'), icon: <X />, disabled: !others.length },
-      (o) => void actions.closeTabsBeside(m, ws, index, 'others', o),
-    ),
-    closeItem(
-      m,
-      tabsPanes(m, right),
-      { label: t('command.tab.closeRight'), hint: hintIf(isCurrent, 'tab.closeRight'), icon: <X />, disabled: !right.length },
-      (o) => void actions.closeTabsBeside(m, ws, index, 'right', o),
-    ),
+    commandItem('tab.closeOthers', target),
+    commandItem('tab.closeRight', target),
     closeItem(
       m,
       tabsPanes(m, left),
-      { label: t('menu.closeLeft'), icon: <X />, disabled: !left.length },
+      { label: t('menu.closeLeft'), icon: <X />, ...unless(!left.length, because('menu.disabled.noTabsLeft')) },
       (o) => void actions.closeTabsBeside(m, ws, index, 'left', o),
     ),
   ];
@@ -812,9 +771,9 @@ export function tabMenu(m: string, ws: string, index: number): MenuEntry[] {
 
 /** What a tab's menu says about where its shown pane is, when the pane has no
  * file path of its own (adapted plugin views with a path supply their own
- * path actions): copy the directory, show it in the explorer, and for a
- * terminal its program (Interrupt). */
-function tabPlaceEntries(m: string, leaf: L.Leaf | null, pane: string): MenuEntry[] {
+ * path actions): copy the directory, show it in the explorer, and what the
+ * plugins add to a tab's menu (with the directory of a terminal it shows). */
+function tabPlaceEntries(m: string, leaf: L.Leaf | null, pane: string, tab: ObjectRef[]): MenuEntry[] {
   if (!leaf) return [];
   const { path, directory } = panePlace(m, leaf, pane);
   const adapted = leafView(leaf);
@@ -823,7 +782,7 @@ function tabPlaceEntries(m: string, leaf: L.Leaf | null, pane: string): MenuEntr
   const out: MenuEntry[] = [
     ...(dir ? [{ label: t(path ? 'menu.copyPath' : 'menu.copyDirectory'), icon: <Copy />, run: () => copyPath(dir) }] : []),
     ...revealItems(m, dir),
-    ...(L.isTerminalLeaf(leaf) ? pluginMenuEntries('terminalTab', { m, directory }) : []),
+    ...pluginMenuEntries(tab[0], { cwd: L.isTerminalLeaf(leaf) ? directory : undefined, from: pane }),
   ];
   return out.length ? [...out, 'sep'] : [];
 }
@@ -835,50 +794,25 @@ export function workspaceMenu(m: string, ws: string): MenuEntry[] {
   if (s.viewOnly || !layout) return [];
   const i = layout.workspaces.findIndex((w) => w.id === ws);
   const n = layout.workspaces.length;
-  const c = current();
-  const isCurrent = c?.m === m && c.ws?.id === ws;
-  const muted = !!layout.workspaces[i]?.muted;
+  const target = wsRef(m, ws);
   const move = (by: -1 | 1) => () =>
     terms.mutate(m, (l) => {
       const now = l.workspaces.findIndex((w) => w.id === ws);
       return now < 0 ? l : L.moveWorkspace(l, ws, now + by);
     });
   return [
-    {
-      label: t('command.workspace.edit'),
-      hint: hintIf(isCurrent, 'workspace.edit'),
-      icon: <Pencil />,
-      run: () => void actions.editWorkspace(m, ws),
-    },
-    {
-      label: t(muted ? 'command.workspace.unmute' : 'command.workspace.mute'),
-      hint: hintIf(isCurrent, muted ? 'workspace.unmute' : 'workspace.mute'),
-      icon: muted ? <Bell /> : <BellOff />,
-      run: () => actions.muteWorkspace(m, ws, !muted),
-    },
+    commandItem('workspace.edit', target),
+    commandItem(layout.workspaces[i]?.muted ? 'workspace.unmute' : 'workspace.mute', target),
     'sep',
-    { label: t('command.tab.new'), hint: hintIf(isCurrent, 'tab.new'), icon: <Plus />, run: () => void actions.newTab(m, ws) },
+    commandItem('tab.new', target),
     ...workspacePlaceEntries(m, layout.workspaces[i]),
     'sep',
-    { label: t('menu.moveUp'), icon: <ArrowUp />, disabled: i <= 0, run: move(-1) },
-    { label: t('menu.moveDown'), icon: <ArrowDown />, disabled: i < 0 || i >= n - 1, run: move(1) },
+    { label: t('menu.moveUp'), icon: <ArrowUp />, ...unless(i <= 0, because('menu.disabled.first')), run: move(-1) },
+    { label: t('menu.moveDown'), icon: <ArrowDown />, ...unless(i < 0 || i >= n - 1, because('menu.disabled.last')), run: move(1) },
     'sep',
-    {
-      label: t('command.workspace.close'),
-      hint: hintIf(isCurrent, 'workspace.close'),
-      icon: <X />,
-      danger: true,
-      run: () => void actions.closeWorkspace(m, ws),
-    },
-    closeItem(
-      m,
-      workspacesPanes(
-        m,
-        layout.workspaces.filter((w) => w.id !== ws).map((w) => w.id),
-      ),
-      { label: t('command.workspace.closeOthers'), hint: hintIf(isCurrent, 'workspace.closeOthers'), icon: <X />, disabled: n < 2 },
-      (o) => void actions.closeOtherWorkspaces(m, ws, o),
-    ),
+    commandItem('workspace.close', target),
+    // Held while closing the others ends terminals.
+    commandItem('workspace.closeOthers', target),
   ];
 }
 
@@ -886,27 +820,28 @@ export function workspaceMenu(m: string, ws: string): MenuEntry[] {
  * open it in VS Code (none for a workspace without a directory). */
 function workspacePlaceEntries(m: string, w: L.Workspace | undefined): MenuEntry[] {
   const dir = w?.cwd.trim();
-  if (!dir) return [];
+  if (!w || !dir) return [];
   return [
     'sep',
     { label: t('menu.copyDirectory'), icon: <Copy />, run: () => copyPath(dir) },
     ...revealItems(m, dir),
-    ...pluginMenuEntries('workspace', { m, dir }),
+    ...pluginMenuEntries({ kind: 'workspace', m, ws: w.id }, { cwd: dir }),
   ];
 }
 
-/** Opens a pane's menu at its header (pane.actions), or in the middle of
- * the window when the header is not drawn. */
+/** Opens a pane's menu (pane.actions, the menu key on its header) as its
+ * "⋯" opens it: under that button (the kit's openMenuAt, which says it is
+ * open and closes it from there again), else under the header when the
+ * button is not drawn, else in the middle of the window when the header is
+ * not either. */
 export function openPaneMenu(m: string, pane: string) {
   const header = document.querySelector(`.pane-header[data-m="${CSS.escape(m)}"][data-pane="${CSS.escape(pane)}"]`);
-  const r = header?.getBoundingClientRect();
+  const drawn = (el: Element | null | undefined): el is Element => !!el && el.getBoundingClientRect().width > 0;
+  const more = header?.querySelector('[data-action-more]');
+  const at = drawn(more) ? more : drawn(header) ? header : undefined;
+  if (at) return openMenuAt(at, paneMenu(m, pane));
   openMenu(
-    {
-      clientX: r ? r.left + 8 : window.innerWidth / 2,
-      clientY: r ? r.bottom : window.innerHeight / 3,
-      preventDefault() {},
-      stopPropagation() {},
-    },
+    { clientX: window.innerWidth / 2, clientY: window.innerHeight / 3, preventDefault() {}, stopPropagation() {} },
     paneMenu(m, pane),
   );
 }

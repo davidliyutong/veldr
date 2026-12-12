@@ -37,14 +37,16 @@ import {
   AccountStatusBadge,
   Bar,
   KindBreakdown,
-  MetricSwitch,
   ModelBreakdown,
   clampShown,
   levelPct,
   mergedTooltip,
+  Placeholders,
   shownProviders,
+  SpendHead,
 } from './shared';
-import { EmptyState, ErrorState, LoadingState, Segmented } from '../../../ui';
+import { EmptyState, ErrorState, Segmented, Tooltip } from '../../../ui';
+import { openDeepseekKey } from '../DeepseekKey';
 import { DailyBars } from './UsageChart';
 
 export function OverviewView({ accounts, cost, now }: { accounts: UsageAccount[]; cost?: CostReport; now: number }) {
@@ -57,9 +59,10 @@ export function OverviewView({ accounts, cost, now }: { accounts: UsageAccount[]
   return (
     <>
       <Spend />
+      {!snapshot && <Placeholders label={t('usage.accounts')} />}
       {snapshot && accounts.length === 0 && <EmptyState>{t('usage.empty')}</EmptyState>}
       {noDeepseek && (
-        <button className="link usage-add-key" onClick={() => setView({ tab: 'deepseek' })}>
+        <button className="link usage-add-key" onClick={() => openDeepseekKey()}>
           {t('usage.deepseek.add')}
         </button>
       )}
@@ -116,31 +119,32 @@ function AccountRow({
   const barWindow: UsageWindow | undefined =
     usedPct !== undefined ? (merged ? { kind: 'session', usedPct } : w ? { ...w, usedPct } : { kind: 'monthly', usedPct }) : undefined;
   return (
-    <button
-      className={`usage-row level-${usedPct !== undefined ? levelPct(usedPct) : 'none'}`}
-      data-account={a.key}
-      style={{ '--brand': providerColor(a.provider) } as React.CSSProperties}
-      title={merged ? mergedTooltip(a) : undefined}
-      onClick={() => setView({ tab: a.provider })}
-    >
-      <ProviderLogo provider={a.provider} />
-      <span className="usage-row-text">
-        <span className="usage-row-title">
-          <b>{providerName(a.provider)}</b>
-          {merged && <span className="muted">{t('usage.accountCount', { n: a.accountCount })}</span>}
-          {!merged && a.email && showEmail && <span className="muted ellipsis">{a.email}</span>}
-          {!merged && a.plan && <span className="muted">{a.plan}</span>}
-          <AccountStatusBadge a={a} status={effectiveStatus} />
+    <Tooltip content={merged ? mergedTooltip(a) : undefined}>
+      <button
+        className={`usage-row level-${usedPct !== undefined ? levelPct(usedPct) : 'none'}`}
+        data-account={a.key}
+        style={{ '--brand': providerColor(a.provider) } as React.CSSProperties}
+        onClick={() => setView({ tab: a.provider })}
+      >
+        <ProviderLogo provider={a.provider} />
+        <span className="usage-row-text">
+          <span className="usage-row-title">
+            <b>{providerName(a.provider)}</b>
+            {merged && <span className="muted">{t('usage.accountCount', { n: a.accountCount })}</span>}
+            {!merged && a.email && showEmail && <span className="muted ellipsis">{a.email}</span>}
+            {!merged && a.plan && <span className="muted">{a.plan}</span>}
+            <AccountStatusBadge a={a} status={effectiveStatus} />
+          </span>
+          {subtitle && <span className="usage-row-window muted ellipsis">{subtitle}</span>}
         </span>
-        {subtitle && <span className="usage-row-window muted ellipsis">{subtitle}</span>}
-      </span>
-      {shown !== undefined && barWindow && (
-        <span className="usage-row-meter">
-          <span className="usage-row-pct">{merged ? `~${Math.round(shown)}%` : `${Math.round(shown)}%`}</span>
-          <Bar w={barWindow} remaining={remaining} small label={merged ? t('usage.allAccounts', { n: a.accountCount }) : undefined} />
-        </span>
-      )}
-    </button>
+        {shown !== undefined && barWindow && (
+          <span className="usage-row-meter">
+            <span className="usage-row-pct">{merged ? `~${Math.round(shown)}%` : `${Math.round(shown)}%`}</span>
+            <Bar w={barWindow} remaining={remaining} small label={merged ? t('usage.allAccounts', { n: a.accountCount }) : undefined} />
+          </span>
+        )}
+      </button>
+    </Tooltip>
   );
 }
 
@@ -169,20 +173,27 @@ function Spend() {
   const isTokens = metric === 'tokens';
   return (
     <section className="usage-card usage-spend">
-      <div className="usage-card-line">
-        <span className="usage-heading">{t(isTokens ? 'usage.tokens.title' : 'usage.spend.title', { days: costDays })}</span>
-        <span className="spacer" />
-        <MetricSwitch />
-        <Segmented<'7' | '30' | '90'>
-          size="sm"
-          aria-label={t('usage.spend.days')}
-          value={String(costDays) as '7' | '30' | '90'}
-          onChange={(d) => setView({ costDays: Number(d) as 7 | 30 | 90 })}
-          options={(['7', '30', '90'] as const).map((d) => ({ value: d, label: t('usage.cost.days', { n: Number(d) }) }))}
-        />
-      </div>
+      <SpendHead
+        title={t(isTokens ? 'usage.tokens.title' : 'usage.spend.title', { days: costDays })}
+        more={[
+          {
+            id: 'days',
+            kind: 'custom',
+            label: t('usage.spend.days'),
+            render: () => (
+              <Segmented<'7' | '30' | '90'>
+                size="sm"
+                aria-label={t('usage.spend.days')}
+                value={String(costDays) as '7' | '30' | '90'}
+                onChange={(d) => setView({ costDays: Number(d) as 7 | 30 | 90 })}
+                options={(['7', '30', '90'] as const).map((d) => ({ value: d, label: t('usage.cost.days', { n: Number(d) }) }))}
+              />
+            ),
+          },
+        ]}
+      />
       {costError && <ErrorState onRetry={() => void fetchCost()}>{t('usage.cost.failed', { error: codeText(costError) })}</ErrorState>}
-      {!cost && costLoading && <LoadingState>{t('usage.cost.loading')}</LoadingState>}
+      {!cost && costLoading && <Placeholders label={t('usage.cost.loading')} />}
       {cost &&
         (() => {
           const rows = cost.rows;
@@ -220,7 +231,7 @@ function Spend() {
               </div>
               {isTokens && <KindBreakdown kinds={kinds} />}
               <DailyBars rows={rows} days={costDays} stacked metric={metric} />
-              <div className="usage-legend">
+              <div className="ui-flow usage-legend">
                 {shownProviders([], cost).map((p) => {
                   const mine = rows.filter((r) => r.provider === p);
                   return (

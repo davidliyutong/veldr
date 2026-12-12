@@ -1,17 +1,17 @@
-import { Link } from 'react-router';
+import { useNavigate } from 'react-router';
+import { EmptyState } from '../../../../web/src/ui/States.tsx';
+import { Page } from '../components/Page.tsx';
+import { HOME } from '../components/nav.ts';
 import { useI18n } from '../i18n/index.tsx';
 
 export function NotFoundPage() {
   const { t } = useI18n();
+  const navigate = useNavigate();
   return (
-    <div className="empty-state" style={{ paddingTop: 72 }}>
-      <h1 style={{ margin: 0, fontSize: 22 }}>{t('notFound.title')}</h1>
-      <p className="muted" style={{ margin: 0 }}>
+    <Page title={t('notFound.title')}>
+      <EmptyState title={t('notFound.title')} action={{ label: t('notFound.goHome'), onPress: () => navigate(HOME) }}>
         {t('notFound.desc')}
-      </p>
-      <Link to="/settings" className="btn btn-primary" style={{ marginTop: 8 }}>
-        {t('notFound.goHome')}
-      </Link>
-    </div>
+      </EmptyState>
+    </Page>
   );
 }

@@ -34,9 +34,11 @@ import { lazyPlugin } from './lazy';
 import { NewTabGroup, type PluginDef } from './api';
 import { togglePanel } from '../components/RightBar';
 import { transfersPlugin } from './transfers';
+import { basketPlugin } from './basket';
 import { CODE_VIEW, CodeIcon, codePaneFolder, codePaneTitle, VSCODE_PLUGIN } from './vscode/view';
 import { agentsPlugin } from './agents';
 import { dictationAvailable } from './ai/available';
+import { RESULT_ICON, RESULT_VIEW, resultIconFor, resultTitle } from './ai/resultView';
 import { browserMessage, openBrowserWebLink } from './browser/api';
 import { appIconComponent } from './browser/appIcons';
 import { onWebAppsChange, resolveApp, useBrowserTabIndicator } from './browser/webApps';
@@ -106,8 +108,8 @@ const guiPlugin = lazyPlugin(
     icon: AppWindow,
     enableSetting: 'gui.enabled',
     activationEvents: ['onStartupFinished'],
-    statusWidgets: [{ id: 'gui', title: 'plugins.gui.title' }],
-    headerActions: [{ id: 'gui.pane', keepInNarrow: true }],
+    statusWidgets: [{ id: 'gui', title: 'plugins.gui.title', priority: 40 }],
+    headerActions: [{ id: 'gui.pane', priority: 50 }],
     settings: { section: 'gui', hasExtra: true, extraScope: 'machine', hiddenKeys: ['gui.gpuChoice'] },
     standaloneRoutes: [
       {
@@ -140,8 +142,8 @@ const vscodePlugin = lazyPlugin(
     legacyLeafKind: 'code',
     liveViews: true,
     overlays: [{ id: 'vscode.layer' }],
-    headerActions: [{ id: 'vscode.terminal' }],
-    hasMenus: ['terminalPane', 'machine', 'workspace', 'terminalTab', 'filePath'],
+    headerActions: [{ id: 'vscode.terminal', priority: 5 }],
+    hasMenus: ['terminal', 'machine', 'workspace', 'tab', 'file', 'dir'],
     hubEventTypes: ['bridge.send', 'bridge.download', 'bridge.focus', 'bridge.close', 'bridge.leave'],
     settings: { section: 'codeServer', aliases: ['vscode'], keywords: ['vscode'] },
     paneViews: {
@@ -154,9 +156,12 @@ const vscodePlugin = lazyPlugin(
       },
     },
     commands: {
-      'code.open': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
-      'code.diff': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
-      'code.gitGraph': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+      'code.open': { targets: ['terminal'], enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+      'code.diff': { targets: ['terminal'], enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+      'code.gitGraph': { targets: ['terminal'], enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+      // On a VS Code pane, a machine (plugins/vscode/index.ts).
+      'code.reload': { targets: ['pane'], enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+      'code.stop': { targets: ['machine'], enabled: () => !useStore.getState().viewOnly && !!useStore.getState().machineId },
     },
     newTabItems: [{ id: 'code', title: 'plugins.vscode.title', icon: CodeIcon }],
   },
@@ -229,6 +234,7 @@ const gitPlugin = lazyPlugin(
     activationEvents: ['onService:git.repo', 'onView:files', 'onPane:files.editor'],
     settings: { section: 'git' },
     panels: [{ id: 'git', title: 'git.title', icon: GitBranch, command: 'view.panel.git' }],
+    hasAgentContext: ['gitChange', 'commit'],
     paneViews: {
       graph: {
         icon: GitGraph,
@@ -245,7 +251,28 @@ const gitPlugin = lazyPlugin(
         keepMounted: () => 'document',
       },
     },
-    commands: { 'git.graph': {} },
+    commands: {
+      'git.graph': {},
+      // On a repository (objects.ts repo), or the one the panel or the
+      // focused pane shows (plugins/git/commands.ts); a branch and a tag
+      // also on a commit.
+      ...Object.fromEntries(
+        [
+          'git.branch.create',
+          'git.branch.createNoCheckout',
+          'git.branch.rename',
+          'git.tag.create',
+          'git.stash.push',
+          'git.stash.pushTracked',
+        ].map((id) => [
+          id,
+          {
+            targets: id === 'git.branch.create' || id === 'git.tag.create' ? (['repo', 'commit'] as const) : (['repo'] as const),
+            enabled: () => !useStore.getState().viewOnly && !!useStore.getState().machineId,
+          },
+        ]),
+      ),
+    },
   },
   () => import('./git').then((m) => m.gitPlugin),
 );
@@ -260,8 +287,9 @@ const monitorPlugin = lazyPlugin(
     settings: { section: 'monitor' },
     panels: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity, command: 'view.panel.monitor' }],
     overlays: [{ id: 'monitor.hover' }],
-    statusWidgets: [{ id: 'monitor', title: 'monitor.title', setting: 'monitor.statusBar' }],
+    statusWidgets: [{ id: 'monitor', title: 'monitor.title', setting: 'monitor.statusBar', priority: 30 }],
     newTabItems: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity }],
+    hasAgentContext: ['process'],
   },
   () => import('./monitor').then((m) => m.monitorPlugin),
 );
@@ -275,8 +303,8 @@ const usagePlugin = lazyPlugin(
     settings: { section: 'usage', hasLayout: true, controlKeys: ['usage.prices'] },
     panels: [{ id: 'usage', title: 'usage.title', icon: Gauge, command: 'view.panel.usage' }],
     statusWidgets: [
-      { id: 'usage.session', title: 'usage.session.title' },
-      { id: 'usage', title: 'usage.title', setting: 'usage.statusBar' },
+      { id: 'usage.session', title: 'usage.session.title', priority: 25 },
+      { id: 'usage', title: 'usage.title', setting: 'usage.statusBar', priority: 30 },
     ],
     receivesMessages: true,
   },
@@ -333,7 +361,7 @@ const chatPlugin = lazyPlugin(
     commands: {
       'chat.new': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
     },
-    statusWidgets: [{ id: 'chat.usage', title: 'chat.usage.title' }],
+    statusWidgets: [{ id: 'chat.usage', title: 'chat.usage.title', priority: 25 }],
     hasWorkspaceCreated: true,
     receivesMessages: true,
   },
@@ -393,7 +421,9 @@ const aiPlugin = lazyPlugin(
     activationEvents: ['onStartupFinished'],
     settings: { section: 'ai', hasLayout: true, controlKeys: ['ai.translate.defaultLanguage', 'ai.commit.language'] },
     overlays: [{ id: 'ai.host' }],
-    statusWidgets: [{ id: 'ai.translate', title: 'ai.translate.statusWidget' }],
+    // A result pinned as a pane is named before the plugin loads.
+    paneViews: { [RESULT_VIEW]: { icon: RESULT_ICON, iconFor: (_m, v) => resultIconFor(v), title: (_m, v) => resultTitle(v) } },
+    statusWidgets: [{ id: 'ai.translate', title: 'ai.translate.statusWidget', priority: 15 }],
     // Push-to-talk's command (plugins/ai/index.ts): a chord or a key a
     // browser pane forwards runs it, before the plugin loads too.
     commands: { 'ai.pushToTalk': { enabled: dictationAvailable } },
@@ -494,6 +524,7 @@ export const appPlugins: readonly PluginDef[] = [
   whiteboardPlugin,
   databasesPlugin,
   collabPlugin,
+  basketPlugin,
 ];
 
 setPanelCommand((panel) => ({ run: () => togglePanel(panel.id) }));

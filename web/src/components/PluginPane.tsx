@@ -1,8 +1,9 @@
 // The body of a plugin's pane (term/layout.ts PluginLeaf), drawn by the
 // plugin that made it (web/src/plugins); while that plugin is off or
 // unknown to this version the pane says so and keeps its place.
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
-import { Eye, Power, Puzzle } from 'lucide-react';
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { Eye, Puzzle } from 'lucide-react';
+import { actions } from '../actions';
 import { registerPane } from '../state/panes';
 import { useStore } from '../state/store';
 import * as L from '../term/layout';
@@ -21,8 +22,13 @@ import {
 import { FileWatchService, isPluginSuspended, useService, type FileWatchApi } from '../plugins/platform';
 import { t } from '../i18n';
 import { errorText } from '../lib/api';
-import { ErrorState, LoadingState } from '../ui/States';
+import { EmptyState, ErrorState, LoadingState } from '../ui/States';
+import { Tooltip } from '../ui/Tooltip';
+import { createPaneHeaderStore, PaneHeaderSlot, registerPaneHeader } from '../ui/PaneHeaderSlot';
 import { PluginBoundary } from './PluginBoundary';
+
+/** The key a pane's header finds its body's store by. */
+export const paneHeaderKey = (m: string, pane: string) => `${m}\u0000${pane}`;
 
 /** A plugin's name as the user reads it (its id when it has none). */
 export function pluginName(id: string): string {
@@ -91,11 +97,19 @@ export const PluginPane = memo(function PluginPane({
   const activate = () => {
     if (shown && !focused) onActivate?.();
   };
+  // What the body says in the pane's header (its status and actions), which
+  // the header (PaneHeader.tsx) finds by the pane.
+  const [header] = useState(createPaneHeaderStore);
+  useLayoutEffect(() => registerPaneHeader(paneHeaderKey(m, pane), header), [m, pane, header]);
   return (
     <div ref={ref} className="plugin-pane" tabIndex={-1} onMouseDownCapture={activate} onFocusCapture={activate}>
       {Body || suspended ? (
         <PluginBoundary plugin={pluginName(view.plugin)} pluginId={view.plugin} resetKey={JSON.stringify(view)}>
-          {Body && <Body m={m} pane={pane} view={view} focused={focused} shown={shown} />}
+          {Body && (
+            <PaneHeaderSlot.Provider value={header}>
+              <Body m={m} pane={pane} view={view} focused={focused} shown={shown} />
+            </PaneHeaderSlot.Provider>
+          )}
         </PluginBoundary>
       ) : loading ? (
         failed !== undefined ? (
@@ -106,13 +120,23 @@ export const PluginPane = memo(function PluginPane({
           <LoadingState />
         )
       ) : (
-        <div className="plugin-pane-off muted">
-          <span>{t(def ? 'plugins.paneOff' : 'plugins.paneUnknown', { plugin: pluginName(view.plugin) })}</span>
-          {def && !viewOnly && (
-            <button onClick={() => void setPluginSwitch(view.plugin, true)}>
-              <Power /> {t('plugins.paneTurnOn')}
-            </button>
-          )}
+        // Off, or of a plugin this version lacks: why, and the next step
+        // (turn it on; a pane of an unknown plugin can only be closed).
+        <div className="plugin-pane-off">
+          <EmptyState
+            icon={<Puzzle />}
+            action={
+              def && !viewOnly
+                ? {
+                    label: t('plugins.paneTurnOn', { plugin: pluginName(view.plugin) }),
+                    onPress: () => void setPluginSwitch(view.plugin, true),
+                  }
+                : undefined
+            }
+            secondary={viewOnly ? undefined : { label: t('command.pane.close'), onPress: () => void actions.closePane(m, pane) }}
+          >
+            {t(def ? 'plugins.paneOff' : 'plugins.paneUnknown', { plugin: pluginName(view.plugin) })}
+          </EmptyState>
         </div>
       )}
     </div>
@@ -139,9 +163,9 @@ export function ViewTitle(p: TitleProps & { view: L.PluginView }) {
   // A component of its own for the hook, which only an active plugin has.
   if (use) return <GoneTitle key={`${p.view.plugin}:${p.view.kind}`} {...p} className={className} useGone={() => use(p.m, p.view)} />;
   return (
-    <span className={className} title={p.tooltip()}>
-      {p.children}
-    </span>
+    <Tooltip content={p.tooltip()}>
+      <span className={className}>{p.children}</span>
+    </Tooltip>
   );
 }
 
@@ -158,9 +182,9 @@ export function FileTitle(p: TitleProps & { path: string }) {
   const watch = useService(FileWatchService);
   if (watch) return <GoneTitle {...p} useGone={() => watch.useFileGoneLabel(p.m, p.path)} />;
   return (
-    <span className={p.className} title={p.tooltip()}>
-      {p.children}
-    </span>
+    <Tooltip content={p.tooltip()}>
+      <span className={p.className}>{p.children}</span>
+    </Tooltip>
   );
 }
 
@@ -186,9 +210,9 @@ function GoneWatch({ useGone, onBack }: { useGone(): string | undefined; onBack(
 function GoneTitle(p: Omit<TitleProps, 'm'> & { useGone(): string | undefined }) {
   const gone = p.useGone();
   return (
-    <span className={`${p.className} ${gone ? 'is-gone' : ''}`} title={p.tooltip(gone)}>
-      {p.children}
-    </span>
+    <Tooltip content={p.tooltip(gone)}>
+      <span className={`${p.className} ${gone ? 'is-gone' : ''}`}>{p.children}</span>
+    </Tooltip>
   );
 }
 
@@ -218,6 +242,8 @@ function TabIndicatorInner({ useIndicator }: { useIndicator(): { color: string; 
   const ind = useIndicator();
   if (!ind) return null;
   return (
-    <span className="tab-profile-dot" style={{ backgroundColor: ind.color }} title={ind.title} data-profile-color={ind.color} aria-hidden />
+    <Tooltip content={ind.title}>
+      <span className="tab-profile-dot" style={{ backgroundColor: ind.color }} data-profile-color={ind.color} aria-hidden />
+    </Tooltip>
   );
 }

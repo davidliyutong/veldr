@@ -23,7 +23,7 @@ import {
 } from '../model';
 import { ProviderLogo } from '../../../components/AgentIcon';
 import { AccountStatusBadge, Bar, accountStatus, clampShown, issueReason, level, levelPct } from './shared';
-import type { Status } from '../../../ui';
+import { Tooltip, type Status } from '../../../ui';
 
 /** The look of the note that says what an account's state means. */
 const HINT_TONE: Partial<Record<Status, string>> = { attention: 'warning', error: 'error' };
@@ -254,16 +254,12 @@ export function AccountCard({
           {(bad || effectiveStatus !== 'ok') && (
             <div className="usage-notes">
               {bad && (
-                <a
-                  className={`usage-incident ${incident.indicator}`}
-                  href={incident.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  title={incident.description}
-                >
-                  <AlertTriangle />
-                  {incident.description || t('usage.incident')}
-                </a>
+                <Tooltip content={incident.description}>
+                  <a className={`usage-incident ${incident.indicator}`} href={incident.url} target="_blank" rel="noreferrer">
+                    <AlertTriangle />
+                    {incident.description || t('usage.incident')}
+                  </a>
+                </Tooltip>
               )}
               {effectiveStatus !== 'ok' && allDisabled && (
                 <p className="usage-footnote muted usage-disabled-note">

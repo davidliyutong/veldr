@@ -4,15 +4,21 @@
 // with it too, so that both clients color them alike.
 import type { AgentStatus } from '../lib/machine';
 import { t } from '../i18n';
+import { Tooltip } from '../ui/Tooltip';
 
 export function statusLabel(s: AgentStatus): string {
   return t(`status.${s}`);
 }
 
-/** labelled: the dot is an image a screen reader names by its title (the
- * phone's rows, where nothing else says the state). */
+/** The state's name (or title) is the dot's hint. labelled: the dot is an
+ * image a screen reader names by it too (the phone's rows, where nothing
+ * else says the state). */
 export function StatusDot({ status, title, labelled }: { status?: AgentStatus | null; title?: string; labelled?: boolean }) {
   const s = status ?? 'unknown';
   const name = title ?? statusLabel(s);
-  return <span className={`dot dot-${s}`} title={name} {...(labelled ? { role: 'img', 'aria-label': name } : {})} />;
+  return (
+    <Tooltip content={name}>
+      <span className={`dot dot-${s}`} {...(labelled ? { role: 'img', 'aria-label': name } : {})} />
+    </Tooltip>
+  );
 }

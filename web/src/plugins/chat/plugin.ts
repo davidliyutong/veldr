@@ -12,10 +12,10 @@ import { useStore } from '../../state/store';
 import type { PaneViewProps, PluginDef, PluginSettingsLayoutProps, PluginSettingsProps } from '../api';
 import { ChatImportService } from '../platform';
 import { ChatHeader } from './ChatHeader';
-import { ChatsActions } from './ChatsActions';
 import { chatImportApi } from './imports';
 import { agentName, brandKindIcon, chatMenu, kindIcon, kindsMenu, machineLabel, newChat, newTabTitle, startRename } from './ops';
 import { chatViewStatus } from './status';
+import { chatHandTargets } from './handTargets';
 import {
   agentsKnown,
   applyMessage,
@@ -78,7 +78,7 @@ export function makeChatPlugin(ui: ChatPluginComponents): PluginDef {
       extra: ui.ChatSettingsExtra,
       extraInMachineScope: true,
     },
-    panels: [{ id: CHAT_PLUGIN, title: 'chat.panel.chats', icon: MessagesSquare, component: ui.ChatsPanel, actions: ChatsActions }],
+    panels: [{ id: CHAT_PLUGIN, title: 'chat.panel.chats', icon: MessagesSquare, component: ui.ChatsPanel }],
     paneViews: {
       [CHAT_VIEW]: {
         icon: BotMessageSquare,
@@ -125,7 +125,7 @@ export function makeChatPlugin(ui: ChatPluginComponents): PluginDef {
         run: newChatCommand,
       },
     },
-    statusItems: [{ id: 'chat.usage', title: 'chat.usage.title', component: ui.ChatUsageItem }],
+    statusItems: [{ id: 'chat.usage', title: 'chat.usage.title', component: ui.ChatUsageItem, priority: 25 }],
     newTabItems(m) {
       follow();
       void loadAgents(m);
@@ -149,5 +149,6 @@ export function makeChatPlugin(ui: ChatPluginComponents): PluginDef {
       applyMessage(m, data);
     },
     viewStatus: chatViewStatus,
+    agentTargets: chatHandTargets,
   };
 }

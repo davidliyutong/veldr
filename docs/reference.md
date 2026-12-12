@@ -58,14 +58,18 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | Setting | Values | Default | Flag | Scope | Owner |
 | --- | --- | --- | --- | --- | --- |
 | `appearance.theme` | `system`, `light`, `dark` | `"system"` | – | – | `ui` |
+| `appearance.contrast` | `system`, `standard`, `high` | `"system"` | – | – | `ui` |
 | `appearance.colorTheme` | `blue`, `vscode`, `teal`, `violet`, `rose`, `amber`, `graphite` | `"blue"` | – | – | `ui` |
 | `appearance.language` | `auto`, `en`, `zh-CN` | `"auto"` | – | – | `ui` |
 | `appearance.uiFontSize` | integer, 11–20 | `13` | – | – | `ui` |
 | `appearance.uiFontFamily` | string | `""` | – | – | `ui` |
 | `appearance.uiCjkFontFamily` | string | `""` | – | – | `ui` |
+| `appearance.density` | `compact`, `comfortable` | `"compact"` | – | – | `ui` |
 | `window.zoom` | integer, 50–300 | `100` | – | – | `ui` |
 | `window.material` | `opaque`, `glass` | `"opaque"` | – | – | `ui` |
 | `window.opacity` | integer, 30–100 | `80` | – | – | `ui` |
+| `appearance.motion` | `system`, `full`, `reduced` | `"system"` | – | – | `ui` |
+| `appearance.wheelSteps` | `true`, `false` | `true` | – | – | `ui` |
 | `layout.undoClose` | integer, 3–120 | `5` | – | – | `ui` |
 | `layout.confirmBulkClose` | `true`, `false` | `true` | – | – | `ui` |
 | `layout.swipeTools` | `auto`, `standard`, `reversed` | `"auto"` | – | – | `ui` |
@@ -265,7 +269,8 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 Keys are changed in **Settings → Keyboard Shortcuts** or in `keybindings.json` beside `settings.json` ([04](features/04-layout-and-keyboard.md)), a list of rules `{"key", "command", "when"}`; `"command": "-<id>"` removes a key.
 
 - A key is strokes separated by spaces (a chord, `ctrl+k c`), each modifiers (`cmd`, `ctrl`, `alt`, `shift`) and a key joined by `+`. The first stroke holds `cmd`, `ctrl` or `alt`, or is a function key.
-- A modifier alone binds only `ai.pushToTalk`: `alt` held, or `alt alt` tapped twice.
+- A modifier alone binds only the commands that accept a gesture, `ai.pushToTalk` and `app.keyHints`: the modifier held (`alt`, `cmd`), or tapped twice (`alt alt`).
+- F6 binds nothing: in any combination it moves between the window's regions, terminals included ([04](features/04-layout-and-keyboard.md#keybindings)).
 - `when`: `terminal` (the main window), `editor` (the main window except while a terminal has the keyboard), `vscode`, `dialog` or `always`.
 - A command without a key (–) runs from menus, buttons and the command palette.
 
@@ -280,6 +285,9 @@ Keys are changed in **Settings → Keyboard Shortcuts** or in `keybindings.json`
 | `app.addMachine` | `terminal` | – | – | – |
 | `app.fullDiskAccess` | `terminal` | – | – | – |
 | `ai.pushToTalk` | `always` | `alt` | `alt` | `alt` |
+| `app.undo` | `editor` | `cmd+z` | `ctrl+z` | `ctrl+z` |
+| `app.undoHistory` | `terminal` | – | – | – |
+| `app.keyHints` | `always` | `cmd` | `ctrl` | `ctrl` |
 | `workspace.switch` | `terminal` | `cmd+p` | `ctrl+shift+k` | `ctrl+shift+k` |
 | `workspace.next` | `terminal` | `cmd+ctrl+down` | `ctrl+shift+pagedown` | `ctrl+alt+down` |
 | `workspace.previous` | `terminal` | `cmd+ctrl+up` | `ctrl+shift+pageup` | `ctrl+alt+up` |
@@ -335,6 +343,7 @@ Keys are changed in **Settings → Keyboard Shortcuts** or in `keybindings.json`
 | `agents.preview.cycle` | `terminal` | `cmd+shift+v` | – | – |
 | `view.toggleSidebar` | `terminal` | `cmd+b` | `ctrl+shift+b` | `ctrl+shift+b` |
 | `view.togglePanel` | `terminal` | `cmd+alt+b` | `alt+shift+b` | `alt+shift+b` |
+| `view.toggleDock` | `terminal` | `cmd+j` | `ctrl+shift+j` | `ctrl+shift+j` |
 | `view.panel.next` | `terminal` | – | – | – |
 | `view.panel.previous` | `terminal` | – | – | – |
 | `view.panel.files` | `terminal` | `cmd+shift+e` | `ctrl+shift+e` | `ctrl+shift+e` |
@@ -348,14 +357,28 @@ Keys are changed in **Settings → Keyboard Shortcuts** or in `keybindings.json`
 | `view.panel.search` | `terminal` | `cmd+shift+f` | `ctrl+alt+f` | `ctrl+alt+f` |
 | `view.panel.collab` | `terminal` | – | – | – |
 | `view.panel.whiteboard` | `terminal` | – | – | – |
+| `transfers.show` | `terminal` | – | – | – |
+| `view.panel.basket` | `terminal` | – | – | – |
 | `browser.forwards` | `terminal` | – | – | – |
 | `find.open` | `terminal` | `cmd+f` | `ctrl+shift+f` | `ctrl+shift+f` |
 | `find.next` | `terminal` | `cmd+g` | – | – |
 | `find.previous` | `terminal` | `cmd+shift+g` | – | – |
-| `code.open` | `terminal` | `cmd+j` | `ctrl+shift+j` | `ctrl+shift+j` |
+| `code.open` | `terminal` | – | – | – |
 | `code.diff` | `terminal` | – | – | – |
 | `code.gitGraph` | `terminal` | – | – | – |
+| `code.reload` | `terminal` | – | – | – |
+| `code.stop` | `terminal` | – | – | – |
 | `git.graph` | `terminal` | – | – | – |
+| `git.branch.create` | `terminal` | – | – | – |
+| `git.branch.createNoCheckout` | `terminal` | – | – | – |
+| `git.branch.rename` | `terminal` | – | – | – |
+| `git.tag.create` | `terminal` | – | – | – |
+| `git.stash.push` | `terminal` | – | – | – |
+| `git.stash.pushTracked` | `terminal` | – | – | – |
+| `agent.handTo` | `terminal` | – | – | – |
+| `basket.add` | `terminal` | – | – | – |
+| `basket.handTo` | `terminal` | – | – | – |
+| `basket.clear` | `terminal` | – | – | – |
 
 <!-- end of make tokens: commands -->
 

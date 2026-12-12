@@ -13,33 +13,78 @@
   user-select: none;
 }
 /* Every item of the status bar is a stretch of text or a button as high
-   as a small control, with the same padding and the bar's text color;
-   only the focused pane's description gives way to a narrow window. */
-.statusbar > * {
+   as a small control, with the same padding and the bar's text color. At
+   the left the connection, view only, the machines and the focused pane's
+   description, which gives way first to a narrow window (its ellipsis);
+   at the right the other items, one line (the kit's ActionBar) whose
+   lowest priorities fold into its "⋯" at the far right. */
+.statusbar > *,
+.statusbar-items > .ui-action-custom > * {
   height: var(--ctl-sm);
   line-height: var(--ctl-sm);
   padding: 0 6px;
   color: var(--fg-dim);
 }
-.statusbar > :not(.ellipsis):not(.spacer) {
+.statusbar > :not(.statusbar-pane):not(.statusbar-items),
+.statusbar-items > .ui-action-custom > * {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   flex: none;
   white-space: nowrap;
 }
-.statusbar > .spacer {
+.statusbar-pane {
+  flex: 0 1000 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+.statusbar > .statusbar-items {
+  height: var(--ctl-sm);
+  margin-left: auto;
   padding: 0;
 }
-.statusbar > .status-widget {
+.statusbar-items > .ui-action-custom > .status-widget {
   padding: 0;
+}
+.statusbar-items > .ui-icon-button {
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
 }
 .status-menu-blank {
   display: inline-block;
   width: var(--ic-sm);
   height: var(--ic-sm);
 }
-/* The connection: a dot of its state beside plain text. */
+/* The connection: a dot of its state beside plain text, a button whose
+   popover says why it was lost and offers Retry. */
+.conn {
+  min-height: 0;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: none;
+  font: inherit;
+  cursor: pointer;
+}
+.conn:hover {
+  color: var(--fg);
+  background: var(--bg-3);
+}
+.statusbar-conn-card {
+  width: min(320px, calc(100vw - 16px));
+  padding: 8px 10px;
+  font-size: var(--fs-md);
+}
+.statusbar-conn-card p {
+  margin: 4px 0 0;
+}
+.statusbar-conn-title {
+  font-weight: 600;
+}
+.statusbar-conn-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
+}
 .conn::before {
   content: '';
   width: 7px;
@@ -51,10 +96,8 @@
   background: var(--warning);
   animation: pulse 1.2s infinite;
 }
-@media (prefers-reduced-motion: reduce) {
-  .conn.off::before {
-    animation: none;
-  }
+:root[data-motion='reduced'] .conn.off::before {
+  animation: none;
 }
 .statusbar .lucide {
   width: var(--ic-sm);
@@ -90,61 +133,4 @@
   padding: 1px 4px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
-}
-
-/* Shared tray buttons and anchored status-bar popovers (used by transfers,
-   monitor, usage, and gui status widgets). */
-.gui-menu-anchor {
-  position: relative;
-  display: inline-flex;
-}
-.gui-count {
-  font-size: var(--fs-sm);
-  font-variant-numeric: tabular-nums;
-}
-.gui-tray {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: var(--ctl-sm);
-  min-height: 0;
-  padding: 0 6px;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--fg-dim);
-  font: inherit;
-  cursor: pointer;
-}
-.gui-tray:hover {
-  color: var(--fg);
-  background: var(--bg-3);
-}
-.gui-tray.attention {
-  color: var(--accent);
-  background: var(--accent-soft);
-}
-.gui-tray .lucide {
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-  flex: none;
-}
-.gui-menu {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 4px);
-  z-index: 40;
-  min-width: 240px;
-  max-width: 420px;
-  max-height: 50vh;
-  overflow: auto;
-  padding: 4px;
-  background: var(--bg-2);
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius);
-  box-shadow: 0 12px 32px var(--shadow);
-}
-.statusbar .gui-menu {
-  top: auto;
-  bottom: calc(100% + 6px);
 }

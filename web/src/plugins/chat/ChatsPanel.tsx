@@ -1,16 +1,24 @@
-// The right sidebar's Chats panel: the chats of the machine shown, those
-// that need the user first (blocked, then done), then those working, then
-// the others, the latest first; a click shows the chat (its pane, else a
-// new tab), and each can be closed or archived. Archived chats are listed
-// apart, folded, below them: each can be restored (also by showing it) or
-// deleted. Chats of a list are selected together with ⌘/Ctrl- and
-// Shift-clicks, which show none of them (ui/useSelection.ts): the bar above
-// the list, a row's menu and Delete then act on all of them, asking once
-// before deleting. A double click on a chat's title, F2 or its menu renames
-// it in place. A new chat starts from the panel's header (ChatsActions). Below the chats, the agents'
-// earlier sessions of the focused pane's directory, which open as chats
+// The right sidebar's Chats panel: the chats of the machine it acts on (its
+// scope, the header's third row: the pane's machine, the machine shown for
+// the sidebar's, or the one it is pinned to), those that need the user
+// first (blocked, then done), then those working, then the others, the
+// latest first; each row says what its agent waits for. A
+// click shows the chat (its pane, else a new tab), and each can be closed or
+// archived. Archived chats are listed apart, folded, below them: each can be
+// restored (also by showing it) or deleted. The header's filter narrows
+// them all by title, agent or folder. Chats of a list are selected
+// together in the selection mode (the header's Select, or a row's menu) or
+// with ⌘/Ctrl- and Shift-clicks, which show none of them (the kit's List):
+// the bar above the list, a row's menu and Delete then act on all of them,
+// with the guards of docs/features/52-ui-components.md (Undo for archiving,
+// a hold while agents work, one question before deleting). A double click
+// on a chat's title, F2 or its menu renames it in place. A new chat starts
+// from the header's "+" (a menu of the agents the machine offers); the
+// empty space's menu and the header's "⋯" have New Chat, Show Archived and
+// the chat hosts' settings. Below the chats, the agents' earlier sessions
+// of the machine's focused pane's directory, which open as chats
 // (Sessions.tsx).
-import { useEffect, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import {
   Archive,
   ArchiveRestore,
@@ -20,28 +28,43 @@ import {
   CornerUpLeft,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   MessagesSquare,
   MonitorOff,
   Pencil,
+  Plus,
+  SearchX,
+  Settings,
   Trash2,
 } from 'lucide-react';
-import { openMenu, type MenuEntry } from '../../contextMenu';
+import { openMenu, openMenuAt, type MenuEntry } from '../../contextMenu';
+import { commandItem, commandsFor } from '../../commandItem';
+import { confirmDialog } from '../../dialog';
 import { relativeTime } from '../../conversation/format';
 import { locale, t } from '../../i18n';
 import { shortPath, statusRank, type AgentStatus } from '../../lib/machine';
+import type { ObjectRef } from '../../objects';
+import { MachineScope } from '../../components/MachineScope';
+import { usePanelScope } from '../../state/panelScope';
 import { useStore } from '../../state/store';
 import {
   Badge,
   EmptyState,
+  HoldButton,
+  IconButton,
   InlineRename,
   List,
-  ListRow,
   LoadingState,
-  SelectionBar,
+  NoticeBar,
+  RowContent,
   StatusBadge,
+  Tooltip,
   renameClick,
-  useSelection,
-  type RowSelection,
+  usePanelHeader,
+  useSelectionMode,
+  type CollectionTargets,
+  type SelectionModeControl,
 } from '../../ui';
 import {
   agentName,
@@ -54,6 +77,8 @@ import {
   exportChatMenu,
   exportChatsMenu,
   kindIcon,
+  kindsMenu,
+  machineLabel,
   openChat,
   renameChat,
   restartHost,
@@ -65,6 +90,7 @@ import { PastSessions } from './Sessions';
 import { follow, hostBusy, loadAgents, useChats } from './state';
 import { watchHosts } from './hostReminder';
 import { stateLabel, stateStatus } from './ChatHeader';
+import { CHAT_PLUGIN } from './view';
 
 /** How many chats the panel lists at first, and how many more each
  * "Show more" adds. */
@@ -80,10 +106,47 @@ export function panelOrder(list: readonly ChatState[]): ChatState[] {
   return [...list].sort((a, b) => attention(b) - attention(a) || b.updated.localeCompare(a.updated));
 }
 
+/** What a chat's agent waits for, as its row says it: the user's answer
+ * (an approval or a question), its own turn, the user's reading of its
+ * reply, the user's next message; undefined where its state's badge says
+ * what there is (closed, stopped). */
+export function waitText(st: ChatState): string | undefined {
+  if (st.state === 'waiting' || st.status === 'blocked') return t('chat.panel.wait.answer');
+  if (st.state === 'starting') return t('chat.panel.wait.starting');
+  if (st.state === 'working') return t('chat.panel.wait.working');
+  if (st.state === 'sleeping') return t('chat.panel.wait.sleeping');
+  if (st.status === 'done') return t('chat.panel.wait.reply');
+  if (st.state === 'idle') return t('chat.panel.wait.message');
+  return undefined;
+}
+
+/** A turn runs: ending the agent now loses it. */
+const atWork = (st: ChatState) => st.state === 'working' || st.state === 'waiting' || st.state === 'starting';
+
+const chatKey = (st: ChatState) => st.id;
+
 const EMPTY: Record<string, ChatState> = {};
 
+/** The header's New button of the panel whose body holds el, to open what
+ * it asks for under it (wherever the header is drawn: the sidebar, a pane,
+ * the dock). */
+function headerNew(el: Element | null): HTMLElement | null {
+  for (let a = el?.parentElement; a; a = a.parentElement) {
+    const b = a.querySelector<HTMLElement>('[data-action="panel.new"]:not([data-folded])');
+    if (b) return b;
+  }
+  return null;
+}
+
+/** The menu items of the commands that act on these objects, after a line. */
+function objectCommands(refs: readonly ObjectRef[]): MenuEntry[] {
+  const ids = refs.length ? commandsFor(refs) : [];
+  return ids.length ? ['sep', ...ids.map((id) => commandItem(id, refs))] : [];
+}
+
 export function ChatsPanel() {
-  const m = useStore((s) => s.machineId);
+  const scope = usePanelScope(CHAT_PLUGIN);
+  const m = scope.m;
   const ready = useStore((s) => (m ? s.machines[m]?.status === 'ready' : false));
   const viewOnly = useStore((s) => s.viewOnly);
   const home = useStore((s) => (m ? s.machines[m]?.info?.home : undefined));
@@ -95,6 +158,9 @@ export function ChatsPanel() {
   const [shown, setShown] = useState(SHOWN_CHATS);
   const [showArchived, setShowArchived] = useState(false);
   const [shownArchived, setShownArchived] = useState(SHOWN_CHATS);
+  const [query, setQuery] = useState('');
+  const mode = useSelectionMode();
+  const root = useRef<HTMLDivElement>(null);
   useEffect(() => {
     watchHosts();
     return follow();
@@ -104,41 +170,128 @@ export function ChatsPanel() {
     setShownArchived(SHOWN_CHATS);
     if (m && ready) void loadAgents(m);
   }, [m, ready]);
-  const list = useMemo(() => panelOrder(Object.values(states).filter((st) => !st.archived)), [states]);
-  const archived = useMemo(
-    () =>
-      Object.values(states)
-        .filter((st) => st.archived)
-        .sort((a, b) => b.updated.localeCompare(a.updated)),
-    [states],
+  const needle = query.trim().toLocaleLowerCase();
+  const matches = useMemo(
+    () => (st: ChatState) => !needle || [st.title, agentName(st.kind), st.cwd].some((s) => !!s && s.toLocaleLowerCase().includes(needle)),
+    [needle],
   );
+  const all = useMemo(() => Object.values(states), [states]);
+  const list = useMemo(() => panelOrder(all.filter((st) => !st.archived && matches(st))), [all, matches]);
+  const archived = useMemo(
+    () => all.filter((st) => st.archived && matches(st)).sort((a, b) => b.updated.localeCompare(a.updated)),
+    [all, matches],
+  );
+  const archivedCount = useMemo(() => all.filter((st) => st.archived).length, [all]);
+
+  const canNew = !!m && !viewOnly;
+  /** New: a menu of the agents the machine offers, under the "+" (or the
+   * empty state's button that asked). */
+  const newMenu = (from?: Element | null) => {
+    if (!m) return;
+    // No agent to offer still answers: it says so (an empty menu would do
+    // nothing at all).
+    const empty = t('chat.noAgents', { machine: machineLabel(m) });
+    const button = from ?? headerNew(root.current);
+    if (button) return openMenuAt(button, kindsMenu(m), empty);
+    const r = root.current?.getBoundingClientRect();
+    openMenu(
+      { clientX: r?.right ?? 0, clientY: r?.top ?? 0, type: 'click', preventDefault() {}, stopPropagation() {} },
+      kindsMenu(m),
+      empty,
+    );
+  };
+  const openSettings = () => useStore.getState().openSettings({ page: 'chat', ...(m ? { machine: m } : {}) });
+
+  /** The empty space's menu (and the header's "⋯"): a new chat, the
+   * archived chats shown or not, the chat hosts' settings. */
+  const blankMenu = (): MenuEntry[] => {
+    const out: MenuEntry[] = [];
+    if (canNew) {
+      const kinds = ready ? kindsMenu(m!) : [];
+      out.push(
+        kinds.length
+          ? { label: t('chat.new'), icon: <Plus />, submenu: kinds }
+          : {
+              label: t('chat.new'),
+              icon: <Plus />,
+              disabled: true,
+              disabledReason: ready ? { text: t('chat.noAgents', { machine: machineLabel(m!) }) } : 'offline',
+            },
+      );
+    }
+    if (archivedCount)
+      out.push({
+        label: t(showArchived ? 'chat.panel.hideArchived' : 'chat.panel.showArchived'),
+        icon: showArchived ? <EyeOff /> : <Eye />,
+        run: () => setShowArchived((v) => !v),
+      });
+    // The machine it acts on: its chat host and trusted folders are in its scope.
+    out.push('sep', { label: t('chat.manage.open'), icon: <Settings />, run: openSettings });
+    return out;
+  };
+
+  usePanelHeader({
+    onNew: canNew ? () => newMenu() : undefined,
+    newLabel: t('chat.new'),
+    newDisabledReason: ready ? undefined : 'offline',
+    selection: m && all.length ? mode : undefined,
+    menu: blankMenu,
+    scope: <MachineScope scope={scope} />,
+    filter: { value: query, onChange: setQuery, label: t('chat.panel.filter') },
+  });
   if (!m) return <EmptyState icon={<MessagesSquare />}>{t('chat.panel.noMachine')}</EmptyState>;
 
   const now = Date.now();
-
+  const total = all.length;
   return (
-    <div className="chat-panel">
+    <div
+      className="chat-panel"
+      ref={root}
+      // The panel's empty space, beside and below the lists, has their
+      // empty space's menu (what a row or a list opens stops here).
+      onContextMenu={(e) => {
+        if (!(e.target as Element).closest('input, textarea, [contenteditable="true"]')) openMenu(e, blankMenu());
+      }}
+    >
       {!ready && <EmptyState icon={<MonitorOff />}>{t('chat.panel.offline')}</EmptyState>}
       {ready && host?.outdated && (
-        <div className="chat-host-outdated small" role="status">
-          <span>{t('chat.host.outdatedBanner', { version: host.version })}</span>
-          {!viewOnly && (
-            <button
-              type="button"
-              className="sm"
-              disabled={busy}
-              title={busy ? t('chat.host.busyHint') : undefined}
-              onClick={() => void restartHost(m)}
-            >
-              {t('chat.host.restart')}
-            </button>
-          )}
-        </div>
+        <NoticeBar
+          tone="warning"
+          data-chat-host-outdated=""
+          text={t('chat.host.outdatedBanner', { version: host.version })}
+          actions={
+            viewOnly
+              ? []
+              : [
+                  {
+                    label: t('chat.host.restart'),
+                    onPress: () => void restartHost(m),
+                    disabledReason: busy ? { text: t('chat.host.busyHint') } : undefined,
+                  },
+                ]
+          }
+        />
       )}
-      {ready && !known && !list.length && !archived.length && <LoadingState />}
-      {ready && known && !list.length && !archived.length && <EmptyState icon={<MessagesSquare />}>{t('chat.panel.none')}</EmptyState>}
+      {ready && !known && !total && <LoadingState />}
+      {ready && known && !total && (
+        <EmptyState
+          icon={<MessagesSquare />}
+          action={
+            canNew
+              ? {
+                  label: t('chat.new'),
+                  onPress: () => newMenu(root.current?.querySelector('[data-action="new-chat"]')),
+                  'data-action': 'new-chat',
+                }
+              : undefined
+          }
+        >
+          {t('chat.panel.none')}
+        </EmptyState>
+      )}
+      {total > 0 && needle && !list.length && !archived.length && <EmptyState icon={<SearchX />}>{t('chat.panel.noMatch')}</EmptyState>}
       {list.length > 0 && (
-        <>
+        <div className="chat-list">
           <ChatList
             m={m}
             label={t('chat.panel.chats')}
@@ -147,13 +300,15 @@ export function ChatsPanel() {
             home={home}
             now={now}
             viewOnly={viewOnly}
+            mode={mode}
+            blankMenu={blankMenu}
           />
           {list.length > shown && (
             <button type="button" className="ghost sm chat-more" onClick={() => setShown((n) => n + SHOWN_CHATS)}>
               {t('chat.panel.more', { n: list.length - shown })}
             </button>
           )}
-        </>
+        </div>
       )}
       {archived.length > 0 && (
         <div className="chat-archived">
@@ -167,7 +322,7 @@ export function ChatsPanel() {
             <span>{t('chat.panel.archived', { n: archived.length })}</span>
           </button>
           {showArchived && (
-            <>
+            <div className="chat-list">
               <ChatList
                 m={m}
                 label={t('chat.panel.archivedList')}
@@ -176,6 +331,8 @@ export function ChatsPanel() {
                 home={home}
                 now={now}
                 viewOnly={viewOnly}
+                mode={mode}
+                blankMenu={blankMenu}
                 archived
               />
               {archived.length > shownArchived && (
@@ -183,11 +340,11 @@ export function ChatsPanel() {
                   {t('chat.panel.more', { n: archived.length - shownArchived })}
                 </button>
               )}
-            </>
+            </div>
           )}
         </div>
       )}
-      {ready && <PastSessions m={m} />}
+      {ready && <PastSessions m={m} filter={needle} />}
     </div>
   );
 }
@@ -202,6 +359,8 @@ function ChatList({
   home,
   now,
   viewOnly,
+  mode,
+  blankMenu,
   archived,
 }: {
   m: string;
@@ -211,109 +370,200 @@ function ChatList({
   home?: string;
   now: number;
   viewOnly: boolean;
+  mode: SelectionModeControl;
+  blankMenu(): MenuEntry[];
   archived?: boolean;
 }) {
-  const key = chats.map((c) => c.id).join(' ');
-  const ids = useMemo(() => chats.map((c) => c.id), [key]); // eslint-disable-line react-hooks/exhaustive-deps
   const [renaming, setRenaming] = useState<string>();
-  const byId = (id: string) => chats.find((c) => c.id === id);
   // Delete on chats in use archives them (it can be taken back); on
   // archived chats it deletes them, after asking.
   const remove = (picked: string[]) => void (archived ? deleteChats(m, picked) : archiveChats(m, picked));
-  // A read-only page selects too, to export several.
-  const sel = useSelection({
-    ids,
-    ...(viewOnly ? {} : { onDelete: remove, onRename: (id: string) => setRenaming(id) }),
-  });
-  const open = (picked: string[]) => {
-    for (const id of picked) {
-      const st = byId(id);
-      if (st) void openChat(m, id, st.kind);
-    }
+  const open = (picked: readonly ChatState[]) => {
+    for (const st of picked) void openChat(m, st.id, st.kind);
   };
   // Closing applies to the chats whose agent still runs: the count says so.
-  const closable = (picked: string[]) => picked.filter((id) => byId(id)?.state !== 'closed');
+  const closable = (picked: readonly ChatState[]) => picked.filter((st) => st.state !== 'closed').map((st) => st.id);
+  /** What a hold on ending the agents of these chats says it ends; none
+   * while none works (archiving is undone from its toast, stopping an idle
+   * agent loses nothing). */
+  const holdFor = (picked: readonly ChatState[]): string | undefined => {
+    const working = picked.filter(atWork);
+    if (!working.length) return undefined;
+    return working.length === 1 ? t('chat.stopHold', { agent: agentName(working[0]!.kind) }) : t('chat.stopHoldN', { n: working.length });
+  };
 
-  const menuOf = (st: ChatState): MenuEntry[] => {
-    const picked = sel.menu(st.id);
-    const n = picked.length;
+  const rowMenu = ({ items, refs }: CollectionTargets<ChatState>): MenuEntry[] => {
+    const n = items.length;
+    const ids = items.map((st) => st.id);
     if (n > 1) {
       const out: MenuEntry[] = [
-        { label: t('chat.openN', { n }), icon: <ExternalLink />, run: () => open(picked) },
-        { label: t('chat.exportN', { n }), icon: <Download />, submenu: exportChatsMenu(m, picked) },
+        { label: t('chat.openN', { n }), icon: <ExternalLink />, run: () => open(items) },
+        { label: t('chat.exportN', { n }), icon: <Download />, submenu: exportChatsMenu(m, ids) },
       ];
-      if (viewOnly) return out;
-      if (archived) out.push({ label: t('chat.restoreN', { n }), icon: <ArchiveRestore />, run: () => void restoreChats(m, picked) });
-      else {
-        const running = closable(picked);
-        if (running.length)
-          out.push({ label: t('chat.closeN', { n: running.length }), icon: <CirclePower />, run: () => void closeChats(m, running) });
-        out.push({ label: t('chat.archiveN', { n }), icon: <Archive />, run: () => void archiveChats(m, picked) });
+      if (!viewOnly) {
+        const ends = holdFor(items);
+        if (archived) out.push({ label: t('chat.restoreN', { n }), icon: <ArchiveRestore />, run: () => void restoreChats(m, ids) });
+        else {
+          const running = closable(items);
+          if (running.length)
+            out.push({
+              label: t('chat.closeN', { n: running.length }),
+              icon: <CirclePower />,
+              hold: ends,
+              run: () => void closeChats(m, running),
+            });
+          out.push({ label: t('chat.archiveN', { n }), icon: <Archive />, hold: ends, run: () => void archiveChats(m, ids) });
+        }
+        out.push('sep', { label: t('chat.deleteN', { n }), icon: <Trash2 />, danger: true, run: () => void deleteChats(m, ids) });
       }
-      out.push('sep', { label: t('chat.deleteN', { n }), icon: <Trash2 />, danger: true, run: () => void deleteChats(m, picked) });
-      return out;
+      return [...out, ...objectCommands(refs)];
     }
+    const st = items[0]!;
     const out: MenuEntry[] = [
       { label: t('chat.open'), icon: <ExternalLink />, run: () => void openChat(m, st.id, st.kind) },
       { label: t('chat.export'), icon: <Download />, submenu: exportChatMenu(m, st.id, { kind: st.kind }) },
     ];
-    if (viewOnly) return out;
-    out.splice(1, 0, { label: t('chat.rename'), icon: <Pencil />, hint: 'F2', run: () => setRenaming(st.id) });
-    if (st.archived) out.push({ label: t('chat.restore'), icon: <ArchiveRestore />, run: () => void restoreChat(m, st.id) });
-    else {
-      if (st.state !== 'closed') out.push({ label: t('chat.close'), icon: <CirclePower />, run: () => void closeChat(m, st.id) });
-      out.push({ label: t('chat.archive'), icon: <Archive />, run: () => void archiveChat(m, st.id) });
+    if (!viewOnly) {
+      out.splice(1, 0, { label: t('chat.rename'), icon: <Pencil />, hint: 'F2', run: () => setRenaming(st.id) });
+      if (st.archived) out.push({ label: t('chat.restore'), icon: <ArchiveRestore />, run: () => void restoreChat(m, st.id) });
+      else {
+        if (st.state !== 'closed') out.push({ label: t('chat.close'), icon: <CirclePower />, run: () => void closeChat(m, st.id) });
+        out.push({ label: t('chat.archive'), icon: <Archive />, run: () => void archiveChat(m, st.id) });
+      }
+      out.push('sep', { label: t('chat.delete'), icon: <Trash2 />, danger: true, run: () => void deleteChat(m, st.id) });
     }
-    out.push('sep', { label: t('chat.delete'), icon: <Trash2 />, danger: true, run: () => void deleteChat(m, st.id) });
-    return out;
+    return [...out, ...objectCommands(refs)];
   };
 
-  const n = sel.count;
-  const running = closable(sel.selected);
-  const batch = (label: string, icon: ReactNode, run: (e: MouseEvent) => void, danger = false) => (
-    <button type="button" className={danger ? 'sm danger' : 'sm'} onClick={run}>
-      {icon}
-      <span>{label}</span>
-    </button>
-  );
+  /** The bar's actions on the chats selected: Export (a read-only page
+   * too), then Restore, or Stop and Archive (held while agents work), and
+   * Delete (asked). */
+  const batch = ({ items }: CollectionTargets<ChatState>): ReactNode => {
+    const n = items.length;
+    const ids = items.map((st) => st.id);
+    const button = (key: string, label: string, icon: ReactNode, run: (e: MouseEvent<HTMLButtonElement>) => void, danger = false) => (
+      <button key={key} type="button" className={danger ? 'sm danger' : 'sm'} data-batch={key} onClick={run}>
+        {icon}
+        <span>{label}</span>
+      </button>
+    );
+    /** An action that ends agents: held while one of them works (a click
+     * that cannot be held asks). */
+    const ending = (key: string, label: string, icon: ReactNode, run: () => void) => {
+      const ends = holdFor(items);
+      const ask = async () => {
+        if (await confirmDialog({ title: label, message: ends!, confirm: label, danger: true })) run();
+      };
+      return ends ? (
+        <HoldButton
+          key={key}
+          className="sm"
+          data-batch={key}
+          hint={t('chat.holdTo', { what: ends })}
+          onConfirm={run}
+          onFallback={() => void ask()}
+        >
+          {icon}
+          <span>{label}</span>
+        </HoldButton>
+      ) : (
+        button(key, label, icon, run)
+      );
+    };
+    const running = closable(items);
+    return (
+      <>
+        {button('export', t('chat.exportN', { n }), <Download />, (e) => openMenuAt(e.currentTarget, exportChatsMenu(m, ids)))}
+        {viewOnly ? null : archived ? (
+          <>
+            {button('restore', t('chat.restoreN', { n }), <ArchiveRestore />, () => void restoreChats(m, ids))}
+            {button('delete', t('chat.deleteN', { n }), <Trash2 />, () => void deleteChats(m, ids), true)}
+          </>
+        ) : (
+          <>
+            {running.length > 0 &&
+              ending('close', t('chat.closeN', { n: running.length }), <CirclePower />, () => void closeChats(m, running))}
+            {ending('archive', t('chat.archiveN', { n }), <Archive />, () => void archiveChats(m, ids))}
+            {button('delete', t('chat.deleteN', { n }), <Trash2 />, () => void deleteChats(m, ids), true)}
+          </>
+        )}
+      </>
+    );
+  };
+
   return (
-    <>
-      {n > 1 && (
-        <SelectionBar count={n} onClear={sel.clear} className="chat-selection">
-          {batch(t('chat.exportN', { n }), <Download />, (e) => openMenu(e, exportChatsMenu(m, sel.selected)))}
-          {viewOnly ? null : archived ? (
-            <>
-              {batch(t('chat.restoreN', { n }), <ArchiveRestore />, () => void restoreChats(m, sel.selected))}
-              {batch(t('chat.deleteN', { n }), <Trash2 />, () => void deleteChats(m, sel.selected), true)}
-            </>
-          ) : (
-            <>
-              {running.length > 0 && batch(t('chat.closeN', { n: running.length }), <CirclePower />, () => void closeChats(m, running))}
-              {batch(t('chat.archiveN', { n }), <Archive />, () => void archiveChats(m, sel.selected))}
-              {batch(t('chat.deleteN', { n }), <Trash2 />, () => void deleteChats(m, sel.selected), true)}
-            </>
-          )}
-        </SelectionBar>
+    <List<ChatState>
+      label={label}
+      className={archived ? 'chat-rows-archived' : undefined}
+      items={chats}
+      getKey={chatKey}
+      textValue={(st) => st.title || agentName(st.kind)}
+      refOf={(st): ObjectRef => ({ kind: 'chat', m, chat: st.id })}
+      onAction={(_key, st) => void openChat(m, st.id, st.kind)}
+      // A read-only page selects too, to export several.
+      multiple
+      selectionMode={mode}
+      batchActions={batch}
+      onRename={viewOnly ? undefined : (key) => setRenaming(key)}
+      onDelete={viewOnly ? undefined : ({ keys }) => remove(keys)}
+      rowMenu={rowMenu}
+      blankMenu={blankMenu}
+      renderRow={(st) => (
+        <ChatRow
+          m={m}
+          st={st}
+          originTitle={st.sideOf ? states[st.sideOf]?.title : undefined}
+          home={home}
+          now={now}
+          viewOnly={viewOnly}
+          renaming={renaming === st.id}
+          onRename={(on) => setRenaming(on ? st.id : undefined)}
+        />
       )}
-      <List flush multiselectable label={label} className="chat-rows" {...sel.listProps}>
-        {chats.map((st) => (
-          <ChatRow
-            key={st.id}
-            m={m}
-            st={st}
-            originTitle={st.sideOf ? states[st.sideOf]?.title : undefined}
-            home={home}
-            now={now}
-            viewOnly={viewOnly}
-            selection={sel.rowProps(st.id)}
-            many={sel.targets(st.id).length > 1}
-            renaming={renaming === st.id}
-            onRename={(on) => setRenaming(on ? st.id : undefined)}
-            onMenu={(e) => openMenu(e, menuOf(st))}
-          />
-        ))}
-      </List>
-    </>
+      rowActions={(st, row) => {
+        // Selected, its buttons are the bar's.
+        if (viewOnly || row.selecting || row.selected || renaming === st.id) return null;
+        const title = st.title || agentName(st.kind);
+        return (
+          <span className="chat-row-actions">
+            {st.archived ? (
+              <>
+                <IconButton
+                  icon={ArchiveRestore}
+                  label={t('chat.restoreNamed', { title })}
+                  tabIndex={-1}
+                  onPress={() => void restoreChat(m, st.id)}
+                />
+                <IconButton
+                  icon={Trash2}
+                  danger
+                  label={t('chat.deleteNamed', { title })}
+                  tabIndex={-1}
+                  onPress={() => void deleteChat(m, st.id)}
+                />
+              </>
+            ) : (
+              <>
+                {st.state !== 'closed' && (
+                  <IconButton
+                    icon={CirclePower}
+                    label={t('chat.closeNamed', { title })}
+                    tabIndex={-1}
+                    onPress={() => void closeChat(m, st.id)}
+                  />
+                )}
+                <IconButton
+                  icon={Archive}
+                  label={t('chat.archiveNamed', { title })}
+                  tabIndex={-1}
+                  onPress={() => void archiveChat(m, st.id)}
+                />
+              </>
+            )}
+          </span>
+        );
+      }}
+    />
   );
 }
 
@@ -324,11 +574,8 @@ function ChatRow({
   home,
   now,
   viewOnly,
-  selection,
-  many,
   renaming,
   onRename,
-  onMenu,
 }: {
   m: string;
   st: ChatState;
@@ -336,12 +583,8 @@ function ChatRow({
   home?: string;
   now: number;
   viewOnly: boolean;
-  selection: RowSelection;
-  /** One of several chats selected: its buttons are the bar's. */
-  many: boolean;
   renaming: boolean;
   onRename(on: boolean): void;
-  onMenu(e: React.MouseEvent): void;
 }) {
   const agent = agentName(st.kind);
   const Icon = kindIcon(st.kind);
@@ -349,6 +592,7 @@ function ChatRow({
   const when = Number.isFinite(updated) ? relativeTime(updated / 1000, now, locale) : '';
   const status = (CHAT_STATUSES as readonly string[]).includes(st.status) ? st.status : 'idle';
   const label = stateLabel(st.state);
+  const wait = waitText(st);
   const title = st.title || agent;
   const sideBadge = st.sideOf ? (
     <Badge tone="accent" title={originTitle ? t('chat.sideOfHint', { title: originTitle }) : t('chat.side')} data-chat-side="">
@@ -356,73 +600,60 @@ function ChatRow({
       {t('chat.side')}
     </Badge>
   ) : undefined;
-  const stateBadge =
-    label && st.state !== 'idle' && st.state !== 'working' ? <StatusBadge status={stateStatus(st.state)}>{label}</StatusBadge> : undefined;
-  const action = (label: string, named: string, icon: ReactNode, run: () => void, danger = false) => (
-    <button type="button" className={danger ? 'icon sm danger' : 'icon sm'} aria-label={named} title={label} onClick={run}>
-      {icon}
-    </button>
-  );
+  // The states the wait line does not say (closed, stopped, in a terminal).
+  const stateBadge = label && !wait && st.state !== 'idle' ? <StatusBadge status={stateStatus(st.state)}>{label}</StatusBadge> : undefined;
+  const data = { 'data-chat': st.id, 'data-status': status, 'data-state': st.state };
+  if (renaming)
+    return (
+      <span className="chat-row" {...data}>
+        <InlineRename
+          value={st.title}
+          label={t('chat.renameField')}
+          empty="cancel"
+          unchanged="cancel"
+          onDone={(v) => {
+            onRename(false);
+            if (v) void renameChat(m, st.id, v);
+          }}
+        />
+      </span>
+    );
   return (
-    <ListRow
-      {...selection}
-      data-chat={st.id}
-      data-status={status}
-      data-state={st.state}
-      hoverActions
-      onContextMenu={onMenu}
-      // The title's text renames; the click before it has shown the chat.
-      onTitleDoubleClick={(e) => {
-        if (viewOnly || !renameClick(e)) return;
-        e.stopPropagation();
-        onRename(true);
-      }}
-      editor={
-        renaming ? (
-          <InlineRename
-            value={st.title}
-            label={t('chat.renameField')}
-            empty="cancel"
-            unchanged="cancel"
-            onDone={(v) => {
-              onRename(false);
-              if (v) void renameChat(m, st.id, v);
-            }}
-          />
-        ) : undefined
-      }
-      icon={<span className={`dot dot-${status}`} aria-hidden />}
-      title={title}
-      meta={
-        <>
-          <Icon className="chat-row-icon" aria-hidden />
-          {[agent, shortPath(st.cwd, home), when].filter(Boolean).join(' · ')}
-        </>
-      }
-      badge={
-        sideBadge || stateBadge ? (
+    <span className="chat-row" {...data}>
+      <RowContent
+        icon={<span className={`dot dot-${status}`} aria-hidden />}
+        title={
+          <Tooltip content={[title, st.cwd, wait ?? label].filter(Boolean).join(' · ')}>
+            <span>{title}</span>
+          </Tooltip>
+        }
+        // The title's text renames; the click before it has shown the chat.
+        onTitleDoubleClick={(e) => {
+          if (viewOnly || !renameClick(e)) return;
+          e.stopPropagation();
+          onRename(true);
+        }}
+        meta={
           <>
-            {sideBadge}
-            {stateBadge}
+            {wait && (
+              <span className="chat-row-wait" data-wait={status === 'blocked' || st.state === 'waiting' ? 'answer' : ''}>
+                {wait}
+                {' · '}
+              </span>
+            )}
+            <Icon className="chat-row-icon" aria-hidden />
+            {[agent, shortPath(st.cwd, home), when].filter(Boolean).join(' · ')}
           </>
-        ) : undefined
-      }
-      onOpen={() => void openChat(m, st.id, st.kind)}
-      openProps={{ title: [title, st.cwd, label].filter(Boolean).join(' · ') }}
-      actions={
-        viewOnly || many || renaming ? undefined : st.archived ? (
-          <>
-            {action(t('chat.restore'), t('chat.restoreNamed', { title }), <ArchiveRestore />, () => void restoreChat(m, st.id))}
-            {action(t('chat.delete'), t('chat.deleteNamed', { title }), <Trash2 />, () => void deleteChat(m, st.id), true)}
-          </>
-        ) : (
-          <>
-            {st.state !== 'closed' &&
-              action(t('chat.close'), t('chat.closeNamed', { title }), <CirclePower />, () => void closeChat(m, st.id))}
-            {action(t('chat.archive'), t('chat.archiveNamed', { title }), <Archive />, () => void archiveChat(m, st.id))}
-          </>
-        )
-      }
-    />
+        }
+        badge={
+          sideBadge || stateBadge ? (
+            <>
+              {sideBadge}
+              {stateBadge}
+            </>
+          ) : undefined
+        }
+      />
+    </span>
   );
 }

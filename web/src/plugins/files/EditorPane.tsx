@@ -27,8 +27,9 @@ import * as L from '../../term/layout';
 import { keptEdit } from '../../unsaved';
 import type { PaneViewProps } from '../api';
 import type { EditorViewState } from '../monaco';
+import { monacoFindKey, useMonacoFind } from '../monacoFind';
 import { CursorStatus } from './CursorStatus';
-import { EditorStatusBanners, MediaFile, TextEditorToolbar } from './editor/EditorToolbar';
+import { EditorStatusBanners, MediaFile, TextEditorHeader } from './editor/EditorToolbar';
 import { MarkdownPreview, useMarkdownFind } from './editor/MarkdownPreview';
 import { useMarkdownScrollEffects, useMarkdownState } from './editor/useMarkdownSync';
 import { isPreviewChord, useWordWrap, type EditorInstance, type KeptText } from './editor/model';
@@ -225,6 +226,15 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
 
   const changed = useQuickDiff(m, path, edRef, file.isTextReady && showEditor, editorTick);
 
+  // Find and replace in the text (the app's find bar, not Monaco's).
+  const editorFind = useMonacoFind({
+    id: monacoFindKey(m, pane),
+    container: hostRef,
+    source: () => (edRef.current ? { monaco: edRef.current.monaco, editors: [edRef.current.editor] } : undefined),
+    replace: !viewOnly && !file.locked,
+    active: file.isTextReady && showEditor && paneShown,
+  });
+
   const mdFind = useMarkdownFind({
     m,
     pane,
@@ -258,7 +268,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         if (!e.nativeEvent.repeat) md.togglePreview();
       }}
     >
-      <TextEditorToolbar
+      <TextEditorHeader
         m={m}
         pane={pane}
         view={view}
@@ -309,6 +319,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         )}
       </div>
       <CursorStatus ed={edRef} active={file.isTextReady && showEditor} tick={editorTick} />
+      {editorFind}
     </div>
   );
 }

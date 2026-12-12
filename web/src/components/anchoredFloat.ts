@@ -1,7 +1,7 @@
 // A float kept beside an anchor: a fixed element (a result card, a
 // dictation HUD) placed by a rectangle of the page (a selection's end, a
-// chat message, a composer, the bottom of a pane) as Picker's lists are
-// (placeList): below or above the anchor, on the side with more room when
+// chat message, a composer, the bottom of a pane), as the kit's popovers
+// are: below or above the anchor, on the side with more room when
 // the preferred one is too short, or inside the anchor's bottom edge; its
 // left edge at the anchor's start, centre or end, moved within the window
 // less a gutter. It is placed again when the window changes size or
@@ -10,9 +10,13 @@
 // scroll).
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
-import type { AnchorRect } from './Picker';
-
-export type { AnchorRect } from './Picker';
+/** A rectangle of the window (CSS pixels): what a float is placed by. */
+export interface AnchorRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
 
 /** Where a float goes by its anchor: below it, above it (each flipping to
  * the other side when that has more room and the float does not fit), or
@@ -35,7 +39,7 @@ export interface FloatPlacement {
   side: 'below' | 'above' | 'inside';
 }
 
-/** The gutter kept from the window's edges, as Picker's. */
+/** The gutter kept from the window's edges, as the kit's popovers'. */
 export const FLOAT_MARGIN = 8;
 /** The distance from the anchor. */
 const GAP = 6;

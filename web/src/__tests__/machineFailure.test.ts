@@ -1,13 +1,13 @@
 // The deployment failures a machine's state carries (MachineState.failure,
 // the hub's transport/errors.ts DeployCode) are explained in every
 // locale; a code the UI does not know shows as it is. What a connecting
-// machine's dial is doing (MachineState.deploy) says its step, and an
-// upload its share.
+// machine's dial is doing (MachineState.deploy) says its step (an upload's
+// share is its task's: sidebarMachines.test.ts).
 import { beforeAll, describe, expect, test } from 'vitest';
 import { setLocale, t } from '../i18n';
 import { en } from '../i18n/en';
 import { zhCN } from '../i18n/zh-CN';
-import { deployPercent, deployText, failureText } from '../lib/machine';
+import { deployText, failureText } from '../lib/machine';
 
 const CODES = ['platform_unsupported', 'cpu_unsupported', 'libs_missing', 'build_unavailable'];
 
@@ -36,13 +36,7 @@ describe('deploy progress', () => {
       expect(zhCN[`machine.deploy.${step}` as keyof typeof zhCN]).toBeTruthy();
     }
     expect(deployText({ step: 'start' })).toBe('Starting the node…');
+    expect(deployText({ step: 'upload', sent: 1, total: 3 })).toBe('Uploading the node…');
     expect(deployText({ step: 'later' as 'start' })).toBe('');
-  });
-
-  test('only an upload of known length has a share, bounded to 0-100', () => {
-    expect(deployPercent({ step: 'upload', sent: 1, total: 3 })).toBe(33);
-    expect(deployPercent({ step: 'upload', sent: 5, total: 3 })).toBe(100);
-    expect(deployPercent({ step: 'upload', sent: 0 })).toBeUndefined();
-    expect(deployPercent({ step: 'download' })).toBeUndefined();
   });
 });

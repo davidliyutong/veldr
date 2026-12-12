@@ -15,8 +15,10 @@ import { useDialog } from '../../../dialog';
 import {
   buildFlatProcessList,
   buildProcessTree,
+  branchPids,
   collectSubtreeProcesses,
-  flattenProcessTree,
+  searchProcessTree,
+  shownChildren,
   formatBytes,
   formatRate,
   formatTemp,
@@ -24,7 +26,6 @@ import {
   groupByChip,
   hottestTemp,
   peakGpuPct,
-  pointInSafeCorridor,
   tempLevel,
 } from '../model';
 import type { Metrics, ProcessInfo, ProcessesReply } from '../api';
@@ -256,18 +257,18 @@ describe('monitor model', () => {
     expect(roots[0].children.map((c) => c.proc.pid)).toEqual([100, 300]);
     expect(roots[0].descendantCount).toBe(4);
 
-    // Search for "train.py": keeps systemd -> sshd -> bash (ancestorOnly) -> python3 (direct match).
-    const filtered = flattenProcessTree(roots, new Set([100]), 'train.py');
-    expect(filtered.map((r) => [r.proc.pid, r.depth, r.ancestorOnly])).toEqual([
-      [1, 0, true],
-      [100, 1, true],
-      [200, 2, true],
-      [201, 3, false],
-    ]);
+    // Search for "train.py": keeps systemd -> sshd -> bash (their place) -> python3 (the match).
+    const found = searchProcessTree(roots, 'train.py');
+    expect([...found.kept!].sort((a, b) => a - b)).toEqual([1, 100, 200, 201]);
+    expect([...found.hits.keys()]).toEqual([201]);
+    expect(shownChildren(roots[0], found)?.map((c) => c.proc.pid)).toEqual([100]);
+    expect(shownChildren(roots[0].children[1]!, found)).toBeUndefined();
 
-    // Collapse pid 100 when query is empty hides bash and python3.
-    const collapsed = flattenProcessTree(roots, new Set([100]), '');
-    expect(collapsed.map((r) => r.proc.pid)).toEqual([1, 100, 300]);
+    // Every branch, to expand them all: with no query, all of them.
+    const all = searchProcessTree(roots, '');
+    expect(all.kept).toBeUndefined();
+    expect(branchPids(roots, all)).toEqual([1, 100, 200]);
+    expect(branchPids(roots, found)).toEqual([1, 100, 200]);
 
     // Flat list filters and sorts by memory descending.
     const flat = buildFlatProcessList(sampleProcs, 'mem', 'desc', '');
@@ -280,19 +281,8 @@ describe('monitor model', () => {
       { ...sampleProcs[0], pid: 11, ppid: 10 },
     ];
     const cycRoots = buildProcessTree(cyclic, 'pid', 'asc');
-    expect(flattenProcessTree(cycRoots, new Set(), '').length).toBe(2);
-  });
-
-  it('protects diagonal pointer travel inside the aiming corridor toward the floating card', () => {
-    const origin = { x: 180, y: 100 };
-    const card = { left: 240, right: 590, top: 80, bottom: 420 };
-    // Moving diagonally down-right across sibling rows toward the lower part of the card.
-    expect(pointInSafeCorridor({ x: 210, y: 200 }, origin, card)).toBe(true);
-    // Crossing the horizontal gap directly into the card.
-    expect(pointInSafeCorridor({ x: 235, y: 100 }, origin, card)).toBe(true);
-    // Moving away to the left or well above the card is outside the corridor.
-    expect(pointInSafeCorridor({ x: 120, y: 100 }, origin, card)).toBe(false);
-    expect(pointInSafeCorridor({ x: 210, y: 20 }, origin, card)).toBe(false);
+    const nodes = (ns: typeof cycRoots): number => ns.reduce((n, x) => n + 1 + nodes(x.children), 0);
+    expect(nodes(cycRoots)).toBe(2);
   });
 });
 
@@ -324,7 +314,7 @@ describe('monitor UI components', () => {
         gpu: { id: 'gpu', label: 'GPU Server', kind: 'ssh', status: 'ready', platform: 'linux/amd64', enabled: true, updated_at: 0 },
       },
     });
-    useMonitor.setState({ machines: {}, targetMachine: undefined });
+    useMonitor.setState({ machines: {} });
 
     host = document.createElement('div');
     document.body.append(host);
@@ -359,7 +349,10 @@ describe('monitor UI components', () => {
       btn!.click();
     });
 
-    const pop = host.querySelector('.monitor-popover');
+    // A click pins the status bar's hover card (a portal on the body).
+    const pop = document.querySelector('.monitor-popover');
+    expect(pop!.querySelector('[data-monitor-card="status"]')).not.toBeNull();
+    expect(pop!.getAttribute('data-pinned')).toBe('');
     expect(pop).not.toBeNull();
     expect(pop!.textContent).toContain('GPU Server');
     expect(pop!.querySelectorAll('.monitor-gpu-item').length).toBe(2);
@@ -394,7 +387,7 @@ describe('monitor UI components', () => {
     await act(async () => {
       host.querySelector<HTMLButtonElement>('.monitor-status-item')!.click();
     });
-    const pop = host.querySelector('.monitor-popover');
+    const pop = document.querySelector('.monitor-popover');
     expect(pop!.textContent).toContain('GPU Server');
     expect(pop!.querySelector('[data-sensors]')).toBeNull();
   });
@@ -415,21 +408,26 @@ describe('monitor UI components', () => {
       await act(async () => {
         head.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, metaKey: false }));
       });
-      expect(document.body.querySelector('.monitor-hover-card')).toBeNull();
+      await act(async () => {
+        vi.advanceTimersByTime(400);
+      });
+      expect(document.body.querySelector('[data-monitor-card="machine"]')).toBeNull();
 
       // Press Meta (Cmd) while hovering machine -> hover card opens immediately.
       await act(async () => {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Meta' }));
       });
-      const card = document.body.querySelector('.monitor-hover-card');
+      const card = document.body.querySelector('[data-monitor-card="machine"]');
       expect(card).not.toBeNull();
       expect(card!.querySelectorAll('.monitor-gpu-item').length).toBe(2);
+      // The row says which card is about it.
+      expect(head.getAttribute('aria-details')).toBe(card!.closest('.ui-hover-card')!.id);
 
       // Release Meta -> hover card closes.
       await act(async () => {
         window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Meta' }));
       });
-      expect(document.body.querySelector('.monitor-hover-card')).toBeNull();
+      expect(document.body.querySelector('[data-monitor-card="machine"]')).toBeNull();
     } finally {
       fakeSidebar.remove();
     }
@@ -453,7 +451,7 @@ describe('monitor UI components', () => {
         head.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 160, clientY: 100 }));
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Meta' }));
       });
-      const card = document.body.querySelector<HTMLElement>('.monitor-hover-card');
+      const card = document.body.querySelector<HTMLElement>('[data-monitor-card="machine"]')?.closest<HTMLElement>('.ui-hover-card');
       expect(card).not.toBeNull();
 
       // Pointer moves briefly off the machine row (e.g. across a workspace row / gap):
@@ -461,7 +459,7 @@ describe('monitor UI components', () => {
       await act(async () => {
         ws.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 210, clientY: 140, metaKey: true }));
       });
-      expect(document.body.querySelector('.monitor-hover-card')).not.toBeNull();
+      expect(document.body.querySelector('[data-monitor-card="machine"]')).not.toBeNull();
 
       // Entering the card cancels the pending close, and releasing Meta inside the card keeps it open.
       await act(async () => {
@@ -469,13 +467,14 @@ describe('monitor UI components', () => {
         window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Meta' }));
         vi.advanceTimersByTime(400);
       });
-      expect(document.body.querySelector('.monitor-hover-card')).not.toBeNull();
+      expect(document.body.querySelector('[data-monitor-card="machine"]')).not.toBeNull();
 
-      // Clicking outside dismisses the card immediately.
+      // Clicking outside dismisses the card (after its exit).
       await act(async () => {
-        ws.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true }));
+        ws.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
+        vi.advanceTimersByTime(400);
       });
-      expect(document.body.querySelector('.monitor-hover-card')).toBeNull();
+      expect(document.body.querySelector('[data-monitor-card="machine"]')).toBeNull();
     } finally {
       fakeSidebar.remove();
     }
@@ -508,7 +507,7 @@ describe('monitor UI components', () => {
         gpuHead.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 140, clientY: 100 }));
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Meta' }));
       });
-      const surface = document.body.querySelector<HTMLElement>('.monitor-hover-surface')!;
+      const surface = document.body.querySelector<HTMLElement>('[data-monitor-card="machine"]')!.closest<HTMLElement>('.ui-hover-card')!;
       vi.spyOn(surface, 'getBoundingClientRect').mockReturnValue({
         left: 240,
         right: 590,
@@ -543,11 +542,16 @@ describe('monitor UI components', () => {
       root.render(inPanel(TaskManagerPanel));
     });
 
-    // Tree view renders all 5 processes.
-    expect(host.querySelectorAll('.monitor-proc-row').length).toBe(5);
-    const pythonRow = host.querySelector<HTMLElement>('[data-pid="201"]');
+    const rows = () => host.querySelectorAll('.monitor-tm-table [role="row"][data-sel-id]');
+    // Tree view renders all 5 processes, as the kit's table nested as a tree.
+    expect(host.querySelector('.monitor-tm-table [role="treegrid"]')).not.toBeNull();
+    expect(rows().length).toBe(5);
+    const pythonRow = host.querySelector<HTMLElement>('[role="row"][data-sel-id="201"]');
     expect(pythonRow).not.toBeNull();
     expect(pythonRow!.getAttribute('aria-level')).toBe('4');
+    // Tree / List: a segmented control with words, in the header's third row.
+    const view = host.querySelector<HTMLElement>('[data-panel-header] [data-monitor-view]')!;
+    expect([...view.querySelectorAll('[role="radio"]')].map((b) => b.textContent)).toEqual([t('monitor.tm.tree'), t('monitor.tm.list')]);
 
     // Search for "train.py": keeps 3 dimmed ancestors + python3.
     const input = host.querySelector<HTMLInputElement>('.monitor-search-input')!;
@@ -556,15 +560,16 @@ describe('monitor UI components', () => {
       setter.call(input, 'train.py');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    expect(host.querySelectorAll('.monitor-proc-row').length).toBe(4);
-    expect(host.querySelectorAll('.monitor-proc-row.ancestor').length).toBe(3);
+    expect(rows().length).toBe(4);
+    expect(host.querySelectorAll('.monitor-tm-table [data-ancestor]').length).toBe(3);
 
     // Switch to Flat List: shows only the 1 matching process.
-    const listBtn = host.querySelector<HTMLButtonElement>('[role="radio"][title="Flat list"]')!;
+    const listBtn = view.querySelector<HTMLButtonElement>('[role="radio"][data-value="list"]')!;
     await act(async () => {
       listBtn.click();
     });
-    expect(host.querySelectorAll('.monitor-proc-row').length).toBe(1);
+    expect(rows().length).toBe(1);
+    expect(host.querySelector('.monitor-tm-table [role="grid"]')).not.toBeNull();
 
     // Click Terminate button on python3 -> sends POST /signal.
     const lists = () => vi.mocked(globalThis.fetch).mock.calls.filter(([url]) => String(url).endsWith('/processes')).length;
@@ -593,7 +598,7 @@ describe('monitor UI components', () => {
     const signals = () => vi.mocked(globalThis.fetch).mock.calls.filter(([url]) => String(url).endsWith('/signal')).length;
     const lists = () => vi.mocked(globalThis.fetch).mock.calls.filter(([url]) => String(url).endsWith('/processes')).length;
     // monitor.confirmKill off: the hover kill is held; a click alone sends nothing.
-    const kill = host.querySelector<HTMLButtonElement>('[data-pid="201"] [data-monitor-kill]')!;
+    const kill = host.querySelector<HTMLButtonElement>('[role="row"][data-sel-id="201"] [data-monitor-kill]')!;
     expect(kill).not.toBeNull();
     await act(async () => {
       kill.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));
@@ -607,7 +612,7 @@ describe('monitor UI components', () => {
       useSettings.setState((st) => ({ values: { ...st.values, 'monitor.confirmKill': { value: true, source: 'default' } } }));
       useStore.setState({ toasts: [] });
     });
-    const killNow = [...host.querySelectorAll<HTMLButtonElement>('[data-pid="201"] .monitor-proc-actions button')].at(-1)!;
+    const killNow = [...host.querySelectorAll<HTMLButtonElement>('[role="row"][data-sel-id="201"] .monitor-proc-actions button')].at(-1)!;
     await act(async () => killNow.click());
     const ask = useDialog.getState().current;
     expect(ask?.kind).toBe('confirm');
@@ -631,42 +636,51 @@ describe('monitor UI components', () => {
 
   describe('processes selected together', () => {
     const mod = isMac ? { metaKey: true } : { ctrlKey: true };
-    const row = (pid: number) => host.querySelector<HTMLElement>(`[data-pid="${pid}"]`)!;
+    const row = (pid: number) => host.querySelector<HTMLElement>(`[role="row"][data-sel-id="${pid}"]`)!;
     const click = (pid: number, init: MouseEventInit = {}) =>
       act(async () => void row(pid).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...init })));
     const picked = () =>
-      [...host.querySelectorAll<HTMLElement>('.monitor-proc-row[aria-selected="true"]')]
-        .map((r) => Number(r.dataset.pid))
+      [...host.querySelectorAll<HTMLElement>('[role="row"][aria-selected="true"]')]
+        .map((r) => Number(r.getAttribute('data-sel-id')))
         .sort((a, b) => a - b);
     const signalled = () =>
       vi
         .mocked(globalThis.fetch)
         .mock.calls.filter(([url]) => String(url).endsWith('/signal'))
         .map(([, init]) => JSON.parse(String((init as RequestInit).body)) as { pid: number; signal: string });
-    const bar = () => host.querySelector<HTMLElement>('.monitor-tm-selection');
+    const bar = () => host.querySelector<HTMLElement>('.monitor-tm-table .ui-selection-bar');
+    const detail = () => host.querySelector<HTMLElement>('[data-monitor-detail]');
 
-    it('selects one with a click, a range with Shift, one more with ⌘/Ctrl; Escape clears', async () => {
+    it('shows one’s details with a click, selects a range with Shift, one more with ⌘/Ctrl; Escape clears', async () => {
       await act(async () => root.render(inPanel(TaskManagerPanel)));
       await click(100);
-      expect(picked()).toEqual([100]);
-      // One shows its details; several, the bar of them.
-      expect(host.querySelector('.monitor-tm-detail')).not.toBeNull();
+      // A click shows the process, as the row shown now; it selects nothing.
+      expect(picked()).toEqual([]);
+      expect(row(100).getAttribute('aria-current')).toBe('true');
+      expect(detail()?.textContent).toContain('sshd');
       expect(bar()).toBeNull();
       await click(201, { shiftKey: true });
       expect(picked()).toEqual([100, 200, 201]);
-      expect(host.querySelector('.monitor-tm-detail')).toBeNull();
+      // Several: the bar of them in the details' place.
+      expect(detail()).toBeNull();
       expect(bar()?.textContent).toContain(t('ui.selection.count', { n: 3 }));
       await click(300, mod);
       expect(picked()).toEqual([100, 200, 201, 300]);
       await click(200, mod);
       expect(picked()).toEqual([100, 201, 300]);
-      const list = host.querySelector<HTMLElement>('.monitor-tm-scroll')!;
+      const list = host.querySelector<HTMLElement>('.monitor-tm-table [role="treegrid"]')!;
       await act(async () => void list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
       expect(picked()).toEqual([]);
       await act(async () => void list.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true, cancelable: true, ...mod })));
       expect(picked()).toEqual([1, 100, 200, 201, 300]);
-      await act(async () => void list.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })));
-      expect(picked()).toHaveLength(1);
+      // The arrows move the keyboard, and the details follow it.
+      act(() => row(100).focus());
+      await act(
+        async () => void row(100).dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true })),
+      );
+      expect(picked()).toEqual([]);
+      expect(document.activeElement).toBe(row(200));
+      expect(detail()?.textContent).toContain('bash');
     });
 
     it('ends them after one question naming them, never PID 1; a held bar button and a press that cannot hold', async () => {
@@ -742,7 +756,7 @@ describe('monitor UI components', () => {
         }),
       );
       await act(async () => root.render(inPanel(TaskManagerPanel)));
-      await click(300);
+      await click(300, mod);
       await click(400, mod);
       // Not held: a plain button that asks.
       const kill = [...bar()!.querySelectorAll<HTMLButtonElement>('button')].find(
@@ -756,11 +770,11 @@ describe('monitor UI components', () => {
         if (ask?.kind === 'confirm') ask.resolve(false);
       });
       expect(signalled()).toEqual([]);
-      // Alone too, though the question is off and the kill is held.
+      // Alone too, though the question is off: its kill asks rather than being held.
       await click(400);
-      const held = row(400).querySelector<HTMLButtonElement>('[data-monitor-kill]')!;
-      expect(held).not.toBeNull();
-      await act(async () => held.click());
+      expect(row(400).querySelector('[data-monitor-kill]')).toBeNull();
+      const kill1 = row(400).querySelector<HTMLButtonElement>(`.monitor-proc-actions [aria-label="${t('monitor.tm.kill')}"]`)!;
+      await act(async () => kill1.click());
       const asked = useDialog.getState().current;
       expect(asked?.kind === 'confirm' && asked.message).toContain(t('monitor.tm.ownProcess', { app: APP_NAME }));
       await act(async () => {
@@ -784,6 +798,7 @@ describe('monitor UI components', () => {
         t('monitor.tm.copyPids', { n: 2 }),
         t('monitor.tm.terminateN', { n: 2 }),
         t('monitor.tm.killN', { n: 2 }),
+        t('ui.selection.select'),
       ]);
       expect(items.find((e) => e.label === t('monitor.tm.killN', { n: 2 }))?.hold).toBe(t('monitor.tm.endsN', { n: 2 }));
       await act(async () => items[1]!.run!());
@@ -805,7 +820,7 @@ describe('monitor UI components', () => {
         async () => void row(300).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })),
       );
       expect((useMenu.getState().menu?.entries ?? []).filter(isItem).map((e) => e.label)).toContain(t('monitor.tm.copyPid'));
-      expect(picked()).toEqual([300]);
+      expect(picked()).toEqual([]);
       useMenu.setState({ menu: undefined });
     });
 
@@ -1013,7 +1028,7 @@ describe('monitor UI components', () => {
 describe('monitor state abort and loading-flag races', () => {
   const flush = () => new Promise<void>((r) => setTimeout(r, 0));
   beforeEach(() => {
-    useMonitor.setState({ machines: {}, targetMachine: undefined });
+    useMonitor.setState({ machines: {} });
   });
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -1143,7 +1158,6 @@ describe('monitor state abort and loading-flag races', () => {
       machines: {
         gpu: { processes: sampleProcReply, metrics: sampleMetrics, history: [], metricsLoading: false, processesLoading: false },
       },
-      targetMachine: 'gpu',
     });
     const h = document.createElement('div');
     document.body.append(h);
@@ -1153,7 +1167,7 @@ describe('monitor state abort and loading-flag races', () => {
         r.render(inPanel(TaskManagerPanel));
         await flushMicrotasks();
       });
-      const parentRow = h.querySelector<HTMLElement>('[data-pid="100"]')!;
+      const parentRow = h.querySelector<HTMLElement>('[role="row"][data-sel-id="100"]')!;
       expect(parentRow).not.toBeNull();
       await act(async () => parentRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })));
       const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
@@ -1161,7 +1175,7 @@ describe('monitor state abort and loading-flag races', () => {
       expect(items.some((i) => i.label === t('monitor.tm.killTree', { n: 3 }))).toBe(true);
 
       // Leaf process has no Terminate Tree / Kill Tree entries.
-      const leafRow = h.querySelector<HTMLElement>('[data-pid="300"]')!;
+      const leafRow = h.querySelector<HTMLElement>('[role="row"][data-sel-id="300"]')!;
       await act(async () => leafRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 10, clientY: 10 })));
       const leafItems = (useMenu.getState().menu?.entries ?? []).filter(isItem);
       expect(leafItems.some((i) => i.label.includes('Tree'))).toBe(false);

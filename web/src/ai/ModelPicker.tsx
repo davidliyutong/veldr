@@ -12,7 +12,7 @@
 
 import { useEffect, useMemo } from 'react';
 import { hasMessage, t, type MessageKey } from '../i18n';
-import { Picker, type PickerItem } from '../components/Picker';
+import { Dropdown, type DisabledReason, type DropdownItem } from '../ui';
 import { usePluginOn } from '../plugins/registry';
 import { ProviderLogo } from '../components/AgentIcon';
 import { localMachine } from '../fullDiskAccess';
@@ -30,6 +30,8 @@ export interface ModelPickerProps {
   value: string;
   onChange(value: string): void;
   disabled?: boolean;
+  /** It cannot be changed now, and why (its hint); disabled. */
+  disabledReason?: DisabledReason;
   /** Whether the user may add a typed model to a provider (operate). */
   canAdd?: boolean;
   'aria-label'?: string;
@@ -51,7 +53,7 @@ export function ModelPicker(p: ModelPickerProps) {
   }, [entries, machine, models]);
 
   const items = useMemo(() => {
-    const out: PickerItem[] = [{ value: '', label: t('aiProviders.picker.off') }];
+    const out: DropdownItem[] = [{ value: '', label: t('aiProviders.picker.off') }];
     for (const e of entries) {
       // Where it runs and how it is paid for, beside its name.
       const where = e.type === 'agent' || e.type === 'local' ? e.type : 'api';
@@ -104,11 +106,12 @@ export function ModelPicker(p: ModelPickerProps) {
   const target = (current && entries.find((e) => e.id === current.provider)) ?? (entries.length === 1 ? entries[0] : undefined);
 
   return (
-    <Picker
+    <Dropdown
       items={items}
       value={p.value}
       keepOrder
-      disabled={p.disabled}
+      disabled={p.disabled && p.disabledReason === undefined}
+      disabledReason={p.disabledReason}
       aria-label={p['aria-label']}
       placeholder={t('aiProviders.picker.search')}
       emptyText={entries.length ? t('aiProviders.picker.noMatch') : t('aiProviders.picker.noProviders')}

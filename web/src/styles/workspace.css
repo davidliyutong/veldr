@@ -27,15 +27,27 @@
 .empty-state button {
   padding: 4px 14px;
 }
-/* Tabs that do not fit continue on more rows and the bar grows: every tab
-   stays visible and nothing scrolls. One row is as tall as an icon button;
-   the toggle stays on the first row. */
+/* Where the panes would be, nothing yet (the kit's EmptyState, centered):
+   no workspace, no open terminal, the machine not connected yet. */
+.workspace-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  text-align: center;
+}
+/* The tab bar is one line as tall as a header, never more: the tabs that
+   do not fit scroll sideways in their strip (the wheel too), which gives
+   way before New Tab and All Tabs at its end; All Tabs lists them all. One
+   row is as tall as an icon button. */
 .tabbar {
   --tab-row: var(--ctl);
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
-  min-height: var(--h-header);
+  height: var(--h-header);
   padding: calc((var(--h-header) - 1px - var(--tab-row)) / 2) 4px calc((var(--h-header) - 1px - var(--tab-row)) / 2) 8px;
   border-bottom: 1px solid var(--line);
   background: var(--ds-color-tab-bar);
@@ -45,11 +57,39 @@
 }
 .tabs {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 3px 2px;
-  flex: 1;
-  min-width: 0;
+  gap: 2px;
+  flex: 0 1000 auto;
+  min-width: min(6rem, 30%);
+  height: var(--tab-row);
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+.tabs::-webkit-scrollbar {
+  display: none;
+}
+.tabs > .tab {
+  flex: none;
+}
+/* New Tab and its kinds after the last tab; All Tabs, or the bar of the
+   tabs selected together, at the bar's end. */
+.tabbar-new,
+.tabbar-end {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+}
+.tabbar-end {
+  margin-left: auto;
+}
+.tabbar-selection {
+  flex: 0 1 auto;
+  min-height: 0;
+  margin-left: auto;
+  padding: 0;
 }
 .tab {
   display: flex;
@@ -67,6 +107,14 @@
    has it in full. */
 .tab-label {
   max-width: 16em;
+}
+/* A tab of terminals the user has not named: its position, a short number,
+   before the program in front. */
+.tab-num {
+  flex: none;
+  min-width: 1.4ch;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
 }
 .tab:hover {
   background: var(--bg-2);
@@ -148,7 +196,7 @@
 .tab-switcher-anchor {
   position: relative;
   height: 0;
-  z-index: 70;
+  z-index: var(--ds-layer-popover);
 }
 .tab-switcher {
   position: absolute;
@@ -190,16 +238,8 @@
   color: var(--fg-dim);
   font-size: var(--fs-xs);
 }
-@media (prefers-reduced-motion: reduce) {
-  .tab-switcher {
-    animation: none;
-  }
-}
-/* A tab the user has not named shows its position, as a short number. */
-.tab-num {
-  min-width: 1.4ch;
-  text-align: center;
-  font-variant-numeric: tabular-nums;
+:root[data-motion='reduced'] .tab-switcher {
+  animation: none;
 }
 /* A tab of VS Code, a chat, or a preview alone: its mark before its name. */
 .tab-kind.lucide,
@@ -259,7 +299,7 @@
   width: 10em;
   padding: 0 4px;
 }
-:is(.pane-actions, .pane-plugin-actions) button:disabled {
+.pane-actions button:disabled {
   opacity: 0.4;
   pointer-events: none;
 }
@@ -315,15 +355,6 @@
 }
 .pane.focused > .pane-header {
   border-top-color: var(--accent);
-}
-/* The plugins' buttons in a terminal's header (TerminalHeaderActions),
- * right before the pane's own and drawn as they are (.pane-actions). */
-.pane-header .pane-plugin-actions {
-  height: 100%;
-  margin-left: auto;
-}
-.pane-header .pane-plugin-actions + .pane-actions {
-  margin-left: 0;
 }
 /* Explicit 1px interior separator between split siblings (term/pixelLayout.ts). */
 .split-divider {
@@ -392,86 +423,22 @@
   border-radius: 999px;
   background: var(--line-2);
 }
-/* The formula under the pointer (MathPopover). */
-.math-popover {
-  position: absolute;
-  z-index: 6;
+/* The formula under the pointer (MathPopover): a hover card wide enough
+   for a display formula, scrolling one larger than the window allows. */
+.ui-popover.math-popover {
+  max-width: min(720px, calc(100vw - 16px));
+  max-height: 60vh;
+}
+.math-card {
   display: flex;
   align-items: flex-start;
   gap: 4px;
-  max-width: min(720px, calc(100% - 8px));
-  max-height: 60%;
-  overflow: auto;
-  padding: 8px 6px 8px 12px;
-  background: var(--bg-2);
-  color: var(--fg);
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius);
-  box-shadow: 0 12px 32px var(--shadow);
-}
-/* Find in a terminal (FindBar), at its top right corner. */
-.find-bar {
-  position: absolute;
-  z-index: 5;
-  top: 6px;
-  right: 12px;
-  max-width: calc(100% - 24px);
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px 3px 3px 5px;
-  background: var(--bg-2);
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius);
-  box-shadow: 0 6px 18px var(--shadow);
-}
-/* The query and its option toggles look like one field. */
-.find-field {
-  flex: 1 1 auto;
-  display: flex;
-  align-items: center;
-  min-width: 3rem;
-  padding-right: 2px;
-  background: var(--field);
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-}
-.find-field:focus-within {
-  border-color: var(--accent);
-}
-.find-field.none {
-  border-color: var(--error);
-}
-.find-input {
-  flex: 1 1 auto;
-  width: 14rem;
-  min-width: 2rem;
-  font: inherit;
-  color: var(--fg);
-  background: transparent;
-  border: 0;
-  outline: none;
-  padding: 2px 6px;
-}
-.find-count {
-  flex: none;
-  min-width: 4.5em;
-  padding: 0 4px;
-  text-align: center;
-  white-space: nowrap;
-}
-.find-bar .icon {
-  min-width: var(--ctl-sm);
-  height: var(--ctl-sm);
-}
-.find-bar .icon .lucide {
-  width: var(--ic-sm);
-  height: var(--ic-sm);
+  padding-left: 4px;
 }
 .math-render {
   /* Not a scroll box of its own: KaTeX's struts reach a few pixels past
      the text, and rounding would show scroll bars for formulas that fit.
-     The popover scrolls formulas larger than it, and its padding holds
+     The card scrolls formulas larger than it, and its padding holds
      the struts. */
   flex: none;
   font-size: var(--fs-xl);
@@ -480,8 +447,7 @@
 .math-render .katex-display {
   margin: 0;
 }
-.math-copy {
-  flex: none;
+.math-card > [data-math-copy] {
   margin-top: -4px;
 }
 /* Shared WebGL2 canvas layered behind pane DOM (one per window, vt/sharedCanvas.ts).
@@ -536,27 +502,6 @@
   text-decoration: underline;
   z-index: 3;
 }
-/* Files from outside the page, or the file explorer's rows, dragged over a terminal. */
-.pane-drop {
-  position: absolute;
-  inset: 0;
-  z-index: 3;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  border: 2px dashed var(--accent);
-  border-radius: var(--radius);
-  background: var(--accent-soft);
-  color: var(--fg);
-  text-align: center;
-  pointer-events: none;
-}
-.pane-drop span {
-  padding: 4px 10px;
-  border-radius: var(--radius);
-  background: var(--card);
-}
 .split-ghost {
   position: absolute;
   pointer-events: none;
@@ -587,11 +532,14 @@
   z-index: 1;
   container-type: inline-size;
 }
+/* The title gives way before the buttons fold (its shrink, weighed by its
+   width, against the toolbar's 1); the folder takes what is left and goes
+   first (its basis is 0). */
 .pane-header .pane-title {
+  flex: 0 6 auto;
   min-width: 0;
 }
 .pane-header .pane-actions {
-  height: 100%;
   margin-left: auto;
 }
 .pane-header.draggable {
@@ -673,7 +621,6 @@
   width: 12px;
   height: 12px;
 }
-.pane-header .chat-state + .pane-plugin-actions,
 .pane-header .chat-state ~ .pane-actions {
   margin-left: 0;
 }
@@ -691,19 +638,19 @@
   direction: ltr;
   unicode-bidi: isolate;
 }
-:is(.pane-actions, .pane-plugin-actions) {
-  display: flex;
-  align-items: center;
-  gap: 1px;
-  flex: none;
-}
-.pane-plugin-pinned {
+/* A terminal's plugin's buttons, an item of its header's toolbar
+   (PaneHeader.tsx terminalHeaderItems), as large as every toolbar's; not
+   the controls a pane's content puts in its toolbar (ui/PaneHeaderSlot.tsx),
+   which are drawn as they are. Nothing drawn when it has none. */
+.pane-plugin-buttons {
   display: inline-flex;
   align-items: center;
   gap: 1px;
 }
-/* Icon buttons, as large as every toolbar's; the plugins' too. */
-:is(.pane-actions, .pane-plugin-actions) button {
+.ui-action-custom:has(> .pane-plugin-buttons:empty) {
+  display: none;
+}
+.pane-plugin-buttons button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -716,73 +663,44 @@
   border-radius: var(--radius-sm);
   color: var(--fg-dim);
 }
-:is(.pane-actions, .pane-plugin-actions) .lucide {
+.pane-plugin-buttons .lucide {
   width: var(--ic);
   height: var(--ic);
+}
+@media (hover: hover) {
+  .pane-plugin-buttons button:hover {
+    color: var(--fg);
+    background: var(--bg-3);
+  }
 }
 /* With several panes, only the focused one and the one pointed at show
    their buttons, the plugins' too, so the keyboard's pane stands out; a
    program window that wants attention stays visible. */
-.tab-panes:not(.alone) .pane:not(.focused):not(:hover) :is(.pane-actions, .pane-plugin-actions) :is(button:not(.attention), .sep) {
+.tab-panes:not(.alone) .pane:not(.focused):not(:hover) .pane-actions :is(button:not(.attention), .sep) {
   visibility: hidden;
 }
-:is(.pane-actions, .pane-plugin-actions) button:hover {
-  color: var(--fg);
-  background: var(--bg-3);
-}
-.pane-actions button.danger:hover {
-  color: var(--error);
-}
-:is(.pane-actions, .pane-plugin-actions) .sep {
+.pane-actions .sep {
   width: 1px;
   height: 1.1rem;
   background: var(--line-2);
   margin: 0 3px;
 }
-/* The pane's menu, with every command of the pane: shown once the header
- * has no room for all its buttons. */
-.pane-actions .more {
-  display: none;
-}
-/* Narrow panes drop the folder, then the agent, the VS Code buttons and
- * the plugins' (the menu's button takes their place), the split buttons
- * (and a panel's title, its actions staying), zoom and the title, in this
- * order; the menu's button and close stay. */
-@container (max-width: 30rem) {
-  .pane-header .pane-cwd {
-    display: none;
-  }
-}
+/* The toolbar (PaneActions, the kit's ActionBar) folds its buttons by
+   priority as the header narrows (a chat's actions are its items too). The
+   texts beside it go by the header's width: the agent's name, then a chat's
+   state. */
 @container (max-width: 26rem) {
   .pane-header .pane-agent,
-  .pane-header .chat-agent,
-  .pane-header .pane-plugin-actions:where(:not(:has(.pane-plugin-pinned:not(:empty)))),
-  .pane-header .pane-plugin-actions > :not(.pane-plugin-pinned) {
+  .pane-header .chat-agent {
     display: none;
-  }
-  .pane-header .pane-plugin-actions:where(:not(:has(.pane-plugin-pinned:not(:empty)))) + .pane-actions {
-    margin-left: auto;
-  }
-  .pane-header .chat-state ~ .pane-actions {
-    margin-left: 0;
-  }
-  .pane-header .pane-actions .more {
-    display: inline-flex;
   }
 }
 @container (max-width: 18rem) {
-  .pane-header .pane-actions .split,
-  .pane-header .chat-state,
-  .pane-header:has(.panel-actions) .pane-title {
+  .pane-header .chat-state {
     display: none;
   }
   .pane-header .chat-state ~ .pane-actions {
     margin-left: auto;
-  }
-}
-@container (max-width: 12rem) {
-  .pane-header .pane-actions .zoom {
-    display: none;
   }
 }
 @container (max-width: 9rem) {

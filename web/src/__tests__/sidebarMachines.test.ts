@@ -16,6 +16,10 @@ import { FakeHub, settle } from './fakeTerms';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
 import { Sidebar } from '../components/Sidebar';
+import { tooltipText } from './tooltipText';
+import { deployTask, deployTaskId } from '../components/DeployProgress';
+import { summarize, tasks } from '../ui';
+import { t } from '../i18n';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -131,9 +135,10 @@ describe('Sidebar machines', () => {
     });
     await act(async () => hub.model.subscribe('gpu'));
     await act(settle);
-    const agents = () => [...host.querySelectorAll<HTMLElement>('.inbox-item')];
+    // The kit's List: its rows are the Tab stops.
+    const agents = () => [...host.querySelectorAll<HTMLElement>('.inbox [role="row"][data-sel-id]')];
     expect(agents().map((a) => a.tabIndex)).toEqual([0, -1]);
-    agents()[0].focus();
+    await act(async () => agents()[0].focus());
     const key = (k: string) =>
       act(
         async () => void document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })),
@@ -174,10 +179,12 @@ describe('Sidebar machines', () => {
     expect(items().map((e) => e.querySelector('.ws-name')?.textContent)).toEqual(['website', '~', 'notes']);
     // No tab count in the row; the tooltip has it with the directory.
     expect(items()[0].textContent).toBe('1website');
-    expect(items()[0].title).toBe(
-      'website · ~/src/website · 2 tabs · double-click to rename · drag to reorder · ⌘/Ctrl- or Shift-click to select several',
+    // The name's tooltip (not the row's: the arrows going through the rows show none).
+    expect(tooltipText(items()[0].querySelector<HTMLElement>('.ws-name')!)).toBe(
+      'website · ~/src/website · 2 tabs\nDouble-click to rename · drag to reorder · ⌘/Ctrl- or Shift-click to select several',
     );
-    expect(items()[1].title).toContain('~ · 1 tab ·');
+    expect(tooltipText(items()[1].querySelector<HTMLElement>('.ws-name')!)).toContain('~ · 1 tab');
+    expect(items()[0].title).toBe('');
     // Renamed in place: the field starts with the name shown and has no
     // placeholder; an emptied name gives the folder's back.
     const rename = async (id: string, value: string) => {
@@ -308,23 +315,66 @@ describe('Sidebar machines', () => {
     expect(host.querySelector('.machine-body')).toBeNull();
   });
 
-  it('shows what a connecting machine is doing, with a bar its upload fills', async () => {
-    const set = (deploy: MachineState['deploy']) =>
+  it('shows what a connecting machine is doing as a long task, with a bar its upload fills', async () => {
+    const set = (deploy: MachineState['deploy'], status = 'connecting') =>
       act(async () =>
-        useStore
-          .getState()
-          .setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status: 'connecting', deploy } as unknown as MachineState]),
+        useStore.getState().setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', status, deploy } as unknown as MachineState]),
       );
-    const bar = () => host.querySelector<HTMLElement>('.machine-status [role=progressbar]');
-    await set({ step: 'probe' });
-    expect(host.textContent).toContain('Checking the machine…');
-    expect(bar()?.classList.contains('indeterminate')).toBe(true);
-    await set({ step: 'upload', sent: 3 << 20, total: 12 << 20 });
-    expect(host.textContent).toContain('Uploading the node: 3.0 MB of 12.0 MB');
-    expect(bar()?.getAttribute('aria-valuenow')).toBe('25');
-    expect((bar()!.firstElementChild as HTMLElement).style.width).toBe('25%');
+    const status = () => host.querySelector<HTMLElement>('.machine-status')!;
+    const task = () => host.querySelector<HTMLElement>('.machine-status .ui-task');
+    const bar = () => task()?.querySelector<HTMLElement>('[role=progressbar]');
+    // Before a deploy step (the ssh handshake): the state's one line, Stop under it.
     await set(undefined);
-    expect(bar()).toBeNull();
+    expect(task()).toBeNull();
+    expect(status().textContent).toContain(t('machine.connecting'));
+    expect([...status().querySelectorAll('.machine-status-actions button')].map((x) => x.textContent)).toEqual([t('sidebar.stop')]);
+    await set({ step: 'probe' });
+    expect(task()?.textContent).toContain('Checking the machine…');
+    expect(task()?.dataset.indeterminate).toBe('true');
+    // The step says what it does: no line of the state above it.
+    expect(status().textContent).not.toContain(t('machine.connecting'));
+    // The machine's Stop ends it, at the end of its first line: the task has
+    // no Cancel of its own, and no bar of actions holds Stop again.
+    expect(task()?.querySelector('[data-action="cancel"]')).toBeNull();
+    const stop = task()!.querySelector<HTMLButtonElement>('.ui-task-head [data-deploy-stop]')!;
+    expect(stop.getAttribute('aria-label')).toBe(t('sidebar.stop'));
+    expect(status().querySelector('.machine-status-actions')).toBeNull();
+    await act(async () => stop.click());
+    expect(connMock.stop).toHaveBeenCalledWith('gpu');
+    await set({ step: 'upload', sent: 3 << 20, total: 12 << 20 });
+    expect(task()?.textContent).toContain('Uploading the node…');
+    expect(task()?.textContent).toContain(t('ui.task.amount', { done: '3.0 MB', total: '12.0 MB' }));
+    expect(bar()?.getAttribute('aria-valuenow')).toBe('25');
+    expect(task()!.querySelector<HTMLElement>('.ui-task-fill')!.style.width).toBe('25%');
+    // The next step is a task of its own: the upload's speed does not stay.
+    await set({ step: 'install' });
+    expect(task()?.dataset.indeterminate).toBe('true');
+    expect(tasks().find((x) => x.id === deployTaskId('gpu'))?.speed).toBeUndefined();
+    // Connected (or not deploying), it goes, from the window's tasks too.
+    await set(undefined, 'ready');
+    expect(task()).toBeNull();
+    expect(tasks().some((x) => x.id === deployTaskId('gpu'))).toBe(false);
+  });
+
+  it('keeps a deploying machine’s task while nothing shows it', async () => {
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    await act(async () =>
+      useStore.getState().setMachines([
+        {
+          id: 'gpu',
+          label: 'gpu',
+          kind: 'ssh',
+          status: 'connecting',
+          deploy: { step: 'upload', sent: 1, total: 4 },
+        } as unknown as MachineState,
+      ]),
+    );
+    expect(deployTask(useStore.getState().machines.gpu!)).toMatchObject({ done: 1, total: 4, unit: 'bytes' });
+    expect(tasks().find((x) => x.id === deployTaskId('gpu'))?.percent).toBe(25);
+    expect(summarize(tasks()).running).toBe(1);
+    await act(async () => useStore.getState().setMachines([]));
+    expect(tasks().some((x) => x.id === deployTaskId('gpu'))).toBe(false);
   });
 
   it('shows why a machine with a refused target is never connected, without a retry', async () => {
@@ -336,7 +386,7 @@ describe('Sidebar machines', () => {
         ]),
     );
     expect(host.querySelector('.machine-status')?.textContent).toContain('never connected');
-    expect(host.querySelector<HTMLElement>('.machine-head')?.title).toContain('never connected');
+    expect(tooltipText(host.querySelector<HTMLElement>('.machine-label')!)).toContain('never connected');
     expect(Array.from(host.querySelectorAll('button')).find((b) => b.textContent === 'Retry')).toBeUndefined();
     // Another error keeps its retry.
     await act(async () =>
@@ -352,8 +402,13 @@ describe('Sidebar machines', () => {
       ]),
     );
     expect(host.querySelector('.machine-status')?.textContent).toContain('connection refused');
-    expect(host.querySelector('.machine-status .ellipsis2')?.getAttribute('title')).toBe('ssh: connection refused');
-    const btns = Array.from(host.querySelectorAll<HTMLButtonElement>('.machine-status button'));
+    // Cut to two lines; its card holds it whole.
+    const error = host.querySelector<HTMLButtonElement>('.machine-status [data-machine-error]')!;
+    expect(error.textContent).toBe('ssh: connection refused');
+    await act(async () => error.click());
+    expect(document.querySelector('.sidebar-error-full')?.textContent).toBe('ssh: connection refused');
+    await act(async () => error.click());
+    const btns = Array.from(host.querySelectorAll<HTMLButtonElement>('.machine-status-actions button'));
     expect(btns.map((b) => b.textContent)).toEqual(['Retry', 'Disable', 'Copy Error']);
     // Quick Disable beside Retry disables an offline machine directly without confirmation.
     const { useDialog } = await import('../dialog');
@@ -366,7 +421,7 @@ describe('Sidebar machines', () => {
     );
     // Neither Retry nor Disable is offered read-only (Copy Error stays available).
     await act(async () => useStore.getState().setViewOnly(true));
-    expect(Array.from(host.querySelectorAll('.machine-status button')).map((b) => b.textContent)).toEqual(['Copy Error']);
+    expect(Array.from(host.querySelectorAll('.machine-status-actions button')).map((b) => b.textContent)).toEqual(['Copy Error']);
     await act(async () => useStore.getState().setViewOnly(false));
   });
 
@@ -384,13 +439,13 @@ describe('Sidebar machines', () => {
       ]),
     );
     expect(host.querySelector('.machine-status')?.textContent).toContain('needs Linux or macOS');
-    expect(host.querySelectorAll('.machine-status button')).toHaveLength(0);
+    expect(host.querySelectorAll('.machine-status-actions button')).toHaveLength(0);
   });
 
   it('offers Sign in only where the hub keeps an ssh login, and says what to do elsewhere', async () => {
     const machine = { id: 'gpu', label: 'gpu', kind: 'ssh', status: 'auth_required', enabled: true } as unknown as MachineState;
     await act(async () => useStore.getState().setMachines([machine]));
-    const buttons = () => Array.from(host.querySelectorAll('.machine-status button')).map((b) => b.textContent);
+    const buttons = () => Array.from(host.querySelectorAll('.machine-status-actions button')).map((b) => b.textContent);
     expect(buttons()).toEqual(['Sign in…', 'Retry', 'Disable']);
     await act(async () => useStore.setState({ sshLogin: false }));
     expect(buttons()).toEqual(['Retry', 'Disable']);
@@ -411,7 +466,7 @@ describe('Sidebar machines', () => {
   });
 
   it('offers Stop while connecting, Retry/Stop/Disable/Copy Error while auto-retrying, and Retry/Disable once stopped', async () => {
-    const buttons = () => Array.from(host.querySelectorAll<HTMLButtonElement>('.machine-status button')).map((b) => b.textContent);
+    const buttons = () => Array.from(host.querySelectorAll<HTMLButtonElement>('.machine-status-actions button')).map((b) => b.textContent);
     const set = (m: Partial<MachineState>) =>
       act(async () =>
         useStore.getState().setMachines([{ id: 'gpu', label: 'gpu', kind: 'ssh', enabled: true, ...m } as unknown as MachineState]),
@@ -420,7 +475,7 @@ describe('Sidebar machines', () => {
     // Connecting: Stop only (no Retry/Disable intervention).
     await set({ status: 'connecting' });
     expect(buttons()).toEqual(['Stop']);
-    await act(async () => host.querySelector<HTMLButtonElement>('.machine-status button')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('.machine-status-actions button')!.click());
     expect(connMock.stop).toHaveBeenCalledWith('gpu');
 
     // Auto-retrying after error: Retry (immediate wake), Stop, Disable, and Copy Error alongside retrying notice.
@@ -430,9 +485,9 @@ describe('Sidebar machines', () => {
     expect(buttons()).toEqual(['Retry', 'Stop', 'Disable', 'Copy Error']);
     expect(host.querySelector('.machine-status')?.textContent).toContain('Retrying automatically…');
     expect(host.querySelector('.machine-status')?.textContent).toContain('connection refused');
-    await act(async () => host.querySelectorAll<HTMLButtonElement>('.machine-status button')[0].click());
+    await act(async () => host.querySelectorAll<HTMLButtonElement>('.machine-status-actions button')[0].click());
     expect(connMock.retry).toHaveBeenCalledWith('gpu');
-    await act(async () => host.querySelectorAll<HTMLButtonElement>('.machine-status button')[1].click());
+    await act(async () => host.querySelectorAll<HTMLButtonElement>('.machine-status-actions button')[1].click());
     expect(connMock.stop).toHaveBeenCalledWith('gpu');
 
     // View only hides Stop/Retry/Disable while keeping Copy Error when an error message exists.
@@ -446,7 +501,7 @@ describe('Sidebar machines', () => {
     expect(host.querySelector('.machine-status')?.textContent).toContain('Stopped');
     expect(host.querySelector('.machine-status')?.textContent).toContain('connection refused');
     expect(buttons()).toEqual(['Retry', 'Disable', 'Copy Error']);
-    await act(async () => host.querySelectorAll<HTMLButtonElement>('.machine-status button')[0].click());
+    await act(async () => host.querySelectorAll<HTMLButtonElement>('.machine-status-actions button')[0].click());
     expect(connMock.retry).toHaveBeenCalledWith('gpu');
   });
 });

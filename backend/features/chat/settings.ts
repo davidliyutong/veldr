@@ -79,7 +79,8 @@ export const settings = defineModule({
       group: 'chatPermissions',
       order: 15,
       vocab: 'chat.mode',
-      control: 'select',
+      // Each agent brings its own modes (PROVIDER_PERMISSION_MODES).
+      growing: true,
       optionRequires: FULL_NEEDS,
       effect: 'newChats',
     }),
@@ -128,7 +129,7 @@ export const settings = defineModule({
           group: 'chatAgents',
           order: 80 + i,
           vocab: 'chat.mode',
-          control: 'select',
+          growing: true,
           inheritsFrom: 'chat.permissionMode',
           optionRequires: FULL_NEEDS,
           effect: 'newChats',

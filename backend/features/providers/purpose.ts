@@ -41,7 +41,8 @@ export function checkPurpose(d: Pick<PurposeDecl, 'allowDefault' | 'allowLast'>,
   return MODEL_ID_RE.test(p.model) ? undefined : 'model must be 1–128 characters (letters, digits, . _ : / @ + -)';
 }
 
-/** The setting of a purpose, in the registry's section. */
+/** The setting of a purpose, in the registry's section: a provider and a
+ * model, chosen from the lists the providers grow. */
 export function purposeSetting(d: PurposeDecl): Setting {
   return text({
     owner: 'backend',
@@ -49,6 +50,7 @@ export function purposeSetting(d: PurposeDecl): Setting {
     section: SECTION,
     group: `${d.plugin}Purposes`,
     order: d.order,
+    growing: true,
     ...(d.entity ? { entity: d.entity } : {}),
     check: (v) => checkPurpose(d, v),
   });

@@ -11,6 +11,7 @@ import { builtinSettingOwners, useSettings, type SettingDef } from '../../settin
 import { ThemeColors } from './Colors';
 import { FullDiskAccess } from './FullDiskAccess';
 import { useStore } from '../../state/store';
+import { Tooltip } from '../../ui';
 import { groupLabel, sectionLabel, shownInRows, unmet } from './helpers';
 import { RequirementNote, SettingRow } from './SettingRow';
 
@@ -143,9 +144,11 @@ export function SectionView({
       {heading && (
         <h3>
           {onOpenPage ? (
-            <button type="button" className="link" title={t('settings.search.showInPage')} onClick={onOpenPage}>
-              {title ?? sectionLabel(id)}
-            </button>
+            <Tooltip content={t('settings.search.showInPage')}>
+              <button type="button" className="link" onClick={onOpenPage}>
+                {title ?? sectionLabel(id)}
+              </button>
+            </Tooltip>
           ) : (
             (title ?? sectionLabel(id))
           )}

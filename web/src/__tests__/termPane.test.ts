@@ -72,7 +72,6 @@ import { cssColor, hexColor } from '../vt/renderer';
 import { appearanceOf } from '../appearance';
 import { getPrefs } from '../prefs';
 import { setPrelude } from '../state/preludes';
-import { draggedPathsText, endPathsDrag, startPathsDrag, takesPaths } from '../pathsDrag';
 import type { AttachOptions, StreamHandler } from '../term/connection';
 import { isItem, useMenu } from '../contextMenu';
 import { registerSelectionAction, type SelectionContext } from '../selectionActions';
@@ -812,79 +811,41 @@ describe('a terminal’s pane', () => {
     });
   });
 
-  describe('the file explorer’s rows dragged over it', () => {
-    /** A drag's data, as the explorer's dragstart fills it. */
-    function rows(m: string, paths: string[], known = true) {
-      const data = new Map<string, string>();
-      const fake = {
-        types: [] as string[],
-        dropEffect: 'none',
-        items: [],
-        setData(type: string, value: string) {
-          data.set(type, value);
-          this.types = [...data.keys()];
-        },
-        getData: (type: string) => data.get(type) ?? '',
-      };
-      const dt = fake as unknown as DataTransfer;
-      startPathsDrag(dt, { m, paths });
-      // A drag from another window: its machine is known at the drop only.
-      if (!known) endPathsDrag();
-      return dt;
-    }
-    function fire(host: HTMLElement, type: string, dt: DataTransfer) {
-      const ev = new Event(type, { bubbles: true, cancelable: true });
-      Object.defineProperty(ev, 'dataTransfer', { value: dt });
-      host.dispatchEvent(ev);
+  describe('pasting', () => {
+    /** A paste of the clipboard's types into the pane's field. */
+    function pasteInto(ta: HTMLTextAreaElement, data: Record<string, string>) {
+      const ev = new Event('paste', { bubbles: true, cancelable: true });
+      const clipboardData = { types: Object.keys(data), files: [], getData: (type: string) => data[type] ?? '' };
+      Object.defineProperty(ev, 'clipboardData', { value: clipboardData });
+      ta.dispatchEvent(ev);
       return ev;
     }
     async function attachedPane(o: Partial<PaneOptions> = {}) {
-      const target = vi.fn();
-      const files = vi.fn(async () => 'uploaded ');
-      const made = pane(800, 400, {
-        takesPaths: (dt) => takesPaths(dt, 'a'),
-        onDropPaths: (dt) => draggedPathsText(dt, 'a'),
-        onDropFiles: files,
-        onDropTarget: target,
-        ...o,
-      });
+      const made = pane(800, 400, o);
       await loadEmulator();
       link.handler!.output(enc(NEW_SHELL));
       await settle(120);
-      const host = document.body.lastElementChild as HTMLElement;
-      return { ...made, host, target, files };
+      const ta = document.body.lastElementChild!.querySelector('textarea')!;
+      return { ...made, ta };
     }
-    afterEach(() => endPathsDrag());
 
-    it('of its machine: pastes their paths, shell-quoted, where they are, uploading nothing', async () => {
-      const { host, target, files } = await attachedPane();
-      const dt = rows('a', ['/home/u/a.txt', "/home/u/it's here", '/home/u/dir']);
-      expect(fire(host, 'dragover', dt).defaultPrevented).toBe(true);
-      expect(target).toHaveBeenLastCalledWith('paths');
-      expect(fire(host, 'drop', dt).defaultPrevented).toBe(true);
-      expect(target).toHaveBeenLastCalledWith(undefined);
-      expect(link.written).toEqual([`/home/u/a.txt '/home/u/it'\\''s here' /home/u/dir `]);
-      expect(files).not.toHaveBeenCalled();
+    it('pastes what the page makes of the clipboard (objects cut: their paths) instead of its text', async () => {
+      const own = vi.fn((dt: DataTransfer) => (dt.types.includes('objects') ? Promise.resolve("'/w/my file' ") : undefined));
+      const { ta } = await attachedPane({ onPasteData: own });
+      expect(pasteInto(ta, { objects: '…', 'text/plain': '/w/my file' }).defaultPrevented).toBe(true);
+      await settle();
+      expect(link.written).toEqual(["'/w/my file' "]);
+      // Anything else is the clipboard's text, as always.
+      pasteInto(ta, { 'text/plain': 'echo hi' });
+      await settle();
+      expect(link.written).toEqual(["'/w/my file' ", 'echo hi']);
+      expect(own).toHaveBeenCalledTimes(2);
     });
 
-    it('of another machine: refused while dragged; dropped from another window, nothing is pasted', async () => {
-      const { host, target } = await attachedPane();
-      const dt = rows('b', ['/home/u/a.txt']);
-      expect(fire(host, 'dragover', dt).defaultPrevented).toBe(false);
-      expect(target).toHaveBeenLastCalledWith(undefined);
-      fire(host, 'drop', dt);
-      const elsewhere = rows('b', ['/home/u/a.txt'], false);
-      expect(fire(host, 'dragover', elsewhere).defaultPrevented).toBe(true);
-      fire(host, 'drop', elsewhere);
-      expect(link.written).toEqual([]);
-    });
-
-    it('read-only: refused', async () => {
-      const { host, target } = await attachedPane({ viewOnly: () => true });
-      const dt = rows('a', ['/home/u/a.txt']);
-      expect(fire(host, 'dragover', dt).defaultPrevented).toBe(false);
-      expect(target).toHaveBeenLastCalledWith(undefined);
-      fire(host, 'drop', dt);
+    it('pastes nothing for objects that came to nothing', async () => {
+      const { ta } = await attachedPane({ onPasteData: () => Promise.resolve(undefined) });
+      pasteInto(ta, { objects: '…', 'text/plain': '/w/a' });
+      await settle();
       expect(link.written).toEqual([]);
     });
   });

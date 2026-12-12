@@ -2,7 +2,7 @@
 // Tests for Section 11.1 Terminal Advanced Preview Roll-Down Curtain:
 // - 3 states (cli / split / fullscreen) preserving underlying terminal dimensions
 // - Local UI state persistence (localStorage only, never layout)
-// - Spring physics + magnetic edge snap + prefers-reduced-motion immediate snap
+// - Spring physics + magnetic edge snap + immediate snap when motion is reduced
 // - Split mode preserves keyboard focus in underlying terminal
 // - Fullscreen "Send to terminal" (bracketed paste, 250ms Enter delay, pre-paste
 //   AND pre-Enter terminal state rechecks): the chat composer with a source
@@ -60,6 +60,7 @@ import { terms } from '../state/terms';
 import { extended } from './extended';
 import { FakeHub, settle } from './fakeTerms';
 import { withPlugins } from './fixtures';
+import { tooltipText } from './tooltipText';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -74,7 +75,11 @@ const sendButton = (host: HTMLElement) => host.querySelector<HTMLButtonElement>(
 const sendError = (host: HTMLElement) => host.querySelector<HTMLElement>('[data-send-bar="true"] .conv-banner.error');
 const sendErrorAction = (host: HTMLElement) => host.querySelector<HTMLButtonElement>('[data-send-bar="true"] [data-failure-action]')!;
 
+/** Reduced motion as the motion setting gives it (the root's data-motion),
+ * and the system's query to match. */
 function mockReducedMotion(reduced: boolean) {
+  if (reduced) document.documentElement.dataset.motion = 'reduced';
+  else delete document.documentElement.dataset.motion;
   Object.defineProperty(window, 'matchMedia', {
     configurable: true,
     writable: true,
@@ -107,6 +112,10 @@ const CODEX_RATE_LIMIT = [
   '',
   '  Press enter to confirm or esc to go back',
 ].join('\n');
+
+afterEach(() => {
+  delete document.documentElement.dataset.motion;
+});
 
 describe('Terminal Preview Curtain — state, spring, and sendToTerminal primitives', () => {
   let hub: FakeHub;
@@ -211,7 +220,7 @@ describe('Terminal Preview Curtain — state, spring, and sendToTerminal primiti
     }
   });
 
-  it('snaps magnetically at top/bottom edges and immediately when prefers-reduced-motion is set', () => {
+  it('snaps magnetically at top/bottom edges and immediately when motion is reduced', () => {
     expect(resolveSnapTarget(0.08, 0)).toEqual({ mode: CurtainMode.Cli, targetFraction: 0 });
     expect(resolveSnapTarget(0.9, 0)).toEqual({ mode: CurtainMode.Fullscreen, targetFraction: 1 });
     expect(resolveSnapTarget(0.45, 0)).toEqual({ mode: CurtainMode.Split, targetFraction: 0.45, splitRatio: 0.45 });
@@ -220,7 +229,7 @@ describe('Terminal Preview Curtain — state, spring, and sendToTerminal primiti
     expect(resolveSnapTarget(0.7, 2.0).mode).toBe(CurtainMode.Fullscreen);
     expect(resolveSnapTarget(0.4, -2.0).mode).toBe(CurtainMode.Cli);
 
-    // With prefers-reduced-motion: reduce, animateSpring jumps directly without rAF.
+    // With motion reduced, animateSpring jumps directly without rAF.
     mockReducedMotion(true);
     expect(prefersReducedMotion()).toBe(true);
     const rafSpy = vi.spyOn(window, 'requestAnimationFrame');
@@ -897,7 +906,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
       expect(bar.querySelector('.conv-steer')).toBeNull();
       expect(bar.querySelector('.conv-queued')).toBeNull();
       expect(sendButton(host).getAttribute('aria-label')).toBe(t('conversation.send'));
-      expect(sendButton(host).disabled).toBe(false);
+      expect(sendButton(host).hasAttribute('aria-disabled')).toBe(false);
       await act(async () => void sendButton(host).click());
       // The paste is in the terminal at once; Enter follows its delay.
       expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}and the docs${BRACKETED_PASTE_END}`]);
@@ -1309,8 +1318,13 @@ describe('TerminalPreviewCurtain component behavior', () => {
       await click(rows()[0]);
       expect(host.querySelector('.tp-picker-failure')?.textContent).toBe('The agent in this terminal has exited.');
       await act(async () => useStore.setState({ viewOnly: true }));
-      expect(rows().every((r) => r.disabled)).toBe(true);
-      expect((host.querySelector('[data-choice="none"]') as HTMLButtonElement).disabled).toBe(true);
+      // They stay out of the Tab order (typing goes on to the terminal) and
+      // say why they cannot act: aria-disabled, a press choosing nothing.
+      expect(rows().every((r) => r.getAttribute('aria-disabled') === 'true' && r.tabIndex === -1)).toBe(true);
+      expect(host.querySelector('[data-choice="none"]')!.getAttribute('aria-disabled')).toBe('true');
+      const sent = calls.length;
+      await click(rows()[0]);
+      expect(calls).toHaveLength(sent);
     });
 
     it('marks the pane header button while the session is to be chosen', async () => {
@@ -1321,9 +1335,9 @@ describe('TerminalPreviewCurtain component behavior', () => {
       const headerAction = agentsPlugin.headerActions![0];
       const PreviewToggle = typeof headerAction === 'function' ? headerAction : headerAction.component;
       await act(async () => headerRoot.render(createElement(PreviewToggle, { m: 'm', terminal: 't1' } as never)));
-      const btn = header.querySelector<HTMLButtonElement>('.agents-preview-toggle')!;
+      const btn = header.querySelector<HTMLButtonElement>('[data-agents-preview]')!;
       expect(btn.dataset.needsChoice).toBe('true');
-      expect(btn.title).toBe('Choose which Codex session this terminal runs');
+      expect(tooltipText(btn)).toBe('Choose which Codex session this terminal runs');
       await agentEvent({ agent_session: S2, agent_session_source: 'fd' });
       expect(btn.dataset.needsChoice).toBeUndefined();
       await act(async () => headerRoot.unmount());

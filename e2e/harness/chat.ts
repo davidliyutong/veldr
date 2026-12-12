@@ -8,7 +8,7 @@ export const AGENT = 'Kimi Code';
 
 /** Opens a chat with the fake agent in a new tab, from the new-tab menu. */
 export async function newChat(page: Page): Promise<Locator> {
-  await page.getByRole('tablist', { name: 'Tabs' }).getByRole('button', { name: 'New tab menu' }).click();
+  await page.locator('[data-new-tab-kinds]').first().click();
   await page.getByRole('menuitem', { name: `${AGENT} Chat` }).click();
   const pane = chatPane(page);
   await expect(pane.locator('.chat-state')).toHaveText('Ready');

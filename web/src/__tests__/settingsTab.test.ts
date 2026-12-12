@@ -34,7 +34,7 @@ import { registerPane } from '../state/panes';
 import type { MachineState } from '../lib/machine';
 import { matchScore } from '../components/Palette';
 import { useDialog } from '../dialog';
-import { useMenu } from '../contextMenu';
+import { closeMenu, useMenu } from '../contextMenu';
 import { commandEnabled, runCommand } from '../keymap';
 import { storage } from '../brand';
 import { FakeHub, settle } from './fakeTerms';
@@ -165,6 +165,10 @@ const pickRow = (text: string) =>
       .find((r) => r.textContent === text)!
       .click(),
   );
+/** The scope selector: Me (All Machines), or a machine's own. */
+const scope = () => q<HTMLButtonElement>('.settings-head .settings-scope')!;
+/** The labels of the menu open. */
+const menuLabels = () => (useMenu.getState().menu?.entries ?? []).flatMap((e) => (e === 'sep' ? [] : [e.label]));
 const until = async (cond: () => boolean) => {
   for (let i = 0; i < 60 && !cond(); i++) {
     await act(async () => void (await settle()));
@@ -310,16 +314,24 @@ describe('settings page', () => {
       'Program Windows',
     ]);
     expect(qa('.settings-nav-heading').map((h) => h.textContent)).toEqual(['General & Appearance', 'Terminal', 'Plugins & Tools']);
-    // User, and the machines in a searchable list, whatever their number.
-    expect(qa('.settings-scopes button').map((b) => b.textContent)).toEqual(['User', 'Machine']);
-    await act(async () => q<HTMLButtonElement>('.settings-scope-machine')!.click());
-    expect(pickerRows().map((r) => r.textContent)).toEqual(['macThis computer', 'gpu-boxu@gpu']);
+    // One scope selector: Me (all machines), then the machines in a
+    // searchable list, whatever their number.
+    expect(scope().textContent).toBe('Me (All Machines)');
+    expect(scope().getAttribute('aria-label')).toBe('Settings of');
+    await act(async () => scope().click());
+    expect([...document.body.querySelectorAll<HTMLElement>('.picker-row, .picker-group')].map((r) => r.textContent)).toEqual([
+      'Me (All Machines)Settings for every machine',
+      'Machines',
+      'macThis computer',
+      'gpu-boxu@gpu',
+    ]);
     await pickRow('gpu-boxu@gpu');
-    expect(q('.settings-scopes .on')?.textContent).toBe('gpu-box');
+    expect(scope().textContent).toBe('Machine: gpu-box');
     // A page the machine has none of shows its overview.
     expect(q('.settings-nav button.on')?.textContent).toBe('Overview');
-    await act(async () => byText('.settings-scopes button', 'User').click());
-    expect(q('.settings-scopes .on')?.textContent).toBe('User');
+    await act(async () => scope().click());
+    await pickRow('Me (All Machines)Settings for every machine');
+    expect(scope().textContent).toBe('Me (All Machines)');
     await act(async () => byText('.settings-nav button', 'Terminal').click());
     // Groups head their settings; no setting shows its id.
     expect(qa('.settings-group').map((h) => h.textContent)).toEqual(['Text', 'Cursor', 'Behavior']);
@@ -329,24 +341,28 @@ describe('settings page', () => {
   it('steps a number, keeps the field focused and marks the setting modified', async () => {
     await act(async () => useStore.getState().openSettings({ page: 'terminal' }));
     const row = q('.setting[data-key="terminal.scrollback"]')!;
+    // The kit's number field, its unit after it and its range under it.
+    expect(row.querySelector('.ui-number-field')).not.toBeNull();
     expect(row.textContent).toContain('lines');
     expect(row.textContent).toContain(`${formatNumber(0)}–${formatNumber(100000)}`);
     expect(row.textContent).not.toContain('e+');
-    const plus = row.querySelectorAll('button')[2];
-    plus.focus();
-    await act(async () => plus.click());
+    expect(row.querySelector('[data-modified]')).toBeNull();
+    const input = row.querySelector<HTMLInputElement>('.ui-number-input')!;
+    await act(async () => input.focus());
+    await act(async () => void input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true })));
     expect(requests.at(-1)).toMatchObject({ method: 'PUT', body: { key: 'terminal.scrollback', value: 11000 } });
-    expect(q('.setting[data-key="terminal.scrollback"]')?.classList.contains('modified')).toBe(true);
+    // Changed: a dot after its name.
+    expect(q('.setting[data-key="terminal.scrollback"] [data-modified]')).not.toBeNull();
     // The same element keeps the keyboard: the page was not rebuilt.
-    expect(document.activeElement).toBe(plus);
-    // A typed value out of range is brought into it.
-    const input = row.querySelector<HTMLInputElement>('input')!;
-    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    expect(document.activeElement).toBe(input);
+    // A typed value out of range is brought into it when committed.
     await act(async () => {
-      set.call(input, '5000000');
+      const e = new InputEvent('beforeinput', { data: '0', inputType: 'insertText', bubbles: true, cancelable: true });
+      input.dispatchEvent(e);
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, input.value + '0');
       input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     });
+    await act(async () => input.blur());
     expect(requests.at(-1)?.body, JSON.stringify(requests)).toMatchObject({ key: 'terminal.scrollback', value: 100000 });
   });
 
@@ -416,7 +432,7 @@ describe('settings page', () => {
 
   it("shows a machine's own settings, which follow the user's until set", async () => {
     await act(async () => useStore.getState().openSettings({ machine: 'gpu' }));
-    expect(q('.settings-scopes .on')?.textContent).toBe('gpu-box');
+    expect(scope().textContent).toBe('Machine: gpu-box');
     expect(qa('.settings-nav button').map((b) => b.textContent)).toEqual(['Overview', 'VS Code', 'Program Windows']);
     expect(q('.settings-body')?.textContent).toContain('u@gpu');
     await act(async () => byText('.settings-nav button', 'VS Code').click());
@@ -424,15 +440,23 @@ describe('settings page', () => {
     const row = () => q('.setting[data-key="codeServer.install"]')!;
     expect(row().querySelector('select')).toBeNull();
     expect(row().querySelector('[role=radiogroup]')?.classList.contains('inherited')).toBe(true);
-    expect(row().querySelector('.setting-head')?.textContent).toContain('From User settings');
+    // It says what it inherits, and offers to override it here.
+    expect(row().querySelector('[data-inherited]')?.textContent).toMatch(/^Inherited from user: /);
+    expect(row().querySelector('[data-modified]')).toBeNull();
     expect(row().querySelector('[role=radio][aria-checked=true]')?.getAttribute('data-value')).toBe('push');
     await act(async () => row().querySelector<HTMLButtonElement>('[role=radio][data-value=existing]')!.click());
     expect(requests.at(-1)).toMatchObject({ method: 'PUT', body: { key: 'codeServer.install', value: 'existing', machine: 'gpu' } });
-    // Shown at once as the machine's own, with a way back to the user's.
+    // Shown at once as the machine's own (its dot), with a way back to the user's.
     expect(row().querySelector('[role=radiogroup]')?.classList.contains('inherited')).toBe(false);
-    expect(row().querySelector('.setting-head')?.textContent).toContain('Set for this machine');
-    await act(async () => byText('.setting[data-key="codeServer.install"] .setting-foot button', 'Use the User setting').click());
+    expect(row().querySelector('[data-inherited]')).toBeNull();
+    expect(row().querySelector('[data-modified]')?.getAttribute('aria-label')).toBe('Set for this machine');
+    const back = row().querySelector<HTMLButtonElement>('[data-setting-reset]')!;
+    expect(back.getAttribute('aria-label')).toBe('Use the User setting');
+    await act(async () => back.click());
     expect(requests.at(-1)).toMatchObject({ method: 'DELETE', url: '/api/settings?key=codeServer.install&machine=gpu' });
+    // Override on This Machine makes the value it follows its own.
+    await act(async () => row().querySelector<HTMLButtonElement>('[data-override]')!.click());
+    expect(requests.at(-1)).toMatchObject({ method: 'PUT', body: { key: 'codeServer.install', value: 'push', machine: 'gpu' } });
     // On and Off is a switch here as everywhere, its description shown.
     await act(async () => byText('.settings-nav button', 'Program Windows').click());
     expect(q('.setting[data-key="gui.enabled"] select')).toBeNull();
@@ -547,7 +571,7 @@ describe('settings page', () => {
     expect(requests.find((r) => r.url === '/api/m/gpu/target')?.body).toEqual({ target: 'u@gpu-new' });
     // Settings stayed on the replaced machine overview with the new id and target.
     expect(useStore.getState().order).toEqual(['local', 'gpu-new-id']);
-    expect(q('.settings-scopes .on')?.textContent).toBe('gpu-box');
+    expect(scope().textContent).toBe('Machine: gpu-box');
     expect(targetSetting().querySelector('code')?.textContent).toBe('u@gpu-new');
   });
   it('shows Local vs Hub owner badges on setting rows and dual file buttons when uiFile and file differ', async () => {
@@ -578,15 +602,18 @@ describe('settings page', () => {
     expect(q('[data-page-owner]')?.textContent).toBe('These settings are saved on the Hub and shared by every device connected to it.');
     expect(q('.setting[data-key="codeServer.install"] [data-owner]')).toBeNull();
 
-    // Dual remote settings file buttons in the header.
-    expect(q('[data-file="ui"]')?.textContent).toBe('UI settings.json');
-    expect(q('[data-file="hub"]')?.textContent).toBe('Hub settings.json');
-    expect(q('[data-file="settings"]')).toBeNull();
+    // Both settings files in the head's "⋯", each with its own items.
+    const files = q<HTMLButtonElement>('[data-settings-files]')!;
+    expect(files.getAttribute('aria-label')).toBe('Settings Files');
+    await act(async () => files.click());
+    expect(menuLabels()).toEqual(['UI settings.json', 'Hub settings.json']);
+    await act(async () => closeMenu(false));
 
-    // Matching files collapse back to a single file icon button.
+    // Matching files: one file's items.
     await act(async () => useSettings.setState({ uiFile: '/remote/settings.json' }));
-    expect(q('[data-file="ui"]')).toBeNull();
-    expect(q('[data-file="settings"]')).not.toBeNull();
+    await act(async () => q<HTMLButtonElement>('[data-settings-files]')!.click());
+    expect(menuLabels()).toEqual(['Open settings.json', 'Copy Path']);
+    await act(async () => closeMenu(false));
 
     // Internal chat.lastModel.* MRU keys stay hidden from generic rows and search.
     const search = q<HTMLInputElement>('.settings-search input')!;
@@ -651,13 +678,15 @@ describe('settings page', () => {
       await typeSearch('browser');
       expect(q('[data-search-group="pages"] [data-jump-page="browser"]')).not.toBeNull();
       expect(q('[data-search-group="plugins"] [data-plugin="browser"]')).not.toBeNull();
-      expect(q('[data-search-group="plugins"] [data-plugin="browser"] .plugin-settings')).not.toBeNull();
+      expect(q('[data-search-group="plugins"] [data-plugin="browser"] [data-plugin-settings]')).not.toBeNull();
+      // A page found says where it is.
+      expect(q('[data-search-group="pages"] [data-jump-page="browser"]')!.textContent).toBe('Plugins & ToolsBrowser');
       await act(async () => q<HTMLButtonElement>('[data-search-group="pages"] [data-jump-page="browser"]')!.click());
       expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'browser', query: '' });
 
       // 2. Matching Keyboard Shortcuts surfaces with jump to Keys page filtered by query and NO false "No settings found."
       await typeSearch('split right');
-      expect(q('[data-search-group="shortcuts"] [data-command="pane.splitRight"]')).not.toBeNull();
+      expect(q('[data-search-group="shortcuts"] [data-sel-id="pane.splitRight"]')).not.toBeNull();
       expect(host.textContent).not.toContain('No settings found.');
       await act(async () => q<HTMLButtonElement>('[data-open-shortcuts]')!.click());
       expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'keys', query: 'split right' });
@@ -772,9 +801,9 @@ describe('settings page', () => {
     expect(q('.setting[data-key="deps.autoCheck"]')).not.toBeNull();
     await until(() => q('[data-deps-panel]') !== null);
     expect(q('[data-deps-manifest-seq]')?.textContent).toBe('#7');
-    expect(q('[data-dep-row="code-server"]')).not.toBeNull();
+    expect(q('[data-deps-table] [data-sel-id="code-server"]')).not.toBeNull();
     expect(q('[data-deps-fallback-section]')).toBeNull();
-    expect(q<HTMLButtonElement>('[data-deps-check-btn]')!.disabled).toBe(false);
+    expect(q<HTMLButtonElement>('[data-deps-channel-summary] [data-action="check"]')!.getAttribute('aria-disabled')).toBeNull();
   });
 });
 
@@ -846,7 +875,7 @@ describe('long lists of options', () => {
     await pickRow('d');
     expect(requests.at(-1)).toMatchObject({ method: 'PUT', body: { key: modes.key, value: 'd', machine: 'gpu' } });
     expect(button().classList.contains('inherited')).toBe(false);
-    await act(async () => byText(`.setting[data-key="${modes.key}"] .setting-foot button`, 'Use the User setting').click());
+    await act(async () => q<HTMLButtonElement>(`.setting[data-key="${modes.key}"] [data-setting-reset]`)!.click());
     expect(requests.at(-1)).toMatchObject({ method: 'DELETE', url: `/api/settings?key=${modes.key}&machine=gpu` });
   });
 });
@@ -933,9 +962,10 @@ describe('settings tab', () => {
   it("is a tab of this browser after the layout's, shown in place of its selected tab, which stays mounted", async () => {
     expect(settingsTab()).toBeNull();
     await open({ page: 'terminal' });
-    // After the layout's tabs, before the new-tab button.
+    // After the layout's tabs, last of the strip (New Tab follows it).
     const bar = [...q('.tabbar .tabs')!.children] as HTMLElement[];
-    expect(bar.map((e) => e.dataset.nav ?? e.className)).toEqual([expect.any(String), expect.any(String), 'settings', 'icon new-tab']);
+    expect(bar.map((e) => e.dataset.nav ?? e.className)).toEqual([expect.any(String), expect.any(String), 'settings']);
+    expect(q('.tabbar .tabs + .tabbar-new [data-new-tab]')).not.toBeNull();
     expect(settingsTab()!.textContent).toBe('Settings');
     expect(settingsTab()!.getAttribute('aria-selected')).toBe('true');
     expect(shownTabs()).toEqual(['settings']);
@@ -1057,13 +1087,13 @@ describe('settings tab', () => {
     // Not shown, the empty workspace's note is, with the tab in the bar.
     await act(async () => useStore.getState().showSettingsTab(false));
     expect(q('.workspace-body.empty')).not.toBeNull();
-    expect(q('.tabbar')!.classList.contains('tabbar-empty')).toBe(false);
+    expect(q('.tabbar')!.hasAttribute('data-empty')).toBe(false);
     await press(settingsTab()!, 'pointerdown');
     await until(() => q('[role="tabpanel"] .settings-page') !== null);
     expect(q('.workspace-body.empty')).toBeNull();
     // Closed, the bar is empty but for the sidebar's toggle.
     await act(async () => runCommand('tab.close'));
-    expect(q('.tabbar')!.classList.contains('tabbar-empty')).toBe(true);
+    expect(q('.tabbar')!.hasAttribute('data-empty')).toBe(true);
     expect(q('.tabbar .tabs')).toBeNull();
   });
 

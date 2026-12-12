@@ -387,7 +387,7 @@ function linkifyProseString(
       <a
         key={`${keyPrefix}:${i}`}
         href="#"
-        title={loc}
+        data-tip={loc}
         data-file-path={target.path}
         data-file-line={target.line}
         data-file-col={target.col}
@@ -545,7 +545,7 @@ function MdAnchor({ node: _node, href, title, id, className, children, ...rest }
       <a
         {...safeMeta}
         href={href}
-        title={title}
+        data-tip={title || undefined}
         onClick={(e) => {
           e.preventDefault();
           jumpTo(e.currentTarget, href.slice(1));
@@ -559,7 +559,7 @@ function MdAnchor({ node: _node, href, title, id, className, children, ...rest }
   if (safe !== undefined) {
     const tip = title && title !== safe ? `${title} — ${safe}` : safe;
     return (
-      <a {...safeMeta} href={safe} title={tip} target="_blank" rel="noopener noreferrer" onClick={openWebHandler(base, safe)}>
+      <a {...safeMeta} href={safe} data-tip={tip} target="_blank" rel="noopener noreferrer" onClick={openWebHandler(base, safe)}>
         <InsideAnchorContext.Provider value={true}>{children}</InsideAnchorContext.Provider>
       </a>
     );
@@ -579,7 +579,7 @@ function MdAnchor({ node: _node, href, title, id, className, children, ...rest }
       <a
         {...safeMeta}
         href="#"
-        title={tip}
+        data-tip={tip}
         data-file-path={target.path}
         data-file-line={target.line}
         data-file-col={target.col}
@@ -632,7 +632,7 @@ function MdImage({ node: _node, src, alt, title, width, height, ...rest }: Compo
           m={base.m}
           path={own}
           alt={alt ?? ''}
-          title={title}
+          data-tip={title || undefined}
           width={w.attr}
           height={h.attr}
           style={style}
@@ -644,7 +644,7 @@ function MdImage({ node: _node, src, alt, title, width, height, ...rest }: Compo
       <img
         src={source}
         alt={alt ?? ''}
-        title={title}
+        data-tip={title || undefined}
         width={w.attr}
         height={h.attr}
         style={style}
@@ -658,7 +658,7 @@ function MdImage({ node: _node, src, alt, title, width, height, ...rest }: Compo
   if (remote !== undefined) {
     const tip = title && title !== remote ? `${title} — ${remote}` : remote;
     return (
-      <a href={remote} title={tip} target="_blank" rel="noopener noreferrer" onClick={openWebHandler(base, remote)}>
+      <a href={remote} data-tip={tip} target="_blank" rel="noopener noreferrer" onClick={openWebHandler(base, remote)}>
         {alt || remote}
       </a>
     );
@@ -746,7 +746,7 @@ function MdCode({ node: _node, className, children }: ComponentProps<'code'> & {
           <a
             href="#"
             className="md-file-link-code"
-            title={formatPathLocation(target)}
+            data-tip={formatPathLocation(target)}
             data-file-path={target.path}
             data-file-line={target.line}
             data-file-col={target.col}

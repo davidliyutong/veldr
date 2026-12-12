@@ -336,9 +336,10 @@ export interface CollabLinkApi {
   /** Whether the chat's agent has its collaboration MCP server, and what it
    * reaches through it; draws nothing for a chat that does not collaborate. */
   ChatIndicator: ComponentType<CollabChatIndicatorProps>;
-  /** Toolbar button shown in a browser pane whose page the user took over,
-   * handing control back to agents without switching to the Collab panel. */
-  BrowserTakeoverButton?: ComponentType<{ viewId: string }>;
+  /** A browser pane's notice of the agents (under its address): an agent
+   * drives its page (Take Over, Stop), or the user took it over (Give
+   * Back); nothing otherwise. viewId is the pane's `<machine>|<pane id>`. */
+  BrowserAgentNotice?: ComponentType<{ viewId: string }>;
 }
 
 export const CollabLinkService = createServiceToken<CollabLinkApi>('collab.link');

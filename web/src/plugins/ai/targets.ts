@@ -67,6 +67,21 @@ export function dictationTargetExists(target: { kind: DictationTargetKind; id: s
   return !!useEditorDictationTargets.getState().targets[target.id];
 }
 
+/** Gives the keyboard to target (where a dictation's text went, once its
+ * HUD closes); false when it is gone. */
+export function focusDictationTarget(target: { kind: DictationTargetKind; id: string } | undefined): boolean {
+  if (!target) return false;
+  const found =
+    target.kind === 'chat'
+      ? useConversationAiHooks.getState().composers[target.id]
+      : target.kind === 'terminal'
+        ? useTerminalAiHooks.getState().targets[target.id]
+        : useEditorDictationTargets.getState().targets[target.id];
+  if (!found) return false;
+  found.focus();
+  return true;
+}
+
 /** Where floats go without a target: the bottom of the workspace. */
 export function workspaceSpot(align: FloatSpot['align'] = 'center'): FloatSpot {
   return { rect: workspaceRect(), side: 'inside-bottom', align };

@@ -1,11 +1,13 @@
 // Slash-command and `@` mention parsing, ranking, compact command parsing, and attach error formatting.
 import { t } from '../../i18n';
+import { mentionAt, type Mention } from '../../mentions/model';
 import { AttachError, formatBytes } from '../attach';
 import { MAX_IMAGE, type SlashCommand } from '../model';
 import type { FileSuggestion } from '../source';
 
 /** The list the field offers at the caret: the agent's commands after a
- * `/` that begins the text, or files after an `@` that begins a word. */
+ * `/` that begins the text, or mentions (files, terminals, machines:
+ * mentions/model.ts) after an `@` that begins a word. */
 export interface MenuAt {
   type: 'slash' | 'mention';
   /** Where the word the list replaces begins and ends. */
@@ -20,9 +22,8 @@ export function menuAt(text: string, caret: number): MenuAt | undefined {
   const rest = (re: RegExp) => re.exec(text.slice(caret))?.[0].length ?? 0;
   const slash = /^\/([^\s/]*)$/.exec(before);
   if (slash) return { type: 'slash', start: 0, end: caret + rest(/^\S*/), query: slash[1] };
-  const at = /(^|\s)@([^\s@]*)$/.exec(before);
-  if (at) return { type: 'mention', start: at.index + at[1].length, end: caret + rest(/^[^\s@]*/), query: at[2] };
-  return undefined;
+  const at = mentionAt(text, caret);
+  return at && { type: 'mention', ...at };
 }
 
 export interface MenuItem {
@@ -34,13 +35,13 @@ export interface MenuItem {
   mention?: FileSuggestion;
   isDir?: boolean;
   attachAsChip?: boolean;
+  /** A terminal or a machine (mentions/model.ts): what it inserts is the
+   * chat's (mentions/insert.ts), read when it is chosen. */
+  other?: Mention;
 }
 
 /** The most items the list shows. */
 export const MAX_MENU = 50;
-
-/** How long after a keystroke the files that match are asked for. */
-export const SUGGEST_MS = 80;
 
 /** The names of the side question's command: `/btw`, and `/side` beside it. */
 export const SIDE_COMMANDS = ['btw', 'side'] as const;

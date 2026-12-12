@@ -8,18 +8,44 @@
 // flow (confirm -> reassign its
 // apps -> deletePartition -> the deleted state on its open tabs). The one
 // selected is selected again on the next visit; openSettings({page:
-// 'webApps', row: webAppRow('app', id)}) (webApps.ts) opens one.
+// 'webApps', row: webAppRow('app', id)}) (webApps.ts) opens one. The lists
+// are the kit's (keys, each row's menu and "⋯", the one chosen marked as
+// current); the chosen one's actions are an ActionBar that folds into "⋯"
+// rather than wrap; buttons that cannot act say why. The one chosen, and
+// the forms that add one, are setting rows (SettingItem): each field's name
+// and what it does, its control at the row's end, what needs the width
+// (the icons to pick from, the swatches) under it, why a text is no value
+// as the row's note.
 
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { ExternalLink, Pencil, Plus, Search, Trash2, X } from 'lucide-react';
-import { openMenu, type MenuEntry } from '../../contextMenu';
+import type { MenuEntry } from '../../contextMenu';
 import { anyString, useSettingsMemory } from '../../components/settings/memory';
+import { SettingItem } from '../../components/settings/SettingItem';
 import type { CorePageProps } from '../../components/settings/pages';
 import { useStore } from '../../state/store';
 import { host } from '../../host';
 import { errorText } from '../../lib/api';
 import { t } from '../../i18n';
-import { EmptyState, ErrorState, List, ListRow, LoadingState, Section, Segmented, Select, Switch, type SelectItem } from '../../ui';
+import {
+  ActionBar,
+  disabledTriggerProps,
+  EmptyState,
+  ErrorState,
+  FileField,
+  IconButton,
+  List,
+  LoadingState,
+  RowContent,
+  Section,
+  Segmented,
+  Select,
+  Switch,
+  Tooltip,
+  type ActionBarItem,
+  type DisabledReason,
+  type SelectItem,
+} from '../../ui';
 import { AppIcon, iconFromFile, WEB_APP_ICON_FILE_TYPES, WEB_APP_LUCIDE_ICONS } from './appIcons';
 import {
   DEFAULT_WEB_APP_USER_AGENT,
@@ -67,6 +93,11 @@ interface AppDraft {
   newTabMenu: boolean;
 }
 
+/** A row of the profiles' list: the Default profile, or one of the user's. */
+type ProfileRow = WebProfile | { default: true };
+const DEFAULT_ROW: ProfileRow = { default: true };
+const profileKey = (p: ProfileRow) => ('id' in p ? `profile:${p.id}` : 'default');
+
 /** A new app's draft. */
 const NEW_APP: AppDraft = { name: '', url: '', profile: '', userAgent: DEFAULT_WEB_APP_USER_AGENT, newTabMenu: true };
 
@@ -111,8 +142,10 @@ function stopEscape(e: KeyboardEvent) {
   e.nativeEvent.stopImmediatePropagation();
 }
 
-/** A text field edited in place: saved when left or on Enter if it parses
- * to a value other than the saved one; Escape puts the saved one back. */
+/** A text field edited in place, as a setting row named label (what needs
+ * the row's width under it): saved when left or on Enter if it parses to a
+ * value other than the saved one; Escape puts the saved one back; why the
+ * text is no value is the row's note. */
 function InlineText({
   value,
   parse,
@@ -121,8 +154,9 @@ function InlineText({
   label,
   placeholder,
   maxLength,
-  className,
+  className = 'settings-input',
   testId,
+  wide,
 }: {
   value: string;
   /** The value to save, or why the text is not one. */
@@ -134,6 +168,7 @@ function InlineText({
   maxLength?: number;
   className?: string;
   testId?: string;
+  wide?: ReactNode;
 }) {
   const [text, setText] = useState(value);
   const [why, setWhy] = useState<string>();
@@ -152,41 +187,90 @@ function InlineText({
     else onCommit(r.value);
   };
   return (
-    <>
-      <input
-        type="text"
-        className={className}
-        value={text}
-        disabled={disabled}
-        aria-label={label}
-        aria-invalid={why ? true : undefined}
-        placeholder={placeholder}
-        maxLength={maxLength}
-        spellCheck={false}
-        data-testid={testId}
-        onFocus={() => (focused.current = true)}
-        onChange={(e) => setText(e.target.value)}
-        onBlur={() => {
-          focused.current = false;
-          commit();
-        }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') {
-            e.preventDefault();
+    <SettingItem
+      title={label}
+      wide={wide}
+      control={
+        <input
+          type="text"
+          className={className}
+          value={text}
+          disabled={disabled}
+          aria-label={label}
+          aria-invalid={why ? true : undefined}
+          placeholder={placeholder}
+          maxLength={maxLength}
+          spellCheck={false}
+          data-testid={testId}
+          onFocus={() => (focused.current = true)}
+          onChange={(e) => setText(e.target.value)}
+          onBlur={() => {
+            focused.current = false;
             commit();
-          } else if (e.key === 'Escape' && (text !== value || why)) {
-            stopEscape(e);
-            setText(value);
-            setWhy(undefined);
-          }
-        }}
-      />
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              commit();
+            } else if (e.key === 'Escape' && (text !== value || why)) {
+              stopEscape(e);
+              setText(value);
+              setWhy(undefined);
+            }
+          }}
+        />
+      }
+    >
       {why && (
-        <span className="error webapps-hint" role="alert">
+        <div className="error small" role="alert">
           {why}
-        </span>
+        </div>
       )}
-    </>
+    </SettingItem>
+  );
+}
+
+/** A text field of a form (saved with it), as a setting row named label. */
+function DraftText({
+  value,
+  label,
+  onChange,
+  placeholder,
+  maxLength,
+  autoFocus,
+  className = 'settings-input',
+  testId,
+  wide,
+}: {
+  value: string;
+  label: string;
+  onChange(text: string): void;
+  placeholder?: string;
+  maxLength?: number;
+  autoFocus?: boolean;
+  className?: string;
+  testId?: string;
+  wide?: ReactNode;
+}) {
+  return (
+    <SettingItem
+      title={label}
+      wide={wide}
+      control={
+        <input
+          type="text"
+          className={className}
+          autoFocus={autoFocus}
+          value={value}
+          aria-label={label}
+          placeholder={placeholder}
+          maxLength={maxLength}
+          spellCheck={false}
+          data-testid={testId}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      }
+    />
   );
 }
 
@@ -245,78 +329,86 @@ function IconField({
   onChange(icon: WebAppIcon | undefined): void;
   onError(msg: string): void;
 }) {
-  const fileRef = useRef<HTMLInputElement>(null);
+  // The kit's file field, hidden until an image is the choice: choosing
+  // Image opens its chooser at once, as its button does after.
+  const fileWrap = useRef<HTMLDivElement>(null);
+  const [fileName, setFileName] = useState<string>();
   const choice: IconChoice = value?.kind ?? 'auto';
   const preview: WebApp = { id, name, url, ...(value ? { icon: value } : {}) };
   const choose = (next: IconChoice) => {
     if (next === 'auto') onChange(undefined);
     else if (next === 'lucide') onChange({ kind: 'lucide', name: value?.kind === 'lucide' ? value.name : 'globe' });
-    else fileRef.current?.click();
+    else fileWrap.current?.querySelector<HTMLInputElement>('input[type="file"]')?.click();
   };
-  const picked = async (file: File | undefined) => {
-    if (!file) return;
+  const picked = async (file: File) => {
     const res = await iconFromFile(file);
     if ('error' in res) onError(t(res.error === 'tooLarge' ? 'browser.webApps.iconTooLarge' : 'browser.webApps.iconBadType'));
-    else onChange({ kind: 'image', data: res.data });
+    else {
+      setFileName(file.name);
+      onChange({ kind: 'image', data: res.data });
+    }
   };
+  // The image's file field stays mounted (choosing Image clicks it), hidden
+  // until an image is the choice; the symbols to pick from need the width.
   return (
-    <div className="webapps-field" data-testid="webapps-icon-field">
-      <span>{t('browser.webApps.appIcon')}</span>
-      <div className="webapps-icon-choice">
-        <span className="webapps-icon-preview" aria-hidden>
-          <AppIcon app={preview} className="webapps-item-icon" />
+    <SettingItem
+      data-testid="webapps-icon-field"
+      title={t('browser.webApps.appIcon')}
+      description={choice === 'image' ? t('browser.webApps.iconImageHint') : undefined}
+      control={
+        <span className="webapps-icon-choice">
+          <span className="webapps-icon-preview" aria-hidden>
+            <AppIcon app={preview} className="webapps-item-icon" />
+          </span>
+          <Segmented<IconChoice>
+            size="sm"
+            value={choice}
+            disabled={disabled}
+            aria-label={t('browser.webApps.appIcon')}
+            options={[
+              { value: 'auto', label: t('browser.webApps.iconAuto') },
+              { value: 'lucide', label: t('browser.webApps.iconLucide') },
+              { value: 'image', label: t('browser.webApps.iconImage') },
+            ]}
+            onChange={choose}
+          />
         </span>
-        <Segmented<IconChoice>
-          size="sm"
-          value={choice}
-          disabled={disabled}
-          aria-label={t('browser.webApps.appIcon')}
-          options={[
-            { value: 'auto', label: t('browser.webApps.iconAuto') },
-            { value: 'lucide', label: t('browser.webApps.iconLucide') },
-            { value: 'image', label: t('browser.webApps.iconImage') },
-          ]}
-          onChange={choose}
-        />
-        {choice === 'image' && !disabled && (
-          <button type="button" className="sm" onClick={() => fileRef.current?.click()}>
-            {t('browser.webApps.iconUpload')}
-          </button>
-        )}
-        <input
-          ref={fileRef}
-          type="file"
-          hidden
-          accept={WEB_APP_ICON_FILE_TYPES.join(',')}
-          data-testid="webapps-icon-file"
-          onChange={(e) => {
-            void picked(e.target.files?.[0]);
-            e.target.value = '';
-          }}
-        />
-      </div>
-      {choice === 'image' && <span className="muted webapps-hint">{t('browser.webApps.iconImageHint')}</span>}
-      {value?.kind === 'lucide' && (
-        <div className="webapps-icon-grid" role="listbox" aria-label={t('browser.webApps.iconLucide')}>
-          {Object.entries(WEB_APP_LUCIDE_ICONS).map(([icon, Icon]) => (
-            <button
-              key={icon}
-              type="button"
-              role="option"
-              aria-selected={value.name === icon}
-              className={`icon sm ${value.name === icon ? 'selected' : ''}`}
-              title={icon}
-              aria-label={icon}
-              disabled={disabled}
-              data-testid={`webapps-icon-${icon}`}
-              onClick={() => onChange({ kind: 'lucide', name: icon })}
-            >
-              <Icon />
-            </button>
-          ))}
-        </div>
-      )}
-    </div>
+      }
+      wide={
+        <>
+          <div ref={fileWrap} hidden={choice !== 'image' || disabled}>
+            <FileField
+              label={t('browser.webApps.iconImage')}
+              buttonLabel={t('browser.webApps.iconUpload')}
+              accept={WEB_APP_ICON_FILE_TYPES.join(',')}
+              data-testid="webapps-icon-file"
+              value={fileName ? { name: fileName } : value?.kind === 'image' ? { name: t('browser.webApps.iconImageCurrent') } : undefined}
+              onChange={(file) => void picked(file)}
+            />
+          </div>
+          {value?.kind === 'lucide' && (
+            <div className="webapps-icon-grid" role="listbox" aria-label={t('browser.webApps.iconLucide')}>
+              {Object.entries(WEB_APP_LUCIDE_ICONS).map(([icon, Icon]) => (
+                <Tooltip key={icon} content={icon}>
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={value.name === icon}
+                    className={`webapps-icon-option ${value.name === icon ? 'selected' : ''}`}
+                    aria-label={icon}
+                    disabled={disabled}
+                    data-testid={`webapps-icon-${icon}`}
+                    onClick={() => onChange({ kind: 'lucide', name: icon })}
+                  >
+                    <Icon />
+                  </button>
+                </Tooltip>
+              ))}
+            </div>
+          )}
+        </>
+      }
+    />
   );
 }
 
@@ -361,58 +453,57 @@ function AppFields({
         testId={`webapps-app-${field}`}
       />
     ) : (
-      <input
-        type="text"
-        autoFocus={field === 'name'}
+      <DraftText
         value={value[field]}
-        aria-label={label}
+        label={label}
         placeholder={placeholder}
         maxLength={field === 'name' ? 64 : undefined}
-        spellCheck={false}
-        data-testid={`webapps-app-${field}`}
-        onChange={(e) => onChange({ [field]: e.target.value })}
+        autoFocus={field === 'name'}
+        testId={`webapps-app-${field}`}
+        onChange={(v) => onChange({ [field]: v })}
       />
     );
   };
+  const hintId = `webapps-new-tab-menu-hint-${editingId ?? 'new'}`;
   return (
     <>
-      <label className="webapps-field">
-        <span>{t('browser.webApps.appName')}</span>
-        {text('name')}
-      </label>
-      <label className="webapps-field">
-        <span>{t('browser.webApps.appUrl')}</span>
-        {text('url')}
-      </label>
-      <div className="webapps-field" data-testid="webapps-app-profile">
-        <span>{t('browser.webApps.appProfile')}</span>
-        <Select
-          items={profileItems}
-          value={value.profile}
-          disabled={disabled}
-          aria-label={t('browser.webApps.appProfile')}
-          // An app joining a profile takes the user agent its other apps have.
-          onChange={(profile) => onChange({ profile, userAgent: profileUserAgent(profile || undefined, apps, editingId) })}
-        />
-      </div>
-      <div className="webapps-field" data-testid="webapps-user-agent">
-        <span>{t('browser.webApps.appUserAgent')}</span>
-        <Segmented<WebAppUserAgent>
-          size="sm"
-          value={value.profile ? value.userAgent : DEFAULT_WEB_APP_USER_AGENT}
-          disabled={disabled || !value.profile}
-          aria-label={t('browser.webApps.appUserAgent')}
-          options={WEB_APP_USER_AGENTS.map((ua) => ({ value: ua, label: t(USER_AGENT_LABELS[ua]) }))}
-          onChange={(userAgent) => onChange({ userAgent })}
-        />
-        <span className="muted webapps-hint">
-          {!value.profile
+      {text('name')}
+      {text('url')}
+      <SettingItem
+        data-testid="webapps-app-profile"
+        title={t('browser.webApps.appProfile')}
+        control={
+          <Select
+            items={profileItems}
+            value={value.profile}
+            disabled={disabled}
+            aria-label={t('browser.webApps.appProfile')}
+            // An app joining a profile takes the user agent its other apps have.
+            onChange={(profile) => onChange({ profile, userAgent: profileUserAgent(profile || undefined, apps, editingId) })}
+          />
+        }
+      />
+      <SettingItem
+        data-testid="webapps-user-agent"
+        title={t('browser.webApps.appUserAgent')}
+        description={
+          !value.profile
             ? t('browser.webApps.userAgentDefaultHint')
             : shared.length
               ? t('browser.webApps.userAgentShared', { apps: shared.join(', ') })
-              : t('browser.webApps.userAgentHint')}
-        </span>
-      </div>
+              : t('browser.webApps.userAgentHint')
+        }
+        control={
+          <Segmented<WebAppUserAgent>
+            size="sm"
+            value={value.profile ? value.userAgent : DEFAULT_WEB_APP_USER_AGENT}
+            disabled={disabled || !value.profile}
+            aria-label={t('browser.webApps.appUserAgent')}
+            options={WEB_APP_USER_AGENTS.map((ua) => ({ value: ua, label: t(USER_AGENT_LABELS[ua]) }))}
+            onChange={(userAgent) => onChange({ userAgent })}
+          />
+        }
+      />
       <IconField
         value={value.icon}
         id={editingId ?? ''}
@@ -422,24 +513,26 @@ function AppFields({
         onChange={(icon) => onChange({ icon })}
         onError={onError}
       />
-      <div className="webapps-field" data-testid="webapps-app-new-tab-menu">
-        <span>{t('browser.webApps.appNewTabMenu')}</span>
-        <Switch
-          checked={value.newTabMenu}
-          disabled={disabled}
-          aria-label={t('browser.webApps.appNewTabMenu')}
-          aria-describedby={`webapps-new-tab-menu-hint-${editingId ?? 'new'}`}
-          onChange={(newTabMenu) => onChange({ newTabMenu })}
-        />
-        <span className="muted webapps-hint" id={`webapps-new-tab-menu-hint-${editingId ?? 'new'}`}>
-          {t('browser.webApps.appNewTabMenuHint')}
-        </span>
-      </div>
+      <SettingItem
+        data-testid="webapps-app-new-tab-menu"
+        title={t('browser.webApps.appNewTabMenu')}
+        description={t('browser.webApps.appNewTabMenuHint')}
+        descriptionId={hintId}
+        control={
+          <Switch
+            checked={value.newTabMenu}
+            disabled={disabled}
+            aria-label={t('browser.webApps.appNewTabMenu')}
+            aria-describedby={hintId}
+            onChange={(newTabMenu) => onChange({ newTabMenu })}
+          />
+        }
+      />
     </>
   );
 }
 
-/** A profile's color: its swatches and the color as text. */
+/** A profile's color: the color as text, its swatches under it. */
 function ColorField({
   value,
   inline,
@@ -451,43 +544,40 @@ function ColorField({
   disabled?: boolean;
   onChange(color: string): void;
 }) {
-  return (
-    <div className="webapps-field">
-      <span>{t('browser.webApps.profileColor')}</span>
-      <div className="webapps-swatches">
-        {PROFILE_COLORS.map((c) => (
-          <button
-            key={c}
-            type="button"
-            className={`webapps-swatch ${value === c ? 'selected' : ''}`}
-            style={{ backgroundColor: c }}
-            aria-label={c}
-            aria-pressed={value === c}
-            disabled={disabled}
-            onClick={() => onChange(c)}
-          />
-        ))}
-        {inline ? (
-          <InlineText
-            value={value}
-            parse={colorOf}
-            onCommit={onChange}
-            disabled={disabled}
-            label={t('browser.webApps.profileColor')}
-            className="webapps-color-input"
-          />
-        ) : (
-          <input
-            type="text"
-            className="webapps-color-input"
-            aria-label={t('browser.webApps.profileColor')}
-            spellCheck={false}
-            value={value}
-            onChange={(e) => onChange(e.target.value)}
-          />
-        )}
-      </div>
+  const swatches = (
+    <div className="ui-flow webapps-swatches">
+      {PROFILE_COLORS.map((c) => (
+        <button
+          key={c}
+          type="button"
+          className={`webapps-swatch ${value === c ? 'selected' : ''}`}
+          style={{ backgroundColor: c }}
+          aria-label={c}
+          aria-pressed={value === c}
+          disabled={disabled}
+          onClick={() => onChange(c)}
+        />
+      ))}
     </div>
+  );
+  return inline ? (
+    <InlineText
+      value={value}
+      parse={colorOf}
+      onCommit={onChange}
+      disabled={disabled}
+      label={t('browser.webApps.profileColor')}
+      className="settings-input webapps-color-input"
+      wide={swatches}
+    />
+  ) : (
+    <DraftText
+      value={value}
+      label={t('browser.webApps.profileColor')}
+      className="settings-input webapps-color-input"
+      wide={swatches}
+      onChange={onChange}
+    />
   );
 }
 
@@ -683,6 +773,17 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
     </span>
   );
 
+  const addAppReason: DisabledReason | undefined = saving
+    ? 'running'
+    : apps.length >= MAX_WEB_APPS
+      ? { text: t('browser.webApps.limitReached', { max: MAX_WEB_APPS }) }
+      : undefined;
+  const addProfileReason: DisabledReason | undefined = saving
+    ? 'running'
+    : profiles.length >= MAX_WEB_PROFILES
+      ? { text: t('browser.webApps.limitReached', { max: MAX_WEB_PROFILES }) }
+      : undefined;
+
   const master = (
     <div className="webapps-master">
       <label className="webapps-search">
@@ -701,11 +802,7 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
             }
           }}
         />
-        {query && (
-          <button type="button" className="icon sm" title={t('browser.webApps.clearSearch')} onClick={() => setQuery('')}>
-            <X />
-          </button>
-        )}
+        {query && <IconButton icon={X} label={t('browser.webApps.clearSearch')} onPress={() => setQuery('')} />}
       </label>
 
       <Section
@@ -716,15 +813,11 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
         }
         actions={
           !viewOnly && (
-            <button
-              type="button"
-              className="sm"
-              disabled={saving || apps.length >= MAX_WEB_APPS}
-              data-testid="webapps-add-app"
-              onClick={startApp}
-            >
-              <Plus /> {t('browser.webApps.addApp')}
-            </button>
+            <Tooltip disabledReason={addAppReason}>
+              <button type="button" className="sm" data-testid="webapps-add-app" {...disabledTriggerProps(addAppReason)} onClick={startApp}>
+                <Plus /> {t('browser.webApps.addApp')}
+              </button>
+            </Tooltip>
           )
         }
       >
@@ -733,39 +826,31 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
         ) : shownApps.length === 0 ? (
           noMatch
         ) : (
-          <List label={t('browser.webApps.appsHeading')}>
-            {shownApps.map((app) => {
-              const on = selected?.kind === 'app' && selected.id === app.id;
-              return (
-                <ListRow
-                  key={app.id}
-                  className="webapps-pickable"
-                  data-testid={`webapps-app-row-${app.id}`}
-                  data-selected={on ? '' : undefined}
-                  selected={on}
-                  onOpen={() => select({ kind: 'app', id: app.id })}
-                  openProps={{ 'aria-pressed': on }}
-                  onContextMenu={(e) =>
-                    openMenu(e, appMenuEntries(app, profiles, { viewOnly, edit: () => select({ kind: 'app', id: app.id }) }))
-                  }
+          <List<WebApp>
+            className="webapps-list"
+            label={t('browser.webApps.appsHeading')}
+            items={shownApps}
+            getKey={(app) => app.id}
+            textValue={(app) => app.name}
+            currentKey={selected?.kind === 'app' ? selected.id : undefined}
+            onAction={(id) => select({ kind: 'app', id })}
+            rowMenu={(targets) => {
+              const app = targets.items[0]!;
+              return appMenuEntries(app, profiles, { viewOnly, edit: () => select({ kind: 'app', id: app.id }) });
+            }}
+            rowActions={(app) => (
+              <IconButton icon={ExternalLink} label={t('browser.webApps.openApp')} onPress={() => void openWebApp(app)} />
+            )}
+            renderRow={(app, state) => (
+              <span className="webapps-row" data-testid={`webapps-app-row-${app.id}`} data-selected={state.current ? '' : undefined}>
+                <RowContent
                   icon={<AppMark app={app} profile={resolveProfile(app.profile, profiles)} />}
                   title={<span data-testid={`webapps-select-app-${app.id}`}>{app.name}</span>}
                   meta={`${app.url} · ${profileName(app.profile)}`}
-                  actions={
-                    <button
-                      type="button"
-                      className="icon sm"
-                      title={t('browser.webApps.openApp')}
-                      aria-label={t('browser.webApps.openApp')}
-                      onClick={() => void openWebApp(app)}
-                    >
-                      <ExternalLink />
-                    </button>
-                  }
                 />
-              );
-            })}
-          </List>
+              </span>
+            )}
+          />
         )}
       </Section>
 
@@ -777,63 +862,70 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
         }
         actions={
           !viewOnly && (
-            <button
-              type="button"
-              className="sm"
-              disabled={saving || profiles.length >= MAX_WEB_PROFILES}
-              data-testid="webapps-add-profile"
-              onClick={startProfile}
-            >
-              <Plus /> {t('browser.webApps.addProfile')}
-            </button>
+            <Tooltip disabledReason={addProfileReason}>
+              <button
+                type="button"
+                className="sm"
+                data-testid="webapps-add-profile"
+                {...disabledTriggerProps(addProfileReason)}
+                onClick={startProfile}
+              >
+                <Plus /> {t('browser.webApps.addProfile')}
+              </button>
+            </Tooltip>
           )
         }
       >
         {!defaultShown && shownProfiles.length === 0 ? (
           noMatch
         ) : (
-          <List label={t('browser.webApps.profilesHeading')}>
-            {defaultShown && (
-              <ListRow
-                data-testid="webapps-profile-row-default"
-                onContextMenu={(e) => canClear && openMenu(e, profileMenu('', t('browser.profile.default')))}
-                icon={<ProfileDot />}
-                title={t('browser.profile.default')}
-                meta={t('browser.webApps.defaultProfileDesc')}
-                actions={
-                  canClear && (
-                    <button
-                      type="button"
-                      className="sm"
-                      data-testid="webapps-clear-data-default"
-                      onClick={() => void clearSiteData('', t('browser.profile.default'))}
-                    >
-                      {t('browser.webApps.clearData')}
-                    </button>
-                  )
-                }
-              />
-            )}
-            {shownProfiles.map((p) => {
-              const on = selected?.kind === 'profile' && selected.id === p.id;
-              const users = usersOf(p.id);
-              return (
-                <ListRow
-                  key={p.id}
-                  className="webapps-pickable"
-                  data-testid={`webapps-profile-row-${p.id}`}
-                  data-selected={on ? '' : undefined}
-                  selected={on}
-                  onOpen={() => select({ kind: 'profile', id: p.id })}
-                  openProps={{ 'aria-pressed': on }}
-                  onContextMenu={(e) => openMenu(e, profileMenu(p.id, p.name))}
-                  icon={<ProfileDot profile={p} />}
-                  title={<span data-testid={`webapps-select-profile-${p.id}`}>{p.name}</span>}
-                  meta={users.length ? users.map((a) => a.name).join(', ') : t('browser.webApps.profileUnused')}
-                />
-              );
-            })}
-          </List>
+          <List<ProfileRow>
+            className="webapps-list"
+            label={t('browser.webApps.profilesHeading')}
+            items={[...(defaultShown ? [DEFAULT_ROW] : []), ...shownProfiles]}
+            getKey={profileKey}
+            textValue={(p) => ('id' in p ? p.name : t('browser.profile.default'))}
+            currentKey={selected?.kind === 'profile' ? `profile:${selected.id}` : undefined}
+            onAction={(_, p) => 'id' in p && select({ kind: 'profile', id: p.id })}
+            rowMenu={(targets) => {
+              const p = targets.items[0]!;
+              return 'id' in p ? profileMenu(p.id, p.name) : profileMenu('', t('browser.profile.default'));
+            }}
+            rowActions={(p) =>
+              !('id' in p) &&
+              canClear && (
+                <button
+                  type="button"
+                  className="sm"
+                  data-testid="webapps-clear-data-default"
+                  onClick={() => void clearSiteData('', t('browser.profile.default'))}
+                >
+                  {t('browser.webApps.clearData')}
+                </button>
+              )
+            }
+            renderRow={(p, state) =>
+              'id' in p ? (
+                <span className="webapps-row" data-testid={`webapps-profile-row-${p.id}`} data-selected={state.current ? '' : undefined}>
+                  <RowContent
+                    icon={<ProfileDot profile={p} />}
+                    title={<span data-testid={`webapps-select-profile-${p.id}`}>{p.name}</span>}
+                    meta={
+                      usersOf(p.id).length
+                        ? usersOf(p.id)
+                            .map((a) => a.name)
+                            .join(', ')
+                        : t('browser.webApps.profileUnused')
+                    }
+                  />
+                </span>
+              ) : (
+                <span className="webapps-row" data-testid="webapps-profile-row-default">
+                  <RowContent icon={<ProfileDot />} title={t('browser.profile.default')} meta={t('browser.webApps.defaultProfileDesc')} />
+                </span>
+              )
+            }
+          />
         )}
       </Section>
     </div>
@@ -866,17 +958,14 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
     detail = (
       <form className="webapps-form" onSubmit={(e) => void addProfile(e)} data-testid="webapps-profile-form">
         <div className="webapps-form-title">{t('browser.webApps.addProfile')}</div>
-        <label className="webapps-field">
-          <span>{t('browser.webApps.profileName')}</span>
-          <input
-            autoFocus
-            type="text"
-            maxLength={64}
-            placeholder={t('browser.webApps.profileNamePlaceholder')}
-            value={profileDraft.name}
-            onChange={(e) => setProfileDraft({ ...profileDraft, name: e.target.value })}
-          />
-        </label>
+        <DraftText
+          autoFocus
+          label={t('browser.webApps.profileName')}
+          maxLength={64}
+          placeholder={t('browser.webApps.profileNamePlaceholder')}
+          value={profileDraft.name}
+          onChange={(name) => setProfileDraft({ ...profileDraft, name })}
+        />
         <ColorField value={profileDraft.color} inline={false} onChange={(color) => setProfileDraft({ ...profileDraft, color })} />
         <div className="webapps-form-actions">
           <button type="submit" className="primary sm" disabled={saving}>
@@ -896,20 +985,33 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
           <AppMark app={app} profile={resolveProfile(app.profile, profiles)} />
           <h3 className="webapps-detail-title ellipsis">{app.name}</h3>
           {savingNote}
-          <button type="button" className="sm" onClick={() => void openWebApp(app)}>
-            <ExternalLink /> {t('browser.webApps.openApp')}
-          </button>
-          {!viewOnly && (
-            <button
-              type="button"
-              className="sm danger"
-              data-testid={`webapps-delete-app-${app.id}`}
-              disabled={saving}
-              onClick={() => void removeApp(app)}
-            >
-              <Trash2 /> {t('browser.webApps.remove')}
-            </button>
-          )}
+          <ActionBar
+            className="webapps-detail-actions"
+            label={t('browser.webApps.appActions')}
+            items={[
+              {
+                id: 'open',
+                kind: 'text',
+                label: t('browser.webApps.openApp'),
+                icon: ExternalLink,
+                priority: 1,
+                onPress: () => void openWebApp(app),
+              },
+              ...(viewOnly
+                ? []
+                : [
+                    {
+                      id: 'remove',
+                      kind: 'text',
+                      label: t('browser.webApps.remove'),
+                      icon: Trash2,
+                      danger: true,
+                      disabledReason: saving ? 'running' : undefined,
+                      onPress: () => void removeApp(app),
+                    } satisfies ActionBarItem,
+                  ]),
+            ]}
+          />
         </div>
         <AppFields
           key={app.id}
@@ -933,41 +1035,47 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
           <ProfileDot profile={p} />
           <h3 className="webapps-detail-title ellipsis">{p.name}</h3>
           {savingNote}
-          {canClear && (
-            <button
-              type="button"
-              className="sm"
-              data-testid={`webapps-clear-data-${p.id}`}
-              onClick={() => void clearSiteData(p.id, p.name)}
-            >
-              {t('browser.webApps.clearData')}
-            </button>
-          )}
-          {!viewOnly && (
-            <button
-              type="button"
-              className="sm danger"
-              data-testid={`webapps-delete-profile-${p.id}`}
-              disabled={saving}
-              onClick={() => void removeProfile(p.id)}
-            >
-              <Trash2 /> {t('browser.webApps.deleteProfile')}
-            </button>
-          )}
-        </div>
-        <label className="webapps-field">
-          <span>{t('browser.webApps.profileName')}</span>
-          <InlineText
-            key={p.id}
-            value={p.name}
-            parse={nameOf}
-            onCommit={(name) => void updateProfile(p, { name })}
-            disabled={viewOnly}
-            label={t('browser.webApps.profileName')}
-            maxLength={64}
-            testId="webapps-profile-name"
+          <ActionBar
+            className="webapps-detail-actions"
+            label={t('browser.webApps.profileActions')}
+            items={[
+              ...(canClear
+                ? [
+                    {
+                      id: 'clearData',
+                      kind: 'text',
+                      label: t('browser.webApps.clearData'),
+                      priority: 1,
+                      onPress: () => void clearSiteData(p.id, p.name),
+                    } satisfies ActionBarItem,
+                  ]
+                : []),
+              ...(viewOnly
+                ? []
+                : [
+                    {
+                      id: 'delete',
+                      kind: 'text',
+                      label: t('browser.webApps.deleteProfile'),
+                      icon: Trash2,
+                      danger: true,
+                      disabledReason: saving ? 'running' : undefined,
+                      onPress: () => void removeProfile(p.id),
+                    } satisfies ActionBarItem,
+                  ]),
+            ]}
           />
-        </label>
+        </div>
+        <InlineText
+          key={p.id}
+          value={p.name}
+          parse={nameOf}
+          onCommit={(name) => void updateProfile(p, { name })}
+          disabled={viewOnly}
+          label={t('browser.webApps.profileName')}
+          maxLength={64}
+          testId="webapps-profile-name"
+        />
         <ColorField
           key={`color:${p.id}`}
           value={p.color}
@@ -975,20 +1083,21 @@ export function WebAppsSettings({ viewOnly }: CorePageProps) {
           disabled={viewOnly}
           onChange={(color) => void updateProfile(p, { color })}
         />
-        <div className="webapps-field">
-          <span>{t('browser.webApps.profileApps')}</span>
-          {users.length ? (
-            <div className="webapps-users">
-              {users.map((a) => (
-                <button key={a.id} type="button" className="link" onClick={() => select({ kind: 'app', id: a.id })}>
-                  {a.name}
-                </button>
-              ))}
-            </div>
-          ) : (
-            <span className="muted webapps-hint">{t('browser.webApps.profileUnused')}</span>
-          )}
-        </div>
+        <SettingItem
+          title={t('browser.webApps.profileApps')}
+          description={users.length ? undefined : t('browser.webApps.profileUnused')}
+          wide={
+            users.length > 0 && (
+              <div className="ui-flow webapps-users">
+                {users.map((a) => (
+                  <button key={a.id} type="button" className="link" onClick={() => select({ kind: 'app', id: a.id })}>
+                    {a.name}
+                  </button>
+                ))}
+              </div>
+            )
+          }
+        />
       </div>
     );
   } else {

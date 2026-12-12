@@ -1,3 +1,6 @@
+// A QR code drawn as an SVG path: dark modules on a light ground in either
+// theme (a scanner reads the light ground as paper), from the tokens'
+// neutrals (styles/portal.css).
 import { useMemo } from 'react';
 import { encode } from 'uqr';
 import { useI18n } from '../i18n/index.tsx';
@@ -26,7 +29,7 @@ export function QrCode({ text, label, size = 192 }: { text: string; label: strin
 
   if (!qr) {
     return (
-      <p className="muted small" role="note">
+      <p className="portal-note" role="note">
         {t('totp.qrTooLong')}
       </p>
     );
@@ -34,7 +37,7 @@ export function QrCode({ text, label, size = 192 }: { text: string; label: strin
 
   const side = qr.size + QUIET_ZONE * 2;
   return (
-    <div className="qr-frame">
+    <div className="portal-qr">
       <svg
         role="img"
         aria-label={label}
@@ -44,8 +47,8 @@ export function QrCode({ text, label, size = 192 }: { text: string; label: strin
         shapeRendering="crispEdges"
         data-qr-size={qr.size}
       >
-        <rect className="qr-code-light" width={side} height={side} />
-        <path className="qr-code-dark" d={qrPath(qr.data)} />
+        <rect className="portal-qr-light" width={side} height={side} />
+        <path className="portal-qr-dark" d={qrPath(qr.data)} />
       </svg>
     </div>
   );

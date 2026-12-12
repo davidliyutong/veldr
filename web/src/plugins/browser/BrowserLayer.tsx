@@ -114,8 +114,9 @@ const PRIORITY_COMMANDS: readonly string[] = [
 
 /** Commands that act on the focused terminal alone, which a browser pane
  * never is: their keys stay the page's (Cmd+Shift+V, Switch Agent Preview
- * Layout's, pastes without formatting in many web apps). */
-const TERMINAL_ONLY_COMMANDS: ReadonlySet<string> = new Set([PREVIEW_CYCLE_COMMAND]);
+ * Layout's, pastes without formatting in many web apps); and the window's
+ * Undo, whose key a page (and VS Code) undoes its own edits with. */
+const TERMINAL_ONLY_COMMANDS: ReadonlySet<string> = new Set([PREVIEW_CYCLE_COMMAND, 'app.undo']);
 
 /** Collects up to 64 canonical single-stroke app shortcuts valid for `browser.setShortcuts`. */
 export function collectBrowserShortcuts(bindings: readonly Binding[]): string[] {

@@ -99,6 +99,12 @@ export function dropped(l: L.Layout, src: DragSource, tg: DropTarget): L.Layout 
   return L.moveToNewTab(l, src.pane, tg.ws);
 }
 
+/** What releasing a pane on a target does, in the drop's line. */
+export function paneDropText(tg: DropTarget) {
+  if (tg.kind === 'pane') return tg.zone === 'center' ? 'drop.swap' : 'drop.moveHere';
+  return tg.kind === 'tab' ? 'drop.intoTab' : tg.kind === 'newTab' ? 'drop.newTab' : 'drop.toWorkspace';
+}
+
 /** Starts tracking a possible drag from a pane header. */
 export function startPaneDrag(ev: DragStart, src: DragSource) {
   const detached = isDetachedWindow();
@@ -143,6 +149,7 @@ export function startPaneDrag(ev: DragStart, src: DragSource) {
       return findTarget(src, x, y);
     },
     marker: (tg) => (tg.kind === 'dock' ? undefined : { box: markerRect(tg), zone: tg.kind === 'pane' ? tg.zone : tg.kind }),
+    describe: (tg) => (tg.kind === 'dock' ? undefined : t(paneDropText(tg))),
     drop: async (tg) => {
       if (tg.kind === 'dock') {
         if (winPort.canOpenTab) {

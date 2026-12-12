@@ -62,8 +62,8 @@ afterEach(async () => {
   clearDrafts();
 });
 
-const q = <E extends Element = HTMLElement>(sel: string) => host.querySelector<E>(sel as never) as E | null;
-const qa = <E extends Element = HTMLElement>(sel: string) => Array.from(host.querySelectorAll<E>(sel as never)) as E[];
+const q = <E extends Element = HTMLElement>(sel: string) => document.body.querySelector<E>(sel as never) as E | null;
+const qa = <E extends Element = HTMLElement>(sel: string) => Array.from(document.body.querySelectorAll<E>(sel as never)) as E[];
 const settle = () =>
   act(async () => {
     await new Promise((r) => setTimeout(r, 0));
@@ -91,7 +91,7 @@ async function enter() {
   await settle();
 }
 const rows = () =>
-  qa('[role="option"]').map((o) => [o.querySelector('.conv-menu-label')?.textContent, o.querySelector('.conv-menu-detail')?.textContent]);
+  qa('[role="option"]').map((o) => [o.querySelector('.picker-label')?.textContent, o.querySelector('.picker-description')?.textContent]);
 const info = (chat: Record<string, unknown>): ChatEvent => ({ seq: next(), t: 'info', chat: { state: 'idle', ...chat } });
 const capsOf = (c: Record<string, boolean>) => ({
   images: true,

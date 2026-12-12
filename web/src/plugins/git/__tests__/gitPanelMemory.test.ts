@@ -37,7 +37,8 @@ import type { MachineState } from '../../../lib/machine';
 import { t } from '../../../i18n';
 import { useSettings } from '../../../settings';
 import { FileExplorerService, type FileExplorerApi } from '../../platform';
-import { GitPanel } from '../GitPanel';
+import { GIT_TAB_KEY, GitPanel } from '../GitPanel';
+import { writePersistent } from '../../../lib/persistentState';
 import { forgetPanels } from '../memory';
 import { forgetRepos, useGit } from '../state';
 import type { StatusFile } from '../api';
@@ -48,6 +49,10 @@ import { withService } from '../../../__tests__/fixtures';
 /** The repository the panel shows (its name, which the picker shows when
  * there are several). */
 const shownRepo = (host: HTMLElement) => host.querySelector<HTMLElement>('.git-branch')?.dataset.repo?.split('/').pop();
+/** The repository's scope selector (the header's), which says what it
+ * follows. */
+const repoPick = (host: HTMLElement) =>
+  host.querySelector<HTMLButtonElement>(`[data-panel-header] button[aria-label="${t('git.repository')}"]`);
 
 withService(FileExplorerService, {
   followedDir: () => (places ? here()?.focused : followed),
@@ -83,8 +88,10 @@ describe('the Git panel', () => {
     await act(async () => useTerms.setState({}));
   };
   const button = (label: string, within: ParentNode = host) =>
-    [...within.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.title === label || b.textContent?.trim() === label);
-  const section = (title: string) => host.querySelector<HTMLElement>(`section[aria-label="${title}"]`)!;
+    [...within.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.getAttribute('aria-label') === label || b.textContent?.trim() === label,
+    );
+  const showTab = (tab: string) => act(async () => host.querySelector<HTMLButtonElement>(`[role="tab"][data-value="${tab}"]`)!.click());
   const row = (text: string) => [...host.querySelectorAll<HTMLElement>('.git-row')].find((r) => r.textContent?.includes(text));
   const box = () => host.querySelector<HTMLTextAreaElement>('.git-message')!;
   const amend = () => host.querySelector<HTMLInputElement>('.git-amend input')!;
@@ -100,6 +107,8 @@ describe('the Git panel', () => {
     asked.length = 0;
     forgetRepos();
     forgetPanels();
+    useStore.setState({ panelScopes: {} });
+    writePersistent(GIT_TAB_KEY, undefined);
     useGit.setState({ repos: {} });
     vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
       const url = new URL(input, 'http://x');
@@ -169,7 +178,9 @@ describe('the Git panel', () => {
       expect(box().value).toBe('half a message');
       expect(amend().checked).toBe(true);
       expect(row('top.txt')!.classList.contains('selected')).toBe(true);
-      expect(host.querySelector('.git-repo-pick')).toBeNull();
+      // Following the pane, not pinned.
+      expect(repoPick(host)!.textContent).toBe('repo');
+      expect(Object.keys(useStore.getState().panelScopes)).toEqual([]);
     };
     let release!: () => void;
     hold = new Promise<void>((r) => (release = r));
@@ -200,7 +211,7 @@ describe('the Git panel', () => {
     await cd(`${INNER}/src`);
     await flush();
     expect(shownRepo(host)).toBe('lib');
-    expect(host.querySelector('.git-repo-pick')).not.toBeNull();
+    expect(repoPick(host)!.textContent).toBe('lib');
     await cd('/elsewhere');
     await flush();
     expect(host.textContent).toContain(t('git.noRepo'));
@@ -223,33 +234,37 @@ describe('the Git panel', () => {
     await type('wip');
     box().style.height = '120px';
     await act(async () => amend().click());
-    await act(async () => section(t('git.group.stashes')).querySelector<HTMLElement>('.section-toggle')!.click());
-    const history = section(t('git.group.recent'));
-    await act(async () => history.querySelector<HTMLElement>('.git-history-row')!.click());
-    await flush();
-    expect(history.querySelector('.git-history-file')?.textContent).toContain('a.ts');
     const groups = host.querySelector<HTMLElement>('.git-groups')!;
     groups.scrollTop = 40;
     await act(async () => void groups.dispatchEvent(new Event('scroll')));
-    const list = host.querySelector<HTMLElement>('.git-history-list')!;
-    list.scrollTop = 20;
-    await act(async () => void list.dispatchEvent(new Event('scroll')));
+    // The stashes' tab, then the history's: a commit opened, the list scrolled.
+    await showTab('stashes');
+    expect(host.querySelector('#git-panel-stashes')?.textContent).toContain('WIP on main');
+    await showTab('history');
+    const commitRow = () => host.querySelector('.git-history [data-history="commit"]')!.closest<HTMLElement>('[role="row"]')!;
+    const fileRow = () => host.querySelector('.git-history [data-history="file"]');
+    await act(async () => commitRow().click());
+    await flush();
+    expect(fileRow()?.textContent).toContain('a.ts');
+    const list = () => host.querySelector<HTMLElement>('.git-history [data-collection-rows]')!;
+    list().scrollTop = 20;
+    await act(async () => void list().dispatchEvent(new Event('scroll')));
     const shows = asked.filter((a) => a === 'show').length;
 
-    // Another panel shown, then this one again.
+    // Another panel shown, then this one again: the tab it showed, as it was.
     await act(async () => root.unmount());
     await mount();
+    expect(fileRow()?.textContent).toContain('a.ts');
+    expect(asked.filter((a) => a === 'show').length).toBe(shows);
+    expect(list().scrollTop).toBe(20);
+    await showTab('changes');
     expect(row('src')!.classList.contains('selected')).toBe(true);
     expect(row('a.ts')).toBeUndefined();
     expect(row('top.txt')).toBeDefined();
     expect(box().value).toBe('wip');
     expect(box().style.height).toBe('120px');
     expect(amend().checked).toBe(true);
-    expect(section(t('git.group.stashes')).querySelector('.git-row')?.textContent).toContain('WIP on main');
-    expect(section(t('git.group.recent')).querySelector('.git-history-file')?.textContent).toContain('a.ts');
-    expect(asked.filter((a) => a === 'show').length).toBe(shows);
     expect(host.querySelector<HTMLElement>('.git-groups')!.scrollTop).toBe(40);
-    expect(host.querySelector<HTMLElement>('.git-history-list')!.scrollTop).toBe(20);
 
     // A reload: the message and Amend come back from the browser.
     await act(async () => root.unmount());
@@ -268,8 +283,6 @@ describe('the Git panel', () => {
     forgetPanels(true);
     await mount();
     expect([box().value, amend().checked]).toEqual(['', false]);
-    // The stashes closed again (kept per browser).
-    await act(async () => section(t('git.group.stashes')).querySelector<HTMLElement>('.section-toggle')!.click());
   });
 });
 
@@ -494,7 +507,7 @@ describe('focused editor and diff pane tracking for nested repositories', () => 
   it('tracks the innermost repository of a focused editor or diff pane', async () => {
     // Editor in INNER is focused -> GitPanel shows INNER and offers ROOT in picker.
     expect(shownRepo(host)).toBe('lib');
-    expect(host.querySelector('.git-repo-pick')).not.toBeNull();
+    expect(repoPick(host)!.textContent).toBe('lib');
     // Switch focus to the diff pane targeting ROOT -> GitPanel switches to ROOT.
     await act(async () =>
       useTerms.setState((s) => ({

@@ -503,8 +503,14 @@ describe('collab web plugin', () => {
     await act(async () => {
       root.render(inPanel(CollabPanel));
     });
-    const form = host.querySelector('[data-configure-workspace]')!;
-    const apply = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    // New in the header opens the form, a popover under it.
+    const configure = async () => {
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-panel-header] [data-action="panel.new"]')!.click());
+      return document.querySelector('[data-configure-workspace]')!;
+    };
+    const form = await configure();
+    expect(form.getAttribute('role')).toBe('dialog');
+    let apply = form.querySelector<HTMLButtonElement>('button[type="submit"]')!;
 
     // A choice, not a text field; the machine and workspace shown by default, by name.
     expect(form.querySelector('input, datalist')).toBeNull();
@@ -520,7 +526,7 @@ describe('collab web plugin', () => {
     expect(pickerText('node')).toBe('Studio');
     // Its workspaces are not known in this page yet: none is chosen, and Apply waits for one.
     expect(pickerText('workspace')).toBe('Choose a workspace');
-    expect(apply.disabled).toBe(true);
+    expect(apply.getAttribute('aria-disabled')).toBe('true');
     expect(await openPicker('workspace')).toEqual([]);
     expect(document.querySelector('.picker-empty')?.textContent).toContain('show the machine to list them');
     // One is chosen by its id instead.
@@ -531,8 +537,11 @@ describe('collab web plugin', () => {
       apply.click();
     });
     expect(puts.at(-1)?.url).toBe('/api/p/collab/workspaces/local/k3j9x0ab');
+    // Applied, it closes.
+    expect(document.querySelector('[data-configure-workspace]')).toBeNull();
 
     // Back on the GPU box, a workspace is found by its name and applied by its id.
+    apply = (await configure()).querySelector<HTMLButtonElement>('button[type="submit"]')!;
     await openPicker('node');
     await chooseRow('GPU Box');
     expect(pickerText('workspace')).toBe('Eval');
@@ -593,7 +602,7 @@ describe('collab web plugin', () => {
     expect(calls.find((c) => c.method === 'POST' && c.url === '/api/m/local/p/files/reveal')?.body).toEqual({ path: repo });
 
     // Another machine's folder: the file explorer only, never the system's file manager.
-    const node = host.querySelector('[data-activation="gpu"]')!;
+    const node = host.querySelector('[data-activation="gpu"]')!.closest('[role="row"]')!;
     expect(node.textContent).toContain('GPU Box');
     expect(node.querySelector('[data-reveal="system"]')).toBeNull();
     expect(node.querySelector('[data-reveal="explorer"]')).not.toBeNull();
@@ -704,7 +713,7 @@ describe('collab web plugin', () => {
     expect(card.textContent).toContain(t('collab.approval.reason.browser_automation'));
     expect(card.textContent).toContain(actionText('browser_act:navigate'));
     expect(card.textContent).not.toContain('browser_act');
-    expect(card.querySelector('.collab-prompt-left')?.textContent).toBe(duration(90_000));
+    expect(card.querySelector('[data-countdown]')?.textContent).toBe(duration(90_000));
   });
 
   it('names agents, lists versions in the user’s language and says a release without a summary', async () => {

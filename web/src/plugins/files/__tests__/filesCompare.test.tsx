@@ -47,6 +47,7 @@ import { isItem, type MenuItem } from '../../../contextMenu';
 import { actions } from '../../../actions';
 import { compareEntries, useCompareBase } from '../compare';
 import { ComparePane } from '../ComparePane';
+import { compareTitle } from '../view';
 import { createDiffEditor } from '../../monaco';
 import { terms } from '../../../state/terms';
 
@@ -121,7 +122,9 @@ describe('the pane', () => {
       ['files-compare-r', '//r/b.go', 'two\n'],
     ]);
     expect(editor.model).toEqual({ original: models[0], modified: models[1] });
-    expect(el.textContent).toContain('a.go');
+    // The title is the two names (the pane's header); nothing under it says them again.
+    expect(compareTitle(view('/r/a.go', '/r/b.go'))).toBe('a.go ↔ b.go');
+    expect(el.textContent).not.toContain('a.go');
   });
 
   it('says why a file cannot be compared, and Swap trades the sides', async () => {
@@ -134,7 +137,7 @@ describe('the pane', () => {
     expect(el.textContent).toContain(t('files.compare.missing', { name: 'gone.go' }));
     const mutate = vi.spyOn(terms, 'mutate').mockImplementation(() => true);
     try {
-      const swap = el.querySelector(`button[aria-label="${t('files.compare.swap')}"]`) as HTMLButtonElement;
+      const swap = [...el.querySelectorAll('button')].find((b) => b.textContent === t('files.compare.swap'))!;
       act(() => swap.click());
       expect(mutate).toHaveBeenCalledWith('m', expect.any(Function));
     } finally {

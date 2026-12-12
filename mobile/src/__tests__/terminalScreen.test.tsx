@@ -28,6 +28,7 @@ vi.mock('../../../web/src/vt/renderer.ts', async (a) => (await import('./vtStage
 
 import { forgetClientScope, setClientScope } from '../../../web/src/lib/clientScope.ts';
 import { paneHandle } from '../../../web/src/state/panes.ts';
+import { tooltipText } from '../../../web/src/__tests__/tooltipText.ts';
 import { t } from '../i18n/index.ts';
 import { MobileOpsClient } from '../ops/index.ts';
 import { sessionKey, useMobileStore } from '../state/mobileStore.ts';
@@ -399,6 +400,17 @@ describe('the key bar', () => {
     expect(n).toBeGreaterThanOrEqual(3);
     expect(typed()).toHaveLength(n);
     expect(new Set(typed())).toEqual(new Set(['\x1bOA']));
+  });
+
+  it('names a key drawn as an icon that a hold does not repeat in the kit’s hint, never a native title', async () => {
+    await mount();
+    await attach();
+    const hide = container!.querySelector<HTMLButtonElement>('.m-key[data-key="hideKeyboard"]')!;
+    expect(hide.getAttribute('aria-label')).toBe(t('terminal.key.hideKeyboard'));
+    expect(tooltipText(hide)).toBe(t('terminal.key.hideKeyboard'));
+    // A held arrow repeats: no hint to show over it.
+    expect(tooltipText(container!.querySelector<HTMLButtonElement>('.m-key[data-key="up"]')!)).toBeNull();
+    expect(container!.querySelectorAll('.m-keybar [title]')).toHaveLength(0);
   });
 });
 

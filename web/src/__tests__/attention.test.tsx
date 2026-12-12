@@ -25,6 +25,7 @@ import { t } from '../i18n';
 import { isMac } from '../keys';
 import { agentKey, followSwipe, useSwipe, workspaceKey } from '../swipe';
 import { FakeHub, settle } from './fakeTerms';
+import { hoverText } from './hoverText';
 import { withPlugins } from './fixtures';
 import { dummyPlugin, resetViewStatuses, seenCalls, seenOpts, setUnopenedAgents, setViewStatus, thing } from './viewStatusPlugin';
 
@@ -148,7 +149,7 @@ describe('views', () => {
     ]);
     // Its place and machine, its directory in the tooltip; its title only once.
     expect(rows()[0].querySelector('.muted')?.textContent).toBe('api · 2 · gpu');
-    expect(rows()[0].title).toBe('api · 2 · gpu\n/srv/thing');
+    expect(hoverText(rows()[0])).toBe('api · 2 · gpu\n/srv/thing');
     await act(async () => setViewStatus('v2', 'working'));
     expect(rows().length).toBe(2);
     expect(host.querySelector('.inbox .section-title')?.textContent).toContain(t('sidebar.working', { n: 2 }));
@@ -169,7 +170,7 @@ describe('views', () => {
     const bg = rows.find((r) => r.textContent?.includes('Background chat'))!;
     expect(bg).toBeTruthy();
     expect(bg.querySelector('.muted')?.textContent).toBe('gpu');
-    expect(bg.title).toBe('gpu\n/srv/bg');
+    expect(hoverText(bg)).toBe('gpu\n/srv/bg');
     await act(async () => bg.click());
     expect(open).toHaveBeenCalledTimes(1);
 
@@ -251,12 +252,13 @@ describe('views', () => {
     await act(async () => root.render(createElement(Sidebar)));
     await act(async () => setUnopenedAgents('m', [{ id: 'chat:u1', title: 'Done chat', status: 'done', seq: 10, open, dismiss }]));
     const rows = () => [...host.querySelectorAll<HTMLElement>('.inbox-item')];
+    // A row's × (the kit's List draws the row; its content carries the pane).
+    const dismissOf = (r: HTMLElement) => r.closest('[role="row"]')!.querySelector<HTMLButtonElement>('[data-dismiss]')!;
     expect(rows()).toHaveLength(4);
-    expect(host.querySelector('.inbox-clear')).not.toBeNull();
 
     // Dismissing unopened done chat calls dismiss() without invoking open() and vanishes immediately.
     const bgRow = rows().find((r) => r.dataset.pane === 'chat:u1')!;
-    await act(async () => bgRow.querySelector<HTMLButtonElement>('.inbox-dismiss')!.click());
+    await act(async () => dismissOf(bgRow).click());
     expect(open).not.toHaveBeenCalled();
     expect(dismiss).toHaveBeenCalledTimes(1);
     expect(rows().some((r) => r.dataset.pane === 'chat:u1')).toBe(false);
@@ -264,7 +266,7 @@ describe('views', () => {
     // Dismissing a placed done view forces backend seen without stealing focus, and hides it.
     const focusBefore = L.selectedTab(hub.layout('m')!)?.focused;
     const v2Row = rows().find((r) => r.dataset.pane === 'view:v2')!;
-    await act(async () => v2Row.querySelector<HTMLButtonElement>('.inbox-dismiss')!.click());
+    await act(async () => dismissOf(v2Row).click());
     expect(L.selectedTab(hub.layout('m')!)?.focused).toBe(focusBefore);
     expect(seenCalls).toEqual(['m:v2']);
     expect(seenOpts).toEqual([{ force: true }]);
@@ -274,17 +276,42 @@ describe('views', () => {
     await act(async () => setUnopenedAgents('m', [{ id: 'chat:u1', title: 'Done chat', status: 'done', seq: 11, open, dismiss }]));
     expect(rows().some((r) => r.dataset.pane === 'chat:u1')).toBe(true);
 
-    // Even in viewOnly mode, Clear all dismisses all remaining blocked/done items locally without backend calls.
+    // Even in viewOnly mode, Mark All as Read (the section's menu: its title's
+    // right click, its "⋯") dismisses all remaining blocked/done items
+    // locally without backend calls.
     seenCalls.length = 0;
     dismiss.mockClear();
     await act(async () => useStore.getState().setViewOnly(true));
-    await act(async () => host.querySelector<HTMLButtonElement>('.inbox-clear')!.click());
+    await act(
+      async () =>
+        void host
+          .querySelector('.inbox-head')!
+          .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+    );
+    const markAll = (useMenu.getState().menu?.entries ?? []).filter(isItem).find((e) => e.label === t('sidebar.inbox.markAllRead'))!;
+    await act(async () => markAll.run!());
+    useMenu.setState({ menu: undefined });
     expect(seenCalls).toEqual([]);
     expect(dismiss).not.toHaveBeenCalled();
     expect(rows()).toHaveLength(0);
-    expect(host.querySelector('.inbox-clear')).toBeNull();
-    // Working count stays intact after clearing pending items.
-    expect(host.querySelector('.inbox .section-title')?.textContent).toContain(t('sidebar.working', { n: 1 }));
+    // Nothing waits: the section is its title alone, which keeps the working
+    // count, and draws no empty state.
+    const inbox = host.querySelector<HTMLElement>('.inbox')!;
+    expect(inbox.dataset.idle).toBe('true');
+    expect(inbox.querySelector('[role="grid"]')).toBeNull();
+    expect(inbox.querySelector('.empty-note')).toBeNull();
+    expect(inbox.textContent).toBe(`${t('sidebar.agents')}${t('sidebar.working', { n: 1 })}`);
+    // Its menus stay: the title's, its "⋯".
+    expect(inbox.querySelector(`[aria-label="${t('ui.more')}"]`)).not.toBeNull();
+  });
+
+  it('says nothing waits in its title alone when no agent works either', async () => {
+    await act(async () => useStore.getState().setMachines([]));
+    await act(async () => root.render(createElement(Sidebar)));
+    const inbox = host.querySelector<HTMLElement>('.inbox')!;
+    expect(inbox.dataset.idle).toBe('true');
+    expect(inbox.textContent).toBe(`${t('sidebar.agents')}${t('sidebar.nothingPending')}`);
+    expect(inbox.querySelector('[role="grid"]')).toBeNull();
   });
 
   it('selects agents together with Ctrl and Shift without showing them; their menu and Delete act on all, counted', async () => {
@@ -293,7 +320,7 @@ describe('views', () => {
     await act(async () => root.render(createElement(Sidebar)));
     await act(async () => setUnopenedAgents('m', [{ id: 'chat:u1', title: 'Background chat', status: 'done', seq: 3, open }]));
     const rows = () => [...host.querySelectorAll<HTMLElement>('.inbox-item')];
-    const picked = () => rows().filter((r) => r.classList.contains('multi')).length;
+    const picked = () => rows().filter((r) => r.closest('[role="row"]')?.getAttribute('aria-selected') === 'true').length;
     const click = (el: HTMLElement, o: MouseEventInit = {}) =>
       act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
     const n = rows().length;
@@ -312,7 +339,8 @@ describe('views', () => {
       async () => void rows()[1].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
     );
     expect(picked()).toBe(0);
-    expect((useMenu.getState().menu?.entries ?? []).filter(isItem)).toHaveLength(rows()[1].dataset.pane === 'chat:u1' ? 2 : 3);
+    // Its items and the list's Select (its selection mode).
+    expect((useMenu.getState().menu?.entries ?? []).filter(isItem)).toHaveLength(rows()[1].dataset.pane === 'chat:u1' ? 3 : 4);
     useMenu.setState({ menu: undefined });
     // On one of several selected: the selection's menu, with how many each item acts on.
     await click(rows()[0], { ctrlKey: true });
@@ -326,7 +354,7 @@ describe('views', () => {
     useMenu.setState({ menu: undefined });
     expect(picked()).toBe(2);
     // Escape clears; Ctrl+A takes every agent; Delete dismisses them.
-    const box = host.querySelector<HTMLElement>('.inbox')!;
+    const box = host.querySelector<HTMLElement>('.inbox [role="grid"]')!;
     const key = (k: string, o: KeyboardEventInit = {}) =>
       act(async () => void box.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...o })));
     await key('Escape');
@@ -350,7 +378,7 @@ describe('views', () => {
     });
     const entries = useMenu.getState().menu?.entries ?? [];
     const labels = entries.filter(isItem).map((e) => e.label);
-    expect(labels).toEqual([t('sidebar.inbox.focus'), t('sidebar.inbox.dismiss'), t('sidebar.inbox.mutePane')]);
+    expect(labels).toEqual([t('sidebar.inbox.focus'), t('sidebar.inbox.dismiss'), t('sidebar.inbox.mutePane'), t('ui.selection.select')]);
 
     // Invoking Mute Pane mutes the tab and removes v1 from the inbox.
     const muteItem = entries.find((e): e is MenuItem => isItem(e) && e.label === t('sidebar.inbox.mutePane'))!;
@@ -365,7 +393,7 @@ describe('views', () => {
       uRow.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 10, clientY: 10 }));
     });
     const uLabels = (useMenu.getState().menu?.entries ?? []).filter(isItem).map((e) => e.label);
-    expect(uLabels).toEqual([t('sidebar.inbox.open'), t('sidebar.inbox.dismiss')]);
+    expect(uLabels).toEqual([t('sidebar.inbox.open'), t('sidebar.inbox.dismiss'), t('ui.selection.select')]);
   });
 
   it('excludes offline/disabled machines from attentionList and Inbox, and forces viewSeen on focusAttention click', async () => {

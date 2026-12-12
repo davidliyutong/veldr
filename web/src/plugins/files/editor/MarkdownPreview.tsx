@@ -32,7 +32,7 @@ export interface UseMarkdownFindOptions {
 }
 
 /** Markdown preview Cmd+F find state and DOM match highlighting (active when
- * preview is shown; Monaco handles source mode). */
+ * preview is shown; the source's editor has its own, monacoFind.tsx). */
 export function useMarkdownFind({
   m,
   pane,

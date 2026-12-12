@@ -20,6 +20,7 @@ import {
   EmptyState,
   ErrorState,
   HoldButton,
+  IconButton,
   List,
   ListRow,
   LoadingState,
@@ -27,6 +28,7 @@ import {
   Section,
   StatusBadge,
   since,
+  Truncate,
   undoToast,
   useAsyncAction,
   type Status,
@@ -245,15 +247,7 @@ function HostCard({
                   .join(' · ')}
                 actions={
                   <>
-                    <button
-                      type="button"
-                      className="icon sm"
-                      title={t('chat.manage.openChat')}
-                      aria-label={t('chat.manage.openChat')}
-                      onClick={open}
-                    >
-                      <ExternalLink />
-                    </button>
+                    <IconButton icon={ExternalLink} label={t('chat.manage.openChat')} onPress={open} />
                     {!viewOnly && s.state !== 'closed' && busyNow && (
                       // Ending a turn that runs: held (docs/features/52-ui-components.md,
                       // the guards); a click that cannot be held asks.
@@ -383,11 +377,7 @@ function Trusted({ viewOnly, machine }: { viewOnly: boolean; machine: string }) 
                   ])
                 }
                 icon={<FolderCheck />}
-                title={
-                  <span className="mono" title={f.cwd}>
-                    {f.cwd}
-                  </span>
-                }
+                title={<Truncate text={f.cwd} className="mono" />}
                 meta={Number.isFinite(at) ? t('chat.manage.trustedAt', { when: since(at) }) : undefined}
                 actions={
                   !viewOnly && (

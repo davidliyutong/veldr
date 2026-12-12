@@ -29,14 +29,16 @@ import type { MachineState } from '../lib/machine';
 import { setLocale, t } from '../i18n';
 import { isItem, useMenu } from '../contextMenu';
 import * as L from '../term/layout';
-import { TerminalHeaderActions } from '../plugins/registry';
+import { PaneHeader } from '../components/PaneHeader';
 import { agentsPlugin } from '../plugins/agents';
+import { isHeaderActionEntry } from '../plugins/api';
 import { chatTarget, ContinueInChat } from '../plugins/agents/ContinueInChat';
 import { chatSessions, importSession, sessionChat } from '../plugins/chat/imports';
 import { listedDirectory, PastSessions } from '../plugins/chat/Sessions';
 import { applyStates, useChats } from '../plugins/chat/state';
 import type { ChatState } from '../plugins/chat/protocol';
 import { stubPlugin, withPlugins } from './fixtures';
+import { tooltipText } from './tooltipText';
 
 const S1 = '11111111-1111-4111-8111-111111111111';
 const S2 = '22222222-2222-4222-8222-222222222222';
@@ -553,9 +555,12 @@ describe('the chat panel’s earlier sessions', () => {
 
 describe('Continue in Chat in a terminal’s header', () => {
   const quit = { agent: 'claude', pid: 100, session: S1 };
+  /** The header of terminal a, whose leaf remembers the agent that quit. */
+  const header = () =>
+    createElement(PaneHeader, { m: 'm', pane: 'a', leaf: { terminal: 'a', ...quit }, ws: 'w1', focused: true, zoomed: false });
 
   it('belongs to the agents plugin', () => {
-    expect(agentsPlugin.headerActions).toContain(ContinueInChat);
+    expect(agentsPlugin.headerActions?.some((e) => isHeaderActionEntry(e) && e.component === ContinueInChat)).toBe(true);
   });
 
   it('shows while the leaf remembers an agent with chats and its session, and no agent runs', async () => {
@@ -573,10 +578,10 @@ describe('Continue in Chat in a terminal’s header', () => {
 
   it('opens the session as a chat in the terminal’s directory, in a new tab of its workspace', async () => {
     const { model } = await setup({ leaf: quit });
-    await render(createElement(TerminalHeaderActions, { m: 'm', terminal: 'a', leaf: { terminal: 'a', ...quit } }));
+    await render(header());
     const button = host!.querySelector<HTMLButtonElement>('button[data-agents-continue]')!;
     expect(button.getAttribute('aria-label')).toBe('Continue in Chat');
-    expect(button.title).toBe('Continue this Claude Code session in a chat');
+    expect(tooltipText(button)).toBe('Continue this Claude Code session in a chat');
     await act(async () => button.click());
     for (let i = 0; i < 4; i++) await act(settle);
     expect(chats.posts().map((r) => r.body)).toEqual([{ kind: 'claude', cwd: DIR, resume: S1, import: true, workspace: 'w1' }]);
@@ -599,7 +604,7 @@ describe('Continue in Chat in a terminal’s header', () => {
     );
     expect(sessionChat('m', 'claude', S1)).toBe(CHAT);
     expect(sessionChat('m', 'claude', S2)).toBeUndefined();
-    await render(createElement(TerminalHeaderActions, { m: 'm', terminal: 'a', leaf: { terminal: 'a', ...quit } }));
+    await render(header());
     await act(async () => host!.querySelector<HTMLButtonElement>('button[data-agents-continue]')!.click());
     for (let i = 0; i < 4; i++) await act(settle);
     expect(chats.posts()).toEqual([]);
@@ -614,7 +619,7 @@ describe('Continue in Chat in a terminal’s header', () => {
     const { model } = await setup({ leaf: quit });
     chats.newAnswer = () => new Response(`{"error":"bad_request","message":"chat ${CHAT} has the session"}`, { status: 400 });
     chats.chats = [chatOf('c00000000000000c4', 'codex', S1), chatOf(CHAT, 'claude', S1)];
-    await render(createElement(TerminalHeaderActions, { m: 'm', terminal: 'a', leaf: { terminal: 'a', ...quit } }));
+    await render(header());
     await act(async () => host!.querySelector<HTMLButtonElement>('button[data-agents-continue]')!.click());
     for (let i = 0; i < 4; i++) await act(settle);
     expect(chats.posts().map((r) => r.path)).toEqual(['/api/m/m/p/chat/new']);
@@ -632,7 +637,7 @@ describe('Continue in Chat in a terminal’s header', () => {
     const draw = async () => {
       if (root) await act(async () => root!.unmount());
       host?.remove();
-      await render(createElement(TerminalHeaderActions, { m: 'm', terminal: 'a', leaf: { terminal: 'a', ...quit } }));
+      await render(header());
       return host!.querySelector('button[data-agents-continue]');
     };
     expect(await draw()).not.toBeNull();

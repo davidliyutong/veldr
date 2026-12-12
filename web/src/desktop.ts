@@ -11,7 +11,7 @@ import { useTerms } from './state/terms';
 import { activeNativeFocus } from './nativeFocus';
 import { useDialog } from './dialog';
 import { useSettings } from './settings';
-import { currentZoom } from './zoom';
+import { currentZoom, watchPaneZooms } from './zoom';
 import { CLOSE_COMMANDS, closeTopDialog } from './dialogClose';
 
 /** Where the keyboard is: a dialog, an embedded native view or the main UI. */
@@ -105,6 +105,8 @@ export function initDesktop(ports: Pick<HostPorts, 'menu' | 'window'> = host()):
     useTerms.subscribe(update),
     useDialog.subscribe(update),
     useKeys.subscribe(update),
+    // Reset Zoom resets the focused pane's own zoom too.
+    watchPaneZooms(update),
     useSettings.subscribe(() => {
       applyTitlebar(ports.window.titlebar);
       update();

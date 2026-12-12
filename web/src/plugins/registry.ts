@@ -1,5 +1,5 @@
 // The plugins the app has and which of them are on (api.ts).
-import { createElement, useMemo, useSyncExternalStore, type MouseEvent } from 'react';
+import { createElement, useMemo, useSyncExternalStore } from 'react';
 import { create } from 'zustand';
 import { canUsePlugin, useAccess } from '../access';
 import { PluginBoundary, type PluginBoundaryProps } from '../components/PluginBoundary';
@@ -12,26 +12,26 @@ import type { NotificationTarget } from '../host';
 import * as L from '../term/layout';
 import type { PluginView } from '../term/layout';
 import { isStandalonePage, registerStandaloneRoute } from '../windowMode';
+import type { ObjectKind, ObjectRef } from '../objects';
 import {
-  isHeaderActionEntry,
+  type AgentContextKind,
   type CommandDef,
+  type HandTarget,
+  type MenuContext,
   type NewTabItem,
   type OverlayDef,
   type PaletteItem,
   type PanelDef,
   type PaneViewDef,
   type PluginDef,
-  type PluginMenuContexts,
-  type PluginMenuSlot,
   type SidebarSectionDef,
-  type TerminalHeaderProps,
   type UnopenedAgent,
   type ViewSeenOptions,
   type WorkspaceDialogSectionDef,
   type WorkspaceIndicator,
 } from './api';
 import { isPluginSuspended, pluginHost, recordPluginError, safeInvoke, subscribeSuspendedPlugins, useSuspendedPlugins } from './platform';
-import { PanelPaneBody, PanelPaneHeader } from './panelHeader';
+import { PanelPaneBody, PanelPaneHeader, PanelPaneUnknown } from './panelHeader';
 
 let plugins: PluginDef[] = [];
 const pluginLoaders = new Map<string, () => Promise<PluginDef>>();
@@ -299,36 +299,6 @@ export function PluginSettingsBoundary(props: PluginSettingsBoundaryProps) {
   return createElement(PluginBoundary, props);
 }
 
-/** The buttons the plugins that are on add to a terminal pane's header
- * (PaneHeader.tsx), each plugin's in its error boundary; nothing when no
- * plugin that is on has any. A press leaves the keyboard where it is. */
-export function TerminalHeaderActions(props: TerminalHeaderProps) {
-  const list = useActivePlugins().flatMap((p) =>
-    (p.headerActions ?? []).map((entry, i) => {
-      const normalized = isHeaderActionEntry(entry) ? entry : { component: entry, keepInNarrow: false };
-      return { p, component: normalized.component, keepInNarrow: !!normalized.keepInNarrow, key: normalized.id ?? String(i) };
-    }),
-  );
-  if (!list.length) return null;
-  return createElement(
-    'span',
-    {
-      className: 'pane-plugin-actions',
-      onMouseDown: (e: MouseEvent) => (e.target as HTMLElement).closest('button') && e.preventDefault(),
-    },
-    list.map(({ p, component, keepInNarrow, key }) => {
-      const boundary = createElement(PluginBoundary, {
-        key: `${p.id}:${key}`,
-        plugin: t(p.title),
-        pluginId: p.id,
-        compact: true,
-        children: createElement(component, props),
-      });
-      return keepInNarrow ? createElement('span', { key: `${p.id}:${key}`, className: 'pane-plugin-pinned' }, boundary) : boundary;
-    }),
-  );
-}
-
 /** The panels of the plugins that are on. */
 export const activePanels = (): PanelDef[] => activePlugins().flatMap((p) => p.panels ?? []);
 
@@ -411,7 +381,7 @@ function panelView(p: PluginDef): PaneViewDef {
         const panel = findPanel(view.plugin, view.panel);
         return panel
           ? createElement(PanelPaneBody, { pane, id: panel.id }, createElement(panel.component))
-          : createElement('div', { className: 'plugin-pane-off muted' }, t('plugins.panelUnknown'));
+          : createElement(PanelPaneUnknown);
       },
     };
     panelViews.set(p, def);
@@ -485,11 +455,25 @@ export function pluginCommand(id: string): CommandDef | undefined {
   for (const p of activePlugins()) {
     const c = p.commands?.[id];
     if (c) {
+      // What only describes it is passed on; what calls into the plugin is
+      // contained (safeInvoke), with a safe answer when it throws.
       return {
         ...(c.detached ? { detached: true } : {}),
         ...(c.captureInEditor ? { captureInEditor: true } : {}),
-        ...(c.enabled ? { enabled: () => safeInvoke(p.id, `commands.${id}.enabled`, () => c.enabled!(), false) } : {}),
-        run: () => void safeInvoke(p.id, `commands.${id}.run`, () => c.run()),
+        ...(c.targets ? { targets: c.targets } : {}),
+        ...(c.multiple ? { multiple: true } : {}),
+        ...(c.danger ? { danger: true } : {}),
+        ...(c.icon ? { icon: c.icon } : {}),
+        ...(c.label ? { label: c.label } : {}),
+        ...(c.labelMany ? { labelMany: c.labelMany } : {}),
+        ...(c.enabled ? { enabled: (targets) => safeInvoke(p.id, `commands.${id}.enabled`, () => c.enabled!(targets), false) } : {}),
+        ...(c.disabledReason
+          ? { disabledReason: (targets) => safeInvoke(p.id, `commands.${id}.disabledReason`, () => c.disabledReason!(targets)) }
+          : {}),
+        ...(c.keyTargets ? { keyTargets: () => safeInvoke(p.id, `commands.${id}.keyTargets`, () => c.keyTargets!()) } : {}),
+        ...(c.hold ? { hold: (targets) => safeInvoke(p.id, `commands.${id}.hold`, () => c.hold!(targets)) } : {}),
+        ...(c.submenu ? { submenu: (targets) => safeInvoke(p.id, `commands.${id}.submenu`, () => c.submenu!(targets), []) } : {}),
+        run: (targets, opts) => void safeInvoke(p.id, `commands.${id}.run`, () => (targets || opts ? c.run(targets, opts) : c.run())),
       };
     }
     for (const panel of p.panels ?? []) if (panel.command === id) return panelCommand(panel);
@@ -552,14 +536,49 @@ export function openPanesForPlugin(
   return count;
 }
 
-/** Collects context-menu entries contributed by active plugins for `slot`. */
-export function pluginMenuEntries<K extends PluginMenuSlot>(slot: K, ctx: PluginMenuContexts[K]): MenuEntry[] {
+/** The items the plugins that are on add to the menu of an object (PluginDef.menus
+ * by its kind), in plugin order; a plugin that throws adds none. */
+export function pluginMenuEntries(ref: ObjectRef, ctx: MenuContext = {}): MenuEntry[] {
   const out: MenuEntry[] = [];
   for (const p of activePlugins()) {
-    const fn = p.menus?.[slot];
+    // Called with a reference of the kind it is kept under.
+    const fn = p.menus?.[ref.kind] as ((ref: ObjectRef, ctx: MenuContext) => MenuEntry[]) | undefined;
     if (!fn) continue;
-    const entries = safeInvoke(p.id, `menus.${slot}`, () => fn(ctx), []);
+    const entries = safeInvoke(p.id, `menus.${ref.kind}`, () => fn(ref, ctx), []);
     if (Array.isArray(entries) && entries.length) out.push(...entries);
+  }
+  return out;
+}
+
+/** The context of objects of a kind that a plugin that is on gives agents
+ * (PluginDef.agentContext), the first one's; a plugin's errors are its
+ * own (a read that throws rejects, a label that throws names nothing). */
+export function pluginAgentContext(kind: ObjectKind): AgentContextKind<ObjectKind> | undefined {
+  for (const p of activePlugins()) {
+    const def = p.agentContext?.[kind] as AgentContextKind<ObjectKind> | undefined;
+    if (!def) continue;
+    return {
+      read: (ref, o) => def.read(ref, o),
+      ...(def.label ? { label: (ref) => safeInvoke(p.id, `agentContext.${kind}.label`, () => def.label!(ref)) } : {}),
+    };
+  }
+  return undefined;
+}
+
+/** The agents that take what is handed to them, of the plugins that are
+ * on (PluginDef.agentTargets): at work now, else those they can start on
+ * machine m in dir; ids are made unique by their plugins'. */
+export function pluginHandTargets(start?: { m: string; dir?: string }): HandTarget[] {
+  const out: HandTarget[] = [];
+  for (const p of activePlugins()) {
+    const def = p.agentTargets;
+    if (!def) continue;
+    const list = start
+      ? def.start
+        ? safeInvoke(p.id, 'agentTargets.start', () => def.start!(start.m, start.dir), [])
+        : []
+      : safeInvoke(p.id, 'agentTargets.list', () => def.list(), []);
+    for (const target of Array.isArray(list) ? list : []) out.push({ ...target, id: `${p.id}:${target.id}` });
   }
   return out;
 }

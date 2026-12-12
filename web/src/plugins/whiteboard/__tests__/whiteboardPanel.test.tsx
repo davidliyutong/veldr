@@ -1,12 +1,15 @@
 // @vitest-environment jsdom
 //
-// The whiteboard plugin's right sidebar panel: every board of the hub with
-// when it changed and the workspaces it belongs to, a filter by title and the
-// shown workspace's boards only, opening in a tab, a new board, renames by the
-// title route (the pencil, or F2 on a row) and deletes after a confirmation;
-// the list follows the hub's broadcasts; a viewer only lists and opens.
+// The whiteboard plugin's right sidebar panel, under the kit's header: every
+// board of the hub with when it changed and the workspaces it belongs to, a
+// filter by title and all boards or those of the workspace it follows (the
+// header's third row: the shown one, or its pane's), opening in a tab, a new board (the header's "+"), renames by
+// the title route (the pencil, or F2 on a row) and deletes after a
+// confirmation; several selected (the header's Select, or Ctrl and Shift)
+// and deleted at once; the empty space's menu (New, Sort); the list follows
+// the hub's broadcasts; a viewer only lists and opens.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement, Fragment } from 'react';
+import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { actions } from '../../../actions';
 import { storage } from '../../../brand';
@@ -16,8 +19,11 @@ import { useTerms } from '../../../state/terms';
 import type * as L from '../../../term/layout';
 import type { WhiteboardSummary } from '../api';
 import { applyWhiteboardMessage, copyTitle, useWhiteboards } from '../state';
-import { useMenu, isItem, type MenuItem } from '../../../contextMenu';
-import { PANEL_HERE_ONLY_KEY, WhiteboardsActions, WhiteboardsPanel } from '../WhiteboardsPanel';
+import { closeMenu, useMenu, isItem } from '../../../contextMenu';
+import { PANEL_HERE_ONLY_KEY, WhiteboardsPanel } from '../WhiteboardsPanel';
+import { hoverText } from '../../../__tests__/hoverText';
+import { inPanel } from '../../../__tests__/inPanel';
+import { PanelInstance } from '../../../state/panelScope';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
@@ -131,47 +137,61 @@ describe('whiteboards panel', () => {
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
+    closeMenu(false);
     useDialog.setState({ current: undefined });
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
-  // The panel with its header's actions (PanelDef.actions), as the sidebar draws them.
+  // The panel under its header, as the sidebar draws it.
   async function render(): Promise<void> {
-    await act(async () => root.render(createElement(Fragment, null, createElement(WhiteboardsActions), createElement(WhiteboardsPanel))));
+    await act(async () => root.render(inPanel(WhiteboardsPanel)));
     await settle();
   }
 
   const rows = () => [...host.querySelectorAll<HTMLElement>('[data-board-id]')];
   const titles = () => rows().map((r) => r.querySelector('.ui-row-title .ellipsis')?.textContent);
-  const rowOf = (id: string) => host.querySelector<HTMLElement>(`[data-board-id="${id}"]`)!;
-  const hereOnly = () => host.querySelector<HTMLButtonElement>('.whiteboard-panel-scope [role="switch"]')!;
+  /** A board's row of the list (the kit's, which holds its content). */
+  const rowOf = (id: string) => host.querySelector<HTMLElement>(`[data-board-id="${id}"]`)!.closest<HTMLElement>('[role="row"]')!;
+  const scope = (v: 'all' | 'here') => host.querySelector<HTMLButtonElement>(`[data-whiteboard-scope] [role="radio"][data-value="${v}"]`)!;
+  const filter = () => host.querySelector<HTMLInputElement>('input[aria-label="Filter by title"]')!;
+  const items = () => (useMenu.getState().menu?.entries ?? []).filter(isItem);
+  const click = (el: Element, o: MouseEventInit = {}) =>
+    act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
+  const menuAt = (el: Element) =>
+    act(async () => void el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })));
 
   it('lists every board, the latest changed first, with when and the workspaces it belongs to', async () => {
     await render();
-    // Its rows can be selected together: a listbox.
-    expect(host.querySelector('[role="listbox"]')?.getAttribute('aria-label')).toBe('Whiteboards');
+    // Its rows can be selected together.
+    const grid = host.querySelector('[role="grid"]')!;
+    expect(grid.getAttribute('aria-label')).toBe('Whiteboards');
+    expect(grid.getAttribute('aria-multiselectable')).toBe('true');
     expect(titles()).toEqual(['Alpha', 'Beta', 'Untitled Whiteboard']);
     const metas = rows().map((r) => r.querySelector('.ui-row-meta')?.textContent);
     expect(metas[0]).toMatch(/minute.*· Frontend$/);
     expect(metas[1]).toMatch(/hour.*· GPU Box \/ Training \+1$/);
     expect(metas[2]).toMatch(/· No workspaces$/);
-    expect(rowOf('beta').querySelector('.ui-row-main')?.getAttribute('title')).toBe('Beta · GPU Box / Training · Backend');
+    // Its title's hint, under the pointer: the title and every workspace.
+    expect(hoverText(rowOf('beta').querySelector<HTMLElement>('.ui-row-title .ellipsis > span')!)).toBe(
+      'Beta · GPU Box / Training · Backend',
+    );
   });
 
-  it('filters by title and, by a switch this browser keeps, to the shown workspace', async () => {
+  it('filters by title and, as this browser keeps it, shows all boards or the shown workspace’s', async () => {
     await render();
-    const filter = host.querySelector<HTMLInputElement>('.whiteboard-panel-filter input')!;
-    typeInto(filter, 'ALP');
+    typeInto(filter(), 'ALP');
     expect(titles()).toEqual(['Alpha']);
-    typeInto(filter, 'untitled');
+    typeInto(filter(), 'untitled');
     expect(titles()).toEqual(['Untitled Whiteboard']);
-    typeInto(filter, 'zzz');
+    typeInto(filter(), 'zzz');
     expect(host.querySelector('.empty-note')?.textContent).toBe('No whiteboards match.');
-    press(filter, 'Escape');
+    typeInto(filter(), '');
     expect(titles()).toHaveLength(3);
 
-    await act(async () => hereOnly().click());
+    // All or this workspace: a fixed pair, side by side.
+    expect(scope('all').getAttribute('aria-checked')).toBe('true');
+    await act(async () => scope('here').click());
     expect(titles()).toEqual(['Alpha']);
     expect(storage.get(PANEL_HERE_ONLY_KEY)).toBe('1');
     // Another workspace shown: its boards.
@@ -182,17 +202,20 @@ describe('whiteboards panel', () => {
     );
     expect(titles()).toEqual(['Beta']);
 
-    // The switch is kept for the next time the panel opens.
+    // The choice is kept for the next time the panel opens.
     act(() => root.unmount());
     root = createRoot(host);
     await render();
-    expect(hereOnly().getAttribute('aria-checked')).toBe('true');
+    expect(scope('here').getAttribute('aria-checked')).toBe('true');
+    await act(async () => scope('all').click());
+    expect(titles()).toHaveLength(3);
+    expect(storage.get(PANEL_HERE_ONLY_KEY)).toBe('0');
   });
 
   it('opens a board in a tab of the shown workspace, its tab if it has one, and makes a new one bound to that workspace', async () => {
     const openView = vi.spyOn(actions, 'openView').mockResolvedValue('view:x');
     await render();
-    await act(async () => rowOf('beta').querySelector<HTMLButtonElement>('.ui-row-main')!.click());
+    await click(rowOf('beta'));
     expect(openView).toHaveBeenCalledTimes(1);
     const [m, view, opts] = openView.mock.calls[0];
     expect([m, view]).toEqual(['local', { plugin: 'whiteboard', kind: 'board', boardId: 'beta' }]);
@@ -201,10 +224,10 @@ describe('whiteboards panel', () => {
     expect(opts?.reuse?.({ id: 'v', plugin: 'whiteboard', kind: 'board', boardId: 'alpha' })).toBe(false);
 
     // Arrow keys move between the rows.
-    const first = rowOf('alpha').querySelector<HTMLButtonElement>('.ui-row-main')!;
-    first.focus();
+    const first = rowOf('alpha');
+    act(() => first.focus());
     press(first, 'ArrowDown');
-    expect(document.activeElement).toBe(rowOf('beta').querySelector('.ui-row-main'));
+    expect(document.activeElement).toBe(rowOf('beta'));
 
     const created = { id: 'new1', title: '', version: 1, bytes: 2, createdAt: now, updatedAt: now, workspaces: [], data: { elements: [] } };
     vi.stubGlobal(
@@ -214,7 +237,8 @@ describe('whiteboards panel', () => {
         return jsonResponse(created, 201);
       }),
     );
-    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="New Whiteboard"]')!.click());
+    // New: the header's "+".
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-panel-header] button[aria-label="New Whiteboard"]')!.click());
     await settle();
     expect(calls.at(-1)).toEqual({
       method: 'POST',
@@ -222,6 +246,47 @@ describe('whiteboards panel', () => {
       body: { workspaces: [{ machine: 'local', workspace: 'ws-a' }] },
     });
     expect(openView.mock.calls.at(-1)?.slice(0, 2)).toEqual(['local', { plugin: 'whiteboard', kind: 'board', boardId: 'new1' }]);
+  });
+
+  it('in a pane, follows that pane’s machine and workspace, not the ones shown', async () => {
+    const openView = vi.spyOn(actions, 'openView').mockResolvedValue('view:x');
+    // A pane of gpu's workspace shows the panel; local stays the machine shown.
+    const gpu: L.Layout = {
+      version: 2,
+      selected: 0,
+      workspaces: [
+        {
+          id: 'ml',
+          name: 'Training',
+          cwd: '/ml',
+          selected: 0,
+          tabs: [{ root: { view: { id: 'wb1', plugin: 'whiteboard', kind: 'panel' } }, focused: 'view:wb1' }],
+        },
+      ],
+    };
+    useTerms.setState((s) => ({ machines: { ...s.machines, gpu: { layout: gpu } as never } }));
+    await act(async () => root.render(createElement(PanelInstance.Provider, { value: 'view:wb1' }, inPanel(WhiteboardsPanel))));
+    await settle();
+    await act(async () => scope('here').click());
+    expect(titles()).toEqual(['Beta']);
+    // Its machine's bindings are named without the machine; the others' with it.
+    expect(rows()[0]!.querySelector('.ui-row-meta')?.textContent).toMatch(/· Training \+1$/);
+    await click(rowOf('beta'));
+    expect(openView.mock.calls.at(-1)?.slice(0, 2)).toEqual(['gpu', { plugin: 'whiteboard', kind: 'board', boardId: 'beta' }]);
+
+    const created = { id: 'new1', title: '', version: 1, bytes: 2, createdAt: now, updatedAt: now, workspaces: [], data: { elements: [] } };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({ method: init?.method ?? 'GET', url: String(input), body: JSON.parse(String(init?.body ?? 'null')) });
+        return jsonResponse(created, 201);
+      }),
+    );
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-panel-header] button[aria-label="New Whiteboard"]')!.click());
+    await settle();
+    expect(calls.at(-1)?.body).toEqual({ workspaces: [{ machine: 'gpu', workspace: 'ml' }] });
+    expect(openView.mock.calls.at(-1)?.[0]).toBe('gpu');
+    act(() => scope('all').click());
   });
 
   it('renames in place by the title route (the pencil, or F2), Escape keeps the title', async () => {
@@ -239,8 +304,8 @@ describe('whiteboards panel', () => {
     expect(rowOf('alpha').querySelector('.whiteboard-row-rename')).toBeNull();
 
     // F2 on a row; Escape leaves the title as it was.
-    const beta = rowOf('beta').querySelector<HTMLButtonElement>('.ui-row-main')!;
-    beta.focus();
+    const beta = rowOf('beta');
+    act(() => beta.focus());
     press(beta, 'F2');
     input = rowOf('beta').querySelector<HTMLInputElement>('.whiteboard-row-rename')!;
     typeInto(input, 'Nope');
@@ -253,8 +318,8 @@ describe('whiteboards panel', () => {
   it('duplicates a board with its scene and workspaces, titled as a copy, and selects the copy', async () => {
     await render();
     const duplicate = async (id: string) => {
-      await act(async () => void rowOf(id).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
-      const item = useMenu.getState().menu!.entries.find((e): e is MenuItem => isItem(e) && e.label === 'Duplicate')!;
+      await menuAt(rowOf(id));
+      const item = items().find((e) => e.label === 'Duplicate')!;
       await act(async () => item.run!());
       await settle();
     };
@@ -271,7 +336,7 @@ describe('whiteboards panel', () => {
       },
     ]);
     expect(titles()).toContain('Alpha copy');
-    expect([...host.querySelectorAll('.ui-row.picked')].map((r) => r.getAttribute('data-board-id'))).toEqual(['copy3']);
+    expect([...host.querySelectorAll('[role="row"][aria-selected="true"]')].map((r) => r.getAttribute('data-sel-id'))).toEqual(['copy3']);
     await duplicate('alpha');
     expect(titles()).toContain('Alpha copy 2');
     await duplicate('gamma');
@@ -304,17 +369,15 @@ describe('whiteboards panel', () => {
 
   it('selects boards with Ctrl and Shift without opening them, and deletes them after one question', async () => {
     await render();
-    const main = (id: string) => rowOf(id).querySelector<HTMLButtonElement>('.ui-row-main')!;
     const openView = vi.spyOn(actions, 'openView').mockResolvedValue('view:x');
     const opened = openView.mock.calls.length;
-    const click = (el: Element, o: MouseEventInit = {}) =>
-      act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
+    const picked = () => host.querySelectorAll('[role="row"][aria-selected="true"]');
     // jsdom is no Mac: Ctrl toggles; Shift takes the rows from the last one clicked.
-    await click(main('alpha'), { ctrlKey: true });
-    await click(main('gamma'), { shiftKey: true });
+    await click(rowOf('alpha'), { ctrlKey: true });
+    await click(rowOf('gamma'), { shiftKey: true });
     expect(openView.mock.calls).toHaveLength(opened);
-    expect([...host.querySelectorAll('.ui-row.picked')]).toHaveLength(3);
-    await click(main('beta'), { ctrlKey: true });
+    expect(picked()).toHaveLength(3);
+    await click(rowOf('beta'), { ctrlKey: true });
     const bar = host.querySelector('.ui-selection-bar')!;
     expect(bar.textContent).toContain('2 selected');
     await act(async () => [...bar.querySelectorAll('button')].find((b) => b.textContent === 'Delete 2 Whiteboards…')!.click());
@@ -337,6 +400,63 @@ describe('whiteboards panel', () => {
     expect(host.querySelector('.whiteboard-row-rename')).toBeNull();
     await act(async () => void title.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
     expect(host.querySelector<HTMLInputElement>('.whiteboard-row-rename')!.value).toBe('Beta');
+  });
+
+  it('selects in the selection mode without side effects: a click checks a row, Done ends it', async () => {
+    const openView = vi.spyOn(actions, 'openView').mockResolvedValue('view:x');
+    await render();
+    const toggle = host.querySelector<HTMLButtonElement>('[data-panel-header] [data-select-toggle]')!;
+    expect(toggle.getAttribute('aria-label')).toBe('Select');
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    // Each row has its check box; the bar says Select All by its name.
+    expect(host.querySelectorAll('[data-check]')).toHaveLength(3);
+    expect(host.querySelector('.ui-selection-bar')!.textContent).toContain('Select all');
+    await click(rowOf('alpha'));
+    await click(rowOf('beta'));
+    expect(openView).not.toHaveBeenCalled();
+    expect(host.querySelector('.ui-selection-bar')!.textContent).toContain('2 selected');
+    // Its rows' own buttons are the bar's meanwhile.
+    expect(host.querySelector('.whiteboard-row-actions')).toBeNull();
+    await click(rowOf('beta'));
+    expect(host.querySelector('.ui-selection-bar')!.textContent).toContain('1 selected');
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-selection-done]')!.click());
+    expect(host.querySelector('[data-check]')).toBeNull();
+    expect(host.querySelector('[role="row"][aria-selected="true"]')).toBeNull();
+    // A row's menu enters it too (the way in on touch screens).
+    await menuAt(rowOf('gamma'));
+    await act(async () => items().find((e) => e.label === 'Select')!.run!());
+    expect(host.querySelectorAll('[data-check]')).toHaveLength(3);
+    expect([...host.querySelectorAll('[role="row"][aria-selected="true"]')].map((r) => r.getAttribute('data-sel-id'))).toEqual(['gamma']);
+  });
+
+  it('offers New and the order in the empty space’s menu and the header’s "⋯"', async () => {
+    boards.alpha = { ...boards.alpha, title: 'Omega' };
+    await render();
+    expect(titles()).toEqual(['Omega', 'Beta', 'Untitled Whiteboard']);
+    await menuAt(host.querySelector('[role="grid"]')!);
+    expect(items().map((e) => e.label)).toEqual(['New Whiteboard', 'Sort']);
+    const sort = items().find((e) => e.label === 'Sort')!;
+    expect(sort.submenu!.filter(isItem).map((e) => e.label)).toEqual(['By Last Change', 'By Title']);
+    await act(async () => sort.submenu!.filter(isItem)[1].run!());
+    expect(titles()).toEqual(['Beta', 'Omega', 'Untitled Whiteboard']);
+    // The header's "⋯" offers the same.
+    await act(async () => closeMenu(false));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-panel-header] [data-action-more]')!.click());
+    expect(items().map((e) => e.label)).toEqual(['New Whiteboard', 'Sort']);
+    await act(async () =>
+      items()
+        .find((e) => e.label === 'Sort')!
+        .submenu!.filter(isItem)[0].run!(),
+    );
+    expect(titles()).toEqual(['Omega', 'Beta', 'Untitled Whiteboard']);
+  });
+
+  it('says there are no boards with New as the next step', async () => {
+    boards = {};
+    await render();
+    expect(host.querySelector('.empty-note')!.textContent).toContain('No whiteboards yet.');
+    expect(host.querySelector('.empty-note button[data-action="new-board"]')!.textContent).toBe('New Whiteboard');
   });
 
   it('follows the hub’s broadcasts: renames, deletions, new boards', async () => {
@@ -365,9 +485,10 @@ describe('whiteboards panel', () => {
     await render();
     expect(titles()).toHaveLength(3);
     expect(host.querySelector('button[aria-label="New Whiteboard"]')).toBeNull();
-    expect(host.querySelector('[data-board-id] .ui-row-actions')).toBeNull();
-    const beta = rowOf('beta').querySelector<HTMLButtonElement>('.ui-row-main')!;
-    beta.focus();
+    expect(host.querySelector('[data-select-toggle]')).toBeNull();
+    expect(host.querySelector('.whiteboard-row-actions')).toBeNull();
+    const beta = rowOf('beta');
+    act(() => beta.focus());
     press(beta, 'F2');
     expect(host.querySelector('.whiteboard-row-rename')).toBeNull();
   });

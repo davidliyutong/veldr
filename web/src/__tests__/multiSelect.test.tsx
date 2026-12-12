@@ -19,7 +19,7 @@ import { answerConfirm } from './answerDialog';
 import type { MachineState } from '../lib/machine';
 import { Workspace } from '../components/Workspace';
 import { Sidebar } from '../components/Sidebar';
-import { ContextMenu } from '../components/ContextMenu';
+import { ContextMenu } from '../ui/Menu';
 import { useMenu, isItem, type MenuItem } from '../contextMenu';
 import { useDialog } from '../dialog';
 import { clearMulti, ofWsKey, selectedIds, useMulti, WORKSPACES, wsKey } from '../state/multiSelect';
@@ -27,6 +27,8 @@ import { blockSlot } from '../reorderDrag';
 import { actions } from '../actions';
 import { resetClosed } from '../closedPanes';
 import { conn } from '../lib/conn';
+// The menus' items are the commands', which the app defines at its start.
+import '../commands';
 
 /** The workspaces selected, of machine m (the sidebar's selection spans machines). */
 const wsIds = (m = 'm') =>
@@ -218,7 +220,7 @@ describe('tabs selected together', () => {
     expect(tabs().map((t) => t.tabIndex)).toEqual([-1, -1, 0, -1]);
     await act(async () => actions.selectTab('m', 'w1w1w1w1', 0));
     await act(settle);
-    tabs()[0].focus();
+    act(() => tabs()[0].focus());
     await key(tabs()[0], 'ArrowRight');
     expect(document.activeElement).toBe(tabs()[1]);
     expect(tabs().map((t) => t.tabIndex)).toEqual([-1, 0, -1, -1]);

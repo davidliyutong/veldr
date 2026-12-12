@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { placeFloat, useAnchoredFloat, type FloatSpot } from '../../../components/anchoredFloat';
-import { pickerRows } from '../../../components/Picker';
+import { dropdownRows } from '../../../ui';
 import { registerComposerDictationTarget } from '../../../conversation/aiHooks';
 import { registerTerminalDictationTarget } from '../../../term/aiHooks';
 import { DictationHud } from '../DictationHud';
@@ -25,8 +25,13 @@ import { defaultTargetLanguage, sourceLabel } from '../api';
 import { useProviders } from '../../../ai/providers';
 import { containSelections } from '../../../selectionScope';
 import { useSettings } from '../../../settings';
-import { locale } from '../../../i18n';
+import { locale, t } from '../../../i18n';
 import { isMac } from '../../../keys';
+import { actions } from '../../../actions';
+import { useStore } from '../../../state/store';
+import { dropGonePinned, keepPinned, MAX_PINNED, pinnedResult, RESULT_VIEW } from '../pinned';
+import { resultPaneView } from '../ResultPane';
+import { resultTitle } from '../resultView';
 
 let host: HTMLElement;
 let root: Root;
@@ -454,6 +459,118 @@ describe('result overlay and dictation HUD', () => {
     expect(useDictation.getState().phase).toBe('idle');
   });
 
+  it('gives the keyboard back to the selection’s place when Escape closes it with the keyboard in it', async () => {
+    vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => {}));
+    const editor = document.createElement('textarea');
+    document.body.append(editor);
+    try {
+      await render(ResultOverlay);
+      act(() => editor.focus());
+      await act(async () => {
+        useAi.getState().openExplain({ text: 'x', anchor: { rect: () => ({ left: 10, top: 10, right: 20, bottom: 20 }) } });
+      });
+      // It is a float of the overlay stack, drawn at its popover layer.
+      const card = document.querySelector<HTMLElement>('.ai-result')!;
+      expect(card.dataset.overlay).toBe('popover');
+      expect(card.style.zIndex).toContain('--ds-layer-popover');
+      // The keyboard stayed in the editor; then the user tabs into the card.
+      expect(document.activeElement).toBe(editor);
+      const close = card.querySelector<HTMLButtonElement>('[data-ai-result-action="close"]')!;
+      act(() => close.focus());
+      await act(async () => {
+        close.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      });
+      expect(useAi.getState().overlay).toBeUndefined();
+      expect(document.querySelector('.ai-result')).toBeNull();
+      expect(document.activeElement).toBe(editor);
+    } finally {
+      editor.remove();
+    }
+  });
+
+  it('regenerates the same request, and pins the result as a pane beside the work that this browser keeps', async () => {
+    const answers = ['first answer', 'second answer'];
+    const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(
+      async () =>
+        new Response(JSON.stringify({ task: 'explain', provider: 'openai', model: 'm', text: answers.shift() ?? 'again', durationMs: 1 }), {
+          status: 200,
+        }),
+    );
+    const opened: unknown[][] = [];
+    const openView = vi.spyOn(actions, 'openView').mockImplementation(async (...args: unknown[]) => {
+      opened.push(args);
+      return 'view:x';
+    });
+    const machine = useStore.getState().machineId;
+    useStore.setState({ machineId: 'm1' });
+    localStorage.clear();
+    try {
+      await render(ResultOverlay);
+      await act(async () => {
+        useAi.getState().openExplain({ text: 'const x = 1' });
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      const action = (name: string) => document.querySelector<HTMLButtonElement>(`.ai-result [data-ai-result-action="${name}"]`)!;
+      expect(document.querySelector('.ai-result .ai-overlay-body')!.textContent).toContain('first answer');
+      await act(async () => {
+        action('regenerate').click();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(JSON.parse(String(fetch.mock.calls[1]![1]!.body)).text).toBe('const x = 1');
+      expect(document.querySelector('.ai-result .ai-overlay-body')!.textContent).toContain('second answer');
+      // Pinned: a pane of the machine shown opens with what it is; the card goes.
+      await act(async () => action('pin').click());
+      expect(openView).toHaveBeenCalledTimes(1);
+      const [m, view, opts] = opened[0] as [string, Record<string, unknown>, { id: string }];
+      expect(m).toBe('m1');
+      expect(view).toEqual({ plugin: 'ai', kind: RESULT_VIEW, task: 'explain' });
+      expect(useAi.getState().overlay).toBeUndefined();
+      expect(pinnedResult('m1', opts.id)).toMatchObject({ task: 'explain', result: 'second answer', markdown: true, provider: 'openai' });
+      // The pane shows it, with Copy; one this browser does not keep says so.
+      await act(async () => {
+        root.render(
+          createElement(resultPaneView.component, {
+            m: 'm1',
+            pane: `view:${opts.id}`,
+            view: { id: opts.id, plugin: 'ai', kind: RESULT_VIEW, task: 'explain' },
+            focused: true,
+          }),
+        );
+      });
+      expect(host.querySelector('[data-ai-result-pane]')!.textContent).toContain('second answer');
+      expect(resultTitle({ id: 'x', plugin: 'ai', kind: RESULT_VIEW, task: 'translate', lang: 'ja' })).toBe(
+        `${t('ai.translate.title')} · Japanese`,
+      );
+      await act(async () => {
+        root.render(
+          createElement(resultPaneView.component, {
+            m: 'm1',
+            pane: 'view:elsewhere',
+            view: { id: 'elsewhere', plugin: 'ai', kind: RESULT_VIEW, task: 'explain' },
+            focused: true,
+          }),
+        );
+      });
+      expect(host.textContent).toContain(t('ai.result.notHere'));
+      // It goes with its pane: a layout without it forgets it.
+      dropGonePinned({ m1: { layout: { workspaces: [] } } } as never);
+      expect(pinnedResult('m1', opts.id)).toBeUndefined();
+    } finally {
+      useStore.setState({ machineId: machine });
+      localStorage.clear();
+    }
+  });
+
+  it('keeps at most MAX_PINNED results, forgetting the oldest', () => {
+    localStorage.clear();
+    for (let i = 0; i <= MAX_PINNED; i++) keepPinned('m', `p${i}`, { task: 'explain', result: `r${i}`, markdown: true, at: i });
+    expect(pinnedResult('m', 'p0')).toBeUndefined();
+    expect(pinnedResult('m', 'p1')?.result).toBe('r1');
+    expect(pinnedResult('m', `p${MAX_PINNED}`)?.result).toBe(`r${MAX_PINNED}`);
+    localStorage.clear();
+  });
+
   it('leaves Escape to the language list open from the card', async () => {
     vi.spyOn(globalThis, 'fetch').mockReturnValue(new Promise<Response>(() => {}));
     await render(ResultOverlay);
@@ -489,15 +606,15 @@ describe('language picker', () => {
   it('finds a language by its localized name, its own name and its code', () => {
     const items = languagePickerItems('', true, 'en');
     expect(items[0]).toMatchObject({ value: '', label: 'Follow interface language', description: 'English' });
-    const first = (q: string) => pickerRows(items, q).find((r) => r.kind === 'item');
+    const first = (q: string) => dropdownRows(items, q).find((r) => r.kind === 'item');
     expect(first('Japanese')).toMatchObject({ item: { value: 'ja' } });
     expect(first('日本語')).toMatchObject({ item: { value: 'ja' } });
     expect(first('Deutsch')).toMatchObject({ item: { value: 'de' } });
     expect(first('pt-BR')).toMatchObject({ item: { value: 'pt-BR' } });
     // In the Chinese interface, by its Chinese name and its English one.
     const zh = languagePickerItems('', false, 'zh-CN');
-    expect(pickerRows(zh, '日语').find((r) => r.kind === 'item')).toMatchObject({ item: { value: 'ja' } });
-    expect(pickerRows(zh, 'Korean').find((r) => r.kind === 'item')).toMatchObject({ item: { value: 'ko' } });
+    expect(dropdownRows(zh, '日语').find((r) => r.kind === 'item')).toMatchObject({ item: { value: 'ja' } });
+    expect(dropdownRows(zh, 'Korean').find((r) => r.kind === 'item')).toMatchObject({ item: { value: 'ko' } });
     // A language chosen by a tag of its own stays listed.
     expect(languagePickerItems('eo', false, 'en')[0]).toMatchObject({ value: 'eo', label: 'Esperanto' });
   });
@@ -542,11 +659,31 @@ describe('language picker', () => {
         expect.objectContaining({ method: 'PUT', body: JSON.stringify({ key: 'ai.translate.defaultLanguage', value: 'ja' }) }),
       );
       expect(host.querySelector('.ai-translate-status')!.textContent).toBe('Japanese');
-      // A viewer sees it and cannot change it.
+      // A typed language tag no row has is a row of its own (any language).
+      await act(async () => {
+        host.querySelector<HTMLButtonElement>('.ai-translate-status')!.click();
+      });
+      const field = document.querySelector<HTMLInputElement>('.picker-search')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, 'gsw');
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => {
+        field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      });
+      expect(put).toHaveBeenLastCalledWith(
+        '/api/settings',
+        expect.objectContaining({ method: 'PUT', body: JSON.stringify({ key: 'ai.translate.defaultLanguage', value: 'gsw' }) }),
+      );
+      // A viewer sees it and cannot change it: it says why (a hint, not a
+      // native disabled button) and opens nothing.
       await act(async () => {
         useSettings.setState({ viewOnly: true });
       });
-      expect(host.querySelector<HTMLButtonElement>('.ai-translate-status')!.disabled).toBe(true);
+      const viewer = host.querySelector<HTMLButtonElement>('.ai-translate-status')!;
+      expect(viewer.getAttribute('aria-disabled')).toBe('true');
+      await act(async () => viewer.click());
+      expect(document.querySelector('.picker-search')).toBeNull();
     } finally {
       await act(async () => {
         useSettings.setState(saved, true);

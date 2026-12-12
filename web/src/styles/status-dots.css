@@ -27,8 +27,6 @@
     opacity: 0.35;
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .dot-working {
-    animation: none;
-  }
+:root[data-motion='reduced'] .dot-working {
+  animation: none;
 }

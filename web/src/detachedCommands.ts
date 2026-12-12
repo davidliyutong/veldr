@@ -29,4 +29,8 @@ export const DETACHED_CORE_COMMANDS: ReadonlySet<string> = new Set([
   'view.zoomOut',
   'view.zoomReset',
   'app.commandPalette',
+  // Each window has its own undo history and its own controls to hint.
+  'app.undo',
+  'app.undoHistory',
+  'app.keyHints',
 ]);

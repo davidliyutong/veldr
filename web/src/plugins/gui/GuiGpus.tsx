@@ -5,14 +5,13 @@
 // GPUs blocked. Overrides live in the hub's memory until restored or the
 // hub restarts.
 
-import { useCallback, useRef, useState } from 'react';
-import { Badge, Select, Switch, type SelectItem } from '../../ui';
+import { SettingItem } from '../../components/settings/SettingItem';
+import { Badge, Popover, Select, Switch, Tooltip, usePopoverTrigger, type SelectItem } from '../../ui';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { setSetting, useSettings } from '../../settings';
 import { confirmDialog } from '../../dialog';
 import { codeText, errorText, failureCode, jsonBody, jsonInit, request } from '../../lib/api';
-import { useDismiss } from '../../components/useDismiss';
 import { useGui, type GuiGpu, type GuiOverrides as Overrides, type GuiState } from './state';
 import './gui.css';
 
@@ -86,24 +85,24 @@ export function GuiGpuChoice({ m, disabled }: { m: string; disabled?: boolean })
   ];
   if (!items.some((i) => i.value === current)) items.push({ value: current, label: t('gui.gpu.missing'), description: current });
   return (
-    <div className="setting gui-gpu-choice">
-      <div className="setting-head">
-        <span className="setting-title">{t('gui.gpu.choice')}</span>
-        <span className="setting-desc">{t('gui.gpu.choice.desc')}</span>
-      </div>
-      <div className="setting-control">
+    <SettingItem
+      className="gui-gpu-choice"
+      title={t('gui.gpu.choice')}
+      description={t('gui.gpu.choice.desc')}
+      control={
         <Select
           items={items}
           value={current}
-          disabled={disabled}
+          disabledReason={disabled ? 'viewOnly' : undefined}
           aria-label={t('gui.gpu.choice')}
           onChange={(v) => {
             void setSetting(GPU_CHOICE, v, m).then((err) => err && useStore.getState().toast(err, undefined, undefined, 'error'));
           }}
         />
-        {st?.choice_blocked && <span className="gui-gpu-note">{t('gui.gpu.choiceBlocked')}</span>}
-      </div>
-    </div>
+      }
+    >
+      {st?.choice_blocked && <div className="gui-gpu-note">{t('gui.gpu.choiceBlocked')}</div>}
+    </SettingItem>
   );
 }
 
@@ -134,9 +133,9 @@ export function GuiOverridesPanel({ m, disabled }: { m: string; disabled?: boole
   const blocked = o.blocked ?? [];
   const row = (label: string, desc: string, on: boolean, set: (on: boolean) => void, key: string) => (
     <div className="gui-override" key={key} data-override={key}>
-      <span className="gui-override-label" title={desc}>
-        {label}
-      </span>
+      <Tooltip content={desc}>
+        <span className="gui-override-label">{label}</span>
+      </Tooltip>
       <Switch checked={on} disabled={disabled} aria-label={label} title={desc} onChange={set} />
     </div>
   );
@@ -170,26 +169,22 @@ export function GuiOverridesPanel({ m, disabled }: { m: string; disabled?: boole
   );
 }
 
-/** The status bar's note of a machine with overrides in force: its menu
- * has them. */
+/** The status bar's note of a machine with overrides in force: a press
+ * shows them in a popover (the kit's: Escape or a press outside closes it,
+ * the keyboard back on the note). */
 export function GuiOverridesNote({ m, label }: { m: string; label: string }) {
   const temporary = useGui((g) => overridden(g.machines[m]?.overrides));
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLSpanElement>(null);
-  const close = useCallback(() => setOpen(false), []);
-  useDismiss(open, ref, close);
+  const pop = usePopoverTrigger<HTMLButtonElement>();
   const viewOnly = useStore((s) => s.viewOnly);
   return (
-    <span className="gui-menu-anchor" ref={ref}>
-      <button className="gui-note temporary" aria-expanded={open} onClick={() => setOpen(!open)}>
+    <>
+      <button type="button" {...pop.triggerProps} className="gui-note temporary">
         {t(temporary ? 'gui.override.note' : 'gui.pending.note', { m: label })}
       </button>
-      {open && (
-        <div className="gui-menu" data-float="" role="dialog" aria-label={t('gui.override.title')}>
-          <GuiOverridesPanel m={m} disabled={viewOnly} />
-          <GuiPendingNote m={m} disabled={viewOnly} />
-        </div>
-      )}
-    </span>
+      <Popover {...pop.popoverProps} placement="top end" label={t('gui.override.title')} className="gui-overrides-card">
+        <GuiOverridesPanel m={m} disabled={viewOnly} />
+        <GuiPendingNote m={m} disabled={viewOnly} />
+      </Popover>
+    </>
   );
 }

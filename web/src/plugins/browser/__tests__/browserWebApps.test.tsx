@@ -40,6 +40,7 @@ import { SettingsPage } from '../../../components/SettingsPage';
 import { useCorePages } from '../../../components/settings/pages';
 import { useSettings } from '../../../settings';
 import { useStore } from '../../../state/store';
+import { tooltipText } from '../../../__tests__/tooltipText';
 import { definePlugins } from '../../registry';
 import { browserPlugin } from '..';
 import {
@@ -150,12 +151,16 @@ describe('App tabs layout persistence, placeholders & profile switching', () => 
       });
     });
 
-    // Open profile selector and pick "Personal".
-    await click(h.host.querySelector('[data-testid="browser-profile-btn"]'));
-    const menu = h.host.querySelector('.browser-profile-menu')!;
-    expect(menu.hasAttribute('data-float')).toBe(true);
-    const personalBtn = [...menu.querySelectorAll('button')].find((b) => b.textContent === 'Personal')!;
-    await click(personalBtn);
+    // Open the profile dropdown of the address row and pick "Personal".
+    const button = h.host.querySelector<HTMLButtonElement>('.browser-bar .browser-profile')!;
+    expect(button.getAttribute('aria-label')).toBe(t('browser.profile.selector', { name: 'Work' }));
+    await click(button);
+    const list = document.querySelector('.picker')!;
+    expect(list.closest('[data-float]')).not.toBeNull();
+    // Default first, then every profile, each with its color.
+    const rows = [...list.querySelectorAll<HTMLElement>('[role="option"]')];
+    expect(rows.map((r) => r.textContent)).toEqual([t('browser.profile.default'), 'Work', 'Personal']);
+    await click(rows.find((r) => r.textContent === 'Personal'));
     await flush();
 
     // Layout updated only `profile` (still no url/title) and recreated view in target session with live URL.
@@ -190,15 +195,54 @@ describe('App tabs layout persistence, placeholders & profile switching', () => 
     await flush();
     expect(h.host.querySelector('[data-testid="browser-unknown-profile"]')?.textContent).toContain('ghost-profile');
     expect(desktop!.browserCreates).toHaveLength(0);
-    await click(h.host.querySelector('[data-testid="browser-open-default-profile"]'));
+    // The cover offers the profiles (Default first) and opens the one chosen.
+    const choice = h.host.querySelector<HTMLButtonElement>('[data-testid="browser-unknown-profile"] .browser-profile')!;
+    expect(choice.textContent).toBe(t('browser.profile.default'));
+    await click(choice);
+    await click([...document.querySelectorAll<HTMLElement>('.picker [role="option"]')].find((r) => r.textContent === 'Personal'));
+    await click(h.host.querySelector('[data-testid="browser-open-profile"]'));
     await flush();
-    // Reopens in Default profile (`profile: ''` overrides App's default 'work').
+    expect(h.view().profile).toBe('personal');
+    expect(desktop!.browserCreates.at(-1)).toEqual({
+      viewId: 'a|p1',
+      url: 'https://console.example.com/',
+      profile: 'personal',
+      isApp: true,
+      app: 'console',
+    });
+    h.unmount();
+
+    // Opened with the Default profile (`profile: ''` overrides App's default 'work').
+    h = await mountPane({ app: 'console', profile: 'ghost-profile' }, { webApps: CATALOG });
+    await flush();
+    await click(h.host.querySelector('[data-testid="browser-open-profile"]'));
+    await flush();
     expect(desktop!.browserCreates.at(-1)).toEqual({
       viewId: 'a|p1',
       url: 'https://console.example.com/',
       isApp: true,
       app: 'console',
     });
+    h.unmount();
+
+    // A view-only page changes no tab's profile: both say why.
+    h = await mountPane({ app: 'console', profile: 'ghost-profile' }, { webApps: CATALOG });
+    await act(async () => useStore.getState().setViewOnly(true));
+    await flush();
+    const cover = h.host.querySelector<HTMLElement>('[data-testid="browser-unknown-profile"]')!;
+    const select = cover.querySelector<HTMLElement>('.browser-profile')!;
+    const openWith = cover.querySelector<HTMLElement>('[data-testid="browser-open-profile"]')!;
+    expect(select.getAttribute('aria-disabled')).toBe('true');
+    expect(openWith.getAttribute('aria-disabled')).toBe('true');
+    expect(tooltipText(openWith)).toBe(t('ui.disabled.viewOnly'));
+    const created = desktop!.browserCreates.length;
+    await click(select);
+    expect(document.querySelector('.picker [role="option"]')).toBeNull();
+    await click(openWith);
+    await flush();
+    expect(h.view().profile).toBe('ghost-profile');
+    expect(desktop!.browserCreates).toHaveLength(created);
+    await act(async () => useStore.getState().setViewOnly(false));
   });
 
   it('returns matching profile color indicator for Browser tab headers', async () => {
@@ -279,6 +323,7 @@ describe('WebAppsSidebar launcher & deduplicated tab focus', () => {
       t('browser.copyAddress'),
       t('browser.webApps.edit'),
       t('browser.webApps.remove'),
+      t('ui.selection.select'),
     ]);
     expect(entries[1].submenu?.filter(isItem).map((e) => e.label)).toEqual([t('browser.profile.default'), 'Work', 'Personal']);
     // Edit opens Settings at this app.
@@ -303,16 +348,17 @@ describe('WebAppsSidebar launcher & deduplicated tab focus', () => {
     document.body.append(extraHost);
     extraRoot = createRoot(extraHost);
     await act(async () => extraRoot!.render(createElement(WebAppsSidebar)));
-    const items = () => [...extraHost!.querySelectorAll<HTMLButtonElement>('.webapps-item[data-sel-id]')];
+    // The kit's List: its rows carry their ids.
+    const items = () => [...extraHost!.querySelectorAll<HTMLElement>('[data-testid="webapps-sidebar"] [role="row"][data-sel-id]')];
     const tabs = h.layout().workspaces[0].tabs.length;
     const ids = items().map((b) => b.dataset.selId);
     await act(async () => void items()[0].dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })));
     await act(async () => void items()[1].dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })));
     expect(h.layout().workspaces[0].tabs.length).toBe(tabs);
-    expect(items().filter((b) => b.classList.contains('picked'))).toHaveLength(2);
+    expect(items().filter((b) => b.getAttribute('aria-selected') === 'true')).toHaveLength(2);
     await act(async () => void items()[1].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
     const menu = (useMenu.getState().menu?.entries ?? []).filter(isItem);
-    expect(menu.map((e) => e.label)).toEqual([t('browser.webApps.removeN', { n: 2 })]);
+    expect(menu.map((e) => e.label)).toEqual([t('browser.webApps.removeN', { n: 2 }), t('ui.selection.select')]);
     await act(async () => menu[0].run!());
     await flush();
     const put = () => calls.filter((c) => c.method === 'PUT').at(-1)?.body as { apps: { id: string }[] };
@@ -341,6 +387,59 @@ describe('WebAppsSidebar launcher & deduplicated tab focus', () => {
   });
 });
 
+describe('the Web Apps section of the sidebar', () => {
+  it('has a header of a panel: "+" adds an App in place, its menu and its empty space\'s offer it with Manage; rows say where an App is and whether a tab shows it', async () => {
+    const calls = fakeBrowserApi();
+    h = await mountPane({ url: '' }, { webApps: { apps: [], profiles: [] } });
+    await flush();
+    extraHost = document.createElement('div');
+    document.body.append(extraHost);
+    extraRoot = createRoot(extraHost);
+    await act(async () => extraRoot!.render(createElement(WebAppsSidebar)));
+    const section = extraHost.querySelector<HTMLElement>('[data-testid="webapps-sidebar"]')!;
+    // Empty: the next step, Add Web App.
+    expect(section.textContent).toContain(t('browser.webApps.empty'));
+    expect([...section.querySelectorAll('.empty-note button')].map((b) => b.textContent)).toEqual([t('browser.webApps.addApp')]);
+    // Its title's menu.
+    await act(
+      async () =>
+        void section
+          .querySelector('.webapps-sidebar-head')!
+          .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+    );
+    expect((useMenu.getState().menu?.entries ?? []).filter(isItem).map((e) => e.label)).toEqual([
+      t('browser.webApps.addApp'),
+      t('browser.webApps.manage'),
+    ]);
+    closeMenu(false);
+    // "+" is the kit's icon button, as in every panel, and opens the form in place.
+    const plus = section.querySelector<HTMLButtonElement>('[data-testid="webapps-sidebar-add"]')!;
+    expect(plus.classList.contains('ui-icon-button')).toBe(true);
+    await act(async () => plus.click());
+    const form = document.querySelector<HTMLFormElement>('.ui-inline-form-popover form')!;
+    const [name, url] = [...form.querySelectorAll<HTMLInputElement>('input')];
+    const typeIn = (el: HTMLInputElement, v: string) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, v);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    await typeIn(name, 'Dev server');
+    await typeIn(url, 'http://localhost:3000/app');
+    await act(async () => void url.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })));
+    await flush();
+    const put = calls.filter((c) => c.method === 'PUT').at(-1)?.body as { apps: WebApp[] };
+    expect(put.apps).toEqual([{ id: 'dev-server', name: 'Dev server', url: 'http://localhost:3000/app' }]);
+    expect(document.querySelector('.ui-inline-form-popover')).toBeNull();
+    // Its row: the name, where it is, no dot until a tab shows it.
+    const row = () => section.querySelector<HTMLElement>('[data-testid="webapp-launch-dev-server"]')!;
+    expect(row().querySelector('.webapps-item-place')?.textContent).toBe('localhost:3000');
+    expect(row().querySelector('.ui-dot')).toBeNull();
+    await click(row());
+    await flush();
+    expect(row().querySelector('.ui-dot')).not.toBeNull();
+  });
+});
+
 describe('WebAppsSettings & 4-step delete-profile flow', () => {
   it('executes 4-step delete-profile flow: confirm with affected apps/tabs -> reassign apps -> deletePartition -> deleted state on open tab', async () => {
     const savedDocs: Array<{ apps: unknown[]; profiles: unknown[] }> = [];
@@ -362,7 +461,7 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
 
     // Choose profile 'work' in the list, then delete it from its details.
     await click(extraHost.querySelector('[data-testid="webapps-select-profile-work"]'));
-    await click(extraHost.querySelector('[data-testid="webapps-delete-profile-work"]'));
+    await click(extraHost.querySelector('[data-testid="webapps-profile-detail"][data-profile="work"] [data-action="delete"]'));
 
     // Step 1: confirmation dialog lists affected App ('Console') and affected open tab.
     const dlg = useDialog.getState().current;
@@ -387,7 +486,7 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
 
     // Step 4: open tab using deleted profile shows "This profile was deleted." state.
     expect(h.host.querySelector('[data-testid="browser-deleted-profile"]')?.textContent).toContain(t('browser.profile.deleted'));
-    expect(h.host.querySelector('[data-testid="browser-open-default-profile"]')).not.toBeNull();
+    expect(h.host.querySelector('[data-testid="browser-open-profile"]')).not.toBeNull();
 
     // Re-creating a profile with the same ID ('work') clears stale deletedProfiles
     // and allows tabs using 'work' to load cleanly again.
@@ -430,7 +529,8 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
     document.body.append(extraHost);
     extraRoot = createRoot(extraHost);
     await act(async () => extraRoot!.render(createElement(WebAppsSettings, { viewOnly: false, visit: 1, section: () => null })));
-    const remove = () => extraHost!.querySelector<HTMLButtonElement>('[data-testid="webapps-delete-app-console"]');
+    const remove = () =>
+      extraHost!.querySelector<HTMLButtonElement>('[data-testid="webapps-app-detail"][data-app="console"] [data-action="remove"]');
     // Removed from the app's details, once chosen in the list.
     expect(remove()).toBeNull();
     await click(extraHost.querySelector('[data-testid="webapps-select-app-console"]'));
@@ -471,7 +571,7 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
     await flush();
     expect(desktop!.profileClears).toEqual([]);
     await click(extraHost.querySelector('[data-testid="webapps-select-profile-work"]'));
-    await click(extraHost.querySelector('[data-testid="webapps-clear-data-work"]'));
+    await click(extraHost.querySelector('[data-testid="webapps-profile-detail"][data-profile="work"] [data-action="clearData"]'));
     dlg = useDialog.getState().current;
     await act(async () => {
       if (dlg?.kind === 'confirm') dlg.resolve(true);
@@ -491,8 +591,9 @@ describe('WebAppsSettings & 4-step delete-profile flow', () => {
     extraRoot = createRoot(extraHost);
     await act(async () => extraRoot!.render(createElement(WebAppsSettings, { viewOnly: false, visit: 1, section: () => null })));
 
-    expect(extraHost.querySelector<HTMLButtonElement>('[data-testid="webapps-add-profile"]')!.disabled).toBe(true);
-    expect(extraHost.querySelector<HTMLButtonElement>('[data-testid="webapps-add-app"]')!.disabled).toBe(true);
+    // Full: Add says why it cannot act.
+    expect(extraHost.querySelector('[data-testid="webapps-add-profile"]')!.getAttribute('aria-disabled')).toBe('true');
+    expect(extraHost.querySelector('[data-testid="webapps-add-app"]')!.getAttribute('aria-disabled')).toBe('true');
   });
 
   it('consolidates Web Apps inside BrowserSettingsPage with deep links from webApps and webapps', async () => {

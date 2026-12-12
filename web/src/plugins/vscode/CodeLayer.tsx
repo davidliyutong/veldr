@@ -1,10 +1,10 @@
 // VS Code panes: mounts isolated-origin native Electron `WebContentsView`
 // instances via `NativeCodeFrame` with rAF sync, `[data-float]` occlusion,
-// and `host().vscode.onFocus` focus reporting, plus its pane header and
-// terminal header actions.
+// and `host().vscode.onFocus` focus reporting, plus what a pane's body says
+// in its pane's header and the terminal header's buttons.
 
 import { memo, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
-import { FileDiff, GitGraph, Power, RotateCw } from 'lucide-react';
+import { EyeOff, FileDiff, GitGraph, Power, RotateCw } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import { registerPane } from '../../state/panes';
@@ -12,10 +12,11 @@ import { host } from '../../host';
 import { nudgeNativeViews } from '../../lib/nativeViews';
 import * as L from '../../term/layout';
 import { t } from '../../i18n';
-import { withKey } from '../../keymap';
-import { PanePath } from '../../components/PaneHeader';
+import { actions } from '../../actions';
 import { detachedRecordForPane, isDetachedWindow, useDetachedTabs } from '../../detachedWindow';
-import type { PaneHeaderViewProps, TerminalHeaderProps } from '../api';
+import { EmptyState, IconButton, usePaneHeader, type ActionBarItem } from '../../ui';
+import type { TerminalHeaderProps } from '../api';
+import { commandLabel } from '../../keymap';
 import { isPluginOn } from '../registry';
 import { openCode, openDiff, openGitGraph, reloadCode } from './actions';
 import {
@@ -31,7 +32,7 @@ import {
   type Frame,
 } from './frames';
 import { NativeCodeFrame } from './native';
-import { CodeIcon, codePaneFolder, codePaneTitle, VSCODE_PLUGIN } from './view';
+import { CodeIcon, VSCODE_PLUGIN } from './view';
 import './vscode.css';
 
 type Machines = ReturnType<typeof useStore.getState>['machines'];
@@ -177,12 +178,28 @@ export const CodeLayer = memo(function CodeLayer() {
 
 /** The body of a VS Code pane on screen: the layer places the pane's
  * window over it, or it says why there is none. Accepts both adapted
- * PluginView props (via PluginPane) and direct CodeView props (in tests). */
+ * PluginView props (via PluginPane) and direct CodeView props (in tests).
+ * Its header is the pane's (the generic one: its mark, its folder's name
+ * and path), Reload VS Code among the pane's actions while it runs. */
 export const CodeSlot = memo(function CodeSlot({ m, pane, view }: { m: string; pane: string; view: L.PluginView | L.CodeView }) {
   const ref = useRef<HTMLDivElement>(null);
   const off = useCodeOff(m);
   const k = frameKey(m, view.id);
   const folder = typeof view.folder === 'string' ? view.folder : '';
+  const actions: ActionBarItem[] = off
+    ? []
+    : [
+        {
+          id: 'code.reload',
+          label: commandLabel('code.reload'),
+          icon: RotateCw,
+          command: 'code.reload',
+          priority: 10,
+          inMenu: true,
+          onPress: () => reloadCode(m, view.id),
+        },
+      ];
+  usePaneHeader({ actions });
   useLayoutEffect(() => (off ? undefined : showSlot({ m, id: view.id, folder }, ref.current!)), [m, view.id, folder, off]);
   // The pane may have moved without changing its size.
   useLayoutEffect(() => {
@@ -201,79 +218,61 @@ export const CodeSlot = memo(function CodeSlot({ m, pane, view }: { m: string; p
   );
 });
 
-/** Custom header for VS Code panes (PaneViewDef.header): icon, folder name,
- * clickable folder path, and reload button. */
-export function CodePaneHeader({ m, view, home }: PaneHeaderViewProps) {
-  const viewOnly = useStore((s) => s.viewOnly);
-  const machine = useStore((s) => s.machines[m]?.label ?? m);
-  const folder = codePaneFolder(view) ?? '';
-  return (
-    <>
-      <CodeIcon className="pane-kind" />
-      <span className="pane-title" title={t('code.paneTitle', { machine, folder: folder || '~' })}>
-        {codePaneTitle(m, view)}
-      </span>
-      <PanePath m={m} path={folder} isDir home={home} />
-      {!viewOnly && (
-        <span className="pane-plugin-actions" onMouseDown={(e) => (e.target as HTMLElement).closest('button') && e.preventDefault()}>
-          <button tabIndex={-1} title={t('code.reload')} aria-label={t('code.reload')} onClick={() => reloadCode(m, view.id)}>
-            <RotateCw />
-          </button>
-        </span>
-      )}
-    </>
-  );
-}
-
-/** Terminal header action buttons contributed by VS Code (open folder, diff, Git Graph). */
+/** Terminal header action buttons contributed by VS Code (open folder, diff,
+ * Git Graph): its commands' (their keys in their tooltips), on the
+ * terminal of the header (code.*: CommandDef.targets). */
 export function VscodeHeaderActions({ m, terminal }: TerminalHeaderProps) {
   const viewOnly = useStore((s) => s.viewOnly);
   if (viewOnly) return null;
   return (
     <>
-      <button
+      <IconButton
+        icon={<CodeIcon />}
+        label={t('command.code.open')}
+        command="code.open"
         tabIndex={-1}
-        title={withKey(t('command.code.open'), 'code.open')}
-        aria-label={t('command.code.open')}
-        onClick={() => void openCode(m, terms.directory(m, terminal))}
-      >
-        <CodeIcon />
-      </button>
-      <button
+        onPress={() => void openCode(m, terms.directory(m, terminal))}
+      />
+      <IconButton
+        icon={FileDiff}
+        label={t('command.code.diff')}
+        command="code.diff"
         tabIndex={-1}
-        title={withKey(t('command.code.diff'), 'code.diff')}
-        aria-label={t('command.code.diff')}
-        onClick={() => void openDiff(m, terms.directory(m, terminal), terminal)}
-      >
-        <FileDiff />
-      </button>
-      <button
+        onPress={() => void openDiff(m, terms.directory(m, terminal), terminal)}
+      />
+      <IconButton
+        icon={GitGraph}
+        label={t('command.code.gitGraph')}
+        command="code.gitGraph"
         tabIndex={-1}
-        title={withKey(t('command.code.gitGraph'), 'code.gitGraph')}
-        aria-label={t('command.code.gitGraph')}
-        onClick={() => void openGitGraph(m, terms.directory(m, terminal), terminal)}
-      >
-        <GitGraph />
-      </button>
+        onPress={() => void openGitGraph(m, terms.directory(m, terminal), terminal)}
+      />
       <span className="sep" />
     </>
   );
 }
 
+/** Why a pane has no VS Code, with the next step: start it again (stopped
+ * from this page), enable the machine (disabled); a viewer has none to
+ * take (no VS Code below operate: docs/features/05-vscode-panes.md). */
 function CodeOffNote({ m, off }: { m: string; off: CodeOff }) {
   const label = useStore((s) => s.machines[m]?.label ?? m);
-  if (off === 'stopped')
-    return (
-      <div className="code-off">
-        <span>{t('code.stopped', { machine: label })}</span>
-        <button onClick={() => setStopped(m, false)}>
-          <Power /> {t('code.start')}
-        </button>
-      </div>
-    );
   return (
-    <div className="code-off">
-      <span>{off === 'viewOnly' ? t('code.viewOnly') : t('code.machineDisabled', { machine: label })}</span>
+    <div className="code-off" data-code-off={off}>
+      {off === 'stopped' ? (
+        <EmptyState icon={<Power />} action={{ label: t('code.start'), onPress: () => setStopped(m, false) }}>
+          {t('code.stopped', { machine: label })}
+        </EmptyState>
+      ) : off === 'disabled' ? (
+        <EmptyState
+          icon={<Power />}
+          action={{ label: t('code.enableMachine', { machine: label }), onPress: () => void actions.setMachinesEnabled([m], true) }}
+        >
+          {t('code.machineDisabled', { machine: label })}
+        </EmptyState>
+      ) : (
+        <EmptyState icon={<EyeOff />}>{t('code.viewOnly')}</EmptyState>
+      )}
     </div>
   );
 }

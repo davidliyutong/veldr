@@ -11,18 +11,19 @@
 import { choiceDialog } from '../../dialog';
 import { host } from '../../host';
 import { t } from '../../i18n';
-import { uploadName } from '../../lib/files';
+import { uploadName, type RemoteFile } from '../../lib/files';
 import { shortPath } from '../../lib/machine';
 import { useStore } from '../../state/store';
 import { uploadPlaced, useTransfers, type PlacedUpload } from '../../transfers';
 import { errorText, filesApi } from './api';
-import { join, reloadDirs, select } from './tree';
+import { activeTree, inTree, join, reloadDirs, select } from './tree';
 
-/** A file to upload, or a folder (no file): its path relative to the
- * folder it goes into ("photos/2024/a.jpg"). */
+/** A file to upload (of this computer, or another machine's), or a
+ * folder (no file): its path relative to the folder it goes into
+ * ("photos/2024/a.jpg"). */
 export interface Picked {
   rel: string;
-  file?: File;
+  file?: File | RemoteFile;
 }
 
 /** What to do with a name taken in the folder uploaded into. */
@@ -253,14 +254,17 @@ export async function askConflicts(
   return out;
 }
 
-/** Uploads picked files and folders into dir of machine m. A name taken
+/** Uploads picked files and folders into dir of machine m (from: another
+ * machine they are copied from). A name taken
  * by an entry of the same kind is asked about: replaced (a file written
  * over as a save writes it; a folder merged, its files replacing those
  * of the same names), kept beside (a new name, name-1…) or skipped, or
  * the whole upload cancelled; one
  * taken by the other kind is kept beside. A folder's folders are made
  * first, then its files go one after the other as one upload. */
-export async function uploadInto(m: string, dir: string, picked: readonly Picked[]) {
+export async function uploadInto(m: string, dir: string, picked: readonly Picked[], o: { from?: string } = {}) {
+  // The explorer it was asked from selects what came last.
+  const tree = activeTree();
   if (picked.length > MAX_PICKED) return toast(t('files.upload.tooMany', { max: MAX_PICKED }));
   const tops = new Map<string, Picked[]>();
   for (const p of picked) {
@@ -340,16 +344,21 @@ export async function uploadInto(m: string, dir: string, picked: readonly Picked
   if (!items.length) return;
   const s = useStore.getState();
   const count = items.reduce((c, it) => c + it.files.length, 0);
-  s.toast(t('surface.uploadingInto', { n: count, machine: s.machines[m]?.label ?? m, dir: shortPath(dir, home) }), {
+  const machine = s.machines[m]?.label ?? m;
+  const into = shortPath(dir, home);
+  const said = o.from
+    ? t('files.copyAcross.copying', { n: count, from: s.machines[o.from]?.label ?? o.from, machine, dir: into })
+    : t('surface.uploadingInto', { n: count, machine, dir: into });
+  s.toast(said, {
     label: t('transfers.show'),
     run: () => useTransfers.getState().setPanel(true),
     ttl: 5000,
   });
-  reloadDirs([dir]); // the folders made show at once
+  void reloadDirs([dir], m); // the folders made show at once
   const out = await uploadPlaced(m, items);
-  reloadDirs([dir]);
+  void reloadDirs([dir], m);
   const last = out.filter((p): p is string => !!p).pop();
-  if (last) select(last);
+  if (last) inTree(tree, () => select(last));
 }
 
 /** The paths on this computer of files chosen in the desktop app: a

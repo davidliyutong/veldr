@@ -7,7 +7,8 @@
 // - Uses `vitest related --run` for web/, mobile/, and cloud/web/.
 // - Uses the shared TypeScript import graph (`backend/scripts/import-graph.ts`)
 //   for backend/, desktop/, site/, and cloud/, plus cross-package edge tracing
-//   (desktop -> backend/web, mobile -> web/backend, cloud/site/cloud-web -> backend,
+//   (desktop -> backend/web, mobile -> web/backend, cloud-web -> web/backend,
+//   cloud/site -> backend,
 //   chat protocol -> wire.test.ts, spec/vectors & CSS & scripts triggers).
 // - Falls back gracefully to full-suite execution when package configs, test
 //   preloads/setups, or shared token/protocol registries change.
@@ -780,7 +781,12 @@ export function planChangedTests(changedFiles: string[], root = REPO_ROOT): Chan
       }
     }
 
-    const cloudWebCrossImporters = findCrossPackageImporters('cloud/web/src', backendCrossTargets, root);
+    // The portal draws with the web UI's kit (web/src/ui) and imports the
+    // hub's brand: a change to either (or to what they import) runs the
+    // portal's tests that reach it.
+    const cloudWebCrossTargets = new Set<string>([...backendCrossTargets, ...affectedWebRepoPaths]);
+    for (const f of changedFiles) if (f.startsWith('web/src/')) cloudWebCrossTargets.add(f);
+    const cloudWebCrossImporters = findCrossPackageImporters('cloud/web/src', cloudWebCrossTargets, root);
     for (const imp of cloudWebCrossImporters) {
       const repoRel = `cloud/web/src/${imp}`;
       if (existing(repoRel)) {

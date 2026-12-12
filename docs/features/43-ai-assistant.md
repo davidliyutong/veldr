@@ -49,12 +49,22 @@ The hub reaches remote machines over ssh, and its users work in the desktop app 
 - **A newer request supersedes only its own editor's**, keyed by the authenticated user and the editor's session, never another user's or editor's.
 - **A request that finds the model not loaded starts loading it and answers `503 warming` at once**, so the time limit covers generation only.
 
+### The translation's language in the status bar
+
+The status bar shows the language translations go to while translation has a model, and chooses another from a dropdown, the same searchable list as Settings: languages keep being added, so a segmented choice was rejected ([52](52-ui-components.md#choosing-a-control)). A language tag typed that no row lists is offered as a row of its own, so any language can be chosen without a "Custom…" step.
+
+### The result of Explain and Translate
+
+- **A card beside the selection** (below it, above when there is no room below), a float of the overlay stack that a press elsewhere leaves open, since the work it is about goes on beside it; Escape closes it from anywhere, and closed with the keyboard in it, it gives the keyboard back to the selection's place. Rejected: the kit's `Popover`, which closes on a press outside and when what its anchor is in scrolls, and anchors to an element or a fixed point, while the card follows a selection through an editor's own scrolling.
+- **Regenerate asks the same request again**, and **Pin as Pane** moves the result into a pane beside the focused one, where it stays. The pane's leaf names only the task and the language; the result is kept by this browser, by machine and pane, as a scratchpad's text, and goes with its pane, at most 20 kept (`web/src/plugins/ai/pinned.ts`). Rejected: the result in the leaf, since a layout goes to every client on each change and a result may be tens of kilobytes; another browser shows the pane and says where its result is kept. **Hand to Agent** puts the result in a chat's or a terminal agent's composer as selected text would go ([07](07-agent-native-workflow.md#handing-work-to-agents)): an explanation is often the start of the next task.
+
 ### Dictation
 
+- **The HUD says where the text goes**, and closed with the keyboard in it gives the keyboard to that pane. Escape discards what was not inserted yet, and the toast that says so offers it back; the × at the end of its head does what Escape does, so a pointer has the same way out.
 - **A terminal never gets a dictated newline as Enter**: without bracketed paste, line breaks become spaces, so dictation cannot run a command (`normalizeTerminalDictationText`).
 - **Switching the target pauses without inserting** into the old one; the user decides where the pending text goes.
 - **Push-to-talk is a command with keybindings**, which may also be modifier gestures (Option held, tapped twice). Rejected: a setting of fixed choices, beside the one place where keys are recorded, shown and checked for conflicts.
-- **Habits teach polish**: while polishing is set up, what the user kept of a dictation is stored on the hub with what was heard, per user and bounded, and sent with polish prompts as fenced data. One is forgotten alone at once, and Undo keeps it again as just kept: its age is not worth an endpoint that takes a time from the page.
+- **Habits teach polish**: while polishing is set up, what the user kept of a dictation is stored on the hub with what was heard, per user and bounded, and sent with polish prompts as fenced data. One is forgotten alone at once, and Undo keeps it again as just kept: its age is not worth an endpoint that takes a time from the page. Settings lists them in the kit's `List`, a row each (what was kept, what was heard under it), so the keyboard reaches them and Delete forgets one as its button does; a long dictation is cut to the row with its whole text in the hint, rather than wrapping a page of them.
 - **The desktop app grants the microphone only for audio, only to its own top-level frame** (`desktop/src/policy.ts`): never video, subframes, VS Code or program window views, or browser pages.
 
 ## Invariants

@@ -5,13 +5,15 @@
 // on, unsent, until the app shows it again (its pane's header, the status
 // bar). It stays out of the program window's way: hidden behind a handle
 // at the top edge, shown while the pointer is at that edge or on it, while
-// it has the keyboard focus or a menu open, or always once pinned.
+// it has the keyboard focus or a menu open, or always once pinned. Its
+// buttons are the kit's icon buttons, each saying in its hint what it does
+// or why it cannot (a connection that only views).
 
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronsDownUp, Command, Keyboard, Pin, PinOff } from 'lucide-react';
 import { storage } from '../../brand';
 import { t } from '../../i18n';
-import { pick } from '../../components/Picker';
+import { IconButton, pick, type DisabledReason } from '../../ui';
 import { comboCodes, comboLabel, parseCombo, PRESETS, recentCombos, rememberCombo, type ComboGroup } from './combos';
 import type { GuiSession } from './session';
 
@@ -123,6 +125,9 @@ export function GuiToolbar({ session, input, keyboard, onKeyboard, ime }: GuiToo
   // collapsed event, GuiWindowPage.tsx).
   const collapse = () => session?.collapse();
 
+  /** Why input cannot reach the program: another connection controls it. */
+  const viewing: DisabledReason = { text: t('gui.toolbar.viewOnly') };
+
   const togglePin = () => {
     storage.set(PINNED_KEY, pinned ? '0' : '1');
     setPinned(!pinned);
@@ -141,51 +146,36 @@ export function GuiToolbar({ session, input, keyboard, onKeyboard, ime }: GuiToo
       }}
     >
       <div className="gui-toolbar-bar" role="toolbar" aria-label={t('gui.toolbar')}>
-        <button
-          type="button"
-          className="icon"
-          aria-haspopup="listbox"
-          aria-expanded={menu}
-          disabled={!input}
-          title={input ? t('gui.keys') : t('gui.toolbar.viewOnly')}
-          aria-label={t('gui.keys')}
-          onClick={(e) => void sendKeys(e.currentTarget)}
-        >
-          <Command />
-        </button>
-        <button
-          type="button"
-          className="icon"
-          aria-pressed={keyboard}
-          disabled={!input && !keyboard}
-          title={input ? t('gui.keyboard') : t('gui.toolbar.viewOnly')}
-          aria-label={t('gui.keyboard')}
-          onClick={() => onKeyboard(!keyboard)}
-        >
-          <Keyboard />
-        </button>
+        <IconButton
+          icon={Command}
+          label={t('gui.keys')}
+          hasPopup="listbox"
+          expanded={menu}
+          disabledReason={input ? undefined : viewing}
+          onPress={(e) => void sendKeys(e.currentTarget)}
+        />
+        <IconButton
+          icon={Keyboard}
+          label={t('gui.keyboard')}
+          pressed={keyboard}
+          disabledReason={input || keyboard ? undefined : viewing}
+          onPress={() => onKeyboard(!keyboard)}
+        />
         {ime}
         <span className="gui-toolbar-sep" />
-        <button
-          type="button"
-          className="icon"
-          aria-pressed={pinned}
-          title={t(pinned ? 'gui.toolbar.unpin' : 'gui.toolbar.pin')}
-          aria-label={t(pinned ? 'gui.toolbar.unpin' : 'gui.toolbar.pin')}
-          onClick={togglePin}
-        >
-          {pinned ? <PinOff /> : <Pin />}
-        </button>
-        <button
-          type="button"
-          className="icon"
-          disabled={!session}
-          title={t('gui.collapse.desc')}
-          aria-label={t('gui.collapse')}
-          onClick={collapse}
-        >
-          <ChevronsDownUp />
-        </button>
+        <IconButton
+          icon={pinned ? PinOff : Pin}
+          label={t(pinned ? 'gui.toolbar.unpin' : 'gui.toolbar.pin')}
+          pressed={pinned}
+          onPress={togglePin}
+        />
+        <IconButton
+          icon={ChevronsDownUp}
+          label={t('gui.collapse')}
+          tooltip={t('gui.collapse.desc')}
+          disabledReason={session ? undefined : { text: t('gui.status.connecting') }}
+          onPress={collapse}
+        />
       </div>
       <button type="button" className="gui-toolbar-handle" tabIndex={-1} aria-hidden="true" onClick={enter} />
     </div>

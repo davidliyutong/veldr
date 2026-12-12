@@ -91,6 +91,7 @@
   --ds-size-rail-icon: 1.3846rem;
   --ds-size-row: 1.8462rem;
   --ds-size-status-bar: 1.8462rem;
+  --ds-size-tab-row: 2.3077rem;
   --ds-size-toolbar: 2.1538rem;
   --ds-font-size-base: 1rem;
   --ds-font-size-display: 1.6923rem;
@@ -100,11 +101,20 @@
   --ds-font-size-terminal: 1rem;
   --ds-font-size-xl: 1.2308rem;
   --ds-font-size-xs: 0.7692rem;
+  --ds-font-root: 13px;
   --ds-touch-root: 16px;
   --ds-touch-control: 2.25rem;
   --ds-touch-header: 2.75rem;
   --ds-touch-key: 2.5rem;
   --ds-touch-row: 2.75rem;
+  --ds-layer-content-float: 40;
+  --ds-layer-dialog: 300;
+  --ds-layer-drag: 500;
+  --ds-layer-notification: 400;
+  --ds-layer-popover: 200;
+  --ds-layer-tooltip: 100;
+  --ds-motion-enter: 140ms;
+  --ds-motion-exit: 100ms;
 }
 :root[data-theme='light'] {
   --ds-accent: #3a63c8;
@@ -233,4 +243,23 @@
 }
 :root[data-material='glass'] {
   --ds-material-chrome: 0.55;
+}
+:root[data-density='comfortable'] {
+  --ds-size-row: 2.3077rem;
+}
+:root[data-contrast='high'] {
+  --ds-color-border: #666666;
+  --ds-color-border-strong: #8a8a8a;
+  --ds-color-faint: #a8a8a8;
+  --ds-color-muted: #d4d4d4;
+}
+:root[data-contrast='high'][data-theme='light'] {
+  --ds-color-border: #8a8a8a;
+  --ds-color-border-strong: #6b6b6b;
+  --ds-color-faint: #525252;
+  --ds-color-muted: #404040;
+}
+:root[data-motion='reduced'] {
+  --ds-motion-enter: 0ms;
+  --ds-motion-exit: 0ms;
 }

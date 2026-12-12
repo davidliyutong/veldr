@@ -8,12 +8,16 @@ import { createElement, lazy, type ComponentType } from 'react';
 import {
   isHeaderActionEntry,
   type ActivationEvent,
+  type AgentContextDef,
+  type AgentContextKind,
   type CommandDef,
+  type CommandTargets,
   type HeaderActionDef,
   type HeaderActionsComponent,
   type IconComponent,
   type KeepMounted,
   type LegacyLeafKind,
+  type MenuContext,
   type NewTabGroup,
   type NewTabItem,
   type OverlayDef,
@@ -23,8 +27,8 @@ import {
   type PluginCapability,
   type PluginDef,
   type PluginMenusDef,
-  type PluginMenuSlot,
   type PluginSettingsLayoutProps,
+  type RunOptions,
   type PluginSettingsProps,
   type PluginTrustTier,
   type SettingControlProps,
@@ -37,6 +41,7 @@ import {
 } from './api';
 import { t, type MessageKey } from '../i18n';
 import { isDetachedWindow } from '../detachedWindow';
+import type { ObjectKind } from '../objects';
 import { useStore } from '../state/store';
 import type { Leaf, PluginView } from '../term/layout';
 import type { StandaloneRoute } from '../windowMode';
@@ -94,6 +99,8 @@ export interface LazySettingsStub {
 
 export interface LazyHeaderActionStub {
   id: string;
+  /** HeaderActionEntry's, known before the plugin loads. */
+  priority?: number;
   keepInNarrow?: boolean;
 }
 
@@ -106,6 +113,9 @@ export interface LazyStatusWidgetStub {
   title: MessageKey;
   /** StatusWidgetDef.setting. */
   setting?: string;
+  /** StatusItemDef.priority, the same as the loaded plugin's item: the bar
+   * folds by it before the plugin loads. */
+  priority?: number;
 }
 
 export interface LazyOverlayStub {
@@ -136,7 +146,12 @@ export interface LazyPluginStub {
   panels?: readonly LazyPanelStub[];
   sidebar?: readonly LazySidebarStub[];
   paneViews?: Record<string, LazyPaneViewStub>;
-  commands?: Record<string, { enabled?(): boolean; detached?: boolean; captureInEditor?: boolean }>;
+  /** CommandDef's members known before the plugin loads: `enabled` until
+   * it has, the kinds of targets (so menus list the command), and the flags. */
+  commands?: Record<
+    string,
+    { enabled?(): boolean; detached?: boolean; captureInEditor?: boolean; targets?: readonly ObjectKind[]; multiple?: boolean }
+  >;
   settings?: LazySettingsStub;
   /** Toggleable status bar widgets mounted after first paint; rendering one
    * triggers loading the real plugin module. */
@@ -158,8 +173,12 @@ export interface LazyPluginStub {
   standaloneRoutes?: readonly StandaloneRoute[];
   /** Lightweight synchronous web-link handler evaluated before the full chunk loads. */
   openWebLink?(url: string, m: string, opts?: { ask?: boolean }): boolean;
-  /** Core menu slots contributed by this plugin (triggers background load if queried before loaded). */
-  hasMenus?: readonly PluginMenuSlot[];
+  /** The kinds of object whose menus it adds items to (PluginDef.menus);
+   * asked before it has loaded, it adds none and starts loading. */
+  hasMenus?: readonly ObjectKind[];
+  /** The kinds of object it gives agents context of (PluginDef.agentContext):
+   * a read loads it first; a label before it has loaded is none. */
+  hasAgentContext?: readonly ObjectKind[];
   /** @deprecated Use `overlays` + `activationEvents: ['onStartupFinished']`
    * instead. Kept as a backward-compatible alias until all plugins migrate. */
   hasBackgroundStatus?: boolean;
@@ -407,21 +426,28 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
           {
             ...(c.detached ? { detached: true } : {}),
             ...(c.captureInEditor ? { captureInEditor: true } : {}),
-            enabled: () =>
+            ...(c.targets ? { targets: c.targets } : {}),
+            ...(c.multiple ? { multiple: true } : {}),
+            enabled: (targets?: CommandTargets) =>
               safeInvoke(
                 stub.id,
                 `commands.${id}.enabled`,
                 () => {
                   if (isDetachedWindow() && !isDetachedCommandAllowed(id)) return false;
-                  return loaded ? (loaded.commands?.[id]?.enabled?.() ?? true) : (c.enabled?.() ?? true);
+                  return loaded ? (loaded.commands?.[id]?.enabled?.(targets) ?? true) : (c.enabled?.() ?? true);
                 },
                 false,
               ),
-            run() {
+            run(targets?: CommandTargets, opts?: RunOptions) {
               if (isPluginSuspended(stub.id)) return;
               if (isDetachedWindow() && !isDetachedCommandAllowed(id)) return;
               void ensure().then(
-                (real) => void safeInvoke(stub.id, `commands.${id}.run`, () => real.commands?.[id]?.run()),
+                (real) =>
+                  void safeInvoke(stub.id, `commands.${id}.run`, () => {
+                    const c = real.commands?.[id];
+                    if (targets || opts) c?.run(targets, opts);
+                    else c?.run();
+                  }),
                 (err) => reportLoadFailure(err, true),
               );
             },
@@ -495,6 +521,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
         return {
           id: h.id,
           component: LazyHeaderAction,
+          ...(h.priority !== undefined ? { priority: h.priority } : {}),
           ...(h.keepInNarrow ? { keepInNarrow: true } : {}),
         };
       })
@@ -530,19 +557,35 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
 
   const menus: PluginMenusDef | undefined = stub.hasMenus?.length
     ? Object.fromEntries(
-        stub.hasMenus.map((slot) => [
-          slot,
-          (ctx: never) =>
+        stub.hasMenus.map((kind) => [
+          kind,
+          (ref: never, ctx: MenuContext) =>
             safeInvoke(
               stub.id,
-              `menus.${slot}`,
+              `menus.${kind}`,
               () => {
-                if (loaded) return loaded.menus?.[slot]?.(ctx) ?? [];
+                if (loaded) return loaded.menus?.[kind]?.(ref, ctx) ?? [];
                 void ensure().catch((err) => reportLoadFailure(err, false));
                 return [];
               },
               [],
             ),
+        ]),
+      )
+    : undefined;
+
+  const agentContext: AgentContextDef | undefined = stub.hasAgentContext?.length
+    ? Object.fromEntries(
+        stub.hasAgentContext.map((kind): [ObjectKind, AgentContextKind<ObjectKind>] => [
+          kind,
+          {
+            read: async (ref, o) => {
+              const real = loaded ?? (await ensure());
+              const def = real.agentContext?.[kind] as AgentContextKind<ObjectKind> | undefined;
+              return def ? def.read(ref, o) : undefined;
+            },
+            label: (ref) => (loaded?.agentContext?.[kind] as AgentContextKind<ObjectKind> | undefined)?.label?.(ref),
+          },
         ]),
       )
     : undefined;
@@ -554,7 +597,13 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
       const found = real.statusItems?.find((entry) => typeof entry === 'object' && entry !== null && 'id' in entry && entry.id === w.id);
       return { default: found && 'component' in found ? found.component : Empty };
     });
-    statusItems.push({ id: w.id, title: w.title, component: LazyWidget, ...(w.setting ? { setting: w.setting } : {}) });
+    statusItems.push({
+      id: w.id,
+      title: w.title,
+      component: LazyWidget,
+      ...(w.setting ? { setting: w.setting } : {}),
+      ...(w.priority !== undefined ? { priority: w.priority } : {}),
+    });
   }
   if (stub.hasBackgroundStatus) {
     // Deprecated alias: triggers loading the plugin when StatusBar mounts so
@@ -619,6 +668,7 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
     ...(stub.standaloneRoutes?.length ? { standaloneRoutes: stub.standaloneRoutes } : {}),
     ...(hubEvents ? { hubEvents } : {}),
     ...(menus ? { menus } : {}),
+    ...(agentContext ? { agentContext } : {}),
     beforeDock(m: string, leaves: readonly Leaf[]) {
       if (isPluginSuspended(stub.id) || !loaded?.beforeDock) return;
       return loaded.beforeDock(m, leaves);

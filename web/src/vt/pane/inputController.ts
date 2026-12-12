@@ -213,6 +213,11 @@ export class PaneInputController {
     ev.preventDefault();
     const dt = ev.clipboardData;
     if (!dt) return;
+    const own = this.h.o.onPasteData?.(dt);
+    if (own) {
+      void own.then((text) => text && this.h.paste(text));
+      return;
+    }
     const files = Array.from(dt.files);
     if (files.length && this.h.o.onPasteFiles) {
       void this.h.o.onPasteFiles(files).then((text) => text && this.h.paste(text));

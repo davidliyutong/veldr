@@ -279,6 +279,27 @@ describe('the swipe', () => {
       expect(pick()).toBe('search');
     });
 
+    it('with panels at the bottom too, steps through the group of the panel shown last, the dock showing the pick', () => {
+      useStore.setState({ panelPlaces: { files: 'bottom', search: 'bottom' }, dock: 'files', lastDock: 'files', lastPlace: 'bottom' });
+      try {
+        wheel(2);
+        expect(useSwipe.getState()).toMatchObject({ target: 'panel', ids: ['files', 'search'] });
+        expect(pick()).toBe('files');
+        move(6);
+        expect(pick()).toBe('search');
+        window.dispatchEvent(new KeyboardEvent('keyup', { key }));
+        expect(useStore.getState()).toMatchObject({ dock: 'search', panel: 'git' });
+        // The right sidebar shown last: its group.
+        useStore.getState().setPanel('git');
+        pause();
+        wheel(2);
+        expect(useSwipe.getState().ids).toEqual(['git']);
+        endSwipe(false);
+      } finally {
+        useStore.setState({ panelPlaces: {}, dock: undefined, lastDock: undefined, lastPlace: 'right' });
+      }
+    });
+
     it("a hidden sidebar's first step opens it on the tool shown last; a swipe that picks nothing leaves it hidden", () => {
       useStore.setState({ panel: undefined, lastPanel: 'files' });
       wheel(4);

@@ -1,5 +1,6 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { BellOff, ChevronDown, Columns2, PanelLeft, Pin, Plus, Settings, X } from 'lucide-react';
+import { ArrowRightLeft, BellOff, ChevronDown, Columns2, List, PanelLeft, Pin, Plus, Settings, X } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import * as L from '../term/layout';
@@ -12,14 +13,25 @@ import {
   ratioFromPointerPx,
   type PixelDivider,
 } from '../term/pixelLayout';
-import { actions, current, focusPaneInLayout, paneRects, paneTitle, tabLabel, tabName, tabStatus } from '../actions';
+import {
+  actions,
+  current,
+  focusPaneInLayout,
+  holdFor,
+  paneRects,
+  paneTitle,
+  tabCaptionParts,
+  tabName,
+  tabsPanes,
+  tabStatus,
+} from '../actions';
 import { withView } from '../state/panes';
 import { TerminalView } from './TerminalView';
 import { TerminalTabAgentIcon } from './terminalPreview/TerminalTabAgentIcon';
 import { PaneHeader } from './PaneHeader';
 import { FileTitle, LeafIcon, PluginPane, TabIndicatorMark, ViewTitle } from './PluginPane';
 
-const PreviewPane = lazy(() => import('./PreviewPane').then((m) => ({ default: m.PreviewPane })));
+const PreviewPane = lazy(() => import('./PreviewPane').then((m) => ({ default: m.PreviewPaneInHeader })));
 const SettingsPage = lazy(() => import('./SettingsPage').then((m) => ({ default: m.SettingsPage })));
 import {
   describeView,
@@ -34,8 +46,20 @@ import {
 import { StatusDot } from './StatusDot';
 import { backendText, machineCodeText, machineStatusLabel, shortPath, terminalTitle } from '../lib/machine';
 import { t } from '../i18n';
-import { keyHint, withKey } from '../keymap';
+import { commandLabel, keyHint, withKey } from '../keymap';
 import { InlineRename } from '../ui/InlineRename';
+import type { ActionBarItem } from '../ui/ActionBar';
+import { HoldButton } from '../ui/HoldButton';
+import { IconButton } from '../ui/IconButton';
+import { MenuButton } from '../ui/Menu';
+import { SelectionBar } from '../ui/SelectionBar';
+import { Tooltip, TooltipTargets } from '../ui/Tooltip';
+import { openMenuAt } from '../contextMenu';
+import { RemoteHubNotice } from './hubs/RemoteHubNotice';
+import { EmptyState } from '../ui/States';
+import { Spinner } from '../ui/Spinner';
+import { MACHINE_PAGE } from './settings/pages';
+import { useRegion } from '../ui/useRegion';
 import { startTabDrag } from '../tabDrag';
 import { useSwipe } from '../swipe';
 import { TabSwitcher } from './TabSwitcher';
@@ -54,7 +78,7 @@ import {
 } from '../keptPanes';
 import { usePrefs } from '../prefs';
 import { openMenu } from '../contextMenu';
-import { newTabMenu, tabMenu, tabsMenu } from '../menus';
+import { allTabsMenu, moveTabsSubmenu, newTabMenu, tabBarMenu, tabMenu, tabsMenu } from '../menus';
 import { DragClass } from '../drag';
 import {
   clearMulti,
@@ -161,17 +185,16 @@ function onTabsKey(e: React.KeyboardEvent<HTMLElement>, m: string | undefined, w
   }
 }
 
-/** The shown machine's selected workspace: its tab bar and the selected tab's panes. */
+/** The sidebar's toggle, the tab bar's first button. */
 function SidebarToggle() {
   return (
-    <button
-      className="icon"
-      title={withKey(t('command.view.toggleSidebar'), 'view.toggleSidebar')}
-      aria-label={t('command.view.toggleSidebar')}
-      onClick={() => actions.toggleSidebar()}
-    >
-      <PanelLeft />
-    </button>
+    <IconButton
+      icon={PanelLeft}
+      label={t('command.view.toggleSidebar')}
+      command="view.toggleSidebar"
+      data-sidebar-toggle=""
+      onPress={() => actions.toggleSidebar()}
+    />
   );
 }
 
@@ -192,7 +215,6 @@ function SettingsTabItem() {
       aria-label={t('settings.title')}
       tabIndex={-1}
       data-nav={SETTINGS_NAV}
-      title={t('settings.title')}
       onPointerDown={(e) => {
         if (e.button !== 0 || (e.target as HTMLElement).closest('button')) return;
         clearMulti();
@@ -212,18 +234,20 @@ function SettingsTabItem() {
     >
       <Settings className="tab-kind" aria-hidden />
       <span className="tab-label ellipsis">{t('settings.title')}</span>
-      <button
-        tabIndex={-1}
-        className="tab-close"
-        title={withKey(t('command.tab.close'), 'tab.close')}
-        aria-label={t('command.tab.close')}
-        onClick={(e) => {
-          e.stopPropagation();
-          close();
-        }}
-      >
-        <X />
-      </button>
+      <Tooltip content={t('command.tab.close')} command="tab.close">
+        <button
+          type="button"
+          tabIndex={-1}
+          className="tab-close"
+          aria-label={t('command.tab.close')}
+          onClick={(e) => {
+            e.stopPropagation();
+            close();
+          }}
+        >
+          <X />
+        </button>
+      </Tooltip>
     </div>
   );
 }
@@ -242,27 +266,73 @@ function SettingsPanel() {
   );
 }
 
-/** The bar of tabs over the workspace's body: the sidebar's toggle, the
- * layout's tabs (with a workspace), the settings tab when open, then the
- * new-tab buttons. Without a workspace and without the settings tab it is
- * empty but for the toggle. */
+/** The bar of tabs over the workspace's body, one line that never wraps:
+ * the sidebar's toggle, the layout's tabs (with a workspace) and the
+ * settings tab when open in a strip that scrolls sideways (the wheel too),
+ * then what ends it (`end`: New Tab and its kinds, All Tabs; or the bar of
+ * the tabs selected together). Its empty area's menu has New Tab, Undo
+ * Close and Close All Tabs. Without a workspace and without the settings
+ * tab it is empty but for the toggle. */
 const TabBar = memo(function TabBar({
   tabsRef,
   m,
   ws,
   tabs,
-  after,
+  end,
+  shown,
 }: {
   tabsRef: React.RefObject<HTMLDivElement | null>;
   m?: string;
   ws?: string;
   tabs?: ReactNode;
-  after?: ReactNode;
+  end?: ReactNode;
+  /** The tab shown (its data-nav): scrolled into the strip's view as it changes. */
+  shown?: string;
 }) {
   const settings = useStore((s) => !!s.settingsTab);
   const list = ws !== undefined || settings;
+  const bar = useRef<HTMLDivElement>(null);
+  // A region of F6's (ui/useRegion.ts), entered at the tab Tab stops at.
+  const region = useRegion(bar, {
+    label: t('region.tabBar'),
+    role: 'navigation',
+    initialFocus: () =>
+      tabsRef.current?.querySelector<HTMLElement>(`.tab${ROW}[tabindex="0"]`) ?? tabsRef.current?.querySelector<HTMLElement>('.tab.active'),
+  });
+  // A wheel turned over the strip scrolls it sideways (a trackpad's
+  // sideways stroke does already); with a modifier it is a swipe's or a
+  // zoom's, left to them.
+  useEffect(() => {
+    const el = tabsRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+      if (el.scrollWidth <= el.clientWidth) return;
+      const step = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? el.clientWidth : 1;
+      el.scrollLeft += e.deltaY * step;
+      e.preventDefault();
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [tabsRef, list]);
+  useEffect(() => {
+    if (shown === undefined) return;
+    tabsRef.current
+      ?.querySelector<HTMLElement>(`[data-nav="${CSS.escape(shown)}"]`)
+      ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }, [tabsRef, shown]);
   return (
-    <div className={`tabbar ${list ? '' : 'tabbar-empty'}`}>
+    <div
+      ref={bar}
+      {...region}
+      className="tabbar"
+      data-empty={list ? undefined : ''}
+      // The empty area's menu (a tab's and the buttons' are their own).
+      onContextMenu={(e) => {
+        if (!m || ws === undefined || (e.target as HTMLElement).closest('.tab, button, input')) return;
+        openMenu(e, tabBarMenu(m, ws));
+      }}
+    >
       <SidebarToggle />
       {list && (
         <div
@@ -281,12 +351,97 @@ const TabBar = memo(function TabBar({
         >
           {tabs}
           {settings && <SettingsTabItem />}
-          {after}
         </div>
       )}
+      {end}
     </div>
   );
 });
+
+/** What ends the tab bar of workspace ws: New Tab (a ⌘/Ctrl-click or a
+ * right click offers the kinds of tab) and the kinds' menu, then All Tabs
+ * at the bar's end, a list of every tab by the name its tab shows (the
+ * strip scrolls; this finds a tab out of sight). */
+function TabBarEnd({ m, ws, shown, viewOnly }: { m: string; ws: string; shown: number; viewOnly: boolean }) {
+  const kinds = newTabGroups(m).length > 0;
+  return (
+    <>
+      {!viewOnly && (
+        <span className="tabbar-new" onContextMenu={(e) => openMenu(e, newTabMenu(m, ws))}>
+          <IconButton
+            icon={Plus}
+            label={t('command.tab.new')}
+            command="tab.new"
+            data-new-tab={ws}
+            data-m={m}
+            onPress={(e) => (e.metaKey || e.ctrlKey ? openMenuAt(e.currentTarget, newTabMenu(m, ws)) : void actions.newTab(m, ws))}
+          />
+          {kinds && <MenuButton icon={ChevronDown} label={t('tab.newMenu')} data-new-tab-kinds="" entries={() => newTabMenu(m, ws)} />}
+        </span>
+      )}
+      <span className="tabbar-end">
+        <MenuButton icon={List} label={t('workspace.allTabs')} data-all-tabs="" entries={() => allTabsMenu(m, ws, shown)} />
+      </span>
+    </>
+  );
+}
+
+/** The bar of the tabs selected together (state/multiSelect.ts, shared with
+ * the sidebar's rows), in the place of what ends the tab bar, so the bar
+ * keeps its height and the panes under it are not resized (their programs
+ * would redraw): Select All, how many, Move to Workspace and Close N Tabs
+ * (held while that ends terminals), Clear. */
+function TabSelection({ m, ws, keys, total, viewOnly }: { m: string; ws: string; keys: string[]; total: number; viewOnly: boolean }) {
+  const scope = tabsOf(m, ws);
+  const hold = viewOnly ? undefined : holdFor(m, tabsPanes(m, keys));
+  const closeLabel = commandLabel(
+    'tab.close',
+    keys.map((tab) => ({ kind: 'tab' as const, m, ws, tab })),
+  );
+  const close = (held: boolean) => void actions.closeTabs(m, keys, { held });
+  const items: ActionBarItem[] = viewOnly
+    ? []
+    : [
+        {
+          id: 'move',
+          kind: 'text',
+          label: t('menu.moveToWorkspace'),
+          icon: ArrowRightLeft,
+          priority: 1,
+          menu: () => moveTabsSubmenu(m, ws, keys),
+        },
+        hold
+          ? {
+              id: 'close',
+              kind: 'custom',
+              label: closeLabel,
+              priority: 2,
+              render: () => (
+                <HoldButton
+                  hint={hold}
+                  danger
+                  className="sm"
+                  data-close-tabs=""
+                  onConfirm={() => close(true)}
+                  onFallback={() => close(false)}
+                >
+                  {closeLabel}
+                </HoldButton>
+              ),
+            }
+          : { id: 'close', kind: 'text', label: closeLabel, icon: X, danger: true, priority: 2, onPress: () => close(false) },
+      ];
+  return (
+    <SelectionBar
+      className="tabbar-selection"
+      count={keys.length}
+      total={total}
+      onSelectAll={(all) => (all ? selectAllRows(scope, shownTab(m, ws)) : clearMulti())}
+      onClear={clearMulti}
+      actions={items}
+    />
+  );
+}
 
 const TabItem = memo(function TabItem({
   m,
@@ -330,137 +485,156 @@ const TabItem = memo(function TabItem({
   const nonTermView = nonTermLeaf ? leafView(nonTermLeaf) : undefined;
   const view = !tb.name ? nonTermLeaf : undefined;
   const viewAdapted = view ? leafView(view) : undefined;
+  // An unnamed tab of terminals: its number and the program in front,
+  // following it as it changes ("1 zsh").
+  const caption = useTerms(
+    useShallow((s) => (tb.name || nonTermLeaf ? undefined : tabCaptionParts(m, tb, index, s.machines[m]?.terminals))),
+  );
+  // Its accessible name says the program, then the title its hint shows.
+  const spoken = caption?.text && caption.text !== title ? `${caption.text} · ${title}` : title;
   const tabTip = (label: string) => (viewOnly ? label : t('workspace.tabHint', { label }));
   const closeLabel = t('command.tab.close');
   const about = [tb.name && tb.name !== title ? `${tb.name} · ${title}` : title, count > 1 && t('workspace.paneCount', { n: count })]
     .filter(Boolean)
     .join(' · ');
   return (
-    <div
-      className={`tab ${active ? 'active' : ''} ${picked ? 'multi' : ''} ${tb.pinned ? 'pinned' : ''} ${swipePicked ? 'swipe-pick' : ''}`}
-      role="tab"
-      aria-selected={active || picked}
-      tabIndex={-1}
-      data-nav={key}
-      onDoubleClick={(e) => !viewOnly && !e.shiftKey && !e.metaKey && !e.ctrlKey && actions.startRename('tab', m, id)}
-      onPointerDown={(e) => {
-        if (e.button !== 0 || editing || (e.target as HTMLElement).closest('button, input')) return;
-        const scope = tabsOf(m, wsId);
-        // With ⌘/Ctrl or Shift the press selects tabs, as in
-        // browsers, and shows none of them.
-        if (clickRow(e, scope, key, shownTab(m, wsId))) return;
-        // One of several selected: a drag moves them all, a click
-        // (below) shows it alone.
-        const block = inMulti(scope, key) ? selectedIds(scope) : undefined;
-        if (block) {
-          if (!viewOnly) startTabDrag(e, { m, ws: wsId, index, label: name, shown: wsSelected, block });
-          return;
-        }
-        // A tab is shown on press, as in browsers: a press that turns
-        // into a drag (or whose release lands elsewhere) still switches.
-        actions.selectTab(m, wsId, index);
-        if (!viewOnly) startTabDrag(e, { m, ws: wsId, index, label: name, shown: wsSelected });
-      }}
-      onClick={(e) => {
-        if (e.shiftKey || e.metaKey || e.ctrlKey || !useMulti.getState().sel) return;
-        clearMulti();
-        actions.selectTab(m, wsId, index);
-      }}
-      // A middle click closes the tab, as in browsers; not a pinned one.
-      onAuxClick={(e) => {
-        if (e.button !== 1 || viewOnly || editing || tb.pinned) return;
-        e.preventDefault();
-        void actions.closeTab(m, wsId, index);
-      }}
-      // A middle click's scrolling is not started either.
-      onMouseDown={selectPress}
-      onContextMenu={(e) => !editing && openMenu(e, tabMenuFor(m, wsId, index, key))}
-      title={tabTip(about)}
-      aria-label={tb.name ? name : t('workspace.tabNumber', { n: index + 1, title })}
-      data-tab={index}
-      data-ws={wsId}
-      data-m={m}
-    >
-      {st && <StatusDot status={st} />}
-      {nonTermView && <TabIndicatorMark m={m} view={nonTermView} />}
-      {editing ? (
-        <InlineRename
-          value={name}
-          onDone={(v) => {
-            setRenaming(undefined);
-            // Unchanged keeps it as it was; emptied, it shows its number again.
-            if (v !== undefined && v !== name) actions.renameTab(m, wsId, index, v);
-          }}
-        />
-      ) : tb.name ? (
-        <>
-          {nonTermView && viewShowsIconOnNamedTab(nonTermView) ? (
-            <LeafIcon m={m} leaf={nonTermLeaf!} className="tab-kind" />
-          ) : !nonTermLeaf ? (
-            <TerminalTabAgentIcon m={m} tab={tb} />
-          ) : null}
-          <span className="tab-label ellipsis">{tb.name}</span>
-        </>
-      ) : view ? (
-        <>
-          <LeafIcon m={m} leaf={view} className="tab-kind" />
-          {viewAdapted ? (
-            <ViewTitle
-              m={m}
-              view={viewAdapted}
-              className="tab-label ellipsis"
-              tooltip={(gone) => tabTip(gone ? `${about} · ${gone}` : about)}
-            >
-              {paneTitle(m, view, tb.focused)}
-            </ViewTitle>
-          ) : L.isPreviewLeaf(view) ? (
-            <FileTitle
-              m={m}
-              path={view.preview.path}
-              className="tab-label ellipsis"
-              tooltip={(gone) => tabTip(gone ? `${about} · ${gone}` : about)}
-            >
-              {paneTitle(m, view, tb.focused)}
-            </FileTitle>
-          ) : (
-            <span className="tab-label ellipsis">{paneTitle(m, view, tb.focused)}</span>
-          )}
-        </>
-      ) : (
-        <>
-          <TerminalTabAgentIcon m={m} tab={tb} />
-          <span className="tab-label tab-num">{tabLabel(tb, index)}</span>
-        </>
-      )}
-      {count > 1 && <Columns2 className="tab-split" aria-label={t('workspace.paneCount', { n: count })} />}
-      {tb.muted && <BellOff className="tab-muted" aria-label={t('workspace.muted')} />}
-      {tb.pinned ? (
-        // A pinned tab shows its pin where others have ×. The pin is
-        // a mark, not a button: a click there shows the tab as one
-        // anywhere else on it, and Unpin Tab is in the tab's menu.
-        <span className="tab-pin" role="img" aria-label={t('workspace.pinned')}>
-          <Pin />
-        </span>
-      ) : (
-        !viewOnly && (
-          <button
-            tabIndex={-1}
-            className="tab-close"
-            title={withKey(closeLabel, 'tab.close')}
-            aria-label={closeLabel}
-            onClick={(e) => {
-              e.stopPropagation();
-              // Its own tab alone, also one of several selected (the rest
-              // stay selected): the menu's Close N Tabs and Delete close
-              // them all.
-              void actions.closeTab(m, wsId, index);
+    <Tooltip content={tabTip(about)} placement="bottom">
+      <div
+        className={`tab ${active ? 'active' : ''} ${picked ? 'multi' : ''} ${tb.pinned ? 'pinned' : ''} ${swipePicked ? 'swipe-pick' : ''}`}
+        role="tab"
+        aria-selected={active || picked}
+        tabIndex={-1}
+        data-nav={key}
+        onDoubleClick={(e) => !viewOnly && !e.shiftKey && !e.metaKey && !e.ctrlKey && actions.startRename('tab', m, id)}
+        onPointerDown={(e) => {
+          if (e.button !== 0 || editing || (e.target as HTMLElement).closest('button, input')) return;
+          const scope = tabsOf(m, wsId);
+          // With ⌘/Ctrl or Shift the press selects tabs, as in
+          // browsers, and shows none of them.
+          if (clickRow(e, scope, key, shownTab(m, wsId))) return;
+          // One of several selected: a drag moves them all, a click
+          // (below) shows it alone.
+          const block = inMulti(scope, key) ? selectedIds(scope) : undefined;
+          if (block) {
+            if (!viewOnly) startTabDrag(e, { m, ws: wsId, index, label: name, shown: wsSelected, block });
+            return;
+          }
+          // A tab is shown on press, as in browsers: a press that turns
+          // into a drag (or whose release lands elsewhere) still switches.
+          actions.selectTab(m, wsId, index);
+          if (!viewOnly) startTabDrag(e, { m, ws: wsId, index, label: name, shown: wsSelected });
+        }}
+        onClick={(e) => {
+          if (e.shiftKey || e.metaKey || e.ctrlKey || !useMulti.getState().sel) return;
+          clearMulti();
+          actions.selectTab(m, wsId, index);
+        }}
+        // A middle click closes the tab, as in browsers; not a pinned one.
+        onAuxClick={(e) => {
+          if (e.button !== 1 || viewOnly || editing || tb.pinned) return;
+          e.preventDefault();
+          void actions.closeTab(m, wsId, index);
+        }}
+        // A middle click's scrolling is not started either.
+        onMouseDown={selectPress}
+        onContextMenu={(e) => !editing && openMenu(e, tabMenuFor(m, wsId, index, key))}
+        aria-label={tb.name ? name : t('workspace.tabNumber', { n: index + 1, title: spoken })}
+        data-tab={index}
+        data-ws={wsId}
+        data-m={m}
+      >
+        {st && <StatusDot status={st} />}
+        {nonTermView && <TabIndicatorMark m={m} view={nonTermView} />}
+        {editing ? (
+          <InlineRename
+            value={name}
+            onDone={(v) => {
+              setRenaming(undefined);
+              // Unchanged keeps it as it was; emptied, it shows its number again.
+              if (v !== undefined && v !== name) actions.renameTab(m, wsId, index, v);
             }}
-          >
-            <X />
-          </button>
-        )
-      )}
-    </div>
+          />
+        ) : tb.name ? (
+          <>
+            {nonTermView && viewShowsIconOnNamedTab(nonTermView) ? (
+              <LeafIcon m={m} leaf={nonTermLeaf!} className="tab-kind" />
+            ) : !nonTermLeaf ? (
+              <TerminalTabAgentIcon m={m} tab={tb} />
+            ) : null}
+            <span className="tab-label ellipsis">{tb.name}</span>
+          </>
+        ) : view ? (
+          <>
+            <LeafIcon m={m} leaf={view} className="tab-kind" />
+            {viewAdapted ? (
+              <ViewTitle
+                m={m}
+                view={viewAdapted}
+                className="tab-label ellipsis"
+                tooltip={(gone) => tabTip(gone ? `${about} · ${gone}` : about)}
+              >
+                {paneTitle(m, view, tb.focused)}
+              </ViewTitle>
+            ) : L.isPreviewLeaf(view) ? (
+              <FileTitle
+                m={m}
+                path={view.preview.path}
+                className="tab-label ellipsis"
+                tooltip={(gone) => tabTip(gone ? `${about} · ${gone}` : about)}
+              >
+                {paneTitle(m, view, tb.focused)}
+              </FileTitle>
+            ) : (
+              <span className="tab-label ellipsis">{paneTitle(m, view, tb.focused)}</span>
+            )}
+          </>
+        ) : (
+          <>
+            <TerminalTabAgentIcon m={m} tab={tb} />
+            {caption?.num && caption.text ? (
+              <>
+                <span className="tab-num">{caption.num}</span>
+                <span className="tab-label ellipsis">{caption.text}</span>
+              </>
+            ) : caption?.num ? (
+              <span className="tab-label tab-num">{caption.num}</span>
+            ) : (
+              <span className="tab-label ellipsis">{caption?.text}</span>
+            )}
+          </>
+        )}
+        {count > 1 && <Columns2 className="tab-split" aria-label={t('workspace.paneCount', { n: count })} />}
+        {tb.muted && <BellOff className="tab-muted" aria-label={t('workspace.muted')} />}
+        {tb.pinned ? (
+          // A pinned tab shows its pin where others have ×. The pin is
+          // a mark, not a button: a click there shows the tab as one
+          // anywhere else on it, and Unpin Tab is in the tab's menu.
+          <span className="tab-pin" role="img" aria-label={t('workspace.pinned')}>
+            <Pin />
+          </span>
+        ) : (
+          !viewOnly && (
+            <Tooltip content={closeLabel} command="tab.close">
+              <button
+                type="button"
+                tabIndex={-1}
+                className="tab-close"
+                aria-label={closeLabel}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  // Its own tab alone, also one of several selected (the rest
+                  // stay selected): the menu's Close N Tabs and Delete close
+                  // them all.
+                  void actions.closeTab(m, wsId, index);
+                }}
+              >
+                <X />
+              </button>
+            </Tooltip>
+          )
+        )}
+      </div>
+    </Tooltip>
   );
 });
 
@@ -504,27 +678,34 @@ export const Workspace = memo(function Workspace() {
     const c = current();
     if (c?.focused) withView(c.m, c.focused, (h) => h.focus());
   }, [settingsShown]);
+  // The panes (or the settings tab over them): the window's main region of
+  // F6's (ui/useRegion.ts), entered at the focused pane.
+  const body = useRef<HTMLDivElement>(null);
+  const region = useRegion(body, { label: t('region.panes'), role: 'main', initialFocus: focusShownPane });
 
   if (m && machine && layout && !ws) {
     // Every workspace of the machine was closed.
     return (
-      <main className="workspace">
+      <div className="workspace">
         <TabBar tabsRef={tabsRef} m={m} />
-        <div className="workspace-body">
+        <RemoteHubNotice />
+        <div ref={body} {...region} className="workspace-body">
           {settingsShown ? (
             <SettingsPanel />
           ) : (
-            <div className="empty-state">
-              <div>{t('workspace.none', { machine: machine.label })}</div>
-              {!viewOnly && (
-                <button className="primary" onClick={() => void actions.newWorkspace(m)}>
-                  {withKey(t('command.workspace.new'), 'workspace.new')}
-                </button>
-              )}
+            <div className="workspace-empty" data-empty="workspaces">
+              <EmptyState
+                title={t('workspace.none', { machine: machine.label })}
+                action={
+                  viewOnly
+                    ? undefined
+                    : { label: withKey(t('command.workspace.new'), 'workspace.new'), onPress: () => void actions.newWorkspace(m) }
+                }
+              />
             </div>
           )}
         </div>
-      </main>
+      </div>
     );
   }
   if (!m || !machine || !layout || !ws) {
@@ -536,22 +717,40 @@ export const Workspace = memo(function Workspace() {
           ? t('workspace.hcError', { machine: machine.label, error: backendText(backend.code) })
           : t('workspace.hcStarting', { machine: machine.label });
     return (
-      <main className="workspace">
+      <div className="workspace">
         <TabBar tabsRef={tabsRef} m={m} />
-        {settingsShown ? (
-          <div className="workspace-body">
+        <RemoteHubNotice />
+        <div ref={body} {...region} className={settingsShown ? 'workspace-body' : 'workspace-body empty'}>
+          {settingsShown ? (
             <SettingsPanel />
-          </div>
-        ) : (
-          <div className="workspace-body empty">
-            <div className="muted">
-              {status}
-              {machine?.code && <div className="small">{machineCodeText(machine.code)}</div>}
-              <div className="small">{t('workspace.pick')}</div>
+          ) : (
+            <div className="workspace-empty" data-empty="machine">
+              <EmptyState
+                // Still connecting or starting: it moves on by itself.
+                icon={
+                  !machine ||
+                  (!machine.code && (machine.status === 'connecting' || (machine.status === 'ready' && backend?.phase !== 'error'))) ? (
+                    <Spinner />
+                  ) : undefined
+                }
+                title={status}
+                // Stuck (a failure, signed out, turned off): where to look at it.
+                action={
+                  machine && (machine.code || backend?.phase === 'error' || (machine.status !== 'ready' && machine.status !== 'connecting'))
+                    ? {
+                        label: t('workspace.machineSettings'),
+                        onPress: () => useStore.getState().openSettings({ machine: machine.id, page: MACHINE_PAGE }),
+                      }
+                    : undefined
+                }
+              >
+                {machine?.code && <div className="small">{machineCodeText(machine.code)}</div>}
+                <div className="small">{t('workspace.pick')}</div>
+              </EmptyState>
             </div>
-          </div>
-        )}
-      </main>
+          )}
+        </div>
+      </div>
     );
   }
   const visibleTabs = ws.tabs.map((tb, i) => ({ tb, i })).filter(({ tb }) => !detachedRecordForTab(m, tb, detachedRecords));
@@ -559,15 +758,15 @@ export const Workspace = memo(function Workspace() {
   const selectedEntry = visibleTabs.find((x) => x.i === ws.selected) ?? visibleTabs[0];
   const tab = selectedEntry?.tb;
   const activeTabIndex = settingsShown ? -1 : (selectedEntry?.i ?? -1);
-  const kinds = newTabGroups(m).length > 0;
   const picked = new Set(selectedIds(tabsOf(m, ws.id), sel));
 
   return (
-    <main className="workspace">
+    <div className="workspace">
       <TabBar
         tabsRef={tabsRef}
         m={m}
         ws={ws.id}
+        shown={settingsShown ? SETTINGS_NAV : tab ? tabId(tab) : undefined}
         tabs={visibleTabs.map(({ tb, i }) => {
           const id = `${ws.id}:${i}`;
           const key = tabId(tb);
@@ -589,77 +788,56 @@ export const Workspace = memo(function Workspace() {
             />
           );
         })}
-        after={
-          !viewOnly && (
-            <>
-              <button
-                className="icon new-tab"
-                title={withKey(t('command.tab.new'), 'tab.new')}
-                aria-label={t('command.tab.new')}
-                // Cmd/Ctrl+click and a right click offer the kinds of tab.
-                onClick={(e) => (e.metaKey || e.ctrlKey ? openMenu(e, newTabMenu(m, ws.id)) : void actions.newTab(m, ws.id))}
-                onContextMenu={(e) => openMenu(e, newTabMenu(m, ws.id))}
-                data-new-tab={ws.id}
-                data-m={m}
-              >
-                <Plus />
-              </button>
-              {kinds && (
-                <button
-                  className="icon sm new-tab-kinds"
-                  title={t('tab.newMenu')}
-                  aria-label={t('tab.newMenu')}
-                  aria-haspopup="menu"
-                  onClick={(e) => {
-                    const r = e.currentTarget.getBoundingClientRect();
-                    openMenu(
-                      { clientX: r.left, clientY: r.bottom, preventDefault: () => {}, stopPropagation: () => e.stopPropagation() },
-                      newTabMenu(m, ws.id),
-                    );
-                  }}
-                >
-                  <ChevronDown />
-                </button>
-              )}
-            </>
+        end={
+          picked.size > 1 ? (
+            <TabSelection m={m} ws={ws.id} keys={[...picked]} total={visibleTabs.length} viewOnly={viewOnly} />
+          ) : (
+            <TabBarEnd m={m} ws={ws.id} shown={activeTabIndex} viewOnly={viewOnly} />
           )
         }
       />
+      <RemoteHubNotice />
       <TabSwitcher m={m} ws={ws} />
-      <div className="workspace-body">
+      <div ref={body} {...region} className="workspace-body">
         {/* The settings tab lies over the layout's tab, which stays mounted
             (its terminals attached), hidden. */}
         {settingsShown && <SettingsPanel />}
         {tab ? (
           <TabView m={m} ws={ws.id} tab={tab} hidden={settingsShown} />
         ) : settingsShown ? null : detachedCount > 0 ? (
-          <div className="empty-state">
-            <div>{t('window.detachedCount', { n: detachedCount })}</div>
-            <div className="row">
-              <button className="primary" onClick={() => requestDockAll(m, ws.id)}>
-                {t('window.bringAllBack')}
-              </button>
-              {!viewOnly && (
-                <button className="btn" onClick={() => void actions.newTab(m, ws.id)}>
-                  {withKey(t('command.tab.new'), 'tab.new')}
-                </button>
-              )}
-            </div>
+          <div className="workspace-empty" data-empty="detached">
+            <EmptyState
+              title={t('window.detachedCount', { n: detachedCount })}
+              action={{ label: t('window.bringAllBack'), onPress: () => requestDockAll(m, ws.id) }}
+              secondary={
+                viewOnly ? undefined : { label: withKey(t('command.tab.new'), 'tab.new'), onPress: () => void actions.newTab(m, ws.id) }
+              }
+            />
           </div>
         ) : (
-          <div className="empty-state">
-            <div>{t('workspace.noTabs')}</div>
-            {!viewOnly && (
-              <button className="primary" onClick={() => void actions.newTab(m, ws.id)}>
-                {withKey(t('command.tab.new'), 'tab.new')}
-              </button>
-            )}
+          <div className="workspace-empty" data-empty="tabs">
+            <EmptyState
+              title={t('workspace.noTabs')}
+              action={
+                viewOnly ? undefined : { label: withKey(t('command.tab.new'), 'tab.new'), onPress: () => void actions.newTab(m, ws.id) }
+              }
+            />
           </div>
         )}
       </div>
-    </main>
+    </div>
   );
 });
+
+/** Gives the keyboard to the focused pane shown, when it is on screen
+ * (the panes region's first stop for F6); true when it took it. */
+function focusShownPane(): boolean {
+  const c = current();
+  if (!c?.focused) return false;
+  // Only a view on screen now: the wait withView would make is cancelled.
+  withView(c.m, c.focused, (h) => h.focus())();
+  return true;
+}
 
 interface SplitBar {
   path: boolean[];
@@ -1136,7 +1314,7 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
                   style={style}
                   role="separator"
                   aria-orientation={d.axis === 'horizontal' ? 'vertical' : 'horizontal'}
-                  title={t('pane.dividerHint')}
+                  aria-label={t('pane.dividerHint')}
                   onPointerDown={(e) => e.button === 0 && dragBar(e, { kind: 'px', divider: d })}
                   // A double click shares the split equally again.
                   onDoubleClick={() => panes[0] && terms.mutate(m, (l) => setSplitRatio(l, panes[0], d.path, 0.5))}
@@ -1163,13 +1341,17 @@ export const TabView = memo(function TabView({ m, ws, tab, hidden = false }: { m
                   style={style}
                   role="separator"
                   aria-orientation={b.axis === 'horizontal' ? 'vertical' : 'horizontal'}
-                  title={t('pane.dividerHint')}
+                  aria-label={t('pane.dividerHint')}
                   onPointerDown={(e) => e.button === 0 && dragBar(e, { kind: 'pct', bar: b })}
                   // A double click shares the split equally again.
                   onDoubleClick={() => panes[0] && terms.mutate(m, (l) => setSplitRatio(l, panes[0], b.path, 0.5))}
                 />
               );
             }))}
+      {/* The dividers' hint: one for them all, however many splits. */}
+      {!viewOnly && <TooltipTargets container={body} selector=".split-handle" content={dividerHint} />}
     </div>
   );
 });
+
+const dividerHint = () => t('pane.dividerHint');

@@ -6,16 +6,24 @@
 // click shows a commit's details under it (its message and files; a file
 // opens its diff), a Cmd/Ctrl-click on a second commit compares the two,
 // and context menus on commits, badges and stashes act on them.
+//
+// Its header is one row (docs/features/31-git.md#the-graph-panes-header-and-rows): the
+// branches shown (a dropdown of several), remote branches on or off, the
+// stashes, find and refresh, folding by priority; the search is the app's
+// find bar (the find key, Cmd/Ctrl+F), with its match count, floating at the
+// pane's top right. Its rows stay its own (not the kit's Table, which the
+// panel's History tab uses): a commit's details open under it, taller than
+// a row, which the Table's windowing (rows of one height) does not allow.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Archive, ChevronDown, ChevronUp, GitBranch, GitCommitHorizontal, RefreshCw, Search, Tag as TagIcon } from 'lucide-react';
+import { Archive, GitBranch, GitCommitHorizontal, RefreshCw, Search, Tag as TagIcon } from 'lucide-react';
 import { loadPref, savePref, useStore } from '../../state/store';
 import { useSettings } from '../../settings';
-import { Picker, type PickerItem } from '../../components/Picker';
 import { useSize } from '../../lib/sizes';
 import { useScrollView } from '../../lib/windowed';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { paneFindKey, useFindTarget } from '../../findTarget';
+import { PaneFindBar } from '../../components/FindBar';
 import { t } from '../../i18n';
 import * as L from '../../term/layout';
 import type { PaneViewProps } from '../api';
@@ -33,7 +41,17 @@ import { requestJump, useGraphJump } from './graphJump';
 import { showPanel } from '../../panelPanes';
 import { isMac } from '../../keys';
 import { RefBadge } from './RefBadge';
-import { EmptyState, ErrorState, LoadingState, usePersistentState } from '../../ui';
+import {
+  Dropdown,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  PaneHeaderActions,
+  Tooltip,
+  usePersistentState,
+  type ActionBarItem,
+  type DropdownItem,
+} from '../../ui';
 import './git.css';
 
 export { badgeRef };
@@ -51,6 +69,12 @@ export function pageSize(v: unknown): number {
   return Math.min(1000, Math.max(50, n));
 }
 
+/** How long the graph's controls stay as its header narrows, against the
+ * pane's own (split 20, maximize 30, move 40): the branches shown longest,
+ * then remote branches; the stashes, find and refresh fold first (the find
+ * key and the empty space's menu reach them too). */
+export const GRAPH_PRIORITY = { branches: 48, remotes: 42, stashes: 15, find: 12, refresh: 10 } as const;
+
 /** The most refs the filter holds (the machine's log takes 100). */
 export const MAX_FILTER = 100;
 
@@ -59,10 +83,10 @@ export const filterKey = (m: string, repo: string) => `git.graphFilter:${m}:${re
 
 /** The branch filter's rows: local branches, each remote's branches under
  * its name, tags; values are the refs' full names. */
-export function filterItems(refs: readonly Ref[], remotes: readonly string[]): PickerItem[] {
-  const local: PickerItem[] = [];
-  const remote: PickerItem[] = [];
-  const tags: PickerItem[] = [];
+export function filterItems(refs: readonly Ref[], remotes: readonly string[]): DropdownItem[] {
+  const local: DropdownItem[] = [];
+  const remote: DropdownItem[] = [];
+  const tags: DropdownItem[] = [];
   for (const r of refs) {
     if (r.name.startsWith('refs/heads/'))
       local.push({ value: r.name, label: r.name.slice(11), icon: <GitBranch />, group: t('git.pick.branches') });
@@ -159,8 +183,10 @@ export function GraphPane({ m, view }: PaneViewProps) {
   // Drawn for a view 600 high until the list is measured.
   const scroll = useScrollView(600, ROW_H, 10);
   const rootRef = useRef<HTMLDivElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  // The find bar: shown, and a counter that puts the keyboard in its field.
+  const [finding, setFinding] = useState(false);
+  const [focusSeq, setFocusSeq] = useState(0);
   // The log follows the refs (HEAD, branches, tags, stashes), not the
   // working tree: the uncommitted row comes from the status.
   const version = st?.refs ?? 0;
@@ -202,37 +228,31 @@ export function GraphPane({ m, view }: PaneViewProps) {
   const hits = useMemo(() => (query ? rows.flatMap((r, i) => (matches(r, query) ? [i] : [])) : []), [rows, query]);
   const [hit, setHit] = useState(0);
 
+  /** Opens the find bar (the keyboard in its field), with seed found. */
+  const openFind = (seed?: string) => {
+    if (seed) {
+      setQuery(seed);
+      setHit(0);
+    }
+    setFinding(true);
+    setFocusSeq((n) => n + 1);
+  };
+  const step = (by: 1 | -1) => {
+    if (!finding || !query) return openFind();
+    if (hits.length) setHit((h) => (h + hits.length + by) % hits.length);
+  };
+  /** Closes it: the commits show undimmed, the keyboard goes to the list. */
+  const closeFind = () => {
+    setFinding(false);
+    setQuery('');
+    setHit(0);
+    listRef.current?.focus({ preventScroll: true });
+  };
   useFindTarget(paneFindKey(m, L.viewKey(view.id)), rootRef, {
-    open(seed?: string) {
-      if (seed) {
-        setQuery(seed);
-        setHit(0);
-      }
-      searchRef.current?.focus({ preventScroll: true });
-      searchRef.current?.select();
-    },
-    next() {
-      if (!query) {
-        searchRef.current?.focus({ preventScroll: true });
-        searchRef.current?.select();
-        return;
-      }
-      if (hits.length) setHit((h) => (h + 1) % hits.length);
-    },
-    previous() {
-      if (!query) {
-        searchRef.current?.focus({ preventScroll: true });
-        searchRef.current?.select();
-        return;
-      }
-      if (hits.length) setHit((h) => (h + hits.length - 1) % hits.length);
-    },
-    close() {
-      if (query) {
-        setQuery('');
-        setHit(0);
-      }
-    },
+    open: openFind,
+    next: () => step(1),
+    previous: () => step(-1),
+    close: closeFind,
   });
 
   // Layout: rows of ROW_H, the selected row's details under it.
@@ -438,7 +458,10 @@ export function GraphPane({ m, view }: PaneViewProps) {
     openMenu(e, stashEntries(s));
   };
 
-  const openStashesMenu = (e: React.MouseEvent<HTMLButtonElement>) => {
+  /** The stashes' menu (the header's Stashes): each with its actions and,
+   * when it is in the graph, Jump to Stash; with a filter that hides some,
+   * Show All Branches. */
+  const stashesEntries = (): MenuEntry[] => {
     const placedIndex = new Map<string, number>();
     rows.forEach((r, i) => {
       if (r.kind === 'stash') placedIndex.set(r.hash, i);
@@ -470,9 +493,13 @@ export function GraphPane({ m, view }: PaneViewProps) {
       };
     });
     if (filter.length > 0 && unplacedStashes.length > 0) {
-      entries.push('sep', { label: t('git.graph.showAllBranches'), run: () => setFilter([]) });
+      entries.push('sep', {
+        label: t('git.graph.showAllBranches'),
+        hint: t('git.graph.stashesFiltered', { shown: stashes.length - unplacedStashes.length, hidden: unplacedStashes.length }),
+        run: () => setFilter([]),
+      });
     }
-    openMenu(menuAnchorOf(e), entries);
+    return entries;
   };
 
   const click = (e: React.MouseEvent, r: Row) => {
@@ -484,11 +511,15 @@ export function GraphPane({ m, view }: PaneViewProps) {
     setSelected(selected === r.hash ? undefined : r.hash);
   };
 
-  return (
-    <div className="git-graph" ref={rootRef}>
-      <div className="git-graph-bar">
-        <GitBranch className="muted" />
-        <Picker
+  // ---- the pane's header (one row) ----
+  const headerItems: ActionBarItem[] = [
+    {
+      id: 'git.graph.branches',
+      kind: 'custom',
+      label: t('git.graph.branches'),
+      priority: GRAPH_PRIORITY.branches,
+      render: () => (
+        <Dropdown
           multiple
           className="git-graph-filter"
           aria-label={t('git.graph.branches')}
@@ -499,142 +530,128 @@ export function GraphPane({ m, view }: PaneViewProps) {
           value={filter}
           onChange={setFilter}
         />
-        <label className="small git-check">
-          <input type="checkbox" checked={remotes} onChange={(e) => setRemotes(e.target.checked)} /> {t('git.graph.showRemotes')}
-        </label>
-        {stashes.length > 0 && (
-          <button
-            type="button"
-            className={`git-graph-stashes${unplacedStashes.length > 0 ? ' filtered' : ''}`}
-            aria-haspopup="menu"
-            title={
-              unplacedStashes.length > 0
-                ? t('git.graph.stashesFiltered', { shown: stashes.length - unplacedStashes.length, hidden: unplacedStashes.length })
-                : t('git.graph.stashesTitle')
-            }
-            onClick={openStashesMenu}
-          >
-            <Archive />
-            <span>{stashes.length === 1 ? t('git.graph.stashOne') : t('git.graph.stashes', { n: stashes.length })}</span>
-          </button>
-        )}
-        <span className="spacer" />
-        <span className="git-search">
-          <Search />
-          <input
-            ref={searchRef}
-            value={query}
-            placeholder={t('git.graph.search')}
-            aria-label={t('git.graph.search')}
-            onChange={(e) => (setQuery(e.target.value), setHit(0))}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && hits.length) setHit((h) => (h + (e.shiftKey ? hits.length - 1 : 1)) % hits.length);
-              if (e.key === 'Escape') setQuery('');
-            }}
-          />
-          {query && (
-            <>
-              <span className="muted small">{hits.length ? `${Math.min(hit, hits.length - 1) + 1}/${hits.length}` : '0'}</span>
-              <button
-                className="icon"
-                title={t('git.graph.previousMatch')}
-                aria-label={t('git.graph.previousMatch')}
-                onClick={() => hits.length && setHit((h) => (h + hits.length - 1) % hits.length)}
-              >
-                <ChevronUp />
-              </button>
-              <button
-                className="icon"
-                title={t('git.graph.nextMatch')}
-                aria-label={t('git.graph.nextMatch')}
-                onClick={() => hits.length && setHit((h) => (h + 1) % hits.length)}
-              >
-                <ChevronDown />
-              </button>
-            </>
-          )}
-        </span>
-        <button
-          className="icon"
-          title={t('git.refresh')}
-          aria-label={t('git.refresh')}
-          onClick={() => void changed(m, repo, { all: true })}
-        >
-          <RefreshCw />
-        </button>
-      </div>
+      ),
+    },
+    {
+      id: 'git.graph.remotes',
+      kind: 'text',
+      label: t('git.graph.showRemotes'),
+      pressed: remotes,
+      priority: GRAPH_PRIORITY.remotes,
+      onPress: () => setRemotes(!remotes),
+    },
+  ];
+  if (stashes.length > 0) {
+    headerItems.push({
+      id: 'git.graph.stashes',
+      kind: 'text',
+      icon: Archive,
+      label: stashes.length === 1 ? t('git.graph.stashOne') : t('git.graph.stashes', { n: stashes.length }),
+      priority: GRAPH_PRIORITY.stashes,
+      menu: stashesEntries,
+    });
+  }
+  headerItems.push(
+    {
+      id: 'git.graph.find',
+      label: t('git.graph.search'),
+      icon: Search,
+      command: 'find.open',
+      priority: GRAPH_PRIORITY.find,
+      onPress: () => openFind(),
+    },
+    {
+      id: 'git.refresh',
+      label: t('git.refresh'),
+      icon: RefreshCw,
+      priority: GRAPH_PRIORITY.refresh,
+      onPress: () => void changed(m, repo, { all: true }),
+    },
+  );
+  const shownHit = hits.length ? Math.min(hit, hits.length - 1) : undefined;
+
+  return (
+    <div className="git-graph" ref={rootRef}>
+      <PaneHeaderActions config={{ actions: headerItems }} label={t('pane.actions')} />
       {error && <ErrorState onRetry={() => void changed(m, repo, { all: true })}>{error}</ErrorState>}
       {!loaded && !error && <LoadingState>{t('git.loading')}</LoadingState>}
       {loaded && !rows.length && <EmptyState>{t('git.noCommits')}</EmptyState>}
-      <div className="git-graph-list" ref={setList} onScroll={scroll.onScroll}>
+      <div className="git-graph-list" ref={setList} tabIndex={-1} onScroll={scroll.onScroll}>
         <div style={{ height: total, position: 'relative' }}>
           {visible.map((i) => {
             const r = rows[i];
-            const dim = !!query && !matches(r, query);
+            const dim = finding && !!query && !matches(r, query);
             const sel = r.hash === selected || r.hash === compare;
             const kind = r.kind === 'uncommitted' ? 'uncommitted' : r.kind === 'stash' ? 'stash' : r.hash === head ? 'head' : 'commit';
             const allBadges = r.kind === 'commit' ? (badges.get(r.hash) ?? []) : [];
             const { visible: visibleBadges, overflow: overflowBadges } = splitBadges(allBadges, GRAPH_MAX_BADGES);
             return [
-              <div
+              <Tooltip
                 key={r.hash}
-                className={`git-graph-row${sel ? ' sel' : ''}${dim ? ' dim' : ''}${hits[hit] === i && query ? ' hit' : ''}`}
-                style={{ top: top(i), height: ROW_H }}
-                onClick={(e) => click(e, r)}
-                title={
+                content={
                   r.kind === 'commit' && selected && selected !== r.hash && selected !== UNCOMMITTED
                     ? t('git.graph.compareHint', { key: isMac ? '⌘' : 'Ctrl' })
                     : undefined
                 }
-                onContextMenu={(e) =>
-                  r.kind === 'commit' ? commitMenu(e, r.c) : r.kind === 'stash' ? stashMenu(e, r.s) : uncommittedMenu(e, r.files)
-                }
               >
-                <span className="git-graph-lanes" style={{ width: graphW }}>
-                  <GraphCell row={graph.rows[i]} width={graph.width} height={ROW_H} lane={LANE_W} kind={kind} />
-                </span>
-                <span className="git-graph-desc ellipsis">
-                  {r.kind === 'commit' &&
-                    visibleBadges.map((b) => (
-                      <RefBadge
-                        key={b.kind + b.name}
-                        b={b}
-                        color={laneColor(graph.rows[i].color)}
-                        onContextMenu={(e) => badgeMenu(e, b)}
-                        onDoubleClick={(e) => (e.stopPropagation(), b.kind === 'branch' && !viewOnly && run('checkout', { name: b.name }))}
-                        hint={b.kind === 'branch' && !b.current && !viewOnly ? t('git.graph.checkoutHint') : undefined}
-                      />
-                    ))}
-                  {overflowBadges.length > 0 && (
-                    <button
-                      type="button"
-                      className="git-ref-more"
-                      aria-label={t('git.refs.more', { n: allBadges.length })}
-                      aria-haspopup="menu"
-                      title={t('git.refs.moreTitle', { n: overflowBadges.length, refs: badgeSummary(overflowBadges) })}
-                      onClick={(e) => openRefOverflow(e, allBadges)}
-                      onContextMenu={(e) => openRefOverflow(e, allBadges)}
-                    >
-                      +{overflowBadges.length}
-                    </button>
-                  )}
-                  {r.kind === 'stash' && (
-                    <RefBadge b={{ kind: 'stash', name: `stash@{${r.s.index}}` }} color={laneColor(graph.rows[i].color)} />
-                  )}
-                  <span className={r.kind === 'uncommitted' ? 'muted' : ''}>
-                    {r.kind === 'commit'
-                      ? r.c.subject
-                      : r.kind === 'stash'
-                        ? r.s.message
-                        : t('git.graph.uncommitted', { n: r.files.length })}
+                <div
+                  className={`git-graph-row${sel ? ' sel' : ''}${dim ? ' dim' : ''}${shownHit !== undefined && hits[shownHit] === i ? ' hit' : ''}`}
+                  style={{ top: top(i), height: ROW_H }}
+                  onClick={(e) => click(e, r)}
+                  onContextMenu={(e) =>
+                    r.kind === 'commit' ? commitMenu(e, r.c) : r.kind === 'stash' ? stashMenu(e, r.s) : uncommittedMenu(e, r.files)
+                  }
+                >
+                  <span className="git-graph-lanes" style={{ width: graphW }}>
+                    <GraphCell row={graph.rows[i]} width={graph.width} height={ROW_H} lane={LANE_W} kind={kind} />
                   </span>
-                </span>
-                <span className="git-graph-date muted">
-                  {r.kind === 'commit' ? fmtDate(r.c.date) : r.kind === 'stash' ? fmtDate(r.s.date) : ''}
-                </span>
-                <span className="git-graph-author ellipsis muted">{r.kind === 'commit' ? r.c.author : ''}</span>
-                <span className="git-graph-hash muted">{r.kind === 'uncommitted' ? '' : short(r.hash)}</span>
-              </div>,
+                  <span className="git-graph-desc ellipsis">
+                    {r.kind === 'commit' &&
+                      visibleBadges.map((b) => (
+                        <RefBadge
+                          key={b.kind + b.name}
+                          b={b}
+                          color={laneColor(graph.rows[i].color)}
+                          onContextMenu={(e) => badgeMenu(e, b)}
+                          onDoubleClick={(e) => (
+                            e.stopPropagation(),
+                            b.kind === 'branch' && !viewOnly && run('checkout', { name: b.name })
+                          )}
+                          hint={b.kind === 'branch' && !b.current && !viewOnly ? t('git.graph.checkoutHint') : undefined}
+                        />
+                      ))}
+                    {overflowBadges.length > 0 && (
+                      <Tooltip content={t('git.refs.moreTitle', { n: overflowBadges.length, refs: badgeSummary(overflowBadges) })}>
+                        <button
+                          type="button"
+                          className="git-ref-more"
+                          aria-label={t('git.refs.more', { n: allBadges.length })}
+                          aria-haspopup="menu"
+                          onClick={(e) => openRefOverflow(e, allBadges)}
+                          onContextMenu={(e) => openRefOverflow(e, allBadges)}
+                        >
+                          +{overflowBadges.length}
+                        </button>
+                      </Tooltip>
+                    )}
+                    {r.kind === 'stash' && (
+                      <RefBadge b={{ kind: 'stash', name: `stash@{${r.s.index}}` }} color={laneColor(graph.rows[i].color)} />
+                    )}
+                    <span className={r.kind === 'uncommitted' ? 'muted' : ''}>
+                      {r.kind === 'commit'
+                        ? r.c.subject
+                        : r.kind === 'stash'
+                          ? r.s.message
+                          : t('git.graph.uncommitted', { n: r.files.length })}
+                    </span>
+                  </span>
+                  <span className="git-graph-date muted">
+                    {r.kind === 'commit' ? fmtDate(r.c.date) : r.kind === 'stash' ? fmtDate(r.s.date) : ''}
+                  </span>
+                  <span className="git-graph-author ellipsis muted">{r.kind === 'commit' ? r.c.author : ''}</span>
+                  <span className="git-graph-hash muted">{r.kind === 'uncommitted' ? '' : short(r.hash)}</span>
+                </div>
+              </Tooltip>,
               i === selIndex ? (
                 <div key={'detail'} className="git-graph-detail" style={{ top: top(i) + ROW_H, height: DETAIL_H }}>
                   <span className="git-graph-lanes" style={{ width: graphW }}>
@@ -655,6 +672,24 @@ export function GraphPane({ m, view }: PaneViewProps) {
         </div>
         {loadingMore && <LoadingState>{t('git.loading')}</LoadingState>}
       </div>
+      <PaneFindBar
+        open={finding}
+        query={query}
+        onQueryChange={(q) => {
+          setQuery(q);
+          setHit(0);
+        }}
+        total={hits.length}
+        selected={shownHit}
+        focusSeq={focusSeq}
+        label={t('git.graph.search')}
+        placeholder={t('git.graph.search')}
+        previousLabel={t('git.graph.previousMatch')}
+        nextLabel={t('git.graph.nextMatch')}
+        onPrevious={() => step(-1)}
+        onNext={() => step(1)}
+        onClose={closeFind}
+      />
     </div>
   );
 }

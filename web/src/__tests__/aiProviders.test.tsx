@@ -23,6 +23,7 @@ import { isItem, useMenu } from '../contextMenu';
 import { useDialog } from '../dialog';
 import { useStore } from '../state/store';
 import { settle } from './fakeTerms';
+import { tooltipText } from './tooltipText';
 
 let host: HTMLDivElement;
 let root: Root;
@@ -128,19 +129,46 @@ const flush = async () => {
 };
 
 describe('ModelChecklist', () => {
-  it('takes a range of boxes with Shift, from the last one clicked, on or off as the box clicked', async () => {
+  const row = (id: string) => host.querySelector<HTMLElement>(`[role=row][data-sel-id="${CSS.escape(id)}"]`)!;
+  const rows = () => Array.from(host.querySelectorAll<HTMLElement>('[data-model-checklist] [role=row][data-sel-id]'));
+  const checkedIds = () =>
+    rows()
+      .filter((r) => r.getAttribute('aria-selected') === 'true')
+      .map((r) => r.getAttribute('data-sel-id'));
+  const shiftClick = (el: HTMLElement) => el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true }));
+
+  it('is a list always in the selection mode: a row checks, the bar has Select All with its name and no Done', async () => {
+    const onChange = vi.fn();
+    const models = ['a', 'b', 'c'].map((id) => ({ id }));
+    await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['a'], onChange })));
+    expect(host.querySelector('[data-model-checklist] [data-collection="list"][data-selecting]')).not.toBeNull();
+    expect(host.querySelectorAll('[data-model-checklist] [data-check]').length).toBe(3);
+    const bar = host.querySelector('[data-model-checklist] .ui-selection-bar')!;
+    expect(bar.textContent).toContain(t('ui.selection.all'));
+    expect(bar.querySelector('[data-selection-done]')).toBeNull();
+    expect(checkedIds()).toEqual(['a']);
+    // Select All names every model; unticked, the last one is kept.
+    await act(async () => bar.querySelector<HTMLInputElement>('[data-select-all]')!.click());
+    expect(onChange).toHaveBeenLastCalledWith(['a', 'b', 'c']);
+    await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['a', 'b', 'c'], onChange })));
+    const calls = onChange.mock.calls.length;
+    await act(async () => host.querySelector<HTMLInputElement>('[data-select-all]')!.click());
+    expect(onChange.mock.calls.length).toBe(calls);
+    expect(host.textContent).toContain(t('aiProviders.models.keepOne'));
+  });
+
+  it('takes a range of rows with Shift, from the last one clicked, on or off as the row clicked', async () => {
     const onChange = vi.fn();
     const models = ['a', 'b', 'c', 'd', 'e'].map((id) => ({ id }));
     await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['a'], onChange })));
-    const box = (id: string) => host.querySelector<HTMLInputElement>(`[data-model="${id}"] input[type=checkbox]`)!;
-    await act(async () => box('b').click());
+    await act(async () => row('b').click());
     expect(onChange).toHaveBeenLastCalledWith(['a', 'b']);
     await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['a', 'b'], onChange })));
-    await act(async () => void box('d').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true })));
+    await act(async () => void shiftClick(row('d')));
     expect(onChange).toHaveBeenLastCalledWith(['a', 'b', 'c', 'd']);
     // Unticking with Shift takes the range out.
     await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['a', 'b', 'c', 'd'], onChange })));
-    await act(async () => void box('b').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, shiftKey: true })));
+    await act(async () => void shiftClick(row('b')));
     expect(onChange).toHaveBeenLastCalledWith(['a']);
   });
 
@@ -148,25 +176,65 @@ describe('ModelChecklist', () => {
     const onChange = vi.fn();
     const models = [{ id: 'a' }, { id: 'b' }];
     await act(async () => root.render(createElement(ModelChecklist, { models, visible: [], onChange })));
-    const boxes = () => Array.from(host.querySelectorAll<HTMLInputElement>('input[type=checkbox]'));
     const follow = () => host.querySelector<HTMLButtonElement>('.model-checklist-follow [role=switch]')!;
-    expect(boxes().every((b) => b.checked)).toBe(true);
+    expect(checkedIds()).toEqual(['a', 'b']);
     expect(follow().getAttribute('aria-checked')).toBe('true');
-    await act(async () => boxes()[0]!.click());
+    await act(async () => row('a').click());
     expect(onChange).toHaveBeenLastCalledWith(['b']);
     await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['b'], onChange })));
     expect(follow().getAttribute('aria-checked')).toBe('false');
-    // Hiding the last one is refused on the spot: the boxes stay as saved.
+    // Hiding the last one is refused on the spot: the rows stay as saved.
     const calls = onChange.mock.calls.length;
-    await act(async () => boxes()[1]!.click());
+    await act(async () => row('b').click());
     expect(host.textContent).toContain(t('aiProviders.models.keepOne'));
     expect(onChange.mock.calls.length).toBe(calls);
-    expect(boxes().map((b) => b.checked)).toEqual([false, true]);
+    expect(checkedIds()).toEqual(['b']);
     // Checking every model names them: later ones stay hidden until the switch says otherwise.
-    await act(async () => boxes()[0]!.click());
+    await act(async () => row('a').click());
     expect(onChange).toHaveBeenLastCalledWith(['a', 'b']);
     await act(async () => follow().click());
     expect(onChange).toHaveBeenLastCalledWith([]);
+  });
+
+  it('keeps the boxes of the models a filter hides: Select All takes the shown ones', async () => {
+    const onChange = vi.fn();
+    const models = ['gpt-5', 'gpt-5-mini', 'o3', 'o4-mini', 'claude-x', 'claude-y', 'claude-z'].map((id) => ({ id }));
+    await act(async () => root.render(createElement(ModelChecklist, { models, visible: ['o3'], onChange })));
+    const filter = host.querySelector<HTMLInputElement>('.model-checklist-filter')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(filter, 'claude');
+      filter.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(rows().map((r) => r.getAttribute('data-sel-id'))).toEqual(['claude-x', 'claude-y', 'claude-z']);
+    // Filtering alone changes nothing.
+    expect(onChange).not.toHaveBeenCalled();
+    await act(async () => host.querySelector<HTMLInputElement>('[data-select-all]')!.click());
+    expect(onChange).toHaveBeenLastCalledWith(['o3', 'claude-x', 'claude-y', 'claude-z']);
+  });
+
+  it('says why a viewer cannot change it, and removes a model added by hand from its row', async () => {
+    const onChange = vi.fn();
+    const onRemoveManual = vi.fn();
+    const models = [{ id: 'a' }, { id: 'mine' }];
+    await act(async () =>
+      root.render(
+        createElement(ModelChecklist, { models, visible: [], manual: ['mine'], onChange, onRemoveManual, disabledReason: 'viewOnly' }),
+      ),
+    );
+    await act(async () => row('a').click());
+    expect(onChange).not.toHaveBeenCalled();
+    expect(host.textContent).toContain(t('ui.disabled.viewOnly'));
+    // A viewer has no Remove nor Add.
+    expect(host.querySelector('[data-remove-model]')).toBeNull();
+    expect(host.querySelector('.model-checklist-add')).toBeNull();
+    await act(async () => root.render(createElement(ModelChecklist, { models, visible: [], manual: ['mine'], onChange, onRemoveManual })));
+    expect(row('a').querySelector('[data-remove-model]')).toBeNull();
+    const remove = row('mine').querySelector<HTMLButtonElement>('[data-remove-model]')!;
+    expect(remove.getAttribute('aria-label')).toBe(t('aiProviders.models.removeManual'));
+    await act(async () => remove.click());
+    expect(onRemoveManual).toHaveBeenCalledWith('mine');
+    // Its click is the button's, not the row's.
+    expect(onChange).not.toHaveBeenCalled();
   });
 });
 
@@ -370,6 +438,74 @@ describe('AiPage', () => {
     await flush();
     expect(reads()).toBe(2);
     expect(boxes().length).toBeGreaterThan(0);
+  });
+
+  it('adds an endpoint in place: its fields as rows, Add saying what is missing, then the provider’s page', async () => {
+    await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 0, section: () => null })));
+    await flush();
+    const add = Array.from(host.querySelectorAll('button')).find((b) => b.textContent?.includes(t('aiProviders.add')))!;
+    await act(async () => add.click());
+    const item = (useMenu.getState().menu?.entries ?? []).filter(isItem).find((i) => i.label === t('aiProviders.type.openai-compatible'))!;
+    expect(item).toBeTruthy();
+    await act(async () => item.run!());
+    await flush();
+    const form = host.querySelector<HTMLFormElement>('.ai-provider-form')!;
+    // Each field a settings row: its name on the left, its field on the right.
+    const fields = Array.from(form.querySelectorAll('.setting.ai-provider-field'));
+    expect(fields.map((f) => f.querySelector('.setting-title')?.textContent)).toEqual([
+      t('aiProviders.field.name'),
+      t('aiProviders.field.baseUrl'),
+      t('aiProviders.field.apiKey'),
+      t('aiProviders.field.fim'),
+    ]);
+    expect(fields.every((f) => f.querySelector('.setting-end input, .setting-end .picker-button'))).toBe(true);
+    // A compatible endpoint needs its address: Add says so and does nothing.
+    const submit = form.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    expect(submit.getAttribute('aria-disabled')).toBe('true');
+    expect(tooltipText(submit)).toContain(t('ui.form.fill', { field: t('aiProviders.field.baseUrl') }));
+    await act(async () => submit.click());
+    expect(calls.some((c) => c.method === 'POST')).toBe(false);
+    const set = (el: HTMLInputElement, v: string) => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, v);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    await act(async () => {
+      set(form.querySelector<HTMLInputElement>(`input[aria-label="${t('aiProviders.field.name')}"]`)!, 'Local LLM');
+      set(form.querySelector<HTMLInputElement>(`input[aria-label="${t('aiProviders.field.baseUrl')}"]`)!, 'http://localhost:11434/v1');
+    });
+    expect(submit.getAttribute('aria-disabled')).toBeNull();
+    await act(async () => form.requestSubmit());
+    await flush();
+    expect(calls.find((c) => c.method === 'POST')).toMatchObject({
+      body: { type: 'openai-compatible', name: 'Local LLM', baseUrl: 'http://localhost:11434/v1' },
+    });
+    // Added, its own page opens.
+    expect(host.querySelector('[data-provider-page="local-llm"]')).not.toBeNull();
+  });
+
+  it('says why an operator cannot change an endpoint and a viewer cannot change anything', async () => {
+    useSettings.setState({ level: 'operate' });
+    useStore.getState().openSettings({ page: 'aiproviders', row: 'provider:work' });
+    await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 0, section: () => null })));
+    await flush();
+    const name = host.querySelector<HTMLInputElement>(`[data-provider-endpoint] input[aria-label="${t('aiProviders.field.name')}"]`)!;
+    expect(name.readOnly).toBe(true);
+    expect(name.getAttribute('aria-disabled')).toBe('true');
+    expect(tooltipText(name)).toContain(t('ui.disabled.noPermission'));
+    // No Test Connection, no key's buttons: those are an administrator's.
+    expect(Array.from(host.querySelectorAll('button')).some((b) => b.textContent?.includes(t('aiProviders.test')))).toBe(false);
+    // An operator still turns it on and off and chooses its models.
+    expect(host.querySelector<HTMLButtonElement>('[data-provider-enabled] [role=switch]')!.disabled).toBe(false);
+    await act(async () => root.render(createElement(AiPage, { viewOnly: true, visit: 0, section: () => null })));
+    await flush();
+    expect(
+      tooltipText(host.querySelector<HTMLInputElement>(`[data-provider-endpoint] input[aria-label="${t('aiProviders.field.name')}"]`)!),
+    ).toContain(t('ui.disabled.viewOnly'));
+    expect(host.querySelector<HTMLButtonElement>('[data-provider-enabled] [role=switch]')!.disabled).toBe(true);
+    const models = host.querySelector<HTMLElement>('[data-provider-models] [role=row][data-sel-id]')!;
+    await act(async () => models.click());
+    expect(calls.some((c) => c.method === 'PATCH')).toBe(false);
+    expect(host.querySelector('[data-provider-models]')!.textContent).toContain(t('ui.disabled.viewOnly'));
   });
 
   it('reads the list again when the hub says it changed', async () => {

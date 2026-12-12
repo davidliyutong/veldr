@@ -1,54 +1,110 @@
-/* The uploads and downloads panels (Transfers.tsx, Downloads.tsx), above
-   the status bar; their progress bars are styles/controls.css's .transfer-bar. */
-.transfers-panel {
-  width: min(420px, calc(100vw - 32px));
-  max-width: none;
-  max-height: 60vh;
-  padding: 0 0 4px;
-  white-space: normal;
+/* The transfers in the status bar (Status.tsx): its item, and the popover
+   listing every transfer, the running ones drawn by the kit's TaskProgress. */
+.transfers-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--ctl-sm);
+  min-height: 0;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
 }
-.transfers-head {
-  position: sticky;
-  top: 0;
-  z-index: 1;
+.transfers-status .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+}
+.transfers-status:hover,
+.transfers-status[aria-expanded='true'] {
+  color: var(--fg);
+  background: var(--bg-3);
+}
+.transfers-status[data-tone='error'] {
+  color: var(--error);
+}
+.transfers-status[data-tone='done'] {
+  color: var(--done);
+}
+.transfers-status-dim {
+  color: var(--fg-mute);
+}
+.transfers-status-failed {
+  color: var(--error);
+}
+.ui-popover.transfers-popover {
+  width: min(400px, calc(100vw - 16px));
+  padding: 0;
+}
+.transfers {
   display: flex;
+  flex-direction: column;
+  max-height: min(60vh, 480px);
+  min-height: 0;
+}
+/* Its head: the title, Cancel All while several run, Clear Finished. One
+   line: the title gives way. */
+.transfers-head {
+  display: flex;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
-  padding: 8px 10px;
-  background: var(--bg-2);
+  flex: none;
+  min-height: var(--ds-size-toolbar);
+  padding: 0 6px 0 10px;
   border-bottom: 1px solid var(--line);
 }
 .transfers-title {
-  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-/* The transfers, each a row (.transfer) the arrows move between. */
+.transfers-head > button {
+  flex: none;
+  white-space: nowrap;
+}
 .transfers-rows {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.transfers-rows .ui-collection-row {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+/* A running transfer: its direction, then its task's progress across the row. */
+.transfer-running {
   display: flex;
-  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
 }
-.transfer-item:focus-visible > .transfer {
-  background: var(--bg-3);
+.transfer-running > .ui-task {
+  flex: 1;
+  min-width: 0;
 }
-.transfer-name {
-  color: var(--fg);
+.transfer-item {
+  flex: 1;
+  min-width: 0;
 }
-.transfers-empty,
-.transfers-section {
-  padding: 8px 10px 2px;
-}
+/* A finished one: how it ended, its name, where, and its outcome. */
 .transfer {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  padding: 6px 6px 6px 10px;
-}
-.transfer:hover {
-  background: var(--bg-3);
+  min-width: 0;
 }
 .transfer-icon {
   flex: none;
-  width: 1rem;
-  height: 1rem;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
   margin-top: 2px;
   color: var(--accent);
 }
@@ -58,8 +114,7 @@
 .transfer.failed .transfer-icon {
   color: var(--error);
 }
-.transfer.cancelled .transfer-icon,
-.transfer.queued .transfer-icon {
+.transfer.cancelled .transfer-icon {
   color: var(--fg-dim);
 }
 .transfer-body {
@@ -69,40 +124,27 @@
   flex-direction: column;
   gap: 2px;
 }
+.transfer-name {
+  color: var(--fg);
+}
+.transfer-where {
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
 .transfer-detail {
   display: flex;
   gap: 8px;
+  min-width: 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
   font-variant-numeric: tabular-nums;
 }
-.transfer-detail .ellipsis {
+.transfer-detail.error {
+  color: var(--error);
+}
+.transfer-detail-text {
   flex: 1;
 }
 .transfer-when {
   flex: none;
-  color: var(--fg-dim);
-}
-.transfer-actions {
-  flex: none;
-  display: flex;
-}
-.transfer-actions .icon {
-  min-width: var(--ctl-sm);
-  height: var(--ctl-sm);
-}
-.transfer-actions .icon .lucide {
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-}
-.transfer.finishing .transfer-bar > div {
-  animation: transfer-pulse 1.2s ease-in-out infinite;
-}
-@keyframes transfer-pulse {
-  50% {
-    opacity: 0.45;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .transfer.finishing .transfer-bar > div {
-    animation: none;
-  }
 }

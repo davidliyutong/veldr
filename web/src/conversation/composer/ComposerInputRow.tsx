@@ -2,13 +2,16 @@
 import type { ClipboardEvent, ComponentType, KeyboardEvent, RefObject } from 'react';
 import { ArrowUp, FastForward, ListPlus, Square, Zap } from 'lucide-react';
 import { t } from '../../i18n';
+import { disabledTriggerProps, type DisabledReason } from '../../ui/disabled';
 import { Spinner } from '../../ui/Spinner';
+import { Tooltip } from '../../ui/Tooltip';
 import { Markdown } from '../../markdown/Markdown';
 import { selectScope } from '../../selectionScope';
 import { markComposerDictationActive, type ComposerSpeechProps } from '../aiHooks';
 import { IMAGE_TYPES } from '../attach';
 import type { Delivery } from '../source';
 import { PlusMenu } from './ModeControls';
+import { optionId } from '../../ui/OptionList';
 
 export function ComposerInputRow({
   agent,
@@ -23,7 +26,7 @@ export function ComposerInputRow({
   canSteer,
   canImages,
   canBrowseFiles,
-  canSend,
+  sendDisabledReason,
   queues,
   showSteerAction,
   canSteerNow,
@@ -70,7 +73,8 @@ export function ComposerInputRow({
   canSteer: boolean;
   canImages: boolean;
   canBrowseFiles: boolean;
-  canSend: boolean;
+  /** Why Send cannot act now (empty, view only, sending, …): its hint. */
+  sendDisabledReason?: DisabledReason;
   queues: boolean;
   showSteerAction: boolean;
   canSteerNow: boolean;
@@ -152,8 +156,8 @@ export function ComposerInputRow({
           aria-label={label ?? t('conversation.composer.label', { agent })}
           aria-keyshortcuts="Enter"
           aria-autocomplete="list"
-          aria-controls={menuOpen ? listId : undefined}
-          aria-activedescendant={menuOpen ? `${listId}-${shown}` : undefined}
+          aria-controls={menuOpen ? `${listId}-list` : undefined}
+          aria-activedescendant={menuOpen ? optionId(listId, shown) : undefined}
           placeholder={
             viewOnly
               ? t('conversation.composer.viewOnly')
@@ -190,7 +194,7 @@ export function ComposerInputRow({
           canImages={canImages}
           preview={preview}
           modLabel={modLabel}
-          disabled={viewOnly || pending}
+          disabledReason={viewOnly ? 'viewOnly' : pending ? 'running' : undefined}
           onPickFiles={onPickFiles}
           onPickImages={() => pickerRef.current?.click()}
           onTogglePreview={onTogglePreview}
@@ -225,42 +229,40 @@ export function ComposerInputRow({
           />
         )}
         {working && !viewOnly && (
-          <button
-            type="button"
-            className="sm conv-stop"
-            title={t('conversation.stopHint', { agent })}
-            aria-label={t('conversation.stop')}
-            aria-keyshortcuts="Escape"
-            onClick={onStop}
-          >
-            <Square aria-hidden />
-            <span className="conv-action-label">{t('conversation.stop')}</span>
-          </button>
+          <Tooltip content={t('conversation.stopHint', { agent })}>
+            <button type="button" className="sm conv-stop" aria-label={t('conversation.stop')} aria-keyshortcuts="Escape" onClick={onStop}>
+              <Square aria-hidden />
+              <span className="conv-action-label">{t('conversation.stop')}</span>
+            </button>
+          </Tooltip>
         )}
         {showSteerAction && (
+          <Tooltip content={t(canSteer ? 'conversation.steerHint' : 'conversation.interruptSendHint', { key: `${modLabel}+Enter` })}>
+            <button
+              type="button"
+              className="ghost sm conv-steer"
+              data-delivery={canSteer ? 'steer' : 'interrupt'}
+              aria-label={t(canSteer ? 'conversation.steer' : 'conversation.interruptSend')}
+              disabled={!canSteerNow}
+              onClick={() => onSend(canSteer ? 'steer' : 'interrupt')}
+            >
+              {canSteer ? <Zap aria-hidden /> : <FastForward aria-hidden />}
+              <span className="conv-action-label">{t(canSteer ? 'conversation.steer' : 'conversation.interruptSend')}</span>
+            </button>
+          </Tooltip>
+        )}
+        <Tooltip content={queues ? t('conversation.queueHint', { agent }) : t('conversation.sendHint')} disabledReason={sendDisabledReason}>
           <button
             type="button"
-            className="ghost sm conv-steer"
-            data-delivery={canSteer ? 'steer' : 'interrupt'}
-            title={t(canSteer ? 'conversation.steerHint' : 'conversation.interruptSendHint', { key: `${modLabel}+Enter` })}
-            aria-label={t(canSteer ? 'conversation.steer' : 'conversation.interruptSend')}
-            disabled={!canSteerNow}
-            onClick={() => onSend(canSteer ? 'steer' : 'interrupt')}
+            className="primary conv-send"
+            aria-label={queues ? t('conversation.queue') : t('conversation.send')}
+            aria-busy={pending || undefined}
+            onClick={() => onSend()}
+            {...disabledTriggerProps(sendDisabledReason)}
           >
-            {canSteer ? <Zap aria-hidden /> : <FastForward aria-hidden />}
-            <span className="conv-action-label">{t(canSteer ? 'conversation.steer' : 'conversation.interruptSend')}</span>
+            {pending ? <Spinner /> : queues ? <ListPlus aria-hidden /> : <ArrowUp aria-hidden />}
           </button>
-        )}
-        <button
-          type="button"
-          className="primary conv-send"
-          aria-label={queues ? t('conversation.queue') : t('conversation.send')}
-          title={queues ? t('conversation.queueHint', { agent }) : t('conversation.sendHint')}
-          disabled={!canSend}
-          onClick={() => onSend()}
-        >
-          {pending ? <Spinner /> : queues ? <ListPlus aria-hidden /> : <ArrowUp aria-hidden />}
-        </button>
+        </Tooltip>
       </div>
     </div>
   );

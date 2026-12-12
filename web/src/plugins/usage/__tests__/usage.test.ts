@@ -18,7 +18,9 @@ import { useSettings } from '../../../settings';
 import type { MachineState } from '../../../lib/machine';
 import { flushMicrotasks } from '../../../__tests__/fixtures';
 import { inPanel } from '../../../__tests__/inPanel';
+import { tooltipText } from '../../../__tests__/tooltipText';
 import { groupWindows, UsagePanel } from '../UsagePanel';
+import { DeepseekKey } from '../DeepseekKey';
 import { formatStatusBarLabel, UsageStatusItem } from '../StatusItem';
 import {
   COLLAPSED_ACCOUNTS_KEY,
@@ -434,9 +436,17 @@ describe('usage panel and status item', () => {
     expect(calls).toContain('GET /api/p/usage?watch=1');
     // The overview, Claude and Codex (in the services' order), and Claude
     // from its spend.
-    const tiles = [...host.querySelectorAll<HTMLButtonElement>('.usage-tile')];
-    expect(tiles.map((b) => b.dataset.provider ?? 'overview')).toEqual(['overview', 'claude', 'codex']);
+    // The services are tiles, the panel's tabs, in place of the header's
+    // tab row: each its name and a bar of what is left of its tightest
+    // window, which its tooltip says.
+    expect(host.querySelector('.ui-panel-tabs')).toBeNull();
+    const tiles = [...host.querySelectorAll<HTMLButtonElement>('.usage-tiles [role="tab"]')];
+    expect(tiles.map((b) => b.dataset.value)).toEqual(['overview', 'claude', 'codex']);
+    expect(tiles.map((b) => b.textContent)).toEqual([t('usage.overview'), 'Claude', 'Codex']);
+    expect(tiles.map((b) => b.getAttribute('aria-selected'))).toEqual(['true', 'false', 'false']);
     expect(tiles[1].querySelector<HTMLElement>('.usage-tile-meter i')!.style.width).toBe('10%');
+    expect(tiles[1].style.getPropertyValue('--brand')).toBe('var(--usage-claude)');
+    expect(tooltipText(tiles[1])).toContain(t('usage.pctLeft', { pct: 10 }));
     const rows = [...host.querySelectorAll<HTMLElement>('.usage-row')];
     expect(rows.map((c) => c.dataset.account)).toEqual(['claude:b', 'codex:a']);
     expect(rows[0].classList.contains('level-warn')).toBe(true);
@@ -454,7 +464,7 @@ describe('usage panel and status item', () => {
     await act(async () => left.click());
     expect(card.querySelector('.usage-pct')!.textContent).toBe('10% left');
     // Refresh asks the hub.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-action="refresh"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-action="usage.refresh"]')!.click());
     expect(calls).toContain('POST /api/p/usage/refresh');
     // A wallet in another currency says which.
     await act(async () =>
@@ -495,21 +505,69 @@ describe('usage panel and status item', () => {
       },
     });
     await act(async () => root.render(inPanel(UsagePanel)));
-    const tiles = [...host.querySelectorAll<HTMLButtonElement>('.usage-tile')];
-    expect(tiles.map((b) => b.dataset.provider ?? 'overview')).toEqual(['overview', 'claude', 'opencode']);
+    const tiles = [...host.querySelectorAll<HTMLButtonElement>('.usage-tiles [role="tab"]')];
+    expect(tiles.map((b) => b.dataset.value)).toEqual(['overview', 'claude', 'opencode']);
     // A log the machine could not read says so, with why.
     const errors = [...host.querySelectorAll('.callout.error')].map((e) => e.textContent);
     expect(errors).toEqual(['local: could not read OpenCode (too_large); its spend is as last read.']);
     const tile = tiles[2];
     expect(tile.textContent).toBe('OpenCode');
-    expect(tile.style.getPropertyValue('--brand')).toBe('var(--usage-opencode)');
     expect(tile.querySelector('.ai-logo svg')).not.toBeNull();
+    // No window of its own: an empty bar, its tooltip its name alone.
     expect(tile.querySelector('.usage-tile-meter i')).toBeNull();
+    expect(tooltipText(tile)).toBe('OpenCode');
     await act(async () => tile.click());
+    expect(tile.getAttribute('aria-selected')).toBe('true');
+    expect(tile.classList.contains('on')).toBe(true);
+    expect(host.querySelector('[role="tabpanel"]')!.getAttribute('aria-labelledby')).toBe(tile.id);
     expect(host.querySelector('.usage-card[data-account]')).toBeNull();
     const spend = host.querySelector<HTMLElement>('.usage-spend')!;
     expect(spend.textContent).toContain('$0.25');
     expect(spend.textContent).toContain('deepseek-v4-flash');
+  });
+
+  it('draws every service a tile however many, the arrows and the wheel moving between them', async () => {
+    // Eight services: none folds away, the grid adds rows.
+    const providers = ['claude', 'codex', 'antigravity', 'kimi', 'grok', 'deepseek', 'opencode', 'zed'];
+    useUsage.setState({ snapshot: snapshot(providers.map((p, i) => account(`${p}:a`, [10 * (i + 1)]))) });
+    await act(async () => root.render(inPanel(UsagePanel)));
+    const list = host.querySelector<HTMLElement>('.usage-tiles[role="tablist"]')!;
+    const tiles = () => [...list.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+    expect(tiles().map((b) => b.dataset.value)).toEqual(['overview', ...providers]);
+    expect(tiles().some((b) => b.hasAttribute('data-folded'))).toBe(false);
+    const selected = () => tiles().find((b) => b.getAttribute('aria-selected') === 'true')!.dataset.value;
+    // One Tab stop: the tile shown.
+    expect(tiles().map((b) => b.tabIndex)).toEqual([0, ...providers.map(() => -1)]);
+    const key = (k: string) =>
+      act(
+        async () =>
+          void tiles()
+            .find((b) => b.tabIndex === 0)!
+            .dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })),
+      );
+    await key('ArrowRight');
+    expect(selected()).toBe('claude');
+    expect(document.activeElement).toBe(tiles()[1]);
+    expect(useUsage.getState().tab).toBe('claude');
+    await key('End');
+    expect(selected()).toBe('zed');
+    await key('ArrowRight');
+    expect(selected()).toBe('overview');
+    await key('ArrowLeft');
+    expect(selected()).toBe('zed');
+    await key('Home');
+    expect(selected()).toBe('overview');
+    // The wheel steps one tile a notch, stopping at the ends.
+    const wheel = (deltaY: number) =>
+      act(async () => void list.dispatchEvent(new WheelEvent('wheel', { deltaY, deltaMode: 1, bubbles: true, cancelable: true })));
+    await wheel(3);
+    expect(selected()).toBe('claude');
+    await wheel(3);
+    expect(selected()).toBe('codex');
+    await wheel(-3);
+    await wheel(-3);
+    await wheel(-3);
+    expect(selected()).toBe('overview');
   });
 
   it('does not keep the hub asking from a hidden page', async () => {
@@ -553,7 +611,7 @@ describe('usage panel and status item', () => {
     }
   });
 
-  it('lists the machines that could not read an account another machine read, and sets the interval', async () => {
+  it('lists the machines that could not read an account another machine read; the interval is a setting, not the panel’s', async () => {
     const a = account('kimi:u1', [20], {
       machines: ['local', 'box'],
       issues: [{ machine: 'box', status: 'stale', code: 'token_expired' }],
@@ -563,14 +621,9 @@ describe('usage panel and status item', () => {
     await act(async () => root.render(inPanel(UsagePanel)));
     await act(flushMicrotasks);
     expect(host.querySelector('.usage-issues')?.textContent).toContain('box');
-    // How often to read: the kit's list, as every choice of many.
-    await act(async () => host.querySelector<HTMLButtonElement>('.usage-interval')!.click());
-    const every30 = [...document.body.querySelectorAll<HTMLElement>('.picker-row')].find(
-      (r) => r.textContent === t('settings.usage.refresh.30'),
-    )!;
-    await act(async () => every30.click());
-    await act(flushMicrotasks);
-    expect(calls).toContain('PUT /api/settings');
+    // How often to read is in Settings: the panel only shows the numbers.
+    expect(host.textContent).not.toContain(t('settings.usage.refresh.30'));
+    expect(host.querySelector('.picker-button')).toBeNull();
   });
 
   it('says plainly where Antigravity is not open, and offers to read it with agy once', async () => {
@@ -609,22 +662,23 @@ describe('usage panel and status item', () => {
     expect(calls).toContain('PUT /api/settings');
   });
 
-  it('opens DeepSeek’s key form without a DeepSeek account', async () => {
+  it('opens DeepSeek’s page of Settings for its key without a DeepSeek account', async () => {
     applySnapshot({ ...snapshot([account('claude:a', [10])]), updatedAt: now + 1 });
     await act(async () => root.render(inPanel(UsagePanel)));
     await act(flushMicrotasks);
     const add = host.querySelector<HTMLButtonElement>('.usage-add-key');
     expect(add).not.toBeNull();
+    // The panel has no form of its own: the key is set on DeepSeek's page of Settings.
+    expect(host.querySelector('[data-deepseek]')).toBeNull();
     await act(async () => add!.click());
     await act(flushMicrotasks);
-    expect(useUsage.getState().tab).toBe('deepseek');
-    expect(host.querySelector('.usage-provider')).not.toBeNull();
-    // Turned off: neither.
+    expect(useStore.getState().settingsTab?.view).toMatchObject({ page: 'usage', row: 'usage.providers.deepseek' });
+    // Turned off: no link.
     await act(async () => {
       useSettings.setState({ values: { 'usage.providers.deepseek': { value: false } } as never });
     });
     await act(flushMicrotasks);
-    expect(host.querySelector('.usage-provider')).toBeNull();
+    expect(host.querySelector('.usage-add-key')).toBeNull();
   });
 
   it('groups windows by the models they count, the session first', () => {
@@ -653,6 +707,11 @@ describe('usage panel and status item', () => {
     await act(async () => root.render(inPanel(UsagePanel)));
     await act(flushMicrotasks);
     expect(host.querySelector('.usage-card')).not.toBeNull();
+    // DeepSeek's key is set on its page of Settings (DeepseekKey), which its tab links to.
+    expect(host.querySelector('[data-deepseek]')).toBeNull();
+    expect(host.querySelector('.usage-add-key')?.textContent).toBe(t('usage.deepseek.manage'));
+    await act(async () => root.render(createElement(DeepseekKey)));
+    await act(flushMicrotasks);
     const machine = host.querySelector<HTMLButtonElement>(`[data-deepseek] .picker-button[aria-label="${t('usage.deepseek.machine')}"]`)!;
     expect(machine.textContent).toBe('This Mac');
     await act(async () => machine.click());
@@ -668,10 +727,13 @@ describe('usage panel and status item', () => {
       }),
     );
     await act(async () => root.render(createElement('div')));
-    await act(async () => root.render(inPanel(UsagePanel)));
+    await act(async () => root.render(createElement(DeepseekKey)));
     await act(flushMicrotasks);
     expect(host.querySelector('[data-deepseek-status]')?.getAttribute('data-deepseek-status')).toBe('none');
-    expect(host.querySelector<HTMLButtonElement>('[data-deepseek-remove]')?.disabled).toBe(true);
+    // Laid out as a setting's row; Remove says why it cannot act.
+    expect(host.querySelector('[data-deepseek].setting .setting-title')?.textContent).toBe(t('usage.deepseek.title'));
+    expect(host.querySelector('[data-deepseek-remove]')?.getAttribute('aria-disabled')).toBe('true');
+    expect(host.querySelector('[data-deepseek-save]')?.getAttribute('aria-disabled')).toBe('true');
   });
 
   it("shows the spend: total, daily bars in the services' colors, ranking and machines that failed", async () => {
@@ -684,7 +746,7 @@ describe('usage panel and status item', () => {
     expect(host.querySelector('.usage-models li')!.textContent).toContain('claude-opus-4-6');
     expect(host.querySelector('.usage-spend .callout.error')!.textContent).toContain('offline');
     // A service's own spend.
-    await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="claude"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="claude"]')!.click());
     expect([...host.querySelectorAll('.usage-stat-value')].map((e) => e.textContent)).toEqual(['$12.50', '$12.50', '5.0k', '5.0k']);
   });
 
@@ -723,7 +785,7 @@ describe('usage panel and status item', () => {
     expect(useUsage.getState().metric).toBe('tokens');
     expect(JSON.parse(storage.get('usage.view') ?? '{}').metric).toBe('tokens');
     // A service shows its tokens by kind.
-    await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="claude"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="claude"]')!.click());
     expect(host.querySelector('.usage-kind-legend')).not.toBeNull();
     await act(async () => sw()[0].click());
     expect(useUsage.getState().metric).toBe('spend');
@@ -901,7 +963,7 @@ describe('usage panel and status item', () => {
     expect(ranks[1]).toContain('This Mac');
     expect(ranks[1]).toContain('$2.00');
     // Account card still lists the disabled machine label.
-    await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="claude"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="claude"]')!.click());
     expect(host.querySelector('.usage-machines')!.textContent).toContain('Disabled GPU');
   });
 
@@ -938,7 +1000,7 @@ describe('usage panel and status item', () => {
     await act(flushMicrotasks);
     expect(host.querySelector('.callout.error')).toBeNull();
     expect(host.querySelector('.usage-disabled-note')?.textContent).toContain('Disabled GPU');
-    await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="claude"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="claude"]')!.click());
     expect(host.querySelector('.usage-issues')).toBeNull();
     // An enabled host that fails still surfaces the error callout.
     await act(async () => {
@@ -1476,9 +1538,9 @@ describe('usage panel and status item', () => {
     useUsage.setState({ snapshot: snapshot([agCli, agUltra]), cost: agCost, remaining: false });
     await act(async () => setView({ tab: 'overview', remaining: false }));
     await act(async () => root.render(inPanel(UsagePanel)));
-    const tile = host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="antigravity"]')!;
-    expect(tile.title).toContain('89%');
-    expect(tile.title).toContain('$1200 / $1350');
+    const tile = host.querySelector<HTMLButtonElement>('[role="tab"][data-value="antigravity"]')!;
+    expect(tooltipText(tile)).toContain('89%');
+    expect(tooltipText(tile)).toContain('$1200 / $1350');
     const row = host.querySelector<HTMLElement>('.usage-row[data-account="antigravity:merged"]')!;
     expect(row.textContent).toContain('~11%');
     expect(row.textContent).toContain('$150 / $1350');
@@ -1543,12 +1605,12 @@ describe('usage panel and status item', () => {
     await act(async () => root.render(inPanel(UsagePanel)));
 
     // Tiles show empirical API-value-weighted remaining % for Claude (~87% left) and equal-weight remaining % for Antigravity (~60% left).
-    const claudeTile = host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="claude"]')!;
-    expect(claudeTile.title).toContain('87%');
-    expect(claudeTile.title).toContain('$1820 / $2100');
+    const claudeTile = host.querySelector<HTMLButtonElement>('[role="tab"][data-value="claude"]')!;
+    expect(tooltipText(claudeTile)).toContain('87%');
+    expect(tooltipText(claudeTile)).toContain('$1820 / $2100');
     expect(claudeTile.querySelector<HTMLElement>('.usage-tile-meter i')?.style.width).toBe('86.67%');
-    const agTile = host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="antigravity"]')!;
-    expect(agTile.title).toContain('60%');
+    const agTile = host.querySelector<HTMLButtonElement>('[role="tab"][data-value="antigravity"]')!;
+    expect(tooltipText(agTile)).toContain('60%');
     expect(agTile.querySelector<HTMLElement>('.usage-tile-meter i')?.style.width).toBe('60%');
 
     // Overview displays ONLY merged rows for multi-account providers — NO nested per-account subrows.
@@ -1559,7 +1621,7 @@ describe('usage panel and status item', () => {
     expect(claudeRow.textContent).toContain('2 accounts');
     expect(claudeRow.textContent).toContain('~13%');
     expect(claudeRow.textContent).toContain('$280 / $2100');
-    expect(claudeRow.title).toContain('$1820');
+    expect(tooltipText(claudeRow)).toContain('$1820');
     // Antigravity merged row shows shared cycle label (Weekly), never a single model's name.
     const agRow = host.querySelector<HTMLElement>('.usage-row[data-account="antigravity:merged"]')!;
     expect(agRow.textContent).toContain('~40%');
@@ -1582,7 +1644,7 @@ describe('usage panel and status item', () => {
     expect(summaryBar.textContent).toContain('Combined (2 accounts)');
     expect(summaryBar.textContent).toContain('~87% left');
     expect(summaryBar.textContent).toContain('$1820 / $2100');
-    expect(summaryBar.title).toContain('$1820');
+    expect(tooltipText(summaryBar)).toContain('$1820');
 
     // Switching back to Used mode updates the summary bar consistently (~13% used).
     const usedBtn = [...host.querySelectorAll<HTMLButtonElement>('.usage-meta [role=radio]')].find((b) => b.textContent === 'Used')!;
@@ -1595,7 +1657,7 @@ describe('usage panel and status item', () => {
     expect(cards).toEqual(['claude:pro', 'claude:max']);
 
     // Single-account provider tab has no summary bar and no collapsible toggle button.
-    await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="codex"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="codex"]')!.click());
     expect(host.querySelector('.usage-summary-bar')).toBeNull();
     expect(host.querySelector('.usage-card-toggle')).toBeNull();
   });
@@ -1638,13 +1700,13 @@ describe('usage panel and status item', () => {
     expect(saved[accountCollapseKey('claude', 'claude:a1')]).toBe(true);
 
     // Switch to Codex tab, collapse x2, then switch back to Claude: both providers keep their own state.
-    await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="codex"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="codex"]')!.click());
     const x2Toggle = host.querySelector<HTMLButtonElement>('.usage-card[data-account="codex:x2"] .usage-card-toggle')!;
     expect(x2Toggle.getAttribute('aria-expanded')).toBe('true');
     await act(async () => x2Toggle.click());
     expect(x2Toggle.getAttribute('aria-expanded')).toBe('false');
 
-    await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="claude"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="claude"]')!.click());
     expect(toggle1().getAttribute('aria-expanded')).toBe('false');
     expect(toggle2().getAttribute('aria-expanded')).toBe('true');
 
@@ -1731,15 +1793,15 @@ describe('usage panel and status item', () => {
       // Button in auto mode matches summary.usedPct: Codex hybrid 33.33% (33%) > Claude 21.43% (21%).
       expect(btn.textContent?.trim()).toBe('33% used');
       expect(btn.getAttribute('aria-label')).toContain('Combined (2 accounts)');
-      const anchor = btn.parentElement!;
+      // The pointer resting on it shows its hover card (a portal on the body).
       const hoverEvt = new MouseEvent('pointerover', { bubbles: true });
       Object.defineProperty(hoverEvt, 'pointerType', { value: 'mouse' });
-      await act(async () => void anchor.dispatchEvent(hoverEvt));
+      await act(async () => void btn.dispatchEvent(hoverEvt));
       await act(async () => {
         await vi.advanceTimersByTimeAsync(500);
       });
-      const claudeHover = host.querySelector<HTMLElement>('.usage-hover [data-account="claude:merged"]')!;
-      const codexHover = host.querySelector<HTMLElement>('.usage-hover [data-account="codex:merged"]')!;
+      const claudeHover = document.querySelector<HTMLElement>('.usage-hover [data-account="claude:merged"]')!;
+      const codexHover = document.querySelector<HTMLElement>('.usage-hover [data-account="codex:merged"]')!;
       // Hover card displays cycle name + empirical equivalent API values matching summary %.
       expect(claudeHover.textContent).toContain('2 accounts');
       expect(claudeHover.textContent).toContain('21% used');
@@ -2148,7 +2210,7 @@ describe('usage panel and status item', () => {
     expect(row.querySelector('[role="meter"]')?.getAttribute('aria-valuenow')).toBe('50');
 
     // AccountCard with status !== 'ok' and equal asOf/fetchedAt does not print duplicate timestamp.
-    await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="claude"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="claude"]')!.click());
     const head = host.querySelector<HTMLElement>('.usage-card[data-account="claude:hyb"] .usage-card-head')!;
     expect(head.textContent!.match(/2m ago/g) ?? []).toHaveLength(1);
   });
@@ -2204,7 +2266,7 @@ describe('usage panel and status item', () => {
     expect(row.querySelector('[data-account-status="stale"]')?.textContent).toBe(t('usage.status.stale'));
 
     // Provider detail shows stale badge, is-stale class, stale past-reset hint, and Machine diagnostics.
-    await act(async () => host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="antigravity"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="antigravity"]')!.click());
     const card = host.querySelector<HTMLElement>('.usage-card[data-account="antigravity:a1"]')!;
     expect(card.classList.contains('is-stale')).toBe(true);
     expect(card.querySelector('[data-account-status="stale"]')?.textContent).toBe(t('usage.status.stale'));
@@ -2217,9 +2279,9 @@ describe('usage panel and status item', () => {
     const diag = (m: string) => diagBox.querySelector<HTMLElement>(`.usage-diag-row[data-machine="${m}"]`)!;
     expect(diag('box').classList.contains('tone-neutral')).toBe(true);
     expect(diag('box').querySelector('.ui-badge')?.textContent).toBe(t('usage.diagnostic.unavailable'));
-    expect(diag('box').querySelector('.ui-badge')?.getAttribute('title')).toBe('not_running');
+    expect(tooltipText(diag('box').querySelector<HTMLElement>('.ui-badge')!)).toBe('not_running');
     expect(diag('gpu').classList.contains('tone-danger')).toBe(true);
-    expect(diag('gpu').querySelector('.ui-badge')?.getAttribute('title')).toBe('no_answer');
+    expect(tooltipText(diag('gpu').querySelector<HTMLElement>('.ui-badge')!)).toBe('no_answer');
     expect(diagBox.textContent).toContain(t('usage.issue.noAnswer'));
     expect(diagBox.textContent).not.toContain('off');
 
@@ -2234,10 +2296,10 @@ describe('usage panel and status item', () => {
       useUsage.setState({ snapshot: errOnlySnap, cost: undefined });
       setView({ tab: 'overview' });
     });
-    const agTile = host.querySelector<HTMLButtonElement>('.usage-tile[data-provider="antigravity"]');
+    const agTile = host.querySelector<HTMLButtonElement>('[role="tab"][data-value="antigravity"]');
     expect(agTile).not.toBeNull();
     await act(async () => agTile!.click());
-    expect(host.querySelector('.usage-diagnostics .ui-badge')?.getAttribute('title')).toBe('no_ports');
+    expect(tooltipText(host.querySelector<HTMLElement>('.usage-diagnostics .ui-badge')!)).toBe('no_ports');
     expect(host.querySelector('.usage-diagnostics')?.textContent).toContain(t('usage.issue.noPorts'));
   });
 });

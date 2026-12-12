@@ -40,8 +40,11 @@ export const guiPlugin: PluginDef = {
       }
     },
   },
-  headerActions: [{ id: 'gui.pane', component: PaneGuiButton, keepInNarrow: true }],
-  statusItems: [{ id: 'gui', title: 'plugins.gui.title', component: GuiTray }],
+  // The windows of the terminal's programs: the last of a terminal's
+  // plugin buttons to fold, since it is how a window opened (or wanting
+  // attention) is found (plugins/api.ts).
+  headerActions: [{ id: 'gui.pane', component: PaneGuiButton, priority: 50 }],
+  statusItems: [{ id: 'gui', title: 'plugins.gui.title', component: GuiTray, priority: 40 }],
   settings: {
     section: 'gui',
     extra: GuiSettingsExtra,

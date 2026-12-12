@@ -435,6 +435,18 @@ describe('test-changed selection', () => {
     expect(cloudWeb!.tests).toContain('cloud/web/src/__tests__/i18n.test.ts');
   });
 
+  test('traces web UI kit changes (web/src/ui) to the Cloud Portal tests that draw with it', () => {
+    const plan = planChangedTests(['web/src/ui/Dialog.tsx'], REPO_ROOT);
+    const cloudWeb = plan.selections.find((s) => s.suite === 'cloud-web');
+    expect(cloudWeb).toBeDefined();
+    expect(cloudWeb!.mode).toBe('vitest-related');
+    expect(cloudWeb!.relatedInputs).toContain('cloud/web/src/components/dialogs.tsx');
+    expect(cloudWeb!.tests).toContain('cloud/web/src/__tests__/layouts.test.tsx');
+    // A kit module the portal reaches only through another kit module.
+    const deep = planChangedTests(['web/src/ui/overlay.ts'], REPO_ROOT).selections.find((s) => s.suite === 'cloud-web');
+    expect(deep?.relatedInputs).toContain('cloud/web/src/components/dialogs.tsx');
+  });
+
   test('maps desktop/junit-reporter.mjs to full desktop suite and scripts/runner.test.ts', () => {
     const plan = planChangedTests(['desktop/junit-reporter.mjs'], REPO_ROOT);
     expect(plan.selections.find((s) => s.suite === 'desktop')?.mode).toBe('full');

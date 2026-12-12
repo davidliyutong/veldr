@@ -154,6 +154,7 @@ export const zhCN: Record<keyof typeof en, string> = {
   'gui.override.note': '{m}：程序窗口已临时更改',
   'gui.overrideFailed': '无法更改程序窗口：{error}',
   'gui.enableOpen': '在已打开的窗格中启用',
+  'gui.enableNotReady': '这台机器的显示还没有就绪',
   'gui.enabled': '已在 {n} 个窗格中启用程序窗口（另有 {already} 个原本已启用）。',
   'gui.enableBusy': '{n} 个窗格正在运行程序：程序退出后，在其中执行复制的命令即可。',
   'gui.copyCommand': '复制命令',

@@ -30,7 +30,7 @@ Codex in daemon mode (the TUI a client of a `codex app-server` daemon, which hol
 
 ### Choosing a session
 
-When the machine cannot tell, the user chooses inside the preview curtain, never in a dialog over the terminal, so typing in the terminal goes on. The machine offers the directory's root sessions and those the process holds open, ranked by why. The choice is kept in the node's memory for the agent's process and overrides the heuristics until the process ends or changes, the agent's own process names a session, or a root session of the directory appears that the choice had not seen (a `/new`): the question is asked again only then.
+When the machine cannot tell, the user chooses inside the preview curtain, never in a dialog over the terminal, so typing in the terminal goes on. Its rows are buttons out of the Tab order, as the curtain's other controls, so the terminal keeps the keyboard; the kit's `List` was rejected there, being a Tab stop with selection keys where a choice is one press ([52](52-ui-components.md#lists-dropdowns-and-fields)). The machine offers the directory's root sessions and those the process holds open, ranked by why. The choice is kept in the node's memory for the agent's process and overrides the heuristics until the process ends or changes, the agent's own process names a session, or a root session of the directory appears that the choice had not seen (a `/new`): the question is asked again only then.
 
 ### Transcripts parsed on the machine
 

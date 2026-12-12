@@ -70,7 +70,9 @@ import { notifyMonacoEditorCreated, type MonacoEditorMount, type MonacoSurface }
 import { editorMenu } from '../../monacoMenu';
 import { isItem, type MenuEntry } from '../../../contextMenu';
 import { t } from '../../../i18n';
+import { keyLabel } from '../../../keys';
 import { setToastSink } from '../../../ui/toast';
+import { tooltipText } from '../../../__tests__/tooltipText';
 import { AiHostBridge } from '../HostBridge';
 import { changedPart, dictationComposerSent, RECORDING_ROTATE_MS, SILENCE_PAUSE_MS, spaced, useDictation } from '../dictation';
 import { DictationHud } from '../DictationHud';
@@ -641,6 +643,46 @@ describe('a dictation session', () => {
     expect(c.draft).toBe('Note. Then ship it. Context: please fix the bug and add a test');
   });
 
+  it('says where the text goes, and gives the keyboard back to that pane when it closes with the keyboard in it', async () => {
+    const field = document.createElement('textarea');
+    document.body.append(field);
+    const off = registerComposerDictationTarget({
+      id: 'chat-2',
+      label: 'Claude',
+      viewOnly: false,
+      el: field,
+      focusedAt: Date.now(),
+      getDraft: () => '',
+      insertText: () => {},
+      setDraft: () => {},
+      focus: () => field.focus(),
+    });
+    offs.push(off, () => field.remove());
+    await act(async () => {
+      await useDictation.getState().start({ kind: 'chat', id: 'chat-2', label: 'Claude' });
+    });
+    const where = document.querySelector<HTMLElement>('[data-dictation-target]')!;
+    expect(where.getAttribute('aria-label')).toBe(t('ai.speech.goesTo', { target: `${t('ai.speech.target.chat')} · Claude` }));
+    // Undo has nothing to take back yet: it says so rather than being grey.
+    await act(async () => {
+      await useDictation.getState().pause();
+    });
+    const undoButton = [...document.querySelectorAll<HTMLButtonElement>('.ai-dictation-foot > button')].find((b) =>
+      b.textContent?.includes(t('ai.speech.undo')),
+    )!;
+    expect(undoButton.disabled).toBe(false);
+    expect(undoButton.getAttribute('aria-disabled')).toBe('true');
+    // The keyboard in the HUD (its Done): closing gives it to the composer.
+    const done = [...document.querySelectorAll<HTMLButtonElement>('.ai-dictation-foot > button')].find((b) =>
+      b.textContent?.includes(t('ai.speech.done')),
+    )!;
+    act(() => done.focus());
+    await act(async () => done.click());
+    await act(async () => {});
+    expect(document.querySelector('.ai-dictation')).toBeNull();
+    expect(document.activeElement).toBe(field);
+  });
+
   it('says that Esc discarded text not inserted yet, and offers Restore to reopen the paused HUD', async () => {
     const { off, target } = fakeComposer('chat-1', '');
     offs.push(off);
@@ -660,6 +702,47 @@ describe('a dictation session', () => {
       expect(useDictation.getState().phase).toBe('paused');
       expect(useDictation.getState().buffer).toBe('words not inserted');
       expect(useDictation.getState().target).toEqual(target);
+    } finally {
+      setToastSink(undefined);
+    }
+  });
+
+  it('has a close button at the end of its head that does what Esc does', async () => {
+    const field = document.createElement('textarea');
+    document.body.append(field);
+    const off = registerComposerDictationTarget({
+      id: 'chat-3',
+      label: 'Claude',
+      viewOnly: false,
+      el: field,
+      focusedAt: Date.now(),
+      getDraft: () => '',
+      insertText: () => {},
+      setDraft: () => {},
+      focus: () => field.focus(),
+    });
+    offs.push(off, () => field.remove());
+    const shown: Array<{ msg: string; action?: { label: string; run(): void } }> = [];
+    setToastSink((msg, action) => (shown.push({ msg, action }), shown.length));
+    try {
+      await act(async () => {
+        await useDictation.getState().start({ kind: 'chat', id: 'chat-3', label: 'Claude' });
+      });
+      await act(async () => useDictation.getState().setBuffer('words not inserted'));
+      const close = document.querySelector<HTMLButtonElement>('.ai-dictation-head [data-dictation-close]')!;
+      expect(close.closest('.ai-dictation-head')?.lastElementChild).toBe(close);
+      expect(close.getAttribute('aria-label')).toBe(t('ai.close'));
+      // Its hint names Esc, the key it stands for.
+      expect(tooltipText(close)).toContain(keyLabel('escape'));
+      act(() => close.focus());
+      await act(async () => close.click());
+      await act(async () => {});
+      expect(useDictation.getState().phase).toBe('idle');
+      expect(document.querySelector('.ai-dictation')).toBeNull();
+      expect(speech.recordings.at(-1)!.cancelled).toBe(true);
+      expect(shown.at(-1)).toMatchObject({ msg: t('ai.speech.discarded'), action: { label: t('ai.speech.restoreDiscarded') } });
+      // Closed with the keyboard in it, the keyboard goes where the text went.
+      expect(document.activeElement).toBe(field);
     } finally {
       setToastSink(undefined);
     }

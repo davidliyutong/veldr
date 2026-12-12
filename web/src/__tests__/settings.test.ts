@@ -433,7 +433,7 @@ describe('6-domain settings IA helpers', () => {
       });
       await act(async () => {});
       await act(async () => {});
-      const removeBtn = host.querySelector<HTMLButtonElement>('[data-model="custom/model-a"] button');
+      const removeBtn = host.querySelector<HTMLButtonElement>('[role=row][data-sel-id="custom/model-a"] [data-remove-model]');
       expect(removeBtn).not.toBeNull();
       await act(async () => removeBtn!.click());
       expect(updateSpy).toHaveBeenCalledWith('custom-1', {

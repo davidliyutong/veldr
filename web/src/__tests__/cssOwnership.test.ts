@@ -330,7 +330,9 @@ describe('stylesheets', () => {
   });
 
   it('use the kit for its controls', () => {
-    const KIT = new Set(['segmented', 'switch', 'spin', 'setting-check']);
+    // An icon button or a popover drawn by hand with the kit's class would
+    // pick its own size and skip the stack.
+    const KIT = new Set(['segmented', 'switch', 'spin', 'setting-check', 'ui-icon-button', 'ui-popover']);
     const baseline = readAllowlistKeys('css-kit-classes');
     const found = new Set<string>();
     for (const f of files) {
@@ -352,17 +354,7 @@ describe('stylesheets', () => {
 
   it('keep plugin CSS class prefixes exclusive to their owning plugin', () => {
     const THEME_OVERRIDE_SHEETS = new Set(['styles/material.css', 'styles/narrow.css']);
-    const SHARED_CORE_CSS_CLASSES = new Set([
-      'ai-logo',
-      'chat-agent',
-      'chat-side-pill',
-      'chat-state',
-      'gui-count',
-      'gui-menu',
-      'gui-menu-anchor',
-      'gui-tray',
-      'transfer-bar',
-    ]);
+    const SHARED_CORE_CSS_CLASSES = new Set(['ai-logo', 'chat-agent', 'chat-side-pill', 'chat-state']);
     const EXTRA_PREFIXES: Readonly<Record<string, readonly string[]>> = {
       browser: ['forwards-', 'webapps-'],
       databases: ['db-'],

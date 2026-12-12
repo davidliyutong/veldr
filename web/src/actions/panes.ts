@@ -27,8 +27,43 @@ import {
   slotIndex,
   tabsAt,
   undoable,
+  workspaceTitle,
   type CloseOptions,
 } from './context';
+import { undoToast } from '../ui/toast';
+
+/** Says that tabs moved to another workspace, with Undo (the undo history
+ * holds it too, ui/undoHistory.ts), which puts them back in their
+ * workspace at their places, shows the tab shown there before, and takes
+ * away a workspace made for them that they leave empty. Undo fails, saying
+ * why, once they are no longer all in that workspace or theirs is gone. */
+function offerMoveBack(m: string, keys: string[], from: { ws: L.Workspace; indexes: number[] }, target: string, created: boolean) {
+  const source = from.ws.id;
+  const n = from.indexes.length;
+  const dst = terms.layout(m)?.workspaces.find((w) => w.id === target);
+  undoToast(t(n === 1 ? 'moved.tab' : 'moved.tabs', { n, workspace: dst ? workspaceTitle(m, dst) : '' }), () => {
+    let back = false;
+    terms.mutate(m, (l) => {
+      back = false;
+      const now = tabsAt(l, keys);
+      if (!now || now.ws.id !== target || now.indexes.length !== n || !l.workspaces.some((w) => w.id === source)) return l;
+      let next = L.moveTabsToWorkspace(l, target, now.indexes, source);
+      const base = (next.workspaces.find((w) => w.id === source)?.tabs.length ?? n) - n;
+      from.indexes.forEach((at, j) => {
+        next = L.moveTab(next, source, base + j, at);
+      });
+      next = L.selectTab(next, source, from.ws.selected);
+      const made = created ? next.workspaces.find((w) => w.id === target) : undefined;
+      if (made && !made.tabs.length) next = L.closeWorkspace(next, target);
+      back = true;
+      return next;
+    });
+    if (!back) throw new Error(t('moved.gone'));
+    const layout = terms.layout(m);
+    const focused = layout && L.focusedPane(layout);
+    if (focused) focusDom(m, focused);
+  });
+}
 
 export interface PaneActionDeps {
   movePaneToWorkspace(m: string, pane: string, ws: string, create?: { name: string; cwd: string }): void;
@@ -317,8 +352,11 @@ export function createPaneActions(self: PaneActionDeps) {
     },
 
     /** Moves the tabs holding these panes to the end of another workspace
-     * (a new one: create), which is shown with the last of them. */
+     * (a new one: create), which is shown with the last of them; Undo puts
+     * them back where they were. */
     moveTabsToWorkspace(m: string, keys: string[], target: string, create?: { name: string; cwd: string }) {
+      const before = terms.layout(m);
+      const from = before && tabsAt(before, keys);
       const moved = terms.mutate(m, (l) => {
         const at = tabsAt(l, keys);
         if (!at) return l;
@@ -328,6 +366,7 @@ export function createPaneActions(self: PaneActionDeps) {
       const layout = terms.layout(m);
       const focused = moved && layout && L.focusedPane(layout);
       if (focused) focusDom(m, focused);
+      if (moved && from && from.ws.id !== target) offerMoveBack(m, keys, from, target, !!create);
     },
 
     /** Moves tabs into a new workspace: the dialog asks for its directory

@@ -2,9 +2,12 @@
 // and MarkdownBody.tsx say how). The renderer's packages load when the first
 // text is shown (packages.ts), so the main bundle does not carry them; the
 // text shows as it is meanwhile. A text first shown once they are loaded is
-// rendered from its first paint.
+// rendered from its first paint. Its hints (where a link goes, an image's
+// or an author's title) are `data-tip`s the kit's ContentHints shows, one
+// for the record it is drawn in (a transcript's, else its own).
 
-import { lazy, memo, Suspense, useState } from 'react';
+import { lazy, memo, Suspense, useRef, useState } from 'react';
+import { ContentHints } from '../ui/ContentHints';
 import type { MarkdownBase } from './links';
 import { markdownBody, sameMarkdownBodyProps, type MarkdownVariant } from './MarkdownBody';
 import { loadMarkdownPackages, markdownPackages, type MarkdownPackages } from './packages';
@@ -92,26 +95,29 @@ export const Markdown = memo(
     const [MarkdownBody] = useState(currentBody);
     const variantClass = variant === 'compact' ? 'markdown-compact' : 'markdown-document';
     const rootClass = className ? `markdown ${variantClass} ${className}` : `markdown ${variantClass}`;
+    const root = useRef<HTMLDivElement>(null);
     return (
-      <div className={rootClass}>
-        <Suspense fallback={<pre className="markdown-plain">{text}</pre>}>
-          <MarkdownBody
-            text={text}
-            variant={variant}
-            base={base}
-            onOpenPath={onOpenPath}
-            resolveImage={resolveImage}
-            resolveLink={resolveLink}
-            frontmatter={frontmatter}
-            headingAnchors={headingAnchors}
-            mathDelimiters={mathDelimiters}
-            hardBreaks={hardBreaks}
-            codeCopy={codeCopy}
-            sourceLines={sourceLines}
-            live={live}
-          />
-        </Suspense>
-      </div>
+      <ContentHints container={root}>
+        <div ref={root} className={rootClass}>
+          <Suspense fallback={<pre className="markdown-plain">{text}</pre>}>
+            <MarkdownBody
+              text={text}
+              variant={variant}
+              base={base}
+              onOpenPath={onOpenPath}
+              resolveImage={resolveImage}
+              resolveLink={resolveLink}
+              frontmatter={frontmatter}
+              headingAnchors={headingAnchors}
+              mathDelimiters={mathDelimiters}
+              hardBreaks={hardBreaks}
+              codeCopy={codeCopy}
+              sourceLines={sourceLines}
+              live={live}
+            />
+          </Suspense>
+        </div>
+      </ContentHints>
     );
   },
   (a, b) => a.className === b.className && sameMarkdownBodyProps(a, b),

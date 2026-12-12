@@ -10,7 +10,7 @@ import { waitFor } from '../harness/wait';
 const CODEX = 'Codex';
 
 async function newCodexChat(page: Page): Promise<Locator> {
-  await page.getByRole('tablist', { name: 'Tabs' }).getByRole('button', { name: 'New tab menu' }).click();
+  await page.locator('[data-new-tab-kinds]').first().click();
   await page.getByRole('menuitem', { name: `${CODEX} Chat` }).click();
   const pane = chatPane(page);
   await expect(pane.locator('.chat-state')).toHaveText('Ready');

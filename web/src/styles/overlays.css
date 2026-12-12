@@ -1,4 +1,4 @@
-/* ---------- palette / modal / toast ---------- */
+/* ---------- palette / modal ---------- */
 .palette-backdrop,
 .modal-backdrop {
   position: fixed;
@@ -8,7 +8,7 @@
   justify-content: center;
   align-items: flex-start;
   padding-top: 12vh;
-  z-index: 50;
+  z-index: var(--ds-layer-dialog);
 }
 .palette {
   width: min(640px, 92vw);
@@ -92,62 +92,4 @@
 .auth-term {
   flex: none;
   height: 360px;
-}
-.toasts {
-  position: fixed;
-  right: 14px;
-  bottom: calc(var(--h-status) + 12px);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  z-index: 60;
-}
-.toasts.toasts-left {
-  right: auto;
-  left: 14px;
-}
-/* A toast is plain; one that reports a failure or a warning has an icon
-   and a bar of its color. */
-.toast {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  background: var(--bg-2);
-  border: 1px solid var(--line-2);
-  padding: 8px 8px 8px 12px;
-  border-radius: var(--radius);
-  max-width: 420px;
-  box-shadow: 0 8px 24px var(--shadow);
-}
-.toast button {
-  flex: none;
-}
-.toast-msg {
-  flex: 1;
-  min-width: 0;
-}
-.toast-close {
-  flex: none;
-  margin: -2px -2px -2px 0;
-}
-.toast > .lucide {
-  flex: none;
-  width: var(--ic);
-  height: var(--ic);
-}
-.toast.error {
-  box-shadow:
-    inset 3px 0 0 var(--error),
-    0 8px 24px var(--shadow);
-}
-.toast.error > .lucide {
-  color: var(--error);
-}
-.toast.warning {
-  box-shadow:
-    inset 3px 0 0 var(--warning),
-    0 8px 24px var(--shadow);
-}
-.toast.warning > .lucide {
-  color: var(--warning);
 }

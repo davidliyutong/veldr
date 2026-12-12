@@ -60,6 +60,7 @@ import * as L from '../../../term/layout';
 import { FakeHub, settle } from '../../../__tests__/fakeTerms';
 import { FakeChatHub } from '../../../__tests__/chatFake';
 import { stubPlugin, withPlugins } from '../../../__tests__/fixtures';
+import { hoverText } from '../../../__tests__/hoverText';
 
 const A = 'c00000000000000a1';
 const B = 'c00000000000000b2';
@@ -1176,7 +1177,7 @@ describe('a side chat (/btw)', () => {
       const badge = sideRow.querySelector<HTMLElement>('[data-chat-side]')!;
       expect(badge).not.toBeNull();
       expect(badge.textContent).toContain(t('chat.side'));
-      expect(badge.title).toBe(t('chat.sideOfHint', { title: 'Origin Chat' }));
+      expect(hoverText(badge)).toBe(t('chat.sideOfHint', { title: 'Origin Chat' }));
       expect(host.querySelector(`[data-chat="${B}"] [data-chat-side]`)).toBeNull();
     } finally {
       await act(async () => root.unmount());
@@ -1199,12 +1200,19 @@ describe('a side chat (/btw)', () => {
       await act(async () => btn.click());
       expect(useStore.getState().panel).toBe('usage');
 
-      // When usage plugin is disabled, renders a non-interactive status span.
+      // When usage plugin is disabled, a click pins its hover card instead
+      // (what the session cost and the context), and no panel shows.
+      useStore.setState({ panel: undefined });
       await act(async () =>
         useSettings.setState({ values: { ...useSettings.getState().values, 'plugins.usage.enabled': { value: false, source: 'global' } } }),
       );
-      expect(host.querySelector('button.chat-usage-item')).toBeNull();
-      expect(host.querySelector('span.chat-usage-item')).not.toBeNull();
+      const item = host.querySelector<HTMLButtonElement>('button.chat-usage-item')!;
+      expect(item.getAttribute('aria-haspopup')).toBe('dialog');
+      await act(async () => item.click());
+      expect(useStore.getState().panel).toBeUndefined();
+      const card = document.querySelector('[data-chat-usage-card]')!;
+      expect(card.textContent).toContain('$0.12');
+      expect(card.textContent).toContain(t('chat.usage.contextOf', { used: '20k', size: '100k', pct: 20 }));
     } finally {
       await act(async () => root.unmount());
       host.remove();

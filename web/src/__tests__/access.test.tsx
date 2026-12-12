@@ -359,9 +359,14 @@ describe('Remote Access: users and access', () => {
       await act(async () => option!.click());
     };
     await act(async () => tab('access').click());
+    // A row of one of the page's tables (the kit's Table under data-table), by its key.
+    const row = (table: string, key: string) =>
+      [...host.querySelectorAll<HTMLElement>(`[data-table="${table}"] [role="row"][data-sel-id]`)].find(
+        (r) => r.getAttribute('data-sel-id') === key,
+      ) ?? null;
 
     // Users tab: create bob and disable alice.
-    expect(q('[data-user-row="alice"]')).not.toBeNull();
+    expect(row('users', 'alice')).not.toBeNull();
     await act(async () => {
       setInput(q<HTMLInputElement>('#access-user-id')!, 'bob');
       setInput(q<HTMLInputElement>('#access-user-name')!, 'Bob');
@@ -369,19 +374,23 @@ describe('Remote Access: users and access', () => {
     await act(async () => {
       q<HTMLFormElement>('.access-form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
-    expect(q('[data-user-row="bob"]')).not.toBeNull();
+    expect(row('users', 'bob')).not.toBeNull();
 
-    // Disabling asks first.
-    await act(async () => {
-      q<HTMLButtonElement>('[data-user-row="alice"] button.sm')!.click();
-    });
+    // Disabling (from the row's menu) asks first.
+    const { isItem, useMenu } = await import('../contextMenu');
+    await act(async () => void row('users', 'alice')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    const disable = useMenu
+      .getState()
+      .menu!.entries.filter(isItem)
+      .find((e) => e.label === 'Disable')!;
+    await act(async () => disable.run!());
     const req = useDialog.getState().current;
     expect(req?.kind).toBe('confirm');
     await act(async () => {
       useDialog.setState({ current: undefined });
       if (req?.kind === 'confirm') req.resolve(true);
     });
-    await vi.waitFor(() => expect(q('[data-user-row="alice"]')?.textContent).toContain('Disabled'));
+    await vi.waitFor(() => expect(row('users', 'alice')?.textContent).toContain('Disabled'));
 
     // Grants tab: add a multi-tag grant for bob (picked by his name) on gpu and prod.
     await act(async () => tab('grants').click());
@@ -393,7 +402,7 @@ describe('Remote Access: users and access', () => {
     await act(async () => {
       q<HTMLFormElement>('.access-form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
-    expect(q('[data-grant-row="bob:gpu,prod"]')).not.toBeNull();
+    expect(row('grants', JSON.stringify(['bob', 'gpu,prod']))).not.toBeNull();
     expect(calls.find((c) => c.url === '/api/access/grants')?.body).toEqual({ subject: 'bob', tag: 'gpu,prod', level: 'operate' });
 
     // Resource Tags tab: gpu-1, by its name, starts with its tags as chips; prod is added.
@@ -406,14 +415,14 @@ describe('Remote Access: users and access', () => {
     await act(async () => {
       q<HTMLFormElement>('.access-form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
-    expect(q('[data-resource-tag-row="machine:gpu-1"]')?.textContent).toContain('prod');
+    expect(row('tags', 'machine:gpu-1')?.textContent).toContain('prod');
     expect(calls.find((c) => c.url === '/api/access/tags')?.body).toEqual({ kind: 'machine', resourceId: 'gpu-1', tags: ['gpu', 'prod'] });
 
     // Pairing tab: approve req-1 for active user bob.
     await act(async () => tab('pairing').click());
-    expect(q('[data-pair-request-row="req-1"]')).not.toBeNull();
+    expect(row('requests', 'req-1')).not.toBeNull();
     await act(async () => {
-      q<HTMLButtonElement>('[data-pair-request-row="req-1"] [data-action="approve"]')!.click();
+      row('requests', 'req-1')!.querySelector<HTMLButtonElement>('[data-action="approve"]')!.click();
     });
     // It asks first, naming the device and the user it gets the access of.
     const approve = useDialog.getState().current;
@@ -423,7 +432,7 @@ describe('Remote Access: users and access', () => {
       if (approve?.kind === 'confirm') approve.resolve(true);
     });
     await act(async () => new Promise((r) => setTimeout(r, 0)));
-    expect(q('[data-pair-request-row="req-1"]')).toBeNull();
+    expect(row('requests', 'req-1')).toBeNull();
     expect(calls.some((c) => c.url === '/api/access/pair-requests/req-1/approve' && (c.body as { user: string }).user === 'bob')).toBe(
       true,
     );
@@ -440,7 +449,7 @@ describe('Remote Access: users and access', () => {
     });
     await act(async () => tab('access').click());
     await act(async () => tab('users').click());
-    expect(q('[data-user-row="charlie"]')).not.toBeNull();
+    expect(row('users', 'charlie')).not.toBeNull();
   });
 
   it('gates machine settings controls per-resource when user has view globally and operate on one tagged machine', async () => {
@@ -489,11 +498,18 @@ describe('Remote Access: users and access', () => {
     expect(q('.settings-note')).toBeNull();
     expect(host.textContent).toContain('Disable Machine');
 
-    // Switch to prod-1 (view only): view-only banner appears and machine controls disappear.
+    const disable = () =>
+      [...host.querySelectorAll<HTMLButtonElement>('button')].find(
+        (b) => !b.closest('.ui-action-measure, [data-folded]') && b.textContent?.includes('Disable Machine'),
+      );
+    expect(disable()?.getAttribute('aria-disabled')).toBeNull();
+
+    // Switch to prod-1 (view only): view-only banner appears and machine
+    // controls cannot act, saying why (docs/features/52).
     await act(async () => {
       useStore.getState().openSettings({ machine: 'prod-1' });
     });
     expect(q('.settings-note')).not.toBeNull();
-    expect(host.textContent).not.toContain('Disable Machine');
+    expect(disable()?.getAttribute('aria-disabled')).toBe('true');
   });
 });

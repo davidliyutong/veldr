@@ -9,9 +9,6 @@
   gap: 2px;
   min-width: 0;
 }
-.path-bar-up {
-  flex: none;
-}
 /* A long path scrolls its start away (PathBar keeps its end in view), as
    VS Code's breadcrumbs do, rather than squeezing every name. */
 .path-bar-crumbs {
@@ -69,7 +66,7 @@
   top: calc(100% + 2px);
   right: 0;
   left: 0;
-  z-index: 60;
+  z-index: var(--ds-layer-popover);
   max-height: 14rem;
   overflow: auto;
   border: 1px solid var(--line-2);

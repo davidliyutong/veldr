@@ -492,7 +492,9 @@ export function useVirtualSelection({
       return;
     }
     targetItem.scrollIntoView?.({ block: 'center' });
-    const target = targetItem.querySelector<HTMLElement>('button:not(:disabled), input:not(:disabled)') ?? targetItem;
+    // A card that takes the keyboard itself (a permission, whose first
+    // answer refuses: cards.tsx), else the item's first control.
+    const target = targetItem.querySelector<HTMLElement>('[data-reveal-focus], button:not(:disabled), input:not(:disabled)') ?? targetItem;
     target.focus();
   }, [listRef, scrollRef]);
 

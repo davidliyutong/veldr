@@ -1,11 +1,18 @@
 // Right-sidebar panel for Agent Collaboration, laid out as the other panels
-// are: the tabs (with icons; only the shown tab keeps its label) and Refresh
-// in the panel's header (PanelActions), then the tab's lists in boxes,
-// switches for on/off settings and cards for the forms:
+// are (docs/features/52-ui-components.md#panels): its views, each a tab with
+// its name in the header's second row (those that do not fit go into its
+// "⋯", Managed Config first) or a section of its own (the kit's PanelViews),
+// what each view owns of its header (New, the Select of its list, its view
+// options in the "⋯" and its empty space's menu, with Refresh), then the
+// view's lists (the kit's List: one Tab stop,
+// a row's menu and the empty space's, the selection mode where several rows
+// are acted on), switches for on/off settings and an anchored popover for
+// configuring a workspace. The body takes the size of where it is drawn (the
+// sidebar, a pane, the dock):
 //   - Workspaces tab: per-workspace Collaboration MCP & Managed Config switches (default OFF),
-//     a workspace configured by choosing its machine and one of its workspaces; each
-//     with how many of its agents have their MCP server, Show / Stop / Delete, a
-//     menu of the same, and its name changed in place (a double click)
+//     a workspace configured by choosing its machine and one of its workspaces (New, in a
+//     popover); each with how many of its agents have their MCP server, Show / Stop / Delete,
+//     a menu of the same, and its name changed in place (a double click)
 //   - Agents tab: the agents as a tree of who started whom, each with its
 //     nickname (changed in place), its chat's live state, whether it has its MCP
 //     server, Show / Stop / Delete (a session whose chat is gone: End), a menu of
@@ -18,23 +25,22 @@
 //     beside it), executable MCP confirmation (a dialog) & node activation, the repository's
 //     and the nodes' folders shown in the system's file manager or the file explorer
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
-  type ComponentProps,
   type CSSProperties,
-  type FormEvent,
-  type MouseEvent,
   type ReactNode,
+  type RefObject,
 } from 'react';
 import {
   Activity as ActivityIcon,
   Bot,
-  ChevronDown,
-  ChevronRight,
   CircleStop,
   Copy,
   Eye,
@@ -67,44 +73,58 @@ import {
 } from 'lucide-react';
 import { hasMessage, locale, t, type MessageKey } from '../../i18n';
 import { choiceDialog, confirmDialog } from '../../dialog';
-import { openMenu, type MenuEntry, type MenuItem } from '../../contextMenu';
+import { openMenu, openMenuAt, type MenuEntry, type MenuItem } from '../../contextMenu';
+import { commandItem, commandsFor } from '../../commandItem';
 import { useCanAdmin } from '../../access';
 import { actions, workspaceTitle } from '../../actions';
+import type { ObjectRef } from '../../objects';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import type { MachineState } from '../../lib/machine';
 import type { Layout } from '../../term/layout';
 import { AgentIcon } from '../../components/AgentIcon';
 import { useFollowFile } from '../../components/PluginPane';
-import { Picker, type PickerItem } from '../../components/Picker';
 import { selectScope } from '../../selectionScope';
 import { FileOpenerService, serviceRegistry, useService } from '../platform';
 import { ensurePluginLoaded, usePluginOn } from '../registry';
 import {
+  ActionBar,
   Badge,
+  Card,
   copyWithFeedback,
   Dialog,
+  disabledTriggerProps,
+  Dropdown,
   EmptyState,
   ErrorState,
   HoldButton,
+  IconButton,
   InlineRename,
-  PanelActions,
+  List,
+  NoticeBar,
+  PINNED,
+  Popover,
   Segmented,
   Select,
-  SelectionBar,
   showToast,
-  Spinner,
   StatusBadge,
   Switch as KitSwitch,
-  TabPanel,
-  Tabs,
+  PanelHeaderSlot,
+  PanelViews,
+  TAB_AREA,
+  Tooltip,
   runBatch,
   undoToast,
+  usePanelHeader,
   usePersistentState,
-  useSelection,
-  type ListSelection,
+  useSelectionMode,
+  type ActionBarItem,
+  type CollectionTargets,
+  type DropdownItem,
+  type PanelView,
+  type SelectionModeControl,
+  type SelectionStore,
 } from '../../ui';
-import { clickSelection } from '../../ui/selection';
 import { quotedNames } from '../../actions/context';
 import {
   activateManagedConfig,
@@ -138,6 +158,8 @@ import {
   type CollabMessage,
   type CollabSession,
   type CollabWorkspace,
+  type CollabTakeover,
+  type CollabNodeActivation as NodeActivation,
   type WorkspaceStopped,
 } from './api';
 import {
@@ -174,6 +196,8 @@ const Tab = {
 } as const;
 type TabId = (typeof Tab)[keyof typeof Tab];
 
+/** The tabs in their order: each with its name and an icon; those at the
+ * end go into the header's "⋯" first as the panel narrows. */
 const TABS: ReadonlyArray<readonly [TabId, LucideIcon]> = [
   [Tab.Workspaces, FolderCog],
   [Tab.Agents, Bot],
@@ -198,69 +222,170 @@ const listText = (items: readonly string[]): string => new Intl.ListFormat(local
  * may be none). */
 const isTab = (v: unknown): v is TabId => TABS.some(([id]) => id === v);
 
+/** What a tab owns of its header (usePanelHeader): New, the selection mode
+ * of its list, its view options (the "⋯" and the empty space's menu). */
+interface TabHeader {
+  onNew?(): void;
+  newLabel?: string;
+  selection?: SelectionModeControl;
+  menu?(): MenuEntry[];
+}
+
+/** What the panel gives each of its views. */
+interface ViewPlace {
+  /** The view's options, kept for its empty space's menu. */
+  setMenu(menu: (() => MenuEntry[]) | undefined): void;
+  /** The empty space's menu: the view's options, then Refresh. */
+  blankMenu(): MenuEntry[];
+  /** The view's element, where its header's New is found from. */
+  root: RefObject<HTMLDivElement | null>;
+}
+
+const Place = createContext<ViewPlace>({ setMenu() {}, blankMenu: () => [], root: { current: null } });
+
+/** The view says what it owns of its header, wherever it is drawn (the
+ * kit's PanelViews: the panel's header while it is the tab shown, its own
+ * section's while it has one). */
+function useTabHeader(part: TabHeader) {
+  const { setMenu } = useContext(Place);
+  usePanelHeader(part);
+  useLayoutEffect(() => setMenu(part.menu));
+}
+
+/** The New of the header a view's element el is under, to anchor what it
+ * opens: its section's, else the panel's (wherever the panel's header is
+ * drawn: the sidebar, a pane, the dock), never another section's. */
+function headerNew(el: Element | null): HTMLElement | null {
+  const NEW = '[data-action="panel.new"]:not([data-folded])';
+  const part = el?.closest<HTMLElement>('[data-view-block]');
+  if (part && part.dataset.viewBlock !== TAB_AREA) return part.querySelector<HTMLElement>(`[data-view-head] ${NEW}`);
+  for (let a = el?.parentElement; a; a = a.parentElement) {
+    const b = [...a.querySelectorAll<HTMLElement>(NEW)].find((x) => !x.closest('[data-view-head]'));
+    if (b) return b;
+  }
+  return null;
+}
+
+/** Refresh, last in each view's menus. */
+function refreshItem(): MenuItem {
+  const loading = useCollab.getState().loading;
+  return {
+    label: t('collab.refresh'),
+    icon: <RefreshCw />,
+    disabled: loading,
+    disabledReason: loading ? 'running' : undefined,
+    run: () => void loadCollab(),
+  };
+}
+
+/** One of the panel's views: what it is given, and its empty space's menu
+ * (what a row or a list opens stops before it). */
+function CollabView({ children }: { children: ReactNode }) {
+  const root = useRef<HTMLDivElement>(null);
+  const menu = useRef<(() => MenuEntry[]) | undefined>(undefined);
+  const place = useMemo<ViewPlace>(
+    () => ({
+      setMenu: (m) => void (menu.current = m),
+      blankMenu: () => [...(menu.current?.() ?? []), 'sep', refreshItem()],
+      root,
+    }),
+    [],
+  );
+  return (
+    <Place.Provider value={place}>
+      <div
+        ref={root}
+        className="collab-view-content"
+        onContextMenu={(e) => {
+          if (!(e.target as Element).closest('input, textarea, [contenteditable="true"]')) openMenu(e, place.blankMenu());
+        }}
+      >
+        {children}
+      </div>
+    </Place.Provider>
+  );
+}
+
+/** The menu items of the commands that act on these objects, after a line. */
+function objectCommands(refs: readonly ObjectRef[]): MenuEntry[] {
+  const ids = refs.length ? commandsFor(refs) : [];
+  return ids.length ? ['sep', ...ids.map((id) => commandItem(id, refs))] : [];
+}
+
+/** A menu of a row's (its own, or the selection's when it is one of them). */
+const rowMenuOf =
+  <T,>(one: (item: T) => MenuEntry[], many?: (items: T[]) => MenuEntry[], refs?: (items: T[]) => ObjectRef[]) =>
+  ({ items }: CollectionTargets<T>): MenuEntry[] => [
+    ...(items.length > 1 && many ? many(items) : one(items[0]!)),
+    ...objectCommands(refs?.(items) ?? []),
+  ];
+
 export function CollabPanel() {
   // The tab chosen comes back when the panel is shown again.
   const [kept, setTab] = usePersistentState<TabId>('collab.tab', Tab.Workspaces);
   const tab = isTab(kept) ? kept : Tab.Workspaces;
-  const loading = useCollab((s) => s.loading);
   const error = useCollab((s) => s.error);
   const viewOnly = useStore((s) => s.viewOnly);
+  // The Agents view's empty state shows the Workspaces view (its tab, or
+  // its section) and has it open its form, once its New it is anchored to is
+  // drawn.
+  const [configureOnShow, setConfigureOnShow] = useState(false);
+  // The header it is under: its "⋯" is the empty space's menu beside the
+  // views (the tab shown's options, then Refresh).
+  const headerStore = useContext(PanelHeaderSlot);
 
   useEffect(() => {
     void loadCollab();
   }, []);
 
-  const refreshLabel = loading ? t('collab.loading') : t('collab.refresh');
+  const content: Record<TabId, () => ReactNode> = {
+    [Tab.Workspaces]: () => (
+      <WorkspacesTab viewOnly={viewOnly} configureOnShow={configureOnShow} onConfigureShown={() => setConfigureOnShow(false)} />
+    ),
+    [Tab.Agents]: () => (
+      <AgentsTab
+        viewOnly={viewOnly}
+        onWorkspaces={() => {
+          setTab(Tab.Workspaces);
+          if (!viewOnly) setConfigureOnShow(true);
+        }}
+      />
+    ),
+    [Tab.Activity]: () => <ActivityTab />,
+    [Tab.Messages]: () => <MessagesTab viewOnly={viewOnly} />,
+    [Tab.Config]: () => <ManagedConfigTab viewOnly={viewOnly} />,
+  };
+  const views: PanelView[] = TABS.map(([id, icon]) => ({
+    id,
+    label: t(`collab.tab.${id}`),
+    icon,
+    render: () => <CollabView>{content[id]()}</CollabView>,
+  }));
+
   return (
-    <div className="collab-panel" data-panel={COLLAB_PLUGIN}>
-      <PanelActions>
-        <Tabs<TabId>
-          idBase="collab"
-          size="sm"
-          aria-label={t('plugins.collab.title')}
-          value={tab}
-          onChange={setTab}
-          tabs={TABS.map(([id, Icon]) => {
-            const label = t(`collab.tab.${id}`);
-            return {
-              value: id,
-              label: (
-                <span className="collab-tab" title={label}>
-                  <Icon aria-hidden />
-                  <span className="collab-tab-label">{label}</span>
-                </span>
-              ),
-            };
-          })}
-        />
-        <button
-          type="button"
-          className="icon"
-          data-action="refresh"
-          title={refreshLabel}
-          aria-label={refreshLabel}
-          aria-busy={loading}
-          disabled={loading}
-          onClick={() => void loadCollab()}
-        >
-          {loading ? <Spinner /> : <RefreshCw />}
-        </button>
-      </PanelActions>
+    <div
+      className="collab-panel"
+      data-panel={COLLAB_PLUGIN}
+      // The panel's empty space beside its views: its header's "⋯".
+      onContextMenu={(e) => {
+        if (!(e.target as Element).closest('input, textarea, [contenteditable="true"]'))
+          openMenu(e, headerStore?.get().menu?.() ?? [refreshItem()]);
+      }}
+    >
       <div className="collab-body">
-        {viewOnly && (
-          <div className="callout">
-            <Lock />
-            <span>{t('collab.viewOnly')}</span>
-          </div>
-        )}
+        {viewOnly && <NoticeBar icon={Lock} text={t('collab.viewOnly')} data-collab-view-only="" />}
         {error && <ErrorState onRetry={() => void loadCollab()}>{error}</ErrorState>}
-        <TabPanel idBase="collab" value={tab}>
-          {tab === Tab.Workspaces && <WorkspacesTab viewOnly={viewOnly} />}
-          {tab === Tab.Agents && <AgentsTab viewOnly={viewOnly} onWorkspaces={() => setTab(Tab.Workspaces)} />}
-          {tab === Tab.Activity && <ActivityTab />}
-          {tab === Tab.Messages && <MessagesTab viewOnly={viewOnly} />}
-          {tab === Tab.Config && <ManagedConfigTab viewOnly={viewOnly} />}
-        </TabPanel>
+        <PanelViews
+          id={COLLAB_PLUGIN}
+          idBase="collab"
+          className="collab-views"
+          bodyClassName="collab-view"
+          label={t('plugins.collab.title')}
+          views={views}
+          value={tab}
+          onChange={(v) => setTab(v as TabId)}
+          header={{ menu: () => [refreshItem()] }}
+        />
       </div>
     </div>
   );
@@ -285,67 +410,40 @@ function EmptyNote({ icon: Icon, text }: { icon: LucideIcon; text: string }) {
   return <EmptyState icon={<Icon />}>{text}</EmptyState>;
 }
 
-/** A box of Rows. */
-const List = ({ children }: { children: ReactNode }) => <ul className="collab-list">{children}</ul>;
-
-/** A row of a List: its head, then its lines and settings. */
-const Row = ({ className, ...p }: ComponentProps<'li'>) => <li {...p} className={className ? `collab-row ${className}` : 'collab-row'} />;
-
 /** A row's first line: its icon, title, tags and actions. */
-const RowHead = (p: Omit<ComponentProps<'div'>, 'className'>) => <div {...p} className="collab-row-head" />;
+const ItemHead = ({ children }: { children: ReactNode }) => <div className="collab-item-head">{children}</div>;
+
+/** A card's first line: its name (an icon, its title, what else names it)
+ * and its badges beside it, or together on the next line where the line
+ * has no room for both, so the name is cut only when it alone is longer
+ * than the line. */
+function FlowHead({ name, badges }: { name: ReactNode; badges?: ReactNode }) {
+  return (
+    <div className="ui-flow collab-item-head collab-flow-head">
+      <span className="collab-item-name">{name}</span>
+      {badges && <span className="ui-flow collab-badges">{badges}</span>}
+    </div>
+  );
+}
 
 /** A row's icon. */
-const RowIcon = ({ icon: Icon }: { icon: LucideIcon }) => <Icon className="collab-row-icon" aria-hidden />;
+const ItemIcon = ({ icon: Icon }: { icon: LucideIcon }) => <Icon className="collab-row-icon" aria-hidden />;
 
 /** A row's title (mono: an id). */
-const RowTitle = ({ mono, children }: { mono?: boolean; children: ReactNode }) => (
+const ItemTitle = ({ mono, children }: { mono?: boolean; children: ReactNode }) => (
   <span className={mono ? 'collab-row-title mono ellipsis' : 'collab-row-title ellipsis'}>{children}</span>
 );
 
 /** A line of a row in the dim text: one line cut short (ellipsis, the
- * whole in title), or a path (code). */
-function RowSub({ ellipsis, code, title, children }: { ellipsis?: boolean; code?: boolean; title?: string; children: ReactNode }) {
-  const className = ['collab-row-sub', code && 'collab-path', (ellipsis || code) && 'ellipsis'].filter(Boolean).join(' ');
-  return code ? (
-    <code className={className} title={title}>
-      {children}
-    </code>
-  ) : (
-    <div className={className} title={title}>
-      {children}
-    </div>
+ * whole in its hint), or a path (code). */
+function ItemSub({ ellipsis, code, hint, children }: { ellipsis?: boolean; code?: boolean; hint?: string; children: ReactNode }) {
+  const className = ['collab-item-sub', code && 'collab-path', (ellipsis || code) && 'ellipsis'].filter(Boolean).join(' ');
+  return (
+    <Tooltip content={hint}>{code ? <code className={className}>{children}</code> : <div className={className}>{children}</div>}</Tooltip>
   );
 }
 
-/** A card: its title, then its fields; a form when it submits. */
-function Card({
-  title,
-  onSubmit,
-  children,
-  ...p
-}: {
-  title: string;
-  onSubmit?: (e: FormEvent<HTMLFormElement>) => void;
-  children: ReactNode;
-}) {
-  const body = (
-    <>
-      <div className="collab-card-title">{title}</div>
-      {children}
-    </>
-  );
-  return onSubmit ? (
-    <form {...p} className="collab-card" onSubmit={onSubmit}>
-      {body}
-    </form>
-  ) : (
-    <div {...p} className="collab-card">
-      {body}
-    </div>
-  );
-}
-
-/** A field of a card: its name above its control, which a press on the
+/** A field of a form: its name above its control, which a press on the
  * name focuses (a picker's, a button, is beside it instead: picker). */
 function Field({ label, picker, children, ...p }: { label: string; picker?: boolean; children: ReactNode }) {
   const El = picker ? 'div' : 'label';
@@ -357,17 +455,15 @@ function Field({ label, picker, children, ...p }: { label: string; picker?: bool
   );
 }
 
-/** A card's or a confirmation's buttons, at the end. */
-const Actions = ({ children }: { children: ReactNode }) => <div className="collab-actions">{children}</div>;
-
 /** A heading of a tab's lists. */
 const Heading = ({ children }: { children: ReactNode }) => <h4 className="collab-heading">{children}</h4>;
 
-/** A setting of a row or form: its name, and its control at the end. */
+/** A setting of a row or form: its name, and its control at the end of
+ * the line, or under the name where the line has no room for both. */
 function Setting({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="collab-setting">
-      <span className="collab-setting-label">{label}</span>
+    <div className="ui-flow collab-setting">
+      <span className="collab-setting-label ellipsis">{label}</span>
       {children}
     </div>
   );
@@ -417,10 +513,53 @@ function CrossModeChoice({
   );
 }
 
+/** A row's buttons: one line, those that do not fit in its "⋯". The bar
+ * asks its row for its width as its flex basis, so it has a row of its
+ * own: in the row's column of lines that basis would be its height. */
+function ItemActions({ label, items }: { label: string; items: ActionBarItem[] }) {
+  if (!items.length) return null;
+  return (
+    <div className="collab-item-actions">
+      <ActionBar label={label} items={items} />
+    </div>
+  );
+}
+
+/** A button of a row that ends what runs, held when that is its guard (a
+ * click that cannot be held asks): a custom item of the row's buttons. */
+function holdItem(o: {
+  id: string;
+  label: string;
+  hint: string;
+  disabled?: boolean;
+  onConfirm(): void;
+  onFallback(): void;
+}): ActionBarItem {
+  return {
+    id: `${o.id}-hold`,
+    kind: 'custom',
+    label: o.label,
+    priority: 1,
+    render: () => (
+      <HoldButton
+        className="sm"
+        danger
+        data-action={o.id}
+        disabled={o.disabled}
+        hint={o.hint}
+        onConfirm={o.onConfirm}
+        onFallback={o.onFallback}
+      >
+        {o.label}
+      </HoldButton>
+    ),
+  };
+}
+
 /** The machines a workspace is configured on: every machine of the hub, in
  * the sidebar's order, by name (a collaboration node is a machine of this
  * hub, by its id). */
-function nodeItems(order: readonly string[], machines: Record<string, MachineState>): PickerItem[] {
+function nodeItems(order: readonly string[], machines: Record<string, MachineState>): DropdownItem[] {
   return order.flatMap((id) => {
     const m = machines[id];
     if (!m) return [];
@@ -445,8 +584,8 @@ function workspaceItems(
   layout: Layout | undefined,
   workspaces: readonly CollabWorkspace[],
   sessions: readonly CollabSession[],
-): PickerItem[] {
-  const items: PickerItem[] = (layout?.workspaces ?? []).map((w) => ({
+): DropdownItem[] {
+  const items: DropdownItem[] = (layout?.workspaces ?? []).map((w) => ({
     value: w.id,
     label: workspaceTitle(node, w),
     description: w.cwd || undefined,
@@ -466,30 +605,6 @@ const copyText = (text: string) => void copyWithFeedback(text);
 
 /** Shows a folder of machine node in the File Explorer (while it is on). */
 const revealFolder = (node: string, path: string) => serviceRegistry.peek(FileOpenerService)?.revealInExplorer(node, path);
-
-/** A row's menu at the pointer, or under the button that opens it. */
-function menuAt(e: MouseEvent, entries: MenuEntry[]) {
-  if (e.type === 'contextmenu') return openMenu(e, entries);
-  const r = e.currentTarget.getBoundingClientRect();
-  openMenu(
-    { clientX: r.left, clientY: r.bottom + 2, preventDefault: () => e.preventDefault(), stopPropagation: () => e.stopPropagation() },
-    entries,
-  );
-}
-
-/** A row's click with ⌘/Ctrl or Shift selects it with others, as in every
- * list (ui/useSelection.ts); a plain click, and a click on one of the
- * row's controls, is not the selection's. */
-const pickRow = (sel: ListSelection, id: string) => (e: MouseEvent) => {
-  if (clickSelection(e) === 'only') return;
-  if ((e.target as HTMLElement).closest('button, input, select, a, [role="switch"], [role="radio"], [role="combobox"]')) return;
-  sel.click(e, id);
-};
-
-/** A Shift-click selects rows, not their text. */
-const noTextRange = (e: MouseEvent) => {
-  if (e.shiftKey && !(e.target as HTMLElement).closest('input, textarea')) e.preventDefault();
-};
 
 /** How many of a workspace's agents have their MCP server: nothing with no
  * agent there, else the count, drawn as the worst of their states. */
@@ -541,36 +656,67 @@ function offCount(list: readonly CollabWorkspace[]) {
   };
 }
 
-function WorkspacesTab({ viewOnly }: { viewOnly: boolean }) {
+const workspaceKeyOf = (w: CollabWorkspace) => w.workspaceKey;
+/** The workspace of a machine's layout a collaboration setup is of. */
+const workspaceRef = (w: CollabWorkspace): ObjectRef => ({ kind: 'workspace', m: w.nodeId, ws: w.workspaceId });
+
+function WorkspacesTab({
+  viewOnly,
+  configureOnShow,
+  onConfigureShown,
+}: {
+  viewOnly: boolean;
+  /** Open the form as soon as the header's New is drawn. */
+  configureOnShow: boolean;
+  onConfigureShown(): void;
+}) {
+  const { root, blankMenu } = useContext(Place);
   const workspaces = useCollab((s) => s.workspaces);
   const sessions = useCollab((s) => s.sessions);
   const machines = useStore((s) => s.machines);
-  const order = useStore((s) => s.order);
-  const shownMachine = useStore((s) => s.machineId);
-  const shownWorkspace = useStore((s) => s.workspaceId);
-  // The machine and workspace chosen, else the ones shown (or the first);
-  // what the card was set to comes back when the panel is shown again.
-  const [pickedNode, setPickedNode] = usePersistentState<string | undefined>('collab.configure.node', undefined);
-  const nodes = useMemo(() => nodeItems(order, machines), [order, machines]);
-  const isNode = (id: string | undefined): id is string => !!id && nodes.some((n) => n.value === id);
-  const nodeId = isNode(pickedNode) ? pickedNode : isNode(shownMachine) ? shownMachine : nodes[0]?.value;
-  const [pickedWorkspace, setPickedWorkspace] = usePersistentState<string | undefined>('collab.configure.workspace', undefined, {
-    scope: nodeId ?? '',
-  });
-  const layout = useTerms((s) => (nodeId ? s.machines[nodeId]?.layout : undefined));
-  const choices = useMemo(
-    () => (nodeId ? workspaceItems(nodeId, layout, workspaces, sessions) : []),
-    [nodeId, layout, workspaces, sessions],
-  );
-  const shownHere = nodeId === shownMachine && choices.some((w) => w.value === shownWorkspace) ? shownWorkspace : undefined;
-  const workspaceId = pickedWorkspace ?? shownHere ?? choices[0]?.value;
-  const [mcpEnabled, setMcpEnabled] = usePersistentState('collab.configure.mcp', false);
-  const [managedConfigEnabled, setManagedConfigEnabled] = usePersistentState('collab.configure.managedConfig', false);
-  const [crossMode, setCrossMode] = usePersistentState<CrossWorkspaceMode>('collab.configure.cross', CrossWorkspace.AlwaysAsk);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const [renaming, setRenaming] = useState<string>();
+  const [selection, setSelection] = useState<SelectionStore['value']>({ selection: [] });
+  const mode = useSelectionMode();
   const layouts = useTerms((s) => s.machines);
+  // What the popover is anchored to: the button that opened it while it is
+  // there (the empty state's), else the header's New, else the panel.
+  const opener = useRef<Element | null>(null);
+  const anchor = useMemo<RefObject<Element | null>>(
+    () => ({
+      get current() {
+        const el = opener.current;
+        return el?.isConnected ? el : (headerNew(root.current) ?? root.current);
+      },
+    }),
+    [root],
+  );
+  // Configuring a workspace: a popover, opened again by the button that
+  // opened it, closed by a second press of New.
+  const [configuring, setConfiguring] = useState(false);
+  const configure = (from: Element | null) => {
+    opener.current = from;
+    setConfiguring((open) => !open || !!from);
+  };
+  // After the header drew the tab's New (its layout effects), not before:
+  // the popover is placed by it as it opens.
+  useEffect(() => {
+    if (!configureOnShow) return;
+    onConfigureShown();
+    opener.current = null;
+    // In a section of its own, the section comes into view first.
+    root.current?.closest('[data-view-block]')?.scrollIntoView?.({ block: 'nearest' });
+    setConfiguring(true);
+    // Once, as asked.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [configureOnShow]);
+
+  useTabHeader({
+    onNew: viewOnly ? undefined : () => configure(null),
+    newLabel: t('collab.workspaces.addTitle'),
+    selection: viewOnly || workspaces.length === 0 ? undefined : mode,
+  });
 
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -599,6 +745,7 @@ function WorkspacesTab({ viewOnly }: { viewOnly: boolean }) {
   const failed = (r: { failed: { error: unknown }[] }, n: number) => {
     if (r.failed.length) throw new Error(t('ui.batch.failed', { failed: r.failed.length, n, error: collabErrorText(r.failed[0].error) }));
   };
+  const clearSelection = () => setSelection({ selection: [] });
 
   /** Turns Collaboration MCP off in workspaces: it cancels the prompts
    * waiting for the user there and cuts the running agents off their
@@ -686,7 +833,7 @@ function WorkspacesTab({ viewOnly }: { viewOnly: boolean }) {
     await run(async () => {
       const ended = new Map<CollabWorkspace, WorkspaceStopped>();
       const r = await runBatch(list, async (w) => void ended.set(w, await stopWorkspace(w.nodeId, w.workspaceId)));
-      sel.clear();
+      clearSelection();
       if (ended.size)
         stopped(
           list,
@@ -724,7 +871,7 @@ function WorkspacesTab({ viewOnly }: { viewOnly: boolean }) {
     await run(async () => {
       const ended: WorkspaceStopped[] = [];
       const r = await runBatch(list, async (w) => void ended.push(await removeWorkspace(w.nodeId, w.workspaceId)));
-      sel.clear();
+      clearSelection();
       const done = ended;
       const agents = done.reduce((n, x) => n + x.stoppedAgents.length, 0);
       const terminals = done.reduce((n, x) => n + x.closedTerminals.length, 0);
@@ -739,12 +886,6 @@ function WorkspacesTab({ viewOnly }: { viewOnly: boolean }) {
   };
 
   const show = (ws: CollabWorkspace) => showWorkspace(ws.nodeId, ws.workspaceId);
-
-  // Workspaces selected together: their menu, the bar and Delete act on all
-  // of them, each item on those it applies to (and saying how many).
-  const keys = useMemo(() => workspaces.map((w) => w.workspaceKey), [workspaces]);
-  const picked = (ids: string[]) => workspaces.filter((w) => ids.includes(w.workspaceKey));
-  const sel = useSelection({ ids: keys, enabled: !viewOnly, onDelete: (ids) => void removeMany(picked(ids)) });
 
   /** Stop as a menu item: held when that is its guard, asking otherwise
    * (from the keyboard the menu asks for a held item itself). */
@@ -779,11 +920,6 @@ function WorkspacesTab({ viewOnly }: { viewOnly: boolean }) {
       },
     ];
   };
-
-  const menuOf = (ws: CollabWorkspace): MenuEntry[] => {
-    const many = sel.menu(ws.workspaceKey);
-    return many.length > 1 ? manyMenu(picked(many)) : oneMenu(ws);
-  };
   const oneMenu = (ws: CollabWorkspace): MenuEntry[] => [
     { label: t('collab.workspaces.show'), icon: <Eye />, disabled: !inLayout(ws), run: () => show(ws) },
     { label: t('collab.copyId'), icon: <Copy />, run: () => copyText(`${ws.nodeId}/${ws.workspaceId}`) },
@@ -800,34 +936,88 @@ function WorkspacesTab({ viewOnly }: { viewOnly: boolean }) {
     'sep',
     { label: t('collab.rename'), icon: <Pencil />, disabled: viewOnly || !inLayout(ws), run: () => setRenaming(ws.workspaceKey) },
   ];
+  /** A row's menu: of the workspaces selected when it is one of them, then
+   * the commands that act on workspaces. */
+  const rowMenu = rowMenuOf(oneMenu, manyMenu, (list) => list.map(workspaceRef));
+
+  const rowActions = (ws: CollabWorkspace): ActionBarItem[] => {
+    const items: ActionBarItem[] = [];
+    if (inLayout(ws)) items.push({ id: 'show', kind: 'text', label: t('collab.workspaces.show'), priority: 2, onPress: () => show(ws) });
+    if (viewOnly) return items;
+    const why = busy ? ('running' as const) : undefined;
+    const label = t('collab.workspaces.stop');
+    items.push(
+      // Agents are there, none at work: held (a click that cannot be held
+      // asks).
+      stopGuard(stopCount([ws], sessions)) === 'hold'
+        ? holdItem({
+            id: 'stop',
+            label,
+            hint: t('collab.holdTo', { what: stopHold([ws]) }),
+            disabled: busy,
+            onConfirm: () => void stop(ws, true),
+            onFallback: () => void stop(ws),
+          })
+        : { id: 'stop', kind: 'text', label, priority: 1, disabledReason: why, onPress: () => void stop(ws) },
+      {
+        id: 'delete',
+        kind: 'text',
+        label: t('collab.workspaces.delete'),
+        danger: true,
+        disabledReason: why,
+        onPress: () => void removeMany([ws]),
+      },
+    );
+    return items;
+  };
 
   return (
     <TabSection hint={t('collab.workspaces.hint')} error={err}>
       {workspaces.length === 0 ? (
-        <EmptyNote icon={FolderCog} text={t('collab.workspaces.empty')} />
+        <EmptyState
+          icon={<FolderCog />}
+          action={
+            viewOnly
+              ? undefined
+              : {
+                  label: t('collab.workspaces.configure'),
+                  'data-action': 'configure',
+                  onPress: () => configure(root.current?.querySelector('[data-action="configure"]') ?? null),
+                }
+          }
+        >
+          {t('collab.workspaces.empty')}
+        </EmptyState>
       ) : (
-        <div className="collab-select" {...sel.listProps}>
-          {sel.count > 1 && (
-            <SelectionBar count={sel.count} onClear={sel.clear}>
-              <button type="button" className="sm" data-bulk="menu" onClick={(e) => menuAt(e, manyMenu(picked(sel.selected)))}>
-                {t('collab.selection.actions')}
-              </button>
-            </SelectionBar>
+        <List<CollabWorkspace>
+          label={t('collab.tab.workspaces')}
+          className="collab-list"
+          items={workspaces}
+          getKey={workspaceKeyOf}
+          textValue={nameOf}
+          refOf={workspaceRef}
+          multiple={!viewOnly}
+          selection={{ value: selection, set: setSelection }}
+          selectionMode={viewOnly ? undefined : mode}
+          batchActions={({ items }) => (
+            <button
+              type="button"
+              className="sm"
+              data-bulk="menu"
+              onClick={(e) => openMenuAt(e.currentTarget, items.length > 1 ? manyMenu(items) : oneMenu(items[0]!))}
+            >
+              {t('collab.selection.actions')}
+            </button>
           )}
-          <List>
-            {workspaces.map((ws) => {
-              const guard = stopGuard(stopCount([ws], sessions));
-              return (
-                <Row
-                  key={ws.workspaceKey}
-                  data-workspace={ws.workspaceKey}
-                  data-sel-id={ws.workspaceKey}
-                  className={sel.isSelected(ws.workspaceKey) ? 'picked' : undefined}
-                  onClick={pickRow(sel, ws.workspaceKey)}
-                  onMouseDown={noTextRange}
-                  onContextMenu={(e) => menuAt(e, menuOf(ws))}
-                >
-                  <RowHead title={`${ws.nodeId}/${ws.workspaceId}`}>
+          onDelete={viewOnly ? undefined : ({ items }) => void removeMany(items)}
+          onRename={viewOnly ? undefined : (key, ws) => inLayout(ws) && setRenaming(key)}
+          rowMenu={rowMenu}
+          blankMenu={blankMenu}
+          renderRow={(ws) => (
+            <div className="collab-item" data-workspace={ws.workspaceKey}>
+              <FlowHead
+                name={
+                  <>
                     {renaming === ws.workspaceKey ? (
                       <InlineRename
                         value={inLayout(ws)?.name ?? ''}
@@ -839,152 +1029,183 @@ function WorkspacesTab({ viewOnly }: { viewOnly: boolean }) {
                         }}
                       />
                     ) : (
-                      <span
-                        className="collab-row-title ellipsis"
-                        data-rename=""
-                        title={!viewOnly && inLayout(ws) ? t('collab.renameHint') : undefined}
-                        onDoubleClick={() => !viewOnly && inLayout(ws) && setRenaming(ws.workspaceKey)}
-                      >
-                        <WorkspaceName node={ws.nodeId} id={ws.workspaceId} />
-                      </span>
-                    )}
-                    <RowSub ellipsis>{machines[ws.nodeId]?.label ?? ws.nodeId}</RowSub>
-                    <McpCoverage sessions={sessionsOf(ws)} />
-                  </RowHead>
-                  <Setting label={t('collab.workspaces.mcp')}>
-                    <Switch
-                      checked={ws.mcpEnabled}
-                      label={t('collab.workspaces.mcp')}
-                      disabled={viewOnly || busy}
-                      toggle="mcp"
-                      onChange={(on) => void (on ? apply(ws.nodeId, ws.workspaceId, { mcpEnabled: true }) : turnOff([ws]))}
-                    />
-                  </Setting>
-                  <Setting label={t('collab.workspaces.managedConfig')}>
-                    <Switch
-                      checked={ws.managedConfigEnabled}
-                      label={t('collab.workspaces.managedConfig')}
-                      disabled={viewOnly || busy}
-                      toggle="managedConfig"
-                      onChange={(on) => void apply(ws.nodeId, ws.workspaceId, { managedConfigEnabled: on })}
-                    />
-                  </Setting>
-                  <Setting label={t('collab.workspaces.crossMode')}>
-                    <CrossModeChoice
-                      value={ws.crossWorkspaceMode}
-                      disabled={viewOnly || busy}
-                      onChange={(mode) => void apply(ws.nodeId, ws.workspaceId, { crossWorkspaceMode: mode })}
-                    />
-                  </Setting>
-                  <div className="collab-row-actions">
-                    {inLayout(ws) && (
-                      <button type="button" className="sm" data-action="show" onClick={() => show(ws)}>
-                        {t('collab.workspaces.show')}
-                      </button>
-                    )}
-                    {!viewOnly && (
-                      <>
-                        {guard === 'hold' ? (
-                          // Agents are there, none at work: held (a click that
-                          // cannot be held asks).
-                          <HoldButton
-                            className="sm"
-                            danger
-                            data-action="stop"
-                            disabled={busy}
-                            hint={t('collab.holdTo', { what: stopHold([ws]) })}
-                            onConfirm={() => void stop(ws, true)}
-                            onFallback={() => void stop(ws)}
-                          >
-                            {t('collab.workspaces.stop')}
-                          </HoldButton>
-                        ) : (
-                          <button type="button" className="sm" data-action="stop" disabled={busy} onClick={() => void stop(ws)}>
-                            {t('collab.workspaces.stop')}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="sm danger"
-                          data-action="delete"
-                          disabled={busy}
-                          onClick={() => void removeMany([ws])}
+                      <Tooltip content={!viewOnly && inLayout(ws) ? t('collab.renameHint') : undefined}>
+                        <span
+                          className="collab-row-title ellipsis"
+                          data-rename=""
+                          onDoubleClick={() => !viewOnly && inLayout(ws) && setRenaming(ws.workspaceKey)}
                         >
-                          {t('collab.workspaces.delete')}
-                        </button>
-                      </>
+                          <WorkspaceName node={ws.nodeId} id={ws.workspaceId} />
+                        </span>
+                      </Tooltip>
                     )}
-                  </div>
-                </Row>
-              );
-            })}
-          </List>
-        </div>
+                    <ItemSub ellipsis hint={`${ws.nodeId}/${ws.workspaceId}`}>
+                      {machines[ws.nodeId]?.label ?? ws.nodeId}
+                    </ItemSub>
+                  </>
+                }
+                badges={sessionsOf(ws).some((s) => s.mcp) ? <McpCoverage sessions={sessionsOf(ws)} /> : undefined}
+              />
+              <Setting label={t('collab.workspaces.mcp')}>
+                <Switch
+                  checked={ws.mcpEnabled}
+                  label={t('collab.workspaces.mcp')}
+                  disabled={viewOnly || busy}
+                  toggle="mcp"
+                  onChange={(on) => void (on ? apply(ws.nodeId, ws.workspaceId, { mcpEnabled: true }) : turnOff([ws]))}
+                />
+              </Setting>
+              <Setting label={t('collab.workspaces.managedConfig')}>
+                <Switch
+                  checked={ws.managedConfigEnabled}
+                  label={t('collab.workspaces.managedConfig')}
+                  disabled={viewOnly || busy}
+                  toggle="managedConfig"
+                  onChange={(on) => void apply(ws.nodeId, ws.workspaceId, { managedConfigEnabled: on })}
+                />
+              </Setting>
+              <Setting label={t('collab.workspaces.crossMode')}>
+                <CrossModeChoice
+                  value={ws.crossWorkspaceMode}
+                  disabled={viewOnly || busy}
+                  onChange={(mode) => void apply(ws.nodeId, ws.workspaceId, { crossWorkspaceMode: mode })}
+                />
+              </Setting>
+              <ItemActions label={nameOf(ws)} items={rowActions(ws)} />
+            </div>
+          )}
+        />
       )}
-      {!viewOnly && (
-        <Card
-          title={t('collab.workspaces.addTitle')}
-          data-configure-workspace=""
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (!nodeId || !workspaceId) return;
-            const name = choices.find((w) => w.value === workspaceId)?.label ?? workspaceId;
-            void run(async () => {
-              await setWorkspaceToggles(nodeId, workspaceId, { mcpEnabled, managedConfigEnabled, crossWorkspaceMode: crossMode });
-              // What came of it: the workspace's row shows the rest.
-              showToast(t('collab.workspaces.applied', { name, machine: machines[nodeId]?.label ?? nodeId }));
-            });
-          }}
-        >
-          <div className="collab-fields">
-            <Field label={t('collab.workspaces.node')} picker data-field="node">
-              <Picker
-                items={nodes}
-                value={nodeId}
-                keepOrder
-                noneLabel={t('collab.workspaces.noNode')}
-                placeholder={t('collab.workspaces.findNode')}
-                label={t('collab.workspaces.node')}
-                aria-label={t('collab.workspaces.node')}
-                onChange={(id) => setPickedNode(id)}
-              />
-            </Field>
-            <Field label={t('collab.workspaces.workspace')} picker data-field="workspace">
-              <Picker
-                items={choices}
-                value={workspaceId}
-                keepOrder
-                disabled={!nodeId}
-                noneLabel={t('collab.workspaces.noWorkspace')}
-                placeholder={t('collab.workspaces.findWorkspace')}
-                emptyText={t('collab.workspaces.noWorkspaces')}
-                label={t('collab.workspaces.workspace')}
-                aria-label={t('collab.workspaces.workspace')}
-                // A workspace this page cannot list (its machine not shown
-                // yet) is chosen by its id.
-                create={(id) => t('collab.workspaces.useId', { id })}
-                onCreate={setPickedWorkspace}
-                onChange={setPickedWorkspace}
-              />
-            </Field>
-          </div>
-          <Setting label={t('collab.workspaces.mcp')}>
-            <Switch checked={mcpEnabled} label={t('collab.workspaces.mcp')} onChange={setMcpEnabled} />
-          </Setting>
-          <Setting label={t('collab.workspaces.managedConfig')}>
-            <Switch checked={managedConfigEnabled} label={t('collab.workspaces.managedConfig')} onChange={setManagedConfigEnabled} />
-          </Setting>
-          <Setting label={t('collab.workspaces.crossMode')}>
-            <CrossModeChoice value={crossMode} onChange={setCrossMode} />
-          </Setting>
-          <Actions>
-            <button type="submit" className="primary" disabled={busy || !nodeId || !workspaceId}>
+      {!viewOnly && <ConfigureWorkspace open={configuring} anchor={anchor} busy={busy} run={run} onClose={() => setConfiguring(false)} />}
+    </TabSection>
+  );
+}
+
+/** Configuring a workspace, in a popover under the button that asked (the
+ * header's New, or the empty state's): its machine and one of its
+ * workspaces (the ones shown by default), its switches and its cross-
+ * workspace access; applying says what came of it and closes it. What it
+ * was set to comes back the next time. */
+function ConfigureWorkspace({
+  open,
+  anchor,
+  busy,
+  run,
+  onClose,
+}: {
+  open: boolean;
+  anchor: RefObject<Element | null>;
+  busy: boolean;
+  run(fn: () => Promise<unknown>): Promise<void>;
+  onClose(): void;
+}) {
+  const workspaces = useCollab((s) => s.workspaces);
+  const sessions = useCollab((s) => s.sessions);
+  const machines = useStore((s) => s.machines);
+  const order = useStore((s) => s.order);
+  const shownMachine = useStore((s) => s.machineId);
+  const shownWorkspace = useStore((s) => s.workspaceId);
+  // The machine and workspace chosen, else the ones shown (or the first).
+  const [pickedNode, setPickedNode] = usePersistentState<string | undefined>('collab.configure.node', undefined);
+  const nodes = useMemo(() => nodeItems(order, machines), [order, machines]);
+  const isNode = (id: string | undefined): id is string => !!id && nodes.some((n) => n.value === id);
+  const nodeId = isNode(pickedNode) ? pickedNode : isNode(shownMachine) ? shownMachine : nodes[0]?.value;
+  const [pickedWorkspace, setPickedWorkspace] = usePersistentState<string | undefined>('collab.configure.workspace', undefined, {
+    scope: nodeId ?? '',
+  });
+  const layout = useTerms((s) => (nodeId ? s.machines[nodeId]?.layout : undefined));
+  const choices = useMemo(
+    () => (nodeId ? workspaceItems(nodeId, layout, workspaces, sessions) : []),
+    [nodeId, layout, workspaces, sessions],
+  );
+  const shownHere = nodeId === shownMachine && choices.some((w) => w.value === shownWorkspace) ? shownWorkspace : undefined;
+  const workspaceId = pickedWorkspace ?? shownHere ?? choices[0]?.value;
+  const [mcpEnabled, setMcpEnabled] = usePersistentState('collab.configure.mcp', false);
+  const [managedConfigEnabled, setManagedConfigEnabled] = usePersistentState('collab.configure.managedConfig', false);
+  const [crossMode, setCrossMode] = usePersistentState<CrossWorkspaceMode>('collab.configure.cross', CrossWorkspace.AlwaysAsk);
+  const blocked = busy
+    ? ('running' as const)
+    : !nodeId
+      ? { text: t('collab.workspaces.noNode') }
+      : !workspaceId
+        ? { text: t('collab.workspaces.noWorkspace') }
+        : undefined;
+
+  return (
+    <Popover
+      open={open}
+      anchor={anchor}
+      placement="bottom end"
+      label={t('collab.workspaces.addTitle')}
+      className="collab-configure-popover"
+      data-configure-workspace=""
+      onClose={onClose}
+    >
+      <form
+        className="collab-configure"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!nodeId || !workspaceId || busy) return;
+          const name = choices.find((w) => w.value === workspaceId)?.label ?? workspaceId;
+          void run(async () => {
+            await setWorkspaceToggles(nodeId, workspaceId, { mcpEnabled, managedConfigEnabled, crossWorkspaceMode: crossMode });
+            // What came of it: the workspace's row shows the rest.
+            showToast(t('collab.workspaces.applied', { name, machine: machines[nodeId]?.label ?? nodeId }));
+            onClose();
+          });
+        }}
+      >
+        <div className="collab-configure-title">{t('collab.workspaces.addTitle')}</div>
+        <div className="collab-fields">
+          <Field label={t('collab.workspaces.node')} picker data-field="node">
+            <Dropdown
+              items={nodes}
+              value={nodeId}
+              keepOrder
+              noneLabel={t('collab.workspaces.noNode')}
+              placeholder={t('collab.workspaces.findNode')}
+              label={t('collab.workspaces.node')}
+              aria-label={t('collab.workspaces.node')}
+              onChange={(id) => setPickedNode(id)}
+            />
+          </Field>
+          <Field label={t('collab.workspaces.workspace')} picker data-field="workspace">
+            <Dropdown
+              items={choices}
+              value={workspaceId}
+              keepOrder
+              disabled={!nodeId}
+              noneLabel={t('collab.workspaces.noWorkspace')}
+              placeholder={t('collab.workspaces.findWorkspace')}
+              emptyText={t('collab.workspaces.noWorkspaces')}
+              label={t('collab.workspaces.workspace')}
+              aria-label={t('collab.workspaces.workspace')}
+              // A workspace this page cannot list (its machine not shown
+              // yet) is chosen by its id.
+              create={(id) => t('collab.workspaces.useId', { id })}
+              onCreate={setPickedWorkspace}
+              onChange={setPickedWorkspace}
+            />
+          </Field>
+        </div>
+        <Setting label={t('collab.workspaces.mcp')}>
+          <Switch checked={mcpEnabled} label={t('collab.workspaces.mcp')} onChange={setMcpEnabled} />
+        </Setting>
+        <Setting label={t('collab.workspaces.managedConfig')}>
+          <Switch checked={managedConfigEnabled} label={t('collab.workspaces.managedConfig')} onChange={setManagedConfigEnabled} />
+        </Setting>
+        <Setting label={t('collab.workspaces.crossMode')}>
+          <CrossModeChoice value={crossMode} onChange={setCrossMode} />
+        </Setting>
+        <div className="collab-actions">
+          <Tooltip disabledReason={blocked}>
+            <button type="submit" className="primary" {...disabledTriggerProps(blocked)}>
               {t('collab.workspaces.save')}
             </button>
-          </Actions>
-        </Card>
-      )}
-    </TabSection>
+          </Tooltip>
+        </div>
+      </form>
+    </Popover>
   );
 }
 
@@ -1043,13 +1264,23 @@ const mayRun = (s: CollabSession): boolean =>
  * another client's; Remove ends it. */
 const removable = (s: CollabSession): boolean => !shownChat(s) || (s.state ?? 'unknown') === 'unknown';
 
+/** The chats of agents, for the commands that act on chats. */
+const chatRefs = (list: readonly CollabSession[]): ObjectRef[] =>
+  list.filter((s) => s.chat).map((s) => ({ kind: 'chat', m: s.nodeId, chat: s.sessionId }));
+
+type AgentRow = { s: CollabSession; depth: number };
+const agentKey = (r: AgentRow) => r.s.sessionId;
+const takeoverKey = (v: CollabTakeover) => v.viewId;
+
 function AgentsTab({ viewOnly, onWorkspaces }: { viewOnly: boolean; onWorkspaces(): void }) {
+  const { blankMenu } = useContext(Place);
   const sessions = useCollab((s) => s.sessions);
   const takeovers = useCollab((s) => s.takeovers);
   const machines = useStore((s) => s.machines);
   const filesOn = usePluginOn('files');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const mode = useSelectionMode();
   // Which agents' permissions are unfolded comes back with the panel.
   const [open, setOpen] = usePersistentState<Record<string, boolean>>('collab.agents.permissions', {});
   const tree = useMemo(() => agentTree(sessions), [sessions]);
@@ -1057,6 +1288,8 @@ function AgentsTab({ viewOnly, onWorkspaces }: { viewOnly: boolean; onWorkspaces
   const byId = useMemo(() => new Map(sessions.map((s) => [s.sessionId, s])), [sessions]);
   // Followed, so that a workspace this page reads later becomes a link.
   useTerms((s) => s.machines);
+
+  useTabHeader({ selection: viewOnly || sessions.length === 0 ? undefined : mode });
 
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -1090,8 +1323,6 @@ function AgentsTab({ viewOnly, onWorkspaces }: { viewOnly: boolean; onWorkspaces
   // Agents selected together: their menu, the bar and Delete act on all of
   // them, each item on those it applies to (and saying how many), after the
   // guard what they end calls for.
-  const ids = useMemo(() => tree.map(({ s }) => s.sessionId), [tree]);
-  const picked = (list: string[]) => tree.map(({ s }) => s).filter((s) => list.includes(s.sessionId));
   const askMany = (list: CollabSession[], what: 'stop' | 'delete') =>
     confirmDialog({
       title: t(`collab.agents.${what}NTitle`, { n: list.length }),
@@ -1169,15 +1400,6 @@ function AgentsTab({ viewOnly, onWorkspaces }: { viewOnly: boolean; onWorkspaces
     }
     await run(async () => failed(await runBatch(list, (s) => endSession(s.sessionId)), list.length));
   };
-  const sel = useSelection({
-    ids,
-    enabled: !viewOnly,
-    onDelete: (list) => void removeMany(picked(list).filter(shownChat)),
-    onRename: (id) => {
-      const s = sessions.find((x) => x.sessionId === id);
-      if (s && shownChat(s)) setRenaming(id);
-    },
-  });
   const manyMenu = (list: CollabSession[]): MenuEntry[] => {
     const running = list.filter((s) => s.chat && s.running);
     const shown = list.filter(shownChat);
@@ -1199,10 +1421,6 @@ function AgentsTab({ viewOnly, onWorkspaces }: { viewOnly: boolean; onWorkspaces
         ? [{ label: t('collab.agents.endN', { n: ended.length }), icon: <Trash2 />, disabled: busy, run: () => void endMany(ended) }]
         : []),
     ];
-  };
-  const menuOf = (s: CollabSession): MenuEntry[] => {
-    const many = sel.menu(s.sessionId);
-    return many.length > 1 ? manyMenu(picked(many)) : oneMenu(s);
   };
   /** An agent's menu: what shows it and where it works, its ids, then what
    * ends it, then its name. */
@@ -1233,6 +1451,71 @@ function AgentsTab({ viewOnly, onWorkspaces }: { viewOnly: boolean; onWorkspaces
       { label: t('collab.rename'), icon: <Pencil />, disabled: viewOnly || !shown, run: () => setRenaming(s.sessionId) },
     ];
   };
+  const rowMenu = rowMenuOf<AgentRow>(
+    (r) => oneMenu(r.s),
+    (rows) => manyMenu(rows.map((r) => r.s)),
+    (rows) => chatRefs(rows.map((r) => r.s)),
+  );
+  const toggleSettings = (id: string) =>
+    setOpen((o) => {
+      // Only the agents there are now are kept.
+      const next = Object.fromEntries(Object.entries(o).filter(([k]) => byId.has(k)));
+      if (next[id]) delete next[id];
+      else next[id] = true;
+      return next;
+    });
+
+  const rowActions = (s: CollabSession): ActionBarItem[] => {
+    const shown = shownChat(s);
+    const why = viewOnly ? ('viewOnly' as const) : busy ? ('running' as const) : undefined;
+    const settings = !!open[s.sessionId];
+    const items: ActionBarItem[] = [];
+    if (shown)
+      items.push({ id: 'show', kind: 'text', label: t('collab.agents.show'), priority: 2, onPress: () => void run(() => showAgent(s)) });
+    if (s.chat && s.running)
+      items.push(
+        // Ending a turn that runs: held (a click that cannot be held asks).
+        atWork(s) && !why
+          ? holdItem({
+              id: 'stop',
+              label: t('collab.agents.stop'),
+              hint: t('collab.holdTo', { what: stopHold([s]) }),
+              onConfirm: () => void stopMany([s], true),
+              onFallback: () => void stopMany([s]),
+            })
+          : {
+              id: 'stop',
+              kind: 'text',
+              label: t('collab.agents.stop'),
+              priority: 1,
+              disabledReason: why,
+              onPress: () => void stopMany([s]),
+            },
+      );
+    if (shown)
+      items.push({
+        id: 'delete',
+        kind: 'text',
+        label: t('collab.agents.delete'),
+        danger: true,
+        disabledReason: why,
+        onPress: () => void remove(s),
+      });
+    if (removable(s))
+      items.push({ id: 'end', kind: 'text', label: t('collab.agents.end'), disabledReason: why, onPress: () => void endMany([s]) });
+    // Without an icon it keeps its text as the bar narrows (an icon alone
+    // would say nothing of what it opens); the others fold before it.
+    items.push({
+      id: 'settings',
+      kind: 'text',
+      label: t('collab.agents.settings'),
+      pressed: settings,
+      priority: PINNED,
+      onPress: () => toggleSettings(s.sessionId),
+    });
+    return items;
+  };
+
   const pages = Object.values(takeovers).sort((a, b) => a.at - b.at);
 
   return (
@@ -1240,247 +1523,204 @@ function AgentsTab({ viewOnly, onWorkspaces }: { viewOnly: boolean; onWorkspaces
       {sessions.length === 0 ? (
         <EmptyState
           icon={<Bot />}
-          action={
-            <button type="button" className="sm" data-action="workspaces" onClick={onWorkspaces}>
-              {t('collab.agents.emptyAction')}
-            </button>
-          }
+          action={viewOnly ? undefined : { label: t('collab.workspaces.configure'), 'data-action': 'workspaces', onPress: onWorkspaces }}
         >
           {t('collab.agents.empty')}
         </EmptyState>
       ) : (
-        <div className="collab-select" {...sel.listProps}>
-          {sel.count > 1 && (
-            <SelectionBar count={sel.count} onClear={sel.clear}>
-              <button type="button" className="sm" data-bulk="menu" onClick={(e) => menuAt(e, manyMenu(picked(sel.selected)))}>
-                {t('collab.selection.actions')}
-              </button>
-            </SelectionBar>
+        <List<AgentRow>
+          label={t('collab.tab.agents')}
+          className="collab-list"
+          items={tree}
+          getKey={agentKey}
+          textValue={(r) => agentName(r.s)}
+          multiple={!viewOnly}
+          selectionMode={viewOnly ? undefined : mode}
+          batchActions={({ items }) => (
+            <button
+              type="button"
+              className="sm"
+              data-bulk="menu"
+              onClick={(e) => openMenuAt(e.currentTarget, items.length > 1 ? manyMenu(items.map((r) => r.s)) : oneMenu(items[0]!.s))}
+            >
+              {t('collab.selection.actions')}
+            </button>
           )}
-          <List>
-            {tree.map(({ s, depth }) => {
-              const kind = agentTitle(s.agentKind);
-              const machine = machines[s.nodeId]?.label ?? s.nodeId;
-              const where = `${machine}/${s.workspaceId}`;
-              const state = s.state ?? 'unknown';
-              const shown = shownChat(s);
-              const starter = s.startedBy ? byId.get(s.startedBy) : undefined;
-              const by = s.startedBy ? (names.get(s.startedBy) ?? s.startedBy) : '';
-              const settings = !!open[s.sessionId];
-              return (
-                <Row
-                  key={s.sessionId}
-                  data-session={s.sessionId}
-                  data-sel-id={s.sessionId}
-                  data-depth={depth}
-                  style={{ '--collab-depth': depth } as CSSProperties}
-                  className={sel.isSelected(s.sessionId) ? 'collab-agent picked' : 'collab-agent'}
-                  onClick={pickRow(sel, s.sessionId)}
-                  onMouseDown={noTextRange}
-                  onContextMenu={(e) => menuAt(e, menuOf(s))}
-                >
-                  <RowHead>
-                    <AgentIcon kind={s.agentKind} className="collab-agent-icon" title={kind} />
-                    {renaming === s.sessionId ? (
-                      <InlineRename
-                        value={s.nickname ?? ''}
-                        className="collab-rename"
-                        onDone={(value) => {
-                          setRenaming(undefined);
-                          // An empty name changes nothing.
-                          if (value && value !== s.nickname) void run(() => rename(s, value));
-                        }}
-                      />
-                    ) : (
-                      <span
-                        className="collab-row-title ellipsis"
-                        data-rename=""
-                        title={!viewOnly && shown ? t('collab.renameHint') : undefined}
-                        onDoubleClick={() => !viewOnly && shown && setRenaming(s.sessionId)}
-                      >
-                        {agentName(s)}
-                      </span>
-                    )}
-                    <StatusBadge status={STATE_STATUS[state] ?? 'unavailable'} data-state={state}>
-                      {stateText(state)}
-                    </StatusBadge>
-                    {s.mcp && (
-                      <StatusBadge status={MCP_STATUS[s.mcp.status]} data-mcp={s.mcp.status} title={reasonText(s.mcp) || undefined}>
-                        {linkText(s.mcp.status)}
-                      </StatusBadge>
-                    )}
-                    {s.nickname && <Badge className="collab-kind">{kind}</Badge>}
-                  </RowHead>
-                  <RowSub ellipsis title={`${where} · ${s.cwd}`}>
-                    {machine}/
-                    <Link
-                      onShow={hasWorkspace(s.nodeId, s.workspaceId) ? () => showWorkspace(s.nodeId, s.workspaceId) : undefined}
-                      title={t('collab.workspaces.show')}
-                      data-link="workspace"
-                    >
-                      <WorkspaceName node={s.nodeId} id={s.workspaceId} />
-                    </Link>
-                    {' · '}
-                    <Link onShow={filesOn ? () => revealFolder(s.nodeId, s.cwd) : undefined} title={s.cwd} data-link="folder">
-                      {s.cwd}
-                    </Link>
-                  </RowSub>
-                  <RowSub ellipsis>
-                    <span className="mono">{s.sessionId}</span>
-                    {' · '}
-                    {by
-                      ? sentenceWith(
-                          (name) => t('collab.agents.startedBy', { name }),
-                          <Link onShow={starter && shownChat(starter) ? () => void showAgent(starter) : undefined} data-link="starter">
-                            {by}
-                          </Link>,
-                        )
-                      : t('collab.agents.startedByUser')}
-                    {s.wakeEnabled ? '' : ` · ${t('collab.agents.wakeOff')}`}
-                  </RowSub>
-                  {s.mcp?.status === 'failed' && reasonText(s.mcp) && (
-                    <div className="collab-problem" role="alert" data-mcp-failed="">
-                      {reasonText(s.mcp)}
-                    </div>
-                  )}
-                  <div className="collab-row-actions">
-                    {shown && (
-                      <button type="button" className="sm" data-action="show" onClick={() => void run(() => showAgent(s))}>
-                        {t('collab.agents.show')}
-                      </button>
-                    )}
-                    {s.chat &&
-                      s.running &&
-                      (atWork(s) ? (
-                        // Ending a turn that runs: held (a click that cannot be
-                        // held asks).
-                        <HoldButton
-                          className="sm"
-                          danger
-                          data-action="stop"
-                          disabled={viewOnly || busy}
-                          hint={t('collab.holdTo', { what: stopHold([s]) })}
-                          onConfirm={() => void stopMany([s], true)}
-                          onFallback={() => void stopMany([s])}
-                        >
-                          {t('collab.agents.stop')}
-                        </HoldButton>
-                      ) : (
-                        <button
-                          type="button"
-                          className="sm"
-                          data-action="stop"
-                          disabled={viewOnly || busy}
-                          onClick={() => void stopMany([s])}
-                        >
-                          {t('collab.agents.stop')}
-                        </button>
-                      ))}
-                    {shown && (
-                      <button
-                        type="button"
-                        className="sm danger"
-                        data-action="delete"
-                        disabled={viewOnly || busy}
-                        onClick={() => void remove(s)}
-                      >
-                        {t('collab.agents.delete')}
-                      </button>
-                    )}
-                    {removable(s) && (
-                      <button
-                        type="button"
-                        className="sm"
-                        data-action="end"
-                        title={t('collab.agents.endTitle')}
-                        disabled={viewOnly || busy}
-                        onClick={() => void endMany([s])}
-                      >
-                        {t('collab.agents.end')}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="sm"
-                      data-action="settings"
-                      aria-expanded={settings}
-                      onClick={() =>
-                        setOpen((o) => {
-                          // Only the agents there are now are kept.
-                          const next = Object.fromEntries(Object.entries(o).filter(([id]) => byId.has(id)));
-                          if (settings) delete next[s.sessionId];
-                          else next[s.sessionId] = true;
-                          return next;
-                        })
-                      }
-                    >
-                      {settings ? <ChevronDown aria-hidden /> : <ChevronRight aria-hidden />}
-                      {t('collab.agents.settings')}
-                    </button>
-                  </div>
-                  {settings && (
+          onDelete={viewOnly ? undefined : ({ items }) => void removeMany(items.map((r) => r.s).filter(shownChat))}
+          onRename={
+            viewOnly
+              ? undefined
+              : (key, r) => {
+                  if (shownChat(r.s)) setRenaming(key);
+                }
+          }
+          rowMenu={rowMenu}
+          blankMenu={blankMenu}
+          renderRow={({ s, depth }) => {
+            const kind = agentTitle(s.agentKind);
+            const machine = machines[s.nodeId]?.label ?? s.nodeId;
+            const where = `${machine}/${s.workspaceId}`;
+            const state = s.state ?? 'unknown';
+            const shown = shownChat(s);
+            const starter = s.startedBy ? byId.get(s.startedBy) : undefined;
+            const by = s.startedBy ? (names.get(s.startedBy) ?? s.startedBy) : '';
+            const settings = !!open[s.sessionId];
+            return (
+              <div
+                className="collab-item collab-agent"
+                data-session={s.sessionId}
+                data-depth={depth}
+                style={{ '--collab-depth': depth } as CSSProperties}
+              >
+                <FlowHead
+                  name={
                     <>
-                      <Setting label={t('collab.agents.wake')}>
-                        <Switch
-                          checked={s.wakeEnabled}
-                          label={t('collab.agents.wake')}
-                          disabled={viewOnly || busy}
-                          toggle="wake"
-                          onChange={(on) => void run(() => setSessionWake(s.sessionId, on))}
+                      <AgentIcon kind={s.agentKind} className="collab-agent-icon" title={kind} />
+                      {renaming === s.sessionId ? (
+                        <InlineRename
+                          value={s.nickname ?? ''}
+                          className="collab-rename"
+                          onDone={(value) => {
+                            setRenaming(undefined);
+                            // An empty name changes nothing.
+                            if (value && value !== s.nickname) void run(() => rename(s, value));
+                          }}
                         />
-                      </Setting>
-                      <Setting label={t('collab.agents.tier')}>
-                        <Segmented
-                          size="sm"
-                          aria-label={t('collab.agents.tier')}
-                          options={TIERS.map((tier) => ({ value: tier, label: t(`collab.agents.tier.${tier}`) }))}
-                          value={s.permissions.tier}
-                          disabled={viewOnly || busy}
-                          onChange={(tier) => void run(() => setSessionPermissions(s.sessionId, { tier }))}
-                        />
-                      </Setting>
-                      <Setting label={t('collab.workspaces.crossMode')}>
-                        <CrossModeChoice
-                          value={s.permissions.crossWorkspace}
-                          disabled={viewOnly || busy}
-                          onChange={(mode) => void run(() => setSessionPermissions(s.sessionId, { crossWorkspace: mode }))}
-                        />
-                      </Setting>
+                      ) : (
+                        <Tooltip content={!viewOnly && shown ? t('collab.renameHint') : undefined}>
+                          <span
+                            className="collab-row-title ellipsis"
+                            data-rename=""
+                            onDoubleClick={() => !viewOnly && shown && setRenaming(s.sessionId)}
+                          >
+                            {agentName(s)}
+                          </span>
+                        </Tooltip>
+                      )}
                     </>
-                  )}
-                </Row>
-              );
-            })}
-          </List>
-        </div>
+                  }
+                  badges={
+                    <>
+                      <StatusBadge
+                        status={STATE_STATUS[state] ?? 'unavailable'}
+                        data-state={state}
+                        // What End does with a session that is no more than a record.
+                        title={removable(s) ? t('collab.agents.endTitle') : undefined}
+                      >
+                        {stateText(state)}
+                      </StatusBadge>
+                      {s.mcp && (
+                        <StatusBadge status={MCP_STATUS[s.mcp.status]} data-mcp={s.mcp.status} title={reasonText(s.mcp) || undefined}>
+                          {linkText(s.mcp.status)}
+                        </StatusBadge>
+                      )}
+                      {s.nickname && <Badge>{kind}</Badge>}
+                    </>
+                  }
+                />
+                <ItemSub ellipsis hint={`${where} · ${s.cwd}`}>
+                  {machine}/
+                  <Link
+                    onShow={hasWorkspace(s.nodeId, s.workspaceId) ? () => showWorkspace(s.nodeId, s.workspaceId) : undefined}
+                    title={t('collab.workspaces.show')}
+                    data-link="workspace"
+                  >
+                    <WorkspaceName node={s.nodeId} id={s.workspaceId} />
+                  </Link>
+                  {' · '}
+                  <Link onShow={filesOn ? () => revealFolder(s.nodeId, s.cwd) : undefined} title={s.cwd} data-link="folder">
+                    {s.cwd}
+                  </Link>
+                </ItemSub>
+                <ItemSub ellipsis>
+                  <span className="mono">{s.sessionId}</span>
+                  {' · '}
+                  {by
+                    ? sentenceWith(
+                        (name) => t('collab.agents.startedBy', { name }),
+                        <Link onShow={starter && shownChat(starter) ? () => void showAgent(starter) : undefined} data-link="starter">
+                          {by}
+                        </Link>,
+                      )
+                    : t('collab.agents.startedByUser')}
+                  {s.wakeEnabled ? '' : ` · ${t('collab.agents.wakeOff')}`}
+                </ItemSub>
+                {s.mcp?.status === 'failed' && reasonText(s.mcp) && (
+                  <div className="collab-problem" role="alert" data-mcp-failed="">
+                    {reasonText(s.mcp)}
+                  </div>
+                )}
+                <ItemActions label={agentName(s)} items={rowActions(s)} />
+                {settings && (
+                  <>
+                    <Setting label={t('collab.agents.wake')}>
+                      <Switch
+                        checked={s.wakeEnabled}
+                        label={t('collab.agents.wake')}
+                        disabled={viewOnly || busy}
+                        toggle="wake"
+                        onChange={(on) => void run(() => setSessionWake(s.sessionId, on))}
+                      />
+                    </Setting>
+                    <Setting label={t('collab.agents.tier')}>
+                      <Segmented
+                        size="sm"
+                        aria-label={t('collab.agents.tier')}
+                        options={TIERS.map((tier) => ({ value: tier, label: t(`collab.agents.tier.${tier}`) }))}
+                        value={s.permissions.tier}
+                        disabled={viewOnly || busy}
+                        onChange={(tier) => void run(() => setSessionPermissions(s.sessionId, { tier }))}
+                      />
+                    </Setting>
+                    <Setting label={t('collab.workspaces.crossMode')}>
+                      <CrossModeChoice
+                        value={s.permissions.crossWorkspace}
+                        disabled={viewOnly || busy}
+                        onChange={(mode) => void run(() => setSessionPermissions(s.sessionId, { crossWorkspace: mode }))}
+                      />
+                    </Setting>
+                  </>
+                )}
+              </div>
+            );
+          }}
+        />
       )}
       {pages.length > 0 && (
         <>
           <Heading>{t('collab.takeover.heading')}</Heading>
           <Hint>{t('collab.takeover.listHint')}</Hint>
-          <List>
-            {pages.map((v) => (
-              <Row key={v.viewId} data-taken-over={v.viewId}>
-                <RowHead>
-                  <RowIcon icon={Hand} />
+          <List<CollabTakeover>
+            label={t('collab.takeover.heading')}
+            className="collab-list"
+            items={pages}
+            getKey={takeoverKey}
+            textValue={(v) => v.viewId}
+            blankMenu={blankMenu}
+            renderRow={(v) => (
+              <div className="collab-item" data-taken-over={v.viewId}>
+                <ItemHead>
+                  <ItemIcon icon={Hand} />
                   <span className="collab-row-title ellipsis">
                     <PageLink viewId={v.viewId} />
                   </span>
                   {!viewOnly && (
-                    <button
-                      type="button"
-                      className="sm collab-row-action"
-                      data-action="give-back"
-                      disabled={busy}
-                      onClick={() => void run(() => giveBackView(v.viewId))}
-                    >
-                      {t('collab.takeover.giveBack')}
-                    </button>
+                    <Tooltip disabledReason={busy ? 'running' : undefined}>
+                      <button
+                        type="button"
+                        className="sm collab-row-action"
+                        data-action="give-back"
+                        {...disabledTriggerProps(busy ? 'running' : undefined)}
+                        onClick={() => void run(() => giveBackView(v.viewId))}
+                      >
+                        {t('collab.takeover.giveBack')}
+                      </button>
+                    </Tooltip>
                   )}
-                </RowHead>
-              </Row>
-            ))}
-          </List>
+                </ItemHead>
+              </div>
+            )}
+          />
         </>
       )}
     </TabSection>
@@ -1523,6 +1763,8 @@ function subjectShow(e: CollabActivity, byId: ReadonlyMap<string, CollabSession>
   return undefined;
 }
 
+const activityKey = (e: CollabActivity) => e.id;
+
 /** What agents did through the collaboration tools, the latest first: who
  * called which tool about what, whether it was done, and what became of a
  * message's delivery; and each delivery of messages the hub ended (tool
@@ -1530,6 +1772,7 @@ function subjectShow(e: CollabActivity, byId: ReadonlyMap<string, CollabSession>
  * the panel; Clear hides what is listed now from this browser's view (the
  * hub keeps it), which Undo and Show Again bring back. */
 function ActivityTab() {
+  const { blankMenu } = useContext(Place);
   const activity = useCollab((s) => s.activity);
   const sessions = useCollab((s) => s.sessions);
   const filesOn = usePluginOn('files');
@@ -1555,6 +1798,19 @@ function ActivityTab() {
     setClearedAt(Math.max(...activity.map((e) => e.at), Date.now()));
     undoToast(t('collab.activity.cleared'), () => setClearedAt(before));
   };
+  // Its view options: Clear, and the cleared ones shown again.
+  useTabHeader({
+    menu: () => [
+      {
+        label: t('collab.activity.clear'),
+        icon: <ListX />,
+        disabled: shown.length === 0,
+        disabledReason: shown.length === 0 ? { text: t('collab.activity.empty') } : undefined,
+        run: clear,
+      },
+      ...(hidden > 0 ? [{ label: t('collab.activity.showAgain'), icon: <Eye />, run: () => setClearedAt(0) }] : []),
+    ],
+  });
   /** A row's text, as it reads. */
   const lineOf = (e: CollabActivity) => {
     const subject = activitySubject(e, names);
@@ -1599,20 +1855,38 @@ function ActivityTab() {
   return (
     <TabSection hint={t('collab.activity.hint')}>
       <div className="collab-toolbar">
-        <Field label={t('collab.activity.agent')} picker data-field="agent">
-          <Select
-            aria-label={t('collab.activity.agent')}
-            items={[
-              { value: '', label: t('collab.activity.allAgents') },
-              ...sessions.map((s) => ({ value: s.sessionId, label: agentName(s), keywords: `${s.agentKind} ${s.sessionId}` })),
-            ]}
-            value={agent}
-            onChange={setAgent}
-          />
-        </Field>
-        <button type="button" className="sm" data-action="clear-activity" disabled={shown.length === 0} onClick={clear}>
-          <ListX aria-hidden /> {t('collab.activity.clear')}
-        </button>
+        <ActionBar
+          label={t('collab.tab.activity')}
+          items={[
+            {
+              id: 'agent',
+              kind: 'custom',
+              label: t('collab.activity.agent'),
+              priority: PINNED,
+              render: () => (
+                <span className="collab-toolbar-field" data-field="agent">
+                  <Select
+                    aria-label={t('collab.activity.agent')}
+                    items={[
+                      { value: '', label: t('collab.activity.allAgents') },
+                      ...sessions.map((s) => ({ value: s.sessionId, label: agentName(s), keywords: `${s.agentKind} ${s.sessionId}` })),
+                    ]}
+                    value={agent}
+                    onChange={setAgent}
+                  />
+                </span>
+              ),
+            },
+            {
+              id: 'clear-activity',
+              kind: 'text',
+              label: t('collab.activity.clear'),
+              icon: ListX,
+              disabledReason: shown.length === 0 ? { text: t('collab.activity.empty') } : undefined,
+              onPress: clear,
+            },
+          ]}
+        />
       </div>
       {hidden > 0 && (
         <div className="collab-hint" data-activity-hidden={hidden}>
@@ -1625,25 +1899,38 @@ function ActivityTab() {
       {shown.length === 0 ? (
         <EmptyNote icon={ActivityIcon} text={t('collab.activity.empty')} />
       ) : (
-        <List>
-          {shown.map((e) => {
+        <List<CollabActivity>
+          label={t('collab.tab.activity')}
+          className="collab-list"
+          items={shown}
+          getKey={activityKey}
+          textValue={(e) => names.get(e.sessionId) ?? e.sessionId}
+          rowMenu={rowMenuOf(menuOf)}
+          blankMenu={blankMenu}
+          renderRow={(e) => {
             const subject = activitySubject(e, names);
             const caller = byId.get(e.sessionId);
             const showSubject = subjectShow(e, byId, filesOn);
             return (
-              <Row key={e.id} data-activity={e.id} onContextMenu={(ev) => menuAt(ev, menuOf(e))}>
-                <RowHead>
-                  <span className="collab-activity-time">{time.format(e.at)}</span>
-                  <RowTitle>
-                    <Link onShow={caller && shownChat(caller) ? () => void showAgent(caller) : undefined} data-link="caller">
-                      {names.get(e.sessionId) ?? e.sessionId}
-                    </Link>
-                  </RowTitle>
-                  <StatusBadge status={e.ok ? 'ready' : 'error'}>
-                    {e.ok ? t('collab.activity.done') : t('collab.activity.failed')}
-                  </StatusBadge>
-                </RowHead>
-                <RowSub ellipsis>
+              <div className="collab-item" data-activity={e.id}>
+                <FlowHead
+                  name={
+                    <>
+                      <span className="collab-activity-time">{time.format(e.at)}</span>
+                      <ItemTitle>
+                        <Link onShow={caller && shownChat(caller) ? () => void showAgent(caller) : undefined} data-link="caller">
+                          {names.get(e.sessionId) ?? e.sessionId}
+                        </Link>
+                      </ItemTitle>
+                    </>
+                  }
+                  badges={
+                    <StatusBadge status={e.ok ? 'ready' : 'error'}>
+                      {e.ok ? t('collab.activity.done') : t('collab.activity.failed')}
+                    </StatusBadge>
+                  }
+                />
+                <ItemSub ellipsis>
                   {actionText(e.tool)}
                   {subject ? (
                     <>
@@ -1658,11 +1945,11 @@ function ActivityTab() {
                   {e.delivery ? ` · ${deliveryText(e.delivery)}` : ''}
                   {viaText(e.via) ? ` · ${viaText(e.via)}` : ''}
                   {!e.ok && e.error ? ` · ${collabErrorText(new CollabError(e.error, e.error, 0))}` : ''}
-                </RowSub>
-              </Row>
+                </ItemSub>
+              </div>
             );
-          })}
-        </List>
+          }}
+        />
       )}
     </TabSection>
   );
@@ -1676,6 +1963,28 @@ const MESSAGE_STATUS: Record<CollabMessage['status'], Status> = {
   failed: 'error',
 };
 
+/** Takes a message back, which cannot be undone: asked first; what failed
+ * is said in err. */
+async function withdraw(m: CollabMessage, names: ReadonlyMap<string, string>, setErr: (e: string) => void) {
+  const ok = await confirmDialog({
+    title: t('collab.messages.withdrawTitle', { subject: m.subject || m.id }),
+    message: t('collab.messages.withdrawMessage', {
+      from: names.get(m.fromSessionId) ?? m.fromSessionId,
+      to: names.get(m.toSessionId) ?? m.toSessionId,
+    }),
+    confirm: t('collab.messages.withdraw'),
+    danger: true,
+  });
+  if (!ok) return;
+  setErr('');
+  try {
+    await withdrawMessage(m.id);
+    showToast(t('collab.messages.withdrawn'));
+  } catch (e) {
+    setErr(collabErrorText(e));
+  }
+}
+
 /** One message as the Messages tab shows it: whom it is from (received) or
  * to (sent), each shown when pressed, how urgent, what became of it and how
  * it reached its receiver; one still queued can be withdrawn. */
@@ -1685,14 +1994,17 @@ function MessageRow({
   names,
   byId,
   viewOnly,
+  err,
+  setErr,
 }: {
   m: CollabMessage;
   sent: boolean;
   names: ReadonlyMap<string, string>;
   byId: ReadonlyMap<string, CollabSession>;
   viewOnly: boolean;
+  err?: string;
+  setErr(e: string): void;
 }) {
-  const [err, setErr] = useState('');
   const peer = sent ? m.toSessionId : m.fromSessionId;
   const name = names.get(peer) ?? peer;
   const icon = m.status === 'delivered' ? MailOpen : m.status === 'queued' ? Mail : MailX;
@@ -1701,28 +2013,97 @@ function MessageRow({
     const s = byId.get(id);
     return s && shownChat(s) ? () => void showAgent(s) : undefined;
   };
-  /** Takes the message back, which cannot be undone: asked first. */
-  const withdraw = async () => {
-    const ok = await confirmDialog({
-      title: t('collab.messages.withdrawTitle', { subject: m.subject || m.id }),
-      message: t('collab.messages.withdrawMessage', {
-        from: names.get(m.fromSessionId) ?? m.fromSessionId,
-        to: names.get(m.toSessionId) ?? m.toSessionId,
-      }),
-      confirm: t('collab.messages.withdraw'),
-      danger: true,
-    });
-    if (!ok) return;
+  return (
+    <div className={`collab-item collab-message${m.status === 'queued' ? ' unread' : ''}`} data-message={m.id} data-status={m.status}>
+      <FlowHead
+        name={
+          <>
+            <ItemIcon icon={icon} />
+            <ItemTitle>{m.subject || m.id}</ItemTitle>
+          </>
+        }
+        badges={
+          <>
+            {m.priority !== 'normal' && (
+              <Badge tone={m.priority === 'urgent' ? 'danger' : 'accent'} data-priority={m.priority}>
+                {t(`collab.messages.priority.${m.priority}`)}
+              </Badge>
+            )}
+            {m.awaitsReply && <Badge>{t('collab.messages.awaitsReply')}</Badge>}
+            <StatusBadge status={MESSAGE_STATUS[m.status] ?? 'unavailable'}>{t(`collab.messages.status.${m.status}`)}</StatusBadge>
+          </>
+        }
+      />
+      <ItemSub ellipsis>
+        {sentenceWith(
+          (n) => (sent ? t('collab.messages.to', { name: n }) : t('collab.messages.from', { name: n })),
+          <Link onShow={showOf(peer)} data-link="peer">
+            {name}
+          </Link>,
+        )}
+        {how ? ` · ${how}` : ''}
+        {m.status === 'failed' && m.error ? ` · ${collabErrorText(new CollabError(m.error, m.error, 0))}` : ''}
+        {m.replyTo ? ` · ${t('collab.messages.replyTo', { id: m.replyTo })}` : ''}
+        {` · ${t('collab.messages.chain', { chain: m.chainId })}`}
+      </ItemSub>
+      <pre className="collab-message-body" {...selectScope}>
+        {m.body}
+      </pre>
+      {m.status === 'queued' && !viewOnly && (
+        <ItemActions
+          label={m.subject || m.id}
+          items={[
+            {
+              id: 'withdraw',
+              kind: 'text',
+              label: t('collab.messages.withdraw'),
+              priority: PINNED,
+              onPress: () => void withdraw(m, names, setErr),
+            },
+          ]}
+        />
+      )}
+      {err && <ErrorState>{err}</ErrorState>}
+    </div>
+  );
+}
+
+const messageKey = (m: CollabMessage) => m.id;
+
+/** An agent's messages: what it received (those still queued for it, and
+ * how the others reached it) and what it sent (its outbox), the latest
+ * first, kept current by the hub's message events. The agent and the box
+ * chosen come back with the panel. */
+function MessagesTab({ viewOnly }: { viewOnly: boolean }) {
+  const { blankMenu } = useContext(Place);
+  const sessions = useCollab((s) => s.sessions);
+  const messagesBySession = useCollab((s) => s.messagesBySession);
+  const [kept, setSelected] = usePersistentState('collab.messages.agent', '');
+  const [box, setBox] = usePersistentState<'received' | 'sent'>('collab.messages.box', 'received');
+  const [err, setErr] = useState('');
+  // What withdrawing a message failed with, by message.
+  const [rowErr, setRowErr] = useState<Record<string, string>>({});
+  const names = useMemo(() => new Map(sessions.map((s) => [s.sessionId, agentName(s)])), [sessions]);
+  const byId = useMemo(() => new Map(sessions.map((s) => [s.sessionId, s])), [sessions]);
+  // The agent kept, while it is there; else the first.
+  const selected = kept && byId.has(kept) ? kept : (sessions[0]?.sessionId ?? '');
+
+  useEffect(() => {
+    if (!selected) return;
     setErr('');
-    try {
-      await withdrawMessage(m.id);
-      showToast(t('collab.messages.withdrawn'));
-    } catch (e) {
-      setErr(collabErrorText(e));
-    }
-  };
-  const menu = (e: MouseEvent) =>
-    menuAt(e, [
+    void loadMessages(selected).catch((e) => setErr(collabErrorText(e)));
+  }, [selected]);
+
+  const shownBox = box === 'sent' ? 'sent' : 'received';
+  const messages = selected ? (messagesBySession[selected]?.[shownBox] ?? []) : [];
+  const setErrOf = (id: string) => (e: string) => setRowErr((all) => ({ ...all, [id]: e }));
+
+  const menuOf = (m: CollabMessage): MenuEntry[] => {
+    const showOf = (id: string) => {
+      const s = byId.get(id);
+      return s && shownChat(s) ? () => void showAgent(s) : undefined;
+    };
+    return [
       {
         label: t('collab.messages.showFrom', { name: names.get(m.fromSessionId) ?? m.fromSessionId }),
         icon: <Eye />,
@@ -1739,104 +2120,81 @@ function MessageRow({
       { label: t('collab.messages.copyText'), icon: <Copy />, run: () => copyText(m.subject ? `${m.subject}\n\n${m.body}` : m.body) },
       { label: t('collab.copyId'), icon: <Copy />, run: () => copyText(m.id) },
       ...(m.status === 'queued' && !viewOnly
-        ? (['sep', { label: t('collab.messages.withdraw'), icon: <MailX />, danger: true, run: () => void withdraw() }] as MenuEntry[])
+        ? ([
+            'sep',
+            { label: t('collab.messages.withdraw'), icon: <MailX />, danger: true, run: () => void withdraw(m, names, setErrOf(m.id)) },
+          ] as MenuEntry[])
         : []),
-    ]);
-  return (
-    <Row
-      className={`collab-message${m.status === 'queued' ? ' unread' : ''}`}
-      data-message={m.id}
-      data-status={m.status}
-      onContextMenu={menu}
-    >
-      <RowHead>
-        <RowIcon icon={icon} />
-        <RowTitle>{m.subject || m.id}</RowTitle>
-        {m.priority !== 'normal' && (
-          <Badge tone={m.priority === 'urgent' ? 'danger' : 'accent'} data-priority={m.priority}>
-            {t(`collab.messages.priority.${m.priority}`)}
-          </Badge>
-        )}
-        {m.awaitsReply && <Badge>{t('collab.messages.awaitsReply')}</Badge>}
-        <StatusBadge status={MESSAGE_STATUS[m.status] ?? 'unavailable'}>{t(`collab.messages.status.${m.status}`)}</StatusBadge>
-        {m.status === 'queued' && !viewOnly && (
-          <button type="button" className="sm collab-row-action" data-action="withdraw" onClick={() => void withdraw()}>
-            {t('collab.messages.withdraw')}
-          </button>
-        )}
-      </RowHead>
-      <RowSub ellipsis>
-        {sentenceWith(
-          (n) => (sent ? t('collab.messages.to', { name: n }) : t('collab.messages.from', { name: n })),
-          <Link onShow={showOf(peer)} data-link="peer">
-            {name}
-          </Link>,
-        )}
-        {how ? ` · ${how}` : ''}
-        {m.status === 'failed' && m.error ? ` · ${collabErrorText(new CollabError(m.error, m.error, 0))}` : ''}
-        {m.replyTo ? ` · ${t('collab.messages.replyTo', { id: m.replyTo })}` : ''}
-        {` · ${t('collab.messages.chain', { chain: m.chainId })}`}
-      </RowSub>
-      <pre className="collab-message-body" {...selectScope}>
-        {m.body}
-      </pre>
-      {err && <ErrorState>{err}</ErrorState>}
-    </Row>
-  );
-}
-
-/** An agent's messages: what it received (those still queued for it, and
- * how the others reached it) and what it sent (its outbox), the latest
- * first, kept current by the hub's message events. The agent and the box
- * chosen come back with the panel. */
-function MessagesTab({ viewOnly }: { viewOnly: boolean }) {
-  const sessions = useCollab((s) => s.sessions);
-  const messagesBySession = useCollab((s) => s.messagesBySession);
-  const [kept, setSelected] = usePersistentState('collab.messages.agent', '');
-  const [box, setBox] = usePersistentState<'received' | 'sent'>('collab.messages.box', 'received');
-  const [err, setErr] = useState('');
-  const names = useMemo(() => new Map(sessions.map((s) => [s.sessionId, agentName(s)])), [sessions]);
-  const byId = useMemo(() => new Map(sessions.map((s) => [s.sessionId, s])), [sessions]);
-  // The agent kept, while it is there; else the first.
-  const selected = kept && byId.has(kept) ? kept : (sessions[0]?.sessionId ?? '');
-
-  useEffect(() => {
-    if (!selected) return;
-    setErr('');
-    void loadMessages(selected).catch((e) => setErr(collabErrorText(e)));
-  }, [selected]);
-
-  const messages = selected ? (messagesBySession[selected]?.[box === 'sent' ? 'sent' : 'received'] ?? []) : [];
+    ];
+  };
 
   return (
     <TabSection hint={t('collab.messages.hint')}>
-      <Field label={t('collab.messages.agent')} picker data-field="session">
-        <Select
-          aria-label={t('collab.messages.agent')}
-          items={sessions.map((s) => ({ value: s.sessionId, label: agentName(s), keywords: `${s.agentKind} ${s.sessionId}` }))}
-          value={selected || undefined}
-          onChange={setSelected}
+      <div className="collab-toolbar">
+        <ActionBar
+          label={t('collab.tab.messages')}
+          items={[
+            {
+              id: 'session',
+              kind: 'custom',
+              label: t('collab.messages.agent'),
+              priority: PINNED,
+              render: () => (
+                <span className="collab-toolbar-field" data-field="session">
+                  <Select
+                    aria-label={t('collab.messages.agent')}
+                    items={sessions.map((s) => ({ value: s.sessionId, label: agentName(s), keywords: `${s.agentKind} ${s.sessionId}` }))}
+                    value={selected || undefined}
+                    onChange={setSelected}
+                  />
+                </span>
+              ),
+            },
+            {
+              id: 'box',
+              kind: 'custom',
+              label: t('collab.tab.messages'),
+              priority: PINNED,
+              render: () => (
+                <Segmented
+                  size="sm"
+                  aria-label={t('collab.tab.messages')}
+                  options={[
+                    { value: 'received', label: t('collab.messages.received') },
+                    { value: 'sent', label: t('collab.messages.sent') },
+                  ]}
+                  value={shownBox}
+                  onChange={(v) => setBox(v === 'sent' ? 'sent' : 'received')}
+                />
+              ),
+            },
+          ]}
         />
-      </Field>
-      <Segmented
-        size="sm"
-        aria-label={t('collab.tab.messages')}
-        options={[
-          { value: 'received', label: t('collab.messages.received') },
-          { value: 'sent', label: t('collab.messages.sent') },
-        ]}
-        value={box === 'sent' ? 'sent' : 'received'}
-        onChange={(v) => setBox(v === 'sent' ? 'sent' : 'received')}
-      />
+      </div>
       {err && <ErrorState>{err}</ErrorState>}
       {messages.length === 0 ? (
         <EmptyNote icon={Inbox} text={t(box === 'sent' ? 'collab.messages.emptySent' : 'collab.messages.emptyReceived')} />
       ) : (
-        <List>
-          {messages.map((m) => (
-            <MessageRow key={m.id} m={m} sent={box === 'sent'} names={names} byId={byId} viewOnly={viewOnly} />
-          ))}
-        </List>
+        <List<CollabMessage>
+          label={t('collab.tab.messages')}
+          className="collab-list"
+          items={messages}
+          getKey={messageKey}
+          textValue={(m) => m.subject || m.id}
+          rowMenu={rowMenuOf(menuOf)}
+          blankMenu={blankMenu}
+          renderRow={(m) => (
+            <MessageRow
+              m={m}
+              sent={box === 'sent'}
+              names={names}
+              byId={byId}
+              viewOnly={viewOnly}
+              err={rowErr[m.id]}
+              setErr={setErrOf(m.id)}
+            />
+          )}
+        />
       )}
     </TabSection>
   );
@@ -1868,28 +2226,10 @@ function FolderActions({ node, path, viewOnly }: { node: string; path: string; v
   return (
     <span className="collab-folder-actions">
       {revealable && reachable && !viewOnly && openerSvc && (
-        <button
-          type="button"
-          className="icon sm"
-          data-reveal="system"
-          title={system}
-          aria-label={system}
-          onClick={() => void openerSvc.revealInSystem(node, path)}
-        >
-          <FolderOpen />
-        </button>
+        <IconButton icon={FolderOpen} label={system} data-reveal="system" onPress={() => void openerSvc.revealInSystem(node, path)} />
       )}
       {explorer && reachable && machine?.status === 'ready' && openerSvc && (
-        <button
-          type="button"
-          className="icon sm"
-          data-reveal="explorer"
-          title={inApp}
-          aria-label={inApp}
-          onClick={() => openerSvc.openFolderInExplorer(node, path)}
-        >
-          <FolderTree />
-        </button>
+        <IconButton icon={FolderTree} label={inApp} data-reveal="explorer" onPress={() => openerSvc.openFolderInExplorer(node, path)} />
       )}
     </span>
   );
@@ -1914,12 +2254,21 @@ const CONFIG_SAVE_DELAY_MS = 400;
 /** The most files of the managed config the tab follows for their saves. */
 const MAX_FOLLOWED = 64;
 
+/** A row of the managed config's files: a file, one removed since the last
+ * version, or the new file's name being typed. */
+type FileRow =
+  | { kind: 'file'; path: string; state: CollabConfigWorking['files'][number]['state'] }
+  | { kind: 'removed'; path: string }
+  | { kind: 'new'; path: '' };
+const fileKey = (r: FileRow) => `${r.kind}:${r.path}`;
+
 /** The managed config as files: those of its folders on the hub's machine,
  * each opened in the app's editor, with what is wrong with it beside it. A
  * save there makes a version (the tab follows the files while it is shown,
  * and makes one of what was saved before when it opens); a file with a
  * problem makes none until it is fixed. Editing is the hub's
- * administrators', on a page that reaches the hub's own machine. */
+ * administrators', on a page that reaches the hub's own machine; a new
+ * file is the tab's New. */
 function ConfigFiles({
   viewOnly,
   working,
@@ -1934,6 +2283,7 @@ function ConfigFiles({
   save(byHand?: boolean): Promise<void>;
   run(fn: () => Promise<unknown>): Promise<void>;
 }) {
+  const { blankMenu } = useContext(Place);
   const repository = useCollab((s) => s.configRepository);
   // The hub makes a version as a file is saved: the page need not follow
   // the files (one of an earlier hub does).
@@ -1952,6 +2302,8 @@ function ConfigFiles({
   const canSave = !viewOnly && admin && working !== null;
   const abs = (path: string) => `${repository!.path}/${path}`;
   const open = (path: string) => void openerSvc?.openEditor(node!, abs(path));
+
+  useTabHeader({ onNew: canEdit ? () => setAdding(true) : undefined, newLabel: t('collab.config.newFile') });
 
   const files = working?.files ?? [];
   const problems = working?.problems ?? [];
@@ -2027,71 +2379,105 @@ function ConfigFiles({
           ? t('collab.config.editNoExplorer')
           : '';
 
+  const rows: FileRow[] = [
+    ...files.map((f): FileRow => ({ kind: 'file', path: f.path, state: f.state })),
+    ...(working?.removed ?? []).map((path): FileRow => ({ kind: 'removed', path })),
+    ...(adding ? [{ kind: 'new', path: '' } as const] : []),
+  ];
+  const menuOf = (r: FileRow): MenuEntry[] =>
+    r.kind === 'new'
+      ? []
+      : [
+          ...(r.kind === 'file'
+            ? [{ label: t('collab.config.openFile'), icon: <FilePen />, disabled: !canEdit, run: () => open(r.path) }]
+            : []),
+          { label: t('menu.copyPath'), icon: <Copy />, run: () => copyText(repository ? abs(r.path) : r.path) },
+        ];
+
   return (
     <>
       <div className="collab-config-head">
         <Heading>{t('collab.config.files')}</Heading>
         {canEdit && (
-          <>
-            <button type="button" className="sm primary" data-edit-config="" disabled={busy} onClick={() => void edit()}>
+          <Tooltip disabledReason={busy ? 'running' : undefined}>
+            <button
+              type="button"
+              className="sm"
+              data-edit-config=""
+              {...disabledTriggerProps(busy ? 'running' : undefined)}
+              onClick={() => void edit()}
+            >
               <FilePen aria-hidden /> {t('collab.config.edit')}
             </button>
-            <button type="button" className="sm" data-new-config-file="" disabled={busy || adding} onClick={() => setAdding(true)}>
-              <FilePlus aria-hidden /> {t('collab.config.newFile')}
-            </button>
-          </>
+          </Tooltip>
         )}
       </div>
       {whyNot && <Hint>{whyNot}</Hint>}
-      {files.length === 0 && !adding ? (
+      {rows.length === 0 ? (
         <EmptyState
           icon={<FileText />}
-          action={
-            canEdit ? (
-              <button type="button" className="sm" data-action="new-file" onClick={() => setAdding(true)}>
-                {t('collab.config.newFile')}
-              </button>
-            ) : undefined
-          }
+          action={canEdit ? { label: t('collab.config.newFile'), 'data-action': 'new-file', onPress: () => setAdding(true) } : undefined}
         >
           {t('collab.config.noFiles')}
         </EmptyState>
       ) : (
-        <List>
-          {files.map((f) => {
-            const wrong = problemsOf(f.path);
+        <List<FileRow>
+          label={t('collab.config.files')}
+          className="collab-list"
+          items={rows}
+          getKey={fileKey}
+          textValue={(r) => r.path}
+          onAction={canEdit ? (_key, r) => r.kind === 'file' && open(r.path) : undefined}
+          rowMenu={rowMenuOf(menuOf)}
+          blankMenu={blankMenu}
+          renderRow={(r) => {
+            if (r.kind === 'new')
+              return (
+                <div className="collab-item" data-config-new="">
+                  <ItemHead>
+                    <ItemIcon icon={FilePlus} />
+                    <InlineRename
+                      value="rules/"
+                      className="collab-rename mono"
+                      onDone={(value: string | undefined) => {
+                        setAdding(false);
+                        if (value && !value.endsWith('/')) void create(value);
+                      }}
+                    />
+                  </ItemHead>
+                  <ItemSub>{t('collab.config.newFileHint')}</ItemSub>
+                </div>
+              );
+            if (r.kind === 'removed')
+              return (
+                <div className="collab-item" data-config-file={r.path} data-state="removed">
+                  <ItemHead>
+                    <ItemIcon icon={FileText} />
+                    <span className="collab-row-title mono ellipsis collab-removed">{r.path}</span>
+                    <StatusBadge status="busy">{t('collab.config.state.removed')}</StatusBadge>
+                  </ItemHead>
+                </div>
+              );
+            const wrong = problemsOf(r.path);
             return (
-              <Row
-                key={f.path}
-                data-config-file={f.path}
-                data-state={f.state}
-                onContextMenu={(e) =>
-                  menuAt(e, [
-                    { label: t('collab.config.openFile'), icon: <FilePen />, disabled: !canEdit, run: () => open(f.path) },
-                    { label: t('menu.copyPath'), icon: <Copy />, run: () => copyText(repository ? abs(f.path) : f.path) },
-                  ])
-                }
-              >
-                <RowHead>
-                  <RowIcon icon={FileText} />
+              <div className="collab-item" data-config-file={r.path} data-state={r.state}>
+                <ItemHead>
+                  <ItemIcon icon={FileText} />
                   {canEdit ? (
-                    <button
-                      type="button"
-                      className="collab-file-open mono ellipsis"
-                      title={t('collab.config.openFile')}
-                      onClick={() => open(f.path)}
-                    >
-                      {f.path}
-                    </button>
+                    <Tooltip content={t('collab.config.openFile')}>
+                      <button type="button" className="collab-file-open mono ellipsis" onClick={() => open(r.path)}>
+                        {r.path}
+                      </button>
+                    </Tooltip>
                   ) : (
-                    <RowTitle mono>{f.path}</RowTitle>
+                    <ItemTitle mono>{r.path}</ItemTitle>
                   )}
                   {wrong.length > 0 ? (
                     <StatusBadge status="error">{t('collab.config.state.invalid')}</StatusBadge>
                   ) : (
-                    f.state !== 'same' && <StatusBadge status="busy">{t(`collab.config.state.${f.state}`)}</StatusBadge>
+                    r.state !== 'same' && <StatusBadge status="busy">{t(`collab.config.state.${r.state}`)}</StatusBadge>
                   )}
-                </RowHead>
+                </ItemHead>
                 {wrong.map((p) => (
                   <div
                     key={`${p.code}:${p.reason ?? ''}:${p.key ?? ''}`}
@@ -2102,35 +2488,10 @@ function ConfigFiles({
                     {problemText(p)}
                   </div>
                 ))}
-              </Row>
+              </div>
             );
-          })}
-          {(working?.removed ?? []).map((path) => (
-            <Row key={`-${path}`} data-config-file={path} data-state="removed">
-              <RowHead>
-                <RowIcon icon={FileText} />
-                <span className="collab-row-title mono ellipsis collab-removed">{path}</span>
-                <StatusBadge status="busy">{t('collab.config.state.removed')}</StatusBadge>
-              </RowHead>
-            </Row>
-          ))}
-          {adding && (
-            <Row data-config-new="">
-              <RowHead>
-                <RowIcon icon={FilePlus} />
-                <InlineRename
-                  value="rules/"
-                  className="collab-rename mono"
-                  onDone={(value: string | undefined) => {
-                    setAdding(false);
-                    if (value && !value.endsWith('/')) void create(value);
-                  }}
-                />
-              </RowHead>
-              <RowSub>{t('collab.config.newFileHint')}</RowSub>
-            </Row>
-          )}
-        </List>
+          }}
+        />
       )}
       {others.map((p) => (
         <div
@@ -2147,9 +2508,17 @@ function ConfigFiles({
         <div className="callout" data-config-dirty="">
           <span>{t(problems.length > 0 ? 'collab.config.dirtyInvalid' : 'collab.config.dirty')}</span>
           {canSave && problems.length === 0 && (
-            <button type="button" className="sm" data-save-config="" disabled={busy} onClick={() => void save(true)}>
-              <Save aria-hidden /> {t('collab.config.saveNow')}
-            </button>
+            <Tooltip disabledReason={busy ? 'running' : undefined}>
+              <button
+                type="button"
+                className="sm"
+                data-save-config=""
+                {...disabledTriggerProps(busy ? 'running' : undefined)}
+                onClick={() => void save(true)}
+              >
+                <Save aria-hidden /> {t('collab.config.saveNow')}
+              </button>
+            </Tooltip>
           )}
         </div>
       )}
@@ -2157,7 +2526,11 @@ function ConfigFiles({
   );
 }
 
+const releaseKey = (r: CollabConfigRelease) => r.version;
+const activationKey = (a: NodeActivation) => a.nodeId;
+
 function ManagedConfigTab({ viewOnly }: { viewOnly: boolean }) {
+  const { blankMenu } = useContext(Place);
   const working = useCollab((s) => s.configWorking);
   const releases = useCollab((s) => s.configReleases);
   const activations = useCollab((s) => s.nodeActivations);
@@ -2202,9 +2575,6 @@ function ManagedConfigTab({ viewOnly }: { viewOnly: boolean }) {
       else if (status === 'invalid') showToast(t('collab.config.invalidSave'), 'error');
     });
 
-  /** Activates a version on the machines connected now, which the question
-   * names (and those it leaves out, not connected); each machine on its
-   * own, so that one that fails stops none of the others. */
   // A version an administrator may take off the list: not the newest, nor
   // one a machine runs or keeps.
   const removable = (r: CollabConfigRelease) =>
@@ -2219,6 +2589,9 @@ function ManagedConfigTab({ viewOnly }: { viewOnly: boolean }) {
     if (ok) await run(() => removeConfigRelease(r.version));
   };
 
+  /** Activates a version on the machines connected now, which the question
+   * names (and those it leaves out, not connected); each machine on its
+   * own, so that one that fails stops none of the others. */
   const doActivate = async (r: CollabConfigRelease) => {
     const ready = order.filter((id) => machines[id]?.status === 'ready');
     const away = order.filter((id) => machines[id] && machines[id]!.status !== 'ready');
@@ -2262,22 +2635,59 @@ function ManagedConfigTab({ viewOnly }: { viewOnly: boolean }) {
       );
     });
 
+  const why = busy ? ('running' as const) : undefined;
+  /** A button of a row (Activate, Deactivate): its hint says why it waits. */
+  const rowButton = (action: string, label: string, onPress: () => void) => (
+    <Tooltip disabledReason={why}>
+      <button type="button" className="sm collab-row-action" data-action={action} {...disabledTriggerProps(why)} onClick={onPress}>
+        {label}
+      </button>
+    </Tooltip>
+  );
+
+  const releaseMenu = (r: CollabConfigRelease): MenuEntry[] => [
+    ...(viewOnly
+      ? []
+      : ([{ label: t('collab.config.activate'), icon: <Rocket />, disabled: busy, run: () => void doActivate(r) }, 'sep'] as MenuEntry[])),
+    { label: t('collab.config.copyVersion'), icon: <Copy />, run: () => copyText(r.version) },
+    { label: t('collab.config.copyCommit'), icon: <Copy />, run: () => copyText(r.commitSha) },
+    ...(!viewOnly && removable(r)
+      ? ([
+          'sep',
+          { label: t('collab.config.remove'), icon: <Trash2 />, danger: true, disabled: busy, run: () => void doRemove(r) },
+        ] as MenuEntry[])
+      : []),
+  ];
+  const activationMenu = (a: NodeActivation): MenuEntry[] => [
+    ...(a.activeVersion ? [{ label: t('collab.config.copyVersion'), icon: <Copy />, run: () => copyText(a.activeVersion!) }] : []),
+    ...(a.activePath ? [{ label: t('menu.copyPath'), icon: <Copy />, run: () => copyText(a.activePath!) }] : []),
+    ...(a.activeVersion && !viewOnly
+      ? ([
+          'sep',
+          {
+            label: t('collab.config.deactivate'),
+            icon: <Unplug />,
+            disabled: busy,
+            run: () => void doDeactivate(a.nodeId, a.activeVersion!),
+          },
+        ] as MenuEntry[])
+      : []),
+  ];
+
   return (
     <TabSection hint={t('collab.config.hint')} error={err}>
       {repository && (
-        <List>
-          <Row data-config-repository="">
-            <RowHead>
-              <RowIcon icon={FolderGit2} />
-              <RowTitle>{t('collab.config.repository')}</RowTitle>
-              {repository.node && <FolderActions node={repository.node} path={repository.path} viewOnly={viewOnly} />}
-            </RowHead>
-            <RowSub code title={repository.path}>
-              {repository.path}
-            </RowSub>
-            <RowSub>{t('collab.config.repositoryHint')}</RowSub>
-          </Row>
-        </List>
+        <Card className="collab-repository" data-config-repository="">
+          <ItemHead>
+            <ItemIcon icon={FolderGit2} />
+            <ItemTitle>{t('collab.config.repository')}</ItemTitle>
+            {repository.node && <FolderActions node={repository.node} path={repository.path} viewOnly={viewOnly} />}
+          </ItemHead>
+          <ItemSub code hint={repository.path}>
+            {repository.path}
+          </ItemSub>
+          <ItemSub>{t('collab.config.repositoryHint')}</ItemSub>
+        </Card>
       )}
       {pendingConfirmation && (
         <Dialog
@@ -2320,112 +2730,67 @@ function ManagedConfigTab({ viewOnly }: { viewOnly: boolean }) {
       {releases.length === 0 ? (
         <Hint>{t('collab.config.noReleases')}</Hint>
       ) : (
-        <List>
-          {releases.map((r) => (
-            <Row
-              key={r.version}
-              data-release={r.version}
-              onContextMenu={(e) =>
-                menuAt(e, [
-                  ...(viewOnly
-                    ? []
-                    : ([
-                        { label: t('collab.config.activate'), icon: <Rocket />, disabled: busy, run: () => void doActivate(r) },
-                        'sep',
-                      ] as MenuEntry[])),
-                  { label: t('collab.config.copyVersion'), icon: <Copy />, run: () => copyText(r.version) },
-                  { label: t('collab.config.copyCommit'), icon: <Copy />, run: () => copyText(r.commitSha) },
-                  ...(!viewOnly && removable(r)
-                    ? ([
-                        'sep',
-                        { label: t('collab.config.remove'), icon: <Trash2 />, danger: true, disabled: busy, run: () => void doRemove(r) },
-                      ] as MenuEntry[])
-                    : []),
-                ])
-              }
-            >
-              <RowHead>
-                <RowTitle mono>{r.version}</RowTitle>
+        <List<CollabConfigRelease>
+          label={t('collab.config.releases')}
+          className="collab-list"
+          items={releases}
+          getKey={releaseKey}
+          textValue={(r) => r.version}
+          rowMenu={rowMenuOf(releaseMenu)}
+          blankMenu={blankMenu}
+          renderRow={(r) => (
+            <div className="collab-item" data-release={r.version}>
+              <ItemHead>
+                <ItemTitle mono>{r.version}</ItemTitle>
                 <Badge title={t('collab.config.fileCount', { n: r.fileCount })}>
                   <FileText aria-hidden />
                   {r.fileCount}
                 </Badge>
-                {!viewOnly && (
-                  <button
-                    type="button"
-                    className="sm collab-row-action"
-                    data-action="activate"
-                    disabled={busy}
-                    onClick={() => void doActivate(r)}
-                  >
-                    {t('collab.config.activate')}
-                  </button>
-                )}
-              </RowHead>
+                {!viewOnly && rowButton('activate', t('collab.config.activate'), () => void doActivate(r))}
+              </ItemHead>
               {/* The publisher's summary, which the hub keeps as given (none
                   when none was). */}
-              <RowSub>{r.summary || t('collab.config.noSummary')}</RowSub>
-            </Row>
-          ))}
-        </List>
+              <ItemSub>{r.summary || t('collab.config.noSummary')}</ItemSub>
+            </div>
+          )}
+        />
       )}
       {activations.length > 0 && (
         <>
           <Heading>{t('collab.config.activations')}</Heading>
-          <List>
-            {activations.map((a) => {
+          <List<NodeActivation>
+            label={t('collab.config.activations')}
+            className="collab-list"
+            items={activations}
+            getKey={activationKey}
+            textValue={(a) => machines[a.nodeId]?.label ?? a.nodeId}
+            rowMenu={rowMenuOf(activationMenu)}
+            blankMenu={blankMenu}
+            rowActions={(a) => (a.activePath ? <FolderActions node={a.nodeId} path={a.activePath} viewOnly={viewOnly} /> : null)}
+            renderRow={(a) => {
               const node = machines[a.nodeId]?.label ?? a.nodeId;
               return (
-                <Row
-                  key={a.nodeId}
-                  data-activation={a.nodeId}
-                  onContextMenu={(e) =>
-                    menuAt(e, [
-                      ...(a.activeVersion
-                        ? [{ label: t('collab.config.copyVersion'), icon: <Copy />, run: () => copyText(a.activeVersion!) }]
-                        : []),
-                      ...(a.activePath ? [{ label: t('menu.copyPath'), icon: <Copy />, run: () => copyText(a.activePath!) }] : []),
-                      ...(a.activeVersion && !viewOnly
-                        ? ([
-                            'sep',
-                            {
-                              label: t('collab.config.deactivate'),
-                              icon: <Unplug />,
-                              disabled: busy,
-                              run: () => void doDeactivate(a.nodeId, a.activeVersion!),
-                            },
-                          ] as MenuEntry[])
-                        : []),
-                    ])
-                  }
-                >
-                  <RowHead>
-                    <RowIcon icon={Server} />
-                    <span className="ellipsis" title={a.activePath ?? undefined}>
-                      {a.activeVersion
-                        ? t('collab.config.activeOn', { node, version: a.activeVersion })
-                        : t('collab.config.noneActiveOn', { node })}
-                    </span>
-                    {a.activePath && <FolderActions node={a.nodeId} path={a.activePath} viewOnly={viewOnly} />}
-                    {a.activeVersion && !viewOnly && (
-                      <button
-                        type="button"
-                        className="sm collab-row-action"
-                        data-action="deactivate"
-                        disabled={busy}
-                        onClick={() => void doDeactivate(a.nodeId, a.activeVersion!)}
-                      >
-                        {t('collab.config.deactivate')}
-                      </button>
-                    )}
-                  </RowHead>
+                <div className="collab-item" data-activation={a.nodeId}>
+                  <ItemHead>
+                    <ItemIcon icon={Server} />
+                    <Tooltip content={a.activePath ?? undefined}>
+                      <span className="collab-activation ellipsis">
+                        {a.activeVersion
+                          ? t('collab.config.activeOn', { node, version: a.activeVersion })
+                          : t('collab.config.noneActiveOn', { node })}
+                      </span>
+                    </Tooltip>
+                    {a.activeVersion &&
+                      !viewOnly &&
+                      rowButton('deactivate', t('collab.config.deactivate'), () => void doDeactivate(a.nodeId, a.activeVersion!))}
+                  </ItemHead>
                   {a.retainedVersions.length > 0 && (
-                    <RowSub>{t('collab.config.retained', { versions: listText(a.retainedVersions) })}</RowSub>
+                    <ItemSub>{t('collab.config.retained', { versions: listText(a.retainedVersions) })}</ItemSub>
                   )}
-                </Row>
+                </div>
               );
-            })}
-          </List>
+            }}
+          />
         </>
       )}
     </TabSection>

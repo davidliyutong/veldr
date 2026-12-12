@@ -327,6 +327,31 @@
       }
     },
     {
+      "name": "F6 (the Mobile PWA's; in the desktop app the window's regions take it and the terminal never sends it: TerminalView's terminalKey)",
+      "event": {
+        "key": "F6",
+        "code": "F6"
+      },
+      "bytes": {
+        "legacy": "\u001b[17~",
+        "app": "\u001b[17~",
+        "kitty": "\u001b[17~"
+      }
+    },
+    {
+      "name": "Shift+F6 (the Mobile PWA's; in the desktop app the previous region, never sent)",
+      "event": {
+        "key": "F6",
+        "code": "F6",
+        "shiftKey": true
+      },
+      "bytes": {
+        "legacy": "\u001b[17;2~",
+        "app": "\u001b[17;2~",
+        "kitty": "\u001b[17;2~"
+      }
+    },
+    {
       "name": "Ctrl+Space",
       "event": {
         "key": " ",
@@ -498,6 +523,16 @@
       "bytes": null
     },
     {
+      "name": "Cmd+Z (the desktop app's Undo outside terminals; in one the browser keeps it, as before)",
+      "event": {
+        "key": "z",
+        "code": "KeyZ",
+        "metaKey": true
+      },
+      "note": "Undo (app.undo) is bound when 'editor': a terminal that has the keyboard never runs it, and the window's undo history leaves the key there.",
+      "bytes": null
+    },
+    {
       "name": "Cmd+Shift+V (the desktop app's Switch Agent Preview Layout on macOS; else the browser's)",
       "event": {
         "key": "V",
@@ -534,6 +569,34 @@
         "metaKey": true
       },
       "bytes": null
+    },
+    {
+      "name": "Cmd+J (the desktop app's Toggle Bottom Panel on macOS; else the browser's)",
+      "event": {
+        "key": "j",
+        "code": "KeyJ",
+        "metaKey": true
+      },
+      "note": "The app's matcher takes it first while a panel is at the bottom (view.toggleDock); otherwise no Cmd key reaches the program.",
+      "bytes": null
+    },
+    {
+      "name": "Ctrl+Shift+J (Toggle Bottom Panel of the desktop app on Windows and Linux; the terminal's where unbound)",
+      "event": {
+        "key": "J",
+        "code": "KeyJ",
+        "ctrlKey": true,
+        "shiftKey": true
+      },
+      "options": {
+        "mac": false
+      },
+      "note": "The app's matcher takes it first while a panel is at the bottom (view.toggleDock); with none there, or unbound, the program gets it. Ctrl+J alone stays the terminal's newline.",
+      "bytes": {
+        "legacy": "\u001b[106;6u",
+        "app": "\u001b[106;6u",
+        "kitty": "\u001b[106;6u"
+      }
     },
     {
       "name": "Ctrl+= (Zoom In of the desktop app on Windows and Linux; the terminal's where unbound)",
@@ -641,7 +704,7 @@
       }
     },
     {
-      "name": "Ctrl+Z",
+      "name": "Ctrl+Z (the program's suspend; Undo's key on Windows and Linux only outside terminals)",
       "event": {
         "key": "z",
         "code": "KeyZ",

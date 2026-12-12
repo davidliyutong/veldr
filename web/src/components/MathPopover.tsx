@@ -1,63 +1,92 @@
-// The formula under the pointer, rendered by KaTeX, below it (above when
-// there is no room below), with a button that copies its LaTeX source. The
-// terminal shows and hides it (vt/pane.ts, updateMath); the
-// pointer may move onto it.
-
-import { useLayoutEffect, useRef, useState } from 'react';
+// The formula under the pointer, rendered by KaTeX, in the kit's hover card
+// below its rows (above when there is no room below), with a button that
+// copies its LaTeX source. The terminal says which formula the pointer
+// rests on and when it moved on (vt/pane/hoverMath.ts: its rest, and its way
+// to the card over the rows of other formulas); the card does the rest: it
+// is anchored to the formula's box, the pointer may move onto it, and it
+// closes when the pointer leaves it (the terminal then forgets the
+// formula). Its Escape is its own only while the keyboard is in it, so the
+// terminal keeps its Escape.
+import { useEffect, useRef, useState, type RefObject } from 'react';
 import { t } from '../i18n';
 import { CopyButton } from '../ui/CopyButton';
+import { HoverCard, type HoverCardHandle } from '../ui/HoverCard';
 import type { ShownMath } from '../vt/pane';
 
-/** Space between the formula's rows and the popover, and the popover and
- * the edges of the panes. */
-const GAP = 6;
-const EDGE = 4;
-
 interface Props {
-  math: ShownMath;
+  /** The formula shown; undefined once the pointer moved on. */
+  math: ShownMath | undefined;
   /** CSS pixels per cell. */
   cw: number;
   ch: number;
+  /** The terminal's host, whose top left the cells count from. */
+  host: RefObject<HTMLElement | null>;
+  /** The card closed by itself (the pointer left it, a press elsewhere). */
+  onClosed(): void;
 }
 
-export function MathPopover({ math, cw, ch }: Props) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ left: number; top: number }>();
+/** The formula's rows and columns in the window. */
+function boxOf(math: ShownMath, cw: number, ch: number, host: HTMLElement) {
+  const r = host.getBoundingClientRect();
   const top = Math.min(...math.cells.map((c) => c.y)) * ch;
   const bottom = (Math.max(...math.cells.map((c) => c.y)) + 1) * ch;
   const left = Math.min(...math.cells.map((c) => c.from)) * cw;
+  const right = Math.max(...math.cells.map((c) => c.to)) * cw;
+  const x = r.left + host.clientLeft + left;
+  const y = r.top + host.clientTop + top;
+  return { x, y, width: Math.max(0, right - left), height: bottom - top };
+}
 
-  useLayoutEffect(() => {
-    const el = ref.current;
-    const host = el?.parentElement;
-    if (!el || !host) return;
-    const place = () => {
-      const w = el.offsetWidth;
-      const h = el.offsetHeight;
-      const H = host.clientHeight;
-      const below = bottom + GAP;
-      const above = top - GAP - h;
-      const y = below + h <= H - EDGE || above < EDGE ? below : above;
-      setPos({ left: Math.max(EDGE, Math.min(left, host.clientWidth - w - EDGE)), top: Math.max(EDGE, Math.min(y, H - h - EDGE)) });
+export function MathPopover({ math, cw, ch, host, onClosed }: Props) {
+  const card = useRef<HoverCardHandle>(null);
+  // What the card shows and where: the formula and its box, kept while the
+  // card plays its exit; measured once the terminal is laid out (its
+  // element is the parent's, set after this one's layout effects).
+  const [shown, setShown] = useState<{ math: ShownMath; box: ReturnType<typeof boxOf> }>();
+  useEffect(() => {
+    const el = host.current;
+    if (math && el) setShown({ math, box: boxOf(math, cw, ch, el) });
+  }, [math, cw, ch, host]);
+  const box = shown?.box;
+  const boxRef = useRef(box);
+  boxRef.current = box;
+  const ready = !!shown;
+
+  useEffect(() => {
+    if (math && ready) card.current?.enter();
+    else if (!math) card.current?.close();
+  }, [math, ready]);
+
+  // Back on the formula from the card, the card stays (the terminal still
+  // has the formula and says nothing new).
+  useEffect(() => {
+    const el = host.current;
+    if (!math || !el) return;
+    const onMove = (e: PointerEvent) => {
+      const b = boxRef.current;
+      if (b && e.clientX >= b.x && e.clientX < b.x + b.width && e.clientY >= b.y && e.clientY < b.y + b.height) card.current?.enter();
     };
-    place();
-    // KaTeX's fonts arrive after the first layout and change its size.
-    const ro = new ResizeObserver(place);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, [math, top, bottom, left]);
+    el.addEventListener('pointermove', onMove, { passive: true });
+    return () => el.removeEventListener('pointermove', onMove);
+  }, [math, host]);
 
+  if (!shown || !box) return null;
   return (
-    <div
-      ref={ref}
-      className={`math-popover ${math.display ? 'display' : ''}`}
-      data-float=""
-      aria-label={t('math.title')}
-      style={pos ?? { left: 0, top: 0, visibility: 'hidden' }}
-    >
-      {/* KaTeX's own markup; the formula is read with trust off (terminal/mathRender.ts). */}
-      <div className="math-render" dangerouslySetInnerHTML={{ __html: math.html }} />
-      <CopyButton text={math.tex} label={t('math.copy')} className="math-copy" />
-    </div>
+    <HoverCard
+      anchor={box}
+      handle={card}
+      label={t('math.title')}
+      className={`math-popover${shown.math.display ? ' display' : ''}`}
+      onOpenChange={(open) => {
+        if (!open) onClosed();
+      }}
+      content={
+        <div className="math-card">
+          {/* KaTeX's own markup; the formula is read with trust off (terminal/mathRender.ts). */}
+          <div className="math-render" dangerouslySetInnerHTML={{ __html: shown.math.html }} />
+          <CopyButton text={shown.math.tex} label={t('math.copy')} data-math-copy="" />
+        </div>
+      }
+    />
   );
 }

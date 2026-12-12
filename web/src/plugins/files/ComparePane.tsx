@@ -3,7 +3,9 @@
 // editor, shown as the Git plugin's diffs are (its settings git.diffInline,
 // git.diffCollapseUnchanged and git.diffWordWrap, read here by name since
 // no plugin imports another). A file that cannot be compared as text says
-// so instead. Swap trades the sides, Reload reads both files again.
+// so instead. Its title is the two files' names (view.ts compareTitle), so
+// nothing under the header says them again; Swap trades the sides, Reload
+// reads both files again, both in the pane's header.
 
 import { ArrowLeftRight, RotateCw } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
@@ -12,9 +14,10 @@ import { baseName } from '../../lib/paths';
 import { useSettings } from '../../settings';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
-import { EmptyState, ErrorState, LoadingState } from '../../ui';
+import { EmptyState, ErrorState, LoadingState, PaneHeaderActions, type ActionBarItem } from '../../ui';
 import type { PaneViewProps } from '../api';
-import { createDiffEditor, setLanguage, type DiffEditor } from '../monaco';
+import { createDiffEditor, setLanguage, type DiffEditor, type Monaco } from '../monaco';
+import { monacoFindKey, useMonacoFind } from '../monacoFind';
 import { loadText, type Loaded } from './editor/model';
 import './files.css';
 
@@ -42,6 +45,7 @@ export function ComparePane({ m, pane, view, focused }: PaneViewProps) {
   const right = String(view.right ?? '');
   const host = useRef<HTMLDivElement>(null);
   const editor = useRef<DiffEditor | undefined>(undefined);
+  const monacoRef = useRef<Monaco | undefined>(undefined);
   const [shown, setShown] = useState<Shown>({ kind: 'loading' });
   const [reloads, setReloads] = useState(0);
   const options = useDiffOptions();
@@ -86,6 +90,7 @@ export function ComparePane({ m, pane, view, focused }: PaneViewProps) {
       };
       ed.setModel({ original: model('l', left, a.text), modified: model('r', right, b.text) });
       editor.current = ed;
+      monacoRef.current = monaco;
       setShown({ kind: 'shown' });
     })();
     return () => {
@@ -96,28 +101,26 @@ export function ComparePane({ m, pane, view, focused }: PaneViewProps) {
     };
   }, [m, pane, left, right, reloads]);
 
+  // Find in either side (the app's find bar, not Monaco's).
+  const find = useMonacoFind({
+    id: monacoFindKey(m, pane),
+    container: host,
+    source: () => {
+      const ed = editor.current;
+      return ed && monacoRef.current ? { monaco: monacoRef.current, editors: [ed.getModifiedEditor(), ed.getOriginalEditor()] } : undefined;
+    },
+    active: shown.kind === 'shown',
+  });
+
   const swap = () => terms.mutate(m, (l) => L.setViewFields(l, pane, { left: right, right: left }));
+  // Swap and Reload stay as long as the pane's own buttons do.
+  const actions: ActionBarItem[] = [
+    { id: 'files.compare.swap', kind: 'text', label: t('files.compare.swap'), icon: ArrowLeftRight, priority: 45, onPress: swap },
+    { id: 'files.compare.reload', label: t('files.compare.reload'), icon: RotateCw, priority: 40, onPress: () => setReloads((n) => n + 1) },
+  ];
   return (
     <div className="files-editor" data-autofocus tabIndex={-1} onMouseDown={() => !focused && terms.mutate(m, (l) => L.focusPane(l, pane))}>
-      <div className="files-editor-bar">
-        <span className="files-compare-names">
-          <span title={left}>{baseName(left)}</span>
-          <span aria-hidden> ↔ </span>
-          <span title={right}>{baseName(right)}</span>
-        </span>
-        <span className="spacer" />
-        <button className="icon" title={t('files.compare.swap')} aria-label={t('files.compare.swap')} onClick={swap}>
-          <ArrowLeftRight />
-        </button>
-        <button
-          className="icon"
-          title={t('files.compare.reload')}
-          aria-label={t('files.compare.reload')}
-          onClick={() => setReloads((n) => n + 1)}
-        >
-          <RotateCw />
-        </button>
-      </div>
+      <PaneHeaderActions config={{ actions }} label={t('pane.actions')} />
       {shown.kind === 'loading' && (
         <div className="files-editor-note" data-note="loading">
           <LoadingState>{t('files.loading')}</LoadingState>
@@ -136,6 +139,7 @@ export function ComparePane({ m, pane, view, focused }: PaneViewProps) {
       <div className="files-editor-body" hidden={shown.kind !== 'shown' && shown.kind !== 'loading'}>
         <div ref={host} className="files-editor-host" />
       </div>
+      {find}
     </div>
   );
 }

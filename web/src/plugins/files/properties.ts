@@ -3,7 +3,8 @@
 // selected are, and, asked from the context menu, what paths hold on their
 // machine: how many files and folders and how many bytes, walked there only
 // then (POST …/usage, bounded on the machine, partial beyond), stopped when
-// the dialog closes. PropertiesDialog.tsx shows it.
+// it closes. PropertiesDialog.tsx shows it, in a popover anchored on the row
+// it is about (or where it was asked from).
 
 import { create } from 'zustand';
 import { formatSize } from '../../lib/files';
@@ -77,6 +78,9 @@ export interface PropertiesRequest {
   m: string;
   paths: string[];
   dirs: string[];
+  /** What it is shown at: the row (or the button) it was asked from, a
+   * point; at the top of the window when none. */
+  anchor?: Element | { x: number; y: number };
   usage?: Usage;
   error?: string;
 }
@@ -92,22 +96,33 @@ export function closeProperties() {
   if (useProperties.getState().req) useProperties.setState({ req: undefined });
 }
 
-/** Reloads the active Properties dialog in place. */
+/** Reloads the Properties shown in place: it stays open where it is while
+ * the machine counts again. */
 export async function refreshProperties(): Promise<void> {
   const cur = useProperties.getState().req;
   if (!cur) return;
-  const dirSet = new Set(cur.dirs);
-  await showProperties(cur.m, cur.paths, (p) => dirSet.has(p));
+  running?.abort();
+  await ask({ m: cur.m, paths: cur.paths, dirs: cur.dirs, anchor: cur.anchor });
 }
 
 /** Shows the Properties of paths on machine m (a selection, or the tree's
- * root) and asks the machine what they hold. */
-export async function showProperties(m: string, paths: readonly string[], isDir: (p: string) => boolean): Promise<void> {
+ * root), at anchor, and asks the machine what they hold. */
+export async function showProperties(
+  m: string,
+  paths: readonly string[],
+  isDir: (p: string) => boolean,
+  anchor?: PropertiesRequest['anchor'],
+): Promise<void> {
   closeProperties();
   if (!paths.length) return;
+  await ask({ m, paths: [...paths], dirs: paths.filter(isDir), anchor });
+}
+
+/** Shows req and asks its machine what its paths hold. */
+async function ask(req: PropertiesRequest): Promise<void> {
+  const { m } = req;
   const ac = new AbortController();
   running = ac;
-  const req: PropertiesRequest = { m, paths: [...paths], dirs: paths.filter(isDir) };
   useProperties.setState({ req });
   let next: Partial<PropertiesRequest>;
   try {

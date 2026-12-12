@@ -1,6 +1,7 @@
 /* The database viewer (web/src/plugins/databases): its pane, a sidebar of
    the connections (or the SQLite file) and their tables beside the table
-   shown, as a grid between a toolbar and a status row; and its dialogs.
+   shown, as a grid between its filters and a status row (its actions in
+   the pane's header); and its dialogs.
    The rows of the sidebar are the app's trees (styles/tree.css), its
    headings the panels' sections, its fields and buttons the controls of
    styles/controls.css. */
@@ -8,6 +9,7 @@
   flex: 1;
   min-height: 0;
   display: flex;
+  flex-direction: column;
   container-type: inline-size;
   background: var(--bg);
   color: var(--fg);
@@ -24,9 +26,6 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-}
-.db-pane .icon.danger:hover:not(:disabled) {
-  color: var(--error);
 }
 
 /* ---- sidebar ---- */
@@ -51,7 +50,7 @@
 .db-side .section-head {
   padding: 0 4px 0 6px;
 }
-/* The first heading lines up with the toolbar beside it. */
+/* The first heading as high as the filters beside it. */
 .db-side > :first-child > .section-head,
 .db-source > .db-side-head {
   height: var(--h-toolbar);
@@ -238,38 +237,23 @@
   font-size: var(--fs-xs);
 }
 
-/* ---- main: toolbar and notes ---- */
+/* ---- main: the table shown, its notes ---- */
 .db-main {
+  position: relative;
   flex: 1;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
 }
-/* A toolbar that hides what does not fit rather than stacking letters. */
-.db-toolbar {
-  position: relative;
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  height: var(--h-toolbar);
-  padding: 0 4px;
-  border-bottom: 1px solid var(--line);
-  white-space: nowrap;
-  overflow: hidden;
-}
-.db-toolbar > * {
-  flex-shrink: 0;
-}
+/* The table shown, beside the pane's title in its header. */
 .db-title {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  flex-shrink: 1;
+  gap: 4px;
   min-width: 0;
-  margin-left: 2px;
-  font-weight: 600;
+  margin-left: 4px;
+  color: var(--fg-dim);
 }
 .db-title .lucide {
   flex: none;
@@ -277,30 +261,23 @@
   height: var(--ic-sm);
 }
 .db-title-schema {
-  color: var(--fg-dim);
-  font-weight: 400;
+  color: var(--fg-mute);
 }
-.db-toolbar .tag {
-  flex-shrink: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+.db-badge {
+  flex: none;
 }
-.db-toolbar .tag .lucide {
+.db-badge .lucide {
   flex: none;
   width: 0.9em;
   height: 0.9em;
 }
-.db-edit-toggle[aria-pressed='true'] {
-  color: var(--warning);
-  border-color: color-mix(in srgb, var(--warning) 50%, transparent);
-}
-/* Rows or the schema loading: a bar along the toolbar's bottom edge. */
+/* Rows or the schema loading: a bar along the top edge. */
 .db-busy {
   position: absolute;
+  z-index: 3;
   left: 0;
   right: 0;
-  bottom: 0;
+  top: 0;
   height: 2px;
   overflow: hidden;
   pointer-events: none;
@@ -323,13 +300,11 @@
     transform: translateX(350%);
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .db-busy::after {
-    left: 0;
-    width: 100%;
-    opacity: 0.5;
-    animation: none;
-  }
+:root[data-motion='reduced'] .db-busy::after {
+  left: 0;
+  width: 100%;
+  opacity: 0.5;
+  animation: none;
 }
 .db-note {
   flex: none;
@@ -358,24 +333,18 @@
 }
 
 /* ---- a write conflict ---- */
-/* Its heading in the error's color, what it says in the text's. */
-.callout.error.db-conflict {
+/* The kit's notice (one line), then the row as it is now under it. */
+.db-conflict {
   flex: none;
-  margin: 6px 8px 0;
-  color: var(--fg);
+  display: flex;
+  flex-direction: column;
 }
-.db-conflict strong {
-  color: var(--error);
-}
-.db-dialog .callout.db-conflict {
-  margin: 12px 16px 0;
-}
-.db-conflict-body {
-  flex: 1;
-  min-width: 0;
+.db-conflict-current {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  padding: 6px 10px 8px;
+  border-bottom: 1px solid var(--line);
 }
 .db-conflict-label {
   color: var(--fg-dim);
@@ -394,23 +363,22 @@
   white-space: pre-wrap;
   word-break: break-all;
 }
-.db-conflict-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 2px;
-}
 
 /* ---- filters ---- */
+/* One line: the fields, the chips that fit, "+N conditions" for the rest. */
 .db-filter-bar {
   flex: none;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  min-height: var(--h-toolbar);
-  padding: 3px 6px 3px 10px;
+  min-width: 0;
+  height: var(--h-toolbar);
+  padding: 0 6px 0 10px;
   border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.db-filter-bar > * {
+  flex-shrink: 0;
 }
 .db-filter-icon {
   width: var(--ic-sm);
@@ -429,15 +397,40 @@
 .db-filter-op {
   max-width: 8rem;
 }
-.db-filter-value {
+.db-filter-bar > .db-filter-value {
   flex: 0 1 12rem;
   width: 12rem;
   min-width: 5rem;
   font-family: var(--mono);
 }
+.db-filter-bar > .db-chips {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 2px;
+  overflow: hidden;
+}
+.db-chip-item {
+  display: inline-flex;
+  flex: none;
+}
+/* Every chip, out of sight, to measure what fits. */
+.db-chips-measure {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  gap: 4px;
+  visibility: hidden;
+  pointer-events: none;
+}
 .db-chip {
   display: inline-flex;
   align-items: center;
+  flex: none;
   gap: 4px;
   max-width: 20rem;
   height: var(--ctl-sm);
@@ -447,9 +440,6 @@
   background: var(--bg-2);
   font-family: var(--mono);
   font-size: var(--fs-sm);
-}
-.db-chip:first-of-type {
-  margin-left: 6px;
 }
 .db-chip > b {
   font-weight: 600;
@@ -463,9 +453,21 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.db-chip .icon.sm {
-  min-width: calc(var(--ctl-sm) - 2px);
-  height: calc(var(--ctl-sm) - 2px);
+.db-chip-x {
+  flex: none;
+  width: var(--ctl-sm);
+}
+.db-chip-more {
+  flex: none;
+  height: var(--ctl-sm);
+  min-height: 0;
+  padding: 0 6px;
+  border: 1px dashed var(--line-2);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
 }
 
 /* ---- the grid ---- */
@@ -688,22 +690,11 @@
 }
 
 /* ---- narrow panes ---- */
+/* The sidebar stays at the left (the header hides it); the status row's
+   labels give way. */
 @container (max-width: 640px) {
-  .db-label,
-  .db-hide-narrow {
+  .db-label {
     display: none;
-  }
-}
-/* Too narrow for both: the sidebar above the table. */
-@container (max-width: 560px) {
-  .db-layout {
-    flex-direction: column;
-  }
-  .db-side {
-    width: auto;
-    max-height: 45%;
-    border-right: 0;
-    border-bottom: 1px solid var(--line);
   }
 }
 
@@ -738,9 +729,17 @@
 }
 .db-switches {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px 18px;
+  flex-direction: column;
+  gap: 8px;
   margin-top: 2px;
+}
+/* What is wrong with a field, under it. */
+.dialog-body.form .db-field-error {
+  color: var(--error);
+  font-size: var(--fs-sm);
+}
+.dialog-body.form input[aria-invalid='true'] {
+  border-color: var(--error);
 }
 .dialog-body.form label.db-switch {
   flex-direction: row;
@@ -794,24 +793,16 @@
 .db-row-input .input:disabled {
   opacity: 0.6;
 }
-.db-null-toggle {
+.db-null {
+  display: inline-flex;
+  align-items: center;
   flex: none;
-  min-height: 0;
-  height: var(--ctl-sm);
-  padding: 0 6px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  background: transparent;
+  gap: 6px;
   color: var(--fg-mute);
   font-family: var(--mono);
   font-size: var(--fs-xs);
   letter-spacing: 0.04em;
-  line-height: 1;
-}
-.db-null-toggle[aria-pressed='true'] {
-  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
-  background: var(--accent-soft);
-  color: var(--accent);
+  cursor: pointer;
 }
 @media (max-width: 520px) {
   .db-form-grid,

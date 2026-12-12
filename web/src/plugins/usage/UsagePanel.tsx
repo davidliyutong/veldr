@@ -1,18 +1,34 @@
-// The AI usage panel of the right sidebar, laid out as CodexBar: a tile per
-// service at the top (its mark, its name and a bar in its color of what is
-// left of its tightest window), then the overview (the spend and tokens of
-// the local logs at API prices, a chart of the days in the services'
-// colors, a row per account) or one service: its accounts with their
-// windows (grouped by the model group they count, with the reset, the
-// pace marker and how far ahead of an even pace they are), credits and
-// balances, incidents of its status page and the machines it was seen on,
-// and its own spend.
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
-import { setSetting, useSettings } from '../../settings';
+// The AI usage panel (docs/features/29-ai-usage.md): a tile per service at
+// the top (its mark, its name and a bar in its color of what is left of its
+// tightest window), the overview's first, in a grid of as many columns as
+// the panel's width holds; then the overview (the spend and tokens of the
+// local logs at API prices, a chart of the days in the services' colors, a
+// row per account) or one service: its accounts with their windows
+// (grouped by the model group they count, with the reset, the pace marker
+// and how far ahead of an even pace they are), credits and balances,
+// incidents of its status page and the machines it was seen on, and its own
+// spend. Refresh is the header's; how often the hub reads, and DeepSeek's
+// key, are in the plugin's page of Settings, so the panel only shows the
+// numbers. Before the first numbers come, placeholder rows hold their place.
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
+import { RefreshCw, Settings } from 'lucide-react';
+import { useSettings } from '../../settings';
+import { useStore } from '../../state/store';
 import { t } from '../../i18n';
 import { codeText } from '../../lib/api';
-import { ErrorState, PanelActions, Segmented, Select, Spinner } from '../../ui';
+import { OverviewLogo, ProviderLogo, providerColor } from '../../components/AgentIcon';
+import {
+  ErrorState,
+  Segmented,
+  Spinner,
+  TabPanel,
+  Tooltip,
+  useContextMenuTrigger,
+  usePanelHeader,
+  useWheelStep,
+  openMenu,
+  type MenuEntry,
+} from '../../ui';
 import { startVisiblePolling, useMinuteClock } from '../../lib/scheduler';
 import { costStale, fetchCost, fetchSnapshot, refreshNow, setView, useUsage, type UsageTab } from './state';
 import {
@@ -27,7 +43,6 @@ import {
   type MergedUsageAccount,
   type UsageAccount,
 } from './model';
-import { OverviewLogo, ProviderLogo, providerColor } from '../../components/AgentIcon';
 import { OverviewView } from './views/OverviewView';
 import { ProviderView } from './views/ProviderView';
 import { shownProviders } from './views/shared';
@@ -41,11 +56,57 @@ function useNow(): number {
   return useMinuteClock(true, 30_000) / 1000;
 }
 
+/** A refresh asked for here: whether it runs, says when it is done (the time
+ * read changed) and what failed. */
+function useRefresh() {
+  const snapshot = useUsage((s) => s.snapshot);
+  const [error, setError] = useState<string>();
+  const [asked, setAsked] = useState<number>();
+  const refreshed = asked !== undefined && !!snapshot?.updatedAt && snapshot.updatedAt * 1000 >= asked && !snapshot.polling;
+  useEffect(() => {
+    if (!refreshed) return;
+    const id = setTimeout(() => setAsked(undefined), 4000);
+    return () => clearTimeout(id);
+  }, [refreshed]);
+  const refresh = async () => {
+    setError(undefined);
+    setAsked(Date.now() - 1000);
+    const err = await refreshNow();
+    if (err) {
+      setAsked(undefined);
+      setError(t('usage.refreshFailed', { error: codeText(err) }));
+    }
+    void fetchCost();
+  };
+  return { refresh, refreshed, error, polling: !!snapshot?.polling };
+}
+
+/** What is left of a service's tightest window (or of its accounts
+ * together), 0–100, if it has one. */
+function leftPct(entry: UsageAccount | MergedUsageAccount | undefined, now: number, cost?: CostReport): number | undefined {
+  const used = entry ? accountUsedPct(entry, now, cost) : undefined;
+  return used !== undefined ? Math.max(0, Math.min(100, 100 - used)) : undefined;
+}
+
+/** A service's tile's tooltip: what is left of its tightest window, or the
+ * merged availability across its accounts. */
+function tileHint(p: string, entry: UsageAccount | MergedUsageAccount | undefined, now: number, cost?: CostReport): string {
+  const left = leftPct(entry, now, cost);
+  if (entry && isMergedAccount(entry)) {
+    const parts = [providerName(p), t('usage.accountCount', { n: entry.accountCount })];
+    if (left !== undefined) parts.push(t('usage.merged.pctLeft', { pct: Math.round(left) }));
+    const val = mergedValueText(entry, true);
+    if (val) parts.push(val);
+    return parts.join(' · ');
+  }
+  return left !== undefined ? `${providerName(p)} · ${t('usage.pctLeft', { pct: Math.round(left) })}` : providerName(p);
+}
+
 export function UsagePanel() {
   const tab = useUsage((s) => s.tab);
   const snapshot = useUsage((s) => s.snapshot);
   const cost = useUsage((s) => s.cost);
-  const deepseekOn = useSettings((s) => s.values['usage.providers.deepseek']?.value !== false);
+  const viewOnly = useSettings((s) => s.viewOnly);
   // While the panel is open and the page shown the hub asks at
   // usage.refreshOpen (adaptive); a hidden page says nothing, so a
   // forgotten tab does not keep it asking. The cost is read again once it
@@ -75,161 +136,198 @@ export function UsagePanel() {
   const now = useNow();
   const accounts = useMemo(() => sortAccounts(snapshot?.accounts ?? [], now, cost), [snapshot, now, cost]);
   const providers = useMemo(() => shownProviders(accounts, cost, snapshot), [accounts, cost, snapshot]);
-  // DeepSeek's page has the form for its key, so it opens without one.
-  const shown: UsageTab = tab === 'overview' || providers.includes(tab) || (tab === 'deepseek' && deepseekOn) ? tab : 'overview';
-  return (
-    <div className="usage-panel">
-      <Tiles providers={providers} accounts={accounts} cost={cost} shown={shown} now={now} />
-      <Meta now={now} />
-      {shown === 'overview' ? (
-        <OverviewView accounts={accounts} cost={cost} now={now} />
-      ) : (
-        <ProviderView key={shown} provider={shown} accounts={accounts.filter((a) => a.provider === shown)} cost={cost} now={now} />
-      )}
-    </div>
-  );
-}
-
-/** The tiles: the overview and each service, its bar what is left of its
- * tightest window (or the merged availability across accounts when a provider
- * has 2+ accounts). */
-function Tiles({
-  providers,
-  accounts,
-  cost,
-  shown,
-  now,
-}: {
-  providers: string[];
-  accounts: UsageAccount[];
-  cost?: CostReport;
-  shown: UsageTab;
-  now: number;
-}) {
   const byProvider = useMemo(() => {
     const map = new Map<string, UsageAccount | MergedUsageAccount>();
     for (const entry of previewAccounts(accounts, now, cost)) map.set(entry.provider, entry);
     return map;
   }, [accounts, now, cost]);
+  const shown: UsageTab = tab === 'overview' || providers.includes(tab) ? tab : 'overview';
+  const { refresh, refreshed, error, polling } = useRefresh();
+
+  const refreshReason = viewOnly ? ('viewOnly' as const) : polling ? ('running' as const) : undefined;
+  /** The panel's menu (its "⋯" and its empty space): read now, its settings. */
+  const menu = (): MenuEntry[] => [
+    {
+      label: t('usage.refresh'),
+      icon: <RefreshCw />,
+      disabledReason: refreshReason,
+      disabled: !!refreshReason,
+      run: () => void refresh(),
+    },
+    { label: t('usage.openSettings'), icon: <Settings />, run: () => useStore.getState().openSettings({ page: 'usage' }) },
+  ];
+  usePanelHeader({
+    actions: [
+      {
+        id: 'usage.refresh',
+        label: t('usage.refresh'),
+        icon: polling ? <Spinner /> : RefreshCw,
+        busy: polling,
+        disabledReason: refreshReason,
+        priority: 10,
+        onPress: () => void refresh(),
+      },
+    ],
+    menu,
+  });
+  // The panel's menu on its space too: a right click, Shift+F10 or a long
+  // press anywhere in it (nothing in it has a menu of its own).
+  const blank = useContextMenuTrigger<HTMLDivElement>((at) => openMenu(at, menu()));
   return (
-    <div className="usage-tiles" role="tablist" aria-label={t('usage.title')}>
-      <button
-        role="tab"
-        aria-selected={shown === 'overview'}
-        className={`usage-tile ${shown === 'overview' ? 'on' : ''}`}
-        onClick={() => setView({ tab: 'overview' })}
-      >
-        <OverviewLogo />
-        <span className="usage-tile-name">{t('usage.overview')}</span>
-        <span className="usage-tile-meter" />
-      </button>
+    <div className="usage-panel" {...blank}>
+      <Tiles providers={providers} byProvider={byProvider} cost={cost} shown={shown} now={now} />
+      <Meta now={now} refreshed={refreshed} />
+      {error && <ErrorState onRetry={() => void refresh()}>{error}</ErrorState>}
+      <TabPanel idBase={TILES_ID} value={shown}>
+        {shown === 'overview' ? (
+          <OverviewView accounts={accounts} cost={cost} now={now} />
+        ) : (
+          <ProviderView key={shown} provider={shown} accounts={accounts.filter((a) => a.provider === shown)} cost={cost} now={now} />
+        )}
+      </TabPanel>
+    </div>
+  );
+}
+
+/** What ties a tile to the view it shows (TabPanel). */
+const TILES_ID = 'usage';
+
+/** The tiles in a grid's row: how many columns it has now (the tiles on the
+ * first's line). */
+function columns(tiles: readonly HTMLElement[]): number {
+  const top = tiles[0]?.offsetTop;
+  const n = tiles.findIndex((el) => el.offsetTop !== top);
+  return n < 0 ? tiles.length : n;
+}
+
+/** The tiles, the panel's tabs (in its body, not its header): the overview,
+ * then each service with its bar of what is left of its tightest window
+ * (or the merged availability across its accounts when it has several),
+ * its tooltip saying so. They flow in a grid of as many columns as the
+ * panel's width holds, a row more as services come, never one crowded
+ * line. The arrows choose the tile beside (←/→, Home, End) or in the row
+ * above or below (↑/↓); the wheel steps through them while the pointer
+ * rests on them. */
+function Tiles({
+  providers,
+  byProvider,
+  cost,
+  shown,
+  now,
+}: {
+  providers: string[];
+  byProvider: ReadonlyMap<string, UsageAccount | MergedUsageAccount>;
+  cost?: CostReport;
+  shown: UsageTab;
+  now: number;
+}) {
+  const values: UsageTab[] = ['overview', ...providers];
+  const refs = useRef(new Map<string, HTMLButtonElement>());
+  const wheel = useWheelStep<UsageTab, HTMLDivElement>({
+    options: values.map((value) => ({ value })),
+    value: shown,
+    onChange: (v) => setView({ tab: v }),
+  });
+  // The arrows choose a tile and give it the keyboard once it is drawn.
+  const focusTile = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const v = focusTile.current;
+    focusTile.current = undefined;
+    if (v !== undefined) refs.current.get(v)?.focus();
+  });
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const at = Math.max(0, values.indexOf(shown));
+    const n = values.length;
+    let next: number | undefined;
+    if (e.key === 'ArrowRight') next = (at + 1) % n;
+    else if (e.key === 'ArrowLeft') next = (at - 1 + n) % n;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = n - 1;
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      const cols = columns(values.flatMap((v) => refs.current.get(v) ?? []));
+      const i = at + (e.key === 'ArrowDown' ? cols : -cols);
+      next = i >= 0 && i < n ? i : at;
+    } else return;
+    e.preventDefault();
+    const v = values[next]!;
+    if (v === shown) refs.current.get(v)?.focus();
+    else {
+      focusTile.current = v;
+      setView({ tab: v });
+    }
+  };
+  const tile = (value: UsageTab, name: string, mark: ReactNode, left: number | undefined, hint?: string, brand?: string) => {
+    const on = value === shown;
+    return (
+      <Tooltip key={value} content={hint}>
+        <button
+          ref={(el) => {
+            if (el) refs.current.set(value, el);
+            else refs.current.delete(value);
+          }}
+          type="button"
+          role="tab"
+          id={`${TILES_ID}-tab-${value}`}
+          aria-controls={`${TILES_ID}-panel-${value}`}
+          aria-selected={on}
+          tabIndex={on ? 0 : -1}
+          className={on ? 'usage-tile on' : 'usage-tile'}
+          data-value={value}
+          data-provider={brand ? value : undefined}
+          style={brand ? ({ '--brand': brand } as CSSProperties) : undefined}
+          onClick={() => setView({ tab: value })}
+        >
+          {mark}
+          <span className="usage-tile-name ellipsis">{name}</span>
+          <span className="usage-tile-meter" aria-hidden>
+            {left !== undefined && <i style={{ width: `${Math.max(2, left)}%` }} />}
+          </span>
+        </button>
+      </Tooltip>
+    );
+  };
+  return (
+    <div ref={wheel} className="usage-tiles" role="tablist" aria-label={t('usage.title')} onKeyDown={onKeyDown}>
+      {tile('overview', t('usage.overview'), <OverviewLogo />, undefined)}
       {providers.map((p) => {
         const entry = byProvider.get(p);
-        const used = entry ? accountUsedPct(entry, now, cost) : undefined;
-        const l = used !== undefined ? Math.max(0, Math.min(100, 100 - used)) : undefined;
-        let title = providerName(p);
-        if (entry && isMergedAccount(entry)) {
-          const parts = [providerName(p), t('usage.accountCount', { n: entry.accountCount })];
-          if (l !== undefined) parts.push(t('usage.merged.pctLeft', { pct: Math.round(l) }));
-          const val = mergedValueText(entry, true);
-          if (val) parts.push(val);
-          title = parts.join(' · ');
-        } else if (l !== undefined) {
-          title = `${providerName(p)} · ${t('usage.pctLeft', { pct: Math.round(l) })}`;
-        }
-        return (
-          <button
-            key={p}
-            role="tab"
-            aria-selected={shown === p}
-            className={`usage-tile ${shown === p ? 'on' : ''}`}
-            data-provider={p}
-            style={{ '--brand': providerColor(p) } as React.CSSProperties}
-            title={title}
-            onClick={() => setView({ tab: p })}
-          >
-            <ProviderLogo provider={p} />
-            <span className="usage-tile-name ellipsis">{providerName(p)}</span>
-            <span className="usage-tile-meter">{l !== undefined && <i style={{ width: `${Math.max(2, l)}%` }} />}</span>
-          </button>
+        return tile(
+          p,
+          providerName(p),
+          <ProviderLogo provider={p} />,
+          leftPct(entry, now, cost),
+          tileHint(p, entry, now, cost),
+          providerColor(p),
         );
       })}
     </div>
   );
 }
 
-/** The refresh modes of usage.refresh, as the settings list them. */
-const REFRESH_MODES = ['adaptive', 'manual', '1', '2', '5', '15', '30', '60'] as const;
-
-/** When the numbers were read, the used/left switch, how often to read
- * (usage.refresh); Refresh in the panel's header. */
-function Meta({ now }: { now: number }) {
+/** When the numbers were read and the used/left switch. */
+function Meta({ now, refreshed }: { now: number; refreshed: boolean }) {
   const snapshot = useUsage((s) => s.snapshot);
   const remaining = useUsage((s) => s.remaining);
-  const viewOnly = useSettings((s) => s.viewOnly);
-  const mode = useSettings((s) => String(s.values['usage.refresh']?.value ?? snapshot?.refresh ?? 'adaptive'));
-  const [error, setError] = useState<string>();
-  // A refresh asked here says when it is done (the time read changed).
-  const [asked, setAsked] = useState<number>();
-  const refreshed = asked !== undefined && !!snapshot?.updatedAt && snapshot.updatedAt * 1000 >= asked && !snapshot.polling;
-  useEffect(() => {
-    if (!refreshed) return;
-    const id = setTimeout(() => setAsked(undefined), 4000);
-    return () => clearTimeout(id);
-  }, [refreshed]);
-  const refresh = async () => {
-    setError(undefined);
-    setAsked(Date.now() - 1000);
-    const err = await refreshNow();
-    if (err) {
-      setAsked(undefined);
-      setError(t('usage.refreshFailed', { error: codeText(err) }));
-    }
-    void fetchCost();
-  };
   return (
-    <>
-      <div className="usage-meta">
-        <span className="ellipsis">
-          {snapshot?.updatedAt ? t('usage.updated', { ago: duration(now - snapshot.updatedAt) }) : t('usage.never')}
-          {snapshot?.nextAt ? ` · ${t('usage.next', { in: duration(snapshot.nextAt - now) })}` : ''}
-          {snapshot?.refresh === 'manual' ? ` · ${t('usage.manual')}` : ''}
-          {refreshed ? ` · ${t('usage.refreshed')}` : ''}
-        </span>
-        <span className="spacer" />
-        <Segmented<'used' | 'left'>
-          size="sm"
-          options={[
-            { value: 'used', label: t('usage.showUsed') },
-            { value: 'left', label: t('usage.showRemaining') },
-          ]}
-          value={remaining ? 'left' : 'used'}
-          aria-label={t('usage.showRemaining')}
-          onChange={(v) => setView({ remaining: v === 'left' })}
-        />
-        <Select
-          className="usage-interval"
-          items={REFRESH_MODES.map((m) => ({ value: m, label: t(`settings.usage.refresh.${m}` as 'settings.usage.refresh.manual') }))}
-          value={mode}
-          disabled={viewOnly}
-          aria-label={t('usage.interval')}
-          onChange={(v) => void setSetting('usage.refresh', v).then((err) => err && setError(err))}
-        />
-      </div>
-      <PanelActions>
-        <button
-          className="icon"
-          data-action="refresh"
-          title={t('usage.refresh')}
-          aria-label={t('usage.refresh')}
-          aria-busy={!!snapshot?.polling}
-          disabled={viewOnly || snapshot?.polling}
-          onClick={() => void refresh()}
-        >
-          {snapshot?.polling ? <Spinner /> : <RefreshCw />}
-        </button>
-      </PanelActions>
-      {error && <ErrorState onRetry={() => void refresh()}>{error}</ErrorState>}
-    </>
+    <div className="usage-meta">
+      <span className="ellipsis">
+        {snapshot?.updatedAt ? t('usage.updated', { ago: duration(now - snapshot.updatedAt) }) : t('usage.never')}
+        {snapshot?.nextAt ? ` · ${t('usage.next', { in: duration(snapshot.nextAt - now) })}` : ''}
+        {snapshot?.refresh === 'manual' ? ` · ${t('usage.manual')}` : ''}
+        {refreshed ? ` · ${t('usage.refreshed')}` : ''}
+      </span>
+      <span className="spacer" />
+      <Segmented<'used' | 'left'>
+        size="sm"
+        options={[
+          { value: 'used', label: t('usage.showUsed') },
+          { value: 'left', label: t('usage.showRemaining') },
+        ]}
+        value={remaining ? 'left' : 'used'}
+        aria-label={t('usage.showRemaining')}
+        onChange={(v) => setView({ remaining: v === 'left' })}
+      />
+    </div>
   );
 }

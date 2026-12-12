@@ -88,31 +88,30 @@ test('an archived chat keeps its log and comes back from the Chats panel', async
   await send(pane, 'keep me');
   await expect(log(pane)).toContainText('Echo #1: keep me');
   const panel = await showPanel(app, 'Chats');
-  const list = panel.getByRole('listbox', { name: 'Chats' });
-  await expect(list.getByRole('option')).toHaveCount(1);
+  const list = panel.getByRole('grid', { name: 'Chats' });
+  await expect(list.getByRole('row')).toHaveCount(1);
+  // The row says what the agent waits for.
+  await expect(list.getByRole('row')).toContainText(/Waits for your next message|Replied, waits for you to read it/);
 
   // Archive: out of the list, said in a toast, listed apart.
   // Row actions show on hover.
-  await list.getByRole('option').hover();
+  await list.getByRole('row').hover();
   await list.getByRole('button', { name: 'Archive the chat keep me' }).click();
-  await expect(app.locator('.toasts-left')).toContainText('“keep me” archived.');
-  await expect(list.getByRole('option')).toHaveCount(0);
+  await expect(app.locator('[data-toasts]')).toContainText('“keep me” archived.');
+  await expect(list.getByRole('row')).toHaveCount(0);
   await waitFor(async () => (await onlyChat(instance)).archived, { what: 'the chat archived on the host' });
   await panel.getByRole('button', { name: 'Archived (1)' }).click();
-  const archived = panel.getByRole('listbox', { name: 'Archived chats' });
-  await expect(archived.getByRole('option')).toHaveCount(1);
+  const archived = panel.getByRole('grid', { name: 'Archived chats' });
+  await expect(archived.getByRole('row')).toHaveCount(1);
 
   // Restore: back in the list, its log as it was, the session going on.
-  await archived.getByRole('option').hover();
+  await archived.getByRole('row').hover();
   await archived.getByRole('button', { name: 'Restore the chat keep me' }).click();
-  await expect(list.getByRole('option')).toHaveCount(1);
+  await expect(list.getByRole('row')).toHaveCount(1);
   await expect(panel.getByRole('button', { name: /^Archived/ })).toHaveCount(0);
   await waitFor(async () => !(await onlyChat(instance)).archived, { what: 'the chat restored on the host' });
-  await list
-    .getByRole('option')
-    .getByRole('button', { name: /keep me/ })
-    .first()
-    .click();
+  // A click on the row shows the chat.
+  await list.getByRole('row').getByText('keep me', { exact: true }).first().click();
   const shown = chatPane(app);
   await expect(log(shown)).toContainText('Echo #1: keep me');
   await send(shown, 'again');
@@ -130,8 +129,10 @@ test('trusted folders: refused where unsafe, listed and revoked in Settings', as
   await instance.api('POST', '/api/m/local/p/chat/trust' + q(instance.work));
   expect(await trusted()).toEqual([instance.work]);
 
+  // The chat hosts' settings are in the panel's "⋯".
   const panel = await showPanel(app, 'Chats');
-  await panel.getByRole('button', { name: 'Manage Chat Hosts & Trusted Folders' }).click();
+  await panel.locator('[data-panel-header] [data-action-more]').click();
+  await app.getByRole('menuitem', { name: 'Manage Chat Hosts & Trusted Folders' }).click();
   const dialog = app.getByRole('tabpanel');
   await expect(dialog).toContainText('Headless Chat Hosts');
   await expect(dialog).toContainText('Running');

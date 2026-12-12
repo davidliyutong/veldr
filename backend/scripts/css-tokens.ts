@@ -1,13 +1,18 @@
 // Checks that every CSS custom property referenced via var(--name) under
-// web/src/**/*.css and mobile/src/**/*.css is defined in tokens.css, base.css,
+// web/src/**/*.css, mobile/src/**/*.css and cloud/web/src/**/*.css is
+// defined in tokens.css, base.css,
 // any scanned stylesheet, or the explicit allowlist of runtime JS-injected /
 // third-party properties; and that font sizes and corner radii come from the
 // design tokens (docs/features/24-design-tokens.md): outside the token files
 // a `font-size` or `border-*radius` names its lengths through var(), apart
 // from keywords, the shapes of a circle and a pill, and LITERAL_ALLOWLIST.
-// The Mobile PWA's stylesheets (STRICT_ROOTS) draw with the design language
-// alone: no color of their own (a hexadecimal, a color function or a named
-// color, in any declaration), no shadow and no backdrop filter.
+// The Mobile PWA's and the Cloud Portal's stylesheets (STRICT_ROOTS) draw
+// with the design language alone: no color of their own (a hexadecimal, a
+// color function or a named color, in any declaration), no shadow and no
+// backdrop filter. No stylesheet asks the system for reduced motion or more
+// contrast itself: it keys on <html data-motion> and <html data-contrast>,
+// which the appearance settings set (their "system" value following the
+// system), so a choice made in settings is never overridden.
 //
 //   bun backend/scripts/css-tokens.ts --check
 //   bun backend/scripts/css-tokens.ts --check --root <repo-root>
@@ -17,19 +22,22 @@ import { parseArgs } from 'node:util';
 
 export const CSS_ROOT = 'web/src';
 
-/** Where the stylesheets the check reads are: the web UI's and the Mobile
- * PWA's, which draws with the web UI's tokens. */
-export const CSS_ROOTS: readonly string[] = [CSS_ROOT, 'mobile/src'];
+/** Where the stylesheets the check reads are: the web UI's, and the Mobile
+ * PWA's and the Cloud Portal's, which draw with the web UI's tokens. */
+export const CSS_ROOTS: readonly string[] = [CSS_ROOT, 'mobile/src', 'cloud/web/src'];
 
 /** Stylesheets that define no color, shadow or backdrop filter of their own:
- * the Mobile PWA's, the narrow form of the same product (docs/features/53-mobile-pwa.md). */
-export const STRICT_ROOTS: readonly string[] = ['mobile/src'];
+ * the Mobile PWA's, the narrow form of the same product (docs/features/53-mobile-pwa.md),
+ * and the Cloud Portal's, drawn in both forms (docs/features/52-ui-components.md#the-cloud-portal). */
+export const STRICT_ROOTS: readonly string[] = ['mobile/src', 'cloud/web/src'];
 
 /** Custom properties written at runtime by JS/TS via inline styles or
  * element.style.setProperty, rather than declared statically in CSS. */
 export const RUNTIME_VARS: ReadonlySet<string> = new Set([
   '--ai-zone-card-max',
   '--desktop-zoom',
+  // The dock's height (web/src/components/Dock.tsx appGrid, its sash).
+  '--dock-h',
   // How long a hold-to-confirm takes (web/src/ui/HoldButton.tsx, the menu's held items).
   '--hold-ms',
   '--panel-px',
@@ -196,6 +204,26 @@ export function extractStrict(css: string, relFile: string): CssStrictViolation[
   return out;
 }
 
+export interface CssSystemQueryViolation {
+  file: string;
+  line: number;
+  query: string;
+}
+
+/** The system's reduced motion and contrast, asked in a media query. */
+const SYSTEM_QUERY = /@media[^{]*\((prefers-reduced-motion|prefers-contrast)\b[^)]*\)/g;
+
+/** The media queries of a stylesheet that ask the system for reduced motion
+ * or more contrast, which the appearance settings decide instead. */
+export function extractSystemQueries(css: string, relFile: string): CssSystemQueryViolation[] {
+  const cleaned = stripCommentsAndStrings(css);
+  return [...cleaned.matchAll(SYSTEM_QUERY)].map((m) => ({
+    file: relFile,
+    line: cleaned.slice(0, m.index).split('\n').length,
+    query: m[1]!,
+  }));
+}
+
 export interface CssTokenRef {
   name: string;
   line: number;
@@ -215,6 +243,7 @@ export interface CssTokenReport {
   violations: CssTokenViolation[];
   literals: CssLiteralViolation[];
   strict: CssStrictViolation[];
+  systemQueries: CssSystemQueryViolation[];
 }
 
 /** Replaces CSS block comments and quoted string contents with spaces while
@@ -330,6 +359,7 @@ export function scanCssTokens(root: string, cssRoots: readonly string[] = CSS_RO
   const violations: CssTokenViolation[] = [];
   const literals: CssLiteralViolation[] = [];
   const strict: CssStrictViolation[] = [];
+  const systemQueries: CssSystemQueryViolation[] = [];
   for (const { rel, text } of contents) {
     for (const ref of extractRefs(text)) {
       if (!isAllowedVar(ref.name, rel, definitions)) {
@@ -338,9 +368,10 @@ export function scanCssTokens(root: string, cssRoots: readonly string[] = CSS_RO
     }
     literals.push(...extractLiterals(text, rel));
     if (STRICT_ROOTS.some((r) => rel.startsWith(`${r}/`))) strict.push(...extractStrict(text, rel));
+    systemQueries.push(...extractSystemQueries(text, rel));
   }
 
-  return { files: files.length, definitions, violations, literals, strict };
+  return { files: files.length, definitions, violations, literals, strict, systemQueries };
 }
 
 /** Checks CSS custom property references and token properties under root;
@@ -364,6 +395,15 @@ export function run(root: string): CssTokenReport {
     );
     problems.push(
       `found ${report.strict.length} color(s), shadow(s) or backdrop filter(s) of a strict stylesheet's own:\n${lines.join('\n')}`,
+    );
+  }
+  if (report.systemQueries.length > 0) {
+    const lines = report.systemQueries.map(
+      (v) =>
+        `  ${v.file}:${v.line}: @media (${v.query}) (key on :root[data-${v.query === 'prefers-contrast' ? "contrast='high'" : "motion='reduced'"}], which the settings set)`,
+    );
+    problems.push(
+      `found ${report.systemQueries.length} media quer(ies) asking the system what the appearance settings decide:\n${lines.join('\n')}`,
     );
   }
   if (problems.length) throw new Error(problems.join('\n'));

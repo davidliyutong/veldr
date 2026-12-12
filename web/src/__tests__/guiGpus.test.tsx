@@ -132,8 +132,9 @@ describe('gui plugin ownership & contribution points', () => {
     try {
       expect(isSettingHiddenByPlugin('gui.gpuChoice')).toBe(true);
       expect(guiPlugin.settings?.extraScope).toBe('machine');
-      const pinned = guiPlugin.headerActions?.[0];
-      expect(pinned && isHeaderActionEntry(pinned) && pinned.keepInNarrow).toBe(true);
+      // The windows' button is the last of a terminal's plugin buttons to fold.
+      const windows = guiPlugin.headerActions?.[0];
+      expect(windows && isHeaderActionEntry(windows) && windows.priority).toBe(50);
 
       useStore
         .getState()
@@ -144,6 +145,9 @@ describe('gui plugin ownership & contribution points', () => {
       const sshHost = render(GuiSettingsExtra, { machine: 'm1', viewOnly: false });
       expect(sshHost.querySelector('.gui-state')).not.toBeNull();
       expect(sshHost.querySelector('.gui-gpu-choice')).not.toBeNull();
+      // Setting rows: the display's state at the row's end, the GPU's dropdown at its own.
+      expect(sshHost.querySelector('[data-gui-display].setting .setting-end .gui-state')).not.toBeNull();
+      expect(sshHost.querySelector('.gui-gpu-choice.setting .setting-end .picker-button')).not.toBeNull();
 
       const localHost = render(GuiSettingsExtra, { machine: 'local', viewOnly: false });
       expect(localHost.textContent).toBe('');

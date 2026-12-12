@@ -12,6 +12,7 @@ vi.mock('../lib/conn', () => ({ conn: { api: () => Promise.resolve({}), setTheme
 import { describeGuiError, GuiMachineStatus, GuiTray } from '../plugins/gui/GuiMenus';
 import { useGui } from '../plugins/gui/state';
 import { setLocale } from '../i18n';
+import { tooltipText } from './tooltipText';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 
@@ -45,22 +46,22 @@ describe('display error', () => {
     const host = renderTray();
     const note = host.querySelector<HTMLButtonElement>('button.gui-note.error')!;
     expect(note).not.toBeNull();
-    expect(host.querySelector('.gui-error')).toBeNull();
+    expect(document.querySelector('.gui-error')).toBeNull();
     act(() => note.click());
-    expect(host.querySelector('.gui-error-text')?.textContent).toBe(error);
+    expect(document.querySelector('.gui-error-text')?.textContent).toBe(error);
     expect(note.getAttribute('aria-expanded')).toBe('true');
     act(() => {
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
-    expect(host.querySelector('.gui-error')).toBeNull();
+    expect(document.querySelector('.gui-error')).toBeNull();
     // The settings button opens the machine's settings, where its display
     // can be turned off.
     act(() => note.click());
-    const buttons = [...host.querySelectorAll<HTMLButtonElement>('.gui-error-actions button')];
+    const buttons = [...document.querySelectorAll<HTMLButtonElement>('.gui-error-actions button')];
     expect(buttons).toHaveLength(3);
     act(() => buttons[1].click());
     expect(useStore.getState().settingsTab?.view.page).toBe('gui');
-    expect(host.querySelector('.gui-error')).toBeNull();
+    expect(document.querySelector('.gui-error')).toBeNull();
   });
 
   it('dismisses the error until the display fails again after recovering', () => {
@@ -69,7 +70,7 @@ describe('display error', () => {
     act(() => useGui.getState().setState(st('error')));
     const host = renderTray();
     act(() => host.querySelector<HTMLButtonElement>('button.gui-note.error')!.click());
-    const dismiss = [...host.querySelectorAll<HTMLButtonElement>('.gui-error-actions button')].at(-1)!;
+    const dismiss = [...document.querySelectorAll<HTMLButtonElement>('.gui-error-actions button')].at(-1)!;
     act(() => dismiss.click());
     expect(host.querySelector('button.gui-note.error')).toBeNull();
     // Retrying fails again: still hidden.
@@ -79,6 +80,22 @@ describe('display error', () => {
     act(() => useGui.getState().setState(st('ready')));
     act(() => useGui.getState().setState(st('error')));
     expect(host.querySelector('button.gui-note.error')).not.toBeNull();
+  });
+
+  it('opens a machine’s overrides for now from its note in a popover that gives the keyboard back', () => {
+    machine('ready');
+    useGui.setState({ machines: { ws2: { m: 'ws2', phase: 'ready', windows: [], overrides: { paused: true } } } });
+    const host = renderTray();
+    const note = host.querySelector<HTMLButtonElement>('button.gui-note.temporary')!;
+    expect(note.getAttribute('aria-haspopup')).toBe('dialog');
+    act(() => note.focus());
+    act(() => note.click());
+    const card = document.querySelector<HTMLElement>('.gui-overrides-card')!;
+    expect(card.getAttribute('role')).toBe('dialog');
+    expect(card.querySelector('[data-override="paused"]')).not.toBeNull();
+    act(() => void card.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    expect(document.querySelector('.gui-overrides-card')).toBeNull();
+    expect(document.activeElement).toBe(note);
   });
 
   it('shows nothing for a machine that is not connected', () => {
@@ -114,13 +131,13 @@ describe('display error', () => {
     });
     const host = renderTray();
     act(() => host.querySelector<HTMLButtonElement>('button.gui-note.error')!.click());
-    const hint = host.querySelector('.gui-error-hint')?.textContent ?? '';
+    const hint = document.querySelector('.gui-error-hint')?.textContent ?? '';
     expect(hint).toContain('openbot (uid 999)');
     expect(hint).toContain('ubuntu (uid 1000)');
     expect(hint).toContain('1777');
     const cmd = 'sudo chown root:root /tmp/.X11-unix && sudo chmod 1777 /tmp/.X11-unix';
-    expect(host.querySelector('.gui-error-text')?.textContent).toBe(cmd);
-    const copy = host.querySelector<HTMLButtonElement>('.gui-error-actions button')!;
+    expect(document.querySelector('.gui-error-text')?.textContent).toBe(cmd);
+    const copy = document.querySelector<HTMLButtonElement>('.gui-error-actions button')!;
     expect(copy.textContent).toBe('Copy command');
     act(() => copy.click());
     expect(writeText).toHaveBeenCalledWith(cmd);
@@ -189,8 +206,10 @@ describe('display error', () => {
     document.body.appendChild(host);
     root = createRoot(host);
     act(() => root!.render(createElement(GuiMachineStatus, { m: 'ws2' })));
-    expect(host.querySelector<HTMLElement>('.gui-state')?.title).toContain('openbot (uid 999)');
-    expect(host.querySelector<HTMLElement>('.gui-state')?.title).toContain('sudo chown root:root /tmp/.X11-unix');
+    // The hint and the command are its tooltip.
+    const hint = tooltipText(host.querySelector<HTMLElement>('.gui-state')!);
+    expect(hint).toContain('openbot (uid 999)');
+    expect(hint).toContain('sudo chown root:root /tmp/.X11-unix');
   });
 });
 
@@ -219,7 +238,7 @@ describe('program windows', () => {
     vi.stubGlobal('open', opened);
     const host = renderTray();
     const button = host.querySelector<HTMLButtonElement>('button[aria-haspopup="listbox"]')!;
-    button.focus();
+    act(() => button.focus());
     await act(async () => button.click());
     const rows = () => [...document.body.querySelectorAll<HTMLElement>('.picker-row, .picker-group')].map((r) => r.textContent);
     expect(rows()).toEqual(['ws2', 'xterm640×480', 'gpu', 'paraview800×600', 'Untitled window300×200']);

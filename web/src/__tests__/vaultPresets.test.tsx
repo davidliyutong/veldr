@@ -11,6 +11,7 @@ import { useStore } from '../state/store';
 import { setTermModel, TermModel, terms, useTerms } from '../state/terms';
 import { useSettings } from '../settings';
 import { editWorkspaceDialog, newWorkspaceDialog, useDialog } from '../dialog';
+import { tooltipText } from './tooltipText';
 import { Dialogs } from '../components/Dialogs';
 import { Sidebar } from '../components/Sidebar';
 import { t } from '../i18n';
@@ -38,6 +39,10 @@ import {
   type VaultWorkspaceLink,
 } from '../plugins/vault/api';
 import { workspacePresetIds } from '../plugins/vault/presetsModel';
+
+/** The New Workspace dialog's Create. */
+const rowSubmit = () => document.querySelector<HTMLButtonElement>('[data-workspace-dialog="new"] .dialog-actions .primary')!;
+const blocked = (b: HTMLButtonElement) => b.getAttribute('aria-disabled') === 'true';
 import { en as vaultEn } from '../plugins/vault/i18n/en';
 import { zhCN as vaultZh } from '../plugins/vault/i18n/zh-CN';
 import { newChat } from '../plugins/chat/ops';
@@ -90,6 +95,38 @@ const pressKey = (key: string, target: EventTarget = document.activeElement ?? d
   act(async () => {
     target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
   });
+/** A row of the kit's lists, by its key (a variable's name, a preset's
+ * id, a workspace's key). */
+const rowOf = (key: string) => document.querySelector<HTMLElement>(`[role="row"][data-sel-id="${CSS.escape(key)}"]`)!;
+/** The variables listed, in their order. */
+const shownNames = () =>
+  [...document.querySelectorAll<HTMLElement>('.vault-variables [role="row"][data-sel-id]')].map((r) => r.dataset.selId);
+/** Runs an item of a row's menu (a right click on it). */
+const runRowMenu = async (key: string, label: string) => {
+  await act(async () => void rowOf(key).dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+  const item = (useMenu.getState().menu?.entries ?? []).filter(isItem).find((i) => i.label === label)!;
+  act(() => useMenu.setState({ menu: undefined }));
+  await act(async () => item.run!());
+};
+/** Runs an item of the panel's "⋯". */
+const runPanelMenu = async (label: string) => {
+  await act(async () => document.querySelector<HTMLButtonElement>('.ui-panel-header [data-action-more]')!.click());
+  const item = (useMenu.getState().menu?.entries ?? []).filter(isItem).find((i) => i.label === label)!;
+  act(() => useMenu.setState({ menu: undefined }));
+  await act(async () => item.run!());
+};
+/** Chooses the group the variables are filtered by (the header's dropdown). */
+const filterGroup = async (label: string) => {
+  await act(async () => document.querySelector<HTMLButtonElement>('.vault-group-filter')!.click());
+  const row = [...document.querySelectorAll<HTMLElement>('.picker-row')].find(
+    (r) => r.querySelector('.picker-label')?.textContent === label,
+  )!;
+  await act(async () => row.click());
+};
+/** The group's form in place (New Group, Edit Group). */
+const groupForm = () => document.querySelector<HTMLFormElement>('.ui-inline-form-popover form')!;
+const submitIn = (el: Element) => act(async () => el.querySelector<HTMLButtonElement>('button[type="submit"]')!.click());
+
 const selectGroup = async (query: string) => {
   await act(async () => groupPickerButton().click());
   act(() => setInput(pickerSearch(), query));
@@ -314,52 +351,56 @@ describe('vault groups, presets and workspace linking UI', () => {
     await act(async () => openSession(PASS));
     await flush();
 
-    // Create a group from the toolbar.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-action="add-group"]')!.click());
-    const nameInput = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
-    act(() => setInput(nameInput, 'LLM'));
-    await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
+    // Create a group from the panel's menu: a form in place.
+    await runPanelMenu(t('vault.group.add'));
+    act(() => setInput(groupForm().querySelector<HTMLInputElement>('input[name="name"]')!, 'LLM'));
+    await submitIn(groupForm());
     await flush();
     expect(groups).toHaveLength(1);
-    expect(host.querySelector('[data-group-filter="g1"]')?.textContent).toContain('LLM');
-    expect(host.querySelector('[data-group-section="g1"]')).not.toBeNull();
-    expect(host.querySelector('[data-group-section="__ungrouped__"]')).not.toBeNull();
+    expect(document.querySelector('.ui-inline-form-popover')).toBeNull();
+    // The groups are a dropdown in the header, every group shown at first.
+    expect(document.querySelector('.vault-group-filter')?.textContent).toBe(t('vault.group.all'));
 
     // Assign OPENAI_API_KEY to LLM via the variable editor's searchable group picker.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-name="OPENAI_API_KEY"] [data-action="edit"]')!.click());
+    await act(async () => rowOf('OPENAI_API_KEY').querySelector<HTMLButtonElement>('[data-action="edit"]')!.click());
     expect(document.querySelector('[role="dialog"] select')).toBeNull();
     await selectGroup('LLM');
     await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
     await flush();
     expect(variables.find((v) => v.name === 'OPENAI_API_KEY')?.group).toBe('g1');
+    // With every group shown, a row names its group; the groups' order first.
+    expect(rowOf('OPENAI_API_KEY').querySelector('[data-group-name]')?.textContent).toContain('LLM');
+    expect(shownNames()).toEqual(['OPENAI_API_KEY', 'DB_URL']);
 
     // Filter to the LLM group: only OPENAI_API_KEY is shown.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-group-filter="g1"]')!.click());
-    expect([...host.querySelectorAll<HTMLElement>('[data-name]')].map((el) => el.dataset.name)).toEqual(['OPENAI_API_KEY']);
+    await filterGroup('LLM');
+    expect(shownNames()).toEqual(['OPENAI_API_KEY']);
 
     // Filter to Ungrouped: only DB_URL is shown.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-group-filter="ungrouped"]')!.click());
-    expect([...host.querySelectorAll<HTMLElement>('[data-name]')].map((el) => el.dataset.name)).toEqual(['DB_URL']);
+    await filterGroup(t('vault.group.none'));
+    expect(shownNames()).toEqual(['DB_URL']);
 
-    // Bulk move DB_URL into LLM via the searchable group picker.
-    await act(async () => host.querySelector<HTMLInputElement>('[data-name="DB_URL"] .vault-row-check')!.click());
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-bulk="group"]')!.click());
-    expect(document.querySelector('[role="dialog"] select')).toBeNull();
+    // Move DB_URL into LLM from its row's menu: a form anchored there.
+    await runRowMenu('DB_URL', t('vault.bulk.group'));
+    const move = document.querySelector<HTMLElement>('[data-form="move"]')!;
+    expect(move.querySelector('select')).toBeNull();
     await selectGroup('LLM');
-    await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
+    await submitIn(move);
     await flush();
     expect(variables.every((v) => v.group === 'g1')).toBe(true);
+    expect(document.querySelector('[data-form="move"]')).toBeNull();
 
-    // Switch back to All, rename group, then delete group -> variables fall back to ungrouped.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-group-filter="all"]')!.click());
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-group-section="g1"] [data-action="edit-group"]')!.click());
-    const renameInput = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
+    // Filtered to the group, it is renamed and deleted there -> variables fall back to ungrouped.
+    await filterGroup('LLM');
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-group-header="g1"] [data-action="edit-group"]')!.click());
+    const renameInput = groupForm().querySelector<HTMLInputElement>('input[name="name"]')!;
+    expect(renameInput.value).toBe('LLM');
     act(() => setInput(renameInput, 'AI Keys'));
-    await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
+    await submitIn(groupForm());
     await flush();
     expect(groups[0].name).toBe('AI Keys');
 
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-group-section="g1"] [data-action="delete-group"]')!.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-group-header="g1"] [data-action="delete-group"]')!.click());
     act(() => {
       const req = useDialog.getState().current;
       if (req?.kind === 'confirm') {
@@ -370,6 +411,7 @@ describe('vault groups, presets and workspace linking UI', () => {
     await flush();
     expect(groups).toEqual([]);
     expect(variables.every((v) => v.group === undefined)).toBe(true);
+    expect(shownNames()).toEqual(['OPENAI_API_KEY', 'DB_URL']);
   });
 
   it('creates, edits (with missing-var cleanup), links workspaces, and deletes presets', async () => {
@@ -403,17 +445,22 @@ describe('vault groups, presets and workspace linking UI', () => {
     expect(card.querySelector('[data-missing]')).not.toBeNull();
 
     // Edit preset and remove missing variables in one click.
-    await act(async () => card.querySelector<HTMLButtonElement>('[data-action="edit-preset"]')!.click());
+    await act(async () => rowOf('p1').querySelector<HTMLButtonElement>('[data-action="edit-preset"]')!.click());
     await act(async () => document.querySelector<HTMLButtonElement>('[data-action="remove-missing"]')!.click());
     await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
     await flush();
     expect(presets[0].variables).toEqual(['DB_URL']);
 
     // Link Backend Env preset to workspace m1/ws-1.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-preset="p1"] [data-action="link-preset"]')!.click());
-    const checkbox = document.querySelector<HTMLInputElement>('.vault-link-option input[type="checkbox"]')!;
-    expect(checkbox.checked).toBe(false);
-    await act(async () => checkbox.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="row"][data-sel-id="p1"] [data-action="link-preset"]')!.click());
+    // The workspaces are a checklist: the kit's list, always choosing, Select All in its bar.
+    const ws = rowOf('m1\nws-1');
+    expect(ws.closest('[role="dialog"]')).not.toBeNull();
+    expect(document.querySelector('[role="dialog"] [data-select-all]')).not.toBeNull();
+    expect(document.querySelector('[role="dialog"] [data-selection-done]')).toBeNull();
+    expect(ws.getAttribute('aria-selected')).toBe('false');
+    await act(async () => ws.click());
+    expect(ws.getAttribute('aria-selected')).toBe('true');
     await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
     await flush();
     expect(workspacePresetIds('m1', 'ws-1')).toEqual(['p1']);
@@ -428,13 +475,13 @@ describe('vault groups, presets and workspace linking UI', () => {
         void host.querySelector('[data-preset="p1"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })),
     );
     const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
-    expect(items.map((i) => i.label)).toEqual([t('vault.preset.link'), t('vault.edit'), t('vault.rename'), t('vault.delete')]);
+    expect(items.map((i) => i.label)).toEqual([t('vault.preset.linkMenu'), t('vault.editMenu'), t('vault.rename'), t('vault.delete')]);
     await act(async () => items[2].run!());
     expect(host.querySelector('[data-preset="p1"] .vault-name-edit')).not.toBeNull();
     useMenu.setState({ menu: undefined });
 
     // Delete preset unlinks it from workspaces.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-preset="p1"] [data-action="delete-preset"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="row"][data-sel-id="p1"] [data-action="delete-preset"]')!.click());
     act(() => {
       const req = useDialog.getState().current;
       if (req?.kind === 'confirm') {
@@ -447,7 +494,7 @@ describe('vault groups, presets and workspace linking UI', () => {
     expect(workspacePresetIds('m1', 'ws-1')).toEqual([]);
   });
 
-  it('offers preset selection in workspace dialogs (respecting unlock and verifyEachAllow)', async () => {
+  it('offers preset selection in workspace dialogs, new and edited (respecting unlock and verifyEachAllow)', async () => {
     seedVault({
       variables: [{ name: 'API_KEY' }],
       presets: [{ id: 'p1', name: 'Prod API', variables: ['API_KEY'], groups: [] }],
@@ -471,11 +518,12 @@ describe('vault groups, presets and workspace linking UI', () => {
     // verifyEachAllow asks for passphrase when linking a preset.
     const passInput = document.querySelector<HTMLInputElement>('[data-field="workspace-preset-passphrase"]')!;
     expect(passInput).not.toBeNull();
-    const submitBtn = document.querySelector<HTMLButtonElement>('.dialog-actions .primary')!;
-    expect(submitBtn.disabled).toBe(true);
+    const submitBtn = rowSubmit();
+    expect(blocked(submitBtn)).toBe(true);
     act(() => setInput(passInput, PASS));
-    expect(submitBtn.disabled).toBe(false);
+    expect(blocked(submitBtn)).toBe(false);
     await act(async () => submitBtn.click());
+    await flush();
     const created = await pending;
     expect(created).toMatchObject({ cwd: '/srv/app', label: '' });
     expect(typeof created?.commitExtensions).toBe('function');
@@ -541,7 +589,8 @@ describe('vault groups, presets and workspace linking UI', () => {
     const indBefore = host.querySelector<SVGElement>('.ws-item[data-ws-id="ws-1"] .ws-indicator');
     expect(indBefore).not.toBeNull();
     expect(indBefore?.getAttribute('aria-label')).toBe(expectedLabel);
-    expect(host.querySelector<HTMLElement>('.ws-item[data-ws-id="ws-1"]')?.getAttribute('title')).toContain(expectedLabel);
+    const name = () => host.querySelector<HTMLElement>('.ws-item[data-ws-id="ws-1"] .ws-name')!;
+    expect(tooltipText(name())).toContain(expectedLabel);
 
     // Open Edit Workspace dialog -> Vault section is mounted.
     let edit!: ReturnType<typeof editWorkspaceDialog>;
@@ -558,7 +607,7 @@ describe('vault groups, presets and workspace linking UI', () => {
     await flush();
     expect(document.querySelector('.vault-workspace-presets')).toBeNull();
     expect(host.querySelector('.ws-item[data-ws-id="ws-1"] .ws-indicator')).toBeNull();
-    expect(host.querySelector<HTMLElement>('.ws-item[data-ws-id="ws-1"]')?.getAttribute('title')).not.toContain(expectedLabel);
+    expect(tooltipText(name())).not.toContain(expectedLabel);
 
     // Dialog still submits cleanly without extension commits.
     await act(async () => document.querySelector<HTMLButtonElement>('.dialog-actions .primary')!.click());
@@ -594,18 +643,19 @@ describe('vault groups, presets and workspace linking UI', () => {
       });
       await flush();
 
-      const submitBtn = document.querySelector<HTMLButtonElement>('.dialog-actions .primary')!;
+      const submitBtn = rowSubmit();
       expect(document.querySelector('[data-test-section="ok"]')).not.toBeNull();
-      expect(submitBtn.disabled).toBe(true);
+      expect(blocked(submitBtn)).toBe(true);
 
       // Crash the section: PluginBoundary catches it and unmount cleanup releases valid: false.
       act(() => triggerCrash());
       await flush();
       expect(document.querySelector('[data-test-section="ok"]')).toBeNull();
       expect(document.querySelector('.plugin-error-item')).not.toBeNull();
-      expect(submitBtn.disabled).toBe(false);
+      expect(blocked(submitBtn)).toBe(false);
 
       await act(async () => submitBtn.click());
+      await flush();
       const res = await pending;
       expect(res).toEqual({ cwd: '/srv/app', label: '' });
       expect(res?.commitExtensions).toBeUndefined();
@@ -627,7 +677,7 @@ describe('vault groups, presets and workspace linking UI', () => {
     await flush();
 
     // 1. New variable created directly into a group belonging to a linked preset.
-    await act(async () => host.querySelector<HTMLButtonElement>('.vault-toolbar .primary')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('vault.add')}"]`)!.click());
     expect(document.querySelector('[role="dialog"] select')).toBeNull();
     const nameIn = document.querySelector<HTMLInputElement>('[role="dialog"] input[placeholder="API_KEY"]')!;
     const valIn = document.querySelector<HTMLInputElement>('[role="dialog"] input[name="value"]')!;
@@ -647,7 +697,7 @@ describe('vault groups, presets and workspace linking UI', () => {
     expect(variables.find((v) => v.name === 'NEW_IN_GROUP')?.group).toBe('g1');
 
     // 2. New variable created with a name already referenced by a linked preset.
-    await act(async () => host.querySelector<HTMLButtonElement>('.vault-toolbar .primary')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('vault.add')}"]`)!.click());
     act(() => {
       setInput(document.querySelector<HTMLInputElement>('[role="dialog"] input[placeholder="API_KEY"]')!, 'MISSING_REF');
       setInput(document.querySelector<HTMLInputElement>('[role="dialog"] input[name="value"]')!, 'secret-2');
@@ -680,7 +730,9 @@ describe('vault groups, presets and workspace linking UI', () => {
     await flush();
 
     // Open Edit Variable dialog for an ungrouped variable: no native <select>.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-name="OPENAI_API_KEY"] [data-action="edit"]')!.click());
+    await act(async () =>
+      host.querySelector<HTMLButtonElement>('[role="row"][data-sel-id="OPENAI_API_KEY"] [data-action="edit"]')!.click(),
+    );
     expect(document.querySelector('[role="dialog"] select')).toBeNull();
     const trigger = groupPickerButton();
     expect(trigger.getAttribute('aria-haspopup')).toBe('listbox');
@@ -772,7 +824,7 @@ describe('vault groups, presets and workspace linking UI', () => {
     expect(variables.find((v) => v.name === 'OPENAI_API_KEY')?.group).toBe('g2');
 
     // Edit a grouped variable (DB_URL in Staging DB) and switch it back to Ungrouped via search + Enter.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-name="DB_URL"] [data-action="edit"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="row"][data-sel-id="DB_URL"] [data-action="edit"]')!.click());
     expect(groupPickerButton().textContent).toBe('Staging DB');
     await act(async () => groupPickerButton().click());
     expect(pickerPopup()!.querySelector('[role="option"][aria-selected="true"] .picker-label')?.textContent).toBe('Staging DB');
@@ -784,14 +836,13 @@ describe('vault groups, presets and workspace linking UI', () => {
     expect(variables.find((v) => v.name === 'DB_URL')?.group).toBeUndefined();
 
     // Escape when the picker is closed still closes the outer variable editor dialog.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-name="DB_URL"] [data-action="edit"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="row"][data-sel-id="DB_URL"] [data-action="edit"]')!.click());
     expect(document.querySelector('[role="dialog"]')).not.toBeNull();
     await pressKey('Escape', groupPickerButton());
     expect(document.querySelector('[role="dialog"]')).toBeNull();
 
-    // Bulk "Move to Group…" dialog: no native <select>, Escape closes picker only, filter & select moves variables.
-    await act(async () => host.querySelector<HTMLInputElement>('[data-name="DB_URL"] .vault-row-check')!.click());
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-bulk="group"]')!.click());
+    // "Move to Group…" form: no native <select>, Escape closes picker only, filter & select moves variables.
+    await runRowMenu('DB_URL', t('vault.bulk.group'));
     expect(document.querySelector('[role="dialog"] select')).toBeNull();
     expect(groupPickerButton().textContent).toBe(t('vault.group.none'));
     await act(async () => groupPickerButton().click());
@@ -850,7 +901,9 @@ describe('vault groups, presets and workspace linking UI', () => {
     await flush();
 
     // 1. Variable editor: group g1 deleted externally while dialog is open -> submits group: ''.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-name="OPENAI_API_KEY"] [data-action="edit"]')!.click());
+    await act(async () =>
+      host.querySelector<HTMLButtonElement>('[role="row"][data-sel-id="OPENAI_API_KEY"] [data-action="edit"]')!.click(),
+    );
     await act(async () => useVault.setState({ groups: [] }));
     await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
     await flush();
@@ -858,8 +911,7 @@ describe('vault groups, presets and workspace linking UI', () => {
 
     // 2. BulkGroup dialog: selected group g1 deleted externally -> submits group: ''.
     await act(async () => useVault.setState({ groups: [{ id: 'g1', name: 'AI', created: '1', updated: '1' }] }));
-    await act(async () => host.querySelector<HTMLInputElement>('[data-name="DB_URL"] .vault-row-check')!.click());
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-bulk="group"]')!.click());
+    await runRowMenu('DB_URL', t('vault.bulk.group'));
     await selectGroup('AI');
     await act(async () => useVault.setState({ groups: [] }));
     await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
@@ -869,7 +921,7 @@ describe('vault groups, presets and workspace linking UI', () => {
     // 3. PresetEditor: referenced group g1 deleted externally -> submits groups: [].
     await act(async () => useVault.setState({ groups: [{ id: 'g1', name: 'AI', created: '1', updated: '1' }] }));
     await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="presets"]')!.click());
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-preset="p1"] [data-action="edit-preset"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="row"][data-sel-id="p1"] [data-action="edit-preset"]')!.click());
     await act(async () => useVault.setState({ groups: [] }));
     await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[type="submit"]')!.click());
     await flush();
@@ -898,7 +950,9 @@ describe('vault groups, presets and workspace linking UI', () => {
     expect(vaultZh['vault.preset.linkEmpty']).not.toContain('侧边栏');
 
     // Open variable editor, open GroupPicker, click modal backdrop: closes picker only; second click closes modal.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-name="OPENAI_API_KEY"] [data-action="edit"]')!.click());
+    await act(async () =>
+      host.querySelector<HTMLButtonElement>('[role="row"][data-sel-id="OPENAI_API_KEY"] [data-action="edit"]')!.click(),
+    );
     await act(async () => groupPickerButton().click());
     expect(pickerPopup()).not.toBeNull();
     const backdrop = document.querySelector<HTMLElement>('.modal-backdrop')!;
@@ -930,7 +984,7 @@ describe('vault groups, presets and workspace linking UI', () => {
 
     // Preset editor uses localized placeholder and guards IME Escape.
     await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="presets"]')!.click());
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-action="add-preset"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('vault.preset.add')}"]`)!.click());
     const presetName = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
     expect(presetName.placeholder).toBe(t('vault.preset.namePlaceholder'));
     await act(async () => {
@@ -960,7 +1014,7 @@ describe('vault groups, presets and workspace linking UI', () => {
     await flush();
     await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="presets"]')!.click());
 
-    const delBtn = () => host.querySelector<HTMLButtonElement>('[data-preset="p1"] [data-action="delete-preset"]')!;
+    const delBtn = () => host.querySelector<HTMLButtonElement>('[role="row"][data-sel-id="p1"] [data-action="delete-preset"]')!;
     await act(async () => delBtn().click());
     act(() => {
       const req = useDialog.getState().current;
@@ -970,15 +1024,15 @@ describe('vault groups, presets and workspace linking UI', () => {
       }
     });
     await flush();
-    expect(delBtn().disabled).toBe(true);
+    expect(delBtn().getAttribute('aria-disabled')).toBe('true');
 
     await act(async () => finishDelete(new Response(JSON.stringify({ error: 'failed' }), { status: 500 })));
     await flush();
-    expect(delBtn().disabled).toBe(false);
+    expect(delBtn().getAttribute('aria-disabled')).toBeNull();
     expect(host.querySelector('.callout.error')?.textContent).toBeTruthy();
   });
 
-  it('applies Shift-click range selection in visible grouped order and skips collapsed groups', async () => {
+  it('applies Shift-click range selection in the groups’ order and only over the rows a filter shows', async () => {
     groups = [
       { id: 'g1', name: 'Alpha', created: '1', updated: '1' },
       { id: 'g2', name: 'Beta', created: '1', updated: '1' },
@@ -994,27 +1048,24 @@ describe('vault groups, presets and workspace linking UI', () => {
     await flush();
     await act(async () => openSession(PASS));
     await flush();
-
-    // Collapse Beta so A_VAR and B_VAR are hidden; visible order is Z_VAR, M_VAR.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-group-section="g2"] .vault-group-toggle')!.click());
-    const checkOf = (name: string) => host.querySelector<HTMLInputElement>(`[data-name="${name}"] .vault-row-check`)!;
-    await act(async () => checkOf('Z_VAR').click());
-    await act(async () => {
-      checkOf('M_VAR').dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
-    });
-    expect(host.querySelector('.vault-select-bar')?.textContent).toContain(t('vault.bulk.selected', { n: 2 }));
-
-    // Expand Beta, clear selection, click Z_VAR then Shift-click A_VAR: selects Z_VAR and A_VAR only (grouped order, not alphabetical).
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-group-section="g2"] .vault-group-toggle')!.click());
-    await act(async () => host.querySelector<HTMLButtonElement>('.vault-select-bar button:last-child')!.click());
-    await act(async () => checkOf('Z_VAR').click());
-    await act(async () => {
-      checkOf('A_VAR').dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }));
-    });
-    expect(checkOf('Z_VAR').checked).toBe(true);
-    expect(checkOf('A_VAR').checked).toBe(true);
-    expect(checkOf('B_VAR').checked).toBe(false);
-    expect(checkOf('M_VAR').checked).toBe(false);
+    const chosen = () => [...document.querySelectorAll<HTMLElement>('[role="row"][aria-selected="true"]')].map((r) => r.dataset.selId);
+    const click = (name: string, o: MouseEventInit = {}) =>
+      act(async () => void rowOf(name).dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...o })));
+    // Every group shown: the rows in the groups' order, ungrouped last.
+    expect(shownNames()).toEqual(['Z_VAR', 'A_VAR', 'B_VAR', 'M_VAR']);
+    // Z_VAR then Shift-click A_VAR: the range in that order, not alphabetical.
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-select-toggle]')!.click());
+    await click('Z_VAR');
+    await click('A_VAR', { shiftKey: true });
+    expect(chosen()).toEqual(['Z_VAR', 'A_VAR']);
+    expect(document.querySelector('.ui-selection-count')?.textContent).toBe(t('ui.selection.count', { n: 2 }));
+    // Filtered to Beta, Z_VAR leaves the choice: nothing acts on a row out of sight.
+    await filterGroup('Beta');
+    expect(shownNames()).toEqual(['A_VAR', 'B_VAR']);
+    expect(chosen()).toEqual(['A_VAR']);
+    await click('B_VAR');
+    await filterGroup(t('vault.group.all'));
+    expect(chosen()).toEqual(['A_VAR', 'B_VAR']);
   });
 
   it('tracks reactive workspace link updates, refreshes on partial failure, and localizes workspace preset save errors', async () => {
@@ -1044,11 +1095,11 @@ describe('vault groups, presets and workspace linking UI', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="presets"]')!.click());
 
     // Open LinkWorkspacesDialog, then externally link ws-2 while open.
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-preset="p1"] [data-action="link-preset"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="row"][data-sel-id="p1"] [data-action="link-preset"]')!.click());
     workspaceLinks = [{ machine: 'm1', workspace: 'ws-2', presets: ['p1'], updated: '1' }];
     await act(async () => useVault.setState({ workspaceLinks }));
-    const boxes = () => [...document.querySelectorAll<HTMLInputElement>('.vault-link-option input[type="checkbox"]')];
-    expect(boxes().map((b) => b.checked)).toEqual([false, true, false]);
+    const boxes = () => [...document.querySelectorAll<HTMLElement>('[role="dialog"] [role="row"][data-sel-id]')];
+    expect(boxes().map((b) => b.getAttribute('aria-selected'))).toEqual(['false', 'true', 'false']);
 
     // Check ws-1 and save -> only ws-1 is PUT; ws-2 is NOT reverted.
     await act(async () => boxes()[0].click());
@@ -1067,7 +1118,7 @@ describe('vault groups, presets and workspace linking UI', () => {
       }
       return prevFetch(url, init);
     });
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-preset="p1"] [data-action="link-preset"]')!.click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="row"][data-sel-id="p1"] [data-action="link-preset"]')!.click());
     await act(async () => boxes()[0].click());
     await act(async () => boxes()[2].click());
     calls.length = 0;

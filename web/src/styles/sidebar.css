@@ -71,21 +71,28 @@
 body.resizing .sidebar-resizer::after {
   background: var(--accent);
 }
-/* Buttons of a row (machine, workspace) shown while the row is pointed at. */
-.row-action {
-  min-width: var(--ctl-sm);
-  height: var(--ctl-sm);
+/* A row's "⋯" (machine, workspace: a kit IconButton) shown while the row
+   is pointed at or has the keyboard. */
+[data-row-action] {
+  flex: none;
   margin: -2px -4px -2px 0;
   visibility: hidden;
 }
-.row-action .lucide {
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-}
-.machine-head:hover .row-action,
-.ws-item:hover .row-action,
-.row-action:focus-visible {
+.machine-head:hover [data-row-action],
+.ws-item:hover [data-row-action],
+.machine-head:focus-visible [data-row-action],
+.ws-item:focus-visible [data-row-action],
+[data-row-action]:focus-visible {
   visibility: visible;
+}
+@media (hover: none) {
+  [data-row-action] {
+    visibility: visible;
+  }
+}
+/* A row's tooltip: its lines as written. */
+.sidebar-tip {
+  white-space: pre-line;
 }
 .section-title {
   font-size: var(--fs-sm);
@@ -96,15 +103,29 @@ body.resizing .sidebar-resizer::after {
   padding: 8px 14px 4px;
 }
 .inbox {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-height: 0;
   border-bottom: 1px solid var(--line);
   max-height: 40%;
-  overflow: auto;
   padding-bottom: 6px;
 }
+/* No agent waits: the section is its title alone, one line. */
+.inbox[data-idle] {
+  padding-bottom: 2px;
+}
+/* Its title, then Select and "⋯": one line, the counts cut. */
 .inbox-head {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 2px;
+  padding-right: 6px;
+}
+.inbox-head > :not(.inbox-head-label) {
+  flex: none;
+  text-transform: none;
+  letter-spacing: 0;
 }
 .inbox-head-label {
   flex: 1;
@@ -113,44 +134,44 @@ body.resizing .sidebar-resizer::after {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.inbox-clear {
-  flex: none;
-  text-transform: none;
-  letter-spacing: 0;
-  font-weight: 500;
-  font-size: var(--fs-xs);
-  padding: 0 6px;
-  margin: -2px -6px -2px 0;
-}
+/* A row's content (the kit's List draws the row): the agent's state, its
+   name and where it is. */
 .inbox-item {
   display: flex;
   gap: 8px;
   align-items: center;
-  min-height: var(--h-row);
-  padding: 3px 14px;
+  flex: 1;
+  min-width: 0;
+  padding: 2px 0 2px 6px;
   cursor: pointer;
 }
-.inbox-item:hover {
-  background: var(--bg-3);
-}
 .inbox-text {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   flex: 1;
 }
 .inbox-title {
   font-size: var(--fs-base);
 }
-.inbox-dismiss {
-  flex: none;
-  margin: -2px -6px -2px 0;
+/* Its ×, like its "⋯", while the row is pointed at, has the keyboard or is
+   selected. */
+.inbox [data-dismiss] {
   opacity: 0;
-  transition: opacity 0.1s ease;
 }
-.inbox-item:hover .inbox-dismiss,
-.inbox-item:focus-visible .inbox-dismiss,
-.inbox-item:focus-within .inbox-dismiss,
-.inbox-dismiss:focus-visible {
+.inbox .ui-collection-row:focus-within [data-dismiss],
+.inbox .ui-collection-row[aria-selected='true'] [data-dismiss] {
   opacity: 1;
+}
+@media (hover: hover) {
+  .inbox .ui-collection-row:hover [data-dismiss] {
+    opacity: 1;
+  }
+}
+@media (hover: none) {
+  .inbox [data-dismiss] {
+    opacity: 1;
+  }
 }
 
 .machine {
@@ -191,25 +212,35 @@ body.resizing .sidebar-resizer::after {
   flex: none;
   background: var(--idle);
 }
-.ms-ready {
+/* A machine's state on its dot only: its status block under its head
+   carries the same class, and takes neither the dot's color nor its pulse. */
+.mstatus.ms-ready {
   background: var(--done);
 }
-.ms-connecting {
+.mstatus.ms-connecting {
   background: var(--working);
   animation: pulse 1.2s infinite;
 }
-.ms-auth_required {
+.mstatus.ms-auth_required {
   background: var(--warning);
 }
-.ms-error {
+.mstatus.ms-error {
   background: var(--error);
 }
-/* What a connecting machine's dial is doing, under its status. */
-.deploy-progress {
-  margin-top: 4px;
+/* What a connecting machine's dial is doing (DeployProgress.tsx, the kit's
+   TaskProgress), in place of its state's line, whose words its step says:
+   the step and its share with Stop at the end, the bar, then how much, how
+   fast and how long on one line, cut rather than wrapped. */
+.deploy-progress [data-detail] {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.deploy-progress .transfer-bar {
-  margin-top: 4px;
+[data-deploy-stop] {
+  flex: none;
+  margin: -2px -4px -2px 0;
 }
 .machine-status {
   margin: 2px 12px 4px 30px;
@@ -224,8 +255,32 @@ body.resizing .sidebar-resizer::after {
 .machine-status.ms-notice {
   background: var(--bg-2);
 }
-.machine-status .row {
-  flex-wrap: wrap;
+/* What can be done: one line (the kit's ActionBar folds what does not fit). */
+.machine-status-actions {
+  margin-top: 6px;
+}
+/* A long reason, cut to two lines; its card (a HoverCard) holds it whole. */
+.machine-error {
+  display: -webkit-box;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: help;
+}
+.sidebar-error-full {
+  margin: 0;
+  max-width: 48ch;
+  max-height: 40vh;
+  overflow: auto;
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
 }
 .ws-item {
   display: flex;
@@ -249,7 +304,7 @@ body.resizing .sidebar-resizer::after {
   color: var(--fg-mute);
 }
 /* The agent or workspace a swipe under way picked (swipe.ts), and the note under the list. */
-.inbox-item.swipe-pick,
+.inbox .ui-collection-row:has(.inbox-item.swipe-pick),
 .ws-item.swipe-pick {
   color: var(--fg);
   background: var(--accent-soft);
@@ -267,9 +322,9 @@ body.resizing .sidebar-resizer::after {
   left: 8px;
   z-index: 5;
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 10px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
   padding: 6px 10px;
   background: var(--bg-2);
   border: 1px solid var(--line-2);
@@ -285,14 +340,9 @@ body.resizing .sidebar-resizer::after {
     transform: translateY(4px);
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .ms-connecting,
-  .sidebar-switcher {
-    animation: none;
-  }
-  .inbox-dismiss {
-    transition: none;
-  }
+:root[data-motion='reduced'] .mstatus.ms-connecting,
+:root[data-motion='reduced'] .sidebar-switcher {
+  animation: none;
 }
 .sidebar-switcher-at {
   color: var(--fg);
@@ -304,17 +354,19 @@ body.resizing .sidebar-resizer::after {
 }
 /* Workspaces and machines selected together (state/multiSelect.ts). */
 .ws-item.multi,
-.machine-head.multi,
-.inbox-item.multi {
+.machine-head.multi {
   background: var(--accent-soft);
   color: var(--fg);
 }
-.ws-item:focus-visible .row-action,
-.machine-head:focus-visible .row-action {
-  visibility: visible;
+/* A hub without machines: what to do, where the tree goes. */
+.sidebar-empty {
+  padding: 8px 12px;
 }
-.ws-item.add .lucide {
-  margin-left: -1px;
+/* The bar of the machines or workspaces selected together, over the tree. */
+.sidebar-selection {
+  flex: none;
+  padding: 0 6px 0 12px;
+  border-bottom: 1px solid var(--line);
 }
 .ws-num {
   color: var(--fg-mute);

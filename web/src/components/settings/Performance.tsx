@@ -1,6 +1,7 @@
 // The settings' Performance page, below its settings: what the app uses
-// now (perf.ts), read every two seconds while the page is shown, along with
-// main-thread long-task and per-frame timing distributions.
+// now (perf.ts), read every two seconds while the page is shown, as the
+// kit's Table of its parts, along with main-thread long-task and per-frame
+// timing distributions.
 
 import { useCallback, useEffect, useState } from 'react';
 import {
@@ -17,7 +18,7 @@ import {
 import { t, type MessageKey } from '../../i18n';
 import type { ProcessUsage } from '../../host';
 import { isPageVisible, onVisibilityChange, startVisiblePolling } from '../../lib/scheduler';
-import { LoadingState } from '../../ui';
+import { LoadingState, Table, type TableColumn } from '../../ui';
 
 const EVERY_MS = 2000;
 const FIRST_FRAME_READ_MS = 500;
@@ -33,6 +34,26 @@ const kinds: Record<string, MessageKey> = {
 const processName = (p: ProcessUsage) => {
   const kind = kinds[p.type] ? t(kinds[p.type]) : p.type;
   return p.name && p.type === 'Utility' ? `${kind} · ${p.name}` : kind;
+};
+
+/** A row of the usage table: a process (the page's, without processes),
+ * the hub's, and the sum. */
+interface UsageRow {
+  key: string;
+  name: string;
+  cpu: string;
+  memory: string;
+  total?: boolean;
+}
+
+/** The usage table's columns; the sum's row is drawn strong. */
+const usageColumns = (): TableColumn<UsageRow>[] => {
+  const text = (r: UsageRow, v: string) => (r.total ? <strong className="ellipsis">{v}</strong> : <span className="ellipsis">{v}</span>);
+  return [
+    { key: 'part', header: t('perf.part'), width: 'minmax(10rem, 2fr)', cell: (r) => text(r, r.name) },
+    { key: 'cpu', header: t('perf.cpu'), width: 'minmax(5rem, 1fr)', align: 'end', cell: (r) => text(r, r.cpu) },
+    { key: 'memory', header: t('perf.memory'), width: 'minmax(6rem, 1fr)', align: 'end', cell: (r) => text(r, r.memory) },
+  ];
 };
 
 export function Performance() {
@@ -102,46 +123,34 @@ export function Performance() {
   // Electron counts the processes together; the GPU's is the app's use of it.
   const total = processes?.reduce((a, p) => ({ cpu: a.cpu + p.cpu, memory: a.memory + p.memory }), { cpu: 0, memory: 0 });
   const droppedPct = frames.count > 0 ? (frames.dropped / frames.count) * 100 : 0;
+  const rows: UsageRow[] = [
+    ...(processes
+      ? processes.map((p, i) => ({ key: `${p.type}:${i}`, name: processName(p), cpu: percent(p.cpu), memory: megabytes(p.memory) }))
+      : [{ key: 'page', name: t('perf.process.page'), cpu: none, memory: page.heap !== undefined ? megabytes(page.heap) : none }]),
+    {
+      key: 'hub',
+      name: t('perf.process.core'),
+      cpu: hubCpu !== undefined ? percent(hubCpu) : none,
+      memory: hub ? megabytes(hub.memory) : none,
+    },
+    ...(total
+      ? [
+          {
+            key: 'total',
+            name: t('perf.total'),
+            cpu: percent(total.cpu + (hubCpu ?? 0)),
+            memory: megabytes(total.memory + (hub?.memory ?? 0)),
+            total: true,
+          },
+        ]
+      : []),
+  ];
   return (
     <>
       <h4 className="settings-group">{t('perf.usage')}</h4>
-      <table className="perf-table">
-        <thead>
-          <tr>
-            <th scope="col">{t('perf.part')}</th>
-            <th scope="col">{t('perf.cpu')}</th>
-            <th scope="col">{t('perf.memory')}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {processes?.map((p, i) => (
-            <tr key={i} data-kind={p.type}>
-              <th scope="row">{processName(p)}</th>
-              <td>{percent(p.cpu)}</td>
-              <td>{megabytes(p.memory)}</td>
-            </tr>
-          ))}
-          {!processes && (
-            <tr data-kind="page">
-              <th scope="row">{t('perf.process.page')}</th>
-              <td>{none}</td>
-              <td>{page.heap !== undefined ? megabytes(page.heap) : none}</td>
-            </tr>
-          )}
-          <tr data-kind="hub">
-            <th scope="row">{t('perf.process.core')}</th>
-            <td>{hubCpu !== undefined ? percent(hubCpu) : none}</td>
-            <td>{hub ? megabytes(hub.memory) : none}</td>
-          </tr>
-          {total && (
-            <tr className="perf-total">
-              <th scope="row">{t('perf.total')}</th>
-              <td>{percent(total.cpu + (hubCpu ?? 0))}</td>
-              <td>{megabytes(total.memory + (hub?.memory ?? 0))}</td>
-            </tr>
-          )}
-        </tbody>
-      </table>
+      <div className="perf-usage" data-perf-usage="">
+        <Table<UsageRow> label={t('perf.usage')} items={rows} getKey={(r) => r.key} textValue={(r) => r.name} columns={usageColumns()} />
+      </div>
       <p className="setting-desc">{t(processes ? 'perf.note.desktop' : 'perf.note.window')}</p>
       <h4 className="settings-group">{t('perf.terminals')}</h4>
       <dl className="perf-facts">

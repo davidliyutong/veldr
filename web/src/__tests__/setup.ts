@@ -114,6 +114,9 @@ function loadResetters(): Promise<SingletonResetters> {
 }
 
 beforeEach(() => {
+  // The root font size the desktop UI sets (appearance.ts: the UI font
+  // size, 13 px by default); jsdom's own is 16 px.
+  if (typeof document !== 'undefined') document.documentElement.style.fontSize = '13px';
   inTest = true;
   installConsoleGuard();
 });

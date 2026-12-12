@@ -14,7 +14,7 @@ import { hasMessage, t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
-import { copyWithFeedback, showToast } from '../../ui';
+import { copyWithFeedback, showToast, Tooltip } from '../../ui';
 import type { Status } from '../../ui/status';
 import { FileOpenerService, serviceRegistry } from '../platform';
 import { ensurePluginLoaded } from '../registry';
@@ -156,20 +156,26 @@ export function Link({
   children,
   ...data
 }: { onShow?: () => void; title?: string; children: ReactNode } & Record<`data-${string}`, string>) {
-  if (!onShow) return <span title={title}>{children}</span>;
+  if (!onShow)
+    return (
+      <Tooltip content={title}>
+        <span>{children}</span>
+      </Tooltip>
+    );
   return (
-    <button
-      type="button"
-      className="collab-link"
-      title={title}
-      {...data}
-      onClick={(e) => {
-        e.stopPropagation();
-        onShow();
-      }}
-    >
-      {children}
-    </button>
+    <Tooltip content={title}>
+      <button
+        type="button"
+        className="collab-link"
+        {...data}
+        onClick={(e) => {
+          e.stopPropagation();
+          onShow();
+        }}
+      >
+        {children}
+      </button>
+    </Tooltip>
   );
 }
 

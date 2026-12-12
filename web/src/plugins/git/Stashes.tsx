@@ -1,25 +1,22 @@
-// The Git panel's stashes: a section of the repository's stashes, each
-// shown in the graph (a click), applied, popped or dropped from its row,
-// or all dropped at once.
+// The Git panel's Stashes tab: the repository's stashes, each shown in the
+// graph (a click, or Enter), applied, popped or dropped from its row, or
+// all dropped at once; the empty space's menu stashes the changes.
 
 import { useEffect, useState } from 'react';
 import { Archive, ArrowUp, Check } from 'lucide-react';
 import { useStore } from '../../state/store';
-import { openMenu, type MenuEntry } from '../../contextMenu';
+import type { MenuEntry } from '../../contextMenu';
 import { t } from '../../i18n';
-import { useSize } from '../../lib/sizes';
-import { Section, TreeRow } from '../../components/tree';
+import { EmptyState, IconButton, List, RowContent } from '../../ui';
 import { gitApi, type Stash } from './api';
-import { copy, openGraph, stashDrop, stashDropAll, stashParams } from './ops';
+import { copy, openGraph, stashDrop, stashDropAll, stashParams, stashPush } from './ops';
 import { runGit } from './state';
 import { panelMemory } from './memory';
 
-/** The stashes, read again when the refs moved (version); none shown when
- * they could not be read (an entry shown must be one the machine has).
- * Those last read are shown while the panel comes back (memory.ts). */
-export function Stashes({ m, root, version }: { m: string; root: string; version: number }) {
-  const viewOnly = useStore((s) => s.viewOnly);
-  const rowH = useSize('row');
+/** The stashes, read again when the refs moved (version); none when they
+ * could not be read (an entry shown must be one the machine has). Those
+ * last read are shown while the panel comes back (memory.ts). */
+export function useStashes(m: string, root: string, version: number): Stash[] {
   const [stashes, setStashes] = useState<Stash[]>(() => panelMemory(m, root).stashes ?? []);
   useEffect(() => {
     const ac = new AbortController();
@@ -36,7 +33,11 @@ export function Stashes({ m, root, version }: { m: string; root: string; version
       ac.abort();
     };
   }, [m, root, version]);
-  if (!stashes.length) return null;
+  return stashes;
+}
+
+export function Stashes({ m, root, stashes }: { m: string; root: string; stashes: readonly Stash[] }) {
+  const viewOnly = useStore((s) => s.viewOnly);
   const menu = (s: Stash): MenuEntry[] => [
     { label: t('git.graph.showInGraph'), run: () => void openGraph(m, root, s.hash) },
     'sep',
@@ -50,45 +51,33 @@ export function Stashes({ m, root, version }: { m: string; root: string; version
     { label: t('git.stash.dropAll'), danger: true, disabled: viewOnly, run: () => void stashDropAll(m, root, stashes) },
   ];
   return (
-    <Section id="git.stashes" title={t('git.group.stashes')} count={stashes.length} defaultOpen={false}>
-      <div className="git-rows" style={{ height: stashes.length * rowH }}>
-        {stashes.map((s, i) => (
-          <TreeRow
-            key={s.hash}
-            className="git-row"
-            style={{ top: i * rowH, height: rowH }}
-            depth={0}
-            icon={<Archive className="git-row-icon" />}
-            label={s.message}
-            title={s.message}
-            // Its changes: the stash selected in the graph, with its files.
-            onClick={() => void openGraph(m, root, s.hash)}
-            onContextMenu={(e) => openMenu(e, menu(s))}
-            actions={
-              viewOnly ? undefined : (
-                <>
-                  <button
-                    className="icon"
-                    title={t('git.stash.apply')}
-                    aria-label={t('git.stash.apply')}
-                    onClick={() => void runGit(m, root, 'stashApply', stashParams(s))}
-                  >
-                    <Check />
-                  </button>
-                  <button
-                    className="icon"
-                    title={t('git.stash.pop')}
-                    aria-label={t('git.stash.pop')}
-                    onClick={() => void runGit(m, root, 'stashPop', stashParams(s))}
-                  >
-                    <ArrowUp />
-                  </button>
-                </>
-              )
-            }
-          />
-        ))}
-      </div>
-    </Section>
+    <List<Stash>
+      label={t('git.group.stashes')}
+      items={stashes}
+      getKey={(s) => s.hash}
+      textValue={(s) => s.message}
+      // Its changes: the stash selected in the graph, with its files.
+      onAction={(_k, s) => void openGraph(m, root, s.hash)}
+      renderRow={(s) => <RowContent icon={<Archive />} title={s.message} />}
+      rowActions={(s) =>
+        viewOnly ? null : (
+          <>
+            <IconButton icon={Check} label={t('git.stash.apply')} onPress={() => void runGit(m, root, 'stashApply', stashParams(s))} />
+            <IconButton icon={ArrowUp} label={t('git.stash.pop')} onPress={() => void runGit(m, root, 'stashPop', stashParams(s))} />
+          </>
+        )
+      }
+      rowMenu={({ items }) => (items[0] ? menu(items[0]) : [])}
+      blankMenu={() => [
+        { label: t('git.stash.push'), disabled: viewOnly, run: () => void stashPush(m, root) },
+        {
+          label: t('git.stash.dropAll'),
+          danger: true,
+          disabled: viewOnly || !stashes.length,
+          run: () => void stashDropAll(m, root, stashes),
+        },
+      ]}
+      empty={<EmptyState icon={<Archive />}>{t('git.stash.none')}</EmptyState>}
+    />
   );
 }

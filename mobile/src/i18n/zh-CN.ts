@@ -194,6 +194,7 @@ export const zhCN: Messages = {
   'home.emptyHint': '在 Hub 窗格中打开的 chat 与终端显示在这里；其余的在菜单中。',
   'home.loading': '正在读取 {hub}…',
   'home.notConnected': '未连接。',
+  'reason.notConnected': '未连接到 Hub。',
   'home.holdApprove': '按住以批准',
   'home.approveTitle': '批准“{what}”？',
   'row.actions': '{title} 的操作',

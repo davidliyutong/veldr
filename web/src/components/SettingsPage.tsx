@@ -1,11 +1,12 @@
 // The settings tab's page (Workspace.tsx shows it in place of the layout's
 // tab), rendered from the definitions the hub serves (/api/settings,
-// settings.ts), laid out as VS Code's: a search across the settings, a scope
-// bar (the user's settings, then each machine's own), a list of pages
+// settings.ts), laid out as VS Code's: a head with the search across the
+// settings (⌘F in the tab), the scope selector (Me, all machines, or one
+// machine's own) and the settings files in a "⋯", a list of pages
 // (settings/pages.ts: the sections, the advanced ones last, and the app's
-// own pages) and the page's settings, a control per type, a bar on settings
-// changed from their default, a menu per setting (reset, copy its id or
-// JSON), and settings.json opened in VS Code. What it shows (its page, scope
+// own pages, a dot on those with settings changed) and the page's settings
+// (settings/SettingRow.tsx: a control per type, a dot on settings changed
+// from their default, a menu per setting). What it shows (its page, scope
 // and search) is the tab's (state/store.ts settingsTab), so it outlives a
 // switch to another tab. A machine's scope lists the settings it can have
 // its own value of, each following the user's value until set, and the
@@ -16,10 +17,10 @@
 // setting without them shows its key.
 
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowLeft, Copy, FileJson, FolderOpen, FolderSearch } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, Copy, Ellipsis, FileJson, FolderOpen, FolderSearch } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { canOperateResource, useAccess } from '../access';
-import { openMenu, type MenuEntry } from '../contextMenu';
+import type { MenuEntry } from '../contextMenu';
 import { confirmDialog } from '../dialog';
 import { SETTINGS_FIND_KEY, useFindTarget } from '../findTarget';
 import { t } from '../i18n';
@@ -29,7 +30,7 @@ import { enableSetting, ensurePluginLoaded, pluginOn, PluginSettingsBoundary, us
 import { removeUnknownSettings, useSettings } from '../settings';
 import { canOpenSettingsFile, hubMachine, openSettingsFile } from '../settingsFile';
 import { useStore, type SettingsView } from '../state/store';
-import { copyWithFeedback } from '../ui/toast';
+import { copyWithFeedback, IconButton, openMenuAt } from '../ui';
 import { KeyboardShortcuts } from './KeyboardShortcuts';
 import { colorKeys } from './settings/Colors';
 import { DependenciesPanel } from './settings/DependenciesPanel';
@@ -201,18 +202,20 @@ function SettingsBody({ view }: { view: SettingsView }) {
     <div className="settings-page" ref={rootRef} aria-label={t('settings.title')}>
       <div className="settings-head">
         <SettingsSearchBar inputRef={search} query={query} current={current} onQueryChange={setQuery} />
-        {current === KEYS_PAGE ? (
-          <OpenFileButton file={keysFile} which="keys" owner="ui" />
-        ) : dualFiles ? (
-          <div className="settings-files">
-            <OpenFileButton file={st.uiFile} which="ui" owner="ui" label={t('settings.file.ui')} />
-            <OpenFileButton file={st.file} which="hub" owner="backend" label={t('settings.file.hub')} />
-          </div>
-        ) : (
-          <OpenFileButton file={st.file || st.uiFile} which="settings" owner="all" />
-        )}
+        <SettingsScopeBar scope={scope} machine={machine} scopeMachines={scopeMachines} onChooseScope={chooseScope} />
+        <SettingsFilesButton
+          files={
+            current === KEYS_PAGE
+              ? [{ file: keysFile, owner: 'ui' }]
+              : dualFiles
+                ? [
+                    { file: st.uiFile, owner: 'ui', label: t('settings.file.ui') },
+                    { file: st.file, owner: 'backend', label: t('settings.file.hub') },
+                  ]
+                : [{ file: st.file || st.uiFile, owner: 'all' }]
+          }
+        />
       </div>
-      <SettingsScopeBar scope={scope} machine={machine} scopeMachines={scopeMachines} onChooseScope={chooseScope} />
       <div className="settings-main">
         <SettingsSidebar
           machine={machine}
@@ -378,56 +381,53 @@ function RemoveUnknown() {
   );
 }
 
-/** Opens settings.json (or keybindings.json) in an editor on the hub's own
- * machine, where the file is (openPath); without one (a hub on Windows,
- * view only, or a local UI file while connected to a remote Hub) it copies
- * the file's path. Its menu also shows the file in the explorer and, on
- * the hub's own computer, in the system's file manager. */
-function OpenFileButton({
-  file,
-  which,
-  owner = 'all',
-  label,
-}: {
-  file: string;
-  which: 'settings' | 'keys' | 'ui' | 'hub';
-  owner?: 'ui' | 'backend' | 'all';
-  label?: string;
-}) {
-  const canOpen = useStore(() => canOpenSettingsFile(owner));
-  if (!file) return null;
-  const name = file.split(/[\\/]/).pop() ?? file;
-  const tooltip = t(canOpen ? 'settings.openFile' : 'settings.copyFilePath', { file: name, path: file });
+/** The settings files (settings.json, the UI's and the hub's when they
+ * differ, keybindings.json on the keyboard shortcuts' page) in the head's
+ * "⋯": each opens in an editor on the hub's own machine, where it is, shows
+ * in the explorer and the system's file manager there, or gives its path
+ * (a hub on Windows, view only, a UI file of this computer while on a
+ * remote hub). */
+function SettingsFilesButton({ files }: { files: { file: string; owner: 'ui' | 'backend' | 'all'; label?: string }[] }) {
+  const shown = files.filter((f) => f.file);
+  if (!shown.length) return null;
+  const entries = (): MenuEntry[] =>
+    shown.length === 1
+      ? settingsFileMenu(shown[0]!.file, shown[0]!.owner, true)
+      : shown.map((f) => ({ label: f.label ?? fileName(f.file), icon: <FileJson />, submenu: settingsFileMenu(f.file, f.owner, true) }));
   return (
-    <button
-      type="button"
-      className={label ? 'settings-file-btn sm' : 'icon'}
-      title={tooltip}
-      aria-label={label ? `${label} — ${tooltip}` : tooltip}
-      data-file={which}
-      onClick={() => {
-        if (!openSettingsFile(file, owner)) void copyWithFeedback(file, { done: t('transfers.copied', { path: file }) });
-      }}
-      onContextMenu={(e) => openMenu(e, settingsFileMenu(file, owner))}
-    >
-      <FileJson />
-      {label && <span>{label}</span>}
-    </button>
+    <IconButton
+      icon={Ellipsis}
+      label={t('settings.files')}
+      hasPopup="menu"
+      data-settings-files=""
+      onPress={(e) => openMenuAt(e.currentTarget, entries())}
+    />
   );
 }
 
-/** What a settings file's menu offers: open it, show it in the explorer
- * and the system's file manager (the hub's own machine, where it is), copy
- * its path. A UI file of this computer while on a remote hub is not on any
+const fileName = (file: string) => file.split(/[\\/]/).pop() ?? file;
+
+/** What a settings file's menu offers: open it (named, "Open settings.json",
+ * when the menu is not the file's own), show it in the explorer and the
+ * system's file manager (the hub's own machine, where it is), copy its
+ * path. A UI file of this computer while on a remote hub is not on any
  * machine of the hub: only its path. */
-export function settingsFileMenu(file: string, owner: 'ui' | 'backend' | 'all'): MenuEntry[] {
+export function settingsFileMenu(file: string, owner: 'ui' | 'backend' | 'all', named = false): MenuEntry[] {
   const onHub = canOpenSettingsFile(owner);
   const m = onHub ? hubMachine() : undefined;
   const opener = m ? serviceRegistry.peek(FileOpenerService) : undefined;
   if (m) opener?.loadRevealable(m);
   const finder = m ? useStore.getState().machines[m]?.info?.os === 'darwin' : false;
   return [
-    ...(onHub ? [{ label: t('settings.fileMenu.open'), icon: <FileJson />, run: () => void openSettingsFile(file, owner) }] : []),
+    ...(onHub
+      ? [
+          {
+            label: named ? t('settings.fileMenu.openFile', { file: fileName(file) }) : t('settings.fileMenu.open'),
+            icon: <FileJson />,
+            run: () => void openSettingsFile(file, owner),
+          },
+        ]
+      : []),
     ...(m && opener
       ? [
           { label: t('settings.fileMenu.explorer'), icon: <FolderSearch />, run: () => opener.revealInExplorer(m, file) },

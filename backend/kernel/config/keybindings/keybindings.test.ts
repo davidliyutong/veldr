@@ -215,14 +215,27 @@ describe('keybindings', () => {
       ['linux', 'pane.undoClose', ['ctrl+shift+t']],
       ['windows', 'workspace.next', ['ctrl+shift+pagedown']],
       ['linux', 'workspace.next', ['ctrl+alt+down']],
-      ['mac', 'code.open', ['cmd+j']],
-      ['windows', 'code.open', ['ctrl+shift+j']],
-      ['linux', 'code.open', ['ctrl+shift+j']],
+      // The dock's keys, VS Code's for its panel; Open in VS Code has none.
+      ['mac', 'view.toggleDock', ['cmd+j']],
+      ['windows', 'view.toggleDock', ['ctrl+shift+j']],
+      ['linux', 'view.toggleDock', ['ctrl+shift+j']],
+      ['mac', 'code.open', []],
+      ['windows', 'code.open', []],
+      ['linux', 'code.open', []],
       ['mac', 'view.zoomIn', ['cmd+shift+equal', 'cmd+equal']],
       ['windows', 'view.zoomOut', ['ctrl+minus']],
       ['linux', 'view.zoomReset', ['ctrl+0']],
       // Option/Alt held alone dictates everywhere.
       ...PLATFORMS.map((p): [Platform, string, string[]] => [p, 'ai.pushToTalk', ['alt']]),
+      // Undo is the editors' key, outside terminals; Cmd or Ctrl held alone
+      // shows the key hints.
+      ['mac', 'app.undo', ['cmd+z']],
+      ['windows', 'app.undo', ['ctrl+z']],
+      ['linux', 'app.undo', ['ctrl+z']],
+      ['mac', 'app.undoHistory', []],
+      ['mac', 'app.keyHints', ['cmd']],
+      ['windows', 'app.keyHints', ['ctrl']],
+      ['linux', 'app.keyHints', ['ctrl']],
     ];
     for (const [platform, command, keys] of cases) expect(find(platform, command), `${platform} ${command}`).toEqual(keys);
     for (const p of PLATFORMS) {
@@ -230,14 +243,16 @@ describe('keybindings', () => {
         const seq = parse(r.key);
         expect(seq.length, `${p}: ${r.command}'s default ${r.key} is not a single stroke`).toBe(1);
         // Keys programs in terminals read: Ctrl or Alt with a letter alone,
-        // function keys; except pane.leave's ctrl+b focus escape and New
+        // function keys; except pane.leave's ctrl+b focus escape, New
         // Tab's ctrl+t, the browsers' key (the user's choice over the
-        // shells' transpose and fzf's file search).
+        // shells' transpose and fzf's file search), and bindings that never
+        // run while a terminal has the keyboard (editor: Undo's ctrl+z).
         const k = seq[0];
         const terminalKey = (k.ctrl !== k.alt && !k.cmd && !k.shift && /^[a-z]$/.test(k.key)) || functionKey.test(k.key);
         const taken =
           r.command === 'pane.leave' ||
           (r.command === 'browser.focusAddress' && r.when === 'editor') ||
+          (r.command === 'app.undo' && r.when === 'editor') ||
           (r.command === 'tab.new' && r.key === 'ctrl+t');
         expect(!taken && terminalKey, `${p}: ${r.command}'s default ${r.key} is a key of terminal programs`).toBe(false);
       }
@@ -502,7 +517,7 @@ describe('keybindings', () => {
         .commands()
         .filter((c) => c.gestures)
         .map((c) => c.id),
-    ).toEqual(['ai.pushToTalk']);
+    ).toEqual(['ai.pushToTalk', 'app.keyHints']);
     expect(s.commands().find((c) => c.id === 'tab.new')).toEqual({ id: 'tab.new', section: 'tab', when: 'terminal' });
     s.setUser([
       { key: 'alt', command: '-ai.pushToTalk' },

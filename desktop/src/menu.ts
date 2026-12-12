@@ -26,7 +26,7 @@
 import type { MenuItemConstructorOptions } from 'electron';
 import { decodeEndpointParams } from '../../web/src/host/contract';
 import type { ShellKey } from '../../web/src/i18n/shell';
-import { acceleratorKey, parseKeys, shiftedChar, type Stroke } from '../../web/src/keys';
+import { acceleratorKey, gestureOf, parseKeys, shiftedChar, type Stroke } from '../../web/src/keys';
 import type { Platform } from './platform';
 
 export interface Binding {
@@ -110,6 +110,7 @@ export const menus: Menu[] = [
     items: [
       { title: 'undo', role: 'undo' },
       { title: 'redo', role: 'redo' },
+      { command: 'app.undoHistory' },
       '-',
       { title: 'cut', role: 'cut' },
       { title: 'copy', role: 'copy' },
@@ -125,11 +126,13 @@ export const menus: Menu[] = [
     title: 'view',
     items: [
       { command: 'app.commandPalette' },
+      { command: 'app.keyHints' },
       { command: 'workspace.switch' },
       { command: 'app.agentAttention' },
       '-',
       { command: 'view.toggleSidebar' },
       { command: 'view.togglePanel' },
+      { command: 'view.toggleDock' },
       { command: 'code.open' },
       { command: 'pane.zoom' },
       '-',
@@ -182,8 +185,10 @@ export function menusFor(p: Platform): Menu[] {
 
 /** The Electron accelerator of a single stroke and whether it holds Cmd
  * ("Super+T", "Super+}" for cmd+shift+bracketright, as macOS menus name a
- * shifted key); undefined for chords and invalid keys. */
+ * shifted key); undefined for chords, modifier gestures (Show Key Hints'
+ * Cmd held alone, which the page follows) and invalid keys. */
 export function accelerator(key: string): { accelerator: string; cmd: boolean } | undefined {
+  if (gestureOf(key)) return;
   let seq: Stroke[];
   try {
     seq = parseKeys(key);

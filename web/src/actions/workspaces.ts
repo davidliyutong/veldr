@@ -29,16 +29,29 @@ export interface WorkspaceActionDeps {
   closeWorkspaces(m: string, ids: string[], opts?: CloseOptions): Promise<void>;
 }
 
+/** The machine a new workspace asked for without one starts on: the one
+ * the last workspace was made on, else the one shown, while connected,
+ * else the first connected; the one shown when none is. */
+function defaultWorkspaceMachine(): string | undefined {
+  const s = useStore.getState();
+  const ready = (id: string | undefined) => !!id && s.machines[id]?.status === 'ready' && !s.machines[id]?.code;
+  const last = lastWorkspaceMachine();
+  if (ready(last)) return last;
+  if (ready(s.machineId)) return s.machineId;
+  return s.order.find(ready) ?? s.machineId ?? last;
+}
+
 export function createWorkspaceActions(self: WorkspaceActionDeps) {
   return {
-    /** Creates a workspace and opens a terminal in it. Without a directory the
-     * dialog asks for one and a name; without a name it is shown with its
-     * directory's (L.workspaceTitle). Without a machine the dialog offers
-     * the connected ones, the one the last workspace was made on first
-     * (state/recentDirs.ts), else the one shown. */
+    /** Creates a workspace and opens a terminal in it. Without a directory
+     * the dialog asks for one and a name; without a name it is shown with
+     * its directory's (L.workspaceTitle). Without a machine the dialog
+     * offers the connected ones, starting on the one the last workspace was
+     * made on (state/recentDirs.ts), else the one shown, else the first
+     * connected. */
     async newWorkspace(m?: string, cwd?: string, name = '') {
       const pick = m === undefined && cwd === undefined;
-      m ??= (pick && lastWorkspaceMachine()) || useStore.getState().machineId;
+      m ??= pick ? defaultWorkspaceMachine() : useStore.getState().machineId;
       if (!m) return;
       // Where a new workspace's folder starts on a machine: the focused
       // terminal's there, else the home.

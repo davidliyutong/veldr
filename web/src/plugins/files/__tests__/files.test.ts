@@ -72,12 +72,14 @@ import { actions } from '../../../actions';
 import { withPlugins } from '../../../__tests__/fixtures';
 import { filesPlugin } from '../index';
 import { MAX_BACKOFF_MS, startPolling } from '../poller';
-import { closeProperties, selectionText } from '../properties';
+import { closeProperties, selectionText, useProperties } from '../properties';
 import { decorationsOf, registerFileDecorations } from '../decorations';
 import { GONE_GRACE_MS, SETTLE_MS, watchMessage } from '../gone';
 import { FakeHub, settle } from '../../../__tests__/fakeTerms';
 import type { RemoteStat } from '../../../lib/files';
 import { inPanel } from '../../../__tests__/inPanel';
+import * as L from '../../../term/layout';
+import { tooltipText } from '../../../__tests__/tooltipText';
 
 // The explorer is on (Reveal in Explorer asks).
 withPlugins([filesPlugin]);
@@ -690,11 +692,100 @@ describe('FilesPanel', () => {
     expect(changes()[3]).toEqual(['remove', { paths: ['/home/u/src/main.go'] }]);
   });
 
-  it("says in a row's tooltip what it takes, which a viewer is not told", async () => {
-    expect(row('/home/u/src/main.go').title).toBe(t('files.fileHint', { path: '/home/u/src/main.go' }));
-    expect(row('/home/u/src/lib').title).toBe(t('files.folderHint', { path: '/home/u/src/lib' }));
+  it("says in a row's tooltip (the kit's, no native title) what it takes, which a viewer is not told", async () => {
+    expect(row('/home/u/src/main.go').hasAttribute('title')).toBe(false);
+    expect(tooltipText(row('/home/u/src/main.go'))).toBe(t('files.fileHint', { path: '/home/u/src/main.go' }));
+    expect(tooltipText(row('/home/u/src/lib'))).toBe(t('files.folderHint', { path: '/home/u/src/lib' }));
     await act(async () => useStore.getState().setViewOnly(true));
-    expect(row('/home/u/src/main.go').title).toBe('/home/u/src/main.go');
+    expect(tooltipText(row('/home/u/src/main.go'))).toBe('/home/u/src/main.go');
+  });
+
+  it('keeps New File and Select in its header, its view in the "⋯" and the empty space’s menu, the machine and folder in its scope row', async () => {
+    const header = host.querySelector<HTMLElement>('[data-panel-header]')!;
+    // The fixed group: New File ("+") and Select; the panel's own actions
+    // (New Folder, Collapse Folders, hidden files, following, Refresh)
+    // before them, folding by priority into the "⋯", whose menu has them.
+    const labels = [...header.querySelectorAll<HTMLButtonElement>('.ui-action-bar button')].map((b) => b.getAttribute('aria-label'));
+    expect(labels).toEqual([
+      t('files.newFolder'),
+      t('files.collapseAll'),
+      t('files.showHidden'),
+      t('files.follow'),
+      t('files.refresh'),
+      t('files.newFile'),
+      t('ui.selection.select'),
+      t('ui.more'),
+    ]);
+    expect(header.querySelector(`button[aria-label="${t('files.follow')}"]`)!.getAttribute('aria-pressed')).toBe('true');
+    const view = [t('files.refresh'), t('files.collapseAll'), t('files.showHidden'), t('files.follow')];
+    await act(async () => header.querySelector<HTMLButtonElement>('[data-action-more]')!.click());
+    const more = (useMenu.getState().menu?.entries ?? []).filter(isItem).map((i) => i.label);
+    for (const l of view) expect(more).toContain(l);
+    await act(async () => treeEl().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    for (const l of view) expect(menuItem(l)).toBeDefined();
+    await act(async () => menuItem(t('files.showHidden'))!.run!());
+    expect(rows()).toContain('/home/u/src/.hidden');
+    // The scope row: the machine (following), then the folder's crumbs.
+    const tools = header.querySelector<HTMLElement>('.ui-panel-header-tools')!;
+    expect(tools.querySelector('.ui-scope')!.textContent).toBe('m');
+    expect([...tools.querySelectorAll('.path-bar-crumb')].map((b) => b.textContent)).toEqual(['~', 'src']);
+    // New File: a row to name it in, in the folder shown.
+    await act(async () => header.querySelector<HTMLButtonElement>(`button[aria-label="${t('files.newFile')}"]`)!.click());
+    expect(useTree.getState().edit).toEqual({ kind: 'file', path: '/home/u/src' });
+  });
+
+  it('checks rows without opening them in the selection mode, its bar acting on them, Escape ending it', async () => {
+    const opened = () => L.pluginViews(hub.model.layout('m')!.workspaces[0], 'files', 'editor').length;
+    const select = () => host.querySelector<HTMLButtonElement>('[data-select-toggle]')!;
+    await act(async () => select().click());
+    expect(select().getAttribute('aria-pressed')).toBe('true');
+    expect(host.querySelectorAll('.files-row .tree-check')).toHaveLength(2);
+    await act(async () => row('/home/u/src/main.go').click());
+    await act(async () => row('/home/u/src/lib').click());
+    await flush();
+    // Checked, not previewed, not expanded.
+    expect(useTree.getState().selection.sort()).toEqual(['/home/u/src/lib', '/home/u/src/main.go']);
+    expect(opened()).toBe(0);
+    expect(rows()).toEqual(['/home/u/src/lib', '/home/u/src/main.go']);
+    expect(row('/home/u/src/main.go').querySelector('.tree-check')!.getAttribute('data-check')).toBe('on');
+    const bar = host.querySelector<HTMLElement>('.files-panel .ui-selection-bar')!;
+    expect(bar.textContent).toContain(t('ui.selection.count', { n: 2 }));
+    expect(bar.querySelector(`button[aria-label="${t('files.trash')}"]`)).not.toBeNull();
+    // A press on the empty space keeps what is checked.
+    await act(async () => treeEl().click());
+    expect(useTree.getState().selection).toHaveLength(2);
+    // Select All, with every row shown checked, unchecks them, then checks
+    // them all again; Escape ends the mode, unchecked.
+    await act(async () => bar.querySelector<HTMLInputElement>('[data-select-all]')!.click());
+    expect(useTree.getState().selection).toHaveLength(0);
+    await act(async () => host.querySelector<HTMLInputElement>('.files-panel [data-select-all]')!.click());
+    expect(useTree.getState().selection).toHaveLength(2);
+    await key('Escape');
+    expect(select().getAttribute('aria-pressed')).toBe('false');
+    expect(useTree.getState().selection).toEqual([]);
+    expect(host.querySelector('.files-row .tree-check')).toBeNull();
+  });
+
+  it('draws placeholder rows while the folder is first listed', async () => {
+    await act(async () => root.unmount());
+    resetTreeMemory();
+    useTree.setState({ m: undefined, root: undefined, dirs: {}, expanded: {} });
+    const release = hold('/home/u/src');
+    root = createRoot(host);
+    await act(async () => root.render(inPanel(FilesPanel)));
+    expect(host.querySelector('[data-placeholder-rows]')).not.toBeNull();
+    expect(treeEl().getAttribute('aria-busy')).toBe('true');
+    release();
+    await flush();
+    expect(host.querySelector('[data-placeholder-rows]')).toBeNull();
+    expect(rows()).toEqual(['/home/u/src/lib', '/home/u/src/main.go']);
+  });
+
+  it('opens Properties in a popover anchored on the row', async () => {
+    await act(async () => row('/home/u/src/main.go').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+    await act(async () => menuItem(t('files.properties'))!.run!());
+    expect(useProperties.getState().req?.anchor).toBe(row('/home/u/src/main.go'));
+    closeProperties();
   });
 
   it('offers no changes when view only', async () => {

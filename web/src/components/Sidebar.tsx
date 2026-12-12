@@ -1,25 +1,27 @@
-import { memo, Suspense, useEffect, useMemo, useRef, useState } from 'react';
-import { BellOff, Check, ChevronDown, ChevronRight, Ellipsis, ExternalLink, FolderPlus, ServerPlus, Settings, X } from 'lucide-react';
+import { memo, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import {
+  Bell,
+  BellOff,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Ellipsis,
+  FolderPlus,
+  Play,
+  Power,
+  PowerOff,
+  RotateCw,
+  ServerPlus,
+  Settings,
+  Square,
+  X,
+  KeyRound,
+} from 'lucide-react';
 import { SIDEBAR_WIDTH, useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
 import * as L from '../term/layout';
 import { conn } from '../lib/conn';
-import { copyWithFeedback } from '../ui/toast';
-import {
-  actions,
-  attentionList,
-  attentionName,
-  attentionTitle,
-  dismissAllAttentionItems,
-  dismissAttention,
-  focusAttention,
-  paneDirectory,
-  terminalPlace,
-  workspaceStatus,
-  workspaceTitle,
-  type AttentionItem,
-} from '../actions';
-import { useDismissedVersion } from '../dismissedAttention';
+import { actions, attentionList, workspaceStatus, workspaceTitle } from '../actions';
 import {
   backendText,
   coreVersion,
@@ -33,24 +35,38 @@ import {
 } from '../lib/machine';
 import { useSidebarSections, useViewsOf, useViewStatusOf, useWorkspaceIndicators } from '../plugins/registry';
 import { PluginBoundary } from './PluginBoundary';
-import { StatusDot, statusLabel } from './StatusDot';
+import { StatusDot } from './StatusDot';
 import { t } from '../i18n';
-import { withKey } from '../keymap';
+import { commandLabel, runCommand } from '../keymap';
 import { APP_NAME } from '../brand';
 import { readPersistent, usePersistentState, writePersistent } from '../lib/persistentState';
-import { InlineRename } from '../ui/InlineRename';
-import { useSelection } from '../ui/useSelection';
-import { DeployProgress } from './DeployProgress';
+import {
+  ActionBar,
+  copyWithFeedback,
+  EmptyState,
+  HoverCard,
+  IconButton,
+  InlineRename,
+  SelectionBar,
+  Tooltip,
+  useContextMenuTrigger,
+  useRegion,
+  useTask,
+  type ActionBarItem,
+} from '../ui';
+import { IconButtonSize } from '../ui/IconButton';
+import { DeployProgress, deployTaskId } from './DeployProgress';
 import { HubSwitcher } from './hubs/HubSwitcher';
 import { startMachineDrag, startWorkspaceDrag } from '../reorderDrag';
 import { openMenu, type MenuEntry } from '../contextMenu';
-import { machineMenu, machinesMenu, sidebarMenu, workspaceMenu, workspacesMenu } from '../menus';
+import { machineMenu, machinesMenu, sidebarHeadMenu, sidebarMenu, workspaceMenu, workspacesMenu } from '../menus';
 import { carriesFiles, dropFolders, folderDropTarget } from '../drop';
 import {
   clearMulti,
   clickRow,
   extendTo,
   inMulti,
+  rowIds,
   selectAllRows,
   selectedIds,
   targetIds,
@@ -62,9 +78,10 @@ import {
 } from '../state/multiSelect';
 import { navigationKey, TypeAhead, type NavRow } from './tree';
 import { ensureTabStop, isDeleteKey, isMenuKey, isToggleKey, keepFocus, openRowMenu, rove, ROW, selectPress } from '../rowKeys';
-import { agentKey, agentOfKey, useSwipe, workspaceKey } from '../swipe';
+import { agentOfKey, useSwipe, workspaceKey } from '../swipe';
 import { isMac } from '../keys';
 import { DragClass } from '../drag';
+import { Inbox, useSidebarPick } from './SidebarInbox';
 
 const MACHINES: MultiScope = { kind: 'machine' };
 /** The workspace a machine's layout selects (its wsKey), which starts a
@@ -90,10 +107,22 @@ function machineMenuFor(m: string) {
   return machineMenu(m);
 }
 
+/** Opens a menu under a row's "⋯" button. */
+function menuUnder(button: HTMLElement, entries: MenuEntry[], stop?: () => void) {
+  const r = button.getBoundingClientRect();
+  openMenu({ clientX: r.left, clientY: r.bottom, preventDefault() {}, stopPropagation: () => stop?.() }, entries);
+}
+
+/** A hint of several lines (a row's tooltip). */
+const tip = (lines: readonly (string | false | undefined | null)[]): ReactNode => {
+  const shown = lines.filter(Boolean) as string[];
+  return shown.length ? <span className="sidebar-tip">{shown.join('\n')}</span> : undefined;
+};
+
 const typeahead = new TypeAhead();
 
-/** The sidebar's keys on its rows (machines, workspaces and the rows that
- * add): arrows, pages, Home and End move (Shift extends a selection of
+/** The sidebar's keys on its rows (machines, workspaces and Show its
+ * terminals): arrows, pages, Home and End move (Shift extends a selection of
  * workspaces of one machine, or of machines), ← → fold and unfold a
  * machine and go to it, letters go to a row by its name, Enter or Space
  * does what a click does, Ctrl+Space toggles a row in the selection,
@@ -175,6 +204,7 @@ export const Sidebar = memo(function Sidebar() {
   const order = useStore((s) => s.order);
   const machines = useStore((s) => s.machines);
   const viewOnly = useStore((s) => s.viewOnly);
+  const connected = useStore((s) => s.connected);
   // The local machine while folders from Finder are dragged over the sidebar
   // (desktop app only): dropping them creates workspaces there.
   const [dropOn, setDropOn] = useState<string>();
@@ -189,9 +219,20 @@ export const Sidebar = memo(function Sidebar() {
     restored.current = true;
     el.scrollTop = keptScroll();
   }, [order.length]);
+  // A region of F6's (ui/useRegion.ts), entered at the tree's row Tab stops at.
+  const region = useRegion(root, {
+    label: t('region.sidebar'),
+    role: 'navigation',
+    initialFocus: () =>
+      scroll.current?.querySelector<HTMLElement>(`${ROW}[tabindex="0"]`) ?? scroll.current?.querySelector<HTMLElement>(ROW),
+  });
+  // The head's empty space: New Workspace, Add Machine, Settings.
+  const headMenu = useContextMenuTrigger<HTMLDivElement>((at) => openMenu(at, sidebarHeadMenu()));
+  const noMachines = connected && !order.length;
   return (
     <aside
       ref={root}
+      {...region}
       className="sidebar"
       onDragOver={(e) => {
         const local = carriesFiles(e.dataTransfer) ? folderDropTarget() : undefined;
@@ -210,41 +251,37 @@ export const Sidebar = memo(function Sidebar() {
         void dropFolders(e.dataTransfer);
       }}
     >
-      <div className="sidebar-head">
+      <div className="sidebar-head" {...headMenu}>
         <span className="brand">{APP_NAME}</span>
         {!viewOnly && (
-          <button
-            className="icon"
-            title={withKey(t('command.workspace.new'), 'workspace.new')}
-            aria-label={t('command.workspace.new')}
-            onClick={() => void actions.newWorkspace()}
-          >
-            <FolderPlus />
-          </button>
+          <IconButton
+            icon={FolderPlus}
+            label={commandLabel('workspace.new')}
+            command="workspace.new"
+            data-head-action="workspace.new"
+            onPress={() => void actions.newWorkspace()}
+          />
         )}
         {!viewOnly && (
-          <button
-            className="icon"
-            title={t('menu.addMachine')}
-            aria-label={t('menu.addMachine')}
-            onClick={() => useStore.getState().openAddMachine(true)}
-          >
-            <ServerPlus />
-          </button>
+          <IconButton
+            icon={ServerPlus}
+            label={commandLabel('app.addMachine')}
+            command="app.addMachine"
+            data-head-action="app.addMachine"
+            onPress={() => useStore.getState().openAddMachine(true)}
+          />
         )}
-        <button
-          className="icon"
-          title={withKey(t('command.app.settings'), 'app.settings')}
-          aria-label={t('command.app.settings')}
-          onClick={() => useStore.getState().openSettings({})}
-        >
-          <Settings />
-        </button>
+        <IconButton
+          icon={Settings}
+          label={commandLabel('app.settings')}
+          command="app.settings"
+          data-head-action="app.settings"
+          onPress={() => useStore.getState().openSettings({})}
+        />
       </div>
       <HubSwitcher />
       <Inbox />
-      {/* Right-clicking free space (or a part of a machine without its own
-          menu) offers to add a machine. */}
+      <TreeSelectionBar />
       <div
         ref={scroll}
         className="sidebar-scroll"
@@ -257,9 +294,23 @@ export const Sidebar = memo(function Sidebar() {
           if (row && scroll.current) rove(scroll.current, row);
         }}
         onScroll={(e) => keepScroll(e.currentTarget.scrollTop)}
+        // Right-clicking free space (or a part of a machine without its own
+        // menu): New Workspace and Add Machine.
         onContextMenu={(e) => !(e.target as HTMLElement).closest('input, textarea') && openMenu(e, sidebarMenu())}
       >
         {order.map((id) => machines[id] && <MachineItem key={id} m={machines[id]} />)}
+        {noMachines && (
+          <div className="sidebar-empty" role="none">
+            <EmptyState
+              title={t('sidebar.noMachines')}
+              action={
+                viewOnly ? undefined : { label: commandLabel('app.addMachine'), onPress: () => useStore.getState().openAddMachine(true) }
+              }
+            >
+              {t('sidebar.noMachinesHint')}
+            </EmptyState>
+          </div>
+        )}
       </div>
       <SidebarPluginSections />
       <SidebarSwitcher root={root} />
@@ -268,6 +319,81 @@ export const Sidebar = memo(function Sidebar() {
     </aside>
   );
 });
+
+/** The bar of the machines or the workspaces selected together (several):
+ * the count, their actions, Select All and Clear (52's selection). The tab
+ * bar's selection of tabs has its own. */
+function TreeSelectionBar() {
+  const kind = useMulti((s) => s.sel?.kind);
+  return kind === 'machine' || kind === 'workspace' ? <TreeSelection kind={kind} /> : null;
+}
+
+/** The bar of a selection of machines or workspaces, read again as they
+ * change under it (only while there is one). */
+function TreeSelection({ kind }: { kind: 'machine' | 'workspace' }) {
+  const sel = useMulti((s) => s.sel);
+  useStore((s) => s.machines);
+  useTerms((s) => s.machines);
+  const scope = kind === 'machine' ? MACHINES : WORKSPACES;
+  const ids = selectedIds(scope, sel);
+  if (ids.length < 2) return null;
+  const actionsOf: ActionBarItem[] =
+    kind === 'workspace'
+      ? workspaceBatch(ids)
+      : machinesMenu(ids).flatMap((e, i) =>
+          e === 'sep' || !e.run
+            ? []
+            : [
+                {
+                  id: `m${i}`,
+                  label: e.label,
+                  icon: (e.icon as ActionBarItem['icon']) ?? undefined,
+                  kind: 'text' as const,
+                  danger: e.danger,
+                  onPress: e.run,
+                },
+              ],
+        );
+  return (
+    <SelectionBar
+      className="sidebar-selection"
+      count={ids.length}
+      total={rowIds(scope).length}
+      onSelectAll={(all) => (all ? selectAllRows(scope) : clearMulti())}
+      onClear={clearMulti}
+      actions={actionsOf}
+    />
+  );
+}
+
+/** The actions on several workspaces: mute or unmute them, close them
+ * (asking when terminals or agents at work would end: no hold in a bar,
+ * whose buttons a keyboard presses as well). */
+function workspaceBatch(keys: string[]): ActionBarItem[] {
+  const targets = keys.map((k) => {
+    const [m, ws] = ofWsKey(k);
+    return { kind: 'workspace' as const, m, ws };
+  });
+  const muted = targets.every((r) => terms.layout(r.m)?.workspaces.find((w) => w.id === r.ws)?.muted);
+  const mute = muted ? 'workspace.unmute' : 'workspace.mute';
+  return [
+    {
+      id: 'mute',
+      kind: 'text',
+      label: commandLabel(mute, targets),
+      icon: muted ? Bell : BellOff,
+      onPress: () => runCommand(mute, targets),
+    },
+    {
+      id: 'close',
+      kind: 'text',
+      label: commandLabel('workspace.close', targets),
+      icon: X,
+      danger: true,
+      onPress: () => void actions.closeWorkspacesOf(keys),
+    },
+  ];
+}
 
 /** Collapsible plugin sections rendered at the bottom of the left sidebar
  * (`PluginDef.sidebar`). */
@@ -289,10 +415,6 @@ const SidebarPluginSections = memo(function SidebarPluginSections() {
     </div>
   );
 });
-
-/** The row a swipe through the left sidebar picked (swipe.ts), marked until
- * it is shown. */
-const useSidebarPick = () => useSwipe((s) => (s.target === 'workspace' && s.open ? s.ids[s.index] : undefined));
 
 /** The note a swipe through the left sidebar shows under the list
  * (swipe.ts), while the agent or workspace row picked is marked and
@@ -388,250 +510,16 @@ const SidebarResizer = memo(function SidebarResizer() {
     window.addEventListener('pointercancel', cancel);
   };
   return (
-    <div
-      className="sidebar-resizer"
-      role="separator"
-      aria-orientation="vertical"
-      title={t('sidebar.resize')}
-      onPointerDown={onPointerDown}
-      onDoubleClick={() => useStore.getState().setSidebarWidth(SIDEBAR_WIDTH.def)}
-    />
-  );
-});
-
-/** The Agents section's keys: ↑ ↓ Home End move between the agents (one
- * stop of the Tab key), Enter or Space shows the agent's pane. */
-function onInboxKey(e: React.KeyboardEvent<HTMLElement>) {
-  const rows = [...e.currentTarget.querySelectorAll<HTMLElement>(`.inbox-item${ROW}`)];
-  const at = rows.indexOf(e.target as HTMLElement);
-  if (at < 0 || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
-  const to = { ArrowDown: at + 1, ArrowUp: at - 1, Home: 0, End: rows.length - 1 }[e.key];
-  if (to === undefined) return;
-  e.preventDefault();
-  e.stopPropagation();
-  rows[Math.max(0, Math.min(rows.length - 1, to))].focus();
-}
-
-/** Context menu for an Inbox agent notification row: Open/Focus, Dismiss/Mark Read,
- * and Mute Pane (for placed panes when editable). */
-function inboxItemMenu(item: AttentionItem): MenuEntry[] {
-  const entries: MenuEntry[] = [
-    {
-      label: item.unopened ? t('sidebar.inbox.open') : t('sidebar.inbox.focus'),
-      icon: <ExternalLink />,
-      run: () => focusAttention(item),
-    },
-    {
-      label: item.status === 'done' ? t('sidebar.inbox.markRead') : t('sidebar.inbox.dismiss'),
-      icon: item.status === 'done' ? <Check /> : <X />,
-      run: () => dismissAttention(item),
-    },
-  ];
-  if (!item.unopened && !useStore.getState().viewOnly) {
-    const layout = terms.layout(item.m);
-    const loc = layout ? L.locate(layout, item.terminal) : null;
-    if (layout && loc) {
-      const ws = layout.workspaces[loc.workspace];
-      entries.push('sep', {
-        label: t('sidebar.inbox.mutePane'),
-        icon: <BellOff />,
-        run: () => actions.muteTab(item.m, ws.id, loc.tab, true),
-      });
-    }
-  }
-  return entries;
-}
-
-/** The menu of several agents selected together: each item says how many
- * it acts on (only the agents it applies to count). */
-function inboxItemsMenu(items: AttentionItem[]): MenuEntry[] {
-  const n = items.length;
-  const allDone = items.every((i) => i.status === 'done');
-  const entries: MenuEntry[] = [
-    { label: t('sidebar.inbox.openN', { n }), icon: <ExternalLink />, run: () => items.forEach(focusAttention) },
-    {
-      label: t(allDone ? 'sidebar.inbox.markReadN' : 'sidebar.inbox.dismissN', { n }),
-      icon: allDone ? <Check /> : <X />,
-      run: () => dismissAllAttentionItems(items),
-    },
-  ];
-  if (!useStore.getState().viewOnly) {
-    // The panes shown in a tab; a tab holding several of them is muted once.
-    const tabs = new Map<string, { m: string; ws: string; tab: number }>();
-    let panes = 0;
-    for (const item of items) {
-      if (item.unopened) continue;
-      const layout = terms.layout(item.m);
-      const loc = layout ? L.locate(layout, item.terminal) : null;
-      if (!layout || !loc) continue;
-      panes++;
-      tabs.set(`${item.m} ${loc.workspace} ${loc.tab}`, { m: item.m, ws: layout.workspaces[loc.workspace].id, tab: loc.tab });
-    }
-    if (panes)
-      entries.push('sep', {
-        label: t('sidebar.inbox.mutePanesN', { n: panes }),
-        icon: <BellOff />,
-        run: () => [...tabs.values()].forEach((x) => actions.muteTab(x.m, x.ws, x.tab, true)),
-      });
-  }
-  return entries;
-}
-
-const Inbox = memo(function Inbox() {
-  const order = useStore((s) => s.order);
-  const machines = useStore((s) => s.machines);
-  useDismissedVersion();
-  // Narrow signature selector so unrelated terminal updates skip re-rendering Inbox.
-  useTerms((s) =>
-    attentionList(s.machines, order, machines)
-      .map((i) => {
-        if (i.status === 'working') return `w:${i.m}:${i.terminal}`;
-        if (i.status !== 'blocked' && i.status !== 'done') return '';
-        const place = i.unopened ? '' : terminalPlace(i.m, i.terminal);
-        const dir = i.unopened
-          ? (i.unopened.directory ?? '')
-          : (paneDirectory(i.m, i.view ? { view: i.view } : { terminal: i.terminal }) ?? '');
-        return `${i.status}:${i.m}:${i.terminal}:${attentionName(i)}:${place}:${i.view ? '' : attentionTitle(i)}:${dir}`;
-      })
-      .join('\n'),
-  );
-  const attentionSig = () =>
-    attentionList()
-      .map((i) => `${i.m} ${i.terminal} ${i.status} ${attentionName(i)}`)
-      .join('\n');
-  useViewStatusOf(attentionSig);
-  // A plugin's pane's title follows its plugin's state too (a chat renamed).
-  useViewsOf(attentionSig);
-  const all = attentionList();
-  const items = all.filter((i) => i.status === 'blocked' || i.status === 'done');
-  const working = all.filter((i) => i.status === 'working').length;
-  const swipePick = useSidebarPick();
-  // Agents selected together (⌘/Ctrl- and Shift-click, Shift+arrows,
-  // ⌘/Ctrl+A): their menu and Delete act on all of them.
-  const idOf = (i: AttentionItem) => `${i.m} ${i.terminal}`;
-  const ids = useMemo(() => items.map(idOf), [items.map(idOf).join('\n')]); // eslint-disable-line react-hooks/exhaustive-deps
-  const itemsOf = (picked: string[]) => items.filter((i) => picked.includes(idOf(i)));
-  const sel = useSelection({ ids, onDelete: (picked) => dismissAllAttentionItems(itemsOf(picked)) });
-  const box = sel.listProps.ref;
-  useEffect(() => ensureTabStop(box.current, `.inbox-item${ROW}`));
-  return (
-    <div
-      ref={box}
-      className="inbox"
-      role="group"
-      aria-label={t('sidebar.agents')}
-      tabIndex={-1}
-      onMouseDown={sel.listProps.onMouseDown}
-      onKeyDown={(e) => {
-        sel.listProps.onKeyDown(e);
-        if (!e.defaultPrevented) onInboxKey(e);
-      }}
-      onFocus={(e) => {
-        const row = (e.target as HTMLElement).closest<HTMLElement>(ROW);
-        if (row && box.current) rove(box.current, row);
-      }}
-    >
-      <div className="section-title inbox-head">
-        <span className="inbox-head-label">
-          {t('sidebar.agents')}
-          <span className="muted">
-            {working > 0 && t('sidebar.working', { n: working })}
-            {items.length > 0 && t('sidebar.pending', { n: items.length })}
-          </span>
-        </span>
-        {items.length > 0 && (
-          <button
-            type="button"
-            className="ghost sm inbox-clear"
-            title={t('sidebar.inbox.clearAllTitle')}
-            aria-label={t('sidebar.inbox.clearAll')}
-            onMouseDown={keepFocus}
-            onClick={() => dismissAllAttentionItems(items)}
-          >
-            {t('sidebar.inbox.clearAll')}
-          </button>
-        )}
-      </div>
-      {items.length === 0 && <div className="muted small pad">{t('sidebar.noPending')}</div>}
-      {items.map((item) => {
-        const { m, terminal, status } = item;
-        // Where the agent is (workspace and tab, which a long machine name
-        // must not cut off), its terminal's title, its machine; the
-        // directory is in the tooltip. A plugin's pane (a chat) goes by its
-        // title, said once (attentionName).
-        const where = item.unopened
-          ? [machines[m]?.label].filter(Boolean).join(' · ')
-          : [terminalPlace(m, terminal), !item.view && attentionTitle(item), machines[m]?.label].filter(Boolean).join(' · ');
-        const dir = item.unopened ? item.unopened.directory : paneDirectory(m, item.view ? { view: item.view } : { terminal });
-        const dismissLabel = status === 'done' ? t('sidebar.inbox.markRead') : t('sidebar.inbox.dismiss');
-        return (
-          <div
-            key={`${m} ${terminal}`}
-            className={`inbox-item st-${status} ${sel.isSelected(idOf(item)) ? 'multi' : ''} ${swipePick === agentKey(m, terminal) ? 'swipe-pick' : ''}`}
-            role="button"
-            aria-pressed={sel.isSelected(idOf(item)) || undefined}
-            tabIndex={-1}
-            data-nav={`${m} ${terminal}`}
-            data-sel-id={idOf(item)}
-            // A swipe over the sidebar goes through these rows too (swipe.ts).
-            data-m={m}
-            data-pane={terminal}
-            onMouseDown={selectPress}
-            onKeyDown={(e) => {
-              if ((e.target as HTMLElement).closest('button')) return;
-              if (isMenuKey(e)) {
-                e.preventDefault();
-                e.stopPropagation();
-                openRowMenu(e.currentTarget);
-                return;
-              }
-              if (e.key !== 'Enter' && e.key !== ' ') return;
-              e.preventDefault();
-              focusAttention(item);
-            }}
-            // On one of several selected: the menu of them all.
-            onContextMenu={(e) => {
-              const picked = sel.menu(idOf(item));
-              openMenu(e, picked.length > 1 ? inboxItemsMenu(itemsOf(picked)) : inboxItemMenu(item));
-            }}
-            title={[where, shortPath(dir, machines[m]?.info?.home)].filter(Boolean).join('\n')}
-            // A click shows the agent; with ⌘/Ctrl or Shift it selects instead.
-            onClick={(e) => {
-              if (!sel.click(e, idOf(item))) focusAttention(item);
-            }}
-          >
-            <StatusDot status={status} />
-            <div className="inbox-text">
-              <div className="inbox-title">
-                {attentionName(item)} · {statusLabel(status)}
-              </div>
-              <div className="muted small ellipsis">{where}</div>
-            </div>
-            <button
-              type="button"
-              className="icon sm inbox-dismiss"
-              tabIndex={-1}
-              title={dismissLabel}
-              aria-label={dismissLabel}
-              onMouseDown={(e) => {
-                e.stopPropagation();
-                keepFocus(e);
-              }}
-              onKeyDown={(e) => e.stopPropagation()}
-              // The × of one of several selected dismisses them all.
-              onClick={(e) => {
-                e.stopPropagation();
-                const picked = sel.targets(idOf(item));
-                if (picked.length > 1) dismissAllAttentionItems(itemsOf(picked));
-                else dismissAttention(item);
-              }}
-            >
-              <X aria-hidden />
-            </button>
-          </div>
-        );
-      })}
-    </div>
+    <Tooltip content={t('sidebar.resize')} placement="right">
+      <div
+        className="sidebar-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={t('sidebar.resizeLabel')}
+        onPointerDown={onPointerDown}
+        onDoubleClick={() => useStore.getState().setSidebarWidth(SIDEBAR_WIDTH.def)}
+      />
+    </Tooltip>
   );
 });
 
@@ -667,7 +555,7 @@ const WorkspaceItem = memo(function WorkspaceItem({
   // Named after a plugin's pane's directory, which follows its plugin's state.
   useViewsOf(() => workspaceTitle(m.id, w));
   const indicators = useWorkspaceIndicators(m.id, w.id);
-  // The row stays quiet: the tab count and plugin indicators are in the tooltip.
+  // What its name's tooltip says, with how to rename, move and select it.
   const about = [
     name,
     w.cwd && shortPath(w.cwd, m.info?.home),
@@ -687,7 +575,8 @@ const WorkspaceItem = memo(function WorkspaceItem({
       onMouseDown={selectPress}
       // A click shows it; with ⌘/Ctrl or Shift it selects instead.
       onClick={(e) => {
-        if (editing || clickRow(e, WORKSPACES, wsKey(m.id, w.id), shownWorkspace(m.id))) return;
+        if (editing || (e.target as HTMLElement).closest('button')) return;
+        if (clickRow(e, WORKSPACES, wsKey(m.id, w.id), shownWorkspace(m.id))) return;
         actions.selectWorkspace(m.id, w.id);
       }}
       onDoubleClick={(e) =>
@@ -708,8 +597,10 @@ const WorkspaceItem = memo(function WorkspaceItem({
         if (block && mine!.length !== block.length) return;
         startWorkspaceDrag(e, { m: m.id, ws: w.id, label: name, block: mine?.map(([, id]) => id) });
       }}
-      onContextMenu={(e) => !editing && openMenu(e, workspaceMenuFor(m.id, w.id))}
-      title={viewOnly ? about : t('sidebar.workspaceHint', { label: about })}
+      onContextMenu={(e) => {
+        e.stopPropagation();
+        if (!editing) openMenu(e, workspaceMenuFor(m.id, w.id));
+      }}
       data-ws-id={w.id}
       data-m={m.id}
       data-nav={`w:${m.id}:${w.id}`}
@@ -727,7 +618,12 @@ const WorkspaceItem = memo(function WorkspaceItem({
           }}
         />
       ) : (
-        <span className="ellipsis ws-name">{name}</span>
+        // The row stays quiet: its folder, the tab count and plugin
+        // indicators are in its name's tooltip (under the pointer only:
+        // the arrows going through the rows show none).
+        <Tooltip content={tip([about, !viewOnly && t('sidebar.workspaceGestures')])} placement="right">
+          <span className="ellipsis ws-name">{name}</span>
+        </Tooltip>
       )}
       {indicators.map((ind, i) => {
         const Icon = ind.icon;
@@ -740,23 +636,81 @@ const WorkspaceItem = memo(function WorkspaceItem({
         </span>
       )}
       {!viewOnly && !editing && (
-        <button
-          className="icon row-action"
-          title={t('sidebar.workspaceActions')}
-          aria-label={t('sidebar.workspaceActions')}
-          tabIndex={-1}
-          onClick={(e) => {
-            e.stopPropagation();
-            const r = e.currentTarget.getBoundingClientRect();
-            openMenu({ clientX: r.left, clientY: r.bottom, preventDefault() {}, stopPropagation() {} }, workspaceMenuFor(m.id, w.id));
-          }}
-        >
-          <Ellipsis />
-        </button>
+        <IconButtonSize.Provider value="sm">
+          <IconButton
+            icon={Ellipsis}
+            label={t('sidebar.workspaceActions')}
+            hasPopup="menu"
+            tabIndex={-1}
+            data-row-action=""
+            onPress={(e) => {
+              e.stopPropagation();
+              menuUnder(e.currentTarget, workspaceMenuFor(m.id, w.id));
+            }}
+          />
+        </IconButtonSize.Provider>
       )}
     </div>
   );
 });
+
+/** A machine's state while it is not connected (or its terminal service
+ * failed): what it is doing or why it stopped, and what can be done, in a
+ * bar that never wraps (its last actions fold into "⋯"). A deploy under way
+ * says its step itself, in a block that spans the row with Stop at the end
+ * of its first line, in place of the state's line. A long reason is cut to
+ * two lines; its card holds it whole. */
+function MachineStatus({ m, viewOnly }: { m: MachineState; viewOnly: boolean }) {
+  const sshLogin = useStore((s) => s.sshLogin);
+  const deploying = !!useTask(deployTaskId(m.id));
+  const signIn = m.status === 'auth_required' && m.kind === 'ssh';
+  const stopped = isMachineStoppedOrFailed(m);
+  const attempting = isMachineAttempting(m);
+  const items: ActionBarItem[] = [];
+  const add = (id: string, label: string, icon: ActionBarItem['icon'], onPress: () => void, priority = 0) =>
+    items.push({ id, label, icon, kind: 'text', priority, onPress });
+  if (m.status === 'disabled' && !viewOnly)
+    add('enable', t('menu.enableMachine'), Power, () => void actions.setMachineEnabled(m.id, true), 3);
+  if (signIn && sshLogin && ((attempting && !viewOnly) || stopped))
+    add('signin', t('sidebar.authenticate'), KeyRound, () => useStore.getState().openAuth?.(m.id), 3);
+  if (!viewOnly && stopped) add('retry', t('sidebar.retry'), RotateCw, () => conn.retry(m.id), 2);
+  if (!viewOnly && attempting && !deploying) add('stop', t('sidebar.stop'), Square, () => conn.stop(m.id), 2);
+  if (!viewOnly && stopped) add('disable', t('sidebar.disable'), PowerOff, () => void actions.setMachineEnabled(m.id, false), 1);
+  if (stopped && m.error) add('copy', t('sidebar.copyError'), Copy, () => void copyWithFeedback(m.error!), 0);
+  return (
+    <div className={`machine-status ms-${m.status}`}>
+      {!deploying && <div className="ellipsis">{machineStatusLabel(m)}</div>}
+      <DeployProgress
+        m={m.id}
+        action={
+          !viewOnly &&
+          attempting && (
+            <IconButtonSize.Provider value="sm">
+              <IconButton icon={Square} label={t('sidebar.stop')} data-deploy-stop="" onPress={() => conn.stop(m.id)} />
+            </IconButtonSize.Provider>
+          )
+        }
+      />
+      {m.status === 'error' && m.retrying && <div className="small">{t('machine.retrying')}</div>}
+      {m.code && <div className="small">{machineCodeText(m.code)}</div>}
+      {m.failure && <div className="small">{failureText(m.failure)}</div>}
+      {m.error && (
+        <HoverCard
+          label={t('sidebar.errorCard')}
+          title={t('sidebar.errorCard')}
+          placement="end top"
+          content={<pre className="sidebar-error-full">{m.error}</pre>}
+        >
+          <button type="button" className="machine-error small ellipsis2" data-machine-error="">
+            {m.error}
+          </button>
+        </HoverCard>
+      )}
+      {signIn && !sshLogin && <div className="small">{t('sidebar.signInElsewhere')}</div>}
+      {items.length > 0 && <ActionBar className="machine-status-actions" label={t('sidebar.machineStatusActions')} items={items} />}
+    </div>
+  );
+}
 
 const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
   // Disabled machines start folded: their body only holds the Enable button
@@ -775,7 +729,6 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
   const setOpen = (v: boolean | ((prev: boolean) => boolean)) => setFold(typeof v === 'function' ? v(open) : v);
   const selM = useStore((s) => s.machineId);
   const viewOnly = useStore((s) => s.viewOnly);
-  const sshLogin = useStore((s) => s.sshLogin);
   const renaming = useStore((s) => (s.renaming?.kind === 'workspace' && s.renaming.m === m.id ? s.renaming.id : undefined));
   const renamingMachine = useStore((s) => s.renaming?.kind === 'machine' && s.renaming.m === m.id);
   const setRenaming = useStore((s) => s.setRenaming);
@@ -801,6 +754,12 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
       selM ? `.ws-item.selected[data-m="${CSS.escape(selM)}"]` : '.ws-item.selected',
     ),
   );
+  const core = m.hc?.kind
+    ? t('sidebar.coreLine', {
+        core: t(m.hc.kind === 'internal' ? 'core.kind.internal' : 'core.kind.herdrCore'),
+        version: coreVersion(m.hc.version),
+      }).trim()
+    : '';
   return (
     <div className="machine" data-machine={m.id} ref={box}>
       <div
@@ -833,22 +792,13 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
           setOpen((o) => !o);
           actions.startRename('machine', m.id, m.id);
         }}
-        onContextMenu={(e) => !renamingMachine && openMenu(e, machineMenuFor(m.id))}
-        title={[
-          viewOnly ? m.label : t('sidebar.machineHint', { label: m.label }),
-          machineProblem(m) || m.platform,
-          m.hc?.kind
-            ? t('sidebar.coreLine', {
-                core: t(m.hc.kind === 'internal' ? 'core.kind.internal' : 'core.kind.herdrCore'),
-                version: coreVersion(m.hc.version),
-              }).trim()
-            : '',
-        ]
-          .filter(Boolean)
-          .join('\n')}
+        onContextMenu={(e) => {
+          e.stopPropagation();
+          if (!renamingMachine) openMenu(e, machineMenuFor(m.id));
+        }}
       >
         <span className="caret">{open ? <ChevronDown /> : <ChevronRight />}</span>
-        <span className={`mstatus ms-${m.status}`} title={machineStatusLabel(m)} />
+        <span className={`mstatus ms-${m.status}`} aria-hidden />
         {renamingMachine ? (
           <InlineRename
             value={m.label}
@@ -858,76 +808,60 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
             }}
           />
         ) : (
-          <span className="machine-label ellipsis">{m.label}</span>
+          <Tooltip
+            content={tip([
+              `${m.label} · ${machineStatusLabel(m)}`,
+              machineProblem(m) || m.platform,
+              core,
+              !viewOnly && t('sidebar.machineGestures'),
+            ])}
+            placement="right"
+          >
+            <span className="machine-label ellipsis">{m.label}</span>
+          </Tooltip>
         )}
         {!viewOnly && (
-          <button
-            className="icon row-action"
-            title={t('sidebar.machineActions')}
-            aria-label={t('sidebar.machineActions')}
-            tabIndex={-1}
-            onClick={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              openMenu(
-                { clientX: r.left, clientY: r.bottom, preventDefault() {}, stopPropagation: () => e.stopPropagation() },
-                machineMenuFor(m.id),
-              );
-            }}
-          >
-            <Ellipsis />
-          </button>
+          <IconButtonSize.Provider value="sm">
+            <IconButton
+              icon={Ellipsis}
+              label={t('sidebar.machineActions')}
+              hasPopup="menu"
+              tabIndex={-1}
+              data-row-action=""
+              onPress={(e) => {
+                const button = e.currentTarget;
+                menuUnder(button, machineMenuFor(m.id), () => e.stopPropagation());
+              }}
+            />
+          </IconButtonSize.Provider>
         )}
       </div>
       {open && (
         <div className="machine-body" data-m={m.id}>
-          {m.status !== 'ready' && (
-            <div className={`machine-status ms-${m.status}`}>
-              {machineStatusLabel(m)}
-              {m.status === 'connecting' && m.deploy && <DeployProgress deploy={m.deploy} />}
-              {m.status === 'error' && m.retrying && <div className="small">{t('machine.retrying')}</div>}
-              {m.code && <div className="small">{machineCodeText(m.code)}</div>}
-              {m.failure && <div className="small">{failureText(m.failure)}</div>}
-              {m.error && (
-                <div className="small ellipsis2" title={m.error}>
-                  {m.error}
-                </div>
-              )}
-              {m.status === 'disabled' && !viewOnly && (
-                <div className="row">
-                  <button onClick={() => void actions.setMachineEnabled(m.id, true)}>{t('menu.enableMachine')}</button>
-                </div>
-              )}
-              {m.status === 'auth_required' && m.kind === 'ssh' && !sshLogin && <div className="small">{t('sidebar.signInElsewhere')}</div>}
-              {((isMachineAttempting(m) && !viewOnly) ||
-                (isMachineStoppedOrFailed(m) &&
-                  (!viewOnly || Boolean(m.error) || (m.status === 'auth_required' && m.kind === 'ssh' && sshLogin)))) && (
-                <div className="row">
-                  {m.status === 'auth_required' && m.kind === 'ssh' && sshLogin && (
-                    <button onClick={() => useStore.getState().openAuth?.(m.id)}>{t('sidebar.authenticate')}</button>
-                  )}
-                  {!viewOnly && isMachineStoppedOrFailed(m) && <button onClick={() => conn.retry(m.id)}>{t('sidebar.retry')}</button>}
-                  {!viewOnly && isMachineAttempting(m) && <button onClick={() => conn.stop(m.id)}>{t('sidebar.stop')}</button>}
-                  {!viewOnly && isMachineStoppedOrFailed(m) && (
-                    <button onClick={() => void actions.setMachineEnabled(m.id, false)}>{t('sidebar.disable')}</button>
-                  )}
-                  {isMachineStoppedOrFailed(m) && m.error && (
-                    <button onClick={() => void copyWithFeedback(m.error!)}>{t('sidebar.copyError')}</button>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
+          {m.status !== 'ready' && <MachineStatus m={m} viewOnly={viewOnly} />}
           {m.status === 'ready' && backend?.phase === 'error' && (
-            <div className="machine-status ms-notice" title={backend.code}>
-              {backendText(backend.code)}
-              {!viewOnly && (
-                <div className="row">
-                  <button disabled={busy} onClick={() => void actions.terminalCore(m.id, 'start')}>
-                    {t('menu.startCore')}
-                  </button>
-                </div>
-              )}
-            </div>
+            <Tooltip content={backend.code}>
+              <div className="machine-status ms-notice">
+                {backendText(backend.code)}
+                {!viewOnly && (
+                  <ActionBar
+                    className="machine-status-actions"
+                    label={t('sidebar.machineStatusActions')}
+                    items={[
+                      {
+                        id: 'start',
+                        kind: 'text',
+                        label: t('menu.startCore'),
+                        icon: Play,
+                        priority: 1,
+                        disabledReason: busy ? { text: t('menu.disabled.coreBusy') } : undefined,
+                        onPress: () => void actions.terminalCore(m.id, 'start'),
+                      },
+                    ]}
+                  />
+                )}
+              </div>
+            </Tooltip>
           )}
           {m.status === 'ready' && !followed && (
             <div
@@ -960,22 +894,6 @@ const MachineItem = memo(function MachineItem({ m }: { m: MachineState }) {
               setRenaming={setRenaming}
             />
           ))}
-          {layout && !viewOnly && (
-            <div
-              className="ws-item add"
-              role="treeitem"
-              aria-level={2}
-              tabIndex={-1}
-              data-nav={`new:${m.id}`}
-              data-nav-parent={`m:${m.id}`}
-              onMouseDown={keepFocus}
-              title={t('sidebar.newWorkspaceOn', { machine: m.label })}
-              onClick={() => void actions.newWorkspace(m.id)}
-            >
-              <FolderPlus />
-              {t('command.workspace.new')}
-            </div>
-          )}
         </div>
       )}
     </div>

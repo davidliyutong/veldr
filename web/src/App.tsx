@@ -1,12 +1,15 @@
-import { lazy, memo, Suspense, useEffect, useState } from 'react';
-import { Check, CircleAlert, TriangleAlert, X } from 'lucide-react';
-import { pauseToasts, resumeToasts, useStore, type Toast } from './state/store';
+import { lazy, memo, Suspense, useEffect, useRef, useState } from 'react';
+import { Check } from 'lucide-react';
+import { useStore } from './state/store';
 import { terms, useTerms } from './state/terms';
 import { rememberFollowed } from './state/followed';
 import { conn } from './lib/conn';
 import { Sidebar } from './components/Sidebar';
 import { Workspace } from './components/Workspace';
-import { ContextMenu } from './components/ContextMenu';
+import { ContextMenu } from './ui/Menu';
+import { Notifications } from './components/Notifications';
+import { ChordHints } from './components/ChordHints';
+import { KeyHints } from './components/KeyHints';
 import { useDialog } from './dialog';
 import { initDesktop } from './desktop';
 import { warnOnUnload } from './unsaved';
@@ -17,7 +20,6 @@ import { applySettings, loadSettings, useSettings } from './settings';
 import { canOperate, loadCapabilities, notifyAccessChanged } from './access';
 import './components/remote/remoteRegister';
 import './components/settings/MachineDiff';
-import { RemoteDisconnectBanner } from './components/hubs';
 import { onUiEvent, startUiChannel } from './lib/uiChannel';
 import { followSettingsFile } from './settingsFile';
 import { applyKeybindings, loadKeybindings, useKeys } from './keybindings';
@@ -41,6 +43,7 @@ import {
   useViewsOf,
 } from './plugins/registry';
 import { RightBar } from './components/RightBar';
+import { appGrid, Dock } from './components/Dock';
 import { PanelSwitcher } from './components/PanelSwitcher';
 import { PluginBoundary } from './components/PluginBoundary';
 import { openMenu, type MenuEntry } from './contextMenu';
@@ -48,7 +51,14 @@ import './commands';
 import { actions, followShown } from './actions';
 import { initMainWindowSync } from './detachedWindow';
 import { copyWithFeedback } from './ui/toast';
+import { ActionBar, PINNED, type ActionBarItem } from './ui/ActionBar';
+import { Popover, usePopoverTrigger } from './ui/Popover';
+import { Truncate } from './ui/Truncate';
+import { NotificationHistoryButton } from './ui/NotificationHistory';
+import { duration, since } from './ui/time';
+import { useRegion } from './ui/useRegion';
 import { followSwipe } from './swipe';
+import { followPinch } from './zoom';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from './bootstrap';
 
 // Lazy-loaded overlays and optional layers: none is visible on initial paint,
@@ -96,11 +106,23 @@ export function App() {
   const sidebarOpen = useStore((s) => s.sidebarOpen);
   const sidebarWidth = useStore((s) => s.sidebarWidth);
   const connected = useStore((s) => s.connected);
-  const toasts = useStore((s) => s.toasts);
   const panels = usePanels();
   const panel = useStore((s) => s.panel);
   const panelWidth = useStore((s) => s.panelWidth);
   const panelShown = panels.some((p) => p.id === panel);
+  // The dock under the panes, only while it shows a panel.
+  const dock = useStore((s) => s.dock);
+  const dockHeight = useStore((s) => s.dockHeight);
+  const dockMaximized = useStore((s) => s.dockMaximized);
+  const dockShown = panels.some((p) => p.id === dock);
+  const grid = appGrid({
+    sidebarOpen,
+    sidebarWidth,
+    panelShown,
+    panelWidth,
+    rail: panels.length > 0,
+    dock: dockShown ? { height: dockHeight, maximized: dockMaximized } : undefined,
+  });
   const paletteOpen = useStore((s) => !!s.palette);
   const addMachineOpen = useStore((s) => s.addMachine);
   const authOpen = useStore((s) => !!s.auth);
@@ -175,6 +197,8 @@ export function App() {
       onCloseFailed: (dm, terminals) => actions.reportUnended(dm, terminals),
     });
     const offSwipe = followSwipe();
+    // A pinch zooms the pane under it, never the window (zoom.ts).
+    const offPinch = followPinch();
     void activateByEvent('onStartupFinished');
     const off = onChordChange(setChord);
     // The page's keys (keymap.ts installPageKeys): outside terminals, which
@@ -192,6 +216,7 @@ export function App() {
       offFolders();
       offWindows();
       offSwipe();
+      offPinch();
       offUiChannel();
       offUiSettings();
       offUiKeys();
@@ -200,24 +225,14 @@ export function App() {
   }, []);
 
   return (
-    <div
-      className={`app ${sidebarOpen ? '' : 'no-sidebar'}`}
-      style={
-        {
-          '--sidebar-w': `${sidebarWidth}px`,
-          '--panel-w': panelShown ? `${panelWidth}px` : '0px',
-          '--panel-px': `${panelWidth}px`,
-          '--rail-w': panels.length ? 'var(--ds-size-rail)' : '0px',
-        } as React.CSSProperties
-      }
-    >
+    <div className={grid.className} style={grid.style}>
       {sidebarOpen && <Sidebar />}
       {/* On a narrow screen the sidebar lies over the panes: a press beside it closes it. */}
       {sidebarOpen && <div className="sidebar-backdrop" data-float="" onClick={() => actions.toggleSidebar()} />}
       <Workspace />
       <RightBar />
+      <Dock />
       <PanelSwitcher />
-      <RemoteDisconnectBanner />
       <StatusBar connected={connected} chord={chord} />
       <PluginOverlays />
       {paletteOpen && (
@@ -241,69 +256,10 @@ export function App() {
         </Suspense>
       )}
       <ContextMenu />
-      <ToastList toasts={toasts} />
+      <Notifications />
+      <ChordHints />
+      <KeyHints />
     </div>
-  );
-}
-
-function dismissToast(id: number) {
-  useStore.setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) }));
-}
-
-function renderToast(toast: Toast) {
-  return (
-    <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'} data-float="edge">
-      {toast.kind === 'error' && <CircleAlert />}
-      {toast.kind === 'warning' && <TriangleAlert />}
-      <span className="toast-msg">{toast.msg}</span>
-      {toast.action && (
-        <button
-          type="button"
-          className="sm"
-          onClick={() => {
-            toast.action!.run();
-            dismissToast(toast.id);
-          }}
-        >
-          {toast.action.label}
-        </button>
-      )}
-      <button
-        type="button"
-        className="icon sm toast-close"
-        aria-label={t('toast.dismiss')}
-        title={t('toast.dismiss')}
-        onClick={() => dismissToast(toast.id)}
-      >
-        <X aria-hidden />
-      </button>
-    </div>
-  );
-}
-
-/** The toasts wait while the pointer or the keyboard is on them. */
-const HOLD_TOASTS = {
-  onMouseEnter: pauseToasts,
-  onMouseLeave: resumeToasts,
-  onFocus: pauseToasts,
-  onBlur: resumeToasts,
-};
-
-/** Renders active right and bottom-left toasts, every one with an explicit close button. */
-export function ToastList({ toasts }: { toasts: Toast[] }) {
-  const right = toasts.filter((toast) => toast.position !== 'bottom-left');
-  const left = toasts.filter((toast) => toast.position === 'bottom-left');
-  return (
-    <>
-      <div className="toasts" {...HOLD_TOASTS}>
-        {right.map(renderToast)}
-      </div>
-      {left.length > 0 && (
-        <div className="toasts toasts-left" {...HOLD_TOASTS}>
-          {left.map(renderToast)}
-        </div>
-      )}
-    </>
   );
 }
 
@@ -312,6 +268,7 @@ const BUILTIN_STATUS_WIDGETS = [
   { id: 'app.pane', title: 'statusbar.widget.pane' },
   { id: 'app.keyboardShortcuts', title: 'command.app.keyboardShortcuts' },
   { id: 'app.commandPalette', title: 'command.app.commandPalette' },
+  { id: 'app.notifications', title: 'statusbar.widget.notifications' },
 ] as const;
 
 export const StatusBar = memo(function StatusBar({ connected, chord }: { connected: boolean; chord: boolean }) {
@@ -347,6 +304,9 @@ export const StatusBar = memo(function StatusBar({ connected, chord }: { connect
     for (const id of s.order) if (s.machines[id]?.status === 'ready') ready++;
     return `${ready}/${s.order.length}`;
   });
+  // The last region of F6's before the notification area (ui/useRegion.ts).
+  const footer = useRef<HTMLElement>(null);
+  const region = useRegion(footer, { label: t('region.statusBar'), role: 'contentinfo' });
 
   const pluginWidgets: StatusWidgetDef[] = plugins.flatMap((p) => (p.statusItems ?? []).filter(isStatusWidget));
   const allWidgets = [
@@ -395,15 +355,90 @@ export const StatusBar = memo(function StatusBar({ connected, chord }: { connect
     openMenu(ev, entries);
   };
 
+  // The items at the right, each with its priority: what does not fit
+  // folds into the "⋯" at the far right, the lowest first (the kit's
+  // ActionBar); a pending chord never folds.
+  const items: ActionBarItem[] = [];
+  for (const p of plugins) {
+    (p.statusItems ?? []).forEach((entry, i) => {
+      if (isStatusWidget(entry)) {
+        if (hidden.has(entry.id)) return;
+        const Item = entry.component;
+        items.push({
+          id: `${p.id}:${entry.id}`,
+          kind: 'custom',
+          label: t(entry.title),
+          priority: entry.priority ?? STATUS_PRIORITY,
+          render: () => (
+            <span className="status-widget" data-status-widget={entry.id}>
+              <PluginBoundary plugin={t(p.title)} pluginId={p.id} compact>
+                <Item />
+              </PluginBoundary>
+            </span>
+          ),
+        });
+        return;
+      }
+      // Plain components (dialogs, overlays) stay mounted, folded or not.
+      const Item = entry;
+      items.push({
+        id: `${p.id}:${i}`,
+        kind: 'custom',
+        label: t(p.title),
+        priority: STATUS_PRIORITY,
+        render: () => (
+          <PluginBoundary plugin={t(p.title)} pluginId={p.id} compact>
+            <Item />
+          </PluginBoundary>
+        ),
+      });
+    });
+  }
+  if (chord) {
+    items.push({
+      id: 'app.chord',
+      kind: 'custom',
+      label: pendingChord(),
+      priority: PINNED,
+      render: () => <span className="prefix-badge">{pendingChord()}</span>,
+    });
+  }
+  for (const [widgetId, command] of [
+    ['app.keyboardShortcuts', 'app.keyboardShortcuts'],
+    ['app.commandPalette', 'app.commandPalette'],
+  ] as const) {
+    if (hidden.has(widgetId)) continue;
+    items.push({
+      id: widgetId,
+      kind: 'custom',
+      label: commandLabel(command),
+      priority: COMMAND_PRIORITY,
+      render: () => <StatusCommand widgetId={widgetId} command={command} />,
+    });
+  }
+  // What the notification area said and is gone (ui/notifyHistory.ts),
+  // at the far end, staying while the others fold.
+  if (!hidden.has('app.notifications')) {
+    items.push({
+      id: 'app.notifications',
+      kind: 'custom',
+      label: t('statusbar.widget.notifications'),
+      priority: NOTIFICATIONS_PRIORITY,
+      render: () => <NotificationHistoryButton className="status-command" data-status-widget="app.notifications" />,
+    });
+  }
+
   return (
     <footer
+      ref={footer}
+      {...region}
       className="statusbar"
       onContextMenu={(e) => {
         const hit = (e.target as HTMLElement).closest<HTMLElement>('[data-status-widget]')?.dataset.statusWidget;
         openWidgetMenu(e, hit);
       }}
     >
-      <span className={`conn ${connected ? 'on' : 'off'}`}>{connected ? t('app.connected') : t('app.reconnecting')}</span>
+      <ConnectionStatus connected={connected} />
       {viewOnly && <span className="prefix-badge ro">{t('app.viewOnly')}</span>}
       {!hidden.has('app.machines') && (
         <button
@@ -419,18 +454,92 @@ export const StatusBar = memo(function StatusBar({ connected, chord }: { connect
         </button>
       )}
       {!hidden.has('app.pane') && about && machine && (
-        <span className="ellipsis" data-status-widget="app.pane">
-          {machine.label} · {about.title} · {shortPath(about.path, machine.info?.home) || '~'}
-        </span>
+        <PaneAbout text={`${machine.label} · ${about.title} · ${shortPath(about.path, machine.info?.home) || '~'}`} />
       )}
-      <span className="spacer" />
-      <PluginStatusItems hidden={hidden} />
-      {chord && <span className="prefix-badge">{pendingChord()}</span>}
-      {!hidden.has('app.keyboardShortcuts') && <StatusCommand widgetId="app.keyboardShortcuts" command="app.keyboardShortcuts" />}
-      {!hidden.has('app.commandPalette') && <StatusCommand widgetId="app.commandPalette" command="app.commandPalette" />}
+      <ActionBar className="statusbar-items" label={t('region.statusBar')} items={items} moreLabel={t('statusbar.more')} />
     </footer>
   );
 });
+
+/** Priorities of the status bar's items (higher stays longer): a plugin's
+ * item unless it says otherwise (StatusWidgetDef.priority), the commands,
+ * which their keys and the menus reach as well, and the notification
+ * history, which nothing else reaches and whose count says a failure went
+ * by unseen. */
+const STATUS_PRIORITY = 20;
+const COMMAND_PRIORITY = 10;
+const NOTIFICATIONS_PRIORITY = 60;
+
+/** The focused pane's machine, title and directory: what gives way first
+ * to a narrow window, cut with an ellipsis and whole in its hint (its menu
+ * copies the path, saying so). */
+function PaneAbout({ text }: { text: string }) {
+  return (
+    <span className="statusbar-pane" data-status-widget="app.pane">
+      <Truncate text={text} />
+    </span>
+  );
+}
+
+/** The connection to the hub: its state, a press shows why it was lost and
+ * Retry, which tries again at once rather than at the next attempt. */
+function ConnectionStatus({ connected }: { connected: boolean }) {
+  const pop = usePopoverTrigger<HTMLButtonElement>();
+  // While it shows disconnected, the next attempt's time counts down.
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (!pop.open || connected) return;
+    const id = setInterval(() => tick((n) => n + 1), 1000);
+    return () => clearInterval(id);
+  }, [pop.open, connected]);
+  const lost = conn.lastClose;
+  const next = conn.nextAttempt;
+  return (
+    <>
+      <button type="button" {...pop.triggerProps} className={`conn ${connected ? 'on' : 'off'}`} data-status-conn="">
+        {connected ? t('app.connected') : t('app.reconnecting')}
+      </button>
+      <Popover {...pop.popoverProps} placement="top start" label={t('statusbar.connection')} className="statusbar-conn-card">
+        <div className="statusbar-conn-title">{t('statusbar.connection')}</div>
+        <p>{t(connected ? 'statusbar.connection.on' : 'statusbar.connection.off')}</p>
+        {lost && (
+          <p className="muted" data-conn-reason="">
+            {t(connected ? 'statusbar.connection.lastLost' : 'statusbar.connection.lost', {
+              ago: since(lost.at),
+              reason: closeReason(lost.code),
+            })}
+          </p>
+        )}
+        {!connected && next !== undefined && (
+          <p className="muted">{t('statusbar.connection.next', { in: duration(Math.max(0, next - Date.now())) })}</p>
+        )}
+        {!connected && (
+          <div className="statusbar-conn-actions">
+            <button
+              type="button"
+              className="sm primary"
+              data-action="retry"
+              onClick={() => {
+                conn.reconnectNow();
+                pop.setOpen(false);
+              }}
+            >
+              {t('ui.retry')}
+            </button>
+          </div>
+        )}
+      </Popover>
+    </>
+  );
+}
+
+/** Why the event channel closed, by its close code: the hub stopping or
+ * restarting, failing, or the connection lost on the way. */
+function closeReason(code: number): string {
+  if (code === 1001 || code === 1012) return t('statusbar.connection.reason.restart');
+  if (code === 1011) return t('statusbar.connection.reason.error');
+  return t('statusbar.connection.reason.lost');
+}
 
 /** A command the status bar offers: its name, and its key when it has one. */
 function StatusCommand({ widgetId, command }: { widgetId: string; command: string }) {
@@ -440,37 +549,5 @@ function StatusCommand({ widgetId, command }: { widgetId: string; command: strin
       {commandLabel(command)}
       {key && <kbd>{key}</kbd>}
     </button>
-  );
-}
-
-/** The status bar's items of the plugins that are on, each in an error
- * boundary of its own. Toggleable widgets (StatusWidgetDef) are skipped while
- * hidden; plain components (dialogs, overlays) always stay mounted. */
-function PluginStatusItems({ hidden }: { hidden: ReadonlySet<string> }) {
-  const plugins = useActivePlugins();
-  return (
-    <>
-      {plugins.flatMap((p) =>
-        (p.statusItems ?? []).map((entry, i) => {
-          if (isStatusWidget(entry)) {
-            if (hidden.has(entry.id)) return null;
-            const Item = entry.component;
-            return (
-              <span key={`${p.id}:${entry.id}`} className="status-widget" data-status-widget={entry.id}>
-                <PluginBoundary plugin={t(p.title)} pluginId={p.id} compact>
-                  <Item />
-                </PluginBoundary>
-              </span>
-            );
-          }
-          const Item = entry;
-          return (
-            <PluginBoundary key={`${p.id}:${i}`} plugin={t(p.title)} pluginId={p.id} compact>
-              <Item />
-            </PluginBoundary>
-          );
-        }),
-      )}
-    </>
   );
 }

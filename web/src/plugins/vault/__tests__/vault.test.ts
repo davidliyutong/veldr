@@ -140,6 +140,10 @@ describe('vault', () => {
     vi.unstubAllGlobals();
   });
 
+  /** A variable's row of the kit's list. */
+  const row = (name: string) => host.querySelector<HTMLElement>(`[role="row"][data-sel-id="${name}"]`)!;
+  const off = (el: Element | null) => el?.getAttribute('aria-disabled') === 'true';
+
   const unlock = async (passphrase = PASS) => {
     const field = host.querySelector<HTMLInputElement>(`.vault-gate input[aria-label="${t('vault.passphrase')}"]`)!;
     await act(async () => type(field, passphrase));
@@ -157,14 +161,15 @@ describe('vault', () => {
     expect(host.querySelector('.vault-access[data-access="all"]')).not.toBeNull();
     expect(host.querySelector('.vault-access[data-access="ask"]')).not.toBeNull();
     // Without a session nothing can be revealed, edited or added.
-    expect(host.querySelector<HTMLButtonElement>('[data-action="reveal"]')!.disabled).toBe(true);
-    expect(host.querySelector<HTMLButtonElement>('[data-action="edit"]')!.disabled).toBe(true);
+    expect(off(host.querySelector('[data-action="reveal"]'))).toBe(true);
+    expect(off(host.querySelector('[data-action="edit"]'))).toBe(true);
+    expect(off(host.querySelector(`button[aria-label="${t('vault.add')}"]`))).toBe(true);
     await unlock('wrong one');
     expect(host.querySelector('.vault-gate .callout.error')?.textContent).toBe(t('vault.error.wrong_passphrase'));
     await unlock();
     expect(useVault.getState().session).toBe(true);
 
-    const reveal = host.querySelector<HTMLButtonElement>('[data-name="GITHUB_TOKEN"] [data-action="reveal"]')!;
+    const reveal = row('GITHUB_TOKEN').querySelector<HTMLButtonElement>('[data-action="reveal"]')!;
     await act(async () => reveal.click());
     // Nothing is fetched before the confirmation.
     expect(calls.some((c) => c.url.endsWith('/reveal'))).toBe(false);
@@ -183,6 +188,63 @@ describe('vault', () => {
     expect([...host.querySelectorAll<HTMLElement>('.vault-row')].map((r) => r.dataset.name)).toEqual(['DB_PASS']);
   });
 
+  it('names its tabs, and gives its rows and its empty space their menus; Copy Value copies after asking', async () => {
+    const writeText = vi.fn(async () => undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    await act(async () => root.render(inPanel(VaultPanel)));
+    await flush();
+    // The tabs have their names, the counted ones their counts.
+    const tabs = [...host.querySelectorAll<HTMLElement>('.ui-panel-tabs [role="tab"]')];
+    expect(tabs.map((x) => x.querySelector('.ui-panel-tab-label')?.textContent)).toEqual([
+      t('vault.tab.variables'),
+      t('vault.tab.presets'),
+      t('vault.tab.log'),
+      t('vault.tab.connect'),
+    ]);
+    expect(tabs.map((x) => x.querySelector('.ui-panel-tab-badge')?.textContent ?? null)).toEqual(['2', '0', null, null]);
+    // No lone Select All: it is the selection bar's, once Select is on.
+    expect(host.querySelector('[data-select-all]')).toBeNull();
+    expect(host.querySelector('input[type="checkbox"]')).toBeNull();
+    const menuOf = (el: Element) => {
+      act(() => void el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })));
+      return (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    };
+    // Locked: what needs the session says why.
+    const locked = menuOf(row('GITHUB_TOKEN'));
+    expect(locked.find((i) => i.label === t('vault.copyValue'))?.disabledReason).toEqual({ text: t('vault.needSession') });
+    act(() => useMenu.setState({ menu: undefined }));
+    await unlock();
+    const items = menuOf(row('GITHUB_TOKEN'));
+    expect(items.map((i) => i.label)).toEqual([
+      t('vault.copyValue'),
+      t('vault.reveal'),
+      t('vault.editMenu'),
+      t('vault.rename'),
+      t('vault.bulk.group'),
+      t('vault.bulk.access'),
+      t('vault.delete'),
+      t('ui.selection.select'),
+    ]);
+    // Moving needs a group to move to.
+    expect(items.find((i) => i.label === t('vault.bulk.group'))?.disabled).toBe(true);
+    act(() => useMenu.setState({ menu: undefined }));
+    await act(async () => items[0].run!());
+    const ask = useDialog.getState().current;
+    expect(ask).toMatchObject({ kind: 'confirm', title: t('vault.copyValueTitle') });
+    await act(async () => {
+      if (ask?.kind === 'confirm') ask.resolve(true);
+    });
+    await flush();
+    expect(writeText).toHaveBeenCalledWith('ghp_secret');
+    // Copied, not shown.
+    expect(host.querySelector('.vault-value')).toBeNull();
+    // The empty space's menu: add, a group, import, export.
+    const blank = menuOf(host.querySelector('.vault-list [data-collection-rows]')!);
+    expect(blank.map((i) => i.label)).toEqual([t('vault.add'), t('vault.group.add'), t('vault.import.open'), t('vault.export.open')]);
+    act(() => useMenu.setState({ menu: undefined }));
+    delete (navigator as { clipboard?: unknown }).clipboard;
+  });
+
   it('adds a variable with its value, machines and flag', async () => {
     useStore.setState({
       order: ['local', 'gpu'],
@@ -191,9 +253,8 @@ describe('vault', () => {
     await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await unlock();
-    await act(async () =>
-      [...host.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes(t('vault.add')))!.click(),
-    );
+    // New in the panel's header.
+    await act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${t('vault.add')}"]`)!.click());
     const form = document.querySelector<HTMLFormElement>('.vault-editor')!;
     const [name, value] = [...form.querySelectorAll<HTMLInputElement>('input.input')];
     await act(async () => {
@@ -203,7 +264,7 @@ describe('vault', () => {
     });
     expect(value.type).toBe('password');
     // Chosen machines: the GPU box; inject only.
-    await act(async () => form.querySelectorAll<HTMLInputElement>('input[type="radio"]')[1].click());
+    await act(async () => form.querySelectorAll<HTMLButtonElement>('[data-access-chooser] [role="radio"]')[1].click());
     // The machines are a searchable choice; it lists each with its state.
     await act(async () => form.querySelector<HTMLButtonElement>('.vault-machines-picker')!.click());
     const rows = [...document.querySelectorAll<HTMLElement>('.picker-row')];
@@ -230,7 +291,7 @@ describe('vault', () => {
     await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await unlock();
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-name="DB_PASS"] [data-action="edit"]')!.click());
+    await act(async () => row('DB_PASS').querySelector<HTMLButtonElement>('[data-action="edit"]')!.click());
     const form = document.querySelector<HTMLFormElement>('.vault-editor')!;
     const name = form.querySelector<HTMLInputElement>('input.input')!;
     await act(async () => type(name, 'DATABASE_PASSWORD'));
@@ -277,7 +338,8 @@ describe('vault', () => {
     listError = { code: 503, error: 'unavailable' };
     await act(async () => void loadVault());
     await flush();
-    expect(host.textContent).toBe(t('vault.unavailable'));
+    expect(host.textContent).toContain(t('vault.unavailable'));
+    expect(host.querySelector('[data-sel-id]')).toBeNull();
   });
 
   it('loads the requests and the vault again when the connection to the hub comes back', async () => {
@@ -295,8 +357,8 @@ describe('vault', () => {
     await flush();
     expect(calls.map((c) => c.url)).toEqual(expect.arrayContaining(['/api/p/vault/requests', '/api/p/vault']));
     expect(useVault.getState().session).toBe(false);
-    expect(host.querySelector('.vault-gate')?.textContent).toContain(t('vault.gate.unlock.title'));
-    expect(document.querySelector('.vault-approvals [data-request="r9"]')).not.toBeNull();
+    expect(host.querySelector('[data-vault-gate="locked"]')?.getAttribute('aria-label')).toBe(t('vault.gate.unlock.title'));
+    expect(document.querySelector('[data-requests="vault"] [data-request="r9"]')).not.toBeNull();
     act(() => vaultMessage('m1', { type: 'resolved', id: 'r9', answer: 'deny' }));
   });
 
@@ -346,13 +408,20 @@ describe('vault', () => {
     await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
     await unlock();
-    const bar = host.querySelector<HTMLElement>('.vault-session')!;
+    // One thin bar: unlocked here, and Lock.
+    const bar = host.querySelector<HTMLElement>('[data-vault-gate="session"]')!;
     expect(bar).not.toBeNull();
     expect(bar.querySelector('.vault-autolock')).toBeNull();
-    // Change Passphrase, Lock and Settings: nothing that sets a time.
-    expect(bar.querySelectorAll('button')).toHaveLength(3);
+    expect([...bar.querySelectorAll('button')].map((b) => b.textContent)).toEqual([t('vault.lock')]);
     expect(bar.textContent).not.toMatch(/\d+:\d\d/);
     expect(calls.some((c) => c.url === '/api/p/vault/autolock')).toBe(false);
+    // Changing the passphrase and the vault's settings are in the panel's "⋯".
+    await act(async () => host.querySelector<HTMLButtonElement>('.ui-panel-header [data-action-more]')!.click());
+    const menu = (useMenu.getState().menu?.entries ?? []).filter(isItem).map((i) => i.label);
+    expect(menu).toEqual(expect.arrayContaining([t('vault.add'), t('vault.changePassphrase'), t('vault.lock'), t('vault.settings')]));
+    const change = (useMenu.getState().menu?.entries ?? []).filter(isItem).find((i) => i.label === t('vault.changePassphrase'))!;
+    await act(async () => change.run?.());
+    expect(host.querySelector('[data-gate="change"]')).not.toBeNull();
   });
 
   it('creates the passphrase of a new vault', async () => {
@@ -397,7 +466,8 @@ describe('vault', () => {
     useStore.setState({ viewOnly: true });
     await act(async () => root.render(createElement('div', null, inPanel(VaultPanel), createElement(VaultApprovals))));
     await flush();
-    expect(host.querySelector<HTMLButtonElement>('[data-action="reveal"]')!.disabled).toBe(true);
+    expect(off(host.querySelector('[data-action="reveal"]'))).toBe(true);
+    expect(host.querySelector('[data-vault-gate="view-only"]')).not.toBeNull();
     act(() => vaultMessage('m1', { type: 'request', request: { id: 'r1', m: 'm1', tool: 'get', names: ['X'], created: '', expires: '' } }));
     expect(document.querySelector('[data-answer]')).toBeNull();
     expect(document.body.textContent).toContain('view only');
@@ -408,10 +478,10 @@ describe('vault', () => {
     useStore.setState({ machines: { m1: { label: 'gpu-box' } } as never });
     await act(async () => root.render(createElement(VaultApprovals)));
     await flush();
-    expect(document.querySelector('.vault-approvals')).toBeNull();
+    expect(document.querySelector('[data-requests="vault"]')).toBeNull();
     const request = { id: 'r1', m: 'm1', tool: 'env', names: ['A', 'B'], client: 'claude', terminal: 't7', created: '1', expires: '2' };
     act(() => pluginMessage('vault', 'm1', { type: 'request', request }));
-    const card = document.querySelector<HTMLElement>('.vault-approvals [data-request="r1"]')!;
+    const card = document.querySelector<HTMLElement>('[data-requests="vault"] [data-request="r1"]')!;
     expect(card.textContent).toContain('claude on gpu-box asks to run a command with A, B.');
     expect(card.textContent).toContain('t7');
     expect(card.querySelector('[data-note="local"]')).toBeNull();
@@ -424,7 +494,7 @@ describe('vault', () => {
     const answer = calls.find((c) => c.url === '/api/p/vault/requests/r1');
     expect(answer).toMatchObject({ token: TOKEN, body: { answer: 'always' } });
     expect(calls.findIndex((c) => c.url === '/api/p/vault/session')).toBeLessThan(calls.indexOf(answer!));
-    expect(document.querySelector('.vault-approvals')).toBeNull();
+    expect(document.querySelector('[data-requests="vault"]')).toBeNull();
 
     // Denying needs no session.
     await act(async () => endSession());
@@ -489,7 +559,7 @@ describe('vault', () => {
     expect(items.map((i) => i.label)).toEqual([t('vault.log.copyNames'), t('vault.log.copyEntry'), t('vault.log.onlyMachine')]);
     await act(async () => entries[2].querySelector<HTMLButtonElement>('.vault-entry-names button.link')!.click());
     expect(host.querySelector('[role="tab"][data-value="variables"]')?.getAttribute('aria-selected')).toBe('true');
-    expect(host.querySelector<HTMLInputElement>('.vault-search input')?.value).toBe('A');
+    expect(host.querySelector<HTMLInputElement>('.ui-panel-header-filter')?.value).toBe('A');
     await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="log"]')!.click());
     // Pages are a choice of the machine filter.
     const filter = host.querySelector<HTMLButtonElement>(`.picker-button[aria-label="${t('vault.log.machine')}"]`)!;
@@ -512,7 +582,7 @@ describe('vault', () => {
     Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
     await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
-    const button = host.querySelector<HTMLButtonElement>('[data-name="GITHUB_TOKEN"] .vault-row-head [data-action="copy-name"]')!;
+    const button = row('GITHUB_TOKEN').querySelector<HTMLButtonElement>('.vault-row-head [data-action="copy-name"]')!;
     expect(button.getAttribute('aria-label')).toBe(t('vault.copyName'));
     await act(async () => button.click());
     expect(writeText).toHaveBeenCalledWith('GITHUB_TOKEN');

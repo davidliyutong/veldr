@@ -1,20 +1,29 @@
 // The note a swipe through the tabs shows under the tab bar (swipe.ts),
-// while the bar marks the tab picked: which tab of how many, its name, and
-// how the pick is taken. Nothing is selected before then, so the tabs gone
-// through are neither shown nor kept in the history of places.
-import { tabName } from '../actions';
+// while the bar marks the tab picked: which tab of how many, what the bar
+// calls it, and how the pick is taken. Nothing is selected before then, so
+// the tabs gone through are neither shown nor kept in the history of places.
+import { tabCaptionParts, tabName } from '../actions';
 import { t } from '../i18n';
 import { isMac } from '../keys';
 import { useViewsOf } from '../plugins/registry';
 import { tabId } from '../state/multiSelect';
+import { useTerms } from '../state/terms';
 import { useSwipe } from '../swipe';
 import type * as L from '../term/layout';
 
 export function TabSwitcher({ m, ws }: { m: string; ws: L.Workspace }) {
   const { target, ids, index } = useSwipe();
-  const tab = target === 'tab' ? ws.tabs.find((tb) => tabId(tb) === ids[index]) : undefined;
+  const at = target === 'tab' ? ws.tabs.findIndex((tb) => tabId(tb) === ids[index]) : -1;
+  const tab = at >= 0 ? ws.tabs[at] : undefined;
+  // Its caption in the bar, the number said before it (tabCaptionParts);
+  // its title while its program is not known.
+  const name = useTerms((s) => {
+    if (!tab) return '';
+    const records = s.machines[m]?.terminals;
+    return tabCaptionParts(m, tab, at, records).text || tabName(m, tab, records);
+  });
   // A plugin's pane's title follows its plugin's state (a chat renamed).
-  const name = useViewsOf(() => (tab ? tabName(m, tab) : ''));
+  useViewsOf(() => (tab ? tabName(m, tab) : ''));
   if (target !== 'tab') return null;
   return (
     <div className="tab-switcher-anchor">

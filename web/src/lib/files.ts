@@ -1,5 +1,5 @@
 // File helpers: URLs for previews and uploads into a machine.
-import { answer, ApiError, ClientCode, failureCode, failureDetail, request, type AnswerBody } from './api';
+import { answer, ApiError, ClientCode, failureCode, failureDetail, plainFailure, request, type AnswerBody } from './api';
 
 /** Codes of the file routes' failures the UI tells apart
  * (backend/features/files/hub.ts). */
@@ -88,6 +88,8 @@ export interface RemoteStat {
   mode: number;
   mtime: number;
   is_dir: boolean;
+  /** A symbolic link (is_dir and size are its target's). */
+  is_link?: boolean;
 }
 
 /** A folder's stat and entries; a failure is an ApiError with the agent's
@@ -121,10 +123,45 @@ export interface UploadOptions {
   signal?: AbortSignal;
 }
 
+/** A file of a machine sent on to another (a drop or a paste of another
+ * machine's files): read from its machine through the hub while it is
+ * sent, never whole in the page. File-like for the uploads' lists. */
+export interface RemoteFile {
+  readonly name: string;
+  readonly size: number;
+  readonly type: string;
+  /** Its machine's answer: the body to send on, or why it cannot be read
+   * (an ApiError of the file route's code). */
+  open(signal?: AbortSignal): Promise<Pick<Blob, 'stream'>>;
+}
+
+/** What an upload sends: a file of this computer, or one of a machine. */
+export type UploadBody = Blob | RemoteFile;
+
+const isRemote = (b: UploadBody): b is RemoteFile => typeof (b as RemoteFile).open === 'function';
+
+/** Path's file of machine m as an upload's body (size: as listed). */
+export function remoteFile(m: string, path: string, size: number, name = path.slice(path.lastIndexOf('/') + 1)): RemoteFile {
+  return {
+    name,
+    size,
+    type: '',
+    async open(signal) {
+      const r = await request(fileUrl(m, path), { cache: 'no-store', signal });
+      if (!r.ok || !r.body) {
+        void r.body?.cancel().catch(() => {});
+        throw plainFailure(r);
+      }
+      const body = r.body;
+      return { stream: () => body as ReturnType<Blob['stream']> };
+    },
+  };
+}
+
 /** Upload into the machine's upload directory, where the server picks a
  * unique file name derived from name, or into the existing directory dir
  * under name, or name-1, name-2… when that is taken. */
-export function uploadFile(m: string, name: string, body: Blob, dir?: string, opts: UploadOptions = {}): Promise<RemoteStat> {
+export function uploadFile(m: string, name: string, body: UploadBody, dir?: string, opts: UploadOptions = {}): Promise<RemoteStat> {
   const q = new URLSearchParams({ name });
   if (dir) q.set('dir', dir);
   return sendBody(`/api/m/${encodeURIComponent(m)}/upload?${q}`, body, opts) as Promise<RemoteStat>;
@@ -144,12 +181,20 @@ function failed(status: number, j: AnswerBody, opts: SendOptions): Error {
  * answer), by default an ApiError (failed). The desktop app's shell gets
  * an XMLHttpRequest's body whole, without progress, so it is a fetch with
  * the body streamed: what the shell pulled of it is what was sent. */
-export function sendBody(url: string, body: Blob, opts: SendOptions = {}): Promise<unknown> {
+export function sendBody(url: string, body: UploadBody, opts: SendOptions = {}): Promise<unknown> {
   if (opts.signal?.aborted) return Promise.reject(new UploadCancelled());
   return streamBody(url, body, opts);
 }
 
-async function streamBody(url: string, body: Blob, opts: SendOptions): Promise<unknown> {
+async function streamBody(url: string, from: UploadBody, opts: SendOptions): Promise<unknown> {
+  // Another machine's file: its machine answers first, so a file it cannot
+  // read fails as itself, not as the upload's lost connection.
+  let body: Pick<Blob, 'stream'>;
+  try {
+    body = isRemote(from) ? await from.open(opts.signal) : from;
+  } catch (e) {
+    throw opts.signal?.aborted ? new UploadCancelled() : e;
+  }
   const reader = body.stream().getReader();
   let sent = 0;
   const stream = new ReadableStream<Uint8Array>(
@@ -189,7 +234,7 @@ async function streamBody(url: string, body: Blob, opts: SendOptions): Promise<u
 
 /** The name a pasted or dropped file is uploaded under: clipboard images
  * may have no name or extension. */
-export function uploadName(f: File): string {
+export function uploadName(f: Pick<File, 'name' | 'type'>): string {
   const ext = f.name.includes('.') ? '' : f.type.startsWith('image/') ? '.' + f.type.slice(6).replace('jpeg', 'jpg') : '';
   return (f.name || 'paste') + ext;
 }

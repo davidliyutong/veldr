@@ -2,7 +2,9 @@
 // file the pane opened) above the tables, views and collections of the
 // one chosen, each with its columns. Both lists are the app's trees
 // (components/tree): rows chosen with a press or the keyboard (↑ ↓ Home
-// End, ← → to fold and unfold, Enter), their tools shown while pointed at.
+// End, ← → to fold and unfold, Enter), their tools shown while pointed at,
+// what a row is about in full in its hint. It stays at the pane's left,
+// hidden and shown again from the pane's header.
 import { useId, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { Copy, CopyPlus, Pencil, PlugZap, Plus, RefreshCw, Search, Trash2, Unplug } from 'lucide-react';
 import { openMenu, type MenuEntry } from '../../contextMenu';
@@ -12,7 +14,8 @@ import { t } from '../../i18n';
 import { Engine, ObjectKind, type DbColumn, type DbConnectionSummary, type DbObject, type DbSchemaResult } from './api';
 import { groupObjects, matchRanges, objectKey, qualifiedName, sameObject, type ObjectRef } from './model';
 import { EngineIcon, ErrorNote, KeyIcon, KindIcon } from './parts';
-import { Badge, copyWithFeedback, usePersistentState } from '../../ui';
+import { Badge, copyWithFeedback, IconButton, Tooltip, usePersistentState } from '../../ui';
+import { IconButtonSize } from '../../ui/IconButton';
 
 /** A tree's keyboard: the row it is on (the cursor), moved by the keys
  * the app's trees answer; Enter or Space opens it. */
@@ -120,13 +123,15 @@ function SqliteSource({ path, allowWrite }: { path: string; allowWrite: boolean 
           {allowWrite ? t('databases.sqlite.editable') : t('databases.sqlite.readOnly')}
         </Badge>
       </div>
-      <div className="db-source-file" title={path}>
-        <EngineIcon engine={Engine.SQLite} />
-        <div className="db-source-text">
-          <span className="ellipsis">{name}</span>
-          <span className="db-source-path ellipsis">{path}</span>
+      <Tooltip content={path} placement="bottom">
+        <div className="db-source-file">
+          <EngineIcon engine={Engine.SQLite} />
+          <div className="db-source-text">
+            <span className="ellipsis">{name}</span>
+            <span className="db-source-path ellipsis">{path}</span>
+          </div>
         </div>
-      </div>
+      </Tooltip>
     </div>
   );
 }
@@ -134,9 +139,9 @@ function SqliteSource({ path, allowWrite }: { path: string; allowWrite: boolean 
 function connectionTitle(c: DbConnectionSummary): string {
   const who = c.username ? `${c.username}@` : '';
   const db = c.database ? `/${c.database}` : '';
-  return [c.name, `${t(`databases.engine.${c.engine}`)} · ${who}${c.host}:${c.port}${db}`, c.readOnly ? t('databases.field.readOnly') : '']
+  return [c.name, t(`databases.engine.${c.engine}`), `${who}${c.host}:${c.port}${db}`, c.readOnly ? t('databases.field.readOnly') : '']
     .filter(Boolean)
-    .join('\n');
+    .join(' · ');
 }
 
 /** A saved connection's menu: what its row's buttons do, and more. */
@@ -160,17 +165,7 @@ function connectionMenu(p: NavigatorProps, c: DbConnectionSummary): MenuEntry[] 
 function Connections(p: NavigatorProps) {
   const rows = useMemo<NavRow[]>(() => p.connections.map((c) => ({ id: c.id, label: c.name })), [p.connections]);
   const keys = useTreeKeys(rows, p.selectedConnId || undefined, p.onSelectConnection);
-  const add = !p.viewOnly && (
-    <button
-      type="button"
-      className="icon sm"
-      title={t('databases.newConnection')}
-      aria-label={t('databases.newConnection')}
-      onClick={p.onNewConnection}
-    >
-      <Plus />
-    </button>
-  );
+  const add = !p.viewOnly && <IconButton icon={Plus} label={t('databases.newConnection')} onPress={p.onNewConnection} />;
   return (
     <Section
       id="databases.connections"
@@ -193,57 +188,42 @@ function Connections(p: NavigatorProps) {
       ) : (
         <Tree keys={keys} label={t('databases.connections')}>
           {p.connections.map((c) => (
-            <TreeRow
-              key={c.id}
-              depth={0}
-              data-id={c.id}
-              className="db-conn-row"
-              selected={c.id === p.selectedConnId}
-              cursor={c.id === keys.cursor}
-              icon={<EngineIcon engine={c.engine} />}
-              label={c.name}
-              description={`${c.host}:${c.port}`}
-              title={connectionTitle(c)}
-              onClick={() => {
-                keys.setCursor(c.id);
-                p.onSelectConnection(c.id);
-              }}
-              onContextMenu={(e) => openMenu(e, connectionMenu(p, c))}
-              actions={
-                p.viewOnly ? undefined : (
-                  <>
-                    <button
-                      type="button"
-                      className="icon sm"
-                      title={t('databases.test')}
-                      aria-label={t('databases.testNamed', { name: c.name })}
-                      disabled={p.testingConnId === c.id}
-                      onClick={() => p.onTestConnection(c.id)}
-                    >
-                      <PlugZap />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon sm"
-                      title={t('databases.edit')}
-                      aria-label={t('databases.editNamed', { name: c.name })}
-                      onClick={() => p.onEditConnection(c)}
-                    >
-                      <Pencil />
-                    </button>
-                    <button
-                      type="button"
-                      className="icon sm danger"
-                      title={t('databases.delete')}
-                      aria-label={t('databases.deleteNamed', { name: c.name })}
-                      onClick={() => p.onDeleteConnection(c)}
-                    >
-                      <Trash2 />
-                    </button>
-                  </>
-                )
-              }
-            />
+            <Tooltip key={c.id} content={connectionTitle(c)} placement="bottom">
+              <TreeRow
+                depth={0}
+                data-id={c.id}
+                className="db-conn-row"
+                selected={c.id === p.selectedConnId}
+                cursor={c.id === keys.cursor}
+                icon={<EngineIcon engine={c.engine} />}
+                label={c.name}
+                description={`${c.host}:${c.port}`}
+                onClick={() => {
+                  keys.setCursor(c.id);
+                  p.onSelectConnection(c.id);
+                }}
+                onContextMenu={(e) => openMenu(e, connectionMenu(p, c))}
+                actions={
+                  p.viewOnly ? undefined : (
+                    <IconButtonSize.Provider value="sm">
+                      <IconButton
+                        icon={PlugZap}
+                        label={t('databases.testNamed', { name: c.name })}
+                        disabledReason={p.testingConnId === c.id ? 'running' : undefined}
+                        onPress={() => p.onTestConnection(c.id)}
+                      />
+                      <IconButton icon={Pencil} label={t('databases.editNamed', { name: c.name })} onPress={() => p.onEditConnection(c)} />
+                      <IconButton
+                        icon={Trash2}
+                        danger
+                        label={t('databases.deleteNamed', { name: c.name })}
+                        onPress={() => p.onDeleteConnection(c)}
+                      />
+                    </IconButtonSize.Provider>
+                  )
+                }
+              />
+            </Tooltip>
           ))}
         </Tree>
       )}
@@ -319,11 +299,7 @@ function Objects(p: NavigatorProps & { sideRef: RefObject<HTMLElement | null> })
       className="db-objects"
       title={t('databases.tables')}
       count={p.schema ? objects.length : undefined}
-      actions={
-        <button type="button" className="icon sm" title={t('databases.refresh')} aria-label={t('databases.refresh')} onClick={p.onRefresh}>
-          <RefreshCw />
-        </button>
-      }
+      actions={<IconButton icon={RefreshCw} label={t('databases.refresh')} onPress={p.onRefresh} />}
     >
       <label className="db-search">
         <Search />
@@ -361,40 +337,41 @@ function Objects(p: NavigatorProps & { sideRef: RefObject<HTMLElement | null> })
                 const open = !!expanded[key];
                 return (
                   <div key={key} role="none">
-                    <TreeRow
-                      depth={0}
-                      data-id={key}
-                      className="db-obj-row"
-                      expanded={cols ? open : undefined}
-                      onToggle={() => setExpanded((prev) => ({ ...prev, [key]: !prev[key] }))}
-                      selected={sameObject(p.selectedObj, o)}
-                      cursor={keys.cursor === key}
-                      icon={<KindIcon kind={o.kind} />}
-                      label={o.name}
-                      highlight={matchRanges(o.name, query)}
-                      description={o.kind === ObjectKind.View ? t('databases.badge.view') : undefined}
-                      title={qualifiedName(o)}
-                      onClick={() => {
-                        keys.setCursor(key);
-                        select(o);
-                      }}
-                    />
+                    <Tooltip content={qualifiedName(o)} placement="bottom">
+                      <TreeRow
+                        depth={0}
+                        data-id={key}
+                        className="db-obj-row"
+                        expanded={cols ? open : undefined}
+                        onToggle={() => setExpanded((prev) => ({ ...prev, [key]: !prev[key] }))}
+                        selected={sameObject(p.selectedObj, o)}
+                        cursor={keys.cursor === key}
+                        icon={<KindIcon kind={o.kind} />}
+                        label={o.name}
+                        highlight={matchRanges(o.name, query)}
+                        description={o.kind === ObjectKind.View ? t('databases.badge.view') : undefined}
+                        onClick={() => {
+                          keys.setCursor(key);
+                          select(o);
+                        }}
+                      />
+                    </Tooltip>
                     {open &&
                       cols?.map((c) => {
                         const id = key + COLUMN + c.name;
                         return (
-                          <TreeRow
-                            key={c.name}
-                            depth={1}
-                            data-id={id}
-                            data-column=""
-                            cursor={keys.cursor === id}
-                            icon={c.primaryKey ? <KeyIcon /> : <span className="db-col-icon" />}
-                            label={c.name}
-                            description={c.type}
-                            title={columnTitle(c)}
-                            onClick={() => keys.setCursor(id)}
-                          />
+                          <Tooltip key={c.name} content={columnTitle(c)} placement="bottom">
+                            <TreeRow
+                              depth={1}
+                              data-id={id}
+                              data-column=""
+                              cursor={keys.cursor === id}
+                              icon={c.primaryKey ? <KeyIcon /> : <span className="db-col-icon" />}
+                              label={c.name}
+                              description={c.type}
+                              onClick={() => keys.setCursor(id)}
+                            />
+                          </Tooltip>
                         );
                       })}
                   </div>

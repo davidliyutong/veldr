@@ -1,11 +1,13 @@
 // Settings search bar and unified search results: the pages and what they
 // show besides rows (a plugin's extra, a core page's lists: trusted
 // folders, biometrics, users, devices, the dependency doctor), the plugins,
-// the settings' rows and keyboard shortcuts. Each result says where it is
-// ("Page › Group"); those whose title matches come first.
+// the settings' rows and keyboard shortcuts, across every page. Each result
+// says where it is ("Domain › Page", "Page › Group"); those whose title
+// matches come first. ⌘F in the settings tab puts the keyboard in the
+// search (SettingsPage's find target).
 
 import { useMemo, useState, type RefObject } from 'react';
-import { Search, Settings as SettingsIcon, X } from 'lucide-react';
+import { ChevronRight, Search, Settings as SettingsIcon, X } from 'lucide-react';
 import { fullDiskAccessAvailable, localMachine } from '../../fullDiskAccess';
 import { t } from '../../i18n';
 import { keysOf, useKeys } from '../../keybindings';
@@ -14,6 +16,7 @@ import type { MachineState } from '../../lib/machine';
 import type { PluginDef } from '../../plugins/api';
 import { pluginSettingsKeywords } from '../../plugins/registry';
 import type { Section, SettingDef } from '../../settings';
+import { IconButton } from '../../ui';
 import { commandMatches, KeyboardShortcuts } from '../KeyboardShortcuts';
 import { fullDiskAccessMatches } from './FullDiskAccess';
 import {
@@ -58,11 +61,7 @@ export function SettingsSearchBar({ inputRef, query, current, onQueryChange }: S
           }
         }}
       />
-      {query && (
-        <button className="icon" title={t('settings.clearSearch')} onClick={() => onQueryChange('')}>
-          <X />
-        </button>
-      )}
+      {query && <IconButton icon={X} label={t('settings.clearSearch')} data-clear-search="" onPress={() => onQueryChange('')} />}
     </label>
   );
 }
@@ -215,21 +214,24 @@ export function SettingsSearchResults({
       {matchingPages.length > 0 && (
         <section className="settings-search-group" data-search-group="pages">
           <h4 className="settings-group">{t('settings.search.pages')}</h4>
-          <div className="settings-search-pills">
+          {/* One per line, each with where it is: "Domain › Page" (a page), "Page" (what it shows). */}
+          <ul className="settings-search-pages">
             {matchingPages.map((entry) => (
-              <button
-                key={entry.key}
-                type="button"
-                className="settings-search-pill"
-                data-jump-page={entry.page}
-                data-jump-row={entry.row}
-                onClick={() => onNavigate(entry.page, entry.row)}
-              >
-                <span>{entry.label}</span>
-                <span className="settings-search-pill-domain">{entry.crumb}</span>
-              </button>
+              <li key={entry.key}>
+                <button
+                  type="button"
+                  className="settings-search-page"
+                  data-jump-page={entry.page}
+                  data-jump-row={entry.row}
+                  onClick={() => onNavigate(entry.page, entry.row)}
+                >
+                  <span className="settings-search-path ellipsis">{entry.crumb}</span>
+                  <ChevronRight aria-hidden />
+                  <span className="settings-search-name ellipsis">{entry.label}</span>
+                </button>
+              </li>
             ))}
-          </div>
+          </ul>
         </section>
       )}
       {matchingPlugins.length > 0 && (
@@ -248,15 +250,12 @@ export function SettingsSearchResults({
                     {p.description && <div className="muted small">{t(p.description)}</div>}
                   </div>
                   {target && (
-                    <button
-                      type="button"
-                      className="icon plugin-settings"
-                      title={t('plugins.page.settings', { plugin: t(p.title) })}
-                      aria-label={t('plugins.page.settings', { plugin: t(p.title) })}
-                      onClick={() => onNavigate(target)}
-                    >
-                      <SettingsIcon />
-                    </button>
+                    <IconButton
+                      icon={SettingsIcon}
+                      label={t('plugins.page.settings', { plugin: t(p.title) })}
+                      data-plugin-settings=""
+                      onPress={() => onNavigate(target)}
+                    />
                   )}
                   <PluginSwitch p={p} viewOnly={viewOnly} onError={setSearchPluginError} />
                 </div>

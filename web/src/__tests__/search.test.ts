@@ -2,9 +2,11 @@
 //
 // Project Search (plugins/search): the rows of a result (files, then
 // their lines unless collapsed), the panel's search of the focused
-// terminal's folder with the matches marked, a new search cancelling the
-// one in flight, and a line opening the file explorer's preview editor at
-// its line and column, whether or not VS Code is on.
+// terminal's folder with the matches marked, its header (the options' icon
+// toggles, the ignored files in its "⋯", the machine and folder in its
+// scope row), the empty state and the empty space's menu, a new search
+// cancelling the one in flight, and a line opening the file explorer's
+// preview editor at its line and column, whether or not VS Code is on.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
@@ -27,11 +29,12 @@ import { vscodePlugin } from '../plugins/vscode';
 import { useSettings } from '../settings';
 import { vscodeOn } from './fakeSettings';
 import { SearchPanel, DEBOUNCE_MS } from '../plugins/search/SearchPanel';
-import { joinPath, matchesOf, paramsKey, resultRows, shortDir, splitPath, stepRow } from '../plugins/search/model';
+import { allResultsText, joinPath, matchesOf, paramsKey, resultRows, shortDir, splitPath, stepRow } from '../plugins/search/model';
 import { openMatch, paramsFor, pushHistory, RESPECT_IGNORE_SETTING, runSearch, setSearch, useSearch } from '../plugins/search/state';
 import type { SearchParams, SearchResult } from '../plugins/search/api';
 import { inPanel } from './inPanel';
 import { readPersistent } from '../lib/persistentState';
+import { tooltipText } from './tooltipText';
 
 withPlugins([filesPlugin, searchPlugin, vscodePlugin]);
 
@@ -205,26 +208,84 @@ describe('the panel', () => {
     expect(host.querySelector('.search-engine')!.textContent).toBe(t('search.engine.rg'));
   });
 
-  it('toggles noIgnore, bypasses cache, re-runs immediately and updates engine status', async () => {
+  /** The items of the panel's "⋯" (its header's), opened. */
+  const moreItems = async () => {
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-panel-header] [data-action-more]')!.click());
+    return (useMenu.getState().menu?.entries ?? []).filter(isItem);
+  };
+
+  it('toggles noIgnore from its "⋯", bypasses cache, re-runs immediately and updates engine status', async () => {
     setSearch({ query: 'needle' });
     await act(async () => root.render(inPanel(SearchPanel)));
     await act(async () => settle());
     expect(requests.map((r) => r.p)).toEqual([{ dir: '/home/u/w1', query: 'needle' }]);
-    const btn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t('search.noIgnore')}"]`)!;
-    expect(btn).not.toBeNull();
-    expect(btn.getAttribute('aria-pressed')).toBe('false');
-    expect(btn.classList.contains('on')).toBe(false);
-
-    await act(async () => btn.click());
+    // No longer a toggle in the query's field.
+    expect(host.querySelector(`button[aria-label="${t('search.noIgnore')}"]`)).toBeNull();
+    const item = (await moreItems()).find((i) => i.label === t('search.noIgnore'))!;
+    expect(item).toBeDefined();
+    await act(async () => item.run!());
     await act(async () => settle());
     expect(useSearch.getState().noIgnore).toBe(true);
-    expect(btn.getAttribute('aria-pressed')).toBe('true');
-    expect(btn.classList.contains('on')).toBe(true);
     expect(requests.map((r) => r.p)).toEqual([
       { dir: '/home/u/w1', query: 'needle' },
       { dir: '/home/u/w1', query: 'needle', noIgnore: true },
     ]);
     expect(host.querySelector('.search-engine')!.textContent).toBe(t('search.engine.rg.noIgnore'));
+  });
+
+  it('draws its match options as icon toggles named by their tooltips, and what it searches in its header’s scope row', async () => {
+    await act(async () => root.render(inPanel(SearchPanel)));
+    const field = host.querySelector<HTMLElement>('.search-field')!;
+    const toggles = [...field.querySelectorAll<HTMLButtonElement>('button')];
+    expect(toggles.map((b) => b.getAttribute('aria-label'))).toEqual([t('search.matchCase'), t('search.wholeWord'), t('search.regex')]);
+    expect(toggles.every((b) => b.classList.contains('ui-icon-button') && !b.hasAttribute('title'))).toBe(true);
+    expect(tooltipText(toggles[2])).toBe(t('search.regex'));
+    await act(async () => toggles[2].click());
+    expect(useSearch.getState().regex).toBe(true);
+    expect(toggles[2].getAttribute('aria-pressed')).toBe('true');
+    // The machine, then the folder, in the header's third row.
+    const tools = host.querySelector<HTMLElement>('[data-panel-header] .ui-panel-header-tools')!;
+    expect(tools.querySelector('.ui-scope')!.getAttribute('aria-label')).toBe(t('ui.scope.machine'));
+    expect(tools.querySelector<HTMLInputElement>('.search-dir')!.value).toBe('~/w1');
+    expect(tools.querySelector(`button[aria-label="${t('search.follow')}"]`)!.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('says there are no results with an empty state, and its empty space’s menu expands, collapses and copies them all', async () => {
+    const clipboard = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: clipboard }, configurable: true });
+    // The machine never answers: what is shown is the result set here.
+    hold = new Promise(() => {});
+    setSearch({
+      query: 'none',
+      result: { m: 'a', key: paramsKey('a', { dir: '/home/u/w1', query: 'none' }), data: { ...result, files: [], matchCount: 0 } },
+    });
+    await act(async () => root.render(inPanel(SearchPanel)));
+    const results = host.querySelector<HTMLElement>('.search-results')!;
+    expect(results.querySelector('.empty-note')?.textContent).toContain(t('search.noResults'));
+
+    await act(async () =>
+      setSearch({ query: 'needle', result: { m: 'a', key: paramsKey('a', { dir: '/home/u/w1', query: 'needle' }), data: result } }),
+    );
+    expect(results.querySelector('.empty-note')).toBeNull();
+    const blank = async () => {
+      await act(async () =>
+        results.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+      );
+      return (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    };
+    let items = await blank();
+    expect(items.slice(0, 3).map((i) => i.label)).toEqual([t('search.expandAll'), t('search.collapseAll'), t('search.menu.copyAll')]);
+    await act(async () => items[1].run!());
+    expect(Object.keys(useSearch.getState().collapsed).sort()).toEqual(['b.md', 'src/a.go']);
+    expect(host.querySelectorAll('.search-match')).toHaveLength(0);
+    items = await blank();
+    await act(async () => items[0].run!());
+    expect(useSearch.getState().collapsed).toEqual({});
+    await act(async () => items[2].run!());
+    expect(clipboard).toHaveBeenLastCalledWith(allResultsText(result));
+    expect(allResultsText(result)).toBe('src/a.go\n  3: func Needle() {} // needle\n  9: needle\n\nb.md\n  1: A needle');
+    // The header's "⋯" is the same menu.
+    expect((await moreItems()).map((i) => i.label).slice(0, 3)).toEqual(items.slice(0, 3).map((i) => i.label));
   });
 
   it('shows a warning when overlong lines were skipped', async () => {

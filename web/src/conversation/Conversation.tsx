@@ -14,6 +14,7 @@ import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, 
 import { t } from '../i18n';
 import type { MarkdownBase } from '../markdown/links';
 import { selectScope } from '../selectionScope';
+import { ContentHints } from '../ui/ContentHints';
 import { AgentQueue } from './AgentQueue';
 import { activeBackgroundTasks, BackgroundTasksBar } from './BackgroundTasksBar';
 import { Composer, type ComposerHandle } from './Composer';
@@ -394,69 +395,71 @@ export function Conversation({
             invalid={find.invalidRegex}
           />
         )}
-        <div
-          ref={scrollRef}
-          className="conv-scroll"
-          {...selectScope}
-          role="log"
-          aria-live="off"
-          aria-label={t('conversation.list', { agent })}
-          onContextMenu={
-            transcriptMenu &&
-            ((e) =>
-              transcriptMenu(e, {
-                getItem: (id) => itemById(convRef.current, id),
-                openFile: ctx.openFile as ((path: string, line?: number, col?: number) => void) | undefined,
-                machine: stableBase?.m,
-                dir: stableBase?.dir,
-                quote: !viewOnly && composerRef.current ? (text) => composerRef.current?.append(text) : undefined,
-              }))
-          }
-          tabIndex={0}
-          onScroll={vs.onScroll}
-          onWheel={vs.onWheel}
-          onPointerDown={vs.onPointerDown}
-          onTouchStart={vs.onTouchStart}
-          onTouchMove={vs.onTouchMove}
-          onKeyDown={vs.clearRestore}
-        >
-          <div ref={listRef} className="conv-list">
-            <TimelineHeader
-              hasItems={itemCount > 0}
-              atStart={range.start === 0}
-              canLoadEarlier={Boolean(source.loadEarlier)}
-              hasEarlier={win.hasEarlier}
-              earlier={earlier}
-              unknown={conv.unknown}
-              onLoadEarlier={vs.loadEarlier}
-            />
-            {topSpacer > 0 && <div className="conv-spacer conv-spacer-top" style={{ height: topSpacer }} aria-hidden="true" />}
-            <AnsweringContext.Provider value={answering}>
-              <TimelineActionsContext.Provider value={timelineActions}>
-                <OpenItemsContext.Provider value={openItems}>
-                  {visibleItems.map((it) => (
-                    <ItemView key={it.id} item={it} ctx={ctx} />
-                  ))}
-                </OpenItemsContext.Provider>
-              </TimelineActionsContext.Provider>
-            </AnsweringContext.Provider>
-            {bottomSpacer > 0 && <div className="conv-spacer conv-spacer-bottom" style={{ height: bottomSpacer }} aria-hidden="true" />}
-            <TimelineFooter
-              agent={agent}
-              itemCount={itemCount}
-              atEndOfList={range.end === itemCount}
-              hasLater={win.hasLater}
-              canLoadLater={Boolean(source.loadLater)}
-              later={later}
-              loading={win.loading}
-              working={working}
-              state={state}
-              activity={activity}
-              unknown={conv.unknown}
-              onLoadLater={vs.loadLater}
-            />
+        <ContentHints container={scrollRef}>
+          <div
+            ref={scrollRef}
+            className="conv-scroll"
+            {...selectScope}
+            role="log"
+            aria-live="off"
+            aria-label={t('conversation.list', { agent })}
+            onContextMenu={
+              transcriptMenu &&
+              ((e) =>
+                transcriptMenu(e, {
+                  getItem: (id) => itemById(convRef.current, id),
+                  openFile: ctx.openFile as ((path: string, line?: number, col?: number) => void) | undefined,
+                  machine: stableBase?.m,
+                  dir: stableBase?.dir,
+                  quote: !viewOnly && composerRef.current ? (text) => composerRef.current?.append(text) : undefined,
+                }))
+            }
+            tabIndex={0}
+            onScroll={vs.onScroll}
+            onWheel={vs.onWheel}
+            onPointerDown={vs.onPointerDown}
+            onTouchStart={vs.onTouchStart}
+            onTouchMove={vs.onTouchMove}
+            onKeyDown={vs.clearRestore}
+          >
+            <div ref={listRef} className="conv-list">
+              <TimelineHeader
+                hasItems={itemCount > 0}
+                atStart={range.start === 0}
+                canLoadEarlier={Boolean(source.loadEarlier)}
+                hasEarlier={win.hasEarlier}
+                earlier={earlier}
+                unknown={conv.unknown}
+                onLoadEarlier={vs.loadEarlier}
+              />
+              {topSpacer > 0 && <div className="conv-spacer conv-spacer-top" style={{ height: topSpacer }} aria-hidden="true" />}
+              <AnsweringContext.Provider value={answering}>
+                <TimelineActionsContext.Provider value={timelineActions}>
+                  <OpenItemsContext.Provider value={openItems}>
+                    {visibleItems.map((it) => (
+                      <ItemView key={it.id} item={it} ctx={ctx} />
+                    ))}
+                  </OpenItemsContext.Provider>
+                </TimelineActionsContext.Provider>
+              </AnsweringContext.Provider>
+              {bottomSpacer > 0 && <div className="conv-spacer conv-spacer-bottom" style={{ height: bottomSpacer }} aria-hidden="true" />}
+              <TimelineFooter
+                agent={agent}
+                itemCount={itemCount}
+                atEndOfList={range.end === itemCount}
+                hasLater={win.hasLater}
+                canLoadLater={Boolean(source.loadLater)}
+                later={later}
+                loading={win.loading}
+                working={working}
+                state={state}
+                activity={activity}
+                unknown={conv.unknown}
+                onLoadLater={vs.loadLater}
+              />
+            </div>
           </div>
-        </div>
+        </ContentHints>
         {minimap && (
           <Minimap
             items={conv.items}

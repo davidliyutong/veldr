@@ -34,7 +34,14 @@ export const agentsPlugin: PluginDef = {
   description: 'agents.description',
   icon: Bot,
   domain: 'ai',
-  headerActions: [PreviewToggle, ContinueInChat],
+  // The preview stays longest of a terminal's plugin buttons but the
+  // program windows' (it is how an agent's transcript is read, there while
+  // the agent runs); Continue in Chat, a hand-off made once, folds before
+  // dictation (plugins/api.ts HeaderActionEntry).
+  headerActions: [
+    { id: 'agents.preview', component: PreviewToggle, priority: 45 },
+    { id: 'agents.continue', component: ContinueInChat, priority: 25 },
+  ],
   // The preview curtain's Switch to Chat, with the chat plugin on.
   activate(ctx) {
     setTerminalPreviewHost({

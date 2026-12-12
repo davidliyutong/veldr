@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Eye } from 'lucide-react';
 import { canOperate } from '../../access';
 import { t } from '../../i18n';
 import { usePrefs } from '../../prefs';
-import { useStore } from '../../state/store';
+import { Notifications } from '../../components/Notifications';
+import { NoticeBar, Tooltip } from '../../ui';
 import type { GuiCaps } from './clipboard';
 import { announceCollapsed, announceShown, onCloseAsked } from './collapsed';
 import { GuiKeyboard } from './GuiKeyboard';
@@ -26,7 +28,6 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
   const [imeMode, setImeMode] = useState<GuiImeMode>(() => loadGuiImeMode());
   const [caps, setCaps] = useState<GuiCaps>({ clipboard: false, unicode: false });
   const programClipboard = usePrefs((s) => s.prefs.programClipboard);
-  const toasts = useStore((s) => s.toasts);
   const [session, setSession] = useState<GuiSession>();
   const sessionRef = useRef<GuiSession>(undefined);
   const showStats = useRef(wantsStats());
@@ -102,15 +103,16 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
 
   const input = status === 'open' && canControl && !viewOnly;
   const ime = input && caps.clipboard && caps.unicode && programClipboard !== 'off' && (
-    <button
-      type="button"
-      className={`sm gui-ime-toggle ${imeMode === 'paste' ? 'active' : ''}`}
-      aria-pressed={imeMode === 'paste'}
-      title={t(imeMode === 'paste' ? 'gui.ime.pasteHint' : 'gui.ime.keysymHint')}
-      onClick={toggleImeMode}
-    >
-      {t(imeMode === 'paste' ? 'gui.ime.paste' : 'gui.ime.keysym')}
-    </button>
+    <Tooltip content={t(imeMode === 'paste' ? 'gui.ime.pasteHint' : 'gui.ime.keysymHint')}>
+      <button
+        type="button"
+        className={`sm gui-ime-toggle ${imeMode === 'paste' ? 'active' : ''}`}
+        aria-pressed={imeMode === 'paste'}
+        onClick={toggleImeMode}
+      >
+        {t(imeMode === 'paste' ? 'gui.ime.paste' : 'gui.ime.keysym')}
+      </button>
+    </Tooltip>
   );
 
   return (
@@ -131,55 +133,51 @@ export function GuiWindowPage({ m, id }: { m: string; id: number }) {
           ime={ime || undefined}
         />
       )}
-      {viewOnly && status === 'open' && (
+      {((viewOnly && status === 'open') || blocked.length > 0) && (
+        // The kit's notices, floating over the window's top edge (the page
+        // has no header to sit under): view only, then each dialog of the
+        // program the browser kept from opening.
         <div className="gui-banner">
-          <div className="gui-banner-row">
-            <span className="ellipsis">{t('gui.viewOnly')}</span>
-            {canControl && (
-              <button className="primary" onClick={() => sessionRef.current?.takeControl()}>
-                {t('gui.takeControl')}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-      {blocked.length > 0 && (
-        <div className="gui-banner">
+          {viewOnly && status === 'open' && (
+            <NoticeBar
+              icon={Eye}
+              text={t('gui.viewOnly')}
+              actions={
+                canControl
+                  ? [
+                      {
+                        label: t('gui.takeControl'),
+                        primary: true,
+                        onPress: () => sessionRef.current?.takeControl(),
+                        'data-action': 'take-control',
+                      },
+                    ]
+                  : []
+              }
+              data-gui-notice="view-only"
+            />
+          )}
           {blocked.map((w) => (
-            <div key={w.id} className="gui-banner-row">
-              <span className="ellipsis">{t('gui.dialogBlocked', { title: w.title || t('gui.untitled') })}</span>
-              <button
-                className="primary"
-                onClick={() => {
-                  if (openGuiWindow(m, w)) setBlocked((b) => b.filter((x) => x.id !== w.id));
-                }}
-              >
-                {t('gui.open')}
-              </button>
-            </div>
+            <NoticeBar
+              key={w.id}
+              tone="warning"
+              text={t('gui.dialogBlocked', { title: w.title || t('gui.untitled') })}
+              actions={[
+                {
+                  label: t('gui.open'),
+                  primary: true,
+                  onPress: () => {
+                    if (openGuiWindow(m, w)) setBlocked((b) => b.filter((x) => x.id !== w.id));
+                  },
+                  'data-action': 'open',
+                },
+              ]}
+              data-gui-notice="blocked"
+            />
           ))}
         </div>
       )}
-      {toasts.length > 0 && (
-        <div className="toasts">
-          {toasts.map((toast) => (
-            <div key={toast.id} className={`toast ${toast.kind ?? ''}`} role={toast.kind === 'error' ? 'alert' : 'status'}>
-              <span>{toast.msg}</span>
-              {toast.action && (
-                <button
-                  className="sm"
-                  onClick={() => {
-                    toast.action!.run();
-                    useStore.setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== toast.id) }));
-                  }}
-                >
-                  {toast.action.label}
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
+      <Notifications corner />
     </div>
   );
 }

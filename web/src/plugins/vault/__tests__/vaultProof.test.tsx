@@ -15,6 +15,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { useStore } from '../../../state/store';
 import { useDialog } from '../../../dialog';
 import { t } from '../../../i18n';
+import { inPanel } from '../../../__tests__/inPanel';
+import { closeMenu, isItem, useMenu } from '../../../contextMenu';
 import { VaultPanel } from '../VaultPanel';
 import { VaultSettingsExtra } from '../SettingsExtra';
 import { RequestCard, VaultApprovals } from '../Approvals';
@@ -328,8 +330,15 @@ describe('vault authenticators', () => {
     await flush();
   };
   const renderPanel = async () => {
-    await act(async () => root.render(createElement(VaultPanel)));
+    await act(async () => root.render(inPanel(VaultPanel)));
     await flush();
+  };
+  /** The panel's "⋯" menu's items, the menu closed again. */
+  const panelMenu = async () => {
+    await act(async () => host.querySelector<HTMLButtonElement>('.ui-panel-header [data-action-more]')!.click());
+    const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+    act(() => closeMenu(false));
+    return items;
   };
   const renderSettings = async () => {
     await act(async () => root.render(createElement(VaultSettingsExtra, { viewOnly: false })));
@@ -427,7 +436,7 @@ describe('vault authenticators', () => {
   describe('the request card', () => {
     const ctl = () => ({
       once: host.querySelector<HTMLButtonElement>('[data-answer="once"]')!,
-      field: host.querySelector<HTMLInputElement>('.vault-request input[type="password"]'),
+      field: host.querySelector<HTMLInputElement>('[data-request] input[type="password"]'),
     });
 
     it('answers with one click while a session is open and nothing is verified', async () => {
@@ -539,7 +548,7 @@ describe('vault authenticators', () => {
       // The proof of an unlocked vault is not offered: it is locked.
       expect(host.querySelector('[data-action="proof-session"]')).toBeNull();
       const btn = host.querySelector<HTMLButtonElement>('[data-action="unlock-biometric"]')!;
-      expect(btn.textContent).toContain(t('vault.gate.withProof', { way: t('vault.way.touchid') }));
+      expect(btn.getAttribute('aria-label')).toBe(t('vault.gate.withProof', { way: t('vault.way.touchid') }));
       expect(host.querySelector('[data-note="due"]')?.textContent).toBe(
         t('vault.gate.until', { date: new Date(due).toLocaleDateString() }),
       );
@@ -571,12 +580,12 @@ describe('vault authenticators', () => {
       shell('hello', 'aa', false);
       await renderPanel();
       expect(host.querySelector('[data-action="unlock-biometric"]')).toBeNull();
-      expect(host.querySelector('[data-action="forget-key"]')).toBeNull();
+      expect((await panelMenu()).map((i) => i.label)).not.toContain(t('vault.gate.forget'));
       act(() => root.unmount());
       root = createRoot(host);
       shell('hello', 'aa');
       await renderPanel();
-      expect(host.querySelector('[data-action="unlock-biometric"]')?.textContent).toContain(t('vault.way.hello'));
+      expect(host.querySelector('[data-action="unlock-biometric"]')?.getAttribute('aria-label')).toContain(t('vault.way.hello'));
       // The hint says the passphrase is due: biometrics are not offered.
       act(() => useVault.setState({ unlock: { ways: ['hello'], due: new Date(Date.now() - 1000).toISOString() } }));
       expect(host.querySelector('[data-action="unlock-biometric"]')).toBeNull();
@@ -587,7 +596,7 @@ describe('vault authenticators', () => {
       unlockOf = { ways: ['prf'], due };
       prfSalts = { [CRED]: SALT };
       await renderPanel();
-      expect(host.querySelector('[data-action="unlock-biometric"]')?.textContent).toContain(t('vault.way.webauthn'));
+      expect(host.querySelector('[data-action="unlock-biometric"]')?.getAttribute('aria-label')).toContain(t('vault.way.webauthn'));
       await click('[data-action="unlock-biometric"]');
       const o = get.mock.calls[0][0].publicKey;
       expect([...new Uint8Array(o.challenge)]).toEqual([...b64urlDecode(NONCE)]);
@@ -651,14 +660,15 @@ describe('vault authenticators', () => {
       unlockOf = { ways: ['enclave'], due };
       shell('touchid', 'aa');
       await renderPanel();
-      const forget = host.querySelector<HTMLButtonElement>('[data-action="forget-key"]')!;
-      expect(forget.textContent).toBe(t('vault.gate.forget'));
-      expect(forget.title).toBe(t('vault.gate.forgetTitle'));
-      await click('[data-action="forget-key"]');
+      // In the panel's "⋯", beside the biometrics the locked bar offers.
+      const forget = (await panelMenu()).find((i) => i.label === t('vault.gate.forget'))!;
+      expect(forget).toBeDefined();
+      await act(async () => forget.run?.());
+      await flush();
       expect(calls.filter((c) => c.url === '/api/p/vault/lock').pop()?.body).toEqual({ forget: true });
       // Now only the passphrase unlocks it.
       expect(host.querySelector('[data-action="unlock-biometric"]')).toBeNull();
-      expect(host.querySelector('[data-action="forget-key"]')).toBeNull();
+      expect((await panelMenu()).map((i) => i.label)).not.toContain(t('vault.gate.forget'));
       expect(host.querySelector('[data-note="due"]')).toBeNull();
     });
 
@@ -668,7 +678,7 @@ describe('vault authenticators', () => {
       await renderPanel();
       await click('[data-action="proof-session"]');
       expect(useVault.getState()).toMatchObject({ session: true });
-      await click('.vault-session button.sm:not(.ghost)');
+      await click('[data-vault-gate="session"] [data-action="lock"]');
       expect(calls.filter((c) => c.url === '/api/p/vault/lock').pop()?.body).toBeUndefined();
       // Locked: the proof of an unlocked vault is no more.
       expect(useVault.getState().guard).toBeNull();
@@ -680,7 +690,7 @@ describe('vault authenticators', () => {
       locked = true;
       await renderPanel();
       expect(host.querySelector('[data-action="proof-session"]')).toBeNull();
-      expect(host.querySelector('[data-action="forget-key"]')).toBeNull();
+      expect((await panelMenu()).map((i) => i.label)).not.toContain(t('vault.gate.forget'));
     });
   });
 
@@ -960,7 +970,12 @@ describe('vault authenticators', () => {
       await renderSettings();
       await passSession();
       const form = () => host.querySelector<HTMLFormElement>('[data-form="exempt"]')!;
-      expect([...form().querySelectorAll('datalist option')].map((o) => o.getAttribute('value'))).toEqual(['codex']);
+      // Setting rows: the rule's switch at the row's end, the apps' form under their row.
+      expect(host.querySelector('[data-switch="verify"].setting .setting-end [role="switch"]')).not.toBeNull();
+      expect(host.querySelector('[data-exempt].setting .setting-title')?.textContent).toBe(t('vault.exempt.title'));
+      // The apps seen asking are suggested under the field (the kit's Combobox).
+      await act(async () => form().querySelector<HTMLInputElement>('[data-field="exempt-app"]')!.focus());
+      expect([...document.querySelectorAll('.ui-combobox-list .picker-label')].map((o) => o.textContent)).toEqual(['codex']);
       await act(async () => type(form().querySelector<HTMLInputElement>('[data-field="exempt-app"]')!, ' claude '));
       expect(form().querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled).toBe(true);
       await act(async () => form().querySelector<HTMLButtonElement>('.vault-machines-picker')!.click());
@@ -1047,7 +1062,7 @@ describe('vault authenticators', () => {
       await flush();
     };
     const reveal = async () => {
-      await click('[data-name="API"] [data-action="reveal"]');
+      await click('[role="row"][data-sel-id="API"] [data-action="reveal"]');
       await confirm();
     };
     const editor = () => document.body.querySelector<HTMLFormElement>('.vault-editor');
@@ -1057,7 +1072,7 @@ describe('vault authenticators', () => {
       await unlock();
     };
     const widen = async () => {
-      await click('[data-name="API"] [data-action="edit"]');
+      await click('[role="row"][data-sel-id="API"] [data-action="edit"]');
       await act(async () => editor()!.querySelector<HTMLElement>('[role="switch"]')!.click());
     };
     const submit = async () => {
@@ -1169,7 +1184,7 @@ describe('vault authenticators', () => {
     it('asks nothing for a change that lets no more read the value', async () => {
       guard = ruled({ authenticators: [auth()] });
       await open();
-      await click('[data-name="API"] [data-action="edit"]');
+      await click('[role="row"][data-sel-id="API"] [data-action="edit"]');
       await act(async () => {
         const area = editor()!.querySelector<HTMLTextAreaElement>('textarea')!;
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area, 'note');

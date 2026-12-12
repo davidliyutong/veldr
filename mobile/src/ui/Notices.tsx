@@ -5,6 +5,7 @@
 import { useEffect } from 'react';
 import { X } from 'lucide-react';
 import { StatusDot } from '../../../web/src/ui/Badge.tsx';
+import { IconButton } from '../../../web/src/ui/IconButton.tsx';
 import { useApp } from '../app/context.ts';
 import { navigate } from '../app/navigation.ts';
 import { t } from '../i18n/index.ts';
@@ -85,15 +86,7 @@ export function LiveBanner() {
         <span className="m-notice-title ellipsis">{banner.title}</span>
         <span className="m-notice-sub ellipsis">{banner.subtitle}</span>
       </button>
-      <button
-        type="button"
-        className="icon"
-        aria-label={t('banner.dismiss')}
-        title={t('banner.dismiss')}
-        onClick={() => setLiveBanner(null)}
-      >
-        <X />
-      </button>
+      <IconButton icon={<X aria-hidden />} label={t('banner.dismiss')} onPress={() => setLiveBanner(null)} />
     </div>
   );
 }

@@ -3,11 +3,11 @@
 // Whiteboard web plugin tests: local Excalidraw asset path, layout storing
 // boardId only, the landing of a new whiteboard tab and the boards this
 // browser opened, debounced autosave with optimistic version tracking, renames
-// apart from scene saves, 409 version conflict reload & overwrite flows, 16
-// MiB cap notice, light/dark theme sync, multi-workspace binding selector,
-// and view-only gating.
+// in the pane's header apart from scene saves, 409 version conflict reload &
+// overwrite flows, 16 MiB cap notice, light/dark theme sync, multi-workspace
+// binding selector, and view-only gating.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, createElement } from 'react';
+import { act, createElement, Fragment } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { ExcalidrawCanvasHandle, ExcalidrawCanvasProps } from '../ExcalidrawCanvas';
 
@@ -63,6 +63,7 @@ import { WHITEBOARD_OPEN_COMMAND } from '../view';
 import { isItem, useMenu } from '../../../contextMenu';
 import { t } from '../../../i18n';
 import { WhiteboardPane } from '../WhiteboardPane';
+import { useWhiteboardUi, WhiteboardHeader } from '../Header';
 import type { WhiteboardRecord, WhiteboardSummary } from '../api';
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -556,18 +557,21 @@ describe('whiteboard plugin', () => {
     for (let i = 0; i < 10; i++) await flushMicrotasks();
   }
 
-  async function pickBoard(title: string): Promise<void> {
+  /** Opens a dropdown of the pane's header (its action's id) and chooses the option titled title. */
+  async function choose(action: string, title: string): Promise<void> {
     await act(async () => {
-      host.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!.click();
+      host.querySelector<HTMLButtonElement>(`[data-action="${action}"] .picker-button`)!.click();
     });
     await settle();
-    const item = [...host.querySelectorAll<HTMLButtonElement>('.whiteboard-popover-item')].find((b) => b.textContent?.includes(title));
+    const item = [...document.querySelectorAll<HTMLElement>('.picker [role=option]')].find((o) => o.textContent?.includes(title));
     expect(item).toBeDefined();
     await act(async () => {
       item!.click();
     });
     await settle();
   }
+
+  const pickBoard = (title: string) => choose('whiteboard.boards', title);
 
   it('saves the pending edit of the board it leaves before switching boards, and loads the next board intact', async () => {
     vi.useFakeTimers();
@@ -692,17 +696,17 @@ describe('whiteboard plugin', () => {
     });
     expect(host.querySelector('.mock-excalidraw')?.getAttribute('data-theme')).toBe('light');
 
-    // Open workspace bindings selector and bind a second workspace (gpu / ml).
-    const wsButton = host.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]');
-    expect(wsButton).not.toBeNull();
+    // The workspaces' dropdown of the header binds a second workspace (GPU Box / Training).
+    const wsButton = host.querySelector<HTMLButtonElement>('[data-action="whiteboard.workspaces"] .picker-button');
+    expect(wsButton?.textContent).toContain('1 workspace');
     await act(async () => {
       wsButton!.click();
     });
-    const checkboxes = [...host.querySelectorAll<HTMLInputElement>('.whiteboard-popover input[type="checkbox"]')];
-    expect(checkboxes.length).toBeGreaterThanOrEqual(3);
-    // Toggle GPU Box / Training (third workspace option).
+    const options = [...document.querySelectorAll<HTMLElement>('.picker [role=option]')];
+    expect(options.map((o) => o.querySelector('.picker-label')?.textContent)).toEqual(['Frontend', 'Backend', 'Training']);
+    expect(options[0].getAttribute('aria-selected')).toBe('true');
     await act(async () => {
-      checkboxes[2].click();
+      options[2].click();
     });
     await flushMicrotasks();
 
@@ -745,7 +749,11 @@ describe('whiteboard plugin', () => {
     await flushMicrotasks();
 
     expect(host.querySelector('.mock-excalidraw')?.getAttribute('data-readonly')).toBe('true');
-    expect(host.querySelector<HTMLInputElement>('.whiteboard-title-input')?.disabled).toBe(true);
+    // Nothing that changes the board: no New, Save or Delete, the workspaces shown but not changed.
+    expect(host.querySelector('[data-action="whiteboard.new"]')).toBeNull();
+    expect(host.querySelector('[data-action="whiteboard.delete"]')).toBeNull();
+    expect(host.querySelector('[data-action="whiteboard.workspaces"] .picker-button')?.getAttribute('aria-disabled')).toBe('true');
+    expect(host.querySelector('[data-save-state]')?.textContent).toContain('Read-only');
 
     act(() => {
       canvasSpy.lastProps!.onSceneChange([{ id: 'attempted' }], { viewBackgroundColor: '#ffffff' }, {});
@@ -821,8 +829,8 @@ describe('whiteboard plugin', () => {
 
     const landing = host.querySelector('[data-whiteboard-landing]')!;
     expect(landing).not.toBeNull();
-    // No board bar: the landing has its own list and its own New.
-    expect(host.querySelector('.whiteboard-bar')).toBeNull();
+    // No board actions: the landing has its own list and its own New.
+    expect(host.querySelector('[data-action^="whiteboard."]')).toBeNull();
     const sections = [...landing.querySelectorAll('.whiteboard-landing-section')].map((e) => e.textContent);
     expect(sections).toEqual(['In this workspace', 'Other boards']);
     const items = () => [...landing.querySelectorAll<HTMLButtonElement>('[data-landing-item]')];
@@ -932,23 +940,37 @@ describe('whiteboard plugin', () => {
     expect(() => act(() => noteBoardOpened('board-1'))).not.toThrow();
   });
 
-  it('renames from the title by the title route, leaving the version alone, and saves the scene without the title', async () => {
+  /** The pane with its header, as the app draws them. */
+  const withHeader = (boardId: string) =>
+    createElement(
+      Fragment,
+      null,
+      createElement(WhiteboardHeader, { m: 'local', pane: 'view:v1', view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId } }),
+      pane(boardId),
+    );
+  const headerTitle = () => host.querySelector<HTMLElement>('[data-whiteboard-title]');
+  const renameField = () => host.querySelector<HTMLInputElement>('input.pane-title-edit');
+  const key = (el: HTMLElement, k: string) =>
+    act(async () => void el.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })));
+
+  it('renames in the header by the title route, leaving the version alone, and saves the scene without the title', async () => {
     vi.useFakeTimers();
     const boards = { 'board-1': makeRecord() };
     const calls = hubOf(boards);
-    await act(async () => root.render(pane('board-1')));
+    await act(async () => root.render(withHeader('board-1')));
     await settle();
+    expect(headerTitle()?.textContent).toBe('Design Board');
 
-    const input = host.querySelector<HTMLInputElement>('.whiteboard-title-input')!;
-    typeInto(input, '  Renamed Board ');
-    expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('dirty');
-    await act(async () => input.dispatchEvent(new FocusEvent('focusout', { bubbles: true })));
+    await act(async () => headerTitle()!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    typeInto(renameField()!, '  Renamed Board ');
+    await key(renameField()!, 'Enter');
     await settle();
 
     expect(calls.filter((c) => c.method === 'PUT')).toEqual([
       { method: 'PUT', url: '/api/p/whiteboard/boards/board-1/title', body: { title: 'Renamed Board' } },
     ]);
-    expect(input.value).toBe('Renamed Board');
+    expect(renameField()).toBeNull();
+    expect(headerTitle()?.textContent).toBe('Renamed Board');
     expect(boards['board-1'].version).toBe(1);
     expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v1');
     expect(boardTitleOf('board-1')).toBe('Renamed Board');
@@ -966,11 +988,35 @@ describe('whiteboard plugin', () => {
     expect(boards['board-1']).toMatchObject({ title: 'Renamed Board', version: 2 });
   });
 
+  it('renames from F2 by the pane’s rename and its menu, and never for a viewer', async () => {
+    hubOf({ 'board-1': makeRecord() });
+    await act(async () => root.render(withHeader('board-1')));
+    await settle();
+    const def = whiteboardPlugin.paneViews!.board;
+    const view = { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId: 'board-1' } as const;
+    expect(
+      def.menu!('local', view)
+        .filter(isItem)
+        .map((e) => e.label),
+    ).toEqual([t('whiteboard.panel.rename')]);
+    await act(async () => def.startRename!('local', view));
+    expect(renameField()?.value).toBe('Design Board');
+    await key(renameField()!, 'Escape');
+    expect(renameField()).toBeNull();
+
+    act(() => useStore.setState({ viewOnly: true }));
+    expect(def.menu!('local', view)).toEqual([]);
+    expect(headerTitle()?.classList.contains('editable')).toBe(false);
+    await act(async () => headerTitle()!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    expect(renameField()).toBeNull();
+    act(() => useWhiteboardUi.setState({ renaming: undefined }));
+  });
+
   it('takes a rename made elsewhere while it has unsaved edits: no conflict, and its next save keeps that title', async () => {
     vi.useFakeTimers();
     const boards = { 'board-1': makeRecord() };
     const calls = hubOf(boards);
-    await act(async () => root.render(pane('board-1')));
+    await act(async () => root.render(withHeader('board-1')));
     await settle();
 
     act(() => canvasSpy.lastProps!.onSceneChange([{ id: 'mine' }], { viewBackgroundColor: '#ffffff' }, {}));
@@ -979,7 +1025,7 @@ describe('whiteboard plugin', () => {
     boards['board-1'].updatedAt = 5000;
     await act(async () => applyWhiteboardMessage({ t: 'changed', kind: 'renamed', boardId: 'board-1', version: 1, updatedAt: 5000 }));
     await settle();
-    expect(host.querySelector<HTMLInputElement>('.whiteboard-title-input')!.value).toBe('Their Title');
+    expect(headerTitle()?.textContent).toBe('Their Title');
     expect(host.querySelector('[data-whiteboard-conflict]')).toBeNull();
     expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('dirty');
 
@@ -995,44 +1041,47 @@ describe('whiteboard plugin', () => {
       },
     ]);
     expect(boards['board-1']).toMatchObject({ title: 'Their Title', version: 2 });
-    expect(host.querySelector<HTMLInputElement>('.whiteboard-title-input')!.value).toBe('Their Title');
+    expect(headerTitle()?.textContent).toBe('Their Title');
     expect(host.querySelector('[data-save-state="saved"]')?.textContent).toContain('v2');
     expect(host.querySelector('[data-whiteboard-conflict]')).toBeNull();
   });
 
   it('keeps a title the user is typing over a rename made elsewhere, and saves the typed one', async () => {
-    vi.useFakeTimers();
     const boards = { 'board-1': makeRecord() };
     const calls = hubOf(boards);
-    await act(async () => root.render(pane('board-1')));
+    await act(async () => root.render(withHeader('board-1')));
     await settle();
 
-    const input = host.querySelector<HTMLInputElement>('.whiteboard-title-input')!;
-    typeInto(input, 'Mine');
+    await act(async () => headerTitle()!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    typeInto(renameField()!, 'Mine');
     boards['board-1'].title = 'Theirs';
     boards['board-1'].updatedAt = 5000;
     await act(async () => applyWhiteboardMessage({ t: 'changed', kind: 'renamed', boardId: 'board-1', version: 1, updatedAt: 5000 }));
     await settle();
-    expect(input.value).toBe('Mine');
-    await act(async () => {
-      vi.advanceTimersByTime(300);
-    });
+    expect(renameField()?.value).toBe('Mine');
+    await key(renameField()!, 'Enter');
     await settle();
     expect(calls.filter((c) => c.method === 'PUT')).toEqual([
       { method: 'PUT', url: '/api/p/whiteboard/boards/board-1/title', body: { title: 'Mine' } },
     ]);
-    expect(input.value).toBe('Mine');
+    expect(headerTitle()?.textContent).toBe('Mine');
   });
 
-  it('saves the scene when a rename fails, shows the failure and does not try again by itself', async () => {
+  it('keeps the field open with the reason when a rename fails, while the scene saves', async () => {
     vi.useFakeTimers();
     const boards = { 'board-1': makeRecord() };
     const calls = hubOf(boards, { titleRoute: false });
-    await act(async () => root.render(pane('board-1')));
+    await act(async () => root.render(withHeader('board-1')));
     await settle();
 
-    typeInto(host.querySelector<HTMLInputElement>('.whiteboard-title-input')!, 'New Name');
     act(() => canvasSpy.lastProps!.onSceneChange([{ id: 'drawn' }], { viewBackgroundColor: '#ffffff' }, {}));
+    await act(async () => headerTitle()!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })));
+    typeInto(renameField()!, 'New Name');
+    await key(renameField()!, 'Enter');
+    await settle();
+    expect(renameField()?.value).toBe('New Name');
+    expect(host.querySelector('.inline-edit-error')?.textContent).toContain('could not be found');
+
     await act(async () => {
       vi.advanceTimersByTime(300);
     });
@@ -1042,14 +1091,8 @@ describe('whiteboard plugin', () => {
       '/api/p/whiteboard/boards/board-1',
     ]);
     expect(boards['board-1']).toMatchObject({ title: 'Design Board', version: 2 });
-    expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('error');
-    expect(host.querySelector('.whiteboard-banner.is-error')?.textContent).toContain('could not be found');
-
-    await act(async () => {
-      vi.advanceTimersByTime(5000);
-    });
-    await settle();
-    expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(2);
+    expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('saved');
+    act(() => useWhiteboardUi.setState({ renaming: undefined }));
   });
 
   it('reads the list again on a renamed broadcast, which carries no title, also after a read already in flight', async () => {
@@ -1070,7 +1113,7 @@ describe('whiteboard plugin', () => {
     expect(boardTitleOf('board-1')).toBe('Renamed');
   });
 
-  it('shows loading and error + retry in the Boards switcher instead of empty state on list failure', async () => {
+  it('says why the Boards list is empty when it could not be read, and reads it again when opened', async () => {
     const rec = makeRecord();
     let failList = true;
     const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1099,30 +1142,31 @@ describe('whiteboard plugin', () => {
     });
     await settle();
 
-    // Clear the summary added by get() so allBoards is empty while listError is set
+    // Clear the summary added by get() so the list is empty and could not be read.
     act(() => useWhiteboards.setState({ boards: {}, order: [], loaded: false, loading: false, listError: 'Could not reach the hub.' }));
-
-    const boardsBtn = host.querySelector<HTMLButtonElement>('.whiteboard-btn[aria-haspopup="menu"]')!;
+    const button = () => host.querySelector<HTMLButtonElement>('[data-action="whiteboard.boards"] .picker-button')!;
+    const list = () => document.querySelector<HTMLElement>('.picker');
+    // It says why it is empty, not that there are none.
     await act(async () => {
-      boardsBtn.click();
+      button().click();
     });
     await settle();
+    expect(list()?.textContent).not.toContain(t('whiteboard.boardsEmpty'));
+    expect(list()?.textContent).toContain(t('whiteboard.error.failed', { error: 'boom' }).slice(0, 10));
+    await act(async () => {
+      button().click();
+    });
+    expect(list()).toBeNull();
 
-    const pop = host.querySelector('.whiteboard-popover')!;
-    expect(pop.textContent).not.toContain(t('whiteboard.boardsEmpty'));
-    const errEl = pop.querySelector('.whiteboard-popover-error')!;
-    expect(errEl).not.toBeNull();
-
-    // Retry succeeds and populates the switcher list.
+    // Opened again, it reads the list again.
     failList = false;
-    const retryBtn = errEl.querySelector<HTMLButtonElement>('button')!;
     await act(async () => {
-      retryBtn.click();
+      button().click();
     });
     await settle();
-
-    expect(pop.querySelector('.whiteboard-popover-error')).toBeNull();
-    expect(pop.textContent).toContain('Design Board');
+    expect([...document.querySelectorAll('.picker [role=option]')].map((o) => o.textContent)).toEqual([
+      expect.stringContaining('Design Board'),
+    ]);
   });
 });
 

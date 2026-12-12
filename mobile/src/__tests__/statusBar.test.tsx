@@ -128,7 +128,7 @@ describe('the stylesheets of the screen’s edges', () => {
     expect(declarations(read('src/ui/page.css'), '.m-content').padding).toBe(
       '4px var(--safe-right) calc(24px + var(--safe-bottom)) var(--safe-left)',
     );
-    expect(declarations(read('src/ui/sheet.css'), '.m-sheet').padding).toBe(
+    expect(declarations(read('src/ui/sheet.css'), '.ui-sheet.m-sheet').padding).toBe(
       '4px var(--safe-right) calc(8px + var(--safe-bottom)) var(--safe-left)',
     );
     const dialog = read('src/styles/dialog.css');

@@ -243,14 +243,15 @@ describe('Properties dialog', () => {
     const off = containSelections(window);
     try {
       await act(async () => showProperties('m', ['/home/u/src'], () => true));
-      for (const el of [document.activeElement!, dialog()!.querySelector('.modal-head button')!]) {
+      // The keyboard is in the popover, which holds no field.
+      expect(dialog()!.contains(document.activeElement)).toBe(true);
+      for (const el of [document.activeElement!, dialog()!.querySelector('.files-props-head button')!]) {
         const e = new KeyboardEvent('keydown', { key: 'a', metaKey: isMac, ctrlKey: !isMac, bubbles: true, cancelable: true });
         document.getSelection()!.removeAllRanges();
         el.dispatchEvent(e);
         expect(e.defaultPrevented).toBe(true);
         expect(document.getSelection()!.toString()).toBe(dialog()!.textContent);
       }
-      expect(document.activeElement?.textContent).toBe(t('files.props.close'));
     } finally {
       off();
       document.getSelection()!.removeAllRanges();
@@ -268,8 +269,8 @@ describe('Properties dialog', () => {
       shown = showProperties('m', ['/a', '/b'], () => false);
     });
     expect(value('total')).toBe(t('files.props.counting'));
-    expect(dialog()?.querySelector('.dialog-body')?.getAttribute('aria-busy')).toBe('true');
-    await act(async () => dialog()!.querySelector<HTMLButtonElement>('.dialog-actions button')!.click());
+    expect(dialog()?.querySelector('.files-props-body')?.getAttribute('aria-busy')).toBe('true');
+    await act(async () => dialog()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     expect(calls[0].signal?.aborted).toBe(true);
     expect(dialog()).toBeNull();
     release();

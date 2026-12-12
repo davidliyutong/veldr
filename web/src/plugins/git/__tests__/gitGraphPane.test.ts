@@ -265,26 +265,37 @@ describe('GraphPane', () => {
     }
   });
 
-  it('registers FindTarget that focuses the search input and steps matching commits', async () => {
-    const input = host.querySelector<HTMLInputElement>('.git-search input')!;
+  // The search is the app's find bar (the find key), with its count;
+  // nothing of it is drawn until it opens, and it goes as it closes.
+  it('finds commits with the find bar: its count, its steps, and closing it', async () => {
     const btn = host.querySelector<HTMLButtonElement>('.git-graph-filter')!;
     btn.focus();
     const target = activeFindTarget();
     expect(target?.id).toBe(paneFindKey('m', 'view:g'));
+    expect(host.querySelector('.find-bar')).toBeNull();
 
     await act(async () => target!.open('feature'));
+    const input = host.querySelector<HTMLInputElement>('.find-bar .find-input')!;
     expect(document.activeElement).toBe(input);
     expect(input.value).toBe('feature');
-    expect(host.querySelector('.git-search .muted')?.textContent).toBe('1/2');
+    const count = () => host.querySelector('.find-bar .find-count')?.textContent;
+    expect(count()).toBe(t('find.count', { n: 1, total: 2 }));
+    expect(rows().filter((r) => r.classList.contains('dim')).length).toBeGreaterThan(0);
 
     await act(async () => target!.next?.());
-    expect(host.querySelector('.git-search .muted')?.textContent).toBe('2/2');
+    expect(count()).toBe(t('find.count', { n: 2, total: 2 }));
 
     await act(async () => target!.previous?.());
-    expect(host.querySelector('.git-search .muted')?.textContent).toBe('1/2');
+    expect(count()).toBe(t('find.count', { n: 1, total: 2 }));
 
     await act(async () => target!.close?.());
-    expect(input.value).toBe('');
+    expect(host.querySelector('.find-bar')).toBeNull();
+    expect(rows().some((r) => r.classList.contains('dim'))).toBe(false);
+  });
+
+  it('opens the find bar from its header button', async () => {
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-action="git.graph.find"]')!.click());
+    expect(document.activeElement).toBe(host.querySelector('.find-bar .find-input'));
   });
 
   it('keeps stashes reachable via toolbar indicator and uncommitted row visible when branch filter excludes HEAD and stash base', async () => {
@@ -320,14 +331,15 @@ describe('GraphPane', () => {
     expect(descs.some((d) => d?.includes('stash@{0}'))).toBe(false);
 
     // Toolbar stash indicator highlights filtered stashes and lets user act on all stashes or clear filter.
-    const stashBtn = host.querySelector<HTMLButtonElement>('.git-graph-stashes')!;
+    const stashBtn = host.querySelector<HTMLButtonElement>('[data-action="git.graph.stashes"]')!;
     expect(stashBtn).not.toBeNull();
-    expect(stashBtn.classList.contains('filtered')).toBe(true);
     expect(stashBtn.textContent).toContain(t('git.graph.stashes', { n: 2 }));
 
     await act(async () => stashBtn.click());
     const entries = (useMenu.getState().menu?.entries ?? []).filter(isItem);
     expect(entries.map((e) => e.label)).toEqual(['stash@{0}: WIP on main', 'stash@{1}: WIP on feature', t('git.graph.showAllBranches')]);
+    // Show All Branches says how many the filter hides.
+    expect(entries[2].hint).toBe(t('git.graph.stashesFiltered', { shown: 1, hidden: 1 }));
     // Applying the out-of-filter stash works directly from its submenu.
     const mainStashActions = (entries[0].submenu ?? []).filter(isItem);
     await act(async () => mainStashActions.find((a) => a.label === t('git.stash.apply'))!.run!());

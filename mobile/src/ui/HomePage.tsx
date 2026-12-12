@@ -12,6 +12,7 @@ import { useMinuteClock } from '../../../web/src/lib/scheduler.ts';
 import { StatusDot } from '../../../web/src/ui/Badge.tsx';
 import { Dialog } from '../../../web/src/ui/Dialog.tsx';
 import { HoldButton } from '../../../web/src/ui/HoldButton.tsx';
+import { IconButton } from '../../../web/src/ui/IconButton.tsx';
 import { ListRow } from '../../../web/src/ui/ListRow.tsx';
 import { Spinner } from '../../../web/src/ui/Spinner.tsx';
 import { useAsyncAction } from '../../../web/src/ui/useAsyncAction.ts';
@@ -34,6 +35,7 @@ import type { SelectedRow } from '../app/batch.ts';
 import { useListSelection } from '../app/selectMode.ts';
 import { errorText } from './errorText.ts';
 import { useLongPress } from './longPress.ts';
+import { notConnected } from './reasons.ts';
 import { AgentDot, AgentRow, MutedMark, RowMenuButton, TerminalRow, Time, type RowPick } from './rows.tsx';
 import { RowBatchActions, SelectingBar } from './Selecting.tsx';
 import './home.css';
@@ -66,7 +68,9 @@ const openRowMenu = (target: RowTarget) => navigate({ page: 'sessionMenu', targe
 /** A permission answered from the list: Approve is held (it cannot be
  * taken back, and a tap in passing must not grant it), Deny is a tap; both
  * wait for the Hub's answer, so a second tap sends nothing twice. A click
- * that cannot be held (a screen reader's) asks in a dialog. */
+ * that cannot be held (a screen reader's) asks in a dialog. Deny comes
+ * first and Approve last, as on every request card (the kit's RequestCard,
+ * the chat's own included). */
 function QuickAnswer({ item, connected, what }: { readonly item: AttentionInboxItem; readonly connected: boolean; readonly what: string }) {
   const { session } = useApp();
   const [answer, state] = useAsyncAction((decision: 'approve' | 'deny') => session.handleQuickApproval(item, decision), errorText);
@@ -74,6 +78,9 @@ function QuickAnswer({ item, connected, what }: { readonly item: AttentionInboxI
   const off = !connected || state.busy;
   return (
     <>
+      <button type="button" disabled={off} onClick={() => void answer('deny')} data-action="deny">
+        {t('chat.deny')}
+      </button>
       <HoldButton
         hint={t('home.holdApprove')}
         disabled={off}
@@ -83,9 +90,6 @@ function QuickAnswer({ item, connected, what }: { readonly item: AttentionInboxI
       >
         {state.busy ? <Spinner /> : t('chat.approve')}
       </HoldButton>
-      <button type="button" disabled={off} onClick={() => void answer('deny')} data-action="deny">
-        {t('chat.deny')}
-      </button>
       {asking && (
         <Dialog title={t('home.approveTitle', { what })} onCancel={() => setAsking(false)}>
           <div className="dialog-actions">
@@ -243,17 +247,13 @@ export function HomePage({ workspaces, machines, attention }: HomePageProps) {
       actions={
         <>
           {(connected || pairing) && (
-            <button
-              type="button"
-              className="icon"
-              title={t('hubs.refresh')}
-              aria-label={t('hubs.refresh')}
-              aria-busy={syncing}
-              disabled={!connected || syncing}
-              onClick={() => void hub.syncAllHubData(true)}
-            >
-              <RefreshCw className={syncing ? 'spin' : undefined} />
-            </button>
+            <IconButton
+              icon={<RefreshCw className={syncing ? 'spin' : undefined} aria-hidden />}
+              label={t('hubs.refresh')}
+              busy={syncing}
+              disabledReason={!connected ? notConnected() : syncing ? 'running' : undefined}
+              onPress={() => void hub.syncAllHubData(true)}
+            />
           )}
           <MoreButton label={t('menu.title')} onOpen={() => navigate({ page: 'menu', menu: 'root' })} />
         </>

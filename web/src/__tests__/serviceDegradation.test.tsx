@@ -554,7 +554,7 @@ describe('service contract degradation matrix (all contracts.ts tokens)', () => 
 
         // Retry until FAULT_THRESHOLD faults trip the circuit breaker.
         for (let attempt = 1; attempt < FAULT_THRESHOLD; attempt++) {
-          const retryBtn = hostEl.querySelector<HTMLButtonElement>('.plugin-error button.btn')!;
+          const retryBtn = hostEl.querySelector<HTMLButtonElement>('.plugin-error button')!;
           expect(retryBtn).not.toBeNull();
           await withExpectedConsole(async () => {
             await act(async () => retryBtn.click());
@@ -569,7 +569,7 @@ describe('service contract degradation matrix (all contracts.ts tokens)', () => 
 
         // Fix the provider and click Resume -> plugin re-activates cleanly and renders normally.
         shouldThrow = false;
-        const resumeBtn = hostEl.querySelector<HTMLButtonElement>('.plugin-error button.btn')!;
+        const resumeBtn = hostEl.querySelector<HTMLButtonElement>('.plugin-error button')!;
         await act(async () => {
           resumeBtn.click();
           await flushMicrotasks();
@@ -677,7 +677,7 @@ describe('production consumer degradation: PdfViewerService + MediaView', () => 
     expect(hostEl.querySelector('[role="alert"]')?.textContent).toContain('pdfjs worker crash');
 
     for (let attempt = 1; attempt < FAULT_THRESHOLD; attempt++) {
-      const btn = hostEl.querySelector<HTMLButtonElement>('.plugin-error button.btn')!;
+      const btn = hostEl.querySelector<HTMLButtonElement>('.plugin-error button')!;
       await withExpectedConsole(async () => {
         await act(async () => {
           btn.click();
@@ -692,7 +692,7 @@ describe('production consumer degradation: PdfViewerService + MediaView', () => 
 
     // Recover after fixing provider and pressing Resume.
     broken = false;
-    const resumeBtn = hostEl.querySelector<HTMLButtonElement>('.plugin-error button.btn')!;
+    const resumeBtn = hostEl.querySelector<HTMLButtonElement>('.plugin-error button')!;
     await act(async () => {
       resumeBtn.click();
       await flushMicrotasks();

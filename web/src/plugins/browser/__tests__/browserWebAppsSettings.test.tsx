@@ -157,12 +157,47 @@ describe('Web Apps settings: a master–detail list', () => {
     expect((puts[0]!.body as { apps: WebApp[] }).apps[0]).toEqual({ ...CONSOLE, name: 'Cloud console' });
     expect(q('[data-testid="webapps-select-app-console"]')?.textContent).toBe('Cloud console');
 
-    // An address that is not one says why and saves nothing.
+    // An address that is not one says why, as its row's note, and saves nothing.
     const url = q<HTMLInputElement>('[data-testid="webapps-app-url"]')!;
     await type(url, 'not a url');
     await press(url, 'Enter');
-    expect(host!.textContent).toContain(t('browser.webApps.invalidUrl'));
+    expect(url.closest('.setting')!.querySelector('[role="alert"]')?.textContent).toBe(t('browser.webApps.invalidUrl'));
+    expect(url.getAttribute('aria-invalid')).toBe('true');
     expect(calls.filter((c) => c.method === 'PUT')).toHaveLength(1);
+  });
+
+  it('draws the chosen app’s fields, and a form’s, as setting rows: name, control, what needs the width under it', async () => {
+    fakeBrowserApi();
+    seed();
+    await mount();
+    await click(q('[data-testid="webapps-select-app-console"]'));
+    const titles = (sel: string) => Array.from(host!.querySelectorAll(`${sel} .setting-title`)).map((e) => e.textContent);
+    expect(titles('[data-testid="webapps-app-detail"]')).toEqual([
+      t('browser.webApps.appName'),
+      t('browser.webApps.appUrl'),
+      t('browser.webApps.appProfile'),
+      t('browser.webApps.appUserAgent'),
+      t('browser.webApps.appIcon'),
+      t('browser.webApps.appNewTabMenu'),
+    ]);
+    // Each control at its row's end; a hint is its description.
+    expect(q('[data-testid="webapps-app-name"]')!.closest('.setting-end')).not.toBeNull();
+    expect(q('[data-testid="webapps-app-new-tab-menu"] .setting-desc')?.textContent).toBe(t('browser.webApps.appNewTabMenuHint'));
+    expect(q('[data-testid="webapps-app-new-tab-menu"] [role="switch"]')!.getAttribute('aria-describedby')).toBe(
+      q('[data-testid="webapps-app-new-tab-menu"] .setting-desc')!.id,
+    );
+    // A profile's color: the text at the end, the swatches under it.
+    await click(q('[data-testid="webapps-select-profile-work"]'));
+    expect(titles('[data-testid="webapps-profile-detail"]')).toEqual([
+      t('browser.webApps.profileName'),
+      t('browser.webApps.profileColor'),
+      t('browser.webApps.profileApps'),
+    ]);
+    expect(q('[data-testid="webapps-profile-detail"] .setting-wide .webapps-swatch')).not.toBeNull();
+    // The form adding an app: the same rows.
+    await click(q('[data-testid="webapps-add-app"]'));
+    expect(titles('[data-testid="webapps-app-form"]')[0]).toBe(t('browser.webApps.appName'));
+    expect(document.activeElement).toBe(q('[data-testid="webapps-app-form"] [data-testid="webapps-app-name"]'));
   });
 
   it('takes an app out of the new-tab menu with its switch, and puts it back', async () => {
@@ -232,6 +267,25 @@ describe('Web Apps settings: a master–detail list', () => {
     expect(profile.map((i) => i.label)).toContain(t('browser.webApps.deleteProfile'));
     await act(async () => profile[0].run!());
     expect(q('[data-testid="webapps-profile-detail"]')).not.toBeNull();
+  });
+
+  it("draws the apps and profiles as the kit's lists: the chosen row is current, a row's ⋯ opens its menu", async () => {
+    fakeBrowserApi();
+    seed();
+    await mount();
+    expect(host!.querySelectorAll('[data-collection="list"]')).toHaveLength(2);
+    const consoleRow = () => q('[data-testid="webapps-app-row-console"]')!.closest('[role="row"]')!;
+    expect(consoleRow().getAttribute('aria-current')).toBeNull();
+    await click(q('[data-testid="webapps-select-app-console"]'));
+    expect(consoleRow().getAttribute('aria-current')).toBe('true');
+    // Open is the row's own button; its "⋯" opens the row's menu.
+    expect(consoleRow().querySelector(`[aria-label="${t('browser.webApps.openApp')}"]`)).not.toBeNull();
+    await click(consoleRow().querySelector('[data-row-menu]'));
+    expect((useMenu.getState().menu?.entries ?? []).filter(isItem)[0]?.label).toBe(t('browser.webApps.openApp'));
+    // The chosen one's actions are a toolbar that does not wrap.
+    expect(q('[data-testid="webapps-app-detail"] [role="toolbar"] [data-action="remove"]')?.textContent).toContain(
+      t('browser.webApps.remove'),
+    );
   });
 
   it('adds an app from its form and chooses it', async () => {

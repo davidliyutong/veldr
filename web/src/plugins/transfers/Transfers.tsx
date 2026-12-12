@@ -1,34 +1,32 @@
-// The uploads panel: a status bar button, shown once this browser has
-// uploaded a pasted or dropped file, opens a list of the uploads running and
-// waiting (progress, speed, time left, cancel) and the finished ones
-// (preview, copy the path, forget). A finished upload's menu also shows it
-// in the explorer, opens it in the editor, and on the hub's own machine
-// shows it in the system's file manager. See transfers.ts.
+// The uploads in the status bar's transfers popover (Status.tsx): the
+// uploads of pasted and dropped files and the copies from another machine,
+// running and waiting (each a long task: progress, speed, time left,
+// cancel), and the finished ones (preview, show in the explorer, forget).
+// A finished upload's menu also opens it in the editor, copies its path,
+// and on the hub's own machine shows it in the system's file manager. See
+// transfers.ts.
 
-import type { MouseEvent } from 'react';
 import { ArrowUpFromLine, Copy, Eye, FilePen, FolderSearch, X } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { actions } from '../../actions';
 import { t } from '../../i18n';
-import { openMenu, type MenuEntry } from '../../contextMenu';
+import type { MenuEntry } from '../../contextMenu';
 import { FileOpenerService, serviceRegistry } from '../platform';
-import { copyWithFeedback } from '../../ui';
-import { CopyButton } from '../../ui/CopyButton';
+import { copyWithFeedback, IconButton } from '../../ui';
 import { formatSize } from '../../lib/files';
 import { shortPath } from '../../lib/machine';
 import {
-  activeProgress,
   cancelAllUploads,
   cancelUpload,
   cancellable,
   clearUploadHistory,
   forgetUpload,
   restoreUploadHistory,
-  useTransfers,
   type Transfer,
 } from '../../transfers';
 import { duration } from '../../ui/time';
-import { confirmCancel, forgetHistory, TransferRow, TransferTray } from './TransferPanel';
+import { confirmCancel, hideTransfers, TransferRow, type TransferSection } from './rows';
+import { uploadTaskId } from './tasks';
 
 /** The line under an upload's name: how far it is or how it ended. */
 export function detail(x: Transfer): string {
@@ -52,43 +50,39 @@ export function detail(x: Transfer): string {
   }
 }
 
+/** Shows a finished upload where it landed: the popover gives way to the
+ * pane or the explorer it opens. */
+function preview(x: Transfer, path: string) {
+  hideTransfers();
+  void actions.openPreview(x.m, path);
+}
+function revealInExplorer(x: Transfer, path: string) {
+  hideTransfers();
+  serviceRegistry.peek(FileOpenerService)?.revealInExplorer(x.m, path);
+}
+
 /** What an upload's menu offers: the file where it landed on the machine
  * (preview, editor, explorer, the system's file manager on the hub's own
  * machine), its path, and the row's own actions. */
 export function uploadMenu(x: Transfer): MenuEntry[] {
   const known = !!useStore.getState().machines[x.m];
   const opener = serviceRegistry.peek(FileOpenerService);
-  const close = () => useTransfers.getState().setPanel(false);
   const path = x.status === 'done' ? x.path : undefined;
   return [
     ...(path && known
       ? [
-          {
-            label: t('transfers.preview'),
-            icon: <Eye />,
-            run: () => {
-              close();
-              void actions.openPreview(x.m, path);
-            },
-          },
+          { label: t('transfers.preview'), icon: <Eye />, run: () => preview(x, path) },
           ...(opener
             ? [
                 {
                   label: t('transfers.openEditor'),
                   icon: <FilePen />,
                   run: () => {
-                    close();
+                    hideTransfers();
                     void opener.openEditor(x.m, path);
                   },
                 },
-                {
-                  label: t('transfers.showInExplorer'),
-                  icon: <FolderSearch />,
-                  run: () => {
-                    close();
-                    opener.revealInExplorer(x.m, path);
-                  },
-                },
+                { label: t('transfers.showInExplorer'), icon: <FolderSearch />, run: () => revealInExplorer(x, path) },
                 ...revealInSystemEntry(x.m, path),
               ]
             : []),
@@ -117,10 +111,7 @@ function revealInSystemEntry(m: string, path: string): MenuEntry[] {
 
 function Row({ x }: { x: Transfer }) {
   const home = useStore((s) => s.machines[x.m]?.info?.home);
-  const known = useStore((s) => !!s.machines[x.m]);
   const where = x.path ? shortPath(x.path, home) : x.dir ? shortPath(x.dir, home) : t('transfers.uploadDir');
-  const running = x.status === 'uploading' || x.status === 'finishing';
-  const finished = x.status === 'done' || x.status === 'failed' || x.status === 'cancelled';
   return (
     <TransferRow
       status={x.status}
@@ -128,67 +119,60 @@ function Row({ x }: { x: Transfer }) {
       name={x.name}
       machine={x.machine}
       where={where}
-      whereTitle={x.path ?? x.dir}
-      bar={running ? { pct: x.size ? Math.min(100, (x.sent / x.size) * 100) : 100 } : undefined}
       detail={detail(x)}
-      detailTitle={x.status === 'failed' ? x.error : undefined}
       ended={x.ended}
-      onContextMenu={(e: MouseEvent) => openMenu(e, uploadMenu(x))}
-    >
-      {cancellable(x) && (
-        <button className="icon" title={t('transfers.cancel')} aria-label={t('transfers.cancel')} onClick={() => cancelUpload(x.id)}>
-          <X />
-        </button>
-      )}
-      {x.status === 'done' && x.path && (
-        <>
-          <button
-            className="icon"
-            title={t('transfers.preview')}
-            aria-label={t('transfers.preview')}
-            disabled={!known}
-            onClick={() => {
-              useTransfers.getState().setPanel(false);
-              void actions.openPreview(x.m, x.path!);
-            }}
-          >
-            <Eye />
-          </button>
-          <CopyButton text={x.path!} label={t('transfers.copyPath')} />
-        </>
-      )}
-      {finished && (
-        <button className="icon" title={t('transfers.forget')} aria-label={t('transfers.forget')} onClick={() => forgetUpload(x.id)}>
-          <X />
-        </button>
-      )}
-    </TransferRow>
-  );
-}
-
-/** Status bar entry: the uploads of this browser. */
-export function TransfersTray() {
-  return (
-    <TransferTray
-      list={useTransfers}
-      icon={ArrowUpFromLine}
-      title={t('transfers.title')}
-      none={t('transfers.none')}
-      count={(active) => {
-        const { sent, size } = activeProgress(active);
-        return t('transfers.tray', { n: active.length, pct: size ? Math.floor((sent / size) * 100) : 0 });
-      }}
-      canCancelAll={(active) => active.filter(cancellable).length > 1}
-      cancelAll={cancelAllUploads}
-      clear={() => forgetHistory(useTransfers, clearUploadHistory, restoreUploadHistory, t('transfers.cleared'))}
-      remove={(x) =>
-        cancellable(x)
-          ? () => void confirmCancel(x.name, () => cancelUpload(x.id))
-          : x.status === 'done' || x.status === 'failed' || x.status === 'cancelled'
-            ? () => forgetUpload(x.id)
-            : undefined
-      }
-      row={Row}
     />
   );
 }
+
+/** A finished upload's buttons: open it (its preview), show it in the
+ * explorer, forget it. */
+function Actions({ x }: { x: Transfer }) {
+  const known = useStore((s) => !!s.machines[x.m]);
+  const path = x.status === 'done' ? x.path : undefined;
+  const explorer = !!serviceRegistry.peek(FileOpenerService);
+  return (
+    <>
+      {path && (
+        <>
+          <IconButton
+            icon={Eye}
+            label={t('transfers.preview')}
+            disabledReason={known ? undefined : 'offline'}
+            data-upload-open=""
+            onPress={() => preview(x, path)}
+          />
+          {explorer && (
+            <IconButton
+              icon={FolderSearch}
+              label={t('transfers.showInExplorer')}
+              disabledReason={known ? undefined : 'offline'}
+              data-upload-reveal=""
+              onPress={() => revealInExplorer(x, path)}
+            />
+          )}
+        </>
+      )}
+      <IconButton icon={X} label={t('transfers.forget')} onPress={() => forgetUpload(x.id)} />
+    </>
+  );
+}
+
+/** The uploads of this browser, as the popover lists them. */
+export const uploadsSection: TransferSection<Transfer> = {
+  icon: ArrowUpFromLine,
+  taskId: (x) => uploadTaskId(x.id),
+  row: Row,
+  actions: (x) => <Actions x={x} />,
+  cancellable,
+  cancelAll: cancelAllUploads,
+  clearHistory: clearUploadHistory,
+  restoreHistory: restoreUploadHistory,
+  remove: (x) =>
+    cancellable(x)
+      ? () => void confirmCancel(x.name, () => cancelUpload(x.id))
+      : x.status === 'done' || x.status === 'failed' || x.status === 'cancelled'
+        ? () => forgetUpload(x.id)
+        : undefined,
+  menu: uploadMenu,
+};

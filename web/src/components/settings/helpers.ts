@@ -97,10 +97,14 @@ export function optionDetail(key: string, option: string): { description?: strin
   };
 }
 
-/** How an enum is chosen: its control, else side by side when it has at
- * most three values, else from a list. The count of all its values decides,
- * whatever the language, so settings of one vocabulary look alike. */
-export function enumControl(d: Pick<SettingDef, 'control' | 'enum'>): 'segmented' | 'select' {
+/** How an enum is chosen (docs/features/52, Choosing a control): from a
+ * list when its set of options grows, however few it has today, so adding
+ * one never changes its control (the hub refuses a segmented one); else its
+ * control; else side by side when it has at most three values, else from a
+ * list. The count of all its values decides, whatever the language, so
+ * settings of one vocabulary look alike. */
+export function enumControl(d: Pick<SettingDef, 'control' | 'enum' | 'growing'>): 'segmented' | 'select' {
+  if (d.growing) return 'select';
   return d.control ?? ((d.enum?.length ?? 0) <= 3 ? 'segmented' : 'select');
 }
 

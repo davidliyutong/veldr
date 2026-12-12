@@ -55,6 +55,11 @@ class Conn {
   private lastActiveSent = 0;
   private connectedOnce = false;
   connected = false;
+  /** How the event channel last closed (its close code) and when; the
+   * status bar's connection says why. */
+  lastClose?: { code: number; at: number };
+  /** When the next attempt to connect starts, while one waits. */
+  nextAttempt?: number;
 
   start(listener: Listener) {
     this.listener = listener;
@@ -97,17 +102,21 @@ class Conn {
     ws.onmessage = (e) => {
       if (this.ws === ws) this.onMessage(e);
     };
-    ws.onclose = () => {
+    ws.onclose = (e?: CloseEvent) => {
       if (this.ws !== ws) return;
       this.flushIncoming();
       if (openedAt !== undefined && performance.now() - openedAt >= RETRY_RESET_MS) this.backoff = BACKOFF_MIN_MS;
       const was = this.connected;
       this.connected = false;
       this.ws = undefined;
+      if (was || !this.lastClose) this.lastClose = { code: typeof e?.code === 'number' ? e.code : 1006, at: Date.now() };
+      const delay = retryDelay(this.backoff);
+      this.nextAttempt = Date.now() + delay;
       this.retryTimer = setTimeout(() => {
         this.retryTimer = undefined;
+        this.nextAttempt = undefined;
         this.connect();
-      }, retryDelay(this.backoff));
+      }, delay);
       this.backoff = Math.min(this.backoff * 2, 5000);
       if (was) this.listener?.onConnection(false);
     };
@@ -237,6 +246,17 @@ class Conn {
 
   stop(machine: string) {
     this.send({ t: 'stop', m: machine });
+  }
+
+  /** Connects at once rather than at the next attempt (the status bar's
+   * Retry); nothing while connected or connecting. */
+  reconnectNow() {
+    if (this.ws || this.retryTimer === undefined) return;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    this.nextAttempt = undefined;
+    this.backoff = BACKOFF_MIN_MS;
+    this.connect();
   }
 
   /** Closes the active event socket and clears pending reconnect/flush timers. */

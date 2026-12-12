@@ -14,7 +14,7 @@
   position: absolute;
   inset: 0;
   pointer-events: none;
-  z-index: 12;
+  z-index: 10;
   overflow: hidden;
 }
 
@@ -147,12 +147,14 @@
 }
 
 @media (hover: hover) {
-  .tp-action-btn:hover:not(:disabled) {
+  .tp-action-btn:hover:not(:disabled, [aria-disabled='true']) {
     border-color: var(--accent);
   }
 }
 
-.tp-action-btn:disabled {
+/* One that cannot act now says why in its tooltip (aria-disabled). */
+.tp-action-btn:disabled,
+.tp-action-btn[aria-disabled='true'] {
   opacity: 0.5;
   cursor: default;
 }
@@ -263,12 +265,13 @@
 }
 
 @media (hover: hover) {
-  .tp-picker-row:hover:not(:disabled) {
+  .tp-picker-row:hover:not([aria-disabled='true']) {
     border-color: var(--accent);
   }
 }
 
-.tp-picker-row:disabled {
+/* A row that cannot be chosen now says why in its tooltip (aria-disabled). */
+.tp-picker-row[aria-disabled='true'] {
   opacity: 0.6;
   cursor: default;
 }
@@ -331,7 +334,7 @@
 }
 
 /* The pane header's preview button while the session is to be chosen. */
-.agents-preview-toggle[data-needs-choice='true'] {
+[data-agents-preview][data-needs-choice='true'] {
   color: var(--warning);
 }
 
@@ -379,6 +382,10 @@
   }
 }
 
+.tp-blocked-dismiss {
+  display: inline-flex;
+}
+
 .tp-blocked-toast {
   position: absolute;
   top: 32px;
@@ -397,9 +404,7 @@
   box-shadow: 0 2px 8px var(--shadow);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .tp-pull-pill,
-  .tp-handle-grip {
-    transition: none;
-  }
+:root[data-motion='reduced'] .tp-pull-pill,
+:root[data-motion='reduced'] .tp-handle-grip {
+  transition: none;
 }

@@ -1,11 +1,11 @@
 // The one microphone button of dictation (a composer's, a terminal pane's
 // header): it starts a dictation into its target, and while that listens it
 // shows Pause and pauses it; pressed again it resumes. toggleDictation does
-// the same for the editors' "Dictate" action.
+// the same for the editors' "Dictate" action. The kit's IconButton: its
+// tooltip names push-to-talk's key, and while it cannot start it says why.
 import { Mic, Pause } from 'lucide-react';
 import { t } from '../../i18n';
-import { useKeys } from '../../keybindings';
-import { withKey } from '../../keymap';
+import { IconButton } from '../../ui';
 import { useDictation, type DictationTargetInfo } from './dictation';
 import { PUSH_TO_TALK } from './pushToTalk';
 
@@ -23,28 +23,25 @@ export interface MicButtonProps {
   target: () => DictationTargetInfo;
   kind: DictationTargetInfo['kind'];
   id: string;
-  /** Its look where it sits (a composer's icon button, a pane header's). */
-  className?: string;
+  /** Its target takes no text now (a composer sending). */
   disabled?: boolean;
   tabIndex?: number;
 }
 
-export function MicButton({ target, kind, id, className = 'ghost sm icon', disabled, tabIndex }: MicButtonProps) {
+export function MicButton({ target, kind, id, disabled, tabIndex }: MicButtonProps) {
   const flushing = useDictation((s) => s.flushing);
   const recording = useDictation((s) => isLive(s.phase) && s.target?.kind === kind && s.target.id === id);
-  const startHint = useKeys(() => withKey(t('ai.speech.startHint'), PUSH_TO_TALK));
   return (
-    <button
-      type="button"
-      className={`${className} ai-speech-btn${recording ? ' is-recording' : ''}`}
-      disabled={disabled || flushing}
+    <IconButton
+      icon={recording ? Pause : Mic}
+      label={recording ? t('ai.speech.pause') : t('ai.speech.start')}
+      command={recording ? undefined : PUSH_TO_TALK}
+      pressed={recording}
       tabIndex={tabIndex}
-      aria-pressed={recording}
-      aria-label={recording ? t('ai.speech.pause') : t('ai.speech.start')}
-      title={recording ? t('ai.speech.pause') : startHint}
-      onClick={() => toggleDictation(target())}
-    >
-      {recording ? <Pause aria-hidden /> : <Mic aria-hidden />}
-    </button>
+      disabledReason={disabled || flushing ? 'running' : undefined}
+      onPress={() => toggleDictation(target())}
+      data-speech={kind}
+      data-recording={recording || undefined}
+    />
   );
 }

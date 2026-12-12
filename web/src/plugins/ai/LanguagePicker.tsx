@@ -1,10 +1,10 @@
-// A searchable list of target languages (components/Picker.tsx): the
+// A searchable list of target languages (ui/Dropdown.tsx): the
 // common ones by their names, found also by their own names and codes, a
 // row that takes any other language by its tag, and, where a setting may
 // leave it to the interface, "Follow interface language" ('').
 import { useMemo } from 'react';
 import { hasMessage, locale, t } from '../../i18n';
-import { Picker, type PickerItem } from '../../components/Picker';
+import { Dropdown, type DropdownItem } from '../../ui';
 import type { SettingControlProps } from '../api';
 import { defaultTargetLanguage } from './api';
 import { canonicalLanguageTag, languageLabel, languageOptions } from './languages';
@@ -20,8 +20,8 @@ export interface LanguagePickerProps {
   'aria-label'?: string;
 }
 
-export function languagePickerItems(value: string, follow: boolean, uiLocale: string = locale): PickerItem[] {
-  const items: PickerItem[] = [];
+export function languagePickerItems(value: string, follow: boolean, uiLocale: string = locale): DropdownItem[] {
+  const items: DropdownItem[] = [];
   if (follow) items.push({ value: '', label: t('ai.lang.follow'), description: languageLabel(defaultTargetLanguage(uiLocale), uiLocale) });
   for (const o of languageOptions(uiLocale)) {
     items.push({ value: o.code, label: o.label, description: o.native !== o.label ? o.native : undefined, keywords: o.keywords });
@@ -35,7 +35,7 @@ export function languagePickerItems(value: string, follow: boolean, uiLocale: st
 
 /** The row that takes the language a query names by its tag, unless the
  * list has it; undefined for none. */
-export function languageTagRow(items: readonly PickerItem[], query: string): string | undefined {
+export function languageTagRow(items: readonly DropdownItem[], query: string): string | undefined {
   const tag = canonicalLanguageTag(query);
   if (!tag || items.some((i) => i.value.toLowerCase() === tag.toLowerCase())) return undefined;
   return t('ai.lang.useCode', { code: tag });
@@ -45,7 +45,7 @@ export function LanguagePicker({ value, onChange, follow = false, disabled, clas
   const items = useMemo(() => languagePickerItems(value, follow), [value, follow]);
   const create = (query: string) => languageTagRow(items, query);
   return (
-    <Picker
+    <Dropdown
       items={items}
       value={value}
       onChange={onChange}

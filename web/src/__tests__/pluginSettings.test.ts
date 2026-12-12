@@ -138,10 +138,10 @@ describe("plugins' settings pages", () => {
   it("opens a plugin's page from its row, with its switch, and says when it is off", async () => {
     await act(async () => navButton('Plugins').click());
     const row = host.querySelector('[data-plugins-page] [data-plugin="usage"]')!;
-    const open = row.querySelector<HTMLButtonElement>('.plugin-settings')!;
+    const open = row.querySelector<HTMLButtonElement>('[data-plugin-settings]')!;
     expect(open.getAttribute('aria-label')).toBe(t('plugins.page.settings', { plugin: t('usage.title') }));
     // Plugins without a page of settings have no button.
-    expect(host.querySelector('[data-plugins-page] [data-plugin="git"] .plugin-settings')).toBeNull();
+    expect(host.querySelector('[data-plugins-page] [data-plugin="git"] [data-plugin-settings]')).toBeNull();
     await act(async () => open.click());
     expect(host.querySelector('.settings-page-title')?.textContent).toBe(t('usage.title'));
     for (let i = 0; i < 60 && !host.querySelector('[data-key="usage.claudeKeychain"]'); i++) {
@@ -168,7 +168,7 @@ describe("plugins' settings pages", () => {
     // Always on: no off note, "Always on" for a switch.
     expect(host.querySelector('.plugin-header[data-plugin="demo"]')?.textContent).toContain(t('plugins.page.always'));
     await act(async () => navButton('Plugins').click());
-    expect(host.querySelector('[data-plugins-page] [data-plugin="demo"] .plugin-settings')).not.toBeNull();
+    expect(host.querySelector('[data-plugins-page] [data-plugin="demo"] [data-plugin-settings]')).not.toBeNull();
   });
 
   it("finds a plugin's settings by search", async () => {
@@ -194,7 +194,7 @@ describe("plugins' settings pages", () => {
     });
     await act(async () => navButton('Plugins').click());
     const guiRow = host.querySelector('[data-plugins-page] [data-plugin="gui"]')!;
-    const gear = guiRow.querySelector<HTMLButtonElement>('.plugin-settings');
+    const gear = guiRow.querySelector<HTMLButtonElement>('[data-plugin-settings]');
     expect(gear).not.toBeNull();
     await act(async () => gear!.click());
     expect(host.querySelector('.settings-page-title')?.textContent).toBe(t('settings.section.gui'));

@@ -141,7 +141,8 @@ afterEach(() => {
 describe('a web link of a machine’s document', () => {
   it('names its address in its tooltip, whatever its text', async () => {
     await show({ m: 'a', dir: '/home/u' });
-    const title = (text: string) => [...host.querySelectorAll('a')].find((e) => e.textContent === text)?.getAttribute('title');
+    // The content's hint (ContentHints), not a native title.
+    const title = (text: string) => [...host.querySelectorAll('a')].find((e) => e.textContent === text)?.getAttribute('data-tip');
     expect(title('Install guide')).toBe('http://localhost:2375/containers/json');
     expect(title('app')).toBe('http://localhost:3000/x');
     expect(title('site')).toBe('https://example.com/a');

@@ -9,7 +9,9 @@ import type { MessageKey } from '../i18n';
 import type { AgentStatus } from '../lib/machine';
 import type { SettingDef, SettingsDomainId, SettingValue } from '../settings';
 import type { NotificationTarget } from '../host';
+import type { ObjectKind, ObjectRef, ObjectRefOf } from '../objects';
 import type { Leaf, PluginView, TerminalLeaf } from '../term/layout';
+import type { DisabledReason } from '../ui/disabled';
 import type { StandaloneRoute } from '../windowMode';
 import type { ActivationEvent, OverlayDef, PluginCapability, PluginContext, PluginTrustTier } from './platform';
 
@@ -129,10 +131,61 @@ export interface PaneViewDef {
   component: ComponentType<PaneViewProps>;
 }
 
-/** What runs a command declared in backend/kernel/config/keybindings. */
+/** The objects a command is given to act on (objects.ts). */
+export type CommandTargets = readonly ObjectRef[];
+
+/** How a command was started, besides its targets. */
+export interface RunOptions {
+  /** The user held its menu item, which said what ends (MenuItem.hold): the
+   * guard is answered and the command asks no more about it (actions/
+   * context.ts CloseOptions). */
+  held?: boolean;
+  /** Where what it asks for opens (a name in a quick input): under the
+   * control it was started from (its menu's button, its row). Absent (a
+   * key, the palette, the application menu) it asks at the top of the
+   * window, where the palette was. */
+  anchor?: Element | { x: number; y: number };
+}
+
+/** What runs a command declared in backend/kernel/config/keybindings, and
+ * how menus, the palette and the application menu show it. Called without
+ * targets (its key, the palette, the application menu) it acts on what is
+ * focused or shown, as it always has; called with targets (a menu's object,
+ * a selection) on those, of the kinds it declares. keymap.ts refuses
+ * targets of other kinds before any member sees them. */
 export interface CommandDef {
-  enabled?(): boolean;
-  run(): void;
+  /** The kinds of object it acts on when given them; none: it takes none. */
+  targets?: readonly ObjectKind[];
+  /** It acts on several targets at once (closing tabs); else on one. */
+  multiple?: boolean;
+  /** Whether it can run now, on the targets when given. */
+  enabled?(targets?: CommandTargets): boolean;
+  /** Why it cannot run (enabled() false), as its disabled item says: the
+   * page is view only, the machine is not connected. */
+  disabledReason?(targets?: CommandTargets): DisabledReason | undefined;
+  run(targets?: CommandTargets, opts?: RunOptions): void;
+  /** The objects its key acts on now (the focused pane, the tab shown), so
+   * a menu item for other objects shows no key; [] when its key acts on no
+   * object of its kinds. Absent: its key is shown with any targets. */
+  keyTargets?(): CommandTargets | undefined;
+  /** What a pointer holds its menu item for (MenuItem.hold): the text that
+   * says what ends, undefined when nothing does. Held, it runs with `held`. */
+  hold?(targets?: CommandTargets): string | undefined;
+  /** A command that acts with one of several (an agent to hand to): its
+   * menu items open these beside themselves, while its run (a key, the
+   * palette) asks for one in a list. */
+  submenu?(targets?: CommandTargets): MenuEntry[];
+  /** It ends or removes something: its items are drawn as dangerous. */
+  danger?: boolean;
+  /** Its icon in menus. */
+  icon?: IconComponent;
+  /** Its name in the page (menus, the palette, the shortcuts) when it is
+   * not command.<id>; the application menu, drawn by the shell from its
+   * own strings, names it by command.<id> still. */
+  label?: MessageKey;
+  /** Its name on several targets, counting them as {n} (Close 3 Tabs): the
+   * menu of a selection, its bar and the palette over it name it so. */
+  labelMany?: MessageKey;
   /** Permitted inside a detached standalone tab window (shortcuts, menu, palette). */
   detached?: boolean;
   /** Intercepted in capture phase inside Monaco editors and pane inputs (when enabled()).
@@ -182,6 +235,9 @@ export interface SettingControlProps {
   d: SettingDef;
   value: SettingValue;
   disabled: boolean;
+  /** Why it cannot change now (view only, a flag, what it requires), for
+   * its hint; set whenever disabled is. */
+  disabledReason?: DisabledReason;
   onChange(v: SettingValue): void;
 }
 
@@ -277,6 +333,9 @@ export interface StatusWidgetDef {
    * in this browser while that setting is on, its row in Settings says so
    * (localOverrides.ts). */
   setting?: string;
+  /** How long it stays as the status bar narrows (higher stays longer; 20
+   * by default, the bar's commands 10): the lowest fold into its "⋯". */
+  priority?: number;
 }
 
 export type StatusItemDef = ComponentType | StatusWidgetDef;
@@ -294,7 +353,7 @@ export interface TerminalHeaderProps {
 }
 
 /** Buttons a plugin adds to a terminal pane's header, before the pane's
- * own (PaneHeader.tsx; registry.ts TerminalHeaderActions). The header is
+ * own (PaneHeader.tsx terminalHeaderItems). The header is
  * one stop of the Tab key, its buttons reached with the arrows: they take
  * tabIndex -1. A press leaves the keyboard where it is. */
 export type HeaderActionsComponent = ComponentType<TerminalHeaderProps>;
@@ -305,7 +364,16 @@ export interface HeaderActionEntry {
   /** Optional unique id matched by lazyPlugin stubs. */
   id?: string;
   component: HeaderActionsComponent;
-  /** Keep visible even in narrow terminal headers (<26rem) instead of hiding into the menu. */
+  /** How long its buttons stay as the header narrows (the kit's
+   * ActionBar): higher stays longer, the lowest folding first into the
+   * header's menu ("⋯"), as their buttons' names; 0 by default. The pane's
+   * own buttons have 20 (split) to 40. The app's own, the most used staying
+   * longest: program windows 50 (a window opened is found there), the
+   * agent's preview 45 (an agent's transcript is read there while it runs),
+   * dictation 35 (turned on to be used often), Continue in Chat 25 (a
+   * hand-off made once), VS Code's three 5 (each has its key and menu item). */
+  priority?: number;
+  /** Never folds into the header's menu (the highest priority). */
   keepInNarrow?: boolean;
 }
 
@@ -315,35 +383,104 @@ export function isHeaderActionEntry(item: HeaderActionDef): item is HeaderAction
   return typeof item === 'object' && item !== null && 'component' in item;
 }
 
-/** Typed context payloads for core context-menu contribution slots. */
-export interface PluginMenuContexts {
-  /** Context menu of a terminal pane. */
-  terminalPane: { m: string; pane: string; cwd?: string };
-  /** Context menu of a machine in the sidebar. */
-  machine: { m: string; label: string; ready: boolean };
-  /** Context menu / place entries of a workspace. */
-  workspace: { m: string; dir?: string };
-  /** Context menu / place entries of a terminal tab. */
-  terminalTab: { m: string; directory?: string };
-  /** Context menu of a file or directory path (previews, links, transcripts, explorer). */
-  filePath: {
-    m: string;
-    path: string;
-    line?: number;
-    col?: number;
-    from?: string;
-    isDir?: boolean;
-    includeMedia?: boolean;
-    labelStyle?: 'short' | 'named';
-  };
+/** How a menu that a plugin adds items to shows its object: what is not
+ * the object itself (objects.ts names that), but where the menu is and how
+ * its items should read. */
+export interface MenuContext {
+  /** The pane the menu is of, beside which what an item opens goes. */
+  from?: string;
+  /** The directory the object works in: a terminal's, its tab's terminal's,
+   * a workspace's. */
+  cwd?: string;
+  /** Where in a file an item opens it. */
+  line?: number;
+  col?: number;
+  /** Offer items for images, audio and video too (a preview of one). */
+  includeMedia?: boolean;
+  /** How items name the object: 'short' ("Open in VS Code"), or 'named'
+   * ("Open a.ts in VS Code") where the menu is not the object's own (a
+   * link in a terminal's text). */
+  labelStyle?: 'short' | 'named';
+  /** A machine's name as shown, and whether it is connected (a machine's menu). */
+  label?: string;
+  ready?: boolean;
 }
 
-export type PluginMenuSlot = keyof PluginMenuContexts;
-
-/** Context-menu entries contributed by a plugin into core UI menus. */
+/** A plugin's items in the menus of objects of a kind (a file's, a
+ * terminal's, a machine's), by kind; registry.ts pluginMenuEntries calls
+ * them, kept apart by kind, wherever the kernel draws such a menu:
+ * - file, dir: a path's (previews, links, transcripts, the explorer);
+ * - terminal: a terminal's pane;
+ * - tab: a tab's (ctx.cwd while it shows a terminal);
+ * - workspace: a workspace's (ctx.cwd its directory);
+ * - machine: a machine's in the sidebar (ctx.label, ctx.ready). */
 export type PluginMenusDef = {
-  [K in PluginMenuSlot]?: (ctx: PluginMenuContexts[K]) => MenuEntry[];
+  [K in ObjectKind]?: (ref: ObjectRefOf<K>, ctx: MenuContext) => MenuEntry[];
 };
+
+/** What an object gives a coding agent it is handed to (Hand to Agent and
+ * the context basket, docs/features/07-agent-native-workflow.md): Markdown
+ * about it, or a file or folder of the agent's machine, which a chat
+ * attaches as its composer attaches one. */
+export interface HandPart {
+  text?: string;
+  file?: { path: string; isDir?: boolean };
+}
+
+/** What reading an object's context is given. */
+export interface HandReadOptions {
+  /** The machine the agent runs on: what is of another machine says so,
+   * and a file there is read rather than named. */
+  target: string;
+  signal: AbortSignal;
+}
+
+/** A plugin's context of the objects of a kind. */
+export interface AgentContextKind<K extends ObjectKind> {
+  /** What the object gives, read when it is handed (it may have changed
+   * since it was picked); undefined when it is no more. Rejects with an
+   * Error that says why it could not be read. */
+  read(ref: ObjectRefOf<K>, o: HandReadOptions): Promise<HandPart | undefined>;
+  /** Its name in a list of what is to be handed (the basket's rows), from
+   * what the page has at hand; undefined: its fields name it. */
+  label?(ref: ObjectRefOf<K>): string | undefined;
+}
+
+/** A plugin's context of objects, by kind (PluginDef.agentContext). */
+export type AgentContextDef = { [K in ObjectKind]?: AgentContextKind<K> };
+
+/** What is handed to an agent: Markdown, and files and folders of its
+ * machine. */
+export interface HandContext {
+  text: string;
+  files: readonly { path: string; isDir?: boolean }[];
+}
+
+/** An agent that takes what is handed to it as a draft the user sends
+ * (a chat's composer), or one that starts with it. */
+export interface HandTarget {
+  /** Unique among its plugin's targets. */
+  id: string;
+  m: string;
+  label: string;
+  /** More words about it (its agent, its folder), which a list's filter
+   * also matches. */
+  detail?: string;
+  icon?: IconComponent;
+  /** Puts the context in its composer, unsent, and shows it there; rejects
+   * with an Error that says why it could not (without words when it said
+   * so itself). */
+  take(context: HandContext): Promise<void>;
+}
+
+/** The agents of a plugin that take context (PluginDef.agentTargets). */
+export interface AgentTargetsDef {
+  /** Those at work now, the ones in panes first. */
+  list(): HandTarget[];
+  /** Those it can start on machine m, in dir when given (a new chat with
+   * each agent the machine offers), the context their first draft. */
+  start?(m: string, dir: string | undefined): HandTarget[];
+}
 
 /** Persisted non-PluginLeaf layout kinds adapted into synthetic plugin views. */
 export type LegacyLeafKind = 'code';
@@ -511,8 +648,14 @@ export interface PluginDef {
   /** When true, disabling this plugin with open panes shows the stronger
    * "live views will close" danger confirmation dialog (Browser, VS Code). */
   liveViews?: boolean;
-  /** Context-menu entries contributed to core menus (PluginMenusDef). */
+  /** Its items in the kernel's menus of objects, by the objects' kind
+   * (PluginMenusDef). */
   menus?: PluginMenusDef;
+  /** What the objects of its kinds give an agent they are handed to
+   * (AgentContextDef). */
+  agentContext?: AgentContextDef;
+  /** Its agents that take what is handed to them (AgentTargetsDef). */
+  agentTargets?: AgentTargetsDef;
   /** Synchronous web-link opener hook; returns true when the plugin handles the URL
    * (or starts an async in-app flow) and false to fall back to window.open synchronously. */
   openWebLink?(url: string, m: string, opts?: { ask?: boolean }): boolean;

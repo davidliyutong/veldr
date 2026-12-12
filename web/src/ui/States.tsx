@@ -1,17 +1,66 @@
 // What a list, page or panel shows instead of its content: nothing yet,
-// still loading, or failed (with what to do about it).
-import type { ReactNode } from 'react';
+// still loading, or failed (with what to do about it). An empty place says
+// the next step on its button ("Add a Variable", not "Add"), the one
+// primary button of the place (a button with text and the accent appears
+// only in an empty state); a second, quieter one may follow.
+import { isValidElement, type ReactNode } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import { t } from '../i18n';
 import { Spinner } from './Spinner';
 
-/** Nothing to show: a line, and what to do about it. */
-export function EmptyState({ icon, children, action }: { icon?: ReactNode; children: ReactNode; action?: ReactNode }) {
+type Data = { [key: `data-${string}`]: string | number | boolean | undefined };
+
+/** A button of an empty or failed state: its label names the next step. */
+export interface StateAction extends Data {
+  label: string;
+  onPress(): void;
+}
+
+const isAction = (a: unknown): a is StateAction =>
+  typeof a === 'object' && a !== null && !isValidElement(a) && 'label' in a && 'onPress' in a;
+
+function ActionButton({ action, primary, small }: { action: StateAction; primary?: boolean; small?: boolean }) {
+  const { label, onPress, ...data } = action;
+  const look = [small && 'sm', primary ? 'primary' : 'ghost'].filter(Boolean).join(' ');
+  return (
+    <button type="button" {...data} className={look} onClick={onPress}>
+      {label}
+    </button>
+  );
+}
+
+/** Nothing to show: a line, and what to do about it: `action` (the next
+ * step, drawn as the primary button; or an element of the caller's), and
+ * `secondary` beside it. */
+export function EmptyState({
+  icon,
+  title,
+  children,
+  action,
+  secondary,
+}: {
+  icon?: ReactNode;
+  /** A first line, stronger than the rest. */
+  title?: string;
+  children?: ReactNode;
+  action?: ReactNode | StateAction;
+  secondary?: StateAction;
+}) {
+  const buttons = isAction(action) || secondary;
   return (
     <div className="empty-note">
       {icon}
-      <div>{children}</div>
-      {action}
+      {title && <strong className="ui-empty-title">{title}</strong>}
+      {children !== undefined && children !== null && <div>{children}</div>}
+      {buttons ? (
+        <div className="ui-empty-actions">
+          {isAction(action) && <ActionButton action={action} primary />}
+          {!isAction(action) && action}
+          {secondary && <ActionButton action={secondary} />}
+        </div>
+      ) : (
+        action
+      )}
     </div>
   );
 }
@@ -26,16 +75,32 @@ export function LoadingState({ children }: { children?: ReactNode }) {
   );
 }
 
-/** Failed: why, and a way to try again. */
-export function ErrorState({ children, onRetry }: { children: ReactNode; onRetry?: () => void }) {
+/** Failed: why, and a way to try again (onRetry: Try Again, or
+ * retryLabel), with another way out beside it (`action`). */
+export function ErrorState({
+  children,
+  onRetry,
+  retryLabel,
+  action,
+}: {
+  children: ReactNode;
+  onRetry?: () => void;
+  retryLabel?: string;
+  action?: StateAction;
+}) {
   return (
     <div className="callout error ui-error" role="alert">
       <AlertTriangle />
       <div className="ui-error-body">{children}</div>
-      {onRetry && (
-        <button type="button" className="sm" onClick={onRetry}>
-          {t('ui.retry')}
-        </button>
+      {(onRetry || action) && (
+        <div className="ui-error-actions">
+          {action && <ActionButton action={action} small />}
+          {onRetry && (
+            <button type="button" className="sm" data-action="retry" onClick={onRetry}>
+              {retryLabel ?? t('ui.retry')}
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

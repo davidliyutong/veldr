@@ -10,7 +10,8 @@
 // chats tell, is no chat's any more and opens anew). They are read again
 // when the directory changes and with Refresh. Listing them may run the
 // agent (Codex, ACP agents), a change the hub takes only from a page that
-// may make changes: a read-only page lists none.
+// may make changes: a read-only page lists none. The panel's filter
+// narrows them by title.
 import { useProviders } from '../../ai/providers';
 import { Archive, Copy, Eye, EyeOff, MessageSquareShare, MessagesSquare, RefreshCw, SquareTerminal } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState, type JSX, type MouseEvent } from 'react';
@@ -28,7 +29,7 @@ import { useMinuteClock } from '../../lib/scheduler';
 import { useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
-import { copyWithFeedback, ErrorState, List, ListRow, LoadingState, undoToast } from '../../ui';
+import { copyWithFeedback, ErrorState, IconButton, List, ListRow, LoadingState, Tooltip, undoToast } from '../../ui';
 import * as L from '../../term/layout';
 import { CHAT_PROVIDERS, ChatFailure, chatApi, isChatProviderEnabled, reasonText } from './api';
 import { chatAgents, chatSessions, importSession, MAX_SESSIONS, type PastSession } from './imports';
@@ -52,6 +53,8 @@ export interface PastSessionsProps {
   m: string;
   /** The directory whose sessions are listed; the focused terminal's when absent. */
   cwd?: string;
+  /** Only the sessions whose title holds it (lower case). */
+  filter?: string;
 }
 
 /** The directory of machine m's focused pane (paneDirectory), else of its
@@ -98,7 +101,7 @@ function merged(list: PastSession[], more: PastSession[]): PastSession[] {
   return newestFirst([...list, ...more.filter((s) => !seen.has(s.sessionId))]).slice(0, MAX_SESSIONS);
 }
 
-export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null {
+export function PastSessions({ m, cwd, filter }: PastSessionsProps): JSX.Element | null {
   const focused = useTerms(() => (cwd === undefined ? focusedDirectory(m) : undefined));
   const home = useStore((s) => s.machines[m]?.info?.home);
   const viewOnly = useStore((s) => s.viewOnly);
@@ -299,12 +302,17 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
   useMinuteClock(hasSessions);
 
   if (!dir || (kinds && !kinds.length)) return null;
-  // What a kind lists: its hidden sessions only while they are shown.
-  const visible = (k: string) => (showHidden ? lists[k].sessions : lists[k].sessions.filter((s) => !s.hidden));
+  // What a kind lists: its hidden sessions only while they are shown, and
+  // those the filter takes.
+  const titleOf = (s: PastSession) => s.title || t('chat.sessions.untitled', { id: s.sessionId.slice(0, 8) });
+  const visible = (k: string) =>
+    lists[k].sessions.filter((s) => (showHidden || !s.hidden) && (!filter || titleOf(s).toLocaleLowerCase().includes(filter)));
   const hiddenCount = (kinds ?? []).reduce((n, k) => n + (lists[k]?.sessions.filter((s) => s.hidden).length ?? 0), 0);
   const shown = (kinds ?? []).filter((k) => lists[k] && (visible(k).length || lists[k].error || lists[k].next));
   const loading = !kinds || kinds.some((k) => lists[k]?.loading && !lists[k].sessions.length);
   const total = shown.reduce((n, k) => n + visible(k).length, 0);
+  // Filtered to nothing: the panel says no chat matches.
+  if (filter && !loading && !total) return null;
   const now = Date.now();
   return (
     <Section
@@ -312,21 +320,13 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
       title={t('chat.sessions.title')}
       count={total || undefined}
       className="agent-sessions"
-      actions={
-        <button
-          type="button"
-          className="icon sm"
-          title={t('chat.sessions.refresh')}
-          aria-label={t('chat.sessions.refresh')}
-          onClick={refresh}
-        >
-          <RefreshCw />
-        </button>
-      }
+      actions={<IconButton icon={RefreshCw} label={t('chat.sessions.refresh')} onPress={refresh} />}
     >
-      <div className="agent-sessions-dir ellipsis" title={t('chat.sessions.dir', { dir })}>
-        <bdi>{shortPath(dir, home)}</bdi>
-      </div>
+      <Tooltip content={t('chat.sessions.dir', { dir })}>
+        <div className="agent-sessions-dir ellipsis">
+          <bdi>{shortPath(dir, home)}</bdi>
+        </div>
+      </Tooltip>
       {shown.map((kind) => {
         const list = lists[kind];
         const title = agentKind(kind)?.title ?? kind;
@@ -338,7 +338,7 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
             </div>
             <List flush label={title}>
               {visible(kind).map((s) => {
-                const label = s.title || t('chat.sessions.untitled', { id: s.sessionId.slice(0, 8) });
+                const label = titleOf(s);
                 const when = s.updated ? relativeTime(s.updated / 1000, now, locale) : undefined;
                 const chat = chatOf(s);
                 const archived = archivedChat(chat);
@@ -389,16 +389,12 @@ export function PastSessions({ m, cwd }: PastSessionsProps): JSX.Element | null 
                       title: [label, s.sessionId, s.updated ? new Date(s.updated).toLocaleString() : ''].filter(Boolean).join('\n'),
                     }}
                     actions={
-                      <button
-                        type="button"
-                        className="icon sm"
-                        title={action}
-                        aria-label={action}
-                        disabled={disabled}
-                        onClick={() => void open(kind, s)}
-                      >
-                        {archived ? <Archive /> : chat ? <MessagesSquare /> : <MessageSquareShare />}
-                      </button>
+                      <IconButton
+                        icon={archived ? Archive : chat ? MessagesSquare : MessageSquareShare}
+                        label={action}
+                        disabledReason={disabled ? (opening ? 'running' : 'viewOnly') : undefined}
+                        onPress={() => void open(kind, s)}
+                      />
                     }
                   />
                 );

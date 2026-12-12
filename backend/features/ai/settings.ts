@@ -58,10 +58,18 @@ const own: Record<string, Setting> = {
   // Commit messages (prompts.ts buildCommitPrompt): the defaults give the standard prompt.
   'ai.commit.format': enumOf(COMMIT_FORMATS, { owner: 'backend', default: 'standard', section, group: 'aiCommit', order: 20 }),
   'ai.commit.instructions': text({ owner: 'backend', default: '', multiline: true, section, group: 'aiCommit', order: 21 }),
-  'ai.commit.language': text({ owner: 'backend', default: '', section, group: 'aiCommit', order: 22, check: validLanguage }),
+  'ai.commit.language': text({ owner: 'backend', default: '', section, group: 'aiCommit', order: 22, growing: true, check: validLanguage }),
   'ai.commit.historyCommits': int({ owner: 'backend', default: 0, min: 0, max: MAX_COMMIT_HISTORY, section, group: 'aiCommit', order: 23 }),
   'ai.commit.maxDiffKiB': int({ owner: 'backend', ...COMMIT_DIFF_KIB, section, group: 'aiCommit', order: 24, advanced: true }),
-  'ai.translate.defaultLanguage': text({ owner: 'ui', default: '', section, group: 'aiTranslate', order: 30, check: validLanguage }),
+  'ai.translate.defaultLanguage': text({
+    owner: 'ui',
+    default: '',
+    section,
+    group: 'aiTranslate',
+    order: 30,
+    growing: true,
+    check: validLanguage,
+  }),
   'ai.speech.autoPolish': bool({ owner: 'ui', default: false, section, group: 'aiSpeech', order: 43 }),
   // Inline completion. The local engine evaluates the whole prompt for
   // every request, so the context is what latency follows: about 1k

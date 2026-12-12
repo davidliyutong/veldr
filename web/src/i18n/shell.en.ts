@@ -110,4 +110,7 @@ export const shellEn = {
   'command.find.next': 'Find Next',
   'command.find.previous': 'Find Previous',
   'command.view.togglePanel': 'Toggle Right Sidebar',
+  'command.view.toggleDock': 'Toggle Bottom Panel',
+  'command.app.undoHistory': 'Undo History…',
+  'command.app.keyHints': 'Show Key Hints',
 } as const;

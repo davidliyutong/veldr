@@ -64,10 +64,13 @@ describe('performance', () => {
     const root: Root = createRoot(host);
     await act(async () => root.render(createElement(Performance)));
     await act(async () => void (await new Promise((r) => setTimeout(r, 0))));
-    const rows = [...host.querySelectorAll('.perf-table tbody tr')].map((r) => (r as HTMLElement).dataset.kind);
+    // The kit's Table: a row per part, by its key.
+    const table = host.querySelector('[data-perf-usage] [role=grid]')!;
+    const rows = [...table.querySelectorAll('[role=row][data-sel-id]')].map((r) => r.getAttribute('data-sel-id'));
     expect(rows).toEqual(['page', 'hub']);
-    expect(host.querySelector('tr[data-kind="hub"]')?.textContent).toContain('64 MB');
-    expect(host.querySelector('.perf-total')).toBeNull();
+    expect([...table.querySelectorAll('[role=columnheader]')].map((h) => h.textContent)).toEqual(['Part of the app', 'CPU', 'Memory']);
+    expect(table.querySelector('[data-sel-id="hub"]')?.textContent).toContain('64 MB');
+    expect(table.querySelector('[data-sel-id="total"]')).toBeNull();
     expect([...host.querySelectorAll('.perf-facts dd')].slice(0, 2).map((d) => d.textContent)).toEqual(['1', '2']);
     await act(async () => root.unmount());
     host.remove();

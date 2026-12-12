@@ -67,6 +67,9 @@ export interface SettingDef {
   vocab?: string;
   /** An enum's control, when its vocabulary does not decide it. */
   control?: 'segmented' | 'select';
+  /** Its set of options grows (languages, fonts, providers, values from
+   * data): chosen from a dropdown however few it has (helpers enumControl). */
+  growing?: boolean;
   /** The setting an enum's "inherit" value follows. */
   inheritsFrom?: string;
   /** What other settings an enum's values need. */

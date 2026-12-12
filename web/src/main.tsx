@@ -18,13 +18,16 @@ import { matchStandaloneRoute } from './windowMode';
 import { parseDetachedTab } from './detachedWindow';
 import { conn } from './lib/conn';
 import { unlockAudio } from './sound';
-import { getPrefs } from './prefs';
+import { getPrefs, wheelStepsEnabled } from './prefs';
 import { refuseStrayFileDrops } from './drop';
 import { actions } from './actions';
 import { guardImeKeys } from './ime';
 import { containSelections } from './selectionScope';
 import { startBootstrap } from './bootstrap';
 import { initLongTaskObserver, pageUsage, renderMetrics, resetPerfMetrics, startFrameCollector } from './perf';
+import { configureTooltips, configureWheelSteps, UiProvider } from './ui';
+import { keyHint } from './keymap';
+import { installDesktopMentions } from './mentions/desktop';
 
 initLongTaskObserver();
 
@@ -44,6 +47,12 @@ initDebugHandle({
 });
 
 initAppearance();
+// The keys tooltips show (ui/Tooltip.tsx), in every window of this page.
+configureTooltips({ shortcut: keyHint });
+// Whether the wheel steps a choice under the pointer (appearance.wheelSteps).
+configureWheelSteps({ enabled: wheelStepsEnabled });
+// The machines and terminals `@` names in every input that takes mentions.
+installDesktopMentions();
 refuseStrayFileDrops();
 guardImeKeys();
 containSelections();
@@ -56,13 +65,21 @@ if (standalone) {
   // Fetch settings and the standalone page chunk in parallel.
   const { settings } = startBootstrap({ preloadFont: standalone.route.preloadFont ?? false });
   void Promise.all([settings, standalone.route.load()]).then(([, Page]) =>
-    createRoot(document.getElementById('root')!).render(<Page {...standalone.params} />),
+    createRoot(document.getElementById('root')!).render(
+      <UiProvider>
+        <Page {...standalone.params} />
+      </UiProvider>,
+    ),
   );
 } else if (detachedTab) {
   // Standalone core-pane window: keeps native window frame (no macOS titlebar inset).
   const { settings } = startBootstrap({ preloadFont: true });
   void Promise.all([settings, import('./components/DetachedTabApp')]).then(([, { DetachedTabApp }]) =>
-    createRoot(document.getElementById('root')!).render(<DetachedTabApp m={detachedTab.m} pane={detachedTab.pane} />),
+    createRoot(document.getElementById('root')!).render(
+      <UiProvider>
+        <DetachedTabApp m={detachedTab.m} pane={detachedTab.pane} />
+      </UiProvider>,
+    ),
   );
   const onInput = () => {
     conn.markActive();
@@ -78,7 +95,11 @@ if (standalone) {
   const { settings } = startBootstrap({ preloadFont: true });
   initUpdateCheck();
   void settings.then(() => {
-    createRoot(document.getElementById('root')!).render(<App />);
+    createRoot(document.getElementById('root')!).render(
+      <UiProvider>
+        <App />
+      </UiProvider>,
+    );
     // The page's Notification permission needs a user gesture (windows without the shell's notification port).
     if (!hostCaps().notifications) window.addEventListener('pointerdown', () => void requestNotifyPermission(), { once: true });
   });

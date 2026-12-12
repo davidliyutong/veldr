@@ -18,6 +18,7 @@ import { CHAT_NOTICES, type ChatEvent, type SourceEvent } from '../conversation/
 import type { ChatSource, PermissionReply, QuestionReply } from '../conversation/source';
 import { APP_SLUG } from '../brand';
 import { t } from '../i18n';
+import { tooltipText } from './tooltipText';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -77,7 +78,7 @@ async function emit(source: FakeSource, ...evs: SourceEvent[]) {
   await settle();
 }
 const click = (el: Element | null | undefined) => act(async () => void (el as HTMLElement).click());
-const buttons = (card: Element) => qa<HTMLButtonElement>('.conv-ask-actions button', card);
+const buttons = (card: Element) => qa<HTMLButtonElement>('.ui-request-buttons button', card);
 const labels = (card: Element) => buttons(card).map((b) => b.textContent);
 const card = (request: string) => q(`.conv-ask[data-request="${request}"]`)!;
 
@@ -115,19 +116,22 @@ describe('a permission', () => {
     await show(s);
     const c = card('p1');
     expect(c.dataset.state).toBe('waiting');
-    expect(q('.conv-ask-title', c)?.textContent).toBe(t('conversation.ask.command', { agent: 'Claude Code' }));
+    expect(q('.ui-request-title', c)?.textContent).toBe(t('conversation.ask.command', { agent: 'Claude Code' }));
     expect(q('.conv-ask-command', c)?.textContent).toBe('ls -la /tmp');
     expect(q('.conv-ask-reason', c)?.textContent).toBe('List the files');
     expect(c.textContent).toContain(t('conversation.ask.inDirectory', { cwd: '/home/u/p' }));
-    expect(labels(c)).toEqual([t('conversation.ask.allowOnce'), t('conversation.ask.allowSession'), t('conversation.ask.reject')]);
-    expect(buttons(c)[0].className).toContain('primary');
-    expect(buttons(c).map((b) => b.getAttribute('aria-keyshortcuts'))).toEqual(['1', '2', '3']);
+    // As every request card: the refusal first, the grant last; the keys
+    // keep the agent's order of its options.
+    expect(labels(c)).toEqual([t('conversation.ask.reject'), t('conversation.ask.allowSession'), t('conversation.ask.allowOnce')]);
+    expect(buttons(c)[2].className).toContain('primary');
+    expect(buttons(c).map((b) => b.getAttribute('aria-keyshortcuts'))).toEqual(['3', '2', '1']);
+    expect(c.querySelector('.ui-request')!.getAttribute('role')).toBe('group');
     await click(buttons(c)[1]);
     expect(s.respond).toHaveBeenCalledWith('p1', { option: 'allow_session' });
     await emit(s, done('p1', 'allow_session'));
     expect(c.dataset.state).toBe('done');
     expect(buttons(c)).toHaveLength(0);
-    expect(q('.conv-ask-outcome', c)?.textContent).toBe(t('conversation.ask.youChose', { option: t('conversation.ask.allowSession') }));
+    expect(q('.ui-request-outcome', c)?.textContent).toBe(t('conversation.ask.youChose', { option: t('conversation.ask.allowSession') }));
   });
 
   it('answered not by this page says only that it was answered; one cancelled with the turn or ended says so', async () => {
@@ -135,7 +139,7 @@ describe('a permission', () => {
     s.emit(working(), permission('p1', { kind: 'command', toolCall: { toolCallId: 'x', rawInput: { command: 'make' } } }));
     await show(s);
     await emit(s, done('p1', 'allow_once'));
-    expect(q('.conv-ask-outcome', card('p1'))?.textContent).toBe(
+    expect(q('.ui-request-outcome', card('p1'))?.textContent).toBe(
       t('conversation.ask.answered', { option: t('conversation.ask.allowOnce') }),
     );
     await emit(
@@ -145,8 +149,8 @@ describe('a permission', () => {
       permission('p3', { kind: 'command' }),
       done('p3', undefined, 'ended'),
     );
-    expect(q('.conv-ask-outcome', card('p2'))?.textContent).toBe(t('conversation.ask.cancelled'));
-    expect(q('.conv-ask-outcome', card('p3'))?.textContent).toBe(t('conversation.ask.ended'));
+    expect(q('.ui-request-outcome', card('p2'))?.textContent).toBe(t('conversation.ask.cancelled'));
+    expect(q('.ui-request-outcome', card('p3'))?.textContent).toBe(t('conversation.ask.ended'));
   });
 
   it('whose answer came too late (another window was first) waits for the outcome; one that failed says why', async () => {
@@ -158,14 +162,14 @@ describe('a permission', () => {
     });
     await click(buttons(card('p1'))[0]);
     await settle();
-    expect(q('.conv-ask-error')).toBeNull();
+    expect(q('.ui-request-error')).toBeNull();
     expect(buttons(card('p1'))[0].disabled).toBe(false);
     s.respond.mockImplementationOnce(async () => {
       throw Object.assign(new Error('x'), { code: 'offline' });
     });
     await click(buttons(card('p1'))[2]);
     await settle();
-    expect(q('.conv-ask-error')?.textContent).toBe(t('conversation.error.offline'));
+    expect(q('.ui-request-error')?.textContent).toBe(t('conversation.error.offline'));
   });
 
   it('is answered with number keys while the card has the keyboard', async () => {
@@ -199,7 +203,7 @@ describe('a permission', () => {
     const onOpenFile = vi.fn();
     await show(s, { onOpenFile });
     const c = card('f1');
-    expect(q('.conv-ask-title', c)?.textContent).toBe(t('conversation.ask.file', { agent: 'Claude Code' }));
+    expect(q('.ui-request-title', c)?.textContent).toBe(t('conversation.ask.file', { agent: 'Claude Code' }));
     expect(qa('.conv-dl', c).map((l) => `${l.dataset.op}${l.textContent}`)).toEqual([' one', '-two', '+2']);
     await click(q('button.conv-path', c));
     expect(onOpenFile).toHaveBeenCalledWith('/p/a.txt', undefined);
@@ -259,14 +263,16 @@ describe('a permission', () => {
     );
     await show(s);
     const c = card('m1');
-    expect(q('.conv-ask-title', c)?.textContent).toBe(t('conversation.ask.mcp', { agent: 'Claude Code' }));
+    expect(q('.ui-request-title', c)?.textContent).toBe(t('conversation.ask.mcp', { agent: 'Claude Code' }));
     expect(qa('.conv-kv dt', c).map((d) => d.textContent)).toEqual(['q', 'n']);
     expect(qa('.conv-kv dd', c).map((d) => d.textContent)).toEqual(['repo:x', '3']);
     await click(q('.conv-ask-input .conv-link', c));
     expect(q('.conv-ask-input .conv-pre', c)?.textContent).toBe(JSON.stringify({ q: 'repo:x', n: 3 }, null, 2));
-    expect(labels(c)).toEqual(['Yes, go', t('conversation.ask.kind.reject_once')]);
+    expect(labels(c)).toEqual([t('conversation.ask.kind.reject_once'), 'Yes, go']);
     await emit(s, permission('t1', { kind: 'tool', toolCall: { toolCallId: 'y', title: 'WebFetch' } }));
-    expect(q('.conv-ask-title', card('t1'))?.textContent).toBe(t('conversation.ask.toolNamed', { agent: 'Claude Code', tool: 'WebFetch' }));
+    expect(q('.ui-request-title', card('t1'))?.textContent).toBe(
+      t('conversation.ask.toolNamed', { agent: 'Claude Code', tool: 'WebFetch' }),
+    );
   });
 
   it('of an earlier turn cannot be answered, its answer never seen', async () => {
@@ -290,13 +296,13 @@ describe('a permission', () => {
     await show(s);
     expect(card('p1').dataset.state).toBe('stale');
     expect(buttons(card('p1'))).toHaveLength(0);
-    expect(q('.conv-ask-outcome')?.textContent).toBe(t('conversation.ask.stale'));
+    expect(q('.ui-request-outcome')?.textContent).toBe(t('conversation.ask.stale'));
     expect(q('.conv-banner')).toBeNull();
     const ro = new FakeSource();
     ro.emit(working(), permission('p1', { kind: 'command' }));
     await show(ro, { viewOnly: true });
     expect(buttons(card('p1'))).toHaveLength(0);
-    expect(q('.conv-ask-outcome')?.textContent).toBe(t('conversation.ask.viewOnly'));
+    expect(q('.ui-request-outcome')?.textContent).toBe(t('conversation.ask.viewOnly'));
   });
 
   it('that waits is told of above the composer, whose button shows it and gives it the keyboard', async () => {
@@ -308,8 +314,9 @@ describe('a permission', () => {
     const banner = q('.conv-banner')!;
     expect(banner.textContent).toContain(t('conversation.waiting', { agent: 'Claude Code' }));
     expect(q('.conv-sr[aria-live="polite"]')?.textContent).toBe(t('conversation.waiting', { agent: 'Claude Code' }));
+    // The card itself, not its first answer, which refuses.
     await click(q('button', banner));
-    expect(document.activeElement).toBe(buttons(card('p1'))[0]);
+    expect(document.activeElement).toBe(card('p1').querySelector('.ui-request'));
     await emit(s, done('p1', 'allow_once'));
     expect(q('.conv-banner')).toBeNull();
   });
@@ -333,24 +340,24 @@ describe('a plan', () => {
     await show(s);
     const c = card('pl1');
     expect(c.dataset.ask).toBe('plan');
-    expect(q('.conv-ask-title', c)?.textContent).toBe(t('conversation.plan.heading', { agent: 'Claude Code' }));
+    expect(q('.ui-request-title', c)?.textContent).toBe(t('conversation.plan.heading', { agent: 'Claude Code' }));
     await vi.waitFor(async () => {
       await settle();
       expect(q('.conv-ask-plan strong', c)?.textContent).toBe('Read');
     });
     expect(labels(c)).toEqual([
-      t('conversation.plan.approve.default'),
-      t('conversation.plan.approve.acceptEdits'),
       t('conversation.plan.keepPlanning'),
+      t('conversation.plan.approve.acceptEdits'),
+      t('conversation.plan.approve.default'),
     ]);
     await click(buttons(c)[1]);
     expect(s.respond).toHaveBeenCalledWith('pl1', { option: 'plan:acceptEdits' });
     await emit(s, done('pl1', 'plan:acceptEdits'));
-    expect(q('.conv-ask-outcome', c)?.textContent).toBe(
+    expect(q('.ui-request-outcome', c)?.textContent).toBe(
       t('conversation.ask.youChose', { option: t('conversation.plan.approve.acceptEdits') }),
     );
     await emit(s, plan('pl2'));
-    await click(buttons(card('pl2'))[2]);
+    await click(buttons(card('pl2'))[0]);
     expect(s.respond).toHaveBeenLastCalledWith('pl2', { option: 'reject_once' });
   });
 });
@@ -389,7 +396,7 @@ describe('questions', () => {
     s.emit(working(), asked('q1'));
     await show(s);
     const c = card('q1');
-    expect(q('.conv-ask-title', c)?.textContent).toBe(t('conversation.question.headingMany', { agent: 'Claude Code', n: 3 }));
+    expect(q('.ui-request-title', c)?.textContent).toBe(t('conversation.question.headingMany', { agent: 'Claude Code', n: 3 }));
     expect(qa('legend', c).map((l) => l.textContent)).toEqual(['ColorWhich color?', 'Which tools?', 'Your token?']);
     const submit = q<HTMLButtonElement>('button[type="submit"]', c)!;
     expect(submit.disabled).toBe(true);
@@ -427,7 +434,7 @@ describe('questions', () => {
     });
     expect(c.dataset.state).toBe('done');
     expect(q('form', c)).toBeNull();
-    expect(q('.conv-ask-outcome', c)?.textContent).toBe(t('conversation.question.youAnswered'));
+    expect(q('.ui-request-outcome', c)?.textContent).toBe(t('conversation.question.youAnswered'));
     expect(qa('.conv-q-answer', c).map((a) => a.textContent)).toEqual(['Green', 'Lint, Build', t('conversation.question.secret')]);
     expect(c.textContent).not.toContain('s3cret');
   });
@@ -436,13 +443,14 @@ describe('questions', () => {
     const s = new FakeSource();
     s.emit(working(), asked('q1'));
     await show(s);
-    await click(qa<HTMLButtonElement>('.conv-ask-actions button', card('q1'))[1]);
+    // Skip first, as every request's refusal.
+    await click(qa<HTMLButtonElement>('.ui-request-buttons button', card('q1'))[0]);
     expect(s.answer).toHaveBeenCalledWith('q1', { cancelled: true });
     await emit(s, { seq: next(), t: 'question_done', id: 'q1', by: 'user' });
-    expect(q('.conv-ask-outcome', card('q1'))?.textContent).toBe(t('conversation.question.skipped'));
+    expect(q('.ui-request-outcome', card('q1'))?.textContent).toBe(t('conversation.question.skipped'));
     await emit(s, asked('q2'));
     await emit(s, { seq: next(), t: 'question_done', id: 'q2', answers: { color: ['Red'] }, by: 'user' });
-    expect(q('.conv-ask-outcome', card('q2'))?.textContent).toBe(t('conversation.question.answered'));
+    expect(q('.ui-request-outcome', card('q2'))?.textContent).toBe(t('conversation.question.answered'));
   });
 
   it('renders Codex async questions as non-blocking across turn end, handles superseded, optional, header-only, Markdown, allowOther focus, and Enter submit', async () => {
@@ -491,7 +499,7 @@ describe('questions', () => {
     const c = card('aq1');
     expect(c.dataset.state).toBe('waiting');
     expect(c.dataset.async).toBe('true');
-    expect(q('.conv-ask-badge', c)?.textContent).toBe(t('conversation.question.async'));
+    expect(q('[data-async-badge]', c)?.textContent).toBe(t('conversation.question.async'));
 
     // Async question does NOT show the blocking waiting banner or disable composer.
     expect(q('.conv-banner')).toBeNull();
@@ -524,7 +532,7 @@ describe('questions', () => {
 
     // Superseded resolution text + optional/header-only question.
     await emit(s, { seq: next(), t: 'question_done', id: 'aq1', by: 'superseded' });
-    expect(q('.conv-ask-outcome', card('aq1'))?.textContent).toBe(t('conversation.ask.superseded'));
+    expect(q('.ui-request-outcome', card('aq1'))?.textContent).toBe(t('conversation.ask.superseded'));
 
     await emit(s, {
       seq: next(),
@@ -613,11 +621,11 @@ describe('cards this page did not answer (a reload, attaching again, another win
       { seq: next(), t: 'question_done', id: 'q1', answers: { color: ['Blue'] }, by: 'user' },
     );
     await show(s);
-    expect(q('.conv-ask-outcome', card('p1'))?.textContent).toBe(
+    expect(q('.ui-request-outcome', card('p1'))?.textContent).toBe(
       t('conversation.ask.answered', { option: t('conversation.ask.allowOnce') }),
     );
-    expect(q('.conv-ask-outcome', card('p2'))?.textContent).toBe(t('conversation.ask.dismissed'));
-    expect(q('.conv-ask-outcome', card('q1'))?.textContent).toBe(t('conversation.question.answered'));
+    expect(q('.ui-request-outcome', card('p2'))?.textContent).toBe(t('conversation.ask.dismissed'));
+    expect(q('.ui-request-outcome', card('q1'))?.textContent).toBe(t('conversation.question.answered'));
   });
 
   it('show the answer as given when the replay has the card wait and its answer comes after', async () => {
@@ -635,13 +643,13 @@ describe('cards this page did not answer (a reload, attaching again, another win
       answers: { color: ['Blue'] },
       by: 'user',
     });
-    expect(q('.conv-ask-outcome', card('p1'))?.textContent).toBe(
+    expect(q('.ui-request-outcome', card('p1'))?.textContent).toBe(
       t('conversation.ask.answered', { option: t('conversation.ask.allowSession') }),
     );
-    expect(q('.conv-ask-outcome', card('pl1'))?.textContent).toBe(
+    expect(q('.ui-request-outcome', card('pl1'))?.textContent).toBe(
       t('conversation.ask.answered', { option: t('conversation.plan.approve.default') }),
     );
-    expect(q('.conv-ask-outcome', card('q1'))?.textContent).toBe(t('conversation.question.answered'));
+    expect(q('.ui-request-outcome', card('q1'))?.textContent).toBe(t('conversation.question.answered'));
     expect(host.textContent).not.toContain('window');
   });
 
@@ -671,14 +679,14 @@ describe('cards this page did not answer (a reload, attaching again, another win
       { seq: next(), t: 'question_done', id: 'q1', answers: { color: ['Blue'] }, by: 'user' },
       done('p2', 'allow_once'),
     );
-    expect(q('.conv-ask-outcome', card('p1'))?.textContent).toBe(
+    expect(q('.ui-request-outcome', card('p1'))?.textContent).toBe(
       t('conversation.ask.youChose', { option: t('conversation.ask.allowSession') }),
     );
-    expect(q('.conv-ask-outcome', card('pl1'))?.textContent).toBe(
+    expect(q('.ui-request-outcome', card('pl1'))?.textContent).toBe(
       t('conversation.ask.youChose', { option: t('conversation.plan.approve.acceptEdits') }),
     );
-    expect(q('.conv-ask-outcome', card('q1'))?.textContent).toBe(t('conversation.question.youAnswered'));
-    expect(q('.conv-ask-outcome', card('p2'))?.textContent).toBe(
+    expect(q('.ui-request-outcome', card('q1'))?.textContent).toBe(t('conversation.question.youAnswered'));
+    expect(q('.ui-request-outcome', card('p2'))?.textContent).toBe(
       t('conversation.ask.answered', { option: t('conversation.ask.allowOnce') }),
     );
     // Another chat with cards of the same ids: not this page's answers.
@@ -688,7 +696,7 @@ describe('cards this page did not answer (a reload, attaching again, another win
     c.id = 'c-other';
     c.emit(working(), permission('p1', { kind: 'command' }), done('p1', 'allow_session'));
     await show(c);
-    expect(q('.conv-ask-outcome', card('p1'))?.textContent).toBe(
+    expect(q('.ui-request-outcome', card('p1'))?.textContent).toBe(
       t('conversation.ask.answered', { option: t('conversation.ask.allowSession') }),
     );
   });
@@ -702,12 +710,12 @@ describe('cards this page did not answer (a reload, attaching again, another win
     });
     await click(buttons(card('p1'))[1]);
     await settle();
-    expect(q('.conv-ask-error', card('p1'))?.textContent).toBe(t('conversation.error.lost'));
+    expect(q('.ui-request-error', card('p1'))?.textContent).toBe(t('conversation.error.lost'));
     await emit(s, done('p1', 'allow_session'));
-    expect(q('.conv-ask-outcome', card('p1'))?.textContent).toBe(
+    expect(q('.ui-request-outcome', card('p1'))?.textContent).toBe(
       t('conversation.ask.youChose', { option: t('conversation.ask.allowSession') }),
     );
-    expect(q('.conv-ask-error', card('p1'))).toBeNull();
+    expect(q('.ui-request-error', card('p1'))).toBeNull();
   });
 });
 
@@ -819,7 +827,7 @@ describe('a folder the agent started in without its project settings', () => {
     expect(notice().textContent).toContain(t('conversation.notice.untrustedFolder'));
     expect(qa('.conv-notice')[1].textContent).toBe(t('conversation.notice.fullAccessOff'));
     const b = trustButton()!;
-    expect(b.title).toBe(t('conversation.notice.trustHint', { cwd: '/home/u/p' }));
+    expect(tooltipText(b)).toBe(t('conversation.notice.trustHint', { cwd: '/home/u/p' }));
     await click(b);
     expect(trust).toHaveBeenCalledTimes(1);
     expect(trustButton()!.disabled).toBe(true);
@@ -860,7 +868,7 @@ describe('a folder the agent started in without its project settings', () => {
     await settle();
     expect(q('.conv-notice-text')!.textContent).toBe(t('conversation.notice.trusted'));
     expect(trustButton()).toBeUndefined();
-    expect(untrustButton()!.title).toBe(t('conversation.notice.untrustHint', { cwd: '/home/u/p' }));
+    expect(tooltipText(untrustButton()!)).toBe(t('conversation.notice.untrustHint', { cwd: '/home/u/p' }));
     // It fails: said, still trusted, offered again.
     await click(untrustButton());
     await settle();

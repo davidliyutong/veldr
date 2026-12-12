@@ -89,10 +89,11 @@ export interface DefJSON {
   advanced?: boolean;
   /** The member of a family it is about. */
   entity?: Entity;
-  /** An enum's vocabulary, control, what its "inherit" follows and what
-   * its values need. */
+  /** An enum's vocabulary, control, whether its options grow (also a
+   * string's), what its "inherit" follows and what its values need. */
   vocab?: string;
   control?: Control;
+  growing?: boolean;
   inheritsFrom?: string;
   optionRequires?: Record<string, Requirement[]>;
   /** A number setting its value may not exceed. */
@@ -238,6 +239,10 @@ function checkRelations(defs: readonly Def[]): void {
         if (v !== 'inherit' && !from.enum?.includes(v)) throw new Error(`settings: ${d.key}: ${v} is not a value of ${d.inheritsFrom}`);
     }
     if (d.entity && !d.key.endsWith(`.${d.entity.id}`)) throw new Error(`settings: ${d.key} is not about ${d.entity.id}`);
+    // A set of options that grows is chosen from a list (docs/features/52,
+    // Choosing a control): side by side, adding one would change its control.
+    if (d.growing && d.type !== 'enum' && d.type !== 'string') throw new Error(`settings: ${d.key}: only an enum or a string grows`);
+    if (d.growing && d.control === 'segmented') throw new Error(`settings: ${d.key}: a growing set of options cannot be segmented`);
     if (d.atMost) {
       const bound = byKey.get(d.atMost);
       if (d.type !== 'number' || bound?.type !== 'number')
@@ -284,7 +289,10 @@ function fromFlag(d: Def, text: string): SettingValue {
  * (define.ts): only what is set. */
 export function hintsOf(
   d: Def,
-): Pick<DefJSON, 'requires' | 'effect' | 'advanced' | 'entity' | 'vocab' | 'control' | 'inheritsFrom' | 'optionRequires' | 'atMost'> {
+): Pick<
+  DefJSON,
+  'requires' | 'effect' | 'advanced' | 'entity' | 'vocab' | 'control' | 'growing' | 'inheritsFrom' | 'optionRequires' | 'atMost'
+> {
   const copy = (rs: readonly Requirement[]) => rs.map((r) => ({ key: r.key, values: r.values.map((v) => clone(v)) }));
   return {
     ...(d.requires?.length ? { requires: copy(d.requires) } : {}),
@@ -293,6 +301,7 @@ export function hintsOf(
     ...(d.entity ? { entity: { ...d.entity } } : {}),
     ...(d.vocab ? { vocab: d.vocab } : {}),
     ...(d.control ? { control: d.control } : {}),
+    ...(d.growing ? { growing: true } : {}),
     ...(d.inheritsFrom ? { inheritsFrom: d.inheritsFrom } : {}),
     ...(d.atMost ? { atMost: d.atMost } : {}),
     ...(d.optionRequires ? { optionRequires: Object.fromEntries(Object.entries(d.optionRequires).map(([o, rs]) => [o, copy(rs)])) } : {}),

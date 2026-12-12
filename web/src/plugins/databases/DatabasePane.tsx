@@ -8,8 +8,11 @@
 //   - Paginated data grid with parameterized filters, column sorting, and
 //     single-row insert/edit/delete with 409 optimistic conflict warnings
 //     (FilterBar.tsx, RowsGrid.tsx, RowEditorDialog.tsx).
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Database, Lock, LockOpen, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Table2, TriangleAlert, Unplug } from 'lucide-react';
+//   - The table shown and what acts on it (the sidebar, editing a SQLite
+//     file, Add Row, Refresh, Disconnect) are in the pane's header
+//     (usePaneHeader), folding into its "⋯" as it narrows.
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Database, Lock, LockOpen, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Table2, Unplug } from 'lucide-react';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { parentOf } from '../../lib/paths';
@@ -57,8 +60,18 @@ import {
   updateBody,
 } from './model';
 import { Navigator } from './Navigator';
-import { ErrorNote, KindIcon, ToolLabel } from './parts';
-import { Badge, EmptyState, ErrorState, LoadingState, usePersistentState } from '../../ui';
+import { ErrorNote, KindIcon } from './parts';
+import {
+  Badge,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  NoticeBar,
+  PaneHeaderActions,
+  Tooltip,
+  usePersistentState,
+  type ActionBarItem,
+} from '../../ui';
 import { RowEditorDialog } from './RowEditorDialog';
 import { RowsGrid, StatusRow } from './RowsGrid';
 import { loadDatabaseConnections, useDatabases } from './state';
@@ -91,12 +104,9 @@ function keyText(key: Record<string, unknown>): string {
   return named.length > 200 ? named.slice(0, 199) + '…' : named;
 }
 
-/** A badge of the toolbar, hidden where the pane is narrow. */
-const ToolBadge = ({ title, children }: { title?: string; children: ReactNode }) => (
-  <Badge className="db-hide-narrow" title={title}>
-    {children}
-  </Badge>
-);
+/** How long the header's actions stay before folding into its "⋯": Add
+ * Row and the sidebar last, Disconnect first. */
+const PRIORITY = { addRow: 50, sidebar: 45, editing: 40, refresh: 20, disconnect: 10 } as const;
 
 export function DatabasePane({ m, pane, view }: PaneViewProps) {
   const viewOnly = useStore((s) => s.viewOnly);
@@ -628,8 +638,85 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
     <ConflictNotice conflict={conflict} onReload={handleReloadAfterConflict} onDismiss={() => setConflict(null)} />
   );
 
+  // Beside the pane's title: the table shown, and whether it can be changed.
+  const shown = hasSource && selectedObj;
+  const status = shown && (
+    <>
+      <Tooltip content={qualifiedName(selectedObj)}>
+        <span className="db-title">
+          <KindIcon kind={selectedKind ?? ObjectKind.Table} />
+          <span className="ellipsis">
+            {selectedObj.schema && <span className="db-title-schema">{selectedObj.schema}.</span>}
+            {selectedObj.name}
+          </span>
+        </span>
+      </Tooltip>
+      {isReadOnly && !isSqlite && (
+        <Badge className="db-badge">
+          <Lock />
+          {t('databases.badge.readOnly')}
+        </Badge>
+      )}
+      {!isReadOnly && rowsResult && !hasKey && (
+        <Badge className="db-badge" title={t('databases.rows.noPrimaryKey')}>
+          {t('databases.badge.noKey')}
+        </Badge>
+      )}
+    </>
+  );
+  const actions: ActionBarItem[] = [
+    {
+      id: 'databases.sidebar',
+      label: t(sideOpen ? 'databases.sidebar.hide' : 'databases.sidebar.show'),
+      icon: sideOpen ? PanelLeftClose : PanelLeftOpen,
+      priority: PRIORITY.sidebar,
+      onPress: toggleSide,
+    },
+  ];
+  if (isSqlite && !viewOnly)
+    actions.push({
+      id: 'databases.editing',
+      kind: 'text',
+      label: sqliteAllowWrite ? t('databases.sqlite.disableEdit') : t('databases.sqlite.enableEdit'),
+      icon: sqliteAllowWrite ? Lock : LockOpen,
+      pressed: sqliteAllowWrite,
+      priority: PRIORITY.editing,
+      onPress: () => {
+        setSqliteAllowWrite((v) => !v);
+        setConflict(null);
+        setRowEditor(null);
+      },
+    });
+  if (shown && !isReadOnly)
+    actions.push({
+      id: 'databases.addRow',
+      kind: 'text',
+      label: t('databases.rows.add'),
+      icon: Plus,
+      priority: PRIORITY.addRow,
+      onPress: openInsertEditor,
+    });
+  if (hasSource)
+    actions.push({
+      id: 'databases.refresh',
+      label: t('databases.refresh'),
+      icon: RefreshCw,
+      busy: rowsLoading || schemaLoading,
+      priority: PRIORITY.refresh,
+      onPress: reload,
+    });
+  if (hasSource && !viewOnly)
+    actions.push({
+      id: 'databases.disconnect',
+      label: t('databases.disconnect'),
+      icon: Unplug,
+      priority: PRIORITY.disconnect,
+      onPress: () => void handleDisconnect(),
+    });
+
   return (
     <div className="db-pane" data-engine={activeEngine}>
+      <PaneHeaderActions config={{ status, actions }} label={t('databases.toolbar')} />
       <div className="db-layout">
         <Navigator
           hidden={!sideOpen}
@@ -658,82 +745,9 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
         />
 
         <div className="db-main">
-          <div className="db-toolbar">
-            <button
-              type="button"
-              className="icon"
-              title={t(sideOpen ? 'databases.sidebar.hide' : 'databases.sidebar.show')}
-              aria-label={t(sideOpen ? 'databases.sidebar.hide' : 'databases.sidebar.show')}
-              onClick={toggleSide}
-            >
-              {sideOpen ? <PanelLeftClose /> : <PanelLeftOpen />}
-            </button>
-            {hasSource && selectedObj && (
-              <span className="db-title" title={selectedObj.schema ? `${selectedObj.schema}.${selectedObj.name}` : selectedObj.name}>
-                <KindIcon kind={selectedKind ?? ObjectKind.Table} />
-                <span className="ellipsis">
-                  {selectedObj.schema && <span className="db-title-schema">{selectedObj.schema}.</span>}
-                  {selectedObj.name}
-                </span>
-              </span>
-            )}
-            {hasSource && selectedObj && isReadOnly && !isSqlite && (
-              <ToolBadge>
-                <Lock />
-                {t('databases.badge.readOnly')}
-              </ToolBadge>
-            )}
-            {hasSource && selectedObj && !isReadOnly && rowsResult && !hasKey && (
-              <ToolBadge title={t('databases.rows.noPrimaryKey')}>{t('databases.badge.noKey')}</ToolBadge>
-            )}
-            <span className="spacer" />
-            {isSqlite && !viewOnly && (
-              <button
-                type="button"
-                className="sm db-edit-toggle"
-                aria-pressed={sqliteAllowWrite}
-                title={sqliteAllowWrite ? t('databases.sqlite.disableEdit') : t('databases.sqlite.enableEdit')}
-                onClick={() => {
-                  setSqliteAllowWrite((v) => !v);
-                  setConflict(null);
-                  setRowEditor(null);
-                }}
-              >
-                {sqliteAllowWrite ? <Lock /> : <LockOpen />}
-                <ToolLabel>{sqliteAllowWrite ? t('databases.sqlite.disableEdit') : t('databases.sqlite.enableEdit')}</ToolLabel>
-              </button>
-            )}
-            {hasSource && selectedObj && !isReadOnly && (
-              <button type="button" className="sm primary" title={t('databases.rows.add')} onClick={openInsertEditor}>
-                <Plus />
-                <ToolLabel>{t('databases.rows.add')}</ToolLabel>
-              </button>
-            )}
-            {hasSource && (
-              <button type="button" className="icon" title={t('databases.refresh')} aria-label={t('databases.refresh')} onClick={reload}>
-                <RefreshCw />
-              </button>
-            )}
-            {hasSource && !viewOnly && (
-              <button
-                type="button"
-                className="icon"
-                title={t('databases.disconnect')}
-                aria-label={t('databases.disconnect')}
-                onClick={() => void handleDisconnect()}
-              >
-                <Unplug />
-              </button>
-            )}
-            {(rowsLoading || schemaLoading) && <div className="db-busy" aria-hidden />}
-          </div>
-
-          {isSqlite && sqliteAllowWrite && (
-            <div className="callout warning db-note">
-              <TriangleAlert />
-              <span>{t('databases.sqlite.editNotice')}</span>
-            </div>
-          )}
+          {/* Rows or the schema being read: a bar along the top edge. */}
+          {(rowsLoading || schemaLoading) && <div className="db-busy" aria-hidden />}
+          {isSqlite && sqliteAllowWrite && <NoticeBar tone="warning" text={t('databases.sqlite.editNotice')} />}
           {!rowEditor && conflictNotice}
 
           {!hasSource ? (
@@ -743,12 +757,9 @@ export function DatabasePane({ m, pane, view }: PaneViewProps) {
               <EmptyState
                 icon={<Database />}
                 action={
-                  !viewOnly &&
-                  connections.length === 0 && (
-                    <button type="button" className="primary" onClick={() => setConnForm(emptyForm())}>
-                      {t('databases.newConnection')}
-                    </button>
-                  )
+                  !viewOnly && connections.length === 0
+                    ? { label: t('databases.newConnection'), onPress: () => setConnForm(emptyForm()) }
+                    : undefined
                 }
               >
                 {t('databases.selectPrompt')}

@@ -76,6 +76,7 @@ import { pointAnchor, selectionMenuItems, type SelectionSurface } from '../selec
 import { COMPLETE_DEFAULTS, createInlineCompleteManager } from '../plugins/ai/inlineComplete';
 import { LocalModelsPanel } from '../plugins/ai/LocalModels';
 import { AiSettingsPage } from '../plugins/ai/SettingsPage';
+import { taskLabel } from '../plugins/ai/api';
 import { SpeechButton } from '../plugins/ai/SpeechButton';
 import { startSpeechSession } from '../plugins/ai/speechClient';
 import { useAi } from '../plugins/ai/state';
@@ -83,6 +84,7 @@ import { UsagePanel } from '../plugins/usage/UsagePanel';
 import { useUsage } from '../plugins/usage/state';
 import { aiPlugin } from '../plugins/ai';
 import { withPlugins } from './fixtures';
+import { tooltipText } from './tooltipText';
 
 withPlugins([aiPlugin]);
 
@@ -275,7 +277,13 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
         return new Response(
           JSON.stringify({
             range: '30d',
-            complete: { totals, byModel: [] },
+            complete: {
+              totals,
+              byModel: [
+                { ...totals, provider: 'p1', model: 'small', requests: 30, shown: 20, accepted: 2, p50Ms: 900 },
+                { ...totals, provider: 'p1', model: 'large', requests: 10, shown: 10, accepted: 4, p50Ms: 3200 },
+              ],
+            },
             speech: {
               sessions: 4,
               ok: 4,
@@ -295,8 +303,33 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
           { status: 200 },
         );
       }
-      if (url.startsWith('/api/p/ai/usage'))
-        return new Response(JSON.stringify({ range: '30d', totals: { requests: 0 }, byDay: [], byTask: [], byModel: [] }), { status: 200 });
+      if (url.startsWith('/api/p/ai/usage')) {
+        const row = (requests: number, cost: number) => ({
+          requests,
+          ok: requests - 1,
+          error: 1,
+          cancel: 0,
+          cacheHits: 0,
+          inputTokens: 1000 * requests,
+          outputTokens: 0,
+          audioMs: 0,
+          durationMs: 0,
+          costUsdMicros: cost,
+        });
+        return new Response(
+          JSON.stringify({
+            range: '30d',
+            totals: row(5, 3000),
+            byDay: [],
+            byTask: [
+              { ...row(2, 1000), task: 'commit' },
+              { ...row(3, 2000), task: 'review' },
+            ],
+            byModel: [{ ...row(5, 3000), provider: 'p1', model: 'large' }],
+          }),
+          { status: 200 },
+        );
+      }
       if (url.startsWith('/api/p/ai/cache?')) {
         return new Response(
           JSON.stringify({
@@ -364,10 +397,14 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
     const show = [...habitsRow.querySelectorAll('button')].find((b) => b.textContent?.includes('Show'))!;
     await act(async () => show.click());
     expect(habitsRow.textContent).toContain('Use Bun, not Node.');
+    // The kit's List: a row each, the kept text first.
+    const habitRows = () => [...habitsRow.querySelectorAll<HTMLElement>('.ai-habits-list [role="row"]')];
+    expect(habitRows().map((r) => r.querySelector('.ui-row-title')!.textContent)).toEqual([
+      `${t('ai.speech.habits.kept')}: Say hi.`,
+      `${t('ai.speech.habits.kept')}: Use Bun, not Node.`,
+    ]);
     // One is forgotten at once, and Undo keeps it again.
-    const forget = habitsRow.querySelector<HTMLButtonElement>(
-      `.ai-habits-list li:first-child button[aria-label="${t('ai.speech.habits.forget')}"]`,
-    )!;
+    const forget = habitRows()[0].querySelector<HTMLButtonElement>(`button[aria-label="${t('ai.speech.habits.forget')}"]`)!;
     await act(async () => forget.click());
     await flush();
     expect(useDialog.getState().current).toBeUndefined();
@@ -378,6 +415,12 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
     await flush();
     await flush();
     expect(habitsRow.textContent).toContain('Say hi.');
+    // Delete on a row forgets it too.
+    const second = habitRows().find((r) => r.textContent?.includes('Use Bun'))!;
+    await act(async () => second.focus());
+    await act(async () => void second.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true })));
+    await flush();
+    expect(habitsRow.textContent).not.toContain('Use Bun, not Node.');
     const clearHabits = [...habitsRow.querySelectorAll('button')].find((b) => b.textContent?.includes('Clear'))!;
     // Clearing asks first.
     await act(async () => clearHabits.click());
@@ -394,7 +437,8 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
     // hints they suggest (slow, often superseded), dictation's.
     await act(async () => tab('stats').click());
     await flush();
-    expect(host.querySelector('.ai-stats-range [role=radio][aria-checked=true]')?.getAttribute('data-value')).toBe('30d');
+    // A period of five is chosen from a list (docs/features/52: more than three).
+    expect(host.querySelector('.ai-stats-range .picker-button')?.textContent).toContain(t('ai.usage.range.30d'));
     expect(host.textContent).toContain('Median latency');
     expect(host.textContent).toContain('20%');
     expect(host.textContent).toContain('choose a smaller model');
@@ -402,6 +446,18 @@ describe('AiSettingsPage & UsagePanel AiUsageSummary', () => {
     expect(host.querySelectorAll('.ai-latency-bar').length).toBe(8);
     expect(host.textContent).toContain('2 min');
     expect(host.textContent).toContain('Inserted into chats 2');
+    // Completions and requests by model and task are the kit's Tables,
+    // sorted by a column's header.
+    const grid = (label: string) => host.querySelector<HTMLElement>(`[role="grid"][aria-label="${label}"]`)!;
+    const firstCells = (label: string) =>
+      [...grid(label).querySelectorAll('[role="row"][data-sel-id]')].map((r) => r.querySelector('[role="gridcell"]')!.textContent);
+    expect(firstCells(t('ai.stats.byModel'))).toEqual(['p1 · small', 'p1 · large']);
+    expect(firstCells(t('ai.usage.byTask'))).toEqual([taskLabel('commit'), taskLabel('review')]);
+    expect(grid(t('ai.usage.byTask')).textContent).toContain(t('ai.usage.okError', { n: 3, ok: 2, error: 1 }));
+    await act(async () => grid(t('ai.usage.byTask')).querySelector<HTMLElement>('[data-sort-column="cost"]')!.click());
+    await act(async () => grid(t('ai.usage.byTask')).querySelector<HTMLElement>('[data-sort-column="cost"]')!.click());
+    expect(firstCells(t('ai.usage.byTask'))).toEqual([taskLabel('review'), taskLabel('commit')]);
+    expect(firstCells(t('ai.usage.byModel'))).toEqual(['p1 · large']);
     // The cache: machine, repository, then its files, each clearable.
     await act(async () => tab('cache').click());
     await flush();
@@ -1634,7 +1690,7 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     });
     await flush();
     expect(calls.some((c) => c.method === 'DELETE' && c.url === '/api/p/ai/runtime/install')).toBe(false);
-    expect(cancelBtn.title).toBe(t('ai.download.cancelHold'));
+    expect(tooltipText(cancelBtn)).toBe(t('ai.download.cancelHold'));
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
       await act(async () => void cancelBtn.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })));
@@ -1705,7 +1761,9 @@ describe('Large-file DiffReview chunking, FIM sessionId & Hub AI-Runtime UI', ()
     });
     await flush();
     const localInstallBtn = Array.from(runtimeCard().querySelectorAll('button')).find((b) => b.textContent?.includes('Install'))!;
-    expect(localInstallBtn.disabled).toBe(true);
+    // Unavailable to a viewer, saying why.
+    expect(localInstallBtn.getAttribute('aria-disabled')).toBe('true');
+    expect(tooltipText(localInstallBtn)).toContain(t('ui.disabled.viewOnly'));
 
     // AiSettingsPage links to AI Providers › Local models instead of rendering a duplicate runtime card.
     await act(async () => {

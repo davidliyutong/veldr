@@ -123,6 +123,9 @@ describe('ChatSettingsPage', () => {
     // and an agent's own are on its page.
     expect(rows).toEqual(['chat.permissionMode,chat.idleStopMinutes']);
     const claude = host.querySelector<HTMLElement>('[data-chat-agents] [data-agent="claude"]')!;
+    // A setting's row: its name and state, what it starts with, its page's button at the end.
+    expect(claude.classList.contains('setting')).toBe(true);
+    expect(claude.querySelector('.setting-end button')?.textContent).toBe(t('chat.agent.open'));
     expect(claude.querySelector('.ui-badge')?.textContent).toBe(t('chat.agent.offered'));
     expect(claude.textContent).toContain(t('settings.followValue', { value: t('vocab.chat.mode.default') }));
     expect(host.querySelectorAll('[data-chat-agents] [data-agent]').length).toBeGreaterThan(1);

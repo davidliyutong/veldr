@@ -3,7 +3,7 @@
 // saving an editor's text. Listings and
 // file contents come from the hub's own routes (lib/files.ts).
 import { t } from '../../i18n';
-import { sendBody, type UploadOptions } from '../../lib/files';
+import { sendBody, type UploadBody, type UploadOptions } from '../../lib/files';
 import { answer, type AnswerBody, ApiError, failureCode, failureDetail, httpCode, jsonInit, makeErrorText, request } from '../../lib/api';
 
 /** The state of a path on a machine. */
@@ -188,11 +188,11 @@ export const filesApi = {
     return !!(await answer<{ available?: boolean }>(r, failure)).available;
   },
 
-  /** Uploads a file from this computer into path: under a free name
-   * (name-1.ext… when taken), or over the file there with replace, as a
-   * save writes it. Resolves with where it landed; progress and
-   * cancelling as lib/files' uploads. */
-  async upload(m: string, path: string, file: Blob, o: UploadOptions & { replace?: boolean } = {}): Promise<string> {
+  /** Uploads a file from this computer (or another machine's, read as it
+   * is sent) into path: under a free name (name-1.ext… when taken), or
+   * over the file there with replace, as a save writes it. Resolves with
+   * where it landed; progress and cancelling as lib/files' uploads. */
+  async upload(m: string, path: string, file: UploadBody, o: UploadOptions & { replace?: boolean } = {}): Promise<string> {
     const q = new URLSearchParams({ path });
     if (o.replace) q.set('replace', '1');
     const r = (await sendBody(`${base(m)}/upload?${q}`, file, {

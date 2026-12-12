@@ -27,6 +27,9 @@
 // and so does the window losing the focus, but an agent's: it waits for the
 // release, or is dropped. Escape leaves all as it was. A hidden sidebar's
 // first step opens it on the tool it showed last, as view.panel.next does.
+// With panels placed at the bottom too, the rail has two groups: a swipe
+// steps through the group of the panel shown last (the right sidebar's or
+// the dock's, railPool.ts swipePlace), as the dock shows the one picked.
 // What is left of a stroke after the pick (its momentum) scrolls nothing,
 // and picks nothing while the key is held on; once the key was let go, a
 // wheel event with it held again starts the next swipe at once.
@@ -39,9 +42,9 @@ import { keyContext } from './keymap';
 import { isMac } from './keys';
 import { getPrefs, type SwipeDirection } from './prefs';
 import { host, hostCaps } from './host';
-import { railPool, sidebarPanel } from './railPool';
+import { dockPanel, railPool, sidebarPanel, swipePlace } from './railPool';
 import { tabId } from './state/multiSelect';
-import { useStore } from './state/store';
+import { panelPlace, useStore } from './state/store';
 import { STREAM_GAP_MS, STROKE_GAP_MS, SwipeSteps, type Step } from './swipeSteps';
 
 /** Without a swipe or a release seen for this long, the pick is taken. */
@@ -103,14 +106,19 @@ const isWorkspaceRow = (r: HTMLElement) => r.dataset.wsId !== undefined;
 const targets: Record<SwipeTarget, Target> = {
   panel: {
     list() {
-      const pool = railPool();
+      const place = swipePlace();
+      const pool = railPool(place);
       if (!pool.length) return undefined;
       const ids = pool.map((p) => p.id);
-      return { ids, shown: ids.indexOf(useStore.getState().panel ?? ''), opens: ids.indexOf(sidebarPanel(pool) ?? '') };
+      const s = useStore.getState();
+      const [shown, opens] = place === 'bottom' ? [s.dock, dockPanel(pool)] : [s.panel, sidebarPanel(pool)];
+      return { ids, shown: ids.indexOf(shown ?? ''), opens: ids.indexOf(opens ?? '') };
     },
     show(id) {
       const s = useStore.getState();
-      if (id !== s.panel && railPool().some((p) => p.id === id)) s.setPanel(id);
+      const place = panelPlace(id, s.panelPlaces);
+      // Shown where it is placed (setPanel): the sidebar or the dock.
+      if (id !== (place === 'bottom' ? s.dock : s.panel) && railPool(place).some((p) => p.id === id)) s.setPanel(id);
     },
   },
   workspace: {

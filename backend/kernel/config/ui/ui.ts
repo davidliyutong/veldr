@@ -93,20 +93,36 @@ export const UI = defineModule({
     }),
 
     'appearance.theme': enumOf(['system', 'light', 'dark'], { owner: 'ui', default: 'system', section: 'appearance', order: 10 }),
+    // Secondary text and borders of more contrast (spec/tokens.json
+    // contrast); "system" follows the system's own request for more
+    // contrast, as the theme follows its dark mode.
+    'appearance.contrast': enumOf(['system', 'standard', 'high'], { owner: 'ui', default: 'system', section: 'appearance', order: 12 }),
     // The accent of the chrome (spec/tokens.json themes); the neutrals are
     // the same in every one.
-    'appearance.colorTheme': enumOf([firstTheme!, ...otherThemes], { owner: 'ui', default: firstTheme!, section: 'appearance', order: 15 }),
-    // Read once, when the page starts: a change reloads the window.
+    'appearance.colorTheme': enumOf([firstTheme!, ...otherThemes], {
+      owner: 'ui',
+      default: firstTheme!,
+      section: 'appearance',
+      order: 15,
+      growing: true,
+    }),
+    // Read once, when the page starts: a change reloads the window. Each
+    // language the UI is translated into adds one.
     'appearance.language': enumOf(['auto', 'en', 'zh-CN'], {
       owner: 'ui',
       default: 'auto',
       section: 'appearance',
       order: 20,
       effect: 'reload',
+      growing: true,
     }),
     'appearance.uiFontSize': int({ owner: 'ui', default: 13, min: 11, max: 20, section: 'appearance', order: 30 }),
-    'appearance.uiFontFamily': text({ owner: 'ui', default: '', section: 'appearance', order: 31 }),
-    'appearance.uiCjkFontFamily': text({ owner: 'ui', default: '', section: 'appearance', order: 32 }),
+    'appearance.uiFontFamily': text({ owner: 'ui', default: '', section: 'appearance', order: 31, growing: true }),
+    'appearance.uiCjkFontFamily': text({ owner: 'ui', default: '', section: 'appearance', order: 32, growing: true }),
+    // The rows of lists, trees and menus: compact is the design tokens'
+    // base size, comfortable their density of taller rows (spec/tokens.json
+    // density).
+    'appearance.density': enumOf(['compact', 'comfortable'], { owner: 'ui', default: 'compact', section: 'appearance', order: 33 }),
     // The desktop app's windows, terminals included, in percent: its shell
     // applies it; browsers zoom pages themselves.
     'window.zoom': int({ owner: 'ui', default: 100, min: MIN_ZOOM, max: MAX_ZOOM, step: 10, section: 'appearance', order: 35 }),
@@ -121,6 +137,7 @@ export const UI = defineModule({
       default: firstMaterial!,
       section: 'appearance',
       order: 36,
+      growing: true,
     }),
     'window.opacity': int({
       owner: 'ui',
@@ -133,6 +150,13 @@ export const UI = defineModule({
       // Only a material shows through.
       requires: [{ key: 'window.material', values: otherMaterials }],
     }),
+    // Whether what enters and leaves (menus, dialogs, panels) animates;
+    // "system" follows the system's request for reduced motion.
+    'appearance.motion': enumOf(['system', 'full', 'reduced'], { owner: 'ui', default: 'system', section: 'appearance', order: 40 }),
+    // The scroll wheel over a closed choice (a dropdown, a segmented control,
+    // a tab strip, the rail, a scope selector) steps through its options;
+    // off, the wheel scrolls what is under it, as in a browser.
+    'appearance.wheelSteps': bool({ owner: 'ui', default: true, section: 'appearance', order: 45 }),
 
     // How long a close of a pane, tab or workspace can be undone, in
     // seconds (the web UI's Undo Close).
@@ -149,8 +173,8 @@ export const UI = defineModule({
     'layout.swipeTools': enumOf(['auto', 'standard', 'reversed'], { owner: 'ui', default: 'auto', section: 'layout', order: 20 }),
     'layout.swipeTabs': enumOf(['auto', 'standard', 'reversed'], { owner: 'ui', default: 'auto', section: 'layout', order: 30 }),
 
-    'terminal.fontFamily': text({ owner: 'ui', default: '', section: 'terminal', group: 'text', order: 10 }),
-    'terminal.cjkFontFamily': text({ owner: 'ui', default: '', section: 'terminal', group: 'text', order: 15 }),
+    'terminal.fontFamily': text({ owner: 'ui', default: '', section: 'terminal', group: 'text', order: 10, growing: true }),
+    'terminal.cjkFontFamily': text({ owner: 'ui', default: '', section: 'terminal', group: 'text', order: 15, growing: true }),
     'terminal.fontSize': number({ owner: 'ui', default: 13, min: 6, max: 40, step: 1, section: 'terminal', group: 'text', order: 20 }),
     'terminal.fontWeight': enumOf(['regular', 'medium'], {
       owner: 'ui',
@@ -224,8 +248,8 @@ export const UI = defineModule({
 
     // Terminal colors: a scheme per theme, then the user's own colors,
     // which replace the scheme's.
-    'terminal.colorScheme.dark': enumOf(SCHEMES, { owner: 'ui', default: 'default', section: 'colors', order: 10 }),
-    'terminal.colorScheme.light': enumOf(SCHEMES, { owner: 'ui', default: 'default', section: 'colors', order: 20 }),
+    'terminal.colorScheme.dark': enumOf(SCHEMES, { owner: 'ui', default: 'default', section: 'colors', order: 10, growing: true }),
+    'terminal.colorScheme.light': enumOf(SCHEMES, { owner: 'ui', default: 'default', section: 'colors', order: 20, growing: true }),
     'terminal.boldIsBright': bool({ owner: 'ui', default: false, section: 'colors', order: 30 }),
     ...themeColors('dark', 100),
     ...themeColors('light', 200),

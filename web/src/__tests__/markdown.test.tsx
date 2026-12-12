@@ -42,6 +42,7 @@ import { StreamMarkdown } from '../markdown/StreamMarkdown';
 import { isOpenFence, streamBlocks } from '../markdown/streaming';
 import { MERMAID_MAX_EDGES, MERMAID_MAX_SOURCE, MERMAID_SETTLE_MS, svgImage } from '../markdown/mermaidRender';
 import { t } from '../i18n';
+import { tooltipText } from './tooltipText';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -313,6 +314,21 @@ describe('Markdown', () => {
     expect(q('p code')?.textContent).toBe('<!-- visible in code span -->');
   });
 
+  it('makes an author’s title the hint the kit shows, never a native title', async () => {
+    await show({
+      text: 'An <abbr title="HyperText Markup Language">HTML</abbr> page, <span title="">bare</span>, [a](https://x.example "X")',
+    });
+    const abbr = q('abbr')!;
+    expect(abbr.hasAttribute('title')).toBe(false);
+    expect(abbr.getAttribute('data-tip')).toBe('HyperText Markup Language');
+    expect(q('span:not([data-tip])')?.textContent).toBe('bare');
+    expect(host.querySelector('[title]')).toBeNull();
+    expect(q('a[href="https://x.example/"], a[href="https://x.example"]')?.getAttribute('data-tip')).toBe('X — https://x.example/');
+    // Shown as the keyboard comes to it, by the record's one listener.
+    const link = q('a[data-tip]') as HTMLElement;
+    expect(tooltipText(link)).toBe(link.getAttribute('data-tip'));
+  });
+
   it('renders safe GFM/VS Code HTML elements cleanly', async () => {
     const onOpenPath = vi.fn();
     await show({
@@ -368,11 +384,12 @@ describe('Markdown', () => {
 
     const ext = [...host.querySelectorAll('a')].find((a) => a.textContent === 'External')!;
     expect(ext.getAttribute('href')).toBe('https://example.com/docs');
-    expect(ext.getAttribute('title')).toBe('Docs — https://example.com/docs');
+    expect(ext.getAttribute('data-tip')).toBe('Docs — https://example.com/docs');
+    expect(ext.hasAttribute('title')).toBe(false);
     expect(ext.getAttribute('rel')).toBe('noopener noreferrer');
 
     const local = [...host.querySelectorAll('a')].find((a) => a.textContent === 'Local')!;
-    expect(local.getAttribute('title')).toBe('Guide — /home/u/guide.md');
+    expect(local.getAttribute('data-tip')).toBe('Guide — /home/u/guide.md');
     act(() => void local.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
     expect(onOpenPath).toHaveBeenCalledWith('/home/u/guide.md');
   });
@@ -407,7 +424,8 @@ describe('Markdown', () => {
     expect(asked).toEqual(['/api/m/box/file?path=%2Fhome%2Fu%2Fdocs%2Frel.png', '/api/m/box/file?path=%2Fhome%2Fu%2Fpct.png']);
     await vi.waitFor(() => expect(imgs[0].getAttribute('src')).toMatch(/^blob:/));
     expect(imgs[0].getAttribute('alt')).toBe('Rel');
-    expect(imgs[0].getAttribute('title')).toBe('Preview');
+    expect(imgs[0].getAttribute('data-tip')).toBe('Preview');
+    expect(imgs[0].hasAttribute('title')).toBe(false);
     expect(imgs[0].getAttribute('width')).toBe('200');
     expect(imgs[0].getAttribute('height')).toBe('100');
     expect(imgs[0].getAttribute('data-align')).toBe('center');
@@ -861,7 +879,7 @@ describe('Markdown', () => {
 
       const inlineLink = clickText('src/baz.ts:9:2');
       expect(inlineLink.classList.contains('md-file-link-code')).toBe(true);
-      expect(inlineLink.getAttribute('title')).toBe('/home/u/proj/src/baz.ts:9:2');
+      expect(inlineLink.getAttribute('data-tip')).toBe('/home/u/proj/src/baz.ts:9:2');
       expect(onOpenPath).toHaveBeenLastCalledWith('/home/u/proj/src/baz.ts', 9, 2);
 
       // Right-click on standalone Markdown inline code file link opens Open / Open in VS Code / Copy Path menu.
@@ -957,11 +975,11 @@ describe('Mermaid diagrams', () => {
     await show({ text: fence(src) });
     await until(() => image());
     const toggle = q('[data-action="toggle-source"]') as HTMLButtonElement;
-    expect(toggle.title).toBe(t('markdown.mermaid.showSource'));
+    expect(tooltipText(toggle)).toBe(t('markdown.mermaid.showSource'));
     act(() => toggle.click());
     expect(image()).toBeNull();
     expect(q('[data-kind="mermaid"] pre')?.textContent).toBe(src);
-    expect((q('[data-action="toggle-source"]') as HTMLButtonElement).title).toBe(t('markdown.mermaid.showDiagram'));
+    expect(tooltipText(q('[data-action="toggle-source"]') as HTMLButtonElement)).toBe(t('markdown.mermaid.showDiagram'));
     act(() => (q('[data-action="toggle-source"]') as HTMLButtonElement).click());
     expect(image()).not.toBeNull();
     await act(async () => {
@@ -987,7 +1005,7 @@ describe('Mermaid diagrams', () => {
     await until(() => q('.md-mermaid-note'));
     const note = q('.md-mermaid-note')!;
     expect(note.textContent).toBe(t('markdown.mermaid.error'));
-    expect(note.getAttribute('title')).toBe('Parse error on line 2:');
+    expect(note.getAttribute('data-tip')).toBe('Parse error on line 2:');
     expect(q('[data-kind="mermaid"] pre')?.textContent).toBe('graph TD\n  A-->');
     expect(image()).toBeNull();
     expect(q('[data-action="toggle-source"]')).toBeNull();

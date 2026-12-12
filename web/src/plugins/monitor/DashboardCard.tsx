@@ -1,105 +1,69 @@
-// Shared resource dashboard card rendered in both:
-//  1) the Cmd+hover popover beside a machine in the left sidebar
-//  2) the upward-floating status bar popover at the bottom right
-import {
-  Activity,
-  ArrowDown,
-  ArrowUp,
-  Cpu,
-  HardDrive,
-  ListTree,
-  MemoryStick,
-  Network,
-  RefreshCw,
-  SquareArrowOutUpLeft,
-  Fan,
-  Thermometer,
-} from 'lucide-react';
+// The resource dashboard of a machine, the content of two hover cards
+// (StatusItem.tsx): the status bar's, of the machine shown, and the one
+// beside a sidebar machine row held with ⌘ (Ctrl elsewhere). The card's
+// head (the kit's HoverCard) has the title (DashboardTitle: the machine,
+// its system and uptime, Refresh), Pin as Panel (the Task Manager of the
+// machine) and Open in Pane.
+import { Activity, ArrowDown, ArrowUp, Cpu, HardDrive, MemoryStick, Network, RefreshCw, Fan, Thermometer } from 'lucide-react';
 import { t, type MessageKey } from '../../i18n';
 import { useStore } from '../../state/store';
 import type { DiskMetric, GPUMetric, Metrics, Sensors, TempSensor } from './api';
 import { formatBytes, formatPct, formatRate, formatTemp, formatUptime, groupByChip, hottestTemp, metricLevel, tempLevel } from './model';
-import { fetchMetrics, openTaskManagerFor, openTaskManagerTab, useMonitor, type HistoryPoint } from './state';
-import { Badge, ErrorState, LoadingState, Spinner } from '../../ui';
+import { fetchMetrics, useMonitor, type HistoryPoint } from './state';
+import { Badge, ErrorState, IconButton, LoadingState, Spinner, Tooltip, Truncate } from '../../ui';
 
-interface Props {
-  machineId: string;
-  onClose?: () => void;
+/** A dashboard card's title: the machine's state, name, system and uptime,
+ * and Refresh while it is connected. */
+export function DashboardTitle({ machineId }: { machineId: string }) {
+  const machine = useStore((s) => s.machines[machineId]);
+  const st = useMonitor((s) => s.machines[machineId]);
+  const metrics = st?.metrics;
+  if (!machine) return <span className="monitor-card-name">{t('monitor.noMachine')}</span>;
+  return (
+    <span className="monitor-card-head">
+      <span className={`mstatus ms-${machine.status}`} />
+      <span className="monitor-card-title">
+        <span className="monitor-card-name ellipsis">{machine.label}</span>
+        <span className="monitor-card-sub muted ellipsis">
+          {[
+            metrics ? `${metrics.os}/${metrics.arch}` : machine.platform,
+            metrics?.uptimeSec ? t('monitor.uptime', { time: formatUptime(metrics.uptimeSec) }) : '',
+          ]
+            .filter(Boolean)
+            .join(' · ')}
+        </span>
+      </span>
+      {machine.status === 'ready' && (
+        <IconButton
+          icon={st?.metricsLoading ? <Spinner /> : RefreshCw}
+          label={t('monitor.refresh')}
+          data-monitor-refresh=""
+          onPress={() => void fetchMetrics(machineId)}
+        />
+      )}
+    </span>
+  );
 }
 
-export function DashboardCard({ machineId, onClose }: Props) {
+/** A machine's dashboard (see the header); `where` names the card for the
+ * page's tests and styles. */
+export function DashboardCard({ machineId, where }: { machineId: string; where: 'status' | 'machine' }) {
   const machine = useStore((s) => s.machines[machineId]);
-  const viewOnly = useStore((s) => s.viewOnly);
   const st = useMonitor((s) => s.machines[machineId]);
   const metrics = st?.metrics;
   const history = st?.history ?? [];
 
   if (!machine) {
     return (
-      <div className="monitor-card" data-machine={machineId}>
+      <div className="monitor-card" data-machine={machineId} data-monitor-card={where}>
         <div className="muted small">{t('monitor.noMachine')}</div>
       </div>
     );
   }
 
-  const ready = machine.status === 'ready';
-
   return (
-    <div className="monitor-card" data-machine={machineId}>
-      <div className="monitor-card-head">
-        <span className={`mstatus ms-${machine.status}`} />
-        <div className="monitor-card-title">
-          <div className="monitor-card-name ellipsis">{machine.label}</div>
-          <div className="monitor-card-sub muted ellipsis">
-            {[
-              metrics ? `${metrics.os}/${metrics.arch}` : machine.platform,
-              metrics?.uptimeSec ? t('monitor.uptime', { time: formatUptime(metrics.uptimeSec) }) : '',
-            ]
-              .filter(Boolean)
-              .join(' · ')}
-          </div>
-        </div>
-        <div className="monitor-card-actions">
-          {ready && (
-            <button
-              className="icon"
-              title={t('monitor.refresh')}
-              aria-label={t('monitor.refresh')}
-              onClick={() => void fetchMetrics(machineId)}
-            >
-              {st?.metricsLoading ? <Spinner /> : <RefreshCw />}
-            </button>
-          )}
-          {ready && (
-            <button
-              className="sm monitor-tm-btn"
-              title={t('monitor.openTaskManager')}
-              onClick={() => {
-                onClose?.();
-                openTaskManagerFor(machineId);
-              }}
-            >
-              <ListTree />
-              <span>{t('monitor.openTaskManager')}</span>
-            </button>
-          )}
-          {ready && !viewOnly && (
-            <button
-              className="icon"
-              title={t('monitor.openInPane')}
-              aria-label={t('monitor.openInPane')}
-              onClick={() => {
-                onClose?.();
-                void openTaskManagerTab(machineId);
-              }}
-            >
-              <SquareArrowOutUpLeft />
-            </button>
-          )}
-        </div>
-      </div>
-
-      {!ready ? (
+    <div className="monitor-card" data-machine={machineId} data-monitor-card={where}>
+      {machine.status !== 'ready' ? (
         <div className="monitor-card-empty muted">{t('monitor.offline', { status: t(`machine.${machine.status}` as MessageKey) })}</div>
       ) : !metrics ? (
         st?.metricsError ? (
@@ -210,14 +174,18 @@ function MetricsBody({
             <span>{t('monitor.network')}</span>
           </span>
           <span className="monitor-net-rates">
-            <span className="monitor-net-rx" title={t('monitor.netRx')}>
-              <ArrowDown />
-              {formatRate(metrics.network.rxBytesPerSec)}
-            </span>
-            <span className="monitor-net-tx" title={t('monitor.netTx')}>
-              <ArrowUp />
-              {formatRate(metrics.network.txBytesPerSec)}
-            </span>
+            <Tooltip content={t('monitor.netRx')}>
+              <span className="monitor-net-rx">
+                <ArrowDown aria-label={t('monitor.netRx')} />
+                {formatRate(metrics.network.rxBytesPerSec)}
+              </span>
+            </Tooltip>
+            <Tooltip content={t('monitor.netTx')}>
+              <span className="monitor-net-tx">
+                <ArrowUp aria-label={t('monitor.netTx')} />
+                {formatRate(metrics.network.txBytesPerSec)}
+              </span>
+            </Tooltip>
           </span>
         </div>
         <div className="monitor-subline muted">
@@ -283,12 +251,9 @@ function SensorsSection({ sensors }: { sensors: Sensors }) {
           <span>{t('monitor.sensors')}</span>
         </span>
         {hottest && (
-          <span
-            className={`monitor-sec-val level-${tempLevel(hottest)}`}
-            title={t('monitor.sensorHottest', { label: hottest.label, chip: hottest.chip })}
-          >
-            {formatTemp(hottest.tempC)}
-          </span>
+          <Tooltip content={t('monitor.sensorHottest', { label: hottest.label, chip: hottest.chip })}>
+            <span className={`monitor-sec-val level-${tempLevel(hottest)}`}>{formatTemp(hottest.tempC)}</span>
+          </Tooltip>
         )}
       </div>
       <div className="monitor-sensor-list">
@@ -297,10 +262,12 @@ function SensorsSection({ sensors }: { sensors: Sensors }) {
             <div className="monitor-sensor-chip muted ellipsis">{g.chip}</div>
             <div className="monitor-sensor-grid">
               {g.items.map((s, i) => (
-                <div key={i} className="monitor-sensor" title={tempTitle(s)}>
-                  <span className="ellipsis">{s.label}</span>
-                  <span className={`monitor-nums level-${tempLevel(s)}`}>{formatTemp(s.tempC)}</span>
-                </div>
+                <Tooltip key={i} content={tempTitle(s)}>
+                  <div className="monitor-sensor">
+                    <span className="ellipsis">{s.label}</span>
+                    <span className={`monitor-nums level-${tempLevel(s)}`}>{formatTemp(s.tempC)}</span>
+                  </div>
+                </Tooltip>
               ))}
             </div>
           </div>
@@ -343,9 +310,7 @@ function GpuRow({ gpu }: { gpu: GPUMetric }) {
     <div className="monitor-gpu-item" data-gpu={gpu.index}>
       <div className="monitor-gpu-head">
         <span className="monitor-gpu-idx">#{gpu.index}</span>
-        <span className="monitor-gpu-name ellipsis" title={gpu.name}>
-          {gpu.name}
-        </span>
+        <Truncate text={gpu.name} className="monitor-gpu-name" />
         {gpu.tempC !== undefined && <Badge>{Math.round(gpu.tempC)}°C</Badge>}
         {gpu.powerW !== undefined && (
           <Badge>
@@ -378,9 +343,9 @@ function DiskRow({ disk }: { disk: DiskMetric }) {
   return (
     <div className="monitor-disk-item">
       <div className="monitor-disk-line">
-        <span className="monitor-disk-mount ellipsis" title={`${disk.mount} (${disk.device})`}>
-          {disk.mount}
-        </span>
+        <Tooltip content={`${disk.mount} (${disk.device})`}>
+          <span className="monitor-disk-mount ellipsis">{disk.mount}</span>
+        </Tooltip>
         <span className="muted monitor-nums">
           {formatBytes(disk.usedBytes)} / {formatBytes(disk.totalBytes)}
         </span>

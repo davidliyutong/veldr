@@ -1,7 +1,9 @@
-/* A PDF (PdfView.tsx): its toolbar over pdf.js's scrolling box, which
-   pdf.js wants absolutely placed; a new version is drawn in a second box
-   behind the one shown (.pdf-next) until it takes its place. pdf.js's own
-   stylesheet is scoped to .pdf-view by the build (scope.ts). */
+/* A PDF (PdfView.tsx): its controls (in its pane's header, else on a line
+   of their own over it, .pdf-toolbar: the kit's one-line bar that folds what
+   does not fit) over pdf.js's scrolling box, which pdf.js wants absolutely
+   placed; a new version is drawn in a second box behind the one shown
+   (.pdf-next) until it takes its place. pdf.js's own stylesheet is scoped
+   to .pdf-view by the build (scope.ts). */
 .pdf-view {
   position: absolute;
   inset: 0;
@@ -10,27 +12,27 @@
   background: var(--bg);
 }
 .pdf-toolbar {
-  display: flex;
-  gap: 4px;
-  align-items: center;
-  height: var(--h-toolbar);
-  padding: 0 4px;
-  font-size: var(--fs-md);
-  border-bottom: 1px solid var(--line);
-  /* In a narrow pane (half of a diff) what does not fit is cut off: a
-     wrapped page count would leave the toolbar's height. */
-  overflow: hidden;
-  white-space: nowrap;
   -webkit-user-select: none;
   user-select: none;
 }
-.pdf-page {
-  width: 4em;
+/* The page's number, typed (Enter goes there), and how many there are. */
+.pdf-pages {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-md);
+}
+.pdf-page .ui-number-group {
+  height: var(--ctl-sm);
+}
+.pdf-page .ui-number-input {
+  width: 3.5em;
   text-align: right;
 }
-.pdf-scale {
-  min-width: 3.5em;
-  text-align: center;
+/* The zoom's level: as wide as its longest name needs. */
+.picker-button.pdf-zoom {
+  min-width: 0;
+  height: var(--ctl-sm);
 }
 .pdf-body {
   position: relative;

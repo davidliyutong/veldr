@@ -2,14 +2,16 @@
 // (AI › Providers, AI Usage's providers): a row each with its mark, name
 // and summary, a switch, and a chevron that opens its own page; the page
 // of one under a Back button and its name. Adding (a menu of kinds) and
-// removing (the page's own action) are for the lists that have them.
+// removing (the page's own action) are for the lists that have them. A
+// row's menu (open, turn on or off, the list's own) opens with a right
+// click, Shift+F10 or the menu key, and a long press on touch screens.
 
 import { createElement, type MouseEvent, type ReactNode } from 'react';
 import { ArrowLeft, ChevronRight, ExternalLink, Plus, Power, PowerOff } from 'lucide-react';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { t } from '../i18n';
 import { ProviderLogo } from '../components/AgentIcon';
-import { Switch } from '../ui';
+import { Switch, useContextMenuTrigger, type DisabledReason } from '../ui';
 
 export interface ProviderRow {
   id: string;
@@ -26,6 +28,8 @@ export interface ProviderRow {
   on: boolean;
   /** The switch cannot be changed (a flag, a viewer). */
   locked?: boolean;
+  /** Why it cannot (its hint), when locked. */
+  lockedReason?: DisabledReason;
   /** One of its settings differs from its default (the settings' bar). */
   modified?: boolean;
   /** No switch (an entry that is always on). */
@@ -74,42 +78,67 @@ export function ProviderRows({
             {r.group}
           </h4>
         ),
-        <div
-          key={r.id}
-          className={['setting provider-row', !r.on && 'off', r.modified && 'modified'].filter(Boolean).join(' ')}
-          data-provider={r.id}
-          onClick={() => onOpen(r.id)}
-          onContextMenu={(e) => openMenu(e, rowMenu(r))}
-        >
-          <button
-            type="button"
-            className="provider-row-open"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpen(r.id);
-            }}
-          >
-            <ProviderLogo provider={r.logo} />
-            <span className="provider-row-text">
-              <span className="setting-title ellipsis">{r.name}</span>
-              {r.note && <span className="provider-row-note muted small ellipsis">{r.note}</span>}
-            </span>
-            {r.status}
-            {r.summary && <span className="provider-row-summary muted ellipsis">{r.summary}</span>}
-          </button>
-          {!r.noSwitch && (
-            <div onClick={(e) => e.stopPropagation()}>
-              <Switch checked={r.on} aria-label={toggleLabel(r)} disabled={r.locked || !onToggle} onChange={(on) => onToggle?.(r.id, on)} />
-            </div>
-          )}
-          <ChevronRight className="provider-row-chevron" aria-hidden />
-        </div>,
+        <ProviderRowView key={r.id} row={r} onOpen={onOpen} onToggle={onToggle} toggleLabel={toggleLabel(r)} menu={() => rowMenu(r)} />,
       ])}
       {onAdd && (
         <button type="button" className="btn sm provider-rows-add" onClick={onAdd}>
           <Plus aria-hidden /> {addLabel}
         </button>
       )}
+    </div>
+  );
+}
+
+function ProviderRowView({
+  row: r,
+  onOpen,
+  onToggle,
+  toggleLabel,
+  menu,
+}: {
+  row: ProviderRow;
+  onOpen(id: string): void;
+  onToggle?(id: string, on: boolean): void;
+  toggleLabel: string;
+  menu(): MenuEntry[];
+}) {
+  const trigger = useContextMenuTrigger<HTMLDivElement>((at) => openMenu(at, menu()));
+  const locked = r.locked || !onToggle;
+  return (
+    <div
+      {...trigger}
+      className={['setting provider-row', !r.on && 'off', r.modified && 'modified'].filter(Boolean).join(' ')}
+      data-provider={r.id}
+      onClick={() => onOpen(r.id)}
+    >
+      <button
+        type="button"
+        className="provider-row-open"
+        onClick={(e) => {
+          e.stopPropagation();
+          onOpen(r.id);
+        }}
+      >
+        <ProviderLogo provider={r.logo} />
+        <span className="provider-row-text">
+          <span className="setting-title ellipsis">{r.name}</span>
+          {r.note && <span className="provider-row-note muted small ellipsis">{r.note}</span>}
+        </span>
+        {r.status}
+        {r.summary && <span className="provider-row-summary muted ellipsis">{r.summary}</span>}
+      </button>
+      {!r.noSwitch && (
+        <div className="provider-row-switch" onClick={(e) => e.stopPropagation()}>
+          <Switch
+            checked={r.on}
+            aria-label={toggleLabel}
+            disabled={locked && r.lockedReason === undefined}
+            disabledReason={locked ? r.lockedReason : undefined}
+            onChange={(on) => onToggle?.(r.id, on)}
+          />
+        </div>
+      )}
+      <ChevronRight className="provider-row-chevron" aria-hidden />
     </div>
   );
 }

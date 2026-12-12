@@ -385,10 +385,10 @@ describe('menus', () => {
     expect(labels(menuFor('m', ['/r/dir'], isDir))).toEqual(expect.arrayContaining([t('files.uploadFiles'), t('files.uploadFolder')]));
     expect(labels(menuFor('m', ['/r/a.txt'], isDir))).not.toContain(t('files.uploadFiles'));
     const empty = labels(menuFor('m', [], isDir));
-    expect(empty).toEqual(expect.arrayContaining([t('files.uploadFiles'), t('files.showUploads'), t('files.showDownloads')]));
+    expect(empty).toEqual(expect.arrayContaining([t('files.uploadFiles'), t('files.showTransfers')]));
     useTree.setState({ selection: ['/r/a.txt', '/r/dir'] });
     expect(labels(panelMenu('m', isDir))).toEqual(
-      expect.arrayContaining([t('files.uploadFiles'), t('files.uploadFolder'), t('files.download'), t('files.showUploads')]),
+      expect.arrayContaining([t('files.uploadFiles'), t('files.uploadFolder'), t('files.download'), t('files.showTransfers')]),
     );
     useStore.getState().setViewOnly(true);
     expect(labels(menuFor('m', [], isDir))).not.toContain(t('files.uploadFiles'));
@@ -396,8 +396,8 @@ describe('menus', () => {
     expect(labels(panelMenu('m', isDir))).toContain(t('files.download'));
   });
 
-  it('show the uploads and downloads panels', () => {
-    const item = menuFor('m', [], () => false).find((e): e is MenuItem => isItem(e) && e.label === t('files.showUploads'))!;
+  it('show the status bar’s transfers', () => {
+    const item = menuFor('m', [], () => false).find((e): e is MenuItem => isItem(e) && e.label === t('files.showTransfers'))!;
     item.run!();
     expect(useTransfers.getState().panel).toBe(true);
   });
@@ -620,8 +620,11 @@ describe('pasting locally copied files', () => {
       });
       await act(async () => tree.dispatchEvent(copyEv));
       expect(copyEv.defaultPrevented).toBe(true);
+      // The explorers' marker, and the rows as objects (a terminal or a chat
+      // pastes them as their drop does) with their paths as text.
       const markerTypes = Object.keys(written);
-      expect(markerTypes.length).toBe(1);
+      expect(markerTypes).toHaveLength(3);
+      expect(written['text/plain']).toMatch(/^\/home\/u\/src\//);
 
       const pasteWithMarker = new Event('paste', { bubbles: true, cancelable: true });
       Object.defineProperty(pasteWithMarker, 'clipboardData', {

@@ -292,6 +292,8 @@ import { useGoneFiles, watchMessage } from '../plugins/files/gone';
 import { useSettings } from '../settings';
 import { MIXED_LINE_ENDINGS } from '../eol';
 import { settle } from './fakeTerms';
+import { tooltipText } from './tooltipText';
+import { createPaneHeaderStore, fitActions, PaneHeaderSlot, type ActionBarItem } from '../ui';
 
 /** The file on the machine. */
 let file: { text: string | Uint8Array<ArrayBuffer>; size: number; mtime: number } | undefined;
@@ -560,6 +562,68 @@ describe('EditorPane', () => {
     expect(versionOf('W/"-1-ff"')).toBeUndefined();
   });
 
+  // The pane's header is one row: the file's state beside its title, its
+  // actions before the pane's own (ui/PaneHeaderSlot.tsx), nothing of them
+  // drawn in the body; as the header narrows, Save and the Markdown view
+  // fold last.
+  describe("in its pane's header", () => {
+    const inHeader = async (path: string, preview = false) => {
+      const store = createPaneHeaderStore();
+      await act(async () =>
+        root.render(
+          createElement(
+            PaneHeaderSlot.Provider,
+            { value: store },
+            createElement(EditorPane, {
+              m: 'm',
+              pane: 'view:v1',
+              view: { id: 'v1', plugin: 'files', kind: 'editor', path, ...(preview ? { preview: true } : {}) },
+              focused: true,
+            }),
+          ),
+        ),
+      );
+      await flush();
+      await flush();
+      return store;
+    };
+    /** The ids in the order they fold as the toolbar narrows (icons 24 wide, the view 120). */
+    const foldOrder = (items: readonly ActionBarItem[]) => {
+      const full = new Map(items.map((i) => [i.id, i.kind === 'custom' ? 120 : 24]));
+      const order: string[] = [];
+      for (let avail = 1000; avail >= 0; avail -= 4) {
+        const fit = fitActions(items, { avail, full, least: new Map(), icon: 24, end: 0, gap: 0 }, true);
+        for (const id of fit.folded) if (!order.includes(id)) order.push(id);
+      }
+      return order;
+    };
+
+    it('offers a Markdown file’s actions there, the view and Save folding last', async () => {
+      file = { text: '# T', size: 3, mtime: 7000 };
+      const store = await inHeader('/home/u/README.md', true);
+      expect(host.querySelector('[data-pane-bar]')).toBeNull();
+      const items = store.get().actions;
+      expect(items.map((i) => i.id)).toEqual(['files.keep', 'files.revert', 'files.reveal', 'files.mode', 'files.save']);
+      expect(foldOrder(items)).toEqual(['files.reveal', 'files.revert', 'files.keep', 'files.mode', 'files.save']);
+      // Nothing to save yet: Save says why.
+      expect(items.find((i) => i.id === 'files.save')!.disabledReason).toEqual({ text: t('files.saveNothing') });
+    });
+
+    it('says the file is unsaved beside its title', async () => {
+      const store = await inHeader('/home/u/notes.txt');
+      expect(store.get().status).toEqual([]);
+      expect(store.get().actions.map((i) => i.id)).toContain('files.wrap');
+      await act(async () => editor.model!.setValue('changed'));
+      await flush();
+      expect(store.get().status).toHaveLength(1);
+      expect(store.get().actions.find((i) => i.id === 'files.save')!.disabledReason).toBeUndefined();
+      // Its edit is not kept for the next pane.
+      await act(async () => root.unmount());
+      dropEdit('m', 'view:v1');
+      root = createRoot(host);
+    });
+  });
+
   it('saves with the version it loaded, and keeps a file changed meanwhile unless told', async () => {
     await render();
     expect(editor.model?.getValue()).toBe('hello');
@@ -579,13 +643,13 @@ describe('EditorPane', () => {
     await act(async () => editor.save!());
     await flush();
     expect(file.text).toBe('theirs');
-    expect(host.querySelector('.files-conflict')?.textContent).toContain(t('files.conflict.changed', { name: 'notes.txt' }));
+    expect(host.querySelector('[data-notice="conflict"]')?.textContent).toContain(t('files.conflict.changed', { name: 'notes.txt' }));
     // Overwrite.
     await act(async () => button(t('files.conflict.overwrite'))!.click());
     await flush();
     expect(writes[writes.length - 1].q.get('force')).toBe('1');
     expect(file.text).toBe('mine');
-    expect(host.querySelector('.files-conflict')).toBeNull();
+    expect(host.querySelector('[data-notice="conflict"]')).toBeNull();
 
     // Again, and this time load theirs.
     file = { text: 'theirs again', size: 12, mtime: 123000 };
@@ -595,7 +659,7 @@ describe('EditorPane', () => {
     await act(async () => button(t('files.conflict.reload'))!.click());
     await flush();
     expect(editor.model!.getValue()).toBe('theirs again');
-    expect(host.querySelector('.files-conflict')).toBeNull();
+    expect(host.querySelector('[data-notice="conflict"]')).toBeNull();
     expect(host.querySelector('.files-dirty')).toBeNull();
     // Saving now goes with the version loaded.
     await act(async () => editor.model!.setValue('merged'));
@@ -613,7 +677,7 @@ describe('EditorPane', () => {
     await act(async () => editor.save!());
     await flush();
     expect(writes[0].q.get('new')).toBe('1');
-    expect(host.querySelector('.files-conflict')).not.toBeNull();
+    expect(host.querySelector('[data-notice="conflict"]')).not.toBeNull();
   });
 
   it('keeps the text after a write that stopped partway, and saves it again over what is there', async () => {
@@ -914,7 +978,7 @@ describe('EditorPane', () => {
       await advance(CHECK_MS);
       expect(gone()).toBe(true);
       expect(editor.model?.getValue()).toBe('hello');
-      expect(host.querySelector('.files-conflict')).toBeNull();
+      expect(host.querySelector('[data-notice="conflict"]')).toBeNull();
       file = { text: 'hello', size: 5, mtime: 7000 };
       await advance(CHECK_MS);
       expect(gone()).toBe(false);
@@ -928,17 +992,17 @@ describe('EditorPane', () => {
       file = undefined;
       await advance(CHECK_MS);
       expect(gone()).toBe(true);
-      expect(host.querySelector('.files-conflict')?.textContent).toContain(t('files.conflict.removed', { name: 'notes.txt' }));
+      expect(host.querySelector('[data-notice="conflict"]')?.textContent).toContain(t('files.conflict.removed', { name: 'notes.txt' }));
       expect(editor.model?.getValue()).toBe('typed');
       // Back with other text: the bar says so.
       file = { text: 'other', size: 5, mtime: 9000 };
       await advance(CHECK_MS);
       expect(gone()).toBe(false);
-      expect(host.querySelector('.files-conflict')?.textContent).toContain(t('files.conflict.changed', { name: 'notes.txt' }));
+      expect(host.querySelector('[data-notice="conflict"]')?.textContent).toContain(t('files.conflict.changed', { name: 'notes.txt' }));
       // Back as it was loaded (from the trash): nothing to resolve, the changes still unsaved.
       file = { text: 'hello', size: 5, mtime: 7000 };
       await advance(CHECK_MS);
-      expect(host.querySelector('.files-conflict')).toBeNull();
+      expect(host.querySelector('[data-notice="conflict"]')).toBeNull();
       expect(host.querySelector('.files-dirty')).not.toBeNull();
       expect(editor.model?.getValue()).toBe('typed');
       // Removed again and saved over: the file is made again, the mark goes.
@@ -963,16 +1027,16 @@ describe('EditorPane', () => {
       release();
       await advance(0);
       expect(editor.model?.getValue()).toBe('typed');
-      expect(host.querySelector('.files-conflict')?.textContent).toContain(t('files.conflict.changed', { name: 'notes.txt' }));
+      expect(host.querySelector('[data-notice="conflict"]')?.textContent).toContain(t('files.conflict.changed', { name: 'notes.txt' }));
       // Keep Editing: not offered again for the same change…
       await act(async () => button(t('files.conflict.keep'))!.click());
       await advance(CHECK_MS);
       await advance(CHECK_MS);
-      expect(host.querySelector('.files-conflict')).toBeNull();
+      expect(host.querySelector('[data-notice="conflict"]')).toBeNull();
       // …but for a newer one.
       file = { text: 'newer', size: 5, mtime: 9000 };
       await advance(CHECK_MS);
-      expect(host.querySelector('.files-conflict')).not.toBeNull();
+      expect(host.querySelector('[data-notice="conflict"]')).not.toBeNull();
       expect(editor.model?.getValue()).toBe('typed');
     });
 
@@ -1030,7 +1094,7 @@ describe('EditorPane', () => {
 
     it('keeps each line’s own ending when saved', async () => {
       await render('/home/u/mixed.txt');
-      expect(host.querySelector('.eol-note')?.textContent).toBe(t('eol.keep', { name: 'mixed.txt' }));
+      expect(host.querySelector('[data-notice="eol"]')?.textContent).toBe(t('eol.keep', { name: 'mixed.txt' }));
       await act(async () => editor.model!.setValue('one\ntwo\nTHREE\nfour\nfive\n'));
       await act(async () => editor.save!());
       await flush();
@@ -1045,19 +1109,19 @@ describe('EditorPane', () => {
     it('writes the editor’s endings when told to unify them', async () => {
       await setMode('unify');
       await render('/home/u/mixed.txt');
-      expect(host.querySelector('.eol-note')?.textContent).toBe(t('eol.unify', { name: 'mixed.txt' }));
+      expect(host.querySelector('[data-notice="eol"]')?.textContent).toBe(t('eol.unify', { name: 'mixed.txt' }));
       await act(async () => editor.model!.setValue('one\ntwo\nthree\nfour\n'));
       await act(async () => editor.save!());
       await flush();
       expect(writes[0].body).toBe('one\ntwo\nthree\nfour\n');
-      expect(host.querySelector('.eol-note')).toBeNull();
+      expect(host.querySelector('[data-notice="eol"]')).toBeNull();
     });
 
     it('opens such a file read-only when told', async () => {
       await setMode('readOnly');
       await render('/home/u/mixed.txt');
       expect(editor.readOnly).toBe(true);
-      expect(host.querySelector('.eol-note')?.textContent).toBe(t('eol.readOnly', { name: 'mixed.txt' }));
+      expect(host.querySelector('[data-notice="eol"]')?.textContent).toBe(t('eol.readOnly', { name: 'mixed.txt' }));
       await act(async () => editor.model!.setValue('changed\n'));
       await act(async () => editor.save!());
       await flush();
@@ -1217,10 +1281,10 @@ describe('EditorPane', () => {
       expect(host.querySelector('.files-md-preview script')).toBeNull();
       // Preview-first did not initialize Monaco.
       expect(createEditor).not.toHaveBeenCalled();
-      expect(button(t('files.markdown.preview'))?.getAttribute('aria-checked')).toBe('true');
+      expect(button(t('files.markdown.previewShort'))?.getAttribute('aria-checked')).toBe('true');
 
       // Switch to Split mode: creates Monaco and updates the live preview on edit.
-      await act(async () => button(t('files.markdown.split'))!.click());
+      await act(async () => button(t('files.markdown.splitShort'))!.click());
       await flush();
       await flush();
       expect(createEditor).toHaveBeenCalledTimes(1);
@@ -1232,12 +1296,12 @@ describe('EditorPane', () => {
       await vi.waitFor(() => expect(host.querySelector('.files-md-preview h1')?.textContent).toBe('Live Updated'), { timeout: 5000 });
 
       // Switch to Source mode: hides preview.
-      await act(async () => button(t('files.markdown.source'))!.click());
+      await act(async () => button(t('files.markdown.sourceShort'))!.click());
       await flush();
       expect(host.querySelector('.files-md-preview')).toBeNull();
 
       // Switch back to Preview mode: keeps live unsaved edit without re-creating Monaco.
-      await act(async () => button(t('files.markdown.preview'))!.click());
+      await act(async () => button(t('files.markdown.previewShort'))!.click());
       await flush();
       await vi.waitFor(() => expect(host.querySelector('.files-md-preview h1')?.textContent).toBe('Live Updated'), { timeout: 5000 });
       expect(createEditor).toHaveBeenCalledTimes(1);
@@ -1259,7 +1323,7 @@ describe('EditorPane', () => {
       await vi.waitFor(() => expect(host.querySelector('.files-md-preview h1')?.textContent).toBe('Toggle'), { timeout: 5000 });
       const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
       const mode = () =>
-        ['preview', 'split', 'source'].find((m) => button(t(`files.markdown.${m}` as never))?.getAttribute('aria-checked') === 'true');
+        ['preview', 'split', 'source'].find((m) => button(t(`files.markdown.${m}Short` as never))?.getAttribute('aria-checked') === 'true');
       const root = host.querySelector<HTMLElement>('.files-editor')!;
       const key = (init: KeyboardEventInit = {}) => {
         const ev = new KeyboardEvent('keydown', {
@@ -1273,7 +1337,7 @@ describe('EditorPane', () => {
         root.dispatchEvent(ev);
         return ev;
       };
-      expect(button(t('files.markdown.preview'))?.title).toContain(keyLabel(PREVIEW_KEY));
+      expect(tooltipText(button(t('files.markdown.previewShort'))!)).toContain(keyLabel(PREVIEW_KEY));
       // From the preview, outside Monaco: the source, never shown before.
       await act(async () => void expect(key().defaultPrevented).toBe(true));
       await flush();
@@ -1284,7 +1348,7 @@ describe('EditorPane', () => {
       await flush();
       expect(mode()).toBe('preview');
       // Back to split when split was shown last; a held key or another chord does nothing.
-      await act(async () => button(t('files.markdown.split'))!.click());
+      await act(async () => button(t('files.markdown.splitShort'))!.click());
       await act(async () => editor.press!(2048 | 1024 | 52));
       await flush();
       expect(mode()).toBe('preview');
@@ -1353,7 +1417,7 @@ describe('EditorPane', () => {
       );
       await flush();
       await flush();
-      expect(button(t('files.markdown.source'))?.getAttribute('aria-checked')).toBe('true');
+      expect(button(t('files.markdown.sourceShort'))?.getAttribute('aria-checked')).toBe('true');
       expect(host.querySelector('.files-md-preview')).toBeNull();
       expect(editor.selections).toEqual([{ startLineNumber: 3, startColumn: 1, endLineNumber: 4, endColumn: 7 }]);
     });
@@ -1447,7 +1511,7 @@ describe('EditorPane', () => {
         await vi.waitFor(() => expect(host.querySelector('.files-md-preview h1')?.textContent).toBe('Section 1'), { timeout: 5000 });
 
         // Switch to Split mode and measure preview geometry.
-        await act(async () => button(t('files.markdown.split'))!.click());
+        await act(async () => button(t('files.markdown.splitShort'))!.click());
         await flush();
         await flush();
         const previewEl = host.querySelector<HTMLElement>('.files-md-preview')!;
@@ -1483,7 +1547,7 @@ describe('EditorPane', () => {
 
         // 4. Mode switch Split -> Preview -> Source preserves topLine anchor (line 9).
         nowMs += 200;
-        await act(async () => button(t('files.markdown.preview'))!.click());
+        await act(async () => button(t('files.markdown.previewShort'))!.click());
         await flush();
         const previewOnly = host.querySelector<HTMLElement>('.files-md-preview')!;
         stubPreviewGeometry(previewOnly);
@@ -1493,7 +1557,7 @@ describe('EditorPane', () => {
         await act(async () => void previewOnly.dispatchEvent(new Event('scroll')));
 
         // Switch Preview -> Source: Monaco aligns immediately to line 5 (scrollTop = 80).
-        await act(async () => button(t('files.markdown.source'))!.click());
+        await act(async () => button(t('files.markdown.sourceShort'))!.click());
         await flush();
         expect(editor.scrollTop).toBeCloseTo(80, 1);
 
@@ -1731,7 +1795,7 @@ describe('EditorPane', () => {
       await render('/home/u/doc.md');
       await vi.waitFor(() => expect(host.querySelector('.files-md-preview h1')?.textContent).toBe('Switched Markdown'), { timeout: 5000 });
       expect(createEditor).not.toHaveBeenCalled();
-      expect(button(t('files.markdown.preview'))?.getAttribute('aria-checked')).toBe('true');
+      expect(button(t('files.markdown.previewShort'))?.getAttribute('aria-checked')).toBe('true');
     });
 
     it('mounts Monaco when reloading after an initial read error (both text and missing file)', async () => {
@@ -1818,18 +1882,18 @@ describe('EditorPane', () => {
       file = { text: '# Original\n', size: 11, mtime: 7000 };
       await render('/home/u/doc.md');
       // Switch to Source, edit, then switch back to Preview before unmounting.
-      await act(async () => button(t('files.markdown.source'))!.click());
+      await act(async () => button(t('files.markdown.sourceShort'))!.click());
       await flush();
       await flush();
       await act(async () => editor.model!.setValue('# Edited\n'));
-      await act(async () => button(t('files.markdown.preview'))!.click());
+      await act(async () => button(t('files.markdown.previewShort'))!.click());
       await flush();
 
       // Unmount (tab switch away) and remount: unsaved edit prioritizes Source over saved 'preview'.
       await act(async () => root.unmount());
       root = createRoot(host);
       await render('/home/u/doc.md');
-      expect(button(t('files.markdown.source'))?.getAttribute('aria-checked')).toBe('true');
+      expect(button(t('files.markdown.sourceShort'))?.getAttribute('aria-checked')).toBe('true');
       expect(editor.model?.getValue()).toBe('# Edited\n');
       expect(host.querySelector('.files-dirty')).not.toBeNull();
       // Save button works and writes the edited content.
@@ -1873,8 +1937,8 @@ describe('EditorPane', () => {
       expect(editor.model?.getValue()).toBe('# Edited\n');
       expect(host.querySelector('.files-dirty')).toBeNull();
       // Switching modes never resurrects the discarded edit.
-      await act(async () => button(t('files.markdown.preview'))!.click());
-      await act(async () => button(t('files.markdown.source'))!.click());
+      await act(async () => button(t('files.markdown.previewShort'))!.click());
+      await act(async () => button(t('files.markdown.sourceShort'))!.click());
       await flush();
       expect(editor.model?.getValue()).toBe('# Edited\n');
     });
@@ -1896,11 +1960,11 @@ describe('EditorPane', () => {
       expect(spy).not.toHaveBeenCalled();
 
       // Toggle source -> preview -> source while the first createEditor is still in flight.
-      await act(async () => button(t('files.markdown.source'))!.click());
+      await act(async () => button(t('files.markdown.sourceShort'))!.click());
       await flush();
       expect(spy).toHaveBeenCalledTimes(1);
-      await act(async () => button(t('files.markdown.preview'))!.click());
-      await act(async () => button(t('files.markdown.source'))!.click());
+      await act(async () => button(t('files.markdown.previewShort'))!.click());
+      await act(async () => button(t('files.markdown.sourceShort'))!.click());
       await flush();
       expect(spy).toHaveBeenCalledTimes(1);
 
@@ -1939,7 +2003,7 @@ describe('EditorPane', () => {
         });
 
         // User switches to Source and edits before the background loadText finishes.
-        await act(async () => button(t('files.markdown.source'))!.click());
+        await act(async () => button(t('files.markdown.sourceShort'))!.click());
         await act(async () => {
           await vi.advanceTimersByTimeAsync(0);
           await vi.advanceTimersByTimeAsync(0);
@@ -1954,7 +2018,7 @@ describe('EditorPane', () => {
 
         // Background reload must NOT overwrite the user's edit and must surface the conflict bar.
         expect(editor.model?.getValue()).toBe('# My Unsaved Edit\n');
-        expect(host.querySelector('.files-conflict')?.textContent).toContain(t('files.conflict.changed', { name: 'bg.md' }));
+        expect(host.querySelector('[data-notice="conflict"]')?.textContent).toContain(t('files.conflict.changed', { name: 'bg.md' }));
       } finally {
         hold = undefined;
         vi.useRealTimers();
@@ -1977,7 +2041,7 @@ describe('EditorPane', () => {
       holdWrite = undefined;
       releaseWrite();
       await flush();
-      expect(host.querySelector('.files-conflict')).toBeNull();
+      expect(host.querySelector('[data-notice="conflict"]')).toBeNull();
       expect(host.querySelector('.files-dirty')).toBeNull();
       expect(file?.text).toBe('first save');
 
@@ -1997,7 +2061,7 @@ describe('EditorPane', () => {
       releaseStale();
       await flush();
       expect(editor.model?.getValue()).toBe('other file');
-      expect(host.querySelector('.files-conflict')).toBeNull();
+      expect(host.querySelector('[data-notice="conflict"]')).toBeNull();
       expect(host.querySelector('.files-dirty')).toBeNull();
     });
 

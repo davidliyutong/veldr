@@ -1,8 +1,11 @@
 // A PDF, drawn by pdf.js (pdfjs.ts) from its bytes (the media cache's,
 // lib/mediaCache.ts) or, for a file too large to keep, from its URL with
-// range requests. A toolbar goes through the pages, zooms and finds text
-// (the find key, Cmd/Ctrl+F, in the pane); the text can be selected and
-// links followed. The app's panes reach it through PdfViewerService
+// range requests. Its controls go through the pages (the page's number
+// typed, Enter going there), choose the zoom (a dropdown of its levels, which
+// grow) and find text (the find key, Cmd/Ctrl+F, in the pane); the text can
+// be selected and links followed. They go to the header of the pane it is
+// in (ui/PaneHeaderSlot.tsx: the editor's), else (a preview, each side of a
+// Git diff) on a line of their own above it. The app's panes reach it through PdfViewerService
 // (plugins/platform/contracts.ts): the preview's and the editor's MediaView
 // and the Git diff's two versions.
 //
@@ -16,7 +19,7 @@
 // Views joined by a ScrollLink (lib/scrollLink.ts) scroll together.
 
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Copy, MoveHorizontal, RotateCcw, Search, ZoomIn, ZoomOut } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Copy, RotateCcw, Search, ZoomIn, ZoomOut } from 'lucide-react';
 import { PaneFindBar } from '../../components/FindBar';
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { useFindTarget } from '../../findTarget';
@@ -26,6 +29,8 @@ import { docViewState, type DocKey } from '../../lib/docViewState';
 import { selectionWithin, singleLineSeedWithin } from '../../selectionActions';
 import { SELECT_SCOPE } from '../../selectionScope';
 import { copyWithFeedback } from '../../ui/toast';
+import { Dropdown, NumberField, PaneHeaderActions, type ActionBarItem, type DropdownItem } from '../../ui';
+import { usePaneZoom } from '../../zoom';
 import type { PdfViewerProps } from '../platform';
 import { documentOptions, loadPdfJs, pdfL10n, type PdfJs } from './pdfjs';
 import { PDF_VIEW_CLASS } from './scope';
@@ -76,6 +81,26 @@ interface Place {
 }
 
 const FIT_PRESET_SCALES = new Set(['auto', 'page-width', 'page-fit', 'page-height']);
+
+/** The zoom's levels: pdf.js's fits, then sizes (a list that grows, so a
+ * dropdown, never a segmented control). */
+export const ZOOM_PRESETS = ['auto', 'page-fit', 'page-width'] as const;
+export const ZOOM_LEVELS = ['0.5', '0.75', '1', '1.25', '1.5', '2', '3', '4'] as const;
+
+/** How long the viewer's controls stay as the header narrows, against the
+ * pane's own (split 20, maximize 30, move 40): the page and its steps, then
+ * the zoom, longer than they; zooming by steps and find fold first (the
+ * pinch, the zoom's list and the find key do them too). */
+export const PDF_PRIORITY = { page: 47, step: 46, zoom: 43, find: 12, zoomStep: 10 } as const;
+
+/** A zoom level's name: a fit's, or its percentage. */
+export function zoomLabel(value: string, scale: number): string {
+  if (value === 'auto') return t('pdf.zoom.auto');
+  if (value === 'page-fit' || value === 'page-height') return t('pdf.zoom.pageFit');
+  if (value === 'page-width') return t('pdf.fitWidth');
+  const n = Number(value);
+  return `${Math.round((Number.isFinite(n) && n > 0 ? n : scale) * 100)}%`;
+}
 const HEIGHT_FIT_PRESET_SCALES = new Set(['auto', 'page-fit', 'page-height']);
 
 function isScrollBoxLaidOut(box: HTMLElement): boolean {
@@ -313,8 +338,9 @@ export function PdfView({ blob, url, version, title, shown = true, scroll, stora
   const [loading, setLoading] = useState(true);
   const [pages, setPages] = useState(0);
   const [page, setPage] = useState(1);
-  const [pageText, setPageText] = useState('1');
   const [scale, setScale] = useState(1);
+  // The zoom as chosen: a fit's name or a factor ('1.25').
+  const [scaleValue, setScaleValue] = useState('auto');
   const [finding, setFinding] = useState(false);
   const [query, setQuery] = useState('');
   const [caseSensitive, setCaseSensitive] = useState(false);
@@ -442,6 +468,7 @@ export function PdfView({ blob, url, version, title, shown = true, scroll, stora
         g.restoring = true;
         g.viewer.currentScaleValue = readPdfScaleValue(g.viewer);
         setScale(g.viewer.currentScale);
+        setScaleValue(readPdfScaleValue(g.viewer));
         finishRestore(g);
         return;
       }
@@ -456,8 +483,8 @@ export function PdfView({ blob, url, version, title, shown = true, scroll, stora
       g.restoring = true;
       applySavedPdfState(g, target, numPages);
       setPage(g.viewer.currentPageNumber);
-      setPageText(String(g.viewer.currentPageNumber));
       setScale(g.viewer.currentScale);
+      setScaleValue(readPdfScaleValue(g.viewer));
       finishRestore(g);
     };
     restoreAfterShow();
@@ -597,13 +624,13 @@ export function PdfView({ blob, url, version, title, shown = true, scroll, stora
       g.bus.on('pagechanging', (e: { pageNumber: number }) => {
         if (!current()) return;
         setPage(e.pageNumber);
-        setPageText(String(e.pageNumber));
         if (!shownRef.current || g.restoring) return;
         saveProgress(docKeyRef.current, g, false, { page: e.pageNumber });
       });
       g.bus.on('scalechanging', (e: { scale: number; presetValue?: string }) => {
         if (!current()) return;
         setScale(e.scale);
+        setScaleValue(e.presetValue && isValidPdfScaleValue(e.presetValue) ? e.presetValue : String(e.scale));
         if (!shownRef.current || g.restoring) return;
         saveProgress(docKeyRef.current, g, false, { scaleValue: e.presetValue });
       });
@@ -622,7 +649,6 @@ export function PdfView({ blob, url, version, title, shown = true, scroll, stora
         g.restoring = true;
         applySavedPdfLocation(g, g.restoredTarget, g.doc.numPages);
         setPage(g.viewer.currentPageNumber);
-        setPageText(String(g.viewer.currentPageNumber));
         finishRestore(g);
       });
       g.bus.on(
@@ -734,8 +760,8 @@ export function PdfView({ blob, url, version, title, shown = true, scroll, stora
       setLoading(false);
       setPages(doc.numPages);
       setPage(g.viewer.currentPageNumber);
-      setPageText(String(g.viewer.currentPageNumber));
       setScale(g.viewer.currentScale);
+      setScaleValue(readPdfScaleValue(g.viewer));
       if (g.restoring) {
         finishRestore(g, () => {
           if (place) saveProgress(docKeyRef.current, g, false);
@@ -808,7 +834,8 @@ export function PdfView({ blob, url, version, title, shown = true, scroll, stora
     viewer.currentPageNumber = Math.min(Math.max(1, n), pages);
     saveProgress(docKeyRef.current, g, false);
   };
-  const zoom = (how: 'in' | 'out' | 'width' | 'reset') => {
+  /** Zooms in or out a step, back to the fit (reset), or to a level. */
+  const zoom = (how: 'in' | 'out' | 'reset' | { value: string }) => {
     const g = gen.current;
     const viewer = g?.viewer;
     if (!g || !viewer) return;
@@ -818,9 +845,19 @@ export function PdfView({ blob, url, version, title, shown = true, scroll, stora
     if (how === 'in') viewer.increaseScale();
     else if (how === 'out') viewer.decreaseScale();
     else if (how === 'reset') viewer.currentScaleValue = 'auto';
-    else viewer.currentScaleValue = 'page-width';
+    else if (isValidPdfScaleValue(how.value)) viewer.currentScaleValue = how.value;
     saveProgress(docKeyRef.current, g, false);
   };
+  // A pinch zooms the document through the viewer's steps, as its buttons
+  // do; Reset Zoom fits it again (zoom.ts).
+  usePaneZoom(rootRef, {
+    step: (dir) => zoom(dir > 0 ? 'in' : 'out'),
+    zoomed: () => {
+      const value = gen.current?.viewer?.currentScaleValue;
+      return !!value && value !== 'auto';
+    },
+    reset: () => zoom('reset'),
+  });
   const findParams = (q: string, type: '' | 'again', previous = false, cs = caseSensitive, ww = wholeWord) => ({
     source: null,
     type,
@@ -882,6 +919,69 @@ export function PdfView({ blob, url, version, title, shown = true, scroll, stora
     openMenu(e, entries);
   };
 
+  // The viewer's controls: in the pane's header, or on a line of its own.
+  const zoomItems: DropdownItem[] = [...ZOOM_PRESETS, ...ZOOM_LEVELS].map((v) => ({ value: v, label: zoomLabel(v, scale) }));
+  const toolbar: ActionBarItem[] = [
+    {
+      id: 'pdf.previous',
+      label: t('pdf.previousPage'),
+      icon: ChevronLeft,
+      priority: PDF_PRIORITY.step,
+      disabledReason: page <= 1 ? { text: t('pdf.firstPage') } : undefined,
+      onPress: () => go(page - 1),
+    },
+    {
+      id: 'pdf.page',
+      kind: 'custom',
+      label: t('pdf.page'),
+      priority: PDF_PRIORITY.page,
+      render: () => (
+        <span className="pdf-pages">
+          <NumberField
+            aria-label={t('pdf.page')}
+            className="pdf-page"
+            value={page}
+            minValue={1}
+            maxValue={Math.max(1, pages)}
+            steppers={false}
+            disabledReason={pages ? undefined : { text: t('preview.loading') }}
+            onChange={(n) => {
+              if (Number.isFinite(n)) go(n);
+            }}
+          />
+          <span className="muted small">/ {pages || '–'}</span>
+        </span>
+      ),
+    },
+    {
+      id: 'pdf.next',
+      label: t('pdf.nextPage'),
+      icon: ChevronRight,
+      priority: PDF_PRIORITY.step,
+      disabledReason: page >= pages ? { text: t('pdf.lastPage') } : undefined,
+      onPress: () => go(page + 1),
+    },
+    { id: 'pdf.zoomOut', label: t('pdf.zoomOut'), icon: ZoomOut, priority: PDF_PRIORITY.zoomStep, onPress: () => zoom('out') },
+    {
+      id: 'pdf.zoom',
+      kind: 'custom',
+      label: t('pdf.zoom'),
+      priority: PDF_PRIORITY.zoom,
+      render: () => (
+        <Dropdown
+          aria-label={t('pdf.zoom')}
+          className="pdf-zoom"
+          items={zoomItems}
+          value={scaleValue}
+          display={{ label: zoomLabel(scaleValue, scale) }}
+          onChange={(v) => zoom({ value: v })}
+        />
+      ),
+    },
+    { id: 'pdf.zoomIn', label: t('pdf.zoomIn'), icon: ZoomIn, priority: PDF_PRIORITY.zoomStep, onPress: () => zoom('in') },
+    { id: 'pdf.find', label: t('pdf.find'), icon: Search, command: 'find.open', priority: PDF_PRIORITY.find, onPress: () => openFind() },
+  ];
+
   return (
     <div
       className={PDF_VIEW_CLASS}
@@ -905,52 +1005,7 @@ export function PdfView({ blob, url, version, title, shown = true, scroll, stora
         }
       }}
     >
-      <div className="pdf-toolbar">
-        <button
-          className="icon"
-          title={t('pdf.previousPage')}
-          aria-label={t('pdf.previousPage')}
-          disabled={page <= 1}
-          onClick={() => go(page - 1)}
-        >
-          <ChevronLeft />
-        </button>
-        <input
-          className="pdf-page"
-          value={pageText}
-          aria-label={t('pdf.page')}
-          inputMode="numeric"
-          onChange={(e) => setPageText(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') go(Number(pageText) || page);
-          }}
-          onBlur={() => setPageText(String(page))}
-        />
-        <span className="muted small">/ {pages || '–'}</span>
-        <button
-          className="icon"
-          title={t('pdf.nextPage')}
-          aria-label={t('pdf.nextPage')}
-          disabled={page >= pages}
-          onClick={() => go(page + 1)}
-        >
-          <ChevronRight />
-        </button>
-        <span className="spacer" />
-        <button className="icon" title={t('pdf.zoomOut')} aria-label={t('pdf.zoomOut')} onClick={() => zoom('out')}>
-          <ZoomOut />
-        </button>
-        <span className="muted small pdf-scale">{Math.round(scale * 100)}%</span>
-        <button className="icon" title={t('pdf.zoomIn')} aria-label={t('pdf.zoomIn')} onClick={() => zoom('in')}>
-          <ZoomIn />
-        </button>
-        <button className="icon" title={t('pdf.fitWidth')} aria-label={t('pdf.fitWidth')} onClick={() => zoom('width')}>
-          <MoveHorizontal />
-        </button>
-        <button className="icon" title={t('pdf.find')} aria-label={t('pdf.find')} onClick={() => openFind()}>
-          <Search />
-        </button>
-      </div>
+      <PaneHeaderActions config={{ actions: toolbar }} label={t('pdf.toolbar')} className="pdf-toolbar" />
       <div className="pdf-body" ref={host} aria-label={title} onContextMenu={onBodyContextMenu}>
         {finding && (
           <PaneFindBar

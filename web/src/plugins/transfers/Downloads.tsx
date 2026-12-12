@@ -1,40 +1,37 @@
-// The downloads panel: a status bar button, shown once this browser has
-// downloaded from a machine, opens a list of the downloads running (progress,
-// speed, time left, cancel) and the finished ones (how they ended, download
-// again, forget). In the desktop app a finished download the shell saw saved
-// is also shown in the file manager or opened (download.ts
-// useSavedDownloads); a row's menu has these and its source on the machine
-// (Show in Explorer, Copy Source Path). The same design as the uploads panel
-// (Transfers.tsx); see download.ts.
+// The downloads in the status bar's transfers popover (Status.tsx): the
+// downloads running (each a long task: progress, speed, time left, cancel)
+// and the finished ones (how they ended, download again, forget). In the
+// desktop app a finished download the shell saw saved is also opened or
+// shown in the file manager (download.ts useSavedDownloads); a row's menu
+// has these and its source on the machine (Show Source in Explorer, Copy
+// Source Path). The same design as the uploads (Transfers.tsx); see
+// download.ts.
 
-import { useEffect, type MouseEvent } from 'react';
 import { ArrowDownToLine, Copy, ExternalLink, FolderOpen, FolderSearch, RotateCw, X } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { t } from '../../i18n';
-import { openMenu, type MenuEntry } from '../../contextMenu';
+import type { MenuEntry } from '../../contextMenu';
 import { formatSize } from '../../lib/files';
 import { shortPath } from '../../lib/machine';
 import { isMac } from '../../keys';
 import { FileOpenerService, serviceRegistry } from '../platform';
-import { copyWithFeedback } from '../../ui';
+import { copyWithFeedback, IconButton } from '../../ui';
 import {
   cancelAllDownloads,
   cancelDownload,
   clearDownloadHistory,
   downloadError,
-  downloadsProgress,
   forgetDownload,
   openDownload,
-  refreshSaved,
   restoreDownloadHistory,
   retryDownload,
   revealDownload,
-  useDownloads,
   useSavedDownloads,
   type Download,
 } from '../../download';
 import { duration } from '../../ui/time';
-import { confirmCancel, forgetHistory, TransferRow, TransferTray } from './TransferPanel';
+import { confirmCancel, hideTransfers, TransferRow, type TransferSection } from './rows';
+import { downloadTaskId } from './tasks';
 
 /** Reveal in Finder, or its name on this computer's system. */
 export function revealLabel(): string {
@@ -86,7 +83,7 @@ export function downloadMenu(x: Download, saved: { path: string; open: boolean }
             label: t('downloads.showSource'),
             icon: <FolderSearch />,
             run: () => {
-              useDownloads.getState().setPanel(false);
+              hideTransfers();
               opener.revealInExplorer(x.m, one);
             },
           },
@@ -109,9 +106,7 @@ function Row({ x }: { x: Download }) {
   const saved = useSavedDownloads((s) => (x.status === 'done' ? s[x.id] : undefined));
   const first = shortPath(x.paths[0] ?? '', home);
   const where = x.paths.length > 1 ? t('downloads.paths', { path: first, n: x.paths.length - 1 }) : first;
-  const running = x.status === 'starting' || x.status === 'downloading';
-  const known = x.size !== undefined && x.status === 'downloading';
-  const menu = (e: MouseEvent) => openMenu(e, downloadMenu(x, saved));
+  const detail = downloadDetail(x);
   return (
     <TransferRow
       status={x.status}
@@ -119,81 +114,47 @@ function Row({ x }: { x: Download }) {
       name={x.name}
       machine={x.machine}
       where={where}
-      whereTitle={x.paths.join('\n')}
-      bar={running ? { pct: known ? (x.size ? Math.min(100, (x.sent / x.size) * 100) : 0) : undefined } : undefined}
-      detail={downloadDetail(x)}
-      detailTitle={saved ? t('downloads.savedAt', { path: saved.path }) : undefined}
+      detail={saved ? `${detail} · ${t('downloads.savedAt', { path: saved.path })}` : detail}
       ended={x.ended}
-      onContextMenu={menu}
-    >
-      {running ? (
-        <button className="icon" title={t('downloads.cancel')} aria-label={t('downloads.cancel')} onClick={() => cancelDownload(x.id)}>
-          <X />
-        </button>
-      ) : (
-        <>
-          {saved?.open && (
-            <button
-              className="icon"
-              title={t('downloads.open')}
-              aria-label={t('downloads.open')}
-              data-download-open=""
-              onClick={() => void openDownload(x.id)}
-            >
-              <ExternalLink />
-            </button>
-          )}
-          {saved && (
-            <button
-              className="icon"
-              title={revealLabel()}
-              aria-label={revealLabel()}
-              data-download-reveal=""
-              onClick={() => void revealDownload(x.id)}
-            >
-              <FolderOpen />
-            </button>
-          )}
-          <button className="icon" title={t('downloads.retry')} aria-label={t('downloads.retry')} onClick={() => retryDownload(x)}>
-            <RotateCw />
-          </button>
-          <button className="icon" title={t('transfers.forget')} aria-label={t('transfers.forget')} onClick={() => forgetDownload(x.id)}>
-            <X />
-          </button>
-        </>
-      )}
-    </TransferRow>
-  );
-}
-
-/** Status bar entry: the downloads of this browser. */
-export function DownloadsTray() {
-  const open = useDownloads((s) => s.panel);
-  // Opened, the panel asks the shell where the finished ones are now.
-  useEffect(() => {
-    if (open) void refreshSaved();
-  }, [open]);
-  return (
-    <TransferTray
-      list={useDownloads}
-      icon={ArrowDownToLine}
-      title={t('downloads.title')}
-      none={t('downloads.none')}
-      count={(active) => {
-        const { sent, size } = downloadsProgress(active);
-        return size === undefined || size === 0
-          ? String(active.length)
-          : t('transfers.tray', { n: active.length, pct: Math.floor((Math.min(sent, size) / size) * 100) });
-      }}
-      canCancelAll={(active) => active.length > 1}
-      cancelAll={cancelAllDownloads}
-      clear={() => forgetHistory(useDownloads, clearDownloadHistory, restoreDownloadHistory, t('downloads.cleared'))}
-      remove={(x) =>
-        x.status === 'starting' || x.status === 'downloading'
-          ? () => void confirmCancel(x.name, () => cancelDownload(x.id))
-          : () => forgetDownload(x.id)
-      }
-      row={Row}
     />
   );
 }
+
+/** A finished download's buttons: open it and show it where it was saved
+ * (in the desktop app, once the shell saw it saved), download it again,
+ * forget it. */
+function Actions({ x }: { x: Download }) {
+  const saved = useSavedDownloads((s) => (x.status === 'done' ? s[x.id] : undefined));
+  const known = useStore((s) => !!s.machines[x.m]);
+  return (
+    <>
+      {saved?.open && (
+        <IconButton icon={ExternalLink} label={t('downloads.open')} data-download-open="" onPress={() => void openDownload(x.id)} />
+      )}
+      {saved && <IconButton icon={FolderOpen} label={revealLabel()} data-download-reveal="" onPress={() => void revealDownload(x.id)} />}
+      <IconButton
+        icon={RotateCw}
+        label={t('downloads.retry')}
+        disabledReason={known ? undefined : 'offline'}
+        onPress={() => retryDownload(x)}
+      />
+      <IconButton icon={X} label={t('transfers.forget')} onPress={() => forgetDownload(x.id)} />
+    </>
+  );
+}
+
+const running = (x: Download) => x.status === 'starting' || x.status === 'downloading';
+
+/** The downloads of this browser, as the popover lists them. */
+export const downloadsSection: TransferSection<Download> = {
+  icon: ArrowDownToLine,
+  taskId: (x) => downloadTaskId(x.id),
+  row: Row,
+  actions: (x) => <Actions x={x} />,
+  cancellable: running,
+  cancelAll: cancelAllDownloads,
+  clearHistory: clearDownloadHistory,
+  restoreHistory: restoreDownloadHistory,
+  remove: (x) => (running(x) ? () => void confirmCancel(x.name, () => cancelDownload(x.id)) : () => forgetDownload(x.id)),
+  menu: (x) => downloadMenu(x, x.status === 'done' ? useSavedDownloads.getState()[x.id] : undefined),
+};

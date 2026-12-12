@@ -160,6 +160,7 @@ export const en = {
   'gui.override.note': '{m}: program windows changed for now',
   'gui.overrideFailed': 'Could not change program windows: {error}',
   'gui.enableOpen': 'Enable in open panes',
+  'gui.enableNotReady': 'The machine’s display is not ready yet',
   'gui.enabled': 'Program windows enabled in {n} panes ({already} had them already).',
   'gui.enableBusy': '{n} panes are running a program: run the copied command in them once it exits.',
   'gui.copyCommand': 'Copy command',

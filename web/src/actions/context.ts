@@ -7,7 +7,7 @@ import type { TerminalRecord } from '../term/protocol';
 import { terms, useTerms } from '../state/terms';
 import { TOAST_PAUSE_MAX, useStore, type SettingsView } from '../state/store';
 import { withView } from '../state/panes';
-import { agentOf, agentStatus, terminalTitle } from '../lib/machine';
+import { agentOf, agentStatus, paneName, terminalTitle } from '../lib/machine';
 import { procName, SHELLS } from '../term/place';
 import { confirmDialog } from '../dialog';
 import { confirmOrStopAsking } from '../askAgain';
@@ -18,6 +18,7 @@ import { isSettingsSpot, isWorkspaceSpot, noteFocus, paneOpen, type Place, type 
 import { pageOf } from '../components/settings/pages';
 import { t } from '../i18n';
 import { errorText } from '../lib/api';
+import { setOverlayFocusFallback } from '../ui/overlay';
 
 /** Each pane's share of its tab, from the split tree. */
 export const paneRects = L.paneRects;
@@ -128,6 +129,13 @@ export function current() {
   const entry = visible.find((x) => x.i === ws.selected) ?? visible[0];
   return { m, layout, ws, tabIndex: entry?.i ?? 0, tab: entry?.tb, focused: entry?.tb.focused || undefined };
 }
+
+// Where the keyboard goes when an overlay that had it closes and what had it
+// before is gone (ui/overlay.ts): the focused pane, in this window.
+setOverlayFocusFallback(() => {
+  const c = current();
+  if (c?.focused) withView(c.m, c.focused, (h) => h.focus(), 0);
+});
 
 /** The layout's selected tab is shown again in place of the settings tab
  * (the settings tab stays in the bar): a tab, a workspace or a pane chosen
@@ -359,6 +367,18 @@ export function tabsAt(layout: L.Layout, keys: readonly string[]): { ws: L.Works
   return { ws, indexes };
 }
 
+/** Every pane of the tabs of machine m holding these panes (tabsAt). */
+export function tabsPanes(m: string, keys: readonly string[]): string[] {
+  const layout = terms.layout(m);
+  const at = layout && tabsAt(layout, keys);
+  return at ? at.indexes.flatMap((i) => L.tabPanes(at.ws.tabs[i])) : [];
+}
+
+/** Every pane of these workspaces of machine m. */
+export function workspacesPanes(m: string, ids: readonly string[]): string[] {
+  return (terms.layout(m)?.workspaces ?? []).filter((w) => ids.includes(w.id)).flatMap((w) => w.tabs.flatMap(L.tabPanes));
+}
+
 /** The slot of an insertion (0 before the first item, n after the last) as
  * the index the moved item ends at. */
 export const slotIndex = (from: number, slot: number) => (slot > from ? slot - 1 : slot);
@@ -401,11 +421,47 @@ export function tabName(m: string, tab: L.Tab, records?: Record<string, Terminal
   return tab.name || paneTitle(m, L.leafOf(tab.root, tab.focused), tab.focused, records);
 }
 
-/** What a tab is called in its tab bar: its own name, else its position
- * (1 for the first); its terminals' titles are in its tooltip and their
- * pane headers. */
+/** What a tab is called where only its place is said (terminalPlace: its
+ * workspace and this): its own name, else its position (1 for the first). */
 export function tabLabel(tab: L.Tab, index: number): string {
   return tab.name || String(index + 1);
+}
+
+/** The program in front of a terminal, as programs are known (procName):
+ * what it says it runs, else its command's first word. */
+function programOf(r: TerminalRecord): string | undefined {
+  const fg = r.foreground as { name?: unknown; argv?: unknown } | null | undefined;
+  const first = (v: unknown) => (Array.isArray(v) && typeof v[0] === 'string' && v[0] ? v[0] : undefined);
+  const name = (typeof fg?.name === 'string' && fg.name) || first(fg?.argv) || first(r.argv);
+  return name ? procName(name) : undefined;
+}
+
+/** A tab's caption in parts: its number (1 for the first), drawn before
+ * the text, for a tab of terminals not named; the text. */
+export interface TabCaption {
+  num?: string;
+  text: string;
+}
+
+/** What a tab is called in its tab bar and its All Tabs list (the tab at
+ * index of its workspace): its own name alone; for a terminal its pane's or
+ * its own name alone, else its number and the program in front ("1 zsh"),
+ * the number alone while no program is known; for another pane its title. */
+export function tabCaptionParts(m: string, tab: L.Tab, index: number, records?: Record<string, TerminalRecord>): TabCaption {
+  if (tab.name) return { text: tab.name };
+  const leaf = L.leafOf(tab.root, tab.focused);
+  const terminal = leaf && L.isTerminalLeaf(leaf) ? leaf.terminal : L.tabTerminals(tab)[0];
+  if (!terminal) return { text: paneTitle(m, leaf, tab.focused, records) };
+  const r = records ? records[terminal] : terms.terminal(m, terminal);
+  const named = r ? paneName(r) || (typeof r.name === 'string' ? r.name : '') : '';
+  if (named) return { text: named };
+  return { num: String(index + 1), text: (r && programOf(r)) || '' };
+}
+
+/** tabCaptionParts as one line ("1 zsh"). */
+export function tabCaption(m: string, tab: L.Tab, index: number, records?: Record<string, TerminalRecord>): string {
+  const { num, text } = tabCaptionParts(m, tab, index, records);
+  return [num, text].filter(Boolean).join(' ');
 }
 
 /** Where a terminal is, as places outside the tab bar name it: its

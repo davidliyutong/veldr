@@ -64,6 +64,7 @@ Pairing-only sessions take a bounded share of the session slots, and the network
 - A code has 50 random bits, enough because wrong codes are limited per remote and per hub, and reaching the hub's limit burns every unclaimed code.
 - The offer travels as text, `veldr-pair:<base64url(JSON)>`, in a QR code or copied, and carries the hub's static key, which Noise IK needs before its first message. Rejected: a link to a web page that hands the offer to the app (a page to serve, a browser hop before the app).
 - The key fingerprint is computed in plain TypeScript (`pairing.ts`): WebCrypto's digest is asynchronous, and the fingerprint is shown at once.
+- When a claim arrives the dialog puts the keyboard on the claim (the device and the fingerprint to compare), never on Approve, so Enter alone lets no device in; Approve, Reject and Get Code that cannot act say why ([52](52-ui-components.md#guards)).
 
 ### Cloud QR pairing
 
@@ -108,6 +109,7 @@ Over hublink the vault's proof and unlock relay ([30](30-variable-vault.md)) use
 - An SSH address may name the hub's binary by absolute path: a non-interactive SSH `PATH` may lack `/usr/local/bin`, and a macOS desktop app's hub is inside its bundle.
 - `ssh` runs with every forwarding off.
 - A WSS address with an SPKI pin is checked during the TLS handshake, before any upgrade byte.
+- A window whose hub it cannot reach says so in one line under its tab bar, whatever the state (connecting, waiting for approval, revoked, an update needed, a key that changed, disconnected), with what can be done there ([04](04-layout-and-keyboard.md#the-tab-bar)).
 
 ### The mobile PWA
 

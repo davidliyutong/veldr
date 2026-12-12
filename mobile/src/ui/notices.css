@@ -23,10 +23,10 @@
   border-radius: var(--radius);
   font-size: var(--fs-md);
 }
-.m-notice > button.icon {
-  flex: none;
-  min-width: var(--touch-ctl);
-  height: var(--touch-ctl);
+/* Its dismissal (the kit's IconButton): a touch control square. */
+.m-notice .ui-icon-button[data-size] {
+  --ui-icon-button-size: var(--touch-ctl);
+  --ui-icon-button-icon: var(--ic);
 }
 /* An agent's change: the whole text opens it. */
 .m-notice-open {

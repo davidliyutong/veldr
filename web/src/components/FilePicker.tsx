@@ -18,6 +18,7 @@ import { rangeOf } from '../ui/selection';
 import { FileWatchService, useService } from '../plugins/platform';
 import { PathBar, folderKey } from './PathBar';
 import { TreeRow } from './tree/TreeRow';
+import { IconButton, IconButtonSize } from '../ui/IconButton';
 
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
@@ -272,33 +273,15 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
       }}
     >
       <PathBar className="file-picker-head" path={dir} home={home} onGo={navigate}>
-        {dir !== baseRoot && (
-          <button
-            type="button"
-            className="ghost sm icon"
-            aria-label={t('conversation.filePicker.home')}
-            title={t('conversation.filePicker.home')}
-            onClick={() => navigate(baseRoot)}
-          >
-            <FolderRoot aria-hidden />
-          </button>
-        )}
-        <button type="button" className="ghost sm icon" aria-label={t('ui.refresh')} title={t('ui.refresh')} onClick={refreshPicker}>
-          <RefreshCw aria-hidden />
-        </button>
-        <button
-          type="button"
-          className={`ghost sm icon${showHidden ? ' active' : ''}`}
-          aria-label={t('conversation.filePicker.hidden')}
-          aria-pressed={showHidden}
-          title={t('conversation.filePicker.hidden')}
-          onClick={() => setShowHidden((v) => !v)}
-        >
-          {showHidden ? <Eye aria-hidden /> : <EyeOff aria-hidden />}
-        </button>
-        <button type="button" className="ghost sm icon" aria-label={t('conversation.filePicker.cancel')} onClick={onClose}>
-          <X aria-hidden />
-        </button>
+        {dir !== baseRoot && <IconButton icon={FolderRoot} label={t('conversation.filePicker.home')} onPress={() => navigate(baseRoot)} />}
+        <IconButton icon={RefreshCw} label={t('ui.refresh')} onPress={refreshPicker} />
+        <IconButton
+          icon={showHidden ? Eye : EyeOff}
+          label={t('conversation.filePicker.hidden')}
+          pressed={showHidden}
+          onPress={() => setShowHidden((v) => !v)}
+        />
+        <IconButton icon={X} label={t('conversation.filePicker.cancel')} onPress={onClose} />
       </PathBar>
       <div className="file-picker-search">
         <Search className="file-picker-search-ic" aria-hidden />
@@ -313,9 +296,9 @@ export function FilePicker({ m, rootDir, selected = [], onSelect, onClose, listD
           onChange={(e) => setFilter(e.target.value)}
         />
         {filter && (
-          <button type="button" className="ghost sm icon" aria-label={t('conversation.dismiss')} onClick={() => setFilter('')}>
-            <X aria-hidden />
-          </button>
+          <IconButtonSize.Provider value="sm">
+            <IconButton icon={X} label={t('conversation.dismiss')} onPress={() => setFilter('')} />
+          </IconButtonSize.Provider>
         )}
       </div>
       <div className="file-picker-list" role="tree" aria-multiselectable="true" aria-label={dir}>

@@ -8,7 +8,11 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  min-width: 0;
+}
+.ai-settings-actions > button {
+  flex: none;
+  white-space: nowrap;
 }
 .ai-page-intro {
   margin: 0 0 10px;
@@ -73,6 +77,10 @@
 .provider-row.off .setting-title {
   opacity: 0.6;
 }
+.provider-row-switch {
+  display: flex;
+  flex: none;
+}
 .provider-row-chevron {
   flex: none;
   color: var(--fg-mute);
@@ -110,20 +118,32 @@
 .ai-provider-why {
   color: var(--warning);
 }
-.ai-provider-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
+/* A field of a provider's page: its control at the row's end, its
+   buttons beside it on the same line. */
 .ai-provider-field .row,
 .ai-provider-test {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  min-width: 0;
 }
-.ai-provider-field .settings-input {
-  max-width: 520px;
+.ai-provider-field .row > .settings-input {
+  flex: 1;
+  min-width: 8rem;
+}
+.ai-provider-field .row > button,
+.ai-provider-test > button {
+  flex: none;
+  white-space: nowrap;
+}
+.ai-provider-field .row > code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ai-provider-notice {
+  margin: 6px 0 0;
 }
 .ai-provider-form > .row {
   display: flex;
@@ -131,8 +151,6 @@
   margin-top: 12px;
 }
 .ai-chips {
-  display: flex;
-  flex-wrap: wrap;
   gap: 6px;
   margin-top: 4px;
 }
@@ -142,10 +160,18 @@
 }
 
 /* ---- models ---- */
+.model-checklist {
+  padding: 10px 0 12px;
+}
 .model-checklist-head {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+.model-checklist-head > button {
+  flex: none;
+  white-space: nowrap;
 }
 /* Whether models the provider lists later show too. */
 .model-checklist-follow {
@@ -158,59 +184,49 @@
 .model-checklist-meta {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 10px;
+  min-width: 0;
   margin: 6px 0;
-}
-.model-checklist-bulk {
-  display: flex;
-  gap: 4px;
-  margin-left: auto;
 }
 .model-checklist-filter {
   width: 100%;
   margin-bottom: 6px;
 }
+/* The kit's list in its selection mode (its bar: Select All, the count),
+   its rows scrolling under the bar. */
 .model-checklist-list {
   display: flex;
   flex-direction: column;
   max-height: 360px;
-  overflow: auto;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--card);
+  overflow: hidden;
 }
-.model-checklist-row {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 7px 10px;
-  cursor: pointer;
-}
-.model-checklist-row + .model-checklist-row {
-  border-top: 1px solid var(--line);
-}
-.model-checklist-row:hover {
-  background: var(--bg-2);
-}
-.model-checklist-row.unchecked .model-checklist-info {
-  opacity: 0.65;
-}
-.model-checklist-row > input[type='checkbox'] {
-  flex: none;
-  margin-top: 2px;
-}
+/* A model's name, its id and what it is, on one line, cut at its end. */
 .model-checklist-info {
   display: flex;
   align-items: baseline;
-  flex-wrap: wrap;
-  gap: 2px 8px;
+  gap: 8px;
   flex: 1;
   min-width: 0;
+}
+.model-checklist-info > .ellipsis {
+  min-width: 0;
+}
+.model-checklist-info > :first-child {
+  flex: none;
+  max-width: 60%;
+}
+.model-checklist-info.unchecked {
+  opacity: 0.65;
 }
 .model-checklist-id {
   font-size: var(--fs-sm);
   color: var(--fg-mute);
+}
+.model-checklist-description {
+  flex: 1;
 }
 .model-checklist-add {
   display: flex;
@@ -223,7 +239,7 @@
 }
 
 /* ---- purposes ---- */
-.ai-purpose .setting-head .picker-button {
+.ai-purpose .setting-end .picker-button {
   min-width: 220px;
   max-width: 360px;
 }
@@ -234,7 +250,16 @@
 .ai-purpose-foot {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 10px;
+  min-width: 0;
   margin-top: 4px;
+}
+.ai-purpose-foot > .ui-badge {
+  flex: none;
+}
+.ai-purpose-provider {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

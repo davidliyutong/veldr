@@ -1,8 +1,10 @@
 // @vitest-environment jsdom
 //
-// Uploads of pasted and dropped files and the uploads panel: progress and
-// speed while a file goes, cancelling a running or waiting upload, falling
-// back to the upload directory, and the history this browser keeps.
+// Uploads of pasted and dropped files and the status bar's transfers:
+// progress and speed while a file goes, cancelling a running or waiting
+// upload, falling back to the upload directory, the history this browser
+// keeps, and the status item (always there; what runs, has just finished
+// or failed unseen, else its icon alone) with its popover of every transfer.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -24,8 +26,14 @@ import {
   uploadPasted,
   useTransfers,
 } from '../../../transfers';
-import { setLocale } from '../../../i18n';
-import { detail, TransfersTray } from '../Transfers';
+import { setLocale, t } from '../../../i18n';
+import { detail } from '../Transfers';
+import { RECENT_MS, TRANSFERS_STATUS, TransfersStatusItem, watchShowRequests } from '../Status';
+import { hideTransfers, useTransfersPopover } from '../rows';
+import { startTransferTasks } from '../tasks';
+import { SHOW_TRANSFERS, transfersPlugin } from '..';
+import { isItem, useMenu } from '../../../contextMenu';
+import { tooltipText } from '../../../__tests__/tooltipText';
 import { duration } from '../../../ui/time';
 
 const file = (name: string, size: number) => new File([new Uint8Array(size)], name);
@@ -193,87 +201,138 @@ describe('the upload history', () => {
   });
 });
 
-describe('the uploads panel', () => {
+describe('the status bar’s transfers', () => {
   let host: HTMLDivElement;
   let root: Root;
+  let stop: () => void;
   beforeEach(async () => {
+    useTransfersPopover.setState({ open: false, seenAt: Date.now() });
+    stop = startTransferTasks();
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
-    await act(async () => root.render(createElement(TransfersTray)));
+    await act(async () => root.render(createElement(TransfersStatusItem)));
   });
   afterEach(async () => {
+    act(() => hideTransfers());
     await act(async () => root.unmount());
     host.remove();
+    stop();
+    useMenu.setState({ menu: undefined });
   });
-  const button = () => host.querySelector<HTMLButtonElement>('button[data-transfers]');
-  const rows = () => Array.from(host.querySelectorAll('.transfer')).map((r) => r.textContent);
-  const click = (label: string) => act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click());
+  const item = () => host.querySelector<HTMLButtonElement>('[data-transfers-status]');
+  const popover = () => document.body.querySelector<HTMLElement>('.transfers-popover');
+  const tasks = () => [...document.body.querySelectorAll<HTMLElement>('.transfers-popover .ui-task')];
+  const rows = () => Array.from(document.body.querySelectorAll('.transfers-popover .transfer')).map((r) => r.textContent);
+  /** The item with nothing to say: its icon, named for the list it opens. */
+  const expectIdle = () => {
+    expect(item()!.textContent).toBe('');
+    expect(item()!.dataset.idle).toBe('');
+    expect(item()!.dataset.tone).toBeUndefined();
+    expect(item()!.getAttribute('aria-label')).toBe(t('transfers.panel'));
+  };
+  const press = (label: string) => act(async () => popover()!.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click());
+  const entry = (id: string, status: string, ended = 1) => ({
+    id,
+    m: 'ws2',
+    machine: 'gpu box',
+    name: id,
+    size: 1,
+    sent: 1,
+    speed: 0,
+    status,
+    ended,
+  });
 
-  it('lists running and finished uploads, which can be cancelled, previewed and forgotten', async () => {
-    vi.useFakeTimers({ toFake: ['Date'], now: 0 });
-    expect(button()).toBeNull();
+  it('sums the running uploads, and lists each in its popover: running ones as tasks, finished ones with their buttons', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: 1_000_000 });
+    // Nothing runs, nothing just ended: its icon alone, still the way to the list.
+    expectIdle();
     let done!: Promise<unknown>;
     await act(async () => {
       done = uploadFiles('ws2', [file('a.bin', 100), file('b.bin', 100)], '/home/u/proj');
     });
     await act(async () => FakeUpload.requests[0].progress(50));
-    expect(button()!.textContent).toBe('2 · 25%');
-    await act(async () => button()!.click());
-    expect(rows()).toEqual(['a.bin' + 'gpu box · ~/proj' + '50 B of 100 B · 0 B/s', 'b.bin' + 'gpu box · ~/proj' + 'Waiting']);
-    expect(host.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('50');
-    expect(host.querySelector('.transfers-head')?.textContent).toContain('Cancel all');
+    // The item says only the sum: two running, a quarter done; each one in its hint.
+    expect(item()!.textContent).toBe(t('ui.tasks.percent', { n: 2, percent: 25 }));
+    expect(item()!.getAttribute('aria-label')).toBe(t('transfers.statusLabel', { state: t('ui.tasks.percent', { n: 2, percent: 25 }) }));
+    expect(tooltipText(item()!)).toContain('a.bin');
 
-    await click('Cancel upload');
+    // A press opens the popover: each running one is its task (share, how
+    // much, where, Cancel), with no Move to Background.
+    await act(async () => item()!.click());
+    expect(item()!.getAttribute('aria-expanded')).toBe('true');
+    expect(popover()!.getAttribute('aria-label')).toBe(t('transfers.panel'));
+    expect(tasks().map((x) => x.querySelector('.ui-task-title')?.textContent)).toEqual(['a.bin', 'b.bin']);
+    expect(tasks()[0].querySelector('.ui-task-percent')?.textContent).toBe('50%');
+    expect(tasks()[0].querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('50');
+    expect(tasks()[0].querySelector('[data-detail]')?.textContent).toBe('50 B of 100 B');
+    expect(tasks()[1].textContent).toContain('gpu box · Waiting');
+    expect(popover()!.querySelector('[data-action="background"]')).toBeNull();
+    // Cancel All is there while several can be cancelled.
+    expect(popover()!.querySelector('[data-transfers-cancel-all]')?.textContent).toBe('Cancel all');
+
+    await act(async () => tasks()[0].querySelector<HTMLButtonElement>('[data-action="cancel"]')!.click());
     expect(FakeUpload.requests[0].aborted).toBe(true);
     await vi.waitFor(() => expect(FakeUpload.requests).toHaveLength(2));
     vi.setSystemTime(active()[0].started! + 1000);
     await act(async () => FakeUpload.requests[1].respond(...ok('/home/u/proj/b.bin')));
     await act(async () => void (await done));
-    expect(button()!.textContent).toBe('');
+    expect(tasks()).toEqual([]);
     expect(rows()[0]).toMatch(/^b\.bingpu box · ~\/proj\/b\.bin100 B in 1 s · 100 B\/s/);
     expect(rows()[1]).toMatch(/^a\.bingpu box · ~\/projCancelled/);
-
+    // Open: its preview, and the popover gives way to it.
     const preview = vi.spyOn(actions, 'openPreview').mockResolvedValue();
-    await click('Preview');
+    await press('Preview');
     expect(preview).toHaveBeenCalledWith('ws2', '/home/u/proj/b.bin');
     preview.mockRestore();
-    expect(useTransfers.getState().panel).toBe(false);
+    expect(useTransfersPopover.getState().open).toBe(false);
+    // Seen: its icon alone, though they ended only now.
+    expectIdle();
 
-    await act(async () => button()!.click());
-    await act(async () => host.querySelectorAll<HTMLButtonElement>('button[aria-label="Remove from the list"]')[1].click());
+    await act(async () => useTransfersPopover.setState({ open: true }));
+    await act(async () => popover()!.querySelectorAll<HTMLButtonElement>('button[aria-label="Remove from the list"]')[1].click());
     expect(history().map((x) => x.name)).toEqual(['b.bin']);
-    await act(async () =>
-      Array.from(host.querySelectorAll('button'))
-        .find((b) => b.textContent === 'Clear history')!
-        .click(),
-    );
+    // Clear Finished is the popover's (its head and its empty space), at once, with Undo.
+    await act(async () => popover()!.querySelector<HTMLButtonElement>('[data-transfers-clear]')!.click());
     expect(rows()).toEqual([]);
-    expect(host.querySelector('.transfers-empty')?.textContent).toBe('No uploads.');
-    await act(async () => document.body.dispatchEvent(new Event('pointerdown', { bubbles: true })));
-    expect(button()).toBeNull();
+    expect(popover()!.textContent).toContain(t('transfers.empty'));
+    const toast = useStore.getState().toasts.at(-1)!;
+    expect(toast.msg).toBe(t('transfers.cleared'));
+    await act(async () => toast.action!.run());
+    expect(history().map((x) => x.name)).toEqual(['b.bin']);
   });
 
-  it('moves between uploads with the keyboard and removes them with Delete', async () => {
-    const entry = (id: string, status: string) => ({
-      id,
-      m: 'ws2',
-      machine: 'gpu box',
-      name: id,
-      size: 1,
-      sent: 1,
-      speed: 0,
-      status,
-      ended: 1,
-    });
+  it('says a transfer finished for a while, and a failure until the popover was opened', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], now: 5_000_000 });
+    act(() => useTransfersPopover.setState({ seenAt: Date.now() - 1 }));
+    await act(async () => useTransfers.setState({ history: [entry('x', 'done', Date.now())] as never }));
+    expect(item()!.textContent).toBe(t('transfers.done', { n: 1 }));
+    expect(item()!.dataset.tone).toBe('done');
+    await act(async () => void vi.advanceTimersByTime(RECENT_MS + 10));
+    expectIdle();
+
+    // A failure stays until it is seen.
+    await act(async () => useTransfers.setState({ history: [entry('y', 'failed', Date.now()), entry('x', 'done', 1)] as never }));
+    expect(item()!.textContent).toBe(t('ui.tasks.failed', { n: 1 }));
+    expect(item()!.dataset.tone).toBe('error');
+    await act(async () => void vi.advanceTimersByTime(RECENT_MS * 4));
+    expect(item()!.textContent).toBe(t('ui.tasks.failed', { n: 1 }));
+    await act(async () => item()!.click());
+    expect(popover()).not.toBeNull();
+    await act(async () => item()!.click());
+    expectIdle();
+  });
+
+  it('moves between transfers with the keyboard and removes them with Delete', async () => {
     await act(async () => {
-      useTransfers.setState({ history: [entry('x', 'done'), entry('y', 'failed'), entry('z', 'cancelled')] as never, panel: true });
+      useTransfers.setState({ history: [entry('x', 'done', 3), entry('y', 'failed', 2), entry('z', 'cancelled', 1)] as never });
+      useTransfersPopover.setState({ open: true });
     });
-    const items = () => [...host.querySelectorAll<HTMLElement>('.transfer-item')];
+    const items = () => [...document.body.querySelectorAll<HTMLElement>('.transfers-popover .transfers-rows [role="row"]')];
     // One stop of the Tab key; the buttons are reached with the arrows.
     expect(items().map((r) => r.tabIndex)).toEqual([0, -1, -1]);
-    expect([...host.querySelectorAll<HTMLButtonElement>('.transfer-item button')].every((b) => b.tabIndex === -1)).toBe(true);
-    items()[0].focus();
+    act(() => items()[0].focus());
     const key = (k: string) =>
       act(
         async () => void document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })),
@@ -289,9 +348,32 @@ describe('the uploads panel', () => {
     await key('Home');
     await key('Delete');
     expect(history().map((x) => x.id)).toEqual(['y', 'z']);
-    // Escape closes the panel.
-    await act(async () => void document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
-    expect(useTransfers.getState().panel).toBe(false);
+    // The empty space's menu: Clear Finished.
+    await act(async () =>
+      popover()!
+        .querySelector('[data-collection-rows]')!
+        .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })),
+    );
+    expect((useMenu.getState().menu?.entries ?? []).filter(isItem).map((x) => x.label)).toEqual([t('transfers.clearFinished')]);
+  });
+
+  it('opens when a list is asked to show and from its command, the item shown again if it was hidden', async () => {
+    const off = watchShowRequests([useTransfers as never]);
+    try {
+      act(() => useStore.getState().setStatusWidgetVisible(TRANSFERS_STATUS, false));
+      await act(async () => useTransfers.getState().setPanel(true));
+      expect(useTransfersPopover.getState().open).toBe(true);
+      expect(useStore.getState().hiddenStatusWidgets).not.toContain(TRANSFERS_STATUS);
+      // The request is taken: the next one shows it again.
+      expect(useTransfers.getState().panel).toBe(false);
+      // Nothing to list: it says so.
+      expect(popover()!.textContent).toContain(t('transfers.empty'));
+      act(() => hideTransfers());
+      await act(async () => transfersPlugin.commands![SHOW_TRANSFERS]!.run());
+      expect(useTransfersPopover.getState().open).toBe(true);
+    } finally {
+      off();
+    }
   });
 
   it('cancels every running and waiting upload at once', async () => {

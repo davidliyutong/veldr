@@ -40,8 +40,8 @@ import {
   pluginSwitch,
   resolvePluginSettingsAlias,
   runBeforeDock,
-  TerminalHeaderActions,
   tryOpenWebLink,
+  useActivePlugins,
   useWorkspaceDialogSections,
   useWorkspaceIndicators,
 } from '../plugins/registry';
@@ -64,6 +64,8 @@ import { FakeHub, settle } from './fakeTerms';
 import { lazyPlugin } from '../plugins/lazy';
 import { RightBar } from '../components/RightBar';
 import { PluginPane, TabIndicatorMark, ViewTitle } from '../components/PluginPane';
+import { terminalHeaderItems } from '../components/PaneHeader';
+import { ActionBar, fitActions, PINNED } from '../ui';
 import { SettingsPage } from '../components/SettingsPage';
 import { pluginSettingsPage, resolveSettingsPage, settingsPages } from '../components/settings/pages';
 import { shownInRows } from '../components/settings/helpers';
@@ -72,7 +74,7 @@ import { commandEnabled, runCommand } from '../keymap';
 import '../commands';
 import { newTabMenu } from '../menus';
 import { fakeSettingsApi } from './fakeSettings';
-import { NewTabGroup, type NewTabItem, type PluginDef } from '../plugins/api';
+import { isStatusWidget, NewTabGroup, type NewTabItem, type PluginDef } from '../plugins/api';
 import { FILES_PLUGIN, SCRATCH_KIND, SCRATCH_STORAGE } from '../plugins/files/view';
 import { WHITEBOARD_PLUGIN } from '../plugins/whiteboard/view';
 import { appPlugins } from '../plugins';
@@ -189,6 +191,7 @@ describe('plugins', () => {
       'whiteboard',
       'databases',
       'collab',
+      'basket',
     ]);
     expect(pluginOn(git)).toBe(true);
     setValue('plugins.git.enabled', false);
@@ -257,7 +260,11 @@ describe('plugins', () => {
       root.render(createElement(PluginPane, { m: 'm', pane: 'view:v2', view: { ...view, plugin: 'gone' }, focused: false })),
     );
     expect(host.textContent).toContain('gone');
+    // A pane of an unknown plugin can only be closed.
+    expect([...host.querySelectorAll('.plugin-pane-off button')].map((b) => b.textContent)).toEqual([t('command.pane.close')]);
+    await act(async () => useStore.getState().setViewOnly(true));
     expect(host.querySelector('.plugin-pane-off button')).toBeNull();
+    await act(async () => useStore.getState().setViewOnly(false));
   });
 
   it('customizes right sidebar rail order and icon visibility independently of disabling plugins', async () => {
@@ -702,7 +709,7 @@ describe('plugins', () => {
     expect(openPanesForPlugin('extcode', machines)).toBe(2);
   });
 
-  it('collects pluginMenuEntries and routes tryOpenWebLink with error isolation', () => {
+  it('collects pluginMenuEntries by the kind of object and routes tryOpenWebLink with error isolation', () => {
     const warn = expectConsole(['warn']);
     try {
       const p1: PluginDef = {
@@ -710,8 +717,9 @@ describe('plugins', () => {
         title: 'plugins.gui.title',
         icon: Files,
         menus: {
-          filePath: (ctx) => [{ label: `open:${ctx.path}`, run: () => {} }],
-          machine: (ctx) => (ctx.ready ? [{ label: `stop:${ctx.label}`, run: () => {} }] : []),
+          file: (ref, ctx) => [{ label: `open:${ref.path}:${ctx.line ?? ''}`, run: () => {} }],
+          dir: (ref) => [{ label: `folder:${ref.path}`, run: () => {} }],
+          machine: (ref, ctx) => (ctx.ready ? [{ label: `stop:${ctx.label}:${ref.m}`, run: () => {} }] : []),
         },
         openWebLink: (url) => url.startsWith('http://localhost'),
       };
@@ -720,7 +728,7 @@ describe('plugins', () => {
         title: 'plugins.gui.title',
         icon: Files,
         menus: {
-          filePath: () => {
+          file: () => {
             throw new Error('menu boom');
           },
         },
@@ -730,11 +738,14 @@ describe('plugins', () => {
       };
       definePlugins([p2, p1]);
 
-      const fileItems = pluginMenuEntries('filePath', { m: 'm1', path: '/a.ts' });
+      const fileItems = pluginMenuEntries({ kind: 'file', m: 'm1', path: '/a.ts' }, { line: 3 });
       expect(fileItems).toHaveLength(1);
-      expect(fileItems[0]).toMatchObject({ label: 'open:/a.ts' });
-      expect(pluginMenuEntries('machine', { m: 'm1', label: 'box', ready: true })).toHaveLength(1);
-      expect(pluginMenuEntries('machine', { m: 'm1', label: 'box', ready: false })).toEqual([]);
+      expect(fileItems[0]).toMatchObject({ label: 'open:/a.ts:3' });
+      // Each kind has its own items: a folder's are not a file's.
+      expect(pluginMenuEntries({ kind: 'dir', m: 'm1', path: '/src' }).map((e) => (e === 'sep' ? e : e.label))).toEqual(['folder:/src']);
+      expect(pluginMenuEntries({ kind: 'terminal', m: 'm1', terminal: 't1' })).toEqual([]);
+      expect(pluginMenuEntries({ kind: 'machine', m: 'm1' }, { label: 'box', ready: true })).toMatchObject([{ label: 'stop:box:m1' }]);
+      expect(pluginMenuEntries({ kind: 'machine', m: 'm1' }, { label: 'box', ready: false })).toEqual([]);
 
       expect(tryOpenWebLink('http://localhost:3000', 'm1')).toBe(true);
       expect(tryOpenWebLink('https://example.com', 'm1')).toBe(false);
@@ -742,13 +753,13 @@ describe('plugins', () => {
 
       setValue('plugins.menuone.enabled', false);
       expect(tryOpenWebLink('http://localhost:3000', 'm1')).toBe(false);
-      expect(pluginMenuEntries('filePath', { m: 'm1', path: '/a.ts' })).toEqual([]);
+      expect(pluginMenuEntries({ kind: 'file', m: 'm1', path: '/a.ts' })).toEqual([]);
     } finally {
       warn.restore();
     }
   });
 
-  it('wraps keepInNarrow TerminalHeaderActions in .pane-plugin-pinned', async () => {
+  it('pins a keepInNarrow header action: a terminal header too narrow for it folds the others, never it', async () => {
     const NormalBtn = () => createElement('button', { className: 'normal-btn' }, 'n');
     const PinnedBtn = () => createElement('button', { className: 'pinned-btn' }, 'p');
     const hdrPlugin: PluginDef = {
@@ -759,9 +770,22 @@ describe('plugins', () => {
     };
     definePlugins([hdrPlugin]);
 
-    await act(async () => root.render(createElement(TerminalHeaderActions, { m: 'm1', terminal: 't1', leaf: { terminal: 't1' } })));
-    expect(host.querySelector('.pane-plugin-actions > .normal-btn')).not.toBeNull();
-    expect(host.querySelector('.pane-plugin-actions > .pane-plugin-pinned .pinned-btn')).not.toBeNull();
+    const items = terminalHeaderItems(activePlugins(), { m: 'm1', terminal: 't1', leaf: { terminal: 't1' } });
+    expect(items.map((i) => [i.id, i.priority])).toEqual([
+      ['hdrplug:0', 0],
+      ['hdrplug:pin', PINNED],
+    ]);
+    // No room at all: the pinned one stays, the other goes into "⋯".
+    const fit = fitActions(
+      items,
+      { avail: 0, full: new Map(items.map((i) => [i.id, 24])), least: new Map(), icon: 24, end: 0, gap: 0 },
+      false,
+    );
+    expect([...fit.folded]).toEqual(['hdrplug:0']);
+    // Both are drawn as the header's toolbar items.
+    await act(async () => root.render(createElement(ActionBar, { label: 'header', items })));
+    expect(host.querySelector('.pane-plugin-buttons .normal-btn')).not.toBeNull();
+    expect(host.querySelector('.pane-plugin-buttons .pinned-btn')).not.toBeNull();
   });
 
   it('exposes useWorkspaceDialogSections and reactive useWorkspaceIndicators that clear on disable', async () => {
@@ -932,6 +956,26 @@ describe('plugins', () => {
     }
   });
 
+  it("gives a lazy plugin's status bar items their folding priority before it loads", () => {
+    const stub = lazyPlugin(
+      {
+        id: 'lazystatus',
+        title: 'plugins.gui.title',
+        icon: Files,
+        statusWidgets: [
+          { id: 'lazystatus.a', title: 'plugins.gui.title', priority: 40 },
+          { id: 'lazystatus.b', title: 'plugins.gui.title' },
+        ],
+      },
+      async () => ({ id: 'lazystatus', title: 'plugins.gui.title', icon: Files }),
+    );
+    const items = (stub.statusItems ?? []).filter(isStatusWidget);
+    expect(items.map((i) => [i.id, i.priority])).toEqual([
+      ['lazystatus.a', 40],
+      ['lazystatus.b', undefined],
+    ]);
+  });
+
   it('forwards lazyPlugin stubs for headerActions, workspaceDialogSections, openWebLink, and liveViews', async () => {
     const Pinned = () => createElement('button', { className: 'lazy-pinned' }, 'p');
     const Sec = () => createElement('div', { className: 'lazy-ws-sec' }, 's');
@@ -962,10 +1006,12 @@ describe('plugins', () => {
 
     function LazyProbe() {
       const sections = useWorkspaceDialogSections();
+      const items = terminalHeaderItems(useActivePlugins(), { m: 'm1', terminal: 't1', leaf: { terminal: 't1' } });
       return createElement(
         'div',
         null,
-        createElement(TerminalHeaderActions, { m: 'm1', terminal: 't1', leaf: { terminal: 't1' } }),
+        createElement('span', { 'data-pinned': items.map((i) => String(i.priority === PINNED)).join() }),
+        createElement(ActionBar, { label: 'header', items }),
         sections.map(({ section }) =>
           createElement(section.component, {
             key: section.id,
@@ -983,7 +1029,9 @@ describe('plugins', () => {
       root.render(createElement(LazyProbe));
       await flushMicrotasks();
     });
-    expect(host.querySelector('.pane-plugin-pinned .lazy-pinned')).not.toBeNull();
+    // The stub's entry keeps its pin (keepInNarrow) once the plugin loads.
+    expect(host.querySelector('[data-pinned]')?.getAttribute('data-pinned')).toBe('true');
+    expect(host.querySelector('.pane-plugin-buttons .lazy-pinned')).not.toBeNull();
     expect(host.querySelector('.lazy-ws-sec')).not.toBeNull();
   });
 
@@ -1390,7 +1438,7 @@ describe('plugin lifecycle regressions (suspended UX, lazy replay & access subsc
 
       // Repeated Retry clicks trip PluginFaultTracker because PluginPane passes pluginId.
       for (let i = 1; i < FAULT_THRESHOLD; i++) {
-        const retryBtn = host.querySelector<HTMLButtonElement>('.plugin-error button.btn');
+        const retryBtn = host.querySelector<HTMLButtonElement>('.plugin-error button');
         expect(retryBtn).not.toBeNull();
         await act(async () => retryBtn!.click());
       }
@@ -1405,7 +1453,7 @@ describe('plugin lifecycle regressions (suspended UX, lazy replay & access subsc
 
       // Resume restores the pane cleanly once the fault clears.
       crash = false;
-      const resumeBtn = host.querySelector<HTMLButtonElement>('[data-plugin-suspended="flakypane"] button.btn')!;
+      const resumeBtn = host.querySelector<HTMLButtonElement>('[data-plugin-suspended="flakypane"] button[data-plugin-resume]')!;
       await act(async () => resumeBtn.click());
       expect(isPluginSuspended('flakypane')).toBe(false);
       expect(host.querySelector('.box-ok')?.textContent).toBe('recovered');

@@ -17,7 +17,9 @@ import { docViewState, resetDocViewState } from '../../../lib/docViewState';
 import { ScrollLink } from '../../../lib/scrollLink';
 import { PDF_VIEW_CLASS, PDF_VIEW_SCOPE, ROOT_PROPERTIES, ROOT_SET_BY_PDFJS, scopePdfViewerCss } from '../scope';
 import { pdfDocView } from '../viewState';
+import { followPinch, resetPaneZoom } from '../../../zoom';
 import { createRoot, type Root } from 'react-dom/client';
+import { ActionBar, createPaneHeaderStore, PaneHeaderSlot } from '../../../ui';
 
 type Handler = (e: unknown) => void;
 class FakeBus {
@@ -73,11 +75,14 @@ class FakeViewer {
     this.doc = doc;
     if (doc) queueMicrotask(() => this.eventBus.dispatch('pagesinit'));
   }
+  // pdf.js's steps set the scale's value to the number.
   increaseScale() {
     this.currentScale *= 1.1;
+    this._currentScaleValue = String(this.currentScale);
   }
   decreaseScale() {
     this.currentScale /= 1.1;
+    this._currentScaleValue = String(this.currentScale);
   }
 }
 
@@ -257,7 +262,10 @@ describe('PdfView', () => {
     const button = (label: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
     await act(async () => button('Next page').click());
     expect(v.currentPageNumber).toBe(2);
-    await act(async () => button('Fit to width').click());
+    // The zoom's levels, in a dropdown (the levels grow).
+    await act(async () => host.querySelector<HTMLButtonElement>('.pdf-zoom')!.click());
+    const level = [...document.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent === 'Fit to width')!;
+    await act(async () => level.click());
     expect(v.currentScaleValue).toBe('page-width');
     await act(async () => button('Find in the document').click());
     const input = host.querySelector<HTMLInputElement>('.find-input')!;
@@ -268,6 +276,109 @@ describe('PdfView', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
     expect(v.eventBus.dispatched.find(([n]) => n === 'find')?.[1]).toMatchObject({ query: 'theorem', type: '' });
+  });
+
+  // The page's number is typed: Enter goes there (the kit's number field).
+  it('goes to the page typed in its field', async () => {
+    docNumPages = 12;
+    await show('v1', '2-1');
+    await flush();
+    const v = viewers[0];
+    const field = host.querySelector<HTMLInputElement>('.pdf-page input')!;
+    expect(host.textContent).toContain('/ 12');
+    await act(async () => {
+      field.focus();
+      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+      set.call(field, '7');
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(v.currentPageNumber).toBe(7);
+  });
+
+  // The zoom's levels grow: a dropdown of the fits and the sizes.
+  it('lists its zoom levels in a dropdown', async () => {
+    await show('v1', '2-1');
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>('.pdf-zoom')!.click());
+    const rows = [...document.querySelectorAll<HTMLElement>('.picker-row')].map((r) => r.textContent);
+    expect(rows).toEqual([
+      t('pdf.zoom.auto'),
+      t('pdf.zoom.pageFit'),
+      t('pdf.fitWidth'),
+      '50%',
+      '75%',
+      '100%',
+      '125%',
+      '150%',
+      '200%',
+      '300%',
+      '400%',
+    ]);
+    await act(async () => [...document.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent === '150%')!.click());
+    expect(viewers[0].currentScaleValue).toBe('1.5');
+  });
+
+  // In a pane with a header (the editor's), its controls go there: no line
+  // of its own over the document.
+  it("puts its pages and zoom in the pane's header", async () => {
+    const store = createPaneHeaderStore();
+    await act(async () =>
+      root.render(
+        createElement(
+          PaneHeaderSlot.Provider,
+          { value: store },
+          createElement(PdfView, { blob: new Blob(['v1']), version: '2-1', title: '/p/paper.pdf' }),
+        ),
+      ),
+    );
+    await flush();
+    expect(host.querySelector('.pdf-toolbar')).toBeNull();
+    expect(store.get().actions.map((i) => i.id)).toEqual([
+      'pdf.previous',
+      'pdf.page',
+      'pdf.next',
+      'pdf.zoomOut',
+      'pdf.zoom',
+      'pdf.zoomIn',
+      'pdf.find',
+    ]);
+    // Drawn by the header, they act on the document.
+    const header = document.createElement('div');
+    document.body.append(header);
+    const headerRoot = createRoot(header);
+    try {
+      await act(async () => headerRoot.render(createElement(ActionBar, { items: store.get().actions, label: 'header' })));
+      await act(async () => header.querySelector<HTMLButtonElement>(`button[aria-label="${t('pdf.nextPage')}"]`)!.click());
+      expect(viewers[0].currentPageNumber).toBe(2);
+    } finally {
+      await act(async () => headerRoot.unmount());
+      header.remove();
+    }
+  });
+
+  // A pinch over the document (zoom.ts) zooms it through the viewer's own
+  // steps, as its buttons do; Reset Zoom of its pane fits it again.
+  it('zooms with a pinch, and fits again on Reset Zoom', async () => {
+    const off = followPinch();
+    try {
+      await show('v1', '2-1');
+      await flush();
+      const v = viewers[0];
+      const body = host.querySelector('.pdf-body')!;
+      const pinch = (deltaY: number) =>
+        act(() => void body.dispatchEvent(new WheelEvent('wheel', { deltaY, ctrlKey: true, bubbles: true, cancelable: true })));
+      expect(resetPaneZoom(host)).toBe(false);
+      pinch(-100);
+      expect(v.currentScale).toBeCloseTo(1.1);
+      pinch(100);
+      pinch(100);
+      expect(v.currentScale).toBeCloseTo(1 / 1.1);
+      expect(resetPaneZoom(host)).toBe(true);
+      expect(v.currentScaleValue).toBe('auto');
+    } finally {
+      off();
+    }
   });
 
   it('registers FindTarget reachable from enclosing pane header and provides right-click menu', async () => {
@@ -403,7 +514,7 @@ describe('PdfView', () => {
       await act(async () => restored.eventBus.dispatch('pagerendered', { pageNumber: 7 }));
       await flush();
       expect(restored.container.classList.contains('pdf-next')).toBe(false);
-      expect(host.querySelector<HTMLInputElement>('.pdf-page')?.value).toBe('7');
+      expect(host.querySelector<HTMLInputElement>('.pdf-page input')?.value).toBe('7');
       expect(host.textContent).toContain('/ 12');
 
       // 3. Reopening after PDF shrinks to 4 pages clamps saved page safely to 4.
@@ -480,7 +591,7 @@ describe('PdfView', () => {
     await act(async () => viewerB.eventBus.dispatch('pagerendered', { pageNumber: 5 }));
     await flush();
     expect(viewerB.container.classList.contains('pdf-next')).toBe(false);
-    expect(host.querySelector<HTMLInputElement>('.pdf-page')?.value).toBe('5');
+    expect(host.querySelector<HTMLInputElement>('.pdf-page input')?.value).toBe('5');
   });
 
   it('preserves reading position when hidden/unmounted (0x0 kept pane) and restores after display:none scroll reset', async () => {
@@ -649,7 +760,7 @@ describe('PdfView', () => {
     await act(async () => v.eventBus.dispatch('pagerendered', { pageNumber: 8 }));
     await flush();
     expect(v.container.classList.contains('pdf-next')).toBe(false);
-    expect(host.querySelector<HTMLInputElement>('.pdf-page')?.value).toBe('8');
+    expect(host.querySelector<HTMLInputElement>('.pdf-page input')?.value).toBe('8');
   });
 
   it('defers ResizeObserver refit across g.restoring without advancing prevWidth and tracks prevHeight for height-dependent presets', async () => {

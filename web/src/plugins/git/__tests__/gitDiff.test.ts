@@ -51,7 +51,7 @@ class FakeModel {
 }
 
 const side = () => ({
-  selections: [] as { startLineNumber: number; endLineNumber: number; endColumn: number }[],
+  selections: [] as { startLineNumber: number; endLineNumber: number; endColumn: number; startColumn?: number }[],
   commands: [] as Array<() => void>,
   actions: [] as Array<{ id: string; label: string; keybindings?: number[]; run(): void }>,
   focusListener: undefined as (() => void) | undefined,
@@ -102,6 +102,30 @@ const side = () => ({
   },
   getSelections() {
     return this.selections;
+  },
+  // The hunk toolbar (DiffPane.tsx) follows the cursor, at a line in view.
+  cursorListeners: [] as Array<() => void>,
+  onDidChangeCursorPosition(f: () => void) {
+    this.cursorListeners.push(f);
+    return { dispose() {} };
+  },
+  getScrolledVisiblePosition() {
+    return { top: 20, left: 0, height: 18 };
+  },
+  getDomNode() {
+    const el = document.createElement('div');
+    el.getBoundingClientRect = () => ({
+      top: 0,
+      left: 0,
+      right: 400,
+      bottom: 400,
+      width: 400,
+      height: 400,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    return el;
   },
   updateOptions(o: { readOnly?: boolean }) {
     this.readOnly = o.readOnly;
@@ -159,13 +183,26 @@ vi.mock('../../monaco', () => ({
   }),
 }));
 
+// The editors' menus' items the pane adds (the selected change's).
+const menuItems = vi.hoisted(() => new Map<unknown, () => unknown[]>());
+vi.mock('../../monacoMenu', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../monacoMenu')>()),
+  addEditorMenuItems: (e: unknown, items: () => unknown[]) => {
+    menuItems.set(e, items);
+    return () => menuItems.delete(e);
+  },
+}));
+
 import { useStore } from '../../../state/store';
+import { terms } from '../../../state/terms';
+import * as L from '../../../term/layout';
 import type { MachineState } from '../../../lib/machine';
 import { t } from '../../../i18n';
-import { DiffPane, diffScrollKey, diffScrollStore, diffTitle, followed } from '../DiffPane';
+import { DiffPane, diffScrollKey, diffScrollStore, diffTitle, followed, modeFields, modeItems, sideSpecs } from '../DiffPane';
 import { FileExplorerService, type FileExplorerApi, type FileStatEntry, type FileWriteExpect } from '../../platform';
 import { refresh, repoKey, useGit } from '../state';
 import type { StatusFile } from '../api';
+import type { DiffView } from '../ops';
 import { applySettings, useSettings } from '../../../settings';
 import { MIXED_LINE_ENDINGS } from '../../../eol';
 import { addDiffGutterActions, createDiffEditor, type DiffGutterAction } from '../../monaco';
@@ -173,7 +210,7 @@ import { DIFF_FOLD, DIFF_INLINE, DIFF_WORD_WRAP, resetDiffPrefs } from '../diffP
 import { settle } from '../../../__tests__/fakeTerms';
 import { withService } from '../../../__tests__/fixtures';
 import { useDialog } from '../../../dialog';
-import { isItem } from '../../../contextMenu';
+import { isItem, type MenuEntry } from '../../../contextMenu';
 import { gitPlugin } from '../index';
 
 const ROOT = '/r';
@@ -236,6 +273,13 @@ describe('DiffPane', () => {
     [...host.querySelectorAll<HTMLButtonElement>('button')].find(
       (b) => b.title === label || b.getAttribute('aria-label') === label || b.textContent?.trim() === label,
     );
+  /** Selects lines of the right side, as the cursor moving there does. */
+  const select = async (sel: typeof editor.modifiedSide.selections) => {
+    editor.modifiedSide.selections = sel;
+    await act(async () => editor.modifiedSide.cursorListeners.forEach((l) => l()));
+  };
+  /** A button of the toolbar beside the selected change. */
+  const hunk = (what: 'stage' | 'unstage' | 'discard') => host.querySelector<HTMLButtonElement>(`[data-hunk-bar] [data-hunk="${what}"]`);
 
   beforeEach(() => {
     posts.length = 0;
@@ -328,8 +372,8 @@ describe('DiffPane', () => {
       { originalStartLineNumber: 3, originalEndLineNumber: 0, modifiedStartLineNumber: 4, modifiedEndLineNumber: 4 },
     ];
     await act(async () => editor.diffListener!());
-    editor.modifiedSide.selections = [{ startLineNumber: 4, endLineNumber: 4, endColumn: 2 }];
-    await act(async () => button(t('git.diff.stageRanges'))!.click());
+    await select([{ startLineNumber: 4, endLineNumber: 4, endColumn: 2 }]);
+    await act(async () => hunk('stage')!.click());
     await flush();
     const apply = posts.find((p) => p.path.endsWith('/applyPatch'))!;
     expect(apply.body).toEqual({
@@ -339,6 +383,87 @@ describe('DiffPane', () => {
     });
   });
 
+  // The change the cursor is in (no selection): the toolbar beside it
+  // stages or discards that change, and the editor's menu has the same.
+  it('stages the change the cursor is in from the toolbar beside it, the editor’s menu offering it too', async () => {
+    await render({ mode: 'worktree' });
+    editor.lineChanges = [
+      { originalStartLineNumber: 2, originalEndLineNumber: 2, modifiedStartLineNumber: 2, modifiedEndLineNumber: 2 },
+      { originalStartLineNumber: 3, originalEndLineNumber: 0, modifiedStartLineNumber: 4, modifiedEndLineNumber: 4 },
+    ];
+    await act(async () => editor.diffListener!());
+    // A line no change touches: no toolbar.
+    await select([{ startLineNumber: 1, startColumn: 1, endLineNumber: 1, endColumn: 1 }]);
+    expect(host.querySelector('[data-hunk-bar]')).toBeNull();
+    await select([{ startLineNumber: 4, startColumn: 1, endLineNumber: 4, endColumn: 1 }]);
+    expect(hunk('stage')!.textContent).toBe(t('git.diff.stageChange'));
+    expect(hunk('discard')!.textContent).toBe(t('git.diff.discardChange'));
+    const menu = menuItems.get(editor.modifiedSide)!() as MenuEntry[];
+    expect(menu.filter(isItem).map((e) => e.label)).toEqual([t('git.diff.stageChange'), t('git.diff.discardChange')]);
+    await act(async () => hunk('stage')!.click());
+    await flush();
+    const patch = (posts.find((p) => p.path.endsWith('/applyPatch'))!.body as { patch: string }).patch;
+    expect(patch).toContain('+D\n');
+    expect(patch).not.toContain('+B');
+  });
+
+  it('switches between its modes in its header, a commit’s and a compare’s once it has their revisions', async () => {
+    const d = { repo: ROOT, path: 'f.txt' };
+    expect(modeItems({ ...d, mode: 'worktree' }).map((i) => [i.value, !!i.disabledReason])).toEqual([
+      ['worktree', false],
+      ['staged', false],
+      ['commit', true],
+      ['compare', true],
+    ]);
+    expect(modeItems({ ...d, mode: 'compare', rev: 'abc1234', rev2: 'def5678' }).map((i) => i.description)).toEqual([
+      undefined,
+      undefined,
+      'abc1234',
+      'abc1234 ↔ def5678',
+    ]);
+    // The status says what the working tree and the index have of the file.
+    expect(modeFields('staged', { path: 'f.txt', orig: 'old.txt', x: 'R', y: '.', kind: 'renamed' })).toEqual({
+      mode: 'staged',
+      untracked: undefined,
+      orig: 'old.txt',
+    });
+    expect(modeFields('worktree', { path: 'f.txt', x: '?', y: '?', kind: 'untracked' })).toEqual({ mode: 'worktree', untracked: true });
+    // A commit's rename: its left path is kept aside while the index or the
+    // working tree shows, the index's own rename meanwhile, and comes back
+    // with the commit.
+    const renamed: StatusFile = { path: 'f.txt', orig: 'index-old.txt', x: 'R', y: '.', kind: 'renamed' };
+    const at = (fields: Record<string, unknown>) => ({ repo: ROOT, path: 'f.txt', rev: 'abc1234', ...fields }) as unknown as DiffView;
+    const commit = at({ mode: 'commit', orig: 'old.txt' });
+    const staged = modeFields('staged', renamed, commit);
+    expect(staged).toEqual({ mode: 'staged', orig: 'index-old.txt', revOrig: 'old.txt' });
+    const worktree = modeFields('worktree', undefined, at(staged));
+    expect(worktree).toEqual({ mode: 'worktree', revOrig: 'old.txt' });
+    const back = modeFields('commit', undefined, at(worktree));
+    expect(back).toEqual({ mode: 'commit', orig: 'old.txt' });
+    expect(sideSpecs(at(back)).left?.path).toBe('old.txt');
+    // Between a commit and a compare the revisions' rename stays.
+    expect(modeFields('compare', undefined, commit)).toEqual({ mode: 'compare', orig: 'old.txt' });
+    await render({ mode: 'commit', rev: 'abc1234' });
+    const mutate = vi.spyOn(terms, 'mutate').mockImplementation(() => true);
+    try {
+      await act(async () => host.querySelector<HTMLButtonElement>('.git-diff-mode')!.click());
+      const row = [...document.querySelectorAll<HTMLElement>('.picker-row')].find((r) => r.textContent === t('git.diff.mode.worktree'))!;
+      await act(async () => row.click());
+      const change = mutate.mock.calls.at(-1)![1];
+      const view = { id: 'd1', plugin: 'git', kind: 'diff', repo: ROOT, path: 'f.txt', mode: 'commit', rev: 'abc1234' };
+      const layout = {
+        version: 2,
+        selected: 0,
+        workspaces: [{ id: 'w1w1w1w1', name: 'w', cwd: '', selected: 0, tabs: [{ root: { view }, focused: 'view:d1' }] }],
+      } as unknown as L.Layout;
+      const leaf = L.findLeaf(change(layout), 'view:d1');
+      // The revision stays, to come back to the commit.
+      expect(leaf && L.isPluginLeaf(leaf) && leaf.view).toMatchObject({ mode: 'worktree', rev: 'abc1234' });
+    } finally {
+      mutate.mockRestore();
+    }
+  });
+
   it('unstages the selected ranges from the index (HEAD left)', async () => {
     await render({ mode: 'staged' });
     expect(editor.model!.original.getValue()).toBe('a\nb\n');
@@ -346,8 +471,8 @@ describe('DiffPane', () => {
     expect(editor.opts.readOnly).toBe(true);
     editor.lineChanges = [{ originalStartLineNumber: 2, originalEndLineNumber: 0, modifiedStartLineNumber: 3, modifiedEndLineNumber: 3 }];
     await act(async () => editor.diffListener!());
-    editor.modifiedSide.selections = [{ startLineNumber: 3, endLineNumber: 3, endColumn: 1 }];
-    await act(async () => button(t('git.diff.unstageRanges'))!.click());
+    await select([{ startLineNumber: 3, endLineNumber: 3, endColumn: 1 }]);
+    await act(async () => hunk('unstage')!.click());
     await flush();
     const apply = posts.find((p) => p.path.endsWith('/applyPatch'))!;
     expect(apply.body).toEqual({
@@ -362,7 +487,8 @@ describe('DiffPane', () => {
     expect(gets).toEqual(expect.arrayContaining(['abc1234^1:f.txt', 'abc1234:f.txt']));
     expect(editor.model!.original.getValue()).toBe('old\n');
     expect(editor.model!.modified.getValue()).toBe('new\n');
-    expect(button(t('git.diff.stageRanges'))).toBeUndefined();
+    await select([{ startLineNumber: 1, endLineNumber: 1, endColumn: 2 }]);
+    expect(hunk('stage')).toBeNull();
   });
 
   // Unsaved text keeps the right side it was edited from: after the
@@ -455,14 +581,14 @@ describe('DiffPane', () => {
     await render({ mode: 'worktree' });
     editor.lineChanges = [{ originalStartLineNumber: 2, originalEndLineNumber: 2, modifiedStartLineNumber: 2, modifiedEndLineNumber: 2 }];
     await act(async () => editor.diffListener!());
-    editor.modifiedSide.selections = [{ startLineNumber: 2, endLineNumber: 2, endColumn: 2 }];
+    await select([{ startLineNumber: 2, endLineNumber: 2, endColumn: 2 }]);
     blobs.worktree = { text: 'a\nX\nc\nD\n', mtime: 8000 };
-    await act(async () => button(t('git.diff.stageRanges'))!.click());
+    await act(async () => hunk('stage')!.click());
     await flush();
     expect(posts.find((p) => p.path.endsWith('/applyPatch'))).toBeUndefined();
     expect(editor.model!.modified.getValue()).toBe('a\nX\nc\nD\n');
     // Read again, the ranges stage.
-    await act(async () => button(t('git.diff.stageRanges'))!.click());
+    await act(async () => hunk('stage')!.click());
     await flush();
     expect(posts.find((p) => p.path.endsWith('/applyPatch'))).toBeDefined();
   });
@@ -615,7 +741,7 @@ describe('DiffPane', () => {
 
       // Beside selected changes: the selected ranges of the right side.
       posts.length = 0;
-      editor.modifiedSide.selections = [{ startLineNumber: 2, endLineNumber: 2, endColumn: 2 }];
+      await select([{ startLineNumber: 2, endLineNumber: 2, endColumn: 2 }]);
       await act(async () =>
         action('.git.stageSelection').run({
           mapping: { original: lines(2, 3), modified: lines(2, 3) },
@@ -685,11 +811,11 @@ describe('DiffPane', () => {
     it('stages ranges from the files’ bytes and saves each line’s own ending', async () => {
       await render({ mode: 'worktree' });
       expect(editor.model!.modified.getValue()).toBe('a\nB\nc\nD\n');
-      expect(host.querySelector('.eol-note')?.textContent).toBe(t('git.diff.eol.keep', { name: 'f.txt' }));
+      expect(host.querySelector('[data-notice="eol"]')?.textContent).toBe(t('git.diff.eol.keep', { name: 'f.txt' }));
       editor.lineChanges = changes;
       await act(async () => editor.diffListener!());
-      editor.modifiedSide.selections = [{ startLineNumber: 2, endLineNumber: 2, endColumn: 2 }];
-      await act(async () => button(t('git.diff.stageRanges'))!.click());
+      await select([{ startLineNumber: 2, endLineNumber: 2, endColumn: 2 }]);
+      await act(async () => hunk('stage')!.click());
       await flush();
       expect(posts.find((p) => p.path.endsWith('/applyPatch'))!.body).toEqual({
         patch: 'diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -1,3 +1,3 @@\n a\r\n-b\n+B\n c\r\n',
@@ -705,7 +831,7 @@ describe('DiffPane', () => {
     it('saves the editor’s endings when told to unify them', async () => {
       await setMode('unify');
       await render({ mode: 'worktree' });
-      expect(host.querySelector('.eol-note')?.textContent).toBe(t('git.diff.eol.unify', { name: 'f.txt', eol: 'LF' }));
+      expect(host.querySelector('[data-notice="eol"]')?.textContent).toBe(t('git.diff.eol.unify', { name: 'f.txt', eol: 'LF' }));
       await act(async () => editor.model!.modified.setValue('a\nB\nc\nD\nE\n'));
       await act(async () => editor.modifiedSide.commands[0]());
       await flush();
@@ -716,10 +842,11 @@ describe('DiffPane', () => {
       await setMode('readOnly');
       await render({ mode: 'worktree' });
       expect(editor.modifiedSide.readOnly).toBe(true);
-      expect(host.querySelector('.eol-note')?.textContent).toBe(t('git.diff.eol.readOnly', { name: 'f.txt' }));
+      expect(host.querySelector('[data-notice="eol"]')?.textContent).toBe(t('git.diff.eol.readOnly', { name: 'f.txt' }));
       editor.lineChanges = changes;
       await act(async () => editor.diffListener!());
-      expect(button(t('git.diff.stageRanges'))!.disabled).toBe(true);
+      await select([{ startLineNumber: 2, endLineNumber: 2, endColumn: 2 }]);
+      expect(hunk('stage')).toBeNull();
       await act(async () => button(t('git.diff.stageFile'))!.click());
       await flush();
       expect(writes).toHaveLength(0);
@@ -738,8 +865,8 @@ describe('DiffPane', () => {
         { originalStartLineNumber: 3, originalEndLineNumber: 0, modifiedStartLineNumber: 4, modifiedEndLineNumber: 4 },
       ];
       await act(async () => editor.diffListener!());
-      editor.modifiedSide.selections = [{ startLineNumber: 4, endLineNumber: 4, endColumn: 2 }];
-      await act(async () => button(t('git.diff.stageRanges'))!.click());
+      await select([{ startLineNumber: 4, endLineNumber: 4, endColumn: 2 }]);
+      await act(async () => hunk('stage')!.click());
       await flush();
 
       // Stat verified the worktree file without fetching worktree blob, and post-stage refresh only re-fetched index.
@@ -752,7 +879,7 @@ describe('DiffPane', () => {
       posts.length = 0;
       statEntries = [{ path: `${ROOT}/f.txt`, exists: true, size: 10, mtime: 9000 }];
       blobs.worktree = { text: 'a\nX\nc\nD\n', mtime: 9000 };
-      await act(async () => button(t('git.diff.stageRanges'))!.click());
+      await act(async () => hunk('stage')!.click());
       await flush();
       expect(posts.some((p) => p.path.endsWith('/applyPatch'))).toBe(false);
       // Only one worktree blob fetch (during reload), never two.
@@ -768,8 +895,8 @@ describe('DiffPane', () => {
       gets.length = 0;
       editor.lineChanges = [{ originalStartLineNumber: 2, originalEndLineNumber: 0, modifiedStartLineNumber: 3, modifiedEndLineNumber: 3 }];
       await act(async () => editor.diffListener!());
-      editor.modifiedSide.selections = [{ startLineNumber: 3, endLineNumber: 3, endColumn: 1 }];
-      await act(async () => button(t('git.diff.unstageRanges'))!.click());
+      await select([{ startLineNumber: 3, endLineNumber: 3, endColumn: 1 }]);
+      await act(async () => hunk('unstage')!.click());
       await flush();
       expect(posts.some((p) => p.path.endsWith('/applyPatch'))).toBe(true);
       expect(gets).toEqual(['index:f.txt']);
@@ -796,11 +923,12 @@ describe('DiffPane', () => {
       expect(editor.model!.original.getValue()).toBe(`Subproject commit ${sha1}\n`);
       expect(editor.model!.modified.getValue()).toBe(`Subproject commit ${sha2}\n`);
       expect(editor.modifiedSide.readOnly).toBe(true);
-      expect(host.querySelector('.eol-note')?.textContent).toBe(t('git.diff.submoduleNote'));
+      expect(host.querySelector('[data-notice="submodule"]')?.textContent).toBe(t('git.diff.submoduleNote'));
       editor.lineChanges = [{ originalStartLineNumber: 1, originalEndLineNumber: 1, modifiedStartLineNumber: 1, modifiedEndLineNumber: 1 }];
       await act(async () => editor.diffListener!());
-      expect(button(t('git.diff.stageRanges'))!.disabled).toBe(true);
-      expect(button(t('git.diff.stageFile'))!.disabled).toBe(false);
+      await select([{ startLineNumber: 1, endLineNumber: 1, endColumn: 2 }]);
+      expect(hunk('stage')).toBeNull();
+      expect(button(t('git.diff.stageFile'))!.getAttribute('aria-disabled')).toBeNull();
     });
 
     it('persists and restores DiffPane scrollTop per (m, repo, path, mode) across remounts and mode switches', async () => {

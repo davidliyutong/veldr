@@ -3,6 +3,7 @@ import type { MouseEvent } from 'react';
 import { Folder, GitBranch } from 'lucide-react';
 import { t } from '../../i18n';
 import type { ConfigOption, Usage } from '../model';
+import { Tooltip } from '../../ui/Tooltip';
 import { ConfigSelect, modeName, type FullBlocked } from './ModeControls';
 import { ModelEffortSelect } from './ModelPicker';
 import { UsageLine } from './UsageLine';
@@ -54,41 +55,42 @@ export function ComposerMetaBar({
           projectDir &&
           (onProjectMenu ? (
             // The folder's menu, on a click as on a right click.
-            <button
-              type="button"
-              className="conv-meta-item"
-              data-meta="project"
-              aria-haspopup="menu"
-              title={t('conversation.project.label', { path: projectDir })}
-              onClick={onProjectMenu}
-              onContextMenu={onProjectMenu}
-            >
-              <Folder aria-hidden />
-              <span className="ellipsis">{projectName}</span>
-            </button>
+            <Tooltip content={t('conversation.project.label', { path: projectDir })}>
+              <button
+                type="button"
+                className="conv-meta-item"
+                data-meta="project"
+                aria-haspopup="menu"
+                onClick={onProjectMenu}
+                onContextMenu={onProjectMenu}
+              >
+                <Folder aria-hidden />
+                <span className="ellipsis">{projectName}</span>
+              </button>
+            </Tooltip>
           ) : (
-            <span className="conv-meta-item" data-meta="project" title={t('conversation.project.label', { path: projectDir })}>
-              <Folder aria-hidden />
-              <span className="ellipsis">{projectName}</span>
-            </span>
+            <Tooltip content={t('conversation.project.label', { path: projectDir })}>
+              <span className="conv-meta-item" data-meta="project">
+                <Folder aria-hidden />
+                <span className="ellipsis">{projectName}</span>
+              </span>
+            </Tooltip>
           ))}
         {branch &&
           (onBranchOpen ? (
-            <button
-              type="button"
-              className="conv-meta-item conv-branch"
-              data-meta="branch"
-              title={t('conversation.branch.open', { branch })}
-              onClick={onBranchOpen}
-            >
-              <GitBranch aria-hidden />
-              <span className="ellipsis">{branch}</span>
-            </button>
+            <Tooltip content={t('conversation.branch.open', { branch })}>
+              <button type="button" className="conv-meta-item conv-branch" data-meta="branch" onClick={onBranchOpen}>
+                <GitBranch aria-hidden />
+                <span className="ellipsis">{branch}</span>
+              </button>
+            </Tooltip>
           ) : (
-            <span className="conv-meta-item conv-branch" data-meta="branch" title={t('conversation.branch.label', { branch })}>
-              <GitBranch aria-hidden />
-              <span className="ellipsis">{branch}</span>
-            </span>
+            <Tooltip content={t('conversation.branch.label', { branch })}>
+              <span className="conv-meta-item conv-branch" data-meta="branch">
+                <GitBranch aria-hidden />
+                <span className="ellipsis">{branch}</span>
+              </span>
+            </Tooltip>
           ))}
       </div>
       <div className="conv-meta-right">
@@ -103,6 +105,7 @@ export function ComposerMetaBar({
             disabled={viewOnly}
             fullBlocked={fullBlocked}
             onSet={onSetConfig}
+            wheel={false}
           />
         )}
         {usage && (

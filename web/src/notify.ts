@@ -11,7 +11,7 @@ import { agentStatus, emitAgentActivity, onAgentActivity, type AgentStatusEvent 
 
 export { onAgentActivity };
 import { useTerms } from './state/terms';
-import { useStore, type ToastKind } from './state/store';
+import { panelShown, useStore, type ToastKind } from './state/store';
 import { actions, terminalPlace } from './actions';
 import { t } from './i18n';
 import { APP_NAME } from './brand';
@@ -160,7 +160,7 @@ function isTargetFocused(target: NotificationTarget | undefined): boolean {
     const pane = viewPaneOf(target.machine, { chat: target.chat });
     return !!pane && paneFocused(target.machine, pane);
   }
-  if (target.kind === 'panel') return useStore.getState().panel === target.panel;
+  if (target.kind === 'panel') return panelShown(target.panel);
   return false;
 }
 

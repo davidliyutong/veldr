@@ -62,8 +62,8 @@ import {
   pluginMessage,
   PluginOverlays,
   PluginSettingsBoundary,
-  TerminalHeaderActions,
 } from '../plugins/registry';
+import { PaneHeader } from '../components/PaneHeader';
 import { lazyPlugin } from '../plugins/lazy';
 import type { PluginDef } from '../plugins/api';
 import { fakeSettingsApi } from './fakeSettings';
@@ -485,7 +485,7 @@ describe('registry, lazyPlugin, overlays & PluginBoundary integration', () => {
       panels: [{ id: 'demo', title: 'plugins.gui.title', icon: Files, component: () => createElement('div') }],
       overlays: [{ id: 'demo.overlay', component: OverlayEl }],
       headerActions: [HeaderBtn],
-      commands: { 'demo.act': { enabled: () => true, run: cmdRun } },
+      commands: { 'demo.act': { enabled: () => true, labelMany: 'menu.closeTabs', run: cmdRun } },
       paneViews: {
         v: {
           icon: Files,
@@ -504,7 +504,8 @@ describe('registry, lazyPlugin, overlays & PluginBoundary integration', () => {
     expect(activePlugins().map((p) => p.id)).toEqual(['demo']);
     expect(activePanels().map((p) => p.id)).toEqual(['demo']);
     expect(activeOverlays().map((o) => o.overlay.id)).toEqual(['demo.overlay']);
-    expect(pluginCommand('demo.act')).toBeDefined();
+    // Its name on several targets is passed on with it.
+    expect(pluginCommand('demo.act')?.labelMany).toBe('menu.closeTabs');
     expect(paneView('demo', 'v').on).toBe(true);
 
     await act(async () => {
@@ -512,7 +513,7 @@ describe('registry, lazyPlugin, overlays & PluginBoundary integration', () => {
         createElement(
           'div',
           null,
-          createElement(TerminalHeaderActions, { m: 'm', terminal: 't1', leaf: { terminal: 't1' } }),
+          createElement(PaneHeader, { m: 'm', pane: 't1', leaf: { terminal: 't1' }, ws: 'w', focused: true, zoomed: false }),
           createElement(PluginOverlays),
         ),
       );
@@ -734,7 +735,7 @@ describe('registry, lazyPlugin, overlays & PluginBoundary integration', () => {
     });
     const compactBtn = domHost.querySelector<HTMLButtonElement>('button[data-plugin-suspended="buggy"]')!;
     expect(compactBtn).not.toBeNull();
-    expect(compactBtn.title).toContain('bg boom');
+    expect(compactBtn.getAttribute('aria-label')).toContain('bg boom');
     await act(async () => compactBtn.click());
     expect(isPluginSuspended('buggy')).toBe(false);
     expect(domHost.querySelector('.recovered-view')).not.toBeNull();
