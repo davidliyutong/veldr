@@ -21,6 +21,7 @@ export * from '../hublink-transports/cert';
 export * from '../hublink-transports/wss';
 export * from '../hublink-transports/candidates';
 export * from './frame';
+export * from './lanes';
 export * from './mux';
 export * from './liveness';
 export * from './pairing';

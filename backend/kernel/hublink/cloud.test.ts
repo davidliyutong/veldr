@@ -186,6 +186,7 @@ class FakeRtcHelper implements CloudRtcHelper {
       onStateChange() {},
       onIceRestart() {},
       onMediaReady() {},
+      onError: () => () => {},
       close(reason = 'closed') {
         finishClose(reason);
       },

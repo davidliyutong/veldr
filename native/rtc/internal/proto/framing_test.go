@@ -19,6 +19,7 @@ func TestFrameRoundtripAllTypes(t *testing.T) {
 		{Type: FrameData, Lane: LaneMedia, SID: 7, Body: []byte("video-keyframe")},
 		{Type: FramePause, Lane: LaneBulk, SID: 7, Body: EncodeBackpressureBody(1048576)},
 		{Type: FrameDrain, Lane: LaneBulk, SID: 7, Body: EncodeBackpressureBody(16384)},
+		{Type: FrameCredit, Lane: LaneBulk, SID: 7, Body: EncodeCreditBody(262144)},
 	}
 
 	var buf bytes.Buffer
@@ -94,6 +95,18 @@ func TestReadFrameRejectsMalformed(t *testing.T) {
 			wantErr: ErrInvalidLane,
 		},
 		{
+			name: "invalid_credit_lane",
+			wire: func() []byte {
+				b := make([]byte, 14)
+				binary.BigEndian.PutUint32(b[0:4], HeaderSize+CreditBodySize)
+				b[4] = byte(FrameCredit)
+				b[5] = 4 // only 0..3 are valid
+				binary.BigEndian.PutUint32(b[10:14], 1024)
+				return b
+			}(),
+			wantErr: ErrInvalidLane,
+		},
+		{
 			name: "truncated_body",
 			wire: func() []byte {
 				b := make([]byte, 12)
@@ -159,6 +172,38 @@ func TestBackpressureBodyCodec(t *testing.T) {
 	}
 	if _, err := DecodeBackpressureBody([]byte{1, 2, 3}); err == nil {
 		t.Fatal("expected error for malformed 3-byte backpressure body")
+	}
+}
+
+func TestCreditBodyCodec(t *testing.T) {
+	const sample uint32 = 262144
+	encoded := EncodeCreditBody(sample)
+	got, err := DecodeCreditBody(encoded)
+	if err != nil || got != sample {
+		t.Fatalf("DecodeCreditBody = (%d, %v), want (%d, nil)", got, err, sample)
+	}
+	if _, err := DecodeCreditBody(EncodeCreditBody(0)); !errors.Is(err, ErrInvalidCredit) {
+		t.Fatalf("expected ErrInvalidCredit for zero grant, got %v", err)
+	}
+	if _, err := DecodeCreditBody([]byte{1, 2, 3}); !errors.Is(err, ErrInvalidCredit) {
+		t.Fatalf("expected ErrInvalidCredit for 3-byte body, got %v", err)
+	}
+
+	var buf bytes.Buffer
+	fw := NewFrameWriter(&buf)
+	if err := fw.WriteCredit(9, LaneBulk, sample); err != nil {
+		t.Fatalf("WriteCredit error: %v", err)
+	}
+	f, err := ReadFrame(&buf)
+	if err != nil {
+		t.Fatalf("ReadFrame after WriteCredit: %v", err)
+	}
+	if f.Type != FrameCredit || f.Lane != LaneBulk || f.SID != 9 {
+		t.Fatalf("unexpected credit frame header: %+v", f)
+	}
+	got2, err := DecodeCreditBody(f.Body)
+	if err != nil || got2 != sample {
+		t.Fatalf("decoded WriteCredit body = (%d, %v), want (%d, nil)", got2, err, sample)
 	}
 }
 

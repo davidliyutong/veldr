@@ -1,11 +1,18 @@
 // Channels to the hub (lib/transport.ts): a PortSocket (lib/portSocket.ts)
 // over the MessagePort the desktop app's shell hands the page, speaking the
-// bridge's frames with the hub's side of it (backend/hosts/desktop/bridge.ts
-// serveChannel, run here as the hub process runs it). And uploads, which
+// bridge's frames with the hub's side of it (backend/kernel/hublink/bridge.ts
+// serveHublinkChannel, run here as the hub process runs it). And uploads, which
 // the page streams with fetch.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ACK_BYTES, ABNORMAL, serveChannel, type HubChannel, type Port, type Upgrade } from '../../../backend/hosts/desktop/bridge';
+import {
+  ACK_BYTES,
+  ABNORMAL,
+  serveHublinkChannel as serveChannel,
+  type Channel as HubChannel,
+  type Port,
+  type Upgrade,
+} from '../../../backend/kernel/hublink/bridge';
 import { CHANNEL_PORT } from '../host/contract';
 import { installPortSocket } from '../lib/portSocket';
 

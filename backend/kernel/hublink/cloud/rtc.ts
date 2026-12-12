@@ -377,6 +377,7 @@ export class CloudRtcBridge {
       binaryPath: bin,
       maxSessions: MAX_RTC_SESSIONS,
       onStderr: (line) => this.d.logger(`rtc-helper: ${line}`),
+      onError: (err, sid) => this.d.logger(`rtc-helper error (sid=${sid}, code=${err.code}): ${err.message}`),
     });
     return this.rtcHelper;
   }

@@ -1,11 +1,29 @@
-// Server and client HTTP request bridging over Hublink L1 streams.
-import type { StreamKind } from '#shared/proto/hublink/frame.ts';
-import type { HublinkSession } from '#shared/proto/hublink/session.ts';
-import { Credit, Inbound, bytesStream, pump } from './flow.ts';
-import { HublinkStreamPort } from '#shared/proto/hublink/streamport.ts';
-import { NULL_BODY, WINDOW, errMsg, isBridgeFrame, type BridgeFrame, type RequestHead, type StreamPort } from './wire.ts';
+// Unified server and client HTTP request bridging over ports (Hublink L1
+// streams and MessagePorts).
+import type { StreamKind } from '../../../shared/proto/hublink/frame';
+import { classifyHttpStreamKind } from '../../../shared/proto/hublink/lanes';
+import { HublinkStreamPort } from '../../../shared/proto/hublink/streamport';
+import { Credit, Inbound, bytesStream, pump } from './flow';
+import {
+  BULK_WINDOW,
+  BridgeStreamError,
+  NULL_BODY,
+  WINDOW,
+  errMsg,
+  isBridgeFrame,
+  utf8Encoder,
+  type BridgeFrame,
+  type RequestHead,
+  type StreamOpener,
+  type StreamPort,
+} from './wire';
 
-/** Server side of an HTTP request stream over hublink. */
+export interface BridgeRequestOptions {
+  /** Override error message when the underlying port closes mid-request. */
+  readonly closeMessage?: string;
+}
+
+/** Server side of an HTTP request over a bridged stream/port. */
 export async function serveHublinkRequest(
   port: StreamPort,
   head: RequestHead,
@@ -15,10 +33,16 @@ export async function serveHublinkRequest(
   const aborted = new AbortController();
   const credit = new Credit(WINDOW);
   let closed = false;
+  const reqWin = port.streamKind === 'upload' ? BULK_WINDOW : WINDOW;
   const body = head.body
     ? new Inbound(
         (n) => port.post({ t: 'credit', n } satisfies BridgeFrame),
         () => {},
+        {
+          window: reqWin,
+          onPause: () => port.pause?.(),
+          onResume: () => port.resume?.(),
+        },
       )
     : undefined;
   const gone = () => {
@@ -60,10 +84,14 @@ export async function serveHublinkRequest(
       gone();
     },
   );
+  if (body && reqWin > WINDOW && !closed) {
+    port.post({ t: 'credit', n: reqWin - WINDOW } satisfies BridgeFrame);
+  }
 
   let res: Response;
+  let req: Request | undefined;
   try {
-    const req = new Request(head.url, {
+    req = new Request(head.url, {
       method: head.method,
       headers: head.headers,
       body: body?.stream,
@@ -75,6 +103,11 @@ export async function serveHublinkRequest(
     res = Response.json({ error: 'internal', message: errMsg(e) }, { status: 500 });
   }
   try {
+    // If the handler rejected or answered without reading req.body, release
+    // any L1 pause immediately so response credit/abort frames still arrive.
+    if (body && !req?.bodyUsed) {
+      body.discard();
+    }
     if (closed || aborted.signal.aborted) {
       void res.body?.cancel().catch(() => {});
       return;
@@ -101,59 +134,43 @@ export async function serveHublinkRequest(
       if (!closed) port.post({ t: 'error', message: errMsg(e) } satisfies BridgeFrame);
     }
   } finally {
+    body?.discard();
     sessionSignal?.removeEventListener('abort', onSessionAbort);
     port.close();
   }
 }
 
-/** Client helper: performs an HTTP request over an established HublinkSession. */
-export function sendHublinkRequest(
-  session: HublinkSession,
-  req: {
-    method: string;
-    url: string;
-    headers?: Record<string, string> | [string, string][];
-    body?: Uint8Array | string | ReadableStream<Uint8Array> | null;
-    kind?: Extract<StreamKind, 'request' | 'upload' | 'download'>;
-    signal?: AbortSignal;
-  },
+/** Client side of an HTTP request over an already-opened bridged stream/port. */
+export function bridgeRequest(
+  port: StreamPort,
+  head: RequestHead,
+  body: ReadableStream<Uint8Array> | null,
+  signal?: AbortSignal,
+  opts: BridgeRequestOptions = {},
 ): Promise<Response> {
-  const headers: [string, string][] = Array.isArray(req.headers) ? req.headers : Object.entries(req.headers ?? {});
-  let bodyStream: ReadableStream<Uint8Array> | null = null;
-  if (typeof req.body === 'string') {
-    bodyStream = bytesStream(new Uint8Array(Buffer.from(req.body, 'utf8')));
-  } else if (req.body instanceof Uint8Array) {
-    bodyStream = bytesStream(req.body);
-  } else if (req.body) {
-    bodyStream = req.body;
-  }
-  const head: RequestHead = { method: req.method, url: req.url, headers, body: bodyStream !== null };
-  const openPayload = Buffer.from(JSON.stringify({ t: 'request', head }), 'utf8');
-  const stream = session.openStream({ kind: req.kind ?? 'request', payload: openPayload });
-  const port = new HublinkStreamPort('client', stream);
-
   return new Promise<Response>((resolve, reject) => {
     const credit = new Credit(WINDOW);
     let inbound: Inbound | undefined;
     let settled = false;
     let finished = false;
-    const finish = () => {
+    const finish = (cancelled = false) => {
       if (finished) return;
       finished = true;
       credit.end();
-      req.signal?.removeEventListener('abort', abort);
-      port.close();
+      signal?.removeEventListener('abort', abort);
+      if (cancelled && port.cancel) port.cancel('aborted');
+      else port.close();
     };
     const abort = () => {
       if (finished) return;
       port.post({ t: 'abort' } satisfies BridgeFrame);
-      const e = new Error('aborted');
+      const e = new BridgeStreamError('aborted', 'aborted');
       inbound?.fail(e);
       if (!settled) {
         settled = true;
         reject(e);
       }
-      finish();
+      finish(true);
     };
     port.listen(
       (m) => {
@@ -164,10 +181,19 @@ export function sendHublinkRequest(
             settled = true;
             const empty = head.method === 'HEAD' || NULL_BODY.has(m.head.status);
             if (!empty) {
+              const resWin = port.streamKind === 'download' ? BULK_WINDOW : WINDOW;
               inbound = new Inbound(
                 (n) => port.post({ t: 'credit', n } satisfies BridgeFrame),
                 () => abort(),
+                {
+                  window: resWin,
+                  onPause: () => port.pause?.(),
+                  onResume: () => port.resume?.(),
+                },
               );
+              if (resWin > WINDOW) {
+                port.post({ t: 'credit', n: resWin - WINDOW } satisfies BridgeFrame);
+              }
             }
             resolve(
               new Response(inbound?.stream ?? null, {
@@ -187,7 +213,7 @@ export function sendHublinkRequest(
             finish();
             return;
           case 'error': {
-            const e = new Error(m.message);
+            const e = new BridgeStreamError('hub_error', m.message);
             inbound?.fail(e);
             if (!settled) {
               settled = true;
@@ -204,7 +230,8 @@ export function sendHublinkRequest(
       () => {
         if (finished) return;
         const reason = port.closeReason;
-        const e = new Error(reason ? `hublink stream closed: ${reason}` : 'hublink stream closed');
+        const msg = opts.closeMessage ?? (reason ? `hublink stream closed: ${reason}` : 'hublink stream closed');
+        const e = new BridgeStreamError('closed', msg);
         inbound?.fail(e);
         if (!settled) {
           settled = true;
@@ -213,13 +240,51 @@ export function sendHublinkRequest(
         finish();
       },
     );
-    if (req.signal?.aborted) return abort();
-    req.signal?.addEventListener('abort', abort, { once: true });
-    if (!bodyStream) return;
-    void pump(bodyStream, credit, (data) => port.post({ t: 'chunk', data } satisfies BridgeFrame))
+    if (signal?.aborted) return abort();
+    signal?.addEventListener('abort', abort, { once: true });
+    if (!body) return;
+    void pump(body, credit, (data) => port.post({ t: 'chunk', data } satisfies BridgeFrame))
       .then((complete) => {
         if (complete && !finished) port.post({ t: 'end' } satisfies BridgeFrame);
       })
       .catch(() => abort());
   });
+}
+
+/** Client helper: performs an HTTP request over an established HublinkSession or Multiplexer. */
+export function sendHublinkRequest(
+  session: StreamOpener,
+  req: {
+    method: string;
+    url: string;
+    headers?: Record<string, string> | [string, string][];
+    body?: Uint8Array | string | ReadableStream<Uint8Array> | null;
+    kind?: Extract<StreamKind, 'request' | 'upload' | 'download'>;
+    signal?: AbortSignal;
+  },
+): Promise<Response> {
+  const headers: [string, string][] = Array.isArray(req.headers) ? req.headers : Object.entries(req.headers ?? {});
+  let bodyStream: ReadableStream<Uint8Array> | null = null;
+  if (typeof req.body === 'string') {
+    bodyStream = bytesStream(utf8Encoder.encode(req.body));
+  } else if (req.body instanceof Uint8Array) {
+    bodyStream = bytesStream(req.body);
+  } else if (req.body) {
+    bodyStream = req.body;
+  }
+  const head: RequestHead = { method: req.method, url: req.url, headers, body: bodyStream !== null };
+  const openPayload = utf8Encoder.encode(JSON.stringify({ t: 'request', head }));
+  let kind = req.kind;
+  if (!kind) {
+    let pathname = req.url;
+    try {
+      pathname = new URL(req.url).pathname;
+    } catch {
+      // keep raw path fallback
+    }
+    kind = classifyHttpStreamKind(req.method, pathname);
+  }
+  const stream = session.openStream({ kind, payload: openPayload });
+  const port = new HublinkStreamPort('client', stream);
+  return bridgeRequest(port, head, bodyStream, req.signal);
 }

@@ -1,15 +1,13 @@
 // The stream bridge's wire: how an HTTP request and a WebSocket channel ride
-// a port, the desktop app's in-process one (backend/hosts/desktop/bridge.ts)
-// or a hublink L1 stream (the hub's side, backend/kernel/hublink/bridge; the
-// desktop shell's, desktop/src/remoteRouter.ts and streamport.ts; the Mobile
-// PWA's, mobile/src/transport/bridge.ts).
+// a port, whether a MessagePort or a hublink L1 stream (streamport.ts; served
+// by backend/kernel/hublink/bridge and consumed by the desktop shell, hub-to-hub
+// links, Mobile PWA, and E2E harness).
 //
 // On a hublink stream the OPEN payload is `{t: 'request', head}` or
 // `{t: 'channel', head}` (UTF-8 JSON), and each DATA frame tags its kind in
 // `aux` (AUX_*). Without imports: each side takes it as it is.
 
-/** One end of a port: a MessagePort, a virtual port of the hub process's
- * stdio, or a hublink stream (streamport.ts). */
+/** One end of a port: a MessagePort or a hublink stream (streamport.ts). */
 export interface Port {
   post(msg: unknown): void;
   /** Starts delivering: each message's data to message, then closed once
@@ -17,6 +15,16 @@ export interface Port {
    * ending). */
   listen(message: (data: unknown) => void, closed: () => void): void;
   close(): void;
+  /** Optional immediate cancellation (e.g. L1 CANCEL on abort). */
+  cancel?(reason?: string): void;
+  /** Optional receive-side backpressure pause (pauses underlying stream credit). */
+  pause?(): void;
+  /** Optional receive-side backpressure resume (resumes underlying stream credit). */
+  resume?(): void;
+  /** Optional underlying hublink stream kind (selects bulk windowing when upload/download). */
+  readonly streamKind?: string;
+  /** Optional peer cancel/close reason for error diagnostics. */
+  readonly closeReason?: string;
 }
 
 /** A DATA frame's kind on a bridged hublink stream: a JSON control object
@@ -31,8 +39,10 @@ export const AUX_CHUNK = 3;
 
 // ---- requests
 
-/** Chunks a side may send that the other has not taken yet. */
+/** Chunks a side may send on a control request that the other has not taken yet. */
 export const WINDOW = 8;
+/** Chunks a side may send on a bulk request (upload/download) in flight (~4 MiB at 64 KiB chunks). */
+export const BULK_WINDOW = 64;
 
 export interface RequestHead {
   method: string;

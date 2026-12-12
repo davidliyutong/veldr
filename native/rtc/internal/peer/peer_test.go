@@ -25,9 +25,15 @@ type testPeerHarness struct {
 	errorCh     chan proto.Event
 	pauseCh     chan uint64
 	drainCh     chan uint64
+	creditCh    chan creditGrantEvent
 	dataCh      [proto.TotalLaneCount]chan []byte
 	closedMu    sync.Mutex
 	closedCount int
+}
+
+type creditGrantEvent struct {
+	lane  proto.LaneID
+	grant uint32
 }
 
 func newTestHarness(t *testing.T, cfg Config) *testPeerHarness {
@@ -42,6 +48,7 @@ func newTestHarness(t *testing.T, cfg Config) *testPeerHarness {
 		errorCh:     make(chan proto.Event, 32),
 		pauseCh:     make(chan uint64, 64),
 		drainCh:     make(chan uint64, 64),
+		creditCh:    make(chan creditGrantEvent, 256),
 	}
 	for i := range h.dataCh {
 		h.dataCh[i] = make(chan []byte, 2048)
@@ -62,6 +69,12 @@ func newTestHarness(t *testing.T, cfg Config) *testPeerHarness {
 		OnDrain: func(lane proto.LaneID, buffered uint64) {
 			select {
 			case h.drainCh <- buffered:
+			default:
+			}
+		},
+		OnCredit: func(lane proto.LaneID, grant uint32) {
+			select {
+			case h.creditCh <- creditGrantEvent{lane: lane, grant: grant}:
 			default:
 			}
 		},
@@ -551,5 +564,73 @@ func TestFailedConnectionRestartedWithinGraceStays(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a connection that failed again was not ended")
+	}
+}
+
+func TestPerLaneOutboundCreditAndInboundBackpressure(t *testing.T) {
+	const hwm uint64 = 64 * 1024
+	const lwm uint64 = 16 * 1024
+	const inboundCap uint64 = 32 * 1024 // allows 2 x 16 KiB chunks before pausing inbound
+	a, b, _, _ := connectLoopbackPair(t,
+		Config{SessionID: 1, EnableMedia: false, HighWaterMark: hwm, LowWaterMark: lwm},
+		Config{SessionID: 2, EnableMedia: false, HighWaterMark: hwm, LowWaterMark: lwm, InboundCredit: inboundCap},
+	)
+
+	// Send 4 x 16 KiB chunks on bulk. Answerer only has 32 KiB inbound credit,
+	// so chunks 0 and 1 arrive immediately while chunks 2 and 3 pause in answerer's OnMessage
+	// until GrantRecvCredit replenishes credit.
+	chunk := bytes.Repeat([]byte{0x42}, 16*1024)
+	for i := range 4 {
+		cp := append([]byte(nil), chunk...)
+		binary.BigEndian.PutUint32(cp[0:4], uint32(i))
+		if err := a.sess.Send(proto.LaneBulk, cp); err != nil {
+			t.Fatalf("Send(%d): %v", i, err)
+		}
+	}
+
+	for i := range 2 {
+		select {
+		case got := <-b.dataCh[proto.LaneBulk]:
+			if seq := binary.BigEndian.Uint32(got[0:4]); int(seq) != i {
+				t.Fatalf("chunk %d seq mismatch: got %d", i, seq)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for initial chunk %d", i)
+		}
+	}
+
+	// Chunk 2 must stay paused until inbound credit is granted.
+	select {
+	case unexpected := <-b.dataCh[proto.LaneBulk]:
+		t.Fatalf("expected inbound backpressure after 32 KiB, but got seq %d", binary.BigEndian.Uint32(unexpected[0:4]))
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// Grant 32 KiB inbound credit -> remaining 2 chunks arrive in order.
+	b.sess.GrantRecvCredit(proto.LaneBulk, uint32(inboundCap))
+	for i := 2; i < 4; i++ {
+		select {
+		case got := <-b.dataCh[proto.LaneBulk]:
+			if seq := binary.BigEndian.Uint32(got[0:4]); int(seq) != i {
+				t.Fatalf("resumed chunk %d seq mismatch: got %d", i, seq)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for resumed chunk %d", i)
+		}
+	}
+
+	// Offerer must have received outbound OnCredit replenishing at least 48 KiB
+	// (64 KiB sent with 24 KiB creditBatch -> guaranteed credit emitted once drained).
+	var totalCredit uint64
+	deadline := time.After(5 * time.Second)
+	for totalCredit < 48*1024 {
+		select {
+		case ev := <-a.creditCh:
+			if ev.lane == proto.LaneBulk {
+				totalCredit += uint64(ev.grant)
+			}
+		case <-deadline:
+			t.Fatalf("expected >= 48 KiB outbound bulk credit, got %d", totalCredit)
+		}
 	}
 }

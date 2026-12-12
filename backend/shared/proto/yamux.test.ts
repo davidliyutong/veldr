@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, jest, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer, connect, type Server } from 'node:net';
@@ -379,5 +379,91 @@ describe('TypeScript to TypeScript', () => {
     const sess = new Session(c, true, { keepAliveMs: 20, writeTimeoutMs: 50 });
     const closed = await new Promise<Error | undefined>((r) => sess.onClose(r));
     expect(closed?.message).toBe('keepalive timeout');
+  });
+
+  test('traffic-aware keepalive stays alive across >30s delayed ping replies while T_DATA/T_WINDOW arrive, and times out on true silence', async () => {
+    jest.useFakeTimers();
+    const flushMicrotasks = async () => {
+      for (let k = 0; k < 4; k++) await Promise.resolve();
+    };
+    const sentFrames: Buffer[] = [];
+    const conn = new Duplex({
+      read() {},
+      write(chunk: Buffer, _enc, cb) {
+        sentFrames.push(Buffer.from(chunk));
+        cb();
+      },
+    });
+    const makeWindowFrame = (flags: number, id: number, delta: number) => {
+      const b = Buffer.alloc(12);
+      b.writeUInt8(0, 0); // VERSION
+      b.writeUInt8(1, 1); // T_WINDOW
+      b.writeUInt16BE(flags, 2);
+      b.writeUInt32BE(id, 4);
+      b.writeUInt32BE(delta, 8);
+      return b;
+    };
+    const makeDataFrame = (id: number, payload: Buffer) => {
+      const h = Buffer.alloc(12);
+      h.writeUInt8(0, 0); // VERSION
+      h.writeUInt8(0, 1); // T_DATA
+      h.writeUInt16BE(0, 2);
+      h.writeUInt32BE(id, 4);
+      h.writeUInt32BE(payload.length, 8);
+      return Buffer.concat([h, payload]);
+    };
+
+    const sess = new Session(conn, true, {
+      keepAliveMs: 15_000,
+      writeTimeoutMs: 30_000,
+      streamOpenTimeoutMs: 0,
+      now: () => Date.now(),
+    });
+    let closeErr: Error | undefined;
+    sess.onClose((e) => (closeErr = e));
+
+    try {
+      const st = await sess.open();
+      // Acknowledge stream open so stream state is established.
+      conn.emit('data', makeWindowFrame(0x2 /* ACK */, st.id, 0));
+
+      // Phase 1: continuous inbound T_DATA / T_WINDOW every 10s for 60s ->
+      // keepalive never even needs to send a PING and session stays alive.
+      sentFrames.length = 0;
+      for (let i = 0; i < 6; i++) {
+        jest.advanceTimersByTime(10_000);
+        await flushMicrotasks();
+        conn.emit('data', i % 2 === 0 ? makeDataFrame(st.id, Buffer.alloc(16, i)) : makeWindowFrame(0, st.id, 1024));
+        expect(sess.closed).toBe(false);
+      }
+      // Verify no PING frame (type === 2) was sent during continuous traffic.
+      expect(sentFrames.some((b) => b.length >= 12 && b[1] === 2)).toBe(false);
+
+      // Phase 2: go idle for 15s so a keepalive PING probe IS sent, then
+      // saturate inbound with T_DATA/T_WINDOW without ever answering the PING
+      // for 50s (> 30s writeTimeoutMs). Session must remain alive!
+      jest.advanceTimersByTime(15_000);
+      await flushMicrotasks();
+      expect(sentFrames.some((b) => b.length >= 12 && b[1] === 2)).toBe(true);
+      for (let i = 0; i < 5; i++) {
+        jest.advanceTimersByTime(10_000);
+        await flushMicrotasks();
+        conn.emit('data', makeDataFrame(st.id, Buffer.alloc(16, 0xaa)));
+        await flushMicrotasks();
+        expect(sess.closed).toBe(false);
+      }
+
+      // Phase 3: genuine silence (no frames at all) -> keepalive eventually times out.
+      jest.advanceTimersByTime(15_000);
+      await flushMicrotasks();
+      expect(sess.closed).toBe(false);
+      jest.advanceTimersByTime(30_000);
+      await flushMicrotasks();
+      expect(sess.closed).toBe(true);
+      expect(closeErr?.message).toBe('keepalive timeout');
+    } finally {
+      sess.close();
+      jest.useRealTimers();
+    }
   });
 });

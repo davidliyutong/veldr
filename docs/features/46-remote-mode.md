@@ -20,7 +20,7 @@ Every route, WebSocket endpoint, `/ws` event and setting is owned by the `ui` or
 
 ### Layers
 
-L0 is a transport (Unix socket, WSS, WebRTC DataChannels, memory), L1 the multiplexer with its `control`, `events` and `bulk` lanes, L2 the Noise IK session and its hello. A new transport plugs in at L0 without changing framing, multiplexing or cryptography. The Mobile PWA runs the same L1 modules and pairing contract in the browser, with its own Noise IK over WebCrypto.
+L0 is a transport (Unix socket, WSS, WebRTC DataChannels, memory), L1 the multiplexer with its `control`, `events` and `bulk` lanes, L2 the Noise IK session and its hello. A new transport plugs in at L0 without changing framing, multiplexing or cryptography. The desktop stdio multiplex, remote desktop clients, the hub and the Mobile PWA share one browser-safe HTTP/channel stream bridge (`backend/kernel/hublink/bridge`) and one `bulk` lane classifier (`backend/shared/proto/hublink/lanes.ts`) covering file uploads, downloads, `copy-from` and VS Code proxy transfers; `bulk` streams expand their receive window via existing L1 `CREDIT` frames (preserving wire compatibility with older peers) and propagate `ReadableStream` backpressure directly to `MuxStream.pause()`/`resume()`. The Mobile PWA runs the same L1 modules and pairing contract in the browser, with its own Noise IK over WebCrypto.
 
 ### Compatibility across releases
 
@@ -80,7 +80,7 @@ A phone signed in to a Cloud account pairs through a short-lived Cloud session: 
 
 - Optional, with no Cloud URL built into the hub or the PWA: nothing contacts a Cloud until an administrator sets `remote.cloud.url` and signs in.
 - The Cloud keeps the directory, leases, signaling, TURN credentials and the push relay; Noise IK and authorization stay end to end between device and hub.
-- WebRTC runs in a separate Go/Pion helper (`veldr-rtc`, `native/rtc`) that is only an L0 transport, because the hub's runtime has none (neither Bun nor Node offers `RTCPeerConnection`) and Pion is a complete one in a static program, as quic-go is for the QUIC helper; it starts with the first offer while publishing is on and ends when idle.
+- WebRTC runs in a separate Go/Pion helper (`veldr-rtc`, `native/rtc`) that is only an L0 transport, because the hub's runtime has none (neither Bun nor Node offers `RTCPeerConnection`) and Pion is a complete one in a static program, as quic-go is for the QUIC helper; it starts with the first offer while publishing is on and ends when idle. The helper exchanges per-`(session, lane)` byte credit over stdio so one session's `bulk` transfer cannot stall sibling lanes or other sessions on the shared pipe or grow Pion's SCTP send buffer unboundedly, and the hub adapter preserves structured helper error codes while routing unmatched asynchronous errors without rejecting unrelated pending signaling operations.
 - Sessions found through the Cloud hold short leases that the Cloud checks again (account, device, pairing, publication) at every renewal.
 - Revocation runs both ways and does not depend on the client's signaling socket: a peer-to-peer session outlives it, so the Cloud tells the hub over the hub's own signaling socket.
 
@@ -126,7 +126,7 @@ Its screens and notifications are [53](53-mobile-pwa.md); its connection:
 - A hublink session's user and device class come only from the paired device its Noise IK key authenticated: never from a header or a flag, never the desktop app's own `admin`, never same-host (`backend/kernel/http/app.ts`).
 - Revoking a device or disabling a user ends its open sessions at once, its WebRTC peers included, and a forward stream ends when its user loses `operate` (`HublinkServer` in `backend/kernel/hublink/server.ts`, `HubCloudConnector`).
 - The hub's identity is its `hubId` and static key; its name (`remote.name`) identifies nothing.
-- L1 and above import only the L0 `Transport` interface (`scripts/check.sh`); the modules the PWA imports (`frame.ts`, `mux.ts`, `transport.ts`, `liveness.ts`, `pairing.ts`, `pairing/offer.ts`) use no Node API.
+- L1 and above import only the L0 `Transport` interface (`scripts/check.sh`); the modules the PWA imports (`frame.ts`, `mux.ts`, `transport.ts`, `lanes.ts`, `bridgewire.ts`, `streamport.ts`, `liveness.ts`, `pairing.ts`, `pairing/offer.ts`, and `backend/kernel/hublink/bridge`) use no Node API.
 - Every route, WebSocket endpoint, event and setting declares its owner, every `ui` setting is `scope: 'app'`, and UI-side modules import no backend internals (`backend/scripts/ownership.ts`).
 - The `remote.*` settings and the remote and Cloud routes are an administrator's, refused to `mobile` devices.
 

@@ -24,6 +24,7 @@ import { discard } from '#shared/lib/log.ts';
 import { readLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { buildCollabDesktopBrowserBridge } from '#hosts/common/collab-bridge.ts';
 import type { Composed } from '#hosts/common/compose.ts';
+import type { Port } from '#kernel/hublink/bridge.ts';
 import type {
   DesktopControlChannel,
   DesktopRpcEvent,
@@ -31,8 +32,7 @@ import type {
   DesktopRpcResponse,
   FromHub,
   HubStart,
-  Port,
-} from '#hosts/desktop/bridge.ts';
+} from '#hosts/desktop/control.ts';
 import { muxChild, muxParent } from '#hosts/desktop/mux.ts';
 import { serveParent } from '#hosts/desktop/serve.ts';
 import { collabFeature } from './hub.ts';

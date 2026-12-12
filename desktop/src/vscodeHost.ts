@@ -15,7 +15,7 @@
 //   windows without iframe DOM access (bridge extension unchanged).
 import { createHash } from 'node:crypto';
 import type { WebPreferences, WindowOpenHandlerResponse } from 'electron';
-import type { ChannelHead } from '../../backend/hosts/desktop/bridge';
+import type { ChannelHead } from '../../backend/kernel/hublink/bridge';
 import type { ViewRect, VscodeOpenArgs, VscodeViewFocus } from '../../web/src/host/contract';
 import { channels } from './bridge';
 import { codeHostForLabels, codeOriginForLabels, codePartitionForLabels, DNS_LABEL_RE } from './origin';

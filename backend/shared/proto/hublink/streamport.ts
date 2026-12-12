@@ -1,8 +1,10 @@
-// A hublink L1 stream as a bridge port (bridgewire.ts Port): the hub's side
-// of a bridged stream (role server, backend/kernel/hublink/server) and a
-// client's (role client: the hub dialing another hub, and the desktop
-// shell's remote hub windows, desktop/src/remoteRouter.ts).
-import { CancelCode } from './frame';
+// A hublink L1 stream as a bridge port (bridgewire.ts Port): used by the hub's
+// hublink server, the desktop app's stdio mux, remote hub windows, the Mobile
+// PWA, and E2E harnesses.
+//
+// Zero Node APIs: uses TextEncoder / TextDecoder so browser bundles (Mobile
+// PWA) import it directly.
+import { CancelCode, type StreamKind } from './frame';
 import type { MuxStream } from './mux';
 import {
   AUX_BYTES,
@@ -17,13 +19,19 @@ import {
   type Port,
 } from './bridgewire';
 
-const OVERSIZE_JSON = Buffer.from(JSON.stringify({ t: 'oversize' } satisfies ChannelControl), 'utf8');
+const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder('utf-8', { ignoreBOM: true });
+
+const OVERSIZE_JSON = utf8Encoder.encode(JSON.stringify({ t: 'oversize' } satisfies ChannelControl));
 
 /** Adapts a hublink MuxStream to the bridge's Port interface. */
 export class HublinkStreamPort implements Port {
+  readonly id: number;
+  readonly streamKind: StreamKind;
   private readonly role: 'client' | 'server';
   private readonly stream: MuxStream;
   private readonly maxMessage: number;
+  private readonly maxFrame: number;
   private onMessage?: (data: unknown) => void;
   private onClose?: () => void;
   private readonly pending: unknown[] = [];
@@ -32,10 +40,13 @@ export class HublinkStreamPort implements Port {
   private closeDelivered = false;
   private _closeReason = '';
 
-  constructor(role: 'client' | 'server', stream: MuxStream, maxMessage: number = MAX_MESSAGE) {
+  constructor(role: 'client' | 'server', stream: MuxStream, maxMessage: number = MAX_MESSAGE, maxFrame: number = Infinity) {
+    this.id = stream.id;
+    this.streamKind = stream.kind;
     this.role = role;
     this.stream = stream;
     this.maxMessage = maxMessage;
+    this.maxFrame = maxFrame;
     stream.onMessage((payload, aux) => this.deliver(aux, payload));
     stream.onEnd(() => this.remoteClose());
     stream.onCancel((_code, reason) => {
@@ -48,15 +59,23 @@ export class HublinkStreamPort implements Port {
     return this._closeReason;
   }
 
+  pause(): void {
+    if (!this.localClosed && !this.remoteClosed) this.stream.pause();
+  }
+
+  resume(): void {
+    if (!this.localClosed && !this.remoteClosed) this.stream.resume();
+  }
+
   post(msg: unknown): void {
     if (this.localClosed || this.remoteClosed) return;
     if (typeof msg === 'string') {
-      if (msg.length > this.maxMessage) {
+      if (msg.length > this.maxMessage || msg.length > this.maxFrame) {
         this.rejectOversize();
         return;
       }
-      const buf = Buffer.from(msg, 'utf8');
-      if (buf.byteLength > this.maxMessage) {
+      const buf = utf8Encoder.encode(msg);
+      if (buf.byteLength > this.maxMessage || buf.byteLength > this.maxFrame) {
         this.rejectOversize();
         return;
       }
@@ -65,7 +84,7 @@ export class HublinkStreamPort implements Port {
     }
     if (msg instanceof Uint8Array || msg instanceof ArrayBuffer || ArrayBuffer.isView(msg)) {
       const b = asBytes(msg);
-      if (b.byteLength > this.maxMessage) {
+      if (b.byteLength > this.maxMessage || b.byteLength > this.maxFrame) {
         this.rejectOversize();
         return;
       }
@@ -74,15 +93,15 @@ export class HublinkStreamPort implements Port {
     }
     if (typeof msg === 'object' && msg !== null && (msg as { t?: unknown }).t === 'chunk') {
       const b = asBytes((msg as BridgeFrame & { t: 'chunk' }).data);
-      if (b.byteLength > this.maxMessage) {
+      if (b.byteLength > this.maxMessage || b.byteLength > this.maxFrame) {
         this.close();
         return;
       }
       this.stream.trySend(b, { aux: AUX_CHUNK });
       return;
     }
-    const json = Buffer.from(JSON.stringify(msg), 'utf8');
-    if (json.byteLength > this.maxMessage) {
+    const json = utf8Encoder.encode(JSON.stringify(msg));
+    if (json.byteLength > this.maxMessage || json.byteLength > this.maxFrame) {
       this.close();
       return;
     }
@@ -94,10 +113,7 @@ export class HublinkStreamPort implements Port {
       this.stream.trySend(OVERSIZE_JSON, { aux: AUX_JSON });
       return;
     }
-    const closeCtrl = Buffer.from(
-      JSON.stringify({ t: 'close', code: TOO_BIG, reason: 'message too big' } satisfies ChannelControl),
-      'utf8',
-    );
+    const closeCtrl = utf8Encoder.encode(JSON.stringify({ t: 'close', code: TOO_BIG, reason: 'message too big' } satisfies ChannelControl));
     this.stream.trySend(closeCtrl, { aux: AUX_JSON });
     this.close();
   }
@@ -119,17 +135,18 @@ export class HublinkStreamPort implements Port {
     let msg: unknown;
     switch (kind) {
       case AUX_TEXT:
-        msg = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8');
+        msg = utf8Decoder.decode(payload);
         break;
       case AUX_BYTES:
-        msg = payload.slice();
+        // MuxStream.handleData already hands off a freshly owned Uint8Array.
+        msg = payload;
         break;
       case AUX_CHUNK:
-        msg = { t: 'chunk', data: payload.slice() } satisfies BridgeFrame;
+        msg = { t: 'chunk', data: payload } satisfies BridgeFrame;
         break;
       case AUX_JSON:
         try {
-          msg = JSON.parse(Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8'));
+          msg = JSON.parse(utf8Decoder.decode(payload));
         } catch {
           return;
         }

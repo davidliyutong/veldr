@@ -8,16 +8,15 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { MessageChannel, type MessagePort } from 'node:worker_threads';
 import { nativeDevFile } from '../../backend/shared/lib/nativefile';
+import type { HubStart, ToHub } from '../../backend/hosts/desktop/control';
+import { muxChild } from '../../backend/hosts/desktop/mux';
 import {
   nodePort,
-  serveChannel,
-  serveRequest,
-  type HubStart,
+  serveHublinkChannel as serveChannel,
+  serveHublinkRequest as serveRequest,
   type NodePort,
   type Port,
-  type ToHub,
-} from '../../backend/hosts/desktop/bridge';
-import { muxChild } from '../../backend/hosts/desktop/mux';
+} from '../../backend/kernel/hublink/bridge';
 import { SLUG } from '../../backend/shared/lib/brand';
 import {
   channelHead,
@@ -774,4 +773,84 @@ extended('hubSpawnSpec closes inherited fds >= 3 in a real child process on Linu
     closeSync(fdB);
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('HubHost.request over stdioChild uses direct mux stream with zero MessageChannel pair() allocations', async () => {
+  const toChild = new PassThrough();
+  const fromChild = new PassThrough();
+  const stderr = new PassThrough();
+  const ee = new EventEmitter();
+  const proc = Object.assign(ee, {
+    pid: 4242,
+    stdin: toChild,
+    stdout: fromChild,
+    stderr,
+    exitCode: null as number | null,
+    signalCode: null as NodeJS.Signals | null,
+    kill() {
+      this.exitCode = 0;
+      ee.emit('close', 0, null);
+      return true;
+    },
+  }) as unknown as ChildProcess;
+
+  const childMux = muxChild(toChild, fromChild);
+  childMux.on('message', (e) => {
+    const m = e.data as ToHub;
+    if (m.t === 'start') {
+      childMux.postMessage({ t: 'ready' });
+    } else if (m.t === 'request' && e.ports[0]) {
+      void serveRequest(e.ports[0], m.head, async (req) => {
+        const body = req.body ? await req.arrayBuffer() : new ArrayBuffer(0);
+        return Response.json({ method: req.method, path: new URL(req.url).pathname, bytes: body.byteLength });
+      });
+    } else if (m.t === 'stop') {
+      (proc as unknown as { exitCode: number }).exitCode = 0;
+      proc.emit('close', 0, null);
+    }
+  });
+
+  let pairCalls = 0;
+  const host = new HubHost({
+    spawner: {
+      fork: () => stdioChild(proc, (end) => nodePort(end as NodePort)),
+      pair() {
+        pairCalls++;
+        const { port1, port2 } = new MessageChannel();
+        port1.unref();
+        port2.unref();
+        return [port1, port2];
+      },
+      port: (end) => nodePort(end as NodePort),
+    },
+    start: START,
+    lost: () => assert.fail('lost'),
+  });
+
+  await host.start();
+
+  const getRes = await host.fetch('/api/machines');
+  assert.equal(getRes.status, 200);
+  assert.deepEqual(await getRes.json(), { method: 'GET', path: '/api/machines', bytes: 0 });
+
+  const payload = new Uint8Array(256 << 10).fill(0x5a);
+  const uploadStream = new ReadableStream<Uint8Array>({
+    start(c) {
+      c.enqueue(payload);
+      c.close();
+    },
+  });
+  const postRes = await host.request(
+    new Request(`${APP_ORIGIN}/api/m/local/upload?name=test.bin`, {
+      method: 'POST',
+      body: uploadStream,
+      ...({ duplex: 'half' } as object),
+    }),
+    APP_ORIGIN,
+  );
+  assert.equal(postRes.status, 200);
+  assert.deepEqual(await postRes.json(), { method: 'POST', path: '/api/m/local/upload', bytes: payload.byteLength });
+  assert.equal(pairCalls, 0, 'HubHost.request over stdioChild must not allocate any MessageChannel pair');
+
+  await host.stop();
 });

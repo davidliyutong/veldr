@@ -28,7 +28,7 @@ import {
   type DesktopControlChannel,
   type DesktopRpcEvent,
   type DesktopRpcResponse,
-} from '#hosts/desktop/bridge.ts';
+} from '#hosts/desktop/control.ts';
 
 function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);

@@ -17,7 +17,7 @@ import {
 import { spawn } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
-import { electronPort, type ElectronPort } from '../../../backend/hosts/desktop/bridge';
+import { electronPort, type ElectronPort } from '../../../backend/kernel/hublink/bridge';
 import { NAME, SLUG } from '../../../backend/shared/lib/brand';
 import type { OpenedFolders } from '../../../web/src/host/contract';
 import { BrowserCdpController } from '../browserCdp';

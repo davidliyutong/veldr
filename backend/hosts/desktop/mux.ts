@@ -1,23 +1,23 @@
 // Multiplexes the desktop bridge's control messages (ToHub, FromHub) and
-// virtual Ports over a pair of byte streams (the spawned Stage 1 Bun hub
-// executable's stdin and stdout), backed by hublink L0 (`stdio`) and L1
-// (`Multiplexer`) without Noise (PLAN.md §6.2).
+// bridged stream ports over a pair of byte streams (the spawned Stage 1 Bun
+// hub executable's stdin and stdout), backed by hublink L0 (`stdio`), L1
+// (`Multiplexer` without Noise), and the shared `HublinkStreamPort`.
 //
 // Mapping onto hublink L1:
-//   - Session control messages (`start`, `stop`, `ready`, `failed`):
+//   - Session control messages (`start`, `stop`, `ready`, `failed`, `rpc*`):
 //     hublink SESSION_MSG frames (streamId = 0, control lane).
-//   - Virtual Ports (`request`, `channel`):
-//     one hublink MuxStream per Port (`request`: control<->control;
-//     `channel`: control->events), carrying the ToHub open envelope in the
-//     OPEN payload and the VirtualPort subkind in DATA's aux field:
-//       aux = 0 (JSON):  control object (ResponseHead, credit, end, error, abort, open, close, ack, oversize)
-//       aux = 1 (TEXT):  UTF-8 string channel message
-//       aux = 2 (BYTES): raw Uint8Array channel message
-//       aux = 3 (CHUNK): raw Uint8Array HTTP body chunk ({ t: 'chunk', data })
-import { MAX_WIRE_FRAME } from '../../shared/proto/hublink/frame';
+//   - Request and channel streams:
+//     one hublink MuxStream per Port, classified by `classifyHttpStreamKind`
+//     (`upload`/`download` ride the `bulk` lane with `singlePipeBulkBurst = 1`
+//     so control requests and `/ws`/`/api/v1/term` events are never starved),
+//     adapted via `HublinkStreamPort` (`shared/proto/hublink/streamport.ts`).
+import { MAX_MESSAGE, type Port } from '../../shared/proto/hublink/bridgewire';
+import { MAX_WIRE_FRAME, type StreamKind } from '../../shared/proto/hublink/frame';
+import { classifyHttpStreamKind } from '../../shared/proto/hublink/lanes';
 import { Multiplexer, type MuxStream } from '../../shared/proto/hublink/mux';
 import { stdioTransport } from '../../shared/proto/hublink/stdio';
-import { MAX_MESSAGE, TOO_BIG, bytes, type ChannelControl, type Frame, type FromHub, type Port, type ToHub } from './bridge';
+import { HublinkStreamPort } from '../../shared/proto/hublink/streamport';
+import type { FromHub, ToHub } from './control';
 
 /** Hard cap on a single logical message over the desktop stdio bridge.
  * Channel messages above maxMessage (default MAX_MESSAGE = 64 MiB) are rejected
@@ -25,162 +25,10 @@ import { MAX_MESSAGE, TOO_BIG, bytes, type ChannelControl, type Frame, type From
  * message never tears down sibling channels or requests. */
 export const MAX_MUX_FRAME = 128 << 20;
 
-const KIND_JSON = 0;
-const KIND_TEXT = 1;
-const KIND_BYTES = 2;
-const KIND_CHUNK = 3;
-
-const OVERSIZE_JSON = Buffer.from(JSON.stringify({ t: 'oversize' } satisfies ChannelControl), 'utf8');
-
 export interface MuxOptions {
   onDisconnect?: () => void;
   maxMessage?: number;
   maxFrame?: number;
-}
-
-class VirtualPort implements Port {
-  readonly id: number;
-  private readonly role: 'parent' | 'child';
-  private readonly stream: MuxStream;
-  private readonly maxMessage: number;
-  private readonly maxFrame: number;
-  private onMessage?: (data: unknown) => void;
-  private onClose?: () => void;
-  private readonly pending: unknown[] = [];
-  private localClosed = false;
-  private remoteClosed = false;
-  private closeDelivered = false;
-
-  constructor(role: 'parent' | 'child', stream: MuxStream, maxMessage: number, maxFrame: number) {
-    this.id = stream.id;
-    this.role = role;
-    this.stream = stream;
-    this.maxMessage = maxMessage;
-    this.maxFrame = maxFrame;
-
-    stream.onMessage((payload, aux) => this.deliver(aux, payload));
-    stream.onEnd(() => this.remoteClose());
-    stream.onCancel(() => this.remoteClose());
-  }
-
-  post(msg: unknown): void {
-    if (this.localClosed || this.remoteClosed) return;
-    if (typeof msg === 'string') {
-      if (msg.length > this.maxMessage) {
-        this.rejectOversize();
-        return;
-      }
-      const buf = Buffer.from(msg, 'utf8');
-      if (buf.byteLength > this.maxMessage || buf.byteLength > this.maxFrame) {
-        this.rejectOversize();
-        return;
-      }
-      this.stream.trySend(buf, { aux: KIND_TEXT });
-      return;
-    }
-    if (msg instanceof Uint8Array || msg instanceof ArrayBuffer || ArrayBuffer.isView(msg)) {
-      const b = bytes(msg);
-      if (b.byteLength > this.maxMessage || b.byteLength > this.maxFrame) {
-        this.rejectOversize();
-        return;
-      }
-      this.stream.trySend(b, { aux: KIND_BYTES });
-      return;
-    }
-    if (typeof msg === 'object' && msg !== null && (msg as { t?: unknown }).t === 'chunk') {
-      const b = bytes((msg as Frame & { t: 'chunk' }).data);
-      if (b.byteLength > this.maxFrame) {
-        this.close();
-        return;
-      }
-      this.stream.trySend(b, { aux: KIND_CHUNK });
-      return;
-    }
-    const json = Buffer.from(JSON.stringify(msg), 'utf8');
-    if (json.byteLength > this.maxFrame) {
-      this.close();
-      return;
-    }
-    this.stream.trySend(json, { aux: KIND_JSON });
-  }
-
-  private rejectOversize(): void {
-    if (this.role === 'parent') {
-      this.stream.trySend(OVERSIZE_JSON, { aux: KIND_JSON });
-      return;
-    }
-    const closeCtrl = Buffer.from(
-      JSON.stringify({ t: 'close', code: TOO_BIG, reason: 'message too big' } satisfies ChannelControl),
-      'utf8',
-    );
-    this.stream.trySend(closeCtrl, { aux: KIND_JSON });
-    this.close();
-  }
-
-  listen(message: (data: unknown) => void, closed: () => void): void {
-    this.onMessage = message;
-    this.onClose = closed;
-    while (this.pending.length > 0 && !this.localClosed) {
-      const item = this.pending.shift();
-      message(item);
-    }
-    if ((this.remoteClosed || this.localClosed) && !this.closeDelivered) {
-      this.closeDelivered = true;
-      queueMicrotask(closed);
-    }
-  }
-
-  private deliver(kind: number, payload: Uint8Array): void {
-    if (this.localClosed || this.remoteClosed) return;
-    let msg: unknown;
-    switch (kind) {
-      case KIND_TEXT:
-        msg = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8');
-        break;
-      case KIND_BYTES:
-        msg = payload.slice();
-        break;
-      case KIND_CHUNK:
-        msg = { t: 'chunk', data: payload.slice() } satisfies Frame;
-        break;
-      case KIND_JSON:
-        try {
-          msg = JSON.parse(Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8'));
-        } catch {
-          return;
-        }
-        break;
-      default:
-        return;
-    }
-    if (this.onMessage) this.onMessage(msg);
-    else this.pending.push(msg);
-  }
-
-  private remoteClose(): void {
-    if (this.remoteClosed) return;
-    this.remoteClosed = true;
-    if (!this.localClosed) {
-      this.localClosed = true;
-      this.pending.length = 0;
-      this.stream.end();
-    }
-    if (this.onClose && !this.closeDelivered) {
-      this.closeDelivered = true;
-      this.onClose();
-    }
-  }
-
-  close(): void {
-    if (this.localClosed) return;
-    this.localClosed = true;
-    this.pending.length = 0;
-    this.stream.end();
-    if (this.onClose && !this.closeDelivered) {
-      this.closeDelivered = true;
-      queueMicrotask(this.onClose);
-    }
-  }
 }
 
 function makeMux(
@@ -208,6 +56,8 @@ function makeMux(
     maxFrameBytes: MAX_WIRE_FRAME,
     maxMessageBytes: ceiling,
     initialStreamWindow: 4 * 1024 * 1024,
+    bulkStreamWindow: 8 * 1024 * 1024,
+    singlePipeBulkBurst: 1,
     maxStreamRecvBytes: ceiling,
     maxSessionReassemblyBytes: ceiling,
     maxSessionRecvBytes: ceiling * 2,
@@ -216,6 +66,20 @@ function makeMux(
     onClose: notifyDisconnect,
   });
   return { mux, maxMessage, maxFrame };
+}
+
+function streamKindFor(m: ToHub): StreamKind {
+  if (m.t === 'channel') return 'channel';
+  if (m.t === 'request') {
+    let pathname = m.head.url;
+    try {
+      pathname = new URL(m.head.url).pathname;
+    } catch {
+      // fall back to raw string
+    }
+    return classifyHttpStreamKind(m.head.method, pathname);
+  }
+  return 'request';
 }
 
 /** Main process side of the hublink stdio multiplex to the spawned hub binary. */
@@ -246,9 +110,8 @@ export function muxParent(readable: NodeJS.ReadableStream, writable: NodeJS.Writ
         mux.sendSessionMessage(body);
         return undefined;
       }
-      const kind = m.t === 'channel' ? 'channel' : 'request';
-      const stream = mux.openStream({ kind, payload: body });
-      return new VirtualPort('parent', stream, maxMessage, maxFrame);
+      const stream = mux.openStream({ kind: streamKindFor(m), payload: body });
+      return new HublinkStreamPort('client', stream, maxMessage, maxFrame);
     },
     onMessage(fn: (m: FromHub) => void): void {
       listeners.push(fn);
@@ -300,7 +163,7 @@ export function muxChild(
           stream.cancel();
           return;
         }
-        const port = new VirtualPort('child', stream, maxMessage, maxFrame);
+        const port = new HublinkStreamPort('server', stream, maxMessage, maxFrame);
         for (const fn of listeners) fn({ data: m, ports: [port] });
       },
     },

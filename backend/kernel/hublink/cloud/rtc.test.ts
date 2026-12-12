@@ -51,6 +51,7 @@ function fakeHelper() {
         onStateChange: (fn) => void states.add(fn),
         onIceRestart() {},
         onMediaReady() {},
+        onError: () => () => {},
         close(reason = 'closed') {
           if (closed.length > 0) return;
           closed.push(reason);

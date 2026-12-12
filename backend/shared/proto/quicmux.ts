@@ -3,9 +3,9 @@
 //
 // Wire layout on stdin (TS host -> Go helper) and stdout (Go helper -> TS host):
 //   [0..3]  length   : uint32be  (5 + len(body), max body 1 MiB)
-//   [4]     type     : uint8     (0x01=CMD, 0x02=EVENT, 0x03=STREAM_DATA, 0x04=STREAM_FIN, 0x05=STREAM_RESET, 0x06=DATAGRAM)
+//   [4]     type     : uint8     (0x01=CMD, 0x02=EVENT, 0x03=STREAM_DATA, 0x04=STREAM_FIN, 0x05=STREAM_RESET, 0x06=DATAGRAM, 0x07=STREAM_CREDIT)
 //   [5..8]  streamId : uint32be  (0 for CMD/EVENT/DATAGRAM; u32 ID for streams)
-//   [9..]   body     : bytes     (UTF-8 JSON for CMD/EVENT; raw bytes for STREAM_DATA/DATAGRAM)
+//   [9..]   body     : bytes     (UTF-8 JSON for CMD/EVENT; raw bytes for STREAM_DATA/DATAGRAM; u32be grantBytes for STREAM_CREDIT)
 //
 // Node APIs only: runs under both Bun and Electron (Node).
 import { spawn } from 'node:child_process';
@@ -18,6 +18,9 @@ export const QUIC_HEADER_SIZE = 5;
 export const QUIC_FRAME_OVERHEAD = QUIC_LENGTH_PREFIX_SIZE + QUIC_HEADER_SIZE;
 export const QUIC_MAX_FRAME_BODY = 1 << 20; // 1 MiB
 export const QUIC_MAX_WRITE_CHUNK = 64 * 1024; // 64 KiB
+export const QUIC_STREAM_CREDIT_INITIAL = 4 << 20; // 4 MiB per stream
+export const QUIC_STREAM_CREDIT_MIN_CHARGE = 1 << 10; // 1 KiB minimum charge per STREAM_DATA frame
+export const QUIC_STREAM_CREDIT_BATCH = 256 << 10; // 256 KiB batch grant threshold
 
 const DEFAULT_READY_TIMEOUT_MS = 10_000;
 const DEFAULT_LISTEN_TIMEOUT_MS = 10_000;
@@ -25,8 +28,6 @@ const DEFAULT_DIAL_TIMEOUT_MS = 30_000;
 const DEFAULT_OPEN_TIMEOUT_MS = 15_000;
 const DEFAULT_SHUTDOWN_GRACE_MS = 500;
 const DEFAULT_ACCEPT_BACKLOG = 512;
-const DEFAULT_RECV_HIGH_WATER_MARK = 4 << 20; // 4 MiB
-const DEFAULT_RECV_LOW_WATER_MARK = 2 << 20; // 2 MiB
 const EXIT_DRAIN_GRACE_MS = 50;
 const MAX_STDERR_LINE_BYTES = 16 * 1024;
 
@@ -39,6 +40,7 @@ export const QuicFrameType = {
   StreamFin: 0x04,
   StreamReset: 0x05,
   Datagram: 0x06,
+  StreamCredit: 0x07,
 } as const;
 
 export type QuicFrameTypeValue = (typeof QuicFrameType)[keyof typeof QuicFrameType];
@@ -91,7 +93,29 @@ const errQuicReset = (): QuicMuxError => new QuicMuxError('ECONNRESET', 'quic st
 const errQuicStreamClosed = (): QuicMuxError => new QuicMuxError('ESTREAMCLOSED', 'quic stream closed');
 
 export function isValidQuicFrameType(v: number): v is QuicFrameTypeValue {
-  return v >= QuicFrameType.Cmd && v <= QuicFrameType.Datagram;
+  return v >= QuicFrameType.Cmd && v <= QuicFrameType.StreamCredit;
+}
+
+/** Credit charge for one STREAM_DATA frame (0 for empty, at least 1 KiB otherwise). */
+export function quicStreamCreditCharge(byteLength: number): number {
+  if (byteLength <= 0) return 0;
+  return byteLength < QUIC_STREAM_CREDIT_MIN_CHARGE ? QUIC_STREAM_CREDIT_MIN_CHARGE : byteLength;
+}
+
+export function encodeQuicStreamCredit(streamId: number, grantBytes: number): Buffer {
+  if (!Number.isInteger(grantBytes) || grantBytes <= 0 || grantBytes > 0xffffffff) {
+    throw new QuicFramingError('invalid_credit', `invalid quic stream credit grant ${grantBytes}`);
+  }
+  const body = Buffer.allocUnsafe(4);
+  body.writeUInt32BE(grantBytes >>> 0, 0);
+  return encodeQuicFrame({ type: QuicFrameType.StreamCredit, streamId, body });
+}
+
+export function decodeQuicStreamCredit(body: Uint8Array): number | null {
+  if (body.byteLength !== 4) return null;
+  const view = new DataView(body.buffer, body.byteOffset, 4);
+  const grant = view.getUint32(0, false);
+  return grant > 0 ? grant : null;
 }
 
 /** Encodes one binary stdio frame with its 4-byte big-endian length prefix. */
@@ -255,10 +279,10 @@ export interface QuicMuxOptions {
   readonly acceptBacklog?: number;
   /** Maximum stdio frame body size in bytes (default 1 MiB). */
   readonly maxBodyBytes?: number;
-  /** Total buffered incoming stream bytes before pausing helper stdout (default 4 MiB). */
-  readonly recvHighWaterMark?: number;
-  /** Total buffered incoming stream bytes to resume helper stdout (default 2 MiB). */
-  readonly recvLowWaterMark?: number;
+  /** Initial per-stream bidirectional pipe byte credit window (default 4 MiB). */
+  readonly streamCreditWindow?: number;
+  /** Per-stream credit grant batch threshold (default min(256 KiB, max(1 KiB, window / 4))). */
+  readonly streamCreditBatch?: number;
   /** Optional diagnostic callback for helper stderr lines. */
   readonly onStderr?: (line: string) => void;
   /** Optional callback for non-fatal session-level error events after connected. */
@@ -314,8 +338,10 @@ type Phase = 'init' | 'starting' | 'ready' | 'listening' | 'dialing' | 'connecte
 export class QuicStream extends Duplex implements MuxStream {
   readonly id: number;
   private readonly mux: QuicMux;
-  private recvQueue: Buffer[] = [];
-  private recvQueued = 0;
+  private recvQueue: Array<{ buf: Buffer; charge: number }> = [];
+  private pendingRecvCredit = 0;
+  private sendCredit: number;
+  private sendCreditWaiters: Array<() => void> = [];
   private reading = false;
   private localClosed = false;
   private remoteClosed = false;
@@ -327,17 +353,38 @@ export class QuicStream extends Duplex implements MuxStream {
     super({ allowHalfOpen: true, readableHighWaterMark: QUIC_MAX_WRITE_CHUNK });
     this.mux = mux;
     this.id = id;
+    this.sendCredit = mux.streamCreditWindow;
+  }
+
+  private wakeSendCredit(): void {
+    const waiters = this.sendCreditWaiters;
+    if (waiters.length === 0) return;
+    this.sendCreditWaiters = [];
+    for (const w of waiters) w();
   }
 
   private flushRecv(): void {
-    let freed = 0;
+    let consumedCharge = 0;
     while (this.reading && this.recvQueue.length > 0) {
-      const b = this.recvQueue.shift()!;
-      this.recvQueued -= b.length;
-      freed += b.length;
-      this.reading = this.push(b);
+      const item = this.recvQueue.shift()!;
+      consumedCharge += item.charge;
+      this.reading = this.push(item.buf);
     }
-    if (freed > 0) this.mux.releaseRecvBytes(freed);
+    if (consumedCharge > 0) {
+      this.pendingRecvCredit += consumedCharge;
+      if (
+        !this.remoteClosed &&
+        !this.localReset &&
+        !this.remoteReset &&
+        !this.muxClosed &&
+        !this.destroyed &&
+        this.pendingRecvCredit >= this.mux.streamCreditBatch
+      ) {
+        const grant = this.pendingRecvCredit;
+        this.pendingRecvCredit = 0;
+        this.mux.sendStreamCredit(this.id, grant);
+      }
+    }
     if (this.recvQueue.length === 0 && this.reading && (this.remoteClosed || this.muxClosed)) {
       this.reading = false;
       this.push(null);
@@ -356,10 +403,18 @@ export class QuicStream extends Duplex implements MuxStream {
   private async writeAll(chunk: Buffer): Promise<void> {
     if (chunk.length === 0) return;
     for (let off = 0; off < chunk.length; off += QUIC_MAX_WRITE_CHUNK) {
+      const slice = chunk.subarray(off, Math.min(chunk.length, off + QUIC_MAX_WRITE_CHUNK));
+      const charge = quicStreamCreditCharge(slice.length);
+      while (this.sendCredit < charge) {
+        if (this.remoteReset || this.localReset) throw errQuicReset();
+        if (this.localClosed) throw errQuicStreamClosed();
+        if (this.mux.closed || this.muxClosed) throw errQuicClosed();
+        await new Promise<void>((r) => this.sendCreditWaiters.push(r));
+      }
       if (this.remoteReset || this.localReset) throw errQuicReset();
       if (this.localClosed) throw errQuicStreamClosed();
       if (this.mux.closed || this.muxClosed) throw errQuicClosed();
-      const slice = chunk.subarray(off, Math.min(chunk.length, off + QUIC_MAX_WRITE_CHUNK));
+      this.sendCredit -= charge;
       await this.mux.sendStreamData(this.id, slice);
     }
   }
@@ -372,14 +427,13 @@ export class QuicStream extends Duplex implements MuxStream {
     } else {
       this.localClosed = true;
     }
+    this.wakeSendCredit();
     cb();
   }
 
   override _destroy(err: Error | null, cb: (err?: Error | null) => void): void {
-    const freed = this.recvQueued;
     this.recvQueue = [];
-    this.recvQueued = 0;
-    if (freed > 0) this.mux.releaseRecvBytes(freed);
+    this.pendingRecvCredit = 0;
 
     const cleanlyFinished = this.localClosed && this.remoteClosed;
     if (!this.localReset && !this.remoteReset && !this.mux.closed && !this.muxClosed && (err != null || !cleanlyFinished)) {
@@ -387,7 +441,16 @@ export class QuicStream extends Duplex implements MuxStream {
       this.mux.sendControlFrame(QuicFrameType.StreamReset, this.id);
     }
     this.mux.forgetStream(this.id);
+    this.wakeSendCredit();
     cb(err);
+  }
+
+  /** @internal */
+  onRemoteCredit(grantBytes: number): void {
+    if (this.localClosed || this.localReset || this.remoteReset || this.muxClosed || this.destroyed) return;
+    if (grantBytes <= 0) return;
+    this.sendCredit += grantBytes;
+    this.wakeSendCredit();
   }
 
   /** @internal */
@@ -395,9 +458,7 @@ export class QuicStream extends Duplex implements MuxStream {
     if (this.remoteClosed || this.remoteReset || this.muxClosed || this.destroyed) return;
     if (data.byteLength === 0) return;
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-    this.recvQueue.push(buf);
-    this.recvQueued += buf.length;
-    this.mux.accountRecvBytes(buf.length);
+    this.recvQueue.push({ buf, charge: quicStreamCreditCharge(buf.length) });
     this.flushRecv();
   }
 
@@ -413,11 +474,10 @@ export class QuicStream extends Duplex implements MuxStream {
   onRemoteReset(unaccepted: boolean): void {
     if (this.remoteReset || this.destroyed) return;
     this.remoteReset = true;
-    const freed = this.recvQueued;
     this.recvQueue = [];
-    this.recvQueued = 0;
-    if (freed > 0) this.mux.releaseRecvBytes(freed);
+    this.pendingRecvCredit = 0;
     this.mux.forgetStream(this.id);
+    this.wakeSendCredit();
     this.destroy(unaccepted ? undefined : errQuicReset());
   }
 
@@ -425,10 +485,9 @@ export class QuicStream extends Duplex implements MuxStream {
   forceClose(): void {
     if (this.muxClosed) return;
     this.muxClosed = true;
-    const freed = this.recvQueued;
     this.recvQueue = [];
-    this.recvQueued = 0;
-    if (freed > 0) this.mux.releaseRecvBytes(freed);
+    this.pendingRecvCredit = 0;
+    this.wakeSendCredit();
     if (!this.destroyed) this.destroy();
   }
 }
@@ -442,8 +501,8 @@ export class QuicMux implements StreamMux {
   private readonly shutdownGraceMs: number;
   private readonly acceptBacklog: number;
   private readonly maxBodyBytes: number;
-  private readonly recvHighWaterMark: number;
-  private readonly recvLowWaterMark: number;
+  readonly streamCreditWindow: number;
+  readonly streamCreditBatch: number;
   private readonly decoder: QuicFrameDecoder;
 
   private proc: QuicHelperProcess | null = null;
@@ -453,8 +512,6 @@ export class QuicMux implements StreamMux {
   private exited = false;
   private stdoutEnded = false;
   private stdinBlocked = false;
-  private stdoutPaused = false;
-  private totalRecvQueued = 0;
 
   private _localSpkiSha256 = '';
   private _remoteAddr = '';
@@ -495,8 +552,12 @@ export class QuicMux implements StreamMux {
     this.shutdownGraceMs = opts.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
     this.acceptBacklog = opts.acceptBacklog ?? DEFAULT_ACCEPT_BACKLOG;
     this.maxBodyBytes = opts.maxBodyBytes ?? QUIC_MAX_FRAME_BODY;
-    this.recvHighWaterMark = opts.recvHighWaterMark ?? DEFAULT_RECV_HIGH_WATER_MARK;
-    this.recvLowWaterMark = opts.recvLowWaterMark ?? Math.min(DEFAULT_RECV_LOW_WATER_MARK, Math.floor(this.recvHighWaterMark / 2));
+    this.streamCreditWindow = Math.max(QUIC_STREAM_CREDIT_MIN_CHARGE, opts.streamCreditWindow ?? QUIC_STREAM_CREDIT_INITIAL);
+    const defaultBatch = Math.min(
+      QUIC_STREAM_CREDIT_BATCH,
+      Math.max(QUIC_STREAM_CREDIT_MIN_CHARGE, Math.floor(this.streamCreditWindow / 4)),
+    );
+    this.streamCreditBatch = Math.max(QUIC_STREAM_CREDIT_MIN_CHARGE, opts.streamCreditBatch ?? defaultBatch);
     this.decoder = new QuicFrameDecoder(this.maxBodyBytes);
 
     if (opts.process) {
@@ -726,26 +787,14 @@ export class QuicMux implements StreamMux {
   }
 
   /** @internal */
+  sendStreamCredit(streamId: number, grantBytes: number): void {
+    if (this._closed || grantBytes <= 0) return;
+    this.writeRaw(encodeQuicStreamCredit(streamId, grantBytes));
+  }
+
+  /** @internal */
   forgetStream(id: number): void {
     this.streams.delete(id);
-  }
-
-  /** @internal */
-  accountRecvBytes(n: number): void {
-    this.totalRecvQueued += n;
-    if (!this.stdoutPaused && this.totalRecvQueued >= this.recvHighWaterMark && this.proc) {
-      this.stdoutPaused = true;
-      this.proc.stdout.pause();
-    }
-  }
-
-  /** @internal */
-  releaseRecvBytes(n: number): void {
-    this.totalRecvQueued = Math.max(0, this.totalRecvQueued - n);
-    if (this.stdoutPaused && this.totalRecvQueued <= this.recvLowWaterMark && this.proc && !this._closed) {
-      this.stdoutPaused = false;
-      this.proc.stdout.resume();
-    }
   }
 
   private waitStdinDrain(): Promise<void> {
@@ -881,10 +930,6 @@ export class QuicMux implements StreamMux {
         return;
       }
       // Allow any final buffered stdout frames (e.g. error/closed event) to drain before closing.
-      if (this.stdoutPaused) {
-        this.stdoutPaused = false;
-        proc.stdout.resume();
-      }
       this.exitTimer = setTimeout(() => {
         if (!this._closed) {
           this.shutdown(new QuicMuxError('helper_exited', `quic helper exited (${why})`), { sendShutdown: false, killNow: false });
@@ -925,6 +970,15 @@ export class QuicMux implements StreamMux {
           const copy = frame.body;
           for (const fn of [...this.datagramListeners]) fn(copy);
         }
+        break;
+      }
+      case QuicFrameType.StreamCredit: {
+        const grant = decodeQuicStreamCredit(frame.body);
+        if (grant === null) {
+          throw new QuicFramingError('invalid_credit', `invalid STREAM_CREDIT frame for stream ${frame.streamId}`);
+        }
+        const s = this.streams.get(frame.streamId);
+        if (s) s.onRemoteCredit(grant);
         break;
       }
       default:
@@ -1132,7 +1186,6 @@ export class QuicMux implements StreamMux {
     this.streams.clear();
     for (const s of this.acceptQueue) s.forceClose();
     this.acceptQueue = [];
-    this.totalRecvQueued = 0;
 
     this.datagramListeners.clear();
 

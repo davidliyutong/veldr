@@ -1,8 +1,7 @@
-// The bridge between the main process and the hub process
-// (backend/hosts/desktop/bridge.ts), with worker_threads' MessagePorts
-// standing in for Electron's: requests and their bodies, with credit both
-// ways, failures and cancels; channels, with their opening, messages,
-// acks and closes.
+// The unified stream bridge (backend/kernel/hublink/bridge.ts), with
+// worker_threads' MessagePorts standing in for Electron's: requests and their
+// bodies, with credit both ways, failures and cancels; channels, with their
+// opening, messages, acks and closes.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { MessageChannel } from 'node:worker_threads';
@@ -11,16 +10,16 @@ import {
   ACK_BYTES,
   MAX_MESSAGE,
   TOO_BIG,
+  bridgeRequest as request,
   channelClient,
   nodePort,
-  request,
-  serveChannel,
-  serveRequest,
+  serveHublinkChannel as serveChannel,
+  serveHublinkRequest as serveRequest,
   WINDOW,
-  type HubChannel,
+  type Channel as HubChannel,
   type RequestHead,
   type Upgrade,
-} from '../../backend/hosts/desktop/bridge';
+} from '../../backend/kernel/hublink/bridge';
 import { extended } from './extended';
 
 /** A MessageChannel whose ports do not keep the test's process alive. */
@@ -202,7 +201,7 @@ test('a hub that goes away fails what is in flight', async () => {
   const { port1, port2 } = pair();
   const pending = request(nodePort(port1), head(), null);
   port2.close();
-  await assert.rejects(pending, /the hub is gone/);
+  await assert.rejects(pending, /hublink stream closed/);
 });
 
 /** A channel served by behave, and its client. */

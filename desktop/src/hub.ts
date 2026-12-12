@@ -4,32 +4,27 @@
 // on TCP: the main process hands the hub the requests of the app's windows,
 // which it intercepts at the app's origin (protocol.ts), and the channels
 // (WebSockets) it brokers between a frame and the hub, over the binary
-// stdio multiplex (backend/hosts/desktop/mux.ts) and bridge
-// (backend/hosts/desktop/bridge.ts). The client is the desktop app because
-// the main process says so; the verify key of the system's prompts goes to
-// the hub in its start message only.
+// stdio multiplex (backend/hosts/desktop/mux.ts) and unified stream bridge
+// (backend/kernel/hublink/bridge.ts + backend/hosts/desktop/control.ts). The
+// client is the desktop app because the main process says so; the verify key
+// of the system's prompts goes to the hub in its start message only.
 import type { ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { posix, win32 } from 'node:path';
 import { PassThrough } from 'node:stream';
+import type { DesktopRpcEvent, DesktopRpcRequest, DesktopRpcResponse, FromHub, HubStart, ToHub } from '../../backend/hosts/desktop/control';
+import { muxParent } from '../../backend/hosts/desktop/mux';
 import {
+  bridgeRequest,
   channelClient,
   pipePort,
   refuseChannel,
-  request,
   type ChannelClient,
   type ChannelHead,
-  type DesktopRpcEvent,
-  type DesktopRpcRequest,
-  type DesktopRpcResponse,
-  type HubStart,
-  type FromHub,
   type Port,
   type RequestHead,
-  type ToHub,
-} from '../../backend/hosts/desktop/bridge';
-import { muxParent } from '../../backend/hosts/desktop/mux';
+} from '../../backend/kernel/hublink/bridge';
 import { nativeDevFile } from '../../backend/shared/lib/nativefile';
 import { withoutForeignRuntimeVars } from '../../backend/shared/lib/bunenv';
 import { ENV_PREFIX, SLUG } from '../../backend/shared/lib/brand';
@@ -194,6 +189,10 @@ export function resolveRtcBin(opts: ResolveRtcBinOptions = {}): string | undefin
 export interface HubChild {
   readonly pid?: number;
   postMessage(message: ToHub, transfer?: unknown[]): void;
+  /** Opens a request stream directly on the child's stdio mux without a MessageChannel hop. */
+  openRequest?(head: RequestHead): Port;
+  /** Opens a channel stream directly on the child's stdio mux without a MessageChannel hop. */
+  openChannel?(head: ChannelHead): Port;
   on(event: 'message', fn: (message: unknown) => void): unknown;
   on(event: 'exit', fn: (code: number) => void): unknown;
   kill(): boolean;
@@ -243,6 +242,12 @@ export function stdioChild(proc: ChildProcess, portOf: (end: unknown) => Port): 
       return proc.pid;
     },
     stderr,
+    openRequest(head: RequestHead): Port {
+      return mux!.send({ t: 'request', head }, true)!;
+    },
+    openChannel(head: ChannelHead): Port {
+      return mux!.send({ t: 'channel', head }, true)!;
+    },
     postMessage(m: ToHub, transfer: unknown[] = []) {
       if (m.t === 'stop') stopping = true;
       if (m.t === 'request' || m.t === 'channel') {
@@ -548,11 +553,21 @@ export class HubHost {
     if (origin !== undefined) headers.push(['origin', origin]);
     if (!req.headers.has('host')) headers.push(['host', new URL(req.url).host]);
     const head: RequestHead = { method: req.method, url: req.url, headers, body: req.body !== null };
+    if (child.openRequest) {
+      let port: Port | undefined;
+      try {
+        port = child.openRequest(head);
+        return await bridgeRequest(port, head, req.body, req.signal, { closeMessage: 'the hub is gone' });
+      } catch {
+        port?.close();
+        return Response.json({ error: 'unavailable', message: 'the hub went away' }, { status: 502 });
+      }
+    }
     const [ours, theirs] = this.o.spawner.pair();
     const ourPort = this.o.spawner.port(ours);
     try {
       child.postMessage({ t: 'request', head }, [theirs]);
-      return await request(ourPort, head, req.body, req.signal);
+      return await bridgeRequest(ourPort, head, req.body, req.signal, { closeMessage: 'the hub is gone' });
     } catch {
       ourPort.close();
       this.o.spawner.port(theirs).close();

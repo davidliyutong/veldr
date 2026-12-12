@@ -20,6 +20,7 @@ func TestFrameRoundtripAllTypes(t *testing.T) {
 		{Type: TypeStreamReset, StreamID: 43, Body: []byte("reset:1")},
 		{Type: TypeStreamReset, StreamID: 44, Body: nil},
 		{Type: TypeDatagram, StreamID: 0, Body: []byte("video-frame-payload")},
+		{Type: TypeStreamCredit, StreamID: 42, Body: EncodeStreamCredit(256 << 10)},
 	}
 
 	var buf bytes.Buffer
@@ -245,5 +246,47 @@ func TestWriterConcurrentSafety(t *testing.T) {
 	}
 	if count != goroutines*perG {
 		t.Fatalf("read %d frames, want %d", count, goroutines*perG)
+	}
+}
+
+func TestStreamCreditCodecAndCharge(t *testing.T) {
+	if got := StreamCreditCharge(0); got != 0 {
+		t.Fatalf("StreamCreditCharge(0) = %d, want 0", got)
+	}
+	if got := StreamCreditCharge(1); got != StreamCreditMinCharge {
+		t.Fatalf("StreamCreditCharge(1) = %d, want %d", got, StreamCreditMinCharge)
+	}
+	if got := StreamCreditCharge(512); got != StreamCreditMinCharge {
+		t.Fatalf("StreamCreditCharge(512) = %d, want %d", got, StreamCreditMinCharge)
+	}
+	if got := StreamCreditCharge(4096); got != 4096 {
+		t.Fatalf("StreamCreditCharge(4096) = %d, want 4096", got)
+	}
+
+	var buf bytes.Buffer
+	fw := NewWriter(&buf)
+	if err := fw.WriteStreamCredit(9, 262144); err != nil {
+		t.Fatalf("WriteStreamCredit: %v", err)
+	}
+	f, err := ReadFramePooled(&buf)
+	if err != nil {
+		t.Fatalf("ReadFramePooled: %v", err)
+	}
+	if !f.Pooled {
+		t.Fatalf("expected pooled body for 4-byte STREAM_CREDIT frame")
+	}
+	defer PutBodyBuf(f.Body)
+	if f.Type != TypeStreamCredit || f.StreamID != 9 {
+		t.Fatalf("unexpected header: %+v", f)
+	}
+	grant, err := DecodeStreamCredit(f.Body)
+	if err != nil || grant != 262144 {
+		t.Fatalf("DecodeStreamCredit = (%d, %v), want (262144, nil)", grant, err)
+	}
+	if _, err := DecodeStreamCredit([]byte{0, 0, 0, 0}); !errors.Is(err, ErrInvalidCredit) {
+		t.Fatalf("zero grant error = %v, want ErrInvalidCredit", err)
+	}
+	if _, err := DecodeStreamCredit([]byte{1, 2}); !errors.Is(err, ErrInvalidCredit) {
+		t.Fatalf("short grant error = %v, want ErrInvalidCredit", err)
 	}
 }

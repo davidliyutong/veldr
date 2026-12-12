@@ -1,5 +1,5 @@
-// Credit-based body flow control and chunking helpers for HTTP over hublink streams.
-import { MAX_BODY_CHUNK, WINDOW, asBytes, compact } from './wire.ts';
+// Credit-based body flow control and chunking helpers for HTTP over bridged streams.
+import { MAX_BODY_CHUNK, WINDOW, asBytes, compact } from './wire';
 
 export class Credit {
   private n: number;
@@ -35,50 +35,101 @@ export class Credit {
   }
 }
 
+export interface InboundOptions {
+  /** Effective in-flight chunk window (default WINDOW = 8; BULK_WINDOW = 64 for bulk streams). */
+  readonly window?: number;
+  /** Minimum consumed chunks accumulated before sending a credit frame (default 1 for non-bulk, window / 4 for bulk). */
+  readonly creditBatch?: number;
+  /** Invoked when the ReadableStream queue hits highWaterMark (desiredSize <= 0) to apply L1 backpressure. */
+  readonly onPause?: () => void;
+  /** Invoked when pull/cancel/end/fail/discard releases backpressure. */
+  readonly onResume?: () => void;
+}
+
 export class Inbound {
   readonly stream: ReadableStream<Uint8Array>;
   private controller!: ReadableStreamDefaultController<Uint8Array>;
   private received = 0;
   private credited = 0;
   private done = false;
+  private paused = false;
+  private readonly onPause?: () => void;
+  private readonly onResume?: () => void;
 
-  constructor(credit: (n: number) => void, cancel: () => void) {
+  constructor(credit: (n: number) => void, cancel: () => void, opts: InboundOptions = {}) {
+    const win = Math.max(2, opts.window ?? WINDOW);
+    const hwm = Math.max(1, Math.floor(win / 2));
+    const batch = Math.max(1, opts.creditBatch ?? (win > WINDOW ? Math.floor(win / 4) : 1));
+    this.onPause = opts.onPause;
+    this.onResume = opts.onResume;
     this.stream = new ReadableStream<Uint8Array>(
       {
         start: (c) => {
           this.controller = c;
         },
         pull: () => {
-          if (this.received > this.credited && !this.done) {
-            credit(this.received - this.credited);
+          this.resumeIfPaused();
+          const pending = this.received - this.credited;
+          if (!this.done && pending >= batch) {
             this.credited = this.received;
+            credit(pending);
           }
         },
         cancel: () => {
           this.done = true;
+          this.resumeIfPaused();
           cancel();
         },
       },
-      { highWaterMark: WINDOW / 2 },
+      { highWaterMark: hwm },
     );
+  }
+
+  private resumeIfPaused(): void {
+    if (!this.paused) return;
+    this.paused = false;
+    this.onResume?.();
   }
 
   push(data: unknown): void {
     if (this.done) return;
     this.received++;
     this.controller.enqueue(asBytes(data));
+    if (!this.paused && (this.controller.desiredSize ?? 0) <= 0) {
+      this.paused = true;
+      this.onPause?.();
+    }
   }
 
   end(): void {
     if (this.done) return;
     this.done = true;
+    this.resumeIfPaused();
     this.controller.close();
   }
 
   fail(e: Error): void {
     if (this.done) return;
     this.done = true;
+    this.resumeIfPaused();
     this.controller.error(e);
+  }
+
+  /** Releases an unconsumed inbound body (e.g. a handler rejected a POST
+   * without reading req.body) so a paused underlying MuxStream resumes
+   * delivering control/credit frames for the response. */
+  discard(): void {
+    if (this.done) {
+      this.resumeIfPaused();
+      return;
+    }
+    this.done = true;
+    this.resumeIfPaused();
+    try {
+      this.controller.close();
+    } catch {
+      // stream already closed or errored
+    }
   }
 }
 

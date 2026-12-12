@@ -12,6 +12,7 @@ Machines are shared Linux or macOS hosts (amd64, arm64), sometimes with old user
 
 - The hub runs the system's `ssh`, so the user's configuration, agent and keys apply unchanged; an ssh library would not honour them.
 - One ssh session per machine carries every stream over yamux ([architecture](../architecture.md)), avoiding `MaxSessions` and stream-local forwarding. Rejected: ssh's unix-socket forwarding (a session per stream) and an ssh exec per request (a remote process per call, no streaming).
+- yamux keepalive is traffic-aware: any inbound data, window-update or ping frame refreshes liveness, and a ping timeout ends the session only when the link stayed silent. Rejected: requiring a `T_PING` reply within a fixed timeout regardless of inbound traffic, which dropped the machine's whole session and open terminals whenever bulk uploads queued behind TCP on a slow uplink. Bulk file upload/download streams expand their yamux receive windows so high-RTT links are not capped by the default stream window.
 - The machine side is the hub's own executable (`node`, [39](39-nodes.md), [42](42-typescript-backend.md)), because no runtime (Node, Python) is on every machine. Its version is its executable's digest, so hub and node never disagree on the protocol; a node of an earlier release is taken over.
 - The build is downloaded by the machine from the release, else uploaded by the hub, and checked against the release's `SHA256SUMS` before it is renamed into place. A machine that has an older build is reached through it at once while the new one installs behind it, then moves to it ([39](39-nodes.md)).
 - Connecting starts only the node; the terminal core starts with the first subscriber that is not passive, so an unused machine gets no process that outlives the hub.
@@ -19,6 +20,8 @@ Machines are shared Linux or macOS hosts (amd64, arm64), sometimes with old user
 ### QUIC upgrade
 
 A ready ssh session may move to QUIC over UDP (`machines.transport`). The default is `yamux`, which every ssh session has; QUIC, which needs UDP to the host and is the newer of the two, is opted into (`quic`, or `auto`, which tries QUIC and falls back silently), and any failure keeps the session on yamux. QUIC is tried only towards a host ssh reaches directly, never through `ProxyJump` or a `ProxyCommand`. The node listens on an ephemeral UDP port for that one upgrade only, accepts one peer with the pinned key and token, and closes the listener ([SECURITY](../../SECURITY.md)).
+
+The QUIC helper shares one stdio pipe across all streams and datagrams, so flow control across stdio uses bidirectional per-stream byte credit (`STREAM_CREDIT`, with a minimum per-frame charge matching Go's byte-bounded, non-blocking per-stream write queue). Rejected: fixed-slot per-stream channels and pausing the shared `stdout` pipe, under which a slow stream froze sibling streams, datagrams, and `STREAM_RESET` cancellations ([native/quic](../../native/quic/README.md)).
 
 ### ssh login
 

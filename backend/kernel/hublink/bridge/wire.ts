@@ -1,8 +1,12 @@
-// Shared wire constants, frame/head types, validation parsers and byte helpers
-// for the Hublink L1 stream bridge (`backend/kernel/hublink/bridge.ts`).
-import type { BridgeFrame, ChannelControl, ChannelHead, RequestHead } from '#shared/proto/hublink/bridgewire.ts';
-import { MAX_FRAME_PAYLOAD } from '#shared/proto/hublink/frame.ts';
-import type { ChannelOpen } from '../../channel.ts';
+// Shared wire constants, frame/head types, port adapters, validation parsers
+// and byte helpers for the unified stream bridge (`backend/kernel/hublink/bridge.ts`).
+//
+// Zero Node APIs: imported directly by backend, desktop shell, Mobile PWA,
+// web tests, and E2E harnesses.
+import type { BridgeFrame, ChannelControl, ChannelHead, Port, RequestHead } from '../../../shared/proto/hublink/bridgewire';
+import { MAX_FRAME_PAYLOAD } from '../../../shared/proto/hublink/frame';
+import type { MuxStream, OpenStreamOptions } from '../../../shared/proto/hublink/mux';
+import type { Channel, ChannelHandlers, ChannelOpen } from '../../channel';
 
 export {
   ABNORMAL,
@@ -11,6 +15,7 @@ export {
   AUX_CHUNK,
   AUX_JSON,
   AUX_TEXT,
+  BULK_WINDOW,
   CLOSE_WAIT_MS,
   INTERNAL,
   MAX_MESSAGE,
@@ -20,13 +25,21 @@ export {
   type BridgeFrame,
   type ChannelControl,
   type ChannelHead,
+  type Port,
   type Port as StreamPort,
   type RequestHead,
   type ResponseHead,
-} from '#shared/proto/hublink/bridgewire.ts';
+} from '../../../shared/proto/hublink/bridgewire';
+
+export type { Channel, ChannelHandlers, ChannelOpen };
 
 /** Maximum bytes per HTTP body `AUX_CHUNK` frame (<= 64 KiB, fitting in one L1 DATA frame). */
 export const MAX_BODY_CHUNK = MAX_FRAME_PAYLOAD;
+
+/** Minimal L1 stream opener satisfied by both `HublinkSession` and `Multiplexer`. */
+export interface StreamOpener {
+  openStream(opts?: OpenStreamOptions): MuxStream;
+}
 
 export type Upgrade = (open: ChannelOpen, opts?: { compress?: boolean }) => Response;
 
@@ -35,13 +48,95 @@ export interface HublinkChannelClient {
   close(code?: number, reason?: string): void;
 }
 
-export const NULL_BODY = new Set([101, 103, 204, 205, 304]);
-const utf8Encoder = new TextEncoder();
+/** Alias matching desktop shell callers of `channelClient`. */
+export type ChannelClient = HublinkChannelClient;
 
-export function later(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
-  const t = setTimeout(fn, ms);
+export type BridgeStreamErrorCode = 'aborted' | 'hub_error' | 'closed';
+
+/** Structured error thrown by `bridgeRequest` so callers (including Mobile PWA)
+ * can distinguish aborts, remote handler errors, and broken streams. */
+export class BridgeStreamError extends Error {
+  readonly code: BridgeStreamErrorCode;
+
+  constructor(code: BridgeStreamErrorCode, message: string) {
+    super(message);
+    this.name = 'BridgeStreamError';
+    this.code = code;
+  }
+}
+
+/** What the bridge uses of Electron's MessagePortMain. */
+export interface ElectronPort {
+  on(event: 'message', fn: (e: { data: unknown }) => void): unknown;
+  on(event: 'close', fn: () => void): unknown;
+  start(): void;
+  close(): void;
+  postMessage(msg: unknown): void;
+}
+
+/** What the bridge uses of a worker_threads MessagePort. */
+export interface NodePort {
+  on(event: 'message', fn: (data: unknown) => void): unknown;
+  on(event: 'close', fn: () => void): unknown;
+  close(): void;
+  postMessage(msg: unknown): void;
+}
+
+function once(fn: () => void): () => void {
+  let done = false;
+  return () => {
+    if (done) return;
+    done = true;
+    fn();
+  };
+}
+
+export function electronPort(p: ElectronPort): Port {
+  return {
+    post: (m) => p.postMessage(m),
+    listen(message, closed) {
+      p.on('message', (e) => message(e.data));
+      p.on('close', once(closed));
+      p.start();
+    },
+    close: () => p.close(),
+  };
+}
+
+export function nodePort(p: NodePort): Port {
+  return {
+    post: (m) => p.postMessage(m),
+    listen(message, closed) {
+      p.on('message', message);
+      p.on('close', once(closed));
+    },
+    close: () => p.close(),
+  };
+}
+
+/** Bridges two ports end to end (e.g. a frame's MessagePort and a hublink
+ * stream port): messages pass both ways and closing either closes the other. */
+export function pipePort(a: Port, b: Port): void {
+  let done = false;
+  const endBoth = () => {
+    if (done) return;
+    done = true;
+    a.close();
+    b.close();
+  };
+  a.listen((m) => !done && b.post(m), endBoth);
+  b.listen((m) => !done && a.post(m), endBoth);
+}
+
+export const NULL_BODY = new Set([101, 103, 204, 205, 304]);
+export const utf8Encoder = new TextEncoder();
+
+export type Timer = Parameters<typeof clearTimeout>[0];
+
+export function later(fn: () => void, ms: number): Timer {
+  const t: unknown = setTimeout(fn, ms);
   (t as { unref?: () => void }).unref?.();
-  return t;
+  return t as Timer;
 }
 
 export function compact(b: Uint8Array): Uint8Array {

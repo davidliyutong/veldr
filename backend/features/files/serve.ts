@@ -14,6 +14,8 @@ import { AgentError, closeStream } from '#kernel/machines/transport/session.ts';
 
 /** A position in a Range header: digits. */
 const INT = /^\d+$/;
+/** Expanded yamux receive window for bulk file downloads (4 MiB). */
+const BULK_STREAM_WINDOW = 4 << 20;
 
 /** The one range of a Range header within a file of size bytes: its start
  * and length, the end clamped to the file; null for anything else (several
@@ -139,6 +141,7 @@ export async function serveFile(m: Machine, req: Request, st: Stat, download: bo
     t.fail?.(code);
     throw new TransferFail(code === 'unavailable' ? 502 : 404, (e as Error).message, code);
   }
+  conn.stream.growWindow?.(BULK_STREAM_WINDOW);
   return breakableResponse(agentBody(conn, { length }, t), { status, headers: h });
 }
 
@@ -201,5 +204,6 @@ export async function serveFileDirect(
     t.ended?.('complete');
     return new Response(null, { status: 200, headers: h });
   }
+  conn.stream.growWindow?.(BULK_STREAM_WINDOW);
   return breakableResponse(agentBody(conn, { length: st.size }, t), { status: 200, headers: h });
 }

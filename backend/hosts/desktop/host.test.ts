@@ -16,15 +16,16 @@ import {
   ABNORMAL,
   MAX_MESSAGE,
   TOO_BIG,
+  bridgeRequest as request,
   channelClient,
   nodePort,
   pipePort,
-  request,
-  type HubStart,
-  type FromHub,
+  serveHublinkChannel,
+  serveHublinkRequest,
   type Port,
   type RequestHead,
-} from './bridge.ts';
+} from '#kernel/hublink/bridge.ts';
+import type { FromHub, HubStart, ToHub } from './control.ts';
 import { startProblem } from './check.ts';
 import { muxChild, muxParent } from './mux.ts';
 import { serveParent } from './serve.ts';
@@ -284,7 +285,7 @@ describe('requests of the app over stdio mux', () => {
     await waitFor('request reached hub', () => held.entered);
     // Child stdout closes while child stdin / process has not exited yet.
     u.fromChild.end();
-    await expect(inFlight).rejects.toThrow('the hub is gone');
+    await expect(inFlight).rejects.toThrow(/hublink stream closed/);
     expect(parentDisconnected).toBe(1);
     expect(u.parent.closed).toBe(true);
     expect(() => u.fetch('/api/p/probe/who')).toThrow('stdio mux closed');
@@ -416,6 +417,143 @@ describe('channels of the app over stdio mux', () => {
     await waitFor('parent and child openStreams to reach 0', () => u.parent.stats().openStreams === 0 && u.child.stats().openStreams === 0);
     expect(u.parent.stats().openStreams).toBe(0);
     expect(u.child.stats().openStreams).toBe(0);
+  });
+
+  test('continuous bulk upload on stdio mux never starves concurrent /ws and /api/v1/term control frames', async () => {
+    const toChild = new PassThrough();
+    const fromChild = new PassThrough();
+    let releaseUploadGate!: () => void;
+    const uploadGate = new Promise<void>((r) => (releaseUploadGate = r));
+    let uploadStarted!: () => void;
+    const uploadStartedP = new Promise<void>((r) => (uploadStarted = r));
+    let uploadFinished = false;
+
+    const child = muxChild(toChild, fromChild);
+    child.on('message', (e) => {
+      const m = e.data as ToHub;
+      const port = e.ports[0];
+      if (!port) return;
+      if (m.t === 'request') {
+        void serveHublinkRequest(port, m.head, async (req) => {
+          const path = new URL(req.url).pathname;
+          if (path === '/api/m/local/upload') {
+            const reader = req.body!.getReader();
+            let total = 0;
+            let chunks = 0;
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              total += value.byteLength;
+              chunks++;
+              if (chunks === 4) {
+                uploadStarted();
+                await uploadGate;
+              }
+            }
+            uploadFinished = true;
+            return Response.json({ bytes: total });
+          }
+          return Response.json({ ok: true, path });
+        });
+      } else if (m.t === 'channel') {
+        void serveHublinkChannel(port, m.head, async (_req, upgrade) =>
+          upgrade((ch) => ({
+            message(data) {
+              ch.send(data);
+            },
+          })),
+        );
+      }
+    });
+
+    const parent = muxParent(fromChild, toChild);
+    const openChan = (path: string) => {
+      const port = parent.send(
+        {
+          t: 'channel',
+          head: {
+            url: ORIGIN + path,
+            headers: [
+              ['host', `${SLUG}.localhost`],
+              ['origin', ORIGIN],
+              ['upgrade', 'websocket'],
+              ['connection', 'Upgrade'],
+            ],
+          },
+        },
+        true,
+      )!;
+      const got: Array<string | Uint8Array> = [];
+      let opened = false;
+      const client = channelClient(port, {
+        open: () => (opened = true),
+        message: (d) => got.push(d),
+      });
+      return { client, got, opened: () => opened };
+    };
+
+    const ws = openChan('/ws');
+    const term = openChan('/api/v1/term?id=1');
+    await waitFor('ws and term channels open', () => ws.opened() && term.opened());
+
+    const totalChunks = 96; // 6 MiB upload on bulk lane
+    const chunkSize = 64 << 10;
+    let sentChunks = 0;
+    const uploadBody = new ReadableStream<Uint8Array>({
+      pull(c) {
+        if (sentChunks >= totalChunks) {
+          c.close();
+          return;
+        }
+        c.enqueue(new Uint8Array(chunkSize).fill(sentChunks & 0xff));
+        sentChunks++;
+      },
+    });
+    const uploadHead: RequestHead = {
+      method: 'POST',
+      url: `${ORIGIN}/api/m/local/upload?name=big.bin`,
+      headers: [
+        ['host', `${SLUG}.localhost`],
+        ['origin', ORIGIN],
+      ],
+      body: true,
+    };
+    const uploadPort = parent.send({ t: 'request', head: uploadHead }, true)!;
+    const uploadResP = request(uploadPort, uploadHead, uploadBody);
+
+    await uploadStartedP;
+    expect(parent.stats().framesSent.bulk).toBeGreaterThan(0);
+
+    // While bulk upload is actively in flight and backpressured, control HTTP
+    // requests and /ws + /api/v1/term channel round-trips must all complete promptly.
+    for (let i = 0; i < 15; i++) {
+      ws.client.send(`ws-${i}`);
+      term.client.send(`term-${i}`);
+    }
+    await waitFor('ws and term messages echoed during bulk upload', () => ws.got.length === 15 && term.got.length === 15);
+    const ctrlHead: RequestHead = {
+      method: 'GET',
+      url: `${ORIGIN}/api/machines`,
+      headers: [
+        ['host', `${SLUG}.localhost`],
+        ['origin', ORIGIN],
+      ],
+      body: false,
+    };
+    const ctrlRes = await request(parent.send({ t: 'request', head: ctrlHead }, true)!, ctrlHead, null);
+    expect(ctrlRes.status).toBe(200);
+    expect(await ctrlRes.json()).toEqual({ ok: true, path: '/api/machines' });
+    expect(uploadFinished).toBe(false);
+
+    // Release upload gate and verify full 6 MiB completes cleanly.
+    releaseUploadGate();
+    const uploadRes = await uploadResP;
+    expect(uploadRes.status).toBe(200);
+    expect(await uploadRes.json()).toEqual({ bytes: totalChunks * chunkSize });
+
+    ws.client.close();
+    term.client.close();
+    parent.close();
   });
 });
 

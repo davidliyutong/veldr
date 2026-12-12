@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"sync"
 	"time"
@@ -15,12 +16,6 @@ import (
 
 	"native/quic/internal/frame"
 	"native/quic/internal/tlsutil"
-)
-
-const (
-	// streamWriteQueueCap bounds per-stream queued writes so one stalled stream
-	// does not cause unbounded memory growth while keeping independent streams unblocked.
-	streamWriteQueueCap = 64
 )
 
 type sessionState uint8
@@ -47,6 +42,7 @@ type Callbacks struct {
 	OnStreamData   func(streamID uint32, data []byte)
 	OnStreamFin    func(streamID uint32)
 	OnStreamReset  func(streamID uint32, code string)
+	OnStreamCredit func(streamID, grantBytes uint32)
 	OnDatagram     func(data []byte)
 	OnClosed       func(reason string)
 	OnError        func(reqID *uint32, code, message string)
@@ -76,31 +72,94 @@ type DialConfig struct {
 }
 
 type writeOp struct {
-	data []byte
-	fin  bool
+	data   []byte
+	charge uint32
+	pooled bool
+	fin    bool
 }
 
 type muxStream struct {
-	id      uint32
-	qstream *quic.Stream
-	writeCh chan writeOp
-	resetCh chan struct{}
+	id               uint32
+	qstream          *quic.Stream
+	writeNotify      chan struct{}
+	readCreditNotify chan struct{}
+	resetCh          chan struct{}
 
-	mu              sync.Mutex
-	readDone        bool
-	writeDone       bool
-	writeFinQueued  bool
-	localReset      bool
-	remoteResetSent bool
-	resetOnce       sync.Once
+	mu                 sync.Mutex
+	writeQueue         []writeOp
+	writeHead          int
+	writeQueued        uint32
+	writeCap           uint32
+	writeCreditPending uint32
+	writeCreditBatch   uint32
+	readCredit         uint32
+	readDone           bool
+	writeDone          bool
+	writeFinQueued     bool
+	localReset         bool
+	remoteResetSent    bool
+	resetOnce          sync.Once
 }
 
-func newMuxStream(id uint32, qs *quic.Stream) *muxStream {
+func newMuxStream(id uint32, qs *quic.Stream, creditWindow uint32) *muxStream {
+	if creditWindow < frame.StreamCreditMinCharge {
+		creditWindow = frame.StreamCreditInitialBytes
+	}
+	batch := creditWindow / 4
+	if batch > frame.StreamCreditBatchBytes {
+		batch = frame.StreamCreditBatchBytes
+	}
+	if batch < frame.StreamCreditMinCharge {
+		batch = frame.StreamCreditMinCharge
+	}
 	return &muxStream{
-		id:      id,
-		qstream: qs,
-		writeCh: make(chan writeOp, streamWriteQueueCap),
-		resetCh: make(chan struct{}),
+		id:               id,
+		qstream:          qs,
+		writeNotify:      make(chan struct{}, 1),
+		readCreditNotify: make(chan struct{}, 1),
+		resetCh:          make(chan struct{}),
+		writeCap:         creditWindow,
+		writeCreditBatch: batch,
+		readCredit:       creditWindow,
+	}
+}
+
+func (ms *muxStream) notifyWrite() {
+	select {
+	case ms.writeNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (ms *muxStream) notifyReadCredit() {
+	select {
+	case ms.readCreditNotify <- struct{}{}:
+	default:
+	}
+}
+
+func (ms *muxStream) clearWriteQueueLocked() []writeOp {
+	if ms.writeHead >= len(ms.writeQueue) {
+		ms.writeQueue = nil
+		ms.writeHead = 0
+		ms.writeQueued = 0
+		return nil
+	}
+	dropped := append([]writeOp(nil), ms.writeQueue[ms.writeHead:]...)
+	for i := ms.writeHead; i < len(ms.writeQueue); i++ {
+		ms.writeQueue[i] = writeOp{}
+	}
+	ms.writeQueue = nil
+	ms.writeHead = 0
+	ms.writeQueued = 0
+	return dropped
+}
+
+func releaseWriteOps(ops []writeOp) {
+	for _, op := range ops {
+		if op.pooled {
+			frame.PutBodyBuf(op.data)
+		}
 	}
 }
 
@@ -578,6 +637,10 @@ func (s *Session) watchConnCloseLoop(conn *quic.Conn) {
 
 	s.cancel()
 	for _, ms := range streams {
+		ms.mu.Lock()
+		dropped := ms.clearWriteQueueLocked()
+		ms.mu.Unlock()
+		releaseWriteOps(dropped)
 		ms.signalReset()
 		ms.qstream.CancelRead(StreamErrReset)
 		ms.qstream.CancelWrite(StreamErrReset)
@@ -680,7 +743,7 @@ func (s *Session) registerStream(qs *quic.Stream, initiator string, reqID *uint3
 		return
 	}
 	id := s.allocStreamIDLocked()
-	ms := newMuxStream(id, qs)
+	ms := newMuxStream(id, qs, frame.StreamCreditInitialBytes)
 	s.streams[id] = ms
 	s.ioWG.Add(2) // readerLoop + writerLoop
 	s.mu.Unlock()
@@ -695,30 +758,58 @@ func (s *Session) registerStream(qs *quic.Stream, initiator string, reqID *uint3
 	go s.readerLoop(ms)
 }
 
-// WriteStream enqueues raw payload bytes onto the logical stream's independent writer queue.
+// WriteStream enqueues raw payload bytes onto the logical stream's byte-bounded
+// writer queue without blocking. Callers retain ownership of data's backing slice.
 func (s *Session) WriteStream(streamID uint32, data []byte) {
+	s.WriteStreamPooled(streamID, data, false)
+}
+
+// WriteStreamPooled enqueues raw payload bytes onto the logical stream's
+// byte-bounded writer queue without blocking, taking ownership of pooled buffers.
+// Exceeding the stream's byte credit resets only that stream and emits an error
+// instead of blocking the stdio reader loop.
+func (s *Session) WriteStreamPooled(streamID uint32, data []byte, pooled bool) {
 	if len(data) == 0 {
+		if pooled {
+			frame.PutBodyBuf(data)
+		}
 		return
 	}
 	ms := s.getStream(streamID)
 	if ms == nil {
+		if pooled {
+			frame.PutBodyBuf(data)
+		}
 		return
 	}
+	charge := frame.StreamCreditCharge(len(data))
+
 	ms.mu.Lock()
 	if ms.writeDone || ms.writeFinQueued || ms.localReset {
 		ms.mu.Unlock()
+		if pooled {
+			frame.PutBodyBuf(data)
+		}
 		return
 	}
-	ms.mu.Unlock()
-
-	select {
-	case ms.writeCh <- writeOp{data: data}:
-	case <-ms.resetCh:
-	case <-s.ctx.Done():
+	if uint64(ms.writeQueued)+uint64(charge) > uint64(ms.writeCap) {
+		queued := ms.writeQueued
+		capBytes := ms.writeCap
+		ms.mu.Unlock()
+		if pooled {
+			frame.PutBodyBuf(data)
+		}
+		s.resetStreamOverflow(streamID, queued, charge, capBytes)
+		return
 	}
+	ms.writeQueued += charge
+	ms.writeQueue = append(ms.writeQueue, writeOp{data: data, charge: charge, pooled: pooled})
+	ms.mu.Unlock()
+	ms.notifyWrite()
 }
 
-// FinStream enqueues a half-close FIN after all previously queued data on streamID.
+// FinStream enqueues a half-close FIN after all previously queued data on streamID
+// without blocking the stdio reader loop.
 func (s *Session) FinStream(streamID uint32) {
 	ms := s.getStream(streamID)
 	if ms == nil {
@@ -730,16 +821,63 @@ func (s *Session) FinStream(streamID uint32) {
 		return
 	}
 	ms.writeFinQueued = true
+	ms.writeQueue = append(ms.writeQueue, writeOp{fin: true})
 	ms.mu.Unlock()
+	ms.notifyWrite()
+}
 
-	select {
-	case ms.writeCh <- writeOp{fin: true}:
-	case <-ms.resetCh:
-	case <-s.ctx.Done():
+// GrantStreamCredit adds incremental host receive credit to streamID, waking
+// readerLoop if it was paused waiting for per-stream credit.
+func (s *Session) GrantStreamCredit(streamID, grantBytes uint32) {
+	if grantBytes == 0 {
+		return
+	}
+	ms := s.getStream(streamID)
+	if ms == nil {
+		return
+	}
+	ms.mu.Lock()
+	if ms.readDone || ms.localReset {
+		ms.mu.Unlock()
+		return
+	}
+	next := uint64(ms.readCredit) + uint64(grantBytes)
+	if next > math.MaxUint32 {
+		next = math.MaxUint32
+	}
+	ms.readCredit = uint32(next)
+	ms.mu.Unlock()
+	ms.notifyReadCredit()
+}
+
+func (s *Session) resetStreamOverflow(streamID, queued, charge, capBytes uint32) {
+	s.mu.Lock()
+	ms := s.streams[streamID]
+	delete(s.streams, streamID)
+	s.mu.Unlock()
+	if ms != nil {
+		ms.mu.Lock()
+		ms.localReset = true
+		ms.readDone = true
+		ms.writeDone = true
+		dropped := ms.clearWriteQueueLocked()
+		ms.mu.Unlock()
+		releaseWriteOps(dropped)
+
+		ms.signalReset()
+		ms.qstream.CancelRead(StreamErrReset)
+		ms.qstream.CancelWrite(StreamErrReset)
+	}
+	if !s.isClosed() {
+		if s.cb.OnStreamReset != nil {
+			s.cb.OnStreamReset(streamID, "credit_overflow")
+		}
+		s.emitError(nil, "stream_credit_overflow",
+			fmt.Sprintf("stream %d exceeded pipe write credit (%d + %d > %d)", streamID, queued, charge, capBytes))
 	}
 }
 
-// ResetStream aborts both directions of streamID immediately.
+// ResetStream aborts both directions of streamID immediately without blocking.
 func (s *Session) ResetStream(streamID uint32) {
 	s.mu.Lock()
 	ms := s.streams[streamID]
@@ -753,7 +891,9 @@ func (s *Session) ResetStream(streamID uint32) {
 	ms.localReset = true
 	ms.readDone = true
 	ms.writeDone = true
+	dropped := ms.clearWriteQueueLocked()
 	ms.mu.Unlock()
+	releaseWriteOps(dropped)
 
 	ms.signalReset()
 	ms.qstream.CancelRead(StreamErrReset)
@@ -775,39 +915,131 @@ func (s *Session) SendDatagram(data []byte) {
 	}
 }
 
+func (s *Session) popWriteOp(ms *muxStream) (writeOp, bool) {
+	for {
+		ms.mu.Lock()
+		if ms.localReset || ms.writeDone {
+			dropped := ms.clearWriteQueueLocked()
+			ms.mu.Unlock()
+			releaseWriteOps(dropped)
+			return writeOp{}, false
+		}
+		if ms.writeHead < len(ms.writeQueue) {
+			op := ms.writeQueue[ms.writeHead]
+			ms.writeQueue[ms.writeHead] = writeOp{}
+			ms.writeHead++
+			if ms.writeHead == len(ms.writeQueue) {
+				ms.writeQueue = ms.writeQueue[:0]
+				ms.writeHead = 0
+			} else if ms.writeHead >= 32 && ms.writeHead*2 >= len(ms.writeQueue) {
+				remaining := copy(ms.writeQueue, ms.writeQueue[ms.writeHead:])
+				for i := remaining; i < len(ms.writeQueue); i++ {
+					ms.writeQueue[i] = writeOp{}
+				}
+				ms.writeQueue = ms.writeQueue[:remaining]
+				ms.writeHead = 0
+			}
+			ms.mu.Unlock()
+			return op, true
+		}
+		ms.mu.Unlock()
+
+		select {
+		case <-ms.writeNotify:
+		case <-ms.resetCh:
+			return writeOp{}, false
+		case <-s.ctx.Done():
+			return writeOp{}, false
+		}
+	}
+}
+
 func (s *Session) writerLoop(ms *muxStream) {
 	defer s.ioWG.Done()
 
 	for {
-		select {
-		case <-ms.resetCh:
+		op, ok := s.popWriteOp(ms)
+		if !ok {
 			s.markStreamWriteDone(ms)
 			return
-		case <-s.ctx.Done():
+		}
+		if op.fin {
+			_ = ms.qstream.Close()
 			s.markStreamWriteDone(ms)
 			return
-		case op := <-ms.writeCh:
-			if op.fin {
-				_ = ms.qstream.Close()
-				s.markStreamWriteDone(ms)
-				return
+		}
+		if len(op.data) == 0 {
+			if op.pooled {
+				frame.PutBodyBuf(op.data)
 			}
-			if len(op.data) == 0 {
-				continue
-			}
-			if _, err := ms.qstream.Write(op.data); err != nil {
-				var se *quic.StreamError
-				if errors.As(err, &se) && se.Remote && !s.isClosed() {
-					if ms.claimRemoteResetEmit() && s.cb.OnStreamReset != nil {
-						s.cb.OnStreamReset(ms.id, fmt.Sprintf("reset:%d", se.ErrorCode))
-					}
-					ms.qstream.CancelRead(StreamErrReset)
-					ms.signalReset()
-					s.removeStream(ms.id)
+			continue
+		}
+		_, err := ms.qstream.Write(op.data)
+		if op.pooled {
+			frame.PutBodyBuf(op.data)
+		}
+		if err != nil {
+			ms.mu.Lock()
+			dropped := ms.clearWriteQueueLocked()
+			ms.mu.Unlock()
+			releaseWriteOps(dropped)
+
+			var se *quic.StreamError
+			if errors.As(err, &se) && se.Remote && !s.isClosed() {
+				if ms.claimRemoteResetEmit() && s.cb.OnStreamReset != nil {
+					s.cb.OnStreamReset(ms.id, fmt.Sprintf("reset:%d", se.ErrorCode))
 				}
-				s.markStreamWriteDone(ms)
-				return
+				ms.qstream.CancelRead(StreamErrReset)
+				ms.signalReset()
+				s.removeStream(ms.id)
 			}
+			s.markStreamWriteDone(ms)
+			return
+		}
+
+		// Decrement writeQueued ONLY after qstream.Write succeeded and BEFORE
+		// granting STREAM_CREDIT back to the host, so the host can never observe
+		// credit before Go has released the corresponding queue budget.
+		var grant uint32
+		ms.mu.Lock()
+		if op.charge >= ms.writeQueued {
+			ms.writeQueued = 0
+		} else {
+			ms.writeQueued -= op.charge
+		}
+		ms.writeCreditPending += op.charge
+		if !ms.localReset && !ms.writeDone && !ms.writeFinQueued && ms.writeCreditPending >= ms.writeCreditBatch {
+			grant = ms.writeCreditPending
+			ms.writeCreditPending = 0
+		}
+		ms.mu.Unlock()
+
+		if grant > 0 && !s.isClosed() && s.cb.OnStreamCredit != nil {
+			s.cb.OnStreamCredit(ms.id, grant)
+		}
+	}
+}
+
+func (s *Session) waitReadCredit(ms *muxStream) uint32 {
+	for {
+		ms.mu.Lock()
+		if ms.localReset || ms.readDone {
+			ms.mu.Unlock()
+			return 0
+		}
+		if ms.readCredit >= frame.StreamCreditMinCharge {
+			avail := ms.readCredit
+			ms.mu.Unlock()
+			return avail
+		}
+		ms.mu.Unlock()
+
+		select {
+		case <-ms.readCreditNotify:
+		case <-ms.resetCh:
+			return 0
+		case <-s.ctx.Done():
+			return 0
 		}
 	}
 }
@@ -817,8 +1049,25 @@ func (s *Session) readerLoop(ms *muxStream) {
 
 	buf := make([]byte, frame.MaxStreamChunk)
 	for {
-		n, err := ms.qstream.Read(buf)
+		avail := s.waitReadCredit(ms)
+		if avail == 0 {
+			s.markStreamReadDone(ms)
+			return
+		}
+		readLen := len(buf)
+		if int(avail) < readLen {
+			readLen = int(avail)
+		}
+		n, err := ms.qstream.Read(buf[:readLen])
 		if n > 0 && !ms.isLocalReset() && !s.isClosed() {
+			charge := frame.StreamCreditCharge(n)
+			ms.mu.Lock()
+			if charge >= ms.readCredit {
+				ms.readCredit = 0
+			} else {
+				ms.readCredit -= charge
+			}
+			ms.mu.Unlock()
 			if s.cb.OnStreamData != nil {
 				s.cb.OnStreamData(ms.id, buf[:n])
 			}
@@ -929,6 +1178,10 @@ func (s *Session) Close(reason string) {
 		_ = conn.CloseWithError(AppErrNormalClose, reason)
 	}
 	for _, ms := range streams {
+		ms.mu.Lock()
+		dropped := ms.clearWriteQueueLocked()
+		ms.mu.Unlock()
+		releaseWriteOps(dropped)
 		ms.signalReset()
 	}
 	if tr != nil {

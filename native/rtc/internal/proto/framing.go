@@ -5,10 +5,10 @@
 // Wire layout of every frame on stdin and stdout:
 //
 //	[0..3]  length : uint32be  (byte length of header + body; 6 <= length <= MaxFramePayload+6)
-//	[4]     type   : uint8     (FrameCmd | FrameEvent | FrameData | FramePause | FrameDrain)
+//	[4]     type   : uint8     (FrameCmd | FrameEvent | FrameData | FramePause | FrameDrain | FrameCredit)
 //	[5]     lane   : uint8     (0=control, 1=events, 2=bulk, 3=media)
 //	[6..9]  sid    : uint32be  (session id; 0 for process-level control frames)
-//	[10..]  body   : []byte    (UTF-8 JSON for Cmd/Event, raw bytes for Data, uint64be for Pause/Drain)
+//	[10..]  body   : []byte    (UTF-8 JSON for Cmd/Event, raw bytes for Data, uint64be for Pause/Drain, uint32be for Credit)
 package proto
 
 import (
@@ -40,17 +40,25 @@ const (
 	// DefaultMaxMessageCap caps reported SCTP maxMessageSize so single L0 messages
 	// always fit comfortably inside stdio framing limits.
 	DefaultMaxMessageCap = 262144
+
+	// StdioBufSize is the bufio reader/writer buffer size (256 KiB) so full 64 KiB+
+	// DataChannel frames never overflow a 64 KiB stdio buffer into double syscalls.
+	StdioBufSize = 256 << 10
+
+	// CreditBodySize is the fixed 4-byte uint32be grant payload for FrameCredit.
+	CreditBodySize = 4
 )
 
 // FrameType identifies the kind of stdio frame.
 type FrameType uint8
 
 const (
-	FrameCmd   FrameType = 0x01
-	FrameEvent FrameType = 0x02
-	FrameData  FrameType = 0x03
-	FramePause FrameType = 0x04
-	FrameDrain FrameType = 0x05
+	FrameCmd    FrameType = 0x01
+	FrameEvent  FrameType = 0x02
+	FrameData   FrameType = 0x03
+	FramePause  FrameType = 0x04
+	FrameDrain  FrameType = 0x05
+	FrameCredit FrameType = 0x06
 )
 
 // LaneID identifies one of the four WebRTC DataChannels.
@@ -111,6 +119,7 @@ var (
 	ErrFrameTooLarge = errors.New("stdio frame exceeds maximum size")
 	ErrUnknownType   = errors.New("unknown stdio frame type")
 	ErrInvalidLane   = errors.New("invalid lane id")
+	ErrInvalidCredit = errors.New("invalid credit body")
 )
 
 // Frame is a single decoded binary stdio frame.
@@ -135,6 +144,7 @@ type Command struct {
 	ICEServers       []ICEServer `json:"iceServers,omitempty"`
 	HighWaterMark    uint64      `json:"highWaterMark,omitempty"`
 	LowWaterMark     uint64      `json:"lowWaterMark,omitempty"`
+	InboundCredit    uint64      `json:"inboundCredit,omitempty"`
 	MaxMessageSize   uint32      `json:"maxMessageSize,omitempty"`
 	MaxMessageCap    uint32      `json:"maxMessageCap,omitempty"`
 	EnableMedia      *bool       `json:"enableMedia,omitempty"`
@@ -195,6 +205,25 @@ func DecodeBackpressureBody(body []byte) (uint64, error) {
 	return binary.BigEndian.Uint64(body), nil
 }
 
+// EncodeCreditBody encodes a uint32 byte credit grant into a 4-byte big-endian slice.
+func EncodeCreditBody(grantBytes uint32) []byte {
+	var buf [CreditBodySize]byte
+	binary.BigEndian.PutUint32(buf[:], grantBytes)
+	return buf[:]
+}
+
+// DecodeCreditBody decodes a 4-byte big-endian positive byte credit grant.
+func DecodeCreditBody(body []byte) (uint32, error) {
+	if len(body) != CreditBodySize {
+		return 0, fmt.Errorf("%w: expected %d bytes, got %d", ErrInvalidCredit, CreditBodySize, len(body))
+	}
+	grant := binary.BigEndian.Uint32(body)
+	if grant == 0 {
+		return 0, fmt.Errorf("%w: grant must be > 0", ErrInvalidCredit)
+	}
+	return grant, nil
+}
+
 // ReadFrame reads a single length-prefixed binary frame from r.
 // Returns io.EOF cleanly when r reaches EOF at a frame boundary.
 func ReadFrame(r io.Reader) (Frame, error) {
@@ -220,13 +249,13 @@ func ReadFrame(r io.Reader) (Frame, error) {
 
 	ft := FrameType(hdr[0])
 	switch ft {
-	case FrameCmd, FrameEvent, FrameData, FramePause, FrameDrain:
+	case FrameCmd, FrameEvent, FrameData, FramePause, FrameDrain, FrameCredit:
 	default:
 		return Frame{}, fmt.Errorf("%w: 0x%02x", ErrUnknownType, hdr[0])
 	}
 
 	lane := LaneID(hdr[1])
-	if (ft == FrameData || ft == FramePause || ft == FrameDrain) && !IsValidLane(lane) {
+	if (ft == FrameData || ft == FramePause || ft == FrameDrain || ft == FrameCredit) && !IsValidLane(lane) {
 		return Frame{}, fmt.Errorf("%w: %d", ErrInvalidLane, lane)
 	}
 
@@ -283,7 +312,7 @@ type FrameWriter struct {
 // NewFrameWriter creates a thread-safe buffered FrameWriter.
 func NewFrameWriter(w io.Writer) *FrameWriter {
 	return &FrameWriter{
-		bw: bufio.NewWriterSize(w, 64*1024),
+		bw: bufio.NewWriterSize(w, StdioBufSize),
 	}
 }
 
@@ -355,6 +384,19 @@ func (fw *FrameWriter) WriteDrain(sid uint32, lane LaneID, buffered uint64) erro
 		Lane: lane,
 		SID:  sid,
 		Body: EncodeBackpressureBody(buffered),
+	})
+}
+
+// WriteCredit writes a per-(sid, lane) byte credit grant frame.
+func (fw *FrameWriter) WriteCredit(sid uint32, lane LaneID, grantBytes uint32) error {
+	if grantBytes == 0 {
+		return nil
+	}
+	return fw.Write(Frame{
+		Type: FrameCredit,
+		Lane: lane,
+		SID:  sid,
+		Body: EncodeCreditBody(grantBytes),
 	})
 }
 

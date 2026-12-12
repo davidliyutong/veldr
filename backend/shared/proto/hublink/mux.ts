@@ -32,6 +32,7 @@ import {
 import { LANE_CLASSES, isSinglePipe, type LaneClass, type Transport } from './transport';
 
 export const DEFAULT_INITIAL_STREAM_WINDOW = 1 * 1024 * 1024; // 1 MiB
+export const DEFAULT_BULK_STREAM_WINDOW = 4 * 1024 * 1024; // 4 MiB
 export const DEFAULT_MAX_STREAM_RECV_BYTES = 16 * 1024 * 1024; // 16 MiB
 export const DEFAULT_MAX_SESSION_RECV_BYTES = 64 * 1024 * 1024; // 64 MiB
 export const DEFAULT_MAX_SESSION_REASSEMBLY_BYTES = 32 * 1024 * 1024; // 32 MiB
@@ -52,6 +53,8 @@ export interface MuxOptions {
   readonly maxMessageBytes?: number;
   /** Initial per-stream receive flow credit window in bytes (default 1 MiB). */
   readonly initialStreamWindow?: number;
+  /** Target per-stream receive flow credit window for bulk receive lanes (default 4 MiB when initialStreamWindow is unset). */
+  readonly bulkStreamWindow?: number;
   /** Maximum per-stream receive buffer + reassembly bytes before overflow (default 16 MiB). */
   readonly maxStreamRecvBytes?: number;
   /** Maximum session-wide receive buffer + reassembly bytes before overflow (default 64 MiB). */
@@ -152,6 +155,7 @@ class MuxStreamImpl implements MuxStream {
   readonly openPayload: Uint8Array;
 
   private readonly mux: Multiplexer;
+  private readonly recvWindow: number;
   private readonly outbound: OutboundItem[] = [];
   private readonly recvQueue: QueuedInbound[] = [];
   private readonly reassemblyChunks: Uint8Array[] = [];
@@ -186,6 +190,7 @@ class MuxStreamImpl implements MuxStream {
     recvLane: LaneClass,
     openPayload: Uint8Array,
     initialWindow: number,
+    recvWindow: number,
     remoteEnded = false,
   ) {
     this.mux = mux;
@@ -194,9 +199,19 @@ class MuxStreamImpl implements MuxStream {
     this.sendLane = sendLane;
     this.recvLane = recvLane;
     this.openPayload = openPayload;
+    this.recvWindow = recvWindow;
     this.advertisedCredit = BigInt(initialWindow);
     this.peerCredit = BigInt(initialWindow);
     this.remoteEnded = remoteEnded;
+  }
+
+  /** Advertises the expanded bulk receive window immediately once the peer already
+   * holds the stream (called on responder accept for bulk-receiving streams). */
+  advertiseExpandedWindow(): void {
+    const target = BigInt(this.recvWindow);
+    if (this.cancelled || this.remoteEnded || target <= this.advertisedCredit) return;
+    this.advertisedCredit = target;
+    this.mux._sendControlFrame(encodeFrame(FrameType.CREDIT, 0, this.id, 0, encodeCreditPayload(target)));
   }
 
   get closed(): boolean {
@@ -428,7 +443,7 @@ class MuxStreamImpl implements MuxStream {
           this.mux.maxMessageBytes,
         );
         if (this.reassemblyBytes <= cap) {
-          const desired = this.consumedBytes + BigInt(Math.min(this.reassemblyBytes + this.mux.initialStreamWindow, cap + 1));
+          const desired = this.consumedBytes + BigInt(Math.min(this.reassemblyBytes + this.recvWindow, cap + 1));
           this.maybeSendCredit(desired);
         }
       }
@@ -466,7 +481,7 @@ class MuxStreamImpl implements MuxStream {
 
     if (!willBuffer && this.messageHandler) {
       this.consumedBytes += BigInt(msg.byteLength);
-      this.maybeSendCredit(this.consumedBytes + BigInt(this.mux.initialStreamWindow));
+      this.maybeSendCredit(this.consumedBytes + BigInt(this.recvWindow));
       this.messageHandler(msg, aux);
     } else {
       this.recvQueue.push({ data: msg, aux });
@@ -483,7 +498,7 @@ class MuxStreamImpl implements MuxStream {
       this.recvBuffered -= item.data.byteLength;
       this.mux._addRecvBytes(-item.data.byteLength);
       this.consumedBytes += BigInt(item.data.byteLength);
-      this.maybeSendCredit(this.consumedBytes + BigInt(this.mux.initialStreamWindow));
+      this.maybeSendCredit(this.consumedBytes + BigInt(this.recvWindow));
       this.messageHandler(item.data, item.aux);
     }
     if (this.remoteEnded && this.recvQueue.length === 0 && !this.endDelivered && !this.cancelled) {
@@ -496,9 +511,9 @@ class MuxStreamImpl implements MuxStream {
   private maybeSendCredit(desired: bigint): void {
     if (this.cancelled || this.remoteEnded) return;
     if (desired <= this.advertisedCredit) return;
-    const threshold = BigInt(Math.max(1, this.mux.initialStreamWindow >>> 1));
+    const threshold = BigInt(Math.max(1, this.recvWindow >>> 1));
     const remaining = this.advertisedCredit - this.receivedBytes;
-    const lowRemain = BigInt(Math.max(1, this.mux.initialStreamWindow >>> 2));
+    const lowRemain = BigInt(Math.max(1, this.recvWindow >>> 2));
     if (desired - this.advertisedCredit >= threshold || remaining <= lowRemain) {
       this.advertisedCredit = desired;
       this.mux._sendControlFrame(encodeFrame(FrameType.CREDIT, 0, this.id, 0, encodeCreditPayload(desired)));
@@ -555,6 +570,7 @@ export class Multiplexer {
   readonly maxPayload: number;
   readonly maxMessageBytes: number;
   readonly initialStreamWindow: number;
+  readonly bulkStreamWindow: number;
   readonly maxStreamRecvBytes: number;
   readonly maxSessionRecvBytes: number;
   readonly maxSessionReassemblyBytes: number;
@@ -621,6 +637,8 @@ export class Multiplexer {
     this.maxPayload = this.maxFrameBytes - FRAME_HEADER_LEN;
     this.maxMessageBytes = opts.maxMessageBytes ?? MAX_MESSAGE_BYTES;
     this.initialStreamWindow = opts.initialStreamWindow ?? DEFAULT_INITIAL_STREAM_WINDOW;
+    this.bulkStreamWindow =
+      opts.bulkStreamWindow ?? (opts.initialStreamWindow !== undefined ? opts.initialStreamWindow : DEFAULT_BULK_STREAM_WINDOW);
     this.maxStreamRecvBytes = opts.maxStreamRecvBytes ?? DEFAULT_MAX_STREAM_RECV_BYTES;
     this.maxSessionRecvBytes = opts.maxSessionRecvBytes ?? DEFAULT_MAX_SESSION_RECV_BYTES;
     this.maxSessionReassemblyBytes = opts.maxSessionReassemblyBytes ?? DEFAULT_MAX_SESSION_REASSEMBLY_BYTES;
@@ -657,6 +675,12 @@ export class Multiplexer {
     };
   }
 
+  private recvWindowFor(recvLane: LaneClass): number {
+    if (recvLane !== 'bulk') return this.initialStreamWindow;
+    const safeBulkCap = Math.max(this.initialStreamWindow, Math.floor(this.maxStreamRecvBytes / 2));
+    return Math.max(this.initialStreamWindow, Math.min(this.bulkStreamWindow, safeBulkCap));
+  }
+
   /** Opens a new outbound stream with fixed direction lanes for kind. */
   openStream(opts: OpenStreamOptions = {}): MuxStream {
     if (this._closed) throw new Error('multiplexer closed');
@@ -673,7 +697,8 @@ export class Multiplexer {
     if (id > 0xfffffffe) throw new Error('stream ID space exhausted');
     this.nextStreamId += 2;
 
-    const stream = new MuxStreamImpl(this, id, kind, lanes.init, lanes.resp, payload, this.initialStreamWindow, false);
+    const recvWindow = this.recvWindowFor(lanes.resp);
+    const stream = new MuxStreamImpl(this, id, kind, lanes.init, lanes.resp, payload, this.initialStreamWindow, recvWindow, false);
     this.streams.set(id, stream);
     stream.enqueueOpen(encodeOpenAux(kind, lanes), payload, opts.fin ?? false);
     return stream;
@@ -1136,8 +1161,12 @@ export class Multiplexer {
     }
     if (id > this.lastAcceptedPeerStreamId) this.lastAcceptedPeerStreamId = id;
     // Responder sends on lanes.resp and receives on lanes.init.
-    const stream = new MuxStreamImpl(this, id, kind, lanes.resp, lanes.init, openPayload, this.initialStreamWindow, fin);
+    const recvWindow = this.recvWindowFor(lanes.init);
+    const stream = new MuxStreamImpl(this, id, kind, lanes.resp, lanes.init, openPayload, this.initialStreamWindow, recvWindow, fin);
     this.streams.set(id, stream);
+    if (!fin && recvWindow > this.initialStreamWindow) {
+      stream.advertiseExpandedWindow();
+    }
     this.onStreamCb?.(stream);
   }
 
