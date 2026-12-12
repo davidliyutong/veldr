@@ -17,6 +17,7 @@ web/.deps/
 TODO.md
 PLAN.md
 FIXME.md
+TODO/
 .codegraph
 
 # What bun build --compile leaves when it is interrupted.
