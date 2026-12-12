@@ -1,10 +1,12 @@
 import { useState, type FormEvent } from 'react';
 import { Navigate, useNavigate } from 'react-router';
-import { ArrowRight, CheckCircle2, Circle, Rocket } from 'lucide-react';
+import { CheckCircle2, Circle, Rocket } from 'lucide-react';
 import { api } from '../api/index.ts';
 import { APP_NAME } from '../brand.ts';
-import { CenteredLayout } from '../components/CenteredLayout.tsx';
-import { Banner, PasswordInput } from '../components/Ui.tsx';
+import { ErrorState } from '../../../../web/src/ui/States.tsx';
+import { ActionButton, Field, FormGrid, PasswordInput, TextInput } from '../components/fields.tsx';
+import { FIRST_PLACE } from '../components/nav.ts';
+import { CenteredLayout } from '../components/Shell.tsx';
 import { useI18n } from '../i18n/index.tsx';
 import { useSession } from '../lib/session.tsx';
 
@@ -24,7 +26,7 @@ export function SetupPage() {
   const [done, setDone] = useState(false);
 
   if (!info.setup_required && !done) {
-    return <Navigate to="/settings" replace />;
+    return <Navigate to={FIRST_PLACE} replace />;
   }
 
   const handleSubmit = async (e: FormEvent) => {
@@ -60,21 +62,20 @@ export function SetupPage() {
   if (done) {
     const steps = [t('setup.step.mfa'), t('setup.step.oidc'), t('setup.step.hubs')];
     return (
-      <CenteredLayout wide icon={<CheckCircle2 size={24} />} title={t('setup.doneTitle')} subtitle={t('setup.doneSubtitle')}>
-        <ol className="step-list">
+      <CenteredLayout wide icon={<CheckCircle2 aria-hidden />} title={t('setup.doneTitle')} subtitle={t('setup.doneSubtitle')}>
+        <ol className="portal-steps">
           {steps.map((step, idx) => (
             <li key={idx}>
-              <Circle size={15} style={{ marginTop: 3, flexShrink: 0 }} />
+              <Circle aria-hidden />
               <span>{step}</span>
             </li>
           ))}
         </ol>
-        <div className="form-stack">
-          <button type="button" className="btn btn-primary btn-full" onClick={() => navigate('/admin/settings')}>
-            <span>{t('setup.goAdmin')}</span>
-            <ArrowRight size={15} />
+        <div className="portal-form">
+          <button type="button" className="primary portal-block-button" onClick={() => navigate('/admin/settings')}>
+            {t('setup.goAdmin')}
           </button>
-          <button type="button" className="btn btn-secondary btn-full" onClick={() => navigate('/settings')}>
+          <button type="button" className="portal-block-button" onClick={() => navigate(FIRST_PLACE)}>
             {t('setup.goSettings')}
           </button>
         </div>
@@ -85,104 +86,82 @@ export function SetupPage() {
   const brandName = info.name || APP_NAME;
 
   return (
-    <CenteredLayout wide icon={<Rocket size={22} />} title={t('setup.title', { name: brandName })} subtitle={t('setup.subtitle')}>
-      <form className="form-stack" onSubmit={handleSubmit}>
-        {error != null && <Banner variant="error" title={errMsg(error)} />}
-
-        <div className="field">
-          <label htmlFor="setup-secret" className="field-label">
-            {t('setup.secret')}
-          </label>
-          <PasswordInput
-            id="setup-secret"
-            name="secret"
-            value={secret}
-            onChange={(e) => setSecret(e.target.value)}
-            required
-            autoFocus
-            autoComplete="off"
-          />
-          <span className="field-hint">{t('setup.secretHint')}</span>
-        </div>
-
-        <div className="field">
-          <label htmlFor="setup-username" className="field-label">
-            {t('common.username')}
-          </label>
-          <input
-            id="setup-username"
-            name="username"
-            className="input"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            required
-            autoComplete="username"
-          />
-        </div>
-
-        <div className="field">
-          <label htmlFor="setup-email" className="field-label">
-            <span>
-              {t('common.email')} <span className="muted small">{t('common.optional')}</span>
-            </span>
-          </label>
-          <input
-            id="setup-email"
-            name="email"
-            type="email"
-            className="input"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            autoComplete="email"
-          />
-        </div>
-
-        <div className="field">
-          <label htmlFor="setup-password" className="field-label">
-            {t('common.password')}
-          </label>
-          <PasswordInput
+    <CenteredLayout wide icon={<Rocket aria-hidden />} title={t('setup.title', { name: brandName })} subtitle={t('setup.subtitle')}>
+      <form className="portal-form" onSubmit={handleSubmit} data-form="setup">
+        {error != null && <ErrorState>{errMsg(error)}</ErrorState>}
+        <FormGrid>
+          <Field id="setup-secret" label={t('setup.secret')} hint={t('setup.secretHint')} span>
+            <PasswordInput
+              id="setup-secret"
+              name="secret"
+              value={secret}
+              onChange={(e) => setSecret(e.target.value)}
+              required
+              autoFocus
+              autoComplete="off"
+            />
+          </Field>
+          <Field id="setup-username" label={t('common.username')}>
+            <TextInput
+              id="setup-username"
+              name="username"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              required
+              autoComplete="username"
+            />
+          </Field>
+          <Field id="setup-email" label={t('common.email')} optional>
+            <TextInput
+              id="setup-email"
+              name="email"
+              type="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              autoComplete="email"
+            />
+          </Field>
+          <Field
             id="setup-password"
-            name="password"
-            value={password}
-            onChange={(e) => {
-              setPassword(e.target.value);
-              if (validation === 'short') setValidation(null);
-            }}
-            required
-            autoComplete="new-password"
-            invalid={validation === 'short'}
-          />
-          {validation === 'short' ? (
-            <span className="field-error">{t('setup.passwordShort')}</span>
-          ) : (
-            <span className="field-hint">{t('setup.passwordShort')}</span>
-          )}
-        </div>
-
-        <div className="field">
-          <label htmlFor="setup-confirm" className="field-label">
-            {t('setup.confirmPassword')}
-          </label>
-          <PasswordInput
+            label={t('common.password')}
+            hint={t('setup.passwordShort')}
+            error={validation === 'short' ? t('setup.passwordShort') : null}
+          >
+            <PasswordInput
+              id="setup-password"
+              name="password"
+              value={password}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                if (validation === 'short') setValidation(null);
+              }}
+              required
+              autoComplete="new-password"
+              invalid={validation === 'short'}
+            />
+          </Field>
+          <Field
             id="setup-confirm"
-            name="confirm"
-            value={confirm}
-            onChange={(e) => {
-              setConfirm(e.target.value);
-              if (validation === 'mismatch') setValidation(null);
-            }}
-            required
-            autoComplete="new-password"
-            invalid={validation === 'mismatch'}
-          />
-          {validation === 'mismatch' && <span className="field-error">{t('setup.passwordMismatch')}</span>}
-        </div>
-
-        <button type="submit" className="btn btn-primary btn-full btn-lg" disabled={busy}>
-          {busy && <span className="spinner spinner-sm" />}
-          <span>{t('setup.submit')}</span>
-        </button>
+            label={t('setup.confirmPassword')}
+            error={validation === 'mismatch' ? t('setup.passwordMismatch') : null}
+          >
+            <PasswordInput
+              id="setup-confirm"
+              name="confirm"
+              value={confirm}
+              onChange={(e) => {
+                setConfirm(e.target.value);
+                if (validation === 'mismatch') setValidation(null);
+              }}
+              required
+              autoComplete="new-password"
+              invalid={validation === 'mismatch'}
+            />
+          </Field>
+        </FormGrid>
+        <ActionButton submit primary busy={busy} className="portal-block-button">
+          {t('setup.submit')}
+        </ActionButton>
       </form>
     </CenteredLayout>
   );

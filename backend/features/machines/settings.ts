@@ -8,8 +8,6 @@ export const DOWNLOAD = 'machines.download';
 export const TRANSPORT = 'machines.transport';
 export const TRANSPORT_MODES = ['auto', 'quic', 'yamux'] as const;
 export type TransportMode = (typeof TRANSPORT_MODES)[number];
-export const TERMINAL_CORE = 'machines.terminalCore';
-export const TERMINAL_CORES = ['auto', 'internal', 'herdr-core'] as const;
 
 export const settings = defineModule({
   sections: [{ id: 'machines', order: 95, domain: 'system' }],
@@ -34,20 +32,6 @@ export const settings = defineModule({
       // The connection's own: the next one uses it.
       effect: 'reconnect',
       advanced: true,
-    }),
-    // Which terminal core a machine starts when none runs (docs/features/21):
-    // auto is the node's own wherever its build has a pty-holder. A core that
-    // runs is kept whatever this says; stopping it ends its terminals.
-    [TERMINAL_CORE]: enumOf(TERMINAL_CORES, {
-      owner: 'backend',
-      default: 'auto',
-      section: 'machines',
-      scope: 'machine',
-      order: 60,
-      effect: 'coreStart',
-      advanced: true,
-      usage:
-        "the terminal core a machine starts when none runs: auto (the node's own, one pty-holder per terminal, where the build carries one), internal, or herdr-core (the external core, kept as a fallback); a running core is kept until it is stopped",
     }),
   },
 });

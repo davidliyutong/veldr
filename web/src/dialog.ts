@@ -3,17 +3,15 @@
 // time; a new request cancels the previous one.
 
 import { create } from 'zustand';
-import { t } from './i18n';
+import { t } from './i18n/kit';
 
 export interface NewWorkspace {
   /** The machine chosen, where the dialog offered a choice (pickMachine). */
   m?: string;
   cwd: string;
   label: string;
-  /** Vault preset ids to link to this workspace (omitted when unset/unchanged). */
-  presets?: string[];
-  /** Vault passphrase when verifyEachAllow requires confirmation to link presets. */
-  passphrase?: string;
+  /** Runs post-save commits registered by active workspace dialog sections. */
+  commitExtensions?(m: string, workspaceId: string): Promise<void>;
 }
 
 export type DialogRequest =
@@ -42,8 +40,8 @@ export type DialogRequest =
        * ones (m first); the folder then starts as this gives it for the
        * machine chosen. */
       pickMachine?: (m: string) => string;
-      /** Set when an existing workspace is edited: its name (and id, to load
-       * linked vault presets). Its directory may then be left empty. */
+      /** Set when an existing workspace is edited: its name (and id, for
+       * plugin workspace dialog sections). Its directory may then be left empty. */
       edit?: { name: string; id?: string };
       resolve(v: NewWorkspace | undefined): void;
     }
@@ -56,6 +54,12 @@ export type DialogRequest =
       name: string;
       /** The new file's path, or undefined when cancelled. */
       resolve(path: string | undefined): void;
+    }
+  | {
+      /** The window's undo history (ui/undoHistory.ts), its entries to
+       * undo; resolves when it closes. */
+      kind: 'undoHistory';
+      resolve(v: undefined): void;
     }
   | {
       kind: 'unsaved';
@@ -158,7 +162,7 @@ export function newWorkspaceDialog(m: string, cwd: string, pickMachine?: (m: str
 }
 
 /** Asks for a workspace's new name, directory (empty: its new terminals
- * start in the focused one's) and optional linked vault presets. */
+ * start in the focused one's) and optional plugin workspace settings. */
 export function editWorkspaceDialog(m: string, cwd: string, name: string, id?: string): Promise<NewWorkspace | undefined> {
   return new Promise((resolve) => show({ kind: 'workspace', m, cwd, edit: id ? { name, id } : { name }, resolve }));
 }
@@ -169,12 +173,15 @@ export function downloadDialog(m: string, dir: string): Promise<undefined> {
   return new Promise((resolve) => show({ kind: 'download', m, dir, resolve }));
 }
 
+/** Shows the window's undo history: what can be undone, and why the rest
+ * cannot; resolves when the dialog closes. */
+export function undoHistoryDialog(): Promise<undefined> {
+  return new Promise((resolve) => show({ kind: 'undoHistory', resolve }));
+}
+
 /** Asks where on machine m a new file goes: a folder (starting at dir) and
  * a name (offering name); resolves with its path, undefined when
  * cancelled. Whether a file is there already is the caller's to ask. */
 export function saveAsDialog(m: string, dir: string, name: string): Promise<string | undefined> {
   return new Promise((resolve) => show({ kind: 'saveAs', m, dir, name, resolve }));
 }
-
-// The typed folders' helpers, shared by every folder control (lib/paths.ts).
-export { completionParts, expandPath, folderProblem, type FolderProblem } from './lib/paths';

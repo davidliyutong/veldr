@@ -36,6 +36,7 @@ import {
   type HubChild,
   type HubSpawner,
 } from './hub';
+import { extended } from './extended';
 import { APP_HOST, APP_ORIGIN } from './origin';
 
 test('development is isolated; packaged mode has its own instance', () => {
@@ -224,7 +225,8 @@ test("a window's request reaches the hub with the origin of the page that made i
   await host.stop();
 });
 
-test('a hub that cannot start fails the start, and is not started again', async () => {
+test('a hub that cannot start fails the start, and is not started again', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const failed = spawner(['failed']);
   const host = new HubHost({ spawner: failed.s, start: START, lost: () => {} });
   await assert.rejects(
@@ -235,30 +237,38 @@ test('a hub that cannot start fails the start, and is not started again', async 
   await host.stop();
   const silent = spawner(['silent']);
   const slow = new HubHost({ spawner: silent.s, start: START, lost: () => {}, startMs: 30 });
-  await assert.rejects(slow.start(), (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubTimeout');
-  await new Promise((r) => setTimeout(r, 20));
+  const starting = slow.start();
+  t.mock.timers.tick(30);
+  await assert.rejects(starting, (e: unknown) => e instanceof DesktopError && e.key === 'desktop.hubTimeout');
+  t.mock.timers.tick(500);
+  await new Promise((r) => setImmediate(r));
   assert.equal(silent.children[0].killed, true);
   assert.equal(silent.children.length, 1);
 });
 
-test('a crash restarts the hub, the requests meanwhile wait for it; crashing on and on gives up', async () => {
+test('a crash restarts the hub, the requests meanwhile wait for it; crashing on and on gives up', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { s, children } = spawner(['ready']);
   let now = 0;
   const lost: DesktopError[] = [];
   const host = new HubHost({ spawner: s, start: START, lost: (e) => lost.push(e), maxRestarts: 2, restartWindowMs: 1000, now: () => now });
   await host.start();
   children[0].exit(9);
-  const res = await host.fetch('/x');
+  const req1 = host.fetch('/x');
+  t.mock.timers.tick(500);
+  const res = await req1;
   assert.equal(res.status, 200);
   assert.equal(children.length, 2);
   assert.deepEqual(children[1].got[0], { t: 'start', start: START });
   children[1].exit(9);
-  await host.fetch('/x');
+  const req2 = host.fetch('/x');
+  t.mock.timers.tick(500);
+  await req2;
   children[2].exit(9);
-  await new Promise((r) => setTimeout(r, 10));
   assert.equal(lost.length, 1);
   assert.equal(lost[0].key, 'desktop.hubLost');
   assert.equal((await host.fetch('/x')).status, 503);
+  await host.stop();
   // Crashes far apart are each restarted.
   const again = spawner(['ready']);
   const lasting = new HubHost({
@@ -273,8 +283,11 @@ test('a crash restarts the hub, the requests meanwhile wait for it; crashing on 
   for (let i = 0; i < 4; i++) {
     now += 2000;
     again.children.at(-1)!.exit(1);
-    assert.equal((await lasting.fetch('/x')).status, 200);
+    const req = lasting.fetch('/x');
+    t.mock.timers.tick(500);
+    assert.equal((await req).status, 200);
   }
+  await lasting.stop();
 });
 
 test('channels: a frame’s end goes to the hub once it serves; the shell’s own', async () => {
@@ -282,10 +295,16 @@ test('channels: a frame’s end goes to the hub once it serves; the shell’s ow
   const host = new HubHost({ spawner: s, start: START, lost: () => {} });
   await host.start();
   const got: unknown[] = [];
-  const ch = host.channel('/ws', { open: () => ch.send('ping'), message: (d) => got.push(d) });
-  await new Promise<void>((r) => {
-    const t = setInterval(() => got.length && (clearInterval(t), r()), 2);
+  let resolveGot!: () => void;
+  const gotMessage = new Promise<void>((r) => (resolveGot = r));
+  const ch = host.channel('/ws', {
+    open: () => ch.send('ping'),
+    message: (d) => {
+      got.push(d);
+      resolveGot();
+    },
   });
+  await gotMessage;
   assert.deepEqual(got, ['ping']);
   const sent = children[0].got.find((m) => m.t === 'channel');
   assert.deepEqual(sent, {
@@ -311,7 +330,8 @@ test('channels: a frame’s end goes to the hub once it serves; the shell’s ow
   port2.close();
 });
 
-test('stop asks the hub to stop; one that stays is killed after the deadline', async () => {
+test('stop asks the hub to stop; one that stays is killed after the deadline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const graceful = spawner(['ready']);
   const a = new HubHost({ spawner: graceful.s, start: START, lost: () => {} });
   await a.start();
@@ -322,7 +342,9 @@ test('stop asks the hub to stop; one that stays is killed after the deadline', a
   const stuck = spawner(['ready'], undefined, 'stay');
   const b = new HubHost({ spawner: stuck.s, start: START, lost: () => assert.fail('a stop is no crash') });
   await b.start();
-  await b.stop(30);
+  const stopping = b.stop(30);
+  t.mock.timers.tick(30);
+  await stopping;
   assert.equal(stuck.children[0].killed, true);
   assert.equal(stuck.children.length, 1);
 });
@@ -348,7 +370,11 @@ test("a frame's channel: of the app's origin, a path of it, WebSocket subprotoco
   for (const id of ['', 'short', 'has space here', 3, 'x'.repeat(65)]) assert.equal(isChannelId(id), false);
 });
 
-test('stdioChild triggers hub recovery when stdout closes while the child process is still alive', async () => {
+test('stdioChild triggers hub recovery when stdout closes while the child process is still alive', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let resolveHangArrived!: () => void;
+  const hangArrived = new Promise<void>((r) => (resolveHangArrived = r));
+
   class FakeProc extends EventEmitter {
     readonly stdin = new PassThrough();
     readonly stdout = new PassThrough();
@@ -366,7 +392,10 @@ test('stdioChild triggers hub recovery when stdout closes while the child proces
         const p = e.ports[0] as Port | undefined;
         if (m.t === 'start') side.postMessage({ t: 'ready' });
         else if (m.t === 'request' && p) {
-          if (m.head.url.endsWith('/hang')) return; // stays in-flight until stdout breaks
+          if (m.head.url.endsWith('/hang')) {
+            resolveHangArrived();
+            return; // stays in-flight until stdout breaks
+          }
           void serveRequest(p, m.head, async () => Response.json({ pid: this.pid }));
         } else if (m.t === 'stop') {
           this.stdout.end();
@@ -409,12 +438,14 @@ test('stdioChild triggers hub recovery when stdout closes while the child proces
   // the hanging request resolves 502 instead of hanging, the orphaned child
   // is killed, and HubHost restarts onto pid 1001.
   const hanging = host.fetch('/hang');
-  await new Promise((r) => setTimeout(r, 10));
+  await hangArrived;
   procs[0]!.stdout.end();
   assert.equal((await hanging).status, 502);
   assert.equal(procs[0]!.killedWith, 'SIGKILL');
 
-  const recovered = await host.fetch('/ok');
+  const recoveredReq = host.fetch('/ok');
+  t.mock.timers.tick(500);
+  const recovered = await recoveredReq;
   assert.equal(recovered.status, 200);
   assert.deepEqual(await recovered.json(), { pid: 1001 });
 
@@ -423,7 +454,8 @@ test('stdioChild triggers hub recovery when stdout closes while the child proces
   assert.equal(procs[1]!.killedWith, undefined);
 });
 
-test('HubHost.restart stops the old child before spawning a new one, skips crash budget, and recovers from failed dev boots', async () => {
+test('HubHost.restart stops the old child before spawning a new one, skips crash budget, and recovers from failed dev boots', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const events: string[] = [];
   let seq = 0;
   let nextBehavior: Behavior = 'ready';
@@ -477,7 +509,9 @@ test('HubHost.restart stops the old child before spawning a new one, skips crash
 
   // A runtime crash AFTER a successful restart still triggers normal crash recovery.
   children.at(-1)!.exit(9);
-  assert.deepEqual(await (await host.fetch('/id')).json(), { id: 7 });
+  const afterCrash = host.fetch('/id');
+  t.mock.timers.tick(500);
+  assert.deepEqual(await (await afterCrash).json(), { id: 7 });
 
   // Calling stop() while restart() is stopping the old child cancels the restart without spawning another child.
   const beforeStopCount = children.length;
@@ -487,7 +521,8 @@ test('HubHost.restart stops the old child before spawning a new one, skips crash
   assert.equal(children.length, beforeStopCount);
 });
 
-test('HubHost.restart cancels a pending crash-backoff retry without forking a duplicate child', async () => {
+test('HubHost.restart cancels a pending crash-backoff retry without forking a duplicate child', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   let seq = 0;
   const children: FakeChild[] = [];
   const s: HubSpawner = {
@@ -514,8 +549,9 @@ test('HubHost.restart cancels a pending crash-backoff retry without forking a du
   children[0].exit(9);
   const waitingReq = host.fetch('/id');
   await host.restart();
-  // Give the cancelled backoff microtask / timer window a chance to misfire if broken.
-  await new Promise((r) => setTimeout(r, 150));
+  // Advance past any cancelled backoff window to prove the old timer never misfires.
+  t.mock.timers.tick(5_000);
+  await new Promise((r) => setImmediate(r));
   assert.equal(children.length, 2, 'only one replacement child should be forked');
   assert.deepEqual(await (await waitingReq).json(), { id: 2 });
   assert.deepEqual(await (await host.fetch('/id')).json(), { id: 2 });
@@ -684,7 +720,7 @@ test('resolveRtcBin checks real regular files on disk and HubHost forwards optio
   }
 });
 
-test('hubSpawnSpec passes through on macOS/Windows and closes inherited fds >= 3 on Linux', async () => {
+test('hubSpawnSpec passes through on macOS/Windows and wraps in bash fd-closer on Linux', () => {
   assert.deepEqual(hubSpawnSpec('/opt/hub-bin', ['desktop', '--flag'], 'darwin'), {
     command: '/opt/hub-bin',
     args: ['desktop', '--flag'],
@@ -703,35 +739,39 @@ test('hubSpawnSpec passes through on macOS/Windows and closes inherited fds >= 3
     hubSpawnSpec('/opt/hub-bin', ['desktop'], 'linux', () => false),
     { command: '/opt/hub-bin', args: ['desktop'] },
   );
+});
 
-  if (process.platform === 'linux') {
-    const dir = mkdtempSync(join(tmpdir(), 'hub-spawn-fds-'));
-    const marker = join(dir, 'leaked-marker');
-    writeFileSync(marker, 'secret');
-    const fdA = openSync(marker, 'r');
-    const fdB = openSync(marker, 'r');
-    try {
-      const probe = 'for f in /proc/self/fd/*; do readlink "$f" 2>/dev/null || :; done; printf "ARG=%s\\n" "$1"';
-      const spec = hubSpawnSpec('/bin/sh', ['-c', probe, 'probe', 'keep $HOME literal'], 'linux');
-      // Pass marker on both a low fd (3) and a high fd (15, beyond dash's 0-9 limit).
-      const stdio: Array<'pipe' | 'ignore' | number> = ['pipe', 'pipe', 'pipe', fdA];
-      while (stdio.length < 15) stdio.push('ignore');
-      stdio.push(fdB);
-      const out = await new Promise<string>((resolve, reject) => {
-        const child = spawn(spec.command, spec.args, { stdio });
-        let stdout = '';
-        let stderr = '';
-        child.stdout?.on('data', (d: Buffer) => (stdout += d.toString('utf8')));
-        child.stderr?.on('data', (d: Buffer) => (stderr += d.toString('utf8')));
-        child.on('error', reject);
-        child.on('close', (code) => (code === 0 ? resolve(stdout) : reject(new Error(`exit ${code}: ${stderr}`))));
-      });
-      assert.ok(!out.includes('leaked-marker'), `child inherited marker fd:\n${out}`);
-      assert.ok(out.includes('ARG=keep $HOME literal'), `argument was mangled:\n${out}`);
-    } finally {
-      closeSync(fdA);
-      closeSync(fdB);
-      rmSync(dir, { recursive: true, force: true });
-    }
+extended('hubSpawnSpec closes inherited fds >= 3 in a real child process on Linux', async (t) => {
+  if (process.platform !== 'linux') {
+    t.skip('Linux only');
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'hub-spawn-fds-'));
+  const marker = join(dir, 'leaked-marker');
+  writeFileSync(marker, 'secret');
+  const fdA = openSync(marker, 'r');
+  const fdB = openSync(marker, 'r');
+  try {
+    const probe = 'for f in /proc/self/fd/*; do readlink "$f" 2>/dev/null || :; done; printf "ARG=%s\\n" "$1"';
+    const spec = hubSpawnSpec('/bin/sh', ['-c', probe, 'probe', 'keep $HOME literal'], 'linux');
+    // Pass marker on both a low fd (3) and a high fd (15, beyond dash's 0-9 limit).
+    const stdio: Array<'pipe' | 'ignore' | number> = ['pipe', 'pipe', 'pipe', fdA];
+    while (stdio.length < 15) stdio.push('ignore');
+    stdio.push(fdB);
+    const out = await new Promise<string>((resolve, reject) => {
+      const child = spawn(spec.command, spec.args, { stdio });
+      let stdout = '';
+      let stderr = '';
+      child.stdout?.on('data', (d: Buffer) => (stdout += d.toString('utf8')));
+      child.stderr?.on('data', (d: Buffer) => (stderr += d.toString('utf8')));
+      child.on('error', reject);
+      child.on('close', (code) => (code === 0 ? resolve(stdout) : reject(new Error(`exit ${code}: ${stderr}`))));
+    });
+    assert.ok(!out.includes('leaked-marker'), `child inherited marker fd:\n${out}`);
+    assert.ok(out.includes('ARG=keep $HOME literal'), `argument was mangled:\n${out}`);
+  } finally {
+    closeSync(fdA);
+    closeSync(fdB);
+    rmSync(dir, { recursive: true, force: true });
   }
 });

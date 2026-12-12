@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import type { Level } from './access/index.ts';
 import { CloseCode, channelPair, type Channel, type ChannelHandlers, type Message } from './channel.ts';
 import { Pages, type Page } from './pages.ts';
-import { memoryAudit, sleep } from './testing.ts';
+import { memoryAudit, waitFor } from './testing.ts';
 
 /** A page connected over a channel pair: what it receives, and send. */
 function connect(pages: Pages, level: Level = 'admin') {
@@ -75,11 +75,11 @@ describe('pages', () => {
     p1.send({ t: 'active', idle: 1000 });
     p2.send({ t: 'active', idle: 5000 });
     p1.send({ t: 'ping', rid: 7 });
-    await sleep(10);
+    await waitFor('pong', () => p1.received.length === 1);
     expect(pages.soundPage()).toBe(p1.page());
     expect(p1.received).toEqual([{ t: 'pong', rid: 7 }]);
     p2.send({ t: 'active', idle: 0 });
-    await sleep(10);
+    await waitFor('soundPage switched', () => pages.soundPage() !== p1.page());
     expect(pages.soundPage()).not.toBe(p1.page());
   });
 
@@ -97,7 +97,7 @@ describe('pages', () => {
     expect(() => pages.on('x', () => {})).toThrow('pages: x is handled already');
     const p = connect(pages, 'view');
     for (const m of ['not json', '[]', '{"t":1}', '{"t":"none"}', '{"t":"bad"}', '{"t":"x","v":1}']) p.send(m);
-    await sleep(10);
+    await waitFor('dispatched', () => got.length === 1);
     expect(got).toEqual([['view', { t: 'x', v: 1 }]]);
     expect(logs).toEqual(['ws: bad: broken']);
   });
@@ -114,14 +114,14 @@ describe('pages', () => {
       return () => void events.push('gone');
     });
     const p = connect(pages);
-    await sleep(10);
+    await waitFor('hello', () => p.received.length === 1);
     expect(p.received).toEqual([{ t: 'hello' }]);
     pages.broadcast({ t: 'all' });
     pages.broadcast({ t: 'none' }, () => false);
-    await sleep(10);
+    await waitFor('broadcast', () => p.received.length === 2);
     expect(p.received).toEqual([{ t: 'hello' }, { t: 'all' }]);
     p.close();
-    await sleep(10);
+    await waitFor('closed', () => pages.size === 0);
     expect(events).toEqual(['open 1', 'gone']);
     expect(pages.size).toBe(0);
     expect(audit.records().map((r) => [r.event, r.remote])).toEqual([

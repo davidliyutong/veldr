@@ -88,6 +88,12 @@ describe('guard', () => {
       ['localhost', 'https://localhost', 403],
       ['[::1]', 'https://[::1]', 403],
       ['evil.example.com', '', 403], // DNS rebinding
+      ['[127.0.0.1]', '', 403], // RFC 3986 brackets apply only to IPv6
+      ['[127.0.0.1]:7780', '', 403],
+      ['::1%', '', 403],
+      ['[::1%evil.com]:8080', '', 403],
+      ['::1%lo0', '', 403],
+      ['::1% foo', '', 403],
       ['127.0.0.1:7780', 'https://evil.example', 403], // cross-site
       ['127.0.0.1:7780', 'null', 403],
       [`${SLUG}.localhost`, 'null', 403, hublink],

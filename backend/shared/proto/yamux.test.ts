@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Duplex } from 'node:stream';
 import { INITIAL_WINDOW, Session, Stream, closeStream } from './yamux.ts';
-import { Reader } from '#shared/lib/streamio.ts';
+import { end, Reader } from '#shared/lib/streamio.ts';
 import { extended } from '#shared/testdata/extended.ts';
 
 // xorshift32: a pattern both ends compute.
@@ -138,16 +138,16 @@ afterAll(() => {
 /** A client session to a TypeScript server over a unix socket. */
 async function pair(serverConfig = {}, clientConfig = {}): Promise<[Session, Session]> {
   const path = join(dir, `s${servers.length}`);
-  let server!: Session;
+  const serverReady = Promise.withResolvers<Session>();
   const srv = createServer((c) => {
-    server = new Session(c, false, serverConfig);
+    serverReady.resolve(new Session(c, false, serverConfig));
   });
   servers.push(srv);
   await new Promise<void>((r) => srv.listen(path, r));
   const c = connect(path);
   await new Promise((r) => c.once('connect', r));
   const client = new Session(c, true, clientConfig);
-  while (!server) await Bun.sleep(1);
+  const server = await serverReady.promise;
   return [client, server];
 }
 
@@ -166,7 +166,7 @@ test('a stream reset just before it is closed fails nothing (its error comes a t
     st.destroy(new Error('stream reset'));
     reader.release();
     closeStream(st);
-    await new Promise((r) => setTimeout(r, 20));
+    await new Promise((r) => setTimeout(r, 0));
   } finally {
     process.off('uncaughtException', onUncaught);
   }
@@ -210,20 +210,25 @@ describe('TypeScript to TypeScript', () => {
 
   // A stream of bulk data (program windows' frames) lets its peer send
   // more than the session's window before it reads.
-  test('a stream grows its window for its peer', async () => {
+  test('a grown window allows a single large write before the peer reads', async () => {
     const [client, server] = await pair();
-    const s = await client.open();
-    s.on('error', () => {});
-    s.write(Buffer.from('hi'));
-    const accepted = await server.accept();
-    accepted.on('error', () => {});
-    (accepted as Stream).growWindow(8 << 20);
-    const sent = await new Promise<boolean>((resolve) => {
-      const t = setTimeout(() => resolve(false), 3000);
-      s.write(Buffer.alloc(3 << 20, 1), () => (clearTimeout(t), resolve(true)));
-    });
-    expect(sent).toBe(true);
-    client.close();
+    try {
+      const s = await client.open();
+      const accepted = await server.accept();
+      accepted.growWindow(8 << 20);
+      await client.ping(); // The window update reaches the client before the write.
+
+      const sent = Buffer.concat([...pattern(3 << 20, 1)]);
+      s.write(sent);
+      await end(s);
+
+      expect((await readAll(accepted)).equals(sent)).toBe(true);
+      expect(client.closed).toBe(false);
+      expect(server.closed).toBe(false);
+    } finally {
+      client.close();
+      server.close();
+    }
   }, 10_000);
 
   // Some 150 MiB of patterns made and digested byte by byte.
@@ -335,7 +340,7 @@ describe('TypeScript to TypeScript', () => {
       });
       conn.emit('data', Buffer.concat([makeFrame(0x1 /* SYN */, 1), makeFrame(0x8 /* RST */, 1)]));
       const st1 = await accepted1;
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 0));
       expect(st1.destroyed).toBe(true);
       expect(streamErrors.map((e) => (e as NodeJS.ErrnoException).code)).toEqual(['ECONNRESET']);
 
@@ -343,7 +348,7 @@ describe('TypeScript to TypeScript', () => {
       const accepted2 = server.accept();
       conn.emit('data', Buffer.concat([makeFrame(0x1 /* SYN */, 3), makeFrame(0x8 /* RST */, 3)]));
       const st2 = await accepted2;
-      await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 0));
       expect(st2.destroyed).toBe(true);
       expect(server.closed).toBe(false);
     } finally {

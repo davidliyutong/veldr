@@ -1,13 +1,35 @@
 // A saved connection's dialog (new or edited): where the server is, who
-// signs in, TLS and read-only. The password is sent once and kept
-// encrypted on the hub; an edited connection keeps it unless one is typed
-// or it is cleared.
-import { useRef, type FormEvent } from 'react';
+// signs in, TLS and read-only. It stays a dialog (the kit's, as a form):
+// it has many fields, and its password is a secret. The password is sent
+// once and kept encrypted on the hub; an edited connection keeps it unless
+// one is typed or it is cleared. A field that must be filled says so under
+// itself once it was left empty, or when Save is pressed with it empty
+// (which then saves nothing and puts the keyboard there).
+import { useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { t } from '../../i18n';
 import { DEFAULT_PORTS, Engine, REMOTE_ENGINES, type RemoteEngine } from './api';
 import { changedFrom, DbDialog, SaveActions, SwitchField } from './Dialog';
-import { Select } from '../../ui';
+import { NumberField, Select, validators } from '../../ui';
 import type { ConnFormState } from './model';
+
+/** The fields that must be filled. */
+type Required = 'name' | 'host';
+const filled = validators.required();
+
+/** A field of the form: its label above, what is wrong with it under. */
+function Field({ label, error, errorId, children }: { label: string; error?: string; errorId: string; children: ReactNode }) {
+  return (
+    <label>
+      <span>{label}</span>
+      {children}
+      {error && (
+        <small id={errorId} className="db-field-error">
+          {error}
+        </small>
+      )}
+    </label>
+  );
+}
 
 export function ConnectionDialog({
   form,
@@ -25,6 +47,28 @@ export function ConnectionDialog({
   const title = t(form.editingId ? 'databases.editConnection' : 'databases.newConnection');
   const set = (patch: Partial<ConnFormState>) => onChange({ ...form, ...patch });
   const start = useRef(form);
+  // What must be filled says so once it was left, or Save was pressed.
+  const [shown, setShown] = useState<Partial<Record<Required, boolean>>>({});
+  const errors: Record<Required, string | undefined> = { name: filled(form.name, {}), host: filled(form.host, {}) };
+  const errorOf = (k: Required) => (shown[k] ? errors[k] : undefined);
+  const fields = useRef<Partial<Record<Required, HTMLInputElement | null>>>({});
+  const submit = (e: FormEvent<HTMLFormElement>) => {
+    const wrong = (['name', 'host'] as const).filter((k) => errors[k]);
+    if (wrong.length) {
+      e.preventDefault();
+      setShown({ name: true, host: true });
+      fields.current[wrong[0]]?.focus();
+      return;
+    }
+    onSubmit(e);
+  };
+  const requiredProps = (k: Required) => ({
+    ref: (el: HTMLInputElement | null) => void (fields.current[k] = el),
+    'aria-required': true,
+    'aria-invalid': errorOf(k) ? true : undefined,
+    'aria-describedby': errorOf(k) ? `db-conn-${k}-error` : undefined,
+    onBlur: () => setShown((s) => ({ ...s, [k]: true })),
+  });
   return (
     <DbDialog
       title={title}
@@ -32,14 +76,19 @@ export function ConnectionDialog({
       formClassName="db-conn-form"
       dirty={changedFrom(start.current, form)}
       onClose={onClose}
-      onSubmit={onSubmit}
+      onSubmit={submit}
     >
       <div className="dialog-body form">
         <div className="db-form-grid">
-          <label>
-            <span>{t('databases.field.name')}</span>
-            <input required autoFocus spellCheck={false} value={form.name} onChange={(e) => set({ name: e.target.value })} />
-          </label>
+          <Field label={t('databases.field.name')} error={errorOf('name')} errorId="db-conn-name-error">
+            <input
+              {...requiredProps('name')}
+              autoFocus
+              spellCheck={false}
+              value={form.name}
+              onChange={(e) => set({ name: e.target.value })}
+            />
+          </Field>
           <label>
             <span>{t('databases.field.engine')}</span>
             <Select<RemoteEngine>
@@ -49,13 +98,27 @@ export function ConnectionDialog({
               onChange={(engine) => set({ engine, port: String(DEFAULT_PORTS[engine]) })}
             />
           </label>
-          <label>
-            <span>{t('databases.field.host')}</span>
-            <input required spellCheck={false} autoCapitalize="off" value={form.host} onChange={(e) => set({ host: e.target.value })} />
-          </label>
+          <Field label={t('databases.field.host')} error={errorOf('host')} errorId="db-conn-host-error">
+            <input
+              {...requiredProps('host')}
+              spellCheck={false}
+              autoCapitalize="off"
+              value={form.host}
+              onChange={(e) => set({ host: e.target.value })}
+            />
+          </Field>
           <label>
             <span>{t('databases.field.port')}</span>
-            <input type="number" min={1} max={65535} value={form.port} onChange={(e) => set({ port: e.target.value })} />
+            {/* Emptied, the engine's own port is used. */}
+            <NumberField
+              aria-label={t('databases.field.port')}
+              value={form.port.trim() ? Number(form.port) : NaN}
+              minValue={1}
+              maxValue={65535}
+              steppers={false}
+              formatOptions={{ useGrouping: false }}
+              onChange={(n) => set({ port: Number.isFinite(n) ? String(n) : '' })}
+            />
           </label>
           <label>
             <span>{t('databases.field.database')}</span>

@@ -188,11 +188,11 @@ function Chip({ icon, label, title, onClick }: { icon: 'image' | 'file'; label: 
     </>
   );
   return onClick ? (
-    <button type="button" className="conv-chip" title={title} onClick={onClick}>
+    <button type="button" className="conv-chip" data-tip={title} onClick={onClick}>
       {body}
     </button>
   ) : (
-    <span className="conv-chip" title={title}>
+    <span className="conv-chip" data-tip={title}>
       {body}
     </span>
   );
@@ -248,7 +248,7 @@ export function Blocks({ blocks, ctx }: { blocks: readonly ContentBlock[]; ctx: 
         return [];
     }
   });
-  return out.length ? <div className="conv-chips">{out}</div> : null;
+  return out.length ? <div className="ui-flow conv-chips">{out}</div> : null;
 }
 
 /** Whether a block's text was cut short on its machine. */

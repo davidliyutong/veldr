@@ -1,6 +1,8 @@
 // What the Git panel and graph do: open the diff and graph panes, and the
 // changes that ask first (discards, deletions, a hard reset) or ask for
-// names.
+// names, each in a quick input (a line with its check, under what asked
+// for it, else at the top of the window): a dialog is for confirmations and
+// forms of many fields (docs/features/31-git.md).
 
 import { actions } from '../../actions';
 import { confirmDialog } from '../../dialog';
@@ -8,12 +10,12 @@ import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { confirmUnsaved } from '../../unsaved';
 import { t, type MessageKey } from '../../i18n';
-import { FileExplorerService, serviceRegistry } from '../platform';
+import { FileOpenerService, serviceRegistry } from '../platform';
 import { attachGitOps, type Stash, type StatusFile } from './api';
-import { badRefName, promptDialog } from './prompt';
+import { badRefName } from './prompt';
 import { runGit } from './state';
 import { requestJump } from './graphJump';
-import { copyWithFeedback } from '../../ui';
+import { copyWithFeedback, quickInput, type PickAnchor } from '../../ui';
 
 export type DiffMode = 'worktree' | 'staged' | 'commit' | 'compare';
 
@@ -28,6 +30,9 @@ export interface DiffView {
   rev2?: string;
   /** The path on the left of a rename. */
   orig?: string;
+  /** The left path of the revisions' rename (commit, compare), kept while
+   * the pane shows the working tree or the index, to come back to. */
+  revOrig?: string;
   /** The parent a commit is shown against (from 1). */
   parent?: number;
   /** Shown untracked: nothing on the left. */
@@ -36,6 +41,22 @@ export interface DiffView {
 
 /** The keys of diff panes with unsaved edits. */
 export const dirtyDiffs = new Set<string>();
+
+/** Parses a diff pane's view fields ({view: {plugin: 'git', kind: 'diff', …}}). */
+export function diffOf(view: Record<string, unknown>): DiffView {
+  const s = (k: string) => (typeof view[k] === 'string' ? (view[k] as string) : undefined);
+  return {
+    repo: s('repo') ?? '',
+    path: s('path') ?? '',
+    mode: (s('mode') as DiffMode) ?? 'worktree',
+    rev: s('rev'),
+    rev2: s('rev2'),
+    orig: s('orig'),
+    revOrig: s('revOrig'),
+    parent: typeof view.parent === 'number' ? view.parent : undefined,
+    untracked: view.untracked === true || undefined,
+  };
+}
 
 export const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1) || p;
 export const join = (root: string, rel: string) => `${root.replace(/\/+$/, '')}/${rel}`;
@@ -58,7 +79,7 @@ export function openDiff(m: string, d: DiffView, from?: string, o: { own?: boole
   const reuse = (v: Record<string, unknown>) =>
     same(v) || (!o.own && (o.beside || (local(d.mode) && local(v.mode))) && !dirtyDiffs.has(`view:${String(v.id)}`));
   // Fields of the other file it showed are dropped.
-  const view = { rev: undefined, rev2: undefined, orig: undefined, parent: undefined, untracked: undefined, ...d };
+  const view = { rev: undefined, rev2: undefined, orig: undefined, revOrig: undefined, parent: undefined, untracked: undefined, ...d };
   return actions.openView(m, { plugin: 'git', kind: 'diff', ...view }, { from, reuse, tab: !o.beside });
 }
 
@@ -69,11 +90,11 @@ export function openGraph(m: string, repo: string, hash?: string) {
   return actions.openView(m, { plugin: 'git', kind: 'graph', repo }, { reuse: (v) => v.repo === repo, tab: true });
 }
 
-/** Opens a file of the working tree in the file explorer's editor. */
+/** Opens a file of the working tree in the file explorer's editor (or preview fallback). */
 export function openFile(m: string, repo: string, path: string) {
   const full = join(repo, path);
-  const explorer = serviceRegistry.get(FileExplorerService);
-  return explorer ? explorer.openEditor(m, full) : actions.openEditor(m, full);
+  const opener = serviceRegistry.peek(FileOpenerService);
+  return opener ? opener.openEditor(m, full) : actions.openPreview(m, full);
 }
 
 /** The diff of a file of the status: of the index (staged) or of the
@@ -146,20 +167,28 @@ export async function discard(m: string, repo: string, files: StatusFile[], o?: 
   return done;
 }
 
-/** A new branch at a commit (HEAD by default), checked out if asked. */
-export async function createBranch(m: string, repo: string, at?: string) {
-  const v = await promptDialog(t('git.branch.create'), t('git.branch.createConfirm'), [
-    { key: 'name', label: t('git.branch.name'), validate: badRefName },
-    { key: 'checkout', label: t('git.branch.checkoutAfter'), check: true, value: 'y' },
-  ]);
-  if (v) await runGit(m, repo, 'branchCreate', { name: String(v.name).trim(), at, checkout: !!v.checkout });
+/** A new branch at a commit (HEAD by default), checked out unless checkout
+ * is false, named in a quick input under anchor. */
+export async function createBranch(m: string, repo: string, at?: string, anchor?: PickAnchor, checkout = true) {
+  const name = await quickInput({
+    title: at ? t('git.quick.branchAt', { commit: short(at) }) : t(checkout ? 'git.quick.branch' : 'git.quick.branchStay'),
+    placeholder: t('git.branch.name'),
+    validate: badRefName,
+    anchor,
+  });
+  if (name) await runGit(m, repo, 'branchCreate', { name: name.trim(), at, checkout });
 }
 
-export async function renameBranch(m: string, repo: string, name: string) {
-  const v = await promptDialog(t('git.branch.rename'), t('git.branch.renameConfirm'), [
-    { key: 'to', label: t('git.branch.name'), value: name, validate: badRefName },
-  ]);
-  if (v && v.to !== name) await runGit(m, repo, 'branchRename', { name, to: String(v.to).trim() });
+/** Renames a branch, its new name in a quick input under anchor. */
+export async function renameBranch(m: string, repo: string, name: string, anchor?: PickAnchor) {
+  const to = await quickInput({
+    title: t('git.quick.rename', { branch: name }),
+    placeholder: t('git.branch.name'),
+    value: name,
+    validate: badRefName,
+    anchor,
+  });
+  if (to && to.trim() !== name) await runGit(m, repo, 'branchRename', { name, to: to.trim() });
 }
 
 export async function deleteBranch(m: string, repo: string, name: string, remote?: string) {
@@ -190,12 +219,25 @@ export async function checkoutRemote(m: string, repo: string, remoteBranch: stri
   return runGit(m, repo, 'branchCreate', { name: local, at: remoteBranch, checkout: true });
 }
 
-export async function createTag(m: string, repo: string, at: string) {
-  const v = await promptDialog(t('git.tag.create'), t('git.tag.createConfirm'), [
-    { key: 'name', label: t('git.tag.name'), validate: badRefName },
-    { key: 'message', label: t('git.tag.message'), multiline: true, placeholder: t('git.tag.messageHint') },
-  ]);
-  if (v) await runGit(m, repo, 'tagCreate', { name: String(v.name).trim(), at, message: String(v.message ?? '') });
+/** A tag at a commit (HEAD when none): its name, then its message (none: a
+ * lightweight tag), each in a quick input. */
+export async function createTag(m: string, repo: string, at?: string, anchor?: PickAnchor) {
+  const name = (
+    await quickInput({
+      title: t('git.quick.tag', { commit: at ? short(at) : 'HEAD' }),
+      placeholder: t('git.tag.name'),
+      validate: badRefName,
+      anchor,
+    })
+  )?.trim();
+  if (!name) return;
+  const message = await quickInput({
+    title: t('git.quick.tagMessage', { tag: name }),
+    placeholder: t('git.tag.messageHint'),
+    optional: true,
+    anchor,
+  });
+  if (message !== undefined) await runGit(m, repo, 'tagCreate', { name, at, message });
 }
 
 export async function deleteTag(m: string, repo: string, name: string) {
@@ -218,12 +260,17 @@ export async function reset(m: string, repo: string, rev: string, mode: 'soft' |
   if (ok) await runGit(m, repo, 'reset', { rev, mode });
 }
 
-export async function stashPush(m: string, repo: string) {
-  const v = await promptDialog(t('git.stash.push'), t('git.stash.pushConfirm'), [
-    { key: 'message', label: t('git.stash.message') },
-    { key: 'includeUntracked', label: t('git.stash.untracked'), check: true, value: 'y' },
-  ]);
-  if (v) await runGit(m, repo, 'stashPush', { message: String(v.message ?? ''), includeUntracked: !!v.includeUntracked });
+/** Stashes the changes (untracked files too, unless untracked is false),
+ * its message (optional) in a quick input. */
+export async function stashPush(m: string, repo: string, o: { untracked?: boolean; anchor?: PickAnchor } = {}) {
+  const untracked = o.untracked ?? true;
+  const message = await quickInput({
+    title: t(untracked ? 'git.quick.stash' : 'git.quick.stashTracked'),
+    placeholder: t('git.stash.message'),
+    optional: true,
+    anchor: o.anchor,
+  });
+  if (message !== undefined) await runGit(m, repo, 'stashPush', { message, includeUntracked: untracked });
 }
 
 /** The stash's actions name the entry with its commit: one pushed or

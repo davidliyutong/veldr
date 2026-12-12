@@ -1,15 +1,22 @@
-// One setting row: its title and state, its description, its control, and
-// what the user needs to know about it (what it requires, when it
-// applies, how to reset it, where else it is set). One control per type in
-// both scopes: a machine shows the value it follows from the user's
-// settings, marked so, until it gets its own (docs/features/13).
+// One setting row (SettingItem): its name and description on the left, its
+// control on the right (a wide one, swatches, a font's preview, a list, on
+// its own line below), and what the user needs to know about it (what it
+// requires, when it applies, where else it is set). A setting changed from
+// its default (a machine's own value, in a machine's scope) shows a dot,
+// and while pointed at a button that puts it back. Its menu (a right
+// click, Shift+F10, a long press, its "⋯"): Reset to Default, Set for One
+// Machine Only…, Copy Setting ID, Copy as JSON, Show in settings.json. One
+// control per type in both scopes: a machine shows the value it follows
+// from the user's settings, said so, until it gets its own; a row that
+// cannot change says why on its control (docs/features/13).
 
 import { Suspense, useEffect, useId, useRef, useState } from 'react';
-import { Ellipsis, Info, Lock, Minus, Plus, TriangleAlert, X } from 'lucide-react';
+import { Copy, Ellipsis, FileJson, Info, Lock, Monitor, RotateCcw, TriangleAlert, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { useAccess } from '../../access';
-import { openMenu, type MenuEntry } from '../../contextMenu';
+import type { MenuEntry } from '../../contextMenu';
 import { hasMessage, t } from '../../i18n';
+import { readFileHead } from '../../lib/files';
 import type { MachineState } from '../../lib/machine';
 import { useLocalOverride } from '../../localOverrides';
 import { notificationPermission, onPermissionChange, requestNotifyPermission } from '../../notify';
@@ -25,15 +32,34 @@ import {
   type SettingState,
   type SettingValue,
 } from '../../settings';
+import { canOpenSettingsFile, hubMachine, lineOfSetting, openSettingsFile } from '../../settingsFile';
 import { useStore } from '../../state/store';
-import { Badge, copyWithFeedback, Segmented, Select, Switch, undoToast } from '../../ui';
-import { Picker } from '../Picker';
+import {
+  Badge,
+  ColorField,
+  copyWithFeedback,
+  disabledTriggerProps,
+  Dropdown,
+  IconButton,
+  NumberField,
+  openMenu,
+  openMenuAt,
+  pick,
+  Segmented,
+  Select,
+  Switch,
+  Tooltip,
+  undoToast,
+  useContextMenuTrigger,
+  type DisabledReason,
+} from '../../ui';
 import { FontPicker, type FontPickerKind } from './FontPicker';
 import {
   desc,
   effectiveValue,
   enumControl,
   formatNumber,
+  machineScoped,
   maybe,
   optionDetail,
   optionLabel,
@@ -44,7 +70,9 @@ import {
   unmet,
   valueLabel,
 } from './helpers';
+import { LANGUAGE_KEY, languageItems } from './language';
 import { useCoreControls } from './pages';
+import { SettingItem } from './SettingItem';
 import { ThemePicker } from './ThemePicker';
 
 /** How long "Saved" stays after a change was saved. */
@@ -56,6 +84,26 @@ const ASKED_MS = 3000;
 /** A description longer than this shows its first sentence, the rest on
  * demand. */
 const LONG_DESCRIPTION = 140;
+
+/** The most of a settings file read to find a setting's line in it. */
+const FILE_HEAD = 1 << 20;
+
+const FONT_KIND: Record<string, FontPickerKind> = {
+  'terminal.fontFamily': 'terminal',
+  'terminal.cjkFontFamily': 'terminal-cjk',
+  'appearance.uiFontFamily': 'ui',
+  'appearance.uiCjkFontFamily': 'ui-cjk',
+};
+
+/** Whether a setting's control needs the row's width (a list, several
+ * lines, a font with its preview, the theme's swatches): drawn below the
+ * text rather than at the row's end. */
+export function wideControl(d: Pick<SettingDef, 'key' | 'type' | 'multiline'>, machine?: boolean): boolean {
+  if (d.type === 'list') return true;
+  if (d.type === 'string' && d.multiline) return true;
+  if (machine) return false;
+  return !!FONT_KIND[d.key] || d.key === 'appearance.colorTheme';
+}
 
 /** One setting in a scope: in the user's, its global value (the default
  * until set); in a machine's, the machine's own value, or the user's value
@@ -118,7 +166,16 @@ export function SettingRow({
   const isAdmin = useAccess((s) => s.capabilities?.canAdmin === true);
   const adminOnly = d.admin === true && !isAdmin;
   const needs = unmet(d.requires, machine?.id);
-  const disabled = viewOnly || locked || adminOnly;
+  // Why it cannot be changed: a flag fixes it, only an administrator may,
+  // the page is view only; and why its control waits (what it requires).
+  const changeReason: DisabledReason | undefined = locked
+    ? { text: t('settings.lockedByFlag', { flag: `--${d.flag ?? d.key}` }) }
+    : adminOnly
+      ? { text: t('settings.adminOnly') }
+      : viewOnly
+        ? 'viewOnly'
+        : undefined;
+  const controlReason: DisabledReason | undefined = changeReason ?? (needs ? { text: requirementText(needs) } : undefined);
   // A panel's button that sets it over in this browser (localOverrides.ts).
   const local = useLocalOverride(d.key, machine ? undefined : value);
   const otherMachines = useStore(
@@ -140,8 +197,9 @@ export function SettingRow({
     setSaving('saved');
     savedTimer.current = setTimeout(() => setSaving(undefined), SAVED_MS);
     onSaved?.(d.key);
-    // The language is read once, when the page starts.
-    if (d.key === 'appearance.language') location.reload();
+    // Read once, when the page starts (the display language): the window
+    // reloads, as the row's foot says.
+    if (d.effect === 'reload') location.reload();
   };
   const save = async (v: SettingValue | undefined) => {
     setError(undefined);
@@ -153,7 +211,7 @@ export function SettingRow({
     if (!err && d.key === 'notifications.system' && v === true) void requestNotifyPermission({ force: true });
   };
   const reset = () => void save(undefined);
-  // Reset asked for (the menu, the row's link): at once, with Undo that
+  // Reset asked for (the row's button, its menu): at once, with Undo that
   // sets the value it had again (docs/features/52-ui-components.md).
   const resetWithUndo = async () => {
     const before = machine ? own : value;
@@ -172,66 +230,146 @@ export function SettingRow({
     const other = useSettings.getState().defs.find((x) => x.key === key);
     useStore.getState().openSettings({ page: other?.section ?? d.section, row: key, ...(machine ? { machine: machine.id } : {}) });
   };
-  const menu = (): MenuEntry[] => [
-    { label: t('settings.reset'), disabled: disabled || !modified, run: () => void resetWithUndo() },
-    'sep',
-    { label: t('settings.copyId'), run: () => void copyWithFeedback(d.key) },
-    { label: t('settings.copyJson'), run: () => void copyWithFeedback(`"${d.key}": ${JSON.stringify(value)}`) },
-  ];
-  const description = desc(d.key);
   const owner = d.owner ?? builtinSettingOwners[d.key];
+  const resetLabel = machine ? t('settings.followUser') : t('settings.resetToDefault');
+  const menu = (): MenuEntry[] => {
+    const s = useStore.getState();
+    // Machines that can have their own value of it.
+    const scoped = machine ? [] : s.order.map((id) => s.machines[id]!).filter((m) => m && machineScoped(d, m));
+    const file = settingsFileOf(owner);
+    const fileName = file.split(/[\\/]/).pop() || 'settings.json';
+    const canOpen = !!file && canOpenSettingsFile(owner ?? 'all');
+    // A disabled item says why (52: every disabled menu item does).
+    const off = (reason: DisabledReason | undefined) => ({ disabled: reason !== undefined, disabledReason: reason });
+    return [
+      {
+        label: resetLabel,
+        icon: <RotateCcw />,
+        ...off(!modified ? { text: t(machine ? 'settings.reason.followsUser' : 'settings.reason.default') } : changeReason),
+        run: () => void resetWithUndo(),
+      },
+      ...(inherited ? [{ label: t('settings.overrideHere'), icon: <Monitor />, ...off(changeReason), run: () => void save(value) }] : []),
+      ...(scoped.length
+        ? [
+            {
+              label: t('settings.forMachine'),
+              icon: <Monitor />,
+              run: () => void forMachine(scoped),
+            },
+          ]
+        : []),
+      'sep',
+      { label: t('settings.copyId'), icon: <Copy />, run: () => void copyWithFeedback(d.key) },
+      { label: t('settings.copyJson'), run: () => void copyWithFeedback(`"${d.key}": ${JSON.stringify(value)}`) },
+      {
+        label: t('settings.showInFile', { file: fileName }),
+        icon: <FileJson />,
+        ...off(canOpen ? undefined : { text: t('settings.reason.fileElsewhere') }),
+        run: () => void showInFile(file),
+      },
+    ];
+  };
+  // Set for One Machine Only…: the machine's scope at this row.
+  const forMachine = async (scoped: MachineState[]) => {
+    const id =
+      scoped.length === 1
+        ? scoped[0]!.id
+        : await pick(rowRef.current ?? document.body, {
+            items: scoped.map((m) => ({ value: m.id, label: m.label, description: m.target })),
+            label: t('settings.forMachine'),
+            placeholder: t('settings.scope.findMachine'),
+          });
+    if (id) useStore.getState().openSettings({ machine: id, page: d.section, row: d.key });
+  };
+  // Show in settings.json: the file at the setting's line (the machine's
+  // block in a machine's scope), at its top when the file does not set it.
+  const showInFile = async (file: string) => {
+    const m = hubMachine();
+    const head = m ? await readFileHead(m, file, FILE_HEAD) : undefined;
+    const line = head ? lineOfSetting(new TextDecoder().decode(head), d.key, machine?.id) : undefined;
+    openSettingsFile(file, owner ?? 'all', line);
+  };
+  const menuTrigger = useContextMenuTrigger<HTMLDivElement>((at) => openMenu(at, menu()));
+  const description = desc(d.key);
   // The value chosen needs another setting it does not have ("Full access"
   // while full access is not allowed): it is not in effect.
   const valueNeeds = d.type === 'enum' ? unmet(d.optionRequires?.[String(value)], machine?.id) : undefined;
+  const wide = wideControl(d, !!machine);
   const control = (
     <Control
       d={d}
       value={value}
       inherited={inherited}
       machine={machine?.id}
-      disabled={disabled || !!needs}
+      disabledReason={controlReason}
       onChange={(v) => void save(v)}
       onReset={reset}
     />
   );
+  const more = (
+    <span className="setting-more">
+      <IconButton icon={Ellipsis} label={t('settings.more')} hasPopup="menu" onPress={(e) => openMenuAt(e.currentTarget, menu())} />
+    </span>
+  );
   return (
-    <div
-      className={`setting ${d.type === 'bool' ? 'bool' : ''} ${modified ? 'modified' : ''} ${asked ? 'asked' : ''} ${needs ? 'unmet' : ''}`}
-      data-key={d.key}
+    <SettingItem
       ref={rowRef}
-      onContextMenu={(e) => !(e.target as HTMLElement).closest('input, select, textarea') && openMenu(e, menu())}
+      data-key={d.key}
+      className={[d.type === 'bool' && 'bool', modified && 'modified', asked && 'asked', needs && 'unmet'].filter(Boolean).join(' ')}
+      titleId={titleId}
+      descriptionId={descId}
+      title={settingLabel(d.key)}
+      {...menuTrigger}
+      badges={
+        <>
+          {modified && (
+            <Tooltip content={t(machine ? 'settings.ownValue' : 'settings.modified')}>
+              <span
+                className="setting-dot"
+                role="img"
+                aria-label={t(machine ? 'settings.ownValue' : 'settings.modified')}
+                data-modified=""
+              />
+            </Tooltip>
+          )}
+          {modified && !changeReason && (
+            <span className="setting-reset">
+              <IconButton icon={RotateCcw} label={resetLabel} data-setting-reset="" onPress={() => void resetWithUndo()} />
+            </span>
+          )}
+          {owner && pageOwner && owner !== pageOwner && (
+            <Tooltip content={t(owner === 'ui' ? 'settings.owner.uiHint' : 'settings.owner.backendHint')}>
+              <span data-owner={owner}>
+                <Badge>{t(owner === 'ui' ? 'settings.owner.ui' : 'settings.owner.backend')}</Badge>
+              </span>
+            </Tooltip>
+          )}
+          {saving && (
+            <span className="setting-saving small muted" role="status">
+              {t(saving === 'saving' ? 'settings.saving' : 'settings.saved')}
+            </span>
+          )}
+        </>
+      }
+      description={description && <Description text={description} />}
+      control={
+        <>
+          {!wide && control}
+          {more}
+        </>
+      }
+      wide={wide && control}
     >
-      <div className="setting-head">
-        <span className="setting-title" id={titleId}>
-          {settingLabel(d.key)}
-        </span>
-        {owner && pageOwner && owner !== pageOwner && (
-          <span title={t(owner === 'ui' ? 'settings.owner.uiHint' : 'settings.owner.backendHint')} data-owner={owner}>
-            <Badge>{t(owner === 'ui' ? 'settings.owner.ui' : 'settings.owner.backend')}</Badge>
-          </span>
-        )}
-        {machine ? (
-          <Badge tone={inherited ? 'neutral' : 'accent'}>{t(inherited ? 'settings.inheritedFromUser' : 'settings.ownValue')}</Badge>
-        ) : (
-          modified && <Badge>{t('settings.modified')}</Badge>
-        )}
-        {saving && (
-          <span className="setting-saving small muted" role="status">
-            {t(saving === 'saving' ? 'settings.saving' : 'settings.saved')}
-          </span>
-        )}
-        {d.type === 'bool' && <span className="setting-switch">{control}</span>}
-        <button
-          className="icon setting-more"
-          title={t('settings.more')}
-          aria-label={t('settings.more')}
-          onClick={(e) => openMenu(e, menu())}
-        >
-          <Ellipsis />
-        </button>
-      </div>
-      {description && <Description id={descId} text={description} />}
-      {d.type !== 'bool' && <div className="setting-control">{control}</div>}
+      {inherited && (
+        <div className="setting-note small" role="note" data-inherited="">
+          <span>{t('settings.inheritedValue', { value: shortValue(d, value, machine?.id) })}</span>
+          {!changeReason && (
+            <button type="button" className="link" data-override="" onClick={() => void save(value)}>
+              {t('settings.overrideHere')}
+            </button>
+          )}
+        </div>
+      )}
       {needs && !requirementAbove && <RequirementNote requirement={needs} onGo={goTo} />}
       {!needs && valueNeeds && (
         <div className="setting-note warning small" role="note">
@@ -239,7 +377,7 @@ export function SettingRow({
           <span>
             {t('settings.notInEffect', { option: optionLabel(d.key, String(value), machine?.id), setting: settingLabel(valueNeeds.key) })}
           </span>
-          <button className="link" onClick={() => goTo(valueNeeds.key)}>
+          <button type="button" className="link" onClick={() => goTo(valueNeeds.key)}>
             {t('settings.goTo')}
           </button>
         </div>
@@ -248,7 +386,7 @@ export function SettingRow({
         <div className="setting-note small" role="note" data-local-override="">
           <Info />
           <span>{t('settings.localOverride', { value: valueLabel(d, local.value) })}</span>
-          <button className="link" onClick={local.reset}>
+          <button type="button" className="link" onClick={local.reset}>
             {t('settings.localOverride.reset')}
           </button>
         </div>
@@ -264,14 +402,7 @@ export function SettingRow({
           <Lock /> {t('settings.adminOnly')}
         </div>
       )}
-      <Foot
-        d={d}
-        machine={machine}
-        modified={modified}
-        disabled={disabled}
-        otherMachines={otherMachines}
-        onReset={() => void resetWithUndo()}
-      />
+      <Foot d={d} otherMachines={otherMachines} />
       {problems.map((p, i) => (
         <div key={i} className="error small">
           {t('settings.problemInFile', { problem: problemText({ ...p, key: undefined, machine: undefined }) })}
@@ -282,28 +413,30 @@ export function SettingRow({
           {error}
         </div>
       )}
-    </div>
+    </SettingItem>
   );
+}
+
+/** The settings file a setting of owner is kept in: the UI's own file for
+ * a UI setting (it differs from the hub's on a remote hub), else the hub's. */
+function settingsFileOf(owner: 'ui' | 'backend' | undefined): string {
+  const st = useSettings.getState();
+  return owner === 'ui' ? st.uiFile || st.file : st.file || st.uiFile;
 }
 
 /** A description: in full when short, else its first sentence and the
  * rest on demand. */
-function Description({ id, text }: { id: string; text: string }) {
+function Description({ text }: { text: string }) {
   const [open, setOpen] = useState(false);
   const split = text.length > LONG_DESCRIPTION ? /^(.+?[。.!?！？])\s*(\S[\s\S]*)$/.exec(text) : null;
-  if (!split)
-    return (
-      <div className="setting-desc" id={id}>
-        {text}
-      </div>
-    );
+  if (!split) return <>{text}</>;
   return (
-    <div className="setting-desc" id={id}>
+    <>
       {open ? text : split[1]}{' '}
-      <button className="link setting-desc-more" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button type="button" className="link setting-desc-more" aria-expanded={open} onClick={() => setOpen(!open)}>
         {t(open ? 'settings.lessDetails' : 'settings.details')}
       </button>
-    </div>
+    </>
   );
 }
 
@@ -313,48 +446,28 @@ export function RequirementNote({ requirement, onGo }: { requirement: Requiremen
     <div className="setting-note small" role="note">
       <Info />
       <span>{requirementText(requirement)}</span>
-      <button className="link" onClick={() => onGo(requirement.key)}>
+      <button type="button" className="link" onClick={() => onGo(requirement.key)}>
         {t('settings.goTo')}
       </button>
     </div>
   );
 }
 
-/** The row's last line: when a change applies, how to go back to the
- * default (or to the user's value), and the machines with values of their
- * own. */
-function Foot({
-  d,
-  machine,
-  modified,
-  disabled,
-  otherMachines,
-  onReset,
-}: {
-  d: SettingDef;
-  machine?: MachineState;
-  modified: boolean;
-  disabled: boolean;
-  otherMachines: MachineState[];
-  onReset(): void;
-}) {
+/** The row's last line: when a change applies, and the machines with
+ * values of their own. */
+function Foot({ d, otherMachines }: { d: SettingDef; otherMachines: MachineState[] }) {
   const effect = d.effect ? maybe(`settings.effect.${d.effect}`) : undefined;
-  const canReset = modified && !disabled;
-  if (!effect && !canReset && !otherMachines.length) return null;
+  if (!effect && !otherMachines.length) return null;
   return (
     <div className="setting-foot small muted">
       {effect && <span>{effect}</span>}
-      {canReset && (
-        <button className="link" onClick={onReset}>
-          {machine ? t('settings.followUser') : t('settings.resetTo', { value: shortValue(d, d.default) })}
-        </button>
-      )}
       {otherMachines.length > 0 && (
         <button
+          type="button"
           className="link"
           onClick={(e) =>
-            openMenu(
-              e,
+            openMenuAt(
+              e.currentTarget,
               otherMachines.map((m) => ({
                 label: m.label,
                 run: () => useStore.getState().openSettings({ machine: m.id, page: d.section, row: d.key }),
@@ -369,30 +482,24 @@ function Foot({
   );
 }
 
-/** A value short enough for a link's text. */
-function shortValue(d: SettingDef, v: SettingValue): string {
-  const text = valueLabel(d, v);
+/** A value short enough for a line of text. */
+function shortValue(d: SettingDef, v: SettingValue, machine?: string): string {
+  const text = valueLabel(d, v, machine);
   if (d.type === 'list') return text ? `${(v as string[]).length}` : t('settings.empty');
   if (!text) return t('settings.empty');
   return text.length > 40 ? `${text.slice(0, 39)}…` : text;
 }
 
-const FONT_KIND: Record<string, FontPickerKind> = {
-  'terminal.fontFamily': 'terminal',
-  'terminal.cjkFontFamily': 'terminal-cjk',
-  'appearance.uiFontFamily': 'ui',
-  'appearance.uiCjkFontFamily': 'ui-cjk',
-};
-
 /** The setting's control, the same in both scopes. inherited: the value
  * shown is the user's, which the machine follows: drawn quieter, and
- * choosing a value (that one too) makes it the machine's own. */
+ * choosing a value (that one too) makes it the machine's own. A control
+ * that cannot change says why (disabledReason). */
 function Control({
   d,
   value,
   inherited,
   machine,
-  disabled,
+  disabledReason,
   onChange,
   onReset,
 }: {
@@ -400,7 +507,7 @@ function Control({
   value: SettingValue;
   inherited: boolean;
   machine?: string;
-  disabled: boolean;
+  disabledReason?: DisabledReason;
   onChange(v: SettingValue): void;
   onReset(): void;
 }) {
@@ -409,10 +516,11 @@ function Control({
   const plugins = usePluginList((s) => s.list);
   const CoreControl = useCoreControls((s) => s.list.find((c) => c.matches(d.key))?.component);
   const label = settingLabel(d.key);
+  const disabled = disabledReason !== undefined;
   if (!machine && CoreControl)
     return (
       <Suspense fallback={null}>
-        <CoreControl d={d} value={value} disabled={disabled} onChange={onChange} />
+        <CoreControl d={d} value={value} disabled={disabled} disabledReason={disabledReason} onChange={onChange} />
       </Suspense>
     );
   const ownerPlugin = machine ? undefined : plugins.find((p) => p.settings?.controls?.[d.key]);
@@ -420,15 +528,26 @@ function Control({
   if (ownerPlugin && PluginControl)
     return (
       <PluginSettingsBoundary plugin={t(ownerPlugin.title)} pluginId={ownerPlugin.id} resetKey={`control:${d.key}`}>
-        <PluginControl d={d} value={value} disabled={disabled} onChange={onChange} />
+        <PluginControl d={d} value={value} disabled={disabled} disabledReason={disabledReason} onChange={onChange} />
       </PluginSettingsBoundary>
     );
   switch (d.type) {
     case 'bool':
-      return <Switch checked={value === true} disabled={disabled} aria-label={label} onChange={onChange} />;
+      return <Switch checked={value === true} disabledReason={disabledReason} aria-label={label} onChange={onChange} />;
     case 'enum': {
       if (d.key === 'appearance.colorTheme' && !machine)
-        return <ThemePicker value={String(value)} disabled={disabled} onChange={(id) => onChange(id)} />;
+        return <ThemePicker value={String(value)} disabledReason={disabledReason} onChange={(id) => onChange(id)} />;
+      if (d.key === LANGUAGE_KEY)
+        return (
+          <Select
+            items={languageItems(d.enum ?? [])}
+            value={String(value)}
+            inherited={inherited}
+            disabledReason={disabledReason}
+            aria-label={label}
+            onChange={onChange}
+          />
+        );
       const options = (d.enum ?? []).map((o) => {
         const needs = unmet(d.optionRequires?.[o], machine);
         return { value: o, label: optionLabel(d.key, o, machine), needs, ...optionDetail(d.key, o) };
@@ -444,7 +563,7 @@ function Control({
             }))}
             value={String(value)}
             inherited={inherited}
-            disabled={disabled}
+            disabledReason={disabledReason}
             aria-label={label}
             onChange={onChange}
           />
@@ -454,36 +573,40 @@ function Control({
           items={options.map((o) => ({
             value: o.value,
             label: o.label,
-            description: o.needs ? t('settings.optionNeeds', { setting: settingLabel(o.needs.key) }) : o.description,
+            description: o.description,
             detail: o.detail,
-            disabled: !!o.needs && o.value !== value,
+            ...(o.needs && o.value !== value
+              ? { disabledReason: { text: t('settings.optionNeeds', { setting: settingLabel(o.needs.key) }) } }
+              : {}),
           }))}
           value={String(value)}
           inherited={inherited}
-          disabled={disabled}
+          disabledReason={disabledReason}
           aria-label={label}
           onChange={onChange}
         />
       );
     }
     case 'number':
-      return <NumberInput d={d} value={value as number} inherited={inherited} machine={machine} disabled={disabled} onChange={onChange} />;
-    case 'color':
       return (
-        <input
-          type="color"
-          className={`settings-color ${inherited ? 'inherited' : ''}`}
-          value={String(value)}
-          disabled={disabled}
-          aria-label={label}
-          onChange={(e) => onChange(e.target.value)}
+        <NumberInput
+          d={d}
+          value={value as number}
+          inherited={inherited}
+          machine={machine}
+          disabledReason={disabledReason}
+          onChange={onChange}
         />
       );
+    case 'color':
+      return (
+        <ColorField value={String(value)} inherited={inherited} disabledReason={disabledReason} aria-label={label} onChange={onChange} />
+      );
     case 'list':
-      return <ListEditor d={d} value={value as string[]} disabled={disabled} onChange={onChange} />;
+      return <ListEditor d={d} value={value as string[]} disabledReason={disabledReason} onChange={onChange} />;
     default: {
       if (FONT_KIND[d.key] && !machine)
-        return <FontPicker kind={FONT_KIND[d.key]} value={String(value)} disabled={disabled} onChange={onChange} />;
+        return <FontPicker kind={FONT_KIND[d.key]} value={String(value)} disabledReason={disabledReason} onChange={onChange} />;
       // A machine following the user's text shows it as the placeholder;
       // emptying the machine's own follows the user's again.
       return machine ? (
@@ -491,98 +614,100 @@ function Control({
           d={d}
           value={inherited ? '' : String(value)}
           placeholder={String(value) || (maybe(`settings.${d.key}.placeholder`) ?? t('settings.empty'))}
-          disabled={disabled}
+          disabledReason={disabledReason}
           onChange={(v) => (v === '' ? onReset() : onChange(v))}
         />
       ) : (
-        <TextInput d={d} value={String(value)} disabled={disabled} onChange={onChange} />
+        <TextInput d={d} value={String(value)} disabledReason={disabledReason} onChange={onChange} />
       );
     }
   }
 }
 
-/** A text field that saves on Enter or blur; Escape restores the value. */
+/** A text field that saves on Enter or blur; Escape restores the value.
+ * One that cannot change is read only and says why. */
 function TextInput({
   d,
   value,
   placeholder,
-  disabled,
+  disabledReason,
   onChange,
 }: {
   d: SettingDef;
   value: string;
   placeholder?: string;
-  disabled: boolean;
+  disabledReason?: DisabledReason;
   onChange(v: string): void;
 }) {
   const [draft, setDraft] = useState(value);
   useEffect(() => setDraft(value), [value]);
-  const save = () => draft.trim() !== value && onChange(draft.trim());
+  const off = disabledReason !== undefined;
+  const save = () => !off && draft.trim() !== value && onChange(draft.trim());
   const ph = `settings.${d.key}.placeholder`;
+  const common = {
+    value: draft,
+    readOnly: off,
+    spellCheck: false,
+    'aria-label': settingLabel(d.key),
+    placeholder: placeholder ?? (hasMessage(ph) ? t(ph) : String(d.default)),
+    onBlur: save,
+    ...disabledTriggerProps(disabledReason),
+  };
   // Several lines: Enter starts a line, Cmd/Ctrl+Enter or leaving saves.
   if (d.multiline)
     return (
-      <textarea
-        className="settings-input settings-textarea"
-        value={draft}
-        disabled={disabled}
-        spellCheck={false}
-        rows={5}
-        aria-label={settingLabel(d.key)}
-        placeholder={placeholder ?? (hasMessage(ph) ? t(ph) : String(d.default))}
+      <Tooltip disabledReason={disabledReason}>
+        <textarea
+          {...common}
+          className="settings-input settings-textarea"
+          rows={5}
+          onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save();
+            if (e.key === 'Escape') {
+              stopEscape(e);
+              setDraft(value);
+            }
+          }}
+        />
+      </Tooltip>
+    );
+  return (
+    <Tooltip disabledReason={disabledReason}>
+      <input
+        {...common}
+        className="settings-input"
         onChange={(e) => setDraft(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) save();
+          if (e.key === 'Enter') save();
           if (e.key === 'Escape') {
             stopEscape(e);
             setDraft(value);
           }
         }}
-        onBlur={save}
       />
-    );
-  return (
-    <input
-      className="settings-input"
-      value={draft}
-      disabled={disabled}
-      spellCheck={false}
-      aria-label={settingLabel(d.key)}
-      placeholder={placeholder ?? (hasMessage(ph) ? t(ph) : String(d.default))}
-      onChange={(e) => setDraft(e.target.value)}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') save();
-        if (e.key === 'Escape') {
-          stopEscape(e);
-          setDraft(value);
-        }
-      }}
-      onBlur={save}
-    />
+    </Tooltip>
   );
 }
 
-/** A number with − and + buttons of the definition's step, its unit and its
- * range; typed values are saved on Enter or blur, out-of-range ones are
- * brought into the range. */
+/** A number (the kit's NumberField: steppers of the definition's step, the
+ * wheel, the arrow keys), its unit, and its range under it; a typed value
+ * is saved when committed, brought into the range. */
 function NumberInput({
   d,
   value,
   inherited,
   machine,
-  disabled,
+  disabledReason,
   onChange,
 }: {
   d: SettingDef;
   value: number;
   inherited?: boolean;
   machine?: string;
-  disabled: boolean;
+  disabledReason?: DisabledReason;
   onChange(v: number): void;
 }) {
-  const [draft, setDraft] = useState(String(value));
-  useEffect(() => setDraft(String(value)), [value]);
-  const step = d.step ?? 1;
   // Limits between two settings (atMost): this one's value at most the
   // other's, and at least that of any setting at most this one.
   const defs = useSettings((s) => s.defs);
@@ -590,72 +715,55 @@ function NumberInput({
   const ceiling = d.atMost ? effectiveValue(d.atMost, machine) : undefined;
   const floorOf = defs.filter((x) => x.atMost === d.key).map((x) => ({ key: x.key, value: effectiveValue(x.key, machine) }));
   const floor = floorOf.find((f) => typeof f.value === 'number' && f.value > (d.min ?? -Infinity));
-  const max = typeof ceiling === 'number' ? Math.min(ceiling, d.max ?? Infinity) : (d.max ?? Infinity);
-  const min = floor ? Math.max(floor.value as number, d.min ?? -Infinity) : (d.min ?? -Infinity);
-  const clamp = (n: number) => {
-    const r = Math.min(max, Math.max(min, n));
-    return d.integer ? Math.round(r) : Math.round(r * 1000) / 1000;
-  };
-  const save = (n: number) => {
-    const v = clamp(n);
-    setDraft(String(v));
-    if (v !== value || inherited) onChange(v);
-  };
-  const commit = () => {
-    // Leaving the field unchanged keeps the value where it comes from.
-    if (draft === String(value)) return;
-    const n = Number(draft.replace(/[\s,]/g, ''));
-    if (draft.trim() === '' || !Number.isFinite(n)) setDraft(String(value));
-    else save(n);
-  };
+  const max = typeof ceiling === 'number' ? Math.min(ceiling, d.max ?? Infinity) : d.max;
+  const min = floor ? Math.max(floor.value as number, d.min ?? -Infinity) : d.min;
   const unitKey = `settings.${d.key}.unit`;
   const unit = hasMessage(unitKey) ? t(unitKey) : '';
   const range =
     d.min !== undefined && d.max !== undefined ? t('settings.range', { min: formatNumber(d.min), max: formatNumber(d.max) }) : '';
+  const bound =
+    d.atMost && typeof ceiling === 'number' && ceiling < (d.max ?? Infinity)
+      ? t('settings.atMostOf', { setting: settingLabel(d.atMost), value: formatNumber(ceiling) })
+      : '';
   return (
-    <div className={`stepper ${inherited ? 'inherited' : ''}`} title={range}>
-      <button className="icon" disabled={disabled || value <= min} aria-label={t('settings.decrease')} onClick={() => save(value - step)}>
-        <Minus />
-      </button>
-      <input
-        className="settings-input stepper-value"
-        inputMode="decimal"
-        value={draft}
-        disabled={disabled}
+    <span className="setting-number">
+      <NumberField
         aria-label={settingLabel(d.key)}
-        onChange={(e) => setDraft(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') commit();
-          else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-            e.preventDefault();
-            save(value + (e.key === 'ArrowUp' ? step : -step));
-          } else if (e.key === 'Escape') {
-            stopEscape(e);
-            setDraft(String(value));
-          }
+        className={inherited ? 'inherited' : undefined}
+        value={value}
+        minValue={min}
+        maxValue={max === Infinity ? undefined : max}
+        step={d.step ?? 1}
+        formatOptions={d.integer ? { maximumFractionDigits: 0, useGrouping: false } : { maximumFractionDigits: 3, useGrouping: false }}
+        description={[range, bound].filter(Boolean).join(' · ') || undefined}
+        disabledReason={disabledReason}
+        onChange={(n) => {
+          if (!Number.isFinite(n)) return;
+          if (n !== value || inherited) onChange(n);
         }}
-        onBlur={commit}
       />
-      <button className="icon" disabled={disabled || value >= max} aria-label={t('settings.increase')} onClick={() => save(value + step)}>
-        <Plus />
-      </button>
-      {unit && <span className="muted small">{unit}</span>}
-      {range && <span className="muted small stepper-range">{range}</span>}
-      {d.atMost && typeof ceiling === 'number' && ceiling < (d.max ?? Infinity) && (
-        <span className="muted small stepper-range">
-          {t('settings.atMostOf', { setting: settingLabel(d.atMost), value: formatNumber(ceiling) })}
-        </span>
-      )}
-    </div>
+      {unit && <span className="muted small setting-unit">{unit}</span>}
+    </span>
   );
 }
 
 /** A list of strings: with offered values, a searchable list of them with
  * check boxes that also adds any other value typed; without, a field that
  * adds one. Every value is a removable chip. */
-function ListEditor({ d, value, disabled, onChange }: { d: SettingDef; value: string[]; disabled: boolean; onChange(v: string[]): void }) {
+function ListEditor({
+  d,
+  value,
+  disabledReason,
+  onChange,
+}: {
+  d: SettingDef;
+  value: string[];
+  disabledReason?: DisabledReason;
+  onChange(v: string[]): void;
+}) {
   const [draft, setDraft] = useState('');
   const options = d.options ?? [];
+  const off = disabledReason !== undefined;
   const add = (raw: string) => {
     const v = raw.trim();
     if (v && !value.includes(v)) onChange([...value, v]);
@@ -664,11 +772,11 @@ function ListEditor({ d, value, disabled, onChange }: { d: SettingDef; value: st
   return (
     <div className="list-editor">
       {options.length > 0 && (
-        <Picker
+        <Dropdown
           multiple
           items={[...options, ...others].map((o) => ({ value: o, label: o }))}
           value={value}
-          disabled={disabled}
+          disabledReason={disabledReason}
           keepOrder
           noneLabel={t('settings.list.none')}
           placeholder={t('settings.list.search')}
@@ -679,23 +787,22 @@ function ListEditor({ d, value, disabled, onChange }: { d: SettingDef; value: st
           onChange={onChange}
         />
       )}
-      <div className="list-items">
+      <div className="ui-flow list-items">
         {value.map((v) => (
-          <span key={v} className="list-chip" title={v}>
-            <span className="ellipsis">{v}</span>
-            {!disabled && (
-              <button
-                className="icon"
-                title={t('settings.list.remove', { item: v })}
-                aria-label={t('settings.list.remove', { item: v })}
-                onClick={() => onChange(value.filter((x) => x !== v))}
-              >
-                <X />
-              </button>
-            )}
-          </span>
+          <Tooltip key={v} content={v}>
+            <span className="list-chip">
+              <span className="ellipsis">{v}</span>
+              {!off && (
+                <IconButton
+                  icon={X}
+                  label={t('settings.list.remove', { item: v })}
+                  onPress={() => onChange(value.filter((x) => x !== v))}
+                />
+              )}
+            </span>
+          </Tooltip>
         ))}
-        {!disabled && !options.length && (
+        {!off && !options.length && (
           <span className="list-add">
             <input
               className="settings-input"
@@ -716,6 +823,7 @@ function ListEditor({ d, value, disabled, onChange }: { d: SettingDef; value: st
               }}
             />
             <button
+              type="button"
               disabled={!draft.trim()}
               onClick={() => {
                 add(draft);
@@ -741,7 +849,7 @@ function NotificationPermissionStatus({ enabled }: { enabled: boolean }) {
   if (perm === 'denied') return <div className="error small">{t('settings.notifications.permission.denied')}</div>;
   if (!enabled) return null;
   return (
-    <div className="setting-control">
+    <div className="setting-wide">
       <button type="button" onClick={() => void requestNotifyPermission({ force: true })}>
         {t('settings.notifications.permission.allow')}
       </button>

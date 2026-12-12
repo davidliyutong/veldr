@@ -48,6 +48,14 @@ async function pruneAge(base: string, memory: Memory, now: number): Promise<void
 
 export type HistoryEnvironment = Pick<MachineEnv, 'base' | 'home' | 'hcSocket'>;
 
+/** What the machine's state worker thread of the history starts with
+ * (hosts/bun/state-worker.ts). */
+export interface HistoryWorkerData {
+  kind: 'history';
+  config: HistoryEnvironment;
+  timing?: Partial<Timing>;
+}
+
 export function historyOperations(env: HistoryEnvironment, o: HistoryMachineOptions = {}) {
   const timing: Timing = { ...TIMING, ...o.timing };
   const now = o.now ?? Date.now;

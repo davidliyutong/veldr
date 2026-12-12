@@ -29,12 +29,12 @@
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { watchFiles } from '#shared/host/userfile.ts';
+import { assertLocalHubPathAllowed } from '#kernel/access/hubstate.ts';
 import { besideSettings } from '#kernel/config/paths.ts';
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
 import { jsonBody } from '#kernel/http/app.ts';
 import type { Ctx } from '#kernel/http/env.ts';
-import { assertLocalHubPathAllowed } from '#features/files/guard.ts';
 import { MongoDriver } from './drivers/mongodb.ts';
 import { MysqlDriver } from './drivers/mysql.ts';
 import { PostgresDriver } from './drivers/postgres.ts';

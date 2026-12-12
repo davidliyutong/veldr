@@ -7,7 +7,9 @@ import { dictationAvailable } from './available';
 import { useDictation } from './dictation';
 import { AiHostBridge } from './HostBridge';
 import { DefaultLanguageControl } from './LanguagePicker';
+import { RESULT_VIEW } from './pinned';
 import { PUSH_TO_TALK } from './pushToTalk';
+import { resultPaneView } from './ResultPane';
 import { AiSettingsPage } from './SettingsPage';
 import { TerminalSpeechButton } from './SpeechButton';
 import { useAi } from './state';
@@ -25,8 +27,13 @@ export const aiPlugin: PluginDef = {
     controls: { 'ai.translate.defaultLanguage': DefaultLanguageControl, 'ai.commit.language': DefaultLanguageControl },
   },
   overlays: [{ id: 'ai.host', component: AiHostBridge }],
-  statusItems: [{ id: 'ai.translate', title: 'ai.translate.statusWidget', component: TranslateLanguageItem }],
-  headerActions: [TerminalSpeechButton],
+  // A result of Explain or Translate pinned beside the work (the result
+  // card's Pin as Pane).
+  paneViews: { [RESULT_VIEW]: resultPaneView },
+  statusItems: [{ id: 'ai.translate', title: 'ai.translate.statusWidget', component: TranslateLanguageItem, priority: 15 }],
+  // Dictation, which the user turned on to speak to the terminal often,
+  // stays after Continue in Chat and VS Code's (plugins/api.ts).
+  headerActions: [{ id: 'ai.dictation', component: TerminalSpeechButton, priority: 35 }],
   commands: {
     // Its keys are held or tapped (pushToTalk.ts); a chord of several
     // strokes (from terminals, editors and fields alike) and a key a browser

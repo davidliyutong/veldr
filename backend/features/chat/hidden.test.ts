@@ -2,6 +2,7 @@
 // memory alike, per user, machine and kind, bounded, gone with the machine.
 import { describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
+import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { HIDDEN_PER_USER, MemoryHiddenSessions, SavedHiddenSessions, type HiddenSessions } from './hidden.ts';
 
@@ -9,6 +10,15 @@ const stores = (): Array<[string, HiddenSessions]> => [
   ['saved', new SavedHiddenSessions(join(tempDir('chat-hidden-'), 'hub.db'), () => {})],
   ['memory', new MemoryHiddenSessions()],
 ];
+
+function assertBound(s: HiddenSessions) {
+  const k = { user: 'ann', machine: 'gpu', kind: 'codex' };
+  for (let i = 0; i < HIDDEN_PER_USER + 2; i++) s.set(k, `s${i}`, true, i);
+  s.set({ ...k, user: 'bob' }, 'b', true, 0);
+  const mine = s.list(k);
+  expect([mine.size, mine.has('s0'), mine.has('s1'), mine.has(`s${HIDDEN_PER_USER + 1}`)]).toEqual([HIDDEN_PER_USER, false, false, true]);
+  expect([...s.list({ ...k, user: 'bob' })]).toEqual(['b']);
+}
 
 describe('hidden sessions', () => {
   for (const [name, s] of stores())
@@ -28,18 +38,16 @@ describe('hidden sessions', () => {
       expect([...s.list({ ...ann, machine: 'box' })]).toEqual(['s5']);
     });
 
-  for (const [name, s] of stores())
-    test(`${name}: past the bound a user's oldest are shown again`, () => {
-      const k = { user: 'ann', machine: 'gpu', kind: 'codex' };
-      for (let i = 0; i < HIDDEN_PER_USER + 2; i++) s.set(k, `s${i}`, true, i);
-      s.set({ ...k, user: 'bob' }, 'b', true, 0);
-      const mine = s.list(k);
-      expect([mine.size, mine.has('s0'), mine.has('s1'), mine.has(`s${HIDDEN_PER_USER + 1}`)]).toEqual([
-        HIDDEN_PER_USER,
-        false,
-        false,
-        true,
-      ]);
-      expect([...s.list({ ...k, user: 'bob' })]).toEqual(['b']);
-    }, 30_000);
+  test("memory: past the bound a user's oldest are shown again", () => {
+    assertBound(new MemoryHiddenSessions());
+  });
+
+  // Unbatched SQLite fsyncs per row (502 transactions) take seconds on slow CI disks.
+  extended(
+    "saved: past the bound a user's oldest are shown again",
+    () => {
+      assertBound(new SavedHiddenSessions(join(tempDir('chat-hidden-'), 'hub.db'), () => {}));
+    },
+    30_000,
+  );
 });

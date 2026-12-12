@@ -6,9 +6,9 @@
 // its bar is the session page's (SessionPages.tsx), drawn before it loads.
 import { useEffect, useState } from 'react';
 import { Conversation } from '../../../web/src/conversation/Conversation.tsx';
-import { loadLocale } from '../../../web/src/i18n/index.ts';
 import { LoadingState } from '../../../web/src/ui/States.tsx';
 import '../styles/chat.css';
+import { loadWebLocale } from '../app/language.ts';
 import { useChatSource, type PhoneChatSource } from '../chat/source.ts';
 import type { Locale } from '../i18n/index.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
@@ -18,7 +18,7 @@ export const SEEN_DELAY_MS = 400;
 
 /** The web UI's messages in the phone's language, before the page is shown. */
 export function prepareChatPage(locale: Locale): Promise<unknown> {
-  return loadLocale(locale).catch(() => undefined);
+  return loadWebLocale(locale).catch(() => undefined);
 }
 
 export interface ChatPageProps {

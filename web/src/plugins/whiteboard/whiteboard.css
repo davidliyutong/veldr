@@ -1,5 +1,6 @@
-/* Whiteboard plugin pane (Excalidraw tab, toolbar, workspace binding popover,
- * and optimistic concurrency conflict banner). */
+/* Whiteboard plugin pane (Excalidraw tab). Its actions, its save state and
+ * its workspaces are in the pane's header (the kit's ActionBar); its
+ * notices are the kit's NoticeBar. */
 .whiteboard-pane {
   position: relative;
   flex: 1;
@@ -10,145 +11,43 @@
   background: var(--bg);
 }
 
-.whiteboard-bar {
-  position: relative;
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-height: var(--h-toolbar);
-  padding: 0 8px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg);
-  z-index: 4;
-}
-
-.whiteboard-title-input {
-  flex: 1 1 140px;
-  min-width: 80px;
-  max-width: 280px;
-  height: calc(var(--h-toolbar) - 8px);
-  padding: 0 8px;
-  border: 1px solid transparent;
-  border-radius: var(--radius);
-  background: transparent;
-  color: var(--fg);
-  font-size: var(--fs-md);
-  font-weight: 500;
-}
-
-.whiteboard-title-input:hover:not(:disabled) {
-  border-color: var(--line);
-}
-
-.whiteboard-title-input:focus {
-  outline: none;
-  border-color: var(--accent);
-  background: var(--bg-2);
-}
-
-.whiteboard-title-input:disabled {
-  opacity: 0.85;
-  cursor: default;
-}
-
-.whiteboard-spacer {
-  flex: 1 1 auto;
-}
-
+/* Beside the title: whether what is drawn is saved, and as which version. */
 .whiteboard-status {
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: 999px;
+  gap: 4px;
+  margin-left: 4px;
   font-size: var(--fs-sm);
   color: var(--fg-dim);
   white-space: nowrap;
 }
-
-.whiteboard-status.is-conflict,
-.whiteboard-status.is-error {
+.whiteboard-status .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.whiteboard-status:is([data-save-state='conflict'], [data-save-state='too_large'], [data-save-state='error']) {
   color: var(--error);
 }
-
-.whiteboard-status.is-dirty {
+.whiteboard-status[data-save-state='dirty'] {
   color: var(--warning);
 }
 
-.whiteboard-btn {
-  flex: none;
+/* The header's dropdowns (the boards, the workspaces): as compact as its
+   buttons. */
+.whiteboard-boards {
   display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  /* As high as the title field beside it, not a control's minimum. */
-  height: calc(var(--h-toolbar) - 8px);
-  min-height: 0;
-  padding: 0 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: transparent;
-  color: var(--fg);
-  font-size: var(--fs-sm);
-  line-height: 1;
-  cursor: pointer;
-  white-space: nowrap;
 }
-
-.whiteboard-btn:hover:not(:disabled) {
-  background: var(--bg-2);
-}
-
-.whiteboard-btn:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.whiteboard-btn.is-primary {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
-}
-
-.whiteboard-btn.is-primary:hover:not(:disabled) {
-  filter: brightness(1.06);
-}
-
-.whiteboard-btn svg {
-  width: 14px;
-  height: 14px;
-  flex: none;
-}
-
-.whiteboard-banner {
-  flex: none;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 6px 12px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg-2);
-  font-size: var(--fs-sm);
-  color: var(--fg);
-  z-index: 3;
-}
-
-.whiteboard-banner.is-conflict,
-.whiteboard-banner.is-error {
-  border-bottom-color: var(--error);
-}
-
-.whiteboard-banner-text {
-  flex: 1 1 200px;
+.picker-button.whiteboard-picker {
   min-width: 0;
+  max-width: 14rem;
+  height: var(--ctl-sm);
+  padding: 0 4px 0 6px;
+  font-size: var(--fs-md);
 }
-
-.whiteboard-banner-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+.picker-button.whiteboard-picker .picker-icon > svg {
+  color: var(--fg-dim);
 }
 
 .whiteboard-canvas {
@@ -185,129 +84,6 @@
   font-size: var(--fs-xl);
   font-weight: 600;
   color: var(--fg);
-}
-
-.whiteboard-empty-hint {
-  max-width: 380px;
-  margin-top: 4px;
-  font-size: var(--fs-sm);
-  color: var(--fg-dim);
-}
-
-.whiteboard-popover-wrap {
-  position: relative;
-}
-
-.whiteboard-popover {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  min-width: 240px;
-  max-width: 340px;
-  max-height: 340px;
-  overflow-y: auto;
-  padding: 6px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--bg);
-  box-shadow: 0 8px 24px var(--shadow);
-  z-index: 20;
-}
-
-.whiteboard-popover.is-right {
-  left: auto;
-  right: 0;
-}
-
-.whiteboard-popover-head {
-  padding: 4px 6px 6px;
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  color: var(--fg);
-}
-
-.whiteboard-popover-hint {
-  padding: 0 6px 6px;
-  font-size: var(--fs-sm);
-  color: var(--fg-dim);
-}
-
-.whiteboard-popover-error {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px;
-  font-size: var(--fs-sm);
-  color: var(--error);
-}
-
-.whiteboard-popover-section {
-  padding: 6px 6px 3px;
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  color: var(--fg-dim);
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-}
-
-.whiteboard-popover-item {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
-  border: 0;
-  border-radius: var(--radius);
-  background: transparent;
-  color: var(--fg);
-  font-size: var(--fs-sm);
-  text-align: left;
-  cursor: pointer;
-}
-
-.whiteboard-popover-item:hover {
-  background: var(--bg-2);
-}
-
-.whiteboard-popover-item.is-active {
-  font-weight: 600;
-  color: var(--accent);
-}
-
-.whiteboard-popover-item-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.whiteboard-popover-item-meta {
-  flex: none;
-  font-size: var(--fs-sm);
-  color: var(--fg-dim);
-}
-
-.whiteboard-popover-check {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 5px 8px;
-  border-radius: var(--radius);
-  font-size: var(--fs-sm);
-  color: var(--fg);
-  cursor: pointer;
-}
-
-.whiteboard-popover-check:hover {
-  background: var(--bg-2);
-}
-
-.whiteboard-popover-sep {
-  height: 1px;
-  margin: 4px 0;
-  background: var(--line);
 }
 
 /* ---- the landing of a tab without a board (Landing.tsx) ---- */
@@ -461,56 +237,43 @@
 }
 
 /* ---- the right sidebar's panel (WhiteboardsPanel.tsx) ---- */
+/* The kit's list fills the panel; its header (scope, filter) is the
+   panel's. */
 .whiteboard-panel {
   display: flex;
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  overflow: auto;
 }
 
-.whiteboard-panel-filter {
-  display: flex;
-  flex: none;
-  margin: 6px 8px 4px;
-  height: var(--ctl);
-  padding: 0 6px;
-  background: var(--field);
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-}
-
-.whiteboard-panel-filter:focus-within {
-  border-color: var(--accent);
-}
-
-.whiteboard-panel-filter input {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 100%;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--fg);
-  font: inherit;
-  outline: none;
-}
-
-.whiteboard-panel-scope {
+.whiteboard-row {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: none;
-  padding: 2px 12px 6px;
-  color: var(--fg-dim);
+  flex: 1;
+  min-width: 0;
 }
 
-.whiteboard-panel-scope label {
-  cursor: pointer;
+/* A row's rename and delete: under the pointer and on keyboard focus;
+   always on touch screens, which have no hover. */
+.whiteboard-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
 }
-
-.whiteboard-rows {
-  flex: none;
+[role='row']:focus-within .whiteboard-row-actions {
+  opacity: 1;
+}
+@media (hover: hover) {
+  [role='row']:hover .whiteboard-row-actions {
+    opacity: 1;
+  }
+}
+@media (hover: none) {
+  .whiteboard-row-actions {
+    opacity: 1;
+  }
 }
 
 .whiteboard-row-rename {

@@ -64,7 +64,7 @@ export async function restoreEditor(page: Page, fileName: string) {
 }
 
 export async function newTerminal(page: Page) {
-  await page.locator('button.new-tab').first().click();
+  await page.locator('[data-new-tab]').first().click();
   await expect(page.locator('.pane:has(> .pane-header.focused) textarea.term-input')).toBeFocused();
 }
 
@@ -74,7 +74,7 @@ export async function terminal(page: Page, term: TermClient, count = 1): Promise
 }
 
 export async function newChat(page: Page): Promise<Locator> {
-  await page.locator('button.new-tab-kinds').first().click();
+  await page.locator('[data-new-tab-kinds]').first().click();
   await page.getByRole('menuitem', { name: /Kimi Code (?:Chat|对话)/ }).click();
   const pane = page.locator('.pane:has(> .pane-header.focused):has(.chat-pane)');
   await expect(pane.locator('.chat-state')).toHaveText(/^(?:Ready|就绪)$/);

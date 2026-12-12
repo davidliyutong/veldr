@@ -6,6 +6,7 @@ import { create } from 'zustand';
 import { hasMessage, t } from '../../i18n';
 import { actions, current } from '../../actions';
 import { useStore } from '../../state/store';
+import { settingValue } from '../../settings';
 import { host, hostCaps, type BrowserPopupOpen, type RemoteForwardsChangedEvent } from '../../host';
 import * as L from '../../term/layout';
 import { answer, apiErrorText, ApiError, ClientCode, errorText as appErrorText, failureOf, jsonInit, withDetail } from '../../lib/api';
@@ -506,6 +507,29 @@ export function linkPlace(m: string, url: string, mode: LinkMode): 'pane' | 'for
   if (p.loopback) return remote ? 'forward' : 'pane';
   if (isLoopbackName(new URL(p.url).hostname)) return remote ? 'outside' : 'pane';
   return mode === 'all' ? 'pane' : 'outside';
+}
+
+/** Opens a safe web URL according to `browser.openLinks`: returns true when
+ * handled in-app (or when an async forwards check was kicked off), or false
+ * synchronously so core can call `window.open` inside the click gesture. */
+export function openBrowserWebLink(url: string, m: string, opts: { ask?: boolean } = {}): boolean {
+  const place = linkPlace(m, url, linkMode(settingValue('browser.openLinks')));
+  if (place === 'outside') return false;
+  if (place === 'pane') {
+    void openBrowserTab(m, url, opts);
+    return true;
+  }
+  const known = useForwards.getState().available;
+  if (known === false) return false;
+  if (known === true) {
+    void openBrowserTab(m, url, opts);
+    return true;
+  }
+  void forwardsAvailable().then((available) => {
+    if (available) void openBrowserTab(m, url, opts);
+    else window.open(url, '_blank', 'noopener,noreferrer');
+  });
+  return true;
 }
 
 /** Opens a browser pane in a new tab of machine m: empty, or at an address. */

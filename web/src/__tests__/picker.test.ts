@@ -1,11 +1,11 @@
 // @vitest-environment jsdom
 //
-// Searchable dropdowns (components/Picker.tsx): the matcher and its
-// highlights, rows with groups and the create row, placement within the
-// window, the button form (single and multiple choice) and pick() /
-// pickMany(): typing filters, the keys, Escape and presses outside,
-// disabled items, focus going back, long lists drawn in part, and
-// descriptions cut at their start with a tooltip of their own.
+// The kit's dropdowns (ui/Dropdown.tsx, ui/options.ts): the matcher and its
+// highlights, rows with groups and the create row, their width, the button
+// form (single and multiple choice) and pick() / pickMany(): typing
+// filters, the keys, Escape and presses outside, disabled items, focus
+// going back, long lists drawn in part, and descriptions cut at their start
+// with a tooltip of their own; dropdown.test.tsx has the rest.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, useState } from 'react';
@@ -14,13 +14,14 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { match, matchScore } from '../lib/match';
-import { Picker, pick, pickMany, pickerRows, placeList, selectionSummary, type PickerItem } from '../components/Picker';
+import { Dropdown, listWidth, pick, pickMany } from '../ui/Dropdown';
+import { dropdownRows, selectionSummary, type DropdownItem } from '../ui/options';
 import { FontPicker } from '../components/settings/FontPicker';
 import { t } from '../i18n';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const items: PickerItem[] = [
+const items: DropdownItem[] = [
   { value: 'main', label: 'main', description: 'origin/main', group: 'Branches' },
   { value: 'dev', label: 'dev', group: 'Branches' },
   { value: 'feature/split-right', label: 'feature/split-right', group: 'Branches' },
@@ -73,7 +74,7 @@ describe('matching', () => {
 
 describe('picker rows', () => {
   it('lists groups under headers, in the order of their first item', () => {
-    expect(pickerRows(items, '').map((r) => (r.kind === 'group' ? `# ${r.label}` : r.kind === 'item' ? r.item.value : r.kind))).toEqual([
+    expect(dropdownRows(items, '').map((r) => (r.kind === 'group' ? `# ${r.label}` : r.kind === 'item' ? r.item.value : r.kind))).toEqual([
       '# Branches',
       'main',
       'dev',
@@ -85,9 +86,9 @@ describe('picker rows', () => {
   });
 
   it('keeps the matches, the best first within each group, and drops empty groups', () => {
-    const rows = pickerRows(items, 'main');
+    const rows = dropdownRows(items, 'main');
     expect(rows.map((r) => (r.kind === 'item' ? r.item.value : r.kind))).toEqual(['group', 'main', 'group', 'origin/main']);
-    const ranked = pickerRows(
+    const ranked = dropdownRows(
       [
         { value: 'a', label: 'contains xsplit' },
         { value: 'b', label: 'split here' },
@@ -100,7 +101,7 @@ describe('picker rows', () => {
     const c = ranked[2];
     expect(c.kind === 'item' && c.descriptionRanges).toEqual([[0, 5]]);
     expect(
-      pickerRows(
+      dropdownRows(
         [
           { value: 'a', label: 'xsplit' },
           { value: 'b', label: 'split' },
@@ -113,9 +114,9 @@ describe('picker rows', () => {
 
   it('offers to create what the query names, unless an item has that name', () => {
     const create = (q: string) => (q.includes(' ') ? undefined : `Create branch '${q}'`);
-    expect(pickerRows(items, 'topic', { create })[0]).toEqual({ kind: 'create', label: "Create branch 'topic'", query: 'topic' });
-    expect(pickerRows(items, 'dev', { create })[0].kind).not.toBe('create');
-    expect(pickerRows(items, 'a b', { create }).some((r) => r.kind === 'create')).toBe(false);
+    expect(dropdownRows(items, 'topic', { create })[0]).toEqual({ kind: 'create', label: "Create branch 'topic'", query: 'topic' });
+    expect(dropdownRows(items, 'dev', { create })[0].kind).not.toBe('create');
+    expect(dropdownRows(items, 'a b', { create }).some((r) => r.kind === 'create')).toBe(false);
   });
 
   it('says how many are chosen', () => {
@@ -126,37 +127,13 @@ describe('picker rows', () => {
   });
 });
 
-describe('placement', () => {
-  const view = { width: 1000, height: 800 };
-  it('goes below its anchor, as wide as it within bounds', () => {
-    expect(placeList({ left: 100, top: 100, right: 400, bottom: 120 }, 300, view)).toEqual({
-      left: 100,
-      width: 300,
-      top: 122,
-      maxHeight: 670,
-    });
-    expect(placeList({ left: 100, top: 100, right: 120, bottom: 120 }, 300, view).width).toBe(260);
-    expect(placeList({ left: 0, top: 0, right: 900, bottom: 20 }, 300, view).width).toBe(480);
-  });
-
-  it('flips above when it does not fit below and there is more room there', () => {
-    const p = placeList({ left: 100, top: 700, right: 400, bottom: 720 }, 300, view);
-    expect(p).toEqual({ left: 100, width: 300, bottom: 102, maxHeight: 690 });
-    // Little room either way: the larger side.
-    expect(placeList({ left: 100, top: 300, right: 400, bottom: 320 }, 1000, view)).toEqual({
-      left: 100,
-      width: 300,
-      top: 322,
-      maxHeight: 470,
-    });
-  });
-
-  it("stays inside the window, and fills a phone's width less the gutters", () => {
-    expect(placeList({ left: 900, top: 10, right: 950, bottom: 30 }, 100, view).left).toBe(1000 - 260 - 8);
-    expect(placeList({ left: 40, top: 10, right: 90, bottom: 30 }, 100, { width: 360, height: 640 })).toMatchObject({
-      left: 8,
-      width: 344,
-    });
+describe('width', () => {
+  it('is its anchor’s within bounds, and a phone’s less the gutters', () => {
+    expect(listWidth(300, 1000)).toBe(300);
+    expect(listWidth(20, 1000)).toBe(260);
+    expect(listWidth(900, 1000)).toBe(480);
+    expect(listWidth(900, 490)).toBe(474);
+    expect(listWidth(50, 360)).toBe(344);
   });
 });
 
@@ -167,7 +144,7 @@ describe('the picker button', () => {
 
   function Single() {
     const [v, setV] = useState<string | undefined>('dev');
-    return createElement(Picker<string>, {
+    return createElement(Dropdown<string>, {
       items,
       value: v,
       'aria-label': 'Branch',
@@ -179,7 +156,7 @@ describe('the picker button', () => {
   }
   function Multi() {
     const [v, setV] = useState<string[]>([]);
-    return createElement(Picker<string>, {
+    return createElement(Dropdown<string>, {
       items,
       multiple: true,
       value: v,
@@ -371,7 +348,7 @@ describe('pick()', () => {
   });
 
   it('draws only the rows in view of a long list', async () => {
-    const many: PickerItem[] = Array.from({ length: 5000 }, (_, i) => ({ value: `b${i}`, label: `branch-${i}` }));
+    const many: DropdownItem[] = Array.from({ length: 5000 }, (_, i) => ({ value: `b${i}`, label: `branch-${i}` }));
     let result: Promise<string | undefined>;
     await act(async () => {
       result = pick(anchor, { items: many });
@@ -410,7 +387,7 @@ describe('pickMany()', () => {
   });
 
   it('supports Shift-range selection and onItemContextMenu on item rows', async () => {
-    const four: PickerItem[] = [
+    const four: DropdownItem[] = [
       { value: 'a', label: 'alpha' },
       { value: 'b', label: 'beta' },
       { value: 'c', label: 'gamma' },
@@ -458,11 +435,11 @@ describe('IME composition and scroll self-filter', () => {
     host.remove();
   });
 
-  it('ignores Enter, Escape and arrows during IME composition in Picker while still stopping propagation', async () => {
+  it('ignores Enter, Escape and arrows during IME composition while still stopping propagation', async () => {
     const onChange = vi.fn();
     const outerKey = vi.fn();
     host.addEventListener('keydown', outerKey);
-    await act(async () => root.render(createElement(Picker<string>, { items, value: 'main', onChange, 'aria-label': 'Branch' })));
+    await act(async () => root.render(createElement(Dropdown<string>, { items, value: 'main', onChange, 'aria-label': 'Branch' })));
     await act(async () => host.querySelector<HTMLButtonElement>('.picker-button')!.click());
     expect(popup()).not.toBeNull();
     expect(active()).toContain('main');
@@ -485,94 +462,73 @@ describe('IME composition and scroll self-filter', () => {
     host.removeEventListener('keydown', outerKey);
   });
 
-  it('does not reposition PickerList when scrolling .picker-list itself', async () => {
-    await act(async () => root.render(createElement(Picker<string>, { items, value: 'main', onChange: () => {}, 'aria-label': 'Branch' })));
+  it('stays where it is while its own rows scroll, and follows its button when what that is in scrolls', async () => {
+    await act(async () =>
+      root.render(createElement(Dropdown<string>, { items, value: 'main', onChange: () => {}, 'aria-label': 'Branch' })),
+    );
     const btn = host.querySelector<HTMLButtonElement>('.picker-button')!;
     await act(async () => btn.click());
     const rectSpy = vi.spyOn(btn, 'getBoundingClientRect');
     rectSpy.mockClear();
-
     const listEl = popup()!.querySelector<HTMLElement>('.picker-list')!;
     await act(async () => {
       listEl.dispatchEvent(new Event('scroll', { bubbles: false }));
     });
     expect(rectSpy).not.toHaveBeenCalled();
-
-    // Scrolling an ancestor / window still triggers repositioning.
+    // What its button is in scrolling: it stays open (it holds the search)
+    // and is placed again.
     await act(async () => {
-      window.dispatchEvent(new Event('scroll'));
+      host.dispatchEvent(new Event('scroll'));
     });
+    expect(popup()).not.toBeNull();
     expect(rectSpy).toHaveBeenCalled();
     rectSpy.mockRestore();
   });
 
-  it('lists the bundled family as a choice of the UI font, and once in the terminal font', async () => {
-    const prevScroll = Element.prototype.scrollIntoView;
-    Element.prototype.scrollIntoView = vi.fn();
-    const rowTexts = () => [...host.querySelectorAll<HTMLElement>('.font-row')].map((r) => r.textContent);
-    try {
-      const onChange = vi.fn();
-      await act(async () => root.render(createElement(FontPicker, { value: '', disabled: false, kind: 'ui', onChange })));
-      await act(async () => host.querySelector<HTMLButtonElement>('.font-picker-button')!.click());
-      await act(async () => {});
-      const bundled = t('settings.font.bundled', { font: 'JetBrains Mono' });
-      expect(rowTexts().slice(0, 2)).toEqual([t('settings.font.systemDefault'), bundled]);
-      // Found by search as well, with no "Use …" row for the same family.
-      const input = host.querySelector<HTMLInputElement>('.font-list input')!;
-      await act(async () => {
-        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
-        set.call(input, 'jetbrains mono');
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      });
-      expect(rowTexts()).toEqual([bundled]);
-      await act(async () => [...host.querySelectorAll<HTMLElement>('.font-row')][0].click());
-      expect(onChange).toHaveBeenCalledWith('JetBrains Mono');
+  // The font pickers are the kit's dropdown (settings/FontPicker.tsx): the
+  // computer's fonts are read on the first press, each row drawn in itself.
+  const openFonts = async () => {
+    const btn = document.body.querySelector<HTMLButtonElement>('.font-picker-button')!;
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      btn.click();
+    });
+    await flush();
+  };
 
-      // The terminal's default row is the bundled family; it is not listed twice.
-      await act(async () => root.render(createElement(FontPicker, { value: '', disabled: false, kind: 'terminal', onChange })));
-      await act(async () => host.querySelector<HTMLButtonElement>('.font-picker-button')!.click());
-      await act(async () => {});
-      expect(rowTexts().filter((r) => r?.includes('JetBrains Mono'))).toEqual([bundled]);
-    } finally {
-      Element.prototype.scrollIntoView = prevScroll;
-    }
+  it('lists the bundled family as a choice of the UI font, and once in the terminal font', async () => {
+    const onChange = vi.fn();
+    await act(async () => root.render(createElement(FontPicker, { value: '', kind: 'ui', onChange })));
+    await openFonts();
+    const bundled = t('settings.font.bundled', { font: 'JetBrains Mono' });
+    expect(shownRows().slice(0, 2)).toEqual([t('settings.font.systemDefault'), bundled]);
+    // Each row in its own face.
+    expect(document.body.querySelector<HTMLElement>('.picker-row:nth-child(2) .picker-label')?.style.fontFamily).toContain(
+      'JetBrains Mono',
+    );
+    // Found by search as well, with no "Use …" row for the same family.
+    await type('jetbrains mono');
+    expect(shownRows()).toEqual([bundled]);
+    await key('Enter');
+    expect(onChange).toHaveBeenCalledWith('JetBrains Mono');
+
+    // The terminal's default row is the bundled family; it is not listed twice.
+    await act(async () => root.render(createElement(FontPicker, { value: '', kind: 'terminal', onChange })));
+    await openFonts();
+    expect(shownRows().filter((r) => r?.includes('JetBrains Mono'))).toEqual([bundled]);
   });
 
-  it('ignores Enter, Escape and arrows during IME composition in FontPicker', async () => {
-    const prevScroll = Element.prototype.scrollIntoView;
-    Element.prototype.scrollIntoView = vi.fn();
-    try {
-      const onChange = vi.fn();
-      await act(async () => root.render(createElement(FontPicker, { value: '', disabled: false, kind: 'terminal-cjk', onChange })));
-      const btn = host.querySelector<HTMLButtonElement>('.font-picker-button')!;
-      await act(async () => btn.click());
-      const input = host.querySelector<HTMLInputElement>('.font-list input')!;
-      expect(input).not.toBeNull();
-
-      // Type a custom font query so selecting would trigger onChange.
-      await act(async () => {
-        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
-        set.call(input, 'Noto Sans CJK');
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      });
-      const sendKey = (k: string, init: KeyboardEventInit = {}) =>
-        act(async () => {
-          input.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true, ...init }));
-        });
-      await sendKey('ArrowDown', { isComposing: true });
-      await sendKey('Enter', { isComposing: true });
-      await sendKey('Enter', { keyCode: 229 });
-      await sendKey('Escape', { isComposing: true });
-      await sendKey('Escape', { keyCode: 229 });
-      expect(host.querySelector('.font-list')).not.toBeNull();
-      expect(onChange).not.toHaveBeenCalled();
-
-      // Non-composing Enter picks the custom font and closes.
-      await sendKey('Enter');
-      expect(onChange).toHaveBeenCalledWith('Noto Sans CJK');
-      expect(host.querySelector('.font-list')).toBeNull();
-    } finally {
-      Element.prototype.scrollIntoView = prevScroll;
-    }
+  it('offers a family typed that is not listed, and chooses it with Enter but not while composing', async () => {
+    const onChange = vi.fn();
+    await act(async () => root.render(createElement(FontPicker, { value: '', kind: 'terminal-cjk', onChange })));
+    await openFonts();
+    await type('Noto Sans CJK Test');
+    expect(shownRows()[0]).toBe(t('settings.font.use', { font: 'Noto Sans CJK Test' }));
+    await key('Enter', { isComposing: true });
+    await key('Enter', { keyCode: 229 });
+    expect(onChange).not.toHaveBeenCalled();
+    await key('Enter');
+    expect(onChange).toHaveBeenCalledWith('Noto Sans CJK Test');
+    expect(popup()).toBeNull();
   });
 });

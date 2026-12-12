@@ -9,6 +9,7 @@ import { BellOff, MoreHorizontal, SquareTerminal } from 'lucide-react';
 import { AgentIcon } from '../../../web/src/components/AgentIcon.tsx';
 import { StatusDot as DesktopStatusDot } from '../../../web/src/components/StatusDot.tsx';
 import '../../../web/src/styles/status-dots.css';
+import { IconButton } from '../../../web/src/ui/IconButton.tsx';
 import { ListRow } from '../../../web/src/ui/ListRow.tsx';
 import { since } from '../../../web/src/ui/time.ts';
 import { t } from '../i18n/index.ts';
@@ -59,13 +60,10 @@ export const pickProps = (pick: RowPick | undefined) =>
       }
     : {};
 
-/** A row's "⋯": the sheet of its actions, which holding the row opens too. */
+/** A row's "⋯": the sheet of its actions, which holding the row opens too
+ * (a long press on the "⋯" itself shows its name, longPress.ts). */
 export function RowMenuButton({ title, onMenu }: { readonly title: string; readonly onMenu: () => void }) {
-  return (
-    <button type="button" className="icon" aria-label={t('row.actions', { title })} title={t('row.actions', { title })} onClick={onMenu}>
-      <MoreHorizontal />
-    </button>
-  );
+  return <IconButton icon={<MoreHorizontal aria-hidden />} label={t('row.actions', { title })} onPress={onMenu} />;
 }
 
 /** A chat or an agent in a terminal. */

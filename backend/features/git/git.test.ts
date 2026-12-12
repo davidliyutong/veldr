@@ -373,9 +373,9 @@ test('raw', async () => {
 });
 
 // A file of the hub's own state on its host is refused to blob and raw as
-// the file routes refuse it (files/guard.ts): below admin anything in the
-// state directory, to everyone its secrets; the machine is not asked. A
-// viewer may read nothing of git at all.
+// the file routes refuse it (kernel/access/hubstate.ts): below admin
+// anything in the state directory, to everyone its secrets; the machine is
+// not asked. A viewer may read nothing of git at all.
 test('the hub state on its host', async () => {
   const home = mkdtempSync(join(tmpdir(), 'git-hub-guard-'));
   dirs.push(home);

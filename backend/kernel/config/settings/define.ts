@@ -11,7 +11,8 @@
 // words with the entity's name, docs/features/13-settings-and-appearance.md).
 // What the UIs need to render a setting well is here: what it requires of
 // other settings, when a change applies, whether it is advanced, which
-// control an enum takes and what its "inherit" option follows.
+// control an enum takes, whether its set of options grows and what its
+// "inherit" option follows.
 import { z } from 'zod';
 
 /** The type of a setting's value, as the API lists it. */
@@ -28,7 +29,9 @@ export type SettingOwner = 'ui' | 'backend';
 
 export type SettingValue = boolean | number | string | string[];
 
-/** When a change applies, when not at once: the UIs say so beside it. */
+/** When a change applies, when not at once: the UIs say so beside it
+ * ('reload': a change reloads the window, which reads it only when it
+ * starts). */
 export type Effect = 'reload' | 'newTerminals' | 'newPanes' | 'newChats' | 'reconnect' | 'restart' | 'coreStart';
 
 /** A setting matters only while another one has one of values (canonical
@@ -119,6 +122,12 @@ export interface Setting<T extends SettingValue = SettingValue> {
   readonly vocab?: string;
   /** An enum's control, when its vocabulary does not decide it. */
   readonly control?: Control;
+  /** Its set of options grows (a language, a font, a provider, values that
+   * come from data): an enum, or a string the UIs offer a list for. The UIs
+   * choose it from a list, never side by side, however few it has today,
+   * so adding one never changes its control; a growing setting may not be
+   * segmented (definitions refuses it). */
+  readonly growing?: boolean;
   /** The setting an enum's "inherit" value follows (the UIs show what it
    * resolves to). */
   readonly inheritsFrom?: string;
@@ -269,14 +278,17 @@ export function number(o: NumberOptions & { integer?: boolean }): Setting<number
 export const int = (o: NumberOptions): Setting<number> => number({ ...o, integer: true });
 
 /** A string without control characters, of at most MAX_STRING bytes;
- * multiline keeps line breaks and tabs. */
-export function text(o: Options<string> & { multiline?: boolean }): Setting<string> {
-  return o.multiline ? setting('string', multilineText, o, { multiline: true }) : setting('string', plainText, o);
+ * multiline keeps line breaks and tabs; growing: the UIs offer a list of
+ * values that grows (fonts, models, languages). */
+export function text(o: Options<string> & { multiline?: boolean; growing?: boolean }): Setting<string> {
+  const growing = o.growing ? { growing: true } : {};
+  return o.multiline ? setting('string', multilineText, o, { multiline: true, ...growing }) : setting('string', plainText, o, growing);
 }
 
 type EnumOptions<V extends string> = Options<V> & {
   vocab?: string;
   control?: Control;
+  growing?: boolean;
   inheritsFrom?: string;
   optionRequires?: Partial<Record<V, readonly Requirement[]>>;
 };
@@ -287,10 +299,12 @@ export function enumOf<const V extends readonly [string, ...string[]]>(values: V
     error: (iss) => (typeof iss.input === 'string' ? `must be one of ${values.join(', ')}` : 'must be a string'),
   });
   if (o.inheritsFrom && !values.includes('inherit')) throw new Error(`settings: inheritsFrom needs an "inherit" value`);
+  if (o.growing && o.control === 'segmented') throw new Error(`settings: a growing set of options cannot be segmented`);
   return setting('enum', schema as unknown as z.ZodType<V[number]>, o, {
     enum: values,
     ...(o.vocab ? { vocab: o.vocab } : {}),
     ...(o.control ? { control: o.control } : {}),
+    ...(o.growing ? { growing: true } : {}),
     ...(o.inheritsFrom ? { inheritsFrom: o.inheritsFrom } : {}),
     ...(o.optionRequires && Object.keys(o.optionRequires).length
       ? { optionRequires: o.optionRequires as Readonly<Record<string, readonly Requirement[]>> }

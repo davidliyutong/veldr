@@ -58,6 +58,9 @@ test('accelerators: one stroke, shifted punctuation as its character', () => {
   assert.deepEqual(accelerator('cmd+slash'), { accelerator: 'Super+/', cmd: true });
   assert.deepEqual(accelerator('ctrl+shift+slash'), { accelerator: 'Control+?', cmd: false });
   for (const key of ['ctrl+k c', 'ctrl+b shift+slash', 't', 'cmd+nope', '']) assert.equal(accelerator(key), undefined, key);
+  // A modifier held alone or tapped twice is the page's gesture (Show Key
+  // Hints), no menu key.
+  for (const key of ['cmd', 'ctrl', 'alt alt']) assert.equal(accelerator(key), undefined, key);
 });
 
 type Built = MenuItemConstructorOptions & { submenu: MenuItemConstructorOptions[] };
@@ -91,7 +94,12 @@ test('items show the first single-stroke key of their command and run it', () =>
   assert.equal(newTerminal.registerAccelerator, true);
   assert.equal(byCommand('pane.close').accelerator, 'Super+W');
   assert.equal(byCommand('tab.next').accelerator, 'Super+}');
-  assert.equal(byCommand('code.open').accelerator, 'Super+J');
+  // The dock's key, VS Code's for its panel; Open in VS Code has none.
+  assert.equal(byCommand('view.togglePanel').accelerator, 'Super+Alt+B');
+  assert.equal(byCommand('view.toggleDock').accelerator, 'Super+J');
+  assert.equal(byCommand('view.toggleDock').registerAccelerator, true);
+  assert.equal(byCommand('view.toggleDock').label, 'Toggle Bottom Panel');
+  assert.equal(byCommand('code.open').accelerator, undefined);
   assert.equal(byCommand('app.commandPalette').accelerator, 'Super+Shift+P');
   assert.equal(byCommand('app.keyboardShortcuts').accelerator, 'Super+/');
   assert.equal(byCommand('tab.close').accelerator, 'Super+Shift+W');

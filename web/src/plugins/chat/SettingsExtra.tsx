@@ -20,6 +20,7 @@ import {
   EmptyState,
   ErrorState,
   HoldButton,
+  IconButton,
   List,
   ListRow,
   LoadingState,
@@ -27,13 +28,13 @@ import {
   Section,
   StatusBadge,
   since,
+  Truncate,
   undoToast,
   useAsyncAction,
   type Status,
 } from '../../ui';
 import type { PluginSettingsProps } from '../api';
-import { FileExplorerService, serviceRegistry } from '../platform';
-import { isPluginOn } from '../registry';
+import { FileOpenerService, serviceRegistry } from '../platform';
 import { ChatFailure, chatApi, reasonText } from './api';
 import { stateLabel } from './ChatHeader';
 import { agentName, kindIcon, openChat } from './ops';
@@ -46,14 +47,14 @@ const errorText = (e: unknown) => (e instanceof ChatFailure ? reasonText(e) : e 
  * while the File Explorer is on. */
 function folderEntries(m: string, cwd: string): MenuEntry[] {
   const out: MenuEntry[] = [{ label: t('chat.manage.copyFolder'), icon: <Copy />, run: () => void copyWithFeedback(cwd) }];
-  const explorer = isPluginOn('files') ? serviceRegistry.peek(FileExplorerService) : undefined;
-  if (explorer)
+  const opener = serviceRegistry.peek(FileOpenerService);
+  if (opener)
     out.push({
       label: t('chat.manage.revealFolder'),
       icon: <FolderTree />,
       run: () => {
         useStore.getState().showSettingsTab(false);
-        explorer.revealInExplorer(m, cwd);
+        opener.revealInExplorer(m, cwd);
       },
     });
   return out;
@@ -78,8 +79,8 @@ export function ChatSettingsExtra({ viewOnly, machine }: PluginSettingsProps) {
     <div className="chat-manage" data-chat-manage>
       {/* Each machine's own: another machine starts over, and what was
           asked of the one before cannot land. */}
-      <Hosts key={machine ?? ''} viewOnly={viewOnly} machine={machine} />
-      {machine ? <Trusted key={machine} viewOnly={viewOnly} machine={machine} /> : <TrustedElsewhere />}
+      <Hosts key={`hosts:${machine ?? ''}`} viewOnly={viewOnly} machine={machine} />
+      {machine ? <Trusted key={`trusted:${machine}`} viewOnly={viewOnly} machine={machine} /> : <TrustedElsewhere />}
     </div>
   );
 }
@@ -246,15 +247,7 @@ function HostCard({
                   .join(' · ')}
                 actions={
                   <>
-                    <button
-                      type="button"
-                      className="icon sm"
-                      title={t('chat.manage.openChat')}
-                      aria-label={t('chat.manage.openChat')}
-                      onClick={open}
-                    >
-                      <ExternalLink />
-                    </button>
+                    <IconButton icon={ExternalLink} label={t('chat.manage.openChat')} onPress={open} />
                     {!viewOnly && s.state !== 'closed' && busyNow && (
                       // Ending a turn that runs: held (docs/features/52-ui-components.md,
                       // the guards); a click that cannot be held asks.
@@ -384,11 +377,7 @@ function Trusted({ viewOnly, machine }: { viewOnly: boolean; machine: string }) 
                   ])
                 }
                 icon={<FolderCheck />}
-                title={
-                  <span className="mono" title={f.cwd}>
-                    {f.cwd}
-                  </span>
-                }
+                title={<Truncate text={f.cwd} className="mono" />}
                 meta={Number.isFinite(at) ? t('chat.manage.trustedAt', { when: since(at) }) : undefined}
                 actions={
                   !viewOnly && (

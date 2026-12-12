@@ -21,7 +21,7 @@
 # version into machines-newer/ (hub-newer), which takes the nodes over
 # from the first (tests/nodes.spec.ts).
 #
-#   SKIP_WEB=1 scripts/e2e.sh       # reuse web/dist
+#   SKIP_WEB=1 scripts/e2e.sh       # reuse the web UI built into <E2E_DIR>/ui
 #   SKIP_BUILD=1 scripts/e2e.sh     # reuse dist/e2e
 #   E2E_DIR=dist/e2e-b scripts/e2e.sh  # build into another directory
 set -euo pipefail
@@ -99,8 +99,10 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
     native/build.sh release
   fi
   if [[ -z "${SKIP_WEB:-}" ]]; then
+    # Into this run's directory, not web/dist: runs with their own E2E_DIR
+    # build and serve their own UI side by side.
     echo "==> web"
-    (cd web && pnpm install --frozen-lockfile >/dev/null && pnpm run build >/dev/null)
+    (cd web && pnpm install --frozen-lockfile >/dev/null && pnpm exec tsc --noEmit -p . && pnpm exec vite build --outDir "$OUT/ui" --emptyOutDir >/dev/null)
   fi
   # The Mobile PWA as it is deployed (its static build), which the
   # screenshot generator serves to a phone-sized window.

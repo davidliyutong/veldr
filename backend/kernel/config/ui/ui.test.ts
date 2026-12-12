@@ -59,8 +59,14 @@ describe('ui settings', () => {
     const theme: 'system' | 'light' | 'dark' = s.get('appearance.theme');
     const muted: string[] = s.get('notifications.mutedAgents');
     expect([size, theme, muted]).toEqual([13, 'system', ['droid']]);
+    // The base tokens by default; contrast and motion follow the system.
+    const density: 'compact' | 'comfortable' = s.get('appearance.density');
+    const contrast: 'system' | 'standard' | 'high' = s.get('appearance.contrast');
+    const motion: 'system' | 'full' | 'reduced' = s.get('appearance.motion');
+    const wheel: boolean = s.get('appearance.wheelSteps');
+    expect([density, contrast, motion, wheel]).toEqual(['compact', 'system', 'system', true]);
     expect([s.get('appearance.uiFontFamily'), s.get('appearance.uiCjkFontFamily'), s.get('terminal.cjkFontFamily')]).toEqual(['', '', '']);
-    expect(s.bool('terminal.sshEnv', 'm')).toBe(true);
+    expect(Object.values(UI.settings).every((d) => d.owner === 'ui')).toBe(true);
   });
 
   // The tokens read from spec/tokens.json are the values backend/scripts/tokens.ts
@@ -93,6 +99,16 @@ describe('ui settings', () => {
     expect(accents).not.toContain(TOKEN_THEMES[0]);
     const materials = [...css.matchAll(/^:root\[data-material='([^']+)'\] \{$/gm)].map((m) => m[1]!);
     expect(TOKEN_MATERIALS.slice(1)).toEqual(materials);
+    // The densities but the base one (compact, the tokens' sizes) are the
+    // tokens' densities; high contrast and reduced motion have their
+    // blocks: the web UI sets these attributes from the settings.
+    const [base, ...densities] = UI.settings['appearance.density'].enum!;
+    expect(base).toBe('compact');
+    expect([...css.matchAll(/^:root\[data-density='([^']+)'\] \{$/gm)].map((m) => m[1]!)).toEqual(densities);
+    expect(UI.settings['appearance.contrast'].enum).toContain('high');
+    expect(css).toContain(":root[data-contrast='high'] {\n");
+    expect(UI.settings['appearance.motion'].enum).toContain('reduced');
+    expect(css).toContain(":root[data-motion='reduced'] {\n");
   });
 
   // The agents offered are the registry's kinds.

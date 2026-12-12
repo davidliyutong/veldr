@@ -1,4 +1,4 @@
-import { locale, t } from '../i18n';
+import { locale, t } from '../i18n/kit';
 
 const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
   ['day', 86_400_000],
@@ -22,4 +22,23 @@ export function ago(at: number, now = Date.now()): string {
  * after now was last read, is "just now", never "in 3 minutes". */
 export function since(at: number, now = Date.now()): string {
   return ago(Math.min(at, now), now);
+}
+
+/** How long a span (ms) is, to the second: "3 min 4 s". */
+export function duration(ms: number): string {
+  if (ms < 1000) return t('ui.duration.underSecond');
+  const s = Math.round(ms / 1000);
+  if (s < 60) return t('ui.duration.seconds', { n: s });
+  const m = Math.floor(s / 60);
+  if (m < 60) return t('ui.duration.minutes', { m, s: s % 60 });
+  return t('ui.duration.hours', { h: Math.floor(m / 60), m: m % 60 });
+}
+
+/** When something happened (ms): its time today, else its day and time. */
+export function when(ms: number): string {
+  const d = new Date(ms);
+  const today = d.toDateString() === new Date().toDateString();
+  return today
+    ? d.toLocaleTimeString(locale, { hour: '2-digit', minute: '2-digit' })
+    : d.toLocaleString(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 }

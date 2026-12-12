@@ -9,7 +9,7 @@ import { readLine, writeLine } from '#shared/proto/agentproto/index.ts';
 import type { AgentStream } from '#kernel/machines/transport/session.ts';
 import { waitFor } from '#kernel/testing.ts';
 import { tempHome, until } from '#machine/testing.ts';
-import { DirWatches, type WatchDir } from '#features/files/machine/watch.ts';
+import { DirWatchError, DirWatches, type WatchDir } from '#machine/dirwatch.ts';
 import { GitWatchError, type GitWatchCommand, type GitWatchEvent } from './protocol.ts';
 import { GitWatchSession } from './machine/watchStream.ts';
 import { GitNotWatched, GitWatches, GitWatchUnsupported, type GitWatcher, type GitWatchMessage } from './watch.ts';
@@ -67,10 +67,10 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
         recFire = onEvent;
         return { close: () => void (recClosed = true) };
       },
-      metaCoalesceMs: 5,
-      metaThrottleMs: 5,
-      worktreeCoalesceMs: 5,
-      worktreeThrottleMs: 5,
+      metaCoalesceMs: 0,
+      metaThrottleMs: 0,
+      worktreeCoalesceMs: 0,
+      worktreeThrottleMs: 0,
     });
 
     await s.add(root);
@@ -81,7 +81,7 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
     // Ignored recursive working-tree paths (.git, node_modules) raise no event.
     recFire?.('.git/index.lock');
     recFire?.('node_modules/pkg/index.js');
-    await new Promise((r) => setTimeout(r, 25));
+    await new Promise((r) => setTimeout(r, 0));
     expect(sent).toHaveLength(1);
 
     // Working-tree source edit increments worktreeRev.
@@ -141,6 +141,10 @@ describe.skipIf(process.platform === 'win32')('GitWatchSession (machine)', () =>
     await s.add(h.home);
     expect(sent).toEqual([{ repo: h.home, error: GitWatchError.NotRepo }]);
     s.close();
+  });
+
+  test('a directory refused is told with a code of the git watch protocol', () => {
+    expect(DirWatchError).toEqual({ Unsupported: GitWatchError.Unsupported, Limit: GitWatchError.Limit });
   });
 });
 

@@ -3,7 +3,9 @@
 // vault's values and seals them into the file, and opens a file and saves
 // its values, so no value reaches the page; the page holds the file
 // (ciphertext) and the passphrases typed, in memory only. Exporting is a
-// bulk release: it asks for the vault's passphrase again.
+// bulk release: it asks for the vault's passphrase again. Whether the
+// chosen or all are exported is a segmented control (two choices that stay
+// two); the file is chosen with the kit's FileField.
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Download, FileUp } from 'lucide-react';
 import { useStore } from '../../state/store';
@@ -21,7 +23,7 @@ import {
 } from './api';
 import { StrengthBar, chars, noManager } from './fields';
 import { MAX_FILE, MIN_FILE_PASSPHRASE, closeVaultDialog, exportFileName, saveFile, useVaultDialog } from './dialogs';
-import { Badge, Dialog, Select, StatusBadge } from '../../ui';
+import { Badge, Dialog, FileField, Segmented, Select, StatusBadge } from '../../ui';
 import './vault.css';
 
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -97,20 +99,19 @@ function ExportDialog({ names }: { names?: string[] }) {
     <Modal title={t('vault.export.title')} onSubmit={() => void submit()}>
       <div className="dialog-body vault-fields">
         {names?.length ? (
-          <div className="vault-modes" role="radiogroup">
-            {(['selected', 'all'] as const).map((s) => (
-              <label key={s} className={`vault-mode ${scope === s ? 'on' : ''}`}>
-                <input type="radio" name="scope" checked={scope === s} onChange={() => setScope(s)} />
-                <b>
-                  {s === 'selected' ? t('vault.export.selected', { n: selected.length }) : t('vault.export.all', { n: variables.length })}
-                </b>
-              </label>
-            ))}
-          </div>
+          <Segmented<'selected' | 'all'>
+            aria-label={t('vault.export.scope')}
+            options={[
+              { value: 'selected', label: t('vault.export.selected', { n: selected.length }) },
+              { value: 'all', label: t('vault.export.all', { n: variables.length }) },
+            ]}
+            value={scope}
+            onChange={setScope}
+          />
         ) : (
           <p className="vault-hint">{t('vault.export.all', { n: variables.length })}</p>
         )}
-        <div className="vault-chips" data-chosen>
+        <div className="ui-flow vault-chips" data-chosen>
           {chosen.slice(0, 40).map((n) => (
             <code key={n}>{n}</code>
           ))}
@@ -239,16 +240,16 @@ function ImportDialog() {
     return (
       <Modal title={t('vault.import.title')} onSubmit={() => void read()}>
         <div className="dialog-body vault-fields">
-          <label className="vault-field">
+          <div className="vault-field">
             <span>{t('vault.import.file')}</span>
-            <input
-              className="input"
-              type="file"
+            <FileField
+              label={t('vault.import.file')}
               accept=".json,application/json"
+              value={file}
               data-field="file"
-              onChange={(e) => void pick(e.target.files?.[0])}
+              onChange={(f) => void pick(f)}
             />
-          </label>
+          </div>
           <label className="vault-field">
             <span>{t('vault.import.filePassphrase')}</span>
             <input className="input" type="password" {...noManager} value={filePass} onChange={(e) => setFilePass(e.target.value)} />

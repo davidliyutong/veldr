@@ -1,10 +1,10 @@
-// The body of a preview pane (term/layout.ts PreviewLeaf): an image, video,
-// audio, PDF, text file or directory of the pane's machine, with the media
-// beside it in its directory one step away (← →). Stepping or entering a
-// directory shows that path in the same pane.
+// The body of a preview pane (term/layout.ts PreviewLeaf): a text file or
+// directory of the pane's machine, or its media (MediaView.tsx) with the
+// media beside it in its directory one step away (← →). Stepping or
+// entering a directory shows that path in the same pane.
 
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, Code as CodeIcon, Copy, Download, Eye, Image as ImageIcon, Search } from 'lucide-react';
+import { createElement, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import { ArrowLeft, ArrowRight, Code as CodeIcon, Copy, Download, Eye, FileQuestion, Search } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms } from '../state/terms';
 import { registerPane } from '../state/panes';
@@ -12,7 +12,6 @@ import * as L from '../term/layout';
 import { errorText, plainFailure, request } from '../lib/api';
 import { FileCode, fileUrl, formatSize, listDir, type RemoteStat } from '../lib/files';
 import { mediaExt } from '../terminal/links';
-import { actions } from '../actions';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { canDownload, startDownload } from '../download';
 import { paneFindKey, useFindTarget } from '../findTarget';
@@ -20,7 +19,8 @@ import { t } from '../i18n';
 import { keyHint } from '../keymap';
 import { selectionWithin, singleLineSeedWithin } from '../selectionActions';
 import { selectScope } from '../selectionScope';
-import { usePluginOn } from '../plugins/registry';
+import { CodeEditorService, useService } from '../plugins/platform';
+import { pluginMenuEntries } from '../plugins/registry';
 import { Code } from '../highlight/Code';
 import { languageOf } from '../highlight/languages';
 import { isMarkdownPath } from '../markdown/links';
@@ -28,164 +28,60 @@ import { Markdown } from '../markdown/Markdown';
 import { compileFindQuery, findTextMatches } from '../vt/find';
 import { PaneFindBar } from './FindBar';
 import { highlightDomMatches } from './domFind';
-import { FileBack, useFollowFile } from './PluginPane';
-import { PdfView, type PdfViewProps } from './PdfView';
-import { useMedia } from '../lib/mediaCache';
-import { copyImage } from '../lib/copyImage';
+import { MediaView } from './MediaView';
+import { FileBack, paneHeaderKey, useFollowFile } from './PluginPane';
 import { copyWithFeedback } from '../ui/toast';
+import {
+  createPaneHeaderStore,
+  EmptyState,
+  ErrorState,
+  List,
+  LoadingState,
+  PaneHeaderActions,
+  PaneHeaderSlot,
+  registerPaneHeader,
+  type ActionBarItem,
+} from '../ui';
+import { pathRef } from '../objects';
 import { usePersistentState } from '../lib/persistentState';
-import { docViewState } from '../lib/docViewState';
+import { defineDocViewKind, docViewState, isNonNegFinite, isRatio, roundNonNeg, roundRatio } from '../lib/docViewState';
 import { applyElementScroll, readElementScroll } from '../lib/viewScroll';
 import { PathBar } from './PathBar';
 import { FileIcon } from '../fileIcons';
 import { join, normalizeDir } from '../lib/paths';
+import { keepPaneZoom, keptPaneZoom, usePaneZoom, zoomStep } from '../zoom';
 
-const imageExt = /\.(png|jpe?g|gif|webp|avif|svg|bmp|ico)$/i;
-const videoExt = /\.(mp4|webm|mov|m4v|mkv|ogv)$/i;
-const audioExt = /\.(mp3|wav|ogg|flac|m4a|aac|opus)$/i;
+/** Where a text file's or directory's preview was scrolled to
+ * (lib/docViewState.ts); ratio places it again when its height changed
+ * (Markdown rendered or not). */
+export interface PreviewDocViewState {
+  kind: 'preview';
+  scrollTop: number;
+  scrollLeft?: number;
+  ratio?: number;
+}
+
+export const previewDocView = defineDocViewKind<PreviewDocViewState>({
+  kind: 'preview',
+  valid: (o) =>
+    isNonNegFinite(o.scrollTop) &&
+    (o.scrollLeft === undefined || isNonNegFinite(o.scrollLeft)) &&
+    (o.ratio === undefined || isRatio(o.ratio)),
+  isDefault: (s) => s.scrollTop <= 0 && (s.scrollLeft ?? 0) <= 0 && (s.ratio ?? 0) <= 0,
+  stored: (s) => ({
+    kind: 'preview',
+    scrollTop: roundNonNeg(s.scrollTop),
+    ...(s.scrollLeft !== undefined && s.scrollLeft > 0 ? { scrollLeft: roundNonNeg(s.scrollLeft) } : {}),
+    ...(s.ratio !== undefined ? { ratio: roundRatio(s.ratio) } : {}),
+  }),
+});
+
+/** A folder's entry's key in its listing: its name. */
+const entryKey = (e: RemoteStat) => e.name;
 
 export function dirname(p: string) {
   const i = p.lastIndexOf('/');
   return i > 0 ? p.slice(0, i) : '/';
-}
-
-/** Whether a path is shown by MediaView (an image, video, audio or PDF). */
-export const isMediaPath = (path: string) => mediaExt.test(path);
-
-/** An image, video, audio file or PDF of a machine, as large as fits.
- * Images and PDFs come from the media cache (lib/mediaCache.ts), shown at
- * once when the pane is shown again and read again when their file
- * changes (the pane follows it while shown, PluginDef.followFile); a PDF is
- * drawn by pdf.js (PdfView), which keeps the reader's place when it does.
- * With src, an image's or PDF's bytes come from that URL instead (a
- * version of the file in its repository, the Git plugin's diff), which is
- * not followed; a change of reload (not its first value) verifies them
- * (the diff read its sides again). pdf passes PdfView's own options on.
- * Video and audio stream from the file's URL, loaded again when it
- * changes. A video's box is the body's from its first frame
- * (.preview-video), its picture inside: the sizes the element reports
- * while a slow machine sends it (300×150, then the picture's) move
- * nothing. */
-export function MediaView({
-  m,
-  path,
-  pane,
-  shown = true,
-  src,
-  reload = 0,
-  pdf,
-  menu,
-}: {
-  m: string;
-  path: string;
-  pane?: string;
-  shown?: boolean;
-  src?: string;
-  reload?: number;
-  pdf?: Pick<PdfViewProps, 'scroll' | 'storageKey'>;
-  /** The file's entries of its context menu (Download, Copy Path,
-   * Reveal…), after an image's Copy Image. */
-  menu?: () => MenuEntry[];
-}) {
-  const [videoError, setVideoError] = useState(false);
-  const [reloadKey, setReloadKey] = useState(0);
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const audioRef = useRef<HTMLAudioElement>(null);
-  const machineStatus = useStore((s) => s.machines[m]?.status);
-  const prevMachine = useRef({ m, status: machineStatus });
-  const follow = useFollowFile();
-  // What reload counts from: a pane mounted later reads from the cache.
-  const reloaded = useRef(reload);
-  const media = useMedia(m, path, { shown, reload: reloadKey + reload - reloaded.current, follow: src ? undefined : follow, src });
-  const streamed = videoExt.test(path) || audioExt.test(path);
-  // Persist PDF reading progress unless this is an ephemeral git-diff `src`
-  // override or a ScrollLink-coordinated side-by-side diff (unless explicitly keyed).
-  const pdfStorageKey = useMemo(
-    () => pdf?.storageKey ?? (src || pdf?.scroll ? undefined : { m, pane, path }),
-    [pdf?.storageKey, pdf?.scroll, src, m, pane, path],
-  );
-  useEffect(() => setVideoError(false), [path, reloadKey]);
-  useEffect(() => {
-    const prev = prevMachine.current;
-    prevMachine.current = { m, status: machineStatus };
-    if (prev.m === m && prev.status !== 'ready' && machineStatus === 'ready') {
-      setVideoError(false);
-      setReloadKey((n) => n + 1);
-    }
-  }, [m, machineStatus]);
-  useEffect(() => {
-    if (!shown) {
-      videoRef.current?.pause();
-      audioRef.current?.pause();
-    }
-  }, [shown]);
-  // A video or audio file written again while shown is loaded again.
-  useEffect(() => {
-    if (!streamed || !shown || !follow) return;
-    let seen: string | undefined;
-    return follow(m, path, (s) => {
-      if (!s.exists) return;
-      const v = `${s.size}-${s.mtime}`;
-      if (seen !== undefined && seen !== v) setReloadKey((n) => n + 1);
-      seen = v;
-    });
-  }, [m, path, streamed, shown, follow]);
-  const url = src ?? fileUrl(m, path);
-  const failed = media?.status === 'error' && <div className="error pad">{media.error}</div>;
-  // The file's menu on the media itself; an image copies its picture too.
-  const onMenu = (e: React.MouseEvent<HTMLElement>) => {
-    const img = e.currentTarget instanceof HTMLImageElement ? e.currentTarget : undefined;
-    openMenu(e, [
-      ...(img ? [{ label: t('preview.copyImage'), icon: <ImageIcon />, run: () => void copyImage(img) }, 'sep' as const] : []),
-      ...(menu?.() ?? []),
-    ]);
-  };
-  return (
-    <>
-      {imageExt.test(path) &&
-        media &&
-        (failed ||
-          (media.status === 'loading' ? (
-            <div className="pad muted">{t('preview.loading')}</div>
-          ) : media.status === 'direct' ? (
-            <img src={`${url}&v=${encodeURIComponent(media.version ?? '')}`} alt={path} onContextMenu={onMenu} />
-          ) : (
-            <img src={media.url} alt={path} onContextMenu={onMenu} />
-          )))}
-      {videoExt.test(path) &&
-        (videoError ? (
-          <div className="pad muted">{t('preview.videoUnsupported')}</div>
-        ) : (
-          <video
-            key={reloadKey}
-            ref={videoRef}
-            className="preview-video"
-            src={url}
-            controls
-            autoPlay={shown}
-            loop
-            muted
-            playsInline
-            onError={() => setVideoError(true)}
-            onContextMenu={menu && onMenu}
-          />
-        ))}
-      {audioExt.test(path) && <audio key={reloadKey} ref={audioRef} src={url} controls autoPlay={shown} onContextMenu={menu && onMenu} />}
-      {/\.pdf$/i.test(path) &&
-        media &&
-        (failed || (
-          <PdfView
-            blob={media.status === 'ready' ? media.blob : undefined}
-            url={media.status === 'direct' ? url : undefined}
-            version={media.version}
-            title={path}
-            {...pdf}
-            storageKey={pdfStorageKey}
-            menu={menu}
-          />
-        ))}
-    </>
-  );
 }
 
 /** The text or directory entries previews showed last, by machine and path
@@ -213,6 +109,20 @@ function keepShown(key: string, shown: Shown) {
 /** Copies, saying that it did or why it could not. */
 const copyText = (value: string) => void copyWithFeedback(value);
 
+/** A preview pane as the workspace draws it: what its body says of its
+ * header (its file's actions, a PDF's page and zoom: ui/PaneHeaderSlot.tsx)
+ * goes into the pane's header (PaneHeader.tsx), which finds it by the pane,
+ * so a preview, Quick Look's PDF included, has one row of controls. */
+export function PreviewPaneInHeader(props: ComponentProps<typeof PreviewPane>) {
+  const [header] = useState(createPaneHeaderStore);
+  useLayoutEffect(() => registerPaneHeader(paneHeaderKey(props.m, props.pane), header), [props.m, props.pane, header]);
+  return (
+    <PaneHeaderSlot.Provider value={header}>
+      <PreviewPane {...props} />
+    </PaneHeaderSlot.Provider>
+  );
+}
+
 export function PreviewPane({
   m,
   pane,
@@ -229,11 +139,15 @@ export function PreviewPane({
   onActivate?(): void;
 }) {
   const viewOnly = useStore((s) => s.viewOnly);
-  const code = usePluginOn('vscode');
+  const codeEditor = useService(CodeEditorService);
   const [siblings, setSiblings] = useState<RemoteStat[]>([]);
   const init = shownLast.get(`${m}\n${path}`);
   const [dirEntries, setDirEntries] = useState<RemoteStat[] | undefined>(() => init?.dirEntries);
   const [error, setError] = useState<string>();
+  // Read for the first time (nothing shown before): its loading state.
+  const [loading, setLoading] = useState(false);
+  // A file of bytes, not text: said with what can be done with it.
+  const [binary, setBinary] = useState(false);
   const [text, setText] = useState<string | undefined>(() => init?.text);
   // Whether a Markdown file shows rendered: per file, kept in this window.
   const [rendered, setRendered] = usePersistentState('preview.rendered', true, { backing: 'session', scope: `${m}:${path}` });
@@ -264,6 +178,27 @@ export function PreviewPane({
   }, [m, machineStatus]);
 
   const isMedia = mediaExt.test(path);
+  // The pane's own zoom (a pinch, zoom.ts): its content's scale in percent,
+  // through the window zoom's levels, kept while the pane is open. A PDF
+  // zooms in its own viewer instead.
+  const isPdf = /\.pdf$/i.test(path);
+  const [scale, setScale] = useState(() => keptPaneZoom(m, pane) ?? 100);
+  const scaleRef = useRef(scale);
+  scaleRef.current = scale;
+  usePaneZoom(bodyRef, {
+    step: (dir) => setScale((s) => zoomStep(s, dir)),
+    zoomed: () => scaleRef.current !== 100,
+    reset: () => setScale(100),
+  });
+  useEffect(() => keepPaneZoom(m, pane, scale === 100 ? undefined : scale), [m, pane, scale]);
+  useEffect(
+    () => () => {
+      // Closed: its zoom goes with it.
+      const layout = terms.layout(m);
+      if (!layout || !L.findLeaf(layout, pane)) keepPaneZoom(m, pane, undefined);
+    },
+    [m, pane],
+  );
   const url = fileUrl(m, path);
   const show = (next: string) => terms.mutate(m, (l) => L.setPreviewPath(l, pane, next));
   const home = useStore((s) => s.machines[m]?.info?.home);
@@ -308,7 +243,7 @@ export function PreviewPane({
     const toggledRendered = prevRenderedRef.current !== rendered;
     prevRenderedRef.current = rendered;
     if (scrollRestoredRef.current === docKey && !toggledRendered) return;
-    const saved = docViewState.get({ m, pane, path }, 'preview');
+    const saved = docViewState.get({ m, pane, path }, previewDocView);
     scrollRestoredRef.current = docKey;
     if (!saved) {
       if (!toggledRendered) {
@@ -463,9 +398,11 @@ export function PreviewPane({
     const key = `${m}\n${path}`;
     const last = shownLast.get(key);
     setError(undefined);
+    setBinary(false);
     // Hydrate immediately from cached content (if any) without blanking the view.
     setText(last?.text);
     setDirEntries(last?.dirEntries);
+    setLoading(!isMedia && !last);
     (async () => {
       // A path without a media extension may be a text file or a directory.
       // Fetch the file first (single round-trip in the common case) and only
@@ -499,7 +436,7 @@ export function PreviewPane({
             shownLast.delete(key);
             setText(undefined);
             setDirEntries(undefined);
-            setError(t('preview.binary'));
+            setBinary(true);
             return;
           }
           if (ac.signal.aborted) return;
@@ -509,6 +446,8 @@ export function PreviewPane({
           keepShown(key, { text: next, etag: r.headers.get('ETag') ?? undefined });
         } catch (e) {
           if (!ac.signal.aborted) setError(errorText(e));
+        } finally {
+          if (!ac.signal.aborted) setLoading(false);
         }
       }
     })();
@@ -540,7 +479,7 @@ export function PreviewPane({
 
   const onBodyContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest('.pdf-view, .find-bar')) return;
+    if (target?.closest('.find-bar')) return;
     const rawSel = selectionWithin(e.currentTarget)?.text ?? '';
     const seed = singleLineSeedWithin(e.currentTarget);
     const entries: MenuEntry[] = [];
@@ -550,15 +489,62 @@ export function PreviewPane({
     openMenu(e, entries);
   };
 
-  /** What the shown file offers in its menus: Open in VS Code, Copy Path,
-   * Download. */
-  const fileItems = (): MenuEntry[] => [
-    ...(!viewOnly && code
-      ? [{ label: t('preview.openInCode'), icon: <CodeIcon />, run: () => void actions.openInCode(m, path, 1, undefined, pane) }]
-      : []),
-    { label: t('preview.copyPath'), icon: <Copy />, run: () => copyText(path) },
-    ...(canDownload(m) ? [{ label: t('preview.download'), icon: <Download />, run: () => void startDownload(m, [path]) }] : []),
+  /** What a path offers in its menus: plugin file actions (e.g. Open in VS
+   * Code), Copy Path, Download. */
+  const itemsOf = (p: string, isDir: boolean): MenuEntry[] => [
+    ...(!viewOnly ? pluginMenuEntries(pathRef(m, p, isDir), { line: 1, from: pane, includeMedia: true }) : []),
+    { label: t('preview.copyPath'), icon: <Copy />, run: () => copyText(p) },
+    ...(canDownload(m) ? [{ label: t('preview.download'), icon: <Download />, run: () => void startDownload(m, [p]) }] : []),
   ];
+  /** What the shown file offers in its menus. */
+  const fileItems = (): MenuEntry[] => itemsOf(path, dirEntries !== undefined);
+
+  // The header's items (one row, the pane's: PaneHeaderSlot): stepping
+  // through the media of the folder, the Markdown view, then Download and
+  // Open in VS Code, which the pane's "⋯" offers too and fold first. Its
+  // place among the media of the folder is its state, beside the title.
+  const stepping = siblings.length > 1 && index >= 0;
+  const headerItems: ActionBarItem[] = [];
+  if (stepping) {
+    headerItems.push(
+      { id: 'preview.previous', label: t('preview.previous'), icon: ArrowLeft, shortcut: '←', priority: 30, onPress: () => go(-1) },
+      { id: 'preview.next', label: t('preview.next'), icon: ArrowRight, shortcut: '→', priority: 30, onPress: () => go(1) },
+    );
+  }
+  if (isMarkdown && text !== undefined) {
+    headerItems.push({
+      id: 'preview.view',
+      label: rendered ? t('preview.source') : t('preview.rendered'),
+      icon: rendered ? CodeIcon : Eye,
+      priority: 40,
+      onPress: () => setRendered(!rendered),
+    });
+  }
+  if (canDownload(m)) {
+    headerItems.push({
+      id: 'preview.download',
+      label: t('preview.download'),
+      icon: Download,
+      priority: 10,
+      inMenu: true,
+      onPress: () => void startDownload(m, [path]),
+    });
+  }
+  if (!viewOnly && codeEditor) {
+    headerItems.push({
+      id: 'preview.openInCode',
+      label: codeEditor.openLabel,
+      icon: createElement(codeEditor.icon),
+      priority: 5,
+      inMenu: true,
+      onPress: () => void codeEditor.openFile(m, path, { line: 1, from: pane }),
+    });
+  }
+  const position = stepping ? (
+    <span className="preview-position">
+      {index + 1}/{siblings.length}
+    </span>
+  ) : undefined;
 
   const renderPlainHighlighted = () => {
     if (text === undefined) return null;
@@ -598,36 +584,7 @@ export function PreviewPane({
       }}
     >
       <FileBack m={m} path={path} onBack={() => setLoads((n) => n + 1)} />
-      <div className="preview-toolbar">
-        {siblings.length > 1 && index >= 0 && (
-          <>
-            <button className="icon" title={t('preview.previous')} onClick={() => go(-1)}>
-              <ArrowLeft />
-            </button>
-            <span className="muted small">
-              {index + 1}/{siblings.length}
-            </span>
-            <button className="icon" title={t('preview.next')} onClick={() => go(1)}>
-              <ArrowRight />
-            </button>
-          </>
-        )}
-        <span className="spacer" />
-        {isMarkdown && text !== undefined && (
-          <button
-            className="icon"
-            title={rendered ? t('preview.source') : t('preview.rendered')}
-            aria-label={rendered ? t('preview.source') : t('preview.rendered')}
-            onClick={() => setRendered(!rendered)}
-          >
-            {rendered ? <CodeIcon /> : <Eye />}
-          </button>
-        )}
-        {canDownload(m) && <button onClick={() => startDownload(m, [path])}>{t('preview.download')}</button>}
-        {!viewOnly && code && (
-          <button onClick={() => void actions.openInCode(m, path, 1, undefined, pane)}>{t('preview.openInCode')}</button>
-        )}
-      </div>
+      <PaneHeaderActions config={{ status: position, actions: headerItems, order: 1 }} label={t('pane.actions')} />
       {finding && canFindText && (
         <PaneFindBar
           className="preview-find-bar"
@@ -652,11 +609,32 @@ export function PreviewPane({
       <div
         className="preview-body"
         ref={bodyRef}
+        style={scale === 100 || isPdf ? undefined : { zoom: scale / 100 }}
         {...(!isMedia || error ? selectScope : undefined)}
         onScroll={onBodyScroll}
         onContextMenu={onBodyContextMenu}
       >
-        {error && <div className="error pad">{error}</div>}
+        {loading && !error && text === undefined && !dirEntries && <LoadingState>{t('preview.loading')}</LoadingState>}
+        {error && (
+          <div className="preview-note">
+            <ErrorState onRetry={() => setLoads((n) => n + 1)}>{error}</ErrorState>
+          </div>
+        )}
+        {binary && (
+          <div className="preview-note" data-preview-binary="">
+            <EmptyState
+              icon={<FileQuestion />}
+              action={canDownload(m) ? { label: t('preview.download'), onPress: () => void startDownload(m, [path]) } : undefined}
+              secondary={
+                !viewOnly && codeEditor
+                  ? { label: codeEditor.openLabel, onPress: () => void codeEditor.openFile(m, path, { line: 1, from: pane }) }
+                  : undefined
+              }
+            >
+              {t('preview.binary')}
+            </EmptyState>
+          </div>
+        )}
         {isMedia && <MediaView m={m} path={path} pane={pane} shown={shown} menu={fileItems} />}
         {text !== undefined &&
           (isMarkdown && rendered ? (
@@ -670,14 +648,24 @@ export function PreviewPane({
           ))}
         {dirEntries && (
           <div className="dir-list">
-            <PathBar path={path} home={home} onGo={show} />
-            {dirEntries.map((e) => (
-              <div key={e.name} className="dir-entry" onClick={() => show(join(normalizeDir(path), e.name))}>
-                <FileIcon name={e.name} kind={e.is_dir ? 'dir' : 'file'} />
-                <span className="ellipsis">{e.name}</span>
-                <span className="muted small">{e.is_dir ? '' : formatSize(e.size)}</span>
-              </div>
-            ))}
+            <List<RemoteStat>
+              label={t('preview.folderList', { path })}
+              items={dirEntries}
+              getKey={entryKey}
+              textValue={entryKey}
+              refOf={(e) => pathRef(m, join(normalizeDir(path), e.name), e.is_dir)}
+              onAction={(_key, e) => show(join(normalizeDir(path), e.name))}
+              rowMenu={(tg) => (tg.items[0] ? itemsOf(join(normalizeDir(path), tg.items[0].name), tg.items[0].is_dir) : [])}
+              header={<PathBar path={path} home={home} onGo={show} />}
+              empty={t('preview.emptyFolder')}
+              renderRow={(e) => (
+                <>
+                  <FileIcon name={e.name} kind={e.is_dir ? 'dir' : 'file'} />
+                  <span className="ellipsis dir-entry-name">{e.name}</span>
+                  <span className="dir-entry-size">{e.is_dir ? '' : formatSize(e.size)}</span>
+                </>
+              )}
+            />
           </div>
         )}
       </div>

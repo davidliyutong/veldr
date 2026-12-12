@@ -1,27 +1,18 @@
-// Composer attachments hook: image paste/drop/pick, file chips, explorer row drops, and FilePicker popover.
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type ClipboardEvent,
-  type Dispatch,
-  type DragEvent,
-  type RefObject,
-  type SetStateAction,
-} from 'react';
+// Composer attachments hook: image paste/drop/pick, file chips, files and
+// folders dropped or pasted (the kit's drop target: the explorer's rows, a
+// folder's preview; cut with ⌘X), and whether the FilePicker popover is open.
+import { useCallback, useEffect, useState, type ClipboardEvent, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { relativePosix } from '../../lib/paths';
-import { useDismiss } from '../../components/useDismiss';
 import { t } from '../../i18n';
-import { carriesPaths, draggedPaths, takesPaths } from '../../pathsDrag';
+import { disabledReasonText } from '../../ui/disabled';
+import { takePastedObjects, useDropTarget, type DropTargetOptions, type DropVerdict } from '../../ui/DropTarget';
+import { pathRefs, type DragOffer } from '../../ui/objectTransfer';
 import { formatBytes, MAX_ATTACHMENTS, MAX_FILE_ATTACHMENTS, readImage, type Attachment } from '../attach';
 import { MAX_PROMPT } from '../model';
 import type { ChatSource, FileSuggestion } from '../source';
 import type { Failure } from './ComposerBanners';
 import { clearGenOf, draftOf, keepDraft, type ComposerDraft } from './drafts';
 import { attachErrorText } from './mentions';
-import { placeConfigMenu, type ConfigMenuPlace } from './ModeControls';
 
 export function useComposerAttachments({
   source,
@@ -57,9 +48,6 @@ export function useComposerAttachments({
   fail: (message: string) => void;
 }) {
   const [filePickerOpen, setFilePickerOpen] = useState(false);
-  const [filePickerPlace, setFilePickerPlace] = useState<ConfigMenuPlace>();
-  const [dragging, setDragging] = useState(false);
-  const filePopRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (viewOnly && filePickerOpen) setFilePickerOpen(false);
@@ -72,30 +60,6 @@ export function useComposerAttachments({
     },
     [plusBtnRef],
   );
-
-  useDismiss(filePickerOpen, filePopRef, () => closeFilePicker(false), plusBtnRef);
-
-  const updateFilePickerPlace = useCallback(() => {
-    const btn = plusBtnRef.current;
-    if (!btn) return;
-    setFilePickerPlace(
-      placeConfigMenu(btn.getBoundingClientRect(), 360, { width: window.innerWidth, height: window.innerHeight }, 400, 340, 'left'),
-    );
-  }, [plusBtnRef]);
-
-  useLayoutEffect(() => {
-    if (!filePickerOpen) {
-      setFilePickerPlace(undefined);
-      return;
-    }
-    updateFilePickerPlace();
-    window.addEventListener('resize', updateFilePickerPlace);
-    window.addEventListener('scroll', updateFilePickerPlace, true);
-    return () => {
-      window.removeEventListener('resize', updateFilePickerPlace);
-      window.removeEventListener('scroll', updateFilePickerPlace, true);
-    };
-  }, [filePickerOpen, updateFilePickerPlace]);
 
   const addFileChips = useCallback(
     (list: FileSuggestion[]) => {
@@ -194,9 +158,46 @@ export function useComposerAttachments({
     [viewOnly, canImages, agent, draftRef, source, live, updateDraft, setAttachments, setFailed, fail],
   );
 
+  // Files and folders of the chat's machine attach as files, as the file
+  // picker attaches them (folders too: the agent reads them where they
+  // are); another machine's are refused, saying so. Files of the computer
+  // attach as images.
+  const describeDrop = (offer: DragOffer): DropVerdict => {
+    if (textOnly) return undefined;
+    if (viewOnly) return { refuse: disabledReasonText('viewOnly') };
+    if (!offer.refs && !offer.kinds.size)
+      return canImages ? t('conversation.drop.images') : { refuse: t('conversation.attach.noImages', { agent }) };
+    if (!base?.m) return undefined;
+    // From another window: checked at the drop.
+    if (!offer.refs) return t('conversation.drop.attach');
+    const p = pathRefs(offer.refs);
+    if (!p || p.m !== base.m) return { refuse: t('conversation.drop.otherMachine') };
+    return p.paths.length === 1 ? t('conversation.drop.attach') : t('conversation.drop.attachN', { n: p.paths.length });
+  };
+  const dropOptions: DropTargetOptions = {
+    kinds: ['file', 'dir'],
+    files: true,
+    describe: describeDrop,
+    onDrop: (d) => {
+      if (!d.refs) return addFiles(Array.from(d.dataTransfer?.files ?? []));
+      const p = pathRefs(d.refs);
+      if (!p || !base) return;
+      const root = base.dir || '/';
+      addFileChips(
+        p.paths.map((path) =>
+          p.dirs.has(path) ? { path, label: relativePosix(root, path), isDir: true } : { path, label: relativePosix(root, path) },
+        ),
+      );
+      inputRef.current?.focus();
+    },
+  };
+  const drop = useDropTarget<HTMLDivElement>(dropOptions);
+
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     // A field of text alone takes a paste's text, as the field does.
     if (textOnly) return;
+    // Files cut (⌘X) attach as their drop does.
+    if (takePastedObjects(dropOptions, e)) return;
     const raw = Array.from(e.clipboardData?.files ?? []);
     const list = raw.length
       ? raw
@@ -209,65 +210,16 @@ export function useComposerAttachments({
     addFiles(list);
   };
 
-  const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types ?? []).includes('Files');
-  // Rows of the file explorer of the chat's machine attach as files, as the
-  // file picker attaches them (folders too: the agent reads them where they
-  // are); rows of another machine are refused.
-  const takesRows = (e: DragEvent) => !viewOnly && !!base?.m && takesPaths(e.dataTransfer, base.m);
-
-  const onDragOver = (e: DragEvent<HTMLDivElement>) => {
-    if (textOnly) return;
-    if (carriesPaths(e.dataTransfer)) {
-      if (!takesRows(e)) return;
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'copy';
-      setDragging(true);
-      return;
-    }
-    if (viewOnly || !hasFiles(e)) return;
-    e.preventDefault();
-    e.dataTransfer.dropEffect = canImages ? 'copy' : 'none';
-    setDragging(true);
-  };
-
-  const onDrop = (e: DragEvent<HTMLDivElement>) => {
-    setDragging(false);
-    if (textOnly) return;
-    if (carriesPaths(e.dataTransfer)) {
-      if (!takesRows(e)) return;
-      e.preventDefault();
-      const rows = draggedPaths(e.dataTransfer, base!.m);
-      if (!rows) return;
-      const dirs = new Set(rows.dirs);
-      const root = base!.dir || '/';
-      addFileChips(
-        rows.paths.map((path) =>
-          dirs.has(path) ? { path, label: relativePosix(root, path), isDir: true } : { path, label: relativePosix(root, path) },
-        ),
-      );
-      inputRef.current?.focus();
-      return;
-    }
-    if (viewOnly || !hasFiles(e)) return;
-    e.preventDefault();
-    addFiles(Array.from(e.dataTransfer.files));
-  };
-
   return {
     filePickerOpen,
     setFilePickerOpen,
-    filePickerPlace,
-    filePopRef,
     closeFilePicker,
-    dragging,
-    setDragging,
+    drop,
     addFileChips,
     replaceFileChips,
     removeFileChip,
     addFiles,
     removeAttachment,
     onPaste,
-    onDragOver,
-    onDrop,
   };
 }

@@ -25,7 +25,7 @@ import {
 
 function withTempDir(fn: (dir: string) => Promise<void> | void) {
   return async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'veldr-webapps-test-'));
+    const dir = mkdtempSync(join(tmpdir(), 'webapps-test-'));
     try {
       await fn(dir);
     } finally {

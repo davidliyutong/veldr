@@ -12,10 +12,8 @@
     transform: rotate(360deg);
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .spin {
-    animation: none;
-  }
+:root[data-motion='reduced'] .spin {
+  animation: none;
 }
 
 /* ---- buttons ---- */
@@ -358,6 +356,12 @@ button.danger:not(.primary):not(:disabled),
 .ui-hold.danger::before {
   background: var(--error);
 }
+/* One that cannot act now (disabledReason) looks as a disabled button and
+   stays hoverable, its hint saying why. */
+.ui-hold[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
 .ui-hold[data-holding]::before {
   animation: ui-hold-fill var(--hold-ms, 700ms) linear forwards;
 }
@@ -398,30 +402,28 @@ button.danger:not(.primary):not(:disabled),
     --hold-left: 0;
   }
 }
-@media (prefers-reduced-motion: reduce) {
-  .ui-hold[data-holding]::before {
-    animation-timing-function: steps(3, jump-end);
-  }
-  .ui-hold[data-holding]::after {
-    content: counter(hold-left);
-    counter-reset: hold-left var(--hold-left);
-    position: absolute;
-    right: 0;
-    bottom: calc(100% + 6px);
-    z-index: 5;
-    min-width: 1.6em;
-    padding: 3px 6px;
-    border-radius: var(--radius-sm);
-    /* The accent, opaque under every window material (a page background
-       would show what it covers through it). */
-    background: var(--accent);
-    color: var(--on-accent);
-    font-size: var(--fs-sm);
-    font-variant-numeric: tabular-nums;
-    text-align: center;
-    pointer-events: none;
-    animation: ui-hold-count var(--hold-ms, 700ms) steps(3, jump-end) forwards;
-  }
+:root[data-motion='reduced'] .ui-hold[data-holding]::before {
+  animation-timing-function: steps(3, jump-end);
+}
+:root[data-motion='reduced'] .ui-hold[data-holding]::after {
+  content: counter(hold-left);
+  counter-reset: hold-left var(--hold-left);
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 5;
+  min-width: 1.6em;
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+  /* The accent, opaque under every window material (a page background
+     would show what it covers through it). */
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  pointer-events: none;
+  animation: ui-hold-count var(--hold-ms, 700ms) steps(3, jump-end) forwards;
 }
 
 /* ---- controls moved here from settings.css and controls.css ---- */
@@ -476,7 +478,13 @@ button.disclosure {
   border-radius: var(--radius);
   overflow: hidden;
 }
+/* The button centers what it holds (an icon, a label, a count), so nothing
+   inline sits on the text's baseline above the others. */
 .segmented button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   white-space: nowrap;
   border: none;
   border-radius: 0;
@@ -535,9 +543,7 @@ button.disclosure {
   min-width: 14rem;
 }
 .list-items {
-  display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 6px;
 }
 .list-chip {
@@ -610,17 +616,39 @@ button.danger-text:not(:disabled) {
 }
 
 /* ---- selection ---- */
-/* The bar of a list's selection (SelectionBar): the count, the actions on
-   the rows selected, Clear. */
+/* The bar of a list's selection (SelectionBar), one line in the place of
+   a header's second row: Select all with its name, the count, the actions
+   on the rows selected, Done or Clear at the end. */
 .ui-selection-bar {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
   min-width: 0;
   min-height: var(--h-row);
   padding: 2px 8px;
   font-size: var(--fs-sm);
+}
+.ui-selection-all {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ui-selection-all > input {
+  margin: 0;
+}
+/* Its one line is an ActionBar across the bar: Select all, the count and
+   the actions from the start, Done or Clear at the end. */
+.ui-selection-bar > .ui-action-bar {
+  flex: 1 1 auto;
+  justify-content: flex-start;
+  gap: 6px;
+}
+.ui-selection-bar .ui-action-end {
+  margin-left: auto;
 }
 .ui-selection-count {
   color: var(--fg-dim);
@@ -628,12 +656,9 @@ button.danger-text:not(:disabled) {
   white-space: nowrap;
 }
 .ui-selection-actions {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 4px;
-  flex: 1;
-  min-width: 0;
 }
 /* The band dragged over a list's rows (useMarquee). */
 .ui-marquee {
@@ -677,4 +702,1990 @@ button.danger-text:not(:disabled) {
 .ui-row > .inline-edit {
   flex: 1;
   margin: 4px 0 4px 6px;
+}
+
+/* ---- tooltip ---- */
+/* A control's hint (Tooltip.tsx): its label, its key at the end in the
+   menus' quieter color, why it cannot act below. Placed by React Aria in
+   a portal, above the content (its layer comes inline, as the placement);
+   it fades in and out with the motion tokens (none with reduced motion) and
+   at once when it follows another. */
+.ui-tooltip {
+  /* The stack raises it above the overlay its trigger is in. */
+  z-index: var(--ds-layer-tooltip);
+  width: max-content;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 3px 8px;
+  background: var(--bg-2);
+  color: var(--fg);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 4px 12px var(--shadow);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  animation: ui-tooltip-in var(--ds-motion-enter) ease-out both;
+}
+.ui-tooltip[data-instant] {
+  animation: none;
+}
+.ui-tooltip[data-exiting] {
+  animation: ui-tooltip-out var(--ds-motion-exit) ease-in both;
+}
+@keyframes ui-tooltip-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes ui-tooltip-out {
+  to {
+    opacity: 0;
+  }
+}
+.ui-tooltip-line {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+/* Line breaks of the text stay, as a native title kept them. */
+.ui-tooltip-label {
+  white-space: pre-line;
+}
+.ui-tooltip-key {
+  margin-left: auto;
+  font: inherit;
+  color: var(--fg-dim);
+  white-space: nowrap;
+}
+.ui-tooltip-reason {
+  display: block;
+  margin-top: 2px;
+  color: var(--fg-dim);
+  white-space: pre-line;
+}
+
+/* ---- overlays: enter and exit ---- */
+/* Every overlay of the stack (overlay.ts: data-overlay, its layer) fades in
+   as it opens and out as it closes (data-state, presence.tsx), over the
+   motion tokens' durations (none with reduced motion); a dialog's box also
+   grows from a little smaller. Only opacity and a transform on the box:
+   menus and lists measure themselves as they open. While it leaves, it
+   takes no pointer. */
+[data-overlay][data-state='open'] {
+  animation: ui-overlay-in var(--ds-motion-enter) ease-out;
+}
+[data-overlay][data-state='closed'] {
+  animation: ui-overlay-out var(--ds-motion-exit) ease-in forwards;
+  pointer-events: none;
+}
+[data-overlay][data-state='open'] > [data-overlay-box] {
+  animation: ui-overlay-box-in var(--ds-motion-enter) ease-out;
+}
+[data-overlay][data-state='closed'] > [data-overlay-box] {
+  animation: ui-overlay-box-out var(--ds-motion-exit) ease-in forwards;
+}
+@keyframes ui-overlay-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes ui-overlay-out {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes ui-overlay-box-in {
+  from {
+    transform: scale(0.98);
+  }
+}
+@keyframes ui-overlay-box-out {
+  to {
+    transform: scale(0.98);
+  }
+}
+
+/* ---- icon buttons ---- */
+/* A button that is an icon (IconButton.tsx): a control high and square, its
+   icon the size the place gives (data-size: md in heads and toolbars, sm
+   inline in rows), quiet until the pointer is on it. It is drawn whole here,
+   over the page's plain button look, so it looks the same in the Mobile PWA
+   and wherever it is put. A toggle that is on takes the accent; one that
+   cannot act (aria-disabled, never `disabled`, so its tooltip can say why)
+   is dimmed and stays hoverable and focusable; a destructive one is red only
+   under the pointer, and quiet on touch screens. The focus ring is every
+   control's (:focus-visible). */
+.ui-icon-button {
+  --ui-icon-button-size: var(--ds-size-control);
+  --ui-icon-button-icon: var(--ds-size-icon);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: var(--ui-icon-button-size);
+  height: var(--ui-icon-button-size);
+  min-width: 0;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  font: inherit;
+  line-height: 1;
+  color: var(--fg-dim);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.ui-icon-button[data-size='sm'] {
+  --ui-icon-button-size: var(--ds-size-control-small);
+  --ui-icon-button-icon: var(--ds-size-icon-small);
+}
+.ui-icon-button > :is(svg, img, .lucide) {
+  flex: none;
+  width: var(--ui-icon-button-icon);
+  height: var(--ui-icon-button-icon);
+}
+@media (hover: hover) {
+  .ui-icon-button:hover:not([aria-disabled='true']) {
+    color: var(--fg);
+    background: var(--bg-3);
+  }
+  .ui-icon-button[data-danger]:hover:not([aria-disabled='true']) {
+    color: var(--error);
+    background: color-mix(in srgb, var(--error) 12%, transparent);
+  }
+}
+.ui-icon-button[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.ui-icon-button[aria-expanded='true'] {
+  color: var(--fg);
+  background: var(--bg-3);
+}
+.ui-icon-button[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* ---- popovers ---- */
+/* A float anchored to a control or a point (Popover.tsx): the menus' and
+   pickers' surface. React Aria places it inline (position, top, left, its
+   greatest height) and the stack gives its z-index; its root is data-float,
+   which material.css keeps opaque under a see-through window. Its content
+   scrolls when the window is too short for it. Focused itself (no field
+   took the keyboard), it draws no ring: its content shows where the
+   keyboard is. */
+.ui-popover {
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: min(420px, calc(100vw - 16px));
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px;
+  color: var(--fg);
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 32px var(--shadow);
+  font-size: var(--fs-md);
+  outline: none;
+}
+.ui-popover:focus-visible {
+  outline: none;
+}
+
+/* ---- menu sheets ---- */
+/* A menu on a touch screen (MenuSheet.tsx): a sheet at the foot of what
+   holds it, over the backdrop, the large radius at its top, on the bars'
+   grey; no shadow: the backdrop sets it apart. What holds it keeps it clear
+   of the screen's edges (the Mobile PWA's safe areas). Its items are the
+   rows of a flush list; one that cannot act is dimmed, saying why on its
+   second line, and a destructive one is red. */
+.ui-sheet-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: var(--ds-layer-dialog);
+  display: flex;
+  align-items: flex-end;
+  background: var(--backdrop);
+}
+.ui-sheet {
+  width: 100%;
+  max-height: 80%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px 0 8px;
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  background: var(--bg-1);
+}
+.ui-sheet-title {
+  padding: 12px 16px 6px;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-weight: 600;
+}
+.ui-sheet-menu {
+  min-width: 0;
+}
+.ui-sheet-item[aria-disabled='true'] {
+  color: var(--fg-dim);
+  cursor: default;
+}
+.ui-sheet-item[data-danger]:not([aria-disabled='true']) {
+  color: var(--error);
+}
+@media (hover: hover) {
+  .ui-list.flush > .ui-row.openable[data-disabled]:hover {
+    background: transparent;
+  }
+}
+
+/* ---- toolbars and panel headers ---- */
+/* A toolbar (ActionBar.tsx): one line a control high that never wraps; its
+   controls keep their size and what does not fit folds into its "⋯" (the
+   script sets its flex basis to its full width and its min-width to its
+   least). Fields shrink between their preferred and least widths. Folded
+   content of the caller's own stays mounted, out of the flow and hidden;
+   the measuring layer draws every item in its full form, unseen. */
+.ui-action-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 0 1 auto;
+  gap: 2px;
+  min-width: 0;
+  height: var(--ds-size-control);
+  overflow: hidden;
+  white-space: nowrap;
+}
+.ui-action-measure {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: flex;
+  width: max-content;
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+.ui-action-measure > * {
+  flex: none;
+}
+.ui-action-custom,
+.ui-action-end {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+  height: 100%;
+}
+.ui-action-custom:empty {
+  display: none;
+}
+.ui-action-custom[data-folded] {
+  position: absolute;
+  top: 0;
+  left: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+/* A button with its text (and an icon before it), as quiet as an icon
+   button; its measuring twin is a span, drawn the same. */
+.ui-action-text {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+  box-sizing: border-box;
+  height: var(--ds-size-control);
+  min-height: 0;
+  margin: 0;
+  padding: 0 6px;
+  font: inherit;
+  font-size: var(--fs-md);
+  line-height: 1;
+  color: var(--fg-dim);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.ui-action-text > .lucide {
+  width: var(--ds-size-icon-small);
+  height: var(--ds-size-icon-small);
+}
+@media (hover: hover) {
+  .ui-action-text:hover {
+    background: transparent;
+  }
+  .ui-action-text:hover:not([aria-disabled='true']) {
+    color: var(--fg);
+    background: var(--bg-3);
+  }
+  .ui-action-text[data-danger]:hover:not([aria-disabled='true']) {
+    color: var(--error);
+  }
+}
+.ui-action-text[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.ui-action-text[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
+.ui-action-field {
+  flex: 0 1 auto;
+  box-sizing: border-box;
+  height: var(--ds-size-control-small);
+  min-height: 0;
+  padding: 0 6px;
+  font: inherit;
+  font-size: var(--fs-md);
+  color: var(--fg);
+  background: var(--field);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  outline: none;
+}
+.ui-action-field:focus {
+  border-color: var(--accent);
+}
+.ui-action-field-ghost {
+  display: block;
+  height: 1px;
+}
+/* A folded custom item's icon in the "⋯" menu: its button's own, copied. */
+.ui-action-dom-icon {
+  display: inline-flex;
+}
+.ui-action-dom-icon > svg {
+  width: 100%;
+  height: 100%;
+}
+/* A pane content's header line drawn by itself, under no pane header
+   (PaneHeaderSlot.tsx PaneHeaderActions): its status, then its toolbar at
+   the end; one line that never wraps. */
+.ui-pane-bar {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  min-width: 0;
+  height: var(--h-toolbar);
+  padding: 0 4px 0 10px;
+  overflow: hidden;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fs-md);
+}
+.ui-pane-bar > .ui-action-bar {
+  margin-left: auto;
+}
+.ui-pane-bar-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* A panel's header (PanelHeader.tsx): the title and the actions on one
+   line a header high, the tabs below on one line, then the scope and the
+   filter. Nothing in it wraps. */
+.ui-panel-header {
+  display: flex;
+  flex-direction: column;
+  flex: none;
+  min-width: 0;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.ui-panel-header-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--ds-size-header);
+  min-width: 0;
+  padding: 0 4px 0 12px;
+}
+/* The title gives way before the actions fold (its shrink, weighed by its
+   width, against the bar's 1), and keeps its ellipsis. */
+.ui-panel-header-title {
+  flex: 0 6 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  font-size: var(--fs-sm);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+}
+.ui-panel-header-title[data-draggable] {
+  cursor: grab;
+  -webkit-app-region: no-drag;
+}
+.ui-panel-header-actions {
+  margin-left: auto;
+}
+/* The tabs: text on one baseline (the button itself centers its icon,
+   text and count; nothing inline sits on the text's baseline), the one
+   shown underlined in the accent. */
+.ui-panel-tabs {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  height: var(--ds-size-tab-row);
+  min-width: 0;
+  padding: 0 4px 0 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--line);
+}
+.ui-panel-tablist {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.ui-panel-tabs > .ui-icon-button {
+  align-self: center;
+}
+.ui-panel-tab {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 5px;
+  height: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 0 6px;
+  font: inherit;
+  font-size: var(--fs-md);
+  line-height: 1;
+  color: var(--fg-dim);
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: inset 0 -2px 0 transparent;
+  cursor: pointer;
+}
+.ui-panel-tab > .lucide {
+  display: block;
+  width: var(--ds-size-icon-small);
+  height: var(--ds-size-icon-small);
+}
+.ui-panel-tab[aria-selected='true'] {
+  color: var(--fg);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+@media (hover: hover) {
+  .ui-panel-tab:hover {
+    background: transparent;
+  }
+  .ui-panel-tab:hover:not([aria-selected='true']):not(:disabled) {
+    color: var(--fg);
+  }
+}
+.ui-panel-tab:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.ui-panel-tab[data-folded] {
+  position: absolute;
+  top: 0;
+  left: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.ui-panel-tab-label {
+  white-space: nowrap;
+}
+.ui-panel-tab-badge {
+  padding: 0 5px;
+  font-size: var(--fs-xs);
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-dim);
+  background: var(--bg-3);
+  border-radius: 999px;
+}
+.ui-panel-header-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 4px 8px;
+  white-space: nowrap;
+}
+.ui-panel-header-filter {
+  flex: 1 1 auto;
+  min-width: 4rem;
+  height: var(--ds-size-control-small);
+  min-height: 0;
+  padding: 0 6px;
+  font: inherit;
+  font-size: var(--fs-md);
+  color: var(--fg);
+  background: var(--field);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  outline: none;
+}
+.ui-panel-header-filter:focus {
+  border-color: var(--accent);
+}
+
+/* ---- find bar ---- */
+/* A pane's find bar (FindBar.tsx): floating at its pane's top right over
+   the content, stacked within the pane, or inline in a strip (over a
+   native view, which would hide a float). Its query and toggles look like
+   one field; the replace row's field lines up under it (a grid of fields
+   and actions). It fades in as it opens and out as it closes. */
+.find-bar {
+  position: absolute;
+  z-index: 5;
+  top: 6px;
+  right: 12px;
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
+  display: flex;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 3px;
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: 0 6px 18px var(--shadow);
+}
+.find-bar[data-state='open'] {
+  animation: ui-overlay-in var(--ds-motion-enter) ease-out;
+}
+.find-bar[data-state='closed'] {
+  animation: ui-overlay-out var(--ds-motion-exit) ease-in forwards;
+  pointer-events: none;
+}
+.find-bar.inline {
+  position: static;
+  max-width: 100%;
+  box-shadow: none;
+}
+.find-rows {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(3rem, 1fr) auto;
+  align-items: center;
+  gap: 3px 2px;
+}
+.find-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.find-field {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  padding-right: 1px;
+  background: var(--field);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+}
+.find-field:focus-within {
+  border-color: var(--accent);
+}
+.find-field.none {
+  border-color: var(--error);
+}
+.find-input {
+  flex: 1 1 auto;
+  width: 14rem;
+  min-width: 2rem;
+  font: inherit;
+  color: var(--fg);
+  background: transparent;
+  border: 0;
+  outline: none;
+  padding: 2px 6px;
+}
+.find-count {
+  flex: none;
+  min-width: 4.5em;
+  padding: 0 4px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+/* ---- fields: inline forms, quick input, number fields ---- */
+/* A field's label above it, what is wrong under it (red, the field's border
+   too), a line that says more in grey. */
+.ui-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.ui-field-label {
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.ui-field-message {
+  color: var(--error);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+}
+.ui-field-message button.link {
+  color: inherit;
+  font-size: inherit;
+}
+.ui-field-description {
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.ui-field-input[aria-invalid='true'],
+.ui-field-input[aria-invalid='true']:focus {
+  border-color: var(--error);
+}
+/* An inline form (InlineForm.tsx): in a row, its fields side by side with
+   Submit and Cancel after them; in a popover, stacked under their labels. */
+.ui-inline-form {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.ui-inline-form-fields {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+.ui-inline-form[data-layout='row'] .ui-field {
+  flex: 0 1 8rem;
+}
+.ui-inline-form[data-layout='row'] .ui-field[data-grow] {
+  flex: 1 1 12rem;
+}
+.ui-inline-form[data-layout='stack'] .ui-inline-form-fields {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+.ui-inline-form-actions {
+  flex: none;
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.ui-inline-form[aria-busy='true'] .ui-field-input {
+  opacity: 0.6;
+}
+.ui-inline-form-popover {
+  width: min(320px, calc(100vw - 16px));
+}
+/* A file chosen from this computer (FileField.tsx): its button, then the
+   name chosen, cut to the line. */
+.ui-file-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ui-file-field > button {
+  flex: none;
+  white-space: nowrap;
+}
+.ui-file-field > button > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.ui-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-file-name[data-empty] {
+  color: var(--fg-dim);
+}
+/* A color (ColorField.tsx): its swatch and hex value on a button, a
+   popover with the area, the hue and the hex field. */
+.ui-color-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 0 6px 0 4px;
+  background: var(--field);
+  font-family: var(--mono);
+}
+.ui-color-field.inherited {
+  color: var(--fg-dim);
+  border-style: dashed;
+}
+.ui-color-hex {
+  white-space: nowrap;
+}
+.ui-color-swatch {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  border-radius: var(--radius-xs);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fg) 25%, transparent);
+}
+.ui-color-popover {
+  padding: 10px;
+}
+.ui-color-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: 13rem;
+}
+.ui-color-area {
+  position: relative;
+  height: 9rem;
+  border-radius: var(--radius-sm);
+  touch-action: none;
+}
+.ui-color-hue {
+  position: relative;
+  height: 0.8rem;
+  border-radius: var(--radius-sm);
+  touch-action: none;
+}
+.ui-color-thumb {
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--on-accent);
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--shadow);
+  box-sizing: border-box;
+}
+.ui-color-hue .ui-color-thumb {
+  top: 50%;
+}
+.ui-color-thumb:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.ui-color-input {
+  width: 100%;
+  font-family: var(--mono);
+}
+/* A quick input (QuickInput.tsx): one line, the palette's look, its
+   suggestions under it. */
+.ui-popover.ui-quick-input {
+  width: min(560px, calc(100vw - 32px));
+  max-width: none;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+.ui-quick-input-title {
+  padding: 8px 12px 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.ui-quick-input-field {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  font-size: var(--fs-lg);
+  padding: 8px 12px;
+  color: var(--fg);
+  background: transparent;
+  border: none;
+  outline: none;
+}
+.ui-quick-input > .ui-field-message {
+  padding: 0 12px 6px;
+}
+.ui-quick-input-suggestions {
+  border-top: 1px solid var(--line);
+}
+.ui-quick-input-suggestions[hidden] {
+  display: none;
+}
+.ui-quick-input-list {
+  max-height: 40vh;
+  overflow: auto;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+}
+.ui-quick-input-option {
+  padding: 0 8px;
+  min-height: var(--ds-size-row);
+  display: flex;
+  align-items: center;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ui-quick-input-option[data-focused] {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+/* A number field (NumberField.tsx): a field with two small steppers at its
+   end; dimmed when it cannot be changed. */
+.ui-number-field {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.ui-number-group {
+  display: inline-flex;
+  align-items: stretch;
+  height: var(--ctl);
+  background: var(--field);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+}
+.ui-number-group:focus-within {
+  border-color: var(--accent);
+}
+.ui-number-field[data-invalid] .ui-number-group {
+  border-color: var(--error);
+}
+.ui-number-group[aria-disabled='true'] {
+  opacity: 0.5;
+}
+.ui-number-input {
+  width: 5rem;
+  min-width: 0;
+  padding: 0 6px;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg);
+  background: transparent;
+  border: none;
+  outline: none;
+}
+.ui-number-steppers {
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--line);
+}
+.ui-number-step {
+  flex: 1 1 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  min-height: 0;
+  padding: 0;
+  line-height: 1;
+  color: var(--fg-dim);
+  background: transparent;
+  border: none;
+  border-radius: 0;
+}
+.ui-number-step > .lucide {
+  width: 10px;
+  height: 10px;
+}
+.ui-number-step:disabled,
+.ui-number-step[aria-disabled='true'] {
+  opacity: 0.4;
+}
+@media (hover: hover) {
+  .ui-number-step:hover:not(:disabled) {
+    color: var(--fg);
+    background: var(--bg-3);
+  }
+}
+
+/* ---- feedback: the notification area, notices, tasks, presence ---- */
+/* The window's notification area (notifications.tsx): request cards above
+   toasts at the bottom right, over the status bar (in a window without one,
+   in its corner). Only the lists it holds take the pointer (the gaps
+   between their items too, so that the pointer moving from one toast to
+   the next does not leave the area and let their time run); the rest of
+   its box leaves it to what lies under. The requests scroll when the window
+   is too short for them; their box reaches past its edges so that the
+   cards' shadows are not cut. Its z-index is the stack's (overlay.ts) while
+   it shows something. */
+.ui-notifications {
+  position: fixed;
+  right: 14px;
+  bottom: calc(var(--h-status) + 12px);
+  z-index: var(--ds-layer-notification);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: calc(100vw - 28px);
+  max-height: calc(100vh - var(--h-status) - 24px);
+  pointer-events: none;
+  outline: none;
+}
+.ui-notifications[data-corner] {
+  bottom: 12px;
+  max-height: calc(100vh - 24px);
+}
+.ui-notify-requests {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-height: 0;
+  width: min(400px, calc(100vw - 28px));
+  margin: -8px -14px -24px;
+  padding: 8px 14px 24px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ui-notify-requests:empty,
+.ui-toasts:empty {
+  display: none;
+}
+.ui-request-stack,
+.ui-toasts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ui-toasts {
+  flex: none;
+  align-items: flex-end;
+}
+.ui-request-stack,
+.ui-toasts {
+  pointer-events: auto;
+}
+.ui-request,
+.ui-toast {
+  animation: ui-notify-in var(--ds-motion-enter) ease-out;
+}
+@keyframes ui-notify-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+/* A toast that leaves fades out over the exit's time (notifications.tsx
+   keeps it that long; none with reduced motion), taking no pointer. */
+.ui-toast[data-state='closed'] {
+  animation: ui-notify-out var(--ds-motion-exit) ease-in forwards;
+  pointer-events: none;
+}
+@keyframes ui-notify-out {
+  to {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+/* A toast is plain; one that reports a failure or a warning has an icon
+   and a bar of its color, a success the icon. */
+.ui-toast {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(420px, calc(100vw - 28px));
+  padding: 6px 6px 6px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--bg-2);
+  box-shadow: 0 8px 24px var(--shadow);
+}
+.ui-toast > button {
+  flex: none;
+}
+.ui-toast-msg {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ui-toast-icon {
+  flex: none;
+  width: var(--ic);
+  height: var(--ic);
+}
+.ui-toast[data-kind='success'] .ui-toast-icon {
+  color: var(--done);
+}
+.ui-toast[data-kind='warning'] {
+  box-shadow:
+    inset 3px 0 0 var(--warning),
+    0 8px 24px var(--shadow);
+}
+.ui-toast[data-kind='warning'] .ui-toast-icon {
+  color: var(--warning);
+}
+.ui-toast[data-kind='error'] {
+  box-shadow:
+    inset 3px 0 0 var(--error),
+    0 8px 24px var(--shadow);
+}
+.ui-toast[data-kind='error'] .ui-toast-icon {
+  color: var(--error);
+}
+
+/* The notification history (NotificationHistory.tsx): the status bar's
+   bell with its unseen count (the accent's, the error's when a failure is
+   among them), and the list above it, which scrolls within the popover. */
+.ui-history-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.ui-history-trigger[data-tone='accent'] {
+  color: var(--accent);
+}
+.ui-history-trigger[data-tone='error'] {
+  color: var(--error);
+}
+.ui-history-count {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+.ui-popover.ui-history {
+  width: min(420px, calc(100vw - 16px));
+  padding: 0;
+}
+.ui-history-body {
+  display: flex;
+  flex-direction: column;
+  max-height: min(60vh, 480px);
+  min-height: 0;
+}
+.ui-history-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  min-height: var(--ds-size-toolbar);
+  padding: 0 6px 0 10px;
+  border-bottom: 1px solid var(--line);
+}
+.ui-history-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-history-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.ui-history-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  padding: 4px 0;
+}
+/* A message is read whole here: it wraps rather than being cut. */
+.ui-history-entry .ui-row-title > .ellipsis {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-weight: 400;
+}
+.ui-history-entry .ui-row-meta {
+  white-space: normal;
+}
+.ui-history-entry[data-kind='success'] .ui-row-icon {
+  color: var(--done);
+}
+.ui-history-entry[data-kind='warning'] .ui-row-icon {
+  color: var(--warning);
+}
+.ui-history-entry[data-kind='error'] .ui-row-icon {
+  color: var(--error);
+}
+.ui-history-action {
+  flex: none;
+  white-space: nowrap;
+}
+.ui-history-action[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+/* A request card (RequestCard.tsx): a bar of its tone at the start. */
+.ui-request {
+  --bar: var(--accent);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-lg);
+  background: var(--bg-2);
+  box-shadow:
+    inset 3px 0 0 var(--bar),
+    0 12px 32px var(--shadow);
+  font-size: var(--fs-md);
+}
+.ui-request:focus {
+  outline: none;
+}
+.ui-request:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+}
+.ui-request[data-tone='neutral'] {
+  --bar: var(--fg-mute);
+}
+.ui-request[data-tone='warning'] {
+  --bar: var(--warning);
+}
+.ui-request[data-tone='danger'] {
+  --bar: var(--error);
+}
+.ui-request .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.ui-request-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ui-request-head > .lucide {
+  width: var(--ic);
+  height: var(--ic);
+  color: var(--bar);
+}
+.ui-request-title {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ui-request-left {
+  flex: none;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.ui-request-text {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.ui-request-source {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.ui-request-answers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ui-request-buttons {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ui-request-buttons > button {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+/* In the flow of a record (a conversation): no shadow nor entrance (a
+   windowed list mounts it again as it scrolls); answered, it is settled:
+   no bar, its icon muted, how it was answered in its place. */
+.ui-request[data-inline] {
+  background: var(--bg-1);
+  box-shadow: inset 3px 0 0 var(--bar);
+  animation: none;
+}
+.ui-request[data-inline]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+}
+.ui-request[data-settled] {
+  background: none;
+  box-shadow: none;
+}
+.ui-request[data-settled] .ui-request-head > .lucide {
+  color: var(--fg-mute);
+}
+.ui-request-outcome {
+  color: var(--fg-mute);
+  font-size: var(--fs-sm);
+}
+.ui-request-error {
+  font-size: var(--fs-sm);
+}
+
+/* Content that flows onto more lines: chips, swatches, names, a legend,
+   a gallery, the words of a question. The one rule that wraps
+   (web/scripts/kitRules.mjs): a row of controls stays one line and folds
+   into its "⋯" (ActionBar), so a row that wraps says by this class that it
+   is content. Its user's own class gives the gap and the alignment. */
+.ui-flow {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+/* A text cut to its line (Truncate.tsx). */
+.ui-truncate {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A pane's or panel's notice (NoticeBar.tsx): one line, never two; the
+   text gives way to the actions, which fold into a "⋯" (an ActionBar). */
+.ui-notice {
+  --tone: var(--fg-mute);
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  min-width: 0;
+  min-height: var(--h-toolbar);
+  padding: 0 4px 0 10px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--tone) 10%, var(--bg));
+  font-size: var(--fs-md);
+}
+.ui-notice[data-tone='accent'] {
+  --tone: var(--accent);
+}
+.ui-notice[data-tone='success'] {
+  --tone: var(--done);
+}
+.ui-notice[data-tone='warning'] {
+  --tone: var(--warning);
+}
+.ui-notice[data-tone='danger'] {
+  --tone: var(--error);
+}
+.ui-notice > .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--tone);
+}
+/* The text keeps some width while the actions fold (both give way by
+   their widths, the text no further than its least). */
+.ui-notice-text {
+  flex: 1 1 auto;
+  min-width: 6em;
+}
+.ui-notice-actions {
+  flex-wrap: nowrap;
+  gap: 4px;
+}
+.ui-notice-actions button {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* Who else views it (PresenceIndicator.tsx): initials that overlap a
+   little, then "View only". */
+.ui-presence {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-width: 0;
+}
+.ui-presence-faces {
+  display: inline-flex;
+  align-items: center;
+  outline: none;
+}
+.ui-presence-faces:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 1px;
+  border-radius: var(--radius-sm);
+}
+.ui-presence-face {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
+  border: 1px solid var(--bg-1);
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1;
+}
+.ui-presence-face + .ui-presence-face {
+  margin-left: -5px;
+}
+.ui-presence-face[data-view-only] {
+  background: var(--bg-3);
+  color: var(--fg-dim);
+}
+.ui-presence-more {
+  background: var(--bg-3);
+  color: var(--fg-dim);
+}
+.ui-presence-view-only {
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+
+/* A long task (TaskProgress.tsx): its bar fills, or a stripe runs along it
+   while how far it is is unknown (still under reduced motion). */
+.ui-task {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.ui-task-head,
+.ui-task-detail,
+.ui-task-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.ui-task-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-task-percent {
+  flex: none;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.ui-task-bar {
+  position: relative;
+  height: 4px;
+  overflow: hidden;
+  border-radius: var(--radius-sm);
+  background: var(--bg-3);
+}
+.ui-task-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width var(--ds-motion-enter) linear;
+}
+.ui-task[data-state='failed'] .ui-task-fill {
+  background: var(--error);
+}
+.ui-task[data-indeterminate] .ui-task-fill {
+  width: 30%;
+  animation: ui-task-run 1.2s ease-in-out infinite;
+}
+:root[data-motion='reduced'] .ui-task[data-indeterminate] .ui-task-fill {
+  width: 100%;
+  opacity: 0.5;
+  animation: none;
+}
+@keyframes ui-task-run {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+.ui-task-detail {
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.ui-task[data-state='failed'] .ui-task-detail {
+  color: var(--error);
+}
+.ui-task-item {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-task-actions {
+  justify-content: flex-end;
+}
+.ui-task-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  white-space: nowrap;
+}
+.ui-task-summary > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.ui-task-summary-eta {
+  color: var(--fg-dim);
+}
+
+/* An empty place's buttons (EmptyState): the next step first; a failure's
+   (ErrorState) at its end. */
+.ui-empty-title {
+  color: var(--fg);
+}
+.ui-empty-actions,
+.ui-error-actions {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+}
+.ui-error-actions {
+  flex: none;
+}
+
+/* ---- collections (Collection.tsx: List, Tree, Table) ---- */
+/* The header's second row (or the selection bar), then the rows. The rows'
+   space fills what the list is given, so a press below the last row is
+   the empty space's (its menu, a band). */
+.ui-collection {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.ui-collection-head {
+  flex: none;
+  min-width: 0;
+}
+.ui-collection-grid {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  outline: none;
+}
+.ui-collection-grid:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+/* The rows' space keeps a first load's placeholder rows' height
+   (--ui-reserve rows), so the rows coming do not move what is below. */
+.ui-collection-body {
+  --ui-reserve: 0;
+  flex: 1;
+  min-height: calc(var(--h-row) * var(--ui-reserve));
+  overflow: auto;
+}
+/* Where Tab leaves the rows from: focusable, never seen. */
+.ui-collection-edge {
+  display: block;
+  height: 0;
+  overflow: hidden;
+  outline: none;
+}
+/* A row: at least the density's row high (--h-row); windowed rows are
+   placed at their offsets, each the height given. A tree's rows give
+   their depth (--ui-level). */
+.ui-collection-row {
+  --ui-level: 0;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: var(--h-row);
+  padding: 0 4px 0 8px;
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.ui-collection-window {
+  position: relative;
+}
+.ui-collection-window > .ui-collection-row {
+  position: absolute;
+  left: 0;
+  right: 0;
+  min-height: 0;
+}
+@media (hover: hover) {
+  .ui-collection-row:hover {
+    background: var(--bg-2);
+  }
+}
+.ui-collection-row[aria-current='true'] {
+  background: var(--bg-3);
+}
+.ui-collection-row[aria-selected='true'] {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+/* Cut (⌘X), waiting to be pasted where it goes (objectTransfer.ts). */
+.ui-collection-row[data-cut] {
+  opacity: 0.55;
+}
+.ui-collection-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+.ui-collection-content {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+/* A row's own controls and its "⋯": under the pointer, on keyboard focus
+   and on a selected row; always on touch screens, which have no hover. */
+.ui-collection-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.ui-collection-actions [data-row-menu] {
+  opacity: 0;
+}
+.ui-collection-row:focus-within [data-row-menu],
+.ui-collection-row[aria-selected='true'] [data-row-menu] {
+  opacity: 1;
+}
+@media (hover: hover) {
+  .ui-collection-row:hover [data-row-menu] {
+    opacity: 1;
+  }
+}
+@media (hover: none) {
+  .ui-collection-actions [data-row-menu] {
+    opacity: 1;
+  }
+}
+/* A row's check box in the selection mode. */
+.ui-collection-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-xs);
+  color: var(--on-accent);
+}
+.ui-collection-check > .lucide {
+  width: 100%;
+  height: 100%;
+  stroke-width: 3;
+}
+.ui-collection-row[aria-selected='true'] .ui-collection-check {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+/* A row that cannot be selected (a group's head) keeps the box's room. */
+.ui-collection-check[data-no-check] {
+  border-color: transparent;
+}
+/* A tree's indent (--ui-level, its depth) is the disclosure's, so check
+   boxes line up at the start. */
+.ui-tree-disclosure {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  margin-inline-start: calc(var(--ui-level) * 12px);
+  color: var(--fg-dim);
+}
+.ui-tree-disclosure > .lucide {
+  width: 100%;
+  height: 100%;
+  transition: transform var(--ds-motion-enter) ease-out;
+}
+.ui-tree-disclosure[data-open] > .lucide {
+  transform: rotate(90deg);
+}
+/* A table: every row (the header's too) a grid of the columns' tracks
+   (--ui-table-columns, from its columns' widths, the "⋯"'s last), a check
+   box's track first in the selection mode. */
+.ui-collection[data-collection='table'] {
+  --ui-table-columns: minmax(0, 1fr);
+  --ui-table-check: calc(var(--ic-sm) + 8px);
+  --ui-table-more: calc(var(--ctl-sm) + 4px);
+}
+.ui-table-row {
+  display: grid;
+  grid-template-columns: var(--ui-table-columns);
+  align-items: center;
+  column-gap: 8px;
+}
+.ui-collection[data-selecting] .ui-table-row {
+  grid-template-columns: var(--ui-table-check) var(--ui-table-columns);
+}
+.ui-table-head {
+  flex: none;
+  border-bottom: 1px solid var(--line);
+}
+.ui-table-head > .ui-table-row {
+  min-height: var(--h-row);
+  padding: 0 4px 0 8px;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.ui-table-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.ui-table-cell[data-align='end'] {
+  justify-content: flex-end;
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+}
+.ui-table-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  line-height: inherit;
+}
+@media (hover: hover) {
+  .ui-table-sort:hover {
+    background: transparent;
+    color: var(--fg);
+  }
+}
+.ui-table-sort > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+/* A first load's rows (and a branch's children loading): a bar where the
+   text will be, pulsing unless motion is reduced. */
+.ui-collection-placeholder {
+  pointer-events: none;
+}
+/* PlaceholderRows: those of a list that draws its own rows. */
+.ui-placeholder-rows {
+  flex: none;
+}
+.ui-skeleton {
+  display: block;
+  height: 0.6em;
+  margin-inline-start: calc(var(--ui-level) * 12px);
+  border-radius: var(--radius-xs);
+  background: var(--bg-3);
+  animation: ui-skeleton 1.2s ease-in-out infinite alternate;
+}
+@keyframes ui-skeleton {
+  to {
+    opacity: 0.45;
+  }
+}
+:root[data-motion='reduced'] .ui-skeleton {
+  animation: none;
+}
+/* No rows, or a failure, where the rows go. */
+.ui-collection-state {
+  padding: 4px 8px;
+}
+
+/* ---- hover cards ---- */
+/* What there is to know about what the pointer rests on (HoverCard.tsx): a
+   popover's surface, in the hints' layer. Its body, not its root, holds the
+   padding, so a press anywhere in it is the card's and not its trigger's
+   row's. Its head, when it has one: the title, then Pin as Panel, Open in
+   Pane and Close, one line. */
+.ui-popover.ui-hover-card {
+  padding: 0;
+  max-width: min(360px, calc(100vw - 16px));
+}
+.ui-hover-card-body {
+  padding: 8px;
+}
+.ui-hover-card-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-height: var(--ctl);
+  margin: -4px -4px 4px 0;
+}
+.ui-hover-card-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+/* ---- drop targets ---- */
+/* A target a drag it takes is over (DropTarget.tsx): outlined over its
+   content, as a terminal's was; one that refuses the drag is outlined
+   without the accent, its hint saying why. */
+.ui-drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  border: 2px dashed var(--accent);
+  /* The target's own corners (a composer's box is rounder). */
+  border-radius: inherit;
+  background: var(--accent-soft);
+  pointer-events: none;
+}
+.ui-drop-overlay[data-tone='refuse'] {
+  border-color: var(--line-2);
+  background: none;
+}
+/* What releasing does, by the pointer, above everything but the drag's
+   ghost. */
+.ui-drop-hint {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: calc(var(--ds-layer-drag) + 2);
+  max-width: min(360px, calc(100vw - 16px));
+  padding: 3px 8px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--bg-2);
+  color: var(--fg);
+  box-shadow: 0 4px 12px var(--shadow);
+  font-size: var(--fs-sm);
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.ui-drop-hint[data-tone='refuse'] {
+  border-color: var(--line-2);
+  color: var(--fg-dim);
+}
+.ui-drop-hint[hidden] {
+  display: none;
+}
+
+/* ---- a panel's views ---- */
+/* A panel's views (PanelViews.tsx): the tab area and the sections taken
+   out of it, stacked. Without sections the tab area is as tall as what it
+   shows (the panel's body scrolls); with them each part takes its share of
+   the height (its flex-grow, kept per panel) down to a least height, and
+   scrolls what it shows itself; a folded section is its header. */
+.ui-panel-views {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.ui-panel-views[data-stacked] {
+  overflow-y: auto;
+}
+.ui-panel-views-block {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+.ui-panel-views[data-stacked] > .ui-panel-views-block {
+  flex-basis: 0;
+  min-height: calc(var(--ds-size-tab-row) + 3 * var(--h-row));
+  overflow: hidden;
+}
+.ui-panel-views[data-stacked] > .ui-panel-views-block[data-folded] {
+  flex: none;
+  min-height: 0;
+}
+.ui-panel-views-sash + .ui-panel-views-block {
+  border-top: 1px solid var(--line);
+}
+/* A part's rows (the tab area's tabs, a view's scope and filter) keep
+   their height however short the part is: its content gives way. */
+.ui-panel-views-block > .ui-panel-tabs,
+.ui-panel-views-block > .ui-panel-header-tools {
+  flex: none;
+}
+.ui-panel-views-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+}
+.ui-panel-views[data-stacked] .ui-panel-views-body {
+  overflow: auto;
+}
+/* A section's header: one line of the chevron, the name and its count (a
+   press there may become the section's drag), then the view's actions. */
+.ui-panel-views-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  height: var(--ds-size-tab-row);
+  min-width: 0;
+  padding: 0 4px;
+  cursor: grab;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.ui-panel-views-toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 6 auto;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0 4px;
+  border: none;
+  border-radius: 0;
+  background: none;
+  color: var(--fg-dim);
+  font: inherit;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  text-align: left;
+  text-transform: uppercase;
+  cursor: inherit;
+}
+@media (hover: hover) {
+  .ui-panel-views-toggle:hover {
+    background: none;
+    color: var(--fg);
+  }
+}
+.ui-panel-views-toggle > .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.ui-panel-views-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-panel-views-toggle > .ui-panel-tab-badge {
+  flex: none;
+  font-weight: normal;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.ui-panel-views-actions {
+  margin-left: auto;
+}
+/* The bar between two parts: a line's hit area over their edge. */
+.ui-panel-views-sash {
+  position: relative;
+  z-index: 4;
+  flex: none;
+  height: 0;
+}
+.ui-panel-views-sash::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -3px;
+  height: 7px;
+  cursor: row-resize;
+}
+@media (hover: hover) {
+  .ui-panel-views-sash:hover::before {
+    background: var(--accent-soft);
+  }
+}
+/* Where a view's drag would land: the kit's drop look (.ui-drop-overlay)
+   over the half of a part it would stand in, or over the row of tabs. */
+.ui-panel-views-block[data-view-drop]::after,
+.ui-panel-tabs[data-view-drop]::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  border: 2px dashed var(--accent);
+  background: var(--accent-soft);
+  pointer-events: none;
+}
+.ui-panel-views-block[data-view-drop='above']::after {
+  bottom: 50%;
+}
+.ui-panel-views-block[data-view-drop='below']::after {
+  top: 50%;
+}
+/* The view dragged, its name by the pointer, under the line of what
+   releasing does. */
+.ui-panel-views-ghost {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: calc(var(--ds-layer-drag) + 1);
+  max-width: 260px;
+  padding: 4px 10px;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--bg-3);
+  box-shadow: 0 8px 24px var(--shadow);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+/* A heading in the title's place (PanelHeader's heading: the dock's tabs):
+   it takes the room the actions leave; a row of tabs there is as high as
+   the row and needs no line under it. */
+.ui-panel-header-row[data-heading] {
+  padding-left: 0;
+}
+.ui-panel-header-heading {
+  display: flex;
+  align-items: stretch;
+  flex: 1 1 0;
+  align-self: stretch;
+  min-width: 0;
+}
+.ui-panel-header-heading .ui-panel-tabs {
+  flex: 1 1 auto;
+  height: auto;
+  border-bottom: none;
 }

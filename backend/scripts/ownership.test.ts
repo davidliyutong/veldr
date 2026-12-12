@@ -66,6 +66,13 @@ describe('ownership check script', () => {
     writeFileSync(join(root, 'backend/features/demo/hub.ts'), "export const x = (settings: any) => settings.bool('s.k0');\n");
     const errs = checkSettingsOwnership([good], root);
     expect(errs.some((e) => e.includes("reads UI-owned setting 's.k0'"))).toBe(true);
+
+    const badUi = defineModule({
+      sections: [{ id: 's', order: 1 }],
+      settings: { 's.backend': bool({ owner: 'backend', default: false, section: 's' }) },
+    });
+    const uiErrs = checkSettingsOwnership([good], undefined, badUi);
+    expect(uiErrs.some((e) => e.includes('UI setting s.backend') && e.includes("owner 'ui'"))).toBe(true);
   });
 
   test('checkUiDependencyDirection rejects backend internal imports and ownership.ts imports', () => {

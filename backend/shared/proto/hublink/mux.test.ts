@@ -87,7 +87,11 @@ describe('L1 Multiplexer', () => {
     });
 
     const stream = cMux.openStream({ kind: 'upload' });
-    stream.onMessage((m) => clientGot.push(m));
+    const clientReceived = Promise.withResolvers<void>();
+    stream.onMessage((m) => {
+      clientGot.push(m);
+      clientReceived.resolve();
+    });
 
     // Rejects > maxMessageBytes locally
     await expect(stream.send(new Uint8Array(100_001))).rejects.toThrow();
@@ -95,7 +99,7 @@ describe('L1 Multiplexer', () => {
     // Sends 25 KiB across ~26 fragments of <= 1024 bytes each
     const big = seqBytes(25_000, 7);
     await stream.send(big, { fin: true });
-    await new Promise((r) => setTimeout(r, 20));
+    await clientReceived.promise;
 
     expect(serverGot.length).toBe(1);
     expect(Buffer.from(serverGot[0]!).equals(big)).toBe(true);
@@ -472,19 +476,19 @@ describe('L1 Multiplexer', () => {
 
   test('ping/pong and goaway work cleanly across sessions', async () => {
     const { client, server } = createMemoryTransportPair();
-    let clientClosed = '';
-    let serverClosed = '';
-    const sMux = new Multiplexer(server, { role: 'responder', onClose: (r) => (serverClosed = r) });
-    const cMux = new Multiplexer(client, { role: 'initiator', onClose: (r) => (clientClosed = r) });
+    const clientClosed = Promise.withResolvers<string>();
+    const serverClosed = Promise.withResolvers<string>();
+    const sMux = new Multiplexer(server, { role: 'responder', onClose: (r) => serverClosed.resolve(r) });
+    const cMux = new Multiplexer(client, { role: 'initiator', onClose: (r) => clientClosed.resolve(r) });
 
     const rtt = await cMux.ping(Buffer.from('abc'));
     expect(rtt).toBeGreaterThanOrEqual(0);
     expect(FRAME_HEADER_LEN).toBe(10);
 
     sMux.goaway(0, 'maintenance');
-    await new Promise((r) => setTimeout(r, 15));
-    expect(clientClosed).toContain('maintenance');
-    expect(serverClosed).toContain('maintenance');
+    const [cc, sc] = await Promise.all([clientClosed.promise, serverClosed.promise]);
+    expect(cc).toContain('maintenance');
+    expect(sc).toContain('maintenance');
   });
 
   test('default stream/session caps allow >4 MiB fragmented messages (e.g. 7 MiB chat/image payloads) without OVERFLOW', async () => {

@@ -22,6 +22,7 @@ import { Guard } from '../http/guard.ts';
 import type { Peer } from '../http/env.ts';
 import { Machines } from '../machines/manager.ts';
 import { Registry } from '../machines/registry.ts';
+import { waitFor } from '../testing.ts';
 import { hubPubkeyBase64Url } from './cloud.ts';
 import { HubPublisher } from './publisher.ts';
 import { HublinkServer } from './server.ts';
@@ -268,9 +269,7 @@ describe('/api/remote and /api/remote/cloud/* routes', () => {
     });
 
     // Wait for background poll to complete sign-in.
-    for (let i = 0; i < 100 && !r.publisher!.status().cloud.signedIn; i++) {
-      await new Promise((res) => setTimeout(res, 15));
-    }
+    await waitFor('cloud signed in', () => r.publisher!.status().cloud.signedIn);
     expect(r.publisher!.status().cloud.signedIn).toBe(true);
 
     // DELETE /api/remote/cloud/login succeeds idempotently.
@@ -351,9 +350,7 @@ describe('/api/remote and /api/remote/cloud/* routes', () => {
     await r.publisher!.reconcile();
 
     await r.call('POST', '/api/remote/cloud/login', desktopAdmin);
-    for (let i = 0; i < 100 && !r.publisher!.status().cloud.signedIn; i++) {
-      await new Promise((res) => setTimeout(res, 15));
-    }
+    await waitFor('cloud signed in', () => r.publisher!.status().cloud.signedIn);
     expect(r.publisher!.status().cloud.signedIn).toBe(true);
 
     const pairRes = await r.call('POST', '/api/remote/cloud/pair', desktopAdmin, { user: 'owner', deviceClass: 'mobile' });

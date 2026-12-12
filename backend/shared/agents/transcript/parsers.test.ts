@@ -257,6 +257,7 @@ describe('Antigravity (agy) main transcript parser', () => {
       JSON.stringify({
         type: 'PLANNER_RESPONSE',
         thinking: 'Need to run command',
+        content: 'Running repository checks now.',
         tool_calls: [{ id: 'tc1', name: 'run_command', args: JSON.stringify({ CommandLine: 'make check' }) }],
         input_tokens: 1500,
         cache_read_tokens: 500,
@@ -264,9 +265,12 @@ describe('Antigravity (agy) main transcript parser', () => {
       run,
       100,
     );
-    expect(p.events.some((e) => (e.update as Record<string, unknown>)?.sessionUpdate === 'agent_thought_chunk')).toBe(true);
-    expect(p.events.some((e) => (e.update as Record<string, unknown>)?.sessionUpdate === 'tool_call')).toBe(true);
-    expect(p.events.some((e) => (e.update as Record<string, unknown>)?.sessionUpdate === 'usage_update')).toBe(true);
+    expect(p.events.map((e) => (e.update as Record<string, unknown>)?.sessionUpdate)).toEqual([
+      'agent_thought_chunk',
+      'agent_message_chunk',
+      'tool_call',
+      'usage_update',
+    ]);
 
     const g = agyFrame(
       JSON.stringify({

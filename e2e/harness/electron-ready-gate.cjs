@@ -46,3 +46,26 @@ globalThis.__playwright_run = async () => {
   whenReadyCallback(event);
   originalEmit('ready', ...(readyEventArgs ?? []));
 };
+
+// macOS (E2E_WINDOWS=background, set by harness/desktop.ts): the app's windows
+// stay in the background, so a run neither takes the keyboard from the user's
+// own apps nor catches their pointer, and the user's pointer never hovers what
+// a test drives. They never activate the app (show() shows them inactive,
+// focus() does not activate), are invisible and click-through, and the app has
+// no Dock icon. Playwright drives the pages over CDP and emulates their focus,
+// which needs none of this; parallel workers' apps were already inactive.
+if (process.env.E2E_WINDOWS === 'background') {
+  const { BrowserWindow } = require('electron');
+  BrowserWindow.prototype.show = function show() {
+    this.showInactive();
+  };
+  BrowserWindow.prototype.focus = function focus() {
+    if (!this.isVisible()) this.showInactive();
+  };
+  app.focus = () => {};
+  app.on('browser-window-created', (_event, win) => {
+    win.setOpacity(0);
+    win.setIgnoreMouseEvents(true);
+  });
+  originalWhenReady.then(() => app.setActivationPolicy('accessory'));
+}

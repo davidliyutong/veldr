@@ -1,5 +1,6 @@
 // The vault panel's access log: who asked for what and how it ended,
-// filtered by machine and outcome, by day. A name shows its variable, the
+// filtered by machine and outcome (dropdowns in the header's third row:
+// machines and outcomes grow), by day. A name shows its variable, the
 // machine its settings, a terminal still running its pane; an entry's
 // menu copies it or filters by its machine.
 import type { ReactNode } from 'react';
@@ -13,7 +14,7 @@ import { hasMessage, t } from '../../i18n';
 import { copyWithFeedback } from '../../ui/toast';
 import { processText, useVault, type VaultAccess } from './api';
 import { showVariable } from './focus';
-import { Badge, EmptyState, Select, usePersistentState, type Tone } from '../../ui';
+import { Badge, Dropdown, EmptyState, Tooltip, usePanelHeader, usePersistentState, type Tone } from '../../ui';
 
 type Outcome = 'ok' | 'asked' | 'refused' | 'info';
 
@@ -147,11 +148,14 @@ export function AccessLog() {
     if (liveTerminal(a)) out.push({ label: t('vault.log.showTerminal'), run: () => void actions.showTerminal(a.m!, a.terminal!) });
     return out;
   };
-  return (
-    <>
-      <div className="vault-toolbar">
-        <Select
+  usePanelHeader({
+    scope: (
+      <>
+        <Dropdown
+          className="vault-log-filter"
           aria-label={t('vault.log.machine')}
+          label={t('vault.log.machine')}
+          keepOrder
           items={[
             { value: '', label: t('vault.log.allMachines') },
             ...ids.map((m) => ({ value: m, label: m === PAGE ? t('vault.log.page') : label(m) })),
@@ -159,8 +163,11 @@ export function AccessLog() {
           value={machine}
           onChange={setMachine}
         />
-        <Select
+        <Dropdown
+          className="vault-log-filter"
           aria-label={t('vault.log.outcome')}
+          label={t('vault.log.outcome')}
+          keepOrder
           items={[
             { value: '', label: t('vault.log.allOutcomes') },
             ...(['ok', 'asked', 'refused', 'info'] as const).map((o) => ({ value: o, label: t(`vault.outcome.${o}`) })),
@@ -168,7 +175,11 @@ export function AccessLog() {
           value={outcome}
           onChange={setOutcome}
         />
-      </div>
+      </>
+    ),
+  });
+  return (
+    <>
       {!shown.length ? (
         <EmptyState icon={<History />}>
           {log.length ? t('vault.noMatch') : session ? t('vault.log.empty') : t('vault.log.needsSession')}
@@ -195,28 +206,28 @@ export function AccessLog() {
                         {(a.count ?? 1) > 1 && <span className="muted">{t('vault.log.count', { count: a.count ?? 1 })}</span>}
                       </span>
                       {(a.names ?? []).length > 0 && (
-                        <span className="vault-entry-names">
+                        <span className="ui-flow vault-entry-names">
                           {a.names!.map((n) => (
                             // A name shows its variable.
-                            <button
-                              key={n}
-                              type="button"
-                              className="link"
-                              title={t('vault.log.showVariable')}
-                              onClick={() => showVariable(n)}
-                            >
-                              <code>{n}</code>
-                            </button>
+                            <Tooltip key={n} content={t('vault.log.showVariable')}>
+                              <button type="button" className="link" onClick={() => showVariable(n)}>
+                                <code>{n}</code>
+                              </button>
+                            </Tooltip>
                           ))}
                         </span>
                       )}
-                      <span className="vault-entry-who muted ellipsis" title={a.userAgent}>
-                        <Who a={a} label={label} />
-                      </span>
-                      {(a.process ?? []).length > 0 && (
-                        <span className="vault-entry-who muted ellipsis" data-process="" title={t('vault.log.process')}>
-                          {processText(a.process)}
+                      <Tooltip content={a.userAgent}>
+                        <span className="vault-entry-who muted ellipsis">
+                          <Who a={a} label={label} />
                         </span>
+                      </Tooltip>
+                      {(a.process ?? []).length > 0 && (
+                        <Tooltip content={t('vault.log.process')}>
+                          <span className="vault-entry-who muted ellipsis" data-process="">
+                            {processText(a.process)}
+                          </span>
+                        </Tooltip>
                       )}
                     </span>
                   </li>

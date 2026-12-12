@@ -5,15 +5,15 @@ import { createElement } from 'react';
 import { Copy } from 'lucide-react';
 import type { MenuEntry } from './contextMenu';
 import { t } from './i18n';
-import { FileExplorerService, serviceRegistry } from './plugins/platform';
+import { FileExplorerService, FileOpenerService, serviceRegistry } from './plugins/platform';
 import { copyWithFeedback } from './ui/toast';
 
 /** The File Explorer's menu of path on machine m (Open in VS Code and
  * Terminal, Copy Path, Reveal in Explorer and in the system's file
  * manager), else Copy Path. */
 export function pathMenu(m: string, path: string, isDir: boolean): MenuEntry[] {
-  const explorer = serviceRegistry.peek(FileExplorerService);
-  if (explorer) return explorer.fileMenuEntries(m, [path], { isDir: () => isDir });
+  const provider = serviceRegistry.peek(FileExplorerService) ?? serviceRegistry.peek(FileOpenerService);
+  if (provider?.fileMenuEntries) return provider.fileMenuEntries(m, [path], { isDir: () => isDir });
   return [
     {
       label: t('menu.copyPath'),

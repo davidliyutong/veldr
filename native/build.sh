@@ -72,6 +72,9 @@ use_go() {
   bin=$("$here/scripts/toolchain.sh" go)
   export PATH="$bin:$PATH"
   export GOTOOLCHAIN=local
+  # An inherited GOROOT (a packaged Go of another version) would make this go
+  # command drive that toolchain's compiler; each go finds its own.
+  unset GOROOT
   export GOFLAGS="-mod=readonly -trimpath -buildvcs=false -modcacherw"
   local tc
   tc=$(toolchains_dir)

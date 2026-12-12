@@ -11,6 +11,12 @@ const dropped = /[\p{Cc}\p{Cf}\s]/gu;
 /** Normalizes a URL hostname by lowercasing and stripping trailing DNS root dots. */
 const normalizeHost = (hostname: string): string => hostname.toLowerCase().replace(/\.+$/, '');
 
+function isLoopbackIpv4(host: string): boolean {
+  const parts = host.split('.');
+  if (parts.length !== 4 || parts[0] !== '127') return false;
+  return parts.every((p) => /^\d{1,3}$/.test(p) && !(p.length > 1 && p[0] === '0') && Number(p) <= 255);
+}
+
 /** Whether a URL's host name is one of a computer's own loopback, as the
  * hub's guard reads a Host: `localhost` and the names below it (with or
  * without trailing DNS root dots), an address of 127.0.0.0/8, `[::1]`, and
@@ -20,7 +26,7 @@ export function isLoopbackName(hostname: string): boolean {
   return (
     h === 'localhost' ||
     h.endsWith('.localhost') ||
-    /^127(?:\.\d{1,3}){3}$/.test(h) ||
+    isLoopbackIpv4(h) ||
     h === '[::1]' ||
     /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(h)
   );

@@ -14,10 +14,11 @@ export interface ShownMath {
   html: string;
 }
 
-/** How long the pointer rests on a formula before it is shown, how long it
- * stays after the pointer left it (so the pointer can reach the popover),
- * and how long while the pointer is on its way there but stopped. */
-export const MATH_SHOW_MS = 300;
+/** How long the pointer rests on a formula before it is rendered (the hover
+ * card it shows in waits HOVER_OPEN_MS more: 300 ms in all), how long it
+ * stays after the pointer left it (so the pointer can reach the card), and
+ * how long while the pointer is on its way there but stopped. */
+export const MATH_SHOW_MS = 100;
 export const MATH_LEAVE_MS = 250;
 export const MATH_APPROACH_MS = 800;
 
@@ -105,17 +106,10 @@ export interface PaneOptions {
   sizing?(): boolean;
   /** Files pasted: the text to paste (their paths, after uploading). */
   onPasteFiles?(files: File[]): Promise<string | undefined>;
-  /** Files dropped from outside the page: the text to paste. The items are
-   * read before anything is awaited. */
-  onDropFiles?(items: DataTransferItemList): Promise<string | undefined>;
-  /** Rows of the file explorer dragged over the pane: whether it takes
-   * them (until the drop only the drag's types are known). */
-  takesPaths?(dt: DataTransfer): boolean;
-  /** The explorer's rows dropped: the text to paste (their paths). */
-  onDropPaths?(dt: DataTransfer): string | undefined;
-  /** What a drop at the pointer would paste: files from outside the page,
-   * the explorer's paths, or nothing. */
-  onDropTarget?(what: 'files' | 'paths' | undefined): void;
+  /** What the page pastes for a clipboard instead of its text (objects cut,
+   * their paths: objectDrops.ts); undefined: the clipboard's own files or
+   * text, as always. Drops on the pane are the page's (TerminalView). */
+  onPasteData?(dt: DataTransfer): Promise<string | undefined> | undefined;
   /** A tooltip for what is under the pointer (a link). */
   setTitle(title: string): void;
   onMath?(m: ShownMath | undefined): void;

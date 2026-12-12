@@ -9,13 +9,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 
-import { ToastList } from '../App';
-import { ContextMenu } from '../components/ContextMenu';
+import { Notifications } from '../components/Notifications';
+import { ContextMenu } from '../ui/Menu';
 import { openMenu, useMenu } from '../contextMenu';
 import { useDialog } from '../dialog';
 import { t } from '../i18n';
 import { TOAST_PAUSE_MAX, TOAST_RESUME_MIN, pauseToasts, resumeToasts, useStore } from '../state/store';
 import { HOLD_MS, HoldButton, copyWithFeedback, readPersistent, undoToast, usePersistentState } from '../ui';
+import { tooltipText } from './tooltipText';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -85,7 +86,7 @@ describe('HoldButton', () => {
     await pass(HOLD_MS * 2);
     expect(onConfirm).not.toHaveBeenCalled();
     expect(host.querySelector('.ui-hold-hint')?.textContent).toBe('Hold to close 7 tabs');
-    expect(button().title).toBe('Hold to close 7 tabs');
+    expect(tooltipText(button())).toBe('Hold to close 7 tabs');
     // The pointer leaving ends a hold too; the right button starts none.
     await fire(button(), 'pointerdown');
     await fire(button(), 'pointerout', { relatedTarget: document.body });
@@ -119,6 +120,31 @@ describe('HoldButton', () => {
     await pass(HOLD_MS * 2);
     expect(onConfirm).not.toHaveBeenCalled();
   });
+
+  it('says why it cannot act, stays focusable, and starts no hold by pointer, key or click', async () => {
+    const onConfirm = vi.fn();
+    const onFallback = vi.fn();
+    await render(<HoldButton hint="Hold to end 3 agents" onConfirm={onConfirm} onFallback={onFallback} disabledReason="viewOnly" />);
+    const b = button();
+    expect(b.disabled).toBe(false);
+    expect(b.getAttribute('aria-disabled')).toBe('true');
+    expect(tooltipText(b)).toContain(t('ui.disabled.viewOnly'));
+    await fire(b, 'pointerdown');
+    expect(b.dataset.holding).toBeUndefined();
+    await key(b, 'keydown', 'Enter');
+    await pass(HOLD_MS * 2);
+    await fire(b, 'click', { detail: 0 });
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(onFallback).not.toHaveBeenCalled();
+    // A reason that comes while it is held ends the hold.
+    await render(<HoldButton hint="h" onConfirm={onConfirm} />);
+    await fire(button(), 'pointerdown');
+    await pass(HOLD_MS / 2);
+    await render(<HoldButton hint="h" onConfirm={onConfirm} disabledReason={{ text: 'Gone' }} />);
+    await pass(HOLD_MS * 2);
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(button().dataset.holding).toBeUndefined();
+  });
 });
 
 describe('a hold without motion', () => {
@@ -135,8 +161,10 @@ describe('a hold without motion', () => {
       ['src/styles/menu.css', '.context-item.hold[data-holding]::after'],
     ]) {
       const css = fs.readFileSync(file, 'utf8');
-      const reduced = css.slice(css.lastIndexOf('@media (prefers-reduced-motion: reduce)'));
-      const rule = reduced.slice(reduced.indexOf(sel), reduced.indexOf('}', reduced.indexOf(sel)));
+      // Under the motion setting's reduced value, not the system's query alone
+      // (which would ignore a "Full" or "Reduced" chosen in settings).
+      const reducedSel = `:root[data-motion='reduced'] ${sel}`;
+      const rule = css.slice(css.indexOf(reducedSel), css.indexOf('}', css.indexOf(reducedSel)));
       expect(rule).toContain('content: counter(hold-left)');
       expect(rule).toContain('animation: ui-hold-count var(--hold-ms, 700ms) steps(3, jump-end) forwards');
     }
@@ -290,8 +318,8 @@ describe('toasts under the pointer', () => {
   it('stop their time while the pointer or the keyboard is on them, and have time left after', async () => {
     const hold = vi.fn();
     useStore.getState().toast('Tab closed.', { label: 'Undo', run: () => {}, ttl: 5000, hold });
-    await render(<ToastList toasts={useStore.getState().toasts} />);
-    const list = host.querySelector('.toasts')!;
+    await render(<Notifications />);
+    const list = document.querySelector('[data-toasts]')!;
     await pass(4500);
     // React's mouseenter comes from mouseover.
     await fire(list, 'mouseover');

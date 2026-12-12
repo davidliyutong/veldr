@@ -4,7 +4,8 @@
 // own settings, then a list of the providers saying whether each is on; a
 // provider's row opens its settings, whose heading leads back; the search,
 // a row the tab is opened at and view-only pages work as on any page.
-// The prices are a form: a row per model under the columns' headings.
+// The prices are the kit's Table: a row per model under the columns'
+// headings, its fields edited in place, rows removed from their menus.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -13,17 +14,16 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, api: () => Promise.resolve({}), retry: () => {} } }));
 
 import { SettingsPage } from '../components/SettingsPage';
-import { ensurePluginLoaded } from '../plugins/registry';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
 import { useStore } from '../state/store';
 import { t } from '../i18n';
+import { usagePlugin } from '../plugins/usage';
 import { providerPages } from '../plugins/usage/SettingsPage';
 import { parsePrices, serializePrices } from '../plugins/usage/PricesEditor';
 import { useUsage } from '../plugins/usage/state';
+import { isItem, useMenu } from '../contextMenu';
 import { fakeSettingsApi } from './fakeSettings';
-import '../plugins';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import { withPlugins } from './fixtures';
 
 const usage = (key: string, type: SettingDef['type'], group: string, order: number, extra: Partial<SettingDef> = {}): SettingDef => ({
   key,
@@ -61,6 +61,7 @@ const state = (): Record<string, SettingState> => {
 };
 
 describe('the AI usage settings page', () => {
+  withPlugins([usagePlugin]);
   let host: HTMLElement;
   let root: Root;
   const q = <T extends Element = HTMLElement>(s: string) => host.querySelector<T>(s);
@@ -72,7 +73,6 @@ describe('the AI usage settings page', () => {
   const switchOf = (p: string) => providerRow(p).querySelector('[role="switch"]')?.getAttribute('aria-checked');
 
   const open = async (view: { page?: string; row?: string }, values = state(), viewOnly = false) => {
-    await ensurePluginLoaded('usage');
     useSettings.setState({
       loaded: true,
       viewOnly,
@@ -99,6 +99,7 @@ describe('the AI usage settings page', () => {
     await act(async () => useStore.getState().openSettings(false));
     await act(async () => root.unmount());
     host.remove();
+    useUsage.setState({ cost: undefined });
     applySettings({ values: state(), problems: [] });
     vi.unstubAllGlobals();
   });
@@ -199,58 +200,118 @@ describe('the AI usage settings page', () => {
     expect(q('.settings-section [data-crumb]')?.textContent).toBe(` › ${t('settings.group.usageClaude')}`);
   });
 
-  it('edits the prices as a form of rows under the columns’ headings', async () => {
+  /** The prices' row, its table's headings and a cell's field (r: as shown). */
+  const pricesRow = () => q('[data-key="usage.prices"]')!;
+  const priceHeads = () => [...pricesRow().querySelectorAll('[role="columnheader"] .ellipsis')].map((e) => e.textContent);
+  const cell = (r: number, c: string) => pricesRow().querySelectorAll<HTMLInputElement>(`input[data-column="${c}"]`)[r]!;
+  const typeIn = async (el: HTMLInputElement, v: string) =>
+    act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, v);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  const enter = async (el: HTMLInputElement) =>
+    act(async () => el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+  const savedPrices = () => useSettings.getState().values['usage.prices']?.value;
+  /** The items of a menu opened on el (a right click). */
+  const menuOn = async (el: Element) => {
+    await act(
+      async () => void el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })),
+    );
+    return (useMenu.getState().menu?.entries ?? []).filter(isItem);
+  };
+
+  it('edits the prices in a table of rows under the columns’ headings', async () => {
     const values = state();
     values['usage.prices'] = { value: ['grok-5 3 0.75 9'], source: 'global' };
     useUsage.setState({ cost: { machines: { m: { files: 1, unpriced: ['kimi-k9', 'grok-5'] } } } as never });
     await open({ page: 'usage' }, values);
-    const row = () => q('[data-key="usage.prices"]')!;
-    const heads = [...row().querySelectorAll('.prices-col-title')].map((e) => e.textContent);
-    expect(heads).toEqual(['Model', 'Input', 'Output', 'Cache read', 'Cache write']);
-    const cell = (r: number, c: string) => row().querySelectorAll<HTMLInputElement>(`.prices-row input[data-column="${c}"]`)[r];
+    expect(pricesRow().querySelector('[role="grid"]')?.getAttribute('aria-label')).toBe(t('usage.prices.table'));
+    expect(priceHeads()).toEqual(['Model', 'Input', 'Output', 'Cache read', 'Cache write']);
     // The stored "model input cached output" in its columns.
     expect(['model', 'input', 'output', 'cached', 'cacheWrite'].map((c) => cell(0, c).value)).toEqual(['grok-5', '3', '9', '0.75', '']);
     expect(cell(0, 'cacheWrite').placeholder).toBe(t('usage.prices.cacheWrite.placeholder'));
-    const type = async (el: HTMLInputElement, v: string) =>
-      act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, v);
-        el.dispatchEvent(new Event('input', { bubbles: true }));
-      });
-    const enter = async (el: HTMLInputElement) =>
-      act(async () => el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
-    const saved = () => useSettings.getState().values['usage.prices']?.value;
 
     // Edited in place.
-    await type(cell(0, 'output'), '12');
+    await typeIn(cell(0, 'output'), '12');
     await enter(cell(0, 'output'));
-    expect(saved()).toEqual(['grok-5 3 0.75 12']);
+    expect(savedPrices()).toEqual(['grok-5 3 0.75 12']);
 
     // A model the spend found without a price is offered; the one with a
     // row is not.
-    const offers = [...row().querySelectorAll('.prices-suggest')].map((e) => e.textContent);
+    const offers = [...pricesRow().querySelectorAll('.prices-suggest')].map((e) => e.textContent);
     expect(offers).toEqual(['kimi-k9']);
-    await act(async () => row().querySelector<HTMLButtonElement>('.prices-suggest')!.click());
+    await act(async () => pricesRow().querySelector<HTMLButtonElement>('.prices-suggest')!.click());
     expect(cell(1, 'model').value).toBe('kimi-k9');
     expect(document.activeElement).toBe(cell(1, 'input'));
-    // Incomplete: said, not saved.
-    await type(cell(1, 'input'), '2');
+    // Incomplete: marked and said under the table, not saved.
+    await typeIn(cell(1, 'input'), '2');
     await enter(cell(1, 'input'));
-    expect(row().querySelector('.prices-problem')?.textContent).toBe(t('usage.prices.error.required'));
-    expect(saved()).toEqual(['grok-5 3 0.75 12']);
-    await type(cell(1, 'output'), '8');
+    expect(pricesRow().querySelector('[data-price-problem] [data-problem]')?.textContent).toBe(t('usage.prices.error.required'));
+    expect(pricesRow().querySelector('.prices-problem-row')?.textContent).toBe('kimi-k9: ');
+    expect(cell(1, 'model').getAttribute('aria-invalid')).toBe('true');
+    expect(savedPrices()).toEqual(['grok-5 3 0.75 12']);
+    await typeIn(cell(1, 'output'), '8');
     await enter(cell(1, 'output'));
     // Cache read left empty: the input price.
-    expect(saved()).toEqual(['grok-5 3 0.75 12', 'kimi-k9 2 2 8']);
-    expect(row().querySelector('.prices-problem')).toBeNull();
+    expect(savedPrices()).toEqual(['grok-5 3 0.75 12', 'kimi-k9 2 2 8']);
+    expect(pricesRow().querySelector('[data-price-problem] [data-problem]')).toBeNull();
 
-    // Removed at once.
-    await act(async () =>
-      row()
-        .querySelector<HTMLButtonElement>(`[aria-label="${t('usage.prices.remove', { model: 'grok-5' })}"]`)!
-        .click(),
-    );
-    expect(saved()).toEqual(['kimi-k9 2 2 8']);
-    useUsage.setState({ cost: undefined });
+    // Removed at once from the row's menu.
+    const items = await menuOn(cell(0, 'model').closest('[role="row"]')!);
+    expect(items.map((i) => i.label)).toEqual([t('usage.prices.remove', { model: 'grok-5' })]);
+    await act(async () => items[0]!.run!());
+    expect(savedPrices()).toEqual(['kimi-k9 2 2 8']);
+  });
+
+  it('sorts the prices by a column without moving a row while it is edited, and adds one from the empty space', async () => {
+    const values = state();
+    values['usage.prices'] = { value: ['b-model 5 5 5', 'a-model 1 1 9', 'c-model 3 3 3'], source: 'global' };
+    await open({ page: 'usage' }, values);
+    const models = () => [...pricesRow().querySelectorAll<HTMLInputElement>('input[data-column="model"]')].map((i) => i.value);
+    expect(models()).toEqual(['b-model', 'a-model', 'c-model']);
+    const sortBy = async (column: string) =>
+      act(async () => pricesRow().querySelector<HTMLButtonElement>(`[data-sort-column="${column}"]`)!.click());
+    await sortBy('model');
+    expect(models()).toEqual(['a-model', 'b-model', 'c-model']);
+    expect(pricesRow().querySelector('[role="columnheader"][aria-sort="ascending"]')?.textContent).toBe('Model');
+    await sortBy('output');
+    expect(models()).toEqual(['c-model', 'b-model', 'a-model']);
+    await sortBy('output');
+    expect(models()).toEqual(['a-model', 'b-model', 'c-model']);
+    // Renamed while sorted: it stays where it is until a header is pressed.
+    await typeIn(cell(0, 'model'), 'z-model');
+    expect(models()).toEqual(['z-model', 'b-model', 'c-model']);
+    // Sorting changes nothing saved.
+    expect(savedPrices()).toEqual(['b-model 5 5 5', 'a-model 1 1 9', 'c-model 3 3 3']);
+
+    // The table's empty space adds a row, last, its model's field focused.
+    const body = pricesRow().querySelector('[data-collection-rows]')!;
+    const blank = await menuOn(body);
+    expect(blank[0]?.label).toBe(t('usage.prices.add'));
+    await act(async () => blank[0]!.run!());
+    expect(models()).toEqual(['z-model', 'b-model', 'c-model', '']);
+    expect(document.activeElement).toBe(cell(3, 'model'));
+  });
+
+  it('removes a price with Delete on its row, with Undo', async () => {
+    const values = state();
+    values['usage.prices'] = { value: ['a-model 1 1 1', 'b-model 2 2 2'], source: 'global' };
+    await open({ page: 'usage' }, values);
+    const row = cell(1, 'model').closest<HTMLElement>('[role="row"]')!;
+    await act(async () => {
+      row.focus();
+      row.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true }));
+    });
+    expect(savedPrices()).toEqual(['a-model 1 1 1']);
+  });
+
+  it('shows the prices without a way to change them when view only', async () => {
+    const values = state();
+    values['usage.prices'] = { value: ['a-model 1 1 1'], source: 'global' };
+    await open({ page: 'usage' }, values, true);
+    expect(cell(0, 'model').disabled).toBe(true);
+    expect(pricesRow().querySelector('[data-prices-add]')).toBeNull();
+    expect(pricesRow().querySelector('[data-row-menu]')).toBeNull();
   });
 
   it('reads and writes the prices’ lines', () => {
@@ -293,6 +354,8 @@ describe('the AI usage settings page', () => {
     await open({ page: 'usage' }, state(), true);
     expect(providerRow('opencode').querySelector<HTMLButtonElement>('[role="switch"]')!.disabled).toBe(true);
     await act(async () => providerRow('opencode').click());
-    expect(q<HTMLButtonElement>('[data-key="usage.providers.opencode"] [role="switch"]')!.disabled).toBe(true);
+    // The row's switch cannot act (disabled, or aria-disabled with its reason).
+    const own = q<HTMLButtonElement>('[data-key="usage.providers.opencode"] [role="switch"]')!;
+    expect(own.disabled || own.getAttribute('aria-disabled') === 'true').toBe(true);
   });
 });

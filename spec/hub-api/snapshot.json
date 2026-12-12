@@ -206,6 +206,11 @@
       "kind": "http"
     },
     {
+      "method": "POST",
+      "path": "/api/m/:id/copy-from",
+      "kind": "http"
+    },
+    {
       "method": "GET",
       "path": "/api/m/:id/download",
       "kind": "http"
@@ -458,6 +463,11 @@
     {
       "method": "POST",
       "path": "/api/m/:id/p/files/copy",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/m/:id/p/files/copy-from",
       "kind": "http"
     },
     {
@@ -823,6 +833,11 @@
     {
       "method": "PUT",
       "path": "/api/machines/order",
+      "kind": "http"
+    },
+    {
+      "method": "POST",
+      "path": "/api/machines/resume",
       "kind": "http"
     },
     {

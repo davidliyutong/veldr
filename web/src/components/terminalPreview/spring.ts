@@ -1,5 +1,5 @@
-// Spring physics, magnetic edge snapping, and prefers-reduced-motion handling
-// for the Terminal Advanced Preview Roll-Down Curtain.
+// Spring physics, magnetic edge snapping, and reduced motion handling for the
+// Terminal Advanced Preview Roll-Down Curtain.
 import { clampSplitRatio, CURTAIN_MAX_SPLIT, CURTAIN_MIN_SPLIT, CurtainMode } from './state';
 
 /** Magnetic snap thresholds (fraction of terminal height). */
@@ -8,14 +8,11 @@ export const SNAP_FULL_THRESHOLD = 0.84;
 /** Flick velocity threshold (fraction/second) that snaps toward motion direction. */
 export const FLICK_VELOCITY_PER_SEC = 1.6;
 
-/** Returns true when the user or OS requests reduced motion. */
+/** Whether motion is reduced: the root's data-motion, which the motion
+ * setting sets (its "system" value following the system's reduced motion;
+ * web/src/appearance.ts, the Mobile PWA's appearance.ts). */
 export function prefersReducedMotion(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
-  try {
-    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  } catch {
-    return false;
-  }
+  return typeof document !== 'undefined' && document.documentElement.dataset.motion === 'reduced';
 }
 
 /** Resolves the target mode & target fraction when a pointer drag is released.
@@ -78,7 +75,7 @@ const MAX_FRAME_S = 1 / 30;
 
 /** Animates a normalized value [0..1] from `from` to `to` with spring
  * physics on `requestAnimationFrame`, independent of the frame rate. When
- * `prefers-reduced-motion` is enabled (or it is there and still), snaps
+ * motion is reduced (or it is there and still), snaps
  * immediately without animation frames. Returns a cancellation function: a
  * spring started where a cancelled one was, with its velocity, takes over
  * from it smoothly. */

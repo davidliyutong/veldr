@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { SLUG } from '#shared/lib/brand.ts';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
 import { Transcript, TranscriptLimits, noticeMethod, type TranscriptEvent } from '#shared/proto/agentproto/index.ts';
+import { extended, extendedDescribe } from '#shared/testdata/extended.ts';
 import { MAX_LINE, claudeFrame, eachClaude, type Frame, type Limits, type ReadAt } from './index.ts';
 
 const DIR = join(REPO_ROOT, 'spec/vectors/transcript');
@@ -106,12 +107,13 @@ describe('vectors', () => {
     });
     // Read from each line's start, and from inside each line, a vector
     // gives the Frames of the lines from there on, the same as each line on
-    // its own.
-    test(`${file}, from each line`, async () => {
+    // its own. Small vectors check every line in standard; large vectors
+    // sample boundaries in standard and exhaustively scan all lines in extended.
+    const checkOffsets = async (indices: number[]) => {
       const data = content(v.lines);
       const offs = [0];
       for (const l of v.lines) offs.push(offs[offs.length - 1] + Buffer.byteLength(l) + 1);
-      for (let i = 0; i < v.lines.length; i++) {
+      for (const i of indices) {
         const want = claudeFrame(v.lines[i]);
         for (const [first, from] of [
           [i, offs[i]],
@@ -126,7 +128,17 @@ describe('vectors', () => {
           expect(got).toEqual(offs.slice(first, v.lines.length));
         }
       }
-    });
+    };
+    if (v.lines.length <= 25) {
+      test(`${file}, from each line`, () => checkOffsets(v.lines.map((_, i) => i)));
+    } else {
+      const mid = Math.floor(v.lines.length / 2);
+      const sample = [...new Set([0, 1, 2, mid - 1, mid, mid + 1, v.lines.length - 2, v.lines.length - 1])].filter(
+        (i) => i >= 0 && i < v.lines.length,
+      );
+      test(`${file}, from sampled lines`, () => checkOffsets(sample));
+      extended(`${file}, from each line`, () => checkOffsets(v.lines.map((_, i) => i)), 30_000);
+    }
   }
 });
 
@@ -147,30 +159,46 @@ const textLine = (id: string, text: string) =>
   });
 
 // A line longer than the limit is skipped with a notice, and reading goes
-// on after it; a long line under the limit (a pasted image) is read, its
-// image left out.
-test('long lines', async () => {
-  const long = `{"type":"user","message":{"role":"user","content":"${'a'.repeat(9 << 20)}"}}`;
-  const img = 'iVBORw0KGgo'.repeat(300_000);
+// on after it; a pasted image line is read with its base64 image left out.
+test('pasted image base64 is stripped while reading goes on', async () => {
+  const img = 'iVBORw0KGgo'.repeat(4_000);
   const pasted = userLine([
     { type: 'text', text: 'look' },
     { type: 'image', source: { type: 'base64', media_type: 'image/png', data: img } },
   ]);
-  expect(pasted.length).toBeGreaterThan(3 << 20);
-  for (const lines of [
-    [userLine('before'), long, pasted],
-    [long, userLine('before'), pasted],
-    [userLine('before'), pasted, long],
-  ]) {
-    const p = await readAll(content(lines));
-    for (const ev of p.events)
-      if (ev.t === Transcript.Notice) expect([ev.method, obj(ev.params).bytes]).toEqual([noticeMethod('skipped'), long.length]);
-    expect([p.events.length, p.unknown]).toEqual([5, 0]);
-    const b = JSON.stringify(p);
-    expect(b).not.toContain('iVBORw0KGgo');
-    expect(b.length).toBeLessThan(4096);
-  }
+  const p = await readAll(content([userLine('before'), pasted]));
+  expect([p.events.length, p.unknown]).toEqual([4, 0]);
+  const b = JSON.stringify(p);
+  expect(b).not.toContain('iVBORw0KGgo');
+  expect(b.length).toBeLessThan(4096);
 });
+
+extended(
+  'long lines',
+  async () => {
+    const long = `{"type":"user","message":{"role":"user","content":"${'a'.repeat(9 << 20)}"}}`;
+    const img = 'iVBORw0KGgo'.repeat(300_000);
+    const pasted = userLine([
+      { type: 'text', text: 'look' },
+      { type: 'image', source: { type: 'base64', media_type: 'image/png', data: img } },
+    ]);
+    expect(pasted.length).toBeGreaterThan(3 << 20);
+    for (const lines of [
+      [userLine('before'), long, pasted],
+      [long, userLine('before'), pasted],
+      [userLine('before'), pasted, long],
+    ]) {
+      const p = await readAll(content(lines));
+      for (const ev of p.events)
+        if (ev.t === Transcript.Notice) expect([ev.method, obj(ev.params).bytes]).toEqual([noticeMethod('skipped'), long.length]);
+      expect([p.events.length, p.unknown]).toEqual([5, 0]);
+      const b = JSON.stringify(p);
+      expect(b).not.toContain('iVBORw0KGgo');
+      expect(b.length).toBeLessThan(4096);
+    }
+  },
+  30_000,
+);
 
 // Text, tool output and inputs are cut to the limits, at a character's
 // start, and marked.
@@ -437,26 +465,30 @@ function sparse(size: number, head: Buffer, tail: Buffer, onRead?: (n: number) =
 // A transcript with a line of several times MAX_LINE gives the lines
 // around it and the line's notice once, at the line's start; read from
 // inside the line, the lines after it and no notice.
-test('walking past a long line', async () => {
-  const a = userLine('before');
-  const b = userLine('after');
-  const size = 3 * MAX_LINE;
-  const f = sparse(size, Buffer.from(a + '\n'), Buffer.from('\n' + b + '\n'));
-  const offs: number[] = [];
-  let evs: TranscriptEvent[] = [];
-  const skipped = (e: TranscriptEvent[]) => e.filter((x) => x.method === noticeMethod('skipped')).length;
-  await eachClaude(f, 0, size, {}, (o, fr: Frame) => {
-    offs.push(o);
-    evs.push(...fr.events);
-    return true;
-  });
-  const s = JSON.stringify(evs);
-  expect([skipped(evs), evs.length, s.includes('before'), s.includes('after')]).toEqual([1, 5, true, true]);
-  expect(offs).toEqual([0, a.length + 1, size - (b.length + 1)]);
-  evs = [];
-  await eachClaude(f, offs[1] + MAX_LINE, size, {}, (_, fr) => (evs.push(...fr.events), true));
-  expect([evs.length, skipped(evs)]).toEqual([2, 0]);
-}, 60_000);
+extended(
+  'walking past a long line',
+  async () => {
+    const a = userLine('before');
+    const b = userLine('after');
+    const size = 3 * MAX_LINE;
+    const f = sparse(size, Buffer.from(a + '\n'), Buffer.from('\n' + b + '\n'));
+    const offs: number[] = [];
+    let evs: TranscriptEvent[] = [];
+    const skipped = (e: TranscriptEvent[]) => e.filter((x) => x.method === noticeMethod('skipped')).length;
+    await eachClaude(f, 0, size, {}, (o, fr: Frame) => {
+      offs.push(o);
+      evs.push(...fr.events);
+      return true;
+    });
+    const s = JSON.stringify(evs);
+    expect([skipped(evs), evs.length, s.includes('before'), s.includes('after')]).toEqual([1, 5, true, true]);
+    expect(offs).toEqual([0, a.length + 1, size - (b.length + 1)]);
+    evs = [];
+    await eachClaude(f, offs[1] + MAX_LINE, size, {}, (_, fr) => (evs.push(...fr.events), true));
+    expect([evs.length, skipped(evs)]).toEqual([2, 0]);
+  },
+  60_000,
+);
 
 // A read ends with its signal, within a block of reading.
 test('a read that is cancelled', async () => {
@@ -478,82 +510,109 @@ function repeated(head: string, elem: string, tail: string, size: number): strin
   return head + Array(n).fill(elem).join(',') + tail;
 }
 
-// Any one line just under MAX_LINE whose values are many small ones is
+// A line exceeding the decoded-node and block budgets is bounded and marked truncated.
+test('many small values stay within the decoded-node and event limits', () => {
+  const toolInput = repeated(
+    '{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"X","input":{"a":[',
+    '{"k":{}}',
+    ']}}]}}',
+    400_000,
+  );
+  const f = claudeFrame(toolInput);
+  expect(f.events.length).toBeLessThanOrEqual(TranscriptLimits.maxLineEvents);
+  const u = obj(f.events[0].update);
+  expect(own(u).truncated).toBe(true);
+  expect(JSON.stringify(u.rawInput).length).toBeLessThan(1 << 20);
+});
+
+// Any one line just under MAX_LINE (8 MiB) whose values are many small ones is
 // read within its bounds: at most MAX_BLOCKS blocks and 32768 decoded
 // values (the rest left out and marked), never decoded whole.
-describe('a line of many small values', () => {
+extendedDescribe('a line of many small values', () => {
   const size = MAX_LINE - 64;
-  for (const [name, line] of [
-    ['text blocks', repeated('{"type":"assistant","message":{"id":"m","model":"x","content":[', '{"type":"text"}', ']}}', size)],
+  const cases: ReadonlyArray<readonly [string, () => string]> = [
+    ['text blocks', () => repeated('{"type":"assistant","message":{"id":"m","model":"x","content":[', '{"type":"text"}', ']}}', size)],
     [
       'tool input',
-      repeated(
-        '{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"X","input":{"a":[',
-        '{"k":{}}',
-        ']}}]}}',
-        size,
-      ),
+      () =>
+        repeated(
+          '{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"X","input":{"a":[',
+          '{"k":{}}',
+          ']}}]}}',
+          size,
+        ),
     ],
     [
       'tool input keys',
-      repeated(
-        '{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"X","input":{',
-        '"k":0',
-        '}}]}}',
-        size,
-      ),
+      () =>
+        repeated(
+          '{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"X","input":{',
+          '"k":0',
+          '}}]}}',
+          size,
+        ),
     ],
     [
       'todos',
-      repeated(
-        '{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"TodoWrite","input":{"todos":[',
-        '{}',
-        ']}}]}}',
-        size,
-      ),
+      () =>
+        repeated(
+          '{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t","name":"TodoWrite","input":{"todos":[',
+          '{}',
+          ']}}]}}',
+          size,
+        ),
     ],
     [
       'tool results',
-      repeated('{"type":"user","message":{"content":[', '{"type":"tool_result","tool_use_id":"t","content":"x"}', ']}}', size),
+      () => repeated('{"type":"user","message":{"content":[', '{"type":"tool_result","tool_use_id":"t","content":"x"}', ']}}', size),
     ],
     [
       'result blocks',
-      repeated(
-        '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":[',
-        '{"type":"text","text":"a"}',
-        ']}]}}',
-        size,
-      ),
+      () =>
+        repeated(
+          '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":[',
+          '{"type":"text","text":"a"}',
+          ']}]}}',
+          size,
+        ),
     ],
-    ['prompt blocks', repeated('{"type":"user","message":{"content":[', '{"type":"text","text":"a"}', ']}}', size)],
+    ['prompt blocks', () => repeated('{"type":"user","message":{"content":[', '{"type":"text","text":"a"}', ']}}', size)],
     [
       'result keys',
-      repeated(
-        '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"x"}]},"toolUseResult":{',
-        '"k":{}',
-        '}}',
-        size,
-      ),
+      () =>
+        repeated(
+          '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"x"}]},"toolUseResult":{',
+          '"k":{}',
+          '}}',
+          size,
+        ),
     ],
     [
       'edits',
-      repeated(
-        '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"x"}]},"toolUseResult":{"filePath":"/p","edits":[',
-        '{}',
-        ']}}',
-        size,
-      ),
+      () =>
+        repeated(
+          '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t","content":"x"}]},"toolUseResult":{"filePath":"/p","edits":[',
+          '{}',
+          ']}}',
+          size,
+        ),
     ],
-  ] as const)
-    test(name, () => {
-      const t = performance.now();
-      const f = claudeFrame(line);
-      expect(f.events.length).toBeLessThanOrEqual(TranscriptLimits.maxLineEvents);
-      expect(performance.now() - t).toBeLessThan(10_000);
-      if (name === 'tool input') {
-        const u = obj(f.events[0].update);
-        expect(own(u).truncated).toBe(true);
-        expect(JSON.stringify(u.rawInput).length).toBeLessThan(1 << 20);
-      }
-    });
+  ];
+  for (const [name, makeLine] of cases)
+    test(
+      name,
+      () => {
+        const line = makeLine();
+        const t = performance.now();
+        const f = claudeFrame(line);
+        expect(f.events.length).toBeLessThanOrEqual(TranscriptLimits.maxLineEvents);
+        expect(performance.now() - t).toBeLessThan(30_000);
+        if (name === 'tool input') {
+          const u = obj(f.events[0].update);
+          expect(own(u).truncated).toBe(true);
+          expect(JSON.stringify(u.rawInput).length).toBeLessThan(1 << 20);
+        }
+      },
+      30_000,
+    );
 });

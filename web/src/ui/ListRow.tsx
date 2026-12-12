@@ -6,13 +6,48 @@
 //
 // Rows that can be selected together are opt-in (ui/useSelection.ts): a
 // list is multiselectable, a row is picked and tells its clicks to onPick;
-// without these props a row and a list are what they always were.
+// without these props a row and a list are what they always were. The
+// kit's collections (ui/Collection.tsx) draw their rows' content with
+// RowContent, as a ListRow draws its own.
 import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode, Ref } from 'react';
+import { IconButtonSize } from './IconButton';
+import { Tooltip } from './Tooltip';
 
 type Data = Record<`data-${string}`, string | undefined>;
 /** A row's or a list's own element: its handlers (a context menu, keys, a
  * drag) and data attributes. */
 type Rest = Omit<HTMLAttributes<HTMLDivElement>, 'className' | 'role' | 'title' | 'children'> & Data;
+
+/** What a row says: an icon, a title with a badge, and a meta line. */
+export function RowContent({
+  icon,
+  title,
+  meta,
+  badge,
+  onTitleDoubleClick,
+}: {
+  icon?: ReactNode;
+  title: ReactNode;
+  meta?: ReactNode;
+  badge?: ReactNode;
+  /** A double click on the title's text (renaming it in place). */
+  onTitleDoubleClick?: (ev: React.MouseEvent) => void;
+}) {
+  return (
+    <>
+      {icon && <span className="ui-row-icon">{icon}</span>}
+      <span className="ui-row-body">
+        <span className="ui-row-title">
+          <span className="ellipsis" onDoubleClick={onTitleDoubleClick}>
+            {title}
+          </span>
+          {badge}
+        </span>
+        {meta && <span className="ui-row-meta ellipsis">{meta}</span>}
+      </span>
+    </>
+  );
+}
 
 export function ListRow({
   icon,
@@ -41,7 +76,8 @@ export function ListRow({
   hoverActions?: boolean;
   /** Pressing the row opens what it stands for. */
   onOpen?: (ev: React.MouseEvent) => void;
-  /** The open button's other props (its tooltip, keys, data attributes). */
+  /** The open button's other props (its tooltip as `title`, keys, data
+   * attributes). */
   openProps?: Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'onClick' | 'className' | 'type'> & Data;
   /** Drawn in place of the icon, title and meta (a field renaming the row). */
   editor?: ReactNode;
@@ -57,25 +93,13 @@ export function ListRow({
   onTitleDoubleClick?: (ev: React.MouseEvent) => void;
   className?: string;
 } & Rest) {
-  const body = (
-    <>
-      {icon && <span className="ui-row-icon">{icon}</span>}
-      <span className="ui-row-body">
-        <span className="ui-row-title">
-          <span className="ellipsis" onDoubleClick={onTitleDoubleClick}>
-            {title}
-          </span>
-          {badge}
-        </span>
-        {meta && <span className="ui-row-meta ellipsis">{meta}</span>}
-      </span>
-    </>
-  );
+  const body = <RowContent icon={icon} title={title} meta={meta} badge={badge} onTitleDoubleClick={onTitleDoubleClick} />;
   const cls = ['ui-row', onOpen && 'openable', hoverActions && 'hover-actions', selected && 'selected', picked && 'picked', className]
     .filter(Boolean)
     .join(' ');
   const selectable = picked !== undefined;
   const open = onOpen && ((ev: React.MouseEvent) => (onPick?.(ev) ? undefined : onOpen(ev)));
+  const { title: openTitle, ...openRest } = openProps ?? {};
   return (
     <div
       className={cls}
@@ -95,27 +119,25 @@ export function ListRow({
     >
       {editor ??
         (open ? (
-          <button type="button" className="ui-row-main" onClick={open} {...openProps}>
-            {body}
-          </button>
+          <Tooltip content={openTitle}>
+            <button type="button" className="ui-row-main" onClick={open} {...openRest}>
+              {body}
+            </button>
+          </Tooltip>
         ) : (
           body
         ))}
-      {actions && <span className="ui-row-actions">{actions}</span>}
+      {actions && (
+        <IconButtonSize.Provider value="sm">
+          <span className="ui-row-actions">{actions}</span>
+        </IconButtonSize.Provider>
+      )}
     </div>
   );
 }
 
-/** A list of ListRows; flush: rows without frames, as a panel's lists. */
-export function List({
-  children,
-  label,
-  flush,
-  multiselectable,
-  ref,
-  className,
-  ...data
-}: {
+/** The props of a list of ListRows (the kit's List given children). */
+export type ListContainerProps = {
   children: ReactNode;
   label?: string;
   flush?: boolean;
@@ -124,7 +146,12 @@ export function List({
   multiselectable?: boolean;
   ref?: Ref<HTMLDivElement>;
   className?: string;
-} & Rest) {
+  /** Not a collection (the kit's List given items). */
+  items?: undefined;
+} & Rest;
+
+/** A list of ListRows; flush: rows without frames, as a panel's lists. */
+export function List({ children, label, flush, multiselectable, ref, className, ...data }: ListContainerProps) {
   return (
     <div
       ref={ref}

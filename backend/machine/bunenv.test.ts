@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
+import { extended } from '#shared/testdata/extended.ts';
 import { dropForeignRuntimeVars } from './self.ts';
 import { FOREIGN_RUNTIME_VARS, UNSET_FOREIGN_RUNTIME_VARS, withoutForeignRuntimeVars } from '#shared/lib/bunenv.ts';
 
@@ -28,7 +29,7 @@ test("what would make a Bun executable run other code is left out of a child's e
   ]);
 });
 
-test('the ssh command unsets them, the configuration variables by their prefix, in a POSIX shell', () => {
+extended('the ssh command unsets them, the configuration variables by their prefix, in a POSIX shell', () => {
   const r = spawnSync('/bin/sh', ['-c', `${UNSET_FOREIGN_RUNTIME_VARS}; env`], {
     env: {
       PATH: '/usr/bin:/bin',

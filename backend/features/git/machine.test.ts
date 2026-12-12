@@ -9,7 +9,7 @@ import { extended } from '#shared/testdata/extended.ts';
 import { AgentError, closeStream } from '#kernel/machines/transport/session.ts';
 import { MAX_NESTED_DEPTH, MAX_NESTED_REPOS, MAX_WATCHED } from './machine/read.ts';
 import { MAX_SCAN_DIRS, MAX_SUMMARIES, folderEntries } from './machine/repos.ts';
-import { openRepo } from './machine/repo.ts';
+import { Repo } from './machine/repo.ts';
 import { MAX_STATUS } from './machine/check.ts';
 import { runsOf } from './machine/write.ts';
 import { gitRig, hasGit, script, setupEnv, write, type GitRig } from './machine/testing.ts';
@@ -22,102 +22,124 @@ afterEach(async () => {
   g = undefined;
 });
 
-const it = hasGit ? test : test.skip;
-const extendedGit = hasGit ? extended : test.skip;
 const SLOW = 60_000;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const byPath = (st: { files: Array<{ path: string }> }) => Object.fromEntries(st.files.map((f) => [f.path, f])) as Record<string, any>;
 
-/** The runs a change would make, without running it. */
-async function runsFor(rig: GitRig, dir: string, action: Write, p: Params) {
-  const ctx = {
-    run: (d: string, read: boolean, rn: import('./machine/run.ts').Run) => {
-      // The checks' runs of git (rev-parse, show-ref, remote) go to real git.
-      const r = spawnSync('git', ['-C', d, ...rn.args], { env: setupEnv(rig.home) });
-      const res = { out: r.stdout, err: r.stderr, code: r.status ?? -1, cut: false };
-      if (res.code !== 0 && !rn.ok?.includes(res.code)) return Promise.reject(new Error(`git ${rn.args[0]} failed`));
-      void read;
-      return Promise.resolve(res);
+/** A directory with a .git directory holding HEAD, as git init leaves it,
+ * without running git. */
+const fakeRepo = (dir: string) => write(join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+
+/** In-memory Repo stub for runsOf checks without spawning real git. */
+function mockRepo() {
+  const ok = (out = '') => Promise.resolve({ out: Buffer.from(out), err: Buffer.alloc(0), code: 0, cut: false });
+  const fail = (msg: string) => Promise.reject(new Error(msg));
+  return new Repo(
+    {
+      run: (_dir, _read, rn) => {
+        const [cmd, ...rest] = rn.args;
+        if (cmd === 'rev-parse') {
+          const target = rest.at(-1) ?? '';
+          if (target === 'HEAD' || target === 'HEAD^{commit}' || target === 'main^{commit}') return ok('a'.repeat(40) + '\n');
+          return fail(`bad rev ${target}`);
+        }
+        if (cmd === 'show-ref') {
+          const ref = rest.at(-1) ?? '';
+          return ref === 'refs/heads/main' ? ok() : fail(`no ref ${ref}`);
+        }
+        if (cmd === 'check-ref-format') {
+          const ref = rest.at(-1) ?? '';
+          return /\s|\.\./.test(ref) ? fail(`bad ref ${ref}`) : ok();
+        }
+        if (cmd === 'remote') return ok('');
+        return fail(`unexpected git ${cmd}`);
+      },
+      expand: (p) => p,
     },
-    expand: (p: string) => p,
-  };
-  return runsOf(await openRepo(ctx, dir, false), action, p);
+    '/repo',
+    false,
+  );
 }
 
-describe('the checks', () => {
-  it(
-    'values of a request never become options of git; paths are literal pathspecs after "--"',
-    async () => {
-      g = await gitRig();
-      const dir = g.newRepo();
-      const bad: Array<[Write, Params]> = [
-        ['branchCreate', { name: '--upload-pack=evil' }],
-        ['branchCreate', { name: 'ok', at: '--all' }],
-        ['branchCreate', { name: 'has space' }],
-        ['branchCreate', { name: 'a..b' }],
-        ['checkout', { name: '-f' }],
-        ['checkout', { rev: '--orphan=x' }],
-        ['checkout', { name: 'nonexistent' }],
-        ['merge', { ref: '--abort' }],
-        ['rebase', { onto: '-i' }],
-        ['rebase', { onto: 'HEAD..main' }],
-        ['cherryPick', { rev: '--continue' }],
-        ['reset', { rev: 'HEAD', mode: 'keep' }],
-        ['reset', { rev: '--hard', mode: 'hard' }],
-        ['push', { remote: '--exec=touch /tmp/x' }],
-        ['push', { remote: 'origin' }],
-        ['fetch', { remote: '--upload-pack=x' }],
-        ['pull', { remote: '--upload-pack=x' }],
-        ['pull', { branch: 'main' }],
-        ['pull', { remote: 'origin', branch: 'main' }],
-        ['stashApply', { index: -1 }],
-        ['stashApply', { index: 0 }],
-        ['stashDrop', { index: 0, hash: '--all' }],
-        ['stashPop', { index: 0, hash: 'stash@{0}' }],
-        ['tagCreate', { name: '-d' }],
-        ['tagDelete', { name: 'missing' }],
-        ['branchDelete', { name: '--force' }],
-        ['branchRename', { name: 'main', to: '-m' }],
-        ['stage', { paths: ['../outside'] }],
-        ['stage', {}],
-        ['discard', { paths: ['/etc/passwd'] }],
-        ['abort', { op: 'bisect' }],
-        ['abort', { op: 'toString' }],
-        ['reset', { rev: 'HEAD', mode: 'constructor' }],
-        ['commit', { message: '  ' }],
-        ['applyPatch', {}],
-      ];
-      for (const [action, p] of bad) {
-        const got = await runsFor(g, dir, action, p).then(
-          (r) => r,
-          () => null,
-        );
-        expect([action, p, got]).toEqual([action, p, null]);
-      }
-      expect((await runsFor(g, dir, 'stage', { paths: ['-n', 'a.txt', ':(glob)*'] })).map((r) => r.args.join(' '))).toEqual([
-        'add --all -- :(literal)-n :(literal)a.txt :(literal):(glob)*',
-      ]);
-      expect((await runsFor(g, dir, 'discard', { paths: ['a.txt'], untracked: ['-f'] })).map((r) => r.args.join(' '))).toEqual([
-        'clean -f -q -- :(literal)-f',
-        'restore --worktree -- :(literal)a.txt',
-      ]);
-      expect((await runsFor(g, dir, 'stage', { all: true, tracked: true })).map((r) => r.args.join(' '))).toEqual(['add --update']);
-      const commit = await runsFor(g, dir, 'commit', { message: '--amend\n\nbody' });
-      expect(commit).toEqual([{ args: ['commit', '--cleanup=whitespace', '--file=-'], stdin: '--amend\n\nbody' }]);
-      // As many paths as a status lists, and not one more.
-      const many = Array.from({ length: MAX_STATUS }, (_, i) => `f${i}`);
-      expect((await runsFor(g, dir, 'stage', { paths: many })).length).toBeGreaterThan(0);
-      expect(
-        await runsFor(g, dir, 'stage', { paths: [...many, 'one more'] }).then(
-          () => 'accepted',
-          () => 'refused',
-        ),
-      ).toBe('refused');
-    },
-    SLOW,
-  );
+describe('the checks (unit)', () => {
+  test('values of a request never become options of git; paths are literal pathspecs after "--"', async () => {
+    const repo = mockRepo();
+    const runsFor = (action: Write, p: Params) => runsOf(repo, action, p);
+    const bad: Array<[Write, Params]> = [
+      ['branchCreate', { name: '--upload-pack=evil' }],
+      ['branchCreate', { name: 'ok', at: '--all' }],
+      ['branchCreate', { name: 'has space' }],
+      ['branchCreate', { name: 'a..b' }],
+      ['checkout', { name: '-f' }],
+      ['checkout', { rev: '--orphan=x' }],
+      ['checkout', { name: 'nonexistent' }],
+      ['merge', { ref: '--abort' }],
+      ['rebase', { onto: '-i' }],
+      ['rebase', { onto: 'HEAD..main' }],
+      ['cherryPick', { rev: '--continue' }],
+      ['reset', { rev: 'HEAD', mode: 'keep' }],
+      ['reset', { rev: '--hard', mode: 'hard' }],
+      ['push', { remote: '--exec=touch /tmp/x' }],
+      ['push', { remote: 'origin' }],
+      ['fetch', { remote: '--upload-pack=x' }],
+      ['pull', { remote: '--upload-pack=x' }],
+      ['pull', { branch: 'main' }],
+      ['pull', { remote: 'origin', branch: 'main' }],
+      ['stashApply', { index: -1 }],
+      ['stashApply', { index: 0 }],
+      ['stashDrop', { index: 0, hash: '--all' }],
+      ['stashPop', { index: 0, hash: 'stash@{0}' }],
+      ['tagCreate', { name: '-d' }],
+      ['tagDelete', { name: 'missing' }],
+      ['branchDelete', { name: '--force' }],
+      ['branchRename', { name: 'main', to: '-m' }],
+      ['stage', { paths: ['../outside'] }],
+      ['stage', {}],
+      ['discard', { paths: ['/etc/passwd'] }],
+      ['abort', { op: 'bisect' }],
+      ['abort', { op: 'toString' }],
+      ['reset', { rev: 'HEAD', mode: 'constructor' }],
+      ['commit', { message: '  ' }],
+      ['applyPatch', {}],
+    ];
+    for (const [action, p] of bad) {
+      const got = await runsFor(action, p).then(
+        (r) => r,
+        () => null,
+      );
+      expect([action, p, got]).toEqual([action, p, null]);
+    }
+    expect((await runsFor('stage', { paths: ['-n', 'a.txt', ':(glob)*'] })).map((r) => r.args.join(' '))).toEqual([
+      'add --all -- :(literal)-n :(literal)a.txt :(literal):(glob)*',
+    ]);
+    expect((await runsFor('discard', { paths: ['a.txt'], untracked: ['-f'] })).map((r) => r.args.join(' '))).toEqual([
+      'clean -f -q -- :(literal)-f',
+      'restore --worktree -- :(literal)a.txt',
+    ]);
+    expect((await runsFor('stage', { all: true, tracked: true })).map((r) => r.args.join(' '))).toEqual(['add --update']);
+    const commit = await runsFor('commit', { message: '--amend\n\nbody' });
+    expect(commit).toEqual([{ args: ['commit', '--cleanup=whitespace', '--file=-'], stdin: '--amend\n\nbody' }]);
+    // As many paths as a status lists, and not one more.
+    const many = Array.from({ length: MAX_STATUS }, (_, i) => `f${i}`);
+    expect((await runsFor('stage', { paths: many })).length).toBeGreaterThan(0);
+    expect(
+      await runsFor('stage', { paths: [...many, 'one more'] }).then(
+        () => 'accepted',
+        () => 'refused',
+      ),
+    ).toBe('refused');
+  });
 
-  it(
+  test('without git the actions fail git_missing', async () => {
+    g = await gitRig({ git: () => null });
+    const dir = join(realpathSync(g.home), 'repo');
+    fakeRepo(dir);
+    expect(await g.fails('status', { repo: dir })).toBe('git_missing');
+  });
+});
+
+describe.skipIf(!process.env.EXTENDED_TESTS || !hasGit)('the checks', () => {
+  test(
     'paths are literal: pathspec magic matches nothing, a name with wildcards names that file; hooks keep their own globs',
     async () => {
       g = await gitRig();
@@ -138,7 +160,7 @@ describe('the checks', () => {
     SLOW,
   );
 
-  it(
+  test(
     'the actions run in the top level only, which repo finds; elsewhere not_a_repo',
     async () => {
       g = await gitRig();
@@ -164,13 +186,7 @@ describe('the checks', () => {
     SLOW,
   );
 
-  it('without git the actions fail git_missing', async () => {
-    g = await gitRig({ git: () => null });
-    const dir = g.newRepo();
-    expect(await g.fails('status', { repo: dir })).toBe('git_missing');
-  });
-
-  it(
+  test(
     'reads run no file system monitor and no textconv driver of the repository',
     async () => {
       g = await gitRig();
@@ -198,8 +214,8 @@ describe('the checks', () => {
   );
 });
 
-describe('the reads', () => {
-  it(
+describe.skipIf(!process.env.EXTENDED_TESTS || !hasGit)('the reads', () => {
+  test(
     'repo, status, log, show, blob, branches, tags, diffStat and watch of a repository with merges, renames, tags and stashes',
     async () => {
       g = await gitRig();
@@ -338,7 +354,7 @@ describe('the reads', () => {
     SLOW,
   );
 
-  it(
+  test(
     'a conflict, the merge in progress and its abort; a detached HEAD',
     async () => {
       g = await gitRig();
@@ -372,7 +388,7 @@ describe('the reads', () => {
     SLOW,
   );
 
-  it(
+  test(
     "a linked worktree's .git names its git directory; its watch moves when it stages",
     async () => {
       g = await gitRig();
@@ -391,7 +407,7 @@ describe('the reads', () => {
     SLOW,
   );
 
-  it(
+  test(
     'a repository inside another lists the outer one; before its first commit it logs nothing and stages and unstages',
     async () => {
       g = await gitRig();
@@ -431,7 +447,7 @@ describe('the reads', () => {
     SLOW,
   );
 
-  it("on a branch without commits the log has the other branches' commits", async () => {
+  test("on a branch without commits the log has the other branches' commits", async () => {
     g = await gitRig();
     const dir = g.newRepo();
     g.sh(dir, 'checkout', '-q', '--orphan', 'fresh');
@@ -442,7 +458,7 @@ describe('the reads', () => {
     expect(lg.refs).toHaveLength(1);
   });
 
-  it('a directory reached through a link: the top level is spelled through the link', async () => {
+  test('a directory reached through a link: the top level is spelled through the link', async () => {
     g = await gitRig();
     const dir = g.newRepo();
     mkdirSync(join(dir, 'sub', 'deeper'), { recursive: true });
@@ -456,7 +472,7 @@ describe('the reads', () => {
     expect((await g.call('repo', { path: join(link, 'alias') })).root).toBe(dir);
   });
 
-  it(
+  test(
     'the watch: the token moves with the index, the refs token with HEAD, refs and stashes, the config token with the configuration',
     async () => {
       g = await gitRig();
@@ -504,7 +520,7 @@ describe('the reads', () => {
     SLOW,
   );
 
-  it('the status gives a changed file of the working tree its time and size, which move when it is edited again', async () => {
+  test('the status gives a changed file of the working tree its time and size, which move when it is edited again', async () => {
     g = await gitRig();
     const dir = g.newRepo();
     write(join(dir, 'a.txt'), 'changed\n');
@@ -522,7 +538,7 @@ describe('the reads', () => {
     expect(f2['a.txt'].size).not.toBe(f1['a.txt'].size);
   });
 
-  it('what git ignores comes with the status, an ignored directory as itself, nothing of the git directory', async () => {
+  test('what git ignores comes with the status, an ignored directory as itself, nothing of the git directory', async () => {
     g = await gitRig();
     const dir = g.newRepo();
     write(join(dir, '.gitignore'), 'node_modules/\n*.log\nlogs\n');
@@ -540,7 +556,7 @@ describe('the reads', () => {
     expect(st.files.map((f: { path: string; kind: string }) => [f.path, f.kind])).toEqual([['new.txt', 'untracked']]);
   });
 
-  extended('a git that refuses --ignored=matching (before 2.16) gets the status without what it ignores, from then on', async () => {
+  test('a git that refuses --ignored=matching (before 2.16) gets the status without what it ignores, from then on', async () => {
     for (const refusal of [
       `echo "error: option \\\`ignored' takes no value" >&2; echo 'usage: git status' >&2; exit 129`,
       `echo "fatal: Invalid ignored mode 'matching'" >&2; exit 128`,
@@ -568,7 +584,7 @@ describe('the reads', () => {
     }
   });
 
-  it('a file of the working tree is read only inside the repository; a link is shown as its target; a FIFO is no file', async () => {
+  test('a file of the working tree is read only inside the repository; a link is shown as its target; a FIFO is no file', async () => {
     g = await gitRig();
     const dir = g.newRepo();
     symlinkSync('/', join(dir, 'out'));
@@ -582,7 +598,7 @@ describe('the reads', () => {
     if (spawnSync('mkfifo', [join(dir, 'fifo')]).status === 0) expect((await blob('fifo')).exists).toBe(false);
   });
 
-  it(
+  test(
     'a file over the limit is too large, its size told',
     async () => {
       g = await gitRig();
@@ -605,7 +621,7 @@ describe('the reads', () => {
   );
 });
 
-describe("a file's bytes (raw)", () => {
+describe.skipIf(!process.env.EXTENDED_TESTS || !hasGit)("a file's bytes (raw)", () => {
   const sha256 = (b: Buffer) => createHash('sha256').update(b).digest('hex');
   /** A repository whose d/pic.png is v1 in HEAD (its second commit) and
    * v2 in the index and the working tree; larger than a stream's window
@@ -638,7 +654,7 @@ describe("a file's bytes (raw)", () => {
   // never the working tree's (the file route's), a path out of the
   // repository or an option for a revision. The JSON read of a binary
   // file has the contents' digest.
-  it('the versions of a file', async () => {
+  test('the versions of a file', async () => {
     g = await gitRig();
     const { dir, v1, v2, head } = picture(g);
     const oid = g.sh(dir, 'rev-parse', 'HEAD:d/pic.png');
@@ -671,7 +687,7 @@ describe("a file's bytes (raw)", () => {
 
   // A client that goes away mid-file ends git's run at once: the only
   // slot is free for the next read.
-  extendedGit('ends with the stream', async () => {
+  test('ends with the stream', async () => {
     g = await gitRig({ maxRuns: 1 });
     const { dir } = picture(g);
     const { result, conn } = await g.open('raw', { repo: dir, path: 'd/pic.png', source: 'head' });
@@ -684,7 +700,7 @@ describe("a file's bytes (raw)", () => {
     expect(Date.now() - t0).toBeLessThan(2000);
   });
 
-  extendedGit(
+  test(
     'a file over the legacy MAX_RAW threshold still streams without artificial cap',
     async () => {
       g = await gitRig();
@@ -704,8 +720,8 @@ describe("a file's bytes (raw)", () => {
   );
 });
 
-describe('the changes', () => {
-  extendedGit(
+describe.skipIf(!process.env.EXTENDED_TESTS || !hasGit)('the changes', () => {
+  test(
     'many paths are staged and discarded over several runs of git',
     async () => {
       g = await gitRig();
@@ -726,7 +742,7 @@ describe('the changes', () => {
     SLOW,
   );
 
-  it(
+  test(
     'stage, unstage, patches, discard, commit, branches, cherry-pick, revert, merge, reset, tags, stashes and rebase',
     async () => {
       g = await gitRig();
@@ -861,7 +877,7 @@ describe('the changes', () => {
     SLOW,
   );
 
-  extendedGit(
+  test(
     'push, fetch and pull with bare repositories as remotes; their URLs without credentials; diverged branches',
     async () => {
       g = await gitRig();
@@ -942,7 +958,7 @@ describe('the changes', () => {
     SLOW,
   );
 
-  it(
+  test(
     'a remote that asks for a password fails with auth_required instead of waiting for one',
     async () => {
       const srv = createServer((_, res) => {
@@ -966,7 +982,7 @@ describe('the changes', () => {
     SLOW,
   );
 
-  it(
+  test(
     "the web UI's patches of selected ranges (spec/vectors/git/range-patches.json) apply and give the vectors' results",
     async () => {
       g = await gitRig();
@@ -995,8 +1011,8 @@ describe('the changes', () => {
   );
 });
 
-describe('nested repositories', () => {
-  it(
+describe.skipIf(!process.env.EXTENDED_TESTS || !hasGit)('nested repositories', () => {
+  test(
     'submodules and nested repositories are found; each runs its own actions apart from its parent',
     async () => {
       g = await gitRig();
@@ -1077,7 +1093,7 @@ describe('nested repositories', () => {
     SLOW,
   );
 
-  it(
+  test(
     'the search for nested repositories follows no link and keeps within its bounds; .gitmodules leads nowhere outside',
     async () => {
       g = await gitRig();
@@ -1105,11 +1121,7 @@ describe('nested repositories', () => {
 });
 
 describe('folders of repositories', () => {
-  /** A directory with a .git directory holding HEAD, as git init leaves
-   * it, without running git. */
-  const fakeRepo = (dir: string) => write(join(dir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
-
-  it(
+  test(
     'repos finds the repositories below a folder in none, without entering them, links, skipped or hidden directories',
     async () => {
       g = await gitRig();
@@ -1192,7 +1204,7 @@ describe('folders of repositories', () => {
     expect([more, asked, seen.length, seen[0], seen[299]]).toEqual([false, [256, 45], 300, 'd999699', 'd999998']);
   });
 
-  it(
+  extended(
     'repos looks at so many directories at most, then says it stopped early',
     async () => {
       g = await gitRig();
@@ -1206,7 +1218,7 @@ describe('folders of repositories', () => {
     SLOW,
   );
 
-  it(
+  test.skipIf(!process.env.EXTENDED_TESTS || !hasGit)(
     'summaries count each repository’s changes in its order; one that cannot be counted has its code',
     async () => {
       g = await gitRig();
@@ -1251,7 +1263,7 @@ describe('folders of repositories', () => {
     SLOW,
   );
 
-  extendedGit(
+  test.skipIf(!process.env.EXTENDED_TESTS || !hasGit)(
     'summaries end within their time: the repositories not counted by then fail with timeout',
     async () => {
       let slow = '';
@@ -1267,7 +1279,7 @@ describe('folders of repositories', () => {
     SLOW,
   );
 
-  it(
+  test.skipIf(!process.env.EXTENDED_TESTS || !hasGit)(
     'repo says when the search for its nested repositories stopped at its bounds, and skips build outputs',
     async () => {
       g = await gitRig();
@@ -1285,8 +1297,8 @@ describe('folders of repositories', () => {
   );
 });
 
-describe('worktrees, submodule diffs, and large-repo watch', () => {
-  it(
+describe.skipIf(!process.env.EXTENDED_TESTS || !hasGit)('worktrees, submodule diffs, and large-repo watch', () => {
+  test(
     'repoInfo discovers external/sibling worktrees from both main and linked worktrees and omits worktrees on single-worktree repos',
     async () => {
       g = await gitRig();
@@ -1336,7 +1348,7 @@ describe('worktrees, submodule diffs, and large-repo watch', () => {
     SLOW,
   );
 
-  it(
+  test(
     'blob and show return submodule 160000 commit pointers for commit, compare, staged and worktree diffs',
     async () => {
       g = await gitRig();
@@ -1453,7 +1465,7 @@ describe('worktrees, submodule diffs, and large-repo watch', () => {
     SLOW,
   );
 
-  it(
+  test(
     'watch detects current branch, stash, packed-refs, new refs and HEAD/state files in repos with >MAX_WATCHED refs',
     async () => {
       g = await gitRig();

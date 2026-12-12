@@ -11,28 +11,6 @@
   min-width: 0;
   background: var(--bg);
 }
-.chat-banner {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg-2);
-  font-size: var(--fs-sm);
-  color: var(--fg-dim);
-}
-.chat-banner .lucide {
-  flex: none;
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-}
-.chat-banner.error {
-  color: var(--error);
-}
-.chat-banner button {
-  margin-left: auto;
-}
 .chat-stderr {
   flex: none;
   max-height: 40%;
@@ -55,12 +33,6 @@
   min-height: 0;
   outline: none;
 }
-.chat-action-rewind.is-unsupported {
-  opacity: 0.45;
-}
-.chat-action-rewind.is-unsupported:hover {
-  opacity: 0.8;
-}
 
 /* ---- the panel ---- */
 .chat-panel {
@@ -70,13 +42,45 @@
   min-height: 0;
   overflow: auto;
 }
-.chat-rows {
+/* A list of chats (the kit's List) and its "Show more", as high as its
+   rows: the panel scrolls, not the list. */
+.chat-list {
+  display: flex;
+  flex-direction: column;
   flex: none;
 }
-/* The bar of the chats selected together, above their list. */
-.chat-selection {
-  flex: none;
-  border-bottom: 1px solid var(--line);
+.chat-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+/* What the agent waits for, first in the meta line; the user's answer in
+   the attention's color. */
+.chat-row-wait[data-wait='answer'] {
+  color: var(--warning);
+}
+/* A row's Stop, Archive, Restore and Delete: under the pointer and on
+   keyboard focus; always on touch screens, which have no hover. */
+.chat-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+}
+[role='row']:focus-within .chat-row-actions {
+  opacity: 1;
+}
+@media (hover: hover) {
+  [role='row']:hover .chat-row-actions {
+    opacity: 1;
+  }
+}
+@media (hover: none) {
+  .chat-row-actions {
+    opacity: 1;
+  }
 }
 /* The agent's mark in a row's meta line, on the text's line. */
 .chat-row-icon {
@@ -88,21 +92,6 @@
 .chat-more {
   align-self: flex-start;
   margin: 4px 12px;
-}
-.chat-host-outdated {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin: 4px 8px;
-  padding: 6px 8px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius);
-  color: var(--fg-dim);
-}
-.chat-host-outdated > span {
-  flex: 1 1 160px;
-  min-width: 0;
 }
 .chat-archived {
   display: flex;
@@ -121,7 +110,7 @@
   width: var(--ic-sm);
   height: var(--ic-sm);
 }
-.chat-archived .ui-row-title {
+.chat-rows-archived .ui-row-title {
   color: var(--fg-dim);
 }
 
@@ -146,6 +135,34 @@
 }
 .chat-usage-item.out {
   color: var(--error);
+}
+/* Its hover card: the agent, then what the session cost and the context. */
+.chat-usage-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.chat-usage-title .ai-logo,
+.chat-usage-title .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.chat-usage-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 2px 12px;
+  margin: 0;
+  font-size: var(--fs-sm);
+}
+.chat-usage-facts dt {
+  color: var(--fg-dim);
+}
+.chat-usage-facts dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 /* The chat panel's earlier sessions (Sessions.tsx): a section of rows
@@ -242,4 +259,20 @@
 .chat-agent-why {
   margin: 0;
   padding-left: 18px;
+}
+
+/* ---- the Chats page of Settings: each agent's row (SettingsPage.tsx) ---- */
+.chat-settings-agent .setting-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.chat-settings-agent-icon {
+  display: inline-flex;
+  flex: none;
+}
+.chat-settings-agent-icon > svg {
+  width: var(--ic);
+  height: var(--ic);
 }

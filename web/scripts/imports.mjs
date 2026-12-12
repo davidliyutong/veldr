@@ -17,7 +17,7 @@ export function sources(dir) {
     const path = join(dir, name);
     if (statSync(path).isDirectory()) {
       if (name !== '__tests__' && name !== 'node_modules') out.push(...sources(path));
-    } else if (/\.tsx?$/.test(name) && !name.endsWith('.d.ts')) {
+    } else if (/\.tsx?$/.test(name) && !name.endsWith('.d.ts') && !/\.test\.tsx?$/.test(name)) {
       out.push(path);
     }
   }
@@ -78,11 +78,11 @@ export function imports(text) {
   const out = [];
   const src = code(text);
   const from = /(?:^|[\n;}])\s*(?:import|export)\b([^'";]*?)\bfrom\s*(['"])([^'"\n]+)\2/g;
-  for (let m; (m = from.exec(src)); ) if (!erased(m[1])) out.push({ spec: m[3], dynamic: false });
+  for (let m; (m = from.exec(src));) if (!erased(m[1])) out.push({ spec: m[3], dynamic: false });
   const bare = /(?:^|[\n;}])\s*import\s*(['"])([^'"\n]+)\1/g;
-  for (let m; (m = bare.exec(src)); ) out.push({ spec: m[2], dynamic: false });
+  for (let m; (m = bare.exec(src));) out.push({ spec: m[2], dynamic: false });
   const dynamic = /\bimport\s*\(\s*(['"])([^'"\n]+)\1\s*\)/g;
-  for (let m; (m = dynamic.exec(src)); ) out.push({ spec: m[2], dynamic: true });
+  for (let m; (m = dynamic.exec(src));) out.push({ spec: m[2], dynamic: true });
   return out;
 }
 

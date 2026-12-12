@@ -183,18 +183,26 @@ describe('usage', () => {
       async (p: string) => (p === dead ? { read: () => never<string[]>(), close: () => {} } : listing(p)),
     ]) {
       const t0 = performance.now();
-      u = await run([d], { timeoutMs: 100, opendir });
+      u = await run([d], { timeoutMs: 25, opendir });
       expect(performance.now() - t0).toBeLessThan(5_000);
       expect(counts(u)).toMatchObject({ files: 50, dirs: 2, partial: 'time' });
     }
     // A path whose own state does not come: unknown, not gone.
-    u = await run([join(d, 'f0')], { timeoutMs: 50, lstat: () => never<Stats>() });
+    u = await run([join(d, 'f0')], { timeoutMs: 20, lstat: () => never<Stats>() });
     expect([u.items[0], u.partial]).toEqual([{ path: join(d, 'f0'), exists: false, size: 0, mtime: 0, error: 'timeout' }, 'time']);
 
     // The hub gave up.
     const ac = new AbortController();
-    const walking = run([d], { signal: ac.signal, opendir: async (p) => (p === dead ? never<Folder>() : listing(p)) });
-    setTimeout(() => ac.abort(new Error('gave up')), 20);
+    const walking = run([d], {
+      signal: ac.signal,
+      opendir: async (p) => {
+        if (p === dead) {
+          setTimeout(() => ac.abort(new Error('gave up')), 0);
+          return never<Folder>();
+        }
+        return listing(p);
+      },
+    });
     expect((await walking).partial).toBe('cancelled');
   });
 
@@ -292,7 +300,7 @@ describe('usage', () => {
     const late = new Promise<void>((r) => (answer = r));
     const pending = new Pending();
     const u = await run([d], {
-      timeoutMs: 50,
+      timeoutMs: 20,
       pending,
       opendir: async (p) => listing(p),
       // One entry's lstat does not return until answered.

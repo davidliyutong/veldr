@@ -2,6 +2,7 @@
 // concurrency primitives for the Codex app-server session.
 import { randomBytes } from 'node:crypto';
 import { NAME, SLUG } from '#shared/lib/brand.ts';
+import { waitMs } from '#shared/lib/wait.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { ChatProtoError, Code, EventType, Mode, type ChatError, type Event } from '#shared/proto/chatproto/index.ts';
 import { OPTION_ALLOW_ONCE, OPTION_ALLOW_SESSION, OPTION_REJECT_ONCE, planOption, type ClientInfo } from '../adapter.ts';
@@ -336,7 +337,13 @@ export function until<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-export const sleep = (ms: number, signal: AbortSignal) => until(new Promise<void>((r) => setTimeout(r, ms)), signal);
+export const sleep = async (ms: number, signal: AbortSignal): Promise<void> => {
+  try {
+    await waitMs(ms, signal);
+  } catch (e) {
+    throw new AbortedError(e);
+  }
+};
 
 /** Whether a prompt is the slash command /compact. */
 export function isCompact(content: unknown[]): boolean {

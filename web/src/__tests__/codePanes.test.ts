@@ -25,29 +25,37 @@ import {
   nextFrames,
   resetFrames,
   setNativeFocused,
+  setStopped,
   showSlot,
   useFrames,
   windowFocused,
   type Frame,
   type ShownView,
-} from '../codeFrames';
-import { noteFocusedTerminal, sendTarget } from '../lib/bridge';
-import { CodeLayer, CodeSlot } from '../components/CodeLayer';
+} from '../plugins/vscode/frames';
+import { noteFocusedTerminal, sendTarget } from '../plugins/vscode/bridge';
+import { openCode, openDiff, openGitGraph, reloadCode, stopCode } from '../plugins/vscode/actions';
+import { PluginOverlays, adaptLegacyLeaf } from '../plugins/registry';
+import { PluginPane } from '../components/PluginPane';
 import { flushNativeViews, resetNativeViews } from '../lib/nativeViews';
 import { storage } from '../brand';
 import { registerPane } from '../state/panes';
-import { definePlugins } from '../plugins/registry';
 import { t } from '../i18n';
-import { commandEnabled } from '../keymap';
+import { commandDisabledReason, commandEnabled, commandLabel, keyHint, runCommand } from '../keymap';
+import { machineMenu, paneMenu, tabMenu } from '../menus';
+import { isItem } from '../contextMenu';
+import { useKeys } from '../keybindings';
+import { createPaneHeaderStore, PaneHeaderSlot } from '../ui';
+import { CodeSlot } from '../plugins/vscode/CodeLayer';
 import '../commands';
 import { useSettings } from '../settings';
 import { vscodePlugin } from '../plugins/vscode';
 import { createFakeDesktopHost } from './browserHarness';
 import { vscodeOn } from './fakeSettings';
+import { withPlugins } from './fixtures';
 
 // VS Code is a plugin, off by default: these tests have it on.
-definePlugins([vscodePlugin]);
-vscodeOn();
+withPlugins([vscodePlugin]);
+beforeEach(() => vscodeOn());
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -113,7 +121,7 @@ afterEach(() => {
 
 describe('Open in VS Code', () => {
   it('opens a new tab of the workspace, or selects the one it has for the folder', async () => {
-    await actions.openCode('a', '/home/u/w1/src/');
+    await openCode('a', '/home/u/w1/src/');
     expect(tabs().length).toBe(2);
     const [view] = codeIn(0);
     expect(view.view.folder).toBe('/home/u/w1/src');
@@ -121,14 +129,14 @@ describe('Open in VS Code', () => {
     expect(layout().workspaces[0].selected).toBe(1);
     // From the first tab again: the same folder selects that tab.
     hub.model.mutate('a', (l) => L.selectTab(l, 'w1', 0));
-    await actions.openCode('a', '/home/u/w1/src');
+    await openCode('a', '/home/u/w1/src');
     expect(tabs().length).toBe(2);
     expect(layout().workspaces[0].selected).toBe(1);
     // Without a folder: the workspace's; another workspace has its own.
-    await actions.openCode('a');
+    await openCode('a');
     expect(codeIn(0).map((v) => v.view.folder)).toEqual(['/home/u/w1/src', '/home/u/w1']);
     hub.model.mutate('a', (l) => L.selectWorkspace(l, 'w2'));
-    await actions.openCode('a', '/home/u/w1');
+    await openCode('a', '/home/u/w1');
     expect(codeIn(1).map((v) => v.view.folder)).toEqual(['/home/u/w1']);
     // Opening runs no command.
     expect(posts).toEqual([]);
@@ -137,7 +145,7 @@ describe('Open in VS Code', () => {
 
 describe('changes and Git Graph', () => {
   it('open beside the pane, reusing the VS Code pane of that tab for the folder, and run there', async () => {
-    await actions.openDiff('a', '/home/u/w1', 's1');
+    await openDiff('a', '/home/u/w1', 's1');
     const tab = tabs()[0];
     const [view] = codeIn(0);
     expect(tab.root).toMatchObject({
@@ -151,11 +159,11 @@ describe('changes and Git Graph', () => {
     expect(useFrames.getState().windows[frameKey('a', view.view.id)]).toBeUndefined(); // no frame yet on this page
     useFrames.setState({ frames: { [frameKey('a', view.view.id)]: { m: 'a', id: view.view.id, folder: '/home/u/w1', load: 0 } } });
     bindWindow(frameKey('a', view.view.id), 'win-1');
-    await actions.openGitGraph('a', '/home/u/w1', 'g1');
+    await openGitGraph('a', '/home/u/w1', 'g1');
     expect(codeIn(0)).toHaveLength(1);
     expect(posts[1].body).toEqual({ cmd: 'gitGraph', repo: '/home/u/w1', folder: '/home/u/w1', window: 'win-1' });
     // Another folder gets a pane of its own, beside the pane it came from.
-    await actions.openGitGraph('a', '/home/u/w1/src', 's1');
+    await openGitGraph('a', '/home/u/w1/src', 's1');
     expect(codeIn(0).map((v) => v.view.folder)).toEqual(['/home/u/w1/src', '/home/u/w1']);
   });
 
@@ -164,7 +172,7 @@ describe('changes and Git Graph', () => {
     const view = { id: 'c1', folder: '/home/u/w1' };
     hub.model.mutate('a', (l) => L.splitPane(l, 's1', 'horizontal', { code: view }));
     useFrames.setState({ frames: { [frameKey('a', 'c1')]: { m: 'a', id: 'c1', folder: '/home/u/w1', load: 0 } } });
-    const done = actions.openDiff('a', '/home/u/w1', 's1');
+    const done = openDiff('a', '/home/u/w1', 's1');
     await vi.advanceTimersByTimeAsync(1600);
     await done;
     expect(posts[0].body).toEqual({ cmd: 'openDiff', repo: '/home/u/w1', folder: '/home/u/w1' });
@@ -235,18 +243,142 @@ describe('a VS Code pane', () => {
 
   it('stops and starts its machine’s code-server, and reloads', async () => {
     useFrames.setState({ frames: { [frameKey('a', 'c1')]: { m: 'a', id: 'c1', folder: '/x', load: 0 } } });
-    actions.reloadCode('a', 'c1');
+    reloadCode('a', 'c1');
     expect(useFrames.getState().frames[frameKey('a', 'c1')].load).toBe(1);
     // It serves every window and device: it asks first, and cancelling stops nothing.
-    let stopping = actions.stopCode('a');
+    let stopping = stopCode('a');
     expect((await answerConfirm(false)).title).toBe('Stop VS Code on a?');
     await stopping;
     expect(posts).toEqual([]);
-    stopping = actions.stopCode('a');
+    stopping = stopCode('a');
     await answerConfirm();
     await stopping;
     expect(useFrames.getState().stopped).toEqual({ a: true });
     expect(posts).toEqual([{ url: '/api/m/a/code/stop', body: {} }]);
+  });
+});
+
+describe('its commands on a terminal', () => {
+  it('are the terminal menu’s items, on that terminal: its folder, beside it', async () => {
+    const items = paneMenu('a', 'g1').filter(isItem);
+    const labels = items.map((i) => i.label);
+    expect(labels).toEqual(expect.arrayContaining([t('command.code.open'), t('command.code.diff'), t('command.code.gitGraph')]));
+    // No key by default (⌘J is Toggle Bottom Panel's); one bound shows, as
+    // a pane command's: the menu is opened from its pane.
+    expect(items.find((i) => i.label === t('command.code.open'))?.hint).toBeUndefined();
+    const keys = useKeys.getState().effective;
+    useKeys.setState({ effective: [...keys, { key: 'ctrl+alt+o', command: 'code.open', when: 'terminal' }] });
+    try {
+      const bound = paneMenu('a', 'g1')
+        .filter(isItem)
+        .find((i) => i.label === t('command.code.open'))!;
+      expect(bound.hint).toBeTruthy();
+      expect(bound.hint).toBe(keyHint('code.open'));
+    } finally {
+      useKeys.setState({ effective: keys });
+    }
+    // Git Graph of g1 (not the focused s1): in g1's folder, beside g1.
+    items.find((i) => i.label === t('command.code.gitGraph'))!.run!();
+    await settle();
+    await vi.waitFor(() => expect(posts.some((p) => p.body.cmd === 'gitGraph')).toBe(true));
+    expect(posts.find((p) => p.body.cmd === 'gitGraph')?.body).toMatchObject({ repo: '/home/u/w1' });
+    expect(codeIn(0).map((v) => v.view.folder)).toEqual(['/home/u/w1']);
+    // On a terminal target it says why it cannot run, view only.
+    useStore.getState().setViewOnly(true);
+    expect(commandEnabled('code.open', [{ kind: 'terminal', m: 'a', terminal: 'g1' }])).toBe(false);
+    expect(commandDisabledReason('code.open', [{ kind: 'terminal', m: 'a', terminal: 'g1' }])).toBe('viewOnly');
+    useStore.getState().setViewOnly(false);
+  });
+});
+
+describe('Reload VS Code and Stop VS Code', () => {
+  it('are commands: the pane’s and its machine’s items, the focused pane’s without a target, each saying why it cannot run', async () => {
+    const view = { id: 'c1', folder: '/home/u/w1' };
+    hub.model.mutate('a', (l) => L.openPane(l, { code: view }, 'w1'));
+    useFrames.setState({ frames: { [frameKey('a', 'c1')]: { m: 'a', id: 'c1', folder: '/home/u/w1', load: 0 } } });
+    const pane = [{ kind: 'pane' as const, m: 'a', pane: 'code:c1' }];
+    // The tab's menu holds them as the commands (Reload on the pane, Stop on its machine).
+    const items = tabMenu('a', 'w1', 1).filter(isItem);
+    expect(items.map((i) => i.label)).toEqual(expect.arrayContaining([commandLabel('code.reload'), t('code.stopAsk', { machine: 'a' })]));
+    items.find((i) => i.label === commandLabel('code.reload'))!.run!();
+    expect(useFrames.getState().frames[frameKey('a', 'c1')].load).toBe(1);
+    // Without a target, the focused pane: a VS Code pane, else none.
+    expect(commandEnabled('code.reload')).toBe(true);
+    runCommand('code.reload');
+    expect(useFrames.getState().frames[frameKey('a', 'c1')].load).toBe(2);
+    hub.model.mutate('a', (l) => L.selectTab(l, 'w1', 0));
+    expect(commandEnabled('code.reload')).toBe(false);
+    expect(commandEnabled('code.reload', [{ kind: 'pane', m: 'a', pane: 's1' }])).toBe(false);
+    // The machine's: offline, it cannot be asked; its menu leaves it out.
+    expect(
+      machineMenu('a')
+        .filter(isItem)
+        .map((i) => i.label),
+    ).toContain(t('code.stopAsk', { machine: 'a' }));
+    useStore.getState().upsertMachine(machine('a', 'connecting'));
+    expect(commandEnabled('code.stop', [{ kind: 'machine', m: 'a' }])).toBe(false);
+    expect(commandDisabledReason('code.stop', [{ kind: 'machine', m: 'a' }])).toBe('offline');
+    expect(
+      machineMenu('a')
+        .filter(isItem)
+        .map((i) => i.label),
+    ).not.toContain(t('code.stopAsk', { machine: 'a' }));
+    useStore.getState().upsertMachine(machine('a'));
+    // Stopped from this page: no window to reload, and why.
+    setStopped('a', true);
+    expect(commandEnabled('code.reload', pane)).toBe(false);
+    expect(commandDisabledReason('code.reload', pane)).toEqual({ text: t('code.stopped', { machine: 'a' }) });
+    setStopped('a', false);
+    // From the palette (no target): the focused pane's machine, asking first.
+    runCommand('code.stop');
+    expect((await answerConfirm(false)).title).toBe('Stop VS Code on a?');
+    // View only: neither runs, and each says so.
+    useStore.getState().setViewOnly(true);
+    expect(commandDisabledReason('code.reload', pane)).toBe('viewOnly');
+    expect(commandDisabledReason('code.stop', [{ kind: 'machine', m: 'a' }])).toBe('viewOnly');
+    useStore.getState().setViewOnly(false);
+  });
+});
+
+describe('a VS Code pane without VS Code', () => {
+  it('says why with the next step, and puts Reload into its header while VS Code runs', async () => {
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    const view = adaptLegacyLeaf({ code: { id: 'c9', folder: '/home/u/w1' } })!;
+    const store = createPaneHeaderStore();
+    const draw = () =>
+      act(async () =>
+        root.render(createElement(PaneHeaderSlot.Provider, { value: store }, createElement(CodeSlot, { m: 'a', pane: 'code:c9', view }))),
+      );
+    try {
+      await draw();
+      expect(store.get().actions.map((i) => i.id)).toEqual(['code.reload']);
+      // Stopped from this page: Start VS Code.
+      await act(async () => setStopped('a', true));
+      expect(store.get().actions).toEqual([]);
+      const start = host.querySelector<HTMLButtonElement>('[data-code-off="stopped"] button')!;
+      expect(start.textContent).toBe(t('code.start'));
+      await act(async () => start.click());
+      expect(useFrames.getState().stopped.a).toBeFalsy();
+      // Its machine disabled: Enable it.
+      const enable = vi.spyOn(actions, 'setMachinesEnabled').mockResolvedValue(undefined);
+      await act(async () => useStore.getState().upsertMachine(machine('a', 'disabled')));
+      const on = host.querySelector<HTMLButtonElement>('[data-code-off="disabled"] button')!;
+      expect(on.textContent).toBe(t('code.enableMachine', { machine: 'a' }));
+      await act(async () => on.click());
+      expect(enable).toHaveBeenCalledWith(['a'], true);
+      enable.mockRestore();
+      // View only: why, and no step a viewer could take.
+      await act(async () => useStore.getState().upsertMachine(machine('a')));
+      await act(async () => useStore.getState().setViewOnly(true));
+      expect(host.querySelector('[data-code-off="viewOnly"]')?.textContent).toBe(t('code.viewOnly'));
+      expect(host.querySelector('[data-code-off] button')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      useStore.getState().setViewOnly(false);
+      host.remove();
+    }
   });
 });
 
@@ -295,14 +427,15 @@ describe('the windows of VS Code panes', () => {
     proto.getBoundingClientRect = function () {
       return (this as HTMLElement).classList.contains('code-slot') ? (box as DOMRect) : original.call(this);
     };
+    const codeView = adaptLegacyLeaf({ code: { id: 'c1', folder: '/home/u/w1' } })!;
     const render = (slot: boolean) =>
       act(async () =>
         root.render(
           createElement(
             'div',
             null,
-            createElement(CodeLayer),
-            slot && createElement(CodeSlot, { m: 'a', pane: 'code:c1', view: { id: 'c1', folder: '/home/u/w1' } }),
+            createElement(PluginOverlays),
+            slot && createElement(PluginPane, { m: 'a', pane: 'code:c1', view: codeView, focused: true }),
           ),
         ),
       );
@@ -334,7 +467,7 @@ describe('the windows of VS Code panes', () => {
         act(async () => useSettings.setState((s) => ({ values: { ...s.values, 'plugins.vscode.enabled': { value, source: 'global' } } })));
       await setCode(false);
       expect(useFrames.getState().frames['a|c1']).toBeUndefined();
-      expect(host.querySelector('.code-off')?.textContent).toContain(t('code.pluginOff'));
+      expect(host.querySelector('.plugin-pane-off')?.textContent).toContain(t('plugins.paneOff', { plugin: t('plugins.vscode.title') }));
       expect(commandEnabled('code.open')).toBe(false);
       await setCode(true);
       await settle();

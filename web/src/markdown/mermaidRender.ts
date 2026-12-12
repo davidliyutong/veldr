@@ -36,7 +36,7 @@ const MAX_DETAIL = 200;
 const DIAGRAM_FONT = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Noto Sans CJK SC", sans-serif';
 const DIAGRAM_FONT_SIZE = '14px';
 /** The document attributes the design tokens follow (appearance.ts). */
-const THEME_ATTRIBUTES = ['data-theme', 'data-accent'];
+const THEME_ATTRIBUTES = ['data-theme', 'data-accent', 'data-contrast'];
 const LIGHT = 'light';
 
 /** Mermaid's theme variables by the design token each is taken from. */
@@ -94,7 +94,7 @@ let themeObserver: MutationObserver | undefined;
 
 function themeSnapshot(): string {
   const d = document.documentElement.dataset;
-  return `${d.theme ?? ''}/${d.accent ?? ''}`;
+  return `${d.theme ?? ''}/${d.accent ?? ''}/${d.contrast ?? ''}`;
 }
 
 function subscribeTheme(listener: () => void): () => void {
@@ -113,7 +113,7 @@ function subscribeTheme(listener: () => void): () => void {
   };
 }
 
-/** The theme in use (light or dark and the accent), which the diagrams' colors
+/** The theme in use (light or dark, the accent and the contrast), which the diagrams' colors
  * follow: it changes when the app's appearance does. */
 export function useDiagramTheme(): string {
   return useSyncExternalStore(subscribeTheme, themeSnapshot, () => '');

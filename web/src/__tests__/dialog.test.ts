@@ -2,17 +2,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
-import {
-  completionParts,
-  confirmCheckDialog,
-  confirmDialog,
-  editWorkspaceDialog,
-  expandPath,
-  folderProblem,
-  newWorkspaceDialog,
-  saveAsDialog,
-  useDialog,
-} from '../dialog';
+import { confirmCheckDialog, confirmDialog, editWorkspaceDialog, newWorkspaceDialog, saveAsDialog, useDialog } from '../dialog';
+import { completionParts, expandPath, folderProblem } from '../lib/paths';
 import { ApiError } from '../lib/api';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
@@ -37,7 +28,7 @@ describe('completionParts', () => {
 describe('dialogs', () => {
   it('cancels a pending dialog when another one opens', async () => {
     const first = confirmDialog({ title: 'a', message: 'b', confirm: 'c' });
-    const second = newWorkspaceDialog('m', '~');
+    const second = editWorkspaceDialog('m', '~', 'w');
     expect(await first).toBe(false);
     expect(useDialog.getState().current?.kind).toBe('workspace');
     const req = useDialog.getState().current!;
@@ -54,8 +45,10 @@ describe('dialogs', () => {
     await act(async () => root.render(createElement(Dialogs)));
     const ask = () => confirmCheckDialog({ title: 'T', message: 'M', confirm: 'Go', check: 'Also stop', checked: true });
 
-    let res = ask();
-    await act(async () => {});
+    let res!: ReturnType<typeof ask>;
+    await act(async () => {
+      res = ask();
+    });
     const box = host.querySelector<HTMLInputElement>('.dialog-check input')!;
     expect(host.querySelector('.dialog-check')?.textContent).toBe('Also stop');
     expect(box.checked).toBe(true);
@@ -63,18 +56,22 @@ describe('dialogs', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('.dialog-actions .primary')!.click());
     expect(await res).toEqual({ checked: false });
 
-    res = ask();
-    await act(async () => {});
+    await act(async () => {
+      res = ask();
+    });
     await act(async () => host.querySelector<HTMLButtonElement>('.dialog-actions .primary')!.click());
     expect(await res).toEqual({ checked: true });
 
     // Cancelled, whatever the box says; a plain confirmation has no box.
-    res = ask();
-    await act(async () => {});
+    await act(async () => {
+      res = ask();
+    });
     await act(async () => host.querySelector<HTMLButtonElement>('.dialog-actions button:not(.primary)')!.click());
     expect(await res).toBeUndefined();
-    const plain = confirmDialog({ title: 'T', message: 'M', confirm: 'Go' });
-    await act(async () => {});
+    let plain!: ReturnType<typeof confirmDialog>;
+    await act(async () => {
+      plain = confirmDialog({ title: 'T', message: 'M', confirm: 'Go' });
+    });
     expect(host.querySelector('.dialog-check')).toBeNull();
     await act(async () => host.querySelector<HTMLButtonElement>('.dialog-actions .primary')!.click());
     expect(await plain).toBe(true);
@@ -90,8 +87,10 @@ describe('dialogs', () => {
     outside.focus();
     const root = createRoot(holder);
     await act(async () => root.render(createElement(Dialogs)));
-    const ask = confirmDialog({ title: 'T', message: 'M', confirm: 'Go' });
-    await act(async () => {});
+    let ask!: ReturnType<typeof confirmDialog>;
+    await act(async () => {
+      ask = confirmDialog({ title: 'T', message: 'M', confirm: 'Go' });
+    });
     const modal = document.body.querySelector<HTMLElement>('.modal')!;
     const buttons = [...modal.querySelectorAll<HTMLButtonElement>('button')];
     expect(modal.contains(document.activeElement)).toBe(true);
@@ -175,44 +174,37 @@ describe('workspace dialog', () => {
     vi.unstubAllGlobals();
   };
 
-  it('stores the absolute path the machine resolved and shows it', async () => {
+  it('checks the folder of a workspace edited: what it resolves to, a missing one or a file, Save saying why it cannot meanwhile', async () => {
     const { host, root } = await mount();
-    const res = newWorkspaceDialog('m', '');
-    await act(async () => {});
-    await type(host, '~/x');
-    expect(host.querySelector('.muted.small')?.textContent).toContain('→ /home/u/x');
-    await act(async () => create().click());
-    expect(await res).toEqual({ cwd: '/home/u/x', label: '' });
-    await unmount(root);
-  });
-
-  it('reports a missing folder or a file while typing and disables Create', async () => {
-    const { host, root } = await mount();
-    const res = newWorkspaceDialog('m', '');
-    await act(async () => {});
+    let res!: ReturnType<typeof editWorkspaceDialog>;
+    await act(async () => {
+      res = editWorkspaceDialog('m', '', 'w');
+    });
     await type(host, '/nope');
     expect(host.querySelector('.error')?.textContent).toBe('No such folder on the machine.');
-    expect(create().disabled).toBe(true);
+    expect(create().getAttribute('aria-disabled')).toBe('true');
     await type(host, '/home/u/file');
     expect(host.querySelector('.error')?.textContent).toBe('Not a folder.');
-    expect(create().disabled).toBe(true);
+    expect(create().getAttribute('aria-disabled')).toBe('true');
+    // The dialog is a form: Enter in a field submits it, and it says no the same way.
+    let settled = false;
+    void res.then(() => (settled = true));
+    await act(async () => host.querySelector<HTMLFormElement>('form.modal')!.requestSubmit());
+    expect(settled).toBe(false);
     await type(host, '~/x');
     expect(host.querySelector('.error')).toBeNull();
-    expect(create().disabled).toBe(false);
+    expect(host.querySelector('.dialog-body .muted.small')?.textContent).toContain('→ /home/u/x');
     await act(async () => create().click());
-    expect((await res)?.cwd).toBe('/home/u/x');
+    expect(await res).toEqual({ cwd: '/home/u/x', label: 'w' });
     await unmount(root);
   });
 
-  it('creates a workspace without a directory from an empty field, new or edited', async () => {
+  it('saves a workspace without a directory from an empty field', async () => {
     const { host, root } = await mount();
-    const res = newWorkspaceDialog('m', '/home/u');
-    await act(async () => {});
-    await type(host, '');
-    await act(async () => create().click());
-    expect(await res).toEqual({ cwd: '', label: '' });
-    const edit = editWorkspaceDialog('m', '/home/u', 'w');
-    await act(async () => {});
+    let edit!: ReturnType<typeof editWorkspaceDialog>;
+    await act(async () => {
+      edit = editWorkspaceDialog('m', '/home/u', 'w');
+    });
     await type(host, '');
     await act(async () => create().click());
     expect(await edit).toEqual({ cwd: '', label: 'w' });
@@ -227,56 +219,74 @@ describe('workspace dialog', () => {
           (id) => ({ id, label: id.toUpperCase(), kind: 'ssh', status: 'ready', info: { home: `/home/${id}` } }) as unknown as MachineState,
         ),
       );
-  const offered = (host: HTMLElement) =>
-    [...host.querySelectorAll<HTMLElement>('.path-input-option')].map((o) => o.dataset.recent ?? o.textContent);
+  const offered = () => [...document.querySelectorAll<HTMLElement>('.ui-combobox-list [role="option"]')].map((o) => o.dataset.value);
 
-  it('offers the folders of earlier workspaces first, removes one, and remembers the folder made', async () => {
+  it('asks for a new workspace: the folder resolved and kept, the machine remembered, an empty folder taken as none', async () => {
     localStorage.clear();
     machines('m');
-    folders['/home/u/b'] = '/home/u/b';
-    rememberDir('m', '/home/u/a');
-    rememberDir('m', '/home/u/b');
-    rememberDir('gone', '/x');
     const { host, root } = await mount();
-    const res = newWorkspaceDialog('m', '/home/u');
-    await act(async () => {});
-    const input = host.querySelector<HTMLInputElement>('.dialog-body input')!;
-    await act(async () => input.focus());
-    // All of them, newest first, until the field is typed in.
-    expect(offered(host)).toEqual(['/home/u/b', '/home/u/a']);
+    let res!: ReturnType<typeof newWorkspaceDialog>;
     await act(async () => {
-      host
-        .querySelector<HTMLElement>('[data-recent="/home/u/a"] .path-input-forget')!
-        .dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+      res = newWorkspaceDialog('m', '/home/u');
     });
-    expect(recentDirs('m')).toEqual(['/home/u/b']);
-    expect(offered(host)).toEqual(['/home/u/b']);
-    await type(host, 'zz');
-    expect(offered(host)).toEqual([]);
-    await type(host, 'u/b');
-    expect(offered(host)).toEqual(['/home/u/b']);
-    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })));
-    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
-    expect(input.value).toBe('/home/u/b');
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(300);
-    });
+    expect(host.querySelector('.modal-title')?.textContent).toBe('New workspace on M');
+    expect(host.querySelector('[data-workspace-dialog="new"]')).not.toBeNull();
+    // The folder offered first has the keyboard.
+    expect(document.activeElement).toBe(host.querySelector('.dialog-body input'));
+    await type(host, '/nope');
+    expect(host.querySelector('.error')?.textContent).toBe('No such folder on the machine.');
+    expect(create().getAttribute('aria-disabled')).toBe('true');
+    await type(host, '~/x');
+    expect(host.querySelector('.dialog-body .muted.small')?.textContent).toContain('→ /home/u/x');
+    expect(create().textContent).toBe('Create');
     await act(async () => create().click());
-    expect(await res).toEqual({ cwd: '/home/u/b', label: '' });
-    expect(recentDirs('m')).toEqual(['/home/u/b']);
-    // A machine the hub no longer has keeps none.
-    expect(recentDirs('gone')).toEqual([]);
+    expect(await res).toEqual({ cwd: '/home/u/x', label: '' });
+    // Offered first next time, on this machine, and the machine first.
+    expect(recentDirs('m')).toEqual(['/home/u/x']);
     expect(lastWorkspaceMachine()).toBe('m');
+    let empty!: ReturnType<typeof newWorkspaceDialog>;
+    await act(async () => {
+      empty = newWorkspaceDialog('m', '/home/u');
+    });
+    await type(host, '');
+    await act(async () => create().click());
+    expect(await empty).toEqual({ cwd: '', label: '' });
     await unmount(root);
   });
 
-  it('offers the connected machines for a new workspace, the folder following the machine chosen', async () => {
+  it('offers the folders of earlier workspaces first, and forgets one', async () => {
+    localStorage.clear();
+    machines('m');
+    rememberDir('m', '/home/u/a');
+    rememberDir('m', '/home/u/b');
+    const { root } = await mount();
+    await act(async () => {
+      void newWorkspaceDialog('m', '/home/u');
+    });
+    await act(async () => document.querySelector<HTMLInputElement>('.dialog-body input')!.focus());
+    expect(offered()).toEqual(['r:/home/u/b', 'r:/home/u/a']);
+    await act(async () => {
+      document.querySelector<HTMLElement>('[data-value="r:/home/u/a"] button')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(recentDirs('m')).toEqual(['/home/u/b']);
+    await act(async () => useDialog.setState({ current: undefined }));
+    await unmount(root);
+  });
+
+  it('offers the connected machines for a new workspace, the folder following the machine chosen until typed', async () => {
     localStorage.clear();
     machines('m', 'n');
     folders['/home/n'] = '/home/n';
     const { host, root } = await mount();
-    const res = newWorkspaceDialog('m', '/home/m', (id) => `/home/${id}`);
-    await act(async () => {});
+    let res!: ReturnType<typeof newWorkspaceDialog>;
+    await act(async () => {
+      res = newWorkspaceDialog('m', '/home/m', (id) => `/home/${id}`);
+    });
+    const name = host.querySelectorAll<HTMLInputElement>('.dialog-body label input')[1]!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(name, 'paper');
+      name.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     const select = host.querySelector<HTMLButtonElement>('.dialog-body .picker-button')!;
     expect(select.textContent).toBe('M');
     await act(async () => select.click());
@@ -288,15 +298,14 @@ describe('workspace dialog', () => {
       await vi.advanceTimersByTimeAsync(300);
     });
     await act(async () => create().click());
-    expect(await res).toEqual({ m: 'n', cwd: '/home/n', label: '' });
+    expect(await res).toEqual({ m: 'n', cwd: '/home/n', label: 'paper' });
     expect(lastWorkspaceMachine()).toBe('n');
-    expect(recentDirs('n')).toEqual(['/home/n']);
     // Without the choice (a machine's own menu) there is none.
-    const own = newWorkspaceDialog('m', '/home/m');
-    await act(async () => {});
+    await act(async () => {
+      void newWorkspaceDialog('m', '/home/m');
+    });
     expect(host.querySelector('.dialog-body .picker-button')).toBeNull();
-    useDialog.setState({ current: undefined });
-    void own;
+    await act(async () => useDialog.setState({ current: undefined }));
     await unmount(root);
   });
 });
@@ -341,7 +350,7 @@ describe('save as dialog', () => {
   const nameField = (host: HTMLElement) => host.querySelector<HTMLInputElement>('[data-form="save-as"] > label input')!;
   const folderField = (host: HTMLElement) => host.querySelector<HTMLInputElement>('.path-input-field')!;
   const rows = (host: HTMLElement) => [...host.querySelectorAll('.save-as-row')].map((r) => r.textContent);
-  const shown = (host: HTMLElement) => [...host.querySelectorAll('.path-bar-crumb')].at(-1)?.getAttribute('title');
+  const shown = (host: HTMLElement) => [...host.querySelectorAll('.path-bar-crumb')].at(-1)?.getAttribute('data-path');
   const save = () => document.querySelector<HTMLButtonElement>('.dialog-actions .primary')!;
   const unmount = async (root: ReturnType<typeof createRoot>) => {
     await act(async () => root.unmount());
@@ -351,7 +360,10 @@ describe('save as dialog', () => {
 
   it('offers the name, its stem selected; browses the folder with the bar and its rows; takes a file’s name; resolves with the path', async () => {
     const { host, root } = await mount();
-    const res = saveAsDialog('m', '/home/u', 'My notes.md');
+    let res!: ReturnType<typeof saveAsDialog>;
+    await act(async () => {
+      res = saveAsDialog('m', '/home/u', 'My notes.md');
+    });
     await settle();
     const name = nameField(host);
     expect(name.value).toBe('My notes.md');
@@ -367,7 +379,7 @@ describe('save as dialog', () => {
     expect(shown(host)).toBe('/home/u/notes');
     expect(folderField(host).value).toBe('~/notes');
     expect(host.textContent).not.toContain('already');
-    await click(host.querySelector('.path-bar-up'));
+    await click(host.querySelector('[data-path-up]'));
     await settle();
     expect(shown(host)).toBe('/home/u');
     await click(save());
@@ -377,14 +389,17 @@ describe('save as dialog', () => {
 
   it('refuses a name with a slash and a folder that is not there; Cancel resolves with nothing', async () => {
     const { host, root } = await mount();
-    const res = saveAsDialog('m', '/home/u', 'x.md');
+    let res!: ReturnType<typeof saveAsDialog>;
+    await act(async () => {
+      res = saveAsDialog('m', '/home/u', 'x.md');
+    });
     await settle();
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(nameField(host), 'a/b');
       nameField(host).dispatchEvent(new Event('input', { bubbles: true }));
     });
     expect(host.querySelector('.error')?.textContent).toContain('Not a file name');
-    expect(save().disabled).toBe(true);
+    expect(save().getAttribute('aria-disabled')).toBe('true');
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(nameField(host), 'b.md');
       nameField(host).dispatchEvent(new Event('input', { bubbles: true }));
@@ -393,7 +408,7 @@ describe('save as dialog', () => {
     });
     await settle();
     expect(host.querySelector('.error')?.textContent).toBe('No such folder on the machine.');
-    expect(save().disabled).toBe(true);
+    expect(save().getAttribute('aria-disabled')).toBe('true');
     await click([...document.querySelectorAll<HTMLButtonElement>('.dialog-actions button')].find((b) => b.textContent === 'Cancel')!);
     expect(await res).toBeUndefined();
     await unmount(root);

@@ -155,7 +155,7 @@ describe('whiteboard HTTP CRUD, multi-workspace binding, version checks, and 16 
 
     // Forgetting a machine removes its bindings without deleting the board.
     h.hub.forget('gpu-box');
-    await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 0));
     const afterForget = await jsonOf<WhiteboardRecord>(await h.request('GET', `/api/p/whiteboard/boards/${created.id}`));
     expect(afterForget.workspaces).toEqual([
       { machine: 'local', workspace: 'ws-a' },

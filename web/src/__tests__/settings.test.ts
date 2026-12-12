@@ -23,6 +23,7 @@ import {
   type CorePage,
 } from '../components/settings/pages';
 import type { PluginDef } from '../plugins/api';
+import { definePlugins } from '../plugins/registry';
 import { createDesktopHost, setHostForTest } from '../host';
 import { hasMessage } from '../i18n';
 import {
@@ -345,12 +346,30 @@ describe('6-domain settings IA helpers', () => {
   });
 
   it('resolves legacy and shorthand page aliases without breaking canonical IDs', () => {
-    expect(resolveSettingsPage('webapps')).toBe('browser');
-    expect(resolveSettingsPage('webApps')).toBe('browser');
-    expect(resolveSettingsPage('providers')).toBe('aiproviders');
-    expect(resolveSettingsPage('vscode')).toBe('codeServer');
-    expect(resolveSettingsPage('terminal')).toBe('terminal');
-    expect(resolveSettingsPage(undefined)).toBeUndefined();
+    definePlugins([
+      {
+        id: 'browser',
+        title: 'browser.title',
+        icon: () => null,
+        settings: { section: 'browser', aliases: ['webapps', 'webApps'] },
+      },
+      {
+        id: 'vscode',
+        title: 'plugins.vscode.title',
+        icon: () => null,
+        settings: { section: 'codeServer', aliases: ['vscode'] },
+      },
+    ]);
+    try {
+      expect(resolveSettingsPage('webapps')).toBe('browser');
+      expect(resolveSettingsPage('webApps')).toBe('browser');
+      expect(resolveSettingsPage('providers')).toBe('aiproviders');
+      expect(resolveSettingsPage('vscode')).toBe('codeServer');
+      expect(resolveSettingsPage('terminal')).toBe('terminal');
+      expect(resolveSettingsPage(undefined)).toBeUndefined();
+    } finally {
+      definePlugins([]);
+    }
   });
 
   it('resolves plugin settings pages including gui (without explicit section.plugin) and desktop browser webApps', () => {
@@ -364,8 +383,8 @@ describe('6-domain settings IA helpers', () => {
     ];
     expect(pluginSettingsPage({ id: 'gui' }, sections, defs)).toBe('gui');
     expect(pluginSettingsPage({ id: 'vscode' }, sections, defs)).toBe('codeServer');
-    expect(pluginSettingsPage({ id: 'browser', settings: { section: 'browser' } }, sections, defs, false)).toBeUndefined();
-    expect(pluginSettingsPage({ id: 'browser', settings: { section: 'browser' } }, sections, defs, true)).toBe('browser');
+    expect(pluginSettingsPage({ id: 'browser', settings: { section: 'browser', hasPage: () => false } }, sections, defs)).toBeUndefined();
+    expect(pluginSettingsPage({ id: 'browser', settings: { section: 'browser', hasPage: () => true } }, sections, defs)).toBe('browser');
     expect(pluginSettingsPage({ id: 'transfers' }, sections, defs)).toBeUndefined();
     expect(matchesText(['Browser', 'Web Apps & Profiles'], 'web apps')).toBe(true);
     expect(matchesText(['Browser', 'Web Apps & Profiles'], 'terminal')).toBe(false);
@@ -414,7 +433,7 @@ describe('6-domain settings IA helpers', () => {
       });
       await act(async () => {});
       await act(async () => {});
-      const removeBtn = host.querySelector<HTMLButtonElement>('[data-model="custom/model-a"] button');
+      const removeBtn = host.querySelector<HTMLButtonElement>('[role=row][data-sel-id="custom/model-a"] [data-remove-model]');
       expect(removeBtn).not.toBeNull();
       await act(async () => removeBtn!.click());
       expect(updateSpy).toHaveBeenCalledWith('custom-1', {

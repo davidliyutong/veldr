@@ -6,16 +6,16 @@
 // (biometrics: the app's prompt, a WebAuthn credential) when it has one,
 // else with the passphrase, asked in the prompt itself; where the vault
 // verifies every Allow a session is not enough either; denying needs
-// nothing.
+// nothing. They are request cards of the kit (RequestCard) in the window's
+// notification area, above its toasts, with Agent Collaboration's.
 import { useEffect, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { Cpu, KeyRound, Terminal } from 'lucide-react';
 import { actions } from '../../actions';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { t } from '../../i18n';
-import { useSecondTick } from '../../lib/scheduler';
+import { RequestCard as Request, RequestStack, Tooltip } from '../../ui';
 import {
   answerRequest,
   dropRequest,
@@ -46,13 +46,12 @@ export function VaultApprovals() {
   }, [connected]);
   const list = Object.values(requests).sort((a, b) => a.created.localeCompare(b.created));
   if (!list.length) return null;
-  return createPortal(
-    <div className="vault-approvals" data-float="" role="region" aria-label={t('vault.requests')}>
+  return (
+    <RequestStack label={t('vault.requests')} data-requests="vault">
       {list.map((r) => (
         <RequestCard key={r.id} req={r} />
       ))}
-    </div>,
-    document.body,
+    </RequestStack>
   );
 }
 
@@ -65,13 +64,9 @@ export function requestText(r: VaultRequest): string {
   });
 }
 
-/** Seconds left before a request expires (a denial). */
-function useLeft(expires: string): number {
-  const end = Date.parse(expires);
-  const now = useSecondTick(Number.isFinite(end));
-  return Number.isFinite(end) ? Math.max(0, Math.round((end - now) / 1000)) : 0;
-}
-
+/** A request's card: who asks for which variables, from where; its answers
+ * Deny, Allow Always and Allow Once, proved by the passphrase or an
+ * authenticator; no answer within the hub's time is a denial. */
 export function RequestCard({ req }: { req: VaultRequest }) {
   const viewOnly = useStore((s) => s.viewOnly);
   const session = useVault((s) => s.session);
@@ -87,7 +82,6 @@ export function RequestCard({ req }: { req: VaultRequest }) {
   const [pass, setPass] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
-  const left = useLeft(req.expires);
   const answer = async (a: Answer) => {
     setErr('');
     setBusy(true);
@@ -118,47 +112,40 @@ export function RequestCard({ req }: { req: VaultRequest }) {
     const layout = req.terminal ? st.machines[req.m]?.layout : undefined;
     return !!layout && !!L.locate(layout, req.terminal!);
   });
+  // Allowing waits for the passphrase where it is asked.
+  const unproved = needPass && !pass;
   return (
-    <div className="vault-request" role="alertdialog" aria-label={t('vault.request.title')} data-request={req.id}>
-      <div className="vault-request-head">
-        <KeyRound />
-        <span className="vault-request-text">{requestText(req)}</span>
-        <span className="vault-request-left muted">{left}s</span>
-      </div>
-      <div className="vault-request-names">
-        {req.names.map((n) => (
-          <code key={n}>{n}</code>
-        ))}
-      </div>
-      {(req.terminal || req.cwd) && (
-        <div className="vault-request-meta">
-          <Terminal />
-          {req.terminal && <span>{t('vault.request.terminal', { terminal: req.terminal })}</span>}
-          {req.cwd && <span className="ellipsis">{req.cwd}</span>}
-          {/* The terminal that asked, when a pane of this page shows it. */}
-          {req.terminal && shown && (
-            <button type="button" className="link" data-show-terminal="" onClick={() => actions.focusPane(req.m, req.terminal!)}>
-              {t('vault.request.showTerminal')}
-            </button>
+    <Request
+      icon={KeyRound}
+      title={t('vault.request.title')}
+      deadline={Date.parse(req.expires)}
+      source={
+        <>
+          {(req.terminal || req.cwd) && (
+            <div className="vault-request-meta">
+              <Terminal />
+              {req.terminal && <span>{t('vault.request.terminal', { terminal: req.terminal })}</span>}
+              {req.cwd && <span className="ellipsis">{req.cwd}</span>}
+              {/* The terminal that asked, when a pane of this page shows it. */}
+              {req.terminal && shown && (
+                <button type="button" className="link" data-show-terminal="" onClick={() => actions.focusPane(req.m, req.terminal!)}>
+                  {t('vault.request.showTerminal')}
+                </button>
+              )}
+            </div>
           )}
-        </div>
-      )}
-      {(req.process ?? []).length > 0 && (
-        <div className="vault-request-meta" data-meta="process" title={t('vault.log.process')}>
-          <Cpu />
-          <span className="ellipsis">{processText(req.process)}</span>
-        </div>
-      )}
-      {viewOnly ? (
-        <div className="vault-request-meta">{t('vault.viewOnly')}</div>
-      ) : (
-        <form
-          className="vault-request-actions"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void answer('once');
-          }}
-        >
+          {(req.process ?? []).length > 0 && (
+            <Tooltip content={t('vault.log.process')}>
+              <div className="vault-request-meta" data-meta="process">
+                <Cpu />
+                <span className="ellipsis">{processText(req.process)}</span>
+              </div>
+            </Tooltip>
+          )}
+        </>
+      }
+      field={
+        <>
           {byProof && (
             <div className="vault-request-proof" data-proof="">
               <button type="button" className="sm ghost" data-action="use-passphrase" onClick={() => setUsePass(true)}>
@@ -188,21 +175,23 @@ export function RequestCard({ req }: { req: VaultRequest }) {
               </button>
             </div>
           )}
-          <div className="vault-request-buttons">
-            <button type="button" className="ghost" data-answer="deny" disabled={busy} onClick={() => void answer('deny')}>
-              {t('vault.deny')}
-            </button>
-            <span className="spacer" />
-            <button type="button" data-answer="always" disabled={busy || (needPass && !pass)} onClick={() => void answer('always')}>
-              {t('vault.allowAlways')}
-            </button>
-            <button type="submit" className="primary" data-answer="once" disabled={busy || (needPass && !pass)}>
-              {t('vault.allowOnce')}
-            </button>
-          </div>
-          {err && <div className="callout error">{err}</div>}
-        </form>
-      )}
-    </div>
+        </>
+      }
+      deny={{ label: t('vault.deny'), onPress: () => void answer('deny'), 'data-answer': 'deny' }}
+      more={[{ label: t('vault.allowAlways'), onPress: () => void answer('always'), disabled: unproved, 'data-answer': 'always' }]}
+      allow={{ label: t('vault.allowOnce'), onPress: () => void answer('once'), disabled: unproved, 'data-answer': 'once' }}
+      noAnswer={viewOnly ? t('vault.viewOnly') : undefined}
+      busy={busy}
+      error={err}
+      history={{ key: `vault:${req.id}`, text: requestText(req) }}
+      data-request={req.id}
+    >
+      <span>{requestText(req)}</span>
+      <span className="ui-flow vault-request-names">
+        {req.names.map((n) => (
+          <code key={n}>{n}</code>
+        ))}
+      </span>
+    </Request>
   );
 }

@@ -1,9 +1,10 @@
 // The Cloud WebRTC answerer bridge ending a peer whose connection failed and
 // did not recover within its grace.
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, jest, test } from 'bun:test';
 import { discard } from '#shared/lib/log.ts';
 import { createMemoryTransportPair } from '#shared/proto/hublink/memory.ts';
 import type { RtcConnectionStateEvent, RtcOpenInfo, RtcSessionOptions, RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
+import { waitFor } from '../../testing.ts';
 import type { HublinkServer } from '../server.ts';
 import type { CloudHttpClient } from './http.ts';
 import { CloudRtcBridge } from './rtc.ts';
@@ -99,26 +100,23 @@ function bridge(graceMs: number) {
   return { b, peers, accepted, sent };
 }
 
-const until = async (check: () => boolean, ms = 2_000) => {
-  const deadline = Date.now() + ms;
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error('timed out');
-    await new Promise((r) => setTimeout(r, 2));
-  }
-};
+afterEach(() => {
+  jest.useRealTimers();
+});
 
 describe('a WebRTC peer whose connection failed', () => {
   test('ends once the grace runs out, freeing its slot', async () => {
     const { b, peers, accepted, sent } = bridge(30);
     await b.handleIncomingOffer('peer-phone', 'rtc_1', 'v=0', 'dev_phone');
-    await until(() => sent.some((m) => m.type === 'answer'));
+    await waitFor('answer', () => sent.some((m) => m.type === 'answer'));
     peers[0]!.open();
-    await until(() => accepted.length === 1);
+    await waitFor('accepted', () => accepted.length === 1);
     expect(b.activeSessionCount).toBe(1);
 
+    jest.useFakeTimers();
     peers[0]!.state('disconnected');
     peers[0]!.state('failed');
-    await until(() => peers[0]!.closed.length > 0);
+    jest.advanceTimersByTime(35);
     expect(peers[0]!.closed).toEqual(['rtc_failed']);
     expect(b.activeSessionCount).toBe(0);
   });
@@ -126,13 +124,14 @@ describe('a WebRTC peer whose connection failed', () => {
   test('keeps a peer that an ICE restart brought back within the grace', async () => {
     const { b, peers, accepted, sent } = bridge(40);
     await b.handleIncomingOffer('peer-phone', 'rtc_1', 'v=0', 'dev_phone');
-    await until(() => sent.some((m) => m.type === 'answer'));
+    await waitFor('answer', () => sent.some((m) => m.type === 'answer'));
     peers[0]!.open();
-    await until(() => accepted.length === 1);
+    await waitFor('accepted', () => accepted.length === 1);
 
+    jest.useFakeTimers();
     peers[0]!.state('failed');
     peers[0]!.state('connected');
-    await new Promise((r) => setTimeout(r, 80));
+    jest.advanceTimersByTime(80);
     expect(peers[0]!.closed).toEqual([]);
     expect(b.activeSessionCount).toBe(1);
     b.closeAll('test done');

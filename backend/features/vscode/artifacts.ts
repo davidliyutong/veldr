@@ -20,11 +20,13 @@
 // the cache's name answers at once instead of holding a thread of the
 // hub's file I/O until something writes to it.
 import { createHash, randomBytes } from 'node:crypto';
-import { constants, type ReadStream } from 'node:fs';
+import type { ReadStream } from 'node:fs';
 import { copyFile, mkdir, open, rename, rm, writeFile, type FileHandle } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { sha256File } from '#shared/host/checksum.ts';
+import { userCacheDir } from '#shared/host/hostdirs.ts';
+import { NotRegular, openRegular as openRegularStat, readRegularStream } from '#shared/host/regular.ts';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { shownURL } from '#shared/lib/urls.ts';
@@ -81,16 +83,6 @@ export class MissingArtifact extends Error {}
 
 class RetryDownload extends Error {}
 
-/** The user's cache directory: %LOCALAPPDATA% on Windows, ~/Library/Caches
- * on macOS, else $XDG_CACHE_HOME when absolute or ~/.cache. */
-function userCacheDir(): string {
-  const home = homedir();
-  if (process.platform === 'win32') return process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
-  if (process.platform === 'darwin') return join(home, 'Library', 'Caches');
-  const xdg = process.env.XDG_CACHE_HOME;
-  return xdg && xdg.startsWith('/') ? xdg : join(home, '.cache');
-}
-
 /** Where downloads are kept: <cache>/<slug>/code-server, shared by
  * instances. */
 export const defaultCacheDir = (): string => join(userCacheDir(), SLUG, 'code-server');
@@ -99,32 +91,19 @@ const fill = (template: string, vars: Record<string, string>) =>
   Object.entries(vars).reduce((s, [k, v]) => s.replaceAll(`{${k}}`, v), template);
 
 /** A file of a seed directory or the cache: neither regular nor missing. */
-export class NotRegular extends Error {}
+export { NotRegular, sha256File };
 
 /** The regular file at path, opened for reading without blocking (a FIFO
  * or a device there answers at once rather than waiting for a writer) and
  * without taking a controlling terminal; NotRegular for anything else,
  * ENOENT when there is nothing. */
 export async function openRegular(path: string): Promise<FileHandle> {
-  const fh = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
-  try {
-    if (!(await fh.stat()).isFile()) throw new NotRegular(`${path} is not a regular file`);
-    return fh;
-  } catch (e) {
-    await fh.close().catch(() => {});
-    throw e;
-  }
+  return (await openRegularStat(path)).fh;
 }
 
 /** A stream of the regular file at path (openRegular), closed at its end. */
-export async function readRegular(path: string, highWaterMark = 256 << 10): Promise<ReadStream> {
-  return (await openRegular(path)).createReadStream({ highWaterMark });
-}
-
-export async function sha256File(path: string): Promise<string> {
-  const h = createHash('sha256');
-  for await (const chunk of await readRegular(path)) h.update(chunk as Buffer);
-  return h.digest('hex');
+export function readRegular(path: string, highWaterMark = 256 << 10): Promise<ReadStream> {
+  return readRegularStream(path, { highWaterMark });
 }
 
 /** A sidecar is one line of sha256sum's; anything longer is not one. */
@@ -132,10 +111,20 @@ const MAX_SIDECAR = 4096;
 
 const sidecar = (digest: string, file: string) => `${digest}  ${file}\n`;
 
+export interface CodeServerPinResolution {
+  readonly version: string;
+  readonly sha256: Readonly<Record<string, string>>;
+  /** Optional single-archive SHA-256 override when per-filename sha256ByFile was omitted. */
+  readonly fallbackSha256?: string;
+  readonly source?: 'compiled' | 'manifest' | 'override';
+}
+
 export interface ArtifactsOptions {
   logger: Logger;
-  /** The code-server release (DEFAULT_VERSION). */
+  /** The code-server release (DEFAULT_VERSION); used when resolvePin is absent or on compiled defaults. */
   version?: string;
+  /** Dynamic pin resolver (e.g. depsFeature.effectiveCodeServer). */
+  resolvePin?: () => CodeServerPinResolution;
   /** The download templates (mirrors). */
   tarballURL?: string;
   extensionURL?: string;
@@ -155,7 +144,8 @@ export interface ArtifactsOptions {
 }
 
 export class Artifacts {
-  readonly version: string;
+  private readonly explicitVersion?: string;
+  private readonly resolvePin?: () => CodeServerPinResolution;
   readonly tarballURLTemplate: string;
   readonly extensionURLTemplate: string;
   readonly seedDirs: readonly string[];
@@ -163,7 +153,7 @@ export class Artifacts {
   readonly offline: boolean;
   readonly extensions: readonly Extension[];
   private readonly logger: Logger;
-  private readonly pinned: Readonly<Record<string, string>>;
+  private readonly staticPinned: Readonly<Record<string, string>>;
   private readonly downloadMs: number;
   private readonly fetch: typeof fetch;
   /** Each artifact has its own queue so a download cannot block other cache hits. */
@@ -171,24 +161,48 @@ export class Artifacts {
 
   constructor(o: ArtifactsOptions) {
     this.logger = o.logger;
-    this.version = o.version || DEFAULT_VERSION;
+    this.explicitVersion = o.version || undefined;
+    this.resolvePin = o.resolvePin;
     this.tarballURLTemplate = o.tarballURL || DEFAULT_TARBALL_URL;
     this.extensionURLTemplate = o.extensionURL || DEFAULT_EXTENSION_URL;
     this.seedDirs = o.seedDirs ?? [];
     this.cacheDir = o.cacheDir ?? defaultCacheDir();
     this.offline = o.offline ?? false;
     this.extensions = o.extensions ?? DEFAULT_EXTENSIONS;
-    this.pinned = o.pinned ?? PINNED;
+    this.staticPinned = o.pinned ?? PINNED;
     this.downloadMs = o.downloadMs ?? DEFAULT_TIMING.downloadMs;
     this.fetch = o.fetch ?? globalThis.fetch;
+  }
+
+  private currentPin(): CodeServerPinResolution | undefined {
+    return this.resolvePin?.();
+  }
+
+  /** Resolves and freezes the effective code-server pin (version and known
+   * digests) once, so an operation uses a consistent pin even if overrides or
+   * manifests change concurrently. */
+  snapshotPin(): CodeServerPinResolution {
+    const pin = this.currentPin();
+    const version = pin && pin.source && pin.source !== 'compiled' ? pin.version : this.explicitVersion || pin?.version || DEFAULT_VERSION;
+    const sha256 = pin ? Object.freeze({ ...pin.sha256 }) : this.staticPinned;
+    return Object.freeze({
+      version,
+      sha256,
+      ...(pin?.fallbackSha256 ? { fallbackSha256: pin.fallbackSha256 } : {}),
+      ...(pin?.source ? { source: pin.source } : {}),
+    });
+  }
+
+  get version(): string {
+    return this.snapshotPin().version;
   }
 
   private get dirs(): string[] {
     return [...this.seedDirs, this.cacheDir];
   }
 
-  tarballURL(asset: string): string {
-    return fill(this.tarballURLTemplate, { version: this.version, asset, file: tarballFile(this.version, asset) });
+  tarballURL(asset: string, pin: CodeServerPinResolution = this.snapshotPin()): string {
+    return fill(this.tarballURLTemplate, { version: pin.version, asset, file: tarballFile(pin.version, asset) });
   }
 
   extensionURL(e: Extension): string {
@@ -204,9 +218,12 @@ export class Artifacts {
 
   /** The digest a file must have in dir: pinned, else its sidecar there
    * ("sha256sum" output or a bare digest); "" when unknown. */
-  private async expected(dir: string, file: string): Promise<string> {
-    const pinned = this.pinned[file];
+  private async expected(dir: string, file: string, pin: CodeServerPinResolution): Promise<string> {
+    const pinned = pin.sha256[file];
     if (pinned) return pinned;
+    if (file.startsWith(`code-server-${pin.version}-`) && file.endsWith('.tar.gz') && pin.fallbackSha256) {
+      return pin.fallbackSha256;
+    }
     let fh: FileHandle;
     try {
       fh = await openRegular(join(dir, `${file}.sha256`));
@@ -227,9 +244,9 @@ export class Artifacts {
 
   /** The digest a file must have, from the pinned table or a sidecar in a
    * seed directory or the cache; "" when unknown. */
-  async knownDigest(file: string): Promise<string> {
+  async knownDigest(file: string, pin: CodeServerPinResolution = this.snapshotPin()): Promise<string> {
     for (const dir of this.dirs) {
-      const want = await this.expected(dir, file);
+      const want = await this.expected(dir, file, pin);
       if (want) return want;
     }
     return '';
@@ -251,23 +268,29 @@ export class Artifacts {
 
   /** A verified local copy of a release tarball; progress gets the bytes
    * of a download as they arrive (total -1 when unknown). */
-  tarball(asset: string, o: { progress?: (done: number, total: number) => void; signal?: AbortSignal } = {}): Promise<string> {
-    return this.artifact(tarballFile(this.version, asset), this.tarballURL(asset), o);
+  tarball(
+    asset: string,
+    o: { progress?: (done: number, total: number) => void; signal?: AbortSignal; pin?: CodeServerPinResolution } = {},
+  ): Promise<string> {
+    const pin = o.pin ?? this.snapshotPin();
+    return this.artifact(tarballFile(pin.version, asset), this.tarballURL(asset, pin), o, pin);
   }
 
   /** A verified local copy of an extension's VSIX. */
-  extension(e: Extension, o: { signal?: AbortSignal } = {}): Promise<string> {
-    return this.artifact(extensionFile(e), this.extensionURL(e), o);
+  extension(e: Extension, o: { signal?: AbortSignal; pin?: CodeServerPinResolution } = {}): Promise<string> {
+    const pin = o.pin ?? this.snapshotPin();
+    return this.artifact(extensionFile(e), this.extensionURL(e), o, pin);
   }
 
   private artifact(
     file: string,
     url: string,
     o: { progress?: (done: number, total: number) => void; signal?: AbortSignal },
+    pin: CodeServerPinResolution,
   ): Promise<string> {
     if (o.signal?.aborted) return Promise.reject(o.signal.reason);
     const previous = this.queues.get(file);
-    const run = (previous?.catch(() => {}) ?? Promise.resolve()).then(() => this.resolve(file, url, o));
+    const run = (previous?.catch(() => {}) ?? Promise.resolve()).then(() => this.resolve(file, url, o, pin));
     this.queues.set(file, run);
     const clear = () => {
       if (this.queues.get(file) === run) this.queues.delete(file);
@@ -280,6 +303,7 @@ export class Artifacts {
     file: string,
     url: string,
     o: { progress?: (done: number, total: number) => void; signal?: AbortSignal },
+    pin: CodeServerPinResolution,
   ): Promise<string> {
     o.signal?.throwIfAborted();
     for (const dir of this.dirs) {
@@ -290,7 +314,7 @@ export class Artifacts {
         if (e instanceof NotRegular) this.logger(`ignoring ${path}: not a regular file`);
         continue;
       }
-      const want = await this.expected(dir, file);
+      const want = await this.expected(dir, file, pin);
       if (want) {
         const got = await sha256File(path);
         if (got !== want) {
@@ -309,13 +333,14 @@ export class Artifacts {
       throw new MissingArtifact(
         `artifact not available offline: put ${file} into ${this.dirs.join(' or ')} (create it with \`fetch-assets\` on a connected machine)`,
       );
-    return this.download(file, url, o);
+    return this.download(file, url, o, pin);
   }
 
   private async download(
     file: string,
     url: string,
     o: { progress?: (done: number, total: number) => void; signal?: AbortSignal },
+    pin: CodeServerPinResolution,
   ): Promise<string> {
     await mkdir(this.cacheDir, { recursive: true, mode: 0o755 });
     const signal = AbortSignal.any([AbortSignal.timeout(this.downloadMs), ...(o.signal ? [o.signal] : [])]);
@@ -323,7 +348,7 @@ export class Artifacts {
       signal.throwIfAborted();
       this.logger(`downloading ${shownURL(url)}`);
       try {
-        return await this.downloadOnce(file, url, signal, o.progress);
+        return await this.downloadOnce(file, url, signal, pin, o.progress);
       } catch (e) {
         signal.throwIfAborted();
         if (!(e instanceof RetryDownload) || attempt >= 2) throw e;
@@ -337,6 +362,7 @@ export class Artifacts {
     file: string,
     url: string,
     signal: AbortSignal,
+    pin: CodeServerPinResolution,
     progress?: (done: number, total: number) => void,
   ): Promise<string> {
     // The file as it is: a decoded body would not match its digest.
@@ -370,7 +396,7 @@ export class Artifacts {
       await f.close();
       if (total >= 0 && done !== total) throw new RetryDownload(`GET ${shownURL(url)}: response had ${done} of ${total} bytes`);
       const got = h.digest('hex');
-      const want = await this.expected(this.cacheDir, file);
+      const want = await this.expected(this.cacheDir, file, pin);
       signal.throwIfAborted();
       if (want && got !== want) throw new Error(`${file}: downloaded sha256 ${got} does not match expected ${want}`);
       if (!want) this.logger(`warning: no pinned checksum for ${file}; recorded sha256 ${got} (trust on first use)`);
@@ -391,6 +417,7 @@ export class Artifacts {
    * names of the files written, also when it fails part way. */
   async fetchAssets(dir: string, assets: readonly string[], signal?: AbortSignal): Promise<{ files: string[]; error?: Error }> {
     await mkdir(dir, { recursive: true, mode: 0o755 });
+    const pin = this.snapshotPin();
     const files: string[] = [];
     const copyOut = async (src: string) => {
       const name = basename(src);
@@ -403,8 +430,8 @@ export class Artifacts {
       await writeFile(`${dst}.sha256`, sidecar(await sha256File(dst), name), { mode: 0o644 });
     };
     try {
-      for (const a of assets) await copyOut(await this.tarball(a, { signal }));
-      for (const e of this.extensions) await copyOut(await this.extension(e, { signal }));
+      for (const a of assets) await copyOut(await this.tarball(a, { signal, pin }));
+      for (const e of this.extensions) await copyOut(await this.extension(e, { signal, pin }));
     } catch (e) {
       return { files, error: e as Error };
     }

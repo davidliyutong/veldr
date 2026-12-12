@@ -20,6 +20,7 @@
 // its own killed after agyMs and once it exited (run.ts).
 import { lstat, readdir, readFile, readlink, realpath, stat, type FileHandle } from 'node:fs/promises';
 import { posix } from 'node:path';
+import { lookPath as lookPathIn } from '#shared/host/path.ts';
 import {
   MODEL,
   MONTHLY,
@@ -255,7 +256,7 @@ export async function antigravityAccounts(e: UsageEnv, o: LimitsOptions): Promis
  * command-line truncation on Linux/macOS so --csrf_token is preserved). */
 async function languageServers(e: UsageEnv): Promise<{ procs: LSProcess[]; error?: string }> {
   try {
-    const r = await run(await systemTool(e.programs.ps), ['-axww', '-o', 'uid=,pid=,command='], {
+    const r = await (e.run ?? run)(await systemTool(e.programs.ps), ['-axww', '-o', 'uid=,pid=,command='], {
       env: e.env,
       ms: e.t.psMs,
       signal: e.signal,
@@ -321,7 +322,7 @@ async function listeningPorts(e: UsageEnv, pid: number): Promise<{ addrs: Loopba
     return { addrs };
   }
   try {
-    const r = await run(await systemTool(e.programs.lsof), ['-nP', '-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN', '-Fn'], {
+    const r = await (e.run ?? run)(await systemTool(e.programs.lsof), ['-nP', '-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN', '-Fn'], {
       env: e.env,
       ms: e.t.psMs,
       signal: e.signal,
@@ -529,20 +530,15 @@ export function parseAntigravity(a: Account, m: Record<string, unknown>, now = 0
 
 /** The PATH of the agent's environment, then where installers put
  * programs a login shell would add. */
-async function lookPath(e: UsageEnv, name: string): Promise<string | null> {
-  const dirs = (e.env.PATH ?? '').split(':');
-  dirs.push(posix.join(e.home, '.local/bin'), posix.join(e.home, 'bin'), posix.join(e.home, '.antigravity/bin'), ...e.programs.extraPath);
-  for (const d of dirs) {
-    if (!d || !posix.isAbsolute(d)) continue;
-    const p = posix.join(d, name);
-    try {
-      const st = await stat(p);
-      if (st.isFile() && st.mode & 0o111) return p;
-    } catch {
-      // not there
-    }
-  }
-  return null;
+function lookPath(e: UsageEnv, name: string): Promise<string | null> {
+  return lookPathIn(name, e.env.PATH ?? '', {
+    extraDirs: [
+      posix.join(e.home, '.local/bin'),
+      posix.join(e.home, 'bin'),
+      posix.join(e.home, '.antigravity/bin'),
+      ...e.programs.extraPath,
+    ],
+  });
 }
 
 /** agy's answer: a manual refresh (force) runs agy immediately; an active
@@ -567,7 +563,7 @@ async function agyUsage(e: UsageEnv, o: LimitsOptions, stamp: string): Promise<A
   let out = '';
   let ok = false;
   try {
-    const r = await run(bin, ['-p', '/usage', '--output-format', 'json'], {
+    const r = await (e.run ?? run)(bin, ['-p', '/usage', '--output-format', 'json'], {
       env: { ...e.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true', NO_COLOR: '1' },
       ms: e.t.agyMs,
       signal: e.signal,

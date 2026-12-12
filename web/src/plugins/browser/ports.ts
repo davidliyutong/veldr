@@ -1,6 +1,6 @@
-// The Ports panel's rows (docs/features/32-browser-and-ports.md): what the
-// hub and the machine know of a port, as one row, sorted into the panel's
-// groups; what a row's state means (ui/status.ts); and what the panel
+// The Port Forwards panel's rows (docs/features/32-browser-and-ports.md):
+// what the hub and the machine know of a port, as one row, sorted into the
+// panel's two groups; what a row's state means (ui/status.ts); and what the panel
 // remembers between its openings, in this page only: the last ports read
 // from each machine (a failed read keeps them), the forwards that could
 // not be made (listed with why until retried or dismissed), and what a
@@ -13,10 +13,12 @@ import type { MessageKey } from '../../i18n';
 import type { Status } from '../../ui';
 import type { Forward, ForwardMode, ListeningPort, PortProtocol, Unrestored } from './api';
 
-export type PortGroupId = 'forwarded' | 'detected' | 'other';
+/** Forwarded: every forward of this window's Hubs, whatever machine the
+ * panel shows; detected: what listens on the machine chosen in its head. */
+export type PortGroupId = 'forwarded' | 'detected';
 
 /** The groups in the order the panel shows them. */
-export const PORT_GROUPS: readonly PortGroupId[] = ['forwarded', 'detected', 'other'];
+export const PORT_GROUPS: readonly PortGroupId[] = ['forwarded', 'detected'];
 
 /** A forward that could not be made. */
 export interface ForwardFailure {
@@ -41,7 +43,8 @@ export interface PortScan {
 }
 
 export interface PortRow {
-  /** Unique among the rows: the Hub, the machine and the port. */
+  /** Unique among the rows: the machine and the port, and the Hub for a
+   * forward of another Hub than this window's. */
   id: string;
   group: PortGroupId;
   hubId?: string;
@@ -93,7 +96,7 @@ export const noteStopped = (id: string, had: StoppedForward | undefined) => setK
 const PROTO_RANK: Record<PortProtocol, number> = { http: 0, https: 0, unknown: 1, other: 2 };
 
 export interface PortRowsInput {
-  /** The machine the main view shows. */
+  /** The machine whose listening ports are listed (the Listening group's). */
   machineId?: string;
   /** The Hub this window shows, when the app knows several. */
   activeHubId?: string;
@@ -107,84 +110,62 @@ export interface PortRowsInput {
 }
 
 /**
- * The rows by group. Forwarded: the forwards of the machine shown, and
- * those that could not be made, or made again. Detected: the other ports its programs
- * listen on, web servers first. Other: the forwards of other machines and
- * Hubs. A port the hub itself listens on for a forward (the local machine
- * lists it too) is no row of its own.
+ * The rows by group. Forwarded: the forwards of every machine and Hub, those
+ * kept that could not be made again, and those that could not be made, by
+ * Hub (this window's first), machine and port. Detected: the other ports the
+ * programs of the machine listen on, web servers first. A port the hub
+ * itself listens on for a forward (the local machine lists it too) is no
+ * row of its own.
  */
 export function portRows(i: PortRowsInput): Record<PortGroupId, PortRow[]> {
-  const out: Record<PortGroupId, PortRow[]> = { forwarded: [], detected: [], other: [] };
-  const here = (f: { hubId?: string; m: string }) => f.m === i.machineId && (!f.hubId || !i.activeHubId || f.hubId === i.activeHubId);
+  const out: Record<PortGroupId, PortRow[]> = { forwarded: [], detected: [] };
+  // Another Hub's machine may share an id with one of this Hub's.
+  const sameHub = (f: { hubId?: string }) => !f.hubId || !i.activeHubId || f.hubId === i.activeHubId;
   const seen = new Set<string>();
+  const kept = (f: { hubId?: string; m: string; port: number }) => {
+    const id = rowId(f.m, f.port, sameHub(f) ? undefined : f.hubId);
+    const listening = sameHub(f) ? i.scans[f.m]?.ports.find((p) => p.port === f.port) : undefined;
+    return { id, listening };
+  };
   for (const f of i.forwards) {
-    const mine = here(f);
-    // Another Hub's machine may share an id with one of this Hub's.
-    const sameHub = !f.hubId || !i.activeHubId || f.hubId === i.activeHubId;
-    const id = rowId(f.m, f.port, mine ? undefined : f.hubId);
+    const { id, listening } = kept(f);
     seen.add(id);
-    out[mine ? 'forwarded' : 'other'].push({
-      id,
-      group: mine ? 'forwarded' : 'other',
-      hubId: f.hubId,
-      m: f.m,
-      port: f.port,
-      forward: f,
-      listening: sameHub ? i.scans[f.m]?.ports.find((p) => p.port === f.port) : undefined,
-      needsForward: true,
-    });
+    out.forwarded.push({ id, group: 'forwarded', hubId: f.hubId, m: f.m, port: f.port, forward: f, listening, needsForward: true });
   }
   for (const u of i.unrestored ?? []) {
-    const mine = here(u);
-    const sameHub = !u.hubId || !i.activeHubId || u.hubId === i.activeHubId;
-    const id = rowId(u.m, u.port, mine ? undefined : u.hubId);
+    const { id, listening } = kept(u);
     if (seen.has(id)) continue;
     seen.add(id);
-    out[mine ? 'forwarded' : 'other'].push({
-      id,
-      group: mine ? 'forwarded' : 'other',
-      hubId: u.hubId,
-      m: u.m,
-      port: u.port,
-      saved: u,
-      listening: sameHub ? i.scans[u.m]?.ports.find((p) => p.port === u.port) : undefined,
-      needsForward: true,
-    });
+    out.forwarded.push({ id, group: 'forwarded', hubId: u.hubId, m: u.m, port: u.port, saved: u, listening, needsForward: true });
   }
   const m = i.machineId;
   if (m) {
     const remote = i.remote(m);
-    const scan = i.scans[m];
     // The hub's own listeners, on its host: the forwards' local ports.
     const own = remote ? new Set<number>() : new Set(i.forwards.filter((f) => !f.hubId).map((f) => f.local));
-    for (const p of scan?.ports ?? []) {
+    for (const p of i.scans[m]?.ports ?? []) {
       const id = rowId(m, p.port);
       if (seen.has(id) || own.has(p.port)) continue;
       seen.add(id);
       const failure = i.failures[id];
-      out[failure ? 'forwarded' : 'detected'].push({
-        id,
-        group: failure ? 'forwarded' : 'detected',
-        m,
-        port: p.port,
-        listening: p,
-        failure,
-        needsForward: remote,
-      });
-    }
-    // A forward that failed for a port nothing listens on (typed by hand).
-    for (const [id, failure] of Object.entries(i.failures)) {
-      if (seen.has(id)) continue;
-      const [hub, fm, port] = id.split('|');
-      if (hub || fm !== m) continue;
-      out.forwarded.push({ id, group: 'forwarded', m, port: Number(port), failure, needsForward: remote });
+      const group = failure ? 'forwarded' : 'detected';
+      out[group].push({ id, group, m, port: p.port, listening: p, failure, needsForward: remote });
     }
   }
-  out.forwarded.sort((a, b) => a.port - b.port);
+  // A forward that failed for a port of another machine, or one nothing
+  // listens on (typed by hand).
+  for (const [id, failure] of Object.entries(i.failures)) {
+    if (seen.has(id)) continue;
+    const [hub, fm, port] = id.split('|');
+    if (hub || !fm) continue;
+    const listening = i.scans[fm]?.ports.find((p) => p.port === Number(port));
+    out.forwarded.push({ id, group: 'forwarded', m: fm, port: Number(port), listening, failure, needsForward: i.remote(fm) });
+  }
+  const hubOrder = (r: PortRow) => (sameHub(r) ? '' : (r.hubId ?? ''));
+  out.forwarded.sort((a, b) => hubOrder(a).localeCompare(hubOrder(b)) || a.m.localeCompare(b.m) || a.port - b.port);
   out.detected.sort(
     (a, b) => PROTO_RANK[a.listening?.protocol ?? 'unknown'] - PROTO_RANK[b.listening?.protocol ?? 'unknown'] || a.port - b.port,
   );
-  out.other.sort((a, b) => (a.hubId ?? '').localeCompare(b.hubId ?? '') || a.m.localeCompare(b.m) || a.port - b.port);
   return out;
 }
 

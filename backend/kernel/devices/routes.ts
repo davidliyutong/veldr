@@ -11,7 +11,7 @@
 // names (docs/features/53-mobile-pwa.md#notifications); the presence, on that
 // session itself (Peer.presence).
 import { z } from 'zod';
-import { atLeast, type Access } from '../access/index.ts';
+import { requireAdmin, type Access } from '../access/index.ts';
 import { Fail, forbidden } from '../fail.ts';
 import { jsonBody, type Http } from '../http/app.ts';
 import type { Ctx } from '../http/env.ts';
@@ -51,10 +51,6 @@ const pushTargetSchema = z
   .strict();
 
 const presenceSchema = z.object({ foreground: z.boolean() }).strict();
-
-function requireAdmin(c: Ctx): void {
-  if (!atLeast(c.var.hubLevel, 'admin')) throw forbidden();
-}
 
 /** The paired mobile device of the hublink session a request came over. */
 function callingPhone(c: Ctx, devices: PairedDevices): PairedDevice {

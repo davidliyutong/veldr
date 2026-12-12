@@ -5,7 +5,6 @@ import { hasMessage, t, type MessageKey } from '../i18n';
 import { displayName, statusOf, type TerminalRecord } from '../term/protocol';
 import { agentKind, isSessionId, isSessionIdFor } from '../conversation/kinds';
 import { codeText } from './api';
-import { formatSize } from './files';
 
 /** What a coding agent in a terminal is doing (docs/features/25-agent-detection.md). */
 export type AgentStatus = 'idle' | 'working' | 'blocked' | 'done' | 'unknown';
@@ -46,16 +45,10 @@ export interface MachineDeploy {
   total?: number;
 }
 
-/** The share of an upload done, 0-100; undefined for a step whose length
- * is not known. */
-export function deployPercent(d: MachineDeploy): number | undefined {
-  if (d.step !== 'upload' || !d.total) return undefined;
-  return Math.min(100, Math.max(0, Math.floor(((d.sent ?? 0) / d.total) * 100)));
-}
-
-/** What a deploy step says; an unknown step (a newer hub) says nothing. */
+/** What a deploy step says (an upload's bytes are its task's,
+ * components/DeployProgress.tsx); an unknown step (a newer hub) says
+ * nothing. */
 export function deployText(d: MachineDeploy): string {
-  if (d.step === 'upload' && d.total) return t('machine.deploy.upload', { sent: formatSize(d.sent ?? 0), total: formatSize(d.total) });
   const key = `machine.deploy.${d.step}`;
   return hasMessage(key) ? t(key as MessageKey) : '';
 }
@@ -234,15 +227,16 @@ export const machineCodeText = (code: string): string => codeText(code, 'machine
 export const backendText = (code: string): string => codeText(code, 'backend');
 
 /** Whether a machine is actively connecting or waiting to retry automatically
- * (offers Stop only, no manual Retry/Disable intervention). */
+ * (offers Stop to interrupt dialing or park retries). */
 export function isMachineAttempting(m: Pick<MachineState, 'status' | 'retrying' | 'code'>): boolean {
   return !m.code && (m.status === 'connecting' || (m.status === 'error' && !!m.retrying));
 }
 
-/** Whether a machine is parked waiting for the user to choose Retry or Disable
- * (stopped by the user, timed out after its recovery window, or needs sign-in). */
+/** Whether a machine is in an error or auth_required state and can accept an
+ * immediate manual Retry, Disable, or error inspection (including while
+ * waiting between automatic slow retries). */
 export function isMachineStoppedOrFailed(m: Pick<MachineState, 'status' | 'retrying' | 'code'>): boolean {
-  return !m.code && ((m.status === 'error' && !m.retrying) || m.status === 'auth_required');
+  return !m.code && (m.status === 'error' || m.status === 'auth_required');
 }
 
 /** Human-readable label for a machine's connection status. */

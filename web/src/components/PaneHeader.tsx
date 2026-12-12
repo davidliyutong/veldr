@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef } from 'react';
+import { memo, useEffect, useMemo, useRef } from 'react';
 import { Eye } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
@@ -8,17 +8,20 @@ import { actions, dirname, paneTitle } from '../actions';
 import { StatusDot } from './StatusDot';
 import { AgentIcon } from './AgentIcon';
 import { InlineRename } from '../ui/InlineRename';
-import { CodeIcon } from './icons';
 import { startPaneDrag } from '../paneDrag';
 import { openMenu } from '../contextMenu';
 import { openPaneMenu, paneMenu } from '../menus';
 import { pathMenu } from '../pathMenu';
 import { isMenuKey, isRenameKey } from '../rowKeys';
-import { PaneActions } from './PaneActions';
+import { PaneActions, paneOwnActions } from './PaneActions';
 import { PluginBoundary } from './PluginBoundary';
 import { t } from '../i18n';
-import { FileTitle, LeafIcon, pluginName, ViewTitle } from './PluginPane';
-import { paneView, TerminalHeaderActions, useActivePlugins, useDescribeView, useViewsOf, useViewStatus } from '../plugins/registry';
+import { FileTitle, LeafIcon, paneHeaderKey, pluginName, ViewTitle } from './PluginPane';
+import { isHeaderActionEntry, type PluginDef, type TerminalHeaderProps } from '../plugins/api';
+import { PanelPanePlace } from '../plugins/panelHeader';
+import { leafView, paneView, useActivePlugins, useDescribeView, useViewsOf, useViewStatus } from '../plugins/registry';
+import { moveToSidebar, panelOfView } from '../panelPanes';
+import { copyWithFeedback, PaneHeaderStatus, PINNED, Tooltip, usePaneHeaderContent, usePaneHeaderStore, type ActionBarItem } from '../ui';
 
 interface Props {
   m: string;
@@ -91,22 +94,51 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
   // The terminal's record, for its title, agent and folder.
   const record = useTerms((s) => (L.isTerminalLeaf(leaf) ? s.machines[m]?.terminals[pane] : undefined));
   useActivePlugins();
+  const adapted = leafView(leaf);
   // A plugin's pane's title follows its plugin's state too (a chat renamed).
-  useViewsOf(() => (L.isPluginLeaf(leaf) ? paneTitle(m, leaf, pane) : ''));
+  useViewsOf(() => (adapted ? paneTitle(m, leaf, pane) : ''));
   const title = L.isTerminalLeaf(leaf) ? terminalTitle(record, pane) : paneTitle(m, leaf, pane);
+  // What a plugin pane's body says here: its state beside the title, its
+  // actions before the pane's own (ui/PaneHeaderSlot.tsx).
+  const content = usePaneHeaderContent(usePaneHeaderStore(adapted || L.isPreviewLeaf(leaf) ? paneHeaderKey(m, pane) : undefined));
   const ref = useRef<HTMLDivElement>(null);
   const onRename = viewOnly
     ? undefined
     : L.isTerminalLeaf(leaf)
       ? () => actions.startRename('pane', m, pane)
-      : L.isPluginLeaf(leaf)
+      : adapted
         ? (() => {
-            const { def, on } = paneView(leaf.view.plugin, leaf.view.kind);
-            return on && def?.startRename ? () => def.startRename!(m, leaf.view) : undefined;
+            const { def, on } = paneView(adapted.plugin, adapted.kind);
+            return on && def?.startRename ? () => def.startRename!(m, adapted) : undefined;
           })()
         : undefined;
-  // One stop of the Tab key: the header; its buttons are reached with the arrows.
-  useEffect(() => ref.current?.querySelectorAll('button').forEach((b) => (b.tabIndex = -1)));
+  // One stop of the Tab key: the header; its buttons are reached with the
+  // arrows, also those drawn later into it (a plugin's, a panel body's).
+  useEffect(() => quiet(ref.current));
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || typeof MutationObserver === 'undefined') return;
+    const mo = new MutationObserver(() => quiet(el));
+    mo.observe(el, { childList: true, subtree: true });
+    return () => mo.disconnect();
+  }, []);
+  // A panel shown as this pane draws the panel's header (panelHeader.tsx),
+  // with the pane's menu, Move to Sidebar and Close in it.
+  const panel = adapted && paneView(adapted.plugin, adapted.kind).on ? panelOfView(adapted) : undefined;
+  const place = useMemo<PanelPanePlace | undefined>(
+    () =>
+      panel && adapted
+        ? {
+            actions: paneOwnActions(m, pane, leaf, { zoomed, viewOnly, placed: true }),
+            menu: () => paneMenu(m, pane),
+            onMoveBack: viewOnly ? undefined : () => void moveToSidebar(m, pane, adapted),
+            onClose: viewOnly ? undefined : () => void actions.closePane(m, pane),
+            closeLabel: t('command.pane.close'),
+            closeCommand: 'pane.close',
+          }
+        : undefined,
+    [panel, m, pane, viewOnly, leaf, zoomed],
+  );
   return (
     <div
       ref={ref}
@@ -120,9 +152,15 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
         if (ev.button !== 0 || viewOnly || zoomed || (ev.target as HTMLElement).closest('button, input')) return;
         startPaneDrag(ev, { m, pane, ws, label: title });
       }}
-      // A press focuses the pane and leaves the keyboard in it, not on the header.
+      // A press focuses the pane and leaves the keyboard in it, not on the
+      // header; one on a button of the header's toolbars leaves it where it is.
       onMouseDown={(e) => {
-        if ((e.target as HTMLElement).closest('button, input')) return;
+        const target = e.target as HTMLElement;
+        if (target.closest('input')) return;
+        if (target.closest('button')) {
+          if (target.closest('.ui-action-bar')) e.preventDefault();
+          return;
+        }
         e.preventDefault();
         actions.focusPane(m, pane);
       }}
@@ -133,19 +171,13 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
       {L.isTerminalLeaf(leaf) ? (
         <>
           <TerminalHeading m={m} terminal={pane} home={home} />
-          <TerminalHeaderActions m={m} terminal={pane} leaf={leaf} />
+          <TerminalActions m={m} pane={pane} leaf={leaf} zoomed={zoomed} />
         </>
-      ) : L.isCodeLeaf(leaf) ? (
-        <>
-          <CodeIcon className="pane-kind" />
-          <span className="pane-title" title={t('code.paneTitle', { machine, folder: leaf.code.folder || '~' })}>
-            {title}
-          </span>
-          <PanePath m={m} path={leaf.code.folder} isDir home={home} />
-        </>
-      ) : L.isPluginLeaf(leaf) ? (
-        <PluginHeading m={m} pane={pane} view={leaf.view} home={home} />
-      ) : (
+      ) : adapted ? (
+        <PanelPanePlace.Provider value={place ?? null}>
+          <PluginHeading m={m} pane={pane} view={adapted} home={home} contentStatus={content.status} />
+        </PanelPanePlace.Provider>
+      ) : L.isPreviewLeaf(leaf) ? (
         <>
           <Eye className="pane-kind" />
           <FileTitle
@@ -156,19 +188,60 @@ export const PaneHeader = memo(function PaneHeader({ m, pane, leaf, ws, focused,
           >
             {title}
           </FileTitle>
+          <PaneHeaderStatus status={content.status} />
           <PanePath m={m} path={leaf.preview.path} displayPath={dirname(leaf.preview.path)} home={home} />
         </>
-      )}
-      <PaneActions m={m} pane={pane} leaf={leaf} zoomed={zoomed} />
+      ) : null}
+      {!L.isTerminalLeaf(leaf) && !place && <PaneActions m={m} pane={pane} leaf={leaf} zoomed={zoomed} content={content.actions} />}
     </div>
   );
 });
+
+/** Takes a header's buttons out of the Tab order (the header is the stop). */
+function quiet(el: HTMLElement | null) {
+  el?.querySelectorAll('button').forEach((b) => {
+    if (b.tabIndex !== -1) b.tabIndex = -1;
+  });
+}
+
+/** The buttons plugins add to a terminal's pane header
+ * (PluginDef.headerActions), each an item of the header's toolbar in its
+ * plugin's error boundary, with its priority (keepInNarrow: never folds),
+ * before the pane's own (PaneActions). */
+export function terminalHeaderItems(plugins: readonly PluginDef[], props: TerminalHeaderProps): ActionBarItem[] {
+  return plugins.flatMap((p) =>
+    (p.headerActions ?? []).map((entry, i): ActionBarItem => {
+      const e = isHeaderActionEntry(entry) ? entry : { component: entry };
+      const Comp = e.component;
+      return {
+        id: `${p.id}:${e.id ?? i}`,
+        kind: 'custom',
+        label: t(p.title),
+        priority: e.keepInNarrow ? PINNED : (e.priority ?? 0),
+        render: () => (
+          <span className="pane-plugin-buttons">
+            <PluginBoundary plugin={t(p.title)} pluginId={p.id} compact>
+              <Comp {...props} />
+            </PluginBoundary>
+          </span>
+        ),
+      };
+    }),
+  );
+}
+
+/** The plugins' buttons of a terminal's header (those that are on), then
+ * the pane's own. */
+function TerminalActions({ m, pane, leaf, zoomed }: { m: string; pane: string; leaf: L.TerminalLeaf; zoomed: boolean }) {
+  const content = terminalHeaderItems(useActivePlugins(), { m, terminal: pane, leaf });
+  return <PaneActions m={m} pane={pane} leaf={leaf} zoomed={zoomed} content={content} />;
+}
 
 /** Clickable path subtitle in a pane header: copies the full path to the
  * clipboard with a confirmation toast while still allowing header drags;
  * its menu is the path's own (pathMenu: Reveal in Explorer and in the
  * system's file manager, a terminal there), not the pane's. */
-function PanePath({
+export function PanePath({
   m,
   path,
   displayPath,
@@ -185,34 +258,30 @@ function PanePath({
   const full = path ?? '';
   const shown = shortPath(displayPath ?? full, home);
   return (
-    <span
-      className={full ? 'pane-cwd copyable' : 'pane-cwd'}
-      title={full ? t('pane.copyPathHint', { path: full }) : undefined}
-      data-path={full || undefined}
-      onContextMenu={(e) => {
-        if (!full) return;
-        e.stopPropagation();
-        openMenu(e, pathMenu(m, full, isDir));
-      }}
-      onPointerDown={(e) => {
-        down.current = e.button === 0 ? { x: e.screenX, y: e.screenY } : null;
-      }}
-      onClick={(e) => {
-        const start = down.current;
-        down.current = null;
-        if (!full) return;
-        if (start && Math.hypot(e.screenX - start.x, e.screenY - start.y) >= 6) return;
-        const write = navigator.clipboard?.writeText(full);
-        if (write) {
-          void write.then(
-            () => useStore.getState().toast(t('pane.pathCopied', { path: full })),
-            () => {},
-          );
-        }
-      }}
-    >
-      <bdi>{shown}</bdi>
-    </span>
+    <Tooltip content={full ? t('pane.copyPathHint', { path: full }) : undefined}>
+      <span
+        className={full ? 'pane-cwd copyable' : 'pane-cwd'}
+        data-path={full || undefined}
+        onContextMenu={(e) => {
+          if (!full) return;
+          e.stopPropagation();
+          openMenu(e, pathMenu(m, full, isDir));
+        }}
+        onPointerDown={(e) => {
+          down.current = e.button === 0 ? { x: e.screenX, y: e.screenY } : null;
+        }}
+        onClick={(e) => {
+          const start = down.current;
+          down.current = null;
+          if (!full) return;
+          if (start && Math.hypot(e.screenX - start.x, e.screenY - start.y) >= 6) return;
+          // Says whether it copied, never failing silently.
+          void copyWithFeedback(full, { done: t('pane.pathCopied', { path: full }) });
+        }}
+      >
+        <bdi>{shown}</bdi>
+      </span>
+    </Tooltip>
   );
 }
 
@@ -251,38 +320,62 @@ export function PaneTitle({ m, terminal, title, name }: { m: string; terminal: s
       />
     );
   return (
-    <span
-      className={`pane-title ${viewOnly ? '' : 'editable'}`}
-      tabIndex={viewOnly ? undefined : -1}
-      title={viewOnly ? title : t('pane.rename', { label: name || title })}
-      onDoubleClick={() => !viewOnly && setRenaming({ kind: 'pane', m, id: terminal })}
-    >
-      {name || title}
-    </span>
+    <Tooltip content={viewOnly ? title : t('pane.rename', { label: name || title })}>
+      <span
+        className={`pane-title ${viewOnly ? '' : 'editable'}`}
+        tabIndex={viewOnly ? undefined : -1}
+        onDoubleClick={() => !viewOnly && setRenaming({ kind: 'pane', m, id: terminal })}
+      >
+        {name || title}
+      </span>
+    </Tooltip>
   );
 }
 
 /** A plugin's pane: its custom header (PaneViewDef.header) when it provides
- * one, else its agent's state (ViewStatusDef), its icon, title and path. */
-function PluginHeading({ m, pane, view, home }: { m: string; pane: string; view: L.PluginView; home?: string }) {
+ * one, else its agent's state (ViewStatusDef), its icon, title and path;
+ * with either, what its body says of its state (contentStatus) after the
+ * title. */
+function PluginHeading({
+  m,
+  pane,
+  view,
+  home,
+  contentStatus = [],
+}: {
+  m: string;
+  pane: string;
+  view: L.PluginView;
+  home?: string;
+  contentStatus?: readonly React.ReactNode[];
+}) {
   const { def, on } = paneView(view.plugin, view.kind);
   const d = useDescribeView(m, view);
   const status = useViewStatus(m, view);
   if (on && def?.header) {
     const Header = def.header;
     return (
-      <PluginBoundary plugin={pluginName(view.plugin)} compact resetKey={JSON.stringify(view)}>
-        <Header m={m} pane={pane} view={view} home={home} />
-      </PluginBoundary>
+      <>
+        <PluginBoundary plugin={pluginName(view.plugin)} pluginId={view.plugin} compact resetKey={JSON.stringify(view)}>
+          <Header m={m} pane={pane} view={view} home={home} />
+        </PluginBoundary>
+        <PaneHeaderStatus status={contentStatus} />
+      </>
     );
   }
   return (
     <>
       {status && <StatusDot status={status} />}
       <LeafIcon m={m} leaf={{ view }} className="pane-kind" />
-      <ViewTitle m={m} view={view} className="pane-title" tooltip={(gone) => [d.title, d.path, gone].filter(Boolean).join(' · ')}>
+      <ViewTitle
+        m={m}
+        view={view}
+        className="pane-title"
+        tooltip={(gone) => [d.aboutTitle ?? d.title, d.path, gone].filter(Boolean).join(' · ')}
+      >
         {d.title}
       </ViewTitle>
+      <PaneHeaderStatus status={contentStatus} />
       {d.path && <PanePath m={m} path={d.path} isDir={d.directory === d.path} home={home} />}
     </>
   );

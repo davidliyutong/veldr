@@ -1,6 +1,11 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+// The terminal page's emulator in jsdom (vtStage.ts).
+vi.mock('../../../web/src/vt/module.ts', async (a) => (await import('./vtStage.ts')).moduleMock(a));
+vi.mock('../../../web/src/vt/atlas.ts', async (a) => (await import('./vtStage.ts')).atlasMock(a));
+vi.mock('../../../web/src/vt/renderer.ts', async (a) => (await import('./vtStage.ts')).rendererMock(a));
 import { PairingErrorCode, keyFingerprint } from '../../../backend/shared/proto/hublink/pairing.ts';
 import { PairingOfferErrorCode } from '../../../backend/shared/proto/pairing/offer.ts';
 import { base64UrlDecode, base64UrlEncode } from '../../../backend/shared/push/hpke.ts';
@@ -33,10 +38,8 @@ import type { ChatSource } from '../../../web/src/conversation/source.ts';
 import { clientScope, scopedKey } from '../../../web/src/lib/clientScope.ts';
 import { createFakeLink } from './fakeLink.ts';
 import { hubRig, type Cleanups } from './hubRig.ts';
-import { at, button, openRow, row, startAt } from './screens.ts';
+import { at, button, elapse, flushAct, hold, openRow, row, startAt, until, useFakeClock } from './screens.ts';
 import { teardown } from './teardown.ts';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let mountedRoot: Root | null = null;
 let container: HTMLDivElement | null = null;
@@ -97,17 +100,6 @@ const signedOutCloud = () =>
       return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
     },
   });
-
-/** Lets React and the in-process Hub run until check holds. */
-async function until(check: () => boolean, timeoutMs = 5000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error('timed out waiting for the UI');
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 10));
-    });
-  }
-}
 
 /** Sets a controlled input's value cleanly in React 19 + jsdom. */
 async function setInputValue(el: HTMLInputElement | HTMLTextAreaElement, value: string): Promise<void> {
@@ -281,14 +273,14 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     expect(container.textContent).toContain(t('appearance.language'));
     await act(async () => {
       (container!.querySelector('[role="radiogroup"][aria-label="Language"] [data-value="zh-CN"]') as HTMLButtonElement).click();
-      await new Promise((r) => setTimeout(r, 0));
     });
-    expect(container.textContent).toContain(zhCN['appearance.language']);
+    await until(() => container!.textContent!.includes(zhCN['appearance.language']));
     expect(JSON.parse(localStorage.getItem(APPEARANCE_KEY)!)).toMatchObject({ language: 'zh-CN' });
     localStorage.removeItem(APPEARANCE_KEY);
   });
 
   it('the actions of unknown outcome open their place, and are put aside all at once only when held, with an Undo', async () => {
+    useFakeClock();
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     const records = [
       {
@@ -354,10 +346,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     expect(all().textContent).toContain(t('uncertain.holdDismissAll', { count: 2 }));
     expect(opsClient!.getUncertainActions()).toHaveLength(2);
     // Held: both go, with an Undo that puts both back.
-    await act(async () => all().dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 })));
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 760));
-    });
+    await hold(all());
     expect(opsClient!.getUncertainActions()).toHaveLength(0);
     expect(container.textContent).toContain(t('uncertain.none'));
     const notice = container.querySelector('[data-notice="put-aside"]')!;
@@ -372,6 +361,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
       { page: 'uncertain' },
       { page: 'terminal', machineId: 'm1', terminal: 't1' },
     ]);
+    await until(() => container!.querySelector('.ui-loading') === null);
   });
 
   it('prevents uncertainActions from leaking across Hub/Account switches in App + IndexedDB', async () => {
@@ -510,8 +500,8 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     mountedRoot = createRoot(container);
     await act(async () => {
       mountedRoot!.render(<App cloud={signedOutCloud()} store={store} autoConnect={false} />);
-      await Promise.resolve();
     });
+    await flushAct();
 
     // Hub One's terminal t1 on machine local: its preview's form, its Send to
     // Terminal bar's input, a chat's draft.
@@ -555,11 +545,13 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     expect(useTerminalPreviewState.getState().panes[previewKey('local', 't1')]?.mode).toBe(CurtainMode.Fullscreen);
     expect(inputHistory(terminalComposerId('local', 't1'))).toEqual(['hub two input']);
     act(() => useMobileStore.setState({ activeHubId: 'hub_1', pairings: [p1, p2] }));
+    await flushAct();
     expect(inputHistory(terminalComposerId('local', 't1'))).toEqual([]);
     expect(draftOf(chat()).text).toBe('');
   });
 
   it('polls QR pairing confirmation in UI until confirmed and pins the Hub public key', async () => {
+    useFakeClock();
     const hubPubkey = base64UrlEncode(new Uint8Array(32).fill(0x55));
     const expiresAt = Date.now() + 5 * 60_000;
     let pollCalls = 0;
@@ -657,8 +649,8 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     await act(async () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
-    // The device's keys are made (WebCrypto) before the claim and the polls:
-    // waited out, however long a loaded machine takes, not for a fixed time.
+    await until(() => pollCalls === 1);
+    await elapse(10);
     await until(() => container!.textContent?.includes(t('pair.confirmed')) === true);
 
     expect(pollCalls).toBe(2);
@@ -1391,6 +1383,7 @@ describe('pairing by code, without a cloud account', () => {
     await until(() => container!.querySelector('.m-session-error') !== null);
     act(() => navigate({ page: 'chat', machineId: 'm1', chatId: 'c2' }));
     await until(() => container!.querySelector('.m-session-error') === null);
+    await until(() => container!.querySelector('.ui-loading') === null);
   });
 
   it('says why a pairing cannot start: a self-signed-only Hub, a cloud payload while signed out', async () => {

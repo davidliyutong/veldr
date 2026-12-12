@@ -5,13 +5,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { isMixed, restoreEols, type MixedLineEndings } from '../../../eol';
 import { t } from '../../../i18n';
+import { REVALIDATE_MS } from '../../../lib/files';
 import { useStore } from '../../../state/store';
 import { keepEdit, takeEdit, useUnsaved } from '../../../unsaved';
 import type { PaneViewProps } from '../../api';
 import { setLanguage, type TextModel } from '../../monaco';
 import { saveHandlers } from '../../saveKey';
 import { ConflictError, errorText, FilesError, filesApi } from '../api';
-import { dropCachedFile, dropInflightFile, getCachedFile, putCachedFile, REVALIDATE_MS, touchCachedFile } from '../fileCache';
+import { dropCachedFile, dropInflightFile, getCachedFile, putCachedFile, touchCachedFile } from '../fileCache';
 import { followFile, noteFile, notifyFileActivity } from '../gone';
 import { sameFile } from '../moved';
 import { keepEditor } from '../ops';

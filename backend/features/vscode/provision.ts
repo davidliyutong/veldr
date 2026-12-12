@@ -12,7 +12,15 @@ import type { Logger } from '#shared/lib/log.ts';
 import { ChunkWriter, Op, readLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import { AgentError, closeStream, type Session } from '#kernel/machines/transport/session.ts';
-import { extensionFile, platformAsset, readRegular, sha256File, tarballFile, type Artifacts } from './artifacts.ts';
+import {
+  extensionFile,
+  platformAsset,
+  readRegular,
+  sha256File,
+  tarballFile,
+  type Artifacts,
+  type CodeServerPinResolution,
+} from './artifacts.ts';
 import { Install } from './settings.ts';
 import type { Timing } from './timing.ts';
 import { vsixContentHash } from './vsix.ts';
@@ -52,6 +60,12 @@ interface MachineState {
   /** Header.bin of the requests: "" for the release in the agent's
    * directory, else the machine's own code-server in use. */
   bin: string;
+  /** The managed release version that was prepared ("" when using an existing machine binary). */
+  version: string;
+  /** True while this hub started a code-server that has not yet been stopped
+   * or released (preserved across version invalidation so idle cleanup still
+   * releases it and a managed version switch explicitly stops older nodes). */
+  remoteActive: boolean;
   /** Serializes preparing, stopping and releasing. */
   lock: Promise<void>;
 }
@@ -84,7 +98,14 @@ export class CodeServers {
   private state(id: string): MachineState {
     let s = this.states.get(id);
     if (!s) {
-      s = { status: { phase: Phase.Idle, ready: false }, session: null, bin: '', lock: Promise.resolve() };
+      s = {
+        status: { phase: Phase.Idle, ready: false },
+        session: null,
+        bin: '',
+        version: '',
+        remoteActive: false,
+        lock: Promise.resolve(),
+      };
       this.states.set(id, s);
     }
     return s;
@@ -123,16 +144,39 @@ export class CodeServers {
     return { ...s.status, ready: this.ready(m) };
   }
 
-  /** Whether code-server is usable on the machine's current agent
-   * session. */
-  ready(m: Machine): boolean {
+  private readyFor(m: Machine, wantVersion: string): boolean {
     const s = this.states.get(m.id);
-    return !!s && s.status.ready && s.session !== null && s.session === session(m);
+    if (!s || !s.status.ready || s.session === null || s.session !== session(m)) return false;
+    return s.bin !== '' || s.version === wantVersion;
   }
 
-  /** The machines whose code-server this hub considers ready. */
+  /** Whether code-server is usable on the machine's current agent
+   * session (and matches the active pinned version when managed by the hub). */
+  ready(m: Machine): boolean {
+    return this.readyFor(m, this.o.artifacts.version);
+  }
+
+  /** Invalidates ready machines whose managed code-server version no longer
+   * matches the active dependency pin. Keeps remoteActive intact so idle
+   * release still cleans up the old process and the next prepare stops it
+   * explicitly before starting the new version. Returns invalidated ids. */
+  invalidateOnVersionChange(): string[] {
+    const want = this.o.artifacts.version;
+    const invalidated: string[] = [];
+    for (const [id, s] of this.states) {
+      if (s.status.ready && s.bin === '' && s.version !== want) {
+        this.invalidate(id);
+        invalidated.push(id);
+      }
+    }
+    return invalidated;
+  }
+
+  /** The machines whose code-server this hub considers running (including a
+   * process invalidated by a version override, so idle cleanup still releases
+   * it instead of orphaning it). */
   running(): string[] {
-    return [...this.states].filter(([, s]) => s.status.ready).map(([id]) => id);
+    return [...this.states].filter(([, s]) => s.status.ready || s.remoteActive).map(([id]) => id);
   }
 
   /** Marks code-server as needing a check (a proxied request failed). */
@@ -152,17 +196,24 @@ export class CodeServers {
    * went wrong, which the status keeps. */
   ensure(m: Machine, signal: AbortSignal): Promise<void> {
     return this.locked(m.id, async (s) => {
-      if (this.ready(m)) return;
+      const pin = this.o.artifacts.snapshotPin();
+      if (this.readyFor(m, pin.version)) return;
       const sess = session(m);
+      const prevManagedVersion = s.remoteActive && s.bin === '' && s.version !== '' ? s.version : '';
+      let targetBin = '';
       try {
-        await this.prepare(m, s, signal);
+        targetBin = await this.prepare(m, s, pin, prevManagedVersion, signal);
       } catch (e) {
         this.set(m.id, (st) => ({ ...st, phase: Phase.Error, error: errorText(e), ready: false }));
         this.o.logger(`code-server on ${m.label}: ${errorText(e)}`);
         throw e;
       }
-      this.set(m.id, () => ({ phase: Phase.Ready, ready: true }));
       s.session = sess;
+      s.bin = targetBin;
+      s.version = targetBin ? '' : pin.version;
+      s.remoteActive = true;
+      const stillCurrent = targetBin !== '' || pin.version === this.o.artifacts.version;
+      this.set(m.id, () => (stillCurrent ? { phase: Phase.Ready, ready: true } : { phase: Phase.Idle, ready: false }));
     });
   }
 
@@ -180,8 +231,11 @@ export class CodeServers {
   }
 
   private end(m: Machine, action: 'stop' | 'release', signal: AbortSignal): Promise<void> {
-    return this.locked(m.id, async () => {
+    return this.locked(m.id, async (s) => {
       this.set(m.id, () => ({ phase: Phase.Idle, ready: false }));
+      s.remoteActive = false;
+      s.session = null;
+      s.version = '';
       if (!m.connected) return;
       await this.request(m, { op: Op.CodeServer, action }, signal, this.o.timing.stopMs);
     });
@@ -189,7 +243,12 @@ export class CodeServers {
 
   /** The header of a code-server request for m. */
   private header(m: Machine, h: Header): Header {
-    return { ...h, op: Op.CodeServer, version: this.o.artifacts.version, bin: h.bin || (this.states.get(m.id)?.bin ?? '') };
+    return {
+      ...h,
+      op: Op.CodeServer,
+      version: h.version ?? this.o.artifacts.version,
+      bin: h.bin ?? this.states.get(m.id)?.bin ?? '',
+    };
   }
 
   private async request(m: Machine, h: Header, signal: AbortSignal, timeoutMs = this.o.timing.requestMs): Promise<Reply> {
@@ -237,51 +296,76 @@ export class CodeServers {
     }
   }
 
-  private async prepare(m: Machine, s: MachineState, signal: AbortSignal): Promise<void> {
+  private async prepare(
+    m: Machine,
+    s: MachineState,
+    pin: CodeServerPinResolution,
+    prevManagedVersion: string,
+    signal: AbortSignal,
+  ): Promise<string> {
     const info = m.state().info;
     if (!m.connected || !info) throw new Error('machine not connected');
-    const { version } = this.o.artifacts;
+    const { version } = pin;
     const { mode, bin } = this.o.install(m.id);
-    s.bin = '';
+    let targetBin = '';
     this.phase(m.id, Phase.Check, version);
     if (mode === Install.Existing) {
-      const rep = await this.request(m, { op: Op.CodeServer, action: 'status', bin }, signal);
-      if (rep.cs?.installed) s.bin = bin;
+      const rep = await this.request(m, { op: Op.CodeServer, action: 'status', version, bin }, signal);
+      if (rep.cs?.installed) targetBin = bin;
       else this.o.logger(`code-server on ${m.label}: ${rep.cs?.error ?? 'not found'}; installing a release instead`);
     }
-    if (!s.bin) await this.installRelease(m, info.os, info.arch, mode === Install.Download, signal);
+    if (!targetBin) await this.installRelease(m, info.os, info.arch, mode === Install.Download, pin, signal);
     try {
-      await this.installExtensions(m, signal);
+      await this.installExtensions(m, pin, targetBin, signal);
     } catch (e) {
       // VS Code works without them.
       signal.throwIfAborted();
       this.o.logger(`code-server extensions on ${m.label}: ${errorText(e)}`);
     }
+    if (!targetBin && prevManagedVersion !== '' && prevManagedVersion !== version) {
+      // Explicitly stop the previous managed version before starting the new
+      // one so even older nodes (whose start() returns early on alive+serves)
+      // restart onto the new version.
+      this.o.logger(`code-server on ${m.label}: switching managed version ${prevManagedVersion} -> ${version}; stopping previous process`);
+      await this.request(m, { op: Op.CodeServer, action: 'stop', version, bin: '' }, signal, this.o.timing.stopMs);
+      s.remoteActive = false;
+      s.version = '';
+    }
     this.phase(m.id, Phase.Start, version);
-    await this.request(m, { op: Op.CodeServer, action: 'start' }, signal, this.o.timing.startMs);
+    await this.request(m, { op: Op.CodeServer, action: 'start', version, bin: targetBin }, signal, this.o.timing.startMs);
+    return targetBin;
   }
 
   /** Makes sure the release is in the agent's directory: the machine
    * downloads it when allowed, else the hub uploads it. */
-  private async installRelease(m: Machine, os: string, arch: string, machineDownload: boolean, signal: AbortSignal): Promise<void> {
-    const rep = await this.request(m, { op: Op.CodeServer, action: 'status' }, signal);
+  private async installRelease(
+    m: Machine,
+    os: string,
+    arch: string,
+    machineDownload: boolean,
+    pin: CodeServerPinResolution,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { version } = pin;
+    const rep = await this.request(m, { op: Op.CodeServer, action: 'status', version, bin: '' }, signal);
     if (rep.cs?.installed) return;
     const asset = platformAsset(os, arch);
     const { artifacts } = this.o;
     if (machineDownload && !artifacts.offline) {
       try {
-        await this.machineDownload(m, asset, signal);
+        await this.machineDownload(m, asset, pin, signal);
         return;
       } catch (e) {
         signal.throwIfAborted();
         this.o.logger(`code-server download on ${m.label} failed, uploading from the hub instead: ${errorText(e)}`);
       }
     }
-    this.phase(m.id, Phase.Download, artifacts.version);
+    this.phase(m.id, Phase.Download, version);
     let path: string;
     try {
       path = await artifacts.tarball(asset, {
         signal,
+        pin,
         progress: (done, total) => this.set(m.id, (st) => ({ ...st, done, ...(total > 0 ? { total } : {}) })),
       });
     } catch (e) {
@@ -291,10 +375,10 @@ export class CodeServers {
     const { size } = await stat(path);
     // The machine checks the tarball against it before unpacking it: the
     // digest it was verified against, or (a file used unverified) its own.
-    const digest = (await artifacts.knownDigest(tarballFile(artifacts.version, asset))) || (await sha256File(path));
-    this.set(m.id, () => ({ phase: Phase.Upload, detail: artifacts.version, ready: false, total: size }));
+    const digest = (await artifacts.knownDigest(tarballFile(version, asset), pin)) || (await sha256File(path));
+    this.set(m.id, () => ({ phase: Phase.Upload, detail: version, ready: false, total: size }));
     try {
-      await this.upload(m, { op: Op.CodeServer, action: 'install', digest }, await readRegular(path), signal, (done) =>
+      await this.upload(m, { op: Op.CodeServer, action: 'install', version, bin: '', digest }, await readRegular(path), signal, (done) =>
         this.set(m.id, (st) => ({ ...st, done })),
       );
     } catch (e) {
@@ -306,16 +390,17 @@ export class CodeServers {
   /** Has the machine fetch the release itself, verified against the digest
    * the hub knows; an unknown digest is recorded on first use, as for the
    * hub's own downloads. */
-  private async machineDownload(m: Machine, asset: string, signal: AbortSignal): Promise<void> {
+  private async machineDownload(m: Machine, asset: string, pin: CodeServerPinResolution, signal: AbortSignal): Promise<void> {
     const { artifacts } = this.o;
-    const file = tarballFile(artifacts.version, asset);
-    const want = await artifacts.knownDigest(file);
-    this.phase(m.id, Phase.MachineDownload, artifacts.version);
+    const { version } = pin;
+    const file = tarballFile(version, asset);
+    const want = await artifacts.knownDigest(file, pin);
+    this.phase(m.id, Phase.MachineDownload, version);
     // The agent answers once the release is installed, and stops the
     // download when the stream ends.
     const rep = await this.request(
       m,
-      { op: Op.CodeServer, action: 'download', url: artifacts.tarballURL(asset), digest: want },
+      { op: Op.CodeServer, action: 'download', version, bin: '', url: artifacts.tarballURL(asset, pin), digest: want },
       signal,
       this.o.timing.machineDownloadMs,
     );
@@ -329,9 +414,13 @@ export class CodeServers {
 
   /** Whether the marker file name exists in the machine's extensions
    * directory; set creates it. */
-  private async marker(m: Machine, name: string, set: boolean, signal: AbortSignal): Promise<boolean> {
+  private async marker(m: Machine, name: string, set: boolean, version: string, bin: string, signal: AbortSignal): Promise<boolean> {
     try {
-      const rep = await this.request(m, { op: Op.CodeServer, action: 'marker', path: name, ...(set ? { args: ['set'] } : {}) }, signal);
+      const rep = await this.request(
+        m,
+        { op: Op.CodeServer, action: 'marker', version, bin, path: name, ...(set ? { args: ['set'] } : {}) },
+        signal,
+      );
       return rep.ok;
     } catch {
       return false;
@@ -340,34 +429,40 @@ export class CodeServers {
 
   /** The bridge extension and the default extensions, each installed once
    * per build (a marker remembers it). */
-  private async installExtensions(m: Machine, signal: AbortSignal): Promise<void> {
+  private async installExtensions(m: Machine, pin: CodeServerPinResolution, bin: string, signal: AbortSignal): Promise<void> {
+    const { version } = pin;
     const vsix = await this.o.bridgeVSIX?.();
     if (vsix && vsix.length > 0) {
       const name = `.${BRIDGE_EXT}-${vsixContentHash(vsix)}`;
-      if (!(await this.marker(m, name, false, signal))) {
+      if (!(await this.marker(m, name, false, version, bin, signal))) {
         this.phase(m.id, Phase.InstallBridge, BRIDGE_EXT);
         try {
-          await this.upload(m, { op: Op.CodeServer, action: 'install-ext', path: `${BRIDGE_EXT}.vsix` }, vsix, signal);
+          await this.upload(m, { op: Op.CodeServer, action: 'install-ext', version, bin, path: `${BRIDGE_EXT}.vsix` }, vsix, signal);
         } catch (e) {
           throw new Error(`bridge extension: ${errorText(e)}`);
         }
-        await this.marker(m, name, true, signal);
+        await this.marker(m, name, true, version, bin, signal);
       }
     }
     const errors: string[] = [];
     for (const ext of this.o.artifacts.extensions) {
       const name = `.${SLUG}-ext-${ext.id}-${ext.version}`;
-      if (await this.marker(m, name, false, signal)) continue;
+      if (await this.marker(m, name, false, version, bin, signal)) continue;
       this.phase(m.id, Phase.InstallExt, ext.id);
       try {
-        const path = await this.o.artifacts.extension(ext, { signal });
-        await this.upload(m, { op: Op.CodeServer, action: 'install-ext', path: extensionFile(ext) }, await readRegular(path), signal);
+        const path = await this.o.artifacts.extension(ext, { signal, pin });
+        await this.upload(
+          m,
+          { op: Op.CodeServer, action: 'install-ext', version, bin, path: extensionFile(ext) },
+          await readRegular(path),
+          signal,
+        );
       } catch (e) {
         signal.throwIfAborted();
         errors.push(`${ext.id}: ${errorText(e)}`);
         continue;
       }
-      await this.marker(m, name, true, signal);
+      await this.marker(m, name, true, version, bin, signal);
     }
     if (errors.length > 0) throw new Error(errors.join('\n'));
   }

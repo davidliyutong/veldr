@@ -17,9 +17,9 @@
 // install is audited (chat.sdk_install): the machine, where its copy came
 // from, whether it was installed.
 import { createHash } from 'node:crypto';
-import { constants } from 'node:fs';
-import { mkdir, open, rename, rm, utimes, writeFile, type FileHandle } from 'node:fs/promises';
+import { mkdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { readRegular } from '#shared/host/regular.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { redactURLs, shownURL, downloadURLRefusal } from '#shared/lib/urls.ts';
@@ -38,6 +38,8 @@ import { chatProtocol } from './protocol.ts';
 export interface SdkProvisionOptions {
   /** The operator's directories of artifacts (--seed-dir), searched first. */
   seedDirs?: readonly string[];
+  /** Additional dynamic seed directories (e.g. deps ArtifactStore claude-agent-sdk cache). */
+  extraSeedDirs?: () => readonly string[];
   /** The hub's cache of the tarballs it got. */
   cacheDir: string;
   /** Never download: neither the hub nor the machines (--offline). */
@@ -104,36 +106,8 @@ const messageOf = (e: unknown): string => (e instanceof Error ? e.message : Stri
 const isTimeout = (reason: unknown): boolean => (reason as { name?: unknown } | null)?.name === 'TimeoutError';
 
 /** The bytes of the regular file at p, at most max; null when there is none.
- * The file is opened without blocking (a FIFO or a device there answers at
- * once rather than waiting for a writer) and read only when it is a regular
- * file. */
-export async function readRegular(p: string, max: number): Promise<Buffer | null> {
-  let fh: FileHandle;
-  try {
-    fh = await open(p, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw e;
-  }
-  try {
-    const st = await fh.stat();
-    if (!st.isFile()) throw new Error('not a regular file');
-    if (st.size > max) throw new Error(`larger than ${max} bytes`);
-    const parts: Buffer[] = [];
-    let n = 0;
-    for (;;) {
-      const b = Buffer.allocUnsafe(256 << 10);
-      const { bytesRead } = await fh.read(b, 0, b.length, null);
-      if (bytesRead === 0) break;
-      n += bytesRead;
-      if (n > max) throw new Error(`larger than ${max} bytes`);
-      parts.push(b.subarray(0, bytesRead));
-    }
-    return Buffer.concat(parts, n);
-  } finally {
-    await fh.close().catch(() => {});
-  }
-}
+ * Re-exported from #shared/host/regular.ts. */
+export { readRegular };
 
 /** The hub's tarball and where it came from. */
 interface HubTarball {
@@ -173,7 +147,17 @@ export interface CachedSdkStatus {
   readonly errorCode?: string;
 }
 
-const pinIdentity = (t: NpmTarball): string => `${t.name}@${t.version}#${t.integrity}#${t.entrySha256}`;
+const pinIdentity = (t: NpmTarball): string => JSON.stringify([t.name, t.version, t.file, t.integrity, t.entry, t.entrySha256, t.files]);
+
+const samePin = (a: NpmTarball, b: NpmTarball): boolean =>
+  a.name === b.name &&
+  a.version === b.version &&
+  a.file === b.file &&
+  a.integrity === b.integrity &&
+  a.entry === b.entry &&
+  a.entrySha256 === b.entrySha256 &&
+  a.files.length === b.files.length &&
+  a.files.every((f, i) => f === b.files[i]);
 
 /** The SDK on the machines, as this hub got it there. */
 export class SdkProvision {
@@ -300,9 +284,24 @@ export class SdkProvision {
         ok,
         ...(error === undefined ? {} : { error: auditText(redactURLs(error)) }),
       });
-    let res: { installed: boolean; fetched?: boolean; error?: string };
+    const wirePin = {
+      name: pin.name,
+      version: pin.version,
+      file: pin.file,
+      integrity: pin.integrity,
+      entry: pin.entry,
+      entrySha256: pin.entrySha256,
+      files: [...pin.files],
+    };
+    let res: { installed: boolean; fetched?: boolean; version?: string; error?: string };
     try {
-      res = await call(m, chatProtocol, 'sdk', this.o.offline ? {} : { url }, { signal, timeoutMs: this.o.machineMs });
+      res = await call(
+        m,
+        chatProtocol,
+        'sdk',
+        { ...(this.o.offline ? {} : { url }), pin: wirePin },
+        { signal, timeoutMs: this.o.machineMs },
+      );
     } catch (e) {
       // The machine's own download, when it was asked for one, ended so.
       if (!this.o.offline) audit(false, messageOf(e));
@@ -310,6 +309,16 @@ export class SdkProvision {
       throw e;
     }
     if (res.installed) {
+      const overridden = !samePin(pin, CLAUDE_SDK);
+      if ((overridden && res.version !== pin.version) || (res.version !== undefined && res.version !== pin.version)) {
+        const reason =
+          res.version === undefined
+            ? `the machine's node does not support dynamic SDK pins (wanted ${pin.name} ${pin.version})`
+            : `the machine reported SDK version ${res.version}, expected ${pin.version}`;
+        this.o.logger(`chat: ${m.label}: ${reason}`);
+        audit(false, reason);
+        throw sdkUnavailable(`${pin.name} ${pin.version} could not be verified on ${m.label}: ${reason}`);
+      }
       if (res.fetched) audit(true);
       return;
     }
@@ -334,7 +343,7 @@ export class SdkProvision {
     }
     source = tarball.source;
     try {
-      await this.upload(m, tarball.bytes, signal);
+      await this.upload(m, tarball.bytes, wirePin, signal);
     } catch (e) {
       if (signal.aborted) {
         audit(false, messageOf(signal.reason));
@@ -386,7 +395,8 @@ export class SdkProvision {
       return b;
     };
     let tried: SdkSource = 'none';
-    for (const dir of this.o.seedDirs ?? []) {
+    const extraSeeds = this.o.extraSeedDirs?.().filter((d) => Boolean(d && d.trim())) ?? [];
+    for (const dir of [...(this.o.seedDirs ?? []), ...extraSeeds]) {
       const p = join(dir, t.file);
       try {
         const b = await readRegular(p, MAX_SDK_TARBALL);
@@ -429,8 +439,13 @@ export class SdkProvision {
   }
 
   /** Sends the tarball to m's chat feature, which installs it. */
-  private async upload(m: Machine, tarball: Buffer, signal: AbortSignal): Promise<void> {
-    const { conn } = await openStream(m, chatProtocol, 'sdkUpload', {}, { signal });
+  private async upload(
+    m: Machine,
+    tarball: Buffer,
+    pin: { name: string; version: string; file: string; integrity: string; entry: string; entrySha256: string; files: string[] },
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { conn } = await openStream(m, chatProtocol, 'sdkUpload', { pin }, { signal });
     try {
       const cw = new ChunkWriter(conn.stream);
       await cw.write(tarball);

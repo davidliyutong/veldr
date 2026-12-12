@@ -1,24 +1,33 @@
-// Settings scope bar (User vs. machine picker) and navigation sidebar
-// (mobile dropdown picker + desktop domain-grouped navigation rail).
+// The settings' scope selector (the user's settings for every machine, or
+// one machine's own) and their navigation (a searchable list at a phone's
+// width, the pages grouped by domain otherwise, a dot on those with
+// settings changed in the scope).
 
+import { Globe } from 'lucide-react';
 import { t } from '../../i18n';
 import type { MachineState } from '../../lib/machine';
 import type { PluginDef } from '../../plugins/api';
 import { pluginSwitch } from '../../plugins/registry';
 import { useSettings, type SettingDef, type SettingState } from '../../settings';
-import { Picker, type PickerItem } from '../Picker';
+import { Dropdown, Tooltip, type DropdownItem } from '../../ui';
 import { resolveNavLabel, resolvePageLabel, type PageLabelContext } from './helpers';
 import { KEYS_PAGE, MACHINE_PAGE, type DomainGroup, type Page } from './pages';
 
+/** The scope of the user's settings, which every machine follows. */
+export const USER_SCOPE = ':user';
+
+const statusIcon = (m: MachineState) => <span className={`mstatus ms-${m.status}`} aria-hidden />;
+
 /** A machine as the scope's list shows it: its state, name and address. */
-function machineItem(m: MachineState, own: number): PickerItem {
+function machineItem(m: MachineState, own: number): DropdownItem {
   const where = m.kind === 'local' ? (m.info?.hostname ?? t('settings.scope.thisComputer')) : (m.target ?? m.platform);
   return {
     value: m.id,
     label: m.label,
+    group: t('settings.scope.machines'),
     // How many settings it has values of its own for.
     description: own ? `${where ?? ''} · ${t('settings.diff.count', { n: own })}` : where,
-    icon: <span className={`mstatus ms-${m.status}`} aria-hidden />,
+    icon: statusIcon(m),
     keywords: [m.platform, m.target].filter(Boolean).join(' '),
   };
 }
@@ -30,30 +39,31 @@ export interface SettingsScopeBarProps {
   onChooseScope: (id: string) => void;
 }
 
-/** Scope switcher beside the search bar: User settings or a specific machine's overrides. */
+/** Whose settings the page shows (the scope selector of
+ * docs/features/13-settings-and-appearance.md#the-settings-tab): "Me (All
+ * Machines)", the user's, which every machine follows, or one machine's
+ * own ("Machine: …"), from a searchable list (VS Code's folder settings):
+ * any number of machines fits, and the wheel steps through them. */
 export function SettingsScopeBar({ scope, machine, scopeMachines, onChooseScope }: SettingsScopeBarProps) {
   const values = useSettings((s) => s.values);
   const ownCounts: Record<string, number> = {};
   for (const v of Object.values(values)) for (const m of Object.keys(v.machines ?? {})) ownCounts[m] = (ownCounts[m] ?? 0) + 1;
+  const items: DropdownItem[] = [
+    { value: USER_SCOPE, label: t('settings.scope.me'), description: t('settings.scope.userHint'), icon: <Globe /> },
+    ...scopeMachines.map((m) => machineItem(m, ownCounts[m.id] ?? 0)),
+  ];
   return (
-    <div className="settings-scopes" role="group" aria-label={t('settings.scope')}>
-      <button aria-pressed={!scope} className={!scope ? 'on' : ''} title={t('settings.scope.userHint')} onClick={() => onChooseScope('')}>
-        {t('settings.scope.user')}
-      </button>
-      {scopeMachines.length > 0 && (
-        <Picker
-          className={`settings-scope-machine ${scope ? 'on' : ''}`}
-          items={scopeMachines.map((m) => machineItem(m, ownCounts[m.id] ?? 0))}
-          value={machine?.id}
-          noneLabel={t('settings.scope.machine')}
-          placeholder={t('settings.scope.findMachine')}
-          label={t('settings.scope.machines')}
-          aria-label={machine ? t('settings.scope.machineHint', { machine: machine.label }) : t('settings.scope.machines')}
-          keepOrder
-          onChange={onChooseScope}
-        />
-      )}
-    </div>
+    <Dropdown
+      className="ui-scope settings-scope"
+      items={items}
+      keepOrder
+      value={scope || USER_SCOPE}
+      placeholder={t('settings.scope.findMachine')}
+      label={t('settings.scope')}
+      aria-label={t('settings.scope')}
+      display={machine ? { label: t('settings.scope.machineItem', { machine: machine.label }), icon: statusIcon(machine) } : undefined}
+      onChange={(v) => onChooseScope(v === USER_SCOPE ? '' : v)}
+    />
   );
 }
 
@@ -93,7 +103,7 @@ export function SettingsSidebar({
   const navLabel = (id: string) => resolveNavLabel(id, labelCtx);
   const pageLabel = (id: string) => resolvePageLabel(id, labelCtx);
 
-  const navPickerItems: PickerItem[] = [
+  const navPickerItems: DropdownItem[] = [
     ...(machine
       ? [
           {
@@ -115,17 +125,21 @@ export function SettingsSidebar({
   const renderNavButton = (s: Page) => {
     const def = s.plugin === undefined ? undefined : plugins.find((x) => x.id === s.plugin);
     const off = !!def && !pluginSwitch(def, values);
+    const changed = ownRows(s) && modifiedIn(s.id);
     return (
-      <button
-        key={s.id}
-        data-page={s.id}
-        className={[!searching && current === s.id && 'on', off && 'off'].filter(Boolean).join(' ')}
-        title={off ? t('plugins.page.off', { plugin: pageLabel(s.id) }) : undefined}
-        onClick={() => onSelectPage(s.id)}
-      >
-        <span className="ellipsis">{navLabel(s.id)}</span>
-        {ownRows(s) && modifiedIn(s.id) && <span className="nav-dot" title={t('settings.modifiedHere')} />}
-      </button>
+      <Tooltip key={s.id} content={off ? t('plugins.page.off', { plugin: pageLabel(s.id) }) : undefined}>
+        <button
+          type="button"
+          data-page={s.id}
+          className={[!searching && current === s.id && 'on', off && 'off'].filter(Boolean).join(' ')}
+          aria-current={!searching && current === s.id ? 'page' : undefined}
+          onClick={() => onSelectPage(s.id)}
+        >
+          <span className="ellipsis">{navLabel(s.id)}</span>
+          {/* Settings changed in this scope: a dot, named for a reader. */}
+          {changed && <span className="nav-dot" role="img" aria-label={t('settings.modifiedHere')} data-modified="" />}
+        </button>
+      </Tooltip>
     );
   };
 
@@ -133,7 +147,7 @@ export function SettingsSidebar({
     <>
       {/* A phone's width has no room for the list of pages: a searchable list instead. */}
       <div className="settings-nav-pick">
-        <Picker
+        <Dropdown
           items={navPickerItems}
           value={current}
           keepOrder

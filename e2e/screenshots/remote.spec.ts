@@ -35,7 +35,7 @@ async function waitNativeBrowserDemo(desktop: Desktop) {
   await sshd.user(
     `mkdir -p demo-site\ncat > demo-site/index.html <<'EOF'\n${browserPage}\nEOF\ncd demo-site && e2e-http >/tmp/e2e-http.log 2>&1 &\nsleep 0.2\nwget -qO- http://127.0.0.1:3000/ | grep 'training run 042'`,
   );
-  await app.locator('button.new-tab-kinds').first().click();
+  await app.locator('[data-new-tab-kinds]').first().click();
   await app.getByRole('menuitem', { name: /^(?:Browser|浏览器)$/ }).click();
   await app.locator('.browser-address').fill('localhost:3000');
   await app.locator('.browser-address').press('Enter');
@@ -43,8 +43,8 @@ async function waitNativeBrowserDemo(desktop: Desktop) {
   await expect(app.locator('.browser-cover')).toHaveCount(0);
 
   await capture(app, remoteClient.desktop, 'browser', async () => {
-    await expect(app.locator('.browser-chip')).toContainText('gpu-server');
-    const ports = app.locator('.browser-bar button').filter({ has: app.locator('svg.lucide-network') });
+    await expect(app.locator('.browser-bar .browser-origin')).toContainText('gpu-server');
+    const ports = app.locator('.pane-header [data-action="browser.ports"]');
     // Ensure popover is closed first so the native WebContentsView is visible
     // and can be snapshotted before the `[data-float]` Ports popover hides it.
     if ((await ports.getAttribute('aria-expanded')) === 'true') await ports.click();
@@ -110,6 +110,12 @@ test.describe('remote program windows', () => {
     test.setTimeout(300_000);
     const remote = await addRemote(app, instance);
     await showMachine(app, 'gpu-server');
+    // New panes get the display only once it is ready (their DISPLAY), so
+    // the terminal that runs the program is opened after it.
+    await waitFor(
+      async () => (await instance.api<GuiState[]>('GET', '/api/gui')).find((s) => s.m === remote && s.phase === 'ready') ?? null,
+      { what: 'the display to be ready', timeout: 90_000 },
+    );
     const term = new TermClient(instance, remote);
     let gui: Page | undefined;
     try {

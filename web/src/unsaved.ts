@@ -1,8 +1,9 @@
 // Changes not saved in panes that edit files (the file explorer's editor, a
 // Git diff's working tree): closing such a pane, its tab or its workspace
-// asks first, and leaving the page warns. A pane's component unmounts while
-// its pane stays in the layout (another tab, workspace or machine shown,
-// another pane zoomed, its plugin turned off): its unsaved text is kept
+// asks first, and leaving the page warns. A pane's component may unmount
+// while its pane stays in the layout (hidden beyond the recent file panes
+// keptPanes.ts keeps mounted, another pane zoomed, its plugin turned off):
+// its unsaved text is kept
 // (keepEdit), still asked about, until the pane comes back and takes it,
 // the pane leaves its machine's layout, or it is saved.
 import { useEffect, useRef } from 'react';

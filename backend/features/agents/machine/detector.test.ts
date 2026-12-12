@@ -4,6 +4,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { CHAT_HOST_NAME, HIDDEN_CHAT_HOST, HIDDEN_LABEL, SessionFrom, type DetectEvent } from '#shared/proto/agentproto/index.ts';
 import type { AttachParams, Notification, Output, Terminal } from '#shared/proto/hc/index.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import type { Found, Proc, ResolutionResult } from '#machine/agents/sessions.ts';
 import { SessionChoices } from './choices.ts';
 import { DETECT_TIMING, Detector, hasSessions, type Clock, type DetectCore, type SessionResolver } from './detector.ts';
@@ -19,6 +20,11 @@ const noCore: DetectCore = {
   attach: () => Promise.reject(new Error('no terminal core')),
   call: () => Promise.reject(new Error('no terminal core')),
 };
+
+/** Yields a few macrotask turns so deterministic fake-clock / in-memory async work settles. */
+async function flushTurns(): Promise<void> {
+  for (let i = 0; i < 3; i++) await new Promise<void>((r) => setTimeout(r, 0));
+}
 
 /** The clock of the sessions' schedule: the waits a session follower asks
  * for are recorded (wait), and fire when advance passes them; the screen
@@ -56,20 +62,15 @@ class FakeClock implements Clock {
   /** The next wait a session follower asked for: it did what it does
    * before waiting. */
   async wait(): Promise<number> {
-    const deadline = Date.now() + 5000;
     while (this.asked.length === 0) {
-      if (Date.now() > deadline) throw new Error('no session follower waits');
-      await new Promise<void>((r) => {
-        const t = setTimeout(r, 50);
-        this.listeners.push(() => (clearTimeout(t), r()));
-      });
+      await new Promise<void>((r) => this.listeners.push(r));
     }
     return this.asked.shift()!;
   }
 
-  /** No session follower asks for a wait for a while. */
+  /** No session follower asks for a wait after pending async work settles. */
   async quiet(): Promise<void> {
-    await new Promise((r) => setTimeout(r, 100));
+    await flushTurns();
     expect(this.asked).toEqual([]);
   }
 }
@@ -119,19 +120,14 @@ class Events {
   };
 
   async next(): Promise<DetectEvent> {
-    const deadline = Date.now() + 5000;
     while (this.items.length === 0) {
-      if (Date.now() > deadline) throw new Error('no detect event');
-      await new Promise<void>((r) => {
-        const t = setTimeout(r, 50);
-        this.waiters.push(() => (clearTimeout(t), r()));
-      });
+      await new Promise<void>((r) => this.waiters.push(r));
     }
     return this.items.shift()!;
   }
 
-  async none(ms = 50): Promise<void> {
-    await new Promise((r) => setTimeout(r, ms));
+  async none(): Promise<void> {
+    await flushTurns();
     expect(this.items).toEqual([]);
   }
 }
@@ -340,7 +336,7 @@ describe('sessions', () => {
   // while their sessions are resolved (resolve asking peers): the last
   // event of each terminal is its final state, so no event overtook a
   // later one.
-  test('many terminals at once', async () => {
+  extended('many terminals at once', async () => {
     const terms = 40;
     const sessionOf = (pid: number) => `${pid.toString(16).padStart(8, '0')}-0000-4000-8000-${pid.toString(16).padStart(12, '0')}`;
     const r = new FakeResolver();
@@ -523,18 +519,27 @@ class ScreenCore implements DetectCore {
 // during the startup grace, never with history lines; working, blocked,
 // then done once idle is confirmed.
 test('the screen', async () => {
+  const clk = new FakeClock();
   const core = new ScreenCore();
   const timing = { startupGraceMs: 60, pollMs: 20, idleRecheckMs: 10, idleCapMs: 70 };
-  const { d, evs } = detector({ core, timing });
+  const { d, evs } = detector({ core, clock: clk, timing });
   const t = { ...agentTerm('t1', 'claude', 1, '/w'), status: null, reported: false };
   d.resync([t]);
   want(await evs.next(), 'claude', 'unknown');
+  await flushTurns();
   core.draw('✻ Thinking… (3s · esc to interrupt)\n');
+  clk.advance(timing.startupGraceMs);
   want(await evs.next(), 'claude', 'working');
   expect(core.reads.length).toBeGreaterThan(0);
+  await flushTurns();
   core.draw(' Do you want to proceed?\n ❯ 1. Yes\n   2. No\n');
+  await flushTurns();
+  clk.advance(timing.pollMs);
   want(await evs.next(), 'claude', 'blocked');
+  await flushTurns();
   core.draw('⏺ Done.\n───\n❯ \n───\n');
+  await flushTurns();
+  clk.advance(timing.pollMs);
   want(await evs.next(), 'claude', 'done');
   for (const p of core.reads) expect(p).toEqual({ terminal: 't1' });
   expect(core.attaches).toEqual([{ terminal: 't1', cols: 80, rows: 24, observe: true }]);
@@ -542,10 +547,14 @@ test('the screen', async () => {
   // read that began before is the last).
   d.event(statusEvent('t1', 'working'));
   want(await evs.next(), 'claude', 'working');
-  await new Promise((r) => setTimeout(r, 60));
+  await flushTurns();
+  clk.advance(timing.startupGraceMs);
+  await flushTurns();
   const reads = core.reads.length;
   core.draw('⏺ Done.\n───\n❯ \n───\n');
-  await evs.none(150);
+  await flushTurns();
+  clk.advance(timing.pollMs * 4);
+  await evs.none();
   expect(core.reads.length).toBe(reads);
 });
 
@@ -704,7 +713,7 @@ describe('choices', () => {
     r.res = ambiguous([SESS3, SESS1, SESS2]);
     r.stampVal = 's2';
     clk.advance(T.codexStampMs);
-    await evs.none(150);
+    await evs.none();
     expect(choices.choice('t1')?.session).toBe(SESS1);
   });
 });

@@ -12,7 +12,7 @@
 import { closeSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { Fail } from '#shared/lib/fail.ts';
 import { defineMachine, type ActionContext } from '#machine/feature.ts';
-import { Guard, codeOf } from '#features/files/machine/guard.ts';
+import { Guard, codeOf } from '#machine/guard.ts';
 import { SqliteDriver } from './drivers/sqlite.ts';
 import { databasesProtocol } from './protocol.ts';
 import { ConflictFail } from './types.ts';

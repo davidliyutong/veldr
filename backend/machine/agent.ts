@@ -39,7 +39,6 @@ import { privacyStatus } from './privacy.ts';
 import { serveTransportUpgrade } from './quic.ts';
 import { TermEnvStore, serveTermEnv, serveTermEnvOp } from './termenv.ts';
 import { defaultShell } from './shell.ts';
-import { linkMCP, serveVault } from './vault.ts';
 import type { Conn } from './stream.ts';
 import { onMusl } from './sys/libc.ts';
 import { hostKeyFingerprints } from './hostkeys.ts';
@@ -171,11 +170,11 @@ export interface AgentOptions {
   /** How long close waits for the features and the terminal core
    * (CLOSE_MS). */
   closeMs?: number;
-  /** The executable the commands of <data dir>/bin run (the vault's MCP
-   * server, linkMCP; the product's command in terminals, linkCLI): this
-   * build's, when it is a compiled executable; none for a run from the
-   * sources, whose entry module is no program. */
-  mcpExe?: string;
+  /** The executable the commands of <data dir>/bin run (the product's
+   * command in terminals, linkCLI, and feature commands such as the vault's
+   * MCP server): this build's, when it is a compiled executable; none for a
+   * run from the sources, whose entry module is no program. */
+  exe?: string;
   /** Optional explicit path to the QUIC transport helper binary. */
   quicBin?: string;
   /** Optional UDP bind address for ephemeral QUIC listeners (default ':0'). */
@@ -199,6 +198,7 @@ export class Agent {
   private readonly termEnvs = new TermEnvStore();
   /** <data dir>/bin when the agent links its commands there (Info.cli_dir). */
   private readonly binDir: string | undefined;
+  private readonly exe?: string;
   private readonly quicBin?: string;
   private readonly quicBind?: string;
   private readonly onSessionEnd?: () => void;
@@ -219,6 +219,7 @@ export class Agent {
       logger: o.logger,
     });
     this.fs = { ...FS_CALLS, ...o.fs };
+    this.exe = o.exe;
     const env = this.env();
     for (const side of o.features) {
       const served = side.start(env);
@@ -241,24 +242,17 @@ export class Agent {
     // start in sessions of their own grow while those run.
     const logs = [posix.join(o.dirs.host, 'node.log'), ...[...this.features.values()].flatMap((f) => f.served.logs ?? [])];
     this.spawn(boundLogs({ paths: () => logs, signal, logger: o.logger, everyMs: o.logCheckMs }));
-    this.spawn(serveVault(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
     this.spawn(serveTermEnv(this, this.termEnvs, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
     this.spawn(serveOpen(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
-    this.binDir = o.mcpExe ? posix.join(o.dirs.base, 'bin') : undefined;
-    if (o.mcpExe) this.spawn(this.linkCommands(o.mcpExe));
+    this.binDir = this.exe ? posix.join(o.dirs.base, 'bin') : undefined;
+    if (this.exe) this.spawn(this.linkCommands(this.exe));
   }
 
-  /** Points <data dir>/bin's commands at exe (its links resolved): the
-   * MCP command, so that the coding agents' configurations run this
-   * build's, and the product's command, which the terminals find in PATH. */
+  /** Points <data dir>/bin's command at exe (its links resolved): the
+   * product's command, which the terminals find in PATH. */
   private async linkCommands(exe: string): Promise<void> {
     const dir = posix.join(this.dirs.base, 'bin');
     const real = await realpath(exe).catch(() => exe);
-    try {
-      await linkMCP(dir, real);
-    } catch (e) {
-      this.logger(`vault: ${(e as Error).message}`);
-    }
     try {
       await linkCLI(dir, real);
     } catch (e) {
@@ -331,6 +325,7 @@ export class Agent {
       base: this.dirs.base,
       host: this.dirs.host,
       run: this.dirs.run,
+      exe: this.exe,
       logger: this.logger,
       expand: (p) => this.expand(p),
       environ: () => cleanEnv(),

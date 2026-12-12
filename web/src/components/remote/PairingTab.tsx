@@ -1,19 +1,21 @@
 // Settings › Remote Access › Pairing (docs/features/46): how unknown
 // devices may ask to pair (one-time codes, requests over SSH), the codes
 // open now, every administrator's, and the requests waiting for a
-// decision. Codes are selected together (table.tsx): the bar and a row's
-// menu approve, reject or withdraw several after one question.
+// decision. The codes are the kit's Table (table.tsx): a claimed code's
+// decision stays on its row, and a row's menu, the selection bar and
+// Delete approve, reject or withdraw several after one question.
 import { confirmDialog } from '../../dialog';
-import { openMenu, type MenuEntry } from '../../contextMenu';
-import { copyWithFeedback, Switch, useSelection } from '../../ui';
-import { useMemo, useState } from 'react';
-import { Check, Copy, Plus, X } from 'lucide-react';
+import type { MenuEntry } from '../../contextMenu';
+import { copyWithFeedback, EmptyState, Switch, Tooltip, type CollectionTargets } from '../../ui';
+import { useState } from 'react';
+import { Check, Copy, Plus, RefreshCw, X } from 'lucide-react';
 import { accessErrorText, type AccessAdminSnapshot } from '../../accessApi';
 import { t, type MessageKey } from '../../i18n';
 import { setSetting, useSettings } from '../../settings';
+import { SettingItem } from '../settings/SettingItem';
 import { deviceClassLabel, formatCountdown } from './labels';
 import { PendingRequests } from './PendingRequests';
-import { eachAccess, namesOf, SelectableTable, selectableRow } from './table';
+import { AccessTable, changeReason, eachAccess, namesOf, TableButton, useTableView } from './table';
 import { useNow } from './ui';
 import {
   approvePairCode,
@@ -32,32 +34,34 @@ function ModeSwitch({
   fallback,
   label,
   desc,
-  disabled,
+  unavailable,
 }: {
   setting: RemoteSetting;
   fallback: boolean;
   label: string;
   desc: string;
-  disabled?: boolean;
+  /** Why it cannot be turned on or off here (the hub cannot offer it). */
+  unavailable?: string;
 }) {
   const state = useSettings((s) => s.values[setting]);
   const on = typeof state?.value === 'boolean' ? state.value : fallback;
   const [error, setError] = useState<string>();
   return (
-    <div className="setting" data-key={setting}>
-      <div className="setting-head">
-        <span className="setting-title">{label}</span>
-        <span className="spacer" />
+    <SettingItem
+      data-key={setting}
+      title={label}
+      description={desc}
+      control={
         <Switch
           checked={on}
           aria-label={label}
-          disabled={disabled || state?.locked === true}
+          disabledReason={state?.locked === true ? { text: t('remote.lockedDesc') } : unavailable ? { text: unavailable } : undefined}
           onChange={(next) => void setSetting(setting, next).then(setError)}
         />
-      </div>
-      <div className="setting-desc">{desc}</div>
+      }
+    >
       {error && <div className="error small">{error}</div>}
-    </div>
+    </SettingItem>
   );
 }
 
@@ -101,7 +105,7 @@ export function PairingTab({
           fallback={status?.pairing.requests ?? false}
           label={t('remote.pairing.requests')}
           desc={t('remote.pairing.requestsDesc')}
-          disabled={status !== undefined && !status.ssh.supported}
+          unavailable={status !== undefined && !status.ssh.supported ? t('remote.ssh.unsupported') : undefined}
         />
       </section>
 
@@ -119,7 +123,7 @@ export function PairingTab({
           {codesError}
         </p>
       )}
-      {codes && <CodesTable codes={codes.codes} onError={onError} onChanged={onChanged} />}
+      {codes && <CodesTable codes={codes.codes} onPair={onPair} onError={onError} onChanged={onChanged} />}
 
       <h3 className="remote-heading">
         {t('remote.pairing.requestsTitle')}
@@ -144,17 +148,53 @@ export function PairingTab({
   );
 }
 
+/** The order of a code's states: those waiting for something first. */
+const STATE_ORDER: readonly string[] = [
+  PairCodeState.Claimed,
+  PairCodeState.Waiting,
+  PairCodeState.Approved,
+  PairCodeState.Rejected,
+  PairCodeState.Expired,
+  PairCodeState.Cancelled,
+  PairCodeState.Burned,
+];
+
 function CodesTable({
   codes,
+  onPair,
   onError,
   onChanged,
 }: {
   codes: readonly PairCodeView[];
+  onPair(): void;
   onError(msg: string | undefined): void;
   onChanged(): void;
 }) {
   const now = useNow(codes.some((c) => isLiveCode(c.state)));
   const [busy, setBusy] = useState<string>();
+  const reason = changeReason(false, busy !== undefined);
+  const until = (c: PairCodeView) => (c.state === PairCodeState.Claimed && c.claim ? c.claim.decideBy : c.expiresAt);
+  const view = useTableView(
+    'codes',
+    codes,
+    null,
+    (c) =>
+      [
+        t(`remote.code.state.${c.state}` as MessageKey),
+        c.user,
+        deviceClassLabel(c.deviceClass),
+        c.issuedBy,
+        c.claim?.deviceName ?? '',
+      ].join(' '),
+    {
+      state: (c) => STATE_ORDER.indexOf(c.state),
+      user: (c) => c.user,
+      class: (c) => deviceClassLabel(c.deviceClass),
+      issuedBy: (c) => c.issuedBy,
+      device: (c) => c.claim?.deviceName ?? '',
+      expires: (c) => (isLiveCode(c.state) ? until(c) : Number.MAX_SAFE_INTEGER),
+    },
+  );
   const run = async (id: string, op: () => ReturnType<typeof cancelPairCode>) => {
     if (busy) return;
     setBusy(id);
@@ -163,23 +203,11 @@ function CodesTable({
     onError(res.ok ? undefined : accessErrorText(res.error));
     if (res.ok) onChanged();
   };
-  const idsKey = codes.map((c) => c.id).join('\n');
-  const ids = useMemo(() => (idsKey ? idsKey.split('\n') : []), [idsKey]);
-  const codesOf = (picked: readonly string[]) => codes.filter((c) => picked.includes(c.id));
   // What a code can still have done to it: a claimed one approved or
   // rejected, an open one withdrawn.
   const claimedOf = (list: readonly PairCodeView[]) => list.filter((c) => c.state === PairCodeState.Claimed && c.claim);
   const openOf = (list: readonly PairCodeView[]) =>
     list.filter((c) => isLiveCode(c.state) && !(c.state === PairCodeState.Claimed && c.claim));
-  const sel = useSelection({
-    ids,
-    selectOnClick: true,
-    onDelete: (picked) => {
-      const list = codesOf(picked);
-      if (claimedOf(list).length) void endMany(claimedOf(list), 'reject');
-      else void endMany(openOf(list), 'withdraw');
-    },
-  });
 
   /** Approves a claimed code after the question that names its device, key and user. */
   const approve = async (c: PairCodeView) => {
@@ -193,7 +221,7 @@ function CodesTable({
 
   /** Approves several claimed codes after one question naming each device,
    * its key and the user whose access it gets. */
-  const approveMany = async (list: PairCodeView[]) => {
+  const approveMany = async (list: readonly PairCodeView[]) => {
     if (busy || !list.length) return;
     if (list.length === 1) return approve(list[0]!);
     const n = list.length;
@@ -215,7 +243,7 @@ function CodesTable({
 
   /** Rejects several claimed codes, or withdraws several open ones, after
    * one question that says how many and names them. */
-  const endMany = async (list: PairCodeView[], how: 'reject' | 'withdraw') => {
+  const endMany = async (list: readonly PairCodeView[], how: 'reject' | 'withdraw') => {
     if (busy || !list.length) return;
     const n = list.length;
     const names = namesOf(list.map((c) => (c.claim ? c.claim.deviceName : t('remote.pair.codeFor', { user: c.user }))));
@@ -230,11 +258,12 @@ function CodesTable({
     await eachAccess(list, (c) => cancelPairCode(c.id), { onError, onChanged });
     setBusy(undefined);
   };
+  /** Ends one code at once (as its row's button did), several after a question. */
+  const end = (list: readonly PairCodeView[], how: 'reject' | 'withdraw') =>
+    list.length === 1 ? void run(list[0]!.id, () => cancelPairCode(list[0]!.id)) : void endMany(list, how);
 
   /** A code's menu; on a code of several selected, the menu of them all. */
-  const codeMenu = (c: PairCodeView): MenuEntry[] => {
-    const picked = sel.menu(c.id);
-    const list = picked.length > 1 ? codesOf(picked) : [c];
+  const codeMenu = ({ items: list }: CollectionTargets<PairCodeView>): MenuEntry[] => {
     const claimed = claimedOf(list);
     const open = openOf(list);
     const out: MenuEntry[] = [];
@@ -243,16 +272,17 @@ function CodesTable({
         {
           label: claimed.length > 1 ? t('remote.pair.approveN', { n: claimed.length }) : t('remote.pair.approve'),
           icon: <Check />,
-          disabled: busy !== undefined,
+          disabled: !!reason,
+          disabledReason: reason,
           run: () => void approveMany(claimed),
         },
         {
           label: claimed.length > 1 ? t('remote.pair.rejectN', { n: claimed.length }) : t('remote.pair.reject'),
           icon: <X />,
           danger: true,
-          disabled: busy !== undefined,
-          run: () =>
-            claimed.length > 1 ? void endMany(claimed, 'reject') : void run(claimed[0]!.id, () => cancelPairCode(claimed[0]!.id)),
+          disabled: !!reason,
+          disabledReason: reason,
+          run: () => end(claimed, 'reject'),
         },
       );
     if (open.length)
@@ -260,8 +290,9 @@ function CodesTable({
         label: open.length > 1 ? t('remote.code.withdrawN', { n: open.length }) : t('remote.code.cancel'),
         icon: <X />,
         danger: true,
-        disabled: busy !== undefined,
-        run: () => (open.length > 1 ? void endMany(open, 'withdraw') : void run(open[0]!.id, () => cancelPairCode(open[0]!.id))),
+        disabled: !!reason,
+        disabledReason: reason,
+        run: () => end(open, 'withdraw'),
       });
     const prints = list.filter((x) => x.claim).map((x) => x.claim!.fingerprint);
     if (prints.length)
@@ -273,113 +304,135 @@ function CodesTable({
     return out;
   };
 
-  if (codes.length === 0) return <p className="muted small">{t('remote.pairing.codesEmpty')}</p>;
-  const picked = codesOf(sel.selected);
-  const pickedClaimed = claimedOf(picked);
-  const pickedOpen = openOf(picked);
+  if (codes.length === 0) return <EmptyState>{t('remote.pairing.codesEmpty')}</EmptyState>;
   return (
-    <SelectableTable
-      sel={sel}
-      actions={
-        <>
-          {pickedClaimed.length > 0 && (
-            <>
-              <button type="button" className="sm primary" disabled={busy !== undefined} onClick={() => void approveMany(pickedClaimed)}>
-                {pickedClaimed.length > 1 ? t('remote.pair.approveN', { n: pickedClaimed.length }) : t('remote.pair.approve')}
-              </button>
-              <button
-                type="button"
-                className="sm danger"
-                disabled={busy !== undefined}
-                onClick={() => void endMany(pickedClaimed, 'reject')}
-              >
-                {pickedClaimed.length > 1 ? t('remote.pair.rejectN', { n: pickedClaimed.length }) : t('remote.pair.reject')}
-              </button>
-            </>
-          )}
-          {pickedOpen.length > 0 && (
-            <button type="button" className="sm danger" disabled={busy !== undefined} onClick={() => void endMany(pickedOpen, 'withdraw')}>
-              {pickedOpen.length > 1 ? t('remote.code.withdrawN', { n: pickedOpen.length }) : t('remote.code.cancel')}
-            </button>
-          )}
-        </>
-      }
-    >
-      <table className="access-table" data-table="codes" role="grid" aria-multiselectable>
-        <thead>
-          <tr>
-            <th>{t('remote.code.state')}</th>
-            <th>{t('devices.col.user')}</th>
-            <th>{t('devices.col.class')}</th>
-            <th>{t('remote.code.issuedBy')}</th>
-            <th>{t('remote.code.device')}</th>
-            <th>{t('access.pairing.expires')}</th>
-            <th>{t('access.actions')}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {codes.map((c) => {
-            const claimed = c.state === PairCodeState.Claimed && c.claim;
-            const until = claimed ? c.claim!.decideBy : c.expiresAt;
-            return (
-              <tr
-                key={c.id}
-                data-pair-code-row={c.id}
-                data-state={c.state}
-                {...selectableRow(sel, c.id)}
-                onContextMenu={(e) => openMenu(e, codeMenu(c))}
-              >
-                <td>
-                  <span className={`access-badge remote-state-${c.state}`}>{t(`remote.code.state.${c.state}` as MessageKey)}</span>
-                </td>
-                <td className="remote-mono">{c.user}</td>
-                <td>{deviceClassLabel(c.deviceClass)}</td>
-                <td className="remote-mono">{c.issuedBy}</td>
-                <td>
-                  {c.claim ? (
-                    <>
-                      {c.claim.deviceName}
-                      <div className="muted small remote-mono" title={t('remote.pair.fingerprint')}>
-                        {c.claim.fingerprint}
-                      </div>
-                    </>
-                  ) : (
-                    <span className="muted">—</span>
-                  )}
-                </td>
-                <td>{isLiveCode(c.state) ? formatCountdown(until - now) : '—'}</td>
-                <td>
-                  <div className="access-actions">
-                    {claimed && (
-                      <button
-                        type="button"
-                        className="sm primary"
-                        data-action="approve"
-                        disabled={busy !== undefined}
-                        // Granting a device a user's access asks first, naming both.
-                        onClick={() => void approve(c)}
-                      >
-                        {t('remote.pair.approve')}
-                      </button>
-                    )}
-                    {isLiveCode(c.state) && (
-                      <button
-                        type="button"
-                        className="sm danger"
-                        data-action="cancel"
-                        disabled={busy !== undefined}
-                        onClick={() => void run(c.id, () => cancelPairCode(c.id))}
-                      >
-                        {claimed ? t('remote.pair.reject') : t('remote.code.cancel')}
-                      </button>
-                    )}
-                  </div>
-                </td>
-              </tr>
-            );
-          })}
-        </tbody>
-      </table>
-    </SelectableTable>
+    <AccessTable<PairCodeView, 'state' | 'user' | 'class' | 'issuedBy' | 'device' | 'expires'>
+      id="codes"
+      label={t('remote.pairing.codes')}
+      view={view}
+      filterLabel={t('remote.code.filter')}
+      getKey={(c) => c.id}
+      textValue={(c) => c.claim?.deviceName ?? c.user}
+      onDelete={({ items: list }) => {
+        if (claimedOf(list).length) void endMany(claimedOf(list), 'reject');
+        else void endMany(openOf(list), 'withdraw');
+      }}
+      rowMenu={codeMenu}
+      blankMenu={() => [
+        { label: t('remote.pairing.pair'), icon: <Plus />, run: onPair },
+        'sep',
+        { label: t('ui.refresh'), icon: <RefreshCw />, run: onChanged },
+      ]}
+      batchActions={({ items: list }) => {
+        const claimed = claimedOf(list);
+        const open = openOf(list);
+        return (
+          <>
+            {claimed.length > 0 && (
+              <>
+                <TableButton
+                  primary
+                  label={claimed.length > 1 ? t('remote.pair.approveN', { n: claimed.length }) : t('remote.pair.approve')}
+                  reason={reason}
+                  onPress={() => void approveMany(claimed)}
+                />
+                <TableButton
+                  danger
+                  label={claimed.length > 1 ? t('remote.pair.rejectN', { n: claimed.length }) : t('remote.pair.reject')}
+                  reason={reason}
+                  onPress={() => void endMany(claimed, 'reject')}
+                />
+              </>
+            )}
+            {open.length > 0 && (
+              <TableButton
+                danger
+                action="withdraw"
+                label={open.length > 1 ? t('remote.code.withdrawN', { n: open.length }) : t('remote.code.cancel')}
+                reason={reason}
+                onPress={() => void endMany(open, 'withdraw')}
+              />
+            )}
+          </>
+        );
+      }}
+      columns={[
+        {
+          key: 'state',
+          header: t('remote.code.state'),
+          sortable: true,
+          width: 'minmax(0, 0.8fr)',
+          cell: (c) => (
+            <span className={`access-badge remote-state-${c.state}`} data-state={c.state}>
+              {t(`remote.code.state.${c.state}` as MessageKey)}
+            </span>
+          ),
+        },
+        {
+          key: 'user',
+          header: t('devices.col.user'),
+          sortable: true,
+          width: 'minmax(0, 0.8fr)',
+          cell: (c) => <span className="remote-mono ellipsis">{c.user}</span>,
+        },
+        {
+          key: 'class',
+          header: t('devices.col.class'),
+          sortable: true,
+          width: 'minmax(0, 0.7fr)',
+          cell: (c) => deviceClassLabel(c.deviceClass),
+        },
+        {
+          key: 'issuedBy',
+          header: t('remote.code.issuedBy'),
+          sortable: true,
+          width: 'minmax(0, 0.8fr)',
+          cell: (c) => <span className="remote-mono ellipsis">{c.issuedBy}</span>,
+        },
+        {
+          key: 'device',
+          header: t('remote.code.device'),
+          sortable: true,
+          width: 'minmax(0, 1.2fr)',
+          cell: (c) =>
+            c.claim ? (
+              <div className="access-who">
+                <span className="access-who-name">{c.claim.deviceName}</span>
+                <Tooltip content={t('remote.pair.fingerprint')}>
+                  <span className="muted small remote-mono">{c.claim.fingerprint}</span>
+                </Tooltip>
+              </div>
+            ) : (
+              <span className="muted">—</span>
+            ),
+        },
+        {
+          key: 'expires',
+          header: t('access.pairing.expires'),
+          sortable: true,
+          width: 'minmax(0, 0.6fr)',
+          cell: (c) => (isLiveCode(c.state) ? formatCountdown(until(c) - now) : '—'),
+        },
+        {
+          key: 'decide',
+          header: t('access.actions'),
+          width: 'max-content',
+          cell: (c) =>
+            c.state === PairCodeState.Claimed && c.claim ? (
+              <div className="access-actions">
+                {/* Granting a device a user's access asks first, naming both. */}
+                <TableButton primary action="approve" label={t('remote.pair.approve')} reason={reason} onPress={() => void approve(c)} />
+                <TableButton
+                  danger
+                  action="reject"
+                  label={t('remote.pair.reject')}
+                  reason={reason}
+                  onPress={() => void run(c.id, () => cancelPairCode(c.id))}
+                />
+              </div>
+            ) : null,
+        },
+      ]}
+    />
   );
 }

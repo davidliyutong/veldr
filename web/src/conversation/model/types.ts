@@ -1,6 +1,8 @@
-// Core conversation protocol types, constants, item models, and empty state.
+// The conversation's types: ACP's session updates, the chat host's events
+// and what a session carries (its options, commands, limits, tasks and
+// capabilities: chatproto's, which the chat plugin's protocol relays), the
+// items they reduce to, and the empty conversation.
 import { APP_SLUG } from '../../brand';
-import type { BackgroundTask, Capabilities, ConfigOption, Limit, SlashCommand } from '../../plugins/chat/protocol';
 
 // ---- ACP v1 ----
 
@@ -240,7 +242,7 @@ export type ChatEventType =
 
 /** What a permission is asked for (chatproto.Permission*): plan is the
  * approval of a plan, whose options name the mode to go on in
- * (plugins/chat/protocol.ts PLAN_OPTION_PREFIX). */
+ * (PLAN_OPTION_PREFIX). */
 export const PERMISSION_KINDS = ['tool', 'command', 'file', 'plan', 'mcp', 'other'] as const;
 export type PermissionKind = (typeof PERMISSION_KINDS)[number];
 
@@ -366,7 +368,104 @@ export interface ReattachEvent {
 }
 export type SourceEvent = ChatEvent | ResetEvent | ReattachEvent;
 
-// ---- limits and names (chatproto, adapters, plugins/chat/protocol.ts) ----
+// ---- what a session carries (chatproto) ----
+
+/** A value of a configuration option. */
+export interface ConfigValue {
+  value: string;
+  name: string;
+  description?: string;
+  /** Choosing it gives the agent full access (the mode full or the
+   * agent's own equivalent, as Kimi's yolo): a read-only page may not, and
+   * the chat host refuses it (not_allowed) while the machine's setting
+   * chat.allowFullAccess (HostSettings.allowFull) is off. */
+  full?: boolean;
+}
+
+/** A session configuration option (chatproto.ConfigOption), as ACP's: the
+ * model, the effort (thought_level), the mode and the agents' own. */
+export interface ConfigOption {
+  id: string;
+  name: string;
+  description?: string;
+  category?: string;
+  type: 'select';
+  currentValue: string;
+  options: ConfigValue[];
+}
+
+/** A slash command the agent takes ("/<name> ..."). */
+export interface SlashCommand {
+  name: string;
+  description?: string;
+  argumentHint?: string;
+}
+
+/** A rate limit window of the agent's subscription. */
+export interface Limit {
+  id: string;
+  label?: string;
+  /** 0 to 100. */
+  usedPercent: number;
+  /** Seconds since the epoch. */
+  resetsAt?: number;
+  windowMinutes?: number;
+}
+
+/** How a prompt sent while a turn runs is delivered (chatproto.Delivery). */
+export const DELIVERIES = ['queue', 'steer', 'interrupt'] as const;
+export type Delivery = (typeof DELIVERIES)[number];
+
+/** The kind of a running or recent background task (chatproto.TaskKind). */
+export const TASK_KINDS = ['shell', 'subagent', 'monitor', 'workflow', 'other'] as const;
+export type TaskKind = (typeof TASK_KINDS)[number];
+
+/** The lifecycle state of a background task (chatproto.TaskStatus). */
+export const TASK_STATUSES = ['running', 'pending', 'completed', 'failed', 'stopped'] as const;
+export type TaskStatus = (typeof TASK_STATUSES)[number];
+
+/** A background task or subagent tracked by a live chat session (chatproto.BackgroundTask). */
+export interface BackgroundTask {
+  id: string;
+  kind: TaskKind;
+  status: TaskStatus;
+  description: string;
+  command?: string;
+  agentType?: string;
+  toolCallId?: string;
+  parentTaskId?: string;
+  pid?: number;
+  backgrounded?: boolean;
+  stoppable?: boolean;
+  startedAt?: string;
+  tokens?: number;
+  toolUses?: number;
+  durationMs?: number;
+}
+
+/** What a chat's agent can do. */
+export interface Capabilities {
+  images: boolean;
+  compact: boolean;
+  queue: boolean;
+  plan: boolean;
+  questions: boolean;
+  effort: boolean;
+  model: boolean;
+  cancelQueued: boolean;
+  /** Mid-turn steering via Delivery.Steer (prompt / steer_queued). */
+  steer?: boolean;
+  /** Terminate individual running background tasks/subagents (stop_task). */
+  stopTask?: boolean;
+  /** Native session fork (Op.Fork; host falls back to context-seeded fork when false). */
+  fork?: boolean;
+  /** Truncate/rewind conversation history to an earlier user turn (rewind). */
+  rewind?: boolean;
+  /** Restore file edits/checkpoints on rewind (Claude with checkpointing). */
+  rewindFiles?: boolean;
+}
+
+// ---- limits and names (chatproto, adapters) ----
 
 /** The most content a prompt carries: the JSON of its blocks, in bytes. */
 export const MAX_PROMPT = 8 << 20;

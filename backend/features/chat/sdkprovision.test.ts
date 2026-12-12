@@ -9,12 +9,14 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Machine } from '#kernel/machines/machine.ts';
+import { defineMachine } from '#machine/feature.ts';
 import { machineOf, rig, type Rig } from '#machine/testing.ts';
 import type { Session } from '#kernel/machines/transport/session.ts';
-import { sdkDir, type NpmTarball } from './claudesdk.ts';
+import { CLAUDE_SDK, sdkDir, type NpmTarball } from './claudesdk.ts';
 import { chatMachine } from './machine.ts';
 import { tempDir } from './machine/claude/testing.ts';
 import { fakeSdk, fakeRegistry, type FakeSdk } from './machine/sdktesting.ts';
+import { chatProtocol } from './protocol.ts';
 import { SDK_AUDIT_EVENT, SDK_FAILURE_MS, SDK_RECHECK_MS, SdkProvision, readRegular } from './sdkprovision.ts';
 
 const cleanups: Array<() => unknown> = [];
@@ -43,7 +45,7 @@ async function setup(
     refuse?: (ua: string) => boolean;
     hang?: (ua: string) => boolean;
     offline?: boolean;
-    seed?: Buffer;
+    seed?: Buffer | 'pinned';
     serve?: 'pinned' | 'nothing' | Buffer;
     now?: () => number;
     loadMs?: number;
@@ -57,7 +59,8 @@ async function setup(
   cleanups.push(reg.stop);
   const seedDir = join(dir, 'seed');
   mkdirSync(seedDir);
-  if (o.seed) writeFileSync(join(seedDir, f.pin.file), o.seed);
+  const seedBytes = o.seed === 'pinned' ? f.bytes : o.seed;
+  if (seedBytes) writeFileSync(join(seedDir, f.pin.file), seedBytes);
   const logs: string[] = [];
   const p = new SdkProvision({
     pin: f.pin,
@@ -136,9 +139,7 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
   });
 
   test("offline, the machines are not asked to download it: the hub uploads an operator's directory's copy", async () => {
-    const dir0 = tempDir('sdkp-');
-    const seed = (await fakeSdk(dir0)).bytes;
-    const { f, reg, p, audits, audit } = await setup({ offline: true, seed, serve: 'nothing' });
+    const { f, reg, p, audits, audit } = await setup({ offline: true, seed: 'pinned', serve: 'nothing' });
     const { m, base } = await sdkMachine(f.pin);
     await p.ensure(m, sig(), { audit });
     expect(installed(base, f)).toBe(true);
@@ -185,35 +186,43 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
       expect(() => new SdkProvision({ registry, cacheDir: '/nonexistent', logger: () => {} })).toThrow(/user information|query|fragment/);
   });
 
+  // A directory or absent file under the pinned name in an operator's
+  // directory is not a regular copy.
+  test('readRegular refuses directories and returns null when absent', async () => {
+    const dir = tempDir('sdkp-reg-');
+    const sub = join(dir, 'subdir');
+    mkdirSync(sub);
+    expect(await failure(readRegular(sub, 1 << 20))).toEqual({ code: '', message: 'not a regular file' });
+    expect(await readRegular(join(dir, 'absent.tgz'), 1 << 20)).toBeNull();
+  });
+
   // A FIFO (or another file that is not a regular one) under the pinned
   // name in an operator's directory is refused at once, never waited on:
   // the next source is used.
-  test.skipIf(process.platform === 'win32')("a FIFO in an operator's directory is refused at once; the next source is used", async () => {
-    const { f, reg, p, seedDir, logs, audits, audit } = await setup({ refuse: isCurl });
-    const fifo = join(seedDir, f.pin.file);
-    expect(spawnSync('/usr/bin/mkfifo', [fifo]).status).toBe(0);
-    const started = Date.now();
-    expect(await failure(readRegular(fifo, 1 << 20))).toEqual({ code: '', message: 'not a regular file' });
-    const { m, base } = await sdkMachine(f.pin);
-    await p.ensure(m, AbortSignal.timeout(10_000), { audit });
-    expect(Date.now() - started).toBeLessThan(10_000);
-    expect(installed(base, f)).toBe(true);
-    expect(reg.hits.filter((ua) => !isCurl(ua))).toHaveLength(1);
-    expect(logs.join('\n')).toContain('not a regular file');
-    expect(audits.at(-1)).toMatchObject({ source: 'download', ok: true });
-    // A directory under the name is no copy either.
-    rmSync(fifo);
-    mkdirSync(fifo);
-    expect(await failure(readRegular(fifo, 1 << 20))).toEqual({ code: '', message: 'not a regular file' });
-    expect(await readRegular(join(seedDir, 'absent.tgz'), 1 << 20)).toBeNull();
-  });
+  test.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')(
+    "a FIFO in an operator's directory is refused at once; the next source is used",
+    async () => {
+      const { f, reg, p, seedDir, logs, audits, audit } = await setup({ refuse: isCurl });
+      const fifo = join(seedDir, f.pin.file);
+      expect(spawnSync('/usr/bin/mkfifo', [fifo]).status).toBe(0);
+      const started = Date.now();
+      expect(await failure(readRegular(fifo, 1 << 20))).toEqual({ code: '', message: 'not a regular file' });
+      const { m, base } = await sdkMachine(f.pin);
+      await p.ensure(m, AbortSignal.timeout(10_000), { audit });
+      expect(Date.now() - started).toBeLessThan(10_000);
+      expect(installed(base, f)).toBe(true);
+      expect(reg.hits.filter((ua) => !isCurl(ua))).toHaveLength(1);
+      expect(logs.join('\n')).toContain('not a regular file');
+      expect(audits.at(-1)).toMatchObject({ source: 'download', ok: true });
+    },
+  );
 
   // The hub's load of its tarball, which every machine that needs it
   // shares, is bounded: one that does not settle (a download that hangs)
   // is dropped, and the next ask loads it anew.
   test("the hub's load that does not settle is dropped; the next ask loads it anew", async () => {
     let hang = true;
-    const { f, reg, p } = await setup({ refuse: isCurl, hang: () => hang, loadMs: 500 });
+    const { f, reg, p } = await setup({ refuse: isCurl, hang: () => hang, loadMs: 80 });
     const { m, base } = await sdkMachine(f.pin);
     const e = await failure(p.ensure(m, sig()));
     expect(e.code).toBe('sdk_unavailable');
@@ -276,5 +285,98 @@ describe.skipIf(process.platform === 'win32')('the Agent SDK on a machine', () =
     now += SDK_FAILURE_MS;
     expect((await failure(p.ensure(m, sig()))).code).toBe('sdk_unavailable');
     expect(reg.hits.length).toBe(hits + 6);
+  });
+
+  // Older nodes strip unknown `pin` and return `{ installed: true }` without `version`:
+  // accepted when hub uses compiled CLAUDE_SDK, refused with sdk_unavailable (never
+  // cached as ready) when hub asks for an overridden pin or receives a version mismatch.
+  test('older node omitting version is accepted for compiled CLAUDE_SDK but refused for overridden pins', async () => {
+    const dir = tempDir('sdkp-compat-');
+    const f = await fakeSdk(dir);
+
+    const legacyFeature = defineMachine(chatProtocol, () => ({
+      actions: {
+        open: async () => {},
+        sdk: async () => ({ installed: true }),
+        sdkUpload: async () => {},
+      },
+    }));
+    const rLegacy = await rig({ features: [legacyFeature] });
+    cleanups.push(() => rLegacy.close());
+    const mLegacy = machine(rLegacy.session, 'legacy');
+
+    // 1. Compiled CLAUDE_SDK on legacy node: succeeds and caches ready.
+    const compiled = new SdkProvision({ cacheDir: join(dir, 'cache1'), offline: true, logger: () => {} });
+    await compiled.ensure(mLegacy, sig());
+    expect(compiled.cachedStatus('legacy')).toMatchObject({ state: 'ready', version: CLAUDE_SDK.version });
+
+    // 2. Overridden version pin on legacy node: fails explicitly with sdk_unavailable and never caches ready.
+    const audits: Array<Record<string, unknown>> = [];
+    const overridden = new SdkProvision({
+      resolvePin: () => f.pin,
+      cacheDir: join(dir, 'cache2'),
+      offline: true,
+      logger: () => {},
+    });
+    const err = await failure(overridden.ensure(mLegacy, sig(), { audit: (event, fields) => void audits.push({ event, ...fields }) }));
+    expect(err.code).toBe('sdk_unavailable');
+    expect(err.message).toContain('does not support dynamic SDK pins');
+    expect(overridden.cachedStatus('legacy')).toMatchObject({
+      state: 'failed',
+      version: f.pin.version,
+      errorCode: 'sdk_unavailable',
+    });
+    expect(audits.at(-1)).toMatchObject({ event: SDK_AUDIT_EVENT, machine: 'legacy', ok: false });
+
+    // 3. Same version as compiled CLAUDE_SDK but different entrySha256 on legacy node: also refused.
+    const digestOverride: NpmTarball = { ...CLAUDE_SDK, entrySha256: 'a'.repeat(64) };
+    const overriddenDigest = new SdkProvision({
+      resolvePin: () => digestOverride,
+      cacheDir: join(dir, 'cache3'),
+      offline: true,
+      logger: () => {},
+    });
+    const errDigest = await failure(overriddenDigest.ensure(mLegacy, sig()));
+    expect(errDigest.code).toBe('sdk_unavailable');
+    expect(overriddenDigest.cachedStatus('legacy')).toMatchObject({ state: 'failed', errorCode: 'sdk_unavailable' });
+
+    // 4. Node returning a mismatched version string: refused with sdk_unavailable.
+    const wrongVerFeature = defineMachine(chatProtocol, () => ({
+      actions: {
+        open: async () => {},
+        sdk: async () => ({ installed: true, version: '0.0.1' }),
+        sdkUpload: async () => {},
+      },
+    }));
+    const rWrong = await rig({ features: [wrongVerFeature] });
+    cleanups.push(() => rWrong.close());
+    const mWrong = machine(rWrong.session, 'wrong');
+    const errWrong = await failure(overridden.ensure(mWrong, sig()));
+    expect(errWrong.code).toBe('sdk_unavailable');
+    expect(errWrong.message).toContain('reported SDK version 0.0.1, expected 9.9.9');
+    expect(overridden.cachedStatus('wrong')).toMatchObject({ state: 'failed', errorCode: 'sdk_unavailable' });
+
+    // 5. Modern chatMachine with default compiled pin accepts dynamic override and returns version.
+    const files = new Map([[f.pin.file, f.bytes]]);
+    const reg = fakeRegistry({ files });
+    cleanups.push(reg.stop);
+    const rModern = await rig({ features: [chatMachine()] });
+    cleanups.push(() => rModern.close());
+    const mModern = machine(rModern.session, 'modern');
+    let now = Date.now();
+    const dynamicProv = new SdkProvision({
+      resolvePin: () => f.pin,
+      registry: reg.url,
+      cacheDir: join(dir, 'cache4'),
+      logger: () => {},
+      now: () => now,
+    });
+    await dynamicProv.ensure(mModern, sig());
+    expect(dynamicProv.cachedStatus('modern')).toMatchObject({ state: 'ready', version: f.pin.version });
+    expect(installed(rModern.dirs.base, f)).toBe(true);
+    // Recheck after SDK_RECHECK_MS verifies already-installed branch also returns version.
+    now += SDK_RECHECK_MS;
+    await dynamicProv.ensure(mModern, sig());
+    expect(dynamicProv.cachedStatus('modern')).toMatchObject({ state: 'ready', version: f.pin.version });
   });
 });

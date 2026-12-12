@@ -3,8 +3,8 @@
 // (`<name>-$(uname -s)-$(uname -m)`; a home that hosts of several
 // architectures share has a link for each), which each agent points at its
 // own executable when it starts. The vault's MCP server (`<slug>-mcp`,
-// vault.ts) and the product's command in terminals (`<slug>`, open.ts) are
-// such commands.
+// #features/vault/machine/link.ts) and the product's command in terminals
+// (`<slug>`, open.ts) are such commands.
 import { randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, readdir, readlink, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { machine, type } from 'node:os';

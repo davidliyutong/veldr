@@ -9,7 +9,6 @@
 import { create } from 'zustand';
 import { hasMessage, t, type MessageKey } from '../../i18n';
 import { ApiError, failureCode, jsonBody, jsonInit, makeErrorText } from '../../lib/api';
-import { registerWorkspacePresetSaver, syncVaultWorkspacePresets, useWorkspacePresets } from '../../state/workspacePresets';
 import type { Fresh } from './proof';
 
 export interface VaultStatus {
@@ -216,7 +215,6 @@ function endLocalSession() {
   token = '';
   // The log is a session's: it goes with it.
   useVault.setState({ session: false, sessionProof: false, log: [] });
-  useWorkspacePresets.setState({ session: false });
 }
 
 interface Opened {
@@ -230,7 +228,6 @@ function opened(o: Opened) {
   loadSeq++;
   token = o.session;
   useVault.setState({ session: true, sessionProof: !!o.proof, status: o.status });
-  useWorkspacePresets.setState({ session: true, locked: !!o.status.locked });
 }
 
 const enc = encodeURIComponent;
@@ -507,7 +504,7 @@ export interface AutoLock {
   lockAt?: string;
 }
 
-interface VaultState {
+export interface VaultState {
   status?: VaultStatus;
   /** This page has an open session: it may change, reveal and approve. */
   session: boolean;
@@ -532,9 +529,12 @@ interface VaultState {
   autoLock?: AutoLock;
   /** How a locked vault unlocks without the passphrase on this page. */
   unlock?: VaultUnlock;
+  /** Whether the vault snapshot has been loaded at least once from the hub. */
+  loaded: boolean;
 }
 
-export const useVault = create<VaultState>(() => ({
+const initialVaultState = (): VaultState => ({
+  status: undefined,
   variables: [],
   groups: [],
   presets: [],
@@ -543,7 +543,24 @@ export const useVault = create<VaultState>(() => ({
   requests: {},
   session: false,
   sessionProof: false,
-}));
+  guard: undefined,
+  error: undefined,
+  idle: undefined,
+  autoLock: undefined,
+  unlock: undefined,
+  loaded: false,
+});
+
+export const useVault = create<VaultState>(initialVaultState);
+
+/** Resets client-side vault state and session token (tests). */
+export function resetVaultState(): void {
+  loadAbort?.abort();
+  loadAbort = undefined;
+  loadSeq++;
+  token = '';
+  useVault.setState(initialVaultState());
+}
 
 /** Opens a session with the passphrase (unlocking the vault). */
 export async function openSession(passphrase: string) {
@@ -657,14 +674,7 @@ export async function loadVault(): Promise<void> {
       autoLock: list.autoLock,
       unlock: list.unlock,
       error: undefined,
-    });
-    syncVaultWorkspacePresets({
-      variables,
-      presets,
-      workspaceLinks,
-      locked: !!list.status?.locked,
-      session: !!token,
-      verifyEachAllow: !!(guard && 'verifyEachAllow' in guard && guard.verifyEachAllow),
+      loaded: true,
     });
   } catch (e) {
     if (seq !== loadSeq || ac.signal.aborted) return;
@@ -743,11 +753,12 @@ export function reloadVault() {
   void loadVault();
 }
 
-registerWorkspacePresetSaver(async (machine, workspace, presets, passphrase) => {
+/** Persists the linked presets for (machine, workspace) and refreshes vault state. */
+export async function saveWorkspacePresets(machine: string, workspace: string, presets: string[], passphrase?: string): Promise<void> {
   try {
     await vaultApi.setWorkspacePresets(machine, workspace, presets, passphrase ? { passphrase } : undefined);
     await loadVault();
   } catch (e) {
-    throw e instanceof VaultError ? new VaultError(e.code, errorText(e), e.variable) : e;
+    throw e instanceof VaultError ? new VaultError(e.code, errorText(e), e.variable, e.subject) : e;
   }
-});
+}

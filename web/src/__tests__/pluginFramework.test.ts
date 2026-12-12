@@ -16,7 +16,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 import { useStore } from '../state/store';
 import { useSettings, type SettingDef } from '../settings';
 import { usePrefs } from '../prefs';
-import { allPlugins, definePlugins } from '../plugins/registry';
+import { definePlugins } from '../plugins/registry';
 import { RightBar } from '../components/RightBar';
 import { PluginPane } from '../components/PluginPane';
 import { PluginBoundary } from '../components/PluginBoundary';
@@ -24,8 +24,10 @@ import { PluginsPage } from '../components/settings/PluginsPage';
 import { applyFont, followFont } from '../plugins/monaco';
 import { t } from '../i18n';
 import { fakeSettingsApi } from './fakeSettings';
+import { silenceConsole } from './consoleGuard';
+import { withPlugins } from './fixtures';
 import type { PluginDef } from '../plugins/api';
-import '../plugins';
+import { appPlugins } from '../plugins';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -44,9 +46,9 @@ const flaky: PluginDef = {
 };
 
 describe('the plugin framework', () => {
+  withPlugins(appPlugins);
   let host: HTMLDivElement;
   let root: Root;
-  const saved = [...allPlugins()];
   const render = async (el: ReturnType<typeof createElement>) => {
     await act(async () => root.render(el));
   };
@@ -60,17 +62,16 @@ describe('the plugin framework', () => {
     host = document.createElement('div');
     document.body.append(host);
     root = createRoot(host);
-    vi.spyOn(console, 'error').mockImplementation(() => {});
   });
   afterEach(() => {
     act(() => root.unmount());
     host.remove();
-    definePlugins(saved);
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
   it("keeps a plugin's failing pane to itself, with Try Again", async () => {
+    silenceConsole('error');
     definePlugins([flaky]);
     await render(
       createElement('div', null, [
@@ -89,6 +90,7 @@ describe('the plugin framework', () => {
   });
 
   it("keeps a plugin's failing panel to the panel", async () => {
+    silenceConsole('error');
     definePlugins([flaky]);
     useStore.getState().setPanel('flaky');
     await render(createElement(RightBar));
@@ -97,12 +99,31 @@ describe('the plugin framework', () => {
   });
 
   it('shows a failing status item as a small button that tries again', async () => {
+    silenceConsole('error');
     await render(createElement(PluginBoundary, { plugin: 'Flaky', compact: true, children: createElement(Broken) }));
     const b = host.querySelector<HTMLButtonElement>('.plugin-error-item')!;
-    expect(b.title).toContain('kaput');
+    expect(b.getAttribute('aria-label')).toContain('kaput');
     broken = false;
     await act(async () => b.click());
     expect(host.querySelector('.fine')).not.toBeNull();
+  });
+
+  it('says once in a toast that a plugin’s small items failed, its Try Again trying them all', async () => {
+    silenceConsole('error');
+    useStore.setState({ toasts: [] });
+    const item = () =>
+      createElement(PluginBoundary, { plugin: 'Toasty', pluginId: 'toasty', compact: true, children: createElement(Broken) });
+    broken = true;
+    await render(createElement('div', null, item(), item()));
+    expect(host.querySelectorAll('.plugin-error-item')).toHaveLength(2);
+    const toasts = useStore.getState().toasts;
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0]).toMatchObject({ kind: 'error', msg: t('plugins.crashedShort', { plugin: 'Toasty', error: 'kaput' }) });
+    broken = false;
+    await act(async () => toasts[0].action!.run());
+    expect(host.querySelectorAll('.plugin-error-item')).toHaveLength(0);
+    expect(host.querySelectorAll('.fine')).toHaveLength(2);
+    useStore.setState({ toasts: [] });
   });
 
   it('switches program windows for every machine without a value of its own, and says so', async () => {

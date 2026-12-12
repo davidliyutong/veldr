@@ -23,6 +23,7 @@ import * as chat from '#shared/proto/chatproto/index.ts';
 import * as agentkinds from '#shared/agents/kinds.ts';
 import type { Registry } from '#features/providers/registry.ts';
 import type { Client } from '#kernel/http/env.ts';
+import { createChatControl, type ChatControl } from './control.ts';
 import type { Opener } from './hostconn.ts';
 import { ChatSwitchboard } from './switchboard.ts';
 import { SdkProvision, type CachedSdkStatus, type SdkProvisionOptions } from './sdkprovision.ts';
@@ -77,8 +78,10 @@ export interface ChatOptions {
 }
 
 export interface ChatFeature extends FeatureDef {
-  /** The switchboard, once the hub set the feature up (tests). */
+  /** @internal The switchboard, once the hub set the feature up (tests). */
   switchboard(): ChatSwitchboard | undefined;
+  /** Programmatic chat operations (collaboration agents, prompts, states). */
+  readonly control: ChatControl;
   /** Read-only cached Agent SDK provisioning status for a machine (for Dependency Doctor). */
   sdkStatus(machineId: string): CachedSdkStatus;
   /** Calls fn with the states of machine m's chats each time the hub tells
@@ -170,12 +173,15 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
       });
     },
   });
+  const onStates = (fn: (m: string, states: readonly chat.ChatState[], o: { full: boolean; stale: boolean }) => void) => {
+    stateListeners.add(fn);
+    return () => void stateListeners.delete(fn);
+  };
+  const control = createChatControl(() => board, onStates);
   return Object.assign(def, {
     switchboard: () => board,
-    onStates: (fn: (m: string, states: readonly chat.ChatState[], o: { full: boolean; stale: boolean }) => void) => {
-      stateListeners.add(fn);
-      return () => void stateListeners.delete(fn);
-    },
+    control,
+    onStates,
     sdkStatus: (machineId: string): CachedSdkStatus => board?.o.sdk.cachedStatus(machineId) ?? { state: 'unknown' },
   });
 }

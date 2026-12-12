@@ -1,12 +1,14 @@
 // The chat pane: a chat of a machine's chat host (view.ts), drawn by the
 // conversation view (conversation/Conversation.tsx) from the chat's source
-// (source.ts). Its heading, inline title rename, quick actions and state live
-// in the pane's single header bar (ChatHeader.tsx); below that sit any banners
-// that keep the chat from going on (deleted, offline, attach failure, failed
-// agent stderr) and the conversation itself.
+// (source.ts). Its heading, inline title rename and state live in the pane's
+// single header bar (ChatHeader.tsx), and so do its actions, which the body
+// says there (ChatHeaderActions) to fold with the pane's own; below the
+// header sit the notices of what keeps the chat from going on (the kit's
+// NoticeBar: deleted, offline, attach failure; the failed agent's stderr)
+// and the conversation itself.
 import { useProviders } from '../../ai/providers';
 import { createElement, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { TriangleAlert, WifiOff } from 'lucide-react';
+import { WifiOff } from 'lucide-react';
 import { actions } from '../../actions';
 import { openMenu } from '../../contextMenu';
 import { showPanel } from '../../panelPanes';
@@ -16,6 +18,7 @@ import type { ModelPickerConfig } from '../../conversation/source';
 import { t } from '../../i18n';
 import { selectionWithin } from '../../selectionActions';
 import { selectScope } from '../../selectionScope';
+import { NoticeBar } from '../../ui/NoticeBar';
 import { useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
@@ -24,10 +27,11 @@ import type { PluginView } from '../../term/layout';
 import type { PaneViewProps } from '../api';
 import { GitRepoService, serviceRegistry } from '../platform';
 import { pluginOn, usePluginList } from '../registry';
-import { compactOptionsEnabled, failureText, fullAccessAllowed, minimapEnabled, rememberModel } from './api';
-import { folderMenu, stateLabel, useChatKind } from './ChatHeader';
+import { minimapEnabled } from '../../conversation/settings';
+import { compactOptionsEnabled, failureText, fullAccessAllowed, rememberModel } from './api';
+import { ChatHeaderActions, folderMenu, stateLabel, useChatKind } from './ChatHeader';
 import { agentName, brandKindIcon, chatPaneClosed, forkChat, openChat, openSideChat, useChatUi } from './ops';
-import { FINAL } from './chatSource';
+import { FINAL } from '../../conversation/chatSourceCore';
 import { useChatSource } from './source';
 import { chatGone, chatTitle, follow, liveKey, useChats } from './state';
 import { chatRef } from './view';
@@ -171,6 +175,18 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
   // The pane closed (not the page): a side chat ends what it started.
   useEffect(() => () => chatPaneClosed(m, chat), [m, chat]);
 
+  // Asked to take the keyboard into the composer (a hand-off waits there):
+  // once the conversation, and so the composer, is drawn.
+  const focusAsked = useChatUi((s) => s.focusComposer === `${m}\n${view.id}`);
+  useEffect(() => {
+    if (!focusAsked || !source || gone) return;
+    const frame = requestAnimationFrame(() => {
+      conv.current?.focus();
+      useChatUi.setState({ focusComposer: undefined });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focusAsked, source, gone]);
+
   const onOpenChat = useCallback(
     (chatId: string, chatKind?: string) => {
       void openChat(m, chatId, chatKind ?? '', pane);
@@ -188,33 +204,24 @@ function ChatBody({ m, pane, view, chat, shown }: { m: string; pane: string; vie
 
   return (
     <div className="chat-pane" data-state={state} data-link={live?.link}>
+      <ChatHeaderActions m={m} pane={pane} view={view} />
       {gone && (
-        <div className="chat-banner" role="alert">
-          <span>{t('chat.gone')}</span>
-          {!viewOnly && (
-            <button type="button" className="ghost sm" onClick={() => void actions.closePane(m, pane)}>
-              {t('chat.closePane')}
-            </button>
-          )}
-        </div>
+        <NoticeBar
+          tone="warning"
+          text={t('chat.gone')}
+          actions={viewOnly ? [] : [{ label: t('chat.closePane'), onPress: () => void actions.closePane(m, pane) }]}
+          data-chat-notice="gone"
+        />
       )}
-      {!gone && offline && (
-        <div className="chat-banner" role="status">
-          <WifiOff aria-hidden />
-          <span>{t('chat.offline')}</span>
-        </div>
-      )}
+      {!gone && offline && <NoticeBar status="offline" icon={WifiOff} text={t('chat.offline')} data-chat-notice="offline" />}
       {failed && (
-        <div className="chat-banner error" role="alert">
-          <TriangleAlert aria-hidden />
-          <span>{failureText(failed, agent, 'chat.attachFailed')}</span>
-          {/* It is tried again by itself, later and later: Retry Now does it now. */}
-          {source && !FINAL.has(failed.code) && (
-            <button type="button" className="ghost sm" onClick={() => source.wake()}>
-              {t('chat.retryNow')}
-            </button>
-          )}
-        </div>
+        <NoticeBar
+          tone="danger"
+          text={failureText(failed, agent, 'chat.attachFailed')}
+          // It is tried again by itself, later and later: Retry Now does it now.
+          actions={source && !FINAL.has(failed.code) ? [{ label: t('chat.retryNow'), onPress: () => source.wake() }] : []}
+          data-chat-notice="failed"
+        />
       )}
       {stderr && <Stderr text={stderr} />}
       {!gone && source && (

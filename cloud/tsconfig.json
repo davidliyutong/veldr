@@ -12,5 +12,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src", "local", "test", "../backend/shared/lib/brand.ts"]
+  "include": ["src", "local", "test", "../backend/shared/lib/brand.ts", "../backend/shared/lib/ip.ts"]
 }

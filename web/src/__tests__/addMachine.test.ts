@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import targetVectors from '../../../spec/vectors/machines/targets.json';
-import { addMachineProblem } from '../components/AddMachineDialog';
+import { addMachineProblem } from '../lib/sshHosts';
 import { validTarget } from '../lib/machine';
 
 const form = (target: string, label = '') => ({ target, label });

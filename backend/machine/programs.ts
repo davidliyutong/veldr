@@ -5,31 +5,7 @@
 // events. Features that run such programs share these (VS Code's machine
 // side, the chat feature's Agent SDK).
 import { spawn } from 'node:child_process';
-import { constants } from 'node:fs';
-import { access, stat } from 'node:fs/promises';
-import { posix } from 'node:path';
-
-/** Whether p is a regular file with an execute bit, following links. */
-export async function isExecutable(p: string): Promise<boolean> {
-  try {
-    const st = await stat(p);
-    if (!st.isFile() || (st.mode & 0o111) === 0) return false;
-    await access(p, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** The executable name in the directories of PATH, null when none. */
-export async function lookPath(name: string, path = process.env.PATH ?? ''): Promise<string | null> {
-  for (const dir of path.split(':')) {
-    if (!dir.startsWith('/')) continue;
-    const p = posix.join(dir, name);
-    if (await isExecutable(p)) return p;
-  }
-  return null;
-}
+export { isExecutable, lookPath } from '#shared/host/path.ts';
 
 /** The end of s, trimmed: at most n characters, marked when cut. */
 export function lastN(s: string, n: number): string {

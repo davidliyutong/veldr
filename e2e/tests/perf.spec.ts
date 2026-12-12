@@ -8,6 +8,7 @@ import { test, expect } from '../harness/fixtures';
 import { log, newChat, send } from '../harness/chat';
 import { paths } from '../harness/paths';
 import { newTerminalTab, terminalOfPane } from '../harness/ui';
+import { waitFor } from '../harness/wait';
 
 const extended = process.env.EXTENDED_TESTS === '1';
 
@@ -57,6 +58,21 @@ const BUDGET = {
       await newTerminalTab(app);
       const addr = await terminalOfPane(term, i);
       termAddrs.push(addr);
+      // Keys reach the program once the pane's stream is attached, which
+      // under this test's load can come after the shell's prompt: type a
+      // probe until the shell echoes it, then erase it (a Backspace too
+      // many only rings the bell; a probe left would comment the line out).
+      let probes = 0;
+      await waitFor(
+        async () => {
+          await app.keyboard.type('#');
+          probes++;
+          return /^\$ #/m.test(await term.screen(addr));
+        },
+        { what: `typing into ${addr}`, timeout: 30_000 },
+      );
+      for (let k = 0; k < probes; k++) await app.keyboard.press('Backspace');
+      await term.waitScreen(addr, /^\$ ?$/m);
       await app.keyboard.type(`seq 1 ${LINES_PER_TERMINAL} && echo perf-done-${i}`);
       await app.keyboard.press('Enter');
     }

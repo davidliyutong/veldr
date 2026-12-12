@@ -23,9 +23,8 @@ import {
 } from '#shared/proto/agentproto/index.ts';
 import type { Agent } from './agent.ts';
 import { compiled, selfCommand } from './self.ts';
-import { inode, serveSocket } from './sockets.ts';
+import { inode, servePeerSocket } from './sockets.ts';
 import type { Conn } from './stream.ts';
-import { peerCred, socketFd } from './sys/proc.ts';
 
 export const TERM_ENV_SOCK = 'env.sock';
 export const TERM_ENV_CMD = 'term-env';
@@ -209,25 +208,11 @@ export function serveTermEnv(
   if (!existsSync(agent.dirs.run)) mkdirSync(agent.dirs.run, { recursive: true, mode: 0o700 });
   const sockPath = posix.join(agent.dirs.run, TERM_ENV_SOCK);
   let active = 0;
-  return serveSocket(
+  return servePeerSocket(
     'term-env',
     sockPath,
-    (c: Socket) => {
-      c.on('error', () => {});
+    (c) => {
       if (active >= MAX_CONNS) {
-        c.destroy();
-        return;
-      }
-      let cred: { pid: number; uid: number };
-      try {
-        cred = (o.peerCred ?? ((s: Socket) => peerCred(socketFd(s))))(c);
-      } catch (e) {
-        agent.logger(`term-env: refused a connection (${(e as Error).message})`);
-        c.destroy();
-        return;
-      }
-      if (cred.uid !== process.getuid!()) {
-        agent.logger(`term-env: refused a connection from uid ${cred.uid}`);
         c.destroy();
         return;
       }
@@ -261,7 +246,7 @@ export function serveTermEnv(
         }
       })();
     },
-    { signal: o.signal, logger: agent.logger, everyMs: o.everyMs, listening: () => store.markReady(sockPath) },
+    { signal: o.signal, logger: agent.logger, everyMs: o.everyMs, listening: () => store.markReady(sockPath), peerCred: o.peerCred },
   ).finally(() => store.markNotReady());
 }
 

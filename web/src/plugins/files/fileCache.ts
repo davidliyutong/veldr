@@ -15,8 +15,6 @@ export interface CachedFile {
 
 export const MAX_CACHED_FILES = 64;
 export const MAX_CACHED_BYTES = 32 << 20;
-/** How long a cached file is trusted before a silent background stat revalidation. */
-export const REVALIDATE_MS = 1500;
 
 interface Entry extends CachedFile {
   bytes: number;

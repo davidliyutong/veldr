@@ -33,16 +33,14 @@ import {
   type PairingOffer,
 } from '#shared/proto/pairing/offer.ts';
 import type { HubIdentity } from '../devices/identity.ts';
-import { Fail, forbidden } from '../fail.ts';
+import { Fail } from '../fail.ts';
 import { hubName } from '../hublink/hubname.ts';
 import type { OfferEndpoints } from '../hublink/remote-types.ts';
 import { jsonBody, type Http } from '../http/app.ts';
-import type { Ctx } from '../http/env.ts';
 import type { Machines } from '../machines/manager.ts';
 import type { Pages } from '../pages.ts';
 import {
   ANY,
-  atLeast,
   DEVICE_CLASSES,
   isResourceKind,
   LEVELS,
@@ -52,6 +50,7 @@ import {
   PAIR_CODE_APPROVAL_MS,
   PAIR_CODE_TTL_MS,
   PAIR_REQUEST_TTL_MS,
+  requireAdmin,
   RESOURCE_KINDS,
   type Access,
   type CallerCapabilities,
@@ -159,10 +158,6 @@ const issuePairCodeSchema = z.object({
   user: z.string().min(1).max(128).default(OWNER_USER),
   deviceClass: z.enum(DEVICE_CLASSES),
 });
-
-function requireAdmin(c: Ctx): void {
-  if (!atLeast(c.var.hubLevel, 'admin')) throw forbidden();
-}
 
 /** The capabilities as their caller may read them: of the machines it holds
  * a level on (the machines it may know of, as GET /api/machines lists them),

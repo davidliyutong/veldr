@@ -14,7 +14,9 @@ import {
   type QuicStdioFrame,
 } from '#shared/proto/quicmux.ts';
 import { Session as Yamux } from '#shared/proto/yamux.ts';
-import { localSpec, sleep, sshSpec, TEST_INFO, waitFor, type FakeAgent, type FakeAgentOptions } from '../testing.ts';
+import { localSpec, sshSpec, TEST_INFO, waitFor, type FakeAgent, type FakeAgentOptions } from '../testing.ts';
+
+const flush = () => new Promise<void>((r) => setTimeout(r, 0));
 import { Machine, type Dialer, type StreamHandler } from './machine.ts';
 import type { State } from './spec.ts';
 import { closeStream, Session } from './transport/session.ts';
@@ -299,7 +301,7 @@ describe('Machine transport state & hitless upgradeSession', () => {
       publish: (st) => void states.push(st),
       streams: () => handler,
       localSupported: true,
-      timing: { drainGraceMs: 80, sessionRetryMs: 15, backoffMinMs: 15 },
+      timing: { drainGraceMs: 20, sessionRetryMs: 15, backoffMinMs: 15 },
     });
 
     // Rejects upgrade before machine is ready
@@ -356,7 +358,8 @@ describe('Machine transport state & hitless upgradeSession', () => {
 
     // Wait for drainGraceMs to close the old Yamux session -> machine stays ready on QUIC!
     await yamuxAgents[0]!.session.done();
-    await sleep(40);
+    await flush();
+    await flush();
     expect(m.ready).toBe(true);
     expect(m.state().transport).toBe('quic');
     expect(m.live()).toBe(quicAgent.session);
@@ -413,7 +416,8 @@ describe('Machine transport state & hitless upgradeSession', () => {
     // Kill the old Yamux connection immediately before drainGraceMs expires
     firstAgent.kill();
     await firstAgent.session.done();
-    await sleep(50);
+    await flush();
+    await flush();
 
     // Old lost callback stayed suppressed, no reconnect occurred, machine still ready on QUIC
     expect(oldLost).toBe(0);

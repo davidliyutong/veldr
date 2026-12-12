@@ -41,7 +41,7 @@ export interface SessionDriver {
   search(r: Resolver, s: Search, id: string, o: SessionSearchOptions): Promise<void>;
   /** Optional separate transcript file locator when the session's metadata store
    * differs from its JSONL transcript (Antigravity: conversations/<id>.db vs
-   * brain/<id>/.system_generated/logs/transcript.jsonl). */
+   * brain/<id>/.system_generated/logs/transcript_full.jsonl or transcript.jsonl). */
   searchTranscript?(r: Resolver, s: Search, id: string): Promise<void>;
   describe(
     r: Resolver,

@@ -19,7 +19,7 @@ import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import type { TerminalLeaf } from '../../term/layout';
 import { isLive, type TerminalRecord } from '../../term/protocol';
-import { Spinner } from '../../ui';
+import { IconButton, Spinner } from '../../ui';
 import type { HeaderActionsComponent } from '../api';
 import { ChatImportService, resolveService, serviceRegistry } from '../platform';
 import { usePluginOn } from '../registry';
@@ -58,20 +58,19 @@ export const ContinueInChat: HeaderActionsComponent = ({ m, terminal, leaf }) =>
   const label = liveTarget ? t('agents.switchToChat.label') : t('agents.continueInChat');
   const title = liveTarget ? t('agents.switchToChat.title', { agent: agentName }) : t('agents.continueInChat.title', { agent: agentName });
   return (
-    <button
-      type="button"
-      data-agents-continue=""
-      aria-label={label}
-      title={title}
-      disabled={busy}
+    <IconButton
+      icon={busy ? <Spinner /> : MessagesSquare}
+      label={label}
+      tooltip={title}
+      busy={busy}
+      disabledReason={busy ? 'running' : undefined}
       tabIndex={-1}
-      onClick={() => {
+      data-agents-continue=""
+      onPress={() => {
         setBusy(true);
         const run = liveTarget ? switchActiveCliToChat(m, terminal, liveTarget) : continueInChat(m, terminal, target);
         void run.finally(() => setBusy(false));
       }}
-    >
-      {busy ? <Spinner /> : <MessagesSquare aria-hidden />}
-    </button>
+    />
   );
 };

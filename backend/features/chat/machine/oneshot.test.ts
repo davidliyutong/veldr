@@ -4,11 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discard } from '#shared/lib/log.ts';
 import { chatSpec } from '#shared/agents/kinds.ts';
-import { compareVersions, createBunSubscriptionRunner, DEFAULT_SUBSCRIPTION_GATE, parseCliVersion } from '#hosts/bun/ai-subscriptions.ts';
+import { waitFor } from '#kernel/testing.ts';
+import { compareVersions, DEFAULT_SUBSCRIPTION_GATE, parseCliVersion } from '#features/ai/providers/subscription-runner.ts';
+import { createBunSubscriptionRunner } from '#hosts/bun/ai-subscriptions.ts';
 import { AgentProcesses } from './agentproc.ts';
 import { runAcpOneshot } from './acp/oneshot.ts';
 import { listClaudeModels, runClaudeOneshot } from './claude/oneshot.ts';
 import { listCodexModels, runCodexOneshot } from './codex/oneshot.ts';
+import { createChatOneshotRuntime } from './oneshot-runtime.ts';
+import { fakeSdk } from './sdktesting.ts';
 
 function writeScript(dir: string, name: string, body: string): string {
   const p = join(dir, name);
@@ -276,23 +280,30 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
       expect(readdirSync(scratchRoot)).toEqual([]);
 
       // Early abort during initialize must not leave unhandled rejection or leaked scratch dir.
-      const fakeHang = writeScript(dir, 'fake-codex-hang.ts', `process.stdin.resume();`);
+      const hangStarted = join(dir, 'hang-started');
+      const fakeHang = writeScript(
+        dir,
+        'fake-codex-hang.ts',
+        `import { writeFileSync } from 'node:fs';
+         process.stdin.once('data', () => writeFileSync(${JSON.stringify(hangStarted)}, '1'));
+         process.stdin.resume();`,
+      );
       const ac = new AbortController();
-      setTimeout(() => ac.abort(new Error('early-abort')), 30);
-      await expect(
-        runCodexOneshot({
-          argv: [process.execPath, 'run', fakeHang],
-          spec: chatSpec('codex')!,
-          userEnv: codexUserEnv,
-          procs,
-          client: { name: 'test', version: '0.0.0' },
-          system: 's',
-          user: 'u',
-          scratchRoot,
-          logger: discard,
-          signal: ac.signal,
-        }),
-      ).rejects.toThrow();
+      const abortRun = runCodexOneshot({
+        argv: [process.execPath, 'run', fakeHang],
+        spec: chatSpec('codex')!,
+        userEnv: codexUserEnv,
+        procs,
+        client: { name: 'test', version: '0.0.0' },
+        system: 's',
+        user: 'u',
+        scratchRoot,
+        logger: discard,
+        signal: ac.signal,
+      });
+      await waitFor('fakeHang received initialize', () => existsSync(hangStarted));
+      ac.abort(new Error('early-abort'));
+      await expect(abortRun).rejects.toThrow();
       expect(readdirSync(scratchRoot)).toEqual([]);
 
       // Spawn failure cleans up scratchDir.
@@ -712,6 +723,43 @@ describe.skipIf(process.platform === 'win32')('One-shot subscription runners & i
     } finally {
       rmSync(scratchRoot, { recursive: true, force: true });
       rmSync(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  test('createChatOneshotRuntime wraps seed tarball receive failure in Fail(sdk_missing, 503) with detail', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ai-oneshot-seed-'));
+    const baseDir = join(dir, 'base');
+    const seedDir = join(dir, 'seed');
+    mkdirSync(baseDir, { recursive: true });
+    mkdirSync(seedDir, { recursive: true });
+    try {
+      const f = await fakeSdk(dir, { version: '9.2.0', entry: 'export const query = () => {};\n' });
+      // Write a seed tarball matching pin.integrity, but pin expects a different entrySha256 so sdkStore.receive fails.
+      writeFileSync(join(seedDir, f.pin.file), f.bytes);
+      const badEntryPin = { ...f.pin, entrySha256: '0'.repeat(64) };
+      const rt = createChatOneshotRuntime({
+        baseDir,
+        logger: discard,
+        seedDirs: [seedDir],
+        offline: true,
+        resolveClaudeSdk: () => badEntryPin,
+      });
+      await expect(
+        rt.claude.listModels({
+          argv: [process.execPath],
+          spec: chatSpec('claude')!,
+          userEnv: { PATH: process.env.PATH ?? '/usr/bin' },
+          scratchRoot: join(dir, 'scratch'),
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toMatchObject({
+        code: 'sdk_missing',
+        status: 503,
+        message: 'claude SDK provisioning failed',
+        detail: expect.stringContaining('is not the pinned one'),
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

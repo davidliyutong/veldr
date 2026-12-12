@@ -194,9 +194,9 @@ describe('P0 render-count isolation', () => {
     expect(host.querySelectorAll('.pane')).toHaveLength(2);
     expect(host.querySelectorAll('.tab[role="tab"]')).toHaveLength(2);
 
-    // Spy on Workspace body (selectedWorkspace) and TabItem body (tabLabel) alongside per-pane Profilers.
+    // Spy on Workspace body (selectedWorkspace) and the tab labels (tabCaption) alongside per-pane Profilers.
     const wsRenderSpy = vi.spyOn(L, 'selectedWorkspace');
-    const tabLabelSpy = vi.spyOn(actionsMod, 'tabLabel');
+    const tabLabelSpy = vi.spyOn(actionsMod, 'tabCaption');
     counters.clear();
     wsRenderSpy.mockClear();
     tabLabelSpy.mockClear();
@@ -325,9 +325,14 @@ describe('P1 stability & high-frequency isolation', () => {
     await act(async () => {
       root.render(createElement(Markdown, { text: base }));
     });
-    await vi.waitFor(() => {
-      expect(host.querySelector('.md-code')).not.toBeNull();
-    });
+    // The code block's renderer loads lazily: wait a tick at a time inside
+    // act, so the suspended resource resolves where React expects it.
+    for (let i = 0; i < 120 && !host.querySelector('.md-code'); i++) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    }
+    expect(host.querySelector('.md-code')).not.toBeNull();
     const codeBoxBefore = host.querySelector('.md-code');
 
     for (let i = 0; i < 5; i++) {
@@ -482,9 +487,10 @@ describe('P4 React Compiler pilot (SearchPanel)', () => {
       await act(async () => {
         setSearch({ cursor: 'f:src/beta.ts' });
       });
-      expect(countOf('treerow:src/alpha.ts')).toBe(1);
-      expect(countOf('treerow:src/beta.ts')).toBe(1);
-      expect(countOf('treerow:src/gamma.ts')).toBe(0);
+      // (A file's row is counted by its label: its path is its tooltip's.)
+      expect(countOf('treerow:alpha.ts')).toBe(1);
+      expect(countOf('treerow:beta.ts')).toBe(1);
+      expect(countOf('treerow:gamma.ts')).toBe(0);
       const totalCursorRenders = Array.from(counters.entries())
         .filter(([k]) => k.startsWith('treerow:'))
         .reduce((sum, [, n]) => sum + n, 0);

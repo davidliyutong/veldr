@@ -4,23 +4,82 @@
 // type there. What comes from a machine is not trusted to have these
 // shapes: readers check the type of every member they keep and pass over
 // members and values this version does not know.
-import type { ChatError, ChatEvent, ContentBlock, Cost, Question } from '../../conversation/model';
-import { ClientCode } from '../../lib/api';
+import {
+  CATEGORY_MODE,
+  CATEGORY_MODEL,
+  CATEGORY_THOUGHT_LEVEL,
+  DELIVERIES,
+  MAX_IMAGE,
+  MAX_PROMPT,
+  MODES,
+  OPTION_ALLOW_ONCE,
+  OPTION_ALLOW_SESSION,
+  OPTION_REJECT_ONCE,
+  PLAN_OPTION_PREFIX,
+  TASK_KINDS,
+  TASK_STATUSES,
+  type BackgroundTask,
+  type Capabilities,
+  type ChatError,
+  type ChatEvent,
+  type ConfigOption,
+  type ConfigValue,
+  type Cost,
+  type Delivery,
+  type Limit,
+  type Question,
+  type SlashCommand,
+  type TaskKind,
+  type TaskStatus,
+} from '../../conversation/model/types';
+import { COMMAND_OPS, type Command, type CommandOp } from '../../conversation/chatProtocol';
+import { ClientCode } from '../../lib/clientCode';
 
-export type { ChatError, Question };
+// What a session of the chat host carries is the conversation's own
+// (conversation/model/types.ts): the view, the terminal preview and the
+// Mobile PWA read it without this plugin.
+export {
+  CATEGORY_MODE,
+  CATEGORY_MODEL,
+  CATEGORY_THOUGHT_LEVEL,
+  DELIVERIES,
+  MAX_IMAGE,
+  MAX_PROMPT,
+  MODES,
+  OPTION_ALLOW_ONCE,
+  OPTION_ALLOW_SESSION,
+  OPTION_REJECT_ONCE,
+  PLAN_OPTION_PREFIX,
+  TASK_KINDS,
+  TASK_STATUSES,
+};
+export type {
+  BackgroundTask,
+  Capabilities,
+  ChatError,
+  ConfigOption,
+  ConfigValue,
+  Delivery,
+  Limit,
+  Question,
+  SlashCommand,
+  TaskKind,
+  TaskStatus,
+};
 /** An event of a chat (chatproto.Event). */
 export type Event = ChatEvent;
 
 /** The chat host's protocol version (chatproto.Proto). */
 export const PROTO = 2;
-/** The most content a prompt carries: the JSON of its blocks, in bytes. */
-export const MAX_PROMPT = 8 << 20;
-/** The most bytes of an image of a prompt, decoded. */
-export const MAX_IMAGE = 5 << 20;
 /** The most bytes of an agent's standard error an error carries (its
  * end, ChatError.stderr): never stored, sent only live, and left out for a
  * read-only page (chatproto.MaxStderr). */
 export const MAX_STDERR = 2 << 10;
+
+/** A permission mode (chatproto.Modes; the setting chat.permissionMode). */
+export type Mode = (typeof MODES)[number];
+/** A plan's approval that goes on in mode. */
+export const planOption = (mode: Mode): string => PLAN_OPTION_PREFIX + mode;
 
 /** The states of a chat (chatproto.State*). */
 export const CHAT_STATES = ['starting', 'idle', 'working', 'waiting', 'sleeping', 'failed', 'closed'] as const;
@@ -35,58 +94,6 @@ export const STATE_DELETED = 'deleted';
 export const CHAT_STATUSES = ['working', 'blocked', 'done', 'idle'] as const;
 export type ChatStatus = (typeof CHAT_STATUSES)[number];
 
-/** The permission modes (chatproto.Modes; the setting chat.permissionMode). */
-export const MODES = ['default', 'acceptEdits', 'plan', 'full'] as const;
-export type Mode = (typeof MODES)[number];
-
-/** The categories of a configuration option the UI knows; others are the
- * agents' own. */
-export const CATEGORY_MODE = 'mode';
-export const CATEGORY_MODEL = 'model';
-export const CATEGORY_THOUGHT_LEVEL = 'thought_level';
-
-/** A value of a configuration option. */
-export interface ConfigValue {
-  value: string;
-  name: string;
-  description?: string;
-  /** Choosing it gives the agent full access (the mode full or the
-   * agent's own equivalent, as Kimi's yolo): a read-only page may not, and
-   * the chat host refuses it (not_allowed) while the machine's setting
-   * chat.allowFullAccess (HostSettings.allowFull) is off. */
-  full?: boolean;
-}
-
-/** A session configuration option (chatproto.ConfigOption), as ACP's: the
- * model, the effort (thought_level), the mode and the agents' own. */
-export interface ConfigOption {
-  id: string;
-  name: string;
-  description?: string;
-  category?: string;
-  type: 'select';
-  currentValue: string;
-  options: ConfigValue[];
-}
-
-/** A slash command the agent takes ("/<name> ..."). */
-export interface SlashCommand {
-  name: string;
-  description?: string;
-  argumentHint?: string;
-}
-
-/** A rate limit window of the agent's subscription. */
-export interface Limit {
-  id: string;
-  label?: string;
-  /** 0 to 100. */
-  usedPercent: number;
-  /** Seconds since the epoch. */
-  resetsAt?: number;
-  windowMinutes?: number;
-}
-
 /** A session's context window and cost (chatproto.Usage). */
 export interface ChatUsage {
   used: number;
@@ -98,18 +105,6 @@ export interface ChatUsage {
   limits?: Limit[];
 }
 
-/** How a prompt sent while a turn runs is delivered (chatproto.Delivery). */
-export const DELIVERIES = ['queue', 'steer', 'interrupt'] as const;
-export type Delivery = (typeof DELIVERIES)[number];
-
-/** The kind of a running or recent background task (chatproto.TaskKind). */
-export const TASK_KINDS = ['shell', 'subagent', 'monitor', 'workflow', 'other'] as const;
-export type TaskKind = (typeof TASK_KINDS)[number];
-
-/** The lifecycle state of a background task (chatproto.TaskStatus). */
-export const TASK_STATUSES = ['running', 'pending', 'completed', 'failed', 'stopped'] as const;
-export type TaskStatus = (typeof TASK_STATUSES)[number];
-
 /** A model offered by an agent kind (chatproto.ModelOption; Op.Models). */
 export interface ModelOption {
   value: string;
@@ -118,47 +113,6 @@ export interface ModelOption {
   efforts?: string[];
   defaultEffort?: string;
   images?: boolean;
-}
-
-/** A background task or subagent tracked by a live chat session (chatproto.BackgroundTask). */
-export interface BackgroundTask {
-  id: string;
-  kind: TaskKind;
-  status: TaskStatus;
-  description: string;
-  command?: string;
-  agentType?: string;
-  toolCallId?: string;
-  parentTaskId?: string;
-  pid?: number;
-  backgrounded?: boolean;
-  stoppable?: boolean;
-  startedAt?: string;
-  tokens?: number;
-  toolUses?: number;
-  durationMs?: number;
-}
-
-/** What a chat's agent can do. */
-export interface Capabilities {
-  images: boolean;
-  compact: boolean;
-  queue: boolean;
-  plan: boolean;
-  questions: boolean;
-  effort: boolean;
-  model: boolean;
-  cancelQueued: boolean;
-  /** Mid-turn steering via Delivery.Steer (prompt / steer_queued). */
-  steer?: boolean;
-  /** Terminate individual running background tasks/subagents (stop_task). */
-  stopTask?: boolean;
-  /** Native session fork (Op.Fork; host falls back to context-seeded fork when false). */
-  fork?: boolean;
-  /** Truncate/rewind conversation history to an earlier user turn (rewind). */
-  rewind?: boolean;
-  /** Restore file edits/checkpoints on rewind (Claude with checkpointing). */
-  rewindFiles?: boolean;
 }
 
 /** A chat as the host knows it (chatproto.Chat). */
@@ -341,68 +295,7 @@ export interface Options {
   models?: string[];
 }
 
-/** The operations of a command (chatproto.Op*), each answered by an ack. */
-export const COMMAND_OPS = [
-  'prompt',
-  'cancel',
-  'permission',
-  'answer',
-  'set_config',
-  'cancel_queued',
-  'steer_queued',
-  'compact',
-  'rename',
-  'handoff',
-  'stop_task',
-  'rewind',
-] as const;
-export type CommandOp = (typeof COMMAND_OPS)[number];
-
-/** A command for an attached chat (chatproto.Command). The hub sets its
- * id; the page names the command in ClientMessage.id. */
-export interface Command {
-  op: CommandOp;
-  id?: string;
-  /** prompt, rewind: ACP content blocks (text, image, resource_link). */
-  content?: ContentBlock[];
-  /** prompt, rewind: the page's id of the message, given back in its user or
-   * queued event. */
-  clientId?: string;
-  /** prompt, steer_queued: how to deliver while a turn runs. */
-  delivery?: Delivery;
-  /** permission, answer: the request answered. */
-  request?: string;
-  /** permission: the optionId chosen. */
-  option?: string;
-  /** answer: by question id. */
-  answers?: Record<string, string[]>;
-  /** permission without an option; a question skipped. */
-  cancelled?: boolean;
-  /** set_config */
-  config?: string;
-  value?: string;
-  /** cancel_queued, steer_queued */
-  message?: string;
-  /** rename */
-  title?: string;
-  /** stop_task: BackgroundTask.id to terminate. */
-  task?: string;
-  /** rewind: target EventType.User seq to rewind to. */
-  seq?: number;
-  /** rewind: restore file checkpoints (when capabilities.rewindFiles). */
-  restoreFiles?: boolean;
-  /** compact: optional compaction guidance instructions. */
-  instructions?: string;
-}
-
-/** The permission options the host shows for an agent without its own
- * (chatadapter.Option*). A plan's approval offers planOption(mode) for
- * the modes to go on in, and OPTION_REJECT_ONCE to keep planning. */
-export const OPTION_ALLOW_ONCE = 'allow_once';
-export const OPTION_ALLOW_SESSION = 'allow_session';
-export const OPTION_REJECT_ONCE = 'reject_once';
-export const PLAN_OPTION_PREFIX = 'plan:';
-export const planOption = (mode: Mode): string => PLAN_OPTION_PREFIX + mode;
+export { COMMAND_OPS, type Command, type CommandOp };
 
 /** Whether s is a chat id as the host makes them (chatproto.ValidChatID):
  * "c" and 16 lower-case hexadecimal digits. */

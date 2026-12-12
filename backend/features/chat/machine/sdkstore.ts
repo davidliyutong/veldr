@@ -9,11 +9,116 @@
 // the chat host and a hub's look both count as a use), and what an
 // interrupted install left goes after a day. Everything goes through
 // #machine/artifacts.ts: no file or program holds the node's thread.
-import { mkdir, rename, rm, stat, utimes } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { chmod, lstat, mkdir, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { posix } from 'node:path';
+import { isSafeFilename, isValidSemver, isValidSha256, isValidSha512Sri } from '#shared/artifacts/manifest.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { digestOf, download, prune, receive, staged, unpack, type ArtifactRoot, type Staged } from '#machine/artifacts.ts';
 import { CLAUDE_SDK, MAX_SDK_TARBALL, MAX_SDK_UNPACKED, SDK_DIR, integrityRefusal, sdkDir, type NpmTarball } from '../claudesdk.ts';
+
+/** File in `<base>` naming the active overridden Claude SDK pin (outside `SDK_DIR` so prune() never removes it). */
+export const ACTIVE_SDK_PIN_FILE = 'claude-agent-sdk.pin.json';
+
+/** Matches valid npm package names (matching #shared/artifacts/manifest.ts). */
+const NPM_PKG_RE = /^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]{1,128}$/;
+
+/** Validates and normalizes a wire/stored SDK pin into a frozen NpmTarball, or undefined when invalid. */
+export function normalizeSdkPin(raw: unknown): NpmTarball | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.version !== 'string' ||
+    !isValidSemver(r.version) ||
+    typeof r.file !== 'string' ||
+    !isSafeFilename(r.file) ||
+    typeof r.integrity !== 'string' ||
+    !isValidSha512Sri(r.integrity) ||
+    typeof r.entry !== 'string' ||
+    !isSafeFilename(r.entry) ||
+    typeof r.entrySha256 !== 'string' ||
+    !isValidSha256(r.entrySha256)
+  ) {
+    return undefined;
+  }
+  let name = CLAUDE_SDK.name;
+  if (r.name !== undefined) {
+    if (typeof r.name !== 'string' || r.name.length === 0 || r.name.length > 128 || !NPM_PKG_RE.test(r.name) || r.name.includes('..')) {
+      return undefined;
+    }
+    name = r.name;
+  }
+  let files: readonly string[] = CLAUDE_SDK.files;
+  if (r.files !== undefined) {
+    if (
+      !Array.isArray(r.files) ||
+      r.files.length === 0 ||
+      r.files.length > 32 ||
+      !r.files.every((f): f is string => typeof f === 'string' && isSafeFilename(f))
+    ) {
+      return undefined;
+    }
+    files = Object.freeze([...r.files]);
+  }
+  return Object.freeze({
+    name,
+    version: r.version,
+    file: r.file,
+    integrity: r.integrity,
+    entry: r.entry,
+    entrySha256: r.entrySha256,
+    files,
+  });
+}
+
+export function sameSdkPin(a: NpmTarball, b: NpmTarball): boolean {
+  return (
+    a.name === b.name &&
+    a.version === b.version &&
+    a.file === b.file &&
+    a.integrity === b.integrity &&
+    a.entry === b.entry &&
+    a.entrySha256 === b.entrySha256 &&
+    a.files.length === b.files.length &&
+    a.files.every((f, i) => f === b.files[i])
+  );
+}
+
+/** Canonical cache/map key incorporating every field of an NpmTarball pin. */
+export function sdkPinKey(pin: NpmTarball): string {
+  return JSON.stringify([pin.name, pin.version, pin.file, pin.integrity, pin.entry, pin.entrySha256, pin.files]);
+}
+
+/** Records the active overridden SDK pin in `<base>` (or removes it when reverting to `defaultPin`). */
+export async function writeActiveSdkPin(base: string, pin: NpmTarball, defaultPin: NpmTarball = CLAUDE_SDK): Promise<void> {
+  const dst = posix.join(base, ACTIVE_SDK_PIN_FILE);
+  if (sameSdkPin(pin, defaultPin)) {
+    await rm(dst, { force: true }).catch(() => {});
+    return;
+  }
+  await mkdir(base, { recursive: true, mode: 0o700 });
+  const tmp = `${dst}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify(pin) + '\n', { mode: 0o600, flag: 'wx' });
+    if (process.platform !== 'win32') await chmod(tmp, 0o600).catch(() => {});
+    await rename(tmp, dst);
+  } catch (e) {
+    await rm(tmp, { force: true }).catch(() => {});
+    throw e;
+  }
+}
+
+/** Reads the active overridden SDK pin from `<base>` if present and valid; else undefined. */
+export async function readActiveSdkPin(base: string): Promise<NpmTarball | undefined> {
+  const p = posix.join(base, ACTIVE_SDK_PIN_FILE);
+  try {
+    const st = await lstat(p);
+    if (!st.isFile() || st.size > 16 << 10) return undefined;
+    return normalizeSdkPin(JSON.parse(await readFile(p, 'utf8')));
+  } catch {
+    return undefined;
+  }
+}
 
 const DAY = 24 * 60 * 60_000;
 /** A version of the SDK unused this long goes. */
@@ -42,6 +147,11 @@ export async function entryOk(dir: string, t: NpmTarball): Promise<boolean> {
   }
 }
 
+/** Shared per-(base, version) install lock across SdkStore instances so
+ * concurrent installs with different digests for the same version serialize
+ * instead of racing on rename(this.dir, old). Cleaned up when idle. */
+const versionLocks = new Map<string, Promise<void>>();
+
 /** The SDK's versions in a machine's data directory. */
 export class SdkStore {
   readonly pin: NpmTarball;
@@ -50,8 +160,7 @@ export class SdkStore {
   readonly dir: string;
   private readonly logger: Logger;
   private readonly downloadMs: number;
-  /** One install at a time: two hubs that ask at once install it once. */
-  private lock: Promise<unknown> = Promise.resolve();
+  private readonly lockKey: string;
 
   constructor(o: SdkStoreOptions) {
     this.pin = o.pin ?? CLAUDE_SDK;
@@ -59,11 +168,20 @@ export class SdkStore {
     this.dir = sdkDir(o.base, this.pin);
     this.logger = o.logger;
     this.downloadMs = o.downloadMs ?? 5 * 60_000;
+    this.lockKey = `${posix.normalize(o.base)}\0${this.pin.version}`;
   }
 
   private locked<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.lock.then(fn);
-    this.lock = run.catch(() => {});
+    const prev = versionLocks.get(this.lockKey) ?? Promise.resolve();
+    const run = prev.then(fn);
+    const tail = run.then(
+      () => {},
+      () => {},
+    );
+    versionLocks.set(this.lockKey, tail);
+    void tail.then(() => {
+      if (versionLocks.get(this.lockKey) === tail) versionLocks.delete(this.lockKey);
+    });
     return run;
   }
 
@@ -111,7 +229,7 @@ export class SdkStore {
     const tmp = staged(this.root, 'install');
     await mkdir(tmp, { mode: 0o755 });
     try {
-      const keep = new Set(this.pin.files);
+      const keep = new Set([...this.pin.files, this.pin.entry]);
       await unpack(s.file, tmp, MAX_SDK_UNPACKED, (rel) => keep.has(rel));
       if (!(await entryOk(tmp, this.pin))) throw new Error(`${this.pin.file}: its ${this.pin.entry} is not the pinned one`);
       await utimes(tmp, now, now);

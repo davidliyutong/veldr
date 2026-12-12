@@ -3,9 +3,11 @@
 // keyboard) and a second one of pages swiped through, with their indicator.
 // A key keeps the terminal's keyboard open (a press does not take the
 // focus); a modifier shows whether it is held once or locked; an arrow held
-// repeats.
+// repeats. A key drawn as an icon that a hold does not repeat (paste, close
+// the keyboard) says its name in the kit's hint (a long press).
 import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from 'react';
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ClipboardPaste, KeyboardOff } from 'lucide-react';
+import { Tooltip } from '../../../web/src/ui/Tooltip.tsx';
 import { APP_SLUG } from '../brand.ts';
 import { t } from '../i18n/index.ts';
 import { FIXED_ROW, PAGES, type BarIcon, type BarKey, type BarSendKey } from '../terminal/keybar.ts';
@@ -65,9 +67,11 @@ function Key({ k, mods, onKey, onAction, disabled }: { readonly k: BarKey } & Ke
   }
   if (k.kind === 'action') {
     return (
-      <button {...common} aria-label={name} title={name} onPointerDown={keepFocus} onClick={() => onAction(k.action)}>
-        {content}
-      </button>
+      <Tooltip content={name}>
+        <button {...common} aria-label={name} onPointerDown={keepFocus} onClick={() => onAction(k.action)}>
+          {content}
+        </button>
+      </Tooltip>
     );
   }
   if (k.repeat) {

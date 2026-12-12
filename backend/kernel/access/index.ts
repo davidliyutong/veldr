@@ -16,8 +16,8 @@
 import { randomBytes } from 'node:crypto';
 import { PairingErrorCode } from '#shared/proto/hublink/pairing.ts';
 import type { Who } from '../audit.ts';
-import { Fail } from '../fail.ts';
-import type { Client } from '../http/env.ts';
+import { Fail, forbidden } from '../fail.ts';
+import type { Client, Ctx } from '../http/env.ts';
 import { PairCodes, type ClaimPairCodeInput, type IssuePairCodeInput } from './paircodes.ts';
 import { AccessStore } from './store.ts';
 import {
@@ -84,6 +84,11 @@ export {
   type IssuePairCodeInput,
   type PairCodeOutcome,
 } from './paircodes.ts';
+
+/** Refuses callers below the hub's admin level. */
+export function requireAdmin(c: Ctx): void {
+  if (!atLeast(c.var.hubLevel, 'admin')) throw forbidden();
+}
 
 export interface AccessOptions {
   store?: AccessStore;

@@ -244,10 +244,10 @@ export class BrowserHost {
 
     const show = rect !== null && rect.width > 0 && rect.height > 0;
     if (!show) {
-      if (entry.view && !entry.view.webContents.isDestroyed()) {
-        entry.view.setVisible(false);
-      }
       if (entry.visible) {
+        if (entry.view && !entry.view.webContents.isDestroyed()) {
+          entry.view.setVisible(false);
+        }
         entry.visible = false;
         entry.hiddenAt = this.now();
         this.scheduler.sweep();
@@ -268,14 +268,24 @@ export class BrowserHost {
 
     const view = entry.view;
     const wasFrozen = entry.state === 'frozen';
+    const wasVisible = entry.visible;
     entry.visible = true;
     entry.hiddenAt = undefined;
     entry.lastShownAt = this.now();
     const scaled = scaleBounds(rect, win.getScaleFactor());
-    view.setBounds(scaled);
+    if (
+      !entry.lastBounds ||
+      entry.lastBounds.x !== scaled.x ||
+      entry.lastBounds.y !== scaled.y ||
+      entry.lastBounds.width !== scaled.width ||
+      entry.lastBounds.height !== scaled.height
+    ) {
+      entry.lastBounds = scaled;
+      view.setBounds(scaled);
+    }
     if (wasFrozen) {
       void this.showAfterUnfreeze(entry, view);
-    } else {
+    } else if (!wasVisible) {
       view.setVisible(true);
     }
     this.scheduler.sweep();
@@ -405,6 +415,7 @@ export class BrowserHost {
     this.registry.delete(regKey(oldWindowId, viewId));
     entry.windowId = targetWindowId;
     entry.visible = false;
+    entry.lastBounds = undefined;
     entry.hiddenAt = entry.state === 'loaded' || entry.state === 'frozen' ? this.now() : undefined;
     this.registry.set(regKey(targetWindowId, viewId), entry);
     pushNavState(this.deps, entry);
@@ -447,6 +458,15 @@ export class BrowserHost {
   /** Runs a lifecycle sweep now (exposed for deterministic unit testing). */
   sweepLifecycle() {
     return this.scheduler.sweep();
+  }
+
+  /** Updates the solid theme background color on all live WebContentsViews. */
+  applyBackgroundColor(color: string): void {
+    for (const entry of this.byViewId.values()) {
+      if (entry.view && !entry.view.webContents.isDestroyed()) {
+        entry.view.setBackgroundColor?.(color);
+      }
+    }
   }
 
   /** Lists every browser view tracked by this host across all windows. */
@@ -611,6 +631,7 @@ export class BrowserHost {
       ...(popup?.openerWebPreferences !== undefined ? { openerWebPreferences: popup.openerWebPreferences } : {}),
     });
     entry.view = view;
+    entry.lastBounds = undefined;
     entry.state = 'loaded';
     entry.tearingDown = false;
     this.byWebContents.set(view.webContents, entry);
@@ -675,6 +696,7 @@ export class BrowserHost {
     entry.tearingDown = true;
     const view = entry.view;
     entry.view = undefined;
+    entry.lastBounds = undefined;
     entry.state = 'unloaded';
     entry.visible = false;
     entry.loading = false;

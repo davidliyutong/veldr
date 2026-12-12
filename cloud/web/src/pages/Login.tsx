@@ -3,8 +3,10 @@ import { Navigate, useNavigate, useSearchParams } from 'react-router';
 import { LogIn, ShieldCheck } from 'lucide-react';
 import { api, ApiError } from '../api/index.ts';
 import { APP_NAME } from '../brand.ts';
-import { CenteredLayout } from '../components/CenteredLayout.tsx';
-import { Banner, PasswordInput } from '../components/Ui.tsx';
+import { ErrorState } from '../../../../web/src/ui/States.tsx';
+import { ActionButton, Field, PasswordInput, TextInput } from '../components/fields.tsx';
+import { CenteredLayout } from '../components/Shell.tsx';
+import { HOME } from '../components/nav.ts';
 import { useI18n } from '../i18n/index.tsx';
 import { digitsOnly } from '../lib/format.ts';
 import { useSession } from '../lib/session.tsx';
@@ -17,7 +19,7 @@ export interface RedirectTarget {
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
 
 export function resolveSafeRedirect(raw: string | null): RedirectTarget {
-  const fallback: RedirectTarget = { kind: 'internal', target: '/settings' };
+  const fallback: RedirectTarget = { kind: 'internal', target: HOME };
   if (!raw) return fallback;
   const trimmed = raw.trim();
   if (trimmed.startsWith('/') && !trimmed.startsWith('//') && !trimmed.startsWith('/\\')) {
@@ -131,18 +133,14 @@ export function LoginPage() {
 
   if (mfaStep) {
     return (
-      <CenteredLayout icon={<ShieldCheck size={24} />} title={t('login.mfaTitle')} subtitle={t('login.mfaSubtitle')}>
-        <form className="form-stack" onSubmit={handleMfaSubmit}>
-          {errorBannerText && <Banner variant="error" title={errorBannerText} />}
-
-          <div className="field">
-            <label htmlFor="login-mfa-code" className="field-label">
-              {t('login.mfaCode')}
-            </label>
-            <input
+      <CenteredLayout icon={<ShieldCheck aria-hidden />} title={t('login.mfaTitle')} subtitle={t('login.mfaSubtitle')}>
+        <form className="portal-form" onSubmit={handleMfaSubmit} data-form="mfa">
+          {errorBannerText && <ErrorState>{errorBannerText}</ErrorState>}
+          <Field id="login-mfa-code" label={t('login.mfaCode')}>
+            <TextInput
               id="login-mfa-code"
               name="code"
-              className="input code-input"
+              code
               inputMode="numeric"
               autoComplete="one-time-code"
               placeholder="000000"
@@ -158,27 +156,23 @@ export function LoginPage() {
                 }
               }}
             />
-          </div>
-
-          <button type="submit" className="btn btn-primary btn-full btn-lg" disabled={busy}>
-            {busy && <span className="spinner spinner-sm" />}
-            <span>{t('login.verify')}</span>
+          </Field>
+          <ActionButton submit primary busy={busy} className="portal-block-button">
+            {t('login.verify')}
+          </ActionButton>
+          <button
+            type="button"
+            className="ghost portal-block-button"
+            onClick={async () => {
+              await logout();
+              setError(null);
+              setMfaCode('');
+              navigate(rawRedirect ? `/login?redirect=${encodeURIComponent(rawRedirect)}` : '/login', { replace: true });
+            }}
+          >
+            {t('login.useOther')}
           </button>
         </form>
-
-        <button
-          type="button"
-          className="btn btn-ghost btn-full"
-          style={{ marginTop: 10 }}
-          onClick={async () => {
-            await logout();
-            setError(null);
-            setMfaCode('');
-            navigate(rawRedirect ? `/login?redirect=${encodeURIComponent(rawRedirect)}` : '/login', { replace: true });
-          }}
-        >
-          {t('login.useOther')}
-        </button>
       </CenteredLayout>
     );
   }
@@ -188,40 +182,32 @@ export function LoginPage() {
 
   return (
     <CenteredLayout title={t('login.title', { name: brandName })} subtitle={t('login.subtitle')}>
-      <div className="form-stack">
-        {errorBannerText && <Banner variant="error" title={errorBannerText} />}
+      <div className="portal-form">
+        {errorBannerText && <ErrorState>{errorBannerText}</ErrorState>}
 
         {info.oidc_enabled && (
           <>
-            <a href={api.auth.oidcStartUrl(oidcRedirect)} className="btn btn-primary btn-full btn-lg">
-              <LogIn size={16} />
+            <a href={api.auth.oidcStartUrl(oidcRedirect)} className="btn primary portal-block-button" data-sso="">
+              <LogIn aria-hidden />
               <span>{t('login.sso', { label: info.oidc_button_label || 'SSO' })}</span>
             </a>
-            <div className="divider">{t('login.orLocal')}</div>
+            <div className="portal-divider">{t('login.orLocal')}</div>
           </>
         )}
 
-        <form className="form-stack" onSubmit={handleLogin}>
-          <div className="field">
-            <label htmlFor="login-username" className="field-label">
-              {t('login.usernameOrEmail')}
-            </label>
-            <input
+        <form className="portal-form" onSubmit={handleLogin} data-form="login">
+          <Field id="login-username" label={t('login.usernameOrEmail')}>
+            <TextInput
               id="login-username"
               name="username"
-              className="input"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               autoComplete="username"
               autoFocus={!info.oidc_enabled}
               required
             />
-          </div>
-
-          <div className="field">
-            <label htmlFor="login-password" className="field-label">
-              {t('common.password')}
-            </label>
+          </Field>
+          <Field id="login-password" label={t('common.password')}>
             <PasswordInput
               id="login-password"
               name="password"
@@ -230,12 +216,10 @@ export function LoginPage() {
               autoComplete="current-password"
               required
             />
-          </div>
-
-          <button type="submit" className={`btn ${info.oidc_enabled ? 'btn-secondary' : 'btn-primary'} btn-full btn-lg`} disabled={busy}>
-            {busy && <span className="spinner spinner-sm" />}
-            <span>{t('login.submit')}</span>
-          </button>
+          </Field>
+          <ActionButton submit primary={!info.oidc_enabled} busy={busy} className="portal-block-button">
+            {t('login.submit')}
+          </ActionButton>
         </form>
       </div>
     </CenteredLayout>

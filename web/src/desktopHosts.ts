@@ -5,36 +5,32 @@
 // link's Open in VS Code, web links through the browser plugin, machines'
 // images through the media cache, a terminal's context menu and links,
 // programs' clipboard writes by the setting, told in toasts, and the
-// terminals' records, view-only, the settings, opening files and switching
-// an agent to a chat for the preview's curtain. Imported once by the app's
-// entry (main.tsx), before anything is rendered; a test of those views that
-// needs them imports it too.
-import { createElement } from 'react';
+// terminals' records, view-only, the settings and opening files for the
+// preview's curtain (whose switch of an agent to a chat the agents plugin
+// adds). Imported once by the app's entry (main.tsx), before anything is
+// rendered; a test of those views that needs them imports it too.
 import { actions } from './actions';
 import { PaneFindBar } from './components/FindBar';
-import { CodeIcon } from './components/icons';
 import { MachineImage } from './components/MachineImage';
 import { PREVIEW_CYCLE_COMMAND } from './components/terminalPreview/cycle';
 import { setTerminalPreviewHost } from './components/terminalPreview/host';
 import { openMenu } from './contextMenu';
 import { setConversationHost } from './conversation/host';
+import { minimapEnabled } from './conversation/settings';
 import { transcriptContextMenu } from './conversation/transcriptMenu';
 import { useFindTarget } from './findTarget';
-import { t } from './i18n';
 import { isCommandKey } from './keymap';
 import { setMarkdownHost } from './markdown/host';
 import { surfaceMenu } from './menus';
-import { activeChatTarget, switchActiveCliToChat } from './plugins/agents/switchToChat';
-import { minimapEnabled } from './plugins/chat/api';
-import { isPluginOn } from './plugins/registry';
+import { pluginMenuEntries, usePluginOn } from './plugins/registry';
 import { getPrefs } from './prefs';
 import { pointAnchor } from './selectionActions';
 import { useSettings } from './settings';
 import { useStore } from './state/store';
 import { terms, useTerms } from './state/terms';
-import { mediaExt } from './terminal/links';
 import { openLink, openWebLink } from './terminal/openLink';
 import { setVtHost } from './vt/host';
+import { modifierUsed } from './keyHints';
 
 setConversationHost({
   transcriptMenu: transcriptContextMenu,
@@ -45,15 +41,7 @@ setConversationHost({
 
 setMarkdownHost({
   pathMenuEntries: (base, target) =>
-    base?.m && !mediaExt.test(target.path) && isPluginOn('vscode')
-      ? [
-          {
-            label: t('conversation.menu.openInCode'),
-            icon: createElement(CodeIcon),
-            run: () => void actions.openInCode(base.m, target.path, target.line, target.col),
-          },
-        ]
-      : [],
+    base?.m ? pluginMenuEntries({ kind: 'file', m: base.m, path: target.path }, { line: target.line, col: target.col }) : [],
   openWebLink,
   MachineImage,
 });
@@ -78,6 +66,8 @@ setVtHost({
   programClipboard: () => getPrefs().programClipboard,
   toast: (message, action, ttl) => useStore.getState().toast(message, action, ttl),
   dismissToast: (id) => useStore.setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== id) })),
+  // ⌘/Ctrl held over a link is the link's: no key hints.
+  linkShown: modifierUsed,
 });
 
 setTerminalPreviewHost({
@@ -85,15 +75,10 @@ setTerminalPreviewHost({
   record: (m, terminal) => useTerms.getState().machines[m]?.terminals[terminal],
   useViewOnly: () => useStore((s) => s.viewOnly),
   viewOnly: () => useStore.getState().viewOnly,
-  useEnabled: () => useSettings((s) => s.values['plugins.agents.enabled']?.value !== false),
+  useEnabled: () => usePluginOn('agents'),
   useMinimap: () => useSettings((s) => minimapEnabled(s.values)),
   useHome: (m) => useStore((s) => s.machines[m]?.info?.home),
   directory: (m, terminal) => terms.directory(m, terminal),
   openFile: (m, terminal, path, line, col) => void actions.openPath(m, path, { line, col, from: terminal }),
   isCycleKey: (e) => isCommandKey(e, PREVIEW_CYCLE_COMMAND),
-  switchToChat: {
-    useEnabled: () => useSettings((s) => s.values['plugins.chat.enabled']?.value !== false),
-    target: activeChatTarget,
-    run: (m, terminal, target) => switchActiveCliToChat(m, terminal, target as { kind: string; session: string }),
-  },
 });

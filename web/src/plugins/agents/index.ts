@@ -13,10 +13,14 @@
 import { Bot } from 'lucide-react';
 import { actions } from '../../actions';
 import { cyclePreview, hasCurtain, PREVIEW_CYCLE_COMMAND } from '../../components/terminalPreview/cycle';
+import { setTerminalPreviewHost } from '../../components/terminalPreview/host';
+import { t } from '../../i18n';
 import { terms } from '../../state/terms';
 import type { PluginDef } from '../api';
+import { usePluginOn } from '../registry';
 import { ContinueInChat } from './ContinueInChat';
 import { PreviewToggle } from './PreviewToggle';
+import { activeChatTarget, switchActiveCliToChat } from './switchToChat';
 
 /** The focused pane's terminal, when it has a preview curtain. */
 function previewTarget(): { m: string; terminal: string } | undefined {
@@ -30,7 +34,27 @@ export const agentsPlugin: PluginDef = {
   description: 'agents.description',
   icon: Bot,
   domain: 'ai',
-  headerActions: [PreviewToggle, ContinueInChat],
+  // The preview stays longest of a terminal's plugin buttons but the
+  // program windows' (it is how an agent's transcript is read, there while
+  // the agent runs); Continue in Chat, a hand-off made once, folds before
+  // dictation (plugins/api.ts HeaderActionEntry).
+  headerActions: [
+    { id: 'agents.preview', component: PreviewToggle, priority: 45 },
+    { id: 'agents.continue', component: ContinueInChat, priority: 25 },
+  ],
+  // The preview curtain's Switch to Chat, with the chat plugin on.
+  activate(ctx) {
+    setTerminalPreviewHost({
+      switchToChat: {
+        useEnabled: () => usePluginOn('chat'),
+        target: activeChatTarget,
+        run: (m, terminal, target) => switchActiveCliToChat(m, terminal, target as { kind: string; session: string }),
+        label: () => t('agents.switchToChat.label'),
+        title: (agent) => t('agents.switchToChat.title', { agent }),
+      },
+    });
+    ctx.onDeactivate(() => setTerminalPreviewHost({ switchToChat: undefined }));
+  },
   commands: {
     [PREVIEW_CYCLE_COMMAND]: {
       enabled: () => !!previewTarget(),

@@ -1,0 +1,262 @@
+// @vitest-environment jsdom
+//
+// The tab bar (components/Workspace.tsx TabBar): one line by default, its
+// tabs scrolling sideways (the wheel too) and the shown one scrolled into
+// view, or wrapped onto more rows with layout.wrapTabs; New Tab after the tabs and All Tabs at its end, a list of
+// every tab by the name its tab shows (and the empty area's items); the
+// empty area's menu (New Tab, Undo Close, Close All Tabs, which leaves the
+// pinned tabs); and, with several tabs selected together, the selection's
+// bar in the place of what ends it.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+
+vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: () => {} } }));
+// The panes are not what this is about.
+vi.mock('../components/TerminalView', () => ({ TerminalView: () => null }));
+vi.mock('../components/PaneHeader', () => ({ PaneHeader: () => null }));
+
+import '../commands';
+import { resetClosed } from '../closedPanes';
+import { closeMenu, isItem, useMenu, type MenuEntry, type MenuItem } from '../contextMenu';
+import { useDetachedTabs } from '../detachedWindow';
+import { t } from '../i18n';
+import { clearMulti, useMulti } from '../state/multiSelect';
+import { useStore } from '../state/store';
+import { useSettings } from '../settings';
+import type { MachineState } from '../lib/machine';
+import { Workspace } from '../components/Workspace';
+import * as L from '../term/layout';
+import { FakeHub, settle } from './fakeTerms';
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+// Node's fs, without the page's types knowing of it.
+const fsModule = 'node:fs';
+const fs = (await import(/* @vite-ignore */ fsModule)) as { readFileSync(p: string, enc: 'utf8'): string };
+
+const tab = (term: string, more: Partial<L.Tab> = {}): L.Tab => ({ root: { terminal: term }, focused: term, ...more });
+
+let hub: FakeHub;
+let host: HTMLDivElement;
+let root: Root;
+
+beforeEach(async () => {
+  resetClosed();
+  clearMulti();
+  useDetachedTabs.setState({ records: {} });
+  vi.stubGlobal('fetch', () => Promise.resolve(new Response('{}', { status: 200 })));
+  hub = new FakeHub();
+  hub.machine(
+    'm',
+    [
+      FakeHub.term('t1', { cwd: '/home/u/src/website' }),
+      FakeHub.term('t2', { cwd: '/home/u', argv: ['/usr/bin/htop'] }),
+      FakeHub.term('t3', { cwd: '/home/u' }),
+      FakeHub.term('t4', { cwd: '/home/u' }),
+    ],
+    {
+      version: 2,
+      workspaces: [
+        {
+          id: 'wwwwwwww',
+          name: '',
+          cwd: '/home/u',
+          tabs: [tab('t1'), tab('t2'), tab('t3', { name: 'notes', pinned: true }), tab('t4', { name: 'logs' })],
+          selected: 0,
+        },
+      ],
+      selected: 0,
+    },
+  );
+  hub.install();
+  const s = useStore.getState();
+  s.setViewOnly(false);
+  s.openSettings(false);
+  s.setMachines([{ id: 'm', label: 'nus-ws-1', kind: 'ssh', status: 'ready', info: { home: '/home/u' } } as unknown as MachineState]);
+  s.selectMachine('m');
+  hub.model.subscribe('m');
+  await settle();
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+  await act(async () => root.render(createElement(Workspace)));
+});
+
+afterEach(async () => {
+  act(() => closeMenu(false));
+  clearMulti();
+  await act(async () => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+const $ = <T extends Element = HTMLElement>(sel: string) => host.querySelector<T>(sel);
+const tabs = () => [...host.querySelectorAll<HTMLElement>('.tabs .tab')];
+const menu = () => useMenu.getState().menu?.entries ?? [];
+const labels = (entries: MenuEntry[]) => entries.map((e) => (isItem(e) ? e.label : '-'));
+const item = (label: string) => menu().find((e): e is MenuItem => isItem(e) && e.label === label)!;
+
+describe('the tab bar', () => {
+  it('is one line by default: its tabs scroll sideways and do not wrap', () => {
+    const css = fs.readFileSync('src/styles/workspace.css', 'utf8');
+    const rule = (sel: string) => new RegExp(`(^|\\n)${sel.replace(/[.[\]]/g, '\\$&')} \\{[^}]*\\}`).exec(css)?.[0] ?? '';
+    expect(rule('.tabbar')).toContain('height: var(--h-header)');
+    // Only the kit's ui-flow wraps, which the strip has with layout.wrapTabs alone.
+    expect(rule('.tabs')).not.toContain('flex-wrap');
+    expect($('.tabs')!.classList.contains('ui-flow')).toBe(false);
+    expect($('.tabbar')!.hasAttribute('data-wrap')).toBe(false);
+    expect(rule('.tabs')).toContain('overflow-x: auto');
+    expect(rule('.tabs > .tab')).toContain('flex: none');
+    // The tablist holds the tabs alone; New Tab and All Tabs follow it.
+    expect([...$('.tabs')!.children].every((c) => c.getAttribute('role') === 'tab')).toBe(true);
+    expect($('.tabs + .tabbar-new [data-new-tab]')).not.toBeNull();
+    expect($('.tabbar-end [data-all-tabs]')).not.toBeNull();
+  });
+
+  it('wraps its tabs onto more rows with layout.wrapTabs, the bar growing with them', async () => {
+    const css = fs.readFileSync('src/styles/workspace.css', 'utf8');
+    const rule = (sel: string) => new RegExp(`(^|\\n)${sel.replace(/[.[\]]/g, '\\$&')} \\{[^}]*\\}`).exec(css)?.[0] ?? '';
+    await act(async () => useSettings.setState({ values: { 'layout.wrapTabs': { value: true, source: 'global' } } }));
+    try {
+      expect($('.tabbar')!.hasAttribute('data-wrap')).toBe(true);
+      expect($('.tabs')!.classList.contains('ui-flow')).toBe(true);
+      expect(rule('.tabbar[data-wrap]')).toContain('height: auto');
+      expect(rule('.tabbar[data-wrap] .tabs')).toContain('height: auto');
+      expect(rule('.tabbar[data-wrap] .tabs')).toContain('overflow: visible');
+      // The tabs, New Tab and All Tabs are where they were.
+      expect(tabs()).toHaveLength(4);
+      expect($('.tabs + .tabbar-new [data-new-tab]')).not.toBeNull();
+      expect($('.tabbar-end [data-all-tabs]')).not.toBeNull();
+    } finally {
+      await act(async () => useSettings.setState({ values: {} }));
+    }
+    expect($('.tabs')!.classList.contains('ui-flow')).toBe(false);
+  });
+
+  it('scrolls sideways with the wheel while its tabs do not fit, and leaves a modifier’s wheel alone', () => {
+    const strip = $('.tabs')!;
+    vi.spyOn(strip, 'scrollWidth', 'get').mockReturnValue(900);
+    vi.spyOn(strip, 'clientWidth', 'get').mockReturnValue(300);
+    const wheel = (init: WheelEventInit) => {
+      const e = new WheelEvent('wheel', { bubbles: true, cancelable: true, ...init });
+      act(() => void strip.dispatchEvent(e));
+      return e;
+    };
+    expect(wheel({ deltaY: 120 }).defaultPrevented).toBe(true);
+    expect(strip.scrollLeft).toBe(120);
+    // Lines count as 16 px.
+    wheel({ deltaY: -3, deltaMode: 1 });
+    expect(strip.scrollLeft).toBe(72);
+    // ⌘/Ctrl or Alt: a swipe's or a zoom's.
+    expect(wheel({ deltaY: 120, ctrlKey: true }).defaultPrevented).toBe(false);
+    expect(strip.scrollLeft).toBe(72);
+    // A sideways stroke is the browser's own.
+    expect(wheel({ deltaX: 50, deltaY: 2 }).defaultPrevented).toBe(false);
+  });
+
+  it('scrolls the tab shown into view as it changes', async () => {
+    const seen: string[] = [];
+    // jsdom has no scrolling: what the bar asks for is recorded.
+    Element.prototype.scrollIntoView = function (this: HTMLElement) {
+      seen.push(this.dataset.nav ?? '');
+    };
+    try {
+      await act(async () => {
+        hub.model.mutate('m', (l) => L.selectTab(l, 'wwwwwwww', 3));
+        await settle();
+      });
+      expect(seen.at(-1)).toBe('t4');
+    } finally {
+      delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
+    }
+  });
+
+  it('names a tab without a name by its number and program', () => {
+    const shown = (el: HTMLElement) => [...el.querySelectorAll('.tab-num, .tab-label')].map((e) => e.textContent).join(' ');
+    expect(tabs().map(shown)).toEqual(['1 zsh', '2 htop', 'notes', 'logs']);
+    // Its accessible name keeps its place, and says the program.
+    expect(tabs()[0].getAttribute('aria-label')).toMatch(/^Tab 1: zsh/);
+  });
+
+  it('lists every tab in All Tabs by the name its tab shows, the one shown checked, then the empty area’s items', async () => {
+    await act(async () => $('[data-all-tabs]')!.click());
+    expect(labels(menu())).toEqual([
+      '1 zsh',
+      '2 htop',
+      'notes',
+      'logs',
+      '-',
+      t('command.tab.new'),
+      t('command.pane.undoClose'),
+      '-',
+      t('menu.closeAllTabs'),
+    ]);
+    expect(item('1 zsh').icon).toBeTruthy();
+    expect(item('logs').icon).toBeFalsy();
+    await act(async () => item('logs').run!());
+    await act(settle);
+    expect(hub.layout('m')!.workspaces[0].selected).toBe(3);
+  });
+
+  it('offers New Tab, Undo Close and Close All Tabs on its empty area, which leaves the pinned tabs', async () => {
+    const bar = $('.tabbar')!;
+    await act(async () => bar.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 600, clientY: 10 })));
+    expect(labels(menu())).toEqual([t('command.tab.new'), t('command.pane.undoClose'), '-', t('menu.closeAllTabs')]);
+    // Nothing closed yet: Undo Close says why it cannot run.
+    expect(item(t('command.pane.undoClose')).disabled).toBe(true);
+    expect(item(t('command.pane.undoClose')).disabledReason).toBeTruthy();
+    // It ends terminals: held, saying so.
+    const closeAll = item(t('menu.closeAllTabs'));
+    expect(closeAll.danger).toBe(true);
+    expect(closeAll.hold).toContain('3');
+    await act(async () => {
+      closeAll.run!();
+      await settle();
+    });
+    expect(hub.layout('m')!.workspaces[0].tabs.map((x) => x.name ?? x.focused)).toEqual(['notes']);
+    // A tab's own right click is its menu, not the empty area's.
+    act(() => closeMenu(false));
+    await act(async () =>
+      tabs()[0].dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+    );
+    expect(labels(menu())).not.toContain(t('menu.closeAllTabs'));
+  });
+
+  it('shows the bar of the tabs selected together in place of what ends it', async () => {
+    const mod = { metaKey: true, ctrlKey: true };
+    const pick = (el: HTMLElement) =>
+      act(async () => void el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, ...mod })));
+    await pick(tabs()[1]);
+    // The tab shown and the one picked.
+    expect(useMulti.getState().sel?.selection).toHaveLength(2);
+    const bar = () => $('.tabbar-selection');
+    expect(bar()).not.toBeNull();
+    expect($('[data-new-tab]')).toBeNull();
+    expect($('[data-all-tabs]')).toBeNull();
+    expect(bar()!.textContent).toContain(t('ui.selection.count', { n: 2 }));
+    // Its press is part of acting on the selection, which stays.
+    await act(async () => bar()!.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })));
+    expect(useMulti.getState().sel?.selection).toHaveLength(2);
+    // Close N Tabs ends terminals: held.
+    const close = bar()!.querySelector<HTMLElement>('[data-close-tabs]')!;
+    expect(close.textContent).toBe(t('menu.closeTabs', { n: 2 }));
+    // Clear ends it: New Tab and All Tabs are back.
+    await act(async () =>
+      bar()!
+        .querySelector<HTMLElement>(`[aria-label="${t('ui.selection.clear')}"]`)!
+        .click(),
+    );
+    expect(bar()).toBeNull();
+    expect($('[data-all-tabs]')).not.toBeNull();
+  });
+
+  it('has neither New Tab nor the empty area’s items for a viewer, and All Tabs still', async () => {
+    await act(async () => useStore.getState().setViewOnly(true));
+    expect($('[data-new-tab]')).toBeNull();
+    await act(async () => $('[data-all-tabs]')!.click());
+    expect(labels(menu())).toEqual(['1 zsh', '2 htop', 'notes', 'logs']);
+  });
+});

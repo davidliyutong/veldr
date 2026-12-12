@@ -24,6 +24,12 @@ The walker matches queries and globs with RE2's syntax (re2js), in time linear i
 
 A search stops at a number of matches, a time limit or (the walker) a number of files and answers what it found marked incomplete; a bounded JSON result arrives within the search's time, so streaming was rejected. Searches per machine are limited, and closing the hub's stream stops one.
 
+### The panel
+
+- Match Case, Match Whole Word and Use Regular Expression are icon toggles in the query's field, named by their hints, as the find bar's ([52](52-ui-components.md)). Including ignored files overrides a setting for the session and is rarely changed, so it is in the panel's "⋯" and the results' empty-space menu with expanding, collapsing and copying all results. Rejected: a fourth toggle in the field, which crowded it and read as a match option.
+- What is searched, the machine and the folder, is in the header's scope row: the machine follows the pane or is pinned; the folder follows the focused pane's or is typed. A pinned machine that is not the one shown has no panes to follow, so its home is searched until a folder is typed.
+- Nothing in it assumes the right sidebar (it fills what holds it), so it works the same in a pane or the dock; no result is an empty state, not a line of the status.
+
 ### Non-goals
 
 Replacing across files, searching file names, indexing, several machines at once, multi-line matches.

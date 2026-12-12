@@ -99,4 +99,40 @@ describe("the composed hub's registry", () => {
       deps: 'system',
     });
   });
+
+  // A set of options that grows (a language the UI is translated into, a
+  // font, a provider or model, values from data) says so, so the UIs draw it
+  // as a dropdown however few it has today (docs/features/52, Choosing a
+  // control); none of them may be segmented.
+  test('growing sets of options', () => {
+    const s = new Settings('', { modules: input.modules });
+    const defs = s.defs();
+    const growing = new Set(defs.filter((d) => d.growing).map((d) => d.key));
+    for (const key of [
+      'appearance.language',
+      'appearance.colorTheme',
+      'appearance.uiFontFamily',
+      'appearance.uiCjkFontFamily',
+      'terminal.fontFamily',
+      'terminal.cjkFontFamily',
+      'terminal.colorScheme.dark',
+      'window.material',
+      'ai.translate.defaultLanguage',
+      'ai.commit.language',
+      'purpose.ai.commit',
+      'purpose.chat.claude',
+      'chat.permissionMode',
+      'chat.permissionMode.claude',
+      'usage.statusBarProvider',
+    ])
+      expect(growing.has(key), key).toBe(true);
+    for (const d of defs) {
+      if (!d.growing) continue;
+      expect(['enum', 'string'], d.key).toContain(d.type);
+      expect(d.control, d.key).not.toBe('segmented');
+    }
+    // A fixed set stays side by side.
+    for (const key of ['appearance.theme', 'appearance.contrast', 'appearance.motion', 'appearance.density', 'terminal.cursorStyle'])
+      expect(growing.has(key), key).toBe(false);
+  });
 });

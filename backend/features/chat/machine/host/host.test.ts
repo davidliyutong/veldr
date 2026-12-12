@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { Adapter as AdapterKind } from '#shared/agents/kinds.ts';
 import { Notice, noticeMethod, VERSION } from '#shared/proto/agentproto/index.ts';
@@ -624,7 +623,7 @@ describe('the chat host', () => {
   });
 
   test('a connection that sends no request in time is closed', async () => {
-    const h = await host((t) => (t.o.timing = { ...t.o.timing!, requestTimeout: 200 }));
+    const h = await host((t) => (t.o.timing = { ...t.o.timing!, requestTimeout: 50 }));
     const c = await Client.dial(h.sock);
     expect(await c.closed(5000)).toBe(true);
   });
@@ -690,12 +689,14 @@ describe('the chat host', () => {
   });
 
   test('bounds: closed chats past their retention go, archived first past maxChats', async () => {
-    const h = await host((t) => (t.o.timing = { ...t.o.timing, day: 1 }));
+    const h = await host();
     const { chat: c, s } = await h.newChat();
     await eventually('idle', () => h.chat(c.id).r.chat.state === 'idle');
     await h.request({ op: chat.Op.Close, chat: c.id });
     await s.expect('close');
-    await Bun.sleep(50);
+    expect(h.chat(c.id).r.chat.closed).toBeTruthy();
+    // Backdate closed timestamp past default 30-day retention for deterministic enforcement.
+    h.chat(c.id).r.chat.closed = new Date(Date.now() - 31 * 86_400_000).toISOString();
     h.host.enforceSoon();
     await eventually('removed', () => !h.host.chats.has(c.id));
   });
@@ -849,7 +850,7 @@ describe('the chat host', () => {
   });
 
   test('the host ends after its idle time with no agent and no connection', async () => {
-    const h = await host((t) => (t.o.timing = { ...t.o.timing, idleExit: 200 }));
+    const h = await host((t) => (t.o.timing = { ...t.o.timing, idleExit: 60 }));
     expect(await h.finished).toBeUndefined();
     expect(existsSync(h.sock)).toBe(false);
   });
@@ -1655,7 +1656,7 @@ describe('the chat host', () => {
     void planPerm.then(() => {
       planSettled = true;
     });
-    await Bun.sleep(20);
+    for (let i = 0; i < 6; i++) await new Promise<void>((r) => setTimeout(r, 0));
     expect(planSettled).toBe(false);
     // Cancel the plan permission and finish Turn 1, including a mid-turn steered Queued(Taken) event.
     await a.command({ op: chat.CommandOp.Permission, request: permEv.id!, cancelled: true });
@@ -1874,10 +1875,6 @@ describe('the chat host', () => {
     expect(nextEnd.events!.map((e) => e.seq)).toEqual([finalSeq]);
   });
 });
-
-void writeFileSync;
-void mkdtempSync;
-void tmpdir;
 
 // A collaborating chat (chatproto Request.collab, docs/features/47): its
 // agent gets the collaboration MCP server for the agent session of the

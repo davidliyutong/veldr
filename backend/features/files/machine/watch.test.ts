@@ -1,16 +1,18 @@
 // Following files (watch.ts): a path's state goes out once when it is
 // added and again only when it changes; directory watches are shared and
 // closed with their last path; a directory not there is looked for again;
-// network file systems and limits are refused, for the clients to poll.
-// The fake watch below stands for inotify/FSEvents; the test with the
-// system's own watch is extended (it waits on the kernel's events).
+// limits are refused, for the clients to poll (the directory watches'
+// own refusals: #machine/dirwatch.test.ts). The fake watch below stands
+// for inotify/FSEvents; the test with the system's own watch is extended
+// (it waits on the kernel's events).
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
+import { mkdirSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { extended } from '#shared/testdata/extended.ts';
 import { tempHome, until } from '#machine/testing.ts';
+import { DirWatchError, DirWatches, type WatchDir } from '#machine/dirwatch.ts';
 import { WatchError, type Entry, type WatchEvent } from '../protocol.ts';
-import { DirWatches, NETWORK_FS_TYPES, WatchSession, type WatchDir } from './watch.ts';
+import { WatchSession } from './watch.ts';
 
 /** A watch of directories the test fires itself. */
 function fakeWatch() {
@@ -87,14 +89,15 @@ describe('watch session', () => {
     const d = home();
     const p = join(d, 'paper.pdf');
     writeFileSync(p, 'one');
-    const { s, sent, fake } = session();
+    const { s, sent, fake, stats } = session();
     await s.add(p);
     expect(sent).toEqual([entry(p)]);
     // Another file of the directory, and an event that changes nothing.
     writeFileSync(join(d, 'paper.aux'), 'x');
     fake.fire(d, 'paper.aux');
     fake.fire(d, 'paper.pdf');
-    await new Promise((r) => setTimeout(r, 20));
+    await until(() => stats() === 2, 'unchanged re-stat');
+    await new Promise((r) => setTimeout(r, 0));
     expect(sent.length).toBe(1);
     writeFileSync(p, 'two, longer');
     fake.fire(d, 'paper.pdf');
@@ -235,19 +238,31 @@ describe('watch session', () => {
     const p = join(d, 'a.png');
     writeFileSync(p, 'x');
     let fail = false;
+    let failedStats = 0;
     const { s, sent, fake } = session({
-      stat: async (x) => (fail ? { path: x, exists: false, size: 0, mtime: 0, error: 'timeout' } : entry(x)),
+      stat: async (x) => {
+        if (fail) {
+          failedStats++;
+          return { path: x, exists: false, size: 0, mtime: 0, error: 'timeout' };
+        }
+        return entry(x);
+      },
     });
     await s.add(p);
     fail = true;
     fake.fire(d, 'a.png');
-    await new Promise((r) => setTimeout(r, 20));
+    await until(() => failedStats === 1, 'failed stat attempted');
+    await new Promise((r) => setTimeout(r, 0));
     expect(sent.length).toBe(1);
     s.close();
   });
 });
 
 describe('directory watches', () => {
+  test('a directory refused is told with a code of the watch protocol', () => {
+    expect(DirWatchError).toEqual({ Unsupported: WatchError.Unsupported, Limit: WatchError.Limit });
+  });
+
   test('a directory not there yet is looked for again, and its paths told', async () => {
     const d = join(home(), 'build');
     const p = join(d, 'out.pdf');
@@ -281,38 +296,6 @@ describe('directory watches', () => {
     await until(() => fake.opened === 2, 'the new directory watched');
     await until(() => sent.at(-1)?.size === 4, 'the new file told');
     s.close();
-  });
-
-  test('a network file system is not watched (Linux), nor past the limit', async () => {
-    const d = home();
-    const nfs = new DirWatches({ watch: fakeWatch().watch, platform: 'linux', statfsType: async () => [...NETWORK_FS_TYPES][0] });
-    let code = '';
-    await nfs.subscribe(d, () => {}).catch((e: { code: string }) => (code = e.code));
-    expect(code).toBe(WatchError.Unsupported);
-    const local = new DirWatches({ watch: fakeWatch().watch, platform: 'linux', statfsType: async () => 0xef53, maxDirs: 1 });
-    await local.subscribe(d, () => {});
-    await local.subscribe(join(d, 'sub'), () => {}).catch((e: { code: string }) => (code = e.code));
-    expect(code).toBe(WatchError.Limit);
-    local.close();
-    const macRemote = new DirWatches({ watch: fakeWatch().watch, platform: 'darwin', isWatchableFs: async () => false });
-    let macCode = '';
-    await macRemote.subscribe(d, () => {}).catch((e: { code: string }) => (macCode = e.code));
-    expect(macCode).toBe(WatchError.Unsupported);
-  });
-
-  test('a watch the system refuses is unsupported', async () => {
-    const d = home();
-    const dirs = new DirWatches({
-      platform: 'darwin',
-      watch: () => {
-        throw Object.assign(new Error('no space'), { code: 'ENOSPC' });
-      },
-      stat: async () => ({ ino: 1 }) as Stats,
-    });
-    let code = '';
-    await dirs.subscribe(d, () => {}).catch((e: { code: string }) => (code = e.code));
-    expect(code).toBe(WatchError.Unsupported);
-    expect(dirs.size).toBe(0);
   });
 });
 

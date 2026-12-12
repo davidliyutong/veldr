@@ -117,14 +117,16 @@ describe('requirements', () => {
     });
     await act(async () => root.render(createElement(SectionView, { id: 'vault', defs: limits, viewOnly: false })));
     const row = (k: string) => host.querySelector(`[data-key="${k}"]`)!;
-    const button = (k: string, label: string) => row(k).querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+    // The kit's number field: its steppers, the one that adds first.
+    const button = (k: string, which: 'more' | 'less') =>
+      row(k).querySelectorAll<HTMLButtonElement>('.ui-number-step')[which === 'more' ? 0 : 1]!;
     // At the longest timeout: it cannot go higher, and says why.
-    expect(button('vault.runTimeout', t('settings.increase')).disabled).toBe(true);
+    expect(button('vault.runTimeout', 'more').disabled).toBe(true);
     expect(row('vault.runTimeout').textContent).toContain(
       t('settings.atMostOf', { setting: t('settings.vault.runMaxTimeout'), value: '600' }),
     );
     // The longest cannot go below the timeout.
-    expect(button('vault.runMaxTimeout', t('settings.decrease')).disabled).toBe(true);
+    expect(button('vault.runMaxTimeout', 'less').disabled).toBe(true);
     expect(invalidWhy('invalid value: vault.runTimeout: must be at most vault.runMaxTimeout (600)')).toBe(
       t('settings.why.atMost', { setting: t('settings.vault.runMaxTimeout'), value: '600' }),
     );

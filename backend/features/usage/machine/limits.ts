@@ -114,7 +114,7 @@ export function claudeDir(e: UsageEnv): string {
  * fails without asking where no one can answer (ssh); null without one. */
 async function keychain(e: UsageEnv, service: string): Promise<string | null> {
   try {
-    const r = await run(e.programs.security, ['find-generic-password', '-s', service, '-w'], {
+    const r = await (e.run ?? run)(e.programs.security, ['find-generic-password', '-s', service, '-w'], {
       env: e.env,
       ms: e.t.keychainMs,
       signal: e.signal,

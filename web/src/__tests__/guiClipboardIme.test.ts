@@ -6,8 +6,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import '../desktopHosts';
 import { storage } from '../brand';
-import { GuiClipboardBridge, isRemotePasteShortcut, MAX_GUI_IME_TEXT_BYTES, utf8TrimToBytes, type GuiCaps } from '../gui/clipboard';
-import { GuiImeController, loadGuiImeMode, saveGuiImeMode } from '../gui/ime';
+import { GuiClipboardBridge, isRemotePasteShortcut, MAX_GUI_IME_TEXT_BYTES, utf8TrimToBytes, type GuiCaps } from '../plugins/gui/clipboard';
+import { GuiImeController, loadGuiImeMode, saveGuiImeMode } from '../plugins/gui/ime';
 import { usePrefs } from '../prefs';
 import { useStore } from '../state/store';
 import { forgetProgramClipboard } from '../vt/clipboard';

@@ -2,9 +2,10 @@
 // is not a file yet. Its text is kept in this browser's storage as it is
 // typed, by machine and pane, so that a reload or a restart of the app keeps
 // it; it goes once the pane leaves its machine's layout (closed, its tab or
-// workspace closed) or the machine is removed. Saving asks where, on the
-// pane's machine (the Save As dialog), writes the file there and turns the
-// pane into that file's editor.
+// workspace closed) or the machine is removed. Saving asks where (in place,
+// from the pane's header, on any machine; the Save As dialog when closing
+// the pane asks to save), writes the file there and turns the pane into
+// that file's editor.
 import { storage } from '../../brand';
 import { actions } from '../../actions';
 import { confirmDialog, saveAsDialog } from '../../dialog';
@@ -117,19 +118,35 @@ export function scratchName(text: string): string {
   return `${words || 'untitled'}.md`;
 }
 
-/** Saves a scratchpad as a file of its machine: asks where (starting in its
- * workspace's folder, else the home), asks before replacing a file there,
- * writes it, and turns the pane into that file's editor; true once saved. */
-export async function saveScratch(m: string, id: string): Promise<boolean> {
-  const text = scratchText(m, id);
+/** Where a scratchpad's Save asks to save it first: its workspace's folder
+ * on its machine, else the machine's home. */
+export function scratchFolder(m: string, id: string): string {
   const layout = terms.layout(m);
   const at = layout && L.locate(layout, L.viewKey(id));
-  const dir = (at && layout.workspaces[at.workspace]?.cwd) || useStore.getState().machines[m]?.info?.home || '~';
-  const path = await saveAsDialog(m, dir, scratchName(text));
+  return (at && layout.workspaces[at.workspace]?.cwd) || useStore.getState().machines[m]?.info?.home || '~';
+}
+
+/** Saves a scratchpad as a file of its machine: asks where (the Save As
+ * dialog, starting in scratchFolder), then saves it there (saveScratchTo);
+ * true once saved. What closing its pane asks to save goes here; the pane's
+ * own Save To asks in place (ScratchPane.tsx). */
+export async function saveScratch(m: string, id: string): Promise<boolean> {
+  const path = await saveAsDialog(m, scratchFolder(m, id), scratchName(scratchText(m, id)));
   if (!path) return false;
+  return saveScratchTo(m, id, { m, path });
+}
+
+/** Writes a scratchpad's text to a file (to.path on machine to.m), asking
+ * before replacing a file there, and turns it into that file's editor: its
+ * pane, on its own machine; on another machine the file opens in a new tab
+ * there and the scratchpad's pane closes. True once saved; a failure is
+ * said in a toast. */
+export async function saveScratchTo(m: string, id: string, to: { m: string; path: string }): Promise<boolean> {
+  const text = scratchText(m, id);
+  const { path } = to;
   const toast = (msg: string) => useStore.getState().toast(msg, undefined, undefined, 'error');
   try {
-    await filesApi.write(m, path, text, 'new');
+    await filesApi.write(to.m, path, text, 'new');
   } catch (e) {
     if (!(e instanceof ConflictError)) {
       toast(errorText(e));
@@ -143,13 +160,20 @@ export async function saveScratch(m: string, id: string): Promise<boolean> {
     });
     if (!replace) return false;
     try {
-      await filesApi.write(m, path, text, 'force');
+      await filesApi.write(to.m, path, text, 'force');
     } catch (e2) {
       toast(errorText(e2));
       return false;
     }
   }
   dropScratch(m, id);
-  terms.mutate(m, (l) => L.setViewKind(l, L.viewKey(id), { plugin: FILES_PLUGIN, kind: EDITOR_VIEW, path }));
+  const editor = { plugin: FILES_PLUGIN, kind: EDITOR_VIEW, path };
+  if (to.m === m) {
+    terms.mutate(m, (l) => L.setViewKind(l, L.viewKey(id), editor));
+    return true;
+  }
+  // A pane belongs to its machine's layout: the file opens on the other.
+  terms.mutate(m, (l) => L.closePane(l, L.viewKey(id)));
+  await actions.openView(to.m, editor, { tab: true });
   return true;
 }

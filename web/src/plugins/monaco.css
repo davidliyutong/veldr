@@ -7,6 +7,10 @@
    context menu is the app's (monacoMenu.tsx); these rules are for the menus
    Monaco still opens. */
 
+/* The shadow of Monaco's floats (hovers, parameter hints, the rename field,
+   code actions, menus), which StandaloneThemeService leaves unset. Its find
+   widget, which kept this shadow at the editor's top once closed, is never
+   made (monacoFindRoute.ts). */
 .monaco-editor,
 .monaco-diff-editor,
 .monaco-component {
@@ -15,6 +19,23 @@
   --vscode-cornerRadius-large: var(--radius);
   --vscode-strokeThickness: 1px;
   --vscode-shadow-lg: 0 12px 32px var(--shadow);
+}
+
+/* The app's find bar over an editor (monacoFind.tsx), in the editor's
+   container (marked by its find target, monacoFindKey) beside Monaco's own
+   element: clear of its vertical scroll bar, and of a diff's overview ruler
+   too. */
+[data-find-scope$=':monaco'] {
+  position: relative;
+}
+.find-bar.monaco-find-bar {
+  top: 4px;
+  right: 22px;
+  max-width: calc(100% - 30px);
+}
+.monaco-diff-editor ~ .find-bar.monaco-find-bar {
+  right: 48px;
+  max-width: calc(100% - 56px);
 }
 
 /* Monaco's own rule for the menu is .context-view.monaco-menu-container,

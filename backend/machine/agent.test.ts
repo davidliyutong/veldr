@@ -13,6 +13,7 @@ import { AgentError } from '#kernel/machines/transport/session.ts';
 import { dirsOf, makeDirs } from '#shared/host/hostdirs.ts';
 import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { Agent } from './agent.ts';
 import { defineMachine } from './feature.ts';
 import { housekeepOnce } from './housekeeping.ts';
@@ -138,11 +139,12 @@ describe('file operations', () => {
     r = await rig();
     const dir = join(r.home, 'many');
     mkdirSync(dir);
-    for (let i = 0; i < 1500; i++) writeFileSync(join(dir, `file-with-a-long-name-${String(i).padStart(5, '0')}.txt`), '');
+    const pad = 'x'.repeat(160);
+    for (let i = 0; i < 350; i++) writeFileSync(join(dir, `file-${pad}-${String(i).padStart(4, '0')}.txt`), '');
     const rep = await r.session.request({ op: Op.FsList, path: dir });
-    expect(rep.entries?.length).toBe(1500);
+    expect(rep.entries?.length).toBe(350);
     expect(JSON.stringify(rep.entries).length).toBeGreaterThan(MAX_INLINE);
-    expect(rep.entries?.[0].name).toBe('file-with-a-long-name-00000.txt');
+    expect(rep.entries?.[0].name).toBe(`file-${pad}-0000.txt`);
   });
 
   test('only sockets in the run directory are dialed', async () => {
@@ -185,7 +187,7 @@ describe('what features see of the sessions', () => {
       },
       handOver: (next) => void events.push(`hand over to ${next.pid}`),
       close: async () => {
-        await new Promise((res) => setTimeout(res, 10));
+        await new Promise((res) => setTimeout(res, 0));
         events.push('closed');
       },
     }));
@@ -231,13 +233,13 @@ describe('what features see of the sessions', () => {
     const h = tempHome();
     const dirs = dirsOf(join(h.home, DATA_DIR_NAME));
     makeDirs(dirs);
-    const agent = new Agent({ instance: '', dirs, logger: (l) => lines.push(l), features: [hangs, ends], closeMs: 200 });
+    const agent = new Agent({ instance: '', dirs, logger: (l) => lines.push(l), features: [hangs, ends], closeMs: 50 });
     try {
       const t0 = performance.now();
       await agent.close();
       expect(performance.now() - t0).toBeLessThan(3000);
       expect(closed).toEqual(['ends']);
-      expect(lines).toContain('close: hangs did not end within 0.2 s');
+      expect(lines).toContain('close: hangs did not end within 0.05 s');
     } finally {
       h.remove();
     }
@@ -273,6 +275,7 @@ const testProto = defineProtocol('t', {
 
 describe('the plugin op', () => {
   const ended: string[] = [];
+  let waitStarted = Promise.withResolvers<void>();
   const side = defineMachine(testProto, () => ({
     actions: {
       echo: (p) => ({ text: p.text }),
@@ -283,13 +286,15 @@ describe('the plugin op', () => {
       boom: () => {
         throw new TypeError('a bug');
       },
-      wait: (_, ctx) =>
-        new Promise((res) => {
+      wait: (_, ctx) => {
+        waitStarted.resolve();
+        return new Promise((res) => {
           ctx.signal.addEventListener('abort', () => {
             ended.push('wait');
             res({});
           });
-        }),
+        });
+      },
       pipe: async (_, _ctx, s) => {
         await s.reply();
         const line = await s.reader.line(100);
@@ -339,10 +344,11 @@ describe('the plugin op', () => {
 
   test('an action ends when the hub gives up on it; a streaming one goes on after its reply', async () => {
     r = await rig({ features: [side] });
+    waitStarted = Promise.withResolvers<void>();
     const ac = new AbortController();
     const p = r.session.request({ op: Op.Plugin, plugin: 't', action: 'wait', params: {} }, { signal: ac.signal, timeoutMs: 60_000 });
     p.catch(() => {});
-    await new Promise((res) => setTimeout(res, 100));
+    await waitStarted.promise;
     ac.abort();
     await until(() => ended.includes('wait'), 'the action to end');
 
@@ -429,7 +435,7 @@ describe('through the hub', () => {
 });
 
 describe('one thread for every hub', () => {
-  test('fs.read of a FIFO fails at once, and another session is answered meanwhile', async () => {
+  extended('fs.read of a FIFO fails at once, and another session is answered meanwhile', async () => {
     r = await rig();
     const fifo = join(r.home, 'fifo');
     Bun.spawnSync(['mkfifo', fifo]);

@@ -30,18 +30,22 @@ function mobilePwaManifest(): Plugin {
 // imports it.
 const SHARED_PACKAGES = ['react', 'react-dom', 'zustand', 'lucide-react'];
 
-// The web UI's messages load only the active language, as its own build does
-// (../web/vite.config.ts dynamicLocale, ../web/src/i18n/renderer.ts); tests
-// keep the synchronous entry.
+// The web UI's and kit's messages load only the active language, as the web
+// UI's own build does (../web/vite.config.ts dynamicLocale); tests keep the
+// synchronous entries.
 function webLocale(): Plugin {
   const entry = fileURLToPath(new URL('../web/src/i18n/index.ts', import.meta.url));
   const renderer = fileURLToPath(new URL('../web/src/i18n/renderer.ts', import.meta.url));
+  const kitEntry = fileURLToPath(new URL('../web/src/i18n/kit.ts', import.meta.url));
+  const kitRenderer = fileURLToPath(new URL('../web/src/i18n/kit.renderer.ts', import.meta.url));
   return {
     name: 'web-locale',
     enforce: 'pre',
     async resolveId(source, importer, options) {
       const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
-      return resolved?.id === entry ? renderer : null;
+      if (resolved?.id === entry) return renderer;
+      if (resolved?.id === kitEntry) return kitRenderer;
+      return null;
     },
   };
 }

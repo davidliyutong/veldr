@@ -2,8 +2,11 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { CheckCircle2, KeyRound, XCircle } from 'lucide-react';
 import { api, type DeviceCodeInfo } from '../api/index.ts';
-import { CenteredLayout } from '../components/CenteredLayout.tsx';
-import { Badge, Banner, DetailRow, LoadingState } from '../components/Ui.tsx';
+import { Badge } from '../../../../web/src/ui/Badge.tsx';
+import { ErrorState, LoadingState } from '../../../../web/src/ui/States.tsx';
+import { ActionButton, Field, TextInput } from '../components/fields.tsx';
+import { FIRST_PLACE } from '../components/nav.ts';
+import { CenteredLayout } from '../components/Shell.tsx';
 import { useI18n, type MessageKey } from '../i18n/index.tsx';
 import { displayName, formatRelative, isExpired } from '../lib/format.ts';
 import { useUser } from '../lib/session.tsx';
@@ -96,106 +99,108 @@ export function DeviceAuthorizePage() {
   if (result) {
     const approved = result === 'approved';
     body = (
-      <div className="form-stack" style={{ alignItems: 'center', textAlign: 'center', padding: '12px 0' }}>
+      <div className="portal-result" data-result={result}>
         {approved ? (
-          <CheckCircle2 size={44} style={{ color: 'var(--ds-status-done)' }} />
+          <CheckCircle2 className="portal-result-icon" data-tone="success" aria-hidden />
         ) : (
-          <XCircle size={44} style={{ color: 'var(--ds-color-muted)' }} />
+          <XCircle className="portal-result-icon" aria-hidden />
         )}
-        <div>
-          <div style={{ fontSize: 16, fontWeight: 600 }}>{approved ? t('device.approvedTitle') : t('device.deniedTitle')}</div>
-          <p className="muted small" style={{ margin: '4px 0 0' }}>
-            {approved ? t('device.approvedDesc') : t('device.deniedDesc')}
-          </p>
-        </div>
-        <Link to="/settings" className="btn btn-secondary">
+        <div className="portal-result-title">{approved ? t('device.approvedTitle') : t('device.deniedTitle')}</div>
+        <p className="portal-note">{approved ? t('device.approvedDesc') : t('device.deniedDesc')}</p>
+        <Link to={FIRST_PLACE} className="btn">
           {t('device.backToAccount')}
         </Link>
       </div>
     );
   } else if (!code) {
     body = (
-      <form className="form-stack" onSubmit={handleLookup}>
-        <div className="field">
-          <label htmlFor="device-code-input" className="field-label">
-            {t('device.enterCode')}
-          </label>
-          <input
+      <form className="portal-form" onSubmit={handleLookup} data-form="device-code">
+        <Field id="device-code-input" label={t('device.enterCode')}>
+          <TextInput
             id="device-code-input"
             name="code"
-            className="input code-input"
+            code
             value={codeInput}
             onChange={(e) => setCodeInput(e.target.value.toUpperCase())}
             placeholder="XXXX-XXXX"
+            autoComplete="off"
             autoFocus
             required
           />
-        </div>
-        <button type="submit" className="btn btn-primary btn-full btn-lg">
+        </Field>
+        <ActionButton submit primary className="portal-block-button">
           {t('device.lookup')}
-        </button>
+        </ActionButton>
       </form>
     );
   } else if (loading) {
     body = <LoadingState />;
   } else if (loadError != null || !info || info.status !== 'pending' || isExpired(info.expires_at)) {
     body = (
-      <div className="form-stack">
-        <Banner variant="error" title={t('device.invalid')} />
-        <div className="form-grid-2">
-          <button
-            type="button"
-            className="btn btn-secondary btn-full"
-            onClick={() => {
+      <div className="portal-form">
+        <ErrorState
+          action={{
+            label: t('device.tryAnother'),
+            onPress: () => {
               setCodeInput('');
               setParams({});
-            }}
-          >
-            {t('device.tryAnother')}
-          </button>
-          <Link to="/settings" className="btn btn-ghost btn-full">
-            {t('device.backToAccount')}
-          </Link>
-        </div>
+            },
+          }}
+        >
+          {t('device.invalid')}
+        </ErrorState>
+        <Link to={FIRST_PLACE} className="btn ghost portal-block-button">
+          {t('device.backToAccount')}
+        </Link>
       </div>
     );
   } else {
     body = (
-      <div className="form-stack">
-        {actionError != null && <Banner variant="error" title={errMsg(actionError)} />}
-
+      <div className="portal-form">
+        {actionError != null && <ErrorState>{errMsg(actionError)}</ErrorState>}
         <div>
-          <p className="muted small" style={{ margin: '0 0 8px' }}>
-            {t('device.codeLabel')}
-          </p>
-          <div className="device-code-box">{info.user_code}</div>
+          <p className="portal-note">{t('device.codeLabel')}</p>
+          <div className="portal-device-code mono">{info.user_code}</div>
         </div>
-
-        <div className="detail-list">
-          <DetailRow label={t('device.client')}>{info.client_name}</DetailRow>
-          <DetailRow label={t('device.deviceClass')}>
-            <Badge variant="accent">{deviceClassLabel(info.device_class)}</Badge>
-          </DetailRow>
-          <DetailRow label={t('device.requested')}>{formatRelative(info.created_at, locale)}</DetailRow>
-          <DetailRow label={t('device.expires')}>{formatRelative(info.expires_at, locale)}</DetailRow>
-          <DetailRow label={t('device.account')}>{displayName(user)}</DetailRow>
-        </div>
-
-        <div className="form-grid-2">
-          <button type="button" className="btn btn-secondary btn-lg btn-full" disabled={busy} onClick={() => handleDecision(false)}>
+        <dl className="portal-details">
+          <div className="portal-detail">
+            <dt>{t('device.client')}</dt>
+            <dd>{info.client_name}</dd>
+          </div>
+          <div className="portal-detail">
+            <dt>{t('device.deviceClass')}</dt>
+            <dd>
+              <Badge tone="accent">{deviceClassLabel(info.device_class)}</Badge>
+            </dd>
+          </div>
+          <div className="portal-detail">
+            <dt>{t('device.requested')}</dt>
+            <dd>{formatRelative(info.created_at, locale)}</dd>
+          </div>
+          <div className="portal-detail">
+            <dt>{t('device.expires')}</dt>
+            <dd>{formatRelative(info.expires_at, locale)}</dd>
+          </div>
+          <div className="portal-detail">
+            <dt>{t('device.account')}</dt>
+            <dd>{displayName(user)}</dd>
+          </div>
+        </dl>
+        <div className="portal-answer-row">
+          {/* Deny first: the answer that lets in is the last, as every question of access. */}
+          <ActionButton disabledReason={busy ? 'running' : undefined} onPress={() => void handleDecision(false)} data-answer="deny">
             {t('device.deny')}
-          </button>
-          <button type="button" className="btn btn-primary btn-lg btn-full" disabled={busy} onClick={() => handleDecision(true)}>
-            {busy && <span className="spinner spinner-sm" />}
-            <span>{t('device.approve')}</span>
-          </button>
+          </ActionButton>
+          <ActionButton primary busy={busy} onPress={() => void handleDecision(true)} data-answer="approve">
+            {t('device.approve')}
+          </ActionButton>
         </div>
       </div>
     );
   }
 
   return (
-    <CenteredLayout icon={<KeyRound size={22} />} title={t('device.title')} subtitle={t('device.subtitle')}>
+    <CenteredLayout icon={<KeyRound aria-hidden />} title={t('device.title')} subtitle={t('device.subtitle')}>
       {body}
     </CenteredLayout>
   );

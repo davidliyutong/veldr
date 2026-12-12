@@ -35,9 +35,7 @@ import type { HublinkChannel } from '../transport/index.ts';
 import { HOME_STACK } from '../app/nav.ts';
 import { navigate } from '../app/navigation.ts';
 import { createFakeLink, type FakeLink } from './fakeLink.ts';
-import { button, hold, openRow, row, startAt } from './screens.ts';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import { button, hold, openRow, row, startAt, useFakeClock } from './screens.ts';
 
 const CHAT = 'c0123456789abcdef';
 
@@ -595,6 +593,7 @@ describe('the app reading a Hub', () => {
   });
 
   it('answers the permission a waiting chat asks from its last events, attaching nothing', async () => {
+    useFakeClock();
     const fake = await mountConnected();
     await act(async () => {
       fake.emit({

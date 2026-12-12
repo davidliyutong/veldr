@@ -8,6 +8,7 @@ import { isMac } from '../../keybindings';
 import type { MachineState } from '../../lib/machine';
 import { materialsAvailable } from '../../materials';
 import type { PluginDef } from '../../plugins/api';
+import { isSettingHiddenByPlugin } from '../../plugins/registry';
 import { agentKind } from '../../conversation/kinds';
 import {
   builtinDefaults,
@@ -96,10 +97,14 @@ export function optionDetail(key: string, option: string): { description?: strin
   };
 }
 
-/** How an enum is chosen: its control, else side by side when it has at
- * most three values, else from a list. The count of all its values decides,
- * whatever the language, so settings of one vocabulary look alike. */
-export function enumControl(d: Pick<SettingDef, 'control' | 'enum'>): 'segmented' | 'select' {
+/** How an enum is chosen (docs/features/52, Choosing a control): from a
+ * list when its set of options grows, however few it has today, so adding
+ * one never changes its control (the hub refuses a segmented one); else its
+ * control; else side by side when it has at most three values, else from a
+ * list. The count of all its values decides, whatever the language, so
+ * settings of one vocabulary look alike. */
+export function enumControl(d: Pick<SettingDef, 'control' | 'enum' | 'growing'>): 'segmented' | 'select' {
+  if (d.growing) return 'select';
   return d.control ?? ((d.enum?.length ?? 0) <= 3 ? 'segmented' : 'select');
 }
 
@@ -166,8 +171,7 @@ export function problemText(p: SettingProblem): string {
  * legacy `chat.lastModel.*` MRU keys kept hidden from user-editable settings. */
 export function shownInRows(d: SettingDef): boolean {
   if (d.key.startsWith('terminal.colors.')) return false;
-  // A machine's GPU: chosen among its own GPUs on its page (GuiGpuChoice).
-  if (d.key === 'gui.gpuChoice') return false;
+  if (isSettingHiddenByPlugin(d.key)) return false;
   if (d.key.startsWith('chat.lastModel.')) return false;
   if (d.key === 'terminal.optionIsMeta' && !isMac) return false;
   if (d.key === ZOOM_KEY && !hostCaps().zoom) return false;

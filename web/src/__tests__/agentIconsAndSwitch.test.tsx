@@ -12,11 +12,12 @@ import { CurtainMode, previewKey, useTerminalPreviewState } from '../components/
 import { confirmDialog } from '../dialog';
 import { activeChatTarget, EXIT_COMMAND, switchActiveCliToChat } from '../plugins/agents/switchToChat';
 import '../plugins/chat/imports';
-import { ChatHeader } from '../plugins/chat/ChatHeader';
+import { ChatHeaderActions } from '../plugins/chat/ChatHeader';
 import { kindIcon, brandKindIcon } from '../plugins/chat/ops';
 import { applyStates, useChats } from '../plugins/chat/state';
 import { registerPane } from '../state/panes';
 import { useStore } from '../state/store';
+import { createPaneHeaderStore, PaneHeaderActions, PaneHeaderSlot, usePaneHeaderContent } from '../ui/PaneHeaderSlot';
 import type * as L from '../term/layout';
 import { FakeHub, settle } from './fakeTerms';
 
@@ -139,6 +140,7 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
     );
     hub.install().subscribe('m');
     await settle();
+    vi.useFakeTimers();
   });
 
   afterEach(async () => {
@@ -228,7 +230,9 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
     // Ambiguous session cannot switch.
     expect(activeChatTarget({ ...rec, agent_session_status: 'ambiguous' })).toBeUndefined();
 
-    const opened = await switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST);
+    const p = switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST);
+    await vi.advanceTimersByTimeAsync(200);
+    const opened = await p;
     expect(opened).toBe('c0000000000000099');
     // Ctrl+C clears the prompt; the command and its Enter go apart (one
     // write of both left "/exit" and a new line in Codex's prompt).
@@ -241,7 +245,7 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
     vi.mocked(confirmDialog).mockClear();
     vi.mocked(confirmDialog).mockResolvedValueOnce(true);
     hub.event('m', 'agent', 't1', { agent: 'claude', agent_status: 'working', agent_session: S1, agent_session_source: 'pid' });
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     let stopped = false;
     const chunks = fakeCli({
       interrupt: () => {
@@ -251,7 +255,9 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
       },
     });
     const posts = chatRoutes();
-    expect(await switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST)).toBe('c0000000000000099');
+    const p = switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await p).toBe('c0000000000000099');
     expect(confirmDialog).toHaveBeenCalledTimes(1);
     expect(chunks).toEqual(['\x03', '\x03', EXIT_COMMAND, '\r']);
     expect(posts).toEqual(IMPORTED);
@@ -268,7 +274,9 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
     ];
     const chunks = fakeCli({ screen: () => list.join('\n') });
     const posts = chatRoutes();
-    expect(await switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST)).toBeUndefined();
+    const p = switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await p).toBeUndefined();
     expect(chunks).toEqual(['\x03']);
     expect(posts).toEqual([]);
     const [toast] = toasts();
@@ -283,7 +291,7 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
 
   it('types nothing more once the agent left the foreground, and imports once the machine reports it gone', async () => {
     hub.event('m', 'foreground', 't1', { pid: 200, name: 'claude', argv: ['claude'], cwd: '/work/proj' });
-    await settle();
+    await vi.advanceTimersByTimeAsync(0);
     const chunks = fakeCli({
       // Ctrl+C on an empty prompt quit it: the shell has the terminal, and
       // the machine reports the agent gone later.
@@ -296,7 +304,9 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
       },
     });
     const posts = chatRoutes();
-    expect(await switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST)).toBe('c0000000000000099');
+    const p = switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await p).toBe('c0000000000000099');
     expect(chunks).toEqual(['\x03']);
     expect(posts).toEqual(IMPORTED);
   });
@@ -304,7 +314,9 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
   it('says which step failed: an agent that does not exit, or no terminal on the page', async () => {
     const chunks = fakeCli({ exits: false });
     const posts = chatRoutes();
-    expect(await switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, { ...FAST, exitTimeoutMs: 600 })).toBeUndefined();
+    const p = switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, { ...FAST, exitTimeoutMs: 600 });
+    await vi.advanceTimersByTimeAsync(800);
+    expect(await p).toBeUndefined();
     expect(chunks).toEqual(['\x03', EXIT_COMMAND, '\r']);
     expect(posts).toEqual([]);
     expect(toasts().map((x) => x.msg)).toEqual([
@@ -313,7 +325,9 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
     unreg?.();
     unreg = undefined;
     useStore.setState({ toasts: [] });
-    expect(await switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST)).toBeUndefined();
+    const p2 = switchActiveCliToChat('m', 't1', { kind: 'claude', session: S1 }, FAST);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await p2).toBeUndefined();
     expect(toasts().map((x) => x.msg)).toEqual([
       'Claude Code could not be asked to exit: its terminal is not shown on this page. Show the terminal, then try again.',
     ]);
@@ -338,11 +352,29 @@ describe('Bidirectional Chat <-> Local CLI switching', () => {
       true,
     );
 
+    // The actions the chat says in its pane's header, drawn as the header
+    // draws them (PaneHeader.tsx).
+    const store = createPaneHeaderStore();
+    function Header() {
+      const { actions } = usePaneHeaderContent(store);
+      return createElement(PaneHeaderActions, { config: { actions }, label: 'Chat' });
+    }
     await act(async () => {
-      root.render(createElement(ChatHeader, { m: 'm', pane: 'view:v1', view: VIEW, home: '/home/u' }));
+      root.render(
+        createElement(
+          'div',
+          null,
+          createElement(Header),
+          createElement(
+            PaneHeaderSlot.Provider,
+            { value: store },
+            createElement(ChatHeaderActions, { m: 'm', pane: 'view:v1', view: VIEW }),
+          ),
+        ),
+      );
     });
 
-    const btn = host.querySelector<HTMLButtonElement>('button[data-chat-action="terminal"]');
+    const btn = host.querySelector<HTMLButtonElement>('button[data-action="chat.terminal"]');
     expect(btn).not.toBeNull();
     expect(btn!.getAttribute('aria-label')).toBe('Continue in Terminal');
   });

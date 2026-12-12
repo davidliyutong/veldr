@@ -1,4 +1,4 @@
-// The phone's chat connection (web/src/plugins/chat/chatSource.ts ChatConn):
+// The phone's chat connection (web/src/conversation/chatProtocol.ts ChatConn):
 // the chat sources' subscriptions and commands on the phone's operations
 // (MobileOpsClient), so that what the chat pages do keeps the operation
 // set's guards: the device class's routes, the bounded queues, and an
@@ -12,9 +12,8 @@
 // wait (offline); when a session comes they attach again after the last
 // stored event their source has (handler.from()), so only what came
 // meanwhile is sent.
-import type { ChatConn } from '../../../web/src/plugins/chat/chatSource.ts';
-import { CommandError, type AttachedWindow, type SubHandler, type Subscription } from '../../../web/src/plugins/chat/connection.ts';
-import type { Command, Event } from '../../../web/src/plugins/chat/protocol.ts';
+import type { AttachedWindow, ChatConn, Command, Event, SubHandler, Subscription } from '../../../web/src/conversation/chatProtocol.ts';
+import { CommandError } from '../../../web/src/conversation/chatSourceCore.ts';
 import { MobileActionUncertainError, type MobileOpsClient, type MobileWireEvent, type MobileWireReply } from '../ops/index.ts';
 
 interface Sub {

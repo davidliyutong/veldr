@@ -34,6 +34,7 @@ import { dictationComposerSent, useDictation } from './dictation';
 import { attachEditorDictation, useEditorDictationTargets } from './editorDictation';
 import { createInlineCompleteManager } from './inlineComplete';
 import { toggleDictation } from './MicButton';
+import { followPinned } from './pinned';
 import { installPushToTalk } from './pushToTalk';
 import { ResultOverlay } from './ResultOverlay';
 import { SpeechButton } from './SpeechButton';
@@ -233,6 +234,9 @@ export function AiHostBridge() {
       if (d.target?.kind === 'editor' && !state.targets[d.target.id]) d.endIfTarget({ kind: 'editor', id: d.target.id });
     });
 
+    // Results pinned as panes go with their panes (pinned.ts).
+    const offPinned = followPinned();
+
     const offPtt = installPushToTalk({
       isEnabled: dictationAvailable,
       isListening: () => ['connecting', 'listening'].includes(useDictation.getState().phase),
@@ -244,6 +248,7 @@ export function AiHostBridge() {
     });
 
     return () => {
+      offPinned();
       offPtt();
       offCompWatch();
       offTermWatch();

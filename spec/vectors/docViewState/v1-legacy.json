@@ -1,0 +1,189 @@
+{
+  "note": "Legacy v1 Tier 2 localStorage envelope written by the pre-refactor monolithic DocViewStateStore (web/src/lib/docViewState.ts before defineDocViewKind). Every valid entry across code, markdown, pdf, and preview must hydrate accurately; every corrupt or tampered entry must be rejected safely without affecting valid neighbors.",
+  "namespace": "docViewState",
+  "envelope": {
+    "v": 1,
+    "entries": [
+      [
+        "local\u0000/Users/dev/project/src/index.ts",
+        {
+          "kind": "code",
+          "scrollTop": 480.25,
+          "scrollLeft": 16,
+          "line": 42,
+          "col": 7
+        }
+      ],
+      [
+        "ssh-gpu\u0000/srv/app/README.md",
+        {
+          "kind": "markdown",
+          "mode": "split",
+          "topLine": 18.375,
+          "scrollTop": 512.5,
+          "previewScrollTop": 740
+        }
+      ],
+      [
+        "ssh-gpu\u0000/srv/app/notes with spaces/guide.md",
+        {
+          "kind": "markdown",
+          "mode": "source",
+          "topLine": 1
+        }
+      ],
+      [
+        "local\u0000/Users/dev/papers/architecture.pdf",
+        {
+          "kind": "pdf",
+          "page": 11,
+          "scaleValue": "page-width",
+          "scrollTopRatio": 0.625,
+          "scrollLeftRatio": 0.05
+        }
+      ],
+      [
+        "ssh-gpu\u0000/data/reports/2026-q1.pdf",
+        {
+          "kind": "pdf",
+          "page": 3,
+          "scaleValue": "1.25",
+          "scrollTopRatio": 0,
+          "scrollLeftRatio": 0
+        }
+      ],
+      [
+        "local\u0000/Users/dev/logs/server.log",
+        {
+          "kind": "preview",
+          "scrollTop": 1920,
+          "scrollLeft": 40,
+          "ratio": 0.8125
+        }
+      ],
+      [
+        "local\u0000/Users/dev/project/minimal.ts",
+        {
+          "kind": "code",
+          "scrollTop": 120,
+          "scrollLeft": 0
+        }
+      ],
+      [
+        "local\u0000/tampered/code-with-viewstate.ts",
+        {
+          "kind": "code",
+          "scrollTop": 100,
+          "scrollLeft": 0,
+          "viewState": { "cursorState": [], "injected": true }
+        }
+      ],
+      [
+        "local\u0000/tampered/code-negative-scroll.ts",
+        {
+          "kind": "code",
+          "scrollTop": -5,
+          "scrollLeft": 0
+        }
+      ],
+      [
+        "local\u0000/tampered/code-zero-line.ts",
+        {
+          "kind": "code",
+          "scrollTop": 10,
+          "scrollLeft": 0,
+          "line": 0
+        }
+      ],
+      [
+        "local\u0000/tampered/markdown-bad-mode.md",
+        {
+          "kind": "markdown",
+          "mode": "exec",
+          "topLine": 5
+        }
+      ],
+      [
+        "local\u0000/tampered/markdown-zero-line.md",
+        {
+          "kind": "markdown",
+          "mode": "split",
+          "topLine": 0
+        }
+      ],
+      [
+        "local\u0000/tampered/pdf-xss-scale.pdf",
+        {
+          "kind": "pdf",
+          "page": 2,
+          "scaleValue": "javascript:alert(1)",
+          "scrollTopRatio": 0.1,
+          "scrollLeftRatio": 0
+        }
+      ],
+      [
+        "local\u0000/tampered/pdf-huge-scale.pdf",
+        {
+          "kind": "pdf",
+          "page": 2,
+          "scaleValue": "999",
+          "scrollTopRatio": 0.1,
+          "scrollLeftRatio": 0
+        }
+      ],
+      [
+        "local\u0000/tampered/pdf-bad-ratio.pdf",
+        {
+          "kind": "pdf",
+          "page": 2,
+          "scaleValue": "auto",
+          "scrollTopRatio": 1.25,
+          "scrollLeftRatio": 0
+        }
+      ],
+      [
+        "local\u0000/tampered/pdf-zero-page.pdf",
+        {
+          "kind": "pdf",
+          "page": 0,
+          "scaleValue": "auto",
+          "scrollTopRatio": 0,
+          "scrollLeftRatio": 0
+        }
+      ],
+      [
+        "local\u0000/tampered/preview-bad-ratio.txt",
+        {
+          "kind": "preview",
+          "scrollTop": 10,
+          "ratio": -0.2
+        }
+      ],
+      [
+        "local\u0000/tampered/unknown-kind.bin",
+        {
+          "kind": "legacy.removed",
+          "scrollTop": 50
+        }
+      ],
+      [
+        "local\u0000/tampered/not-an-object.txt",
+        "corrupt-string-value"
+      ],
+      [
+        "local\u0000/tampered/missing-kind.txt",
+        {
+          "scrollTop": 100
+        }
+      ]
+    ]
+  },
+  "malformedPayloads": [
+    "not valid json {{{",
+    "null",
+    "[]",
+    "{\"v\":2,\"entries\":[]}",
+    "{\"v\":1,\"entries\":\"not-an-array\"}",
+    "{\"v\":1,\"entries\":[null,[123,{\"kind\":\"code\",\"scrollTop\":1,\"scrollLeft\":0}],[\"\",{\"kind\":\"code\",\"scrollTop\":1,\"scrollLeft\":0}]]}"
+  ]
+}

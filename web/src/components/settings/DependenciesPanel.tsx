@@ -1,16 +1,20 @@
 // Standalone settings panel for managed external dependency update channels,
 // manual version overrides with rollback, and Dependency Doctor diagnostics
-// (/api/p/deps/*). An override is set in a dialog (ui/Dialog) opened from
-// its dependency's row; statuses, sources, failure codes and the machines'
-// states are said in words (a code a newer hub sends that this UI does not
-// know is said generically, the code only in its tooltip), and times as how
-// long ago, the exact time in their tooltip.
+// (/api/p/deps/*), each a kit Card: the channel with its actions (an
+// ActionBar, one line), the dependencies and the machines in the kit's
+// Table. An override is set in a dialog (ui/Dialog) opened from its
+// dependency's row (its button or its menu); an action the user cannot take
+// says why (view only, not an administrator, offline, no mirror). Statuses,
+// sources, failure codes and the machines' states are said in words (a code
+// a newer hub sends that this UI does not know is said generically, the code
+// only in its tooltip), and times as how long ago, the exact time in their
+// tooltip.
 //
-// Uses canonical CSS design tokens only (zero hardcoded hex/rgb colors) and
-// resolves labels via hasMessage(k) ? t(k) : depsEn[k] so it works both before
-// and after depsEn/depsZhCN are spread into web/src/i18n/{en,zh-CN}.ts.
+// Styles are settings.css's deps-* rules (no inline styles), and labels
+// resolve via hasMessage(k) ? t(k) : depsEn[k] so it works both before and
+// after depsEn/depsZhCN are spread into web/src/i18n/{en,zh-CN}.ts.
 import { confirmDialog } from '../../dialog';
-import { useCallback, useEffect, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, RefreshCw, RotateCcw, ShieldAlert, SlidersHorizontal } from 'lucide-react';
 import { providerName, useProviders } from '../../ai/providers';
 import { agentKind } from '../../conversation/kinds';
@@ -37,7 +41,20 @@ import {
 import { hasMessage, locale, t } from '../../i18n';
 import { coreVersion } from '../../lib/machine';
 import { useStore } from '../../state/store';
-import { Dialog, since, StatusBadge, type Status } from '../../ui';
+import {
+  ActionBar,
+  Card,
+  Dialog,
+  disabledTriggerProps,
+  IconButton,
+  since,
+  StatusBadge,
+  Table,
+  Tooltip,
+  type DisabledReason,
+  type Status,
+  type TableColumn,
+} from '../../ui';
 import { depsEn, type DepsMessageKey } from '../../i18n/deps.en';
 import { registerPageItems } from './pages';
 
@@ -148,9 +165,9 @@ function When({ iso, words }: { iso: string; words?: (when: string) => string })
   if (Number.isNaN(ms)) return null;
   const when = since(ms);
   return (
-    <time dateTime={iso} title={new Date(ms).toLocaleString(locale)}>
-      {words ? words(when) : when}
-    </time>
+    <Tooltip content={new Date(ms).toLocaleString(locale)}>
+      <time dateTime={iso}>{words ? words(when) : when}</time>
+    </Tooltip>
   );
 }
 
@@ -178,59 +195,6 @@ function providerLabel(p: HubProviderDoctorItem, names: ReadonlyMap<string, stri
   }
   return names.get(p.id) ?? (p.type === 'local' ? dt('deps.doctor.provider.local') : p.id);
 }
-
-const panelWrapStyle: CSSProperties = {
-  display: 'flex',
-  flexDirection: 'column',
-  gap: '14px',
-};
-
-const cardStyle: CSSProperties = {
-  border: '1px solid var(--line)',
-  borderRadius: 'var(--radius)',
-  background: 'var(--bg-1)',
-  padding: '12px 14px',
-  display: 'flex',
-  flexDirection: 'column',
-  gap: '10px',
-};
-
-const headerRowStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  justifyContent: 'space-between',
-  gap: '8px',
-  flexWrap: 'wrap',
-};
-
-const actionsRowStyle: CSSProperties = {
-  display: 'flex',
-  alignItems: 'center',
-  gap: '6px',
-  flexWrap: 'wrap',
-};
-
-const tableStyle: CSSProperties = {
-  width: '100%',
-  borderCollapse: 'collapse',
-  fontSize: 'var(--fs-md)',
-  fontVariantNumeric: 'tabular-nums',
-};
-
-const thStyle: CSSProperties = {
-  textAlign: 'left',
-  padding: '6px 10px 6px 0',
-  color: 'var(--fg-dim)',
-  borderBottom: '1px solid var(--line)',
-  fontWeight: 500,
-  fontSize: 'var(--fs-sm)',
-};
-
-const tdStyle: CSSProperties = {
-  padding: '8px 10px 8px 0',
-  borderBottom: '1px solid var(--line)',
-  verticalAlign: 'top',
-};
 
 interface OverrideFormState {
   version: string;
@@ -434,9 +398,16 @@ function OverrideDialog({
         <button type="button" data-dep-override-cancel onClick={onCancel}>
           {dt('deps.override.cancel')}
         </button>
-        <button type="submit" className="primary" disabled={saving} data-dep-override-save={dep.id}>
-          {saving ? dt('deps.override.saving') : dt('deps.override.save')}
-        </button>
+        <Tooltip disabledReason={saving ? 'running' : undefined}>
+          <button
+            type="submit"
+            className="primary"
+            data-dep-override-save={dep.id}
+            {...disabledTriggerProps(saving ? 'running' : undefined)}
+          >
+            {saving ? dt('deps.override.saving') : dt('deps.override.save')}
+          </button>
+        </Tooltip>
       </div>
     </Dialog>
   );
@@ -561,10 +532,193 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
     );
   }
 
-  const checkDisabled = !canMutate || checking || Boolean(status?.offline) || (status?.channel === 'pinned' && !status?.manifestUrl);
+  // Why a change cannot be made, and why updates cannot be checked for.
+  const mutateReason: DisabledReason | undefined = canMutate ? undefined : viewOnly ? 'viewOnly' : 'noPermission';
+  const checkReason: DisabledReason | undefined =
+    mutateReason ??
+    (status?.offline
+      ? { text: dt('deps.channel.offlineNote') }
+      : status?.channel === 'pinned' && !status?.manifestUrl
+        ? { text: dt('deps.channel.airgapNote') }
+        : undefined);
+  const override = (dep: ManagedDepDoctorItem) => {
+    setError(null);
+    setEditing(dep);
+  };
+  const rollback = async (dep: ManagedDepDoctorItem) => {
+    const pinned = dep.override;
+    if (!pinned) return;
+    // The pin, who made it and why are lost: said first.
+    const ok = await confirmDialog({
+      title: dt('deps.override.rollbackTitle', { dep: depLabel(dep.id) }),
+      message: dt('deps.override.rollbackConfirm', {
+        dep: depLabel(dep.id),
+        version: dep.effectiveVersion,
+        by: pinned.pinnedBy,
+        reason: pinned.reason ? ` (${pinned.reason})` : '',
+      }),
+      confirm: dt('deps.override.rollback'),
+      danger: true,
+    });
+    if (ok) void onRollback(dep.id);
+  };
+
+  const depColumns: TableColumn<ManagedDepDoctorItem>[] = [
+    {
+      key: 'dep',
+      header: dt('deps.table.dep'),
+      width: 'minmax(10rem, 1.4fr)',
+      cell: (dep) => (
+        <div className="deps-cell">
+          <span className="ellipsis">{depLabel(dep.id)}</span>
+          {dep.override && (
+            <span className="muted small ellipsis" data-dep-pinned>
+              <When iso={dep.override.pinnedAt} words={(when) => dt('deps.override.pinnedMeta', { by: dep.override!.pinnedBy, when })} />
+              {dep.override.reason ? ` · ${dep.override.reason}` : ''}
+            </span>
+          )}
+        </div>
+      ),
+    },
+    {
+      key: 'active',
+      header: dt('deps.table.active'),
+      width: 'minmax(9rem, 1.2fr)',
+      cell: (dep) => (
+        <div className="deps-cell">
+          <span className="ellipsis">
+            <span className="mono">{dep.effectiveVersion}</span> <span className="muted small">({sourceLabel(dep.source)})</span>
+          </span>
+          {/* Where else a version comes from, when it is another one. */}
+          <OtherVersions dep={dep} />
+        </div>
+      ),
+    },
+    {
+      key: 'status',
+      header: dt('deps.table.status'),
+      width: 'minmax(7rem, 1fr)',
+      cell: (dep) => (
+        <span data-dep-status={dep.status}>
+          <StatusBadge status={depStatus(dep.status)}>{statusLabel(dep.status)}</StatusBadge>
+        </span>
+      ),
+    },
+    {
+      key: 'actions',
+      header: dt('deps.table.actions'),
+      width: 'max-content',
+      cell: (dep) => {
+        const isRollingBack = rollingBackId === dep.id;
+        return (
+          <span className="deps-actions">
+            <IconButton
+              icon={SlidersHorizontal}
+              label={dt('deps.override.button')}
+              hasPopup="dialog"
+              data-dep-override-btn={dep.id}
+              disabledReason={mutateReason}
+              onPress={() => override(dep)}
+            />
+            {dep.override && (
+              <IconButton
+                icon={RotateCcw}
+                label={isRollingBack ? dt('deps.override.rollingBack') : dt('deps.override.rollback')}
+                busy={isRollingBack}
+                data-dep-rollback-btn={dep.id}
+                disabledReason={mutateReason ?? (isRollingBack ? 'running' : undefined)}
+                onPress={() => void rollback(dep)}
+              />
+            )}
+          </span>
+        );
+      },
+    },
+  ];
+
+  const machineColumns: TableColumn<MachineDepDoctorItem>[] = [
+    {
+      key: 'machine',
+      header: dt('deps.doctor.machine'),
+      width: 'minmax(7rem, 1.2fr)',
+      compare: (a, b) => a.label.localeCompare(b.label),
+      cell: (m) => <span className="ellipsis">{m.label}</span>,
+    },
+    {
+      key: 'connection',
+      header: dt('deps.doctor.connection'),
+      width: 'minmax(6rem, 1fr)',
+      cell: (m) => (
+        <span data-doctor-connection={m.status}>
+          <StatusBadge status={machineStatus(m.status)}>{connectionLabel(m.status)}</StatusBadge>
+        </span>
+      ),
+    },
+    {
+      key: 'platform',
+      header: dt('deps.doctor.platform'),
+      width: 'minmax(5rem, 0.8fr)',
+      cell: (m) => <span className="mono ellipsis">{m.platform ?? '–'}</span>,
+    },
+    {
+      key: 'core',
+      header: dt('deps.doctor.core'),
+      width: 'minmax(6rem, 1fr)',
+      cell: (m) => (
+        <span className="ellipsis" data-doctor-core={m.core?.kind ?? ''}>
+          {m.core
+            ? `${t(m.core.kind === 'internal' ? 'core.kind.internal' : 'core.kind.herdrCore')} ${coreVersion(m.core.version)}`.trim()
+            : '–'}
+        </span>
+      ),
+    },
+    {
+      key: 'sdk',
+      header: dt('deps.doctor.sdk'),
+      width: 'minmax(8rem, 1.2fr)',
+      cell: (m) => (
+        <div className="deps-cell" data-doctor-sdk={m.sdk.state}>
+          <StatusBadge status={SDK_STATUS[m.sdk.state] ?? 'unavailable'}>
+            {word('deps.doctor.sdk', m.sdk.state, 'deps.doctor.sdk.unknown')}
+            {m.sdk.version ? ` ${m.sdk.version}` : ''}
+          </StatusBadge>
+          {m.sdk.errorCode && (
+            <Tooltip content={dt('deps.doctor.errorCode', { code: m.sdk.errorCode })}>
+              <span className="muted small ellipsis" data-doctor-sdk-error data-code={m.sdk.errorCode}>
+                {codeWords(m.sdk.errorCode, 'deps.doctor.sdk.errorOther')}
+              </span>
+            </Tooltip>
+          )}
+          {m.sdk.checkedAt && (
+            <span className="muted small ellipsis">
+              <When iso={m.sdk.checkedAt} words={(when) => dt('deps.doctor.checkedAt', { when })} />
+            </span>
+          )}
+        </div>
+      ),
+    },
+    {
+      key: 'clis',
+      header: dt('deps.doctor.clis'),
+      width: 'minmax(8rem, 1.4fr)',
+      cell: (m) => (
+        <span className="small ellipsis" data-doctor-clis>
+          {m.clis.length > 0
+            ? m.clis
+                .map((c) => {
+                  const name = agentKind(c.kind)?.title ?? c.kind;
+                  if (c.version) return dt('deps.doctor.cliVersion', { name, version: c.version });
+                  return c.available ? name : dt('deps.doctor.cliMissing', { name });
+                })
+                .join(', ')
+            : '–'}
+        </span>
+      ),
+    },
+  ];
 
   return (
-    <div style={panelWrapStyle} data-deps-panel>
+    <div className="deps-panel" data-deps-panel>
       {!canMutate && (
         <div className="callout" role="note" data-deps-admin-note>
           <ShieldAlert />
@@ -581,7 +735,7 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
 
       {checkResult && (
         <div className="callout" role="status" data-deps-check-result>
-          <CheckCircle2 style={{ color: 'var(--done)' }} />
+          <CheckCircle2 className="deps-done" />
           <span>
             {checkResult.changed.length === 0
               ? dt('deps.channel.upToDate', { seq: checkResult.seq, channel: channelName(checkResult.channel) })
@@ -595,19 +749,33 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
       )}
 
       {/* 1. Update Channel Summary */}
-      <section style={cardStyle} data-deps-channel-summary>
-        <div style={headerRowStyle}>
-          <h4 className="settings-group" style={{ margin: 0 }}>
-            {dt('deps.channel.title')}
-          </h4>
-          <div style={actionsRowStyle}>
-            <button type="button" className="sm" disabled={refreshing} data-deps-refresh-btn onClick={() => void onRefresh()}>
-              <RefreshCw /> {dt('deps.doctor.refresh')}
-            </button>
-            <button type="button" className="sm" disabled={checkDisabled} data-deps-check-btn onClick={() => void onCheckUpdates()}>
-              <RefreshCw /> {checking ? dt('deps.channel.checking') : dt('deps.channel.checkButton')}
-            </button>
-          </div>
+      <Card className="deps-card" data-deps-channel-summary="">
+        <div className="deps-card-head">
+          <h4 className="settings-group">{dt('deps.channel.title')}</h4>
+          <ActionBar
+            label={dt('deps.channel.title')}
+            items={[
+              {
+                id: 'refresh',
+                label: dt('deps.doctor.refresh'),
+                icon: RefreshCw,
+                kind: 'text',
+                priority: 1,
+                busy: refreshing,
+                onPress: () => void onRefresh(),
+              },
+              {
+                id: 'check',
+                label: checking ? dt('deps.channel.checking') : dt('deps.channel.checkButton'),
+                icon: RefreshCw,
+                kind: 'text',
+                priority: 2,
+                busy: checking,
+                disabledReason: checkReason,
+                onPress: () => void onCheckUpdates(),
+              },
+            ]}
+          />
         </div>
 
         {status && (
@@ -645,102 +813,45 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
             )}
           </>
         )}
-      </section>
+      </Card>
 
       {/* 2. Managed Dependencies: the version in use, its state, and an override (in a dialog) or its rollback. */}
-      <section style={cardStyle} data-deps-table-section>
-        <h4 className="settings-group" style={{ margin: 0 }}>
-          {dt('deps.table.title')}
-        </h4>
-        <table style={tableStyle} data-deps-table>
-          <thead>
-            <tr>
-              <th scope="col" style={thStyle}>
-                {dt('deps.table.dep')}
-              </th>
-              <th scope="col" style={thStyle}>
-                {dt('deps.table.active')}
-              </th>
-              <th scope="col" style={thStyle}>
-                {dt('deps.table.status')}
-              </th>
-              <th scope="col" style={thStyle}>
-                {dt('deps.table.actions')}
-              </th>
-            </tr>
-          </thead>
-          <tbody>
-            {(doctor?.dependencies ?? []).map((dep) => {
-              const isRollingBack = rollingBackId === dep.id;
-              const pinned = dep.override;
-              return (
-                <tr key={dep.id} data-dep-row={dep.id}>
-                  <td style={tdStyle}>
-                    <div>{depLabel(dep.id)}</div>
-                    {pinned && (
-                      <div className="muted small" data-dep-pinned>
-                        <When iso={pinned.pinnedAt} words={(when) => dt('deps.override.pinnedMeta', { by: pinned.pinnedBy, when })} />
-                        {pinned.reason ? ` · ${pinned.reason}` : ''}
-                      </div>
-                    )}
-                  </td>
-                  <td style={tdStyle}>
-                    <span className="mono">{dep.effectiveVersion}</span> <span className="muted small">({sourceLabel(dep.source)})</span>
-                    {/* Where else a version comes from, when it is another one. */}
-                    <OtherVersions dep={dep} />
-                  </td>
-                  <td style={tdStyle}>
-                    <span data-dep-status={dep.status}>
-                      <StatusBadge status={depStatus(dep.status)}>{statusLabel(dep.status)}</StatusBadge>
-                    </span>
-                  </td>
-                  <td style={tdStyle}>
-                    <div style={{ ...actionsRowStyle, whiteSpace: 'nowrap' }}>
-                      <button
-                        type="button"
-                        className="ghost sm"
-                        disabled={!canMutate}
-                        data-dep-override-btn={dep.id}
-                        onClick={() => {
-                          setError(null);
-                          setEditing(dep);
-                        }}
-                      >
-                        <SlidersHorizontal /> {dt('deps.override.button')}
-                      </button>
-                      {pinned && (
-                        <button
-                          type="button"
-                          className="ghost sm"
-                          disabled={!canMutate || isRollingBack}
-                          data-dep-rollback-btn={dep.id}
-                          onClick={async () => {
-                            // The pin, who made it and why are lost: said first.
-                            const ok = await confirmDialog({
-                              title: dt('deps.override.rollbackTitle', { dep: depLabel(dep.id) }),
-                              message: dt('deps.override.rollbackConfirm', {
-                                dep: depLabel(dep.id),
-                                version: dep.effectiveVersion,
-                                by: pinned.pinnedBy,
-                                reason: pinned.reason ? ` (${pinned.reason})` : '',
-                              }),
-                              confirm: dt('deps.override.rollback'),
-                              danger: true,
-                            });
-                            if (ok) void onRollback(dep.id);
-                          }}
-                        >
-                          <RotateCcw /> {isRollingBack ? dt('deps.override.rollingBack') : dt('deps.override.rollback')}
-                        </button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </section>
+      <Card className="deps-card" data-deps-table-section="">
+        <h4 className="settings-group">{dt('deps.table.title')}</h4>
+        <div className="deps-table" data-deps-table>
+          <Table<ManagedDepDoctorItem>
+            label={dt('deps.table.title')}
+            items={doctor?.dependencies ?? []}
+            getKey={(dep) => dep.id}
+            textValue={(dep) => depLabel(dep.id)}
+            columns={depColumns}
+            rowMenu={({ items: [dep] }) =>
+              dep
+                ? [
+                    {
+                      label: dt('deps.override.button'),
+                      icon: <SlidersHorizontal />,
+                      disabled: !!mutateReason,
+                      disabledReason: mutateReason,
+                      run: () => override(dep),
+                    },
+                    ...(dep.override
+                      ? [
+                          {
+                            label: dt('deps.override.rollback'),
+                            icon: <RotateCcw />,
+                            disabled: !!mutateReason || rollingBackId === dep.id,
+                            disabledReason: mutateReason,
+                            run: () => void rollback(dep),
+                          },
+                        ]
+                      : []),
+                  ]
+                : []
+            }
+          />
+        </div>
+      </Card>
 
       {editing && canMutate && (
         <OverrideDialog
@@ -753,16 +864,12 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
 
       {/* 3. Dependency Doctor Matrix (Hub Providers & Machines) */}
       {doctor && (
-        <section style={cardStyle} data-deps-doctor-section>
-          <h4 className="settings-group" style={{ margin: 0 }}>
-            {dt('deps.doctor.title')}
-          </h4>
-          <p className="setting-desc" style={{ margin: 0 }}>
-            {dt('deps.doctor.note')}
-          </p>
+        <Card className="deps-card" data-deps-doctor-section="">
+          <h4 className="settings-group">{dt('deps.doctor.title')}</h4>
+          <p className="setting-desc">{dt('deps.doctor.note')}</p>
 
           {doctor.hubProviders.length > 0 && (
-            <div style={actionsRowStyle} data-deps-doctor-providers>
+            <div className="deps-providers" data-deps-doctor-providers>
               <span className="muted small">{dt('deps.doctor.hubProviders')}:</span>
               {doctor.hubProviders.map((p) => {
                 const isolation = p.isolation ? word('deps.doctor.isolation', p.isolation, 'deps.doctor.isolation.other') : undefined;
@@ -788,77 +895,17 @@ export function DependenciesPanel({ viewOnly = false, isAdmin = !viewOnly }: Dep
           {doctor.machines.length === 0 ? (
             <div className="muted small">{dt('deps.doctor.noMachines')}</div>
           ) : (
-            <table style={tableStyle} data-deps-doctor-machines>
-              <thead>
-                <tr>
-                  <th scope="col" style={thStyle}>
-                    {dt('deps.doctor.machine')}
-                  </th>
-                  <th scope="col" style={thStyle}>
-                    {dt('deps.doctor.connection')}
-                  </th>
-                  <th scope="col" style={thStyle}>
-                    {dt('deps.doctor.platform')}
-                  </th>
-                  <th scope="col" style={thStyle}>
-                    {dt('deps.doctor.core')}
-                  </th>
-                  <th scope="col" style={thStyle}>
-                    {dt('deps.doctor.sdk')}
-                  </th>
-                  <th scope="col" style={thStyle}>
-                    {dt('deps.doctor.clis')}
-                  </th>
-                </tr>
-              </thead>
-              <tbody>
-                {doctor.machines.map((m) => (
-                  <tr key={m.id} data-doctor-machine={m.id}>
-                    <td style={tdStyle}>{m.label}</td>
-                    <td style={tdStyle} data-doctor-connection={m.status}>
-                      <StatusBadge status={machineStatus(m.status)}>{connectionLabel(m.status)}</StatusBadge>
-                    </td>
-                    <td style={tdStyle} className="mono">
-                      {m.platform ?? '–'}
-                    </td>
-                    <td style={tdStyle} data-doctor-core={m.core?.kind ?? ''}>
-                      {m.core
-                        ? `${t(m.core.kind === 'internal' ? 'core.kind.internal' : 'core.kind.herdrCore')} ${coreVersion(m.core.version)}`.trim()
-                        : '–'}
-                    </td>
-                    <td style={tdStyle} data-doctor-sdk={m.sdk.state}>
-                      <StatusBadge status={SDK_STATUS[m.sdk.state] ?? 'unavailable'}>
-                        {word('deps.doctor.sdk', m.sdk.state, 'deps.doctor.sdk.unknown')}
-                        {m.sdk.version ? ` ${m.sdk.version}` : ''}
-                      </StatusBadge>
-                      {m.sdk.errorCode && (
-                        <div className="muted small" data-doctor-sdk-error title={dt('deps.doctor.errorCode', { code: m.sdk.errorCode })}>
-                          {codeWords(m.sdk.errorCode, 'deps.doctor.sdk.errorOther')}
-                        </div>
-                      )}
-                      {m.sdk.checkedAt && (
-                        <div className="muted small">
-                          <When iso={m.sdk.checkedAt} words={(when) => dt('deps.doctor.checkedAt', { when })} />
-                        </div>
-                      )}
-                    </td>
-                    <td style={tdStyle} className="small" data-doctor-clis>
-                      {m.clis.length > 0
-                        ? m.clis
-                            .map((c) => {
-                              const name = agentKind(c.kind)?.title ?? c.kind;
-                              if (c.version) return dt('deps.doctor.cliVersion', { name, version: c.version });
-                              return c.available ? name : dt('deps.doctor.cliMissing', { name });
-                            })
-                            .join(', ')
-                        : '–'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <div className="deps-table" data-deps-doctor-machines>
+              <Table<MachineDepDoctorItem>
+                label={dt('deps.doctor.title')}
+                items={doctor.machines}
+                getKey={(m) => m.id}
+                textValue={(m) => m.label}
+                columns={machineColumns}
+              />
+            </div>
           )}
-        </section>
+        </Card>
       )}
     </div>
   );

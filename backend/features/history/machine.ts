@@ -3,14 +3,14 @@
 import { defineMachine } from '#machine/feature.ts';
 import { machineWorker } from '#machine/state-worker.ts';
 import { StateWorker } from '#shared/lib/state-worker.ts';
-import { historyOperations, type HistoryEnvironment, type HistoryMachineOptions } from './machine/operations.ts';
+import { historyOperations, type HistoryEnvironment, type HistoryMachineOptions, type HistoryWorkerData } from './machine/operations.ts';
 import { historyProtocol } from './protocol.ts';
 
 export function historyMachine(o: HistoryMachineOptions = {}) {
   return defineMachine(historyProtocol, (env) => {
     const config: HistoryEnvironment = { base: env.base, home: env.home, hcSocket: env.hcSocket };
     const worker = new StateWorker<ReturnType<typeof historyOperations>>(() =>
-      machineWorker({ kind: 'history', config, timing: o.timing }),
+      machineWorker<HistoryWorkerData>({ kind: 'history', config, timing: o.timing }),
     );
     // The capture tests share an in-memory clock and inspect the memo.
     const local = o.now || o.memory ? historyOperations(config, o) : undefined;

@@ -1,16 +1,18 @@
-// The vault panel's variables: the list (never their values, except one
-// revealed on request), user-defined groups with ungrouped fallback, what
-// machines may read each, changes of several at once and the editor in a
-// dialog. Variables are chosen with their boxes (Shift takes a range) or
-// with ⌘/Ctrl- and Shift-clicks on their rows (ui/useSelection.ts): the
-// rows shown only, so a filter or a folded group takes rows out of the
-// choice; Escape clears it, ⌘/Ctrl+A takes every row, Delete removes the
-// chosen after one question. A double click on a name, or F2, renames it
-// in place.
-import { useEffect, useMemo, useState } from 'react';
+// The vault panel's variables (docs/features/30-variable-vault.md): one
+// list of the kit's (never their values, except one revealed on request),
+// filtered by a text and by a group, a dropdown of the user's groups (they
+// grow, so not pills); with every group shown, the rows keep the groups'
+// order and each names its group. The list selects several the kit's way
+// (⌘/Ctrl- and Shift-clicks, or the header's Select, whose bar holds Select
+// all, the count and what acts on the chosen); Delete removes them after
+// one question; F2 or a double click on a name renames it in place. A row's
+// menu copies its value, edits it, moves it to a group, says who may read it
+// and deletes it; the empty space's adds a variable or a group, imports and
+// exports. Groups, moves and who may read are small forms anchored where
+// they were asked for; a variable is edited in a dialog.
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  ChevronDown,
-  ChevronRight,
+  ClipboardCopy,
   Download,
   Eye,
   EyeOff,
@@ -22,31 +24,63 @@ import {
   Monitor,
   Pencil,
   Plus,
-  Search,
   ShieldCheck,
+  TextCursorInput,
   Trash2,
-  X,
 } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { selectScope } from '../../selectionScope';
-import { errorText, loadVault, useVault, vaultApi, VaultCode, VaultError, type VaultGroup, type VaultVariable } from './api';
-import { Picker, type PickerItem } from '../../components/Picker';
+import { errorText, loadVault, useVault, vaultApi, type VaultGroup, type VaultVariable } from './api';
 import { FreshPassphrase } from './fields';
 import { openVaultExport, openVaultImport } from './dialogs';
-import { ways, widens, withFresh } from './proof';
-import { machineItems } from './shared';
-import { Badge, CopyButton, Dialog, EmptyState, InlineRename, Switch, renameClick, useSelection } from '../../ui';
-import { clickSelection, rangeOf } from '../../ui/selection';
+import { withFresh } from './proof';
+import { anchorNow, watchPresses } from './anchor';
+import { AccessPopover, Editor, GroupFormPopover, MovePopover } from './VariableForms';
+import {
+  Badge,
+  CopyButton,
+  copyWithFeedback,
+  disabledTriggerProps,
+  Dropdown,
+  EmptyState,
+  IconButton,
+  InlineRename,
+  List,
+  renameClick,
+  Tooltip,
+  usePanelHeader,
+  useSelectionMode,
+  type CollectionTargets,
+  type DisabledReason,
+  type DropdownItem,
+  type MenuEntry,
+  type PopoverAnchor,
+  type SelectionStore,
+} from '../../ui';
+import type { Selection } from '../../ui/selection';
 import { takeFocusedVariable, useVaultFocus } from './focus';
 
 const FILTER_ALL = '__all__';
 const FILTER_UNGROUPED = '__ungrouped__';
 
+/** How long a value shown stays shown (ms). */
+const REVEAL_MS = 30_000;
+
+/** A small form open, where it was asked for. */
+type Form =
+  | { kind: 'group'; group?: VaultGroup; anchor: PopoverAnchor }
+  | { kind: 'move'; names: string[]; anchor: PopoverAnchor }
+  | { kind: 'access'; names: string[]; anchor: PopoverAnchor };
+
+/** A value asked for that needs the passphrase first, and what it is for. */
+type Asking = { name: string; purpose: 'reveal' | 'copy' };
+
 export function Variables({ session }: { session: boolean }) {
   const variables = useVault((s) => s.variables);
   const groups = useVault((s) => s.groups);
+  const guard = useVault((s) => s.guard);
   const viewOnly = useStore((s) => s.viewOnly);
   const [query, setQuery] = useState('');
   // A variable pointed at (focus.ts) is found by its name.
@@ -55,21 +89,42 @@ export function Variables({ session }: { session: boolean }) {
     const name = takeFocusedVariable();
     if (name !== undefined) setQuery(name);
   }, [focus]);
+  useEffect(() => watchPresses(), []);
   const [groupFilter, setGroupFilter] = useState<string>(FILTER_ALL);
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [editing, setEditing] = useState<VaultVariable | 'new' | undefined>();
-  const [editingGroup, setEditingGroup] = useState<VaultGroup | 'new' | undefined>();
   const [renaming, setRenaming] = useState<string>();
-  const [renamingGroup, setRenamingGroup] = useState<string>();
-  const [bulkAccess, setBulkAccess] = useState(false);
-  const [bulkGroup, setBulkGroup] = useState(false);
+  const [form, setForm] = useState<Form>();
   const [bulkErr, setBulkErr] = useState('');
+  const mode = useSelectionMode();
+  const [selection, setSelection] = useState<Selection>({ selection: [] });
+  const store: SelectionStore = useMemo(() => ({ value: selection, set: setSelection }), [selection]);
+  // Values shown, by name; a value asked for that waits for the passphrase;
+  // a row's failure.
+  const [values, setValues] = useState<Record<string, string>>({});
+  const [asking, setAsking] = useState<Asking>();
+  const [pass, setPass] = useState('');
+  const [rowErr, setRowErr] = useState<Record<string, string>>({});
+  const list = useRef<HTMLDivElement>(null);
+
+  // A value shown hides itself a while after it was shown, each its own.
+  const shownAt = useRef(new Map<string, number>());
+  useEffect(() => {
+    const now = Date.now();
+    for (const name of [...shownAt.current.keys()]) if (values[name] === undefined) shownAt.current.delete(name);
+    for (const name of Object.keys(values)) if (!shownAt.current.has(name)) shownAt.current.set(name, now);
+    const ids = [...shownAt.current].map(([name, at]) =>
+      window.setTimeout(() => setValues(({ [name]: _gone, ...rest }) => rest), Math.max(0, at + REVEAL_MS - now)),
+    );
+    return () => ids.forEach((id) => window.clearTimeout(id));
+  }, [values]);
 
   // Fall back to All if the filtered group was deleted.
   const activeFilter =
     groupFilter === FILTER_ALL || groupFilter === FILTER_UNGROUPED || groups.some((g) => g.id === groupFilter) ? groupFilter : FILTER_ALL;
-
   const groupIds = useMemo(() => new Set(groups.map((g) => g.id)), [groups]);
+  const groupOf = (v: VaultVariable) => (v.group && groupIds.has(v.group) ? v.group : undefined);
+  const groupNames = useMemo(() => new Map(groups.map((g) => [g.id, g.name])), [groups]);
+
   const counts = useMemo(() => {
     const byGroup = new Map<string, number>();
     let ungrouped = 0;
@@ -80,9 +135,12 @@ export function Variables({ session }: { session: boolean }) {
     return { byGroup, ungrouped };
   }, [variables, groupIds]);
 
+  // The rows shown: filtered, and with every group shown in the groups'
+  // order (ungrouped last), each keeping the vault's order.
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return variables.filter((v) => {
+    const rank = new Map(groups.map((g, i) => [g.id, i]));
+    const out = variables.filter((v) => {
       if (activeFilter === FILTER_UNGROUPED) {
         if (v.group && groupIds.has(v.group)) return false;
       } else if (activeFilter !== FILTER_ALL) {
@@ -90,64 +148,31 @@ export function Variables({ session }: { session: boolean }) {
       }
       return !q || v.name.toLowerCase().includes(q) || v.description.toLowerCase().includes(q);
     });
-  }, [variables, activeFilter, groupIds, query]);
+    if (activeFilter !== FILTER_ALL || !groups.length) return out;
+    const at = (v: VaultVariable) => (v.group !== undefined ? (rank.get(v.group) ?? groups.length) : groups.length);
+    return out.sort((a, b) => at(a) - at(b));
+  }, [variables, activeFilter, groupIds, groups, query]);
 
-  const activeGroupObj =
+  const activeGroup =
     activeFilter !== FILTER_ALL && activeFilter !== FILTER_UNGROUPED ? groups.find((g) => g.id === activeFilter) : undefined;
-  const showGroupedSections = groups.length > 0 && activeFilter === FILTER_ALL;
-
-  const groupedSections = useMemo(() => {
-    if (!showGroupedSections) return [];
-    const q = query.trim();
-    const sections: Array<{ id: string; group?: VaultGroup; title: string; description?: string; items: VaultVariable[] }> = [];
-    for (const g of groups) {
-      const items = shown.filter((v) => v.group === g.id);
-      if (items.length > 0 || !q) sections.push({ id: g.id, group: g, title: g.name, description: g.description, items });
-    }
-    const ungrouped = shown.filter((v) => !v.group || !groupIds.has(v.group));
-    if (ungrouped.length > 0) sections.push({ id: FILTER_UNGROUPED, title: t('vault.group.none'), items: ungrouped });
-    return sections;
-  }, [showGroupedSections, groups, shown, groupIds, query]);
-
-  const visibleNames = useMemo(
-    () =>
-      showGroupedSections
-        ? groupedSections.flatMap((sec) => (collapsed[sec.id] ? [] : sec.items.map((v) => v.name)))
-        : shown.map((v) => v.name),
-    [showGroupedSections, groupedSections, collapsed, shown],
-  );
   const canChange = session && !viewOnly;
-  // The choice holds rows that are shown: one a filter or a folded group
-  // hides leaves it, so nothing is deleted or changed out of sight. The
-  // filter and the bar are outside the rows: a press there keeps it.
-  const sel = useSelection({
-    ids: visibleNames,
-    selectOnClick: true,
-    keepOutside: true,
-    onDelete: canChange ? (names) => void removeNames(names) : undefined,
-    onRename: canChange ? (name) => setRenaming(name) : undefined,
-  });
-  const selected = sel.selected;
-  const allShown = visibleNames.length > 0 && selected.length === visibleNames.length;
-  const someShown = selected.length > 0;
-
-  /** A row's checkbox: shift extends from the last one clicked in visible order. */
-  const toggle = (name: string, on: boolean, range: boolean) => {
-    const cur = sel.state;
-    const names = range && cur.anchor ? rangeOf(visibleNames, cur.anchor, name) : [name];
-    const rest = cur.selection.filter((n) => !names.includes(n));
-    sel.set({ selection: on ? [...rest, ...names] : rest, cursor: name, anchor: name });
-  };
+  /** Why a change cannot be made now. */
+  const changeReason: DisabledReason | undefined = viewOnly ? 'viewOnly' : !session ? { text: t('vault.needSession') } : undefined;
+  const picked = useMemo(() => {
+    const set = new Set(selection.selection);
+    return shown.filter((v) => set.has(v.name)).map((v) => v.name);
+  }, [selection, shown]);
 
   /** Deletes variables after one question that names them: one request
    * (the pages reload once); those another page removed first are not
-   * failures. */
+   * failures. Deleting cannot be undone (52, guards: a confirmation). */
   const removeNames = async (names: string[]) => {
     if (!names.length) return;
+    const one = names.length === 1;
     const ok = await confirmDialog({
-      title: t('vault.bulk.deleteTitle', { n: names.length }),
-      message: t('vault.bulk.deleteMessage', { names: names.join(', ') }),
-      confirm: t('vault.bulk.deleteConfirm', { n: names.length }),
+      title: one ? t('vault.deleteTitle') : t('vault.bulk.deleteTitle', { n: names.length }),
+      message: one ? t('vault.deleteMessage', { name: names[0] }) : t('vault.bulk.deleteMessage', { names: names.join(', ') }),
+      confirm: one ? t('vault.delete') : t('vault.bulk.deleteConfirm', { n: names.length }),
       danger: true,
     });
     if (!ok) return;
@@ -157,10 +182,9 @@ export function Variables({ session }: { session: boolean }) {
     } catch (e) {
       setBulkErr(errorText(e));
     }
-    sel.clear();
+    setSelection((s) => ({ ...s, selection: s.selection.filter((n) => !names.includes(n)) }));
     await loadVault();
   };
-  const removeSelected = () => removeNames(selected);
 
   const removeGroup = async (group: VaultGroup) => {
     const ok = await confirmDialog({
@@ -179,377 +203,374 @@ export function Variables({ session }: { session: boolean }) {
     }
   };
 
-  const toggleCollapse = (id: string) => setCollapsed((c) => ({ ...c, [id]: !c[id] }));
+  /** A value released to this page (shown, or copied): after a question,
+   * since it is recorded in the access log; where every Allow is verified
+   * and no authenticator can answer, the row asks for the passphrase. */
+  const release = async (name: string, purpose: Asking['purpose'], passphrase?: string) => {
+    if (passphrase === undefined) {
+      const copy = purpose === 'copy';
+      const ok = await confirmDialog({
+        title: copy ? t('vault.copyValueTitle') : t('vault.revealTitle'),
+        message: copy ? t('vault.copyValueMessage', { name }) : t('vault.revealMessage', { name }),
+        confirm: copy ? t('vault.copyValue') : t('vault.reveal'),
+      });
+      if (!ok) return;
+    }
+    const setErr = (text: string) => setRowErr((e) => ({ ...e, [name]: text }));
+    try {
+      const r = await withFresh({
+        guard,
+        purpose: { for: 'reveal', request: name },
+        needed: !!guard?.verifyEachAllow,
+        passphrase,
+        send: (fresh) => vaultApi.reveal(name, fresh),
+      });
+      if (r.done) {
+        setRowErr(({ [name]: _gone, ...rest }) => rest);
+        setAsking(undefined);
+        setPass('');
+        if (purpose === 'copy') await copyWithFeedback(r.value.value);
+        else setValues((v) => ({ ...v, [name]: r.value.value }));
+      } else if (r.reason === 'passphrase') {
+        setRowErr(({ [name]: _gone, ...rest }) => rest);
+        setAsking({ name, purpose });
+      } else setErr(t('vault.proof.cancelled'));
+    } catch (e) {
+      setErr(errorText(e));
+    }
+  };
+  const toggleValue = (name: string) => {
+    if (values[name] !== undefined) {
+      setValues(({ [name]: _gone, ...rest }) => rest);
+      return;
+    }
+    void release(name, 'reveal');
+  };
+  const copyValue = (name: string) => {
+    const shownValue = values[name];
+    if (shownValue !== undefined) void copyWithFeedback(shownValue);
+    else void release(name, 'copy');
+  };
 
-  const rowOf = (v: VaultVariable) => ({
-    v,
-    session,
-    selected: sel.isSelected(v.name),
-    onSelect: (on: boolean, range: boolean) => toggle(v.name, on, range),
-    // A click on the row with ⌘/Ctrl or Shift chooses, as its box does; a
-    // plain click on a row changes nothing (its boxes hold the choice).
-    onPick: (ev: React.MouseEvent) => {
-      if (clickSelection(ev) !== 'only') sel.click(ev, v.name);
+  /** The element of a row, for a form anchored under it. */
+  const rowOf = (name: string) => list.current?.querySelector(`[data-sel-id="${CSS.escape(name)}"]`) ?? null;
+  const openForm = (kind: 'move' | 'access', names: string[], at?: Element | null) =>
+    setForm({ kind, names, anchor: anchorNow(at ?? (names.length === 1 ? rowOf(names[0]) : null)) });
+  const newGroup = (at?: Element | null) => setForm({ kind: 'group', anchor: anchorNow(at) });
+
+  const exportReason: DisabledReason | undefined = viewOnly ? 'viewOnly' : !variables.length ? { text: t('vault.export.none') } : undefined;
+  /** The empty space's menu: add, a group, import and export. */
+  const blankMenu = (): MenuEntry[] => [
+    { label: t('vault.add'), icon: <Plus />, disabledReason: changeReason, disabled: !!changeReason, run: () => setEditing('new') },
+    { label: t('vault.group.add'), icon: <FolderPlus />, disabledReason: changeReason, disabled: !!changeReason, run: () => newGroup() },
+    ...(activeGroup
+      ? [
+          {
+            label: t('vault.group.rename'),
+            icon: <Pencil />,
+            disabledReason: changeReason,
+            disabled: !!changeReason,
+            run: () => setForm({ kind: 'group' as const, group: activeGroup, anchor: anchorNow() }),
+          },
+          {
+            label: t('vault.group.delete'),
+            icon: <Trash2 />,
+            danger: true,
+            disabledReason: changeReason,
+            disabled: !!changeReason,
+            run: () => void removeGroup(activeGroup),
+          },
+        ]
+      : []),
+    'sep',
+    {
+      label: t('vault.import.open'),
+      icon: <FileUp />,
+      disabledReason: viewOnly ? 'viewOnly' : undefined,
+      disabled: viewOnly,
+      run: () => openVaultImport(),
     },
-    onEdit: () => setEditing(v),
-    renaming: renaming === v.name,
-    onRename: canChange ? (on: boolean) => setRenaming(on ? v.name : undefined) : undefined,
+    {
+      label: picked.length ? t('vault.export.chosen', { n: picked.length }) : t('vault.export.open'),
+      icon: <Download />,
+      disabledReason: exportReason,
+      disabled: !!exportReason,
+      run: () => openVaultExport(picked),
+    },
+  ];
+
+  /** A row's menu, on it or on the chosen it is one of. */
+  const rowMenu = ({ keys: names }: CollectionTargets<VaultVariable>): MenuEntry[] => {
+    const one = names.length === 1 ? names[0] : undefined;
+    const sessionReason: DisabledReason | undefined = !session ? { text: t('vault.needSession') } : undefined;
+    const entries: MenuEntry[] = [];
+    if (one) {
+      entries.push(
+        {
+          label: t('vault.copyValue'),
+          icon: <ClipboardCopy />,
+          disabledReason: sessionReason,
+          disabled: !!sessionReason,
+          run: () => copyValue(one),
+        },
+        {
+          label: values[one] !== undefined ? t('vault.hide') : t('vault.reveal'),
+          icon: values[one] !== undefined ? <EyeOff /> : <Eye />,
+          disabledReason: values[one] === undefined ? sessionReason : undefined,
+          disabled: values[one] === undefined && !!sessionReason,
+          run: () => toggleValue(one),
+        },
+        'sep',
+        {
+          label: t('vault.editMenu'),
+          icon: <Pencil />,
+          disabledReason: sessionReason,
+          disabled: !!sessionReason,
+          run: () => setEditing(variables.find((v) => v.name === one)),
+        },
+        {
+          label: t('vault.rename'),
+          icon: <TextCursorInput />,
+          disabledReason: changeReason,
+          disabled: !!changeReason,
+          run: () => setRenaming(one),
+        },
+      );
+    } else {
+      entries.push({
+        label: t('vault.export.chosen', { n: names.length }),
+        icon: <Download />,
+        disabledReason: viewOnly ? 'viewOnly' : undefined,
+        disabled: viewOnly,
+        run: () => openVaultExport(names),
+      });
+    }
+    entries.push(
+      {
+        label: t('vault.bulk.group'),
+        icon: <FolderInput />,
+        disabledReason: groups.length ? sessionReason : { text: t('vault.group.noGroups') },
+        disabled: !groups.length || !!sessionReason,
+        run: () => openForm('move', names),
+      },
+      {
+        label: t('vault.bulk.access'),
+        icon: <Monitor />,
+        disabledReason: sessionReason,
+        disabled: !!sessionReason,
+        run: () => openForm('access', names),
+      },
+      'sep',
+      {
+        label: one ? t('vault.delete') : t('vault.bulk.deleteConfirm', { n: names.length }),
+        icon: <Trash2 />,
+        danger: true,
+        disabledReason: sessionReason,
+        disabled: !!sessionReason,
+        run: () => void removeNames(names),
+      },
+    );
+    return entries;
+  };
+
+  /** The actions on the chosen, in the selection bar. */
+  const batchActions = ({ keys: names }: CollectionTargets<VaultVariable>) => {
+    const reason: DisabledReason | undefined = !session ? { text: t('vault.needSession') } : undefined;
+    const button = (
+      key: string,
+      label: string,
+      icon: ReactNode,
+      onPress: (el: HTMLButtonElement) => void,
+      why?: DisabledReason,
+      danger?: boolean,
+    ) => (
+      <Tooltip key={key} disabledReason={why}>
+        <button
+          type="button"
+          className={danger ? 'sm ghost danger' : 'sm ghost'}
+          data-bulk={key}
+          onClick={(e) => onPress(e.currentTarget)}
+          {...disabledTriggerProps(why)}
+        >
+          {icon} {label}
+        </button>
+      </Tooltip>
+    );
+    return (
+      <>
+        {button('export', t('vault.export.open'), <Download />, () => openVaultExport(names), viewOnly ? 'viewOnly' : undefined)}
+        {groups.length > 0 && button('group', t('vault.bulk.group'), <FolderInput />, (el) => openForm('move', names, el), reason)}
+        {button('access', t('vault.bulk.access'), <Monitor />, (el) => openForm('access', names, el), reason)}
+        {button('delete', t('vault.bulk.deleteConfirm', { n: names.length }), <Trash2 />, () => void removeNames(names), reason, true)}
+      </>
+    );
+  };
+
+  const groupItems: DropdownItem[] = useMemo(
+    () => [
+      { value: FILTER_ALL, label: t('vault.group.all'), description: String(variables.length) },
+      ...groups.map((g) => ({
+        value: g.id,
+        label: g.name,
+        icon: <Folder />,
+        description: String(counts.byGroup.get(g.id) ?? 0),
+      })),
+      { value: FILTER_UNGROUPED, label: t('vault.group.none'), description: String(counts.ungrouped) },
+    ],
+    [groups, counts, variables.length],
+  );
+
+  usePanelHeader({
+    onNew: () => setEditing('new'),
+    newLabel: t('vault.add'),
+    newDisabledReason: changeReason,
+    selection: mode,
+    menu: blankMenu,
+    filter: { value: query, onChange: setQuery, label: t('vault.search') },
+    scope:
+      groups.length > 0 ? (
+        <Dropdown
+          className="vault-group-filter"
+          aria-label={t('vault.group')}
+          label={t('vault.group')}
+          placeholder={t('vault.group.search')}
+          emptyText={t('vault.group.noMatch')}
+          keepOrder
+          items={groupItems}
+          value={activeFilter}
+          onChange={setGroupFilter}
+        />
+      ) : undefined,
   });
 
+  const empty =
+    variables.length === 0 && groups.length === 0 ? (
+      <EmptyState
+        icon={<KeyRound />}
+        action={canChange ? { label: t('vault.addFirst'), onPress: () => setEditing('new'), 'data-action': 'add-first' } : undefined}
+      >
+        {t('vault.empty')}
+      </EmptyState>
+    ) : query.trim() ? (
+      t('vault.noMatch')
+    ) : (
+      t('vault.group.empty')
+    );
+
   return (
-    <>
-      <div className="vault-toolbar">
-        <label className="vault-search">
-          <Search />
-          <input
-            type="search"
-            placeholder={t('vault.search')}
-            aria-label={t('vault.search')}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-        </label>
-        <button
-          className="icon sm"
-          data-action="add-group"
-          disabled={!session}
-          title={session ? t('vault.group.add') : t('vault.needSession')}
-          aria-label={t('vault.group.add')}
-          onClick={() => setEditingGroup('new')}
-        >
-          <FolderPlus />
-        </button>
-        <button
-          className="icon sm"
-          data-action="import"
-          disabled={viewOnly}
-          title={t('vault.import.title')}
-          aria-label={t('vault.import.open')}
-          onClick={() => openVaultImport()}
-        >
-          <FileUp />
-        </button>
-        <button
-          className="icon sm"
-          data-action="export"
-          disabled={viewOnly || variables.length === 0}
-          title={t('vault.export.title')}
-          aria-label={t('vault.export.open')}
-          onClick={() => openVaultExport(selected)}
-        >
-          <Download />
-        </button>
-        <button
-          className="primary sm"
-          disabled={!session}
-          title={session ? undefined : t('vault.needSession')}
-          onClick={() => setEditing('new')}
-        >
-          <Plus /> {t('vault.add')}
-        </button>
-      </div>
-      {groups.length > 0 && (
-        <div className="vault-group-bar" role="group" aria-label={t('vault.group')}>
-          <button
-            type="button"
-            className={`vault-group-pill${activeFilter === FILTER_ALL ? ' on' : ''}`}
-            data-group-filter="all"
-            onClick={() => setGroupFilter(FILTER_ALL)}
-          >
-            {t('vault.group.all')} <span className="muted">{variables.length}</span>
-          </button>
-          {groups.map((g) => (
-            <button
-              key={g.id}
-              type="button"
-              className={`vault-group-pill${activeFilter === g.id ? ' on' : ''}`}
-              data-group-filter={g.id}
-              title={g.name}
-              onClick={() => setGroupFilter(g.id)}
-            >
-              <Folder /> <span className="ellipsis">{g.name}</span> <span className="muted">{counts.byGroup.get(g.id) ?? 0}</span>
-            </button>
-          ))}
-          <button
-            type="button"
-            className={`vault-group-pill${activeFilter === FILTER_UNGROUPED ? ' on' : ''}`}
-            data-group-filter="ungrouped"
-            onClick={() => setGroupFilter(FILTER_UNGROUPED)}
-          >
-            {t('vault.group.none')} <span className="muted">{counts.ungrouped}</span>
-          </button>
-        </div>
-      )}
-      {activeGroupObj && (
-        <div className="vault-active-group" data-group-header={activeGroupObj.id}>
-          <div className="vault-active-group-text">
-            {renamingGroup === activeGroupObj.id && session && !viewOnly ? (
-              <InlineRename
-                value={activeGroupObj.name}
-                className="vault-name-edit"
-                label={t('vault.group.name')}
-                maxLength={128}
-                empty="cancel"
-                unchanged="cancel"
-                commit={(name) =>
-                  vaultApi
-                    .updateGroup(activeGroupObj.id, { name })
-                    .then(() => loadVault())
-                    .catch((e: unknown) => Promise.reject(new Error(errorText(e))))
-                }
-                onDone={() => setRenamingGroup(undefined)}
-              />
-            ) : (
-              <b
-                title={session && !viewOnly ? t('vault.renameHint') : undefined}
-                onDoubleClick={(e) => {
-                  if (session && !viewOnly && renameClick(e)) setRenamingGroup(activeGroupObj.id);
-                }}
-              >
-                {activeGroupObj.name}
-              </b>
-            )}
-            {activeGroupObj.description && <small className="muted">{activeGroupObj.description}</small>}
-          </div>
-          {session && (
-            <div className="vault-group-actions">
-              <button
-                type="button"
-                className="icon sm"
+    <div className="vault-variables" ref={list}>
+      {activeGroup && (
+        <div className="vault-active-group" data-group-header={activeGroup.id}>
+          <Folder aria-hidden />
+          <span className="vault-active-group-text">
+            <b className="ellipsis">{activeGroup.name}</b>
+            {activeGroup.description && <small className="muted ellipsis">{activeGroup.description}</small>}
+          </span>
+          {canChange && (
+            <>
+              <IconButton
+                icon={Pencil}
+                label={t('vault.group.rename')}
                 data-action="edit-group"
-                title={t('vault.group.rename')}
-                aria-label={t('vault.group.rename')}
-                onClick={() => setEditingGroup(activeGroupObj)}
-              >
-                <Pencil />
-              </button>
-              <button
-                type="button"
-                className="icon sm danger"
+                onPress={(e) => setForm({ kind: 'group', group: activeGroup, anchor: anchorNow(e.currentTarget) })}
+              />
+              <IconButton
+                icon={Trash2}
+                label={t('vault.group.delete')}
+                danger
                 data-action="delete-group"
-                title={t('vault.group.delete')}
-                aria-label={t('vault.group.delete')}
-                onClick={() => void removeGroup(activeGroupObj)}
-              >
-                <Trash2 />
-              </button>
-            </div>
+                onPress={() => void removeGroup(activeGroup)}
+              />
+            </>
           )}
         </div>
       )}
-      {variables.length === 0 && groups.length === 0 ? (
-        <EmptyState icon={<KeyRound />}>{t('vault.empty')}</EmptyState>
-      ) : (
-        <>
-          {shown.length > 0 && (
-            <div className="vault-select-bar" data-selected={selected.length} data-selection-keep="">
-              <input
-                type="checkbox"
-                aria-label={t('vault.bulk.selectAll')}
-                title={t('vault.bulk.selectAll')}
-                checked={allShown}
-                ref={(el) => {
-                  if (el) el.indeterminate = someShown && !allShown;
-                }}
-                onChange={(e) => (e.target.checked ? sel.selectAll() : sel.clear())}
-              />
-              {selected.length > 0 && (
-                <>
-                  <b>{t('vault.bulk.selected', { n: selected.length })}</b>
-                  <span className="spacer" />
-                  <button className="sm ghost" data-bulk="export" disabled={viewOnly} onClick={() => openVaultExport(selected)}>
-                    <Download /> {t('vault.export.open')}
-                  </button>
-                  {groups.length > 0 && (
-                    <button
-                      className="sm ghost"
-                      data-bulk="group"
-                      disabled={!session}
-                      title={session ? undefined : t('vault.needSession')}
-                      onClick={() => setBulkGroup(true)}
-                    >
-                      <FolderInput /> {t('vault.bulk.group')}
-                    </button>
-                  )}
-                  <button
-                    className="sm ghost"
-                    data-bulk="access"
-                    disabled={!session}
-                    title={session ? undefined : t('vault.needSession')}
-                    onClick={() => setBulkAccess(true)}
-                  >
-                    <Monitor /> {t('vault.bulk.access')}
-                  </button>
-                  <button
-                    className="sm ghost danger"
-                    data-bulk="delete"
-                    disabled={!session}
-                    title={session ? undefined : t('vault.needSession')}
-                    onClick={() => void removeSelected()}
-                  >
-                    <Trash2 /> {t('vault.bulk.deleteConfirm', { n: selected.length })}
-                  </button>
-                  <button className="icon sm" title={t('vault.bulk.clear')} aria-label={t('vault.bulk.clear')} onClick={sel.clear}>
-                    <X />
-                  </button>
-                </>
-              )}
-            </div>
-          )}
-          {bulkErr && <div className="callout error">{bulkErr}</div>}
-          <div className="vault-rows" {...sel.listProps}>
-            {showGroupedSections ? (
-              groupedSections.length === 0 ? (
-                <EmptyState>{t('vault.noMatch')}</EmptyState>
-              ) : (
-                <div className="vault-groups">
-                  {groupedSections.map((sec) => {
-                    const isCollapsed = !!collapsed[sec.id];
-                    return (
-                      <section key={sec.id} className="vault-group-section" data-group-section={sec.id}>
-                        <div className="vault-group-head">
-                          {sec.group && renamingGroup === sec.group.id && session && !viewOnly ? (
-                            <div className="vault-group-toggle">
-                              {isCollapsed ? <ChevronRight /> : <ChevronDown />}
-                              <Folder />
-                              <InlineRename
-                                value={sec.group.name}
-                                className="vault-name-edit"
-                                label={t('vault.group.name')}
-                                maxLength={128}
-                                empty="cancel"
-                                unchanged="cancel"
-                                commit={(name) =>
-                                  vaultApi
-                                    .updateGroup(sec.group!.id, { name })
-                                    .then(() => loadVault())
-                                    .catch((e: unknown) => Promise.reject(new Error(errorText(e))))
-                                }
-                                onDone={() => setRenamingGroup(undefined)}
-                              />
-                              <span className="muted small">{sec.items.length}</span>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              className="vault-group-toggle"
-                              aria-expanded={!isCollapsed}
-                              onClick={() => toggleCollapse(sec.id)}
-                            >
-                              {isCollapsed ? <ChevronRight /> : <ChevronDown />}
-                              {sec.group && <Folder />}
-                              <span
-                                className="ellipsis"
-                                title={sec.description || (sec.group && session && !viewOnly ? t('vault.renameHint') : undefined)}
-                                onDoubleClick={(e) => {
-                                  if (sec.group && session && !viewOnly && renameClick(e)) {
-                                    e.stopPropagation();
-                                    setRenamingGroup(sec.group.id);
-                                  }
-                                }}
-                              >
-                                {sec.title}
-                              </span>
-                              <span className="muted small">{sec.items.length}</span>
-                            </button>
-                          )}
-                          {sec.group && session && (
-                            <div className="vault-group-actions">
-                              <button
-                                type="button"
-                                className="icon sm"
-                                data-action="edit-group"
-                                title={t('vault.group.rename')}
-                                aria-label={t('vault.group.rename')}
-                                onClick={() => setEditingGroup(sec.group)}
-                              >
-                                <Pencil />
-                              </button>
-                              <button
-                                type="button"
-                                className="icon sm danger"
-                                data-action="delete-group"
-                                title={t('vault.group.delete')}
-                                aria-label={t('vault.group.delete')}
-                                onClick={() => void removeGroup(sec.group!)}
-                              >
-                                <Trash2 />
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                        {!isCollapsed &&
-                          (sec.items.length === 0 ? (
-                            <div className="vault-group-empty muted small">{t('vault.group.empty')}</div>
-                          ) : (
-                            <ul className="vault-list">
-                              {sec.items.map((v) => (
-                                <Row key={v.name} {...rowOf(v)} />
-                              ))}
-                            </ul>
-                          ))}
-                      </section>
-                    );
-                  })}
-                </div>
-              )
-            ) : shown.length === 0 ? (
-              <EmptyState>{query.trim() ? t('vault.noMatch') : t('vault.group.empty')}</EmptyState>
-            ) : (
-              <ul className="vault-list">
-                {shown.map((v) => (
-                  <Row key={v.name} {...rowOf(v)} />
-                ))}
-              </ul>
-            )}
-          </div>
-        </>
-      )}
+      {bulkErr && <div className="callout error">{bulkErr}</div>}
+      <List<VaultVariable>
+        className="vault-list"
+        label={t('vault.tab.variables')}
+        items={shown}
+        getKey={(v) => v.name}
+        textValue={(v) => v.name}
+        refOf={(v) => ({ kind: 'variable', m: '', name: v.name })}
+        multiple
+        selection={store}
+        keepOutside
+        selectionMode={mode}
+        batchActions={batchActions}
+        rowMenu={rowMenu}
+        blankMenu={blankMenu}
+        onRename={canChange ? (name) => setRenaming(name) : undefined}
+        onDelete={canChange ? ({ keys }) => void removeNames(keys) : undefined}
+        empty={empty}
+        renderRow={(v) => (
+          <VariableRow
+            v={v}
+            group={activeFilter === FILTER_ALL ? groupNames.get(groupOf(v) ?? '') : undefined}
+            value={values[v.name]}
+            renaming={renaming === v.name && canChange}
+            onRename={canChange ? (on) => setRenaming(on ? v.name : undefined) : undefined}
+            onEdit={() => setEditing(v)}
+            asking={asking?.name === v.name ? asking : undefined}
+            pass={pass}
+            onPass={setPass}
+            onAsked={() => void release(v.name, asking!.purpose, pass)}
+            onCancelAsk={() => {
+              setAsking(undefined);
+              setPass('');
+            }}
+            err={rowErr[v.name]}
+          />
+        )}
+        rowActions={(v) => (
+          <>
+            <IconButton
+              icon={values[v.name] === undefined ? Eye : EyeOff}
+              label={values[v.name] === undefined ? t('vault.reveal') : t('vault.hide')}
+              data-action="reveal"
+              disabledReason={!session && values[v.name] === undefined ? { text: t('vault.needSession') } : undefined}
+              onPress={() => toggleValue(v.name)}
+            />
+            <IconButton
+              icon={Pencil}
+              label={t('vault.edit')}
+              data-action="edit"
+              disabledReason={!session ? { text: t('vault.needSession') } : undefined}
+              onPress={() => setEditing(v)}
+            />
+          </>
+        )}
+      />
       {editing && (
         <Editor
           variable={editing === 'new' ? undefined : editing}
-          defaultGroup={editing === 'new' && activeGroupObj ? activeGroupObj.id : undefined}
+          defaultGroup={editing === 'new' && activeGroup ? activeGroup.id : undefined}
           onDone={() => setEditing(undefined)}
         />
       )}
-      {editingGroup && <GroupEditor group={editingGroup === 'new' ? undefined : editingGroup} onDone={() => setEditingGroup(undefined)} />}
-      {bulkAccess && (
-        <BulkAccess
-          names={selected}
+      {form?.kind === 'group' && <GroupFormPopover group={form.group} anchor={form.anchor} onDone={() => setForm(undefined)} />}
+      {form?.kind === 'move' && (
+        <MovePopover
+          names={form.names}
+          anchor={form.anchor}
           onDone={(err) => {
-            setBulkAccess(false);
+            setForm(undefined);
             setBulkErr(err ?? '');
           }}
         />
       )}
-      {bulkGroup && (
-        <BulkGroup
-          names={selected}
+      {form?.kind === 'access' && (
+        <AccessPopover
+          names={form.names}
+          anchor={form.anchor}
           onDone={(err) => {
-            setBulkGroup(false);
+            setForm(undefined);
             setBulkErr(err ?? '');
-            if (!err) sel.clear();
           }}
         />
       )}
-    </>
+    </div>
   );
-}
-
-/** Runs change for each variable in turn (one call each: a failure leaves
- * the others changed) and says which failed, and why. */
-async function eachVariable(names: string[], change: (name: string) => Promise<unknown>): Promise<string> {
-  const failed: string[] = [];
-  for (const n of names) {
-    try {
-      await change(n);
-    } catch (e) {
-      failed.push(`${n}: ${errorText(e)}`);
-      // Without the session, the others fail alike.
-      if (e instanceof VaultError && e.code === VaultCode.Session) break;
-    }
-  }
-  return failed.length ? t('vault.bulk.failed', { failed: failed.join('; ') }) : '';
 }
 
 /** Who may read a variable without asking, as a badge: asking each time
@@ -576,71 +597,38 @@ function Access({ v }: { v: VaultVariable }) {
   );
 }
 
-function Row({
+/** A variable's row: its name (renamed in place), what it is for, its
+ * group (with every group shown), who may read it, and its value once
+ * shown. */
+function VariableRow({
   v,
-  session,
-  selected,
-  onSelect,
-  onPick,
-  onEdit,
+  group,
+  value,
   renaming,
   onRename,
+  onEdit,
+  asking,
+  pass,
+  onPass,
+  onAsked,
+  onCancelAsk,
+  err,
 }: {
   v: VaultVariable;
-  session: boolean;
-  selected: boolean;
-  onSelect(on: boolean, range: boolean): void;
-  /** A click on the row outside its controls. */
-  onPick(ev: React.MouseEvent): void;
-  onEdit(): void;
+  group?: string;
+  value?: string;
   renaming: boolean;
   /** Starts or ends renaming in place; undefined where names cannot change. */
   onRename?(on: boolean): void;
+  onEdit(): void;
+  asking?: Asking;
+  pass: string;
+  onPass(v: string): void;
+  onAsked(): void;
+  onCancelAsk(): void;
+  err?: string;
 }) {
   const guard = useVault((s) => s.guard);
-  const [value, setValue] = useState<string>();
-  const [err, setErr] = useState('');
-  // Where every Allow is verified and no authenticator can answer, the
-  // passphrase is asked here.
-  const [asking, setAsking] = useState(false);
-  const [pass, setPass] = useState('');
-  // A revealed value hides itself after a while.
-  useEffect(() => {
-    if (value === undefined) return;
-    const id = window.setTimeout(() => setValue(undefined), 30_000);
-    return () => window.clearTimeout(id);
-  }, [value]);
-  const reveal = async () => {
-    if (value !== undefined) return setValue(undefined);
-    const ok = await confirmDialog({
-      title: t('vault.revealTitle'),
-      message: t('vault.revealMessage', { name: v.name }),
-      confirm: t('vault.reveal'),
-    });
-    if (ok) await show();
-  };
-  const show = async (passphrase?: string) => {
-    try {
-      const r = await withFresh({
-        guard,
-        purpose: { for: 'reveal', request: v.name },
-        needed: !!guard?.verifyEachAllow,
-        passphrase,
-        send: (fresh) => vaultApi.reveal(v.name, fresh),
-      });
-      if (r.done) {
-        setValue(r.value.value);
-        setErr('');
-        setAsking(false);
-        setPass('');
-      } else if (r.reason === 'passphrase') {
-        setErr('');
-        setAsking(true);
-      } else setErr(t('vault.proof.cancelled'));
-    } catch (e) {
-      setErr(errorText(e));
-    }
-  };
   /** Renames in place: the name only, kept as an identifier. Under the
    * verify-every-Allow rule a name a linked preset waits for needs the
    * user's word: an authenticator's here, else the editor asks for the
@@ -657,103 +645,63 @@ function Row({
     throw new Error(t('vault.proof.cancelled'));
   };
   return (
-    <li
-      className={`vault-row${selected ? ' selected' : ''}`}
-      data-name={v.name}
-      data-sel-id={v.name}
-      onClick={(e) => {
-        if (!(e.target as HTMLElement).closest('button, input, a, form, .vault-value')) onPick(e);
-      }}
-      // A Shift-click chooses rows; it does not select their text.
-      onMouseDown={(e) => {
-        if (e.shiftKey && !(e.target as HTMLElement).closest('input, textarea')) e.preventDefault();
-      }}
-    >
-      <input
-        type="checkbox"
-        className="vault-row-check"
-        aria-label={t('vault.bulk.select', { name: v.name })}
-        checked={selected}
-        onClick={(e) => onSelect(e.currentTarget.checked, e.shiftKey)}
-        onChange={() => {}}
-      />
-      <div className="vault-row-main">
-        <div className="vault-row-head">
-          {renaming && onRename ? (
-            <InlineRename
-              value={v.name}
-              className="vault-name-edit"
-              label={t('vault.name')}
-              maxLength={128}
-              empty="cancel"
-              unchanged="cancel"
-              validate={(name) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? undefined : t('vault.error.invalid_name'))}
-              commit={(name) => rename(name).catch((e: unknown) => Promise.reject(new Error(errorText(e))))}
-              onDone={() => onRename(false)}
-            />
-          ) : (
+    <div className="vault-row" data-name={v.name}>
+      <div className="vault-row-head">
+        {renaming && onRename ? (
+          <InlineRename
+            value={v.name}
+            className="vault-name-edit"
+            label={t('vault.name')}
+            maxLength={128}
+            empty="cancel"
+            unchanged="cancel"
+            validate={(name) => (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) ? undefined : t('vault.error.invalid_name'))}
+            commit={(name) => rename(name).catch((e: unknown) => Promise.reject(new Error(errorText(e))))}
+            onDone={() => onRename(false)}
+          />
+        ) : (
+          <Tooltip content={onRename ? t('vault.renameHint') : undefined}>
             <code
               className="vault-name ellipsis"
-              title={onRename ? t('vault.renameHint') : undefined}
               onDoubleClick={(e) => {
                 if (onRename && renameClick(e)) onRename(true);
               }}
             >
               {v.name}
             </code>
+          </Tooltip>
+        )}
+        <CopyButton text={v.name} label={t('vault.copyName')} data-vault-copy="" data-action="copy-name" />
+        {v.injectOnly && <Badge>{t('vault.injectOnly.badge')}</Badge>}
+      </div>
+      {(v.description || group) && (
+        <div className="vault-row-meta">
+          {group && (
+            <span className="vault-row-group" data-group-name="">
+              <Folder aria-hidden /> {group}
+            </span>
           )}
-          <CopyButton text={v.name} label={t('vault.copyName')} className="vault-copy" data-action="copy-name" />
-          {v.injectOnly && <Badge>{t('vault.injectOnly.badge')}</Badge>}
+          {v.description && <span className="vault-desc ellipsis">{v.description}</span>}
         </div>
-        {v.description && <div className="vault-desc">{v.description}</div>}
-        <Access v={v} />
-      </div>
-      <div className="vault-row-actions">
-        <button
-          className="icon sm"
-          title={value === undefined ? t('vault.reveal') : t('vault.hide')}
-          aria-label={value === undefined ? t('vault.reveal') : t('vault.hide')}
-          data-action="reveal"
-          disabled={!session && value === undefined}
-          onClick={() => void reveal()}
-        >
-          {value === undefined ? <Eye /> : <EyeOff />}
-        </button>
-        <button
-          className="icon sm"
-          title={t('vault.edit')}
-          aria-label={t('vault.edit')}
-          data-action="edit"
-          disabled={!session}
-          onClick={onEdit}
-        >
-          <Pencil />
-        </button>
-      </div>
+      )}
+      <Access v={v} />
       {asking && value === undefined && (
         <form
           className="vault-request-actions"
           data-fresh="reveal"
           onSubmit={(e) => {
             e.preventDefault();
-            void show(pass);
+            onAsked();
           }}
         >
-          <FreshPassphrase value={pass} onChange={setPass} />
+          <FreshPassphrase value={pass} onChange={onPass} />
           <div className="vault-request-buttons">
-            <button
-              type="button"
-              onClick={() => {
-                setAsking(false);
-                setPass('');
-                setErr('');
-              }}
-            >
+            <button type="button" onClick={onCancelAsk}>
               {t('dialog.cancel')}
             </button>
             <span className="spacer" />
             <button className="primary" type="submit" disabled={!pass}>
-              {t('vault.reveal')}
+              {asking.purpose === 'copy' ? t('vault.copyValue') : t('vault.reveal')}
             </button>
           </div>
         </form>
@@ -761,520 +709,10 @@ function Row({
       {value !== undefined && (
         <div className="vault-value">
           <code {...selectScope}>{value}</code>
-          <CopyButton text={value} label={t('vault.copy')} className="vault-copy" />
+          <CopyButton text={value} label={t('vault.copy')} data-vault-copy="" />
         </div>
       )}
       {err && <div className="callout error">{err}</div>}
-    </li>
-  );
-}
-
-type AccessMode = 'ask' | 'some' | 'all';
-
-/** Who may read without asking: ask every time, chosen machines (with
- * their state), all machines. */
-function AccessChooser({
-  mode,
-  picked,
-  onMode,
-  onPicked,
-}: {
-  mode: AccessMode;
-  picked: string[];
-  onMode(m: AccessMode): void;
-  onPicked(f: (p: string[]) => string[]): void;
-}) {
-  const machines = useStore((s) => s.machines);
-  const order = useStore((s) => s.order);
-  return (
-    <fieldset className="vault-field">
-      <legend>{t('vault.machines')}</legend>
-      <div className="vault-modes" role="radiogroup">
-        {(['ask', 'some', 'all'] as const).map((m) => (
-          <label key={m} className={`vault-mode ${mode === m ? 'on' : ''}`}>
-            <input type="radio" name="access" checked={mode === m} onChange={() => onMode(m)} />
-            <b>{t(`vault.access.${m}`)}</b>
-            <small>{t(`vault.access.${m}Hint`)}</small>
-          </label>
-        ))}
-      </div>
-      {mode === 'some' && (
-        <Picker
-          multiple
-          className="vault-machines-picker"
-          aria-label={t('vault.machines')}
-          label={t('vault.machines')}
-          noneLabel={t('vault.access.pickMachines')}
-          items={machineItems(order, machines, picked)}
-          value={picked}
-          onChange={(v) => onPicked(() => v)}
-        />
-      )}
-    </fieldset>
-  );
-}
-
-const machinesFor = (mode: AccessMode, picked: string[]): string[] => (mode === 'all' ? ['*'] : mode === 'some' ? picked : []);
-
-/** Searchable single-choice selector for a variable's group (or ungrouped). */
-function GroupPicker({ groups, value, onChange }: { groups: readonly VaultGroup[]; value: string; onChange(groupId: string): void }) {
-  const current = value && groups.some((g) => g.id === value) ? value : '';
-  const items: PickerItem[] = useMemo(
-    () => [
-      { value: '', label: t('vault.group.none') },
-      ...groups.map((g) => ({
-        value: g.id,
-        label: g.name,
-        icon: <Folder />,
-        description: g.description || undefined,
-      })),
-    ],
-    [groups],
-  );
-  return (
-    <Picker
-      aria-label={t('vault.group')}
-      label={t('vault.group')}
-      placeholder={t('vault.group.search')}
-      emptyText={t('vault.group.noMatch')}
-      items={items}
-      value={current}
-      onChange={onChange}
-    />
-  );
-}
-
-/** Creates or renames a group in a dialog. */
-function GroupEditor({ group, onDone }: { group?: VaultGroup; onDone(): void }) {
-  const [name, setName] = useState(group?.name ?? '');
-  const [description, setDescription] = useState(group?.description ?? '');
-  const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
-  const trimmed = name.trim();
-  const nameOk = trimmed.length > 0 && trimmed.length <= 128;
-
-  const save = async () => {
-    if (!nameOk) return;
-    setErr('');
-    setBusy(true);
-    try {
-      if (group) await vaultApi.updateGroup(group.id, { name: trimmed, description: description.trim() });
-      else await vaultApi.createGroup({ name: trimmed, description: description.trim() });
-      await loadVault();
-      onDone();
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Dialog
-      title={group ? t('vault.group.editTitle') : t('vault.group.add')}
-      className="vault-editor"
-      onCancel={onDone}
-      onSubmit={() => void save()}
-    >
-      <div className="dialog-body vault-fields">
-        <label className="vault-field">
-          <span>{t('vault.group.name')}</span>
-          <input className="input" value={name} autoFocus maxLength={128} onChange={(e) => setName(e.target.value)} />
-        </label>
-        <label className="vault-field">
-          <span>{t('vault.group.description')}</span>
-          <textarea className="input" rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
-        </label>
-        {err && <div className="callout error">{err}</div>}
-      </div>
-      <div className="dialog-actions">
-        <span className="spacer" />
-        <button type="button" onClick={onDone}>
-          {t('dialog.cancel')}
-        </button>
-        <button className="primary" type="submit" disabled={busy || !nameOk}>
-          {t('vault.save')}
-        </button>
-      </div>
-    </Dialog>
-  );
-}
-
-/** Moves several variables to a chosen group (or ungrouped) in one call. */
-function BulkGroup({ names, onDone }: { names: string[]; onDone(err?: string): void }) {
-  const groups = useVault((s) => s.groups);
-  const presets = useVault((s) => s.presets);
-  const workspaceLinks = useVault((s) => s.workspaceLinks);
-  const guard = useVault((s) => s.guard);
-  const [group, setGroup] = useState('');
-  const [asking, setAsking] = useState(false);
-  const [pass, setPass] = useState('');
-  const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  // Drop deleted group IDs so the dialog never submits 404 group_not_found.
-  const effectiveGroup = group && groups.some((g) => g.id === group) ? group : '';
-
-  const inLinkedPreset = (gid: string) => {
-    if (!gid) return false;
-    const linked = new Set(workspaceLinks.flatMap((l) => l.presets));
-    return presets.some((p) => linked.has(p.id) && p.groups.includes(gid));
-  };
-  const needsFresh = inLinkedPreset(effectiveGroup);
-  useEffect(() => {
-    if (asking && !needsFresh) {
-      setAsking(false);
-      setPass('');
-    }
-  }, [asking, needsFresh]);
-
-  const save = async () => {
-    if (!names.length) return;
-    if (!!guard?.verifyEachAllow && needsFresh && !asking) {
-      setAsking(true);
-      return;
-    }
-    setErr('');
-    setBusy(true);
-    try {
-      await vaultApi.assignGroup(names, effectiveGroup, asking && pass ? { passphrase: pass } : undefined);
-      await loadVault();
-      onDone();
-    } catch (e) {
-      if (e instanceof VaultError && e.code === VaultCode.Proof && !asking) {
-        setAsking(true);
-        setErr('');
-      } else {
-        setErr(errorText(e));
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Dialog
-      title={t('vault.bulk.groupTitle', { n: names.length })}
-      className="vault-editor"
-      onCancel={() => onDone()}
-      onSubmit={() => void save()}
-    >
-      <div className="dialog-body vault-fields">
-        <div className="vault-chips">
-          {names.map((n) => (
-            <code key={n}>{n}</code>
-          ))}
-        </div>
-        <div className="vault-field">
-          <span>{t('vault.group')}</span>
-          <GroupPicker groups={groups} value={effectiveGroup} onChange={setGroup} />
-        </div>
-        {asking && (
-          <div className="vault-field" data-fresh="group-assign">
-            <small>{t('vault.fresh.groupAssign')}</small>
-            <FreshPassphrase value={pass} onChange={setPass} />
-          </div>
-        )}
-        {err && <div className="callout error">{err}</div>}
-      </div>
-      <div className="dialog-actions">
-        <span className="spacer" />
-        <button type="button" onClick={() => onDone()}>
-          {t('dialog.cancel')}
-        </button>
-        <button className="primary" type="submit" disabled={busy || names.length === 0 || (asking && !pass)}>
-          {t('vault.save')}
-        </button>
-      </div>
-    </Dialog>
-  );
-}
-
-/** Changes who may read the variables named without asking, one call
- * each (their values are sealed again with their machines). */
-function BulkAccess({ names, onDone }: { names: string[]; onDone(err?: string): void }) {
-  const [mode, setMode] = useState<AccessMode>('ask');
-  const [picked, setPicked] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
-  const guard = useVault((s) => s.guard);
-  const variables = useVault((s) => s.variables);
-  const [asking, setAsking] = useState(false);
-  const [pass, setPass] = useState('');
-  const machines = machinesFor(mode, picked);
-  const anyWidens = names.some((n) => {
-    const cur = variables.find((x) => x.name === n);
-    return !!cur && widens(cur, { machines });
-  });
-  useEffect(() => {
-    if (asking && !anyWidens) {
-      setAsking(false);
-      setPass('');
-    }
-  }, [asking, anyWidens]);
-  const save = async () => {
-    if (!names.length) return;
-    const wide = (n: string) => {
-      const cur = variables.find((x) => x.name === n);
-      return !!guard?.verifyEachAllow && !!cur && widens(cur, { machines });
-    };
-    const w = ways(guard);
-    // The passphrase is asked once for all, where no proof can be made.
-    if (!asking && !w.desktop && !w.webauthn && names.some(wide)) return setAsking(true);
-    setBusy(true);
-    const err = await eachVariable(names, async (n) => {
-      // A proof is made for one variable: each is asked.
-      const r = await withFresh({
-        guard,
-        purpose: { for: 'change', request: n },
-        needed: wide(n),
-        passphrase: asking ? pass : undefined,
-        send: (fresh) => vaultApi.set(n, { machines }, fresh),
-      });
-      if (!r.done) throw new VaultError('proof_cancelled');
-    });
-    setBusy(false);
-    await loadVault();
-    onDone(err);
-  };
-  return (
-    <Dialog
-      title={t('vault.bulk.accessTitle', { n: names.length })}
-      className="vault-editor"
-      onCancel={() => onDone()}
-      onSubmit={() => void save()}
-    >
-      <div className="dialog-body vault-fields">
-        <div className="vault-chips">
-          {names.map((n) => (
-            <code key={n}>{n}</code>
-          ))}
-        </div>
-        <AccessChooser mode={mode} picked={picked} onMode={setMode} onPicked={setPicked} />
-        {asking && <FreshPassphrase value={pass} onChange={setPass} />}
-      </div>
-      <div className="dialog-actions">
-        <span className="spacer" />
-        <button type="button" onClick={() => onDone()}>
-          {t('dialog.cancel')}
-        </button>
-        <button
-          className="primary"
-          type="submit"
-          disabled={busy || names.length === 0 || (mode === 'some' && !picked.length) || (asking && !pass)}
-        >
-          {t('vault.save')}
-        </button>
-      </div>
-    </Dialog>
-  );
-}
-
-/** Adds or changes a variable, in a dialog: the value field only sets a new
- * value; optional group assignment; who may read it without asking; inject-only. */
-function Editor({ variable, defaultGroup, onDone }: { variable?: VaultVariable; defaultGroup?: string; onDone(): void }) {
-  const groups = useVault((s) => s.groups);
-  const presets = useVault((s) => s.presets);
-  const workspaceLinks = useVault((s) => s.workspaceLinks);
-  const [name, setName] = useState(variable?.name ?? '');
-  const [description, setDescription] = useState(variable?.description ?? '');
-  const [group, setGroup] = useState(variable?.group ?? defaultGroup ?? '');
-  const [value, setValue] = useState('');
-  const [showValue, setShowValue] = useState(false);
-  const [injectOnly, setInjectOnly] = useState(variable?.injectOnly ?? false);
-  const initial = variable?.machines ?? [];
-  const [mode, setMode] = useState<AccessMode>(initial.includes('*') ? 'all' : initial.length ? 'some' : 'ask');
-  const [picked, setPicked] = useState<string[]>(initial.filter((m) => m !== '*'));
-  const [err, setErr] = useState('');
-  const [busy, setBusy] = useState(false);
-  const guard = useVault((s) => s.guard);
-  // Where every Allow is verified and no authenticator can answer, a change
-  // that lets more read the value asks for the passphrase.
-  const [asking, setAsking] = useState(false);
-  const [pass, setPass] = useState('');
-  const target = name.trim();
-  const nameOk = /^[A-Za-z_][A-Za-z0-9_]*$/.test(target) && target.length <= 128;
-  // Drop externally deleted group IDs so save never submits 404 group_not_found.
-  const effectiveGroup = group && groups.some((g) => g.id === group) ? group : '';
-  const machines = machinesFor(mode, picked);
-  const linkedPresetIds = useMemo(() => new Set(workspaceLinks.flatMap((l) => l.presets)), [workspaceLinks]);
-  const groupWidens =
-    !!effectiveGroup &&
-    effectiveGroup !== (variable?.group ?? '') &&
-    presets.some((p) => linkedPresetIds.has(p.id) && p.groups.includes(effectiveGroup));
-  const varWidens =
-    !!target && (!variable || target !== variable.name) && presets.some((p) => linkedPresetIds.has(p.id) && p.variables.includes(target));
-  const needsWidening = variable ? widens(variable, { machines, injectOnly }) || groupWidens || varWidens : groupWidens || varWidens;
-  useEffect(() => {
-    if (asking && !needsWidening) {
-      setAsking(false);
-      setPass('');
-    }
-  }, [asking, needsWidening]);
-  const save = async () => {
-    setErr('');
-    // A new variable cannot be proved via POST /proof (it does not exist yet):
-    // when verifyEachAllow requires confirmation for a linked group or name, ask
-    // for the passphrase directly.
-    const to = variable && target !== variable.name ? { to: target } : {};
-    const groupField = variable
-      ? effectiveGroup !== (variable.group ?? '')
-        ? { group: effectiveGroup }
-        : {}
-      : effectiveGroup
-        ? { group: effectiveGroup }
-        : {};
-    const body = {
-      ...to,
-      description,
-      machines,
-      injectOnly,
-      ...groupField,
-      ...(value !== '' || !variable ? { value } : {}),
-    };
-    if (!variable && !!guard?.verifyEachAllow && (groupWidens || varWidens) && !asking) {
-      setAsking(true);
-      return;
-    }
-    setBusy(true);
-    try {
-      if (!variable) {
-        await vaultApi.set(target, body, asking && pass ? { passphrase: pass } : undefined);
-      } else {
-        const r = await withFresh({
-          guard,
-          purpose: { for: 'change', request: variable.name },
-          needed: !!guard?.verifyEachAllow && (widens(variable, body) || groupWidens || varWidens),
-          passphrase: asking ? pass : undefined,
-          send: (fresh) => vaultApi.set(variable.name, body, fresh),
-        });
-        if (!r.done) {
-          // The editor stays as it is.
-          if (r.reason === 'passphrase') setAsking(true);
-          else setErr(t('vault.proof.cancelled'));
-          return;
-        }
-      }
-      await loadVault();
-      onDone();
-    } catch (e) {
-      if (!variable && e instanceof VaultError && e.code === VaultCode.Proof && !asking) {
-        setAsking(true);
-        setErr('');
-      } else {
-        setErr(errorText(e));
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-  const remove = async () => {
-    if (!variable || busy) return;
-    const ok = await confirmDialog({
-      title: t('vault.deleteTitle'),
-      message: t('vault.deleteMessage', { name: variable.name }),
-      confirm: t('vault.delete'),
-      danger: true,
-    });
-    if (!ok) return;
-    setErr('');
-    setBusy(true);
-    try {
-      await vaultApi.remove(variable.name);
-      await loadVault();
-      onDone();
-    } catch (e) {
-      setErr(errorText(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <Dialog
-      title={variable ? t('vault.editTitle', { name: variable.name }) : t('vault.addTitle')}
-      className="vault-editor"
-      onCancel={onDone}
-      onSubmit={() => void save()}
-    >
-      <div className="dialog-body vault-fields">
-        <label className="vault-field">
-          <span>{t('vault.name')}</span>
-          <input
-            className="input mono"
-            value={name}
-            autoFocus={!variable}
-            spellCheck={false}
-            placeholder="API_KEY"
-            onChange={(e) => setName(e.target.value)}
-          />
-          {target && !nameOk && <small className="error">{t('vault.error.invalid_name')}</small>}
-        </label>
-        <label className="vault-field">
-          <span>{t('vault.description')}</span>
-          <textarea className="input" rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
-        </label>
-        {groups.length > 0 && (
-          <div className="vault-field">
-            <span>{t('vault.group')}</span>
-            <GroupPicker groups={groups} value={effectiveGroup} onChange={setGroup} />
-          </div>
-        )}
-        <label className="vault-field">
-          <span>{variable ? t('vault.newValue') : t('vault.value')}</span>
-          <span className="vault-secret">
-            <input
-              className="input mono"
-              type={showValue ? 'text' : 'password'}
-              autoComplete="off"
-              name="value"
-              placeholder={variable ? t('vault.valueKeep') : ''}
-              value={value}
-              onChange={(e) => setValue(e.target.value)}
-            />
-            <button
-              type="button"
-              className="icon sm"
-              title={showValue ? t('vault.hide') : t('vault.showTyped')}
-              aria-label={showValue ? t('vault.hide') : t('vault.showTyped')}
-              onClick={() => setShowValue(!showValue)}
-            >
-              {showValue ? <EyeOff /> : <Eye />}
-            </button>
-          </span>
-        </label>
-        <AccessChooser mode={mode} picked={picked} onMode={setMode} onPicked={setPicked} />
-        <div className="vault-field vault-switch-row">
-          <span className="vault-switch-text">
-            <b>{t('vault.injectOnly.title')}</b>
-            <small>{t('vault.injectOnly')}</small>
-          </span>
-          <Switch checked={injectOnly} aria-label={t('vault.injectOnly.title')} onChange={setInjectOnly} />
-        </div>
-        {asking && (
-          <div className="vault-field" data-fresh="change">
-            <small>{t('vault.fresh.change')}</small>
-            <FreshPassphrase value={pass} onChange={setPass} />
-          </div>
-        )}
-        {err && <div className="callout error">{err}</div>}
-      </div>
-      <div className="dialog-actions">
-        {variable && (
-          <button type="button" className="ghost danger" disabled={busy} onClick={() => void remove()}>
-            <Trash2 /> {t('vault.delete')}
-          </button>
-        )}
-        <span className="spacer" />
-        <button type="button" onClick={onDone}>
-          {t('dialog.cancel')}
-        </button>
-        <button
-          className="primary"
-          type="submit"
-          disabled={busy || !nameOk || (!variable && !value) || (mode === 'some' && !picked.length) || (asking && !pass)}
-        >
-          {t('vault.save')}
-        </button>
-      </div>
-    </Dialog>
+    </div>
   );
 }

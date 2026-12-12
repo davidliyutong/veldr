@@ -2,18 +2,19 @@
 // the hub over SSH and asked without a code, docs/features/08): approve
 // one for an active user (named as people know them), or reject it.
 // Approving grants that user's access to the device: it asks first, naming
-// the device, its key and the user. Requests are selected together
-// (table.tsx): the bar and a row's menu approve (each for its user) or
-// reject several after one question that names them.
+// the device, its key and the user. The requests are the kit's Table
+// (table.tsx): a row's decision stays on it, and its menu, the selection
+// bar and Delete approve (each for its user) or reject several after one
+// question that names them.
 import { useMemo, useState } from 'react';
-import { Check, Copy, X } from 'lucide-react';
-import { openMenu, type MenuEntry } from '../../contextMenu';
+import { Check, Copy, RefreshCw, X } from 'lucide-react';
+import type { MenuEntry } from '../../contextMenu';
 import { confirmDialog } from '../../dialog';
 import { accessErrorText, approvePairRequest, rejectPairRequest, type AccessUser, type PendingPairRequest } from '../../accessApi';
 import { t } from '../../i18n';
-import { copyWithFeedback, Select, useSelection } from '../../ui';
+import { copyWithFeedback, EmptyState, Select, Tooltip, type CollectionTargets } from '../../ui';
 import { deviceClassLabel, formatExpiry, shortKey, userItems } from './labels';
-import { eachAccess, namesOf, SelectableTable, selectableRow } from './table';
+import { AccessTable, changeReason, eachAccess, namesOf, TableButton, useTableView } from './table';
 
 export function PendingRequests({
   requests,
@@ -33,6 +34,20 @@ export function PendingRequests({
   const [chosen, setChosen] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string>();
   const userOf = (rid: string) => chosen[rid] ?? activeUsers[0]?.id ?? '';
+  const reason = changeReason(readOnly && t('access.readOnlyDb'), busy !== undefined);
+  const noUser = { text: t('access.pairing.noActiveUsers') };
+
+  const view = useTableView(
+    'requests',
+    requests,
+    null,
+    (r) => [r.deviceName, r.remote ?? '', deviceClassLabel(r.deviceClass), r.pubkey].join(' '),
+    {
+      device: (r) => r.deviceName,
+      class: (r) => deviceClassLabel(r.deviceClass),
+      expires: (r) => r.expiresAt,
+    },
+  );
 
   const run = async (rid: string, op: () => Promise<{ ok: true } | { ok: false; error: string }>) => {
     if (busy) return;
@@ -43,10 +58,6 @@ export function PendingRequests({
     if (res.ok) onChanged();
   };
 
-  const idsKey = requests.map((r) => r.id).join('\n');
-  const ids = useMemo(() => (idsKey ? idsKey.split('\n') : []), [idsKey]);
-  const requestsOf = (picked: readonly string[]) => requests.filter((r) => picked.includes(r.id));
-  const sel = useSelection({ ids, selectOnClick: true, onDelete: readOnly ? undefined : (picked) => void rejectMany(requestsOf(picked)) });
   const nameOfUser = (uid: string) => activeUsers.find((u) => u.id === uid)?.name || uid;
 
   /** Approves a request for the user chosen on its row, after the question
@@ -63,7 +74,7 @@ export function PendingRequests({
 
   /** Approves several, each for the user chosen on its row, after one
    * question naming each device, its key and its user. */
-  const approveMany = async (list: PendingPairRequest[]) => {
+  const approveMany = async (list: readonly PendingPairRequest[]) => {
     const ready = list.filter((r) => userOf(r.id));
     if (busy || readOnly || !ready.length) return;
     if (ready.length === 1) return approve(ready[0]!);
@@ -86,7 +97,7 @@ export function PendingRequests({
 
   /** Rejects several after one question that names them: each device must
    * ask again to pair. */
-  const rejectMany = async (list: PendingPairRequest[]) => {
+  const rejectMany = async (list: readonly PendingPairRequest[]) => {
     if (busy || readOnly || !list.length) return;
     if (list.length === 1) return run(list[0]!.id, () => rejectPairRequest(list[0]!.id));
     const n = list.length;
@@ -103,23 +114,24 @@ export function PendingRequests({
   };
 
   /** A request's menu; on one of several selected, the menu of them all. */
-  const requestMenu = (req: PendingPairRequest): MenuEntry[] => {
-    const picked = sel.menu(req.id);
-    const list = picked.length > 1 ? requestsOf(picked) : [req];
+  const requestMenu = ({ items: list }: CollectionTargets<PendingPairRequest>): MenuEntry[] => {
     const many = list.length > 1;
     const ready = list.filter((r) => userOf(r.id));
+    const approveWhy = reason ?? (ready.length ? undefined : noUser);
     return [
       {
         label: ready.length > 1 ? t('access.pairing.approveN', { n: ready.length }) : t('access.pairing.approve'),
         icon: <Check />,
-        disabled: readOnly || busy !== undefined || !ready.length,
+        disabled: !!approveWhy,
+        disabledReason: approveWhy,
         run: () => void approveMany(ready),
       },
       {
         label: many ? t('access.pairing.rejectN', { n: list.length }) : t('access.pairing.reject'),
         icon: <X />,
         danger: true,
-        disabled: readOnly || busy !== undefined,
+        disabled: !!reason,
+        disabledReason: reason,
         run: () => void rejectMany(list),
       },
       'sep',
@@ -131,94 +143,116 @@ export function PendingRequests({
     ];
   };
 
-  if (requests.length === 0) return <p className="muted small">{t('access.pairing.empty')}</p>;
+  if (requests.length === 0) return <EmptyState>{t('access.pairing.empty')}</EmptyState>;
 
-  const picked = requestsOf(sel.selected);
-  const ready = picked.filter((r) => userOf(r.id));
   return (
-    <SelectableTable
-      sel={sel}
-      actions={
-        !readOnly && (
+    <AccessTable<PendingPairRequest, 'device' | 'class' | 'expires'>
+      id="requests"
+      label={t('remote.pairing.requestsTitle')}
+      view={view}
+      filterLabel={t('access.pairing.filter')}
+      getKey={(r) => r.id}
+      textValue={(r) => r.deviceName}
+      onDelete={readOnly ? undefined : ({ items: list }) => void rejectMany(list)}
+      rowMenu={requestMenu}
+      blankMenu={() => [{ label: t('ui.refresh'), icon: <RefreshCw />, run: onChanged }]}
+      batchActions={({ items: list }) => {
+        const ready = list.filter((r) => userOf(r.id));
+        return (
           <>
             {ready.length > 0 && (
-              <button type="button" className="sm primary" disabled={busy !== undefined} onClick={() => void approveMany(ready)}>
-                {ready.length > 1 ? t('access.pairing.approveN', { n: ready.length }) : t('access.pairing.approve')}
-              </button>
+              <TableButton
+                primary
+                label={ready.length > 1 ? t('access.pairing.approveN', { n: ready.length }) : t('access.pairing.approve')}
+                reason={reason}
+                onPress={() => void approveMany(ready)}
+              />
             )}
-            <button type="button" className="sm danger" disabled={busy !== undefined} onClick={() => void rejectMany(picked)}>
-              {t('access.pairing.rejectN', { n: picked.length })}
-            </button>
+            <TableButton
+              danger
+              label={list.length > 1 ? t('access.pairing.rejectN', { n: list.length }) : t('access.pairing.reject')}
+              reason={reason}
+              onPress={() => void rejectMany(list)}
+            />
           </>
-        )
-      }
-    >
-      <table className="access-table" data-table="requests" role="grid" aria-multiselectable>
-        <thead>
-          <tr>
-            <th>{t('access.pairing.device')}</th>
-            <th>{t('access.pairing.class')}</th>
-            <th>{t('access.pairing.pubkey')}</th>
-            <th>{t('access.pairing.expires')}</th>
-            <th>{t('access.pairing.assignUser')}</th>
-            <th>{t('access.actions')}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {requests.map((req) => (
-            <tr
-              key={req.id}
-              data-pair-request-row={req.id}
-              {...selectableRow(sel, req.id)}
-              onContextMenu={(e) => openMenu(e, requestMenu(req))}
-            >
-              <td>
-                {req.deviceName}
-                {req.remote && <div className="muted small remote-mono">{req.remote}</div>}
-              </td>
-              <td>
-                <span className="access-badge">{deviceClassLabel(req.deviceClass)}</span>
-              </td>
-              <td className="remote-mono" title={req.pubkey}>
-                {shortKey(req.pubkey)}
-              </td>
-              <td>{formatExpiry(req.expiresAt)}</td>
-              <td>
-                <Select
-                  items={items}
-                  aria-label={t('access.pairing.assignUserFor', { device: req.deviceName })}
-                  value={userOf(req.id) || undefined}
-                  placeholder={t('access.pairing.noActiveUsers')}
-                  disabled={readOnly || activeUsers.length === 0}
-                  onChange={(v) => setChosen((s) => ({ ...s, [req.id]: v }))}
-                />
-              </td>
-              <td>
-                <div className="access-actions">
-                  <button
-                    type="button"
-                    className="sm primary"
-                    data-action="approve"
-                    disabled={readOnly || !userOf(req.id) || busy !== undefined}
-                    onClick={() => void approve(req)}
-                  >
-                    {t('access.pairing.approve')}
-                  </button>
-                  <button
-                    type="button"
-                    className="sm danger"
-                    data-action="reject"
-                    disabled={readOnly || busy !== undefined}
-                    onClick={() => void run(req.id, () => rejectPairRequest(req.id))}
-                  >
-                    {t('access.pairing.reject')}
-                  </button>
-                </div>
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </SelectableTable>
+        );
+      }}
+      columns={[
+        {
+          key: 'device',
+          header: t('access.pairing.device'),
+          sortable: true,
+          width: 'minmax(0, 1.3fr)',
+          cell: (req) => (
+            <div className="access-who">
+              <span className="access-who-name">{req.deviceName}</span>
+              {req.remote && <span className="muted small remote-mono">{req.remote}</span>}
+            </div>
+          ),
+        },
+        {
+          key: 'class',
+          header: t('access.pairing.class'),
+          sortable: true,
+          width: 'minmax(0, 0.7fr)',
+          cell: (req) => <span className="access-badge">{deviceClassLabel(req.deviceClass)}</span>,
+        },
+        {
+          key: 'pubkey',
+          header: t('access.pairing.pubkey'),
+          width: 'minmax(0, 1fr)',
+          cell: (req) => (
+            <Tooltip content={req.pubkey}>
+              <span className="remote-mono ellipsis">{shortKey(req.pubkey)}</span>
+            </Tooltip>
+          ),
+        },
+        {
+          key: 'expires',
+          header: t('access.pairing.expires'),
+          sortable: true,
+          width: 'minmax(0, 0.7fr)',
+          cell: (req) => formatExpiry(req.expiresAt),
+        },
+        {
+          key: 'user',
+          header: t('access.pairing.assignUser'),
+          width: 'minmax(0, 1.2fr)',
+          cell: (req) => (
+            <Select
+              items={items}
+              aria-label={t('access.pairing.assignUserFor', { device: req.deviceName })}
+              value={userOf(req.id) || undefined}
+              placeholder={t('access.pairing.noActiveUsers')}
+              disabledReason={readOnly ? { text: t('access.readOnlyDb') } : activeUsers.length === 0 ? noUser : undefined}
+              onChange={(v) => setChosen((s) => ({ ...s, [req.id]: v }))}
+            />
+          ),
+        },
+        {
+          key: 'decide',
+          header: t('access.actions'),
+          width: 'max-content',
+          cell: (req) => (
+            <div className="access-actions">
+              <TableButton
+                primary
+                action="approve"
+                label={t('access.pairing.approve')}
+                reason={reason ?? (userOf(req.id) ? undefined : noUser)}
+                onPress={() => void approve(req)}
+              />
+              <TableButton
+                danger
+                action="reject"
+                label={t('access.pairing.reject')}
+                reason={reason}
+                onPress={() => void run(req.id, () => rejectPairRequest(req.id))}
+              />
+            </div>
+          ),
+        },
+      ]}
+    />
   );
 }

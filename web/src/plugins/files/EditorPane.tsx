@@ -18,9 +18,8 @@
 // flashes "Loading..." and only revalidates silently in the background.
 
 import { useDeferredValue, useLayoutEffect, useRef } from 'react';
-import { isMediaPath } from '../../components/PreviewPane';
+import { isMediaPath } from '../../components/MediaView';
 import { useMixedLineEndings } from '../../eol';
-import type { CodeDocViewState } from '../../lib/docViewState';
 import { isMarkdownPath } from '../../markdown/links';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
@@ -28,14 +27,16 @@ import * as L from '../../term/layout';
 import { keptEdit } from '../../unsaved';
 import type { PaneViewProps } from '../api';
 import type { EditorViewState } from '../monaco';
+import { monacoFindKey, useMonacoFind } from '../monacoFind';
 import { CursorStatus } from './CursorStatus';
-import { EditorStatusBanners, MediaFile, TextEditorToolbar } from './editor/EditorToolbar';
+import { EditorStatusBanners, MediaFile, TextEditorHeader } from './editor/EditorToolbar';
 import { MarkdownPreview, useMarkdownFind } from './editor/MarkdownPreview';
 import { useMarkdownScrollEffects, useMarkdownState } from './editor/useMarkdownSync';
 import { isPreviewChord, useWordWrap, type EditorInstance, type KeptText } from './editor/model';
 import { useFileSync, type FileLifecycleCallbacks } from './editor/useFileSync';
 import { useMonacoLifecycle } from './editor/useMonacoLifecycle';
 import { useQuickDiff } from './editor/useQuickDiff';
+import type { CodeDocViewState } from './editor/viewState';
 import { resetFileCache } from './fileCache';
 import { t } from '../../i18n';
 import { undoToast } from '../../ui';
@@ -64,9 +65,9 @@ export {
   setWordWrap,
   takeViewState,
   type Loaded,
-  type MarkdownMode,
   type Version,
 } from './editor/model';
+export type { MarkdownMode } from './editor/viewState';
 
 export function EditorPane(props: PaneViewProps) {
   const path = String(props.view.path ?? '');
@@ -225,6 +226,15 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
 
   const changed = useQuickDiff(m, path, edRef, file.isTextReady && showEditor, editorTick);
 
+  // Find and replace in the text (the app's find bar, not Monaco's).
+  const editorFind = useMonacoFind({
+    id: monacoFindKey(m, pane),
+    container: hostRef,
+    source: () => (edRef.current ? { monaco: edRef.current.monaco, editors: [edRef.current.editor] } : undefined),
+    replace: !viewOnly && !file.locked,
+    active: file.isTextReady && showEditor && paneShown,
+  });
+
   const mdFind = useMarkdownFind({
     m,
     pane,
@@ -258,7 +268,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         if (!e.nativeEvent.repeat) md.togglePreview();
       }}
     >
-      <TextEditorToolbar
+      <TextEditorHeader
         m={m}
         pane={pane}
         view={view}
@@ -309,6 +319,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
         )}
       </div>
       <CursorStatus ed={edRef} active={file.isTextReady && showEditor} tick={editorTick} />
+      {editorFind}
     </div>
   );
 }

@@ -7,12 +7,20 @@
 // administrator may trust it here: ssh adds it to the hub's own known
 // hosts. A key that changed is refused, and
 // its old entry is removed in Settings › Machines.
+//
+// It stays a dialog (a question about security,
+// docs/features/52-ui-components.md#guards): Use Terminal at the start, then
+// Cancel, then the answer. The keyboard starts on Cancel while ssh connects,
+// goes to the field ssh asks for, and to Cancel for a host key, never to
+// Trust: trusting is not taken back here (only in Settings › Machines), so
+// Enter alone never trusts a key. After a failure it is on Try Again. A
+// button that cannot act says why in its tooltip.
 import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { ApiError, codeText, errorText } from '../lib/api';
 import { cancelLogin, loginStep, secretStatus, type LoginStep, type SecretStatus } from '../lib/sshLogin';
 import { useStore } from '../state/store';
-import { Dialog, Spinner } from '../ui';
+import { Dialog, disabledTriggerProps, Spinner, Tooltip, type DisabledReason } from '../ui';
 
 type Prompt = Extract<LoginStep, { login: string }>;
 type Done = Extract<LoginStep, { done: true }>;
@@ -44,6 +52,8 @@ export function SshPrompt({ m, label, onTerminal, onClose }: { m: string; label:
   const [attempt, setAttempt] = useState(0);
   const live = useRef<{ login?: string; open: boolean }>({ open: true });
   const input = useRef<HTMLInputElement>(null);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const againButton = useRef<HTMLButtonElement>(null);
 
   const take = (step: LoginStep) => {
     setBusy(false);
@@ -94,9 +104,12 @@ export function SshPrompt({ m, label, onTerminal, onClose }: { m: string; label:
     };
   }, [m, attempt]);
 
+  // Where the keyboard goes as the sign-in moves on (see the header).
   useEffect(() => {
-    if (prompt) input.current?.focus();
-  }, [prompt]);
+    if (prompt?.prompt.kind === 'hostkey') cancelButton.current?.focus();
+    else if (prompt) input.current?.focus();
+    else if (done || error) againButton.current?.focus();
+  }, [prompt, done, error]);
 
   const submit = () => {
     const here = live.current;
@@ -132,6 +145,12 @@ export function SshPrompt({ m, label, onTerminal, onClose }: { m: string; label:
 
   const hint = vaultHint(status);
   const kind = prompt?.prompt.kind;
+  // Why the answer cannot be sent now: it is being sent, or nothing is typed.
+  const why: DisabledReason | undefined = busy
+    ? 'running'
+    : prompt && kind !== 'hostkey' && kind !== 'other' && !value
+      ? { text: t(kind === 'passphrase' ? 'auth.typePassphrase' : 'auth.typePassword') }
+      : undefined;
   const lockedSaved = status?.saved && status.vault === 'locked';
   return (
     <Dialog
@@ -224,22 +243,26 @@ export function SshPrompt({ m, label, onTerminal, onClose }: { m: string; label:
         <button type="button" className="dialog-extra" data-action="terminal" onClick={onTerminal}>
           {t('auth.useTerminal')}
         </button>
-        <button type="button" onClick={onClose}>
+        <button type="button" ref={cancelButton} autoFocus onClick={onClose} data-action="cancel">
           {t('dialog.cancel')}
         </button>
         {kind === 'hostkey' ? (
           prompt?.may_accept && (
-            <button type="submit" className="primary" data-action="trust" disabled={busy}>
-              {t('auth.hostKey.trust')}
-            </button>
+            <Tooltip disabledReason={why}>
+              <button type="submit" className="primary" data-action="trust" {...disabledTriggerProps(why)}>
+                {t('auth.hostKey.trust')}
+              </button>
+            </Tooltip>
           )
         ) : prompt ? (
-          <button type="submit" className="primary" disabled={busy || (!value && kind !== 'other')}>
-            {t(kind === 'passphrase' ? 'auth.unlock' : kind === 'other' ? 'auth.continue' : 'auth.connect')}
-          </button>
+          <Tooltip disabledReason={why}>
+            <button type="submit" className="primary" {...disabledTriggerProps(why)}>
+              {t(kind === 'passphrase' ? 'auth.unlock' : kind === 'other' ? 'auth.continue' : 'auth.connect')}
+            </button>
+          </Tooltip>
         ) : (
           (done || error) && (
-            <button type="button" className="primary" data-action="again" onClick={() => setAttempt((n) => n + 1)}>
+            <button type="button" ref={againButton} className="primary" data-action="again" onClick={() => setAttempt((n) => n + 1)}>
               {t('auth.again')}
             </button>
           )

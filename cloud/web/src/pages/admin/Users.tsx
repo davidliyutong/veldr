@@ -1,337 +1,288 @@
+// The Cloud's accounts, for administrators: searched on the server (as
+// typed, after a pause), a page at a time. What can be taken back (a role,
+// enabling) runs at once; what cannot (disabling signs the user out
+// everywhere, resetting two-factor, deleting) asks first. An administrator
+// changes their own account on their own pages, never here, and the rows
+// say so.
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Crown, Plus, Search, ShieldOff, Trash2, UserCheck, UserMinus, UserX } from 'lucide-react';
+import { Crown, Plus, ShieldOff, Trash2, UserCheck, UserMinus, UserX } from 'lucide-react';
+import { Badge } from '../../../../../web/src/ui/Badge.tsx';
+import { IconButton } from '../../../../../web/src/ui/IconButton.tsx';
+import { Segmented } from '../../../../../web/src/ui/Segmented.tsx';
 import { api, type AdminUpdateUserInput, type User, type UserRole } from '../../api/index.ts';
-import { ConfirmDialog, Modal } from '../../components/Dialog.tsx';
-import { MfaBanner } from '../../components/MfaBanner.tsx';
-import { Badge, Banner, ErrorState, LoadingState, PasswordInput } from '../../components/Ui.tsx';
+import { ConfirmDialog, FormDialog, type ConfirmRequest } from '../../components/dialogs.tsx';
+import { ActionButton, Field, FormGrid, PasswordInput, RefreshAction, TextInput } from '../../components/fields.tsx';
+import { FilterField } from '../../components/Filter.tsx';
+import { MfaNotice } from '../../components/MfaNotice.tsx';
+import { Page } from '../../components/Page.tsx';
+import { Rows, StatusText } from '../../components/Rows.tsx';
 import { useI18n } from '../../i18n/index.tsx';
+import type { CommandEntry } from '../../lib/commands.tsx';
 import { displayName, formatRelative, generatePassword } from '../../lib/format.ts';
+import { useResource } from '../../lib/resource.ts';
 import { useUser } from '../../lib/session.tsx';
-import { useToast } from '../../lib/toast.tsx';
+import { notify } from '../../lib/toast.tsx';
 
 const PER_PAGE = 25;
+/** How long typing pauses before the search is asked for. */
+const SEARCH_DEBOUNCE_MS = 220;
 
 export function UsersPage() {
   const { t, locale, errMsg } = useI18n();
   const me = useUser();
-  const toast = useToast();
 
   const [query, setQuery] = useState('');
-  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
-
-  const [users, setUsers] = useState<User[] | null>(null);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<unknown>(null);
-
   const [createOpen, setCreateOpen] = useState(false);
-  const [disabling, setDisabling] = useState<User | null>(null);
-  const [resettingMfa, setResettingMfa] = useState<User | null>(null);
-  const [deleting, setDeleting] = useState<User | null>(null);
+  const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      setDebouncedQuery(query.trim());
+      setSearch(query.trim());
       setPage(1);
-    }, 220);
+    }, SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [query]);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await api.admin.users({
-        q: debouncedQuery || undefined,
-        limit: PER_PAGE,
-        offset: (page - 1) * PER_PAGE,
-      });
-      setUsers(res.users);
-      setTotal(res.total);
-    } catch (err) {
-      setError(err);
-    } finally {
-      setLoading(false);
-    }
-  }, [debouncedQuery, page]);
+  const users = useResource(
+    useCallback(() => api.admin.users({ q: search || undefined, limit: PER_PAGE, offset: (page - 1) * PER_PAGE }), [search, page]),
+  );
+  const total = users.data?.total ?? 0;
 
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const patchUser = async (target: User, patch: AdminUpdateUserInput) => {
+  const patch = async (target: User, body: AdminUpdateUserInput) => {
     setBusyId(target.id);
     try {
-      await api.admin.updateUser(target.id, patch);
-      toast.success(t('users.updated'));
-      await load();
+      await api.admin.updateUser(target.id, body);
+      notify.success(t('users.updated'));
+      await users.reload();
     } catch (err) {
-      toast.error(errMsg(err));
+      notify.error(errMsg(err));
     } finally {
       setBusyId(null);
     }
   };
+
+  const commands = (u: User): CommandEntry[] => {
+    const self = u.id === me.id ? { text: t('users.selfReason') } : undefined;
+    const busy = busyId === u.id ? ('running' as const) : undefined;
+    const admin = u.role === 'admin';
+    const active = u.status === 'active';
+    return [
+      {
+        id: 'role',
+        label: t(admin ? 'users.makeUser' : 'users.makeAdmin'),
+        icon: admin ? <UserMinus aria-hidden /> : <Crown aria-hidden />,
+        disabledReason: self ?? busy,
+        run: () => patch(u, { role: admin ? 'user' : 'admin' }),
+      },
+      active
+        ? {
+            id: 'disable',
+            label: t('users.disableMenu'),
+            icon: <UserX aria-hidden />,
+            disabledReason: self ?? busy,
+            run: () =>
+              setConfirm({
+                title: t('users.disableTitle', { username: u.username }),
+                message: t('users.disableDesc'),
+                confirm: t('users.disable'),
+                run: async () => {
+                  await api.admin.updateUser(u.id, { status: 'disabled' });
+                  notify.success(t('users.updated'));
+                  await users.reload();
+                },
+              }),
+          }
+        : {
+            id: 'enable',
+            label: t('users.enable'),
+            icon: <UserCheck aria-hidden />,
+            disabledReason: self ?? busy,
+            run: () => patch(u, { status: 'active' }),
+          },
+      {
+        id: 'reset-mfa',
+        label: t('users.resetMfaMenu'),
+        icon: <ShieldOff aria-hidden />,
+        disabledReason: u.totp_enabled ? busy : { text: t('users.mfaOffReason') },
+        run: () =>
+          setConfirm({
+            title: t('users.resetMfaTitle', { username: u.username }),
+            message: t('users.resetMfaDesc'),
+            confirm: t('users.resetMfa'),
+            run: async () => {
+              await api.admin.resetMfa(u.id);
+              notify.success(t('users.resetMfaDone'));
+              await users.reload();
+            },
+          }),
+      },
+      'sep',
+      {
+        id: 'delete',
+        label: t('users.deleteMenu'),
+        icon: <Trash2 aria-hidden />,
+        danger: true,
+        disabledReason: self ?? busy,
+        run: () =>
+          setConfirm({
+            title: t('users.deleteTitle', { username: u.username }),
+            message: t('users.deleteDesc'),
+            confirm: t('common.delete'),
+            run: async () => {
+              await api.admin.deleteUser(u.id);
+              notify.success(t('users.deleted'));
+              await users.reload();
+            },
+          }),
+      },
+    ];
+  };
+
+  const roleBadges = (u: User) => (
+    <span className="portal-badges">
+      <Badge tone={u.role === 'admin' ? 'accent' : 'neutral'}>{t(`role.${u.role}`)}</Badge>
+      {u.oidc_linked && <Badge>{t('users.sso')}</Badge>}
+    </span>
+  );
+  const statusLabel = (u: User) => t(u.status === 'active' ? 'status.active' : 'status.disabled');
+  const you = (u: User) => (u.id === me.id ? ` (${t('common.you')})` : '');
 
   const totalPages = Math.max(1, Math.ceil(total / PER_PAGE));
   const rangeStart = total === 0 ? 0 : (page - 1) * PER_PAGE + 1;
   const rangeEnd = Math.min(total, page * PER_PAGE);
 
   return (
-    <div>
-      <div className="page-header">
-        <div>
-          <h1>{t('users.title')}</h1>
-          <p>{t('users.subtitle')}</p>
-        </div>
-        <button type="button" className="btn btn-primary" onClick={() => setCreateOpen(true)}>
-          <Plus size={15} />
-          <span>{t('users.create')}</span>
-        </button>
+    <Page
+      title={t('users.title')}
+      description={t('users.subtitle')}
+      actions={
+        <>
+          <RefreshAction busy={users.loading} onPress={() => void users.reload()} />
+          <ActionButton primary onPress={() => setCreateOpen(true)} data-action="create-user">
+            {t('users.create')}
+          </ActionButton>
+        </>
+      }
+      narrowActions={
+        <IconButton icon={<Plus aria-hidden />} label={t('users.create')} onPress={() => setCreateOpen(true)} data-action="create-user" />
+      }
+    >
+      <MfaNotice />
+      <div className="portal-toolbar">
+        <FilterField value={query} onChange={setQuery} label={t('users.search')} />
       </div>
-
-      <div className="page-stack">
-        <MfaBanner />
-
-        <div className="toolbar">
-          <div className="search-wrap">
-            <Search size={15} className="search-icon" />
-            <input
-              type="search"
-              className="input"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={t('users.search')}
-              aria-label={t('users.search')}
-            />
-          </div>
-        </div>
-
-        {error != null && <ErrorState error={error} onRetry={() => void load()} />}
-
-        <div className="section-card">
-          {loading && !users ? (
-            <LoadingState />
-          ) : users && users.length === 0 ? (
-            <div className="empty-state">{t('users.empty')}</div>
-          ) : (
-            <div className="table-wrap">
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>{t('common.username')}</th>
-                    <th>{t('common.role')}</th>
-                    <th>{t('users.lastLogin')}</th>
-                    <th className="actions-cell">{t('common.actions')}</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(users ?? []).map((u) => {
-                    const isSelf = u.id === me.id;
-                    const rowBusy = busyId === u.id;
-                    return (
-                      <tr key={u.id}>
-                        <td>
-                          <div style={{ fontWeight: 600 }}>
-                            {displayName(u)} {isSelf && <span className="muted small">({t('common.you')})</span>}
-                          </div>
-                          <div className="small muted">
-                            <span className="mono">{u.username}</span>
-                            {u.email ? ` · ${u.email}` : ''}
-                          </div>
-                        </td>
-                        <td>
-                          <div className="badge-row">
-                            <Badge variant={u.role === 'admin' ? 'warning' : 'neutral'}>{t(`role.${u.role}`)}</Badge>
-                            {u.status === 'disabled' && <Badge variant="danger">{t('status.disabled')}</Badge>}
-                            {u.totp_enabled && <Badge variant="success">2FA</Badge>}
-                            {u.oidc_linked && <Badge variant="accent">SSO</Badge>}
-                          </div>
-                        </td>
-                        <td className="muted">{formatRelative(u.last_login_at, locale)}</td>
-                        <td className="actions-cell">
-                          <div className="row-actions">
-                            {!isSelf && (
-                              <button
-                                type="button"
-                                className="btn btn-secondary btn-sm"
-                                disabled={rowBusy}
-                                onClick={() => void patchUser(u, { role: u.role === 'admin' ? 'user' : 'admin' })}
-                              >
-                                {u.role === 'admin' ? <UserMinus size={13} /> : <Crown size={13} />}
-                                <span>{u.role === 'admin' ? t('users.makeUser') : t('users.makeAdmin')}</span>
-                              </button>
-                            )}
-
-                            {!isSelf &&
-                              (u.status === 'active' ? (
-                                <button
-                                  type="button"
-                                  className="btn btn-secondary btn-sm"
-                                  disabled={rowBusy}
-                                  onClick={() => setDisabling(u)}
-                                >
-                                  <UserX size={13} />
-                                  <span>{t('users.disable')}</span>
-                                </button>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="btn btn-secondary btn-sm"
-                                  disabled={rowBusy}
-                                  onClick={() => void patchUser(u, { status: 'active' })}
-                                >
-                                  <UserCheck size={13} />
-                                  <span>{t('users.enable')}</span>
-                                </button>
-                              ))}
-
-                            {u.totp_enabled && (
-                              <button
-                                type="button"
-                                className="btn btn-secondary btn-sm"
-                                disabled={rowBusy}
-                                onClick={() => setResettingMfa(u)}
-                              >
-                                <ShieldOff size={13} />
-                                <span>{t('users.resetMfa')}</span>
-                              </button>
-                            )}
-
-                            {!isSelf && (
-                              <button
-                                type="button"
-                                className="btn btn-danger-outline btn-sm"
-                                disabled={rowBusy}
-                                onClick={() => setDeleting(u)}
-                              >
-                                <Trash2 size={13} />
-                                <span>{t('common.delete')}</span>
-                              </button>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+      <Rows<User>
+        label={t('users.title')}
+        items={users.data?.users ?? null}
+        loading={users.loading}
+        error={users.error != null ? errMsg(users.error) : null}
+        onRetry={() => void users.reload()}
+        empty={t('users.empty')}
+        getKey={(u) => u.id}
+        title={(u) => displayName(u) + you(u)}
+        meta={(u) => [u.username, u.email, t(`role.${u.role}`), statusLabel(u)].filter(Boolean).join(' · ')}
+        status={(u) => ({ status: u.status === 'active' ? 'ready' : 'off', label: statusLabel(u) })}
+        columns={[
+          {
+            key: 'user',
+            header: t('users.user'),
+            width: 'minmax(0, 2.4fr)',
+            compare: (a, b) => displayName(a).localeCompare(displayName(b)),
+            cell: (u) => (
+              <span className="portal-cell-stack">
+                <span className="ellipsis">
+                  {displayName(u)}
+                  {you(u) && <span className="portal-muted">{you(u)}</span>}
+                </span>
+                <span className="portal-muted ellipsis">
+                  <span className="mono">{u.username}</span>
+                  {u.email ? ` · ${u.email}` : ''}
+                </span>
+              </span>
+            ),
+          },
+          { key: 'role', header: t('common.role'), compare: (a, b) => a.role.localeCompare(b.role), cell: roleBadges },
+          {
+            key: 'status',
+            header: t('common.status'),
+            compare: (a, b) => a.status.localeCompare(b.status),
+            cell: (u) => <StatusText status={u.status === 'active' ? 'ready' : 'off'}>{statusLabel(u)}</StatusText>,
+          },
+          {
+            key: 'mfa',
+            header: t('users.twoFactor'),
+            compare: (a, b) => Number(b.totp_enabled) - Number(a.totp_enabled),
+            cell: (u) => <StatusText status={u.totp_enabled ? 'ready' : 'off'}>{t(u.totp_enabled ? 'totp.on' : 'totp.off')}</StatusText>,
+          },
+          {
+            key: 'lastLogin',
+            header: t('users.lastLogin'),
+            compare: (a, b) => (a.last_login_at ?? 0) - (b.last_login_at ?? 0),
+            cell: (u) => <span className="portal-muted">{formatRelative(u.last_login_at, locale)}</span>,
+          },
+        ]}
+        commands={commands}
+      />
+      {total > 0 && (
+        <div className="portal-pager">
+          <span className="portal-muted">{t('common.pageRange', { start: rangeStart, end: rangeEnd, total })}</span>
+          {totalPages > 1 && (
+            <span className="portal-pager-actions">
+              <ActionButton disabledReason={page <= 1 ? { text: t('common.firstPage') } : undefined} onPress={() => setPage((p) => p - 1)}>
+                {t('common.previous')}
+              </ActionButton>
+              <ActionButton
+                disabledReason={page >= totalPages ? { text: t('common.lastPage') } : undefined}
+                onPress={() => setPage((p) => p + 1)}
+              >
+                {t('common.next')}
+              </ActionButton>
+            </span>
           )}
         </div>
-
-        {total > 0 && (
-          <div className="pager">
-            <span className="small muted">{t('common.pageRange', { start: rangeStart, end: rangeEnd, total })}</span>
-            {totalPages > 1 && (
-              <div className="pager-actions">
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={page <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                >
-                  {t('common.previous')}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={page >= totalPages}
-                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                >
-                  {t('common.next')}
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-
-      <CreateUserModal
+      )}
+      <CreateUserDialog
         open={createOpen}
         onClose={() => setCreateOpen(false)}
         onCreated={async (created) => {
-          toast.success(t('users.createdToast', { username: created.username }));
-          await load();
+          notify.success(t('users.createdToast', { username: created.username }));
+          await users.reload();
         }}
       />
-
-      <ConfirmDialog
-        open={disabling != null}
-        onClose={() => setDisabling(null)}
-        title={t('users.disableTitle', { username: disabling?.username ?? '' })}
-        description={t('users.disableDesc')}
-        confirmLabel={t('users.disable')}
-        onConfirm={async () => {
-          if (!disabling) return;
-          await api.admin.updateUser(disabling.id, { status: 'disabled' });
-          toast.success(t('users.updated'));
-          await load();
-        }}
-      />
-
-      <ConfirmDialog
-        open={resettingMfa != null}
-        onClose={() => setResettingMfa(null)}
-        title={t('users.resetMfaTitle', { username: resettingMfa?.username ?? '' })}
-        description={t('users.resetMfaDesc')}
-        confirmLabel={t('users.resetMfa')}
-        onConfirm={async () => {
-          if (!resettingMfa) return;
-          await api.admin.resetMfa(resettingMfa.id);
-          toast.success(t('users.resetMfaDone'));
-          await load();
-        }}
-      />
-
-      <ConfirmDialog
-        open={deleting != null}
-        onClose={() => setDeleting(null)}
-        title={t('users.deleteTitle', { username: deleting?.username ?? '' })}
-        description={t('users.deleteDesc')}
-        confirmLabel={t('common.delete')}
-        onConfirm={async () => {
-          if (!deleting) return;
-          await api.admin.deleteUser(deleting.id);
-          toast.success(t('users.deleted'));
-          await load();
-        }}
-      />
-    </div>
+      <ConfirmDialog request={confirm} onClose={() => setConfirm(null)} />
+    </Page>
   );
 }
 
-function CreateUserModal({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: (user: User) => Promise<void> }) {
-  const { t, errMsg } = useI18n();
+function CreateUserDialog({ open, onClose, onCreated }: { open: boolean; onClose(): void; onCreated(user: User): Promise<void> }) {
+  const { t } = useI18n();
   const [username, setUsername] = useState('');
-  const [displayNameInput, setDisplayNameInput] = useState('');
+  const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<UserRole>('user');
-  const [shortPw, setShortPw] = useState(false);
+  const [short, setShort] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
 
   useEffect(() => {
-    if (open) {
-      setUsername('');
-      setDisplayNameInput('');
-      setEmail('');
-      setPassword('');
-      setRole('user');
-      setShortPw(false);
-      setError(null);
-    }
+    if (!open) return;
+    setUsername('');
+    setName('');
+    setEmail('');
+    setPassword('');
+    setRole('user');
+    setShort(false);
+    setError(null);
   }, [open]);
 
-  const handleSubmit = async (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (password.length < 8) {
-      setShortPw(true);
-      return;
-    }
-    setShortPw(false);
+    if (password.length < 8) return setShort(true);
+    setShort(false);
     setBusy(true);
     setError(null);
     try {
@@ -339,7 +290,7 @@ function CreateUserModal({ open, onClose, onCreated }: { open: boolean; onClose:
         username: username.trim(),
         password,
         email: email.trim() || undefined,
-        display_name: displayNameInput.trim() || undefined,
+        display_name: name.trim() || undefined,
         role,
       });
       onClose();
@@ -352,104 +303,72 @@ function CreateUserModal({ open, onClose, onCreated }: { open: boolean; onClose:
   };
 
   return (
-    <Modal open={open} onClose={onClose} title={t('users.createTitle')}>
-      <form className="form-stack" onSubmit={handleSubmit}>
-        {error != null && <Banner variant="error" title={errMsg(error)} />}
-
-        <div className="field">
-          <label htmlFor="create-username" className="field-label">
-            {t('common.username')}
-          </label>
-          <input
-            id="create-username"
-            name="username"
-            className="input"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            required
-            autoFocus
+    <FormDialog
+      open={open}
+      wide
+      title={t('users.createTitle')}
+      error={error}
+      busy={busy}
+      submitLabel={t('common.create')}
+      onSubmit={(e) => void submit(e)}
+      onClose={onClose}
+    >
+      <FormGrid>
+        <Field id="create-username" label={t('common.username')}>
+          <TextInput id="create-username" name="username" value={username} onChange={(e) => setUsername(e.target.value)} required />
+        </Field>
+        <Field id="create-display-name" label={t('common.displayName')} optional>
+          <TextInput id="create-display-name" name="display_name" value={name} onChange={(e) => setName(e.target.value)} />
+        </Field>
+        <Field id="create-email" label={t('common.email')} optional>
+          <TextInput id="create-email" name="email" type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
+        </Field>
+        <div className="ui-field portal-field">
+          <span className="ui-field-label">{t('common.role')}</span>
+          <Segmented<UserRole>
+            aria-label={t('common.role')}
+            value={role}
+            onChange={setRole}
+            options={[
+              { value: 'user', label: t('role.user') },
+              { value: 'admin', label: t('role.admin') },
+            ]}
+            data-field="role"
           />
         </div>
-
-        <div className="form-grid-2">
-          <div className="field">
-            <label htmlFor="create-display-name" className="field-label">
-              <span>
-                {t('common.displayName')} <span className="muted small">{t('common.optional')}</span>
-              </span>
-            </label>
-            <input
-              id="create-display-name"
-              name="display_name"
-              className="input"
-              value={displayNameInput}
-              onChange={(e) => setDisplayNameInput(e.target.value)}
-            />
-          </div>
-
-          <div className="field">
-            <label htmlFor="create-role" className="field-label">
-              {t('common.role')}
-            </label>
-            <select id="create-role" name="role" className="select" value={role} onChange={(e) => setRole(e.target.value as UserRole)}>
-              <option value="user">{t('role.user')}</option>
-              <option value="admin">{t('role.admin')}</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="field">
-          <label htmlFor="create-email" className="field-label">
-            <span>
-              {t('common.email')} <span className="muted small">{t('common.optional')}</span>
-            </span>
-          </label>
-          <input id="create-email" name="email" type="email" className="input" value={email} onChange={(e) => setEmail(e.target.value)} />
-        </div>
-
-        <div className="field">
-          <div className="field-label">
-            <label htmlFor="create-password">{t('common.password')}</label>
+        <Field
+          id="create-password"
+          label={t('common.password')}
+          span
+          hint={t('setup.passwordShort')}
+          error={short ? t('setup.passwordShort') : null}
+          aside={
             <button
               type="button"
-              className="btn btn-ghost btn-sm"
+              className="link portal-field-aside"
               onClick={() => {
                 setPassword(generatePassword());
-                setShortPw(false);
+                setShort(false);
               }}
             >
               {t('common.generate')}
             </button>
-          </div>
+          }
+        >
           <PasswordInput
             id="create-password"
             name="password"
             value={password}
             onChange={(e) => {
               setPassword(e.target.value);
-              if (shortPw) setShortPw(false);
+              if (short) setShort(false);
             }}
             autoComplete="new-password"
-            invalid={shortPw}
+            invalid={short}
             required
           />
-          {shortPw ? (
-            <span className="field-error">{t('setup.passwordShort')}</span>
-          ) : (
-            <span className="field-hint">{t('setup.passwordShort')}</span>
-          )}
-        </div>
-
-        <div className="dialog-footer">
-          <button type="button" className="btn btn-secondary" onClick={onClose} disabled={busy}>
-            {t('common.cancel')}
-          </button>
-          <button type="submit" className="btn btn-primary" disabled={busy}>
-            {busy && <span className="spinner spinner-sm" />}
-            <span>{t('common.create')}</span>
-          </button>
-        </div>
-      </form>
-    </Modal>
+        </Field>
+      </FormGrid>
+    </FormDialog>
   );
 }

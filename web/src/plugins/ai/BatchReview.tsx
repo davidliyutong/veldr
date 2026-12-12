@@ -7,8 +7,10 @@
 // drawer jumping straight to each hunk in DiffPane. Its header shows the
 // provider and model the batch runs on and the hub's cached explanations
 // of the batch's files, which it clears; each result names the provider
-// and model that wrote it.
-import { useEffect, useRef, useState } from 'react';
+// and model that wrote it. The drawer is a float of the overlay stack
+// (escape.ts): Escape closes it, a press elsewhere leaves it (a diff it
+// opened beside goes on), and it plays its exit.
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Database, Sparkles, Square, X } from 'lucide-react';
 import { confirmDialog } from '../../dialog';
@@ -31,8 +33,9 @@ import {
 } from './api';
 import { cachedBadge, ReviewSource } from './DiffReview';
 import { chunkReviewFiles, extractReviewHunks, hunkKey } from './hunks';
-import { useEscapeLayer } from './escape';
+import { useAiFloat } from './escape';
 import { useAi } from './state';
+import { disabledTriggerProps, IconButton, Presence, Tooltip } from '../../ui';
 import { StatusBadge } from '../../ui/Badge';
 import { ErrorState } from '../../ui/States';
 import type { Status } from '../../ui/status';
@@ -86,7 +89,7 @@ interface BatchState {
   clearing?: boolean;
   /** The entry and model the batch ran on: the last answer's (the model
    * the provider reported when it explained anything). */
-  source?: { provider: string; model: string };
+  source?: { provider: string; model: string; fallback?: boolean };
 }
 
 type BatchFileEntry = GitBatchReviewProps['files'][number];
@@ -201,19 +204,19 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
-  // Escape closes it as the AI assistant's other floats close (escape.ts):
-  // the one opened last, not while a menu, a picker or an input method
-  // takes the key.
-  useEscapeLayer(batch.open, () => {
+  const closeDrawer = () => {
     abortRef.current?.abort();
     setBatch((p) => ({ ...p, open: false, running: false }));
-  });
+  };
 
   const reviewableFiles = props.files.filter((f) => !f.submodule && !f.path.endsWith('/'));
   const ready = reviewTask?.ready ?? false;
   const setup = !batch.running && !ready && fixedInSettings(reviewTask?.reason ?? 'not_configured');
   const disabled = !setup && (reviewableFiles.length === 0 || (!batch.running && !ready));
-  const title = batch.running ? t('ai.cancel') : !ready ? notReadyTitle('review', reviewTask?.reason) : t('ai.review.batchHint');
+  const title = batch.running ? t('ai.cancel') : setup ? notReadyTitle('review', reviewTask?.reason) : t('ai.review.batchHint');
+  // Why it cannot start now: no model for reviews, or nothing to review.
+  const why =
+    disabled && !batch.running ? { text: !ready ? notReadyTitle('review', reviewTask?.reason) : t('ai.review.batchNone') } : undefined;
   const mode = effectiveBatchMode(props);
 
   const runBatch = async () => {
@@ -301,7 +304,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
           ac.signal,
         );
         liveItems.push(...res.items);
-        source = { provider: res.provider, model: res.model };
+        source = { provider: res.provider, model: res.model, fallback: !!res.fallbackFrom };
       }
 
       if (ac.signal.aborted) return;
@@ -348,50 +351,47 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
   };
 
   // What the batch runs on: its answer's, else the purpose's while it runs.
-  const runsOn = batch.source ?? (reviewTask?.provider ? { provider: reviewTask.provider, model: reviewTask.model } : undefined);
-  const runsOnLabel = runsOn ? sourceLabel(runsOn.provider, runsOn.model) : '';
+  const runsOn =
+    batch.source ??
+    (reviewTask?.provider ? { provider: reviewTask.provider, model: reviewTask.model, fallback: !!reviewTask.fallbackFrom } : undefined);
+  const runsOnLabel = runsOn ? sourceLabel(runsOn.provider, runsOn.model, runsOn.fallback) : '';
 
-  // A portal whose React parent is the Git panel: its clicks and right
-  // clicks stay here (the panel's rows have menus of their own).
-  const drawer = batch.open ? (
-    <div
-      className="ai-overlay-backdrop"
-      data-float=""
-      role="dialog"
-      aria-modal="false"
-      aria-label={t('ai.review.batchTitle')}
-      onClick={(e) => e.stopPropagation()}
-      onContextMenu={(e) => e.stopPropagation()}
-    >
+  const drawer = (
+    <>
       <div className="ai-overlay">
         <div className="ai-overlay-head">
           <span className="ai-overlay-title">
             <Sparkles size={15} />
-            <span>{t('ai.review.batchTitle')}</span>
+            <span className="ellipsis">{t('ai.review.batchTitle')}</span>
           </span>
           {runsOnLabel && (
-            <span className="ai-review-source muted ellipsis" title={t('ai.generatedBy', { source: runsOnLabel })}>
-              {runsOnLabel}
-            </span>
+            <Tooltip content={t('ai.generatedBy', { source: runsOnLabel })}>
+              <span className="ai-review-source muted ellipsis">{runsOnLabel}</span>
+            </Tooltip>
           )}
           <span className="spacer" />
           {!batch.running && batch.cached !== undefined && (
-            <span className="ai-batch-cache small" title={t('ai.review.batchCachedHint')}>
-              <Database size={12} />
-              <span>{t('ai.review.batchCached', { n: batch.cached })}</span>
+            <span className="ai-batch-cache small">
+              <Tooltip content={t('ai.review.batchCachedHint')}>
+                <span className="ai-batch-cache-count">
+                  <Database size={12} />
+                  <span>{t('ai.review.batchCached', { n: batch.cached })}</span>
+                </span>
+              </Tooltip>
               {!viewOnly && batch.cached > 0 && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <button
-                    type="button"
-                    className="link"
-                    disabled={batch.clearing}
-                    title={t('ai.review.batchClearHint')}
-                    aria-label={t('ai.review.batchClearHint')}
-                    onClick={() => void clearCached()}
-                  >
-                    {t('ai.review.batchClear')}
-                  </button>
+                  <Tooltip content={t('ai.review.batchClearHint')} disabledReason={batch.clearing ? 'running' : undefined}>
+                    <button
+                      type="button"
+                      className="link"
+                      aria-label={t('ai.review.batchClearHint')}
+                      onClick={() => void clearCached()}
+                      {...disabledTriggerProps(batch.clearing ? 'running' : undefined)}
+                    >
+                      {t('ai.review.batchClear')}
+                    </button>
+                  </Tooltip>
                 </>
               )}
             </span>
@@ -401,17 +401,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
               <Square size={12} /> {t('ai.cancel')}
             </button>
           )}
-          <button
-            type="button"
-            className="icon"
-            aria-label={t('ai.close')}
-            onClick={() => {
-              abortRef.current?.abort();
-              setBatch((p) => ({ ...p, open: false, running: false }));
-            }}
-          >
-            <X size={15} />
-          </button>
+          <IconButton icon={X} label={t('ai.close')} onPress={closeDrawer} data-ai-batch-close="" />
         </div>
         <div className="ai-overlay-body" {...selectScope}>
           {batch.running && (
@@ -493,25 +483,45 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
           })}
         </div>
       </div>
-    </div>
-  ) : null;
+    </>
+  );
 
   return (
     <>
-      <button
-        type="button"
-        className="icon"
-        disabled={disabled && !batch.running}
-        title={title}
-        aria-label={title}
-        onClick={(e) => {
+      <IconButton
+        icon={batch.running ? Square : Sparkles}
+        label={title}
+        disabledReason={why}
+        onPress={(e) => {
           e.stopPropagation();
           void runBatch();
         }}
-      >
-        {batch.running ? <Square size={12} /> : <Sparkles size={13} />}
-      </button>
-      {drawer && (typeof document !== 'undefined' && document.body ? createPortal(drawer, document.body) : drawer)}
+        data-ai-batch-review=""
+      />
+      <Presence value={batch.open}>{() => <BatchDrawer onClose={closeDrawer}>{drawer}</BatchDrawer>}</Presence>
     </>
+  );
+}
+
+/** The drawer over the page: a portal whose React parent is the Git panel,
+ * its clicks and right clicks kept here (the panel's rows have menus of
+ * their own). */
+function BatchDrawer({ onClose, children }: { onClose(): void; children: ReactNode }) {
+  const float = useAiFloat<HTMLDivElement>(true, onClose);
+  if (typeof document === 'undefined') return null;
+  return createPortal(
+    <div
+      ref={float.ref}
+      className="ai-overlay-backdrop"
+      {...float.props}
+      role="dialog"
+      aria-modal="false"
+      aria-label={t('ai.review.batchTitle')}
+      onClick={(e) => e.stopPropagation()}
+      onContextMenu={(e) => e.stopPropagation()}
+    >
+      {children}
+    </div>,
+    document.body,
   );
 }

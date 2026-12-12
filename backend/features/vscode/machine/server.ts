@@ -385,14 +385,21 @@ export class CodeServer {
       const l = this.layout;
       if (await this.alive()) {
         if (await this.serves()) {
-          // A running one whose owner is gone is adopted, so that it is
-          // still ended eventually.
           const p = await this.readPid();
-          if (p && !alive(p.owner)) await this.writePid({ ...p, owner: process.pid });
-          return;
+          if (!h.bin && p?.version !== h.version) {
+            await this.binFor(h);
+            this.o.logger(`code-server on ${l.socket} is version ${p?.version ?? 'unknown'}, want ${h.version ?? ''}; replacing it`);
+            await this.replace();
+          } else {
+            // A running one whose owner is gone is adopted, so that it is
+            // still ended eventually.
+            if (p && !alive(p.owner)) await this.writePid({ ...p, owner: process.pid });
+            return;
+          }
+        } else {
+          this.o.logger(`the code-server on ${l.socket} does not serve VS Code (moved or deleted installation?); replacing it`);
+          await this.replace();
         }
-        this.o.logger(`the code-server on ${l.socket} does not serve VS Code (moved or deleted installation?); replacing it`);
-        await this.replace();
       }
       const stale = await this.readPid();
       if (stale) await this.kill(stale); // stale or hung

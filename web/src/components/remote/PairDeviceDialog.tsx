@@ -7,13 +7,18 @@
 // session (POST /api/remote/cloud/pair), polls GET /api/remote/cloud/pair/:sid
 // every 1500ms, shows the claimed device's name and key fingerprint, and
 // confirms via POST /api/remote/cloud/pair/:sid/confirm.
+//
+// Approving lets a device in (a question about security,
+// docs/features/52-ui-components.md#guards): when a claim arrives the
+// keyboard goes to the claim (its device and fingerprint to compare), never
+// to Approve, so Enter alone lets no device in. A button that cannot act
+// says why in its tooltip.
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { CheckCircle2, X, XCircle } from 'lucide-react';
-import { Segmented, Select } from '../../ui';
+import { CheckCircle2, XCircle } from 'lucide-react';
+import { Dialog, disabledTriggerProps, Segmented, Select, Tooltip, type DisabledReason } from '../../ui';
 import { subscribeAccessChanges, useAccess, type DeviceClass, type Level } from '../../access';
 import { accessErrorText, createAccessUser, type AccessGrant, type AccessUser } from '../../accessApi';
 import { confirmDialog } from '../../dialog';
-import { useClosable } from '../../dialogClose';
 import { t, type MessageKey } from '../../i18n';
 import { startVisiblePolling } from '../../lib/scheduler';
 import { setSetting } from '../../settings';
@@ -118,6 +123,37 @@ function endpointProblem(status: RemoteStatus | undefined, cls: DeviceClass): Pr
   return undefined;
 }
 
+/** A button of the dialog's foot that may not act now, saying why. */
+function FootButton({
+  reason,
+  className,
+  onPress,
+  children,
+  ...data
+}: {
+  reason?: DisabledReason;
+  className?: string;
+  onPress(): void;
+  children: ReactNode;
+} & Record<`data-${string}`, string>) {
+  return (
+    <Tooltip disabledReason={reason}>
+      <button type="button" className={className} {...data} onClick={onPress} {...disabledTriggerProps(reason)}>
+        {children}
+      </button>
+    </Tooltip>
+  );
+}
+
+/** The keyboard goes to a claim as it arrives (see the header). */
+function useClaimFocus(claimed: boolean) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (claimed) ref.current?.focus({ preventScroll: true });
+  }, [claimed]);
+  return ref;
+}
+
 /** An issued code and the hub's clock: its time minus ours when it was issued. */
 interface Shown {
   issued: IssuedPairCode;
@@ -183,7 +219,6 @@ export function PairDeviceDialog({
       return;
     onClose();
   };
-  useClosable(() => void close());
 
   const updateCloud = useCallback((next: CloudPairStatus) => {
     setCloudShown((prev) => (prev && prev.created.sessionId === next.sessionId ? { ...prev, status: next } : prev));
@@ -206,65 +241,55 @@ export function PairDeviceDialog({
     );
   }, []);
 
-  const title = t('remote.pair.title');
+  // The kit's dialog: a portal over the window, Tab kept in it, Escape, the
+  // backdrop and Close all close it (asking first while a code waits for
+  // approval), and the keyboard goes back.
   return (
-    <div className="modal-backdrop" data-float="">
-      <div
-        className="modal dialog remote-pair-dialog"
-        role="dialog"
-        aria-label={title}
-        data-testid="pair-dialog"
-        onKeyDown={(e) => {
-          e.stopPropagation();
-          if (e.key === 'Escape') void close();
-        }}
-      >
-        <div className="modal-head">
-          <span className="modal-title">{title}</span>
-          <span className="spacer" />
-          <button className="icon" title={t('remote.pair.close')} aria-label={t('remote.pair.close')} onClick={() => void close()}>
-            <X />
-          </button>
-        </div>
-        {shown ? (
-          <CodeStep
-            shown={shown}
-            onUpdate={(code) => setShown((s) => (s && s.code.id === code.id ? { ...s, code } : s))}
-            onAnother={() => setShown(undefined)}
-            onClose={onClose}
-          />
-        ) : cloudShown ? (
-          <CloudPairStep
-            shown={cloudShown}
-            onUpdate={updateCloud}
-            onConfirmed={confirmCloud}
-            onChanged={onChanged}
-            onAnother={() => setCloudShown(undefined)}
-            onClose={onClose}
-          />
-        ) : (
-          <ChooseStep
-            status={status}
-            users={users}
-            grants={grants}
-            onGo={onGo}
-            onCancel={onClose}
-            onChanged={onChanged}
-            onIssued={(issued) => setShown({ issued, code: issued.code, skew: issued.code.createdAt - Date.now() })}
-            onCloudIssued={(created, user, level, defaultGrant) =>
-              setCloudShown({
-                created,
-                user,
-                deviceClass: 'mobile',
-                level,
-                defaultGrant,
-                status: { sessionId: created.sessionId, status: CloudPairState.Open, expiresAt: created.expiresAt },
-              })
-            }
-          />
-        )}
-      </div>
-    </div>
+    <Dialog
+      title={t('remote.pair.title')}
+      className="remote-pair-dialog"
+      closeLabel={t('remote.pair.close')}
+      data-testid="pair-dialog"
+      onCancel={() => void close()}
+    >
+      {shown ? (
+        <CodeStep
+          shown={shown}
+          onUpdate={(code) => setShown((s) => (s && s.code.id === code.id ? { ...s, code } : s))}
+          onAnother={() => setShown(undefined)}
+          onClose={onClose}
+        />
+      ) : cloudShown ? (
+        <CloudPairStep
+          shown={cloudShown}
+          onUpdate={updateCloud}
+          onConfirmed={confirmCloud}
+          onChanged={onChanged}
+          onAnother={() => setCloudShown(undefined)}
+          onClose={onClose}
+        />
+      ) : (
+        <ChooseStep
+          status={status}
+          users={users}
+          grants={grants}
+          onGo={onGo}
+          onCancel={onClose}
+          onChanged={onChanged}
+          onIssued={(issued) => setShown({ issued, code: issued.code, skew: issued.code.createdAt - Date.now() })}
+          onCloudIssued={(created, user, level, defaultGrant) =>
+            setCloudShown({
+              created,
+              user,
+              deviceClass: 'mobile',
+              level,
+              defaultGrant,
+              status: { sessionId: created.sessionId, status: CloudPairState.Open, expiresAt: created.expiresAt },
+            })
+          }
+        />
+      )}
+    </Dialog>
   );
 }
 
@@ -458,9 +483,22 @@ function ChooseStep({
         <button type="button" onClick={onCancel}>
           {t('dialog.cancel')}
         </button>
-        <button type="button" className="primary" data-action="issue" disabled={!target || busy || blocked} onClick={() => void issue()}>
+        <FootButton
+          className="primary"
+          data-action="issue"
+          reason={
+            busy
+              ? 'running'
+              : !target
+                ? { text: t('remote.pair.userFirst') }
+                : blocked
+                  ? { text: problem === Problem.NotPublished ? t('error.remote_not_published') : t(`remote.pair.${problem}` as MessageKey) }
+                  : undefined
+          }
+          onPress={() => void issue()}
+        >
           {t(useCloud ? 'remote.pair.issueCloud' : 'remote.pair.issue')}
-        </button>
+        </FootButton>
       </div>
     </>
   );
@@ -522,6 +560,7 @@ function CodeStep({
   };
 
   const level = issued.level !== undefined ? issued.level : null;
+  const claimRef = useClaimFocus(code.state === PairCodeState.Claimed && !lapsed);
   const head = (
     <p className="setting-desc remote-pair-for">
       {t('remote.pair.for', { user: code.user, cls: deviceClassLabel(code.deviceClass) })}
@@ -552,7 +591,14 @@ function CodeStep({
   } else if (code.state === PairCodeState.Claimed && code.claim && !lapsed) {
     const c = code.claim;
     body = (
-      <div className="remote-pair-claim" data-testid="pair-claim">
+      <div
+        ref={claimRef}
+        className="remote-pair-claim"
+        data-testid="pair-claim"
+        tabIndex={-1}
+        role="group"
+        aria-label={t('remote.pair.claimed', { device: c.deviceName })}
+      >
         <p>
           <strong>{t('remote.pair.claimed', { device: c.deviceName })}</strong>
         </p>
@@ -607,12 +653,12 @@ function CodeStep({
           </>
         ) : claimed ? (
           <>
-            <button type="button" className="danger" data-action="reject" disabled={busy} onClick={() => void decide(false)}>
+            <FootButton className="danger" data-action="reject" reason={busy ? 'running' : undefined} onPress={() => void decide(false)}>
               {t('remote.pair.reject')}
-            </button>
-            <button type="button" className="primary" data-action="approve" disabled={busy} onClick={() => void decide(true)}>
+            </FootButton>
+            <FootButton className="primary" data-action="approve" reason={busy ? 'running' : undefined} onPress={() => void decide(true)}>
               {t('remote.pair.approve')}
-            </button>
+            </FootButton>
           </>
         ) : (
           <button type="button" onClick={onClose}>
@@ -726,6 +772,7 @@ function CloudPairStep({
 
   const claimed = status.status === CloudPairState.Claimed && !lapsed && !confirmed;
   const classMismatch = claimed && Boolean(status.deviceClass && status.deviceClass !== deviceClass);
+  const claimRef = useClaimFocus(claimed);
   const final = !live;
   let body: ReactNode;
   if (status.status === CloudPairState.Open && !lapsed && !confirmed) {
@@ -745,7 +792,14 @@ function CloudPairStep({
   } else if (claimed) {
     const deviceLabel = status.deviceName || t('remote.pair.cloud.unknownDevice');
     body = (
-      <div className="remote-pair-claim" data-testid="cloud-pair-claim">
+      <div
+        ref={claimRef}
+        className="remote-pair-claim"
+        data-testid="cloud-pair-claim"
+        tabIndex={-1}
+        role="group"
+        aria-label={t('remote.pair.cloud.claimed', { device: deviceLabel })}
+      >
         <p>
           <strong>{t('remote.pair.cloud.claimed', { device: deviceLabel })}</strong>
         </p>
@@ -814,12 +868,28 @@ function CloudPairStep({
           </>
         ) : claimed ? (
           <>
-            <button type="button" disabled={busy} onClick={onClose}>
+            <FootButton reason={busy ? 'running' : undefined} onPress={onClose}>
               {t('dialog.cancel')}
-            </button>
-            <button type="button" className="primary" data-action="approve" disabled={busy || classMismatch} onClick={() => void approve()}>
+            </FootButton>
+            <FootButton
+              className="primary"
+              data-action="approve"
+              reason={
+                busy
+                  ? 'running'
+                  : classMismatch
+                    ? {
+                        text: t('remote.pair.cloud.classMismatch', {
+                          claimed: deviceClassLabel(status.deviceClass!),
+                          expected: deviceClassLabel(deviceClass),
+                        }),
+                      }
+                    : undefined
+              }
+              onPress={() => void approve()}
+            >
               {t('remote.pair.approve')}
-            </button>
+            </FootButton>
           </>
         ) : (
           <button type="button" onClick={onClose}>

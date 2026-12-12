@@ -39,6 +39,18 @@ OpenCode's and Antigravity's databases are read with the runtime's SQLite, read-
 
 The hub fires the threshold, pace and reset alerts after a poll, each at most once per period of its window, recorded with the history so a restart does not repeat it (`alerts.ts`). Rejected: each page deciding from its snapshots, which raced, fired again on jitter and forgot on reload.
 
+### The status bar's items
+
+The usage item and the session item keep their click, which shows the panel (the session's service in it); what they say in full is in the kit's hover card ([52](52-ui-components.md#overlays)): the resting pointer shows it, a press in it or Alt+↓ on the item pins it, and Pin as Panel shows the panel. Rejected: a click that pins the card, which would take from the item the way most reach the panel.
+
+### The panel shows the numbers
+
+- The overview and each service are tiles at the top of the panel, which has no tab row in its header: a service's mark, its name and a bar in its color of what is left of its tightest window, so every subscription's state is seen at a glance. The tiles flow in a grid of as many columns as the panel's width holds and add a row as services come. They are the panel's tab list: the arrows move between them (↑ and ↓ by row) and the wheel steps through them. Rejected: text tabs in the header, which crowded one line once a few subscriptions were signed in, folded services into "⋯" and showed nothing of what was left.
+- How often the hub reads (`usage.refresh`) and DeepSeek's API key are set in the plugin's page of Settings, the key on DeepSeek's own page there: they are set once, and a form among the numbers was mistaken for part of them. The panel links to the key's page.
+- Before the first numbers come, placeholder rows hold their place rather than a blank or a spinner, so the content does not jump in.
+- Refresh is the header's; it and Open Usage Settings are also the menu of the panel's space.
+- A card's head (the spend's) is one line: its title is cut first, then its switches (spend or tokens, the days) fold into "⋯", where the chosen one is checked. Rejected: the switches going under the title in a narrow panel, which moved the chart under them as the panel was resized.
+
 ## Invariants
 
 - A token reaches only its provider's fixed host, never through a redirect, and never appears in a reply, log or error.

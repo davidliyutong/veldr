@@ -6,8 +6,19 @@
 // changes; the panel polls the shown ones while it is shown (poll). Only
 // the listings of the root and the expanded directories below it are
 // kept.
+//
+// Each explorer (a panel instance: the sidebar's, each pane's, state/
+// panelScope.ts) has a tree of its own (treeOf), so two explorers show two
+// machines or folders at once. The functions here act on the tree in
+// hand: the sidebar's (useTree) unless an explorer runs them in its own
+// (inTree), and what finishes later (a listing, a rename's selection)
+// finishes in the tree it started in. What is the browser's rather than an
+// explorer's is shared: the memory of each (machine, root), the root each
+// machine showed last, whether hidden files show, what was cut or copied
+// (pasted in any explorer of its machine), and a change on a machine lists
+// its folders again in every tree that shows them.
 
-import { create } from 'zustand';
+import { create, type StoreApi, type UseBoundStore } from 'zustand';
 import { httpCode } from '../../lib/api';
 import { listDir, type RemoteStat } from '../../lib/files';
 import { baseName, crumbs, folderProblem, join, parentOf, relativePath, within } from '../../lib/paths';
@@ -127,7 +138,10 @@ export function fromSettings(): Pick<TreeState, 'follow' | 'hidden' | 'exclude' 
   };
 }
 
-export const useTree = create<TreeState>(() => ({
+export type TreeStore = UseBoundStore<StoreApi<TreeState>>;
+
+/** A tree's state when it starts: the settings', nothing shown. */
+const initialTree = (): TreeState => ({
   ...fromSettings(),
   filter: '',
   filterRegex: false,
@@ -135,25 +149,138 @@ export const useTree = create<TreeState>(() => ({
   dirs: {},
   mtimes: {},
   selection: [],
-}));
+});
 
-const set = (p: Partial<TreeState> | ((s: TreeState) => Partial<TreeState>)) => useTree.setState(p);
+/** The sidebar's explorer's tree (also the dock's: a panel is in one of them). */
+export const useTree: TreeStore = create<TreeState>(initialTree);
+
+/** Reveal requests (auto-reveal or explicit Reveal in Explorer) for an
+ * explorer (FilesPanel) to scroll into view. */
+export interface RevealRequest {
+  path?: string;
+  seq: number;
+}
+
+/** The sidebar's reveal requests. */
+export const useReveal = create<RevealRequest>(() => ({ seq: 0 }));
+
+/** One explorer's tree: its state, and what runs for it. */
+export interface Tree {
+  /** The panel instance it is drawn as (state/panelScope.ts). */
+  readonly id: string;
+  readonly store: TreeStore;
+  readonly reveal: UseBoundStore<StoreApi<RevealRequest>>;
+  /** Bumped when it shows another machine: answers to what was asked
+   * before are dropped. */
+  generation: number;
+  filterTimer?: ReturnType<typeof setTimeout>;
+  externalFilterTimer?: ReturnType<typeof setTimeout>;
+  filterAbort?: AbortController;
+  /** The editor's file it revealed last (FilesPanel's auto-reveal). */
+  autoRevealed?: string;
+}
+
+/** The instance of the sidebar's explorer (state/panelScope.ts SIDEBAR). */
+export const SIDEBAR_TREE = 'sidebar';
+
+const trees = new Map<string, Tree>();
+const sidebarTree: Tree = { id: SIDEBAR_TREE, store: useTree, reveal: useReveal, generation: 0 };
+trees.set(SIDEBAR_TREE, sidebarTree);
+watchTree(sidebarTree);
+
+/** At most this many explorers in panes keep their trees: the ones used
+ * longest ago go first (a closed pane's tree is nothing anyone sees). */
+export const MAX_PANE_TREES = 12;
+
+/** The tree of an explorer (a panel instance), made when first asked for. */
+export function treeOf(instance: string): Tree {
+  let tree = trees.get(instance);
+  if (tree) {
+    if (instance !== SIDEBAR_TREE) {
+      trees.delete(instance);
+      trees.set(instance, tree);
+    }
+    return tree;
+  }
+  // A new explorer starts as the sidebar's shows hidden files, and follows
+  // as this browser chose.
+  const sb = useTree.getState();
+  const store = create<TreeState>(() => ({ ...initialTree(), hidden: sb.hidden, follow: sb.follow, clipboard: sb.clipboard }));
+  tree = { id: instance, store, reveal: create<RevealRequest>(() => ({ seq: 0 })), generation: 0 };
+  trees.set(instance, tree);
+  watchTree(tree);
+  for (const [id, t] of trees) {
+    if (trees.size <= MAX_PANE_TREES + 1) break;
+    if (id === SIDEBAR_TREE || id === instance) continue;
+    dropTree(t);
+  }
+  return tree;
+}
+
+/** Forgets an explorer's tree (its pane closed for good, or too many). */
+function dropTree(tree: Tree) {
+  if (tree.id === SIDEBAR_TREE || trees.get(tree.id) !== tree) return;
+  inTree(tree, cancelFilterSearch);
+  saveTreeMemory(tree.store.getState());
+  tree.generation++;
+  trees.delete(tree.id);
+  if (cur === tree) cur = sidebarTree;
+}
+
+/** Every explorer's tree. */
+export const allTrees = (): Tree[] => [...trees.values()];
+
+/** The explorers drawn (their instances, in the order they were), and the
+ * one used last (a press or the keyboard in it): the one whose folders the
+ * decorations' providers follow (decorations.ts useShownDirs), since they
+ * follow one machine's at a time. */
+export const useUsedExplorer = create<{ id?: string; mounted: readonly string[] }>(() => ({ mounted: [] }));
+
+let cur: Tree = sidebarTree;
+
+/** The tree the functions here act on now: the sidebar's, unless an
+ * explorer runs them in its own (inTree). */
+export const activeTree = (): Tree => cur;
+
+/** Runs fn with the functions here acting on tree; what they start that
+ * finishes later (a listing) finishes in it too. */
+export function inTree<T>(tree: Tree, fn: () => T): T {
+  const prev = cur;
+  cur = tree;
+  try {
+    return fn();
+  } finally {
+    cur = prev;
+  }
+}
+
+/** The state of the tree in hand. */
+export const treeState = (): TreeState => cur.store.getState();
+
+const set = (p: Partial<TreeState> | ((s: TreeState) => Partial<TreeState>)) => cur.store.setState(p);
 
 useSettings.subscribe((st, prev) => {
   if (st.values !== prev.values) {
-    set(fromSettings());
-    const cur = useTree.getState();
-    if (compileFilter(cur.filter, cur.filterRegex).active) scheduleFilterSearch(false);
+    const next = fromSettings();
+    for (const tree of trees.values()) {
+      // A pane's explorer keeps whether it follows: this browser's choice is the sidebar's.
+      tree.store.setState(tree === sidebarTree ? next : { ...next, follow: tree.store.getState().follow });
+      const now = tree.store.getState();
+      if (compileFilter(now.filter, now.filterRegex).active) inTree(tree, () => scheduleFilterSearch(false));
+    }
   }
 });
 
 // This browser's switch dropped in Settings (overrides.ts): the setting's value again.
 onLocalOverridesChanged(() => {
   const { follow, hidden } = fromSettings();
-  const cur = useTree.getState();
-  if (cur.follow === follow && cur.hidden === hidden) return;
-  set({ follow, hidden });
-  if (cur.hidden !== hidden && compileFilter(cur.filter, cur.filterRegex).active) scheduleFilterSearch(false);
+  for (const tree of trees.values()) {
+    const now = tree.store.getState();
+    const nextFollow = tree === sidebarTree ? follow : now.follow;
+    if (now.follow === nextFollow && now.hidden === hidden) continue;
+    tree.store.setState({ follow: nextFollow, hidden });
+    if (now.hidden !== hidden && compileFilter(now.filter, now.filterRegex).active) inTree(tree, () => scheduleFilterSearch(false));
+  }
 });
 
 // ---- paths (POSIX, as on machines) ----
@@ -453,8 +580,6 @@ export function topmost(paths: readonly string[]): string[] {
 
 // ---- state changes ----
 
-let generation = 0;
-
 /** At most this many expanded directories are remembered; beyond it the
  * oldest outside the root are forgotten when the root moves. */
 export const MAX_EXPANDED = 500;
@@ -473,7 +598,6 @@ export interface TreeMemory {
 
 const treeMemory = new Map<string, TreeMemory>();
 const memKey = (m: string, root: string) => `${m}\u0000${root}`;
-let lastAutoRevealed: string | undefined;
 
 // ---- what the browser keeps across reloads ----
 
@@ -543,8 +667,12 @@ function memoryOf(k: string): TreeMemory | undefined {
   );
 }
 
-// What the tree shows now is kept too, as a root switch keeps it.
-if (typeof window !== 'undefined') window.addEventListener('pagehide', () => (saveTreeMemory(useTree.getState()), flushKeptTrees()));
+// What the trees show now is kept too, as a root switch keeps it.
+if (typeof window !== 'undefined')
+  window.addEventListener('pagehide', () => {
+    for (const tree of trees.values()) saveTreeMemory(tree.store.getState());
+    flushKeptTrees();
+  });
 
 const ROOTS_KEY = 'files.lastRoot';
 
@@ -567,16 +695,13 @@ function keepRoot(m: string, root: string) {
   writePersistent(ROOTS_KEY, all);
 }
 
-export const getLastAutoRevealed = () => lastAutoRevealed;
+export const getLastAutoRevealed = () => cur.autoRevealed;
 export const setLastAutoRevealed = (key: string | undefined) => {
-  lastAutoRevealed = key;
+  cur.autoRevealed = key;
 };
 
-/** Reveal requests (auto-reveal or explicit Reveal in Explorer) for FilesPanel to scroll into view. */
-export const useReveal = create<{ path?: string; seq: number }>(() => ({ seq: 0 }));
-
 export function requestReveal(path: string) {
-  useReveal.setState((r) => ({ path, seq: r.seq + 1 }));
+  cur.reveal.setState((r) => ({ path, seq: r.seq + 1 }));
 }
 
 function putMemory(m: string, root: string, mem: TreeMemory) {
@@ -606,7 +731,7 @@ export function getScrollMemory(m: string, root: string): number {
 }
 
 export function setScrollMemory(m: string, root: string, scrollTop: number) {
-  const s = useTree.getState();
+  const s = treeState();
   const same = s.m === m && s.root === root;
   const prev = memoryOf(memKey(m, root));
   putMemory(m, root, {
@@ -625,34 +750,32 @@ export const FILTER_SEARCH_MS = 150;
 /** Maximum matches fetched for the explorer's whole-project filename filter. */
 export const FILTER_FIND_LIMIT = 500;
 
-let filterTimer: ReturnType<typeof setTimeout> | undefined;
-let externalFilterTimer: ReturnType<typeof setTimeout> | undefined;
-let filterAbort: AbortController | undefined;
-
 function cancelFilterSearch() {
-  if (filterTimer !== undefined) {
-    clearTimeout(filterTimer);
-    filterTimer = undefined;
+  const tr = cur;
+  if (tr.filterTimer !== undefined) {
+    clearTimeout(tr.filterTimer);
+    tr.filterTimer = undefined;
   }
-  if (externalFilterTimer !== undefined) {
-    clearTimeout(externalFilterTimer);
-    externalFilterTimer = undefined;
+  if (tr.externalFilterTimer !== undefined) {
+    clearTimeout(tr.externalFilterTimer);
+    tr.externalFilterTimer = undefined;
   }
-  if (filterAbort) {
-    filterAbort.abort();
-    filterAbort = undefined;
+  if (tr.filterAbort) {
+    tr.filterAbort.abort();
+    tr.filterAbort = undefined;
   }
 }
 
 /** Re-queries active recursive filter matches after external filesystem mutations settle. */
 function noteExternalTreeChange() {
-  const s = useTree.getState();
+  const tr = cur;
+  const s = tr.store.getState();
   if (!s.m || !s.root || !compileFilter(s.filter, s.filterRegex).active) return;
-  if (externalFilterTimer !== undefined) clearTimeout(externalFilterTimer);
-  externalFilterTimer = setTimeout(() => {
-    externalFilterTimer = undefined;
-    const cur = useTree.getState();
-    if (cur.m && cur.root && compileFilter(cur.filter, cur.filterRegex).active) scheduleFilterSearch(false);
+  if (tr.externalFilterTimer !== undefined) clearTimeout(tr.externalFilterTimer);
+  tr.externalFilterTimer = setTimeout(() => {
+    tr.externalFilterTimer = undefined;
+    const now = tr.store.getState();
+    if (now.m && now.root && compileFilter(now.filter, now.filterRegex).active) inTree(tr, () => scheduleFilterSearch(false));
   }, 300);
 }
 
@@ -660,7 +783,8 @@ function noteExternalTreeChange() {
  * active explorer filter across the whole project. */
 export function scheduleFilterSearch(debounced = true) {
   cancelFilterSearch();
-  const s = useTree.getState();
+  const tr = cur;
+  const s = tr.store.getState();
   const compiled = compileFilter(s.filter, s.filterRegex);
   if (!s.m || !s.root || !compiled.active) {
     if (s.filterSearch !== undefined) set({ filterSearch: undefined });
@@ -677,11 +801,12 @@ export function scheduleFilterSearch(debounced = true) {
   });
   const m = s.m;
   const root = s.root;
-  const gen = generation;
+  const gen = tr.generation;
+  const put = (p: Partial<TreeState>) => tr.store.setState(p);
   const run = async () => {
-    filterTimer = undefined;
+    tr.filterTimer = undefined;
     const ac = new AbortController();
-    filterAbort = ac;
+    tr.filterAbort = ac;
     try {
       const res = await filesApi.find(
         m,
@@ -696,27 +821,27 @@ export function scheduleFilterSearch(debounced = true) {
         },
         ac.signal,
       );
-      if (ac.signal.aborted || gen !== generation) return;
-      if (filterSearchKey(useTree.getState()) !== key) return;
-      set({ filterSearch: { key, matches: res.matches, truncated: res.truncated, loading: false } });
+      if (ac.signal.aborted || gen !== tr.generation) return;
+      if (filterSearchKey(tr.store.getState()) !== key) return;
+      put({ filterSearch: { key, matches: res.matches, truncated: res.truncated, loading: false } });
     } catch (e) {
-      if (ac.signal.aborted || gen !== generation) return;
-      if (filterSearchKey(useTree.getState()) !== key) return;
+      if (ac.signal.aborted || gen !== tr.generation) return;
+      if (filterSearchKey(tr.store.getState()) !== key) return;
       if (e instanceof FilesError) {
         // Older agents without /find fall back silently to already-listed folders.
         if (e.code === 'unknown_plugin' || e.code === 'plugin_disabled' || e.code === httpCode(404)) {
-          set({ filterSearch: undefined });
+          put({ filterSearch: undefined });
           return;
         }
-        set({ filterSearch: { key, error: errorText(e), errorCode: e.code, loading: false } });
+        put({ filterSearch: { key, error: errorText(e), errorCode: e.code, loading: false } });
         return;
       }
-      set({ filterSearch: { key, error: errorText(e), loading: false } });
+      put({ filterSearch: { key, error: errorText(e), loading: false } });
     } finally {
-      if (filterAbort === ac) filterAbort = undefined;
+      if (tr.filterAbort === ac) tr.filterAbort = undefined;
     }
   };
-  if (debounced) filterTimer = setTimeout(() => void run(), FILTER_SEARCH_MS);
+  if (debounced) tr.filterTimer = setTimeout(() => void run(), FILTER_SEARCH_MS);
   else void run();
 }
 
@@ -729,19 +854,22 @@ export function resetTreeMemory() {
   keptTimer = undefined;
   kept = undefined;
   writePersistent(KEPT_KEY, undefined);
-  lastAutoRevealed = undefined;
-  useReveal.setState({ path: undefined, seq: 0 });
+  cur.autoRevealed = undefined;
+  cur.reveal.setState({ path: undefined, seq: 0 });
 }
 
-useTree.subscribe((st, prev) => {
-  if (st.m === undefined && st.root === undefined && (prev.m !== undefined || prev.root !== undefined)) {
-    resetTreeMemory();
-  } else if (st.expanded !== prev.expanded && st.m === prev.m && st.root === prev.root) {
-    // A folder expanded or collapsed under the root shown: remembered at
-    // once, and kept across reloads.
-    saveTreeMemory(st);
-  }
-});
+/** What a tree's changes do besides: a folder expanded or collapsed under
+ * the root shown is remembered at once, and kept across reloads; the
+ * sidebar's showing no machine again (tests) forgets what is remembered. */
+function watchTree(tree: Tree) {
+  tree.store.subscribe((st, prev) => {
+    if (st.m === undefined && st.root === undefined && (prev.m !== undefined || prev.root !== undefined)) {
+      if (tree === sidebarTree) inTree(tree, resetTreeMemory);
+    } else if (st.expanded !== prev.expanded && st.m === prev.m && st.root === prev.root) {
+      saveTreeMemory(st);
+    }
+  });
+}
 
 /** The directories the tree shows: the root and the expanded directories
  * below it whose parents are shown too (not those in a collapsed folder,
@@ -784,7 +912,7 @@ function pruned(s: TreeState, root: string): Pick<TreeState, 'dirs' | 'mtimes' |
  * across switches, the expanded directories and the scroll also across
  * reloads (KeptTree). */
 export function showRoot(m: string, root: string, ws?: string) {
-  const s = useTree.getState();
+  const s = treeState();
   const place = ws ?? (s.m === m ? s.ws : undefined);
   if (s.m === m && s.root === root) {
     if (s.ws !== place) set({ ws: place });
@@ -797,7 +925,7 @@ export function showRoot(m: string, root: string, ws?: string) {
   const mem = memoryOf(memKey(m, root));
   if (mem) putMemory(m, root, mem);
   if (s.m !== m) {
-    generation++;
+    cur.generation++;
     set({
       m,
       ws: place,
@@ -833,7 +961,7 @@ export function showRoot(m: string, root: string, ws?: string) {
       };
     });
   }
-  const st = useTree.getState();
+  const st = treeState();
   for (const p of shownDirs(st)) if (!st.dirs[p]?.entries && !st.dirs[p]?.loading) void loadDir(p);
   if (compileFilter(st.filter, st.filterRegex).active) scheduleFilterSearch(false);
   else cancelFilterSearch();
@@ -843,7 +971,7 @@ export function showRoot(m: string, root: string, ws?: string) {
  * unlisted directories along the way, selects path and requests scrolling it
  * into view. Returns false if path is not strictly inside the current root. */
 export function revealVisiblePath(path: string): boolean {
-  const s = useTree.getState();
+  const s = treeState();
   if (!s.root || !within(path, s.root) || path === s.root) return false;
   const toExpand: string[] = [];
   for (let d = parentOf(path); within(d, s.root) && d !== s.root; d = parentOf(d)) {
@@ -856,7 +984,7 @@ export function revealVisiblePath(path: string): boolean {
       return { expanded };
     });
   }
-  const st = useTree.getState();
+  const st = treeState();
   for (const d of shownDirs(st)) if (!st.dirs[d]?.entries && !st.dirs[d]?.loading) void loadDir(d);
   select(path);
   requestReveal(path);
@@ -873,15 +1001,17 @@ export function revealVisiblePath(path: string): boolean {
  * them, so what the browser keeps of the tree (KeptTree) holds no paths
  * that went. */
 export async function loadDir(path: string, mtime?: number) {
-  const { m } = useTree.getState();
+  const tr = cur;
+  const { m } = tr.store.getState();
   if (!m) return;
-  const gen = generation;
-  set((s) => ({ dirs: { ...s.dirs, [path]: { ...s.dirs[path], loading: true } } }));
-  const wanted = (s: TreeState) => gen === generation && !!s.root && within(path, s.root);
+  const gen = tr.generation;
+  const put = (p: (s: TreeState) => Partial<TreeState>) => tr.store.setState(p);
+  put((s) => ({ dirs: { ...s.dirs, [path]: { ...s.dirs[path], loading: true } } }));
+  const wanted = (s: TreeState) => gen === tr.generation && !!s.root && within(path, s.root);
   try {
     const { dir, entries } = await listDir(m, path);
     const recordedMtime = mtime ?? (typeof dir?.mtime === 'number' ? dir.mtime : undefined);
-    set((s) => {
+    put((s) => {
       if (!wanted(s)) return {};
       const dirs = { ...s.dirs, [path]: { entries } };
       const folders = new Set(entries.filter((e) => e.is_dir || (e as { is_link?: boolean }).is_link).map((e) => e.name));
@@ -892,7 +1022,7 @@ export async function loadDir(path: string, mtime?: number) {
   } catch (e) {
     const error = errorText(e);
     const problem = folderProblem(e);
-    set((s) => {
+    put((s) => {
       if (!wanted(s)) return {};
       if ((problem === 'missing' || problem === 'file') && path !== s.root && s.expanded[path]) {
         const dirs = { ...s.dirs };
@@ -940,10 +1070,11 @@ function dropGoneDirs(gone: readonly string[]) {
  * the initial watch mtime against st.mtimes[p]), external directory deletions,
  * and active recursive filter invalidations. Returns what stops following them all. */
 export function followDirs(): () => void {
+  const tr = cur;
   const following = new Map<string, () => void>();
   let m: string | undefined;
   const sync = () => {
-    const s = useTree.getState();
+    const s = tr.store.getState();
     const want = new Set(s.m ? polledDirs(s) : []);
     if (s.m !== m) {
       for (const off of following.values()) off();
@@ -965,38 +1096,39 @@ export function followDirs(): () => void {
         followFile(
           tm,
           p,
-          (st) => {
-            const cur = useTree.getState();
-            if (cur.m !== tm) return;
-            const v = st.exists ? `${st.size}:${st.mtime}:${st.rev ?? ''}` : 'gone';
-            if (!st.exists) {
-              if (seen !== 'gone' && (cur.dirs[p]?.entries !== undefined || (p !== cur.root && cur.expanded[p]))) {
-                dropGoneDirs([p]);
+          (st) =>
+            inTree(tr, () => {
+              const now = tr.store.getState();
+              if (now.m !== tm) return;
+              const v = st.exists ? `${st.size}:${st.mtime}:${st.rev ?? ''}` : 'gone';
+              if (!st.exists) {
+                if (seen !== 'gone' && (now.dirs[p]?.entries !== undefined || (p !== now.root && now.expanded[p]))) {
+                  dropGoneDirs([p]);
+                  noteExternalTreeChange();
+                }
+                seen = v;
+                return;
+              }
+              const driftedWhileClosed = seen === undefined && (!!now.dirs[p]?.error || (p in now.mtimes && now.mtimes[p] !== st.mtime));
+              if (driftedWhileClosed || (seen !== undefined && seen !== v)) {
+                void loadDir(p, st.mtime);
                 noteExternalTreeChange();
+              } else if (seen === undefined && !(p in now.mtimes)) {
+                set((prev) => (prev.m === tm && !(p in prev.mtimes) ? { mtimes: { ...prev.mtimes, [p]: st.mtime } } : {}));
               }
               seen = v;
-              return;
-            }
-            const driftedWhileClosed = seen === undefined && (!!cur.dirs[p]?.error || (p in cur.mtimes && cur.mtimes[p] !== st.mtime));
-            if (driftedWhileClosed || (seen !== undefined && seen !== v)) {
-              void loadDir(p, st.mtime);
-              noteExternalTreeChange();
-            } else if (seen === undefined && !(p in cur.mtimes)) {
-              set((prev) => (prev.m === tm && !(p in prev.mtimes) ? { mtimes: { ...prev.mtimes, [p]: st.mtime } } : {}));
-            }
-            seen = v;
-          },
+            }),
           { dir: true, notifyGone: true, immediateOnPoll: true },
         ),
       );
     }
   };
   sync();
-  const unsubscribe = useTree.subscribe(sync);
+  const unsubscribe = tr.store.subscribe(sync);
   // If the panel was reopened with an active recursive filter, revalidate matches quietly.
-  const init = useTree.getState();
+  const init = tr.store.getState();
   if (init.m && init.root && init.filterSearch && compileFilter(init.filter, init.filterRegex).active) {
-    scheduleFilterSearch(false);
+    inTree(tr, () => scheduleFilterSearch(false));
   }
   return () => {
     unsubscribe();
@@ -1005,17 +1137,26 @@ export function followDirs(): () => void {
   };
 }
 
-/** Lists the directories again whose entries a change touched. */
-export function reloadDirs(paths: Iterable<string>) {
-  const s = useTree.getState();
-  for (const p of new Set(paths)) if (s.dirs[p]) void loadDir(p);
-  if (compileFilter(s.filter, s.filterRegex).active) scheduleFilterSearch(false);
+/** Lists the directories again whose entries a change touched: in every
+ * tree of machine m when it is given (a change on a machine shows in each
+ * explorer of it), else in the tree in hand. Resolves once they are listed. */
+export function reloadDirs(paths: Iterable<string>, m?: string): Promise<void> {
+  const list = [...new Set(paths)];
+  const each = m === undefined ? [cur] : [...trees.values()].filter((tr) => tr.store.getState().m === m);
+  const loads: Promise<void>[] = [];
+  for (const tr of each)
+    inTree(tr, () => {
+      const s = treeState();
+      for (const p of list) if (s.dirs[p]) loads.push(loadDir(p));
+      if (compileFilter(s.filter, s.filterRegex).active) scheduleFilterSearch(false);
+    });
+  return Promise.all(loads).then(() => {});
 }
 
 /** Lists the shown directories again (Refresh), and has the decorations'
  * providers look again. */
 export function refresh() {
-  const s = useTree.getState();
+  const s = treeState();
   for (const p of shownDirs(s)) void loadDir(p);
   if (compileFilter(s.filter, s.filterRegex).active) scheduleFilterSearch(false);
   explorerRefreshed();
@@ -1028,7 +1169,7 @@ export function setExpanded(path: string, open: boolean) {
     else delete expanded[path];
     return { expanded };
   });
-  if (open && !useTree.getState().dirs[path]?.entries) void loadDir(path);
+  if (open && !treeState().dirs[path]?.entries) void loadDir(path);
 }
 
 /** Collapses every directory (and forgets their listings). */
@@ -1036,18 +1177,25 @@ export function collapseAll() {
   set((s) => (s.root ? pruned({ ...s, expanded: {} }, s.root) : { expanded: {} }));
 }
 
+/** Whether the tree in hand follows the focused terminal: the sidebar's
+ * is this browser's choice (kept, as the setting's override); a pane's
+ * explorer's is its own. */
 export function setFollow(follow: boolean) {
-  savePref(FOLLOW_PREF, follow);
   set({ follow });
+  if (cur !== sidebarTree) return;
+  savePref(FOLLOW_PREF, follow);
   localOverridesChanged();
 }
 
+/** Hidden files shown or not, in every explorer: this browser's choice. */
 export function setHidden(hidden: boolean) {
   savePref(HIDDEN_PREF, hidden);
-  set({ hidden });
+  for (const tree of trees.values()) tree.store.setState({ hidden });
   localOverridesChanged();
-  const s = useTree.getState();
-  if (compileFilter(s.filter, s.filterRegex).active) scheduleFilterSearch(false);
+  for (const tree of trees.values()) {
+    const s = tree.store.getState();
+    if (compileFilter(s.filter, s.filterRegex).active) inTree(tree, () => scheduleFilterSearch(false));
+  }
 }
 
 export function setFilter(filter: string) {
@@ -1095,8 +1243,10 @@ export function setEdit(edit: Edit | undefined) {
   if (edit && edit.kind !== 'rename') setExpanded(edit.path, true);
 }
 
+/** What was cut or copied, the same in every explorer: it is pasted in
+ * any of its machine's. */
 export function setClipboard(clipboard: Clipboard | undefined) {
-  set({ clipboard });
+  for (const tree of trees.values()) tree.store.setState({ clipboard });
 }
 
 /** The directories a poll checks: the shown ones (the root, and the
@@ -1117,14 +1267,15 @@ export function polledDirs(s: Pick<TreeState, 'root' | 'expanded' | 'dirs' | 'hi
  * do. Directories the hub watches for the page (followDirs) are left to
  * their watch, after the first check. */
 export async function poll() {
-  const s = useTree.getState();
+  const tr = cur;
+  const s = tr.store.getState();
   const m = s.m;
   const paths = polledDirs(s).filter((p) => !m || !(p in s.mtimes) || !isPushed(m, p));
   if (!s.m || !paths.length) return;
-  const gen = generation;
+  const gen = tr.generation;
   const entries: Entry[] = await filesApi.stat(s.m, paths);
-  if (gen !== generation) return;
-  const { mtimes } = useTree.getState();
+  if (gen !== tr.generation) return;
+  const { mtimes } = tr.store.getState();
   const changed: Array<[string, number]> = [];
   const gone: string[] = [];
   for (const e of entries) {
@@ -1133,11 +1284,13 @@ export async function poll() {
     else if (mtimes[e.path] !== e.mtime) changed.push([e.path, e.mtime]);
   }
   if (gone.length) {
-    dropGoneDirs(gone);
-    noteExternalTreeChange();
+    inTree(tr, () => {
+      dropGoneDirs(gone);
+      noteExternalTreeChange();
+    });
   }
-  if (changed.length) noteExternalTreeChange();
-  await Promise.all(changed.map(([p, mtime]) => loadDir(p, mtime)));
+  if (changed.length) inTree(tr, noteExternalTreeChange);
+  await Promise.all(changed.map(([p, mtime]) => inTree(tr, () => loadDir(p, mtime))));
 }
 
 attachTreeBridge({
@@ -1152,9 +1305,13 @@ attachTreeBridge({
         fn({ hidden: st.hidden, exclude: st.exclude }, { hidden: prev.hidden, exclude: prev.exclude });
       }
     }),
+  // Any explorer of machine m that listed dir.
   listedNames: (m, dir) => {
-    const st = useTree.getState();
-    if (st.m !== m) return [];
-    return (st.dirs[dir]?.entries ?? []).map((e) => e.name);
+    for (const tree of trees.values()) {
+      const st = tree.store.getState();
+      const entries = st.m === m ? st.dirs[dir]?.entries : undefined;
+      if (entries) return entries.map((e) => e.name);
+    }
+    return [];
   },
 });

@@ -1,25 +1,63 @@
-// A panel's header actions (docs/features/27-plugins.md): every panel of the
-// right sidebar has one header, its title and then its actions, in the
-// sidebar (RightBar's .panel-head) and in its pane's header when it is a
-// pane (registry.ts panelView). A panel declares the actions that need only
-// its plugin's state as PanelDef.actions, which the header draws; those
-// that act on what its body holds (a tree's selection, a field's query, the
-// tab shown) its body draws with the kit's PanelActions, which puts them in
-// the header's slot. This module gives a pane's header and body that slot.
-import { useCallback, useRef, useSyncExternalStore, type ComponentType, type ReactNode } from 'react';
+// A panel's header (docs/features/27-plugins.md, 52-ui-components.md#panels):
+// every panel of the right sidebar has one, the kit's PanelHeader, in the
+// sidebar (RightBar) and in its pane's header when it is a pane (registry.ts
+// panelView), drawn from the same data. A panel declares the actions that
+// need only its plugin's state as PanelDef.actions; those that act on what
+// its body holds (a tree's selection, a field's query, the tab shown) its
+// body draws with the kit's PanelActions, which puts them in the header's
+// slot, or says with usePanelHeader (its tabs, New, its selection mode, its
+// blank-area menu, its scope and filter). This module gives a pane's header
+// and body that slot and that store.
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type ComponentType,
+  type ReactNode,
+} from 'react';
+import { Puzzle } from 'lucide-react';
+import { PluginBoundary } from '../components/PluginBoundary';
+import { t } from '../i18n';
+import type { MenuEntry } from '../contextMenu';
+import { PanelInstance } from '../state/panelScope';
+import type { ActionBarItem } from '../ui/ActionBar';
 import { PanelActionsSlot } from '../ui/PanelActions';
+import { EmptyState } from '../ui/States';
+import {
+  createPanelHeaderStore,
+  PanelHeader,
+  PanelHeaderRows,
+  PanelHeaderSlot,
+  usePanelHeaderConfig,
+  type PanelHeaderStore,
+} from '../ui/PanelHeader';
 
-// The slots of panels shown as panes, by pane: the pane's header and its
-// body are drawn apart, the header registering its slot here.
+// The slots and header stores of panels shown as panes, by pane: the pane's
+// header and its body are drawn apart, the header registering its slot
+// here, the body its store.
 const paneSlots = new Map<string, HTMLElement>();
+const paneStores = new Map<string, PanelHeaderStore>();
 const listeners = new Set<() => void>();
+const changed = () => {
+  for (const l of listeners) l();
+};
 
 /** The header of the pane pane puts its slot here (null when it goes). */
 export function setPaneSlot(pane: string, el: HTMLElement | null) {
   if (el ? paneSlots.get(pane) === el : !paneSlots.has(pane)) return;
   if (el) paneSlots.set(pane, el);
   else paneSlots.delete(pane);
-  for (const l of listeners) l();
+  changed();
+}
+
+function setPaneStore(pane: string, store: PanelHeaderStore, on: boolean) {
+  if (on) paneStores.set(pane, store);
+  else if (paneStores.get(pane) === store) paneStores.delete(pane);
+  else return;
+  changed();
 }
 
 const subscribe = (fn: () => void) => {
@@ -32,54 +70,129 @@ export function usePaneSlot(pane: string): HTMLElement | null {
   return useSyncExternalStore(subscribe, () => paneSlots.get(pane) ?? null);
 }
 
-/** The heading of a panel's pane (its PaneViewDef.header): its icon, title
- * and actions, then the pane's own buttons (PaneHeader). */
+function usePaneStore(pane: string): PanelHeaderStore | null {
+  return useSyncExternalStore(subscribe, () => paneStores.get(pane) ?? null);
+}
+
+/** The custom items of a panel's header, before its fixed group: the
+ * actions it declares (PanelDef.actions, in its plugin's error boundary),
+ * the slot its body draws into with PanelActions, then the actions its
+ * body says with usePanelHeader. They fold into the header's "⋯" as one,
+ * each by its buttons' names. */
+export function panelActionItems(o: {
+  title: string;
+  actions?: ComponentType;
+  /** The plugin, for the error boundary; its key. */
+  pluginId?: string;
+  resetKey: string;
+  slot(el: HTMLElement | null): void;
+  own?: readonly ActionBarItem[];
+}): ActionBarItem[] {
+  const Actions = o.actions;
+  const items: ActionBarItem[] = [];
+  if (Actions) {
+    items.push({
+      id: 'panel.declared',
+      kind: 'custom',
+      label: o.title,
+      render: () => (
+        <PluginBoundary plugin={o.title} pluginId={o.pluginId} compact resetKey={o.resetKey}>
+          <Actions />
+        </PluginBoundary>
+      ),
+    });
+  }
+  items.push({ id: 'panel.slot', kind: 'custom', label: o.title, slotRef: o.slot });
+  if (o.own) items.push(...o.own);
+  return items;
+}
+
+/** What a pane's header gives the header of a panel drawn in it: the pane's
+ * own actions (its splits and Maximize, after the panel's own, folding by
+ * their priorities as every pane's do), its menu (its "⋯" after the
+ * panel's own), Move to Sidebar and Close: one row, the pane's. */
+export interface PanelPanePlace {
+  actions?: readonly ActionBarItem[];
+  menu(): MenuEntry[];
+  onMoveBack?(): void;
+  onClose?(): void;
+  closeLabel: string;
+  closeCommand?: string;
+}
+
+export const PanelPanePlace = createContext<PanelPanePlace | null>(null);
+
+/** The heading of a panel's pane (its PaneViewDef.header): its icon, then
+ * the panel's header (the kit's PanelHeader, its first row, in the pane's
+ * header: the title, the panel's actions, New, Select, "⋯" with the
+ * pane's menu, Move to Sidebar, Close). */
 export function PanelPaneHeader({
   pane,
   icon: Icon,
   title,
-  actions: Actions,
+  actions,
 }: {
   pane: string;
   icon: ComponentType<{ className?: string }>;
   title: string;
   actions?: ComponentType;
 }) {
-  const observer = useRef<MutationObserver>(undefined);
-  const slot = useCallback(
-    (el: HTMLElement | null) => {
-      setPaneSlot(pane, el);
-      observer.current?.disconnect();
-      if (!el) return;
-      // The pane's header is one stop of the Tab key, its buttons reached
-      // with the arrows (PaneHeader), also those the body puts here later.
-      const quiet = () => el.querySelectorAll('button').forEach((b) => (b.tabIndex = -1));
-      quiet();
-      observer.current = new MutationObserver(quiet);
-      observer.current.observe(el, { childList: true, subtree: true });
-    },
-    [pane],
-  );
+  const place = useContext(PanelPanePlace);
+  const own = usePanelHeaderConfig(usePaneStore(pane));
+  const slot = useCallback((el: HTMLElement | null) => setPaneSlot(pane, el), [pane]);
+  const menu = place || own.menu ? () => [...(own.menu?.() ?? []), 'sep' as const, ...(place?.menu() ?? [])] : undefined;
   return (
     <>
       <Icon className="pane-kind" />
-      <span className="pane-title" title={title}>
-        {title}
-      </span>
-      <span className="panel-actions">
-        {Actions && <Actions />}
-        <span className="panel-actions-slot" ref={slot} />
-      </span>
+      <PanelHeader
+        {...own}
+        embedded
+        title={title}
+        actions={[...panelActionItems({ title, actions, resetKey: pane, slot, own: own.actions }), ...(place?.actions ?? [])]}
+        menu={menu}
+        onMoveBack={place?.onMoveBack}
+        onHide={place?.onClose}
+        hideLabel={place?.closeLabel}
+        hideCommand={place?.closeCommand}
+      />
     </>
   );
 }
 
-/** A panel's body in a pane, its own actions going to the pane's header. */
+/** A panel's body in a pane, its own actions going to the pane's header,
+ * its tabs, scope and filter above it. */
 export function PanelPaneBody({ pane, id, children }: { pane: string; id: string; children?: ReactNode }) {
   const slot = usePaneSlot(pane);
+  const [store] = useState(createPanelHeaderStore);
+  useEffect(() => {
+    setPaneStore(pane, store, true);
+    return () => setPaneStore(pane, store, false);
+  }, [pane, store]);
+  const own = usePanelHeaderConfig(store);
+  const rows = own.tabs || own.scope || own.filter;
   return (
     <div className="panel-pane" data-panel={id}>
-      <PanelActionsSlot.Provider value={slot}>{children}</PanelActionsSlot.Provider>
+      {rows && (
+        <div className="panel-pane-head">
+          <PanelHeaderRows tabs={own.tabs} selection={own.selection} scope={own.scope} filter={own.filter} />
+        </div>
+      )}
+      <div className="panel-pane-body">
+        <PanelHeaderSlot.Provider value={store}>
+          <PanelActionsSlot.Provider value={slot}>
+            <PanelInstance.Provider value={pane}>{children}</PanelInstance.Provider>
+          </PanelActionsSlot.Provider>
+        </PanelHeaderSlot.Provider>
+      </div>
+    </div>
+  );
+}
+
+/** A pane of a panel its plugin no longer has. */
+export function PanelPaneUnknown() {
+  return (
+    <div className="plugin-pane-off">
+      <EmptyState icon={<Puzzle />}>{t('plugins.panelUnknown')}</EmptyState>
     </div>
   );
 }

@@ -82,7 +82,7 @@ test('two hubs show a program window: one controls it, the other views it until 
     // Open each hub's GUI window through its Electron remote-mode client.
     a = await remoteClient.openGuiWindow(m, win.id);
     b = await secondDesktop.openGuiWindow(m, win.id);
-    const banner = (p: Page) => p.locator('.gui-banner', { hasText: 'View only' });
+    const banner = (p: Page) => p.locator('[data-gui-notice="view-only"]');
     await expect(banner(b)).toBeVisible();
     await expect(banner(a)).toHaveCount(0);
     await click(a);
@@ -170,13 +170,13 @@ test('the toolbar sends keys, and Collapse leaves the program window open', asyn
     await bar.getByRole('button', { name: 'Collapse' }).click();
     await closed;
     page = undefined;
-    await expect(remoteClient.win.locator('.toast', { hasText: 'is collapsed' })).toBeVisible();
+    await expect(remoteClient.win.locator('[data-toast]', { hasText: 'is collapsed' })).toBeVisible();
     await new Promise((r) => setTimeout(r, 4_000));
     expect(await screen()).not.toMatch(/^delete/m);
     await display(instance, m, (s) => s.windows.some((w) => w.id === win.id), 'the window to stay');
     // Shown again from the app.
     const again = remoteClient.desktop.app.waitForEvent('window');
-    await remoteClient.win.locator('.toast', { hasText: 'is collapsed' }).getByRole('button', { name: 'Show' }).click();
+    await remoteClient.win.locator('[data-toast]', { hasText: 'is collapsed' }).getByRole('button', { name: 'Show' }).click();
     page = await again;
     await expect(page.locator('.gui-overlay')).toHaveCount(0, { timeout: 30_000 });
   } finally {

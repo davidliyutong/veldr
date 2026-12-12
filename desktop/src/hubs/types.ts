@@ -153,6 +153,10 @@ export interface RemoteHubManagerOptions {
   readonly handshakeTimeoutMs?: number;
   readonly reconnectMinMs?: number;
   readonly reconnectMaxMs?: number;
+  readonly keepAliveIntervalMs?: number;
+  readonly keepAliveTimeoutMs?: number;
+  readonly keepAliveMisses?: number;
+  readonly resumeProbeTimeoutMs?: number;
 }
 
 export interface HubRuntime {
@@ -160,6 +164,7 @@ export interface HubRuntime {
   session?: HublinkSession;
   connecting?: Promise<import('../remoteRouter').RemoteSessionSnapshot>;
   wsChannel?: ChannelClient;
+  stopKeepAlive?: () => void;
   reconnectTimer?: ReturnType<typeof setTimeout>;
   backoffMs: number;
   error?: string;

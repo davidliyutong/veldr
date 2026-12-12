@@ -17,6 +17,7 @@ import {
   type ManagedDepId,
   type SubscriptionGatePin,
 } from '#shared/artifacts/manifest.ts';
+import { validateCatalogModels, type CatalogModel } from '#shared/artifacts/model-catalog.ts';
 import { read as readUserFile, sameSig, stat as statUserFile, write as writeUserFile, type Sig } from '#shared/host/userfile.ts';
 import type { Logger } from '#shared/lib/log.ts';
 
@@ -36,6 +37,7 @@ export interface DepOverrideSnapshot {
   readonly minVersion?: string;
   readonly gates?: Readonly<Record<string, SubscriptionGatePin>>;
   readonly artifacts?: Readonly<Record<string, AiRuntimeArtifactPin>>;
+  readonly models?: readonly CatalogModel[];
   readonly pinnedAt: string;
   readonly pinnedBy: string;
   readonly reason?: string;
@@ -56,6 +58,7 @@ export interface SetOverrideInput {
   readonly minVersion?: string;
   readonly gates?: Readonly<Record<string, SubscriptionGatePin>>;
   readonly artifacts?: Readonly<Record<string, AiRuntimeArtifactPin>>;
+  readonly models?: readonly CatalogModel[];
   readonly reason?: string;
 }
 
@@ -216,10 +219,19 @@ function validateOverrideSnapshot(id: ManagedDepId, input: SetOverrideInput, pin
       if (input.sha256 !== undefined && !isValidSha256(input.sha256)) {
         throw bad('model-catalog override sha256 must be a 64-character lowercase hex digest');
       }
+      let models: readonly CatalogModel[] | undefined;
+      if (input.models !== undefined) {
+        try {
+          models = validateCatalogModels(input.models);
+        } catch (e) {
+          throw bad((e as Error).message);
+        }
+      }
       return {
         ...base,
         version: input.version,
         ...(input.sha256 ? { sha256: input.sha256 } : {}),
+        ...(models ? { models } : {}),
       };
     }
   }

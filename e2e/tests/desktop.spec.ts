@@ -151,7 +151,7 @@ test('the desktop app runs its hub in process, without a listener', async ({ des
   // https://local.code.<hubId>.<slug>.localhost): opens via the new-tab menu,
   // renders with zero iframe DOM in the host window, lists the folder, has no
   // desktopShell, and cannot read the main UI's origin APIs.
-  await win.locator('.new-tab-kinds').click();
+  await win.locator('[data-new-tab-kinds]').click();
   await win.getByRole('menuitem', { name: 'VS Code' }).click();
   expect(await win.locator('iframe.code-frame').count()).toBe(0);
 

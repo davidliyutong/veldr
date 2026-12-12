@@ -4,9 +4,9 @@
 // (force) and never beside a language server, its answer kept for the
 // polls within agyEveryMs, backed off after a failure, its account from
 // its log, its process group killed.
-import { afterAll, afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { extended } from '#shared/testdata/extended.ts';
-import { mkdirSync, readFileSync, symlinkSync } from 'node:fs';
+import { afterAll, afterEach, describe, expect, test } from 'bun:test';
+import { extended, extendedDescribe } from '#shared/testdata/extended.ts';
+import { mkdirSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { pace } from '../history.ts';
@@ -15,11 +15,7 @@ import { hashId, type Account, type UsageEnv } from './env.ts';
 import { LS_MEMO_MS, inferAntigravityWindowSec, parseAgy, parseLsof, parsePS, procPorts } from './antigravity.ts';
 import { localPost } from './http.ts';
 import { limits } from './limits.ts';
-import { run } from './run.ts';
-
-// Fake programs may start slowly on a loaded machine (a new script is
-// assessed on its first run on macOS).
-setDefaultTimeout(60_000);
+import { run, type Ran } from './run.ts';
 
 const apis: FakeAPI[] = [];
 afterEach(() => {
@@ -40,6 +36,24 @@ const count = (f: string) => {
     return 0;
   }
 };
+
+/** In-memory runner stub for ps/lsof/agy, avoiding real shell-script spawns in standard tests. */
+function stubRun(handlers: {
+  ps?: (args: string[], env: Record<string, string>) => Ran;
+  lsof?: (args: string[], env: Record<string, string>) => Ran;
+  agy?: (args: string[], env: Record<string, string>) => Ran;
+}): UsageEnv['run'] {
+  return async (file, args, o) => {
+    if (o.signal?.aborted) return { out: '', ok: false };
+    const name = file.split('/').pop() ?? file;
+    if ((name === 'ps' || name === 'no-ps') && handlers.ps) return handlers.ps(args, o.env);
+    if ((name === 'lsof' || name === 'no-lsof') && handlers.lsof) return handlers.lsof(args, o.env);
+    if (name === 'agy' && handlers.agy) return handlers.agy(args, o.env);
+    const err = new Error(`ENOENT: ${file}`) as NodeJS.ErrnoException;
+    err.code = 'ENOENT';
+    throw err;
+  };
+}
 
 /** A language server on loopback answering GetUserStatus to csrf. */
 function languageServer(csrf: string, body: string): FakeAPI {
@@ -64,21 +78,29 @@ describe('the language server', () => {
           {"label":"No quota"}]}}}`,
     );
     const home = tempHome();
-    const e = testEnv(home, { platform: 'darwin', uid: 501 });
-    e.programs.ps = script(
-      join(home, 'bin/ps'),
-      `[ "$*" = "-axww -o uid=,pid=,command=" ] || exit 9
-cat <<'EOF'
-  501    12 /usr/bin/zsh
-  502   300 /Applications/Antigravity.app/Contents/Resources/bin/language_server_macos_arm --csrf_token other-user
-  501   345 /Applications/Antigravity.app/Contents/Resources/bin/language_server_macos_arm --csrf_token tok-1 --random_port
-EOF`,
-    );
-    e.programs.lsof = script(
-      join(home, 'bin/lsof'),
-      `[ "$*" = "-nP -a -p 345 -iTCP -sTCP:LISTEN -Fn" ] || exit 9
-printf 'p345\\nf20\\nn127.0.0.1:${ls.port}\\nf21\\nn10.0.0.2:9999\\n'`,
-    );
+    const e = testEnv(home, {
+      platform: 'darwin',
+      uid: 501,
+      run: stubRun({
+        ps: (args) => {
+          expect(args).toEqual(['-axww', '-o', 'uid=,pid=,command=']);
+          return {
+            ok: true,
+            out: [
+              '  501    12 /usr/bin/zsh',
+              '  502   300 /Applications/Antigravity.app/Contents/Resources/bin/language_server_macos_arm --csrf_token other-user',
+              '  501   345 /Applications/Antigravity.app/Contents/Resources/bin/language_server_macos_arm --csrf_token tok-1 --random_port',
+            ].join('\n'),
+          };
+        },
+        lsof: (args) => {
+          expect(args).toEqual(['-nP', '-a', '-p', '345', '-iTCP', '-sTCP:LISTEN', '-Fn']);
+          return { ok: true, out: `p345\nf20\nn127.0.0.1:${ls.port}\nf21\nn10.0.0.2:9999\n` };
+        },
+      }),
+    });
+    e.programs.ps = join(home, 'bin/ps');
+    e.programs.lsof = join(home, 'bin/lsof');
     const a = await one(e);
     expect(a).toMatchObject({
       status: 'ok',
@@ -103,32 +125,36 @@ printf 'p345\\nf20\\nn127.0.0.1:${ls.port}\\nf21\\nn10.0.0.2:9999\\n'`,
     ).toBeCloseTo(20, 5);
   });
 
-  extended('remembered while it answers; found again after it restarted elsewhere', async () => {
-    const home = tempHome();
-    const state = join(home, 'state');
-    const runs = join(home, 'runs');
-    const e = testEnv(home, { platform: 'darwin', uid: 501 });
-    e.programs.ps = script(
-      join(home, 'bin/ps'),
-      `echo ps >> ${runs}.ps\nprintf '  501   345 /x/language_server_macos_arm --csrf_token %s antigravity\\n' "$(cut -d' ' -f1 ${state})"`,
-    );
-    e.programs.lsof = script(join(home, 'bin/lsof'), `echo lsof >> ${runs}.lsof\nprintf 'n127.0.0.1:%s\\n' "$(cut -d' ' -f2 ${state})"`);
-    const body = (rem: number) =>
-      `{"userStatus":{"email":"ag@example.com","cascadeModelConfigData":{"clientModelConfigs":[{"label":"M","quotaInfo":{"remainingFraction":${rem}}}]}}}`;
-    const ls1 = languageServer('tok-1', body(0.6));
-    write(state, `tok-1 ${ls1.port}`);
-    expect((await one(e)).windows?.[0]?.usedPct).toBe(40);
-    expect([count(`${runs}.ps`), count(`${runs}.lsof`)]).toEqual([1, 1]);
-    expect((await one(e)).windows?.[0]?.usedPct).toBe(40);
-    expect([count(`${runs}.ps`), count(`${runs}.lsof`)]).toEqual([1, 1]);
-    ls1.stop();
-    const ls2 = languageServer('tok-2', body(0.25));
-    write(state, `tok-2 ${ls2.port}`);
-    expect((await one(e)).windows?.[0]?.usedPct).toBe(75);
-    expect([count(`${runs}.ps`), count(`${runs}.lsof`)]).toEqual([2, 2]);
-    expect((await one(e)).windows?.[0]?.usedPct).toBe(75);
-    expect([count(`${runs}.ps`), count(`${runs}.lsof`)]).toEqual([2, 2]);
-  });
+  extended(
+    'remembered while it answers; found again after it restarted elsewhere',
+    async () => {
+      const home = tempHome();
+      const state = join(home, 'state');
+      const runs = join(home, 'runs');
+      const e = testEnv(home, { platform: 'darwin', uid: 501 });
+      e.programs.ps = script(
+        join(home, 'bin/ps'),
+        `echo ps >> ${runs}.ps\nprintf '  501   345 /x/language_server_macos_arm --csrf_token %s antigravity\\n' "$(cut -d' ' -f1 ${state})"`,
+      );
+      e.programs.lsof = script(join(home, 'bin/lsof'), `echo lsof >> ${runs}.lsof\nprintf 'n127.0.0.1:%s\\n' "$(cut -d' ' -f2 ${state})"`);
+      const body = (rem: number) =>
+        `{"userStatus":{"email":"ag@example.com","cascadeModelConfigData":{"clientModelConfigs":[{"label":"M","quotaInfo":{"remainingFraction":${rem}}}]}}}`;
+      const ls1 = languageServer('tok-1', body(0.6));
+      write(state, `tok-1 ${ls1.port}`);
+      expect((await one(e)).windows?.[0]?.usedPct).toBe(40);
+      expect([count(`${runs}.ps`), count(`${runs}.lsof`)]).toEqual([1, 1]);
+      expect((await one(e)).windows?.[0]?.usedPct).toBe(40);
+      expect([count(`${runs}.ps`), count(`${runs}.lsof`)]).toEqual([1, 1]);
+      ls1.stop();
+      const ls2 = languageServer('tok-2', body(0.25));
+      write(state, `tok-2 ${ls2.port}`);
+      expect((await one(e)).windows?.[0]?.usedPct).toBe(75);
+      expect([count(`${runs}.ps`), count(`${runs}.lsof`)]).toEqual([2, 2]);
+      expect((await one(e)).windows?.[0]?.usedPct).toBe(75);
+      expect([count(`${runs}.ps`), count(`${runs}.lsof`)]).toEqual([2, 2]);
+    },
+    30_000,
+  );
 
   test('ps: only the user’s own servers', () => {
     const out =
@@ -201,9 +227,16 @@ printf 'p345\\nf20\\nn127.0.0.1:${ls.port}\\nf21\\nn10.0.0.2:9999\\n'`,
     });
     try {
       const home = tempHome();
-      const e = testEnv(home, { platform: 'darwin', uid: 501 });
-      e.programs.ps = script(join(home, 'bin/ps'), `printf '  501   345 /x/language_server_macos_arm --csrf_token tok-v6 antigravity\\n'`);
-      e.programs.lsof = script(join(home, 'bin/lsof'), `printf 'p345\\nf20\\nn[::1]:${server.port}\\n'`);
+      const e = testEnv(home, {
+        platform: 'darwin',
+        uid: 501,
+        run: stubRun({
+          ps: () => ({ ok: true, out: '  501   345 /x/language_server_macos_arm --csrf_token tok-v6 antigravity\n' }),
+          lsof: () => ({ ok: true, out: `p345\nf20\nn[::1]:${server.port}\n` }),
+        }),
+      });
+      e.programs.ps = join(home, 'bin/ps');
+      e.programs.lsof = join(home, 'bin/lsof');
       const a = await one(e);
       expect(a).toMatchObject({
         status: 'ok',
@@ -228,13 +261,17 @@ printf 'p345\\nf20\\nn127.0.0.1:${ls.port}\\nf21\\nn10.0.0.2:9999\\n'`,
         `{"userStatus":{"email":"fast@example.com","cascadeModelConfigData":{"clientModelConfigs":[{"label":"Gemini","quotaInfo":{"remainingFraction":0.5}}]}}}`,
       );
       const home = tempHome();
-      const e = testEnv(home, { platform: 'darwin', uid: 501 });
-      e.programs.ps = script(
-        join(home, 'bin/ps'),
-        `printf '  501   345 /x/language_server_macos_arm --csrf_token tok-fast antigravity\\n'`,
-      );
-      // Put the silent hanging port BEFORE the real LS port.
-      e.programs.lsof = script(join(home, 'bin/lsof'), `printf 'n127.0.0.1:${silentPort}\\nn127.0.0.1:${ls.port}\\n'`);
+      const e = testEnv(home, {
+        platform: 'darwin',
+        uid: 501,
+        run: stubRun({
+          ps: () => ({ ok: true, out: '  501   345 /x/language_server_macos_arm --csrf_token tok-fast antigravity\n' }),
+          // Put the silent hanging port BEFORE the real LS port.
+          lsof: () => ({ ok: true, out: `n127.0.0.1:${silentPort}\nn127.0.0.1:${ls.port}\n` }),
+        }),
+      });
+      e.programs.ps = join(home, 'bin/ps');
+      e.programs.lsof = join(home, 'bin/lsof');
       const t0 = Date.now();
       const a = await one(e);
       expect(a).toMatchObject({ status: 'ok', email: 'fast@example.com' });
@@ -243,34 +280,51 @@ printf 'p345\\nf20\\nn127.0.0.1:${ls.port}\\nf21\\nn10.0.0.2:9999\\n'`,
 
       // auth_failed (403 on wrong CSRF token) vs http_error (500) vs no_ports (0 ports).
       const ls403 = languageServer('other-csrf', '{}');
-      const e403 = testEnv(tempHome(), { platform: 'darwin', uid: 501 });
-      e403.programs.ps = script(join(e403.home, 'bin/ps'), `printf '  501   345 /x/language_server --csrf_token wrong antigravity\\n'`);
-      e403.programs.lsof = script(join(e403.home, 'bin/lsof'), `printf 'n127.0.0.1:${ls403.port}\\n'`);
+      const e403 = testEnv(tempHome(), {
+        platform: 'darwin',
+        uid: 501,
+        run: stubRun({
+          ps: () => ({ ok: true, out: '  501   345 /x/language_server --csrf_token wrong antigravity\n' }),
+          lsof: () => ({ ok: true, out: `n127.0.0.1:${ls403.port}\n` }),
+        }),
+      });
       expect(await one(e403)).toMatchObject({ status: 'error', code: 'auth_failed' });
 
       const ls500 = new FakeAPI();
       apis.push(ls500);
       ls500.status('/exa.language_server_pb.LanguageServerService/GetUserStatus', 500);
-      const e500 = testEnv(tempHome(), { platform: 'darwin', uid: 501 });
-      e500.programs.ps = script(join(e500.home, 'bin/ps'), `printf '  501   345 /x/language_server --csrf_token tok antigravity\\n'`);
-      e500.programs.lsof = script(join(e500.home, 'bin/lsof'), `printf 'n127.0.0.1:${ls500.port}\\n'`);
+      const e500 = testEnv(tempHome(), {
+        platform: 'darwin',
+        uid: 501,
+        run: stubRun({
+          ps: () => ({ ok: true, out: '  501   345 /x/language_server --csrf_token tok antigravity\n' }),
+          lsof: () => ({ ok: true, out: `n127.0.0.1:${ls500.port}\n` }),
+        }),
+      });
       expect(await one(e500)).toMatchObject({ status: 'error', code: 'http_error' });
 
-      const eNoPorts = testEnv(tempHome(), { platform: 'darwin', uid: 501 });
-      eNoPorts.programs.ps = script(
-        join(eNoPorts.home, 'bin/ps'),
-        `printf '  501   345 /x/language_server --csrf_token tok antigravity\\n'`,
-      );
-      eNoPorts.programs.lsof = script(join(eNoPorts.home, 'bin/lsof'), `exit 1`);
+      const eNoPorts = testEnv(tempHome(), {
+        platform: 'darwin',
+        uid: 501,
+        run: stubRun({
+          ps: () => ({ ok: true, out: '  501   345 /x/language_server --csrf_token tok antigravity\n' }),
+          lsof: () => ({ ok: false, out: '' }),
+        }),
+      });
       expect(await one(eNoPorts)).toMatchObject({ status: 'error', code: 'no_ports' });
 
       // Port closed / refused -> no_answer.
       const dead = new FakeAPI();
       const deadPort = dead.port;
       dead.stop();
-      const eDead = testEnv(tempHome(), { platform: 'darwin', uid: 501 });
-      eDead.programs.ps = script(join(eDead.home, 'bin/ps'), `printf '  501   345 /x/language_server --csrf_token tok antigravity\\n'`);
-      eDead.programs.lsof = script(join(eDead.home, 'bin/lsof'), `printf 'n127.0.0.1:${deadPort}\\n'`);
+      const eDead = testEnv(tempHome(), {
+        platform: 'darwin',
+        uid: 501,
+        run: stubRun({
+          ps: () => ({ ok: true, out: '  501   345 /x/language_server --csrf_token tok antigravity\n' }),
+          lsof: () => ({ ok: true, out: `n127.0.0.1:${deadPort}\n` }),
+        }),
+      });
       expect(await one(eDead)).toMatchObject({ status: 'error', code: 'no_answer' });
     } finally {
       silent.close();
@@ -291,24 +345,26 @@ printf 'p345\\nf20\\nn127.0.0.1:${ls.port}\\nf21\\nn10.0.0.2:9999\\n'`,
       `{"userStatus":{"email":"a@example.com","cascadeModelConfigData":{"clientModelConfigs":[{"label":"Gemini","quotaInfo":{"remainingFraction":0.8}}]}}}`,
     );
     const home = tempHome();
-    const e = testEnv(home, { platform: 'darwin', uid: 501 });
-    e.programs.ps = script(
-      join(home, 'bin/ps'),
-      `cat <<'EOF'
-  501   345 /x/language_server_macos_arm --csrf_token tok-a antigravity
-  501   346 /x/language_server_macos_arm --csrf_token tok-b antigravity
-  501   347 /x/language_server_macos_arm --csrf_token tok-a2 antigravity
-  502   348 /x/language_server_macos_arm --csrf_token other antigravity
-EOF`,
-    );
-    e.programs.lsof = script(
-      join(home, 'bin/lsof'),
-      `case "$*" in
-  *"-p 345"*) printf 'n127.0.0.1:${ls1.port}\\n' ;;
-  *"-p 346"*) printf 'n127.0.0.1:${ls2.port}\\n' ;;
-  *"-p 347"*) printf 'n127.0.0.1:${lsDup.port}\\n' ;;
-esac`,
-    );
+    const ports: Record<string, number> = { '345': ls1.port, '346': ls2.port, '347': lsDup.port };
+    const e = testEnv(home, {
+      platform: 'darwin',
+      uid: 501,
+      run: stubRun({
+        ps: () => ({
+          ok: true,
+          out: [
+            '  501   345 /x/language_server_macos_arm --csrf_token tok-a antigravity',
+            '  501   346 /x/language_server_macos_arm --csrf_token tok-b antigravity',
+            '  501   347 /x/language_server_macos_arm --csrf_token tok-a2 antigravity',
+            '  502   348 /x/language_server_macos_arm --csrf_token other antigravity',
+          ].join('\n'),
+        }),
+        lsof: (args) => {
+          const pid = args[args.indexOf('-p') + 1] ?? '';
+          return { ok: true, out: ports[pid] ? `n127.0.0.1:${ports[pid]}\n` : '' };
+        },
+      }),
+    });
     const accs = await limits(e, { providers: ['antigravity'] });
     expect(accs.map((a) => [a.email, a.windows?.[0]?.usedPct])).toEqual([
       ['a@example.com', 20],
@@ -318,92 +374,114 @@ esac`,
 
   test('invalidates LS endpoint memo on auth state change or force refresh', async () => {
     const home = tempHome();
-    const state = join(home, 'state');
-    const runs = join(home, 'runs');
-    const e = testEnv(home, { platform: 'darwin', uid: 501 });
-    e.programs.ps = script(
-      join(home, 'bin/ps'),
-      `echo ps >> ${runs}.ps\nprintf '  501   345 /x/language_server_macos_arm --csrf_token %s antigravity\\n' "$(cut -d' ' -f1 ${state})"`,
-    );
-    e.programs.lsof = script(join(home, 'bin/lsof'), `printf 'n127.0.0.1:%s\\n' "$(cut -d' ' -f2 ${state})"`);
+    let curTok = '';
+    let curPort = 0;
+    let psRuns = 0;
+    const e = testEnv(home, {
+      platform: 'darwin',
+      uid: 501,
+      run: stubRun({
+        ps: () => {
+          psRuns++;
+          return { ok: true, out: `  501   345 /x/language_server_macos_arm --csrf_token ${curTok} antigravity\n` };
+        },
+        lsof: () => ({ ok: true, out: `n127.0.0.1:${curPort}\n` }),
+      }),
+    });
     const body = (email: string) =>
       `{"userStatus":{"email":"${email}","cascadeModelConfigData":{"clientModelConfigs":[{"label":"M","quotaInfo":{"remainingFraction":0.5}}]}}}`;
     const ls1 = languageServer('tok-1', body('first@example.com'));
     const ls2 = languageServer('tok-2', body('second@example.com'));
-    write(state, `tok-1 ${ls1.port}`);
+    [curTok, curPort] = ['tok-1', ls1.port];
     expect((await one(e)).email).toBe('first@example.com');
-    expect(count(`${runs}.ps`)).toBe(1);
+    expect(psRuns).toBe(1);
     // Unchanged auth state reuses memoized LS endpoint, even when cli.log grows.
     write(join(home, '.gemini/antigravity-cli/cli.log'), 'noisy message 1\n');
     expect((await one(e)).email).toBe('first@example.com');
-    expect(count(`${runs}.ps`)).toBe(1);
+    expect(psRuns).toBe(1);
     write(join(home, '.gemini/antigravity-cli/cli.log'), 'noisy message 1\nnoisy message 2\n');
     expect((await one(e)).email).toBe('first@example.com');
-    expect(count(`${runs}.ps`)).toBe(1);
+    expect(psRuns).toBe(1);
     // Auth state file changes while ls1 is still alive: immediately re-discovers ls2.
-    write(state, `tok-2 ${ls2.port}`);
+    [curTok, curPort] = ['tok-2', ls2.port];
     write(join(home, '.gemini/antigravity/antigravity_state.pbtxt'), 'account: "second@example.com"\n');
     expect((await one(e)).email).toBe('second@example.com');
-    expect(count(`${runs}.ps`)).toBe(2);
+    expect(psRuns).toBe(2);
     // Explicit force bypasses memo even without file changes.
-    write(state, `tok-1 ${ls1.port}`);
+    [curTok, curPort] = ['tok-1', ls1.port];
     expect((await one(e, { force: true })).email).toBe('first@example.com');
-    expect(count(`${runs}.ps`)).toBe(3);
+    expect(psRuns).toBe(3);
 
     // .gemini/antigravity-ide state file changes also invalidate the LS memo.
-    write(state, `tok-2 ${ls2.port}`);
+    [curTok, curPort] = ['tok-2', ls2.port];
     write(join(home, '.gemini/antigravity-ide/antigravity_state.pbtxt'), 'account: "second@example.com"\n');
     expect((await one(e)).email).toBe('second@example.com');
-    expect(count(`${runs}.ps`)).toBe(4);
+    expect(psRuns).toBe(4);
   });
 
   test('LS memo expires after LS_MEMO_MS and skipLocal does not skip named LS discovery', async () => {
     const home = tempHome();
-    const state = join(home, 'state');
-    const runs = join(home, 'runs');
+    let curTok = '';
+    let curPort = 0;
+    let psRuns = 0;
     let now = TEST_NOW;
-    const e = testEnv(home, { platform: 'darwin', uid: 501, now: () => now });
-    e.programs.ps = script(
-      join(home, 'bin/ps'),
-      `echo ps >> ${runs}.ps\nprintf '  501   345 /x/language_server_macos_arm --csrf_token %s antigravity\\n' "$(cut -d' ' -f1 ${state})"`,
-    );
-    e.programs.lsof = script(join(home, 'bin/lsof'), `printf 'n127.0.0.1:%s\\n' "$(cut -d' ' -f2 ${state})"`);
+    const e = testEnv(home, {
+      platform: 'darwin',
+      uid: 501,
+      now: () => now,
+      run: stubRun({
+        ps: () => {
+          psRuns++;
+          return { ok: true, out: `  501   345 /x/language_server_macos_arm --csrf_token ${curTok} antigravity\n` };
+        },
+        lsof: () => ({ ok: true, out: `n127.0.0.1:${curPort}\n` }),
+      }),
+    });
     const body = (email: string) =>
       `{"userStatus":{"email":"${email}","cascadeModelConfigData":{"clientModelConfigs":[{"label":"M","quotaInfo":{"remainingFraction":0.5}}]}}}`;
     const ls1 = languageServer('tok-1', body('named@example.com'));
     const ls2 = languageServer('tok-2', body('fresh@example.com'));
-    write(state, `tok-1 ${ls1.port}`);
+    [curTok, curPort] = ['tok-1', ls1.port];
 
     // skipLocal: ['antigravity'] must NOT hide named LS accounts.
     const a = await one(e, { skipLocal: ['antigravity'] });
     expect(a).toMatchObject({ status: 'ok', email: 'named@example.com', id: hashId('named@example.com') });
-    expect(count(`${runs}.ps`)).toBe(1);
+    expect(psRuns).toBe(1);
 
     // Advancing clock by LS_MEMO_MS (60s, well under 10m agyEveryMs) re-discovers newly started LS.
-    write(state, `tok-2 ${ls2.port}`);
+    [curTok, curPort] = ['tok-2', ls2.port];
     now += LS_MEMO_MS;
     expect((await one(e)).email).toBe('fresh@example.com');
-    expect(count(`${runs}.ps`)).toBe(2);
+    expect(psRuns).toBe(2);
   });
 });
 
 const agyOut =
   '{"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"name":"Weekly","window":"weekly","remaining_fraction":0.5}]}]}}}';
 
-/** A home with agy on its PATH printing out (or failing), counting its
- * runs and keeping its environment. Seeds an Antigravity state file by
- * default so agyUsage knows the home has been initialized. */
+/** A home with agy on its PATH stubbed in memory, counting its runs and
+ * keeping its environment. Seeds an Antigravity state file by default so
+ * agyUsage knows the home has been initialized. */
 function agyHome(out: string | null, { state = true }: { state?: boolean } = {}) {
   const home = tempHome();
-  const runs = join(home, 'runs');
+  let runCount = 0;
+  let lastEnv: Record<string, string> = {};
   if (state) write(join(home, '.gemini/antigravity-cli/jetski_state.pbtxt'), 'installation_uuid: "test"\n');
-  script(
-    join(home, 'agybin/agy'),
-    `echo run >> ${runs}\n/usr/bin/env > ${home}/env\n[ "$*" = "-p /usage --output-format json" ] || exit 9\n${out === null ? 'exit 1' : `echo 'Loading…'\necho '${out}'`}`,
-  );
+  write(join(home, 'agybin/agy'), '', 0o700);
   let now = TEST_NOW;
-  const e = testEnv(home, { env: { PATH: join(home, 'agybin') }, now: () => now });
-  return { home, e, runs: () => count(runs), at: (t: number) => (now = t) };
+  const e = testEnv(home, {
+    env: { PATH: join(home, 'agybin') },
+    now: () => now,
+    run: stubRun({
+      agy: (args, env) => {
+        runCount++;
+        lastEnv = env;
+        expect(args).toEqual(['-p', '/usage', '--output-format', 'json']);
+        return out === null ? { out: '', ok: false } : { out: `Loading…\n${out}\n`, ok: true };
+      },
+    }),
+  });
+  return { home, e, runs: () => runCount, env: () => lastEnv, at: (t: number) => (now = t) };
 }
 
 /** A manual refresh with the CLI fallback turned on (usage.antigravityCli);
@@ -423,18 +501,23 @@ describe('agy', () => {
 
   test('never beside a language server that runs but has no ports or does not answer', async () => {
     const h = agyHome(agyOut);
-    h.e.programs.ps = script(
-      join(h.home, 'bin/ps'),
-      `printf '  %s   345 /x/language_server_macos_arm --csrf_token tok antigravity\\n' ${h.e.uid}`,
-    );
-    expect(await one(h.e, cli)).toMatchObject({ status: 'error', code: 'no_ports' });
-    expect(h.runs()).toBe(0);
-    // Also when a port is discovered but refuses connections -> no_answer, still never runs agy.
     const dead = new FakeAPI();
     const deadPort = dead.port;
     dead.stop();
+    let lsofOut = '';
+    const agyRunner = h.e.run!;
+    h.e.run = async (file, args, o) => {
+      const name = file.split('/').pop() ?? file;
+      if (name === 'ps' || name === 'no-ps')
+        return { ok: true, out: `  ${h.e.uid}   345 /x/language_server_macos_arm --csrf_token tok antigravity\n` };
+      if (name === 'lsof' || name === 'no-lsof') return { ok: true, out: lsofOut };
+      return agyRunner(file, args, o);
+    };
+    expect(await one(h.e, cli)).toMatchObject({ status: 'error', code: 'no_ports' });
+    expect(h.runs()).toBe(0);
+    // Also when a port is discovered but refuses connections -> no_answer, still never runs agy.
     h.e.platform = 'darwin';
-    h.e.programs.lsof = script(join(h.home, 'bin/lsof'), `printf 'n127.0.0.1:${deadPort}\\n'`);
+    lsofOut = `n127.0.0.1:${deadPort}\n`;
     expect(await one(h.e, cli)).toMatchObject({ status: 'error', code: 'no_answer' });
     expect(h.runs()).toBe(0);
   });
@@ -461,11 +544,10 @@ describe('agy', () => {
     expect(a.windows).toEqual([
       { kind: 'model', label: 'Gemini 3 Flash', usedPct: 10, resetsAt: Date.UTC(2026, 10, 16, 17) / 1000, windowSec: 5 * 3600 },
     ]);
-    const env = readFileSync(join(h.home, 'env'), 'utf8');
-    expect(env).toContain('AGY_CLI_DISABLE_AUTO_UPDATE=true');
-    expect(env).toContain('NO_COLOR=1');
+    expect(h.env().AGY_CLI_DISABLE_AUTO_UPDATE).toBe('true');
+    expect(h.env().NO_COLOR).toBe('1');
     // Nothing runs and there is no agy: missing.
-    expect(await one(testEnv(tempHome()), cli)).toMatchObject({ status: 'missing', code: 'not_running' });
+    expect(await one(testEnv(tempHome(), { run: stubRun({}) }), cli)).toMatchObject({ status: 'missing', code: 'not_running' });
   });
 
   test('watched polls run agy throttled by agyEveryMs while unattended polls never spawn agy', async () => {
@@ -628,35 +710,42 @@ describe('agy', () => {
     // When agy itself rotates cli.log during a run, the post-run stamp is memoized so
     // the polls within agyEveryMs get the answer without agy running again.
     const home = tempHome();
-    const runs = join(home, 'runs');
+    let rotateRuns = 0;
     const agyDir = join(home, '.gemini/antigravity-cli');
     mkdirSync(join(agyDir, 'log'), { recursive: true });
     write(join(agyDir, 'jetski_state.pbtxt'), 'installation_uuid: "test"\n');
-    script(
-      join(home, 'agybin/agy'),
-      `echo run >> ${runs}
-n=0
-while IFS= read -r _; do n=$((n + 1)); done < ${runs}
-f="log/cli-run-$n.log"
-printf 'I1128 22:05:00.502 1 server_oauth.go:226] OAuth: authenticated successfully as rotate@example.com\\nrun %s\\n' "$n" > "${agyDir}/$f"
-ln -sfn "$f" "${agyDir}/cli.log"
-echo '${agyOut}'`,
-    );
+    write(join(home, 'agybin/agy'), '', 0o700);
     let now = TEST_NOW;
-    const e = testEnv(home, { env: { PATH: `${join(home, 'agybin')}:/usr/bin:/bin` }, now: () => now });
+    const e = testEnv(home, {
+      env: { PATH: join(home, 'agybin') },
+      now: () => now,
+      run: stubRun({
+        agy: () => {
+          const n = ++rotateRuns;
+          const f = `log/cli-run-${n}.log`;
+          write(
+            join(agyDir, f),
+            `I1128 22:05:00.502 1 server_oauth.go:226] OAuth: authenticated successfully as rotate@example.com\nrun ${n}\n`,
+          );
+          rmSync(join(agyDir, 'cli.log'), { force: true });
+          symlinkSync(f, join(agyDir, 'cli.log'));
+          return { ok: true, out: `${agyOut}\n` };
+        },
+      }),
+    });
     expect((await one(e, cli)).email).toBe('rotate@example.com');
-    expect(count(runs)).toBe(1);
+    expect(rotateRuns).toBe(1);
     now += 60_000;
     expect((await one(e, poll)).email).toBe('rotate@example.com');
-    expect(count(runs)).toBe(1);
+    expect(rotateRuns).toBe(1);
     // An external account switch updating jetski_state.pbtxt drops the answer at once.
     write(join(agyDir, 'jetski_state.pbtxt'), 'installation_uuid: "switched-account"\n');
     now += 10_000;
     expect(await one(e, poll)).toMatchObject({ status: 'missing', code: 'not_running' });
-    expect(count(runs)).toBe(1);
+    expect(rotateRuns).toBe(1);
   });
 
-  test('agyEmail refuses escaping symlinks, wrong-uid, and FIFO cli.log files', async () => {
+  test('agyEmail refuses escaping symlinks and wrong-uid cli.log files', async () => {
     // Symlink escaping .gemini/antigravity-cli must not be followed.
     const hLink = agyHome(agyOut);
     const outside = join(hLink.home, 'outside.log');
@@ -692,7 +781,10 @@ echo '${agyOut}'`,
     write(join(hLinkUid.home, '.gemini/antigravity-cli/log/cli-1.log'), 'OAuth: authenticated successfully as other-link@example.com\n');
     symlinkSync('log/cli-1.log', join(hLinkUid.home, '.gemini/antigravity-cli/cli.log'));
     expect((await one({ ...hLinkUid.e, uid: (process.getuid?.() ?? 0) + 999 }, cli)).email).toBeUndefined();
+  });
 
+  extended('agyEmail refuses FIFO cli.log files', async () => {
+    if (process.platform === 'win32') return;
     // FIFO at cli.log (directly or via in-tree symlink) must not block (O_NONBLOCK + isFile check).
     const hFifo = agyHome(agyOut);
     mkdirSync(join(hFifo.home, '.gemini/antigravity-cli/log'), { recursive: true });
@@ -712,7 +804,7 @@ echo '${agyOut}'`,
   });
 });
 
-describe('a program’s process group', () => {
+extendedDescribe('a program’s process group', () => {
   /** A program that leaves sleep behind (recording its pid) and exits, or
    * waits for it. */
   function leaver(wait: boolean) {

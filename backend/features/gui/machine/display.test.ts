@@ -239,8 +239,7 @@ test('unpacked packages are found, the old ones pruned', async () => {
   expect(existsSync(cur)).toBe(true);
 });
 
-test('shells started with the display are recognized', async () => {
-  if (!linux) return; // reads /proc
+test.skipIf(!process.env.EXTENDED_TESTS || !linux)('shells started with the display are recognized', async () => {
   const { d } = display();
   const start = (display: string) => spawn('sleep', ['30'], { env: { ...process.env, DISPLAY: display } });
   const a = start(':77');

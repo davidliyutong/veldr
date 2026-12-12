@@ -6,18 +6,19 @@
 // what a selection holds (Properties, machine/usage.ts) and showing a path
 // in the system's file manager. Every path goes through
 // the agent's expansion, and nothing touches the root, the home directory
-// or what holds it, or the agent's data directory (machine/guard.ts).
+// or what holds it, or the agent's data directory (#machine/guard.ts).
 import { closeSync, lstatSync, mkdirSync, openSync, statSync, type Stats } from 'node:fs';
 import { rm, stat as statAsync } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
 import { Pending } from '#shared/lib/wait.ts';
 import { ChunkReader, MAX_HEADER_LINE, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
+import { DirWatches, type DirWatchesOptions } from '#machine/dirwatch.ts';
 import { refusal } from '#machine/dispatch.ts';
 import { defineMachine, type ActionContext, type ActionStream } from '#machine/feature.ts';
+import { Guard, codeOf, errCode, holds, within } from '#machine/guard.ts';
 import { renameNoReplace } from '#machine/sys/fs.ts';
 import { MAX_UPLOAD, MAX_WRITE, filesProtocol, watchCommand, type Entry, type FindResult, type Result, type Usage } from './protocol.ts';
-import { Guard, codeOf, errCode, holds, within } from './machine/guard.ts';
 import { Revealer, revealCommand } from './machine/reveal.ts';
 import {
   STAGING_RETENTION_MS,
@@ -38,7 +39,7 @@ import { findFiles, type FindOptions } from './machine/find.ts';
 import { trash, trashInfoOf, unlinkTrashInfo } from './machine/trash.ts';
 import { copyTree, exists, moveNoReplace, removeTree } from './machine/tree.ts';
 import { measure, type UsageOptions } from './machine/usage.ts';
-import { DirWatches, WatchSession, type DirWatchesOptions } from './machine/watch.ts';
+import { WatchSession } from './machine/watch.ts';
 
 const { basename, dirname, extname, join } = posix;
 

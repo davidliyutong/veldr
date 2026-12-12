@@ -4,6 +4,7 @@
 // leading space keeps it out of history); a terminal running a program (an
 // agent, an editor) is not typed into and is reported with the command to
 // copy.
+import { waitMs } from '#shared/lib/wait.ts';
 import type { GUIProc } from '#shared/proto/agentproto/index.ts';
 
 /** The terminals of a machine's terminal core that Enable types into (the
@@ -67,26 +68,11 @@ export function decide(p: GUIProc | undefined, idle: boolean, typed: boolean): D
   return 'type';
 }
 
-const sleep = (ms: number, signal?: AbortSignal) =>
-  new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) return reject(signal.reason);
-    const t = setTimeout(done, ms);
-    function done() {
-      signal?.removeEventListener('abort', onAbort);
-      resolve();
-    }
-    function onAbort() {
-      clearTimeout(t);
-      reject(signal!.reason);
-    }
-    signal?.addEventListener('abort', onAbort, { once: true });
-  });
-
 /** Discards a half-typed command line with Ctrl-C, then types cmd and
  * Enter; a failed interrupt types nothing more. */
 export async function typeExport(send: (text: string) => Promise<void>, cmd: string, pauseMs: number, signal?: AbortSignal): Promise<void> {
   await send('\x03');
-  await sleep(pauseMs, signal);
+  await waitMs(pauseMs, signal);
   await send(cmd + '\r');
 }
 

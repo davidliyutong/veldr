@@ -154,10 +154,16 @@ test('desktop remote mode pairs over SSH, routes ui/backend/speech/forwards accu
 
     // 2. Switch main window to the paired remote Hub (recreates window in `persist:hub-<hubId>`).
     const nextWindowPromise = desktop.app.waitForEvent('window', { timeout: 30_000 });
-    const switched = await desktop.win.evaluate(async (id) => {
-      const shell = (window as unknown as { desktopShell: { hubs: { switchWindowHub(hubId: string): Promise<boolean> } } }).desktopShell;
-      return await shell.hubs.switchWindowHub(id);
-    }, hubId);
+    const switched = await desktop.win
+      .evaluate(async (id) => {
+        const shell = (window as unknown as { desktopShell: { hubs: { switchWindowHub(hubId: string): Promise<boolean> } } }).desktopShell;
+        return await shell.hubs.switchWindowHub(id);
+      }, hubId)
+      .catch((err) => {
+        // switchWindowHub destroys the old window immediately after creating the new one.
+        if (String(err).includes('has been closed')) return true;
+        throw err;
+      });
     expect(switched).toBe(true);
 
     const remoteWin: Page = await nextWindowPromise;

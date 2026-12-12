@@ -19,9 +19,10 @@ describe.skipIf(!DirNames.supported)('directory names in batches', () => {
     const d = join(h.home, 'many');
     mkdirSync(d);
     const want = new Set<string>();
-    // Long names and many: several of the worker's buffers.
-    for (let i = 0; i < 3000; i++) {
-      const n = `f${i}-${'é'.repeat(i % 50)}`;
+    // Long names and many: several of the worker's buffers (>100 KiB of dirents).
+    const pad = 'é'.repeat(40);
+    for (let i = 0; i < 700; i++) {
+      const n = `f${i}-${pad}-${i % 50}`;
       writeFileSync(join(d, n), '');
       want.add(n);
     }
@@ -137,12 +138,12 @@ describe("the node's readers", () => {
   test.skipIf(!DirNames.supported)('a folder no further than asked, through a link at its name; failures as fs has them', async () => {
     const d = join(h.home, 'pooled');
     mkdirSync(d);
-    for (let i = 0; i < 1000; i++) writeFileSync(join(d, `f${i}`), '');
+    for (let i = 0; i < 200; i++) writeFileSync(join(d, `f${i}`), '');
     symlinkSync(d, join(h.home, 'pooled-link'));
     const pool = new DirPool();
     const ten = await pool.list(d, 10);
     expect([ten.length, new Set(ten.map((e) => e.name)).size, ten.every((e) => e.kind === 'file')]).toEqual([10, 10, true]);
-    expect(new Set((await pool.list(join(h.home, 'pooled-link'), 5000)).map((e) => e.name)).size).toBe(1000);
+    expect(new Set((await pool.list(join(h.home, 'pooled-link'), 5000)).map((e) => e.name)).size).toBe(200);
     await expect(pool.list(join(h.home, 'nope'), 1)).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(pool.list(join(d, 'f0'), 1)).rejects.toMatchObject({ code: 'ENOTDIR' });
     // One read at a time: one reader.

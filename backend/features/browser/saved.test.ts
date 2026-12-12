@@ -137,7 +137,7 @@ test('a forward that cannot be made again', async () => {
   const store = memoryStore([rec(4000, { label: 'API' })]);
   const lo = loopback();
   lo.taken.add(4000);
-  const { f, revs } = forwards({ store, listen: lo.listen, retryDelaysMs: [5, 5] });
+  const { f, revs } = forwards({ store, listen: lo.listen, retryDelaysMs: [0, 0] });
   f.restore();
   await waitFor('the tries to end', () => f.unrestored()[0]?.attempts === 3 && !f.unrestored()[0]!.retrying);
   expect(f.list()).toEqual([]);
@@ -158,7 +158,7 @@ test('a forward that cannot be made again', async () => {
   // Each failure is told to the pages; the record stays.
   expect(revs.length).toBe(3);
   expect(store.recs.size).toBe(1);
-  await new Promise((r) => setTimeout(r, 30));
+  await new Promise((r) => setTimeout(r, 0));
   expect(f.unrestored()[0]!.attempts).toBe(3);
 
   // The user asks: still on that port only, and the failure is theirs.
@@ -197,7 +197,7 @@ test('only for the machine it was kept for', async () => {
   const store = memoryStore([rec(4000), rec(5000, { m: 'gone' })]);
   const lo = loopback();
   const targets: Record<string, string | undefined> = { x: 'u@elsewhere' };
-  const { f } = forwards({ store, listen: lo.listen, identity: (m) => targets[m], retryDelaysMs: [5] });
+  const { f } = forwards({ store, listen: lo.listen, identity: (m) => targets[m], retryDelaysMs: [0] });
   f.restore();
   await waitFor('the tries to end', () => f.unrestored().every((u) => u.error && !u.retrying));
   expect(f.unrestored().map((u) => [u.m, u.error, u.attempts])).toEqual([
@@ -222,7 +222,7 @@ test('only for the machine of the host keys it had, when both sides know them', 
   const store = memoryStore([rec(4000, { hostKeys: [A, B] }), rec(5000, { m: 'old' }), rec(6000, { m: 'new', hostKeys: [A] })]);
   const lo = loopback();
   const keys: Record<string, string[] | undefined> = { x: [C], old: [C], new: undefined };
-  const { f } = forwards({ store, listen: lo.listen, identity: () => 'u@x', hostKeys: (m) => keys[m], retryDelaysMs: [5] });
+  const { f } = forwards({ store, listen: lo.listen, identity: () => 'u@x', hostKeys: (m) => keys[m], retryDelaysMs: [0] });
   f.restore();
   await waitFor('the tries to end', () => f.unrestored().every((u) => u.error && !u.retrying) && f.list().length === 2);
   // x has none of its keys: another machine behind the target. A record
@@ -272,7 +272,7 @@ test('bound', async () => {
 test('a listener that failed', async () => {
   const store = memoryStore();
   const lo = loopback();
-  const { f, logs } = forwards({ store, listen: lo.listen, retryDelaysMs: [5] });
+  const { f, logs } = forwards({ store, listen: lo.listen, retryDelaysMs: [0] });
   await f.set('x', 4000, {});
   await f.ensure('x', 5000);
   const broken = Object.assign(new Error('accept EINVAL'), { code: 'EINVAL' });

@@ -30,7 +30,7 @@ export const TEXT_FIELD = `input:not(${NON_TEXT_INPUT}), textarea:not(.term-host
 /** Lists, trees, grids and tab bars that handle Cmd/Ctrl+A in their own onKeyDown. */
 const MULTI_SELECT = '[aria-multiselectable="true"], [aria-multiselectable=""]';
 /** Subtrees kept mounted while hidden, off-stage or inert. */
-export const HIDDEN_SUBTREE = '[hidden], [inert], .pane.kept, .pdf-next';
+export const HIDDEN_SUBTREE = '[hidden], [inert], .pane.kept';
 /** Editors and terminals select their own text too, except in a scope
  * within them (an AI review card in an editor) and in what lies over a
  * terminal without being its text (data-term-overlay: the agent preview's

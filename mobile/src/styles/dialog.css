@@ -28,9 +28,10 @@
   border-bottom: var(--ds-metric-divider) solid var(--line);
   font-weight: 600;
 }
-.modal.dialog .modal-head .icon {
-  min-width: var(--touch-bar);
-  height: var(--touch-bar);
+/* Its close button (the kit's IconButton): a bar high and wide. */
+.modal.dialog .modal-head .ui-icon-button[data-size] {
+  --ui-icon-button-size: var(--touch-bar);
+  --ui-icon-button-icon: var(--ic);
 }
 .modal.dialog .dialog-body {
   padding: 14px var(--page-x) 4px;

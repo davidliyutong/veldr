@@ -535,16 +535,29 @@ export async function searchAgy(r: Resolver, s: Search, id: string): Promise<voi
   }
 }
 
-/** Locates an Antigravity main session's JSONL transcript at
- * <agyDir>/brain/<id>/.system_generated/logs/transcript.jsonl, verified as a
+/** Locates an Antigravity main session's JSONL transcript under
+ * <agyDir>/brain/<id>/.system_generated/logs/, preferring the untruncated
+ * `transcript_full.jsonl` over the compact `transcript.jsonl` (whose long
+ * fields Antigravity truncates with `<truncated N bytes>`), verified as a
  * user-owned regular file strictly inside the resolved brain root. */
 export async function searchAgyTranscript(r: Resolver, s: Search, id: string): Promise<void> {
+  // First pass: prefer untruncated transcript_full.jsonl across all agyDirs so
+  // a compact transcript.jsonl with a slightly newer mtime never shadows it.
+  let foundFull = false;
   for (const d of r.agyDirs()) {
     const root = await resolvedRoot(r, posix.join(d, 'brain'));
     if (!root) continue;
-    const p = posix.join(root, id, '.system_generated', 'logs', 'transcript.jsonl');
-    await s.consider(r.files, root, p);
-    if (await r.files.lstat(p + '.zst')) s.compressed = true;
+    const full = posix.join(root, id, '.system_generated', 'logs', 'transcript_full.jsonl');
+    if (await s.consider(r.files, root, full)) foundFull = true;
+    else if (await r.files.lstat(full + '.zst')) s.compressed = true;
+  }
+  if (foundFull) return;
+  for (const d of r.agyDirs()) {
+    const root = await resolvedRoot(r, posix.join(d, 'brain'));
+    if (!root) continue;
+    const compact = posix.join(root, id, '.system_generated', 'logs', 'transcript.jsonl');
+    await s.consider(r.files, root, compact);
+    if (await r.files.lstat(compact + '.zst')) s.compressed = true;
   }
 }
 

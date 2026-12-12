@@ -291,7 +291,7 @@ test('excludes the hub adds come first, and are never left out', () => {
 // A search the machine does not answer in time is a 504; the machine's
 // stream ends with it.
 test('timeout', async () => {
-  const { tc, closed } = await withMachine(() => ({ ok: true, plugin: {} }), { timeoutMs: 100, wait: new Promise(() => {}) });
+  const { tc, closed } = await withMachine(() => ({ ok: true, plugin: {} }), { timeoutMs: 25, wait: new Promise(() => {}) });
   const res = await tc.request('POST', '/api/m/x/p/search/search', { body: '{"dir":"~","query":"a"}' });
   expect([res.status, await res.json()]).toEqual([504, { error: 'timeout', message: 'the machine did not answer in time' }]);
   await closed[0];

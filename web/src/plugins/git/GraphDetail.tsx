@@ -7,7 +7,7 @@ import { X } from 'lucide-react';
 import { t, type MessageKey } from '../../i18n';
 import { FileIcon } from '../../fileIcons';
 import { selectScope } from '../../selectionScope';
-import { EmptyState, ErrorState } from '../../ui';
+import { EmptyState, ErrorState, IconButton, Tooltip } from '../../ui';
 import { openMenu } from '../../contextMenu';
 import { changedFileEntries } from './commitMenu';
 import { gitApi, errorText, type Shown } from './api';
@@ -60,9 +60,7 @@ export function Detail({
         <div className="git-detail-head">
           <b>{t('git.graph.uncommitted', { n: row.files.length })}</b>
           <span className="spacer" />
-          <button className="icon" title={t('dialog.cancel')} aria-label={t('dialog.cancel')} onClick={onClose}>
-            <X />
-          </button>
+          <IconButton icon={X} label={t('dialog.cancel')} onPress={onClose} />
         </div>
         <div className="git-detail-files">
           {row.files.map((f) => {
@@ -105,9 +103,7 @@ export function Detail({
             files={shown.files}
           />
         )}
-        <button className="icon" title={t('dialog.cancel')} aria-label={t('dialog.cancel')} onClick={onClose}>
-          <X />
-        </button>
+        <IconButton icon={X} label={t('dialog.cancel')} onPress={onClose} />
       </div>
       {error && <ErrorState onRetry={() => setAttempt((n) => n + 1)}>{error}</ErrorState>}
       <div className="git-detail-body">
@@ -119,14 +115,14 @@ export function Detail({
             <div>
               <span className="muted">{t('git.graph.parents')}</span>{' '}
               {c.parents.map((p, i) => (
-                <button
-                  key={p}
-                  className={`link${c.parents.length > 1 && parent === i + 1 ? ' on' : ''}`}
-                  onClick={() => (c.parents.length > 1 ? setParent(i + 1) : onSelect(p))}
-                  title={c.parents.length > 1 ? t('git.graph.diffAgainst') : undefined}
-                >
-                  {short(p)}
-                </button>
+                <Tooltip key={p} content={c.parents.length > 1 ? t('git.graph.diffAgainst') : undefined}>
+                  <button
+                    className={`link${c.parents.length > 1 && parent === i + 1 ? ' on' : ''}`}
+                    onClick={() => (c.parents.length > 1 ? setParent(i + 1) : onSelect(p))}
+                  >
+                    {short(p)}
+                  </button>
+                </Tooltip>
               ))}
             </div>
             <div>
@@ -199,17 +195,19 @@ export function FileLine({
   const color = letterColor(letter);
   const folder = folderOf(path);
   return (
-    <div className={`git-file${letter === 'D' ? ' deleted' : ''}`} title={title ?? path} onClick={onClick} onContextMenu={onContextMenu}>
-      <FileIcon name={leafName(path)} kind={path.endsWith('/') ? 'dir' : 'file'} />
-      <span className="git-name ellipsis" style={{ color }}>
-        {leafName(path)}
-      </span>
-      {folder && <span className="git-path ellipsis muted">{folder}</span>}
-      <span className="spacer" />
-      {children}
-      <span className="git-letter" style={{ color }} aria-label={t(`git.mark.${letterMark(letter)}` as MessageKey)}>
-        {letter}
-      </span>
-    </div>
+    <Tooltip content={title ?? path}>
+      <div className={`git-file${letter === 'D' ? ' deleted' : ''}`} onClick={onClick} onContextMenu={onContextMenu}>
+        <FileIcon name={leafName(path)} kind={path.endsWith('/') ? 'dir' : 'file'} />
+        <span className="git-name ellipsis" style={{ color }}>
+          {leafName(path)}
+        </span>
+        {folder && <span className="git-path ellipsis muted">{folder}</span>}
+        <span className="spacer" />
+        {children}
+        <span className="git-letter" style={{ color }} aria-label={t(`git.mark.${letterMark(letter)}` as MessageKey)}>
+          {letter}
+        </span>
+      </div>
+    </Tooltip>
   );
 }

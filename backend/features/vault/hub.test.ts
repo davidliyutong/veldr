@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isoCBOR } from '@simplewebauthn/server/helpers';
-import { agentDialer, checkGuarded, running, sleep, sshSpec, testHub, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
+import { agentDialer, checkGuarded, running, sshSpec, testHub, testMachines, waitFor, type TestHub } from '#kernel/testing.ts';
 import type { Spec } from '#kernel/machines/spec.ts';
 import { openShared } from '#shared/store/index.ts';
 import { readLine, type VaultResponse } from '#shared/proto/agentproto/index.ts';
@@ -134,10 +134,11 @@ async function vault(o: VaultOptions = {}, setup = true, specs: Spec[] = [sshSpe
 
 /** The id of the first request waiting for an answer. */
 async function firstRequest(v: V): Promise<string> {
-  for (let i = 0; i < 400; i++) {
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
     const id = (await v.call('GET', '/requests')).json.requests[0]?.id;
     if (id) return id;
-    await sleep(5);
+    await new Promise((r) => setTimeout(r, 0));
   }
   throw new Error('no request');
 }
@@ -399,7 +400,7 @@ describe("machines' requests", () => {
   });
 
   test('no answer expires; a requester that leaves cancels; locked refuses', async () => {
-    const v = await vault({ approvalTimeoutMs: 100 });
+    const v = await vault({ approvalTimeoutMs: 25 });
     await v.call('PUT', '/vars/ASK', { value: 'x' });
     expect((await v.ask({ tool: 'get', names: ['ASK'] })).code).toBe('denied');
     expect((await v.log())[0].result).toBe('expired');
@@ -467,8 +468,9 @@ describe("machines' requests", () => {
     // A removed machine's exemptions go with it.
     v.t.hub.forget('m1');
     let exempt: unknown[] = [1];
-    for (let i = 0; i < 100 && exempt.length; i++) {
-      await sleep(5);
+    const deadline = Date.now() + 2000;
+    while (exempt.length && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 0));
       exempt = (await v.call('GET', '')).json.guard.exempt;
     }
     expect(exempt).toEqual([]);
@@ -723,9 +725,9 @@ describe('authenticators', () => {
 
 describe('time', () => {
   test('an unused vault locks itself, ending every session', async () => {
-    const v = await vault({ autoLockMs: 80, lockCheckMs: 20 });
+    const v = await vault({ autoLockMs: 25, lockCheckMs: 5 });
     await v.call('PUT', '/vars/A', { value: 'a' });
-    expect((await v.call('GET', '')).json.autoLock).toMatchObject({ after: 0.08, lockAt: expect.any(String) });
+    expect((await v.call('GET', '')).json.autoLock).toMatchObject({ after: 0.025, lockAt: expect.any(String) });
     await waitFor('locked', () => v.t.audit.text().includes('"reason":"idle"'), 2000);
     expect((await v.call('GET', '', undefined, { token: '' })).json.status.locked).toBe(true);
     expect((await v.call('POST', '/vars/A/reveal')).json.error).toBe('vault_session');
@@ -749,16 +751,30 @@ describe('time', () => {
   test('the automatic lock counts sleep (the wall clock) and never a clock set back (the monotonic one)', async () => {
     let wall = Date.parse('2026-11-20T10:00:00Z');
     let mono = 0;
+    let monoReads = 0;
     const awake = (ms: number) => {
       wall += ms;
       mono += ms;
     };
-    const v = await vault({ store: { kdf: FAST, now: () => new Date(wall) }, mono: () => mono, autoLockMs: 10 * MIN, lockCheckMs: 5 });
+    const v = await vault({
+      store: { kdf: FAST, now: () => new Date(wall) },
+      mono: () => {
+        monoReads++;
+        return mono;
+      },
+      autoLockMs: 10 * MIN,
+      lockCheckMs: 5,
+    });
     await v.call('PUT', '/vars/A', { value: 'a', machines: ['m1'] });
     const locked = async () => (await v.call('GET', '', undefined, { token: '' })).json.status.locked as boolean;
-    const lockedSoon = async () => {
-      for (let i = 0; i < 400 && !(await locked()); i++) await sleep(5);
+    const idleLocks = () => v.t.audit.records().filter((r) => r.event === 'vault.locked' && r.reason === 'idle').length;
+    const lockedSoon = async (prev: number) => {
+      await waitFor('idle auto-lock', () => idleLocks() > prev, 2000);
       return locked();
+    };
+    const waitChecks = async (n = 2) => {
+      const start = monoReads;
+      await waitFor('auto-lock timer checked', () => monoReads >= start + n, 2000);
     };
     for (let i = 0; i < 3; i++) {
       awake(5 * MIN);
@@ -766,25 +782,28 @@ describe('time', () => {
     }
     awake(10 * MIN - 1000);
     expect((await v.ask({ tool: 'list' })).ok).toBe(true);
-    await sleep(50);
+    await waitChecks();
     expect(await locked()).toBe(false);
+    let prev = idleLocks();
     awake(1000);
-    expect(await lockedSoon()).toBe(true);
+    expect(await lockedSoon(prev)).toBe(true);
     expect(v.t.audit.text()).toContain('"reason":"idle"');
 
     // Asleep past it: the monotonic clock says 1 minute, the wall clock 11.
     v.token = (await v.call('POST', '/session', { passphrase: PASS })).json.session;
+    prev = idleLocks();
     awake(MIN);
     wall += 10 * MIN;
-    expect(await lockedSoon()).toBe(true);
+    expect(await lockedSoon(prev)).toBe(true);
 
     // The wall clock set back two days, the monotonic one on by its time.
     v.token = (await v.call('POST', '/session', { passphrase: PASS })).json.session;
     wall -= 48 * 3600_000;
-    await sleep(50);
+    await waitChecks();
     expect(await locked()).toBe(false);
+    prev = idleLocks();
     awake(10 * MIN);
-    expect(await lockedSoon()).toBe(true);
+    expect(await lockedSoon(prev)).toBe(true);
   });
 
   // The time is a setting, which programs change without the gate: a

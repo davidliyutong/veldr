@@ -8,6 +8,7 @@
 // working/waiting/starting chat panes are protected from idle LRU eviction
 // (up to MAX_PROTECTED_CHAT_PANES) while up to MAX_KEPT_CHAT_PANES idle chat
 // panes also stay mounted hidden.
+import { paneView } from './plugins/registry';
 import * as L from './term/layout';
 import { avExt } from './terminal/links';
 
@@ -57,32 +58,22 @@ export function keepPanes(shown: readonly KeptPane[], limit: number, open: (k: K
   return hidden;
 }
 
-/** Whether a layout leaf is a static document, editor, preview, or diff pane
- * eligible to stay mounted hidden across tab switches. Only dynamic audio/video
- * panes (`avExt`) are excluded so hidden tabs never keep media playing or
- * streams open. */
+/** How a plugin's pane stays mounted while hidden (PaneViewDef.keepMounted). */
+const keepMountedOf = (leaf: L.PluginLeaf) => paneView(leaf.view.plugin, leaf.view.kind).def?.keepMounted?.(leaf.view);
+
+/** Whether a layout leaf is a document (a preview, or a plugin's pane kept
+ * with the documents: an editor, a diff) that stays mounted hidden across
+ * tab switches. A preview playing audio or video (avExt) is not: a hidden
+ * tab never keeps media playing or streams open. */
 export function isKeepableFileLeaf(leaf: L.Leaf): leaf is L.PluginLeaf | L.PreviewLeaf {
   if (L.isPreviewLeaf(leaf)) return !avExt.test(leaf.preview.path);
-  if (!L.isPluginLeaf(leaf)) return false;
-  if (leaf.view.plugin === 'files' && leaf.view.kind === 'editor') {
-    return !avExt.test(String(leaf.view.path ?? ''));
-  }
-  if (leaf.view.plugin === 'git' && leaf.view.kind === 'diff') {
-    return true;
-  }
-  return false;
+  return L.isPluginLeaf(leaf) && keepMountedOf(leaf) === 'document';
 }
 
-/** Whether a layout leaf is an Agent Chat pane eligible to stay mounted hidden
- * across tab/workspace/machine switches. */
+/** Whether a layout leaf is a conversation (a chat) that stays mounted
+ * hidden across tab, workspace and machine switches. */
 export function isKeepableChatLeaf(leaf: L.Leaf): leaf is L.PluginLeaf {
-  return (
-    L.isPluginLeaf(leaf) &&
-    leaf.view.plugin === 'chat' &&
-    leaf.view.kind === 'chat' &&
-    typeof leaf.view.chat === 'string' &&
-    leaf.view.chat !== ''
-  );
+  return L.isPluginLeaf(leaf) && keepMountedOf(leaf) === 'conversation';
 }
 
 /** Notes the file editor/preview panes shown now and returns the ones to keep

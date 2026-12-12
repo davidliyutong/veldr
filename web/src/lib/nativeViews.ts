@@ -122,10 +122,19 @@ interface TrackedSlot {
   slotHandle: SlotHandle;
 }
 
+interface PendingHide {
+  readonly place: (rect: ViewRect | null) => void;
+  readonly lastPlaced: ViewRect;
+}
+
 /** Coordinates rAF-batched native view placement and `[data-float]` occlusion
  * for a single Document / Window. */
 export class NativeViewCoordinator {
   private readonly slots = new Map<string, TrackedSlot>();
+  /** Views removed during the current React commit whose hide (`place(null)`)
+   * is coalesced into a pre-paint microtask so incoming views in the same tab
+   * switch are placed BEFORE outgoing views hide (eliminating empty-frame gaps). */
+  private readonly pendingHides = new Map<string, PendingHide>();
   private readonly trackedFloats = new Set<HTMLElement>();
   private readonly win: (Window & typeof globalThis) | undefined;
   private bodyMo?: MutationObserver;
@@ -133,6 +142,7 @@ export class NativeViewCoordinator {
   private floatRo?: ResizeObserver;
   private offFrame?: () => void;
   private raf?: number;
+  private microScheduled = false;
   private observingFloats = false;
   private disposed = false;
 
@@ -250,7 +260,13 @@ export class NativeViewCoordinator {
   }
 
   register(key: string, el: HTMLElement, opts: NativeSlotOptions): NativeSlotHandle {
+    const pending = this.pendingHides.get(key);
+    this.pendingHides.delete(key);
     const prev = this.slots.get(key);
+    // Capture any active placement before removing `prev` so re-registering the
+    // same view key (even with a fresh `place` closure from React) still hides
+    // the native view if the next flush resolves to `null` (occluded / hidden / 0x0).
+    const prevPlaced = prev?.lastPlaced ?? pending?.lastPlaced ?? null;
     if (prev) this.removeEntry(prev, false);
 
     if (this.slots.size === 0) this.startObserving();
@@ -262,11 +278,13 @@ export class NativeViewCoordinator {
       place: opts.place,
       ready: opts.ready ?? false,
       visible: opts.visible ?? true,
-      lastPlaced: null,
-      hasPlaced: false,
+      lastPlaced: prevPlaced,
+      hasPlaced: prevPlaced !== null,
       slotHandle: null as unknown as SlotHandle,
     };
 
+    // Insert into `slots` BEFORE tracker.register so synchronous onChange sees it.
+    this.slots.set(key, entry);
     entry.slotHandle = tracker.register(`native:${key}`, el, {
       visible: entry.visible,
       onChange: (_rect: SlotRect | null) => {
@@ -274,21 +292,22 @@ export class NativeViewCoordinator {
       },
     });
 
-    this.slots.set(key, entry);
     this.refreshFloatObservers();
-    this.scheduleFlush();
+    // Coalesce initial placement into a pre-paint microtask so mounting slots
+    // are placed before Frame 1 paints (and ahead of outgoing tab hides).
+    this.scheduleMicroFlush();
 
     return {
       setReady: (ready: boolean) => {
         if (entry.ready === ready) return;
         entry.ready = ready;
-        this.scheduleFlush();
+        this.scheduleMicroFlush();
       },
       setVisible: (visible: boolean) => {
         if (entry.visible === visible) return;
         entry.visible = visible;
         entry.slotHandle.setVisible(visible);
-        this.scheduleFlush();
+        this.scheduleMicroFlush();
       },
       nudge: () => {
         if (this.slots.get(key) !== entry) return;
@@ -306,9 +325,11 @@ export class NativeViewCoordinator {
     this.slots.delete(entry.key);
     entry.slotHandle.dispose();
     if (hideIfShown && entry.lastPlaced !== null) {
+      const prevPlaced = entry.lastPlaced;
       entry.lastPlaced = null;
       entry.hasPlaced = true;
-      entry.place(null);
+      this.pendingHides.set(entry.key, { place: entry.place, lastPlaced: prevPlaced });
+      this.scheduleMicroFlush();
     }
     if (this.slots.size === 0) {
       this.stopObserving();
@@ -319,8 +340,18 @@ export class NativeViewCoordinator {
     }
   }
 
+  private scheduleMicroFlush(): void {
+    if (this.disposed || this.microScheduled) return;
+    if (this.slots.size === 0 && this.pendingHides.size === 0) return;
+    this.microScheduled = true;
+    queueMicrotask(() => {
+      this.microScheduled = false;
+      if (!this.disposed) this.flushNow();
+    });
+  }
+
   scheduleFlush(): void {
-    if (this.disposed || this.raf !== undefined || this.slots.size === 0) return;
+    if (this.disposed || this.raf !== undefined || (this.slots.size === 0 && this.pendingHides.size === 0)) return;
     this.raf = this.scheduleRaf(() => {
       this.raf = undefined;
       this.flushNow();
@@ -328,61 +359,82 @@ export class NativeViewCoordinator {
   }
 
   /** Performs one batched DOM measurement of all active `[data-float]` overlays
-   * and native view slots, then calls `place(rect | null)` only for slots whose
-   * effective placement changed. */
+   * and native view slots, then commits shows/moves BEFORE hides so tab switches
+   * between native views never expose a blank frame. */
   flushNow(): void {
     if (this.disposed) return;
     if (this.raf !== undefined) {
       this.cancelRaf(this.raf);
       this.raf = undefined;
     }
-    if (this.slots.size === 0) return;
+    if (this.slots.size === 0 && this.pendingHides.size === 0) return;
 
-    this.refreshFloatObservers();
+    const shows: Array<{ entry: TrackedSlot; next: ViewRect }> = [];
+    const hides: Array<{ entry: TrackedSlot }> = [];
 
-    // Phase 1: batched DOM reads (floats + slots).
-    const floats = visibleFloatRects(this.doc);
-    const dpr = this.dpr();
-    const updates: Array<{ entry: TrackedSlot; next: ViewRect | null }> = [];
+    if (this.slots.size > 0) {
+      this.refreshFloatObservers();
 
-    for (const entry of this.slots.values()) {
-      let next: ViewRect | null = null;
-      if (entry.ready && entry.visible && !entry.el.closest('[hidden], .pane.kept')) {
-        const m = measureElementRect(entry.el, dpr);
-        if (m) {
-          const slot: ViewRect = { x: m.left, y: m.top, width: m.width, height: m.height };
-          const occluded = floats.some((f) => !f.edge && rectsIntersect(slot, f));
-          if (!occluded) {
-            // The view gives way to each edge float over it in turn.
-            next = slot;
-            for (const f of floats) {
-              if (!f.edge || !next) continue;
-              next = besideFloat(next, f);
+      // Phase 1: batched DOM reads (floats + slots).
+      const floats = visibleFloatRects(this.doc);
+      const dpr = this.dpr();
+
+      for (const entry of this.slots.values()) {
+        let next: ViewRect | null = null;
+        if (entry.ready && entry.visible && !entry.el.closest('[hidden], .pane.kept')) {
+          const m = measureElementRect(entry.el, dpr);
+          if (m) {
+            const slot: ViewRect = { x: m.left, y: m.top, width: m.width, height: m.height };
+            const occluded = floats.some((f) => !f.edge && rectsIntersect(slot, f));
+            if (!occluded) {
+              // The view gives way to each edge float over it in turn.
+              next = slot;
+              for (const f of floats) {
+                if (!f.edge || !next) continue;
+                next = besideFloat(next, f);
+              }
             }
           }
         }
-      }
-      if (!sameViewRect(entry.lastPlaced, next) || (!entry.hasPlaced && next !== null)) {
-        updates.push({ entry, next });
+        if (!sameViewRect(entry.lastPlaced, next) || (!entry.hasPlaced && next !== null)) {
+          if (next !== null) shows.push({ entry, next });
+          else hides.push({ entry });
+        }
       }
     }
 
-    // Phase 2: commit placement updates.
-    for (const { entry, next } of updates) {
+    // Phase 2: commit shows/moves FIRST, then hides, then unmounted pending hides.
+    for (const { entry, next } of shows) {
       entry.lastPlaced = next;
       entry.hasPlaced = true;
       entry.place(next);
+    }
+    for (const { entry } of hides) {
+      entry.lastPlaced = null;
+      entry.hasPlaced = true;
+      entry.place(null);
+    }
+    if (this.pendingHides.size > 0) {
+      const toHide = [...this.pendingHides.values()];
+      this.pendingHides.clear();
+      for (const { place } of toHide) place(null);
     }
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.microScheduled = false;
     if (this.raf !== undefined) {
       this.cancelRaf(this.raf);
       this.raf = undefined;
     }
     this.stopObserving();
+    if (this.pendingHides.size > 0) {
+      const toHide = [...this.pendingHides.values()];
+      this.pendingHides.clear();
+      for (const { place } of toHide) place(null);
+    }
     for (const entry of [...this.slots.values()]) {
       entry.slotHandle.dispose();
     }

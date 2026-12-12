@@ -88,7 +88,7 @@ export function requestTarget(method: string, path: string, access: Access): Req
     const [, machineId, sub] = m;
     let operation: Operation | undefined;
     const extra: string[][] = [];
-    if (sub === 'file' || sub === 'list' || sub === 'download' || sub === 'upload') {
+    if (sub === 'file' || sub === 'list' || sub === 'download' || sub === 'upload' || sub === 'copy-from') {
       operation = 'files';
     } else if (sub === 'code' || sub === 'bridge') {
       operation = 'vscode';

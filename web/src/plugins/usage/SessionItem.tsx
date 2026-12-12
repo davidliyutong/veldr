@@ -2,14 +2,16 @@
 // (usage.session): its service's mark, what its session has cost at API
 // prices and the context in use. The mouse resting on it shows the
 // session's model, requests, tokens by kind, cost and context, and the
-// tightest window of the service's account on that machine; a click shows
-// the service in the usage panel. Nothing shows while the focused pane is
+// tightest window of the service's account on that machine, in a hover card
+// (the kit's: a press in it pins it, Alt+Down on the item opens it pinned,
+// Pin as Panel shows the service in the usage panel); a click shows the
+// service in the usage panel. Nothing shows while the focused pane is
 // not a terminal whose agent has a session and a usage provider, while
 // that provider is turned off, and before the machine's first answer.
 // session.ts reads the numbers.
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useRef } from 'react';
 import { showPanel } from '../../panelPanes';
-import { useHoverOpen } from '../../components/useHoverOpen';
+import { HoverCard, Tooltip, type HoverCardHandle } from '../../ui';
 import { t } from '../../i18n';
 import { agentKind } from '../../conversation/kinds';
 import { useFocusedAgent } from './focus';
@@ -26,8 +28,8 @@ import {
   type SessionUsage,
 } from './model';
 import { targetKey, useSessionReads, type SessionTarget } from './session';
-import { AccountLine, useCardOnScreen, useWarnAt } from './StatusItem';
-import { ProviderLogo } from './logos';
+import { AccountLine, useWarnAt } from './StatusItem';
+import { ProviderLogo } from '../../components/AgentIcon';
 
 /** The session of the agent in the focused terminal, with its service
  * (useFocusedAgent); undefined without one. */
@@ -73,25 +75,13 @@ export function UsageSessionItem() {
   const costReport = useUsage((s) => s.cost);
   const remaining = useUsage((s) => s.remaining);
   const warnAt = useWarnAt();
-  const [open, setOpen] = useState(false);
-  const hover = useHoverOpen(open, setOpen);
-  const id = useId();
-  const card = useRef<HTMLDivElement>(null);
+  const card = useRef<HoverCardHandle>(null);
   useEffect(() => {
     if (!useUsage.getState().snapshot) void fetchSnapshot();
   }, []);
-  useCardOnScreen(card);
-  const close = useCallback(() => {
-    hover.cancel();
-    setOpen(false);
-  }, [hover]);
   const u = entry && !entry.code ? entry.usage : undefined;
   // Another session, or none: the card of the one before closes.
-  const { cancel } = hover;
-  useEffect(() => {
-    cancel();
-    setOpen(false);
-  }, [key, cancel]);
+  useEffect(() => () => card.current?.close(), [key]);
   if (!focused || !target || !u) return null;
   const { provider } = focused;
   const agent = agentKind(target.kind)?.title ?? target.kind;
@@ -102,38 +92,33 @@ export function UsageSessionItem() {
   const account = counted?.account ?? sessionAccount(snapshot, provider, target.m, nowSec, costReport);
   const limit = counted?.window ?? (account && tightestWindow(account, nowSec));
   const accounts = (snapshot?.accounts ?? []).filter((a) => a.provider === provider).length;
+  const show = () => {
+    setView({ tab: provider });
+    showPanel('usage');
+  };
   return (
-    <span className="gui-menu-anchor" {...hover.anchor}>
-      <button
-        className="usage-status-item usage-session-item"
-        data-provider={provider}
-        aria-label={ctx ? t('usage.session.labelContext', { agent, cost, context: ctx }) : t('usage.session.label', { agent, cost })}
-        aria-describedby={open ? id : undefined}
-        onClick={() => {
-          close();
-          setView({ tab: provider });
-          showPanel('usage');
-        }}
-      >
-        <ProviderLogo provider={provider} />
-        {u.model && <span className="usage-session-model">{shortModel(u.model)}</span>}
-        <span className="usage-session-cost">{cost}</span>
-        {ctx && <span className="usage-session-ctx">{t('usage.session.context.short', { context: ctx })}</span>}
-      </button>
-      {open && (
-        <div ref={card} id={id} className="gui-menu usage-hover" data-session-hover="" data-float="" role="tooltip">
-          <div className="usage-hover-line">
-            <ProviderLogo provider={provider} />
-            <b className="ellipsis">{agent}</b>
-            <span className="spacer" />
-            <span className="muted">{t('usage.session.heading')}</span>
-          </div>
+    <HoverCard
+      handle={card}
+      label={t('usage.session.heading')}
+      title={
+        <span className="usage-hover-line">
+          <ProviderLogo provider={provider} />
+          <span className="ellipsis">{agent}</span>
+          <span className="spacer" />
+          <span className="muted usage-hover-id">{t('usage.session.heading')}</span>
+        </span>
+      }
+      placement="top end"
+      className="usage-hover"
+      onPinAsPanel={show}
+      content={
+        <div className="usage-hover-list" data-session-hover="">
           <dl className="usage-session-facts">
             {target.session && (
               <Fact name={t('usage.session.session')}>
-                <span className="mono" title={target.session}>
-                  {shortSessionId(target.session)}
-                </span>
+                <Tooltip content={target.session}>
+                  <span className="mono">{shortSessionId(target.session)}</span>
+                </Tooltip>
               </Fact>
             )}
             {u.model && <Fact name={t('usage.session.model')}>{u.model}</Fact>}
@@ -163,7 +148,20 @@ export function UsageSessionItem() {
             </div>
           )}
         </div>
-      )}
-    </span>
+      }
+    >
+      <button
+        type="button"
+        className="usage-status-item usage-session-item"
+        data-provider={provider}
+        aria-label={ctx ? t('usage.session.labelContext', { agent, cost, context: ctx }) : t('usage.session.label', { agent, cost })}
+        onClick={show}
+      >
+        <ProviderLogo provider={provider} />
+        {u.model && <span className="usage-session-model">{shortModel(u.model)}</span>}
+        <span className="usage-session-cost">{cost}</span>
+        {ctx && <span className="usage-session-ctx">{t('usage.session.context.short', { context: ctx })}</span>}
+      </button>
+    </HoverCard>
   );
 }

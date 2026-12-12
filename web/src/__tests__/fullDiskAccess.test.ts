@@ -248,8 +248,9 @@ describe('Full Disk Access in the settings', () => {
     bridge.shell = mac;
     useKeys.setState({ commands: [...useKeys.getState().commands] });
     expect(commandEnabled('app.fullDiskAccess')).toBe(true);
-    runCommand('app.fullDiskAccess');
-    await act(async () => {});
+    await act(async () => {
+      runCommand('app.fullDiskAccess');
+    });
     expect(asked).toEqual(['open']);
     expect(useStore.getState().settingsTab).toEqual({ view: { page: 'terminal', row: 'fullDiskAccess' }, active: true });
     expect(row()).not.toBeNull();

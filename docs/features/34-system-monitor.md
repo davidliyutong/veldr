@@ -8,6 +8,10 @@ The `monitor` plugin shows which machine is busy, short of memory or holding a G
 
 The card, the overlay and the Task Manager poll while open; the status bar item samples a lighter summary less often and pauses while the window is unfocused; nothing runs on a machine while nothing shows it. Rejected: always-on streaming from every machine, which spends ssh bandwidth and CPU on idle machines.
 
+### Two hover cards of one dashboard
+
+The status bar's item and a sidebar machine row show the same dashboard in the kit's hover card ([52](52-ui-components.md#overlays)): the status item's pins on a click (it has no other action), the row's opens only while ⌘ (Ctrl on Windows and Linux) is held, since a row's plain hover and its ⌘-click (selecting) are the sidebar's. Both pin with a press in them, and Pin as Panel opens the Task Manager pinned to the machine. One card serves every row (the kit's `triggers`), so the pointer crossing other rows on its way to the card keeps it (the kit's corridor) instead of each row's card taking over. Rejected: the overlay's own hover, corridor and Escape code, which differed from every other card's (it closed on any Escape, also a terminal's), and a card per row drawn by the sidebar, which would import the plugin.
+
 ### One sample shared
 
 A node shares one sample among its hubs and a hub one among its pages, so rates and CPU shares cover one interval whoever asks (`machine.ts`). A hung sensor read leaves a sample without sensors rather than delaying it.
@@ -15,6 +19,14 @@ A node shares one sample among its hubs and a hub one among its pages, so rates 
 ### What the system already has
 
 Linux is read from `/proc`, `/sys` and `statfs`, NVIDIA GPUs through `nvidia-smi`; macOS from `node:os` and its own tools without a shell (no `top` process). Rejected: a third-party metrics library, more dependencies for numbers these already give. Without root a Mac reports only its battery's temperature.
+
+### Each Task Manager watches its own machine
+
+Which machine a Task Manager shows is its scope ([52](52-ui-components.md#panels)), kept per instance: the sidebar's (or the dock's) follows the machine shown, a pane's follows its pane's machine, and either may be pinned to another. Rejected: one machine for every Task Manager, which made two of them side by side show the same processes and made a pin in one move the other. Opening it for a machine (the machine card) pins the instance it shows in; opening it in a pane lets the pane follow its own machine, and takes it out of the sidebar or the dock, wherever it was.
+
+### The machine's load beside its scope
+
+CPU, memory and the busiest GPU sit in the header's third row, beside the machine they are of; their hover card adds cores, load, swap, each GPU, the processes and the uptime. Rejected: the first row, which holds actions that fold into "⋯" by priority (a reading folded there is no menu item) and which a pane shares with its own actions; a band of its own, which wrapped in a narrow sidebar.
 
 ### Ending the product's own processes always asks
 
@@ -32,4 +44,4 @@ Stored history and alerting.
 
 - The machine sends only `TERM`, `KILL`, `INT`, `HUP`, `STOP` or `CONT`, never to a pid at or below 1 or to the agent itself, and runs no shell (`machine/signal.ts`).
 - The signal route is mutating: refused below `operate` and audited with pid and signal.
-- The ⌘-hover overlay finds the sidebar's machine rows by `[data-machine-head]`, so the sidebar imports nothing from the plugin.
+- The ⌘-hover card finds the sidebar's machine rows by `[data-machine-head]` in `[data-machine]`, so the sidebar imports nothing from the plugin.

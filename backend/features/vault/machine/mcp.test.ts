@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { Reader } from '#shared/lib/streamio.ts';
 import type { VaultRequest, VaultResponse } from '#shared/proto/agentproto/index.ts';
+import { waitFor } from '#kernel/testing.ts';
 import { MAX_LINE, dialSocket, serveMcp, type McpOptions } from './mcp.ts';
 import { survivors } from './testdata/procs.ts';
 import { fakeHub, type FakeHub } from './testdata/fakehub.ts';
@@ -214,10 +215,9 @@ describe('the MCP server', () => {
     const c = client({ dial: dialSocket(fc.path) });
     await c.init();
     c.send({ jsonrpc: '2.0', id: 'call-7', method: 'tools/call', params: { name: 'get_variable', arguments: { name: 'KEY' } } });
-    const deadline = Date.now() + 5000;
-    while (fc.seen.length === 0 && Date.now() < deadline) await Bun.sleep(10);
+    await waitFor('request reached fake hub', () => fc.seen.length > 0);
     c.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 'call-7' } });
-    while (fc.left === 0 && Date.now() < deadline) await Bun.sleep(10);
+    await waitFor('cancelled request left fake hub', () => fc.left > 0);
     expect(fc.left).toBe(1);
     // The next line answers the ping: the cancelled call has none.
     expect((await c.call('ping')).result).toEqual({});
@@ -225,7 +225,7 @@ describe('the MCP server', () => {
 
   // A cancelled command is killed, with what it left in the background,
   // and the call gets no response.
-  test('a cancelled command is killed with what it left in the background', async () => {
+  extended('a cancelled command is killed with what it left in the background', async () => {
     const fc = await hub(() => ({ ok: true, values: { V: 'secret' } }));
     const c = client({ dial: dialSocket(fc.path) });
     await c.init();
@@ -241,7 +241,7 @@ describe('the MCP server', () => {
     }
   });
 
-  test('a command still running when the input ends is killed before the server returns', async () => {
+  extended('a command still running when the input ends is killed before the server returns', async () => {
     const fc = await hub(() => ({ ok: true, values: { V: 'secret' } }));
     const c = client({ dial: dialSocket(fc.path) });
     await c.init();

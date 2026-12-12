@@ -135,6 +135,7 @@ export interface VscodeWebContentsViewLike {
   readonly webContents: VscodeWebContentsLike;
   setBounds(rect: ViewRect): void;
   setVisible(visible: boolean): void;
+  setBackgroundColor?(color: string): void;
 }
 
 export interface VscodeHostWindowLike {
@@ -165,6 +166,7 @@ interface VscodeViewEntry {
   readonly folder?: string;
   readonly url: string;
   view?: VscodeWebContentsViewLike;
+  lastBounds?: ViewRect;
   state: ViewLifecycleState;
   visible: boolean;
   hiddenAt: number | undefined;
@@ -302,10 +304,10 @@ export class VscodeHost {
 
     const show = rect !== null && rect.width > 0 && rect.height > 0;
     if (!show) {
-      if (entry.view && !entry.view.webContents.isDestroyed()) {
-        entry.view.setVisible(false);
-      }
       if (entry.visible) {
+        if (entry.view && !entry.view.webContents.isDestroyed()) {
+          entry.view.setVisible(false);
+        }
         entry.visible = false;
         entry.hiddenAt = this.now();
         this.scheduler.sweep();
@@ -323,13 +325,24 @@ export class VscodeHost {
 
     const view = entry.view;
     const wasFrozen = entry.state === 'frozen';
+    const wasVisible = entry.visible;
     entry.visible = true;
     entry.hiddenAt = undefined;
     entry.lastShownAt = this.now();
-    view.setBounds(scaleBounds(rect, win.getScaleFactor()));
+    const scaled = scaleBounds(rect, win.getScaleFactor());
+    if (
+      !entry.lastBounds ||
+      entry.lastBounds.x !== scaled.x ||
+      entry.lastBounds.y !== scaled.y ||
+      entry.lastBounds.width !== scaled.width ||
+      entry.lastBounds.height !== scaled.height
+    ) {
+      entry.lastBounds = scaled;
+      view.setBounds(scaled);
+    }
     if (wasFrozen) {
       void this.showAfterUnfreeze(entry, view);
-    } else {
+    } else if (!wasVisible) {
       view.setVisible(true);
     }
     this.scheduler.sweep();
@@ -366,6 +379,7 @@ export class VscodeHost {
     this.registry.delete(regKey(oldWindowId, viewId));
     entry.windowId = targetWindowId;
     entry.visible = false;
+    entry.lastBounds = undefined;
     entry.hiddenAt = entry.state === 'loaded' || entry.state === 'frozen' ? this.now() : undefined;
     this.registry.set(regKey(targetWindowId, viewId), entry);
     this.scheduler.sweep();
@@ -396,6 +410,15 @@ export class VscodeHost {
     for (const entry of this.byViewId.values()) {
       const wc = entry.view?.webContents;
       if (wc && !wc.isDestroyed()) wc.setZoomFactor(factor);
+    }
+  }
+
+  /** Updates the solid theme background color on all live isolated VS Code views. */
+  applyBackgroundColor(color: string): void {
+    for (const entry of this.byViewId.values()) {
+      if (entry.view && !entry.view.webContents.isDestroyed()) {
+        entry.view.setBackgroundColor?.(color);
+      }
     }
   }
 
@@ -449,6 +472,7 @@ export class VscodeHost {
     const prefs = vscodeViewPreferences(entry.info.partition, this.deps.framePreloadPath);
     const view = this.deps.createView(prefs);
     entry.view = view;
+    entry.lastBounds = undefined;
     entry.state = 'loaded';
     entry.tearingDown = false;
     this.byWebContents.set(view.webContents, entry);
@@ -568,6 +592,7 @@ export class VscodeHost {
     entry.tearingDown = true;
     const view = entry.view;
     entry.view = undefined;
+    entry.lastBounds = undefined;
     entry.state = 'unloaded';
     entry.visible = false;
     entry.playingAudio = false;

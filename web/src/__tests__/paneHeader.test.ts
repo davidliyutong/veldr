@@ -9,22 +9,33 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 const command = vi.fn((..._args: unknown[]) => Promise.resolve());
-vi.mock('../lib/bridge', () => ({ bridge: { command: (...a: unknown[]) => command(...a) }, hasFrame: () => false }));
+vi.mock('../plugins/vscode/bridge', () => ({
+  bridge: { command: (...a: unknown[]) => command(...a) },
+  hasFrame: () => false,
+  noteFocusedTerminal: () => {},
+  resetBridgeState: () => {},
+  sendTarget: () => undefined,
+}));
 
 import { useStore } from '../state/store';
 import { terminalTitle, type MachineState } from '../lib/machine';
 import { PaneHeader } from '../components/PaneHeader';
 import * as rowKeys from '../rowKeys';
 import * as L from '../term/layout';
-import { useMenu } from '../contextMenu';
+import { isItem, useMenu } from '../contextMenu';
 import { FakeHub, settle } from './fakeTerms';
-import { definePlugins } from '../plugins/registry';
 import { vscodePlugin } from '../plugins/vscode';
+import { definePlugins, PANEL_VIEW } from '../plugins/registry';
+import type { PluginDef, TerminalHeaderProps } from '../plugins/api';
+import { Files } from 'lucide-react';
+import { t } from '../i18n';
 import { vscodeOn } from './fakeSettings';
+import { withPlugins } from './fixtures';
+import { tooltipText } from './tooltipText';
 
 // VS Code is a plugin, off by default: these tests have it on.
-definePlugins([vscodePlugin]);
-vscodeOn();
+withPlugins([vscodePlugin]);
+beforeEach(() => vscodeOn());
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -81,7 +92,7 @@ describe('PaneHeader', () => {
     expect(host.querySelector('.pane-agent')?.textContent).toBe('claude');
     expect(host.querySelector('.dot-working')).not.toBeNull();
     expect(host.querySelector('.pane-cwd')?.textContent).toBe('~/src');
-    expect(buttons().map((b) => b.title.replace(/ \(.*\)$/, ''))).toEqual([
+    expect(buttons().map((b) => b.getAttribute('aria-label'))).toEqual([
       'Open in VS Code',
       'Show Changes in VS Code',
       'Open Git Graph',
@@ -123,18 +134,19 @@ describe('PaneHeader', () => {
     hub.model.mutate('m', (l) => L.splitPane(l, 'p2', 'vertical', { code: { id: 'c1', folder: '/home/u/src/app' } }));
     await render('code:c1', { code: { id: 'c1', folder: '/home/u/src/app' } });
     expect(host.querySelector('.pane-title')?.textContent).toBe('app');
-    expect(host.querySelector<HTMLElement>('.pane-title')?.title).toBe('VS Code on m: /home/u/src/app');
+    // The pane header every plugin pane has: its folder's name and path
+    // (VS Code's own body puts Reload among the actions, codePanes.test.ts).
+    expect(tooltipText(host.querySelector<HTMLElement>('.pane-title')!)).toBe('VS Code · /home/u/src/app');
     expect(host.querySelector('.pane-cwd')?.textContent).toBe('~/src/app');
     expect(host.querySelector('.code-icon')).not.toBeNull();
-    expect(buttons().map((b) => b.title.replace(/ \(.*\)$/, ''))).toEqual([
-      'Reload VS Code',
+    expect(buttons().map((b) => b.getAttribute('aria-label'))).toEqual([
       'Split Right',
       'Split Down',
       'Maximize Pane',
       'More Pane Actions',
       'Close Pane',
     ]);
-    await act(async () => buttons()[5].click());
+    await act(async () => buttons()[4].click());
     await act(settle);
     expect(L.findLeaf(L.parseLayout(hub.layout('m')), 'code:c1')).toBeNull();
     expect(hub.calls.filter((c) => c.method === 'terminal.kill')).toEqual([]);
@@ -223,7 +235,7 @@ describe('PaneHeader', () => {
       await act(async () => header.focus());
       await settle();
       const btn = buttons()[0];
-      btn.focus();
+      act(() => btn.focus());
       expect(document.activeElement).toBe(btn);
       const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
       await act(async () => void btn.dispatchEvent(enter));
@@ -231,7 +243,7 @@ describe('PaneHeader', () => {
       expect(useStore.getState().renaming).toBeUndefined();
       // Enter on the title itself still renames on macOS.
       const title = host.querySelector<HTMLElement>('.pane-title')!;
-      title.focus();
+      act(() => title.focus());
       const titleEnter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
       await act(async () => void title.dispatchEvent(titleEnter));
       expect(titleEnter.defaultPrevented).toBe(true);
@@ -256,7 +268,7 @@ describe('PaneHeader', () => {
     await render();
     const cwd = host.querySelector<HTMLElement>('.pane-cwd')!;
     expect(cwd.classList.contains('copyable')).toBe(true);
-    expect(cwd.title).toContain('/home/u/src');
+    expect(tooltipText(cwd)).toContain('/home/u/src');
     await act(async () => cwd.click());
     expect(writeText).toHaveBeenCalledWith('/home/u/src');
     expect(useStore.getState().toasts.at(-1)?.msg).toBe('Copied /home/u/src');
@@ -283,5 +295,129 @@ describe('PaneHeader', () => {
     expect(entries.map((e) => e.label)).toEqual(['Copy Path']);
     await act(async () => entries[0].run!());
     expect(writeText).toHaveBeenCalledWith('/home/u/src');
+  });
+
+  it('says when the path could not be copied', async () => {
+    const writeText = vi.fn(() => Promise.reject(new Error('denied')));
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    useStore.setState({ toasts: [] });
+    await render();
+    await act(async () => host.querySelector<HTMLElement>('.pane-cwd')!.click());
+    await act(settle);
+    expect(writeText).toHaveBeenCalledWith('/home/u/src');
+    expect(useStore.getState().toasts.at(-1)).toMatchObject({ msg: t('ui.copyFailed'), kind: 'error' });
+  });
+
+  it("folds the plugins' buttons by their priority into the pane's menu, a pinned one and Close staying", async () => {
+    const button = (label: string) => (_p: TerminalHeaderProps) =>
+      createElement('button', { type: 'button', 'aria-label': label, tabIndex: -1 });
+    const plugin: PluginDef = {
+      id: 'extra',
+      title: 'plugins.gui.title',
+      icon: Files,
+      headerActions: [
+        { id: 'low', component: button('Low') },
+        { id: 'pin', component: button('Pinned'), keepInNarrow: true },
+      ],
+    };
+    definePlugins([vscodePlugin, plugin]);
+    let bar = 1000;
+    let observers: ResizeObserverCallback[] = [];
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(private readonly cb: ResizeObserverCallback) {
+          observers.push(cb);
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {
+          observers = observers.filter((o) => o !== this.cb);
+        }
+      },
+    );
+    vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+      const h = this as HTMLElement;
+      const w = h.classList.contains('ui-action-bar')
+        ? bar
+        : h.dataset.ghostIcon !== undefined
+          ? 24
+          : h.classList.contains('ui-action-custom') || h.classList.contains('ui-action-end')
+            ? 24 * h.querySelectorAll('button').length
+            : 0;
+      return { width: w, height: 24, top: 0, left: 0, right: w, bottom: 24, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+    });
+    try {
+      await render();
+      const shown = () =>
+        buttons()
+          .filter((b) => !b.closest('[data-folded]'))
+          .map((b) => b.getAttribute('aria-label'));
+      expect(shown()).toEqual([
+        'Open in VS Code',
+        'Show Changes in VS Code',
+        'Open Git Graph',
+        'Low',
+        'Pinned',
+        'Split Right',
+        'Split Down',
+        'Maximize Pane',
+        'More Pane Actions',
+        'Close Pane',
+      ]);
+      // 10 buttons of 24; at 200 the lowest priority, the last of equals
+      // first, folds: Low, then VS Code's.
+      await act(async () => {
+        bar = 200;
+        for (const cb of [...observers]) cb([], {} as ResizeObserver);
+      });
+      expect(shown()).toEqual(['Pinned', 'Split Right', 'Split Down', 'Maximize Pane', 'More Pane Actions', 'Close Pane']);
+      // Folded, they stay mounted and keep the header's one Tab stop.
+      expect(buttons().every((b) => b.tabIndex === -1)).toBe(true);
+      await act(async () => host.querySelector<HTMLElement>('[data-action-more]')!.click());
+      const labels = useMenu.getState().menu!.entries.map((e) => (isItem(e) ? e.label : e));
+      expect(labels.slice(0, 5)).toEqual(['Open in VS Code', 'Show Changes in VS Code', 'Open Git Graph', 'Low', 'sep']);
+      // The pane's menu follows, with what folded of the pane's own.
+      expect(labels).toContain('Split Right');
+      useMenu.setState({ menu: undefined });
+      // Narrower: the splits fold before Maximize, the pinned and Close stay.
+      await act(async () => {
+        bar = 100;
+        for (const cb of [...observers]) cb([], {} as ResizeObserver);
+      });
+      expect(shown()).toEqual(['Pinned', 'Maximize Pane', 'More Pane Actions', 'Close Pane']);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("draws a panel shown as the pane with the panel's header: its actions, the pane's menu, Move to Sidebar, Close", async () => {
+    const Declared = () => createElement('button', { type: 'button', 'aria-label': 'Declared' });
+    const notes: PluginDef = {
+      id: 'notes',
+      title: 'plugins.gui.title',
+      icon: Files,
+      panels: [{ id: 'notes', title: 'plugins.gui.title', icon: Files, component: () => null, actions: Declared }],
+    };
+    definePlugins([vscodePlugin, notes]);
+    await render('view:n1', { view: { id: 'n1', plugin: 'notes', kind: PANEL_VIEW, panel: 'notes' } });
+    expect(host.querySelector('.pane-header .ui-panel-header-title')!.textContent).toBe(t('plugins.gui.title'));
+    // One row: the panel's actions, then the pane's (they fold the same way).
+    expect(buttons().map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Declared',
+      'Split Right',
+      'Split Down',
+      'Maximize Pane',
+      t('ui.more'),
+      t('ui.panel.moveBack'),
+      'Close Pane',
+    ]);
+    // One Tab stop: the header's.
+    expect(buttons().every((b) => b.tabIndex === -1)).toBe(true);
+    await act(async () => host.querySelector<HTMLElement>('[data-action-more]')!.click());
+    const labels = useMenu.getState().menu!.entries.map((e) => (isItem(e) ? e.label : e));
+    // The pane's menu, the panel's own (none here) before it.
+    expect(labels).toContain('Split Right');
   });
 });

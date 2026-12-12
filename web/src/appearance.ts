@@ -1,6 +1,7 @@
 // Applies the appearance settings: light/dark theme (also sent to the hub,
 // which switches VS Code windows to match), the color theme, the desktop
-// app's window material and the UI font. Terminals follow
+// app's window material, the UI font, the density, the contrast and
+// reduced motion (as <html> attributes that select tokens). Terminals follow
 // the terminal settings themselves (components/TerminalView.tsx); the
 // desktop app's shell reads the theme from the hub itself.
 
@@ -17,7 +18,10 @@ import { displayColors, type Appearance, type ThemeKind } from './vt/appearance'
 // (vt/appearance.ts), which other clients give it too.
 export { displayColors, sameAppearanceVisual, type Appearance, type ThemeKind } from './vt/appearance';
 
-const darkQuery = typeof matchMedia === 'undefined' ? undefined : matchMedia('(prefers-color-scheme: dark)');
+const query = (q: string) => (typeof matchMedia === 'undefined' ? undefined : matchMedia(q));
+const darkQuery = query('(prefers-color-scheme: dark)');
+const contrastQuery = query('(prefers-contrast: more)');
+const motionQuery = query('(prefers-reduced-motion: reduce)');
 
 /** Whether the system asks for a dark theme, which the "system" setting
  * follows. In the desktop app it is Electron's nativeTheme.themeSource,
@@ -38,6 +42,29 @@ export function useThemeKind(): ThemeKind {
   const pref = usePrefs((s) => s.prefs.theme);
   const dark = useSystemDark((s) => s.dark);
   return resolveTheme(pref, dark);
+}
+
+/** Whether the system asks for more contrast and for reduced motion, which
+ * the "system" values of the contrast and motion settings follow. */
+export const useSystemAccess = create<{ moreContrast: boolean; reducedMotion: boolean }>(() => ({
+  moreContrast: contrastQuery?.matches ?? false,
+  reducedMotion: motionQuery?.matches ?? false,
+}));
+
+export function resolveContrast(pref: Prefs['contrast'], systemMore = useSystemAccess.getState().moreContrast): 'standard' | 'high' {
+  if (pref === 'standard' || pref === 'high') return pref;
+  return systemMore ? 'high' : 'standard';
+}
+
+export function resolveMotion(pref: Prefs['motion'], systemReduced = useSystemAccess.getState().reducedMotion): 'full' | 'reduced' {
+  if (pref === 'full' || pref === 'reduced') return pref;
+  return systemReduced ? 'reduced' : 'full';
+}
+
+/** Sets <html data-name>, or removes it without a value. */
+function setData(root: HTMLElement, name: string, value: string | undefined) {
+  if (value) root.dataset[name] = value;
+  else delete root.dataset[name];
 }
 
 /** The display of the current theme, for terminals started before a pane
@@ -114,6 +141,11 @@ function apply(p: Prefs) {
     delete root.dataset.material;
     root.style.removeProperty('--window-opacity');
   }
+  // What the base tokens are without an attribute: compact rows, standard
+  // contrast, full motion (tokens.css).
+  setData(root, 'density', p.density === 'comfortable' ? 'comfortable' : undefined);
+  setData(root, 'contrast', resolveContrast(p.contrast) === 'high' ? 'high' : undefined);
+  setData(root, 'motion', resolveMotion(p.motion) === 'reduced' ? 'reduced' : undefined);
   root.style.fontSize = `${p.uiFontSize}px`;
   const uiFont = uiCssFontFamily(p.uiFontFamily, p.uiCjkFontFamily);
   // The bundled family is the page's own: its faces must be there to use it.
@@ -136,5 +168,10 @@ export function initAppearance() {
   useSystemDark.subscribe((s, prev) => {
     if (s.dark !== prev.dark) apply(getPrefs());
   });
+  useSystemAccess.subscribe((s, prev) => {
+    if (s.moreContrast !== prev.moreContrast || s.reducedMotion !== prev.reducedMotion) apply(getPrefs());
+  });
   darkQuery?.addEventListener('change', (e) => useSystemDark.setState({ dark: e.matches }));
+  contrastQuery?.addEventListener('change', (e) => useSystemAccess.setState({ moreContrast: e.matches }));
+  motionQuery?.addEventListener('change', (e) => useSystemAccess.setState({ reducedMotion: e.matches }));
 }

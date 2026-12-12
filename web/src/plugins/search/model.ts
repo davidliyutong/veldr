@@ -35,6 +35,13 @@ export function splitPath(rel: string): { name: string; folder: string } {
 /** The absolute path of a file of the result. */
 export const joinPath = (dir: string, rel: string) => (dir.endsWith('/') ? dir + rel : `${dir}/${rel}`);
 
+/** Every result as text (Copy All Results): each file's path, then its
+ * lines, each with its number, as VS Code copies them; files apart by an
+ * empty line. */
+export function allResultsText(r: SearchResult): string {
+  return r.files.map((f) => [f.path, ...f.matches.map((m) => `  ${m.line}: ${m.preview}`)].join('\n')).join('\n\n');
+}
+
 /** The row the arrows move to from id: step rows on, staying in bounds. */
 export function stepRow(rows: readonly Row[], id: string | undefined, step: number): string | undefined {
   if (!rows.length) return undefined;

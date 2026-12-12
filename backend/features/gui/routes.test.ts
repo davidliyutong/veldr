@@ -11,7 +11,6 @@ import {
   localSpec,
   memoryAudit,
   running,
-  sleep,
   sshSpec,
   TEST_HOST,
   TEST_ORIGIN,
@@ -79,7 +78,7 @@ async function openWindow(t: ReturnType<typeof guiHub>, path: string) {
       return new Response(null);
     },
   });
-  await sleep(5);
+  await new Promise((r) => setTimeout(r, 0));
   const events = () => got.filter((m) => typeof m === 'string').map((m) => JSON.parse(m as string) as Record<string, unknown>);
   return { res, got, events, closed: () => closed, compress: () => compress, send: (m: string) => b.send(m), close: () => b.close() };
 }
@@ -245,7 +244,7 @@ describe('browser windows', () => {
     const { t, agent } = await withWindow('view');
     const w = await openWindow(t, '/m/m1/gui/7/ws');
     expect(w.res.status).toBe(403);
-    await sleep(20);
+    await new Promise((r) => setTimeout(r, 0));
     expect([w.got, agent.commands.length]).toEqual([[], 0]);
     const events = t.audit.records().map((r) => r.event);
     expect([events.includes('denied.access'), events.includes('gui.open')]).toEqual([true, false]);

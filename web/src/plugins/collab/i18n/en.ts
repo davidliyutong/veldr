@@ -29,8 +29,9 @@ export const en = {
   'collab.holdTo': 'Hold to stop: {what}',
   'collab.workspaces.hint':
     'Collaboration MCP and Managed Config are off by default. Turning off Collaboration MCP immediately rejects MCP calls and cancels the deliveries and approvals of that workspace.',
-  'collab.workspaces.empty': 'No workspaces configured yet. Add a workspace below to enable Collaboration MCP or Managed Config.',
-  'collab.workspaces.addTitle': 'Configure workspace',
+  'collab.workspaces.empty': 'No workspaces configured yet. Configure one to enable Collaboration MCP or Managed Config there.',
+  'collab.workspaces.addTitle': 'Configure Workspace',
+  'collab.workspaces.configure': 'Configure a Workspace',
   'collab.workspaces.node': 'Node',
   'collab.workspaces.noNode': 'Choose a machine',
   'collab.workspaces.findNode': 'Find a machine',
@@ -128,7 +129,6 @@ export const en = {
     'Each agent with its live state, under the agent that started it. Messages go into an agent’s work by priority (its auto-wake, on unless you turn it off); a message to an agent with more permissions than its sender goes in only once you allowed it.',
   'collab.agents.empty':
     'No collaboration agents yet. Turn on Collaboration MCP for a workspace, then start a chat there: its agent appears here.',
-  'collab.agents.emptyAction': 'Go to Workspaces',
   'collab.agents.state.starting': 'Starting',
   'collab.agents.state.idle': 'Idle',
   'collab.agents.state.working': 'Working',
@@ -380,10 +380,10 @@ export const en = {
   'collab.takeover.text': 'You used a page an agent was driving: agents can no longer act on it until you give it back.',
   'collab.takeover.keep': 'Keep control',
   'collab.takeover.giveBack': 'Give back to agents',
-  'collab.takeover.giveBackShort': 'Give back',
+  'collab.takeover.paneNotice': 'You took over this page: agents cannot act on it until you give it back.',
+  'collab.takeover.drives': '{agent} is operating this page: a click or a key on it takes it over.',
   'collab.takeover.heading': 'Pages you took over',
   'collab.takeover.listHint': 'Agents cannot act on these pages until you give them back.',
-  'collab.prompt.left': '{time} left to answer',
   'collab.error.credentials_forbidden': 'Managed config rejected: credentials or secrets are forbidden.',
   'collab.error.workspace_busy':
     'Not everything could be stopped, so nothing was deleted. Check that the machine is connected and try again.',

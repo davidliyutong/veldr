@@ -1,0 +1,57 @@
+/* A PDF (PdfView.tsx): its controls (in its pane's header, else on a line
+   of their own over it, .pdf-toolbar: the kit's one-line bar that folds what
+   does not fit) over pdf.js's scrolling box, which pdf.js wants absolutely
+   placed; a new version is drawn in a second box behind the one shown
+   (.pdf-next) until it takes its place. pdf.js's own stylesheet is scoped
+   to .pdf-view by the build (scope.ts). */
+.pdf-view {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+.pdf-toolbar {
+  -webkit-user-select: none;
+  user-select: none;
+}
+/* The page's number, typed (Enter goes there), and how many there are. */
+.pdf-pages {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--fs-md);
+}
+.pdf-page .ui-number-group {
+  height: var(--ctl-sm);
+}
+.pdf-page .ui-number-input {
+  width: 3.5em;
+  text-align: right;
+}
+/* The zoom's level: as wide as its longest name needs. */
+.picker-button.pdf-zoom {
+  min-width: 0;
+  height: var(--ctl-sm);
+}
+.pdf-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+.pdf-scroll {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  outline: none;
+}
+.pdf-scroll.pdf-next {
+  visibility: hidden;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.pdf-note {
+  position: absolute;
+  inset: 0 0 auto;
+  text-align: center;
+}

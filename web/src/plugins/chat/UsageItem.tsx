@@ -2,13 +2,17 @@
 // its session cost so far and the share of the context window in use, as the
 // chat states them (source.ts). Rate-limit windows live in the AI Usage
 // plugin's own status bar item instead. Nothing shows while the focused pane
-// is no chat or its chat told neither.
+// is no chat or its chat told neither. Its hover card (the kit's) says the
+// same in full; with the AI Usage plugin on, a click and the card's Pin as
+// Panel show its panel, else a click pins the card.
+import { showPanel } from '../../panelPanes';
 import { togglePanel } from '../../components/RightBar';
-import { contextPercent, formatCost } from '../../conversation/format';
+import { contextPercent, formatCost, formatTokens } from '../../conversation/format';
 import { locale, t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
+import { HoverCard } from '../../ui';
 import { usePluginOn } from '../registry';
 import { agentName, kindIcon } from './ops';
 import { liveKey, useChats } from './state';
@@ -41,32 +45,53 @@ export function ChatUsageItem() {
   const agent = agentName(focused.kind);
   const Icon = focused.kind ? kindIcon(focused.kind) : undefined;
   const label = t('chat.usage.label', { agent, usage: parts.join(', ') });
-  const content = (
-    <>
-      {Icon && <Icon />}
-      {parts.map((p, i) => (
-        <span key={i} data-usage-part="">
-          {p}
+  const context =
+    pct === undefined
+      ? undefined
+      : usage.size > 0
+        ? t('chat.usage.contextOf', { used: formatTokens(usage.used), size: formatTokens(usage.size), pct: Math.round(pct) })
+        : t('chat.usage.context', { pct: Math.round(pct) });
+  return (
+    <HoverCard
+      label={t('chat.usage.title')}
+      title={
+        <span className="chat-usage-title">
+          {Icon && <Icon />}
+          <span className="ellipsis">{agent}</span>
         </span>
-      ))}
-    </>
-  );
-  if (usageOn) {
-    return (
+      }
+      placement="top end"
+      onPinAsPanel={usageOn ? () => showPanel('usage') : undefined}
+      content={
+        <dl className="chat-usage-facts" data-chat-usage-card="">
+          {cost !== undefined && (
+            <>
+              <dt>{t('chat.usage.cost')}</dt>
+              <dd>{cost}</dd>
+            </>
+          )}
+          {context !== undefined && (
+            <>
+              <dt>{t('chat.usage.contextWindow')}</dt>
+              <dd>{context}</dd>
+            </>
+          )}
+        </dl>
+      }
+    >
       <button
         type="button"
         className="status-command chat-usage-item"
         aria-label={label}
-        title={label}
-        onClick={() => togglePanel('usage')}
+        onClick={usageOn ? () => togglePanel('usage') : undefined}
       >
-        {content}
+        {Icon && <Icon />}
+        {parts.map((p, i) => (
+          <span key={i} data-usage-part="">
+            {p}
+          </span>
+        ))}
       </button>
-    );
-  }
-  return (
-    <span className="chat-usage-item" role="status" aria-label={label} title={label}>
-      {content}
-    </span>
+    </HoverCard>
   );
 }

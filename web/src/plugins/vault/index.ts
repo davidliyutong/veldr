@@ -5,10 +5,13 @@
 // openVaultExport() and openVaultImport() open them from anywhere.
 import { KeyRound } from 'lucide-react';
 import type { PluginDef } from '../api';
+import { WorkspaceEnvService } from '../platform';
 import { VaultPanel } from './VaultPanel';
 import { VaultApprovals } from './Approvals';
 import { VaultDialogs } from './Transfer';
 import { VaultSettingsExtra } from './SettingsExtra';
+import { VaultWorkspaceSection } from './WorkspaceSection';
+import { vaultWorkspaceIndicator, workspaceEnvApi } from './workspaceEnv';
 import { vaultMessage } from './api';
 
 export { openVaultExport, openVaultImport } from './dialogs';
@@ -18,12 +21,17 @@ export const vaultPlugin: PluginDef = {
   title: 'plugins.vault.title',
   description: 'plugins.vault.description',
   icon: KeyRound,
-  activationEvents: ['onStartupFinished'],
+  activationEvents: ['onStartupFinished', 'onService:vault.workspaceEnv'],
+  activate(ctx) {
+    ctx.services.provide(WorkspaceEnvService, workspaceEnvApi);
+  },
   panels: [{ id: 'vault', title: 'plugins.vault.title', icon: KeyRound, component: VaultPanel, command: 'view.panel.vault' }],
   overlays: [
     { id: 'vault.approvals', component: VaultApprovals },
     { id: 'vault.dialogs', component: VaultDialogs },
   ],
+  workspaceDialogSections: [{ id: 'vault.presets', component: VaultWorkspaceSection }],
+  workspaceIndicator: vaultWorkspaceIndicator,
   settings: { section: 'vault', extra: VaultSettingsExtra },
   onMessage: vaultMessage,
 };

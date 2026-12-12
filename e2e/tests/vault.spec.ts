@@ -22,6 +22,14 @@ test('the vault is created, keeps a variable without showing its value, locks an
   await dialog.getByRole('button', { name: 'Save' }).click();
   await expect(dialog).toHaveCount(0);
   await expect(panel).toContainText('E2E_TOKEN');
+  // The tabs are named in the header; Select All is only the selection bar's.
+  await expect(panel.getByRole('tab', { name: /^Variables/ })).toHaveAttribute('aria-selected', 'true');
+  await expect(panel.getByRole('tab', { name: 'Access log' })).toBeVisible();
+  await expect(panel.getByRole('checkbox')).toHaveCount(0);
+  await panel.getByRole('button', { name: 'Select', exact: true }).click();
+  await expect(panel.getByRole('checkbox', { name: 'Select all' })).toBeVisible();
+  await panel.getByRole('button', { name: 'Done' }).click();
+  await expect(panel.getByRole('checkbox')).toHaveCount(0);
 
   // The API lists it, never its value.
   const state = await instance.api<VaultState>('GET', '/api/p/vault');

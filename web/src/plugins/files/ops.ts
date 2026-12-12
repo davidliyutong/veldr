@@ -3,12 +3,19 @@
 // Look, the editor pane, VS Code, a terminal), the clipboard, downloads and
 // uploads, and the context menu that offers them. Nothing that changes
 // files is offered when view only.
+//
+// Rows dropped or pasted on a folder of their own machine move (or copy,
+// with Alt or after a copy); another machine's are copied over through
+// the page (copyAcross), an upload of the status bar's transfers each, never
+// moved: the source stays where it was (docs/features/28-file-explorer.md).
 
 import {
-  Code as CodeIcon,
+  Check,
+  ChevronsDownUp,
   Copy,
   CopyPlus,
   Download,
+  EyeOff,
   FileDiff,
   FilePlus,
   FolderOpen,
@@ -16,19 +23,20 @@ import {
   FolderTree,
   FolderUp,
   Info,
+  LocateFixed,
   Pencil,
+  RefreshCw,
   Search,
   SquareTerminal,
   Trash2,
   Upload,
 } from 'lucide-react';
-import { showPanel } from '../../panelPanes';
 import { createElement } from 'react';
-import { create as createStore } from 'zustand';
-import { actions, current } from '../../actions';
+import { actions, current, paneDirectory } from '../../actions';
+import { panelScopeKey } from '../../state/panelScope';
 import { confirmDialog } from '../../dialog';
 import { confirmOrStopAsking } from '../../askAgain';
-import { canDownload, startDownload, useDownloads } from '../../download';
+import { canDownload, startDownload } from '../../download';
 import { droppedItems, filesAreOn } from '../../drop';
 import { t } from '../../i18n';
 import { isMac, keyLabel } from '../../keys';
@@ -40,20 +48,36 @@ import { useStore, type ToastKind } from '../../state/store';
 import { useTransfers } from '../../transfers';
 import type { MenuEntry } from '../../contextMenu';
 import { copyWithFeedback, undoToast } from '../../ui';
-import { COMPARE_VIEW, EDITOR_VIEW, FILES_PLUGIN } from './view';
+import { COMPARE_VIEW, EDITOR_VIEW, FILES_PANEL, FILES_PLUGIN } from './view';
 import { compareEntries } from './compare';
 import { ConflictError, errorText, filesApi, FilesError, type Result } from './api';
 import { decorationsOf } from './decorations';
-import { followFile, recheckGone, useFileGone } from './gone';
+import { recheckGone } from './gone';
 import { noteMoved } from './moved';
 import { showProperties } from './properties';
 import { quickDiff } from './quickDiff';
-import { isPluginOn } from '../registry';
+import { isPluginOn, PANEL_VIEW, pluginMenuEntries } from '../registry';
+import { pathRef } from '../../objects';
+import { commandItem, commandsFor } from '../../commandItem';
+import { APP_SLUG } from '../../brand';
+import { machineName, placeName, remoteEntries } from '../../objectDrops';
+import { disabledReasonText } from '../../ui/disabled';
+import type { DropVerdict } from '../../ui/DropTarget';
+import { clearCut, objectClipboardData, pathRefs, writeClipboard, type DragOffer, type PathRefs } from '../../ui/objectTransfer';
 import { hasSqliteExtension } from '../../lib/sqliteSniff';
-import { DatabasesService, FileExplorerService, resolveService, SearchService, serviceRegistry, type FileExplorerApi } from '../platform';
-import { paneDirectory } from '../../actions';
+import { DatabasesService, resolveService, SearchService, serviceRegistry, type FileExplorerApi, type FileMenuOptions } from '../platform';
 import { recentSpots } from '../../paneHistory';
 import { settingValue } from '../../settings';
+import {
+  attachExplorerOps,
+  loadRevealable,
+  openEditor,
+  openFiles,
+  openFolder,
+  revealInSystem,
+  useRevealable,
+  type ExplorerOpHooks,
+} from './opener';
 import {
   chooseFiles,
   clipboardLocalPaths,
@@ -64,11 +88,15 @@ import {
   readEntries,
   uploadInto,
   askConflicts,
+  MAX_PICKED,
   type Conflict,
 } from './upload';
 import { shortPath } from '../../lib/machine';
 import {
+  activeTree,
+  allTrees,
   baseName,
+  inTree,
   join,
   parentOf,
   relativePath,
@@ -79,13 +107,16 @@ import {
   setEdit,
   setExpanded,
   setFollow,
+  setHidden,
   showRoot,
+  SIDEBAR_TREE,
   topmost,
-  useTree,
+  treeOf,
+  treeState,
   within,
   collapseAll,
-  loadDir,
   refresh,
+  type Tree,
 } from './tree';
 
 const toast = (msg: string, kind: ToastKind = 'error') => useStore.getState().toast(msg, undefined, undefined, kind);
@@ -101,6 +132,89 @@ export const treeKeys = {
   remove: () => keyLabel(isMac ? 'cmd+shift+backspace' : 'shift+delete'),
 };
 const viewOnly = () => useStore.getState().viewOnly;
+
+/** The explorers' own marker of what they copied or cut, on the system
+ * clipboard beside the rows' references, so a file of the computer copied
+ * before does not shadow it on paste. */
+export const CLIP_TYPE = `application/x-${APP_SLUG}-clipboard`;
+
+/** Cuts or copies rows of machine m: into the explorers' clipboard (cut rows
+ * dimmed until pasted), and the system's: their references and paths, so a
+ * terminal or a chat pastes them as their drop does, and any other field
+ * their paths. Written into data (a copy event's), else from a key or a
+ * menu item. */
+export function clip(m: string, paths: string[], cut: boolean, isDir: (p: string) => boolean, data?: DataTransfer | null) {
+  setClipboard({ m, paths, cut });
+  clearCut();
+  const content = objectClipboardData(
+    paths.map((p) => pathRef(m, p, isDir(p))),
+    { [CLIP_TYPE]: JSON.stringify({ m, paths, cut }) },
+  );
+  if (!data) return void writeClipboard(content);
+  for (const [type, value] of Object.entries(content)) data.setData(type, value);
+}
+
+/** What releasing a drag on folder dir of machine m does (its line), or why
+ * it does nothing: the rows of its machine move (copy with Alt), another
+ * machine's are copied over, the computer's files uploaded. */
+export function explorerDropVerdict(m: string, dir: string, offer: DragOffer): DropVerdict {
+  if (viewOnly()) return { refuse: disabledReasonText('viewOnly') };
+  const where = shortPath(dir, useStore.getState().machines[m]?.info?.home) || dir;
+  if (!offer.refs && !offer.kinds.size) return t(filesAreOn(m) ? 'files.drop.copyInto' : 'files.drop.uploadInto', { dir: where });
+  // From another window: its machine is known at the drop.
+  if (!offer.refs) return t('files.drop.into', { dir: where });
+  const p = pathRefs(offer.refs);
+  if (!p) return { refuse: t('drop.severalMachines') };
+  if (p.m !== m) return { text: t('files.drop.copyTo', { place: placeName(m, dir) }), effect: 'copy' };
+  if (offer.alt) return { text: t('files.drop.copyInto', { dir: where }), effect: 'copy' };
+  if (!p.paths.some((x) => parentOf(x) !== dir && !within(dir, x))) return { refuse: t('files.drop.already') };
+  return { text: t('files.drop.moveInto', { dir: where }), effect: 'move' };
+}
+
+/** Copies paths of machine from into dir of machine m, folders with
+ * everything in them (links to folders inside are not followed), through
+ * the page: each top path is one upload of the status bar's transfers, read from
+ * its machine while it is sent; names taken in dir are asked about as an
+ * upload's are. The source stays: a copy between machines is never a move,
+ * which would delete what a failure halfway leaves only there. */
+export async function copyAcross(from: string, paths: string[], m: string, dir: string) {
+  const tree = activeTree();
+  paths = topmost(paths);
+  if (!paths.length) return;
+  const dirs = new Set<string>();
+  try {
+    for (let i = 0; i < paths.length; i += 200) {
+      const chunk = paths.slice(i, i + 200);
+      (await filesApi.stat(from, chunk)).forEach((e, k) => e.is_dir && dirs.add(chunk[k]));
+    }
+  } catch (e) {
+    return toast(errorText(e));
+  }
+  let listed: Awaited<ReturnType<typeof remoteEntries>>;
+  try {
+    listed = await busy(
+      () => t('files.copyAcross.listing', { n: paths.length, machine: machineName(from) }),
+      () => remoteEntries(from, paths, dirs, MAX_PICKED),
+    );
+  } catch (e) {
+    return toast(errorText(e));
+  }
+  const { picked, unreadable } = listed;
+  if (unreadable) toast(t('drop.unreadable', { n: unreadable, machine: machineName(from) }), picked.length ? 'info' : 'error');
+  if (!picked.length) return;
+  inTree(tree, () => {
+    if (dir !== treeState().root) setExpanded(dir, true);
+  });
+  await inTree(tree, () => uploadInto(m, dir, picked, { from }));
+}
+
+/** Files and folders cut elsewhere (a folder's preview, another window)
+ * pasted on dir of machine m: moved there when of its machine, as a cut
+ * of the explorer's own is; copied over from another machine. */
+export async function pasteObjects(p: PathRefs, m: string, dir: string) {
+  if (p.m === m) await moveInto(m, p.paths, dir);
+  else await copyAcross(p.m, p.paths, m, dir);
+}
 
 /** What the paths of a change that failed say: how many, the first one
  * and why it failed, in the explorer's words. */
@@ -173,37 +287,7 @@ export function badName(name: string): string | undefined {
 
 // ---- opening ----
 
-/** Opens a file in the editor, as VS Code does, in a tab of the workspace
- * as terminals open: a preview (a single click) shows it in the
- * workspace's preview editor, which the next preview replaces unless it
- * has unsaved changes; otherwise (a double click, Enter) it stays open. An
- * editor that shows the file already is shown, and kept (no longer a
- * preview) unless this is a preview too. With side, the editor opens
- * split beside the focused pane instead (Open to the Side), unless that
- * pane's tab shows the file already. Media files show in the same editor,
- * as Quick Look shows them. With line (1-based), col and optional endLine /
- * endCol, the editor shows that place with the cursor/selection there. */
-export function openEditor(
-  m: string,
-  path: string,
-  o: {
-    preview?: boolean;
-    side?: boolean;
-    line?: number;
-    col?: number;
-    endLine?: number;
-    endCol?: number;
-    from?: string;
-    focus?: boolean;
-  } = {},
-) {
-  return actions.openEditor(m, path, o);
-}
-
-/** Opens files in editors to keep, one after the other (a selection's). */
-export async function openFiles(m: string, paths: readonly string[]) {
-  for (const p of paths) await openEditor(m, p);
-}
+export { loadRevealable, openEditor, openFiles, openFolder, revealInSystem, useRevealable };
 
 /** Open to the Side: the file in an editor to keep, split beside the
  * focused pane, as VS Code's; an editor of that tab that shows it already
@@ -220,7 +304,7 @@ export function keepEditor(m: string, pane: string) {
 /** Opens a file in the editor (preview, else to keep); a directory is
  * expanded or collapsed. */
 export function openPath(m: string, path: string, dir: boolean, preview = false) {
-  if (dir) return setExpanded(path, !useTree.getState().expanded[path]);
+  if (dir) return setExpanded(path, !treeState().expanded[path]);
   return openEditor(m, path, { preview });
 }
 
@@ -248,20 +332,49 @@ export async function openTerminal(m: string, dir: string) {
   }
 }
 
-/** Reveal in Explorer: shows the explorer's panel (its pane in the tab
- * shown, else the sidebar's) with path in the tree,
- * its folders expanded, it selected and scrolled to; outside the root,
- * the tree stops following panes and shows its folder. Nothing while the
- * explorer is off. */
-export function revealInExplorer(m: string, path: string) {
-  if (!isPluginOn('files')) return;
-  const s = useTree.getState();
-  showPanel('files');
-  if (s.m !== m || !s.root || !within(path, s.root) || path === s.root) {
-    setFollow(false);
-    showRoot(m, parentOf(path));
+/** The explorer that shows machine m's paths when asked from elsewhere
+ * (Reveal in Explorer, an editor's Rename), shown: one in a pane of the
+ * tab shown that shows m, else one there that is not pinned to another
+ * machine, else the sidebar's (or the dock's, where it is placed). */
+export function showExplorer(m: string): Tree {
+  const c = current();
+  const panes = c?.tab
+    ? L.leavesOf(c.tab.root)
+        .filter(
+          (l): l is L.PluginLeaf =>
+            L.isPluginLeaf(l) && l.view.plugin === FILES_PLUGIN && l.view.kind === PANEL_VIEW && l.view.panel === FILES_PANEL,
+        )
+        .map((l) => L.paneKey(l)!)
+    : [];
+  const scopes = useStore.getState().panelScopes;
+  // An explorer of the tab shown acts on its pin, else on that tab's machine.
+  const pane =
+    panes.find((p) => allTrees().some((tr) => tr.id === p && tr.store.getState().m === m)) ??
+    panes.find((p) => (scopes[panelScopeKey(FILES_PANEL, p)]?.m ?? c?.m) === m);
+  if (c && pane) {
+    actions.focusPane(c.m, pane);
+    return treeOf(pane);
   }
-  revealVisiblePath(path);
+  useStore.getState().setPanel(FILES_PANEL);
+  return treeOf(SIDEBAR_TREE);
+}
+
+/** Reveal in Explorer: shows the explorer (showExplorer) with path in the
+ * tree, its folders expanded, it selected and scrolled to; outside the
+ * root, the tree stops following panes and shows its folder. Nothing while
+ * the explorer is off. Returns the explorer's tree. */
+export function revealInExplorer(m: string, path: string): Tree | undefined {
+  if (!isPluginOn('files')) return undefined;
+  const tree = showExplorer(m);
+  inTree(tree, () => {
+    const s = treeState();
+    if (s.m !== m || !s.root || !within(path, s.root) || path === s.root) {
+      setFollow(false);
+      showRoot(m, parentOf(path));
+    }
+    revealVisiblePath(path);
+  });
+  return tree;
 }
 
 /** Show in Explorer of the editor pane. */
@@ -271,49 +384,25 @@ export const reveal = revealInExplorer;
  * and reloading it if already shown as the root). */
 export function openFolderInExplorer(m: string, dir: string) {
   if (!isPluginOn('files')) return;
-  const s = useTree.getState();
-  showPanel('files');
-  setFollow(false);
-  if (s.m === m && s.root === dir) reloadDirs([dir]);
-  else showRoot(m, dir);
+  inTree(showExplorer(m), () => {
+    const s = treeState();
+    setFollow(false);
+    if (s.m === m && s.root === dir) void reloadDirs([dir]);
+    else showRoot(m, dir);
+  });
 }
 
-/** A link to path (PluginDef.openFolder): when the machine says it is a
- * folder, the explorer reveals it and expands it, and this resolves true;
- * a file, a path not there or a stat that fails resolves false, for the
- * caller to open it as a file (whose pane then says what went wrong). */
-export async function openFolder(m: string, path: string): Promise<boolean> {
-  if (!isPluginOn('files')) return false;
-  let entry;
-  try {
-    [entry] = await filesApi.stat(m, [path]);
-  } catch {
-    return false;
-  }
-  if (!entry?.exists || !entry.is_dir || entry.error) return false;
-  revealInExplorer(m, entry.path);
-  setExpanded(entry.path, true);
-  return true;
-}
+export const explorerOpHooks: ExplorerOpHooks = {
+  revealInExplorer: (m, path) => void revealInExplorer(m, path),
+  openFolderInExplorer,
+  revealAndExpand: (m, path) => {
+    const tree = revealInExplorer(m, path);
+    if (tree) inTree(tree, () => setExpanded(path, true));
+  },
+  openFileMenu,
+};
 
-/** Whether Reveal in Finder is offered for each machine's paths here, as
- * the hub said: only for its own machine, to a page on its computer
- * (backend/features/files revealable). Unknown until asked (loadRevealable). */
-export const useRevealable = createStore<Record<string, boolean>>(() => ({}));
-const askingRevealable = new Set<string>();
-
-/** Asks the hub, once per page, whether machine m's paths can be shown in
- * the system's file manager; another machine than the hub's own cannot. */
-export function loadRevealable(m: string | undefined) {
-  if (!m || m in useRevealable.getState() || askingRevealable.has(m)) return;
-  if (useStore.getState().machines[m]?.kind !== 'local') return useRevealable.setState({ [m]: false });
-  askingRevealable.add(m);
-  filesApi
-    .revealAvailable(m)
-    .then((ok) => useRevealable.setState({ [m]: ok }))
-    .catch(() => {})
-    .finally(() => askingRevealable.delete(m));
-}
+attachExplorerOps(explorerOpHooks);
 
 /** Reveal in Finder (Reveal in File Manager elsewhere) for path, when the
  * hub offers it for m: the system's file manager of the hub's computer
@@ -331,14 +420,6 @@ export function revealEntries(m: string, path: string): MenuEntry[] {
   ];
 }
 
-export async function revealInSystem(m: string, path: string) {
-  try {
-    await filesApi.reveal(m, path);
-  } catch (e) {
-    toast(errorText(e));
-  }
-}
-
 // ---- changes ----
 
 /** Creates a file or folder named name in dir; a file opens in the editor. */
@@ -346,10 +427,11 @@ export async function create(m: string, dir: string, name: string, kind: 'file' 
   const bad = badName(name);
   if (bad) return toast(bad);
   const path = join(dir, name);
+  const tree = activeTree();
   const r = await attempt(m, () => (kind === 'folder' ? filesApi.mkdir(m, path) : filesApi.create(m, path)));
   if (!r) return;
-  await loadDir(dir);
-  select(path);
+  await reloadDirs([dir], m);
+  inTree(tree, () => select(path));
   if (kind === 'file') void openEditor(m, path);
 }
 
@@ -422,18 +504,19 @@ export async function rename(m: string, path: string, name: string) {
   const bad = badName(name);
   if (bad) return toast(bad);
   const to = join(parentOf(path), name);
+  const tree = activeTree();
   if (!(await attempt(m, () => filesApi.rename(m, path, to)))) return;
   followMove(m, [[path, to]]);
   void recheckGone().catch(() => {});
-  await loadDir(parentOf(path));
-  select(to);
+  await reloadDirs([parentOf(path)], m);
+  inTree(tree, () => select(to));
   undoToast(t('files.renamed', { from: baseName(path), to: name }), () =>
     undoing(async () => {
       await filesApi.rename(m, to, path);
       followMove(m, [[to, path]]);
       void recheckGone().catch(() => {});
-      await loadDir(parentOf(path));
-      select(path);
+      await reloadDirs([parentOf(path)], m);
+      inTree(tree, () => select(path));
     }),
   );
 }
@@ -444,6 +527,7 @@ export async function rename(m: string, path: string, name: string) {
 export async function trash(m: string, paths: string[]) {
   paths = topmost(paths);
   if (!paths.length) return;
+  const tree = activeTree();
   if (settingValue('files.confirmTrash') === true) {
     const what = paths.length === 1 ? baseName(paths[0]) : t('files.items', { n: paths.length });
     const ok = await confirmOrStopAsking({
@@ -467,14 +551,14 @@ export async function trash(m: string, paths: string[]) {
     return toast(errorText(e));
   }
   const failed = Object.entries(r.failed ?? {});
-  reloadDirs(paths.map(parentOf));
+  void reloadDirs(paths.map(parentOf), m);
   void recheckGone().catch(() => {});
   // Where each path went: the machine answers the trash's paths in order.
   const gone = paths.filter((p) => !r.failed?.[p]);
   const trashed = (r.paths ?? []).length === gone.length ? gone.map((p, i) => [p, r.paths![i]] as const) : [];
   if (trashed.length) {
     const what = trashed.length === 1 ? baseName(trashed[0][0]) : t('files.items', { n: trashed.length });
-    undoToast(t('files.trashed', { what }), () => untrash(m, trashed));
+    undoToast(t('files.trashed', { what }), () => untrash(m, trashed, tree));
   }
   const noTrash = failed.filter(([, c]) => c === 'trash_unavailable').map(([p]) => p);
   if (noTrash.length) return remove(m, noTrash, t('files.confirm.noTrash'));
@@ -484,7 +568,7 @@ export async function trash(m: string, paths: string[]) {
 /** Undo of Move to Trash: each path back from the trash where it was
  * (from → in the trash). A node of an earlier release has no untrash: the
  * path is moved back as a rename, its trash's record staying. */
-async function untrash(m: string, trashed: ReadonlyArray<readonly [string, string]>) {
+async function untrash(m: string, trashed: ReadonlyArray<readonly [string, string]>, tree = activeTree()) {
   let r: Result;
   try {
     r = await filesApi.untrash(
@@ -503,10 +587,13 @@ async function untrash(m: string, trashed: ReadonlyArray<readonly [string, strin
       }
     }
   }
-  reloadDirs(trashed.map(([from]) => parentOf(from)));
+  void reloadDirs(
+    trashed.map(([from]) => parentOf(from)),
+    m,
+  );
   void recheckGone().catch(() => {});
   const back = trashed.filter(([, inTrash]) => !r.failed?.[inTrash]);
-  if (back.length === 1) select(back[0][0]);
+  if (back.length === 1) inTree(tree, () => select(back[0][0]));
   const failed = Object.entries(r.failed ?? {});
   if (failed.length) throw new Error(failedText(failed));
 }
@@ -530,7 +617,7 @@ export async function remove(m: string, paths: string[], why?: string) {
       { cancellable: true },
     ),
   );
-  reloadDirs(paths.map(parentOf));
+  void reloadDirs(paths.map(parentOf), m);
   void recheckGone().catch(() => {});
 }
 
@@ -664,6 +751,7 @@ async function clearPlaces(
  * "name copy") or skipped; cancelled, nothing goes. What it did, undefined
  * when it failed or was cancelled. */
 async function placeInto(m: string, paths: string[], dir: string, copy: boolean): Promise<Result | undefined> {
+  const tree = activeTree();
   const placing = await askPlacing(m, paths, dir, copy);
   if (!placing) return undefined;
   const { plain, beside, replaced } = placing;
@@ -708,10 +796,10 @@ async function placeInto(m: string, paths: string[], dir: string, copy: boolean)
       { cancellable: true },
     ),
   );
-  reloadDirs([dir, ...(copy ? [] : sources.map(parentOf))]);
+  void reloadDirs([dir, ...(copy ? [] : sources.map(parentOf))], m);
   void recheckGone().catch(() => {});
   if (!copy) followMove(m, moved);
-  if (r?.paths?.length) select(r.paths[r.paths.length - 1]);
+  if (r?.paths?.length) inTree(tree, () => select(r.paths![r.paths!.length - 1]));
   const where = baseName(dir) || dir;
   // A copy that replaced something is undone whole: its copies go into
   // the trash, what they replaced comes back.
@@ -719,18 +807,18 @@ async function placeInto(m: string, paths: string[], dir: string, copy: boolean)
   const placed = copy ? copies.length : moved.length;
   if (!placed) {
     // Nothing took the places cleared: Undo puts back what is in the trash.
-    if (trashed.length) undoToast(t('files.trashed', { what: whatOf(trashed.map(([p]) => p)) }), () => untrash(m, trashed));
+    if (trashed.length) undoToast(t('files.trashed', { what: whatOf(trashed.map(([p]) => p)) }), () => untrash(m, trashed, tree));
   } else if (copy) {
     if (!trashed.length) return r;
     undoToast(t('files.copiedReplacing', { what: whatOf(sources), dir: where }), async () => {
       await undoing(() => filesApi.trash(m, copies));
-      await untrash(m, trashed);
+      await untrash(m, trashed, tree);
     });
   } else {
     const what = whatOf(moved.map(([p]) => p));
     undoToast(t(trashed.length ? 'files.movedReplacing' : 'files.moved', { what, dir: where }), async () => {
       await moveBack(m, moved);
-      if (trashed.length) await untrash(m, trashed);
+      if (trashed.length) await untrash(m, trashed, tree);
     });
   }
   return r;
@@ -759,7 +847,7 @@ async function moveBack(m: string, moved: ReadonlyArray<readonly [string, string
     }
   }
   followMove(m, back);
-  reloadDirs([...new Set(moved.flatMap(([from, to]) => [parentOf(from), parentOf(to)]))]);
+  void reloadDirs([...new Set(moved.flatMap(([from, to]) => [parentOf(from), parentOf(to)]))], m);
   void recheckGone().catch(() => {});
   if (failure) throw new Error(errorText(failure));
 }
@@ -773,14 +861,21 @@ export async function copyInto(m: string, paths: string[], dir: string) {
 }
 
 /** Pastes the clipboard's paths into dir: moved after a cut, copied
- * otherwise. A cut leaves the clipboard once moved: what failed to move
- * stays in it, and all of it when the move failed. */
+ * otherwise; another machine's are copied over (copyAcross). A cut leaves
+ * the clipboard once moved: what failed to move stays in it, and all of it
+ * when the move failed. */
 export async function paste(m: string, dir: string) {
-  const c = useTree.getState().clipboard;
-  if (!c || c.m !== m) return;
+  const c = treeState().clipboard;
+  if (!c) return;
+  if (c.m !== m) {
+    await copyAcross(c.m, c.paths, m, dir);
+    if (c.cut && treeState().clipboard === c) setClipboard(undefined);
+    return;
+  }
   if (!c.cut) return copyInto(m, c.paths, dir);
+  const tree = activeTree();
   const r = await moveInto(m, c.paths, dir);
-  if (!r || useTree.getState().clipboard !== c) return;
+  if (!r || tree.store.getState().clipboard !== c) return;
   const failed = c.paths.filter((p) => r.failed?.[p]);
   setClipboard(failed.length ? { ...c, paths: failed } : undefined);
 }
@@ -803,12 +898,15 @@ export async function dropFiles(m: string, dir: string, items: DataTransferItemL
 }
 
 async function uploadRoots(m: string, dir: string, roots: Array<FileSystemEntry | File>) {
+  const tree = activeTree();
   try {
     const { picked, unreadable } = await readEntries(roots);
     if (unreadable) toast(t('files.paste.unreadable', { n: unreadable }), picked.length ? 'info' : 'error');
     if (!picked.length) return;
-    if (dir !== useTree.getState().root) setExpanded(dir, true);
-    await uploadInto(m, dir, picked);
+    inTree(tree, () => {
+      if (dir !== treeState().root) setExpanded(dir, true);
+    });
+    await inTree(tree, () => uploadInto(m, dir, picked));
   } catch (e) {
     toast(errorText(e));
   }
@@ -823,7 +921,7 @@ export async function pasteFiles(m: string, dir: string, data: Pick<DataTransfer
   if (filesAreOn(m)) {
     const { paths, fallback } = clipboardLocalPaths(data);
     if (paths.length) {
-      if (dir !== useTree.getState().root) setExpanded(dir, true);
+      if (dir !== treeState().root) setExpanded(dir, true);
       await copyInto(m, paths, dir);
     }
     if (fallback.length) await uploadRoots(m, dir, fallback);
@@ -844,9 +942,10 @@ export async function uploadChosen(m: string, dir: string, folder: boolean) {
   await uploadInto(m, dir, pickedFiles(files));
 }
 
-/** Opens the uploads or the downloads panel of the status bar. */
-export function showTransfers(which: 'uploads' | 'downloads') {
-  (which === 'uploads' ? useTransfers : useDownloads).getState().setPanel(true);
+/** Opens the status bar's transfers (the uploads' request to show, which
+ * the transfers plugin takes). */
+export function showTransfers() {
+  useTransfers.getState().setPanel(true);
 }
 
 /** Copies text, and says that it did or why it could not. */
@@ -859,20 +958,7 @@ export async function copyText(text: string) {
 /** The directory new entries and pastes go into for a target row. */
 export const dirOf = (path: string, dir: boolean) => (dir ? path : parentOf(path));
 
-/** How fileMenuEntries treats paths. */
-export interface FileMenuOptions {
-  /** Whether a path is a folder: Open and Open Preview leave folders out,
-   * Open in VS Code opens a folder as one, Open in Terminal starts in it
-   * (a file's folder otherwise). Every path is a file by default. */
-  isDir?(p: string): boolean;
-  /** What Copy Relative Path is relative to: the explorer's root by
-   * default. */
-  root?: string;
-  /** Where the keyboard goes back to after Open Preview (the list). */
-  el?: HTMLElement | null;
-  /** Leave out Reveal in Explorer (the explorer's own menu). */
-  reveal?: boolean;
-}
+export type { FileMenuOptions };
 
 /** The entries that open paths: Open (the files among them, several at
  * once), Open to the Side, Open Preview (one file), Open in Database Viewer
@@ -885,7 +971,7 @@ function openEntries(m: string, paths: readonly string[], o: FileMenuOptions): M
   const one = paths.length === 1 ? paths[0] : undefined;
   const out: MenuEntry[] = [];
   if (files.length) {
-    out.push({ label: t('files.open'), hint: treeKeys.open(), run: () => void openFiles(m, files) });
+    if (!o.omitOpen) out.push({ label: t('files.open'), hint: treeKeys.open(), run: () => void openFiles(m, files) });
     out.push({
       label: t('files.openToSide'),
       run: () => void files.reduce((p, f) => p.then(() => openToSide(m, f)), Promise.resolve<unknown>(undefined)),
@@ -902,8 +988,12 @@ function openEntries(m: string, paths: readonly string[], o: FileMenuOptions): M
       },
     });
   }
-  if (one && isPluginOn('vscode'))
-    out.push({ label: t('files.openInCode'), run: () => void (isDir(one) ? actions.openCode(m, one) : actions.openInCode(m, one)) });
+  if (one) out.push(...pluginMenuEntries(pathRef(m, one, isDir(one)), { includeMedia: true }));
+  // Several: the commands that act on them all (Hand to Agent, Add to Basket).
+  else if (paths.length > 1) {
+    const refs = paths.map((p) => pathRef(m, p, isDir(p)));
+    out.push(...commandsFor(refs).map((id) => commandItem(id, refs)));
+  }
   if (one) out.push({ label: t('files.openInTerminal'), run: () => void openTerminal(m, dirOf(one, isDir(one))) });
   return out;
 }
@@ -911,7 +1001,7 @@ function openEntries(m: string, paths: readonly string[], o: FileMenuOptions): M
 /** Copy Path, Copy Relative Path and Download (a zip for folders and
  * several paths; not for the desktop app's own machine). */
 function pathEntries(m: string, paths: readonly string[], o: FileMenuOptions): MenuEntry[] {
-  const root = o.root ?? useTree.getState().root;
+  const root = o.root ?? treeState().root;
   const out: MenuEntry[] = [
     { label: t('files.copyPath'), run: () => void copyText(paths.join('\n')) },
     { label: t('files.copyRelativePath'), run: () => void copyText(paths.map((p) => relativePath(root, p)).join('\n')) },
@@ -940,8 +1030,11 @@ export function fileMenuEntries(m: string, paths: readonly string[], o: FileMenu
  * deepest of the explorer's root and m's workspace folders that holds it;
  * none when no such folder does. */
 export function relativeRoot(m: string, path: string): string | undefined {
-  const s = useTree.getState();
-  const roots = [...(s.m === m && s.root ? [s.root] : []), ...(terms.layout(m)?.workspaces ?? []).map((w) => w.cwd)];
+  const explorers = allTrees().flatMap((tr) => {
+    const s = tr.store.getState();
+    return s.m === m && s.root ? [s.root] : [];
+  });
+  const roots = [...explorers, ...(terms.layout(m)?.workspaces ?? []).map((w) => w.cwd)];
   return roots.filter((r) => r && r !== path && within(path, r)).sort((a, b) => b.length - a.length)[0];
 }
 
@@ -950,8 +1043,8 @@ export function relativeRoot(m: string, path: string): string | undefined {
  * pane along, followMove). */
 export function renameFromPane(m: string, path: string) {
   if (!isPluginOn('files')) return;
-  revealInExplorer(m, path);
-  setEdit({ kind: 'rename', path });
+  const tree = revealInExplorer(m, path);
+  if (tree) inTree(tree, () => setEdit({ kind: 'rename', path }));
 }
 
 /** The menu of a pane, and of its tab, that shows the file at path (the
@@ -967,8 +1060,7 @@ export function openFileMenu(m: string, path: string): MenuEntry[] {
   if (!path) return [];
   const ro = viewOnly();
   const out: MenuEntry[] = [];
-  if (isPluginOn('vscode') && !ro)
-    out.push({ label: t('files.openInCode'), icon: createElement(CodeIcon), run: () => void actions.openInCode(m, path) });
+  if (!ro) out.push(...pluginMenuEntries({ kind: 'file', m, path }, { includeMedia: true }));
   if (!ro)
     out.push({ label: t('files.openInTerminal'), icon: createElement(SquareTerminal), run: () => void openTerminal(m, parentOf(path)) });
   if (changed(m, path))
@@ -1003,7 +1095,21 @@ function changed(m: string, path: string): boolean {
  * entry goes into the folder of the row pointed at. Properties, last, says
  * what they hold (properties.ts). */
 export function menuFor(m: string, paths: string[], isDir: (p: string) => boolean, el?: HTMLElement | null): MenuEntry[] {
-  const s = useTree.getState();
+  return inTreeMenu(activeTree(), () => treeMenu(m, paths, isDir, el));
+}
+
+/** Entries whose actions run in tree: a menu runs them after its builder
+ * returned, outside the explorer that opened it. */
+function inTreeMenu(tree: Tree, build: () => MenuEntry[]): MenuEntry[] {
+  const bind = (entries: MenuEntry[]): MenuEntry[] =>
+    entries.map((e) =>
+      e === 'sep' ? e : { ...e, ...(e.run ? { run: () => inTree(tree, e.run!) } : {}), ...(e.submenu ? { submenu: bind(e.submenu) } : {}) },
+    );
+  return bind(inTree(tree, build));
+}
+
+function treeMenu(m: string, paths: string[], isDir: (p: string) => boolean, el?: HTMLElement | null): MenuEntry[] {
+  const s = treeState();
   const root = s.root!;
   const ro = viewOnly();
   const target = paths[0];
@@ -1018,7 +1124,7 @@ export function menuFor(m: string, paths: string[], isDir: (p: string) => boolea
   } else {
     // The tree's background: its root.
     out.push({ label: t('files.openInTerminal'), run: () => void openTerminal(m, root) });
-    if (isPluginOn('vscode') && !ro) out.push({ label: t('files.openInCode'), run: () => void actions.openCode(m, root) });
+    if (!ro) out.push(...pluginMenuEntries({ kind: 'dir', m, path: root }, { includeMedia: true }));
     out.push(...revealEntries(m, root));
   }
   // Find in Folder: Project Search over the folder (the row's, else the root).
@@ -1033,11 +1139,13 @@ export function menuFor(m: string, paths: string[], isDir: (p: string) => boolea
     out.push('sep');
   }
   if (target && !ro) {
-    out.push({ label: t('files.cut'), hint: treeKeys.cut(), run: () => setClipboard({ m, paths, cut: true }) });
-    out.push({ label: t('files.copy'), hint: treeKeys.copy(), run: () => setClipboard({ m, paths, cut: false }) });
+    out.push({ label: t('files.cut'), hint: treeKeys.cut(), run: () => clip(m, paths, true, isDir) });
+    out.push({ label: t('files.copy'), hint: treeKeys.copy(), run: () => clip(m, paths, false, isDir) });
   }
-  if (!ro && s.clipboard?.m === m) {
-    out.push({ label: t('files.paste'), hint: treeKeys.paste(), run: () => void paste(m, dir) });
+  if (!ro && s.clipboard) {
+    // Another machine's are copied over.
+    const label = s.clipboard.m === m ? t('files.paste') : t('files.pasteFrom', { machine: machineName(s.clipboard.m) });
+    out.push({ label, hint: treeKeys.paste(), run: () => void paste(m, dir) });
     // A cut not wanted any more: nothing moves (Escape does it too).
     if (s.clipboard.cut) out.push({ label: t('files.cancelCut'), run: () => setClipboard(undefined) });
   }
@@ -1065,17 +1173,39 @@ export function menuFor(m: string, paths: string[], isDir: (p: string) => boolea
     out.push({ label: t('files.deletePermanently'), hint: treeKeys.remove(), danger: true, run: () => void remove(m, paths) });
   }
   if (!target) {
-    out.push({ label: t('files.refresh'), run: refresh });
-    out.push({ label: t('files.collapseAll'), run: collapseAll });
+    out.push(...viewEntries());
     out.push('sep', ...transferEntries());
   }
-  // What the paths (or the root) hold: read-only, so a view-only page has it.
+  // What the paths (or the root) hold: read-only, so a view-only page has
+  // it; anchored on the row the menu is about (else the tree).
   out.push('sep', {
     label: t('files.properties'),
     icon: createElement(Info),
-    run: () => void (target ? showProperties(m, paths, isDir) : showProperties(m, [root], () => true)),
+    run: () =>
+      void (target ? showProperties(m, paths, isDir, rowAnchor(el, target)) : showProperties(m, [root], () => true, el ?? undefined)),
   });
   return out;
+}
+
+/** The row of path in the tree el (drawn while in view), else the tree:
+ * where Properties of the row opens. */
+function rowAnchor(el: HTMLElement | null | undefined, path: string): Element | undefined {
+  return el?.querySelector(`[data-path="${CSS.escape(path)}"]`) ?? el ?? undefined;
+}
+
+/** What the tree shows and how (the panel's view, in its "⋯" and its
+ * empty space's menu, which its header's buttons fold into as it
+ * narrows): Refresh, Collapse Folders, hidden files, following the
+ * focused terminal (checked while on). */
+function viewEntries(): MenuEntry[] {
+  const s = treeState();
+  return [
+    { label: t('files.refresh'), icon: createElement(RefreshCw), run: refresh },
+    { label: t('files.collapseAll'), icon: createElement(ChevronsDownUp), run: collapseAll },
+    'sep',
+    { label: t('files.showHidden'), icon: createElement(s.hidden ? Check : EyeOff), run: () => setHidden(!s.hidden) },
+    { label: t('files.follow'), icon: createElement(s.follow ? Check : LocateFixed), run: () => setFollow(!s.follow) },
+  ];
 }
 
 /** Find in Folder: Project Search shown over dir (its plugin loaded when
@@ -1094,16 +1224,18 @@ function uploadEntries(m: string, dir: string): MenuEntry[] {
   ];
 }
 
-const transferEntries = (): MenuEntry[] => [
-  { label: t('files.showUploads'), run: () => showTransfers('uploads') },
-  { label: t('files.showDownloads'), run: () => showTransfers('downloads') },
-];
+const transferEntries = (): MenuEntry[] => [{ label: t('files.showTransfers'), run: showTransfers }];
 
-/** The panel's menu (its … button): new entries and uploads into the
+/** The panel's menu (its header's "⋯"): new entries and uploads into the
  * selected folder (the selected file's, else the root), the selection's
- * download, Refresh, Collapse Folders and the transfers. */
+ * download, the view (Refresh, Collapse Folders, hidden files, following)
+ * and the transfers. */
 export function panelMenu(m: string, isDir: (p: string) => boolean): MenuEntry[] {
-  const s = useTree.getState();
+  return inTreeMenu(activeTree(), () => panelMenuOf(m, isDir));
+}
+
+function panelMenuOf(m: string, isDir: (p: string) => boolean): MenuEntry[] {
+  const s = treeState();
   const root = s.root!;
   const cur = s.cursor;
   const dir = cur ? dirOf(cur, isDir(cur)) : root;
@@ -1117,8 +1249,7 @@ export function panelMenu(m: string, isDir: (p: string) => boolean): MenuEntry[]
     const paths = [...s.selection];
     out.push({ label: t('files.download'), icon: createElement(Download), run: () => void startDownload(m, paths) }, 'sep');
   }
-  out.push({ label: t('files.refresh'), run: refresh });
-  out.push({ label: t('files.collapseAll'), run: collapseAll });
+  out.push(...viewEntries());
   out.push('sep', ...transferEntries());
   return out;
 }
@@ -1157,14 +1288,6 @@ export function attachFollowedDir(followed: () => string | undefined, recent: ()
 }
 
 export const fileExplorerApi: FileExplorerApi = {
-  openEditor,
-  openFiles,
-  reveal,
-  revealInExplorer,
-  openFolderInExplorer,
-  revealInSystem,
-  loadRevealable,
-  useRevealable,
   fileMenuEntries,
   followedDir: () => followedDirHook(),
   recentDirectory: () => recentDirectoryHook(),
@@ -1174,8 +1297,4 @@ export const fileExplorerApi: FileExplorerApi = {
   errorText,
   isConflictError: (err): err is ConflictError => err instanceof ConflictError,
   isPartialWriteError: (err) => err instanceof FilesError && err.code === 'partial_write',
-  followFile: (m, path, listener, opts) => followFile(m, path, listener, opts),
-  useFileGone,
 };
-
-serviceRegistry.provide(FileExplorerService, fileExplorerApi);

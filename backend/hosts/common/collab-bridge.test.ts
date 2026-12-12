@@ -18,6 +18,7 @@ import { Guard } from '#kernel/http/guard.ts';
 import type { Peer } from '#kernel/http/env.ts';
 import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
+import { waitFor } from '#kernel/testing.ts';
 import { SLUG } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { collabFeature } from '#features/collab/hub.ts';
@@ -153,10 +154,10 @@ describe('a paired desktop browser control channel', () => {
     expect(await read(bridge, 'bv_1')).toMatchObject({ status: 'ok', viewId: 'bv_1', text: 'alice-laptop' });
     expect(app.calls.map((c) => c.method)).toEqual(['browser.read']);
     app.takeover('bv_1');
-    await Bun.sleep(5);
+    await waitFor('takeover event', () => events.length === 1);
     expect(events).toEqual([{ kind: 'user_takeover', viewId: 'bv_1', reason: 'user_input', at: 1 }]);
     app.close();
-    await Bun.sleep(5);
+    await waitFor('bridge disconnect', () => !bridge.isConnected());
     expect(bridge.isConnected()).toBe(false);
     expect(await read(bridge, 'bv_1')).toMatchObject({ status: 'unavailable', code: 'unavailable' });
   });
@@ -190,7 +191,7 @@ describe('a paired desktop browser control channel', () => {
       }),
       desktopPeer('alice', 'dev_a'),
     );
-    for (let i = 0; i < 100 && service().approvals.list({ pendingOnly: true }).length === 0; i++) await Bun.sleep(5);
+    await waitFor('pending approval', () => service().approvals.list({ pendingOnly: true }).length > 0);
     expect(app.calls).toEqual([]);
     // The user of the browser the action drives decides it: not another
     // user's paired desktop, nor a phone.
@@ -235,7 +236,7 @@ describe('a paired desktop browser control channel', () => {
     expect(await read(bridge, 'bv')).toMatchObject({ text: 'other-machine' });
     expect(first.calls).toEqual([]);
     other.close();
-    await Bun.sleep(5);
+    await new Promise((r) => setTimeout(r, 0));
     expect(await read(bridge, 'bv')).toMatchObject({ text: 'again' });
   });
 
@@ -249,7 +250,7 @@ describe('a paired desktop browser control channel', () => {
     expect(await read(bridge, 'bv')).toMatchObject({ status: 'unavailable', code: 'unavailable' });
     expect([...alice.calls, ...bob.calls]).toEqual([]);
     bob.close();
-    await Bun.sleep(5);
+    await waitFor('alice active again', () => bridge.isConnected());
     expect(await read(bridge, 'bv')).toMatchObject({ text: 'alice' });
   });
 
@@ -271,7 +272,7 @@ describe('a paired desktop browser control channel', () => {
     const real: Channel = adopt('dev_real', (id) => {
       called.push(id);
       answer(forger, id, 'forged');
-      setTimeout(() => answer(real, id, 'real'), 5);
+      setTimeout(() => answer(real, id, 'real'), 0);
     });
     expect(await bridge.readView('bv', { client: 'desktop' })).toMatchObject({ status: 'ok', text: 'real' });
     expect(called.length).toBe(1);

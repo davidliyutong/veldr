@@ -28,9 +28,7 @@ import { installPushToTalk, KEY_HOLD_MS, PUSH_TO_TALK, usePushToTalk } from '../
 import { PushToTalkSetting } from '../plugins/ai/PushToTalkSetting';
 import { collectBrowserShortcuts } from '../plugins/browser/BrowserLayer';
 import { Palette } from '../components/Palette';
-import { definePlugins } from '../plugins/registry';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import { withPlugins } from './fixtures';
 
 const bound = (...keys: string[]): Binding[] => keys.map((key) => ({ key, command: PUSH_TO_TALK, when: 'always' }));
 
@@ -304,7 +302,7 @@ describe('push-to-talk in the AI settings', () => {
     );
     expect(choices()[2].getAttribute('aria-checked')).toBe('true');
     expect(choices()[2].textContent).toBe(keyLabel('cmd+shift+space'));
-    expect(host.querySelector('.setting-badge')).not.toBeNull();
+    expect(host.querySelector('[data-modified]')).not.toBeNull();
     await act(async () => choices()[2].click());
     expect(host.querySelector('.key-recorder')).not.toBeNull();
   });
@@ -428,8 +426,9 @@ describe('push-to-talk’s command, wherever the keyboard is', () => {
       } as never,
     });
 
+  withPlugins([aiPlugin]);
+
   beforeEach(() => {
-    definePlugins([aiPlugin]);
     speech(true);
     useStore.setState({ viewOnly: false });
     useDictation.setState({ toggle });
@@ -455,7 +454,6 @@ describe('push-to-talk’s command, wherever the keyboard is', () => {
     vi.advanceTimersByTime(3100);
     offPage();
     area.remove();
-    definePlugins([]);
     useKeys.setState(savedKeys);
     useDictation.setState({ toggle: savedToggle });
     useSettings.setState({ values: {} as never });

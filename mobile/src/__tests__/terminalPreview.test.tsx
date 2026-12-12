@@ -28,11 +28,13 @@ vi.mock('../../../web/src/vt/atlas.ts', async (a) => (await import('./vtStage.ts
 vi.mock('../../../web/src/vt/renderer.ts', async (a) => (await import('./vtStage.ts')).rendererMock(a));
 
 import { CurtainMode, previewKey, useTerminalPreviewState } from '../../../web/src/components/terminalPreview/state.ts';
+import { tooltipText } from '../../../web/src/__tests__/tooltipText.ts';
 import { App } from '../App.tsx';
 // The page's chunks, loaded before the clock is the test's.
 import '../ui/TerminalPreview.tsx';
 import '../ui/TerminalScreen.tsx';
 import { navigateBack } from '../app/navigation.ts';
+import { t } from '../i18n/index.ts';
 import type { MobileOpsClient } from '../ops/index.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
@@ -40,8 +42,6 @@ import { createFakeLink, type FakeLink, type SentOp } from './fakeLink.ts';
 import { at, startAt } from './screens.ts';
 import { stage, view } from './vtStage.ts';
 import { teardown } from './teardown.ts';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const M = 'local';
 const T = 't1';
@@ -206,6 +206,14 @@ function landscape(on: boolean): void {
     addEventListener() {},
     removeEventListener() {},
   }));
+  // React Aria (the kit's) gives jsdom a screen orientation under test, a
+  // landscape one, which the phone reads before the media query: the side
+  // the phone is on is the test's.
+  Reflect.defineProperty(window.screen, 'orientation', {
+    value: Object.assign(new EventTarget(), { type: on ? 'landscape-primary' : 'portrait-primary' }),
+    configurable: true,
+    writable: true,
+  });
 }
 
 beforeEach(() => {
@@ -315,8 +323,10 @@ describe('an agent’s terminal', () => {
     });
     await flush(20);
     expect(shownForm()).toBe(CurtainMode.Cli);
-    // The switch opens the preview full (no split upright).
+    // The switch opens the preview full (no split upright); its hint says what is there.
     expect($('[data-preview-switch]')?.getAttribute('data-preview-switch')).toBe('preview');
+    expect($('[data-preview-switch]')?.getAttribute('aria-label')).toBe(t('preview.preview'));
+    expect(tooltipText($<HTMLButtonElement>('[data-preview-switch]')!)).toBe(t('preview.previewHint'));
     await act(async () => $<HTMLButtonElement>('[data-preview-switch]')!.click());
     await flush(20);
     expect(shownForm()).toBe(CurtainMode.Fullscreen);
@@ -354,6 +364,7 @@ describe('an agent’s terminal', () => {
     const sw = $<HTMLButtonElement>('[data-preview-switch]')!;
     expect(sw.getAttribute('data-held')).toBe('true');
     expect(sw.getAttribute('aria-label')).toBe('The agent’s preview is ready: show it');
+    expect(tooltipText(sw)).toBe('The agent’s preview is ready: show it');
     expect($('[data-preview-switch] .m-bar-badge')).not.toBeNull();
     // Nothing was picked: the hold is the page's.
     expect(useTerminalPreviewState.getState().panes[previewKey(M, T)]).toBeUndefined();
@@ -380,7 +391,7 @@ describe('an agent’s terminal', () => {
     expect(shownForm()).toBe(CurtainMode.Fullscreen);
     expect($('[data-preview-switch]')?.getAttribute('data-held')).toBeNull();
     // A hold lasts while its page shows.
-    useTerminalPreviewState.getState().hold(M, T, true);
+    act(() => useTerminalPreviewState.getState().hold(M, T, true));
     await act(async () => root!.unmount());
     root = null;
     container!.remove();

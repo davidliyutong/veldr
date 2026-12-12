@@ -17,11 +17,20 @@ vi.mock('../dialog', async (importOriginal) => ({
 }));
 
 import { confirmDialog } from '../dialog';
-import { GuiGpuChoice, GuiOverridesPanel, GuiPendingNote } from '../gui/GuiGpus';
-import { GuiMachineStatus } from '../gui/GuiMenus';
-import { useGui, type GuiState } from '../gui/state';
+import { APP_SLUG } from '../brand';
+import type { MachineState } from '../lib/machine';
+import { isHeaderActionEntry } from '../plugins/api';
+import { initGuiAuto } from '../plugins/gui/auto';
+import { GuiGpuChoice, GuiOverridesPanel, GuiPendingNote } from '../plugins/gui/GuiGpus';
+import { GuiMachineStatus } from '../plugins/gui/GuiMenus';
+import { GuiSettingsExtra } from '../plugins/gui/GuiSettingsExtra';
+import { guiPlugin } from '../plugins/gui';
+import { useGui, type GuiState } from '../plugins/gui/state';
+import { definePlugins, isSettingHiddenByPlugin, pluginHubEvent } from '../plugins/registry';
+import { pluginHost } from '../plugins/platform';
 import { setLocale } from '../i18n';
 import { useSettings } from '../settings';
+import { useStore } from '../state/store';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -38,7 +47,11 @@ const gpus = [
   { index: 1, uuid: 'GPU-bbbbbbbb', minor: 1, model: 'RTX B' },
 ];
 
-function render(el: FunctionComponent<{ m: string }>, props: { m: string }, st: Partial<GuiState>) {
+function render<P extends object>(el: FunctionComponent<P>, props: P, st: Partial<GuiState> = {}) {
+  if (root) {
+    act(() => root!.unmount());
+    root = undefined;
+  }
   setLocale('en');
   useGui.setState({ machines: { m1: { m: 'm1', phase: 'ready', windows: [], gpus, ...st } } });
   const host = document.createElement('div');
@@ -108,9 +121,59 @@ describe('the machine’s GPU', () => {
     const host = render(GuiGpuChoice, { m: 'm1' }, { choice_blocked: 'GPU-bbbbbbbb' });
     expect(host.textContent).toContain('GPU 1 · RTX B');
     expect(host.textContent).toContain('Blocked for now');
-    act(() => root!.unmount());
-    root = undefined;
     // A machine with one GPU has nothing to choose.
     expect(render(GuiGpuChoice, { m: 'm1' }, { gpus: gpus.slice(0, 1) }).textContent).toBe('');
+  });
+});
+
+describe('gui plugin ownership & contribution points', () => {
+  it('renders GuiSettingsExtra for remote SSH machines only and hides gui.gpuChoice from generic rows', () => {
+    definePlugins([guiPlugin]);
+    try {
+      expect(isSettingHiddenByPlugin('gui.gpuChoice')).toBe(true);
+      expect(guiPlugin.settings?.extraScope).toBe('machine');
+      // The windows' button is the last of a terminal's plugin buttons to fold.
+      const windows = guiPlugin.headerActions?.[0];
+      expect(windows && isHeaderActionEntry(windows) && windows.priority).toBe(50);
+
+      useStore
+        .getState()
+        .setMachines([
+          { id: 'm1', label: 'Box', kind: 'ssh', status: 'ready' } as unknown as MachineState,
+          { id: 'local', label: 'Local', kind: 'local', status: 'ready' } as unknown as MachineState,
+        ]);
+      const sshHost = render(GuiSettingsExtra, { machine: 'm1', viewOnly: false });
+      expect(sshHost.querySelector('.gui-state')).not.toBeNull();
+      expect(sshHost.querySelector('.gui-gpu-choice')).not.toBeNull();
+      // Setting rows: the display's state at the row's end, the GPU's dropdown at its own.
+      expect(sshHost.querySelector('[data-gui-display].setting .setting-end .gui-state')).not.toBeNull();
+      expect(sshHost.querySelector('.gui-gpu-choice.setting .setting-end .picker-button')).not.toBeNull();
+
+      const localHost = render(GuiSettingsExtra, { machine: 'local', viewOnly: false });
+      expect(localHost.textContent).toBe('');
+    } finally {
+      definePlugins([]);
+    }
+  });
+
+  it('routes /ws gui snapshots via pluginHubEvent, registers debug handle on activate, and disposes initGuiAuto cleanly', async () => {
+    definePlugins([guiPlugin]);
+    try {
+      await pluginHost.activate('gui');
+      const dbg = (window as unknown as Record<string, Record<string, unknown>>)[`__${APP_SLUG}`];
+      expect(dbg?.gui).toBe(useGui);
+
+      pluginHubEvent('gui', { t: 'gui', state: { m: 'm9', phase: 'ready', windows: [] } });
+      expect(useGui.getState().machines.m9?.phase).toBe('ready');
+
+      pluginHost.deactivate('gui');
+      expect(dbg?.gui).toBeUndefined();
+
+      const stopAuto = initGuiAuto();
+      expect(typeof stopAuto).toBe('function');
+      stopAuto();
+    } finally {
+      definePlugins([]);
+    }
   });
 });

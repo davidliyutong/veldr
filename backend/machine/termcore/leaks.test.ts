@@ -54,7 +54,7 @@ async function waitFor(pred: () => boolean | Promise<boolean>, timeoutMs: number
   throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`);
 }
 
-describe.skipIf(process.platform === 'win32')('pty-holder ownership', () => {
+describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pty-holder ownership', () => {
   let tmpRoot = '';
   let holderBin = '';
   let seq = 0;

@@ -7,6 +7,7 @@
 @import './ui/ui.css';
 @import './styles/app.css';
 @import './styles/rightbar.css';
+@import './styles/dock.css';
 @import './styles/sidebar.css';
 @import './styles/status-dots.css';
 @import './styles/workspace.css';
@@ -16,12 +17,12 @@
 @import './styles/statusbar.css';
 @import './styles/overlays.css';
 @import './styles/dialogs.css';
+@import './styles/keys.css';
 @import './styles/paths.css';
 @import './styles/rename.css';
 @import './styles/settings.css';
 @import './styles/narrow.css';
 @import './styles/material.css';
-@import './styles/gui.css';
 @import './styles/settings-plugins.css';
 @import './styles/match.css';
 @import './styles/file-icons.css';

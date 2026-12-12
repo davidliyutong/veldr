@@ -14,14 +14,14 @@ import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
-import { SSH_ENV } from '#kernel/config/ui/index.ts';
-import { TERMINAL_CORE } from '#features/machines/settings.ts';
 import type { Client } from '#kernel/http/env.ts';
 import { readDocOnce, type Backend } from './backend.ts';
+import { createTerminalControl, type TerminalControl } from './control.ts';
 import { Switchboard } from './switchboard.ts';
 import { hcStatus, online, type HCSource } from './lifecycle.ts';
 import { Code } from './messages.ts';
 import { Opens } from './open.ts';
+import { SSH_ENV, TERMINAL_CORE, settings } from './settings.ts';
 import { shells, type Shells } from './shells.ts';
 import { sshEnv } from './sshenv.ts';
 import { DEFAULT_TIMING, type Timing } from './timing.ts';
@@ -55,10 +55,13 @@ export interface TerminalsOptions {
 }
 
 export interface TerminalsFeature extends FeatureDef {
-  /** A machine's backend, once a client followed the machine. */
+  /** @internal A machine's backend, once a client followed the machine (tests). */
   existing(machine: string): Backend | undefined;
   /** The shells of a machine's terminals, while its backend is connected. */
   shells(machine: string): Shells | undefined;
+  /** Programmatic terminal operations enforcing hidden-terminal exclusion and
+   * `lines: 0` screen reads. */
+  readonly control: TerminalControl;
   /** A document of a machine's terminal core (doc.get's answer): over its
    * backend's connection while that is ready (watched: onDocChange tells of
    * the document's changes from then on), else over a connection of its own
@@ -104,6 +107,7 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
     id: 'terminals',
     toggle: false,
     audit: 'term',
+    settings,
     setup(ctx) {
       const timing: Timing = { ...DEFAULT_TIMING, ...o.timing };
       machines = ctx.machines;
@@ -280,12 +284,14 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
       });
     },
   });
+  const control = createTerminalControl((machine) => board?.existing(machine));
   return Object.assign(def, {
     existing: (machine: string) => board?.existing(machine),
     shells: (machine: string) => {
       const b = board?.existing(machine);
       return b?.connection() ? shells(b) : undefined;
     },
+    control,
     async readDoc(machine: string, name: string, signal: AbortSignal) {
       const conn = board?.existing(machine)?.connection();
       if (conn) return { doc: await conn.call('doc.get', { name }, { signal }), watched: true };

@@ -56,12 +56,30 @@
   color: var(--fg);
   box-shadow: inset 0 0 0 1px var(--accent);
 }
+/* A group of the rail's buttons: the right sidebar's panels from the rail's
+   top edge, and, while any panel is placed at the bottom, the dock's at its
+   bottom edge, under the divider. */
+.rail-group {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.rail-divider {
+  flex: none;
+  width: calc(var(--ds-size-rail-button) - 8px);
+  height: 1px;
+  /* Its auto top margin takes the rail's free height: it and the dock's
+     group below it sit at the bottom edge. */
+  margin: auto 0 2px;
+  background: var(--line-2);
+}
 /* The list a swipe picks a tool from (PanelSwitcher.tsx), beside the rail. */
 .panel-switcher {
   position: fixed;
   top: 50%;
   right: calc(var(--ds-size-rail) + 8px);
-  z-index: 70;
+  z-index: var(--ds-layer-popover);
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -117,13 +135,11 @@
   font-size: var(--fs-xs);
   white-space: nowrap;
 }
-@media (prefers-reduced-motion: reduce) {
-  .panel-switcher {
-    animation: none;
-  }
-  .panel-switcher-item {
-    transition: none;
-  }
+:root[data-motion='reduced'] .panel-switcher {
+  animation: none;
+}
+:root[data-motion='reduced'] .panel-switcher-item {
+  transition: none;
 }
 .panel {
   grid-area: panel;
@@ -136,71 +152,13 @@
   border-left: 1px solid var(--line);
 }
 .panel-head {
-  /* One line of the header (its whole height but the top inset of a
-     macOS window's title bar). */
-  --panel-line: calc(var(--h-header) - var(--titlebar-top, 0px));
-  display: flex;
-  align-items: flex-start;
-  gap: 2px;
   flex: none;
-  min-height: var(--h-header);
-  padding: 0 4px 0 12px;
-  -webkit-user-select: none;
-  user-select: none;
 }
-/* The title and the actions: one line while they fit; else the actions go
-   below the title, right-aligned, Open in Pane and Hide staying on the
-   first line. The title keeps 6em beside the actions before they wrap. */
-.panel-head-main {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  column-gap: 2px;
-  flex: 1;
-  min-width: 0;
-}
-.panel-head-end {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-  height: var(--panel-line);
-}
-.panel-title {
-  flex: 1 1 6em;
-  min-width: 0;
-  line-height: var(--panel-line);
-  font-weight: 600;
-  font-size: var(--fs-sm);
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--fg-dim);
-}
-/* A panel's actions (PanelDef.actions, and PanelActions of its body),
-   right of its title, in the sidebar and in its pane's header. */
-.panel-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 2px;
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 100%;
-}
-.panel-head .panel-actions {
-  min-height: var(--panel-line);
-}
-.panel-actions-slot {
-  display: contents;
-}
-.pane-header .panel-actions {
-  height: 100%;
-  margin-left: auto;
-}
-.pane-header .panel-actions + .pane-actions {
-  margin-left: 0;
+/* The header's first line (the kit's PanelHeader) is as high as the tab
+   bar's (the header less the top inset of a macOS window's title bar,
+   which app.css gives the header as its padding), so their lines meet. */
+.panel-head > .ui-panel-header-row {
+  height: calc(var(--h-header) - var(--titlebar-top, 0px));
 }
 .panel-body {
   flex: 1;
@@ -250,33 +208,29 @@ body.resizing .panel-resizer::after {
   outline: none;
 }
 /* A panel of the right sidebar as a pane (panelPanes.ts): its body as in
-   the sidebar. */
+   the sidebar, below its tabs, scope and filter (the header's other rows),
+   which stay while the body scrolls. */
 .panel-pane {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.panel-pane-head {
+  flex: none;
+}
+.panel-pane-body {
   flex: 1;
   min-height: 0;
   overflow: auto;
 }
-.panel-head .panel-title {
-  cursor: grab;
-}
-.plugin-pane-off {
-  margin: auto;
-  padding: 16px;
-  text-align: center;
-}
-/* A plugin that failed while drawing (components/PluginBoundary.tsx). */
+/* In place of a plugin's pane or panel: why it shows nothing (the plugin is
+   off, unknown, failed while drawing: components/PluginPane.tsx,
+   PluginBoundary.tsx), the kit's empty state centered in the place. */
+.plugin-pane-off,
 .plugin-error {
   margin: auto;
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  text-align: center;
-  color: var(--fg-dim);
-}
-.plugin-error p {
-  margin: 0;
+  max-width: 36rem;
   overflow-wrap: anywhere;
 }
 .plugin-error-item {

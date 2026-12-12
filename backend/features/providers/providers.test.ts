@@ -8,7 +8,7 @@ import { defineModule, Settings } from '#kernel/config/settings/index.ts';
 import { defineFeature } from '#kernel/feature.ts';
 import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
-import { localSpec, memoryAudit, running, TEST_HOST, TEST_ORIGIN, testMachines, testPeer } from '#kernel/testing.ts';
+import { localSpec, memoryAudit, running, TEST_HOST, TEST_ORIGIN, testMachines, testPeer, waitFor } from '#kernel/testing.ts';
 import { discard } from '#shared/lib/log.ts';
 import { listModels, MAX_MODELS_ANSWER, readBoundedText } from './clients.ts';
 import { MAX_EXTERNAL_TEXT, sanitize } from '#shared/lib/redact.ts';
@@ -98,8 +98,49 @@ describe('base URLs', () => {
     expect(checkBaseUrl('file:///etc/passwd').ok).toBe(false);
     expect(privateHost('172.20.0.1')).toBe(true);
     expect(privateHost('172.32.0.1')).toBe(false);
+    expect(privateHost('100.64.0.1')).toBe(true);
+    expect(privateHost('100.127.255.254')).toBe(true);
+    expect(privateHost('100.128.0.1')).toBe(false);
+    expect(privateHost('0.0.0.0')).toBe(true);
+    expect(privateHost('[::ffff:7f00:1]')).toBe(true);
+    expect(privateHost('::ffff:7f00:1')).toBe(true);
+    expect(privateHost('[::ffff:6440:1]')).toBe(true);
+    expect(privateHost('[::ffff:0:0]')).toBe(true);
+    expect(privateHost('[::ffff:808:808]')).toBe(false);
+    expect(privateHost('::')).toBe(true);
     expect(privateHost('fd00::1')).toBe(true);
     expect(privateHost('printer.local')).toBe(true);
+    expect(privateHost('printer.local.')).toBe(true);
+    expect(privateHost('localhost.')).toBe(true);
+    expect(checkBaseUrl('http://100.64.0.5:11434/v1').ok).toBe(true);
+    expect(checkBaseUrl('http://0.0.0.0:11434/v1').ok).toBe(true);
+    expect(checkBaseUrl('http://[::ffff:127.0.0.1]:11434/v1').ok).toBe(true);
+    expect(checkBaseUrl('http://[::ffff:8.8.8.8]:11434/v1').ok).toBe(false);
+    // Non-private special-use ranges (Teredo, documentation, benchmarking, multicast, discard) and empty-label hosts must NOT allow cleartext http://
+    for (const badHttp of [
+      'http://[2001:0000::1]:11434/v1',
+      'http://[2001:db8::1]:11434/v1',
+      'http://[3fff::1]:11434/v1',
+      'http://[2001:2::1]:11434/v1',
+      'http://[100::1]:11434/v1',
+      'http://[ff02::1]:11434/v1',
+      'http://[2002:7f00:1::1]:11434/v1',
+      'http://192.0.2.1:11434/v1',
+      'http://198.18.0.1:11434/v1',
+      'http://198.51.100.1:11434/v1',
+      'http://203.0.113.1:11434/v1',
+      'http://224.0.0.1:11434/v1',
+      'http://[::ffff:192.0.2.1]:11434/v1',
+      'http://.local:11434/v1',
+      'http://.localhost:11434/v1',
+    ]) {
+      expect(checkBaseUrl(badHttp).ok).toBe(false);
+    }
+    expect(privateHost('.local')).toBe(false);
+    expect(privateHost('.localhost')).toBe(false);
+    expect(privateHost('.foo.local')).toBe(false);
+    expect(checkBaseUrl('https://api.example.com/v1?').ok).toBe(false);
+    expect(checkBaseUrl('https://api.example.com/v1#').ok).toBe(false);
   });
 });
 
@@ -499,7 +540,7 @@ describe('file watch lifecycle', () => {
 
       const spy = spyAbortSignal();
       const done = filesService!(spy.sig);
-      await new Promise((r) => setTimeout(r, 40));
+      await waitFor('files service watcher and abort listener attached', () => opened === 1 && spy.added() === 1);
       expect(opened).toBe(1);
       expect(spy.added()).toBe(1);
       expect(spy.peak()).toBe(1);
@@ -545,7 +586,7 @@ describe('file watch lifecycle', () => {
 
     const spy = spyAbortSignal();
     const done = filesService!(spy.sig);
-    await new Promise((r) => setTimeout(r, 30));
+    await waitFor('abort listener attached', () => spy.added() === 1);
     expect(spy.added()).toBe(1);
     expect(spy.peak()).toBe(1);
     spy.ac.abort();
@@ -712,8 +753,7 @@ describe('routes', () => {
           providers: [{ id: 'mine', type: 'openai-compatible', name: 'Mine', baseUrl: 'http://localhost:1234/v1' }],
         }),
       );
-      const deadline = Date.now() + 3000;
-      while (changes === 0 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+      await waitFor('file change reloaded', () => changes > 0, 3000);
       expect(changes).toBeGreaterThan(0);
       const j = (await (await h.request('GET', '/')).json()) as { providers: { id: string }[] };
       expect(j.providers.map((p) => p.id)).toEqual(['mine']);

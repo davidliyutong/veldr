@@ -103,4 +103,7 @@ export const shellZhCN: Record<keyof typeof shellEn, string> = {
   'command.find.next': '查找下一个',
   'command.find.previous': '查找上一个',
   'command.view.togglePanel': '显示/隐藏右侧栏',
+  'command.view.toggleDock': '切换底部面板',
+  'command.app.undoHistory': '撤销历史…',
+  'command.app.keyHints': '显示按键提示',
 };

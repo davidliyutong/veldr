@@ -5,6 +5,8 @@ import { Badge } from '../../ui/Badge';
 import type { ChatError } from '../model';
 import { errorText } from '../parts';
 import type { FailureAction } from '../source';
+import { IconButton, IconButtonSize } from '../../ui/IconButton';
+import { Tooltip } from '../../ui/Tooltip';
 
 /** What the composer says of a failure, and what it offers beside it. */
 export interface Failure {
@@ -76,16 +78,18 @@ export function ComposerBanners({
       {state === 'failed' && (
         <div className="conv-banner error" role="alert">
           <TriangleAlert aria-hidden />
-          <span title={stateError?.stderr || stateError?.message}>
-            {/* A chat fails as not_found when its agent's program or its
-                resumed session is missing, not as an answer elsewhere. */}
-            {stateError?.code === 'not_found'
-              ? t('conversation.error.start_not_found', { agent })
-              : stateError?.code && stateError.code !== 'failed'
-                ? errorText(stateError, agent, 'conversation.failed')
-                : t('conversation.failed', { agent })}{' '}
-            {!viewOnly && t('conversation.failedResume')}
-          </span>
+          <Tooltip content={stateError?.stderr || stateError?.message || undefined}>
+            <span>
+              {/* A chat fails as not_found when its agent's program or its
+                  resumed session is missing, not as an answer elsewhere. */}
+              {stateError?.code === 'not_found'
+                ? t('conversation.error.start_not_found', { agent })
+                : stateError?.code && stateError.code !== 'failed'
+                  ? errorText(stateError, agent, 'conversation.failed')
+                  : t('conversation.failed', { agent })}{' '}
+              {!viewOnly && t('conversation.failedResume')}
+            </span>
+          </Tooltip>
         </div>
       )}
       {handedOff && state !== 'failed' && (
@@ -113,9 +117,9 @@ export function ComposerBanners({
               {failed.action.label}
             </button>
           )}
-          <button type="button" className="ghost sm icon" aria-label={t('conversation.dismiss')} onClick={onDismissFailed}>
-            <X aria-hidden />
-          </button>
+          <IconButtonSize.Provider value="sm">
+            <IconButton icon={X} label={t('conversation.dismiss')} onPress={onDismissFailed} />
+          </IconButtonSize.Provider>
         </div>
       )}
     </>

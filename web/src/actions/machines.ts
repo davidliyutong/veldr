@@ -49,6 +49,23 @@ function awaitLogin(m: string) {
   timer = setTimeout(() => off(), LOGIN_WAIT_MS);
 }
 
+/** Adds an SSH machine as addMachine does, failing with an error that says
+ * it whole and carries the hub's code (code), for a form that shows the
+ * failure at its field (the Add Machine dialog). */
+async function requestAddMachine(form: { target: string; label: string }): Promise<string> {
+  const machine = form.label.trim() || form.target.trim();
+  const res = await request('/api/machines', jsonInit('POST', { target: form.target.trim(), label: form.label.trim() }));
+  if (!res.ok) {
+    const body = await jsonBody(res.clone());
+    const message = t('machine.addFailed', { machine, detail: await machineError(res) });
+    throw Object.assign(new Error(message), { code: failureCode(res, body), params: { message } });
+  }
+  const st = (await res.json()) as { id: string };
+  useStore.getState().toast(t('addMachine.addedToast', { machine }));
+  awaitLogin(st.id);
+  return st.id;
+}
+
 /** Enables or disables a machine (PUT /api/m/{id}/enabled); failures are reported. */
 async function putEnabled(m: string, enabled: boolean) {
   try {
@@ -91,22 +108,20 @@ export interface MachineActionDeps {
 export function createMachineActions(self: MachineActionDeps) {
   return {
     /** Adds an SSH machine to the hub's machines (docs/features/02) and
-     * reports whether it was added. It connects at once; when it needs an
-     * interactive login (auth_required) the authentication terminal opens. */
+     * reports whether it was added, a failure in a toast. It connects at
+     * once; when it needs an interactive login (auth_required) the
+     * authentication terminal opens. */
     async addMachine(form: { target: string; label: string }): Promise<boolean> {
-      const machine = form.label.trim() || form.target.trim();
       try {
-        const res = await request('/api/machines', jsonInit('POST', { target: form.target.trim(), label: form.label.trim() }));
-        if (!res.ok) throw new Error(t('machine.addFailed', { machine, detail: await machineError(res) }));
-        const st = (await res.json()) as { id: string };
-        useStore.getState().toast(t('addMachine.addedToast', { machine }));
-        awaitLogin(st.id);
+        await requestAddMachine(form);
         return true;
       } catch (e) {
         report(e);
         return false;
       }
     },
+
+    requestAddMachine,
 
     /** Enables or disables a machine (stored by the hub). Disabling a
      * connected machine asks first (and offers to stop its terminal service):

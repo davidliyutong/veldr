@@ -1,10 +1,12 @@
 // Canonical cross-plugin ServiceToken contracts.
 // Strictly type-only imports plus createServiceToken() calls: ZERO imports from
 // any plugin directory (../git, ../files, ../ai, ../databases, ../chat, etc.).
-import type { ComponentType } from 'react';
+import type { ComponentType, ReactNode } from 'react';
 import type * as MonacoNs from 'monaco-editor';
 import type { MenuEntry } from '../../contextMenu';
+import type { DocKey } from '../../lib/docViewState';
 import type { LineChange } from '../../lib/lineDiff';
+import type { ScrollLink } from '../../lib/scrollLink';
 import { createServiceToken } from './services';
 
 export type { LineChange };
@@ -93,6 +95,10 @@ export interface OpenEditorOptions {
   endCol?: number;
   from?: string;
   focus?: boolean;
+  /** Target workspace id (overrides originOf(from)); mirrors openView. */
+  workspace?: string;
+  /** Whether to select/focus the target tab (false opens behind). */
+  select?: boolean;
 }
 
 export interface FileMenuOptions {
@@ -100,6 +106,8 @@ export interface FileMenuOptions {
   root?: string;
   el?: HTMLElement | null;
   reveal?: boolean;
+  /** When true, omits the top-level "Open" item (for menus that supply their own open action). */
+  omitOpen?: boolean;
 }
 
 export interface FileStatEntry {
@@ -120,14 +128,6 @@ export interface FileWriteResult {
 export type FileWriteExpect = { mtime: number; size: number } | 'new' | 'force';
 
 export interface FileExplorerApi {
-  openEditor(m: string, path: string, opts?: OpenEditorOptions): void | Promise<unknown>;
-  openFiles(m: string, paths: readonly string[]): Promise<void>;
-  reveal(m: string, path: string): void;
-  revealInExplorer(m: string, path: string): void;
-  openFolderInExplorer?(m: string, dir: string): void;
-  revealInSystem(m: string, path: string): Promise<void>;
-  loadRevealable(m: string | undefined): void;
-  useRevealable: ReadonlyServiceStore<Record<string, boolean>>;
   fileMenuEntries(m: string, paths: readonly string[], opts?: FileMenuOptions): MenuEntry[];
   followedDir(): string | undefined;
   recentDirectory(): string | undefined;
@@ -138,14 +138,6 @@ export interface FileExplorerApi {
   errorText?(err: unknown): string;
   isConflictError?(err: unknown): err is Error & { current: FileStatEntry };
   isPartialWriteError?(err: unknown): boolean;
-  /** Follows external changes of a path on machine m (watches + fallback stat). */
-  followFile?(
-    m: string,
-    path: string,
-    listener?: (s: { exists: boolean; size: number; mtime: number; rev?: number }) => void,
-    opts?: { notifyGone?: boolean; dir?: boolean; immediateOnPoll?: boolean },
-  ): () => void;
-  useFileGone?(m: string, path: string): boolean;
 }
 
 export const FileExplorerService = createServiceToken<FileExplorerApi>('files.explorer');
@@ -221,6 +213,10 @@ export interface GitCommitActionProps {
   amend: boolean;
   busy: boolean;
   onApplyDraft: (text: string) => void;
+  /** Places the action's button (in the commit row, which stays one line)
+   * and its notes (an error, a notice, a result kept apart; below the row).
+   * Without it they follow each other. */
+  layout?: (button: ReactNode, notes: ReactNode) => ReactNode;
 }
 
 export interface GitDiffReviewContext {
@@ -344,9 +340,131 @@ export interface CollabLinkApi {
   /** Whether the chat's agent has its collaboration MCP server, and what it
    * reaches through it; draws nothing for a chat that does not collaborate. */
   ChatIndicator: ComponentType<CollabChatIndicatorProps>;
-  /** Toolbar button shown in a browser pane whose page the user took over,
-   * handing control back to agents without switching to the Collab panel. */
-  BrowserTakeoverButton?: ComponentType<{ viewId: string }>;
+  /** A browser pane's notice of the agents (under its address): an agent
+   * drives its page (Take Over, Stop), or the user took it over (Give
+   * Back); nothing otherwise. viewId is the pane's `<machine>|<pane id>`. */
+  BrowserAgentNotice?: ComponentType<{ viewId: string }>;
 }
 
 export const CollabLinkService = createServiceToken<CollabLinkApi>('collab.link');
+
+// ---- PdfViewerService ----
+
+/** A PDF to show: its bytes (blob) or, for a file too large to keep, its
+ * URL, read with range requests. */
+export interface PdfViewerProps {
+  blob?: Blob;
+  url?: string;
+  /** Changes when the file does: the new version takes the old one's place. */
+  version?: string;
+  title: string;
+  /** Whether the hosting pane is currently visible (false while kept hidden
+   * in an inactive tab or behind Settings). Defaults to true. */
+  shown?: boolean;
+  /** The views it scrolls with (the Git diff's two versions). */
+  scroll?: ScrollLink;
+  /** Where the reader's place (page, zoom, scroll) is kept, if anywhere. */
+  storageKey?: DocKey;
+  /** Explicit opt-out from reading-position persistence (e.g. Git binary diffs). */
+  persist?: boolean;
+  /** The file's own entries (Download, Copy Path, Reveal…), after the
+   * document's in its context menu. */
+  menu?: () => MenuEntry[];
+}
+
+export interface PdfViewerApi {
+  PdfView: ComponentType<PdfViewerProps>;
+}
+
+export const PdfViewerService = createServiceToken<PdfViewerApi>('pdf.viewer');
+
+// ---- CodeEditorService ----
+
+export interface CodeEditorApi {
+  readonly icon: ComponentType<{ className?: string }>;
+  /** Localized "Open in VS Code" label for toolbar buttons (e.g. PreviewPane). */
+  readonly openLabel: string;
+  openFolder(m: string, folder?: string): Promise<void>;
+  openFile(m: string, path: string, opts?: { line?: number; col?: number; from?: string }): Promise<void>;
+  openDiff(m: string, folder?: string, from?: string): Promise<void>;
+  openGitGraph(m: string, folder?: string, from?: string): Promise<void>;
+  reloadPane(m: string, id: string): void;
+  stopServer(m: string): Promise<void>;
+}
+
+export const CodeEditorService = createServiceToken<CodeEditorApi>('vscode.editor');
+
+// ---- WorkspaceEnvService ----
+
+export interface EnvInjectionNotice {
+  locked?: boolean;
+  corrupt?: boolean;
+  logFailed?: boolean;
+  missing?: readonly string[];
+}
+
+export interface WorkspaceEnvApi {
+  /** Warns the user if starting a pane in `(m, workspace)` will skip linked
+   * environment variables (e.g. vault locked). Purely local and non-blocking. */
+  warnBeforeLaunch(m: string, workspace: string): void;
+  /** Surfaces a backend-reported env injection notice using the owning plugin's
+   * localized copy and panel action. */
+  reportInjectionResult(result: EnvInjectionNotice): void;
+}
+
+export const WorkspaceEnvService = createServiceToken<WorkspaceEnvApi>('vault.workspaceEnv');
+
+// ---- FileOpenerService ----
+
+export interface FileOpenerApi {
+  /** Opens a file in the editor pane immediately (synchronous layout mutation;
+   * EditorPane chunk loads lazily inside the opened pane). */
+  openEditor(m: string, path: string, opts?: OpenEditorOptions): Promise<string>;
+  /** Opens multiple files as kept editor tabs. */
+  openFiles(m: string, paths: readonly string[]): Promise<void>;
+  /** Checks via lightweight stat whether path is a directory; if so, opens the
+   * Files panel and lazily reveals+expands it, returning true. Returns false
+   * immediately for files or errors without loading the explorer UI. */
+  openFolder(m: string, path: string): Promise<boolean>;
+  /** Shows the Files panel immediately and lazily expands/selects path. */
+  revealInExplorer(m: string, path: string): void;
+  /** Shows the Files panel immediately and lazily roots it at dir. */
+  openFolderInExplorer(m: string, dir: string): void;
+  /** Checks once per machine whether system file manager reveal is available. */
+  loadRevealable(m: string | undefined): void;
+  useRevealable: ReadonlyServiceStore<Record<string, boolean>>;
+  /** Opens path in Finder / system file manager on the hub host. */
+  revealInSystem(m: string, path: string): Promise<void>;
+  /** Builds file-path context menu entries eagerly without requiring FileExplorerService to load first. */
+  fileMenuEntries?(m: string, paths: readonly string[], opts?: FileMenuOptions): MenuEntry[];
+}
+
+export const FileOpenerService = createServiceToken<FileOpenerApi>('files.opener');
+
+// ---- FileWatchService ----
+
+export interface FollowedFileState {
+  exists: boolean;
+  size: number;
+  mtime: number;
+  rev?: number;
+}
+
+export interface FileWatchOptions {
+  notifyGone?: boolean;
+  dir?: boolean;
+  immediateOnPoll?: boolean;
+}
+
+export interface FileWatchApi {
+  followFile(m: string, path: string, listener?: (s: FollowedFileState) => void, opts?: FileWatchOptions): () => void;
+  useFileGone(m: string, path: string): boolean;
+  /** Localized gone annotation (e.g. "deleted") when gone, else undefined. */
+  useFileGoneLabel(m: string, path: string): string | undefined;
+  /** Non-hook reactive accessors so consumers can subscribe safely via
+   * useSyncExternalStore while FileWatchService loads lazily or is disabled. */
+  getFileGoneLabel?(m: string, path: string): string | undefined;
+  subscribeFileGone?(m: string, path: string, onChange: () => void): () => void;
+}
+
+export const FileWatchService = createServiceToken<FileWatchApi>('files.watch');

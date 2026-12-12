@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
-import { checkGuarded, testHub, testMachines, sshSpec, waitFor, sleep } from '#kernel/testing.ts';
+import { checkGuarded, testHub, testMachines, sshSpec, waitFor } from '#kernel/testing.ts';
 import { Agents, type AgentHost } from './agents.ts';
 import { terminalsFeature } from './hub.ts';
 import { FrameKind } from './messages.ts';
@@ -134,8 +134,17 @@ describe('protocol', () => {
     ])
       c.sendRaw(bad);
     c.sendRaw('{"t":"ping","rid":7,"future":{}}');
-    expect(await c.until('pong')).toEqual({ t: 'pong', rid: 7 });
-    expect(await c.until('res', 300).catch(() => null)).toBeNull();
+    const seen: Array<Record<string, unknown>> = [];
+    for (;;) {
+      const m = await c.next();
+      if (m.t === 'pong') {
+        expect(m).toEqual({ t: 'pong', rid: 7 });
+        break;
+      }
+      seen.push(m);
+    }
+    expect(seen.filter((m) => m.t === 'res')).toEqual([]);
+    expect(r.sim.core!.calls.some((x) => x.method === 'terminal.list')).toBe(false);
   });
 
   test('viewers observe', async () => {
@@ -609,9 +618,9 @@ describe('the last viewer', () => {
     // A client that leaves with the terminal's last viewer: the stream
     // stays as after a detach, until the next client's viewer has attached.
     a.close();
+    await new Promise((res) => setTimeout(res, 0));
     b.send({ t: 'attach', rid: 6, m: 'x', terminal: 't404', cols: 80, rows: 24 });
     await b.until('res');
-    await sleep(50);
     expect(core.closes).toBe(4);
     await attach(b, 7, false);
     await closes(5);
@@ -674,7 +683,7 @@ test('a removed machine’s backend goes', async () => {
 });
 
 test('an idle backend closes its connection', async () => {
-  const r = await start({ options: { timing: { idleMs: 50 } } });
+  const r = await start({ options: { timing: { idleMs: 20 } } });
   const c = await r.client();
   await c.ready();
   const b = r.backend();
@@ -695,7 +704,7 @@ describe('the hub observes a machine', () => {
 
   test('its agents reach /ws without a client', async () => {
     let word = blocked;
-    const r = await start({ options: { timing: { idleMs: 50 } }, sim: (s) => (s.onDetect = () => [word]) });
+    const r = await start({ options: { timing: { idleMs: 20 } }, sim: (s) => (s.onDetect = () => [word]) });
     expect(r.feature.existing('x')).toBeUndefined();
     const release = r.feature.observe('x');
     await waitFor('the agent on /ws', () => r.ws.length === 1);
@@ -712,7 +721,7 @@ describe('the hub observes a machine', () => {
     await waitFor('the connection closes', () => r.backend().connection() === null);
     await waitFor('the machine shows no terminal core', () => r.machines.get('x')!.state().hc === undefined);
     expect(r.sim.openDetects()).toHaveLength(0);
-    await sleep(100);
+    await new Promise((res) => setTimeout(res, 0));
     expect(r.ws).toHaveLength(2);
 
     // Observed again: the same agent found again is no news.
@@ -726,7 +735,7 @@ describe('the hub observes a machine', () => {
     const r = await start({ options: { timing: { coreWaitMs: 60_000 } }, sim: (s) => (s.running = false) });
     r.feature.observe('x');
     await waitFor('asked', () => r.sim.actions.length === 1);
-    await sleep(100);
+    await new Promise((res) => setTimeout(res, 0));
     expect(r.sim.actions).toEqual(['status']);
     expect(r.machines.get('x')!.state().hc).toBeUndefined();
     // A client starts one, at once.
@@ -734,9 +743,11 @@ describe('the hub observes a machine', () => {
     await c.ready();
     expect(r.sim.actions).toContain('start');
     expect(r.sim.running).toBe(true);
-    // Its leaving changes nothing of the hub's connection.
+    // Its leaving changes nothing of the hub's connection (the backend stays held).
     c.send({ t: 'unsub', m: 'x' });
-    await sleep(200);
+    c.send({ t: 'ping', rid: 1 });
+    await c.until('pong');
+    expect(r.backend().isHeld()).toBe(true);
     expect(r.backend().connection()).not.toBeNull();
   });
 
@@ -759,7 +770,8 @@ describe('the hub observes a machine', () => {
     expect((await r.tc.request('POST', '/api/m/x/hc/stop')).status).toBe(200);
     while ((await c.until('backend')).code !== 'stopped');
     c.send({ t: 'unsub', m: 'x' });
-    await sleep(100);
+    c.send({ t: 'ping', rid: 1 });
+    await c.until('pong');
     expect([r.sim.running, r.backend().stopped]).toEqual([false, true]);
     // A client finds it stopped until it is started again.
     c.send({ t: 'sub', m: 'x' });
@@ -769,7 +781,7 @@ describe('the hub observes a machine', () => {
   });
 
   test('one backend per machine, also after it was removed and added again', async () => {
-    const r = await start({ options: { timing: { idleMs: 50 } } });
+    const r = await start({ options: { timing: { idleMs: 20 } } });
     const a = r.feature.observe('x');
     const b = r.feature.observe('x');
     await waitFor('connected', () => r.backend().connection() !== null);
@@ -777,7 +789,8 @@ describe('the hub observes a machine', () => {
     expect(r.sim.openDetects()).toHaveLength(1);
     a();
     a();
-    await sleep(150);
+    expect(first.isHeld()).toBe(true);
+    await new Promise((res) => setTimeout(res, 0));
     expect(first.connection()).not.toBeNull();
     r.tc.hub.forget('x');
     await waitFor('its connection closes', () => first.connection() === null);
@@ -801,6 +814,12 @@ describe('a passive subscription', () => {
       if (m.state === state && (code === '' || m.code === code)) return m;
     }
   };
+  let fenceRid = 9000;
+  const fence = async (c: Awaited<ReturnType<Rig['client']>>) => {
+    const rid = ++fenceRid;
+    c.send({ t: 'ping', rid });
+    while ((await c.until('pong')).rid !== rid);
+  };
 
   test('starts no terminal core, and hears of one started later', async () => {
     const r = await start({ options: { timing: { coreWaitMs: 60_000 } }, sim: (s) => (s.running = false) });
@@ -809,7 +828,7 @@ describe('a passive subscription', () => {
     expect(await until(c, 'error')).toMatchObject({ m: 'x', state: 'error', code: 'no_core' });
     expect(await c.until('snapshot')).toEqual({ t: 'snapshot', m: 'x', terminals: [] });
     // Only asked whether a core runs; the machine shows none.
-    await sleep(100);
+    await fence(c);
     expect([r.sim.actions, r.sim.running, r.machines.get('x')!.state().hc]).toEqual([['status'], false, undefined]);
     // Its calls find no core to answer them.
     expect(kind(await c.call(1, 'doc.get', { name: 'layout' }))).toBe('unavailable');
@@ -829,7 +848,7 @@ describe('a passive subscription', () => {
     c.send({ t: 'sub', m: 'x' });
     expect(await until(c, 'error')).toMatchObject({ m: 'x', state: 'error', code: 'no_core' });
     c.send({ t: 'sub', m: 'x' });
-    await sleep(100);
+    await fence(c);
     expect([r.sim.actions.filter((a) => a !== 'status'), r.sim.running]).toEqual([[], false]);
   });
 
@@ -843,7 +862,7 @@ describe('a passive subscription', () => {
       for (const level of via) {
         if (level) r.tc.access.setGrant({ subject: '*', tag: '*', level });
         else r.tc.access.deleteGrant('*', '*');
-        await sleep(50);
+        await fence(c);
       }
       await waitFor('the machine shows the core while connected', () => r.machines.get('x')!.state().hc?.state === 'ready');
       const actions = r.sim.actions.length;
@@ -851,7 +870,7 @@ describe('a passive subscription', () => {
       r.tc.access.setGrant({ subject: 'op', tag: '*', level: 'admin' });
       expect((await r.tc.request('POST', '/api/m/x/hc/stop', { user: 'op' })).status).toBe(200);
       await until(c, 'error', 'no_core');
-      await sleep(100);
+      await fence(c);
       expect([via, r.sim.running, r.sim.actions.slice(actions).filter((a) => a !== 'status')]).toEqual([via, false, ['stop']]);
     }
   });
@@ -875,7 +894,7 @@ describe('a passive subscription', () => {
     const actions = r.sim.actions.length;
     expect((await r.tc.request('POST', '/api/m/x/hc/stop')).status).toBe(200);
     await until(reader, 'error', 'no_core');
-    await sleep(100);
+    await fence(reader);
     expect(r.sim.running).toBe(false);
     expect(r.sim.actions.slice(actions).filter((a) => a !== 'status')).toEqual(['stop']);
   });
@@ -899,7 +918,7 @@ describe('a passive subscription', () => {
     await until(c, 'error', 'no_core');
     // passive again changes nothing.
     passive(c);
-    await sleep(50);
+    await fence(c);
     expect(r.sim.running).toBe(false);
     c.send({ t: 'sub', m: 'x' });
     await until(c, 'ready');
@@ -917,7 +936,7 @@ describe('a passive subscription', () => {
     const c = await r.client();
     passive(c);
     await until(c, 'error', 'no_core');
-    await sleep(100);
+    await fence(c);
     expect([r.sim.running, r.backend().stopped]).toEqual([false, true]);
   });
 });
@@ -981,7 +1000,7 @@ test('disabling with a stopped core rests quietly and re-enabling starts the cor
   await waitFor('disabled', () => mc.state().status === 'disabled');
   while ((await c.until('backend')).code !== 'machine_offline');
   const actionsWhileDisabled = r.sim.actions.length;
-  await sleep(100);
+  await new Promise((res) => setTimeout(res, 0));
   // Backend rests while disabled: no ensure/status churn.
   expect(r.sim.actions.length).toBe(actionsWhileDisabled);
 

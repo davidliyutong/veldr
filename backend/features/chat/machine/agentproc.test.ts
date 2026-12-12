@@ -2,7 +2,9 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
+import { waitFor } from '#kernel/testing.ts';
 import { AgentProcesses, Tail, signalGroup } from './agentproc.ts';
 
 const SH = '/bin/sh';
@@ -49,7 +51,7 @@ describe('agent processes', () => {
     await expect(procs.spawn(['relative'], { cwd: tmpdir(), env })).rejects.toThrow('absolute');
   });
 
-  test('stop: input closed first, then SIGTERM, then SIGKILL for a program that ignores both', async () => {
+  extended('stop: input closed first, then SIGTERM, then SIGKILL for a program that ignores both', async () => {
     const dir = tempDir('agentproc-');
     const procs = new AgentProcesses();
     // Ignores SIGTERM and its input's end; a program it left in its group
@@ -61,14 +63,14 @@ describe('agent processes', () => {
         env,
       },
     );
-    for (let i = 0; i < 100 && !existsText(join(dir, 'bg')); i++) await Bun.sleep(10);
+    await waitFor('bg pid written', () => existsText(join(dir, 'bg')));
     const bg = Number(readFileSync(join(dir, 'bg'), 'utf8'));
     expect(alive(bg)).toBe(true);
     const t0 = Date.now();
     await p.stop(timing);
     expect(Date.now() - t0).toBeGreaterThanOrEqual(timing.grace + timing.term - 50);
     expect(p.status()).toBe('signal: SIGKILL');
-    for (let i = 0; i < 100 && alive(bg); i++) await Bun.sleep(10);
+    await waitFor('bg exited', () => !alive(bg));
     expect(alive(bg)).toBe(false);
     expect(signalGroup(p.pid, 0)).toBe(false);
   });
@@ -82,7 +84,7 @@ describe('agent processes', () => {
     expect(alive(bg)).toBe(true);
     expect(procs.size).toBe(1);
     await p.stop(timing);
-    for (let i = 0; i < 100 && alive(bg); i++) await Bun.sleep(10);
+    await waitFor('bg exited', () => !alive(bg));
     expect(alive(bg)).toBe(false);
     expect(procs.size).toBe(0);
   });

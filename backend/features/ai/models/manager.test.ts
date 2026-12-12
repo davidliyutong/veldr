@@ -289,6 +289,7 @@ describe('ModelManager & pinned catalog', () => {
       },
     ];
     let rejectFirst!: (e: Error) => void;
+    let firstAborted = false;
     let releaseSecond!: () => void;
     let attempt = 0;
     const removedModels: string[] = [];
@@ -301,11 +302,11 @@ describe('ModelManager & pinned catalog', () => {
         fetch: async (_u, init) => {
           attempt++;
           if (attempt === 1) {
-            // Delay abort rejection slightly to reproduce the cancel + immediate-retry race.
+            // Hold abort rejection until after run2 starts to deterministically test the cancel + immediate-retry race.
             return new Promise<Response>((_resolve, reject) => {
               rejectFirst = reject;
               init?.signal?.addEventListener('abort', () => {
-                setTimeout(() => reject(new DOMException('Aborted', 'AbortError')), 25);
+                firstAborted = true;
               });
             });
           }
@@ -322,6 +323,7 @@ describe('ModelManager & pinned catalog', () => {
       });
 
       mgr.startInstall('qwen2.5-coder-1.5b-fim');
+      await waitFor('attempt 1 fetch started', () => attempt === 1);
       expect(() => mgr.startInstall('qwen2.5-coder-1.5b-fim')).toThrow(/already downloading/);
       try {
         mgr.startInstall('qwen2.5-coder-1.5b-fim');
@@ -332,11 +334,14 @@ describe('ModelManager & pinned catalog', () => {
 
       // Cancel run1 and IMMEDIATELY start run2 before run1's delayed catch executes!
       expect(mgr.cancelInstall('qwen2.5-coder-1.5b-fim')).toBe(true);
+      expect(firstAborted).toBe(true);
       const retryView = mgr.startInstall('qwen2.5-coder-1.5b-fim');
       expect(retryView.state).toBe('downloading');
 
-      // Wait past run1's delayed catch (25ms); run2 must STILL be active & tracked!
-      await new Promise((r) => setTimeout(r, 50));
+      // Now deliver run1's late abort rejection and flush turns; run2 must STILL be active & tracked!
+      rejectFirst(new DOMException('Aborted', 'AbortError'));
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
       expect(mgr.list()[0]?.state).toBe('downloading');
       expect(() => mgr.startInstall('qwen2.5-coder-1.5b-fim')).toThrow(/already downloading/);
 
@@ -344,7 +349,6 @@ describe('ModelManager & pinned catalog', () => {
       await waitFor('retry install done', () => mgr.list()[0]?.state === 'installed');
       expect(events.at(-1)?.state).toBe('installed');
       expect(readdirSync(join(dir, '.tmp'))).toEqual([]);
-      void rejectFirst;
 
       const installedPath = mgr.installedFile('qwen2.5-coder-1.5b-fim')!.path;
       expect(await mgr.remove('qwen2.5-coder-1.5b-fim')).toBe(true);
@@ -512,6 +516,169 @@ describe('ModelManager & pinned catalog', () => {
       rmSync(installed.path);
       symlinkSync(outside, installed.path);
       expect(mgr.installedFile('silero-vad')).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('supports cancelInstall and remove after dynamic catalog rollback, rejects unsafe ids, prunes old versions, and upgrades outdated requirements', async () => {
+    const dir = makeTempDir('ai-models-dyn-');
+    const vadV1 = Buffer.from('vad-weights-v1');
+    const vadV2 = Buffer.from('vad-weights-v2-updated');
+    const vadV2b = Buffer.from('vad-weights-v2-redigest');
+    const asrV1 = Buffer.from('asr-weights-v1');
+    const asrV2 = Buffer.from('asr-weights-v2');
+    const customV1 = Buffer.from('custom-fim-weights');
+    const mkFile = (filename: string, data: Buffer) => ({
+      key: 'main' as const,
+      filename,
+      url: `https://example.test/${filename}?h=${sha256(data).slice(0, 8)}`,
+      sizeBytes: data.length,
+      sha256: sha256(data),
+    });
+
+    const customModel: CatalogModel = {
+      id: 'custom-fim',
+      role: 'fim',
+      title: 'Custom FIM',
+      version: 'v1',
+      abi: RUNTIME_ABI_VERSION,
+      sizeBytes: customV1.length,
+      license: 'MIT',
+      files: [mkFile('custom.gguf', customV1)],
+    };
+    const customDownloading: CatalogModel = {
+      id: 'custom-dl',
+      role: 'text',
+      title: 'Custom DL',
+      version: 'v1',
+      abi: RUNTIME_ABI_VERSION,
+      sizeBytes: 64,
+      license: 'MIT',
+      files: [mkFile('dl.gguf', Buffer.from('dl-payload'))],
+    };
+
+    let vadSpec: CatalogModel = {
+      id: 'silero-vad',
+      role: 'vad',
+      title: 'VAD',
+      version: 'v1',
+      abi: RUNTIME_ABI_VERSION,
+      sizeBytes: vadV1.length,
+      license: 'MIT',
+      files: [mkFile('vad.onnx', vadV1)],
+    };
+    let asrSpec: CatalogModel = {
+      id: 'sensevoice-int8',
+      role: 'asr',
+      title: 'ASR',
+      version: 'v1',
+      abi: RUNTIME_ABI_VERSION,
+      sizeBytes: asrV1.length,
+      license: 'Apache-2.0',
+      requires: ['silero-vad'],
+      files: [mkFile('asr.onnx', asrV1)],
+    };
+    let catalog: CatalogModel[] = [asrSpec, vadSpec, customModel, customDownloading];
+
+    const payloadByUrl = new Map<string, Buffer>([
+      [vadSpec.files[0]!.url, vadV1],
+      [asrSpec.files[0]!.url, asrV1],
+      [customModel.files[0]!.url, customV1],
+    ]);
+    const fetched: string[] = [];
+    const removedCalls: Array<{ id: string; role: string; paths: readonly string[] }> = [];
+    let dlAborted = false;
+
+    try {
+      const mgr = new ModelManager({
+        modelsDir: dir,
+        resolveCatalog: () => catalog,
+        fetch: async (url, init) => {
+          fetched.push(url);
+          if (url.includes('dl.gguf')) {
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                dlAborted = true;
+                reject(new DOMException('Aborted', 'AbortError'));
+              });
+            });
+          }
+          const body = payloadByUrl.get(url);
+          if (!body) return new Response('missing', { status: 404 });
+          return new Response(body, { status: 200 });
+        },
+        onBeforeRemove: (m, paths) => {
+          removedCalls.push({ id: m.id, role: m.role, paths });
+        },
+        logger: discard,
+      });
+
+      // 1. Install custom-fim and start downloading custom-dl, then roll back catalog to remove both.
+      mgr.startInstall('custom-fim');
+      await waitFor('custom-fim installed', () => mgr.list().find((m) => m.id === 'custom-fim')?.state === 'installed');
+      const customInstalledPath = mgr.installedFile('custom-fim')!.path;
+
+      mgr.startInstall('custom-dl');
+      await waitFor('custom-dl fetch started', () => fetched.some((u) => u.includes('dl.gguf')));
+
+      // Catalog rolls back: custom-fim and custom-dl disappear from catalogEntries().
+      catalog = [asrSpec, vadSpec];
+
+      // cancelInstall works for the stranded active download even though it is no longer in the catalog.
+      expect(mgr.cancelInstall('custom-dl')).toBe(true);
+      expect(dlAborted).toBe(true);
+      expect(readdirSync(join(dir, '.tmp'))).toEqual([]);
+
+      // remove() works for the stranded installed model and invokes onBeforeRemove with its stored role ('fim').
+      expect(await mgr.remove('custom-fim')).toBe(true);
+      expect(removedCalls).toEqual([{ id: 'custom-fim', role: 'fim', paths: [customInstalledPath] }]);
+      expect(existsSync(join(dir, 'custom-fim'))).toBe(false);
+      await expect(mgr.remove('custom-fim')).rejects.toMatchObject({ code: 'not_found', status: 404 });
+
+      // Unsafe segments & dot-prefixed internal dirs (.tmp) are always rejected.
+      for (const badId of ['', '.', '..', '../escape', 'a/b', '.tmp', 'never-installed']) {
+        expect(() => mgr.cancelInstall(badId)).toThrow(/unknown model/);
+        await expect(mgr.remove(badId)).rejects.toMatchObject({ code: 'not_found', status: 404 });
+      }
+      expect(existsSync(join(dir, '.tmp'))).toBe(true);
+
+      // 2. Install sensevoice-int8 + silero-vad at v1.
+      fetched.length = 0;
+      mgr.startInstall('sensevoice-int8');
+      await waitFor('asr v1 installed', () => mgr.list().find((m) => m.id === 'sensevoice-int8')?.state === 'installed');
+      expect(existsSync(join(dir, 'silero-vad', 'v1'))).toBe(true);
+      expect(existsSync(join(dir, 'sensevoice-int8', 'v1'))).toBe(true);
+
+      // 3. Dynamic catalog bumps required silero-vad to v2 (sensevoice-int8 stays v1):
+      //    startInstall('sensevoice-int8') upgrades silero-vad to v2 and prunes silero-vad/v1.
+      vadSpec = { ...vadSpec, version: 'v2', sizeBytes: vadV2.length, files: [mkFile('vad.onnx', vadV2)] };
+      payloadByUrl.set(vadSpec.files[0]!.url, vadV2);
+      catalog = [asrSpec, vadSpec];
+      fetched.length = 0;
+      mgr.startInstall('sensevoice-int8');
+      await waitFor('vad upgraded to v2', () => mgr.installedFile('silero-vad')?.version === 'v2');
+      await waitFor('upgrade settled', () => mgr.list().find((m) => m.id === 'sensevoice-int8')?.state === 'installed');
+      expect(fetched).toEqual([vadSpec.files[0]!.url]);
+      expect(existsSync(join(dir, 'silero-vad', 'v1'))).toBe(false);
+      expect(existsSync(join(dir, 'silero-vad', 'v2'))).toBe(true);
+
+      // 4. Same version v2 on silero-vad but changed sha256 + bumped sensevoice-int8 to v2:
+      //    both are re-installed and sensevoice-int8/v1 is pruned.
+      vadSpec = { ...vadSpec, sizeBytes: vadV2b.length, files: [mkFile('vad.onnx', vadV2b)] };
+      asrSpec = { ...asrSpec, version: 'v2', sizeBytes: asrV2.length, files: [mkFile('asr.onnx', asrV2)] };
+      payloadByUrl.set(vadSpec.files[0]!.url, vadV2b);
+      payloadByUrl.set(asrSpec.files[0]!.url, asrV2);
+      catalog = [asrSpec, vadSpec];
+      fetched.length = 0;
+      mgr.startInstall('sensevoice-int8');
+      await waitFor('asr upgraded to v2', () => mgr.installedFile('sensevoice-int8')?.version === 'v2');
+      await waitFor('v2 upgrade settled', () => mgr.list().find((m) => m.id === 'sensevoice-int8')?.state === 'installed');
+      expect(fetched).toEqual([vadSpec.files[0]!.url, asrSpec.files[0]!.url]);
+      expect(existsSync(join(dir, 'sensevoice-int8', 'v1'))).toBe(false);
+      expect(existsSync(join(dir, 'sensevoice-int8', 'v2'))).toBe(true);
+
+      mgr.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

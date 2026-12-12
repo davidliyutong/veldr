@@ -4,7 +4,7 @@
 //
 // and the same command without arguments when the executable is started by
 // the stable command's name or a platform's link (<data dir>/bin/<slug>-mcp,
-// #machine/vault.ts isMcpLink): the vault's MCP server on stdio, asking the
+// #features/vault/machine/link.ts isMcpLink): the vault's MCP server on stdio, asking the
 // agent of that data directory (or of the instance) through its vault.sock.
 // It ends when its standard input closes or on SIGTERM, SIGINT or SIGHUP,
 // the commands it runs killed first. Status 2: a wrong command line; 1: no
@@ -13,7 +13,7 @@ import { parseArgs } from 'node:util';
 import { HUB_BIN, validInstance } from '#shared/lib/brand.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
 import { parentOf } from '#machine/sys/proc.ts';
-import { mcpSocketPath } from '#machine/vault.ts';
+import { mcpSocketPath } from '#features/vault/machine/link.ts';
 import { dialSocket, serveMcp } from '#features/vault/machine/mcp.ts';
 
 const USAGE = `usage: ${HUB_BIN} mcp [--instance NAME] [--socket PATH]

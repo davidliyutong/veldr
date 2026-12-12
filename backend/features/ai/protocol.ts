@@ -222,7 +222,17 @@ export const cacheFilesQuerySchema = z.object({
 
 export type AiTaskKind = AiTextTask | 'complete' | 'speech';
 
-/** A task's readiness: the provider entry and model its purpose names. */
+/** The task's own choice that a backup stands in for, and why: what it
+ * could not be used for (a reason's code), or how it failed. */
+export interface FallbackFrom {
+  provider: string;
+  model: string;
+  reason: string;
+}
+
+/** A task's readiness: the provider entry and model it runs on now, its
+ * purpose's own or, when that cannot be used, its backup's. Not ready, it
+ * names its own choice and why. */
 export interface TaskAvailability {
   ready: boolean;
   /** The registry entry's id ('' when none is chosen). */
@@ -235,6 +245,8 @@ export interface TaskAvailability {
   reason?: string;
   /** Whether what it sends leaves this computer (an API or a subscription). */
   cloud: boolean;
+  /** Set when it runs on its backup. */
+  fallbackFrom?: FallbackFrom;
 }
 
 export interface StatusResponse {
@@ -265,6 +277,8 @@ export interface TextRunResponse {
   modelVersion?: string;
   usage?: { inputTokens?: number; outputTokens?: number };
   durationMs: number;
+  /** Set when the backup answered (provider and model are the backup's). */
+  fallbackFrom?: FallbackFrom;
 }
 
 /** A review item's outcome: `ok` computed for this request, `cached` read
@@ -285,6 +299,9 @@ export interface ReviewItemResult {
   /** The model that wrote the explanation (items with a summary): the one
    * the provider reported, else the one the purpose names. */
   model?: string;
+  /** The entry that wrote it, when not the response's: a `cacheOnly`
+   * lookup's explanation the purpose's backup wrote. */
+  provider?: string;
   /** When the cached explanation was written (ms since the epoch; `cached` items). */
   createdAt?: number;
 }
@@ -298,6 +315,8 @@ export interface ReviewRunResponse {
   promptVersion: string;
   items: ReviewItemResult[];
   durationMs: number;
+  /** Set when the backup explained the hunks (provider and model are the backup's). */
+  fallbackFrom?: FallbackFrom;
 }
 
 /** What a client reports of what happened after an answer (POST /events):

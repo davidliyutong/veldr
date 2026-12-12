@@ -29,9 +29,11 @@
 
 import { useEffect } from 'react';
 import { create } from 'zustand';
+import { t } from '../../i18n';
 import { conn } from '../../lib/conn';
 import { startVisiblePolling } from '../../lib/scheduler';
 import { useStore } from '../../state/store';
+import type { FileWatchApi } from '../platform';
 import { filesApi, type Entry } from './api';
 import { startPolling } from './poller';
 
@@ -520,3 +522,27 @@ export function useFileGone(m: string, path: string): boolean {
   useEffect(() => (m && path ? watchFile(m, path) : undefined), [m, path]);
   return useGoneFiles((s) => !!path && !!s.gone[key(m, path)]);
 }
+
+export const fileWatchApi: FileWatchApi = {
+  followFile: (m, path, listener, opts) => followFile(m, path, listener, opts),
+  useFileGone,
+  useFileGoneLabel: (m, path) => (useFileGone(m, path) ? t('files.gone') : undefined),
+  getFileGoneLabel: (m, path) => (path && useGoneFiles.getState().gone[key(m, path)] ? t('files.gone') : undefined),
+  subscribeFileGone: (m, path, onChange) => {
+    if (!m || !path) return () => {};
+    const k = key(m, path);
+    const offWatch = watchFile(m, path);
+    let was = !!useGoneFiles.getState().gone[k];
+    const offStore = useGoneFiles.subscribe((s) => {
+      const now = !!s.gone[k];
+      if (now !== was) {
+        was = now;
+        onChange();
+      }
+    });
+    return () => {
+      offStore();
+      offWatch();
+    };
+  },
+};

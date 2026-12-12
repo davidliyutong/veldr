@@ -5,14 +5,7 @@
 
 import { create } from 'zustand';
 import { onFileActivity } from './gone';
-import {
-  FileDecorationsService,
-  serviceRegistry,
-  type DecorationProvider,
-  type FileDecoration,
-  type FileDecorationsApi,
-  type FileTreeOptions,
-} from '../platform';
+import type { DecorationProvider, FileDecoration, FileDecorationsApi, FileTreeOptions } from '../platform';
 
 export type { DecorationProvider, FileDecoration };
 
@@ -127,5 +120,3 @@ export const fileDecorationsApi: FileDecorationsApi = {
   listedNames: (m, dir) => treeBridge?.listedNames(m, dir) ?? [],
   onFileActivity,
 };
-
-serviceRegistry.provide(FileDecorationsService, fileDecorationsApi);

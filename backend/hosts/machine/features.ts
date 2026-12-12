@@ -20,6 +20,7 @@ import { historyMachine } from '#features/history/machine.ts';
 import { monitorMachine } from '#features/monitor/machine.ts';
 import { searchMachine } from '#features/search/machine.ts';
 import { usageMachine } from '#features/usage/machine.ts';
+import { vaultMachine } from '#features/vault/machine.ts';
 import { vscodeMachine } from '#features/vscode/machine.ts';
 import { carriedEncoder, carriedGPUPick, carriedGUIHelper } from './carried.ts';
 
@@ -37,6 +38,7 @@ export function machineFeatures(): MachineSide[] {
     chatMachine(),
     databasesMachine(),
     collabMachine(),
+    vaultMachine(),
     guiMachine({
       helper: async () => {
         const h = await carriedGUIHelper();

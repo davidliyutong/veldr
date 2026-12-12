@@ -194,23 +194,23 @@ describe('two hubs of one display', () => {
     // The viewer's input does not reach the helper; the controller's does.
     const inputs = () => fake.got.filter((m) => m.t === In.Button);
     await b.send({ cmd: 'button', id: 5, x: 5, y: 6, button: 1, down: true });
-    await new Promise((res) => setTimeout(res, 200));
-    expect(inputs()).toHaveLength(0);
     await a.send({ cmd: 'button', id: 5, x: 12, y: 34, button: 1, down: true });
     await until(() => inputs().length === 1, 'the click');
     const click = inputs()[0].p;
     expect([click.readUInt32LE(0), click.readInt32LE(4), click.readInt32LE(8), click[12], click[13]]).toEqual([5, 12, 34, 1, 1]);
-    // A command of the wrong shape is dropped.
+    // A command of the wrong shape is dropped (ordered before the follow-up button release on a's stream).
     await a.send({ cmd: 'key', id: 5, keycode: 'A', down: true });
     await a.send({ cmd: 'key', id: 5, keycode: 3, down: true }); // not an X keycode
-    await new Promise((res) => setTimeout(res, 100));
+    await a.send({ cmd: 'button', id: 5, x: 12, y: 34, button: 1, down: false });
+    await until(() => inputs().length === 2, 'follow-up button after malformed keys');
     expect(fake.got.filter((m) => m.t === In.Key)).toHaveLength(0);
 
-    // b takes control: held keys and buttons are let go.
+    // b takes control: held keys and buttons are let go, and b's earlier viewer click was ignored.
     a.events.length = 0;
     await b.send({ cmd: 'control', id: 0 });
     await b.role(true);
     await a.role(false);
+    expect(inputs()).toHaveLength(2);
     expect(fake.got.some((m) => m.t === In.Release)).toBe(true);
     // b leaves: a controls again.
     a.events.length = 0;
@@ -259,11 +259,14 @@ describe('two hubs of one display', () => {
     const r = await guiRig({
       startWM: () => {
         started++;
-        setTimeout(() => fake.emit(Out.Ready, Buffer.from([0, 0, 10, 0, 6])), 50);
         return fake.proc;
       },
     });
-    const hubs = await Promise.all([attach(r), attach(r, r.connect('hub-2'))]);
+    const attaching = Promise.all([attach(r), attach(r, r.connect('hub-2'))]);
+    await until(() => started === 1, 'window manager started');
+    await new Promise((res) => setTimeout(res, 0));
+    fake.emit(Out.Ready, Buffer.from([0, 0, 10, 0, 6]));
+    const hubs = await attaching;
     const roles = () => hubs.map((c) => c.events.find((e) => e.ev === 'role'));
     await until(() => roles().every(Boolean), 'both roles');
     expect(roles().filter((e) => e!.control)).toHaveLength(1);
@@ -334,7 +337,7 @@ describe('two hubs of one display', () => {
     const fake = fakeHelper();
     const r = await guiRig({
       startWM: () => {
-        setTimeout(() => fake.proc.end(), 10);
+        setTimeout(() => fake.proc.end(), 0);
         return { ...fake.proc, stderr: () => 'gui-wm: another window manager runs on the display' };
       },
     });

@@ -1,89 +1,29 @@
 // Where a machine's sessions are on screen, for the phones' lock-screen
-// notifications (docs/features/53-mobile-pwa.md#notifications): the terminals
-// and chats in the panes of the machine's layout, the document `layout` of its
-// terminal core that every client shares (web/src/term/layout.ts,
-// docs/features/22-terminal-protocol.md), and whether a tab or workspace that
-// holds them is muted.
-//
-//   - layoutPlacements reads a document tolerantly and only what it needs: a
-//     terminal leaf {terminal}, a chat pane {view: {plugin: chat, kind: chat,
-//     chat}}, the children of any other node, `muted: true` of tabs and
-//     workspaces. A document never written has no panes; a value of a shape
-//     it does not know is null: unknown, and the caller notifies (a phone is
-//     rather told once too often than not told of an approval).
-//   - LayoutCache keeps each machine's placements until the layout changes
-//     (the terminal core's doc events, which a read over a followed
-//     connection is `watched` by) or, for a read nothing follows, a short
-//     while; bounded in machines, a failed read retried after a pause.
+// notifications (docs/features/53-mobile-pwa.md#notifications): re-exports the
+// pure layout parser from ../lib/layout.ts (relative import so the Mobile PWA
+// resolves it without backend's subpath map) and provides LayoutCache, which
+// keeps each machine's placements until the layout changes (the terminal core's
+// doc events, which a read over a followed connection is `watched` by) or, for
+// a read nothing follows, a short while; bounded in machines, a failed read
+// retried after a pause.
+import { layoutPlacements, type LayoutPlacements } from '../lib/layout.ts';
 
-/** The terminal core's document that holds a machine's layout. */
-export const LAYOUT_DOCUMENT = 'layout';
-
-/** For each terminal address and chat id in a layout's panes: whether one of
- * its panes is in a tab and workspace neither of which is muted. */
-export interface LayoutPlacements {
-  readonly terminals: ReadonlyMap<string, boolean>;
-  readonly chats: ReadonlyMap<string, boolean>;
-}
-
-/** Where a session is: in an unmuted pane, only in muted ones, in none. */
-export type Placement = 'shown' | 'muted' | 'unplaced';
-
-/** How deep a pane tree is walked. */
-const MAX_DEPTH = 64;
-
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-
-/** The placements a layout document holds: doc.get's answer ({name, version,
- * value}) or its value. A document never written (value null) has no panes;
- * a value of no shape this reading knows (neither the version 2 workspaces
- * nor the version 1 tabs) is null. */
-export function layoutPlacements(doc: unknown): LayoutPlacements | null {
-  const value = isObject(doc) && 'value' in doc && !('workspaces' in doc) && !('tabs' in doc) ? doc.value : doc;
-  const terminals = new Map<string, boolean>();
-  const chats = new Map<string, boolean>();
-  if (value === null || value === undefined) return { terminals, chats };
-  if (!isObject(value)) return null;
-  const place = (into: Map<string, boolean>, key: string, shown: boolean) => into.set(key, (into.get(key) ?? false) || shown);
-  const walk = (node: unknown, shown: boolean, depth: number): void => {
-    if (!isObject(node) || depth > MAX_DEPTH) return;
-    if (typeof node.terminal === 'string' && node.terminal) return void place(terminals, node.terminal, shown);
-    const view = node.view;
-    if (isObject(view)) {
-      if (view.plugin === 'chat' && view.kind === 'chat' && typeof view.chat === 'string' && view.chat) place(chats, view.chat, shown);
-      return;
-    }
-    if (Array.isArray(node.children)) for (const c of node.children) walk(c, shown, depth + 1);
-  };
-  const tabs = (list: unknown, workspaceMuted: boolean) => {
-    if (!Array.isArray(list)) return;
-    for (const tab of list) if (isObject(tab)) walk(tab.root, !workspaceMuted && tab.muted !== true, 0);
-  };
-  if (Array.isArray(value.workspaces)) {
-    // As the clients read it: a workspace whose id an earlier one has is none.
-    const seen = new Set<string>();
-    for (const ws of value.workspaces) {
-      if (!isObject(ws)) continue;
-      if (typeof ws.id === 'string' && ws.id) {
-        if (seen.has(ws.id)) continue;
-        seen.add(ws.id);
-      }
-      tabs(ws.tabs, ws.muted === true);
-    }
-    return { terminals, chats };
-  }
-  if (Array.isArray(value.tabs)) {
-    tabs(value.tabs, false);
-    return { terminals, chats };
-  }
-  return null;
-}
-
-/** Where a terminal (by its address) or a chat (by its id) is in a layout. */
-export function placementOf(p: LayoutPlacements, session: { readonly terminal?: string; readonly chatId?: string }): Placement {
-  const shown = session.terminal ? p.terminals.get(session.terminal) : session.chatId ? p.chats.get(session.chatId) : undefined;
-  return shown === undefined ? 'unplaced' : shown ? 'shown' : 'muted';
-}
+export {
+  CHAT_LAYOUT_VIEW_KIND,
+  CHAT_WIRE_PLUGIN,
+  LAYOUT_DOCUMENT,
+  isChatPluginEnvelope,
+  layoutPlacements,
+  layoutTerminalWorkspaces,
+  makeChatLayoutView,
+  parseChatLayoutView,
+  placementOf,
+  type ChatLayoutView,
+  type ChatLayoutViewWire,
+  type ChatPluginEnvelope,
+  type LayoutPlacements,
+  type Placement,
+} from '../lib/layout.ts';
 
 /** A machine's layout document as read. */
 export interface LayoutRead {

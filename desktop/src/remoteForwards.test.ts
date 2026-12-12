@@ -80,7 +80,9 @@ test('RemoteForwardsManager disarms reaper at startup with 0 forwards, arms only
   }
 });
 
-test('RemoteForwardsManager single-shot timer reaps idle auto forward and disarms once empty', async () => {
+test('RemoteForwardsManager single-shot timer reaps idle auto forward and disarms once empty', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let nowMs = 1_000_000;
   const session = fakeSession();
   const mgr = new RemoteForwardsManager({
     sessions: {
@@ -91,7 +93,12 @@ test('RemoteForwardsManager single-shot timer reaps idle auto forward and disarm
     listen: fakeListener(),
     openForwardStream: () => ({}) as unknown as MuxStream,
     idleMs: () => 50,
+    now: () => nowMs,
   });
+  const advance = (ms: number) => {
+    nowMs += ms;
+    t.mock.timers.tick(ms);
+  };
 
   try {
     mgr.startReaper();
@@ -103,16 +110,13 @@ test('RemoteForwardsManager single-shot timer reaps idle auto forward and disarm
     assert.equal(mgr.hasReapTimer, true);
 
     // Touching the auto forward mid-window reschedules expiry and keeps it alive.
-    await new Promise((r) => setTimeout(r, 30));
+    advance(30);
     assert.equal((await mgr.open('hub-1', { m: 'local', port: 4001 })).ok, true);
-    await new Promise((r) => setTimeout(r, 30));
+    advance(30);
     assert.equal(mgr.list('hub-1').forwards.length, 2);
 
-    // Wait for single-shot expiry; auto forward is reaped, manual stays, timer disarms.
-    const deadline = Date.now() + 2000;
-    while (mgr.list('hub-1').forwards.length > 1 && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 15));
-    }
+    // Advance past single-shot expiry; auto forward is reaped, manual stays, timer disarms.
+    advance(21);
     assert.deepEqual(
       mgr.list('hub-1').forwards.map((f) => [f.port, f.mode]),
       [[3001, 'manual']],
@@ -164,6 +168,18 @@ function manager(o: {
   retryDelaysMs?: number[];
 }) {
   const events: RemoteForwardsChangedEvent[] = [];
+  const waiters = new Set<() => void>();
+  const wait = (ok: () => boolean): Promise<void> => {
+    if (ok()) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const check = () => {
+        if (!ok()) return;
+        waiters.delete(check);
+        resolve();
+      };
+      waiters.add(check);
+    });
+  };
   const session = () => ({ caps: o.caps?.() ?? [FORWARD_STREAM_CAPABILITY] }) as unknown as HublinkSession;
   const snapshot = () =>
     (o.connected?.() ?? true) ? { state: 'connected' as const, session: session() } : { state: 'connecting' as const };
@@ -174,20 +190,15 @@ function manager(o: {
     getDeviceId: () => o.deviceId?.() ?? 'dev-1',
     listen: o.lo.listen,
     openForwardStream: () => ({}) as unknown as MuxStream,
-    onChanged: (ev) => void events.push(ev),
+    onChanged: (ev) => {
+      events.push(ev);
+      for (const fn of [...waiters]) fn();
+    },
     store: o.store,
     retryDelaysMs: o.retryDelaysMs ?? [],
   });
-  return { mgr, events, session };
+  return { mgr, events, session, wait };
 }
-
-const until = async (what: string, ok: () => boolean) => {
-  const deadline = Date.now() + 2000;
-  while (!ok()) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-    await new Promise((r) => setTimeout(r, 5));
-  }
-};
 
 const saved = (port: number, o: Partial<SavedRemoteForward> = {}): SavedRemoteForward => ({
   hubId: 'hub-1',
@@ -239,7 +250,7 @@ test('kept forwards come back once their Hub is connected, on the local port the
   const store = memoryStore([saved(4000, { local: 4100, label: 'API' }), saved(80, { local: 10080 }), saved(5000, { hubId: 'hub-2' })]);
   let connected = false;
   const lo = loopback();
-  const { mgr, events, session } = manager({ store, lo, connected: () => connected });
+  const { mgr, events, session, wait } = manager({ store, lo, connected: () => connected });
   try {
     // The app started: nothing listens before the Hub's connection.
     assert.equal(lo.binds(), 0);
@@ -254,7 +265,7 @@ test('kept forwards come back once their Hub is connected, on the local port the
     );
     connected = true;
     mgr.onHubReconnected('hub-1', session());
-    await until('the forwards', () => mgr.list('hub-1').forwards.length === 2);
+    await wait(() => mgr.list('hub-1').forwards.length === 2);
     assert.deepEqual(
       mgr.list('hub-1').forwards.map((f) => [f.port, f.local, f.mode, f.label, f.created]),
       [
@@ -275,14 +286,19 @@ test('kept forwards come back once their Hub is connected, on the local port the
   assert.equal(store.recs.length, 3);
 });
 
-test('a kept forward whose local port was taken is listed, never made on another port, and tried a bounded number of times', async () => {
+test('a kept forward whose local port was taken is listed, never made on another port, and tried a bounded number of times', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const store = memoryStore([saved(4000, { label: 'API' })]);
   const lo = loopback();
   lo.taken.add(4000);
-  const { mgr, session } = manager({ store, lo, retryDelaysMs: [5, 5] });
+  const { mgr, session, wait } = manager({ store, lo, retryDelaysMs: [5, 5] });
   try {
     mgr.onHubReconnected('hub-1', session());
-    await until('the tries to end', () => {
+    await wait(() => mgr.list('hub-1').unrestored?.[0]?.attempts === 1);
+    t.mock.timers.tick(5);
+    await wait(() => mgr.list('hub-1').unrestored?.[0]?.attempts === 2);
+    t.mock.timers.tick(5);
+    await wait(() => {
       const u = mgr.list('hub-1').unrestored?.[0];
       return u?.attempts === 3 && !u.retrying;
     });
@@ -292,7 +308,8 @@ test('a kept forward whose local port was taken is listed, never made on another
       [[4000, 4000, 'API', 'port_in_use']],
     );
     assert.equal(lo.binds(), 0);
-    await new Promise((r) => setTimeout(r, 30));
+    t.mock.timers.tick(10_000);
+    await new Promise((r) => setImmediate(r));
     assert.equal(mgr.list('hub-1').unrestored?.[0]?.attempts, 3);
 
     // Retry by the user, and a pane asking, are on that port too.
@@ -319,10 +336,10 @@ test('the Hub connecting again tries the kept forwards anew', async () => {
   const store = memoryStore([saved(4000)]);
   const lo = loopback();
   lo.taken.add(4000);
-  const { mgr, session } = manager({ store, lo });
+  const { mgr, session, wait } = manager({ store, lo });
   try {
     mgr.onHubReconnected('hub-1', session());
-    await until('the try', () => mgr.list('hub-1').unrestored?.[0]?.error === 'port_in_use');
+    await wait(() => mgr.list('hub-1').unrestored?.[0]?.error === 'port_in_use');
     mgr.onHubDisconnected('hub-1');
     assert.deepEqual(
       mgr.list('hub-1').unrestored?.map((u) => [u.error, u.retrying]),
@@ -330,7 +347,7 @@ test('the Hub connecting again tries the kept forwards anew', async () => {
     );
     lo.taken.delete(4000);
     mgr.onHubReconnected('hub-1', session());
-    await until('the forward', () => mgr.list('hub-1').forwards.length === 1);
+    await wait(() => mgr.list('hub-1').forwards.length === 1);
   } finally {
     mgr.closeAll();
   }
@@ -361,7 +378,7 @@ test('kept forwards are for the same Hub and device identity only', async () => 
       [4001],
     );
     t.mgr.onHubReconnected('hub-1', t.session());
-    await until('the forward', () => t.mgr.list('hub-1').forwards.length === 1);
+    await t.wait(() => t.mgr.list('hub-1').forwards.length === 1);
     assert.deepEqual(
       store.recs.map((r) => [r.deviceId, r.port]),
       [['dev-1', 4001]],

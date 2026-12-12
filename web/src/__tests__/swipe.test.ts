@@ -24,10 +24,10 @@ import { Files, GitBranch, Search } from 'lucide-react';
 import { isMac } from '../keys';
 import { actions } from '../actions';
 import type { PluginDef } from '../plugins/api';
-import { allPlugins, definePlugins } from '../plugins/registry';
 import { useStore } from '../state/store';
 import { useTerms } from '../state/terms';
 import { useSettings } from '../settings';
+import { withPlugins } from './fixtures';
 import {
   agentKey,
   agentOfKey,
@@ -37,6 +37,7 @@ import {
   keyboardFrames,
   onSwipeWheel,
   resetSwipe,
+  SETTINGS_TAB_ID,
   swipeSign,
   useSwipe,
   workspaceKey,
@@ -137,7 +138,7 @@ const shownTab = () => {
 };
 
 describe('the swipe', () => {
-  const saved = [...allPlugins()];
+  withPlugins([plugin('git', GitBranch), plugin('files'), plugin('search', Search)]);
   const mod = isMac ? { metaKey: true } : { altKey: true };
   const key = isMac ? 'Meta' : 'Alt';
   const haptic = vi.fn();
@@ -177,7 +178,6 @@ describe('the swipe', () => {
   }
 
   beforeEach(() => {
-    definePlugins([plugin('git', GitBranch), plugin('files'), plugin('search', Search)]);
     useStore.setState({ railOrder: ['git', 'files', 'search'], hiddenRailPanels: [], panel: 'git', lastPanel: 'git' });
     bridge.shell = { haptic };
     haptic.mockClear();
@@ -193,10 +193,16 @@ describe('the swipe', () => {
     vi.restoreAllMocks();
     document.querySelector('.modal-backdrop')?.remove();
     document.querySelector('.sidebar')?.remove();
-    useStore.setState({ railOrder: [], hiddenRailPanels: [], panel: undefined, lastPanel: undefined, machineId: undefined });
+    useStore.setState({
+      railOrder: [],
+      hiddenRailPanels: [],
+      panel: undefined,
+      lastPanel: undefined,
+      machineId: undefined,
+      settingsTab: undefined,
+    });
     useTerms.setState({ machines: {} });
     useSettings.setState({ values: {} });
-    definePlugins(saved);
     bridge.shell = undefined;
   });
 
@@ -279,6 +285,27 @@ describe('the swipe', () => {
       window.dispatchEvent(new KeyboardEvent('keyup', { key }));
       move(7);
       expect(pick()).toBe('search');
+    });
+
+    it('with panels at the bottom too, steps through the group of the panel shown last, the dock showing the pick', () => {
+      useStore.setState({ panelPlaces: { files: 'bottom', search: 'bottom' }, dock: 'files', lastDock: 'files', lastPlace: 'bottom' });
+      try {
+        wheel(2);
+        expect(useSwipe.getState()).toMatchObject({ target: 'panel', ids: ['files', 'search'] });
+        expect(pick()).toBe('files');
+        move(6);
+        expect(pick()).toBe('search');
+        window.dispatchEvent(new KeyboardEvent('keyup', { key }));
+        expect(useStore.getState()).toMatchObject({ dock: 'search', panel: 'git' });
+        // The right sidebar shown last: its group.
+        useStore.getState().setPanel('git');
+        pause();
+        wheel(2);
+        expect(useSwipe.getState().ids).toEqual(['git']);
+        endSwipe(false);
+      } finally {
+        useStore.setState({ panelPlaces: {}, dock: undefined, lastDock: undefined, lastPlace: 'right' });
+      }
     });
 
     it("a hidden sidebar's first step opens it on the tool shown last; a swipe that picks nothing leaves it hidden", () => {
@@ -451,6 +478,29 @@ describe('the swipe', () => {
       tabs(1);
       expect(sideways(40).taken).toBe(false);
       expect(useSwipe.getState().target).toBeUndefined();
+    });
+
+    it('goes on to the settings tab, the bar’s last, and back from it to any tab, the one selected under it too', () => {
+      tabs(2);
+      useStore.setState({ settingsTab: { view: {}, active: false } });
+      slide(6 + 10);
+      expect(useSwipe.getState()).toMatchObject({ target: 'tab', ids: ['t1', 't2', SETTINGS_TAB_ID] });
+      expect(pick()).toBe(SETTINGS_TAB_ID);
+      window.dispatchEvent(new KeyboardEvent('keyup', { key }));
+      expect(useStore.getState().settingsTab?.active).toBe(true);
+      expect(selected).toEqual([]);
+      // From the settings tab shown, back to the layout's tab it lies over.
+      pause();
+      slide(6 + 10, -1);
+      expect(pick()).toBe('t1');
+      window.dispatchEvent(new KeyboardEvent('keyup', { key }));
+      expect(selected).toEqual([0]);
+      // One tab of the layout and the settings tab make two.
+      pause();
+      tabs(1);
+      useStore.setState({ settingsTab: { view: {}, active: true } });
+      slide(7, -1);
+      expect(pick()).toBe('t1');
     });
   });
   describe('through the workspaces, up and down over the left sidebar', () => {

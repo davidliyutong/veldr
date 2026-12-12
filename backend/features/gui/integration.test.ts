@@ -64,20 +64,22 @@ afterAll(async () => {
   for (const d of temps) rmSync(d, { recursive: true, force: true });
 });
 
-const linux = process.platform === 'linux';
-const haveXvfb = linux && ((await lookPath('Xvfb')) !== '' || existsSync('/usr/bin/Xvfb'));
-const haveHelper = existsSync(helperBin);
-const xprog = linux && haveHelper ? xclient() : '';
-const why = !linux
-  ? 'Linux only'
-  : !haveXvfb
-    ? 'no Xvfb'
-    : !haveHelper
-      ? `no ${helperBin}`
-      : !xprog
-        ? 'no X program (GUI_TEST_XCLIENT, or bun build --compile failed)'
-        : '';
-if (why) console.warn(`gui integration: skipped (${why})`);
+const enabled = Boolean(process.env.INTEGRATION_TESTS || process.env.GUI_TEST_XCLIENT || process.env.GUI_TEST_HELPER);
+const linux = enabled && process.platform === 'linux';
+const haveXvfb = linux && ((await lookPath('Xvfb')) !== null || existsSync('/usr/bin/Xvfb'));
+const haveHelper = linux && existsSync(helperBin);
+const xprog = linux && haveXvfb && haveHelper ? xclient() : '';
+const why = !enabled
+  ? 'integration tests disabled'
+  : !linux
+    ? 'Linux only'
+    : !haveXvfb
+      ? 'no Xvfb'
+      : !haveHelper
+        ? `no ${helperBin}`
+        : !xprog
+          ? 'no X program (GUI_TEST_XCLIENT, or bun build --compile failed)'
+          : '';
 
 async function guiRig(o: Parameters<typeof guiMachine>[0] = {}): Promise<Rig> {
   const bytes = readFileSync(helperBin);

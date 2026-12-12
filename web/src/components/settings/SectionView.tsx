@@ -1,9 +1,7 @@
 // Renders one settings section (its title, color theme swatches, plugin custom
-// layout or plain grouped SettingRow list, Full Disk Access row, and GUI status).
+// layout or plain grouped SettingRow list, and Full Disk Access row).
 
 import { Suspense, useState, type ReactNode } from 'react';
-import { GuiEnableButton, GuiMachineStatus } from '../../gui/GuiMenus';
-import { GuiGpuChoice, GuiOverridesPanel, GuiPendingNote } from '../../gui/GuiGpus';
 import { t } from '../../i18n';
 import type { MachineState } from '../../lib/machine';
 import type { PluginDef, PluginSettingsDef } from '../../plugins/api';
@@ -13,6 +11,7 @@ import { builtinSettingOwners, useSettings, type SettingDef } from '../../settin
 import { ThemeColors } from './Colors';
 import { FullDiskAccess } from './FullDiskAccess';
 import { useStore } from '../../state/store';
+import { Tooltip } from '../../ui';
 import { groupLabel, sectionLabel, shownInRows, unmet } from './helpers';
 import { RequirementNote, SettingRow } from './SettingRow';
 
@@ -145,9 +144,11 @@ export function SectionView({
       {heading && (
         <h3>
           {onOpenPage ? (
-            <button type="button" className="link" title={t('settings.search.showInPage')} onClick={onOpenPage}>
-              {title ?? sectionLabel(id)}
-            </button>
+            <Tooltip content={t('settings.search.showInPage')}>
+              <button type="button" className="link" onClick={onOpenPage}>
+                {title ?? sectionLabel(id)}
+              </button>
+            </Tooltip>
           ) : (
             (title ?? sectionLabel(id))
           )}
@@ -188,20 +189,6 @@ export function SectionView({
         </>
       )}
       {fullDiskAccess && <FullDiskAccess viewOnly={viewOnly} />}
-      {id === 'gui' && machine && machine.kind !== 'local' && (
-        <div className="setting">
-          <div className="setting-head">
-            <span className="setting-title">{t('gui.display')}</span>
-          </div>
-          <div className="setting-control row-gap">
-            <GuiMachineStatus m={machine.id} />
-            <GuiEnableButton m={machine.id} disabled={viewOnly} />
-          </div>
-          <GuiPendingNote m={machine.id} disabled={viewOnly} />
-          <GuiOverridesPanel m={machine.id} disabled={viewOnly} />
-        </div>
-      )}
-      {id === 'gui' && machine && machine.kind !== 'local' && <GuiGpuChoice m={machine.id} disabled={viewOnly} />}
     </section>
   );
 }

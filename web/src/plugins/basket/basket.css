@@ -1,0 +1,22 @@
+/* The context basket's panel and its status bar item (BasketPanel.tsx,
+ * StatusItem.tsx). */
+.basket-panel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.basket-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+
+.basket-status .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}

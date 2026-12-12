@@ -24,7 +24,7 @@ const GOAWAY_NORMAL = 0;
 const GOAWAY_PROTO = 1;
 
 export interface Config {
-  /** Window a stream grows to (hashicorp MaxStreamWindowSize). */
+  /** Default receive window (hashicorp MaxStreamWindowSize) and maximum data frame size. */
   maxStreamWindow: number;
   /** Streams waiting to be accepted, and SYNs in flight. */
   acceptBacklog: number;
@@ -190,7 +190,8 @@ export class Stream extends Duplex {
         await new Promise<void>((r) => this.sendWaiters.push(r));
         continue;
       }
-      const n = Math.min(this.sendWindow, b.length - off);
+      // A larger receive window grants more credit while the frame limit stays fixed.
+      const n = Math.min(this.sendWindow, this.session.config.maxStreamWindow, b.length - off);
       const flags = this.sendFlags();
       this.sendWindow -= n;
       await this.session.sendData(header(T_DATA, flags, this.id, n), b.subarray(off, off + n));
@@ -346,7 +347,7 @@ export class Session implements StreamMux {
   private bodyBytes = 0;
   private drainWaiters: Array<() => void> = [];
   private blocked = false;
-  private pings = new Map<number, () => void>();
+  private pings = new Map<number, { ok: () => void; fail: (err: Error) => void }>();
   private pingId = 0;
   private keepAliveTimer?: NodeJS.Timeout;
   private closeErr?: Error;
@@ -476,7 +477,7 @@ export class Session implements StreamMux {
     return true;
   }
 
-  async ping(): Promise<number> {
+  async ping(timeoutMs = this.config.writeTimeoutMs): Promise<number> {
     if (this.closed) throw errSessionShutdown();
     const id = this.pingId++ >>> 0;
     const start = performance.now();
@@ -484,10 +485,17 @@ export class Session implements StreamMux {
       const t = setTimeout(() => {
         this.pings.delete(id);
         rej(new YamuxError('ping timeout', 'ETIMEDOUT'));
-      }, this.config.writeTimeoutMs);
-      this.pings.set(id, () => {
-        clearTimeout(t);
-        res(performance.now() - start);
+      }, timeoutMs);
+      t.unref?.();
+      this.pings.set(id, {
+        ok: () => {
+          clearTimeout(t);
+          res(performance.now() - start);
+        },
+        fail: (err) => {
+          clearTimeout(t);
+          rej(err);
+        },
       });
       this.sendControl(header(T_PING, SYN, 0, id));
     });
@@ -518,6 +526,8 @@ export class Session implements StreamMux {
     this.acceptQueue = [];
     for (const w of this.acceptWaiters) w.rej(err ?? errSessionShutdown());
     this.acceptWaiters = [];
+    for (const p of this.pings.values()) p.fail(err ?? errSessionShutdown());
+    this.pings.clear();
     for (const f of this.synWaiters) f();
     for (const f of this.drainWaiters) f();
     for (const f of this.closeListeners) f(err);
@@ -566,9 +576,9 @@ export class Session implements StreamMux {
           case T_PING:
             if (flags & SYN) this.sendControl(header(T_PING, ACK, 0, length));
             else {
-              const f = this.pings.get(length);
+              const p = this.pings.get(length);
               this.pings.delete(length);
-              f?.();
+              p?.ok();
             }
             break;
           case T_GOAWAY:

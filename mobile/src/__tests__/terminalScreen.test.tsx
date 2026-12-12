@@ -28,6 +28,7 @@ vi.mock('../../../web/src/vt/renderer.ts', async (a) => (await import('./vtStage
 
 import { forgetClientScope, setClientScope } from '../../../web/src/lib/clientScope.ts';
 import { paneHandle } from '../../../web/src/state/panes.ts';
+import { tooltipText } from '../../../web/src/__tests__/tooltipText.ts';
 import { t } from '../i18n/index.ts';
 import { MobileOpsClient } from '../ops/index.ts';
 import { sessionKey, useMobileStore } from '../state/mobileStore.ts';
@@ -44,11 +45,9 @@ import {
 import { KEYBAR_PAGE_KEY } from '../ui/KeyBar.tsx';
 import { TerminalScreen } from '../ui/TerminalScreen.tsx';
 import { createFakeLink, type FakeLink, type SentOp } from './fakeLink.ts';
-import { stage, view } from './vtStage.ts';
+import { resized, stage, view } from './vtStage.ts';
 import { teardown } from './teardown.ts';
 import { HINTS_KEY, resetHints } from '../ui/GestureHint.tsx';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const M = 'local';
 const T = 't1';
@@ -186,7 +185,6 @@ describe('a terminal another client sizes', () => {
     // The phone turns, the keyboard opens: nothing is resized.
     view.w = 844;
     view.h = 300;
-    const { resized } = await import('./vtStage.ts');
     resized(container!.querySelector('.m-term-view')!);
     await flush(300);
     // Another client resizes it: the emulator follows, the phone asks nothing.
@@ -265,7 +263,6 @@ describe('a terminal wider than the screen', () => {
     expect(viewEl().scrollLeft).toBeGreaterThan(moved);
     // The keyboard opens: the view shortens, the cursor's row stays in it.
     view.h = 200;
-    const { resized } = await import('./vtStage.ts');
     resized(viewEl());
     await flush(50);
     const top = Number.parseFloat(ta.style.top);
@@ -371,10 +368,14 @@ describe('the key bar', () => {
     await press('home');
     await press('ctrl');
     expect(container!.querySelector('.m-key[data-key="ctrl"]')!.getAttribute('aria-pressed')).toBe('true');
-    key(ta, { key: 'c', code: '' });
+    act(() => {
+      key(ta, { key: 'c', code: '' });
+    });
     await flush();
     // Held once: the next character goes plain.
-    key(ta, { key: 'c', code: '' });
+    act(() => {
+      key(ta, { key: 'c', code: '' });
+    });
     await press('shift');
     await press('tab');
     await flush();
@@ -399,6 +400,17 @@ describe('the key bar', () => {
     expect(n).toBeGreaterThanOrEqual(3);
     expect(typed()).toHaveLength(n);
     expect(new Set(typed())).toEqual(new Set(['\x1bOA']));
+  });
+
+  it('names a key drawn as an icon that a hold does not repeat in the kit’s hint, never a native title', async () => {
+    await mount();
+    await attach();
+    const hide = container!.querySelector<HTMLButtonElement>('.m-key[data-key="hideKeyboard"]')!;
+    expect(hide.getAttribute('aria-label')).toBe(t('terminal.key.hideKeyboard'));
+    expect(tooltipText(hide)).toBe(t('terminal.key.hideKeyboard'));
+    // A held arrow repeats: no hint to show over it.
+    expect(tooltipText(container!.querySelector<HTMLButtonElement>('.m-key[data-key="up"]')!)).toBeNull();
+    expect(container!.querySelectorAll('.m-keybar [title]')).toHaveLength(0);
   });
 });
 

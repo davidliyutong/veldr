@@ -45,9 +45,18 @@ export interface Timing {
   drainGraceMs: number;
   /** How long an agent may take to send the header of a stream it opened. */
   headerTimeoutMs: number;
-  /** How long a previously ready SSH machine auto-retries on SSHTimeoutError
-   * (e.g. while a remote host reboots) before parking for manual Retry. */
+  /** How long a previously ready SSH machine (or one resumed after OS sleep)
+   * auto-retries quickly on SSHTimeoutError (e.g. while a remote host reboots
+   * or a VPN tunnel re-handshakes) before falling back to slow periodic
+   * retries. */
   rebootRetryMs: number;
+  /** Initial and maximum interval for slow periodic retries on SSHTimeoutError
+   * once outside the fast recovery window. */
+  timeoutRetryMinMs: number;
+  timeoutRetryMaxMs: number;
+  /** How long a post-resume liveness probe waits before tearing down a
+   * half-open SSH session so it reconnects immediately. */
+  resumeProbeTimeoutMs: number;
 }
 
 export const DEFAULT_TIMING: Timing = {
@@ -59,6 +68,9 @@ export const DEFAULT_TIMING: Timing = {
   drainGraceMs: 2000,
   headerTimeoutMs: 15_000,
   rebootRetryMs: 180_000,
+  timeoutRetryMinMs: 15_000,
+  timeoutRetryMaxMs: 120_000,
+  resumeProbeTimeoutMs: 5_000,
 };
 
 const STABLE_SESSION_MS = 30_000;
@@ -140,6 +152,9 @@ export class Machine {
   private attempt: AbortController | null = null;
   /** True after stop() until wake() or setEnabled(): parked for Retry/Disable. */
   private paused = false;
+  /** Set by resume() (OS wake-from-sleep) to open a fresh fast-recovery window
+   * on the next retry or timeout. */
+  private resumeRecovery = false;
   /** Last error/failure seen in the current retry sequence, kept if stopped mid-dial. */
   private lastError?: string;
   private lastFailure?: string;
@@ -286,8 +301,29 @@ export class Machine {
   stop(): void {
     if (this.connected || !this.enabled || this.unusable) return;
     this.paused = true;
+    this.resumeRecovery = false;
     this.attempt?.abort(new Error('stopped'));
     this.retry.wake();
+  }
+
+  /** Handles OS wake-from-sleep: probes an open SSH session immediately so a
+   * half-open connection (e.g. a VPN tunnel re-handshaking after sleep) fails
+   * fast and reconnects, or wakes a waiting retry into a fresh fast-recovery
+   * window. Disabled, unusable or user-stopped machines are not affected.
+   * Returns true when probed or woken, false when skipped. */
+  resume(): boolean {
+    if (!this.enabled || this.unusable || this.paused || this.kind !== 'ssh') return false;
+    const sess = this.session;
+    if (sess && !sess.closed) {
+      this.resumeRecovery = true;
+      void sess.probeLiveness(this.timing.resumeProbeTimeoutMs).then((alive) => {
+        if (alive && this.session === sess) this.resumeRecovery = false;
+      });
+      return true;
+    }
+    this.resumeRecovery = true;
+    this.retry.wake();
+    return true;
   }
 
   /** The live agent session; fails offline without one. */
@@ -392,6 +428,7 @@ export class Machine {
     if (this.enabled === on) return false;
     this.enabled = on;
     this.paused = false;
+    this.resumeRecovery = false;
     this.lastError = undefined;
     this.lastFailure = undefined;
     if (this.unusable) {
@@ -434,9 +471,18 @@ export class Machine {
   private async connect(signal: AbortSignal): Promise<void> {
     const t = this.timing;
     let backoff = t.backoffMinMs;
+    let timeoutBackoff = t.timeoutRetryMinMs;
     let recoverUntil: number | undefined;
+    const applyResumeWindow = () => {
+      if (!this.resumeRecovery) return;
+      this.resumeRecovery = false;
+      recoverUntil = performance.now() + t.rebootRetryMs;
+      backoff = t.backoffMinMs;
+      timeoutBackoff = t.timeoutRetryMinMs;
+    };
     const parkStopped = async (): Promise<void> => {
       recoverUntil = undefined;
+      this.resumeRecovery = false;
       this.update((st) => {
         st.status = 'error';
         st.stopped = true;
@@ -454,8 +500,10 @@ export class Machine {
         await this.retry.until(Infinity, signal);
       }
       backoff = t.backoffMinMs;
+      timeoutBackoff = t.timeoutRetryMinMs;
     };
     const waitAfterTimeout = async (e: SSHTimeoutError): Promise<void> => {
+      applyResumeWindow();
       const remaining = recoverUntil !== undefined ? recoverUntil - performance.now() : 0;
       if (remaining > 0) {
         const wait = Math.min(retryDelay(backoff), remaining);
@@ -467,18 +515,28 @@ export class Machine {
           await parkStopped();
           return;
         }
-        if (why === 'woken') backoff = t.backoffMinMs;
+        if (why === 'woken') {
+          backoff = t.backoffMinMs;
+          timeoutBackoff = t.timeoutRetryMinMs;
+          applyResumeWindow();
+        }
         return;
       }
       recoverUntil = undefined;
-      this.setStatus('error', e);
-      this.deps.logger(`machine ${this.label}: ${errorText(e)} (waiting for retry)`);
-      await this.retry.until(Infinity, signal);
+      const wait = retryDelay(timeoutBackoff);
+      timeoutBackoff = Math.min(timeoutBackoff * 2, t.timeoutRetryMaxMs);
+      this.setStatus('error', e, { retrying: true });
+      this.deps.logger(`machine ${this.label}: ${errorText(e)} (slow retry in ${wait / 1000}s)`);
+      const why = await this.retry.until(wait, signal);
       if (this.paused) {
         await parkStopped();
         return;
       }
-      backoff = t.backoffMinMs;
+      if (why === 'woken') {
+        backoff = t.backoffMinMs;
+        timeoutBackoff = t.timeoutRetryMinMs;
+        applyResumeWindow();
+      }
     };
     while (!signal.aborted) {
       if (this.paused) {
@@ -527,7 +585,11 @@ export class Machine {
           await parkStopped();
           continue;
         }
-        if (why === 'woken') backoff = t.backoffMinMs;
+        if (why === 'woken') {
+          backoff = t.backoffMinMs;
+          timeoutBackoff = t.timeoutRetryMinMs;
+          applyResumeWindow();
+        }
         continue;
       }
       progress.end();
@@ -558,7 +620,12 @@ export class Machine {
         await parkStopped();
         continue;
       }
-      if (wasReady) recoverUntil = performance.now() + t.rebootRetryMs;
+      const resumed = this.resumeRecovery;
+      if (wasReady) {
+        this.resumeRecovery = false;
+        recoverUntil = performance.now() + t.rebootRetryMs;
+        timeoutBackoff = t.timeoutRetryMinMs;
+      }
       if (err instanceof SSHTimeoutError && !wasReady) {
         await waitAfterTimeout(err);
         continue;
@@ -566,14 +633,18 @@ export class Machine {
       this.setStatus('error', err ?? new Error('session ended'), { retrying: true });
       this.deps.logger(`machine ${this.label}: session ended: ${errorText(err)}`);
       const stable = wasReady && performance.now() - this.readyAt! >= STABLE_SESSION_MS;
-      const delay = stable ? t.sessionRetryMs : Math.max(t.sessionRetryMs, backoff);
-      backoff = stable ? t.backoffMinMs : Math.min(delay * 2, t.backoffMaxMs);
+      const delay = stable || resumed ? t.sessionRetryMs : Math.max(t.sessionRetryMs, backoff);
+      backoff = stable || resumed ? t.backoffMinMs : Math.min(delay * 2, t.backoffMaxMs);
       const why = await this.retry.until(retryDelay(delay), signal);
       if (this.paused) {
         await parkStopped();
         continue;
       }
-      if (why === 'woken') backoff = t.backoffMinMs;
+      if (why === 'woken') {
+        backoff = t.backoffMinMs;
+        timeoutBackoff = t.timeoutRetryMinMs;
+        applyResumeWindow();
+      }
     }
   }
 
@@ -696,6 +767,8 @@ export class Machine {
     }
     this.session = sess;
     this.readyAt = performance.now();
+    this.retry.clear();
+    this.resumeRecovery = false;
     this.lastError = undefined;
     this.lastFailure = undefined;
     this.ssh = rep.ssh ?? '';

@@ -211,25 +211,27 @@ describe('a phone taking the place of its own sessions', () => {
   });
 });
 
+const tick = () => new Promise<void>((r) => setTimeout(r, 0));
+
 describe("a session's presence (whether its client shows its app)", () => {
   test('a session starts shown, its phone says when it is hidden and shown, and its end is told once a replacement settled', async () => {
     const r = rig({ probeIntervalMs: 0 });
     const told = followPresence(r);
     const phone = r.device('mobile');
     const first = await r.open(phone.keyPair);
-    await Bun.sleep(0);
+    await tick();
     expect(r.server.foregroundDeviceIds()).toEqual([phone.id]);
     expect(told).toEqual([[phone.id, true]]);
 
     const hidden = await presence(r, first.session, false);
     expect(hidden.status).toBe(200);
     expect(await hidden.json()).toEqual({ foreground: false });
-    await Bun.sleep(0);
+    await tick();
     expect(r.server.foregroundDeviceIds()).toEqual([]);
     expect(r.server.onlineDeviceIds()).toEqual([phone.id]);
     // The same state again is no change.
     expect((await presence(r, first.session, false)).status).toBe(200);
-    await Bun.sleep(0);
+    await tick();
     expect(told).toEqual([
       [phone.id, true],
       [phone.id, false],
@@ -238,14 +240,14 @@ describe("a session's presence (whether its client shows its app)", () => {
     // The phone comes back with a new session, which takes the place of the
     // hidden one: one change, the device shown, never gone in between.
     const second = await r.open(phone.keyPair);
-    await Bun.sleep(0);
+    await tick();
     expect(told.slice(2)).toEqual([[phone.id, true]]);
     expect(r.server.foregroundDeviceIds()).toEqual([phone.id]);
 
     // Its session ends: told, and nothing of it is kept.
     await second.session.close('app closed');
     await second.hubClosed;
-    await Bun.sleep(0);
+    await tick();
     expect(told.slice(3)).toEqual([[phone.id, false]]);
     expect(r.server.foregroundDeviceIds()).toEqual([]);
   });
@@ -265,7 +267,7 @@ describe("a session's presence (whether its client shows its app)", () => {
     // The phone locked before it could say so: the probes end its session.
     cut(locked.link);
     expect(await locked.hubClosed).toBe(HublinkCloseReason.PeerUnresponsive);
-    await Bun.sleep(0);
+    await tick();
     expect(told.filter(([id]) => id === phone.id)).toEqual([
       [phone.id, true],
       [phone.id, false],

@@ -4,6 +4,15 @@
 // whole in their tooltip; a row's edit and delete show over its number.
 // Below it, the status row: which rows of how many, how long they took,
 // and the pages.
+//
+// It is a table of its own, not the kit's Table: its columns are the
+// data's (dozens, as wide as their values, scrolled sideways under row
+// numbers that stay in view), where the kit's rows share the width among
+// columns of set widths; each cell has a menu of its own (copy it, filter
+// by it), where the kit's has a row's; a plain click on a cell leaves its
+// text to be selected and a double click edits the row, where the kit's
+// click opens the row. Its selection is the kit's (useSelection, the
+// marquee), the long values' hints one TooltipTargets for every cell.
 import {
   ArrowDown,
   ArrowUp,
@@ -34,20 +43,26 @@ import {
   type QueryRowsResult,
   type RowSort,
 } from './api';
-import { CellKind, cellKind, isNumericType, pageCount, rowRange } from './model';
+import { cellKind, isNumericType, pageCount, rowRange } from './model';
 import { KeyIcon, ToolLabel } from './parts';
 import {
   bandRows,
   copyWithFeedback,
   EmptyState,
   ErrorState,
+  IconButton,
+  isTruncated,
   LoadingState,
   Select,
   SelectionBar,
   Spinner,
+  Tooltip,
+  TooltipTargets,
   useMarquee,
   useSelection,
+  type ActionBarItem,
 } from '../../ui';
+import { IconButtonSize } from '../../ui/IconButton';
 import { clickSelection, selectBand, type Selection } from '../../ui/selection';
 import { revealTop } from '../../lib/windowed';
 
@@ -422,26 +437,30 @@ export function RowsGrid({
   const first = (result.page - 1) * result.pageSize + 1;
   const count = sel.count;
   const pickedRows = () => rowsOf(sel.selected);
+  const selectionActions: ActionBarItem[] = [
+    {
+      id: 'databases.rows.copy',
+      kind: 'text',
+      label: t('databases.rows.copyN', { n: count }),
+      icon: Copy,
+      priority: 10,
+      menu: () => rowsMenu({ rows: pickedRows(), columns, target, canMutate: false, mutating, onDelete: () => {} }),
+    },
+  ];
+  if (deleteRows)
+    selectionActions.push({
+      id: 'databases.rows.delete',
+      kind: 'text',
+      label: t('databases.rows.deleteN', { n: count }),
+      icon: Trash2,
+      danger: true,
+      priority: 20,
+      disabledReason: mutating ? 'running' : undefined,
+      onPress: () => deleteRows(pickedRows()),
+    });
   return (
     <>
-      {count > 1 && (
-        <SelectionBar count={count} onClear={sel.clear} className="db-selection">
-          <button
-            type="button"
-            className="sm"
-            onClick={(e) => openMenu(e, rowsMenu({ rows: pickedRows(), columns, target, canMutate: false, mutating, onDelete: () => {} }))}
-          >
-            <Copy />
-            <span>{t('databases.rows.copyN', { n: count })}</span>
-          </button>
-          {deleteRows && (
-            <button type="button" className="sm danger" disabled={mutating} onClick={() => deleteRows(pickedRows())}>
-              <Trash2 />
-              <span>{t('databases.rows.deleteN', { n: count })}</span>
-            </button>
-          )}
-        </SelectionBar>
-      )}
+      {count > 1 && <SelectionBar count={count} onClear={sel.clear} className="db-selection" actions={selectionActions} />}
       <div
         ref={wrap}
         className={`db-grid-wrap${loading ? ' busy' : ''}`}
@@ -456,137 +475,127 @@ export function RowsGrid({
           if (el.closest('td.db-gutter') && !el.closest('button')) marquee.onPointerDown(e);
         }}
       >
-        <table className="db-grid" role="grid" aria-multiselectable>
-          <thead>
-            <tr>
-              <th className="db-th db-gutter" scope="col" title={t('databases.rows.number')} aria-label={t('databases.rows.number')}>
-                #
-              </th>
-              {columns.map((col, i) => {
-                const dir = sort.find((s) => s.column === col.name)?.dir;
-                const SortIcon = dir && SORT_ICONS[dir];
-                return (
-                  <th
-                    key={col.name}
-                    className={`db-th${numeric[i]}`}
-                    scope="col"
-                    aria-sort={dir && ARIA_SORT[dir]}
-                    onContextMenu={(e) =>
-                      openMenu(e, [
-                        ...(onSortDir
-                          ? [
-                              {
-                                label: t('databases.sortAsc'),
-                                icon: <ArrowUp />,
-                                disabled: dir === SortDir.Asc,
-                                run: () => onSortDir(col.name, SortDir.Asc),
-                              },
-                              {
-                                label: t('databases.sortDesc'),
-                                icon: <ArrowDown />,
-                                disabled: dir === SortDir.Desc,
-                                run: () => onSortDir(col.name, SortDir.Desc),
-                              },
-                              { label: t('databases.sortNone'), disabled: !dir, run: () => onSortDir(col.name, undefined) },
-                              'sep' as const,
-                            ]
-                          : []),
-                        {
-                          label: t('databases.copyColumnName'),
-                          icon: <Copy />,
-                          run: () => copyWithToast(col.name, t('databases.copiedName')),
-                        },
-                      ])
-                    }
-                  >
-                    <button
-                      type="button"
-                      className="db-th-btn"
-                      title={t('databases.sortBy', { column: col.name })}
-                      onClick={() => onSort(col.name)}
-                    >
-                      <span className="db-th-name">
-                        {col.primaryKey && <KeyIcon labelled />}
-                        <span className="ellipsis">{col.name}</span>
-                        {SortIcon && <SortIcon className="db-sort" />}
-                      </span>
-                      <span className="db-th-type ellipsis">{col.type}</span>
-                    </button>
+        <IconButtonSize.Provider value="sm">
+          <table className="db-grid" role="grid" aria-multiselectable>
+            <thead>
+              <tr>
+                <Tooltip content={t('databases.rows.selectHint', { mod: isMac ? '⌘' : 'Ctrl' })} placement="bottom">
+                  <th className="db-th db-gutter" scope="col" aria-label={t('databases.rows.number')}>
+                    #
                   </th>
-                );
-              })}
-              <th className="db-th db-fill" aria-hidden />
-            </tr>
-          </thead>
-          <tbody>
-            {result.rows.map((row, r) => (
-              <tr
-                key={r}
-                data-sel-id={String(r)}
-                aria-selected={sel.isSelected(String(r))}
-                className={sel.isSelected(String(r)) ? 'picked' : undefined}
-                onDoubleClick={canMutate ? () => onEdit(row) : undefined}
-                // Shift on a row selects rows, not the text between.
-                onMouseDown={(e) => e.shiftKey && e.preventDefault()}
-                onClick={(e) => {
-                  const el = e.target as HTMLElement;
-                  // A number selects; a cell does with ⌘/Ctrl or Shift, else ends the selection.
-                  if (el.closest('td.db-gutter') || clickSelection(e) !== 'only') pickRow(e, r);
-                  else if (sel.count) sel.clear();
-                }}
-              >
-                <td
-                  className="db-gutter"
-                  tabIndex={-1}
-                  title={t('databases.rows.selectHint', { mod: isMac ? '⌘' : 'Ctrl' })}
-                  onContextMenu={(e) => openMenu(e, menuOf(r))}
-                >
-                  <span>{n(first + r)}</span>
-                  {canMutate && (
-                    <span className="db-row-actions">
-                      <button
-                        type="button"
-                        className="icon sm"
-                        title={t('databases.rows.edit')}
-                        aria-label={t('databases.rows.edit')}
-                        onClick={() => onEdit(row)}
-                      >
-                        <Pencil />
-                      </button>
-                      <button
-                        type="button"
-                        className="icon sm danger"
-                        title={t('databases.rows.delete')}
-                        aria-label={t('databases.rows.delete')}
-                        disabled={mutating}
-                        onClick={() => onDelete(row)}
-                      >
-                        <Trash2 />
-                      </button>
-                    </span>
-                  )}
-                </td>
+                </Tooltip>
                 {columns.map((col, i) => {
-                  const v = row[col.name];
-                  const kind = cellKind(v);
-                  const text = formatCellValue(v).text;
+                  const dir = sort.find((s) => s.column === col.name)?.dir;
+                  const SortIcon = dir && SORT_ICONS[dir];
                   return (
-                    <td
+                    <th
                       key={col.name}
-                      className={`db-td ${kind}${numeric[i]}`}
-                      onContextMenu={(e) => openMenu(e, menuOf(r, { value: v, col }))}
+                      className={`db-th${numeric[i]}`}
+                      scope="col"
+                      aria-sort={dir && ARIA_SORT[dir]}
+                      onContextMenu={(e) =>
+                        openMenu(e, [
+                          ...(onSortDir
+                            ? [
+                                {
+                                  label: t('databases.sortAsc'),
+                                  icon: <ArrowUp />,
+                                  disabled: dir === SortDir.Asc,
+                                  run: () => onSortDir(col.name, SortDir.Asc),
+                                },
+                                {
+                                  label: t('databases.sortDesc'),
+                                  icon: <ArrowDown />,
+                                  disabled: dir === SortDir.Desc,
+                                  run: () => onSortDir(col.name, SortDir.Desc),
+                                },
+                                { label: t('databases.sortNone'), disabled: !dir, run: () => onSortDir(col.name, undefined) },
+                                'sep' as const,
+                              ]
+                            : []),
+                          {
+                            label: t('databases.copyColumnName'),
+                            icon: <Copy />,
+                            run: () => copyWithToast(col.name, t('databases.copiedName')),
+                          },
+                        ])
+                      }
                     >
-                      <div className="db-cell" title={kind === CellKind.Null ? undefined : text}>
-                        {text}
-                      </div>
-                    </td>
+                      <Tooltip content={t('databases.sortBy', { column: col.name })} placement="bottom">
+                        <button type="button" className="db-th-btn" onClick={() => onSort(col.name)}>
+                          <span className="db-th-name">
+                            {col.primaryKey && <KeyIcon labelled />}
+                            <span className="ellipsis">{col.name}</span>
+                            {SortIcon && <SortIcon className="db-sort" />}
+                          </span>
+                          <span className="db-th-type ellipsis">{col.type}</span>
+                        </button>
+                      </Tooltip>
+                    </th>
                   );
                 })}
-                <td className="db-fill" onContextMenu={(e) => openMenu(e, menuOf(r))} />
+                <th className="db-th db-fill" aria-hidden />
               </tr>
-            ))}
-          </tbody>
-        </table>
+            </thead>
+            <tbody>
+              {result.rows.map((row, r) => (
+                <tr
+                  key={r}
+                  data-sel-id={String(r)}
+                  aria-selected={sel.isSelected(String(r))}
+                  className={sel.isSelected(String(r)) ? 'picked' : undefined}
+                  onDoubleClick={canMutate ? () => onEdit(row) : undefined}
+                  // Shift on a row selects rows, not the text between.
+                  onMouseDown={(e) => e.shiftKey && e.preventDefault()}
+                  onClick={(e) => {
+                    const el = e.target as HTMLElement;
+                    // A number selects; a cell does with ⌘/Ctrl or Shift, else ends the selection.
+                    if (el.closest('td.db-gutter') || clickSelection(e) !== 'only') pickRow(e, r);
+                    else if (sel.count) sel.clear();
+                  }}
+                >
+                  <td className="db-gutter" tabIndex={-1} onContextMenu={(e) => openMenu(e, menuOf(r))}>
+                    <span>{n(first + r)}</span>
+                    {canMutate && (
+                      <span className="db-row-actions">
+                        <IconButton icon={Pencil} label={t('databases.rows.edit')} onPress={() => onEdit(row)} />
+                        <IconButton
+                          icon={Trash2}
+                          danger
+                          label={t('databases.rows.delete')}
+                          disabledReason={mutating ? 'running' : undefined}
+                          onPress={() => onDelete(row)}
+                        />
+                      </span>
+                    )}
+                  </td>
+                  {columns.map((col, i) => {
+                    const v = row[col.name];
+                    const kind = cellKind(v);
+                    const text = formatCellValue(v).text;
+                    return (
+                      <td
+                        key={col.name}
+                        className={`db-td ${kind}${numeric[i]}`}
+                        onContextMenu={(e) => openMenu(e, menuOf(r, { value: v, col }))}
+                      >
+                        <div className="db-cell">{text}</div>
+                      </td>
+                    );
+                  })}
+                  <td className="db-fill" onContextMenu={(e) => openMenu(e, menuOf(r))} />
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </IconButtonSize.Provider>
+        {/* A value cut where its column ends, whole in its hint. */}
+        <TooltipTargets
+          container={wrap}
+          selector=".db-cell"
+          content={(el) => (isTruncated(el) ? el.textContent : undefined)}
+          longPress={false}
+        />
       </div>
     </>
   );
@@ -646,31 +655,25 @@ function Pages({ result, loading, onPage }: { result: QueryRowsResult; loading: 
   const { page } = result;
   const pages = pageCount(result);
   return (
-    <>
-      <button
-        type="button"
-        className="icon sm"
-        title={t('databases.rows.prev')}
-        aria-label={t('databases.rows.prev')}
-        disabled={page <= 1 || loading}
-        onClick={() => onPage(page - 1)}
-      >
-        <ChevronLeft />
-      </button>
+    <IconButtonSize.Provider value="sm">
+      <IconButton
+        icon={ChevronLeft}
+        label={t('databases.rows.prev')}
+        disabledReason={page <= 1 ? { text: t('databases.rows.firstPage') } : loading ? 'running' : undefined}
+        onPress={() => onPage(page - 1)}
+      />
       {/* The page, of how many when the total is known. */}
-      <span className="db-page" title={result.total === null ? undefined : t('databases.rows.pageOf', { page: n(page), pages: n(pages) })}>
-        {result.total === null ? n(page) : t('databases.rows.pageShort', { page: n(page), pages: n(pages) })}
-      </span>
-      <button
-        type="button"
-        className="icon sm"
-        title={t('databases.rows.next')}
-        aria-label={t('databases.rows.next')}
-        disabled={!result.hasMore || loading}
-        onClick={() => onPage(page + 1)}
-      >
-        <ChevronRight />
-      </button>
-    </>
+      <Tooltip content={result.total === null ? undefined : t('databases.rows.pageOf', { page: n(page), pages: n(pages) })}>
+        <span className="db-page">
+          {result.total === null ? n(page) : t('databases.rows.pageShort', { page: n(page), pages: n(pages) })}
+        </span>
+      </Tooltip>
+      <IconButton
+        icon={ChevronRight}
+        label={t('databases.rows.next')}
+        disabledReason={!result.hasMore ? { text: t('databases.rows.lastPage') } : loading ? 'running' : undefined}
+        onPress={() => onPage(page + 1)}
+      />
+    </IconButtonSize.Provider>
   );
 }

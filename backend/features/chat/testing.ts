@@ -529,6 +529,7 @@ export interface Rig {
   /** The hub's grants, which a test changes while pages are open. */
   access: Access;
   host: FakeChatHost;
+  feature: ChatFeature;
   board: ChatSwitchboard;
   machines: Machines;
   settings: Settings;
@@ -626,6 +627,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
     hub: hub,
     access,
     host,
+    feature,
     board,
     machines,
     settings: store,

@@ -203,7 +203,7 @@ function LinkedPre({ text, className, ctx }: { text: string; className: string; 
             key={`${li}:${mi}`}
             href="#"
             className="conv-file-link"
-            title={formatPathLocation(target)}
+            data-tip={formatPathLocation(target)}
             data-file-path={target.path}
             data-file-line={target.line}
             data-file-col={target.col}
@@ -243,7 +243,7 @@ export function PathButton({ path, line, ctx }: { path: string; line?: number | 
   );
   if (!ctx.openFile) {
     return (
-      <span className="conv-path" title={path} data-file-path={path} data-file-line={line ?? undefined}>
+      <span className="conv-path" data-tip={path} data-file-path={path} data-file-line={line ?? undefined}>
         {body}
       </span>
     );
@@ -253,7 +253,7 @@ export function PathButton({ path, line, ctx }: { path: string; line?: number | 
     <button
       type="button"
       className="conv-path"
-      title={t('conversation.tool.open', { path })}
+      data-tip={t('conversation.tool.open', { path })}
       data-file-path={path}
       data-file-line={line ?? undefined}
       onClick={() => open(path, line ?? undefined)}
@@ -552,7 +552,7 @@ export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }
   const meta: ReactNode[] = [];
   if (stat && (stat.added || stat.removed)) {
     meta.push(
-      <span key="stat" className="conv-stat" title={t('conversation.diff.stat', stat)}>
+      <span key="stat" className="conv-stat" data-tip={t('conversation.diff.stat', stat)}>
         <span className="add">+{stat.added}</span> <span className="del">−{stat.removed}</span>
       </span>,
     );
@@ -591,11 +591,11 @@ export function ToolCallView({ item, ctx }: { item: ToolItem; ctx: ItemContext }
     <div className="conv-item conv-quiet conv-tool" data-item={item.id} data-kind={kind} data-status={status} tabIndex={-1}>
       <div className="conv-row">
         {hasBody ? (
-          <button type="button" className="conv-toggle" aria-expanded={open} title={subject ?? title} onClick={() => setOpen((o) => !o)}>
+          <button type="button" className="conv-toggle" aria-expanded={open} data-tip={subject ?? title} onClick={() => setOpen((o) => !o)}>
             {head}
           </button>
         ) : (
-          <div className="conv-toggle static" title={subject ?? title}>
+          <div className="conv-toggle static" data-tip={subject ?? title}>
             {head}
           </div>
         )}

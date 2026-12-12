@@ -214,9 +214,13 @@ test('a resolve ends with its request', async () => {
   const ac = new AbortController();
   const pending = resolve(tc, 'box', resolveQuery, ac.signal).catch(() => undefined);
   await waitFor('the machine is asked', () => a.calls.length === 1);
+  let streamClosed = false;
+  void a.calls[0]!.closed.then(() => {
+    streamClosed = true;
+  });
   ac.abort();
   await pending;
-  await Promise.race([a.calls[0]!.closed, Bun.sleep(3000).then(() => Promise.reject(new Error('the machine is still asked')))]);
+  await waitFor('the machine stream closed', () => streamClosed, 3000);
   // Its place is free again: MAX_RESOLVING more run at once.
   a.block = undefined;
   expect((await resolve(tc, 'box', resolveQuery)).status).toBe(200);

@@ -1,21 +1,22 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { extname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defineConfig, type Plugin } from 'vite';
+import { defineConfig } from 'vitest/config';
+import type { Plugin } from 'vite';
 import react, { reactCompilerPreset } from '@vitejs/plugin-react';
 import babel from '@rolldown/plugin-babel';
-import { APP_NAME } from './src/brand';
-import { katexWoff2, monacoWithoutMaps } from './vitePlugins';
-import { scopePdfViewerCss } from './src/pdf/scope';
-import { EXCALIDRAW_ASSET_PATH } from './src/plugins/whiteboard/excalidrawAssets';
+import { APP_NAME } from './src/brand.ts';
+import { katexWoff2, monacoWithoutMaps } from './vitePlugins.ts';
+import { scopePdfViewerCss } from './src/plugins/pdf/scope.ts';
+import { EXCALIDRAW_ASSET_PATH } from './src/plugins/whiteboard/excalidrawAssets.ts';
 import {
   localeOf,
   namesCdnFallback,
   withLocaleStrings,
   withLocalFontFallback,
   type LocaleStrings,
-} from './src/plugins/whiteboard/excalidrawPatch';
-import { EXCALIDRAW_ZH_CN } from './src/plugins/whiteboard/i18n/excalidraw.zh-CN';
+} from './src/plugins/whiteboard/excalidrawPatch.ts';
+import { EXCALIDRAW_ZH_CN } from './src/plugins/whiteboard/i18n/excalidraw.zh-CN.ts';
 
 // The dev server serves the desktop app's windows only (make dev-desktop,
 // scripts/dev-desktop.sh): its shell answers the UI's files from it.
@@ -84,7 +85,7 @@ function bundledLicenses(): Plugin {
   };
 }
 
-// pdf.js (src/pdf/pdfjs.ts) fetches data while it reads a PDF: CMaps for
+// pdf.js (src/plugins/pdf/pdfjs.ts) fetches data while it reads a PDF: CMaps for
 // CJK fonts, the 14 standard fonts, WebAssembly image decoders and an ICC
 // profile. They are served from the UI's own origin under
 // assets/pdfjs/ (PDFJS_ASSETS), copied from pdfjs-dist into the build and
@@ -239,7 +240,7 @@ function excalidrawPatches(): Plugin {
   };
 }
 
-// pdf.js's stylesheet, scoped to the PDF view (src/pdf/scope.ts): as it is
+// pdf.js's stylesheet, scoped to the PDF view (src/plugins/pdf/scope.ts): as it is
 // written it also styles the app's own classes (the left sidebar took the
 // look of pdf.js's sidebar) and the page's root. A version the scoping
 // cannot take fails the build here, not in the window.
@@ -252,7 +253,7 @@ function pdfjsScopedCss(): Plugin {
       // The stylesheet itself, not a module of its text or URL.
       if (!/[\\/]pdfjs-dist[\\/]web[\\/]pdf_viewer\.css$/.test(path) || /(^|&)(raw|url)\b/.test(query)) return null;
       const scoped = scopePdfViewerCss(code);
-      if (scoped === undefined) this.error(`${id}: pdf.js's stylesheet has a rule src/pdf/scope.ts cannot scope to the PDF view`);
+      if (scoped === undefined) this.error(`${id}: pdf.js's stylesheet has a rule src/plugins/pdf/scope.ts cannot scope to the PDF view`);
       return { code: scoped, map: null };
     },
   };
@@ -286,11 +287,13 @@ function preloadWasm(): Plugin {
 }
 
 // The UI's build loads only the active locale chunk dynamically
-// (src/i18n/renderer.ts), while the desktop shell (Node) and Vitest keep the
-// synchronous src/i18n/index.ts entry.
+// (src/i18n/renderer.ts and src/i18n/kit.renderer.ts), while the desktop
+// shell (Node) and Vitest keep the synchronous entries.
 function dynamicLocale(): Plugin {
   const entry = fileURLToPath(new URL('./src/i18n/index.ts', import.meta.url));
   const renderer = fileURLToPath(new URL('./src/i18n/renderer.ts', import.meta.url));
+  const kitEntry = fileURLToPath(new URL('./src/i18n/kit.ts', import.meta.url));
+  const kitRenderer = fileURLToPath(new URL('./src/i18n/kit.renderer.ts', import.meta.url));
   return {
     name: 'dynamic-locale',
     enforce: 'pre',
@@ -298,6 +301,7 @@ function dynamicLocale(): Plugin {
       if (process.env.VITEST) return null;
       const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
       if (resolved?.id === entry) return renderer;
+      if (resolved?.id === kitEntry) return kitRenderer;
       return null;
     },
   };
@@ -355,5 +359,9 @@ export default defineConfig({
       host: '127.0.0.1',
       clientPort: desktopHmrPort,
     },
+  },
+  test: {
+    include: ['src/**/*.test.{ts,tsx}'],
+    setupFiles: ['src/__tests__/setup.ts'],
   },
 });

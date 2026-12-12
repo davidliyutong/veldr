@@ -14,7 +14,7 @@ import {
   MAX_EDITS,
   type LineChange,
 } from '../../lib/lineDiff';
-import { QuickDiffService, serviceRegistry, type QuickDiffApi, type QuickDiffProvider } from '../platform';
+import type { QuickDiffApi, QuickDiffProvider } from '../platform';
 import { refreshDecorations } from './decorations';
 
 export { hasBinaryNul, isDiffSafeText, lineChanges, matchLines, MAX_DIFF_BYTES, MAX_DIFF_LINE_LENGTH, MAX_DIFF_LINES, MAX_EDITS };
@@ -43,5 +43,3 @@ export const quickDiffApi: QuickDiffApi = {
   isDiffSafeText,
   maxDiffBytes: MAX_DIFF_BYTES,
 };
-
-serviceRegistry.provide(QuickDiffService, quickDiffApi);

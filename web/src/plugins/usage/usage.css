@@ -1,56 +1,32 @@
 /* The AI usage plugin (web/src/plugins/usage): the panel, laid out as
-   CodexBar, and the status bar's item. */
-:root {
-  /* Each service's color (logos.tsx): its own where it has one, else a hue
-     that keeps the services apart. */
-  --usage-claude: #d97757;
-  --usage-codex: #4aa8b8;
-  /* Grok's mark is black and white: the text color of the theme. */
-  --usage-grok: var(--fg);
-  --usage-antigravity: #5cb85f;
-  --usage-kimi: #f0663c;
-  --usage-deepseek: #6b84ff;
-  /* OpenCode's mark is black and white too: a hue apart from Grok's (the
-     token has its light theme's). */
-  --usage-opencode: var(--ds-chart-purple);
-}
-:root[data-theme='light'] {
-  --usage-claude: #c15f3c;
-  --usage-codex: #1f7f8f;
-  --usage-grok: var(--fg);
-  --usage-antigravity: #2f8a35;
-  --usage-kimi: #c9461d;
-  --usage-deepseek: #3f5ae0;
-}
-
+   CodexBar, and the status bar's item. The services' colors
+   (--usage-<provider>) are agentIcon.css's. */
 .usage-panel {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 2px 10px 16px;
+  min-height: 100%;
+  padding: 6px 10px 16px;
   --brand: var(--accent);
 }
-.ai-logo {
-  display: inline-flex;
-  flex: none;
+/* The services' marks (components/AgentIcon.tsx, agentIcon.css) are drawn
+   larger in the panel, and dim where plain. */
+.usage-panel .ai-logo {
   width: var(--ic);
   height: var(--ic);
   color: var(--fg-dim);
 }
-.ai-logo svg,
-.ai-logo .lucide {
-  width: 100%;
-  height: 100%;
-}
-.ai-logo.lg {
+.usage-panel .ai-logo.lg {
   width: 1.85rem;
   height: 1.85rem;
 }
 
-/* ---- the services' tiles ---- */
+/* ---- the services' tiles: a grid of as many columns as the panel holds,
+   a row more as services come (never one crowded line); a column is wide
+   enough for the longest service's name (Antigravity) ---- */
 .usage-tiles {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(4.4rem, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(5.4rem, 1fr));
   gap: 4px;
   padding-bottom: 10px;
   border-bottom: 1px solid var(--line);
@@ -79,17 +55,18 @@
   border-color: var(--line-2);
   color: var(--fg);
 }
-.usage-tile .ai-logo {
+.usage-panel .usage-tile .ai-logo {
   width: 1.4rem;
   height: 1.4rem;
 }
-.usage-tile:first-child .ai-logo {
+.usage-panel .usage-tile[data-value='overview'] .ai-logo {
   color: var(--accent);
 }
 .usage-tile-name {
   max-width: 100%;
 }
-/* What is left of the service's tightest window, in its color. */
+/* What is left of the service's tightest window, in its color; the
+   overview's keeps the place, empty, so the tiles line up. */
 .usage-tile-meter {
   display: block;
   width: 78%;
@@ -98,7 +75,7 @@
   background: var(--bg-3);
   overflow: hidden;
 }
-.usage-tile:first-child .usage-tile-meter {
+.usage-tile[data-value='overview'] .usage-tile-meter {
   visibility: hidden;
 }
 .usage-tile-meter > i {
@@ -107,8 +84,14 @@
   border-radius: var(--radius-xs);
   background: var(--brand);
 }
+/* The view a tile shows: its cards one under another. */
+.usage-panel > .tab-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
 
-/* ---- when, used/left, refresh ---- */
+/* ---- when, used/left ---- */
 .usage-meta {
   display: flex;
   align-items: center;
@@ -117,10 +100,9 @@
   color: var(--fg-mute);
   font-size: var(--fs-sm);
 }
-/* How often the hub reads, beside Refresh. */
-.usage-interval {
-  max-width: 9em;
-  font-size: var(--fs-sm);
+/* A first load's placeholder rows (the kit's), in a card's frame. */
+.usage-placeholders {
+  flex: none;
 }
 
 /* ---- cards ---- */
@@ -262,12 +244,6 @@
   text-transform: uppercase;
   color: var(--fg-dim);
   white-space: nowrap;
-}
-/* The spend's header: its switches go under the heading where the panel
-   is too narrow for one line. */
-.usage-spend > .usage-card-line:first-child {
-  flex-wrap: wrap;
-  row-gap: 4px;
 }
 .usage-notes {
   display: flex;
@@ -624,7 +600,7 @@
   color: var(--fg);
   font-variant-numeric: tabular-nums;
   pointer-events: none;
-  z-index: 40;
+  z-index: var(--ds-layer-tooltip);
 }
 .usage-daily-tip-head {
   display: flex;
@@ -665,8 +641,6 @@
   white-space: nowrap;
 }
 .usage-legend {
-  display: flex;
-  flex-wrap: wrap;
   gap: 4px 12px;
   font-size: var(--fs-sm);
   color: var(--fg-dim);
@@ -744,14 +718,23 @@
   font-size: var(--fs-xs);
   color: var(--fg-mute);
 }
+/* DeepSeek's key, on its page of Settings: one line, the key's field
+   taking the room left. */
+.usage-deepseek {
+  max-width: 46rem;
+}
 .usage-deepseek-form {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+.usage-deepseek-form > * {
+  flex: none;
 }
 .usage-deepseek-form input {
   flex: 1;
-  min-width: 8rem;
+  min-width: 6rem;
 }
 
 /* ---- the status bar's item ---- */
@@ -791,17 +774,17 @@
   font-size: var(--fs-sm);
 }
 
-/* The card of the status bar's item while the mouse rests on it. */
-.usage-hover {
+/* The hover cards of the status bar's items (the kit's HoverCard): a line
+   per account, or a session's numbers. */
+.ui-hover-card.usage-hover {
   width: min(300px, calc(100vw - 16px));
-  min-width: 0;
-  padding: 6px 8px;
+  font-size: var(--fs-sm);
+}
+.usage-hover-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  font-size: var(--fs-sm);
-  white-space: normal;
-  pointer-events: none;
+  min-width: 0;
 }
 .usage-hover-row {
   display: flex;
@@ -961,50 +944,35 @@
   gap: 6px;
   min-width: 0;
 }
-.prices-table {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-}
-.prices-head,
-.prices-row {
-  display: grid;
-  grid-template-columns: minmax(96px, 2fr) repeat(4, minmax(56px, 1fr)) var(--ctl-sm);
-  gap: 4px;
-  align-items: center;
-}
-.prices-col-title {
-  font-size: var(--fs-sm);
-  color: var(--fg-dim);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.prices-row .settings-input {
+/* A cell's field fills its column of the kit's Table. */
+.prices-editor .prices-input {
   width: 100%;
   min-width: 0;
 }
-.prices-row.invalid .settings-input[aria-invalid] {
+.prices-editor .prices-input[aria-invalid] {
   border-color: var(--error);
 }
-.prices-problem {
-  margin-top: 2px;
+.prices-problems {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.prices-problem-row {
+  font-weight: 600;
 }
 .prices-actions {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 .prices-actions > button svg,
 .prices-suggest svg {
   width: var(--ic-sm);
   height: var(--ic-sm);
 }
+/* The models without a price: chips that flow onto more lines. */
 .prices-unpriced {
-  display: inline-flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   min-width: 0;

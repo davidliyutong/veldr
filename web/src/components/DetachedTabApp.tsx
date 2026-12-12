@@ -1,77 +1,52 @@
 // Minimal standalone window showing only the core pane(s) of a single detached
-// tab — no left sidebar, no right sidebar, no tab bar, no status bar.
+// tab — no left sidebar, no right sidebar, no tab bar, no status bar. It
+// draws with the main window's kit: its toasts and requests in the shared
+// notification area (in the window's corner, no status bar here), its
+// empty states, and its own mount of the overlays (palette, dialogs, menu,
+// plugins' overlays), each window having its overlay stack.
 // Closing this window directly closes the tab (asking first if any editor in it
 // has unsaved changes), while docking back returns the tab to the main window
 // untouched and quitting the app preserves tabs across restarts.
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef } from 'react';
-import { CircleAlert, TriangleAlert } from 'lucide-react';
 import { useStore } from '../state/store';
 import { terms, useTerms } from '../state/terms';
-import { allUnsaved, onUnsavedChange, withPane } from '../state/panes';
+import { allUnsaved, onUnsavedChange } from '../state/panes';
 import { conn } from '../lib/conn';
-import { openChannel } from '../lib/transport';
+import { onUiEvent, startUiChannel } from '../lib/uiChannel';
 import { TabView } from './Workspace';
-import { CodeLayer } from './CodeLayer';
-import { ContextMenu } from './ContextMenu';
+import { ContextMenu } from '../ui/Menu';
+import { EmptyState, LoadingState } from '../ui/States';
+import { Notifications } from './Notifications';
+import { ChordHints } from './ChordHints';
+import { KeyHints } from './KeyHints';
 import { choiceDialog, quitDialog, useDialog } from '../dialog';
 import { rememberClosed, undoMs } from '../closedPanes';
 import { setLeaving, warnOnUnload } from '../unsaved';
-import { closeWindowPane, installPageKeys, leaveWindowPane } from '../keymap';
+import { installPageKeys } from '../keymap';
 import { runMenuCommand } from '../desktop';
-import { host, hostCaps } from '../host';
-import { frameKey as codeFrameKey, windowFocused } from '../codeFrames';
-import { frameKey as browserFrameKey, nativeViewId as browserNativeViewId } from '../plugins/browser/frames';
-import { loadWebApps } from '../plugins/browser/webApps';
-import { BROWSER_PLUGIN, isBrowserView } from '../plugins/browser/view';
+import { host } from '../host';
 import { applySettings, loadSettings, useSettings } from '../settings';
 import { canOperate, loadCapabilities, notifyAccessChanged } from '../access';
 import { applyKeybindings, loadKeybindings, useKeys, type Binding } from '../keybindings';
 import { t } from '../i18n';
 import * as L from '../term/layout';
-import { useGui } from '../gui/state';
-import { bridgeDownload, downloadEvent, resyncDownloads } from '../download';
-import { sendTarget } from '../lib/bridge';
+import { downloadEvent, resyncDownloads } from '../download';
 import { activateByEvent } from '../plugins/platform';
-import { pluginMessage, PluginOverlays, usePluginOn, useViewsOf } from '../plugins/registry';
-import { actions, closeCount, lostText, paneTitle, tabName, terminalPlace, workspaceTitle } from '../actions';
+import { isDetachedCommandAllowed, pluginHubEvent, pluginMessage, PluginOverlays, runBeforeDock, useViewsOf } from '../plugins/registry';
+import { actions, closeCount, lostText, paneTitle, tabName, terminalPlace } from '../actions';
 import { loadConfig, retryFailedBootstrap, startBootstrap } from '../bootstrap';
-import {
-  DETACHED_ALLOWED_COMMANDS,
-  initDetachedWindowSync,
-  setDetachedCloseHandler,
-  setDetachedCurrentGetter,
-  setDockHandler,
-} from '../detachedWindow';
+import { initDetachedWindowSync, setDetachedCloseHandler, setDetachedCurrentGetter, setDockHandler } from '../detachedWindow';
 import { APP_NAME } from '../brand';
 import '../plugins';
 import '../commands';
 
-const BrowserLayer = lazy(() => import('../plugins/browser/BrowserLayer').then((m) => ({ default: m.BrowserLayer })));
 const Palette = lazy(() => import('./Palette').then((m) => ({ default: m.Palette })));
 const AuthDialog = lazy(() => import('./AuthDialog').then((m) => ({ default: m.AuthDialog })));
 const Dialogs = lazy(() => import('./Dialogs').then((m) => ({ default: m.Dialogs })));
 
 /** Maximum time to wait for the terminals' closing to be arranged when closing a detached window. */
 const TERMINAL_CLOSE_WAIT_MS = 1500;
-
-function pasteToAgent(m: string, text: string, window?: string, folders?: string[], onDone?: () => void): (() => void) | undefined {
-  const s = useStore.getState();
-  const target = sendTarget(m, window, folders);
-  if (!target) return undefined;
-  const { terminal, workspace } = target;
-  if (!terminal) {
-    const ws = workspace ? terms.layout(m)?.workspaces.find((w) => w.id === workspace) : undefined;
-    s.toast(ws ? t('app.noAgentInWorkspace', { workspace: workspaceTitle(m, ws) }) : t('app.noAgentPane'));
-    return undefined;
-  }
-  actions.focusPane(m, terminal);
-  return withPane(m, terminal, (h) => {
-    h.paste(text);
-    h.focus();
-    onDone?.();
-  });
-}
 
 /** Finds the workspace and tab in `layout` that holds any pane of `panes`. */
 function locateTabByPanes(
@@ -93,8 +68,6 @@ function locateTabByPanes(
 export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
   const machine = useStore((s) => s.machines[m]);
   const mt = useTerms((s) => s.machines[m]);
-  const toasts = useStore((s) => s.toasts);
-  const browserOn = usePluginOn(BROWSER_PLUGIN);
   const paletteOpen = useStore((s) => !!s.palette);
   const authOpen = useStore((s) => !!s.auth);
   const dialogOpen = useDialog((s) => !!s.current);
@@ -160,23 +133,12 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
       dockingRef.current = true;
       const live = locateTabByPanes(terms.layout(m), knownPanesRef.current);
       const targetPane = live?.tab.focused || knownPanesRef.current[0] || pane;
-      // Reparent live native browser and VS Code views back to the main window
-      // BEFORE closing this detached window so main-process close teardown does
-      // not destroy them.
+      // Reparent live native plugin views back to the main window BEFORE
+      // closing this detached window so main-process close teardown does not
+      // destroy them.
       if (live) {
-        const caps = hostCaps();
-        const h = host();
-        const tasks: Promise<unknown>[] = [];
-        for (const leaf of L.leavesOf(live.tab.root)) {
-          if (caps.nativeBrowser && L.isPluginLeaf(leaf) && isBrowserView(leaf.view)) {
-            const viewId = browserNativeViewId(browserFrameKey(m, leaf.view.id));
-            tasks.push(h.browser.reparent({ viewId, target: { window: 'main' } }));
-          } else if (caps.isolatedVscode && L.isCodeLeaf(leaf)) {
-            const viewId = codeFrameKey(m, leaf.code.id);
-            tasks.push(h.vscode.reparent({ viewId, target: { window: 'main' } }));
-          }
-        }
-        if (tasks.length) await Promise.allSettled(tasks);
+        const leaves = L.leavesOf(live.tab.root);
+        await runBeforeDock(m, leaves);
       }
       syncRef.current?.notifyDock(targetPane);
       host().window.focusMain();
@@ -255,9 +217,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     const s = useStore.getState();
     s.selectMachine(m);
     const boot = startBootstrap();
-    if (hostCaps().webApps) void loadWebApps();
     let hadConnection = false;
-    const pendingPastes = new Set<() => void>();
     conn.start({
       onMachines: (list) => s.setMachines(list),
       onMachine: (st) => useStore.getState().upsertMachine(st),
@@ -270,7 +230,6 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
             void loadSettings();
             void loadKeybindings();
             void loadConfig();
-            if (hostCaps().webApps) void loadWebApps({ fresh: true });
             notifyAccessChanged({});
             void loadCapabilities().then((caps) => {
               if (!caps) return;
@@ -284,20 +243,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
           hadConnection = true;
         }
       },
-      onBridgeSend: (bm, text, win, folders) => {
-        let settled = false;
-        const cancel = pasteToAgent(bm, text, win, folders, () => {
-          settled = true;
-          if (cancel) pendingPastes.delete(cancel);
-        });
-        if (cancel && !settled) pendingPastes.add(cancel);
-      },
-      onBridgeDownload: (bm, paths, win) => bridgeDownload(bm, paths, win),
-      onBridgeFocus: (bm, win, folders) => void windowFocused(bm, win, folders),
-      onBridgeClose: (bm, win, folders) => closeWindowPane(bm, win, folders),
-      onBridgeLeave: (bm, win, folders) => leaveWindowPane(bm, win, folders),
       onDownload: (ev) => downloadEvent(ev),
-      onGui: (st) => useGui.getState().setState(st),
       onSettings: (msg) => applySettings(msg, 'backend'),
       onAccess: (msg) => {
         notifyAccessChanged(msg);
@@ -309,34 +255,11 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
         });
       },
       onPlugin: (plugin, pm, data) => pluginMessage(plugin, pm, data),
+      onUnhandledEvent: (type, msg) => pluginHubEvent(type, msg),
     });
-    let uiWs: WebSocket | undefined;
-    let uiReconnect: ReturnType<typeof setTimeout> | undefined;
-    let uiClosed = false;
-    const connectUiWs = () => {
-      if (uiClosed) return;
-      try {
-        const ws = openChannel('/api/ui/ws');
-        uiWs = ws;
-        ws.onmessage = (ev) => {
-          try {
-            const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
-            if (msg.t === 'ui.settings') applySettings(msg, 'ui');
-            else if (msg.t === 'keybindings') applyKeybindings(msg);
-            else if (msg.t === 'webApps' && hostCaps().webApps) void loadWebApps({ fresh: true });
-          } catch {
-            // Ignore malformed UI channel frames.
-          }
-        };
-        ws.onclose = () => {
-          if (uiWs === ws) uiWs = undefined;
-          if (!uiClosed) uiReconnect = setTimeout(connectUiWs, 2000);
-        };
-      } catch {
-        if (!uiClosed) uiReconnect = setTimeout(connectUiWs, 2000);
-      }
-    };
-    connectUiWs();
+    const offUiSettings = onUiEvent('ui.settings', (msg) => applySettings(msg, 'ui'));
+    const offUiKeys = onUiEvent('keybindings', (msg) => applyKeybindings(msg));
+    const offUiChannel = startUiChannel();
     void activateByEvent('onStartupFinished');
     terms.start();
     terms.subscribe(m);
@@ -346,7 +269,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     let savedEffective: Binding[] | undefined;
     const pruneBindings = () => {
       const cur = useKeys.getState().effective;
-      const filtered = cur.filter((b) => DETACHED_ALLOWED_COMMANDS.has(b.command));
+      const filtered = cur.filter((b) => isDetachedCommandAllowed(b.command));
       if (filtered.length !== cur.length) {
         savedEffective = cur;
         useKeys.setState({ effective: filtered });
@@ -431,7 +354,7 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
           window.close();
           return;
         }
-        if (!DETACHED_ALLOWED_COMMANDS.has(cmd)) return;
+        if (!isDetachedCommandAllowed(cmd)) return;
         runMenuCommand(cmd);
       });
     }
@@ -444,11 +367,9 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
     const offPageKeys = installPageKeys(window);
 
     return () => {
-      uiClosed = true;
-      if (uiReconnect) clearTimeout(uiReconnect);
-      uiWs?.close();
-      for (const cancel of pendingPastes) cancel();
-      pendingPastes.clear();
+      offUiChannel();
+      offUiSettings();
+      offUiKeys();
       offKeys();
       if (savedEffective) useKeys.setState({ effective: savedEffective });
       setDetachedCurrentGetter(undefined);
@@ -505,19 +426,16 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
           {found ? (
             <TabView m={m} ws={found.ws.id} tab={found.tab} />
           ) : (
-            <div className="empty-state muted">
-              <div>{seenTabRef.current ? t('window.tabGone') : t('workspace.waiting')}</div>
+            // The kit's states, as the main window's empty panes: still
+            // waiting for the machine's layout, or the tab is gone (this
+            // window closes itself then).
+            <div className="workspace-empty" data-empty={seenTabRef.current ? 'gone' : 'waiting'}>
+              {seenTabRef.current ? <EmptyState title={t('window.tabGone')} /> : <LoadingState>{t('workspace.waiting')}</LoadingState>}
             </div>
           )}
         </div>
       </main>
-      <CodeLayer />
       <PluginOverlays />
-      {browserOn && (
-        <Suspense fallback={null}>
-          <BrowserLayer />
-        </Suspense>
-      )}
       {paletteOpen && (
         <Suspense fallback={null}>
           <Palette />
@@ -534,33 +452,10 @@ export function DetachedTabApp({ m, pane }: { m: string; pane: string }) {
         </Suspense>
       )}
       <ContextMenu />
-      {toasts.length > 0 && (
-        <div className="toasts">
-          {toasts.map((toast) => (
-            <div
-              key={toast.id}
-              className={`toast ${toast.kind ?? ''}`}
-              role={toast.kind === 'error' ? 'alert' : 'status'}
-              data-float="edge"
-            >
-              {toast.kind === 'error' && <CircleAlert />}
-              {toast.kind === 'warning' && <TriangleAlert />}
-              <span>{toast.msg}</span>
-              {toast.action && (
-                <button
-                  className="sm"
-                  onClick={() => {
-                    toast.action!.run();
-                    useStore.setState((s) => ({ toasts: s.toasts.filter((x) => x.id !== toast.id) }));
-                  }}
-                >
-                  {toast.action.label}
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
+      {/* No status bar here: the area sits in the window's corner. */}
+      <Notifications corner />
+      <ChordHints corner />
+      <KeyHints />
     </div>
   );
 }

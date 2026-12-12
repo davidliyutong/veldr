@@ -1,7 +1,7 @@
 // The command line: one executable, the hub (`serve`, the default) and
 // the machine side's commands (`node`, `node dial`, `node stop`, `mcp`, the
 // vault's MCP server, which every build serves, also when started by the
-// name of its link in a data directory's bin, #machine/vault.ts; `open`,
+// name of its link in a data directory's bin, #features/vault/machine/link.ts; `open`,
 // and any other word as a path to open, in the terminals the product
 // starts, #hosts/machine/open.ts). The
 // executable is the machine build itself, on every platform: its `node`

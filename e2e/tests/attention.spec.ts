@@ -59,7 +59,7 @@ test('a coding agent in a terminal that waits for an answer draws attention, and
   writeFileSync(join(instance.work, 'block'), '');
   const inbox = app.getByRole('group', { name: 'Agents' });
   await expect(inbox).toContainText('1 need you');
-  const item = inbox.getByRole('button').filter({ hasText: 'Needs input' });
+  const item = inbox.getByRole('row').filter({ hasText: 'Needs input' });
   await expect(item).toBeVisible();
   await expect(app.getByRole('tab', { name: /^Tab 1/ }).locator('.dot-blocked')).toBeVisible();
   await expect(app).toHaveTitle(`(1) ${name}`);
@@ -68,7 +68,8 @@ test('a coding agent in a terminal that waits for an answer draws attention, and
   await item.click();
   await expect(app.getByRole('tab', { name: /^Tab 1/ })).toHaveAttribute('aria-selected', 'true');
   writeFileSync(join(instance.work, 'idle'), '');
-  await expect(inbox).toContainText('No agent is waiting for you');
+  // Nothing waits: the section is its title alone.
+  await expect(inbox).toHaveAttribute('data-idle', 'true');
   await expect(app).toHaveTitle(name);
   expect(term.agent(addr).agent_session).toBe(id);
   // The page remembers the session in the terminal's leaf, for a resume
@@ -100,7 +101,8 @@ test('a swipe up over the sidebar previews an agent that finished, and the relea
   writeFileSync(join(instance.work, 'block'), '');
   writeFileSync(join(instance.work, 'idle'), '');
   const inbox = app.getByRole('group', { name: 'Agents' });
-  const item = inbox.getByRole('button').filter({ hasText: 'Done' });
+  // The agent's row content (the kit's List draws the row), which the swipe marks.
+  const item = inbox.locator('.inbox-item').filter({ hasText: 'Done' });
   await expect(item).toBeVisible({ timeout: 30_000 });
   const tab1 = app.getByRole('tab', { name: /^Tab 1/ });
   await expect(tab1).toHaveAttribute('aria-selected', 'false');
@@ -124,7 +126,8 @@ test('a swipe up over the sidebar previews an agent that finished, and the relea
   await app.keyboard.up(key);
   await expect(tab1).toHaveAttribute('aria-selected', 'true');
   await expect(app.locator('.sidebar-switcher')).toHaveCount(0);
-  await expect(inbox).toContainText('No agent is waiting for you');
+  // Nothing waits: the section is its title alone.
+  await expect(inbox).toHaveAttribute('data-idle', 'true');
   await waitFor(() => term.agent(addr).agent_status !== 'done', { what: 'the turn marked read' });
 });
 
@@ -146,12 +149,12 @@ test('a chat that waits for an answer draws attention while it is not shown', as
   // count and a toast.
   const inbox = app.getByRole('group', { name: 'Agents' });
   await expect(inbox).toContainText('1 need you');
-  const item = inbox.getByRole('button').filter({ hasText: 'permission later.txt when go' });
+  const item = inbox.getByRole('row').filter({ hasText: 'permission later.txt when go' });
   await expect(item).toContainText('Needs input');
   await expect(app.getByRole('tab', { name: /^Tab 1/ }).locator('.dot-blocked')).toBeVisible();
   await expect(app.getByRole('treeitem', { selected: true }).locator('.dot-blocked')).toBeVisible();
   await expect(app).toHaveTitle(`(1) ${name}`);
-  await expect(app.locator('.toasts')).toContainText(`${AGENT} needs your input`);
+  await expect(app.locator('[data-toasts]')).toContainText(`${AGENT} needs your input`);
 
   // The inbox shows the chat, where the answer goes.
   await item.click();
@@ -159,7 +162,8 @@ test('a chat that waits for an answer draws attention while it is not shown', as
   const pane = chatPane(app);
   await log(pane).getByRole('button', { name: 'Approve once' }).click();
   await expect(log(pane)).toContainText('Permission granted, wrote later.txt.');
-  await expect(inbox).toContainText('No agent is waiting for you');
+  // Nothing waits: the section is its title alone.
+  await expect(inbox).toHaveAttribute('data-idle', 'true');
   await expect(app).toHaveTitle(name);
 });
 

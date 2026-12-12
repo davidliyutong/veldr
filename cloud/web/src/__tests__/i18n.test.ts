@@ -57,10 +57,10 @@ describe('i18n parity and brand hygiene', () => {
   });
 
   it('blocks open redirects while allowing safe relative routes', () => {
-    expect(resolveSafeRedirect(null)).toEqual({ kind: 'internal', target: '/settings' });
+    expect(resolveSafeRedirect(null)).toEqual({ kind: 'internal', target: '/' });
     expect(resolveSafeRedirect('/device?code=ABCD-EFGH')).toEqual({ kind: 'internal', target: '/device?code=ABCD-EFGH' });
-    expect(resolveSafeRedirect('//evil.example/phish')).toEqual({ kind: 'internal', target: '/settings' });
-    expect(resolveSafeRedirect('/\\evil.example')).toEqual({ kind: 'internal', target: '/settings' });
-    expect(resolveSafeRedirect('https://evil.example/steal')).toEqual({ kind: 'internal', target: '/settings' });
+    expect(resolveSafeRedirect('//evil.example/phish')).toEqual({ kind: 'internal', target: '/' });
+    expect(resolveSafeRedirect('/\\evil.example')).toEqual({ kind: 'internal', target: '/' });
+    expect(resolveSafeRedirect('https://evil.example/steal')).toEqual({ kind: 'internal', target: '/' });
   });
 });

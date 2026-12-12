@@ -109,11 +109,11 @@ test('a scan that does not answer within its budget gives none, and none starts 
   let release!: () => void;
   const hung = new Promise<string>((r) => (release = () => r('done')));
   const start = Date.now();
-  expect(await io.run('sensors', 100, () => hung)).toBeNull();
+  expect(await io.run('sensors', 25, () => hung)).toBeNull();
   expect(Date.now() - start).toBeLessThan(1000);
   let ran = false;
   expect(
-    await io.run('sensors', 100, async () => {
+    await io.run('sensors', 25, async () => {
       ran = true;
       return 'x';
     }),
@@ -122,7 +122,7 @@ test('a scan that does not answer within its budget gives none, and none starts 
   release();
   await hung;
   await new Promise((r) => setTimeout(r, 0));
-  expect(await io.run('sensors', 100, async () => 'next')).toBe('next');
+  expect(await io.run('sensors', 25, async () => 'next')).toBe('next');
 });
 
 test("the battery's temperature (hundredths of a degree); none without one", () => {

@@ -12,10 +12,11 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { api: () => Promise.resolve({}), setTheme: () => {} } }));
 
-import { GuiMachineStatus, GuiTray, guiWindowMenu } from '../gui/GuiMenus';
-import { useGui, type GuiState } from '../gui/state';
-import { onCloseAsked } from '../gui/collapsed';
+import { GuiMachineStatus, GuiTray, guiWindowMenu } from '../plugins/gui/GuiMenus';
+import { useGui, type GuiState } from '../plugins/gui/state';
+import { onCloseAsked } from '../plugins/gui/collapsed';
 import { setLocale } from '../i18n';
+import { tooltipText } from './tooltipText';
 import { actions } from '../actions';
 import { isItem, useMenu, type MenuEntry } from '../contextMenu';
 import { useStore } from '../state/store';
@@ -55,7 +56,7 @@ describe('display state', () => {
     expect(host.textContent).toBe('Ready · GPU display · Vulkan windows from GPU 1 only');
     const hint = host.querySelector<HTMLElement>('[data-vulkan-gpu]')!;
     expect(hint.dataset.vulkanGpu).toBe('1');
-    expect(hint.title).toContain('CUDA_VISIBLE_DEVICES');
+    expect(tooltipText(hint)).toContain('CUDA_VISIBLE_DEVICES');
   });
 
   it('says that programs choose the GPU when the setting is on', () => {

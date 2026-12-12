@@ -7,7 +7,7 @@
 
 import type { ReactNode } from 'react';
 import type { AnchorRect, FloatAlign } from './components/anchoredFloat';
-import type { MenuItem } from './contextMenu';
+import type { MenuEntry, MenuItem } from './contextMenu';
 import { t, type MessageKey } from './i18n';
 
 /** Where selected text comes from: what a translation keeps of it and how
@@ -34,6 +34,10 @@ export interface SelectionContext {
   codeLanguage?: string;
   /** An editor's lines before and after the selection. */
   surrounding?: { before: string; after: string };
+  /** The machine and the pane the selection is in, where the menu knows
+   * them (a terminal's: its address). */
+  m?: string;
+  pane?: string;
 }
 
 export interface SelectionAction {
@@ -41,6 +45,9 @@ export interface SelectionAction {
   label: MessageKey;
   icon?: ReactNode;
   run(text: string, at: SelectionContext): void;
+  /** Choices its item opens beside itself (an agent to hand the text to),
+   * in place of running; none: it runs. */
+  submenu?(text: string, at: SelectionContext): MenuEntry[] | undefined;
 }
 
 /** In the order registered: the menus list them so. */
@@ -58,7 +65,10 @@ export function registerSelectionAction(action: SelectionAction): () => void {
  * of only white space (nothing to explain or translate). */
 export function selectionMenuItems(text: string, at: SelectionContext): MenuItem[] {
   if (!text.trim()) return [];
-  return [...actions.values()].map((a) => ({ label: t(a.label), icon: a.icon, run: () => a.run(text, at) }));
+  return [...actions.values()].map((a) => {
+    const submenu = a.submenu?.(text, at);
+    return { label: t(a.label), icon: a.icon, ...(submenu ? { submenu } : {}), run: () => a.run(text, at) };
+  });
 }
 
 /** An anchor at a point of the window (a right click's). */

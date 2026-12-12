@@ -16,20 +16,23 @@ vi.mock('../components/TerminalView', () => ({ TerminalView: () => null }));
 
 import { useStore } from '../state/store';
 import { useSettings } from '../settings';
-import { allPlugins, definePlugins, onViewStatus, viewPaneOf, viewStatus } from '../plugins/registry';
+import { definePlugins, onViewStatus, viewPaneOf, viewStatus } from '../plugins/registry';
 import type { PluginDef } from '../plugins/api';
 import type { MachineState } from '../lib/machine';
 import { FakeHub, settle } from './fakeTerms';
+import { withPlugins } from './fixtures';
 import { Sidebar } from '../components/Sidebar';
 import { Workspace } from '../components/Workspace';
 import { followViewsSeen, paneFocused, paneOnScreen } from '../seen';
 import { setDetachedCurrentGetter, useDetachedTabs } from '../detachedWindow';
+import { parseGuiPath } from '../plugins/gui/route';
+import { registerStandaloneRoute } from '../windowMode';
 import * as L from '../term/layout';
 import { DUMMY, dummyPlugin, resetViewStatuses, seenCalls, setViewStatus, subscriptions, thing } from './viewStatusPlugin';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const saved = [...allPlugins()];
+withPlugins([dummyPlugin]);
 
 /** Machine m: workspace aaaaaaaa with a tab of terminal t1 beside v1 (t1
  * focused) and a tab of v2; workspace bbbbbbbb with a working agent in t2. */
@@ -58,7 +61,6 @@ let hub: FakeHub;
 beforeEach(async () => {
   vi.stubGlobal('fetch', () => Promise.resolve(new Response('{}', { status: 200 })));
   resetViewStatuses();
-  definePlugins([dummyPlugin]);
   useSettings.setState({ values: {} });
   hub = new FakeHub();
   machine(hub);
@@ -72,7 +74,6 @@ beforeEach(async () => {
   await settle();
 });
 afterEach(() => {
-  definePlugins(saved);
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -311,12 +312,24 @@ describe('seen', () => {
       // Standalone GUI windows still skip seen tracking entirely.
       stop();
       setDetachedCurrentGetter(undefined);
-      window.history.replaceState({}, '', '/m/m/gui/7');
-      seenCalls.length = 0;
-      stop = followViewsSeen();
-      await act(async () => setViewStatus('v2', 'idle'));
-      await act(async () => setViewStatus('v2', 'done'));
-      expect(seenCalls).toEqual([]);
+      const offGuiRoute = registerStandaloneRoute({
+        id: 'gui',
+        match: (p) => {
+          const hit = parseGuiPath(p);
+          return hit ? { m: hit.m, id: String(hit.id) } : undefined;
+        },
+        load: async () => () => null,
+      });
+      try {
+        window.history.replaceState({}, '', '/m/m/gui/7');
+        seenCalls.length = 0;
+        stop = followViewsSeen();
+        await act(async () => setViewStatus('v2', 'idle'));
+        await act(async () => setViewStatus('v2', 'done'));
+        expect(seenCalls).toEqual([]);
+      } finally {
+        offGuiRoute();
+      }
 
       // In the main window, a tab hosted in a detached window is not considered on screen until docked back.
       stop();

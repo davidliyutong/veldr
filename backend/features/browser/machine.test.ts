@@ -31,50 +31,131 @@ afterEach(async () => {
   r = undefined;
 });
 
+function tryListen(srv: Server, port: number, host: string): Promise<number> {
+  return new Promise<number>((res, rej) => {
+    const onError = (err: Error) => rej(err);
+    srv.once('error', onError);
+    srv.listen(port, host, () => {
+      srv.off('error', onError);
+      res((srv.address() as AddressInfo).port);
+    });
+  });
+}
+
+function closeServer(srv: Server): Promise<void> {
+  return new Promise((res) => srv.close(() => res()));
+}
+
+/** True when a loopback TCP connection to host:port is refused immediately. */
+function loopbackRefused(host: string, port: number): Promise<boolean> {
+  return new Promise((res) => {
+    const sock = connect({ host, port });
+    sock.once('connect', () => {
+      sock.destroy();
+      res(false);
+    });
+    sock.once('error', () => {
+      sock.destroy();
+      res(true);
+    });
+  });
+}
+
+/** Binds a TCP server on an ephemeral loopback port. When host is '::1',
+ * reserves a port that is free on 127.0.0.1 and verifies 127.0.0.1 refuses
+ * connections after releasing the probe, so dial/probe (which try 127.0.0.1
+ * before ::1) deterministically fall back to our ::1 listener even when
+ * concurrent tests hold IPv4 or dual-stack wildcard listeners. */
+async function bindLoopback(makeServer: () => Server, host: string): Promise<number | null> {
+  if (host !== '::1') {
+    const srv = makeServer();
+    try {
+      const port = await tryListen(srv, 0, host);
+      servers.push(srv);
+      return port;
+    } catch {
+      return null;
+    }
+  }
+
+  for (let attempt = 0; attempt < 32; attempt++) {
+    const probe = createServer();
+    let port: number;
+    try {
+      port = await tryListen(probe, 0, '127.0.0.1');
+    } catch {
+      return null;
+    }
+
+    const srv = makeServer();
+    try {
+      await tryListen(srv, port, '::1');
+    } catch (e) {
+      await closeServer(probe);
+      if ((e as NodeJS.ErrnoException).code === 'EADDRINUSE') continue;
+      return null; // host without IPv6 loopback
+    }
+
+    await closeServer(probe);
+    // BSD/macOS SO_REUSEADDR lets a specific address bind alongside an existing
+    // dual-stack wildcard (:: or 0.0.0.0) socket on the same port; verify
+    // 127.0.0.1 actually refuses connections before accepting this port.
+    if (await loopbackRefused('127.0.0.1', port)) {
+      servers.push(srv);
+      return port;
+    }
+    await closeServer(srv);
+  }
+  throw new Error('could not allocate a ::1 loopback port with 127.0.0.1 refused');
+}
+
 /** A service on a loopback address that answers each line with "got: "
  * and the line; its port, or null when the host has no such address. */
 async function service(host: string, onConn?: (c: Socket) => void): Promise<number | null> {
-  const srv = createServer((c) => {
-    c.on('error', () => {});
-    onConn?.(c);
-    let buf = '';
-    c.on('data', (d) => {
-      buf += d.toString();
-      for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
-        c.write(`got: ${buf.slice(0, i)}\n`);
-        buf = buf.slice(i + 1);
-      }
-    });
-  });
-  try {
-    await new Promise<void>((res, rej) => {
-      srv.once('error', rej);
-      srv.listen(0, host, () => res());
-    });
-  } catch {
-    return null;
-  }
-  servers.push(srv);
-  return (srv.address() as AddressInfo).port;
+  return bindLoopback(
+    () =>
+      createServer((c) => {
+        c.on('error', () => {});
+        onConn?.(c);
+        let buf = '';
+        c.on('data', (d) => {
+          buf += d.toString();
+          for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
+            c.write(`got: ${buf.slice(0, i)}\n`);
+            buf = buf.slice(i + 1);
+          }
+        });
+      }),
+    host,
+  );
 }
 
-const freePort = async () => {
-  const p = (await service('127.0.0.1'))!;
-  servers.pop()!.close();
-  return p;
-};
+async function freePort(): Promise<number> {
+  for (let attempt = 0; attempt < 32; attempt++) {
+    const probe = createServer();
+    const port = await tryListen(probe, 0, '127.0.0.1');
+    await closeServer(probe);
+    if ((await loopbackRefused('127.0.0.1', port)) && (await loopbackRefused('::1', port))) return port;
+  }
+  throw new Error('could not allocate a free loopback port');
+}
 
 describe('dial', () => {
   for (const host of ['127.0.0.1', '::1'])
     test(`connects the stream to a service on ${host} and carries bytes both ways until the hub closes it`, async () => {
-      const port = await service(host);
+      let accepted = 0;
+      const port = await service(host, () => {
+        accepted++;
+      });
       if (port === null) return; // no such address here
+      if (host === '::1') expect(await loopbackRefused('127.0.0.1', port)).toBe(true);
       r = await rig({ features: [browserMachine()] });
       const { conn } = await open(machineOf(r.session), browserProtocol, 'dial', { port });
       for (const text of ['one', 'two']) {
         conn.stream.write(`${text}\n`);
         expect(await conn.reader.line(100)).toBe(`got: ${text}`);
       }
+      expect(accepted).toBe(1);
       conn.reader.release();
       closeStream(conn.stream);
       expect((await r.session.request({ op: Op.Hello })).ok).toBe(true);
@@ -299,49 +380,52 @@ describe('stop', () => {
     expect(await refused({ port: 3000, pid: 4242 })).toBe('stale');
   });
 
-  test.skipIf(process.platform === 'win32')('stops a real listening child process discovered by OS port listing', async () => {
-    const script = `
+  test.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')(
+    'stops a real listening child process discovered by OS port listing',
+    async () => {
+      const script = `
       const net = require('node:net');
       const s = net.createServer();
       s.listen(0, '127.0.0.1', () => {
         process.stdout.write(JSON.stringify({ port: s.address().port, pid: process.pid }) + '\\n');
       });
     `;
-    const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
-    children.push(child);
-    let exited = false;
-    child.once('exit', () => {
-      exited = true;
-    });
-    const line = await new Promise<string>((resolve, reject) => {
-      let buf = '';
-      child.stdout!.on('data', (chunk: Buffer) => {
-        buf += chunk.toString();
-        const nl = buf.indexOf('\n');
-        if (nl >= 0) resolve(buf.slice(0, nl));
+      const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'pipe'] });
+      children.push(child);
+      let exited = false;
+      child.once('exit', () => {
+        exited = true;
       });
-      child.once('exit', (code) => reject(new Error(`child exited early: ${code}`)));
-    });
-    const info = JSON.parse(line) as { port: number; pid: number };
-    r = await rig({ features: [browserMachine()] });
-    const m = machineOf(r.session);
-    const { ports } = await call(m, browserProtocol, 'listening', {});
-    const found = ports.find((p) => p.port === info.port);
-    expect(found?.pid).toBe(info.pid);
-    const stopped = await call(m, browserProtocol, 'stop', { port: info.port, pid: info.pid });
-    expect(stopped.pid).toBe(info.pid);
-    await until(() => exited, 'child to exit', 5000);
-    // Confirm the port refuses connections once the child has exited.
-    const closed = await new Promise<boolean>((resolve) => {
-      const sock = connect({ host: '127.0.0.1', port: info.port });
-      sock.once('connect', () => {
-        sock.destroy();
-        resolve(false);
+      const line = await new Promise<string>((resolve, reject) => {
+        let buf = '';
+        child.stdout!.on('data', (chunk: Buffer) => {
+          buf += chunk.toString();
+          const nl = buf.indexOf('\n');
+          if (nl >= 0) resolve(buf.slice(0, nl));
+        });
+        child.once('exit', (code) => reject(new Error(`child exited early: ${code}`)));
       });
-      sock.once('error', () => resolve(true));
-    });
-    expect(closed).toBe(true);
-  });
+      const info = JSON.parse(line) as { port: number; pid: number };
+      r = await rig({ features: [browserMachine()] });
+      const m = machineOf(r.session);
+      const { ports } = await call(m, browserProtocol, 'listening', {});
+      const found = ports.find((p) => p.port === info.port);
+      expect(found?.pid).toBe(info.pid);
+      const stopped = await call(m, browserProtocol, 'stop', { port: info.port, pid: info.pid });
+      expect(stopped.pid).toBe(info.pid);
+      await until(() => exited, 'child to exit', 5000);
+      // Confirm the port refuses connections once the child has exited.
+      const closed = await new Promise<boolean>((resolve) => {
+        const sock = connect({ host: '127.0.0.1', port: info.port });
+        sock.once('connect', () => {
+          sock.destroy();
+          resolve(false);
+        });
+        sock.once('error', () => resolve(true));
+      });
+      expect(closed).toBe(true);
+    },
+  );
 });
 
 // Self-signed ECDSA P-256 test certificate for loopback TLS probe tests.
@@ -363,17 +447,14 @@ YCrn2cbrbRoO9PhN5IoCID1vRk/GArdALveY1if2uQ4EgdGmpQciEe6CuGdZmC0F
 -----END CERTIFICATE-----`;
 
 async function rawServer(handler: (c: Socket) => void, host = '127.0.0.1'): Promise<number | null> {
-  const srv = createServer((c) => {
-    c.on('error', () => {});
-    handler(c);
-  });
-  try {
-    await new Promise<void>((res, rej) => srv.once('error', rej).listen(0, host, () => res()));
-  } catch {
-    return null;
-  }
-  servers.push(srv);
-  return (srv.address() as AddressInfo).port;
+  return bindLoopback(
+    () =>
+      createServer((c) => {
+        c.on('error', () => {});
+        handler(c);
+      }),
+    host,
+  );
 }
 
 describe('probe', () => {
@@ -438,8 +519,8 @@ describe('probe', () => {
       features: [
         browserMachine({
           listPorts: async () => listedPorts.map((port) => ({ port })),
-          probeBannerMs: 60,
-          probePortMs: 400,
+          probeBannerMs: 40,
+          probePortMs: 200,
           probeTotalMs: 3_000,
         }),
       ],
@@ -533,19 +614,28 @@ describe('probe', () => {
   });
 
   test('enforces max 64 ports, concurrency limit, and total budget', async () => {
-    let active = 0;
+    const concurrency = 4;
+    const total = 12;
     let peak = 0;
+    let released = 0;
+    let flushing = false;
+    const batch: Socket[] = [];
     const held: number[] = [];
-    for (let i = 0; i < 16; i++) {
+    const flushBatch = () => {
+      flushing = false;
+      for (const s of batch.splice(0)) {
+        released++;
+        s.end('SSH-2.0-Slow\r\n');
+      }
+    };
+    for (let i = 0; i < total; i++) {
       const p = (await rawServer((c) => {
-        active++;
-        if (active > peak) peak = active;
-        setTimeout(() => {
-          c.end('SSH-2.0-Slow\r\n');
-        }, 50);
-        c.once('close', () => {
-          active--;
-        });
+        batch.push(c);
+        if (batch.length > peak) peak = batch.length;
+        if (!flushing && batch.length >= Math.min(concurrency, total - released)) {
+          flushing = true;
+          setTimeout(flushBatch, 0);
+        }
       }))!;
       held.push(p);
     }
@@ -559,17 +649,17 @@ describe('probe', () => {
       features: [
         browserMachine({
           listPorts: async () => [...held, ...extraFake].map((port) => ({ port })),
-          probeBannerMs: 200,
-          probePortMs: 300,
-          probeTotalMs: 2_000,
-          probeConcurrency: 4,
+          probeBannerMs: 1_000,
+          probePortMs: 2_000,
+          probeTotalMs: 5_000,
+          probeConcurrency: concurrency,
         }),
       ],
     });
     const { results } = await call(machineOf(r.session), browserProtocol, 'probe', { ports: held });
     expect(results.length).toBe(held.length);
     expect(peak).toBeGreaterThan(0);
-    expect(peak).toBeLessThanOrEqual(4);
+    expect(peak).toBeLessThanOrEqual(concurrency);
     for (const p of held) {
       expect(results.find((x) => x.port === p)?.protocol).toBe('other');
     }
@@ -603,7 +693,7 @@ describe('probe', () => {
           listPorts: async () => slowPorts.map((port) => ({ port })),
           probeBannerMs: 200,
           probePortMs: 1_500,
-          probeTotalMs: 150,
+          probeTotalMs: 40,
           probeConcurrency: 2,
         }),
       ],

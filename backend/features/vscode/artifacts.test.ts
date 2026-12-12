@@ -19,6 +19,7 @@ import {
   sha256File,
   tarballFile,
   type ArtifactsOptions,
+  type CodeServerPinResolution,
 } from './artifacts.ts';
 import { fetchAssets } from './fetchassets.ts';
 
@@ -68,7 +69,8 @@ test('a seed is verified by its sidecar', async () => {
 // A FIFO under a seed's or a sidecar's name would block whatever opened
 // it until something wrote to it (and with it a thread of the hub's file
 // I/O): it is passed over as a file that is not there.
-test.skipIf(process.platform === 'win32')('FIFOs in a seed are passed over, never waited on', async () => {
+extended('FIFOs in a seed are passed over, never waited on', async () => {
+  if (process.platform === 'win32') return;
   const seed = join(dir, 'seed');
   const cache = join(dir, 'cache');
   mkdirSync(seed);
@@ -235,4 +237,41 @@ test('the fetch-assets command', async () => {
   expect(code).toBe(1);
   expect(logged.at(-1)).toContain('code-server-9.9.9-linux-amd64.tar.gz');
   expect(await fetchAssets([], { logger: discard, err: () => {} })).toBe(2);
+});
+
+test('snapshotPin keeps tarball verification and URL consistent across concurrent pin updates', async () => {
+  const v1Body = 'release-1';
+  const v2Body = 'release-2';
+  let current: CodeServerPinResolution = {
+    version: '9.9.1',
+    sha256: {},
+    fallbackSha256: sum(v1Body),
+    source: 'override',
+  };
+  const started = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<Response>();
+  const a = artifacts({
+    resolvePin: () => current,
+    tarballURL: 'https://mirror.example/v{version}/{file}',
+    fetch: Object.assign(async () => {
+      started.resolve();
+      return finish.promise;
+    }, fetch),
+  });
+
+  const snap = a.snapshotPin();
+  expect(a.tarballURL('linux-amd64', snap)).toBe('https://mirror.example/v9.9.1/code-server-9.9.1-linux-amd64.tar.gz');
+  expect(await a.knownDigest(tarballFile('9.9.1', 'linux-amd64'), snap)).toBe(sum(v1Body));
+  // Fallback sha256 only applies to the pin's own version.
+  expect(await a.knownDigest(tarballFile('9.9.2', 'linux-amd64'), snap)).toBe('');
+
+  const downloading = a.tarball('linux-amd64', { pin: snap });
+  await started.promise;
+  // Mutate the live pin to 9.9.2 with a different sha256 mid-download.
+  current = { version: '9.9.2', sha256: {}, fallbackSha256: sum(v2Body), source: 'override' };
+  finish.resolve(new Response(v1Body));
+
+  const path = await downloading;
+  expect(path).toBe(join(dir, 'cache', tarballFile('9.9.1', 'linux-amd64')));
+  expect(await sha256File(path)).toBe(sum(v1Body));
 });

@@ -1,5 +1,8 @@
-// The terminals shown last stay mounted while others are shown.
-import { beforeEach, describe, expect, it } from 'vitest';
+// The terminals shown last stay mounted while others are shown, and the
+// documents and conversations the plugins' panes say they are
+// (PaneViewDef.keepMounted: the app's plugins, as plugins/index.ts lists them).
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { appPlugins } from '../plugins';
 import {
   isKeepableChatLeaf,
   isKeepableFileLeaf,
@@ -15,6 +18,8 @@ import {
 } from '../keptPanes';
 import type * as L from '../term/layout';
 import { avExt, mediaExt, staticMediaExt } from '../terminal/links';
+import { definePlugins } from '../plugins/registry';
+import { stubPlugin, withPlugins } from './fixtures';
 
 const KEEP_HIDDEN = 6;
 const keepPanes = (shown: KeptPane[], open: (k: KeptPane) => boolean, limit = KEEP_HIDDEN) => keep(shown, limit, open);
@@ -50,6 +55,34 @@ describe('kept panes', () => {
 });
 
 describe('kept file panes', () => {
+  withPlugins(() => [
+    stubPlugin('files', {
+      paneViews: {
+        editor: {
+          icon: () => null,
+          title: () => 'editor',
+          component: () => null,
+          keepMounted: (v) => (avExt.test(String(v.path ?? '')) ? undefined : 'document'),
+        },
+      },
+    }),
+    stubPlugin('git', {
+      paneViews: {
+        diff: { icon: () => null, title: () => 'diff', component: () => null, keepMounted: () => 'document' },
+        graph: { icon: () => null, title: () => 'graph', component: () => null },
+      },
+    }),
+    stubPlugin('chat', {
+      paneViews: {
+        chat: {
+          icon: () => null,
+          title: () => 'chat',
+          component: () => null,
+          keepMounted: (v) => (typeof v.chat === 'string' && v.chat ? 'conversation' : undefined),
+        },
+      },
+    }),
+  ]);
   beforeEach(resetKeptPanes);
 
   const editorLeaf = (id: string, path: string): L.PluginLeaf => ({ view: { id, plugin: 'files', kind: 'editor', path } });
@@ -125,10 +158,38 @@ describe('kept file panes', () => {
     expect(isKeepableFileLeaf({ view: { id: 'c1', plugin: 'chat', kind: 'chat', chat: 'c1' } })).toBe(false);
     expect(isKeepableFileLeaf({ terminal: 't1' })).toBe(false);
   });
+
+  it('matches the real appPlugins keepMounted declarations when explicitly registered', () => {
+    definePlugins([...appPlugins]);
+    expect(isKeepableFileLeaf(editorLeaf('a', '/src/app.ts'))).toBe(true);
+    expect(isKeepableFileLeaf(editorLeaf('v', '/clip.mp4'))).toBe(false);
+    expect(isKeepableFileLeaf({ view: { id: 'd1', plugin: 'git', kind: 'diff', repo: '/repo', path: 'a.ts', mode: 'worktree' } })).toBe(
+      true,
+    );
+    expect(isKeepableChatLeaf({ view: { id: 'c1', plugin: 'chat', kind: 'chat', chat: 'c1' } })).toBe(true);
+  });
 });
 
 describe('kept chat panes', () => {
+  withPlugins(() => [
+    stubPlugin('chat', {
+      paneViews: {
+        chat: {
+          icon: () => null,
+          title: () => 'chat',
+          component: () => null,
+          keepMounted: (v) => (typeof v.chat === 'string' && v.chat ? 'conversation' : undefined),
+        },
+      },
+    }),
+    stubPlugin('files', {
+      paneViews: {
+        editor: { icon: () => null, title: () => 'editor', component: () => null, keepMounted: () => 'document' },
+      },
+    }),
+  ]);
   beforeEach(resetKeptPanes);
+  afterEach(() => resetKeptPanes());
 
   const chatLeaf = (id: string, chat: string): L.PluginLeaf => ({ view: { id, plugin: 'chat', kind: 'chat', chat, agent: 'claude' } });
   const cp = (id: string, chat: string, m = 'm'): KeptChatPane => ({ m, pane: `view:${id}`, rect, leaf: chatLeaf(id, chat) });

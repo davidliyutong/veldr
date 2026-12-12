@@ -34,6 +34,20 @@ A browser pane shows any web page, not the app: whatever the app grants a page i
 - **A view gives way to a toast instead of hiding** (`besideFloat`, `web/src/lib/nativeViews.ts`): a native view is drawn over the page, so it hides under any other float, but a toast shows for seconds unasked (Undo Close, a failure), and hiding blanked the page each time and kept a view not yet created from loading until the toast left.
 - **Hidden views freeze and then unload in tiers**, except views playing audio, with DevTools open or downloading; the bounds are in [deployment](../deployment.md#remote-resources).
 
+### A pane's profile
+
+- **A dropdown in the pane's address row**, since profiles are added ([52](52-ui-components.md#choosing-a-control)), Default first, each with its color, which is also the dot on the pane's tab (the Default has none). Manage Profiles is in the pane's menu rather than a row of the list: the wheel steps through the list's rows and would open Settings on reaching it.
+- **A page whose profile is gone** (deleted, or not this computer's) offers the profiles there are and opens it with the one chosen, Default first, rather than only with the Default.
+
+### The sidebar's section
+
+- **Its title row is a panel's header**: "+", Select and "⋯" where every panel has them, and its empty space's menu offers the same. "+" asks for a name and an address in place; the profile, the icon and the rest stay in Settings, where an App is edited.
+- **A row says where its App is and whether a tab shows it**: the address's host and port beside the name ("localhost:3000"), and a dot while a tab is open on it, which a click focuses instead of opening another. An App is an address this computer opens, not a machine's port, so the dot does not say whether something listens there: the sidebar would have to fetch every App's address, the profile's cookies with it, to know.
+
+### Settings
+
+- **The App or profile chosen, and the forms that add one, are setting rows** ([13](13-settings-and-appearance.md)), as every other field in Settings: a name and what it does, the control at the row's end, the symbols to pick from and the swatches under it, why a text is no value as the row's note. The detail is narrower than the page, so its rows put a control under its name by the detail's own width (a container of its own), not by the page's.
+
 ### Icons
 
 - **An `auto` icon is fetched through the app's own profile session**, the profile's cookies sent only to the app's own site, the local machine and network reached only for an app that is itself there, every fetch bounded (`desktop/src/webAppIcons.ts`).

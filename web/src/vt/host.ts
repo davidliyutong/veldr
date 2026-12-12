@@ -51,6 +51,9 @@ export interface VtHost {
   toast?(message: string, action?: VtToastAction, ttl?: number): number;
   /** Removes a toast shown before. */
   dismissToast?(id: number): void;
+  /** A link was underlined for ⌘/Ctrl held over it: the key held is the
+   * link's, not a gesture of the client's (the key hints', keyHints.ts). */
+  linkShown?(): void;
 }
 
 /** The client's answers; empty until it sets them (setVtHost). */

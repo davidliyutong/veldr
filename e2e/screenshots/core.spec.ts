@@ -57,7 +57,10 @@ async function workspaceTerminal(
   await capture(app, remoteClient.desktop, 'files', async () => {
     await restoreEditor(app, 'train.py');
     await expect(app.locator('.files-editor .monaco-editor')).toContainText('learning_rate');
-    await expect(app.getByRole('navigation', { name: /Folder shown|文件夹/ })).toHaveAttribute('title', instance.work);
+    await expect(app.getByRole('navigation', { name: /Folder shown|文件夹/ }).locator('[aria-current="location"]')).toHaveAttribute(
+      'data-path',
+      instance.work,
+    );
   });
 });
 
@@ -79,9 +82,9 @@ async function workspaceTerminal(
   await capture(app, remoteClient.desktop, 'search', async () => {
     const panel = await showPanel(app, 'search');
     await panel.locator('.search-input').first().fill('learning_rate');
-    // The panel keeps its options: the details stay open for the second language.
-    const details = panel.locator('.search-scope button[aria-expanded]');
-    if ((await details.getAttribute('aria-expanded')) !== 'true') await details.click();
+    // The panel keeps its options: the details stay open for the second
+    // language (whose toggle has that language's name).
+    if (!(await panel.locator('.search-details').isVisible())) await panel.getByRole('button', { name: 'Toggle Search Details' }).click();
     await panel.locator('.search-details input').first().fill('*.py');
     await panel.locator('.search-input').first().press('Enter');
     await expect(panel.locator('.search-results')).toContainText('train.py');
@@ -154,8 +157,10 @@ test.describe('on the demo clock', () => {
     await workspaceTerminal(app, instance, term);
     seedGit(instance);
     const panel = await showPanel(app, 'git');
+    await panel.getByRole('tab', { name: /^Changes/ }).click();
     await expect(panel.getByRole('tree', { name: 'Changes' })).toContainText('train.py');
-    await panel.getByRole('button', { name: 'Open Git Graph' }).click();
+    await panel.locator('[data-panel-header] [data-action-more]').click();
+    await app.getByRole('menuitem', { name: 'Open Git Graph' }).click();
     await expect(app.locator('.git-graph')).toContainText('Merge learning-rate observability');
     await app.locator('.git-graph-row').filter({ hasText: 'Add learning-rate metrics' }).click();
     await expect(app.locator('.git-detail')).toContainText('Ada Research');
@@ -163,12 +168,21 @@ test.describe('on the demo clock', () => {
     await expect(app.locator('.git-diff')).toBeVisible();
     await capture(app, remoteClient.desktop, 'git', async () => {
       await showPanel(app, 'git');
-      if (await app.locator('.git-history.open').isVisible()) await app.locator('.git-history-head').click();
-      if (!(await app.locator('.git-detail').isVisible()))
-        await app.locator('.git-graph-row').filter({ hasText: 'Add learning-rate metrics' }).click();
-      await expect(app.locator('.git-detail')).toContainText('Ada Research');
+      // After the language's reload the graph draws its rows, then opens the
+      // details it had open: a press before that would close them again.
       await expect(app.locator('.git-graph')).toContainText('v0.4.0');
-      await expect(app.locator('.git-diff')).toContainText('train.py');
+      const detail = app.locator('.git-detail');
+      await expect(detail)
+        .toBeVisible({ timeout: 3000 })
+        .catch(() => app.locator('.git-graph-row').filter({ hasText: 'Add learning-rate metrics' }).click());
+      await expect(detail).toContainText('Ada Research');
+      // The diff's file is named in its pane's header.
+      await expect(
+        app
+          .locator('.pane')
+          .filter({ has: app.locator('.git-diff') })
+          .locator('.pane-header'),
+      ).toContainText('train.py');
     });
   });
 });

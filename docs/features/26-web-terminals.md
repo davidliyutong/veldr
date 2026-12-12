@@ -36,6 +36,18 @@ The terminals shown last (`performance.keptTerminals`) stay attached while hidde
 
 OSC 52 writes go through `terminal.programClipboard`: **Automatic** copies only when the write closely follows the user's own input to the terminal, else a toast offers to copy; **Ask**; **Off**. Output is not trusted, so a copy without such input never reaches the clipboard on its own.
 
+### A pinch zooms this pane's font
+
+A pinch over a terminal changes that pane's font by 1 px a step, within the font setting's bounds, and fits the terminal's columns and rows again as the setting does, so its program sees a resize; the other panes and the window keep their size. It lasts while the pane is open in this window and is not saved; Reset Zoom puts it back ([04](04-layout-and-keyboard.md#keybindings)). Chromium sends a pinch as a wheel event with Ctrl, so Ctrl with the wheel zooms too and no longer reaches a program that reports the mouse: the two cannot be told apart, and the pinch is what users do.
+
+### F6 is the window's
+
+F6, in any combination, moves between the window's regions ([04](04-layout-and-keyboard.md#keybindings)); React Aria's landmark manager takes it in the capture phase, before the pane, and the desktop app's terminal drops it too when no region is there to go to (`terminalKey`), so a program never gets it there. The pane's encoder still has its bytes (`vt-keys.json`) for the Mobile PWA, which has no regions and sends it.
+
+### Undo and the key hints leave the program its keys
+
+The window's Undo is bound where a terminal does not have the keyboard ([04](04-layout-and-keyboard.md#closing-and-undo)): `ctrl+z` stays the program's suspend and `cmd+z` the browser's (nothing is sent), as their rows in `vt-keys.json` say. The key hints start from ⌘ or Ctrl held alone, a press the pane encodes as it always did (nothing, outside the kitty protocol's report of every key); while they show, the letters they take stop at the window, their release too, before the pane sees them, and any other key hides them and reaches the program as before. A link the key underlines tells the client (`linkShown` of `vt/host.ts`), so the key held over a link is the link's and no gesture. Taking them in the pane's own handler was rejected: the window's capture phase is the one place that sees them first in every pane and field alike.
+
 ### The pane belongs to no client
 
 The emulator, its pane and its renderers import nothing of the desktop app. What a pane needs from its client (the context menu, opening links, programs' clipboard writes) comes through `web/src/vt/host.ts`, which the desktop app fills at start; a client that fills nothing gets the browser's menu, web links opened as the browser does, and clipboard writes ignored. The Mobile PWA ([53](53-mobile-pwa.md)) uses the same pane, which can also leave sizing to another client (attaching at 0 × 0 and showing the size the terminal has), take history on demand, and take keys, wheel and selections from the page's own controls.

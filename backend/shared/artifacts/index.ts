@@ -30,6 +30,21 @@ export {
 } from './manifest.ts';
 
 export {
+  MODEL_CATALOG,
+  RUNTIME_ABI_VERSION,
+  catalogFileSchema,
+  catalogModelSchema,
+  catalogModelsSchema,
+  modelById,
+  validateCatalogModels,
+  type CatalogFile,
+  type CatalogModel,
+  type ModelCatalogEntry,
+  type ModelId,
+  type ModelRole,
+} from './model-catalog.ts';
+
+export {
   DEFAULT_RETENTION_MS,
   MANIFEST_CACHE_FILE,
   MAX_ARTIFACT_BYTES,

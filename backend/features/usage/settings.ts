@@ -128,9 +128,11 @@ export const settings = defineModule({
       order: 19,
       requires: STATUS_BAR,
     }),
+    // Each provider of limits adds one.
     'usage.statusBarProvider': enumOf(STATUS_BAR_PROVIDERS, {
       owner: 'ui',
       default: 'auto',
+      growing: true,
       section,
       group: 'usageAlerts',
       order: 20,

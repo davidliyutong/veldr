@@ -8,7 +8,7 @@ import { waitFor } from './wait';
 export async function newTerminalTab(page: Page) {
   const tabs = page.getByRole('tablist', { name: 'Tabs' }).getByRole('tab');
   const before = await tabs.count();
-  await page.getByRole('tablist', { name: 'Tabs' }).getByRole('button', { name: 'New Tab', exact: true }).click();
+  await page.locator('[data-new-tab]').first().click();
   await expect(tabs).toHaveCount(before + 1);
   await expect(focusedTerminal(page)).toBeFocused();
 }
@@ -52,7 +52,7 @@ export async function cdInTerminal(page: Page, term: TermClient, addr: string, d
 export async function showPanel(page: Page, name: string): Promise<Locator> {
   const button = page.getByRole('navigation', { name: 'Panels' }).getByRole('button', { name, exact: true });
   if ((await button.getAttribute('aria-pressed')) !== 'true') await button.click();
-  const panel = page.locator('aside.panel').filter({ has: page.locator('.panel-title', { hasText: name }) });
+  const panel = page.locator('aside.panel').filter({ has: page.locator('.ui-panel-header-title', { hasText: name }) });
   await expect(panel).toBeVisible();
   return panel;
 }

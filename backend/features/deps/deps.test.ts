@@ -1,12 +1,22 @@
+import { spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync } from 'node:crypto';
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, jest, test } from 'bun:test';
 import { gzipSync } from 'node:zlib';
+import { AI_RUNTIME } from '#shared/ai-runtime/manifest.ts';
 import { canonicalManifestBytes, signManifestBytes, type DepsManifestV1, type ManifestPublicKey } from '#shared/artifacts/manifest.ts';
+import {
+  MODEL_CATALOG,
+  RUNTIME_ABI_VERSION,
+  catalogModelsSchema,
+  validateCatalogModels,
+  type CatalogModel,
+} from '#shared/artifacts/model-catalog.ts';
 import { sha256Hex, sha512Sri } from '#shared/artifacts/store.ts';
 import { discard } from '#shared/lib/log.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { Access, type Level } from '#kernel/access/index.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
@@ -29,17 +39,23 @@ import {
 } from '#kernel/testing.ts';
 import { machineOf, rig } from '#machine/testing.ts';
 import { aiFeature } from '#features/ai/hub.ts';
-import type { CatalogModel } from '#features/ai/models/catalog.ts';
+import { ModelManager } from '#features/ai/models/manager.ts';
+import { RuntimeManager } from '#features/ai/native/runtime-manager.ts';
+import { createSubscriptionRunner } from '#features/ai/providers/subscription-runner.ts';
 import type { SubscriptionRunner } from '#features/ai/providers/subscription.ts';
 import { AI_PURPOSES } from '#features/ai/settings.ts';
 import { MemoryAiStore } from '#features/ai/store.ts';
 import { CLAUDE_SDK, sdkDir, type NpmTarball } from '#features/chat/claudesdk.ts';
 import { chatMachine } from '#features/chat/machine.ts';
+import { installedSdk } from '#features/chat/machine/claude/load.ts';
+import { createChatOneshotRuntime } from '#features/chat/machine/oneshot-runtime.ts';
 import { fakeRegistry, fakeSdk } from '#features/chat/machine/sdktesting.ts';
 import { SdkProvision } from '#features/chat/sdkprovision.ts';
 import { providersFeature } from '#features/providers/hub.ts';
 import { MemoryModelCache } from '#features/providers/modelcache.ts';
-import { manifestUrlRefusal } from './fetch.ts';
+import { Artifacts, DEFAULT_VERSION as CODE_SERVER_DEFAULT_VERSION, PINNED as CODE_SERVER_PINNED } from '#features/vscode/artifacts.ts';
+import { COMPILED_SUBSCRIPTION_GATES, buildDependencyDoctor, summarizeSubscriptionGates } from './doctor.ts';
+import { assertPublicDns, fetchSignedManifestPair, isLoopbackHost, manifestUrlRefusal } from './fetch.ts';
 import { depsFeature, type DepsOptions } from './hub.ts';
 import { DepsKey } from './settings.ts';
 
@@ -310,9 +326,20 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
       'https://releases.example.com/deps-manifest.v1.json?token=abc',
       'https://releases.example.com/deps-manifest.v1.json#frag',
       'https://127.0.0.1/deps-manifest.v1.json',
+      'https://0.0.0.0/deps-manifest.v1.json',
       'https://10.0.0.1/deps-manifest.v1.json',
+      'https://100.64.0.1/deps-manifest.v1.json',
       'https://169.254.169.254/latest/meta-data',
       'https://[::ffff:169.254.169.254]/deps-manifest.v1.json',
+      'https://[::ffff:7f00:1]/deps-manifest.v1.json',
+      'https://[::127.0.0.1]/deps-manifest.v1.json',
+      'https://[::ffff:0:127.0.0.1]/deps-manifest.v1.json',
+      'https://[2002:7f00:1::1]/deps-manifest.v1.json',
+      'https://[2001:0000::1]/deps-manifest.v1.json',
+      'https://[fec0::1]/deps-manifest.v1.json',
+      'https://[100::1]/deps-manifest.v1.json',
+      'https://localhost../deps-manifest.v1.json',
+      'https://intranet/deps-manifest.v1.json',
       'https://metadata.google.internal/deps-manifest.v1.json',
     ]) {
       expect(manifestUrlRefusal(badUrl)).toBeDefined();
@@ -459,36 +486,49 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
     const sig = signManifestBytes(raw, kp.privatePem);
     let hits = 0;
 
-    const { deps, settingsStore } = makeDepsHub({
-      settings: { [DepsKey.Channel]: 'pinned', [DepsKey.AutoCheck]: true },
-      deps: {
-        pubkeys: [kp.pubkey],
-        now: () => Date.parse('2026-12-05T00:00:00Z'),
-        autoCheckIntervalMs: 100,
-        fetch: async (url) => {
-          hits++;
-          return String(url).endsWith('.sig') ? new Response(sig, { status: 200 }) : new Response(raw, { status: 200 });
+    jest.useFakeTimers();
+    try {
+      const { deps, settingsStore } = makeDepsHub({
+        settings: { [DepsKey.Channel]: 'pinned', [DepsKey.AutoCheck]: true },
+        deps: {
+          pubkeys: [kp.pubkey],
+          now: () => Date.parse('2026-12-05T00:00:00Z'),
+          autoCheckIntervalMs: 100,
+          fetch: async (url) => {
+            hits++;
+            return String(url).endsWith('.sig') ? new Response(sig, { status: 200 }) : new Response(raw, { status: 200 });
+          },
         },
-      },
-    });
+      });
 
-    // Wait >1 interval while channel is pinned: zero network calls allowed
-    await new Promise((r) => setTimeout(r, 150));
-    expect(hits).toBe(0);
-    expect(deps.effectiveCodeServer().source).toBe('compiled');
+      // Advance >1 interval while channel is pinned: zero network calls allowed
+      jest.advanceTimersByTime(150);
+      await Promise.resolve();
+      expect(hits).toBe(0);
+      expect(deps.effectiveCodeServer().source).toBe('compiled');
 
-    // Opt into stable channel: timer arms and fetches signed manifest
-    settingsStore.set(DepsKey.Channel, '', 'stable');
-    await new Promise((r) => setTimeout(r, 180));
-    expect(hits).toBeGreaterThanOrEqual(2);
-    expect(deps.effectiveCodeServer().version).toBe('4.155.0');
-    expect(deps.effectiveCodeServer().source).toBe('manifest');
+      // Opt into stable channel: timer arms and fetches signed manifest
+      const updated = Promise.withResolvers<void>();
+      const unsub = deps.onChange(() => {
+        if (deps.effectiveCodeServer().source === 'manifest') updated.resolve();
+      });
+      settingsStore.set(DepsKey.Channel, '', 'stable');
+      jest.advanceTimersByTime(100);
+      await updated.promise;
+      unsub();
+      expect(hits).toBeGreaterThanOrEqual(2);
+      expect(deps.effectiveCodeServer().version).toBe('4.155.0');
+      expect(deps.effectiveCodeServer().source).toBe('manifest');
 
-    // Switch back to pinned: timer disarms immediately and stops hitting network
-    settingsStore.set(DepsKey.Channel, '', 'pinned');
-    const hitsAfterDisarm = hits;
-    await new Promise((r) => setTimeout(r, 160));
-    expect(hits).toBe(hitsAfterDisarm);
+      // Switch back to pinned: timer disarms immediately and stops hitting network
+      settingsStore.set(DepsKey.Channel, '', 'pinned');
+      const hitsAfterDisarm = hits;
+      jest.advanceTimersByTime(500);
+      await Promise.resolve();
+      expect(hits).toBe(hitsAfterDisarm);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test('Dependency Doctor returns full read-only matrix without probing subscriptions or spawning agy', async () => {
@@ -615,7 +655,7 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
       const asMachine = (s: Session, id: string): Machine =>
         Object.assign(machineOf(s), { id, label: `machine ${id}`, connected: true, live: () => s }) as unknown as Machine;
 
-      // Machine pinned to v1 installs v1
+      // Single chatMachine (compiled default pin v1) dynamically accepts overridden v2 pin over the wire
       const r1 = await rig({ features: [chatMachine({ sdkPin: v1.pin })] });
       cleanups.push(() => r1.close());
       const m1 = asMachine(r1.session, 'm-dyn');
@@ -623,17 +663,15 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
       expect(existsSync(join(sdkDir(r1.dirs.base, v1.pin), 'sdk.mjs'))).toBe(true);
       expect(provision.cachedStatus('m-dyn')).toMatchObject({ state: 'ready', version: '0.3.401' });
 
-      // Dynamic pin switches to v2 without restarting SdkProvision; pin & url update immediately
+      // Dynamic pin switches to v2 without restarting SdkProvision OR chatMachine; chat-host loader reads active pin
       activePin = v2.pin;
       expect(provision.pin.version).toBe('0.3.402');
       expect(provision.url).toContain('0.3.402');
-
-      const r2 = await rig({ features: [chatMachine({ sdkPin: v2.pin })] });
-      cleanups.push(() => r2.close());
-      const m2 = asMachine(r2.session, 'm-dyn');
-      await provision.ensure(m2, AbortSignal.timeout(15_000));
-      expect(existsSync(join(sdkDir(r2.dirs.base, v2.pin), 'sdk.mjs'))).toBe(true);
+      await provision.ensure(m1, AbortSignal.timeout(15_000));
+      expect(existsSync(join(sdkDir(r1.dirs.base, v2.pin), 'sdk.mjs'))).toBe(true);
       expect(provision.cachedStatus('m-dyn')).toMatchObject({ state: 'ready', version: '0.3.402' });
+      const loaded = (await installedSdk(r1.dirs.base).load()) as unknown as { query: number };
+      expect(loaded.query).toBe(402);
 
       // Dynamic rollback back to v1 takes effect immediately on the next ensure
       activePin = v1.pin;
@@ -642,4 +680,564 @@ describe('depsFeature: channels, signed manifests, overrides, rollback & doctor'
       expect(provision.cachedStatus('m-dyn')).toMatchObject({ state: 'ready', version: '0.3.401' });
     },
   );
+
+  test('code-server, ai-runtime, model-catalog, and subscription-gates overrides take effect dynamically', async () => {
+    const dir = tempDir('deps-effective-');
+    const { deps, req } = makeDepsHub({
+      deps: { cacheDir: join(dir, 'artifacts'), overridesFile: join(dir, 'deps-overrides.json') },
+    });
+
+    // 1. code-server override (including single sha256) drives Artifacts.version & knownDigest
+    const artifacts = new Artifacts({
+      logger: discard,
+      cacheDir: join(dir, 'cs-cache'),
+      resolvePin: () => deps.effectiveCodeServer(),
+    });
+    const customCsSha = 'a'.repeat(64);
+    const putCs = await req('/api/p/deps/override', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'code-server', version: '4.199.0', sha256: customCsSha }),
+    });
+    expect(putCs.status).toBe(200);
+    expect(artifacts.version).toBe('4.199.0');
+    expect(await artifacts.knownDigest('code-server-4.199.0-linux-amd64.tar.gz')).toBe(customCsSha);
+    // Fallback sha256 never applies to extension VSIX files.
+    expect(await artifacts.knownDigest('mhutchie.git-graph-1.30.0.vsix')).not.toBe(customCsSha);
+
+    // 2. ai-runtime override drives RuntimeManager dynamically and never pairs new versions with v0.1.0 SHA-256
+    const rtMgr = new RuntimeManager({
+      cacheDir: join(dir, 'rt-cache'),
+      platform: 'linux-amd64',
+      runtimeDir: '',
+      resolveRelease: () => deps.effectiveAiRuntime().release,
+      logger: discard,
+    });
+    const customRtSha = 'b'.repeat(64);
+    const putRt = await req('/api/p/deps/override', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'ai-runtime',
+        version: '0.2.0',
+        artifacts: { 'linux-amd64': { name: 'veldr-ai-runtime-linux-amd64.tar.gz', sha256: customRtSha, sizeBytes: 12345 } },
+      }),
+    });
+    expect(putRt.status).toBe(200);
+    expect(rtMgr.status()).toMatchObject({ version: '0.2.0', state: 'not_installed', sizeBytes: 12345 });
+    // Version-only override (no sha256/artifacts) never falls back to stale v0.1.0 checksums.
+    const putRtNoHash = await req('/api/p/deps/override', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'ai-runtime', version: '0.3.0' }),
+    });
+    expect(putRtNoHash.status).toBe(200);
+    expect(deps.effectiveAiRuntime().release.artifacts['linux-amd64']).toBeUndefined();
+    expect(deps.effectiveAiRuntime().release.version).toBe('0.3.0');
+    expect(rtMgr.status().state).toBe('unsupported');
+    expect(AI_RUNTIME.version).toBe('0.1.0');
+
+    // 3. model-catalog override (inline models + disk ArtifactStore JSON) drives ModelManager dynamically
+    const modelMgr = new ModelManager({
+      modelsDir: join(dir, 'models'),
+      resolveCatalog: () => deps.effectiveModelCatalog().models,
+      logger: discard,
+    });
+    const customModel: CatalogModel = {
+      id: 'custom-fim-1b',
+      role: 'fim',
+      title: 'Custom FIM 1B',
+      version: '2026-01',
+      abi: RUNTIME_ABI_VERSION,
+      sizeBytes: 4096,
+      license: 'Apache-2.0',
+      files: [
+        {
+          key: 'main',
+          filename: 'custom-fim.gguf',
+          url: 'https://huggingface.co/example/custom-fim/resolve/main/custom-fim.gguf',
+          sizeBytes: 4096,
+          sha256: 'c'.repeat(64),
+        },
+      ],
+    };
+    const putCatalog = await req('/api/p/deps/override', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'model-catalog', version: 'custom-2026', models: [customModel] }),
+    });
+    expect(putCatalog.status).toBe(200);
+    expect(modelMgr.list().map((m) => m.id)).toEqual(['custom-fim-1b']);
+    expect(modelMgr.spec('custom-fim-1b')?.title).toBe('Custom FIM 1B');
+
+    // Disk-backed verified model-catalog JSON in ArtifactStore also works when models aren't inlined
+    const diskCatalogDir = join(dir, 'artifacts', 'model-catalog');
+    mkdirSync(diskCatalogDir, { recursive: true });
+    const diskBytes = Buffer.from(JSON.stringify([{ ...customModel, id: 'disk-fim-2b', title: 'Disk FIM 2B' }]), 'utf8');
+    const diskSha = sha256Hex(diskBytes);
+    writeFileSync(join(diskCatalogDir, 'disk-v2.json'), diskBytes);
+    const putDiskCat = await req('/api/p/deps/override', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'model-catalog', version: 'disk-v2', sha256: diskSha }),
+    });
+    expect(putDiskCat.status).toBe(200);
+    expect(modelMgr.list().map((m) => m.id)).toEqual(['disk-fim-2b']);
+
+    // Rollback restores compiled MODEL_CATALOG
+    expect((await req('/api/p/deps/override/model-catalog', { method: 'DELETE' })).status).toBe(200);
+    expect(modelMgr.list().length).toBe(MODEL_CATALOG.length);
+
+    // 4. subscription-gates override drives SubscriptionRunner dynamically (verified toggle + minVersion)
+    const runtime = createChatOneshotRuntime({
+      baseDir: join(dir, 'oneshot-base'),
+      home: dir,
+      logger: discard,
+      offline: true,
+      environ: async () => ({ PATH: '/usr/bin' }),
+    });
+    const subRunner = createSubscriptionRunner({
+      scratchRoot: join(dir, 'scratch'),
+      runtime,
+      resolveBin: async (cmd) => (cmd === 'claude' ? '/usr/bin/claude' : undefined),
+      probeVersion: async () => '2.2.0',
+    });
+    subRunner.setGate?.(() => deps.effectiveSubscriptionGate().gates);
+    expect(subRunner.verified('claude')).toBe(true);
+    expect(subRunner.verified('kimi')).toBe(true);
+
+    // Disable kimi via verified: false and bump claude minVersion above detected 2.2.0
+    const putGates = await req('/api/p/deps/override', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'subscription-gates',
+        minVersion: '2.5.0',
+        gates: { kimi: { verified: false } },
+      }),
+    });
+    expect(putGates.status).toBe(200);
+    expect(subRunner.verified('kimi')).toBe(false);
+    expect(subRunner.gateReason?.('kimi')).toBe('isolation_unverified');
+    const probed = await subRunner.probe(AbortSignal.timeout(5_000));
+    expect(probed.find((p) => p.kind === 'claude')).toMatchObject({ available: false, reason: 'version_unsupported', minVersion: '2.5.0' });
+    expect(probed.find((p) => p.kind === 'kimi')).toMatchObject({ available: false, reason: 'isolation_unverified' });
+    await subRunner.close();
+  });
+
+  test.skipIf(process.platform === 'win32')(
+    'Claude SDK override reaches Hub subscription oneshot runtime and reuses deps ArtifactStore cache',
+    async () => {
+      const dir = tempDir('deps-oneshot-sdk-');
+      const vOver = await fakeSdk(join(dir, 'sdk'), { version: '0.3.505', entry: 'export const query = () => "override-505";\n' });
+      const { deps, req } = makeDepsHub({
+        deps: { cacheDir: join(dir, 'artifacts'), overridesFile: join(dir, 'deps-overrides.json') },
+      });
+
+      // Cache overridden tarball inside ArtifactStore (<cacheDir>/claude-agent-sdk/<file>)
+      const artDir = join(dir, 'artifacts', 'claude-agent-sdk');
+      mkdirSync(artDir, { recursive: true });
+      writeFileSync(join(artDir, vOver.pin.file), vOver.bytes);
+
+      const runtime = createChatOneshotRuntime({
+        baseDir: join(dir, 'oneshot-base'),
+        home: dir,
+        logger: discard,
+        offline: true,
+        environ: async () => ({ PATH: '/usr/bin' }),
+      });
+      const subRunner = createSubscriptionRunner({
+        scratchRoot: join(dir, 'scratch'),
+        runtime,
+      });
+      subRunner.setClaudeSdkPin?.(
+        () => deps.effectiveClaudeSdk(),
+        () => {
+          const d = deps.artifactDir('claude-agent-sdk');
+          return d ? [d] : [];
+        },
+      );
+
+      // Before override, offline runtime has neither compiled CLAUDE_SDK installed nor seeded.
+      expect(await runtime.claudeSdkCanProvision()).toBe(false);
+
+      // Apply override pointing to 0.3.505 (present in deps ArtifactStore): runtime sees it immediately!
+      const putSdk = await req('/api/p/deps/override', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: 'claude-agent-sdk',
+          version: vOver.pin.version,
+          file: vOver.pin.file,
+          integrity: vOver.pin.integrity,
+          entry: vOver.pin.entry,
+          entrySha256: vOver.pin.entrySha256,
+        }),
+      });
+      expect(putSdk.status).toBe(200);
+      expect(await runtime.claudeSdkCanProvision()).toBe(true);
+      await subRunner.close();
+    },
+  );
+
+  test('assertPublicDns fails closed on zoned IPv6, malformed resolver outputs, and non-public records', async () => {
+    for (const badAddr of [
+      'fe80::1%en0',
+      '::1%lo0',
+      '2606:4700:4700::1111%en0',
+      '',
+      'not-an-ip',
+      'releases.example.com',
+      '0177.0.0.1',
+      '[::1]',
+      '127.0.0.1',
+      '169.254.169.254',
+      '::ffff:8.8.8.8',
+      '64:ff9b::8.8.8.8',
+      '2001:db8::1',
+      '3fff::1',
+      '2001:2::1',
+      '2001:10::1',
+      '2001:20::1',
+    ]) {
+      await expect(assertPublicDns('releases.example.com', async () => [{ address: badAddr }])).rejects.toMatchObject({
+        code: 'manifest_url_refused',
+      });
+    }
+    // Mixed public + zoned/private record list must also fail closed
+    await expect(
+      assertPublicDns('releases.example.com', async () => [{ address: '1.1.1.1' }, { address: 'fe80::1%en0' }]),
+    ).rejects.toMatchObject({ code: 'manifest_url_refused' });
+    await expect(assertPublicDns('releases.example.com', async () => [{ address: undefined as unknown as string }])).rejects.toMatchObject({
+      code: 'manifest_url_refused',
+    });
+
+    // Valid global IPv4 and IPv6 records pass
+    await expect(
+      assertPublicDns('releases.example.com', async () => [{ address: '1.1.1.1' }, { address: '2606:4700:4700::1111' }]),
+    ).resolves.toBeUndefined();
+
+    // End-to-end fetchSignedManifestPair blocks before calling fetch when resolver returns zoned IPv6
+    let fetched = 0;
+    await expect(
+      fetchSignedManifestPair('https://releases.example.com/deps-manifest.v1.json', {
+        lookup: async () => [{ address: 'fe80::1%en0' }],
+        fetch: async () => {
+          fetched++;
+          return new Response('{}', { status: 200 });
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'manifest_url_refused' });
+    expect(fetched).toBe(0);
+
+    // isLoopbackHost never strips trailing dots off bracketed IPv6 literals
+    expect(isLoopbackHost('[::1]')).toBe(true);
+    expect(isLoopbackHost('[::1].')).toBe(false);
+    expect(isLoopbackHost('localhost.')).toBe(true);
+  });
+
+  test('loadCachedModelCatalog requires expectedSha256, rejects symlinks/oversized files, and memoizes by file sig', async () => {
+    const dir = tempDir('deps-catalog-sec-');
+    const diskCatalogDir = join(dir, 'artifacts', 'model-catalog');
+    mkdirSync(diskCatalogDir, { recursive: true });
+    const { deps, req } = makeDepsHub({
+      deps: { cacheDir: join(dir, 'artifacts'), overridesFile: join(dir, 'deps-overrides.json') },
+    });
+
+    const baseModel: CatalogModel = {
+      id: 'sec-fim-1b',
+      role: 'fim',
+      title: 'Sec FIM 1B',
+      version: '2026-02',
+      abi: RUNTIME_ABI_VERSION,
+      sizeBytes: 4096,
+      license: 'Apache-2.0',
+      files: [
+        {
+          key: 'main',
+          filename: 'sec-fim.gguf',
+          url: 'https://huggingface.co/example/sec-fim/resolve/main/sec-fim.gguf',
+          sizeBytes: 4096,
+          sha256: 'd'.repeat(64),
+        },
+      ],
+    };
+
+    // 1. Override with version ONLY (no sha256) never trusts an unverified disk file
+    const unverifiedBytes = Buffer.from(JSON.stringify([baseModel]), 'utf8');
+    writeFileSync(join(diskCatalogDir, 'unverified-v1.json'), unverifiedBytes);
+    const putNoSha = await req('/api/p/deps/override', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'model-catalog', version: 'unverified-v1' }),
+    });
+    expect(putNoSha.status).toBe(200);
+    expect(deps.effectiveModelCatalog().models).toBe(MODEL_CATALOG);
+
+    // 2. Verified disk file loads and is memoized across repeated calls (same array reference), then invalidates on file replacement
+    const verifiedPath = join(diskCatalogDir, 'verified-v1.json');
+    const verifiedBytes = Buffer.from(JSON.stringify([{ ...baseModel, id: 'verified-fim' }]), 'utf8');
+    const verifiedSha = sha256Hex(verifiedBytes);
+    writeFileSync(verifiedPath, verifiedBytes);
+    expect(
+      (
+        await req('/api/p/deps/override', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 'model-catalog', version: 'verified-v1', sha256: verifiedSha }),
+        })
+      ).status,
+    ).toBe(200);
+    const first = deps.effectiveModelCatalog().models;
+    const second = deps.effectiveModelCatalog().models;
+    expect(first.map((m) => m.id)).toEqual(['verified-fim']);
+    expect(second).toBe(first);
+
+    // Tampering with the file changes its sig, invalidates memoization, and fails SHA-256 verification
+    writeFileSync(verifiedPath, Buffer.from(JSON.stringify([{ ...baseModel, id: 'tampered-fim-extra' }]), 'utf8'));
+    expect(deps.effectiveModelCatalog().models).toBe(MODEL_CATALOG);
+
+    // 3. Symlink to a valid catalog JSON with matching sha256 is refused (O_NOFOLLOW / lstat guard)
+    const realTarget = join(dir, 'outside-catalog.json');
+    const targetBytes = Buffer.from(JSON.stringify([{ ...baseModel, id: 'symlink-fim' }]), 'utf8');
+    const targetSha = sha256Hex(targetBytes);
+    writeFileSync(realTarget, targetBytes);
+    const linkPath = join(diskCatalogDir, 'symlink-v1.json');
+    if (process.platform !== 'win32') {
+      symlinkSync(realTarget, linkPath);
+      expect(
+        (
+          await req('/api/p/deps/override', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ id: 'model-catalog', version: 'symlink-v1', sha256: targetSha }),
+          })
+        ).status,
+      ).toBe(200);
+      expect(deps.effectiveModelCatalog().models).toBe(MODEL_CATALOG);
+    }
+
+    // 4. Oversized file (> 512 KiB) is refused
+    const bigBytes = Buffer.alloc((512 << 10) + 64, 0x20);
+    writeFileSync(join(diskCatalogDir, 'oversized-v1.json'), bigBytes);
+    expect(
+      (
+        await req('/api/p/deps/override', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 'model-catalog', version: 'oversized-v1', sha256: sha256Hex(bigBytes) }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(deps.effectiveModelCatalog().models).toBe(MODEL_CATALOG);
+  });
+
+  extended('loadCachedModelCatalog refuses a FIFO immediately without blocking', async () => {
+    if (process.platform === 'win32') return;
+    const dir = tempDir('deps-catalog-fifo-');
+    const diskCatalogDir = join(dir, 'artifacts', 'model-catalog');
+    mkdirSync(diskCatalogDir, { recursive: true });
+    const fifoPath = join(diskCatalogDir, 'fifo-v1.json');
+    const mk = spawnSync('mkfifo', ['-m', '600', fifoPath]);
+    if (mk.status !== 0) return;
+    const { deps, req } = makeDepsHub({
+      deps: { cacheDir: join(dir, 'artifacts'), overridesFile: join(dir, 'deps-overrides.json') },
+    });
+    expect(
+      (
+        await req('/api/p/deps/override', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 'model-catalog', version: 'fifo-v1', sha256: 'd'.repeat(64) }),
+        })
+      ).status,
+    ).toBe(200);
+    expect(deps.effectiveModelCatalog().models).toBe(MODEL_CATALOG);
+  });
+
+  test('catalogModelsSchema enforces main file entry, unique keys, and case-insensitively unique filenames', () => {
+    expect(() => validateCatalogModels(MODEL_CATALOG)).not.toThrow();
+
+    const fileMain = {
+      key: 'main' as const,
+      filename: 'Model.gguf',
+      url: 'https://huggingface.co/example/repo/resolve/main/Model.gguf',
+      sizeBytes: 1024,
+      sha256: 'a'.repeat(64),
+    };
+    const fileTokens = {
+      key: 'tokens' as const,
+      filename: 'tokens.txt',
+      url: 'https://huggingface.co/example/repo/resolve/main/tokens.txt',
+      sizeBytes: 256,
+      sha256: 'b'.repeat(64),
+    };
+    const mkModel = (files: CatalogModel['files']): CatalogModel => ({
+      id: 'test-model',
+      role: 'asr',
+      title: 'Test Model',
+      version: 'v1',
+      abi: RUNTIME_ABI_VERSION,
+      sizeBytes: 1280,
+      license: 'MIT',
+      files,
+    });
+
+    // Valid main + tokens with distinct filenames passes
+    expect(catalogModelsSchema.safeParse([mkModel([fileMain, fileTokens])]).success).toBe(true);
+
+    // Missing 'main' entry fails
+    expect(catalogModelsSchema.safeParse([mkModel([fileTokens])]).success).toBe(false);
+    expect(() => validateCatalogModels([mkModel([fileTokens])])).toThrow(/main/);
+
+    // Duplicate file key fails
+    expect(catalogModelsSchema.safeParse([mkModel([fileMain, { ...fileMain, filename: 'model2.gguf' }])]).success).toBe(false);
+    expect(() => validateCatalogModels([mkModel([fileMain, { ...fileMain, filename: 'model2.gguf' }])])).toThrow(/duplicate file key/);
+
+    // Exact and case-insensitive duplicate filename fails (protects macOS/Windows/Linux)
+    expect(catalogModelsSchema.safeParse([mkModel([fileMain, { ...fileTokens, filename: 'Model.gguf' }])]).success).toBe(false);
+    expect(catalogModelsSchema.safeParse([mkModel([fileMain, { ...fileTokens, filename: 'model.GGUF' }])]).success).toBe(false);
+    expect(() => validateCatalogModels([mkModel([fileMain, { ...fileTokens, filename: 'model.GGUF' }])])).toThrow(
+      /duplicate file filename/,
+    );
+  });
+
+  test('code-server single-archive sha256 override applies to DEFAULT_VERSION without dropping VSIX digests', async () => {
+    const dir = tempDir('deps-cs-default-');
+    const { deps, req } = makeDepsHub({
+      deps: { cacheDir: join(dir, 'artifacts'), overridesFile: join(dir, 'deps-overrides.json') },
+    });
+    const artifacts = new Artifacts({
+      logger: discard,
+      cacheDir: join(dir, 'cs-cache'),
+      resolvePin: () => deps.effectiveCodeServer(),
+    });
+
+    const overrideSha = 'e'.repeat(64);
+    const armOverrideSha = 'f'.repeat(64);
+    const putDefault = await req('/api/p/deps/override', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: 'code-server', version: CODE_SERVER_DEFAULT_VERSION, sha256: overrideSha }),
+    });
+    expect(putDefault.status).toBe(200);
+    expect(await artifacts.knownDigest(`code-server-${CODE_SERVER_DEFAULT_VERSION}-linux-amd64.tar.gz`)).toBe(overrideSha);
+    expect(await artifacts.knownDigest(`code-server-${CODE_SERVER_DEFAULT_VERSION}-macos-arm64.tar.gz`)).toBe(overrideSha);
+    expect(await artifacts.knownDigest('mhutchie.git-graph-1.30.0.vsix')).toBe(CODE_SERVER_PINNED['mhutchie.git-graph-1.30.0.vsix']);
+
+    // Explicit sha256ByFile takes precedence for its file while other tarballs still use fallbackSha256
+    const putMixed = await req('/api/p/deps/override', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'code-server',
+        version: CODE_SERVER_DEFAULT_VERSION,
+        sha256: overrideSha,
+        sha256ByFile: { [`code-server-${CODE_SERVER_DEFAULT_VERSION}-macos-arm64.tar.gz`]: armOverrideSha },
+      }),
+    });
+    expect(putMixed.status).toBe(200);
+    expect(await artifacts.knownDigest(`code-server-${CODE_SERVER_DEFAULT_VERSION}-macos-arm64.tar.gz`)).toBe(armOverrideSha);
+    expect(await artifacts.knownDigest(`code-server-${CODE_SERVER_DEFAULT_VERSION}-linux-amd64.tar.gz`)).toBe(overrideSha);
+    expect(await artifacts.knownDigest('mhutchie.git-graph-1.30.0.vsix')).toBe(CODE_SERVER_PINNED['mhutchie.git-graph-1.30.0.vsix']);
+  });
+
+  test('Claude SDK custom entry in override or manifest (without explicit files) is included in effective files', async () => {
+    const kp = makeKeypair();
+    const integrity = `sha512-${createHash('sha512').update('custom-entry-tgz').digest('base64')}`;
+    const entrySha256 = '1'.repeat(64);
+    const manifest: DepsManifestV1 = {
+      version: 1,
+      seq: 5,
+      channel: 'stable',
+      publishedAt: '2026-12-01T00:00:00Z',
+      expiresAt: '2027-01-01T00:00:00Z',
+      artifacts: {
+        'claude-agent-sdk': {
+          version: '0.4.1',
+          file: 'claude-agent-sdk-0.4.1.tgz',
+          integrity,
+          entry: 'custom-manifest-entry.mjs',
+          entrySha256,
+        },
+      },
+    };
+    const raw = canonicalManifestBytes(manifest);
+    const sig = signManifestBytes(raw, kp.privatePem);
+
+    const { deps, req } = makeDepsHub({
+      settings: { [DepsKey.Channel]: 'stable' },
+      deps: {
+        pubkeys: [kp.pubkey],
+        now: () => Date.parse('2026-12-05T00:00:00Z'),
+        fetch: async (url) => (String(url).endsWith('.sig') ? new Response(sig, { status: 200 }) : new Response(raw, { status: 200 })),
+      },
+    });
+
+    expect((await req('/api/p/deps/check', { method: 'POST' })).status).toBe(200);
+    const manifestPin = deps.effectiveClaudeSdk();
+    expect(manifestPin.entry).toBe('custom-manifest-entry.mjs');
+    expect(manifestPin.files).toContain('custom-manifest-entry.mjs');
+    expect(manifestPin.files).toContain('package.json');
+
+    const putOv = await req('/api/p/deps/override', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'claude-agent-sdk',
+        version: '0.4.2',
+        integrity,
+        entry: 'custom-override-entry.mjs',
+        entrySha256,
+      }),
+    });
+    expect(putOv.status).toBe(200);
+    const ovPin = deps.effectiveClaudeSdk();
+    expect(ovPin.entry).toBe('custom-override-entry.mjs');
+    expect(ovPin.files).toContain('custom-override-entry.mjs');
+    expect(ovPin.files).toContain('package.json');
+  });
+
+  test('buildDependencyDoctor merges partial manifest subscription-gates with compiled defaults and preserves :on with minVersion', () => {
+    expect(
+      summarizeSubscriptionGates({
+        ...COMPILED_SUBSCRIPTION_GATES,
+        agy: { verified: true, minVersion: '1.5.0' },
+      }),
+    ).toContain('agy:on(>=1.5.0)');
+    expect(
+      summarizeSubscriptionGates({
+        ...COMPILED_SUBSCRIPTION_GATES,
+        agy: { verified: true },
+      }),
+    ).toContain('agy:on');
+
+    const partialManifest: DepsManifestV1 = {
+      version: 1,
+      seq: 10,
+      channel: 'stable',
+      publishedAt: '2026-12-01T00:00:00Z',
+      artifacts: {
+        'subscription-gates': {
+          claude: { minVersion: '2.2.0', verified: true },
+          agy: { verified: true, minVersion: '1.5.0' },
+        },
+      },
+    };
+    const report = buildDependencyDoctor({
+      now: Date.parse('2026-12-05T00:00:00Z'),
+      channel: 'stable',
+      manifestUrl: '',
+      autoCheck: false,
+      offline: false,
+      manifestCache: { version: 1, lastSeq: 10, manifest: partialManifest },
+      manifestActive: true,
+      overrides: {},
+      hubProviders: [],
+      machines: [],
+    });
+    const gatesItem = report.dependencies.find((d) => d.id === 'subscription-gates');
+    expect(gatesItem?.manifestVersion).toBe('agy:on(>=1.5.0), claude>=2.2.0, codex>=0.172.0');
+    expect(gatesItem?.effectiveVersion).toBe('agy:on(>=1.5.0), claude>=2.2.0, codex>=0.172.0');
+  });
 });

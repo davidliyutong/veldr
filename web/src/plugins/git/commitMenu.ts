@@ -3,13 +3,18 @@
 // a branch or a tag there, merge it into the current branch, cherry-pick,
 // revert, reset the current branch to it, then copying its hash and
 // subject. The graph adds Compare with HEAD; the history Open in Graph.
-// What changes the repository is left out of a view-only page's.
+// A branch and a tag there are the commands git.branch.create and
+// git.tag.create on the commit (objects.ts commit), and the other commands
+// on commits (Hand to Agent, Add to Basket) end the menu. What changes the
+// repository is left out of a view-only page's.
+import { commandItem, commandsFor } from '../../commandItem';
 import { confirmDialog } from '../../dialog';
 import type { MenuEntry } from '../../contextMenu';
 import { t } from '../../i18n';
+import type { CommitRef } from '../../objects';
 import type { Commit } from './api';
 import { fileEntries } from './fileMenu';
-import { copy, createBranch, createTag, join, reset, short } from './ops';
+import { copy, join, reset, short } from './ops';
 import { runGit } from './state';
 
 export interface CommitMenuOptions {
@@ -22,14 +27,19 @@ export interface CommitMenuOptions {
   more?: MenuEntry[];
 }
 
+/** The commands of a commit that its menu names in its own words. */
+const HERE: ReadonlySet<string> = new Set(['git.branch.create', 'git.tag.create']);
+
 export function commitEntries(m: string, repo: string, c: Commit, o: CommitMenuOptions): MenuEntry[] {
   const run = (action: string, params: Record<string, unknown> = {}) => void runGit(m, repo, action, params);
   const merge = c.parents.length > 1;
   const ro = o.viewOnly;
+  const ref: CommitRef[] = [{ kind: 'commit', m, repo, hash: c.hash }];
+  const others = commandsFor(ref).filter((id) => !HERE.has(id));
   return [
     { label: t('git.graph.checkout'), disabled: ro, run: () => run('checkout', { rev: c.hash }) },
-    { label: t('git.branch.createHere'), disabled: ro, run: () => void createBranch(m, repo, c.hash) },
-    { label: t('git.tag.createHere'), disabled: ro, run: () => void createTag(m, repo, c.hash) },
+    commandItem('git.branch.create', ref, { label: t('git.branch.createHere') }),
+    commandItem('git.tag.create', ref, { label: t('git.tag.createHere') }),
     'sep',
     {
       label: t('git.graph.merge', { branch: o.current ?? 'HEAD' }),
@@ -52,6 +62,7 @@ export function commitEntries(m: string, repo: string, c: Commit, o: CommitMenuO
     { label: t('git.graph.copyHash'), run: () => copy(c.hash) },
     { label: t('git.graph.copyShortHash'), run: () => copy(short(c.hash)) },
     { label: t('git.graph.copySubject'), run: () => copy(c.subject) },
+    ...(others.length ? ['sep' as const, ...others.map((id) => commandItem(id, ref))] : []),
   ];
 }
 

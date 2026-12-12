@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { waitFor } from '#kernel/testing.ts';
 import { discard } from '#shared/lib/log.ts';
 import { chatSpec } from '#shared/agents/kinds.ts';
 import { AgentProcesses } from '../agentproc.ts';
@@ -486,7 +487,7 @@ describe.skipIf(process.platform === 'win32')(
               setTimeout(() => {
                 send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify({ pid: process.pid, initCount, sid, cwd: cwds.get(sid), closed: [...closed] }) } } } });
                 send({ id: msg.id, result: { stopReason: 'end_turn' } });
-              }, 60);
+              }, 30);
               return;
             }
             send({ method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: JSON.stringify({ pid: process.pid, initCount, sid, cwd: cwds.get(sid), closed: [...closed] }) } } } });
@@ -580,7 +581,7 @@ describe.skipIf(process.platform === 'win32')(
         expect(readdirSync(scratchRoot)).toEqual([]);
 
         // 6. Short idle timeout auto-evicts and removes ephemeral home cleanly.
-        const shortPool = new AcpWarmPool({ idleTimeoutMs: 120 });
+        const shortPool = new AcpWarmPool({ idleTimeoutMs: 60 });
         try {
           await runAcpOneshot({
             kind: 'grok',
@@ -597,10 +598,11 @@ describe.skipIf(process.platform === 'win32')(
             signal: new AbortController().signal,
           });
           expect(shortPool.hasIdle('grok')).toBe(true);
-          const deadline = Date.now() + 3000;
-          while ((shortPool.idleCount > 0 || procs.size > 0 || readdirSync(scratchRoot).length > 0) && Date.now() < deadline) {
-            await new Promise((r) => setTimeout(r, 25));
-          }
+          await waitFor(
+            'warm pool idle eviction',
+            () => shortPool.idleCount === 0 && procs.size === 0 && readdirSync(scratchRoot).length === 0,
+            3000,
+          );
           expect(shortPool.idleCount).toBe(0);
           expect(procs.size).toBe(0);
           expect(readdirSync(scratchRoot)).toEqual([]);

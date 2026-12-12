@@ -17,6 +17,7 @@ import { setAppearance } from '../app/appearance.ts';
 import { applyLanguage } from '../app/language.ts';
 import type { NavEntry } from '../app/nav.ts';
 import { navigate } from '../app/navigation.ts';
+import { makeChatLayoutView } from '../../../backend/shared/push/layout.ts';
 import { parseHubLayout, type HubTerminalRecord } from '../model/workspaces.ts';
 import type { MobileOpEvent, MobileOpLink } from '../ops/hubTypes.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
@@ -49,7 +50,7 @@ const machines = [
 
 const layout = (workspaces: unknown[]) => parseHubLayout({ version: 2, selected: 0, workspaces });
 const chatLeaf = (chat: string, agent: string, title: string) => ({
-  view: { id: `v-${chat}`, plugin: 'chat', kind: 'chat', chat, agent, title },
+  view: makeChatLayoutView({ id: `v-${chat}`, chat, agent, title }),
 });
 
 const layouts = {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
-import { extended } from '#shared/testdata/extended.ts';
+import { extendedDescribe } from '#shared/testdata/extended.ts';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -12,6 +12,8 @@ import type { Stream } from '#shared/proto/yamux.ts';
 import type { ActionContext, MachineEnv } from '#machine/feature.ts';
 import { chatMachine } from './machine.ts';
 import { Client, eventually, text } from './machine/host/testing.ts';
+import { readActiveSdkPin } from './machine/sdkstore.ts';
+import { fakeSdk } from './machine/sdktesting.ts';
 
 setDefaultTimeout(30_000);
 
@@ -38,7 +40,11 @@ class FakeMachine {
   env: Record<string, string> = {};
   readonly all: Hidden[] = [];
 
-  constructor() {
+  /** Spawns a hidden host process (extended tests only). */
+  spawnHidden?: (argv: string[], env: Record<string, string>) => ChildProcess;
+
+  constructor(spawnHidden?: (argv: string[], env: Record<string, string>) => ChildProcess) {
+    this.spawnHidden = spawnHidden;
     mkdirSync(this.run, { mode: 0o700 });
     mkdirSync(this.base, { mode: 0o700 });
   }
@@ -65,11 +71,8 @@ class FakeMachine {
         if (this.noCore) throw new Fail('no_terminal_core', 503, 'the terminal core is not running');
         this.runs.push(argv);
         if (this.live(name)) return;
-        const child = spawn(argv[0]!, argv.slice(1), {
-          env: { ...process.env, HOME: this.home, ...this.env },
-          stdio: ['ignore', 'ignore', 'ignore'],
-          detached: true,
-        });
+        if (!this.spawnHidden) throw new Error('spawnHidden not configured');
+        const child = this.spawnHidden(argv, { ...process.env, HOME: this.home, ...this.env } as Record<string, string>);
         const exited = new Promise<void>((r) => child.once('exit', () => r()));
         const t = { name, argv, child, exited };
         this.terminals.set(name, t);
@@ -145,9 +148,71 @@ async function hostOf(m: FakeMachine, env: Record<string, string> = {}) {
   m.env = {};
 }
 
+function spawnHostChild(argv: string[], env: Record<string, string>): ChildProcess {
+  return spawn(argv[0]!, argv.slice(1), {
+    env,
+    stdio: ['ignore', 'ignore', 'ignore'],
+    detached: true,
+  });
+}
+
 describe('the chat feature on a machine', () => {
-  test("open starts a host as a hidden terminal and carries the host's protocol", async () => {
+  test('open without start when no host serves; no terminal core', async () => {
     const m = new FakeMachine();
+    machines.push(m);
+    await expect(open(m, { start: false })).rejects.toMatchObject({ code: 'not_running' });
+    m.noCore = true;
+    await expect(open(m)).rejects.toMatchObject({ code: 'no_terminal_core' });
+  });
+
+  test('sdk action returns version, rejects invalid pins, and distinguishes pins differing only in files/entry/file/name', async () => {
+    const m = new FakeMachine();
+    machines.push(m);
+    const f = await fakeSdk(m.home);
+    const side = chatMachine({ timing, sdkPin: f.pin });
+    const served = side.start(m.machineEnv());
+    const ctx = { ...m.machineEnv(), client: 'hub-1', signal: new AbortController().signal } as ActionContext;
+
+    // Default pin reports its version.
+    expect(await served.actions.sdk({}, ctx)).toEqual({ installed: false, version: f.pin.version });
+
+    // Invalid pin (bad name or empty files) is rejected with 400 bad_request.
+    await expect(served.actions.sdk({ pin: { ...f.pin, name: '../bad' } as never }, ctx)).rejects.toMatchObject({
+      code: 'bad_request',
+      status: 400,
+    });
+    await expect(served.actions.sdk({ pin: { ...f.pin, files: [] } as never }, ctx)).rejects.toMatchObject({
+      code: 'bad_request',
+      status: 400,
+    });
+
+    // Pin with same version/integrity/entrySha256 but different entry does NOT match default store.
+    const altEntryPin = { ...f.pin, entry: 'other.mjs', files: [...f.pin.files] };
+    expect(await served.actions.sdk({ pin: altEntryPin }, ctx)).toEqual({ installed: false, version: f.pin.version });
+
+    // Installing f.pin makes default installed, while altEntryPin (different entry) is still NOT installed.
+    const { SdkStore } = await import('./machine/sdkstore.ts');
+    await new SdkStore({ base: m.base, logger: () => {}, pin: f.pin }).receive(
+      (async function* () {
+        yield f.bytes;
+      })(),
+    );
+    expect(await served.actions.sdk({ pin: { ...f.pin, files: [...f.pin.files] } }, ctx)).toEqual({
+      installed: true,
+      version: f.pin.version,
+    });
+    expect(await served.actions.sdk({ pin: altEntryPin }, ctx)).toEqual({ installed: false, version: f.pin.version });
+
+    // Pin differing only in files writes active pin instead of collapsing into defaultPin.
+    const altFilesPin = { ...f.pin, files: ['package.json', 'sdk.mjs'] };
+    expect(await served.actions.sdk({ pin: altFilesPin }, ctx)).toEqual({ installed: true, version: f.pin.version });
+    expect((await readActiveSdkPin(m.base))?.files).toEqual(['package.json', 'sdk.mjs']);
+  });
+});
+
+extendedDescribe('the chat feature on a machine (host subprocess lifecycle)', () => {
+  test("open starts a host as a hidden terminal and carries the host's protocol", async () => {
+    const m = new FakeMachine(spawnHostChild);
     machines.push(m);
     const { c } = await open(m);
     expect(c.hello?.host.proto).toBe(chat.PROTO);
@@ -169,16 +234,8 @@ describe('the chat feature on a machine', () => {
     again.c.close();
   });
 
-  test('open without start when no host serves; no terminal core', async () => {
-    const m = new FakeMachine();
-    machines.push(m);
-    await expect(open(m, { start: false })).rejects.toMatchObject({ code: 'not_running' });
-    m.noCore = true;
-    await expect(open(m)).rejects.toMatchObject({ code: 'no_terminal_core' });
-  });
-
   test('a host of the same build is kept, a newer one never replaced', async () => {
-    const m = new FakeMachine();
+    const m = new FakeMachine(spawnHostChild);
     machines.push(m);
     await hostOf(m, { TEST_HOST_VERSION: 'v2.0.0' });
     const first = m.live(CHAT_HOST_NAME)!.child.pid;
@@ -189,7 +246,7 @@ describe('the chat feature on a machine', () => {
   });
 
   test("an older build's host makes way when idle; one with a chat at work is used as it is", async () => {
-    const m = new FakeMachine();
+    const m = new FakeMachine(spawnHostChild);
     machines.push(m);
     await hostOf(m, { TEST_HOST_VERSION: 'v1.0.0' });
     const old = m.live(CHAT_HOST_NAME)!;
@@ -230,7 +287,7 @@ describe('the chat feature on a machine', () => {
   });
 
   test('an idle host of an older dirty build at the same commit makes way for a newer dirty build', async () => {
-    const m = new FakeMachine();
+    const m = new FakeMachine(spawnHostChild);
     machines.push(m);
     const vOld = 'v0.5.0-219-gb30fecf-dirty.1795770000';
     const vNew = 'v0.5.0-219-gb30fecf-dirty.1795784576';
@@ -251,7 +308,7 @@ describe('the chat feature on a machine', () => {
   });
 
   test('a host of another protocol that does not make way: upgrading', async () => {
-    const m = new FakeMachine();
+    const m = new FakeMachine(spawnHostChild);
     machines.push(m);
     m.env = { TEST_HOST_PROTO: '3', TEST_HOST_VERSION: 'v1.0.0' };
     await expect(open(m, { version: 'v1.0.0' })).rejects.toMatchObject({ code: 'upgrading' });
@@ -259,8 +316,8 @@ describe('the chat feature on a machine', () => {
     await expect(open(m, { start: false })).rejects.toMatchObject({ code: 'upgrading' });
   });
 
-  extended("a terminal that holds the host's name and serves nothing is killed, and a host started", async () => {
-    const m = new FakeMachine();
+  test("a terminal that holds the host's name and serves nothing is killed, and a host started", async () => {
+    const m = new FakeMachine(spawnHostChild);
     machines.push(m);
     m.env = { TEST_HOST_SILENT: '1' };
     const p = open(m);

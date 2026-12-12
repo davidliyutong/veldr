@@ -21,8 +21,12 @@
 :root[data-material] #root {
   background: transparent;
 }
-:root[data-material] :is(.sidebar, .panel-rail, .panel, .statusbar, .pane-header) {
+:root[data-material] :is(.sidebar, .panel-rail, .panel, .dock, .statusbar, .pane-header) {
   background: color-mix(in srgb, var(--ds-color-sidebar) var(--chrome-alpha), transparent);
+}
+/* What lies over the panes (the dock maximized) hides them: opaque. */
+:root[data-material] .app.dock-max .dock {
+  background: var(--ds-color-sidebar);
 }
 :root[data-material] .tabbar {
   background: color-mix(in srgb, var(--ds-color-tab-bar) var(--chrome-alpha), transparent);
@@ -47,7 +51,7 @@
    light film of the text's color; rows under the pointer or selected
    (--bg-2, --bg-3) a stronger one. In the dark theme the films lighten, in
    the light one they darken, as the opaque theme's surfaces do. */
-:root[data-material] :is(.sidebar, .panel-rail, .panel, .statusbar, .tabbar, .pane-header, .plugin-pane, .preview, .settings-page) {
+:root[data-material] :is(.sidebar, .panel-rail, .panel, .dock, .statusbar, .tabbar, .pane-header, .plugin-pane, .preview, .settings-page) {
   --bg: transparent;
   --bg-1: color-mix(in srgb, var(--fg) 5%, transparent);
   --card: color-mix(in srgb, var(--fg) 5%, transparent);
@@ -70,34 +74,30 @@
 :root[data-material]
   :is(
     [data-float],
+    [data-plugin-overlays] > .plugin-error-item,
     .ai-hunk-chip,
     .ai-overlay-backdrop,
     .ai-viewzone-card,
     .browser-popover,
-    .collab-overlays,
     .context-menu,
     .conv-attachment-remove,
-    .conv-compact-popover,
     .conv-file-picker-popover,
-    .conv-select-menu,
     .db-gutter,
     .db-th,
     .drag-ghost,
+    .ui-panel-views-ghost,
     .find-bar,
     .font-list,
     .git-graph-detail,
-    .gui-menu,
+    .git-hunk-bar,
     .gui-page,
     .hub-switcher-popover,
-    .keys-head,
     .math-popover,
-    .monitor-hover-card,
     .monitor-proc-actions,
     .panel-switcher,
     .path-input-menu,
     .pdf-view,
     .picker,
-    .remote-banner,
     .sidebar-switcher,
     .tab-switcher,
     .tp-blocked-toast,
@@ -105,9 +105,9 @@
     .tp-handle,
     .tp-pull-pill,
     .transfers-head,
+    .ui-drop-hint,
     .ui-hold-hint,
     .usage-bar-ticks,
-    .vault-approvals,
     .whiteboard-popover
   ) {
   --bg: var(--ds-color-background);
@@ -123,7 +123,7 @@
 }
 /* On a narrow window the sidebars are drawers over the workspace. */
 @media (max-width: 760px) {
-  :root[data-material] :is(.sidebar, .panel) {
+  :root[data-material] :is(.sidebar, .panel, .dock) {
     background: var(--ds-color-sidebar);
   }
 }

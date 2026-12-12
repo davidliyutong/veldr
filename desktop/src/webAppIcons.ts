@@ -14,6 +14,7 @@
 import { Readable } from 'node:stream';
 import type { ClientRequest, ClientRequestConstructorOptions } from 'electron';
 import { MAX_WEB_APP_ICON_BYTES } from '../../backend/kernel/webapps/icons';
+import { isNonPublicHost } from '../../backend/shared/lib/ip';
 import type { WebAppIconUpdate } from '../../web/src/host/contract';
 import { safeWebUrl } from './policy';
 import { readBoundedBytes, type FaviconCache, type SyncedWebApp } from './webApps';
@@ -224,96 +225,47 @@ async function readPrefix(res: Response, maxBytes: number): Promise<Uint8Array> 
 
 const signal = () => AbortSignal.timeout(WEB_APP_ICON_FETCH_TIMEOUT_MS);
 
-const hostOf = (url: string): string => {
+const rawHostOf = (url: string): string => {
   try {
-    return new URL(url).hostname
-      .toLowerCase()
-      .replace(/^\[|\]$/g, '')
-      .replace(/\.+$/, '');
+    return new URL(url).hostname.toLowerCase();
   } catch {
     return '';
   }
 };
 
-function ipv4(host: string): number[] | undefined {
-  const parts = host.split('.');
-  if (parts.length !== 4 || !parts.every((p) => /^\d{1,3}$/.test(p))) return undefined;
-  const n = parts.map(Number);
-  return n.every((x) => x <= 255) ? n : undefined;
-}
+const hostOf = (url: string): string =>
+  rawHostOf(url)
+    .replace(/^\[|\]$/g, '')
+    .replace(/\.+$/, '');
 
-/** Loopback, unspecified, private, shared (CGNAT), link-local, multicast and
- * reserved IPv4 addresses. */
-function localIPv4(a: number, b: number): boolean {
-  return (
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168) ||
-    a >= 224
-  );
-}
-
-/** The eight groups of an IPv6 address (an IPv4 tail read as two), or
- * undefined. */
-function ipv6Groups(host: string): number[] | undefined {
-  let h = host;
-  const tail = /(\d{1,3}(?:\.\d{1,3}){3})$/.exec(h);
-  if (tail) {
-    const v4 = ipv4(tail[1]!);
-    if (!v4) return undefined;
-    const [a, b, c, d] = v4 as [number, number, number, number];
-    h = `${h.slice(0, -tail[1]!.length)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
-  }
-  const halves = h.split('::');
-  if (halves.length > 2) return undefined;
-  const split = (s: string) => (s ? s.split(':') : []);
-  const head = split(halves[0]!);
-  const rest = halves.length === 2 ? split(halves[1]!) : [];
-  const fill = 8 - head.length - rest.length;
-  if (halves.length === 2 ? fill < 1 : fill !== 0) return undefined;
-  const groups = [...head, ...Array<string>(halves.length === 2 ? fill : 0).fill('0'), ...rest];
-  if (!groups.every((g) => /^[0-9a-f]{1,4}$/.test(g))) return undefined;
-  return groups.map((g) => parseInt(g, 16));
-}
-
-/** Loopback, unspecified, unique local, link-local, site-local and
- * multicast IPv6 addresses, and IPv4 addresses embedded in IPv6 (mapped,
- * compatible, NAT64) that are local. */
-function localIPv6(g: number[]): boolean {
-  const zeros = (n: number) => g.slice(0, n).every((x) => x === 0);
-  const g0 = g[0]!;
-  if (zeros(8) || (zeros(7) && g[7] === 1)) return true;
-  if ((g0 & 0xfe00) === 0xfc00 || (g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0 || (g0 & 0xff00) === 0xff00) return true;
-  const embedded = zeros(5) && (g[5] === 0xffff || g[5] === 0);
-  const nat64 = g0 === 0x64 && g[1] === 0xff9b && g.slice(2, 6).every((x) => x === 0);
-  return (embedded || nat64) && localIPv4(g[6]! >> 8, g[6]! & 0xff);
+function hasMalformedHost(url: string): boolean {
+  const raw = rawHostOf(url);
+  return !raw || raw.includes('..') || raw.startsWith('.');
 }
 
 /** Whether a URL's host is of the local machine or network: a loopback,
  * private, link-local (or otherwise not public) address, `localhost` and
- * names below it, a `.local` (mDNS) name, or a single-label name. */
+ * names below it, a `.local` (mDNS) or `.internal` name, or a single-label
+ * name. */
 export function isLocalWebHost(url: string): boolean {
-  const h = hostOf(url);
-  if (!h) return true;
-  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local')) return true;
-  const v4 = ipv4(h);
-  if (v4) return localIPv4(v4[0]!, v4[1]!);
-  if (h.includes(':')) {
-    const g = ipv6Groups(h);
-    return g ? localIPv6(g) : true;
-  }
-  return !h.includes('.');
+  const raw = rawHostOf(url);
+  if (!raw || raw.includes('..') || raw.startsWith('.')) return true;
+  return isNonPublicHost(raw, {
+    blockAllIpv4Mapped: false,
+    blockAllNat64: false,
+    blockSingleLabel: true,
+    blockInternalNames: true,
+  });
 }
 
-/** Whether `url` may be fetched for the icon of the app at appUrl: a page a
- * view may load (safeWebUrl), and on the local machine or network only for
- * an app that is itself there (a local development server). */
+/** Whether `url` may be fetched for the icon of the app at appUrl: both must
+ * be valid web pages a view may load (safeWebUrl) without malformed hosts, and
+ * `url` may be on the local machine or network only for an app that is itself
+ * there (a local development server). */
 export function iconUrlAllowed(url: string, appUrl: string, origin: string): boolean {
-  return safeWebUrl(url, origin) && (isLocalWebHost(appUrl) || !isLocalWebHost(url));
+  if (!safeWebUrl(url, origin) || !safeWebUrl(appUrl, origin)) return false;
+  if (hasMalformedHost(url) || hasMalformedHost(appUrl)) return false;
+  return isLocalWebHost(appUrl) || !isLocalWebHost(url);
 }
 
 /** The credentials a fetch of `url` for the app at appUrl sends: the app

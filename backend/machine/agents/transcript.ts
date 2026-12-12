@@ -192,7 +192,12 @@ async function resolveWatchTargets(
     const ref = refs[i];
     const targetPath = results[i]?.targetPath;
     if (targetPath) {
-      out.push({ dir: posix.dirname(targetPath), base: posix.basename(targetPath), session: ref.session });
+      const dir = posix.dirname(targetPath);
+      const base = posix.basename(targetPath);
+      out.push({ dir, base, session: ref.session });
+      if (formatOf(ref.kind) === Format.Agy && base === 'transcript.jsonl') {
+        out.push({ dir, base: 'transcript_full.jsonl', session: ref.session });
+      }
       continue;
     }
     const fmt = formatOf(ref.kind);
@@ -206,19 +211,27 @@ async function resolveWatchTargets(
       const loc = await r.locate(ref.kind, ref.session);
       if (fmt === Format.Agy) {
         // agy's locate() points to `<agyDir>/conversations/<id>.db`, while its
-        // transcript lives at `<agyDir>/brain/<id>/.system_generated/logs/transcript.jsonl`.
+        // transcript lives at `<agyDir>/brain/<id>/.system_generated/logs/`
+        // (`transcript_full.jsonl`, falling back to `transcript.jsonl`).
         const agyDir = posix.dirname(posix.dirname(loc.path));
-        const candidates = [
-          { dir: posix.join(agyDir, 'brain', ref.session, '.system_generated', 'logs'), base: 'transcript.jsonl' },
-          { dir: posix.join(agyDir, 'brain', ref.session), base: undefined },
-          { dir: posix.join(agyDir, 'brain'), base: undefined },
-          { dir: agyDir, base: undefined },
-        ];
-        for (const c of candidates) {
-          const st = await r.files.lstat(c.dir);
-          if (st?.isDirectory()) {
-            out.push({ dir: c.dir, base: c.base, session: ref.session });
-            break;
+        const logsDir = posix.join(agyDir, 'brain', ref.session, '.system_generated', 'logs');
+        if ((await r.files.lstat(logsDir))?.isDirectory()) {
+          out.push(
+            { dir: logsDir, base: 'transcript_full.jsonl', session: ref.session },
+            { dir: logsDir, base: 'transcript.jsonl', session: ref.session },
+          );
+        } else {
+          for (const dir of [
+            posix.join(agyDir, 'brain', ref.session, '.system_generated'),
+            posix.join(agyDir, 'brain', ref.session),
+            posix.join(agyDir, 'brain'),
+            agyDir,
+          ]) {
+            const st = await r.files.lstat(dir);
+            if (st?.isDirectory()) {
+              out.push({ dir, base: undefined, session: ref.session });
+              break;
+            }
           }
         }
       } else {

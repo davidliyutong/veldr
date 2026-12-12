@@ -27,6 +27,7 @@ import {
   useAsyncAction,
 } from '../ui';
 import { PanelPaneBody, PanelPaneHeader } from '../plugins/panelHeader';
+import { tooltipText } from './tooltipText';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -75,6 +76,37 @@ describe('the UI kit', () => {
     expect(q('[data-value=a]').getAttribute('aria-checked')).toBe('true');
     act(() => q('[data-value=b]').click());
     expect(picked).toEqual(['b']);
+  });
+
+  it('keeps a switch and a radio group that cannot change from changing, and says why in their hints', () => {
+    const changed = vi.fn();
+    render(
+      createElement('div', null, [
+        createElement(Switch, { key: 's', checked: false, onChange: changed, 'aria-label': 'x', disabledReason: 'viewOnly' }),
+        createElement(Segmented<'a' | 'b'>, {
+          key: 'g',
+          options: [
+            { value: 'a', label: 'A' },
+            { value: 'b', label: 'B' },
+          ],
+          value: 'a',
+          disabledReason: { text: 'Fixed by --flag' },
+          onChange: changed,
+        }),
+      ]),
+    );
+    const sw = q('[role=switch]');
+    expect(sw.getAttribute('aria-disabled')).toBe('true');
+    // Focusable still, so its hint can say why.
+    expect((sw as HTMLButtonElement).disabled).toBe(false);
+    expect(tooltipText(sw)).toContain(t('ui.disabled.viewOnly'));
+    act(() => sw.click());
+    expect(q('[role=radiogroup]').getAttribute('aria-disabled')).toBe('true');
+    const b = q('[data-value=b]');
+    expect(b.getAttribute('aria-disabled')).toBe('true');
+    expect(tooltipText(b)).toContain('Fixed by --flag');
+    act(() => b.click());
+    expect(changed).not.toHaveBeenCalled();
   });
 
   it('ties tabs to their panels and moves with the arrow keys', () => {
@@ -129,11 +161,12 @@ describe('the UI kit', () => {
     const button = () => q('.ui-refresh button') as HTMLButtonElement;
     const status = () => q('.ui-refresh-status').textContent;
     act(() => button().click());
-    expect(button().disabled).toBe(true);
+    // It cannot refresh while it does, and says why (aria-disabled).
+    expect(button().getAttribute('aria-disabled')).toBe('true');
     expect(q('.ui-refresh svg').classList.contains('spin')).toBe(true);
     expect(status()).toBe(t('ui.refreshing'));
     await act(async () => finish());
-    expect(button().disabled).toBe(false);
+    expect(button().hasAttribute('aria-disabled')).toBe(false);
     expect(status()).toBe(t('ui.updatedAgo', { when: t('ui.justNow') }));
     fail = true;
     act(() => button().click());
@@ -246,7 +279,8 @@ describe('the UI kit', () => {
     // The open button holds no other button.
     const open = q('[data-open]');
     expect(open.tagName).toBe('BUTTON');
-    expect(open.getAttribute('title')).toBe('Open one');
+    // Its title is a tooltip (tooltip.test.tsx), not a native one.
+    expect(open.hasAttribute('title')).toBe(false);
     expect(open.querySelector('button')).toBeNull();
     act(() => open.click());
     expect(opened).toEqual(['one']);
@@ -341,8 +375,8 @@ describe('the UI kit', () => {
       ),
     );
     const head = q('.pane-header');
-    expect(head.querySelector('.pane-title')!.textContent).toBe('Files');
-    expect([...head.querySelectorAll('.panel-actions button')].map((b) => b.getAttribute('aria-label'))).toEqual(['New', 'Collapse']);
+    expect(head.querySelector('.ui-panel-header-title')!.textContent).toBe('Files');
+    expect([...head.querySelectorAll('.ui-action-custom button')].map((b) => b.getAttribute('aria-label'))).toEqual(['New', 'Collapse']);
     expect(q('.panel-pane[data-panel=files]').querySelector('button')).toBeNull();
   });
 });

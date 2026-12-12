@@ -295,7 +295,7 @@ describe('the store', () => {
     );
     // Fields this version does not know are kept.
     const p = at({ version: 1, future: { x: 1 } });
-    const s = Store.open(p);
+    const s = Store.open(p, { kdf: FAST });
     expect(s.status()).toEqual({ mode: '', locked: false, setup: true });
     return s.setPassphrase('correct horse', WINDOW).then(() => expect(JSON.parse(readFileSync(p, 'utf8')).future).toEqual({ x: 1 }));
   });
@@ -491,13 +491,21 @@ describe('unlock entries', () => {
       ['wrapped nonce', 'enclave', (e) => flip(e.wrapped, 'nonce'), 'vault_proof'],
       ["another kind's parameters", 'prf', (e) => (e.hello = { install: INSTALL }), 'unlock_stale'],
     ];
-    for (const [name, kind, edit, want] of edits) {
+    const bases: Record<'enclave' | 'hello' | 'prf', { json: string; id: string; kek: Buffer }> = {} as never;
+    for (const kind of ['enclave', 'hello', 'prf'] as const) {
       const f = await withAuthenticators();
       const { e, kek } = await f[kind]();
       await f.s.lock();
-      editFile(f.path, (raw) => edit(raw.unlock[0]));
-      f.reopen();
-      expect([name, await codeOf(f.unlock(e.id, kek)), f.s.status().locked]).toEqual([name, want, true]);
+      bases[kind] = { json: readFileSync(f.path, 'utf8'), id: e.id, kek };
+    }
+    for (const [name, kind, edit, want] of edits) {
+      const base = bases[kind];
+      const raw = JSON.parse(base.json);
+      edit(raw.unlock[0]);
+      const p = join(temp(), 'vault.json');
+      writeFileSync(p, JSON.stringify(raw));
+      const s = Store.open(p, { kdf: FAST });
+      expect([name, await codeOf(s.unlockWith(base.id, Buffer.from(base.kek), 14)), s.status().locked]).toEqual([name, want, true]);
     }
   });
 

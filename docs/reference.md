@@ -58,16 +58,21 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | Setting | Values | Default | Flag | Scope | Owner |
 | --- | --- | --- | --- | --- | --- |
 | `appearance.theme` | `system`, `light`, `dark` | `"system"` | – | – | `ui` |
+| `appearance.contrast` | `system`, `standard`, `high` | `"system"` | – | – | `ui` |
 | `appearance.colorTheme` | `blue`, `vscode`, `teal`, `violet`, `rose`, `amber`, `graphite` | `"blue"` | – | – | `ui` |
 | `appearance.language` | `auto`, `en`, `zh-CN` | `"auto"` | – | – | `ui` |
 | `appearance.uiFontSize` | integer, 11–20 | `13` | – | – | `ui` |
 | `appearance.uiFontFamily` | string | `""` | – | – | `ui` |
 | `appearance.uiCjkFontFamily` | string | `""` | – | – | `ui` |
+| `appearance.density` | `compact`, `comfortable` | `"compact"` | – | – | `ui` |
 | `window.zoom` | integer, 50–300 | `100` | – | – | `ui` |
 | `window.material` | `opaque`, `glass` | `"opaque"` | – | – | `ui` |
 | `window.opacity` | integer, 30–100 | `80` | – | – | `ui` |
+| `appearance.motion` | `system`, `full`, `reduced` | `"system"` | – | – | `ui` |
+| `appearance.wheelSteps` | `true`, `false` | `true` | – | – | `ui` |
 | `layout.undoClose` | integer, 3–120 | `5` | – | – | `ui` |
 | `layout.confirmBulkClose` | `true`, `false` | `true` | – | – | `ui` |
+| `layout.wrapTabs` | `true`, `false` | `false` | – | – | `ui` |
 | `layout.swipeTools` | `auto`, `standard`, `reversed` | `"auto"` | – | – | `ui` |
 | `layout.swipeTabs` | `auto`, `standard`, `reversed` | `"auto"` | – | – | `ui` |
 | `notifications.sound` | `true`, `false` | `true` | – | – | `ui` |
@@ -114,11 +119,17 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `purpose.chat.kimi` | string | `"kimi/"` | – | – | `backend` |
 | `purpose.chat.grok` | string | `"grok/"` | – | – | `backend` |
 | `purpose.ai.commit` | string | `""` | – | – | `backend` |
+| `purpose.ai.commit.fallback` | string | `""` | – | – | `backend` |
 | `purpose.ai.review` | string | `""` | – | – | `backend` |
+| `purpose.ai.review.fallback` | string | `""` | – | – | `backend` |
 | `purpose.ai.explain` | string | `""` | – | – | `backend` |
+| `purpose.ai.explain.fallback` | string | `""` | – | – | `backend` |
 | `purpose.ai.translate` | string | `""` | – | – | `backend` |
+| `purpose.ai.translate.fallback` | string | `""` | – | – | `backend` |
 | `purpose.ai.polish` | string | `""` | – | – | `backend` |
+| `purpose.ai.polish.fallback` | string | `""` | – | – | `backend` |
 | `purpose.ai.complete` | string | `""` | – | – | `backend` |
+| `purpose.ai.complete.fallback` | string | `""` | – | – | `backend` |
 | `purpose.ai.speech` | string | `""` | – | – | `backend` |
 | `ai.allowOptInSubscriptions` | `true`, `false` | `false` | – | – | `backend` |
 | `ai.commit.format` | `standard`, `conventional`, `oneLine`, `custom` | `"standard"` | – | – | `backend` |
@@ -265,7 +276,8 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 Keys are changed in **Settings → Keyboard Shortcuts** or in `keybindings.json` beside `settings.json` ([04](features/04-layout-and-keyboard.md)), a list of rules `{"key", "command", "when"}`; `"command": "-<id>"` removes a key.
 
 - A key is strokes separated by spaces (a chord, `ctrl+k c`), each modifiers (`cmd`, `ctrl`, `alt`, `shift`) and a key joined by `+`. The first stroke holds `cmd`, `ctrl` or `alt`, or is a function key.
-- A modifier alone binds only `ai.pushToTalk`: `alt` held, or `alt alt` tapped twice.
+- A modifier alone binds only the commands that accept a gesture, `ai.pushToTalk` and `app.keyHints`: the modifier held (`alt`, `cmd`), or tapped twice (`alt alt`).
+- F6 binds nothing: in any combination it moves between the window's regions, terminals included ([04](features/04-layout-and-keyboard.md#keybindings)).
 - `when`: `terminal` (the main window), `editor` (the main window except while a terminal has the keyboard), `vscode`, `dialog` or `always`.
 - A command without a key (–) runs from menus, buttons and the command palette.
 
@@ -280,6 +292,9 @@ Keys are changed in **Settings → Keyboard Shortcuts** or in `keybindings.json`
 | `app.addMachine` | `terminal` | – | – | – |
 | `app.fullDiskAccess` | `terminal` | – | – | – |
 | `ai.pushToTalk` | `always` | `alt` | `alt` | `alt` |
+| `app.undo` | `editor` | `cmd+z` | `ctrl+z` | `ctrl+z` |
+| `app.undoHistory` | `terminal` | – | – | – |
+| `app.keyHints` | `always` | `cmd` | `ctrl` | `ctrl` |
 | `workspace.switch` | `terminal` | `cmd+p` | `ctrl+shift+k` | `ctrl+shift+k` |
 | `workspace.next` | `terminal` | `cmd+ctrl+down` | `ctrl+shift+pagedown` | `ctrl+alt+down` |
 | `workspace.previous` | `terminal` | `cmd+ctrl+up` | `ctrl+shift+pageup` | `ctrl+alt+up` |
@@ -335,6 +350,7 @@ Keys are changed in **Settings → Keyboard Shortcuts** or in `keybindings.json`
 | `agents.preview.cycle` | `terminal` | `cmd+shift+v` | – | – |
 | `view.toggleSidebar` | `terminal` | `cmd+b` | `ctrl+shift+b` | `ctrl+shift+b` |
 | `view.togglePanel` | `terminal` | `cmd+alt+b` | `alt+shift+b` | `alt+shift+b` |
+| `view.toggleDock` | `terminal` | `cmd+j` | `ctrl+shift+j` | `ctrl+shift+j` |
 | `view.panel.next` | `terminal` | – | – | – |
 | `view.panel.previous` | `terminal` | – | – | – |
 | `view.panel.files` | `terminal` | `cmd+shift+e` | `ctrl+shift+e` | `ctrl+shift+e` |
@@ -348,14 +364,30 @@ Keys are changed in **Settings → Keyboard Shortcuts** or in `keybindings.json`
 | `view.panel.search` | `terminal` | `cmd+shift+f` | `ctrl+alt+f` | `ctrl+alt+f` |
 | `view.panel.collab` | `terminal` | – | – | – |
 | `view.panel.whiteboard` | `terminal` | – | – | – |
+| `transfers.show` | `terminal` | – | – | – |
+| `view.panel.basket` | `terminal` | – | – | – |
 | `browser.forwards` | `terminal` | – | – | – |
 | `find.open` | `terminal` | `cmd+f` | `ctrl+shift+f` | `ctrl+shift+f` |
 | `find.next` | `terminal` | `cmd+g` | – | – |
 | `find.previous` | `terminal` | `cmd+shift+g` | – | – |
-| `code.open` | `terminal` | `cmd+j` | `ctrl+shift+j` | `ctrl+shift+j` |
+| `code.open` | `terminal` | – | – | – |
 | `code.diff` | `terminal` | – | – | – |
 | `code.gitGraph` | `terminal` | – | – | – |
+| `code.reload` | `terminal` | – | – | – |
+| `code.stop` | `terminal` | – | – | – |
 | `git.graph` | `terminal` | – | – | – |
+| `git.stage` | `terminal` | – | – | – |
+| `git.unstage` | `terminal` | – | – | – |
+| `git.branch.create` | `terminal` | – | – | – |
+| `git.branch.createNoCheckout` | `terminal` | – | – | – |
+| `git.branch.rename` | `terminal` | – | – | – |
+| `git.tag.create` | `terminal` | – | – | – |
+| `git.stash.push` | `terminal` | – | – | – |
+| `git.stash.pushTracked` | `terminal` | – | – | – |
+| `agent.handTo` | `terminal` | – | – | – |
+| `basket.add` | `terminal` | – | – | – |
+| `basket.handTo` | `terminal` | – | – | – |
+| `basket.clear` | `terminal` | – | – | – |
 
 <!-- end of make tokens: commands -->
 
@@ -406,6 +438,7 @@ Authorization ([08](features/08-web-access-and-security.md)) and remote publishi
 | `GET /api/machines` | The machines the caller may see, with their state. |
 | `POST /api/machines` | Adds an SSH machine. |
 | `PUT /api/machines/order` | The machines' order. |
+| `POST /api/machines/resume` | Probes live SSH sessions and wakes retrying machines after OS wake-from-sleep. |
 | `GET /api/ssh/hosts` | The hub host's ssh configuration's host aliases not yet machines. |
 | `DELETE /api/m/{id}`, `PUT /api/m/{id}/label`, `PUT /api/m/{id}/target`, `PUT /api/m/{id}/enabled` | Removes, renames, retargets, enables or disables a machine. |
 | `GET /api/m/{id}/auth` | Interactive ssh login in a terminal (WebSocket). |
@@ -423,6 +456,7 @@ Authorization ([08](features/08-web-access-and-security.md)) and remote publishi
 | `GET /api/m/{id}/list` | A directory's entries. |
 | `GET /api/m/{id}/download` | A file, or several paths as a zip. |
 | `POST /api/m/{id}/upload` | Writes the body to a file. |
+| `POST /api/m/{id}/copy-from` | Copies a file directly from another machine on the hub, streaming NDJSON progress. |
 
 ### VS Code and program windows
 
@@ -449,6 +483,7 @@ A plugin's routes are below `/api/p/<plugin>/` and `/api/m/{id}/p/<plugin>/` ([2
 | `POST /api/m/{id}/p/files/{action}` | `mkdir`, `mkdirs`, `create`, `rename`, `move`, `copy`, `trash`, `untrash`, `remove`. |
 | `POST /api/m/{id}/p/files/write` | Saves a file unless it changed since it was read. |
 | `POST /api/m/{id}/p/files/upload` | Uploads a file. |
+| `POST /api/m/{id}/p/files/copy-from` | Copies a file directly from another machine into a path (optionally replacing it), streaming NDJSON progress. |
 | `GET /api/m/{id}/p/files/reveal`, `POST /api/m/{id}/p/files/reveal` | Whether Reveal in Finder is offered; shows a path in the hub host's file manager. |
 | `POST /api/m/{id}/p/search/search` | Searches the contents of the files below a directory ([41](features/41-project-search.md)). |
 | `GET /api/m/{id}/p/git/{read}` | Git reads ([31](features/31-git.md)): `repo`, `status`, `log`, `show`, `blob`, `branches`, `tags`, `stashes`, `diffStat`, `watch`, `repos`. |

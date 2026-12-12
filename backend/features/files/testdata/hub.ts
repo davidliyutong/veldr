@@ -7,7 +7,7 @@ import { abortable } from '#hosts/bun/abortable.ts';
 import type { Hub } from '#kernel/hub.ts';
 import { agentDialer, localSpec, running, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import type { Spec } from '#kernel/machines/spec.ts';
-import type { Level } from '#kernel/access/index.ts';
+import type { Grant, Level } from '#kernel/access/index.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import type { Info } from '#shared/proto/agentproto/index.ts';
 import { fileTransfersFeature, filesFeature } from '../hub.ts';
@@ -20,6 +20,8 @@ export interface FilesHubOptions {
   root?: FsRootMap;
   /** Every user's level (admin by default). */
   level?: Level;
+  /** Explicit grants overriding level (for per-machine authorization tests). */
+  grants?: Grant[];
   specs?: Spec[];
   info?: Info;
   platform?: string;
@@ -52,6 +54,7 @@ export async function filesHub(o: FilesHubOptions = {}): Promise<FilesHub> {
     ],
     machines,
     level: o.level,
+    grants: o.grants,
     settings: { 'plugins.files.enabled': o.explorer ?? true },
   });
   const stopHub = running(tc.hub);

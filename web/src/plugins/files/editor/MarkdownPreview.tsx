@@ -16,7 +16,7 @@ import { openWebLink } from '../../../terminal/openLink';
 import { compileFindQuery } from '../../../vt/find';
 import { copyText, openEditor, reveal, revealEntries } from '../ops';
 import { parentOf } from '../tree';
-import type { MarkdownMode } from './model';
+import type { MarkdownMode } from './viewState';
 
 export interface UseMarkdownFindOptions {
   m: string;
@@ -32,7 +32,7 @@ export interface UseMarkdownFindOptions {
 }
 
 /** Markdown preview Cmd+F find state and DOM match highlighting (active when
- * preview is shown; Monaco handles source mode). */
+ * preview is shown; the source's editor has its own, monacoFind.tsx). */
 export function useMarkdownFind({
   m,
   pane,

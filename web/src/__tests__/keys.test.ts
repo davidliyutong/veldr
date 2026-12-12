@@ -392,7 +392,7 @@ describe('keybindings', () => {
   it('handles only declared commands, and every one no plugin brings', () => {
     const declared = registry.commands.map((c) => c.id);
     for (const id of Object.keys(commands)) expect(declared, id).toContain(id);
-    const plugins = /^(agents|ai|browser|chat|code|databases|git|whiteboard|view\.panel)\./;
+    const plugins = /^(agent|agents|ai|basket|browser|chat|code|databases|git|transfers|whiteboard|view\.panel)\./;
     for (const id of declared) if (!plugins.test(id)) expect(commands[id], id).toBeDefined();
   });
 
@@ -545,7 +545,8 @@ describe('keybindings', () => {
       expect(evPrev.defaultPrevented).toBe(true);
       expect(previous).toHaveBeenCalledTimes(1);
 
-      // Inside .monaco-editor, Cmd+F is NOT stolen by installPageKeys.
+      // In a Monaco editor no find target holds, Cmd+F is left to Monaco
+      // (whose find actions are the app's: plugins/monacoFindRoute.ts).
       monacoTa.focus();
       const evMonaco = new KeyboardEvent('keydown', { key: 'f', code: 'KeyF', metaKey: true, bubbles: true, cancelable: true });
       monacoTa.dispatchEvent(evMonaco);

@@ -208,9 +208,11 @@ describe('HubPushNotifier', () => {
 
   test('a done turn seen before its notification left the queue is not sent', async () => {
     const r = await rig();
-    let release!: () => void;
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
     r.reply(async () => {
-      await new Promise<void>((res) => (release = res));
+      started.resolve();
+      await release.promise;
       return new Response('{}', { status: 202 });
     });
     r.notifier.chatStates('m1', [
@@ -221,8 +223,8 @@ describe('HubPushNotifier', () => {
     r.chatNote('c2', 'done');
     // The user reads chat c2 (on the desktop, say) while c1's request is in flight.
     r.notifier.chatStates('m1', [{ id: 'c2', seq: 5, seen: 5 }]);
-    while (!release) await Bun.sleep(1);
-    release();
+    await started.promise;
+    release.resolve();
     await r.notifier.idle();
     expect(r.sent.map((s) => s.body.eventId)).toEqual(['chat.hub_1.m1.c1.blocked.3']);
   });
@@ -479,10 +481,11 @@ describe('HubPushNotifier and a phone in use', () => {
 
   test('a phone back in use before what was held left keeps it held', async () => {
     const r = await rig();
-    let release!: () => void;
-    const gate = new Promise<void>((res) => (release = res));
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
     r.reply(async () => {
-      await gate;
+      started.resolve();
+      await release.promise;
       return new Response('{}', { status: 202 });
     });
     const ipad = await r.addPhone('rt_ipad');
@@ -493,11 +496,11 @@ describe('HubPushNotifier and a phone in use', () => {
     ]);
     r.chatNote('c1', 'blocked'); // to the iPad, in flight
     r.chatNote('c2', 'blocked'); // held for the phone, queued for the iPad
-    while (r.sent.length === 0) await Bun.sleep(1);
+    await started.promise;
     // Hidden, and shown again before the queue reached what was held.
     r.use(false);
     r.use(true);
-    release();
+    release.resolve();
     await r.notifier.idle();
     expect(r.sent.map((s) => s.body.routingId)).toEqual(['rt_ipad', 'rt_ipad']);
     r.use(false);

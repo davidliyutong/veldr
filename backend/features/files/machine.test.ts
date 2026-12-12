@@ -10,7 +10,6 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
-  realpathSync,
   renameSync,
   rmSync,
   statSync,
@@ -317,6 +316,7 @@ describe('protected paths', () => {
     // A link to a protected file is not written through.
     symlinkSync(inBase, `${f.home}/link`);
     expect((await f.send('write', { path: `${f.home}/link`, force: true }, '[]')).code).toBe('refused');
+    expect((await f.send('upload', { path: `${f.home}/link`, replace: true }, '[]')).code).toBe('refused');
     // Nor copied into through a link to the data directory.
     symlinkSync(f.base, `${f.home}/base-link`);
     expect(await f.code('copy', { paths: [`${f.home}/f`], dir: `${f.home}/base-link` })).toBe('refused');
@@ -417,7 +417,7 @@ describe('stat', () => {
     const calls = new Map<string, number>();
     const real = (p: string) => import('node:fs/promises').then((m) => m.stat(p));
     const f = await files({
-      statWaitMs: 100,
+      statWaitMs: 25,
       maxStatting: 8,
       stat: async (p) => {
         calls.set(p, (calls.get(p) ?? 0) + 1);
@@ -451,16 +451,28 @@ describe('stat', () => {
 
   test('briefly queues transient stat bursts beyond max slots instead of returning busy immediately', async () => {
     const real = (p: string) => import('node:fs/promises').then((m) => m.stat(p));
+    let active = 0;
+    let peak = 0;
+    const pending: Array<() => void> = [];
     const f = await files({
       statWaitMs: 2000,
       maxStatting: 2,
       stat: async (p) => {
-        await Bun.sleep(15);
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise<void>((r) => pending.push(r));
+        active--;
         return real(p);
       },
     });
     for (let i = 0; i < 6; i++) write(`${f.home}/q${i}`, `v${i}`);
-    const results = await Promise.all(Array.from({ length: 6 }, (_, i) => f.act('stat', { paths: [`~/q${i}`] }) as Promise<Entry[]>));
+    const all = Promise.all(Array.from({ length: 6 }, (_, i) => f.act('stat', { paths: [`~/q${i}`] }) as Promise<Entry[]>));
+    for (let batch = 0; batch < 3; batch++) {
+      await until(() => pending.length === 2, `stat batch ${batch + 1}`);
+      expect(peak).toBe(2);
+      for (const release of pending.splice(0)) release();
+    }
+    const results = await all;
     expect(results.every((es) => es[0].exists && !es[0].error)).toBe(true);
   });
 });
@@ -472,7 +484,7 @@ describe('find concurrency gate', () => {
     const releases: Array<() => void> = [];
     const f = await files({
       maxFinding: 2,
-      findSlotWaitMs: 60,
+      findSlotWaitMs: 20,
       find: async () => {
         active++;
         peak = Math.max(peak, active);
@@ -505,7 +517,7 @@ describe('find concurrency gate', () => {
     let finds = 0;
     const f = await files({
       maxFinding: 1,
-      findSlotWaitMs: 60,
+      findSlotWaitMs: 20,
       find: async (o) => {
         // The first walk stops waiting for a call that returns later.
         if (finds++ === 0) void o.pending?.track(new Promise<void>((r) => (answer = r)));
@@ -541,7 +553,7 @@ describe('usage', () => {
     const releases: Array<() => void> = [];
     const f = await files({
       maxMeasuring: 1,
-      findSlotWaitMs: 60,
+      findSlotWaitMs: 20,
       measure: async (o) => {
         await new Promise<void>((r) => releases.push(r));
         return {
@@ -573,7 +585,7 @@ describe('usage', () => {
     let walks = 0;
     const f = await files({
       maxMeasuring: 1,
-      findSlotWaitMs: 60,
+      findSlotWaitMs: 20,
       measure: async (o) => {
         // The first walk stops waiting for a call that returns later.
         if (walks++ === 0) void o.pending?.track(new Promise<void>((r) => (answer = r)));
@@ -670,10 +682,42 @@ describe('saving', () => {
     expect(statSync(p).mode & 0o777).toBe(0o640);
     ok(await f.send('write', { path: p, force: true }, '3'));
     expect(read(other)).toBe('3');
-    symlinkSync('f.txt', join(f.home, 'link'));
-    ok(await f.send('write', { path: join(f.home, 'link'), force: true }, 'via link'));
-    expect([readlinkSync(join(f.home, 'link')), read(other), inode(p)]).toEqual(['f.txt', 'via link', ino]);
+    const link = join(f.home, 'link');
+    symlinkSync('other.txt', link);
+    const via = ok(await f.send('write', { path: link, force: true }, 'via link'));
+    expect(via.paths).toEqual([other]);
+    expect([readlinkSync(link), read(other), inode(p)]).toEqual(['other.txt', 'via link', ino]);
     expect(readdirSync(f.home).sort()).toEqual([...before, 'link'].sort());
+  });
+
+  test('saving through a relative symlink resolves directory links in its target', async () => {
+    const f = await files();
+    mkdirSync(join(f.home, 'real', 'nested'), { recursive: true });
+    const file = join(f.home, 'real', 'note.txt');
+    write(file, 'one');
+    symlinkSync('real/nested', join(f.home, 'dir-link'));
+    const link = join(f.home, 'file-link');
+    symlinkSync('dir-link/../note.txt', link);
+    const r = ok(await f.send('write', { path: link, force: true }, 'two'));
+    expect(r.paths).toEqual([file]);
+    expect(read(file)).toBe('two');
+  });
+
+  test('saves and replacing uploads refuse dangling links and loops', async () => {
+    const f = await files();
+    const missing = join(f.home, 'missing');
+    const dangling = join(f.home, 'dangling');
+    const loop = join(f.home, 'loop');
+    symlinkSync('missing', dangling);
+    symlinkSync('loop', loop);
+    for (const action of ['write', 'upload'] as const) {
+      const params = action === 'write' ? { force: true } : { replace: true };
+      expect((await f.send(action, { ...params, path: dangling }, 'text')).code).toBe('not_found');
+      const r = await f.send(action, { ...params, path: loop }, 'text');
+      expect(r.code).toBe('failed');
+      expect(r.error).toContain('ELOOP');
+    }
+    expect(existsSync(missing)).toBe(false);
   });
 
   test('a new file gets the mode the umask leaves', async () => {
@@ -708,13 +752,17 @@ describe('saving', () => {
     expect(statSync(p).mode & 0o777).toBe(0o444);
   });
 
-  test('a FIFO or a directory is not written, and a FIFO does not hold the save', async () => {
+  test('a directory is not written', async () => {
+    const f = await files();
+    mkdirSync(join(f.home, 'dir'));
+    expect((await f.send('write', { path: join(f.home, 'dir'), force: true }, 'x')).code).toBe('bad_params');
+  });
+
+  extended('a FIFO is not written, and a FIFO does not hold the save', async () => {
     const f = await files();
     const fifo = join(f.home, 'fifo');
     if (Bun.spawnSync(['mkfifo', fifo]).exitCode !== 0) return;
     expect((await f.send('write', { path: fifo, force: true }, 'x')).code).toBe('bad_params');
-    mkdirSync(join(f.home, 'dir'));
-    expect((await f.send('write', { path: join(f.home, 'dir'), force: true }, 'x')).code).toBe('bad_params');
   });
 
   test('a file swapped for a link, or a directory above it swapped for one, after the path was resolved is a conflict, also forced', async () => {
@@ -810,14 +858,17 @@ describe('uploads', () => {
     write(single, 'old-single');
     chmodSync(single, 0o640);
     r = ok(await f.send('upload', { path: single, replace: true }, 'new-single'));
-    expect([r.paths, read(single), statSync(single).mode & 0o777]).toEqual([[realpathSync(single)], 'new-single', 0o640]);
+    expect([r.paths, read(single), statSync(single).mode & 0o777]).toEqual([[single], 'new-single', 0o640]);
 
     // Hard-linked replace rewrites in place so inode and hard links stay intact.
     const other = join(f.home, 'other.txt');
     linkSync(p, other);
     const ino = inode(p);
-    r = ok(await f.send('upload', { path: p, replace: true }, 'replaced'));
-    expect([r.paths, read(p), read(other), inode(p)]).toEqual([[realpathSync(p)], 'replaced', 'replaced', ino]);
+    for (const path of [p, other]) {
+      const text = `replaced ${path}`;
+      r = ok(await f.send('upload', { path, replace: true }, text));
+      expect([r.paths, r.entry?.path, read(p), read(other), inode(p)]).toEqual([[path], path, text, text, ino]);
+    }
 
     // Replacing a directory fails with bad_params.
     mkdirSync(join(f.home, 'dir'));

@@ -1,22 +1,23 @@
 // A folder of a machine typed, the same wherever one is (a workspace's
 // folder, the search's scope, the folder a file is saved in): "~" is the
 // home; the folders that complete what is typed are offered under the field
-// as it is typed (↓ ↑ choose one, Tab or Enter take it, so does a click;
-// Enter without one chosen is onEnter's; Escape hides them). Folders used
-// before (`recent`, newest first) are offered above them: all of them until
-// the field is typed in, then those holding what is typed; each has a
-// button that removes it (`onForgetRecent`), as Shift+Delete does on the
-// one chosen. What the machine says of the typed folder, the folder it
+// as it is typed (the kit's Combobox: ↓ ↑ choose one, Tab or Enter take it,
+// so does a click; Enter without one chosen is onEnter's; Escape hides
+// them). Folders used before (`recent`, newest first) are offered above
+// them: all of them until the field is typed in, then those holding what is
+// typed; each has a button that removes it (`onForgetRecent`), as
+// Shift+Delete does on the one chosen. What the machine says of the typed folder, the folder it
 // resolves to or why it cannot be used, is useFolderCheck's, shown by
 // FolderCheckNote under the field; resolveFolder answers the same for a
 // submit.
-import { useEffect, useState, type InputHTMLAttributes } from 'react';
+import { useEffect, useState, type InputHTMLAttributes, type RefObject } from 'react';
 import { Folder, History, X } from 'lucide-react';
 import { t, type MessageKey } from '../i18n';
 import { listDir } from '../lib/files';
 import { completionParts, expandPath, folderProblem, parentOf, tildePath, type FolderProblem } from '../lib/paths';
 import { useStore } from '../state/store';
-import { useFollowFile } from './PluginPane';
+import { FileWatchService, useService } from '../plugins/platform';
+import { Combobox, type DropdownItem } from '../ui';
 
 /** How long typing pauses before the machine is asked. */
 const COMPLETE_MS = 120;
@@ -49,7 +50,7 @@ export function useFolderCheck(m: string, value: string): FolderCheck | undefine
   const typed = typedFolder(value);
   const [check, setCheck] = useState<FolderCheck>();
   const [recheckTick, setRecheckTick] = useState(0);
-  const follow = useFollowFile();
+  const follow = useService(FileWatchService)?.followFile;
   useEffect(() => {
     setCheck(undefined);
     if (!typed) return;
@@ -113,6 +114,9 @@ export async function resolveFolder(m: string, value: string): Promise<string> {
 /** The problem resolveFolder failed with. */
 export const problemOf = (e: unknown): FolderProblem => (e as { problem?: FolderProblem }).problem ?? 'missing';
 
+/** Why a typed folder cannot be used, as the user reads it. */
+export const folderProblemText = (problem: FolderProblem): string => t(folderMessage[problem]);
+
 /** What a check says, under the field. */
 export function FolderCheckNote({ check, typed }: { check: FolderCheck | undefined; typed: string }) {
   if (check?.problem) return <div className="error small">{t(folderMessage[check.problem])}</div>;
@@ -134,11 +138,13 @@ export interface PathInputProps extends Omit<InputHTMLAttributes<HTMLInputElemen
   recent?: readonly string[];
   /** Removes a folder from those used before. */
   onForgetRecent?(dir: string): void;
+  /** The field (a form that focuses it: ui/InlineForm.tsx). */
+  inputRef?: RefObject<HTMLInputElement | null>;
 }
 
-/** A folder offered: one used before (its path), or one that completes
- * what is typed (its name). */
-type Offer = { recent: string } | { name: string };
+/** A folder offered: one used before (r:<its path>), or one that completes
+ * what is typed (d:<its name>). */
+type Offer = `r:${string}` | `d:${string}`;
 
 export function PathInput({
   m,
@@ -153,8 +159,6 @@ export function PathInput({
   ...rest
 }: PathInputProps) {
   const [dirs, setDirs] = useState<string[]>([]);
-  const [sel, setSel] = useState(-1);
-  const [open, setOpen] = useState(true);
   // Typed in since it was shown: the folders used before are filtered.
   const [edited, setEdited] = useState(false);
   const home = useStore((s) => s.machines[m]?.info?.home);
@@ -175,7 +179,6 @@ export function PathInput({
       } catch {
         if (!ac.signal.aborted) setDirs([]);
       }
-      if (!ac.signal.aborted) setSel(-1);
     }, COMPLETE_MS);
     return () => {
       ac.abort();
@@ -185,119 +188,53 @@ export function PathInput({
 
   /** Takes a folder offered: one used before as it is (the list closes),
    * a completion with a slash after it (its folders are offered next). */
-  const take = (o: Offer) => {
-    if ('recent' in o) {
-      onChange(o.recent);
+  const take = (o: Offer): boolean => {
+    if (o.startsWith('r:')) {
+      onChange(o.slice(2));
       setEdited(false);
-      setOpen(false);
-      return;
+      return false;
     }
     const [dir] = completionParts(value);
-    onChange(`${dir === '/' ? '' : dir}/${o.name}/`);
-    setOpen(true);
+    onChange(`${dir === '/' ? '' : dir}/${o.slice(2)}/`);
+    return true;
   };
   const typed = typedFolder(value);
   const q = typed.toLowerCase();
   const used = (recent ?? [])
     .filter((d) => d !== typed && (!edited || !q || d.toLowerCase().includes(q) || tildePath(d, home).toLowerCase().includes(q)))
     .slice(0, OFFERED);
-  const offered: Offer[] = open ? [...used.map((d) => ({ recent: d })), ...dirs.map((name) => ({ name }))] : [];
-  const forget = (dir: string) => {
-    onForgetRecent?.(dir);
-    setSel(-1);
-  };
+  const items: DropdownItem<Offer>[] = [
+    ...used.map((d): DropdownItem<Offer> => ({
+      value: `r:${d}`,
+      label: tildePath(d, home),
+      title: d,
+      icon: <History />,
+      action: onForgetRecent && { label: t('pathInput.forgetRecent'), icon: X, onPress: () => onForgetRecent(d) },
+    })),
+    ...dirs.map((name): DropdownItem<Offer> => ({ value: `d:${name}`, label: name, icon: <Folder /> })),
+  ];
   return (
-    <div className={`path-input${className ? ` ${className}` : ''}`}>
-      <input
-        spellCheck={false}
-        autoComplete="off"
-        {...rest}
-        className={`path-input-field${inputClassName ? ` ${inputClassName}` : ''}`}
-        value={value}
-        role="combobox"
-        aria-expanded={offered.length > 0}
-        aria-autocomplete="list"
-        onChange={(e) => {
-          setOpen(true);
-          setEdited(true);
-          onChange(e.target.value);
-        }}
-        onBlur={() => setOpen(false)}
-        onFocus={() => setOpen(true)}
-        onKeyDown={(e) => {
-          onKeyDown?.(e);
-          if (e.defaultPrevented || e.nativeEvent.isComposing) return;
-          const chosen = sel >= 0 ? offered[sel] : undefined;
-          if (e.key === 'ArrowDown' && offered.length) {
-            e.preventDefault();
-            setSel((sel + 1) % offered.length);
-          } else if (e.key === 'ArrowUp' && offered.length) {
-            e.preventDefault();
-            setSel((sel - 1 + offered.length) % offered.length);
-          } else if (e.key === 'Tab' && offered.length && !e.shiftKey) {
-            // Typed in, Tab completes the folder typed before it takes one used before.
-            e.preventDefault();
-            take(chosen ?? (edited && dirs.length ? { name: dirs[0] } : offered[0]));
-          } else if (e.key === 'Delete' && e.shiftKey && chosen && 'recent' in chosen && onForgetRecent) {
-            e.preventDefault();
-            forget(chosen.recent);
-          } else if (e.key === 'Escape' && offered.length) {
-            // The offers go first; the dialog closes with the next Escape.
-            e.preventDefault();
-            e.stopPropagation();
-            setOpen(false);
-          } else if (e.key === 'Enter') {
-            e.preventDefault();
-            if (chosen) take(chosen);
-            else onEnter?.();
-          }
-        }}
-      />
-      {offered.length > 0 && (
-        <div className="path-input-menu" data-float="" role="listbox">
-          {offered.map((o, i) =>
-            'recent' in o ? (
-              <div
-                key={`recent:${o.recent}`}
-                role="option"
-                aria-selected={i === sel}
-                data-recent={o.recent}
-                title={o.recent}
-                className={`path-input-option${i === sel ? ' sel' : ''}`}
-                onMouseDown={(e) => (e.preventDefault(), take(o))}
-              >
-                <History /> <span className="ellipsis">{tildePath(o.recent, home)}</span>
-                {onForgetRecent && (
-                  <button
-                    type="button"
-                    className="icon sm path-input-forget"
-                    tabIndex={-1}
-                    title={t('pathInput.forgetRecent')}
-                    aria-label={t('pathInput.forgetRecent')}
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      forget(o.recent);
-                    }}
-                  >
-                    <X />
-                  </button>
-                )}
-              </div>
-            ) : (
-              <div
-                key={o.name}
-                role="option"
-                aria-selected={i === sel}
-                className={`path-input-option${i === sel ? ' sel' : ''}`}
-                onMouseDown={(e) => (e.preventDefault(), take(o))}
-              >
-                <Folder /> <span className="ellipsis">{o.name}</span>
-              </div>
-            ),
-          )}
-        </div>
-      )}
-    </div>
+    <Combobox<Offer>
+      {...rest}
+      className={`path-input${className ? ` ${className}` : ''}`}
+      inputClassName={`path-input-field${inputClassName ? ` ${inputClassName}` : ''}`}
+      value={value}
+      onChange={(v) => {
+        setEdited(true);
+        onChange(v);
+      }}
+      items={items}
+      onPick={take}
+      // Without its own, Enter is the form's (ui/InlineForm.tsx submits).
+      onEnter={onEnter ? () => onEnter() : undefined}
+      // Typed in, Tab completes the folder typed before it takes one used before.
+      tabPick={() => (edited && dirs.length ? `d:${dirs[0]}` : items[0]?.value)}
+      onKeyDown={(e, active) => {
+        onKeyDown?.(e);
+        if (e.defaultPrevented || e.key !== 'Delete' || !e.shiftKey || !active?.startsWith('r:') || !onForgetRecent) return;
+        e.preventDefault();
+        onForgetRecent(active.slice(2));
+      }}
+    />
   );
 }

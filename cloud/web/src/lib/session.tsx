@@ -1,8 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { CloudOff } from 'lucide-react';
 import { api, ApiError, onUnauthorized, type ServerInfo, type User } from '../api/index.ts';
 import { APP_NAME } from '../brand.ts';
 import { useI18n } from '../i18n/index.tsx';
+import { ErrorState, LoadingState } from '../../../../web/src/ui/States.tsx';
 
 export interface SessionContextValue {
   info: ServerInfo;
@@ -80,28 +80,24 @@ export function SessionProvider({ children }: { children: ReactNode }) {
 
   if (bootError) {
     return (
-      <div className="boot-screen">
-        <CloudOff size={40} className="muted-icon" />
-        <p className="boot-error">{errMsg(bootError)}</p>
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={() => {
+      <div className="portal-boot">
+        <ErrorState
+          onRetry={() => {
             setBootError(null);
             refresh().catch(setBootError);
           }}
+          retryLabel={t('common.retry')}
         >
-          {t('common.retry')}
-        </button>
+          {errMsg(bootError)}
+        </ErrorState>
       </div>
     );
   }
 
   if (!value) {
     return (
-      <div className="boot-screen" aria-busy="true">
-        <span className="spinner" />
-        <span className="muted">{t('common.loading')}</span>
+      <div className="portal-boot">
+        <LoadingState>{t('common.loading')}</LoadingState>
       </div>
     );
   }

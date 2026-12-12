@@ -17,12 +17,13 @@ import { SettingsPage } from '../components/SettingsPage';
 import { applySettings, builtinDefaults, useSettings, type SettingDef, type SettingState } from '../settings';
 import { useStore } from '../state/store';
 import { allPlugins, definePlugins, pluginSection, sectionPlugin } from '../plugins/registry';
+import { lazyPlugin } from '../plugins/lazy';
 import { FAULT_THRESHOLD, isPluginSuspended, resetPluginHost } from '../plugins/platform';
 import type { PluginDef } from '../plugins/api';
 import type { MachineState } from '../lib/machine';
 import { t } from '../i18n';
 import { fakeSettingsApi } from './fakeSettings';
-import '../plugins';
+import { appPlugins } from '../plugins';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -58,7 +59,7 @@ const machines: MachineState[] = [
 describe("plugins' settings pages", () => {
   let host: HTMLElement;
   let root: Root;
-  const saved = [...allPlugins()];
+  const saved = [...appPlugins];
   const nav = () => [...host.querySelectorAll<HTMLButtonElement>('.settings-nav button')];
   const navButton = (label: string) => nav().find((b) => b.textContent === label)!;
 
@@ -137,17 +138,23 @@ describe("plugins' settings pages", () => {
   it("opens a plugin's page from its row, with its switch, and says when it is off", async () => {
     await act(async () => navButton('Plugins').click());
     const row = host.querySelector('[data-plugins-page] [data-plugin="usage"]')!;
-    const open = row.querySelector<HTMLButtonElement>('.plugin-settings')!;
+    const open = row.querySelector<HTMLButtonElement>('[data-plugin-settings]')!;
     expect(open.getAttribute('aria-label')).toBe(t('plugins.page.settings', { plugin: t('usage.title') }));
     // Plugins without a page of settings have no button.
-    expect(host.querySelector('[data-plugins-page] [data-plugin="git"] .plugin-settings')).toBeNull();
+    expect(host.querySelector('[data-plugins-page] [data-plugin="git"] [data-plugin-settings]')).toBeNull();
     await act(async () => open.click());
     expect(host.querySelector('.settings-page-title')?.textContent).toBe(t('usage.title'));
-    await vi.waitFor(() => expect(host.querySelector('[data-key="usage.claudeKeychain"]')).not.toBeNull());
+    for (let i = 0; i < 60 && !host.querySelector('[data-key="usage.claudeKeychain"]'); i++) {
+      await act(async () => new Promise((r) => setTimeout(r, 0)));
+    }
+    expect(host.querySelector('[data-key="usage.claudeKeychain"]')).not.toBeNull();
     const header = host.querySelector<HTMLElement>('.plugin-header[data-plugin="usage"]')!;
     expect(header.querySelector('[data-plugin-off]')).toBeNull();
     await act(async () => header.querySelector<HTMLButtonElement>('[role="switch"]')!.click());
-    await vi.waitFor(() => expect(useSettings.getState().values['plugins.usage.enabled']?.value).toBe(false));
+    for (let i = 0; i < 60 && useSettings.getState().values['plugins.usage.enabled']?.value !== false; i++) {
+      await act(async () => new Promise((r) => setTimeout(r, 0)));
+    }
+    expect(useSettings.getState().values['plugins.usage.enabled']?.value).toBe(false);
     expect(header.querySelector('[data-plugin-off]')?.textContent).toBe(t('plugins.page.off', { plugin: t('usage.title') }));
     expect(navButton(t('usage.title')).classList.contains('off')).toBe(true);
     // Its settings stay where they are.
@@ -161,7 +168,7 @@ describe("plugins' settings pages", () => {
     // Always on: no off note, "Always on" for a switch.
     expect(host.querySelector('.plugin-header[data-plugin="demo"]')?.textContent).toContain(t('plugins.page.always'));
     await act(async () => navButton('Plugins').click());
-    expect(host.querySelector('[data-plugins-page] [data-plugin="demo"] .plugin-settings')).not.toBeNull();
+    expect(host.querySelector('[data-plugins-page] [data-plugin="demo"] [data-plugin-settings]')).not.toBeNull();
   });
 
   it("finds a plugin's settings by search", async () => {
@@ -176,16 +183,18 @@ describe("plugins' settings pages", () => {
   });
 
   it('shows a working Settings gear button for gui even when its backend section omits plugin metadata', async () => {
-    useSettings.setState((s) => ({
-      defs: [
-        ...s.defs,
-        { key: 'gui.enabled', type: 'bool', default: true, owner: 'backend', scope: 'remote-machine', section: 'gui', order: 10 },
-      ],
-      sections: [...s.sections, { id: 'gui', order: 70, advanced: true }],
-    }));
+    await act(async () => {
+      useSettings.setState((s) => ({
+        defs: [
+          ...s.defs,
+          { key: 'gui.enabled', type: 'bool', default: true, owner: 'backend', scope: 'remote-machine', section: 'gui', order: 10 },
+        ],
+        sections: [...s.sections, { id: 'gui', order: 70, advanced: true }],
+      }));
+    });
     await act(async () => navButton('Plugins').click());
     const guiRow = host.querySelector('[data-plugins-page] [data-plugin="gui"]')!;
-    const gear = guiRow.querySelector<HTMLButtonElement>('.plugin-settings');
+    const gear = guiRow.querySelector<HTMLButtonElement>('[data-plugin-settings]');
     expect(gear).not.toBeNull();
     await act(async () => gear!.click());
     expect(host.querySelector('.settings-page-title')?.textContent).toBe(t('settings.section.gui'));
@@ -287,5 +296,40 @@ describe("plugins' settings pages", () => {
     await act(async () => useStore.getState().openSettings({ page: 'badctrl' }));
     expect(host.querySelector('[data-key="badctrl.custom"] .plugin-error')?.textContent).toContain('control boom');
     expect(host.querySelector('[data-key="badctrl.normal"] [role=switch]')).not.toBeNull();
+  });
+
+  it('does not load disabled or plain-settings lazy plugins when browsing their Settings section', async () => {
+    const plainLoad = vi.fn(async () => ({
+      id: 'plainlazy',
+      title: 'plugins.gui.title' as const,
+      icon: Box,
+      settings: { section: 'plainlazy' },
+    }));
+    const plainStub = lazyPlugin({ id: 'plainlazy', title: 'plugins.gui.title', icon: Box, settings: { section: 'plainlazy' } }, plainLoad);
+    const disLoad = vi.fn(async () => ({
+      id: 'dislazy',
+      title: 'plugins.gui.title' as const,
+      icon: Box,
+      settings: { section: 'dislazy' },
+    }));
+    const disStub = lazyPlugin({ id: 'dislazy', title: 'plugins.gui.title', icon: Box, settings: { section: 'dislazy' } }, disLoad);
+    await act(async () => {
+      definePlugins([...saved, plainStub, disStub]);
+      useSettings.setState((s) => ({
+        defs: [
+          ...s.defs,
+          { key: 'plugins.dislazy.enabled', type: 'bool', default: false, scope: 'app', section: 'plugins', order: 41 },
+          { key: 'plainlazy.opt', type: 'bool', default: true, scope: 'app', section: 'plainlazy', order: 10 },
+          { key: 'dislazy.opt', type: 'bool', default: true, scope: 'app', section: 'dislazy', order: 10 },
+        ],
+        sections: [...s.sections, { id: 'plainlazy', order: 83, plugin: 'plainlazy' }, { id: 'dislazy', order: 84, plugin: 'dislazy' }],
+        values: { ...s.values, 'plugins.dislazy.enabled': { value: false, source: 'default' } },
+      }));
+    });
+
+    await act(async () => useStore.getState().openSettings({ page: 'plainlazy' }));
+    await act(async () => useStore.getState().openSettings({ page: 'dislazy' }));
+    expect(plainLoad).not.toHaveBeenCalled();
+    expect(disLoad).not.toHaveBeenCalled();
   });
 });

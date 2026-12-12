@@ -1,36 +1,36 @@
-// Task Manager panel (docs/features/34-system-monitor.md):
-// A Tern-inspired live process explorer that works both in the right sidebar
-// and as a full workspace pane/tab. Supports Tree View (parent→child hierarchy
-// with subtree CPU/memory rollups) and Flat List, live fuzzy search with
-// ancestor preservation, windowed rendering for thousands of processes,
-// keyboard navigation, context menu, and audited process signaling.
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import {
-  ChevronDown,
-  ChevronRight,
-  ChevronsDownUp,
-  ChevronsUpDown,
-  List,
-  ListTree,
-  Pause,
-  Play,
-  RefreshCw,
-  Search,
-  Skull,
-  Square,
-  X,
-} from 'lucide-react';
+// The Task Manager panel (docs/features/34-system-monitor.md): the processes
+// of the machine it acts on, in the right sidebar, the dock or a pane. Which
+// machine is its scope (the header's third row): the pane's machine, the
+// one shown for the sidebar's and the dock's, or one it is pinned to, each
+// instance its own (state/panelScope.ts), so a task manager per pane watches
+// its own machine. Beside the scope: the tree or the list (a Segmented with
+// words), and the machine's load, whose hover card says more.
+//
+// The processes are the kit's Table: a tree (parent → child, a collapsed
+// branch showing its subtree's CPU and memory) or a flat list, sorted by a
+// column's header, searched by the filter above them (a match keeps its
+// ancestors, dimmed), windowed for thousands of rows. A click shows a
+// process's details below the rows; ⌘/Ctrl, Shift, a band from the empty
+// space or the header's Select take several, which the selection bar copies
+// or ends. Signals keep 52's guards: ending one process asks while
+// `monitor.confirmKill` is on (and always for the product's own), else a
+// kill under the pointer is held; ending several is held, or asked.
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { Check, ChevronsDownUp, ChevronsUpDown, Pause, Play, RefreshCw, Search, Skull, Square, UserRound } from 'lucide-react';
 import { useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
+import { usePanelScope } from '../../state/panelScope';
 import { actions } from '../../actions';
 import { terminalFinder } from './terminals';
 import { setSetting, useSettings } from '../../settings';
 import { t, type MessageKey } from '../../i18n';
 import { selectScope } from '../../selectionScope';
-import { Picker, type PickerItem } from '../../components/Picker';
 import { Highlight } from '../../components/Highlight';
-import { useScrollView, visibleRange, revealTop } from '../../lib/windowed';
-import { openMenu, type MenuEntry } from '../../contextMenu';
+import { MachineScope } from '../../components/MachineScope';
+import { useSize } from '../../lib/sizes';
+import type { MenuEntry } from '../../contextMenu';
+import { commandItem, commandsFor } from '../../commandItem';
+import type { ObjectRef } from '../../objects';
 import { confirmCheckDialog, confirmDialog } from '../../dialog';
 import { useFindTarget } from '../../findTarget';
 import {
@@ -38,39 +38,50 @@ import {
   copyWithFeedback,
   CopyButton,
   EmptyState,
-  ErrorState,
   HoldButton,
-  LoadingState,
-  PanelActions,
+  HoverCard,
+  IconButton,
+  NoticeBar,
   runBatch,
   Segmented,
-  SelectionBar,
-  Spinner,
-  useMarquee,
+  Table,
+  Tooltip,
+  Truncate,
+  usePanelHeader,
   usePersistentState,
-  useSelection,
+  useSelectionMode,
+  type CollectionTargets,
+  type SelectionStore,
+  type SortDescriptor,
+  type TableColumn,
   type Tone,
 } from '../../ui';
-import { selectBand, selectOnly, selectRange, type Selection } from '../../ui/selection';
 import { APP_NAME } from '../../brand';
-import { errorText, monitorApi, type ProcessInfo, type SignalName } from './api';
+import { errorText, monitorApi, type Metrics, type ProcessInfo, type SignalName } from './api';
 import {
+  branchPids,
   buildFlatProcessList,
   buildProcessTree,
   collectSubtreePids,
   collectSubtreeProcesses,
-  flattenProcessTree,
   formatBytes,
   formatPct,
+  formatUptime,
   metricLevel,
   peakGpuPct,
-  type DisplayProcessRow,
+  searchProcessTree,
+  shownChildren,
+  type ProcessTreeNode,
   type SortDir,
   type SortKey,
 } from './model';
 import { fetchMetrics, fetchProcesses, sendProcessSignal, subscribeMetrics, subscribeProcesses, useMonitor } from './state';
 
-const ROW_HEIGHT = 26;
+/** The panel's id, and its scope's (state/panelScope.ts). */
+const PANEL = 'monitor';
+
+/** From this width the table has room for the user and the state. */
+const WIDE_PX = 460;
 
 /** A metric's level as a badge's tone: high is a warning, near full a danger. */
 const LEVEL_TONE: Record<ReturnType<typeof metricLevel>, Tone> = { ok: 'neutral', warn: 'warning', hot: 'danger' };
@@ -119,17 +130,49 @@ export function processesTsv(procs: readonly ProcessInfo[]): string {
     .join('\n');
 }
 
+/** The menu items of the commands that act on these objects, after a line. */
+function objectCommands(refs: readonly ObjectRef[]): MenuEntry[] {
+  const ids = refs.length ? commandsFor(refs) : [];
+  return ids.length ? ['sep', ...ids.map((id) => commandItem(id, refs))] : [];
+}
+
+/** Whether an element is at least px wide, as it is resized. */
+function useWide(ref: RefObject<HTMLElement | null>, px: number): boolean {
+  const [wide, setWide] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => setWide(el.getBoundingClientRect().width >= px);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ref, px]);
+  return wide;
+}
+
+/** A process as a row of the list: a node of the tree with no children. */
+const leaf = (proc: ProcessInfo): ProcessTreeNode => ({
+  proc,
+  children: [],
+  subtreeCpu: proc.cpuPct,
+  subtreeRss: proc.rssBytes,
+  descendantCount: 0,
+});
+const keyOf = (n: ProcessTreeNode) => String(n.proc.pid);
+/** The column a sort key is, and the way a new column sorts first. */
+const firstDir = (key: SortKey): SortDir => (key === 'name' || key === 'pid' ? 'asc' : 'desc');
+
 export function TaskManagerPanel() {
-  const order = useStore((s) => s.order);
   const machines = useStore((s) => s.machines);
-  const activeMachine = useStore((s) => s.machineId);
   const viewOnly = useStore((s) => s.viewOnly);
   const intervalMs = useSettings((s) => refreshMs(s.values['monitor.refreshSeconds']?.value));
   const confirmKill = useSettings((s) => s.values['monitor.confirmKill']?.value !== false);
 
-  const targetMachine = useMonitor((s) => s.targetMachine);
-  const setTargetMachine = useMonitor((s) => s.setTargetMachine);
-  const m = targetMachine && machines[targetMachine] ? targetMachine : activeMachine;
+  // The machine: this instance's scope (the pane's, or the one pinned).
+  const scope = usePanelScope(PANEL);
+  const m = scope.m && machines[scope.m] ? scope.m : undefined;
   const machine = m ? machines[m] : undefined;
 
   const st = useMonitor((s) => (m ? s.machines[m] : undefined));
@@ -143,13 +186,19 @@ export function TaskManagerPanel() {
   const [sortDir, setSortDir] = usePersistentState<SortDir>('monitor.sortDir', 'desc');
   const [query, setQuery] = useState('');
   const [paused, setPaused] = useState(false);
-  const [collapsed, setCollapsed] = useState<Set<number>>(() => new Set());
+  const [collapsed, setCollapsed] = useState<ReadonlySet<number>>(() => new Set());
+  /** The process whose details show: the one last clicked or focused. */
+  const [current, setCurrent] = useState<number>();
+  const [selection, setSelection] = useState<SelectionStore['value']>({ selection: [] });
+  const mode = useSelectionMode();
+  const tree = viewMode === 'tree';
+  const searching = !!query.trim();
 
   const rootRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const targetKey = `monitor:${useId()}`;
-  const scrollElRef = useRef<HTMLDivElement | null>(null);
-  const scrollView = useScrollView(420, ROW_HEIGHT);
+  const rowH = useSize('row');
+  const wide = useWide(rootRef, WIDE_PX);
 
   useFindTarget(
     targetKey,
@@ -167,9 +216,11 @@ export function TaskManagerPanel() {
     !!m && !!machine,
   );
 
-  // Reset collapse state when switching machines.
+  // Another machine: nothing of the last one stays chosen or folded.
   useEffect(() => {
     setCollapsed(new Set());
+    setSelection({ selection: [] });
+    setCurrent(undefined);
   }, [m]);
 
   // Poll metrics and processes while mounted, unpaused, and page visible.
@@ -188,51 +239,43 @@ export function TaskManagerPanel() {
   const records = useTerms((s) => (m ? s.machines[m]?.terminals : undefined));
   const terminalOf = useMemo(() => terminalFinder(processes, records), [processes, records]);
 
-  const treeRoots = useMemo(
-    () => (viewMode === 'tree' ? buildProcessTree(processes, sortKey, sortDir) : []),
-    [processes, viewMode, sortKey, sortDir],
+  const treeRoots = useMemo(() => buildProcessTree(processes, sortKey, sortDir), [processes, sortKey, sortDir]);
+  const search = useMemo(() => searchProcessTree(tree ? treeRoots : [], query), [tree, treeRoots, query]);
+  const flat = useMemo(
+    () => (tree ? [] : buildFlatProcessList(processes, sortKey, sortDir, query)),
+    [tree, processes, sortKey, sortDir, query],
   );
+  /** The rows: the tree's roots as searched, or the list. */
+  const items = useMemo(
+    () => (tree ? (search.kept ? treeRoots.filter((r) => search.kept!.has(r.proc.pid)) : treeRoots) : flat.map((r) => leaf(r.proc))),
+    [tree, search, treeRoots, flat],
+  );
+  /** The ranges of a name that match the search. */
+  const hits = useMemo(
+    () => (tree ? search.hits : new Map(flat.filter((r) => r.nameRanges.length).map((r) => [r.proc.pid, r.nameRanges] as const))),
+    [tree, search, flat],
+  );
+  const branches = useMemo(() => (tree ? branchPids(treeRoots, search) : []), [tree, treeRoots, search]);
+  // While searching every branch shown is open: the matches are what is shown.
+  const expanded = useMemo(
+    () => new Set(branches.filter((pid) => searching || !collapsed.has(pid)).map(String)),
+    [branches, searching, collapsed],
+  );
+  const childrenOf = useCallback((n: ProcessTreeNode) => shownChildren(n, search), [search]);
+  const matchedCount = tree ? (searching ? search.hits.size : processes.length) : flat.length;
 
-  const rows: DisplayProcessRow[] = useMemo(() => {
-    if (viewMode === 'tree') return flattenProcessTree(treeRoots, collapsed, query);
-    return buildFlatProcessList(processes, sortKey, sortDir, query);
-  }, [viewMode, treeRoots, collapsed, query, processes, sortKey, sortDir]);
-
-  const toggleSort = useCallback((key: SortKey) => {
-    setSortKey((prev) => {
-      if (prev === key) {
-        setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'));
-        return prev;
-      }
-      setSortDir(key === 'name' || key === 'pid' ? 'asc' : 'desc');
-      return key;
-    });
-  }, []);
-
-  const toggleCollapse = useCallback((pid: number) => {
+  const setFolded = useCallback((pids: Iterable<number>, folded: boolean) => {
     setCollapsed((prev) => {
       const next = new Set(prev);
-      if (next.has(pid)) next.delete(pid);
-      else next.add(pid);
+      for (const pid of pids) {
+        if (folded) next.add(pid);
+        else next.delete(pid);
+      }
       return next;
     });
   }, []);
-
   const expandAll = useCallback(() => setCollapsed(new Set()), []);
-
-  const collapseAll = useCallback(() => {
-    const parents = new Set<number>();
-    const walk = (nodes: typeof treeRoots) => {
-      for (const n of nodes) {
-        if (n.children.length > 0) {
-          parents.add(n.proc.pid);
-          walk(n.children);
-        }
-      }
-    };
-    walk(treeRoots);
-    setCollapsed(parents);
-  }, [treeRoots]);
+  const collapseAll = useCallback(() => setCollapsed(new Set(branchPids(treeRoots, { hits: new Map() }))), [treeRoots]);
 
   const copyValue = useCallback((text: string, what: string) => {
     void copyWithFeedback(text, { done: t('monitor.tm.copied', { what }) });
@@ -323,55 +366,10 @@ export function TaskManagerPanel() {
     void copyWithFeedback(processesTsv(procs), { done: t('monitor.tm.copiedN', { n: procs.length }) });
   }, []);
 
-  // Processes selected together (ui/useSelection.ts): a click selects one,
-  // whose details show below; ⌘/Ctrl adds or removes one, Shift takes the
-  // rows between, a press dragged over rows sweeps them; ⌘/Ctrl+A takes every
-  // row shown; Escape and a press on the list's empty space clear. Processes
-  // that exit, or that a search or a fold hides, leave it. The search and
-  // the actions are apart from the rows: a press there keeps it.
-  const ids = useMemo(() => rows.map((r) => String(r.proc.pid)), [rows]);
-  const byPid = useMemo(() => new Map(processes.map((p) => [String(p.pid), p] as const)), [processes]);
-  const procsOf = useCallback(
-    (picked: readonly string[]) => picked.map((id) => byPid.get(id)).filter((p): p is ProcessInfo => !!p),
-    [byPid],
-  );
-  const sel = useSelection({
-    ids,
-    selectOnClick: true,
-    keepOutside: true,
-    // Delete ends the processes selected, after the question.
-    onDelete: viewOnly ? undefined : (picked) => void signalMany(procsOf(picked), 'TERM', { ask: true }),
-  });
-  const { set: setSelection } = sel;
-  useEffect(() => setSelection({ selection: [] }), [m, setSelection]);
-  const selectedProc = sel.count === 1 ? byPid.get(sel.selected[0]!) : undefined;
-  const picked = sel.count > 1 ? procsOf(sel.selected) : [];
-  const endable = viewOnly ? [] : picked.filter((p) => p.pid > 1);
+  const byPid = useMemo(() => new Map(processes.map((p) => [p.pid, p] as const)), [processes]);
+  const currentProc = current !== undefined ? byPid.get(current) : undefined;
 
-  const listRef = sel.listProps.ref;
-  const bindScroll = useCallback(
-    (el: HTMLDivElement | null) => {
-      scrollElRef.current = el;
-      listRef.current = el;
-      scrollView.ref(el);
-    },
-    [scrollView.ref, listRef],
-  );
-
-  // A press on a row dragged over others sweeps them (rows out of view have
-  // no elements: the band is measured against the rows' heights).
-  const bandBase = useRef<Selection>({ selection: [] });
-  const marquee = useMarquee({
-    scroller: scrollElRef,
-    sweep: true,
-    rowsIn: (top, bottom) => ids.slice(Math.max(0, Math.floor(top / ROW_HEIGHT)), Math.max(0, Math.ceil(bottom / ROW_HEIGHT))),
-    onStart: () => {
-      bandBase.current = sel.state;
-      scrollElRef.current?.focus({ preventScroll: true });
-    },
-    onBand: (band, additive) => sel.set(selectBand(bandBase.current, band, additive)),
-    onCancel: () => sel.set(bandBase.current),
-  });
+  // ---- Menus ----
 
   /** The menu of several processes: copy them, end them (held, or asked). */
   const manyMenu = (procs: ProcessInfo[]): MenuEntry[] => {
@@ -402,12 +400,9 @@ export function TaskManagerPanel() {
     return entries;
   };
 
-  /** A row's menu; on a row of several selected, the menu of them all. */
-  const openProcessMenu = (e: React.MouseEvent, row: DisplayProcessRow) => {
-    const proc = row.proc;
-    const several = sel.menu(String(proc.pid));
-    if (several.length > 1) return openMenu(e, manyMenu(procsOf(several)));
-    // The pane of the terminal it runs in.
+  /** A process's menu: its terminal, copies, its subtree, its signals. */
+  const oneMenu = (node: ProcessTreeNode): MenuEntry[] => {
+    const proc = node.proc;
     const terminal = m ? terminalOf(proc) : undefined;
     const entries: MenuEntry[] = [
       ...(terminal ? [{ label: t('monitor.tm.showTerminal'), run: () => void actions.showTerminal(m!, terminal) }, 'sep' as const] : []),
@@ -416,40 +411,22 @@ export function TaskManagerPanel() {
       { label: t('monitor.tm.copyCommand'), run: () => copyValue(proc.command || proc.name, proc.name) },
       ...(proc.cwd ? [{ label: t('monitor.tm.copyCwd'), run: () => copyValue(proc.cwd!, proc.cwd!) }] : []),
     ];
-    if (proc.user) {
-      entries.push({ label: t('monitor.tm.filterUser', { user: proc.user }), run: () => setQuery(proc.user) });
-    }
-    if (viewMode === 'tree' && row.hasChildren && !query.trim()) {
-      entries.push('sep');
-      entries.push({
-        label: t('monitor.tm.expandSubtree'),
-        run: () => {
-          const pids = collectSubtreePids(treeRoots, proc.pid);
-          setCollapsed((prev) => {
-            const next = new Set(prev);
-            for (const pid of pids) next.delete(pid);
-            return next;
-          });
-        },
-      });
-      entries.push({
-        label: t('monitor.tm.collapseSubtree'),
-        run: () => {
-          const pids = collectSubtreePids(treeRoots, proc.pid);
-          setCollapsed((prev) => {
-            const next = new Set(prev);
-            for (const pid of pids) next.add(pid);
-            return next;
-          });
-        },
-      });
+    if (proc.user) entries.push({ label: t('monitor.tm.filterUser', { user: proc.user }), run: () => setQuery(proc.user) });
+    if (tree && !searching && shownChildren(node, search)) {
+      const pids = () => collectSubtreePids(treeRoots, proc.pid);
+      entries.push(
+        'sep',
+        { label: t('monitor.tm.expandSubtree'), run: () => setFolded(pids(), false) },
+        { label: t('monitor.tm.collapseSubtree'), run: () => setFolded(pids(), true) },
+      );
     }
     if (!viewOnly && proc.pid > 1) {
-      entries.push('sep');
-      entries.push({ label: t('monitor.tm.terminate'), run: () => void runSignal(proc, 'TERM') });
-      entries.push({ label: t('monitor.tm.kill'), danger: true, run: () => void runSignal(proc, 'KILL') });
-      const roots = viewMode === 'tree' ? treeRoots : buildProcessTree(processes, sortKey, sortDir);
-      const subtreeProcs = collectSubtreeProcesses(roots, proc.pid).filter((p) => p.pid > 1);
+      entries.push(
+        'sep',
+        { label: t('monitor.tm.terminate'), run: () => void runSignal(proc, 'TERM') },
+        { label: t('monitor.tm.kill'), danger: true, run: () => void runSignal(proc, 'KILL') },
+      );
+      const subtreeProcs = collectSubtreeProcesses(treeRoots, proc.pid).filter((p) => p.pid > 1);
       if (subtreeProcs.length > 1) {
         const hold = mustAsk(subtreeProcs) ? undefined : t('monitor.tm.endsN', { n: subtreeProcs.length });
         entries.push(
@@ -466,174 +443,237 @@ export function TaskManagerPanel() {
           },
         );
       }
-      entries.push('sep');
-      entries.push({ label: t('monitor.tm.stop'), run: () => void runSignal(proc, 'STOP') });
-      entries.push({ label: t('monitor.tm.cont'), run: () => void runSignal(proc, 'CONT') });
+      entries.push(
+        'sep',
+        { label: t('monitor.tm.stop'), run: () => void runSignal(proc, 'STOP') },
+        { label: t('monitor.tm.cont'), run: () => void runSignal(proc, 'CONT') },
+      );
     }
-    openMenu(e, entries);
+    return entries;
   };
 
-  /** The list's keys: arrows, Home and End move (Shift extends), ← → fold
-   * the tree; Escape, ⌘/Ctrl+A, Ctrl+Space and Delete are the selection's. */
-  const onListKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === '/' || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f')) {
-      e.preventDefault();
-      searchRef.current?.focus();
-      searchRef.current?.select();
-      return;
-    }
-    if (!rows.length) return;
-    const cursor = sel.cursor;
-    const idx = cursor !== undefined ? ids.indexOf(cursor) : -1;
-    const moveTo = (nextIdx: number, extend = false) => {
-      const clamped = Math.max(0, Math.min(rows.length - 1, nextIdx));
-      const to = ids[clamped];
-      if (to === undefined) return;
-      const from: Selection = sel.state.anchor ? sel.state : { ...sel.state, anchor: cursor ?? to };
-      sel.set(extend ? selectRange(from, ids, to) : selectOnly(to));
-      const el = scrollElRef.current;
-      if (el) {
-        el.scrollTop = revealTop(el.scrollTop, el.clientHeight, clamped * ROW_HEIGHT, (clamped + 1) * ROW_HEIGHT);
-      }
-    };
-    const plain = !e.metaKey && !e.ctrlKey && !e.altKey;
-    const move = (to: number) => {
-      e.preventDefault();
-      moveTo(to, e.shiftKey);
-    };
+  const rowMenu = ({ items: picked, refs }: CollectionTargets<ProcessTreeNode>): MenuEntry[] => [
+    ...(picked.length > 1 ? manyMenu(picked.map((n) => n.proc)) : oneMenu(picked[0]!)),
+    ...objectCommands(refs),
+  ];
 
-    if (plain && e.key === 'ArrowDown') return move(idx < 0 ? 0 : idx + 1);
-    if (plain && e.key === 'ArrowUp') return move(idx < 0 ? 0 : idx - 1);
-    if (plain && e.key === 'Home') return move(0);
-    if (plain && e.key === 'End') return move(rows.length - 1);
-    if (plain && !e.shiftKey && e.key === 'ArrowRight') {
-      if (viewMode === 'tree' && idx >= 0 && rows[idx].hasChildren && !rows[idx].expanded) {
-        e.preventDefault();
-        toggleCollapse(rows[idx].proc.pid);
-      }
-      return;
-    }
-    if (plain && !e.shiftKey && e.key === 'ArrowLeft') {
-      if (viewMode === 'tree' && idx >= 0) {
-        e.preventDefault();
-        if (rows[idx].hasChildren && rows[idx].expanded) {
-          toggleCollapse(rows[idx].proc.pid);
-        } else if (rows[idx].depth > 0) {
-          const parentIdx = rows.findIndex((r) => r.proc.pid === rows[idx].proc.ppid);
-          if (parentIdx >= 0) moveTo(parentIdx);
-        }
-      }
-      return;
-    }
-    sel.listProps.onKeyDown(e);
+  const users = useMemo(() => [...new Set(processes.map((p) => p.user).filter(Boolean))].sort(), [processes]);
+  const treeOnly = !tree ? { text: t('monitor.tm.treeOnly') } : searching ? { text: t('monitor.tm.searchOpen') } : undefined;
+  const refresh = () => {
+    if (!m) return;
+    void fetchMetrics(m);
+    void fetchProcesses(m);
   };
 
-  const machineItems: PickerItem[] = useMemo(
-    () =>
-      order
-        .map((id) => machines[id])
-        .filter((x): x is NonNullable<typeof x> => !!x)
-        .map((x) => ({
-          value: x.id,
-          label: x.label,
-          description: t(`machine.${x.status}` as MessageKey),
-        })),
-    [order, machines],
-  );
+  /** The empty space's menu, the header's "⋯" too: whose processes, the
+   * tree's folds, and the updates. */
+  const blankMenu = (): MenuEntry[] => [
+    {
+      label: t('monitor.tm.filterByUser'),
+      icon: <UserRound />,
+      disabled: !users.length,
+      submenu: users.map((u) => ({ label: u, icon: query === u ? <Check /> : undefined, run: () => setQuery(query === u ? '' : u) })),
+    },
+    'sep',
+    { label: t('monitor.tm.expandAll'), icon: <ChevronsUpDown />, disabled: !!treeOnly, disabledReason: treeOnly, run: expandAll },
+    { label: t('monitor.tm.collapseAll'), icon: <ChevronsDownUp />, disabled: !!treeOnly, disabledReason: treeOnly, run: collapseAll },
+    'sep',
+    { label: t('monitor.tm.pauseRefresh'), icon: paused ? <Check /> : <Pause />, run: () => setPaused((p) => !p) },
+    {
+      label: t('monitor.refresh'),
+      icon: <RefreshCw />,
+      disabled: machine?.status !== 'ready',
+      disabledReason: machine?.status !== 'ready' ? 'offline' : undefined,
+      run: refresh,
+    },
+  ];
 
-  const [first, last] = visibleRange(rows.length, ROW_HEIGHT, scrollView.top, scrollView.height || 420);
-  const totalHeight = rows.length * ROW_HEIGHT;
-  const gpuPeak = peakGpuPct(metrics?.gpus);
+  usePanelHeader({
+    actions: [
+      {
+        id: 'monitor.pause',
+        label: paused ? t('monitor.resume') : t('monitor.pause'),
+        icon: paused ? Play : Pause,
+        pressed: paused,
+        priority: 10,
+        onPress: () => setPaused((p) => !p),
+      },
+    ],
+    selection: mode,
+    menu: blankMenu,
+    scope: (
+      <>
+        <MachineScope scope={scope} />
+        <Segmented<'tree' | 'list'>
+          size="sm"
+          aria-label={t('monitor.tm.view')}
+          data-monitor-view=""
+          value={viewMode}
+          onChange={setViewMode}
+          options={[
+            { value: 'tree', label: t('monitor.tm.tree'), title: t('monitor.tm.treeView') },
+            { value: 'list', label: t('monitor.tm.list'), title: t('monitor.tm.listView') },
+          ]}
+        />
+        {machine && metrics && <MachineSummary machine={machine.label} metrics={metrics} processes={processes.length} />}
+      </>
+    ),
+  });
 
-  const matchedCount = useMemo(() => rows.filter((r) => !r.ancestorOnly).length, [rows]);
+  // ---- Drawing ----
+
+  const columns: TableColumn<ProcessTreeNode>[] = [
+    {
+      key: 'name',
+      header: t('monitor.tm.colName'),
+      sortable: true,
+      cell: (node, state) => {
+        const proc = node.proc;
+        const folded = state.expanded === false;
+        return (
+          <span className="monitor-proc-name-cell" data-pid={proc.pid} data-ancestor={search.kept && !hits.has(proc.pid) ? '' : undefined}>
+            <span className="monitor-proc-name ellipsis">
+              <Highlight text={proc.name} ranges={hits.get(proc.pid)} />
+            </span>
+            {folded && (
+              <Tooltip content={t('monitor.tm.children', { n: node.descendantCount })}>
+                <Badge>+{node.descendantCount}</Badge>
+              </Tooltip>
+            )}
+            {!viewOnly && proc.pid > 1 && !state.selecting && <ProcActions proc={proc} confirm={mustAsk([proc])} run={runSignal} />}
+          </span>
+        );
+      },
+    },
+    {
+      key: 'pid',
+      header: t('monitor.tm.colPid'),
+      sortable: true,
+      align: 'end',
+      width: '4.2rem',
+      cell: (node) => <span className="monitor-nums muted">{node.proc.pid}</span>,
+    },
+    ...(wide
+      ? [
+          {
+            key: 'user',
+            header: t('monitor.tm.colUser'),
+            width: '6.5rem',
+            cell: (node: ProcessTreeNode) => <span className="muted ellipsis">{node.proc.user}</span>,
+          },
+          {
+            key: 'state',
+            header: t('monitor.tm.colState'),
+            width: '3.4rem',
+            cell: (node: ProcessTreeNode) => (
+              <Tooltip content={t(`monitor.tm.state.${node.proc.state}` as MessageKey)}>
+                <span className="monitor-state" data-state={node.proc.state}>
+                  {node.proc.state}
+                </span>
+              </Tooltip>
+            ),
+          },
+        ]
+      : []),
+    {
+      key: 'cpu',
+      header: t('monitor.tm.colCpu'),
+      sortable: true,
+      align: 'end',
+      width: '3.9rem',
+      cell: (node, state) => {
+        const cpu = state.expanded === false ? node.subtreeCpu : node.proc.cpuPct;
+        return <span className={`monitor-nums level-${metricLevel(cpu)}`}>{formatPct(cpu)}</span>;
+      },
+    },
+    {
+      key: 'mem',
+      header: t('monitor.tm.colMem'),
+      sortable: true,
+      align: 'end',
+      width: '5rem',
+      cell: (node, state) => (
+        <span className="monitor-nums">{formatBytes(state.expanded === false ? node.subtreeRss : node.proc.rssBytes)}</span>
+      ),
+    },
+  ];
+  const sort: SortDescriptor = { column: sortKey, direction: sortDir === 'asc' ? 'ascending' : 'descending' };
+  const onSortChange = (next: SortDescriptor) => {
+    const key = next.column as SortKey;
+    if (key !== sortKey) {
+      setSortKey(key);
+      setSortDir(firstDir(key));
+    } else setSortDir(next.direction === 'ascending' ? 'asc' : 'desc');
+  };
+
+  /** The selection bar's actions: copy them, end them (held, or asked). */
+  const batch = ({ items: picked }: CollectionTargets<ProcessTreeNode>): ReactNode => {
+    const procs = picked.map((n) => n.proc);
+    const endable = viewOnly ? [] : procs.filter((p) => p.pid > 1);
+    return (
+      <span className="monitor-tm-batch" data-monitor-batch="">
+        <button type="button" className="sm" onClick={() => copyRows(procs)}>
+          {t('monitor.tm.copyRows', { n: procs.length })}
+        </button>
+        {endable.length > 0 &&
+          (['TERM', 'KILL'] as const).map((sig) => {
+            const label = sig === 'KILL' ? t('monitor.tm.killN', { n: endable.length }) : t('monitor.tm.terminateN', { n: endable.length });
+            // Ending several under the pointer is held, unless it asks anyway.
+            return mustAsk(endable) ? (
+              <button key={sig} type="button" className="sm danger" onClick={() => void signalMany(endable, sig)}>
+                {label}
+              </button>
+            ) : (
+              <HoldButton
+                key={sig}
+                className="sm danger"
+                hint={t(sig === 'KILL' ? 'monitor.tm.killHoldN' : 'monitor.tm.terminateHoldN', { n: endable.length })}
+                danger
+                data-monitor-end={sig}
+                onConfirm={() => void signalMany(endable, sig, { ask: false })}
+                onFallback={() => void signalMany(endable, sig, { ask: true })}
+              >
+                {label}
+              </HoldButton>
+            );
+          })}
+      </span>
+    );
+  };
 
   if (!m || !machine) {
     return (
-      <div className="monitor-tm">
+      <div className="monitor-tm" ref={rootRef}>
         <EmptyState>{t('monitor.noMachine')}</EmptyState>
       </div>
     );
   }
 
   return (
-    <div className="monitor-tm" ref={rootRef} data-machine={m}>
-      {/* Compact resource & machine header */}
-      <div className="monitor-tm-summary">
-        {machineItems.length > 1 ? (
-          <div className="monitor-tm-machine">
-            <Picker items={machineItems} value={m} onChange={(v) => setTargetMachine(v)} label={t('sidebar.machines')} />
-          </div>
-        ) : (
-          <span className="monitor-tm-machine-label ellipsis">{machine.label}</span>
-        )}
-        {metrics && (
-          <div className="monitor-tm-pills">
-            <Badge tone={LEVEL_TONE[metricLevel(metrics.cpu.usagePct)]} data-metric="cpu">
-              {t('monitor.cpu')} {formatPct(metrics.cpu.usagePct)}
-            </Badge>
-            <Badge tone={LEVEL_TONE[metricLevel(metrics.memory.usedPct)]} data-metric="memory">
-              {t('monitor.memory')} {formatPct(metrics.memory.usedPct)}
-            </Badge>
-            {gpuPeak !== undefined && (
-              <Badge tone={LEVEL_TONE[metricLevel(gpuPeak)]} data-metric="gpu">
-                {t('monitor.gpu')} {formatPct(gpuPeak)}
-              </Badge>
-            )}
-          </div>
-        )}
-      </div>
-
-      <PanelActions>
-        <Segmented<'tree' | 'list'>
-          size="sm"
-          aria-label={t('monitor.tm.view')}
-          value={viewMode}
-          onChange={setViewMode}
-          options={[
-            { value: 'tree', label: <ListTree aria-label={t('monitor.tm.treeView')} role="img" />, title: t('monitor.tm.treeView') },
-            { value: 'list', label: <List aria-label={t('monitor.tm.listView')} role="img" />, title: t('monitor.tm.listView') },
-          ]}
-        />
-        {viewMode === 'tree' && !query.trim() && (
-          <>
-            <button className="icon" title={t('monitor.tm.expandAll')} aria-label={t('monitor.tm.expandAll')} onClick={expandAll}>
-              <ChevronsUpDown />
-            </button>
-            <button className="icon" title={t('monitor.tm.collapseAll')} aria-label={t('monitor.tm.collapseAll')} onClick={collapseAll}>
-              <ChevronsDownUp />
-            </button>
-          </>
-        )}
-        <button
-          className={`icon ${paused ? 'on' : ''}`}
-          title={paused ? t('monitor.resume') : t('monitor.pause')}
-          aria-label={paused ? t('monitor.resume') : t('monitor.pause')}
-          aria-pressed={paused}
-          onClick={() => setPaused((p) => !p)}
-        >
-          {paused ? <Play /> : <Pause />}
-        </button>
-        <button
-          className="icon"
-          title={t('monitor.refresh')}
-          aria-label={t('monitor.refresh')}
-          aria-busy={!!st?.processesLoading}
-          onClick={() => {
-            void fetchMetrics(m);
-            void fetchProcesses(m);
-          }}
-        >
-          {st?.processesLoading ? <Spinner /> : <RefreshCw />}
-        </button>
-      </PanelActions>
-
+    <div
+      className="monitor-tm"
+      ref={rootRef}
+      data-machine={m}
+      // The details follow the row the keyboard or the pointer is on.
+      onFocusCapture={(e) => {
+        const row = e.target as HTMLElement;
+        const key = row.getAttribute?.('data-sel-id');
+        if (key && row.getAttribute('role') === 'row') setCurrent(Number(key));
+      }}
+      // A double click on a branch folds it (a search shows them all open).
+      onDoubleClick={(e) => {
+        const row = (e.target as HTMLElement).closest<HTMLElement>('[role="row"][data-sel-id]');
+        if (!row || !tree || searching || !row.hasAttribute('aria-expanded') || (e.target as HTMLElement).closest('button')) return;
+        setFolded([Number(row.getAttribute('data-sel-id'))], row.getAttribute('aria-expanded') === 'true');
+      }}
+    >
       {/* Search, and how many it shows */}
       <div className="monitor-tm-toolbar">
-        <div className="monitor-search-box">
-          <Search className="monitor-search-icon" />
+        <label className="monitor-search-box">
+          <Search className="monitor-search-icon" aria-hidden />
           <input
             ref={searchRef}
-            type="text"
+            type="search"
             className="monitor-search-input"
             value={query}
             placeholder={t('monitor.tm.search')}
@@ -642,23 +682,14 @@ export function TaskManagerPanel() {
             onKeyDown={(e) => {
               if (e.key === 'Escape' && query) {
                 e.stopPropagation();
+                e.preventDefault();
                 setQuery('');
               }
             }}
           />
-          {query && (
-            <button
-              className="icon monitor-search-clear"
-              title={t('monitor.tm.clearSearch')}
-              aria-label={t('monitor.tm.clearSearch')}
-              onClick={() => setQuery('')}
-            >
-              <X />
-            </button>
-          )}
-        </div>
+        </label>
         <span className="monitor-tm-count muted">
-          {query.trim()
+          {searching
             ? t('monitor.tm.procsFiltered', { shown: matchedCount, total: processes.length })
             : t('monitor.tm.procs', { n: processes.length })}
         </span>
@@ -668,245 +699,105 @@ export function TaskManagerPanel() {
         <EmptyState>{t('monitor.offline', { status: t(`machine.${machine.status}` as MessageKey) })}</EmptyState>
       ) : (
         <>
-          {/* Sortable column headers */}
-          <div className="monitor-tm-cols" role="row">
-            <SortCol
-              label={t('monitor.tm.colName')}
-              active={sortKey === 'name'}
-              dir={sortDir}
-              className="col-name"
-              onClick={() => toggleSort('name')}
+          {procReply && st?.processesError && (
+            <NoticeBar
+              status="error"
+              text={st.processesError}
+              data-monitor-error=""
+              actions={[{ label: t('ui.retry'), onPress: () => void fetchProcesses(m) }]}
             />
-            <SortCol
-              label={t('monitor.tm.colPid')}
-              active={sortKey === 'pid'}
-              dir={sortDir}
-              className="col-pid"
-              onClick={() => toggleSort('pid')}
-            />
-            <SortCol label={t('monitor.tm.colUser')} active={false} dir={sortDir} className="col-user" />
-            <SortCol label={t('monitor.tm.colState')} active={false} dir={sortDir} className="col-state" />
-            <SortCol
-              label={t('monitor.tm.colCpu')}
-              active={sortKey === 'cpu'}
-              dir={sortDir}
-              className="col-cpu"
-              onClick={() => toggleSort('cpu')}
-            />
-            <SortCol
-              label={t('monitor.tm.colMem')}
-              active={sortKey === 'mem'}
-              dir={sortDir}
-              className="col-mem"
-              onClick={() => toggleSort('mem')}
-            />
-          </div>
-
-          {st?.processesError && <ErrorState onRetry={() => void fetchProcesses(m)}>{st.processesError}</ErrorState>}
-
-          {/* Windowed process list / tree */}
-          <div
-            ref={bindScroll}
-            className="monitor-tm-scroll"
-            role={viewMode === 'tree' ? 'tree' : 'listbox'}
-            aria-label={t('monitor.taskManager')}
-            aria-multiselectable
-            tabIndex={0}
-            onScroll={scrollView.onScroll}
-            onKeyDown={onListKeyDown}
-            onMouseDown={sel.listProps.onMouseDown}
-            onPointerDown={(e) => {
-              // A row's buttons and its fold are its own; a press elsewhere on a row may sweep.
-              if (!(e.target as HTMLElement).closest('.monitor-proc-actions, .tree-twisty')) marquee.onPointerDown(e);
-            }}
-          >
-            {!procReply && st?.processesLoading ? (
-              <LoadingState>{t('monitor.loadingProcs')}</LoadingState>
-            ) : rows.length === 0 ? (
-              <EmptyState>{t('monitor.tm.empty')}</EmptyState>
-            ) : (
-              <div className="tree" style={{ height: totalHeight }}>
-                {rows.slice(first, last).map((row, i) => {
-                  const index = first + i;
-                  const proc = row.proc;
-                  const id = String(proc.pid);
-                  const selected = sel.isSelected(id);
-                  const cpuShown = viewMode === 'tree' && row.hasChildren && !row.expanded ? row.subtreeCpu : proc.cpuPct;
-                  const rssShown = viewMode === 'tree' && row.hasChildren && !row.expanded ? row.subtreeRss : proc.rssBytes;
-                  const cpuLevel = metricLevel(cpuShown);
-
-                  return (
-                    <div
-                      key={proc.pid}
-                      role={viewMode === 'tree' ? 'treeitem' : 'option'}
-                      aria-level={viewMode === 'tree' ? row.depth + 1 : undefined}
-                      aria-expanded={viewMode === 'tree' && row.hasChildren ? row.expanded : undefined}
-                      aria-selected={selected}
-                      data-pid={proc.pid}
-                      data-sel-id={id}
-                      className={`monitor-proc-row ${selected ? 'selected' : ''} ${row.ancestorOnly ? 'ancestor' : ''}`}
-                      style={{ top: index * ROW_HEIGHT, height: ROW_HEIGHT }}
-                      title={[proc.command || proc.name, proc.tty && t('monitor.tm.tty', { tty: proc.tty }), proc.cwd]
-                        .filter(Boolean)
-                        .join('\n')}
-                      // Shift selects rows, not the text between.
-                      onMouseDown={(e) => e.shiftKey && e.preventDefault()}
-                      onClick={(e) => sel.click(e, id)}
-                      onDoubleClick={() => {
-                        if (viewMode === 'tree' && row.hasChildren && !query.trim()) toggleCollapse(proc.pid);
-                      }}
-                      onContextMenu={(e) => openProcessMenu(e, row)}
-                    >
-                      <div className="col-name">
-                        {viewMode === 'tree' && (
-                          <>
-                            {Array.from({ length: Math.min(row.depth, 10) }, (_, g) => (
-                              <span key={g} className="tree-guide" aria-hidden />
-                            ))}
-                            <span
-                              className="tree-twisty"
-                              aria-hidden
-                              onClick={
-                                row.hasChildren && !query.trim()
-                                  ? (e) => {
-                                      e.stopPropagation();
-                                      toggleCollapse(proc.pid);
-                                    }
-                                  : undefined
-                              }
-                            >
-                              {row.hasChildren && (row.expanded ? <ChevronDown /> : <ChevronRight />)}
-                            </span>
-                          </>
-                        )}
-                        <span className="monitor-proc-name ellipsis">
-                          <Highlight text={proc.name} ranges={row.nameRanges} />
-                        </span>
-                        {viewMode === 'tree' && row.hasChildren && !row.expanded && (
-                          <Badge title={t('monitor.tm.children', { n: row.descendantCount })}>+{row.descendantCount}</Badge>
-                        )}
-                      </div>
-
-                      <span className="col-pid monitor-nums muted">{proc.pid}</span>
-                      <span className="col-user muted ellipsis">{proc.user}</span>
-                      <span
-                        className={`col-state monitor-state st-${proc.state}`}
-                        title={t(`monitor.tm.state.${proc.state}` as MessageKey)}
-                      >
-                        {proc.state}
-                      </span>
-                      <span className={`col-cpu monitor-nums level-${cpuLevel}`}>{formatPct(cpuShown)}</span>
-                      <span className="col-mem monitor-nums">{formatBytes(rssShown)}</span>
-
-                      {!viewOnly && proc.pid > 1 && (
-                        <span className="monitor-proc-actions" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            className="icon"
-                            title={t('monitor.tm.terminate')}
-                            aria-label={t('monitor.tm.terminate')}
-                            onClick={() => void runSignal(proc, 'TERM')}
-                          >
-                            <Square />
-                          </button>
-                          {confirmKill ? (
-                            <button
-                              className="icon danger"
-                              title={t('monitor.tm.kill')}
-                              aria-label={t('monitor.tm.kill')}
-                              onClick={() => void runSignal(proc, 'KILL')}
-                            >
-                              <Skull />
-                            </button>
-                          ) : (
-                            // Without the question, a kill under the pointer is held.
-                            <HoldButton
-                              className="icon danger"
-                              label={t('monitor.tm.kill')}
-                              hint={t('monitor.tm.killHold', { name: proc.name })}
-                              danger
-                              data-monitor-kill=""
-                              onConfirm={() => void runSignal(proc, 'KILL', { ask: false })}
-                              onFallback={() => void runSignal(proc, 'KILL', { ask: true })}
-                            >
-                              <Skull />
-                            </HoldButton>
-                          )}
-                        </span>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Several selected: how many, copy them, end them. */}
-          {picked.length > 1 && (
-            <SelectionBar count={picked.length} onClear={sel.clear} className="monitor-tm-selection">
-              <button type="button" className="sm" onClick={() => copyRows(picked)}>
-                {t('monitor.tm.copyRows', { n: picked.length })}
-              </button>
-              {endable.length > 0 &&
-                (['TERM', 'KILL'] as const).map((sig) => {
-                  const label =
-                    sig === 'KILL' ? t('monitor.tm.killN', { n: endable.length }) : t('monitor.tm.terminateN', { n: endable.length });
-                  // Ending several under the pointer is held, unless it asks anyway.
-                  return mustAsk(endable) ? (
-                    <button key={sig} type="button" className="sm danger" onClick={() => void signalMany(endable, sig)}>
-                      {label}
-                    </button>
-                  ) : (
-                    <HoldButton
-                      key={sig}
-                      className="sm danger"
-                      hint={t(sig === 'KILL' ? 'monitor.tm.killHoldN' : 'monitor.tm.terminateHoldN', { n: endable.length })}
-                      danger
-                      data-monitor-end={sig}
-                      onConfirm={() => void signalMany(endable, sig, { ask: false })}
-                      onFallback={() => void signalMany(endable, sig, { ask: true })}
-                    >
-                      {label}
-                    </HoldButton>
-                  );
-                })}
-            </SelectionBar>
           )}
+          <Table<ProcessTreeNode>
+            label={t('monitor.taskManager')}
+            className="monitor-tm-table"
+            items={items}
+            getKey={keyOf}
+            textValue={(n) => n.proc.name}
+            refOf={(n): ObjectRef => ({ kind: 'process', m, pid: n.proc.pid })}
+            columns={columns}
+            sort={sort}
+            onSortChange={onSortChange}
+            childrenOf={tree ? childrenOf : undefined}
+            expanded={tree ? expanded : undefined}
+            onExpandedChange={(_next, key, open) => {
+              if (!searching) setFolded([Number(key)], !open);
+            }}
+            currentKey={currentProc ? String(currentProc.pid) : undefined}
+            onAction={(_key, n) => setCurrent(n.proc.pid)}
+            multiple
+            keepOutside
+            selection={{ value: selection, set: setSelection }}
+            selectionMode={mode}
+            batchActions={batch}
+            // Delete ends the processes it is on, after the question.
+            onDelete={
+              viewOnly
+                ? undefined
+                : ({ items: picked }) =>
+                    void signalMany(
+                      picked.map((n) => n.proc),
+                      'TERM',
+                      { ask: true },
+                    )
+            }
+            rowMenu={rowMenu}
+            blankMenu={blankMenu}
+            loading={!procReply && !!st?.processesLoading}
+            error={!procReply && st?.processesError ? st.processesError : undefined}
+            onRetry={() => void fetchProcesses(m)}
+            empty={procReply ? t('monitor.tm.empty') : undefined}
+            windowed={{ rowHeight: rowH }}
+          />
 
-          {/* Selected process detail footer */}
-          {selectedProc && (
-            <div className="monitor-tm-detail">
+          {/* The process clicked last: its details and its signals. */}
+          {currentProc && selection.selection.length === 0 && (
+            <div className="monitor-tm-detail" data-monitor-detail="">
               <div className="monitor-tm-detail-head">
-                <b className="ellipsis">{selectedProc.name}</b>
-                <span className="muted monitor-nums">{t('monitor.tm.detailPid', { pid: selectedProc.pid, ppid: selectedProc.ppid })}</span>
+                <b className="ellipsis">{currentProc.name}</b>
+                <span className="muted monitor-nums">{t('monitor.tm.detailPid', { pid: currentProc.pid, ppid: currentProc.ppid })}</span>
                 <span className="spacer" />
-                <CopyButton text={selectedProc.command || selectedProc.name} label={t('monitor.tm.copyCommand')} />
-                {!viewOnly && selectedProc.pid > 1 && (
+                <CopyButton text={currentProc.command || currentProc.name} label={t('monitor.tm.copyCommand')} />
+                {!viewOnly && currentProc.pid > 1 && (
                   <>
-                    <button className="sm" onClick={() => void runSignal(selectedProc, 'TERM')}>
+                    <button type="button" className="sm" onClick={() => void runSignal(currentProc, 'TERM')}>
                       {t('monitor.tm.terminate')}
                     </button>
-                    <button className="sm danger" onClick={() => void runSignal(selectedProc, 'KILL')}>
-                      {t('monitor.tm.kill')}
-                    </button>
+                    {mustAsk([currentProc]) ? (
+                      <button type="button" className="sm danger" onClick={() => void runSignal(currentProc, 'KILL')}>
+                        {t('monitor.tm.kill')}
+                      </button>
+                    ) : (
+                      // Without the question, a kill under the pointer is held.
+                      <HoldButton
+                        className="sm danger"
+                        hint={t('monitor.tm.killHold', { name: currentProc.name })}
+                        danger
+                        data-monitor-detail-kill=""
+                        onConfirm={() => void runSignal(currentProc, 'KILL', { ask: false })}
+                        onFallback={() => void runSignal(currentProc, 'KILL', { ask: true })}
+                      >
+                        {t('monitor.tm.kill')}
+                      </HoldButton>
+                    )}
                   </>
                 )}
               </div>
-              <div className="monitor-tm-detail-meta muted">
-                <span>{selectedProc.user}</span>
-                <span>{t(`monitor.tm.state.${selectedProc.state}` as MessageKey)}</span>
-                {selectedProc.elapsed && <span>{t('monitor.tm.detailElapsed', { time: selectedProc.elapsed })}</span>}
-                <span>
-                  {t('monitor.cpu')} {formatPct(selectedProc.cpuPct)}
-                </span>
-                <span>
-                  {t('monitor.memory')} {formatBytes(selectedProc.rssBytes)} ({formatPct(selectedProc.memPct)})
-                </span>
-                {selectedProc.gpuMemBytes ? (
-                  <span>{t('monitor.tm.detailGpuMem', { size: formatBytes(selectedProc.gpuMemBytes) })}</span>
-                ) : null}
-              </div>
+              <Truncate
+                className="monitor-tm-detail-meta muted"
+                text={[
+                  currentProc.user,
+                  t(`monitor.tm.state.${currentProc.state}` as MessageKey),
+                  currentProc.elapsed ? t('monitor.tm.detailElapsed', { time: currentProc.elapsed }) : '',
+                  `${t('monitor.cpu')} ${formatPct(currentProc.cpuPct)}`,
+                  `${t('monitor.memory')} ${formatBytes(currentProc.rssBytes)} (${formatPct(currentProc.memPct)})`,
+                  currentProc.gpuMemBytes ? t('monitor.tm.detailGpuMem', { size: formatBytes(currentProc.gpuMemBytes) }) : '',
+                  currentProc.tty ? t('monitor.tm.tty', { tty: currentProc.tty }) : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              />
               <code className="monitor-tm-detail-cmd" {...selectScope}>
-                {selectedProc.command || selectedProc.name}
+                {currentProc.command || currentProc.name}
               </code>
             </div>
           )}
@@ -916,28 +807,130 @@ export function TaskManagerPanel() {
   );
 }
 
-function SortCol({
-  label,
-  active,
-  dir,
-  className,
-  onClick,
+/** A process's own buttons, under the pointer: terminate, and kill (held
+ * where it does not ask). */
+function ProcActions({
+  proc,
+  confirm,
+  run,
 }: {
-  label: string;
-  active: boolean;
-  dir: SortDir;
-  className: string;
-  onClick?: () => void;
+  proc: ProcessInfo;
+  /** Ending it asks first. */
+  confirm: boolean;
+  run(proc: ProcessInfo, sig: SignalName, opts?: { ask?: boolean }): Promise<void>;
 }) {
-  if (!onClick) return <span className={`monitor-col ${className}`}>{label}</span>;
   return (
-    <button
-      className={`monitor-col sortable ${className} ${active ? 'active' : ''}`}
-      title={t('monitor.tm.sortBy', { field: label })}
-      onClick={onClick}
+    <span className="monitor-proc-actions">
+      <IconButton icon={Square} label={t('monitor.tm.terminate')} tabIndex={-1} onPress={() => void run(proc, 'TERM')} />
+      {confirm ? (
+        <IconButton icon={Skull} label={t('monitor.tm.kill')} danger tabIndex={-1} onPress={() => void run(proc, 'KILL')} />
+      ) : (
+        // Without the question, a kill under the pointer is held.
+        <HoldButton
+          className="monitor-proc-hold"
+          label={t('monitor.tm.kill')}
+          hint={t('monitor.tm.killHold', { name: proc.name })}
+          danger
+          data-monitor-kill=""
+          onConfirm={() => void run(proc, 'KILL', { ask: false })}
+          onFallback={() => void run(proc, 'KILL', { ask: true })}
+        >
+          <Skull aria-hidden />
+        </HoldButton>
+      )}
+    </span>
+  );
+}
+
+/** The machine's load beside its scope: CPU, memory and the busiest GPU;
+ * its hover card says more (cores, load, swap, each GPU, the processes). */
+function MachineSummary({ machine, metrics, processes }: { machine: string; metrics: Metrics; processes: number }) {
+  const gpuPeak = peakGpuPct(metrics.gpus);
+  const level = (pct: number) => `level-${metricLevel(pct)}`;
+  return (
+    <HoverCard
+      label={t('monitor.tm.summaryOf', { machine })}
+      title={machine}
+      content={() => <SummaryCard metrics={metrics} processes={processes} />}
     >
-      <span>{label}</span>
-      {active && <span className="monitor-sort-arrow">{dir === 'asc' ? '▲' : '▼'}</span>}
-    </button>
+      <button type="button" className="monitor-tm-summary" data-monitor-summary="">
+        <span data-metric="cpu" className={level(metrics.cpu.usagePct)}>
+          {t('monitor.cpu')} {formatPct(metrics.cpu.usagePct)}
+        </span>
+        <span data-metric="memory" className={level(metrics.memory.usedPct)}>
+          {t('monitor.memoryShort')} {formatPct(metrics.memory.usedPct)}
+        </span>
+        {gpuPeak !== undefined && (
+          <span data-metric="gpu" className={level(gpuPeak)}>
+            {t('monitor.gpu')} {formatPct(gpuPeak)}
+          </span>
+        )}
+      </button>
+    </HoverCard>
+  );
+}
+
+/** The summary card: each figure with its tone. */
+function SummaryCard({ metrics, processes }: { metrics: Metrics; processes: number }) {
+  const mem = metrics.memory;
+  const tone = (pct: number) => LEVEL_TONE[metricLevel(pct)];
+  const rows: [string, ReactNode][] = [
+    [
+      t('monitor.cpu'),
+      <>
+        <Badge tone={tone(metrics.cpu.usagePct)}>{formatPct(metrics.cpu.usagePct)}</Badge>
+        <span className="muted">
+          {t('monitor.cores', { n: metrics.cpu.cores })} ·{' '}
+          {t('monitor.load', {
+            l1: metrics.cpu.load1.toFixed(2),
+            l5: metrics.cpu.load5.toFixed(2),
+            l15: metrics.cpu.load15.toFixed(2),
+          })}
+        </span>
+      </>,
+    ],
+    [
+      t('monitor.memory'),
+      <>
+        <Badge tone={tone(mem.usedPct)}>{formatPct(mem.usedPct)}</Badge>
+        <span className="muted">
+          {formatBytes(mem.usedBytes)} / {formatBytes(mem.totalBytes)}
+        </span>
+      </>,
+    ],
+    ...(mem.swapTotalBytes > 0
+      ? [
+          [
+            t('monitor.swap'),
+            <span className="muted">
+              {formatBytes(mem.swapUsedBytes)} / {formatBytes(mem.swapTotalBytes)}
+            </span>,
+          ] as [string, ReactNode],
+        ]
+      : []),
+    ...(metrics.gpus ?? []).map((g): [string, ReactNode] => [
+      `${t('monitor.gpu')} ${g.index}`,
+      <>
+        {g.utilPct !== undefined && <Badge tone={tone(g.utilPct)}>{formatPct(g.utilPct)}</Badge>}
+        <span className="muted ellipsis">
+          {g.name}
+          {g.memTotalBytes ? ` · ${t('monitor.gpuVram')} ${formatBytes(g.memUsedBytes ?? 0)} / ${formatBytes(g.memTotalBytes)}` : ''}
+        </span>
+      </>,
+    ]),
+    [t('monitor.tm.processes'), <span className="muted">{t('monitor.tm.procs', { n: processes })}</span>],
+    ...(metrics.uptimeSec
+      ? [[t('monitor.uptimeLabel'), <span className="muted">{formatUptime(metrics.uptimeSec)}</span>] as [string, ReactNode]]
+      : []),
+  ];
+  return (
+    <dl className="monitor-tm-summary-list" data-monitor-summary-card="">
+      {rows.map(([label, value]) => (
+        <div key={label} className="monitor-tm-summary-row">
+          <dt>{label}</dt>
+          <dd>{value}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }

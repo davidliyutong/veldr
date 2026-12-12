@@ -551,7 +551,8 @@ test('read_browser isolated extractor extracts clean content while strictly excl
   }
 });
 
-test('read_browser enforces output byte bounds, timeout, untracked view refusal, Hub-origin refusal, and isolated CDP fallback', async () => {
+test('read_browser enforces output byte bounds, timeout, untracked view refusal, Hub-origin refusal, and isolated CDP fallback', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { extractor, openView, bridge, cdp, host } = makeHarness();
   try {
     // 1. Refuses untracked view
@@ -577,7 +578,9 @@ test('read_browser enforces output byte bounds, timeout, untracked view refusal,
     // 3. Execution timeout
     const wcSlow = openView('bv_slow', 'https://example.com/slow', 'Slow');
     wcSlow.isolatedWorldHandler = () => new Promise(() => {});
-    const slowRes = await extractor.readView('bv_slow', { timeoutMs: 60 });
+    const slowResP = extractor.readView('bv_slow', { timeoutMs: 60 });
+    t.mock.timers.tick(60);
+    const slowRes = await slowResP;
     assert.equal(slowRes.status, 'unavailable');
     assert.equal(slowRes.code, 'timeout');
 
@@ -622,11 +625,14 @@ test('read_browser enforces output byte bounds, timeout, untracked view refusal,
 // 2. Desktop CDP Automation Controller (`debugger.attach('1.3')`, 8 actions, safeWebUrl, detach)
 // ============================================================================
 
-test('CDP controller attaches 1.3 on demand, runs all 8 structured actions, enforces safeWebUrl, and always detaches on completion/error', async () => {
+test('CDP controller attaches 1.3 on demand, runs all 8 structured actions, enforces safeWebUrl, and always detaches on completion/error', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const { cdp, openView, bridge, host } = makeHarness();
   try {
     const wc = openView('bv_auto', 'https://app.example.com/start', 'Start');
     let selectorPollCount = 0;
+    let resolveFirstPoll!: () => void;
+    const firstPollDone = new Promise<void>((r) => (resolveFirstPoll = r));
 
     wc.debugger.handler = (method, params) => {
       if (method === 'Page.enable') return {};
@@ -663,6 +669,7 @@ test('CDP controller attaches 1.3 on demand, runs all 8 structured actions, enfo
         }
         if (expr.includes('return { found:')) {
           selectorPollCount++;
+          if (selectorPollCount === 1) resolveFirstPoll();
           return { result: { value: { found: selectorPollCount >= 2 } } };
         }
       }
@@ -762,7 +769,11 @@ test('CDP controller attaches 1.3 on demand, runs all 8 structured actions, enfo
     assert.equal(wc.debugger.isAttached(), false);
 
     // 8. waitForSelector / wait_for_selector
-    const waitRes = await cdp.act('bv_auto', 'waitForSelector', { selector: '#ready', timeoutMs: 500 });
+    const waitResP = cdp.act('bv_auto', 'waitForSelector', { selector: '#ready', timeoutMs: 500 });
+    await firstPollDone;
+    await new Promise((r) => setImmediate(r));
+    t.mock.timers.tick(10);
+    const waitRes = await waitResP;
     assert.equal(waitRes.status, 'ok');
     assert.equal(waitRes.data?.found, true);
     assert.equal(selectorPollCount, 2);
@@ -806,10 +817,14 @@ test('real user keyboard/pointer input or explicit takeOver immediately aborts i
 
   try {
     const wc = openView('bv_take', 'https://example.com/form', 'Form');
+    let onEvalStarted: (() => void) | undefined;
+    const waitEvalStarted = () => new Promise<void>((r) => (onEvalStarted = r));
     wc.debugger.handler = (method) => {
       if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'f1' } } };
       if (method === 'Page.createIsolatedWorld') return { executionContextId: 11 };
       if (method === 'Runtime.evaluate') {
+        onEvalStarted?.();
+        onEvalStarted = undefined;
         // Never resolves on its own — simulates a long in-flight CDP command.
         return new Promise(() => {});
       }
@@ -817,8 +832,9 @@ test('real user keyboard/pointer input or explicit takeOver immediately aborts i
     };
 
     // Start an in-flight CDP op; debugger attaches immediately.
+    const started1 = waitEvalStarted();
     const inFlight = cdp.act('bv_take', 'wait_for_selector', { selector: '#slow', timeoutMs: 10_000 });
-    await new Promise((r) => setTimeout(r, 15));
+    await started1;
     assert.equal(wc.debugger.isAttached(), true);
 
     // Real user presses a key inside the WebContentsView -> IMMEDIATE takeover!
@@ -861,8 +877,9 @@ test('real user keyboard/pointer input or explicit takeOver immediately aborts i
 
     // Reauthorize again, start another in-flight op, and test explicit `takeOver(viewId)`
     cdp.reauthorize('bv_take');
+    const started2 = waitEvalStarted();
     const inFlight2 = cdp.act('bv_take', 'snapshot', {});
-    await new Promise((r) => setTimeout(r, 15));
+    await started2;
     assert.equal(wc.debugger.isAttached(), true);
     cdp.takeOver('bv_take', 'explicit');
     const aborted2 = await inFlight2;
@@ -872,8 +889,9 @@ test('real user keyboard/pointer input or explicit takeOver immediately aborts i
 
     // Destroying view during in-flight op detaches cleanly and emits view_closed
     cdp.reauthorize('bv_take');
+    const started3 = waitEvalStarted();
     const inFlight3 = cdp.act('bv_take', 'snapshot', {});
-    await new Promise((r) => setTimeout(r, 15));
+    await started3;
     assert.equal(wc.debugger.isAttached(), true);
     host.destroy('main', 'bv_take');
     const aborted3 = await inFlight3;
@@ -910,6 +928,7 @@ test('DesktopBrowserBridge dispatches list/read/act/takeover/reauthorize/cancel 
     };
 
     const responses: DesktopRpcResponse[] = [];
+    const pending = new Map<string, (res: DesktopRpcResponse) => void>();
     const pushedEvents: DesktopRpcEvent[] = [];
     let rpcHandler: ((req: DesktopRpcRequest) => void) | undefined;
 
@@ -923,6 +942,11 @@ test('DesktopBrowserBridge dispatches list/read/act/takeover/reauthorize/cancel 
         },
         sendRpcResponse(res) {
           responses.push(res);
+          const resolve = pending.get(res.id);
+          if (resolve) {
+            pending.delete(res.id);
+            resolve(res);
+          }
         },
         sendRpcEvent(ev) {
           pushedEvents.push(ev);
@@ -931,15 +955,11 @@ test('DesktopBrowserBridge dispatches list/read/act/takeover/reauthorize/cancel 
       'local',
     );
 
-    const invoke = async (id: string, method: string, params: Record<string, unknown> = {}) => {
-      rpcHandler!({ id, method, params });
-      for (let i = 0; i < 50; i++) {
-        const found = responses.find((r) => r.id === id);
-        if (found) return found;
-        await new Promise((r) => setTimeout(r, 5));
-      }
-      throw new Error(`timed out waiting for RPC ${id}`);
-    };
+    const invoke = (id: string, method: string, params: Record<string, unknown> = {}) =>
+      new Promise<DesktopRpcResponse>((resolve) => {
+        pending.set(id, resolve);
+        rpcHandler!({ id, method, params });
+      });
 
     const listRes = await invoke('r1', BROWSER_RPC_METHODS.list);
     assert.equal(listRes.ok, true);
@@ -987,6 +1007,7 @@ test("DesktopBrowserBridge gives each hub the views of its own windows only: ano
   };
   const peer = (hubId: string, local = false): Peer => {
     const responses: DesktopRpcResponse[] = [];
+    const pending = new Map<string, (res: DesktopRpcResponse) => void>();
     const events: DesktopRpcEvent[] = [];
     let handler: ((req: DesktopRpcRequest) => void) | undefined;
     const rpcPeer = {
@@ -994,7 +1015,14 @@ test("DesktopBrowserBridge gives each hub the views of its own windows only: ano
         handler = fn;
         return () => (handler = undefined);
       },
-      sendRpcResponse: (res: DesktopRpcResponse) => void responses.push(res),
+      sendRpcResponse: (res: DesktopRpcResponse) => {
+        responses.push(res);
+        const resolve = pending.get(res.id);
+        if (resolve) {
+          pending.delete(res.id);
+          resolve(res);
+        }
+      },
       sendRpcEvent: (ev: DesktopRpcEvent) => void events.push(ev),
     };
     if (local) bridge.attachLocalHub(rpcPeer, hubId);
@@ -1002,14 +1030,11 @@ test("DesktopBrowserBridge gives each hub the views of its own windows only: ano
     return {
       responses,
       events,
-      async call(id, method, params = {}) {
-        handler!({ id, method, params });
-        for (let i = 0; i < 100; i++) {
-          const found = responses.find((r) => r.id === id);
-          if (found) return found;
-          await new Promise((r) => setTimeout(r, 5));
-        }
-        throw new Error(`timed out waiting for RPC ${id}`);
+      call(id, method, params = {}) {
+        return new Promise<DesktopRpcResponse>((resolve) => {
+          pending.set(id, resolve);
+          handler!({ id, method, params });
+        });
       },
     };
   };
@@ -1113,6 +1138,21 @@ async function remoteHub(caps: string[] = [BROWSER_CONTROL_CAPABILITY]) {
   const hello: Hello = { proto: { min: 1, max: 1 }, api: { min: 1, max: 1 }, caps, build: 'desktop-test' };
   let control: DesktopControlChannel | undefined;
   const events: DesktopRpcEvent[] = [];
+  const stateWaiters = new Set<() => void>();
+  const notify = () => {
+    for (const fn of [...stateWaiters]) fn();
+  };
+  const wait = (ok: () => boolean): Promise<void> => {
+    if (ok()) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const check = () => {
+        if (!ok()) return;
+        stateWaiters.delete(check);
+        resolve();
+      };
+      stateWaiters.add(check);
+    });
+  };
   const [desktopSession, hubSession] = await Promise.all([
     openClientSession(client, { hello, staticKeyPair: clientKeys, serverStaticPubKey: serverKeys.publicKey }),
     acceptServerSession(server, {
@@ -1128,7 +1168,12 @@ async function remoteHub(caps: string[] = [BROWSER_CONTROL_CAPABILITY]) {
             return upgrade((ch) => {
               const adopted = desktopControlOverChannel(ch);
               control = adopted.control;
-              control.onEvent((ev) => events.push(ev));
+              control.onEvent((ev) => {
+                events.push(ev);
+                notify();
+              });
+              control.onDisconnect(() => notify());
+              notify();
               return adopted.handlers;
             });
           });
@@ -1148,20 +1193,27 @@ async function remoteHub(caps: string[] = [BROWSER_CONTROL_CAPABILITY]) {
       });
       control.sendRpc({ id, method, params });
     });
-  return { desktopSession, hubSession, connected: () => Boolean(control?.connected), call, events };
+  return { desktopSession, hubSession, connected: () => Boolean(control?.connected), wait, call, events };
 }
-
-const eventually = async (ok: () => boolean, what: string) => {
-  for (let i = 0; i < 200 && !ok(); i++) await new Promise((r) => setTimeout(r, 5));
-  assert.ok(ok(), what);
-};
 
 test("a remote hub's browser calls reach the app over a real hublink session, for the views of its own windows only", async () => {
   const { bridge, cdp, openView, host } = makeHarness({
     windowHubs: { main: 'hub-a', 'detached:local': 'local', 'detached:b': 'hub-b' },
   });
   const hub = await remoteHub();
-  const links = new RemoteBrowserLinks({ bridge });
+  let resolveLinkClosed!: () => void;
+  const linkClosed = new Promise<void>((r) => (resolveLinkClosed = r));
+  const links = new RemoteBrowserLinks({
+    bridge,
+    open: (session, path, on) =>
+      openHublinkChannelAt(session, path, {
+        ...on,
+        close: (code, reason) => {
+          on.close?.(code, reason);
+          resolveLinkClosed();
+        },
+      }),
+  });
   const result = async (method: string, params: Record<string, unknown> = {}) => {
     const res = await hub.call(method, params);
     assert.equal(res.ok, true);
@@ -1180,7 +1232,7 @@ test("a remote hub's browser calls reach the app over a real hublink session, fo
     // The session is up: the app opens hub-a's control channel on it.
     assert.equal(hub.connected(), false);
     links.connect('hub-a', hub.desktopSession);
-    await eventually(() => hub.connected(), 'the hub has the app as its desktop');
+    await hub.wait(() => hub.connected());
     assert.equal(links.has('hub-a'), true);
 
     // list_browser: hub-a's views only.
@@ -1215,7 +1267,7 @@ test("a remote hub's browser calls reach the app over a real hublink session, fo
     // its next action is refused; another hub's takeover is not its to hear.
     cdp.takeOver('bv_b', 'user_input');
     cdp.takeOver('bv_a', 'user_input');
-    await eventually(() => hub.events.length > 0, 'the takeover reaches the hub');
+    await hub.wait(() => hub.events.length > 0);
     assert.deepEqual(
       hub.events.map((e) => [e.event, e.data.kind, e.data.viewId, e.data.reason]),
       [[BROWSER_TAKEOVER_EVENT, 'user_takeover', 'bv_a', 'user_input']],
@@ -1227,7 +1279,9 @@ test("a remote hub's browser calls reach the app over a real hublink session, fo
 
     // The session goes: the channel closes on both sides.
     hub.hubSession.close('bye');
-    await eventually(() => !hub.connected() && !links.has('hub-a'), 'the channel closes with its session');
+    await Promise.all([hub.wait(() => !hub.connected()), linkClosed]);
+    assert.equal(hub.connected(), false);
+    assert.equal(links.has('hub-a'), false);
   } finally {
     links.dispose();
     hub.desktopSession.close('done');
@@ -1253,19 +1307,28 @@ test('a hub without the capability gets no channel; one that refuses it gets it 
   earlier.hubSession.close('done');
   const { desktopSession, hubSession } = await remoteHub();
   let opened = 0;
+  let resolveRefused!: () => void;
+  const refusedClosed = new Promise<void>((r) => (resolveRefused = r));
   const links = new RemoteBrowserLinks({
     bridge,
     // A hub that refuses the channel (as it does a user below operate).
     open: (session: HublinkSession, _path, on) => {
       opened++;
-      return openHublinkChannelAt(session, '/api/p/collab/none', on);
+      return openHublinkChannelAt(session, '/api/p/collab/none', {
+        ...on,
+        close: (code, reason) => {
+          on.close?.(code, reason);
+          resolveRefused();
+        },
+      });
     },
   });
   try {
     links.connect('hub-a', desktopSession);
     assert.equal(links.has('hub-a'), true);
-    await eventually(() => !links.has('hub-a'), 'refused and detached');
-    await new Promise((r) => setTimeout(r, 20));
+    await refusedClosed;
+    assert.equal(links.has('hub-a'), false, 'refused and detached');
+    await new Promise((r) => setImmediate(r));
     assert.equal(opened, 1, 'not retried within the session');
   } finally {
     links.dispose();
@@ -1386,6 +1449,7 @@ test('DesktopBrowserBridge attachLocalHub and attachHublinkPeer delegate class-i
     handler?: (req: DesktopRpcRequest) => void;
     readonly responses: DesktopRpcResponse[] = [];
     readonly events: DesktopRpcEvent[] = [];
+    private waiters: Array<(res: DesktopRpcResponse) => void> = [];
     onRpc(fn: (req: DesktopRpcRequest) => void): () => void {
       this.handler = fn;
       return () => {
@@ -1394,9 +1458,15 @@ test('DesktopBrowserBridge attachLocalHub and attachHublinkPeer delegate class-i
     }
     sendRpcResponse(res: DesktopRpcResponse): void {
       this.responses.push(res);
+      const next = this.waiters.shift();
+      next?.(res);
     }
     sendRpcEvent(ev: DesktopRpcEvent): void {
       this.events.push(ev);
+    }
+    waitResponse(): Promise<DesktopRpcResponse> {
+      if (this.responses.length > 0) return Promise.resolve(this.responses[0]!);
+      return new Promise<DesktopRpcResponse>((resolve) => this.waiters.push(resolve));
     }
   }
 
@@ -1407,11 +1477,11 @@ test('DesktopBrowserBridge attachLocalHub and attachHublinkPeer delegate class-i
     const detachLocal = bridge.attachLocalHub(localPeer, 'local');
     const detachRemote = bridge.attachHublinkPeer(remotePeer, 'hub-b');
 
+    const localResP = localPeer.waitResponse();
+    const remoteResP = remotePeer.waitResponse();
     localPeer.handler!({ id: 'cls-local-1', method: BROWSER_RPC_METHODS.list, params: {} });
     remotePeer.handler!({ id: 'cls-remote-1', method: BROWSER_RPC_METHODS.list, params: {} });
-    for (let i = 0; i < 40 && (localPeer.responses.length === 0 || remotePeer.responses.length === 0); i++) {
-      await new Promise((r) => setTimeout(r, 5));
-    }
+    await Promise.all([localResP, remoteResP]);
     assert.equal(localPeer.responses[0]?.id, 'cls-local-1');
     assert.equal(localPeer.responses[0]?.ok, true);
     assert.equal(remotePeer.responses[0]?.id, 'cls-remote-1');

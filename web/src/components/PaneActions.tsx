@@ -1,133 +1,134 @@
-import { Columns2, CornerDownLeft, Ellipsis, FileDiff, GitGraph, Maximize2, Minimize2, PanelRight, RotateCw, Rows2, X } from 'lucide-react';
+import { Columns2, CornerDownLeft, Maximize2, Minimize2, PanelRight, Rows2, X } from 'lucide-react';
 import { dockCurrentTab, isDetachedWindow } from '../detachedWindow';
 import { useStore } from '../state/store';
-import { terms } from '../state/terms';
 import * as L from '../term/layout';
 import { actions } from '../actions';
-import { withKey } from '../keymap';
-import { PaneGuiButton } from '../gui/GuiMenus';
-import { openMenu } from '../contextMenu';
 import { paneMenu } from '../menus';
-import { CodeIcon } from './icons';
 import { t } from '../i18n';
-import { usePluginOn } from '../plugins/registry';
 import { moveToSidebar, panelOfView } from '../panelPanes';
+import { ActionBar, IconButton, type ActionBarItem } from '../ui';
 
-/** A pane's commands: a terminal's program windows and its folder in VS Code
- * (folder, changes, Git Graph), reloading VS Code, then split, zoom, the
- * pane's menu and close. A header too narrow for them all hides the less
- * important ones (styles/workspace.css) and shows the menu's button, which has them;
- * close always stays. View-only pages get the program windows only. A press
- * leaves the keyboard where it is. */
-export function PaneActions({ m, pane, leaf, zoomed }: { m: string; pane: string; leaf: L.Leaf; zoomed?: boolean }) {
+/** How long a pane's own buttons stay as its header narrows, against the
+ * content actions before them (a plugin's, 0 unless it says): Return to
+ * the Main Window and Move to Sidebar longest, then Maximize, then the
+ * splits. Folded, the pane's menu ("⋯") has them all already. */
+const PRIORITY = { split: 20, zoom: 30, place: 40 };
+
+/** A pane's header's buttons, one line that never wraps (the kit's
+ * ActionBar): the content actions (a terminal's plugins' buttons, each with
+ * its priority), then the pane's own (back to the main window, Move to
+ * Sidebar, split, maximize), its menu ("⋯", with every command of the pane
+ * and what folded) and Close, which always stays. What does not fit folds
+ * into the menu, the lowest priority first. The header is the Tab stop
+ * (PaneHeader): the buttons take tabIndex -1, and a press leaves the
+ * keyboard where it is. */
+export function PaneActions({
+  m,
+  pane,
+  leaf,
+  zoomed,
+  content = [],
+}: {
+  m: string;
+  pane: string;
+  leaf: L.Leaf;
+  zoomed?: boolean;
+  /** The content's actions, before the pane's own. */
+  content?: readonly ActionBarItem[];
+}) {
   const viewOnly = useStore((s) => s.viewOnly);
-  const code = usePluginOn('vscode');
-  const terminal = L.isTerminalLeaf(leaf);
-  const detached = isDetachedWindow();
+  const items: ActionBarItem[] = [...content, ...paneOwnActions(m, pane, leaf, { zoomed, viewOnly })];
   return (
-    <span className="pane-actions" onMouseDown={(e) => (e.target as HTMLElement).closest('button') && e.preventDefault()}>
-      {detached && (
-        <button title={t('window.returnToMain')} aria-label={t('window.returnToMain')} onClick={() => dockCurrentTab()}>
-          <CornerDownLeft />
-        </button>
-      )}
-      {terminal && <PaneGuiButton m={m} terminal={pane} />}
-      {!viewOnly && (
-        <>
-          {terminal && code && (
-            <>
-              <button
-                className="code"
-                title={withKey(t('command.code.open'), 'code.open')}
-                aria-label={t('command.code.open')}
-                onClick={() => void actions.openCode(m, terms.directory(m, pane))}
-              >
-                <CodeIcon />
-              </button>
-              <button
-                className="code"
-                title={withKey(t('command.code.diff'), 'code.diff')}
-                aria-label={t('command.code.diff')}
-                onClick={() => void actions.openDiff(m, terms.directory(m, pane), pane)}
-              >
-                <FileDiff />
-              </button>
-              <button
-                className="code"
-                title={withKey(t('command.code.gitGraph'), 'code.gitGraph')}
-                aria-label={t('command.code.gitGraph')}
-                onClick={() => void actions.openGitGraph(m, terms.directory(m, pane), pane)}
-              >
-                <GitGraph />
-              </button>
-              <span className="sep code" />
-            </>
-          )}
-          {L.isCodeLeaf(leaf) && code && (
-            <button
-              className="code"
-              title={t('code.reload')}
-              aria-label={t('code.reload')}
-              onClick={() => actions.reloadCode(m, leaf.code.id)}
-            >
-              <RotateCw />
-            </button>
-          )}
-          {L.isPluginLeaf(leaf) && panelOfView(leaf.view) && (
-            <button
-              className="split"
-              title={t('plugins.moveToSidebar')}
-              aria-label={t('plugins.moveToSidebar')}
-              onClick={() => void moveToSidebar(m, pane, leaf.view)}
-            >
-              <PanelRight />
-            </button>
-          )}
-          <button
-            className="split"
-            title={withKey(t('command.pane.splitRight'), 'pane.splitRight')}
-            aria-label={t('command.pane.splitRight')}
-            onClick={() => void actions.split(m, pane, 'right')}
-          >
-            <Columns2 />
-          </button>
-          <button
-            className="split"
-            title={withKey(t('command.pane.splitDown'), 'pane.splitDown')}
-            aria-label={t('command.pane.splitDown')}
-            onClick={() => void actions.split(m, pane, 'down')}
-          >
-            <Rows2 />
-          </button>
-          <button
-            className="zoom"
-            title={withKey(t(zoomed ? 'menu.restorePane' : 'command.pane.zoom'), 'pane.zoom')}
-            aria-label={t(zoomed ? 'menu.restorePane' : 'command.pane.zoom')}
-            onClick={() => actions.zoom(m, pane)}
-          >
-            {zoomed ? <Minimize2 /> : <Maximize2 />}
-          </button>
-          <button
-            className="more"
-            title={t('pane.more')}
-            aria-label={t('pane.more')}
-            onClick={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              openMenu({ clientX: r.left, clientY: r.bottom, preventDefault: () => {}, stopPropagation: () => {} }, paneMenu(m, pane));
-            }}
-          >
-            <Ellipsis />
-          </button>
-          <button
-            className="danger"
-            title={withKey(t('command.pane.close'), 'pane.close')}
-            aria-label={t('command.pane.close')}
-            onClick={() => void actions.closePane(m, pane)}
-          >
-            <X />
-          </button>
-        </>
-      )}
-    </span>
+    <ActionBar
+      className="pane-actions"
+      label={t('pane.actions')}
+      items={items}
+      roving={false}
+      more={viewOnly ? undefined : () => paneMenu(m, pane)}
+      moreLabel={t('pane.more')}
+      end={
+        viewOnly ? undefined : (
+          <IconButton
+            icon={X}
+            label={t('command.pane.close')}
+            command="pane.close"
+            danger
+            tabIndex={-1}
+            data-pane-close=""
+            onPress={() => void actions.closePane(m, pane)}
+          />
+        )
+      }
+    />
   );
+}
+
+/** A pane's own items of its header's toolbar, after its content's: back to
+ * the main window (a detached window's), Move to Sidebar (a panel's pane,
+ * unless the header has its own button for it: `placed`), the splits and
+ * Maximize (Restore while maximized). A panel shown as a pane gives them to
+ * its panel's header, which is the pane's (plugins/panelHeader.tsx). */
+export function paneOwnActions(
+  m: string,
+  pane: string,
+  leaf: L.Leaf,
+  o: { zoomed?: boolean; viewOnly: boolean; placed?: boolean },
+): ActionBarItem[] {
+  const { zoomed, viewOnly } = o;
+  const detached = isDetachedWindow();
+  const items: ActionBarItem[] = [];
+  if (detached) {
+    items.push({
+      id: 'pane.returnToMain',
+      label: t('window.returnToMain'),
+      icon: CornerDownLeft,
+      priority: PRIORITY.place,
+      inMenu: !viewOnly,
+      onPress: () => dockCurrentTab(),
+    });
+  }
+  if (!viewOnly) {
+    const panel = L.isPluginLeaf(leaf) && !o.placed ? panelOfView(leaf.view) : undefined;
+    if (panel && L.isPluginLeaf(leaf)) {
+      const view = leaf.view;
+      items.push({
+        id: 'pane.moveToSidebar',
+        label: t('plugins.moveToSidebar'),
+        icon: PanelRight,
+        priority: PRIORITY.place,
+        inMenu: true,
+        onPress: () => void moveToSidebar(m, pane, view),
+      });
+    }
+    items.push(
+      {
+        id: 'pane.splitRight',
+        label: t('command.pane.splitRight'),
+        icon: Columns2,
+        command: 'pane.splitRight',
+        priority: PRIORITY.split,
+        inMenu: true,
+        onPress: () => void actions.split(m, pane, 'right'),
+      },
+      {
+        id: 'pane.splitDown',
+        label: t('command.pane.splitDown'),
+        icon: Rows2,
+        command: 'pane.splitDown',
+        priority: PRIORITY.split,
+        inMenu: true,
+        onPress: () => void actions.split(m, pane, 'down'),
+      },
+      {
+        id: 'pane.zoom',
+        label: t(zoomed ? 'menu.restorePane' : 'command.pane.zoom'),
+        icon: zoomed ? Minimize2 : Maximize2,
+        command: 'pane.zoom',
+        priority: PRIORITY.zoom,
+        inMenu: true,
+        onPress: () => actions.zoom(m, pane),
+      },
+    );
+  }
+  return items;
 }

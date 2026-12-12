@@ -8,7 +8,8 @@ import { KeyRound, Trash2 } from 'lucide-react';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { answer, errorText, request } from '../../lib/api';
-import { Badge, EmptyState, List, ListRow, LoadingState } from '../../ui';
+import { Badge, EmptyState, IconButton, List, ListRow, LoadingState } from '../../ui';
+import { SettingItem } from './SettingItem';
 
 interface KnownHost {
   id: string;
@@ -54,54 +55,47 @@ export function KnownHosts({ viewOnly }: { viewOnly: boolean }) {
   };
 
   return (
-    <div className="setting known-hosts" data-row="known-hosts">
-      <div className="setting-head">
-        <span className="setting-title">{t('settings.knownHosts.title')}</span>
-      </div>
-      <div className="setting-desc">{t('settings.knownHosts.desc', { file: data?.file || '' })}</div>
-      {error ? (
-        <div className="error small" role="alert">
-          {error}
-        </div>
-      ) : !data ? (
-        <LoadingState />
-      ) : data.hosts.length === 0 ? (
-        <EmptyState>{t('settings.knownHosts.none')}</EmptyState>
-      ) : (
-        <List flush label={t('settings.knownHosts.title')}>
-          {data.hosts.map((h) => (
-            <ListRow
-              key={h.id}
-              data-known-host={h.id}
-              icon={<KeyRound />}
-              title={h.hashed ? t('settings.knownHosts.hashed') : h.hosts.join(', ')}
-              meta={
-                <>
-                  {h.marker && (
-                    <Badge tone="warning">{h.marker === 'revoked' ? t('settings.knownHosts.revoked') : t('settings.knownHosts.ca')}</Badge>
-                  )}
-                  <span className="known-hosts-fp">
-                    {h.keyType} {h.fingerprint}
-                  </span>
-                </>
-              }
-              actions={
-                !viewOnly && (
-                  <button
-                    type="button"
-                    className="icon sm"
-                    title={t('settings.knownHosts.remove')}
-                    aria-label={t('settings.knownHosts.remove')}
-                    onClick={() => void remove(h)}
-                  >
-                    <Trash2 />
-                  </button>
-                )
-              }
-            />
-          ))}
-        </List>
-      )}
-    </div>
+    <SettingItem
+      data-row="known-hosts"
+      title={t('settings.knownHosts.title')}
+      description={t('settings.knownHosts.desc', { file: data?.file || '' })}
+      wide={
+        error ? (
+          <div className="error small" role="alert">
+            {error}
+          </div>
+        ) : !data ? (
+          <LoadingState />
+        ) : data.hosts.length === 0 ? (
+          <EmptyState>{t('settings.knownHosts.none')}</EmptyState>
+        ) : (
+          <List flush label={t('settings.knownHosts.title')}>
+            {data.hosts.map((h) => (
+              <ListRow
+                key={h.id}
+                data-known-host={h.id}
+                icon={<KeyRound />}
+                title={h.hashed ? t('settings.knownHosts.hashed') : h.hosts.join(', ')}
+                meta={
+                  <>
+                    {h.marker && (
+                      <Badge tone="warning">
+                        {h.marker === 'revoked' ? t('settings.knownHosts.revoked') : t('settings.knownHosts.ca')}
+                      </Badge>
+                    )}
+                    <span className="known-hosts-fp">
+                      {h.keyType} {h.fingerprint}
+                    </span>
+                  </>
+                }
+                actions={
+                  !viewOnly && <IconButton icon={Trash2} label={t('settings.knownHosts.remove')} danger onPress={() => void remove(h)} />
+                }
+              />
+            ))}
+          </List>
+        )
+      }
+    />
   );
 }

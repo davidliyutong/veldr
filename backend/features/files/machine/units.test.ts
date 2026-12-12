@@ -1,11 +1,11 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { within } from '#machine/guard.ts';
 import { tempHome } from '#machine/testing.ts';
 import { revealCommand, systemProgram } from './reveal.ts';
 import { escapePath, mountTop, mountTrash, trashFreedesktop, trashMac } from './trash.ts';
 import { copyFile, copyTree, removeTree } from './tree.ts';
-import { within } from './guard.ts';
 
 const h = tempHome();
 afterAll(() => h.remove());

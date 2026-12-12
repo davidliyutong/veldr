@@ -4,7 +4,7 @@ import { Fail } from '#kernel/fail.ts';
 import { hubWorker } from '#shared/lib/hub-worker.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { StateWorker } from '#shared/lib/state-worker.ts';
-import type { whiteboardOperations } from '#hosts/common/hub-state-worker.ts';
+import type { WhiteboardWorkerData, whiteboardOperations } from './store-ops.ts';
 import { MemoryWhiteboardStore } from './store.ts';
 import type {
   BindWorkspacesResult,
@@ -44,7 +44,7 @@ export class WorkerWhiteboardStore implements WhiteboardPersistence {
     this.log = log;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_WORKER_TIMEOUT_MS;
     if (opts.worker) this.worker = opts.worker;
-    else if (file) this.worker = new StateWorker(() => hubWorker({ kind: 'whiteboard', path: file }), log);
+    else if (file) this.worker = new StateWorker(() => hubWorker<WhiteboardWorkerData>({ kind: 'whiteboard', path: file }), log);
     else this.fallback = new MemoryWhiteboardStore();
   }
 

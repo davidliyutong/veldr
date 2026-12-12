@@ -47,6 +47,9 @@ export interface PurposeView {
   value: string;
   allowDefault: boolean;
   allowLast: boolean;
+  /** Its backup's setting and value, when it takes one ('' is none): what
+   * its feature runs on when its own choice cannot be used or fails. */
+  fallback?: { key: string; value: string };
 }
 
 export interface Addable {

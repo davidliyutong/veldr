@@ -2,11 +2,12 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { extended } from '#shared/testdata/extended.ts';
 import { mask, maskOutput, runWithEnv, withHub } from './run.ts';
 import { survivors } from './testdata/procs.ts';
 
 describe('run_with_env', () => {
-  test('output, timeouts, exit statuses and directories', async () => {
+  test('output, exit statuses and directories', async () => {
     const r = { maxOutput: 100 };
     let ran = await runWithEnv('yes abcdefghij | head -c 5000', {}, '', 0, { limits: r });
     expect(ran.failed).toBe(false);
@@ -14,15 +15,6 @@ describe('run_with_env', () => {
     // A value cut by the limit is still masked.
     ran = await runWithEnv(`printf '%080d' 0; printf %s "$V"`, { V: 's'.repeat(60) }, '', 0, { limits: r });
     expect(ran.out).not.toContain('ssssssssss');
-
-    const start = Date.now();
-    ran = await runWithEnv('sleep 30 & sleep 30', {}, '', 3_600_000, { limits: { maxTimeoutMs: 300 } });
-    expect(ran.failed).toBe(true);
-    expect(ran.out).toContain('timed out after 300ms');
-    expect(Date.now() - start).toBeLessThan(10_000);
-    ran = await runWithEnv('sleep 30', {}, '', 0, { limits: { defaultTimeoutMs: 200 } });
-    expect(ran.failed).toBe(true);
-    expect(ran.out).toContain('timed out after 200ms');
 
     const dir = realpathSync(mkdtempSync(join(tmpdir(), 'run-')));
     try {
@@ -40,6 +32,17 @@ describe('run_with_env', () => {
     // Standard error goes where the output goes, in order.
     ran = await runWithEnv('echo one; echo two >&2; echo three', {}, '', 0);
     expect(ran.out).toBe('exit status: 0\none\ntwo\nthree\n');
+  });
+
+  extended('timeouts kill commands exceeding default or max limit', async () => {
+    const start = Date.now();
+    let ran = await runWithEnv('sleep 30 & sleep 30', {}, '', 3_600_000, { limits: { maxTimeoutMs: 300 } });
+    expect(ran.failed).toBe(true);
+    expect(ran.out).toContain('timed out after 300ms');
+    expect(Date.now() - start).toBeLessThan(10_000);
+    ran = await runWithEnv('sleep 30', {}, '', 0, { limits: { defaultTimeoutMs: 200 } });
+    expect(ran.failed).toBe(true);
+    expect(ran.out).toContain('timed out after 200ms');
   });
 
   // The hub's timeouts, in
@@ -89,7 +92,7 @@ describe('run_with_env', () => {
   // background, with the values in their environment, do not outlive the
   // call: the process group is killed when the command returns, also while
   // they hold the output's pipe.
-  test('programs left in the background are killed with the call', async () => {
+  extended('programs left in the background are killed with the call', async () => {
     for (const command of ['sleep 30 >/dev/null 2>&1 & echo $!', 'sleep 30 & echo $!']) {
       const ran = await runWithEnv(command, { V: 'secret' }, '', 0, { waitDelayMs: 200 });
       expect(ran.failed).toBe(false);
@@ -102,7 +105,7 @@ describe('run_with_env', () => {
     }
   });
 
-  test('a cancelled command is killed', async () => {
+  extended('a cancelled command is killed', async () => {
     const ac = new AbortController();
     setTimeout(() => ac.abort(), 200);
     const ran = await runWithEnv('sleep 30', {}, '', 0, { signal: ac.signal });

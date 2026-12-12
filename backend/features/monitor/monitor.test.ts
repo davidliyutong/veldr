@@ -144,6 +144,7 @@ test('caches and coalesces metrics/processes, invalidates processes on signal, a
   let holdMetrics = false;
   let releaseMetrics!: () => void;
   let metricsStreamClosed = false;
+  let holdProcs: { promise: Promise<void>; resolve: () => void } | undefined;
 
   const makeMetrics = (n: number) => ({
     hostname: 'box',
@@ -182,7 +183,7 @@ test('caches and coalesces metrics/processes, invalidates processes on signal, a
         await writeLine(conn.stream, { ok: true, plugin: makeMetrics(n) } satisfies Reply);
       } else if (h.action === 'processes') {
         const n = ++procCalls;
-        await Bun.sleep(10);
+        if (holdProcs) await holdProcs.promise;
         await writeLine(conn.stream, { ok: true, plugin: makeProcs(n) } satisfies Reply);
       } else if (h.action === 'signal') {
         await writeLine(conn.stream, {
@@ -212,10 +213,14 @@ test('caches and coalesces metrics/processes, invalidates processes on signal, a
   await waitFor('x ready', () => machines.get('x')!.ready);
 
   // Concurrent /processes calls coalesce into a single machine request, then serve cached within TTL.
-  const [p1, p2] = await Promise.all([
-    tc.request('GET', '/api/m/x/p/monitor/processes'),
-    tc.request('GET', '/api/m/x/p/monitor/processes'),
-  ]);
+  holdProcs = Promise.withResolvers<void>();
+  const p1Req = tc.request('GET', '/api/m/x/p/monitor/processes');
+  const p2Req = tc.request('GET', '/api/m/x/p/monitor/processes');
+  await waitFor('processes call in flight', () => procCalls === 1);
+  await new Promise((r) => setTimeout(r, 0));
+  holdProcs.resolve();
+  holdProcs = undefined;
+  const [p1, p2] = await Promise.all([p1Req, p2Req]);
   expect([(await p1.json()) as { total: number }, (await p2.json()) as { total: number }]).toEqual([
     expect.objectContaining({ total: 1 }),
     expect.objectContaining({ total: 1 }),

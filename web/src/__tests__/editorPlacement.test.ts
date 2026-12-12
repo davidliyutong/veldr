@@ -16,10 +16,8 @@ import { FakeHub, settle } from './fakeTerms';
 import { openEditor, openToSide } from '../plugins/files/ops';
 import { openDiff } from '../plugins/git/ops';
 import { actions } from '../actions';
-import { allPlugins, definePlugins } from '../plugins/registry';
+import { definePlugins } from '../plugins/registry';
 import { filesPlugin } from '../plugins/files';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let hub: FakeHub;
 const layout = () => hub.model.layout('a')!;
@@ -73,7 +71,6 @@ describe('opening files', () => {
   });
 
   it("opens what a terminal's command asks for in editors to keep, in that terminal's workspace", async () => {
-    const saved = [...allPlugins()];
     definePlugins([filesPlugin]);
     hub.model.mutate('a', (l) => L.openTerminal(L.createWorkspace(l, 'w2', 'two', '/srv'), 's2', 'w2'));
     hub.model.mutate('a', (l) => L.selectWorkspace(l, 'w1'));
@@ -93,7 +90,6 @@ describe('opening files', () => {
     await settle();
     expect(L.pluginViews(layout().workspaces[1], 'files', 'editor')).toHaveLength(2);
     off();
-    definePlugins(saved);
   });
 
   it('opens to the side split beside the focused pane', async () => {

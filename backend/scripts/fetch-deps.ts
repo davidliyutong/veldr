@@ -16,7 +16,6 @@ import {
   chmodSync,
   closeSync,
   copyFileSync,
-  createReadStream,
   existsSync,
   linkSync,
   lstatSync,
@@ -35,6 +34,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { gzipSync } from 'node:zlib';
 import { detectHostAiRuntimePlatform } from '../shared/ai-runtime/manifest.ts';
+import { sha256File } from '../shared/host/checksum.ts';
 import { SLUG } from '../shared/lib/brand.ts';
 import {
   ALL_SUBMODULES,
@@ -60,14 +60,8 @@ type CoreSubmoduleKind = (typeof CORE_SUBMODULES)[number];
 
 const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
-/** Streams a file from disk into SHA-256 without buffering large archives in RAM. */
-export async function sha256File(path: string): Promise<string> {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(path)) {
-    hash.update(chunk as Buffer);
-  }
-  return hash.digest('hex');
-}
+/** Streams a regular file from disk into SHA-256 without buffering large archives in RAM. */
+export { sha256File };
 
 function writeAtomic(path: string, data: Uint8Array, mode = 0o644): void {
   mkdirSync(dirname(path), { recursive: true });
@@ -235,30 +229,42 @@ export function assertSafeArchiveEntry(rawPath: string, archiveName: string): vo
   }
 }
 
+/** Windows' own bsdtar (System32, Windows 10 1803 and later), which reads
+ * tar.gz and zip and takes drive-letter paths. A tar found earlier in PATH,
+ * such as Git's GNU tar, reads `C:\…` as a remote host `C:`. */
+const windowsTar = () => join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'tar.exe');
+
 function execCapture(cmd: string, args: string[]): string {
   return execFileSync(cmd, args, { encoding: 'utf8', maxBuffer: 32 << 20, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 
 function listArchiveEntries(archivePath: string): string[] {
+  if (process.platform === 'win32') {
+    return execCapture(windowsTar(), ['-tf', archivePath]).split(/\r?\n/).filter(Boolean);
+  }
   if (archivePath.endsWith('.zip')) {
     try {
-      return execCapture('unzip', ['-Z1', archivePath]).split('\n').filter(Boolean);
+      return execCapture('unzip', ['-Z1', archivePath]).split(/\r?\n/).filter(Boolean);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     }
     try {
-      return execCapture('tar', ['-tf', archivePath]).split('\n').filter(Boolean);
+      return execCapture('tar', ['-tf', archivePath]).split(/\r?\n/).filter(Boolean);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
     }
     return execCapture('python3', ['-c', 'import sys, zipfile; print("\\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))', archivePath])
-      .split('\n')
+      .split(/\r?\n/)
       .filter(Boolean);
   }
-  return execCapture('tar', ['-tzf', archivePath]).split('\n').filter(Boolean);
+  return execCapture('tar', ['-tzf', archivePath]).split(/\r?\n/).filter(Boolean);
 }
 
 function unpackArchiveToDir(archivePath: string, destDir: string): void {
+  if (process.platform === 'win32') {
+    execFileSync(windowsTar(), ['-xf', archivePath, '-C', destDir], { stdio: ['ignore', 'pipe', 'pipe'] });
+    return;
+  }
   if (archivePath.endsWith('.zip')) {
     try {
       execFileSync('unzip', ['-qo', archivePath, '-d', destDir], { stdio: ['ignore', 'pipe', 'pipe'] });

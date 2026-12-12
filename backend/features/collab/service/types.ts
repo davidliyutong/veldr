@@ -1,5 +1,6 @@
 // Shared types, context interface, and validation helpers for CollabService submodules.
 import type { McpLinks } from './mcplink.ts';
+import { sleep } from '#shared/lib/wait.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { Client } from '#kernel/http/env.ts';
 import type { ManagedConfigRepo } from '../managedConfig.ts';
@@ -198,18 +199,8 @@ export function clampWaitMs(timeoutSec: number | undefined, defaultSec: number, 
   return Math.round(bounded * 1000);
 }
 
-export function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.reject(new Fail('collab_mcp_disabled', 403, 'cancelled'));
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(t);
-      reject(new Fail('collab_mcp_disabled', 403, 'cancelled'));
-    };
-    const t = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve();
-    }, ms);
-    t.unref?.();
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
+export async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (!(await sleep(ms, signal, { unref: true }))) {
+    throw new Fail('collab_mcp_disabled', 403, 'cancelled');
+  }
 }

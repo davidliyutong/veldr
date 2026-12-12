@@ -1,5 +1,5 @@
 // Matching a query against a label, as the command palette, the pickers
-// (components/Picker.tsx) and filtered trees do: how well it matches and
+// (ui/options.ts) and filtered trees do: how well it matches and
 // which characters matched, to highlight them (components/Highlight.tsx).
 
 /** A range of matched characters, [start, end). */

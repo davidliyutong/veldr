@@ -51,14 +51,18 @@
   align-items: center;
   flex: none;
 }
-/* The bar's buttons: a bar high and wide, the icon at its middle. */
-.m-bar-button.icon {
+/* The bar's buttons (the kit's IconButton): a bar high and wide, the
+   icon the kit's full size at its middle, in the text's color unless on;
+   a press is the hover grey. */
+.m-bar-row .ui-icon-button[data-size] {
+  --ui-icon-button-size: var(--touch-bar);
+  --ui-icon-button-icon: var(--ic);
   position: relative;
-  min-width: var(--touch-bar);
-  height: var(--touch-bar);
+}
+.m-bar-row .ui-icon-button:not([aria-pressed='true']) {
   color: var(--fg);
 }
-.m-bar-button.icon:active {
+.m-bar-row .ui-icon-button:active {
   background: var(--bg-2);
 }
 /* A mark on a bar's button: something to see behind it (the agent's

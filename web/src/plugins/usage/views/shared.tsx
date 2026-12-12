@@ -20,8 +20,26 @@ import {
   type UsageSnapshot,
   type UsageWindow,
 } from '../model';
-import { ProviderLogo } from '../logos';
-import { Segmented, StatusBadge, type Status } from '../../../ui';
+import { ProviderLogo } from '../../../components/AgentIcon';
+import { ActionBar, List, Segmented, StatusBadge, Tooltip, Truncate, type ActionBarItem, type Status } from '../../../ui';
+
+const NONE: readonly never[] = [];
+
+/** What a first load shows before the numbers come: the kit's placeholder
+ * rows, not a spinner, holding the place of what comes (52, loading). */
+export function Placeholders({ label }: { label: string }) {
+  return (
+    <List<never>
+      className="usage-placeholders"
+      label={label}
+      items={NONE}
+      loading
+      getKey={() => ''}
+      textValue={() => ''}
+      renderRow={() => null}
+    />
+  );
+}
 
 export const clampShown = (used: number, remaining: boolean) =>
   Math.min(100, Math.max(0, Number.isFinite(used) ? (remaining ? 100 - used : used) : 0));
@@ -108,7 +126,11 @@ export function Bar({ w, remaining, small, label }: { w: UsageWindow; remaining:
     >
       <div className="usage-bar-fill" style={{ width: `${shown}%` }} />
       {!small && <div className="usage-bar-ticks" />}
-      {pace !== undefined && !small && <div className="usage-pace" title={t('usage.paceMarker')} style={{ left: `${pace}%` }} />}
+      {pace !== undefined && !small && (
+        <Tooltip content={t('usage.paceMarker')}>
+          <div className="usage-pace" style={{ left: `${pace}%` }} />
+        </Tooltip>
+      )}
     </div>
   );
 }
@@ -134,6 +156,23 @@ export function MetricSwitch() {
       onChange={(m) => setView({ metric: m })}
       options={(['spend', 'tokens'] as const).map((m) => ({ value: m, label: t(`usage.metric.${m}`) }))}
     />
+  );
+}
+
+/** A spend card's head, one line however narrow the panel: its title, cut
+ * first, then the spend / tokens switch and the card's other switches
+ * (more), which fold into "⋯" (the kit's ActionBar), the card's own last. */
+export function SpendHead({ title, more = [] }: { title: string; more?: ActionBarItem[] }) {
+  const items: ActionBarItem[] = [
+    { id: 'metric', kind: 'custom', label: t('usage.metric'), priority: 1, render: () => <MetricSwitch /> },
+    ...more,
+  ];
+  return (
+    <div className="usage-card-line">
+      <Truncate className="usage-heading" text={title} />
+      <span className="spacer" />
+      <ActionBar label={title} items={items} />
+    </div>
   );
 }
 
@@ -173,7 +212,7 @@ export function KindBreakdown({ kinds }: { kinds: TokenKinds }) {
   return (
     <>
       <KindBar kinds={kinds} />
-      <div className="usage-legend usage-kind-legend">
+      <div className="ui-flow usage-legend usage-kind-legend">
         {KINDS.map((k) => (
           <span key={k} className="usage-legend-item">
             <i style={{ background: kindColor(k) }} />

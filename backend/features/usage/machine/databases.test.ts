@@ -24,7 +24,7 @@ import {
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { extended } from '../../../shared/testdata/extended.ts';
+import { extendedDescribe } from '../../../shared/testdata/extended.ts';
 import { removeHomes, tempHome, testEnv, testNowSec, write } from '../testdata/machine.ts';
 import {
   DB_LIMITS,
@@ -241,8 +241,8 @@ describe('OpenCode', () => {
     expect(readdirSync(home)).toEqual(['opencode.db']);
   });
 
-  test('past a bound the read fails (too_large) and the last records stay; damaged; a FIFO is skipped without waiting', async () => {
-    const { home, p, e } = openCodeHome();
+  test('past a bound the read fails (too_large) and the last records stay; damaged', async () => {
+    const { p, e } = openCodeHome();
     const s = new CostScanner(e.base, { ...DB_LIMITS, openCodeRecords: 100, antigravityRecords: 100 });
     expect((await s.scan(e, { since, providers: ['opencode'] })).rows!.length).toBeGreaterThan(0);
     const small = new CostScanner(e.base, { ...DB_LIMITS, openCodeRecords: 2, antigravityRecords: 100 });
@@ -252,53 +252,84 @@ describe('OpenCode', () => {
     expect(rep.rows!.length).toBeGreaterThan(0);
     writeFileSync(p, 'not-sqlite'.repeat(200));
     expect((await small.scan(e, { since, providers: ['opencode'] })).failed).toEqual(['opencode:damaged']);
-    // A FIFO at the database's name: not a database, and nothing waits for
-    // a writer.
-    const fifo = join(home, 'fifo.db');
-    execFileSync('/usr/bin/mkfifo', [fifo]);
-    const start = Date.now();
-    const r = await s.scan({ ...e, env: { OPENCODE_DB: fifo } }, { since, providers: ['opencode'] });
-    expect(r.rows).toEqual([]);
-    expect(Date.now() - start).toBeLessThan(5000);
   });
 
-  /** Runs read while the node's other work goes on: what it gave, the
-   * ticks a timer made meanwhile, and how long it took. */
-  async function meanwhile<T>(read: () => Promise<T>): Promise<{ out: T | Error; ticks: number; ms: number }> {
-    let ticks = 0;
-    const timer = setInterval(() => ticks++, 10);
-    const start = Date.now();
-    let out: T | Error;
-    try {
-      out = await read();
-    } catch (e) {
-      out = e as Error;
-    } finally {
-      clearInterval(timer);
+  extendedDescribe('FIFOs', () => {
+    /** Runs read while the node's other work goes on: what it gave, the
+     * ticks a timer made meanwhile, and how long it took. */
+    async function meanwhile<T>(read: () => Promise<T>): Promise<{ out: T | Error; ticks: number; ms: number }> {
+      let ticks = 0;
+      const timer = setInterval(() => ticks++, 10);
+      const start = Date.now();
+      let out: T | Error;
+      try {
+        out = await read();
+      } catch (e) {
+        out = e as Error;
+      } finally {
+        clearInterval(timer);
+      }
+      return { out, ticks, ms: Date.now() - start };
     }
-    return { out, ticks, ms: Date.now() - start };
-  }
 
-  for (const side of ['-wal', '-shm', '-journal']) {
-    test(`a FIFO at the database’s ${side}: the read fails at once, the scan skips it, the node goes on`, async () => {
-      const { home, p, e } = openCodeHome();
-      execFileSync('/usr/bin/mkfifo', [`${p}${side}`]);
-      const signal = new AbortController().signal;
-      const r = await meanwhile(() => readOpenCode(p, since, { signal }));
-      expect(r.out).toMatchObject({ code: 'unreadable' });
-      expect(r.ms).toBeLessThan(5000);
-      // Another request is answered meanwhile.
-      const other = await meanwhile(() => stat(home));
-      expect(other.out).toBeTruthy();
-      const ag = join(home, '.gemini/antigravity/conversations/c.db');
-      write(ag, '');
-      conversation(ag);
-      execFileSync('/usr/bin/mkfifo', [`${ag}${side}`]);
-      expect((await meanwhile(() => readAntigravity(ag, since, 0, { signal }))).out).toMatchObject({ code: 'unreadable' });
-      const rep = await new CostScanner(e.base).scan(e, { since, providers: ['opencode', 'antigravity'] });
-      expect([rep.files, rep.rows, rep.failed]).toEqual([0, [], undefined]);
+    test('a FIFO at the database’s name is skipped without waiting', async () => {
+      if (process.platform === 'win32') return;
+      const { home, e } = openCodeHome();
+      const s = new CostScanner(e.base, { ...DB_LIMITS, openCodeRecords: 100, antigravityRecords: 100 });
+      const fifo = join(home, 'fifo.db');
+      execFileSync('/usr/bin/mkfifo', [fifo]);
+      const start = Date.now();
+      const r = await s.scan({ ...e, env: { OPENCODE_DB: fifo } }, { since, providers: ['opencode'] });
+      expect(r.rows).toEqual([]);
+      expect(Date.now() - start).toBeLessThan(5000);
     });
-  }
+
+    for (const side of ['-wal', '-shm', '-journal']) {
+      test(`a FIFO at the database’s ${side}: the read fails at once, the scan skips it, the node goes on`, async () => {
+        if (process.platform === 'win32') return;
+        const { home, p, e } = openCodeHome();
+        execFileSync('/usr/bin/mkfifo', [`${p}${side}`]);
+        const signal = new AbortController().signal;
+        const r = await meanwhile(() => readOpenCode(p, since, { signal }));
+        expect(r.out).toMatchObject({ code: 'unreadable' });
+        expect(r.ms).toBeLessThan(5000);
+        // Another request is answered meanwhile.
+        const other = await meanwhile(() => stat(home));
+        expect(other.out).toBeTruthy();
+        const ag = join(home, '.gemini/antigravity/conversations/c.db');
+        write(ag, '');
+        conversation(ag);
+        execFileSync('/usr/bin/mkfifo', [`${ag}${side}`]);
+        expect((await meanwhile(() => readAntigravity(ag, since, 0, { signal }))).out).toMatchObject({ code: 'unreadable' });
+        const rep = await new CostScanner(e.base).scan(e, { since, providers: ['opencode', 'antigravity'] });
+        expect([rep.files, rep.rows, rep.failed]).toEqual([0, [], undefined]);
+      });
+    }
+
+    test('a FIFO swapped in after the check holds the worker, never the node: no answer in time, the worker ended', async () => {
+      if (process.platform === 'win32') return;
+      const home = tempHome();
+      // The database itself is opened read-only. SQLite may ignore an empty WAL.
+      const fifo = join(home, 'a.db');
+      execFileSync('/usr/bin/mkfifo', [fifo]);
+      const worker = new SQLiteWorker(500);
+      const signal = new AbortController().signal;
+      try {
+        const r = await meanwhile(() => worker.request({ op: 'open', path: fifo }, signal));
+        expect(r.out).toEqual({ ok: false, errcode: NO_ANSWER });
+        expect(r.ticks).toBeGreaterThan(10);
+        expect(worker.running).toBe(false);
+      } finally {
+        worker.close();
+        // The thread waiting in open() for a writer gets one, and ends.
+        try {
+          closeSync(openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK));
+        } catch {
+          // no reader left
+        }
+      }
+    });
+  });
 
   test('a link at the database’s or its log’s name, a file of another user: not read', async () => {
     const { home, p } = openCodeHome();
@@ -312,29 +343,6 @@ describe('OpenCode', () => {
     writeFileSync(join(home, 'elsewhere'), '');
     symlinkSync(join(home, 'elsewhere'), `${p}-wal`);
     await expect(readOpenCode(p, since, { signal, uid })).rejects.toMatchObject({ code: 'unreadable' });
-  });
-
-  extended('a FIFO swapped in after the check holds the worker, never the node: no answer in time, the worker ended', async () => {
-    const home = tempHome();
-    // The database itself is opened read-only. SQLite may ignore an empty WAL.
-    const fifo = join(home, 'a.db');
-    execFileSync('/usr/bin/mkfifo', [fifo]);
-    const worker = new SQLiteWorker(500);
-    const signal = new AbortController().signal;
-    try {
-      const r = await meanwhile(() => worker.request({ op: 'open', path: fifo }, signal));
-      expect(r.out).toEqual({ ok: false, errcode: NO_ANSWER });
-      expect(r.ticks).toBeGreaterThan(10);
-      expect(worker.running).toBe(false);
-    } finally {
-      worker.close();
-      // The thread waiting in open() for a writer gets one, and ends.
-      try {
-        closeSync(openSync(fifo, constants.O_WRONLY | constants.O_NONBLOCK));
-      } catch {
-        // no reader left
-      }
-    }
   });
 
   test('its databases: every channel’s, or $OPENCODE_DB; none in memory', async () => {

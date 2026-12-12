@@ -21,9 +21,11 @@ test('the Git panel finds a submodule and a nested repository and switches to th
   await newTerminalTab(app);
   await cdInTerminal(app, term, await terminalOfPane(term, 1), main);
   const panel = await showPanel(app, 'Source Control');
+  // The repository is in the header's scope row: following the focused
+  // pane, or pinned to the one chosen.
   const repoPick = panel.getByRole('button', { name: 'Repository' });
   const changes = panel.getByRole('tree', { name: 'Changes' });
-  const row = (path: string) => changes.locator(`[role="treeitem"][title="${path}"]`);
+  const row = (path: string) => changes.locator(`[role="treeitem"][data-path="${path}"]`);
   await expect(row('README.md')).toBeVisible();
   await expect(repoPick).toHaveText('app');
   const sub = row('vendor/lib');
@@ -39,8 +41,8 @@ test('the Git panel finds a submodule and a nested repository and switches to th
   await expect(repoPick).toHaveText('lib');
   await expect(row('lib.txt')).toBeVisible();
 
-  // Back to the superproject through the picker, then the nested
-  // repository by its row's button.
+  // Back to the superproject through the scope selector (which pins it),
+  // then the nested repository by its row's button.
   await repoPick.click();
   await app.getByRole('option', { name: /^app/ }).click();
   await expect(repoPick).toHaveText('app');
@@ -48,4 +50,64 @@ test('the Git panel finds a submodule and a nested repository and switches to th
   await nested.getByRole('button', { name: 'Open Repository' }).click();
   await expect(repoPick).toHaveText('nested');
   await expect(row('tool.txt')).toBeVisible();
+
+  // The other tabs: the history of the nested repository, then back to
+  // following the pane.
+  await panel.getByRole('tab', { name: /^History/ }).click();
+  await expect(panel.getByRole('grid', { name: 'Recent Commits' })).toContainText('init');
+  await panel.getByRole('tab', { name: /^Changes/ }).click();
+  await repoPick.click();
+  await app.getByRole('option', { name: /^Follow Pane/ }).click();
+  await expect(repoPick).toHaveText('app');
+});
+
+test('the Git panel shows History below Changes, and back in its tabs', async ({ app, instance, term }) => {
+  gitConfig(instance);
+  const main = join(instance.work, 'app');
+  repo(instance, main, { 'README.md': '# app\n' });
+  writeFileSync(join(main, 'README.md'), '# app\nchanged\n');
+  await newTerminalTab(app);
+  await cdInTerminal(app, term, await terminalOfPane(term, 1), main);
+  const panel = await showPanel(app, 'Source Control');
+  const changes = panel.getByRole('tree', { name: 'Changes' });
+  const commits = panel.getByRole('grid', { name: 'Recent Commits' });
+  const historyTab = panel.getByRole('tab', { name: /^History/ });
+  const section = panel.locator('section[data-view-block="history"]');
+  const hint = app.locator('.ui-drop-hint:not([hidden])');
+  await expect(changes.locator('[data-path="README.md"]')).toBeVisible();
+
+  // The tab dragged onto the lower half of the panel's body: a section of
+  // its own below the tabs, both shown at once.
+  await historyTab.hover();
+  await app.mouse.down();
+  const body = (await panel.locator('[data-view-block="*"]').boundingBox())!;
+  await app.mouse.move(body.x + body.width / 2, body.y + body.height * 0.8, { steps: 10 });
+  await expect(app.locator('.ui-panel-views-ghost')).toHaveText('History');
+  await expect(hint).toHaveText('Show below the tabs');
+  await app.mouse.up();
+  await expect(hint).toHaveCount(0);
+  await expect(section).toBeVisible();
+  await expect(historyTab).toHaveCount(0);
+  await expect(section.getByRole('grid', { name: 'Recent Commits' })).toContainText('initial');
+  await expect(changes.locator('[data-path="README.md"]')).toBeVisible();
+
+  // Its header dragged back onto the row of tabs: a tab again, the one shown.
+  await section.locator('.ui-panel-views-toggle').hover();
+  await app.mouse.down();
+  const row = (await panel.locator('[data-view-tabs]').boundingBox())!;
+  await app.mouse.move(row.x + row.width / 2, row.y + row.height / 2, { steps: 10 });
+  await expect(hint).toHaveText('Move back to the tabs');
+  await app.mouse.up();
+  await expect(section).toHaveCount(0);
+  await expect(historyTab).toHaveAttribute('aria-selected', 'true');
+  await expect(commits).toContainText('initial');
+
+  // The menus' way: the tab's Show Separately Below, the section's Move Back to Tabs.
+  await historyTab.click({ button: 'right' });
+  await app.getByRole('menuitem', { name: 'Show Separately Below' }).click();
+  await expect(section).toBeVisible();
+  await section.locator('[data-action-more]').click();
+  await app.getByRole('menuitem', { name: 'Move Back to Tabs' }).click();
+  await expect(section).toHaveCount(0);
+  await expect(historyTab).toHaveAttribute('aria-selected', 'true');
 });

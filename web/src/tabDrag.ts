@@ -144,6 +144,8 @@ export function startTabDrag(ev: DragStart, src: TabSource) {
       if (tg.kind === 'detach') return undefined;
       return tg.kind === 'slot' ? { box: tg.box, zone: 'slot' } : { box: edgeBox(tg.rect, tg.zone), zone: tg.zone };
     },
+    // Along the bar the insertion line says it, out of the window the ghost.
+    describe: (tg) => (tg.kind === 'pane' ? t('drop.besidePane') : undefined),
     begin: () => {
       const w = ws();
       const records = useDetachedTabs.getState().records;

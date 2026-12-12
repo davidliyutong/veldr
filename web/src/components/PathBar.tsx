@@ -2,19 +2,22 @@
 // file explorer, the chat's file picker, the download and save dialogs, a
 // folder's preview): Up, then the folders from the root, or from the home
 // ("~"), to it, each a button that goes there, the last one the folder
-// shown. A long path loses its start, not the folder shown. useFolder lists
+// shown. A long path loses its start, not the folder shown; each crumb's
+// hint is its path (the kit's Tooltip). useFolder lists
 // a folder for the controls that show its entries; folderKey goes up and
 // into folders from a list's keys.
 import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
 import { ArrowUp, Copy } from 'lucide-react';
 import { openMenu } from '../contextMenu';
+import { IconButton } from '../ui/IconButton';
 import { copyWithFeedback } from '../ui/toast';
+import { Tooltip } from '../ui/Tooltip';
 import { t } from '../i18n';
 import { isMac } from '../keys';
 import { errorText } from '../lib/api';
 import { listDir, type RemoteStat } from '../lib/files';
 import { crumbs, normalizeDir, parentOf } from '../lib/paths';
-import { useFollowFile } from './PluginPane';
+import { FileWatchService, useService } from '../plugins/platform';
 
 export interface PathBarProps {
   /** The folder shown (absolute). */
@@ -45,42 +48,42 @@ export function PathBar({ path, home, onGo, up = true, label, crumb, children, c
   return (
     <div className={`path-bar${className ? ` ${className}` : ''}`}>
       {up && (
-        <button
-          type="button"
-          className="icon path-bar-up"
-          title={`${t('path.up')} (${isMac ? '⌘↑' : 'Alt+↑'})`}
-          aria-label={t('path.up')}
-          disabled={top}
-          onClick={() => onGo(parentOf(path))}
-        >
-          <ArrowUp />
-        </button>
+        <IconButton
+          icon={ArrowUp}
+          label={t('path.up')}
+          shortcut={isMac ? '⌘↑' : 'Alt+↑'}
+          disabledReason={top ? { text: t('path.atTop') } : undefined}
+          onPress={() => onGo(parentOf(path))}
+          data-path-up=""
+        />
       )}
-      <nav ref={nav} className="path-bar-crumbs" title={path} aria-label={label ?? t('path.crumbs')}>
+      <nav ref={nav} className="path-bar-crumbs" aria-label={label ?? t('path.crumbs')}>
         {list.map(([p, name], i) => (
           <Fragment key={p}>
             {i > 0 && list[i - 1][1] !== '/' && <span className="path-bar-sep">/</span>}
-            <button
-              type="button"
-              className="path-bar-crumb"
-              title={p}
-              aria-current={i === list.length - 1 ? 'location' : undefined}
-              onClick={() => onGo(p)}
-              // Each folder of the path can be copied (a caller's own
-              // menu, given by `crumb`, takes its place).
-              onContextMenu={(e) =>
-                openMenu(e, [
-                  {
-                    label: t('menu.copyPath'),
-                    icon: <Copy />,
-                    run: () => void copyWithFeedback(p, { done: t('pane.pathCopied', { path: p }) }),
-                  },
-                ])
-              }
-              {...crumb?.(p)}
-            >
-              {name}
-            </button>
+            <Tooltip content={p}>
+              <button
+                type="button"
+                className="path-bar-crumb"
+                data-path={p}
+                aria-current={i === list.length - 1 ? 'location' : undefined}
+                onClick={() => onGo(p)}
+                // Each folder of the path can be copied (a caller's own
+                // menu, given by `crumb`, takes its place).
+                onContextMenu={(e) =>
+                  openMenu(e, [
+                    {
+                      label: t('menu.copyPath'),
+                      icon: <Copy />,
+                      run: () => void copyWithFeedback(p, { done: t('pane.pathCopied', { path: p }) }),
+                    },
+                  ])
+                }
+                {...crumb?.(p)}
+              >
+                {name}
+              </button>
+            </Tooltip>
           </Fragment>
         ))}
       </nav>
@@ -120,7 +123,7 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'bas
 export function useFolder(m: string, dir: string, reload = 0): Folder {
   const [folder, setFolder] = useState<Folder>({ path: dir });
   const [watchTick, setWatchTick] = useState(0);
-  const follow = useFollowFile();
+  const follow = useService(FileWatchService)?.followFile;
   useEffect(() => {
     if (!m || !dir || !follow) return;
     let seen: string | undefined;

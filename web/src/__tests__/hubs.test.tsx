@@ -4,7 +4,7 @@
 // - <HubSwitcher /> lists local + paired hubs, flags unknown future address
 //   kinds as "Update desktop app", switches hubs, toggles notifications,
 //   removes hubs, and handles SSH pairing + P6 pending approval + stderr.
-// - <RemoteDisconnectBanner /> shows Retry, Switch to Local, and SSH stderr
+// - <RemoteHubNotice /> (one line under the tab bar) shows Retry, Switch to Local, and SSH stderr
 //   on disconnect, and clear states for revoked / upgrade_required / key_mismatch.
 // - web/src/settings.ts splits load/save between /api/ui/settings (local) and
 //   /api/backend/settings (remote) when hostCaps().mode === 'remote'.
@@ -24,9 +24,12 @@ import {
   type PairOfferResult,
   type PairSshResult,
 } from '../host/contract';
-import { HubSwitcher, RemoteDisconnectBanner } from '../components/hubs';
+import { HubSwitcher, RemoteHubNotice } from '../components/hubs';
+import { t } from '../i18n';
 import { countdownText, looksLikePairingCode } from '../components/hubs/HubSwitcher';
 import { applySettings, loadSettings, setSetting, useSettings } from '../settings';
+import { isItem, useMenu } from '../contextMenu';
+import { useDialog } from '../dialog';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -186,18 +189,18 @@ describe('hubs UI components & remote settings split', () => {
       trigger.click();
     });
 
-    const popover = container.querySelector('[data-testid="hub-switcher-popover"]');
+    const popover = document.querySelector('[data-testid="hub-switcher-popover"]');
     expect(popover).not.toBeNull();
     expect(popover!.textContent).toContain('Lab Box');
     expect(popover!.textContent).toContain('Future Relay');
     expect(popover!.textContent).toContain('Update desktop app');
 
     // Unsupported future hub switch button is disabled.
-    const futureBtn = container.querySelector('[data-hub-id="future"] .hub-switcher-select') as HTMLButtonElement;
+    const futureBtn = document.querySelector('[data-hub-id="future"] .hub-switcher-select') as HTMLButtonElement;
     expect(futureBtn.disabled).toBe(true);
 
     // Clicking supported hub triggers switchWindowHub.
-    const labBtn = container.querySelector('[data-hub-id="lab"] .hub-switcher-select') as HTMLButtonElement;
+    const labBtn = document.querySelector('[data-hub-id="lab"] .hub-switcher-select') as HTMLButtonElement;
     await act(async () => {
       labBtn.click();
     });
@@ -207,22 +210,22 @@ describe('hubs UI components & remote settings split', () => {
     await act(async () => {
       trigger.click();
     });
-    const pairToggle = container.querySelector('[data-testid="hub-pair-toggle"]') as HTMLButtonElement;
+    const pairToggle = document.querySelector('[data-testid="hub-pair-toggle"]') as HTMLButtonElement;
     await act(async () => {
       pairToggle.click();
     });
-    const targetInput = container.querySelector('#hub-pair-target') as HTMLInputElement;
+    const targetInput = document.querySelector('#hub-pair-target') as HTMLInputElement;
     await act(async () => {
       const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
       setter.call(targetInput, 'alice@gpu');
       targetInput.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    const form = container.querySelector('[data-testid="hub-pair-form"]') as HTMLFormElement;
+    const form = document.querySelector('[data-testid="hub-pair-form"]') as HTMLFormElement;
     await act(async () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
     expect(pairCalls).toEqual([{ target: 'alice@gpu' }]);
-    expect(container.querySelector('.hub-pair-stderr')?.textContent).toContain('Permission denied');
+    expect(document.querySelector('.hub-pair-stderr')?.textContent).toContain('Permission denied');
   });
 
   it('HubSwitcher pairs by code: the link alone, a bare code with its SSH target and key, the wait with the fingerprint, cancel and the outcome', async () => {
@@ -252,21 +255,21 @@ describe('hubs UI components & remote settings split', () => {
       (container.querySelector('[data-testid="hub-switcher-trigger"]') as HTMLButtonElement).click();
     });
     await act(async () => {
-      (container.querySelector('[data-testid="hub-pair-toggle"]') as HTMLButtonElement).click();
+      (document.querySelector('[data-testid="hub-pair-toggle"]') as HTMLButtonElement).click();
     });
     // SSH first, with the remote command path.
-    expect(container.querySelector('.hub-pair-tabs [role="tab"][data-value="ssh"]')?.getAttribute('aria-selected')).toBe('true');
-    expect(container.querySelector('#hub-pair-binary')).not.toBeNull();
+    expect(document.querySelector('.hub-pair-tabs [role="tab"][data-value="ssh"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(document.querySelector('#hub-pair-binary')).not.toBeNull();
     await act(async () => {
-      (container.querySelector('.hub-pair-tabs [role="tab"][data-value="code"]') as HTMLButtonElement).click();
+      (document.querySelector('.hub-pair-tabs [role="tab"][data-value="code"]') as HTMLButtonElement).click();
     });
-    const form = () => container.querySelector('[data-testid="hub-pair-code-form"]') as HTMLFormElement;
+    const form = () => document.querySelector('[data-testid="hub-pair-code-form"]') as HTMLFormElement;
     expect(form()).not.toBeNull();
     // A link needs nothing more; a bare code asks for the SSH target and the hub key.
-    const offer = container.querySelector('#hub-pair-offer') as HTMLTextAreaElement;
+    const offer = document.querySelector('#hub-pair-offer') as HTMLTextAreaElement;
     await act(async () => typeInto(offer, '  hub-pair:eyJ2IjoyfQ  '));
-    expect(container.querySelector('#hub-pair-hubkey')).toBeNull();
-    await act(async () => typeInto(container.querySelector('#hub-pair-device') as HTMLInputElement, 'Studio Mac'));
+    expect(document.querySelector('#hub-pair-hubkey')).toBeNull();
+    await act(async () => typeInto(document.querySelector('#hub-pair-device') as HTMLInputElement, 'Studio Mac'));
     await act(async () => {
       form().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
@@ -283,29 +286,29 @@ describe('hubs UI components & remote settings split', () => {
         requestId: 'pr-1',
       });
     });
-    expect(container.querySelector('[data-testid="hub-pair-fingerprint"]')?.textContent).toBe('7K3M 9QX2 ABCD EFGH');
-    expect(container.querySelector('[data-testid="hub-pair-countdown"]')?.textContent).toMatch(/2:0[45]/);
+    expect(document.querySelector('[data-testid="hub-pair-fingerprint"]')?.textContent).toBe('7K3M 9QX2 ABCD EFGH');
+    expect(document.querySelector('[data-testid="hub-pair-countdown"]')?.textContent).toMatch(/2:0[45]/);
     expect(form()).toBeNull();
     await act(async () => {
-      (container.querySelector('[data-testid="hub-pair-cancel"]') as HTMLButtonElement).click();
+      (document.querySelector('[data-testid="hub-pair-cancel"]') as HTMLButtonElement).click();
     });
     expect(cancels).toBe(1);
     // Cancelled: back to the form, without a failure.
-    expect(container.querySelector('[data-testid="hub-pair-waiting"]')).toBeNull();
+    expect(document.querySelector('[data-testid="hub-pair-waiting"]')).toBeNull();
     expect(form()).not.toBeNull();
-    expect(container.querySelector('[data-testid="hub-pair-feedback"]')).toBeNull();
+    expect(document.querySelector('[data-testid="hub-pair-feedback"]')).toBeNull();
 
     // A bare code with its SSH target, key and remote command path; the administrator declines.
-    await act(async () => typeInto(container.querySelector('#hub-pair-offer') as HTMLTextAreaElement, 'abcde fghjk'));
-    expect(container.querySelector('#hub-pair-hubkey')).not.toBeNull();
+    await act(async () => typeInto(document.querySelector('#hub-pair-offer') as HTMLTextAreaElement, 'abcde fghjk'));
+    expect(document.querySelector('#hub-pair-hubkey')).not.toBeNull();
     const submit = () => form().querySelector('button[type="submit"]') as HTMLButtonElement;
     expect(submit().disabled).toBe(true);
-    await act(async () => typeInto(container.querySelector('#hub-pair-target') as HTMLInputElement, 'guest@lab'));
-    await act(async () => typeInto(container.querySelector('#hub-pair-hubkey') as HTMLInputElement, 'zz'));
-    expect(container.querySelector('.hub-pair-invalid')).not.toBeNull();
+    await act(async () => typeInto(document.querySelector('#hub-pair-target') as HTMLInputElement, 'guest@lab'));
+    await act(async () => typeInto(document.querySelector('#hub-pair-hubkey') as HTMLInputElement, 'zz'));
+    expect(document.querySelector('.hub-pair-invalid')).not.toBeNull();
     expect(submit().disabled).toBe(true);
-    await act(async () => typeInto(container.querySelector('#hub-pair-hubkey') as HTMLInputElement, 'AB'.repeat(32)));
-    await act(async () => typeInto(container.querySelector('#hub-pair-binary') as HTMLInputElement, '/opt/hub/bin/hub'));
+    await act(async () => typeInto(document.querySelector('#hub-pair-hubkey') as HTMLInputElement, 'AB'.repeat(32)));
+    await act(async () => typeInto(document.querySelector('#hub-pair-binary') as HTMLInputElement, '/opt/hub/bin/hub'));
     expect(submit().disabled).toBe(false);
     await act(async () => {
       form().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
@@ -320,10 +323,10 @@ describe('hubs UI components & remote settings split', () => {
     await act(async () => {
       finish?.({ ok: false, error: 'pairing_rejected' });
     });
-    expect(container.querySelector('[data-testid="hub-pair-feedback"]')?.textContent).toContain('declined');
+    expect(document.querySelector('[data-testid="hub-pair-feedback"]')?.textContent).toContain('declined');
 
     // Approved: the hub's name.
-    await act(async () => typeInto(container.querySelector('#hub-pair-offer') as HTMLTextAreaElement, 'hub-pair:eyJ2IjoyfQ'));
+    await act(async () => typeInto(document.querySelector('#hub-pair-offer') as HTMLTextAreaElement, 'hub-pair:eyJ2IjoyfQ'));
     await act(async () => {
       form().dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     });
@@ -342,8 +345,93 @@ describe('hubs UI components & remote settings split', () => {
         },
       });
     });
-    expect(container.querySelector('[data-testid="hub-pair-feedback"]')?.textContent).toContain('Lab Hub');
-    expect((container.querySelector('#hub-pair-offer') as HTMLTextAreaElement).value).toBe('');
+    expect(document.querySelector('[data-testid="hub-pair-feedback"]')?.textContent).toContain('Lab Hub');
+    expect((document.querySelector('#hub-pair-offer') as HTMLTextAreaElement).value).toBe('');
+  });
+
+  it('HubSwitcher: a popover the stack closes, a menu on each paired row (right click and its "⋯"), no wrapping, icons of the kit', async () => {
+    const calls: string[] = [];
+    const snap: HubListSnapshot = {
+      activeHubId: 'local',
+      devicePubkey: 'aa'.repeat(32),
+      hubs: [
+        {
+          id: 'lab',
+          name: 'Lab Box',
+          address: { kind: 'ssh', target: 'dev@lab' },
+          pubkey: '11'.repeat(32),
+          notifications: true,
+          supportedAddress: true,
+          state: 'disconnected',
+        },
+      ],
+    };
+    const { shell } = makeDesktopShellWithHubs({
+      snapshot: snap,
+      onNotifications: async (id, on) => {
+        calls.push(`notify ${id} ${on}`);
+        return true;
+      },
+      onReconnect: async (id) => {
+        calls.push(`reconnect ${id}`);
+        return true;
+      },
+      onRemove: async (id) => {
+        calls.push(`remove ${id}`);
+        return true;
+      },
+    });
+    setHostForTest(createDesktopHost(shell));
+    await act(async () => root.render(createElement(HubSwitcher)));
+    const trigger = container.querySelector<HTMLButtonElement>('[data-testid="hub-switcher-trigger"]')!;
+    expect(trigger.hasAttribute('title')).toBe(false);
+    await act(async () => trigger.focus());
+    await act(async () => trigger.click());
+    const popover = () => document.querySelector<HTMLElement>('[data-testid="hub-switcher-popover"]');
+    expect(popover()?.getAttribute('role')).toBe('dialog');
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    // "+" and Close are the kit's icon buttons; a row's retry and "⋯" too.
+    expect(popover()!.querySelector('[data-testid="hub-pair-toggle"]')?.classList.contains('ui-icon-button')).toBe(true);
+    const row = () => popover()!.querySelector<HTMLElement>('[data-hub-id="lab"]')!;
+    expect(row().querySelector('[data-hub-retry]')?.classList.contains('ui-icon-button')).toBe(true);
+    const menuOf = async (open: () => void) => {
+      await act(async () => open());
+      const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+      return items;
+    };
+    // Its right click: switch, reconnect, notifications, copy the address, remove.
+    let items = await menuOf(
+      () => void row().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+    );
+    expect(items.map((i) => i.label)).toEqual([
+      t('hubs.page.switch'),
+      t('hubs.retry'),
+      t('hubs.page.notificationsOff'),
+      t('hubs.page.copyAddress'),
+      t('hubs.remove'),
+    ]);
+    await act(async () => items[2].run!());
+    expect(calls).toEqual(['notify lab false']);
+    await act(async () => useMenu.setState({ menu: undefined }));
+    // The same menu from its "⋯"; Remove asks first.
+    items = await menuOf(() => row().querySelector<HTMLButtonElement>('[data-hub-menu]')!.click());
+    expect(items.at(-1)?.label).toBe(t('hubs.remove'));
+    await act(async () => items.at(-1)!.run!());
+    const ask = useDialog.getState().current;
+    expect(ask?.kind).toBe('confirm');
+    await act(async () => {
+      if (ask?.kind === 'confirm') {
+        useDialog.setState({ current: undefined });
+        ask.resolve(true);
+      }
+    });
+    expect(calls).toEqual(['notify lab false', 'remove lab']);
+    await act(async () => useMenu.setState({ menu: undefined }));
+    // Escape closes it, the keyboard back on its trigger.
+    if (!popover()) await act(async () => trigger.click());
+    await act(async () => void popover()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    expect(popover()).toBeNull();
+    expect(document.activeElement === trigger).toBe(true);
   });
 
   it('pairing code helpers and the contract of pairing by code', () => {
@@ -417,7 +505,7 @@ describe('hubs UI components & remote settings split', () => {
     }
   });
 
-  it('RemoteDisconnectBanner shows retry, switch-to-local, and ssh stderr on disconnect and hides when connected', async () => {
+  it('RemoteHubNotice is one line with retry, switch-to-local, and the ssh output on disconnect and hides when connected', async () => {
     const reconnected: string[] = [];
     const switched: string[] = [];
     const snap: HubListSnapshot = {
@@ -452,13 +540,25 @@ describe('hubs UI components & remote settings split', () => {
     setHostForTest(createDesktopHost(shell));
 
     await act(async () => {
-      root.render(createElement(RemoteDisconnectBanner));
+      root.render(createElement(RemoteHubNotice));
     });
 
-    const banner = container.querySelector('[data-testid="remote-disconnect-banner"]');
+    // A notice bar in the page's flow (no float over the window's top).
+    const banner = container.querySelector<HTMLElement>('[data-testid="remote-disconnect-banner"]');
     expect(banner).not.toBeNull();
+    expect(banner!.classList.contains('ui-notice')).toBe(true);
+    expect(banner!.closest('[data-float]')).toBeNull();
     expect(banner!.getAttribute('data-hub-state')).toBe('disconnected');
-    expect(container.querySelector('[data-testid="remote-banner-stderr"]')?.textContent).toContain('Connection refused');
+    expect(banner!.textContent).toContain(t('hubs.banner.disconnectedTitle', { name: 'Lab Box' }));
+    // Its buttons are one toolbar, folding into a "⋯" when narrow.
+    expect(banner!.querySelector('[role="toolbar"]')).not.toBeNull();
+
+    // The SSH output is one press away, in a popover.
+    expect(document.querySelector('[data-testid="remote-banner-stderr"]')).toBeNull();
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="remote-banner-output"]')!.click();
+    });
+    expect(document.querySelector('[data-testid="remote-banner-stderr"]')?.textContent).toContain('Connection refused');
 
     const retryBtn = container.querySelector('[data-testid="remote-banner-retry"]') as HTMLButtonElement;
     await act(async () => {
@@ -471,6 +571,25 @@ describe('hubs UI components & remote settings split', () => {
       localBtn.click();
     });
     expect(switched).toEqual(['local']);
+
+    // Waiting for approval, revoked, an update needed, a key that changed:
+    // the same line, each saying so; what retrying cannot fix points to
+    // Paired Hubs instead of Retry.
+    for (const [state, title, retry] of [
+      ['pairing', t('hubs.banner.pairingTitle', { name: 'Lab Box' }), true],
+      ['revoked', t('hubs.banner.revokedTitle', { name: 'Lab Box' }), false],
+      ['upgrade_required', t('hubs.banner.upgradeTitle', { name: 'Lab Box' }), false],
+      ['key_mismatch', t('hubs.banner.keyMismatchTitle', { name: 'Lab Box' }), false],
+    ] as const) {
+      await act(async () => {
+        emitStatus({ hubId: 'lab', state });
+      });
+      const notice = container.querySelector<HTMLElement>('[data-testid="remote-disconnect-banner"]')!;
+      expect(notice.getAttribute('data-hub-state')).toBe(state);
+      expect(notice.textContent).toContain(title);
+      expect(!!notice.querySelector('[data-testid="remote-banner-retry"]')).toBe(retry);
+      expect(!!notice.querySelector('[data-testid="remote-banner-hubs"]')).toBe(!retry);
+    }
 
     // When status becomes connected, banner hides cleanly.
     await act(async () => {

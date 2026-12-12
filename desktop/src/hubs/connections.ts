@@ -3,7 +3,9 @@
 import {
   HUBLINK_PROTO_VERSION,
   HublinkHandshakeError,
+  keepAlive,
   openClientSession,
+  probePeer,
   sshTransport,
   type Hello,
   type HublinkSession,
@@ -44,6 +46,10 @@ import {
 
 const RECONNECT_MIN_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
+const KEEP_ALIVE_INTERVAL_MS = 30_000;
+const KEEP_ALIVE_TIMEOUT_MS = 15_000;
+const KEEP_ALIVE_MISSES = 2;
+const RESUME_PROBE_TIMEOUT_MS = 5_000;
 
 /** Manages device identity, `hubs.json`, SSH pairing, Noise IK hublink sessions,
  * orphan `hub-*` partition cleanup, and multi-hub background notifications. */
@@ -231,6 +237,8 @@ export class RemoteHubManager implements RemoteSessionProvider {
       clearTimeout(rt.reconnectTimer);
       rt.reconnectTimer = undefined;
     }
+    rt.stopKeepAlive?.();
+    rt.stopKeepAlive = undefined;
     rt.wsChannel?.close();
     rt.wsChannel = undefined;
     const sess = rt.session;
@@ -302,12 +310,40 @@ export class RemoteHubManager implements RemoteSessionProvider {
     if (rt.session) {
       const old = rt.session;
       rt.session = undefined;
+      rt.stopKeepAlive?.();
+      rt.stopKeepAlive = undefined;
       rt.wsChannel?.close();
       rt.wsChannel = undefined;
       old.close('reconnect');
     }
     const snap = await this.connect(hubId);
     return snap.state === 'connected';
+  }
+
+  /** Handles OS wake-from-sleep: probes open remote hub sessions immediately so
+   * half-open tunnels (e.g. a VPN re-handshaking after sleep) fail fast and
+   * reconnect, and wakes hubs waiting on reconnect backoff at once. */
+  onSystemResume(): void {
+    if (this.disposed) return;
+    const probeMs = this.opts.resumeProbeTimeoutMs ?? RESUME_PROBE_TIMEOUT_MS;
+    for (const [hubId, rt] of this.runtimes) {
+      if (!this.shouldMaintainSession(hubId)) continue;
+      const sess = rt.session;
+      if (sess && rt.state === 'connected') {
+        void probePeer(sess.mux, probeMs).then((alive) => {
+          if (!alive && !this.disposed && rt.session === sess) {
+            sess.close('resume_probe_timeout');
+          }
+        });
+        continue;
+      }
+      rt.backoffMs = this.reconnectMinMs;
+      if (rt.reconnectTimer !== undefined) {
+        clearTimeout(rt.reconnectTimer);
+        rt.reconnectTimer = undefined;
+        void this.connect(hubId);
+      }
+    }
   }
 
   private async performConnect(rec: StoredHubRecord, rt: HubRuntime): Promise<RemoteSessionSnapshot> {
@@ -418,6 +454,19 @@ export class RemoteHubManager implements RemoteSessionProvider {
       return this.snapshot(rec.id);
     }
 
+    const keepAliveIntervalMs = this.opts.keepAliveIntervalMs ?? KEEP_ALIVE_INTERVAL_MS;
+    if (keepAliveIntervalMs > 0) {
+      rt.stopKeepAlive?.();
+      rt.stopKeepAlive = keepAlive(session.mux, {
+        intervalMs: keepAliveIntervalMs,
+        timeoutMs: this.opts.keepAliveTimeoutMs ?? KEEP_ALIVE_TIMEOUT_MS,
+        misses: this.opts.keepAliveMisses ?? KEEP_ALIVE_MISSES,
+        onDead: () => {
+          if (rt.session === session) session.close('keepalive_timeout');
+        },
+      });
+    }
+
     this.opts.onConnected?.(rec.id, session, rec.deviceId);
     if (rec.notifications) {
       this.ensureNotificationSubscription(rec.id, rec.name, rt, session);
@@ -464,6 +513,8 @@ export class RemoteHubManager implements RemoteSessionProvider {
     const rt = this.runtimes.get(hubId);
     if (!rt || rt.session !== session) return;
     rt.session = undefined;
+    rt.stopKeepAlive?.();
+    rt.stopKeepAlive = undefined;
     rt.wsChannel?.close();
     rt.wsChannel = undefined;
 
@@ -623,6 +674,8 @@ export class RemoteHubManager implements RemoteSessionProvider {
 
     // 2. Close notification channel and hublink session.
     if (rt) {
+      rt.stopKeepAlive?.();
+      rt.stopKeepAlive = undefined;
       rt.wsChannel?.close();
       rt.wsChannel = undefined;
       const sess = rt.session;
@@ -658,6 +711,8 @@ export class RemoteHubManager implements RemoteSessionProvider {
         clearTimeout(rt.reconnectTimer);
         rt.reconnectTimer = undefined;
       }
+      rt.stopKeepAlive?.();
+      rt.stopKeepAlive = undefined;
       rt.wsChannel?.close();
       rt.wsChannel = undefined;
       rt.session?.close('app_quit');

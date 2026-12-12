@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ArtifactStore, DEFAULT_RETENTION_MS, sha256Hex, sha512Sri, verifyArtifactDigest } from './store.ts';
@@ -135,5 +135,24 @@ describe('ArtifactStore', () => {
   test('verifyArtifactDigest requires at least one valid digest', () => {
     const r = verifyArtifactDigest(Buffer.from('abc'), {});
     expect(r.ok).toBe(false);
+  });
+
+  test('refuses symlinked artifact directories without leaking raw host paths', async () => {
+    const parent = tempRoot();
+    const target = tempRoot();
+    const linkRoot = join(parent, 'link-artifacts');
+    try {
+      symlinkSync(target, linkRoot);
+    } catch (e) {
+      if (process.platform === 'win32' && (e as NodeJS.ErrnoException).code === 'EPERM') return;
+      throw e;
+    }
+    const store = new ArtifactStore({ rootDir: linkRoot });
+    const bytes = Buffer.from('payload');
+    await expect(store.put('claude-agent-sdk', 'sdk.tgz', bytes, { sha256: sha256Hex(bytes) })).rejects.toMatchObject({
+      code: 'io',
+      status: 500,
+      message: 'artifact directory is unsafe',
+    });
   });
 });

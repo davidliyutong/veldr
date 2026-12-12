@@ -4,11 +4,12 @@
 // wheel turned, pick a tool of the sidebar in the rail's order, or, with the
 // pointer over the left sidebar, a row of its: the agents its Agents section
 // lists, above them the workspaces of its list, in its order; moved left or
-// right, a tab of the workspace shown. A swipe keeps to the direction of its
-// first event; which way it goes through the items is a setting of each
-// direction (layout.swipeTools up and down, layout.swipeTabs left and right;
-// swipeSign), since the same move of the fingers scrolls the other way on
-// Windows than on macOS.
+// right, a tab of the bar: the workspace's tabs shown, then the settings
+// tab while it is open, as tab.next counts them (commands.ts). A swipe keeps
+// to the direction of its first event; which way it goes through the items
+// is a setting of each direction (layout.swipeTools up and down,
+// layout.swipeTabs left and right; swipeSign), since the same move of the
+// fingers scrolls the other way on Windows than on macOS.
 // swipeSteps.ts turns the events into steps either way, so the fingers may
 // go back and forth while the key is held; the list stops at its ends. The
 // pick shows at once, in a list beside the rail (components/PanelSwitcher.tsx)
@@ -27,6 +28,9 @@
 // and so does the window losing the focus, but an agent's: it waits for the
 // release, or is dropped. Escape leaves all as it was. A hidden sidebar's
 // first step opens it on the tool it showed last, as view.panel.next does.
+// With panels placed at the bottom too, the rail has two groups: a swipe
+// steps through the group of the panel shown last (the right sidebar's or
+// the dock's, railPool.ts swipePlace), as the dock shows the one picked.
 // What is left of a stroke after the pick (its momentum) scrolls nothing,
 // and picks nothing while the key is held on; once the key was let go, a
 // wheel event with it held again starts the next swipe at once.
@@ -34,14 +38,14 @@
 // events; nothing while a dialog is open.
 import { create } from 'zustand';
 import { actions, attentionList, current, focusAttention } from './actions';
-import { shownTabs } from './detachedWindow';
+import { isDetachedWindow, shownTabs } from './detachedWindow';
 import { keyContext } from './keymap';
 import { isMac } from './keys';
 import { getPrefs, type SwipeDirection } from './prefs';
 import { host, hostCaps } from './host';
-import { railPool, sidebarPanel } from './railPool';
+import { dockPanel, railPool, sidebarPanel, swipePlace } from './railPool';
 import { tabId } from './state/multiSelect';
-import { useStore } from './state/store';
+import { panelPlace, useStore } from './state/store';
 import { STREAM_GAP_MS, STROKE_GAP_MS, SwipeSteps, type Step } from './swipeSteps';
 
 /** Without a swipe or a release seen for this long, the pick is taken. */
@@ -66,6 +70,10 @@ export interface SwipePick {
 }
 
 export const useSwipe = create<SwipePick>(() => ({ ids: [], index: -1, open: false }));
+
+/** The settings tab's id among the tabs a swipe goes through, as the bar
+ * names its row (Workspace.tsx); the bar's last while it is open. */
+export const SETTINGS_TAB_ID = 'settings';
 
 /** The items a swipe goes through, and how the one picked is shown. */
 interface Target {
@@ -103,14 +111,19 @@ const isWorkspaceRow = (r: HTMLElement) => r.dataset.wsId !== undefined;
 const targets: Record<SwipeTarget, Target> = {
   panel: {
     list() {
-      const pool = railPool();
+      const place = swipePlace();
+      const pool = railPool(place);
       if (!pool.length) return undefined;
       const ids = pool.map((p) => p.id);
-      return { ids, shown: ids.indexOf(useStore.getState().panel ?? ''), opens: ids.indexOf(sidebarPanel(pool) ?? '') };
+      const s = useStore.getState();
+      const [shown, opens] = place === 'bottom' ? [s.dock, dockPanel(pool)] : [s.panel, sidebarPanel(pool)];
+      return { ids, shown: ids.indexOf(shown ?? ''), opens: ids.indexOf(opens ?? '') };
     },
     show(id) {
       const s = useStore.getState();
-      if (id !== s.panel && railPool().some((p) => p.id === id)) s.setPanel(id);
+      const place = panelPlace(id, s.panelPlaces);
+      // Shown where it is placed (setPanel): the sidebar or the dock.
+      if (id !== (place === 'bottom' ? s.dock : s.panel) && railPool(place).some((p) => p.id === id)) s.setPanel(id);
     },
   },
   workspace: {
@@ -140,13 +153,19 @@ const targets: Record<SwipeTarget, Target> = {
     list() {
       const c = current();
       const tabs = c?.ws ? shownTabs(c.m, c.ws) : [];
-      if (!c || tabs.length < 2) return undefined;
-      return { ids: tabs.map(({ tb }) => tabId(tb)), shown: tabs.findIndex(({ i }) => i === c.tabIndex), opens: 0 };
+      const settings = isDetachedWindow() ? undefined : useStore.getState().settingsTab;
+      const ids = tabs.map(({ tb }) => tabId(tb));
+      if (settings) ids.push(SETTINGS_TAB_ID);
+      if (ids.length < 2) return undefined;
+      const shown = settings?.active ? ids.length - 1 : tabs.findIndex(({ i }) => i === c?.tabIndex);
+      return { ids, shown, opens: 0 };
     },
     show(id) {
+      if (id === SETTINGS_TAB_ID) return useStore.getState().showSettingsTab(true);
       const c = current();
       const at = c?.ws ? shownTabs(c.m, c.ws).find(({ tb }) => tabId(tb) === id) : undefined;
-      if (c?.ws && at && at.i !== c.tabIndex) actions.selectTab(c.m, c.ws.id, at.i);
+      // The layout's tab selected under the settings tab is shown again too.
+      if (c?.ws && at && (at.i !== c.tabIndex || useStore.getState().settingsTab?.active)) actions.selectTab(c.m, c.ws.id, at.i);
     },
   },
 };

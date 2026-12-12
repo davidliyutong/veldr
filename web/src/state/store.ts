@@ -1,7 +1,8 @@
 import { create } from 'zustand';
 import type { MachineState } from '../lib/machine';
 import { storage } from '../brand';
-import { setToastSink } from '../ui/toast';
+import { setToastDismiss, setToastSink, type KitToastKind } from '../ui/toast';
+import { markToastLeaving } from '../ui/notifyHistory';
 
 /** Something being renamed in place: a terminal's pane, a tab (id: the
  * workspace's id and the tab's index), a workspace, or an SSH machine. */
@@ -25,17 +26,15 @@ export interface ToastAction {
   hold?(paused: boolean, leftMs: number): void;
 }
 
-/** How a toast looks: plain, or with the icon and bar of a warning or a
- * failure. Only these two have a color: most toasts report something done. */
-export type ToastKind = 'info' | 'warning' | 'error';
+/** How a toast looks (ui/toast.ts): plain, a success, a warning, a failure,
+ * or something done its action takes back. */
+export type ToastKind = KitToastKind;
 
-export type ToastPosition = 'bottom-right' | 'bottom-left';
-
+/** A toast of the window's notification area (ui/notifications.tsx). */
 export interface Toast {
   id: number;
   msg: string;
   kind?: ToastKind;
-  position?: ToastPosition;
   action?: ToastAction;
 }
 
@@ -118,8 +117,16 @@ export function loadSettingsTab(): SettingsTab | undefined {
 
 /** The sidebar's default width and the range it can be dragged in. */
 export const SIDEBAR_WIDTH = { def: 260, min: 180, max: 520 };
-/** The right sidebar's (plugins' panels). */
-export const PANEL_WIDTH = { def: 320, min: 220, max: 720 };
+/** The right sidebar's (plugins' panels), one width for every panel: each
+ * panel lays out at the least. */
+export const PANEL_WIDTH = { def: 320, min: 260, max: 720 };
+/** The dock's (the panel under the panes) default height and the range it
+ * can be dragged in; the page keeps room for the panes above it besides. */
+export const DOCK_HEIGHT = { def: 240, min: 120, max: 1200 };
+
+/** Where a panel is shown: in the right sidebar, or in the dock under the
+ * panes. Every panel can be in either; plugins do not choose. */
+export type PanelPlace = 'right' | 'bottom';
 
 export interface UIState {
   connected: boolean;
@@ -145,14 +152,34 @@ export interface UIState {
   panel?: string;
   /** The last panel shown, which showing the right sidebar again brings back. */
   lastPanel?: string;
+  /** The right sidebar's width, the same whichever panel it shows. */
   panelWidth: number;
+  /** The panel the dock under the panes shows (one placed at the bottom),
+   * none while it is hidden. */
+  dock?: string;
+  /** The last panel the dock showed, which showing it again brings back. */
+  lastDock?: string;
+  /** The dock's height in pixels. */
+  dockHeight: number;
+  /** The dock takes the whole of the panes' area (until it is hidden). */
+  dockMaximized: boolean;
+  /** The panels placed at the bottom; any other is at the right. Kept in
+   * this browser. */
+  panelPlaces: Record<string, PanelPlace>;
+  /** Where a panel was shown last: the group of the rail a swipe steps
+   * through. */
+  lastPlace: PanelPlace;
+  /** What each panel instance (`<panel>#<instance>`: the sidebar's, or a
+   * pane's) is pinned to; one not listed follows the pane
+   * (state/panelScope.ts). Kept in this browser. */
+  panelScopes: Record<string, PanelScopePin>;
   renaming?: Renaming;
   toasts: Toast[];
   auth?: string;
   /** Machines with a terminal core action (start, stop, restart) under way. */
   hcBusy: Record<string, true>;
   setHcBusy(m: string, busy: boolean): void;
-  /** The add-machine dialog is open. */
+  /** The Add Machine dialog is open (components/AddMachineDialog.tsx). */
   addMachine: boolean;
   /** The user's level (/api/config) is below operate: the UI only shows
    * and offers no changes (view only, access.ts canOperate). */
@@ -179,13 +206,23 @@ export interface UIState {
   /** Changes what the open settings tab shows (its page, scope, search). */
   setSettingsView(patch: Partial<SettingsView>): void;
   setSidebarWidth(w: number): void;
-  /** Shows a panel in the right sidebar, or hides it (undefined). */
+  /** Shows a panel where it is placed: in the right sidebar, or in the dock
+   * when it is at the bottom; undefined hides the right sidebar. */
   setPanel(id: string | undefined): void;
   setPanelWidth(w: number): void;
+  /** Shows a panel placed at the bottom in the dock (one at the right goes
+   * to the right sidebar), or hides the dock (undefined). */
+  setDock(id: string | undefined): void;
+  setDockHeight(h: number): void;
+  setDockMaximized(on: boolean): void;
+  /** Places a panel at the right or the bottom; shown, it goes along. */
+  setPanelPlace(id: string, place: PanelPlace): void;
+  /** Pins a panel instance's scope, or (undefined) lets it follow again. */
+  setPanelScope(key: string, pin: PanelScopePin | undefined): void;
   setRenaming(r: Renaming | undefined): void;
   /** Shows a toast for ttl ms (default: 5 s, 15 s with an action, or the
    * action's own) and returns its id. */
-  toast(msg: string, action?: ToastAction, ttl?: number, kind?: ToastKind, position?: ToastPosition): number;
+  toast(msg: string, action?: ToastAction, ttl?: number, kind?: ToastKind): number;
   openAuth(m?: string): void;
   openAddMachine(open: boolean): void;
   /** Status bar widget ids hidden in this browser. */
@@ -207,9 +244,12 @@ export interface UIState {
 
 let toastSeq = 0;
 
-/** What earlier versions kept in the browser for the VS Code panel beside
- * the panes, which VS Code panes replaced: dropped once. */
-const DROPPED_PREFS = ['docks', 'dockWidth', 'dockHeight'];
+/** Keys of earlier versions that nothing reads, removed at load: the VS Code
+ * panel beside the panes (docks, dockWidth), which VS Code panes replaced,
+ * and a width per panel of the right sidebar (panelWidths), which one width
+ * for every panel replaced. (dockHeight, a height in pixels too, is the
+ * dock's own key.) */
+const DROPPED_PREFS = ['docks', 'dockWidth', 'panelWidths'];
 
 function dropOldPrefs() {
   try {
@@ -234,14 +274,68 @@ export function savePref(key: string, v: unknown) {
 
 dropOldPrefs();
 
-const PANEL_WIDTHS_KEY = 'panelWidths';
+const PANEL_WIDTH_KEY = 'panelWidth';
+const PANEL_SCOPES_KEY = 'panelScopes';
+const PANEL_PLACES_KEY = 'panelPlaces';
+const DOCK_KEY = 'dock';
+const DOCK_HEIGHT_KEY = 'dockHeight';
 
-/** The width of a panel of the right sidebar: its own once it was sized,
- * else the one last given to any panel. */
-function panelWidthOf(panel: string | undefined): number {
-  const own = panel ? loadPref<Record<string, number>>(PANEL_WIDTHS_KEY, {})[panel] : undefined;
-  const w = typeof own === 'number' && Number.isFinite(own) ? own : loadPref('panelWidth', PANEL_WIDTH.def);
-  return Math.min(PANEL_WIDTH.max, Math.max(PANEL_WIDTH.min, w));
+/** Where a panel is placed: at the bottom when listed so, else at the right. */
+export function panelPlace(id: string, places: Readonly<Record<string, PanelPlace>> = useStore.getState().panelPlaces): PanelPlace {
+  return places[id] === 'bottom' ? 'bottom' : 'right';
+}
+
+/** Whether a panel is shown, in the right sidebar or in the dock. */
+export function panelShown(id: string, s: Pick<UIState, 'panel' | 'dock'> = useStore.getState()): boolean {
+  return s.panel === id || s.dock === id;
+}
+
+/** The panels placed at the bottom, as saved (panel id → 'right' |
+ * 'bottom'; one not listed is at the right). */
+function loadPlaces(): Record<string, PanelPlace> {
+  const raw = loadPref<unknown>(PANEL_PLACES_KEY, {});
+  const out: Record<string, PanelPlace> = {};
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    for (const [id, place] of Object.entries(raw)) if (id && place === 'bottom') out[id] = 'bottom';
+  }
+  return out;
+}
+
+const clampDock = (h: number) => Math.round(Math.min(DOCK_HEIGHT.max, Math.max(DOCK_HEIGHT.min, h)));
+
+function loadDockHeight(): number {
+  const h = loadPref<unknown>(DOCK_HEIGHT_KEY, DOCK_HEIGHT.def);
+  return clampDock(typeof h === 'number' && Number.isFinite(h) ? h : DOCK_HEIGHT.def);
+}
+
+/** The panels shown as saved, each where it is placed now. */
+function loadShown(places: Record<string, PanelPlace>): { panel?: string; dock?: string } {
+  const str = (x: unknown) => (typeof x === 'string' && x ? x : undefined);
+  const panel = str(loadPref<unknown>('panel', null));
+  const dock = str(loadPref<unknown>(DOCK_KEY, null));
+  return {
+    panel: panel && panelPlace(panel, places) === 'right' ? panel : undefined,
+    dock: dock && panelPlace(dock, places) === 'bottom' ? dock : undefined,
+  };
+}
+
+const placesAtLoad = loadPlaces();
+const shownAtLoad = loadShown(placesAtLoad);
+
+/** What a panel is pinned to: a machine, and on it a workspace or a
+ * repository (a folder of it). */
+export interface PanelScopePin {
+  m: string;
+  ws?: string;
+  repo?: string;
+}
+
+const clampPanel = (w: number) => Math.round(Math.min(PANEL_WIDTH.max, Math.max(PANEL_WIDTH.min, w)));
+
+/** The right sidebar's width as saved, within its range. */
+function loadPanelWidth(): number {
+  const w = loadPref<unknown>(PANEL_WIDTH_KEY, PANEL_WIDTH.def);
+  return clampPanel(typeof w === 'number' && Number.isFinite(w) ? w : PANEL_WIDTH.def);
 }
 
 function loadZoomed(): PaneRef | undefined {
@@ -255,9 +349,16 @@ export const useStore = create<UIState>((set, get) => ({
   machines: {},
   sidebarOpen: loadPref('sidebarOpen', true),
   sidebarWidth: loadPref('sidebarWidth', SIDEBAR_WIDTH.def),
-  panel: loadPref<string | null>('panel', null) ?? undefined,
+  panel: shownAtLoad.panel,
   lastPanel: loadPref<string | null>('lastPanel', null) ?? undefined,
-  panelWidth: panelWidthOf(loadPref<string | null>('panel', null) ?? undefined),
+  panelWidth: loadPanelWidth(),
+  dock: shownAtLoad.dock,
+  lastDock: shownAtLoad.dock,
+  dockHeight: loadDockHeight(),
+  dockMaximized: false,
+  panelPlaces: placesAtLoad,
+  lastPlace: shownAtLoad.dock && !shownAtLoad.panel ? 'bottom' : 'right',
+  panelScopes: loadPref<Record<string, PanelScopePin>>(PANEL_SCOPES_KEY, {}),
   // The pane shown alone in its tab comes back with the page (a pane that
   // is gone by then is no longer zoomed: Workspace.tsx).
   zoomed: loadZoomed(),
@@ -350,19 +451,56 @@ export const useStore = create<UIState>((set, get) => ({
     set({ sidebarWidth: width });
   },
   setPanel: (panel) => {
+    // A panel placed at the bottom shows in the dock, whoever asks.
+    if (panel && panelPlace(panel, get().panelPlaces) === 'bottom') return get().setDock(panel);
     savePref('panel', panel ?? null);
     if (panel) savePref('lastPanel', panel);
-    // Each panel has the width it was given: a diff's is not a file tree's.
-    set(panel ? { panel, lastPanel: panel, panelWidth: panelWidthOf(panel) } : { panel: undefined });
+    // The width stays: switching panels never moves the panes.
+    set(panel ? { panel, lastPanel: panel, lastPlace: 'right' } : { panel: undefined });
+  },
+  setDock: (dock) => {
+    if (dock && panelPlace(dock, get().panelPlaces) === 'right') return get().setPanel(dock);
+    savePref(DOCK_KEY, dock ?? null);
+    // Hidden, it is no longer maximized: shown again, the panes show too.
+    set(dock ? { dock, lastDock: dock, lastPlace: 'bottom' } : { dock: undefined, dockMaximized: false });
+  },
+  setDockHeight: (h) => {
+    const height = clampDock(h);
+    if (height === get().dockHeight) return;
+    savePref(DOCK_HEIGHT_KEY, height);
+    set({ dockHeight: height });
+  },
+  setDockMaximized: (on) => {
+    if (on === get().dockMaximized || (on && !get().dock)) return;
+    set({ dockMaximized: on });
+  },
+  setPanelPlace: (id, place) => {
+    const s = get();
+    if (!id || panelPlace(id, s.panelPlaces) === place) return;
+    const { [id]: _was, ...rest } = s.panelPlaces;
+    const panelPlaces: Record<string, PanelPlace> = place === 'bottom' ? { ...rest, [id]: 'bottom' } : rest;
+    savePref(PANEL_PLACES_KEY, panelPlaces);
+    set({ panelPlaces });
+    // Shown where it was, it is shown where it goes.
+    if (place === 'bottom' && s.panel === id) {
+      get().setPanel(undefined);
+      get().setDock(id);
+    } else if (place === 'right' && s.dock === id) {
+      get().setDock(undefined);
+      get().setPanel(id);
+    }
   },
   setPanelWidth: (w) => {
-    const width = Math.round(Math.min(PANEL_WIDTH.max, Math.max(PANEL_WIDTH.min, w)));
+    const width = clampPanel(w);
     if (width === get().panelWidth) return;
-    const panel = get().panel;
-    // The panel's own width, and the one a panel never sized starts with.
-    if (panel) savePref(PANEL_WIDTHS_KEY, { ...loadPref<Record<string, number>>(PANEL_WIDTHS_KEY, {}), [panel]: width });
-    savePref('panelWidth', width);
+    savePref(PANEL_WIDTH_KEY, width);
     set({ panelWidth: width });
+  },
+  setPanelScope: (key, pin) => {
+    const { [key]: _was, ...rest } = get().panelScopes;
+    const panelScopes = pin ? { ...rest, [key]: pin } : rest;
+    savePref(PANEL_SCOPES_KEY, panelScopes);
+    set({ panelScopes });
   },
   setRenaming: (renaming) => set({ renaming }),
   openAuth: (auth) => set({ auth }),
@@ -421,9 +559,9 @@ export const useStore = create<UIState>((set, get) => ({
     set({ railOrder: [] });
   },
   sshLogin: true,
-  toast: (msg, action, ttl, kind, position) => {
+  toast: (msg, action, ttl, kind) => {
     const id = ++toastSeq;
-    set((s) => ({ toasts: [...s.toasts, { id, msg, action, kind, position }] }));
+    set((s) => ({ toasts: [...s.toasts, { id, msg, action, kind }] }));
     // A toast with an action waits longer for the click.
     if (!action?.sticky) armToast(id, action?.ttl ?? ttl ?? (action ? 15000 : 5000), action);
     return id;
@@ -457,6 +595,8 @@ function armToast(id: number, ms: number, action?: ToastAction) {
   if (toastsPaused) return;
   clock.timer = setTimeout(() => {
     toastClocks.delete(id);
+    // Its time ran out: the notification history keeps it as unseen.
+    markToastLeaving(id, 'expired');
     useStore.setState((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
   }, ms);
 }
@@ -510,6 +650,10 @@ useStore.subscribe((s) => {
 
 // The kit's toasts (ui/toast.ts: undoToast, copyWithFeedback) are these.
 setToastSink((msg, action, ttl, kind) => useStore.getState().toast(msg, action, ttl, kind));
+// An Undo taken from the undo history takes its toast away.
+setToastDismiss((id) =>
+  useStore.setState((s) => (s.toasts.some((x) => x.id === id) ? { toasts: s.toasts.filter((x) => x.id !== id) } : s)),
+);
 
 type Setter = (p: Partial<UIState>) => void;
 
@@ -521,6 +665,21 @@ export function orderRailItems<T extends { id: string }>(items: readonly T[], or
     .map((item, idx) => ({ item, idx, r: rank.get(item.id) ?? Infinity }))
     .sort((a, b) => a.r - b.r || a.idx - b.idx)
     .map((x) => x.item);
+}
+
+/** Puts `id` at insertion slot `slot` of a group of the rail (`groupIds`, the
+ * ids it shows in order), from that group (moveRailId) or from the other:
+ * then before the item at the slot, or after the group's last, or at the
+ * end when the group shows none. */
+export function placeRailId(fullOrder: readonly string[], groupIds: readonly string[], id: string, slot: number): string[] {
+  if (groupIds.includes(id)) return moveRailId(fullOrder, groupIds, id, slot);
+  const out = fullOrder.filter((x) => x !== id);
+  const clamped = Math.max(0, Math.min(groupIds.length, slot));
+  const before = groupIds[clamped];
+  const after = groupIds[clamped - 1];
+  const at = before !== undefined ? out.indexOf(before) : after !== undefined ? out.indexOf(after) + 1 : out.length;
+  out.splice(at < 0 ? out.length : at, 0, id);
+  return out;
 }
 
 /** Moves `id` to insertion slot `slot` among `visibleIds`, preserving any hidden

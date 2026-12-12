@@ -32,12 +32,10 @@ function serveHome(prefix: string, ...instances: string[]): string {
   return home;
 }
 
+type StartedServe = { child: ChildProcessWithoutNullStreams; ready: Promise<Record<string, unknown>> };
+
 /** Starts `serve` on a new instance in home and resolves with its ready line. */
-function startServe(
-  home: string,
-  inst: string,
-  extra: string[] = [],
-): { child: ChildProcessWithoutNullStreams; ready: Promise<Record<string, unknown>> } {
+function startServe(home: string, inst: string, extra: string[] = []): StartedServe {
   const child = spawn(process.execPath, [join(import.meta.dir, 'main.ts'), 'serve', '--instance', inst, '--parent-stdio', ...extra], {
     env: { PATH: process.env.PATH ?? '', HOME: home },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -150,71 +148,50 @@ describe('serve', () => {
   });
 
   // The executable refuses to start with credentials in a download URL or with removed browser flags.
-  test('the hub refuses credentials in download URLs and removed browser flags', () => {
-    const home = serveHome('serve-url-', 'e2e-serve-url', 'e2e-serve-flag');
-    try {
-      for (const args of [
-        ['--npm-registry', 'https://u:p@mirror.example/npm'],
-        ['--npm-registry', 'https://mirror.example/npm?token=x'],
-        ['--npm-registry', 'https://mirror.example/npm#y'],
-        ['--code-server-url', 'https://u:p@mirror.example/v{version}/{file}'],
-      ]) {
-        const r = spawnSync(process.execPath, [join(import.meta.dir, 'main.ts'), 'serve', '--instance', 'e2e-serve-url', ...args], {
-          env: { PATH: process.env.PATH ?? '', HOME: home },
-          encoding: 'utf8',
-          timeout: 30_000,
-        });
-        expect([args[1], r.status]).toEqual([args[1], 1]);
-        expect(r.stderr).toContain(`${args[0]}: `);
-        expect(r.stderr).not.toContain('u:p');
+  extended(
+    'the hub refuses credentials in download URLs and removed browser flags',
+    () => {
+      const home = serveHome('serve-url-', 'e2e-serve-url', 'e2e-serve-flag');
+      try {
+        for (const args of [
+          ['--npm-registry', 'https://u:p@mirror.example/npm'],
+          ['--npm-registry', 'https://mirror.example/npm?token=x'],
+          ['--npm-registry', 'https://mirror.example/npm#y'],
+          ['--code-server-url', 'https://u:p@mirror.example/v{version}/{file}'],
+        ]) {
+          const r = spawnSync(process.execPath, [join(import.meta.dir, 'main.ts'), 'serve', '--instance', 'e2e-serve-url', ...args], {
+            env: { PATH: process.env.PATH ?? '', HOME: home },
+            encoding: 'utf8',
+            timeout: 30_000,
+          });
+          expect([args[1], r.status]).toEqual([args[1], 1]);
+          expect(r.stderr).toContain(`${args[0]}: `);
+          expect(r.stderr).not.toContain('u:p');
+        }
+        for (const flag of ['--listen=127.0.0.1:7780', '--local-only', '--user-header=Remote-User', '--allowed-origin=https://a.test']) {
+          const r = spawnSync(process.execPath, [join(import.meta.dir, 'main.ts'), 'serve', '--instance', 'e2e-serve-flag', flag], {
+            env: { PATH: process.env.PATH ?? '', HOME: home },
+            encoding: 'utf8',
+            timeout: 30_000,
+          });
+          expect([flag, r.status]).toEqual([flag, 1]);
+        }
+      } finally {
+        rmSync(home, { recursive: true, force: true });
       }
-      for (const flag of ['--listen=127.0.0.1:7780', '--local-only', '--user-header=Remote-User', '--allowed-origin=https://a.test']) {
-        const r = spawnSync(process.execPath, [join(import.meta.dir, 'main.ts'), 'serve', '--instance', 'e2e-serve-flag', flag], {
-          env: { PATH: process.env.PATH ?? '', HOME: home },
-          encoding: 'utf8',
-          timeout: 30_000,
-        });
-        expect([flag, r.status]).toEqual([flag, 1]);
-      }
-    } finally {
-      rmSync(home, { recursive: true, force: true });
-    }
-  }, 60_000);
+    },
+    60_000,
+  );
 
-  test.skipIf(process.platform === 'win32')(
+  extended(
     'headless serve binds only client.sock (0600) with no TCP listener',
     async () => {
+      if (process.platform === 'win32') return;
       const inst = `e2e-sock-${process.pid}`;
       const home = serveHome('serve-sock-', inst);
-      const child = spawn(process.execPath, [join(import.meta.dir, 'main.ts'), 'serve', '--instance', inst, '--parent-stdio'], {
-        env: { PATH: process.env.PATH ?? '', HOME: home },
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      let stderr = '';
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', (chunk: string) => (stderr += chunk));
+      const { child, ready: readyPromise } = startServe(home, inst);
       try {
-        const ready = await new Promise<Record<string, unknown>>((resolve, reject) => {
-          let buf = '';
-          const timer = setTimeout(() => reject(new Error(`timed out waiting for ready; stderr:\n${stderr}`)), 15_000);
-          child.stdout.setEncoding('utf8');
-          child.stdout.on('data', (chunk: string) => {
-            buf += chunk;
-            const nl = buf.indexOf('\n');
-            if (nl >= 0) {
-              clearTimeout(timer);
-              try {
-                resolve(JSON.parse(buf.slice(0, nl)) as Record<string, unknown>);
-              } catch (e) {
-                reject(e);
-              }
-            }
-          });
-          child.once('exit', (code) => {
-            clearTimeout(timer);
-            reject(new Error(`serve exited early with ${code}; stderr:\n${stderr}`));
-          });
-        });
+        const ready = await readyPromise;
 
         expect(ready.event).toBe('ready');
         expect(ready.url).toBeUndefined();
@@ -235,17 +212,7 @@ describe('serve', () => {
           expect(lsof.stdout.trim()).toBe('');
         }
       } finally {
-        child.stdin.end();
-        await new Promise<void>((resolve) => {
-          const t = setTimeout(() => {
-            child.kill('SIGKILL');
-            resolve();
-          }, 5_000);
-          child.once('exit', () => {
-            clearTimeout(t);
-            resolve();
-          });
-        });
+        await stopServe(child);
         rmSync(home, { recursive: true, force: true });
       }
     },

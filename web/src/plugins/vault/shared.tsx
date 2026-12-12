@@ -1,6 +1,6 @@
 // What the vault panel's tabs share.
 import { t } from '../../i18n';
-import type { PickerItem } from '../../components/Picker';
+import type { DropdownItem } from '../../ui';
 import type { MachineState } from '../../lib/machine';
 
 /** The machines to choose from: the hub's, with their state, and any
@@ -9,8 +9,8 @@ export function machineItems(
   order: string[],
   machines: Record<string, MachineState | undefined>,
   picked: readonly string[] = [],
-): PickerItem[] {
-  const items: PickerItem[] = order.map((m) => ({
+): DropdownItem[] {
+  const items: DropdownItem[] = order.map((m) => ({
     value: m,
     label: machines[m]?.label ?? m,
     icon: <span className={`mstatus ms-${machines[m]?.status ?? 'idle'}`} />,

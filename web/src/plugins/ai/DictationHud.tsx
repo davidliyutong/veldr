@@ -2,16 +2,21 @@
 // by its target (above a chat composer, at the bottom of a terminal's pane,
 // at an editor's cursor; the bottom of the workspace without one), drawn
 // over the page (a portal to the body, opaque under window materials). It
-// stays until Esc or Done: the state (listening with its level, paused,
+// stays until Esc (or its head's ×, which does what Esc does) or Done: the state (listening with its level, paused,
 // connecting), where the text goes, the last two texts added (a terminal's
 // text to check and edit before Insert), then Pause (Enter) or Resume, AI
 // Polish of what the session added, Undo of the last sentence, and Done.
 // How push-to-talk's key pauses while it listens is one line of the head,
-// cut short when there is no room, so the buttons below never move.
-import { memo, useEffect, useMemo, useRef } from 'react';
+// cut short when there is no room (whole in its tooltip), so the buttons
+// below never move. A button that cannot act says why in its tooltip. It is
+// a float of the overlay stack: once it closes with the keyboard in it, the
+// keyboard goes to the place the text went to; Escape discards what was not
+// inserted yet, and the toast that says so offers to restore it.
+import { memo, useCallback, useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, CircleAlert, FileCode, MessageSquare, Mic, Pause, Play, Sparkles, SquareTerminal, Undo2 } from 'lucide-react';
+import { Check, CircleAlert, FileCode, MessageSquare, Mic, Pause, Play, Sparkles, SquareTerminal, Undo2, X } from 'lucide-react';
 import { t } from '../../i18n';
+import { disabledTriggerProps, IconButton, Tooltip, Truncate, type DisabledReason } from '../../ui';
 import { Spinner } from '../../ui/Spinner';
 import { copyWithFeedback, showToast, UNDO_TTL } from '../../ui/toast';
 import { useKeys } from '../../keybindings';
@@ -20,11 +25,11 @@ import { gestureOf, keyLabel } from '../../keys';
 import { selectScope } from '../../selectionScope';
 import { useTerminalAiHooks } from '../../term/aiHooks';
 import { useAnchoredFloat } from '../../components/anchoredFloat';
+import { useOverlay } from '../../ui/overlay';
 import { useDictation, type DictationPhase } from './dictation';
-import { useEscapeLayer } from './escape';
 import { PUSH_TO_TALK, usePushToTalk } from './pushToTalk';
 import { useAi } from './state';
-import { dictationTargetSpot, dictationTargetWatch, type DictationTargetKind } from './targets';
+import { dictationTargetSpot, dictationTargetWatch, focusDictationTarget, type DictationTargetKind } from './targets';
 
 const KIND_ICON = { chat: MessageSquare, terminal: SquareTerminal, editor: FileCode } as const;
 const KIND_LABEL = { chat: 'ai.speech.target.chat', terminal: 'ai.speech.target.terminal', editor: 'ai.speech.target.editor' } as const;
@@ -40,24 +45,53 @@ export function pushToTalkHint(mode: 'held' | 'latched' | undefined, key: string
   return g ? t('ai.speech.tapHint', { key: keyLabel(g.modifier) }) : t('ai.speech.pressHint', { key: keyLabel(key) });
 }
 
-/** "→ Chat · Claude": where the text goes. */
+/** "→ Chat · Claude": where the text goes (the pane the keyboard goes back
+ * to), said whole in its tooltip and to a screen reader. */
 function TargetLabel({ kind, label }: { kind?: DictationTargetKind; label?: string }) {
   if (!kind) return null;
   const Icon = KIND_ICON[kind];
   const text = label ? `${t(KIND_LABEL[kind])} · ${label}` : t(KIND_LABEL[kind]);
+  const goes = t('ai.speech.goesTo', { target: text });
   return (
-    <span className="ai-dictation-target" title={text}>
-      <span aria-hidden>→</span>
-      <Icon aria-hidden />
-      <span className="ellipsis">{text}</span>
-    </span>
+    <Tooltip content={goes}>
+      <span className="ai-dictation-target" role="note" aria-label={goes} data-dictation-target={kind}>
+        <span aria-hidden>→</span>
+        <Icon aria-hidden />
+        <span className="ellipsis" aria-hidden>
+          {text}
+        </span>
+      </span>
+    </Tooltip>
+  );
+}
+
+/** A button of the HUD's foot: its hint, and why it cannot act now. */
+function FootButton({
+  hint,
+  reason,
+  className,
+  onPress,
+  children,
+}: {
+  hint?: string;
+  reason?: DisabledReason;
+  className: string;
+  onPress(): void;
+  children: ReactNode;
+}) {
+  return (
+    <Tooltip content={hint} disabledReason={reason}>
+      <button type="button" className={className} onClick={onPress} {...disabledTriggerProps(reason)}>
+        {children}
+      </button>
+    </Tooltip>
   );
 }
 
 function StateLabel({ phase, flushing, autoPaused }: { phase: DictationPhase; flushing: boolean; autoPaused: boolean }) {
   if (phase === 'listening')
     return (
-      <span className="ai-dictation-state is-recording">
+      <span className="ai-dictation-state" data-recording="">
         <span className="ai-dictation-dot" aria-hidden />
         {t('ai.speech.listening')}
       </span>
@@ -129,11 +163,15 @@ export function DictationHud() {
     if (showBuffer && phase === 'paused' && !flushing && hasBuffer) inputRef.current?.focus();
   }, [showBuffer, phase, flushing, hasBuffer]);
 
-  // Escape ends the session started any way (button, push-to-talk, the
-  // palette), or closes an error; only when no float opened later. Text
-  // dictated and not inserted yet goes with it: a toast says so and keeps
-  // it a while, to copy.
-  useEscapeLayer(visible, () => {
+  // Escape (and the head's ×) ends the session started any way (button,
+  // push-to-talk, the palette), or closes an error; Escape only when it is
+  // the overlay on top (the overlay stack). Text dictated and not inserted
+  // yet goes with it: a toast says so and keeps it a while, to copy. A
+  // press outside leaves it; once it closes with the keyboard in it, the
+  // keyboard goes to the place the text went to.
+  const lastTarget = useRef(target);
+  if (target) lastTarget.current = target;
+  const discard = () => {
     const { buffer: kept, target: prevTarget } = useDictation.getState();
     cancel();
     if (kept.trim())
@@ -145,7 +183,25 @@ export function DictationHud() {
           else void copyWithFeedback(kept);
         },
       });
+  };
+  const overlay = useOverlay<HTMLDivElement>({
+    layer: 'popover',
+    open: visible,
+    closeOnOutside: false,
+    returnFocus: () => focusDictationTarget(lastTarget.current),
+    onClose: (reason) => {
+      if (reason === 'escape') discard();
+    },
   });
+  const floatRef = float.ref;
+  const overlayRef = overlay.ref;
+  const setRoot = useCallback(
+    (el: HTMLDivElement | null) => {
+      floatRef(el);
+      overlayRef(el);
+    },
+    [floatRef, overlayRef],
+  );
 
   // Enter while listening pauses (and sends nothing to the place the
   // keyboard is in); while paused it is the target's again (a chat sends).
@@ -213,7 +269,14 @@ export function DictationHud() {
   // A portal whose React parent is the status bar: a right click in it
   // stays here (the browser's menu of the text), never the bar's menu.
   return createPortal(
-    <div ref={float.ref} className="ai-dictation" data-float="" style={float.style} onContextMenu={(e) => e.stopPropagation()}>
+    <div
+      ref={setRoot}
+      className="ai-dictation"
+      data-float=""
+      {...overlay.props}
+      style={float.style}
+      onContextMenu={(e) => e.stopPropagation()}
+    >
       <div className={`ai-dictation-panel${isLive ? ' is-live' : ''}`} role="dialog" aria-label={t('ai.speech.hudTitle')}>
         <div className="ai-dictation-head">
           <StateLabel phase={phase} flushing={flushing} autoPaused={autoPaused} />
@@ -224,13 +287,10 @@ export function DictationHud() {
               {t(polishing ? 'ai.speech.polishing' : 'ai.speech.working')}
             </span>
           )}
-          {pttHint && (
-            <span className="ai-dictation-hint small muted ellipsis" title={pttHint}>
-              {pttHint}
-            </span>
-          )}
+          {pttHint && <Truncate text={pttHint} className="ai-dictation-hint small muted" />}
           <span className="spacer" />
           <TargetLabel kind={target?.kind} label={target?.label} />
+          <IconButton icon={X} label={t('ai.close')} shortcut={keyLabel('escape')} data-dictation-close="" onPress={discard} />
         </div>
 
         {body}
@@ -250,31 +310,46 @@ export function DictationHud() {
                   <Pause /> {t('ai.speech.pause')} <kbd>↵</kbd>
                 </button>
               ) : (
-                <button type="button" className="ghost sm" disabled={flushing} onClick={() => void resume()}>
+                <FootButton className="ghost sm" reason={flushing ? 'running' : undefined} onPress={() => void resume()}>
                   <Play /> {t('ai.speech.resume')}
-                </button>
+                </FootButton>
               )}
-              <button
-                type="button"
+              <FootButton
                 className="ghost sm"
-                disabled={polishing || !polishReady || (showBuffer ? !hasBuffer : recent.length === 0)}
-                title={polishReady ? t('ai.speech.polishHint') : t('ai.speech.polishNotConfigured')}
-                onClick={() => void polish()}
+                hint={t('ai.speech.polishHint')}
+                reason={
+                  polishing
+                    ? 'running'
+                    : !polishReady
+                      ? { text: t('ai.speech.polishNotConfigured') }
+                      : (showBuffer ? !hasBuffer : recent.length === 0)
+                        ? { text: t('ai.speech.nothingToPolish') }
+                        : undefined
+                }
+                onPress={() => void polish()}
               >
                 <Sparkles /> {t('ai.speech.polish')}
-              </button>
-              <button type="button" className="ghost sm" disabled={!canUndo || polishing} onClick={() => undo()}>
+              </FootButton>
+              <FootButton
+                className="ghost sm"
+                reason={polishing ? 'running' : !canUndo ? { text: t('ai.speech.nothingToUndo') } : undefined}
+                onPress={() => undo()}
+              >
                 <Undo2 /> {t('ai.speech.undo')}
-              </button>
+              </FootButton>
               <span className="spacer" />
               {showBuffer && (
-                <button type="button" className="sm" disabled={!hasBuffer} onClick={() => insertBuffer()}>
+                <FootButton
+                  className="sm"
+                  reason={hasBuffer ? undefined : { text: t('ai.speech.nothingToInsert') }}
+                  onPress={() => insertBuffer()}
+                >
                   {t('ai.speech.insert')}
-                </button>
+                </FootButton>
               )}
-              <button type="button" className="primary sm" title={t('ai.speech.closeHint')} onClick={() => void finish()}>
+              <FootButton className="primary sm" hint={t('ai.speech.closeHint')} onPress={() => void finish()}>
                 <Check /> {t('ai.speech.done')}
-              </button>
+              </FootButton>
             </>
           )}
         </div>

@@ -1,6 +1,6 @@
 /* System Monitor & Task Manager plugin (web/src/plugins/monitor):
-   shared DashboardCard (Cmd+hover on sidebar machines & upward-floating status
-   bar menu) and the responsive Tern-inspired Task Manager panel/pane. */
+   the DashboardCard of two hover cards (the status bar's item, a sidebar
+   machine row held with ⌘) and the Task Manager panel/pane. */
 
 .monitor-nums {
   font-variant-numeric: tabular-nums;
@@ -13,7 +13,7 @@
   color: var(--error);
 }
 
-/* ---- Status bar item & upward-floating dashboard ---- */
+/* ---- The status bar's item ---- */
 .monitor-status-item {
   display: inline-flex;
   align-items: center;
@@ -59,52 +59,33 @@
   opacity: 0.5;
 }
 
-.monitor-popover {
+/* ---- The dashboard's hover cards (StatusItem.tsx) ---- */
+/* The status bar's and a sidebar machine row's: the kit's HoverCard, its
+   head the dashboard's title; it scrolls when the window is short. */
+.ui-hover-card.monitor-popover {
   width: min(350px, calc(100vw - 16px));
   max-width: none;
   max-height: min(76vh, 620px);
-  padding: 0;
-  white-space: normal;
-  pointer-events: auto;
-}
-
-/* ---- Left sidebar Cmd+hover floating dashboard ---- */
-/* Left padding bridges the 8 px visual gap between the sidebar and the card so
-   horizontal pointer movement never drops the hover state. */
-.monitor-hover-card {
-  position: fixed;
-  z-index: 45;
-  padding-left: 8px;
-}
-.monitor-hover-card.no-bridge {
-  padding-left: 0;
-}
-.monitor-hover-surface {
-  width: min(350px, calc(100vw - 16px));
-  max-height: min(78vh, 640px);
   overflow: auto;
-  background: var(--bg-2);
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius);
-  box-shadow: 0 12px 32px var(--shadow);
+}
+.monitor-popover .ui-hover-card-title {
+  font-weight: normal;
 }
 
 /* ---- Shared DashboardCard ---- */
 .monitor-card {
   display: flex;
   flex-direction: column;
-  padding: 10px;
   gap: 10px;
   color: var(--fg);
   font-size: var(--fs-md);
 }
+/* Its title: the machine's state, name, system and uptime, and Refresh. */
 .monitor-card-head {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--line);
 }
 .monitor-card-title {
   flex: 1;
@@ -119,23 +100,6 @@
 }
 .monitor-card-sub {
   font-size: var(--fs-xs);
-}
-.monitor-card-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex: none;
-}
-.monitor-tm-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  font-size: var(--fs-sm);
-}
-.monitor-tm-btn .lucide {
-  width: 12px;
-  height: 12px;
 }
 .monitor-card-empty {
   padding: 10px 2px;
@@ -215,14 +179,23 @@
   height: 14px;
   flex: none;
 }
+/* One line under a meter (load, what is available, swap): what does not
+   fit is cut, never a second line. */
 .monitor-subline {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
+  overflow: hidden;
   font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.monitor-subline > * {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ---- GPU per-item rows ---- */
@@ -366,7 +339,6 @@
 
 /* ---- Task Manager Panel / Pane ---- */
 .monitor-tm {
-  container-type: inline-size;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -375,36 +347,66 @@
   font-size: var(--fs-md);
 }
 
+/* The machine's load beside its scope: its hover card's trigger. */
 .monitor-tm-summary {
-  display: flex;
-  flex-wrap: wrap;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg-1);
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  height: var(--ctl-sm);
+  min-height: 0;
+  padding: 0 6px;
+  overflow: hidden;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-.monitor-tm-machine {
-  min-width: 110px;
-  max-width: 180px;
+.monitor-tm-summary:hover,
+.monitor-tm-summary[aria-expanded='true'] {
+  border-color: var(--line-2);
+  color: var(--fg);
 }
-.monitor-tm-machine-label {
-  font-weight: 600;
+.monitor-tm-summary > span {
+  flex: none;
+}
+/* Its card: a figure a line, its name first. */
+.monitor-tm-summary-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 15rem;
+  max-width: 24rem;
+  margin: 0;
   font-size: var(--fs-sm);
 }
-.monitor-tm-pills {
-  margin-left: auto;
-  display: inline-flex;
-  flex-wrap: wrap;
+.monitor-tm-summary-row {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
   align-items: center;
-  gap: 4px;
+  gap: 8px;
+}
+.monitor-tm-summary-row > dt {
+  color: var(--fg-dim);
+}
+.monitor-tm-summary-row > dd {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
 }
 
+/* The filter of the processes, and how many it shows. */
 .monitor-tm-toolbar {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 10px;
+  padding: 4px 8px;
   border-bottom: 1px solid var(--line);
 }
 .monitor-search-box {
@@ -417,24 +419,16 @@
 .monitor-search-icon {
   position: absolute;
   left: 7px;
-  width: 13px;
-  height: 13px;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
   color: var(--fg-mute);
   pointer-events: none;
 }
 .monitor-search-input {
   width: 100%;
   height: var(--ctl);
-  padding: 0 24px 0 25px;
+  padding: 0 6px 0 25px;
   font-size: var(--fs-md);
-}
-.monitor-search-clear {
-  position: absolute;
-  right: 2px;
-  width: 20px;
-  height: 20px;
-  min-width: 0;
-  min-height: 0;
 }
 .monitor-tm-count {
   flex: none;
@@ -443,146 +437,41 @@
   white-space: nowrap;
 }
 
-/* Process table grid: adapts cleanly between narrow sidebar and wide pane */
-.monitor-tm-cols,
-.monitor-proc-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 54px 50px 66px;
-  align-items: center;
-  gap: 6px;
-  padding: 0 8px;
-}
-.monitor-tm-cols .col-user,
-.monitor-tm-cols .col-state,
-.monitor-proc-row .col-user,
-.monitor-proc-row .col-state {
-  display: none;
-}
-
-@container (min-width: 460px) {
-  .monitor-tm-cols,
-  .monitor-proc-row {
-    grid-template-columns: minmax(0, 1fr) 60px 84px 44px 56px 76px;
-  }
-  .monitor-tm-cols .col-user,
-  .monitor-tm-cols .col-state,
-  .monitor-proc-row .col-user,
-  .monitor-proc-row .col-state {
-    display: block;
-  }
-}
-
-.monitor-tm-cols {
-  height: 24px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg-1);
-  color: var(--fg-dim);
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.03em;
-  user-select: none;
-}
-.monitor-col {
-  min-width: 0;
-  text-align: left;
-  white-space: nowrap;
-}
-.monitor-col.col-pid,
-.monitor-col.col-cpu,
-.monitor-col.col-mem {
-  text-align: right;
-  justify-content: flex-end;
-}
-.monitor-col.col-state {
-  text-align: center;
-}
-.monitor-col.sortable {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  height: 100%;
-  min-height: 0;
-  padding: 0;
-  border: none;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  letter-spacing: inherit;
-  text-transform: inherit;
-  cursor: pointer;
-}
-.monitor-col.sortable:hover,
-.monitor-col.sortable.active {
-  color: var(--fg);
-}
-.monitor-sort-arrow {
-  font-size: var(--fs-xs);
-  color: var(--accent);
-}
-
-.monitor-tm-scroll {
+/* The processes: the kit's table, its name cell holding the row's own
+   buttons, which float at the row's end under the pointer. */
+.monitor-tm-table {
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  outline: none;
 }
-
-.monitor-proc-row {
-  position: absolute;
-  left: 0;
-  right: 0;
-  cursor: default;
-  user-select: none;
-  font-size: var(--fs-md);
-  border-bottom: 1px solid transparent;
-}
-.monitor-proc-row:hover {
-  background: var(--bg-2);
-}
-.monitor-proc-row.selected {
-  background: var(--accent-soft);
-}
-.monitor-proc-row.ancestor {
-  opacity: 0.58;
-}
-.monitor-proc-row .col-name {
+.monitor-proc-name-cell {
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
-  height: 100%;
-}
-.monitor-proc-row .col-pid,
-.monitor-proc-row .col-cpu,
-.monitor-proc-row .col-mem {
-  text-align: right;
-  font-size: var(--fs-sm);
-}
-.monitor-proc-row .col-user {
-  font-size: var(--fs-sm);
-}
-.monitor-proc-row .col-state {
-  text-align: center;
-  font-family: var(--mono);
-  font-size: var(--fs-xs);
-}
-.monitor-state.st-R {
-  color: var(--done);
-  font-weight: 600;
-}
-.monitor-state.st-Z,
-.monitor-state.st-T {
-  color: var(--warning);
 }
 .monitor-proc-name {
   flex: 0 1 auto;
   min-width: 0;
 }
-
+/* Shown only to give a match its place. */
+.monitor-tm .ui-table-row:has(> .ui-table-cell [data-ancestor]) {
+  opacity: 0.58;
+}
+.monitor-state[data-state='R'] {
+  color: var(--done);
+  font-weight: 600;
+}
+.monitor-state[data-state='Z'],
+.monitor-state[data-state='T'] {
+  color: var(--warning);
+}
+.monitor-state {
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+}
 .monitor-proc-actions {
   position: absolute;
-  right: 6px;
+  right: calc(var(--ui-table-more) + 8px);
   top: 50%;
   transform: translateY(-50%);
   display: none;
@@ -591,31 +480,46 @@
   padding-left: 6px;
   background: var(--bg-2);
 }
-.monitor-proc-row.selected .monitor-proc-actions {
-  background: var(--bg-3);
+.monitor-tm .ui-table-row[aria-selected='true'] .monitor-proc-actions {
+  background: var(--accent-soft);
 }
-.monitor-proc-row:hover .monitor-proc-actions,
-.monitor-proc-row.selected .monitor-proc-actions {
+.monitor-tm .ui-table-row:hover .monitor-proc-actions,
+.monitor-tm .ui-table-row:focus-within .monitor-proc-actions {
   display: inline-flex;
 }
-.monitor-proc-actions .icon {
-  width: 20px;
-  height: 20px;
+@media (hover: none) {
+  .monitor-proc-actions {
+    display: none;
+  }
+}
+/* A kill held under the pointer, the size of the row's icon buttons. */
+.monitor-proc-hold {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--ctl-sm);
+  height: var(--ctl-sm);
   min-width: 0;
   min-height: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--fg-dim);
 }
-.monitor-proc-actions .icon.danger:hover {
+.monitor-proc-hold > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.monitor-proc-hold:hover {
   color: var(--error);
+}
+.monitor-tm-batch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 /* ---- Process detail footer ---- */
-/* Several processes selected: the bar of them in the details' place. */
-.monitor-tm-selection {
-  flex: none;
-  padding: 6px 10px;
-  border-top: 1px solid var(--line-2);
-  background: var(--bg-1);
-}
 .monitor-tm-detail {
   flex: none;
   display: flex;
@@ -633,9 +537,6 @@
   font-size: var(--fs-sm);
 }
 .monitor-tm-detail-meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 10px;
   font-size: var(--fs-xs);
   font-variant-numeric: tabular-nums;
 }

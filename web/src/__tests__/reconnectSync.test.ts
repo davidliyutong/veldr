@@ -11,12 +11,16 @@ import { useAi } from '../plugins/ai/state';
 import { browserMessage, loadForwards, useForwards } from '../plugins/browser/api';
 import { useCollab } from '../plugins/collab/api';
 import { databasesMessage, loadDatabaseConnections, useDatabases } from '../plugins/databases/state';
-import '../plugins/files/decorations';
+import { fileDecorationsApi } from '../plugins/files/decorations';
 import { notifyFileActivity } from '../plugins/files/gone';
+import { FileDecorationsService } from '../plugins/platform';
+import { withService } from './fixtures';
 import { runSearch, setSearch, useSearch } from '../plugins/search/state';
 import { applyWhiteboardMessage, loadWhiteboards, useWhiteboards } from '../plugins/whiteboard/state';
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
+
+withService(FileDecorationsService, fileDecorationsApi);
 
 describe('single-flight owed-reload & /ws reconnect resynchronization', () => {
   beforeEach(() => {

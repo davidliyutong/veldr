@@ -14,6 +14,8 @@ import { FDA_ROW, fetchPrivacy, relaunchApp, type Access, type PrivacyState } fr
 import { host, type FullDiskAccessPort } from '../../host';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
+import { disabledTriggerProps, Tooltip, type DisabledReason } from '../../ui';
+import { SettingItem } from './SettingItem';
 
 /** Whether a settings search finds the row. */
 export function fullDiskAccessMatches(q: string): boolean {
@@ -70,6 +72,8 @@ function FullDiskAccessRow({ m, privacy, viewOnly }: { m: string; privacy: FullD
   const kind = state?.kind ?? (state?.hc ? 'herdr-core' : 'internal');
   const terminalsDenied = state?.terminals === 'denied';
   const filesDenied = state?.files === 'denied';
+  // Why the terminal service cannot be restarted now.
+  const restartReason: DisabledReason | undefined = viewOnly ? 'viewOnly' : !ready ? 'offline' : busy ? 'running' : undefined;
   const restart = async () => {
     await actions.terminalCore(m, 'restart');
     setAsked((n) => n + 1);
@@ -77,41 +81,58 @@ function FullDiskAccessRow({ m, privacy, viewOnly }: { m: string; privacy: FullD
   return (
     <>
       <h4 className="settings-group">{t('settings.group.permissions')}</h4>
-      <div className="setting" data-key={FDA_ROW} ref={row}>
-        <div className="setting-head">
-          <span className="setting-title">{t('fda.title')}</span>
-        </div>
-        <div className="setting-desc">{t('fda.desc')}</div>
-        <div className="fda-access">
-          <span>{t('fda.terminals')}</span>
-          <code title={state?.hc || undefined}>{program}</code>
-          <AccessState a={state?.terminals} />
-          <span>{t('fda.files')}</span>
-          <code>{APP_NAME}</code>
-          <AccessState a={state?.files} />
-        </div>
-        {!granted && <div className="setting-desc">{t('fda.howTo', { app: APP_NAME, program })}</div>}
-        <div className="setting-control row-gap">
-          <button onClick={() => privacy.openFullDiskAccess()}>{t('fda.open')}</button>
-          {state?.terminals !== 'granted' && (
-            <button onClick={() => privacy.revealTerminalCore(kind)}>{t('fda.reveal', { program })}</button>
-          )}
-        </div>
+      <SettingItem
+        data-key={FDA_ROW}
+        ref={row}
+        title={t('fda.title')}
+        description={t('fda.desc')}
+        wide={
+          <>
+            <div className="fda-access">
+              <span>{t('fda.terminals')}</span>
+              <Tooltip content={state?.hc || undefined}>
+                <code>{program}</code>
+              </Tooltip>
+              <AccessState a={state?.terminals} />
+              <span>{t('fda.files')}</span>
+              <code>{APP_NAME}</code>
+              <AccessState a={state?.files} />
+            </div>
+            {!granted && <div className="setting-desc">{t('fda.howTo', { app: APP_NAME, program })}</div>}
+            <div className="fda-actions">
+              <button type="button" onClick={() => privacy.openFullDiskAccess()}>
+                {t('fda.open')}
+              </button>
+              {state?.terminals !== 'granted' && (
+                <button type="button" onClick={() => privacy.revealTerminalCore(kind)}>
+                  {t('fda.reveal', { program })}
+                </button>
+              )}
+            </div>
+          </>
+        }
+      >
         {(terminalsDenied || filesDenied) && (
           <div className="fda-after">
             {terminalsDenied && <div className="setting-desc">{t('fda.afterTerminals', { program })}</div>}
             {filesDenied && <div className="setting-desc">{t('fda.afterFiles', { app: APP_NAME })}</div>}
-            <div className="setting-control row-gap">
+            <div className="fda-actions">
               {terminalsDenied && (
-                <button disabled={!ready || viewOnly || busy} onClick={() => void restart()}>
-                  {t('menu.restartCore')}
+                <Tooltip disabledReason={restartReason}>
+                  <button type="button" onClick={() => void restart()} {...disabledTriggerProps(restartReason)}>
+                    {t('menu.restartCore')}
+                  </button>
+                </Tooltip>
+              )}
+              {filesDenied && (
+                <button type="button" onClick={() => void relaunchApp()}>
+                  {t('fda.relaunch')}
                 </button>
               )}
-              {filesDenied && <button onClick={() => void relaunchApp()}>{t('fda.relaunch')}</button>}
             </div>
           </div>
         )}
-      </div>
+      </SettingItem>
     </>
   );
 }

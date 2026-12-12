@@ -22,6 +22,7 @@ import {
 } from '../src/do/hubSignaling';
 import { buildWorkerConfig, createWorkerFetch, handleWorkerFetch } from '../src/worker';
 import { createMockSignalingDOHarness, createMockWorkerEnv, createTestHarness, createTestUser, type TestHarness } from './helpers';
+import { withExpectedConsole } from './console-guard';
 
 let harness: TestHarness | null = null;
 
@@ -450,11 +451,15 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
 
     // If Cloudflare Realtime TURN API temporarily fails, fall back cleanly to configured STUN
     shouldFail = true;
-    const fallbackTurn = await issueTurnCredentialsForAccount(harness.ctx, {
-      accountId: auth.account.id,
-      hubId: hub.hubId,
-      deviceId: device.id,
-    });
+    const { result: fallbackTurn } = await withExpectedConsole(
+      { error: [/Cloudflare Realtime TURN credential fetch failed; falling back: cf_turn_http_503_upstream_down/] },
+      () =>
+        issueTurnCredentialsForAccount(harness!.ctx, {
+          accountId: auth.account.id,
+          hubId: hub.hubId,
+          deviceId: device.id,
+        }),
+    );
     expect(fallbackTurn.urls).toEqual([DEFAULT_CLOUDFLARE_STUN_URL]);
     expect(fallbackTurn.username).toBe('');
     expect(fallbackTurn.credential).toBe('');

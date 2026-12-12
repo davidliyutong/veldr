@@ -5,7 +5,7 @@
 // (remote.*, written like any setting) and what the hub reports of it
 // (GET /api/remote).
 import { confirmDialog } from '../../dialog';
-import { Segmented, Switch } from '../../ui';
+import { IconButton, List, ListRow, Segmented, Switch } from '../../ui';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ExternalLink, Lock, X } from 'lucide-react';
 import { APP_SLUG } from '../../brand';
@@ -13,6 +13,7 @@ import { t, type MessageKey } from '../../i18n';
 import { codeText } from '../../lib/api';
 import { safeWebUrl } from '../../lib/webUrl';
 import { setSetting, useSettings, type SettingValue } from '../../settings';
+import { SettingItem } from '../settings/SettingItem';
 import { CopyButton, CopyValue } from './CopyButton';
 import { formatCountdown, formatTime } from './labels';
 import { Callout, useNow } from './ui';
@@ -150,7 +151,7 @@ function Card({
     <section className="remote-card" data-testid={testId}>
       <div className="remote-card-head">
         <h3>{title}</h3>
-        {badges}
+        {badges && <span className="remote-card-tags">{badges}</span>}
       </div>
       {desc && <p className="setting-desc">{desc}</p>}
       {children}
@@ -228,33 +229,36 @@ function SshCard({ status, onChanged }: { status: RemoteStatus; onChanged(): voi
         <Callout kind="info">{t('remote.ssh.unsupported')}</Callout>
       ) : (
         <>
-          <div className="remote-row">
-            <span className="remote-label">{t('remote.ssh.setting')}</span>
-            <Segmented<SshSetting>
-              size="sm"
-              options={SSH_SETTINGS.map((o: SshSetting) => ({ value: o, label: t(`settings.remote.ssh.${o}` as MessageKey) }))}
-              value={setting.value as SshSetting}
-              disabled={setting.locked}
-              aria-label={t('remote.ssh.setting')}
-              onChange={async (o) => {
-                if (setting.value === o) return;
-                const turnsOff = o === 'off' || (o === 'auto' && !status.headless);
-                const active = ssh.activeSessions ?? 0;
-                if (turnsOff && active > 0) {
-                  const ok = await confirmDialog({
-                    title: t('remote.ssh.disableTitle'),
-                    message: t('remote.ssh.disableConfirm', { n: active }),
-                    confirm: t('remote.ssh.disableYes'),
-                    danger: true,
-                  });
-                  if (!ok) return;
-                }
-                void save(RemoteSetting.Ssh, o);
-              }}
-            />
-          </div>
-          <p className="setting-desc">{t(status.headless ? 'remote.ssh.autoHeadless' : 'remote.ssh.autoDesktop')}</p>
-          {setting.locked && <Locked />}
+          <SettingItem
+            title={t('remote.ssh.setting')}
+            description={t(status.headless ? 'remote.ssh.autoHeadless' : 'remote.ssh.autoDesktop')}
+            control={
+              <Segmented<SshSetting>
+                size="sm"
+                options={SSH_SETTINGS.map((o: SshSetting) => ({ value: o, label: t(`settings.remote.ssh.${o}` as MessageKey) }))}
+                value={setting.value as SshSetting}
+                disabledReason={setting.locked ? { text: t('remote.lockedDesc') } : undefined}
+                aria-label={t('remote.ssh.setting')}
+                onChange={async (o) => {
+                  if (setting.value === o) return;
+                  const turnsOff = o === 'off' || (o === 'auto' && !status.headless);
+                  const active = ssh.activeSessions ?? 0;
+                  if (turnsOff && active > 0) {
+                    const ok = await confirmDialog({
+                      title: t('remote.ssh.disableTitle'),
+                      message: t('remote.ssh.disableConfirm', { n: active }),
+                      confirm: t('remote.ssh.disableYes'),
+                      danger: true,
+                    });
+                    if (!ok) return;
+                  }
+                  void save(RemoteSetting.Ssh, o);
+                }}
+              />
+            }
+          >
+            {setting.locked && <Locked />}
+          </SettingItem>
           <div className="remote-fields">
             <span className="remote-label">{t('remote.ssh.socket')}</span>
             <CopyValue value={ssh.socket} />
@@ -396,28 +400,31 @@ function WssCard({ status, onChanged }: { status: RemoteStatus; onChanged(): voi
   const nextProblem = on ? undefined : listenProblem(next);
   return (
     <Card title={t('remote.wss.title')} badges={badges} desc={t('remote.wss.desc')} testId="remote-wss">
-      <div className="remote-row">
-        <span className="remote-label">{t('remote.wss.enable')}</span>
-        <Switch
-          checked={on}
-          aria-label={t('remote.wss.enable')}
-          disabled={locked || !!nextProblem}
-          onChange={async () => {
-            const active = wss.activeSessions ?? 0;
-            if (on && active > 0) {
-              const ok = await confirmDialog({
-                title: t('remote.wss.disableTitle'),
-                message: t('remote.wss.disableConfirm', { n: active }),
-                confirm: t('remote.wss.disableYes'),
-                danger: true,
-              });
-              if (!ok) return;
-            }
-            void save(RemoteSetting.WssListen, on ? '' : next);
-          }}
-        />
-      </div>
-      {locked && <Locked />}
+      <SettingItem
+        title={t('remote.wss.enable')}
+        control={
+          <Switch
+            checked={on}
+            aria-label={t('remote.wss.enable')}
+            disabledReason={locked ? { text: t('remote.lockedDesc') } : nextProblem ? { text: nextProblem } : undefined}
+            onChange={async () => {
+              const active = wss.activeSessions ?? 0;
+              if (on && active > 0) {
+                const ok = await confirmDialog({
+                  title: t('remote.wss.disableTitle'),
+                  message: t('remote.wss.disableConfirm', { n: active }),
+                  confirm: t('remote.wss.disableYes'),
+                  danger: true,
+                });
+                if (!ok) return;
+              }
+              void save(RemoteSetting.WssListen, on ? '' : next);
+            }}
+          />
+        }
+      >
+        {locked && <Locked />}
+      </SettingItem>
       <div className="remote-fields">
         <label className="remote-label" htmlFor="remote-wss-listen">
           {t('remote.wss.listen')}
@@ -540,23 +547,23 @@ function Advertise({ value, disabled, onChange }: { value: readonly string[]; di
     <div className="remote-field">
       <span className="setting-desc">{t('remote.wss.advertiseDesc')}</span>
       {value.length > 0 && (
-        <div className="remote-chips">
+        <List label={t('remote.wss.advertise')} flush className="remote-advertised">
           {value.map((u) => (
-            <span key={u} className="tag remote-mono">
-              {u}
-              <button
-                type="button"
-                className="icon sm"
-                disabled={disabled}
-                title={t('remote.wss.remove', { url: u })}
-                aria-label={t('remote.wss.remove', { url: u })}
-                onClick={() => onChange(value.filter((x) => x !== u))}
-              >
-                <X aria-hidden />
-              </button>
-            </span>
+            <ListRow
+              key={u}
+              data-advertised={u}
+              title={<span className="remote-mono">{u}</span>}
+              actions={
+                <IconButton
+                  icon={X}
+                  label={t('remote.wss.remove', { url: u })}
+                  disabledReason={disabled ? { text: t('remote.lockedDesc') } : undefined}
+                  onPress={() => onChange(value.filter((x) => x !== u))}
+                />
+              }
+            />
           ))}
-        </div>
+        </List>
       )}
       <div className="remote-inline">
         <input
@@ -858,31 +865,37 @@ function CloudCard({ status, onChanged }: { status: RemoteStatus; onChanged(): v
 
       {cloud.signedIn && (
         <div className="remote-subcard">
-          <div className="remote-row" data-testid="remote-cloud-account">
-            <span className="remote-label">{t('remote.cloud.account')}</span>
-            <span className="remote-cloud-user">
-              <strong>{cloud.user?.displayName || cloud.user?.username}</strong>
-              {cloud.user?.displayName && cloud.user.displayName !== cloud.user.username && (
-                <span className="muted remote-mono"> @{cloud.user.username}</span>
-              )}
-              {cloud.user?.email && <span className="muted"> ({cloud.user.email})</span>}
-            </span>
-            <span className="spacer" />
-            <button type="button" className="sm" data-action="cloud-logout" disabled={busy} onClick={() => void doLogout()}>
-              {t('remote.cloud.signOut')}
-            </button>
-          </div>
-          <div className="remote-row">
-            <span className="remote-label">{t('remote.cloud.publish')}</span>
-            <Switch
-              data-testid="remote-cloud-publish-switch"
-              checked={publishOn}
-              aria-label={t('remote.cloud.publish')}
-              disabled={publishState?.locked === true || busy}
-              onChange={() => void togglePublish()}
-            />
-          </div>
-          <p className="setting-desc">{t('remote.cloud.publishDesc')}</p>
+          <SettingItem
+            data-testid="remote-cloud-account"
+            title={t('remote.cloud.account')}
+            description={
+              <span className="remote-cloud-user">
+                <strong>{cloud.user?.displayName || cloud.user?.username}</strong>
+                {cloud.user?.displayName && cloud.user.displayName !== cloud.user.username && (
+                  <span className="muted remote-mono"> @{cloud.user.username}</span>
+                )}
+                {cloud.user?.email && <span className="muted"> ({cloud.user.email})</span>}
+              </span>
+            }
+            control={
+              <button type="button" className="sm" data-action="cloud-logout" disabled={busy} onClick={() => void doLogout()}>
+                {t('remote.cloud.signOut')}
+              </button>
+            }
+          />
+          <SettingItem
+            title={t('remote.cloud.publish')}
+            description={t('remote.cloud.publishDesc')}
+            control={
+              <Switch
+                data-testid="remote-cloud-publish-switch"
+                checked={publishOn}
+                aria-label={t('remote.cloud.publish')}
+                disabledReason={publishState?.locked === true ? { text: t('remote.lockedDesc') } : busy ? 'running' : undefined}
+                onChange={() => void togglePublish()}
+              />
+            }
+          />
           {!cloud.rtcAvailable && (
             <Callout kind="warning">
               <span data-testid="remote-cloud-rtc-warning">{t('remote.cloud.rtcUnavailable')}</span>

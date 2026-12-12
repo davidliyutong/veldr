@@ -261,13 +261,20 @@
   font-size: var(--fs-sm);
   cursor: pointer;
 }
+/* The panel's answers: one line, as a request card's; a label too long
+   for it is cut, whole in its hint. */
 .conv-edit-actions {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+}
+.conv-edit-actions > button {
+  flex: 0 1 auto;
+  min-width: 0;
 }
 .conv-edit-actions button > .lucide {
+  flex: none;
   width: var(--ic-sm);
   height: var(--ic-sm);
 }
@@ -311,8 +318,6 @@
   gap: 4px;
 }
 .conv-followup-options {
-  display: flex;
-  flex-wrap: wrap;
   gap: 4px;
 }
 
@@ -492,10 +497,8 @@
   color: var(--fg-mute);
   text-decoration: line-through;
 }
-@media (prefers-reduced-motion: reduce) {
-  .conv-chevron {
-    transition: none;
-  }
+:root[data-motion='reduced'] .conv-chevron {
+  transition: none;
 }
 
 /* A path a call acts on: its name, and the directories above it muted. */
@@ -766,8 +769,6 @@
 
 /* Images and resources of a message. */
 .conv-chips {
-  display: flex;
-  flex-wrap: wrap;
   gap: 6px;
 }
 .conv-chip {
@@ -1077,7 +1078,8 @@
 .conv-input-row > .conv-field {
   grid-area: field;
 }
-.conv-input-row > .conv-plus-btn {
+/* The `+` menu's button (ModeControls.tsx PlusMenu, the kit's IconButton). */
+.conv-input-row > [data-plus] {
   grid-area: plus;
 }
 .conv-input-row > .conv-input-actions {
@@ -1161,6 +1163,13 @@ button.conv-stop > .lucide {
   padding: 0;
   border-radius: 999px;
 }
+/* It cannot send now and says why in its hint (aria-disabled: it stays
+   hoverable and focusable), looking as a disabled button. */
+.conv-send[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+  filter: none;
+}
 .conv-meter {
   display: inline-flex;
   align-items: center;
@@ -1211,67 +1220,15 @@ button.conv-stop > .lucide {
   margin-top: 0;
 }
 
-/* ---- the cards that answer the agent ---- */
+/* ---- the cards that answer the agent ----
+   Each is the kit's request card (ui/RequestCard.tsx, inline); here only
+   its place in the list and what its body holds. */
 .conv-ask {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 8px 12px 10px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-lg);
-  background: var(--bg-1);
-  box-shadow: inset 3px 0 0 var(--blocked);
   content-visibility: visible;
-}
-.conv-ask:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 1px;
-}
-.conv-ask[data-state='done'],
-.conv-ask[data-state='stale'] {
-  background: none;
-  box-shadow: none;
 }
 .conv-item + .conv-ask,
 .conv-ask + .conv-item {
   margin-top: 10px;
-}
-.conv-ask-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  color: var(--fg);
-  font-weight: 600;
-  line-height: 1.4;
-}
-.conv-ask-head > .lucide {
-  flex: none;
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-  color: var(--blocked);
-}
-.conv-ask[data-state='done'] .conv-ask-head > .lucide,
-.conv-ask[data-state='stale'] .conv-ask-head > .lucide {
-  color: var(--fg-mute);
-}
-.conv-ask-title {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.conv-ask[data-async='true'][data-state='waiting'] {
-  box-shadow: inset 3px 0 0 var(--accent);
-}
-.conv-ask[data-async='true'][data-state='waiting'] .conv-ask-head > .lucide {
-  color: var(--accent);
-}
-.conv-ask-badge {
-  margin-left: auto;
-}
-.conv-ask-from {
-  color: var(--fg-mute);
-  font-size: var(--fs-sm);
-  font-weight: 400;
 }
 .conv-ask-body {
   display: flex;
@@ -1288,10 +1245,7 @@ button.conv-stop > .lucide {
   max-height: 12rem;
 }
 .conv-ask-paths {
-  display: flex;
-  flex-wrap: wrap;
   gap: 4px 10px;
-  min-width: 0;
 }
 .conv-ask-tool.mono {
   font-family: var(--mono);
@@ -1335,15 +1289,6 @@ button.conv-stop > .lucide {
   border-radius: var(--radius);
   background: var(--card);
 }
-.conv-ask-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.conv-ask-outcome {
-  color: var(--fg-mute);
-  font-size: var(--fs-sm);
-}
 .conv-ask-error {
   color: var(--error);
   font-size: var(--fs-sm);
@@ -1360,8 +1305,6 @@ button.conv-stop > .lucide {
   border: none;
 }
 .conv-q legend {
-  display: flex;
-  flex-wrap: wrap;
   align-items: baseline;
   gap: 6px;
   margin-bottom: 4px;
@@ -1496,13 +1439,7 @@ button.conv-stop > .lucide {
 .conv-queued-tag {
   flex: none;
 }
-.conv-box[data-drop] {
-  border-color: var(--accent);
-  border-style: dashed;
-}
 .conv-attachments {
-  display: flex;
-  flex-wrap: wrap;
   gap: 6px;
   padding: 8px 10px 0;
 }
@@ -1522,90 +1459,25 @@ button.conv-stop > .lucide {
   height: 100%;
   object-fit: cover;
 }
+/* A thumbnail's Remove (the kit's inline icon button) on its corner, on a
+   backing that keeps it readable over the image. */
 .conv-attachment-remove {
   position: absolute;
   top: 2px;
   right: 2px;
   display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  min-height: 0;
-  padding: 0;
-  border: none;
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--bg) 80%, transparent);
-  color: var(--fg);
-  line-height: 1;
-}
-.conv-attachment-remove > .lucide {
-  width: 12px;
-  height: 12px;
 }
 .conv-field {
   --conv-input-pad: 4px 6px;
   position: relative;
   min-width: 0;
 }
-.conv-menu {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  left: 0;
-  right: 0;
-  z-index: 30;
-  max-height: 18rem;
-  overflow-y: auto;
-  padding: 4px;
-  background: var(--float);
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-lg);
-  box-shadow: 0 8px 28px var(--shadow);
-}
-.conv-menu-item {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-  padding: 5px 8px;
-  border-radius: var(--radius-sm);
-  font-size: var(--fs-md);
-  cursor: pointer;
-}
-.conv-menu-item > .lucide {
-  flex: none;
-  align-self: center;
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-  color: var(--fg-mute);
-}
-.conv-menu-item[aria-selected='true'] {
-  background: var(--bg-3);
-}
-.conv-menu-label {
-  flex: none;
+/* The list of commands and files at the caret (CommandPopup.tsx, the kit's
+   list in a popover): a command and a path in the code's font. */
+.conv-menu .picker-label {
   font-family: var(--mono);
-  font-weight: 500;
-}
-.conv-menu-match {
-  background: color-mix(in srgb, var(--accent) 22%, transparent);
-  color: var(--accent);
-  border-radius: var(--radius-xs);
-  padding: 0 1px;
-}
-.conv-menu-hint {
-  flex: none;
-  color: var(--fg-mute);
-  font-family: var(--mono);
-  font-size: var(--fs-sm);
-}
-.conv-menu-detail {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--fg-mute);
-  font-size: var(--fs-sm);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .conv-meta-bar .conv-select {
   display: inline-flex;
@@ -1625,102 +1497,25 @@ button.conv-stop > .lucide {
   cursor: pointer;
 }
 .conv-meta-bar .conv-select[aria-expanded='true'] {
+  border-color: var(--line-2);
   background: var(--bg-2);
   color: var(--fg);
 }
 @media (hover: hover) {
-  .conv-meta-bar .conv-select:hover:not(:disabled) {
+  .conv-meta-bar .conv-select:hover:not(:disabled, [aria-disabled='true']) {
     background: var(--bg-2);
     color: var(--fg);
   }
 }
-.conv-meta-bar .conv-select[aria-expanded='true'] {
-  border-color: var(--line-2);
-}
-.conv-meta-bar .conv-select:disabled {
+.conv-meta-bar .conv-select:is(:disabled, [aria-disabled='true']) {
   cursor: default;
   opacity: 0.6;
 }
-.conv-select-label {
-  flex: 1 1 auto;
-  min-width: 0;
-  text-align: left;
-}
-.conv-select-chevron {
+.conv-meta-bar .conv-select .picker-chevron {
   flex: none;
   width: var(--ic-sm);
   height: var(--ic-sm);
   color: var(--fg-mute);
-  transition: transform 0.12s;
-}
-.conv-select[aria-expanded='true'] .conv-select-chevron {
-  transform: rotate(180deg);
-}
-.conv-select-menu {
-  position: fixed;
-  z-index: 95;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding: 4px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  background: var(--bg-2);
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius);
-  box-shadow: 0 12px 32px var(--shadow);
-  font-size: var(--fs-md);
-  outline: none;
-}
-.conv-select-option {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: var(--h-row);
-  padding: 4px 8px;
-  border-radius: var(--radius-sm);
-  color: var(--fg);
-  cursor: pointer;
-  user-select: none;
-}
-.conv-select-option.active {
-  background: var(--accent);
-  color: var(--on-accent);
-}
-.conv-select-option.disabled {
-  color: var(--fg-mute);
-  cursor: default;
-}
-.conv-select-option-text {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-width: 0;
-}
-.conv-select-option-label {
-  min-width: 0;
-}
-.conv-select-option-desc {
-  color: var(--fg-dim);
-  font-size: var(--fs-xs);
-}
-.conv-select-option.active .conv-select-option-desc {
-  color: inherit;
-  opacity: 0.85;
-}
-.conv-select-option-check {
-  flex: none;
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-  color: var(--accent);
-}
-.conv-select-option.active .conv-select-option-check {
-  color: inherit;
-}
-@media (prefers-reduced-motion: reduce) {
-  .conv-select-chevron {
-    transition: none;
-  }
 }
 .conv-usage {
   display: inline-flex;

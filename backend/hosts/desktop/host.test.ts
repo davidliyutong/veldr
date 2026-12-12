@@ -49,25 +49,30 @@ const probe = defineFeature({
       return breakableResponse(body);
     });
     ctx.api.get('/hold', async (c) => {
+      held.entered = true;
       await new Promise<void>((r) => c.req.raw.signal.addEventListener('abort', () => r(), { once: true }));
       held.aborted = true;
       throw new Fail('gone', 499);
     });
     ctx.api.get('/ch', (c) => {
       if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
-      return c.env.upgrade((ch) => ({
-        message: (d) => {
-          if (d === 'close') return ch.close(4000, 'asked');
-          if (d === 'buffered') return ch.send(String(ch.buffered));
-          if (d === 'hub-oversize') return ch.send(new Uint8Array(16_384));
-          ch.send(d);
-        },
-        close: (code, reason) => closed.push([code, reason]),
-      }));
+      return c.env.upgrade((ch) => {
+        lastChannel = ch;
+        return {
+          message: (d) => {
+            if (d === 'close') return ch.close(4000, 'asked');
+            if (d === 'buffered') return ch.send(String(ch.buffered));
+            if (d === 'hub-oversize') return ch.send(new Uint8Array(16_384));
+            ch.send(d);
+          },
+          close: (code, reason) => closed.push([code, reason]),
+        };
+      });
     });
   },
 });
-const held = { aborted: false };
+const held = { entered: false, aborted: false };
+let lastChannel: { readonly buffered: number } | undefined;
 const closed: Array<[number, string]> = [];
 
 /** Runs serveParent over the real binary stdio mux (PassThrough pipes),
@@ -238,10 +243,11 @@ describe('requests of the app over stdio mux', () => {
   test('a request the client gives up aborts in the hub', async () => {
     const u = stdioHost();
     await u.start();
+    held.entered = false;
     held.aborted = false;
     const give = new AbortController();
     const res = u.fetch('/api/p/probe/hold', { signal: give.signal });
-    await Bun.sleep(20);
+    await waitFor('request reached hub', () => held.entered);
     give.abort();
     await expect(res).rejects.toThrow('aborted');
     await waitFor('the hub to see the abort', () => held.aborted);
@@ -273,8 +279,9 @@ describe('requests of the app over stdio mux', () => {
     let parentDisconnected = 0;
     const u = stdioHost({ onParentDisconnect: () => void parentDisconnected++ });
     await u.start();
+    held.entered = false;
     const inFlight = u.fetch('/api/p/probe/hold');
-    await Bun.sleep(10);
+    await waitFor('request reached hub', () => held.entered);
     // Child stdout closes while child stdin / process has not exited yet.
     u.fromChild.end();
     await expect(inFlight).rejects.toThrow('the hub is gone');
@@ -289,7 +296,7 @@ describe('requests of the app over stdio mux', () => {
     const toChild = new PassThrough();
     toChild.push(null);
     toChild.resume();
-    await Bun.sleep(0);
+    await new Promise((r) => setTimeout(r, 0));
     expect(toChild.readableEnded).toBe(true);
     const written: Buffer[] = [];
     toChild.write = ((chunk: Buffer) => (written.push(chunk), true)) as typeof toChild.write;
@@ -311,7 +318,7 @@ describe('channels of the app over stdio mux', () => {
     await waitFor('the echoes', () => c.got.length === 2);
     expect(c.got[0]).toBe('hello');
     expect([...(c.got[1] as Uint8Array)]).toEqual([1, 2, 3]);
-    await Bun.sleep(10);
+    await waitFor('buffered acked', () => lastChannel?.buffered === 0);
     c.client.send('buffered');
     await waitFor('the count', () => c.got.length === 3);
     expect(c.got[2]).toBe('0');

@@ -11,6 +11,7 @@ import { MachineHoverMonitor, MonitorStatusItem } from './StatusItem';
 import { TaskManagerPanel } from './TaskManagerPanel';
 import { openTaskManagerTab } from './state';
 import './monitor.css';
+import { processContext } from './context';
 
 export const monitorPlugin: PluginDef = {
   id: 'monitor',
@@ -21,6 +22,7 @@ export const monitorPlugin: PluginDef = {
   settings: { section: 'monitor' },
   panels: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity, component: TaskManagerPanel, command: 'view.panel.monitor' }],
   overlays: [{ id: 'monitor.hover', component: MachineHoverMonitor }],
-  statusItems: [{ id: 'monitor', title: 'monitor.title', component: MonitorStatusItem }],
+  statusItems: [{ id: 'monitor', title: 'monitor.title', component: MonitorStatusItem, priority: 30 }],
   newTabItems: () => [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity, run: (m) => void openTaskManagerTab(m) }],
+  agentContext: processContext,
 };

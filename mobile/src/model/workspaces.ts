@@ -7,7 +7,7 @@
 //   - /api/v1/term `snapshot` / `terminal.list` / `event` (live terminals + detected agents)
 //   - GET /api/p/chat/states + /api/m/{m}/p/chat/chats + /ws `plugin: chat` (chat agents)
 
-import { layoutPlacements, placementOf, type LayoutPlacements } from '../../../backend/shared/push/layout.ts';
+import { layoutPlacements, parseChatLayoutView, placementOf, type LayoutPlacements } from '../../../backend/shared/push/layout.ts';
 import registry from '../../../spec/generated/registry.json';
 import { t } from '../i18n/index.ts';
 import type { AttentionInboxItem } from '../state/mobileStore.ts';
@@ -283,14 +283,14 @@ function collectNodeLeaves(
     return;
   }
   if (isObj(node.view)) {
-    const view = node.view;
-    if (view.plugin === 'chat' && view.kind === 'chat' && typeof view.chat === 'string' && CHAT_ID_RE.test(view.chat)) {
-      if (!chatSet.has(view.chat)) {
-        chatSet.add(view.chat);
+    const parsed = parseChatLayoutView(node.view);
+    if (parsed && CHAT_ID_RE.test(parsed.chatId)) {
+      if (!chatSet.has(parsed.chatId)) {
+        chatSet.add(parsed.chatId);
         chats.push({
-          chatId: view.chat,
-          ...(typeof view.agent === 'string' && view.agent ? { agent: view.agent } : {}),
-          ...(typeof view.title === 'string' && view.title ? { title: view.title.slice(0, 200) } : {}),
+          chatId: parsed.chatId,
+          ...(parsed.agent ? { agent: parsed.agent } : {}),
+          ...(parsed.title ? { title: parsed.title.slice(0, 200) } : {}),
           ...(tabName ? { tabName } : {}),
         });
       }

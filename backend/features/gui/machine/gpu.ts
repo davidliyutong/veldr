@@ -6,11 +6,12 @@
 // with the display only on the same GPU; else the first GPU whose render
 // node the user may open. GPUs blocked for now are never taken.
 import { constants } from 'node:fs';
-import { open, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { open, readdir, readFile, realpath } from 'node:fs/promises';
 import { posix } from 'node:path';
+import { isExecutable, lookPath } from '#shared/host/path.ts';
 import { GPU_UUID, type GUIGPU } from '#shared/proto/agentproto/index.ts';
 
-export { GPU_UUID };
+export { GPU_UUID, isExecutable, lookPath };
 
 /** Where the kernel describes GPUs; tests give their own. */
 export interface GPUPaths {
@@ -192,26 +193,6 @@ export async function gpuNode(
     return { node: r.path, nvidia: false };
   }
   return { node: '', nvidia: false };
-}
-
-/** Whether path is a regular file with an execute bit. */
-export async function isExecutable(path: string): Promise<boolean> {
-  try {
-    const st = await stat(path);
-    return st.isFile() && (st.mode & 0o111) !== 0;
-  } catch {
-    return false;
-  }
-}
-
-/** The first of name in the directories of PATH that is executable. */
-export async function lookPath(name: string, path = process.env.PATH ?? ''): Promise<string> {
-  for (const d of path.split(':')) {
-    if (!d) continue;
-    const p = posix.join(d, name);
-    if (await isExecutable(p)) return p;
-  }
-  return '';
 }
 
 /** An Xwayland on the machine. */

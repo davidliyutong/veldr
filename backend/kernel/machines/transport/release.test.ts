@@ -12,20 +12,8 @@
 // environment's proxy settings are cleared for this file and restored after
 // it; the proxy's test sets its own.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import {
-  closeSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  utimesSync,
-  writeFileSync,
-} from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { createServer as createHttpsServer } from 'node:https';
 import { connect as netConnect } from 'node:net';
@@ -62,14 +50,25 @@ const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 const KEY = 'linux-amd64';
 const OTHER = 'linux-arm64';
 const EXE = Buffer.from('#!/bin/sh\necho a machine build\n');
-/** The release's archive of KEY: <bin>-<key>/<bin> in a .tar.gz. */
+/** The release's archive of KEY: <bin>-<key>/<bin> in a .tar.gz (POSIX ustar, no external tar binary). */
 function archiveOf(key: string, exe: Buffer): Buffer {
-  const d = temp();
-  mkdirSync(join(d, bareName(key)));
-  writeFileSync(join(d, archiveMember(key)), exe, { mode: 0o755 });
-  const r = spawnSync('tar', ['-czf', '-', '-C', d, bareName(key)], { maxBuffer: 1 << 24 });
-  if (r.status !== 0) throw new Error(`tar: ${r.stderr}`);
-  return r.stdout;
+  const name = archiveMember(key);
+  const header = Buffer.alloc(512, 0);
+  header.write(name, 0, 100, 'utf8');
+  header.write('0000755\0', 100, 8, 'ascii');
+  header.write('0000000\0', 108, 8, 'ascii');
+  header.write('0000000\0', 116, 8, 'ascii');
+  header.write(`${exe.length.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+  header.write(`${'0'.repeat(11)}\0`, 136, 12, 'ascii');
+  header.fill(0x20, 148, 156);
+  header.write('0', 156, 1, 'ascii');
+  header.write('ustar\0', 257, 6, 'ascii');
+  header.write('00', 263, 2, 'ascii');
+  let sum = 0;
+  for (const byte of header) sum += byte;
+  header.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+  const pad = (512 - (exe.length % 512)) % 512;
+  return gzipSync(Buffer.concat([header, exe, Buffer.alloc(pad), Buffer.alloc(1024)]));
 }
 const ARCHIVE = archiveOf(KEY, EXE);
 const sums = (o: { exe?: string; archive?: string; ownExe?: string } = {}) =>

@@ -28,6 +28,9 @@ const attachedN = (r: Rig, n: number) => waitFor(`${n} attached`, () => r.host.a
 /** The audit records of the chats' commands. */
 const chatAudits = (r: Rig) => r.audit.records().filter((a) => String(a.event).startsWith('chat.'));
 const ev = (m: Msg) => m.ev as Record<string, unknown>;
+const flush = async () => {
+  for (let i = 0; i < 6; i++) await new Promise<void>((r) => setTimeout(r, 0));
+};
 
 describe('page', () => {
   // A page attaches to a chat and gets its events as the host sends them;
@@ -105,7 +108,7 @@ describe('page', () => {
     pg.send({ op: 'command', id: 'p1', m: 'gpu', chat: id, cmd: { op: 'prompt' } });
     m = await pg.expect('ack');
     expect([m.id, errCode(m)]).toEqual(['p1', 'forbidden']);
-    await Bun.sleep(20);
+    await flush();
     expect(r.host.commands).toEqual([]);
     expect(chatAudits(r)).toEqual([expect.objectContaining({ event: 'chat.prompt', error: 'forbidden', status: 403, chat: id })]);
     // It starts no host.
@@ -447,7 +450,7 @@ describe('page', () => {
     let pg = await ro.page();
     pg.send({ op: 'attach', sub: 's1', m: 'gpu', chat: id });
     await pg.expect('attached');
-    await Bun.sleep(50);
+    await flush();
     expect(ro.host.sdkAsks).toEqual([]);
     expect(ro.audit.records().filter((a) => a.event === SDK_AUDIT_EVENT)).toEqual([]);
 
@@ -473,7 +476,7 @@ describe('page', () => {
     const codex = newChat(r);
     pg.send({ op: 'attach', sub: 's3', m: 'gpu', chat: codex });
     await pg.expect('attached');
-    await Bun.sleep(50);
+    await flush();
     expect(r.host.sdkAsks).toHaveLength(1);
   });
 

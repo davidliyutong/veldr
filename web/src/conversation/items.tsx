@@ -13,6 +13,7 @@ import { Bot, Brain, ChevronRight, Circle, CircleCheck, CircleDot, Languages, Li
 import { t } from '../i18n';
 import { Badge } from '../ui/Badge';
 import { CopyButton } from '../ui/CopyButton';
+import { Tooltip } from '../ui/Tooltip';
 import type { MarkdownBase } from '../markdown/links';
 import { Markdown } from '../markdown/Markdown';
 import { StreamMarkdown as SharedStreamMarkdown } from '../markdown/StreamMarkdown';
@@ -82,7 +83,7 @@ function FollowUpQuestions({ itemId, questions, ctx }: { itemId: string; questio
           <li key={i} className="conv-followup-item">
             <Markdown text={q.title} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-q-text" />
             {q.options && q.options.length > 0 && (
-              <div className="conv-followup-options">
+              <div className="ui-flow conv-followup-options">
                 {q.options.map((opt, j) => (
                   <Badge key={j}>{opt}</Badge>
                 ))}
@@ -111,17 +112,17 @@ function AgentMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext }) {
         <div className="conv-agent-actions" role="toolbar" aria-label={ctx.agent}>
           <CopyButton text={text} label={t('conversation.copyMessage')} className="conv-user-action" />
           {messageActions.map((act) => (
-            <button
-              key={act.id}
-              type="button"
-              className="conv-user-action"
-              data-act={`ai:${act.id}`}
-              aria-label={act.label()}
-              title={act.label()}
-              onClick={(e) => act.onSelect({ text, role: 'agent', itemId: item.id }, e.currentTarget)}
-            >
-              <Languages aria-hidden />
-            </button>
+            <Tooltip key={act.id} content={act.label()}>
+              <button
+                type="button"
+                className="conv-user-action"
+                data-act={`ai:${act.id}`}
+                aria-label={act.label()}
+                onClick={(e) => act.onSelect({ text, role: 'agent', itemId: item.id }, e.currentTarget)}
+              >
+                <Languages aria-hidden />
+              </button>
+            </Tooltip>
           ))}
         </div>
       )}
@@ -303,7 +304,7 @@ function SubagentView({ item, ctx }: { item: ToolItem; ctx: ItemContext }) {
       tabIndex={-1}
     >
       <div className="conv-row">
-        <button type="button" className="conv-toggle" aria-expanded={open} title={description} onClick={() => setOpen((o) => !o)}>
+        <button type="button" className="conv-toggle" aria-expanded={open} data-tip={description} onClick={() => setOpen((o) => !o)}>
           <ChevronRight className="conv-chevron" aria-hidden />
           {status === 'in_progress' || status === 'failed' || status === 'cancelled' ? (
             <StatusIcon kind="think" status={status} />

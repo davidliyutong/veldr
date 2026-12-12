@@ -3,8 +3,16 @@
 .vault {
   display: flex;
   flex-direction: column;
+  min-height: 100%;
+}
+/* Under the gate's bar: requests, then the tab shown. */
+.vault-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
   gap: 10px;
-  padding: 2px 10px 16px;
+  padding: 8px 10px 16px;
 }
 .vault .lucide {
   width: var(--ic-sm);
@@ -22,7 +30,13 @@
 }
 
 /* ---- the gate ---- */
+/* The gate's forms: the passphrase's card, the locked bar. */
 .vault-gate {
+  min-width: 0;
+  margin: 0;
+}
+/* Creating or changing the passphrase: a card. */
+.vault-gate-card {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -47,16 +61,47 @@
   justify-content: flex-end;
   gap: 6px;
 }
+/* The bars' icon, with when the passphrase was set in its tooltip. */
+.vault-gate-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--fg-dim);
+}
+.vault-gate-icon > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+.ui-notice .vault-gate-icon {
+  color: var(--tone);
+}
+/* Locked: one line under the header, as a notice is; what went wrong under it. */
+.vault-unlock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 4px 4px 10px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--fg-mute) 10%, var(--bg));
+}
 .vault-unlock-row {
   display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 6px;
+  min-height: var(--h-toolbar);
 }
 .vault-unlock-row .input {
   flex: 1;
-  min-width: 0;
+  min-width: 4rem;
+  height: var(--ctl-sm);
 }
-.vault-unlock-row [data-action='forget-key'] {
-  margin-left: auto;
+.vault-unlock-row > button {
+  flex: none;
+  white-space: nowrap;
+}
+.vault-unlock > .vault-hint,
+.vault-unlock > .callout {
+  margin: 0 6px 4px 0;
 }
 /* A passphrase's strength: four bars, filled as it grows. */
 .vault-strength {
@@ -80,142 +125,63 @@
 .vault-strength.s4 i {
   background: var(--done);
 }
-.vault-session {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 8px 8px 10px;
-  border-radius: var(--radius-lg);
-  background: color-mix(in srgb, var(--done) 10%, var(--bg));
-  border: 1px solid color-mix(in srgb, var(--done) 30%, transparent);
-}
-.vault-session > .lucide {
-  color: var(--done);
-}
-.vault-session-text {
-  flex: 1 1 140px;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  font-size: var(--fs-md);
-}
-.vault-session button {
-  flex: none;
-  white-space: nowrap;
-}
-/* The buttons stay together, and go below the text when the panel is
- * narrow. */
-.vault-session-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 6px;
-  margin-left: auto;
-}
-/* ---- tabs and tools ---- */
-/* The tab shown, its parts spaced as the panel's. */
-.vault > .tab-panel {
-  display: flex;
-  flex-direction: column;
+/* ---- tabs and filters ---- */
+/* A view's content (VaultPanel.tsx, the kit's PanelViews), its parts
+   spaced as the panel's. */
+.vault-view {
   gap: 10px;
 }
-/* The tabs in the panel's header: icons, with their counts; their names
-   are their tooltips and what assistive technology reads. */
-.vault-tabs .lucide {
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-  vertical-align: middle;
+/* With views in sections of their own, the sections span the panel: the
+   room at the sides is each view's. */
+.vault-body:has(> [data-stacked]) {
+  padding: 8px 0 0;
 }
-.vault-tab-name {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
+.vault-body:has(> [data-stacked]) > :not([data-stacked]) {
+  margin-left: 10px;
+  margin-right: 10px;
 }
-.vault-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 6px;
+.vault-body > [data-stacked] .vault-view {
+  padding: 8px 10px 16px;
 }
-.vault-toolbar .picker-button {
-  flex: 1;
-  min-width: 0;
-}
-.vault-search {
-  flex: 1;
-  min-width: 6em;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: var(--ctl);
-  padding: 0 8px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  background: var(--field);
-  color: var(--fg-mute);
-}
-.vault-search:focus-within {
-  border-color: var(--accent);
-}
-.vault-search input {
-  flex: 1;
-  min-width: 0;
-  border: 0;
-  outline: none;
-  background: none;
-  color: var(--fg);
-  font: inherit;
+/* The group filter and the access log's filters in the header's third row:
+   they share it with the text filter, and give way first. */
+.vault-group-filter,
+.vault-log-filter {
+  flex: 0 1 auto;
+  min-width: 6rem;
+  max-width: 50%;
 }
 
 /* ---- variables ---- */
+.vault-variables {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  gap: 8px;
+}
+/* The kit's list, framed as a card. */
 .vault-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   background: var(--card);
   overflow: hidden;
 }
-.vault-row {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: 6px 8px;
-  padding: 10px 8px 10px 10px;
+.vault-list .ui-collection-row {
+  padding-top: 6px;
+  padding-bottom: 6px;
 }
-.vault-row.selected {
-  background: var(--accent-soft);
-}
-.vault-row-check {
-  margin: 3px 0 0;
-}
-/* Choosing variables: all of those shown, and what to do with the chosen. */
-.vault-select-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  min-height: var(--ctl);
-  padding: 2px 8px 2px 10px;
-  font-size: var(--fs-md);
-}
-.vault-select-bar .muted {
-  font-size: var(--fs-sm);
-}
-.vault-row + .vault-row {
+.vault-list .ui-collection-row + .ui-collection-row {
   border-top: 1px solid var(--line);
 }
-.vault-row:hover {
-  background: var(--bg-2);
-}
-.vault-row-main {
+/* A variable's row: its name, then what it is for, then who reads it. */
+.vault-row,
+.vault-preset-row {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 4px;
+  flex: 1;
   min-width: 0;
 }
 .vault-row-head {
@@ -228,11 +194,6 @@
   font-family: var(--mono);
   font-weight: 600;
 }
-/* The rows of the variables: where the keyboard goes after a click that
-   chooses rows, with no ring of its own. */
-.vault-rows:focus {
-  outline: none;
-}
 /* A name being changed in its row. */
 .vault-name-edit {
   flex: 1;
@@ -241,28 +202,36 @@
 }
 /* The copy button beside a variable's name: quiet until the row is
    pointed at. */
-.vault-row-head .vault-copy {
-  flex: none;
+.vault-row-head [data-vault-copy] {
   opacity: 0.45;
 }
-.vault-row:hover .vault-row-head .vault-copy,
-.vault-row-head .vault-copy:focus-visible {
+.ui-collection-row:hover .vault-row-head [data-vault-copy],
+.vault-row-head [data-vault-copy]:focus-visible {
   opacity: 1;
+}
+/* Its group (with every group shown) and description, on one line. */
+.vault-row-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+}
+.vault-row-group {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 3px;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
 }
 .vault-desc {
   color: var(--fg-dim);
   font-size: var(--fs-md);
   line-height: 1.4;
 }
-.vault-row-actions {
-  display: flex;
-  align-items: flex-start;
-  gap: 2px;
-  opacity: 0.6;
-}
-.vault-row:hover .vault-row-actions,
-.vault-row-actions:focus-within {
-  opacity: 1;
+.vault-row-meta .vault-desc {
+  min-width: 0;
 }
 /* Who may read without asking (a Badge): its machines' names cut short. */
 .vault-access {
@@ -276,7 +245,7 @@
   height: 1.1em;
 }
 .vault-value {
-  grid-column: 2 / -1;
+  align-self: stretch;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -292,8 +261,50 @@
   font-size: var(--fs-md);
   user-select: text;
 }
-.vault-row .callout {
-  grid-column: 2 / -1;
+.vault-row .callout,
+.vault-row .vault-request-actions {
+  align-self: stretch;
+}
+/* The group filtered by: its name, what it is for, and its buttons. */
+.vault-active-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-2);
+}
+.vault-active-group > .lucide {
+  flex: none;
+  color: var(--fg-dim);
+}
+.vault-active-group-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--fs-md);
+}
+
+/* ---- small forms anchored where they were asked for ---- */
+.vault-popover {
+  width: min(340px, calc(100vw - 16px));
+}
+.vault-popover-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px;
+}
+.vault-popover-title {
+  font-size: var(--fs-md);
+}
+.vault-popover-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
 }
 
 /* ---- the editor's dialog ---- */
@@ -334,41 +345,10 @@
   flex: 1;
   min-width: 0;
 }
-.vault-modes {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 6px;
-}
-.vault-mode {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 8px 10px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius);
-  cursor: pointer;
-  font-size: var(--fs-md);
-}
-.vault-mode input {
-  position: absolute;
-  opacity: 0;
-  pointer-events: none;
-}
-.vault-mode small {
+.vault-mode-hint {
   color: var(--fg-dim);
   font-size: var(--fs-sm);
   line-height: 1.35;
-}
-.vault-mode:hover {
-  background: var(--bg-2);
-}
-.vault-mode.on {
-  border-color: var(--accent);
-  box-shadow: inset 0 0 0 1px var(--accent);
-}
-.vault-mode:focus-within {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 1px;
 }
 /* The machines that may read without asking: a searchable choice. */
 .vault-machines-picker {
@@ -446,8 +426,6 @@
   color: var(--fg-dim);
 }
 .vault-entry-names {
-  display: flex;
-  flex-wrap: wrap;
   gap: 4px;
 }
 .vault-entry-names code,
@@ -492,61 +470,13 @@
   user-select: text;
 }
 
-/* ---- approval prompts ---- */
+/* ---- approval prompts: the content of the kit's request cards (RequestCard) ---- */
 .vault-pending {
   display: flex;
   flex-direction: column;
   gap: 8px;
 }
-.vault-approvals {
-  position: fixed;
-  top: calc(var(--h-header) + 10px);
-  right: 14px;
-  z-index: 70;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  width: min(400px, calc(100vw - 28px));
-}
-.vault-approvals .vault-request {
-  box-shadow: 0 12px 32px var(--shadow);
-}
-.vault-request {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-lg);
-  background: var(--bg-2);
-  box-shadow: inset 3px 0 0 var(--accent);
-  font-size: var(--fs-md);
-}
-.vault-request-head {
-  display: flex;
-  gap: 8px;
-  align-items: flex-start;
-  overflow-wrap: anywhere;
-}
-.vault-request-head .lucide {
-  flex: none;
-  width: var(--ic);
-  height: var(--ic);
-  margin-top: 1px;
-  color: var(--accent);
-}
-.vault-request-text {
-  flex: 1;
-  line-height: 1.45;
-}
-.vault-request-left {
-  flex: none;
-  font-size: var(--fs-sm);
-  font-variant-numeric: tabular-nums;
-}
 .vault-request-names {
-  display: flex;
-  flex-wrap: wrap;
   gap: 4px;
 }
 .vault-request-meta {
@@ -584,29 +514,25 @@
 }
 
 /* ---- biometrics and exempt apps (the vault's page of Settings) ---- */
-.vault-auths {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  margin: 4px 0;
-  padding: 0;
-  list-style: none;
-  max-width: 46rem;
-}
-.vault-auths li {
+/* A row's passphrase, label or app with its buttons: one line, the fields
+   taking the room left. */
+.vault-guard-form {
   display: flex;
   align-items: center;
   gap: 6px;
-}
-.vault-auth-text {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
   min-width: 0;
-  font-size: var(--fs-md);
+  margin-top: 6px;
 }
-.vault-auth-text .muted {
-  font-size: var(--fs-sm);
+.vault-guard-form > * {
+  flex: none;
+}
+.vault-guard-form > .input,
+.vault-guard-form > .vault-exempt-app {
+  flex: 1 1 8rem;
+  min-width: 6rem;
+}
+.vault-exempt-app > .input {
+  width: 100%;
 }
 
 /* ---- export and import ---- */
@@ -617,8 +543,6 @@
   width: min(680px, 94vw);
 }
 .vault-chips {
-  display: flex;
-  flex-wrap: wrap;
   gap: 4px;
   max-height: 120px;
   overflow: auto;
@@ -671,117 +595,7 @@
   color: var(--warning);
 }
 
-/* ---- groups and presets ---- */
-.vault-group-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-.vault-group-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-height: 24px;
-  max-width: 100%;
-  padding: 2px 8px;
-  border: 1px solid var(--line-2);
-  border-radius: 999px;
-  background: var(--card);
-  color: var(--fg-dim);
-  font-size: var(--fs-sm);
-  cursor: pointer;
-}
-.vault-group-pill > .lucide {
-  flex: none;
-}
-.vault-group-pill:hover {
-  background: var(--bg-2);
-  color: var(--fg);
-}
-.vault-group-pill.on {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--fg);
-}
-.vault-active-group {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 8px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--bg-2);
-}
-.vault-active-group-text {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: var(--fs-md);
-}
-.vault-groups {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.vault-group-section {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.vault-group-head {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0 2px;
-}
-.vault-group-toggle {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 4px;
-  border: 0;
-  background: none;
-  color: var(--fg-dim);
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  text-align: left;
-  cursor: pointer;
-}
-.vault-group-toggle:hover {
-  color: var(--fg);
-}
-.vault-group-actions {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-.vault-group-empty {
-  padding: 8px 12px;
-  border: 1px dashed var(--line);
-  border-radius: var(--radius);
-}
-.vault-preset-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 6px 8px;
-  padding: 10px;
-}
-.vault-preset-row + .vault-preset-row {
-  border-top: 1px solid var(--line);
-}
-.vault-preset-row:hover {
-  background: var(--bg-2);
-}
-.vault-preset-main {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 0;
-}
+/* ---- presets ---- */
 .vault-preset-name {
   font-weight: 600;
   font-size: var(--fs-md);
@@ -807,8 +621,6 @@
   color: var(--fg-dim);
 }
 .vault-preset-links {
-  display: flex;
-  flex-wrap: wrap;
   gap: 4px;
   align-items: center;
 }
@@ -824,33 +636,11 @@
 .vault-missing-banner > span {
   flex: 1;
 }
-.vault-link-select-all {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  cursor: pointer;
-}
+/* The workspaces a preset is linked to: the kit's list, checked. */
 .vault-link-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
   max-height: min(50vh, 360px);
-  overflow: auto;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
-}
-.vault-link-list li + li {
-  border-top: 1px solid var(--line);
-}
-.vault-link-option {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 8px 10px;
-  cursor: pointer;
-}
-.vault-link-option:hover {
-  background: var(--bg-2);
 }
 .vault-link-text {
   flex: 1;
@@ -858,5 +648,17 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  padding: 4px 0;
   font-size: var(--fs-md);
+}
+
+/* ---- workspace dialog presets section ---- */
+.vault-workspace-presets {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.vault-workspace-presets > span:first-child {
+  font-size: var(--fs-md);
+  font-weight: 500;
 }

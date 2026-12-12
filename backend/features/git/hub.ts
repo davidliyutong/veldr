@@ -11,21 +11,22 @@
 // revision (the diff pane's previews of images and PDFs), as the file
 // route answers with the working tree's: typed by its name, never sniffed,
 // its ETag its object id. A file of the hub's own state on its host is
-// refused to blob and raw as the file routes refuse it (files/guard.ts).
+// refused to blob and raw as the file routes refuse it
+// (kernel/access/hubstate.ts).
 import { posix } from 'node:path';
 import { atLeast } from '#kernel/access/index.ts';
 import { open } from '#kernel/agent.ts';
 import { defineFeature } from '#kernel/feature.ts';
 import { Fail, forbidden } from '#kernel/fail.ts';
+import { HubFileAction, isLocalHubPathDenied } from '#kernel/access/hubstate.ts';
 import { readBody } from '#kernel/http/app.ts';
+import { agentBody } from '#kernel/http/body.ts';
 import { breakableResponse } from '#kernel/http/breakable.ts';
+import { FILE_CSP, contentType } from '#kernel/http/content.ts';
 import type { Ctx } from '#kernel/http/env.ts';
 import { closeStream } from '#kernel/machines/transport/session.ts';
 import type { Page } from '#kernel/pages.ts';
 import { CoalesceCache } from '#shared/lib/cache.ts';
-import { agentBody } from '#features/files/body.ts';
-import { HubFileAction, isLocalHubPathDenied } from '#features/files/guard.ts';
-import { FILE_CSP, contentType } from '#features/files/serve.ts';
 import { BODY_READS, gitProtocol, params, rawFollows, READS, WRITES, type BodyRead, type Params, type Read } from './protocol.ts';
 import { settings } from './settings.ts';
 import { GitWatches, GitWatchUnsupported, type GitWatcher, type GitWatchMessage } from './watch.ts';

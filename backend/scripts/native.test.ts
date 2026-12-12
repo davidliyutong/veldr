@@ -4,10 +4,11 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { extended } from '../shared/testdata/extended.ts';
 import { checkNative, goRequirements, NATIVE_MATRIX, readNativeSums, REPO, verified } from './native.ts';
 
 describe('native helpers', () => {
-  test('the matrix is the one native/build.sh builds', () => {
+  extended('the matrix is the one native/build.sh builds', () => {
     const p = spawnSync('bash', [join(REPO, 'native', 'build.sh'), '--print-matrix'], { encoding: 'utf8' });
     expect(p.status).toBe(0);
     expect(p.stdout.trim().split('\n')).toEqual(NATIVE_MATRIX.map((e) => `${e.helper} ${e.platform} ${e.file}`));

@@ -1,22 +1,34 @@
-// The models of a provider, each with a box that shows it wherever a
-// model is chosen (the chat composer, the AI page's purposes). Whether
-// models the provider lists later show too is a switch of its own (on: an
-// empty list, every model); at least one model stays shown, and a change
-// that would hide them all is refused on the spot, the boxes as saved. A
-// filter once the list is long, Select All and Deselect All (of the
-// filtered ones), Refresh, and a model added by hand for providers that do
-// not list theirs.
+// The models of a provider, each checked when it is shown wherever a model
+// is chosen (the chat composer, the AI page's purposes): the kit's List in
+// its selection mode, always on (a checklist, as a preset's workspaces), so
+// the keys and the selection bar (Select All with its name, the count) are
+// every list's (docs/features/52-ui-components.md#selection). Every change
+// is saved at once. Whether models the provider lists later show too is a
+// switch of its own (on: an empty list, every model); at least one model
+// stays shown, and a change that would hide them all is refused on the
+// spot, the boxes as saved. A filter once the list is long (Select All then
+// takes the models it shows, and the others keep their boxes), Refresh, and
+// a model added by hand for providers that do not list theirs.
+//
+// Shift+click takes the rows from the last one clicked and sets them as
+// the row clicked turns, keeping the others: here a change is saved, and a
+// range that replaced the selection would hide every other model.
 
-import { useMemo, useRef, useState, type ReactNode } from 'react';
+import { useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { Plus, RefreshCw, X } from 'lucide-react';
 import { locale, t } from '../i18n';
-import { Spinner, Switch } from '../ui';
-import { rangeOf } from '../ui/selection';
+import { disabledReasonText, disabledTriggerProps, IconButton, List, Spinner, Switch, Tooltip, type DisabledReason } from '../ui';
+import { rangeOf, type Selection } from '../ui/selection';
+import type { SelectionStore } from '../ui/useSelection';
 import type { ModelInfo } from './types';
 
 /** Lists longer than this get a filter. */
 const FILTER_AT = 6;
 const MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$/;
+
+/** The selection mode of a checklist: always on, no Done (the page's
+ * changes are saved as they are made), Escape left to the page. */
+const CHECKING = { on: true, fixed: true, set: () => {} } as const;
 
 function formatTime(iso?: string): string {
   if (!iso) return '';
@@ -38,7 +50,10 @@ export interface ModelChecklistProps {
   manual?: readonly string[];
   onAddManual?(id: string): void;
   onRemoveManual?(id: string): void;
+  /** Nothing can be changed (a viewer): 'viewOnly' unless disabledReason
+   * says why. */
   disabled?: boolean;
+  disabledReason?: DisabledReason;
   onRefresh?(): void;
   refreshing?: boolean;
   loading?: boolean;
@@ -56,7 +71,9 @@ export function ModelChecklist(p: ModelChecklistProps) {
   const [filter, setFilter] = useState('');
   const [hint, setHint] = useState<string>();
   const [adding, setAdding] = useState('');
+  const reason: DisabledReason | undefined = p.disabledReason ?? (p.disabled ? 'viewOnly' : undefined);
   const all = p.models;
+  const ids = useMemo(() => all.map((m) => m.id), [all]);
   const visibleSet = useMemo(() => new Set(p.visible), [p.visible]);
   const allShown = p.visible.length === 0;
   const checked = (id: string) => allShown || visibleSet.has(id);
@@ -69,13 +86,16 @@ export function ModelChecklist(p: ModelChecklistProps) {
         : all,
     [all, q],
   );
-  const ids = all.map((m) => m.id);
   const current = () => new Set(allShown ? ids : p.visible);
 
   // Saves the models shown; every one, with later ones too, only through
   // the switch (an explicit list otherwise, even when it names them all).
   const save = (next: Set<string>) => {
     setHint(undefined);
+    if (reason !== undefined) {
+      setHint(disabledReasonText(reason));
+      return;
+    }
     if (next.size === 0) {
       setHint(t('aiProviders.models.keepOne'));
       return;
@@ -89,74 +109,78 @@ export function ModelChecklist(p: ModelChecklistProps) {
     p.onChange(on ? [] : ids);
   };
 
-  // With Shift, a box takes the rows from the last one clicked with it,
-  // among the rows shown (a provider lists hundreds of models).
+  // The list's selection is the models shown among those the filter lets
+  // through; a change keeps the boxes of the others. The keyboard's place
+  // stays the list's.
+  const [cursor, setCursor] = useState<{ cursor?: string; anchor?: string }>({});
+  const filteredIds = useMemo(() => filtered.map((m) => m.id), [filtered]);
+  const store: SelectionStore = useMemo(
+    () => ({
+      value: { selection: filteredIds.filter((id) => allShown || visibleSet.has(id)), ...cursor },
+      set: (s: Selection) => {
+        setCursor({ cursor: s.cursor, anchor: s.anchor });
+        const want = new Set(s.selection);
+        const cur = current();
+        let changed = false;
+        for (const id of filteredIds) {
+          if (want.has(id) === cur.has(id)) continue;
+          changed = true;
+          if (want.has(id)) cur.add(id);
+          else cur.delete(id);
+        }
+        if (changed) save(cur);
+      },
+    }),
+    // current() and save() read the props of this render.
+    [filteredIds, allShown, visibleSet, cursor, reason, ids, p.onChange],
+  );
+
+  // Shift+click: the rows from the last one clicked, on or off as the row
+  // clicked turns, the others as they are (see the header). Taken before
+  // the list's own click, which then does nothing (a handled click).
   const anchor = useRef<string | undefined>(undefined);
-  const shift = useRef(false);
-  const toggle = (id: string) => {
-    if (p.disabled) return;
+  anchor.current = cursor.anchor;
+  const onClickCapture = (e: MouseEvent<HTMLDivElement>) => {
+    if (!e.shiftKey || e.metaKey || e.ctrlKey || e.altKey) return;
+    const target = e.target as Element;
+    if (target.closest('button, input, a')) return;
+    const id = target.closest('[role="row"][data-sel-id]')?.getAttribute('data-sel-id');
+    if (id === null || id === undefined) return;
+    e.preventDefault();
     const cur = current();
     const on = !cur.has(id);
-    const range =
-      shift.current && anchor.current !== undefined
-        ? rangeOf(
-            filtered.map((m) => m.id),
-            anchor.current,
-            id,
-          )
-        : [id];
+    const range = anchor.current !== undefined ? rangeOf(filteredIds, anchor.current, id) : [id];
     for (const x of range) {
       if (on) cur.add(x);
       else cur.delete(x);
     }
-    anchor.current = id;
-    shift.current = false;
+    setCursor({ cursor: id, anchor: id });
     save(cur);
   };
-  const selectShown = () => {
-    if (!q) return allShown ? undefined : save(new Set(ids));
-    const cur = current();
-    for (const m of filtered) cur.add(m.id);
-    save(cur);
-  };
-  const deselectShown = () => {
-    const cur = current();
-    for (const m of filtered) cur.delete(m.id);
-    save(cur);
-  };
-  const target = q ? filtered : all;
-  const allTargetChecked = target.length > 0 && target.every((m) => checked(m.id));
-  const anyTargetChecked = target.some((m) => checked(m.id));
+
   const addValid = MODEL_RE.test(adding.trim()) && !ids.includes(adding.trim());
+  const refreshReason: DisabledReason | undefined = reason ?? (p.refreshing ? 'running' : undefined);
 
   return (
-    <div data-model-checklist="">
+    <div className="model-checklist" data-model-checklist="">
       <div className="model-checklist-head">
         <span className="setting-title">{t('aiProviders.models.title')}</span>
         <span className="spacer" />
         {p.tools}
         {p.onRefresh && (
-          <button type="button" className="sm" disabled={p.disabled || p.refreshing} onClick={p.onRefresh}>
-            {p.refreshing ? <Spinner /> : <RefreshCw aria-hidden />}
-            {p.refreshing ? t('aiProviders.models.refreshing') : t('aiProviders.models.refresh')}
-          </button>
+          <Tooltip disabledReason={refreshReason}>
+            <button type="button" className="sm" onClick={p.onRefresh} {...disabledTriggerProps(refreshReason)}>
+              {p.refreshing ? <Spinner /> : <RefreshCw aria-hidden />}
+              {p.refreshing ? t('aiProviders.models.refreshing') : t('aiProviders.models.refresh')}
+            </button>
+          </Tooltip>
         )}
       </div>
       <div className="setting-desc">{t('aiProviders.models.desc')}</div>
       {(p.fetchedAt || all.length > 0) && (
         <div className="model-checklist-meta muted small">
-          {all.length > 0 && <span>{t('aiProviders.models.count', { shown: shownCount, total: all.length })}</span>}
-          {p.fetchedAt && <span>{t('aiProviders.models.readAt', { when: formatTime(p.fetchedAt) })}</span>}
-          {all.length > 0 && !p.disabled && (
-            <span className="model-checklist-bulk">
-              <button type="button" className="ghost sm" disabled={allTargetChecked} onClick={selectShown}>
-                {t(q ? 'aiProviders.models.selectShown' : 'aiProviders.models.selectAll')}
-              </button>
-              <button type="button" className="ghost sm" disabled={!anyTargetChecked} onClick={deselectShown}>
-                {t(q ? 'aiProviders.models.deselectShown' : 'aiProviders.models.deselectAll')}
-              </button>
-            </span>
-          )}
+          {all.length > 0 && <span className="ellipsis">{t('aiProviders.models.count', { shown: shownCount, total: all.length })}</span>}
+          {p.fetchedAt && <span className="ellipsis">{t('aiProviders.models.readAt', { when: formatTime(p.fetchedAt) })}</span>}
         </div>
       )}
       {p.error && (
@@ -174,7 +198,8 @@ export function ModelChecklist(p: ModelChecklistProps) {
           <span className="small">{t('aiProviders.models.followNew')}</span>
           <Switch
             checked={allShown}
-            disabled={p.disabled}
+            disabled={reason !== undefined}
+            title={reason !== undefined ? disabledReasonText(reason) : undefined}
             aria-label={t('aiProviders.models.followNew')}
             onChange={(on) => setFollowNew(on)}
           />
@@ -197,44 +222,37 @@ export function ModelChecklist(p: ModelChecklistProps) {
       ) : filtered.length === 0 ? (
         <p className="muted small">{t('aiProviders.models.noMatch', { query: filter.trim() })}</p>
       ) : (
-        <div className="model-checklist-list" role="group" aria-label={t('aiProviders.models.title')}>
-          {filtered.map((m) => {
-            const on = checked(m.id);
-            const isManual = p.manual?.includes(m.id);
-            return (
-              <label
-                key={m.id}
-                className={['model-checklist-row', !on && 'unchecked'].filter(Boolean).join(' ')}
-                data-model={m.id}
-                onClickCapture={(e) => (shift.current = e.shiftKey)}
-              >
-                <input type="checkbox" checked={on} disabled={p.disabled} onChange={() => toggle(m.id)} />
-                <span className="model-checklist-info">
-                  <span className="ellipsis">{m.name ?? m.id}</span>
-                  {m.name && m.name !== m.id && <code className="model-checklist-id">{m.id}</code>}
-                  {m.description && <span className="muted small ellipsis">{m.description}</span>}
-                </span>
+        <div className="model-checklist-list" onClickCapture={onClickCapture}>
+          <List<ModelInfo>
+            label={t('aiProviders.models.title')}
+            items={filtered}
+            getKey={(m) => m.id}
+            textValue={(m) => m.name ?? m.id}
+            multiple
+            selection={store}
+            selectionMode={CHECKING}
+            renderRow={(m) => (
+              <span className={['model-checklist-info', !checked(m.id) && 'unchecked'].filter(Boolean).join(' ')} data-model={m.id}>
+                <span className="ellipsis">{m.name ?? m.id}</span>
+                {m.name && m.name !== m.id && <code className="model-checklist-id ellipsis">{m.id}</code>}
+                {m.description && <span className="muted small ellipsis model-checklist-description">{m.description}</span>}
                 {p.extra?.(m)}
-                {isManual && p.onRemoveManual && !p.disabled && (
-                  <button
-                    type="button"
-                    className="icon sm ghost"
-                    title={t('aiProviders.models.removeManual')}
-                    aria-label={t('aiProviders.models.removeManual')}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      p.onRemoveManual?.(m.id);
-                    }}
-                  >
-                    <X aria-hidden />
-                  </button>
-                )}
-              </label>
-            );
-          })}
+              </span>
+            )}
+            rowActions={(m) =>
+              p.manual?.includes(m.id) && p.onRemoveManual && reason === undefined ? (
+                <IconButton
+                  icon={X}
+                  label={t('aiProviders.models.removeManual')}
+                  onPress={() => p.onRemoveManual?.(m.id)}
+                  data-remove-model=""
+                />
+              ) : null
+            }
+          />
         </div>
       )}
-      {p.onAddManual && !p.disabled && (
+      {p.onAddManual && reason === undefined && (
         <form
           className="model-checklist-add"
           onSubmit={(e) => {

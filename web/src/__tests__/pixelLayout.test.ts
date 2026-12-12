@@ -383,6 +383,45 @@ describe('Workspace TabView integer pixel layout integration', () => {
     expect(host.querySelector<HTMLElement>('.split-handle')!.style.getPropertyValue('--split-pos')).toBe('650px');
   });
 
+  // A double click on a split's handle shares it equally again: the ratio
+  // a split starts with (term/layout.ts), saved in the layout like a drag's.
+  it('shares a split equally again on a double click of its handle, the press before it leaving the ratio', async () => {
+    const ratio = () => {
+      const saved = hub.layout('m')?.workspaces[0].tabs[0].root;
+      return saved && 'ratio' in saved ? saved.ratio : undefined;
+    };
+    await mount();
+    const panesEl = host.querySelector<HTMLElement>('.tab-panes')!;
+    const rect = { left: 0, top: 0, right: 1000, bottom: 600, width: 1000, height: 600, x: 0, y: 0, toJSON: () => ({}) };
+    vi.spyOn(panesEl, 'getBoundingClientRect').mockReturnValue(rect);
+    await act(async () => {
+      for (const { el, cb } of roEntries) {
+        if (el === panesEl) cb([{ contentRect: { width: 1000, height: 600 } } as ResizeObserverEntry], {} as ResizeObserver);
+      }
+    });
+    const handle = () => host.querySelector<HTMLElement>('.split-handle')!;
+    await act(async () => {
+      handle().dispatchEvent(pointerEvent('pointerdown', { clientX: 500, clientY: 300 }));
+      window.dispatchEvent(pointerEvent('pointermove', { clientX: 700, clientY: 300 }));
+      window.dispatchEvent(pointerEvent('pointerup', { clientX: 700, clientY: 300 }));
+      await settle();
+    });
+    expect(ratio()).toBeCloseTo(0.7, 2);
+    await act(async () => {
+      // A double click's presses move nothing: the ratio stays until it.
+      handle().dispatchEvent(pointerEvent('pointerdown', { clientX: 700, clientY: 300 }));
+      window.dispatchEvent(pointerEvent('pointerup', { clientX: 700, clientY: 300 }));
+      await settle();
+    });
+    expect(ratio()).toBeCloseTo(0.7, 2);
+    await act(async () => {
+      handle().dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+      await settle();
+    });
+    expect(ratio()).toBe(0.5);
+    expect(host.querySelector<HTMLElement>('.split-divider')!.style.left).toBe('500px');
+  });
+
   it('keeps explicit 1px interior dividers visible in viewOnly mode and removes them when zoomed', async () => {
     useStore.setState({ viewOnly: true });
     await mount();

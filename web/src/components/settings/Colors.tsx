@@ -1,10 +1,10 @@
 // The terminal colors of the settings: for the dark and the light theme a
-// scheme (terminal.colorScheme.<theme>) with a preview, and the user's own
-// colors (terminal.colors.<theme>.*) as named swatches that replace the
-// scheme's. Choosing another scheme drops the user's own colors of that
-// theme, after asking.
+// scheme (terminal.colorScheme.<theme>, a set that grows: a dropdown) with
+// a preview, and the user's own colors (terminal.colors.<theme>.*) as named
+// swatches (the kit's ColorField) that replace the scheme's, on the row's
+// own line below it. Choosing another scheme drops the user's own colors of
+// that theme, after asking.
 
-import { useState } from 'react';
 import { ChevronDown, ChevronRight, RotateCcw } from 'lucide-react';
 import { hasMessage, t, type MessageKey } from '../../i18n';
 import { usePersistentState } from '../../lib/persistentState';
@@ -12,7 +12,8 @@ import { colors } from '../../prefs';
 import { resetSetting, setSetting, useSettings, type SettingDef } from '../../settings';
 import { ansiNames, schemeColors } from '../../terminal/schemes';
 import { confirmDialog } from '../../dialog';
-import { Picker } from '../Picker';
+import { ColorField, Dropdown, IconButton, type DisabledReason } from '../../ui';
+import { SettingItem } from './SettingItem';
 
 type Theme = 'dark' | 'light';
 const overrides = ['foreground', 'background', 'cursor', 'selection', 'palette'] as const;
@@ -64,28 +65,37 @@ export function ThemeColors({
     onError(await setSetting(`terminal.colors.${theme}.${name}`, v));
   const reset = async (name: (typeof overrides)[number]) => onError(await resetSetting(`terminal.colors.${theme}.${name}`));
   const isOwn = (name: (typeof overrides)[number]) => own.includes(`terminal.colors.${theme}.${name}`);
+  const changed = current !== 'default' || own.length > 0;
+  const reason: DisabledReason | undefined = locked
+    ? { text: t('settings.lockedByFlag', { flag: `--${scheme.flag ?? scheme.key}` }) }
+    : viewOnly
+      ? 'viewOnly'
+      : undefined;
+  const label = t(`settings.${scheme.key}` as MessageKey);
 
   return (
-    <div className={`setting ${current !== 'default' || own.length ? 'modified' : ''}`} data-key={scheme.key}>
-      <div className="setting-head">
-        <span className="setting-title">{t(`settings.${scheme.key}` as MessageKey)}</span>
-      </div>
-      <div className="setting-desc">{t(`settings.${scheme.key}.desc` as MessageKey)}</div>
-      <div className="setting-control scheme-control">
-        <Picker
+    <SettingItem
+      className={changed ? 'modified' : undefined}
+      data-key={scheme.key}
+      title={label}
+      badges={changed && <span className="setting-dot" role="img" aria-label={t('settings.modified')} data-modified="" />}
+      description={t(`settings.${scheme.key}.desc` as MessageKey)}
+      control={
+        <Dropdown
           items={(scheme.enum ?? []).map((id) => {
             const s = schemeColors(id, theme);
             return { value: id, label: schemeLabel(id), icon: <SchemeMini bg={s.background} palette={s.palette} /> };
           })}
           value={current}
-          disabled={viewOnly || locked}
+          disabledReason={reason}
           keepOrder
-          label={t(`settings.${scheme.key}` as MessageKey)}
-          aria-label={t(`settings.${scheme.key}` as MessageKey)}
+          label={label}
+          aria-label={label}
           onChange={(id) => void choose(id)}
         />
-        <SchemePreview fg={c.foreground} bg={c.background} palette={c.palette} />
-      </div>
+      }
+      wide={<SchemePreview fg={c.foreground} bg={c.background} palette={c.palette} />}
+    >
       <button type="button" className="link disclosure" aria-expanded={open} onClick={() => setOpen(!open)}>
         {open ? <ChevronDown /> : <ChevronRight />}
         {t('settings.colors.customize')}
@@ -100,7 +110,7 @@ export function ThemeColors({
                 label={t(`settings.colors.${name}` as MessageKey)}
                 value={c[name]}
                 own={isOwn(name)}
-                disabled={viewOnly}
+                disabledReason={reason}
                 onChange={(v) => void set(name, v)}
                 onReset={() => void reset(name)}
               />
@@ -113,7 +123,7 @@ export function ThemeColors({
                 label={t(`settings.colors.${i < 8 ? '' : 'bright.'}${ansiNames[i % 8]}` as MessageKey)}
                 value={color}
                 own={isOwn('palette') && color !== base.palette[i]}
-                disabled={viewOnly}
+                disabledReason={reason}
                 onChange={(v) =>
                   void set(
                     'palette',
@@ -129,7 +139,7 @@ export function ThemeColors({
           </div>
         </div>
       )}
-    </div>
+    </SettingItem>
   );
 }
 
@@ -156,53 +166,32 @@ function SchemeMini({ bg, palette }: { bg: string; palette: string[] }) {
   );
 }
 
-/** A named color well; one the user set has a reset button. */
+/** A named color (the kit's ColorField, its swatch alone); one the user
+ * set has a button that puts the scheme's back. */
 function Swatch({
   label,
   value,
   own,
-  disabled,
+  disabledReason,
   onChange,
   onReset,
 }: {
   label: string;
   value: string;
   own: boolean;
-  disabled: boolean;
+  disabledReason?: DisabledReason;
   onChange(v: string): void;
   onReset(): void;
 }) {
-  const [draft, setDraft] = useState<string>();
-  const [timer, setTimer] = useState<number>();
-  const shown = draft ?? value;
-  const pick = (v: string) => {
-    setDraft(v);
-    clearTimeout(timer);
-    // The pick is saved once it rests.
-    setTimer(
-      window.setTimeout(() => {
-        setDraft(undefined);
-        if (v !== value) onChange(v);
-      }, 300),
-    );
-  };
   return (
-    <label className={`swatch ${own ? 'own' : ''}`} title={`${label} · ${shown}`}>
-      <input type="color" value={shown} disabled={disabled} aria-label={label} onChange={(e) => pick(e.target.value)} />
+    <div className={`swatch ${own ? 'own' : ''}`} data-swatch={label}>
+      <ColorField value={value} aria-label={label} showValue={false} disabledReason={disabledReason} onChange={onChange} />
       <span className="swatch-name ellipsis">{label}</span>
-      {own && !disabled && (
-        <button
-          type="button"
-          className="icon swatch-reset"
-          title={t('settings.colors.resetOne')}
-          onClick={(e) => {
-            e.preventDefault();
-            onReset();
-          }}
-        >
-          <RotateCcw />
-        </button>
+      {own && !disabledReason && (
+        <span className="swatch-reset">
+          <IconButton icon={RotateCcw} label={t('settings.colors.resetOne')} onPress={onReset} />
+        </span>
       )}
-    </label>
+    </div>
   );
 }

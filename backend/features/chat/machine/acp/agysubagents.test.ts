@@ -22,7 +22,7 @@ const CHILD_SID = '22222222-2222-4222-8222-222222222222';
 const OLD_CHILD_SID = '33333333-3333-4333-8333-333333333333';
 
 function makeTempAgyDir(): { root: string; agyDir: string; cleanup: () => void } {
-  const root = mkdtempSync(posix.join(tmpdir(), 'veldr-agy-sub-'));
+  const root = mkdtempSync(posix.join(tmpdir(), `${SLUG}-agy-sub-`));
   const agyDir = posix.join(root, '.gemini', 'antigravity-cli');
   mkdirSync(agyDir, { recursive: true, mode: 0o700 });
   return {

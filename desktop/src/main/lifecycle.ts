@@ -4,6 +4,7 @@ import {
   app,
   dialog,
   MessageChannelMain,
+  nativeTheme,
   net,
   powerMonitor,
   safeStorage,
@@ -67,7 +68,16 @@ import { electronIconFetcher, WebAppIcons } from '../webAppIcons';
 import { FaviconCache, ProfileWhitelist } from '../webApps';
 import { helloFor, helloKeysFor } from '../windowsHello';
 import { buildAppMenu } from './menu';
-import { applyBindings, applySettings, describeError, keychainStep, proofPurpose, runPowerShell, translateFor } from './prefs';
+import {
+  applyBindings,
+  applySettings,
+  describeError,
+  keychainStep,
+  proofPurpose,
+  runPowerShell,
+  translateFor,
+  viewBackground,
+} from './prefs';
 import { ensureRemoteHubRouter, installWindowPermissions, openExternal } from './protocol';
 import {
   broadcastAppIcon,
@@ -214,6 +224,16 @@ export async function bootApp(
   // Linux and macOS report a logout, restart or shutdown here.
   powerMonitor.on('shutdown', () => {
     state.systemShutdown = true;
+  });
+  // Wake from OS sleep: probe live sessions immediately and wake retrying
+  // SSH machines / remote hubs into a fresh recovery window (important for
+  // VPN tunnels such as NetBird that need handshake time after wake).
+  powerMonitor.on('resume', () => {
+    if (state.quitting) return;
+    state.remoteHubs?.onSystemResume();
+    if (state.serving && state.hub) {
+      void state.hub.fetch('/api/machines/resume', { method: 'POST', signal: AbortSignal.timeout(5000) }).catch(() => {});
+    }
   });
   // The key of the system's prompts: to the hub in its start
   // message, and to nothing else.
@@ -424,6 +444,7 @@ export async function bootApp(
     getSession: (part) => adapters.adaptBrowserSession(session.fromPartition(part)),
     createView: (opts) => {
       const raw = new WebContentsView(buildBrowserViewOptions(opts) as WebContentsViewConstructorOptions);
+      raw.setBackgroundColor(viewBackground());
       return adapters.adaptBrowserView(raw);
     },
   });
@@ -451,10 +472,22 @@ export async function bootApp(
     getHub: (hubId) => (hubId === DEFAULT_LOCAL_HUB_ID ? host : ensureRemoteHubRouter(state, hubId)?.asVscodeHubEndpoint()),
     getWindow: (windowId) => adapters.getHostWindow(state, windowId),
     getSession: (part) => adapters.adaptVscodeSession(session.fromPartition(part)),
-    createView: (webPreferences) => adapters.adaptVscodeView(new WebContentsView({ webPreferences })),
+    createView: (webPreferences) => {
+      const raw = new WebContentsView({ webPreferences });
+      raw.setBackgroundColor(viewBackground());
+      return adapters.adaptVscodeView(raw);
+    },
     openExternal,
     getZoomFactor: () => state.zoomFactor,
   });
+
+  const syncViewBackgrounds = () => {
+    const bg = viewBackground();
+    state.browserHost?.applyBackgroundColor(bg);
+    state.vscodeHost?.applyBackgroundColor(bg);
+  };
+  nativeTheme.on('updated', syncViewBackgrounds);
+  app.once('will-quit', () => nativeTheme.off('updated', syncViewBackgrounds));
 
   const sharedVerifyDeps = {
     platform,

@@ -15,7 +15,7 @@ import { create } from 'zustand';
 import { builtinSectionPlacement, SETTINGS_DOMAINS, type Section, type SettingDef, type SettingsDomainId } from '../../settings';
 import type { SettingsView } from '../../state/store';
 import type { PluginDef, SettingControlProps, SettingsItem } from '../../plugins/api';
-import { pluginSection, sectionPlugin } from '../../plugins/registry';
+import { pluginHasSettingsPage, pluginSection, resolvePluginSettingsAlias, sectionPlugin } from '../../plugins/registry';
 
 export { SETTINGS_DOMAINS, type SettingsDomainId, type SettingsItem };
 
@@ -48,14 +48,11 @@ export interface DomainGroup {
 /** Canonicalizes legacy or shorthand page IDs so deep links never break. */
 export function resolveSettingsPage(page: string | undefined): string | undefined {
   if (!page) return page;
+  const pluginAlias = resolvePluginSettingsAlias(page);
+  if (pluginAlias) return pluginAlias;
   switch (page) {
-    case 'webapps':
-    case 'webApps':
-      return 'browser';
     case 'providers':
       return 'aiproviders';
-    case 'vscode':
-      return 'codeServer';
     default:
       return page;
   }
@@ -216,31 +213,33 @@ export function pluginSettingsSection(
   return undefined;
 }
 
+/** Whether a plugin's settings extra renders in user scope (and therefore warrants
+ * a user-scope settings page even when the hub exposes no settings defs for it). */
+function hasUserScopeExtra(p: Pick<PluginDef, 'settings'>): boolean {
+  if (!p.settings?.extra) return false;
+  const scope = p.settings.extraScope ?? (p.settings.extraInMachineScope ? 'both' : 'user');
+  return scope !== 'machine';
+}
+
 /** Returns the settings page ID a plugin opens from PluginsPage, or undefined
  * when the plugin has neither settings definitions nor an extra settings UI. */
 export function pluginSettingsPage(
   p: Pick<PluginDef, 'id' | 'settings'>,
   sections: readonly Section[],
   defs: readonly SettingDef[],
-  webAppsAvailable = false,
 ): string | undefined {
   const section = pluginSettingsSection(p, sections, defs);
   if (!section) return undefined;
-  if (defs.some((d) => d.section === section) || p.settings?.extra || (p.id === 'browser' && webAppsAvailable)) {
+  if (defs.some((d) => d.section === section) || hasUserScopeExtra(p) || pluginHasSettingsPage(p)) {
     return section;
   }
   return undefined;
 }
 
 /** The pages of plugins' settings: their sections with settings shown, and
- * (with extra, in the user's scope) the pages a plugin names for its extra alone. */
-function pluginPages(
-  shown: readonly Section[],
-  all: readonly Section[],
-  plugins: readonly PluginDef[],
-  user: boolean,
-  webApps: boolean,
-): Page[] {
+ * (with user-scope extra or hasPage, in the user's scope) the pages a plugin
+ * names for its extra/layout alone. */
+function pluginPages(shown: readonly Section[], all: readonly Section[], plugins: readonly PluginDef[], user: boolean): Page[] {
   const out: Page[] = [];
   for (const s of shown) {
     const plugin = sectionOwnerPlugin(s.id, all, plugins);
@@ -249,7 +248,7 @@ function pluginPages(
   if (user) {
     for (const p of plugins) {
       const id = p.settings?.section;
-      const keep = !!id && (!!p.settings?.extra || (p.id === 'browser' && webApps));
+      const keep = !!id && (hasUserScopeExtra(p) || pluginHasSettingsPage(p));
       if (keep && !out.some((x) => x.id === id)) out.push(sectionPage(id, all, p.id));
     }
   }
@@ -263,15 +262,13 @@ const pluginsPage = (all: readonly Section[]): Page =>
 
 /** The navigation's pages of a scope, in their domains' order (a machine's
  * overview first in its scope). shown: the sections with settings shown in
- * it; all: every section the hub has; machine: a machine's scope; webApps:
- * whether desktop Web Apps settings are available. */
+ * it; all: every section the hub has; machine: a machine's scope. */
 export function settingsPages(o: {
   shown: readonly Section[];
   all: readonly Section[];
   plugins: readonly PluginDef[];
   core: readonly CorePage[];
   machine: boolean;
-  webApps?: boolean;
 }): Page[] {
   const core = o.machine ? [] : o.core.filter((p) => p.visible?.() ?? true);
   const claimed = new Set(core.flatMap((p) => p.sections ?? []));
@@ -281,7 +278,7 @@ export function settingsPages(o: {
     ...shown.filter(own).map((s) => sectionPage(s.id, o.all)),
     ...core.map((p) => corePage(p, o.all)),
     ...(o.machine ? [] : [pluginsPage(o.all), { id: KEYS_PAGE, ...KEYS_PLACEMENT }]),
-    ...pluginPages(shown, o.all, o.plugins, !o.machine, o.webApps ?? false),
+    ...pluginPages(shown, o.all, o.plugins, !o.machine),
   ];
   const grouped = groupSettingsPages(raw).flatMap((g) => g.pages);
   return o.machine ? [{ id: MACHINE_PAGE, domain: 'general', order: 0 }, ...grouped] : grouped;

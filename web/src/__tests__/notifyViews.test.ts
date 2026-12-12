@@ -15,13 +15,13 @@ vi.mock('../sound', async (orig) => ({ ...(await orig<typeof import('../sound')>
 import { notifiedPane, notifyAgent, resetNotifyForTests, updateBadge } from '../notify';
 import { useSettings } from '../settings';
 import { useStore } from '../state/store';
-import { allPlugins, definePlugins } from '../plugins/registry';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
 import { FakeHub, settle } from './fakeTerms';
+import { withPlugins } from './fixtures';
 import { dummyPlugin, resetViewStatuses, setViewStatus, thing } from './viewStatusPlugin';
 
-const saved = [...allPlugins()];
+withPlugins([dummyPlugin]);
 const shown: Array<{ title: string; body?: string; tag?: string; n: { onclick: (() => void) | null } }> = [];
 const badge: Array<number | 'clear'> = [];
 let hub: FakeHub;
@@ -52,7 +52,6 @@ beforeEach(async () => {
   useStore.getState().setViewOnly(true);
   page(false);
   resetViewStatuses();
-  definePlugins([dummyPlugin]);
   useSettings.setState({ values: {} });
   hub = new FakeHub();
   hub.machine('m', [FakeHub.term('t1'), FakeHub.term('t2', { agent: 'claude', agent_status: 'working' })], {
@@ -83,7 +82,6 @@ afterEach(() => {
   shown.length = 0;
   badge.length = 0;
   played.mockClear();
-  definePlugins(saved);
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });

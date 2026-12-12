@@ -41,11 +41,14 @@ export interface CloudSignalingDeps {
   readonly onStateChange: () => void;
 }
 
+const MAX_MISSED_PONGS = 2;
+
 export class CloudSignalingClient {
   private readonly d: CloudSignalingDeps;
   private connected = false;
   private connectGen = 0;
   private reconnectAttempts = 0;
+  private missedPongs = 0;
   private reconnectTimer?: ReturnType<typeof setTimeout>;
   private pingTimer?: ReturnType<typeof setInterval>;
   private ws?: CloudWebSocketLike;
@@ -208,8 +211,21 @@ export class CloudSignalingClient {
 
   private startPingTimer(gen: number, ws: CloudWebSocketLike): void {
     this.clearPingTimer();
+    this.missedPongs = 0;
     this.pingTimer = setInterval(() => {
       if (gen !== this.connectGen || this.ws !== ws || this.d.isClosed()) return;
+      if (this.missedPongs >= MAX_MISSED_PONGS) {
+        this.d.logger(`cloud signaling pong timeout after ${this.missedPongs} missed pongs; reconnecting`);
+        this.clearPingTimer();
+        this.closeSocket(4002, 'pong_timeout');
+        this.peers.clear();
+        this.d.onSignalingClosed();
+        this.d.setLastError(RemoteErrorCode.CloudUnreachable);
+        this.d.onStateChange();
+        this.scheduleReconnect(gen);
+        return;
+      }
+      this.missedPongs++;
       this.send({ type: 'ping', ts: this.d.now() });
     }, this.d.pingIntervalMs);
     (this.pingTimer as { unref?: () => void }).unref?.();
@@ -250,6 +266,7 @@ export class CloudSignalingClient {
       return;
     }
     if (!isRecord(msg) || typeof msg.type !== 'string') return;
+    this.missedPongs = 0;
 
     switch (msg.type) {
       case 'welcome': {

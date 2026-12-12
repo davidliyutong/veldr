@@ -10,15 +10,15 @@ import {
   createWriteStream,
   existsSync,
   lstatSync,
-  mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
   type WriteStream,
 } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { ensurePrivateDirSync, userCacheDir } from '#shared/host/hostdirs.ts';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -26,6 +26,7 @@ import type { FetchLike } from '../providers/types.ts';
 import {
   MODEL_CATALOG,
   RUNTIME_ABI_VERSION,
+  modelById,
   type CatalogFile,
   type CatalogModel,
   type ModelCatalogEntry,
@@ -66,9 +67,11 @@ export interface ModelDownloadEvent {
 
 interface InstalledMeta {
   id: ModelId;
+  role?: ModelRole;
   version: string;
   abi: number;
   sha256: string;
+  fileSha256s?: Record<string, string>;
   files: Record<string, string>;
   installedAt: string;
 }
@@ -93,6 +96,8 @@ export interface ModelManagerOptions {
   modelsDir?: string;
   /** Override catalog entries (tests). */
   catalog?: readonly CatalogModel[];
+  /** Dynamic catalog resolver (e.g. depsFeature.effectiveModelCatalog). */
+  resolveCatalog?: () => readonly CatalogModel[];
   fetch?: FetchLike;
   /** Disable outbound network downloads; install only from verified seedDirs. */
   offline?: boolean;
@@ -104,32 +109,23 @@ export interface ModelManagerOptions {
 }
 
 export function defaultModelsDir(): string {
-  const home = homedir();
-  let cacheBase: string;
-  if (process.platform === 'darwin') {
-    cacheBase = join(home, 'Library', 'Caches');
-  } else if (process.platform === 'win32') {
-    cacheBase = process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
-  } else {
-    const xdg = process.env.XDG_CACHE_HOME;
-    cacheBase = xdg && xdg.startsWith('/') ? xdg : join(home, '.cache');
-  }
-  return join(cacheBase, SLUG, 'models');
+  return join(userCacheDir(), SLUG, 'models');
 }
 
 function isSafeSegment(s: string): boolean {
   return s.length > 0 && s !== '.' && s !== '..' && !s.includes('/') && !s.includes('\\') && !s.includes('\0');
 }
 
+function isSafeModelId(s: string): boolean {
+  return isSafeSegment(s) && !s.startsWith('.');
+}
+
+function isModelRole(v: unknown): v is ModelRole {
+  return v === 'fim' || v === 'text' || v === 'asr' || v === 'vad';
+}
+
 function ensurePrivateDir(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const st = lstatSync(dir);
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new Fail('io', 500, 'model directory is unsafe');
-  }
-  if (process.platform !== 'win32' && (st.mode & 0o777) !== 0o700) {
-    chmodSync(dir, 0o700);
-  }
+  ensurePrivateDirSync(dir, 'model directory');
 }
 
 function isRegularNonSymlink(path: string): boolean {
@@ -203,7 +199,8 @@ function finishStreamSafe(ws: WriteStream, getErr: () => Error | null): Promise<
 
 export class ModelManager {
   readonly dir: string;
-  private readonly catalog: readonly CatalogModel[];
+  private readonly staticCatalog: readonly CatalogModel[];
+  private readonly resolveCatalog?: () => readonly CatalogModel[];
   private readonly doFetch: FetchLike;
   private readonly offline: boolean;
   private readonly seedDirs: readonly string[];
@@ -217,7 +214,8 @@ export class ModelManager {
 
   constructor(o: ModelManagerOptions) {
     this.dir = o.modelsDir ?? defaultModelsDir();
-    this.catalog = o.catalog ?? MODEL_CATALOG;
+    this.staticCatalog = o.catalog ?? MODEL_CATALOG;
+    this.resolveCatalog = o.resolveCatalog;
     this.doFetch = o.fetch ?? ((u, init) => fetch(u, init));
     this.offline = Boolean(o.offline);
     this.seedDirs = (o.seedDirs ?? []).filter((d) => Boolean(d && d.trim()));
@@ -226,8 +224,13 @@ export class ModelManager {
     this.logger = o.logger;
   }
 
-  private spec(id: string): CatalogModel | undefined {
-    return this.catalog.find((m) => m.id === id);
+  /** Returns the active model catalog entries (dynamic when resolveCatalog is wired). */
+  catalogEntries(): readonly CatalogModel[] {
+    return this.resolveCatalog ? this.resolveCatalog() : this.staticCatalog;
+  }
+
+  spec(id: string): CatalogModel | undefined {
+    return this.catalogEntries().find((m) => m.id === id);
   }
 
   /** The models m requires (catalog.ts `requires`). */
@@ -311,7 +314,7 @@ export class ModelManager {
   }
 
   list(): ModelStatusView[] {
-    return this.catalog.map((m) => {
+    return this.catalogEntries().map((m) => {
       const run = this.active.get(m.id);
       const installed = this.readInstalled(m.id);
       const err = this.lastErrors.get(m.id);
@@ -334,14 +337,26 @@ export class ModelManager {
     });
   }
 
+  /** Whether x is installed at the current catalog spec's version and digest(s). */
+  private isInstalledCurrent(x: CatalogModel): boolean {
+    const meta = this.readInstalled(x.id);
+    if (!meta) return false;
+    if (meta.version !== x.version) return false;
+    if (meta.sha256 !== (x.files[0]?.sha256 ?? '')) return false;
+    if (meta.fileSha256s && x.files.some((f) => meta.fileSha256s?.[f.key] !== f.sha256)) return false;
+    if (x.files.some((f) => meta.files[f.key] !== f.filename)) return false;
+    return true;
+  }
+
   /** Starts downloading (or seeding) & verifying model id in the background
-   * (single-flight per id), with the models it requires that are not
-   * installed, as one install whose progress covers them all: when only
-   * those are missing, only they are downloaded. */
+   * (single-flight per id), with the models it requires that are missing or
+   * outdated relative to the current catalog spec, as one install whose
+   * progress covers them all: when only those need updating, only they are
+   * downloaded. */
   startInstall(id: string): ModelStatusView {
     const m = this.spec(id);
     if (!m) throw new Fail('not_found', 404, `unknown model: ${id}`);
-    const missing = [...this.requirements(m), m].filter((x) => !this.readInstalled(x.id));
+    const missing = [...this.requirements(m), m].filter((x) => !this.isInstalledCurrent(x));
     const models = missing.length > 0 ? missing : [m];
     for (const x of models) {
       if (x.files.some((f) => !/^[a-f0-9]{64}$/.test(f.sha256))) {
@@ -562,8 +577,8 @@ export class ModelManager {
     }
   }
 
-  /** Atomic enable: moves the verified version dir into place, then
-   * atomically replaces installed.json. */
+  /** Atomic enable: moves the verified version dir into place, atomically
+   * replaces installed.json, and prunes superseded version directories. */
   private activate(m: CatalogModel, stageDir: string, files: Record<string, string>, nonce: string): void {
     const modelRoot = join(this.dir, m.id);
     ensurePrivateDir(modelRoot);
@@ -573,9 +588,11 @@ export class ModelManager {
 
     const meta: InstalledMeta = {
       id: m.id,
+      role: m.role,
       version: m.version,
       abi: m.abi,
       sha256: m.files[0]!.sha256,
+      fileSha256s: Object.fromEntries(m.files.map((f) => [f.key, f.sha256])),
       files,
       installedAt: new Date().toISOString(),
     };
@@ -583,14 +600,62 @@ export class ModelManager {
     writeFileSync(tmpMeta, JSON.stringify(meta, null, 2) + '\n', { mode: 0o600 });
     if (process.platform !== 'win32') chmodSync(tmpMeta, 0o600);
     renameSync(tmpMeta, this.metaPath(m.id));
+    this.pruneSupersededVersions(modelRoot, m.version);
   }
 
-  /** Cancels an active download and cleans temporary files. */
+  private pruneSupersededVersions(modelRoot: string, activeVersion: string): void {
+    try {
+      for (const entry of readdirSync(modelRoot)) {
+        if (entry === activeVersion || entry === 'installed.json' || entry.startsWith('.')) continue;
+        const full = join(modelRoot, entry);
+        try {
+          if (isDirNonSymlink(full)) rmSync(full, { recursive: true, force: true });
+        } catch {
+          // best-effort cleanup after atomic activation
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  /** Reads `<dir>/<id>/installed.json` without requiring `id` to exist in the
+   * current catalog (used to unload and remove models stranded by catalog rollback). */
+  private readInstalledRaw(id: ModelId): { meta?: InstalledMeta; paths: string[] } {
+    const modelDir = join(this.dir, id);
+    const p = this.metaPath(id);
+    if (!isDirNonSymlink(this.dir) || !isDirNonSymlink(modelDir) || !isRegularNonSymlink(p)) {
+      return { paths: [] };
+    }
+    try {
+      const meta = JSON.parse(readFileSync(p, 'utf8')) as Partial<InstalledMeta>;
+      if (!meta || typeof meta !== 'object' || meta.id !== id) return { paths: [] };
+      const paths: string[] = [];
+      if (typeof meta.version === 'string' && isSafeSegment(meta.version) && !meta.version.startsWith('.')) {
+        const verDir = join(modelDir, meta.version);
+        if (isDirNonSymlink(verDir) && meta.files && typeof meta.files === 'object' && !Array.isArray(meta.files)) {
+          for (const rel of Object.values(meta.files)) {
+            if (typeof rel !== 'string' || !isSafeSegment(rel)) continue;
+            const full = join(verDir, rel);
+            if (isRegularNonSymlink(full)) paths.push(full);
+          }
+        }
+      }
+      return { meta: meta as InstalledMeta, paths };
+    } catch {
+      return { paths: [] };
+    }
+  }
+
+  /** Cancels an active download and cleans temporary files. Works even if a
+   * dynamic catalog rollback removed `id` from `catalogEntries()` mid-download. */
   cancelInstall(id: string): boolean {
-    const m = this.spec(id);
-    if (!m) throw new Fail('not_found', 404, `unknown model: ${id}`);
-    const run = this.active.get(m.id);
-    if (!run) return false;
+    if (!isSafeModelId(id)) throw new Fail('not_found', 404, `unknown model: ${id}`);
+    const run = this.active.get(id);
+    if (!run) {
+      if (!this.spec(id)) throw new Fail('not_found', 404, `unknown model: ${id}`);
+      return false;
+    }
     this.release(run);
     run.ac.abort();
     run.closeStream?.();
@@ -601,16 +666,49 @@ export class ModelManager {
   }
 
   /** Unloads any active worker holding this model and removes its files from
-   * disk, with the models it requires that no other installed model requires. */
+   * disk, with the models it requires that no other installed model requires.
+   * Also removes installed directories or active downloads whose id was removed
+   * by a dynamic catalog rollback. */
   async remove(id: string): Promise<boolean> {
+    if (!isSafeModelId(id)) throw new Fail('not_found', 404, `unknown model: ${id}`);
     const m = this.spec(id);
-    if (!m) throw new Fail('not_found', 404, `unknown model: ${id}`);
-    const removed = await this.removeOne(m);
-    for (const r of this.requirements(m)) {
-      const needed = this.catalog.some((o) => o.id !== m.id && o.requires?.includes(r.id) && this.readInstalled(o.id));
-      if (!needed) await this.removeOne(r);
+    if (m) {
+      const removed = await this.removeOne(m);
+      for (const r of this.requirements(m)) {
+        const needed = this.catalogEntries().some((o) => o.id !== m.id && o.requires?.includes(r.id) && this.readInstalled(o.id));
+        if (!needed) await this.removeOne(r);
+      }
+      return removed;
     }
-    return removed;
+
+    const activeRun = this.active.get(id);
+    const activeModel = activeRun?.models.find((x) => x.id === id);
+    const modelRoot = join(this.dir, id);
+    const onDisk = isDirNonSymlink(this.dir) && isDirNonSymlink(modelRoot);
+    if (!activeRun && !onDisk) {
+      throw new Fail('not_found', 404, `unknown model: ${id}`);
+    }
+    if (this.active.has(id)) this.cancelInstall(id);
+    const { meta, paths } = onDisk ? this.readInstalledRaw(id) : { meta: undefined, paths: [] };
+    const role = isModelRole(meta?.role) ? meta.role : (activeModel?.role ?? modelById(id)?.role);
+    if ((paths.length > 0 || onDisk) && this.onBeforeRemove && role) {
+      const entry: ModelCatalogEntry = activeModel ?? {
+        id,
+        role,
+        title: id,
+        version: typeof meta?.version === 'string' ? meta.version : '',
+        abi: typeof meta?.abi === 'number' ? meta.abi : RUNTIME_ABI_VERSION,
+        sizeBytes: 0,
+        license: '',
+        files: [],
+      };
+      await this.onBeforeRemove(entry, paths);
+    }
+    if (!onDisk || !existsSync(modelRoot)) return false;
+    rmSync(modelRoot, { recursive: true, force: true });
+    this.lastErrors.delete(id);
+    this.emit({ type: 'model_download', id, state: 'not_installed' });
+    return true;
   }
 
   private async removeOne(m: CatalogModel): Promise<boolean> {

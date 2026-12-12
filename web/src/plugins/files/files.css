@@ -5,16 +5,8 @@
   height: 100%;
   min-height: 0;
 }
-/* The folder shown, as crumbs (its actions are in the panel's header). */
-.files-crumbs-row {
-  display: flex;
-  align-items: center;
-  flex: none;
-  height: var(--h-row);
-  padding: 0 8px 0 12px;
-  margin-bottom: 4px;
-  min-width: 0;
-}
+/* The folder shown, as crumbs, in the header's scope row after the
+   machine. */
 .files-crumbs {
   flex: 1 1 auto;
   min-width: 0;
@@ -22,10 +14,11 @@
 .files-filter-field {
   display: flex;
   align-items: center;
+  flex: none;
   gap: 2px;
-  margin: 0 8px 4px;
-  padding: 0 2px 0 6px;
-  height: var(--ctl);
+  margin: 4px 8px;
+  padding: 0 1px 0 6px;
+  min-height: var(--ctl);
   background: var(--field);
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
@@ -46,11 +39,6 @@
   height: 100%;
   padding: 0;
   outline: none;
-}
-.files-filter-regex {
-  flex: none;
-  width: calc(var(--ctl) - 4px);
-  height: calc(var(--ctl) - 4px);
 }
 .files-tree {
   flex: 1;
@@ -95,20 +83,24 @@
   flex: 1 1 auto;
   min-width: 0;
 }
-/* Properties (PropertiesDialog.tsx). */
-/* The Properties dialog: label and value rows, narrower than a form. */
-.modal.files-props {
-  width: min(26rem, 94vw);
+/* Properties (PropertiesDialog.tsx): a popover anchored on its row, label
+   and value rows, narrower than a form. */
+.files-props {
+  width: min(24rem, calc(100vw - 16px));
+}
+.files-props-body {
+  padding: 2px 4px;
 }
 .files-props-head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
+  gap: 4px;
+  margin-bottom: 8px;
   font-weight: 500;
   min-width: 0;
 }
 .files-props-name {
+  flex: 1 1 auto;
   min-width: 0;
 }
 .files-props-list {
@@ -136,29 +128,24 @@
   flex-direction: column;
   outline: none;
 }
-.files-editor-bar {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 2px;
-  height: var(--h-toolbar);
-  padding: 0 4px 0 10px;
-  border-bottom: 1px solid var(--line);
-  font-size: var(--fs-md);
-  -webkit-user-select: none;
-  user-select: none;
-}
+/* What an editor says of its file beside its title in its pane's header
+   (editor/EditorToolbar.tsx): unsaved, read only; a scratchpad's that it is
+   not saved to a machine yet (ScratchPane.tsx). */
 .files-dirty {
+  flex: none;
   color: var(--fg);
 }
-.files-conflict {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 10px;
-  background: color-mix(in srgb, var(--warning) 16%, transparent);
-  border-bottom: 1px solid var(--line);
-  font-size: var(--fs-sm);
+/* Save To's machine (ScratchPane.tsx), as wide as the form's fields. */
+.picker-button.files-scratch-machine {
+  width: 100%;
+}
+.files-scratch-unsaved {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--fg-mute);
 }
 /* What an editor shows instead of a file (kit states, centered). */
 .files-editor-note {
@@ -176,10 +163,13 @@
   width: var(--ic-sm);
   height: var(--ic-sm);
 }
+/* An empty state's buttons: one line, as the kit's own (.ui-empty-actions). */
 .files-editor-actions {
   display: flex;
-  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
   gap: 8px;
+  min-width: 0;
 }
 .files-editor-body {
   position: relative;
@@ -284,12 +274,4 @@
 .monaco-editor .qd-deleted.qd-top::after {
   top: -4px;
   bottom: auto;
-}
-/* Two files compared (ComparePane.tsx): their names, left ↔ right. */
-.files-compare-names {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-dim);
 }

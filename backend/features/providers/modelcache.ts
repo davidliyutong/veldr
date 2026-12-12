@@ -5,9 +5,8 @@
 // replaced by each refresh and deleted with its entry (docs/deployment.md).
 import { hubWorker } from '#shared/lib/hub-worker.ts';
 import type { Logger } from '#shared/lib/log.ts';
-import { StateWorker } from '#shared/lib/state-worker.ts';
+import { StateWorker, stateLog } from '#shared/lib/state-worker.ts';
 import { NewerError, openShared, type DB } from '#shared/store/index.ts';
-import type { providersOperations } from '#hosts/common/hub-state-worker.ts';
 import type { ModelInfo, ModelList } from './types.ts';
 
 const FEATURE = 'providers';
@@ -110,6 +109,23 @@ export class MemoryModelCache implements ModelCache {
   }
 }
 
+/** What the worker thread of the table starts with. */
+export interface ProvidersWorkerData {
+  kind: 'providers';
+  path: string;
+}
+
+/** The table's operations on the hub's state worker thread
+ * (hosts/common/hub-state-worker.ts runs them for the kind 'providers'). */
+export function providersOperations(path: string) {
+  const store = new ModelCacheStore(path, stateLog);
+  return {
+    get: (_signal: AbortSignal, provider: string) => store.get(provider),
+    put: (_signal: AbortSignal, provider: string, models: ModelInfo[], fetchedAt: number) => store.put(provider, models, fetchedAt),
+    delete: (_signal: AbortSignal, provider: string) => store.delete(provider),
+  };
+}
+
 type Worker = StateWorker<ReturnType<typeof providersOperations>>;
 
 /** The table through the hub's state worker (node:sqlite off the event loop). */
@@ -119,7 +135,7 @@ export class WorkerModelCache implements ModelCache {
 
   constructor(file: string, log: Logger) {
     this.#log = log;
-    this.#worker = new StateWorker(() => hubWorker({ kind: 'providers', path: file }), log);
+    this.#worker = new StateWorker(() => hubWorker<ProvidersWorkerData>({ kind: 'providers', path: file }), log);
   }
 
   async #use<T>(f: (w: Worker, signal: AbortSignal) => Promise<T>, fallback: T): Promise<T> {

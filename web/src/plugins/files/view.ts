@@ -6,6 +6,8 @@
 
 /** The plugin's id, and the kinds of its panes. */
 export const FILES_PLUGIN = 'files';
+/** The explorer's panel (its id, and the key of each instance's scope). */
+export const FILES_PANEL = 'files';
 export const EDITOR_VIEW = 'editor';
 /** A scratchpad's pane, which the new-tab menu's item of that id opens. */
 export const SCRATCH_KIND = 'scratch';

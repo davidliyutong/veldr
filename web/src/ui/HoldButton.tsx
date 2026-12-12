@@ -5,8 +5,12 @@
 // the hint ("Hold to close 7 tabs"). A held Space or Enter counts the same.
 // A click that no press came before (a screen reader's, a switch control's)
 // cannot be held: it calls `onFallback` (ask in a dialog there), and
-// without one shows the hint.
+// without one shows the hint. One that cannot act now says why
+// (disabledReason, as every kit control): it stays focusable and hoverable,
+// its hint naming the reason, and starts no hold.
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { disabledTriggerProps, type DisabledReason } from './disabled';
+import { Tooltip } from './Tooltip';
 
 type Data = Record<`data-${string}`, string | undefined>;
 
@@ -22,7 +26,8 @@ export function HoldButton({
   onConfirm,
   onFallback,
   danger = false,
-  disabled = false,
+  disabled: off = false,
+  disabledReason,
   className,
   label,
   children,
@@ -35,7 +40,10 @@ export function HoldButton({
   /** For a click that cannot be held (assistive technology). */
   onFallback?(): void;
   danger?: boolean;
+  /** It cannot act, and nothing need say why (prefer disabledReason). */
   disabled?: boolean;
+  /** It cannot act now: aria-disabled, and the reason in its hint. */
+  disabledReason?: DisabledReason;
   className?: string;
   /** Its accessible name when its content is an icon. */
   label?: string;
@@ -49,6 +57,7 @@ export function HoldButton({
   const pressed = useRef(false);
   const confirm = useRef(onConfirm);
   confirm.current = onConfirm;
+  const disabled = off || disabledReason !== undefined;
 
   useEffect(
     () => () => {
@@ -87,51 +96,61 @@ export function HoldButton({
 
   const isKey = (e: React.KeyboardEvent) => e.key === ' ' || e.key === 'Enter';
 
+  // A hold that cannot act ends (its reason came while it was held).
+  useEffect(() => {
+    if (!disabled || timer.current === undefined) return;
+    window.clearTimeout(timer.current);
+    timer.current = undefined;
+    setHolding(false);
+  }, [disabled]);
+
   return (
-    <button
-      type="button"
-      className={['ui-hold', danger && 'danger', className].filter(Boolean).join(' ')}
-      disabled={disabled}
-      title={hint}
-      aria-label={label}
-      data-holding={holding || undefined}
-      style={{ ['--hold-ms' as string]: `${ms}ms` }}
-      {...data}
-      onPointerDown={(e) => {
-        if (e.button === 0) start();
-      }}
-      onPointerUp={() => stop(true)}
-      onPointerLeave={() => stop(true)}
-      onPointerCancel={() => stop(false)}
-      onBlur={() => stop(false)}
-      onKeyDown={(e) => {
-        if (!isKey(e)) return;
-        // The key's own click would come without a hold.
-        e.preventDefault();
-        if (!e.repeat) start();
-      }}
-      onKeyUp={(e) => {
-        if (!isKey(e)) return;
-        e.preventDefault();
-        stop(true);
-        pressed.current = false;
-      }}
-      onClick={() => {
-        if (pressed.current) {
+    <Tooltip content={hint} disabledReason={disabledReason}>
+      <button
+        type="button"
+        className={['ui-hold', danger && 'danger', className].filter(Boolean).join(' ')}
+        disabled={off && disabledReason === undefined}
+        aria-label={label}
+        data-holding={holding || undefined}
+        style={{ ['--hold-ms' as string]: `${ms}ms` }}
+        {...data}
+        onPointerDown={(e) => {
+          if (e.button === 0) start();
+        }}
+        onPointerUp={() => stop(true)}
+        onPointerLeave={() => stop(true)}
+        onPointerCancel={() => stop(false)}
+        onBlur={() => stop(false)}
+        onKeyDown={(e) => {
+          if (!isKey(e)) return;
+          // The key's own click would come without a hold.
+          e.preventDefault();
+          if (!e.repeat) start();
+        }}
+        onKeyUp={(e) => {
+          if (!isKey(e)) return;
+          e.preventDefault();
+          stop(true);
           pressed.current = false;
-          return;
-        }
-        if (disabled) return;
-        if (onFallback) onFallback();
-        else showHint();
-      }}
-    >
-      {children}
-      {hinting && (
-        <span className="ui-hold-hint" role="status">
-          {hint}
-        </span>
-      )}
-    </button>
+        }}
+        onClick={() => {
+          if (pressed.current) {
+            pressed.current = false;
+            return;
+          }
+          if (disabled) return;
+          if (onFallback) onFallback();
+          else showHint();
+        }}
+        {...disabledTriggerProps(disabledReason)}
+      >
+        {children}
+        {hinting && (
+          <span className="ui-hold-hint" role="status">
+            {hint}
+          </span>
+        )}
+      </button>
+    </Tooltip>
   );
 }

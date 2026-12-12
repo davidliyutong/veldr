@@ -117,12 +117,17 @@ import { anyUnsaved, unsavedPanes } from '../state/panes';
 import { confirmUnsaved, dropEdit, dropGoneEdits, keptEdit } from '../unsaved';
 import { useDialog } from '../dialog';
 import { EditorPane } from '../plugins/files/EditorPane';
+import { fileExplorerApi } from '../plugins/files/ops';
+import { FileExplorerService } from '../plugins/platform';
+import { withService } from './fixtures';
 import { DiffPane } from '../plugins/git/DiffPane';
 import { dirtyDiffs } from '../plugins/git/ops';
 import { useGit } from '../plugins/git/state';
 import { settle } from './fakeTerms';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+withService(FileExplorerService, fileExplorerApi);
 
 /** The file on the machine, and what was written. */
 let file: { text: string; size: number; mtime: number };

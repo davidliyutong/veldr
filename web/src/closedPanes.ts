@@ -20,6 +20,7 @@ import { t } from './i18n';
 import { settingValue } from './settings';
 import { useStore, type SettingsView } from './state/store';
 import * as L from './term/layout';
+import { recordUndo, type UndoHandle } from './ui/undoHistory';
 
 let fixedMs: number | undefined;
 
@@ -65,11 +66,18 @@ let spaces: ClosedWorkspace[] = [];
 let groups = 0;
 /** The toast that offers to undo each closing: each brings back its own. */
 const groupToasts = new Map<number, number>();
+/** Each closing's entry in the window's undo history (ui/undoHistory.ts). */
+const groupEntries = new Map<number, UndoHandle>();
+
+/** Whether a closing's records are still kept: not taken back, not over
+ * (its entry's own time, the toast's, is the records' deadline). */
+const keptGroup = (group: number) => records.some((r) => r.group === group) || spaces.some((r) => r.group === group);
 
 /** Says that a closing can be undone, with Undo, for as long as it can
  * (nothing when Undo Close is off). Each closing has its own toast, whose
- * Undo brings back that closing and no other; `hold` is told when the
- * toast's time stops and runs again (state/store.ts pauseToasts). */
+ * Undo brings back that closing and no other, and its entry in the undo
+ * history (Undo, ⌘Z, takes the newest); `hold` is told when the toast's
+ * time stops and runs again (state/store.ts pauseToasts). */
 export function notifyUndoClose(
   group: number,
   message: string,
@@ -78,13 +86,27 @@ export function notifyUndoClose(
   ttl = undoMs(),
 ): number | undefined {
   if (ttl <= 0) return undefined;
-  const id = useStore.getState().toast(message, { label: t('closed.undo'), run: onUndo, ttl, hold });
+  const entry = recordUndo({ label: message, undo: onUndo, ttl, live: () => keptGroup(group) });
+  groupEntries.set(group, entry);
+  const id = useStore.getState().toast(message, {
+    label: t('closed.undo'),
+    run: () => void entry.run(),
+    ttl,
+    hold: (paused, left) => {
+      hold?.(paused, left);
+      entry.hold(paused, left);
+    },
+  });
+  entry.setToast(id);
   groupToasts.set(group, id);
   return id;
 }
 
-/** Takes away the toast of a closing that was undone or can no longer be. */
-function dismissUndoToast(group: number) {
+/** Takes away the toast of a closing that was undone or can no longer be,
+ * and says so in its entry of the undo history. */
+function dismissUndoToast(group: number, state: 'undone' | 'expired') {
+  groupEntries.get(group)?.settle(state);
+  groupEntries.delete(group);
   const id = groupToasts.get(group);
   if (id === undefined) return;
   groupToasts.delete(group);
@@ -176,7 +198,7 @@ export function takeClosed(
   if (group === undefined && !tabs.length && !workspaces.length) return takeReopenable(fits);
   records = records.filter((r) => r.group !== last);
   spaces = spaces.filter((r) => r.group !== last);
-  dismissUndoToast(last);
+  dismissUndoToast(last, 'undone');
   return { tabs, workspaces };
 }
 
@@ -187,7 +209,7 @@ export function hasClosed(now = Date.now()): boolean {
 /** Drops the records whose time is over (and their toasts): the views of
  * their tabs go into the history. */
 function expire(now: number) {
-  for (const r of [...records, ...spaces]) if (r.deadline <= now) dismissUndoToast(r.group);
+  for (const r of [...records, ...spaces]) if (r.deadline <= now) dismissUndoToast(r.group, 'expired');
   for (const r of records) if (r.deadline <= now) keepReopenable(r);
   records = records.filter((r) => r.deadline > now);
   spaces = spaces.filter((r) => r.deadline > now);
@@ -267,6 +289,7 @@ export function resetClosed(ms?: number) {
   records = [];
   spaces = [];
   groupToasts.clear();
+  groupEntries.clear();
   saveHistory([]);
   fixedMs = ms;
 }

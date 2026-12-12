@@ -1,8 +1,9 @@
-import { afterAll, afterEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, describe, expect, jest, test } from 'bun:test';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { extended } from '#shared/testdata/extended.ts';
 import { hooks, poll, read, sameSig, stat, watchFile, watchFiles, write } from './userfile.ts';
 
 const dirs: string[] = [];
@@ -15,7 +16,10 @@ afterAll(() => {
   for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
 });
 const original = { ...hooks };
-afterEach(() => Object.assign(hooks, original));
+afterEach(() => {
+  jest.useRealTimers();
+  Object.assign(hooks, original);
+});
 
 // A written file is replaced whole and read back; no temporary file is
 // left beside it. The permissions are checked on Linux and macOS.
@@ -91,46 +95,47 @@ test('signatures', () => {
 
 // poll calls check until its signal ends.
 test('poll', async () => {
+  jest.useFakeTimers();
   const ac = new AbortController();
   let n = 0;
   const done = poll(ac.signal, 5, () => {
     if (++n === 3) ac.abort();
   });
+  jest.advanceTimersByTime(15);
   await done;
   const after = n;
-  await new Promise((r) => setTimeout(r, 30));
+  jest.advanceTimersByTime(50);
   expect(n).toBe(after);
   expect(after).toBe(3);
 });
 
 describe('watchFiles / watchFile', () => {
-  const waitUntil = async (cond: () => boolean, timeoutMs = 2000) => {
-    const deadline = Date.now() + timeoutMs;
-    while (!cond()) {
-      if (Date.now() > deadline) throw new Error('timed out waiting for watch event');
-      await new Promise((r) => setTimeout(r, 10));
-    }
-  };
-
-  test('shares one directory watcher across sibling files, detects atomic renames, ignores unrelated files, and closes on abort', async () => {
+  test('shares one directory watcher across sibling files, filters filenames, and closes on abort', async () => {
+    jest.useFakeTimers();
     const dir = temp();
     const a = join(dir, 'a.json');
     const b = join(dir, 'b.json');
-    const unrelated = join(dir, 'other.json');
     write(a, '{"v":1}');
     write(b, '{"v":1}');
 
     let opened = 0;
     let closed = 0;
-    hooks.watch = (d, o, listener) => {
+    let emit!: (event: string, filename: string | null) => void;
+    hooks.watch = (_d, _o, listener) => {
       opened++;
-      const real = original.watch(d, o, listener);
-      const origClose = real.close.bind(real);
-      real.close = () => {
-        closed++;
-        return origClose();
-      };
-      return real;
+      emit = (ev, name) => listener(ev, name);
+      const ee = Object.assign(new EventEmitter(), {
+        close() {
+          closed++;
+        },
+        ref() {
+          return this;
+        },
+        unref() {
+          return this;
+        },
+      });
+      return ee as unknown as fs.FSWatcher;
     };
 
     const ac = new AbortController();
@@ -138,34 +143,98 @@ describe('watchFiles / watchFile', () => {
     const done = watchFiles(ac.signal, [a, b], () => checks++, { debounceMs: 15, fallbackPollMs: 5000 });
     expect(opened).toBe(1);
 
-    // Wait briefly so any pre-watch macOS FSEvents from initial fixture writes settle.
-    await new Promise((r) => setTimeout(r, 80));
-    const beforeUnrelated = checks;
+    // Let post-attach settle timer pass cleanly with no drift.
+    jest.advanceTimersByTime(100);
+    expect(checks).toBe(0);
 
     // Unrelated file changes in the same directory do not trigger check.
-    fs.writeFileSync(unrelated, 'noise');
-    await new Promise((r) => setTimeout(r, 60));
-    expect(checks).toBe(beforeUnrelated);
+    emit('rename', 'other.json');
+    jest.advanceTimersByTime(50);
+    expect(checks).toBe(0);
 
-    // Atomic rename replacement (userfile.write) on a triggers check.
-    write(a, '{"v":2}');
-    await waitUntil(() => checks > beforeUnrelated);
-    const afterA = checks;
+    // Rename on sibling a triggers check.
+    emit('rename', 'a.json');
+    jest.advanceTimersByTime(20);
+    expect(checks).toBe(1);
 
-    // Atomic rename replacement on b triggers check too.
-    write(b, '{"v":2}');
-    await waitUntil(() => checks > afterA);
+    // Rename on sibling b triggers check too.
+    emit('rename', 'b.json');
+    jest.advanceTimersByTime(20);
+    expect(checks).toBe(2);
 
     ac.abort();
     await done;
     expect(closed).toBe(1);
-    const afterAbort = checks;
-    write(a, '{"v":3}');
-    await new Promise((r) => setTimeout(r, 60));
-    expect(checks).toBe(afterAbort);
+    emit('rename', 'a.json');
+    jest.advanceTimersByTime(50);
+    expect(checks).toBe(2);
   });
 
+  extended(
+    'real fs.watch shares one directory watcher across sibling files, detects atomic renames, and ignores unrelated files',
+    async () => {
+      const waitUntil = async (cond: () => boolean, timeoutMs = 2000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (!cond()) {
+          if (Date.now() > deadline) throw new Error('timed out waiting for watch event');
+          await new Promise((r) => setTimeout(r, 10));
+        }
+      };
+      const dir = temp();
+      const a = join(dir, 'a.json');
+      const b = join(dir, 'b.json');
+      const unrelated = join(dir, 'other.json');
+      write(a, '{"v":1}');
+      write(b, '{"v":1}');
+
+      let opened = 0;
+      let closed = 0;
+      hooks.watch = (d, o, listener) => {
+        opened++;
+        const real = original.watch(d, o, listener);
+        const origClose = real.close.bind(real);
+        real.close = () => {
+          closed++;
+          return origClose();
+        };
+        return real;
+      };
+
+      const ac = new AbortController();
+      let checks = 0;
+      const done = watchFiles(ac.signal, [a, b], () => checks++, { debounceMs: 15, fallbackPollMs: 5000 });
+      expect(opened).toBe(1);
+
+      // Wait briefly so any pre-watch macOS FSEvents from initial fixture writes settle.
+      await new Promise((r) => setTimeout(r, 80));
+      const beforeUnrelated = checks;
+
+      // Unrelated file changes in the same directory do not trigger check.
+      fs.writeFileSync(unrelated, 'noise');
+      await new Promise((r) => setTimeout(r, 60));
+      expect(checks).toBe(beforeUnrelated);
+
+      // Atomic rename replacement (userfile.write) on a triggers check.
+      write(a, '{"v":2}');
+      await waitUntil(() => checks > beforeUnrelated);
+      const afterA = checks;
+
+      // Atomic rename replacement on b triggers check too.
+      write(b, '{"v":2}');
+      await waitUntil(() => checks > afterA);
+
+      ac.abort();
+      await done;
+      expect(closed).toBe(1);
+      const afterAbort = checks;
+      write(a, '{"v":3}');
+      await new Promise((r) => setTimeout(r, 60));
+      expect(checks).toBe(afterAbort);
+    },
+  );
+
   test('triggers check when platform emits null filename and coalesces bursts', async () => {
+    jest.useFakeTimers();
     const dir = temp();
     const a = join(dir, 'settings.json');
     let emit!: (event: string, filename: string | null) => void;
@@ -192,13 +261,14 @@ describe('watchFiles / watchFile', () => {
     emit('change', null);
     emit('rename', 'settings.json');
     emit('change', 'settings.json');
-    await waitUntil(() => checks === 1);
-    await new Promise((r) => setTimeout(r, 40));
+    jest.advanceTimersByTime(25);
+    expect(checks).toBe(1);
+    jest.advanceTimersByTime(100);
     expect(checks).toBe(1);
 
     // Unrelated filename is ignored.
     emit('rename', '.settings.json-tmp123');
-    await new Promise((r) => setTimeout(r, 40));
+    jest.advanceTimersByTime(50);
     expect(checks).toBe(1);
 
     ac.abort();
@@ -207,6 +277,7 @@ describe('watchFiles / watchFile', () => {
   });
 
   test('falls back to poll when fs.watch throws, emits error, parent dir is missing, or forcePoll is true', async () => {
+    jest.useFakeTimers();
     // 1. Synchronous throw (e.g. ENOSPC).
     const dir = temp();
     const file = join(dir, 'a.json');
@@ -224,6 +295,7 @@ describe('watchFiles / watchFile', () => {
         },
         { fallbackPollMs: 5 },
       );
+      jest.advanceTimersByTime(15);
       await done;
       expect(checks).toBe(2);
     }
@@ -257,13 +329,28 @@ describe('watchFiles / watchFile', () => {
         { fallbackPollMs: 5 },
       );
       fake.emit('error', new Error('watcher died'));
+      jest.advanceTimersByTime(15);
       await done;
       expect(closed).toBe(1);
       expect(checks).toBe(2);
     }
 
     // 3. Missing parent directory falls back and upgrades once dir exists.
-    Object.assign(hooks, original);
+    let upgradedWatch = 0;
+    let upgradedEmit!: (event: string, filename: string | null) => void;
+    hooks.watch = (_d, _o, listener) => {
+      upgradedWatch++;
+      upgradedEmit = (ev, name) => listener(ev, name);
+      return Object.assign(new EventEmitter(), {
+        close() {},
+        ref() {
+          return this;
+        },
+        unref() {
+          return this;
+        },
+      }) as unknown as fs.FSWatcher;
+    };
     const missingDir = join(temp(), 'not-yet');
     const missingFile = join(missingDir, 'cfg.json');
     {
@@ -277,9 +364,17 @@ describe('watchFiles / watchFile', () => {
         },
         { fallbackPollMs: 10, debounceMs: 10 },
       );
-      await waitUntil(() => checks >= 1);
+      jest.advanceTimersByTime(15);
+      expect(checks).toBe(1);
+      expect(upgradedWatch).toBe(0);
       write(missingFile, '{"ok":true}');
-      await waitUntil(() => checks >= 2);
+      jest.advanceTimersByTime(15);
+      expect(checks).toBe(2);
+      expect(upgradedWatch).toBe(1);
+      // Upgraded watcher now delivers events without fallback polling.
+      upgradedEmit('change', 'cfg.json');
+      jest.advanceTimersByTime(15);
+      expect(checks).toBe(3);
       ac.abort();
       await done;
     }
@@ -301,6 +396,7 @@ describe('watchFiles / watchFile', () => {
         },
         { fallbackPollMs: 5, forcePoll: true },
       );
+      jest.advanceTimersByTime(15);
       await done;
       expect(watchCalls).toBe(0);
       expect(checks).toBe(2);
@@ -308,6 +404,7 @@ describe('watchFiles / watchFile', () => {
   });
 
   test('post-attach settle check catches an immediate write missed during async watcher startup without extra checks when idle', async () => {
+    jest.useFakeTimers();
     const dir = temp();
     const file = join(dir, 'keybindings.json');
     // Simulate a watcher that attaches cleanly but drops events occurring right after open (like macOS FSEvents startup).
@@ -328,9 +425,10 @@ describe('watchFiles / watchFile', () => {
     let checks = 0;
     const done = watchFile(ac.signal, file, () => checks++, { debounceMs: 10, fallbackPollMs: 5000 });
     fs.writeFileSync(file, '[]');
-    await waitUntil(() => checks === 1, 500);
+    jest.advanceTimersByTime(90);
+    expect(checks).toBe(1);
     // Once settled, no further checks fire while idle.
-    await new Promise((r) => setTimeout(r, 150));
+    jest.advanceTimersByTime(500);
     expect(checks).toBe(1);
     ac.abort();
     await done;

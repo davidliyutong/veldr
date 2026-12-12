@@ -2,6 +2,7 @@
 import { useState } from 'react';
 import { SquareSlash } from 'lucide-react';
 import { hasMessage, t } from '../i18n';
+import { Tooltip } from '../ui/Tooltip';
 import { plainOutput } from './format';
 import { conversationHost } from './host';
 import { agentKind } from './kinds';
@@ -133,7 +134,7 @@ export function Notice({ item, ctx }: { item: NoticeItem; ctx: ItemContext }) {
     <div className={error ? 'conv-item conv-notice error' : 'conv-item conv-notice'} data-item={item.id}>
       <div className="conv-notice-line">
         {command && <SquareSlash aria-hidden />}
-        <span className={command ? 'conv-notice-text mono' : 'conv-notice-text'} title={text}>
+        <span className={command ? 'conv-notice-text mono' : 'conv-notice-text'} data-tip={text} data-tip-cut="">
           {text}
         </span>
         {output && (
@@ -175,24 +176,25 @@ function TrustButton({ cwd, ctx, trusting, set }: { cwd: string; ctx: ItemContex
   const ask = trusted ? ctx.untrust : ctx.trust;
   if (!ask) return null;
   return (
-    <button
-      type="button"
-      className="conv-link"
-      title={t(trusted ? 'conversation.notice.untrustHint' : 'conversation.notice.trustHint', { cwd })}
-      disabled={!!trusting.busy}
-      onClick={() => {
-        set({ trusted, busy: true });
-        ask().then(
-          () => set({ trusted: !trusted }),
-          (e: unknown) =>
-            set({
-              trusted,
-              failed: errorText(e, ctx.agent, trusted ? 'conversation.notice.untrustFailed' : 'conversation.notice.trustFailed'),
-            }),
-        );
-      }}
-    >
-      {t(trusted ? 'conversation.notice.untrust' : 'conversation.notice.trust')}
-    </button>
+    <Tooltip content={t(trusted ? 'conversation.notice.untrustHint' : 'conversation.notice.trustHint', { cwd })}>
+      <button
+        type="button"
+        className="conv-link"
+        disabled={!!trusting.busy}
+        onClick={() => {
+          set({ trusted, busy: true });
+          ask().then(
+            () => set({ trusted: !trusted }),
+            (e: unknown) =>
+              set({
+                trusted,
+                failed: errorText(e, ctx.agent, trusted ? 'conversation.notice.untrustFailed' : 'conversation.notice.trustFailed'),
+              }),
+          );
+        }}
+      >
+        {t(trusted ? 'conversation.notice.untrust' : 'conversation.notice.trust')}
+      </button>
+    </Tooltip>
   );
 }

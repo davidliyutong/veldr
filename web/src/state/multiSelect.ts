@@ -105,10 +105,10 @@ export function clearMulti() {
 
 /** While rows are selected, a press outside every row (the sidebar's or
  * the tab bar's empty space, a terminal, a panel) clears the selection;
- * a press in a menu or a dialog is part of acting on it. */
+ * a press in a menu, a dialog or a selection bar is part of acting on it. */
 const outside = (e: Event) => {
   const el = e.target as Element | null;
-  if (!el || typeof el.closest !== 'function' || el.closest('[data-nav], [role="menu"], [role="dialog"]')) return;
+  if (!el || typeof el.closest !== 'function' || el.closest('[data-nav], [role="menu"], [role="dialog"], [data-selection-keep]')) return;
   clearMulti();
 };
 if (typeof document !== 'undefined')

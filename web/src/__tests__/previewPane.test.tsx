@@ -11,7 +11,11 @@ import { createRoot, type Root } from 'react-dom/client';
 
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, send: () => {}, connected: true } }));
 
-import { MediaView, PreviewPane } from '../components/PreviewPane';
+import { MediaView } from '../components/MediaView';
+import { PreviewPane, PreviewPaneInHeader, previewDocView } from '../components/PreviewPane';
+import { PaneHeader } from '../components/PaneHeader';
+import { terms } from '../state/terms';
+import * as L from '../term/layout';
 import { isItem, useMenu } from '../contextMenu';
 import { activeFindTarget, resetFindTargets } from '../findTarget';
 import { docViewState, resetDocViewState } from '../lib/docViewState';
@@ -19,8 +23,7 @@ import { useStore } from '../state/store';
 import type { MachineState, MachineStatus } from '../lib/machine';
 import { t } from '../i18n';
 import { settle } from './fakeTerms';
-import { definePlugins } from '../plugins/registry';
-import type { PluginDef } from '../plugins/api';
+import { FileWatchService, serviceRegistry } from '../plugins/platform';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -82,7 +85,9 @@ describe('PreviewPane binary transition', () => {
       root.render(createElement(PreviewPane, { m: 'm', pane: 'preview:p1', path: '/srv/data.txt' }));
     });
     await flush();
-    expect(host.querySelector('.error')?.textContent).toBe(t('preview.binary'));
+    expect(host.querySelector('[data-preview-binary]')?.textContent).toContain(t('preview.binary'));
+    // What can be done with it: download it.
+    expect(host.querySelector('[data-preview-binary] button')?.textContent).toBe(t('preview.download'));
     expect(host.textContent).not.toContain('plain cached text');
     expect(host.querySelector('.text-preview')).toBeNull();
 
@@ -93,23 +98,23 @@ describe('PreviewPane binary transition', () => {
       root.render(createElement(PreviewPane, { m: 'm', pane: 'preview:p1', path: '/srv/data.txt' }));
     });
     await flush();
-    expect(host.querySelector('.error')?.textContent).toBe(t('preview.binary'));
+    expect(host.querySelector('[data-preview-binary]')?.textContent).toContain(t('preview.binary'));
     expect(host.textContent).not.toContain('plain cached text');
   });
 
   // A text file shown again is shown at once and only asked whether it
   // changed (If-None-Match: 304); a change the pane follows
-  // (PluginDef.followFile) loads it again.
+  // (FileWatchService.followFile) loads it again.
   it('asks whether a text shown again changed, and loads it again when it does', async () => {
     let listener: ((s: { exists: boolean; size: number; mtime: number }) => void) | undefined;
-    definePlugins([
-      {
-        id: 'watcher',
-        title: 'watcher',
-        enableSetting: null,
-        followFile: ((_m: string, _p: string, l: typeof listener) => ((listener = l), () => {})) as PluginDef['followFile'],
-      } as unknown as PluginDef,
-    ]);
+    const disposeWatch = serviceRegistry.provide(FileWatchService, {
+      followFile: (_m, _p, l) => {
+        listener = l;
+        return () => {};
+      },
+      useFileGone: () => false,
+      useFileGoneLabel: () => undefined,
+    });
     let file = { text: 'one', mtime: 1 };
     const asked: Array<string | undefined> = [];
     vi.stubGlobal(
@@ -141,7 +146,7 @@ describe('PreviewPane binary transition', () => {
       expect(host.textContent).toContain('two!');
       expect(asked).toHaveLength(3);
     } finally {
-      definePlugins([]);
+      await act(async () => disposeWatch.dispose());
     }
   });
 
@@ -233,7 +238,7 @@ describe('PreviewPane binary transition', () => {
 
     // Unmount flushes scroll state to Tier 2.
     await act(async () => root.unmount());
-    expect(docViewState.getTier2('m', '/srv/long.txt', 'preview')).toEqual({
+    expect(docViewState.getTier2('m', '/srv/long.txt', previewDocView)).toEqual({
       kind: 'preview',
       scrollTop: 640,
       ratio: 0.4,
@@ -254,6 +259,127 @@ describe('PreviewPane binary transition', () => {
       delete (proto as { scrollHeight?: number }).scrollHeight;
       delete (proto as { clientHeight?: number }).clientHeight;
     }
+  });
+});
+
+// A preview's controls are its pane's header's (one row): its file's
+// actions, folding with the pane's own; a folder is the kit's List; a
+// first read shows that it loads, a failure offers to try again, and a file
+// of bytes says what can be done with it.
+describe('PreviewPane in its pane', () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  const flush = async () => {
+    for (let i = 0; i < 4; i++) await act(async () => void (await settle()));
+  };
+  beforeEach(() => {
+    resetDocViewState();
+    useStore.setState({ machines: { m: machine('m', 'ready') }, order: ['m'], viewOnly: false });
+    host = document.createElement('div');
+    document.body.append(host);
+    root = createRoot(host);
+  });
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    host.remove();
+    resetFindTargets();
+    useMenu.setState({ menu: undefined });
+    vi.unstubAllGlobals();
+  });
+
+  it('puts its actions into the pane’s header, Download among them', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response('# Title\n', { status: 200 })),
+    );
+    const leaf = { preview: { id: 'q1', path: '/srv/README.md' } };
+    await act(async () =>
+      root.render(
+        createElement(
+          'div',
+          null,
+          createElement(PaneHeader, { m: 'm', pane: 'preview:q1', leaf, ws: 'w', focused: true, zoomed: false }),
+          createElement(PreviewPaneInHeader, { m: 'm', pane: 'preview:q1', path: '/srv/README.md' }),
+        ),
+      ),
+    );
+    await flush();
+    // No line of its own: its items are the header's, before the pane's own.
+    expect(host.querySelector('[data-pane-bar]')).toBeNull();
+    const header = host.querySelector('.pane-header')!;
+    const labels = [...header.querySelectorAll('.pane-actions button')].map((b) => b.getAttribute('aria-label'));
+    expect(labels.slice(0, 2)).toEqual([t('preview.source'), t('preview.download')]);
+    expect(labels).toContain(t('command.pane.close'));
+  });
+
+  it('lists a folder with the kit’s List, a click showing the entry', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const u = new URL(url, 'http://x');
+        if (u.pathname === '/api/m/m/list')
+          return new Response(
+            JSON.stringify({
+              dir: { name: 'srv', path: '/srv', is_dir: true },
+              entries: [
+                { name: 'docs', is_dir: true, size: 0, mode: 0, mtime: 1 },
+                { name: 'a.txt', is_dir: false, size: 2048, mode: 0, mtime: 1 },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        return new Response('a folder', { status: 400, headers: { 'X-Error-Code': 'is_dir' } });
+      }),
+    );
+    const shown: string[] = [];
+    const mutate = vi.spyOn(terms, 'mutate').mockImplementation((_m, fn) => {
+      const next = fn({
+        version: 2,
+        workspaces: [{ id: 'w', name: '', cwd: '', tabs: [{ root: { preview: { id: 'q2', path: '/srv' } } }], selected: 0 }],
+        selected: 0,
+      } as L.Layout);
+      const leaf = L.findLeaf(next, 'preview:q2');
+      if (leaf && L.isPreviewLeaf(leaf)) shown.push(leaf.preview.path);
+      return true;
+    });
+    try {
+      await act(async () => root.render(createElement(PreviewPane, { m: 'm', pane: 'preview:q2', path: '/srv' })));
+      await flush();
+      const rows = [...host.querySelectorAll<HTMLElement>('.dir-list [role="row"][data-sel-id]')];
+      expect(rows.map((r) => r.dataset.selId)).toEqual(['docs', 'a.txt']);
+      expect(rows[1].textContent).toContain('2.0 KB');
+      await act(async () => rows[0].click());
+      expect(shown).toEqual(['/srv/docs']);
+    } finally {
+      mutate.mockRestore();
+    }
+  });
+
+  it('says that it loads, and a failure offers to try again', async () => {
+    let fail = true;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        await gate;
+        return fail
+          ? new Response(JSON.stringify({ error: 'io', message: 'input/output error' }), { status: 500 })
+          : new Response('fine', { status: 200 });
+      }),
+    );
+    await act(async () => root.render(createElement(PreviewPane, { m: 'm', pane: 'preview:q3', path: '/srv/x.log' })));
+    expect(host.querySelector('.ui-loading')).not.toBeNull();
+    await act(async () => release());
+    await flush();
+    expect(host.querySelector('.ui-loading')).toBeNull();
+    const retry = host.querySelector<HTMLButtonElement>('.preview-note [data-action="retry"]')!;
+    expect(retry).not.toBeNull();
+    fail = false;
+    await act(async () => retry.click());
+    await flush();
+    expect(host.textContent).toContain('fine');
+    expect(host.querySelector('.preview-note')).toBeNull();
   });
 });
 

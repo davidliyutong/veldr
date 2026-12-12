@@ -6,7 +6,8 @@
 //
 // All three live beside settings.json in the hub's namespace data directory.
 // Both databases-credentials.json and databases.key are blocked from generic
-// local-machine file routes at all authorization levels (files/guard.ts).
+// local-machine file routes at all authorization levels
+// (kernel/access/hubstate.ts).
 import { randomBytes } from 'node:crypto';
 import { read as readUserFile, sameSig, stat, write as writeUserFile, type Sig } from '#shared/host/userfile.ts';
 import type { Logger } from '#shared/lib/log.ts';

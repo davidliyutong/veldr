@@ -1,13 +1,16 @@
-// Git commit message generator rendered inside GitPanel's commit row.
-// Disabled when nothing is staged. Tracks a snapshot of (machine, repo,
+// Git commit message generator rendered inside GitPanel's commit row, its
+// notes (an error, a notice, a result kept apart) below the row. Disabled
+// when nothing is staged. Tracks a snapshot of (machine, repo,
 // stagedFingerprint, draft, amend) while generating; if any changed mid-flight,
 // presents the result in a separate copy/replace card instead of overwriting
 // the user's draft. Which provider and model wrote the last message is in
-// the button's tooltip and the card's head.
+// the button's tooltip and the card's head; why it cannot generate now is
+// in its tooltip too (it stays focusable).
 import { useEffect, useRef, useState } from 'react';
 import { Sparkles, Square, X } from 'lucide-react';
 import { locale, t } from '../../i18n';
 import { selectScope } from '../../selectionScope';
+import { disabledTriggerProps, IconButton, Tooltip } from '../../ui';
 import { CopyButton } from '../../ui/CopyButton';
 import type { GitCommitActionProps } from '../platform';
 import { aiApi, aiErrorText, fixedInSettings, notReadyTitle, openTaskSettings, sourceLabel } from './api';
@@ -23,7 +26,7 @@ interface Snapshot {
 }
 
 export function CommitButton(props: GitCommitActionProps) {
-  const { machine, repo, stagedCount, stagedFingerprint, draft, amend, busy, onApplyDraft } = props;
+  const { machine, repo, stagedCount, stagedFingerprint, draft, amend, busy, onApplyDraft, layout } = props;
   const commitTask = useAi((s) => s.status?.tasks.commit);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
@@ -67,6 +70,8 @@ export function CommitButton(props: GitCommitActionProps) {
         : t('ai.commit.generate');
   // The tooltip adds which provider and model wrote the last message.
   const tooltip = source && !loading ? `${title}\n${t('ai.generatedBy', { source })}` : title;
+  // Why it cannot act now (the title says it too, as its name).
+  const why = disabled && !loading ? (busy ? 'running' : { text: title }) : undefined;
 
   const trigger = async () => {
     if (loading) {
@@ -96,7 +101,7 @@ export function CommitButton(props: GitCommitActionProps) {
         cur.draft === snap.draft &&
         cur.amend === snap.amend;
       setTruncated(Boolean(res.truncated));
-      setSource(sourceLabel(res.provider, res.model));
+      setSource(sourceLabel(res.provider, res.model, !!res.fallbackFrom));
       if (unchanged) {
         onApplyDraft(res.text);
         // A message the user had written is put back by Undo.
@@ -116,49 +121,47 @@ export function CommitButton(props: GitCommitActionProps) {
     }
   };
 
-  return (
-    <>
+  const button = (
+    <Tooltip content={why && typeof why === 'object' ? undefined : tooltip} disabledReason={why}>
       <button
         type="button"
         className={`btn ai-commit-btn${loading ? ' is-loading' : ''}`}
-        disabled={disabled && !loading}
-        title={tooltip}
         aria-label={title}
         onClick={() => void trigger()}
+        {...disabledTriggerProps(why)}
       >
         {loading ? <Square size={12} /> : <Sparkles size={13} />}
         <span>{t(loading ? 'ai.cancel' : 'ai.commit.button')}</span>
       </button>
+    </Tooltip>
+  );
+  const notes = (
+    <>
       {error && (
         <div className="ai-commit-banner is-error small" role="alert">
           {/* Two lines: what the provider said (a usage limit's reset) follows the code's text. */}
-          <span className="ellipsis2" title={error}>
-            {error}
-          </span>
-          <button type="button" className="icon" aria-label={t('ai.close')} onClick={() => setError(undefined)}>
-            <X size={12} />
-          </button>
+          <Tooltip content={error}>
+            <span className="ellipsis2">{error}</span>
+          </Tooltip>
+          <IconButton icon={X} label={t('ai.close')} onPress={() => setError(undefined)} />
         </div>
       )}
       {truncated && !error && (
         <div className="ai-commit-banner is-info small" role="status">
           <span>{t('ai.commit.truncated')}</span>
-          <button type="button" className="icon" aria-label={t('ai.close')} onClick={() => setTruncated(false)}>
-            <X size={12} />
-          </button>
+          <IconButton icon={X} label={t('ai.close')} onPress={() => setTruncated(false)} />
         </div>
       )}
       {staleResult && (
         <div className="ai-commit-stale" role="region" aria-label={t('ai.commit.staleTitle')}>
           <div className="ai-commit-stale-head small">
-            <span>{t('ai.commit.staleNotice')}</span>
-            <span className="spacer" />
+            <span className="ai-commit-stale-note">{t('ai.commit.staleNotice')}</span>
             {source && (
-              <span className="ai-review-source muted ellipsis" title={t('ai.generatedBy', { source })}>
-                {source}
-              </span>
+              <Tooltip content={t('ai.generatedBy', { source })}>
+                <span className="ai-review-source muted ellipsis">{source}</span>
+              </Tooltip>
             )}
-            <CopyButton text={staleResult} withText className="btn" />
+            <CopyButton text={staleResult} />
             <button
               type="button"
               className="btn sm"
@@ -169,15 +172,21 @@ export function CommitButton(props: GitCommitActionProps) {
             >
               {t('ai.commit.replaceDraft')}
             </button>
-            <button type="button" className="icon" aria-label={t('ai.close')} onClick={() => setStaleResult(undefined)}>
-              <X size={12} />
-            </button>
+            <IconButton icon={X} label={t('ai.close')} onPress={() => setStaleResult(undefined)} />
           </div>
           <pre className="ai-commit-stale-text" {...selectScope}>
             {staleResult}
           </pre>
         </div>
       )}
+    </>
+  );
+  return layout ? (
+    layout(button, notes)
+  ) : (
+    <>
+      {button}
+      {notes}
     </>
   );
 }

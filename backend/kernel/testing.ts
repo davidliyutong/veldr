@@ -3,12 +3,14 @@
 // answers hello), settings that hold what a test gives them, the audit
 // records, a hub over machines that do not connect, and the walk over a
 // hub's routes that checks the guards of those that change state.
+import { posix } from 'node:path';
 import { duplexPair } from 'node:stream';
 import { SLUG } from '#shared/lib/brand.ts';
 import { discard, type Logger } from '#shared/lib/log.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Op, readLine, writeLine, type Header, type Info, type Reply } from '#shared/proto/agentproto/index.ts';
 import { Session as Yamux, type Stream } from '#shared/proto/yamux.ts';
+import { tempDir } from '#shared/testdata/tempdir.ts';
 import { Access, VIEW_OPERATIONS, type DeviceClass, type Grant, type Level } from './access/index.ts';
 import { requestTarget } from './access/target.ts';
 import { auditLog } from './audit.ts';
@@ -66,16 +68,20 @@ export function memoryAudit() {
   };
 }
 
+// Local file guards resolve these paths on disk. A temporary home avoids
+// macOS's automounted /home. Windows hubs use POSIX paths for remote nodes.
+const testHome = process.platform === 'win32' ? '/tmp/fake-agent-home' : tempDir('fake-agent-home-');
+
 export const TEST_INFO: Info = {
   version: 'test',
   os: 'linux',
   arch: 'amd64',
   hostname: 'box',
-  home: '/home/u',
+  home: testHome,
   user: 'u',
-  data_dir: '/home/u/.local/share/x',
+  data_dir: posix.join(testHome, '.local/share/x'),
   run_dir: '/run/user/1000/x',
-  upload_dir: '/home/u/Uploads',
+  upload_dir: posix.join(testHome, 'Uploads'),
 };
 
 export interface FakeAgentOptions {

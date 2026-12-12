@@ -6,8 +6,8 @@
 import { constants, closeSync, lstatSync, openSync, realpathSync, type Stats } from 'node:fs';
 import { lstat, mkdir, open, readdir, readlink, rm, symlink } from 'node:fs/promises';
 import { posix } from 'node:path';
+import { errCode } from '#machine/guard.ts';
 import { AT_REMOVEDIR, closeQuietly, openDirAt, readDirAt, renameNoReplace, unlinkAt } from '#machine/sys/fs.ts';
-import { errCode } from './guard.ts';
 
 const { basename, dirname, join } = posix;
 

@@ -165,6 +165,7 @@ test('browserViewPreferences and vscodeViewPreferences harden native WebContents
     webviewTag: false,
     plugins: false,
     experimentalFeatures: false,
+    backgroundThrottling: false,
     partition: BROWSER_PARTITION,
   });
   assert.equal('preload' in defPrefs, false);

@@ -14,7 +14,7 @@
 //   its draft kept per terminal, a target of dictation). Sending goes to the
 //   transcript's end.
 // - Smooth pointer drag + magnetic edge snap + spring release (respects
-//   `prefers-reduced-motion`). The curtain's height is a CSS variable of the
+//   reduced motion). The curtain's height is a CSS variable of the
 //   layer (--tp-f, the fraction of the pane it covers) written each frame
 //   without drawing the component again; the pull pill and the curtain's
 //   bottom handle ride its edge, so what was pressed stays under the pointer
@@ -63,8 +63,11 @@ import { paneHandle } from '../../state/panes';
 import { DragClass } from '../../dragClass';
 import { AgentIcon } from '../AgentIcon';
 import { Badge } from '../../ui/Badge';
+import { disabledTriggerProps } from '../../ui/disabled';
+import { IconButton, IconButtonSize } from '../../ui/IconButton';
 import { Spinner } from '../../ui/Spinner';
 import { Segmented } from '../../ui/Segmented';
+import { Tooltip } from '../../ui/Tooltip';
 import { cyclePreview, hasCurtain, takeSendFocus } from './cycle';
 import { offeredMode, useCurtainForm } from './form';
 import { terminalPreviewHost } from './host';
@@ -115,6 +118,8 @@ const noSwitch = {
   useEnabled: off,
   target: (): unknown => undefined,
   run: () => Promise.resolve(),
+  label: () => '',
+  title: () => '',
 };
 
 /** Where a release snaps among the forms offered: a split not offered goes
@@ -569,44 +574,48 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
       // Where the curtain starts; then applyFraction writes it each frame.
       style={{ [FRACTION_VAR]: initialFraction } as CSSProperties}
     >
-      <button
-        type="button"
-        className="tp-pull-pill"
-        data-term-overlay=""
-        data-shown={pillShown ? 'true' : 'false'}
-        aria-hidden={pillShown ? undefined : true}
-        aria-label={t('agents.preview.open', { agent: agentTitle })}
-        title={pillShown ? t('agents.preview.pullHint', { agent: agentTitle }) : undefined}
-        tabIndex={-1}
-        onPointerDown={(e) => pillShown && startDrag(e, clickMode)}
-      >
-        <AgentIcon kind={agent} />
-        <span data-pull-title="">{agentTitle}</span>
-        <ChevronDown aria-hidden />
-      </button>
+      <Tooltip content={pillShown ? t('agents.preview.pullHint', { agent: agentTitle }) : undefined} placement="bottom">
+        <button
+          type="button"
+          className="tp-pull-pill"
+          data-term-overlay=""
+          data-shown={pillShown ? 'true' : 'false'}
+          aria-hidden={pillShown ? undefined : true}
+          aria-label={t('agents.preview.open', { agent: agentTitle })}
+          tabIndex={-1}
+          onPointerDown={(e) => pillShown && startDrag(e, clickMode)}
+        >
+          <AgentIcon kind={agent} />
+          <span data-pull-title="">{agentTitle}</span>
+          <ChevronDown aria-hidden />
+        </button>
+      </Tooltip>
 
       {!curtainDrawn && blockedAutoHidden && (
         <div className="tp-blocked-toast" role="status" data-blocked-notice="true" data-term-overlay="">
           <AlertTriangle size={12} aria-hidden />
           <span>{t('agents.preview.blockedHidden', { agent: agentTitle })}</span>
-          <button
-            type="button"
-            className="icon sm"
-            data-dismiss=""
-            tabIndex={-1}
-            aria-label={t('toast.dismiss')}
-            title={t('toast.dismiss')}
+          {/* A press keeps the keyboard in the terminal. */}
+          <span
+            className="tp-blocked-dismiss"
             onMouseDown={(e) => {
               e.preventDefault();
               e.stopPropagation();
             }}
-            onClick={(e) => {
-              e.stopPropagation();
-              setBlockedAutoHidden(false);
-            }}
           >
-            <X size={12} aria-hidden />
-          </button>
+            <IconButtonSize.Provider value="sm">
+              <IconButton
+                icon={X}
+                label={t('toast.dismiss')}
+                tabIndex={-1}
+                data-dismiss=""
+                onPress={(e) => {
+                  e.stopPropagation();
+                  setBlockedAutoHidden(false);
+                }}
+              />
+            </IconButtonSize.Provider>
+          </span>
         </div>
       )}
 
@@ -631,33 +640,37 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
               <span className="tp-bar-title">{agentTitle}</span>
               <Badge>{t('agents.preview.badge')}</Badge>
               {correctable && !picking && (
-                <button
-                  type="button"
-                  className="tp-session-chip"
-                  data-session-source={confirmed.source}
-                  tabIndex={-1}
-                  title={
+                <Tooltip
+                  content={
                     confirmed.source === 'user' ? t('agents.session.chosenTitle') : t('agents.session.matchedTitle', { agent: agentTitle })
                   }
-                  onClick={() => setPicking(true)}
                 >
-                  {confirmed.source === 'user' ? t('agents.session.chosen') : t('agents.session.matched')} · {t('agents.session.change')}
-                </button>
+                  <button
+                    type="button"
+                    className="tp-session-chip"
+                    data-session-source={confirmed.source}
+                    tabIndex={-1}
+                    onClick={() => setPicking(true)}
+                  >
+                    {confirmed.source === 'user' ? t('agents.session.chosen') : t('agents.session.matched')} · {t('agents.session.change')}
+                  </button>
+                </Tooltip>
               )}
             </div>
             <div className="tp-bar-actions">
               {chatOn && !viewOnly && switchTarget !== undefined && (
-                <button
-                  type="button"
-                  className="tp-action-btn"
-                  disabled={switchingChat}
-                  tabIndex={-1}
-                  title={t('agents.switchToChat.title', { agent: agentTitle })}
-                  onClick={handleSwitchToChat}
-                >
-                  {switchingChat ? <Spinner /> : <MessagesSquare aria-hidden />}
-                  <span>{t('agents.switchToChat.label')}</span>
-                </button>
+                <Tooltip content={switcher.title(agentTitle)} disabledReason={switchingChat ? 'running' : undefined}>
+                  <button
+                    type="button"
+                    className="tp-action-btn"
+                    tabIndex={-1}
+                    onClick={handleSwitchToChat}
+                    {...disabledTriggerProps(switchingChat ? 'running' : undefined)}
+                  >
+                    {switchingChat ? <Spinner /> : <MessagesSquare aria-hidden />}
+                    <span>{switcher.label()}</span>
+                  </button>
+                </Tooltip>
               )}
               {host.headerModes !== false && (
                 <Segmented<CurtainMode>
@@ -697,15 +710,11 @@ function TerminalPreviewCurtainInner({ m, terminal, shown, agent, sourceOptions,
                 <AgentIcon kind={agent} className="lg" />
                 <div className="tp-notice-title">{t('agents.preview.waitingTitle', { agent: agentTitle })}</div>
                 <div className="tp-notice-body">{t('agents.preview.waitingBody')}</div>
-                <button
-                  type="button"
-                  className="tp-action-btn tp-notice-action"
-                  tabIndex={-1}
-                  title={t('agents.session.chooseTitle', { agent: agentTitle })}
-                  onClick={() => setPicking(true)}
-                >
-                  {t('agents.session.choose')}
-                </button>
+                <Tooltip content={t('agents.session.chooseTitle', { agent: agentTitle })}>
+                  <button type="button" className="tp-action-btn tp-notice-action" tabIndex={-1} onClick={() => setPicking(true)}>
+                    {t('agents.session.choose')}
+                  </button>
+                </Tooltip>
               </div>
             ) : sourceErr && sourceErr !== TranscriptCode.NotFound ? (
               <div className="tp-notice" role="status" data-preview-state="error">

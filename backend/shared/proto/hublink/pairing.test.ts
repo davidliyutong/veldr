@@ -129,7 +129,7 @@ describe('submitPairCode', () => {
           encodePairMessage({ ok: true, status: 'approved', hubId: 'h', device: { id: 'd1', user: 'alice', deviceClass: 'mobile' } }),
           { fin: true },
         );
-      }, 5);
+      }, 0);
     });
     try {
       const pendings: PairReplyPending[] = [];
@@ -164,10 +164,16 @@ describe('submitPairCode', () => {
 
   test('rejects on timeout, abort, cancel, a stream that ends without a reply, and a reply it cannot read', async () => {
     const cancelled: string[] = [];
+    const fourCancelled = Promise.withResolvers<void>();
+    let abortStreamOpened: (() => void) | undefined;
     let mode = '';
     const { device, close } = muxPair((stream) => {
-      stream.onCancel((_code, reason) => cancelled.push(reason));
-      if (mode === 'cancel') stream.cancel(undefined, 'pairing_only');
+      stream.onCancel((_code, reason) => {
+        cancelled.push(reason);
+        if (cancelled.length >= 4) fourCancelled.resolve();
+      });
+      if (mode === 'abort') abortStreamOpened?.();
+      else if (mode === 'cancel') stream.cancel(undefined, 'pairing_only');
       else if (mode === 'end') stream.end();
       else if (mode === 'bad') stream.trySend(new TextEncoder().encode('{"ok":"yes"}'));
     });
@@ -180,9 +186,13 @@ describe('submitPairCode', () => {
       mode = 'silent';
       expect(await code(submitPairCode(device, request, { timeoutMs: 20 }))).toBe(PairStreamErrorCode.Timeout);
 
+      mode = 'abort';
+      const opened = Promise.withResolvers<void>();
+      abortStreamOpened = () => opened.resolve();
       const ac = new AbortController();
       const aborted = submitPairCode(device, request, { signal: ac.signal, timeoutMs: 2000 });
-      setTimeout(() => ac.abort(), 5);
+      await opened.promise;
+      ac.abort();
       expect(await code(aborted)).toBe(PairStreamErrorCode.Aborted);
       expect(await code(submitPairCode(device, request, { signal: ac.signal }))).toBe(PairStreamErrorCode.Aborted);
 
@@ -194,7 +204,7 @@ describe('submitPairCode', () => {
       expect(await code(submitPairCode(device, request, { timeoutMs: 2000 }))).toBe(PairStreamErrorCode.BadReply);
 
       // The device cancels the streams it gives up on (beside the one the hub cancelled).
-      await new Promise((r) => setTimeout(r, 10));
+      await fourCancelled.promise;
       expect(cancelled).toEqual([PairStreamErrorCode.Timeout, PairStreamErrorCode.Aborted, 'pairing_only', PairStreamErrorCode.BadReply]);
     } finally {
       close();

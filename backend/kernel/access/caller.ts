@@ -43,6 +43,15 @@ export class Caller {
     return this.level(machine, operation, plugin);
   }
 
+  /** The caller's level across every machine for operation (and optionally
+   * plugin): what holds for any machine regardless of its id or custom tags
+   * (e.g. via *, defaultLevel, machine:* or the plugin's tags). Undefined
+   * when access is only granted on specific machines, the user is disabled,
+   * or the device class may not do operation. */
+  allMachinesLevel(operation: Operation | undefined, plugin?: string): Level | undefined {
+    return this.level(null, operation, plugin, true);
+  }
+
   /** The caller's level now on plugin's routes of the hub's own (below
    * /api/p/<plugin>, which name no machine), as a request to them gets it:
    * the plugin's tags and its operation category (target.ts). */
@@ -58,15 +67,16 @@ export class Caller {
     return (machine ? this.machineLevel(machine, pluginOperation(plugin), plugin) : this.pluginLevel(plugin)) !== undefined;
   }
 
-  private level(machine: string | null, operation: Operation | undefined, plugin?: string): Level | undefined {
+  private level(machine: string | null, operation: Operation | undefined, plugin?: string, allMachines = false): Level | undefined {
     if (this.access.rev !== this.rev) {
       this.cache.clear();
       this.rev = this.access.rev;
     }
-    const key = `${operation ?? ''}\0${plugin ?? ''}\0${machine === null ? '\0' : machine}`;
+    const scope = allMachines ? '*' : machine === null ? '-' : `m:${machine}`;
+    const key = `${operation ?? ''}\0${plugin ?? ''}\0${scope}`;
     const known = this.cache.get(key);
     if (known !== undefined) return known ?? undefined;
-    const tags = machine === null ? [] : this.access.tagsFor('machine', machine);
+    const tags = allMachines ? ['machine:*'] : machine === null ? [] : this.access.tagsFor('machine', machine);
     if (plugin) for (const t of this.access.tagsFor('plugin', plugin)) if (!tags.includes(t)) tags.push(t);
     const d = this.access.evaluate({
       user: this.who,

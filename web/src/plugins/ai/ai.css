@@ -3,7 +3,9 @@
 .ai-commit-btn {
   display: inline-flex;
   align-items: center;
+  flex: none;
   gap: 5px;
+  white-space: nowrap;
 }
 
 .ai-commit-btn.is-loading {
@@ -11,8 +13,6 @@
 }
 
 .ai-commit-banner {
-  order: 10;
-  flex-basis: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -29,9 +29,6 @@
 }
 
 .ai-commit-stale {
-  order: 11;
-  flex-basis: 100%;
-  margin-top: 4px;
   padding: 8px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
@@ -45,7 +42,31 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  min-width: 0;
+}
+
+/* The notice wraps its own lines; the buttons beside it stay in one row. */
+/* The generate and review buttons that cannot act now say why in their
+   tooltips (aria-disabled: they stay focusable). */
+.ai-commit-btn[aria-disabled='true'],
+.ai-diff-review-btn[aria-disabled='true'],
+.ai-review-cache-btn[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.ai-commit-stale-note {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ai-commit-stale-head > .ai-review-source {
+  flex: 0 1 auto;
+  max-width: 35%;
+}
+
+.ai-commit-stale-head > button {
+  flex: none;
 }
 
 .ai-commit-stale-text {
@@ -61,21 +82,19 @@
 /* Explain / Translate result card and Batch Review drawer: the floating
    surface of the app's menus (menu.css) with a head, a body that scrolls
    and a foot. Each is a portal to the body marked data-float, which
-   material.css keeps opaque. The result card is placed by its anchor
-   (ResultOverlay.tsx, components/anchoredFloat.ts); the drawer sits at the
-   bottom right. */
+   material.css keeps opaque, drawn at the overlay stack's popover layer
+   (escape.ts). The result card is placed by its anchor (ResultOverlay.tsx,
+   components/anchoredFloat.ts); the drawer sits at the bottom right. */
 .ai-overlay-backdrop {
   position: fixed;
   right: 20px;
   bottom: 36px;
-  z-index: 90;
   max-width: min(560px, calc(100vw - 32px));
   width: 480px;
   pointer-events: none;
 }
 
 .ai-result {
-  z-index: 90;
   display: flex;
   flex-direction: column;
   width: min(460px, calc(100vw - 16px));
@@ -118,8 +137,13 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
   font-weight: 600;
+}
+
+.ai-overlay-head > button {
+  flex: none;
 }
 
 .ai-overlay-title .lucide {
@@ -186,6 +210,29 @@
   line-height: 1.55;
 }
 
+/* A result pinned as a pane (ResultPane.tsx): the result, scrolling, then
+   who wrote it. */
+.ai-result-pane {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.ai-result-pane-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 16px;
+  line-height: 1.5;
+}
+
+.ai-result-pane-foot {
+  flex: none;
+  padding: 4px 16px;
+  border-top: 1px solid var(--line);
+}
+
 .ai-overlay-foot {
   display: flex;
   align-items: center;
@@ -215,7 +262,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
+  min-width: 0;
+}
+.ai-settings-head > button {
+  flex: none;
+  white-space: nowrap;
 }
 /* The heading's own top margin goes to the row, so its button lines up. */
 .ai-settings-head {
@@ -225,53 +276,17 @@
   margin: 0;
 }
 
-.ai-badge {
-  font-size: var(--fs-sm);
-  padding: 1px 6px;
-  border-radius: 999px;
-  white-space: nowrap;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ai-badge.ok {
-  background: color-mix(in srgb, var(--done) 18%, transparent);
-  color: var(--done);
-}
-
-.ai-badge.off {
-  background: color-mix(in srgb, var(--fg-dim) 18%, transparent);
-  color: var(--fg-dim);
-}
-
-.ai-badge.err {
-  background: color-mix(in srgb, var(--error) 16%, transparent);
-  color: var(--error);
-}
-
 .ai-task-table {
   display: flex;
   flex-direction: column;
-  gap: 8px;
 }
 
-.ai-task-row {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  background: var(--card);
-}
-
-.ai-task-meta {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: var(--fs-base);
+/* A task's model: a link to its purpose, cut at its end. */
+.ai-task-row .ai-task-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ai-cache-machine {
@@ -310,18 +325,6 @@
   font-size: var(--fs-xl);
 }
 
-.ai-usage-table {
-  width: 100%;
-  border-collapse: collapse;
-}
-
-.ai-usage-table th,
-.ai-usage-table td {
-  text-align: left;
-  padding: 5px 8px;
-  border-bottom: 1px solid var(--line);
-}
-
 /* Git DiffPane hunk-by-hunk & batch review */
 .ai-diff-review-btn {
   display: inline-flex;
@@ -350,7 +353,7 @@
   opacity: 0.6;
 }
 
-.ai-review-cache-btn:hover:not(:disabled) .ai-review-cache-x {
+.ai-review-cache-btn:hover:not([aria-disabled='true']) .ai-review-cache-x {
   opacity: 1;
 }
 
@@ -503,6 +506,17 @@
   font-variant-numeric: tabular-nums;
 }
 
+.ai-batch-cache-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ai-batch-cache > button[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
+
 /* Markdown in review cards wraps; its code blocks scroll sideways, its
    tables wrap as everywhere (markdown.css). */
 .ai-review-card-body .markdown {
@@ -530,23 +544,27 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+  margin-top: 8px;
 }
 
-.ai-model-card {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  background: var(--card);
-}
-
+/* A model's (or the runtime's) name and facts, its state and its button
+   on one line: the facts are cut, the button keeps its words. */
 .ai-model-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+}
+.ai-model-name {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+.ai-model-head > button,
+.ai-model-head > .ui-badge {
+  flex: none;
+  white-space: nowrap;
 }
 
 .ai-model-progress-row {
@@ -574,14 +592,15 @@
    composer, at the bottom of a terminal's pane, at an editor's cursor), on
    the floating surface of the app's menus; a portal to the body marked
    data-float, which material.css keeps opaque. */
-.ai-speech-btn.is-recording,
-.ai-speech-btn.is-recording:hover:not(:disabled) {
+/* The microphone while it listens (MicButton.tsx): red, not the accent of
+   a toggle that is on. */
+[data-speech][data-recording],
+[data-speech][data-recording]:hover {
   color: var(--error);
   background: color-mix(in srgb, var(--error) 14%, transparent);
 }
 
 .ai-dictation {
-  z-index: 92;
   display: flex;
   flex-direction: column;
   width: min(440px, calc(100vw - 16px));
@@ -620,6 +639,12 @@
   min-width: 0;
   padding: 8px 10px 4px 12px;
 }
+/* Its × at the end (Escape's twin), in the head's padding so the head
+   keeps the height of its text. */
+.ai-dictation-head [data-dictation-close] {
+  flex: none;
+  margin: -6px -6px -6px 0;
+}
 
 .ai-dictation-state {
   display: inline-flex;
@@ -653,10 +678,8 @@
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .ai-dictation-dot {
-    animation: none;
-  }
+:root[data-motion='reduced'] .ai-dictation-dot {
+  animation: none;
 }
 
 .ai-dictation-meter {
@@ -750,6 +773,13 @@
   white-space: nowrap;
 }
 
+/* One that cannot act now stays hoverable and focusable, its tooltip
+   saying why (aria-disabled, not disabled). */
+.ai-dictation-foot > button[aria-disabled='true'] {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .ai-dictation-foot kbd {
   margin-left: 4px;
   padding: 0 4px;
@@ -761,38 +791,23 @@
   opacity: 0.75;
 }
 
-/* Dictation habits (Settings › AI assistant › Dictation). */
-.ai-habits {
-  flex-wrap: wrap;
-}
-
+/* Dictation habits (Settings › AI assistant › Dictation): how many and
+   their buttons at the row's end, the list under it. */
 .ai-habits-tools {
   display: flex;
   align-items: center;
   gap: 6px;
-}
-
-.ai-habits-list li {
-  display: flex;
-  align-items: flex-start;
-  gap: 6px;
-}
-
-.ai-habit-text {
-  flex: 1;
   min-width: 0;
 }
+.ai-habits-tools > button {
+  flex: none;
+  white-space: nowrap;
+}
 
-.ai-habits-list {
-  flex-basis: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+/* The kit's List of them: its rows scroll past a height of their own. */
+.ai-habits .ai-habits-list {
   max-height: 16rem;
-  margin: 4px 0 0;
-  padding-left: 1.5em;
-  overflow: auto;
-  overflow-wrap: anywhere;
+  margin-top: 4px;
 }
 
 .ai-isolation-badge {
@@ -823,9 +838,14 @@
 .ai-stats-hint {
   color: var(--warning);
 }
-/* What keeps a task from running, under its model. */
+/* What keeps a task from running, or moves it to its backup, under its
+ * model; and the backup, each on a line of its own. */
 .ai-task-why {
+  display: block;
   color: var(--warning);
+}
+.ai-task-backup {
+  display: block;
 }
 /* The latency buckets as bars: each column as high as its count. */
 .ai-latency {
@@ -869,9 +889,13 @@
   gap: 8px;
   min-width: 0;
 }
-.ai-cache-row > .ellipsis {
+.ai-cache-row > .ellipsis,
+.ai-cache-row > .ai-cache-path {
   flex: 1;
   min-width: 0;
+}
+.ai-cache-row > button {
+  flex: none;
 }
 .ai-cache-repo {
   display: flex;
@@ -881,4 +905,9 @@
 }
 .ai-cache-file {
   padding-left: 12px;
+}
+
+/* The runtime's card above the models, apart from the row's text. */
+[data-ai-local-models] [data-ai-runtime] {
+  margin-top: 8px;
 }

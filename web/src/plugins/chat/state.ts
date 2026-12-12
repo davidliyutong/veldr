@@ -15,15 +15,15 @@
 // replaces what the page has: a machine that is not in it, and of which
 // no message came meanwhile, has no states the page knows.
 import { create } from 'zustand';
+import type { ChatLink, ChatLivePatch } from '../../conversation/chatProtocol';
 import { chatKinds, type AgentKind } from '../../conversation/kinds';
-import type { ChatInfo, Usage } from '../../conversation/model';
 import type { MachineState } from '../../lib/machine';
 import { isPluginOn } from '../registry';
 import { settingValue, useSettings } from '../../settings';
 import { useStore } from '../../state/store';
 import { ChatFailure, chatApi, isChatProviderEnabled, MAX_CHATS, readStates, type States } from './api';
 import { CHAT_PLUGIN } from './view';
-import { STATE_DELETED, type AgentStatus, type ChatError, type ChatState } from './protocol';
+import { STATE_DELETED, type AgentStatus, type ChatState } from './protocol';
 
 /** How long a machine's list of agents is used before it is asked again. */
 export const AGENTS_TTL_MS = 5 * 60_000;
@@ -41,19 +41,10 @@ export const SNAPSHOT_MAX_RETRIES = 6;
 /** Where an attached chat's subscription is: attaching, attached, waiting
  * for the page's connection or the machine (offline), the chat is no more
  * (gone), or the hub refused it (failed, with the error). */
-export type Link = 'attaching' | 'attached' | 'offline' | 'gone' | 'failed';
+export type Link = ChatLink;
 
 /** What an attached chat states (source.ts). */
-export interface LiveChat {
-  link: Link;
-  linkError?: ChatError;
-  /** The chat as the host stated it last (attach, info events). */
-  info?: ChatInfo;
-  /** Its state and why it failed (info and state events). */
-  state?: string;
-  error?: ChatError;
-  usage?: Usage;
-}
+export type LiveChat = ChatLivePatch;
 
 export interface ChatsState {
   /** By machine, then chat id. */
@@ -377,17 +368,19 @@ export function loadAgents(m: string, o: AgentsAsk = {}): Promise<void> {
   return p;
 }
 
-/** Asks machine m which agents it can start, starting its chat host to
- * ask when none serves, so that the menus offer only those (offeredKinds)
- * before the user picks one: when a workspace is made. Nothing while the
- * plugin is off. */
+/** Asks machine m which agents it can start, past the hub's cache,
+ * starting its chat host to ask when none serves, so that the menus offer
+ * only those (offeredKinds) before the user picks one: when a workspace is
+ * made (follow asks when the machine is ready). Nothing while the plugin
+ * is off. */
 export function probeAgents(m: string): Promise<void> {
   if (!isPluginOn(CHAT_PLUGIN)) return Promise.resolve();
   return loadAgents(m, { force: true, fresh: true, start: true });
 }
 
 /** The chat kinds to offer on machine m: enabled providers that it can start
- * once it said which; every enabled kind with a chat until then (an agent
+ * once it said which (follow asks when it is ready); every enabled kind with
+ * a chat until then, or when its host could not be started to ask (an agent
  * that is missing then fails its chat with not_found, which asks again). */
 export function offeredKinds(m: string): AgentKind[] {
   const values = useSettings.getState().values;
@@ -413,7 +406,9 @@ let following: (() => void) | undefined;
 /** Starts, once per page: reads the snapshot now and each time the
  * page's event channel comes back (the revs start over with a hub that
  * started again) or the plugin is turned on, and each machine's agents
- * when it is ready; all of it while the plugin is on. */
+ * when it is ready, starting its chat host to ask when none serves (it
+ * idles out), so that the menus offer only what the machine can start
+ * (offeredKinds); all of it while the plugin is on. */
 export function follow() {
   if (following) return;
   const ready = new Set<string>();
@@ -437,7 +432,7 @@ export function follow() {
       const now = on && st.status === 'ready';
       if (now && !ready.has(m)) {
         ready.add(m);
-        void loadAgents(m, { force: true });
+        void loadAgents(m, { force: true, start: true });
         if (seenNotReady.delete(m)) {
           revs.delete(m);
           reconnected = true;

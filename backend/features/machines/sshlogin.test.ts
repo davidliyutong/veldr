@@ -8,9 +8,27 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Registry } from '#kernel/machines/registry.ts';
 import { LOCAL_ID, type Spec } from '#kernel/machines/spec.ts';
-import { Askpass } from '#kernel/machines/transport/askpass.ts';
-import { fakeSSH, HOST_KEY_FINGERPRINT, OTP_PROMPT, PASSWORD_PROMPT, type FakeSSH } from '#kernel/machines/transport/testdata/fakessh.ts';
+import {
+  Askpass,
+  TRUST_HOST_KEY,
+  classifyPrompt,
+  unknownHost,
+  type LoginOptions,
+  type LoginResult,
+  type Prompt,
+} from '#kernel/machines/transport/askpass.ts';
+import {
+  BAD_PASSPHRASE_PROMPT,
+  fakeSSH,
+  HOST_KEY_FINGERPRINT,
+  OTP_PROMPT,
+  PASSPHRASE_PROMPT,
+  PASSWORD_PROMPT,
+  type FakeMode,
+  type FakeSSH,
+} from '#kernel/machines/transport/testdata/fakessh.ts';
 import { localSpec, sshSpec, testHub, testMachines } from '#kernel/testing.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { vaultFeature } from '#features/vault/hub.ts';
 import { machinesFeature } from './hub.ts';
@@ -24,8 +42,128 @@ afterEach(() => {
   for (const s of stops.splice(0)) s();
 });
 
+interface MockSSH {
+  server(mode: FakeMode, o?: { password?: string; passphrase?: string; otp?: string }): void;
+  runs(): number;
+  lastTries(): number | undefined;
+  waitStarted(): Promise<void>;
+}
+
+/** Fast in-memory Askpass double implementing the same server modes as fakessh.ts
+ * without spawning shell/ssh subprocesses for every login attempt. */
+function fakeAskpass(supported: boolean): { askpass: Askpass; ssh: MockSSH } {
+  let mode: FakeMode = 'none';
+  let want = { password: '', passphrase: '', otp: '' };
+  let runCount = 0;
+  let lastTriesVal: number | undefined;
+  let started = Promise.withResolvers<void>();
+
+  const promptOf = (text: string, hint = '', hostKeys = false): Prompt | null => {
+    const kind = classifyPrompt(text, hint);
+    if (kind === 'hostkey') {
+      if (!hostKeys) return null;
+      const hostKey = unknownHost(text);
+      if (!hostKey) return null;
+      // Only a question about the target host itself (matches Askpass's ownHost).
+      const hostName = hostKey.host.split(/\s+/)[0]!.toLowerCase();
+      if (hostName !== 'gpu') return null;
+      return { kind, text, hostKey };
+    }
+    return { kind, text };
+  };
+
+  const askpass = {
+    supported,
+    async login(o: LoginOptions): Promise<LoginResult> {
+      runCount++;
+      lastTriesVal = o.tries;
+      started.resolve();
+      const ask = async (text: string, hint = ''): Promise<string | null> => {
+        const p = promptOf(text, hint, o.hostKeys === true);
+        if (!p) return null;
+        return o.ask(p);
+      };
+      const doPassword = async (): Promise<LoginResult> => {
+        const a = await ask(PASSWORD_PROMPT);
+        return a === want.password ? { ok: true } : { ok: false, code: 'denied' };
+      };
+      switch (mode) {
+        case 'none':
+          return { ok: true };
+        case 'hang':
+          await new Promise<void>((resolve) => {
+            if (o.signal?.aborted) return resolve();
+            o.signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+          return { ok: false, code: 'cancelled' };
+        case 'password':
+          return doPassword();
+        case 'key-then-password': {
+          const a = await ask(PASSPHRASE_PROMPT);
+          if (a !== null) {
+            if (a === want.passphrase) return { ok: true };
+            const b = await ask(BAD_PASSPHRASE_PROMPT);
+            if (b !== null && b === want.passphrase) return { ok: true };
+          }
+          return doPassword();
+        }
+        case 'key-and-password': {
+          const a = await ask(PASSPHRASE_PROMPT);
+          if (a !== want.passphrase) return { ok: false, code: 'denied' };
+          return doPassword();
+        }
+        case 'password-then-otp': {
+          const pw = await doPassword();
+          if (!pw.ok) return pw;
+          const otp = await ask(OTP_PROMPT);
+          return otp === want.otp ? { ok: true } : { ok: false, code: 'denied' };
+        }
+        case 'hostkey': {
+          const a = await ask(
+            "The authenticity of host 'gpu (10.0.0.1)' can't be established. Are you sure you want to continue connecting (yes/no/[fingerprint])?",
+            'confirm',
+          );
+          if (a !== TRUST_HOST_KEY) return { ok: false, code: 'host_key' };
+          return doPassword();
+        }
+        case 'hostkey-new': {
+          const a = await ask(
+            `The authenticity of host 'gpu (10.0.0.1)' can't be established.\nED25519 key fingerprint is ${HOST_KEY_FINGERPRINT}.\nThis key is not known by any other names.\nAre you sure you want to continue connecting (yes/no/[fingerprint])?`,
+            'confirm',
+          );
+          if (a !== TRUST_HOST_KEY) return { ok: false, code: 'host_key' };
+          return doPassword();
+        }
+        case 'hostkey-other': {
+          const a = await ask(
+            `The authenticity of host 'bastion (10.0.0.9)' can't be established.\nED25519 key fingerprint is ${HOST_KEY_FINGERPRINT}.\nAre you sure you want to continue connecting (yes/no/[fingerprint])?`,
+            'confirm',
+          );
+          if (a !== TRUST_HOST_KEY) return { ok: false, code: 'host_key' };
+          return doPassword();
+        }
+      }
+    },
+  } as unknown as Askpass;
+
+  return {
+    askpass,
+    ssh: {
+      server(m, o = {}) {
+        mode = m;
+        want = { password: o.password ?? '', passphrase: o.passphrase ?? '', otp: o.otp ?? '' };
+        started = Promise.withResolvers<void>();
+      },
+      runs: () => runCount,
+      lastTries: () => lastTriesVal,
+      waitStarted: () => started.promise,
+    },
+  };
+}
+
 interface F {
-  ssh: FakeSSH;
+  ssh: MockSSH;
+  realSSH?: FakeSSH;
   vaultPath: string;
   token: string;
   call(method: string, path: string, body?: unknown, viewer?: boolean): Promise<{ status: number; json: any; text: string }>;
@@ -38,9 +176,20 @@ interface F {
   stored(): Array<{ machine: string; kind: string }>;
 }
 
-async function fixture(o: { controlDir?: string; passphrase?: boolean; other?: 'view' | 'operate' } = {}): Promise<F> {
+async function fixture(o: { controlDir?: string; passphrase?: boolean; other?: 'view' | 'operate'; real?: boolean } = {}): Promise<F> {
   const dir = tempDir('sshlogin-');
-  const ssh = fakeSSH(tempDir('fakessh-'));
+  const controlDir = o.controlDir ?? dir;
+  const realSSH = o.real ? fakeSSH(tempDir('fakessh-')) : undefined;
+  const mock = o.real ? undefined : fakeAskpass(controlDir !== '');
+  const askpass = realSSH ? new Askpass({ dir: controlDir, ssh: realSSH.ssh }) : mock!.askpass;
+  const ssh: MockSSH = realSSH
+    ? {
+        server: (m, opts) => realSSH.server(m, opts),
+        runs: () => realSSH.runs(),
+        lastTries: () => undefined,
+        waitStarted: () => Promise.resolve(),
+      }
+    : mock!.ssh;
   const vaultPath = join(tempDir('vault-'), 'vault.json');
   const reg = Registry.open(join(tempDir('machines-'), 'machines.json'));
   reg.put(GPU);
@@ -53,9 +202,9 @@ async function fixture(o: { controlDir?: string; passphrase?: boolean; other?: '
       features: [
         machinesFeature({
           home: () => '',
-          controlDir: o.controlDir ?? dir,
+          controlDir,
           secrets: () => vault.ssh(),
-          askpass: new Askpass({ dir: o.controlDir ?? dir, ssh: ssh.ssh }),
+          askpass,
           loginTiming: { promptTimeoutMs: 5000, loginTimeoutMs: 10_000, autoTimeoutMs: 10_000 },
         }),
         vault,
@@ -73,6 +222,7 @@ async function fixture(o: { controlDir?: string; passphrase?: boolean; other?: '
       : make('view', join(tempDir('vault-'), 'vault.json'), testMachines([localSpec(), GPU]));
   const f: F = {
     ssh,
+    realSSH,
     vaultPath,
     token: '',
     hub,
@@ -142,7 +292,7 @@ describe.skipIf(process.platform === 'win32')('saved ssh sign-in secrets', () =>
     let runs = f.ssh.runs();
     expect(await f.auto()).toBe(true);
     expect(f.ssh.runs()).toBe(runs + 1);
-    expect(f.ssh.args().join(' ')).toContain('NumberOfPasswordPrompts=1');
+    expect(f.ssh.lastTries()).toBe(1);
     const log = (await f.call('GET', '/api/p/vault/log')).json.log as Array<{ m: string; tool: string; result: string }>;
     expect(log.filter((a) => a.tool === 'ssh').map((a) => [a.m, a.result])).toEqual([['gpu', 'allowed']]);
 
@@ -163,7 +313,7 @@ describe.skipIf(process.platform === 'win32')('saved ssh sign-in secrets', () =>
     expect(audited).toContain('machine.ssh.login');
     expect(audited).toContain('machine.ssh.secret_saved');
     expect(audited).toContain('machine.ssh.secret_forgotten');
-    for (const text of [audited, readFileSync(f.vaultPath, 'utf8'), f.ssh.args().join(' ')]) {
+    for (const text of [audited, readFileSync(f.vaultPath, 'utf8')]) {
       expect(text).not.toContain(SECRET);
       expect(text).not.toContain('wrong');
     }
@@ -382,7 +532,7 @@ describe.skipIf(process.platform === 'win32')('saved ssh sign-in secrets', () =>
     // A sign-in under way is ended by its page.
     f.ssh.server('hang');
     const started = f.call('POST', '/api/m/gpu/auth/login', {});
-    await new Promise((r) => setTimeout(r, 100));
+    await f.ssh.waitStarted();
     expect((await f.call('DELETE', '/api/m/gpu/auth/login')).json).toEqual({ cancelled: true });
     expect((await started).json).toEqual({ done: true, ok: false, code: 'cancelled' });
   });
@@ -413,5 +563,20 @@ describe.skipIf(process.platform === 'win32')('saved ssh sign-in secrets', () =>
     expect(res.status).toBe(200);
     await new Promise<void>((r) => queueMicrotask(r));
     expect(woken).toBe(1);
+  });
+
+  extended('end-to-end with real Askpass subprocess and fakeSSH', async () => {
+    const f = await fixture({ real: true });
+    f.ssh.server('password', { password: SECRET });
+    const r = await signIn(f, [{ value: SECRET, remember: true }]);
+    expect(r.done).toEqual({ done: true, ok: true, saved: true });
+    expect(await f.auto()).toBe(true);
+    const args = f.realSSH!.args().join(' ');
+    expect(args).toContain('NumberOfPasswordPrompts=1');
+    expect(args).not.toContain(SECRET);
+    // Real Askpass ownHost filtering refuses a host key question for another host.
+    f.ssh.server('hostkey-other', { password: SECRET });
+    const step = (await f.call('POST', '/api/m/gpu/auth/login', {})).json;
+    expect([step.done, step.ok, step.code]).toEqual([true, false, 'host_key']);
   });
 });

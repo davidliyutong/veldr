@@ -56,6 +56,10 @@ Committed IME text is typed as Unicode KeySyms on transient keycodes the node ma
 
 Several hubs ([39](39-nodes.md)) attach to one window manager. One controls (input, focus, closing); the others view and may take control, and when the controller leaves the hub attached longest takes over. Commands to the agent are built by the hub, never forwarded from the browser. Users below `operate` reach no window (a viewer only observes terminals, [08](08-web-access-and-security.md)), and a display is prepared by the hub itself (a machine ready, a setting changed), never by a page, so a page installs and starts nothing.
 
+### The window's toolbar hides at the top edge
+
+A program's window is the program's: the browser window shows it edge to edge, and its own toolbar (Send Keys, the virtual keyboard, the IME's mode, Collapse) waits behind a handle at the top edge, shown while the pointer is there or on it, while it has the keyboard or a menu open, or always once pinned. A fixed bar would cover the program's own menu bar or change the window's size, and so the program's. Its buttons are the kit's icon buttons, which say in their hints what they do and, for a connection that only views, why they cannot. For the same reason the page's notices (this connection only views, with Take Control; a dialog of the program the browser kept from opening, with Open) are the kit's one-line notices floating over the picture's top edge in one column, not a line under a header the page does not have.
+
 ### Closing and collapsing
 
 Closing the browser window closes the program window after a grace that a reload cancels; losing the connection closes nothing. **Collapse** closes the browser window but leaves the program window open and sends nothing until it is shown again.
@@ -65,6 +69,7 @@ Closing the browser window closes the program window after a grace that a reload
 - The helper's wire protocol is `native/gui-helper/src/proto.zig` and `backend/features/gui/machine/helper.ts`, changed together; the node sends clipboard and KeySym messages only to a helper whose `Ready` advertises them.
 - The node knows the display's Lock only from its own presses: it assumes it off on a new window manager, and turns it off before typing text (KeySyms or ASCII keystrokes) and before an orderly end (hand-over, agent close), so the next window manager finds it as assumed (`backend/features/gui/machine/wm/input.ts`).
 - Pixels stay in the helper: the node's thread routes encoded frames only.
+- The web UI's program-window feature lives inside `web/src/plugins/gui/` as a lazy plugin (`gui.enabled`) with `hubEventTypes: ['gui']` buffering initial `/ws` snapshots; its standalone popup page (`GuiWindowPage`) is loaded only through the dynamic `standaloneRoutes` entry (using `parseGuiPath` from `web/src/plugins/gui/route.ts`), keeping the popup streaming and input stack out of the main window bundle.
 - Processes and files the feature leaves on machines are bounded as [deployment](../deployment.md#remote-resources) describes.
 
 ## Security

@@ -118,7 +118,9 @@ async function speak(phone: Phone, locale: Locale) {
   await app.keyboard.press('Enter');
   await term.waitScreen(shell, /smoke test passed/);
   const local = app.locator('.machine').filter({ has: app.locator('.machine-label', { hasText: 'workstation' }) });
-  await local.locator('.ws-item.add').click();
+  // New Workspace from the machine's menu: its dialog, on that machine.
+  await local.locator('.machine-label').click({ button: 'right' });
+  await app.getByRole('menuitem', { name: 'New Workspace…' }).click();
   const dialog = app.getByRole('dialog', { name: 'New workspace on workstation' });
   await dialog.getByLabel('Name').fill('paper');
   await dialog.getByRole('button', { name: 'Create' }).click();
@@ -131,7 +133,7 @@ async function speak(phone: Phone, locale: Locale) {
   const pwa = await servePwa(cert);
   const phone = await openPhone(remoteClient.desktop, `${pwa.url}/`, cert);
   const page = phone.page;
-  const back = () => page.locator('.m-bar button.m-bar-button').first().click();
+  const back = () => page.locator('.m-bar [data-back]').first().click();
   const home = () => expect(page.locator(`[data-row="term:local:${claude}"]`)).toBeVisible({ timeout: 30_000 });
   const preview = async () => {
     await expect(page.locator('.tp-curtain[data-curtain-mode="fullscreen"]')).toBeVisible({ timeout: 30_000 });
@@ -151,7 +153,7 @@ async function speak(phone: Phone, locale: Locale) {
   };
   const chat = async () => {
     await expect(page.locator('.chat-page .conv')).toContainText('Training review', { timeout: 30_000 });
-    await expect(page.locator('.chat-page .conv-ask-actions').first()).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator('.chat-page .conv-ask .ui-request-buttons').first()).toBeVisible({ timeout: 30_000 });
   };
   try {
     await pair(phone, instance);

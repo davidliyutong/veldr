@@ -1,29 +1,39 @@
 // @vitest-environment jsdom
 //
-// Unified two-tier DocumentViewStateStore (web/src/lib/docViewState.ts):
-// - Tier 1: bounded in-memory per-pane `(m, pane, path)` session store (full EditorViewState)
-// - Tier 2: localStorage-backed 256-entry LRU `(m, path)` store (serializable subset)
-// - Validation, debounced persistence, lifecycle flush (`pagehide`/`visibilitychange`),
-//   origin eviction, pane pruning, and test reset helper.
+// The two-tier store of where documents' views were left
+// (web/src/lib/docViewState.ts): by pane in memory (with Monaco's whole view
+// state), by file in storage (what each kind stores of it); states checked
+// by their kinds (the file editor's code and Markdown, the PDF viewer's, a
+// test's), debounced writes flushed when the page is hidden, default states
+// not kept, panes pruned.
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  createDocumentViewStateStore,
+  createDocViewStateStore,
+  defineDocViewKind,
   DOC_VIEW_STATE_MAX_ENTRIES,
   docViewState,
-  isDefaultDocumentViewState,
-  isDocumentViewState,
-  isPersistedDocumentViewState,
-  isValidPdfScaleValue,
+  isNonNegFinite,
   resetDocViewState,
-  toPersistedDocumentViewState,
-  type CodeDocViewState,
-  type EditorViewState,
-  type MarkdownDocViewState,
-  type PdfDocViewState,
-  type PreviewDocViewState,
 } from '../lib/docViewState';
 import { viewScrollStorageKey, type StorageLike } from '../lib/viewScroll';
+import type { EditorViewState } from '../plugins/monaco';
+import { codeDocView, markdownDocView, type CodeDocViewState, type MarkdownDocViewState } from '../plugins/files/editor/viewState';
+import { isValidPdfScaleValue, pdfDocView, type PdfDocViewState } from '../plugins/pdf/viewState';
+import { previewDocView } from '../components/PreviewPane';
+import legacyVector from '../../../spec/vectors/docViewState/v1-legacy.json';
+
+/** A kind of the tests' own: where a list was scrolled to. */
+interface ListDocViewState {
+  kind: 'test.list';
+  scrollTop: number;
+}
+const listDocView = defineDocViewKind<ListDocViewState>({
+  kind: 'test.list',
+  valid: (o) => isNonNegFinite(o.scrollTop),
+  isDefault: (s) => s.scrollTop <= 0,
+  stored: (s) => ({ kind: 'test.list', scrollTop: Math.round(s.scrollTop) }),
+});
 
 function memoryStorage(): StorageLike & { data: Map<string, string>; writes: number } {
   const data = new Map<string, string>();
@@ -44,7 +54,7 @@ function memoryStorage(): StorageLike & { data: Map<string, string>; writes: num
   return adapter;
 }
 
-describe('DocumentViewStateStore', () => {
+describe('DocViewStateStore', () => {
   afterEach(() => {
     vi.useRealTimers();
     resetDocViewState();
@@ -52,7 +62,7 @@ describe('DocumentViewStateStore', () => {
 
   it('prefers Tier 1 per-pane state (with full Monaco viewState) and falls back to Tier 2 across panes/reloads', () => {
     const backing = memoryStorage();
-    const store = createDocumentViewStateStore({
+    const store = createDocViewStateStore({
       namespace: 'doc-test',
       storage: backing,
       debounceMs: 0,
@@ -77,11 +87,11 @@ describe('DocumentViewStateStore', () => {
     store.set({ m: 'box', pane: 'view:p1', path: '/repo/app.ts' }, codeState);
 
     // Tier 1 hit returns exact state including non-serializable Monaco viewState.
-    expect(store.get({ m: 'box', pane: 'view:p1', path: '/repo/app.ts' }, 'code')).toEqual(codeState);
-    expect(store.getTier1('box', 'view:p1', '/repo/app.ts', 'code')?.viewState).toBe(fullViewState);
+    expect(store.get({ m: 'box', pane: 'view:p1', path: '/repo/app.ts' }, codeDocView)).toEqual(codeState);
+    expect(store.getTier1('box', 'view:p1', '/repo/app.ts', codeDocView)?.viewState).toBe(fullViewState);
 
     // Another pane opening the same file falls back to Tier 2 (serializable subset without viewState).
-    expect(store.get({ m: 'box', pane: 'view:p2', path: '/repo/app.ts' }, 'code')).toEqual({
+    expect(store.get({ m: 'box', pane: 'view:p2', path: '/repo/app.ts' }, codeDocView)).toEqual({
       kind: 'code',
       scrollTop: 480,
       scrollLeft: 16,
@@ -97,8 +107,8 @@ describe('DocumentViewStateStore', () => {
 
     // Deleting pane p1 removes Tier 1 while keeping Tier 2 intact.
     expect(store.deletePane('box', 'view:p1')).toBe(true);
-    expect(store.getTier1('box', 'view:p1', '/repo/app.ts')).toBeUndefined();
-    expect(store.get({ m: 'box', pane: 'view:p1', path: '/repo/app.ts' }, 'code')).toEqual({
+    expect(store.getTier1('box', 'view:p1', '/repo/app.ts', codeDocView)).toBeUndefined();
+    expect(store.get({ m: 'box', pane: 'view:p1', path: '/repo/app.ts' }, codeDocView)).toEqual({
       kind: 'code',
       scrollTop: 480,
       scrollLeft: 16,
@@ -107,13 +117,13 @@ describe('DocumentViewStateStore', () => {
     });
 
     // Fresh store against the same storage (simulating app restart) rehydrates Tier 2 cleanly.
-    const reloaded = createDocumentViewStateStore({
+    const reloaded = createDocViewStateStore({
       namespace: 'doc-test',
       storage: backing,
       debounceMs: 0,
       attachLifecycle: false,
     });
-    expect(reloaded.get({ m: 'box', pane: 'view:new', path: '/repo/app.ts' }, 'code')).toEqual({
+    expect(reloaded.get({ m: 'box', pane: 'view:new', path: '/repo/app.ts' }, codeDocView)).toEqual({
       kind: 'code',
       scrollTop: 480,
       scrollLeft: 16,
@@ -122,9 +132,9 @@ describe('DocumentViewStateStore', () => {
     });
   });
 
-  it('persists and validates all four state kinds (code, markdown, pdf, preview) with kind-safe lookup', () => {
+  it('keeps states of every defined kind, each read back only through its kind', () => {
     const backing = memoryStorage();
-    const store = createDocumentViewStateStore({
+    const store = createDocViewStateStore({
       namespace: 'kinds',
       storage: backing,
       debounceMs: 0,
@@ -133,30 +143,30 @@ describe('DocumentViewStateStore', () => {
 
     const md: MarkdownDocViewState = { kind: 'markdown', mode: 'split', topLine: 42.5, scrollTop: 810, previewScrollTop: 1240 };
     const pdf: PdfDocViewState = { kind: 'pdf', page: 9, scaleValue: 'page-width', scrollTopRatio: 0.425, scrollLeftRatio: 0.1 };
-    const preview: PreviewDocViewState = { kind: 'preview', scrollTop: 320, scrollLeft: 12, ratio: 0.55 };
+    const list: ListDocViewState = { kind: 'test.list', scrollTop: 320 };
 
     store.set({ m: 'm1', pane: 'view:1', path: '/README.md' }, md);
     store.set({ m: 'm1', pane: 'preview:2', path: '/paper.pdf' }, pdf);
-    store.set({ m: 'm1', pane: 'preview:3', path: '/notes.txt' }, preview);
+    store.set({ m: 'm1', pane: 'preview:3', path: '/notes.txt' }, list);
 
     // Kind mismatch returns undefined safely rather than leaking wrong shape.
-    expect(store.get({ m: 'm1', pane: 'view:1', path: '/README.md' }, 'pdf')).toBeUndefined();
-    expect(store.get({ m: 'm1', pane: 'preview:2', path: '/paper.pdf' }, 'code')).toBeUndefined();
+    expect(store.get({ m: 'm1', pane: 'view:1', path: '/README.md' }, pdfDocView)).toBeUndefined();
+    expect(store.get({ m: 'm1', pane: 'preview:2', path: '/paper.pdf' }, codeDocView)).toBeUndefined();
 
-    const reloaded = createDocumentViewStateStore({
+    const reloaded = createDocViewStateStore({
       namespace: 'kinds',
       storage: backing,
       debounceMs: 0,
       attachLifecycle: false,
     });
-    expect(reloaded.get({ m: 'm1', path: '/README.md' }, 'markdown')).toEqual(md);
-    expect(reloaded.get({ m: 'm1', path: '/paper.pdf' }, 'pdf')).toEqual(pdf);
-    expect(reloaded.get({ m: 'm1', path: '/notes.txt' }, 'preview')).toEqual(preview);
+    expect(reloaded.get({ m: 'm1', path: '/README.md' }, markdownDocView)).toEqual(md);
+    expect(reloaded.get({ m: 'm1', path: '/paper.pdf' }, pdfDocView)).toEqual(pdf);
+    expect(reloaded.get({ m: 'm1', path: '/notes.txt' }, listDocView)).toEqual(list);
   });
 
-  it('enforces 256-entry LRU eviction in Tier 2 and promotes accessed entries on get (not peek)', () => {
+  it('keeps the 256 files read or written last', () => {
     const backing = memoryStorage();
-    const store = createDocumentViewStateStore({
+    const store = createDocViewStateStore({
       namespace: 'lru-256',
       storage: backing,
       debounceMs: 0,
@@ -171,22 +181,21 @@ describe('DocumentViewStateStore', () => {
     }
     expect(store.tier2Size).toBe(256);
 
-    // Promote doc-1 via get; peek doc-2 without promoting.
-    expect(store.get({ m: 'm', path: '/doc-1.pdf' }, 'pdf')?.page).toBe(2);
-    expect(store.peek({ m: 'm', path: '/doc-2.pdf' }, 'pdf')?.page).toBe(3);
+    // doc-1 read, doc-2 is the one read or written longest ago.
+    expect(store.get({ m: 'm', path: '/doc-1.pdf' }, pdfDocView)?.page).toBe(2);
 
     // Inserting entry 257 evicts doc-2 (least recently used), keeping doc-1.
     store.set({ m: 'm', path: '/doc-257.pdf' }, { kind: 'pdf', page: 5, scaleValue: '1.25', scrollTopRatio: 0.2, scrollLeftRatio: 0 });
     expect(store.tier2Size).toBe(256);
-    expect(store.get({ m: 'm', path: '/doc-2.pdf' }, 'pdf')).toBeUndefined();
-    expect(store.get({ m: 'm', path: '/doc-1.pdf' }, 'pdf')?.page).toBe(2);
-    expect(store.get({ m: 'm', path: '/doc-257.pdf' }, 'pdf')?.scaleValue).toBe('1.25');
+    expect(store.get({ m: 'm', path: '/doc-2.pdf' }, pdfDocView)).toBeUndefined();
+    expect(store.get({ m: 'm', path: '/doc-1.pdf' }, pdfDocView)?.page).toBe(2);
+    expect(store.get({ m: 'm', path: '/doc-257.pdf' }, pdfDocView)?.scaleValue).toBe('1.25');
   });
 
   it('debounces Tier 2 writes and flushes on explicit flush, pagehide, and hidden visibilitychange', () => {
     vi.useFakeTimers();
     const backing = memoryStorage();
-    const store = createDocumentViewStateStore({
+    const store = createDocViewStateStore({
       namespace: 'debounce',
       storage: backing,
       debounceMs: 150,
@@ -224,7 +233,7 @@ describe('DocumentViewStateStore', () => {
 
   it('evicts default origin states while keeping non-default modes, zoom levels, and Tier 1 viewStates', () => {
     const backing = memoryStorage();
-    const store = createDocumentViewStateStore({
+    const store = createDocViewStateStore({
       namespace: 'origin',
       storage: backing,
       debounceMs: 0,
@@ -242,15 +251,13 @@ describe('DocumentViewStateStore', () => {
     expect(store.tier2Size).toBe(1);
 
     // Markdown split mode at line 1 stays saved; preview mode at line 1 scroll 0 is default.
-    expect(isDefaultDocumentViewState({ kind: 'markdown', mode: 'preview', topLine: 1, scrollTop: 0, previewScrollTop: 0 })).toBe(true);
-    expect(isDefaultDocumentViewState({ kind: 'markdown', mode: 'split', topLine: 1 })).toBe(false);
+    expect(markdownDocView.isDefault({ kind: 'markdown', mode: 'preview', topLine: 1, scrollTop: 0, previewScrollTop: 0 })).toBe(true);
+    expect(markdownDocView.isDefault({ kind: 'markdown', mode: 'split', topLine: 1 })).toBe(false);
 
     // Code state with Monaco viewState at scrollTop 0 is NOT treated as empty in Tier 1.
     const vs = { cursorState: [], viewState: { scrollTop: 0 }, contributionsState: {} } as unknown as EditorViewState;
-    expect(isDefaultDocumentViewState({ kind: 'code', scrollTop: 0, scrollLeft: 0, viewState: vs })).toBe(false);
-    expect(isDefaultDocumentViewState(toPersistedDocumentViewState({ kind: 'code', scrollTop: 0, scrollLeft: 0, viewState: vs }))).toBe(
-      true,
-    );
+    expect(codeDocView.isDefault({ kind: 'code', scrollTop: 0, scrollLeft: 0, viewState: vs })).toBe(false);
+    expect(codeDocView.isDefault(codeDocView.stored({ kind: 'code', scrollTop: 0, scrollLeft: 0, viewState: vs }))).toBe(true);
   });
 
   it('strictly validates persisted entries and rejects corrupt or tampered Tier 2 payloads', () => {
@@ -261,15 +268,15 @@ describe('DocumentViewStateStore', () => {
     expect(isValidPdfScaleValue('javascript:alert(1)')).toBe(false);
     expect(isValidPdfScaleValue('999')).toBe(false);
 
-    expect(isDocumentViewState({ kind: 'code', scrollTop: 10, scrollLeft: 0, line: 3, col: 2 })).toBe(true);
-    expect(isDocumentViewState({ kind: 'code', scrollTop: -1, scrollLeft: 0 })).toBe(false);
-    expect(isDocumentViewState({ kind: 'code', scrollTop: Number.NaN, scrollLeft: 0 })).toBe(false);
-    expect(isPersistedDocumentViewState({ kind: 'code', scrollTop: 10, scrollLeft: 0, viewState: {} })).toBe(false);
-    expect(isDocumentViewState({ kind: 'markdown', mode: 'bad', topLine: 1 })).toBe(false);
-    expect(isDocumentViewState({ kind: 'markdown', mode: 'split', topLine: 0 })).toBe(false);
-    expect(isDocumentViewState({ kind: 'pdf', page: 0, scaleValue: 'auto', scrollTopRatio: 0, scrollLeftRatio: 0 })).toBe(false);
-    expect(isDocumentViewState({ kind: 'pdf', page: 2, scaleValue: 'auto', scrollTopRatio: 1.5, scrollLeftRatio: 0 })).toBe(false);
-    expect(isDocumentViewState({ kind: 'preview', scrollTop: 10, ratio: -0.1 })).toBe(false);
+    expect(codeDocView.valid({ kind: 'code', scrollTop: 10, scrollLeft: 0, line: 3, col: 2 }, true)).toBe(true);
+    expect(codeDocView.valid({ kind: 'code', scrollTop: -1, scrollLeft: 0 }, false)).toBe(false);
+    expect(codeDocView.valid({ kind: 'code', scrollTop: Number.NaN, scrollLeft: 0 }, false)).toBe(false);
+    expect(codeDocView.valid({ kind: 'code', scrollTop: 10, scrollLeft: 0, viewState: {} }, false)).toBe(true);
+    expect(codeDocView.valid({ kind: 'code', scrollTop: 10, scrollLeft: 0, viewState: {} }, true)).toBe(false);
+    expect(markdownDocView.valid({ kind: 'markdown', mode: 'bad', topLine: 1 }, false)).toBe(false);
+    expect(markdownDocView.valid({ kind: 'markdown', mode: 'split', topLine: 0 }, false)).toBe(false);
+    expect(pdfDocView.valid({ kind: 'pdf', page: 0, scaleValue: 'auto', scrollTopRatio: 0, scrollLeftRatio: 0 }, false)).toBe(false);
+    expect(pdfDocView.valid({ kind: 'pdf', page: 2, scaleValue: 'auto', scrollTopRatio: 1.5, scrollLeftRatio: 0 }, false)).toBe(false);
 
     const backing = memoryStorage();
     backing.data.set(
@@ -281,26 +288,30 @@ describe('DocumentViewStateStore', () => {
           ['m\0/bad-page.pdf', { kind: 'pdf', page: -2, scaleValue: 'auto', scrollTopRatio: 0, scrollLeftRatio: 0 }],
           ['m\0/tampered.ts', { kind: 'code', scrollTop: 10, scrollLeft: 0, viewState: { evil: true } }],
           ['m\0/bad-mode.md', { kind: 'markdown', mode: 'hacked', topLine: 5 }],
-          ['m\0/ok.txt', { kind: 'preview', scrollTop: 90, ratio: 0.4 }],
+          ['m\0/ok.txt', { kind: 'test.list', scrollTop: 90 }],
+          ['m\0/unknown.txt', { kind: 'test.unknown', scrollTop: 90 }],
         ],
       }),
     );
 
-    const store = createDocumentViewStateStore({
+    const store = createDocViewStateStore({
       namespace: 'corrupt',
       storage: backing,
       attachLifecycle: false,
     });
-    expect(store.tier2Size).toBe(2);
-    expect(store.get({ m: 'm', path: '/ok.pdf' }, 'pdf')?.page).toBe(3);
-    expect(store.get({ m: 'm', path: '/ok.txt' }, 'preview')?.scrollTop).toBe(90);
-    expect(store.get({ m: 'm', path: '/tampered.ts' })).toBeUndefined();
-    expect(store.get({ m: 'm', path: '/bad-mode.md' })).toBeUndefined();
+    expect(store.get({ m: 'm', path: '/ok.pdf' }, pdfDocView)?.page).toBe(3);
+    expect(store.get({ m: 'm', path: '/ok.txt' }, listDocView)?.scrollTop).toBe(90);
+    expect(store.get({ m: 'm', path: '/bad-page.pdf' }, pdfDocView)).toBeUndefined();
+    expect(store.get({ m: 'm', path: '/tampered.ts' }, codeDocView)).toBeUndefined();
+    expect(store.get({ m: 'm', path: '/bad-mode.md' }, markdownDocView)).toBeUndefined();
+    // A state of a kind nobody defined is never kept.
+    store.set({ m: 'm', path: '/new.txt' }, { kind: 'test.unknown' });
+    expect(store.get({ m: 'm', path: '/new.txt' }, listDocView)).toBeUndefined();
   });
 
   it('prunes closed panes from Tier 1 without dropping Tier 2, supports takeTier1, and resets singleton cleanly', () => {
     const backing = memoryStorage();
-    const store = createDocumentViewStateStore({
+    const store = createDocViewStateStore({
       namespace: 'prune',
       storage: backing,
       debounceMs: 0,
@@ -310,17 +321,108 @@ describe('DocumentViewStateStore', () => {
     store.set({ m: 'm1', pane: 'view:drop', path: '/b.md' }, { kind: 'markdown', mode: 'source', topLine: 30 });
 
     expect(store.prunePanes((_m, pane) => pane === 'view:drop')).toBe(true);
-    expect(store.getTier1('m1', 'view:drop', '/b.md')).toBeUndefined();
-    expect(store.getTier2('m1', '/b.md', 'markdown')?.topLine).toBe(30);
-    expect(store.takeTier1('m1', 'view:keep', '/a.md', 'markdown')?.topLine).toBe(15);
-    expect(store.getTier1('m1', 'view:keep', '/a.md')).toBeUndefined();
-    expect(store.getTier2('m1', '/a.md', 'markdown')?.topLine).toBe(15);
+    expect(store.getTier1('m1', 'view:drop', '/b.md', markdownDocView)).toBeUndefined();
+    expect(store.getTier2('m1', '/b.md', markdownDocView)?.topLine).toBe(30);
+    expect(store.takeTier1('m1', 'view:keep', '/a.md', markdownDocView)?.topLine).toBe(15);
+    expect(store.getTier1('m1', 'view:keep', '/a.md', markdownDocView)).toBeUndefined();
+    expect(store.getTier2('m1', '/a.md', markdownDocView)?.topLine).toBe(15);
 
-    docViewState.set({ m: 'm1', pane: 'p1', path: '/singleton.txt' }, { kind: 'preview', scrollTop: 200 }, { flush: true });
-    expect(docViewState.get({ m: 'm1', path: '/singleton.txt' }, 'preview')?.scrollTop).toBe(200);
+    docViewState.set({ m: 'm1', pane: 'p1', path: '/singleton.txt' }, { kind: 'test.list', scrollTop: 200 }, { flush: true });
+    expect(docViewState.get({ m: 'm1', path: '/singleton.txt' }, listDocView)?.scrollTop).toBe(200);
     resetDocViewState();
     expect(docViewState.tier1Size).toBe(0);
     expect(docViewState.tier2Size).toBe(0);
-    expect(docViewState.get({ m: 'm1', path: '/singleton.txt' })).toBeUndefined();
+    expect(docViewState.get({ m: 'm1', path: '/singleton.txt' }, listDocView)).toBeUndefined();
+  });
+
+  it('hydrates legacy v1 storage vector accurately across all kinds and safely rejects corrupt/tampered entries', () => {
+    const backing = memoryStorage();
+    const storageKey = viewScrollStorageKey(legacyVector.namespace);
+    backing.data.set(storageKey, JSON.stringify(legacyVector.envelope));
+
+    const store = createDocViewStateStore({
+      namespace: legacyVector.namespace,
+      storage: backing,
+      debounceMs: 0,
+      attachLifecycle: false,
+    });
+
+    // All valid legacy entries hydrate accurately through their refactored DocViewKinds.
+    expect(store.get({ m: 'local', path: '/Users/dev/project/src/index.ts' }, codeDocView)).toEqual({
+      kind: 'code',
+      scrollTop: 480.25,
+      scrollLeft: 16,
+      line: 42,
+      col: 7,
+    });
+    expect(store.get({ m: 'local', path: '/Users/dev/project/minimal.ts' }, codeDocView)).toEqual({
+      kind: 'code',
+      scrollTop: 120,
+      scrollLeft: 0,
+    });
+    expect(store.get({ m: 'ssh-gpu', path: '/srv/app/README.md' }, markdownDocView)).toEqual({
+      kind: 'markdown',
+      mode: 'split',
+      topLine: 18.375,
+      scrollTop: 512.5,
+      previewScrollTop: 740,
+    });
+    expect(store.get({ m: 'ssh-gpu', path: '/srv/app/notes with spaces/guide.md' }, markdownDocView)).toEqual({
+      kind: 'markdown',
+      mode: 'source',
+      topLine: 1,
+    });
+    expect(store.get({ m: 'local', path: '/Users/dev/papers/architecture.pdf' }, pdfDocView)).toEqual({
+      kind: 'pdf',
+      page: 11,
+      scaleValue: 'page-width',
+      scrollTopRatio: 0.625,
+      scrollLeftRatio: 0.05,
+    });
+    expect(store.get({ m: 'ssh-gpu', path: '/data/reports/2026-q1.pdf' }, pdfDocView)).toEqual({
+      kind: 'pdf',
+      page: 3,
+      scaleValue: '1.25',
+      scrollTopRatio: 0,
+      scrollLeftRatio: 0,
+    });
+    expect(store.get({ m: 'local', path: '/Users/dev/logs/server.log' }, previewDocView)).toEqual({
+      kind: 'preview',
+      scrollTop: 1920,
+      scrollLeft: 40,
+      ratio: 0.8125,
+    });
+
+    // Cross-kind lookups on valid entries return undefined.
+    expect(store.get({ m: 'local', path: '/Users/dev/papers/architecture.pdf' }, codeDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/Users/dev/logs/server.log' }, markdownDocView)).toBeUndefined();
+
+    // Every corrupt or tampered entry in the legacy vector is rejected safely.
+    expect(store.get({ m: 'local', path: '/tampered/code-with-viewstate.ts' }, codeDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/code-negative-scroll.ts' }, codeDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/code-zero-line.ts' }, codeDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/markdown-bad-mode.md' }, markdownDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/markdown-zero-line.md' }, markdownDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/pdf-xss-scale.pdf' }, pdfDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/pdf-huge-scale.pdf' }, pdfDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/pdf-bad-ratio.pdf' }, pdfDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/pdf-zero-page.pdf' }, pdfDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/preview-bad-ratio.txt' }, previewDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/unknown-kind.bin' }, previewDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/not-an-object.txt' }, previewDocView)).toBeUndefined();
+    expect(store.get({ m: 'local', path: '/tampered/missing-kind.txt' }, previewDocView)).toBeUndefined();
+
+    // Malformed top-level envelopes fail closed (empty store, never throwing).
+    for (const raw of legacyVector.malformedPayloads) {
+      const badBacking = memoryStorage();
+      badBacking.data.set(storageKey, raw);
+      const badStore = createDocViewStateStore({
+        namespace: legacyVector.namespace,
+        storage: badBacking,
+        debounceMs: 0,
+        attachLifecycle: false,
+      });
+      expect(badStore.tier2Size).toBe(0);
+    }
   });
 });

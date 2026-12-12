@@ -7,8 +7,10 @@
 //     monotonic anti-downgrade `lastSeq` and the latest verified manifest.
 import { createHash, randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readdir, rename, rm, utimes, type FileHandle } from 'node:fs/promises';
+import { chmod, lstat, open, readdir, rename, rm, utimes, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
+import { ensurePrivateDir } from '#shared/host/hostdirs.ts';
+import { readRegular } from '#shared/host/regular.ts';
 import { read as readUserFile, write as writeUserFile } from '#shared/host/userfile.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import {
@@ -105,48 +107,6 @@ export function verifyArtifactDigest(bytes: Uint8Array, expected: ExpectedDigest
   return { ok: true, sha256: gotSha256, integrity: gotIntegrity };
 }
 
-/** Opens a regular file without blocking on FIFOs/devices and reads up to max bytes; null if ENOENT. */
-async function readRegularFile(path: string, max: number): Promise<Buffer | null> {
-  let fh: FileHandle;
-  try {
-    fh = await open(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0));
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
-    throw e;
-  }
-  try {
-    const st = await fh.stat();
-    if (!st.isFile()) throw new Error(`${path}: not a regular file`);
-    if (st.size > max) throw new Error(`${path}: exceeds ${max} bytes`);
-    const parts: Buffer[] = [];
-    let total = 0;
-    for (;;) {
-      const chunk = Buffer.allocUnsafe(256 << 10);
-      const { bytesRead } = await fh.read(chunk, 0, chunk.length, null);
-      if (bytesRead === 0) break;
-      total += bytesRead;
-      if (total > max) throw new Error(`${path}: exceeds ${max} bytes`);
-      parts.push(chunk.subarray(0, bytesRead));
-    }
-    return Buffer.concat(parts, total);
-  } finally {
-    await fh.close().catch(() => {});
-  }
-}
-
-async function ensurePrivateDir(dir: string): Promise<void> {
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  if (process.platform === 'win32') return;
-  try {
-    const st = await lstat(dir);
-    if (st.isDirectory() && st.uid === process.getuid!() && (st.mode & 0o077) !== 0) {
-      await chmod(dir, st.mode & 0o700);
-    }
-  } catch {
-    // Non-fatal on filesystems without POSIX perms.
-  }
-}
-
 function emptyManifestCache(): ManifestCacheState {
   return { version: MANIFEST_VERSION, lastSeq: 0 };
 }
@@ -192,8 +152,8 @@ export class ArtifactStore {
 
     const dest = this.pathOf(namespace, filename);
     const dir = join(this.rootDir, namespace);
-    await ensurePrivateDir(this.rootDir);
-    await ensurePrivateDir(dir);
+    await ensurePrivateDir(this.rootDir, 'artifact directory');
+    await ensurePrivateDir(dir, 'artifact directory');
 
     const tmp = join(dir, `.tmp-${filename}-${randomBytes(6).toString('hex')}`);
     let fh: FileHandle | undefined;
@@ -226,7 +186,7 @@ export class ArtifactStore {
     const dest = this.pathOf(namespace, filename);
     let buf: Buffer | null;
     try {
-      buf = await readRegularFile(dest, MAX_ARTIFACT_BYTES);
+      buf = await readRegular(dest, MAX_ARTIFACT_BYTES);
     } catch (e) {
       this.logger?.(`artifacts: refusing ${namespace}/${filename}: ${(e as Error).message}`);
       await rm(dest, { force: true }).catch(() => {});

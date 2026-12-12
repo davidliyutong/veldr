@@ -623,10 +623,6 @@ export async function rememberModel(kind: string, model: string): Promise<void> 
 export const compactOptionsEnabled = (values: Values): boolean =>
   (values['chat.compactOptions']?.value ?? builtinDefaults['chat.compactOptions']) === true;
 
-/** Whether chats and the terminal preview draw the messages' minimap
- * (chat.minimap, on by default). */
-export const minimapEnabled = (values: Values): boolean => (values['chat.minimap']?.value ?? builtinDefaults['chat.minimap']) !== false;
-
 /** Whether machine m's chats may give an agent full access: its setting
  * chat.allowFullAccess (off by default). */
 export const fullAccessAllowed = (values: Values, m: string): boolean => valueFor(values, 'chat.allowFullAccess', m) === true;

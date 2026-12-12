@@ -204,14 +204,13 @@ const settle = () =>
   act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
+/** Waits for fn a tick at a time, each inside act: the formulas' renderer
+ * loads lazily, and its updates land where React expects them (vi.waitFor
+ * would leave gaps outside act between its tries). */
 async function until(fn: () => unknown) {
-  await vi.waitFor(
-    async () => {
-      await settle();
-      expect(fn()).toBeTruthy();
-    },
-    { timeout: 5000 },
-  );
+  const deadline = Date.now() + 5000;
+  while (!fn() && Date.now() < deadline) await settle();
+  expect(fn()).toBeTruthy();
 }
 /** The TeX a rendered formula was made of. */
 const texOf = (el: Element) => el.querySelector('annotation')?.textContent;

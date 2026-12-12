@@ -1,6 +1,7 @@
 // Public interfaces, internal shared types, constants and pure helpers for
 // Hub Cloud connectivity (`backend/kernel/hublink/cloud.ts`).
 import type { Logger } from '#shared/lib/log.ts';
+import { sleep } from '#shared/lib/wait.ts';
 import type { RtcSessionOptions, RtcTransport } from '#shared/proto/hublink-transports/rtc.ts';
 import type { RtcIceCandidate } from '#shared/proto/hublink-transports/rtcProto.ts';
 import type { Access, DeviceClass } from '../../access/index.ts';
@@ -239,19 +240,7 @@ export function directoryEndpoints(endpoints: OfferEndpoints): CloudEndpointCand
 }
 
 export function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted) return Promise.resolve(false);
-  return new Promise<boolean>((resolve) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve(false);
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort);
-      resolve(true);
-    }, ms);
-    (timer as { unref?: () => void }).unref?.();
-    signal.addEventListener('abort', onAbort, { once: true });
-  });
+  return sleep(ms, signal, { unref: true });
 }
 
 export function isSafeVerificationUrl(raw: string): boolean {

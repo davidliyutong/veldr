@@ -2,7 +2,7 @@
 // Tests for Section 11.1 Terminal Advanced Preview Roll-Down Curtain:
 // - 3 states (cli / split / fullscreen) preserving underlying terminal dimensions
 // - Local UI state persistence (localStorage only, never layout)
-// - Spring physics + magnetic edge snap + prefers-reduced-motion immediate snap
+// - Spring physics + magnetic edge snap + immediate snap when motion is reduced
 // - Split mode preserves keyboard focus in underlying terminal
 // - Fullscreen "Send to terminal" (bracketed paste, 250ms Enter delay, pre-paste
 //   AND pre-Enter terminal state rechecks): the chat composer with a source
@@ -59,6 +59,8 @@ import { useStore } from '../state/store';
 import { terms } from '../state/terms';
 import { extended } from './extended';
 import { FakeHub, settle } from './fakeTerms';
+import { withPlugins } from './fixtures';
+import { tooltipText } from './tooltipText';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -73,7 +75,11 @@ const sendButton = (host: HTMLElement) => host.querySelector<HTMLButtonElement>(
 const sendError = (host: HTMLElement) => host.querySelector<HTMLElement>('[data-send-bar="true"] .conv-banner.error');
 const sendErrorAction = (host: HTMLElement) => host.querySelector<HTMLButtonElement>('[data-send-bar="true"] [data-failure-action]')!;
 
+/** Reduced motion as the motion setting gives it (the root's data-motion),
+ * and the system's query to match. */
 function mockReducedMotion(reduced: boolean) {
+  if (reduced) document.documentElement.dataset.motion = 'reduced';
+  else delete document.documentElement.dataset.motion;
   Object.defineProperty(window, 'matchMedia', {
     configurable: true,
     writable: true,
@@ -106,6 +112,10 @@ const CODEX_RATE_LIMIT = [
   '',
   '  Press enter to confirm or esc to go back',
 ].join('\n');
+
+afterEach(() => {
+  delete document.documentElement.dataset.motion;
+});
 
 describe('Terminal Preview Curtain — state, spring, and sendToTerminal primitives', () => {
   let hub: FakeHub;
@@ -210,7 +220,7 @@ describe('Terminal Preview Curtain — state, spring, and sendToTerminal primiti
     }
   });
 
-  it('snaps magnetically at top/bottom edges and immediately when prefers-reduced-motion is set', () => {
+  it('snaps magnetically at top/bottom edges and immediately when motion is reduced', () => {
     expect(resolveSnapTarget(0.08, 0)).toEqual({ mode: CurtainMode.Cli, targetFraction: 0 });
     expect(resolveSnapTarget(0.9, 0)).toEqual({ mode: CurtainMode.Fullscreen, targetFraction: 1 });
     expect(resolveSnapTarget(0.45, 0)).toEqual({ mode: CurtainMode.Split, targetFraction: 0.45, splitRatio: 0.45 });
@@ -219,7 +229,7 @@ describe('Terminal Preview Curtain — state, spring, and sendToTerminal primiti
     expect(resolveSnapTarget(0.7, 2.0).mode).toBe(CurtainMode.Fullscreen);
     expect(resolveSnapTarget(0.4, -2.0).mode).toBe(CurtainMode.Cli);
 
-    // With prefers-reduced-motion: reduce, animateSpring jumps directly without rAF.
+    // With motion reduced, animateSpring jumps directly without rAF.
     mockReducedMotion(true);
     expect(prefersReducedMotion()).toBe(true);
     const rafSpy = vi.spyOn(window, 'requestAnimationFrame');
@@ -352,6 +362,7 @@ describe('Terminal Preview Curtain — state, spring, and sendToTerminal primiti
 });
 
 describe('TerminalPreviewCurtain component behavior', () => {
+  withPlugins([agentsPlugin]);
   let host: HTMLDivElement;
   let root: Root;
   let hub: FakeHub;
@@ -506,11 +517,24 @@ describe('TerminalPreviewCurtain component behavior', () => {
       setter.call(input, 'ship it');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await act(async () => {
-      sendBtn.click();
-      await new Promise((r) => setTimeout(r, 30));
-    });
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        sendBtn.click();
+        await vi.advanceTimersByTimeAsync(30);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
     expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
+  });
+
+  it('hides the curtain when the agents plugin is not registered (explicit usePluginOn)', async () => {
+    await act(async () => definePlugins([]));
+    await act(async () => {
+      root.render(createElement(TerminalPreviewCurtain, { m: 'm', terminal: 't1', focused: true, shown: true }));
+    });
+    expect(host.querySelector('.tp-layer')).toBeNull();
   });
 
   // The transcript's files open as the chat pane's do, from the terminal's
@@ -564,10 +588,10 @@ describe('TerminalPreviewCurtain component behavior', () => {
         await act(async () => {
           useTerminalPreviewState.getState().setMode('m', 't1', mode);
         });
-        await vi.waitFor(async () => {
+        for (let i = 0; i < 60 && host.querySelectorAll('.conv-agent a[data-file-path]').length !== 2; i++) {
           await act(settle);
-          expect(host.querySelectorAll('.conv-agent a[data-file-path]')).toHaveLength(2);
-        });
+        }
+        expect(host.querySelectorAll('.conv-agent a[data-file-path]')).toHaveLength(2);
         const [homeLink, relLink] = [...host.querySelectorAll<HTMLElement>('.conv-agent a[data-file-path]')];
         await act(async () => void homeLink.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
         expect(openSpy).toHaveBeenLastCalledWith('m', '/home/u/notes.md', { line: 12, col: 4, from: 't1' });
@@ -576,7 +600,7 @@ describe('TerminalPreviewCurtain component behavior', () => {
       }
     } finally {
       openSpy.mockRestore();
-      useStore.setState({ machines: before });
+      await act(async () => useStore.setState({ machines: before }));
     }
   });
 
@@ -622,11 +646,17 @@ describe('TerminalPreviewCurtain component behavior', () => {
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input(), v);
         input().dispatchEvent(new Event('input', { bubbles: true }));
       });
-    const send = () =>
-      act(async () => {
-        sendButton(host).click();
-        await new Promise((r) => setTimeout(r, 30));
-      });
+    const send = async () => {
+      vi.useFakeTimers();
+      try {
+        await act(async () => {
+          sendButton(host).click();
+          await vi.advanceTimersByTimeAsync(30);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    };
     const press = async (key: string) => {
       const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
       await act(async () => void input().dispatchEvent(ev));
@@ -714,34 +744,39 @@ describe('TerminalPreviewCurtain component behavior', () => {
     expect(sendInput(host).value).toBe('ship it');
 
     // An Enter that ends an IME composition sends nothing.
-    const ime = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
-    Object.defineProperty(ime, 'keyCode', { value: 229 });
-    await act(async () => void sendInput(host).dispatchEvent(ime));
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 30));
-    });
-    expect(sentChunks).toEqual([]);
+    vi.useFakeTimers();
+    try {
+      const ime = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      Object.defineProperty(ime, 'keyCode', { value: 229 });
+      await act(async () => void sendInput(host).dispatchEvent(ime));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30);
+      });
+      expect(sentChunks).toEqual([]);
 
-    // Away from the transcript's end, a message sent takes it back there.
-    const log = host.querySelector<HTMLElement>('[role="log"]')!;
-    let top = 0;
-    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 2000 });
-    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
-    Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
-    await act(async () => void log.dispatchEvent(new Event('scroll')));
-    expect(host.querySelector('.conv-jump')).not.toBeNull();
-    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
-    await act(async () => void sendInput(host).dispatchEvent(enter));
-    expect(enter.defaultPrevented).toBe(true);
-    expect(top).toBe(2000);
-    expect(host.querySelector('.conv-jump')).toBeNull();
-    // The field keeps the keyboard while the message goes (read-only, not disabled).
-    expect(sendInput(host).disabled).toBe(false);
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 30));
-    });
-    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
-    expect(sendInput(host).value).toBe('');
+      // Away from the transcript's end, a message sent takes it back there.
+      const log = host.querySelector<HTMLElement>('[role="log"]')!;
+      let top = 0;
+      Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => 2000 });
+      Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 500 });
+      Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v: number) => (top = v) });
+      await act(async () => void log.dispatchEvent(new Event('scroll')));
+      expect(host.querySelector('.conv-jump')).not.toBeNull();
+      const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+      await act(async () => void sendInput(host).dispatchEvent(enter));
+      expect(enter.defaultPrevented).toBe(true);
+      expect(top).toBe(2000);
+      expect(host.querySelector('.conv-jump')).toBeNull();
+      // The field keeps the keyboard while the message goes (read-only, not disabled).
+      expect(sendInput(host).disabled).toBe(false);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30);
+      });
+      expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}ship it${BRACKETED_PASTE_END}`, '\r']);
+      expect(sendInput(host).value).toBe('');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // What the agent holds in its own queue (a message sent while it works,
@@ -861,67 +896,74 @@ describe('TerminalPreviewCurtain component behavior', () => {
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(sendInput(host), v);
         sendInput(host).dispatchEvent(new Event('input', { bubbles: true }));
       });
-    const wait = (ms: number) => act(async () => void (await new Promise((r) => setTimeout(r, ms))));
+    vi.useFakeTimers();
+    try {
+      const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
 
-    // Nothing of a chat's turn: the field sends, as when the agent is idle.
-    await setValue('and the docs');
-    expect(bar.querySelector('.conv-stop')).toBeNull();
-    expect(bar.querySelector('.conv-steer')).toBeNull();
-    expect(bar.querySelector('.conv-queued')).toBeNull();
-    expect(sendButton(host).getAttribute('aria-label')).toBe(t('conversation.send'));
-    expect(sendButton(host).disabled).toBe(false);
-    await act(async () => void sendButton(host).click());
-    // The paste is in the terminal at once; Enter follows its delay.
-    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}and the docs${BRACKETED_PASTE_END}`]);
-    await wait(30);
-    expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}and the docs${BRACKETED_PASTE_END}`, '\r']);
-    expect(sendInput(host).value).toBe('');
-    expect(bar.querySelector('.conv-queued')).toBeNull();
-    // The agent going idle sends nothing again.
-    hub.event('m', 'agent', 't1', {
-      agent: 'opencode',
-      agent_status: 'idle',
-      agent_session: 'ses_live1234',
-      agent_session_source: 'start',
-    });
-    await wait(30);
-    expect(sentChunks).toHaveLength(2);
+      // Nothing of a chat's turn: the field sends, as when the agent is idle.
+      await setValue('and the docs');
+      expect(bar.querySelector('.conv-stop')).toBeNull();
+      expect(bar.querySelector('.conv-steer')).toBeNull();
+      expect(bar.querySelector('.conv-queued')).toBeNull();
+      expect(sendButton(host).getAttribute('aria-label')).toBe(t('conversation.send'));
+      expect(sendButton(host).hasAttribute('aria-disabled')).toBe(false);
+      await act(async () => void sendButton(host).click());
+      // The paste is in the terminal at once; Enter follows its delay.
+      expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}and the docs${BRACKETED_PASTE_END}`]);
+      await wait(30);
+      expect(sentChunks).toEqual([`${BRACKETED_PASTE_START}and the docs${BRACKETED_PASTE_END}`, '\r']);
+      expect(sendInput(host).value).toBe('');
+      expect(bar.querySelector('.conv-queued')).toBeNull();
+      // The agent going idle sends nothing again.
+      await act(async () => {
+        hub.event('m', 'agent', 't1', {
+          agent: 'opencode',
+          agent_status: 'idle',
+          agent_session: 'ses_live1234',
+          agent_session_source: 'start',
+        });
+      });
+      await wait(30);
+      expect(sentChunks).toHaveLength(2);
 
-    // A pane that would drop the bytes (not attached) refuses them: the
-    // draft stays, said in the preview's words.
-    unreg?.();
-    unreg = registerPane('m', 't1', {
-      focus: () => {},
-      type: (t) => sentChunks.push(t),
-      paste: (t) => sentChunks.push(t),
-      send: (b) => sentChunks.push(dec.decode(b)),
-      canSend: () => false,
-      openFind: () => {},
-      screenText: () => '',
-    });
-    await setValue('one more');
-    await act(async () => void sendButton(host).click());
-    await wait(30);
-    expect(sentChunks).toHaveLength(2);
-    expect(sendError(host)?.textContent).toContain(t('agents.preview.sendFailed'));
-    expect(sendInput(host).value).toBe('one more');
+      // A pane that would drop the bytes (not attached) refuses them: the
+      // draft stays, said in the preview's words.
+      unreg?.();
+      unreg = registerPane('m', 't1', {
+        focus: () => {},
+        type: (t) => sentChunks.push(t),
+        paste: (t) => sentChunks.push(t),
+        send: (b) => sentChunks.push(dec.decode(b)),
+        canSend: () => false,
+        openFind: () => {},
+        screenText: () => '',
+      });
+      await setValue('one more');
+      await act(async () => void sendButton(host).click());
+      await wait(30);
+      expect(sentChunks).toHaveLength(2);
+      expect(sendError(host)?.textContent).toContain(t('agents.preview.sendFailed'));
+      expect(sendInput(host).value).toBe('one more');
 
-    // A write that throws is said the same way, the draft kept.
-    unreg();
-    unreg = registerPane('m', 't1', {
-      focus: () => {},
-      type: () => {},
-      paste: () => {},
-      send: () => {
-        throw new Error('closed');
-      },
-      openFind: () => {},
-      screenText: () => '',
-    });
-    await act(async () => void sendButton(host).click());
-    await wait(30);
-    expect(sendError(host)?.textContent).toContain(t('agents.preview.sendFailed'));
-    expect(sendInput(host).value).toBe('one more');
+      // A write that throws is said the same way, the draft kept.
+      unreg();
+      unreg = registerPane('m', 't1', {
+        focus: () => {},
+        type: () => {},
+        paste: () => {},
+        send: () => {
+          throw new Error('closed');
+        },
+        openFind: () => {},
+        screenText: () => '',
+      });
+      await act(async () => void sendButton(host).click());
+      await wait(30);
+      expect(sendError(host)?.textContent).toContain(t('agents.preview.sendFailed'));
+      expect(sendInput(host).value).toBe('one more');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // The pull pill and the curtain's bottom handle ride the curtain's edge:
@@ -1276,8 +1318,13 @@ describe('TerminalPreviewCurtain component behavior', () => {
       await click(rows()[0]);
       expect(host.querySelector('.tp-picker-failure')?.textContent).toBe('The agent in this terminal has exited.');
       await act(async () => useStore.setState({ viewOnly: true }));
-      expect(rows().every((r) => r.disabled)).toBe(true);
-      expect((host.querySelector('[data-choice="none"]') as HTMLButtonElement).disabled).toBe(true);
+      // They stay out of the Tab order (typing goes on to the terminal) and
+      // say why they cannot act: aria-disabled, a press choosing nothing.
+      expect(rows().every((r) => r.getAttribute('aria-disabled') === 'true' && r.tabIndex === -1)).toBe(true);
+      expect(host.querySelector('[data-choice="none"]')!.getAttribute('aria-disabled')).toBe('true');
+      const sent = calls.length;
+      await click(rows()[0]);
+      expect(calls).toHaveLength(sent);
     });
 
     it('marks the pane header button while the session is to be chosen', async () => {
@@ -1285,11 +1332,12 @@ describe('TerminalPreviewCurtain component behavior', () => {
       const header = document.createElement('div');
       document.body.append(header);
       const headerRoot = createRoot(header);
-      const PreviewToggle = agentsPlugin.headerActions![0];
+      const headerAction = agentsPlugin.headerActions![0];
+      const PreviewToggle = typeof headerAction === 'function' ? headerAction : headerAction.component;
       await act(async () => headerRoot.render(createElement(PreviewToggle, { m: 'm', terminal: 't1' } as never)));
-      const btn = header.querySelector<HTMLButtonElement>('.agents-preview-toggle')!;
+      const btn = header.querySelector<HTMLButtonElement>('[data-agents-preview]')!;
       expect(btn.dataset.needsChoice).toBe('true');
-      expect(btn.title).toBe('Choose which Codex session this terminal runs');
+      expect(tooltipText(btn)).toBe('Choose which Codex session this terminal runs');
       await agentEvent({ agent_session: S2, agent_session_source: 'fd' });
       expect(btn.dataset.needsChoice).toBeUndefined();
       await act(async () => headerRoot.unmount());
@@ -1403,22 +1451,26 @@ describe('TerminalPreviewCurtain component behavior', () => {
     expect(urls[1]).toContain('~5&wait=5000');
 
     // Transition to done -> aborts wait=5000 long-poll, runs one wait=0 catch-up, renders final text, and suspends!
-    await act(async () => {
-      hub.event('m', 'agent', 't1', {
-        agent: 'opencode',
-        agent_status: 'done',
-        agent_session: 'ses_live1234',
-        agent_session_source: 'start',
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame'] });
+    try {
+      await act(async () => {
+        hub.event('m', 'agent', 't1', {
+          agent: 'opencode',
+          agent_status: 'done',
+          agent_session: 'ses_live1234',
+          agent_session_source: 'start',
+        });
+        await vi.advanceTimersByTimeAsync(0);
       });
-      await settle();
-    });
-    for (let i = 0; i < 4; i++) await act(settle);
-    expect(urls).toHaveLength(3);
-    expect(urls[2]).not.toContain('wait=');
-    await vi.waitFor(async () => {
-      await act(async () => void (await new Promise((r) => requestAnimationFrame(r))));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(urls).toHaveLength(3);
+      expect(urls[2]).not.toContain('wait=');
       expect(host.textContent).toContain('Final answer');
-    });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // Switch Agent Preview Layout (agents.preview.cycle; Cmd+Shift+V in the
@@ -1429,7 +1481,6 @@ describe('TerminalPreviewCurtain component behavior', () => {
     const savedKeys = useKeys.getState();
     afterEach(() => {
       useKeys.setState(savedKeys);
-      definePlugins([]);
     });
 
     it('steps through the forms, the keyboard going with them', async () => {
@@ -1705,6 +1756,101 @@ describe('createTranscriptSource polling, backoff, terminal error stop, and disp
     } finally {
       unsub();
       src.dispose();
+    }
+  });
+
+  it('re-initializes from ~0~b when a live poll observes a new transcript file id', async () => {
+    vi.useFakeTimers();
+    const urls: string[] = [];
+    let switched = false;
+    const fetchTail = vi.fn((url: string, signal: AbortSignal) => {
+      urls.push(url);
+      if (url.includes('~0~b')) {
+        if (!switched) {
+          return Promise.resolve({
+            tails: [
+              {
+                kind: 'agy',
+                session: S1,
+                file: 'compact-id',
+                first: 0,
+                next: 50,
+                more: false,
+                events: [
+                  {
+                    seq: 0,
+                    t: 'update',
+                    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Compact reply' } },
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        return Promise.resolve({
+          tails: [
+            {
+              kind: 'agy',
+              session: S1,
+              file: 'full-id',
+              first: 0,
+              next: 120,
+              more: false,
+              events: [
+                {
+                  seq: 0,
+                  t: 'update',
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Full reply from start' } },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (!switched) {
+        switched = true;
+        // File identity changed (compact -> full): backend returns mid-file slice at old cursor 50.
+        return Promise.resolve({
+          tails: [
+            {
+              kind: 'agy',
+              session: S1,
+              file: 'full-id',
+              first: 60,
+              next: 120,
+              more: false,
+              events: [
+                {
+                  seq: 60,
+                  t: 'update',
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Mid-file slice' } },
+                },
+              ],
+            },
+          ],
+        });
+      }
+      return new Promise<never>((_res, rej) => {
+        signal.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')), { once: true });
+      });
+    });
+
+    const received: Array<{ t: string; update?: { content?: { text?: string } } }> = [];
+    const src = createTranscriptSource('m', 'agy', S1, { fetchTail, waitMs: 10_000, active: false });
+    const unsub = src.subscribe((ev) => received.push(ev as { t: string; update?: { content?: { text?: string } } }));
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(urls).toHaveLength(1);
+      src.wake();
+      await vi.advanceTimersByTimeAsync(0);
+      // Wake hits old cursor 50 -> sees full-id -> resets & immediately re-fetches ~0~b for full-id!
+      expect(urls.map((u) => u.split('?s=')[1])).toEqual([`agy~${S1}~0~b`, `agy~${S1}~50`, `agy~${S1}~0~b`]);
+      const texts = received.map((e) => (e.t === 'reset' ? 'RESET' : e.update?.content?.text));
+      expect(texts).toEqual(['Compact reply', 'RESET', 'Full reply from start']);
+    } finally {
+      unsub();
+      src.dispose();
+      vi.useRealTimers();
     }
   });
 });

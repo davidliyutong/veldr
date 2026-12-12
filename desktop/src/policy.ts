@@ -56,7 +56,7 @@ export interface PermissionDetails {
 }
 
 // Clipboard reads match what the browser UI grants VS Code panes' frames
-// (allow="clipboard-read" in web/src/components/CodeLayer.tsx), where a browser
+// (allow="clipboard-read" in web/src/plugins/vscode/CodeLayer.tsx), where a browser
 // asks once; the desktop app has no prompt, so it grants them to the hub.
 // fileSystem is the File System Access API: VS Code's Download… saves
 // folders and files over 32 MB into a folder the user picks in the native
@@ -223,6 +223,10 @@ export function browserViewPreferences(partition: string): WebPreferences {
     webviewTag: false,
     plugins: false,
     experimentalFeatures: false,
+    // Keep hot unfrozen background tabs (capped at MAX_UNFROZEN_HIDDEN = 3 and
+    // frozen via CDP after FREEZE_AFTER_MS) unthrottled so repeated tab switches
+    // do not stall renderer commits behind a blank frame.
+    backgroundThrottling: false,
     partition,
   };
 }

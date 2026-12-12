@@ -21,7 +21,7 @@ import { COLUMNS, FEATURE, HOSTNAME, PROCESS_ID, Store, dbPath, openDB, scanMeta
 import { historyProtocol } from './protocol.ts';
 import { FakeCore, finished, live } from './testdata/fakecore.ts';
 
-const FAST: Partial<Timing> = { firstByteMs: 100, attachMs: 2000, lockWaitMs: 50 };
+const FAST: Partial<Timing> = { firstByteMs: 25, attachMs: 2000, lockWaitMs: 50 };
 const params = { lines: 2000, maxTerminals: 32, maxTotalBytes: 64 << 20, days: 7 };
 const DAY = 24 * 3600 * 1000;
 const GRACE = 2 * 60_000;
@@ -346,7 +346,7 @@ describe('capture', () => {
   };
   for (const [name, fail] of Object.entries(failures))
     test(`a terminal that fails (${name}) keeps its generations byte for byte`, async () => {
-      const e = await setup({ timing: { attachMs: 300 } });
+      const e = await setup({ timing: { attachMs: 50, firstByteMs: 20 } });
       const { f } = e;
       f.set(live('t1', 7));
       f.setText('t1', 'a');
@@ -407,10 +407,11 @@ describe('capture', () => {
     const oldAt = metaOf(e, 't1')!.at;
     f.set(live('t1', 200));
     f.setText('t1', 'new shell');
-    f.setPaint('t1', () => null);
+    f.regrid.set('t1', { cut: 0, times: 100, grid: [70, 20] });
     expect((await capture(e)).failed).toBe(1);
     expect(metaOf(e, 't1', true)).toMatchObject({ pid: 100, at: oldAt });
     expect(metaOf(e, 't1')).toBeNull();
+    f.regrid.delete('t1');
     f.setPaint('t1', painter(50, 10, 'new shell'));
     for (let i = 0; i < 2; i++) {
       f.setText('t1', `new shell ${i}`);
@@ -703,7 +704,7 @@ describe('capture', () => {
     await capture(e);
     expect(f.attaches.slice(n).map((a) => a.terminal)).toEqual(['t2', 't3', 't1']);
 
-    e = await setup({ timing: { captureMs: 250 } });
+    e = await setup({ timing: { captureMs: 60, firstByteMs: 40 } });
     f = e.f;
     f.set(live('t1', 1), live('t2', 2), live('t3', 3));
     plain(f, 't1', 't2', 't3');
@@ -937,7 +938,7 @@ describe('writers and the lease', () => {
     f.setText('t1', 'a');
     f.setPaint('t1', painter(10, 10, 'a'));
     await capture(e);
-    const gone = spawnSync('true').pid!;
+    const gone = 99_999_999;
     const later = Date.now() + 3600_000;
     hold(e, 'other', HOSTNAME, gone, later);
     expect((await capture(e)).busy).toBeFalsy();
@@ -985,7 +986,7 @@ describe('writers and the lease', () => {
     expect(err.message).not.toContain(e.r.dirs.run);
   });
 
-  test('a writer that holds the lease a moment (a prune) does not make a capture busy: it waits', async () => {
+  extended('a writer that holds the lease a moment (a prune) does not make a capture busy: it waits', async () => {
     const e = await setup({ timing: { lockWaitMs: 2000 } });
     const { f } = e;
     f.set(live('t1', 1));
@@ -1125,7 +1126,7 @@ describe('list, read, clear and adopt', () => {
     await capture(e);
     f.set(live('t3', 401), live('t4', 501));
     f.setText('t4', 't4 again');
-    f.setPaint('t4', () => null);
+    f.regrid.set('t4', { cut: 0, times: 100, grid: [70, 20] });
     await capture(e);
     const t4 = metaOf(e, 't4', true)!;
     expect(metaOf(e, 't4')).toBeNull();
@@ -1370,7 +1371,7 @@ describe('restore_screen', () => {
     for (const [text, want] of Object.entries(cases)) expect([text, parseRestoreScreen(Buffer.from(text, 'latin1'))]).toEqual([text, want]);
   });
 
-  test("the user's file: ~/.config or XDG_CONFIG_HOME, a regular file within its bound, a FIFO refused without waiting; list reports it", async () => {
+  test("the user's file: ~/.config or XDG_CONFIG_HOME, a regular file within its bound; list reports it", async () => {
     const e = await setup();
     const home = join(e.r.home, 'u');
     mkdirSync(home);
@@ -1389,13 +1390,21 @@ describe('restore_screen', () => {
     expect(await restoreScreen(home, { XDG_CONFIG_HOME: xdgDir })).toBe(true);
     write(xdgDir, 'restore_screen = true\n' + '#\n'.repeat(MAX_CONFIG));
     expect(await restoreScreen(home, { XDG_CONFIG_HOME: xdgDir })).toBe(false);
+    write(join(e.r.home, '.config'), 'restore_screen = true\n');
+    expect((await list(e)).restoreScreen).toBe(true);
+  });
+
+  extended('restoreScreen refuses a FIFO config file without waiting', async () => {
+    if (process.platform === 'win32') return;
+    const e = await setup();
+    const home = join(e.r.home, 'u');
+    const xdgDir = join(e.r.home, 'x');
+    mkdirSync(home);
+    mkdirSync(join(xdgDir, 'herdr-core'), { recursive: true });
     const fifo = join(xdgDir, 'herdr-core', 'config.toml');
-    rmSync(fifo);
     expect(spawnSync('mkfifo', ['-m', '600', fifo]).status).toBe(0);
     const start = Date.now();
     expect(await restoreScreen(home, { XDG_CONFIG_HOME: xdgDir })).toBe(false);
     expect(Date.now() - start).toBeLessThan(2000);
-    write(join(e.r.home, '.config'), 'restore_screen = true\n');
-    expect((await list(e)).restoreScreen).toBe(true);
   });
 });

@@ -112,4 +112,41 @@ describe('Caller', () => {
     access.deleteGrant('alice', 'gpu');
     expect(told).toBe(4);
   });
+
+  test('allMachinesLevel requires hub-wide, machine:*, or plugin access', () => {
+    const access = new Access([
+      { subject: 'scoped', tag: 'plugin:ai', level: 'operate' },
+      { subject: 'scoped', tag: 'machine:a', level: 'operate' },
+      { subject: 'viewerAll', tag: 'machine:*', level: 'view' },
+      { subject: 'allMachines', tag: 'machine:*', level: 'operate' },
+      { subject: 'gitWide', tag: 'plugin:git', level: 'operate' },
+      { subject: 'globalOp', tag: '*', level: 'operate' },
+    ]);
+    // Custom tags on a literal machine id "*" never elevate allMachinesLevel.
+    access.setResourceTags('machine', '*', ['special']);
+    access.setGrant({ subject: 'scoped', tag: 'special', level: 'operate' });
+
+    const scoped = new Caller(access, { user: 'scoped' }, 'remote', 'desktop');
+    expect(scoped.machineLevel('a', 'git', 'git')).toBe('operate');
+    expect(scoped.allMachinesLevel('git', 'git')).toBeUndefined();
+
+    const viewerAll = new Caller(access, { user: 'viewerAll' }, 'remote', 'desktop');
+    expect(viewerAll.allMachinesLevel('git', 'git')).toBeUndefined();
+    expect(viewerAll.allMachinesLevel('terminal')).toBe('view');
+
+    const allMachines = new Caller(access, { user: 'allMachines' }, 'remote', 'desktop');
+    expect(allMachines.allMachinesLevel('git', 'git')).toBe('operate');
+
+    const gitWide = new Caller(access, { user: 'gitWide' }, 'remote', 'desktop');
+    expect(gitWide.allMachinesLevel('git', 'git')).toBe('operate');
+    expect(gitWide.allMachinesLevel('terminal')).toBeUndefined();
+
+    const globalOp = new Caller(access, { user: 'globalOp' }, 'remote', 'desktop');
+    expect(globalOp.allMachinesLevel('git', 'git')).toBe('operate');
+
+    const mobile = new Caller(access, { user: 'globalOp' }, 'remote', 'mobile');
+    expect(mobile.allMachinesLevel('git', 'git')).toBeUndefined();
+
+    expect(new Caller(access, {}, 'desktop', 'desktop').allMachinesLevel('git', 'git')).toBe('admin');
+  });
 });

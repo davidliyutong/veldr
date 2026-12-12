@@ -13,15 +13,8 @@ import {
   type MarkdownScrollSync,
 } from '../../../markdown/scrollSync';
 import type { CodeEditor } from '../../monaco';
-import {
-  defaultMdMode,
-  keepMarkdownState,
-  keptMarkdownState,
-  nowMs,
-  type EditorInstance,
-  type MarkdownMode,
-  type PendingMdSync,
-} from './model';
+import { defaultMdMode, keepMarkdownState, keptMarkdownState, nowMs, type EditorInstance, type PendingMdSync } from './model';
+import type { MarkdownMode } from './viewState';
 
 export interface UseMarkdownStateOptions {
   m: string;

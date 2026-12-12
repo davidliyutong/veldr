@@ -10,11 +10,12 @@
 // not the node), and a file is opened to be read without blocking on a
 // FIFO (O_NONBLOCK) and read only when it is a regular file.
 import { randomBytes } from 'node:crypto';
-import { constants, type Stats } from 'node:fs';
+import type { Stats } from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
 import { PassThrough, type Readable } from 'node:stream';
 import { ZipFile } from 'yazl';
+import { NotRegular, READ_FLAGS, openRegular as openRegularStat } from '#shared/host/regular.ts';
 import { write } from '#shared/lib/streamio.ts';
 import { ChunkReader, ChunkWriter, MAX_INLINE, writeLine, type Header, type Reply, type Stat } from '#shared/proto/agentproto/index.ts';
 import { notePending, UPLOAD_TEMP_PREFIX } from './pending.ts';
@@ -29,7 +30,7 @@ const MAX_LIST = 20000;
 const MAX_ARCHIVE_PATHS = 1000;
 /** How a file to read is opened: never blocking on a FIFO, never a
  * terminal's controlling one. */
-export const READ_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOCTTY;
+export { READ_FLAGS };
 
 /** The file system calls of these ops (tests replace them). */
 export interface FsCalls {
@@ -69,18 +70,18 @@ const fail = (e: unknown): Reply => ({ ok: false, error: message(e) });
 /** Opens a regular file to read it: a FIFO, a device or a socket at the
  * path is refused (the open itself does not wait for a FIFO's writer). */
 export async function openRegular(path: string): Promise<{ fh: fsp.FileHandle; fi: Stats }> {
-  const fh = await fsp.open(path, READ_FLAGS);
   try {
-    const fi = await fh.stat();
-    if (fi.isDirectory()) {
-      const err = new Error(`${path} is a directory`) as NodeJS.ErrnoException;
-      err.code = 'EISDIR';
-      throw err;
-    }
-    if (!fi.isFile()) throw new Error(`${path} is not a regular file`);
-    return { fh, fi };
+    const { fh, stat } = await openRegularStat(path);
+    return { fh, fi: stat };
   } catch (e) {
-    await fh.close();
+    if (e instanceof NotRegular) {
+      if (e.isDir) {
+        const err = new Error(`${path} is a directory`) as NodeJS.ErrnoException;
+        err.code = 'EISDIR';
+        throw err;
+      }
+      throw new Error(`${path} is not a regular file`);
+    }
     throw e;
   }
 }

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Reader } from '#shared/lib/streamio.ts';
 import { MAX_INLINE, Op, readLine, writeLine } from '#shared/proto/agentproto/index.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { TermEnvStore, TERM_ENV_SOCK, type TermEnvReply } from './termenv.ts';
 import { rig, until, type Rig } from './testing.ts';
 
@@ -70,7 +71,7 @@ describe('ephemeral terminal environment staging', () => {
     expect(gotBig).toEqual({ ok: true, env: { BIG_SECRET: bigVal }, line: 'echo ok' });
   });
 
-  test('refuses connections from another uid without consuming staged secrets and expires stale tokens', async () => {
+  test('refuses connections from another uid without consuming staged secrets', async () => {
     let uid = (process.getuid?.() ?? 0) + 1;
     r = await rig({ peerCred: () => ({ pid: process.pid, uid }) });
     const sock = join(r.dirs.run, TERM_ENV_SOCK);
@@ -85,7 +86,9 @@ describe('ephemeral terminal environment staging', () => {
     await expect(takeFromSock(sock, token)).rejects.toThrow();
     uid = process.getuid?.() ?? 0;
     expect(await takeFromSock(sock, token)).toEqual({ ok: true, env: { SECRET_KEY: 'keep-safe' } });
+  });
 
+  extended('expires stale staged tokens after ttlMs', async () => {
     // Short TTL store expires and wipes values.
     const store = new TermEnvStore({ ttlMs: 15, maxEntries: 2 });
     store.markReady();
@@ -94,7 +97,7 @@ describe('ephemeral terminal environment staging', () => {
     expect(store.take(s1.token)).toBeNull();
   });
 
-  test('term-env execve replaces process in place (same PID), honors config.toml shell, and fails closed on replay', async () => {
+  extended('term-env execve replaces process in place (same PID), honors config.toml shell, and fails closed on replay', async () => {
     r = await rig();
     await until(() => existsSync(join(r!.dirs.run, TERM_ENV_SOCK)), 'env.sock');
     const hcSock = join(r.dirs.run, 'hc.sock');

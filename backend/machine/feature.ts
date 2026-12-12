@@ -43,6 +43,10 @@ export interface MachineEnv {
   readonly host: string;
   /** This host's private run directory of the instance, 0700. */
   readonly run: string;
+  /** This build's compiled executable when running compiled; undefined when
+   * running from sources. Features that install stable commands in
+   * `<base>/bin` link them to this path. */
+  readonly exe?: string;
   readonly logger: Logger;
   /** p with "~" resolved and made absolute relative to the home directory;
    * throws Fail bad_params for an empty path. */

@@ -73,9 +73,11 @@ describe('ssh sign-in prompt', () => {
     expect(q('.ssh-prompt-text')?.textContent).toBe("u@gpu's password:");
     const field = q<HTMLInputElement>('.ssh-prompt input[type="password"]')!;
     const box = q<HTMLInputElement>('[data-row="remember"] input')!;
-    // Off by default; nothing is sent while the field is empty.
+    // Off by default; nothing is sent while the field is empty, and Connect
+    // says so; the keyboard is in the field.
     expect([box.checked, box.disabled]).toEqual([false, false]);
-    expect(q<HTMLButtonElement>('.ssh-prompt button[type="submit"]')!.disabled).toBe(true);
+    expect(q<HTMLButtonElement>('.ssh-prompt button[type="submit"]')!.getAttribute('aria-disabled')).toBe('true');
+    expect(document.activeElement).toBe(field);
     await type(field, 'hunter2');
     await click(box);
     await click(q('.ssh-prompt button[type="submit"]')!);
@@ -129,8 +131,12 @@ describe('ssh sign-in prompt', () => {
     expect(q('.ssh-prompt')?.getAttribute('aria-label')).toBe(t('auth.title.hostkey', { machine: 'gpu-box' }));
     expect(q('[data-row="hostkey"]')?.textContent).toContain('gpu (10.0.0.1)');
     expect(q('[data-fingerprint]')?.textContent).toBe(FP);
-    // No field: nothing typed can answer it.
+    // No field: nothing typed can answer it. The keyboard is on Cancel, the
+    // last but one, Trust after it: Enter alone never trusts a key.
     expect(q('.ssh-prompt input')).toBeNull();
+    expect(document.activeElement).toBe(q('[data-action="cancel"]'));
+    const order = [...document.querySelectorAll<HTMLButtonElement>('.ssh-prompt .dialog-actions button')].map((b) => b.dataset.action);
+    expect(order).toEqual(['terminal', 'cancel', 'trust']);
     await click(q('[data-action="trust"]')!);
     await flush();
     expect(api.loginStep).toHaveBeenLastCalledWith('gpu', { login: 'L1', accept_host_key: FP });
@@ -178,6 +184,7 @@ describe('ssh sign-in prompt', () => {
     await flush();
     expect(q('.ssh-prompt-failed')?.textContent).toBe(t('auth.failed.denied'));
     expect(onClose).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(q('[data-action="again"]'));
     await click(q('[data-action="again"]')!);
     await flush();
     expect(api.loginStep).toHaveBeenCalledTimes(3);
@@ -220,8 +227,10 @@ describe('saved sign-in in a machine’s settings', () => {
     ...over,
   });
   const render = async (m: MachineState, viewOnly = false) => {
-    useSettings.setState({ loaded: true, defs: [], sections: [], values: {}, machineValues: {}, problems: [], file: '' } as never);
-    await act(async () => root.render(createElement(MachineSettingsOverview, { m, viewOnly, onReplaced: () => {} })));
+    await act(async () => {
+      useSettings.setState({ loaded: true, defs: [], sections: [], values: {}, machineValues: {}, problems: [], file: '' } as never);
+      root.render(createElement(MachineSettingsOverview, { m, viewOnly, onReplaced: () => {} }));
+    });
     await flush();
   };
   const row = () => host.querySelector<HTMLElement>('.setting[data-row="ssh-secret"]');

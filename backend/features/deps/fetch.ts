@@ -6,11 +6,20 @@
 //   - Private / link-local / loopback / cloud-metadata SSRF guard (literal + DNS)
 //   - Bounded response bodies (MAX_MANIFEST_BYTES / MAX_SIG_BYTES / MAX_SDK_TARBALL)
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
 import { gunzipSync } from 'node:zlib';
 import { Fail } from '#kernel/fail.ts';
 import { MAX_MANIFEST_BYTES, MAX_SIG_BYTES, isValidSemver, type ManifestChannel } from '#shared/artifacts/manifest.ts';
 import { sha256Hex, sha512Sri } from '#shared/artifacts/store.ts';
+import {
+  isLoopbackIp,
+  isNonPublicHost,
+  isPrivateOrReservedIp as isSharedPrivateOrReservedIp,
+  isPrivateOrReservedIpv4,
+  isPrivateOrReservedIpv6,
+  parseIpv4,
+  parseIpv6,
+  unwrapIpLiteral,
+} from '#shared/lib/ip.ts';
 import { downloadURLRefusal, shownURL } from '#shared/lib/urls.ts';
 import { CLAUDE_SDK, MAX_SDK_TARBALL, MAX_SDK_UNPACKED, NPM_REGISTRY, tarballURL } from '#features/chat/claudesdk.ts';
 
@@ -36,96 +45,28 @@ export function manifestSignatureUrl(manifestUrl: string): string {
   return `${manifestUrl}.sig`;
 }
 
-function stripBrackets(host: string): string {
-  return host.replace(/^\[|\]$/g, '').toLowerCase();
-}
-
 /** Whether host is an explicit loopback address or localhost name. */
 export function isLoopbackHost(host: string): boolean {
-  const h = stripBrackets(host);
-  if (h === 'localhost' || h === '::1') return true;
-  if (isIP(h) === 4) {
-    const first = Number(h.split('.')[0]);
-    return first === 127;
-  }
-  const mapped = parseMappedIpv4(h);
-  if (mapped) return mapped[0] === 127;
-  return false;
-}
-
-function isPrivateOrReservedIpv4(octets: readonly [number, number, number, number]): boolean {
-  const [a, b, c] = octets;
-  if (a === 0) return true; // 0.0.0.0/8 ("this network")
-  if (a === 10) return true; // 10.0.0.0/8 RFC 1918
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-  if (a === 127) return true; // 127.0.0.0/8 loopback
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC 1918
-  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC 1918
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmarking
-  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
-  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
-  if (a >= 224) return true; // multicast & reserved (224.0.0.0/4, 240.0.0.0/4)
-  return false;
-}
-
-/** Parses an IPv4-mapped IPv6 address (either dotted `::ffff:a.b.c.d` or normalized hex `::ffff:XXXX:YYYY`). */
-function parseMappedIpv4(ipv6: string): [number, number, number, number] | null {
-  const dotted = /^::ffff:(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(ipv6);
-  if (dotted) {
-    const octets = [Number(dotted[1]), Number(dotted[2]), Number(dotted[3]), Number(dotted[4])] as [number, number, number, number];
-    return octets.every((n) => n >= 0 && n <= 255) ? octets : null;
-  }
-  const hex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(ipv6);
-  if (hex) {
-    const hi = parseInt(hex[1]!, 16);
-    const lo = parseInt(hex[2]!, 16);
-    return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
-  }
-  return null;
+  const raw = host.trim().toLowerCase();
+  if (!raw || raw.includes('..')) return false;
+  if (isLoopbackIp(raw)) return true;
+  if (raw.startsWith('[') || raw.includes(':')) return false;
+  return raw.replace(/\.+$/, '') === 'localhost';
 }
 
 /** Whether ip (v4 or v6) is non-global / private / loopback / link-local / multicast / reserved. */
 export function isPrivateOrReservedIp(rawIp: string): boolean {
-  const h = stripBrackets(rawIp);
-  const v = isIP(h);
-  if (v === 4) {
-    const parts = h.split('.').map(Number) as [number, number, number, number];
-    return isPrivateOrReservedIpv4(parts);
-  }
-  if (v === 6) {
-    if (h === '::' || h === '::1') return true;
-    const mapped = parseMappedIpv4(h);
-    if (mapped) return isPrivateOrReservedIpv4(mapped);
-    const firstPart = h.split(':')[0] || '0';
-    const first = parseInt(firstPart, 16);
-    if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-    if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-    if (h.startsWith('2001:db8:') || h.startsWith('2001:0db8:')) return true; // documentation
-    if (h.startsWith('64:ff9b:')) return true; // NAT64 well-known prefix
-    return false;
-  }
-  return false;
+  return isSharedPrivateOrReservedIp(rawIp, { blockAllIpv4Mapped: true, blockAllNat64: true });
 }
 
 /** Whether a hostname is disallowed for public manifest mirror fetches (SSRF guard). */
 export function isDisallowedManifestHost(hostname: string): boolean {
-  const h = stripBrackets(hostname).replace(/\.$/, '');
-  if (!h) return true;
-  if (
-    h === 'localhost' ||
-    h.endsWith('.localhost') ||
-    h.endsWith('.local') ||
-    h.endsWith('.internal') ||
-    h === 'metadata' ||
-    h === 'metadata.google.internal'
-  ) {
-    return true;
-  }
-  if (isIP(h) !== 0) return isPrivateOrReservedIp(h);
-  return false;
+  return isNonPublicHost(hostname, {
+    blockAllIpv4Mapped: true,
+    blockAllNat64: true,
+    blockSingleLabel: true,
+    blockInternalNames: true,
+  });
 }
 
 /** Validates a manifest mirror URL: HTTPS-only, no credentials/query/fragment,
@@ -159,24 +100,48 @@ export function manifestUrlRefusal(raw: string, opts: ManifestUrlValidationOptio
   return undefined;
 }
 
-async function assertPublicDns(hostname: string): Promise<void> {
-  const clean = stripBrackets(hostname);
-  if (isIP(clean) !== 0) {
-    if (isPrivateOrReservedIp(clean)) {
+export type DnsLookupLike = (hostname: string, options: { all: true; verbatim: true }) => Promise<readonly { address: string }[]>;
+
+/** Strict fail-closed check for a resolved DNS IP string: must parse as an
+ * unzoned canonical IPv4 or IPv6 address (never a zoned IPv6 like `fe80::1%en0`,
+ * never a malformed string or hostname) and must not be private, loopback,
+ * link-local, mapped, NAT64, or reserved. */
+function isPublicResolvedIp(raw: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const addr = raw.trim();
+  if (!addr || addr.includes('%')) return false;
+  const v4 = parseIpv4(addr);
+  if (v4) return !isPrivateOrReservedIpv4(v4);
+  const v6 = parseIpv6(addr, { allowZone: false });
+  if (v6) return !isPrivateOrReservedIpv6(v6, { blockAllIpv4Mapped: true, blockAllNat64: true });
+  return false;
+}
+
+export async function assertPublicDns(hostname: string, lookupFn: DnsLookupLike = lookup): Promise<void> {
+  const trimmed = hostname.trim();
+  if (isDisallowedManifestHost(trimmed)) {
+    throw new Fail('manifest_url_refused', 400, 'private, loopback, or invalid host refused');
+  }
+  const clean = unwrapIpLiteral(trimmed);
+  if (!clean) {
+    throw new Fail('manifest_url_refused', 400, 'invalid host');
+  }
+  if (parseIpv4(clean) || parseIpv6(clean, { allowZone: false })) {
+    if (!isPublicResolvedIp(clean)) {
       throw new Fail('manifest_url_refused', 400, 'private IP address refused');
     }
     return;
   }
-  let records: { address: string }[];
+  let records: readonly { address: string }[];
   try {
-    records = await lookup(clean, { all: true, verbatim: true });
+    records = await lookupFn(clean, { all: true, verbatim: true });
   } catch {
     // Let fetch report the network/DNS failure uniformly.
     return;
   }
   for (const r of records) {
-    if (isPrivateOrReservedIp(r.address)) {
-      throw new Fail('manifest_url_refused', 400, `manifest host ${clean} resolved to a private or reserved IP address`);
+    if (!isPublicResolvedIp(r?.address)) {
+      throw new Fail('manifest_url_refused', 400, `manifest host ${clean} resolved to a private, reserved, or unparseable IP address`);
     }
   }
 }
@@ -219,6 +184,7 @@ export type FetchLike = (input: string | URL | Request, init?: RequestInit) => P
 
 export interface FetchManifestOptions {
   readonly fetch?: FetchLike;
+  readonly lookup?: DnsLookupLike;
   readonly allowLoopback?: boolean;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
@@ -237,8 +203,8 @@ export async function fetchSignedManifestPair(
   const u = new URL(trimmed);
   const fetcher = opts.fetch ?? globalThis.fetch;
   const usingDefaultFetch = opts.fetch === undefined;
-  if (usingDefaultFetch && !opts.allowLoopback) {
-    await assertPublicDns(u.hostname);
+  if ((usingDefaultFetch || opts.lookup !== undefined) && !(opts.allowLoopback && isLoopbackHost(u.hostname))) {
+    await assertPublicDns(u.hostname, opts.lookup);
   }
 
   const sigUrl = manifestSignatureUrl(trimmed);

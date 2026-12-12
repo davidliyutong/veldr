@@ -5,7 +5,7 @@
 // phone, and a short fingerprint beside each.
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { keyFingerprint } from '../../../backend/shared/proto/hublink/pairing.ts';
 import { base64UrlDecode, base64UrlEncode } from '../../../backend/shared/push/hpke.ts';
 import { App } from '../App.tsx';
@@ -26,10 +26,8 @@ import {
 import { actionPlace } from '../ui/UncertainPage.tsx';
 import { createFakeLink } from './fakeLink.ts';
 import { hubRig, type Cleanups, type HubRig } from './hubRig.ts';
-import { button, row, startAt, until } from './screens.ts';
+import { button, elapse, row, startAt, until, useFakeClock } from './screens.ts';
 import { teardown } from './teardown.ts';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
@@ -176,6 +174,8 @@ describe('the user’s levels on the Hub', () => {
 });
 
 describe('the Hub’s own name', () => {
+  beforeEach(() => useFakeClock());
+
   it('replaces the Hub’s id an earlier release kept once the Hub tells its name, in any script, and follows it', async () => {
     const rig = hubRig(cleanups, { hubName: CHINESE });
     const { store, container: c } = await phoneOf(rig, rig.identity.hubId);
@@ -195,7 +195,9 @@ describe('the Hub’s own name', () => {
     rig.rename('李四的 Mac mini 🖥');
     act(() => useMobileStore.getState().setNav([{ page: 'home' }]));
     await act(async () => rig.drop());
-    await until(() => shownName(c) === '李四的 Mac mini 🖥', 10_000);
+    await until(() => useMobileStore.getState().connectionStatus === 'reconnecting');
+    await elapse(1_000);
+    await until(() => shownName(c) === '李四的 Mac mini 🖥');
     expect((await stored(store, rig)).hubName).toBe('李四的 Mac mini 🖥');
   });
 
@@ -219,7 +221,9 @@ describe('the Hub’s own name', () => {
     expect((await stored(store, rig)).hubName).toBe(rig.identity.hubId);
     rig.rename('Lab Hub');
     await act(async () => rig.drop());
-    await until(() => shownName(c) === 'Lab Hub', 10_000);
+    await until(() => useMobileStore.getState().connectionStatus === 'reconnecting');
+    await elapse(1_000);
+    await until(() => shownName(c) === 'Lab Hub');
   });
 
   it('pairing by an offer that names no Hub keeps no id as its name', async () => {
@@ -247,6 +251,8 @@ describe('the Hub’s own name', () => {
 });
 
 describe('the user’s name for a Hub', () => {
+  beforeEach(() => useFakeClock());
+
   it('is set on the Hub’s page, shown everywhere instead of the Hub’s own, kept across the Hub’s renames, and cleared', async () => {
     const rig = hubRig(cleanups, { hubName: CHINESE });
     const { store, container: c } = await phoneOf(rig, CHINESE);
@@ -273,7 +279,9 @@ describe('the user’s name for a Hub', () => {
     rig.rename('Studio Mac');
     act(() => useMobileStore.getState().setNav([{ page: 'home' }]));
     await act(async () => rig.drop());
-    await until(() => useMobileStore.getState().pairings[0]?.hubName === 'Studio Mac', 10_000);
+    await until(() => useMobileStore.getState().connectionStatus === 'reconnecting');
+    await elapse(1_000);
+    await until(() => useMobileStore.getState().pairings[0]?.hubName === 'Studio Mac');
     expect(shownName(c)).toBe('实验室');
     expect((await stored(store, rig)).customName).toBe('实验室');
 

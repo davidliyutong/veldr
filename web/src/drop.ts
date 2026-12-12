@@ -13,7 +13,8 @@
 // Browsers never tell a page where a dropped file is; the desktop shell's
 // bridge does (webUtils.getPathForFile). Drops of files nothing on the page
 // takes are refused, so a file dropped beside a target does not replace the
-// page. Rows of the file explorer dragged inside the page are pathsDrag.ts's.
+// page. Objects dragged inside the page (the explorer's rows) are
+// references (ui/objectTransfer.ts); objectDrops.ts says what they do.
 
 import { actions } from './actions';
 import { host, hostCaps } from './host';

@@ -27,14 +27,15 @@ import { agentFail, open } from '#kernel/agent.ts';
 import type { AuditFields } from '#kernel/audit.ts';
 import { defineFeature, type FeatureContext } from '#kernel/feature.ts';
 import { ERROR_CODE_HEADER, Fail, failOf, forbidden } from '#kernel/fail.ts';
+import { assertLocalHubPathAllowed, HubFileAction, isLocalHubPathDenied, localHubReadDenier } from '#kernel/access/hubstate.ts';
 import { jsonBody } from '#kernel/http/app.ts';
+import { agentBody, pipeAgentChunks, sendChunks, type Transfer } from '#kernel/http/body.ts';
 import { breakableResponse } from '#kernel/http/breakable.ts';
+import { FILE_CSP } from '#kernel/http/content.ts';
 import type { Ctx, Env } from '#kernel/http/env.ts';
 import type { Machine } from '#kernel/machines/machine.ts';
-import { AgentError } from '#kernel/machines/transport/session.ts';
-import { agentBody, sendChunks, type Transfer } from './body.ts';
+import { AgentError, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { Downloads, DownloadCode, type Download } from './downloads.ts';
-import { assertLocalHubPathAllowed, HubFileAction, isLocalHubPathDenied, localHubReadDenier } from './guard.ts';
 import { archiveName, downloadPaths, uploadTarget } from './names.ts';
 import {
   CHANGES,
@@ -50,7 +51,7 @@ import {
   type Entry,
   type Result,
 } from './protocol.ts';
-import { FILE_CSP, TransferFail, attachment, failCode, serveFile, serveFileDirect } from './serve.ts';
+import { TransferFail, attachment, failCode, serveFile, serveFileDirect } from './serve.ts';
 import { excludeProblem, settings } from './settings.ts';
 import { FileWatches, WatchUnsupported, type WatchMessage, type Watcher } from './watch.ts';
 import { atLeast } from '#kernel/access/index.ts';
@@ -272,6 +273,73 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
         return c.json(rep.stat ?? null);
       });
 
+      // Copies a file directly between two machines on the hub: opens
+      // Op.FsRead on the source machine and streams chunks straight into
+      // Op.FsWrite on this machine (same exclusive naming as /upload),
+      // reporting NDJSON progress and tearing down both streams on cancel.
+      one.post(
+        '/copy-from',
+        ctx.writable,
+        jsonBody(
+          z.object({
+            from: z.string().min(1),
+            path: z.string().min(1),
+            name: z.string().optional(),
+            dir: z.string().optional(),
+          }),
+          { limit: MAX_BODY },
+        ),
+        async (c) => {
+          const m = c.var.machine;
+          const uploadDir = m.state().info?.upload_dir;
+          if (!uploadDir) throw new Fail('offline', 503, 'machine not connected');
+          const { from, path: fromPath, name, dir } = c.req.valid('json');
+          let target;
+          try {
+            target = uploadTarget({ name: name || posix.basename(fromPath), dir: dir ?? '' }, uploadDir, now());
+          } catch (e) {
+            throw new Fail('bad_request', 400, (e as Error).message);
+          }
+          if (
+            isLocalHubPathDenied({
+              machine: m,
+              level: c.var.level,
+              action: HubFileAction.Upload,
+              paths: [target.path, ...(dir ? [dir] : [])],
+              settingsPath: ctx.settings.path,
+            })
+          ) {
+            ctx.audit.log(c.var.who, 'denied.hub_file', { machine: m.id, path: target.path });
+            throw forbidden();
+          }
+          const opened = await openSourceFile(ctx, c, from, fromPath, maxUpload);
+          ctx.audit.log(c.var.who, 'file.copy_from', {
+            from: opened.src.id,
+            fromPath,
+            machine: m.id,
+            path: target.path,
+            size: opened.stat.size,
+          });
+          let dstConn: AgentStream;
+          try {
+            ({ conn: dstConn } = await m.open({ op: Op.FsWrite, ...target }, { signal: c.req.raw.signal }));
+          } catch (e) {
+            opened.conn.reader.release();
+            opened.conn.stream.destroy();
+            if (e instanceof Fail) throw e;
+            throw new Fail('transport', 502, (e as Error).message);
+          }
+          return copyStreamResponse(opened.conn, dstConn, opened.stat.size, maxUpload, c.req.raw.signal, (rep) => {
+            if (!rep.ok) {
+              if (rep.code === 'too_large') throw new Fail('too_large', 413, rep.error ?? 'file too large');
+              throw new Fail(rep.code || 'failed', 502, rep.error ?? '');
+            }
+            o.onMutate?.(m.id, [rep.stat?.path ?? target.path]);
+            return { t: 'done', stat: rep.stat ?? null };
+          });
+        },
+      );
+
       // Saves files and directories of a machine in the browser: one file
       // as itself, anything else as a zip the agent makes while it is
       // downloaded (fs.archive). Followed before its machine is known, so
@@ -290,6 +358,158 @@ export const fileTransfersFeature = (o: FileTransfersOptions = {}) =>
       });
     },
   });
+
+/** How often a direct hub-side copy emits NDJSON progress lines (ms). */
+const COPY_PROGRESS_MS = 150;
+
+/** Authorizes reading `fromPath` on source machine `from` and opens its
+ * `Op.FsRead` stream before the hub commits to a 200 streaming response. */
+async function openSourceFile(
+  ctx: FeatureContext,
+  c: Ctx,
+  from: string,
+  fromPath: string,
+  maxSize: number,
+): Promise<{ src: Machine; conn: AgentStream; stat: Stat }> {
+  const src = ctx.machines.get(from);
+  if (!src) throw new Fail('not_found', 404, 'unknown machine');
+  const srcLevel = ctx.caller(c).machineLevel(src.id, 'files');
+  if (!srcLevel || !atLeast(srcLevel, 'operate')) throw forbidden();
+  if (
+    isLocalHubPathDenied({
+      machine: src,
+      level: srcLevel,
+      action: HubFileAction.Read,
+      paths: [fromPath],
+      settingsPath: ctx.settings.path,
+    })
+  ) {
+    ctx.audit.log(c.var.who, 'denied.hub_file', { machine: src.id, path: fromPath });
+    throw forbidden();
+  }
+  let reply: Reply;
+  let conn: AgentStream;
+  try {
+    ({ reply, conn } = await src.open(
+      { op: Op.FsRead, path: fromPath, offset: 0, length: maxSize + 1, max_size: maxSize },
+      { signal: c.req.raw.signal },
+    ));
+  } catch (e) {
+    if (e instanceof Fail) throw e;
+    if (e instanceof AgentError && e.reply) {
+      if (e.reply.code === 'too_large') throw new Fail('too_large', 413, 'file too large');
+      if (e.reply.code === 'is_dir' || e.reply.error?.includes('is a directory')) throw new Fail('is_dir', 400, 'is a directory');
+      throw new Fail(e.reply.code || 'failed', statStatus(e), e.reply.error ?? (e as Error).message, { detail: e.reply.detail });
+    }
+    throw new Fail('transport', 502, (e as Error).message);
+  }
+  const st = reply.stat;
+  if (!st) {
+    conn.reader.release();
+    conn.stream.destroy();
+    throw new Fail('stat', 502, 'missing stat');
+  }
+  if (st.is_dir) {
+    conn.reader.release();
+    conn.stream.destroy();
+    throw new Fail('is_dir', 400, 'is a directory');
+  }
+  if (st.size > maxSize) {
+    conn.reader.release();
+    conn.stream.destroy();
+    throw new Fail('too_large', 413, 'file too large');
+  }
+  return { src, conn, stat: st };
+}
+
+/** Streams a hub-direct copy between `srcConn` and `dstConn` as NDJSON
+ * progress events (`progress`, `sent`, `done`, or `error`). Aborting the HTTP
+ * request or cancelling the response stream aborts both agent streams. */
+function copyStreamResponse(
+  srcConn: AgentStream,
+  dstConn: AgentStream,
+  size: number,
+  limit: number,
+  requestSignal: AbortSignal,
+  onDone: (rep: Reply) => Record<string, unknown>,
+): Response {
+  const enc = new TextEncoder();
+  const stop = new AbortController();
+  const onReqAbort = () => stop.abort();
+  if (requestSignal.aborted) stop.abort();
+  else requestSignal.addEventListener('abort', onReqAbort, { once: true });
+
+  const stream = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      let closed = false;
+      const emit = (msg: Record<string, unknown>) => {
+        if (closed || stop.signal.aborted) return;
+        try {
+          ctrl.enqueue(enc.encode(`${JSON.stringify(msg)}\n`));
+        } catch {
+          closed = true;
+        }
+      };
+      const close = () => {
+        if (closed) return;
+        closed = true;
+        try {
+          ctrl.close();
+        } catch {
+          // already closed
+        }
+      };
+      let lastSent = -1;
+      let lastAt = 0;
+      void pipeAgentChunks(srcConn, dstConn, size, limit, {
+        signal: stop.signal,
+        onProgress(sent) {
+          const nowMs = Date.now();
+          if (sent === size || nowMs - lastAt >= COPY_PROGRESS_MS) {
+            lastSent = sent;
+            lastAt = nowMs;
+            emit({ t: 'progress', sent, total: size });
+          }
+        },
+        onSent() {
+          if (lastSent !== size) emit({ t: 'progress', sent: size, total: size });
+          emit({ t: 'sent', sent: size, total: size });
+        },
+      })
+        .then((rep) => {
+          const done = onDone(rep);
+          emit(done);
+        })
+        .catch((e) => {
+          if (stop.signal.aborted) return;
+          const f = e instanceof Fail ? e : new Fail('transport', 502, (e as Error).message);
+          emit({
+            t: 'error',
+            error: f.code,
+            message: f.message,
+            status: f.status,
+            ...(f.detail ? { detail: f.detail } : {}),
+          });
+        })
+        .finally(() => {
+          requestSignal.removeEventListener('abort', onReqAbort);
+          close();
+        });
+    },
+    cancel() {
+      stop.abort();
+    },
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
 
 /** A download as the handler serves it: its transfer, and what it asks of
  * the machine ends with signal. */
@@ -736,6 +956,59 @@ export const filesFeature = (o: FilesOptions = {}): FilesFeature => {
         return c.json(r);
       });
 
+      // Copies a file directly from another machine into a folder on this
+      // machine (as /p/files/upload, supporting replace=true): reads Op.FsRead
+      // on the source machine and pipes straight into files.upload on this
+      // machine, streaming NDJSON progress back to the client.
+      api.post(
+        '/copy-from',
+        ctx.mutating('copy_from'),
+        jsonBody(
+          z.object({
+            from: z.string().min(1),
+            fromPath: z.string().min(1),
+            path: z.string().min(1),
+            replace: z.boolean().optional(),
+          }),
+          { limit: MAX_BODY },
+        ),
+        async (c) => {
+          const { from, fromPath, path, replace } = c.req.valid('json');
+          c.var.audit.from = from;
+          c.var.audit.fromPath = fromPath;
+          c.var.audit.path = path;
+          if (replace) c.var.audit.replace = true;
+          assertLocalHubPathAllowed({
+            machine: c.var.machine,
+            level: c.var.level,
+            action: HubFileAction.Upload,
+            paths: [path],
+            settingsPath: ctx.settings.path,
+          });
+          const opened = await openSourceFile(ctx, c, from, fromPath, maxUpload);
+          c.var.audit.size = opened.stat.size;
+          const params = replace ? { path, replace: true } : { path };
+          let dstConn: AgentStream;
+          try {
+            ({ conn: dstConn } = await open(c.var.machine, filesProtocol, 'upload', params, { signal: c.req.raw.signal }));
+          } catch (e) {
+            opened.conn.reader.release();
+            opened.conn.stream.destroy();
+            throw e;
+          }
+          return copyStreamResponse(opened.conn, dstConn, opened.stat.size, maxUpload, c.req.raw.signal, (rep) => {
+            if (!rep.ok) {
+              if (rep.code === 'too_large') throw new Fail('too_large', 413, rep.error ?? 'file too large');
+              throw agentFail(rep.code || 'failed', rep.error ?? '', rep.detail);
+            }
+            const parsed = result.safeParse(rep.plugin ?? {});
+            if (!parsed.success) throw new Fail('invalid_result', 502, `files.copy_from: ${parsed.error.message}`);
+            noteMutated(c.var.machine.id, [path, ...(parsed.data.paths ?? [])]);
+            return { t: 'done', result: parsed.data };
+          });
+        },
+      );
+
       // Uploads a file from the browser (the body, at most MAX_UPLOAD bytes)
       // into a folder: under a free name, or over the file there with
       // replace=1. The body streams to the machine, which writes nothing
@@ -759,6 +1032,59 @@ export const filesFeature = (o: FilesOptions = {}): FilesFeature => {
         noStore(c);
         return c.json(r);
       });
+
+      // Copies a file directly from another machine into a folder on this
+      // machine (as /p/files/upload, supporting replace=true): reads Op.FsRead
+      // on the source machine and pipes straight into files.upload on this
+      // machine, streaming NDJSON progress back to the client.
+      api.post(
+        '/copy-from',
+        ctx.mutating('copy_from'),
+        jsonBody(
+          z.object({
+            from: z.string().min(1),
+            fromPath: z.string().min(1),
+            path: z.string().min(1),
+            replace: z.boolean().optional(),
+          }),
+          { limit: MAX_BODY },
+        ),
+        async (c) => {
+          const { from, fromPath, path, replace } = c.req.valid('json');
+          c.var.audit.from = from;
+          c.var.audit.fromPath = fromPath;
+          c.var.audit.path = path;
+          if (replace) c.var.audit.replace = true;
+          assertLocalHubPathAllowed({
+            machine: c.var.machine,
+            level: c.var.level,
+            action: HubFileAction.Upload,
+            paths: [path],
+            settingsPath: ctx.settings.path,
+          });
+          const opened = await openSourceFile(ctx, c, from, fromPath, maxUpload);
+          c.var.audit.size = opened.stat.size;
+          const params = replace ? { path, replace: true } : { path };
+          let dstConn: AgentStream;
+          try {
+            ({ conn: dstConn } = await open(c.var.machine, filesProtocol, 'upload', params, { signal: c.req.raw.signal }));
+          } catch (e) {
+            opened.conn.reader.release();
+            opened.conn.stream.destroy();
+            throw e;
+          }
+          return copyStreamResponse(opened.conn, dstConn, opened.stat.size, maxUpload, c.req.raw.signal, (rep) => {
+            if (!rep.ok) {
+              if (rep.code === 'too_large') throw new Fail('too_large', 413, rep.error ?? 'file too large');
+              throw agentFail(rep.code || 'failed', rep.error ?? '', rep.detail);
+            }
+            const parsed = result.safeParse(rep.plugin ?? {});
+            if (!parsed.success) throw new Fail('invalid_result', 502, `files.copy_from: ${parsed.error.message}`);
+            noteMutated(c.var.machine.id, [path, ...(parsed.data.paths ?? [])]);
+            return { t: 'done', result: parsed.data };
+          });
+        },
+      );
 
       // Reveal in Finder: only for the hub's own machine (its agent runs on
       // the hub's host) and a client on that host, whose screen the window

@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "name": "icon-buttons",
+  "description": "Hand-written icon buttons (a <button> with the class `icon`) in web/src and mobile/src as <path>#<count>, where the kit's IconButton belongs (web/scripts/kitRules.mjs). Shrink-only: stays empty.",
+  "owner": "web/scripts/kitRules.mjs",
+  "entries": []
+}

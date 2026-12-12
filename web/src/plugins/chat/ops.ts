@@ -23,6 +23,7 @@ import { create } from 'zustand';
 import { actions } from '../../actions';
 import { quotedNames } from '../../actions/context';
 import { AgentIcon } from '../../components/AgentIcon';
+import type { DraftAddition } from '../../conversation/composer/drafts';
 import { agentKind, chatAdapter } from '../../conversation/kinds';
 import { confirmDialog } from '../../dialog';
 import { hasMessage, t, type MessageKey } from '../../i18n';
@@ -33,7 +34,8 @@ import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
 import { runBatch } from '../../ui/runBatch';
 import { zip } from '../../lib/zip';
-import { copyWithFeedback } from '../../ui/toast';
+import { copyWithFeedback, showToast, undoToast } from '../../ui/toast';
+import { resolveService, serviceRegistry, WorkspaceEnvService } from '../platform';
 import {
   ChatFailure,
   DEFAULT_HANDOFF_MAX_KB,
@@ -58,8 +60,16 @@ export interface RewindRequest {
 }
 
 /** What the chat panes are asked from outside: the pane (machine and view
- * id, `${m}\n${id}`) whose title is to be edited, or a turn to rewind to. */
-export const useChatUi = create<{ renaming?: string; rewind?: RewindRequest }>(() => ({}));
+ * id, `${m}\n${id}`) whose title is to be edited, a turn to rewind to, or
+ * the pane whose composer is to take the keyboard once it shows (what was
+ * handed to it waits there, Hand to Agent). */
+export const useChatUi = create<{ renaming?: string; rewind?: RewindRequest; focusComposer?: string }>(() => ({}));
+
+/** Gives the keyboard to the composer of a chat's pane (view id) once the
+ * pane shows its conversation. */
+export function requestComposerFocus(m: string, viewId: string) {
+  useChatUi.setState({ focusComposer: `${m}\n${viewId}` });
+}
 
 let nextRewindNonce = 0;
 
@@ -123,7 +133,7 @@ export function defaultCwd(m: string): string | undefined {
   return cleanDir(c?.m === m ? c.cwd : undefined) ?? cleanDir(home);
 }
 
-const toast = (msg: string) => useStore.getState().toast(msg, undefined, undefined, 'error');
+const toast = (msg: string) => showToast(msg, 'error');
 
 /** Shows a chat: the pane that shows it, else a new tab of it in the
  * workspace of the pane from (the focused pane's by default). Resolves to
@@ -142,10 +152,7 @@ export async function openChat(
   const archived = chatState(m, chat);
   if (select && archived?.archived && !useStore.getState().viewOnly)
     void restoreChat(m, chat, { quiet: true }).then((ok) => {
-      if (ok)
-        useStore
-          .getState()
-          .toast(t('chat.restoredOnOpen', { title: archived.title || agentName(archived.kind) }), undefined, undefined, 'info');
+      if (ok) showToast(t('chat.restoredOnOpen', { title: archived.title || agentName(archived.kind) }));
     });
   const pane = chatPane(m, chat);
   if (pane) {
@@ -157,24 +164,12 @@ export async function openChat(
   return actions.openView(m, view, { from, tab: true, reuse: (v) => chatRef(v).chat === chat, workspace: o.workspace, select });
 }
 
-/** Warns the user when vault preset injection for a new chat was skipped or partial. */
+/** Warns the user when workspace env injection for a new chat was skipped or partial. */
 export function reportChatVault(vault?: NewChatVault) {
-  if (!vault) return;
-  const s = useStore.getState();
-  if (vault.locked) {
-    s.toast(
-      t('vault.inject.locked'),
-      { label: t('vault.workspace.presetsOpen'), run: () => useStore.getState().setPanel('vault') },
-      undefined,
-      'warning',
-    );
-  } else if (vault.corrupt) {
-    s.toast(t('vault.inject.corrupt'), undefined, undefined, 'warning');
-  } else if (vault.logFailed) {
-    s.toast(t('vault.inject.logFailed'), undefined, undefined, 'warning');
-  } else if (vault.missing?.length) {
-    s.toast(t('vault.inject.missing', { names: vault.missing.join(', ') }), undefined, undefined, 'warning');
-  }
+  if (!vault || (!vault.locked && !vault.corrupt && !vault.logFailed && !vault.missing?.length)) return;
+  const env = serviceRegistry.peek(WorkspaceEnvService);
+  if (env) env.reportInjectionResult(vault);
+  else void resolveService(WorkspaceEnvService).then((s) => s?.reportInjectionResult(vault));
 }
 
 /** Workspace id to pass on POST /new whenever a workspace is known, so the hub
@@ -207,9 +202,14 @@ export async function startOptions(m: string, kind: string): Promise<Options | u
   return Object.keys(o).length > 0 ? o : undefined;
 }
 
-/** Makes a chat with an agent on machine m and shows it in a new tab.
+/** Makes a chat with an agent on machine m and shows it in a new tab,
+ * with what o.draft hands it unsent in its composer (Hand to Agent).
  * Resolves to the pane's key; a failure is said in a toast. */
-export async function newChat(m: string, kind: string, o: { cwd?: string; workspace?: string } = {}): Promise<string | undefined> {
+export async function newChat(
+  m: string,
+  kind: string,
+  o: { cwd?: string; workspace?: string; draft?: DraftAddition } = {},
+): Promise<string | undefined> {
   const agent = agentName(kind);
   if (useStore.getState().viewOnly) return void toast(t('conversation.error.forbidden'));
   const cwd = cleanDir(o.cwd) ?? defaultCwd(m);
@@ -237,6 +237,8 @@ export async function newChat(m: string, kind: string, o: { cwd?: string; worksp
   void loadAgents(m);
   reportChatVault(vault);
   upsertState(m, chat);
+  // Its draft before its pane, which reads it when its composer opens.
+  if (o.draft) (await import('../../conversation/composer/drafts')).addToDraft(chat.id, o.draft);
   return openChat(m, chat.id, kind);
 }
 
@@ -249,13 +251,12 @@ export async function closeChat(m: string, chat: string) {
   }
 }
 
-/** How long the archive confirmation toast stays before auto-dismissing. */
+/** How long the archive's toast offers to restore the chat. */
 export const ARCHIVE_TOAST_MS = 4000;
 
 /** Archives a chat from the sidebar list: its agent ends and the chat,
  * with its log, is kept apart (the Chats panel's archived chats) until the
- * machine's chat limits remove it. A bottom-left toast says so and can
- * take it back. */
+ * machine's chat limits remove it. A toast says so and can take it back. */
 export async function archiveChat(m: string, chat: string): Promise<boolean> {
   const st = chatState(m, chat);
   const agent = agentName(st?.kind);
@@ -268,15 +269,7 @@ export async function archiveChat(m: string, chat: string): Promise<boolean> {
   }
   const cur = chatState(m, chat);
   if (cur && !cur.archived) applyStates(m, [{ ...cur, archived: true, status: 'idle', unread: undefined }], false);
-  useStore
-    .getState()
-    .toast(
-      t('chat.archived', { title }),
-      { label: t('chat.restore'), run: () => void restoreChat(m, chat), ttl: ARCHIVE_TOAST_MS },
-      undefined,
-      'info',
-      'bottom-left',
-    );
+  undoToast(t('chat.archived', { title }), () => restoreChat(m, chat), { label: t('chat.restore'), ttl: ARCHIVE_TOAST_MS });
   return true;
 }
 
@@ -318,7 +311,7 @@ export async function restartHost(m: string): Promise<boolean> {
   }
   // The hub's watch tells the new host's build.
   useChats.setState((s) => ({ hosts: { ...s.hosts, [m]: { version: '', outdated: false } } }));
-  useStore.getState().toast(t('chat.host.restarted', { machine }), undefined, undefined, 'info');
+  showToast(t('chat.host.restarted', { machine }), 'success');
   return true;
 }
 
@@ -410,15 +403,7 @@ export async function archiveChats(m: string, chats: readonly string[]): Promise
       false,
     );
   if (done.length)
-    useStore
-      .getState()
-      .toast(
-        t('chat.archivedN', { n: done.length }),
-        { label: t('chat.restoreAll'), run: () => void restoreChats(m, done), ttl: ARCHIVE_TOAST_MS },
-        undefined,
-        'info',
-        'bottom-left',
-      );
+    undoToast(t('chat.archivedN', { n: done.length }), () => restoreChats(m, done), { label: t('chat.restoreAll'), ttl: ARCHIVE_TOAST_MS });
   return done;
 }
 
@@ -579,9 +564,7 @@ export async function openSideChat(m: string, chat: string, o: { question?: stri
       });
     } else {
       await actions.openView(m, view, { from: o.from, tab: true, workspace, select: false, reuse: (v) => chatRef(v).chat === side });
-      useStore
-        .getState()
-        .toast(t('chat.sideOpened'), { label: t('chat.sideShow'), run: () => void openChat(m, side, kind ?? '') }, undefined, 'info');
+      showToast(t('chat.sideOpened'), 'info', { label: t('chat.sideShow'), run: () => void openChat(m, side, kind ?? '') });
     }
   }
   if (question) {

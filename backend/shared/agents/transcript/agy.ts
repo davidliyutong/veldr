@@ -1,5 +1,5 @@
 // Antigravity (agy) main session transcript parser:
-// <agyDir>/brain/<id>/.system_generated/logs/transcript.jsonl
+// <agyDir>/brain/<id>/.system_generated/logs/transcript_full.jsonl (fallback: transcript.jsonl)
 //
 // Each line is a step object:
 // - { type: 'USER_INPUT', content / text / user_response / images, timestamp? }
@@ -170,6 +170,16 @@ export class AgyRun {
           o.update(u);
         }
 
+        const text = sval(obj.content) || sval(obj.response) || sval(obj.text);
+        if (text !== '') {
+          const [t, cut] = o.text(text);
+          const u: Obj = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t }, messageId: msgId };
+          const model = sval(obj.model);
+          if (model !== '') setMeta(u, 'model', model);
+          if (cut) setMeta(u, 'truncated', true);
+          o.update(u);
+        }
+
         const calls = Array.isArray(obj.tool_calls) ? obj.tool_calls : Array.isArray(obj.toolCalls) ? obj.toolCalls : [];
         for (let i = 0; i < Math.min(calls.length, MAX_ITEMS); i++) {
           const c = asObj(calls[i]);
@@ -198,16 +208,6 @@ export class AgyRun {
           if (p !== '' && (kind === 'read' || kind === 'edit')) u.locations = [{ path: p }];
           o.update(u);
           this.pendingCalls.push(callId);
-        }
-
-        const text = sval(obj.content) || sval(obj.response) || sval(obj.text);
-        if (text !== '') {
-          const [t, cut] = o.text(text);
-          const u: Obj = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: t }, messageId: msgId };
-          const model = sval(obj.model);
-          if (model !== '') setMeta(u, 'model', model);
-          if (cut) setMeta(u, 'truncated', true);
-          o.update(u);
         }
 
         const inp = typeof obj.input_tokens === 'number' ? obj.input_tokens : 0;

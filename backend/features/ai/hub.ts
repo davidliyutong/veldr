@@ -4,6 +4,8 @@
 // entries itself: verified coding agents run once for text (the hub's
 // subscription runner), and the local engine (its workers and models).
 import { defineFeature, type FeatureDef } from '#kernel/feature.ts';
+import type { AiRuntimeRelease } from '#shared/ai-runtime/manifest.ts';
+import type { SubscriptionGatePin } from '#shared/artifacts/manifest.ts';
 import { DEFAULT_AI_LIMITS, type AiLimits } from './limits.ts';
 import type { CatalogModel } from './models/catalog.ts';
 import { ModelManager } from './models/manager.ts';
@@ -12,8 +14,12 @@ import { RuntimeManager } from './native/runtime-manager.ts';
 import { SpeechWorkerManager } from './native/speech.ts';
 import type { Registry } from '#features/providers/registry.ts';
 import type { Capability, ModelInfo } from '#features/providers/types.ts';
-import { MODEL_CATALOG } from './models/catalog.ts';
-import { DEFAULT_SUBSCRIPTION_ISOLATION, type SubscriptionRunner } from './providers/subscription.ts';
+import {
+  DEFAULT_SUBSCRIPTION_ISOLATION,
+  SUBSCRIPTION_KINDS,
+  type ClaudeSdkPin,
+  type SubscriptionRunner,
+} from './providers/subscription.ts';
 import type { FetchLike } from './providers/types.ts';
 import { registerAiRoutes, type AiRoutesDeps, type RuntimeController } from './routes.ts';
 import { settings } from './settings.ts';
@@ -35,7 +41,11 @@ export interface AiOptions {
   /** Override Hub-managed AI runtime cache directory (tests). */
   runtimeCacheDir?: string;
   /** Override RuntimeManager controller (tests). */
-  runtime?: RuntimeController & { resolvedDir?: () => string | undefined; close?: () => void };
+  runtime?: RuntimeController & {
+    resolvedDir?: () => string | undefined;
+    cancelIfStale?: () => { cancelled: boolean };
+    close?: () => void;
+  };
   /** Operator seed directories for offline model/runtime installation (--seed-dir). */
   seedDirs?: readonly string[];
   /** Forbid outbound model/runtime downloads (--offline). */
@@ -47,6 +57,20 @@ export interface AiOptions {
   speechArgs?: readonly string[];
   modelsDir?: string;
   modelCatalog?: readonly CatalogModel[];
+  /** Dynamic AI runtime release resolver (depsFeature.effectiveAiRuntime). */
+  resolveAiRuntime?: () => AiRuntimeRelease;
+  /** Additional dynamic AI runtime seed dirs (deps ArtifactStore ai-runtime cache). */
+  aiRuntimeExtraSeedDirs?: () => readonly string[];
+  /** Dynamic model catalog resolver (depsFeature.effectiveModelCatalog). */
+  resolveModelCatalog?: () => readonly CatalogModel[];
+  /** Dynamic subscription isolation gate resolver (depsFeature.effectiveSubscriptionGate). */
+  resolveSubscriptionGates?: () => Readonly<Record<string, SubscriptionGatePin>>;
+  /** Dynamic Claude Agent SDK pin resolver for Hub subscription runs (depsFeature.effectiveClaudeSdk). */
+  resolveClaudeSdk?: () => ClaudeSdkPin;
+  /** Additional dynamic Claude SDK seed dirs (deps ArtifactStore claude-agent-sdk cache). */
+  claudeSdkExtraSeedDirs?: () => readonly string[];
+  /** Subscribe to dependency updates (depsFeature.onChange) to refresh providers & evict workers. */
+  onDepsChange?: (fn: () => void) => () => void;
   /** Override concurrency/timeout/token limits in tests. */
   limits?: Partial<AiLimits>;
   /** Clock in ms (tests). */
@@ -74,18 +98,22 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
 
       let llama!: LlamaWorkerManager;
       let speech!: SpeechWorkerManager;
+      let lastRuntimeDir: string | undefined;
 
       const runtime =
         o.runtime ??
         new RuntimeManager({
           runtimeDir: o.runtimeDir,
           cacheDir: o.runtimeCacheDir,
+          resolveRelease: o.resolveAiRuntime,
           seedDirs: o.seedDirs,
+          extraSeedDirs: o.aiRuntimeExtraSeedDirs,
           offline: o.offline,
           fetch: o.fetch,
           onBroadcast: (ev) => {
             ctx.broadcast(ev);
             if (ev.state === 'installed' || ev.state === 'not_installed' || ev.state === 'bundled') {
+              lastRuntimeDir = resolveRuntimeDir();
               registry.notifyChanged('local');
             }
           },
@@ -96,6 +124,7 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
         });
 
       const resolveRuntimeDir = () => (runtime.resolvedDir ? runtime.resolvedDir() : o.runtimeDir);
+      lastRuntimeDir = resolveRuntimeDir();
 
       llama = new LlamaWorkerManager({
         runtimeDir: resolveRuntimeDir,
@@ -113,6 +142,7 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
       const models = new ModelManager({
         modelsDir: o.modelsDir,
         catalog: o.modelCatalog,
+        resolveCatalog: o.resolveModelCatalog,
         seedDirs: o.seedDirs,
         offline: o.offline,
         fetch: o.fetch,
@@ -155,6 +185,8 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
         }
       };
       subscriptions?.setAllowOptIn?.(allowOptIn);
+      if (o.resolveSubscriptionGates) subscriptions?.setGate?.(o.resolveSubscriptionGates);
+      if (o.resolveClaudeSdk) subscriptions?.setClaudeSdkPin?.(o.resolveClaudeSdk, o.claudeSdkExtraSeedDirs);
 
       const unsubSettings = ctx.settings.onChange((changes) => {
         if (!changes.some((c) => c.key === 'ai.allowOptInSubscriptions')) return;
@@ -162,6 +194,29 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
         if (!allowOptIn()) {
           void subscriptions?.evictWarm?.('agy').catch(() => {});
         }
+      });
+
+      const gateKey = (kind: string): string => {
+        const g = o.resolveSubscriptionGates?.()[kind];
+        return `${g?.verified ?? ''}|${g?.minVersion ?? ''}`;
+      };
+      const lastGates = new Map<string, string>(SUBSCRIPTION_KINDS.map((k) => [k, gateKey(k)]));
+      const unsubDeps = o.onDepsChange?.(() => {
+        const nextDir = resolveRuntimeDir();
+        if (nextDir !== lastRuntimeDir) {
+          lastRuntimeDir = nextDir;
+          void Promise.all([llama.stopWorker(), speech.stopWorker()]).catch(() => {});
+        }
+        runtime.cancelIfStale?.();
+        for (const kind of SUBSCRIPTION_KINDS) {
+          const nextGate = gateKey(kind);
+          const changed = nextGate !== lastGates.get(kind);
+          lastGates.set(kind, nextGate);
+          if (subscriptions && (changed || !subscriptions.verified(kind))) {
+            void subscriptions.evictWarm?.(kind).catch(() => {});
+          }
+        }
+        registry.notifyChanged();
       });
 
       const role: Record<string, Capability | undefined> = { fim: 'fim', text: 'text', asr: 'speech' };
@@ -187,7 +242,7 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
           llama.status().available || speech.status().available ? undefined : { available: false, reason: 'engine_unavailable' },
         models: async () => {
           const out: ModelInfo[] = [];
-          for (const m of MODEL_CATALOG) {
+          for (const m of models.catalogEntries()) {
             const cap = role[m.role];
             if (!cap) continue;
             // The speech model counts with the voice detection model it requires.
@@ -220,6 +275,7 @@ export function aiFeature(o: AiOptions = {}): FeatureDef {
           signal.addEventListener('abort', () => resolve(), { once: true });
         });
         unsubSettings();
+        unsubDeps?.();
         models.close();
         runtime.close?.();
         await Promise.allSettled([o.subscriptions?.close(), llama.close(), speech.close(), store.close?.()]);

@@ -1,0 +1,150 @@
+/* The transfers in the status bar (Status.tsx): its item, and the popover
+   listing every transfer, the running ones drawn by the kit's TaskProgress. */
+.transfers-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--ctl-sm);
+  min-height: 0;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.transfers-status .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+}
+.transfers-status:hover,
+.transfers-status[aria-expanded='true'] {
+  color: var(--fg);
+  background: var(--bg-3);
+}
+.transfers-status[data-tone='error'] {
+  color: var(--error);
+}
+.transfers-status[data-tone='done'] {
+  color: var(--done);
+}
+.transfers-status-dim {
+  color: var(--fg-mute);
+}
+.transfers-status-failed {
+  color: var(--error);
+}
+.ui-popover.transfers-popover {
+  width: min(400px, calc(100vw - 16px));
+  padding: 0;
+}
+.transfers {
+  display: flex;
+  flex-direction: column;
+  max-height: min(60vh, 480px);
+  min-height: 0;
+}
+/* Its head: the title, Cancel All while several run, Clear Finished. One
+   line: the title gives way. */
+.transfers-head {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-height: var(--ds-size-toolbar);
+  padding: 0 6px 0 10px;
+  border-bottom: 1px solid var(--line);
+}
+.transfers-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transfers-head > button {
+  flex: none;
+  white-space: nowrap;
+}
+.transfers-rows {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.transfers-rows .ui-collection-row {
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+/* A running transfer: its direction, then its task's progress across the row. */
+.transfer-running {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+.transfer-running > .ui-task {
+  flex: 1;
+  min-width: 0;
+}
+.transfer-item {
+  flex: 1;
+  min-width: 0;
+}
+/* A finished one: how it ended, its name, where, and its outcome. */
+.transfer {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+.transfer-icon {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  margin-top: 2px;
+  color: var(--accent);
+}
+.transfer.done .transfer-icon {
+  color: var(--done);
+}
+.transfer.failed .transfer-icon {
+  color: var(--error);
+}
+.transfer.cancelled .transfer-icon {
+  color: var(--fg-dim);
+}
+.transfer-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.transfer-name {
+  color: var(--fg);
+}
+.transfer-where {
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}
+.transfer-detail {
+  display: flex;
+  gap: 8px;
+  min-width: 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.transfer-detail.error {
+  color: var(--error);
+}
+.transfer-detail-text {
+  flex: 1;
+}
+.transfer-when {
+  flex: none;
+}

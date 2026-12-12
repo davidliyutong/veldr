@@ -14,7 +14,7 @@ import { fim as fimCall, generate as generateCall, listModels, MODELS_TIMEOUT_MS
 import { ProviderFail } from './errors.ts';
 import { Credentials, ProvidersFile } from './files.ts';
 import type { ModelCache } from './modelcache.ts';
-import { LAST, parsePurpose, purposeKey } from './purpose.ts';
+import { fallbackKey, LAST, parsePurpose, purposeKey } from './purpose.ts';
 import {
   AGENT_KINDS,
   DEFAULT_BASE_URLS,
@@ -70,6 +70,9 @@ export interface EntryModels {
   /** Keeps models as read now; the list as models() answers it. */
   put(models: ModelInfo[]): Promise<ModelList>;
 }
+
+/** A purpose's own choice, or its backup's. */
+export type Which = 'own' | 'fallback';
 
 /** What a purpose resolves to. */
 export type Resolution =
@@ -291,17 +294,29 @@ export class Registry {
       value: this.purposeValue(d.id),
       allowDefault: !!d.allowDefault,
       allowLast: !!d.allowLast,
+      ...(d.fallback ? { fallback: { key: fallbackKey(d.id), value: this.purposeValue(d.id, 'fallback') } } : {}),
     }));
   }
 
-  purposeValue(id: string): string {
+  /** A purpose's value, or its backup's ('' when it takes none). */
+  purposeValue(id: string, which: Which = 'own'): string {
     const d = this.purposes.find((p) => p.id === id);
-    if (!d || !this.#settings) return d?.default ?? '';
+    if (which === 'fallback' && !d?.fallback) return '';
+    const fallback = which === 'fallback' ? '' : (d?.default ?? '');
+    if (!d || !this.#settings) return fallback;
     try {
-      return this.#settings.string(purposeKey(id) as never);
+      return this.#settings.string((which === 'fallback' ? fallbackKey(id) : purposeKey(id)) as never);
     } catch {
-      return d.default ?? '';
+      return fallback;
     }
+  }
+
+  /** Whether a purpose has a backup to run on: its own choice is set (off
+   * stays off) and the backup is another one. */
+  hasFallback(id: string): boolean {
+    const own = this.purposeValue(id).trim();
+    const backup = this.purposeValue(id, 'fallback').trim();
+    return own !== '' && backup !== '' && backup !== own;
   }
 
   // ---- models ----
@@ -347,11 +362,11 @@ export class Registry {
 
   // ---- purposes ----
 
-  /** The entry and model a purpose uses now, or why none. */
-  async resolve(purposeId: string): Promise<Resolution> {
+  /** The entry and model a purpose (or its backup) uses now, or why none. */
+  async resolve(purposeId: string, which: Which = 'own'): Promise<Resolution> {
     const decl = this.purposes.find((p) => p.id === purposeId);
     if (!decl) return { ok: false, code: 'not_configured', status: 400, detail: {} };
-    const p = parsePurpose(this.purposeValue(purposeId));
+    const p = parsePurpose(this.purposeValue(purposeId, which));
     if (!p) return { ok: false, decl, code: 'not_configured', status: 400, detail: {} };
     const detail = { provider: p.provider, ...(p.model ? { model: p.model } : {}) };
     const entry = this.get(p.provider);
@@ -383,15 +398,18 @@ export class Registry {
     return { ok: true, decl, entry, model: p.model, caps };
   }
 
-  /** Resets the purposes that use entry id to their defaults. */
+  /** Resets the purposes and backups that use entry id to their defaults. */
   #releasePurposes(id: string): void {
     if (!this.#settings) return;
     for (const d of this.purposes) {
-      if (parsePurpose(this.purposeValue(d.id))?.provider !== id) continue;
-      try {
-        this.#settings.reset(purposeKey(d.id), '');
-      } catch (e) {
-        this.#log(`ai providers: reset ${purposeKey(d.id)}: ${(e as Error).message}`);
+      for (const which of d.fallback ? (['own', 'fallback'] as const) : (['own'] as const)) {
+        if (parsePurpose(this.purposeValue(d.id, which))?.provider !== id) continue;
+        const key = which === 'fallback' ? fallbackKey(d.id) : purposeKey(d.id);
+        try {
+          this.#settings.reset(key, '');
+        } catch (e) {
+          this.#log(`ai providers: reset ${key}: ${(e as Error).message}`);
+        }
       }
     }
   }

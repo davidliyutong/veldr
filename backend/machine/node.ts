@@ -74,8 +74,8 @@ export interface NodeOptions {
   build?: string;
   /** Reads a connection's peer credentials (tests give another). */
   peerCred?: (c: Socket) => { pid: number; uid: number };
-  /** The executable the vault's MCP command runs (Agent's mcpExe). */
-  mcpExe?: string;
+  /** The executable the commands in <data dir>/bin run (Agent's exe). */
+  exe?: string;
   /** Gets the node's agent once it serves (tests). */
   onAgent?: (agent: Agent) => void;
 }
@@ -246,7 +246,7 @@ export async function runNode(o: NodeOptions): Promise<void> {
       logger: log,
       features: o.features,
       peerCred: o.peerCred,
-      mcpExe: o.mcpExe,
+      exe: o.exe,
       onSessionEnd: left,
     });
     o.onAgent?.(agent);

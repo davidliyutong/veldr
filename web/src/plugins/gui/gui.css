@@ -1,0 +1,395 @@
+/* ---------- program windows (plugins/gui/) ---------- */
+/* The button of a terminal's program windows in its pane's header, wide
+   enough for their count. */
+.pane-plugin-buttons .gui-windows {
+  width: auto;
+  min-width: 1.95rem;
+  gap: 2px;
+  padding: 0 4px;
+}
+/* The status bar's button of every program window, with their count. */
+.gui-count {
+  font-size: var(--fs-sm);
+  font-variant-numeric: tabular-nums;
+}
+.gui-tray {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--ctl-sm);
+  min-height: 0;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-dim);
+  font: inherit;
+  cursor: pointer;
+}
+.gui-tray:hover {
+  color: var(--fg);
+  background: var(--bg-3);
+}
+.gui-tray.attention {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.gui-tray .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+}
+/* A machine's overrides for now, from its note in the status bar. */
+.gui-overrides-card {
+  width: min(360px, calc(100vw - 16px));
+  padding: 8px 10px;
+}
+.pane-plugin-buttons button.attention {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.gui-note .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  flex: none;
+}
+.gui-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-dim);
+}
+button.gui-note {
+  height: var(--ctl-sm);
+  min-height: 0;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+button.gui-note:hover {
+  background: var(--bg-3);
+}
+.gui-note.error {
+  color: var(--error);
+}
+.gui-error {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(420px, calc(100vw - 32px));
+  padding: 10px;
+  white-space: normal;
+}
+.gui-error-title {
+  font-weight: 600;
+}
+.gui-error-hint {
+  line-height: 1.45;
+}
+.gui-error-text {
+  margin: 0;
+  max-height: 30vh;
+  overflow: auto;
+  padding: 6px 8px;
+  border-radius: var(--radius);
+  background: var(--card);
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+.gui-error-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+/* The page of a browser window showing one program window, the virtual
+   keyboard below it while shown. */
+.gui-page {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  overflow: hidden;
+}
+.gui-host {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+}
+.gui-stage {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+}
+.gui-stage canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+}
+.gui-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--overlay);
+  color: var(--fg-dim);
+  pointer-events: none;
+}
+/* Frame statistics (#stats in the address). */
+.gui-stats {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  max-width: calc(100% - 16px);
+  padding: 6px 8px;
+  background: var(--float);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  color: var(--fg-dim);
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  pointer-events: none;
+}
+.gui-banner {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+/* The kit's notices, each a card of its own over the program's picture. */
+.gui-banner > .ui-notice {
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 24px var(--shadow);
+}
+/* Hidden textarea capturing OS IME composition inside a program window. */
+.gui-ime-input {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  margin: 0;
+  opacity: 0;
+  overflow: hidden;
+  resize: none;
+  pointer-events: none;
+}
+/* The toolbar (plugins/gui/GuiToolbar.tsx): at the top edge, behind a handle
+   until the pointer comes to it. */
+.gui-toolbar {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+.gui-toolbar > * {
+  pointer-events: auto;
+}
+.gui-toolbar-bar {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 4px;
+  padding: 3px;
+  background: var(--float);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 24px var(--shadow);
+  transition:
+    transform 0.15s ease,
+    opacity 0.15s ease,
+    visibility 0s linear 0.15s;
+  transform: translateY(calc(-100% - 8px));
+  opacity: 0;
+  visibility: hidden;
+}
+.gui-toolbar[data-shown] .gui-toolbar-bar {
+  transform: none;
+  opacity: 1;
+  visibility: visible;
+  transition:
+    transform 0.15s ease,
+    opacity 0.15s ease;
+}
+/* The IME's mode, a text toggle among the kit's icon buttons. */
+.gui-toolbar-bar .gui-ime-toggle[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.gui-toolbar-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--line-2);
+}
+.gui-toolbar-handle {
+  position: absolute;
+  top: 0;
+  width: 44px;
+  height: 7px;
+  min-height: 0;
+  padding: 0;
+  border: 1px solid var(--line-2);
+  border-top: none;
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
+  background: var(--float);
+  opacity: 0.7;
+  cursor: pointer;
+}
+.gui-toolbar[data-shown] .gui-toolbar-handle {
+  visibility: hidden;
+}
+/* The virtual keyboard (plugins/gui/GuiKeyboard.tsx): 15 key units for the main
+   block, 3 for the navigation keys, as wide as the window allows. */
+.gui-kbd {
+  --u: min(40px, calc((100vw - 28px) / 18.5));
+  --kg: 3px;
+  /* A key's width in key units, which each key sets. */
+  --w: 1;
+  flex: none;
+  display: flex;
+  justify-content: center;
+  gap: calc(var(--u) * 0.5);
+  padding: 6px 8px 8px;
+  background: var(--bg-2);
+  border-top: 1px solid var(--line-2);
+  user-select: none;
+  touch-action: none;
+}
+.gui-kbd-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--kg);
+}
+.gui-kbd-row {
+  display: flex;
+  height: calc(var(--u) * 0.85);
+}
+.gui-kbd-row.gui-kbd-fn {
+  height: calc(var(--u) * 0.65);
+  margin-bottom: calc(var(--u) * 0.15);
+}
+.gui-kbd-gap,
+.gui-kbd-key {
+  flex: none;
+  width: calc(var(--u) * var(--w) - var(--kg));
+  margin-right: var(--kg);
+}
+.gui-kbd-key {
+  height: 100%;
+  min-height: 0;
+  padding: 0 2px;
+  overflow: hidden;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  background: var(--bg-3);
+  color: var(--fg);
+  font-size: calc(var(--u) * 0.3);
+  line-height: 1;
+  white-space: nowrap;
+}
+.gui-kbd-key:active,
+.gui-kbd-key[aria-pressed='true'] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.gui-kbd-key:disabled {
+  opacity: 0.5;
+}
+/* The IME's input mode, in the toolbar. */
+.gui-ime-toggle {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--fg-dim);
+}
+.gui-ime-toggle:hover,
+.gui-ime-toggle.active {
+  color: var(--fg);
+}
+.gui-ime-toggle.active {
+  border-color: var(--accent);
+}
+.gui-state {
+  flex: none;
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
+}
+.gui-state.ready {
+  color: var(--done);
+}
+.gui-state.error {
+  color: var(--error);
+}
+.gui-state.installing,
+.gui-state.starting {
+  color: var(--working);
+}
+/* A machine's GPUs and what overrides its program windows for now
+   (plugins/gui/GuiGpus.tsx). */
+.gui-note.temporary,
+.gui-state.paused {
+  color: var(--warning);
+}
+.gui-gpu-note {
+  font-size: var(--fs-sm);
+  color: var(--warning);
+}
+.gui-gpu-choice .gui-gpu-note {
+  margin-top: 4px;
+}
+.gui-pending {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: var(--fs-sm);
+  color: var(--working);
+}
+.gui-overrides {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+  min-width: min(320px, calc(100vw - 32px));
+}
+.gui-overrides-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-sm);
+  color: var(--fg-dim);
+}
+.gui-override {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.gui-override-label {
+  font-size: var(--fs-sm);
+}

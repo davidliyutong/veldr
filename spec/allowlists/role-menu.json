@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "name": "role-menu",
+  "description": "Menus drawn by hand (an element or component given role=\"menu\") in web/src and mobile/src outside the kit (web/src/ui) as <path>#<count>, where the kit's menu belongs (web/scripts/kitRules.mjs). Shrink-only: stays empty.",
+  "owner": "web/scripts/kitRules.mjs",
+  "entries": []
+}
