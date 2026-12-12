@@ -610,6 +610,7 @@ func TestMultiMiBTransferAndChunkCap(t *testing.T) {
 	srvOpened := srv.expectEvent(5*time.Second, "streamOpened")
 	h := sha256.New()
 	received := 0
+	pendingCredit := uint32(0)
 	deadline := time.After(15 * time.Second)
 	for {
 		select {
@@ -623,6 +624,13 @@ func TestMultiMiBTransferAndChunkCap(t *testing.T) {
 				}
 				h.Write(f.Body)
 				received += len(f.Body)
+				pendingCredit += frame.StreamCreditCharge(len(f.Body))
+				if pendingCredit >= frame.StreamCreditBatchBytes {
+					if err := srv.fw.WriteStreamCredit(srvOpened.StreamID, pendingCredit); err != nil {
+						t.Fatalf("WriteStreamCredit: %v", err)
+					}
+					pendingCredit = 0
+				}
 			} else if f.Type == frame.TypeStreamFin {
 				if f.StreamID != srvOpened.StreamID {
 					t.Fatalf("unexpected fin streamId %d", f.StreamID)
@@ -1014,4 +1022,256 @@ func TestGracefulCloseShutdownEOFAndCancel(t *testing.T) {
 			t.Fatal("runner hung on context cancel")
 		}
 	})
+}
+
+func TestStreamReadCreditBackpressureIsolatesSiblingAndAllowsReset(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv, cli, _ := connectPair(t, ctx)
+
+	// Open Stream A from server and push 6 MiB (> 4 MiB initial credit) while client
+	// drains Stream A frames from stdout without ever sending STREAM_CREDIT back.
+	if err := srv.fw.WriteCommand(frame.Command{Op: "openStream", ReqID: frame.Uint32Ptr(1)}); err != nil {
+		t.Fatal(err)
+	}
+	srvA := srv.expectEvent(5*time.Second, "streamOpened").StreamID
+	if err := srv.fw.WriteStreamData(srvA, bytes.Repeat([]byte("A"), 16*1024)); err != nil {
+		t.Fatal(err)
+	}
+	cliA := cli.expectEvent(5*time.Second, "streamOpened").StreamID
+
+	// Send Stream A data from server honoring server-side STREAM_CREDIT grants.
+	srvSendDone := make(chan struct{})
+	srvStop := make(chan struct{})
+	srvFrames := make(chan frame.Frame, 512)
+	go func() {
+		defer close(srvSendDone)
+		credit := uint32(frame.StreamCreditInitialBytes) - 16*1024
+		chunk := bytes.Repeat([]byte("A"), frame.MaxStreamChunk)
+		sentTotal := 16 * 1024
+		const target = 6 << 20
+		for sentTotal < target {
+			for credit < uint32(len(chunk)) {
+				select {
+				case f, ok := <-srv.frames:
+					if !ok {
+						return
+					}
+					if f.Type == frame.TypeStreamCredit && f.StreamID == srvA {
+						if g, err := frame.DecodeStreamCredit(f.Body); err == nil {
+							credit += g
+						}
+					} else {
+						srvFrames <- f
+					}
+				case <-srvStop:
+					return
+				case <-ctx.Done():
+					return
+				}
+			}
+			if err := srv.fw.WriteStreamData(srvA, chunk); err != nil {
+				return
+			}
+			credit -= uint32(len(chunk))
+			sentTotal += len(chunk)
+		}
+		_ = srv.fw.WriteStreamFin(srvA)
+	}()
+
+	// Drain Stream A frames arriving on client up to the 4 MiB initial read credit
+	// (without sending STREAM_CREDIT back to cli).
+	cliACharged := uint32(0)
+	idleTimer := time.NewTimer(150 * time.Millisecond)
+	defer idleTimer.Stop()
+	for {
+		select {
+		case f := <-cli.frames:
+			if f.Type == frame.TypeStreamData && f.StreamID == cliA {
+				cliACharged += frame.StreamCreditCharge(len(f.Body))
+				if !idleTimer.Stop() {
+					select {
+					case <-idleTimer.C:
+					default:
+					}
+				}
+				idleTimer.Reset(150 * time.Millisecond)
+			}
+		case <-idleTimer.C:
+			goto stalled
+		}
+	}
+
+stalled:
+	if cliACharged == 0 || cliACharged > frame.StreamCreditInitialBytes {
+		t.Fatalf("expected paused Stream A charged bytes in (0, %d], got %d", frame.StreamCreditInitialBytes, cliACharged)
+	}
+
+	// While Stream A is credit-stalled on client, open Stream B and exchange data + datagrams.
+	if err := cli.fw.WriteCommand(frame.Command{Op: "openStream", ReqID: frame.Uint32Ptr(2)}); err != nil {
+		t.Fatal(err)
+	}
+	var cliB uint32
+	deadline := time.After(5 * time.Second)
+	for cliB == 0 {
+		select {
+		case f := <-cli.frames:
+			if f.Type == frame.TypeEvent {
+				ev := decodeEvent(t, f)
+				if ev.Event == "streamOpened" && ev.ReqID != nil && *ev.ReqID == 2 {
+					cliB = ev.StreamID
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out opening sibling Stream B while Stream A paused")
+		}
+	}
+	if err := cli.fw.WriteStreamData(cliB, []byte("hello-B")); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.fw.WriteDatagram([]byte("dg-while-stalled")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stop server bulk pusher so we can inspect server frames cleanly.
+	close(srvStop)
+	<-srvSendDone
+
+	readSrvFrame := func() frame.Frame {
+		select {
+		case f := <-srvFrames:
+			return f
+		case f := <-srv.frames:
+			return f
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for server frame")
+			return frame.Frame{}
+		}
+	}
+
+	gotBData := false
+	gotDG := false
+	for !(gotBData && gotDG) {
+		f := readSrvFrame()
+		switch f.Type {
+		case frame.TypeStreamData:
+			if string(f.Body) == "hello-B" {
+				gotBData = true
+			}
+		case frame.TypeDatagram:
+			if string(f.Body) == "dg-while-stalled" {
+				gotDG = true
+			}
+		}
+	}
+
+	// Resetting paused Stream A from client completes immediately and propagates to server.
+	if err := cli.fw.WriteStreamReset(cliA, "client_cancel"); err != nil {
+		t.Fatal(err)
+	}
+	gotReset := false
+	resetDeadline := time.After(5 * time.Second)
+	for !gotReset {
+		select {
+		case f := <-srvFrames:
+			if f.Type == frame.TypeStreamReset && f.StreamID == srvA {
+				gotReset = true
+			}
+		case f := <-srv.frames:
+			if f.Type == frame.TypeStreamReset && f.StreamID == srvA {
+				gotReset = true
+			}
+		case <-resetDeadline:
+			t.Fatal("timed out waiting for STREAM_RESET on paused Stream A")
+		}
+	}
+}
+
+func TestStreamWriteCreditOverflowSmallChunksDoesNotBlockRunner(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srv, cli, _ := connectPair(t, ctx)
+
+	// Open Stream A from client and never read/grant credit on server so QUIC stream flow
+	// control fills up, then pump > 4 MiB worth of 1-byte chunks (each charged 1 KiB).
+	if err := cli.fw.WriteCommand(frame.Command{Op: "openStream", ReqID: frame.Uint32Ptr(1)}); err != nil {
+		t.Fatal(err)
+	}
+	cliA := cli.expectEvent(5*time.Second, "streamOpened").StreamID
+	if err := cli.fw.WriteStreamData(cliA, []byte("seed")); err != nil {
+		t.Fatal(err)
+	}
+	_ = srv.expectEvent(5*time.Second, "streamOpened")
+
+	// Send enough tiny frames to guarantee exceeding both QUIC stream window and 4 MiB pipe writeCap
+	// (using 1 KiB min charge per frame: 32000 frames = 32 MiB charged, ~32 KiB actual bytes!).
+	// Because WriteStreamPooled is strictly non-blocking, Runner.Run() resets Stream A with
+	// credit_overflow instead of blocking.
+	overflowed := make(chan bool, 1)
+	go func() {
+		gotReset := false
+		gotErr := false
+		for f := range cli.frames {
+			if f.Type == frame.TypeStreamReset && f.StreamID == cliA && string(f.Body) == "credit_overflow" {
+				gotReset = true
+			} else if f.Type == frame.TypeEvent {
+				var ev frame.Event
+				if json.Unmarshal(f.Body, &ev) == nil && ev.Event == "error" && ev.Code == "stream_credit_overflow" {
+					gotErr = true
+				}
+			}
+			if gotReset && gotErr {
+				overflowed <- true
+				return
+			}
+		}
+		overflowed <- false
+	}()
+
+	// Write 1-byte STREAM_DATA frames directly until overflow triggers (well below cap if QUIC drains
+	// some initial bytes, so send 64 KiB chunks first to fill QUIC's initial stream flow window, then
+	// blast tiny 1-byte frames to exercise the 1 KiB minimum charge cap).
+	big := bytes.Repeat([]byte("Z"), frame.MaxStreamChunk)
+	for range 128 {
+		_ = cli.fw.WriteStreamData(cliA, big)
+	}
+	for range 5000 {
+		select {
+		case ok := <-overflowed:
+			if !ok {
+				t.Fatal("helper stdout closed before credit_overflow")
+			}
+			goto afterOverflow
+		default:
+		}
+		_ = cli.fw.Write(frame.Frame{Type: frame.TypeStreamData, StreamID: cliA, Body: []byte{0x42}})
+	}
+
+	select {
+	case ok := <-overflowed:
+		if !ok {
+			t.Fatal("helper stdout closed before credit_overflow")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stream_credit_overflow reset")
+	}
+
+afterOverflow:
+	// Runner must still be responsive and healthy for datagrams after Stream A overflowed.
+	if err := cli.fw.WriteDatagram([]byte("alive-after-overflow")); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case f := <-srv.frames:
+			if f.Type == frame.TypeDatagram && string(f.Body) == "alive-after-overflow" {
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for datagram after credit overflow")
+		}
+	}
 }

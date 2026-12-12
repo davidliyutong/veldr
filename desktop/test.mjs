@@ -36,6 +36,7 @@ const tests = [
   'protocol',
   'relay',
   'remoteForwards',
+  'remoteRouter',
   'screenshotMode',
   'startup',
   'titlebar',

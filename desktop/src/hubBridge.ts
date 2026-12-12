@@ -13,7 +13,7 @@
 // (the answer an untracked view gets), and it hears takeover events of its
 // own views only. A hub never sees, reads, drives, locks or unlocks a view of
 // another hub's window, the local hub's included.
-import type { DesktopRpcEvent, DesktopRpcRequest, DesktopRpcResponse } from '../../backend/hosts/desktop/bridge';
+import type { DesktopRpcEvent, DesktopRpcRequest, DesktopRpcResponse } from '../../backend/hosts/desktop/control';
 import {
   normalizeCdpAction,
   type BrowserCdpController,

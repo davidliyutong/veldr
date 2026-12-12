@@ -28,6 +28,8 @@ const { basename, dirname, extname, join } = posix;
 const MAX_LIST = 20000;
 /** Bounds the paths of one archive. */
 const MAX_ARCHIVE_PATHS = 1000;
+/** Expanded yamux receive window for bulk file uploads (4 MiB). */
+const BULK_STREAM_WINDOW = 4 << 20;
 /** How a file to read is opened: never blocking on a FIFO, never a
  * terminal's controlling one. */
 export { READ_FLAGS };
@@ -222,6 +224,7 @@ async function writeUpload(conn: Conn, h: Header, path: string, pending?: string
   // nobody handles, which ends the node.
   try {
     try {
+      st.growWindow?.(BULK_STREAM_WINDOW);
       await writeLine(st, { ok: true });
     } catch (e) {
       await fh.close();

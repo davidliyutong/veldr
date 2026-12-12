@@ -1,5 +1,5 @@
 // Shared types, constants, and key/address validation helpers for desktop remote Hubs.
-import type { ChannelClient } from '../../../backend/hosts/desktop/bridge';
+import type { ChannelClient } from '../../../backend/kernel/hublink/bridge';
 import { PAIRING_CODE_CAPABILITY, type HublinkSession, type Transport } from '../../../backend/shared/proto/hublink/index';
 import {
   CONTRACT_LIMITS,

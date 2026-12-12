@@ -1,7 +1,7 @@
-// Server and client WebSocket channel bridging over Hublink L1 streams.
-import type { HublinkSession } from '#shared/proto/hublink/session.ts';
-import type { Channel, ChannelHandlers, ChannelOpen } from '../../channel.ts';
-import { HublinkStreamPort } from '#shared/proto/hublink/streamport.ts';
+// Unified server and client WebSocket channel bridging over ports (Hublink L1
+// streams and MessagePorts).
+import type { Channel, ChannelHandlers, ChannelOpen } from '../../channel';
+import { HublinkStreamPort } from '../../../shared/proto/hublink/streamport';
 import {
   ABNORMAL,
   ACK_BYTES,
@@ -16,14 +16,28 @@ import {
   exceedsLimit,
   isChannelControl,
   later,
+  utf8Encoder,
   type ChannelControl,
   type ChannelHead,
   type HublinkChannelClient,
+  type StreamOpener,
   type StreamPort,
+  type Timer,
   type Upgrade,
-} from './wire.ts';
+} from './wire';
 
-/** Server side of a WebSocket channel stream over hublink. */
+/** Gives the peer time to receive a refusal before releasing this port. */
+export function refuseChannel(port: StreamPort, reason: string): void {
+  try {
+    port.post({ t: 'close', code: ABNORMAL, reason } satisfies ChannelControl);
+  } catch {
+    port.close();
+    return;
+  }
+  later(() => port.close(), CLOSE_WAIT_MS);
+}
+
+/** Server side of a WebSocket channel over a bridged stream/port. */
 export async function serveHublinkChannel(
   port: StreamPort,
   head: ChannelHead,
@@ -80,12 +94,7 @@ export async function serveHublinkChannel(
     } catch {
       // not JSON
     }
-    try {
-      port.post({ t: 'close', code: ABNORMAL, reason: reason.slice(0, 120) } satisfies ChannelControl);
-    } catch {
-      // ignore
-    }
-    later(() => port.close(), CLOSE_WAIT_MS);
+    refuseChannel(port, reason.slice(0, 120));
     markDone();
     return;
   }
@@ -93,7 +102,7 @@ export async function serveHublinkChannel(
   let sent = 0;
   let acked = 0;
   let closed = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timer: Timer;
   let handlers: ChannelHandlers | undefined;
   const onSessionAbort = () => {
     ch.close(ABNORMAL, 'session closed');
@@ -182,18 +191,14 @@ export async function serveHublinkChannel(
   if (closedEarly || opts.sessionSignal?.aborted) gone();
 }
 
-/** Client helper: opens a WebSocket channel stream over an established HublinkSession. */
-export function openHublinkChannel(
-  session: HublinkSession,
-  head: ChannelHead,
+/** Client side of a WebSocket channel over an already-opened bridged stream/port. */
+export function channelClient(
+  port: StreamPort,
   on: { open?(): void; message(data: string | Uint8Array): void; close?(code: number, reason: string): void },
 ): HublinkChannelClient {
-  const openPayload = Buffer.from(JSON.stringify({ t: 'channel', head }), 'utf8');
-  const stream = session.openStream({ kind: 'channel', payload: openPayload });
-  const port = new HublinkStreamPort('client', stream);
   let state: 'connecting' | 'open' | 'closing' | 'closed' = 'connecting';
   let unacked = 0;
-  let ackTimer: ReturnType<typeof setTimeout> | undefined;
+  let ackTimer: Timer;
   const ack = () => {
     if (ackTimer !== undefined) clearTimeout(ackTimer);
     ackTimer = undefined;
@@ -223,10 +228,10 @@ export function openHublinkChannel(
         state = 'open';
         on.open?.();
       } else if (m.t === 'close') {
-        ended(m.code, m.reason);
+        ended(typeof m.code === 'number' ? m.code : 1005, typeof m.reason === 'string' ? m.reason : '');
       }
     },
-    () => ended(ABNORMAL, ''),
+    () => ended(ABNORMAL, port.closeReason || ''),
   );
   return {
     send(data) {
@@ -239,4 +244,16 @@ export function openHublinkChannel(
       later(() => ended(code, reason), CLOSE_WAIT_MS);
     },
   };
+}
+
+/** Client helper: opens a WebSocket channel stream over an established HublinkSession or Multiplexer. */
+export function openHublinkChannel(
+  session: StreamOpener,
+  head: ChannelHead,
+  on: { open?(): void; message(data: string | Uint8Array): void; close?(code: number, reason: string): void },
+): HublinkChannelClient {
+  const openPayload = utf8Encoder.encode(JSON.stringify({ t: 'channel', head }));
+  const stream = session.openStream({ kind: 'channel', payload: openPayload });
+  const port = new HublinkStreamPort('client', stream);
+  return channelClient(port, on);
 }

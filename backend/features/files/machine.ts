@@ -45,6 +45,8 @@ const { basename, dirname, extname, join } = posix;
 
 /** Bounds the paths of one trash, remove, move or copy. */
 export const MAX_PATHS = 1000;
+/** Expanded yamux receive window for bulk file uploads/writes (4 MiB). */
+const BULK_STREAM_WINDOW = 4 << 20;
 
 export interface FilesOptions {
   /** How long a stat waits for its paths. */
@@ -425,6 +427,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
           const abs = g.resolveSave(await target(g.resolveSave(p.path)));
           const w = { expect: p.expect, force: p.force };
           await precondition(abs, w);
+          s.stream.growWindow?.(BULK_STREAM_WINDOW);
           await s.reply();
           const parts: Buffer[] = [];
           let size = 0;
@@ -460,6 +463,7 @@ export const filesMachine = (o: FilesOptions = {}) =>
             abs = g.resolve(await target(abs));
             await checkUploadReplaceTarget(abs);
           }
+          s.stream.growWindow?.(BULK_STREAM_WINDOW);
           await s.reply();
           let e: Entry;
           try {

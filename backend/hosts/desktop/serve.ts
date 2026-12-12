@@ -1,22 +1,12 @@
-// The hub process's side of the desktop bridge (bridge.ts): it starts the
-// hub when the main process says so, answers each request and adopts each
-// channel the main process hands it, and stops the hub when told (or when
-// its stdin pipe closes). Nothing here listens on TCP: the app's windows
-// reach the hub only through its main process.
+// The hub process's side of the desktop bridge (kernel/hublink/bridge.ts +
+// control.ts): it starts the hub when the main process says so, answers each
+// request and adopts each channel the main process hands it, and stops the hub
+// when told (or when its stdin pipe closes). Nothing here listens on TCP: the
+// app's windows reach the hub only through its main process.
 import type { Hub } from '#kernel/hub.ts';
+import { serveHublinkChannel, serveHublinkRequest, type Port } from '#kernel/hublink/bridge.ts';
 import type { Composed } from '#hosts/common/compose.ts';
-import {
-  serveChannel,
-  serveRequest,
-  type DesktopControlChannel,
-  type DesktopRpcEvent,
-  type DesktopRpcRequest,
-  type DesktopRpcResponse,
-  type HubStart,
-  type FromHub,
-  type Port,
-  type ToHub,
-} from './bridge.ts';
+import type { DesktopControlChannel, DesktopRpcEvent, DesktopRpcRequest, DesktopRpcResponse, FromHub, HubStart, ToHub } from './control.ts';
 
 /** What the parent control channel gives: a message's data and the virtual
  * ports sent with it (muxChild on stdio, or a test's stand-in). */
@@ -128,13 +118,18 @@ export function serveParent<P>(parent: Parent<P>, o: ServeOptions<P>): void {
         return;
       }
       case 'request':
-        if (port) void serveRequest(o.port(port), m.head, answer).catch((err) => o.logger(`request: ${(err as Error).message}`));
+        if (port) void serveHublinkRequest(o.port(port), m.head, answer).catch((err) => o.logger(`request: ${(err as Error).message}`));
         return;
       case 'channel':
         if (port)
-          void serveChannel(o.port(port), m.head, (req, upgrade) => (hub ? hub.fetch(req, { desktop: true, upgrade }) : answer(req)), {
-            maxMessage: o.maxMessage,
-          }).catch((err) => o.logger(`channel: ${(err as Error).message}`));
+          void serveHublinkChannel(
+            o.port(port),
+            m.head,
+            (req, upgrade) => (hub ? hub.fetch(req, { desktop: true, upgrade }) : answer(req)),
+            {
+              maxMessage: o.maxMessage,
+            },
+          ).catch((err) => o.logger(`channel: ${(err as Error).message}`));
         return;
       case 'rpc_res':
         for (const fn of [...rpcResponseListeners]) fn(m.res);

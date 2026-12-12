@@ -75,7 +75,7 @@ import { providersFeature } from '#features/providers/hub.ts';
 import { vscodeFeatures } from '#features/vscode/hub.ts';
 import { whiteboardFeature } from '#features/whiteboard/hub.ts';
 import { collabFeature } from '#features/collab/hub.ts';
-import type { DesktopControlChannel } from '#hosts/desktop/bridge.ts';
+import type { DesktopControlChannel } from '#hosts/desktop/control.ts';
 import { buildCollabChatBridge, buildCollabDesktopBrowserBridge, buildCollabTerminalBridge } from './collab-bridge.ts';
 
 /** What the features take from the host. */

@@ -7,14 +7,18 @@ import {
   QUIC_FRAME_OVERHEAD,
   QUIC_MAX_FRAME_BODY,
   QUIC_MAX_WRITE_CHUNK,
+  QUIC_STREAM_CREDIT_MIN_CHARGE,
   QuicFrameDecoder,
   QuicFrameType,
   QuicFramingError,
   QuicMux,
   QuicMuxError,
+  decodeQuicStreamCredit,
   encodeQuicCommand,
   encodeQuicEvent,
   encodeQuicFrame,
+  encodeQuicStreamCredit,
+  quicStreamCreditCharge,
   type QuicCommand,
   type QuicEvent,
   type QuicHelperProcess,
@@ -241,7 +245,19 @@ describe('QuicMux binary framing', () => {
     );
 
     // Unknown frame type encode rejected
-    expect(() => encodeQuicFrame({ type: 0x07 as typeof QuicFrameType.Cmd, streamId: 0, body: Buffer.alloc(0) })).toThrow(QuicFramingError);
+    expect(() => encodeQuicFrame({ type: 0x08 as typeof QuicFrameType.Cmd, streamId: 0, body: Buffer.alloc(0) })).toThrow(QuicFramingError);
+
+    // STREAM_CREDIT codec round-trip and min-charge accounting
+    const creditWire = encodeQuicStreamCredit(42, 256 << 10);
+    expect(creditWire.length).toBe(QUIC_FRAME_OVERHEAD + 4);
+    expect(creditWire[4]).toBe(QuicFrameType.StreamCredit);
+    expect(creditWire.readUInt32BE(5)).toBe(42);
+    expect(decodeQuicStreamCredit(creditWire.subarray(9))).toBe(256 << 10);
+    expect(decodeQuicStreamCredit(Buffer.alloc(4))).toBeNull();
+    expect(decodeQuicStreamCredit(Buffer.alloc(2))).toBeNull();
+    expect(quicStreamCreditCharge(0)).toBe(0);
+    expect(quicStreamCreditCharge(1)).toBe(QUIC_STREAM_CREDIT_MIN_CHARGE);
+    expect(quicStreamCreditCharge(4096)).toBe(4096);
 
     // Oversized decode rejected immediately on the 4-byte length prefix alone
     const decBig = new QuicFrameDecoder();
@@ -431,35 +447,160 @@ describe('QuicMux lifecycle & streams', () => {
     mux.close();
   });
 
-  test('incoming STREAM_DATA applies backpressure to helper stdout and resumes when drained', async () => {
+  test('per-stream receive credit isolates paused Stream A from Stream B, datagrams, and StreamReset without pausing stdout', async () => {
     const h = makeFakeHelper();
     const mux = new QuicMux({
       process: h.proc,
-      recvHighWaterMark: 1024,
-      recvLowWaterMark: 512,
+      streamCreditWindow: 8192,
+      streamCreditBatch: 2048,
     });
     h.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
     await mux.start();
-    h.onCommand((c) => c.op === 'dial' && h.emitEvent({ event: 'connected', remoteAddr: c.addr, datagrams: false }));
+    h.onCommand((c) => c.op === 'dial' && h.emitEvent({ event: 'connected', remoteAddr: c.addr, datagrams: true }));
     await mux.dial({ addr: '127.0.0.1:4444', peerSpkiSha256: SPKI_B, token: 't' });
 
+    const dgrams: string[] = [];
+    mux.onDatagram((d) => dgrams.push(Buffer.from(d).toString('utf8')));
+
     h.emitEvent({ event: 'streamOpened', streamId: 20, initiator: 'remote' });
-    const stream = await mux.accept();
-    stream.pause();
+    h.emitEvent({ event: 'streamOpened', streamId: 24, initiator: 'remote' });
+    const streamA = await mux.accept();
+    const streamB = await mux.accept();
+    streamA.pause();
 
-    // Push 1600 bytes (> 1024 highWaterMark) without reading -> stdout pauses
-    h.emitFrame({ type: QuicFrameType.StreamData, streamId: 20, body: Buffer.alloc(800, 1) });
-    h.emitFrame({ type: QuicFrameType.StreamData, streamId: 20, body: Buffer.alloc(800, 2) });
-    expect(h.proc.stdout.isPaused()).toBe(true);
-
-    // Reading drains queue and resumes stdout
-    const got = readAll(stream);
-    h.emitFrame({ type: QuicFrameType.StreamFin, streamId: 20, body: Buffer.alloc(0) });
-    const buf = await got;
-    expect(buf.length).toBe(1600);
-    expect(buf.subarray(0, 800).every((b) => b === 1)).toBe(true);
-    expect(buf.subarray(800).every((b) => b === 2)).toBe(true);
+    // Push 8 KiB onto paused Stream A -> stdout MUST NEVER pause.
+    for (let i = 0; i < 4; i++) {
+      h.emitFrame({ type: QuicFrameType.StreamData, streamId: 20, body: Buffer.alloc(2048, i + 1) });
+    }
     expect(h.proc.stdout.isPaused()).toBe(false);
+    // Zero credit granted for Stream A while paused.
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamCredit && f.streamId === 20).length).toBe(0);
+
+    // Sibling Stream B and DATAGRAM remain completely unblocked bidirectionally.
+    const bRead = readAll(streamB);
+    h.emitFrame({ type: QuicFrameType.StreamData, streamId: 24, body: Buffer.from('sibling-ok') });
+    h.emitFrame({ type: QuicFrameType.StreamFin, streamId: 24, body: Buffer.alloc(0) });
+    h.emitFrame({ type: QuicFrameType.Datagram, streamId: 0, body: Buffer.from('dg-while-A-paused') });
+    expect((await bRead).toString()).toBe('sibling-ok');
+    expect(dgrams).toEqual(['dg-while-A-paused']);
+    expect(mux.sendDatagram(Buffer.from('dg-out'))).toBe(true);
+
+    // Consuming Stream A while open emits batched STREAM_CREDIT frames totaling the charged bytes.
+    const aChunks: Buffer[] = [];
+    let aBytes = 0;
+    const aDrained = new Promise<void>((resolve) => {
+      streamA.on('data', (c: Buffer) => {
+        aChunks.push(c);
+        aBytes += c.length;
+        if (aBytes >= 8192) resolve();
+      });
+    });
+    streamA.resume();
+    await aDrained;
+    const credits = h.receivedFrames
+      .filter((f) => f.type === QuicFrameType.StreamCredit && f.streamId === 20)
+      .map((f) => decodeQuicStreamCredit(f.body)!);
+    expect(credits.reduce((a, b) => a + b, 0)).toBe(8192);
+
+    const aEnded = new Promise<void>((resolve) => streamA.once('end', resolve));
+    h.emitFrame({ type: QuicFrameType.StreamFin, streamId: 20, body: Buffer.alloc(0) });
+    await aEnded;
+    expect(Buffer.concat(aChunks).length).toBe(8192);
+
+    // Destroying a paused Stream C sends STREAM_RESET immediately with no deadlock.
+    h.emitEvent({ event: 'streamOpened', streamId: 28, initiator: 'remote' });
+    const streamC = await mux.accept();
+    streamC.pause();
+    h.emitFrame({ type: QuicFrameType.StreamData, streamId: 28, body: Buffer.alloc(4096, 9) });
+    streamC.on('error', () => {});
+    streamC.destroy(new Error('cancel_paused'));
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamReset && f.streamId === 28).length).toBe(1);
+    expect(h.proc.stdout.isPaused()).toBe(false);
+
+    mux.close();
+  });
+
+  test('per-stream outbound credit enforces 1 KiB min charge, pauses only stalled Stream A, and resumes on STREAM_CREDIT', async () => {
+    const h = makeFakeHelper();
+    const mux = new QuicMux({
+      process: h.proc,
+      streamCreditWindow: 4096,
+      streamCreditBatch: 1024,
+    });
+    h.emitEvent({ event: 'ready', version: 1, spkiSha256: SPKI_A });
+    await mux.start();
+    let nextId = 4;
+    h.onCommand((c) => {
+      if (c.op === 'dial') h.emitEvent({ event: 'connected', remoteAddr: c.addr, datagrams: true });
+      if (c.op === 'openStream') {
+        const sid = nextId;
+        nextId += 4;
+        h.emitEvent({ event: 'streamOpened', reqId: c.reqId, streamId: sid, initiator: 'local' });
+      }
+    });
+    await mux.dial({ addr: '127.0.0.1:4444', peerSpkiSha256: SPKI_B, token: 't' });
+
+    const streamA = await mux.open();
+    const streamB = await mux.open();
+
+    // Send 4 tiny 1-byte chunks on Stream A -> each charges 1 KiB (4096 total = full window).
+    for (let i = 0; i < 4; i++) {
+      await new Promise<void>((resolve, reject) => streamA.write(Buffer.from([i]), (e?: Error | null) => (e ? reject(e) : resolve())));
+    }
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamData && f.streamId === streamA.id).length).toBe(4);
+
+    // 5th tiny chunk must block waiting on Stream A credit without hitting stdin.
+    let fifthDone = false;
+    const fifthP = new Promise<void>((resolve, reject) =>
+      streamA.write(Buffer.from([99]), (e?: Error | null) => {
+        fifthDone = true;
+        if (e) reject(e);
+        else resolve();
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(fifthDone).toBe(false);
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamData && f.streamId === streamA.id).length).toBe(4);
+
+    // Sibling Stream B and DATAGRAM continue writing immediately while Stream A is credit-blocked.
+    await new Promise<void>((resolve, reject) =>
+      streamB.write(Buffer.from('b-not-blocked'), (e?: Error | null) => (e ? reject(e) : resolve())),
+    );
+    expect(mux.sendDatagram(Buffer.from('dg-not-blocked'))).toBe(true);
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamData && f.streamId === streamB.id).length).toBe(1);
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.Datagram).length).toBe(1);
+
+    // Granting 1 KiB STREAM_CREDIT to Stream A immediately unblocks the 5th chunk (re-exhausting credit).
+    h.emitRaw(encodeQuicStreamCredit(streamA.id, 1024));
+    await fifthP;
+    expect(fifthDone).toBe(true);
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamData && f.streamId === streamA.id).length).toBe(5);
+
+    // Block Stream A on outbound credit again, then destroy() it: STREAM_RESET must
+    // fire immediately and reject the pending write without deadlocking sibling streams.
+    streamA.on('error', () => {});
+    let sixthErr: Error | null | undefined;
+    const sixthSettled = new Promise<void>((resolve) =>
+      streamA.write(Buffer.from([100]), (e?: Error | null) => {
+        sixthErr = e;
+        resolve();
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamData && f.streamId === streamA.id).length).toBe(5);
+
+    streamA.destroy(new Error('cancel_write_blocked'));
+    await sixthSettled;
+    expect(sixthErr).toBeInstanceOf(Error);
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamReset && f.streamId === streamA.id).length).toBe(1);
+
+    // Sibling Stream B and datagrams still work cleanly after cancelling write-blocked Stream A.
+    await new Promise<void>((resolve, reject) =>
+      streamB.write(Buffer.from('b-after-reset'), (e?: Error | null) => (e ? reject(e) : resolve())),
+    );
+    expect(mux.sendDatagram(Buffer.from('dg-after-reset'))).toBe(true);
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.StreamData && f.streamId === streamB.id).length).toBe(2);
+    expect(h.receivedFrames.filter((f) => f.type === QuicFrameType.Datagram).length).toBe(2);
 
     mux.close();
   });

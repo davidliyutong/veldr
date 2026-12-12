@@ -5,7 +5,7 @@
 // then reaches only the browser views of that hub's windows. The hub sends
 // its `read_browser` / `browser_act` / takeover calls on it, the app answers
 // them and pushes its takeover events (DesktopControlMessage of
-// backend/hosts/desktop/bridge.ts, whose desktopControlOverChannel is the
+// backend/hosts/desktop/control.ts, whose desktopControlOverChannel is the
 // hub's side).
 //
 // Only a hub whose hello offers BROWSER_CONTROL_CAPABILITY gets one (an
@@ -13,7 +13,8 @@
 // session: it closes, and the hub is detached, when the session goes
 // (disconnect, revocation, removal) or the hub closes it (a refusal: a user
 // below operate). Nothing is retried until the next session.
-import type { ChannelClient, DesktopControlMessage, DesktopRpcRequest } from '../../backend/hosts/desktop/bridge';
+import type { DesktopControlMessage, DesktopRpcRequest } from '../../backend/hosts/desktop/control';
+import type { ChannelClient } from '../../backend/kernel/hublink/bridge';
 import type { HublinkSession } from '../../backend/shared/proto/hublink/index';
 import type { DesktopBrowserBridge } from './hubBridge';
 import { openHublinkChannel } from './remoteRouter';

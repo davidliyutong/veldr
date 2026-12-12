@@ -1,7 +1,7 @@
 // Session permissions, remote hub protocol routing, web-contents navigation guards,
 // and renderer MessagePort channel dispatch for the desktop main process.
 import { app, ipcMain, MessageChannelMain, session, shell, systemPreferences, type Session } from 'electron';
-import { electronPort, refuseChannel, type ElectronPort } from '../../../backend/hosts/desktop/bridge';
+import { electronPort, refuseChannel, type ElectronPort } from '../../../backend/kernel/hublink/bridge';
 import { channels } from '../bridge';
 import { channelHead, isChannelId } from '../hub';
 import { parseRemoteHubOrigin, remoteHubOrigin, remoteHubPartition } from '../origin';

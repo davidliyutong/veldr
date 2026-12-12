@@ -83,9 +83,9 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	readCh := make(chan readResult, 16)
 	go func() {
-		br := bufio.NewReaderSize(r.in, 64*1024)
+		br := bufio.NewReaderSize(r.in, frame.StdioBufSize)
 		for {
-			f, readErr := frame.ReadFrame(br)
+			f, readErr := frame.ReadFramePooled(br)
 			readCh <- readResult{frame: f, err: readErr}
 			if readErr != nil {
 				close(readCh)
@@ -124,6 +124,13 @@ func (r *Runner) HasActiveSession() bool {
 }
 
 func (r *Runner) dispatch(ctx context.Context, f frame.Frame) (shutdown bool) {
+	releaseBuf := true
+	defer func() {
+		if releaseBuf && f.Pooled {
+			frame.PutBodyBuf(f.Body)
+		}
+	}()
+
 	switch f.Type {
 	case frame.TypeCmd:
 		var cmd frame.Command
@@ -137,7 +144,8 @@ func (r *Runner) dispatch(ctx context.Context, f frame.Frame) (shutdown bool) {
 			return false
 		}
 		if sess := r.getActive(); sess != nil {
-			sess.WriteStream(f.StreamID, f.Body)
+			releaseBuf = false
+			sess.WriteStreamPooled(f.StreamID, f.Body, f.Pooled)
 		}
 		return false
 	case frame.TypeStreamFin:
@@ -154,6 +162,20 @@ func (r *Runner) dispatch(ctx context.Context, f frame.Frame) (shutdown bool) {
 		}
 		if sess := r.getActive(); sess != nil {
 			sess.ResetStream(f.StreamID)
+		}
+		return false
+	case frame.TypeStreamCredit:
+		if f.StreamID == 0 {
+			r.sendError(nil, "invalid_credit", "STREAM_CREDIT requires non-zero streamId")
+			return false
+		}
+		grant, err := frame.DecodeStreamCredit(f.Body)
+		if err != nil {
+			r.sendError(nil, "invalid_credit", err.Error())
+			return false
+		}
+		if sess := r.getActive(); sess != nil {
+			sess.GrantStreamCredit(f.StreamID, grant)
 		}
 		return false
 	case frame.TypeDatagram:
@@ -277,6 +299,9 @@ func (r *Runner) sessionCallbacks(slot *activeSlot) Callbacks {
 		},
 		OnStreamReset: func(streamID uint32, code string) {
 			_ = r.fw.WriteStreamReset(streamID, code)
+		},
+		OnStreamCredit: func(streamID, grantBytes uint32) {
+			_ = r.fw.WriteStreamCredit(streamID, grantBytes)
 		},
 		OnDatagram: func(data []byte) {
 			_ = r.fw.WriteDatagram(data)

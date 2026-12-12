@@ -90,7 +90,7 @@ func (r *Runner) Run(ctx context.Context) error {
 
 	readCh := make(chan readResult, 16)
 	go func() {
-		br := bufio.NewReaderSize(r.in, 64*1024)
+		br := bufio.NewReaderSize(r.in, proto.StdioBufSize)
 		for {
 			frame, err := proto.ReadFrame(br)
 			readCh <- readResult{frame: frame, err: err}
@@ -152,6 +152,19 @@ func (r *Runner) dispatch(f proto.Frame) (shutdown bool) {
 		if err := sess.Send(f.Lane, f.Body); err != nil {
 			r.sendError(f.SID, "send_failed", err.Error(), "data")
 		}
+		return false
+	case proto.FrameCredit:
+		grant, err := proto.DecodeCreditBody(f.Body)
+		if err != nil {
+			r.sendError(f.SID, "invalid_credit", err.Error(), "credit")
+			return false
+		}
+		sess := r.getSession(f.SID)
+		if sess == nil {
+			// Credit may arrive concurrently with session teardown; ignore cleanly.
+			return false
+		}
+		sess.GrantRecvCredit(f.Lane, grant)
 		return false
 	default:
 		r.sendError(f.SID, "unexpected_frame_type", fmt.Sprintf("host sent unexpected frame type 0x%02x", f.Type), "")
@@ -281,6 +294,7 @@ func (r *Runner) handleInit(sid uint32, cmd proto.Command) {
 		ICEServers:      iceServers,
 		HighWaterMark:   cmd.HighWaterMark,
 		LowWaterMark:    cmd.LowWaterMark,
+		InboundCredit:   cmd.InboundCredit,
 		MaxMessageSize:  cmd.MaxMessageSize,
 		MaxMessageCap:   cmd.MaxMessageCap,
 		EnableMedia:     enableMedia,
@@ -297,6 +311,9 @@ func (r *Runner) handleInit(sid uint32, cmd proto.Command) {
 		},
 		OnDrain: func(lane proto.LaneID, buffered uint64) {
 			_ = r.fw.WriteDrain(sid, lane, buffered)
+		},
+		OnCredit: func(lane proto.LaneID, grant uint32) {
+			_ = r.fw.WriteCredit(sid, lane, grant)
 		},
 		OnEvent: func(ev proto.Event) {
 			_ = r.fw.WriteEvent(sid, ev)

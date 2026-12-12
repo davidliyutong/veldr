@@ -17,13 +17,12 @@ import vm from 'node:vm';
 import type { WindowOpenHandlerResponse } from 'electron';
 import {
   desktopControlOverChannel,
-  serveChannel,
-  type ChannelHead,
   type DesktopControlChannel,
   type DesktopRpcEvent,
   type DesktopRpcRequest,
   type DesktopRpcResponse,
-} from '../../backend/hosts/desktop/bridge';
+} from '../../backend/hosts/desktop/control';
+import { serveHublinkChannel as serveChannel, type ChannelHead } from '../../backend/kernel/hublink/bridge';
 import { NAME, SLUG } from '../../backend/shared/lib/brand';
 import type { ViewRect } from '../../web/src/host/contract';
 import {

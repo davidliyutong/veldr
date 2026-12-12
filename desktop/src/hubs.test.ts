@@ -5,13 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  bytes as asBytes,
-  serveChannel,
-  serveRequest,
+  asBytes,
+  serveHublinkChannel as serveChannel,
+  serveHublinkRequest as serveRequest,
   type ChannelHead,
   type Port,
   type RequestHead,
-} from '../../backend/hosts/desktop/bridge';
+} from '../../backend/kernel/hublink/bridge';
 import {
   acceptServerSession,
   CancelCode,

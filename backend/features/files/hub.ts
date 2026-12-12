@@ -63,6 +63,8 @@ const STAT_MS = 20_000;
 const MAX_BODY = 1 << 20;
 /** Bounds a save, its text sent and its answer. */
 const WRITE_MS = 2 * 60_000;
+/** Expanded yamux receive window for bulk file/archive streams (4 MiB). */
+const BULK_STREAM_WINDOW = 4 << 20;
 
 const noStore = (c: Ctx) => c.header('Cache-Control', 'no-store');
 const queryOf = (c: Ctx) => new URL(c.req.url).searchParams;
@@ -419,6 +421,7 @@ async function openSourceFile(
     conn.stream.destroy();
     throw new Fail('too_large', 413, 'file too large');
   }
+  conn.stream.growWindow?.(BULK_STREAM_WINDOW);
   return { src, conn, stat: st };
 }
 
@@ -565,6 +568,7 @@ async function download(ctx: FeatureContext, c: Ctx, t: Followed): Promise<Respo
   let body;
   try {
     const { conn } = await m.open({ op: Op.FsArchive, paths, chunked: true }, { signal: t.signal });
+    conn.stream.growWindow?.(BULK_STREAM_WINDOW);
     body = agentBody(conn, 'chunked', t);
   } catch (e) {
     throw new TransferFail(404, (e as Error).message, failCode(e));

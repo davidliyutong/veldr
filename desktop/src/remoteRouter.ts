@@ -16,39 +16,26 @@
 //   - Also provides `RemoteHubEndpoint` for `VscodeHost` so isolated-origin
 //     VS Code panes for a remote Hub tunnel over that Hub's hublink session.
 import {
+  bridgeRequest,
   channelClient,
+  classifyHttpStreamKind,
+  HublinkStreamPort,
   pipePort,
   refuseChannel,
-  request as bridgeRequest,
   type ChannelClient,
   type ChannelHead,
   type Port,
   type RequestHead,
-} from '../../backend/hosts/desktop/bridge';
+} from '../../backend/kernel/hublink/bridge';
 import { routeOwner, wsEndpointOwner, type Owner } from '../../backend/kernel/ownership';
-import {
-  CancelCode,
-  HUBLINK_API_VERSION,
-  type HublinkSession,
-  type MuxStream,
-  type StreamKind,
-} from '../../backend/shared/proto/hublink/index';
-import { HublinkStreamPort } from '../../backend/shared/proto/hublink/streamport';
+import { CancelCode, HUBLINK_API_VERSION, type HublinkSession, type MuxStream } from '../../backend/shared/proto/hublink/index';
 import type { HubConnectionState } from '../../web/src/host/contract';
 import { APP_HOST, APP_ORIGIN, remoteHubOrigin } from './origin';
 
 export const SUPPORTED_API_MIN = HUBLINK_API_VERSION;
 export const SUPPORTED_API_MAX = HUBLINK_API_VERSION;
 
-/** Selects the hublink L1 stream kind (and therefore lane pair) for an HTTP
- * request (PLAN.md §6.2): uploads use bulk outbound, downloads use bulk inbound,
- * and control requests use control both ways. */
-export function chooseRequestStreamKind(method: string, pathname: string): Extract<StreamKind, 'request' | 'upload' | 'download'> {
-  const m = method.toUpperCase();
-  if (m === 'POST' && /^\/api\/m\/[^/]+\/(?:upload|p\/files\/(?:upload|write))$/.test(pathname)) return 'upload';
-  if (m === 'GET' && /^\/api\/m\/[^/]+\/(?:download|file)$/.test(pathname)) return 'download';
-  return 'request';
-}
+export { classifyHttpStreamKind as chooseRequestStreamKind };
 
 /** Sends an HTTP Request over an authenticated hublink session using bridge framing. */
 export async function sendHublinkRequest(session: HublinkSession, req: Request): Promise<Response> {
@@ -64,7 +51,7 @@ export async function sendHublinkRequest(session: HublinkSession, req: Request):
   const hasBody = req.body !== null && req.method !== 'GET' && req.method !== 'HEAD';
   const head: RequestHead = { method: req.method, url: targetUrl, headers, body: hasBody };
   const openPayload = Buffer.from(JSON.stringify({ t: 'request', head }), 'utf8');
-  const kind = chooseRequestStreamKind(req.method, u.pathname);
+  const kind = classifyHttpStreamKind(req.method, u.pathname);
   const stream = session.openStream({ kind, payload: openPayload });
   const port = new HublinkStreamPort('client', stream);
   return await bridgeRequest(port, head, hasBody ? req.body : null, req.signal);

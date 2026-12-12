@@ -9,8 +9,11 @@ import { extended } from '../../testdata/extended.ts';
 import { RtcHelperManager, RtcTransportError, type RtcChildProcess, type RtcIceRestartEvent } from './rtc.ts';
 import {
   decodeBackpressureAmount,
+  decodeCreditAmount,
   encodeBackpressureAmount,
+  encodeCreditAmount,
   encodeRtcCommand,
+  encodeRtcCredit,
   encodeRtcData,
   encodeRtcEvent,
   encodeRtcFrame,
@@ -31,12 +34,15 @@ interface FakeHelperRig {
   readonly receivedFrames: RtcStdioFrame[];
   readonly receivedCmds: Array<{ sid: number; cmd: RtcCommand }>;
   readonly receivedData: Array<{ sid: number; lane: number; payload: Uint8Array }>;
+  readonly receivedCredits: Array<{ sid: number; lane: number; grant: number }>;
   onCmd(fn: (sid: number, cmd: RtcCommand) => void): void;
   onData(fn: (entry: { sid: number; lane: number; payload: Uint8Array }) => void): void;
+  onCredit(fn: (entry: { sid: number; lane: number; grant: number }) => void): void;
   emitEvent(sid: number, ev: RtcEvent): void;
   emitData(sid: number, lane: number, payload: Uint8Array): void;
   emitPause(sid: number, lane: number, buffered: number): void;
   emitDrain(sid: number, lane: number, buffered: number): void;
+  emitCredit(sid: number, lane: number, grant: number): void;
   crash(code?: number, signal?: NodeJS.Signals | null): void;
   readonly killSignals: Array<NodeJS.Signals | number | undefined>;
 }
@@ -52,8 +58,10 @@ function createFakeHelper(opts: { autoRespond?: boolean; maxMessage?: number; hi
   const receivedFrames: RtcStdioFrame[] = [];
   const receivedCmds: Array<{ sid: number; cmd: RtcCommand }> = [];
   const receivedData: Array<{ sid: number; lane: number; payload: Uint8Array }> = [];
+  const receivedCredits: Array<{ sid: number; lane: number; grant: number }> = [];
   const cmdListeners: Array<(sid: number, cmd: RtcCommand) => void> = [];
   const dataListeners: Array<(entry: { sid: number; lane: number; payload: Uint8Array }) => void> = [];
+  const creditListeners: Array<(entry: { sid: number; lane: number; grant: number }) => void> = [];
   const killSignals: Array<NodeJS.Signals | number | undefined> = [];
   const exitListeners: Array<(code: number | null, signal: NodeJS.Signals | null) => void> = [];
   let exited = false;
@@ -83,6 +91,10 @@ function createFakeHelper(opts: { autoRespond?: boolean; maxMessage?: number; hi
     if (exited) return;
     stdout.write(encodeRtcFrame({ type: RtcFrameType.Drain, lane, sid, body: encodeBackpressureAmount(buffered) }));
   };
+  const emitCredit = (sid: number, lane: number, grant: number) => {
+    if (exited) return;
+    stdout.write(encodeRtcCredit(sid, lane as 0 | 1 | 2 | 3, grant));
+  };
 
   const decoder = new RtcFrameDecoder();
   stdin.on('data', (chunk: Buffer) => {
@@ -92,6 +104,12 @@ function createFakeHelper(opts: { autoRespond?: boolean; maxMessage?: number; hi
         const entry = { sid: frame.sid, lane: frame.lane, payload: Buffer.from(frame.body) };
         receivedData.push(entry);
         for (const fn of dataListeners) fn(entry);
+        return;
+      }
+      if (frame.type === RtcFrameType.Credit) {
+        const entry = { sid: frame.sid, lane: frame.lane, grant: decodeCreditAmount(frame.body) };
+        receivedCredits.push(entry);
+        for (const fn of creditListeners) fn(entry);
         return;
       }
       if (frame.type !== RtcFrameType.Cmd) return;
@@ -178,12 +196,15 @@ function createFakeHelper(opts: { autoRespond?: boolean; maxMessage?: number; hi
     receivedFrames,
     receivedCmds,
     receivedData,
+    receivedCredits,
     onCmd: (fn) => void cmdListeners.push(fn),
     onData: (fn) => void dataListeners.push(fn),
+    onCredit: (fn) => void creditListeners.push(fn),
     emitEvent,
     emitData,
     emitPause,
     emitDrain,
+    emitCredit,
     crash(code = 1, signal = null) {
       fireExit(code, signal);
     },
@@ -200,6 +221,7 @@ describe('rtcProto binary stdio framing', () => {
       { type: RtcFrameType.Data, lane: RtcLaneId.Media, sid: 42, body: Buffer.alloc(65536, 0xcd) },
       { type: RtcFrameType.Pause, lane: RtcLaneId.Bulk, sid: 42, body: encodeBackpressureAmount(1048576) },
       { type: RtcFrameType.Drain, lane: RtcLaneId.Bulk, sid: 42, body: encodeBackpressureAmount(8192) },
+      { type: RtcFrameType.Credit, lane: RtcLaneId.Bulk, sid: 42, body: encodeCreditAmount(262144) },
     ];
 
     const wire = Buffer.concat(frames.map((f) => encodeRtcFrame(f)));
@@ -227,9 +249,10 @@ describe('rtcProto binary stdio framing', () => {
     }
     expect(decodeBackpressureAmount(out[4]!.body)).toBe(1048576);
     expect(decodeBackpressureAmount(out[5]!.body)).toBe(8192);
+    expect(decodeCreditAmount(out[6]!.body)).toBe(262144);
   });
 
-  test('rejects malformed frames (too short, too large, unknown type, invalid lane)', () => {
+  test('rejects malformed frames (too short, too large, unknown type, invalid lane, invalid credit)', () => {
     const tooShort = Buffer.alloc(4);
     tooShort.writeUInt32BE(5, 0);
     expect(() => new RtcFrameDecoder().push(tooShort, () => {})).toThrow(RtcFramingError);
@@ -250,6 +273,16 @@ describe('rtcProto binary stdio framing', () => {
     expect(() => new RtcFrameDecoder().push(badLane, () => {})).toThrow(RtcFramingError);
 
     expect(() => decodeBackpressureAmount(new Uint8Array([1, 2, 3]))).toThrow(RtcFramingError);
+    expect(() => decodeCreditAmount(new Uint8Array([1, 2, 3]))).toThrow(RtcFramingError);
+    expect(() => decodeCreditAmount(new Uint8Array([0, 0, 0, 0]))).toThrow(RtcFramingError);
+    expect(() => encodeCreditAmount(0)).toThrow(RtcFramingError);
+
+    const badCreditLane = Buffer.alloc(14);
+    badCreditLane.writeUInt32BE(10, 0);
+    badCreditLane[4] = RtcFrameType.Credit;
+    badCreditLane[5] = 4;
+    badCreditLane.writeUInt32BE(1024, 10);
+    expect(() => new RtcFrameDecoder().push(badCreditLane, () => {})).toThrow(RtcFramingError);
   });
 
   test('encodes exact Go-compatible wire header layout', () => {
@@ -610,6 +643,228 @@ describe('RtcHelperManager & RtcTransport', () => {
 
     await expect(waitP).rejects.toMatchObject({ code: 'session_closed' });
     expect(closeReason).toBe('max_message_too_small');
+
+    await manager.shutdown();
+  });
+
+  test('enforces per-(sid, lane) byte credit without blocking sibling lanes or other sessions', async () => {
+    let rig!: FakeHelperRig;
+    const manager = new RtcHelperManager({
+      enabled: true,
+      idleTimeoutMs: 0,
+      spawnProcess: () => {
+        rig = createFakeHelper();
+        return rig.proc;
+      },
+    });
+
+    const s1 = await manager.openSession({
+      role: 'offerer',
+      highWaterMark: 32 * 1024,
+      lowWaterMark: 8 * 1024,
+      preHandlerQueueCap: 64 * 1024,
+    });
+    const s2 = await manager.openSession({
+      role: 'offerer',
+      highWaterMark: 32 * 1024,
+      lowWaterMark: 8 * 1024,
+      preHandlerQueueCap: 64 * 1024,
+    });
+    await s1.setRemoteDescription({ type: 'answer', sdp: 'v=0\r\n' });
+    await s2.setRemoteDescription({ type: 'answer', sdp: 'v=0\r\n' });
+    await Promise.all([s1.waitForOpen(2000), s2.waitForOpen(2000)]);
+
+    // init command propagates inboundCredit matching preHandlerQueueCap.
+    const init1 = rig.receivedCmds.find((c) => c.sid === s1.sid && c.cmd.op === 'init');
+    expect(init1?.cmd.op === 'init' && init1.cmd.inboundCredit).toBe(64 * 1024);
+
+    let s1BulkDrains = 0;
+    let s2BulkDrains = 0;
+    const s1BulkDrained = Promise.withResolvers<void>();
+    s1.lanes.bulk.onDrain(() => {
+      s1BulkDrains++;
+      s1BulkDrained.resolve();
+    });
+    s2.lanes.bulk.onDrain(() => {
+      s2BulkDrains++;
+    });
+
+    // Exhaust Session 1 bulk's 32 KiB outbound credit in two 16 KiB chunks.
+    expect(s1.lanes.bulk.send(Buffer.alloc(16 * 1024, 1))).toBe(true);
+    expect(s1.lanes.bulk.send(Buffer.alloc(16 * 1024, 2))).toBe(false);
+
+    // Session 1's sibling control/events lanes and Session 2's bulk/control lanes stay completely unblocked.
+    expect(s1.lanes.control.send(Buffer.from('s1-ctrl'))).toBe(true);
+    expect(s1.lanes.events.send(Buffer.from('s1-evt'))).toBe(true);
+    expect(s2.lanes.bulk.send(Buffer.alloc(16 * 1024, 3))).toBe(true);
+    expect(s2.lanes.control.send(Buffer.from('s2-ctrl'))).toBe(true);
+
+    // Replenishing credit for Session 1 bulk wakes ONLY Session 1 bulk.
+    rig.emitCredit(s1.sid, RtcLaneId.Bulk, 24 * 1024);
+    await s1BulkDrained.promise;
+    expect(s1BulkDrains).toBe(1);
+    expect(s2BulkDrains).toBe(0);
+    expect(s1.lanes.bulk.send(Buffer.alloc(8 * 1024, 4))).toBe(true);
+
+    // Consuming inbound reliable data emits batched FrameCredit back to the helper; media does not.
+    const creditSent = Promise.withResolvers<{ sid: number; lane: number; grant: number }>();
+    rig.onCredit((entry) => {
+      if (entry.sid === s1.sid && entry.lane === RtcLaneId.Bulk) creditSent.resolve(entry);
+    });
+    s1.lanes.bulk.onMessage(() => {});
+    s1.media!.onMessage(() => {});
+    rig.emitData(s1.sid, RtcLaneId.Bulk, Buffer.alloc(16 * 1024, 0x11));
+    rig.emitData(s1.sid, RtcLaneId.Media, Buffer.alloc(32 * 1024, 0x22));
+    const granted = await creditSent.promise;
+    expect(granted).toEqual({ sid: s1.sid, lane: RtcLaneId.Bulk, grant: 16 * 1024 });
+    expect(rig.receivedCredits.some((c) => c.lane === RtcLaneId.Media)).toBe(false);
+
+    await manager.shutdown();
+  });
+
+  test('caps inbound FrameCredit batch against maxMessage so small preHandlerQueueCap cannot deadlock Go waitRecvCredit', async () => {
+    let rig!: FakeHelperRig;
+    const manager = new RtcHelperManager({
+      enabled: true,
+      idleTimeoutMs: 0,
+      spawnProcess: () => {
+        rig = createFakeHelper({ maxMessage: 131072 });
+        return rig.proc;
+      },
+    });
+
+    // 1. preQueueCap <= maxMessage (64 KiB <= 128 KiB): effectiveBatch clamps to 1,
+    //    so consuming a 1 KiB frame flushes FrameCredit(1024) immediately instead of
+    //    leaving Go's recvCredit below a subsequent 64 KiB frame.
+    const smallCap = await manager.openSession({ role: 'offerer', preHandlerQueueCap: 64 * 1024 });
+    await smallCap.setRemoteDescription({ type: 'answer', sdp: 'v=0\r\n' });
+    await smallCap.waitForOpen(2000);
+
+    const smallGrant = Promise.withResolvers<{ sid: number; lane: number; grant: number }>();
+    rig.onCredit((entry) => {
+      if (entry.sid === smallCap.sid && entry.lane === RtcLaneId.Bulk) smallGrant.resolve(entry);
+    });
+    smallCap.lanes.bulk.onMessage(() => {});
+    rig.emitData(smallCap.sid, RtcLaneId.Bulk, Buffer.alloc(1024, 0x55));
+    expect(await smallGrant.promise).toEqual({ sid: smallCap.sid, lane: RtcLaneId.Bulk, grant: 1024 });
+
+    // 2. Default 4 MiB preQueueCap with 128 KiB maxMessage keeps full 256 KiB batching.
+    const defaultCap = await manager.openSession({ role: 'offerer' });
+    await defaultCap.setRemoteDescription({ type: 'answer', sdp: 'v=0\r\n' });
+    await defaultCap.waitForOpen(2000);
+    defaultCap.lanes.bulk.onMessage(() => {});
+    rig.emitData(defaultCap.sid, RtcLaneId.Bulk, Buffer.alloc(1024, 0x66));
+    await flush();
+    expect(rig.receivedCredits.some((c) => c.sid === defaultCap.sid && c.lane === RtcLaneId.Bulk)).toBe(false);
+
+    const batchedGrant = Promise.withResolvers<{ sid: number; lane: number; grant: number }>();
+    rig.onCredit((entry) => {
+      if (entry.sid === defaultCap.sid && entry.lane === RtcLaneId.Bulk) batchedGrant.resolve(entry);
+    });
+    rig.emitData(defaultCap.sid, RtcLaneId.Bulk, Buffer.alloc(255 * 1024, 0x77));
+    expect(await batchedGrant.promise).toEqual({ sid: defaultCap.sid, lane: RtcLaneId.Bulk, grant: 256 * 1024 });
+
+    await manager.shutdown();
+  });
+
+  test('does not pause sibling session when one session triggers stdin pipe backpressure', async () => {
+    let rig!: FakeHelperRig;
+    const manager = new RtcHelperManager({
+      enabled: true,
+      idleTimeoutMs: 0,
+      spawnProcess: () => {
+        rig = createFakeHelper({ highWaterMarkStdin: 64 });
+        return rig.proc;
+      },
+    });
+
+    const s1 = await manager.openSession({ role: 'offerer' });
+    const s2 = await manager.openSession({ role: 'offerer' });
+    await s1.setRemoteDescription({ type: 'answer', sdp: 'v=0\r\n' });
+    await s2.setRemoteDescription({ type: 'answer', sdp: 'v=0\r\n' });
+    await Promise.all([s1.waitForOpen(2000), s2.waitForOpen(2000)]);
+
+    // Session 2 is paused only by helper PAUSE (never wrote into full stdin).
+    let s2Drains = 0;
+    const s2Drained = Promise.withResolvers<void>();
+    s2.lanes.bulk.onDrain(() => {
+      s2Drains++;
+      s2Drained.resolve();
+    });
+    rig.emitPause(s2.sid, RtcLaneId.Bulk, 256 * 1024);
+    await flush();
+
+    // Session 1 fills stdin while stdin is paused -> sets waitingForPipeDrain ONLY on s1.lanes.bulk.
+    rig.stdin.pause();
+    expect(s1.lanes.bulk.send(Buffer.alloc(256, 0xaa))).toBe(false);
+
+    // Helper sends DRAIN to Session 2 while stdin is still paused -> Session 2 drains immediately!
+    rig.emitDrain(s2.sid, RtcLaneId.Bulk, 0);
+    await s2Drained.promise;
+    expect(s2Drains).toBe(1);
+
+    rig.stdin.resume();
+    await manager.shutdown();
+  });
+
+  test('preserves structured Go error codes and dispatches unmatched async errors without rejecting unrelated pending ops', async () => {
+    let rig!: FakeHelperRig;
+    const managerErrors: Array<{ sid: number; err: RtcTransportError }> = [];
+    const manager = new RtcHelperManager({
+      enabled: true,
+      idleTimeoutMs: 0,
+      onError: (err, sid) => managerErrors.push({ sid, err }),
+      spawnProcess: () => {
+        rig = createFakeHelper({ autoRespond: false });
+        return rig.proc;
+      },
+    });
+
+    const openP = manager.openSession({ role: 'offerer' });
+    // Wait for init command to arrive on fake stdin, then ack it.
+    await flush();
+    rig.emitEvent(1, { op: 'ack', opRef: 'init' });
+    const t = await openP;
+
+    const sessionErrors: RtcTransportError[] = [];
+    const offError = t.onError((err) => sessionErrors.push(err));
+
+    // 1. Pending setRemoteDescription must NOT be rejected by async errors with no opRef or opRef='data'.
+    const remoteDescP = t.setRemoteDescription({ type: 'answer', sdp: 'v=0\r\n' });
+    await flush();
+    rig.emitEvent(t.sid, { op: 'error', code: 'datachannel_error', message: 'lane bulk: sctp reset' });
+    rig.emitEvent(t.sid, { op: 'error', code: 'send_failed', message: 'lane bulk not open', opRef: 'data' });
+    rig.emitEvent(t.sid, { op: 'error', code: 'future_unknown_code', message: 'future error' });
+    rig.emitEvent(0, { op: 'error', code: 'framing_error', message: 'bad frame' });
+    rig.emitEvent(t.sid, { op: 'ack', opRef: 'setRemoteDescription' });
+
+    await expect(remoteDescP).resolves.toBeUndefined();
+    expect(sessionErrors.map((e) => [e.code, e.helperCode, e.opRef])).toEqual([
+      ['datachannel_error', 'datachannel_error', undefined],
+      ['send_failed', 'send_failed', 'data'],
+      ['protocol_error', 'future_unknown_code', undefined],
+    ]);
+    expect(managerErrors.map((x) => [x.sid, x.err.code, x.err.helperCode])).toEqual([
+      [t.sid, 'datachannel_error', 'datachannel_error'],
+      [t.sid, 'send_failed', 'send_failed'],
+      [t.sid, 'protocol_error', 'future_unknown_code'],
+      [0, 'framing_error', 'framing_error'],
+    ]);
+
+    // 2. Unsubscribe stops further session error callbacks.
+    offError();
+
+    // 3. Matched opRef error rejects that exact pending op with the real Go error code!
+    const offerP = t.createOffer();
+    await flush();
+    rig.emitEvent(t.sid, { op: 'error', code: 'offer_failed', message: 'sdp generation failed', opRef: 'createOffer' });
+    await expect(offerP).rejects.toMatchObject({
+      name: 'RtcTransportError',
+      code: 'offer_failed',
+      helperCode: 'offer_failed',
+      opRef: 'createOffer',
+    });
+    expect(sessionErrors.length).toBe(3);
 
     await manager.shutdown();
   });

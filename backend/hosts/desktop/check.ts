@@ -1,6 +1,6 @@
 // Validates what the desktop shell sends to start its hub.
 import { validInstance } from '#shared/lib/brand.ts';
-import type { HubStart } from './bridge.ts';
+import type { HubStart } from './control.ts';
 
 /** Checks what the main process sent; the message of the first fault. */
 export function startProblem(s: HubStart): string {

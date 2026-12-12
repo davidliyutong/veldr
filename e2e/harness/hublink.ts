@@ -16,15 +16,15 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  bytes as asBytes,
+  bridgeRequest,
+  bytesStream,
   channelClient,
-  MAX_MESSAGE,
-  request as bridgeRequest,
+  classifyHttpStreamKind,
+  HublinkStreamPort,
   type ChannelClient,
   type ChannelHead,
-  type Port,
   type RequestHead,
-} from '../../backend/hosts/desktop/bridge';
+} from '../../backend/kernel/hublink/bridge';
 import {
   connectSocket,
   generateX25519KeyPair,
@@ -32,8 +32,6 @@ import {
   HUBLINK_PROTO_VERSION,
   openClientSession,
   type HublinkSession,
-  type MuxStream,
-  type StreamKind,
   type X25519KeyPair,
 } from '../../backend/shared/proto/hublink/index';
 import { paths } from './paths';
@@ -43,13 +41,7 @@ export { generateX25519KeyPair, type ChannelClient, type HublinkSession, type X2
 const APP_HOST = `${paths.slug}.localhost`;
 const APP_ORIGIN = `https://${APP_HOST}`;
 
-const AUX_JSON = 0;
-const AUX_TEXT = 1;
-const AUX_BYTES = 2;
-const AUX_CHUNK = 3;
-
 const CLIENT_CAPS = ['forward.stream', 'pairing.request', 'vault.proof'] as const;
-const OVERSIZE_JSON = Buffer.from(JSON.stringify({ t: 'oversize' }), 'utf8');
 
 export interface PairedDeviceInfo {
   readonly id: string;
@@ -216,133 +208,6 @@ export async function revokeDeviceOnSocket(socketPath: string, id: string): Prom
   return { revoked: res.revoked ?? id, disconnected: res.disconnected ?? 0 };
 }
 
-/** Adapts a client-side hublink L1 `MuxStream` to the desktop bridge `Port` interface. */
-class HublinkStreamPort implements Port {
-  private readonly stream: MuxStream;
-  private readonly maxMessage: number;
-  private onMessage?: (data: unknown) => void;
-  private onClose?: () => void;
-  private readonly pending: unknown[] = [];
-  private localClosed = false;
-  private remoteClosed = false;
-  private closeDelivered = false;
-
-  constructor(stream: MuxStream, maxMessage: number = MAX_MESSAGE) {
-    this.stream = stream;
-    this.maxMessage = maxMessage;
-    stream.onMessage((payload, aux) => this.deliver(aux, payload));
-    stream.onEnd(() => this.remoteClose());
-    stream.onCancel(() => this.remoteClose());
-  }
-
-  post(msg: unknown): void {
-    if (this.localClosed || this.remoteClosed) return;
-    if (typeof msg === 'string') {
-      const buf = Buffer.from(msg, 'utf8');
-      if (buf.byteLength > this.maxMessage) {
-        this.stream.trySend(OVERSIZE_JSON, { aux: AUX_JSON });
-        return;
-      }
-      this.stream.trySend(buf, { aux: AUX_TEXT });
-      return;
-    }
-    if (msg instanceof Uint8Array || msg instanceof ArrayBuffer || ArrayBuffer.isView(msg)) {
-      const b = asBytes(msg);
-      if (b.byteLength > this.maxMessage) {
-        this.stream.trySend(OVERSIZE_JSON, { aux: AUX_JSON });
-        return;
-      }
-      this.stream.trySend(b, { aux: AUX_BYTES });
-      return;
-    }
-    if (typeof msg === 'object' && msg !== null && (msg as { t?: unknown }).t === 'chunk') {
-      const b = asBytes((msg as { data?: unknown }).data);
-      if (b.byteLength > this.maxMessage) {
-        this.close();
-        return;
-      }
-      this.stream.trySend(b, { aux: AUX_CHUNK });
-      return;
-    }
-    const json = Buffer.from(JSON.stringify(msg), 'utf8');
-    if (json.byteLength > this.maxMessage) {
-      this.close();
-      return;
-    }
-    this.stream.trySend(json, { aux: AUX_JSON });
-  }
-
-  listen(message: (data: unknown) => void, closed: () => void): void {
-    this.onMessage = message;
-    this.onClose = closed;
-    while (this.pending.length > 0 && !this.localClosed) {
-      message(this.pending.shift());
-    }
-    if ((this.remoteClosed || this.localClosed) && !this.closeDelivered) {
-      this.closeDelivered = true;
-      queueMicrotask(closed);
-    }
-  }
-
-  private deliver(aux: number, payload: Uint8Array): void {
-    if (this.localClosed || this.remoteClosed) return;
-    let msg: unknown;
-    switch (aux) {
-      case AUX_TEXT:
-        msg = Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8');
-        break;
-      case AUX_BYTES:
-        msg = payload.slice();
-        break;
-      case AUX_CHUNK:
-        msg = { t: 'chunk', data: payload.slice() };
-        break;
-      case AUX_JSON:
-        try {
-          msg = JSON.parse(Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).toString('utf8'));
-        } catch {
-          return;
-        }
-        break;
-      default:
-        return;
-    }
-    if (this.onMessage) this.onMessage(msg);
-    else this.pending.push(msg);
-  }
-
-  private remoteClose(): void {
-    if (this.remoteClosed) return;
-    this.remoteClosed = true;
-    if (!this.localClosed) {
-      this.localClosed = true;
-      this.stream.end();
-    }
-    if (this.onClose && !this.closeDelivered) {
-      this.closeDelivered = true;
-      this.onClose();
-    }
-  }
-
-  close(): void {
-    if (this.localClosed) return;
-    this.localClosed = true;
-    this.pending.length = 0;
-    this.stream.end();
-    if (this.onClose && !this.closeDelivered) {
-      this.closeDelivered = true;
-      queueMicrotask(this.onClose);
-    }
-  }
-}
-
-function chooseRequestStreamKind(method: string, pathname: string): Extract<StreamKind, 'request' | 'upload' | 'download'> {
-  const m = method.toUpperCase();
-  if (m === 'POST' && /^\/api\/m\/[^/]+\/(?:upload|p\/files\/(?:upload|write))$/.test(pathname)) return 'upload';
-  if (m === 'GET' && /^\/api\/m\/[^/]+\/(?:download|file)$/.test(pathname)) return 'download';
-  return 'request';
-}
-
 /** Authenticated Noise IK hublink client speaking HTTP requests and WebSocket
  * channels to a headless Hub over its `client.sock`. */
 export class HublinkClient {
@@ -386,15 +251,9 @@ export class HublinkClient {
     const headers: [string, string][] = [['host', APP_HOST]];
     let bodyStream: ReadableStream<Uint8Array> | null = null;
     if (body !== undefined && method.toUpperCase() !== 'GET' && method.toUpperCase() !== 'HEAD') {
-      const text = typeof body === 'string' ? body : JSON.stringify(body);
-      const encoded = new TextEncoder().encode(text);
-      bodyStream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(encoded);
-          controller.close();
-        },
-      });
-      if (!extraHeaders || !Object.keys(extraHeaders).some((k) => k.toLowerCase() === 'content-type')) {
+      const encoded = body instanceof Uint8Array ? body : new TextEncoder().encode(typeof body === 'string' ? body : JSON.stringify(body));
+      bodyStream = bytesStream(encoded);
+      if (!(body instanceof Uint8Array) && (!extraHeaders || !Object.keys(extraHeaders).some((k) => k.toLowerCase() === 'content-type'))) {
         headers.push(['content-type', 'application/json']);
       }
     }
@@ -412,9 +271,9 @@ export class HublinkClient {
       body: bodyStream !== null,
     };
     const openPayload = Buffer.from(JSON.stringify({ t: 'request', head }), 'utf8');
-    const kind = chooseRequestStreamKind(head.method, target.pathname);
+    const kind = classifyHttpStreamKind(head.method, target.pathname);
     const stream = this.session.openStream({ kind, payload: openPayload });
-    const port = new HublinkStreamPort(stream);
+    const port = new HublinkStreamPort('client', stream);
     return await bridgeRequest(port, head, bodyStream);
   }
 
@@ -442,7 +301,7 @@ export class HublinkClient {
     };
     const openPayload = Buffer.from(JSON.stringify({ t: 'channel', head }), 'utf8');
     const stream = this.session.openStream({ kind: 'channel', payload: openPayload });
-    const port = new HublinkStreamPort(stream);
+    const port = new HublinkStreamPort('client', stream);
     return channelClient(port, on);
   }
 

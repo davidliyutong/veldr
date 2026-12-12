@@ -365,3 +365,157 @@ func TestStdioRunnerSessionCap(t *testing.T) {
 		t.Fatalf("expected max_sessions_reached error, got %+v", ev)
 	}
 }
+
+func TestStdioRunnerPerLaneCreditFlow(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	offerer, _ := startRunner(t, ctx, Options{AllowLoopback: true})
+	answerer, _ := startRunner(t, ctx, Options{AllowLoopback: true})
+	<-offerer.frames  // ready
+	<-answerer.frames // ready
+
+	disableMedia := false
+	const hwm uint64 = 64 * 1024
+	const lwm uint64 = 16 * 1024
+	const inboundCap uint64 = 32 * 1024
+
+	if err := offerer.fw.WriteCommand(1, proto.Command{
+		Op: "init", Role: "offerer", EnableMedia: &disableMedia, HighWaterMark: hwm, LowWaterMark: lwm,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := answerer.fw.WriteCommand(2, proto.Command{
+		Op: "init", Role: "answerer", EnableMedia: &disableMedia, HighWaterMark: hwm, LowWaterMark: lwm, InboundCredit: inboundCap,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := offerer.fw.WriteCommand(1, proto.Command{Op: "createOffer"}); err != nil {
+		t.Fatal(err)
+	}
+
+	type tagged struct {
+		fromOfferer bool
+		frame       proto.Frame
+	}
+	merged := make(chan tagged, 256)
+	go func() {
+		for f := range offerer.frames {
+			merged <- tagged{fromOfferer: true, frame: f}
+		}
+	}()
+	go func() {
+		for f := range answerer.frames {
+			merged <- tagged{fromOfferer: false, frame: f}
+		}
+	}()
+
+	var offerOpen, answerOpen bool
+	var offererBulkCredit uint64
+	answererData := make(chan proto.Frame, 32)
+
+	handleFrame := func(item tagged) {
+		f := item.frame
+		to := answerer
+		toSID := uint32(2)
+		if !item.fromOfferer {
+			to = offerer
+			toSID = 1
+		}
+		switch f.Type {
+		case proto.FrameData:
+			if !item.fromOfferer && f.Lane == proto.LaneBulk {
+				answererData <- f
+			}
+		case proto.FrameCredit:
+			if item.fromOfferer && f.Lane == proto.LaneBulk {
+				grant, err := proto.DecodeCreditBody(f.Body)
+				if err != nil {
+					t.Errorf("invalid FrameCredit from offerer: %v", err)
+					return
+				}
+				offererBulkCredit += uint64(grant)
+			}
+		case proto.FrameEvent:
+			ev := decodeEvent(t, f)
+			switch ev.Op {
+			case "sdp":
+				_ = to.fw.WriteCommand(toSID, proto.Command{Op: "setRemoteDescription", Type: ev.Type, SDP: ev.SDP})
+				if ev.Type == "offer" {
+					_ = to.fw.WriteCommand(toSID, proto.Command{Op: "createAnswer"})
+				}
+			case "iceCandidate":
+				if ev.Candidate != "" {
+					_ = to.fw.WriteCommand(toSID, proto.Command{
+						Op: "addIceCandidate", Candidate: ev.Candidate, SDPMid: ev.SDPMid,
+						SDPMLineIndex: ev.SDPMLineIndex, UsernameFragment: ev.UsernameFragment,
+					})
+				}
+			case "open":
+				if item.fromOfferer {
+					offerOpen = true
+				} else {
+					answerOpen = true
+				}
+			case "error":
+				t.Errorf("unexpected error event: %+v", ev)
+			}
+		}
+	}
+
+	deadline := time.After(15 * time.Second)
+	for !(offerOpen && answerOpen) {
+		select {
+		case item := <-merged:
+			handleFrame(item)
+		case <-deadline:
+			t.Fatal("timed out waiting for open")
+		}
+	}
+
+	// Send 4 x 16 KiB frames on bulk.
+	chunk := bytes.Repeat([]byte{0x7e}, 16*1024)
+	for range 4 {
+		if err := offerer.fw.WriteData(1, proto.LaneBulk, chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	received := 0
+	for received < 2 {
+		select {
+		case <-answererData:
+			received++
+		case item := <-merged:
+			handleFrame(item)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out receiving initial chunks: %d/2", received)
+		}
+	}
+
+	// Replenish answerer inbound credit via stdio FrameCredit -> receives remaining 2 chunks.
+	if err := answerer.fw.WriteCredit(2, proto.LaneBulk, uint32(inboundCap)); err != nil {
+		t.Fatal(err)
+	}
+	for received < 4 {
+		select {
+		case <-answererData:
+			received++
+		case item := <-merged:
+			handleFrame(item)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out receiving resumed chunks: %d/4", received)
+		}
+	}
+
+	// Wait for offerer to emit outbound FrameCredit on bulk.
+	creditDeadline := time.After(5 * time.Second)
+	for offererBulkCredit < 48*1024 {
+		select {
+		case item := <-merged:
+			handleFrame(item)
+		case <-creditDeadline:
+			t.Fatalf("expected >= 48 KiB FrameCredit on offerer bulk, got %d", offererBulkCredit)
+		}
+	}
+}

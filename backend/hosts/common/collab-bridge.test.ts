@@ -23,7 +23,7 @@ import { SLUG } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { collabFeature } from '#features/collab/hub.ts';
 import { devicePrincipal, type BrowserTakeoverEvent } from '#features/collab/types.ts';
-import type { DesktopRpcRequest } from '#hosts/desktop/bridge.ts';
+import type { DesktopRpcRequest } from '#hosts/desktop/control.ts';
 import { buildCollabDesktopBrowserBridge } from './collab-bridge.ts';
 
 const dirs: string[] = [];

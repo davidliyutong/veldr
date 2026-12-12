@@ -1,6 +1,5 @@
-// Hublink L1 stream bridge for HTTP requests and WebSocket channels
-// (PLAN.md §6.1, §6.2), carrying the same frame wire format as the desktop
-// stdio bridge (`hosts/desktop/bridge.ts` + `hosts/desktop/mux.ts`):
+// Unified stream bridge for HTTP requests and WebSocket channels across local
+// desktop stdio mux, remote hublink sessions, Mobile PWA, and tests:
 //
 //   - OPEN payload (UTF-8 JSON):
 //       `{ t: 'request', head: RequestHead }`  (stream kind: request | upload | download)
@@ -17,22 +16,39 @@ export {
   AUX_CHUNK,
   AUX_JSON,
   AUX_TEXT,
+  BULK_WINDOW,
+  BridgeStreamError,
+  CLOSE_WAIT_MS,
   INTERNAL,
   MAX_BODY_CHUNK,
   MAX_MESSAGE,
   TOO_BIG,
   WINDOW,
+  asBytes,
+  electronPort,
+  nodePort,
   parseChannelHead,
   parseRequestHead,
+  pipePort,
   type BridgeFrame,
+  type Channel,
+  type ChannelClient,
   type ChannelControl,
+  type ChannelHandlers,
   type ChannelHead,
+  type ChannelOpen,
+  type ElectronPort,
   type HublinkChannelClient,
+  type NodePort,
+  type Port,
   type RequestHead,
   type ResponseHead,
+  type StreamOpener,
   type StreamPort,
   type Upgrade,
-} from './bridge/wire.ts';
-export { HublinkStreamPort } from '#shared/proto/hublink/streamport.ts';
-export { sendHublinkRequest, serveHublinkRequest } from './bridge/http.ts';
-export { openHublinkChannel, serveHublinkChannel } from './bridge/channel.ts';
+} from './bridge/wire';
+export { bytesStream } from './bridge/flow';
+export { classifyHttpStreamKind, type HttpStreamKind } from '../../shared/proto/hublink/lanes';
+export { HublinkStreamPort } from '../../shared/proto/hublink/streamport';
+export { bridgeRequest, sendHublinkRequest, serveHublinkRequest, type BridgeRequestOptions } from './bridge/http';
+export { channelClient, openHublinkChannel, refuseChannel, serveHublinkChannel } from './bridge/channel';
