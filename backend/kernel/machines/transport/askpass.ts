@@ -25,7 +25,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ASKPASS_CMD, ASKPASS_SOCK, ASKPASS_TOKEN, type AskpassReply, type AskpassRequest } from './askpass-client.ts';
 import { AuthRequiredError, remoteSh, shQuote, sshArgs } from './ssh.ts';
-import { findSSH, resolveTargets, type HubSSH } from './hubssh.ts';
+import { findSSH, resolveTargets, type HubSSH, type HubSSHSpawnConfig } from './hubssh.ts';
 import { userHomeDir } from '#shared/host/hostdirs.ts';
 
 /** What ssh asks for: the account's password (also through
@@ -191,8 +191,9 @@ export class Askpass {
     const token = randomBytes(24).toString('hex');
     const sock = join(this.o.dir, `ap-${randomBytes(4).toString('hex')}.sock`);
     let hostKeyAsked = false;
+    let sshCfg: HubSSHSpawnConfig = { args: [] };
     // The names ssh checks the target's and its hops' keys under, resolved
-    // at the first host key question.
+    // at the first host key question with the exact config ssh was spawned with.
     let names: Promise<Set<string>> | undefined;
     const ownHost = async (q: HostKeyQuestion): Promise<boolean> => {
       names ??= (async () => {
@@ -202,7 +203,7 @@ export class Askpass {
         } catch {
           // ~ unexpanded
         }
-        const r = await resolveTargets(this.o.ssh ?? findSSH(), [o.target], home);
+        const r = await resolveTargets(this.o.ssh ?? findSSH(), [o.target], home, sshCfg);
         return new Set(r.names.map((n) => n.toLowerCase()));
       })().catch(() => new Set<string>());
       const host = q.host.split(' (')[0]!.trim().toLowerCase();
@@ -260,7 +261,7 @@ export class Askpass {
     try {
       chmodSync(sock, 0o600);
       await this.o.hubSSH?.ready();
-      const sshCfg = this.o.hubSSH?.spawnConfig ? this.o.hubSSH.spawnConfig() : { args: this.o.hubSSH?.args() ?? [] };
+      sshCfg = this.o.hubSSH?.spawnConfig ? this.o.hubSSH.spawnConfig() : { args: this.o.hubSSH?.args() ?? [] };
       const args = [
         ...sshArgs(this.o.dir, false, sshCfg.args),
         ...(o.tries ? ['-o', `NumberOfPasswordPrompts=${o.tries}`] : []),

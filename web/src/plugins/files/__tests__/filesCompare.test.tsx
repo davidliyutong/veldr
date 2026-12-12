@@ -24,7 +24,17 @@ const editor = {
   dispose: vi.fn(),
 };
 const monaco = {
-  Uri: { from: (o: { scheme: string; path: string }) => o },
+  Uri: {
+    from: (o: { scheme: string; authority?: string; path: string }) => {
+      // Mirrors Monaco's URI._validateUri RFC 3986 guard (no authority + "//" path throws UriError).
+      if (o.scheme && !o.authority && o.path.startsWith('//')) {
+        throw new Error(
+          '[UriError]: If a URI does not contain an authority component, then the path cannot begin with two slash characters ("//")',
+        );
+      }
+      return o;
+    },
+  },
   editor: {
     getModel: () => null,
     createModel: (text: string, _l: unknown, uri: { scheme: string; path: string }) => {
@@ -118,13 +128,29 @@ describe('the pane', () => {
     await settle();
     expect(vi.mocked(createDiffEditor).mock.calls.at(-1)![1]).toMatchObject({ readOnly: true, originalEditable: false });
     expect(models.map((x) => [x.uri.scheme, x.uri.path, x.text])).toEqual([
-      ['files-compare-l', '//r/a.go', 'one\n'],
-      ['files-compare-r', '//r/b.go', 'two\n'],
+      ['files-compare-l', '/r/a.go', 'one\n'],
+      ['files-compare-r', '/r/b.go', 'two\n'],
     ]);
     expect(editor.model).toEqual({ original: models[0], modified: models[1] });
     // The title is the two names (the pane's header); nothing under it says them again.
     expect(compareTitle(view('/r/a.go', '/r/b.go'))).toBe('a.go ↔ b.go');
     expect(el.textContent).not.toContain('a.go');
+  });
+
+  it('normalizes relative, Windows-drive, and multi-slash paths into valid Monaco URIs', async () => {
+    files = { 'rel/a.go': 'rel\n', '///dup/b.go': 'dup\n', 'C:/win/c.go': 'win\n' };
+    await act(async () => root.render(<ComparePane m="m" pane="view:c2" view={view('rel/a.go', '///dup/b.go')} focused />));
+    await settle();
+    expect(models.slice(-2).map((x) => [x.uri.scheme, x.uri.path, x.text])).toEqual([
+      ['files-compare-l', '/rel/a.go', 'rel\n'],
+      ['files-compare-r', '/dup/b.go', 'dup\n'],
+    ]);
+    await act(async () => root.render(<ComparePane m="m" pane="view:c3" view={view('C:/win/c.go', 'rel/a.go')} focused />));
+    await settle();
+    expect(models.slice(-2).map((x) => [x.uri.scheme, x.uri.path, x.text])).toEqual([
+      ['files-compare-l', '/C:/win/c.go', 'win\n'],
+      ['files-compare-r', '/rel/a.go', 'rel\n'],
+    ]);
   });
 
   it('says why a file cannot be compared, and Swap trades the sides', async () => {

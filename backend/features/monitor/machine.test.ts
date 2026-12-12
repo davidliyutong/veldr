@@ -4,7 +4,7 @@
 // and the checks of a signal.
 import { afterAll, afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { call } from '#kernel/agent.ts';
@@ -92,6 +92,92 @@ describe('on this machine', () => {
       expect(me?.user).toBe(execFileSync('id', ['-un'], { encoding: 'utf8' }).trim());
       expect(me?.ppid).toBe(process.ppid);
       expect(me?.rssBytes).toBeGreaterThan(0);
+    },
+    30_000,
+  );
+
+  extended(
+    'reads real tty and cwd for a process attached to a PTY, and leaves both unset for a detached process',
+    async () => {
+      if (process.platform !== 'darwin' && process.platform !== 'linux') return;
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), 'mon-pty-')));
+      let ptyChild: ReturnType<typeof Bun.spawn> | undefined;
+      let detachedChild: ReturnType<typeof spawn> | undefined;
+      try {
+        let ptyOut = '';
+        let ready!: (ttyPath: string) => void;
+        let failReady!: (err: Error) => void;
+        const readyPromise = new Promise<string>((res, rej) => {
+          ready = res;
+          failReady = rej;
+        });
+        ptyChild = Bun.spawn(['/bin/sh', '-c', 'printf "READY:%s\\n" "$(tty)"; exec sleep 30'], {
+          cwd: dir,
+          terminal: {
+            cols: 80,
+            rows: 24,
+            data(_term, chunk) {
+              ptyOut += Buffer.from(chunk).toString('utf8');
+              const m = /READY:(\/dev\/[^\r\n]+)/.exec(ptyOut);
+              if (m) ready(m[1]);
+            },
+          },
+        });
+        void ptyChild.exited.then((code) => failReady(new Error(`PTY child exited early (${code}): ${ptyOut}`)));
+        let readyTimer: ReturnType<typeof setTimeout> | undefined;
+        let ttyPath: string;
+        try {
+          ttyPath = await Promise.race([
+            readyPromise,
+            new Promise<never>((_, rej) => {
+              readyTimer = setTimeout(() => rej(new Error(`timed out waiting for PTY child: ${ptyOut}`)), 10_000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(readyTimer);
+        }
+
+        detachedChild = spawn('sleep', ['30'], { cwd: dir, stdio: 'ignore', detached: true });
+        expect(detachedChild.pid).toBeGreaterThan(0);
+
+        const a = await start({ sampleTtlMs: 0 });
+        const snap = await a.processes(25_000);
+
+        const ptyProc = snap.processes.find((x) => x.pid === ptyChild!.pid);
+        expect(ptyProc).toBeDefined();
+        const expectedTty = ttyPath.replace(/^\/dev\//, '');
+        expect(ptyProc?.tty).toBe(expectedTty);
+        if (process.platform === 'linux') expect(ptyProc?.tty).toMatch(/^pts\/\d+$/);
+        if (process.platform === 'darwin') expect(ptyProc?.tty).toMatch(/^ttys\d+$/);
+        expect(ptyProc?.cwd).toBe(dir);
+
+        const noTtyProc = snap.processes.find((x) => x.pid === detachedChild!.pid);
+        expect(noTtyProc).toBeDefined();
+        expect(noTtyProc?.tty).toBeUndefined();
+        expect(noTtyProc?.cwd).toBeUndefined();
+      } finally {
+        if (ptyChild) {
+          try {
+            ptyChild.kill('SIGKILL');
+          } catch {
+            // already exited
+          }
+          ptyChild.terminal?.close();
+          await ptyChild.exited.catch(() => {});
+        }
+        if (detachedChild) {
+          try {
+            detachedChild.kill('SIGKILL');
+          } catch {
+            // already exited
+          }
+          await new Promise<void>((res) => {
+            if (detachedChild!.exitCode !== null || detachedChild!.signalCode !== null) res();
+            else detachedChild!.once('exit', () => res());
+          });
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
     },
     30_000,
   );

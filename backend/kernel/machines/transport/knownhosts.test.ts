@@ -10,6 +10,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -21,7 +22,16 @@ import { join } from 'node:path';
 import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { deployCode } from './errors.ts';
-import { findSSH, HubSSH, requireSSH, resolveTargets, sshConfigNeedsRelative, sshConfigText } from './hubssh.ts';
+import {
+  findSSH,
+  hopArgs,
+  HubSSH,
+  requireSSH,
+  resolveTargets,
+  sshConfigNeedsRelative,
+  sshConfigText,
+  sshImportConfigText,
+} from './hubssh.ts';
 import { importKnownHosts, knownHosts, knownName, linesFor, patternsMatch, readKnownHosts, removeKnownHost } from './knownhosts.ts';
 import { Askpass } from './askpass.ts';
 import { authCommand, runArgs, stopArgs } from './ssh.ts';
@@ -123,6 +133,34 @@ describe("the hub's ssh configuration", () => {
     expect(sshConfigText('C:\\x', 'win32')).toContain('Include __PROGRAMDATA__/ssh/ssh_config');
   });
 
+  test('builds one-time import config with user/system includes and home-relative known_hosts fallback', () => {
+    const text = sshImportConfigText('/tmp/Jane Doe', 'linux')!;
+    expect(text.split('\n')).toEqual([
+      'Include "/tmp/Jane Doe/.ssh/config"',
+      'Include /etc/ssh/ssh_config',
+      'Host *',
+      '  UserKnownHostsFile "/tmp/Jane Doe/.ssh/known_hosts" "/tmp/Jane Doe/.ssh/known_hosts2"',
+      '',
+    ]);
+    expect(sshImportConfigText('/tmp/100%', 'linux')).toContain('"/tmp/100%%/.ssh/known_hosts"');
+    expect(sshImportConfigText('/tmp/"q"', 'linux')).toBeUndefined();
+    expect(sshImportConfigText('C:\\Users\\A B', 'win32')).toContain('Include __PROGRAMDATA__/ssh/ssh_config');
+    expect(sshImportConfigText('C:\\Users\\A B', 'win32')).toContain('"C:/Users/A B/.ssh/known_hosts"');
+  });
+
+  test('parses ProxyJump hops for ssh -G while preserving user@, ports, IPv6, and ssh:// URIs', () => {
+    expect(hopArgs('jump.example')).toEqual(['--', 'jump.example']);
+    expect(hopArgs('jump.example:2222')).toEqual(['-p', '2222', '--', 'jump.example']);
+    expect(hopArgs('admin@jump.example')).toEqual(['-l', 'admin', '--', 'jump.example']);
+    expect(hopArgs('admin@jump.example:2222')).toEqual(['-l', 'admin', '-p', '2222', '--', 'jump.example']);
+    expect(hopArgs('ssh://admin@jump.example:2222')).toEqual(['-l', 'admin', '-p', '2222', '--', 'jump.example']);
+    expect(hopArgs('[::1]')).toEqual(['--', '::1']);
+    expect(hopArgs('admin@[::1]:2222')).toEqual(['-l', 'admin', '-p', '2222', '--', '::1']);
+    for (const bad of ['', '[]', '-oProxyCommand=evil', '-bad@jump.example', 'bad host', 'u@h:abc', 'ssh://u@h/path']) {
+      expect([bad, hopArgs(bad)]).toEqual([bad, undefined]);
+    }
+  });
+
   test('is written private in the control directory, its known hosts beside the settings; -F names it', () => {
     const state = tempDir('hubssh-');
     const control = join(tempDir('ctl-'), 's');
@@ -220,32 +258,209 @@ describe.skipIf(process.platform === 'win32')("the hub's ssh configuration (POSI
     const dir = tempDir('resolve-');
     const user = join(dir, 'user_known_hosts');
     writeFileSync(user, [`10.0.0.5 ${KEY}`, `[jump.example]:2222 ${KEY}`, `other ${KEY}`].join('\n'));
-    // ssh -G [-p port] -- host, as the user's configuration resolves it.
+    // ssh -G [-F cfg] [-J prior] [-l user] [-p port] -- host, as the user's configuration resolves it.
     const ssh = join(dir, 'ssh');
     writeFileSync(
       ssh,
       `#!/bin/sh
 shift
 port=22
-if [ "$1" = -p ]; then port=$2; shift 2; fi
-shift
+login=
+cfg=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+  -p) port=$2; shift 2;;
+  -l) login=$2; shift 2;;
+  -F) cfg=$2; shift 2;;
+  -J) shift 2;;
+  --) shift; break;;
+  *) break;;
+  esac
+done
 case "$1" in
 gpu) printf 'hostname 10.0.0.5\\nport 22\\nproxyjump admin@jump.example:2222\\nuserknownhostsfile ${user}\\nglobalknownhostsfile none\\n';;
-jump.example) printf 'hostname jump.example\\nport %s\\nproxyjump admin@aliased:2200\\nuserknownhostsfile ~/kh\\n' "$port";;
-aliased) printf 'hostname 10.0.0.7\\nport 2200\\nhostkeyalias box\\n';;
+jump.example)
+  if [ "$login" = admin ]; then
+    printf 'hostname jump.example\\nport %s\\nproxyjump ops@aliased:2200\\nuserknownhostsfile ~/kh\\n' "$port"
+  else
+    printf 'hostname wrong-user\\nport %s\\n' "$port"
+  fi;;
+aliased)
+  if [ "$login" = ops ]; then
+    printf 'hostname 10.0.0.7\\nport 2200\\nhostkeyalias box\\n'
+  else
+    printf 'hostname wrong-ops\\nport 2200\\n'
+  fi;;
 *) exit 255;;
 esac
 `,
     );
     chmodSync(ssh, 0o700);
-    const r = await resolveTargets(ssh, ['gpu', 'unknown'], '/home/u');
-    // A HostKeyAlias is the name, without the port.
+    const r = await resolveTargets(ssh, ['gpu', 'unknown'], '/home/u', { args: ['-F', '/tmp/test_cfg'] });
+    // A HostKeyAlias is the name, without the port; hop usernames are preserved via -l.
     expect(r.names.sort()).toEqual(['10.0.0.5', '[jump.example]:2222', 'box']);
     expect(r.files.sort()).toEqual(['/home/u/kh', user]);
     expect(await resolveTargets(undefined, ['gpu'], '/home/u')).toEqual({ names: [], files: [] });
     const hub = join(dir, 'known_hosts');
     expect(importKnownHosts(hub, r, '# hub').lines).toBe(2);
     expect(existsSync(hub)).toBe(true);
+  });
+
+  extended('real ssh -G resolves isolated -F config with Match user on ProxyJump, CanonicalizeHostname, and multi-hop -J', async () => {
+    const ssh = findSSH();
+    if (!ssh) return;
+    const home = join(tempDir('sshg-home-'), 'Jane Doe');
+    const sshDir = join(home, '.ssh');
+    mkdirSync(sshDir, { recursive: true, mode: 0o700 });
+    const userCfg = join(sshDir, 'config');
+    writeFileSync(
+      userCfg,
+      [
+        'CanonicalizeHostname yes',
+        'CanonicalDomains localhost',
+        '',
+        'Host target-alias',
+        '  HostName 10.20.30.40',
+        '  Port 2222',
+        '  ProxyJump hopuser@jump-alias:2200',
+        '',
+        'Match host jump-alias user hopuser',
+        '  HostName 10.9.9.9',
+        '  HostKeyAlias matched-jump',
+        '',
+        'Host canon-box',
+        '  User alice',
+        '',
+        'Match canonical host canon-box.localhost',
+        '  Port 2244',
+        '',
+        'Host hop1',
+        '  Port 2201',
+        '',
+        'Host hop2',
+        '  Port 2202',
+        '',
+        'Host multi-target',
+        '  ProxyJump hop1,hop2',
+        '  Port 2203',
+        '',
+      ].join('\n'),
+      { mode: 0o600 },
+    );
+
+    const importCfg = join(home, 'import_cfg');
+    writeFileSync(importCfg, sshImportConfigText(home)!, { mode: 0o600 });
+    const cfg = { args: ['-F', 'import_cfg'], cwd: home };
+
+    // 1. ProxyJump hop preserves hopuser@ so `Match host jump-alias user hopuser` fires.
+    const rJump = await resolveTargets(ssh, ['target-alias'], home, cfg);
+    expect(rJump.names.sort()).toEqual(['[10.20.30.40]:2222', 'matched-jump']);
+    expect(rJump.files).toContain(join(sshDir, 'known_hosts'));
+
+    // 2. CanonicalizeHostname yes + Match canonical resolves canonical hostname and port.
+    const rCanon = await resolveTargets(ssh, ['canon-box'], home, cfg);
+    expect(rCanon.names).toEqual(['[canon-box.localhost]:2244']);
+
+    // 3. Multi-hop ProxyJump hop1,hop2: hop1 canonicalizes (no -J), hop2 gets -J hop1
+    // (suppressing CanonicalizeHostname yes, matching real OpenSSH).
+    const rMulti = await resolveTargets(ssh, ['multi-target'], home, cfg);
+    expect(rMulti.names.sort()).toEqual(['[hop1.localhost]:2201', '[hop2]:2202', '[multi-target]:2203']);
+  });
+
+  extended('HubSSH.start imports from isolated HOME ssh config and known_hosts without reading host ~/.ssh', async () => {
+    const ssh = findSSH();
+    if (!ssh) return;
+    const prevHome = process.env.HOME;
+    const home = join(tempDir('hubssh-iso-'), 'Isolated User');
+    const sshDir = join(home, '.ssh');
+    const stateDir = join(home, '.state');
+    const ctlDir = join(tempDir('hubssh-ctl-'), 's');
+    mkdirSync(sshDir, { recursive: true, mode: 0o700 });
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    mkdirSync(ctlDir, { recursive: true, mode: 0o700 });
+    writeFileSync(
+      join(sshDir, 'config'),
+      [
+        'Host my-target',
+        '  HostName 10.50.60.70',
+        '  Port 2299',
+        '  ProxyJump jumpu@my-jump:2288',
+        '',
+        'Match host my-jump user jumpu',
+        '  HostName 10.50.60.1',
+        '',
+      ].join('\n'),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      join(sshDir, 'known_hosts'),
+      [`[10.50.60.70]:2299 ${KEY}`, `${hashed('[10.50.60.1]:2288')} ${KEY}`, `unrelated.example ${KEY}`, ''].join('\n'),
+      { mode: 0o600 },
+    );
+    process.env.HOME = home;
+    try {
+      const h = new HubSSH(join(stateDir, 'settings.json'), ctlDir, discard);
+      h.start(() => ['my-target']);
+      await h.ready();
+      const imported = readFileSync(h.knownHosts, 'utf8');
+      expect(imported).toContain('[10.50.60.70]:2299');
+      expect(knownHosts(imported)).toHaveLength(2);
+      expect(imported).not.toContain('unrelated.example');
+      expect(readdirSync(ctlDir)).toEqual(['ssh_config']);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
+  });
+
+  extended('Askpass ownHost passes hubSSH -F config so isolated HOME aliases are accepted', async () => {
+    const ssh = findSSH();
+    if (!ssh) return;
+    const prevHome = process.env.HOME;
+    const home = join(tempDir('ap-ownhost-'), 'Jane Doe');
+    const sshDir = join(home, '.ssh');
+    const stateDir = join(home, '.state');
+    mkdirSync(sshDir, { recursive: true, mode: 0o700 });
+    mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(sshDir, 'config'), ['Host custom-alias', '  HostName resolved-box.internal', '  Port 2233', ''].join('\n'), {
+      mode: 0o600,
+    });
+    // Wrapper ssh script: delegates `-G` to real ssh (so -F and cwd are verified by OpenSSH),
+    // and on a login run prompts for the resolved host key name via SSH_ASKPASS.
+    const binDir = tempDir('ap-ownhost-bin-');
+    const sshBin = join(binDir, 'ssh');
+    writeFileSync(
+      sshBin,
+      `#!/bin/sh
+if [ "$1" = -G ]; then exec ${JSON.stringify(ssh)} "$@"; fi
+a=$(SSH_ASKPASS_PROMPT=confirm "$SSH_ASKPASS" "The authenticity of host '[resolved-box.internal]:2233 ([10.0.0.8]:2233)' can't be established.
+ED25519 key fingerprint is ${HOST_KEY_FINGERPRINT}.
+Are you sure you want to continue connecting (yes/no/[fingerprint])? ") || { echo "Host key verification failed." >&2; exit 255; }
+[ "$a" = yes ] || { echo "Host key verification failed." >&2; exit 255; }
+exit 0
+`,
+      { mode: 0o700 },
+    );
+    chmodSync(sshBin, 0o700);
+    process.env.HOME = home;
+    try {
+      const hubSSH = new HubSSH(join(stateDir, 'settings.json'), '', discard);
+      const askpass = new Askpass({ dir: tempDir('ap-ctl-'), ssh: sshBin, hubSSH });
+      const seen: string[] = [];
+      const r = await askpass.login({
+        target: 'u@custom-alias',
+        hostKeys: true,
+        ask: async (p) => {
+          if (p.hostKey) seen.push(p.hostKey.host);
+          return p.kind === 'hostkey' ? 'yes' : null;
+        },
+      });
+      expect(r).toEqual({ ok: true });
+      expect(seen).toEqual(['[resolved-box.internal]:2233 ([10.0.0.8]:2233)']);
+    } finally {
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
   });
 
   extended('-F comes first in the prompted askpass ssh run', async () => {

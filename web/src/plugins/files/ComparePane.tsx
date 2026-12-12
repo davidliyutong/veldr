@@ -79,9 +79,14 @@ export function ComparePane({ m, pane, view, focused }: PaneViewProps) {
       if (ac.signal.aborted) return ed.dispose();
       made = ed;
       // Models of their own scheme: never the editors' (file://), whose
-      // undo histories they would share.
+      // undo histories they would share. Without an authority component,
+      // Monaco refuses paths starting with "//", so normalize leading slashes.
       const model = (side: 'l' | 'r', path: string, text: string) => {
-        const uri = monaco.Uri.from({ scheme: `files-compare-${side}`, path: '/' + path, query: `m=${m}&pane=${pane}` });
+        const uri = monaco.Uri.from({
+          scheme: `files-compare-${side}`,
+          path: '/' + path.replace(/^\/+/, ''),
+          query: `m=${m}&pane=${pane}`,
+        });
         monaco.editor.getModel(uri)?.dispose();
         const x = monaco.editor.createModel(text, undefined, uri);
         setLanguage(monaco, x, path);

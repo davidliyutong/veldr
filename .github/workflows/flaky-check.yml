@@ -188,6 +188,7 @@ jobs:
                 'backend/machine/dirwatch.test.ts' \
                 'backend/machine/termcore/termcore.test.ts' \
                 'backend/machine/termcore/holder.test.ts' \
+                'backend/features/browser/machine.test.ts' \
                 'backend/features/files/explorer.test.ts' \
                 'backend/features/files/machine/watch.test.ts' \
                 'backend/features/git/machine.test.ts' \

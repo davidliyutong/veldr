@@ -1189,17 +1189,20 @@ describe('async questions, models, FIFO queue/steer/interrupt, fork/rewind, and 
     }
   });
 
-  test('adapter.fork calls thread/fork read-only and session.rewind calls thread/revert', async () => {
+  test('adapter.fork runs thread/fork in an isolated probe process rather than reusing liveConn, and session.rewind calls thread/revert', async () => {
     const sc = new Script();
     sc.begin();
-    sc.reply(sc.request('thread/fork'), { thread: { id: '00000000-0000-7000-8000-0000000000bb' } });
     sc.reply(sc.request('thread/revert'), { thread: { id: THREAD } });
-    const f = new FakeRun('', HANDSHAKE, sc.file());
+    const forkSc = new Script();
+    forkSc.reply(forkSc.request('initialize'), { userAgent: 'codex/0.171.0 (test)' });
+    forkSc.reply(forkSc.request('thread/fork'), { thread: { id: '00000000-0000-7000-8000-0000000000bb' } });
+    const f = new FakeRun('', HANDSHAKE, sc.file(), forkSc.file());
     const a = adapter();
     const k = new TestSink();
     const cwd = tempDir();
     const s = (await a.start(f.params(cwd), k, AbortSignal.timeout(PATIENCE))) as CodexSession;
     cleanups.push(() => s.close(AbortSignal.timeout(5000)));
+    expect(s.liveConn).not.toBeNull();
     const forked = await a.fork!(
       {
         kind: 'codex',
@@ -1215,7 +1218,12 @@ describe('async questions, models, FIFO queue/steer/interrupt, fork/rewind, and 
       AbortSignal.timeout(PATIENCE),
     );
     expect(forked).toEqual({ sessionId: '00000000-0000-7000-8000-0000000000bb' });
-    const fp = f.requests(1, 'thread/fork')[0]!;
+    // Regression: fork must never reuse a running session's liveConn (whose
+    // app-server would hold a thread writer lock on the newly forked thread),
+    // and its probe process must exit before fork() resolves.
+    expect(f.started()).toBe(2);
+    expect(f.requests(1, 'thread/fork')).toEqual([]);
+    const fp = f.requests(2, 'thread/fork')[0]!;
     expect(fp).toMatchObject({
       threadId: THREAD,
       cwd,
@@ -1225,12 +1233,56 @@ describe('async questions, models, FIFO queue/steer/interrupt, fork/rewind, and 
       excludeTurns: true,
       beforeTurnId: 'turn-2',
     });
+    expect(f.events(2)).toContain('eof');
+    expect(s.liveConn).not.toBeNull();
 
     expect(await codeOf(s.rewind({}, AbortSignal.timeout(5000)))).toBe(chat.Code.BadRequest);
     const rev = await s.rewind({ beforeTurnId: 'turn-2' }, AbortSignal.timeout(5000));
     expect(rev).toEqual({ sessionId: THREAD });
     expect(f.requests(1, 'thread/revert')).toEqual([{ threadId: THREAD, beforeTurnId: 'turn-2' }]);
     expect(policyProblems(f)).toEqual([]);
+  });
+
+  test('adapter.fork cleans up its probe on error and skips spawning when aborted or missing sessionId', async () => {
+    const sc = new Script();
+    sc.begin();
+    const errSc = new Script();
+    errSc.reply(errSc.request('initialize'), { userAgent: 'codex/0.171.0 (test)' });
+    errSc.fail(errSc.request('thread/fork'), 'no rollout found for thread');
+    const emptySc = new Script();
+    emptySc.reply(emptySc.request('initialize'), { userAgent: 'codex/0.171.0 (test)' });
+    emptySc.reply(emptySc.request('thread/fork'), { thread: {} });
+    const f = new FakeRun('', HANDSHAKE, sc.file(), errSc.file(), emptySc.file());
+    const a = adapter();
+    const cwd = tempDir();
+    const s = (await a.start(f.params(cwd), new TestSink(), AbortSignal.timeout(PATIENCE))) as CodexSession;
+    cleanups.push(() => s.close(AbortSignal.timeout(5000)));
+    const base = {
+      kind: 'codex',
+      argv: f.argv,
+      env: f.env,
+      cwd,
+      procs: f.procs,
+      logger: f.log.logger,
+      sessionId: THREAD,
+      client: { name: NAME, version: '1.0' },
+    };
+
+    expect(await codeOf(a.fork!({ ...base, sessionId: '' }, AbortSignal.timeout(PATIENCE)))).toBe(chat.Code.BadRequest);
+    const aborted = new AbortController();
+    aborted.abort('cancelled');
+    expect(await codeOf(a.fork!(base, aborted.signal))).toBe(chat.Code.Ended);
+    expect(f.started()).toBe(1);
+
+    expect(await codeOf(a.fork!(base, AbortSignal.timeout(PATIENCE)))).toBe(chat.Code.NotFound);
+    expect(f.started()).toBe(2);
+    expect(f.requests(1, 'thread/fork')).toEqual([]);
+    expect(f.events(2)).toContain('eof');
+
+    expect(await codeOf(a.fork!(base, AbortSignal.timeout(PATIENCE)))).toBe(chat.Code.Failed);
+    expect(f.started()).toBe(3);
+    expect(f.events(3)).toContain('eof');
+    expect(s.liveConn).not.toBeNull();
   });
 
   test('rewind cancels open async requestUserInput entries in pending and supersedes active asyncAsk', async () => {
