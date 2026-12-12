@@ -1,7 +1,7 @@
 // Who else looks at the same terminal or chat: the initials of the other
 // viewers, a few and then "+N", all of them named in a Tooltip, and "View
 // only" when this page only watches. It draws what its caller gives it.
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { Tooltip } from './Tooltip';
 
 /** Another device or person viewing the same thing. */

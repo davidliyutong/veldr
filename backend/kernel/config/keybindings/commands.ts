@@ -278,8 +278,10 @@ export const COMMANDS: readonly Command[] = [
   cmd('code.reload', 'code'),
   cmd('code.stop', 'code'),
 
-  // The Git plugin's graph pane.
+  // The Git plugin's graph pane and changes/repository commands.
   cmd('git.graph', 'git'),
+  cmd('git.stage', 'git'),
+  cmd('git.unstage', 'git'),
   // What the Git panel's menu asks a name for, in a quick input, on the
   // repository the panel shows or the focused pane's: a branch (checked out
   // or not), the current branch's new name, a tag at HEAD, a stash (with

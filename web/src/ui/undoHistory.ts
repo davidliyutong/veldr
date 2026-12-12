@@ -20,7 +20,7 @@
 // detached tab's window too). At most MAX_UNDO_ENTRIES are kept, the oldest
 // dropped first, and nothing outlives the page.
 import { useSyncExternalStore } from 'react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 
 /** What became of an entry: it can be undone, is being undone, was undone,
  * its offer ended, or undoing it failed. */

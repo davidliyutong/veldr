@@ -52,7 +52,7 @@ import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, type LucideIcon } from '
 import { storage } from '../brand';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { DragClass } from '../dragClass';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { ActionBar } from './ActionBar';
 import { hideDropHint, showDropHint } from './DropTarget';
 import { PanelActionsSlot } from './PanelActions';

@@ -287,11 +287,13 @@ function preloadWasm(): Plugin {
 }
 
 // The UI's build loads only the active locale chunk dynamically
-// (src/i18n/renderer.ts), while the desktop shell (Node) and Vitest keep the
-// synchronous src/i18n/index.ts entry.
+// (src/i18n/renderer.ts and src/i18n/kit.renderer.ts), while the desktop
+// shell (Node) and Vitest keep the synchronous entries.
 function dynamicLocale(): Plugin {
   const entry = fileURLToPath(new URL('./src/i18n/index.ts', import.meta.url));
   const renderer = fileURLToPath(new URL('./src/i18n/renderer.ts', import.meta.url));
+  const kitEntry = fileURLToPath(new URL('./src/i18n/kit.ts', import.meta.url));
+  const kitRenderer = fileURLToPath(new URL('./src/i18n/kit.renderer.ts', import.meta.url));
   return {
     name: 'dynamic-locale',
     enforce: 'pre',
@@ -299,6 +301,7 @@ function dynamicLocale(): Plugin {
       if (process.env.VITEST) return null;
       const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
       if (resolved?.id === entry) return renderer;
+      if (resolved?.id === kitEntry) return kitRenderer;
       return null;
     },
   };

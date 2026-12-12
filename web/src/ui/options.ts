@@ -13,7 +13,7 @@
 // names first, when the list offers one.
 import type { LucideIcon } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { match, type MatchRange } from '../lib/match';
 import type { DisabledReason } from './disabled';
 

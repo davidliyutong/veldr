@@ -464,6 +464,32 @@ describe('hub state file API permission boundary', () => {
         expect((await h.req('POST', '/api/m/local/p/files/usage', JSON.stringify({ paths: [secretFile] }))).status).toBe(403);
       // Generic upload (fs.write) into hub state dir is blocked for all levels.
       expect((await h.req('POST', `/api/m/local/upload?dir=${enc(fx.dataDir)}&name=x.json`, '{}')).status).toBe(403);
+      // Direct hub-side cross-machine copies cannot exfiltrate hub secret files or write into hub state dir.
+      expect(
+        (await h.req('POST', '/api/m/far/copy-from', JSON.stringify({ from: 'local', path: fx.credsPath, name: 'leaked.json' }))).status,
+      ).toBe(403);
+      expect(
+        (
+          await h.req(
+            'POST',
+            '/api/m/far/p/files/copy-from',
+            JSON.stringify({ from: 'local', fromPath: fx.credsPath, path: '/tmp/leaked.json' }),
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (await h.req('POST', '/api/m/local/copy-from', JSON.stringify({ from: 'far', path: fx.userFile, name: 'x.json', dir: fx.dataDir })))
+          .status,
+      ).toBe(403);
+      expect(
+        (
+          await h.req(
+            'POST',
+            '/api/m/local/p/files/copy-from',
+            JSON.stringify({ from: 'far', fromPath: fx.userFile, path: join(fx.dataDir, 'x.json') }),
+          )
+        ).status,
+      ).toBe(403);
 
       // Admin CAN read and save ai-providers.json and settings.json in place.
       expect((await h.req('GET', `/api/m/local/file?path=${enc(fx.providersPath)}`)).status).toBe(200);

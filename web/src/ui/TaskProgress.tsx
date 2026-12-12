@@ -7,7 +7,7 @@
 import { useMemo, type ReactNode } from 'react';
 import { useProgressBar } from 'react-aria';
 import { Loader2 } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { HoldButton } from './HoldButton';
 import { moveTaskToBackground, summarize, useTasks, type Task } from './tasks';
 import { duration } from './time';

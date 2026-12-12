@@ -41,8 +41,15 @@ const GPU: Record<string, Array<{ name: string; is_dir: boolean; size: number }>
 /** What machine "m" has, by path: true for a folder. */
 let there: Record<string, boolean>;
 const reads: string[] = [];
+const directCopies: Array<{ from: string; fromPath: string; path: string; replace?: boolean }> = [];
+let hubSupportsCopyFrom = true;
 
 const json = (v: unknown, status = 200) => new Response(JSON.stringify(v), { status, headers: { 'Content-Type': 'application/json' } });
+const ndjson = (lines: unknown[]) =>
+  new Response(lines.map((l) => `${JSON.stringify(l)}\n`).join(''), {
+    status: 200,
+    headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' },
+  });
 
 function stubFetch() {
   vi.stubGlobal('fetch', async (input: string, init?: RequestInit) => {
@@ -50,6 +57,15 @@ function stubFetch() {
     const url = new URL(input, 'http://x');
     const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
     const path = url.searchParams.get('path') ?? '';
+    if (url.pathname === '/api/m/m/p/files/copy-from') {
+      if (!hubSupportsCopyFrom) return new Response('404 Not Found', { status: 404, headers: { 'Content-Type': 'text/plain' } });
+      directCopies.push(body);
+      return ndjson([
+        { t: 'progress', sent: 1, total: 2 },
+        { t: 'sent', sent: 2, total: 2 },
+        { t: 'done', result: { paths: [body.path] } },
+      ]);
+    }
     if (url.pathname === '/api/m/gpu/list')
       return GPU[path] ? json({ dir: { path }, entries: GPU[path] }) : json({ error: 'not_found' }, 404);
     if (url.pathname === '/api/m/gpu/file') {
@@ -74,6 +90,7 @@ function stubFetch() {
 }
 
 const uploads = () => FakeUpload.requests.map((r) => new URL(r.url, 'http://x').searchParams.get('path'));
+const copiedPaths = () => directCopies.map((c) => c.path);
 const toasts = () => useStore.getState().toasts.map((x) => x.msg);
 
 beforeEach(() => {
@@ -81,6 +98,8 @@ beforeEach(() => {
   FakeUpload.reply = (url) => [200, { paths: [new URL(url, 'http://x').searchParams.get('path')] }];
   there = {};
   reads.length = 0;
+  directCopies.length = 0;
+  hubSupportsCopyFrom = true;
   stubFetch();
   localStorage.clear();
   useTransfers.setState({ active: [], history: [], panel: false });
@@ -141,12 +160,17 @@ describe('what a drop on a folder does', () => {
 });
 
 describe('copying from another machine', () => {
-  it('copies files and folders with everything in them, each top path one upload, read as they are sent', async () => {
+  it('copies files and folders directly on the hub without reading bytes through the page', async () => {
     await copyAcross('gpu', ['/data/run', '/data/log.txt'], 'm', '/r');
     expect(there['/r/run']).toBe(true);
     expect(there['/r/run/out']).toBe(true);
-    expect(uploads()).toEqual(['/r/run/out/b.png', '/r/run/a.csv', '/r/log.txt']);
-    expect(reads).toEqual(['/data/run/out/b.png', '/data/run/a.csv', '/data/log.txt']);
+    expect(directCopies).toEqual([
+      { from: 'gpu', fromPath: '/data/run/out/b.png', path: '/r/run/out/b.png' },
+      { from: 'gpu', fromPath: '/data/run/a.csv', path: '/r/run/a.csv' },
+      { from: 'gpu', fromPath: '/data/log.txt', path: '/r/log.txt' },
+    ]);
+    expect(uploads()).toEqual([]);
+    expect(reads).toEqual([]);
     const done = useTransfers.getState().history.map((x) => [x.name, x.m, x.status]);
     expect(done).toEqual([
       ['log.txt', 'm', 'done'],
@@ -155,10 +179,18 @@ describe('copying from another machine', () => {
     expect(toasts()).toContain('Copying 3 file(s) from gpu into /r on box…');
   });
 
+  it('falls back to page-relayed streaming when an older hub lacks copy-from', async () => {
+    hubSupportsCopyFrom = false;
+    await copyAcross('gpu', ['/data/log.txt'], 'm', '/r');
+    expect(directCopies).toEqual([]);
+    expect(uploads()).toEqual(['/r/log.txt']);
+    expect(reads).toEqual(['/data/log.txt']);
+  });
+
   it('pastes the explorers’ clipboard of another machine as a copy; a cut leaves the clipboard once copied', async () => {
     setClipboard({ m: 'gpu', paths: ['/data/log.txt'], cut: true });
     await paste('m', '/r');
-    expect(uploads()).toEqual(['/r/log.txt']);
+    expect(copiedPaths()).toEqual(['/r/log.txt']);
     expect(useTree.getState().clipboard).toBeUndefined();
   });
 
@@ -201,8 +233,8 @@ describe('copying from another machine', () => {
       expect(dt.dropEffect).toBe('copy');
       expect(document.querySelector('.ui-drop-hint')?.textContent).toBe('Copy to box:~/src');
       await act(async () => void fire('drop'));
-      for (let i = 0; i < 20 && !uploads().length; i++) await act(async () => settle());
-      expect(uploads()).toEqual(['/home/u/src/log.txt']);
+      for (let i = 0; i < 20 && !copiedPaths().length; i++) await act(async () => settle());
+      expect(copiedPaths()).toEqual(['/home/u/src/log.txt']);
     } finally {
       await act(async () => root.unmount());
       host.remove();

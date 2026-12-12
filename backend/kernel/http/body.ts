@@ -161,3 +161,79 @@ export async function sendChunks(conn: AgentStream, req: Request | Uint8Array, l
     closeStream(conn.stream);
   }
 }
+
+export interface PipeOptions {
+  /** Aborts the transfer: tears down both streams without an end marker so
+   * the destination agent removes its temporary file. */
+  readonly signal?: AbortSignal;
+  /** Bytes piped to the destination so far. */
+  onProgress?(sent: number): void;
+  /** All bytes have been sent to the destination and it is finishing the file. */
+  onSent?(): void;
+}
+
+/** Pipes length bytes directly from a source agent's stream (`fs.read`) into a
+ * destination agent's ChunkWriter stream (`fs.write` or `files.upload`) on the
+ * hub, without buffering the file in memory or routing bytes through the
+ * client. Aborting, truncating, or exceeding limit destroys both streams
+ * without writing the chunk end marker so the destination keeps nothing. */
+export async function pipeAgentChunks(
+  src: AgentStream,
+  dst: AgentStream,
+  length: number,
+  limit: number,
+  opts: PipeOptions = {},
+): Promise<Reply> {
+  if (length > limit) {
+    src.reader.release();
+    src.stream.destroy();
+    dst.reader.release();
+    dst.stream.destroy();
+    throw new Fail('too_large', 413, `more than ${limit} bytes`);
+  }
+  const cw = new ChunkWriter(dst.stream);
+  let srcClosed = false;
+  let finished = false;
+  const onAbort = () => {
+    if (!srcClosed) src.stream.destroy();
+    if (!finished) dst.stream.destroy();
+  };
+  if (opts.signal) {
+    if (opts.signal.aborted) onAbort();
+    else opts.signal.addEventListener('abort', onAbort, { once: true });
+  }
+  try {
+    let left = length;
+    let sent = 0;
+    while (left > 0) {
+      if (opts.signal?.aborted) throw new Error('aborted');
+      const chunk = await src.reader.chunk(left);
+      if (!chunk || chunk.length === 0) throw new Error('unexpected EOF');
+      if (sent + chunk.length > limit) throw new Fail('too_large', 413, `more than ${limit} bytes`);
+      await cw.write(chunk);
+      sent += chunk.length;
+      left -= chunk.length;
+      opts.onProgress?.(sent);
+    }
+    src.reader.release();
+    closeStream(src.stream);
+    srcClosed = true;
+    if (opts.signal?.aborted) throw new Error('aborted');
+    opts.onSent?.();
+    await cw.finish();
+    finished = true;
+    return await readLine<Reply>(dst.reader);
+  } catch (e) {
+    if (!srcClosed) src.stream.destroy();
+    if (!finished) dst.stream.destroy();
+    throw e;
+  } finally {
+    opts.signal?.removeEventListener('abort', onAbort);
+    if (!srcClosed) {
+      src.reader.release();
+      closeStream(src.stream);
+    }
+    dst.reader.release();
+    closeStream(dst.stream);
+  }
+}

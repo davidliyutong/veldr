@@ -5,6 +5,7 @@
 // and unit tests keep the synchronous `src/i18n/index.ts` entry.
 
 import type { MessageKey, Messages } from './en';
+import { loadLocale as loadKitLocale, setLocale as setKitLocale } from './kit';
 
 export type Locale = 'en' | 'zh-CN';
 
@@ -98,11 +99,11 @@ export async function loadLocale(setting: string): Promise<Locale> {
   activate(target);
   if (typeof document !== 'undefined') document.documentElement.lang = target;
   try {
-    await fetchDict(target);
+    await Promise.all([fetchDict(target), loadKitLocale(target)]);
   } catch {
     if (target !== 'en') {
       activate('en');
-      await fetchDict('en').catch(() => undefined);
+      await Promise.all([fetchDict('en'), loadKitLocale('en')]).catch(() => undefined);
     }
   }
   return locale;
@@ -112,6 +113,7 @@ export async function loadLocale(setting: string): Promise<Locale> {
 export function setLocale(setting: string) {
   const target = detectLocale(setting === 'auto' ? null : setting, browserLanguages());
   activate(target);
+  setKitLocale(target);
   if (typeof document !== 'undefined') document.documentElement.lang = target;
   if (!dicts[target]) void fetchDict(target).catch(() => undefined);
 }

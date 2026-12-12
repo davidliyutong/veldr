@@ -13,7 +13,7 @@ import { useEffect, useRef, type FormEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { FocusScope, useFocusManager } from 'react-aria';
 import { X } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { dismissedByPress, escapeTop, useOverlay } from './overlay';
 import { IconButton } from './IconButton';
 

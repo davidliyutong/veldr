@@ -59,12 +59,23 @@ const type = (input: HTMLInputElement, text: string) =>
     input.dispatchEvent(new Event('input', { bubbles: true }));
   });
 
-function One({ items, initial, create }: { items: DropdownItem[]; initial?: string; create?: (q: string) => string | undefined }) {
+function One({
+  items,
+  initial,
+  create,
+  unbounded,
+}: {
+  items: DropdownItem[];
+  initial?: string;
+  create?: (q: string) => string | undefined;
+  unbounded?: boolean;
+}) {
   const [v, setV] = useState<string | undefined>(initial);
   return createElement(Dropdown<string>, {
     items,
     value: v,
     create,
+    unbounded,
     'aria-label': 'Choice',
     onChange: (x: string) => {
       changes.push(x);
@@ -94,6 +105,12 @@ describe('the search', () => {
 
   it('shows from the start in a list that creates what is typed', async () => {
     await act(async () => root.render(createElement(One, { items: few, create: (q: string) => `Add ${q}` })));
+    await act(async () => button().click());
+    expect(search().dataset.shown).toBe('true');
+  });
+
+  it('shows from the start in a short list whose options have no bound', async () => {
+    await act(async () => root.render(createElement(One, { items: few, unbounded: true })));
     await act(async () => button().click());
     expect(search().dataset.shown).toBe('true');
   });

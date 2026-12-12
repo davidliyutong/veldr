@@ -14,7 +14,7 @@
 import { useCallback, useRef, useState, type ReactElement } from 'react';
 import { useColorArea, useColorField, useColorSlider, useLocale } from 'react-aria';
 import { parseColor, useColorAreaState, useColorFieldState, useColorSliderState, type Color } from 'react-stately';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { disabledTriggerProps, type DisabledReason } from './disabled';
 import { Popover, usePopoverTrigger } from './Popover';
 import { Tooltip } from './Tooltip';

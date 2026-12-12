@@ -36,7 +36,7 @@ import {
   type RefObject,
 } from 'react';
 import { Check, X } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { disabledTriggerProps, type DisabledReason } from './disabled';
 import { IconButton, IconButtonSize } from './IconButton';
 import { insideOverlay } from './overlay';

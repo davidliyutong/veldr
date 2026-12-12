@@ -1,5 +1,6 @@
-// Git commit message generator rendered inside GitPanel's commit row.
-// Disabled when nothing is staged. Tracks a snapshot of (machine, repo,
+// Git commit message generator rendered inside GitPanel's commit row, its
+// notes (an error, a notice, a result kept apart) below the row. Disabled
+// when nothing is staged. Tracks a snapshot of (machine, repo,
 // stagedFingerprint, draft, amend) while generating; if any changed mid-flight,
 // presents the result in a separate copy/replace card instead of overwriting
 // the user's draft. Which provider and model wrote the last message is in
@@ -25,7 +26,7 @@ interface Snapshot {
 }
 
 export function CommitButton(props: GitCommitActionProps) {
-  const { machine, repo, stagedCount, stagedFingerprint, draft, amend, busy, onApplyDraft } = props;
+  const { machine, repo, stagedCount, stagedFingerprint, draft, amend, busy, onApplyDraft, layout } = props;
   const commitTask = useAi((s) => s.status?.tasks.commit);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
@@ -120,20 +121,22 @@ export function CommitButton(props: GitCommitActionProps) {
     }
   };
 
-  return (
+  const button = (
+    <Tooltip content={why && typeof why === 'object' ? undefined : tooltip} disabledReason={why}>
+      <button
+        type="button"
+        className={`btn ai-commit-btn${loading ? ' is-loading' : ''}`}
+        aria-label={title}
+        onClick={() => void trigger()}
+        {...disabledTriggerProps(why)}
+      >
+        {loading ? <Square size={12} /> : <Sparkles size={13} />}
+        <span>{t(loading ? 'ai.cancel' : 'ai.commit.button')}</span>
+      </button>
+    </Tooltip>
+  );
+  const notes = (
     <>
-      <Tooltip content={why && typeof why === 'object' ? undefined : tooltip} disabledReason={why}>
-        <button
-          type="button"
-          className={`btn ai-commit-btn${loading ? ' is-loading' : ''}`}
-          aria-label={title}
-          onClick={() => void trigger()}
-          {...disabledTriggerProps(why)}
-        >
-          {loading ? <Square size={12} /> : <Sparkles size={13} />}
-          <span>{t(loading ? 'ai.cancel' : 'ai.commit.button')}</span>
-        </button>
-      </Tooltip>
       {error && (
         <div className="ai-commit-banner is-error small" role="alert">
           {/* Two lines: what the provider said (a usage limit's reset) follows the code's text. */}
@@ -176,6 +179,14 @@ export function CommitButton(props: GitCommitActionProps) {
           </pre>
         </div>
       )}
+    </>
+  );
+  return layout ? (
+    layout(button, notes)
+  ) : (
+    <>
+      {button}
+      {notes}
     </>
   );
 }

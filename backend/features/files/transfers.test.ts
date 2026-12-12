@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { SLUG } from '#shared/lib/brand.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
-import { sshSpec, TEST_INFO, testHub, testMachines, waitFor } from '#kernel/testing.ts';
+import { localSpec, sshSpec, TEST_INFO, testHub, testMachines, waitFor } from '#kernel/testing.ts';
 import { ERROR_CODE_HEADER, offline } from '#kernel/fail.ts';
 import { fileTransfersFeature, statStatus } from './hub.ts';
 import { serveFile, TransferFail } from './serve.ts';
@@ -503,4 +503,90 @@ describe('downloads panel', () => {
     expect((await page.ending('left-0001')).at(-1)!.state).toBe('cancelled');
     page.close();
   });
+
+  test('copy-from streams directly between two machines into dir or upload_dir and honors auth', async () => {
+    const twoDir = mkdtempSync(join(tmpdir(), 'files-transfers-copy-'));
+    try {
+      mkdirSync(join(twoDir, 'src'), { recursive: true });
+      mkdirSync(join(twoDir, 'dst'), { recursive: true });
+      mkdirSync(join(twoDir, 'uploads'), { recursive: true });
+      writeFileSync(join(twoDir, 'src', 'note.txt'), 'copied on hub');
+      const two = await filesHub({
+        root: { posix: REMOTE, local: twoDir },
+        specs: [localSpec(), sshSpec('far', 'far', 'far')],
+        info: { ...TEST_INFO, upload_dir: `${REMOTE}/uploads` },
+        maxUpload: 64,
+      });
+      try {
+        const res = await fetch(`${two.url}/api/m/far/copy-from`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ from: 'local', path: `${REMOTE}/src/note.txt`, name: 'note.txt', dir: `${REMOTE}/dst` }),
+        });
+        expect(res.status).toBe(200);
+        const events = (await res.text())
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as Record<string, unknown>);
+        const done = events.at(-1) as { t: string; stat: { path: string; size: number } };
+        expect(done.t).toBe('done');
+        expect(done.stat.path).toBe(`${REMOTE}/dst/note.txt`);
+        expect(readFileSync(join(twoDir, 'dst', 'note.txt'), 'utf8')).toBe('copied on hub');
+
+        // A second copy with the same name takes a unique name rather than overwriting.
+        const second = await fetch(`${two.url}/api/m/far/copy-from`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ from: 'local', path: `${REMOTE}/src/note.txt`, name: 'note.txt', dir: `${REMOTE}/dst` }),
+        });
+        expect(second.status).toBe(200);
+        const secondDone = (await second.text())
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as Record<string, unknown>)
+          .at(-1) as { t: string; stat: { path: string } };
+        expect(secondDone.stat.path).toBe(`${REMOTE}/dst/note-1.txt`);
+
+        // Without dir, lands in upload_dir.
+        const toUploads = await fetch(`${two.url}/api/m/far/copy-from`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ from: 'local', path: `${REMOTE}/src/note.txt`, name: 'note.txt' }),
+        });
+        expect(toUploads.status).toBe(200);
+        const upDone = (await toUploads.text())
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as Record<string, unknown>)
+          .at(-1) as { t: string; stat: { path: string } };
+        expect(upDone.stat.path.startsWith(`${REMOTE}/uploads/`)).toBe(true);
+        expect(readFileSync(join(twoDir, ...upDone.stat.path.slice(REMOTE.length + 1).split('/')), 'utf8')).toBe('copied on hub');
+      } finally {
+        await two.stop();
+      }
+
+      // Source machine denied to caller without operate on source.
+      const denied = await filesHub({
+        root: { posix: REMOTE, local: twoDir },
+        specs: [localSpec(), sshSpec('far', 'far', 'far')],
+        info: { ...TEST_INFO, upload_dir: `${REMOTE}/uploads` },
+        grants: [
+          { subject: '*', tag: 'machine:far', level: 'operate' },
+          { subject: '*', tag: 'machine:local', level: 'view' },
+        ],
+      });
+      try {
+        const res = await fetch(`${denied.url}/api/m/far/copy-from`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ from: 'local', path: `${REMOTE}/src/note.txt`, name: 'note.txt', dir: `${REMOTE}/dst` }),
+        });
+        expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
+      } finally {
+        await denied.stop();
+      }
+    } finally {
+      rmSync(twoDir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });

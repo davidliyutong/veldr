@@ -3,6 +3,7 @@
 // the UI renders); changing the setting reloads the page that changed it.
 
 import { en, type MessageKey, type Messages } from './en';
+import { setLocale as setKitLocale } from './kit';
 import { detectLocale, type Locale } from './shell';
 import { zhCN } from './zh-CN';
 
@@ -57,6 +58,7 @@ function activate(next: Locale) {
 /** Uses the language setting ("auto" follows the browser). */
 export function setLocale(setting: string) {
   activate(detectLocale(setting === 'auto' ? null : setting, browserLanguages()));
+  setKitLocale(locale);
   if (typeof document !== 'undefined') document.documentElement.lang = locale;
 }
 

@@ -41,7 +41,7 @@ import {
 } from '../contextMenu';
 import { Highlight } from '../components/Highlight';
 import { confirmDialog } from '../dialog';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { disabledReasonText } from './disabled';
 import { HOLD_MS } from './HoldButton';
 import { IconButton, type IconButtonProps } from './IconButton';

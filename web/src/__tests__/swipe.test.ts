@@ -37,6 +37,7 @@ import {
   keyboardFrames,
   onSwipeWheel,
   resetSwipe,
+  SETTINGS_TAB_ID,
   swipeSign,
   useSwipe,
   workspaceKey,
@@ -192,7 +193,14 @@ describe('the swipe', () => {
     vi.restoreAllMocks();
     document.querySelector('.modal-backdrop')?.remove();
     document.querySelector('.sidebar')?.remove();
-    useStore.setState({ railOrder: [], hiddenRailPanels: [], panel: undefined, lastPanel: undefined, machineId: undefined });
+    useStore.setState({
+      railOrder: [],
+      hiddenRailPanels: [],
+      panel: undefined,
+      lastPanel: undefined,
+      machineId: undefined,
+      settingsTab: undefined,
+    });
     useTerms.setState({ machines: {} });
     useSettings.setState({ values: {} });
     bridge.shell = undefined;
@@ -470,6 +478,29 @@ describe('the swipe', () => {
       tabs(1);
       expect(sideways(40).taken).toBe(false);
       expect(useSwipe.getState().target).toBeUndefined();
+    });
+
+    it('goes on to the settings tab, the bar’s last, and back from it to any tab, the one selected under it too', () => {
+      tabs(2);
+      useStore.setState({ settingsTab: { view: {}, active: false } });
+      slide(6 + 10);
+      expect(useSwipe.getState()).toMatchObject({ target: 'tab', ids: ['t1', 't2', SETTINGS_TAB_ID] });
+      expect(pick()).toBe(SETTINGS_TAB_ID);
+      window.dispatchEvent(new KeyboardEvent('keyup', { key }));
+      expect(useStore.getState().settingsTab?.active).toBe(true);
+      expect(selected).toEqual([]);
+      // From the settings tab shown, back to the layout's tab it lies over.
+      pause();
+      slide(6 + 10, -1);
+      expect(pick()).toBe('t1');
+      window.dispatchEvent(new KeyboardEvent('keyup', { key }));
+      expect(selected).toEqual([0]);
+      // One tab of the layout and the settings tab make two.
+      pause();
+      tabs(1);
+      useStore.setState({ settingsTab: { view: {}, active: true } });
+      slide(7, -1);
+      expect(pick()).toBe('t1');
     });
   });
   describe('through the workspaces, up and down over the left sidebar', () => {

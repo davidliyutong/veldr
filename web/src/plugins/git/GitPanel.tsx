@@ -80,7 +80,7 @@ import { pluginMenuEntries } from '../registry';
 import { gitApi, type Stash, type StatusFile, type WorktreeInfo } from './api';
 import { folderOf, leafName, letterColor, letterMark } from './shared';
 import { baseName, discard, join, openGraph, openStatusDiff, short } from './ops';
-import { showRepo } from './shownRepo';
+import { onChangeAction, showRepo } from './shownRepo';
 import { fileEntries } from './fileMenu';
 import { History } from './History';
 import { changed, forgetRepos, repoKey, runGit, useGit, useRepo, useReposOf, type RepoState } from './state';
@@ -321,6 +321,10 @@ export function gitRecentDir(): string | undefined {
 export type GitTab = 'changes' | 'history' | 'stashes' | 'remotes';
 export const GIT_TAB_KEY = 'git.panelTab';
 const TABS: readonly GitTab[] = ['changes', 'history', 'stashes', 'remotes'];
+
+/** The commands on a change placed in its own menu section (not repeated
+ * under the separator with other plugins' commands on gitChange). */
+const CHANGE_HERE: ReadonlySet<string> = new Set(['git.stage', 'git.unstage']);
 
 /** The names of the commands on changes that the files' entries of a
  * change's menu also have, one change and several. */
@@ -787,7 +791,9 @@ function RepoView({
       onFocusCapture={() => shownRepo.current?.use()}
       onPointerDownCapture={() => shownRepo.current?.use()}
     >
-      {cutShort !== undefined && <div className="git-cut muted small">{t('git.reposTruncated', { n: cutShort })}</div>}
+      {cutShort !== undefined && (
+        <div className="git-cut muted small">{cutShort ? t('git.reposTruncated', { n: cutShort }) : t('git.reposTruncatedNone')}</div>
+      )}
       {status?.state && <StateBanner m={m} root={root} state={status.state} />}
       {st?.error && <ErrorState onRetry={() => void changed(m, root, { all: true })}>{st.error}</ErrorState>}
       <PanelViews
@@ -1148,13 +1154,26 @@ function ChangesView({
       restoreFocusRef.current = true;
     }
   };
+  useEffect(
+    () =>
+      onChangeAction((cm, crepo, staged) => {
+        if (cm === m && crepo === root) prepareListAction(staged ? 'staged' : 'changes', true);
+      }),
+    [m, root],
+  );
   const stage = (files: GroupedFile[], group: Group) => {
     prepareListAction(group, true);
-    void runGit(m, root, 'stage', { paths: files.map((g) => g.file.path) });
+    runCommand(
+      'git.stage',
+      files.map((g) => changeRef(g, group)),
+    );
   };
   const unstage = (files: GroupedFile[], group: Group) => {
     prepareListAction(group, true);
-    void runGit(m, root, 'unstage', { paths: files.flatMap((g) => unstagePaths(g.file)) });
+    runCommand(
+      'git.unstage',
+      files.map((g) => changeRef(g, group)),
+    );
   };
   const discardFiles = (files: GroupedFile[], group: Group) => {
     void discard(
@@ -1353,13 +1372,13 @@ function ChangesView({
       const subRoot = entryPathOf(row.g.file.path);
       if (allRoots?.includes(subRoot)) git.push({ label: t('git.openRepo'), run: () => onOpenRepo(subRoot) });
     }
-    if (own.length) git.push({ label: t('git.openDiff'), hint: '↵', run: () => void openDiffs(own, group) });
-    if (group === 'staged') git.push({ label: t('git.unstage'), disabled: viewOnly, run: () => unstage(files, group) });
-    else git.push({ label: t('git.stage'), disabled: viewOnly, run: () => stage(files, group) });
-    if (group === 'changes' || group === 'untracked')
-      git.push({ label: t('git.discard'), danger: true, disabled: viewOnly, run: () => discardFiles(files, group) });
     // Commands and plugins' items for the changes (objects.ts gitChange).
     const refs = files.map((g) => changeRef(g, group));
+    if (own.length) git.push({ label: t('git.openDiff'), hint: '↵', run: () => void openDiffs(own, group) });
+    if (group === 'staged') git.push(commandItem('git.unstage', refs, { label: t('git.unstage') }));
+    else git.push(commandItem('git.stage', refs, { label: t('git.stage') }));
+    if (group === 'changes' || group === 'untracked')
+      git.push({ label: t('git.discard'), danger: true, disabled: viewOnly, run: () => discardFiles(files, group) });
     // Named as the changes', apart from the same commands on the files
     // below (the explorer's entries): Hand Change to Agent gives the diff.
     const changeLabel = (id: string): string | undefined => {
@@ -1367,10 +1386,12 @@ function ChangesView({
       return keys && (refs.length > 1 ? t(keys[1], { n: refs.length }) : t(keys[0]));
     };
     const cmds = refs.length
-      ? commandsFor(refs).map((id) => {
-          const label = changeLabel(id);
-          return commandItem(id, refs, label ? { label } : {});
-        })
+      ? commandsFor(refs)
+          .filter((id) => !CHANGE_HERE.has(id))
+          .map((id) => {
+            const label = changeLabel(id);
+            return commandItem(id, refs, label ? { label } : {});
+          })
       : [];
     const plugin = refs.length === 1 ? pluginMenuEntries(refs[0]) : [];
     if (cmds.length || plugin.length) git.push('sep', ...cmds, ...plugin);
@@ -1555,6 +1576,23 @@ function ChangesView({
   ];
 
   const commitKey = isMac ? '⌘↵' : 'Ctrl+Enter';
+  // One line that never wraps, the amend box giving way first: what an AI
+  // action adds goes below it (its notes), never into it.
+  const commitRow = (aiButton?: ReactNode) => (
+    <div className="git-commit-row">
+      <label className="git-amend small">
+        <input type="checkbox" checked={amend} onChange={(e) => toggleAmend(e.target.checked)} />
+        <span className="ellipsis">{t('git.commit.amend')}</span>
+      </label>
+      <span className="spacer" />
+      {aiButton}
+      <Tooltip content={t('git.commit.button')} shortcut={commitKey} disabledReason={busy ? 'running' : undefined}>
+        <button type="button" className="primary" {...disabledTriggerProps(busy ? 'running' : undefined)} onClick={() => void commit()}>
+          <Check aria-hidden /> {t(amend ? 'git.commit.amendButton' : 'git.commit.button')}
+        </button>
+      </Tooltip>
+    </div>
+  );
 
   return (
     <div className="git-tab">
@@ -1603,40 +1641,30 @@ function ChangesView({
             }}
           />
           {mention.popup}
-          {/* One line: the amend box gives way first; nothing wraps. */}
-          <div className="git-commit-row">
-            <label className="git-amend small">
-              <input type="checkbox" checked={amend} onChange={(e) => toggleAmend(e.target.checked)} />
-              <span className="ellipsis">{t('git.commit.amend')}</span>
-            </label>
-            <span className="spacer" />
-            {CommitAiAction && (
-              <CommitAiAction
-                machine={m}
-                repo={root}
-                stagedCount={groups.staged.length}
-                stagedFingerprint={stagedFingerprint}
-                draft={message}
-                amend={amend}
-                busy={!!busy}
-                onApplyDraft={(text) => {
-                  cancelPrefill();
-                  panelMemory(m, root).amendPrefill = undefined;
-                  setDraft(text);
-                }}
-              />
-            )}
-            <Tooltip content={t('git.commit.button')} shortcut={commitKey} disabledReason={busy ? 'running' : undefined}>
-              <button
-                type="button"
-                className="primary"
-                {...disabledTriggerProps(busy ? 'running' : undefined)}
-                onClick={() => void commit()}
-              >
-                <Check aria-hidden /> {t(amend ? 'git.commit.amendButton' : 'git.commit.button')}
-              </button>
-            </Tooltip>
-          </div>
+          {CommitAiAction ? (
+            <CommitAiAction
+              machine={m}
+              repo={root}
+              stagedCount={groups.staged.length}
+              stagedFingerprint={stagedFingerprint}
+              draft={message}
+              amend={amend}
+              busy={!!busy}
+              onApplyDraft={(text) => {
+                cancelPrefill();
+                panelMemory(m, root).amendPrefill = undefined;
+                setDraft(text);
+              }}
+              layout={(button, notes) => (
+                <>
+                  {commitRow(button)}
+                  {notes}
+                </>
+              )}
+            />
+          ) : (
+            commitRow()
+          )}
         </div>
       )}
       <div

@@ -11,7 +11,7 @@
 // user applies with one press ("3000 is forwarded by jupyter · Use 3001"):
 // the values it puts in the fields. A code nothing maps stays the form's
 // (its message under the form).
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 
 /** What is wrong with a field, or with the form when field is unset, and
  * what would do instead. */

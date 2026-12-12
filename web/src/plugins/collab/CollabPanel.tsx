@@ -1867,6 +1867,7 @@ function ActivityTab() {
                 <span className="collab-toolbar-field" data-field="agent">
                   <Select
                     aria-label={t('collab.activity.agent')}
+                    unbounded
                     items={[
                       { value: '', label: t('collab.activity.allAgents') },
                       ...sessions.map((s) => ({ value: s.sessionId, label: agentName(s), keywords: `${s.agentKind} ${s.sessionId}` })),
@@ -2143,6 +2144,7 @@ function MessagesTab({ viewOnly }: { viewOnly: boolean }) {
                 <span className="collab-toolbar-field" data-field="session">
                   <Select
                     aria-label={t('collab.messages.agent')}
+                    unbounded
                     items={sessions.map((s) => ({ value: s.sessionId, label: agentName(s), keywords: `${s.agentKind} ${s.sessionId}` }))}
                     value={selected || undefined}
                     onChange={setSelected}

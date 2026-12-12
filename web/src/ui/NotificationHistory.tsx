@@ -14,7 +14,7 @@
 // toasts are: while it shows they give way to it, their time stopped.
 import { useEffect, type ReactNode } from 'react';
 import { Bell, BellDot, CircleAlert, CircleCheck, Info, ListX, MessageSquareReply, TriangleAlert, Undo2, X } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { useSecondTick } from '../lib/scheduler';
 import { List } from './Collection';
 import { disabledTriggerProps } from './disabled';

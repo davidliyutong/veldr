@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 //
-// The tab bar (components/Workspace.tsx TabBar): one line that never wraps,
-// its tabs scrolling sideways (the wheel too) and the shown one scrolled
-// into view; New Tab after the tabs and All Tabs at its end, a list of
+// The tab bar (components/Workspace.tsx TabBar): one line by default, its
+// tabs scrolling sideways (the wheel too) and the shown one scrolled into
+// view, or wrapped onto more rows with layout.wrapTabs; New Tab after the tabs and All Tabs at its end, a list of
 // every tab by the name its tab shows (and the empty area's items); the
 // empty area's menu (New Tab, Undo Close, Close All Tabs, which leaves the
 // pinned tabs); and, with several tabs selected together, the selection's
@@ -24,6 +24,7 @@ import { useDetachedTabs } from '../detachedWindow';
 import { t } from '../i18n';
 import { clearMulti, useMulti } from '../state/multiSelect';
 import { useStore } from '../state/store';
+import { useSettings } from '../settings';
 import type { MachineState } from '../lib/machine';
 import { Workspace } from '../components/Workspace';
 import * as L from '../term/layout';
@@ -99,17 +100,40 @@ const labels = (entries: MenuEntry[]) => entries.map((e) => (isItem(e) ? e.label
 const item = (label: string) => menu().find((e): e is MenuItem => isItem(e) && e.label === label)!;
 
 describe('the tab bar', () => {
-  it('is one line: its tabs scroll sideways and never wrap', () => {
+  it('is one line by default: its tabs scroll sideways and do not wrap', () => {
     const css = fs.readFileSync('src/styles/workspace.css', 'utf8');
     const rule = (sel: string) => new RegExp(`(^|\\n)${sel.replace(/[.[\]]/g, '\\$&')} \\{[^}]*\\}`).exec(css)?.[0] ?? '';
     expect(rule('.tabbar')).toContain('height: var(--h-header)');
-    expect(rule('.tabs')).toContain('flex-wrap: nowrap');
+    // Only the kit's ui-flow wraps, which the strip has with layout.wrapTabs alone.
+    expect(rule('.tabs')).not.toContain('flex-wrap');
+    expect($('.tabs')!.classList.contains('ui-flow')).toBe(false);
+    expect($('.tabbar')!.hasAttribute('data-wrap')).toBe(false);
     expect(rule('.tabs')).toContain('overflow-x: auto');
     expect(rule('.tabs > .tab')).toContain('flex: none');
     // The tablist holds the tabs alone; New Tab and All Tabs follow it.
     expect([...$('.tabs')!.children].every((c) => c.getAttribute('role') === 'tab')).toBe(true);
     expect($('.tabs + .tabbar-new [data-new-tab]')).not.toBeNull();
     expect($('.tabbar-end [data-all-tabs]')).not.toBeNull();
+  });
+
+  it('wraps its tabs onto more rows with layout.wrapTabs, the bar growing with them', async () => {
+    const css = fs.readFileSync('src/styles/workspace.css', 'utf8');
+    const rule = (sel: string) => new RegExp(`(^|\\n)${sel.replace(/[.[\]]/g, '\\$&')} \\{[^}]*\\}`).exec(css)?.[0] ?? '';
+    await act(async () => useSettings.setState({ values: { 'layout.wrapTabs': { value: true, source: 'global' } } }));
+    try {
+      expect($('.tabbar')!.hasAttribute('data-wrap')).toBe(true);
+      expect($('.tabs')!.classList.contains('ui-flow')).toBe(true);
+      expect(rule('.tabbar[data-wrap]')).toContain('height: auto');
+      expect(rule('.tabbar[data-wrap] .tabs')).toContain('height: auto');
+      expect(rule('.tabbar[data-wrap] .tabs')).toContain('overflow: visible');
+      // The tabs, New Tab and All Tabs are where they were.
+      expect(tabs()).toHaveLength(4);
+      expect($('.tabs + .tabbar-new [data-new-tab]')).not.toBeNull();
+      expect($('.tabbar-end [data-all-tabs]')).not.toBeNull();
+    } finally {
+      await act(async () => useSettings.setState({ values: {} }));
+    }
+    expect($('.tabs')!.classList.contains('ui-flow')).toBe(false);
   });
 
   it('scrolls sideways with the wheel while its tabs do not fit, and leaves a modifier’s wheel alone', () => {

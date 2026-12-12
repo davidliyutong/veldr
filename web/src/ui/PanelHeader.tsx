@@ -42,7 +42,7 @@ import {
 } from 'react';
 import { Ellipsis, PanelRight, Plus, SquareArrowOutUpLeft, X, type LucideIcon } from 'lucide-react';
 import { openMenu, type MenuEntry } from '../contextMenu';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { ActionBar, openMenuAt, PINNED, type ActionBarItem } from './ActionBar';
 import { SelectToggle, type SelectionModeControl } from './Collection';
 import type { DisabledReason } from './disabled';

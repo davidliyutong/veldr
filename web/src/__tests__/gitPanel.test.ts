@@ -31,6 +31,7 @@ import { decorate, gitDecorations, IGNORED_COLOR, markOf } from '../plugins/git/
 import { forgetRepos, repoKey, useGit } from '../plugins/git/state';
 import { useTree } from '../plugins/files/tree';
 import { forgetPanels } from '../plugins/git/memory';
+import { registerGitAiHooks } from '../plugins/git/aiHooks';
 import { ago } from '../plugins/git/shared';
 import { kindOfInfo, repoItems } from '../plugins/git/pickers';
 import { remoteWebUrl } from '../plugins/git/Remotes';
@@ -43,6 +44,11 @@ import { settle } from './fakeTerms';
 import { inPanel } from './inPanel';
 import { Palette } from '../components/Palette';
 import { commandDisabledReason, commandEnabled, commandLabel, runCommand } from '../keymap';
+import { commandsFor } from '../commandItem';
+import type { GitChangeRef } from '../objects';
+import { dirtyDiffs } from '../plugins/git/ops';
+import { setTermModel, terms, useTerms } from '../state/terms';
+import { FakeHub } from './fakeTerms';
 
 // Its commands (create a branch, stash…) are the plugin's.
 withPlugins([gitPlugin]);
@@ -261,6 +267,7 @@ describe('GitPanel', () => {
   let status: StatusFile[];
   let parents: string[] | undefined;
   let nested: string[] | undefined;
+  let nestedTruncated: boolean | undefined;
   let worktrees: Array<{ path: string; branch?: string; head?: string; bare?: boolean; main?: boolean }> | undefined;
   /** The repository's remotes and the branch's upstream. */
   let remotes: string[];
@@ -305,6 +312,7 @@ describe('GitPanel', () => {
     status = files.slice(0, 4);
     parents = undefined;
     nested = undefined;
+    nestedTruncated = undefined;
     worktrees = undefined;
     remotes = ['origin'];
     upstream = 'origin/main';
@@ -345,6 +353,7 @@ describe('GitPanel', () => {
               remoteUrls: Object.fromEntries(remotes.map((r) => [r, `https://example.com/${r}.git`])),
               parents,
               nested,
+              nestedTruncated,
               worktrees,
             }),
           );
@@ -1188,6 +1197,41 @@ describe('GitPanel', () => {
     expect(shownRepo(host)).toBe('sub');
   });
 
+  it('says the search for nested repositories stopped early, without a count when it found none', async () => {
+    nestedTruncated = true;
+    await act(async () => button(t('git.refresh'))!.click());
+    await flush();
+    expect(host.querySelector('.git-cut')!.textContent).toBe(t('git.reposTruncatedNone'));
+    nested = [`${ROOT}/libs/sub`];
+    await act(async () => button(t('git.refresh'))!.click());
+    await flush();
+    expect(host.querySelector('.git-cut')!.textContent).toBe(t('git.reposTruncated', { n: 1 }));
+  });
+
+  it("puts an AI commit action's button in the one-line commit row and its notes below it", async () => {
+    let off = () => {};
+    await act(async () => {
+      off = registerGitAiHooks({
+        commitAction: ({ layout }) =>
+          layout!(
+            createElement('button', { type: 'button', className: 'fake-ai' }, 'AI'),
+            createElement('div', { className: 'fake-note' }, 'note'),
+          ),
+      });
+    });
+    try {
+      await flush();
+      const row = host.querySelector<HTMLElement>('.git-commit-row')!;
+      expect(row.querySelector('.fake-ai')).not.toBeNull();
+      expect(row.querySelector('.fake-note')).toBeNull();
+      // The note follows the row in the commit box, the commit button last in the row.
+      expect(row.nextElementSibling?.className).toBe('fake-note');
+      expect(row.lastElementChild?.className).toBe('primary');
+    } finally {
+      await act(async () => off());
+    }
+  });
+
   describe('amend commit message prefill', () => {
     const box = () => host.querySelector<HTMLTextAreaElement>('.git-message')!;
     const amend = () => host.querySelector<HTMLInputElement>('.git-amend input')!;
@@ -1844,6 +1888,104 @@ describe('GitPanel', () => {
       expect(menuItemOf(t('git.openGraph'))).toBeDefined();
       await act(async () => menuItemOf(t('git.history.remotesTitle'))!.run!());
       expect(localStorage.getItem(HISTORY_REMOTES_KEY)).toBe('false');
+    });
+
+    it('offers git.stage and git.unstage as commands on gitChange targets and on the focused diff pane', async () => {
+      const unstaged: GitChangeRef[] = [
+        { kind: 'gitChange', m: 'm', repo: ROOT, path: 'src/a.ts', staged: false },
+        { kind: 'gitChange', m: 'm', repo: ROOT, path: 'old.txt', staged: false },
+      ];
+      const staged: GitChangeRef[] = [{ kind: 'gitChange', m: 'm', repo: ROOT, path: 'renamed.txt', staged: true }];
+      expect(commandsFor(unstaged)).toEqual(expect.arrayContaining(['git.stage', 'git.unstage']));
+      expect(commandLabel('git.stage', unstaged)).toBe(t('git.stageMany', { n: 2 }));
+      expect(commandLabel('git.unstage', staged)).toBe(t('command.git.unstage'));
+      expect(commandEnabled('git.stage', unstaged)).toBe(true);
+      expect(commandEnabled('git.unstage', unstaged)).toBe(false);
+      expect(commandDisabledReason('git.unstage', unstaged)).toEqual({ text: t('git.reason.notStaged') });
+      expect(commandEnabled('git.unstage', staged)).toBe(true);
+      expect(commandEnabled('git.stage', staged)).toBe(false);
+      expect(commandDisabledReason('git.stage', staged)).toEqual({ text: t('git.reason.alreadyStaged') });
+
+      await act(async () => runCommand('git.stage', unstaged));
+      await flush();
+      expect(posts[0]).toEqual({ action: 'stage', body: { paths: ['src/a.ts', 'old.txt'], repo: ROOT } });
+
+      // Unstaging a rename carries its original path from status.
+      act(() =>
+        useGit.setState((g) => {
+          const k = repoKey('m', ROOT);
+          const prev = g.repos[k]!;
+          return { repos: { ...g.repos, [k]: { ...prev, status: { ...prev.status!, files } } } };
+        }),
+      );
+      await act(async () => runCommand('git.unstage', staged));
+      await flush();
+      expect(posts[1]).toEqual({ action: 'unstage', body: { paths: ['renamed.txt', 'before.txt'], repo: ROOT } });
+
+      // View only refuses both with 'viewOnly'.
+      act(() => useStore.getState().setViewOnly(true));
+      expect(commandEnabled('git.stage', unstaged)).toBe(false);
+      expect(commandDisabledReason('git.stage', unstaged)).toBe('viewOnly');
+      expect(commandEnabled('git.unstage', staged)).toBe(false);
+      expect(commandDisabledReason('git.unstage', staged)).toBe('viewOnly');
+      act(() => useStore.getState().setViewOnly(false));
+
+      // Without targets: acts on the focused Git diff pane (worktree or staged), refusing unsaved edits.
+      await act(async () => root.render(null));
+      const prevTerms = terms;
+      const hub = new FakeHub();
+      hub.machine('m-diff', [], {
+        version: 2,
+        workspaces: [
+          {
+            id: 'w1w1w1w1',
+            name: 'one',
+            cwd: ROOT,
+            tabs: [
+              {
+                root: { view: { id: 'd1', plugin: 'git', kind: 'diff', repo: ROOT, path: 'src/a.ts', mode: 'worktree' } },
+                focused: 'view:d1',
+              },
+            ],
+            selected: 0,
+          },
+        ],
+        selected: 0,
+      });
+      try {
+        act(() => {
+          useStore.setState((s) => ({
+            machines: {
+              ...s.machines,
+              'm-diff': { id: 'm-diff', label: 'm-diff', kind: 'ssh', status: 'ready', info: { home: ROOT } } as unknown as MachineState,
+            },
+          }));
+          useStore.getState().selectMachine('m-diff');
+          hub.install();
+          hub.model.subscribe('m-diff');
+        });
+        await flush();
+        expect(commandEnabled('git.stage')).toBe(true);
+        expect(commandEnabled('git.unstage')).toBe(false);
+        dirtyDiffs.add('view:d1');
+        try {
+          await act(async () => runCommand('git.stage'));
+          await flush();
+          expect(posts).toHaveLength(2);
+          expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('git.diff.saveFirst'));
+        } finally {
+          dirtyDiffs.delete('view:d1');
+        }
+        await act(async () => runCommand('git.stage'));
+        await flush();
+        expect(posts[2]).toEqual({ action: 'stage', body: { paths: ['src/a.ts'], repo: ROOT } });
+      } finally {
+        act(() => {
+          setTermModel(prevTerms);
+          useTerms.setState({ connected: false, machines: {} });
+          useStore.getState().selectMachine('m');
+        });
+      }
     });
   });
 });

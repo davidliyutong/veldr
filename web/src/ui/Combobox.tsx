@@ -15,7 +15,7 @@
 // until it is typed in again (a taken one may keep them: a folder's
 // subfolders come next).
 import { useId, useMemo, useRef, useState, type InputHTMLAttributes, type KeyboardEvent, type RefObject } from 'react';
-import { rowPx as pageRowPx } from './rowSize';
+import { optionRowPx, rowPx as pageRowPx } from './rowSize';
 import { OptionList, optionId, optionMetrics } from './OptionList';
 import { dropdownRows, itemDisabled, type DropdownItem } from './options';
 import { Popover } from './Popover';
@@ -89,7 +89,8 @@ export function Combobox<V extends string>({
   const activeValue = at?.kind === 'item' ? at.item.value : undefined;
 
   const base = pageRowPx();
-  const rowPx = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches ? Math.round(base * 1.5) : base;
+  const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches;
+  const rowPx = optionRowPx(touch);
   const metrics = useMemo(() => optionMetrics(rows, rowPx, base), [rows, rowPx, base]);
   const height = Math.min(metrics.total, rowPx * ROWS);
   const width = field.current?.getBoundingClientRect().width || undefined;

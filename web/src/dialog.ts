@@ -3,7 +3,7 @@
 // time; a new request cancels the previous one.
 
 import { create } from 'zustand';
-import { t } from './i18n';
+import { t } from './i18n/kit';
 
 export interface NewWorkspace {
   /** The machine chosen, where the dialog offered a choice (pickMachine). */

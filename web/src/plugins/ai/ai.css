@@ -3,7 +3,9 @@
 .ai-commit-btn {
   display: inline-flex;
   align-items: center;
+  flex: none;
   gap: 5px;
+  white-space: nowrap;
 }
 
 .ai-commit-btn.is-loading {
@@ -11,8 +13,6 @@
 }
 
 .ai-commit-banner {
-  order: 10;
-  flex-basis: 100%;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -29,9 +29,6 @@
 }
 
 .ai-commit-stale {
-  order: 11;
-  flex-basis: 100%;
-  margin-top: 4px;
   padding: 8px;
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);

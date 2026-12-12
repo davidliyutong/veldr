@@ -120,4 +120,72 @@ describe('the undo history with a terminal core', () => {
     expect(await undoEntry(first.id)).toBe(false);
     expect(undoEntries().find((e) => e.id === first.id)).toMatchObject({ state: 'failed', error: t('moved.gone') });
   });
+
+  it('moving a pane out of a split tab offers Undo, restoring its split, sibling and ratio', async () => {
+    hub.model.mutate('m', (l) => {
+      const a = l.workspaces[0];
+      const split: L.Node = { split: 'horizontal', ratio: 0.35, children: [{ terminal: 't1' }, { terminal: 't2' }] };
+      const tabs: L.Tab[] = [{ root: split, focused: 't1' }, tab('t3')];
+      return { ...l, workspaces: [{ ...a, tabs, selected: 0 }, l.workspaces[1]], selected: 0 };
+    });
+    await tick();
+
+    actions.movePaneToWorkspace('m', 't1', 'bbbbbbbb');
+    await tick();
+    expect(L.tabPanes(layout().workspaces[0].tabs[0])).toEqual(['t2']);
+    expect(panes('bbbbbbbb')).toEqual(['t4', 't1']);
+    expect(undoEntries()[0]).toMatchObject({ label: t('moved.pane', { workspace: 'b' }), state: 'ready' });
+
+    expect(await undoLatest()).toBe(true);
+    await tick();
+    expect(layout().selected).toBe(0);
+    expect(layout().workspaces[0].tabs[0]).toEqual({
+      root: { split: 'horizontal', ratio: 0.35, children: [{ terminal: 't1' }, { terminal: 't2' }] },
+      focused: 't1',
+    });
+    expect(panes('bbbbbbbb')).toEqual(['t4']);
+  });
+
+  it('moving a single-pane tab into a new workspace undoes back to its place and removes the empty workspace', async () => {
+    actions.movePaneToWorkspace('m', 't2', 'cccccccc', { name: 'c', cwd: '/srv' });
+    await tick();
+    expect(panes('cccccccc')).toEqual(['t2']);
+    expect(undoEntries()[0].label).toBe(t('moved.pane', { workspace: 'c' }));
+
+    expect(await undoLatest()).toBe(true);
+    await tick();
+    expect(layout().workspaces.map((w) => w.id)).toEqual(['aaaaaaaa', 'bbbbbbbb']);
+    expect(panes('aaaaaaaa')).toEqual(['t1', 't2', 't3']);
+    expect(layout().workspaces[0].selected).toBe(1);
+    expect(L.focusedPane(layout())).toBe('t2');
+  });
+
+  it('fails to undo a pane move once the pane moved on, and keeps a pane in its original workspace if its sibling moved away', async () => {
+    // Move t1 from split [t1, t2] in a to b, then move t2 to a new workspace c:
+    // undoing t1's move puts t1 back in a rather than pulling it into c.
+    hub.model.mutate('m', (l) => {
+      const a = l.workspaces[0];
+      const split: L.Node = { split: 'vertical', ratio: 0.5, children: [{ terminal: 't1' }, { terminal: 't2' }] };
+      return { ...l, workspaces: [{ ...a, tabs: [{ root: split, focused: 't1' }, tab('t3')], selected: 0 }, l.workspaces[1]] };
+    });
+    await tick();
+    actions.movePaneToWorkspace('m', 't1', 'bbbbbbbb');
+    await tick();
+    const firstId = undoEntries()[0].id;
+    actions.movePaneToWorkspace('m', 't2', 'cccccccc', { name: 'c', cwd: '/srv' });
+    await tick();
+    expect(await undoEntry(firstId)).toBe(true);
+    await tick();
+    expect(panes('aaaaaaaa')).toEqual(['t1', 't3']);
+    expect(panes('cccccccc')).toEqual(['t2']);
+
+    // Once t1 moves on to c, undoing an earlier move to b fails cleanly.
+    actions.movePaneToWorkspace('m', 't1', 'bbbbbbbb');
+    await tick();
+    const toB = undoEntries()[0].id;
+    actions.movePaneToWorkspace('m', 't1', 'cccccccc');
+    await tick();
+    expect(await undoEntry(toB)).toBe(false);
+    expect(undoEntries().find((e) => e.id === toB)).toMatchObject({ state: 'failed', error: t('moved.paneGone') });
+  });
 });

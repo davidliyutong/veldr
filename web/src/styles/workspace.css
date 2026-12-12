@@ -38,10 +38,11 @@
   padding: 24px;
   text-align: center;
 }
-/* The tab bar is one line as tall as a header, never more: the tabs that
+/* The tab bar is one line as tall as a header by default: the tabs that
    do not fit scroll sideways in their strip (the wheel too), which gives
    way before New Tab and All Tabs at its end; All Tabs lists them all. One
-   row is as tall as an icon button. */
+   row is as tall as an icon button. With layout.wrapTabs (data-wrap) they
+   wrap onto rows of that height instead, the bar growing with them. */
 .tabbar {
   --tab-row: var(--ctl);
   display: flex;
@@ -57,7 +58,6 @@
 }
 .tabs {
   display: flex;
-  flex-wrap: nowrap;
   align-items: center;
   gap: 2px;
   flex: 0 1000 auto;
@@ -72,6 +72,20 @@
 }
 .tabs > .tab {
   flex: none;
+}
+/* Wrapped (ui-flow): the strip takes the bar's width and as many rows as
+   its tabs need; the toggle and the buttons stay on the first row. */
+.tabbar[data-wrap] {
+  height: auto;
+  min-height: var(--h-header);
+  align-items: flex-start;
+}
+.tabbar[data-wrap] .tabs {
+  flex: 1 1 0;
+  min-width: 0;
+  height: auto;
+  row-gap: 2px;
+  overflow: visible;
 }
 /* New Tab and its kinds after the last tab; All Tabs, or the bar of the
    tabs selected together, at the bar's end. */

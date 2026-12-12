@@ -5,7 +5,7 @@
 // only in an empty state); a second, quieter one may follow.
 import { isValidElement, type ReactNode } from 'react';
 import { AlertTriangle } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { Spinner } from './Spinner';
 
 type Data = { [key: `data-${string}`]: string | number | boolean | undefined };

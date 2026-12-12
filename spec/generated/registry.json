@@ -705,6 +705,16 @@
       "when": "terminal"
     },
     {
+      "id": "git.stage",
+      "section": "git",
+      "when": "terminal"
+    },
+    {
+      "id": "git.unstage",
+      "section": "git",
+      "when": "terminal"
+    },
+    {
       "id": "git.branch.create",
       "section": "git",
       "when": "terminal"
@@ -789,9 +799,11 @@
     "command.git.branch.createNoCheckout",
     "command.git.branch.rename",
     "command.git.graph",
+    "command.git.stage",
     "command.git.stash.push",
     "command.git.stash.pushTracked",
     "command.git.tag.create",
+    "command.git.unstage",
     "command.pane.actions",
     "command.pane.back",
     "command.pane.close",
@@ -1041,6 +1053,7 @@
     "settings.layout.swipeTools.reversed",
     "settings.layout.swipeTools.standard",
     "settings.layout.undoClose",
+    "settings.layout.wrapTabs",
     "settings.machines.download",
     "settings.machines.terminalCore",
     "settings.machines.terminalCore.auto",
@@ -2744,6 +2757,7 @@
     "layout.swipeTabs": "ui",
     "layout.swipeTools": "ui",
     "layout.undoClose": "ui",
+    "layout.wrapTabs": "ui",
     "machines.download": "backend",
     "machines.terminalCore": "backend",
     "machines.transport": "backend",
@@ -2963,6 +2977,7 @@
     "layout.swipeTabs": "auto",
     "layout.swipeTools": "auto",
     "layout.undoClose": 5,
+    "layout.wrapTabs": false,
     "machines.download": true,
     "machines.terminalCore": "auto",
     "machines.transport": "yamux",

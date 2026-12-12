@@ -65,6 +65,47 @@ function offerMoveBack(m: string, keys: string[], from: { ws: L.Workspace; index
   });
 }
 
+/** Says that a pane moved to another workspace, with Undo (the undo history
+ * holds it too, ui/undoHistory.ts), which puts it back in its split or tab
+ * in its original workspace and takes away a workspace made for it that it
+ * leaves empty. Undo fails, saying why, once the pane is no longer in that
+ * workspace or its original workspace is gone. */
+function offerMovePaneBack(m: string, pane: string, snap: L.Closed, target: string, created: boolean) {
+  const source = snap.ws;
+  const dst = terms.layout(m)?.workspaces.find((w) => w.id === target);
+  undoToast(t('moved.pane', { workspace: dst ? workspaceTitle(m, dst) : '' }), () => {
+    let back = false;
+    terms.mutate(m, (l) => {
+      back = false;
+      const now = L.locate(l, pane);
+      if (!now || l.workspaces[now.workspace]?.id !== target || !l.workspaces.some((w) => w.id === source)) return l;
+      const leaf = L.findLeaf(l, pane);
+      if (!leaf) return l;
+      let next = L.closePane(l, pane);
+      // Only rejoin siblings still in the original workspace; one moved elsewhere
+      // must not pull this pane into a third workspace.
+      const absent = L.panesOf(snap.tab.root).filter((k) => {
+        if (k === pane) return true;
+        const loc = L.locate(next, k);
+        return !loc || next.workspaces[loc.workspace]?.id !== source;
+      });
+      next = L.reopen(next, { ...snap, closed: absent }, new Map([[pane, leaf]]));
+      const restored = L.locate(next, pane);
+      if (!restored || next.workspaces[restored.workspace]?.id !== source) return l;
+      const made = created ? next.workspaces.find((w) => w.id === target) : undefined;
+      if (made && !made.tabs.length) next = L.closeWorkspace(next, target);
+      back = true;
+      return next;
+    });
+    if (!back) throw new Error(t('moved.paneGone'));
+    const s = useStore.getState();
+    if (s.zoomed?.m === m && s.zoomed.pane === pane) s.setZoomed(undefined);
+    const layout = terms.layout(m);
+    const focused = layout && L.focusedPane(layout);
+    if (focused) focusDom(m, focused);
+  });
+}
+
 export interface PaneActionDeps {
   movePaneToWorkspace(m: string, pane: string, ws: string, create?: { name: string; cwd: string }): void;
   undoClose(group?: number): void;
@@ -97,10 +138,14 @@ export function createPaneActions(self: PaneActionDeps) {
     },
 
     /** Moves a pane into a new tab of another workspace of its machine and
-     * shows it there. */
+     * shows it there; Undo puts it back where it was. */
     movePaneToWorkspace(m: string, pane: string, ws: string, create?: { name: string; cwd: string }) {
       const s = useStore.getState();
       if (s.zoomed?.m === m && s.zoomed.pane === pane) s.setZoomed(undefined);
+      const before = terms.layout(m);
+      const at = before ? L.locate(before, pane) : null;
+      const fromWs = at ? before!.workspaces[at.workspace] : undefined;
+      const fromTab = fromWs && at ? fromWs.tabs[at.tab] : undefined;
       const moved = terms.mutate(m, (l) =>
         // A new workspace only with the pane in it, which may have closed meanwhile.
         create && L.findLeaf(l, pane)
@@ -109,6 +154,9 @@ export function createPaneActions(self: PaneActionDeps) {
       );
       if (moved && create) workspaceCreated(m, ws);
       if (moved) focusDom(m, pane);
+      if (moved && at && fromWs && fromTab && fromWs.id !== ws) {
+        offerMovePaneBack(m, pane, { ws: fromWs.id, index: at.tab, tab: fromTab, closed: [pane] }, ws, !!create);
+      }
     },
 
     /** Moves a pane into a new workspace: the dialog asks for its directory

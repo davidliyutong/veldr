@@ -47,7 +47,7 @@ import {
 import { FocusScope, useFocusManager, type FocusManager } from 'react-aria';
 import { Check, Ellipsis, Search, type LucideIcon } from 'lucide-react';
 import { openMenu, type MenuEntry, type MenuItem } from '../contextMenu';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { disabledTriggerProps, type DisabledReason } from './disabled';
 import { IconButton, IconButtonSize } from './IconButton';
 import { Tooltip } from './Tooltip';

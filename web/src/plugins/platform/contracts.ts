@@ -1,7 +1,7 @@
 // Canonical cross-plugin ServiceToken contracts.
 // Strictly type-only imports plus createServiceToken() calls: ZERO imports from
 // any plugin directory (../git, ../files, ../ai, ../databases, ../chat, etc.).
-import type { ComponentType } from 'react';
+import type { ComponentType, ReactNode } from 'react';
 import type * as MonacoNs from 'monaco-editor';
 import type { MenuEntry } from '../../contextMenu';
 import type { DocKey } from '../../lib/docViewState';
@@ -213,6 +213,10 @@ export interface GitCommitActionProps {
   amend: boolean;
   busy: boolean;
   onApplyDraft: (text: string) => void;
+  /** Places the action's button (in the commit row, which stays one line)
+   * and its notes (an error, a notice, a result kept apart; below the row).
+   * Without it they follow each other. */
+  layout?: (button: ReactNode, notes: ReactNode) => ReactNode;
 }
 
 export interface GitDiffReviewContext {

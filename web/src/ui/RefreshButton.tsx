@@ -4,7 +4,7 @@
 // so with note and offer the real remedy instead.
 import type { ReactNode } from 'react';
 import { RefreshCw } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { useMinuteClock } from '../lib/scheduler';
 import type { DisabledReason } from './disabled';
 import { IconButton } from './IconButton';

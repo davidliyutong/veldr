@@ -45,6 +45,7 @@ export const prefKeys = {
   programClipboard: 'terminal.programClipboard',
   mathHover: 'terminal.mathHover',
   undoClose: 'layout.undoClose',
+  wrapTabs: 'layout.wrapTabs',
   swipeTools: 'layout.swipeTools',
   swipeTabs: 'layout.swipeTabs',
   keptTerminals: 'performance.keptTerminals',
@@ -95,6 +96,8 @@ export interface Prefs {
   mathHover: boolean;
   /** layout.undoClose: seconds a close can be undone. */
   undoClose: number;
+  /** layout.wrapTabs: the tab bar's tabs wrap onto more rows (Workspace.tsx). */
+  wrapTabs: boolean;
   /** layout.swipeTools and layout.swipeTabs: which way a swipe goes (swipe.ts). */
   swipeTools: SwipeDirection;
   swipeTabs: SwipeDirection;

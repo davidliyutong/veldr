@@ -8,7 +8,7 @@
 // "⋯", Select all, the count and Done staying.
 import { useEffect, useRef, type ReactNode } from 'react';
 import { X } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { ActionBar, PINNED, type ActionBarItem } from './ActionBar';
 import { IconButton } from './IconButton';
 

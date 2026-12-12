@@ -124,21 +124,24 @@ export interface UploadOptions {
 }
 
 /** A file of a machine sent on to another (a drop or a paste of another
- * machine's files): read from its machine through the hub while it is
- * sent, never whole in the page. File-like for the uploads' lists. */
+ * machine's files): copied directly between the two machines by the hub
+ * (using `machine` and `path`), falling back to reading through the page
+ * against older hubs. File-like for the uploads' lists. */
 export interface RemoteFile {
   readonly name: string;
   readonly size: number;
   readonly type: string;
-  /** Its machine's answer: the body to send on, or why it cannot be read
-   * (an ApiError of the file route's code). */
+  /** The source machine and path for direct hub-side copies. */
+  readonly machine?: string;
+  readonly path?: string;
+  /** Its machine's answer when falling back to page-relayed streaming. */
   open(signal?: AbortSignal): Promise<Pick<Blob, 'stream'>>;
 }
 
 /** What an upload sends: a file of this computer, or one of a machine. */
 export type UploadBody = Blob | RemoteFile;
 
-const isRemote = (b: UploadBody): b is RemoteFile => typeof (b as RemoteFile).open === 'function';
+export const isRemoteFile = (b: UploadBody): b is RemoteFile => typeof (b as RemoteFile).open === 'function';
 
 /** Path's file of machine m as an upload's body (size: as listed). */
 export function remoteFile(m: string, path: string, size: number, name = path.slice(path.lastIndexOf('/') + 1)): RemoteFile {
@@ -146,6 +149,8 @@ export function remoteFile(m: string, path: string, size: number, name = path.sl
     name,
     size,
     type: '',
+    machine: m,
+    path,
     async open(signal) {
       const r = await request(fileUrl(m, path), { cache: 'no-store', signal });
       if (!r.ok || !r.body) {
@@ -158,10 +163,106 @@ export function remoteFile(m: string, path: string, size: number, name = path.sl
   };
 }
 
+const UNSUPPORTED = Symbol('copyFromUnsupported');
+
+/** Calls a hub-direct cross-machine copy route (`/copy-from`), reading NDJSON
+ * progress (`progress`, `sent`, `done`, `error`). Returns `UNSUPPORTED` when
+ * an older hub answers with a non-JSON 404 so the caller can fall back to
+ * streaming through the page. */
+export async function copyFromHub<T>(
+  url: string,
+  payload: Record<string, unknown>,
+  opts: SendOptions,
+  pick: (done: Record<string, unknown>) => T,
+): Promise<T | typeof UNSUPPORTED> {
+  if (opts.signal?.aborted) throw new UploadCancelled();
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: opts.signal,
+    });
+  } catch {
+    throw opts.signal?.aborted ? new UploadCancelled() : new UploadDisconnected();
+  }
+  const ctype = (res.headers.get('Content-Type') ?? '').toLowerCase();
+  if (!res.ok) {
+    if (res.status === 404 && !ctype.includes('application/json')) return UNSUPPORTED;
+    let j: AnswerBody = {};
+    try {
+      j = await res.json();
+    } catch {
+      if (opts.signal?.aborted) throw new UploadCancelled();
+    }
+    throw failed(res.status, j, opts);
+  }
+  if (!res.body) {
+    let j: Record<string, unknown> = {};
+    try {
+      j = (await res.json()) as Record<string, unknown>;
+    } catch {
+      throw opts.signal?.aborted ? new UploadCancelled() : new UploadDisconnected();
+    }
+    if (j.t === 'error') throw failed(typeof j.status === 'number' ? j.status : 502, j as AnswerBody, opts);
+    return pick(j);
+  }
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  let result: { value: T } | undefined;
+  const handleLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    const msg = JSON.parse(trimmed) as Record<string, unknown>;
+    if (msg.t === 'progress' && typeof msg.sent === 'number') opts.onProgress?.(msg.sent);
+    else if (msg.t === 'sent') opts.onSent?.();
+    else if (msg.t === 'done') result = { value: pick(msg) };
+    else if (msg.t === 'error') throw failed(typeof msg.status === 'number' ? msg.status : 502, msg as AnswerBody, opts);
+  };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let nl = buf.indexOf('\n');
+      while (nl >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        handleLine(line);
+        nl = buf.indexOf('\n');
+      }
+    }
+    buf += dec.decode();
+    if (buf.trim()) handleLine(buf);
+  } catch (e) {
+    if (opts.signal?.aborted) throw new UploadCancelled();
+    if (e instanceof ApiError) throw e;
+    throw new UploadDisconnected();
+  } finally {
+    reader.releaseLock();
+  }
+  if (result) return result.value;
+  throw opts.signal?.aborted ? new UploadCancelled() : new UploadDisconnected();
+}
+
+export { UNSUPPORTED as COPY_FROM_UNSUPPORTED };
+
 /** Upload into the machine's upload directory, where the server picks a
  * unique file name derived from name, or into the existing directory dir
- * under name, or name-1, name-2… when that is taken. */
-export function uploadFile(m: string, name: string, body: UploadBody, dir?: string, opts: UploadOptions = {}): Promise<RemoteStat> {
+ * under name, or name-1, name-2… when that is taken. Another machine's file
+ * is copied directly by the hub when supported, falling back to page streaming. */
+export async function uploadFile(m: string, name: string, body: UploadBody, dir?: string, opts: UploadOptions = {}): Promise<RemoteStat> {
+  if (isRemoteFile(body) && body.machine && body.path) {
+    const direct = await copyFromHub<RemoteStat>(
+      `/api/m/${encodeURIComponent(m)}/copy-from`,
+      { from: body.machine, path: body.path, name, ...(dir ? { dir } : {}) },
+      opts,
+      (d) => d.stat as RemoteStat,
+    );
+    if (direct !== UNSUPPORTED) return direct;
+  }
   const q = new URLSearchParams({ name });
   if (dir) q.set('dir', dir);
   return sendBody(`/api/m/${encodeURIComponent(m)}/upload?${q}`, body, opts) as Promise<RemoteStat>;
@@ -191,7 +292,7 @@ async function streamBody(url: string, from: UploadBody, opts: SendOptions): Pro
   // read fails as itself, not as the upload's lost connection.
   let body: Pick<Blob, 'stream'>;
   try {
-    body = isRemote(from) ? await from.open(opts.signal) : from;
+    body = isRemoteFile(from) ? await from.open(opts.signal) : from;
   } catch (e) {
     throw opts.signal?.aborted ? new UploadCancelled() : e;
   }

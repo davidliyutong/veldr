@@ -7,7 +7,7 @@
 // what it is pinned to are its model's (state/panelScope.ts usePanelScope);
 // the kit only draws them.
 import { LocateFixed } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import type { DisabledReason } from './disabled';
 import { Dropdown } from './Dropdown';
 import type { DropdownItem } from './options';

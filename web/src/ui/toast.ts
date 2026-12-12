@@ -5,7 +5,7 @@
 // (NotificationRegion, ui/notifications.tsx), so the kit keeps no dependency
 // on the store and a page without toasts (one that registered nothing, the
 // Mobile PWA) simply shows none.
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { configureUndoHistory, recordUndo } from './undoHistory';
 import { keepOutOfHistory } from './notifyHistory';
 

@@ -1,10 +1,10 @@
 // The portal's messages (en.ts, zh-CN.ts) and the language they are in. The
-// web UI's kit the portal draws with speaks the web UI's messages
-// (web/src/i18n), whose bundle of the language shown is loaded before the
+// web UI's kit the portal draws with speaks its own small dictionary
+// (web/src/i18n/kit), whose bundle of the language shown is loaded before the
 // portal shows it (main.tsx), and again when the user picks another, so the
 // kit's words and the portal's are always one language.
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
-import { loadLocale as loadKitLocale, setLocale as setKitLocale } from '../../../../web/src/i18n/index.ts';
+import { loadLocale as loadKitLocale, setLocale as setKitLocale } from '../../../../web/src/i18n/kit.ts';
 import { ApiError } from '../api/client.ts';
 import { storage } from '../brand.ts';
 import { en, type MessageKey, type Messages } from './en.ts';

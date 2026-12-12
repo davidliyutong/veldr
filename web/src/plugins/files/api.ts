@@ -3,7 +3,7 @@
 // saving an editor's text. Listings and
 // file contents come from the hub's own routes (lib/files.ts).
 import { t } from '../../i18n';
-import { sendBody, type UploadBody, type UploadOptions } from '../../lib/files';
+import { COPY_FROM_UNSUPPORTED, copyFromHub, isRemoteFile, sendBody, type UploadBody, type UploadOptions } from '../../lib/files';
 import { answer, type AnswerBody, ApiError, failureCode, failureDetail, httpCode, jsonInit, makeErrorText, request } from '../../lib/api';
 
 /** The state of a path on a machine. */
@@ -188,17 +188,26 @@ export const filesApi = {
     return !!(await answer<{ available?: boolean }>(r, failure)).available;
   },
 
-  /** Uploads a file from this computer (or another machine's, read as it
-   * is sent) into path: under a free name (name-1.ext… when taken), or
-   * over the file there with replace, as a save writes it. Resolves with
-   * where it landed; progress and cancelling as lib/files' uploads. */
+  /** Uploads a file from this computer (or copies another machine's directly
+   * on the hub, falling back to page streaming on older hubs) into path: under
+   * a free name (name-1.ext… when taken), or over the file there with replace,
+   * as a save writes it. Resolves with where it landed; progress and cancelling
+   * as lib/files' uploads. */
   async upload(m: string, path: string, file: UploadBody, o: UploadOptions & { replace?: boolean } = {}): Promise<string> {
+    const failure = (status: number, j: AnswerBody) =>
+      new FilesError(j.error === 'too_large' ? 'upload_too_large' : (j.error ?? httpCode(status)), j.message ?? '');
+    if (isRemoteFile(file) && file.machine && file.path) {
+      const direct = await copyFromHub<Result>(
+        `${base(m)}/copy-from`,
+        { from: file.machine, fromPath: file.path, path, ...(o.replace ? { replace: true } : {}) },
+        { ...o, failure },
+        (d) => d.result as Result,
+      );
+      if (direct !== COPY_FROM_UNSUPPORTED) return direct.paths?.[0] ?? path;
+    }
     const q = new URLSearchParams({ path });
     if (o.replace) q.set('replace', '1');
-    const r = (await sendBody(`${base(m)}/upload?${q}`, file, {
-      ...o,
-      failure: (status, j) => new FilesError(j.error === 'too_large' ? 'upload_too_large' : (j.error ?? httpCode(status)), j.message ?? ''),
-    })) as Result;
+    const r = (await sendBody(`${base(m)}/upload?${q}`, file, { ...o, failure })) as Result;
     return r.paths?.[0] ?? path;
   },
 

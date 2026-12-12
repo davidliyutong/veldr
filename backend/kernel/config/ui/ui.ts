@@ -164,6 +164,11 @@ export const UI = defineModule({
     // Ask before closing several terminals at once, which Undo Close can
     // take back; closing what an agent is working in always asks.
     'layout.confirmBulkClose': bool({ owner: 'ui', default: true, section: 'layout', order: 15 }),
+    // The tabs that do not fit the tab bar's line wrap onto more rows, each
+    // tab in sight, where by default they scroll sideways in one line (the
+    // web UI's Workspace.tsx TabBar); the bar then grows and shrinks with
+    // its rows, and the panes under it with it.
+    'layout.wrapTabs': bool({ owner: 'ui', default: false, section: 'layout', order: 17 }),
     // Which way a swipe with Cmd held (Alt on Windows and Linux) goes
     // through the sidebar's tools or, over the left sidebar, the workspaces
     // (up and down) and the tabs (left and right), the web UI's swipe.ts: "standard" picks the next one where a

@@ -32,7 +32,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { CircleAlert, CircleCheck, TriangleAlert, X } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { IconButton, IconButtonSize } from './IconButton';
 import { useOverlay } from './overlay';
 import { exitDuration } from './presence';

@@ -6,7 +6,7 @@ import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
 import tokens from '../../../spec/tokens.json';
 import { sizePx, useSize } from '../lib/sizes';
-import { rowPx } from '../ui/rowSize';
+import { optionRowPx, rowPx } from '../ui/rowSize';
 import { useSettings } from '../settings';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -60,6 +60,34 @@ describe('the kit’s row height, read from the page', () => {
       expect(rowPx()).toBe(tokens.density.comfortable.row);
     } finally {
       delete root.dataset.density;
+      root.style.fontSize = '13px';
+    }
+  });
+
+  it('reads --h-row when a client overrides it for touch, without double-scaling option rows', () => {
+    const root = document.documentElement;
+    try {
+      // Cloud Portal under @media (pointer: coarse): root 16 px, --h-row: var(--ds-touch-row) (2.75rem = 44 px).
+      root.style.fontSize = `${tokens.touch.root}px`;
+      root.style.setProperty('--ds-touch-row', '2.75rem');
+      root.style.setProperty('--h-row', 'var(--ds-touch-row)');
+      expect(rowPx()).toBe(tokens.touch.size.row);
+      expect(optionRowPx(true)).toBe(tokens.touch.size.row);
+
+      // Direct px value on --h-row.
+      root.style.setProperty('--h-row', '44px');
+      expect(rowPx()).toBe(44);
+
+      // Desktop touch without --h-row override still lifts option rows to finger height.
+      root.style.removeProperty('--h-row');
+      root.style.removeProperty('--ds-touch-row');
+      root.style.fontSize = `${tokens.font.root}px`;
+      expect(rowPx()).toBe(tokens.size.row);
+      expect(optionRowPx(false)).toBe(tokens.size.row);
+      expect(optionRowPx(true)).toBe(Math.round((tokens.touch.size.row * tokens.font.root) / tokens.touch.root));
+    } finally {
+      root.style.removeProperty('--h-row');
+      root.style.removeProperty('--ds-touch-row');
       root.style.fontSize = '13px';
     }
   });

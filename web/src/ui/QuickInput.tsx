@@ -15,7 +15,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type R
 import { createRoot } from 'react-dom/client';
 import { useComboBox, useFilter, useListBox, useOption } from 'react-aria';
 import { Item, useComboBoxState, type ComboBoxState } from 'react-stately';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { Popover, type PopoverAnchor } from './Popover';
 import { exitDuration, PresenceContext } from './presence';
 import { UiProvider } from './UiProvider';

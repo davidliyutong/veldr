@@ -4,7 +4,7 @@
 // inline size (20/14), wherever that text is.
 import { useEffect, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { IconButton, IconButtonSize } from './IconButton';
 import { Tooltip } from './Tooltip';
 

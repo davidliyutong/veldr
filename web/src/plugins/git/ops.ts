@@ -42,6 +42,22 @@ export interface DiffView {
 /** The keys of diff panes with unsaved edits. */
 export const dirtyDiffs = new Set<string>();
 
+/** Parses a diff pane's view fields ({view: {plugin: 'git', kind: 'diff', …}}). */
+export function diffOf(view: Record<string, unknown>): DiffView {
+  const s = (k: string) => (typeof view[k] === 'string' ? (view[k] as string) : undefined);
+  return {
+    repo: s('repo') ?? '',
+    path: s('path') ?? '',
+    mode: (s('mode') as DiffMode) ?? 'worktree',
+    rev: s('rev'),
+    rev2: s('rev2'),
+    orig: s('orig'),
+    revOrig: s('revOrig'),
+    parent: typeof view.parent === 'number' ? view.parent : undefined,
+    untracked: view.untracked === true || undefined,
+  };
+}
+
 export const baseName = (p: string) => p.slice(p.lastIndexOf('/') + 1) || p;
 export const join = (root: string, rel: string) => `${root.replace(/\/+$/, '')}/${rel}`;
 export const short = (h: string) => h.slice(0, 7);

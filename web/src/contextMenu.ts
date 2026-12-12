@@ -7,7 +7,7 @@
 
 import type { ReactNode } from 'react';
 import { create } from 'zustand';
-import { t } from './i18n';
+import { t } from './i18n/kit';
 import { match, type MatchRange } from './lib/match';
 import type { DisabledReason } from './ui/disabled';
 import { shownAs } from './ui/folded';

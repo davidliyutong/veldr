@@ -29,3 +29,17 @@ export function showRepo(ref: RepoRef): { use(): void; end(): void } {
 export function shownRepo(): RepoRef | undefined {
   return shown[0]?.ref;
 }
+
+type ChangeActionHook = (m: string, repo: string, staged: boolean) => void;
+const changeHooks = new Set<ChangeActionHook>();
+
+/** Called by mounted Git panels so running git.stage / git.unstage (from a
+ * menu, palette or keybinding) preserves the list's focus and anchor group. */
+export function onChangeAction(fn: ChangeActionHook): () => void {
+  changeHooks.add(fn);
+  return () => void changeHooks.delete(fn);
+}
+
+export function notifyChangeAction(m: string, repo: string, staged: boolean): void {
+  for (const fn of changeHooks) fn(m, repo, staged);
+}

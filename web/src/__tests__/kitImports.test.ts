@@ -14,7 +14,7 @@ const fs = (await import(/* @vite-ignore */ fsModule)) as {
   statSync(p: string): { isFile(): boolean };
 };
 
-const FORBIDDEN = ['src/lib/api.ts', 'src/lib/files.ts', 'src/state/store.ts'];
+const FORBIDDEN = ['src/lib/api.ts', 'src/lib/files.ts', 'src/state/store.ts', 'src/i18n/index.ts', 'src/i18n/en.ts', 'src/i18n/zh-CN.ts'];
 
 /** A path with its `.` and `..` segments resolved. */
 function normalize(p: string): string {
@@ -54,7 +54,7 @@ function deps(file: string): string[] {
 }
 
 describe('the kit’s imports', () => {
-  it('never reach the desktop UI’s hub client or store', () => {
+  it('never reach the desktop UI’s hub client, store, or full message catalog', () => {
     const start = 'src/ui/index.ts';
     const from = new Map<string, string | undefined>([[start, undefined]]);
     const queue = [start];

@@ -14,6 +14,7 @@ import { Badge } from '../../../web/src/ui/Badge.tsx';
 import { IconButton } from '../../../web/src/ui/IconButton.tsx';
 import { LoadingState } from '../../../web/src/ui/States.tsx';
 import { useApp } from '../app/context.ts';
+import { loadWebLocale } from '../app/language.ts';
 import { navigate, navigateBack } from '../app/navigation.ts';
 import { getLocale, t } from '../i18n/index.ts';
 import { displayAgentName, normalizeAgentStatus, parseChatState, terminalDisplayName, type MobileWorkspace } from '../model/workspaces.ts';
@@ -47,13 +48,21 @@ const ChatPage = lazy(() =>
 );
 
 /** A terminal's view: a chunk of its own (the terminal emulator and its
- * WebAssembly), loaded with the first terminal shown. */
-const TerminalScreen = lazy(() => import('./TerminalScreen.tsx').then((m) => ({ default: m.TerminalScreen })));
+ * WebAssembly), loaded with the web UI's messages and the first terminal shown. */
+const TerminalScreen = lazy(() =>
+  Promise.all([import('./TerminalScreen.tsx'), loadWebLocale(getLocale()).catch(() => undefined)]).then(([m]) => ({
+    default: m.TerminalScreen,
+  })),
+);
 
 /** The agent's preview over a terminal: a chunk of its own (with the
- * conversation view), loaded with the Markdown renderer and the first
- * terminal that has one. */
-const PreviewCurtain = lazy(() => withMarkdown(import('./TerminalPreview.tsx')).then((m) => ({ default: m.PreviewCurtain })));
+ * conversation view), loaded with the web UI's messages, the Markdown
+ * renderer and the first terminal that has one. */
+const PreviewCurtain = lazy(() =>
+  Promise.all([withMarkdown(import('./TerminalPreview.tsx')), loadWebLocale(getLocale()).catch(() => undefined)]).then(([m]) => ({
+    default: m.PreviewCurtain,
+  })),
+);
 
 const where = (machineLabel: string | undefined, ws: MobileWorkspace | null | undefined): string =>
   [machineLabel, ws && !ws.isFallback ? ws.title : null].filter(Boolean).join(' · ');

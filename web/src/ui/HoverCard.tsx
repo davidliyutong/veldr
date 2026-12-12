@@ -73,7 +73,7 @@ import {
 } from 'react';
 import { mergeProps, mergeRefs } from 'react-aria';
 import { PanelRight, SquareArrowOutUpLeft, X } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { IconButton } from './IconButton';
 import { Popover, type PopoverPlacement } from './Popover';
 import { HOVER_CLOSE_MS, HOVER_OPEN_MS, useHoverOpen } from './useHoverOpen';

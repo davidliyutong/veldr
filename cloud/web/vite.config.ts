@@ -22,18 +22,17 @@ function brandHtmlPlugin(): Plugin {
 // React and icons: one copy of each, whichever directory imports it.
 const SHARED_PACKAGES = ['react', 'react-dom', 'lucide-react'];
 
-// The kit's messages load only the active language, as the web UI's own
-// build does (../../web/vite.config.ts dynamicLocale, ../../web/src/i18n/
-// renderer.ts); tests keep the synchronous entry.
+// The kit's messages load only the active language's small kit bundle
+// (../../web/src/i18n/kit.renderer.ts); tests keep the synchronous entry.
 function webLocale(): Plugin {
-  const entry = fileURLToPath(new URL('../../web/src/i18n/index.ts', import.meta.url));
-  const renderer = fileURLToPath(new URL('../../web/src/i18n/renderer.ts', import.meta.url));
+  const kitEntry = fileURLToPath(new URL('../../web/src/i18n/kit.ts', import.meta.url));
+  const kitRenderer = fileURLToPath(new URL('../../web/src/i18n/kit.renderer.ts', import.meta.url));
   return {
     name: 'web-locale',
     enforce: 'pre',
     async resolveId(source, importer, options) {
       const resolved = await this.resolve(source, importer, { ...options, skipSelf: true });
-      return resolved?.id === entry ? renderer : null;
+      return resolved?.id === kitEntry ? kitRenderer : null;
     },
   };
 }

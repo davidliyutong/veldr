@@ -30,11 +30,29 @@ const LISTINGS: Record<string, Array<{ name: string; is_dir: boolean; size: numb
   '/w/src/deep': [{ name: 'b.ts', is_dir: false, size: 1 }],
 };
 const reads: string[] = [];
+const directCopies: Array<{ from: string; path: string; name?: string; dir?: string }> = [];
+let hubSupportsCopyFrom = true;
 
-/** The hub: listings and files of machine "local", uploads (FakeUpload). */
+/** The hub: listings and files of machine "local", hub-direct copies, uploads (FakeUpload). */
 function hubFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   const url = new URL(String(input), 'http://hub');
   if (url.pathname.endsWith('/upload')) return FakeUpload.fetch(input, init);
+  if (url.pathname === '/api/m/ws2/copy-from') {
+    if (!hubSupportsCopyFrom)
+      return Promise.resolve(new Response('404 Not Found', { status: 404, headers: { 'Content-Type': 'text/plain' } }));
+    const body = JSON.parse(String(init.body ?? '{}')) as { from: string; path: string; name?: string; dir?: string };
+    if (body.path.endsWith('gone.md')) return Promise.resolve(Response.json({ error: 'not_found', message: 'not found' }, { status: 404 }));
+    directCopies.push(body);
+    const dest = `${body.dir ?? '/home/u/uploads'}/${body.name}`;
+    const ndjson = [
+      { t: 'progress', sent: 1, total: 2 },
+      { t: 'sent', sent: 2, total: 2 },
+      { t: 'done', stat: { name: body.name, size: 2, path: dest } },
+    ]
+      .map((l) => `${JSON.stringify(l)}\n`)
+      .join('');
+    return Promise.resolve(new Response(ndjson, { status: 200, headers: { 'Content-Type': 'application/x-ndjson; charset=utf-8' } }));
+  }
   const path = url.searchParams.get('path') ?? '';
   if (url.pathname === '/api/m/local/list') {
     const entries = LISTINGS[path];
@@ -73,6 +91,8 @@ beforeEach(() => {
     return [200, { name: q.get('name'), size: 0, path: `${q.get('dir') ?? '/home/u/uploads'}/${q.get('name')}` }];
   };
   reads.length = 0;
+  directCopies.length = 0;
+  hubSupportsCopyFrom = true;
   vi.spyOn(terms, 'directory').mockReturnValue('/home/u/proj');
   store.useStore.setState({
     viewOnly: false,
@@ -137,15 +157,30 @@ describe('a terminal’s drop', () => {
     expect(uploads()).toEqual([]);
   });
 
-  it('of another machine: its files copied into the terminal’s folder, read as they go, the new paths pasted; folders left', async () => {
+  it('of another machine: its files copied directly on the hub into the terminal’s folder, the new paths pasted; folders left', async () => {
     const text = await drops.terminalDropText('ws2', 't1', {
       refs: [pathRef('local', '/w/notes.md'), pathRef('local', '/w/src', true), pathRef('local', '/w/it’s.txt')],
       alt: false,
     });
     expect(text).toBe(`/home/u/proj/notes.md '/home/u/proj/it’s.txt' `);
-    expect(uploads()).toEqual(['/api/m/ws2/upload?name=notes.md&dir=/home/u/proj', '/api/m/ws2/upload?name=it’s.txt&dir=/home/u/proj']);
-    expect(reads).toEqual(['/w/notes.md', '/w/it’s.txt']);
+    expect(directCopies).toEqual([
+      { from: 'local', path: '/w/notes.md', name: 'notes.md', dir: '/home/u/proj' },
+      { from: 'local', path: '/w/it’s.txt', name: 'it’s.txt', dir: '/home/u/proj' },
+    ]);
+    expect(uploads()).toEqual([]);
+    expect(reads).toEqual([]);
     expect(toasts()).toEqual(['Folders cannot be uploaded; 1 skipped.', 'Copying 2 file(s) from Mac to ws2:~/proj…']);
+  });
+
+  it('falls back to page-relayed streaming on older hubs without copy-from', async () => {
+    hubSupportsCopyFrom = false;
+    const text = await drops.terminalDropText('ws2', 't1', {
+      refs: [pathRef('local', '/w/notes.md')],
+      alt: false,
+    });
+    expect(text).toBe('/home/u/proj/notes.md ');
+    expect(uploads()).toEqual(['/api/m/ws2/upload?name=notes.md&dir=/home/u/proj']);
+    expect(reads).toEqual(['/w/notes.md']);
   });
 
   it('of a file its machine cannot read: says why, pastes nothing', async () => {

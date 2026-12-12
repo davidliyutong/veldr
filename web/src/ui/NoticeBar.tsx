@@ -10,7 +10,7 @@
 // (OfflineNotice), an agent operates the page (AgentNotice).
 import { isValidElement, type ReactElement } from 'react';
 import { Bot, CircleAlert, GitCompare, Info, TriangleAlert, WifiOff, X, type LucideIcon } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { ActionBar, PINNED, type ActionBarItem } from './ActionBar';
 import { disabledTriggerProps, type DisabledReason } from './disabled';
 import { IconButton, IconButtonSize } from './IconButton';

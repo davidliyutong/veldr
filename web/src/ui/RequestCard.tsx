@@ -25,7 +25,7 @@
 // answer's label too long for the card is cut and whole in its hint.
 import { isValidElement, useEffect, useId, type ReactElement, type ReactNode } from 'react';
 import { X, type LucideIcon } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { useSecondTick } from '../lib/scheduler';
 import { IconButton, IconButtonSize } from './IconButton';
 import { recordNotification } from './notifyHistory';

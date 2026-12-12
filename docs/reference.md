@@ -72,6 +72,7 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `appearance.wheelSteps` | `true`, `false` | `true` | – | – | `ui` |
 | `layout.undoClose` | integer, 3–120 | `5` | – | – | `ui` |
 | `layout.confirmBulkClose` | `true`, `false` | `true` | – | – | `ui` |
+| `layout.wrapTabs` | `true`, `false` | `false` | – | – | `ui` |
 | `layout.swipeTools` | `auto`, `standard`, `reversed` | `"auto"` | – | – | `ui` |
 | `layout.swipeTabs` | `auto`, `standard`, `reversed` | `"auto"` | – | – | `ui` |
 | `notifications.sound` | `true`, `false` | `true` | – | – | `ui` |
@@ -375,6 +376,8 @@ Keys are changed in **Settings → Keyboard Shortcuts** or in `keybindings.json`
 | `code.reload` | `terminal` | – | – | – |
 | `code.stop` | `terminal` | – | – | – |
 | `git.graph` | `terminal` | – | – | – |
+| `git.stage` | `terminal` | – | – | – |
+| `git.unstage` | `terminal` | – | – | – |
 | `git.branch.create` | `terminal` | – | – | – |
 | `git.branch.createNoCheckout` | `terminal` | – | – | – |
 | `git.branch.rename` | `terminal` | – | – | – |
@@ -453,6 +456,7 @@ Authorization ([08](features/08-web-access-and-security.md)) and remote publishi
 | `GET /api/m/{id}/list` | A directory's entries. |
 | `GET /api/m/{id}/download` | A file, or several paths as a zip. |
 | `POST /api/m/{id}/upload` | Writes the body to a file. |
+| `POST /api/m/{id}/copy-from` | Copies a file directly from another machine on the hub, streaming NDJSON progress. |
 
 ### VS Code and program windows
 
@@ -479,6 +483,7 @@ A plugin's routes are below `/api/p/<plugin>/` and `/api/m/{id}/p/<plugin>/` ([2
 | `POST /api/m/{id}/p/files/{action}` | `mkdir`, `mkdirs`, `create`, `rename`, `move`, `copy`, `trash`, `untrash`, `remove`. |
 | `POST /api/m/{id}/p/files/write` | Saves a file unless it changed since it was read. |
 | `POST /api/m/{id}/p/files/upload` | Uploads a file. |
+| `POST /api/m/{id}/p/files/copy-from` | Copies a file directly from another machine into a path (optionally replacing it), streaming NDJSON progress. |
 | `GET /api/m/{id}/p/files/reveal`, `POST /api/m/{id}/p/files/reveal` | Whether Reveal in Finder is offered; shows a path in the hub host's file manager. |
 | `POST /api/m/{id}/p/search/search` | Searches the contents of the files below a directory ([41](features/41-project-search.md)). |
 | `GET /api/m/{id}/p/git/{read}` | Git reads ([31](features/31-git.md)): `repo`, `status`, `log`, `show`, `blob`, `branches`, `tags`, `stashes`, `diffStat`, `watch`, `repos`. |

@@ -61,7 +61,7 @@ import { Spinner } from '../ui/Spinner';
 import { MACHINE_PAGE } from './settings/pages';
 import { useRegion } from '../ui/useRegion';
 import { startTabDrag } from '../tabDrag';
-import { useSwipe } from '../swipe';
+import { SETTINGS_TAB_ID, useSwipe } from '../swipe';
 import { TabSwitcher } from './TabSwitcher';
 import { detachedRecordForPane, detachedRecordForTab, isDetachedWindow, requestDockAll, useDetachedTabs } from '../detachedWindow';
 import { dropEdit } from '../unsaved';
@@ -115,8 +115,8 @@ function tabMenuFor(m: string, ws: string, index: number, id: string) {
   return tabMenu(m, ws, index);
 }
 
-/** The settings tab's row id in the bar (data-nav). */
-const SETTINGS_NAV = 'settings';
+/** The settings tab's row id in the bar (data-nav), and a swipe's. */
+const SETTINGS_NAV = SETTINGS_TAB_ID;
 
 /** The tab bar's keys on a tab: ← → Home End move between tabs (Shift
  * extends the selection), Enter or Space shows it, Ctrl+Space toggles
@@ -204,11 +204,13 @@ function SidebarToggle() {
  * detached. */
 function SettingsTabItem() {
   const active = useStore((s) => !!s.settingsTab?.active);
+  // Picked by a swipe under way through the bar's tabs (swipe.ts).
+  const swipePicked = useSwipe((s) => s.target === 'tab' && s.ids[s.index] === SETTINGS_NAV);
   const close = () => useStore.getState().openSettings(false);
   return (
     <div
       id="settings-tab"
-      className={`tab settings-tab ${active ? 'active' : ''}`}
+      className={`tab settings-tab ${active ? 'active' : ''} ${swipePicked ? 'swipe-pick' : ''}`}
       role="tab"
       aria-selected={active}
       aria-controls={active ? SETTINGS_PANEL : undefined}
@@ -266,10 +268,10 @@ function SettingsPanel() {
   );
 }
 
-/** The bar of tabs over the workspace's body, one line that never wraps:
- * the sidebar's toggle, the layout's tabs (with a workspace) and the
- * settings tab when open in a strip that scrolls sideways (the wheel too),
- * then what ends it (`end`: New Tab and its kinds, All Tabs; or the bar of
+/** The bar of tabs over the workspace's body, one line by default: the
+ * sidebar's toggle, the layout's tabs (with a workspace) and the settings
+ * tab when open in a strip that scrolls sideways (the wheel too), or wraps
+ * onto more rows with layout.wrapTabs, then what ends it (`end`: New Tab and its kinds, All Tabs; or the bar of
  * the tabs selected together). Its empty area's menu has New Tab, Undo
  * Close and Close All Tabs. Without a workspace and without the settings
  * tab it is empty but for the toggle. */
@@ -290,6 +292,7 @@ const TabBar = memo(function TabBar({
   shown?: string;
 }) {
   const settings = useStore((s) => !!s.settingsTab);
+  const wrap = usePrefs((s) => s.prefs.wrapTabs);
   const list = ws !== undefined || settings;
   const bar = useRef<HTMLDivElement>(null);
   // A region of F6's (ui/useRegion.ts), entered at the tab Tab stops at.
@@ -316,17 +319,19 @@ const TabBar = memo(function TabBar({
     return () => el.removeEventListener('wheel', onWheel);
   }, [tabsRef, list]);
   useEffect(() => {
-    if (shown === undefined) return;
+    // Wrapped, every tab is in sight.
+    if (shown === undefined || wrap) return;
     tabsRef.current
       ?.querySelector<HTMLElement>(`[data-nav="${CSS.escape(shown)}"]`)
       ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-  }, [tabsRef, shown]);
+  }, [tabsRef, shown, wrap]);
   return (
     <div
       ref={bar}
       {...region}
       className="tabbar"
       data-empty={list ? undefined : ''}
+      data-wrap={wrap ? '' : undefined}
       // The empty area's menu (a tab's and the buttons' are their own).
       onContextMenu={(e) => {
         if (!m || ws === undefined || (e.target as HTMLElement).closest('.tab, button, input')) return;
@@ -337,7 +342,8 @@ const TabBar = memo(function TabBar({
       {list && (
         <div
           ref={tabsRef}
-          className="tabs"
+          // Tabs that wrap flow as content does (the kit's one wrapping rule).
+          className={wrap ? 'tabs ui-flow' : 'tabs'}
           role="tablist"
           aria-label={t('workspace.tabs')}
           aria-multiselectable={ws !== undefined}

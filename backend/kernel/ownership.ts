@@ -186,6 +186,7 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('GET', '/api/m/:id/file', 'backend'),
   r('GET', '/api/m/:id/list', 'backend'),
   r('POST', '/api/m/:id/upload', 'backend'),
+  r('POST', '/api/m/:id/copy-from', 'backend'),
   r('GET', '/api/m/:id/download', 'backend'),
   r('POST', '/api/m/:id/p/files/stat', 'backend'),
   r('POST', '/api/m/:id/p/files/usage', 'backend'),
@@ -201,6 +202,7 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('POST', '/api/m/:id/p/files/remove', 'backend'),
   r('POST', '/api/m/:id/p/files/write', 'backend'),
   r('POST', '/api/m/:id/p/files/upload', 'backend'),
+  r('POST', '/api/m/:id/p/files/copy-from', 'backend'),
   r('GET', '/api/m/:id/p/files/reveal', 'backend'),
   r('POST', '/api/m/:id/p/files/reveal', 'backend'),
 

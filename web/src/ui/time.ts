@@ -1,4 +1,4 @@
-import { locale, t } from '../i18n';
+import { locale, t } from '../i18n/kit';
 
 const UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
   ['day', 86_400_000],

@@ -6,7 +6,7 @@
 // in (i18n), instead of the browser's.
 import { useSyncExternalStore, type ReactNode } from 'react';
 import { I18nProvider } from 'react-aria';
-import { locale as uiLocale, onLocaleChange } from '../i18n';
+import { locale as uiLocale, onLocaleChange } from '../i18n/kit';
 
 const current = () => uiLocale;
 

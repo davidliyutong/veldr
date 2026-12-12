@@ -258,8 +258,8 @@ while IFS= read -r entry; do
       if [[ "$target" =~ ^(desktop|mobile)/ || ( "$target" == backend/* && ! "$target" =~ ^backend/shared/lib/brand(\.ts)?$ ) || ( "$target" == spec/* && "$target" != *.json ) ]]; then
         echo "$f:$line: the Cloud Portal imports '$spec' (of backend/ only its brand; nothing of desktop/ or mobile/; spec/'s JSON only)"
         xref_bad=1
-      elif [[ "$target" =~ ^web/src/(plugins(/|$)|host(/|$)|lib/transport(\.ts)?$|lib/portSocket(\.ts)?$|styles/base\.css$) ]]; then
-        echo "$f:$line: '$spec' is desktop-only renderer code or the renderer's page base (the Cloud Portal must not import web/src/plugins/, web/src/host/, lib/transport, lib/portSocket or styles/base.css)"
+      elif [[ "$target" =~ ^web/src/(plugins(/|$)|host(/|$)|lib/transport(\.ts)?$|lib/portSocket(\.ts)?$|styles/base\.css$|i18n/(index|renderer|en|zh-CN)(\.ts)?$) ]]; then
+        echo "$f:$line: '$spec' is desktop-only renderer code, the full web message catalog, or the renderer's page base (the Cloud Portal must not import web/src/plugins/, web/src/host/, lib/transport, lib/portSocket, styles/base.css, or the full web/src/i18n catalog — use web/src/i18n/kit)"
         xref_bad=1
       fi ;;
     cloud/*)
@@ -301,6 +301,13 @@ while IFS= read -r entry; do
     xref_bad=1
   fi
 done < <(ls web/src/i18n/shell.ts web/src/i18n/shell.en.ts web/src/i18n/shell.zh-CN.ts | xref_specs)
+while IFS= read -r entry; do
+  spec=${entry##*:}
+  if [[ ! "$spec" =~ ^\./kit\.(en|zh-CN)$ ]]; then
+    echo "${entry%:*}: the kit's messages import '$spec' (only ./kit.en and ./kit.zh-CN)"
+    xref_bad=1
+  fi
+done < <(ls web/src/i18n/kit.ts web/src/i18n/kit.renderer.ts web/src/i18n/kit.en.ts web/src/i18n/kit.zh-CN.ts | xref_specs)
 if [[ "$xref_bad" -ne 0 ]]; then
   fail=1
 fi

@@ -2,7 +2,10 @@
 // reaches the machine's side of the plugin (a fake of the node's) and
 // comes back.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { ChunkReader, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import type { Level } from '#kernel/access/index.ts';
 import { checkGuarded, localSpec, sshSpec, testHub, testMachines, waitFor } from '#kernel/testing.ts';
@@ -40,9 +43,12 @@ test('the routes that change things are guarded', async () => {
     'remove',
     'write',
     'upload',
+    'copy-from',
     'reveal',
   ];
-  expect(checked.sort()).toEqual(['POST /api/m/:id/upload', ...want.map((a) => `POST /api/m/:id/p/files/${a}`)].sort());
+  expect(checked.sort()).toEqual(
+    ['POST /api/m/:id/upload', 'POST /api/m/:id/copy-from', ...want.map((a) => `POST /api/m/:id/p/files/${a}`)].sort(),
+  );
 });
 
 test('switched off, the explorer answers plugin_disabled; the transfers stay', async () => {
@@ -481,5 +487,108 @@ describe('through the machine', () => {
 
     res = await fetch(`${fc.url}/api/m/local/p/files/find?dir=/repo&query=%5Bbad&match=name&regex=1`);
     expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_regex']);
+  }, 15_000);
+
+  test('copy-from pipes directly between two machines on the hub with auth, size cap and audit', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'files-copy-from-'));
+    const received: Array<{ path: string; replace?: boolean; body: string }> = [];
+    const twoPlugin: PluginHandler = async (action, params, conn) => {
+      if (action === 'upload') {
+        const p = params as { path: string; replace?: boolean };
+        await writeLine(conn.stream, { ok: true } satisfies Reply);
+        const chunks: Buffer[] = [];
+        const cr = new ChunkReader(conn.reader);
+        for (let b = await cr.read(); b !== null; b = await cr.read()) chunks.push(b);
+        received.push({ path: p.path, replace: p.replace, body: Buffer.concat(chunks).toString('utf8') });
+        await writeLine(conn.stream, { ok: true, plugin: { paths: [p.path] } } satisfies Reply);
+        return;
+      }
+      await writeLine(conn.stream, { ok: true, plugin: { paths: [] } } satisfies Reply);
+    };
+    try {
+      writeFileSync(join(dir, 'src.txt'), 'hello across machines');
+      mkdirSync(join(dir, 'sub'));
+      const two = await filesHub({
+        plugin: twoPlugin,
+        root: { posix: '/r', local: dir },
+        specs: [localSpec(), sshSpec('far', 'far', 'far')],
+        maxUpload: 64,
+      });
+      try {
+        const res = await fetch(`${two.url}/api/m/far/p/files/copy-from`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ from: 'local', fromPath: '/r/src.txt', path: '/dst/src.txt', replace: true }),
+        });
+        expect(res.status).toBe(200);
+        expect(res.headers.get('Content-Type')).toContain('application/x-ndjson');
+        const lines = (await res.text())
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as Record<string, unknown>);
+        expect(lines.some((l) => l.t === 'sent' && l.sent === 21)).toBe(true);
+        expect(lines.at(-1)).toEqual({ t: 'done', result: { paths: ['/dst/src.txt'] } });
+        expect(received).toEqual([{ path: '/dst/src.txt', replace: true, body: 'hello across machines' }]);
+        const audit = two.tc.audit.records().findLast((e) => e.event === 'files.copy_from');
+        expect(audit).toMatchObject({
+          event: 'files.copy_from',
+          from: 'local',
+          fromPath: '/r/src.txt',
+          path: '/dst/src.txt',
+          replace: true,
+          size: 21,
+          status: 200,
+        });
+
+        // Pre-transfer errors answer before streaming.
+        const dirRes = await fetch(`${two.url}/api/m/far/p/files/copy-from`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ from: 'local', fromPath: '/r/sub', path: '/dst/sub' }),
+        });
+        expect([dirRes.status, ((await dirRes.json()) as { error: string }).error]).toEqual([400, 'is_dir']);
+
+        writeFileSync(join(dir, 'big.bin'), 'x'.repeat(80));
+        const bigRes = await fetch(`${two.url}/api/m/far/p/files/copy-from`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ from: 'local', fromPath: '/r/big.bin', path: '/dst/big.bin' }),
+        });
+        expect([bigRes.status, ((await bigRes.json()) as { error: string }).error]).toEqual([413, 'too_large']);
+
+        const missRes = await fetch(`${two.url}/api/m/far/p/files/copy-from`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ from: 'local', fromPath: '/r/nope.txt', path: '/dst/nope.txt' }),
+        });
+        expect([missRes.status, ((await missRes.json()) as { error: string }).error]).toEqual([404, 'not_found']);
+      } finally {
+        await two.stop();
+      }
+
+      // Caller with operate on destination (`far`) and only view on source (`local`) is refused.
+      const restricted = await filesHub({
+        plugin: twoPlugin,
+        root: { posix: '/r', local: dir },
+        specs: [localSpec(), sshSpec('far', 'far', 'far')],
+        grants: [
+          { subject: '*', tag: 'machine:far', level: 'operate' },
+          { subject: '*', tag: 'plugin:files', level: 'operate' },
+          { subject: '*', tag: 'machine:local', level: 'view' },
+        ],
+      });
+      try {
+        const res = await fetch(`${restricted.url}/api/m/far/p/files/copy-from`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ from: 'local', fromPath: '/r/src.txt', path: '/dst/src.txt' }),
+        });
+        expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([403, 'forbidden']);
+      } finally {
+        await restricted.stop();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }, 15_000);
 });

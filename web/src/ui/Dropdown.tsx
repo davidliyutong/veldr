@@ -10,9 +10,10 @@
 //   dismissed).
 //
 // The list: a search field at its top filters as one types (lib/match.ts,
-// the matched characters marked); a list of more than SEARCH_AT options, or
-// one that offers to create what is typed, shows it from the start, a
-// shorter one once a key is typed (the field has the keyboard all along,
+// the matched characters marked); a list of more than SEARCH_AT options,
+// one whose options have no bound, or one that offers to create what is
+// typed, shows it from the start, a shorter one once a key is typed (the
+// field has the keyboard all along,
 // hidden, so the keys work the same either way). Groups under headers,
 // rows with icons, descriptions, second lines and keys, disabled rows that
 // say why. ↑ ↓ PgUp PgDn Home End move, Enter chooses (with several,
@@ -53,9 +54,9 @@ import {
 } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ChevronDown } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { disabledTriggerProps, type DisabledReason } from './disabled';
-import { rowPx } from './rowSize';
+import { optionRowPx, rowPx } from './rowSize';
 import { OptionList, optionId, optionMetrics } from './OptionList';
 import {
   drawnItems,
@@ -81,6 +82,10 @@ export interface DropdownOptions<V extends string = string> extends RowOptions {
   items: readonly DropdownItem<V>[];
   /** The search field's placeholder. */
   placeholder?: string;
+  /** Its options come from data without a bound (sessions, agents): the
+   * search field shows from the start, as a long list's, however few they
+   * are today. */
+  unbounded?: boolean;
   /** Shown when no item matches (and there is no row to create one). */
   emptyText?: string;
   /** The list's accessible name. */
@@ -164,16 +169,16 @@ function DropdownList<V extends string>(p: ListProps<V>) {
   const list = useRef<HTMLDivElement | null>(null);
   const returnTo = useRef<Element | null>(null);
   const touch = useMemo(coarsePointer, []);
-  // The search shows in a long list and one that creates from the start,
-  // in a short one once something is typed.
-  const searchShown = query !== '' || p.items.length > SEARCH_AT || !!p.create;
+  // The search shows in a long list, one without a bound and one that
+  // creates from the start, in a short one once something is typed.
+  const searchShown = query !== '' || p.items.length > SEARCH_AT || !!p.unbounded || !!p.create;
   // A short list on a touch screen takes the keyboard itself: a hidden
   // field with it would raise the on-screen keyboard.
   const listKeys = touch && !searchShown;
 
-  // Rows' heights: touch screens get taller items.
+  // Rows' heights: touch screens get at least the touch row height.
   const base = rowPx();
-  const itemPx = touch ? Math.round(base * 1.5) : base;
+  const itemPx = optionRowPx(touch);
   const metrics = useMemo(() => optionMetrics(rows, itemPx, base), [rows, itemPx, base]);
   const wanted = rows.length ? Math.min(metrics.total, base * 12) : Math.round(base * 1.5);
   // The room the window leaves it (the popover's max-height shrinks the
@@ -516,6 +521,7 @@ export function Dropdown<V extends string>(props: DropdownProps<V>) {
           <DropdownList<V>
             items={props.items}
             placeholder={props.placeholder}
+            unbounded={props.unbounded}
             emptyText={props.emptyText}
             label={props.label}
             create={props.create}

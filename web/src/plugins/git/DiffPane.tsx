@@ -48,7 +48,7 @@ import { monacoFindKey, useMonacoFind } from '../monacoFind';
 import { addEditorMenuItems, watchEditor } from '../monacoMenu';
 import { FileExplorerService, resolveService, serviceRegistry } from '../platform';
 import { gitApi, errorText, type Blob, type StatusFile } from './api';
-import { baseName, discard, dirtyDiffs, join, openFile, short, type DiffMode, type DiffView } from './ops';
+import { baseName, diffOf, discard, dirtyDiffs, join, openFile, short, type DiffMode, type DiffView } from './ops';
 import { BinaryNote, MediaDiff, binaryKind, type SideSpec, type Sides } from './BinaryDiff';
 import { changePatch, lineChangeOf, rangePatch, type Direction, type LineChange, type LineRange, type Side } from './patch';
 import { refresh, repoKey, runGit, useGit, useRepo } from './state';
@@ -68,20 +68,7 @@ import {
 } from '../../ui';
 import './git.css';
 
-export function diffOf(view: Record<string, unknown>): DiffView {
-  const s = (k: string) => (typeof view[k] === 'string' ? (view[k] as string) : undefined);
-  return {
-    repo: s('repo') ?? '',
-    path: s('path') ?? '',
-    mode: (s('mode') as DiffMode) ?? 'worktree',
-    rev: s('rev'),
-    rev2: s('rev2'),
-    orig: s('orig'),
-    revOrig: s('revOrig'),
-    parent: typeof view.parent === 'number' ? view.parent : undefined,
-    untracked: view.untracked === true || undefined,
-  };
-}
+export { diffOf };
 
 /** The title of a diff pane. */
 export function diffTitle(d: DiffView): string {

@@ -17,6 +17,7 @@ export function Select<V extends string>({
   disabledReason,
   inherited,
   placeholder,
+  unbounded,
   className,
   'aria-label': ariaLabel,
 }: {
@@ -30,6 +31,8 @@ export function Select<V extends string>({
   inherited?: boolean;
   /** Shown while no value is chosen. */
   placeholder?: string;
+  /** Its options have no bound: the search field shows from the start (Dropdown). */
+  unbounded?: boolean;
   className?: string;
   'aria-label'?: string;
 }) {
@@ -42,6 +45,7 @@ export function Select<V extends string>({
       inherited={inherited}
       keepOrder
       noneLabel={placeholder}
+      unbounded={unbounded}
       label={ariaLabel}
       aria-label={ariaLabel}
       className={className}

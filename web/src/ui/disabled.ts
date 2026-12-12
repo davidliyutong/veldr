@@ -4,7 +4,7 @@
 // without an explanation (docs/features/52-ui-components.md).
 
 import type { KeyboardEvent, SyntheticEvent } from 'react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 
 /** The common reasons by name, or a sentence of the caller's own (already
  * translated) for the others. */

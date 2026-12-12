@@ -7,7 +7,7 @@
 // too; a chooser closed without a choice keeps the file shown.
 import { useId, useRef, type ReactElement } from 'react';
 import { FileUp } from 'lucide-react';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { disabledTriggerProps, type DisabledReason } from './disabled';
 import { Tooltip } from './Tooltip';
 

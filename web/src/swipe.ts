@@ -4,11 +4,12 @@
 // wheel turned, pick a tool of the sidebar in the rail's order, or, with the
 // pointer over the left sidebar, a row of its: the agents its Agents section
 // lists, above them the workspaces of its list, in its order; moved left or
-// right, a tab of the workspace shown. A swipe keeps to the direction of its
-// first event; which way it goes through the items is a setting of each
-// direction (layout.swipeTools up and down, layout.swipeTabs left and right;
-// swipeSign), since the same move of the fingers scrolls the other way on
-// Windows than on macOS.
+// right, a tab of the bar: the workspace's tabs shown, then the settings
+// tab while it is open, as tab.next counts them (commands.ts). A swipe keeps
+// to the direction of its first event; which way it goes through the items
+// is a setting of each direction (layout.swipeTools up and down,
+// layout.swipeTabs left and right; swipeSign), since the same move of the
+// fingers scrolls the other way on Windows than on macOS.
 // swipeSteps.ts turns the events into steps either way, so the fingers may
 // go back and forth while the key is held; the list stops at its ends. The
 // pick shows at once, in a list beside the rail (components/PanelSwitcher.tsx)
@@ -37,7 +38,7 @@
 // events; nothing while a dialog is open.
 import { create } from 'zustand';
 import { actions, attentionList, current, focusAttention } from './actions';
-import { shownTabs } from './detachedWindow';
+import { isDetachedWindow, shownTabs } from './detachedWindow';
 import { keyContext } from './keymap';
 import { isMac } from './keys';
 import { getPrefs, type SwipeDirection } from './prefs';
@@ -69,6 +70,10 @@ export interface SwipePick {
 }
 
 export const useSwipe = create<SwipePick>(() => ({ ids: [], index: -1, open: false }));
+
+/** The settings tab's id among the tabs a swipe goes through, as the bar
+ * names its row (Workspace.tsx); the bar's last while it is open. */
+export const SETTINGS_TAB_ID = 'settings';
 
 /** The items a swipe goes through, and how the one picked is shown. */
 interface Target {
@@ -148,13 +153,19 @@ const targets: Record<SwipeTarget, Target> = {
     list() {
       const c = current();
       const tabs = c?.ws ? shownTabs(c.m, c.ws) : [];
-      if (!c || tabs.length < 2) return undefined;
-      return { ids: tabs.map(({ tb }) => tabId(tb)), shown: tabs.findIndex(({ i }) => i === c.tabIndex), opens: 0 };
+      const settings = isDetachedWindow() ? undefined : useStore.getState().settingsTab;
+      const ids = tabs.map(({ tb }) => tabId(tb));
+      if (settings) ids.push(SETTINGS_TAB_ID);
+      if (ids.length < 2) return undefined;
+      const shown = settings?.active ? ids.length - 1 : tabs.findIndex(({ i }) => i === c?.tabIndex);
+      return { ids, shown, opens: 0 };
     },
     show(id) {
+      if (id === SETTINGS_TAB_ID) return useStore.getState().showSettingsTab(true);
       const c = current();
       const at = c?.ws ? shownTabs(c.m, c.ws).find(({ tb }) => tabId(tb) === id) : undefined;
-      if (c?.ws && at && at.i !== c.tabIndex) actions.selectTab(c.m, c.ws.id, at.i);
+      // The layout's tab selected under the settings tab is shown again too.
+      if (c?.ws && at && (at.i !== c.tabIndex || useStore.getState().settingsTab?.active)) actions.selectTab(c.m, c.ws.id, at.i);
     },
   },
 };

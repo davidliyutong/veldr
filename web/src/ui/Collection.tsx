@@ -75,7 +75,7 @@ import {
 import { ArrowDown, ArrowUp, Check, ChevronRight, Ellipsis, ListChecks } from 'lucide-react';
 import { mergeProps } from 'react-aria';
 import { openMenu, type MenuEntry } from '../contextMenu';
-import { t } from '../i18n';
+import { t } from '../i18n/kit';
 import { isMac } from '../keys';
 import { revealTop, useScrollView, visibleRange } from '../lib/windowed';
 import type { ObjectRef } from '../objects';

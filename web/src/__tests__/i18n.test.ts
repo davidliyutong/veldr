@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest';
 import * as syncI18n from '../i18n';
 import { detectLocale, t } from '../i18n';
 import * as rendererI18n from '../i18n/renderer';
+import * as syncKitI18n from '../i18n/kit';
+import * as rendererKitI18n from '../i18n/kit.renderer';
+import { kitEn } from '../i18n/kit.en';
+import { kitZhCN } from '../i18n/kit.zh-CN';
 import { en } from '../i18n/en';
 import { zhCN } from '../i18n/zh-CN';
 import { depsEn } from '../i18n/deps.en';
@@ -79,5 +83,23 @@ describe('i18n', () => {
     expect(zhCN['plugins.suspended']).toContain('{plugin}');
     expect(en['plugins.resume'].trim().length).toBeGreaterThan(0);
     expect(zhCN['plugins.resume'].trim().length).toBeGreaterThan(0);
+  });
+  it('exports from the kit renderer what the synchronous kit entry exports and loads only the active kit locale', async () => {
+    const missing = Object.keys(syncKitI18n).filter((k) => !(k in rendererKitI18n));
+    expect(missing).toEqual([]);
+    for (const k of Object.keys(kitEn) as (keyof typeof kitEn)[]) {
+      expect(en[k], k).toBe(kitEn[k]);
+      expect(zhCN[k], k).toBe(kitZhCN[k]);
+    }
+    rendererKitI18n.resetKitRendererI18nForTests();
+    expect(rendererKitI18n.loadedKitLocales()).toEqual([]);
+    await rendererKitI18n.loadLocale('zh-CN');
+    expect(rendererKitI18n.loadedKitLocales()).toEqual(['zh-CN']);
+    expect(rendererKitI18n.t('ui.copy')).toBe(kitZhCN['ui.copy']);
+
+    rendererKitI18n.resetKitRendererI18nForTests();
+    await rendererKitI18n.loadLocale('en');
+    expect(rendererKitI18n.loadedKitLocales()).toEqual(['en']);
+    expect(rendererKitI18n.t('ui.copy')).toBe(kitEn['ui.copy']);
   });
 });
