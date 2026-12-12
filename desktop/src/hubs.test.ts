@@ -84,11 +84,11 @@ interface MockRemoteHub {
   readonly keyPair: X25519KeyPair;
   readonly pubkeyHex: string;
   readonly requests: Array<{ method: string; path: string; headers: Record<string, string>; body: string }>;
-  readonly channels: Array<{ path: string; send: (msg: unknown) => void; close: () => void }>;
+  readonly channels: Array<{ path: string; received: string[]; send: (msg: unknown) => void; close: () => void }>;
   readonly forwardRequests: Array<{ m: string; port: number }>;
   readonly pairRequests: Array<Record<string, unknown>>;
   lastServerSession?: HublinkSession;
-  waitForChannel(path: string): Promise<{ path: string; send: (msg: unknown) => void; close: () => void }>;
+  waitForChannel(path: string): Promise<{ path: string; received: string[]; send: (msg: unknown) => void; close: () => void }>;
   acceptTransport(
     transport: Transport,
     opts?: {
@@ -189,6 +189,7 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
                 upgrade((ch) => {
                   const entry = {
                     path,
+                    received: [] as string[],
                     send: (m: unknown) => ch.send(typeof m === 'string' ? m : JSON.stringify(m)),
                     close: () => ch.close(),
                   };
@@ -199,8 +200,10 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
                   }
                   return {
                     message: (data) => {
-                      if (typeof data === 'string') ch.send(`${hubId}:${data}`);
-                      else ch.send(asBytes(data));
+                      if (typeof data === 'string') {
+                        entry.received.push(data);
+                        ch.send(`${hubId}:${data}`);
+                      } else ch.send(asBytes(data));
                     },
                   };
                 }),
@@ -1684,4 +1687,77 @@ test('RemoteHubManager onSystemResume resets stale backoff during an in-flight p
 
 extended('HublinkStreamPort closes both ends so >1024 sequential requests leave zero open mux streams', async () => {
   await assertSequentialRequestsLeaveZeroStreams(1100);
+});
+
+test('RemoteHubManager.sendPresence feeds background /ws channels and sends urgent screenLocked even with attached window', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-presence-'));
+  try {
+    const settle = async (turns = 10) => {
+      for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r));
+    };
+    const remote = createMockRemoteHub('bg-presence-hub');
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: '1.0.0-test',
+      defaultDeviceName: 'Test Desktop',
+      onAgentEvent: () => {},
+      dialTransport: async () => {
+        const { client, server } = createMemoryTransportPair();
+        void remote.acceptTransport(server).catch(() => {});
+        return client;
+      },
+    });
+    await mgr.start();
+    await mgr.store.upsert({
+      id: remote.hubId,
+      name: 'BG Presence Hub',
+      address: { kind: 'ssh', target: 'dev@bg-presence' },
+      pubkey: remote.pubkeyHex,
+      notifications: true,
+    });
+
+    // Seed presence before connect so channel open delivers initial presence immediately.
+    mgr.sendPresence({ idleMs: 1200, focused: true, screenLocked: false, mobilePolicy: 'suppress_when_desktop_active' }, false);
+    await mgr.connect(remote.hubId);
+    const ws = await remote.waitForChannel('/ws');
+    await settle();
+
+    const parsed = () => ws.received.map((s) => JSON.parse(s) as Record<string, unknown>);
+    assert.deepEqual(parsed(), [
+      { t: 'active', idle: 1200, focused: true, screenLocked: false, mobilePolicy: 'suppress_when_desktop_active' },
+    ]);
+
+    // Routine update while no window is attached pushes over background /ws.
+    mgr.sendPresence({ idleMs: 0, focused: true, screenLocked: false, mobilePolicy: 'suppress_when_desktop_active' }, false);
+    await settle();
+    assert.equal(ws.received.length, 2);
+
+    // Attach a window: routine non-urgent updates skip background /ws (renderer owns its own /ws).
+    mgr.attachWindow('win-1', remote.hubId);
+    mgr.sendPresence({ idleMs: 500, focused: true, screenLocked: false, mobilePolicy: 'suppress_when_desktop_active' }, false);
+    await settle();
+    assert.equal(ws.received.length, 2, 'routine update skipped while window attached');
+
+    // Urgent OS lock screen ALWAYS pushes over background /ws even while a window is attached.
+    mgr.sendPresence({ idleMs: 500, focused: false, screenLocked: true, mobilePolicy: 'suppress_when_desktop_active' }, true);
+    await settle();
+    assert.equal(ws.received.length, 3);
+    assert.deepEqual(parsed().at(-1), {
+      t: 'active',
+      idle: 500,
+      focused: false,
+      screenLocked: true,
+      mobilePolicy: 'suppress_when_desktop_active',
+    });
+
+    // Detaching the window immediately resumes background /ws updates with the latest snapshot.
+    mgr.detachWindow('win-1');
+    await settle();
+    assert.equal(ws.received.length, 4);
+
+    mgr.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

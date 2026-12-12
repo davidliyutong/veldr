@@ -141,6 +141,10 @@ export const channels = {
   windowFocusMain: HOST_ENDPOINTS['windows.focusMain'].channel,
   /** detached page → shell, answered: whether a screen point lies over the main window. */
   windowIsOverMain: HOST_ENDPOINTS['windows.isOverMain'].channel,
+  /** shell → page: desktop human presence snapshot (idleMs, focused, screenLocked). */
+  presenceState: HOST_ENDPOINTS['presence.state'].channel,
+  /** page → shell: asks the shell to push the current desktop presence snapshot. */
+  presenceQuery: HOST_ENDPOINTS['presence.query'].channel,
   /** page → shell, answered: list paired remote hubs + active hub. */
   hubsList: HOST_ENDPOINTS['hubs.list'].channel,
   /** page → shell, answered: pair a remote hub via SSH (or submit P6 pair request). */

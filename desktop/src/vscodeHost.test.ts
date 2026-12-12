@@ -194,9 +194,11 @@ function createFixture() {
   const views: FakeVscodeView[] = [];
   const hubRequests: Array<{ hubId: string; method: string; url: string; origin: string | undefined }> = [];
   const openedExternal: string[] = [];
+  const activities: Array<{ windowId: string; kind: 'focus' | 'input' }> = [];
 
   const host = new VscodeHost({
     framePreloadPath: '/app/frames.cjs',
+    onUserActivity: (windowId, kind) => activities.push({ windowId, kind }),
     getHub: (hubId) =>
       hubId === 'local' || hubId === 'hub-remote' || hubId === 'hub-a' || hubId === 'hub'
         ? {
@@ -241,7 +243,7 @@ function createFixture() {
     await Promise.resolve();
   };
 
-  return { host, windows, sessions, views, hubRequests, openedExternal, advance };
+  return { host, windows, sessions, views, hubRequests, openedExternal, activities, advance };
 }
 
 test('encodeDnsLabel and vscodeOriginFor produce collision-free RFC-1123 origins and partitions per (hubId, machineId)', () => {
@@ -607,4 +609,30 @@ test('VS Code host deduplicates unchanged setBounds/setVisible, clears lastBound
   assert.deepEqual(view2.visibleCalls, [false, true]);
   f.host.applyBackgroundColor('#222428');
   assert.equal(view2.backgroundColor, '#222428');
+});
+
+test('VS Code view focus and user input invoke onUserActivity only while visible', () => {
+  const f = createFixture();
+  assert.equal(f.host.open('main', { viewId: 'gpu-1|c1', machineId: 'gpu-1' }), true);
+  assert.equal(f.host.place('main', 'gpu-1|c1', { x: 0, y: 0, width: 600, height: 400 }), true);
+  const view = f.views[0]!;
+
+  view.webContents.emit('focus');
+  view.webContents.emit('before-input-event', {}, { type: 'keyDown' });
+  view.webContents.emit('before-input-event', {}, { type: 'keyUp' });
+  view.webContents.emit('input-event', {}, { type: 'mouseDown' });
+  view.webContents.emit('input-event', {}, { type: 'mouseMove' });
+  assert.deepEqual(f.activities, [
+    { windowId: 'main', kind: 'focus' },
+    { windowId: 'main', kind: 'input' },
+    { windowId: 'main', kind: 'input' },
+  ]);
+
+  // Hidden view ignores focus and input for presence.
+  f.activities.length = 0;
+  f.host.place('main', 'gpu-1|c1', null);
+  view.webContents.emit('focus');
+  view.webContents.emit('before-input-event', {}, { type: 'keyDown' });
+  view.webContents.emit('input-event', {}, { type: 'mouseWheel' });
+  assert.deepEqual(f.activities, []);
 });

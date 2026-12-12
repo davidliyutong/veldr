@@ -28,6 +28,7 @@ import {
 } from './store.ts';
 
 export * from './identity.ts';
+export * from './presence.ts';
 export * from './store.ts';
 
 /** Bounded in-memory ring of recently revoked pubkeys (for `device_revoked` replies). */

@@ -128,6 +128,7 @@ export function applySettings(state: MainState, s: ShellSettings, rebuildMenu: (
   nativeTheme.themeSource = s.theme;
   state.zoomFactor = s.zoom;
   state.uiFontSize = s.uiFontSize;
+  state.presence?.setMobilePolicy(s.mobileWhenDesktop);
   applyZoom(state);
   applyWindowButtons(state);
   const nextMaterial = state.screenshotMode.disableMaterial ? DEFAULT_MATERIAL : s.material;

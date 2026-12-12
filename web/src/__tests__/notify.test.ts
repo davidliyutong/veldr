@@ -21,6 +21,7 @@ describe('which notifications show', () => {
     expect(builtinDefaults['notifications.system']).toBe(true);
     expect(builtinDefaults['notifications.badge']).toBe(true);
     expect(builtinDefaults['notifications.mutedAgents']).toEqual(['droid']);
+    expect(builtinDefaults['notifications.mobileWhenDesktop']).toBe('suppress_active');
   });
 
   it('counts blocked agents on the badge unless it is off', () => {

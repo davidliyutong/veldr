@@ -9,6 +9,7 @@ import { Caller } from './access/caller.ts';
 import { call, open } from './agent.ts';
 import type { Audit } from './audit.ts';
 import { DiagnosticHub } from './diagnostics/ring.ts';
+import { PresenceArbitrator } from './devices/presence.ts';
 import type { Store as Settings } from './config/settings/index.ts';
 import { enableSetting, type FeatureContext, type FeatureDef, type ServiceOptions } from './feature.ts';
 import { Fail, featureOff } from './fail.ts';
@@ -31,6 +32,8 @@ export interface HubOptions {
   features: readonly FeatureDef[];
   /** Optional shared bounded diagnostic ring buffer (created if omitted). */
   diagnostics?: DiagnosticHub;
+  /** Optional shared human-presence arbitrator (created if omitted). */
+  presence?: PresenceArbitrator;
 }
 
 export interface Hub {
@@ -39,6 +42,7 @@ export interface Hub {
   /** The UI-side event channel (/api/ui/ws): UI settings and keybindings
    * only, with no backend feature events. */
   readonly uiPages: Pages;
+  readonly presence: PresenceArbitrator;
   readonly machines: Machines;
   /** Bounded diagnostic ring buffer for hub, machine, feature, and audit events. */
   readonly diagnostics: DiagnosticHub;
@@ -94,7 +98,8 @@ export function createHub(o: HubOptions): Hub {
     machine: (id) => o.machines.get(id),
     diagnostics,
   });
-  const pages = new Pages({ logger: o.logger, audit });
+  const presence = o.presence ?? new PresenceArbitrator();
+  const pages = new Pages({ logger: o.logger, audit, presence });
   const uiPages = new Pages({ logger: o.logger, audit, trackActive: false });
   const services: Array<{ name: string; feature: FeatureDef; fn: (signal: AbortSignal) => Promise<void>; whileEnabled: boolean }> = [];
   const enabledCleanups = new Set<() => void>();
@@ -238,6 +243,7 @@ export function createHub(o: HubOptions): Hub {
       machines: o.machines,
       settings: o.settings,
       pages,
+      presence,
       audit,
       enabledFor: () => enabled(f),
       api: route(`/api/p/${f.id}`),
@@ -314,9 +320,18 @@ export function createHub(o: HubOptions): Hub {
   http.app.get('/ws', (c) => {
     if (!c.env.upgrade) throw new Fail('upgrade_required', 426);
     const caller = new Caller(o.access, c.var.who, c.var.client, c.var.deviceClass);
-    return c.env.upgrade((ch) => pages.connect(ch, { client: c.var.client, level: c.var.level, who: c.var.who, caller }), {
-      compress: true,
-    });
+    return c.env.upgrade(
+      (ch) =>
+        pages.connect(ch, {
+          client: c.var.client,
+          level: c.var.level,
+          who: c.var.who,
+          deviceClass: c.var.deviceClass,
+          deviceId: c.env.deviceId,
+          caller,
+        }),
+      { compress: true },
+    );
   });
 
   o.machines.setStreamHandler((m, conn, h) => {
@@ -335,6 +350,7 @@ export function createHub(o: HubOptions): Hub {
     http,
     pages,
     uiPages,
+    presence,
     machines: o.machines,
     diagnostics,
     fetch: (req, peer) => Promise.resolve(http.app.fetch(req, peer)),
@@ -350,6 +366,7 @@ export function createHub(o: HubOptions): Hub {
         ]);
       } finally {
         for (const off of [...enabledCleanups]) off();
+        presence.close();
       }
     },
     forget,

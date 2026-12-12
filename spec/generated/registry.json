@@ -1079,6 +1079,10 @@
     "settings.monitor.refreshSeconds",
     "settings.monitor.statusBar",
     "settings.notifications.badge",
+    "settings.notifications.mobileWhenDesktop",
+    "settings.notifications.mobileWhenDesktop.always",
+    "settings.notifications.mobileWhenDesktop.suppress_active",
+    "settings.notifications.mobileWhenDesktop.suppress_open",
     "settings.notifications.mutedAgents",
     "settings.notifications.sound",
     "settings.notifications.system",
@@ -2790,6 +2794,7 @@
     "monitor.refreshSeconds": "ui",
     "monitor.statusBar": "ui",
     "notifications.badge": "ui",
+    "notifications.mobileWhenDesktop": "ui",
     "notifications.mutedAgents": "ui",
     "notifications.sound": "ui",
     "notifications.system": "ui",
@@ -3013,6 +3018,7 @@
     "monitor.refreshSeconds": 2,
     "monitor.statusBar": true,
     "notifications.badge": true,
+    "notifications.mobileWhenDesktop": "suppress_active",
     "notifications.mutedAgents": [
       "droid"
     ],

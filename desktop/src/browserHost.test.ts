@@ -303,6 +303,7 @@ async function createFixture(initialProfiles: string[] = ['work', 'personal'], o
   ]);
   const sessions = new Map<string, FakeSession>();
   const createdViews: FakeView[] = [];
+  const activities: Array<{ windowId: string; kind: 'focus' | 'input' }> = [];
   let popupCounter = 0;
 
   const profiles = new ProfileWhitelist({
@@ -324,6 +325,7 @@ async function createFixture(initialProfiles: string[] = ['work', 'personal'], o
     appSlug: SLUG,
     blockWebAuthn: o.blockWebAuthn,
     onAppFavicon: o.onAppFavicon,
+    onUserActivity: (windowId, kind) => activities.push({ windowId, kind }),
     profiles,
     favicons,
     getWindow: (id) => windows.get(id),
@@ -369,6 +371,7 @@ async function createFixture(initialProfiles: string[] = ['work', 'personal'], o
     windows,
     sessions,
     createdViews,
+    activities,
     advance,
     setProfiles: (ids: string[]) => {
       activeProfiles = [...ids];
@@ -1112,4 +1115,30 @@ test('deduplicates unchanged setBounds and redundant setVisible calls and update
   // Theme background color propagates to live views.
   f.host.applyBackgroundColor('#111214');
   assert.equal(view.backgroundColor, '#111214');
+});
+
+test('browser view focus and keyboard/mouse input report onUserActivity only while visible', async () => {
+  const f = await createFixture();
+  f.host.create('main', { viewId: 'b1', url: 'https://example.com' });
+  f.host.place('main', 'b1', { x: 0, y: 0, width: 640, height: 480 });
+  const view = f.createdViews[0]!;
+
+  view.webContents.emit('focus');
+  view.webContents.emit('before-input-event', {}, { type: 'keyDown', key: 'a' });
+  view.webContents.emit('before-input-event', {}, { type: 'keyUp', key: 'a' });
+  view.webContents.emit('input-event', {}, { type: 'mouseWheel' });
+  view.webContents.emit('input-event', {}, { type: 'mouseMove' });
+  assert.deepEqual(f.activities, [
+    { windowId: 'main', kind: 'focus' },
+    { windowId: 'main', kind: 'input' },
+    { windowId: 'main', kind: 'input' },
+  ]);
+
+  // Hidden browser view ignores focus/input for presence.
+  f.activities.length = 0;
+  f.host.place('main', 'b1', null);
+  view.webContents.emit('focus');
+  view.webContents.emit('before-input-event', {}, { type: 'keyDown', key: 'b' });
+  view.webContents.emit('input-event', {}, { type: 'mouseDown' });
+  assert.deepEqual(f.activities, []);
 });

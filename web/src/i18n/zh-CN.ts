@@ -894,6 +894,12 @@ export const zhCN: Messages = {
   'settings.notifications.mutedAgents': '静音的智能体',
   'settings.notifications.mutedAgents.desc': '这些智能体不播放提示音；它们的系统通知和图标角标按上面的设置显示。',
   'settings.notifications.mutedAgents.placeholder': '其他智能体',
+  'settings.notifications.mobileWhenDesktop': '在电脑前工作时的手机通知',
+  'settings.notifications.mobileWhenDesktop.desc':
+    '在电脑前活跃时暂缓发送到已配对手机的锁屏通知；锁屏或闲置后，仍未处理的阻塞与完成通知会自动补发到手机。',
+  'settings.notifications.mobileWhenDesktop.suppress_active': '电脑活跃时暂停（推荐）',
+  'settings.notifications.mobileWhenDesktop.suppress_open': '电脑端打开时禁用',
+  'settings.notifications.mobileWhenDesktop.always': '始终发送',
   'command.section.app': '应用',
   'command.section.workspace': '工作区',
   'command.section.tab': '标签页',

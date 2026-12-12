@@ -10,6 +10,7 @@ import { CloseCode, type Channel, type ChannelHandlers } from '#kernel/channel.t
 import type { Machine } from '#kernel/machines/machine.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import type { Client } from '#kernel/http/env.ts';
+import type { PresenceArbitrator } from '#kernel/devices/presence.ts';
 import { Backend } from './backend.ts';
 import { TermClient } from './client.ts';
 import type { HCSource } from './lifecycle.ts';
@@ -19,6 +20,7 @@ export interface SwitchboardDeps {
   machines: Machines;
   logger: Logger;
   audit: Audit;
+  presence?: Pick<PresenceArbitrator, 'touchImplicitDesktopInput'>;
   hc?: HCSource;
   embeddedHC?: (os: string, arch: string) => Promise<string | null>;
   paneEnv: (m: Machine, o?: { gpu?: string }) => Record<string, string> | undefined;

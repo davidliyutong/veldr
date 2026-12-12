@@ -262,7 +262,10 @@ describe("a session's presence (whether its client shows its app)", () => {
     const refused = await presence(r, deskSession.session, false);
     expect(refused.status).toBe(403);
     expect(((await refused.json()) as { error: string }).error).toBe('device_class_denied');
-    expect(r.server.foregroundDeviceIds().sort()).toEqual([phone.id, desk.id].sort());
+    // Only mobile devices count in foregroundDeviceIds(); paired desktop sessions stay online
+    // and report desktop presence via /ws into PresenceArbitrator instead.
+    expect(r.server.foregroundDeviceIds()).toEqual([phone.id]);
+    expect(r.server.onlineDeviceIds().sort()).toEqual([phone.id, desk.id].sort());
 
     // The phone locked before it could say so: the probes end its session.
     cut(locked.link);
@@ -272,7 +275,8 @@ describe("a session's presence (whether its client shows its app)", () => {
       [phone.id, true],
       [phone.id, false],
     ]);
-    expect(r.server.foregroundDeviceIds()).toEqual([desk.id]);
+    expect(r.server.foregroundDeviceIds()).toEqual([]);
+    expect(r.server.onlineDeviceIds()).toEqual([desk.id]);
   });
 });
 

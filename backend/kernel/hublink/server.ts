@@ -188,11 +188,15 @@ export class HublinkServer {
     return [...ids];
   }
 
-  /** The ids of the paired devices with an open session whose client shows
-   * its app (one that never said otherwise does). */
+  /** The ids of the paired mobile devices with an open session whose client
+   * shows its app (one that never said otherwise does). Paired desktop
+   * sessions are tracked by PresenceArbitrator instead and never count as
+   * foreground mobile devices. */
   foregroundDeviceIds(): string[] {
     const ids = new Set<string>();
-    for (const active of this.sessions) if (active.device && active.foreground) ids.add(active.device.id);
+    for (const active of this.sessions) {
+      if (active.device && active.device.deviceClass === 'mobile' && active.foreground) ids.add(active.device.id);
+    }
     return [...ids];
   }
 
@@ -239,9 +243,9 @@ export class HublinkServer {
     (this.devicesNotifyTimer as { unref?: () => void }).unref?.();
   }
 
-  /** Sets whether the client of active shows its app (Peer.presence). */
+  /** Sets whether the mobile client of active shows its app (Peer.presence). */
   private setForeground(active: ActiveSession, foreground: boolean): void {
-    if (active.closed || !active.device || active.foreground === foreground) return;
+    if (active.closed || !active.device || active.device.deviceClass !== 'mobile' || active.foreground === foreground) return;
     active.foreground = foreground;
     this.presenceChange(active.device.id);
   }
@@ -517,7 +521,7 @@ export class HublinkServer {
       activeRequests: 0,
       activeChannels: 0,
       activeForwards: 0,
-      foreground: true,
+      foreground: device?.deviceClass === 'mobile',
       closed: false,
     };
     activeRef = active;

@@ -926,6 +926,12 @@ export const en = {
   'settings.notifications.mutedAgents.desc':
     'Agents that never play a notification sound. Their system notifications and the badge count follow the settings above.',
   'settings.notifications.mutedAgents.placeholder': 'Another agent',
+  'settings.notifications.mobileWhenDesktop': 'Phone notifications while at desktop',
+  'settings.notifications.mobileWhenDesktop.desc':
+    'Hold lock-screen notifications to your paired phones while you are active at the desktop; unhandled alerts are delivered once you lock the screen or go idle.',
+  'settings.notifications.mobileWhenDesktop.suppress_active': 'Pause while active (recommended)',
+  'settings.notifications.mobileWhenDesktop.suppress_open': 'Disable while desktop is open',
+  'settings.notifications.mobileWhenDesktop.always': 'Always send',
   'command.section.app': 'Application',
   'command.section.workspace': 'Workspaces',
   'command.section.tab': 'Tabs',

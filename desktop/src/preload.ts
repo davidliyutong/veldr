@@ -133,6 +133,11 @@ const shared = {
     async isOverMain(screenX: number, screenY: number) {
       return await invokeValidated('windows.isOverMain', { x: screenX, y: screenY });
     },
+    onPresence(fn: (state: EndpointParams<'presence.state'>) => void) {
+      const off = listenEndpoint('presence.state', fn);
+      ipcRenderer.send(HOST_ENDPOINTS['presence.query'].channel);
+      return off;
+    },
   },
   browser: {
     onKeyUp: (fn: (key: 'Meta' | 'Alt') => void) => listenEndpoint('browser.keyUp', fn),

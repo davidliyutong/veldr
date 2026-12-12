@@ -10,6 +10,30 @@ import { openChannel } from './transport';
 
 export { emitReconnect, onReconnect };
 
+export type MobilePushPolicy = 'always' | 'suppress_when_desktop_active' | 'never_when_desktop_open';
+
+export interface PresenceReportUpdate {
+  readonly idleMs?: number;
+  readonly focused?: boolean;
+  readonly screenLocked?: boolean;
+  /** Send immediately without waiting for the 2s input throttle. */
+  readonly force?: boolean;
+}
+
+/** Maps the UI setting `notifications.mobileWhenDesktop` (or wire value) to the
+ * canonical hub presence policy string carried on `/ws` `active` heartbeats. */
+export function mobilePushPolicyOf(setting: unknown): MobilePushPolicy {
+  switch (setting) {
+    case 'always':
+      return 'always';
+    case 'suppress_open':
+    case 'never_when_desktop_open':
+      return 'never_when_desktop_open';
+    default:
+      return 'suppress_when_desktop_active';
+  }
+}
+
 type Listener = {
   onMachines(list: MachineState[]): void;
   onMachine(st: MachineState): void;
@@ -49,10 +73,13 @@ class Conn {
   private flushRaf?: number;
   private flushTimer?: ReturnType<typeof setTimeout>;
   private theme?: string;
-  // When the user last used the page (opening it counts) and when the hub
-  // was last told; the hub lets the most recently used page play sounds.
+  // When the user last used the page (opening it counts), focus/lock state,
+  // and mobile push suppression preference carried on /ws heartbeats.
   private lastInput = Date.now();
-  private lastActiveSent = 0;
+  private lastActiveSent = -Infinity;
+  private focused = typeof document === 'undefined' ? true : document.hasFocus();
+  private screenLocked = false;
+  private mobilePolicy: MobilePushPolicy = 'suppress_when_desktop_active';
   private connectedOnce = false;
   connected = false;
   /** How the event channel last closed (its close code) and when; the
@@ -94,7 +121,7 @@ class Conn {
       openedAt = performance.now();
       this.listener?.onConnection(true);
       if (isReconnect) emitReconnect();
-      this.rawSend({ t: 'active', idle: Date.now() - this.lastInput });
+      this.sendActive(Date.now());
       if (this.theme) this.rawSend({ t: 'theme', kind: this.theme });
       this.queuedLength = 0;
       for (const q of this.queue.splice(0)) ws.send(q);
@@ -231,13 +258,52 @@ class Conn {
     this.rawSend({ t: 'theme', kind });
   }
 
+  private sendActive(now: number) {
+    this.lastActiveSent = now;
+    const idle = Math.max(0, Math.round(now - this.lastInput));
+    this.rawSend({
+      t: 'active',
+      idle,
+      focused: this.screenLocked ? false : this.focused,
+      screenLocked: this.screenLocked,
+      mobilePolicy: this.mobilePolicy,
+    });
+  }
+
+  /** Updates the mobile push policy piggybacked on `/ws` presence heartbeats
+   * so both local and remote hubs honor the local UI setting immediately. */
+  setMobilePushPolicy(policy: MobilePushPolicy) {
+    if (policy === this.mobilePolicy) return;
+    this.mobilePolicy = policy;
+    this.sendActive(Date.now());
+  }
+
+  /** Reports desktop human-presence updates (input idle, focus, OS lock screen)
+   * over `/ws`, bypassing the 2s throttle on state transitions or forced flushes. */
+  reportPresence(update: PresenceReportUpdate) {
+    const now = Date.now();
+    const prevLocked = this.screenLocked;
+    const prevFocused = this.focused;
+    if (update.screenLocked !== undefined) {
+      this.screenLocked = update.screenLocked;
+      if (this.screenLocked) this.focused = false;
+    }
+    if (update.focused !== undefined && !this.screenLocked) {
+      this.focused = update.focused;
+    }
+    if (update.idleMs !== undefined && Number.isFinite(update.idleMs)) {
+      const clamped = Math.max(0, Math.round(update.idleMs));
+      this.lastInput = now - clamped;
+    }
+    const stateChanged = this.screenLocked !== prevLocked || this.focused !== prevFocused;
+    if (update.force || stateChanged || now - this.lastActiveSent >= 2000) {
+      this.sendActive(now);
+    }
+  }
+
   /** Records that the user is using the page (input or focus). */
   markActive() {
-    const now = Date.now();
-    this.lastInput = now;
-    if (now - this.lastActiveSent < 2000) return;
-    this.lastActiveSent = now;
-    this.rawSend({ t: 'active', idle: 0 });
+    this.reportPresence({ idleMs: 0, focused: true, screenLocked: false });
   }
 
   retry(machine: string) {

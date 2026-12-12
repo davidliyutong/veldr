@@ -125,6 +125,8 @@ export interface VscodeWebContentsLike extends LifecycleWebContentsLike {
     listener: (event: { preventDefault(): void }, url: string, inPlace: boolean, isMainFrame: boolean) => void,
   ): void;
   on(event: 'focus', listener: () => void): void;
+  on(event: 'before-input-event', listener: (event: { preventDefault(): void }, input: { type?: string }) => void): void;
+  on(event: 'input-event', listener: (event: unknown, inputEvent: { type?: string }) => void): void;
   on(event: 'media-started-playing', listener: () => void): void;
   on(event: 'media-paused', listener: () => void): void;
   on(event: 'devtools-opened', listener: () => void): void;
@@ -163,6 +165,8 @@ export interface VscodeHostDeps {
   getZoomFactor?: () => number;
   /** Optional diagnostic sink for VS Code renderer crashes and load failures. */
   onDiagnostic?: (entry: ShellDiagnosticInput) => void;
+  /** Optional human-presence sink notified on sub-view focus or input. */
+  onUserActivity?: (windowId: string, kind: 'focus' | 'input') => void;
   now?: () => number;
   setTimer?: TimerScheduler;
 }
@@ -534,10 +538,26 @@ export class VscodeHost {
 
     wc.on('focus', () => {
       if (!entry.visible) return;
+      this.deps.onUserActivity?.(entry.windowId, 'focus');
       const win = this.deps.getWindow(entry.windowId);
       if (win && !win.isDestroyed()) {
         const payload: VscodeViewFocus = { viewId: entry.viewId, machineId: entry.info.machineId };
         win.send(channels.vscodeViewFocus, payload);
+      }
+    });
+
+    wc.on('before-input-event', (_event, input) => {
+      if (!entry.visible) return;
+      if (input?.type === 'keyDown' || input?.type === 'rawKeyDown') {
+        this.deps.onUserActivity?.(entry.windowId, 'input');
+      }
+    });
+
+    wc.on('input-event', (_event, inputEvent) => {
+      if (!entry.visible) return;
+      const t = inputEvent?.type;
+      if (t === 'mouseDown' || t === 'mouseWheel' || t === 'gestureTap') {
+        this.deps.onUserActivity?.(entry.windowId, 'input');
       }
     });
 

@@ -427,12 +427,13 @@ export class TestPage {
   private paused = false;
   private toPage!: Channel;
 
-  /** Opens a page, of user when given (a paired session's). */
-  static async open(r: Rig, user?: string): Promise<TestPage> {
+  /** Opens a page, of user (or peer options) when given. */
+  static async open(r: Rig, who?: string | { user?: string; deviceClass?: DeviceClass; desktop?: boolean }): Promise<TestPage> {
     const p = new TestPage();
     const { a, b } = channelPair();
+    const peer = typeof who === 'string' ? { user: who } : (who ?? {});
     const res = await r.request('GET', '/api/p/chat/ws', {
-      user,
+      ...peer,
       upgrade: (open) => {
         p.toPage = b;
         const side: Channel = {
@@ -574,13 +575,14 @@ export interface Rig {
       origin?: string;
       user?: string;
       deviceClass?: DeviceClass;
+      desktop?: boolean;
       upgrade?: Parameters<Hub['fetch']>[1]['upgrade'];
     },
   ): Promise<Response>;
   /** Calls a route: its status and its answer. */
   call(method: string, path: string, body?: string): Promise<[number, Record<string, unknown>]>;
-  /** A page, of user when given. */
-  page(user?: string): Promise<TestPage>;
+  /** A page, of user (or peer options) when given. */
+  page(who?: string | { user?: string; deviceClass?: DeviceClass; desktop?: boolean }): Promise<TestPage>;
   /** Runs the watches until stop. */
   start(): void;
   /** Connects or disconnects a machine. */
@@ -648,7 +650,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
     if (r.origin) headers.set('Origin', r.origin);
     return hub.fetch(
       new Request(`https://${TEST_HOST}${path}`, { method, headers, body: r.body }),
-      testPeer({ user: r.user, deviceClass: r.deviceClass, upgrade: r.upgrade }),
+      testPeer({ user: r.user, deviceClass: r.deviceClass, desktop: r.desktop, upgrade: r.upgrade }),
     );
   };
   const r: Rig = {
@@ -668,8 +670,8 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
       const res = await request(method, path, { body });
       return [res.status, (await res.json()) as Record<string, unknown>];
     },
-    async page(user) {
-      const p = await TestPage.open(r, user);
+    async page(who) {
+      const p = await TestPage.open(r, who);
       pages.push(p);
       return p;
     },

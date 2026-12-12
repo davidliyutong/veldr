@@ -51,6 +51,7 @@ import {
 import { Caller } from '../access/caller.ts';
 import type { Access } from '../access/index.ts';
 import type { DevicePushTarget, PairedDevices } from './index.ts';
+import type { PresenceArbitrator } from './presence.ts';
 
 /** The most notifications waiting for the relay; beyond it the oldest is dropped. */
 export const MAX_PUSH_QUEUE = 64;
@@ -59,6 +60,11 @@ export const MAX_PUSH_QUEUE = 64;
 export const MAX_HELD_PER_DEVICE = 32;
 /** How long a notification held for a phone in use may still be told. */
 export const HELD_TTL_MS = 10 * 60_000;
+/** Safety upper bound on how long a notification held while the user is active
+ * at the desktop stays queued before eviction (24 hours; no 10-minute TTL). */
+export const DESKTOP_HELD_MAX_AGE_MS = 24 * 60 * 60_000;
+/** Upper bound on desktop-held notifications per device (deduplicated by target key). */
+export const MAX_DESKTOP_HELD_PER_DEVICE = 256;
 /** The most chats whose sequence and seen numbers are followed, and sessions
  * whose latest status is. */
 const MAX_CHATS = 4096;
@@ -88,6 +94,9 @@ export interface HubPushNotifierOptions {
   readonly fetchImpl?: FetchLike;
   readonly now?: () => number;
   readonly timeoutMs?: number;
+  /** Optional multi-device presence arbitrator coordinating mobile foreground
+   * and desktop activity suppression / deferred delivery. */
+  readonly presence?: PresenceArbitrator;
   /** The hub's key of the notifications' event ids (shared/push/dedup.ts
    * eventIdKeyOf), so that the Cloud learns nothing from them. */
   readonly eventIdKey?: Uint8Array;
@@ -113,8 +122,10 @@ interface Pending {
   readonly decision: PushDecision & { notify: true };
   /** How far its chat was seen when the transition was told (a chat's). */
   readonly seen?: number;
-  /** Held for this phone, which was in use: told to it alone. */
+  /** Held for this phone, which was in use or suppressed while desktop was active: told to it alone. */
   readonly device?: string;
+  /** Which hold queue this re-queued item came from ('mobile' has 10m TTL; 'desktop' has 24h cap). */
+  readonly holdKind?: 'mobile' | 'desktop';
   /** When it was first held. */
   readonly heldAt?: number;
 }
@@ -146,12 +157,18 @@ export class HubPushNotifier {
   private readonly queue: Pending[] = [];
   /** What is held for each phone in use, by session (target key), oldest first. */
   private readonly held = new Map<string, Map<string, Pending>>();
+  /** What is held for each phone while its user is active at the desktop,
+   * keyed by deviceId -> targetKey (deduplicated per topic, no 10-minute TTL). */
+  private readonly desktopHeld = new Map<string, Map<string, Pending>>();
   private draining: Promise<void> | null = null;
   private dropped = 0;
   private closed = false;
   private readonly layouts: LayoutCache | null;
   private readonly stopLayouts: () => void;
   private readonly stopPresence: () => void;
+  private readonly stopDesktopInactive: () => void;
+  private readonly stopMobilePresence: () => void;
+  private readonly stopRevoke: () => void;
 
   constructor(o: HubPushNotifierOptions) {
     this.o = o;
@@ -169,6 +186,12 @@ export class HubPushNotifier {
       : null;
     this.stopLayouts = src?.onChange((m) => this.layouts?.invalidate(m)) ?? (() => {});
     this.stopPresence = o.onPresence?.((id) => this.presence(id)) ?? (() => {});
+    this.stopDesktopInactive = o.presence?.onDesktopInactive((user) => this.desktopInactive(user)) ?? (() => {});
+    this.stopMobilePresence = o.presence?.onMobilePresence((id) => this.presence(id)) ?? (() => {});
+    this.stopRevoke = o.devices.onRevoke((dev) => {
+      this.held.delete(dev.id);
+      this.desktopHeld.delete(dev.id);
+    });
   }
 
   private now(): number {
@@ -195,9 +218,34 @@ export class HubPushNotifier {
     if (this.closed) return;
     const held = this.held.get(deviceId);
     if (!held) return;
-    if (this.o.inUse().includes(deviceId)) return;
+    const inUse = this.o.presence
+      ? this.o.presence.isMobileForeground(deviceId) || this.o.inUse().includes(deviceId)
+      : this.o.inUse().includes(deviceId);
+    if (inUse) return;
     this.held.delete(deviceId);
     this.enqueue([...held.values()].filter((p) => this.holds(p)));
+  }
+
+  /** A user's desktop became inactive (screen lock, lease expiry, disconnect,
+   * or policy switched away from desktop suppression): re-validates every
+   * notification held in desktopHeld for that user's phones and flushes those
+   * that remain unhandled. */
+  desktopInactive(user: string): void {
+    if (this.closed) return;
+    const items: Pending[] = [];
+    for (const [deviceId, held] of [...this.desktopHeld]) {
+      const dev = this.o.devices.get(deviceId);
+      if (!dev) {
+        this.desktopHeld.delete(deviceId);
+        continue;
+      }
+      if (dev.user !== user) continue;
+      this.desktopHeld.delete(deviceId);
+      for (const p of held.values()) {
+        if (this.holds(p)) items.push(p);
+      }
+    }
+    this.enqueue(items);
   }
 
   /** The states the hub tells of machine m's chats (the chat feature's
@@ -232,8 +280,12 @@ export class HubPushNotifier {
     this.closed = true;
     this.queue.length = 0;
     this.held.clear();
+    this.desktopHeld.clear();
     this.stopLayouts();
     this.stopPresence();
+    this.stopDesktopInactive();
+    this.stopMobilePresence();
+    this.stopRevoke();
     this.ac.abort();
   }
 
@@ -258,29 +310,53 @@ export class HubPushNotifier {
    * back in use replaces nothing held since. */
   private hold(device: string, p: Pending): void {
     const now = this.now();
-    if (p.heldAt !== undefined && now - p.heldAt >= HELD_TTL_MS) return;
+    const mobileHeldAt = p.holdKind === 'mobile' ? p.heldAt : undefined;
+    if (mobileHeldAt !== undefined && now - mobileHeldAt >= HELD_TTL_MS) return;
     let held = this.held.get(device);
     if (!held) this.held.set(device, (held = new Map()));
     for (const [k, h] of held) if (h.heldAt !== undefined && now - h.heldAt >= HELD_TTL_MS) held.delete(k);
     const key = p.decision.targetKey;
     if (p.device !== undefined && held.has(key)) return;
     held.delete(key);
-    held.set(key, { ...p, device, heldAt: p.heldAt ?? now });
+    held.set(key, { ...p, device, holdKind: 'mobile', heldAt: mobileHeldAt ?? now });
     trim(held, MAX_HELD_PER_DEVICE);
   }
 
-  /** Whether a held notification is still as it told: not older than
-   * HELD_TTL_MS, its session's latest status the one it tells (a block not
-   * answered, a done turn not seen: a seen one is idle), and a waiting chat
-   * not seen further since (a done one: targets). */
+  /** Holds p while the user is active at the desktop, keyed by (device, targetKey)
+   * with latest-wins deduplication and a 24h safety cap (no 10-minute TTL). */
+  private holdDesktop(device: string, p: Pending): void {
+    const now = this.now();
+    const desktopHeldAt = p.holdKind === 'desktop' ? p.heldAt : undefined;
+    if (desktopHeldAt !== undefined && now - desktopHeldAt >= DESKTOP_HELD_MAX_AGE_MS) return;
+    let held = this.desktopHeld.get(device);
+    if (!held) this.desktopHeld.set(device, (held = new Map()));
+    for (const [k, h] of held) if (h.heldAt !== undefined && now - h.heldAt >= DESKTOP_HELD_MAX_AGE_MS) held.delete(k);
+    const key = p.decision.targetKey;
+    if (p.device !== undefined && held.has(key)) return;
+    held.delete(key);
+    held.set(key, { ...p, device, holdKind: 'desktop', heldAt: desktopHeldAt ?? now });
+    trim(held, MAX_DESKTOP_HELD_PER_DEVICE);
+  }
+
+  /** Whether a held notification is still as it told: within its queue's age
+   * cap (10m for mobile foreground, 24h for desktop active), its session's
+   * latest status the one it tells (a block not answered, a done turn not
+   * seen: a seen one is idle), and a chat not seen further since. */
   private holds(p: Pending): boolean {
-    if (p.heldAt !== undefined && this.now() - p.heldAt >= HELD_TTL_MS) return false;
+    const maxAge = p.holdKind === 'desktop' ? DESKTOP_HELD_MAX_AGE_MS : HELD_TTL_MS;
+    if (p.heldAt !== undefined && this.now() - p.heldAt >= maxAge) return false;
     const key = p.decision.targetKey;
     const status = this.statuses.get(key);
     if (status !== undefined && status !== p.event.status) return false;
-    if (p.event.source === 'chat' && p.event.status !== 'done' && p.seen !== undefined) {
+    if (p.event.source === 'chat') {
       const mark = this.chats.get(key);
-      if (mark && mark.seen > p.seen) return false;
+      if (mark) {
+        if (p.event.status === 'done' && p.event.seq !== undefined && mark.seen >= p.event.seq) return false;
+        if (p.event.status !== 'done') {
+          if (p.seen !== undefined && mark.seen > p.seen) return false;
+          if (p.seen === undefined && p.event.seq !== undefined && p.event.seq > 0 && mark.seen >= p.event.seq) return false;
+        }
+      }
     }
     return true;
   }
@@ -341,10 +417,29 @@ export class HubPushNotifier {
     // the turn was seen).
     const targets = this.targets(p);
     if (targets.length === 0 || this.closed) return;
-    // A phone in use tells of it itself: held for it until it is not.
+    // Arbitrate each target phone: deliver now, hold for mobile foreground,
+    // hold while user is active at desktop, or drop while desktop is open.
     const inUse = new Set(this.o.inUse());
-    const now = targets.filter((t) => !inUse.has(t.device.id));
-    if (this.o.onPresence) for (const t of targets) if (inUse.has(t.device.id)) this.hold(t.device.id, p);
+    const now: DevicePushTarget[] = [];
+    if (this.o.presence) {
+      for (const t of targets) {
+        let decision = this.o.presence.decideMobilePush(t.device);
+        if (decision === 'deliver_now' && inUse.has(t.device.id)) decision = 'hold_mobile_foreground';
+        if (decision === 'deliver_now') {
+          now.push(t);
+        } else if (decision === 'hold_mobile_foreground') {
+          this.hold(t.device.id, p);
+        } else if (decision === 'hold_desktop_active') {
+          this.holdDesktop(t.device.id, p);
+        }
+        // 'drop_desktop_open': intentionally dropped without holding or delivering.
+      }
+    } else {
+      for (const t of targets) {
+        if (!inUse.has(t.device.id)) now.push(t);
+        else if (this.o.onPresence) this.hold(t.device.id, p);
+      }
+    }
     if (now.length === 0) return;
     const res = await this.dispatcher.deliver(
       p.decision,
@@ -391,7 +486,7 @@ export class HubPushNotifier {
       const mark = this.chats.get(this.dispatcher.deduplicator.targetKeyFor(event));
       if (mark && mark.seen >= event.seq) return [];
     }
-    const inUse = this.o.onPresence ? null : new Set(this.o.inUse());
+    const inUse = this.o.onPresence || this.o.presence ? null : new Set(this.o.inUse());
     const [operation, plugin] = event.source === 'chat' ? (['chat', 'chat'] as const) : (['terminal', undefined] as const);
     return this.o.devices.pushTargets().filter((t) => {
       if (p.device !== undefined && t.device.id !== p.device) return false;

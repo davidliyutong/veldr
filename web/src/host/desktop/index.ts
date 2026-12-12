@@ -87,6 +87,9 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       get canSampleMetrics() {
         return typeof shell.metrics === 'function';
       },
+      get canTrackPresence() {
+        return typeof shell.windows?.onPresence === 'function';
+      },
       get titlebar() {
         return shell.titlebar;
       },
@@ -101,6 +104,9 @@ export function createDesktopHost(shell: Partial<DesktopShell> = {}): HostPorts 
       },
       metrics() {
         return typeof shell.metrics === 'function' ? shell.metrics() : Promise.resolve(undefined);
+      },
+      onPresence(fn) {
+        return typeof shell.windows?.onPresence === 'function' ? shell.windows.onPresence(fn) : noop;
       },
     },
 

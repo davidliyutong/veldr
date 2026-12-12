@@ -5,6 +5,7 @@ import registry from '../../../spec/generated/registry.json';
 import tokens from '../../../spec/tokens.json';
 import {
   isWebAppIcon,
+  type DesktopPresenceState,
   type HubPairProgress,
   type ReparentTarget,
   type ShellDiagnosticEntry,
@@ -24,6 +25,7 @@ import type { ResolvedIpcSender } from '../ipcContract';
 import { DEFAULT_MATERIAL } from '../material';
 import type { Binding } from '../menu';
 import type { createNotifications } from '../notifications';
+import type { DesktopPresenceMonitor } from '../presence';
 import { APP_ORIGIN, remoteHubOrigin, remoteHubPartition } from '../origin';
 import { keyPlatform, type Platform } from '../platform';
 import { APP_PARTITION, type BrowserUserAgents } from '../policy';
@@ -84,6 +86,7 @@ export interface MainState {
   remoteHubs?: RemoteHubManager;
   remoteForwards?: RemoteForwardsManager;
   remoteVault?: RemoteVaultRouter;
+  presence?: DesktopPresenceMonitor;
   verify?: Verifier;
   /** Where the app's windows saved their downloads (downloads.ts). */
   downloads?: DownloadRecords;
@@ -274,5 +277,14 @@ export function broadcastDiagnostic(state: MainState, entry: ShellDiagnosticEntr
   const wins = [state.mainWindow, ...[...state.detachedWindows.values()].map((e) => e.win)];
   for (const win of wins) {
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channels.diagnosticsEntry, entry);
+  }
+}
+
+/** Pushes desktop human-presence updates (focus, sub-view activity, OS lock/idle)
+ * to every live app window so each window relays them over its hub `/ws`. */
+export function broadcastPresence(state: MainState, snap: DesktopPresenceState): void {
+  const wins = [state.mainWindow, ...[...state.detachedWindows.values()].map((e) => e.win)];
+  for (const win of wins) {
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channels.presenceState, snap);
   }
 }

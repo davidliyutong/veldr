@@ -18,23 +18,39 @@ test('the bindings of the platform, well-formed ones only', () => {
   for (const bad of [null, {}, { effective: {} }, { effective: { mac: 'x' } }]) assert.equal(bindingsOf(bad, 'mac'), undefined);
 });
 
-test('the theme, language, zoom, UI font size and material settings, defaults for anything else', () => {
-  const values = (theme: unknown, language: unknown, zoom?: unknown, uiFontSize?: unknown, material?: unknown) => ({
+test('the theme, language, zoom, UI font size, material and mobile push settings, defaults for anything else', () => {
+  const values = (
+    theme: unknown,
+    language: unknown,
+    zoom?: unknown,
+    uiFontSize?: unknown,
+    material?: unknown,
+    mobileWhenDesktop?: unknown,
+  ) => ({
     values: {
       'appearance.theme': { value: theme },
       'appearance.language': { value: language },
       'window.zoom': { value: zoom },
       'appearance.uiFontSize': { value: uiFontSize },
       'window.material': { value: material },
+      'notifications.mobileWhenDesktop': { value: mobileWhenDesktop },
     },
   });
-  const defaults = { theme: 'system', language: 'auto', zoom: 1, uiFontSize: 13, material: 'opaque' };
-  assert.deepEqual(settingsOf(values('dark', 'zh-CN', 125, 15, 'glass')), {
+  const defaults = {
+    theme: 'system',
+    language: 'auto',
+    zoom: 1,
+    uiFontSize: 13,
+    material: 'opaque',
+    mobileWhenDesktop: 'suppress_active',
+  };
+  assert.deepEqual(settingsOf(values('dark', 'zh-CN', 125, 15, 'glass', 'suppress_open')), {
     theme: 'dark',
     language: 'zh-CN',
     zoom: 1.25,
     uiFontSize: 15,
     material: 'glass',
+    mobileWhenDesktop: 'suppress_open',
   });
   assert.deepEqual(settingsOf(values('light', 'auto')), { ...defaults, theme: 'light' });
   for (const theme of ['Dark', 'auto', 1, null, { toString: () => 'dark' }]) assert.deepEqual(settingsOf(values(theme, 3)), defaults);
@@ -46,6 +62,9 @@ test('the theme, language, zoom, UI font size and material settings, defaults fo
   // A material is an id; anything else is the opaque one.
   for (const m of [1, null, '', 'glass;', 'x'.repeat(33)])
     assert.equal(settingsOf(values('dark', 'en', 100, 13, m))?.material, 'opaque', String(m));
+  for (const policy of [1, null, '', 'invalid'])
+    assert.equal(settingsOf(values('dark', 'en', 100, 13, 'opaque', policy))?.mobileWhenDesktop, 'suppress_active', String(policy));
+  assert.equal(settingsOf(values('dark', 'en', 100, 13, 'opaque', 'always'))?.mobileWhenDesktop, 'always');
   assert.deepEqual(settingsOf({ values: {} }), defaults);
   assert.equal(settingsOf(null), undefined);
 
@@ -71,6 +90,7 @@ test('the theme, language, zoom, UI font size and material settings, defaults fo
     'window.zoom',
     'appearance.uiFontSize',
     'window.material',
+    'notifications.mobileWhenDesktop',
   ]);
 });
 
@@ -122,7 +142,9 @@ test('reads local UI-side settings and keybindings once /api/ui/ws is open, then
   sockets[0].on.open();
   await settle();
   assert.deepEqual(fetched.sort(), ['/api/keybindings', '/api/ui/settings']);
-  assert.deepEqual(got.settings, [{ theme: 'dark', language: 'auto', zoom: 1, uiFontSize: 13, material: 'opaque' }]);
+  assert.deepEqual(got.settings, [
+    { theme: 'dark', language: 'auto', zoom: 1, uiFontSize: 13, material: 'opaque', mobileWhenDesktop: 'suppress_active' },
+  ]);
   assert.deepEqual(got.bindings, [[{ key: 'cmd+t', command: 'tab.new', when: 'terminal' }]]);
   assert.equal(got.webApps, 1);
 
@@ -136,7 +158,14 @@ test('reads local UI-side settings and keybindings once /api/ui/ws is open, then
   sockets[0].on.message('not json');
   sockets[0].on.message(new Uint8Array([1]));
   assert.deepEqual(got.bindings.at(-1), [{ key: 'cmd+shift+t', command: 'tab.new', when: 'terminal' }]);
-  assert.deepEqual(got.settings.at(-1), { theme: 'system', language: 'zh-CN', zoom: 0.9, uiFontSize: 13, material: 'opaque' });
+  assert.deepEqual(got.settings.at(-1), {
+    theme: 'system',
+    language: 'zh-CN',
+    zoom: 0.9,
+    uiFontSize: 13,
+    material: 'opaque',
+    mobileWhenDesktop: 'suppress_active',
+  });
   assert.equal(got.settings.length, 2);
   assert.equal(got.bindings.length, 2);
   assert.equal(got.webApps, 2);

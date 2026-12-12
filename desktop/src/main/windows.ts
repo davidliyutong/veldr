@@ -130,6 +130,7 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     state.folders.takenBy(undefined);
     state.notifications.takenBy(undefined);
     state.notifications.setBadgeCount(0);
+    state.presence?.removeWindow(MAIN_WINDOW_ID);
     state.remoteHubs?.detachWindow(MAIN_WINDOW_ID);
 
     state.mainHubId = targetHubId;
@@ -222,8 +223,14 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     const onTheme = () => win.setBackgroundColor(windowBackground(state));
     nativeTheme.on('updated', onTheme);
     const syncMenu = () => syncMenuEnabled(state);
-    win.on('focus', syncMenu);
-    win.on('blur', syncMenu);
+    win.on('focus', () => {
+      syncMenu();
+      if (state.mainWindow === win) state.presence?.setWindowFocused(MAIN_WINDOW_ID, true);
+    });
+    win.on('blur', () => {
+      syncMenu();
+      if (state.mainWindow === win) state.presence?.setWindowFocused(MAIN_WINDOW_ID, false);
+    });
     // Folders opened from now on wait for the next page, which asks for them;
     // this runs before that page can.
     win.webContents.on('render-process-gone', (_ev, details) => {
@@ -314,6 +321,7 @@ export function createWindowController(state: MainState, onFail: (error: unknown
       if (isCurrentMain) {
         state.browserHost?.destroyWindow(MAIN_WINDOW_ID);
         state.vscodeHost?.destroyWindow(MAIN_WINDOW_ID);
+        state.presence?.removeWindow(MAIN_WINDOW_ID);
         state.remoteHubs?.detachWindow(MAIN_WINDOW_ID);
       }
       g.reset();
@@ -433,8 +441,15 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     };
     nativeTheme.on('updated', onTheme);
     const syncMenu = () => syncMenuEnabled(state);
-    win.on('focus', syncMenu);
-    win.on('blur', syncMenu);
+    const detWinId = detachedWindowId(key);
+    win.on('focus', () => {
+      syncMenu();
+      state.presence?.setWindowFocused(detWinId, true);
+    });
+    win.on('blur', () => {
+      syncMenu();
+      state.presence?.setWindowFocused(detWinId, false);
+    });
     win.webContents.on('did-navigate', () => g.reset());
     win.webContents.on('did-finish-load', () => applyZoom(state));
     win.on('close', (event) => {
@@ -475,6 +490,7 @@ export function createWindowController(state: MainState, onFail: (error: unknown
       const winId = detachedWindowId(key);
       state.browserHost?.destroyWindow(winId);
       state.vscodeHost?.destroyWindow(winId);
+      state.presence?.removeWindow(winId);
       state.remoteHubs?.detachWindow(winId);
       clearTimeout(entry.dockTimer);
       g.reset();

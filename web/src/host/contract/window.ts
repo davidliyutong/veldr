@@ -68,6 +68,16 @@ export type CloseAnswer = 'asking' | 'close' | 'stay';
  * the app quits, or a hub switch replaces the window (the desktop shell). */
 export type CloseReason = 'close' | 'quit' | 'switch';
 
+/** OS/shell desktop presence snapshot pushed by the desktop main process. */
+export interface DesktopPresenceState {
+  /** Milliseconds since the last human input across app windows, child views, or OS. */
+  readonly idleMs: number;
+  /** Whether any tracked app window or child WebContentsView currently has focus. */
+  readonly focused: boolean;
+  /** Whether the OS screen is locked or the system is suspending. */
+  readonly screenLocked: boolean;
+}
+
 /** Static integrated window title bar metadata (macOS). */
 export interface DesktopTitlebarMeta {
   /** Which platform's integrated chrome the window uses. */
@@ -297,6 +307,24 @@ const screenPointSchema: Schema<ScreenPoint> = {
   },
 };
 
+const MAX_PRESENCE_IDLE_MS = 30 * 24 * 3600_000;
+
+const desktopPresenceStateSchema: Schema<DesktopPresenceState> = {
+  description: 'desktop presence snapshot',
+  limits: { maxIdleMs: MAX_PRESENCE_IDLE_MS },
+  decode(raw) {
+    if (!hasExactKeys(raw, ['idleMs', 'focused', 'screenLocked'])) return fail('expected {idleMs, focused, screenLocked}');
+    const { idleMs, focused, screenLocked } = raw;
+    if (typeof idleMs !== 'number' || !Number.isFinite(idleMs) || idleMs < 0 || idleMs > MAX_PRESENCE_IDLE_MS) {
+      return fail('invalid idleMs');
+    }
+    if (typeof focused !== 'boolean' || typeof screenLocked !== 'boolean') {
+      return fail('invalid presence booleans');
+    }
+    return ok({ idleMs: Math.trunc(idleMs), focused, screenLocked });
+  },
+};
+
 // ---- Endpoints ----
 
 export const WINDOW_ENDPOINTS = {
@@ -433,5 +461,23 @@ export const WINDOW_ENDPOINTS = {
     params: screenPointSchema,
     result: booleanSchema,
     fallback: false,
+  },
+
+  // Desktop human presence (window focus, sub-view input, OS lock/idle)
+  'presence.state': {
+    name: 'presence.state',
+    channel: 'desktop:presence-state',
+    kind: 'event',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: desktopPresenceStateSchema,
+  },
+  'presence.query': {
+    name: 'presence.query',
+    channel: 'desktop:presence-query',
+    kind: 'send',
+    windows: ALL_WINDOWS,
+    modes: ALL_MODES,
+    params: voidSchema,
   },
 } as const satisfies Record<string, EndpointSpec<unknown, unknown>>;
