@@ -7,21 +7,25 @@
 // it as a request would (docs/features/08-web-access-and-security.md): each
 // sender asks the page's caller.
 import type { Logger } from '#shared/lib/log.ts';
-import type { Access, AccessChangeEvent, Level } from './access/index.ts';
+import type { Access, AccessChangeEvent, DeviceClass, Level } from './access/index.ts';
 import type { Caller } from './access/caller.ts';
 import type { Audit, Who } from './audit.ts';
 import { CloseCode, parseJSON, type Channel, type ChannelHandlers } from './channel.ts';
+import { normalizeMobilePushPolicy, PresenceArbitrator, type MobilePushPolicy } from './devices/presence.ts';
 import type { Client } from './http/env.ts';
 
 /** A message from a page: its type and what else it carries. */
 export type Inbound = { t: string } & Record<string, unknown>;
 
 export interface Page {
+  readonly id: string;
   readonly client: Client;
   /** The user's level (access/): below operate a page only watches: no
    * reconnects, no theme changes. */
   readonly level: Level;
   readonly who: Who;
+  readonly deviceClass?: DeviceClass;
+  readonly deviceId?: string;
   /** Its level on each machine now, as a request to the machine's routes
    * gets it (access/caller.ts): what a message naming a machine may do.
    * Without it, no such message is served. */
@@ -35,6 +39,8 @@ export interface PageInfo {
   client: Client;
   level: Level;
   who: Who;
+  deviceClass?: DeviceClass;
+  deviceId?: string;
   caller?: Caller;
 }
 
@@ -48,14 +54,25 @@ export interface PagesOptions {
   /** Bounds the idle time a page reports. */
   maxIdleMs?: number;
   /** Whether to handle client "active" reports (true on /ws for
-   * notification sound selection; false on /api/ui/ws). */
+   * notification sound selection and desktop presence; false on /api/ui/ws). */
   trackActive?: boolean;
+  /** Shared presence arbitrator; created internally when omitted and trackActive is true. */
+  presence?: PresenceArbitrator;
+}
+
+export interface ActiveReportOptions {
+  readonly focused?: boolean;
+  readonly screenLocked?: boolean;
+  readonly mobilePolicy?: MobilePushPolicy;
 }
 
 class PageImpl implements Page {
+  readonly id: string;
   readonly client: Client;
   private _level: Level;
   readonly who: Who;
+  readonly deviceClass?: DeviceClass;
+  readonly deviceId?: string;
   readonly caller?: Caller;
   /** When the user last used this page (ms); 0 before it reported. */
   active = 0;
@@ -64,11 +81,14 @@ class PageImpl implements Page {
   private readonly pages: Pages;
   private closed = false;
 
-  constructor(ch: Channel, info: PageInfo, pages: Pages) {
+  constructor(id: string, ch: Channel, info: PageInfo, pages: Pages) {
+    this.id = id;
     this.ch = ch;
     this.client = info.client;
     this._level = info.level;
     this.who = info.who;
+    this.deviceClass = info.deviceClass;
+    this.deviceId = info.deviceId;
     this.caller = info.caller;
     this.pages = pages;
   }
@@ -106,15 +126,33 @@ export class Pages {
   readonly options: PagesOptions;
   readonly maxBuffered: number;
   private readonly pages = new Set<PageImpl>();
+  private readonly pagesById = new Map<string, PageImpl>();
   private readonly handlers = new Map<string, (p: Page, m: Inbound) => void>();
   private readonly openers: Array<(p: Page) => (() => void) | void> = [];
+  private readonly presence?: PresenceArbitrator;
+  private nextId = 0;
   private seq = 0;
 
   constructor(o: PagesOptions) {
     this.options = o;
     this.maxBuffered = o.maxBuffered ?? 8 << 20;
+    if (o.trackActive !== false) {
+      this.presence = o.presence ?? new PresenceArbitrator({ ...(o.maxIdleMs !== undefined ? { maxIdleMs: o.maxIdleMs } : {}) });
+    }
     this.on('ping', (p, m) => p.send({ t: 'pong', rid: m.rid }));
-    if (o.trackActive !== false) this.on('active', (p, m) => this.markActive(p, typeof m.idle === 'number' ? m.idle : 0));
+    if (o.trackActive !== false) {
+      this.on('active', (p, m) => {
+        const idle = typeof m.idle === 'number' && Number.isFinite(m.idle) ? m.idle : 0;
+        const focused = typeof m.focused === 'boolean' ? m.focused : true;
+        const screenLocked = m.screenLocked === true;
+        const mobilePolicy = normalizeMobilePushPolicy(m.mobilePolicy);
+        this.markActive(p, idle, {
+          focused,
+          screenLocked,
+          ...(mobilePolicy !== undefined ? { mobilePolicy } : {}),
+        });
+      });
+    }
   }
 
   /** Inbound message types currently registered via on(), sorted. */
@@ -137,9 +175,20 @@ export class Pages {
 
   /** Adopts a /ws channel. */
   connect(ch: Channel, info: PageInfo): ChannelHandlers {
-    const p = new PageImpl(ch, info, this);
+    const id = `page-${++this.nextId}`;
+    const p = new PageImpl(id, ch, info, this);
     this.options.audit.log(p.who, 'ws.connect');
     this.pages.add(p);
+    this.pagesById.set(id, p);
+    if (p.deviceClass !== 'mobile') {
+      this.presence?.registerDesktopSession(id, {
+        client: p.client,
+        user: p.who.user,
+        deviceClass: p.deviceClass,
+        deviceId: p.deviceId,
+        isPage: true,
+      });
+    }
     const cleanups: Array<() => void> = [];
     for (const open of this.openers) {
       const c = open(p);
@@ -158,6 +207,8 @@ export class Pages {
       },
       close: () => {
         this.pages.delete(p);
+        this.pagesById.delete(id);
+        this.presence?.removeDesktopSession(id);
         for (const c of cleanups) c();
         this.options.audit.log(p.who, 'ws.disconnect');
       },
@@ -193,16 +244,34 @@ export class Pages {
 
   /** Records that the user used page p idleMs ago. Pages report durations
    * rather than times, so their clocks do not matter. */
-  markActive(p: Page, idleMs: number): void {
+  markActive(p: Page, idleMs: number, opts?: ActiveReportOptions): void {
     const idle = Math.min(Math.max(idleMs, 0), this.options.maxIdleMs ?? 30 * 24 * 3600_000);
     const page = p as PageImpl;
     page.active = Date.now() - idle;
     page.activeSeq = ++this.seq;
+    if (page.deviceClass !== 'mobile') {
+      this.presence?.reportDesktop({
+        sessionId: page.id,
+        client: page.client,
+        user: page.who.user,
+        deviceClass: page.deviceClass,
+        deviceId: page.deviceId,
+        idleMs: idle,
+        focused: opts?.focused ?? true,
+        ...(opts?.screenLocked !== undefined ? { screenLocked: opts.screenLocked } : {}),
+        ...(opts?.mobilePolicy !== undefined ? { mobilePolicy: opts.mobilePolicy } : {}),
+      });
+    }
   }
 
   /** The page that plays notification sounds: the one used most recently,
-   * so that several open pages do not all sound. */
+   * delegated to PresenceArbitrator so notification sound and mobile push
+   * suppression share one source of truth. */
   soundPage(): Page | undefined {
+    if (this.presence) {
+      const id = this.presence.activeSoundPageId();
+      if (id !== undefined) return this.pagesById.get(id);
+    }
     let best: PageImpl | undefined;
     for (const p of this.pages) if (!best || p.active > best.active || (p.active === best.active && p.activeSeq > best.activeSeq)) best = p;
     return best;

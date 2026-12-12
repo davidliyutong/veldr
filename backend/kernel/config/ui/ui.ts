@@ -265,5 +265,14 @@ export const UI = defineModule({
     'notifications.system': bool({ owner: 'ui', default: true, section: 'notifications', order: 20 }),
     'notifications.badge': bool({ owner: 'ui', default: true, section: 'notifications', order: 30 }),
     'notifications.mutedAgents': stringList({ owner: 'ui', default: ['droid'], options: AGENTS, section: 'notifications', order: 40 }),
+    // Whether paired phones receive lock-screen push notifications while the
+    // desktop app is in use (carried on /ws presence heartbeats so remote hubs
+    // honor the local UI preference too).
+    'notifications.mobileWhenDesktop': enumOf(['suppress_active', 'suppress_open', 'always'], {
+      owner: 'ui',
+      default: 'suppress_active',
+      section: 'notifications',
+      order: 50,
+    }),
   },
 });

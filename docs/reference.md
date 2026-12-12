@@ -79,6 +79,7 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `notifications.system` | `true`, `false` | `true` | – | – | `ui` |
 | `notifications.badge` | `true`, `false` | `true` | – | – | `ui` |
 | `notifications.mutedAgents` | list of strings | `["droid"]` | – | – | `ui` |
+| `notifications.mobileWhenDesktop` | `suppress_active`, `suppress_open`, `always` | `"suppress_active"` | – | – | `ui` |
 | `terminal.fontFamily` | string | `""` | – | – | `ui` |
 | `terminal.cjkFontFamily` | string | `""` | – | – | `ui` |
 | `terminal.fontSize` | number, 6–40 | `13` | – | – | `ui` |

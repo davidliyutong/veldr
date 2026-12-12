@@ -1138,3 +1138,45 @@ test('a node of an earlier release, which cannot stage vault env, starts the ter
   expect(auditRec).toMatchObject({ vault_unsupported: ['VAULT_SECRET'], env: ['DISPLAY', 'SSH_CLIENT', 'SSH_CONNECTION'] });
   expect(auditRec?.vault_env).toBeUndefined();
 });
+
+test('non-mobile terminal data input (excluding automatic input) renews implicit desktop presence', async () => {
+  const r = await start({ grants: [{ subject: 'owner', tag: '*', level: 'operate' }] });
+  const core = r.sim.core!;
+  const ownerPhone = {
+    id: 'p1',
+    pubkey: 'a'.repeat(64),
+    name: 'iPhone',
+    user: 'owner',
+    deviceClass: 'mobile' as const,
+    createdAt: 0,
+    lastSeen: 0,
+  };
+  const desk = await r.client({ desktop: true });
+  await desk.ready();
+  desk.send({ t: 'attach', rid: 1, m: 'x', terminal: 't1', cols: 80, rows: 24 });
+  const deskAt = await desk.until('attached');
+  const deskSid = deskAt.s as number;
+  await desk.next(); // initial paint
+
+  // Automatic terminal replies (DA/OSC) do NOT renew human desktop presence.
+  expect(r.tc.hub.presence.decideMobilePush(ownerPhone)).toBe('deliver_now');
+  desk.bin(deskSid, FrameKind.Automatic, '\x1b[?1;2c');
+  await core.waitFor('6:\x1b[?1;2c');
+  expect(r.tc.hub.presence.decideMobilePush(ownerPhone)).toBe('deliver_now');
+
+  // Mobile client typing does NOT count as desktop presence.
+  const phone = await r.client({ user: 'owner', deviceClass: 'mobile' });
+  await phone.ready();
+  phone.send({ t: 'attach', rid: 2, m: 'x', terminal: 't1', cols: 0, rows: 0 });
+  const phoneAt = await phone.until('attached');
+  const phoneSid = phoneAt.s as number;
+  await phone.next(); // initial paint
+  phone.bin(phoneSid, FrameKind.Data, 'hi');
+  await phone.until('bin');
+  expect(r.tc.hub.presence.decideMobilePush(ownerPhone)).toBe('deliver_now');
+
+  // Human desktop keystroke DOES renew implicit desktop presence.
+  desk.bin(deskSid, FrameKind.Data, 'ls\r');
+  await desk.until('bin');
+  expect(r.tc.hub.presence.decideMobilePush(ownerPhone)).toBe('hold_desktop_active');
+});

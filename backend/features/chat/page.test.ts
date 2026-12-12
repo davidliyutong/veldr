@@ -537,4 +537,35 @@ describe('page', () => {
     pg.send({ op: 'attach', sub: 's3', m: 'gpu', chat: id, tail: 300 });
     expect(await pg.expect('attached')).toMatchObject({ sub: 's3', replayFrom: 70, queued: [waiting] });
   });
+
+  test('non-mobile chat commands renew implicit desktop presence while mobile commands do not', async () => {
+    const r = await start({ grants: [{ subject: 'owner', tag: '*', level: 'operate' }] });
+    const id = newChat(r);
+    const ownerPhone = {
+      id: 'p1',
+      pubkey: 'a'.repeat(64),
+      name: 'iPhone',
+      user: 'owner',
+      deviceClass: 'mobile' as const,
+      createdAt: 0,
+      lastSeen: 0,
+    };
+
+    // Mobile chat command does not mark desktop active.
+    const phonePg = await r.page({ user: 'owner', deviceClass: 'mobile' });
+    phonePg.send({ op: 'attach', sub: 'm1', m: 'gpu', chat: id });
+    await phonePg.expect('attached');
+    expect(r.hub.presence.decideMobilePush(ownerPhone)).toBe('deliver_now');
+    phonePg.send({ op: 'command', id: 'mc1', m: 'gpu', chat: id, cmd: { op: 'cancel' } });
+    await phonePg.expect('ack');
+    expect(r.hub.presence.decideMobilePush(ownerPhone)).toBe('deliver_now');
+
+    // Desktop chat command renews implicit desktop presence.
+    const deskPg = await r.page({ desktop: true });
+    deskPg.send({ op: 'attach', sub: 'd1', m: 'gpu', chat: id });
+    await deskPg.expect('attached');
+    deskPg.send({ op: 'command', id: 'dc1', m: 'gpu', chat: id, cmd: { op: 'cancel' } });
+    await deskPg.expect('ack');
+    expect(r.hub.presence.decideMobilePush(ownerPhone)).toBe('hold_desktop_active');
+  });
 });

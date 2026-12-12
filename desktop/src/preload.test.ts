@@ -666,3 +666,24 @@ test('Step 2 native browser, profiles, and isolated VS Code preload bridges vali
   invoked.length = 0;
   sent.length = 0;
 });
+
+test('windows.onPresence queries current state and validates shell presence snapshots in local and remote modes', () => {
+  for (const s of [desktopShellFor('darwin', false, '15.5.0', 'local'), desktopShellFor('darwin', true, '15.5.0', 'remote')]) {
+    sent.length = 0;
+    const states: unknown[] = [];
+    const off = s.windows!.onPresence!((st) => states.push(st));
+    assert.deepEqual(sent, [{ channel: channels.presenceQuery, value: undefined }]);
+    receive(channels.presenceState, { idleMs: -1, focused: true, screenLocked: false });
+    receive(channels.presenceState, { idleMs: 0, focused: 'yes', screenLocked: false });
+    receive(channels.presenceState, { idleMs: 0, focused: true, screenLocked: false, extra: 1 });
+    receive(channels.presenceState, { idleMs: 1200, focused: true, screenLocked: false });
+    receive(channels.presenceState, { idleMs: 0, focused: false, screenLocked: true });
+    off();
+    receive(channels.presenceState, { idleMs: 0, focused: true, screenLocked: false });
+    assert.deepEqual(states, [
+      { idleMs: 1200, focused: true, screenLocked: false },
+      { idleMs: 0, focused: false, screenLocked: true },
+    ]);
+  }
+  sent.length = 0;
+});

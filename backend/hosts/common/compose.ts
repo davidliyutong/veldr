@@ -17,7 +17,13 @@ import { accessRoutes, knownCapabilities } from '#kernel/access/routes.ts';
 import { DiagnosticHub, diagnosticRoutes } from '#kernel/diagnostics/index.ts';
 import { open as openAgent } from '#kernel/agent.ts';
 import type { Audit } from '#kernel/audit.ts';
-import { ephemeralHubIdentity, loadOrCreateHubIdentity, PairedDevices, type HubIdentity } from '#kernel/devices/index.ts';
+import {
+  ephemeralHubIdentity,
+  loadOrCreateHubIdentity,
+  PairedDevices,
+  type HubIdentity,
+  type PresenceArbitrator,
+} from '#kernel/devices/index.ts';
 import { eventIdKeyOf, LAYOUT_DOCUMENT, type FetchLike } from '#shared/push/index.ts';
 import { HubPushNotifier } from '#kernel/devices/push.ts';
 import { AgentWatch } from '#kernel/devices/watch.ts';
@@ -361,6 +367,9 @@ export function phoneNotifications(o: {
    * (HublinkServer.onPresence): what a phone in use is not told is held for
    * it until it is not. */
   onPresence?: (fn: (deviceId: string) => void) => () => void;
+  /** Shared presence arbitrator coordinating desktop activity suppression and
+   * mobile foreground holding. */
+  presence?: PresenceArbitrator;
   machines: Machines;
   /** The chat feature, whose chat states name the chats' notifications and tell when one is seen. */
   chat?: Pick<ChatFeature, 'onStates'>;
@@ -375,6 +384,15 @@ export function phoneNotifications(o: {
   eventIdKey?: Uint8Array;
 }): () => void {
   const terms = o.terminals;
+  if (o.presence) {
+    for (const id of o.inUse()) o.presence.reportMobileForeground(id, true);
+  }
+  const stopHublinkPresence =
+    o.presence && o.onPresence
+      ? o.onPresence((id) => {
+          o.presence!.reportMobileForeground(id, o.inUse().includes(id));
+        })
+      : () => {};
   const notifier = new HubPushNotifier({
     hubId: o.hubId,
     ...(o.eventIdKey ? { eventIdKey: o.eventIdKey } : {}),
@@ -383,7 +401,8 @@ export function phoneNotifications(o: {
     access: o.access,
     relay: o.relay,
     inUse: o.inUse,
-    ...(o.onPresence ? { onPresence: o.onPresence } : {}),
+    ...(o.presence ? { presence: o.presence } : {}),
+    ...(!o.presence && o.onPresence ? { onPresence: o.onPresence } : {}),
     machineLabel: (id) => o.machines.get(id)?.label,
     ...(terms
       ? {
@@ -419,6 +438,7 @@ export function phoneNotifications(o: {
       })
     : null;
   return () => {
+    stopHublinkPresence();
     watch?.close();
     stopAgents();
     stopChats();
@@ -718,6 +738,7 @@ export function composeHub(o: ComposeOptions): Composed {
     inUse: () => hublink.foregroundDeviceIds(),
     online: () => hublink.onlineDeviceIds(),
     onPresence: (fn) => hublink.onPresence(fn),
+    presence: hub.presence,
     machines,
     chat: o.features.find((f): f is ChatFeature => f.id === 'chat' && 'onStates' in f),
     terminals: o.features.find((f): f is TerminalsFeature => f.id === 'terminals' && 'readDoc' in f),
@@ -784,6 +805,7 @@ export function composeHub(o: ComposeOptions): Composed {
       await unpublished;
       await hublink.close();
       stopNotifications();
+      hub.presence.close();
       stopSettingsPush();
       lock?.release();
     },

@@ -46,6 +46,7 @@ export {
   type DesktopHubs,
   type DesktopNotificationOptions,
   type DesktopNotifications,
+  type DesktopPresenceState,
   type DesktopPrivacy,
   type DesktopProfiles,
   type DesktopTitlebar,

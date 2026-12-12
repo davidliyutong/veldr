@@ -26,6 +26,7 @@ export {
   type CloseAnswer,
   type CloseReason,
   type DesktopChannels,
+  type DesktopPresenceState,
   type DesktopTitlebarMeta,
   type OpenedFolders,
   type OpenTabWindowOptions,

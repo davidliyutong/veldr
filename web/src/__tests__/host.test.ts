@@ -167,6 +167,7 @@ describe('host adapter layer', () => {
     });
 
     // Missing preload bridges degrade safely with no-ops and empty/false answers.
+    expect(h.window.canTrackPresence).toBe(false);
     expect(h.fileDrop.pathForFile(new File(['x'], 'a.txt'))).toBe('');
     expect(await h.window.openTab({ m: 'local', pane: 't1' })).toBe(false);
     expect(await h.window.isOverMain(10, 20)).toBe(false);
@@ -196,6 +197,7 @@ describe('host adapter layer', () => {
       h.closeConfirm.onCloseRequest(() => {})();
       h.closeConfirm.answerClose('stay');
       h.window.focusMain();
+      h.window.onPresence(() => {})();
       h.notifications.close('tag');
       h.notifications.setBadgeCount(3);
       h.notifications.onClick(() => {})();
@@ -234,6 +236,7 @@ describe('host adapter layer', () => {
     const opened: OpenedFolders[] = [];
     let folderCb: ((o: OpenedFolders) => void) | undefined;
     let cmdCb: ((c: string) => void) | undefined;
+    let presenceCb: ((s: { idleMs: number; focused: boolean; screenLocked: boolean }) => void) | undefined;
 
     g.desktopShell = fullShell({
       onCommand: (fn) => ((cmdCb = fn), () => (cmdCb = undefined)),
@@ -251,6 +254,7 @@ describe('host adapter layer', () => {
         openTab: async (opts) => (calls.push(`openTab:${opts.m}:${opts.pane}`), true),
         focusMain: () => void calls.push('focusMain'),
         isOverMain: async (x, y) => (calls.push(`over:${x},${y}`), true),
+        onPresence: (fn) => ((presenceCb = fn), () => (presenceCb = undefined)),
       },
     });
 
@@ -306,6 +310,13 @@ describe('host adapter layer', () => {
     h.fullDiskAccess.revealTerminalCore('internal');
     h.fullDiskAccess.relaunch();
     expect(h.fileDrop.pathForFile(new File(['x'], 'doc.md'))).toBe('/disk/doc.md');
+    expect(h.window.canTrackPresence).toBe(true);
+    const seenPresence: unknown[] = [];
+    const offPresence = h.window.onPresence((s) => seenPresence.push(s));
+    presenceCb?.({ idleMs: 0, focused: true, screenLocked: false });
+    offPresence();
+    expect(seenPresence).toEqual([{ idleMs: 0, focused: true, screenLocked: false }]);
+
     expect(await h.window.openTab({ m: 'local', pane: 't1' })).toBe(true);
     h.window.focusMain();
     expect(await h.window.isOverMain(10, 20)).toBe(true);

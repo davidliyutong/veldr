@@ -53,6 +53,7 @@ export const prefKeys = {
   notifySystem: 'notifications.system',
   notifyBadge: 'notifications.badge',
   notifySoundMuted: 'notifications.mutedAgents',
+  notifyMobileWhenDesktop: 'notifications.mobileWhenDesktop',
 } as const;
 
 export type PrefKey = keyof typeof prefKeys;
@@ -107,6 +108,7 @@ export interface Prefs {
   notifySystem: boolean;
   notifyBadge: boolean;
   notifySoundMuted: string[];
+  notifyMobileWhenDesktop: 'suppress_active' | 'suppress_open' | 'always';
   colors: { dark: TermColors; light: TermColors };
 }
 

@@ -113,6 +113,7 @@ export function chatFeature(o: ChatOptions = {}): ChatFeature {
         settings: ctx.settings,
         audit: ctx.audit,
         logger: ctx.logger,
+        presence: ctx.presence,
         enabled: () => ctx.enabledFor('desktop') || ctx.enabledFor('remote'),
         broadcast: (data, m) => {
           ctx.broadcast(data, m);

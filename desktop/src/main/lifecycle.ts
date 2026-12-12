@@ -54,6 +54,7 @@ import { formatRemoteAgentNotification, RemoteHubManager } from '../hubs';
 import { remoteHubPartition } from '../origin';
 import { foldersOf, hubResources, quitsWithLastWindow, uiDir } from '../platform';
 import { APP_PARTITION, blocksWebAuthn, BROWSER_PARTITION, hostResolver } from '../policy';
+import { DesktopPresenceMonitor } from '../presence';
 import { serveApp } from '../protocol';
 import { RemoteBrowserLinks } from '../remoteBrowser';
 import { RemoteForwardsManager } from '../remoteForwards';
@@ -85,6 +86,7 @@ import {
   broadcastForwardsChanged,
   broadcastHubStatus,
   broadcastPairProgress,
+  broadcastPresence,
   hasOpenTrackedWindow,
   hubOfWindow,
   type MainState,
@@ -94,6 +96,7 @@ import { advanceQuit, type WindowController } from './windows';
 function disposeRuntimeServices(state: MainState): void {
   state.stopDevWatch();
   state.stopFollowing();
+  state.presence?.dispose();
   state.remoteBrowserLinks?.dispose();
   state.desktopBrowserBridge?.dispose();
   state.browserCdp?.dispose();
@@ -222,15 +225,40 @@ export async function bootApp(
 
   // Before anything loads: names resolve as in the system's browser.
   app.configureHostResolver(hostResolver);
+  // Aggregate desktop human presence across main/detached windows, embedded
+  // VS Code/Browser views, OS lock/suspend events, and OS-wide idle time.
+  const presence = new DesktopPresenceMonitor({
+    getSystemIdleTime: () => powerMonitor.getSystemIdleTime(),
+    onChange: (payload, urgent) => {
+      broadcastPresence(state, {
+        idleMs: payload.idleMs,
+        focused: payload.focused,
+        screenLocked: payload.screenLocked,
+      });
+      state.remoteHubs?.sendPresence(payload, urgent);
+    },
+  });
+  state.presence = presence;
+  presence.start();
   // Linux and macOS report a logout, restart or shutdown here.
   powerMonitor.on('shutdown', () => {
     state.systemShutdown = true;
+  });
+  powerMonitor.on('lock-screen', () => {
+    if (!state.quitting) state.presence?.onLockScreen();
+  });
+  powerMonitor.on('suspend', () => {
+    if (!state.quitting) state.presence?.onSuspend();
+  });
+  powerMonitor.on('unlock-screen', () => {
+    if (!state.quitting) state.presence?.onUnlockScreen();
   });
   // Wake from OS sleep: probe live sessions immediately and wake retrying
   // SSH machines / remote hubs into a fresh recovery window (important for
   // VPN tunnels such as NetBird that need handshake time after wake).
   powerMonitor.on('resume', () => {
     if (state.quitting) return;
+    state.presence?.onResume();
     state.remoteHubs?.onSystemResume();
     if (state.serving && state.hub) {
       void state.hub.fetch('/api/machines/resume', { method: 'POST', signal: AbortSignal.timeout(5000) }).catch(() => {});
@@ -422,6 +450,7 @@ export async function bootApp(
     },
   });
   state.remoteHubs = hubsManager;
+  hubsManager.sendPresence(presence.payload(), false);
 
   const forwardsManager = new RemoteForwardsManager({
     sessions: hubsManager,
@@ -472,6 +501,10 @@ export async function bootApp(
     blockWebAuthn: blocksWebAuthn(platform),
     onAppFavicon: (appId, dataUrl) => state.webAppIcons?.noteFavicon(appId, dataUrl),
     onDiagnostic: (entry) => state.diagnostics.record(entry),
+    onUserActivity: (windowId, kind) => {
+      if (kind === 'focus') state.presence?.noteViewFocus(windowId);
+      else state.presence?.noteViewInput(windowId);
+    },
     profiles,
     favicons,
     getWindow: (windowId) => adapters.getHostWindow(state, windowId),
@@ -514,6 +547,10 @@ export async function bootApp(
     openExternal,
     getZoomFactor: () => state.zoomFactor,
     onDiagnostic: (entry) => state.diagnostics.record(entry),
+    onUserActivity: (windowId, kind) => {
+      if (kind === 'focus') state.presence?.noteViewFocus(windowId);
+      else state.presence?.noteViewInput(windowId);
+    },
   });
 
   const syncViewBackgrounds = () => {

@@ -16,6 +16,7 @@ import type { Client, Ctx, Env } from './http/env.ts';
 import type { Machine } from './machines/machine.ts';
 import type { Machines } from './machines/manager.ts';
 import type { AgentStream } from './machines/transport/session.ts';
+import type { PresenceArbitrator } from './devices/presence.ts';
 import type { Pages } from './pages.ts';
 import type { ParamsOf, ResultOf } from '#shared/proto/protocol.ts';
 
@@ -57,6 +58,7 @@ export interface FeatureContext {
   readonly machines: Machines;
   readonly settings: Settings;
   readonly pages: Pages;
+  readonly presence: PresenceArbitrator;
   readonly audit: Audit;
 
   /** Whether the feature is on for a kind of client. */

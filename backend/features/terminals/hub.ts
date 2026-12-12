@@ -134,6 +134,7 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
         machines: ctx.machines,
         logger: ctx.logger,
         audit: ctx.audit,
+        presence: ctx.presence,
         hc: o.hc,
         ...(o.embeddedHC ? { embeddedHC: o.embeddedHC } : {}),
         paneEnv: o.paneEnv ?? (() => undefined),

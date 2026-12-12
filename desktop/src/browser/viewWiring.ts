@@ -177,6 +177,9 @@ export function wireBrowserWebContents(ctx: BrowserViewWiringContext, entry: Bro
   });
 
   wc.on('before-input-event', (event, input) => {
+    if (entry.visible && (input.type === 'keyDown' || input.type === 'rawKeyDown')) {
+      deps.onUserActivity?.(entry.windowId, 'input');
+    }
     ctx.emitAutomation({
       kind: 'before_input',
       viewId: entry.viewId,
@@ -218,15 +221,20 @@ export function wireBrowserWebContents(ctx: BrowserViewWiringContext, entry: Bro
   });
 
   wc.on('input-event', (_event, inputEvent) => {
+    const inputType = typeof inputEvent?.type === 'string' ? inputEvent.type : '';
+    if (entry.visible && (inputType === 'mouseDown' || inputType === 'mouseWheel' || inputType === 'gestureTap')) {
+      deps.onUserActivity?.(entry.windowId, 'input');
+    }
     ctx.emitAutomation({
       kind: 'input_event',
       viewId: entry.viewId,
-      inputType: typeof inputEvent?.type === 'string' ? inputEvent.type : '',
+      inputType,
     });
   });
 
   wc.on('focus', () => {
     if (!entry.visible) return;
+    deps.onUserActivity?.(entry.windowId, 'focus');
     const win = deps.getWindow(entry.windowId);
     if (win && !win.isDestroyed()) {
       win.send(channels.browserViewFocus, { viewId: entry.viewId });

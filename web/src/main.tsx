@@ -16,9 +16,8 @@ import { initUpdateCheck } from './update';
 import { initDebugHandle } from './debugHandle';
 import { matchStandaloneRoute } from './windowMode';
 import { parseDetachedTab } from './detachedWindow';
-import { conn } from './lib/conn';
-import { unlockAudio } from './sound';
-import { getPrefs, wheelStepsEnabled } from './prefs';
+import { initDesktopPresence } from './lib/presence';
+import { wheelStepsEnabled } from './prefs';
 import { refuseStrayFileDrops } from './drop';
 import { actions } from './actions';
 import { guardImeKeys } from './ime';
@@ -71,6 +70,7 @@ if (standalone) {
       </UiProvider>,
     ),
   );
+  initDesktopPresence({ unlockSound: false });
 } else if (detachedTab) {
   // Standalone core-pane window: keeps native window frame (no macOS titlebar inset).
   const { settings } = startBootstrap({ preloadFont: true });
@@ -81,12 +81,7 @@ if (standalone) {
       </UiProvider>,
     ),
   );
-  const onInput = () => {
-    conn.markActive();
-    if (getPrefs().notifySound) unlockAudio();
-  };
-  for (const ev of ['pointerdown', 'keydown']) window.addEventListener(ev, onInput, { capture: true, passive: true });
-  window.addEventListener('focus', () => conn.markActive());
+  initDesktopPresence();
 } else {
   applyTitlebar();
   // Fetch settings, keybindings, config and the bundled terminal font in
@@ -103,12 +98,7 @@ if (standalone) {
     // The page's Notification permission needs a user gesture (windows without the shell's notification port).
     if (!hostCaps().notifications) window.addEventListener('pointerdown', () => void requestNotifyPermission(), { once: true });
   });
-  // Input tells the hub which page is in use (it plays the sounds), and
-  // lets the page start audio.
-  const onInput = () => {
-    conn.markActive();
-    if (getPrefs().notifySound) unlockAudio();
-  };
-  for (const ev of ['pointerdown', 'keydown']) window.addEventListener(ev, onInput, { capture: true, passive: true });
-  window.addEventListener('focus', () => conn.markActive());
+  // Input, shell window/subview focus, OS lock-screen, and mobile push policy
+  // keep the hub updated for sound selection and mobile push arbitration.
+  initDesktopPresence();
 }

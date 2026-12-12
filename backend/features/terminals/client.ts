@@ -40,6 +40,7 @@ import type { Machine } from '#kernel/machines/machine.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import { AgentError } from '#kernel/machines/transport/session.ts';
 import type { Client } from '#kernel/http/env.ts';
+import type { PresenceArbitrator } from '#kernel/devices/presence.ts';
 import {
   addEnv,
   AUDITED_METHODS,
@@ -63,6 +64,7 @@ export interface ClientDeps {
   backend(id: string): Backend;
   audit: Audit;
   logger: Logger;
+  presence?: Pick<PresenceArbitrator, 'touchImplicitDesktopInput'>;
   /** The variables of the machine's virtual display for new terminals
    * (feature 14); they replace the client's. */
   paneEnv(m: Machine, o?: { gpu?: string }): Record<string, string> | undefined;
@@ -288,7 +290,16 @@ export class TermClient implements Subscriber {
     if (f.length < 5) return;
     const ts = this.attached.get(f.readUInt32LE(0));
     if (!ts || !this.types(ts)) return;
-    if (f[4] === FrameKind.Data) ts.typed = performance.now();
+    if (f[4] === FrameKind.Data) {
+      ts.typed = performance.now();
+      if (this.caller.deviceClass !== 'mobile') {
+        this.d.presence?.touchImplicitDesktopInput({
+          client: this.caller.client,
+          user: this.caller.who.user,
+          deviceClass: this.caller.deviceClass,
+        });
+      }
+    }
     try {
       if (f[4] === FrameKind.Data) ts.stream.write(f.subarray(5));
       else if (f[4] === FrameKind.Automatic) ts.stream.writeAutomatic(f.subarray(5));

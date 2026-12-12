@@ -81,6 +81,11 @@ export function registerMainIpc(state: MainState, windows: WindowController): vo
     return pointInBounds(x, y, state.mainWindow.getBounds());
   });
 
+  ipc.on('presence.query', (ctx) => {
+    const snap = state.presence?.snapshot() ?? { idleMs: 0, focused: false, screenLocked: false };
+    (ctx.sender as WebContents).send(channels.presenceState, snap);
+  });
+
   ipc.on('folderQueue.wanted', (ctx, wanted) => {
     const contents = ctx.sender as WebContents;
     state.folders.takenBy(wanted ? (opened) => contents.send(channels.openFolders, opened) : undefined);

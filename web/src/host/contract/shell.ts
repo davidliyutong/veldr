@@ -20,6 +20,7 @@ export interface DesktopWindows {
   openTab: CallMethod<'windows.openTab'>;
   focusMain: SendMethod<'windows.focusMain'>;
   isOverMain(screenX: number, screenY: number): Promise<EndpointResult<'windows.isOverMain'>>;
+  onPresence?: EventMethod<'presence.state'>;
 }
 
 export interface DesktopNotifications {

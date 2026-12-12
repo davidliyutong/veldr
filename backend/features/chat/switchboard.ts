@@ -13,6 +13,7 @@ import { Fail } from '#kernel/fail.ts';
 import type { Caller } from '#kernel/access/caller.ts';
 import type { Audit } from '#kernel/audit.ts';
 import type { ChannelHandlers, Channel } from '#kernel/channel.ts';
+import type { PresenceArbitrator } from '#kernel/devices/presence.ts';
 import type { Change, Store } from '#kernel/config/settings/index.ts';
 import type { AgentEvent, Machines } from '#kernel/machines/manager.ts';
 import { Adapter, chatSpec } from '#shared/agents/kinds.ts';
@@ -56,6 +57,8 @@ export interface SwitchboardOptions {
   managedConfig?: (machine: string, workspace: string) => chat.ManagedConfigState;
   /** Whether a chat was explicitly handed over to a successor and is read-only. */
   isReadOnly?: (m: string, chatId: string) => boolean;
+  /** Implicit desktop input renewal when non-mobile pages send chat commands. */
+  presence?: Pick<PresenceArbitrator, 'touchImplicitDesktopInput'>;
 }
 
 /** The id of the one command of a handoff's connection. */
@@ -413,6 +416,7 @@ export class ChatSwitchboard {
       caller,
       audit: (event, fields) => this.o.audit.log(caller.who, event, fields),
       isReadOnly: this.o.isReadOnly,
+      presence: this.o.presence,
       now: this.o.now,
       timing: this.o.timing,
       limits: this.o.limits,

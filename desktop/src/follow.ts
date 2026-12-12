@@ -17,7 +17,10 @@ export const UI_SHELL_SETTINGS = [
   'window.zoom',
   'appearance.uiFontSize',
   'window.material',
+  'notifications.mobileWhenDesktop',
 ] as const;
+
+export type MobileWhenDesktopSetting = 'suppress_active' | 'suppress_open' | 'always';
 
 export interface ShellSettings {
   /** appearance.theme: Electron's nativeTheme.themeSource. */
@@ -32,6 +35,8 @@ export interface ShellSettings {
   /** window.material: the id of the windows' material (material.ts), which
    * the shell draws if it can. */
   material: string;
+  /** notifications.mobileWhenDesktop: paired-phone push policy while at the desktop. */
+  mobileWhenDesktop: MobileWhenDesktopSetting;
 }
 
 /** The bindings in effect on platform in a /api/keybindings reply or a
@@ -67,12 +72,14 @@ export function settingsOf(reply: unknown): ShellSettings | undefined {
   const zoom = read('window.zoom');
   const fontSize = read('appearance.uiFontSize');
   const material = read('window.material');
+  const mobileWhenDesktop = read('notifications.mobileWhenDesktop');
   return {
     theme: theme === 'light' || theme === 'dark' ? theme : 'system',
     language: typeof language === 'string' ? language : 'auto',
     zoom: typeof zoom === 'number' && zoom >= 25 && zoom <= 500 ? zoom / 100 : 1,
     uiFontSize: typeof fontSize === 'number' && Number.isFinite(fontSize) && fontSize >= 11 && fontSize <= 20 ? fontSize : 13,
     material: typeof material === 'string' && /^[a-zA-Z0-9]{1,32}$/.test(material) ? material : DEFAULT_MATERIAL,
+    mobileWhenDesktop: mobileWhenDesktop === 'suppress_open' || mobileWhenDesktop === 'always' ? mobileWhenDesktop : 'suppress_active',
   };
 }
 

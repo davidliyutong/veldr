@@ -194,6 +194,8 @@ export interface BrowserHostDeps {
   nextPopupId?: () => string;
   /** Optional diagnostic sink for browser renderer crashes and load failures. */
   onDiagnostic?: (entry: ShellDiagnosticInput) => void;
+  /** Optional human-presence sink notified on sub-view focus or input. */
+  onUserActivity?: (windowId: string, kind: 'focus' | 'input') => void;
   now?: () => number;
   setTimer?: TimerScheduler;
 }

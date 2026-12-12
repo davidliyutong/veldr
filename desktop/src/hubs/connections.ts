@@ -23,6 +23,7 @@ import {
   type PairSshResult,
 } from '../../../web/src/host/contract';
 import { remoteHubPartition } from '../origin';
+import type { DesktopPresencePayload } from '../presence';
 import {
   openHublinkChannel,
   SUPPORTED_API_MAX,
@@ -63,6 +64,8 @@ export class RemoteHubManager implements RemoteSessionProvider {
   private disposed = false;
   /** The pairing by code under way (one at a time). */
   private pairing?: AbortController;
+  /** Latest desktop presence snapshot forwarded to background `/ws` channels. */
+  private lastPresence?: DesktopPresencePayload;
 
   constructor(private readonly opts: RemoteHubManagerOptions) {
     this.deviceKeys = new DeviceKeyStore(opts.userDataDir, opts.safeStorage, { prepare: opts.prepareKeychain });
@@ -218,6 +221,8 @@ export class RemoteHubManager implements RemoteSessionProvider {
       const rec = this.store.get(hubId);
       if (rt.attachedWindows.size === 0 && !rec?.notifications) {
         this.disconnectIdle(hubId);
+      } else if (rt.attachedWindows.size === 0 && rt.wsChannel && this.lastPresence) {
+        rt.wsChannel.send(this.presenceMessage(this.lastPresence));
       }
     }
   }
@@ -554,11 +559,43 @@ export class RemoteHubManager implements RemoteSessionProvider {
     (rt.reconnectTimer as { unref?: () => void }).unref?.();
   }
 
+  private presenceMessage(payload: DesktopPresencePayload): string {
+    return JSON.stringify({
+      t: 'active',
+      idle: payload.idleMs,
+      focused: payload.screenLocked ? false : payload.focused,
+      screenLocked: payload.screenLocked,
+      mobilePolicy: payload.mobilePolicy,
+    });
+  }
+
+  /** Pushes desktop presence heartbeats or urgent lock-screen/policy updates to
+   * connected background remote Hub `/ws` notification channels. */
+  sendPresence(payload: DesktopPresencePayload, urgent = false): void {
+    this.lastPresence = payload;
+    if (this.disposed) return;
+    const msg = this.presenceMessage(payload);
+    for (const rt of this.runtimes.values()) {
+      if (!rt.wsChannel) continue;
+      // When a window is attached to this hub, that window's renderer /ws owns
+      // normal active heartbeats (avoiding stealing soundPage), while urgent
+      // updates (OS lock-screen/suspend or policy changes) always push from main.
+      if (rt.attachedWindows.size > 0 && !urgent && !payload.screenLocked) continue;
+      rt.wsChannel.send(msg);
+    }
+  }
+
   /** Maintains a background `/ws` channel over `session` for multi-hub agent
    * status & notification aggregation (PLAN.md §6.1, §6.6). */
   private ensureNotificationSubscription(hubId: string, hubName: string, rt: HubRuntime, session: HublinkSession): void {
     if (rt.wsChannel || !this.opts.onAgentEvent) return;
     const ch = openHublinkChannel(session, '/ws', {
+      open: () => {
+        if (rt.wsChannel !== ch || !this.lastPresence) return;
+        if (rt.attachedWindows.size === 0 || this.lastPresence.screenLocked) {
+          ch.send(this.presenceMessage(this.lastPresence));
+        }
+      },
       message: (data) => {
         if (typeof data !== 'string') return;
         let msg: { t?: unknown; m?: unknown; data?: unknown; sound?: unknown };

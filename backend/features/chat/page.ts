@@ -25,6 +25,7 @@ import { atLeast, type Level } from '#kernel/access/index.ts';
 import type { Caller } from '#kernel/access/caller.ts';
 import type { AuditFields } from '#kernel/audit.ts';
 import { CloseCode, type Channel, type ChannelHandlers, type Message } from '#kernel/channel.ts';
+import type { PresenceArbitrator } from '#kernel/devices/presence.ts';
 import { auditOf, auditText, type AuditRecord } from './audit.ts';
 import { asChatError, statusOf, TIMEOUT } from './errors.ts';
 import { readError, type HostConn, type Response } from './hostconn.ts';
@@ -66,6 +67,8 @@ export interface PageDeps {
   audit: (event: string, fields: AuditFields) => void;
   /** Whether chatId on machine m was handed over to a successor and is read-only. */
   isReadOnly?: (m: string, chatId: string) => boolean;
+  /** Implicit desktop input renewal for non-mobile chat commands. */
+  presence?: Pick<PresenceArbitrator, 'touchImplicitDesktopInput'>;
   now: () => number;
   timing: Timing;
   limits: Limits;
@@ -357,6 +360,12 @@ export class ChatPage {
     if (e) {
       this.audit(rec, e);
       this.ack(m.id, e);
+    } else if (this.d.caller.deviceClass !== 'mobile') {
+      this.d.presence?.touchImplicitDesktopInput({
+        client: this.d.caller.client,
+        user: this.d.caller.who.user,
+        deviceClass: this.d.caller.deviceClass,
+      });
     }
   }
 

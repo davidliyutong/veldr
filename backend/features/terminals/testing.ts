@@ -28,7 +28,7 @@ import type { Dialer } from '#kernel/machines/machine.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { agentDialer, running, sshSpec, testHub, testMachines, waitFor, TEST_INFO, type FakeAgent, type TestHub } from '#kernel/testing.ts';
-import type { Grant, Level } from '#kernel/access/index.ts';
+import type { DeviceClass, Grant, Level } from '#kernel/access/index.ts';
 import type { Backend } from './backend.ts';
 import { terminalsFeature, type TerminalsFeature, type TerminalsOptions } from './hub.ts';
 import type { Timing } from './timing.ts';
@@ -398,12 +398,13 @@ export class TestClient {
   ended = false;
   private ch!: Channel;
 
-  /** Opens a client, of user when given (a paired session's). */
-  static async open(tc: TestHub, user?: string): Promise<TestClient> {
+  /** Opens a client, of user (or peer options) when given. */
+  static async open(tc: TestHub, who?: string | { user?: string; deviceClass?: DeviceClass; desktop?: boolean }): Promise<TestClient> {
     const c = new TestClient();
     const { a, b } = channelPair();
+    const peer = typeof who === 'string' ? { user: who } : (who ?? {});
     const res = await tc.request('GET', '/api/v1/term', {
-      user,
+      ...peer,
       upgrade: (open) => {
         b.adopt(open);
         return new Response(null);
@@ -543,8 +544,8 @@ export interface Rig {
   machines: Machines;
   /** The /ws agent messages of the machines. */
   ws: object[];
-  /** A client, of user when given. */
-  client(user?: string): Promise<TestClient>;
+  /** A client, of user (or peer options) when given. */
+  client(who?: string | { user?: string; deviceClass?: DeviceClass; desktop?: boolean }): Promise<TestClient>;
   /** The agent of machine id the hub is connected to now, which opens
    * streams towards the hub. */
   agent(id?: string): FakeAgent;
@@ -587,8 +588,8 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
     sims,
     machines,
     ws,
-    async client(user) {
-      const c = await TestClient.open(tc, user);
+    async client(who) {
+      const c = await TestClient.open(tc, who);
       clients.push(c);
       return c;
     },
