@@ -585,8 +585,9 @@ test('Agent Collaboration stops multiple selected agents and Resume restores the
   await expect(rowB).toBeVisible();
 
   // Multi-select both agents and invoke batch "Stop 2 Agents".
-  await rowA.click({ modifiers: [MULTI_MOD] });
-  await rowB.click({ modifiers: [MULTI_MOD] });
+  // Click the title rather than the row center so we don't hit the cwd/workspace links.
+  await rowA.locator('.collab-row-title').click({ modifiers: [MULTI_MOD] });
+  await rowB.locator('.collab-row-title').click({ modifiers: [MULTI_MOD] });
   await expect(panel.locator('[role="row"][aria-selected="true"]')).toHaveCount(2);
 
   await panel.locator('[data-bulk="menu"]').click();

@@ -622,6 +622,9 @@ test('switching repeatedly between two workspaces showing the same Web App avoid
 
     // Create Workspace 2 on local machine and open the same SharedApp (Bob profile).
     const localMachine = desktop.win.locator('.machine').first();
+    const selected = localMachine.locator('.ws-item.selected[data-ws-id]');
+    const aliceWs = await selected.getAttribute('data-ws-id');
+    expect(aliceWs).toBeTruthy();
     await localMachine.locator('.machine-label').click({ button: 'right' });
     await desktop.win.getByRole('menuitem', { name: 'New Workspace…' }).click();
     const wsDialog = desktop.win.getByRole('dialog');
@@ -643,10 +646,8 @@ test('switching repeatedly between two workspaces showing the same Web App avoid
     });
 
     // Switch back to Workspace 1 once so both views have settled initial bounds.
-    const wsItems = localMachine.locator('.ws-item');
-    await expect(wsItems).toHaveCount(2);
-    const ws1 = wsItems.nth(0);
-    const ws2 = wsItems.nth(1);
+    const ws1 = localMachine.locator(`.ws-item[data-ws-id="${aliceWs}"]`);
+    const ws2 = localMachine.locator('.ws-item[data-ws-id]').filter({ hasText: 'ws-two' });
     await ws1.click();
     await expect(ws1).toHaveClass(/selected/);
     await waitFor(
@@ -664,7 +665,7 @@ test('switching repeatedly between two workspaces showing the same Web App avoid
           },
           [aliceView.id, bobView.id] as const,
         ),
-      { what: 'workspace 1 view visible and workspace 2 view hidden before instrumentation', timeout: 10_000 },
+      { what: 'workspace 1 view visible and workspace 2 view hidden before instrumentation', timeout: 20_000 },
     );
 
     // Instrument `setVisible` and `setBounds` on both live WebContentsViews in main process

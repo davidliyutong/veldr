@@ -172,7 +172,9 @@ test('tab × closes only itself while keeping other selected tabs, and multi-sel
   expect(scopedSel.text).not.toContain('Machines');
 
   // Pointer drag starting in the preview and moving across the sidebar activates select-scoped
-  // and keeps the selection strictly inside the preview scope.
+  // and keeps the selection strictly inside the preview scope. Clear the prior Ctrl/Cmd+A
+  // selection first so Chromium starts a selection drag rather than a native text drag-and-drop.
+  await app.evaluate(() => window.getSelection()?.removeAllRanges());
   const pBox = (await preview.locator('p').first().boundingBox())!;
   const sidebarBox = (await app.locator('aside.sidebar').boundingBox())!;
   await app.mouse.move(pBox.x + 4, pBox.y + pBox.height / 2);
@@ -230,7 +232,7 @@ test('tab × closes only itself while keeping other selected tabs, and multi-sel
 test('Ports panel new row: Forward a Port validates, forwards live HTTP traffic, and cleans up on Stop', async ({ app }) => {
   const srv = await startHttpServer('ports-panel-e2e-ok');
   const panel = app.locator('.panel[data-panel="browser.forwards"]');
-  const row = panel.getByTestId(`port-row-local-${srv.port}`);
+  const row = panel.locator(`[data-testid="port-row-local-${srv.port}"][data-group="forwarded"]`);
   try {
     // Open Browser tab -> Ports popover -> Port Forwards panel.
     await app.locator('[data-new-tab-kinds]').first().click();
@@ -272,7 +274,8 @@ test('Ports panel new row: Forward a Port validates, forwards live HTTP traffic,
     const m = /localhost:(\d+)/.exec(rowText);
     expect(m, `forwarded address in "${rowText}"`).not.toBeNull();
     const localPort = Number(m![1]);
-    const res = await fetch(`http://127.0.0.1:${localPort}/`);
+    const forwardUrl = `http://127.0.0.1:${localPort}/`;
+    const res = await fetch(forwardUrl, { headers: { Connection: 'close' } });
     expect(res.status).toBe(200);
     expect(await res.text()).toBe('ports-panel-e2e-ok');
 
@@ -281,7 +284,17 @@ test('Ports panel new row: Forward a Port validates, forwards live HTTP traffic,
     await treeRow.hover();
     await treeRow.locator('[data-action="stop"]').click();
     await expect(row).toHaveCount(0, { timeout: 15_000 });
-    await expect(app.locator('[data-toasts]')).toContainText(`Stopped forwarding port ${srv.port}`);
+    // A port still listed under Listening gets no Undo toast. Check the listener directly.
+    await expect
+      .poll(async () => {
+        try {
+          await fetch(forwardUrl, { headers: { Connection: 'close' }, signal: AbortSignal.timeout(2000) });
+          return 'open';
+        } catch (err) {
+          return (err as { cause?: NodeJS.ErrnoException }).cause?.code;
+        }
+      })
+      .toBe('ECONNREFUSED');
   } finally {
     if ((await row.count()) > 0) {
       const treeRow = row.locator('xpath=ancestor::*[@role="row"][1]');

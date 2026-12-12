@@ -90,7 +90,7 @@ test('AI Assistant is off by default, enables in Settings, validates API inputs,
 
   // Following a task summary link opens canonical Settings › AI Providers › Purposes with all 7 task pickers.
   await dialog.locator('[data-ai-models-summary] .ai-task-row button.link').first().click();
-  await expect(dialog.locator('.ai-purpose[data-key^="purpose.ai."] .picker-button')).toHaveCount(7);
+  await expect(dialog.locator('.ai-purpose[data-key^="purpose.ai."]:not([data-key$=".fallback"]) .picker-button')).toHaveCount(7);
 
   // Settings › AI: add an OpenAI-compatible endpoint with a key; the key is never answered.
   const providers = await instance.api<{ providers: Array<{ id: string; type: string }> }>('GET', '/api/p/providers');

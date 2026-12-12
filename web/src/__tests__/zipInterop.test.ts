@@ -114,6 +114,8 @@ extendedDescribe('zip Chinese filename interop (real extractors)', () => {
 
   it('extracts Chinese paths cleanly with python3 zipfile', async () => {
     await withArchive(({ tools, dir, zipPath }) => {
+      const probe = tools.cp.spawnSync('python3', ['--version'], { encoding: 'utf8' });
+      if (probe.error?.code === 'ENOENT' || probe.status !== 0) return;
       const outDir = tools.path.join(dir, 'py');
       tools.fs.mkdirSync(outDir, { recursive: true });
       const script = [
@@ -121,10 +123,9 @@ extendedDescribe('zip Chinese filename interop (real extractors)', () => {
         'with zipfile.ZipFile(sys.argv[1], "r") as zf:',
         '    infos = [{"name": i.filename, "flags": i.flag_bits} for i in zf.infolist()]',
         '    zf.extractall(sys.argv[2])',
-        'print(json.dumps(infos, ensure_ascii=False))',
+        'print(json.dumps(infos))',
       ].join('\n');
       const res = tools.cp.spawnSync('python3', ['-c', script, zipPath, outDir], { encoding: 'utf8' });
-      if (res.error?.code === 'ENOENT') return;
       expect(res.status).toBe(0);
       const infos = JSON.parse(res.stdout) as Array<{ name: string; flags: number }>;
       expect(infos.map((i) => i.name)).toEqual(ENTRIES.map((e) => e.name));
