@@ -1,13 +1,17 @@
 // Inline code completion (FIM) warming, execution, session keying, and counter
-// accounting: POST /api/p/ai/complete/warm and the `complete` task of POST /run.
+// accounting: POST /api/p/ai/complete/warm and the `complete` task of POST /run,
+// on the purpose's own choice or its backup (fallback.ts). A local model still
+// loading is not a failure that moves a completion to the backup.
 import { randomUUID } from 'node:crypto';
 import { ProviderFail } from '#features/providers/errors.ts';
 import type { Who } from '#kernel/audit.ts';
 import type { Ctx } from '#kernel/http/env.ts';
 import type { CompleteRunRequest, TextRunResponse } from '../protocol.ts';
+import { modelCall, type CompleteResolution } from '../resolver.ts';
 import { latencyBucket } from '../stats.ts';
 import { utcDay } from '../store.ts';
 import { noStoreJson, type AiRouteContext, type RunMetrics } from './context.ts';
+import { runWithFallback, type Choice, type OwnFailed } from './fallback.ts';
 
 /** The stop strings of a completion: the end of the model's own text,
  * three newlines, and the line's end unless it may go on. */
@@ -26,7 +30,12 @@ export function registerCompleteRoutes(rctx: AiRouteContext): void {
   // An editor gained focus: load the local completion model now, so that
   // the first completion does not wait for it.
   ctx.api.post('/complete/warm', ctx.writable, async (c) => {
-    const fim = await resolver.resolveComplete();
+    // The model completions run on now: the backup's while the own cannot be used.
+    let fim = await resolver.resolveComplete();
+    if (!fim.ok && resolver.hasFallback('complete')) {
+      const backup = await resolver.resolveComplete('fallback');
+      if (backup.ok) fim = backup;
+    }
     if (!fim.ok) return noStoreJson(c, { state: 'unavailable', reason: fim.fail.code });
     if (!fim.local) return noStoreJson(c, { state: 'ready' });
     if (deps.llama.isFimLoaded(fim.local.path)) return noStoreJson(c, { state: 'ready' });
@@ -36,24 +45,26 @@ export function registerCompleteRoutes(rctx: AiRouteContext): void {
   });
 }
 
-export async function executeCompleteTask(
+/** What a completion's model answered. */
+interface FimOut {
+  /** The model as its entry names it. */
+  model: string;
+  text: string;
+  modelVersion?: string;
+}
+
+/** Runs a completion on a choice that can be used. */
+async function runFim(
   c: Ctx,
   rctx: AiRouteContext,
   body: CompleteRunRequest,
+  fim: Extract<CompleteResolution, { ok: true }>,
   signal: AbortSignal,
-  started: number,
   metrics: RunMetrics,
-): Promise<TextRunResponse> {
-  const { ctx, deps, lanes, completions, resolver } = rctx;
-  const fim = await resolver.resolveComplete();
-  metrics.provider = fim.entry?.id ?? '';
-  metrics.model = fim.model;
-  if (!fim.ok) throw fim.fail;
-
+): Promise<FimOut> {
+  const { ctx, deps, lanes } = rctx;
   const maxTokens = Math.min(body.maxTokens ?? ctx.settings.number('ai.complete.maxTokens' as never), 256);
   const single = body.multiline === false;
-  let text: string;
-  let modelVersion: string | undefined;
 
   if (fim.local) {
     // A model not loaded yet: start loading it and answer at once, so
@@ -67,50 +78,78 @@ export async function executeCompleteTask(
       throw new ProviderFail('warming', 503, { id: fim.entry.id, model: fim.model }, { message: 'loading the completion model' });
     }
     metrics.model = `${fim.model}@${fim.local.version}`;
-    const out = await deps.llama.completeFim({
-      prefix: body.prefix,
-      suffix: body.suffix,
-      modelPath: fim.local.path,
-      modelVersion: metrics.model,
-      fimTokens: fim.local.spec.fimTokens ?? { prefix: '<|fim_prefix|>', suffix: '<|fim_suffix|>', middle: '<|fim_middle|>' },
-      maxTokens,
-      stop: single ? [...FIM_STOPS, '\n'] : FIM_STOPS,
-      sessionKey: fimSessionKey(c.var.who, c.var.client, body.sessionId),
-      signal,
-    });
-    text = out.text;
-    modelVersion = out.modelVersion;
+    const out = await modelCall(
+      deps.llama.completeFim({
+        prefix: body.prefix,
+        suffix: body.suffix,
+        modelPath: fim.local.path,
+        modelVersion: metrics.model,
+        fimTokens: fim.local.spec.fimTokens ?? { prefix: '<|fim_prefix|>', suffix: '<|fim_suffix|>', middle: '<|fim_middle|>' },
+        maxTokens,
+        stop: single ? [...FIM_STOPS, '\n'] : FIM_STOPS,
+        sessionKey: fimSessionKey(c.var.who, c.var.client, body.sessionId),
+        signal,
+      }),
+    );
     metrics.inputTokens = out.inputTokens ?? 0;
     metrics.outputTokens = out.outputTokens ?? 0;
-  } else {
-    const release = lanes.cloud.acquire();
-    try {
-      const out = await deps.registry.fim(fim.entry.id, {
+    return { model: fim.model, text: out.text, ...(out.modelVersion ? { modelVersion: out.modelVersion } : {}) };
+  }
+  const release = lanes.cloud.acquire();
+  try {
+    const out = await modelCall(
+      deps.registry.fim(fim.entry.id, {
         model: fim.model,
         prefix: body.prefix,
         suffix: body.suffix,
         maxTokens,
         stop: single ? ['\n'] : ['\n\n\n'],
         signal,
-      });
-      text = out.text;
-      metrics.inputTokens = out.inputTokens ?? 0;
-      metrics.outputTokens = out.outputTokens ?? 0;
-    } finally {
-      release();
-    }
+      }),
+    );
+    metrics.inputTokens = out.inputTokens ?? 0;
+    metrics.outputTokens = out.outputTokens ?? 0;
+    return { model: fim.model, text: out.text };
+  } finally {
+    release();
   }
+}
+
+export async function executeCompleteTask(
+  c: Ctx,
+  rctx: AiRouteContext,
+  body: CompleteRunRequest,
+  signal: AbortSignal,
+  started: number,
+  metrics: RunMetrics,
+  ownFailed: OwnFailed,
+): Promise<TextRunResponse> {
+  const { deps, completions, resolver } = rctx;
+  const out = await runWithFallback(
+    rctx,
+    'complete',
+    signal,
+    metrics,
+    async (which): Promise<Choice<FimOut>> => {
+      const fim = await resolver.resolveComplete(which);
+      const provider = fim.entry?.id ?? '';
+      if (!fim.ok) return { ok: false, provider, model: fim.model, fail: fim.fail };
+      return { ok: true, provider, model: fim.model, pricing: '', run: () => runFim(c, rctx, body, fim, signal, metrics) };
+    },
+    ownFailed,
+  );
+  const { text, modelVersion } = out;
 
   metrics.outcome = 'ok';
   const durationMs = Math.max(0, deps.now() - started);
   const completionId = randomUUID();
-  completions.add(completionId, { provider: metrics.provider, model: fim.model }, deps.now());
+  completions.add(completionId, { provider: metrics.provider, model: out.model }, deps.now());
   void Promise.resolve(
     deps.store.addCounters({
       day: utcDay(deps.now()),
       kind: 'complete',
       provider: metrics.provider,
-      model: fim.model,
+      model: out.model,
       counters: {
         ok: 1,
         ...(text.trim() ? {} : { empty: 1 }),
@@ -135,6 +174,7 @@ export async function executeCompleteTask(
       ? { usage: { inputTokens: metrics.inputTokens, outputTokens: metrics.outputTokens } }
       : {}),
     durationMs,
+    ...(out.fallbackFrom ? { fallbackFrom: out.fallbackFrom } : {}),
   };
 }
 

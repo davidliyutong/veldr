@@ -4,11 +4,12 @@
 // and its own page (its endpoint and key, its models and which of them are
 // shown, the purposes that use it); admins add and remove them. Purposes
 // lists what each feature that is on uses: one picker per purpose that
-// chooses provider and model together. Opened at a row (openSettings
-// {page: 'aiproviders', row}), it shows that purpose (purpose.<id>) or provider
-// (provider:<id>).
+// chooses provider and model together, and under it the backup's where the
+// purpose takes one. Opened at a row (openSettings {page: 'aiproviders',
+// row}), it shows that purpose (purpose.<id>), its backup
+// (purpose.<id>.fallback) or provider (provider:<id>).
 
-import { Suspense, useEffect, useMemo, useRef, useState, type InputHTMLAttributes, type MouseEvent, type ReactNode } from 'react';
+import { Fragment, Suspense, useEffect, useMemo, useRef, useState, type InputHTMLAttributes, type MouseEvent, type ReactNode } from 'react';
 import { KeyRound, PlugZap, Trash2 } from 'lucide-react';
 import { t, type MessageKey } from '../i18n';
 import { openMenu, type MenuEntry } from '../contextMenu';
@@ -213,14 +214,26 @@ function ProvidersTab({ viewOnly, onOpen, onAddApi }: { viewOnly: boolean; onOpe
   );
 }
 
-/** Removes a provider after asking, naming the purposes that use it;
- * then done (its page goes back to the list). */
+/** The purposes and backups that use a provider: each choice's setting and
+ * name. */
+function choicesUsing(
+  provider: string,
+  purposes: readonly PurposeView[],
+  values: ReturnType<typeof useSettings.getState>['values'],
+): { key: string; title: string }[] {
+  const uses = (key: string, value: string) => parsePurpose(String(values[key]?.value ?? value))?.provider === provider;
+  return purposes.flatMap((pp) => [
+    ...(uses(pp.key, pp.value) ? [{ key: pp.key, title: purposeTitle(pp) }] : []),
+    ...(pp.fallback && uses(pp.fallback.key, pp.fallback.value)
+      ? [{ key: pp.fallback.key, title: t('aiProviders.purposes.backupOf', { purpose: purposeTitle(pp) }) }]
+      : []),
+  ]);
+}
+
+/** Removes a provider after asking, naming the purposes and backups that
+ * use it; then done (its page goes back to the list). */
 async function removeProvider(p: ProviderView, done: () => void = () => {}) {
-  const values = useSettings.getState().values;
-  const used = useProviders
-    .getState()
-    .purposes.filter((pp) => parsePurpose(String(values[pp.key]?.value ?? pp.value))?.provider === p.id)
-    .map(purposeTitle);
+  const used = choicesUsing(p.id, useProviders.getState().purposes, useSettings.getState().values).map((c) => c.title);
   if (
     !(await confirmDialog({
       title: t('aiProviders.remove.title', { provider: nameOf(p) }),
@@ -521,11 +534,11 @@ function ProviderPage({
   );
 }
 
-/** The purposes that use the provider, each a link to its row. */
+/** The purposes and backups that use the provider, each a link to its row. */
 function UsedBy({ provider, onPurposes }: { provider: ProviderView; onPurposes(): void }) {
   const purposes = useProviders((s) => s.purposes);
   const values = useSettings((s) => s.values);
-  const used = purposes.filter((pp) => parsePurpose(String(values[pp.key]?.value ?? pp.value))?.provider === provider.id);
+  const used = choicesUsing(provider.id, purposes, values);
   if (!used.length) return null;
   return (
     <SettingItem
@@ -533,17 +546,17 @@ function UsedBy({ provider, onPurposes }: { provider: ProviderView; onPurposes()
       data-provider-used-by=""
       wide={
         <div className="ui-flow ai-chips">
-          {used.map((pp) => (
+          {used.map((c) => (
             <button
-              key={pp.id}
+              key={c.key}
               type="button"
               className="ghost sm ai-chip"
               onClick={() => {
-                useStore.getState().setSettingsView({ row: pp.key });
+                useStore.getState().setSettingsView({ row: c.key });
                 onPurposes();
               }}
             >
-              {purposeTitle(pp)}
+              {c.title}
             </button>
           ))}
         </div>
@@ -846,6 +859,23 @@ export function purposeReadiness(
   return { status: 'ready', label: t('aiProviders.ready.ready') };
 }
 
+/** Whether a purpose's backup would stand in, in the words of ui/status.ts:
+ * in use while the own choice cannot run; what would keep it from running
+ * otherwise; attention when it is the own choice again (no backup at all). */
+export function backupReadiness(
+  backup: string,
+  own: string,
+  ownStatus: Status,
+  providers: readonly ProviderView[],
+  models: ReturnType<typeof useProviders.getState>['models'],
+): { status: Status; label: string } {
+  if (!backup) return { status: 'off', label: t('aiProviders.picker.none') };
+  if (backup.trim() === own.trim()) return { status: 'attention', label: t('aiProviders.ready.backupSame') };
+  const ready = purposeReadiness(backup, providers, models);
+  if (ready.status === 'ready' && ownStatus === 'attention') return { status: 'ready', label: t('aiProviders.ready.backupInUse') };
+  return ready;
+}
+
 function PurposesTab({
   viewOnly,
   back,
@@ -894,34 +924,73 @@ function PurposesTab({
             const desc = purposeDescription(pp);
             const v = parsePurpose(value);
             const ready = purposeReadiness(value, providers, models);
+            const providerLink = (id: string | undefined, from: string) =>
+              id &&
+              providers.some((x) => x.id === id) && (
+                <button type="button" className="link ai-purpose-provider" onClick={() => onOpenProvider(id, from)}>
+                  {t('aiProviders.purposes.openProviderNamed', { provider: providerLabel(id) })}
+                </button>
+              );
             return (
-              <SettingItem
-                key={pp.id}
-                className={`ai-purpose ${focus === pp.key ? 'asked' : ''}`}
-                data-key={pp.key}
-                data-ready={ready.status}
-                title={purposeTitle(pp)}
-                description={desc}
-                control={
-                  <ModelPicker
-                    purpose={pp}
-                    value={value}
-                    disabledReason={viewOnly ? 'viewOnly' : undefined}
-                    canAdd={!viewOnly}
-                    aria-label={purposeTitle(pp)}
-                    onChange={(next) => void setSetting(pp.key, next)}
-                  />
-                }
-              >
-                <div className="ai-purpose-foot small">
-                  <StatusBadge status={ready.status}>{ready.label}</StatusBadge>
-                  {v && providers.some((x) => x.id === v.provider) && (
-                    <button type="button" className="link ai-purpose-provider" onClick={() => onOpenProvider(v.provider, pp.key)}>
-                      {t('aiProviders.purposes.openProviderNamed', { provider: providerLabel(v.provider) })}
-                    </button>
-                  )}
-                </div>
-              </SettingItem>
+              <Fragment key={pp.id}>
+                <SettingItem
+                  className={`ai-purpose ${focus === pp.key ? 'asked' : ''}`}
+                  data-key={pp.key}
+                  data-ready={ready.status}
+                  title={purposeTitle(pp)}
+                  description={desc}
+                  control={
+                    <ModelPicker
+                      purpose={pp}
+                      value={value}
+                      disabledReason={viewOnly ? 'viewOnly' : undefined}
+                      canAdd={!viewOnly}
+                      aria-label={purposeTitle(pp)}
+                      onChange={(next) => void setSetting(pp.key, next)}
+                    />
+                  }
+                >
+                  <div className="ai-purpose-foot small">
+                    <StatusBadge status={ready.status}>{ready.label}</StatusBadge>
+                    {providerLink(v?.provider, pp.key)}
+                  </div>
+                </SettingItem>
+                {pp.fallback &&
+                  (() => {
+                    const fb = pp.fallback;
+                    const backup = String(values[fb.key]?.value ?? fb.value);
+                    const state = backupReadiness(backup, value, ready.status, providers, models);
+                    return (
+                      <SettingItem
+                        className={`ai-purpose ${focus === fb.key ? 'asked' : ''}`}
+                        data-key={fb.key}
+                        data-ready={state.status}
+                        title={t('aiProviders.purposes.backup')}
+                        description={t('aiProviders.purposes.backupDesc')}
+                        control={
+                          <ModelPicker
+                            purpose={pp}
+                            value={backup}
+                            offLabel={t('aiProviders.picker.none')}
+                            disabledReason={
+                              viewOnly ? 'viewOnly' : !v && !backup ? { text: t('aiProviders.purposes.backupNeedsOwn') } : undefined
+                            }
+                            canAdd={!viewOnly}
+                            aria-label={t('aiProviders.purposes.backupOf', { purpose: purposeTitle(pp) })}
+                            onChange={(next) => void setSetting(fb.key, next)}
+                          />
+                        }
+                      >
+                        {backup && (
+                          <div className="ai-purpose-foot small">
+                            <StatusBadge status={state.status}>{state.label}</StatusBadge>
+                            {providerLink(parsePurpose(backup)?.provider, fb.key)}
+                          </div>
+                        )}
+                      </SettingItem>
+                    );
+                  })()}
+              </Fragment>
             );
           })}
         </section>

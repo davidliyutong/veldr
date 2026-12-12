@@ -1,7 +1,8 @@
 // The AI assistant's settings (docs/features/43-ai-assistant.md). Which
 // model each task uses is a purpose of the AI provider registry
 // (purpose.ai.<task>, backend/features/providers): one value names the
-// provider and its model, '' is off. Here: how commit messages are
+// provider and its model, '' is off; purpose.ai.<task>.fallback names the
+// backup it runs on when that one cannot. Here: how commit messages are
 // written, the translation's default language, dictation's polish, and
 // inline completion's tuning. Dictation's push-to-talk is a command with
 // keys (ai.pushToTalk, kernel/config/keybindings), bound where every other
@@ -14,11 +15,20 @@ import type { PurposeDecl } from '#features/providers/types.ts';
 export const AI_TEXT_TASKS = ['commit', 'review', 'explain', 'translate', 'polish'] as const;
 export type AiTextTask = (typeof AI_TEXT_TASKS)[number];
 
-/** The AI assistant's purposes: its text tasks, inline completion and dictation. */
+/** The AI assistant's purposes: its text tasks, inline completion and
+ * dictation. Each that more than one model can serve takes a backup;
+ * dictation has one model that transcribes (the local engine's). */
 export const AI_PURPOSES: readonly PurposeDecl[] = [
   // An agent may run on its own default model.
-  ...AI_TEXT_TASKS.map((task, i): PurposeDecl => ({ id: `ai.${task}`, plugin: 'ai', needs: 'text', order: 100 + i, allowDefault: true })),
-  { id: 'ai.complete', plugin: 'ai', needs: 'fim', order: 110 },
+  ...AI_TEXT_TASKS.map((task, i): PurposeDecl => ({
+    id: `ai.${task}`,
+    plugin: 'ai',
+    needs: 'text',
+    order: 100 + i,
+    allowDefault: true,
+    fallback: true,
+  })),
+  { id: 'ai.complete', plugin: 'ai', needs: 'fim', order: 110, fallback: true },
   { id: 'ai.speech', plugin: 'ai', needs: 'speech', order: 111 },
 ];
 

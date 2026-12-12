@@ -9,7 +9,7 @@ import type { ModelManager } from '../models/manager.ts';
 import type { LlamaWorkerManager } from '../native/llama.ts';
 import type { RuntimeInstallStatus } from '../native/runtime-manager.ts';
 import type { SpeechWorkerManager } from '../native/speech.ts';
-import type { ReviewRunRequest, ReviewRunResponse } from '../protocol.ts';
+import type { FallbackFrom, ReviewRunRequest, ReviewRunResponse } from '../protocol.ts';
 import type { SubscriptionRunner } from '../providers/subscription.ts';
 import type { AiLanes, AiResolver } from '../resolver.ts';
 import type { CompletionLog } from '../stats.ts';
@@ -59,6 +59,8 @@ export interface RunMetrics {
   inputTokens: number;
   outputTokens: number;
   cacheHits: number;
+  /** The own choice the backup stood in for (provider and model are the backup's). */
+  fallbackFrom?: FallbackFrom;
 }
 
 /** Whose dictation habits a request reads and adds to: the user of the

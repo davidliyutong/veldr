@@ -234,9 +234,10 @@ export function AiSettingsPage({ defs, rows, lead, footer, machine, viewOnly }: 
   );
 }
 
-/** Read-only summary of each task's assigned model, isolation tier, and status,
- * linking directly to AI Providers › Purposes (and Local models for runtime)
- * so model pickers and runtime controls exist in one canonical place. */
+/** Read-only summary of each task's assigned model and backup, isolation
+ * tier, and status (the backup in use, and why), linking directly to AI
+ * Providers › Purposes (and Local models for runtime) so model pickers and
+ * runtime controls exist in one canonical place. */
 function TaskModelsSummary({ hasRuntime }: { hasRuntime: boolean }) {
   const values = useSettings((s) => s.values);
   const status = useAi((s) => s.status);
@@ -275,13 +276,17 @@ function TaskModelsSummary({ hasRuntime }: { hasRuntime: boolean }) {
           const value = String(values[key]?.value ?? '');
           const parsed = parsePurpose(value);
           const info = status?.tasks[task];
-          const why = value && info && !info.ready && info.reason ? reasonText(info.reason) : undefined;
+          const backup = value ? parsePurpose(String(values[`${key}.fallback`]?.value ?? '')) : undefined;
+          const why =
+            value && info && !info.ready && info.reason
+              ? reasonText(info.reason)
+              : value && info?.fallbackFrom
+                ? t('ai.fallback.inUse', { why: reasonText(info.fallbackFrom.reason) })
+                : undefined;
           const isolation = value && info?.isolation ? info.isolation : undefined;
-          const assigned = parsed
-            ? parsed.model
-              ? `${providerName(parsed.provider)} · ${parsed.model}`
-              : providerName(parsed.provider)
-            : t('aiProviders.models.notConfigured');
+          const named = (p: { provider: string; model: string }) =>
+            p.model ? `${providerName(p.provider)} · ${p.model}` : providerName(p.provider);
+          const assigned = parsed ? named(parsed) : t('aiProviders.models.notConfigured');
           return (
             <SettingItem
               key={task}
@@ -297,7 +302,14 @@ function TaskModelsSummary({ hasRuntime }: { hasRuntime: boolean }) {
                   </Tooltip>
                 )
               }
-              description={why && <span className="ai-task-why">{why}</span>}
+              description={
+                (why || backup) && (
+                  <>
+                    {backup && <span className="ai-task-backup">{t('ai.fallback.named', { source: named(backup) })}</span>}
+                    {why && <span className="ai-task-why">{why}</span>}
+                  </>
+                )
+              }
               control={
                 <button
                   type="button"

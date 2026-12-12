@@ -19,6 +19,7 @@ import type {
   CommitRunRequest,
   ExplainRunRequest,
   PolishRunRequest,
+  ReviewItemResult,
   ReviewRunRequest,
   ReviewRunResponse,
   TextRunResponse,
@@ -41,23 +42,36 @@ export interface BuiltTaskPrompt {
 
 /** Pure cache-hydration lookup for review: never invokes a provider, never
  * occupies a concurrency slot, never emits ai.run audit rows, and never
- * inflates ai_usage_daily request counts. */
+ * inflates ai_usage_daily request counts. A hunk the purpose's own choice
+ * has not explained shows what its backup wrote, naming the backup. */
 export async function executeReviewCacheOnly(c: Ctx, rctx: AiRouteContext, body: ReviewRunRequest): Promise<Response> {
   const { deps } = rctx;
-  const chosen = parsePurpose(deps.registry.purposeValue(taskPurpose('review')));
+  const purpose = taskPurpose('review');
+  const chosen = parsePurpose(deps.registry.purposeValue(purpose));
   if (!chosen) throw new ProviderFail('not_configured', 400, {}, { message: 'no model chosen for review' });
-  if (!deps.runReview) throw new Fail('provider_unavailable', 503, 'Git review is not enabled in this build');
-  const { provider, model } = chosen;
+  const runReview = deps.runReview;
+  if (!runReview) throw new Fail('provider_unavailable', 503, 'Git review is not enabled in this build');
   const ts = linkTaskSignal(c.req.raw.signal, deps.hubSignal(), deps.limits.timeoutMs.review);
-  try {
-    const res = await deps.runReview(body, {
-      provider,
-      model,
+  const lookup = (o: { provider: string; model: string }) =>
+    runReview(body, {
+      ...o,
       signal: ts.signal,
       generate: async () => {
         throw new Fail('internal', 500, 'cacheOnly review cannot invoke provider');
       },
     });
+  try {
+    const res = await lookup(chosen);
+    const backup = deps.registry.hasFallback(purpose) ? parsePurpose(deps.registry.purposeValue(purpose, 'fallback')) : undefined;
+    const missed = (i: ReviewItemResult | undefined) => i?.status === 'unavailable' && i.reason === 'cache_miss';
+    if (backup && res.items.some(missed)) {
+      // The same files and hunks, so the same items in the same order.
+      const other = await lookup(backup);
+      res.items = res.items.map((item, i) => {
+        const b = other.items[i];
+        return missed(item) && b?.status === 'cached' && b.hunkId === item.hunkId ? { ...b, provider: backup.provider } : item;
+      });
+    }
     return noStoreJson(c, res);
   } catch (e) {
     if (ts.signal.aborted) throw failForAbort(ts);
@@ -162,11 +176,13 @@ export function postProcessTextOutput(task: PromptTextRunRequest['task'], text: 
   return text;
 }
 
+/** Runs a text task on exec. prompt builds the task's prompt once, inside
+ * the first attempt's slot, and gives it again to its backup's. */
 export async function executeTextTask(
-  c: Ctx,
   rctx: AiRouteContext,
   exec: TextExec,
   body: PromptTextRunRequest,
+  prompt: () => Promise<BuiltTaskPrompt>,
   signal: AbortSignal,
   started: number,
   metrics: RunMetrics,
@@ -174,7 +190,7 @@ export async function executeTextTask(
   const { deps } = rctx;
   const release = exec.lane.acquire();
   try {
-    const { system, user, truncated, stagedFiles, translateNonce } = await buildTaskPrompt(c, rctx, body, signal);
+    const { system, user, truncated, stagedFiles, translateNonce } = await prompt();
     const gen = await exec.invoke({
       task: body.task,
       model: exec.model,

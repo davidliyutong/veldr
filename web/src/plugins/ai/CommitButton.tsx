@@ -100,7 +100,7 @@ export function CommitButton(props: GitCommitActionProps) {
         cur.draft === snap.draft &&
         cur.amend === snap.amend;
       setTruncated(Boolean(res.truncated));
-      setSource(sourceLabel(res.provider, res.model));
+      setSource(sourceLabel(res.provider, res.model, !!res.fallbackFrom));
       if (unchanged) {
         onApplyDraft(res.text);
         // A message the user had written is put back by Undo.

@@ -89,7 +89,7 @@ interface BatchState {
   clearing?: boolean;
   /** The entry and model the batch ran on: the last answer's (the model
    * the provider reported when it explained anything). */
-  source?: { provider: string; model: string };
+  source?: { provider: string; model: string; fallback?: boolean };
 }
 
 type BatchFileEntry = GitBatchReviewProps['files'][number];
@@ -304,7 +304,7 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
           ac.signal,
         );
         liveItems.push(...res.items);
-        source = { provider: res.provider, model: res.model };
+        source = { provider: res.provider, model: res.model, fallback: !!res.fallbackFrom };
       }
 
       if (ac.signal.aborted) return;
@@ -351,8 +351,10 @@ export function BatchReviewButton(props: GitBatchReviewProps) {
   };
 
   // What the batch runs on: its answer's, else the purpose's while it runs.
-  const runsOn = batch.source ?? (reviewTask?.provider ? { provider: reviewTask.provider, model: reviewTask.model } : undefined);
-  const runsOnLabel = runsOn ? sourceLabel(runsOn.provider, runsOn.model) : '';
+  const runsOn =
+    batch.source ??
+    (reviewTask?.provider ? { provider: reviewTask.provider, model: reviewTask.model, fallback: !!reviewTask.fallbackFrom } : undefined);
+  const runsOnLabel = runsOn ? sourceLabel(runsOn.provider, runsOn.model, runsOn.fallback) : '';
 
   const drawer = (
     <>

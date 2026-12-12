@@ -14,6 +14,7 @@ import { setLocale, t } from '../i18n';
 import { AiPage } from '../ai/AiPage';
 import { ModelChecklist } from '../ai/ModelChecklist';
 import { ModelPicker } from '../ai/ModelPicker';
+import { purposeTitle } from '../ai/labels';
 import { ProviderError, providerErrorText, providersApi, providersMessage, useProviders } from '../ai/providers';
 import { registerProviderPanel } from '../ai/panels';
 import { StatusBadge } from '../ui';
@@ -318,6 +319,45 @@ describe('purposes', () => {
     expect(back.textContent).toContain(t('aiProviders.purposes.backTo'));
     await act(async () => back.click());
     expect(row()).not.toBeNull();
+  });
+
+  it('chooses a backup under a purpose that takes one, and says when it stands in', async () => {
+    list.purposes[0] = { ...list.purposes[0]!, fallback: { key: 'purpose.ai.commit.fallback', value: '' } };
+    list.providers[0] = api({ id: 'work', name: 'Work', enabled: false });
+    const set = (own: string, backup: string) =>
+      useSettings.setState({
+        values: {
+          'purpose.ai.commit': { value: own, source: 'global' },
+          'purpose.ai.commit.fallback': { value: backup, source: 'global' },
+        },
+      });
+    set('work/gpt-5-mini', 'claude/');
+    useStore.getState().openSettings({ page: 'aiproviders', row: 'purpose.ai.commit.fallback' });
+    await act(async () => root.render(createElement(AiPage, { viewOnly: false, visit: 0, section: () => null })));
+    await flush();
+    const backup = () => host.querySelector('.ai-purpose[data-key="purpose.ai.commit.fallback"]')!;
+    // Opened at the backup's row; the own choice's provider is off, so the backup stands in.
+    expect(backup().classList.contains('asked')).toBe(true);
+    expect(backup().textContent).toContain(t('aiProviders.purposes.backup'));
+    expect(backup().getAttribute('data-ready')).toBe('ready');
+    expect(backup().textContent).toContain(t('aiProviders.ready.backupInUse'));
+    // A chat's purpose takes none.
+    expect(host.querySelector('.ai-purpose[data-key="purpose.chat.claude.fallback"]')).toBeNull();
+    // The backup's provider says the backup uses it, and Back returns to the backup.
+    await act(async () => backup().querySelector<HTMLButtonElement>('.ai-purpose-provider')!.click());
+    expect(host.querySelector('[data-provider-used-by]')!.textContent).toContain(
+      t('aiProviders.purposes.backupOf', { purpose: purposeTitle(list.purposes[0]!) }),
+    );
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-action="back"]')!.click());
+
+    // The own choice again is no backup.
+    await act(async () => set('claude/', 'claude/'));
+    expect(backup().getAttribute('data-ready')).toBe('attention');
+    expect(backup().textContent).toContain(t('aiProviders.ready.backupSame'));
+
+    // With the purpose off, a backup waits for its own choice.
+    await act(async () => set('', ''));
+    expect(backup().querySelector('[aria-disabled="true"]')).not.toBeNull();
   });
 });
 

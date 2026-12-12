@@ -1,9 +1,12 @@
 // Provider, subscription, local-model, and speech resolution for the Hub AI
 // Assistant. Separates purpose/engine readiness and pricing heuristics from
 // HTTP route registration so resolution rules can be unit-tested directly.
+// A task resolves its purpose's own choice or its backup (which); what a
+// model's call fails with is marked (modelCall), so that only the model's
+// own failures move a task to its backup (canFallBack).
 import { ProviderFail, type ProviderInfo } from '#features/providers/errors.ts';
 import { parsePurpose } from '#features/providers/purpose.ts';
-import type { Registry } from '#features/providers/registry.ts';
+import type { Registry, Which } from '#features/providers/registry.ts';
 import { isApiEntry, type Entry } from '#features/providers/types.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { ConcurrencyLane } from './limits.ts';
@@ -64,15 +67,44 @@ export interface AiResolver {
     task: AiTextTask,
     signal: AbortSignal,
     getSubs?: (sig: AbortSignal) => Promise<Map<string, SubscriptionStatus>>,
+    which?: Which,
   ): Promise<TextResolution>;
   taskStatus(
     task: AiTextTask,
     signal: AbortSignal,
     getSubs: (sig: AbortSignal) => Promise<Map<string, SubscriptionStatus>>,
   ): Promise<TaskAvailability>;
-  resolveComplete(): Promise<CompleteResolution>;
+  resolveComplete(which?: Which): Promise<CompleteResolution>;
+  /** Inline completion's readiness, as taskStatus says a text task's. */
+  completeStatus(): Promise<TaskAvailability>;
+  /** Whether a task has a backup to run on (its own choice set, the backup another). */
+  hasFallback(task: AiTextTask | 'complete'): boolean;
   speechReady(): { ok: true } | { ok: false; code: string };
   resolveSpeechModels(): SpeechModels | undefined;
+}
+
+/** The failures of models' calls (modelCall), as opposed to the hub's own
+ * (a machine offline, a prompt that cannot be built). */
+const modelFailures = new WeakSet<object>();
+
+/** A model's call, whose failure marks itself as the model's. */
+export function modelCall<T>(p: Promise<T>): Promise<T> {
+  return p.catch((e: unknown) => {
+    if (e !== null && typeof e === 'object') modelFailures.add(e);
+    throw e;
+  });
+}
+
+/** What a model's call fails with that its backup would not change: a
+ * cancel, and the hub's own limits (too many requests at once, a local
+ * model still loading, which answers at once rather than wait). */
+const NOT_THE_MODELS = new Set(['cancelled', 'busy', 'warming']);
+
+/** Whether a task's attempt failed in a way its backup may answer: its
+ * model's call failed, and the task itself was not cancelled or timed out. */
+export function canFallBack(e: unknown, signal: AbortSignal): boolean {
+  if (signal.aborted || e === null || typeof e !== 'object' || !modelFailures.has(e)) return false;
+  return !(e instanceof Fail && NOT_THE_MODELS.has(e.code));
 }
 
 /** The pricing table's provider key (`shared/pricing`), or '' when unknown. */
@@ -165,8 +197,9 @@ export function createAiResolver(deps: AiResolverDeps, lanes: AiLanes): AiResolv
     task: AiTextTask,
     signal: AbortSignal,
     getSubs: (sig: AbortSignal) => Promise<Map<string, SubscriptionStatus>> = subscriptionStatuses,
+    which: Which = 'own',
   ): Promise<TextResolution> {
-    const r = await deps.registry.resolve(taskPurpose(task));
+    const r = await deps.registry.resolve(taskPurpose(task), which);
     if (!r.ok) {
       const e = r.detail.provider ? deps.registry.get(r.detail.provider) : undefined;
       const isolation =
@@ -183,7 +216,7 @@ export function createAiResolver(deps: AiResolverDeps, lanes: AiLanes): AiResolv
     const e = r.entry;
     const base = { provider: e.id, providerType: e.type, model: r.model, pricing: pricingOf(e) };
     if (isApiEntry(e)) {
-      return { ok: true, exec: { ...base, cloud: true, lane: lanes.cloud, invoke: (req) => deps.registry.generate(e.id, req) } };
+      return { ok: true, exec: { ...base, cloud: true, lane: lanes.cloud, invoke: (req) => modelCall(deps.registry.generate(e.id, req)) } };
     }
     if (e.type === 'agent') {
       const runner = deps.subscriptions;
@@ -205,7 +238,7 @@ export function createAiResolver(deps: AiResolverDeps, lanes: AiLanes): AiResolv
           isolation,
           cloud: true,
           lane: lanes.subscription,
-          invoke: (req) => runner.run({ ...req, kind: e.kind }).catch(ofEntry(info)),
+          invoke: (req) => modelCall(runner.run({ ...req, kind: e.kind }).catch(ofEntry(info))),
         },
       };
     }
@@ -213,17 +246,19 @@ export function createAiResolver(deps: AiResolverDeps, lanes: AiLanes): AiResolv
     if (typeof m === 'string') return failed(m, m === 'model_unavailable' ? 400 : 503, e, r.model);
     return {
       ok: true,
-      exec: { ...base, cloud: false, lane: lanes.local, invoke: (req) => deps.llama.generateText({ ...req, modelPath: m.path }) },
+      exec: {
+        ...base,
+        cloud: false,
+        lane: lanes.local,
+        invoke: (req) => modelCall(deps.llama.generateText({ ...req, modelPath: m.path })),
+      },
     };
   }
 
-  /** The readiness of a task as /status reports it. */
-  async function taskStatus(
-    task: AiTextTask,
-    signal: AbortSignal,
-    getSubs: (sig: AbortSignal) => Promise<Map<string, SubscriptionStatus>>,
-  ): Promise<TaskAvailability> {
-    const r = await resolveText(task, signal, getSubs);
+  const hasFallback = (task: AiTextTask | 'complete'): boolean => deps.registry.hasFallback(taskPurpose(task));
+
+  /** A resolution's readiness as /status reports it. */
+  function availability(r: TextResolution): TaskAvailability {
     if (r.ok) {
       return {
         ready: true,
@@ -245,9 +280,52 @@ export function createAiResolver(deps: AiResolverDeps, lanes: AiLanes): AiResolv
     };
   }
 
+  /** What runs a task now: its own choice when it can be used, else its
+   * backup when that can, else its own choice and why not. */
+  function effective(own: TaskAvailability, backup: TaskAvailability | undefined): TaskAvailability {
+    if (own.ready || !backup?.ready) return own;
+    return { ...backup, fallbackFrom: { provider: own.provider, model: own.model, reason: own.reason ?? 'provider_unavailable' } };
+  }
+
+  /** The readiness of a task as /status reports it. */
+  async function taskStatus(
+    task: AiTextTask,
+    signal: AbortSignal,
+    getSubs: (sig: AbortSignal) => Promise<Map<string, SubscriptionStatus>>,
+  ): Promise<TaskAvailability> {
+    const own = availability(await resolveText(task, signal, getSubs));
+    if (own.ready || !hasFallback(task)) return own;
+    return effective(own, availability(await resolveText(task, signal, getSubs, 'fallback')));
+  }
+
+  function completeAvailability(fim: CompleteResolution): TaskAvailability {
+    return fim.ok
+      ? {
+          ready: true,
+          provider: fim.entry.id,
+          providerType: fim.entry.type,
+          model: fim.local ? `${fim.model}@${fim.local.version}` : fim.model,
+          cloud: !fim.local,
+        }
+      : {
+          ready: false,
+          provider: fim.entry?.id ?? '',
+          ...(fim.entry ? { providerType: fim.entry.type } : {}),
+          model: fim.model,
+          reason: fim.fail.code,
+          cloud: !!fim.entry && fim.entry.type !== 'local',
+        };
+  }
+
+  async function completeStatus(): Promise<TaskAvailability> {
+    const own = completeAvailability(await resolveComplete());
+    if (own.ready || !hasFallback('complete')) return own;
+    return effective(own, completeAvailability(await resolveComplete('fallback')));
+  }
+
   /** What inline completion uses: an API entry's FIM endpoint or a local model. */
-  async function resolveComplete(): Promise<CompleteResolution> {
-    const r = await deps.registry.resolve(taskPurpose('complete'));
+  async function resolveComplete(which: Which = 'own'): Promise<CompleteResolution> {
+    const r = await deps.registry.resolve(taskPurpose('complete'), which);
     if (!r.ok) return { ok: false, fail: new ProviderFail(r.code, r.status, infoOf(r.detail)), model: r.detail.model ?? '' };
     if (r.entry.type === 'local') {
       const m = localModel(r.model, 'fim');
@@ -297,6 +375,8 @@ export function createAiResolver(deps: AiResolverDeps, lanes: AiLanes): AiResolv
     resolveText,
     taskStatus,
     resolveComplete,
+    completeStatus,
+    hasFallback,
     speechReady,
     resolveSpeechModels,
   };

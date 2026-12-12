@@ -1074,12 +1074,18 @@
     "settings.plugins.vscode.enabled",
     "settings.plugins.whiteboard.enabled",
     "settings.purpose.ai.commit",
+    "settings.purpose.ai.commit.fallback",
     "settings.purpose.ai.complete",
+    "settings.purpose.ai.complete.fallback",
     "settings.purpose.ai.explain",
+    "settings.purpose.ai.explain.fallback",
     "settings.purpose.ai.polish",
+    "settings.purpose.ai.polish.fallback",
     "settings.purpose.ai.review",
+    "settings.purpose.ai.review.fallback",
     "settings.purpose.ai.speech",
     "settings.purpose.ai.translate",
+    "settings.purpose.ai.translate.fallback",
     "settings.purpose.chat.$agent",
     "settings.remote.cloud.publish",
     "settings.remote.cloud.url",
@@ -2399,22 +2405,40 @@
     "purpose.ai.commit": {
       "growing": true
     },
+    "purpose.ai.commit.fallback": {
+      "growing": true
+    },
     "purpose.ai.complete": {
+      "growing": true
+    },
+    "purpose.ai.complete.fallback": {
       "growing": true
     },
     "purpose.ai.explain": {
       "growing": true
     },
+    "purpose.ai.explain.fallback": {
+      "growing": true
+    },
     "purpose.ai.polish": {
       "growing": true
     },
+    "purpose.ai.polish.fallback": {
+      "growing": true
+    },
     "purpose.ai.review": {
+      "growing": true
+    },
+    "purpose.ai.review.fallback": {
       "growing": true
     },
     "purpose.ai.speech": {
       "growing": true
     },
     "purpose.ai.translate": {
+      "growing": true
+    },
+    "purpose.ai.translate.fallback": {
       "growing": true
     },
     "purpose.chat.agy": {
@@ -2747,12 +2771,18 @@
     "plugins.vscode.enabled": "backend",
     "plugins.whiteboard.enabled": "backend",
     "purpose.ai.commit": "backend",
+    "purpose.ai.commit.fallback": "backend",
     "purpose.ai.complete": "backend",
+    "purpose.ai.complete.fallback": "backend",
     "purpose.ai.explain": "backend",
+    "purpose.ai.explain.fallback": "backend",
     "purpose.ai.polish": "backend",
+    "purpose.ai.polish.fallback": "backend",
     "purpose.ai.review": "backend",
+    "purpose.ai.review.fallback": "backend",
     "purpose.ai.speech": "backend",
     "purpose.ai.translate": "backend",
+    "purpose.ai.translate.fallback": "backend",
     "purpose.chat.agy": "backend",
     "purpose.chat.claude": "backend",
     "purpose.chat.codex": "backend",
@@ -2962,12 +2992,18 @@
     "plugins.vscode.enabled": false,
     "plugins.whiteboard.enabled": true,
     "purpose.ai.commit": "",
+    "purpose.ai.commit.fallback": "",
     "purpose.ai.complete": "",
+    "purpose.ai.complete.fallback": "",
     "purpose.ai.explain": "",
+    "purpose.ai.explain.fallback": "",
     "purpose.ai.polish": "",
+    "purpose.ai.polish.fallback": "",
     "purpose.ai.review": "",
+    "purpose.ai.review.fallback": "",
     "purpose.ai.speech": "",
     "purpose.ai.translate": "",
+    "purpose.ai.translate.fallback": "",
     "purpose.chat.agy": "agy/",
     "purpose.chat.claude": "claude/",
     "purpose.chat.codex": "codex/",

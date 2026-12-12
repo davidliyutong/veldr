@@ -358,7 +358,8 @@ export function createInlineCompletionsProvider(
           !postPos ||
           postPos.lineNumber !== position.lineNumber ||
           postPos.column !== position.column ||
-          (expectedVer && res.modelVersion && res.modelVersion !== expectedVer)
+          // Another model's answer (the status is stale), unless the backup gave it.
+          (expectedVer && res.modelVersion && res.modelVersion !== expectedVer && !res.fallbackFrom)
         ) {
           return { items: [] };
         }

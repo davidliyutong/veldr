@@ -9,7 +9,7 @@ import type { LlamaWorkerManager } from './native/llama.ts';
 import type { SpeechWorkerManager } from './native/speech.ts';
 import { SUBSCRIPTION_KINDS, type SubscriptionRunner, type SubscriptionStatus } from './providers/subscription.ts';
 import type { GenerateRequest, GenerateResult } from './providers/types.ts';
-import { createAiResolver, pricingOf, type AiLanes } from './resolver.ts';
+import { canFallBack, createAiResolver, pricingOf, type AiLanes } from './resolver.ts';
 
 const baseEntry = { name: 'test', enabled: true, visibleModels: [], manualModels: [] };
 
@@ -36,6 +36,7 @@ function makeDeps(
     get?: Registry['get'];
     purposeValue?: Registry['purposeValue'];
     generate?: Registry['generate'];
+    hasFallback?: Registry['hasFallback'];
     subscriptions?: SubscriptionRunner;
     llamaAvailable?: boolean;
     llamaGenerateText?: LlamaWorkerManager['generateText'];
@@ -47,6 +48,7 @@ function makeDeps(
     resolve: overrides.resolve ?? (async () => ({ ok: false as const, code: 'not_configured', status: 400, detail: {} })),
     get: overrides.get ?? (() => undefined),
     purposeValue: overrides.purposeValue ?? (() => ''),
+    hasFallback: overrides.hasFallback ?? (() => false),
     generate:
       overrides.generate ??
       (async (_id: string, req: GenerateRequest): Promise<GenerateResult> => ({ text: `api:${req.user}`, model: req.model })),
@@ -289,6 +291,96 @@ describe('createAiResolver', () => {
       reason: 'model_not_installed',
       cloud: false,
     });
+  });
+
+  test('taskStatus and completeStatus name the backup, and what it stands in for, while the own choice cannot be used', async () => {
+    const localEntry: Entry = { ...baseEntry, id: 'local', type: 'local' };
+    const apiEntry: Entry = { ...baseEntry, id: 'openai', type: 'openai', baseUrl: 'https://api.openai.com/v1' };
+    const fimEntry: Entry = {
+      ...baseEntry,
+      id: 'ds',
+      type: 'openai-compatible',
+      baseUrl: 'https://api.deepseek.com/beta',
+      fim: 'completions-suffix',
+    };
+    const getSubs = async () => new Map<string, SubscriptionStatus>();
+    // The own choice is a local engine's model, not installed; the backup an API's.
+    const resolve: Registry['resolve'] = async (id, which) => {
+      const fim = id === 'ai.complete';
+      if (which === 'fallback') return fim ? okRes(fimEntry, 'deepseek-coder', 'fim') : okRes(apiEntry, 'gpt-5-mini');
+      return fim ? okRes(localEntry, 'qwen2.5-coder-1.5b-fim', 'fim') : okRes(localEntry, 'qwen2.5-1.5b-instruct');
+    };
+    const withBackup = createAiResolver(makeDeps({ resolve, hasFallback: () => true }), makeLanes());
+    expect(await withBackup.taskStatus('explain', signal, getSubs)).toEqual({
+      ready: true,
+      provider: 'openai',
+      providerType: 'openai',
+      model: 'gpt-5-mini',
+      cloud: true,
+      fallbackFrom: { provider: 'local', model: 'qwen2.5-1.5b-instruct', reason: 'model_not_installed' },
+    });
+    expect(await withBackup.completeStatus()).toEqual({
+      ready: true,
+      provider: 'ds',
+      providerType: 'openai-compatible',
+      model: 'deepseek-coder',
+      cloud: true,
+      fallbackFrom: { provider: 'local', model: 'qwen2.5-coder-1.5b-fim', reason: 'model_not_installed' },
+    });
+
+    // Without a backup, or with one that cannot be used either: the own choice and why.
+    const own = {
+      ready: false,
+      provider: 'local',
+      providerType: 'local',
+      model: 'qwen2.5-1.5b-instruct',
+      reason: 'model_not_installed',
+      cloud: false,
+    };
+    expect(await createAiResolver(makeDeps({ resolve }), makeLanes()).taskStatus('explain', signal, getSubs)).toEqual(own);
+    const bothOut: Registry['resolve'] = async (id, which) =>
+      which === 'fallback'
+        ? { ok: false, code: 'provider_disabled', status: 503, detail: { provider: 'openai', model: 'gpt-5-mini' } }
+        : resolve(id);
+    expect(
+      await createAiResolver(makeDeps({ resolve: bothOut, hasFallback: () => true }), makeLanes()).taskStatus('explain', signal, getSubs),
+    ).toEqual(own);
+  });
+
+  test('a model call failure is marked, so only the model failing moves a task to its backup', async () => {
+    const apiEntry: Entry = { ...baseEntry, id: 'openai', type: 'openai', baseUrl: 'https://api.openai.com/v1' };
+    let fail: Error = new ProviderFail('rate_limited', 429, { id: 'openai' });
+    const resolver = createAiResolver(
+      makeDeps({
+        resolve: async () => okRes(apiEntry, 'gpt-5-mini'),
+        generate: async () => {
+          throw fail;
+        },
+      }),
+      makeLanes(),
+    );
+    const r = await resolver.resolveText('explain', signal);
+    if (!r.ok) throw new Error('expected a resolution');
+    const req = { task: 'explain' as const, model: 'gpt-5-mini', system: 's', user: 'u', maxOutputTokens: 8, signal };
+    const caught = () =>
+      r.exec.invoke(req).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+
+    expect(canFallBack(await caught(), signal)).toBe(true);
+    // Not a model's: thrown elsewhere (a machine offline while building a prompt).
+    expect(canFallBack(new Fail('offline', 503, 'offline'), signal)).toBe(false);
+    // The hub's own limits and a cancel stay what they are.
+    for (const code of ['busy', 'warming', 'cancelled']) {
+      fail = new Fail(code, 503, code);
+      expect(canFallBack(await caught(), signal)).toBe(false);
+    }
+    // A task cancelled or timed out does not go on to its backup.
+    fail = new ProviderFail('provider_error', 502, { id: 'openai' });
+    const ac = new AbortController();
+    ac.abort();
+    expect(canFallBack(await caught(), ac.signal)).toBe(false);
   });
 
   test('resolveComplete handles local FIM, API FIM, and rejects agent entries', async () => {

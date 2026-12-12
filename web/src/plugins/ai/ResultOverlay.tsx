@@ -99,7 +99,7 @@ function ResultCard({ overlay }: { overlay: OverlayState }) {
 
   const title = t(overlay.task === 'explain' ? 'ai.explain.title' : 'ai.translate.title');
   const plain = !resultIsMarkdown(overlay);
-  const source = sourceLabel(overlay.provider, overlay.model);
+  const source = sourceLabel(overlay.provider, overlay.model, overlay.fallback);
 
   // A portal whose React parent is the status bar: a right click in it
   // stays here (the browser's menu: copy the result), never the bar's menu.

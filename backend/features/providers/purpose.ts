@@ -3,9 +3,12 @@
 // setting purpose.<id> holding "<entry id>/<model>" — one value, so that
 // choosing another entry can never leave the previous entry's model
 // behind. '' is off; an empty model is the agent's own default (agents
-// only); @last is the model chosen last (chats only). A feature declares
-// its purposes in its settings module with purposeSetting and passes the
-// declarations to the registry (hosts/common/compose.ts).
+// only); @last is the model chosen last (chats only). A purpose may take a
+// backup, purpose.<id>.fallback, a value of the same kind ('' is none),
+// which its feature runs on when its own choice cannot be used or fails.
+// A feature declares its purposes in its settings module with
+// purposeSettings and passes the declarations to the registry
+// (hosts/common/compose.ts).
 import { text, type Setting } from '#kernel/config/settings/index.ts';
 import { ID_RE, MODEL_ID_RE, type PurposeDecl } from './types.ts';
 
@@ -18,6 +21,9 @@ export const PURPOSES_SECTION = { id: SECTION, order: 75, domain: 'ai' } as cons
 export const LAST = '@last';
 
 export const purposeKey = (id: string): string => `purpose.${id}`;
+
+/** The setting of a purpose's backup. */
+export const fallbackKey = (id: string): string => `purpose.${id}.fallback`;
 
 /** A purpose's value split at its first slash: OpenRouter's model ids have
  * slashes of their own. */
@@ -42,11 +48,12 @@ export function checkPurpose(d: Pick<PurposeDecl, 'allowDefault' | 'allowLast'>,
 }
 
 /** The setting of a purpose, in the registry's section: a provider and a
- * model, chosen from the lists the providers grow. */
-export function purposeSetting(d: PurposeDecl): Setting {
+ * model, chosen from the lists the providers grow. Its backup is off
+ * until chosen, whatever the purpose's default. */
+export function purposeSetting(d: PurposeDecl, backup = false): Setting {
   return text({
     owner: 'backend',
-    default: d.default ?? '',
+    default: backup ? '' : (d.default ?? ''),
     section: SECTION,
     group: `${d.plugin}Purposes`,
     order: d.order,
@@ -56,7 +63,10 @@ export function purposeSetting(d: PurposeDecl): Setting {
   });
 }
 
-/** The settings of a feature's purposes, for its settings module. */
+/** The settings of a feature's purposes and their backups, for its
+ * settings module. */
 export function purposeSettings(decls: readonly PurposeDecl[]): Record<string, Setting> {
-  return Object.fromEntries(decls.map((d) => [purposeKey(d.id), purposeSetting(d)]));
+  return Object.fromEntries(
+    decls.flatMap((d) => [[purposeKey(d.id), purposeSetting(d)], ...(d.fallback ? [[fallbackKey(d.id), purposeSetting(d, true)]] : [])]),
+  );
 }

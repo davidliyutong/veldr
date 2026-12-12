@@ -236,6 +236,29 @@ describe('result overlay and dictation HUD', () => {
     }
   });
 
+  it("marks an answer the task's backup gave", async () => {
+    useProviders.setState({ providers: [{ id: 'oai', type: 'openai', name: 'Work OpenAI' } as never] });
+    try {
+      const fallbackFrom = { provider: 'local', model: 'qwen', reason: 'model_not_installed' };
+      vi.spyOn(globalThis, 'fetch').mockImplementation(
+        async () =>
+          new Response(JSON.stringify({ task: 'explain', provider: 'oai', model: 'gpt-5-mini', text: 'ok', durationMs: 1, fallbackFrom }), {
+            status: 200,
+          }),
+      );
+      await render(ResultOverlay);
+      await act(async () => {
+        useAi.getState().openExplain({ text: 'x' });
+        await new Promise((r) => setTimeout(r, 0));
+      });
+      expect(document.querySelector('.ai-result .ai-overlay-foot')!.textContent).toBe(
+        t('ai.source.fallback', { source: 'Work OpenAI · gpt-5-mini' }),
+      );
+    } finally {
+      useProviders.setState({ providers: [] });
+    }
+  });
+
   it('places the card below an anchor it is given, else at the bottom right of the workspace', async () => {
     measureFloats(300, 200);
     const ws = document.createElement('div');

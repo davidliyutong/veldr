@@ -118,11 +118,17 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `purpose.chat.kimi` | string | `"kimi/"` | – | – | `backend` |
 | `purpose.chat.grok` | string | `"grok/"` | – | – | `backend` |
 | `purpose.ai.commit` | string | `""` | – | – | `backend` |
+| `purpose.ai.commit.fallback` | string | `""` | – | – | `backend` |
 | `purpose.ai.review` | string | `""` | – | – | `backend` |
+| `purpose.ai.review.fallback` | string | `""` | – | – | `backend` |
 | `purpose.ai.explain` | string | `""` | – | – | `backend` |
+| `purpose.ai.explain.fallback` | string | `""` | – | – | `backend` |
 | `purpose.ai.translate` | string | `""` | – | – | `backend` |
+| `purpose.ai.translate.fallback` | string | `""` | – | – | `backend` |
 | `purpose.ai.polish` | string | `""` | – | – | `backend` |
+| `purpose.ai.polish.fallback` | string | `""` | – | – | `backend` |
 | `purpose.ai.complete` | string | `""` | – | – | `backend` |
+| `purpose.ai.complete.fallback` | string | `""` | – | – | `backend` |
 | `purpose.ai.speech` | string | `""` | – | – | `backend` |
 | `ai.allowOptInSubscriptions` | `true`, `false` | `false` | – | – | `backend` |
 | `ai.commit.format` | `standard`, `conventional`, `oneLine`, `custom` | `"standard"` | – | – | `backend` |

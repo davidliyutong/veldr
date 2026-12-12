@@ -1,6 +1,6 @@
 # 43 · AI Assistant
 
-An optional plugin, off by default, for bounded help from models: commit messages from staged changes, explanations of a diff's hunks, explaining and translating selected text, inline code completion, and dictation with an optional polish. Which provider and model each task uses is one of its purposes in the AI provider registry ([44](44-ai-providers.md)), shared with chats.
+An optional plugin, off by default, for bounded help from models: commit messages from staged changes, explanations of a diff's hunks, explaining and translating selected text, inline code completion, and dictation with an optional polish. Which provider and model each task uses is one of its purposes in the AI provider registry ([44](44-ai-providers.md)), shared with chats, and so is the backup model a task may name.
 
 ## Context
 
@@ -18,9 +18,12 @@ The hub reaches remote machines over ssh, and its users work in the desktop app 
 ### Off by default, and what leaves the hub
 
 - **The plugin is off by default** (`plugins.ai.enabled`); while it is off, or a task runs on the local engine, nothing of it leaves the hub's host.
-- **A task's input goes only to the entry its purpose names**: an API entry or an agent's subscription carries the code, diff or text (for polish also the user's dictation habits) off the hub's host; Settings › AI Providers says so when one is added.
+- **A task's input goes only to the entry its purpose names, or to the backup the user named for it**: an API entry or an agent's subscription carries the code, diff or text (for polish also the user's dictation habits) off the hub's host; Settings › AI Providers says so when one is added, and the backup's row says that what the task sends then goes to the backup's provider.
 - **Speech is transcribed only by the local engine** (only local models have the `speech` capability), so audio never leaves the hub's host, and it is held in memory only.
-- **No silent fallback.** A task whose provider fails, or whose agent's SDK cannot be set up, fails naming the entry and model with what the provider said; it never runs on another entry. The user chooses another model or repairs the dependency.
+- **A backup only where the user chose one.** Each task that more than one model can serve (all but dictation, whose one model is the local engine's) may name a backup (`purpose.ai.<task>.fallback`). When the task's own choice cannot be used now (its entry off or gone, its key missing, its agent unverified, its local model not installed) or its model's call fails, the task runs once more on the backup; without one, or when the backup cannot be used either, it fails naming its own entry and model with what the provider said, and once the backup runs, the backup's failure is the task's. The answer, `GET /status`, the audit record and the usage name the backup and what it stood in for, and the UI marks its answers, so an answer is never silently another model's. Rejected: falling back to any entry that can serve the task, which would send the user's code where they did not choose; an ordered list of backups, more to set up and to read for what one second choice already covers.
+- **Only the model's failures move a task to its backup** (`modelCall` and `canFallBack` in `resolver.ts`): the hub's own refusals (too many requests at once, a local model still loading, which answers at once rather than waits), a cancelled or timed-out task, and what fails before the model is asked (a machine offline, a commit's staged diff that cannot be read) stay what they are, since the backup would not change them. A prompt is built once and given to the backup as it is.
+- **A backup that is the task's own choice again, or a task that is off, has none**: off stays off, and the same model would fail the same way.
+- **The own attempt counts as a failed request** in the usage, and a backup's explanations are cached under the backup's key; a `cacheOnly` lookup shows them, naming the backup, for hunks the own choice has not explained.
 - **Audit records and logs carry metadata only** (task, provider, model, duration, outcome), never prompts, code, responses, audio or keys; the client's statistics events carry counts only.
 
 ### Prompts treat input as data
@@ -70,7 +73,7 @@ The status bar shows the language translations go to while translation has a mod
 ## Invariants
 
 - Hub start, status and probes never start Antigravity or read the macOS keychain; it runs only for a task or a model-list refresh the user asked for (`backend/features/ai/providers/subscription-runner.ts`, `backend/features/deps/hub.ts`).
-- A task runs on the entry and model its purpose names or fails; nothing chooses another.
+- A task runs on the entry and model its purpose names, or on the backup the user named for it, or fails; nothing else chooses another.
 - A viewer (below `operate`) reaches no AI Assistant route or task; every read, task, dictation, install and cache clear is refused (`routes.ts`'s header, `VIEW_OPERATIONS` in `backend/kernel/access/types.ts`). Machine-scoped `commit`/`review` tasks (live and `cacheOnly`) and review-cache reads or clears also require per-machine `git` authorization (hub-wide `git` access for `scope=all` clears), and `GET /api/p/ai/cache` lists only scopes on machines the caller may access via `git`.
 
 ## Security

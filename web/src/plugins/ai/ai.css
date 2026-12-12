@@ -841,9 +841,14 @@
 .ai-stats-hint {
   color: var(--warning);
 }
-/* What keeps a task from running, under its model. */
+/* What keeps a task from running, or moves it to its backup, under its
+ * model; and the backup, each on a line of its own. */
 .ai-task-why {
+  display: block;
   color: var(--warning);
+}
+.ai-task-backup {
+  display: block;
 }
 /* The latency buckets as bars: each column as high as its count. */
 .ai-latency {

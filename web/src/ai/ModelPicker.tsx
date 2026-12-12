@@ -34,6 +34,8 @@ export interface ModelPickerProps {
   disabledReason?: DisabledReason;
   /** Whether the user may add a typed model to a provider (operate). */
   canAdd?: boolean;
+  /** The words of the empty value, Off unless said (a backup's is None). */
+  offLabel?: string;
   'aria-label'?: string;
 }
 
@@ -53,7 +55,7 @@ export function ModelPicker(p: ModelPickerProps) {
   }, [entries, machine, models]);
 
   const items = useMemo(() => {
-    const out: DropdownItem[] = [{ value: '', label: t('aiProviders.picker.off') }];
+    const out: DropdownItem[] = [{ value: '', label: p.offLabel ?? t('aiProviders.picker.off') }];
     for (const e of entries) {
       // Where it runs and how it is paid for, beside its name.
       const where = e.type === 'agent' || e.type === 'local' ? e.type : 'api';
@@ -151,8 +153,9 @@ export function reasonLabel(code: string | undefined): string {
   return hasMessage(k) ? t(k as MessageKey) : code;
 }
 
-/** The settings' control of a purpose (purpose.<id>), wherever its row is
- * shown (the search's results): the same picker. */
+/** The settings' control of a purpose (purpose.<id>) or its backup's
+ * (purpose.<id>.fallback), wherever its row is shown (the search's
+ * results): the same picker. */
 export function PurposeControl({
   d,
   value,
@@ -164,13 +167,21 @@ export function PurposeControl({
   disabled: boolean;
   onChange(v: string): void;
 }) {
-  const decl = useProviders((s) => s.purposes.find((p) => p.key === d.key));
+  const decl = useProviders((s) => s.purposes.find((p) => p.key === d.key || p.fallback?.key === d.key));
   const loaded = useProviders((s) => s.loaded);
   useEffect(() => {
     if (!loaded) void useProviders.getState().load();
   }, [loaded]);
   if (!decl) return <span className="muted small">{String(value ?? '')}</span>;
   return (
-    <ModelPicker purpose={decl} value={String(value ?? '')} disabled={disabled} canAdd={!disabled} aria-label={d.key} onChange={onChange} />
+    <ModelPicker
+      purpose={decl}
+      value={String(value ?? '')}
+      disabled={disabled}
+      canAdd={!disabled}
+      offLabel={decl.key === d.key ? undefined : t('aiProviders.picker.none')}
+      aria-label={d.key}
+      onChange={onChange}
+    />
   );
 }

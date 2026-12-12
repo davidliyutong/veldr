@@ -631,6 +631,133 @@ describe('AI feature routes & security guardrails', () => {
     }
   });
 
+  test('a task runs on its backup when its own model cannot be used or fails, and only then', async () => {
+    let openaiDown = true;
+    const calls: string[] = [];
+    const h = makeAiHub({
+      keys: { openai: 'sk-oa-0123456789abcd', anthropic: 'sk-ant-0123456789abcd' },
+      ai: {
+        fetch: async (url, init) => {
+          calls.push(new URL(url).host);
+          const usr = String(init?.body ?? '');
+          const pid = /hunkId=(p\d+_\w+)/.exec(usr)?.[1];
+          const text = (who: string) => (pid ? JSON.stringify({ items: [{ hunkId: pid, summary: `from ${who}` }] }) : `from ${who}`);
+          // Inline completion: the first endpoint is down, the second answers.
+          if (url.endsWith('/completions')) {
+            if (url.includes('fim-a.example')) return new Response('down', { status: 503 });
+            return new Response(JSON.stringify({ choices: [{ text: 'completed' }] }), { status: 200 });
+          }
+          if (url.endsWith('/responses')) {
+            if (openaiDown) return new Response(JSON.stringify({ error: { message: 'slow down' } }), { status: 429 });
+            return new Response(JSON.stringify({ model: 'gpt-4.1-mini', output_text: text('openai') }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ model: 'claude-haiku-4-5', content: [{ type: 'text', text: text('anthropic') }] }), {
+            status: 200,
+          });
+        },
+      },
+      settings: { 'ai.explain.provider': 'openai', 'ai.review.provider': 'openai', 'ai.translate.provider': 'anthropic' },
+    });
+    const run = async (body: Record<string, unknown>) => {
+      const res = await h.request('POST', '/api/p/ai/run', { body: JSON.stringify(body) });
+      return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+    };
+    const status = async () =>
+      ((await (await h.request('GET', '/api/p/ai/status')).json()) as { tasks: Record<string, Record<string, unknown>> }).tasks;
+    try {
+      // Without a backup, the model's failure is the task's.
+      expect(await run({ task: 'explain', text: 'x' })).toMatchObject({ status: 429, json: { error: 'rate_limited' } });
+
+      // With one, the backup answers and says what it stood in for.
+      h.settingsStore.set('purpose.ai.explain.fallback', '', 'anthropic/claude-haiku-4-5');
+      const explained = await run({ task: 'explain', text: 'x' });
+      expect(explained).toMatchObject({
+        status: 200,
+        json: {
+          provider: 'anthropic',
+          model: 'claude-haiku-4-5',
+          text: 'from anthropic',
+          fallbackFrom: { provider: 'openai', model: 'gpt-4.1-mini', reason: 'rate_limited' },
+        },
+      });
+      const last = h.audit
+        .records()
+        .filter((r) => r.event === 'ai.run')
+        .at(-1);
+      expect(last).toMatchObject({ provider: 'anthropic', outcome: 'ok', fallback_from: 'openai', fallback_reason: 'rate_limited' });
+      // The own attempt is a failed request of its own.
+      const usage = (await (await h.request('GET', '/api/p/ai/usage?range=7d')).json()) as {
+        byModel: { provider: string; requests: number; ok: number; error: number }[];
+      };
+      expect(usage.byModel.find((m) => m.provider === 'openai')).toMatchObject({ requests: 2, ok: 0, error: 2 });
+      expect(usage.byModel.find((m) => m.provider === 'anthropic')).toMatchObject({ requests: 1, ok: 1, error: 0 });
+
+      // An entry turned off: the status already names the backup, and the own model is not asked.
+      openaiDown = false;
+      h.registry.update('openai', { enabled: false });
+      expect((await status()).explain).toMatchObject({
+        ready: true,
+        provider: 'anthropic',
+        fallbackFrom: { provider: 'openai', reason: 'provider_disabled' },
+      });
+      calls.length = 0;
+      expect(await run({ task: 'explain', text: 'x' })).toMatchObject({
+        status: 200,
+        json: { provider: 'anthropic', fallbackFrom: { reason: 'provider_disabled' } },
+      });
+      expect(calls).toEqual(['api.anthropic.com']);
+      h.registry.update('openai', { enabled: true });
+      expect((await status()).explain!.fallbackFrom).toBeUndefined();
+      expect(await run({ task: 'explain', text: 'x' })).toMatchObject({ status: 200, json: { provider: 'openai', text: 'from openai' } });
+
+      // A review the backup explained: a cacheOnly lookup shows it, naming its writer.
+      openaiDown = true;
+      h.settingsStore.set('purpose.ai.review.fallback', '', 'anthropic/claude-haiku-4-5');
+      expect(await run(sampleReviewBody())).toMatchObject({
+        status: 200,
+        json: { provider: 'anthropic', fallbackFrom: { provider: 'openai' }, items: [{ status: 'ok', summary: 'from anthropic' }] },
+      });
+      expect(await run(sampleReviewBody({ cacheOnly: true }))).toMatchObject({
+        status: 200,
+        json: { provider: 'openai', items: [{ status: 'cached', summary: 'from anthropic', provider: 'anthropic' }] },
+      });
+
+      // A task that is off stays off; a backup equal to the own choice is none.
+      h.settingsStore.set('purpose.ai.explain', '', '');
+      expect(await run({ task: 'explain', text: 'x' })).toMatchObject({ status: 400, json: { error: 'not_configured' } });
+      h.settingsStore.set('purpose.ai.explain', '', 'anthropic/claude-haiku-4-5');
+      h.settingsStore.set('purpose.ai.translate.fallback', '', 'anthropic/claude-haiku-4-5');
+      expect(h.registry.hasFallback('ai.translate')).toBe(false);
+
+      // Inline completion: its backup answers when its endpoint fails.
+      const fimA = h.registry.create({
+        type: 'openai-compatible',
+        name: 'A',
+        baseUrl: 'https://fim-a.example/v1',
+        fim: 'completions-suffix',
+      });
+      const fimB = h.registry.create({
+        type: 'openai-compatible',
+        name: 'B',
+        baseUrl: 'https://fim-b.example/v1',
+        fim: 'completions-suffix',
+      });
+      h.settingsStore.set('purpose.ai.complete', '', `${fimA.id}/coder`);
+      h.settingsStore.set('purpose.ai.complete.fallback', '', `${fimB.id}/coder`);
+      expect(await run({ task: 'complete', prefix: 'const a = ', suffix: '' })).toMatchObject({
+        status: 200,
+        json: { provider: fimB.id, text: 'completed', fallbackFrom: { provider: fimA.id, model: 'coder', reason: 'upstream_error' } },
+      });
+
+      // Removing an entry releases the backups that named it.
+      h.registry.remove('anthropic');
+      expect(h.registry.purposeValue('ai.explain', 'fallback')).toBe('');
+      expect(h.registry.purposeValue('ai.review', 'fallback')).toBe('');
+    } finally {
+      await h.close();
+    }
+  });
+
   test('executes commit task using staged git blobs and enforces cloud and subscription concurrency caps', async () => {
     const dial = agentDialer({
       serve: async (header, conn) => {

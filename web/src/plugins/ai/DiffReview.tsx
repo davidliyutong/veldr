@@ -108,7 +108,7 @@ export function cachedBadge(item: ReviewItemResult, now = Date.now()): { label: 
  * for every item with one (computed, joined or cached); undefined for others. */
 export function reviewSource(item: ReviewItemResult): string | undefined {
   if (!item.summary) return undefined;
-  return sourceLabel(item.provider, item.model) || undefined;
+  return sourceLabel(item.provider, item.model, item.fallback) || undefined;
 }
 
 /** The provider and model of an explanation, beside its badge. */

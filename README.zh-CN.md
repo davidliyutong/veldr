@@ -48,7 +48,7 @@
   它还能记住 SSH 机器的密码（[02](docs/features/02-multi-machine-transport.md)）。
 - **AI 用量**：各机器上已登录的 AI 订阅还剩多少，以及你的会话按 API 价格折算的费用（[29](docs/features/29-ai-usage.md)）。
 - **AI 提供方**：应用调用模型的所有方式（API 端点、各机器上已登录的编程智能体、本地模型）集中在一个列表里，按用途选择（[44](docs/features/44-ai-providers.md)）。
-- **AI 助手**：可选插件：提交说明、差异审查、解释和翻译选中的文字、行内补全和语音听写（[43](docs/features/43-ai-assistant.md)）。
+- **AI 助手**：可选插件：提交说明、差异审查、解释和翻译选中的文字、行内补全和语音听写；除听写外，每项都可以另选一个备用模型，在所选模型用不了或请求失败时使用（[43](docs/features/43-ai-assistant.md)）。
 - **智能体协作**：按工作区开启：在该工作区开始的对话会获得一个 MCP 服务器，可以互相发消息，并在你控制的权限和审批下使用该工作区的终端和桌面应用的浏览器标签页；还有用 Git 管理版本、不修改 `$HOME` 的共享智能体配置（[47](docs/features/47-agent-collab.md)、[48](docs/features/48-agent-browser-cdp.md)）。
 - **插件**：以插件形式提供的功能都可以在「设置 › 插件」中单独关闭（[27](docs/features/27-plugins.md)）。
 - **设置**：一个可搜索的设置标签页（界面语言、主题、密度、对比度与动态效果、终端字体和配色、通知、所有快捷键），每台机器可以有自己的值；保存在 Hub 所在主机上的 JSON 文件里，也可以直接手改（[13](docs/features/13-settings-and-appearance.md)）。

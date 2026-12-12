@@ -533,8 +533,41 @@ describe('review cache visibility', () => {
       // An agent on its own default model that named none: the entry alone.
       expect(reviewSource({ ...item, status: 'ok', model: '' })).toBe('Work OpenAI');
       expect(reviewSource({ ...item, status: 'error', summary: undefined, reason: 'provider_error' })).toBeUndefined();
+      // What the purpose's backup wrote is marked.
+      expect(reviewSource({ ...item, status: 'cached', fallback: true })).toBe(
+        t('ai.source.fallback', { source: 'Work OpenAI · gpt-4.1-mini' }),
+      );
     } finally {
       useProviders.setState({ providers: [] });
+    }
+  });
+
+  it('marks the explanations of a review its backup answered, and a cached one the backup wrote', async () => {
+    const base = { path: 'a.ts', contentHash: 'a'.repeat(64), status: 'cached' as const, summary: 's', model: 'm' };
+    const answer = (res: Partial<ReviewRunResponse>) =>
+      vi
+        .spyOn(globalThis, 'fetch')
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ task: 'review', provider: 'oai', model: 'm', promptVersion: 'v', durationMs: 1, ...res })),
+        );
+    const body = { machine: 'local', repo: '/r', language: 'en', scope: 'file' as const, files: [] };
+    try {
+      answer({
+        items: [
+          { ...base, hunkId: 'own' },
+          { ...base, hunkId: 'backup', provider: 'claude' },
+        ],
+      });
+      const looked = await aiApi.runReview({ ...body, cacheOnly: true }, new AbortController().signal);
+      expect(looked.items.map((i) => [i.provider, !!i.fallback])).toEqual([
+        ['oai', false],
+        ['claude', true],
+      ]);
+      answer({ items: [{ ...base, hunkId: 'h', status: 'ok' }], fallbackFrom: { provider: 'x', model: 'y', reason: 'rate_limited' } });
+      const live = await aiApi.runReview(body, new AbortController().signal);
+      expect(live.items[0]).toMatchObject({ provider: 'oai', fallback: true });
+    } finally {
+      vi.restoreAllMocks();
     }
   });
 

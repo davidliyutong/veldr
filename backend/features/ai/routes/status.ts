@@ -1,4 +1,5 @@
-// GET /api/p/ai/status: task readiness, engine/runtime/model state, and review
+// GET /api/p/ai/status: task readiness (what each task runs on now, its
+// purpose's own choice or its backup), engine/runtime/model state, and review
 // cache summary. Deduplicates subscription probe() within a single request.
 import { failOf } from '#kernel/fail.ts';
 import { failForAbort, linkTaskSignal } from '../limits.ts';
@@ -23,23 +24,7 @@ export function registerStatusRoutes(rctx: AiRouteContext): void {
         const st = await resolver.taskStatus(task, ts.signal, getSubs);
         tasks[task] = task === 'review' && !deps.runReview ? { ...st, ready: false, reason: 'not_implemented' } : st;
       }
-      const fim = await resolver.resolveComplete();
-      tasks.complete = fim.ok
-        ? {
-            ready: true,
-            provider: fim.entry.id,
-            providerType: fim.entry.type,
-            model: fim.local ? `${fim.model}@${fim.local.version}` : fim.model,
-            cloud: !fim.local,
-          }
-        : {
-            ready: false,
-            provider: fim.entry?.id ?? '',
-            ...(fim.entry ? { providerType: fim.entry.type } : {}),
-            model: fim.model,
-            reason: fim.fail.code,
-            cloud: !!fim.entry && fim.entry.type !== 'local',
-          };
+      tasks.complete = await resolver.completeStatus();
       const sp = resolver.speechReady();
       tasks.speech = {
         ready: sp.ok,

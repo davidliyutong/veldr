@@ -21,6 +21,15 @@ export type AiTaskKind = AiTextTask | 'complete' | 'speech';
 export type UsageRange = '7d' | '30d' | '90d' | '365d' | 'all';
 export type SubscriptionIsolation = 'strict' | 'ephemeral_home' | 'opt_in';
 
+/** The task's own choice that its backup stands in for, and why (a reason's code). */
+export interface FallbackFrom {
+  provider: string;
+  model: string;
+  reason: string;
+}
+
+/** What a task runs on now: its purpose's own choice, or its backup's while
+ * that cannot be used (fallbackFrom). Not ready, its own choice and why. */
 export interface TaskAvailability {
   ready: boolean;
   /** The registry entry's id ('' when none is chosen). */
@@ -30,6 +39,7 @@ export interface TaskAvailability {
   model: string;
   reason?: string;
   cloud: boolean;
+  fallbackFrom?: FallbackFrom;
 }
 
 export type ModelInstallState = 'not_installed' | 'downloading' | 'verifying' | 'installed' | 'error';
@@ -95,6 +105,8 @@ export interface TextRunResponse {
   modelVersion?: string;
   usage?: { inputTokens?: number; outputTokens?: number };
   durationMs: number;
+  /** Set when the backup answered (provider and model are the backup's). */
+  fallbackFrom?: FallbackFrom;
 }
 
 export interface UsageTotals {
@@ -187,9 +199,12 @@ export interface ReviewItemResult {
   reason?: string;
   /** What the provider said about an `error` item's failure. */
   detail?: string;
-  /** The registry entry that wrote the explanation (the response's
-   * provider, set by aiApi.runReview on items with a summary). */
+  /** The registry entry that wrote the explanation: the response's
+   * provider (set by aiApi.runReview on items with a summary), or the
+   * purpose's backup's for a cacheOnly lookup the backup explained. */
   provider?: string;
+  /** The purpose's backup wrote it in place of the purpose's own choice. */
+  fallback?: boolean;
   /** The model that wrote the explanation: the one the provider reported,
    * else the one the purpose names. */
   model?: string;
@@ -204,6 +219,8 @@ export interface ReviewRunResponse {
   promptVersion: string;
   items: ReviewItemResult[];
   durationMs: number;
+  /** Set when the backup explained the hunks (provider and model are the backup's). */
+  fallbackFrom?: FallbackFrom;
 }
 
 export function defaultTargetLanguage(uiLocale: string, settingValue?: string): string {
@@ -224,16 +241,25 @@ const SOURCE_SEPARATOR = ' · ';
 
 /** Which entry and model wrote a result, as people read it ("OpenAI ·
  * gpt-4.1-mini"): the entry's name, and the model when it is known (an
- * agent on its own default model may name none). '' when neither is. */
-export function sourceLabel(provider: string | undefined, model: string | undefined): string {
-  return [provider ? entryName(provider) : '', model ?? ''].filter(Boolean).join(SOURCE_SEPARATOR);
+ * agent on its own default model may name none), marked when the task's
+ * backup wrote it. '' when neither is known. */
+export function sourceLabel(provider: string | undefined, model: string | undefined, fallback = false): string {
+  const label = [provider ? entryName(provider) : '', model ?? ''].filter(Boolean).join(SOURCE_SEPARATOR);
+  return label && fallback ? t('ai.source.fallback', { source: label }) : label;
 }
 
 /** The items of a review response, each explanation with the entry that
- * wrote it (every item of one response comes from its provider: the
- * cache's key holds the entry). */
+ * wrote it: the response's (the cache's key holds the entry), or the
+ * backup's that a cacheOnly lookup names on the item. */
 function withProvider(res: ReviewRunResponse): ReviewRunResponse {
-  return { ...res, items: res.items.map((i) => (i.summary && !i.provider ? { ...i, provider: res.provider } : i)) };
+  return {
+    ...res,
+    items: res.items.map((i) => {
+      if (!i.summary) return i;
+      if (i.provider) return i.provider === res.provider ? i : { ...i, fallback: true };
+      return { ...i, provider: res.provider, ...(res.fallbackFrom ? { fallback: true } : {}) };
+    }),
+  };
 }
 
 /** A failure as the user reads it: the assistant's text for the code (else
