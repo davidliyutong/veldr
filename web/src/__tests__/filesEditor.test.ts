@@ -265,6 +265,7 @@ import * as L from '../term/layout';
 import type { Layout } from '../term/layout';
 import { stubPlugin, withPlugins } from './fixtures';
 import { DATABASES_PLUGIN, DATABASES_VIEW, SQLITE_SOURCE } from '../plugins/databases/view';
+import { isMac } from '../keys';
 import { t } from '../i18n';
 import { keyLabel } from '../keys';
 import {
@@ -434,19 +435,21 @@ describe('EditorPane', () => {
     vi.unstubAllGlobals();
   });
 
-  // The model's URI is the file's, which Monaco keeps the undo history of
-  // when its model is disposed; a second pane of the file has one of its own.
-  it('gives a file’s model the file’s URI unless another pane has it', async () => {
+  // Two split panes of the same file share one canonical ITextModel and
+  // WorkingCopy baseline: edits stay in sync live, closing one pane keeps the
+  // model alive for the other, and saving in pane 0 clears dirty state and
+  // refreshes pane 1's baseline with zero 409 self-conflict.
+  it('shares one canonical model and WorkingCopy across split panes of the same file without 409 self-conflict', async () => {
     separate = true;
+    const hosts = [document.createElement('div'), document.createElement('div')];
+    const roots = hosts.map((h) => {
+      document.body.append(h);
+      return createRoot(h);
+    });
     try {
-      const hosts = [document.createElement('div'), document.createElement('div')];
-      const roots = hosts.map((h) => {
-        document.body.append(h);
-        return createRoot(h);
-      });
       const created = () => vi.mocked(monaco.editor.createModel).mock.calls.map((c) => (c[2] as { query: string }).query);
       vi.mocked(monaco.editor.createModel).mockClear();
-      const render = async (i: number) => {
+      const renderSplit = async (i: number) => {
         await act(async () =>
           roots[i].render(
             createElement(EditorPane, {
@@ -460,16 +463,55 @@ describe('EditorPane', () => {
         await flush();
         await flush();
       };
-      await render(0);
-      await render(1);
-      expect(created()).toEqual(['m=m', 'm=m&pane=view:v1']);
-      for (const r of roots) await act(async () => r.render(null));
+      await renderSplit(0);
+      await renderSplit(1);
+      // Only one canonical ITextModel is created — no ?pane=... clone.
+      expect(created()).toEqual(['m=m']);
+      expect(models.size).toBe(1);
+      const sharedModel = [...models.values()][0]!;
+
+      // Editing the shared model marks both panes dirty immediately; saving from
+      // pane 0 clears both panes and updates pane 1's version baseline (no 409).
+      await act(async () => sharedModel.setValue('synced edit'));
+      await flush();
+      expect(hosts[0].querySelector('.files-dirty')).not.toBeNull();
+      expect(hosts[1].querySelector('.files-dirty')).not.toBeNull();
+      // Save via pane 0's Cmd/Ctrl+S keydown handler on its root container.
+      await act(async () => {
+        const ev = new KeyboardEvent('keydown', { key: 's', metaKey: isMac, ctrlKey: !isMac, bubbles: true, cancelable: true });
+        hosts[0].querySelector('.files-editor')!.dispatchEvent(ev);
+      });
+      await flush();
+      expect(writes).toHaveLength(1);
+      expect(writes[0].body).toBe('synced edit');
+      expect(hosts[0].querySelector('.files-dirty')).toBeNull();
+      expect(hosts[1].querySelector('.files-dirty')).toBeNull();
+      expect(hosts[1].querySelector('[data-notice="conflict"]')).toBeNull();
+
+      // Edit again and save via pane 1 — uses the updated version baseline, zero 409 conflict!
+      await act(async () => sharedModel.setValue('synced edit 2'));
+      await flush();
+      await act(async () => {
+        const ev = new KeyboardEvent('keydown', { key: 's', metaKey: isMac, ctrlKey: !isMac, bubbles: true, cancelable: true });
+        hosts[1].querySelector('.files-editor')!.dispatchEvent(ev);
+      });
+      await flush();
+      expect(writes).toHaveLength(2);
+      expect(writes[1].body).toBe('synced edit 2');
+      expect(hosts[0].querySelector('[data-notice="conflict"]')).toBeNull();
+      expect(hosts[1].querySelector('[data-notice="conflict"]')).toBeNull();
+
+      // Closing pane 0 keeps the shared model alive while pane 1 still holds it.
+      await act(async () => roots[0].render(null));
+      expect(models.size).toBe(1);
+      // Closing pane 1 disposes the clean shared model; reopening creates it again.
+      await act(async () => roots[1].render(null));
       expect(models.size).toBe(0);
-      await render(1);
-      expect(created()).toEqual(['m=m', 'm=m&pane=view:v1', 'm=m']);
+      await renderSplit(1);
+      expect(created()).toEqual(['m=m', 'm=m']);
+    } finally {
       for (const r of roots) await act(async () => r.unmount());
       hosts.forEach((h) => h.remove());
-    } finally {
       separate = false;
     }
   });

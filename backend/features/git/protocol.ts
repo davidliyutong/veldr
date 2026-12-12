@@ -54,6 +54,9 @@ export const params = z.object({
   limit: int,
   branches: strings,
   remotes: flag,
+  // writeIndex: content and optimistic concurrency baseline (blob OID)
+  text: str,
+  expectedOid: str,
   // applyPatch
   patch: str,
   cached: flag,
@@ -237,6 +240,10 @@ export const blobResult = z.looseObject({
   submodule: flag,
   /** Submodule commit SHA when submodule is true. */
   commit: str,
+  /** Index/HEAD blob object id (40/64-hex, or '' when absent from index/HEAD). */
+  oid: str,
+  /** Entry file mode in index/HEAD ('100644', '100755', or '120000'). */
+  mode: str,
 });
 
 /** Bounds a file's bytes raw sends: the largest file the UI's media cache
@@ -278,6 +285,19 @@ const counts = z.record(z.string(), z.tuple([z.number(), z.number()]));
 /** What a change printed. */
 export const done = z.looseObject({ output: str });
 
+/** How writeIndex synchronized the working tree alongside updating the index. */
+export const worktreeSync = z.enum(['synced_equal', 'synced_merged', 'index_only_overlap', 'index_only_missing', 'index_only_changed']);
+export type WorktreeSync = z.output<typeof worktreeSync>;
+
+/** What writeIndex answered: the new index blob OID, mode, and worktree sync result. */
+export const writeIndexResult = z.looseObject({
+  oid: z.string(),
+  mode: z.enum(['100644', '100755']),
+  worktreeSync,
+  worktreeStat: z.looseObject({ size: z.number(), mtime: z.number() }).optional(),
+});
+export type WriteIndexResult = z.output<typeof writeIndexResult>;
+
 /** The actions that change nothing, their parameters in the query. */
 export const READS = ['repo', 'status', 'log', 'show', 'blob', 'branches', 'tags', 'stashes', 'diffStat', 'watch', 'repos'] as const;
 /** The actions that change nothing whose parameters are a JSON body (a list
@@ -288,6 +308,7 @@ export const WRITES = [
   'stage',
   'unstage',
   'applyPatch',
+  'writeIndex',
   'discard',
   'commit',
   'checkout',
@@ -380,4 +401,5 @@ export const gitProtocol = defineProtocol('git', {
    * with bad_params ("unknown action") and clients fall back to polling. */
   watchStream: { params: z.object({}), result: z.object({}), stream: true },
   ...(Object.fromEntries(WRITES.map((w) => [w, write])) as Record<Write, typeof write>),
+  writeIndex: { params, result: writeIndexResult, timeoutMs: WRITE_MS },
 });

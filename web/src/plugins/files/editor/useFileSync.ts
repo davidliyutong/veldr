@@ -3,18 +3,18 @@
 // for the file explorer's editor pane (EditorPane.tsx).
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { fileCopyUri, workingCopies, type WorkingCopy } from '../../../editor/workingCopy';
 import { isMixed, restoreEols, type MixedLineEndings } from '../../../eol';
 import { t } from '../../../i18n';
 import { REVALIDATE_MS } from '../../../lib/files';
 import { useStore } from '../../../state/store';
-import { keepEdit, takeEdit, useUnsaved } from '../../../unsaved';
 import type { PaneViewProps } from '../../api';
 import { setLanguage, type TextModel } from '../../monaco';
 import { saveHandlers } from '../../saveKey';
 import { ConflictError, errorText, FilesError, filesApi } from '../api';
 import { dropCachedFile, dropInflightFile, getCachedFile, putCachedFile, touchCachedFile } from '../fileCache';
 import { followFile, noteFile, notifyFileActivity } from '../gone';
-import { sameFile } from '../moved';
+import { movedTo } from '../moved';
 import { keepEditor } from '../ops';
 import {
   acquireLoad,
@@ -25,7 +25,6 @@ import {
   noteLoaded,
   type EditorInstance,
   type EditorStatus,
-  type KeptText,
   type Loaded,
   type Version,
 } from './model';
@@ -45,7 +44,7 @@ export interface UseFileSyncOptions {
   paneShown: boolean;
   viewOnly: boolean;
   eolMode: MixedLineEndings;
-  initialKept: KeptText | undefined;
+  initialCopy: WorkingCopy | undefined;
   edRef: RefObject<EditorInstance | undefined>;
   editorCleanupRef: RefObject<(() => void) | undefined>;
   lifecycleRef: RefObject<FileLifecycleCallbacks>;
@@ -61,7 +60,7 @@ export function useFileSync({
   paneShown,
   viewOnly,
   eolMode,
-  initialKept,
+  initialCopy,
   edRef,
   editorCleanupRef,
   lifecycleRef,
@@ -75,15 +74,23 @@ export function useFileSync({
   const versionRef = useRef<Version | undefined>(undefined);
   const savedAtRef = useRef(0);
   const lastCheckedRef = useRef(0);
+  const copyRef = useRef<WorkingCopy | undefined>(undefined);
 
-  // Hydrate synchronously from kept unsaved edit or fileCache so switching back
-  // to an opened file tab NEVER flashes "Loading..." even if the component remounted.
-  const initialCached = initialKept ? undefined : getCachedFile(m, path);
-  const [status, setStatus] = useState<EditorStatus>(() => (initialKept || initialCached ? { kind: 'ready' } : { kind: 'loading' }));
+  // Hydrate synchronously from live/retained WorkingCopy or fileCache so switching
+  // back to an opened file tab NEVER flashes "Loading..." even if remounted.
+  const initialHydrated = initialCopy?.hydrated ? initialCopy : undefined;
+  const initialCached = initialHydrated ? undefined : getCachedFile(m, path);
+  const [status, setStatus] = useState<EditorStatus>(() => (initialHydrated || initialCached ? { kind: 'ready' } : { kind: 'loading' }));
   const [content, setContent] = useState<string>(() =>
-    initialKept ? initialKept.model.getValue() : initialCached ? initialCached.text : '',
+    initialHydrated
+      ? initialHydrated.model
+        ? initialHydrated.model.getValue()
+        : initialHydrated.raw
+      : initialCached
+        ? initialCached.text
+        : '',
   );
-  const [dirty, setDirty] = useState(false);
+  const [dirty, setDirty] = useState(() => !!initialHydrated?.dirty);
   const [saving, setSaving] = useState(false);
   const statusRef = useRef(status);
   const dirtyRef = useRef(dirty);
@@ -94,7 +101,6 @@ export function useFileSync({
 
   /** The (m, pane, path) key whose text and mdMode are synced and ready for Effect 2. */
   const [loadedKey, setLoadedKey] = useState<string | null>(null);
-  const pendingKeptRef = useRef<KeptText | undefined>(undefined);
   const loadKeyRef = useRef('');
   const [retry, setRetry] = useState(0);
   const machineStatus = useStore((s) => s.machines[m]?.status);
@@ -117,17 +123,9 @@ export function useFileSync({
     paneShownRef.current = paneShown;
   });
 
-  const markClean = useCallback(() => {
-    const e = edRef.current?.editor;
-    savedAtRef.current = e?.getModel()?.getAlternativeVersionId() ?? 0;
-    setDirty(false);
-  }, [edRef]);
-
   const showText = useCallback(
     (text: string, v: Version | undefined) => {
-      const droppedKept = pendingKeptRef.current;
-      pendingKeptRef.current = undefined;
-      droppedKept?.dispose();
+      const copy = copyRef.current;
       versionRef.current = v;
       bomRef.current = !!v?.bom;
       rawRef.current = text;
@@ -139,15 +137,18 @@ export function useFileSync({
       const c = edRef.current;
       const model = c?.editor.getModel() ?? undefined;
       if (c && model) {
-        applyText(c.monaco, model, text, shownRef.current === model);
+        applyText(c.monaco, model, text, shownRef.current === model || !!copy?.hydrated);
         setLanguage(c.monaco, model, path);
       }
       shownRef.current = model;
-      markClean();
+      const nextSavedAt = model?.getAlternativeVersionId() ?? copy?.model?.getAlternativeVersionId() ?? 0;
+      savedAtRef.current = nextSavedAt;
+      setDirty(false);
+      copy?.markLoaded({ raw: text, fileVersion: v, savedAt: nextSavedAt, checkedAt: lastCheckedRef.current });
       setStatus({ kind: 'ready' });
       setLoadedKey(currentKey);
     },
-    [m, path, currentKey, edRef, markClean],
+    [m, path, currentKey, edRef],
   );
 
   /** Loads the file (again). In the background (the file changed on disk
@@ -172,10 +173,8 @@ export function useFileSync({
           if (nowModel !== model) return r; // closed meanwhile
           edited = model.getVersionId() !== at;
         } else {
-          edited =
-            dirtyRef.current ||
-            (!!nowModel && nowModel.getAlternativeVersionId() !== savedAtRef.current) ||
-            (!!pendingKeptRef.current && pendingKeptRef.current.model.getAlternativeVersionId() !== pendingKeptRef.current.savedAt);
+          const copy = copyRef.current;
+          edited = dirtyRef.current || !!copy?.dirty || (!!nowModel && nowModel.getAlternativeVersionId() !== savedAtRef.current);
         }
         if (edited) {
           if (r.kind === 'text' || r.kind === 'missing') {
@@ -202,36 +201,34 @@ export function useFileSync({
   const save = useCallback(
     async (force = false) => {
       if (savingRef.current || locked) return false;
+      const copy = copyRef.current;
       const e = edRef.current?.editor;
-      const model = e?.getModel() ?? pendingKeptRef.current?.model;
+      const model = e?.getModel() ?? copy?.model;
       if (!model) return false;
       const currentValue = model.getValue();
-      const body = eolMode === 'keep' ? restoreEols(rawRef.current, currentValue) : currentValue;
-      const wroteBom = bomRef.current;
+      const baseRaw = copy?.raw ?? rawRef.current;
+      const baseVersion = copy?.fileVersion ?? versionRef.current;
+      const body = eolMode === 'keep' ? restoreEols(baseRaw, currentValue) : currentValue;
+      const wroteBom = !!(baseVersion?.bom ?? bomRef.current);
       const text = (wroteBom ? BOM : '') + body;
       const at = model.getAlternativeVersionId();
       savingRef.current = true;
       setSaving(true);
       try {
-        const r = await filesApi.write(m, path, text, force ? 'force' : (versionRef.current ?? 'new'));
+        const r = await filesApi.write(m, path, text, force ? 'force' : (baseVersion ?? 'new'));
         noteFile(m, path, true);
         notifyFileActivity(m, path, true);
-        const nextVersion = r.entry ? { size: r.entry.size, mtime: r.entry.mtime, bom: wroteBom } : undefined;
+        const nextVersion = r.entry ? { size: r.entry.size, mtime: r.entry.mtime, bom: wroteBom } : baseVersion;
         const now = Date.now();
         if (nextVersion) putCachedFile(m, path, body, nextVersion, now);
+        copy?.markSaved({ raw: body, savedAt: at, fileVersion: nextVersion, checkedAt: now });
         if (loadKeyRef.current !== currentKey) return true;
         if (nextVersion) versionRef.current = nextVersion;
         rawRef.current = body;
         lastCheckedRef.current = now;
-        if (!nextVersion && versionRef.current) putCachedFile(m, path, body, versionRef.current, now);
         setMixed(isMixed(body));
         dismissedRef.current = undefined;
         savedAtRef.current = at;
-        if (pendingKeptRef.current?.model === model) {
-          pendingKeptRef.current.savedAt = at;
-          pendingKeptRef.current.version = versionRef.current;
-          pendingKeptRef.current.raw = body;
-        }
         setDirty(model.getAlternativeVersionId() !== at);
         setStatus({ kind: 'ready' });
         return true;
@@ -266,8 +263,6 @@ export function useFileSync({
   useEffect(() => {
     if (dirty && view.preview === true) keepEditor(m, pane);
   }, [dirty, view.preview, m, pane]);
-  // Closing the pane with changes not saved asks first (unsaved.ts).
-  useUnsaved(m, pane, dirty, path.slice(path.lastIndexOf('/') + 1) || path, () => saveRef.current());
 
   /** Lightweight stat check against disk: reloads silently if clean and changed,
    * shows conflict bar if dirty and changed, never flashes "Loading...". */
@@ -304,20 +299,76 @@ export function useFileSync({
     }
   }, [m, path, currentKey, reload]);
 
-  // Effect 1: File data lifecycle per (m, pane, path).
-  // Hydrates instantaneously from kept unsaved edit or fileCache (no repeated
-  // "Loading..."), and falls back to a single-RTT loadText only on cold open.
+  // Effect 1: Resource-level WorkingCopy lifecycle per (m, pane, path).
+  // Split EditorPanes and worktree DiffPanes share one file:// WorkingCopy
+  // (one ITextModel, baseline and dirty state), avoiding 409 self-conflicts.
   useEffect(() => {
     let disposed = false;
     loadKeyRef.current = currentKey;
     savingRef.current = false;
     setSaving(false);
-    pendingKeptRef.current = undefined;
     shownRef.current = undefined;
 
-    // Text kept for the file before the explorer renamed or moved it is its own.
-    const kept = takeEdit<KeptText>(m, pane, (k) => sameFile(m, k.path, path));
-    lifecycleRef.current.onBeforeLoad?.(m, pane, path, isMarkdown, !!kept);
+    const fileName = path.slice(path.lastIndexOf('/') + 1) || path;
+    const copy = workingCopies.acquire({ uri: fileCopyUri(m, path), kind: 'file', m, path, name: fileName }, pane);
+    copyRef.current = copy;
+    const keepEol = () => eolModeRef.current === 'keep';
+    const backgroundSave = async (force = false): Promise<boolean> => {
+      const model = copy.model;
+      if (!model) return false;
+      const at = model.getAlternativeVersionId();
+      const base = copy.fileVersion;
+      const loaded = copy.raw;
+      const currentValue = model.getValue();
+      const body = keepEol() ? restoreEols(loaded, currentValue) : currentValue;
+      const wroteBom = !!base?.bom;
+      const atPath = movedTo(m, copy.path) ?? copy.path;
+      try {
+        const r = await filesApi.write(m, atPath, (wroteBom ? BOM : '') + body, force ? 'force' : (base ?? 'new'));
+        noteFile(m, atPath, true);
+        notifyFileActivity(m, atPath, true);
+        const nextVer = r.entry ? { size: r.entry.size, mtime: r.entry.mtime, bom: wroteBom } : base;
+        const now = Date.now();
+        if (nextVer) putCachedFile(m, atPath, body, nextVer, now);
+        copy.markSaved({ raw: body, savedAt: at, fileVersion: nextVer, checkedAt: now });
+        return true;
+      } catch (err) {
+        useStore.getState().toast(t('files.saveFailed', { error: errorText(err) }), undefined, undefined, 'error');
+        return false;
+      }
+    };
+    copy.setSaveAdapter((force) => saveRef.current(force));
+
+    const offCopy = copy.subscribe((ev) => {
+      if (disposed || loadKeyRef.current !== currentKey) return;
+      if (ev.type === 'content') {
+        setDirty(copy.dirty);
+        if (isMarkdown && copy.model) setContent(copy.model.getValue());
+        return;
+      }
+      if (ev.type === 'saved' || ev.type === 'loaded' || ev.type === 'synced') {
+        versionRef.current = copy.fileVersion;
+        bomRef.current = !!copy.fileVersion?.bom;
+        rawRef.current = copy.raw;
+        savedAtRef.current = copy.savedAt;
+        lastCheckedRef.current = copy.lastCheckedAt || Date.now();
+        dismissedRef.current = undefined;
+        setMixed(isMixed(copy.raw));
+        setDirty(copy.dirty);
+        if (isMarkdown) setContent(copy.model ? copy.model.getValue() : copy.raw);
+        if (statusRef.current.kind === 'conflict' || ev.type === 'saved' || ev.type === 'synced') {
+          setStatus({ kind: 'ready' });
+        }
+        return;
+      }
+      if (ev.type === 'external-changed') {
+        if (paneShownRef.current) void checkDiskRef.current().catch(() => {});
+        else lastCheckedRef.current = 0;
+      }
+    });
+
+    const hadDirtyCopy = copy.hydrated && copy.dirty;
+    lifecycleRef.current.onBeforeLoad?.(m, pane, path, isMarkdown, hadDirtyCopy);
 
     const finishHydrated = (text: string, v: Version | undefined, isDirty: boolean, savedVer: number, revalidate: boolean) => {
       versionRef.current = v;
@@ -326,7 +377,7 @@ export function useFileSync({
       savedAtRef.current = savedVer;
       dismissedRef.current = undefined;
       setMixed(isMixed(text));
-      setContent(kept ? kept.model.getValue() : text);
+      setContent(copy.model ? copy.model.getValue() : text);
       setDirty(isDirty);
       setStatus({ kind: 'ready' });
       setLoadedKey(currentKey);
@@ -336,17 +387,18 @@ export function useFileSync({
     };
 
     let releaseLoad: (() => void) | undefined;
-    if (kept) {
-      pendingKeptRef.current = kept;
-      lastCheckedRef.current = 0;
-      finishHydrated(kept.raw, kept.version, kept.model.getAlternativeVersionId() !== kept.savedAt, kept.savedAt, true);
+    if (copy.hydrated) {
+      lastCheckedRef.current = copy.dirty ? 0 : copy.lastCheckedAt;
+      const stale = copy.dirty || Date.now() - copy.lastCheckedAt >= REVALIDATE_MS;
+      finishHydrated(copy.raw, copy.fileVersion, copy.dirty, copy.savedAt, stale);
     } else {
       const cached = getCachedFile(m, path);
       if (cached) {
         noteFile(m, path, true);
         lastCheckedRef.current = cached.verifiedAt;
+        copy.markLoaded({ raw: cached.text, fileVersion: cached.version, checkedAt: cached.verifiedAt });
         const stale = Date.now() - cached.verifiedAt >= REVALIDATE_MS;
-        finishHydrated(cached.text, cached.version, false, 0, stale);
+        finishHydrated(cached.text, cached.version, false, copy.savedAt, stale);
       } else {
         rawRef.current = '';
         setLoadedKey(null);
@@ -361,13 +413,17 @@ export function useFileSync({
             if (disposed) return;
             noteLoaded(m, path, first);
             if (first.kind === 'text') {
-              lastCheckedRef.current = Date.now();
-              putCachedFile(m, path, first.text, first.version, lastCheckedRef.current);
-              finishHydrated(first.text, first.version, false, 0, false);
+              const now = Date.now();
+              lastCheckedRef.current = now;
+              putCachedFile(m, path, first.text, first.version, now);
+              if (!copy.dirty) copy.markLoaded({ raw: first.text, fileVersion: first.version, checkedAt: now });
+              finishHydrated(copy.raw, copy.fileVersion, copy.dirty, copy.savedAt, false);
             } else if (first.kind === 'missing') {
               dropCachedFile(m, path);
-              lastCheckedRef.current = Date.now();
-              finishHydrated('', undefined, false, 0, false);
+              const now = Date.now();
+              lastCheckedRef.current = now;
+              if (!copy.dirty) copy.markLoaded({ raw: '', fileVersion: undefined, checkedAt: now });
+              finishHydrated(copy.raw, copy.fileVersion, copy.dirty, copy.savedAt, false);
             } else {
               dropCachedFile(m, path);
               setLoadedKey(null);
@@ -384,18 +440,14 @@ export function useFileSync({
       reloadAbortRef.current = undefined;
       loadKeyRef.current = '';
       savingRef.current = false;
+      offCopy();
       lifecycleRef.current.onBeforeCleanup?.(m, pane, path, isMarkdown);
-      // Dispose Monaco if mounted, preserving viewState and any unsaved model.
+      // Dispose this pane's Monaco view (preserving viewState; WorkingCopy owns the shared model).
       editorCleanupRef.current?.();
       editorCleanupRef.current = undefined;
-      // If a kept edit was taken but Monaco had not mounted yet (e.g. quick unmount),
-      // put it back so unsaved text is never lost (or dispose if already saved clean).
-      const unmountedKept = pendingKeptRef.current;
-      pendingKeptRef.current = undefined;
-      if (unmountedKept) {
-        if (unmountedKept.model.getAlternativeVersionId() === unmountedKept.savedAt) unmountedKept.dispose();
-        else keepEdit<KeptText>(m, pane, unmountedKept);
-      }
+      if (copy.holders.size <= 1) copy.setSaveAdapter(backgroundSave);
+      if (copyRef.current === copy) copyRef.current = undefined;
+      workingCopies.release(copy.uri, m, pane);
     };
   }, [m, pane, path, currentKey, isMarkdown, checkDisk, retry, editorCleanupRef, lifecycleRef]);
 
@@ -480,7 +532,7 @@ export function useFileSync({
     savedAtRef,
     rawRef,
     shownRef,
-    pendingKeptRef,
+    copyRef,
     loadKeyRef,
     eolModeRef,
     contentRef,

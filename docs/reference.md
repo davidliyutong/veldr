@@ -489,7 +489,7 @@ A plugin's routes are below `/api/p/<plugin>/` and `/api/m/{id}/p/<plugin>/` ([2
 | `GET /api/m/{id}/p/git/{read}` | Git reads ([31](features/31-git.md)): `repo`, `status`, `log`, `show`, `blob`, `branches`, `tags`, `stashes`, `diffStat`, `watch`, `repos`. |
 | `GET /api/m/{id}/p/git/raw` | A file's bytes in the index, HEAD or a revision. |
 | `POST /api/m/{id}/p/git/summaries` | The status of several repositories. |
-| `POST /api/m/{id}/p/git/{change}` | Git changes: `stage`, `unstage`, `applyPatch`, `discard`, `commit`, `checkout`, `branchCreate`, `branchDelete`, `branchRename`, `merge`, `rebase`, `abort`, `continue`, `cherryPick`, `revert`, `reset`, `tagCreate`, `tagDelete`, `stashPush`, `stashApply`, `stashPop`, `stashDrop`, `fetch`, `pull`, `push`. |
+| `POST /api/m/{id}/p/git/{change}` | Git changes: `stage`, `unstage`, `applyPatch`, `discard`, `writeIndex`, `commit`, `checkout`, `branchCreate`, `branchDelete`, `branchRename`, `merge`, `rebase`, `abort`, `continue`, `cherryPick`, `revert`, `reset`, `tagCreate`, `tagDelete`, `stashPush`, `stashApply`, `stashPop`, `stashDrop`, `fetch`, `pull`, `push`. |
 | `GET /api/p/browser/forwards` | Port forwards to the hub host ([32](features/32-browser-and-ports.md)). |
 | `POST /api/m/{id}/p/browser/forwards`, `PUT /api/m/{id}/p/browser/forwards/{port}`, `DELETE /api/m/{id}/p/browser/forwards/{port}` | Makes, changes or stops the forward of a machine's port. |
 | `GET /api/m/{id}/p/browser/listening`, `POST /api/m/{id}/p/browser/listening/{port}/stop` | The ports the user's programs listen on; ends the program on one. |

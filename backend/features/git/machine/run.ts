@@ -67,6 +67,8 @@ export interface Run {
   keep?: boolean;
   /** Exit codes that are not failures (diff's 1). */
   ok?: number[];
+  /** Internal override for GIT_INDEX_FILE (used only by machine-side index CAS, never from requests). */
+  indexFile?: string;
   /** Takes the output as git prints it instead of keeping it (a file's
    * bytes sent on to the hub, raw): git waits while the sink is full (its
    * write said false) until it drains. limit bounds what it is given. */
@@ -275,7 +277,9 @@ export async function execGit(
   let release: (() => void) | undefined;
   try {
     release = await o.slots.take(o.timing.slotWaitMs, ac.signal, what);
-    return await spawnGit(bin, dir, read, rn, limit, gitEnv(env, read), ac.signal, o.timing.waitDelayMs, what);
+    const childEnv = gitEnv(env, read);
+    if (rn.indexFile) childEnv.GIT_INDEX_FILE = rn.indexFile;
+    return await spawnGit(bin, dir, read, rn, limit, childEnv, ac.signal, o.timing.waitDelayMs, what);
   } finally {
     release?.();
     clearTimeout(timer);

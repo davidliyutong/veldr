@@ -796,6 +796,46 @@ const submoduleBlob = (sha: string, dirty = false): Obj => {
   return blob({ exists: true, text: body, size: Buffer.byteLength(body), submodule: true, commit: sha });
 };
 
+/** Index entry metadata from `git ls-files --stage -z`. */
+interface IndexEntryInfo {
+  stage0?: { mode: string; oid: string };
+  hasConflict: boolean;
+}
+
+/** Reads stage metadata for rel in the index. */
+async function indexEntryInfo(r: Repo, rel: string): Promise<IndexEntryInfo> {
+  const res = await r.git({ args: ['ls-files', '--stage', '-z', '--', literal(rel)], ok: [128] });
+  if (res.code !== 0) return { hasConflict: false };
+  let stage0: { mode: string; oid: string } | undefined;
+  let hasConflict = false;
+  for (const rec of text(res.out).split('\0')) {
+    if (!rec) continue;
+    const tab = rec.indexOf('\t');
+    if (tab < 0) continue;
+    if (rec.slice(tab + 1) !== rel) continue;
+    const [mode, sha, stage] = rec.slice(0, tab).split(' ');
+    if (!mode || !OID.test(sha ?? '')) continue;
+    if (stage === '0') stage0 = { mode, oid: sha! };
+    else if (stage === '1' || stage === '2' || stage === '3') hasConflict = true;
+  }
+  return { stage0, hasConflict };
+}
+
+/** Reads entry metadata for rel in a commit/tree via `git ls-tree -z`. */
+async function treeEntryInfo(r: Repo, tree: string, rel: string): Promise<{ mode: string; type: string; oid: string } | null> {
+  const res = await r.git({ args: ['ls-tree', '-z', tree, '--', literal(rel)], ok: [128] });
+  if (res.code !== 0) return null;
+  for (const rec of text(res.out).split('\0')) {
+    if (!rec) continue;
+    const tab = rec.indexOf('\t');
+    if (tab < 0) continue;
+    if (rec.slice(tab + 1) !== rel) continue;
+    const [mode, type, sha] = rec.slice(0, tab).split(' ');
+    if (mode && type && OID.test(sha ?? '')) return { mode, type, oid: sha! };
+  }
+  return null;
+}
+
 /** Resolves a submodule gitlink SHA (mode 160000) in the index at stage 0 (or any stage
  * when anyStage is true), else null. */
 async function gitlinkInIndex(r: Repo, rel: string, anyStage = false): Promise<string | null> {
@@ -815,18 +855,8 @@ async function gitlinkInIndex(r: Repo, rel: string, anyStage = false): Promise<s
 
 /** Resolves a submodule gitlink SHA (mode 160000) in a commit/tree, else null. */
 async function gitlinkInTree(r: Repo, tree: string, rel: string): Promise<string | null> {
-  const res = await r.git({ args: ['ls-tree', '-z', tree, '--', literal(rel)], ok: [128] });
-  if (res.code !== 0) return null;
-  for (const rec of text(res.out).split('\0')) {
-    if (!rec) continue;
-    const tab = rec.indexOf('\t');
-    if (tab < 0) continue;
-    const filePath = rec.slice(tab + 1);
-    if (filePath !== rel) continue;
-    const [mode, type, sha] = rec.slice(0, tab).split(' ');
-    if (mode === '160000' && type === 'commit' && OID.test(sha ?? '')) return sha!;
-  }
-  return null;
+  const entry = await treeEntryInfo(r, tree, rel);
+  return entry && entry.mode === '160000' && entry.type === 'commit' ? entry.oid : null;
 }
 
 /** The name git reads the file rel of the index (stage 0), HEAD (no
@@ -853,8 +883,21 @@ async function objectName(r: Repo, rel: string, p: BlobParams): Promise<string> 
   return (await objectTarget(r, rel, p)).obj;
 }
 
+/** Reads a known blob OID up to limit bytes and attaches extra metadata. */
+async function readObjectBlob(r: Repo, obj: string, limit: number, meta?: Obj): Promise<Obj | null> {
+  let res = await r.git({ args: ['cat-file', '-s', obj], ok: [128] });
+  if (res.code !== 0) return null;
+  const size = int(text(res.out).trim());
+  if (size > limit) return blob({ exists: true, tooLarge: true, size, ...meta });
+  res = await r.git({ args: ['cat-file', 'blob', obj], limit: limit + 1, ok: [128] });
+  if (res.code !== 0) return null;
+  if (res.out.length > limit) return blob({ exists: true, tooLarge: true, size: Math.max(size, res.out.length), ...meta });
+  return { ...blobOf(res.out, size, 0), ...meta };
+}
+
 /** A file's contents in the working tree, the index or a commit; for a
- * submodule gitlink (160000), returns its commit pointer summary text. */
+ * submodule gitlink (160000), returns its commit pointer summary text.
+ * For index and HEAD reads, also includes blob oid ('' when absent) and mode. */
 export async function readBlob(r: Repo, p: BlobParams): Promise<Obj> {
   const rel = cleanPath(p.path ?? '');
   let limit = MAX_BLOB;
@@ -865,19 +908,33 @@ export async function readBlob(r: Repo, p: BlobParams): Promise<Obj> {
   // A directory (an untracked repository inside this one).
   if (rel.endsWith('/')) return blob({});
   if (p.source === 'worktree') return await worktreeBlob(r, rel, limit);
+  if (p.source === 'index') {
+    const info = await indexEntryInfo(r, rel);
+    if (info.stage0) {
+      if (info.stage0.mode === '160000') return submoduleBlob(info.stage0.oid);
+      const meta: Obj = { oid: info.stage0.oid, mode: info.stage0.mode };
+      const out = await readObjectBlob(r, info.stage0.oid, limit, meta);
+      return out ?? blob({ exists: false, oid: '' });
+    }
+    // Staged deletion (or absent from index): check HEAD to preserve the original executable mode.
+    const headEntry = info.hasConflict ? null : await treeEntryInfo(r, 'HEAD', rel);
+    const mode = headEntry && headEntry.mode !== '160000' ? headEntry.mode : undefined;
+    return blob({ exists: false, oid: '', ...(mode ? { mode } : {}) });
+  }
+  if (p.source === 'head' || !p.source) {
+    const headEntry = await treeEntryInfo(r, 'HEAD', rel);
+    if (!headEntry) return blob({ exists: false, oid: '' });
+    if (headEntry.mode === '160000' && headEntry.type === 'commit') return submoduleBlob(headEntry.oid);
+    if (headEntry.type !== 'blob') return blob({ exists: false, oid: '' });
+    const meta: Obj = { oid: headEntry.oid, mode: headEntry.mode };
+    const out = await readObjectBlob(r, headEntry.oid, limit, meta);
+    return out ?? blob({ exists: false, oid: '' });
+  }
   const { obj, tree } = await objectTarget(r, rel, p);
-  const gitlink = async () => {
-    const sha = tree === null ? await gitlinkInIndex(r, rel) : await gitlinkInTree(r, tree, rel);
-    return sha ? submoduleBlob(sha) : blob({});
-  };
-  let res = await r.git({ args: ['cat-file', '-s', obj], ok: [128] });
-  if (res.code !== 0) return await gitlink();
-  const size = int(text(res.out).trim());
-  if (size > limit) return blob({ exists: true, tooLarge: true, size });
-  res = await r.git({ args: ['cat-file', 'blob', obj], limit: limit + 1, ok: [128] });
-  if (res.code !== 0) return await gitlink();
-  if (res.out.length > limit) return blob({ exists: true, tooLarge: true, size: Math.max(size, res.out.length) });
-  return blobOf(res.out, size, 0);
+  const out = await readObjectBlob(r, obj, limit);
+  if (out) return out;
+  const sha = tree === null ? await gitlinkInIndex(r, rel) : await gitlinkInTree(r, tree, rel);
+  return sha ? submoduleBlob(sha) : blob({});
 }
 
 /** Reads the checked-out commit pointer (and dirty marker) for a tracked

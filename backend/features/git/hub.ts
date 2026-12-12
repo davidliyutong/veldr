@@ -33,6 +33,8 @@ import { GitWatches, GitWatchUnsupported, type GitWatcher, type GitWatchMessage 
 
 /** Bounds a change's JSON (a patch or a commit message with the rest). */
 export const MAX_BODY = 5 << 20;
+/** Bounds writeIndex's JSON body (above MAX_BLOB = 8 MiB to allow JSON overhead). */
+export const MAX_WRITE_INDEX_BODY = 10 << 20;
 
 /** Short hub-side TTLs per git read action, in ms. Coalesces concurrent
  * multi-tab / focus / tree-expand bursts and avoids hammering the machine's
@@ -160,11 +162,11 @@ export function auditFields(p: Record<string, unknown>): Record<string, unknown>
 }
 
 /** A change's (or a body read's) JSON body: an object (null is none), at
- * most MAX_BODY bytes; anything else fails with bad_request. */
-async function changeBody(c: Ctx): Promise<Record<string, unknown>> {
+ * most limit bytes; anything else fails with bad_request. */
+async function changeBody(c: Ctx, limit = MAX_BODY): Promise<Record<string, unknown>> {
   let bytes: Uint8Array;
   try {
-    bytes = await readBody(c.req.raw, MAX_BODY);
+    bytes = await readBody(c.req.raw, limit);
   } catch (e) {
     if (e instanceof Fail && e.code === 'too_large') throw new Fail('bad_request', 400, e.message);
     throw e;
@@ -285,16 +287,17 @@ export const gitFeature = (o: GitOptions = {}): GitFeature => {
 
       /** Refuses a file of the hub's own state on its host (its path from
        * the repository's top level), as the file routes do. */
-      const hubState = (c: Ctx, p: Params) => {
+      const hubState = (c: Ctx, p: Params, action: HubFileAction = HubFileAction.Read) => {
         if (!p.repo || !p.path) return;
         const path = posix.join(p.repo, p.path);
+        const paths = p.path.startsWith('/') ? [path, p.path] : [path];
         const m = c.var.machine;
         if (
           isLocalHubPathDenied({
             machine: m,
             level: c.var.level,
-            action: HubFileAction.Read,
-            paths: [path],
+            action,
+            paths,
             settingsPath: ctx.settings.path,
           })
         ) {
@@ -359,22 +362,30 @@ export const gitFeature = (o: GitOptions = {}): GitFeature => {
 
       for (const action of WRITES)
         ctx.machineApi.post(`/${action}`, ctx.mutating(action), async (c) => {
-          const body = await changeBody(c);
+          const body = await changeBody(c, action === 'writeIndex' ? MAX_WRITE_INDEX_BODY : MAX_BODY);
           const m = c.var.machine;
           // The route's own record (git.<action>) says how the request
           // ended; this one also what it changed.
           const done = (ok: boolean, code?: string) =>
             ctx.audit.log(c.var.who, `git.${action}.done`, { ...auditFields(body), machine: m.id, ok, ...(code ? { code } : {}) });
           try {
-            const r = await ctx.call(m, gitProtocol, action, changeParams(body), { signal: c.req.raw.signal });
+            const p = changeParams(body);
+            if (action === 'writeIndex') hubState(c, p, HubFileAction.Write);
+            const r = await ctx.call(m, gitProtocol, action, p, { signal: c.req.raw.signal });
             cache.invalidatePrefix(`${m.id}\0`);
             ctx.broadcast({ t: 'mutated', repo: typeof body.repo === 'string' ? body.repo : undefined, action }, m.id);
             done(true);
             return answer(c, r);
           } catch (e) {
             cache.invalidatePrefix(`${m.id}\0`);
-            done(false, codeOf(e));
-            throw e;
+            const err =
+              action === 'writeIndex' &&
+              e instanceof Fail &&
+              (e.code === 'index_conflict' || e.code === 'index_busy' || e.code === 'conflicts')
+                ? new Fail(e.code, 409, e.message, { detail: e.detail })
+                : e;
+            done(false, codeOf(err));
+            throw err;
           }
         });
     },

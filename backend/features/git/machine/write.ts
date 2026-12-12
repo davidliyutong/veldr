@@ -3,9 +3,31 @@
 // the change. Paths (stage, unstage, discard) are literal pathspecs after
 // "--", over several runs when there are many; revisions and names never
 // start with "-" and no option is taken from the request.
+import { randomBytes } from 'node:crypto';
+import {
+  constants,
+  copyFileSync,
+  fchmodSync,
+  fstatSync,
+  fsyncSync,
+  mkdtempSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
+import { realpath } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
-import type { Params, Write } from '../protocol.ts';
-import { FULL_HASH, MAX_PATHS, badParams, cleanPaths, pathArgs, plainName } from './check.ts';
+import { closeQuietly, openNoLinks } from '#machine/sys/fs.ts';
+import type { Params, Write, WriteIndexResult, WorktreeSync } from '../protocol.ts';
+import { FULL_HASH, MAX_PATHS, badParams, cleanPath, cleanPaths, literal, pathArgs, plainName } from './check.ts';
+import { MAX_BLOB } from './read.ts';
 import type { Repo } from './repo.ts';
 import { text } from './repo.ts';
 import type { Run } from './run.ts';
@@ -236,4 +258,356 @@ async function argv(r: Repo, action: Write, p: Params): Promise<Run> {
     }
   }
   throw badParams(`unknown action ${JSON.stringify(action)}`);
+}
+
+// ---- writeIndex ----
+
+/** Test hooks around writeIndex's index-lock commit and worktree writeback. */
+export interface WriteIndexHooks {
+  /** Called while index.lock is held, after CAS check & temp index update, before rename commit. */
+  beforeIndexCommit?: (info: { repo: string; path: string; indexPath: string; lockPath: string }) => void | Promise<void>;
+  /** Called after worktree equality / 3-way merge check, before re-read verification and writeback. */
+  beforeWorktreeWrite?: (info: { repo: string; path: string; fullPath: string }) => void | Promise<void>;
+}
+
+const MERGE_CONFLICT_CODES = Array.from({ length: 127 }, (_, i) => i + 1);
+const OID_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+
+/** Formats a relative path for `git update-index --index-info` (C-quoting only when required). */
+function indexInfoPath(rel: string): string {
+  if (!rel.startsWith('"') && !/[\r\n]/.test(rel)) return rel;
+  let out = '"';
+  for (const ch of rel) {
+    if (ch === '\\') out += '\\\\';
+    else if (ch === '"') out += '\\"';
+    else if (ch === '\n') out += '\\n';
+    else if (ch === '\r') out += '\\r';
+    else if (ch === '\t') out += '\\t';
+    else out += ch;
+  }
+  return out + '"';
+}
+
+function writeAllSync(fd: number, buf: Buffer): void {
+  for (let off = 0; off < buf.length;) {
+    off += writeSync(fd, buf, off, buf.length - off);
+  }
+}
+
+type WorktreeRead = { kind: 'file'; bytes: Buffer; mode: number; size: number; mtime: number } | { kind: 'missing' } | { kind: 'unsafe' };
+
+/** Opens a regular worktree file without following symlinks and reads up to MAX_BLOB bytes. */
+function readWorktreeRegular(fullPath: string): WorktreeRead {
+  let fd: number;
+  try {
+    fd = openNoLinks(fullPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | constants.O_NOCTTY);
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { kind: 'missing' };
+    return { kind: 'unsafe' };
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_BLOB) return { kind: 'unsafe' };
+    const parts: Buffer[] = [];
+    let total = 0;
+    const chunk = Buffer.allocUnsafe(Math.min(256 << 10, Math.max(st.size, 4096)));
+    for (;;) {
+      const n = readSync(fd, chunk, 0, Math.min(chunk.length, MAX_BLOB + 1 - total), null);
+      if (n <= 0) break;
+      parts.push(Buffer.from(chunk.subarray(0, n)));
+      total += n;
+      if (total > MAX_BLOB) return { kind: 'unsafe' };
+    }
+    return { kind: 'file', bytes: Buffer.concat(parts, total), mode: st.mode & 0o777, size: total, mtime: Math.floor(st.mtimeMs) };
+  } catch {
+    return { kind: 'unsafe' };
+  } finally {
+    closeQuietly(fd);
+  }
+}
+
+/** Atomically writes text directly into the Git index (stage 0) with CAS locking
+ * under index.lock, then safely synchronizes the working tree when it has no
+ * overlapping unstaged edits. */
+export async function writeIndex(r: Repo, p: Params, changeMs: number, hooks?: WriteIndexHooks): Promise<WriteIndexResult> {
+  const rel = cleanPath(p.path ?? '');
+  if (rel.endsWith('/')) throw badParams('path must be a file');
+  if (typeof p.text !== 'string') throw badParams('text is required');
+  const newBytes = Buffer.from(p.text, 'utf8');
+  if (newBytes.byteLength > MAX_BLOB) throw new Fail('too_large', 413, `text exceeds ${MAX_BLOB} bytes`);
+  if (p.expectedOid !== undefined && p.expectedOid !== '' && !FULL_HASH.test(p.expectedOid)) {
+    throw badParams('bad expectedOid');
+  }
+  let explicitMode: '100644' | '100755' | undefined;
+  if (p.mode !== undefined) {
+    if (p.mode !== '100644' && p.mode !== '100755') throw badParams('mode must be 100644 or 100755');
+    explicitMode = p.mode;
+  }
+
+  // 1. Write the new blob into the object database outside the index lock, passing
+  //    --path so .gitattributes clean filters / EOL rules match `git add`.
+  const hashRes = await r.git({
+    args: ['hash-object', '-w', '--stdin', `--path=${rel}`],
+    stdin: p.text,
+    timeoutMs: changeMs,
+  });
+  const newOid = text(hashRes.out).trim();
+  if (!OID_RE.test(newOid)) throw new Fail('git_failed', 500, 'git hash-object returned no object id');
+
+  // 2. Locate the real index path (compatible with linked worktrees and GIT_INDEX_FILE).
+  const idxPathRes = await r.git({ args: ['rev-parse', '--git-path', 'index'], timeoutMs: changeMs });
+  const rawIndexPath = text(idxPathRes.out).trim();
+  if (!rawIndexPath) throw new Fail('git_failed', 500, 'could not locate git index');
+  const unresolvedIndex = posix.isAbsolute(rawIndexPath) ? rawIndexPath : posix.resolve(r.root, rawIndexPath);
+  const indexDirReal = await realpath(posix.dirname(unresolvedIndex));
+  const realIndexPath = posix.join(indexDirReal, posix.basename(unresolvedIndex));
+  const lockPath = `${realIndexPath}.lock`;
+
+  // 3. Acquire index.lock (O_CREAT|O_EXCL) and perform CAS compare + temp-index update + rename commit.
+  let lockFd: number | undefined;
+  let lockAcquired = false;
+  let lockCommitted = false;
+  let idxTmpDir: string | undefined;
+  let oldOid = '';
+  let targetMode: '100644' | '100755' = explicitMode ?? '100644';
+
+  try {
+    try {
+      lockFd = openNoLinks(
+        lockPath,
+        constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_NOCTTY,
+        0o666,
+      );
+      lockAcquired = true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'EEXIST') {
+        throw new Fail('index_busy', 409, 'git index is locked by another operation');
+      }
+      throw e;
+    }
+
+    let indexExists = false;
+    let indexMode = 0o666 & ~process.umask();
+    try {
+      const st = statSync(realIndexPath);
+      indexExists = true;
+      indexMode = st.mode & 0o777;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    }
+
+    idxTmpDir = mkdtempSync(posix.join(tmpdir(), 'git-idx-'));
+    const tmpIndex = posix.join(idxTmpDir, 'index');
+    if (indexExists) copyFileSync(realIndexPath, tmpIndex);
+
+    // Read current stage entries from tmpIndex under the lock.
+    const stageRes = await r.git({
+      args: ['ls-files', '--stage', '-z', '--', literal(rel)],
+      indexFile: tmpIndex,
+      ok: [128],
+      timeoutMs: changeMs,
+    });
+    let currentOid = '';
+    let currentMode: string | undefined;
+    if (stageRes.code === 0) {
+      for (const rec of text(stageRes.out).split('\0')) {
+        if (!rec) continue;
+        const tab = rec.indexOf('\t');
+        if (tab < 0 || rec.slice(tab + 1) !== rel) continue;
+        const [entryMode, entryOid, stage] = rec.slice(0, tab).split(' ');
+        if (stage === '1' || stage === '2' || stage === '3') {
+          throw new Fail('conflicts', 409, 'cannot write index while path has merge conflicts');
+        }
+        if (stage === '0' && entryMode && OID_RE.test(entryOid ?? '')) {
+          currentOid = entryOid!;
+          currentMode = entryMode;
+        }
+      }
+    }
+
+    if (currentMode === '160000') throw badParams('cannot write index for a submodule');
+    if (currentMode === '120000') throw badParams('cannot write index for a symbolic link');
+
+    if (!p.force && p.expectedOid !== undefined && currentOid.toLowerCase() !== p.expectedOid.toLowerCase()) {
+      throw new Fail('index_conflict', 409, 'staged file changed since it was loaded', { detail: currentOid });
+    }
+
+    oldOid = currentOid;
+
+    // Resolve target file mode: explicit > current index mode > HEAD mode (for staged deletion) > 100644.
+    if (explicitMode) {
+      targetMode = explicitMode;
+    } else if (currentMode === '100755' || currentMode === '100644') {
+      targetMode = currentMode;
+    } else {
+      const headRes = await r.git({ args: ['ls-tree', '-z', 'HEAD', '--', literal(rel)], ok: [128], timeoutMs: changeMs });
+      if (headRes.code === 0) {
+        for (const rec of text(headRes.out).split('\0')) {
+          if (!rec) continue;
+          const tab = rec.indexOf('\t');
+          if (tab < 0 || rec.slice(tab + 1) !== rel) continue;
+          const [headMode] = rec.slice(0, tab).split(' ');
+          if (headMode === '160000') throw badParams('cannot write index for a submodule');
+          if (headMode === '120000') throw badParams('cannot write index for a symbolic link');
+          if (headMode === '100755') targetMode = '100755';
+        }
+      }
+    }
+
+    // Update tmpIndex via --index-info (avoids --cacheinfo edge cases with commas in paths).
+    await r.git({
+      args: ['update-index', '--index-info'],
+      indexFile: tmpIndex,
+      stdin: `${targetMode} blob ${newOid}\t${indexInfoPath(rel)}\n`,
+      timeoutMs: changeMs,
+    });
+
+    if (hooks?.beforeIndexCommit) {
+      await hooks.beforeIndexCommit({ repo: r.root, path: rel, indexPath: realIndexPath, lockPath });
+    }
+
+    const updatedIndexBytes = readFileSync(tmpIndex);
+    writeAllSync(lockFd, updatedIndexBytes);
+    try {
+      fchmodSync(lockFd, indexMode);
+    } catch {
+      // ignore chmod failures on restricted filesystems
+    }
+    fsyncSync(lockFd);
+    closeQuietly(lockFd);
+    lockFd = undefined;
+    renameSync(lockPath, realIndexPath);
+    lockCommitted = true;
+  } finally {
+    if (lockFd !== undefined) closeQuietly(lockFd);
+    if (lockAcquired && !lockCommitted) {
+      try {
+        unlinkSync(lockPath);
+      } catch {
+        // already removed
+      }
+    }
+    if (idxTmpDir) {
+      try {
+        rmSync(idxTmpDir, { recursive: true, force: true });
+      } catch {
+        // best effort
+      }
+    }
+  }
+
+  // 4. Three-state safe working-tree sync (outside index.lock).
+  let oldIndexBytes: Buffer = Buffer.alloc(0);
+  const hadOldIndex = oldOid !== '';
+  if (hadOldIndex) {
+    try {
+      const oldRes = await r.git({ args: ['cat-file', 'blob', oldOid], limit: MAX_BLOB + 1, timeoutMs: changeMs });
+      oldIndexBytes = oldRes.out;
+    } catch {
+      return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
+    }
+  }
+
+  let rootReal: string;
+  let dirReal: string;
+  try {
+    rootReal = await realpath(r.root);
+    dirReal = await realpath(posix.dirname(posix.join(r.root, rel)));
+  } catch {
+    return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_missing' };
+  }
+  if (dirReal !== rootReal && !dirReal.startsWith(rootReal + '/')) {
+    return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
+  }
+  const fullPath = posix.join(dirReal, posix.basename(rel));
+  const wt = readWorktreeRegular(fullPath);
+  if (wt.kind === 'missing') return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_missing' };
+  if (wt.kind !== 'file') return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
+
+  let pendingBytes: Buffer;
+  let syncKind: WorktreeSync;
+  if ((hadOldIndex && wt.bytes.equals(oldIndexBytes)) || (!hadOldIndex && wt.bytes.length === 0)) {
+    pendingBytes = newBytes;
+    syncKind = 'synced_equal';
+  } else {
+    const mergeDir = mkdtempSync(posix.join(tmpdir(), 'git-merge-'));
+    try {
+      const wtTmp = posix.join(mergeDir, 'worktree');
+      const baseTmp = posix.join(mergeDir, 'base');
+      const newTmp = posix.join(mergeDir, 'new');
+      writeFileSync(wtTmp, wt.bytes, { mode: 0o600 });
+      writeFileSync(baseTmp, oldIndexBytes, { mode: 0o600 });
+      writeFileSync(newTmp, newBytes, { mode: 0o600 });
+      const mergeRes = await r.git({
+        args: ['merge-file', '-p', wtTmp, baseTmp, newTmp],
+        ok: MERGE_CONFLICT_CODES,
+        limit: MAX_BLOB + 1,
+        timeoutMs: changeMs,
+      });
+      if (mergeRes.code !== 0) {
+        return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_overlap' };
+      }
+      pendingBytes = mergeRes.out;
+      syncKind = 'synced_merged';
+    } catch {
+      return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_overlap' };
+    } finally {
+      try {
+        rmSync(mergeDir, { recursive: true, force: true });
+      } catch {
+        // best effort
+      }
+    }
+  }
+
+  if (hooks?.beforeWorktreeWrite) {
+    await hooks.beforeWorktreeWrite({ repo: r.root, path: rel, fullPath });
+  }
+
+  // Re-verify worktree content right before atomic writeback.
+  const wtAgain = readWorktreeRegular(fullPath);
+  if (wtAgain.kind !== 'file' || !wtAgain.bytes.equals(wt.bytes)) {
+    return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
+  }
+
+  const tmpWtPath = posix.join(dirReal, `.git-wt-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+  let tmpFd: number | undefined;
+  let wtRenamed = false;
+  try {
+    tmpFd = openNoLinks(
+      tmpWtPath,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_NOCTTY,
+      0o600,
+    );
+    writeAllSync(tmpFd, pendingBytes);
+    try {
+      fchmodSync(tmpFd, wtAgain.mode);
+    } catch {
+      // ignore on filesystems that disallow fchmod
+    }
+    fsyncSync(tmpFd);
+    closeQuietly(tmpFd);
+    tmpFd = undefined;
+    renameSync(tmpWtPath, fullPath);
+    wtRenamed = true;
+    const finalSt = statSync(fullPath);
+    return {
+      oid: newOid,
+      mode: targetMode,
+      worktreeSync: syncKind,
+      worktreeStat: { size: finalSt.size, mtime: Math.floor(finalSt.mtimeMs) },
+    };
+  } catch {
+    return { oid: newOid, mode: targetMode, worktreeSync: 'index_only_changed' };
+  } finally {
+    if (tmpFd !== undefined) closeQuietly(tmpFd);
+    if (!wtRenamed) {
+      try {
+        unlinkSync(tmpWtPath);
+      } catch {
+        // best effort
+      }
+    }
+  }
 }

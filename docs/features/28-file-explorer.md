@@ -46,6 +46,10 @@ A scratchpad's header says it is not saved to a machine yet. Save To (or the sav
 
 Shown directories, open editors and dialogs follow their paths through the hub's watch of the machine ([06](06-quick-look-and-files.md#files-that-change)) and are polled only where the hub does not watch (a node of an earlier release, a network or FUSE file system, beyond the page's limit). Polling only was rejected: a request every few seconds per machine while nothing changes, and changes seen a poll late. Nothing is followed once the view is closed or hidden.
 
+### Shared resource working copies
+
+Editable documents share a single canonical `WorkingCopy` (`web/src/editor/workingCopy.ts`) keyed by resource URI (`file://<m>/<path>`, `git-index://<m>/<repo>/<path>`, `whiteboard://<boardId>`) rather than per-pane buffers. Split editor panes and a Git working-tree diff of the same file share one Monaco `ITextModel`, one `{ size, mtime, bom, eol }` baseline, and one dirty state while keeping view state (cursor and scroll) per pane: edits appear live in every split, saving in one clears dirty state and refreshes baselines everywhere with no 409 self-conflict, and closing one of two open panes on the same resource does not prompt while the other still holds it. Unmounted dirty copies stay retained in the registry with active unsaved/quit guards until remounted, saved, or dropped from the layout (whiteboards also flush dirty edits immediately on unmount so switching tabs inside the debounce window never drops strokes). External refreshes and hunk updates patch Monaco models through `applyText` (`web/src/plugins/monacoBuffer.ts`) using minimal edit ranges instead of `model.setValue`, preserving the user's `Cmd+Z` undo stack.
+
 ### Never overwrite a change made on the machine
 
 A save carries the size and modification time the editor loaded; the node receives the whole text, then checks the file is still as loaded, and a change since is a conflict the pane offers to resolve (**Load Theirs**, **Overwrite**, **Keep Editing**). The node's generic `fs.write` was rejected because it replaces without looking. Binary files and invalid UTF-8 are offered for download rather than opened, since a save could change what the editor did not show; a read error is shown, never an empty file.
@@ -101,7 +105,7 @@ Every Monaco editor of the app finds with the app's find bar ([52](52-ui-compone
 ## Invariants
 
 - `web/src/plugins/files/index.ts` and `opener.ts` must never statically import Monaco, `FilesPanel`, `EditorPane`, `ComparePane`, `ScratchPane`, `PropertiesDialog`, `ops`, `tree`, `upload`, `gone`, `files.css`, or Markdown rendering (`web/src/__tests__/plugins.test.ts` enforces the static import closure and synchronous frame-0 layout mutation).
-- Never `setValue` a Monaco model that shows text: it drops the undo history. A model's URI is the file's (`file://<path>?m=<machine>`), so undo history outlives the pane.
+- Never `setValue` a Monaco model that shows text: it drops the undo history; patch with `applyText` (`web/src/plugins/monacoBuffer.ts`). A model's URI is the resource's canonical URI (`file://<path>?m=<machine>` or `git-index:/<path>?m=<machine>&repo=<repo>`), shared across panes through `workingCopies`, so edits and undo history outlive any single pane.
 - Panes (`.pane` in `web/src/styles/workspace.css`) have style containment only: layout or paint containment would make each pane the containing block of Monaco's fixed hover and suggestion widgets, misplacing them and cutting them at the pane's edges.
 - Every change is a mutating plugin route, refused below `operate` and audited as `files.<action>`.
 - The panel never asks a machine about another machine's paths: a copy between machines reads from the one and writes to the other, each through its own routes.

@@ -16,7 +16,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, ExternalLink, FolderKanban, PenTool, Plus, Save, Trash2 } from 'lucide-react';
 import { useThemeKind } from '../../appearance';
 import { t } from '../../i18n';
-import { setUnsaved } from '../../state/panes';
+import { whiteboardCopyUri, workingCopies, type WorkingCopy } from '../../editor/workingCopy';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
@@ -126,6 +126,72 @@ const bindingOf = (key: string): WorkspaceRef => {
  * last, Delete first. */
 const PRIORITY = { save: 50, workspaces: 40, boards: 30, create: 20, remove: 0 } as const;
 
+/** Persists a detached whiteboard WorkingCopy without the mounted pane
+ * (triggered immediately on unmount flush or from an unsaved close/quit dialog). */
+function makeDetachedWhiteboardSaver(copy: WorkingCopy, boardId: string): () => Promise<boolean> {
+  let inflight: Promise<boolean> | null = null;
+  return async () => {
+    if (inflight) return inflight;
+    const run = (async (): Promise<boolean> => {
+      while (!copy.disposed && copy.dirty) {
+        const st = copy.whiteboard;
+        if (!st) {
+          copy.setWhiteboardState(undefined, false);
+          return true;
+        }
+        if (st.fingerprint === st.savedFingerprint && !st.conflict) {
+          copy.setWhiteboardState(undefined, false);
+          return true;
+        }
+        const data = st.data as WhiteboardData;
+        if (savePayloadBytes(st.version, data) > WHITEBOARD_MAX_PAYLOAD_BYTES) return false;
+        try {
+          const saved = await whiteboardApi.save(boardId, { version: st.version, data });
+          noteBoardSummary(saved);
+          if (copy.disposed) return true;
+          if (!copy.whiteboard || copy.whiteboard.fingerprint === st.fingerprint) {
+            copy.setWhiteboardState(
+              {
+                data,
+                fingerprint: st.fingerprint,
+                savedFingerprint: st.fingerprint,
+                version: saved.version,
+              },
+              false,
+            );
+            return true;
+          }
+          // A newer edit arrived while this save was in flight: advance baseline and loop.
+          copy.whiteboard = {
+            ...copy.whiteboard,
+            version: saved.version,
+            savedFingerprint: st.fingerprint,
+            conflict: undefined,
+          };
+        } catch (e) {
+          if (e instanceof WhiteboardError && e.code === WhiteboardCode.VersionConflict && copy.whiteboard && !copy.disposed) {
+            copy.setWhiteboardState(
+              {
+                ...copy.whiteboard,
+                conflict: { serverVersion: e.currentVersion ?? st.version + 1, updatedAt: e.updatedAt },
+              },
+              true,
+            );
+          }
+          return false;
+        }
+      }
+      return true;
+    })();
+    inflight = run;
+    try {
+      return await run;
+    } finally {
+      inflight = null;
+    }
+  };
+}
+
 export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_DEBOUNCE_MS }: PaneViewProps & WhiteboardPaneExtraProps) {
   const boardId = boardIdOf(view);
   const theme = useThemeKind();
@@ -201,6 +267,14 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
   const loadRef = useRef(0);
   /** Set while the pane settles its edit to show another board. */
   const switchingRef = useRef(false);
+  const copyRef = useRef<WorkingCopy | undefined>(undefined);
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
+  const titleRef = useRef(title);
+  titleRef.current = title;
+  const tooLargeRef = useRef(false);
+  const discardedRef = useRef(false);
+  const performSaveRef = useRef<(overrideBaseVersion?: number) => Promise<boolean>>(() => Promise.resolve(false));
   /** Whether the editor's scene changed since its last onChange (most of its updates change nothing saved). */
   const [watcher] = useState(sceneWatcher);
 
@@ -216,6 +290,67 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
     void loadWhiteboards().catch(() => {});
   }, []);
 
+  // Acquire the resource-level WorkingCopy for this board so unsaved edits
+  // outlive pane unmount (tab switch / eviction) and flush immediately in background.
+  useEffect(() => {
+    discardedRef.current = false;
+    if (!boardId) {
+      copyRef.current = undefined;
+      return;
+    }
+    const uri = whiteboardCopyUri(boardId);
+    const copy = workingCopies.acquire(
+      {
+        uri,
+        kind: 'whiteboard',
+        m,
+        path: boardId,
+        name: titleRef.current || boardTitleOf(boardId),
+      },
+      pane,
+    );
+    copyRef.current = copy;
+    copy.setSaveAdapter(() => performSaveRef.current());
+    const unsub = copy.subscribe(() => {
+      if (!mountedRef.current || copyRef.current !== copy) return;
+      const st = copy.whiteboard;
+      if (!copy.dirty && st && st.savedFingerprint === latestFingerprintRef.current) {
+        versionRef.current = st.version;
+        savedFingerprintRef.current = st.savedFingerprint;
+        conflictRef.current = false;
+        setVersion(st.version);
+        setSaveState(SAVED);
+      } else if (copy.dirty && st?.conflict && !conflictRef.current) {
+        conflictRef.current = true;
+        setSaveState({ kind: 'conflict', serverVersion: st.conflict.serverVersion, updatedAt: st.conflict.updatedAt });
+      }
+    });
+    return () => {
+      unsub();
+      clearTimer();
+      if (copyRef.current === copy) copyRef.current = undefined;
+      const keep = !readOnlyRef.current && !discardedRef.current && copy.dirty && !!copy.whiteboard;
+      if (keep) {
+        copy.setSaveAdapter(makeDetachedWhiteboardSaver(copy, boardId));
+        const shouldFlush = !conflictRef.current && !savingRef.current && !tooLargeRef.current;
+        workingCopies.release(uri, m, pane, {
+          keepIfDirty: true,
+          flushSave: shouldFlush ? () => copy.save() : undefined,
+        });
+      } else {
+        workingCopies.release(uri, m, pane, { keepIfDirty: false });
+      }
+    };
+  }, [m, pane, boardId, clearTimer]);
+
+  // Keep the WorkingCopy name synced with board renames, and drop dirty flag in view-only mode.
+  useEffect(() => {
+    if (copyRef.current && title) copyRef.current.setName(title);
+  }, [title]);
+  useEffect(() => {
+    if (readOnly && copyRef.current?.dirty) copyRef.current.setWhiteboardState(undefined, false);
+  }, [readOnly]);
+
   // Load the active board whenever boardId or reloadTick changes.
   useEffect(() => {
     mountedRef.current = true;
@@ -225,6 +360,7 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
     savingRef.current = null;
     queuedRef.current = false;
     conflictRef.current = false;
+    tooLargeRef.current = false;
     latestRemoteRevRef.current = 0;
     if (!boardId) {
       setLoadState({ kind: 'empty' });
@@ -239,6 +375,32 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
       .get(boardId, ac.signal)
       .then((rec) => {
         if (ac.signal.aborted || !mountedRef.current) return;
+        const copy = copyRef.current;
+        const pending =
+          copy && copy.dirty && copy.whiteboard && copy.whiteboard.fingerprint !== copy.whiteboard.savedFingerprint
+            ? copy.whiteboard
+            : undefined;
+        if (pending && !readOnlyRef.current) {
+          const pendingData = pending.data as WhiteboardData;
+          versionRef.current = pending.version;
+          latestDataRef.current = pendingData;
+          latestFingerprintRef.current = pending.fingerprint;
+          savedFingerprintRef.current = pending.savedFingerprint;
+          generationRef.current += 1;
+          setVersion(pending.version);
+          setBindings(rec.workspaces);
+          setLoadState({ kind: 'ready', record: { ...rec, data: pendingData }, generation: generationRef.current });
+          if (pending.conflict || rec.version > pending.version) {
+            conflictRef.current = true;
+            const serverVersion = Math.max(rec.version, pending.conflict?.serverVersion ?? 0);
+            setSaveState({ kind: 'conflict', serverVersion, updatedAt: pending.conflict?.updatedAt ?? rec.updatedAt });
+          } else {
+            setSaveState(DIRTY);
+          }
+          noteBoardSummary(summaryOf(rec));
+          noteBoardOpened(rec.id);
+          return;
+        }
         const fp = fingerprintStoredScene(rec.data);
         versionRef.current = rec.version;
         latestDataRef.current = rec.data;
@@ -249,6 +411,7 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
         setBindings(rec.workspaces);
         setLoadState({ kind: 'ready', record: rec, generation: generationRef.current });
         setSaveState(SAVED);
+        copy?.setWhiteboardState(undefined, false, rec.title || t('whiteboard.untitled'));
         noteBoardSummary(summaryOf(rec));
         noteBoardOpened(rec.id);
       })
@@ -296,12 +459,14 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
       // A scene over the limit is not sent.
       if (savePayloadBytes(baseVersion, nextData) > WHITEBOARD_MAX_PAYLOAD_BYTES) {
         conflictRef.current = false;
+        tooLargeRef.current = true;
         setSaveState(TOO_LARGE);
         return Promise.resolve(false);
       }
 
       queuedRef.current = false;
       conflictRef.current = false;
+      tooLargeRef.current = false;
       setSaveState(SAVING);
       const load = loadRef.current;
       const running = save();
@@ -316,10 +481,49 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
         } catch (e) {
           failure = e;
         }
+        const activeCopy = workingCopies.get(whiteboardCopyUri(boardId));
+        if (saved) {
+          noteBoardSummary(saved);
+          if (activeCopy && activeCopy.whiteboard) {
+            if (activeCopy.whiteboard.fingerprint === nextFp) {
+              activeCopy.setWhiteboardState(
+                {
+                  data: nextData,
+                  fingerprint: nextFp,
+                  savedFingerprint: nextFp,
+                  version: saved.version,
+                },
+                false,
+              );
+            } else {
+              activeCopy.whiteboard = {
+                ...activeCopy.whiteboard,
+                version: saved.version,
+                savedFingerprint: nextFp,
+                conflict: undefined,
+              };
+            }
+          }
+        } else if (failure instanceof WhiteboardError && failure.code === WhiteboardCode.VersionConflict) {
+          if (activeCopy && activeCopy.whiteboard) {
+            activeCopy.setWhiteboardState(
+              {
+                ...activeCopy.whiteboard,
+                conflict: { serverVersion: failure.currentVersion ?? baseVersion + 1, updatedAt: failure.updatedAt },
+              },
+              true,
+            );
+          }
+        }
         // The pane has loaded a board since (another, or this one again): the refs are that load's.
         if (loadRef.current !== load) return failure === undefined;
         savingRef.current = null;
-        if (!mountedRef.current) return failure === undefined;
+        if (!mountedRef.current) {
+          if (saved && activeCopy && activeCopy.dirty && !activeCopy.whiteboard?.conflict && activeCopy.holders.size === 0) {
+            void activeCopy.save();
+          }
+          return failure === undefined;
+        }
         if (saved) onSaved(saved);
         if (failure !== undefined) return onFailed(failure);
         return onSettled();
@@ -342,6 +546,17 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
             clearTimer();
             queuedRef.current = false;
             setSaveState({ kind: 'conflict', serverVersion: latestRemoteRevRef.current });
+            copyRef.current?.setWhiteboardState(
+              {
+                data: latestDataRef.current,
+                fingerprint: latestFingerprintRef.current,
+                savedFingerprint: savedFingerprintRef.current,
+                version: versionRef.current,
+                conflict: { serverVersion: latestRemoteRevRef.current },
+              },
+              true,
+              titleRef.current || boardTitleOf(boardId),
+            );
             return true;
           }
           void reloadLatestRef.current();
@@ -366,16 +581,29 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
           conflictRef.current = true;
           clearTimer();
           queuedRef.current = false;
+          const serverVersion = e.currentVersion ?? baseVersion + 1;
           setSaveState({
             kind: 'conflict',
-            serverVersion: e.currentVersion ?? baseVersion + 1,
+            serverVersion,
             updatedAt: e.updatedAt,
           });
+          copyRef.current?.setWhiteboardState(
+            {
+              data: latestDataRef.current,
+              fingerprint: latestFingerprintRef.current,
+              savedFingerprint: savedFingerprintRef.current,
+              version: versionRef.current,
+              conflict: { serverVersion, updatedAt: e.updatedAt },
+            },
+            true,
+            titleRef.current || boardTitleOf(boardId),
+          );
           return false;
         }
         if (e instanceof WhiteboardError && e.code === WhiteboardCode.PayloadTooLarge) {
           clearTimer();
           queuedRef.current = false;
+          tooLargeRef.current = true;
           setSaveState(TOO_LARGE);
           return false;
         }
@@ -385,14 +613,17 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
     },
     [boardId, readOnly, debounceMs, clearTimer, isDirty],
   );
+  performSaveRef.current = performSave;
 
   const scheduleSave = useCallback(() => {
     if (!boardId || readOnly || conflictRef.current) return;
     if (savePayloadBytes(versionRef.current, latestDataRef.current) > WHITEBOARD_MAX_PAYLOAD_BYTES) {
       clearTimer();
+      tooLargeRef.current = true;
       setSaveState(TOO_LARGE);
       return;
     }
+    tooLargeRef.current = false;
     setSaveState(DIRTY);
     clearTimer();
     timerRef.current = setTimeout(() => {
@@ -412,20 +643,6 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
   saveNowRef.current = saveNow;
   const [rootKeys] = useState(() => saveHandlers(() => saveNowRef.current()));
 
-  // Register unsaved close guard while there are pending unsaved edits.
-  const hasUnsaved = saveState.kind === 'dirty' || saveState.kind === 'saving' || saveState.kind === 'conflict';
-  useEffect(() => {
-    if (!boardId || readOnly || !hasUnsaved) {
-      setUnsaved(m, pane, undefined);
-      return;
-    }
-    setUnsaved(m, pane, {
-      name: title || t('whiteboard.untitled'),
-      save: () => performSave(),
-    });
-    return () => setUnsaved(m, pane, undefined);
-  }, [m, pane, boardId, readOnly, hasUnsaved, performSave, title]);
-
   // React to /ws broadcasts for this board from other tabs or clients. A
   // rename leaves the version, the scene and a pending edit alone: the
   // header follows the list read again.
@@ -433,6 +650,8 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
     if (!boardId || !lastChange || loadState.kind !== 'ready') return;
     if (lastChange.kind === WhiteboardChange.Deleted) {
       clearTimer();
+      discardedRef.current = true;
+      copyRef.current?.setWhiteboardState(undefined, false);
       setLoadState({ kind: 'not_found' });
       return;
     }
@@ -448,6 +667,17 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
         conflictRef.current = true;
         clearTimer();
         setSaveState({ kind: 'conflict', serverVersion: lastChange.version });
+        copyRef.current?.setWhiteboardState(
+          {
+            data: latestDataRef.current,
+            fingerprint: latestFingerprintRef.current,
+            savedFingerprint: savedFingerprintRef.current,
+            version: versionRef.current,
+            conflict: { serverVersion: lastChange.version },
+          },
+          true,
+          titleRef.current || boardTitleOf(boardId),
+        );
       } else {
         // Clean local pane: update scene in place without unmounting canvas.
         void reloadLatestRef.current();
@@ -464,19 +694,36 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
       if (fingerprint === savedFingerprintRef.current) {
         if (!savingRef.current && !conflictRef.current) {
           clearTimer();
+          tooLargeRef.current = false;
           setSaveState(SAVED);
+          copyRef.current?.setWhiteboardState(undefined, false);
         }
         return;
       }
+      if (!readOnly && boardId) {
+        const prevConflict = copyRef.current?.whiteboard?.conflict;
+        copyRef.current?.setWhiteboardState(
+          {
+            data,
+            fingerprint,
+            savedFingerprint: savedFingerprintRef.current,
+            version: versionRef.current,
+            conflict: conflictRef.current ? prevConflict : undefined,
+          },
+          true,
+          titleRef.current || boardTitleOf(boardId),
+        );
+      }
       scheduleSave();
     },
-    [clearTimer, scheduleSave, watcher],
+    [boardId, readOnly, clearTimer, scheduleSave, watcher],
   );
 
   const handleReloadLatest = useCallback(async () => {
     if (!boardId) return;
     clearTimer();
     conflictRef.current = false;
+    tooLargeRef.current = false;
     try {
       const fresh = await whiteboardApi.get(boardId);
       if (!mountedRef.current) return;
@@ -488,6 +735,7 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
       setVersion(fresh.version);
       setBindings(fresh.workspaces);
       setSaveState(SAVED);
+      copyRef.current?.setWhiteboardState(undefined, false, fresh.title || t('whiteboard.untitled'));
       noteBoardSummary(summaryOf(fresh));
       if (apiRef.current) {
         watcher.reset();
@@ -526,6 +774,17 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
             conflictRef.current = true;
             clearTimer();
             setSaveState({ kind: 'conflict', serverVersion: fresh.version, updatedAt: fresh.updatedAt });
+            copyRef.current?.setWhiteboardState(
+              {
+                data: latestDataRef.current,
+                fingerprint: latestFingerprintRef.current,
+                savedFingerprint: savedFingerprintRef.current,
+                version: versionRef.current,
+                conflict: { serverVersion: fresh.version, updatedAt: fresh.updatedAt },
+              },
+              true,
+              titleRef.current || boardTitleOf(boardId),
+            );
           })
           .catch(() => {});
       }
@@ -555,7 +814,12 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
       if (conflictRef.current || !isDirty() || !(await performSave())) break;
     }
     if (!conflictRef.current && !isDirty()) return true;
-    return askUnsaved([{ name: boardTitleOf(boardId), save: () => performSave() }]);
+    const ok = await askUnsaved([{ name: boardTitleOf(boardId), save: () => performSave() }]);
+    if (ok && (conflictRef.current || isDirty())) {
+      discardedRef.current = true;
+      copyRef.current?.setWhiteboardState(undefined, false);
+    }
+    return ok;
   }, [boardId, readOnly, loadState.kind, clearTimer, isDirty, performSave]);
 
   /** Shows the board `next` names in this pane once this board's edit is settled. */
@@ -614,6 +878,8 @@ export function WhiteboardPane({ m, pane, view, focused, debounceMs = AUTOSAVE_D
     if (!boardId || readOnly) return;
     if (!(await deleteWhiteboard(boardId, useWhiteboards.getState().boards[boardId]?.title ?? ''))) return;
     clearTimer();
+    discardedRef.current = true;
+    copyRef.current?.setWhiteboardState(undefined, false);
     setLoadState({ kind: 'not_found' });
   }, [boardId, readOnly, clearTimer]);
 

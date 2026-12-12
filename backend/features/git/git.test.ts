@@ -11,7 +11,7 @@ import type { Level } from '#kernel/access/index.ts';
 import { Settings } from '#kernel/config/settings/index.ts';
 import { closeStream, type AgentStream } from '#kernel/machines/transport/session.ts';
 import { agentDialer, checkGuarded, localSpec, running, sshSpec, TEST_INFO, testHub, testMachines, waitFor } from '#kernel/testing.ts';
-import { auditFields, blobTag, estimateCacheBytes, gitFeature, MAX_BODY, queryParams } from './hub.ts';
+import { auditFields, blobTag, estimateCacheBytes, gitFeature, MAX_BODY, MAX_WRITE_INDEX_BODY, queryParams } from './hub.ts';
 import { BODY_READS, gitProtocol, MAX_RAW, READ_MS, READS, STREAM_READS, WRITE_MS, WRITES } from './protocol.ts';
 import { settings } from './settings.ts';
 
@@ -407,6 +407,70 @@ test('the hub state on its host', async () => {
   const admin = await withMachine(reply, { local });
   expect(await read(admin.tc, 'raw', '.hubstate/hub-identity.json')).toBe(403);
   expect(await read(admin.tc, 'raw', '.hubstate/settings.json')).toBe(404);
+
+  // writeIndex enforces HubFileAction.Write: non-admins cannot write anywhere inside
+  // the hub state directory, and even admins cannot touch HUB_SECRET_FILES.
+  const writeIdx = async (tc: Hub, path: string) =>
+    (
+      await tc.request('POST', '/api/m/local/p/git/writeIndex', {
+        body: JSON.stringify({ repo: home, path, text: 'pwned' }),
+      })
+    ).status;
+  const opCallsBefore = operator.calls.length;
+  expect(await writeIdx(operator.tc, '.hubstate/settings.json')).toBe(403);
+  expect(await writeIdx(operator.tc, '.hubstate/hub-identity.json')).toBe(403);
+  expect(await writeIdx(operator.tc, 'proj/../.hubstate/settings.json')).toBe(403);
+  expect(operator.calls.length).toBe(opCallsBefore);
+  const adminCallsBefore = admin.calls.length;
+  expect(await writeIdx(admin.tc, '.hubstate/hub-identity.json')).toBe(403);
+  expect(admin.calls.length).toBe(adminCallsBefore);
+});
+
+test('writeIndex body limit, 409 conflict/busy mapping, and audit redaction', async () => {
+  const { tc, calls } = await withMachine((action, p) => {
+    if (action !== 'writeIndex') return { ok: true, plugin: {} };
+    if (p.path === 'conflict.txt') return { ok: false, code: 'index_conflict', error: 'staged changed', detail: 'a'.repeat(40) };
+    if (p.path === 'busy.txt') return { ok: false, code: 'index_busy', error: 'index locked' };
+    if (p.path === 'unmerged.txt') return { ok: false, code: 'conflicts', error: 'unmerged path' };
+    return {
+      ok: true,
+      plugin: {
+        oid: 'b'.repeat(40),
+        mode: '100644',
+        worktreeSync: 'synced_equal',
+        worktreeStat: { size: String(p.text ?? '').length, mtime: 1234 },
+      },
+    };
+  });
+
+  // Accepts bodies larger than MAX_BODY (5 MiB) up to MAX_WRITE_INDEX_BODY (10 MiB).
+  const largeText = 'x'.repeat(MAX_BODY + 1024);
+  let res = await tc.request('POST', '/api/m/x/p/git/writeIndex', {
+    body: JSON.stringify({ repo: '/r', path: 'big.txt', text: largeText }),
+  });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toMatchObject({ oid: 'b'.repeat(40), mode: '100644', worktreeSync: 'synced_equal' });
+  expect(calls.at(-1)?.action).toBe('writeIndex');
+  // Audit log must never contain the written file text.
+  expect(tc.audit.text()).not.toContain('xxxx');
+
+  // Rejects bodies over MAX_WRITE_INDEX_BODY.
+  res = await tc.request('POST', '/api/m/x/p/git/writeIndex', {
+    body: JSON.stringify({ repo: '/r', path: 'huge.txt', text: 'y'.repeat(MAX_WRITE_INDEX_BODY) }),
+  });
+  expect([res.status, ((await res.json()) as { error: string }).error]).toEqual([400, 'bad_request']);
+
+  // Maps index_conflict, index_busy and conflicts to HTTP 409.
+  for (const [path, code] of [
+    ['conflict.txt', 'index_conflict'],
+    ['busy.txt', 'index_busy'],
+    ['unmerged.txt', 'conflicts'],
+  ] as const) {
+    res = await tc.request('POST', '/api/m/x/p/git/writeIndex', {
+      body: JSON.stringify({ repo: '/r', path, text: 'hi', expectedOid: 'c'.repeat(40) }),
+    });
+    expect([path, res.status, ((await res.json()) as { error: string }).error]).toEqual([path, 409, code]);
+  }
 });
 
 // The results are typed as the agent writes them (lists are lists, never

@@ -41,6 +41,8 @@ import { openMenu, type MenuEntry, type MenuItem } from '../../contextMenu';
 import { commandItem, commandsFor } from '../../commandItem';
 import { runCommand } from '../../keymap';
 import { confirmDialog } from '../../dialog';
+import { workingCopies } from '../../editor/workingCopy';
+import { askUnsaved } from '../../unsaved';
 import { isMac } from '../../keys';
 import { isDeleteKey } from '../../rowKeys';
 import { t, type MessageKey } from '../../i18n';
@@ -1087,7 +1089,23 @@ function ChangesView({
       useStore.getState().toast(t('git.commit.noMessage'));
       return;
     }
-    if (!groups.staged.length && !amend) {
+    const dirtyStaged = workingCopies.dirtyGitIndexCopies(m, root);
+    let savedDirtyStaged = false;
+    if (dirtyStaged.length > 0) {
+      const ok = await askUnsaved(
+        dirtyStaged.map((c) => ({
+          name: c.name,
+          resource: c.uri,
+          save: async () => {
+            const saved = await c.save(false);
+            if (saved) savedDirtyStaged = true;
+            return saved;
+          },
+        })),
+      );
+      if (!ok) return;
+    }
+    if (!groups.staged.length && !savedDirtyStaged && !amend) {
       if (!groups.changes.length && !groups.untracked.length) {
         useStore.getState().toast(t('git.commit.nothing'));
         return;

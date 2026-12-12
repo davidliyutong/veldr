@@ -19,12 +19,12 @@
 
 import { useDeferredValue, useLayoutEffect, useRef } from 'react';
 import { isMediaPath } from '../../components/MediaView';
+import { fileCopyUri, workingCopies } from '../../editor/workingCopy';
 import { useMixedLineEndings } from '../../eol';
 import { isMarkdownPath } from '../../markdown/links';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
 import * as L from '../../term/layout';
-import { keptEdit } from '../../unsaved';
 import type { PaneViewProps } from '../api';
 import type { EditorViewState } from '../monaco';
 import { monacoFindKey, useMonacoFind } from '../monacoFind';
@@ -32,7 +32,7 @@ import { CursorStatus } from './CursorStatus';
 import { EditorStatusBanners, MediaFile, TextEditorHeader } from './editor/EditorToolbar';
 import { MarkdownPreview, useMarkdownFind } from './editor/MarkdownPreview';
 import { useMarkdownScrollEffects, useMarkdownState } from './editor/useMarkdownSync';
-import { isPreviewChord, useWordWrap, type EditorInstance, type KeptText } from './editor/model';
+import { isPreviewChord, useWordWrap, type EditorInstance } from './editor/model';
 import { useFileSync, type FileLifecycleCallbacks } from './editor/useFileSync';
 import { useMonacoLifecycle } from './editor/useMonacoLifecycle';
 import { useQuickDiff } from './editor/useQuickDiff';
@@ -40,7 +40,6 @@ import type { CodeDocViewState } from './editor/viewState';
 import { resetFileCache } from './fileCache';
 import { t } from '../../i18n';
 import { undoToast } from '../../ui';
-import { sameFile } from './moved';
 import './files.css';
 
 export { isMarkdownPath, resetFileCache };
@@ -97,8 +96,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
   const pendingCodeFallbackRef = useRef<CodeDocViewState | undefined>(undefined);
   const lifecycleRef = useRef<FileLifecycleCallbacks>({});
 
-  const initialKept = keptEdit<KeptText>(m, pane);
-  const initialMatchingKept = initialKept && sameFile(m, initialKept.path, path) ? initialKept : undefined;
+  const initialCopy = workingCopies.get(fileCopyUri(m, path));
 
   const file = useFileSync({
     m,
@@ -110,7 +108,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
     paneShown,
     viewOnly,
     eolMode,
-    initialKept: initialMatchingKept,
+    initialCopy,
     edRef,
     editorCleanupRef,
     lifecycleRef,
@@ -139,7 +137,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
     path,
     isMarkdown,
     hasLineTarget,
-    initialHasKept: !!initialMatchingKept,
+    initialHasKept: !!(initialCopy && initialCopy.dirty),
     edRef,
     previewRef,
     contentRef: file.contentRef,
@@ -188,7 +186,7 @@ function TextEditor({ m, pane, view, focused, shown: paneShown = true }: PaneVie
     savedAtRef: file.savedAtRef,
     rawRef: file.rawRef,
     shownRef: file.shownRef,
-    pendingKeptRef: file.pendingKeptRef,
+    copyRef: file.copyRef,
     loadKeyRef: file.loadKeyRef,
     eolModeRef: file.eolModeRef,
     paneShownRef: file.paneShownRef,

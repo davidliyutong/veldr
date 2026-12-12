@@ -736,6 +736,11 @@
       "kind": "http"
     },
     {
+      "method": "POST",
+      "path": "/api/m/:id/p/git/writeIndex",
+      "kind": "http"
+    },
+    {
       "method": "DELETE",
       "path": "/api/m/:id/p/history",
       "kind": "http"
@@ -1924,6 +1929,8 @@
     "host_key_mismatch",
     "host_not_allowed",
     "hub_not_running",
+    "index_busy",
+    "index_conflict",
     "internal",
     "invalid",
     "invalid_config_encoding",

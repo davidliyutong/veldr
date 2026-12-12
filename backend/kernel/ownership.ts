@@ -226,6 +226,7 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('POST', '/api/m/:id/p/git/stage', 'backend'),
   r('POST', '/api/m/:id/p/git/unstage', 'backend'),
   r('POST', '/api/m/:id/p/git/applyPatch', 'backend'),
+  r('POST', '/api/m/:id/p/git/writeIndex', 'backend'),
   r('POST', '/api/m/:id/p/git/discard', 'backend'),
   r('POST', '/api/m/:id/p/git/commit', 'backend'),
   r('POST', '/api/m/:id/p/git/checkout', 'backend'),

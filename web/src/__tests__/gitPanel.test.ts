@@ -47,6 +47,7 @@ import { commandDisabledReason, commandEnabled, commandLabel, runCommand } from 
 import { commandsFor } from '../commandItem';
 import type { GitChangeRef } from '../objects';
 import { dirtyDiffs } from '../plugins/git/ops';
+import { gitIndexCopyUri, workingCopies } from '../editor/workingCopy';
 import { setTermModel, terms, useTerms } from '../state/terms';
 import { FakeHub } from './fakeTerms';
 
@@ -1990,6 +1991,83 @@ describe('GitPanel', () => {
           useTerms.setState({ connected: false, machines: {} });
           useStore.getState().selectMachine('m');
         });
+      }
+    });
+
+    it('prompts to save dirty staged WorkingCopy buffers before committing and refuses git.unstage on dirty staged copies', async () => {
+      const uri = gitIndexCopyUri('m', ROOT, 'src/a.ts');
+      const copy = workingCopies.acquire({ uri, kind: 'git-index', m: 'm', repo: ROOT, path: 'src/a.ts', name: 'a.ts' }, 'view:s1');
+      let ver = 1;
+      let onChange: (() => void) | undefined;
+      copy.attachModel({
+        getValue: () => 'edited\n',
+        getAlternativeVersionId: () => ver,
+        onDidChangeContent: (fn) => {
+          onChange = fn;
+          return { dispose() {} };
+        },
+        dispose() {},
+      });
+      // Mark the staged WorkingCopy dirty.
+      ver = 2;
+      onChange?.();
+      expect(copy.dirty).toBe(true);
+
+      let saveCalls = 0;
+      copy.setSaveAdapter(async () => {
+        saveCalls++;
+        copy.markSaved({ raw: 'edited\n', savedAt: ver, indexMeta: { exists: true, oid: 'abc', mode: '100644', size: 7 } });
+        return true;
+      });
+
+      try {
+        // git.unstage refuses while the staged WorkingCopy is dirty.
+        const stagedRef: GitChangeRef = {
+          kind: 'gitChange',
+          m: 'm',
+          repo: ROOT,
+          path: 'src/a.ts',
+          staged: true,
+        };
+        await act(async () => runCommand('git.unstage', [stagedRef]));
+        await flush();
+        expect(posts.some((p) => p.action === 'unstage')).toBe(false);
+        expect(useStore.getState().toasts.at(-1)?.msg).toBe(t('git.diff.saveFirst'));
+
+        // Type commit message and click Commit -> saveChangesDialog opens.
+        const box = host.querySelector<HTMLTextAreaElement>('.git-message')!;
+        await act(async () => {
+          const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+          set.call(box, 'With staged edit');
+          box.dispatchEvent(new Event('input', { bubbles: true }));
+        });
+        await act(async () => button(t('git.commit.button'))!.click());
+        let req = useDialog.getState().current as
+          { title: string; message: string; resolve(ok: boolean, checked?: boolean, alt?: boolean): void } | undefined;
+        expect(req?.title).toBe(t('unsaved.title'));
+        expect(req?.message).toContain('a.ts');
+
+        // Cancel aborts commit without saving or posting /commit.
+        useDialog.setState({ current: undefined });
+        await act(async () => req!.resolve(false, false, false));
+        await flush();
+        expect(saveCalls).toBe(0);
+        expect(posts.some((p) => p.action === 'commit')).toBe(false);
+
+        // Click Commit again -> Save saves the staged WorkingCopy first, then runs /commit.
+        await act(async () => button(t('git.commit.button'))!.click());
+        req = useDialog.getState().current as
+          { title: string; message: string; resolve(ok: boolean, checked?: boolean, alt?: boolean): void } | undefined;
+        expect(req?.title).toBe(t('unsaved.title'));
+        useDialog.setState({ current: undefined });
+        await act(async () => req!.resolve(true, false, false));
+        await flush();
+        expect(saveCalls).toBe(1);
+        expect(copy.dirty).toBe(false);
+        expect(posts.some((p) => p.action === 'commit')).toBe(true);
+      } finally {
+        workingCopies.reset();
+        useDialog.setState({ current: undefined });
       }
     });
   });

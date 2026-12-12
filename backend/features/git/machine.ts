@@ -37,7 +37,7 @@ import { openRepo, type GitContext, type Repo } from './machine/repo.ts';
 import { reposBelow, summaries } from './machine/repos.ts';
 import { GIT_TIMING, MAX_RUNS, Slots, execGit, findGit, type GitTiming } from './machine/run.ts';
 import { GitWatchSession, MAX_GIT_WATCHED_DIRS, type RecursiveWatcherFactory } from './machine/watchStream.ts';
-import { change } from './machine/write.ts';
+import { change, writeIndex, type WriteIndexHooks } from './machine/write.ts';
 
 const MAX_WATCH_BACKLOG = 1024;
 
@@ -52,6 +52,8 @@ export interface GitMachineOptions {
   /** Directory watch overrides (tests). */
   watch?: DirWatchesOptions;
   recursiveWatch?: RecursiveWatcherFactory;
+  /** Hooks around writeIndex's index-lock commit and worktree sync (tests). */
+  writeIndexHooks?: WriteIndexHooks;
 }
 
 export function gitMachine(o: GitMachineOptions = {}) {
@@ -151,8 +153,14 @@ export function gitMachine(o: GitMachineOptions = {}) {
     for (const action of READS)
       if (action !== 'repo' && action !== 'repos')
         actions[action] = async (p, ctx) => reads[action](await openRepo(contextOf(ctx), p.repo, true), p);
-    for (const action of WRITES)
-      actions[action] = async (p, ctx) => change(await openRepo(contextOf(ctx), p.repo, false), action as Write, p, timing.changeMs);
+    for (const action of WRITES) {
+      if (action === 'writeIndex') {
+        actions[action] = async (p, ctx) =>
+          writeIndex(await openRepo(contextOf(ctx), p.repo, false), p, timing.changeMs, o.writeIndexHooks);
+      } else {
+        actions[action] = async (p, ctx) => change(await openRepo(contextOf(ctx), p.repo, false), action as Write, p, timing.changeMs);
+      }
+    }
     return {
       actions: actions as unknown as Handlers<typeof gitProtocol>,
       close: () => dirWatches.close(),
