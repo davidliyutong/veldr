@@ -113,17 +113,29 @@ export interface UnsavedGuard {
   /** Its text outlives the page (a scratchpad's, in the browser's storage):
    * closing its pane asks, leaving the page or quitting does not. */
   kept?: boolean;
+  /** Canonical resource URI (file://, git-index://, whiteboard://) shared across
+   * panes displaying the same WorkingCopy, used to deduplicate prompts and skip
+   * prompting when another open pane still holds the dirty buffer. */
+  resource?: string;
 }
 
 const guards = new Map<string, UnsavedGuard>();
 const unsavedListeners = new Set<() => void>();
 
+/** Returns the unsaved guard registered for (m, pane), if any. */
+export function getUnsaved(m: string, pane: string): UnsavedGuard | undefined {
+  return guards.get(key(m, pane));
+}
+
 /** Marks a pane as having unsaved changes (guard) or none (undefined). */
 export function setUnsaved(m: string, pane: string, guard: UnsavedGuard | undefined) {
-  const had = guards.has(key(m, pane));
-  if (guard) guards.set(key(m, pane), guard);
-  else guards.delete(key(m, pane));
-  if (had !== !!guard) for (const fn of unsavedListeners) fn();
+  const k = key(m, pane);
+  const prev = guards.get(k);
+  if (guard) guards.set(k, guard);
+  else guards.delete(k);
+  if (!!prev !== !!guard || prev?.resource !== guard?.resource || prev?.kept !== guard?.kept) {
+    for (const fn of unsavedListeners) fn();
+  }
 }
 
 /** Calls fn when a pane gains or loses unsaved changes; returns a
@@ -134,19 +146,43 @@ export function onUnsavedChange(fn: () => void): () => void {
 }
 
 /** Every pane of the page with unsaved changes that leaving the page would
- * lose (not kept): its machine and key. */
+ * lose (not kept): its machine and key, deduplicated by shared resource URI. */
 export function allUnsaved(): (UnsavedGuard & { m: string; pane: string })[] {
-  return [...guards]
-    .filter(([, g]) => !g.kept)
-    .map(([k, g]) => {
-      const [m, pane] = k.split('\n');
-      return { ...g, m, pane };
-    });
+  const seen = new Set<string>();
+  const out: (UnsavedGuard & { m: string; pane: string })[] = [];
+  for (const [k, g] of guards) {
+    if (g.kept) continue;
+    if (g.resource) {
+      if (seen.has(g.resource)) continue;
+      seen.add(g.resource);
+    }
+    const [m, pane] = k.split('\n');
+    out.push({ ...g, m, pane });
+  }
+  return out;
 }
 
-/** The panes of m among panes with unsaved changes. */
+/** The panes of m among panes with unsaved changes. Panes sharing a resource
+ * URI are deduplicated, and a resource still held by another open pane outside
+ * `panes` is omitted since closing these panes will not lose its unsaved buffer. */
 export function unsavedPanes(m: string, panes: readonly string[]): UnsavedGuard[] {
-  return panes.flatMap((p) => guards.get(key(m, p)) ?? []);
+  const closing = new Set(panes.map((p) => key(m, p)));
+  const remainingResources = new Set<string>();
+  for (const [k, g] of guards) {
+    if (!closing.has(k) && g.resource) remainingResources.add(g.resource);
+  }
+  const seenResources = new Set<string>();
+  const out: UnsavedGuard[] = [];
+  for (const p of panes) {
+    const g = guards.get(key(m, p));
+    if (!g) continue;
+    if (g.resource) {
+      if (remainingResources.has(g.resource) || seenResources.has(g.resource)) continue;
+      seenResources.add(g.resource);
+    }
+    out.push(g);
+  }
+  return out;
 }
 
 /** Whether any pane on the page has unsaved changes that leaving the page

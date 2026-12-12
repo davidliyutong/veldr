@@ -423,7 +423,10 @@ export interface DiffGutterAction {
   /** A codicon's id (add, remove). */
   icon: string;
   menu: 'hunk' | 'selection';
-  modifiedUri: RegExp;
+  /** Matches diffEditorOriginalUri when set (preferred when modified is a shared model). */
+  originalUri?: RegExp;
+  /** Matches diffEditorModifiedUri when originalUri is omitted. */
+  modifiedUri?: RegExp;
   /** Its place in the toolbar (Monaco's Revert is 5). */
   order: number;
   run(arg: DiffGutterArg): void;
@@ -446,7 +449,9 @@ export async function addDiffGutterActions(actions: readonly DiffGutterAction[])
     monaco.editor.registerCommand(a.id, (_accessor, arg: DiffGutterArg) => a.run(arg));
     MenuRegistry.appendMenuItem(a.menu === 'hunk' ? MenuId.DiffEditorHunkToolbar : MenuId.DiffEditorSelectionToolbar, {
       command: { id: a.id, title: a.title, icon: { id: a.icon } },
-      when: ContextKeyExpr.regex('diffEditorModifiedUri', a.modifiedUri),
+      when: a.originalUri
+        ? ContextKeyExpr.regex('diffEditorOriginalUri', a.originalUri)
+        : ContextKeyExpr.regex('diffEditorModifiedUri', a.modifiedUri!),
       group: 'primary',
       order: a.order,
     });

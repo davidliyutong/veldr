@@ -3,6 +3,7 @@
 // tabs hydrates immediately from cache (no repeated "Loading..." flash) and
 // silently revalidates with a lightweight stat check when stale.
 
+import { workingCopies } from '../../editor/workingCopy';
 import { useStore } from '../../state/store';
 import type { Loaded, Version } from './EditorPane';
 
@@ -48,6 +49,19 @@ useStore.subscribe((s) => {
     }
   }
   lastStatuses = next;
+});
+
+// Keep cached working-tree files synchronized when another subsystem (e.g. Git
+// staged index writeback) updates or merges a file on disk.
+workingCopies.onExternalFileSync((ev) => {
+  if (ev.kind === 'written') {
+    const hasBom = ev.text.startsWith('\ufeff');
+    const cleanText = hasBom ? ev.text.slice(1) : ev.text;
+    const bom = ev.stat.bom ?? hasBom;
+    putCachedFile(ev.m, ev.path, cleanText, { size: ev.stat.size, mtime: ev.stat.mtime, bom }, Date.now());
+  } else {
+    dropCachedFile(ev.m, ev.path);
+  }
 });
 
 function evictOne(key: string) {

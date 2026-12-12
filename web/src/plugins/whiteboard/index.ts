@@ -53,6 +53,7 @@ export const whiteboardPlugin: PluginDef = {
         return [{ label: t('whiteboard.panel.rename'), icon: createElement(Pencil), hint: 'F2', run: () => startRename(m, v) }];
       },
       component: WhiteboardPane,
+      keepMounted: (v) => (boardIdOf(v) ? 'document' : undefined),
     },
   },
   commands: {

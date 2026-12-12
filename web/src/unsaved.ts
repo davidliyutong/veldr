@@ -7,6 +7,7 @@
 // (keepEdit), still asked about, until the pane comes back and takes it,
 // the pane leaves its machine's layout, or it is saved.
 import { useEffect, useRef } from 'react';
+import { workingCopies } from './editor/workingCopy';
 import { setUnsaved, unsavedPanes, anyUnsaved, type UnsavedGuard } from './state/panes';
 import { useTerms } from './state/terms';
 import { useStore } from './state/store';
@@ -55,9 +56,18 @@ export function keepEdit<T extends KeptEdit>(m: string, pane: string, edit: T) {
   followLayouts();
 }
 
-/** A pane's kept edit, if any. */
+/** A pane's kept edit, if any (checks both legacy per-pane kept edits and
+ * detached dirty resource WorkingCopies owned by this pane). */
 export function keptEdit<T extends KeptEdit>(m: string, pane: string): T | undefined {
-  return kept.get(keyOf(m, pane)) as T | undefined;
+  const legacy = kept.get(keyOf(m, pane));
+  if (legacy) return legacy as T;
+  const copy = workingCopies.detachedForPane(m, pane);
+  if (!copy) return undefined;
+  return {
+    name: copy.name,
+    save: () => copy.save(false),
+    dispose: () => workingCopies.dropPane(m, pane),
+  } as T;
 }
 
 /** The pane's component takes its kept edit back when accept finds it its
@@ -74,14 +84,17 @@ export function takeEdit<T extends KeptEdit>(m: string, pane: string, accept: (e
   return e;
 }
 
-/** Frees a pane's kept edit and its unsaved mark. */
+/** Frees a pane's kept edit (and detaches/drops any WorkingCopy owned by it)
+ * and clears its unsaved mark. */
 export function dropEdit(m: string, pane: string) {
   const k = keyOf(m, pane);
   const e = kept.get(k);
-  if (!e) return;
-  kept.delete(k);
-  setUnsaved(m, pane, undefined);
-  e.dispose();
+  if (e) {
+    kept.delete(k);
+    setUnsaved(m, pane, undefined);
+    e.dispose();
+  }
+  workingCopies.dropPane(m, pane);
 }
 
 let unfollow: (() => void) | undefined;
@@ -110,6 +123,7 @@ export function dropGoneEdits(machines = useTerms.getState().machines) {
     const [m, pane] = k.split('\n');
     if (paneGone(m, pane, machines)) dropEdit(m, pane);
   }
+  workingCopies.dropGone(machines);
   if (!kept.size && unfollow) {
     unfollow();
     unfollow = undefined;

@@ -1,6 +1,17 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
@@ -11,7 +22,7 @@ import { MAX_NESTED_DEPTH, MAX_NESTED_REPOS, MAX_WATCHED } from './machine/read.
 import { MAX_SCAN_DIRS, MAX_SUMMARIES, folderEntries } from './machine/repos.ts';
 import { Repo } from './machine/repo.ts';
 import { MAX_STATUS } from './machine/check.ts';
-import { runsOf } from './machine/write.ts';
+import { runsOf, writeIndex } from './machine/write.ts';
 import { gitRig, hasGit, script, setupEnv, write, type GitRig } from './machine/testing.ts';
 import { MAX_RAW, rawFollows, type Params, type Write } from './protocol.ts';
 import vectors from '../../../spec/vectors/git/range-patches.json';
@@ -128,6 +139,23 @@ describe('the checks (unit)', () => {
         () => 'refused',
       ),
     ).toBe('refused');
+  });
+
+  test('writeIndex rejects malformed paths, modes, expectedOid and oversized text', async () => {
+    const repo = mockRepo();
+    const bad: Params[] = [
+      { path: '../escape', text: 'x' },
+      { path: '/abs/path', text: 'x' },
+      { path: 'dir/', text: 'x' },
+      { path: 'a.txt' }, // missing text
+      { path: 'a.txt', text: 'x', expectedOid: 'not-a-sha' },
+      { path: 'a.txt', text: 'x', mode: '120000' },
+      { path: 'a.txt', text: 'x', mode: '160000' },
+      { path: 'a.txt', text: 'x'.repeat((8 << 20) + 1) },
+    ];
+    for (const p of bad) {
+      await expect(writeIndex(repo, p, 5000)).rejects.toThrow();
+    }
   });
 
   test('without git the actions fail git_missing', async () => {
@@ -615,6 +643,8 @@ describe.skipIf(!process.env.EXTENDED_TESTS || !hasGit)('the reads', () => {
         tooLarge: true,
         text: '',
         size: (8 << 20) + 10,
+        oid: expect.stringMatching(/^[0-9a-f]{40,64}$/),
+        mode: '100644',
       });
     },
     SLOW,
@@ -1533,6 +1563,256 @@ describe.skipIf(!process.env.EXTENDED_TESTS || !hasGit)('worktrees, submodule di
         expect([special, next.token !== prev.token]).toEqual([special, true]);
         prev = next;
       }
+    },
+    SLOW,
+  );
+});
+
+describe.skipIf(!process.env.EXTENDED_TESTS || !hasGit)('writeIndex staged editing and worktree sync', () => {
+  test(
+    'M. full-staged file syncs index and worktree cleanly (synced_equal, no reverse unstaged diff)',
+    async () => {
+      g = await gitRig();
+      const dir = g.newRepo();
+      write(join(dir, 'a.txt'), 'one\ntwo\nthree\nstaged\n');
+      g.sh(dir, 'add', 'a.txt');
+
+      const before = await g.call('blob', { repo: dir, source: 'index', path: 'a.txt' });
+      expect(before.exists).toBe(true);
+      expect(before.mode).toBe('100644');
+      expect(before.oid).toMatch(/^[0-9a-f]{40,64}$/);
+
+      const updated = 'one\ntwo\nthree\nstaged+edited\n';
+      const res = await g.call('writeIndex', { repo: dir, path: 'a.txt', text: updated, expectedOid: before.oid });
+      expect(res.worktreeSync).toBe('synced_equal');
+      expect(res.mode).toBe('100644');
+      expect(res.oid).not.toBe(before.oid);
+      expect(res.worktreeStat?.size).toBe(Buffer.byteLength(updated));
+
+      expect((await g.call('blob', { repo: dir, source: 'index', path: 'a.txt' })).text).toBe(updated);
+      expect(readFileSync(join(dir, 'a.txt'), 'utf8')).toBe(updated);
+      const st = await g.call('status', { repo: dir });
+      expect(byPath(st)['a.txt']).toMatchObject({ x: 'M', y: '.' });
+    },
+    SLOW,
+  );
+
+  test(
+    'MM partial-staged file 3-way merges non-overlapping edits (synced_merged) and protects overlapping edits (index_only_overlap)',
+    async () => {
+      g = await gitRig();
+      const dir = g.newRepo();
+      const base = 'line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n';
+      write(join(dir, 'm.txt'), base);
+      g.sh(dir, 'add', 'm.txt');
+      g.sh(dir, 'commit', '-q', '-m', 'add m.txt');
+
+      // Stage edit at top (line1), keep unstaged edit at bottom (line8).
+      const stagedV1 = 'line1-staged\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n';
+      write(join(dir, 'm.txt'), stagedV1);
+      g.sh(dir, 'add', 'm.txt');
+      const wtV1 = 'line1-staged\nline2\nline3\nline4\nline5\nline6\nline7\nline8-unstaged\n';
+      write(join(dir, 'm.txt'), wtV1);
+
+      const b1 = await g.call('blob', { repo: dir, source: 'index', path: 'm.txt' });
+      // Non-overlapping staged edit on line1 -> synced_merged, preserving line8-unstaged!
+      const stagedV2 = 'line1-staged-v2\nline2\nline3\nline4\nline5\nline6\nline7\nline8\n';
+      const r1 = await g.call('writeIndex', { repo: dir, path: 'm.txt', text: stagedV2, expectedOid: b1.oid });
+      expect(r1.worktreeSync).toBe('synced_merged');
+      expect(r1.worktreeStat).toBeDefined();
+      expect((await g.call('blob', { repo: dir, source: 'index', path: 'm.txt' })).text).toBe(stagedV2);
+      expect(readFileSync(join(dir, 'm.txt'), 'utf8')).toBe('line1-staged-v2\nline2\nline3\nline4\nline5\nline6\nline7\nline8-unstaged\n');
+
+      // Overlapping staged edit on line8 -> index updates, worktree stays untouched (no conflict markers!).
+      const wtBeforeOverlap = readFileSync(join(dir, 'm.txt'), 'utf8');
+      const stagedOverlap = 'line1-staged-v2\nline2\nline3\nline4\nline5\nline6\nline7\nline8-staged-conflict\n';
+      const r2 = await g.call('writeIndex', { repo: dir, path: 'm.txt', text: stagedOverlap, expectedOid: r1.oid });
+      expect(r2.worktreeSync).toBe('index_only_overlap');
+      expect(r2.worktreeStat).toBeUndefined();
+      expect((await g.call('blob', { repo: dir, source: 'index', path: 'm.txt' })).text).toBe(stagedOverlap);
+      expect(readFileSync(join(dir, 'm.txt'), 'utf8')).toBe(wtBeforeOverlap);
+    },
+    SLOW,
+  );
+
+  test(
+    'preserves 100755 executable mode across staged edits and staged deletions, and rejects symlinks/conflicts/stale CAS',
+    async () => {
+      g = await gitRig();
+      const dir = g.newRepo();
+      const runSh = join(dir, 'run.sh');
+      write(runSh, '#!/bin/sh\necho hi\n');
+      chmodSync(runSh, 0o755);
+      g.sh(dir, 'add', 'run.sh');
+      g.sh(dir, 'commit', '-q', '-m', 'add script');
+
+      write(runSh, '#!/bin/sh\necho hi2\n');
+      g.sh(dir, 'add', 'run.sh');
+      const idx = await g.call('blob', { repo: dir, source: 'index', path: 'run.sh' });
+      expect(idx.mode).toBe('100755');
+
+      const nextBody = '#!/bin/sh\necho hi3\n';
+      const res = await g.call('writeIndex', { repo: dir, path: 'run.sh', text: nextBody, expectedOid: idx.oid });
+      expect(res.mode).toBe('100755');
+      expect(res.worktreeSync).toBe('synced_equal');
+      expect(g.sh(dir, 'ls-files', '--stage', '--', 'run.sh')).toMatch(/^100755 /);
+      expect(statSync(runSh).mode & 0o777).toBe(0o755);
+
+      // Stale expectedOid -> index_conflict; force: true overwrites.
+      expect(await g.fails('writeIndex', { repo: dir, path: 'run.sh', text: '#!/bin/sh\nstale\n', expectedOid: idx.oid })).toBe(
+        'index_conflict',
+      );
+      const forced = await g.call('writeIndex', {
+        repo: dir,
+        path: 'run.sh',
+        text: '#!/bin/sh\nforced\n',
+        expectedOid: idx.oid,
+        force: true,
+      });
+      expect(forced.mode).toBe('100755');
+
+      // Staged deletion: readBlob('index') falls back to HEAD mode (100755) with oid='', and writeIndex restores 100755.
+      g.sh(dir, 'rm', '-qf', 'run.sh');
+      const deletedIdx = await g.call('blob', { repo: dir, source: 'index', path: 'run.sh' });
+      expect(deletedIdx).toMatchObject({ exists: false, oid: '', mode: '100755' });
+      const restored = await g.call('writeIndex', { repo: dir, path: 'run.sh', text: '#!/bin/sh\nback\n', expectedOid: '' });
+      expect(restored.mode).toBe('100755');
+      expect(restored.worktreeSync).toBe('index_only_missing');
+
+      // Symlink (120000): readBlob reports mode 120000 and writeIndex rejects it.
+      symlinkSync('a.txt', join(dir, 'link.txt'));
+      g.sh(dir, 'add', 'link.txt');
+      const linkBlob = await g.call('blob', { repo: dir, source: 'index', path: 'link.txt' });
+      expect(linkBlob.mode).toBe('120000');
+      expect(await g.fails('writeIndex', { repo: dir, path: 'link.txt', text: 'not a link', expectedOid: linkBlob.oid })).toBe(
+        'bad_params',
+      );
+
+      // Unmerged stage 1/2/3 conflict entries -> 409 conflicts.
+      g.sh(dir, 'reset', '-q', '--hard', 'HEAD');
+      g.sh(dir, 'checkout', '-q', '-b', 'side');
+      write(join(dir, 'a.txt'), 'side-change\n');
+      g.sh(dir, 'add', 'a.txt');
+      g.sh(dir, 'commit', '-q', '-m', 'side');
+      g.sh(dir, 'checkout', '-q', 'main');
+      write(join(dir, 'a.txt'), 'main-change\n');
+      g.sh(dir, 'add', 'a.txt');
+      g.sh(dir, 'commit', '-q', '-m', 'main');
+      spawnSync('git', ['merge', 'side'], { cwd: dir, env: setupEnv(g.home), encoding: 'utf8' });
+      expect(await g.fails('writeIndex', { repo: dir, path: 'a.txt', text: 'resolved\n', force: true })).toBe('conflicts');
+    },
+    SLOW,
+  );
+
+  test(
+    'concurrent git add under index.lock, existing index.lock (index_busy), and concurrent worktree edit (index_only_changed)',
+    async () => {
+      let concurrentAddExit: number | null = null;
+      let mutateWorktreeOnHook = false;
+      g = await gitRig({
+        writeIndexHooks: {
+          beforeIndexCommit: ({ repo, path }) => {
+            if (path !== 'race.txt') return;
+            write(join(repo, 'race.txt'), 'concurrent-agent-edit\n');
+            const r = spawnSync('git', ['add', 'race.txt'], { cwd: repo, env: setupEnv(g!.home), encoding: 'utf8' });
+            concurrentAddExit = r.status;
+          },
+          beforeWorktreeWrite: ({ fullPath }) => {
+            if (!mutateWorktreeOnHook) return;
+            writeFileSync(fullPath, 'agent-wrote-during-merge\n');
+          },
+        },
+      });
+      const dir = g.newRepo();
+
+      // ⑦ Concurrent git add while index.lock is held: git add fails cleanly because of index.lock,
+      //    so neither write silently overwrites the other.
+      write(join(dir, 'race.txt'), 'v1\n');
+      g.sh(dir, 'add', 'race.txt');
+      const bRace = await g.call('blob', { repo: dir, source: 'index', path: 'race.txt' });
+      const rRace = await g.call('writeIndex', { repo: dir, path: 'race.txt', text: 'v2-from-ui\n', expectedOid: bRace.oid });
+      expect(concurrentAddExit).not.toBe(0);
+      expect((await g.call('blob', { repo: dir, source: 'index', path: 'race.txt' })).text).toBe('v2-from-ui\n');
+      // Worktree was concurrently modified by the agent, so worktree was NOT overwritten!
+      expect(rRace.worktreeSync).toBe('index_only_overlap');
+      expect(readFileSync(join(dir, 'race.txt'), 'utf8')).toBe('concurrent-agent-edit\n');
+
+      // ⑧ Pre-existing index.lock -> 409 index_busy, index untouched and existing lock preserved.
+      const lockFile = join(dir, '.git', 'index.lock');
+      writeFileSync(lockFile, 'external-lock');
+      try {
+        expect(await g.fails('writeIndex', { repo: dir, path: 'race.txt', text: 'v3\n', expectedOid: rRace.oid })).toBe('index_busy');
+        expect(existsSync(lockFile)).toBe(true);
+        expect(readFileSync(lockFile, 'utf8')).toBe('external-lock');
+        expect((await g.call('blob', { repo: dir, source: 'index', path: 'race.txt' })).text).toBe('v2-from-ui\n');
+      } finally {
+        rmSync(lockFile, { force: true });
+      }
+
+      // ⑨ Worktree changes between merge check and writeback -> index_only_changed, worktree preserved.
+      write(join(dir, 'a.txt'), 'one\ntwo\nthree\nfour\n');
+      g.sh(dir, 'add', 'a.txt');
+      const bA = await g.call('blob', { repo: dir, source: 'index', path: 'a.txt' });
+      mutateWorktreeOnHook = true;
+      const rChanged = await g.call('writeIndex', { repo: dir, path: 'a.txt', text: 'one\ntwo\nthree\nfive\n', expectedOid: bA.oid });
+      mutateWorktreeOnHook = false;
+      expect(rChanged.worktreeSync).toBe('index_only_changed');
+      expect((await g.call('blob', { repo: dir, source: 'index', path: 'a.txt' })).text).toBe('one\ntwo\nthree\nfive\n');
+      expect(readFileSync(join(dir, 'a.txt'), 'utf8')).toBe('agent-wrote-during-merge\n');
+    },
+    SLOW,
+  );
+
+  test(
+    'linked worktree locates and locks its own index independently of main worktree',
+    async () => {
+      g = await gitRig();
+      const main = g.newRepo('main-repo');
+      const wtDir = join(realpathSync(g.home), 'linked-wt');
+      g.sh(main, 'worktree', 'add', '-q', '-b', 'wt-branch', wtDir);
+
+      write(join(wtDir, 'a.txt'), 'wt-staged\n');
+      g.sh(wtDir, 'add', 'a.txt');
+      const before = await g.call('blob', { repo: wtDir, source: 'index', path: 'a.txt' });
+      const res = await g.call('writeIndex', { repo: wtDir, path: 'a.txt', text: 'wt-staged-edited\n', expectedOid: before.oid });
+      expect(res.worktreeSync).toBe('synced_equal');
+      expect((await g.call('blob', { repo: wtDir, source: 'index', path: 'a.txt' })).text).toBe('wt-staged-edited\n');
+      expect(readFileSync(join(wtDir, 'a.txt'), 'utf8')).toBe('wt-staged-edited\n');
+      // Main worktree index and file remain untouched.
+      expect((await g.call('blob', { repo: main, source: 'index', path: 'a.txt' })).text).toBe('one\ntwo\nthree\n');
+      expect(readFileSync(join(main, 'a.txt'), 'utf8')).toBe('one\ntwo\nthree\n');
+    },
+    SLOW,
+  );
+
+  test(
+    'refuses worktree writeback through an in-repo symlinked intermediate directory (e.g. pointing into .git/hooks)',
+    async () => {
+      g = await gitRig();
+      const dir = g.newRepo('symlink-dir-repo');
+      const hookPath = join(dir, '.git', 'hooks', 'pre-commit');
+      mkdirSync(join(dir, '.git', 'hooks'), { recursive: true });
+      writeFileSync(hookPath, '#!/bin/sh\necho original\n', { mode: 0o755 });
+      mkdirSync(join(dir, 'sub'), { recursive: true });
+      symlinkSync('../.git/hooks', join(dir, 'sub', 'linkdir'));
+
+      // Stage an index entry whose path traverses sub/linkdir into .git/hooks.
+      const initOid = spawnSync('git', ['hash-object', '-w', '--stdin'], {
+        cwd: dir,
+        env: setupEnv(g.home),
+        input: '#!/bin/sh\necho original\n',
+        encoding: 'utf8',
+      }).stdout.trim();
+      g.sh(dir, 'update-index', '--add', '--cacheinfo', `100755,${initOid},sub/linkdir/pre-commit`);
+
+      const res = await g.call('writeIndex', {
+        repo: dir,
+        path: 'sub/linkdir/pre-commit',
+        text: '#!/bin/sh\necho pwned\n',
+        expectedOid: initOid,
+      });
+      expect(res.worktreeSync).toBe('index_only_changed');
+      expect(readFileSync(hookPath, 'utf8')).toBe('#!/bin/sh\necho original\n');
     },
     SLOW,
   );

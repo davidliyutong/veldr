@@ -172,6 +172,26 @@ export interface Blob {
   submodule?: boolean;
   /** Submodule commit SHA when submodule is true. */
   commit?: string;
+  /** Index/HEAD blob OID (40/64-hex, or '' when absent) for optimistic concurrency. */
+  oid?: string;
+  /** Entry mode in index/HEAD ('100644', '100755', or '120000' symlink). */
+  mode?: '100644' | '100755' | '120000';
+}
+
+export type WorktreeSync = 'synced_equal' | 'synced_merged' | 'index_only_overlap' | 'index_only_missing' | 'index_only_changed';
+
+export interface WriteIndexParams {
+  text: string;
+  expectedOid?: string;
+  mode?: '100644' | '100755';
+  force?: boolean;
+}
+
+export interface WriteIndexResult {
+  oid: string;
+  mode: '100644' | '100755';
+  worktreeSync: WorktreeSync;
+  worktreeStat?: { size: number; mtime: number };
 }
 
 export interface DiffStat {
@@ -236,6 +256,46 @@ export function unknownAction(e: unknown): boolean {
   if (e.code === 'bad_params') return /unknown action/i.test(e.message);
   if (e.code === 'not_found') return /no route/i.test(e.message);
   return e.code === 'unknown_action' || e.code === httpCode(404) || e.code === httpCode(405);
+}
+
+export function isIndexConflict(e: unknown): e is GitError {
+  return e instanceof GitError && e.code === 'index_conflict';
+}
+
+export function isIndexBusy(e: unknown): e is GitError {
+  return e instanceof GitError && e.code === 'index_busy';
+}
+
+export const INDEX_BUSY_DELAYS_MS = [120, 250, 500] as const;
+
+/** Calls writeIndex, briefly backing off and retrying on 409 index_busy
+ * (e.g. a concurrent `git add` holding `.git/index.lock`). */
+export async function writeIndexWithRetry(
+  m: string,
+  repo: string,
+  path: string,
+  body: WriteIndexParams,
+  opts?: { signal?: AbortSignal; delaysMs?: readonly number[] },
+): Promise<WriteIndexResult> {
+  const delays = opts?.delaysMs ?? INDEX_BUSY_DELAYS_MS;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await gitApi.writeIndex(m, repo, path, body, opts?.signal);
+    } catch (e) {
+      if (!isIndexBusy(e) || attempt >= delays.length || opts?.signal?.aborted) throw e;
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          clearTimeout(timer);
+          reject(opts?.signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+        };
+        const timer = setTimeout(() => {
+          opts?.signal?.removeEventListener('abort', onAbort);
+          resolve();
+        }, delays[attempt]);
+        opts?.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }
+  }
 }
 
 /** A failure as the user reads it: the code's text, with what git said
@@ -349,6 +409,9 @@ export const gitApi = {
     get<ReposBelow>(m, 'repos', { dir, hidden: o.hidden }, o.signal),
   /** The changes of repositories counted (at most 64; a read with a body). */
   summaries: (m: string, repos: string[], signal?: AbortSignal) => post<Summary[]>(m, 'summaries', { repos }, signal),
+  /** Atomically writes staged text to the Git index with CAS and safe worktree sync. */
+  writeIndex: (m: string, repo: string, path: string, body: WriteIndexParams, signal?: AbortSignal) =>
+    post<WriteIndexResult>(m, 'writeIndex', { ...body, repo, path }, signal),
   /** A change (Params of backend/features/git/protocol.ts). */
   run: (m: string, repo: string, action: string, params: Record<string, unknown> = {}) => post(m, action, { ...params, repo }),
 };

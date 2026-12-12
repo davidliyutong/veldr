@@ -3,22 +3,19 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { APP_SLUG } from '../../../brand';
-import { restoreEols, type MixedLineEndings } from '../../../eol';
+import type { WorkingCopy } from '../../../editor/workingCopy';
+import type { MixedLineEndings } from '../../../eol';
 import { t } from '../../../i18n';
 import { docViewState } from '../../../lib/docViewState';
 import { useStore } from '../../../state/store';
-import { keepEdit } from '../../../unsaved';
 import type { PaneViewProps } from '../../api';
 import { createEditor, setLanguage, type CodeEditor, type EditorViewState, type Monaco, type TextModel } from '../../monaco';
 import { addEditorMenuItems } from '../../monacoMenu';
 import type { saveHandlers } from '../../saveKey';
-import { errorText, filesApi } from '../api';
-import { noteFile } from '../gone';
-import { movedTo } from '../moved';
+import { errorText } from '../api';
 import { openFileMenu } from '../ops';
 import {
   applyText,
-  BOM,
   dropViewState,
   keepViewState,
   paneGone,
@@ -28,7 +25,6 @@ import {
   takeViewState,
   type EditorInstance,
   type EditorStatus,
-  type KeptText,
   type Version,
 } from './model';
 import { codeDocView, type CodeDocViewState, type MarkdownMode } from './viewState';
@@ -59,7 +55,7 @@ export interface UseMonacoLifecycleOptions {
   savedAtRef: RefObject<number>;
   rawRef: RefObject<string>;
   shownRef: RefObject<TextModel | undefined>;
-  pendingKeptRef: RefObject<KeptText | undefined>;
+  copyRef: RefObject<WorkingCopy | undefined>;
   loadKeyRef: RefObject<string>;
   eolModeRef: RefObject<MixedLineEndings>;
   paneShownRef: RefObject<boolean>;
@@ -95,13 +91,13 @@ export function useMonacoLifecycle({
   hostRef,
   edRef,
   editorCleanupRef,
-  versionRef,
+  versionRef: _versionRef,
   savedAtRef,
   rawRef,
   shownRef,
-  pendingKeptRef,
+  copyRef,
   loadKeyRef,
-  eolModeRef,
+  eolModeRef: _eolModeRef,
   paneShownRef,
   pendingViewStateRef,
   pendingCodeFallbackRef,
@@ -187,35 +183,8 @@ export function useMonacoLifecycle({
           docViewState.set({ m, path }, readLiveCodeState(c.editor), { tier1: false, tier2: true, flush: true });
         }
       }
-      const model = c?.editor.getModel();
+      // Dispose only this pane's editor view; the shared ITextModel is owned by WorkingCopyRegistry.
       c?.editor.dispose();
-      if (!model) return;
-      if (model.getAlternativeVersionId() === savedAtRef.current) return model.dispose();
-      const base = versionRef.current;
-      const loaded = rawRef.current;
-      const keep = eolModeRef.current === 'keep';
-      keepEdit<KeptText>(m, pane, {
-        name: path.slice(path.lastIndexOf('/') + 1) || path,
-        path,
-        model,
-        version: base,
-        savedAt: savedAtRef.current,
-        raw: loaded,
-        save: async () => {
-          // Where the file is now, should the explorer have moved it since.
-          const at = movedTo(m, path) ?? path;
-          try {
-            const body = keep ? restoreEols(loaded, model.getValue()) : model.getValue();
-            await filesApi.write(m, at, (base?.bom ? BOM : '') + body, base ?? 'new');
-            noteFile(m, at, true);
-            return true;
-          } catch (err) {
-            useStore.getState().toast(t('files.saveFailed', { error: errorText(err) }), undefined, undefined, 'error');
-            return false;
-          }
-        },
-        dispose: () => model.dispose(),
-      });
     };
     editorCleanupRef.current = cleanup;
 
@@ -246,27 +215,43 @@ export function useMonacoLifecycle({
           pendingCodeFallbackRef.current = docViewState.get({ m, pane, path }, codeDocView);
         }
       }
+      // Every split EditorPane and worktree DiffPane of (m, path) shares one
+      // canonical ITextModel via WorkingCopyRegistry (never creating ?pane=... clones).
+      const copy = copyRef.current;
       const fileUri = monaco.Uri.from({ scheme: 'file', path, query: `m=${m}` });
-      const uri = monaco.editor.getModel(fileUri) ? monaco.Uri.from({ scheme: 'file', path, query: `m=${m}&pane=${pane}` }) : fileUri;
-      const kept = pendingKeptRef.current;
-      pendingKeptRef.current = undefined;
-      const model = kept?.model ?? monaco.editor.getModel(uri) ?? monaco.editor.createModel(rawRef.current, undefined, uri);
+      const existing = copy?.model && !copy.model.isDisposed?.() ? (copy.model as TextModel) : monaco.editor.getModel(fileUri);
+      const model = existing ?? monaco.editor.createModel(rawRef.current, undefined, fileUri);
       editor.setModel(model);
       edRef.current = created;
       setLanguage(monaco, model, path);
       shownRef.current = model;
-      if (kept) {
-        savedAtRef.current = kept.savedAt;
-        setDirty(model.getAlternativeVersionId() !== kept.savedAt);
-        setContent(model.getValue());
+      if (copy) {
+        if (copy.model !== model) {
+          copy.attachModel(model, copy.dirty ? copy.savedAt : model.getAlternativeVersionId());
+        }
+        if (copy.dirty) {
+          savedAtRef.current = copy.savedAt;
+          setDirty(true);
+          setContent(model.getValue());
+        } else {
+          // If disk reloaded or Revert ran while Monaco was initializing, sync latest raw text.
+          const eol = typeof model.getEOL === 'function' ? model.getEOL() : '\n';
+          if (model.getValue() !== rawRef.current.replace(/\r\n|\r|\n/g, eol)) {
+            applyText(monaco, model, rawRef.current, false);
+          }
+          const ver = model.getAlternativeVersionId();
+          copy.markLoaded({
+            raw: rawRef.current,
+            fileVersion: copy.fileVersion,
+            savedAt: ver,
+            checkedAt: copy.lastCheckedAt || Date.now(),
+          });
+          savedAtRef.current = ver;
+          setDirty(false);
+        }
       } else {
         savedAtRef.current = model.getAlternativeVersionId();
         setDirty(false);
-        // If disk reloaded while Monaco was initializing, sync the latest text.
-        if (model.getValue() !== rawRef.current.replace(/\r\n|\r|\n/g, model.getEOL())) {
-          applyText(monaco, model, rawRef.current, false);
-          savedAtRef.current = model.getAlternativeVersionId();
-        }
       }
       const previewChord =
         isMarkdown && monaco.KeyMod.Shift && monaco.KeyCode.KeyV ? monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyV : 0;
@@ -288,10 +273,14 @@ export function useMonacoLifecycle({
       }
       // The file's own menu (its tab's) in the text's menu too.
       fileItems = addEditorMenuItems(editor, () => ['sep', { label: t('files.fileMenu'), submenu: openFileMenu(m, path) }]);
-      sub = model.onDidChangeContent(() => {
-        setDirty(model.getAlternativeVersionId() !== savedAtRef.current);
-        if (isMarkdown) setContent(model.getValue());
-      });
+      // WorkingCopy already listens to model content changes and notifies every mounted pane;
+      // only attach a direct fallback listener if no WorkingCopy is bound.
+      if (!copy) {
+        sub = model.onDidChangeContent(() => {
+          setDirty(model.getAlternativeVersionId() !== savedAtRef.current);
+          if (isMarkdown) setContent(model.getValue());
+        });
+      }
       if (!isMarkdown) {
         const persistCode = () => {
           if (pendingViewStateRef.current || pendingCodeFallbackRef.current) return;

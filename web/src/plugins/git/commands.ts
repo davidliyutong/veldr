@@ -11,6 +11,7 @@
 //   several at once; without targets they act on the focused Git diff pane
 //   when it shows a working-tree or staged change.
 import { Archive, GitBranchPlus, Minus, Plus, Tag } from 'lucide-react';
+import { workingCopies } from '../../editor/workingCopy';
 import { t } from '../../i18n';
 import { refsOf, type GitChangeRef, type RepoRef } from '../../objects';
 import { useStore } from '../../state/store';
@@ -82,8 +83,9 @@ function focusedChange(): { ref: GitChangeRef; pane: string; orig?: string } | u
   };
 }
 
-/** Whether a dirty working-tree diff pane is open for (m, repo, path). */
-function hasDirtyWorktreeDiff(m: string, repo: string, path: string): boolean {
+/** Whether a dirty working-tree or staged diff buffer exists for (m, repo, path). */
+function hasDirtyDiff(m: string, repo: string, path: string, mode?: 'worktree' | 'staged'): boolean {
+  if (workingCopies.hasDirtyGitResource(m, repo, path, mode)) return true;
   if (!dirtyDiffs.size) return false;
   const layout = terms.layout(m);
   if (!layout) return false;
@@ -94,7 +96,7 @@ function hasDirtyWorktreeDiff(m: string, repo: string, path: string): boolean {
         const leaf = L.leafOf(tab.root, k);
         if (!leaf || !L.isPluginLeaf(leaf) || leaf.view.plugin !== 'git' || leaf.view.kind !== 'diff') continue;
         const d = diffOf(leaf.view);
-        if (d.mode === 'worktree' && d.repo === repo && d.path === path) return true;
+        if ((!mode || d.mode === mode) && d.repo === repo && d.path === path) return true;
       }
     }
   }
@@ -163,7 +165,8 @@ function stageOrUnstage(staged: boolean): CommandDef {
           ? [cur.ref]
           : [];
       if (!refs.length) return;
-      if (!staged && ((cur && dirtyDiffs.has(cur.pane)) || refs.some((r) => hasDirtyWorktreeDiff(r.m, r.repo, r.path)))) {
+      const mode = staged ? 'staged' : 'worktree';
+      if ((cur && dirtyDiffs.has(cur.pane)) || refs.some((r) => hasDirtyDiff(r.m, r.repo, r.path, mode))) {
         useStore.getState().toast(t('git.diff.saveFirst'));
         return;
       }

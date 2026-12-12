@@ -167,6 +167,8 @@ export interface GitBlob {
   digest?: string;
   submodule?: boolean;
   commit?: string;
+  oid?: string;
+  mode?: '100644' | '100755' | '120000';
 }
 
 export interface GitDiffStat {

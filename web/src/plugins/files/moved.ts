@@ -3,6 +3,7 @@
 // editor of the old path shows the new one and takes its unsaved text
 // along, and a save of text kept for an unmounted pane writes the file
 // where it is now, never the old path again.
+import { workingCopies } from '../../editor/workingCopy';
 import { within } from '../../lib/paths';
 
 interface Move {
@@ -20,6 +21,7 @@ export function noteMoved(m: string, from: string, to: string) {
   if (!from || !to || from === to) return;
   moves.push({ m, from, to });
   if (moves.length > MAX_MOVES) moves.splice(0, moves.length - MAX_MOVES);
+  workingCopies.moveFilePrefix(m, from, to);
 }
 
 /** Where path of m is after the moves noted since (a file in a moved

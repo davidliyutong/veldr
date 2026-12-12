@@ -42,6 +42,8 @@ import { storage } from '../../../brand';
 import { useDialog } from '../../../dialog';
 import { usePrefs } from '../../../prefs';
 import { useStore } from '../../../state/store';
+import { unsavedPanes } from '../../../state/panes';
+import { whiteboardCopyUri, workingCopies } from '../../../editor/workingCopy';
 import { terms, useTerms } from '../../../state/terms';
 import * as L from '../../../term/layout';
 import { EXCALIDRAW_ASSET_PATH, ensureExcalidrawAssetPath } from '../excalidrawAssets';
@@ -171,6 +173,7 @@ describe('whiteboard plugin', () => {
   afterEach(() => {
     vi.useRealTimers();
     act(() => root.unmount());
+    workingCopies.reset();
     host.remove();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -1167,6 +1170,143 @@ describe('whiteboard plugin', () => {
     expect([...document.querySelectorAll('.picker [role=option]')].map((o) => o.textContent)).toEqual([
       expect.stringContaining('Design Board'),
     ]);
+  });
+
+  it('flushes unsaved whiteboard edits immediately on unmount within 100ms instead of dropping them', async () => {
+    vi.useFakeTimers();
+    const rec = makeRecord();
+    const saves: Array<{ version: number; data: { elements?: unknown[] } }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url === '/api/p/whiteboard/boards' && method === 'GET') return jsonResponse({ boards: [toSummary(rec)] });
+        if (url === `/api/p/whiteboard/boards/${rec.id}` && method === 'GET') return jsonResponse(rec);
+        if (url === `/api/p/whiteboard/boards/${rec.id}` && method === 'PUT') {
+          const body = JSON.parse(String(init?.body)) as { version: number; data: { elements?: unknown[] } };
+          saves.push(body);
+          return jsonResponse(toSummary({ ...rec, version: body.version + 1 }));
+        }
+        return jsonResponse({ error: 'not_found' }, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(
+        createElement(WhiteboardPane, {
+          m: 'local',
+          pane: 'view:v1',
+          view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId: rec.id },
+          focused: true,
+          debounceMs: 1000,
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    // Edit the canvas, then switch tabs / unmount 50ms later (well inside the 1000ms debounce window).
+    act(() => {
+      canvasSpy.lastProps!.onSceneChange(
+        [
+          { id: 'e1', type: 'rectangle' },
+          { id: 'e-quick', type: 'ellipse' },
+        ],
+        { viewBackgroundColor: '#ffffff' },
+        {},
+      );
+    });
+    await act(async () => {
+      vi.advanceTimersByTime(50);
+    });
+    expect(saves).toHaveLength(0);
+
+    // Unmount while the pane remains in the layout: WorkingCopy immediately flushes the save in background.
+    act(() => root.unmount());
+    root = createRoot(host);
+    await flushMicrotasks();
+
+    expect(saves).toHaveLength(1);
+    expect(saves[0].version).toBe(1);
+    expect(saves[0].data.elements).toEqual([
+      { id: 'e1', type: 'rectangle' },
+      { id: 'e-quick', type: 'ellipse' },
+    ]);
+    expect(workingCopies.get(whiteboardCopyUri(rec.id))).toBeUndefined();
+    expect(unsavedPanes('local', ['view:v1'])).toHaveLength(0);
+  });
+
+  it('retains unsaved whiteboard WorkingCopy and restores edits on remount if unmount flush save fails', async () => {
+    vi.useFakeTimers();
+    const rec = makeRecord();
+    let failSave = true;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url === '/api/p/whiteboard/boards' && method === 'GET') return jsonResponse({ boards: [toSummary(rec)] });
+        if (url === `/api/p/whiteboard/boards/${rec.id}` && method === 'GET') return jsonResponse(rec);
+        if (url === `/api/p/whiteboard/boards/${rec.id}` && method === 'PUT') {
+          if (failSave) return jsonResponse({ error: 'failed', message: 'offline' }, 500);
+          const body = JSON.parse(String(init?.body)) as { version: number };
+          return jsonResponse(toSummary({ ...rec, version: body.version + 1 }));
+        }
+        return jsonResponse({ error: 'not_found' }, 404);
+      }),
+    );
+
+    await act(async () => {
+      root.render(
+        createElement(WhiteboardPane, {
+          m: 'local',
+          pane: 'view:v1',
+          view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId: rec.id },
+          focused: true,
+          debounceMs: 1000,
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    act(() => {
+      canvasSpy.lastProps!.onSceneChange(
+        [
+          { id: 'e1', type: 'rectangle' },
+          { id: 'e-kept', type: 'diamond' },
+        ],
+        { viewBackgroundColor: '#ffffff' },
+        {},
+      );
+    });
+    act(() => root.unmount());
+    root = createRoot(host);
+    await flushMicrotasks();
+
+    // Save failed: WorkingCopy stays dirty and keeps the unsaved guard active.
+    expect(workingCopies.isDirty(whiteboardCopyUri(rec.id))).toBe(true);
+    expect(unsavedPanes('local', ['view:v1'])).toHaveLength(1);
+
+    // Remounting restores the unsaved scene instead of clobbering it with stale server v1.
+    failSave = false;
+    await act(async () => {
+      root.render(
+        createElement(WhiteboardPane, {
+          m: 'local',
+          pane: 'view:v1',
+          view: { id: 'v1', plugin: 'whiteboard', kind: 'board', boardId: rec.id },
+          focused: true,
+          debounceMs: 1000,
+        }),
+      );
+    });
+    await flushMicrotasks();
+
+    expect(canvasSpy.lastProps!.initialData.elements).toEqual([
+      { id: 'e1', type: 'rectangle' },
+      { id: 'e-kept', type: 'diamond' },
+    ]);
+    expect(host.querySelector('[data-save-state]')?.getAttribute('data-save-state')).toBe('dirty');
   });
 });
 

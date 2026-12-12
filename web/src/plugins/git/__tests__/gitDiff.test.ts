@@ -26,18 +26,88 @@ const fakeUri = (o: { scheme: string; path: string; query?: string; fragment?: s
   toString: () => `${o.scheme}:${o.path}${o.query ? `?${encodeURIComponent(o.query)}` : ''}${o.fragment ? `#${o.fragment}` : ''}`,
 });
 
+class FakeRange {
+  constructor(
+    public startLineNumber: number,
+    public startColumn: number,
+    public endLineNumber: number,
+    public endColumn: number,
+  ) {}
+}
+
+const modelsByUri = new Map<string, FakeModel>();
+
 class FakeModel {
   version = 1;
+  eol = '\n';
+  sets = 0;
+  edits = 0;
+  stackElements = 0;
+  disposed = false;
   private listeners: Array<() => void> = [];
   constructor(
     public value = '',
     public uri?: ReturnType<typeof fakeUri>,
-  ) {}
+  ) {
+    if (uri) modelsByUri.set(uri.toString(), this);
+  }
   getValue() {
     return this.value;
   }
+  getEOL() {
+    return this.eol;
+  }
+  pushEOL(eol: number) {
+    const next = eol === 1 ? '\r\n' : '\n';
+    if (this.eol === next) return;
+    this.eol = next;
+    this.value = this.value.replace(/\r\n|\n/g, next);
+    this.version++;
+    this.listeners.forEach((l) => l());
+  }
+  getPositionAt(offset: number) {
+    const clamped = Math.max(0, Math.min(offset, this.value.length));
+    const head = this.value.slice(0, clamped);
+    const lines = head.split(/\r\n|\n/);
+    return { lineNumber: lines.length, column: (lines.at(-1)?.length ?? 0) + 1 };
+  }
+  private offsetAt(lineNumber: number, column: number): number {
+    let line = 1;
+    let i = 0;
+    while (line < lineNumber && i < this.value.length) {
+      if (this.value[i] === '\r' && this.value[i + 1] === '\n') {
+        i += 2;
+        line++;
+      } else if (this.value[i] === '\n') {
+        i += 1;
+        line++;
+      } else {
+        i += 1;
+      }
+    }
+    return Math.min(this.value.length, i + Math.max(0, column - 1));
+  }
+  pushStackElement() {
+    this.stackElements++;
+  }
+  pushEditOperations(_before: unknown, ops: Array<{ range: FakeRange; text: string }>) {
+    this.edits++;
+    let next = this.value;
+    for (const op of ops) {
+      const start = this.offsetAt(op.range.startLineNumber, op.range.startColumn);
+      const end = this.offsetAt(op.range.endLineNumber, op.range.endColumn);
+      next = next.slice(0, start) + op.text + next.slice(end);
+    }
+    this.value = next;
+    this.version++;
+    this.listeners.forEach((l) => l());
+    return null;
+  }
   setValue(v: string) {
-    this.value = monacoText(v);
+    this.sets++;
+    const normalized = monacoText(v);
+    this.eol = normalized.includes('\r\n') ? '\r\n' : '\n';
+    this.value = normalized;
     this.version++;
     this.listeners.forEach((l) => l());
   }
@@ -46,8 +116,22 @@ class FakeModel {
   }
   onDidChangeContent(l: () => void) {
     this.listeners.push(l);
+    return {
+      dispose: () => {
+        const i = this.listeners.indexOf(l);
+        if (i >= 0) this.listeners.splice(i, 1);
+      },
+    };
   }
-  dispose() {}
+  isDisposed() {
+    return this.disposed;
+  }
+  dispose() {
+    this.disposed = true;
+    if (this.uri && modelsByUri.get(this.uri.toString()) === this) {
+      modelsByUri.delete(this.uri.toString());
+    }
+  }
 }
 
 const side = () => ({
@@ -166,9 +250,14 @@ const editor = {
 };
 const monaco = {
   Uri: { from: fakeUri },
+  Range: FakeRange,
   KeyMod: { CtrlCmd: 2048, Alt: 512 },
   KeyCode: { KeyS: 49, KeyZ: 56 },
-  editor: { getModel: () => null, createModel: (_v: string, _l: unknown, uri: ReturnType<typeof fakeUri>) => new FakeModel('', uri) },
+  editor: {
+    EndOfLineSequence: { LF: 0, CRLF: 1 },
+    getModel: (uri: ReturnType<typeof fakeUri>) => modelsByUri.get(uri.toString()) ?? null,
+    createModel: (v: string, _l: unknown, uri: ReturnType<typeof fakeUri>) => new FakeModel(v, uri),
+  },
 };
 vi.mock('../../monaco', () => ({
   setLanguage: vi.fn(),
@@ -194,7 +283,10 @@ vi.mock('../../monacoMenu', async (importOriginal) => ({
 }));
 
 import { useStore } from '../../../state/store';
-import { terms } from '../../../state/terms';
+import { terms, useTerms } from '../../../state/terms';
+import { unsavedPanes } from '../../../state/panes';
+import { fileCopyUri, gitIndexCopyUri, workingCopies } from '../../../editor/workingCopy';
+import { keptEdit } from '../../../unsaved';
 import * as L from '../../../term/layout';
 import type { MachineState } from '../../../lib/machine';
 import { t } from '../../../i18n';
@@ -215,14 +307,22 @@ import { gitPlugin } from '../index';
 
 const ROOT = '/r';
 /** The versions of f.txt by source ("source:path" for another file). */
-const original: Record<string, { text: string; mtime?: number; submodule?: boolean; commit?: string }> = {
-  index: { text: 'a\nb\nc\n' },
+type BlobFixture = {
+  text: string;
+  mtime?: number;
+  oid?: string;
+  mode?: '100644' | '100755' | '120000';
+  submodule?: boolean;
+  commit?: string;
+};
+const original: Record<string, BlobFixture> = {
+  index: { text: 'a\nb\nc\n', oid: '1111111111111111111111111111111111111111', mode: '100644' },
   worktree: { text: 'a\nB\nc\nD\n', mtime: 5000 },
-  head: { text: 'a\nb\n' },
+  head: { text: 'a\nb\n', oid: '0000000000000000000000000000000000000001', mode: '100644' },
   abc1234: { text: 'new\n' },
   'abc1234^1': { text: 'old\n' },
 };
-let blobs: Record<string, { text: string; mtime?: number; submodule?: boolean; commit?: string }> = { ...original };
+let blobs: Record<string, BlobFixture> = { ...original };
 
 describe('DiffPane', () => {
   let host: HTMLDivElement;
@@ -236,6 +336,7 @@ describe('DiffPane', () => {
   let holds: Record<string, Promise<void>> = {};
   let statusFiles: StatusFile[] = [];
   let statEntries: FileStatEntry[] | undefined;
+  let writeIndexHandler: ((body: Record<string, unknown>) => Response | Promise<Response>) | undefined;
   const writes: Array<{ m: string; path: string; text: string; expect: FileWriteExpect }> = [];
   const statCalls: string[][] = [];
   withService(
@@ -290,6 +391,10 @@ describe('DiffPane', () => {
     holds = {};
     statusFiles = [];
     statEntries = undefined;
+    writeIndexHandler = undefined;
+    modelsByUri.clear();
+    workingCopies.reset();
+    useTerms.setState({ machines: {} });
     diffScrollStore.clear();
     editor.model = undefined;
     editor.lineChanges = [];
@@ -318,6 +423,20 @@ describe('DiffPane', () => {
         posts.push({ path: url.pathname, body, q: url.searchParams });
         if (action === 'write')
           return new Response(JSON.stringify({ entry: { path: url.searchParams.get('path'), exists: true, size: 3, mtime: 6000 } }));
+        if (action === 'writeIndex') {
+          if (writeIndexHandler) return await writeIndexHandler(body as Record<string, unknown>);
+          const text = String((body as { text?: string }).text ?? '');
+          const mode = ((body as { mode?: string }).mode === '100755' ? '100755' : '100644') as '100644' | '100755';
+          blobs.index = { text, oid: '2222222222222222222222222222222222222222', mode };
+          return new Response(
+            JSON.stringify({
+              oid: '2222222222222222222222222222222222222222',
+              mode,
+              worktreeSync: 'synced_equal',
+              worktreeStat: { size: text.length, mtime: 7000 },
+            }),
+          );
+        }
         if (action === 'stat' && statEntries) return new Response(JSON.stringify({ entries: statEntries }));
         return new Response('{}');
       }
@@ -333,6 +452,8 @@ describe('DiffPane', () => {
                 text: b.text,
                 size: b.text.length,
                 mtime: b.mtime,
+                ...(b.oid !== undefined ? { oid: b.oid } : {}),
+                ...(b.mode !== undefined ? { mode: b.mode } : {}),
                 ...(b.submodule ? { submodule: true, commit: b.commit } : {}),
               }
             : { exists: false, text: '', size: 0 },
@@ -352,7 +473,10 @@ describe('DiffPane', () => {
     root = createRoot(host);
   });
   afterEach(async () => {
+    vi.useRealTimers();
     await act(async () => root.unmount());
+    workingCopies.reset();
+    modelsByUri.clear();
     host.remove();
     vi.unstubAllGlobals();
   });
@@ -468,7 +592,7 @@ describe('DiffPane', () => {
     await render({ mode: 'staged' });
     expect(editor.model!.original.getValue()).toBe('a\nb\n');
     expect(editor.model!.modified.getValue()).toBe('a\nb\nc\n');
-    expect(editor.opts.readOnly).toBe(true);
+    expect(editor.opts.readOnly).toBe(false);
     editor.lineChanges = [{ originalStartLineNumber: 2, originalEndLineNumber: 0, modifiedStartLineNumber: 3, modifiedEndLineNumber: 3 }];
     await act(async () => editor.diffListener!());
     await select([{ startLineNumber: 3, endLineNumber: 3, endColumn: 1 }]);
@@ -709,9 +833,10 @@ describe('DiffPane', () => {
   describe('the gutter beside changes', () => {
     const actions = () => vi.mocked(addDiffGutterActions).mock.calls.at(-1)![0] as DiffGutterAction[];
     const action = (id: string) => actions().find((a) => a.id.endsWith(id))!;
+    const left = () => editor.model!.original.uri!;
     const right = () => editor.model!.modified.uri!;
     const lines = (start: number, endExclusive: number) => ({ startLineNumber: start, endLineNumberExclusive: endExclusive });
-    const shownBy = (a: DiffGutterAction) => a.modifiedUri.test(right().toString());
+    const shownBy = (a: DiffGutterAction) => !!(a.originalUri?.test(left().toString()) ?? a.modifiedUri?.test(right().toString()));
 
     it('stages the change it is beside', async () => {
       await render({ mode: 'worktree' });
@@ -728,7 +853,7 @@ describe('DiffPane', () => {
       await act(async () =>
         action('.git.stageChange').run({
           mapping: { original: lines(4, 4), modified: lines(4, 5) },
-          originalUri: right(),
+          originalUri: left(),
           modifiedUri: right(),
         } as never),
       );
@@ -745,7 +870,7 @@ describe('DiffPane', () => {
       await act(async () =>
         action('.git.stageSelection').run({
           mapping: { original: lines(2, 3), modified: lines(2, 3) },
-          originalUri: right(),
+          originalUri: left(),
           modifiedUri: right(),
         } as never),
       );
@@ -764,7 +889,7 @@ describe('DiffPane', () => {
       await act(async () =>
         action('.git.unstageChange').run({
           mapping: { original: lines(3, 3), modified: lines(3, 4) },
-          originalUri: right(),
+          originalUri: left(),
           modifiedUri: right(),
         } as never),
       );
@@ -959,6 +1084,288 @@ describe('DiffPane', () => {
       root = createRoot(host);
       await render({ mode: 'staged', path: 'f.txt' });
       expect(editor.modifiedSide.scrollTop).toBe(80);
+    });
+  });
+
+  describe('staged index editing, undo preservation, and shared WorkingCopy', () => {
+    it('edits and saves staged index blobs via writeIndex and syncs a clean co-open file WorkingCopy', async () => {
+      blobs.index = { text: 'a\nb\nc\n', oid: 'aaa111', mode: '100755' };
+      // Simulate a clean EditorPane open on the same worktree file.
+      const fileUri = fileCopyUri('m', `${ROOT}/f.txt`);
+      const fileCopy = workingCopies.acquire({ uri: fileUri, kind: 'file', m: 'm', path: `${ROOT}/f.txt`, name: 'f.txt' }, 'view:ed1');
+      const fileModel = new FakeModel('a\nb\nc\n', fakeUri({ scheme: 'file', path: `${ROOT}/f.txt`, query: 'm=m' }));
+      fileCopy.attachModel(fileModel);
+      fileCopy.markLoaded({ raw: 'a\nb\nc\n', fileVersion: { size: 6, mtime: 5000 } });
+
+      await render({ mode: 'staged' });
+      expect(editor.opts.readOnly).toBe(false);
+      expect(editor.model!.modified.uri?.scheme).toBe('git-index');
+
+      await act(async () => editor.model!.modified.setValue('a\nb\nc\nstaged-edit\n'));
+      await flush();
+      expect(workingCopies.isDirty(gitIndexCopyUri('m', ROOT, 'f.txt'))).toBe(true);
+
+      await act(async () => editor.modifiedSide.commands[0]());
+      await flush();
+
+      const req = posts.find((p) => p.path.endsWith('/writeIndex'));
+      expect(req?.body).toEqual({
+        repo: ROOT,
+        path: 'f.txt',
+        text: 'a\nb\nc\nstaged-edit\n',
+        expectedOid: 'aaa111',
+        mode: '100755',
+        force: false,
+      });
+      expect(writes).toHaveLength(0);
+      expect(workingCopies.isDirty(gitIndexCopyUri('m', ROOT, 'f.txt'))).toBe(false);
+      // Clean co-open file:// WorkingCopy synced to the new text & stat without false conflict.
+      expect(fileModel.getValue()).toBe('a\nb\nc\nstaged-edit\n');
+      expect(fileCopy.dirty).toBe(false);
+      expect(fileCopy.fileVersion?.mtime).toBe(7000);
+    });
+
+    it('handles 409 index_conflict with NoticeBar (Keep Editing, Overwrite, Reload)', async () => {
+      blobs.index = { text: 'a\nb\nc\n', oid: 'oid-1', mode: '100644' };
+      let failConflict = true;
+      writeIndexHandler = (body) => {
+        if (failConflict && !body.force) {
+          return new Response(JSON.stringify({ error: 'index_conflict' }), { status: 409 });
+        }
+        const text = String(body.text ?? '');
+        blobs.index = { text, oid: 'oid-2', mode: '100644' };
+        return new Response(
+          JSON.stringify({ oid: 'oid-2', mode: '100644', worktreeSync: 'synced_equal', worktreeStat: { size: text.length, mtime: 8000 } }),
+        );
+      };
+
+      await render({ mode: 'staged' });
+      await act(async () => editor.model!.modified.setValue('a\nb\nmine\n'));
+      await act(async () => editor.modifiedSide.commands[0]());
+      await flush();
+
+      const notice = () => host.querySelector('[data-notice="conflict"]');
+      expect(notice()?.textContent).toContain(t('git.diff.stagedConflict.banner', { name: 'f.txt' }));
+      expect(workingCopies.isDirty(gitIndexCopyUri('m', ROOT, 'f.txt'))).toBe(true);
+
+      // Keep Editing dismisses notice while preserving dirty buffer.
+      await act(async () => notice()!.querySelector<HTMLButtonElement>('[data-action="keep"]')!.click());
+      await flush();
+      expect(notice()).toBeNull();
+      expect(editor.model!.modified.getValue()).toBe('a\nb\nmine\n');
+      expect(workingCopies.isDirty(gitIndexCopyUri('m', ROOT, 'f.txt'))).toBe(true);
+
+      // Saving again triggers conflict -> Overwrite retries with force: true and clears dirty.
+      await act(async () => editor.modifiedSide.commands[0]());
+      await flush();
+      expect(notice()).not.toBeNull();
+      await act(async () => notice()!.querySelector<HTMLButtonElement>('[data-action="overwrite"]')!.click());
+      await flush();
+      const forced = posts.filter((p) => p.path.endsWith('/writeIndex')).at(-1);
+      expect(forced?.body).toMatchObject({ force: true, text: 'a\nb\nmine\n' });
+      expect(notice()).toBeNull();
+      expect(workingCopies.isDirty(gitIndexCopyUri('m', ROOT, 'f.txt'))).toBe(false);
+
+      // Next conflict -> Reload discards dirty edit and loads latest staged blob.
+      blobs.index = { text: 'external-staged\n', oid: 'oid-3', mode: '100644' };
+      await act(async () => editor.model!.modified.setValue('a\nb\nsecond-edit\n'));
+      await act(async () => editor.modifiedSide.commands[0]());
+      await flush();
+      expect(notice()).not.toBeNull();
+      await act(async () => notice()!.querySelector<HTMLButtonElement>('[data-action="reload"]')!.click());
+      await flush();
+      expect(notice()).toBeNull();
+      expect(editor.model!.modified.getValue()).toBe('external-staged\n');
+      expect(workingCopies.isDirty(gitIndexCopyUri('m', ROOT, 'f.txt'))).toBe(false);
+    });
+
+    it('retries transiently on 409 index_busy with backoff', async () => {
+      vi.useFakeTimers();
+      let attempts = 0;
+      writeIndexHandler = (body) => {
+        attempts++;
+        if (attempts <= 2) return new Response(JSON.stringify({ error: 'index_busy' }), { status: 409 });
+        const text = String(body.text ?? '');
+        return new Response(
+          JSON.stringify({ oid: 'oid-ok', mode: '100644', worktreeSync: 'synced_equal', worktreeStat: { size: text.length, mtime: 8100 } }),
+        );
+      };
+
+      await act(async () => {
+        root.render(
+          createElement(DiffPane, {
+            m: 'm',
+            pane: 'view:d1',
+            view: { id: 'd1', plugin: 'git', kind: 'diff', repo: ROOT, path: 'f.txt', mode: 'staged' },
+            focused: true,
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(20);
+      });
+      await act(async () => editor.model!.modified.setValue('a\nb\nretry\n'));
+      await act(async () => {
+        editor.modifiedSide.commands[0]();
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+
+      expect(attempts).toBe(3);
+      expect(workingCopies.isDirty(gitIndexCopyUri('m', ROOT, 'f.txt'))).toBe(false);
+      vi.useRealTimers();
+    });
+
+    it('shows gentle worktreeSync notice for index_only_overlap and index_only_changed', async () => {
+      let syncOutcome: 'index_only_overlap' | 'index_only_changed' = 'index_only_overlap';
+      writeIndexHandler = () => new Response(JSON.stringify({ oid: 'oid-sync', mode: '100644', worktreeSync: syncOutcome }));
+
+      await render({ mode: 'staged' });
+      await act(async () => editor.model!.modified.setValue('a\nb\noverlap\n'));
+      await act(async () => editor.modifiedSide.commands[0]());
+      await flush();
+      expect(host.querySelector('[data-notice="worktree-sync"]')?.textContent).toContain(
+        t('git.diff.worktreeSync.overlap', { name: 'f.txt' }),
+      );
+
+      syncOutcome = 'index_only_changed';
+      await act(async () => editor.model!.modified.setValue('a\nb\nchanged\n'));
+      await act(async () => editor.modifiedSide.commands[0]());
+      await flush();
+      expect(host.querySelector('[data-notice="worktree-sync"]')?.textContent).toContain(
+        t('git.diff.worktreeSync.changed', { name: 'f.txt' }),
+      );
+    });
+
+    it('keeps symlink staged entries (120000) read-only with a notice', async () => {
+      blobs.index = { text: '../target.txt', oid: 'sym-1', mode: '120000' };
+      await render({ mode: 'staged' });
+      expect(editor.modifiedSide.readOnly).toBe(true);
+      expect(host.querySelector('[data-notice="symlink"]')?.textContent).toBe(t('git.diff.symlinkNote'));
+    });
+
+    it('retains a dirty staged WorkingCopy across unmount and saves via writeIndex (never FileExplorerService.write), syncing open clean file models with BOM stripped', async () => {
+      const view = { id: 'd1', plugin: 'git', kind: 'diff', repo: ROOT, path: 'f.txt', mode: 'staged' };
+      useTerms.setState({
+        machines: {
+          m: {
+            layout: {
+              version: 2,
+              selected: 0,
+              workspaces: [{ id: 'w1', name: 'w', cwd: ROOT, selected: 0, tabs: [{ root: { view }, focused: 'view:d1' }] }],
+            },
+          } as never,
+        },
+      });
+      // Simulate an open clean EditorPane on the same worktree file.
+      const fileUri = fileCopyUri('m', `${ROOT}/f.txt`);
+      const fileCopy = workingCopies.acquire({ uri: fileUri, kind: 'file', m: 'm', path: `${ROOT}/f.txt`, name: 'f.txt' }, 'view:ed1');
+      const fileModel = new FakeModel('a\nb\nc\n', fakeUri({ scheme: 'file', path: `${ROOT}/f.txt`, query: 'm=m' }));
+      fileCopy.attachModel(fileModel);
+      fileCopy.markLoaded({ raw: 'a\nb\nc\n', fileVersion: { size: 6, mtime: 5000 } });
+
+      await render({ mode: 'staged' });
+      await act(async () => editor.model!.modified.setValue('\ufeffa\nb\ndetached-staged\n'));
+      await flush();
+
+      // Unmount while pane stays in layout (e.g. tab switch / eviction).
+      await act(async () => root.unmount());
+      root = createRoot(host);
+
+      expect(keptEdit('m', 'view:d1')).toBeDefined();
+      const guards = unsavedPanes('m', ['view:d1']);
+      expect(guards).toHaveLength(1);
+      expect(guards[0].resource).toBe(gitIndexCopyUri('m', ROOT, 'f.txt'));
+
+      const ok = await guards[0].save();
+      expect(ok).toBe(true);
+      expect(writes).toHaveLength(0);
+      const req = posts.find((p) => p.path.endsWith('/writeIndex'));
+      expect(req?.body).toMatchObject({ repo: ROOT, path: 'f.txt', text: '\ufeffa\nb\ndetached-staged\n' });
+      expect(workingCopies.get(gitIndexCopyUri('m', ROOT, 'f.txt'))).toBeUndefined();
+      // Open clean EditorPane's live model updated with leading BOM stripped into fileVersion.bom.
+      expect(fileModel.getValue()).toBe('a\nb\ndetached-staged\n');
+      expect(fileCopy.fileVersion?.bom).toBe(true);
+      expect(fileCopy.fileVersion?.mtime).toBe(7000);
+      expect(fileCopy.dirty).toBe(false);
+    });
+
+    it('auto-saves dirty staged edits before hunk unstage and whole-file unstage', async () => {
+      await render({ mode: 'staged' });
+      await act(async () => editor.model!.modified.setValue('a\nb\nc-edited\n'));
+      await flush();
+
+      editor.lineChanges = [{ originalStartLineNumber: 2, originalEndLineNumber: 0, modifiedStartLineNumber: 3, modifiedEndLineNumber: 3 }];
+      await act(async () => editor.diffListener!());
+      await select([{ startLineNumber: 3, endLineNumber: 3, endColumn: 1 }]);
+      await act(async () => hunk('unstage')!.click());
+      await flush();
+
+      const wiIdx = posts.findIndex((p) => p.path.endsWith('/writeIndex'));
+      const apIdx = posts.findIndex((p) => p.path.endsWith('/applyPatch'));
+      expect(wiIdx).toBeGreaterThanOrEqual(0);
+      expect(apIdx).toBeGreaterThan(wiIdx);
+
+      // Edit again and click Unstage File: writeIndex runs before /unstage.
+      posts.length = 0;
+      await act(async () => editor.model!.modified.setValue('a\nb\nc-edited-2\n'));
+      await flush();
+      await act(async () => button(t('git.diff.unstageFile'))!.click());
+      await flush();
+      const wiIdx2 = posts.findIndex((p) => p.path.endsWith('/writeIndex'));
+      const unstageIdx = posts.findIndex((p) => p.path.endsWith('/unstage'));
+      expect(wiIdx2).toBeGreaterThanOrEqual(0);
+      expect(unstageIdx).toBeGreaterThan(wiIdx2);
+    });
+
+    it('preserves Cmd+Z undo stack after staging a partial hunk (uses pushEditOperations, never setValue)', async () => {
+      await render({ mode: 'worktree' });
+      const mod = editor.model!.modified;
+      const orig = editor.model!.original;
+      const initialModSets = mod.sets;
+      const initialOrigSets = orig.sets;
+
+      // Stage hunk 2 (line 4): index updates, worktree is unchanged -> modified never calls setValue.
+      blobs.index = { text: 'a\nb\nc\nD\n', oid: 'oid-after-hunk', mode: '100644' };
+      editor.lineChanges = [
+        { originalStartLineNumber: 2, originalEndLineNumber: 2, modifiedStartLineNumber: 2, modifiedEndLineNumber: 2 },
+        { originalStartLineNumber: 3, originalEndLineNumber: 0, modifiedStartLineNumber: 4, modifiedEndLineNumber: 4 },
+      ];
+      await act(async () => editor.diffListener!());
+      await select([{ startLineNumber: 4, endLineNumber: 4, endColumn: 2 }]);
+      await act(async () => hunk('stage')!.click());
+      await flush();
+
+      expect(mod.sets).toBe(initialModSets);
+      expect(orig.sets).toBe(initialOrigSets);
+      expect(orig.edits).toBeGreaterThan(0);
+      expect(orig.getValue()).toBe('a\nb\nc\nD\n');
+
+      // Even when a clean refresh updates modified text, applyText uses pushEditOperations + pushStackElement (never setValue).
+      blobs.worktree = { text: 'a\nB\nc\nD\nE\n', mtime: 9000 };
+      const k = repoKey('m', ROOT);
+      await act(async () => useGit.setState((s) => ({ repos: { ...s.repos, [k]: { ...s.repos[k], version: s.repos[k].version + 1 } } })));
+      await flush();
+      expect(mod.getValue()).toBe('a\nB\nc\nD\nE\n');
+      expect(mod.sets).toBe(initialModSets);
+      expect(mod.edits).toBeGreaterThan(0);
+      expect(mod.stackElements).toBeGreaterThan(0);
+    });
+
+    it('shares the canonical file:// WorkingCopy and ITextModel between EditorPane and DiffPane(mode: worktree)', async () => {
+      const fileUri = fileCopyUri('m', `${ROOT}/f.txt`);
+      const shared = workingCopies.acquire({ uri: fileUri, kind: 'file', m: 'm', path: `${ROOT}/f.txt`, name: 'f.txt' }, 'view:ed1');
+      const existingModel = new FakeModel('a\nB\nc\nD\n', fakeUri({ scheme: 'file', path: `${ROOT}/f.txt`, query: 'm=m' }));
+      shared.attachModel(existingModel);
+      shared.markLoaded({ raw: 'a\nB\nc\nD\n', fileVersion: { size: 8, mtime: 5000 } });
+
+      await render({ mode: 'worktree' });
+      expect(editor.model!.modified).toBe(existingModel);
+
+      // Editing via the shared model marks dirty for both; saving clears dirty on the shared copy.
+      await act(async () => existingModel.setValue('a\nB\nc\nD\nshared\n'));
+      expect(shared.dirty).toBe(true);
+      await act(async () => editor.modifiedSide.commands[0]());
+      await flush();
+      expect(shared.dirty).toBe(false);
+      expect(writes.at(-1)?.text).toBe('a\nB\nc\nD\nshared\n');
     });
   });
 });

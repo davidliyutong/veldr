@@ -104,6 +104,8 @@ export const errorsEn = {
   'error.host_not_allowed': 'The request’s host is not allowed.',
   'error.hub_disconnected': 'The remote Hub is not connected.',
   'error.hub_not_running': 'The Hub is not running.',
+  'error.index_busy': 'Another Git operation is currently using the index; try again.',
+  'error.index_conflict': 'The staged index entry changed since it was loaded.',
   'error.internal': 'The Hub failed unexpectedly.',
   'error.invalid': 'The value is not valid.',
   'error.invalid_address': 'The Hub’s address is not valid.',

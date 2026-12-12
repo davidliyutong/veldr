@@ -96,6 +96,8 @@ export const errorsZhCN: Record<keyof typeof errorsEn, string> = {
   'error.host_not_allowed': '请求的主机名不被允许。',
   'error.hub_disconnected': '远程 Hub 未连接。',
   'error.hub_not_running': 'Hub 未运行。',
+  'error.index_busy': '另一个 Git 操作正在占用暂存区索引，请稍后重试。',
+  'error.index_conflict': '暂存区条目在加载后已被修改。',
   'error.internal': 'Hub 发生意外错误。',
   'error.invalid': '值无效。',
   'error.invalid_address': 'Hub 的地址无效。',

@@ -344,6 +344,15 @@ export const en = {
   'git.diff.noRanges': 'The selection touches no change.',
   'git.diff.saveFirst': 'Save the file first.',
   'git.diff.conflict': '{name} changed on disk since it was loaded; it was not saved.',
+  'git.diff.stagedConflict.banner': '{name} changed in the Git index since it was loaded.',
+  'git.diff.stagedConflict.reload': 'Reload',
+  'git.diff.stagedConflict.overwrite': 'Overwrite',
+  'git.diff.stagedConflict.keep': 'Keep Editing',
+  'git.diff.worktreeSync.overlap':
+    'Saved to staged changes. The working tree of {name} has overlapping unstaged edits and was left untouched.',
+  'git.diff.worktreeSync.changed': 'Saved to staged changes. The working tree of {name} changed during save and was left untouched.',
+  'git.diff.worktreeSync.dismiss': 'Dismiss',
+  'git.diff.symlinkNote': 'Symbolic link target (read-only in staged diff)',
   'git.diff.saveFailed': 'Could not save: {error}',
   'git.diff.changedReloaded': '{name} changed on disk; its diff was read again. Select the ranges again.',
   'git.diff.changedUnsaved': '{name} changed on disk since it was loaded; reload it before acting on ranges.',
@@ -377,6 +386,8 @@ export const en = {
   'git.error.auth_required':
     'The remote asks for credentials. Run this command in a terminal to sign in, or set up a credential helper or SSH key.',
   'git.error.conflicts': 'There are conflicts to resolve.',
+  'git.error.index_conflict': 'Staged changes were modified externally.',
+  'git.error.index_busy': 'The Git index is locked by another operation; try again in a moment.',
   'git.error.diverged':
     'The branch and its upstream have diverged, and Git’s configuration does not say how to pull them together (pull.rebase or pull.ff): use Pull (Rebase), or set one in a terminal.',
   'git.error.stale': 'The stashes changed meanwhile; they were read again.',

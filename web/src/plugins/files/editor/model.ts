@@ -2,6 +2,7 @@
 // view-state persistence for the file explorer's editor pane (EditorPane.tsx).
 
 import { create as createStore } from 'zustand';
+import { workingCopies } from '../../../editor/workingCopy';
 import { plainFailure } from '../../../lib/api';
 import { docViewState, resetDocViewState } from '../../../lib/docViewState';
 import { FileCode, fileUrl, versionOf } from '../../../lib/files';
@@ -14,6 +15,7 @@ import { useTerms } from '../../../state/terms';
 import * as L from '../../../term/layout';
 import type { KeptEdit } from '../../../unsaved';
 import type { CodeEditor, EditorViewState, Monaco, TextModel } from '../../monaco';
+import { applyText, BOM, eolOf } from '../../monacoBuffer';
 import { errorText, type Entry } from '../api';
 import { dedupLoad, dropInflightFile, resetFileCache } from '../fileCache';
 import { noteFile } from '../gone';
@@ -71,8 +73,7 @@ export interface Version {
   bom?: boolean;
 }
 
-/** The UTF-8 byte order mark, as text. */
-export const BOM = '\ufeff';
+export { applyText, BOM, eolOf };
 
 /** A file's state on disk as a key: what Keep Editing dismissed. */
 export const diskKey = (e: Pick<Entry, 'exists' | 'size' | 'mtime'>) => (e.exists ? `${e.size}:${e.mtime}` : 'gone');
@@ -101,61 +102,6 @@ function readFailure(r: Response): string {
   if (r.status === 403) return t('files.error.denied');
   if (r.status === 502 || r.status === 504) return t('files.error.transport');
   return t('files.readFailed', { error: errorText(plainFailure(r)) });
-}
-
-/** The line end Monaco gives a model of text (its text buffer's rule):
- * CRLF when more than half the line ends have a CR; undefined without one. */
-export function eolOf(text: string): '\n' | '\r\n' | undefined {
-  let all = 0;
-  let cr = 0;
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (c === 13) {
-      all++;
-      cr++;
-      if (text.charCodeAt(i + 1) === 10) i++;
-    } else if (c === 10) all++;
-  }
-  if (all === 0) return undefined;
-  return cr > all / 2 ? '\r\n' : '\n';
-}
-
-/** Puts text in model. Into text it showed already, as one edit of the
- * part that changed (the cursor stays, undo takes it back), a change of
- * the line ends as another; a new model just takes it. A model that holds
- * the text already (with its line ends made one kind) stays as it is:
- * setValue would drop its undo history, which Monaco gives a model made
- * again with the same text. */
-export function applyText(monaco: Monaco, model: TextModel, text: string, edit: boolean) {
-  const eol = eolOf(text);
-  if (edit && eol && eol !== model.getEOL()) {
-    model.pushStackElement();
-    model.pushEOL(eol === '\r\n' ? monaco.editor.EndOfLineSequence.CRLF : monaco.editor.EndOfLineSequence.LF);
-  }
-  const want = text.replace(/\r\n|\r|\n/g, model.getEOL());
-  const old = model.getValue();
-  if (old === want) return;
-  if (!edit) return model.setValue(text);
-  text = want;
-  const max = Math.min(old.length, text.length);
-  let a = 0;
-  while (a < max && old.charCodeAt(a) === text.charCodeAt(a)) a++;
-  let b = 0;
-  while (b < max - a && old.charCodeAt(old.length - 1 - b) === text.charCodeAt(text.length - 1 - b)) b++;
-  // Not inside a surrogate pair or a CRLF.
-  const high = (c: number) => c >= 0xd800 && c <= 0xdbff;
-  if (a > 0 && (high(old.charCodeAt(a - 1)) || old[a - 1] === '\r')) a--;
-  const end = old.length - b;
-  if (b > 0 && (high(old.charCodeAt(end - 1)) || (old[end] === '\n' && old[end - 1] === '\r'))) b--;
-  const from = model.getPositionAt(a);
-  const to = model.getPositionAt(old.length - b);
-  model.pushStackElement();
-  model.pushEditOperations(
-    [],
-    [{ range: new monaco.Range(from.lineNumber, from.column, to.lineNumber, to.column), text: text.slice(a, text.length - b) }],
-    () => null,
-  );
-  model.pushStackElement();
 }
 
 /** What the editor found in a file of machine m: text to edit, none there
@@ -425,6 +371,7 @@ export function resetViewStates() {
   activeLoads.clear();
   resetDocViewState();
   resetFileCache();
+  workingCopies.reset();
   syncViewWatch();
 }
 
