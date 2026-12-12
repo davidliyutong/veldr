@@ -23,6 +23,7 @@ import { HubOpsLink, MobileOpsClient } from '../ops/index.ts';
 import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore } from '../storage/index.ts';
 import { MOBILE_V1_CAPS } from '../transport/index.ts';
 import { hubRig, type Cleanups } from './hubRig.ts';
+import { nextTurn, useFakeClock } from './screens.ts';
 
 const cleanups: Cleanups = [];
 afterEach(async () => {
@@ -35,20 +36,34 @@ function setup() {
   const rig = hubRig(cleanups);
   const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
   const progress: DirectPairingProgress[] = [];
+  const waiters: Array<{ n: number; resolve: () => void }> = [];
+  const waitingCount = () => progress.filter((p) => p.stage === DirectPairingStage.Waiting).length;
   const pair = (o: Partial<PairWithOfferOptions> = {}) =>
     pairWithOffer({
       offer: rig.offer(),
       store,
       deviceName: 'Pixel',
       connect: rig.connectTransport,
-      onProgress: (p) => progress.push(p),
-      reconnectDelayMs: 5,
+      onProgress: (p) => {
+        progress.push(p);
+        const count = waitingCount();
+        for (let i = waiters.length - 1; i >= 0; i--) {
+          if (count >= waiters[i]!.n) {
+            waiters.splice(i, 1)[0]!.resolve();
+          }
+        }
+      },
+      reconnectDelayMs: 1_000,
       ...o,
     });
   const stages = () => progress.map((p) => p.stage);
   /** Until the phone has been told n times that the Hub took its code. */
-  const waiting = (n: number) =>
-    vi.waitFor(() => expect(stages().filter((s) => s === DirectPairingStage.Waiting)).toHaveLength(n), { timeout: 5_000 });
+  const waiting = (n: number): Promise<void> => {
+    if (waitingCount() >= n) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      waiters.push({ n, resolve });
+    });
+  };
   return { rig, store, progress, stages, waiting, pair };
 }
 
@@ -104,12 +119,15 @@ describe('pairing the phone with a Hub by code over WSS, without a cloud account
   });
 
   it('opens the connection again when it is lost while waiting, and resumes the wait', async () => {
+    useFakeClock();
     const { rig, stages, waiting, pair } = setup();
     const hub = rig.issueCode();
     const pairing = pair();
     await waiting(1);
 
     rig.drop();
+    await nextTurn();
+    await vi.advanceTimersByTimeAsync(1_000);
     await waiting(2);
     // The same key presenting the code again resumes its claim.
     expect(hub.claims).toBe(2);
@@ -127,12 +145,15 @@ describe('pairing the phone with a Hub by code over WSS, without a cloud account
   });
 
   it('finds itself paired when the Hub approved while its connection was lost', async () => {
+    useFakeClock();
     const { rig, waiting, pair } = setup();
     const hub = rig.issueCode();
     const pairing = pair();
     await waiting(1);
     rig.drop();
+    await nextTurn();
     await hub.approve();
+    await vi.advanceTimersByTimeAsync(1_000);
     // The next handshake is a normal session: the code is not sent again.
     await expect(pairing).resolves.toMatchObject({ hubId: rig.identity.hubId, deviceId: '' });
     expect(hub.claims).toBe(1);
@@ -287,7 +308,12 @@ describe('pairing the phone with a Hub by code over WSS, without a cloud account
     ac.abort();
     await expect(pairing).rejects.toMatchObject({ code: DirectPairingErrorCode.Aborted });
     // The phone ends its pairing session; the claim stays for the administrator, who pairs nothing yet.
-    await vi.waitFor(() => expect(rig.server.activeSessionCount).toBe(0));
+    const deadline = performance.now() + 5_000;
+    while (rig.server.activeSessionCount !== 0) {
+      if (performance.now() > deadline) throw new Error('timed out waiting for activeSessionCount === 0');
+      await nextTurn();
+    }
+    expect(rig.server.activeSessionCount).toBe(0);
     expect(hub.view().state).toBe('claimed');
     expect(rig.devices.size).toBe(0);
     expect(stages()).toEqual([DirectPairingStage.Connecting, DirectPairingStage.Waiting]);

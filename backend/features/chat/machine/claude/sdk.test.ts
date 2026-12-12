@@ -154,7 +154,7 @@ describe('Prompts', () => {
     const s1 = p.send(m('1')).then(() => (sent1 = true));
     const s2 = p.send(m('2'));
     expect(((await it.next()).value as { uuid: string }).uuid).toBe('1');
-    await Bun.sleep(1);
+    await new Promise<void>((r) => setTimeout(r, 0));
     expect(sent1).toBe(false);
     const n2 = it.next();
     await s1;

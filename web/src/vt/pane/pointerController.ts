@@ -1,8 +1,7 @@
-// Mouse reporting, selection drag & autoscroll, wheel scrolling, context menu,
-// and file/explorer drag-and-drop controller for TermPane.
+// Mouse reporting, selection drag & autoscroll, wheel scrolling and the
+// context menu for TermPane. What is dropped on the pane is the page's
+// (TerminalView, through the kit's drop target).
 
-import { carriesFiles } from '../../lib/drag';
-import { carriesPaths } from '../../pathsDrag';
 import { selectedLink } from '../../terminal/links';
 import type { Metrics } from '../atlas';
 import { forgetProgramClipboard, programClipboard, programClipboardCopied, userInput, userRelease } from '../clipboard';
@@ -44,9 +43,6 @@ export class PanePointerController {
     host.addEventListener('mousedown', this.onMouseDown, { signal });
     host.addEventListener('wheel', this.onWheel, { passive: false, signal });
     host.addEventListener('contextmenu', this.onContextMenu, { signal });
-    host.addEventListener('dragover', this.onDragOver, { signal });
-    host.addEventListener('dragleave', this.onDragLeave, { signal });
-    host.addEventListener('drop', this.onDrop, { signal });
     host.addEventListener('mouseleave', this.h.hoverMath.onMouseLeave, { signal });
     host.addEventListener('mousemove', this.onHostMove, { signal });
     window.addEventListener('mousemove', this.onMouseMove, { signal });
@@ -283,47 +279,5 @@ export class PanePointerController {
       clear: term.altScreen ? undefined : () => this.h.clearHistory(),
       selection: selected || undefined,
     });
-  };
-
-  /** What a drop of this drag would paste: the explorer's paths (checked
-   * first: they are on the machine already), files from outside the page,
-   * or nothing. */
-  private dropKind(ev: DragEvent): 'files' | 'paths' | undefined {
-    const dt = ev.dataTransfer;
-    if (!dt || this.h.o.viewOnly()) return undefined;
-    if (carriesPaths(dt)) return this.h.o.onDropPaths && this.h.o.takesPaths?.(dt) ? 'paths' : undefined;
-    return this.h.o.onDropFiles && carriesFiles(dt) ? 'files' : undefined;
-  }
-
-  private onDragOver = (ev: DragEvent) => {
-    const kind = this.dropKind(ev);
-    this.h.o.onDropTarget?.(kind);
-    if (!kind) return;
-    ev.preventDefault();
-    ev.dataTransfer!.dropEffect = 'copy';
-  };
-
-  private onDragLeave = (ev: DragEvent) => {
-    if (!this.h.host.contains(ev.relatedTarget as Node | null)) this.h.o.onDropTarget?.(undefined);
-  };
-
-  private onDrop = (ev: DragEvent) => {
-    this.h.o.onDropTarget?.(undefined);
-    const kind = this.dropKind(ev);
-    if (!kind) return;
-    ev.preventDefault();
-    const dt = ev.dataTransfer!;
-    if (kind === 'paths') {
-      // Rows of another machine (a drag from another window) paste nothing.
-      const text = this.h.o.onDropPaths!(dt);
-      if (!text) return;
-      this.h.o.activate();
-      this.h.focus();
-      this.h.paste(text);
-      return;
-    }
-    this.h.o.activate();
-    this.h.focus();
-    void this.h.o.onDropFiles!(dt.items).then((text) => text && this.h.paste(text));
   };
 }

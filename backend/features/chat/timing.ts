@@ -8,6 +8,10 @@ export interface Timing {
   writeMs: number;
   /** Bounds a request to a chat host, and a configure. */
   shortMs: number;
+  /** How long a chat has to ack a hub-originated prompt that does not wait for
+   * the turn: longer than a chat host takes to start the agent (60 s) and to
+   * have it take the prompt (30 s). */
+  promptAckMs: number;
   /** Bounds listing an agent's sessions, which may run the agent. */
   sessionsMs: number;
   /** Bounds getting Anthropic's Agent SDK to a machine before a Claude
@@ -41,6 +45,7 @@ export const DEFAULT_TIMING: Timing = {
   helloMs: 10_000,
   writeMs: 30_000,
   shortMs: 45_000,
+  promptAckMs: 120_000,
   sessionsMs: 120_000,
   sdkMs: 10 * 60_000,
   handoffMs: 60_000,

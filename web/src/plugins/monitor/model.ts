@@ -245,74 +245,55 @@ export function matchProcess(proc: ProcessInfo, query: string): { matched: boole
   return { matched: false, nameRanges: [] };
 }
 
-/** Flattens a process tree for windowed rendering. When query is non-empty,
- * matching nodes and their ancestor chains are shown and expanded. */
-export function flattenProcessTree(roots: readonly ProcessTreeNode[], collapsed: ReadonlySet<number>, query: string): DisplayProcessRow[] {
+/** A process tree as searched: the processes that match, with the ranges of
+ * their names that do, and those kept to give them their place (their
+ * ancestors); every process while the query is empty (kept undefined). */
+export interface ProcessTreeSearch {
+  kept?: ReadonlySet<number>;
+  hits: ReadonlyMap<number, readonly MatchRange[]>;
+}
+
+/** Searches a process tree (see ProcessTreeSearch). */
+export function searchProcessTree(roots: readonly ProcessTreeNode[], query: string): ProcessTreeSearch {
   const q = query.trim();
-  const rows: DisplayProcessRow[] = [];
-
-  if (!q) {
-    const walk = (node: ProcessTreeNode, depth: number) => {
-      const hasChildren = node.children.length > 0;
-      const expanded = hasChildren && !collapsed.has(node.proc.pid);
-      rows.push({
-        proc: node.proc,
-        depth,
-        hasChildren,
-        expanded,
-        descendantCount: node.descendantCount,
-        subtreeCpu: node.subtreeCpu,
-        subtreeRss: node.subtreeRss,
-        ancestorOnly: false,
-        nameRanges: [],
-      });
-      if (expanded) {
-        for (const ch of node.children) walk(ch, depth + 1);
-      }
-    };
-    for (const r of roots) walk(r, 0);
-    return rows;
-  }
-
-  // Filtered tree: keep nodes that match or have a matching descendant.
   const hits = new Map<number, readonly MatchRange[]>();
-  const keep = new Set<number>();
-
+  if (!q) return { hits };
+  const kept = new Set<number>();
   const mark = (node: ProcessTreeNode): boolean => {
     const m = matchProcess(node.proc, q);
     if (m.matched) hits.set(node.proc.pid, m.nameRanges);
     let anyChild = false;
-    for (const ch of node.children) {
-      if (mark(ch)) anyChild = true;
-    }
-    if (m.matched || anyChild) {
-      keep.add(node.proc.pid);
-      return true;
-    }
-    return false;
+    for (const ch of node.children) if (mark(ch)) anyChild = true;
+    if (!m.matched && !anyChild) return false;
+    kept.add(node.proc.pid);
+    return true;
   };
   for (const r of roots) mark(r);
+  return { kept, hits };
+}
 
-  const walkFiltered = (node: ProcessTreeNode, depth: number) => {
-    if (!keep.has(node.proc.pid)) return;
-    const keptChildren = node.children.filter((ch) => keep.has(ch.proc.pid));
-    const hasChildren = keptChildren.length > 0;
-    const directHit = hits.has(node.proc.pid);
-    rows.push({
-      proc: node.proc,
-      depth,
-      hasChildren,
-      expanded: hasChildren,
-      descendantCount: node.descendantCount,
-      subtreeCpu: node.subtreeCpu,
-      subtreeRss: node.subtreeRss,
-      ancestorOnly: !directHit,
-      nameRanges: hits.get(node.proc.pid) ?? [],
-    });
-    for (const ch of keptChildren) walkFiltered(ch, depth + 1);
+/** A node's children as a searched tree shows them: those kept; none for a
+ * leaf (or a node whose children are all left out). */
+export function shownChildren(node: ProcessTreeNode, search: ProcessTreeSearch): ProcessTreeNode[] | undefined {
+  const kept = search.kept;
+  const children = kept ? node.children.filter((ch) => kept.has(ch.proc.pid)) : node.children;
+  return children.length ? children : undefined;
+}
+
+/** The pids of every branch of a tree as shown (one with children shown),
+ * for expanding them all. */
+export function branchPids(roots: readonly ProcessTreeNode[], search: ProcessTreeSearch): number[] {
+  const out: number[] = [];
+  const walk = (nodes: readonly ProcessTreeNode[]) => {
+    for (const n of nodes) {
+      const children = shownChildren(n, search);
+      if (!children) continue;
+      out.push(n.proc.pid);
+      walk(children);
+    }
   };
-  for (const r of roots) walkFiltered(r, 0);
-  return rows;
+  walk(search.kept ? roots.filter((r) => search.kept!.has(r.proc.pid)) : roots);
+  return out;
 }
 
 /** Filters and sorts processes as a flat list. */
@@ -383,44 +364,4 @@ export function collectSubtreeProcesses(nodes: readonly ProcessTreeNode[], targe
   };
   walk(root);
   return out;
-}
-
-export interface Point2D {
-  x: number;
-  y: number;
-}
-
-export interface RectBox {
-  left: number;
-  right: number;
-  top: number;
-  bottom: number;
-}
-
-function pointInTriangle(p: Point2D, a: Point2D, b: Point2D, c: Point2D): boolean {
-  const sign = (p1: Point2D, p2: Point2D, p3: Point2D) => (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y);
-  const d1 = sign(p, a, b);
-  const d2 = sign(p, b, c);
-  const d3 = sign(p, c, a);
-  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
-  const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
-  return !(hasNeg && hasPos);
-}
-
-/** Returns true while the pointer is traveling from a sidebar machine row
- * toward its floating dashboard card (either inside the aiming triangle
- * between origin and the card's left edge, or inside the padded gap bridge). */
-export function pointInSafeCorridor(pt: Point2D, origin: Point2D, card: RectBox, pad = 10): boolean {
-  if (card.right <= card.left || card.bottom <= card.top) return false;
-  // Already within or immediately bordering the card's left gap.
-  if (pt.x >= card.left - pad && pt.x <= card.right && pt.y >= card.top - pad && pt.y <= card.bottom + pad) {
-    return true;
-  }
-  // Aiming triangle from the last point on the machine row to the card's left edge.
-  if (origin.x <= card.left && pt.x >= origin.x - 4 && pt.x <= card.left + 4) {
-    const topLeft: Point2D = { x: card.left, y: card.top - pad };
-    const botLeft: Point2D = { x: card.left, y: card.bottom + pad };
-    return pointInTriangle(pt, origin, topLeft, botLeft);
-  }
-  return false;
 }

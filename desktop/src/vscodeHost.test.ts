@@ -101,13 +101,21 @@ class FakeVscodeWebContents implements VscodeWebContentsLike {
 class FakeVscodeView implements VscodeWebContentsViewLike {
   readonly webContents = new FakeVscodeWebContents();
   bounds: ViewRect | null = null;
+  boundsCalls = 0;
   visible = false;
+  visibleCalls: boolean[] = [];
+  backgroundColor?: string;
   constructor(readonly prefs: WebPreferences) {}
   setBounds(rect: ViewRect) {
     this.bounds = { ...rect };
+    this.boundsCalls++;
   }
   setVisible(visible: boolean) {
     this.visible = visible;
+    this.visibleCalls.push(visible);
+  }
+  setBackgroundColor(color: string) {
+    this.backgroundColor = color;
   }
 }
 
@@ -541,6 +549,62 @@ test('VS Code hidden view ignores focus and frozen view awaits unfreeze before b
   // Showing a frozen view sets bounds first and waits for unfreeze before setVisible(true).
   f.host.place('main', 'gpu-1|c1', showRect);
   assert.equal(view.visible, false, 'stays hidden until unfreeze completes');
-  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setImmediate(r));
   assert.equal(view.visible, true, 'becomes visible after unfreeze resolves');
+});
+
+test('VS Code host deduplicates unchanged setBounds/setVisible, clears lastBounds on unload, and updates background color', async () => {
+  const f = createFixture();
+  const rect1 = { x: 10, y: 20, width: 900, height: 700 };
+  const rect2 = { x: 30, y: 40, width: 800, height: 600 };
+
+  assert.equal(f.host.open('main', { viewId: 'gpu-1|c1', machineId: 'gpu-1', folder: '/src' }), true);
+  assert.equal(f.host.open('main', { viewId: 'gpu-1|lazy', machineId: 'gpu-1', folder: '/lazy' }), true);
+
+  // First show materializes (initial setVisible(false) + setBounds + setVisible(true)).
+  assert.equal(f.host.place('main', 'gpu-1|c1', rect1), true);
+  const view1 = f.views[0]!;
+  assert.equal(view1.boundsCalls, 1);
+  assert.deepEqual(view1.visibleCalls, [false, true]);
+
+  // Repeating identical show rect does NOT call setBounds or setVisible again.
+  assert.equal(f.host.place('main', 'gpu-1|c1', rect1), true);
+  assert.equal(view1.boundsCalls, 1);
+  assert.deepEqual(view1.visibleCalls, [false, true]);
+
+  // Moving to a new rect updates bounds once without calling setVisible again.
+  assert.equal(f.host.place('main', 'gpu-1|c1', rect2), true);
+  assert.equal(view1.boundsCalls, 2);
+  assert.deepEqual(view1.bounds, rect2);
+  assert.deepEqual(view1.visibleCalls, [false, true]);
+
+  // Repeated hide calls setVisible(false) only once.
+  assert.equal(f.host.place('main', 'gpu-1|c1', null), true);
+  assert.equal(f.host.place('main', 'gpu-1|c1', null), true);
+  assert.deepEqual(view1.visibleCalls, [false, true, false]);
+
+  // Showing again at the same rect skips redundant setBounds and calls setVisible(true) once.
+  assert.equal(f.host.place('main', 'gpu-1|c1', rect2), true);
+  assert.equal(view1.boundsCalls, 2);
+  assert.deepEqual(view1.visibleCalls, [false, true, false, true]);
+
+  // Theme background color propagates to live views and skips lazy views safely.
+  f.host.applyBackgroundColor('#111214');
+  assert.equal(view1.backgroundColor, '#111214');
+
+  // Unloading clears lastBounds and skips destroyed views on subsequent applyBackgroundColor;
+  // rematerializing at the same rect sets bounds on the new view.
+  assert.equal(f.host.place('main', 'gpu-1|c1', null), true);
+  await f.advance(UNLOAD_AFTER_MS);
+  assert.equal(f.host.inspect('gpu-1|c1')?.state, 'unloaded');
+  f.host.applyBackgroundColor('#222428');
+  assert.equal(view1.backgroundColor, '#111214');
+
+  assert.equal(f.host.place('main', 'gpu-1|c1', rect2), true);
+  const view2 = f.views[1]!;
+  assert.equal(view2.boundsCalls, 1);
+  assert.deepEqual(view2.bounds, rect2);
+  assert.deepEqual(view2.visibleCalls, [false, true]);
+  f.host.applyBackgroundColor('#222428');
+  assert.equal(view2.backgroundColor, '#222428');
 });

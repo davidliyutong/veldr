@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { HUB_BIN } from '../../lib/brand';
+import { extended } from '../../testdata/extended';
 import { ByteStreamFramer, FramingError, encodeLengthPrefixed } from './framing';
 import { createMemoryTransportPair } from './memory';
 import { DIAL_RELAY_MAGIC, canUseSocketOwner, connectSocket, isSocketOwnerOp, listenSocket } from './socket';
@@ -53,21 +54,28 @@ describe('L0 stdio transport', () => {
 
     const gotB: string[] = [];
     const gotA: string[] = [];
-    b.lanes.control.onMessage((m) => gotB.push(Buffer.from(m).toString()));
-    a.lanes.control.onMessage((m) => gotA.push(Buffer.from(m).toString()));
+    const gotBP = Promise.withResolvers<void>();
+    const gotAP = Promise.withResolvers<void>();
+    b.lanes.control.onMessage((m) => {
+      gotB.push(Buffer.from(m).toString());
+      gotBP.resolve();
+    });
+    a.lanes.control.onMessage((m) => {
+      gotA.push(Buffer.from(m).toString());
+      gotAP.resolve();
+    });
 
     a.lanes.control.send(Buffer.from('ping'));
     b.lanes.bulk.send(Buffer.from('pong'));
 
-    await new Promise((r) => setTimeout(r, 10));
+    await Promise.all([gotBP.promise, gotAP.promise]);
     expect(gotB).toEqual(['ping']);
     expect(gotA).toEqual(['pong']);
 
-    let closedA = '';
-    a.onClose((r) => (closedA = r));
+    const closedAP = Promise.withResolvers<string>();
+    a.onClose((r) => closedAP.resolve(r));
     b2a.end();
-    await new Promise((r) => setTimeout(r, 10));
-    expect(closedA).not.toBe('');
+    expect(await closedAP.promise).not.toBe('');
   });
 });
 
@@ -181,7 +189,8 @@ describe('L0 ssh transport', () => {
     expect(shQuote("a'b")).toBe(`'a'"'"'b'`);
   });
 
-  test.skipIf(process.platform === 'win32')('spawns ssh process, exchanges length-prefixed frames, and captures stderr', async () => {
+  extended('spawns ssh process, exchanges length-prefixed frames, and captures stderr', async () => {
+    if (process.platform === 'win32') return;
     const dir = mkdtempSync(join(tmpdir(), 'hl-ssh-'));
     const fakeSsh = join(dir, 'fake-ssh.sh');
     // Fake ssh echoes stdin to stdout and emits a diagnostic line on stderr.

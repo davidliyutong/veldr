@@ -11,7 +11,9 @@
 //  - genuine GFM task-list checkboxes (<li class="task-list-item"><input ...>)
 //    are preserved unforgeably across rehype-raw and rehype-sanitize so raw
 //    HTML <input> elements can never become form controls;
-//  - user IDs are prefixed with `user-content-` to prevent DOM clobbering.
+//  - user IDs are prefixed with `user-content-` to prevent DOM clobbering;
+//  - an element's title becomes its `data-tip`, the hint the kit shows
+//    (ui/ContentHints.tsx), never the browser's own.
 
 import type { Options as ReactMarkdownOptions } from 'react-markdown';
 import type rehypeRawFn from 'rehype-raw';
@@ -332,6 +334,15 @@ function hardenSanitizedTree(tree: HastNode, checkboxes: ReadonlyMap<string, boo
         if (clamped === undefined) delete props.span;
         else props.span = clamped;
       }
+    }
+
+    // An author's title (an <abbr>'s) is the content's hint, shown by the
+    // kit (ui/ContentHints.tsx), not the browser's: a native title shows
+    // late, in the system's look, never on focus. Links and images take
+    // theirs in their components, which add where they go.
+    if (typeof props.title === 'string' && child.tagName !== 'a' && child.tagName !== 'img') {
+      if (props.title) props.dataTip = props.title;
+      delete props.title;
     }
 
     // Normalize case-insensitive enum attributes.

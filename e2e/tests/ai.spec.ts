@@ -56,7 +56,7 @@ test('AI Assistant is off by default, enables in Settings, validates API inputs,
     .locator('.settings-nav button')
     .filter({ hasText: /^Plugins$/ })
     .click();
-  const aiRow = dialog.locator('.plugin-row[data-plugin="ai"]');
+  const aiRow = dialog.locator('[data-plugins-page] [data-plugin="ai"]');
   await expect(aiRow).toBeVisible();
   await aiRow.locator('[role=switch]').click();
 
@@ -90,7 +90,7 @@ test('AI Assistant is off by default, enables in Settings, validates API inputs,
 
   // Following a task summary link opens canonical Settings › AI Providers › Purposes with all 7 task pickers.
   await dialog.locator('[data-ai-models-summary] .ai-task-row button.link').first().click();
-  await expect(dialog.locator('.ai-purpose[data-key^="purpose.ai."] .picker-button')).toHaveCount(7);
+  await expect(dialog.locator('.ai-purpose[data-key^="purpose.ai."]:not([data-key$=".fallback"]) .picker-button')).toHaveCount(7);
 
   // Settings › AI: add an OpenAI-compatible endpoint with a key; the key is never answered.
   const providers = await instance.api<{ providers: Array<{ id: string; type: string }> }>('GET', '/api/p/providers');
@@ -299,10 +299,12 @@ test("a diff's hunk review: each hunk's chip in a row of its own above it, cover
     await newTerminalTab(app);
     await cdInTerminal(app, term, await terminalOfPane(term, 1), workRepo);
     const panel = await showPanel(app, 'Source Control');
-    await panel.getByRole('tree', { name: 'Changes' }).locator('[role="treeitem"][title="NOTES.md"]').click();
+    await panel.getByRole('tree', { name: 'Changes' }).locator('[role="treeitem"][data-path="NOTES.md"]').click();
     const diff = app.locator('.git-diff').filter({ has: app.locator('.git-diff-host:not([hidden])') });
+    // Its pane: the header (one row) has the diff's count and its controls.
+    const header = app.locator('.pane').filter({ has: diff }).locator('.pane-header');
     // The editor's own diff is computed (the chips come from the models' texts first).
-    await expect(diff.getByText('2 changes', { exact: true })).toBeVisible();
+    await expect(header.getByText('2 changes', { exact: true })).toBeVisible();
     // Room for the two sides: Monaco shows a narrow diff inline.
     await app.getByRole('navigation', { name: 'Panels' }).getByRole('button', { name: 'Source Control', exact: true }).click();
     await expect(panel).toBeHidden();
@@ -353,8 +355,8 @@ test("a diff's hunk review: each hunk's chip in a row of its own above it, cover
 
     // The inline view: the chips stay clear of the code and of the deleted
     // lines, which Monaco shows in zones of its own.
-    await diff.getByRole('button', { name: 'Inline View' }).click();
-    await expect(diff.getByRole('button', { name: 'Side by Side View' })).toBeVisible();
+    await header.getByRole('button', { name: 'Inline View' }).click();
+    await expect(header.getByRole('button', { name: 'Side by Side View' })).toBeVisible();
     await expect(diff.locator('.editor.modified .view-lines.line-delete')).toHaveCount(2);
     await expect(chips).toHaveCount(2);
     await expect.poll(covered).toEqual([]);

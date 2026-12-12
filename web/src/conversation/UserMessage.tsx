@@ -7,6 +7,8 @@ import { useConversationAiHooks } from './aiHooks';
 import { blocksText, type ContentBlock, type MessageItem } from './model';
 import { Blocks, errorText, isShortened, Shortened, TimelineActionsContext, type ItemContext } from './parts';
 import { CopyButton } from '../ui/CopyButton';
+import { Tooltip } from '../ui/Tooltip';
+import { Truncate } from '../ui/Truncate';
 import { useItemOpen } from './view/openItems';
 
 /** A user's prompt longer than this (characters or lines) shows its start
@@ -198,7 +200,7 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
           </div>
           <div className="conv-edit-actions">
             <button ref={confirmBtnRef} type="button" className="sm" onClick={cancelPanel}>
-              {t('conversation.rewind.dismiss')}
+              <Truncate text={t('conversation.rewind.dismiss')} />
             </button>
           </div>
         </div>
@@ -225,10 +227,10 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
           <div className="conv-edit-actions">
             <button ref={confirmBtnRef} type="button" className="primary sm" disabled={forking} onClick={executeFork}>
               <GitFork aria-hidden />
-              {t('conversation.fork.lossyConfirm')}
+              <Truncate text={t('conversation.fork.lossyConfirm')} />
             </button>
             <button type="button" className="sm" disabled={forking} onClick={cancelPanel}>
-              {t('conversation.rewind.cancel')}
+              <Truncate text={t('conversation.rewind.cancel')} />
             </button>
           </div>
         </div>
@@ -267,14 +269,14 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
           <div className="conv-edit-actions">
             <button ref={confirmBtnRef} type="button" className="primary sm" disabled={saving} onClick={() => submitRewindOnly(text)}>
               <RotateCcw aria-hidden />
-              {t('conversation.rewind.confirm')}
+              <Truncate text={t('conversation.rewind.confirm')} />
             </button>
             <button type="button" className="sm" disabled={saving} onClick={startEdit}>
               <Pencil aria-hidden />
-              {t('conversation.rewind.edit')}
+              <Truncate text={t('conversation.rewind.edit')} />
             </button>
             <button type="button" className="sm" disabled={saving} onClick={cancelPanel}>
-              {t('conversation.rewind.cancel')}
+              <Truncate text={t('conversation.rewind.cancel')} />
             </button>
           </div>
         </div>
@@ -309,13 +311,13 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
           <div className="conv-edit-actions">
             <button type="button" className="primary sm" disabled={saving || (!draft.trim() && !nonTextBlocks.length)} onClick={submitEdit}>
               <RotateCcw aria-hidden />
-              {t('conversation.rewind.submit')}
+              <Truncate text={t('conversation.rewind.submit')} />
             </button>
             <button type="button" className="sm" disabled={saving} onClick={() => submitRewindOnly(draft)}>
-              {t('conversation.rewind.only')}
+              <Truncate text={t('conversation.rewind.only')} />
             </button>
             <button type="button" className="sm" disabled={saving} onClick={cancelPanel}>
-              {t('conversation.rewind.cancel')}
+              <Truncate text={t('conversation.rewind.cancel')} />
             </button>
           </div>
         </div>
@@ -326,73 +328,79 @@ export function UserMessage({ item, ctx }: { item: MessageItem; ctx: ItemContext
               {text.trim() && <CopyButton text={text} label={t('conversation.copyMessage')} className="conv-user-action" />}
               {text.trim() &&
                 messageActions.map((act) => (
-                  <button
-                    key={act.id}
-                    type="button"
-                    className="conv-user-action"
-                    data-act={`ai:${act.id}`}
-                    aria-label={act.label()}
-                    title={act.label()}
-                    onClick={(e) => act.onSelect({ text, role: 'user', itemId: item.id }, e.currentTarget)}
-                  >
-                    <Languages aria-hidden />
-                  </button>
+                  <Tooltip key={act.id} content={act.label()}>
+                    <button
+                      type="button"
+                      className="conv-user-action"
+                      data-act={`ai:${act.id}`}
+                      aria-label={act.label()}
+                      onClick={(e) => act.onSelect({ text, role: 'user', itemId: item.id }, e.currentTarget)}
+                    >
+                      <Languages aria-hidden />
+                    </button>
+                  </Tooltip>
                 ))}
               {canRewind && (
-                <button
-                  type="button"
-                  className="conv-user-action"
-                  data-act="rewind"
-                  aria-label={t('conversation.user.rewind')}
-                  title={t('conversation.user.rewindHint')}
-                  onClick={startRewind}
-                >
-                  <RotateCcw aria-hidden />
-                </button>
+                <Tooltip content={t('conversation.user.rewindHint')}>
+                  <button
+                    type="button"
+                    className="conv-user-action"
+                    data-act="rewind"
+                    aria-label={t('conversation.user.rewind')}
+                    onClick={startRewind}
+                  >
+                    <RotateCcw aria-hidden />
+                  </button>
+                </Tooltip>
               )}
               {showUnsupportedRewind && (
-                <button
-                  type="button"
-                  className="conv-user-action is-unsupported"
-                  aria-disabled="true"
-                  aria-label={t('conversation.user.rewindUnsupported', { agent: ctx.agent })}
-                  title={t('conversation.user.rewindUnsupportedHint', { agent: ctx.agent })}
-                  onClick={() => setPanel('rewind-unsupported')}
-                >
-                  <RotateCcw aria-hidden />
-                </button>
+                <Tooltip content={t('conversation.user.rewindUnsupportedHint', { agent: ctx.agent })}>
+                  <button
+                    type="button"
+                    className="conv-user-action is-unsupported"
+                    aria-disabled="true"
+                    aria-label={t('conversation.user.rewindUnsupported', { agent: ctx.agent })}
+                    onClick={() => setPanel('rewind-unsupported')}
+                  >
+                    <RotateCcw aria-hidden />
+                  </button>
+                </Tooltip>
               )}
               {canRewind && (
-                <button
-                  type="button"
-                  className="conv-user-action"
-                  data-act="edit"
-                  aria-label={t('conversation.user.editRewind')}
-                  title={t('conversation.user.editRewindHint')}
-                  onClick={startEdit}
-                >
-                  <Pencil aria-hidden />
-                </button>
+                <Tooltip content={t('conversation.user.editRewindHint')}>
+                  <button
+                    type="button"
+                    className="conv-user-action"
+                    data-act="edit"
+                    aria-label={t('conversation.user.editRewind')}
+                    onClick={startEdit}
+                  >
+                    <Pencil aria-hidden />
+                  </button>
+                </Tooltip>
               )}
               {canFork && (
-                <button
-                  type="button"
-                  className="conv-user-action"
-                  data-act="fork"
-                  data-lossy={!losslessFork || undefined}
-                  aria-label={t('conversation.user.forkHere')}
-                  title={
+                <Tooltip
+                  content={
                     losslessFork ? t('conversation.user.forkHereHint') : t('conversation.user.forkHereLossyHint', { agent: ctx.agent })
                   }
-                  disabled={forking}
-                  onClick={onForkClick}
                 >
-                  <GitFork aria-hidden />
-                </button>
+                  <button
+                    type="button"
+                    className="conv-user-action"
+                    data-act="fork"
+                    data-lossy={!losslessFork || undefined}
+                    aria-label={t('conversation.user.forkHere')}
+                    disabled={forking}
+                    onClick={onForkClick}
+                  >
+                    <GitFork aria-hidden />
+                  </button>
+                </Tooltip>
               )}
             </div>
           )}
-          <div className="conv-bubble" title={when(item.at)}>
+          <div className="conv-bubble" data-tip={when(item.at)}>
             <span className="conv-sr">{t('conversation.you')}: </span>
             {text && (
               <div className={long && !open ? 'conv-user-text clamped' : 'conv-user-text'}>

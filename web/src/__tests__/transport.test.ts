@@ -55,7 +55,7 @@ function desktop(behave: Behavior) {
       opened.push({ path, protocols, hub: port1 });
       void serveChannel(port(port1), { url: ORIGIN + path, headers: [] }, behave);
       // The port comes later, as a message to the window.
-      setTimeout(() => win.dispatchEvent(new MessageEvent('message', { data: { [CHANNEL_PORT]: id }, origin: ORIGIN, ports: [port2] })), 1);
+      setTimeout(() => win.dispatchEvent(new MessageEvent('message', { data: { [CHANNEL_PORT]: id }, origin: ORIGIN, ports: [port2] })), 0);
       return id;
     },
   });

@@ -23,14 +23,11 @@ import { MobileActionUncertainError, type MobileOpsClient } from '../ops/index.t
 import { useMobileStore } from '../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore, generateMobileDeviceKeyBundle } from '../storage/index.ts';
 import { attachHistoryLines } from '../terminal/fit.ts';
-import { extended } from './extended.ts';
 import { createFakeLink } from './fakeLink.ts';
 import { hubRig, type Cleanups } from './hubRig.ts';
-import { button, openRow, row, shownPage, startAt } from './screens.ts';
+import { button, elapse, openRow, row, shownPage, startAt, until, useFakeClock } from './screens.ts';
 import { stage } from './vtStage.ts';
 import { teardown } from './teardown.ts';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let mountedRoot: Root | null = null;
 let container: HTMLDivElement | null = null;
@@ -51,16 +48,6 @@ afterEach(() =>
     () => teardown(...cleanups.splice(0).reverse()),
   ),
 );
-
-async function until(check: () => boolean, timeoutMs = 5000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error('timed out waiting for condition');
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 10));
-    });
-  }
-}
 
 async function setTextAreaValue(el: HTMLTextAreaElement, value: string): Promise<void> {
   const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
@@ -327,6 +314,7 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
   });
 
   it('lists workspaces -> drills into chat & terminal agents -> interacts & raises live notifications on done/blocked', async () => {
+    useFakeClock();
     cleanups.push(stage());
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     startAt();
@@ -562,6 +550,7 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
       await Promise.resolve();
     });
     // Drawn once the first paint settled, by the terminal's emulator.
+    await elapse(700);
     await until(() => paneHandle('local', 't1')?.screenText().includes('Approve edit? [y/n]') === true);
     expect(fake.sent.some((s) => s.op === 'terminal.resize')).toBe(false);
 
@@ -583,9 +572,8 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
     expect(opsClient!.getUncertainActions().some((u) => u.targetId === 'q_1')).toBe(true);
   });
 
-  // Waits over a second of real time for the initial sync to settle before
-  // the live alerts arm: extended.
-  extended('raises a live notification banner and Inbox badge when a chat or terminal agent transitions to blocked or done', async () => {
+  it('raises a live notification banner and Inbox badge when a chat or terminal agent transitions to blocked or done', async () => {
+    useFakeClock();
     const store = new MobileNamespaceStore(new MemoryIndexedDbDriver());
     useMobileStore.getState().resetNamespaceData();
     startAt();
@@ -643,8 +631,8 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
       for (const req of fake.sent) {
         if (req.op === 'terminal.layout') req.resolve({ version: 0, value: null });
       }
-      await new Promise((r) => setTimeout(r, 1100));
     });
+    await elapse(1_100);
 
     // Terminal agent transitions from working -> blocked (needs decision)!
     await act(async () => {
@@ -668,5 +656,6 @@ describe('Mobile PWA End-to-End Flows (Auto-Connect, Workspaces, Notifications, 
     });
     expect(shownPage()).toBe('terminal');
     expect(useMobileStore.getState().selectedTerminalId).toBe('t9');
+    await until(() => container!.querySelector('.ui-loading') === null);
   });
 });

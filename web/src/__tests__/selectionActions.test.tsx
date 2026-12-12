@@ -78,6 +78,31 @@ describe('the registry', () => {
     expect(selectionMenuItems('hello', at)).toEqual([]);
   });
 
+  it('opens an action’s choices beside its item, and tells a terminal’s machine and pane', () => {
+    const seen: unknown[] = [];
+    const off = registerSelectionAction({
+      id: 'hand',
+      label: 'ai.menu.explain',
+      run: () => {},
+      submenu: (text, at) => {
+        seen.push({ text, m: at.m, pane: at.pane });
+        return [{ label: 'An agent', run: () => {} }];
+      },
+    });
+    try {
+      const entries = surfaceMenu({
+        ctx: { m: 'a', pane: 't1', cwd: '/' },
+        copy: () => {},
+        selection: { text: 'boom', anchor: pointAnchor(0, 0) },
+      });
+      const item = entries.filter(isItem).find((e) => e.label === t('ai.menu.explain'))!;
+      expect(item.submenu).toEqual([{ label: 'An agent', run: expect.any(Function) }]);
+      expect(seen).toEqual([{ text: 'boom', m: 'a', pane: 't1' }]);
+    } finally {
+      off();
+    }
+  });
+
   it('places a result at a point, or by a range while its text is there', () => {
     expect(pointAnchor(10, 20).rect()).toEqual({ left: 10, top: 20, right: 10, bottom: 20 });
     const p = document.createElement('p');
@@ -214,6 +239,14 @@ describe('a chat transcript’s menu', () => {
     act(() => void el.dispatchEvent(ev));
     return ev;
   };
+  const until = async (cond: () => boolean) => {
+    for (let i = 0; i < 60 && !cond(); i++) {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    }
+    expect(cond()).toBe(true);
+  };
 
   it('offers message copy actions even with an empty selection, plus selection, code block and file link actions', async () => {
     const writeText = vi.fn(async () => {});
@@ -226,7 +259,7 @@ describe('a chat transcript’s menu', () => {
       await act(async () =>
         root.render(createElement(Conversation, { source, kind: 'claude', base: { m: 'box', dir: '/proj' }, onOpenFile })),
       );
-      await vi.waitFor(() => expect(host.querySelector('.conv-scroll .md-code')).not.toBeNull(), { timeout: 5000 });
+      await until(() => host.querySelector('.conv-scroll .md-code') !== null);
       const scroll = host.querySelector('.conv-scroll')!;
       const p = scroll.querySelector('.conv-agent p')!;
 
@@ -261,7 +294,7 @@ describe('a chat transcript’s menu', () => {
       const fileItems = useMenu.getState().menu!.entries;
       expect(labels(fileItems)).toEqual([
         t('conversation.menu.openFile'),
-        t('conversation.menu.openInCode'),
+        t('code.openInCode'),
         t('conversation.menu.copyPath'),
         t('conversation.menu.copyRelativePath'),
         t('conversation.menu.quote'),
@@ -306,7 +339,7 @@ describe('a chat transcript’s menu', () => {
       other.remove();
     } finally {
       off();
-      definePlugins([]);
+      await act(async () => definePlugins([]));
       vi.unstubAllGlobals();
     }
   });
@@ -347,7 +380,7 @@ describe('a chat transcript’s menu', () => {
       await act(async () =>
         root.render(createElement(Conversation, { source: src, kind: 'claude', base: { m: 'box', dir: '/proj' }, onFork })),
       );
-      await vi.waitFor(() => expect(host.querySelector('.conv-agent a[href^="https://"]')).not.toBeNull(), { timeout: 5000 });
+      await until(() => host.querySelector('.conv-agent a[href^="https://"]') !== null);
       const pick = (label: string) =>
         useMenu
           .getState()
@@ -364,8 +397,7 @@ describe('a chat transcript’s menu', () => {
       expect(writeText).toHaveBeenLastCalledWith('https://example.com/report');
 
       // Quote in Reply puts the message, quoted, into the composer.
-      pick(t('conversation.menu.quote')).run!();
-      await act(async () => {});
+      await act(async () => pick(t('conversation.menu.quote')).run!());
       expect(host.querySelector<HTMLTextAreaElement>('textarea')!.value).toBe(
         '> All green, see [the report](https://example.com/report).\n\n',
       );

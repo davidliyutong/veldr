@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, jest, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, chmodSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -31,6 +31,8 @@ interface FakeHelperRig {
   readonly receivedFrames: RtcStdioFrame[];
   readonly receivedCmds: Array<{ sid: number; cmd: RtcCommand }>;
   readonly receivedData: Array<{ sid: number; lane: number; payload: Uint8Array }>;
+  onCmd(fn: (sid: number, cmd: RtcCommand) => void): void;
+  onData(fn: (entry: { sid: number; lane: number; payload: Uint8Array }) => void): void;
   emitEvent(sid: number, ev: RtcEvent): void;
   emitData(sid: number, lane: number, payload: Uint8Array): void;
   emitPause(sid: number, lane: number, buffered: number): void;
@@ -50,6 +52,8 @@ function createFakeHelper(opts: { autoRespond?: boolean; maxMessage?: number; hi
   const receivedFrames: RtcStdioFrame[] = [];
   const receivedCmds: Array<{ sid: number; cmd: RtcCommand }> = [];
   const receivedData: Array<{ sid: number; lane: number; payload: Uint8Array }> = [];
+  const cmdListeners: Array<(sid: number, cmd: RtcCommand) => void> = [];
+  const dataListeners: Array<(entry: { sid: number; lane: number; payload: Uint8Array }) => void> = [];
   const killSignals: Array<NodeJS.Signals | number | undefined> = [];
   const exitListeners: Array<(code: number | null, signal: NodeJS.Signals | null) => void> = [];
   let exited = false;
@@ -85,12 +89,15 @@ function createFakeHelper(opts: { autoRespond?: boolean; maxMessage?: number; hi
     decoder.push(chunk, (frame) => {
       receivedFrames.push(frame);
       if (frame.type === RtcFrameType.Data) {
-        receivedData.push({ sid: frame.sid, lane: frame.lane, payload: Buffer.from(frame.body) });
+        const entry = { sid: frame.sid, lane: frame.lane, payload: Buffer.from(frame.body) };
+        receivedData.push(entry);
+        for (const fn of dataListeners) fn(entry);
         return;
       }
       if (frame.type !== RtcFrameType.Cmd) return;
       const cmd = JSON.parse(Buffer.from(frame.body).toString('utf8')) as RtcCommand;
       receivedCmds.push({ sid: frame.sid, cmd });
+      for (const fn of cmdListeners) fn(frame.sid, cmd);
       if (!autoRespond) return;
 
       switch (cmd.op) {
@@ -171,6 +178,8 @@ function createFakeHelper(opts: { autoRespond?: boolean; maxMessage?: number; hi
     receivedFrames,
     receivedCmds,
     receivedData,
+    onCmd: (fn) => void cmdListeners.push(fn),
+    onData: (fn) => void dataListeners.push(fn),
     emitEvent,
     emitData,
     emitPause,
@@ -254,6 +263,12 @@ describe('rtcProto binary stdio framing', () => {
   });
 });
 
+const flush = () => new Promise<void>((r) => setTimeout(r, 0));
+
+afterEach(() => {
+  jest.useRealTimers();
+});
+
 describe('RtcHelperManager & RtcTransport', () => {
   test('spawns helper lazily only when remote capability is enabled', async () => {
     let spawnCount = 0;
@@ -326,7 +341,7 @@ describe('RtcHelperManager & RtcTransport', () => {
     rig.emitData(t.sid, RtcLaneId.Events, Buffer.from('evt-1'));
     rig.emitData(t.sid, RtcLaneId.Bulk, Buffer.from('bulk-1'));
     rig.emitData(t.sid, RtcLaneId.Media, Buffer.from('frame-1'));
-    await new Promise((r) => setTimeout(r, 10));
+    await flush();
 
     const got: Record<string, string[]> = { control: [], events: [], bulk: [], media: [] };
     t.lanes.control.onMessage((m) => got.control!.push(Buffer.from(m).toString('utf8')));
@@ -345,11 +360,15 @@ describe('RtcHelperManager & RtcTransport', () => {
     expect(() => t.lanes.bulk.send(new Uint8Array(131073))).toThrow(RtcTransportError);
 
     // Sending valid payloads on all 4 lanes writes matching DATA frames to helper stdin.
+    const fourReceived = Promise.withResolvers<void>();
+    rig.onData(() => {
+      if (rig.receivedData.length >= 4) fourReceived.resolve();
+    });
     expect(t.lanes.control.send(Buffer.from('c'))).toBe(true);
     expect(t.lanes.events.send(Buffer.from('e'))).toBe(true);
     expect(t.lanes.bulk.send(Buffer.from('b'))).toBe(true);
     expect(t.media!.send(Buffer.from('m'))).toBe(true);
-    await new Promise((r) => setTimeout(r, 10));
+    if (rig.receivedData.length < 4) await fourReceived.promise;
     expect(rig.receivedData.map((d) => [d.lane, Buffer.from(d.payload).toString('utf8')])).toEqual([
       [RtcLaneId.Control, 'c'],
       [RtcLaneId.Events, 'e'],
@@ -377,12 +396,16 @@ describe('RtcHelperManager & RtcTransport', () => {
 
     let bulkDrains = 0;
     let controlDrains = 0;
-    t.lanes.bulk.onDrain(() => bulkDrains++);
+    const bulkDrained = Promise.withResolvers<void>();
+    t.lanes.bulk.onDrain(() => {
+      bulkDrains++;
+      bulkDrained.resolve();
+    });
     t.lanes.control.onDrain(() => controlDrains++);
 
     // Helper signals backpressure on bulk lane only.
     rig.emitPause(t.sid, RtcLaneId.Bulk, 1048576);
-    await new Promise((r) => setTimeout(r, 10));
+    await flush();
 
     expect(t.lanes.bulk.send(Buffer.from('chunk-1'))).toBe(false);
     // Sibling control lane remains completely unblocked!
@@ -390,7 +413,7 @@ describe('RtcHelperManager & RtcTransport', () => {
 
     // Helper signals bulk lane drained below low-water mark.
     rig.emitDrain(t.sid, RtcLaneId.Bulk, 4096);
-    await new Promise((r) => setTimeout(r, 10));
+    await bulkDrained.promise;
 
     expect(bulkDrains).toBe(1);
     expect(controlDrains).toBe(0);
@@ -415,12 +438,16 @@ describe('RtcHelperManager & RtcTransport', () => {
     await t.waitForOpen(2000);
 
     let drains = 0;
-    t.lanes.bulk.onDrain(() => drains++);
+    const drained = Promise.withResolvers<void>();
+    t.lanes.bulk.onDrain(() => {
+      drains++;
+      drained.resolve();
+    });
 
     // Pause reading from fake stdin so writes fill the 64-byte stream buffer and return false.
     rig.stdin.pause();
     rig.emitPause(t.sid, RtcLaneId.Bulk, 256 * 1024);
-    await new Promise((r) => setTimeout(r, 10));
+    await flush();
 
     let returnedFalse = false;
     for (let i = 0; i < 8; i++) {
@@ -432,12 +459,13 @@ describe('RtcHelperManager & RtcTransport', () => {
 
     // Helper sends DRAIN while stdin pipe is STILL paused -> lane must NOT drain yet.
     rig.emitDrain(t.sid, RtcLaneId.Bulk, 0);
-    await new Promise((r) => setTimeout(r, 10));
+    await flush();
+    await flush();
     expect(drains).toBe(0);
 
     // Resuming stdin drains the pipe -> now onDrain fires cleanly.
     rig.stdin.resume();
-    await new Promise((r) => setTimeout(r, 20));
+    await drained.promise;
     expect(drains).toBe(1);
 
     await manager.shutdown();
@@ -459,24 +487,34 @@ describe('RtcHelperManager & RtcTransport', () => {
     t.onClose(() => closeCalls++);
 
     const restartEvents: RtcIceRestartEvent[] = [];
-    t.onIceRestart((ev) => restartEvents.push(ev));
+    const restartCompleted = Promise.withResolvers<void>();
+    t.onIceRestart((ev) => {
+      restartEvents.push(ev);
+      if (ev.phase === 'completed') restartCompleted.resolve();
+    });
 
     const received: string[] = [];
-    t.lanes.control.onMessage((m) => received.push(Buffer.from(m).toString('utf8')));
+    const gotBefore = Promise.withResolvers<void>();
+    const gotAfter = Promise.withResolvers<void>();
+    t.lanes.control.onMessage((m) => {
+      received.push(Buffer.from(m).toString('utf8'));
+      if (received.length === 1) gotBefore.resolve();
+      if (received.length === 2) gotAfter.resolve();
+    });
 
     await t.createOffer();
     await t.setRemoteDescription({ type: 'answer', sdp: 'v=0\r\n' });
     await t.waitForOpen(2000);
 
     rig.emitData(t.sid, RtcLaneId.Control, Buffer.from('before'));
-    await new Promise((r) => setTimeout(r, 10));
+    await gotBefore.promise;
 
     // Trigger ICE restart; answer completes restart without closing Transport.
     const restartOffer = await t.iceRestart();
     expect(restartOffer.type).toBe('offer');
     expect(restartOffer.iceRestart).toBe(true);
     await t.setRemoteDescription({ type: 'answer', sdp: 'v=0\r\n' });
-    await new Promise((r) => setTimeout(r, 10));
+    await restartCompleted.promise;
 
     expect(closeCalls).toBe(0);
     expect(t.iceRestartCount).toBe(1);
@@ -484,7 +522,7 @@ describe('RtcHelperManager & RtcTransport', () => {
 
     // Existing onMessage handler continues receiving seamlessly post-restart.
     rig.emitData(t.sid, RtcLaneId.Control, Buffer.from('after'));
-    await new Promise((r) => setTimeout(r, 10));
+    await gotAfter.promise;
     expect(received).toEqual(['before', 'after']);
 
     await manager.shutdown();
@@ -511,10 +549,19 @@ describe('RtcHelperManager & RtcTransport', () => {
 
     // Unexpected helper exit closes all active sessions and allows lazy respawn.
     const reasons: string[] = [];
-    s1.onClose((r) => reasons.push(r));
-    s2.onClose((r) => reasons.push(r));
+    const s1Closed = Promise.withResolvers<void>();
+    const s2Closed = Promise.withResolvers<void>();
+    s1.onClose((r) => {
+      reasons.push(r);
+      s1Closed.resolve();
+    });
+    s2.onClose((r) => {
+      reasons.push(r);
+      s2Closed.resolve();
+    });
     rigs[0]!.crash(137, null);
-    await new Promise((r) => setTimeout(r, 15));
+    await Promise.all([s1Closed.promise, s2Closed.promise]);
+    await flush();
 
     expect(reasons).toEqual(['helper_exited:137', 'helper_exited:137']);
     expect(manager.isRunning).toBe(false);
@@ -524,26 +571,33 @@ describe('RtcHelperManager & RtcTransport', () => {
     const s3 = await manager.openSession({ role: 'offerer' });
     expect(rigs.length).toBe(2);
     expect(manager.isRunning).toBe(true);
+    jest.useFakeTimers();
     s3.close('done');
     expect(manager.activeSessionCount).toBe(0);
 
-    await new Promise((r) => setTimeout(r, 100));
+    jest.advanceTimersByTime(50);
+    jest.useRealTimers();
+    await flush();
     expect(manager.isRunning).toBe(false);
   });
 
   test('rejects open event with negotiated maxMessage below 64 KiB', async () => {
     let rig!: FakeHelperRig;
+    const initSent = Promise.withResolvers<void>();
     const manager = new RtcHelperManager({
       enabled: true,
       idleTimeoutMs: 0,
       spawnProcess: () => {
         rig = createFakeHelper({ autoRespond: false });
+        rig.onCmd((_sid, cmd) => {
+          if (cmd.op === 'init') initSent.resolve();
+        });
         return rig.proc;
       },
     });
 
     const openP = manager.openSession({ role: 'offerer' });
-    await new Promise((r) => setTimeout(r, 10));
+    await initSent.promise;
     rig.emitEvent(1, { op: 'ack', opRef: 'init' });
     const t = await openP;
 

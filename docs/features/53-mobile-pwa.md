@@ -14,7 +14,7 @@ The Mobile PWA (`mobile/`) is a phone's client of a hub: a home list of what nee
 
 ### Screens
 
-Two levels and a menu (`mobile/src/App.tsx`): the home list, a session's page (a chat or a terminal) over it, and layers over either. Rejected: a bottom tab bar (four places a thumb moves between, each with its own list of the same agents, always on screen). Non-goals: sizing a terminal to the phone unasked; files, VS Code, GUI windows, port forwarding and the vault (outside the device class); a chat's images, `@` files, rewinding, forking, renaming and folder trust; lock-screen notifications for a hub paired directly.
+Two levels and a menu (`mobile/src/App.tsx`): the home list, a session's page (a chat or a terminal) over it, and layers over either. Rejected: a bottom tab bar (four places a thumb moves between, each with its own list of the same agents, always on screen). Non-goals: sizing a terminal to the phone unasked; files, VS Code, GUI windows, port forwarding and the vault (outside the device class); a chat's images, `@` mentions, rewinding, forking, renaming and folder trust; lock-screen notifications for a hub paired directly.
 
 ### Navigation
 
@@ -24,7 +24,8 @@ Where the user is is a stack (`mobile/src/app/nav.ts`), and every place entered 
 
 - **What needs the user first**, then what is open in the panes of each workspace, as in the desktop app. Listing every chat was rejected: a hub keeps every chat it ever ran; the others are the menu's Chats not open.
 - **Approve is held** (`HoldButton`): it cannot be taken back, and a tap in passing must not grant it; a click that cannot be held (a screen reader's) asks in a dialog, and both wait for the hub's answer so nothing is sent twice.
-- **A row's long press is always its sheet** of actions (or its check mark while its list selects); holds to confirm go on buttons, never rows. A phone has no hover to tell its gestures, so a quiet line says them (the rows' hold, the terminal's drag, hold and pinch) until the gesture is used once or the line is dismissed; tooltips were rejected, as nothing shows them on touch.
+- **A row's long press is always its sheet** of actions, the kit's touch menu ([52](52-ui-components.md#menus-come-from-commands)), or its check mark while its list selects; holds to confirm go on buttons, never rows. A long press that starts on one of the row's own controls is the control's (Approve's hold, an icon button's name), never also the row's: holding Approve would otherwise open the sheet over it halfway through the hold.
+- **Gestures are told until used.** A phone has no hover to tell its gestures, so a quiet line says them (the rows' hold, the terminal's drag, hold and pinch) until the gesture is used once or the line is dismissed. Tooltips were rejected: a hint shows on a long press, so it cannot be what tells of one.
 - **No chat is deleted from the phone**, one or several: it cannot be undone and a tap in passing is easy; archiving, with its Undo, puts a chat away.
 - **Muted sessions are read as the hub reads them** for notifications (`model/workspaces.ts` uses the hub's `backend/shared/push/layout.ts`): never among what needs the user, and no banner or local notification while the app is open.
 - A row's time is never after the phone's now: a hub's or a machine's clock ahead of the phone's says "just now".
@@ -32,7 +33,7 @@ Where the user is is a stack (`mobile/src/app/nav.ts`), and every place entered 
 ### The menu
 
 - **A hub's name** (`model/hubName.ts`) is the one the user gave it on this phone, else the hub's own, else, for a hub of an earlier release that tells none, its host's name as its machines list tells it (kept apart from the hub's own, which replaces it once told), else "Hub" and the short fingerprint of its pinned key; never its id or its key. Every list of hubs shows the short fingerprint, which tells two hubs of the same name apart and is the start of the one the hub's own screen shows. The hub tells its name on every connection (`hub_name` of `GET /api/backend/config`): putting it in hublink's hello reply was rejected, since a released version's hello codecs are frozen and the reply is sent before the hub knows the device is paired. A Cloud pairing stored with the hub's id as its name is shown as unnamed until the hub tells its name; nothing stored is migrated.
-- **Appearance is the phone's own**, kept on the phone: the desktop's appearance settings belong to its own host (`owner: 'ui'`), which no operation of the phone's set reads. The language is kept in IndexedDB too, where the Service Worker, which cannot read the page's `localStorage`, finds it to word notifications.
+- **Appearance is the phone's own**, kept on the phone: the desktop's appearance settings belong to its own host (`owner: 'ui'`), which no operation of the phone's set reads. Contrast and reduced motion follow the system's settings. The language is kept in IndexedDB too, where the Service Worker, which cannot read the page's `localStorage`, finds it to word notifications.
 
 ### Selecting rows
 
@@ -46,9 +47,12 @@ The rows of the home list's workspaces, of Chats not open and of the actions of 
 
 The app defines no color of its own: it draws with the web UI's tokens, controls and kit, as the desktop app draws them. Colors of the phone's own (the logo's, a card per row) were rejected: the phone would look like another product.
 
-- Layers are told apart by the tokens' neutral greys alone: no shadow, gradient or backdrop filter. One accent, for focus, the picked option, a screen's main button and an agent waiting for the user. Color is state: a row's state is its dot, through the kit's `Status` (`mobile/src/model/status.ts`).
-- The root font size is the touch root (`--ds-touch-root`, 16 px), so every token grows with it and fields keep a size iOS does not zoom into; rows, bars, controls and keys take the touch sizes. The desktop's 13 px root was rejected: its 24 px rows are a pointer's.
-- Hover styles apply only under `@media (hover: hover)`, and what the desktop reveals under the pointer is always shown on a touch screen (`@media (hover: none)`).
+- Layers are told apart by the tokens' neutral greys alone: no shadow, gradient or backdrop filter. One accent, used as on the desktop ([24](24-design-tokens.md#color-themes-change-only-the-accent)); color is state: a row's state is its dot, through the kit's `Status`.
+- **A finger's sizes.** The root font size is the touch root whatever the pointer, so every size of the kit grows with it and fields keep a size iOS does not zoom into; rows, bars, controls and keys take the touch sizes ([24](24-design-tokens.md#sizes-for-a-pointer-and-for-a-finger)). The desktop's 13 px root was rejected: its 24 px rows are a pointer's.
+- **Icon buttons by their place.** The kit's icon buttons take a finger's size from the place they are in, as on the desktop they take one of their two sizes: in a bar (a page's, a dialog's head) a bar high and wide, elsewhere (a row, a group's head, a notice) a touch control. The kit's own sizes, grown with the touch root, were rejected: a row's "⋯" would be 25 px beside Approve's 36.
+- **What a pointer finds by hovering, a finger finds by holding.** Hover styles apply only under `@media (hover: hover)`, and what the desktop reveals under the pointer is always shown (`@media (hover: none)`). A control's hint shows on a long press, which names an icon button without pressing it.
+- **What cannot act says why**, as on the desktop ([52](52-ui-components.md#hints-and-why-a-control-cannot-act)): it stays focusable, its reason in its hint or under its sheet's item. While the phone is not connected to its Hub, everything that would ask the Hub (Refresh, Fit to phone, a sheet's actions) says so.
+- The Cloud Portal in a narrow window is arranged as this app is (a home list entered a level at a time, rows of two lines, sheets), its sizes following the pointer ([24](24-design-tokens.md#sizes-for-a-pointer-and-for-a-finger)); a wide window keeps the desktop's ([52](52-ui-components.md#the-cloud-portal)).
 
 ### The whole screen and the keyboard
 
@@ -88,7 +92,7 @@ The phone reads of its hub only what it shows (`mobile/src/app/useHubSync.ts`).
 - **Connecting reads the chats' states, the machines and each ready machine's layout**, not a machine's chat or terminal list. Chats not open are read when that page is entered.
 - **Reading starts nothing**: every read of a machine's terminals is a passive `sub` ([22](22-terminal-protocol.md)), so the hub connects only to a terminal core that runs. A machine without one shows as having no open session until the hub tells it connected to one; only attaching a terminal from its page brings a core up, as the desktop does for the machines it shows. The chats' reads start no chat host either.
 - **A chat's page attaches with the latest stored events** and pages back on demand; the events of the last chats left are kept, bounded, so coming back attaches after them. A command on a chat no page shows (the home list's quick answer) attaches after every stored event (`AFTER_ALL`), replaying none.
-- **The web UI's modules are shared, not copied**: the conversation view, the terminal, the terminal preview, Markdown and the kit (`web/src`, with one React and one copy of each store, `resolve.dedupe`). What they keep by a machine's ids (the preview's form, drafts, reading positions, kept chat events) is kept in the scope of the hub shown (`web/src/lib/clientScope.ts`), since two hubs may have machines, chats and terminals of the same ids, and is forgotten with the hub; the desktop sets no scope. Markdown's renderer loads with a chat page's chunk, so text is rendered from the first paint rather than shown raw over a slow link.
+- **The web UI's modules are shared, not copied**: the conversation view and its transport-agnostic chat client (`web/src/conversation/{chatProtocol,chatSourceCore}.ts`), the terminal, the terminal preview, Markdown and the kit (`web/src`, with one React and one copy of each store, `resolve.dedupe`); the phone never imports `web/src/plugins/`, `web/src/host/`, or desktop transports (`lib/transport`, `lib/portSocket`), enforced by `scripts/check.sh`. What they keep by a machine's ids (the preview's form, drafts, reading positions, kept chat events) is kept in the scope of the hub shown (`web/src/lib/clientScope.ts`), since two hubs may have machines, chats and terminals of the same ids, and is forgotten with the hub; the desktop sets no scope. Markdown's renderer loads with a chat page's chunk, so text is rendered from the first paint rather than shown raw over a slow link.
 
 ### Notifications
 
@@ -119,7 +123,7 @@ hublink connects clients and hubs across releases (AGENTS.md rule 7), so the pho
 - Nothing whose outcome is unknown (an approval, a message, terminal input, a session's choice) is sent again by itself: it is kept with the actions of unknown outcome and sent again only when the user confirms ([46](46-remote-mode.md#the-mobile-pwa)).
 - The phone's reads start no terminal core and no chat host; only attaching a terminal or a chat as an operator does.
 - The phone never sizes a terminal unless the user asks.
-- The app's stylesheets define no color, shadow or backdrop filter of their own (`backend/scripts/css-tokens.ts --check`) and style hover only under `@media (hover: hover)` (`mobile/src/__tests__/stylesheets.test.ts`).
+- The app's stylesheets, and the web UI's it loads, style hover only under `@media (hover: hover)`, and the kit's icon buttons take their size from their place (`mobile/src/__tests__/stylesheets.test.ts`); the app's own define no color, shadow or backdrop filter (`backend/scripts/css-tokens.ts --check`).
 - A notification's plaintext carries codes and names only, sealed to the phone's push key; its event id is a keyed hash that names nothing (`eventIdKeyOf`, `backend/shared/push/dedup.ts`), the same for the same event after the hub restarts, so the Cloud drops a duplicate it relayed.
 
 ## Security

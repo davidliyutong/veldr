@@ -51,13 +51,27 @@ function roundTrip(
   return { response: request(nodePort(port1), h, body, signal), served };
 }
 
-const until = async (ok: () => boolean, ms = 2000) => {
-  const end = Date.now() + ms;
-  while (!ok()) {
-    if (Date.now() > end) throw new Error('timed out');
-    await new Promise((r) => setTimeout(r, 2));
-  }
-};
+function createSignal() {
+  const waiters = new Set<() => void>();
+  return {
+    notify() {
+      for (const w of [...waiters]) w();
+    },
+    wait(ok: () => boolean): Promise<void> {
+      if (ok()) return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const check = () => {
+          if (!ok()) return;
+          waiters.delete(check);
+          resolve();
+        };
+        waiters.add(check);
+      });
+    },
+  };
+}
+
+const turn = () => new Promise<void>((r) => setImmediate(r));
 
 const chunks = (n: number, size = 1024) =>
   new ReadableStream<Uint8Array>({
@@ -105,16 +119,19 @@ test('no body for HEAD, 204 and 304', async () => {
 
 test('a body goes no further ahead than the window while its reader stalls', async () => {
   let pulled = 0;
+  const sig = createSignal();
   const big = new ReadableStream<Uint8Array>({
     pull(c) {
       pulled++;
+      sig.notify();
       c.enqueue(new Uint8Array(1000));
       if (pulled === 100) c.close();
     },
   });
   const { response } = roundTrip(head(), async () => new Response(big));
   const res = await response;
-  await new Promise((r) => setTimeout(r, 50));
+  await sig.wait(() => pulled >= WINDOW);
+  for (let i = 0; i < 10; i++) await turn();
   // The window in flight, half of it queued for the reader, and what the
   // hub's stream pulled ahead.
   assert.ok(pulled <= WINDOW + WINDOW / 2 + 2, `pulled ${pulled}`);
@@ -147,14 +164,15 @@ test('an answer that breaks off fails the response body; a handler that throws a
 });
 
 test("the client's cancel reaches the hub: its request's signal aborts", async () => {
-  let aborted = false;
+  let resolveAborted!: () => void;
+  const aborted = new Promise<void>((r) => (resolveAborted = r));
   const give = new AbortController();
   const { response } = roundTrip(
     head(),
     (req) =>
       new Promise((resolve) =>
         req.signal.addEventListener('abort', () => {
-          aborted = true;
+          resolveAborted();
           resolve(new Response('late'));
         }),
       ),
@@ -163,20 +181,21 @@ test("the client's cancel reaches the hub: its request's signal aborts", async (
   );
   give.abort();
   await assert.rejects(response, /aborted/);
-  await until(() => aborted);
+  await aborted;
   // A response body the client stops reading is cancelled in the hub.
-  let cancelled = false;
+  let resolveCancelled!: () => void;
+  const cancelled = new Promise<void>((r) => (resolveCancelled = r));
   const endless = new ReadableStream<Uint8Array>({
     pull: (c) => c.enqueue(new Uint8Array(100)),
     cancel: () => {
-      cancelled = true;
+      resolveCancelled();
     },
   });
   const res = await roundTrip(head(), async () => new Response(endless)).response;
   const reader = res.body!.getReader();
   await reader.read();
   await reader.cancel();
-  await until(() => cancelled);
+  await cancelled;
 });
 
 test('a hub that goes away fails what is in flight', async () => {
@@ -193,79 +212,97 @@ function channel(behave: (req: Request, upgrade: Upgrade) => Promise<Response>, 
   const got: Array<string | Uint8Array> = [];
   const ends: Array<[number, string]> = [];
   let opened = false;
+  const sig = createSignal();
   const client = channelClient(nodePort(port1), {
-    open: () => (opened = true),
-    message: (d) => got.push(d),
-    close: (code, reason) => ends.push([code, reason]),
+    open: () => {
+      opened = true;
+      sig.notify();
+    },
+    message: (d) => {
+      got.push(d);
+      sig.notify();
+    },
+    close: (code, reason) => {
+      ends.push([code, reason]);
+      sig.notify();
+    },
   });
-  return { client, got, ends, opened: () => opened, hub: port2 };
+  return { client, got, ends, opened: () => opened, hub: port2, wait: sig.wait };
 }
 
 /** A hub whose channel echoes and records. */
 function echo() {
+  const sig = createSignal();
   const seen = { ch: undefined as HubChannel | undefined, closes: [] as Array<[number, string]>, drains: 0, origin: '' };
   const behave = async (req: Request, upgrade: Upgrade) => {
     seen.origin = req.headers.get('origin') ?? '';
     return upgrade((ch) => {
       seen.ch = ch;
+      sig.notify();
       return {
         message: (d) => (d === 'bye' ? ch.close(4001, 'done') : ch.send(d)),
-        close: (code, reason) => seen.closes.push([code, reason]),
-        drain: () => seen.drains++,
+        close: (code, reason) => {
+          seen.closes.push([code, reason]);
+          sig.notify();
+        },
+        drain: () => {
+          seen.drains++;
+          sig.notify();
+        },
       };
     });
   };
-  return { seen, behave };
+  return { seen, behave, wait: sig.wait };
 }
 
 test('a channel opens, carries text and bytes in order, and counts what the client has not taken in', async () => {
   const hub = echo();
   const c = channel(hub.behave);
-  await until(c.opened);
+  await c.wait(c.opened);
   assert.equal(hub.seen.origin, 'https://app.localhost');
   c.client.send('one');
   c.client.send(new Uint8Array([1, 2]));
   c.client.send('three');
-  await until(() => c.got.length === 3);
+  await c.wait(() => c.got.length === 3);
   assert.deepEqual(c.got, ['one', new Uint8Array([1, 2]), 'three']);
   // Small messages are acked at the client's next turn.
-  await until(() => hub.seen.ch!.buffered === 0);
+  await hub.wait(() => hub.seen.ch!.buffered === 0);
   hub.seen.ch!.send(new Uint8Array(ACK_BYTES));
   assert.equal(hub.seen.ch!.buffered, ACK_BYTES);
-  await until(() => hub.seen.ch!.buffered === 0);
+  await hub.wait(() => hub.seen.ch!.buffered === 0);
   assert.ok(hub.seen.drains > 0);
   c.client.close();
-  await until(() => c.ends.length === 1);
+  await c.wait(() => c.ends.length === 1);
 });
 
 test("closes: the hub's with its code, the client's answered, a lost port abnormal", async () => {
   const a = echo();
   const one = channel(a.behave);
-  await until(one.opened);
+  await one.wait(one.opened);
   one.client.send('bye');
-  await until(() => one.ends.length === 1);
+  await Promise.all([one.wait(() => one.ends.length === 1), a.wait(() => a.seen.closes.length === 1)]);
   assert.deepEqual(one.ends, [[4001, 'done']]);
   assert.deepEqual(a.seen.closes, [[4001, 'done']]);
 
   const b = echo();
   const two = channel(b.behave);
-  await until(two.opened);
+  await two.wait(two.opened);
   two.client.close(1000, 'leaving');
-  await until(() => two.ends.length === 1 && b.seen.closes.length === 1);
+  await Promise.all([two.wait(() => two.ends.length === 1), b.wait(() => b.seen.closes.length === 1)]);
   assert.deepEqual(b.seen.closes, [[1000, 'leaving']]);
 
   const c = echo();
   const three = channel(c.behave);
-  await until(three.opened);
+  await three.wait(three.opened);
   three.hub.close();
-  await until(() => three.ends.length === 1 && c.seen.closes.length === 1);
+  await Promise.all([three.wait(() => three.ends.length === 1), c.wait(() => c.seen.closes.length === 1)]);
   assert.deepEqual(three.ends, [[ABNORMAL, '']]);
   assert.deepEqual(c.seen.closes, [[ABNORMAL, '']]);
 });
 
 test('a channel the hub answers without upgrading is refused with its status and code', async () => {
   const c = channel(async () => Response.json({ error: 'origin_not_allowed' }, { status: 403 }));
-  await until(() => c.ends.length === 1);
+  await c.wait(() => c.ends.length === 1);
   assert.equal(c.opened(), false);
   assert.deepEqual(c.ends, [[ABNORMAL, 'refused 403 origin_not_allowed']]);
 });
@@ -276,7 +313,7 @@ test("a channel the hub cannot take, or whose handler throws, ends as the server
       throw new Error('posix_spawnp failed.');
     }),
   );
-  await until(() => failing.ends.length === 1);
+  await failing.wait(() => failing.ends.length === 1);
   assert.equal(failing.opened(), false);
   assert.deepEqual(failing.ends, [[1011, 'posix_spawnp failed.']]);
   const throwing = channel(async (_req, upgrade) =>
@@ -286,9 +323,9 @@ test("a channel the hub cannot take, or whose handler throws, ends as the server
       },
     })),
   );
-  await until(throwing.opened);
+  await throwing.wait(throwing.opened);
   throwing.client.send('x');
-  await until(() => throwing.ends.length === 1);
+  await throwing.wait(() => throwing.ends.length === 1);
   assert.deepEqual(throwing.ends, [[1011, 'internal error']]);
 });
 
@@ -296,19 +333,22 @@ test('a close handler that throws ends its channel only', async () => {
   let thrown = 0;
   const onError = () => thrown++;
   process.on('uncaughtException', onError);
+  let resolveCloseRan!: () => void;
+  const closeRan = new Promise<void>((r) => (resolveCloseRan = r));
   try {
     const c = channel(async (_req, upgrade) =>
       upgrade(() => ({
         message: () => {},
         close: () => {
+          resolveCloseRan();
           throw new Error('bug');
         },
       })),
     );
-    await until(c.opened);
+    await c.wait(c.opened);
     c.client.close(1000, 'leaving');
-    await until(() => c.ends.length === 1);
-    await new Promise((r) => setTimeout(r, 20));
+    await Promise.all([c.wait(() => c.ends.length === 1), closeRan]);
+    await turn();
     assert.equal(thrown, 0);
     assert.deepEqual(c.ends, [[1000, 'leaving']]);
   } finally {
@@ -320,9 +360,9 @@ test("a client's message above maxMessage ends its channel as too big, also befo
   const limit = 4096;
   const a = echo();
   const open = channel(a.behave, { maxMessage: limit });
-  await until(open.opened);
+  await open.wait(open.opened);
   open.client.send(new Uint8Array(limit + 1));
-  await until(() => open.ends.length === 1);
+  await Promise.all([open.wait(() => open.ends.length === 1), a.wait(() => a.seen.closes.length === 1)]);
   assert.deepEqual(open.ends, [[TOO_BIG, 'message too big']]);
   assert.deepEqual(a.seen.closes, [[TOO_BIG, 'message too big']]);
 
@@ -330,6 +370,7 @@ test("a client's message above maxMessage ends its channel as too big, also befo
   // hub decides once both came (its port counts them).
   const b = echo();
   const { port1, port2 } = pair();
+  const sig = createSignal();
   let arrived = 0;
   const inner = nodePort(port2);
   const counting: typeof inner = {
@@ -338,6 +379,7 @@ test("a client's message above maxMessage ends its channel as too big, also befo
     listen: (message, closed) =>
       inner.listen((m) => {
         arrived++;
+        sig.notify();
         message(m);
       }, closed),
   };
@@ -346,7 +388,7 @@ test("a client's message above maxMessage ends its channel as too big, also befo
     counting,
     { url: 'https://app.localhost/ws', headers: [] },
     async (req, upgrade) => {
-      await until(() => arrived === 2, 10_000);
+      await sig.wait(() => arrived === 2);
       return b.behave(req, upgrade);
     },
     { maxMessage: limit },
@@ -355,13 +397,16 @@ test("a client's message above maxMessage ends its channel as too big, also befo
   early.listen(
     (m) => {
       const c = m as { t?: string; code?: number; reason?: string } | null;
-      if (c?.t === 'close') ends.push([c.code!, c.reason!]);
+      if (c?.t === 'close') {
+        ends.push([c.code!, c.reason!]);
+        sig.notify();
+      }
     },
     () => {},
   );
   early.post(new Uint8Array(limit / 2 + 1));
   early.post(new Uint8Array(limit / 2 + 1));
-  await until(() => ends.length === 1, 10_000);
+  await sig.wait(() => ends.length === 1);
   early.close();
   assert.deepEqual(ends, [[TOO_BIG, 'message too big']]);
 });
@@ -369,9 +414,9 @@ test("a client's message above maxMessage ends its channel as too big, also befo
 extended("a client's message above the default 64 MiB MAX_MESSAGE ends its channel as too big", async () => {
   const a = echo();
   const open = channel(a.behave);
-  await until(open.opened);
+  await open.wait(open.opened);
   open.client.send(new Uint8Array(MAX_MESSAGE + 1));
-  await until(() => open.ends.length === 1, 10_000);
+  await Promise.all([open.wait(() => open.ends.length === 1), a.wait(() => a.seen.closes.length === 1)]);
   assert.deepEqual(open.ends, [[TOO_BIG, 'message too big']]);
   assert.deepEqual(a.seen.closes, [[TOO_BIG, 'message too big']]);
 });

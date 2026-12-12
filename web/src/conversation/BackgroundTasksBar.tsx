@@ -6,7 +6,9 @@
 import { useEffect, useState } from 'react';
 import { Activity, Bot, ChevronRight, Cpu, SquareTerminal, Workflow, X } from 'lucide-react';
 import { t } from '../i18n';
+import { IconButton, IconButtonSize } from '../ui/IconButton';
 import { Spinner } from '../ui/Spinner';
+import { Tooltip } from '../ui/Tooltip';
 import { commandOf, formatTokens, inputText } from './format';
 import { isSubagent, subagentType } from './items';
 import { itemById, taskMeta, toolItemId, type Conversation } from './model';
@@ -160,21 +162,22 @@ export function BackgroundTasksBar({
         <div className="conv-tasks-error" role="alert">
           <span>{failure.message}</span>
           {tasks.some((x) => x.id === failure.task) && (
-            <button
-              type="button"
-              className="btn sm"
-              title={t('conversation.task.forgetHint')}
-              onClick={() => {
-                setRemoved((r) => new Set([...r, failure.task]));
-                setFailure(undefined);
-              }}
-            >
-              {t('conversation.task.forget')}
-            </button>
+            <Tooltip content={t('conversation.task.forgetHint')}>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => {
+                  setRemoved((r) => new Set([...r, failure.task]));
+                  setFailure(undefined);
+                }}
+              >
+                {t('conversation.task.forget')}
+              </button>
+            </Tooltip>
           )}
-          <button type="button" className="icon sm" aria-label={t('conversation.dismiss')} onClick={() => setFailure(undefined)}>
-            <X aria-hidden />
-          </button>
+          <IconButtonSize.Provider value="sm">
+            <IconButton icon={X} label={t('conversation.dismiss')} onPress={() => setFailure(undefined)} />
+          </IconButtonSize.Provider>
         </div>
       )}
       {open && (
@@ -206,20 +209,19 @@ export function BackgroundTasksBar({
               >
                 <Icon className="conv-task-icon" aria-hidden />
                 {canJump ? (
-                  <button
-                    type="button"
-                    className="conv-task-jump"
-                    title={t('conversation.task.jumpHint')}
-                    onClick={() => onJumpToItem!(itemId!)}
-                  >
-                    {agentType && <span className="conv-task-agent">{agentType}</span>}
-                    <span className={task.kind === 'shell' ? 'conv-task-title mono ellipsis' : 'conv-task-title ellipsis'}>{title}</span>
-                  </button>
+                  <Tooltip content={t('conversation.task.jumpHint')}>
+                    <button type="button" className="conv-task-jump" onClick={() => onJumpToItem!(itemId!)}>
+                      {agentType && <span className="conv-task-agent">{agentType}</span>}
+                      <span className={task.kind === 'shell' ? 'conv-task-title mono ellipsis' : 'conv-task-title ellipsis'}>{title}</span>
+                    </button>
+                  </Tooltip>
                 ) : (
-                  <span className="conv-task-label" title={task.command || task.description || task.id}>
-                    {agentType && <span className="conv-task-agent">{agentType}</span>}
-                    <span className={task.kind === 'shell' ? 'conv-task-title mono ellipsis' : 'conv-task-title ellipsis'}>{title}</span>
-                  </span>
+                  <Tooltip content={task.command || task.description || task.id}>
+                    <span className="conv-task-label">
+                      {agentType && <span className="conv-task-agent">{agentType}</span>}
+                      <span className={task.kind === 'shell' ? 'conv-task-title mono ellipsis' : 'conv-task-title ellipsis'}>{title}</span>
+                    </span>
+                  </Tooltip>
                 )}
                 <span className="conv-task-meta">
                   {task.lastTool && <span className="conv-task-live">{t('conversation.task.runningTool', { tool: task.lastTool })}</span>}

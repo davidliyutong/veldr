@@ -9,6 +9,7 @@ import {
   colorList,
   defineModule,
   enumOf,
+  hintsOf,
   int,
   number,
   settingFlags,
@@ -16,7 +17,9 @@ import {
   stringList,
   text,
   type Change,
+  type Defs,
   type Module,
+  type Setting,
 } from './index.ts';
 
 const temps: string[] = [];
@@ -173,6 +176,29 @@ describe('settings', () => {
     );
     refused({ 'b.x': bool({ owner: 'backend', default: false, section: 's', entity: { kind: 'agent', id: 'k' } }) }, /not about k/);
     expect(() => enumOf(['x'], { owner: 'backend', default: 'x', section: 's', inheritsFrom: 'a.mode' })).toThrow(/inherit/);
+  });
+
+  // A set of options that grows is chosen from a list however few it has
+  // (docs/features/52, Choosing a control): the API lists the flag, and a
+  // segmented control for it is refused, by the helper and by the store.
+  test('a growing set of options is never segmented', () => {
+    const lang = enumOf(['auto', 'en'], { owner: 'ui', default: 'auto', section: 's', growing: true });
+    const font = text({ owner: 'ui', default: '', section: 's', growing: true });
+    const s = new Settings('', {
+      modules: [defineModule({ sections: [{ id: 's', order: 1 }], settings: { 'a.lang': lang, 'a.font': font } })],
+    });
+    expect(s.definitions().find((d) => d.key === 'a.lang')).toMatchObject({ growing: true });
+    expect(s.definitions().find((d) => d.key === 'a.font')).toMatchObject({ growing: true });
+    expect(hintsOf(s.lookup('a.lang')!)).toEqual({ growing: true });
+    expect(() => enumOf(['a', 'b'], { owner: 'ui', default: 'a', section: 's', growing: true, control: 'segmented' })).toThrow(/segmented/);
+    const make = (settings: Defs) => new Settings('', { modules: [defineModule({ sections: [{ id: 's', order: 1 }], settings })] });
+    // A definition made by hand rather than by the helpers.
+    expect(() => make({ 'a.x': { ...lang, control: 'segmented' } as Setting })).toThrow(
+      /a\.x: a growing set of options cannot be segmented/,
+    );
+    expect(() => make({ 'a.n': { ...int({ owner: 'ui', default: 1, section: 's' }), growing: true } as Setting })).toThrow(
+      /only an enum or a string/,
+    );
   });
 
   test('merge order', () => {

@@ -2,9 +2,9 @@
 // calls them (#kernel/agent.ts, the protocol's schemas checking the
 // results), on this machine and over a Linux /proc and /sys of fixtures,
 // and the checks of a signal.
-import { afterAll, afterEach, describe, expect, test } from 'bun:test';
+import { afterAll, afterEach, describe, expect, spyOn, test } from 'bun:test';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { call } from '#kernel/agent.ts';
@@ -95,6 +95,92 @@ describe('on this machine', () => {
     },
     30_000,
   );
+
+  extended(
+    'reads real tty and cwd for a process attached to a PTY, and leaves both unset for a detached process',
+    async () => {
+      if (process.platform !== 'darwin' && process.platform !== 'linux') return;
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), 'mon-pty-')));
+      let ptyChild: ReturnType<typeof Bun.spawn> | undefined;
+      let detachedChild: ReturnType<typeof spawn> | undefined;
+      try {
+        let ptyOut = '';
+        let ready!: (ttyPath: string) => void;
+        let failReady!: (err: Error) => void;
+        const readyPromise = new Promise<string>((res, rej) => {
+          ready = res;
+          failReady = rej;
+        });
+        ptyChild = Bun.spawn(['/bin/sh', '-c', 'printf "READY:%s\\n" "$(tty)"; exec sleep 30'], {
+          cwd: dir,
+          terminal: {
+            cols: 80,
+            rows: 24,
+            data(_term, chunk) {
+              ptyOut += Buffer.from(chunk).toString('utf8');
+              const m = /READY:(\/dev\/[^\r\n]+)/.exec(ptyOut);
+              if (m) ready(m[1]);
+            },
+          },
+        });
+        void ptyChild.exited.then((code) => failReady(new Error(`PTY child exited early (${code}): ${ptyOut}`)));
+        let readyTimer: ReturnType<typeof setTimeout> | undefined;
+        let ttyPath: string;
+        try {
+          ttyPath = await Promise.race([
+            readyPromise,
+            new Promise<never>((_, rej) => {
+              readyTimer = setTimeout(() => rej(new Error(`timed out waiting for PTY child: ${ptyOut}`)), 10_000);
+            }),
+          ]);
+        } finally {
+          clearTimeout(readyTimer);
+        }
+
+        detachedChild = spawn('sleep', ['30'], { cwd: dir, stdio: 'ignore', detached: true });
+        expect(detachedChild.pid).toBeGreaterThan(0);
+
+        const a = await start({ sampleTtlMs: 0 });
+        const snap = await a.processes(25_000);
+
+        const ptyProc = snap.processes.find((x) => x.pid === ptyChild!.pid);
+        expect(ptyProc).toBeDefined();
+        const expectedTty = ttyPath.replace(/^\/dev\//, '');
+        expect(ptyProc?.tty).toBe(expectedTty);
+        if (process.platform === 'linux') expect(ptyProc?.tty).toMatch(/^pts\/\d+$/);
+        if (process.platform === 'darwin') expect(ptyProc?.tty).toMatch(/^ttys\d+$/);
+        expect(ptyProc?.cwd).toBe(dir);
+
+        const noTtyProc = snap.processes.find((x) => x.pid === detachedChild!.pid);
+        expect(noTtyProc).toBeDefined();
+        expect(noTtyProc?.tty).toBeUndefined();
+        expect(noTtyProc?.cwd).toBeUndefined();
+      } finally {
+        if (ptyChild) {
+          try {
+            ptyChild.kill('SIGKILL');
+          } catch {
+            // already exited
+          }
+          ptyChild.terminal?.close();
+          await ptyChild.exited.catch(() => {});
+        }
+        if (detachedChild) {
+          try {
+            detachedChild.kill('SIGKILL');
+          } catch {
+            // already exited
+          }
+          await new Promise<void>((res) => {
+            if (detachedChild!.exitCode !== null || detachedChild!.signalCode !== null) res();
+            else detachedChild!.once('exit', () => res());
+          });
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
 });
 
 describe('Linux', () => {
@@ -149,8 +235,10 @@ describe('Linux', () => {
     chmodSync(join(bin, 'nvidia-smi'), 0o755);
     const path = process.env.PATH;
     process.env.PATH = `${bin}:${path}`;
+    let clock = 1_700_000_000_000;
+    const nowSpy = spyOn(Date, 'now').mockImplementation(() => clock);
     try {
-      const a = await start({ platform: 'linux', procRoot: join(root, 'proc'), sysRoot: sys, cpuGapMs: 1, sampleTtlMs: 0 });
+      const a = await start({ platform: 'linux', procRoot: join(root, 'proc'), sysRoot: sys, cpuGapMs: 0, sampleTtlMs: 0 });
       // The first sample reads the CPU twice; between the same ticks: 0 %.
       const m = await a.metrics();
       expect(m.os).toBe('linux');
@@ -183,7 +271,7 @@ describe('Linux', () => {
 
       // The counters move on: shares and rates are the interval's.
       for (const [k, v] of Object.entries(proc(1))) writeFileSync(join(root, 'proc', k), v);
-      await new Promise((res) => setTimeout(res, 50));
+      clock += 1000;
       const m2 = await a.metrics();
       // total +200, idle +100 -> 50 %; cpu0 likewise.
       expect(m2.cpu.usagePct).toBe(50);
@@ -200,6 +288,7 @@ describe('Linux', () => {
       expect(mSummary.memory.totalBytes).toBe(1024e6);
       expect(mSummary.gpus).toHaveLength(2);
     } finally {
+      nowSpy.mockRestore();
       process.env.PATH = path;
     }
   });
@@ -211,6 +300,8 @@ describe('Linux', () => {
     chmodSync(join(bin, 'nvidia-smi'), 0o755);
     const path = process.env.PATH;
     process.env.PATH = `${bin}:${path}`;
+    let clock = 1_700_000_000_000;
+    const nowSpy = spyOn(Date, 'now').mockImplementation(() => clock);
     try {
       const a = await start({ platform: 'linux', procRoot: join(root, 'proc'), passwd: join(root, 'passwd'), sampleTtlMs: 0 });
       const p = await a.processes();
@@ -230,11 +321,12 @@ describe('Linux', () => {
         gpuMemBytes: 512 * 1024 * 1024,
       });
       writeFileSync(join(root, 'proc', '4242', 'stat'), proc(1)['4242/stat']);
-      await new Promise((res) => setTimeout(res, 100));
+      clock += 100;
       const p2 = await a.processes();
-      // 100 ticks (1 s) in about 0.1 s: a busy process.
+      // 100 ticks (1 s) in 0.1 s: a busy process.
       expect(p2.processes?.[0].cpuPct).toBeGreaterThan(100);
     } finally {
+      nowSpy.mockRestore();
       process.env.PATH = path;
     }
   });
@@ -347,13 +439,19 @@ describe('macOS (darwinMetrics)', () => {
 });
 
 describe('signals', () => {
-  test('refused for pids up to 1, the agent and signals off the list; sent otherwise; a process that is gone is not_found', async () => {
+  test('refused for pids up to 1, the agent and signals off the list; a dead pid is not_found', async () => {
     const a = await start();
     // Up to 1, and beyond pid_t (which kill(2) would take as -1, every
     // process, and as the agent itself): refused by the protocol.
     for (const pid of [0, 1, -5, 2 ** 32 - 1, 2 ** 32 + process.pid, 2 ** 31]) expect(await a.rawSignal(pid, 'CONT')).toBe('bad_params');
     expect(await refusal(a.signal(process.pid, 'TERM'))).toBe('invalid_pid');
     expect(await refusal(a.signal(999999, 'SEGV'))).toBe('invalid_signal');
+    expect(await refusal(a.signal(99_999_999, 'KILL'))).toBe('not_found');
+    expect(await a.signal(99_999_999, '').catch((e: Fail) => e.code)).toBe('not_found');
+  });
+
+  extended('delivers signal to a live child process and reports not_found once exited', async () => {
+    const a = await start();
     const child = spawn('sleep', ['30'], { stdio: 'ignore' });
     const exited = new Promise<string | null>((res) => child.once('exit', (_, sig) => res(sig)));
     expect(await a.signal(child.pid!, ' term ')).toEqual({ ok: true, pid: child.pid!, signal: 'TERM' });
@@ -362,7 +460,7 @@ describe('signals', () => {
     expect(await a.signal(child.pid!, '').catch((e: Fail) => e.code)).toBe('not_found');
   });
 
-  test("another user's process is the kernel's to refuse", async () => {
+  extended("another user's process is the kernel's to refuse", async () => {
     if (process.getuid!() === 0) return;
     const a = await start();
     // A root process of another session (CONT, harmless, reaches any

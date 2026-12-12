@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "name": "flex-wrap",
+  "description": "Stylesheets of web/src with flex-wrap: wrap rules (rows of controls that become two rows when they narrow) as <path>#<count>, where one line folding into a \"⋯\" belongs (the kit ActionBar; web/scripts/kitRules.mjs); content that flows takes the kit class ui-flow, the one rule allowed to wrap. Shrink-only: stays empty.",
+  "owner": "web/scripts/kitRules.mjs",
+  "entries": []
+}

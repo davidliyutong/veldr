@@ -4,6 +4,7 @@
 import { linksAround, linkTitle, safeUrl } from '../../terminal/links';
 import { mathAt } from '../../terminal/math';
 import { renderMath } from '../../terminal/mathRender';
+import { vtHost } from '../host';
 import type { Cells } from '../renderer';
 import { WIDE_HEAD, type Frame, type Row, type Terminal } from '../terminal';
 import {
@@ -111,6 +112,7 @@ export class PaneHoverMathController {
     const c = this.h.cellAt(ev.clientX, ev.clientY);
     const next = ev.metaKey || ev.ctrlKey ? this.linkAt(c.col, c.row) : undefined;
     if (cellsKey(next?.cells) === cellsKey(this.hover?.cells)) return;
+    if (next) vtHost.linkShown?.();
     this.hover = next;
     this.h.host.style.cursor = next ? 'pointer' : '';
     this.h.o.setTitle(next ? linkTitle(next.link) : '');
@@ -167,7 +169,8 @@ export class PaneHoverMathController {
   }
 
   private towardPopover(from: { x: number; y: number }, x: number, y: number): boolean {
-    const el = this.h.host.querySelector('.math-popover');
+    // The card lies over the page (components/MathPopover.tsx), one open at a time.
+    const el = this.h.host.ownerDocument.querySelector('.math-popover[data-state="open"]');
     if (!el) return false;
     const r = el.getBoundingClientRect();
     if (r.width === 0 && r.height === 0) return false;

@@ -1,0 +1,236 @@
+{
+  "schema": 1,
+  "name": "plugin-core-i18n",
+  "description": "Pre-existing references to <pluginId>.* i18n keys outside web/src/plugins/<pluginId>/ (backend/scripts/plugin-boundaries.ts). Shrink-only: entries may only be removed.",
+  "owner": "backend/scripts/plugin-boundaries.ts",
+  "entries": [
+    {
+      "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.cancel",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.changeBody",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.current",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.empty",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.loading",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.none",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.pickBody",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.pickTitle",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.reason.active",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.reason.open",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.reason.recent",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.reason.start",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.untitled",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/SessionPicker.tsx -> agents.session.viewOnly",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.badge",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.blockedHidden",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.dragHandle",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.errorCompressed",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.errorGeneric",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.errorTitle",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.mode.cli",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.mode.fullscreen",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.mode.split",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.modes",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.open",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.pullHint",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.region",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.sendLabel",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.sendPlaceholder",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.waitingBody",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.preview.waitingTitle",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.session.change",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.session.choose",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.session.chooseTitle",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.session.chosen",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.session.chosenTitle",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.session.declinedBody",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.session.declinedTitle",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.session.matched",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/TerminalPreviewCurtain.tsx -> agents.session.matchedTitle",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/terminalComposer.ts -> agents.preview.sendBlocked",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/terminalComposer.ts -> agents.preview.sendFailed",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/terminalComposer.ts -> agents.preview.sendMenu",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/terminalComposer.ts -> agents.preview.sendNotLive",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/terminalComposer.ts -> agents.preview.sendViewOnly",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/components/terminalPreview/terminalComposer.ts -> agents.preview.showTerminal",
+      "reason": "Shared terminal preview curtain currently uses agents plugin message keys"
+    },
+    {
+      "key": "web/src/plugins/collab/CollabPanel.tsx -> files.revealInExplorer",
+      "reason": "Legacy cross-plugin i18n reference to files plugin key"
+    },
+    {
+      "key": "web/src/plugins/collab/CollabPanel.tsx -> files.revealInFileManager",
+      "reason": "Legacy cross-plugin i18n reference to files plugin key"
+    },
+    {
+      "key": "web/src/plugins/collab/CollabPanel.tsx -> files.revealInFinder",
+      "reason": "Legacy cross-plugin i18n reference to files plugin key"
+    },
+    {
+      "key": "web/src/plugins/collab/agents.tsx -> files.revealInExplorer",
+      "reason": "Legacy cross-plugin i18n reference to files plugin key"
+    },
+    {
+      "key": "web/src/plugins/git/DiffPane.tsx -> files.saveAgain",
+      "reason": "Legacy cross-plugin i18n reference to files plugin key"
+    },
+    {
+      "key": "web/src/plugins/git/Remotes.tsx -> files.copyFailed",
+      "reason": "Legacy cross-plugin i18n reference to files plugin key"
+    },
+    {
+      "key": "web/src/plugins/usage/views/OverviewView.tsx -> ai.usage.cost",
+      "reason": "Legacy cross-plugin i18n reference to ai plugin key"
+    },
+    {
+      "key": "web/src/plugins/usage/views/OverviewView.tsx -> ai.usage.openSettings",
+      "reason": "Legacy cross-plugin i18n reference to ai plugin key"
+    },
+    {
+      "key": "web/src/plugins/usage/views/OverviewView.tsx -> ai.usage.panelTitle",
+      "reason": "Legacy cross-plugin i18n reference to ai plugin key"
+    },
+    {
+      "key": "web/src/plugins/usage/views/OverviewView.tsx -> ai.usage.requests",
+      "reason": "Legacy cross-plugin i18n reference to ai plugin key"
+    },
+    {
+      "key": "web/src/plugins/usage/views/OverviewView.tsx -> ai.usage.tokens",
+      "reason": "Legacy cross-plugin i18n reference to ai plugin key"
+    }
+  ]
+}

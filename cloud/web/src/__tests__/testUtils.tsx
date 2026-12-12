@@ -1,11 +1,16 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { MemoryRouter } from 'react-router';
+import { vi } from 'vitest';
 import type { ServerInfo, User } from '../api/index.ts';
 import { PortalProviders, PortalRoutes } from '../App.tsx';
 import type { Locale } from '../i18n/index.tsx';
+import { TEST_NOW, setViewport } from './setup.ts';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+export { TEST_NOW, setViewport };
+
+/** A phone held upright: the narrow layout at a finger's size. */
+export const PHONE = { width: 390, coarse: true } as const;
 
 export interface RecordedCall {
   method: string;
@@ -40,8 +45,8 @@ export const ADMIN_USER: User = {
   totp_enabled: false,
   has_password: true,
   oidc_linked: false,
-  created_at: Date.now() - 86_400_000 * 10,
-  last_login_at: Date.now() - 60_000,
+  created_at: TEST_NOW - 86_400_000 * 10,
+  last_login_at: TEST_NOW - 60_000,
 };
 
 export const NORMAL_USER: User = {
@@ -54,8 +59,8 @@ export const NORMAL_USER: User = {
   totp_enabled: false,
   has_password: true,
   oidc_linked: true,
-  created_at: Date.now() - 86_400_000 * 3,
-  last_login_at: Date.now() - 120_000,
+  created_at: TEST_NOW - 86_400_000 * 3,
+  last_login_at: TEST_NOW - 120_000,
 };
 
 export function installFetchMock(handler: FetchHandler): { calls: RecordedCall[]; restore: () => void } {
@@ -126,16 +131,25 @@ export async function mountPortal(initialPath: string, locale: Locale = 'en'): P
   };
 }
 
-export async function until(check: () => boolean, timeoutMs = 4000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!check()) {
-    if (Date.now() > deadline) {
-      throw new Error('Timed out waiting for condition');
-    }
+export async function until(check: () => boolean, maxTurns = 50): Promise<void> {
+  for (let i = 0; i < maxTurns; i++) {
+    if (check()) return;
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 10));
+      await Promise.resolve();
+      if (vi.isFakeTimers()) {
+        await vi.advanceTimersByTimeAsync(0);
+      }
     });
   }
+  if (!check()) {
+    throw new Error('Timed out waiting for condition');
+  }
+}
+
+export async function advanceTimers(ms: number): Promise<void> {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
 }
 
 export async function setInputValue(el: HTMLInputElement | HTMLSelectElement, value: string): Promise<void> {
@@ -159,5 +173,78 @@ export async function submitForm(form: HTMLFormElement): Promise<void> {
   await act(async () => {
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     await Promise.resolve();
+  });
+}
+
+/** The page's text, dialogs and toasts included (they are drawn in the
+ * body, outside the portal's root). */
+export const pageText = () => document.body.textContent ?? '';
+
+/** The first element of the page matching selector whose text contains
+ * text (dialogs and menus included). */
+export function byText<T extends Element = HTMLElement>(selector: string, text: string, root: ParentNode = document): T | undefined {
+  return Array.from(root.querySelectorAll<T>(selector)).find((el) => el.textContent?.includes(text));
+}
+
+/** A button whose text is exactly text. */
+export function button(text: string, root: ParentNode = document): HTMLButtonElement | undefined {
+  return Array.from(root.querySelectorAll<HTMLButtonElement>('button')).find((b) => b.textContent?.trim() === text);
+}
+
+/** The open dialog (the kit's: a form or a box in the body). */
+export const dialog = () => document.querySelector<HTMLElement>('.modal[role="dialog"]');
+
+/** The row (a table's in the wide layout, a list's in the narrow one) whose
+ * text contains text. */
+export function row(text: string): HTMLElement | undefined {
+  return byText<HTMLElement>('[role="row"][data-sel-id], [data-row]', text);
+}
+
+/** Opens a row's commands with its "⋯": a menu (wide) or a sheet (narrow). */
+export async function openRowCommands(text: string): Promise<void> {
+  const r = row(text);
+  if (!r) throw new Error(`no row with ${text}`);
+  await click(r.querySelector<HTMLElement>('[data-row-menu]')!);
+}
+
+/** The commands shown now: the open menu's items or the open sheet's, by
+ * their label. */
+export function commands(): { label: string; el: HTMLElement; disabled: boolean }[] {
+  const menu = Array.from(document.querySelectorAll<HTMLElement>('.context-menu [role="menuitem"]')).map((el) => ({
+    label: el.querySelector('.ellipsis')?.textContent ?? '',
+    el,
+    disabled: el.getAttribute('aria-disabled') === 'true',
+  }));
+  const sheet = Array.from(document.querySelectorAll<HTMLElement>('.ui-sheet [role="menuitem"]')).map((el) => ({
+    label: el.querySelector('.ui-row-title')?.textContent ?? '',
+    el,
+    disabled: el.getAttribute('aria-disabled') === 'true',
+  }));
+  return [...menu, ...sheet];
+}
+
+/** Runs the shown command labelled label. */
+export async function runCommand(label: string): Promise<void> {
+  const c = commands().find((x) => x.label === label);
+  if (!c)
+    throw new Error(
+      `no command ${label}: ${commands()
+        .map((x) => x.label)
+        .join(', ')}`,
+    );
+  await click(c.el);
+}
+
+/** Answers the open confirmation dialog. */
+export async function confirmDialog(): Promise<void> {
+  await click(dialog()!.querySelector<HTMLElement>('[data-answer="confirm"]')!);
+}
+
+/** Escape where the keyboard is (an open menu, sheet or dialog takes it). */
+export async function pressEscape(): Promise<void> {
+  await act(async () => {
+    (document.activeElement ?? document.body).dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    );
   });
 }

@@ -32,14 +32,14 @@ Mobile PWA ──────────────hublink over WSS/WebRTC─�
 - `web/`: the UI (React), the desktop app's renderer.
 - `desktop/`: the Electron shell and its packaging ([16](features/16-desktop-packaging.md)).
 - `mobile/`: the Mobile PWA ([53](features/53-mobile-pwa.md)).
-- `cloud/`: the optional Cloud Worker, its account portal (`cloud/web`) and a local server for development and tests (`cloud/local`).
+- `cloud/`: the optional Cloud Worker, its account portal (`cloud/web`, drawn with the UI's design tokens and kit from `web/src`, [52](features/52-ui-components.md#the-cloud-portal)) and a local server for development and tests (`cloud/local`).
 - `native/`: helpers of our own whose protocols change with the hub ([its README](../native/README.md)).
 - `extensions/veldr-bridge`: the VS Code extension installed into code-server ([05](features/05-vscode-panes.md)).
 - `spec/`: data several packages share: design tokens, the generated settings registry, the backend API snapshot, the pinned Codex schema, test vectors.
 - `site/`: the website's Worker, which serves the installer.
 - `scripts/`: builds, packaging and the repository checks; `e2e/`: end-to-end tests, test machines and the documentation screenshots.
 
-The packages meet at named modules only (`scripts/check.sh`): the renderer imports nothing of the hub, the shell or the Mobile PWA (`spec/`'s JSON aside); the hub imports nothing of the renderer or the shell; the shell takes from the renderer only the host contract, `keys`, `lib/portSocket` and `i18n/shell`; the Mobile PWA may import the renderer's modules, never the shell's.
+The packages meet at named modules only (`scripts/check.sh` and `backend/scripts/plugin-boundaries.ts`): the renderer imports nothing of the hub, the shell or the Mobile PWA (`spec/`'s JSON aside); the hub imports nothing of the renderer or the shell; the shell takes from the renderer only the host contract, `keys`, `lib/portSocket` and `i18n/shell`; the Mobile PWA may import shared renderer modules (UI kit, terminal emulation, conversation protocol and source core, general `lib/` utilities), never the shell's, `web/src/host/**`, `web/src/plugins/**`, `lib/portSocket`, or `lib/transport`.
 
 ## The hub's two halves
 
@@ -68,6 +68,8 @@ A session carries the hub's HTTP routes and WebSockets through the same router a
 ## Hub ↔ node protocol
 
 Each machine connection is one multiplexed session (yamux over the ssh session's stdio, or over the local node's unix socket), on which the hub and the node open `agentproto` streams: a JSON header line, a JSON reply line, then the op's bytes. The hub's ops reach the node's machinery (files, the terminal core, code-server, program windows) and each feature's machine side (the `plugin` op); the node opens streams towards its hubs for what programs on the machine ask (the vault, `veldr open`, the VS Code bridge, agent collaboration). yamux streams cannot be half-closed, so uploads that expect a reply use `ChunkWriter` framing.
+
+Growing a yamux stream's window gives its peer more credit. Writes are split at the frame limit shared by both peers so earlier releases can read them.
 
 An SSH machine's session may move to QUIC over UDP once the machine is ready (`machines.transport`), for streams that do not block each other: the node opens a one-time listener that only the hub's pinned key and token can use, and the session moves without dropping a stream. Any failure leaves the machine on yamux, silently ([02](features/02-multi-machine-transport.md)).
 

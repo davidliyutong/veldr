@@ -1,13 +1,19 @@
-// Editor toolbar, media file shell, conflict bar, EOL callout, and non-text
-// file notes for the file explorer's editor pane (EditorPane.tsx).
+// What an editor pane (EditorPane.tsx) says in its pane's header, the
+// media file's body, the conflict notice, the line endings' notice and the
+// notes in place of a file that is not text.
+//
+// The header is one row (docs/features/28-file-explorer.md#the-editors-header):
+// the file's state beside its title (unsaved, read only), then its actions
+// before the pane's own, each with its priority (EDITOR_PRIORITY): what does
+// not fit folds into the header's "⋯".
 
-import { useEffect, type ReactNode } from 'react';
-import { Code as CodeIcon, Columns2, Download, Eye, FileDiff, FolderTree, Pin, RotateCcw, Save, WrapText } from 'lucide-react';
-import { MediaView } from '../../../components/PreviewPane';
+import { useEffect } from 'react';
+import { Download, FileDiff, FolderTree, Pin, RotateCcw, Save, WrapText } from 'lucide-react';
+import { MediaView } from '../../../components/MediaView';
 import { canDownload, startDownload } from '../../../download';
 import type { MixedLineEndings } from '../../../eol';
 import { t } from '../../../i18n';
-import { keyLabel } from '../../../keys';
+import { isMac, keyLabel } from '../../../keys';
 import { useStore } from '../../../state/store';
 import { terms } from '../../../state/terms';
 import * as L from '../../../term/layout';
@@ -15,49 +21,69 @@ import type { PaneViewProps } from '../../api';
 import { keepEditor, loadRevealable, openFileMenu, reveal } from '../ops';
 import { quickDiff } from '../quickDiff';
 import { SqliteNote } from '../SqliteNote';
-import { Badge, EmptyState, ErrorState, LoadingState, Segmented } from '../../../ui';
-import { PREVIEW_KEY, setWordWrap, type EditorStatus, type MarkdownMode } from './model';
+import {
+  Badge,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  NoticeBar,
+  PaneHeaderActions,
+  Segmented,
+  Tooltip,
+  type ActionBarItem,
+  type DisabledReason,
+} from '../../../ui';
+import { PREVIEW_KEY, setWordWrap, type EditorStatus } from './model';
+import type { MarkdownMode } from './viewState';
 
-/** The editor bar: the file's state and the pane's tools, a pin for a
- * preview (the pane's header has the file's name and path). */
-export function EditorBar({ m, pane, view, children }: Pick<PaneViewProps, 'm' | 'pane' | 'view'> & { children?: ReactNode }) {
+/** How long an editor's actions stay as its header narrows, against the
+ * pane's own (split 20, maximize 30, move 40): Save and the Markdown view
+ * longest, then a preview's Keep Open, Download, Open Changes, word wrap,
+ * Load Again, Show in Explorer (the file's menu has these too). */
+export const EDITOR_PRIORITY = { save: 50, mode: 45, keep: 15, download: 14, changes: 12, wrap: 8, revert: 4, reveal: 2 } as const;
+
+/** The editor's Save key, as shown. */
+export const SAVE_KEY = () => keyLabel(isMac ? 'cmd+s' : 'ctrl+s');
+
+/** What every editor of a file offers: Keep Open for a preview, Show in
+ * Explorer. */
+function fileItems(m: string, pane: string, view: PaneViewProps['view'], viewOnly: boolean): ActionBarItem[] {
+  const path = String(view.path ?? '');
+  const items: ActionBarItem[] = [];
+  if (view.preview === true && !viewOnly) {
+    items.push({ id: 'files.keep', label: t('files.keep'), icon: Pin, priority: EDITOR_PRIORITY.keep, onPress: () => keepEditor(m, pane) });
+  }
+  items.push({
+    id: 'files.reveal',
+    label: t('files.reveal'),
+    icon: FolderTree,
+    priority: EDITOR_PRIORITY.reveal,
+    onPress: () => reveal(m, path),
+  });
+  return items;
+}
+
+/** An image, video, audio file or PDF; a PDF's pages and zoom go to the
+ * header before the file's own actions. */
+export function MediaFile({ m, pane, view, focused, shown = true }: PaneViewProps) {
   const path = String(view.path ?? '');
   const viewOnly = useStore((s) => s.viewOnly);
   // Whether the pane's menus offer Reveal in Finder.
   useEffect(() => loadRevealable(m), [m]);
-  return (
-    <div className="files-editor-bar">
-      {children}
-      {view.preview === true && !viewOnly && (
-        <button className="icon" title={t('files.keep')} aria-label={t('files.keep')} onClick={() => keepEditor(m, pane)}>
-          <Pin />
-        </button>
-      )}
-      <button className="icon" title={t('files.reveal')} aria-label={t('files.reveal')} onClick={() => reveal(m, path)}>
-        <FolderTree />
-      </button>
-    </div>
-  );
-}
-
-/** An image, video, audio file or PDF. */
-export function MediaFile({ m, pane, view, focused, shown = true }: PaneViewProps) {
-  const path = String(view.path ?? '');
+  const items: ActionBarItem[] = [];
+  if (canDownload(m)) {
+    items.push({
+      id: 'files.download',
+      label: t('preview.download'),
+      icon: Download,
+      priority: EDITOR_PRIORITY.download,
+      onPress: () => startDownload(m, [path]),
+    });
+  }
+  items.push(...fileItems(m, pane, view, viewOnly));
   return (
     <div className="files-editor" data-autofocus tabIndex={-1} onMouseDown={() => !focused && terms.mutate(m, (l) => L.focusPane(l, pane))}>
-      <EditorBar m={m} pane={pane} view={view}>
-        <span className="spacer" />
-        {canDownload(m) && (
-          <button
-            className="icon"
-            title={t('preview.download')}
-            aria-label={t('preview.download')}
-            onClick={() => startDownload(m, [path])}
-          >
-            <Download />
-          </button>
-        )}
-      </EditorBar>
+      <PaneHeaderActions config={{ actions: items, order: 1 }} label={t('pane.actions')} />
       <div className="preview-body">
         <MediaView m={m} path={path} pane={pane} shown={shown} menu={() => openFileMenu(m, path)} />
       </div>
@@ -65,7 +91,7 @@ export function MediaFile({ m, pane, view, focused, shown = true }: PaneViewProp
   );
 }
 
-export interface TextEditorToolbarProps extends Pick<PaneViewProps, 'm' | 'pane' | 'view'> {
+export interface TextEditorHeaderProps extends Pick<PaneViewProps, 'm' | 'pane' | 'view'> {
   path: string;
   dirty: boolean;
   locked: boolean;
@@ -84,9 +110,11 @@ export interface TextEditorToolbarProps extends Pick<PaneViewProps, 'm' | 'pane'
   onSave: () => void;
 }
 
-/** Toolbar for a text/Markdown editor pane: dirty dot, read-only tag,
- * Markdown view modes, git diff shortcut, word wrap, revert, and save. */
-export function TextEditorToolbar({
+/** A text or Markdown editor's part of its pane's header: the unsaved dot
+ * and the read-only tag beside the title; Keep Open, Open Changes, word
+ * wrap, Load Again, Show in Explorer, the Markdown view (Preview, Split,
+ * Source: a fixed set, so a segmented control with its words) and Save. */
+export function TextEditorHeader({
   m,
   pane,
   view,
@@ -106,72 +134,96 @@ export function TextEditorToolbar({
   onSwitchMdMode,
   onReload,
   onSave,
-}: TextEditorToolbarProps) {
+}: TextEditorHeaderProps) {
+  // Whether the pane's menus offer Reveal in Finder.
+  useEffect(() => loadRevealable(m), [m]);
   const openChanges = quickDiff()?.openChanges;
-  return (
-    <EditorBar m={m} pane={pane} view={view}>
-      {dirty && (
-        <span className="files-dirty" title={t('files.unsaved')} aria-label={t('files.unsaved')}>
-          ●
-        </span>
-      )}
-      {locked && <Badge>{t('files.readOnly')}</Badge>}
-      <span className="spacer" />
-      {isMarkdown && isTextReady && (
+  const items: ActionBarItem[] = [];
+  const own = fileItems(m, pane, view, viewOnly);
+  const keep = own.find((i) => i.id === 'files.keep');
+  const revealItem = own.find((i) => i.id === 'files.reveal')!;
+  if (keep) items.push(keep);
+  if (changed > 0 && openChanges) {
+    items.push({
+      id: 'files.changes',
+      label: t('files.openChanges', { n: changed }),
+      icon: FileDiff,
+      priority: EDITOR_PRIORITY.changes,
+      onPress: () => openChanges(m, path),
+    });
+  }
+  if (isTextReady && showEditor) {
+    items.push({
+      id: 'files.wrap',
+      label: t('files.wordWrap'),
+      icon: WrapText,
+      pressed: wordWrap,
+      shortcut: keyLabel('alt+z'),
+      priority: EDITOR_PRIORITY.wrap,
+      onPress: () => setWordWrap(!wordWrap),
+    });
+  }
+  items.push({ id: 'files.revert', label: t('files.revert'), icon: RotateCcw, priority: EDITOR_PRIORITY.revert, onPress: onReload });
+  items.push(revealItem);
+  if (isMarkdown && isTextReady) {
+    items.push({
+      id: 'files.mode',
+      kind: 'custom',
+      label: t('files.markdown.modes'),
+      priority: EDITOR_PRIORITY.mode,
+      render: () => (
         <Segmented<MarkdownMode>
           size="sm"
           aria-label={t('files.markdown.modes')}
+          data-md-modes=""
           value={mdMode}
           onChange={onSwitchMdMode}
           options={[
             {
               value: 'preview',
-              label: <Eye role="img" aria-label={t('files.markdown.preview')} />,
+              label: t('files.markdown.previewShort'),
               title: `${t('files.markdown.preview')} (${keyLabel(PREVIEW_KEY)})`,
             },
-            { value: 'split', label: <Columns2 role="img" aria-label={t('files.markdown.split')} />, title: t('files.markdown.split') },
-            { value: 'source', label: <CodeIcon role="img" aria-label={t('files.markdown.source')} />, title: t('files.markdown.source') },
+            { value: 'split', label: t('files.markdown.splitShort'), title: t('files.markdown.split') },
+            { value: 'source', label: t('files.markdown.sourceShort'), title: t('files.markdown.source') },
           ]}
         />
-      )}
-      {changed > 0 && openChanges && (
-        <button
-          className="icon"
-          title={t('files.openChanges', { n: changed })}
-          aria-label={t('files.openChanges', { n: changed })}
-          onClick={() => openChanges(m, path)}
-        >
-          <FileDiff />
-        </button>
-      )}
-      {isTextReady && showEditor && (
-        <button
-          type="button"
-          className={`icon ${wordWrap ? 'on' : ''}`}
-          title={`${t('files.wordWrap')} (${keyLabel('alt+z')})`}
-          aria-label={t('files.wordWrap')}
-          aria-pressed={wordWrap}
-          onClick={() => setWordWrap(!wordWrap)}
-        >
-          <WrapText />
-        </button>
-      )}
-      <button className="icon" title={t('files.revert')} aria-label={t('files.revert')} onClick={onReload}>
-        <RotateCcw />
-      </button>
-      {!viewOnly && (
-        <button
-          className="icon"
-          title={t('files.save')}
-          aria-label={t('files.save')}
-          disabled={saving || !isCurrentLoaded || statusKind !== 'ready' || !dirty || locked}
-          onClick={onSave}
-        >
-          <Save />
-        </button>
-      )}
-    </EditorBar>
-  );
+      ),
+    });
+  }
+  if (!viewOnly) {
+    const why: DisabledReason | undefined = saving
+      ? 'running'
+      : locked
+        ? { text: t('files.readOnly') }
+        : !isCurrentLoaded || statusKind !== 'ready' || !dirty
+          ? { text: t('files.saveNothing') }
+          : undefined;
+    items.push({
+      id: 'files.save',
+      label: t('files.save'),
+      icon: Save,
+      shortcut: SAVE_KEY(),
+      priority: EDITOR_PRIORITY.save,
+      disabledReason: why,
+      busy: saving,
+      onPress: onSave,
+    });
+  }
+  const status =
+    dirty || locked ? (
+      <>
+        {dirty && (
+          <Tooltip content={t('files.unsaved')}>
+            <span className="files-dirty" role="img" aria-label={t('files.unsaved')}>
+              ●
+            </span>
+          </Tooltip>
+        )}
+        {locked && <Badge>{t('files.readOnly')}</Badge>}
+      </>
+    ) : undefined;
+  return <PaneHeaderActions config={{ status, actions: items }} label={t('pane.actions')} />;
 }
 
 export interface EditorStatusBannersProps {
@@ -189,7 +241,8 @@ export interface EditorStatusBannersProps {
   onDismissConflict: (disk: string | undefined) => void;
 }
 
-/** Conflict alert, mixed-EOL callout, and non-text / error / loading notes. */
+/** The conflict and line endings' notices (the kit's NoticeBar, one line
+ * under the header), and the notes in place of a file that is not text. */
 export function EditorStatusBanners({
   m,
   pane,
@@ -219,26 +272,26 @@ export function EditorStatusBanners({
   return (
     <>
       {status.kind === 'conflict' && (
-        <div className="files-conflict" role="alert">
-          <span>{t(status.removed ? 'files.conflict.removed' : 'files.conflict.changed', { name })}</span>
-          <span className="spacer" />
-          <button className="btn" onClick={onReload}>
-            {t('files.conflict.reload')}
-          </button>
-          {!locked && (
-            <button className="primary danger" onClick={onOverwrite}>
-              {t('files.conflict.overwrite')}
-            </button>
-          )}
-          <button className="btn" onClick={() => onDismissConflict(status.disk)}>
-            {t('files.conflict.keep')}
-          </button>
-        </div>
+        // The file changed on the machine: its version (Load Theirs) or
+        // this one written over it (Overwrite), or keep editing and decide
+        // at the next save.
+        <NoticeBar
+          tone="warning"
+          text={t(status.removed ? 'files.conflict.removed' : 'files.conflict.changed', { name })}
+          actions={[
+            { label: t('files.conflict.reload'), onPress: onReload, 'data-action': 'theirs' },
+            ...(locked ? [] : [{ label: t('files.conflict.overwrite'), onPress: onOverwrite, 'data-action': 'mine' }]),
+          ]}
+          onDismiss={() => onDismissConflict(status.disk)}
+          dismissLabel={t('files.conflict.keep')}
+          data-notice="conflict"
+        />
       )}
       {mixed && isTextReady && showEditor && (
-        <div className="callout eol-note" role="note">
-          {t(eolMode === 'readOnly' ? 'eol.readOnly' : eolMode === 'unify' ? 'eol.unify' : 'eol.keep', { name })}
-        </div>
+        <NoticeBar
+          text={t(eolMode === 'readOnly' ? 'eol.readOnly' : eolMode === 'unify' ? 'eol.unify' : 'eol.keep', { name })}
+          data-notice="eol"
+        />
       )}
       {(status.kind === 'binary' || status.kind === 'tooLarge') &&
         (status.sqlite ? (

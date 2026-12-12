@@ -6,6 +6,7 @@
 // downgrade sequence numbers (`seq >= lastSeq`) and optional expiry timestamps.
 import { createHash, createPublicKey, sign, verify, type KeyObject } from 'node:crypto';
 import { z } from 'zod';
+import { catalogModelsSchema, type CatalogModel } from './model-catalog.ts';
 
 /** Supported manifest schema version. */
 export const MANIFEST_VERSION = 1 as const;
@@ -76,6 +77,7 @@ export interface AiRuntimePin {
 export interface ModelCatalogPin {
   readonly version: string;
   readonly sha256: string;
+  readonly models?: readonly CatalogModel[];
 }
 
 export interface DepsManifestArtifacts {
@@ -208,6 +210,7 @@ const aiRuntimePinSchema = z.object({
 const modelCatalogPinSchema = z.object({
   version: versionTagSchema,
   sha256: sha256Schema,
+  models: catalogModelsSchema.optional(),
 });
 
 const manifestV1Schema = z.object({

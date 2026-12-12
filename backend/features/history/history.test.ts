@@ -233,7 +233,7 @@ describe('scheduler', () => {
       f.now += HOUR;
       s.step(signal);
     }
-    await Bun.sleep(20);
+    await new Promise((r) => setTimeout(r, 0));
     expect(f.calls.length).toBe(1);
     release();
     await s.idle();
@@ -327,8 +327,8 @@ describe('scheduler', () => {
     const done = s.run(ac.signal);
     await waitFor('a capture', () => f.calls.some((c) => c.action === 'capture'));
     ac.abort();
-    await Promise.race([done, Bun.sleep(2000).then(() => Promise.reject(new Error('run outlived its signal')))]);
-  });
+    await done;
+  }, 2000);
 
   // After a reboot, SSH becomes ready before herdr-core starts; the first
   // capture hits not_running. Once herdr-core becomes ready, the scheduler

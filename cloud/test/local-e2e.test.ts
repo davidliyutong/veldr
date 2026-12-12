@@ -5,7 +5,7 @@ import { describe, expect, test } from 'bun:test';
 import { runLocalDebugFlow } from '../local/client';
 import { startMockOidcServer } from '../local/mock-oidc';
 import { startLocalCloudServer } from '../local/server';
-import { OIDC_STATE_COOKIE_NAME, SESSION_COOKIE_NAME } from '../src/brand';
+import { OIDC_STATE_COOKIE_NAME, SESSION_COOKIE_NAME, SLUG } from '../src/brand';
 
 describe('Local Cloud server, static SPA, mock OIDC IdP & client full end-to-end flow', () => {
   test('exercises bootstrap, password login, device-code, Hub publish, QR pairing PoP, push relay, WS SDP/ICE, lease renewal, and cloud revoke', async () => {
@@ -47,7 +47,7 @@ describe('Local Cloud server, static SPA, mock OIDC IdP & client full end-to-end
   });
 
   test('serves static SPA assets with fallback, allows local dev CORS origins, and integrates with loopback mock OIDC IdP', async () => {
-    const tmpWeb = mkdtempSync(join(tmpdir(), 'veldr-cloud-web-'));
+    const tmpWeb = mkdtempSync(join(tmpdir(), `${SLUG}-cloud-web-`));
     writeFileSync(join(tmpWeb, 'index.html'), '<!doctype html><html><body>cloud-portal-spa</body></html>');
 
     const oidcServer = await startMockOidcServer({

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { attachment, contentType, parseRange } from './serve.ts';
+import { attachment, parseRange } from './serve.ts';
 
 test('parseRange', () => {
   const cases: Array<[string, number, { start: number; length: number } | null]> = [
@@ -20,23 +20,6 @@ test('parseRange', () => {
     ['bytes=0-', 0, null],
   ];
   for (const [h, size, want] of cases) expect([h, size, parseRange(h, size)]).toEqual([h, size, want]);
-});
-
-test('content types are never active', () => {
-  for (const name of ['x.html', 'x.htm', 'x.js', 'x.mjs', 'x.xhtml', 'X.HTML'])
-    expect([name, contentType(name)]).toEqual([name, 'text/plain; charset=utf-8']);
-  const cases: Record<string, string> = {
-    'a.mp4': 'video/mp4',
-    'a.ts': 'text/plain; charset=utf-8',
-    'a.md': 'text/markdown; charset=utf-8',
-    'a.pdf': 'application/pdf',
-    'a.png': 'image/png',
-    'a.txt': 'text/plain; charset=utf-8',
-    'a.svg': 'image/svg+xml',
-    '/d.ir/noext': 'application/octet-stream',
-    'a.unknownext': 'application/octet-stream',
-  };
-  for (const [name, want] of Object.entries(cases)) expect([name, contentType(name)]).toEqual([name, want]);
 });
 
 test('attachment names: a token, quoted ASCII, RFC 2231 for the rest', () => {

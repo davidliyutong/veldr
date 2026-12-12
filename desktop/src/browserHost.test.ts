@@ -175,7 +175,10 @@ class FakeView implements BrowserWebContentsViewLike {
   readonly createOpts: CreateBrowserViewOptions;
   readonly adopted: boolean;
   bounds: ViewRect | null = null;
+  boundsCalls = 0;
   visible = false;
+  visibleCalls: boolean[] = [];
+  backgroundColor?: string;
 
   constructor(opts: CreateBrowserViewOptions) {
     this.createOpts = opts;
@@ -191,9 +194,14 @@ class FakeView implements BrowserWebContentsViewLike {
   }
   setBounds(rect: ViewRect) {
     this.bounds = { ...rect };
+    this.boundsCalls++;
   }
   setVisible(visible: boolean) {
     this.visible = visible;
+    this.visibleCalls.push(visible);
+  }
+  setBackgroundColor(color: string) {
+    this.backgroundColor = color;
   }
 }
 
@@ -251,6 +259,7 @@ class FakeHostWindow implements BrowserHostWindowLike {
   scaleFactor = 1;
   readonly children: FakeView[] = [];
   readonly sent: Array<{ channel: string; payload: unknown }> = [];
+  onSend?: (channel: string, payload: unknown) => void;
   focusContentsCount = 0;
 
   constructor(readonly id: string) {}
@@ -273,6 +282,7 @@ class FakeHostWindow implements BrowserHostWindowLike {
   }
   send(channel: string, payload: unknown) {
     this.sent.push({ channel, payload });
+    this.onSend?.(channel, payload);
   }
 }
 
@@ -452,11 +462,20 @@ test('nav state events, favicon capture (bounded 32 KiB), view focus, and shortc
 
   // Serve valid small PNG favicon.
   const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  let resolveHugeFetch!: () => void;
+  const hugeFetched = new Promise<void>((r) => (resolveHugeFetch = r));
   ses.fetchImpl = async (url) => {
     if (url === 'https://example.com/favicon.png') {
       return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } });
     }
+    resolveHugeFetch();
     return new Response(new Uint8Array(32 * 1024 + 1), { status: 200, headers: { 'content-type': 'image/png' } });
+  };
+
+  let resolveFaviconSent!: () => void;
+  const faviconSent = new Promise<void>((r) => (resolveFaviconSent = r));
+  main.onSend = (ch, payload) => {
+    if (ch === channels.browserNavState && (payload as BrowserNavState).favicon) resolveFaviconSent();
   };
 
   view.webContents.back = true;
@@ -468,7 +487,7 @@ test('nav state events, favicon capture (bounded 32 KiB), view focus, and shortc
   view.webContents.emit('page-title-updated', {}, 'Example Page');
   view.webContents.emit('did-stop-loading');
   view.webContents.emit('page-favicon-updated', {}, ['https://example.com/favicon.png']);
-  await new Promise((r) => setTimeout(r, 10));
+  await faviconSent;
 
   const navEvents = main.sent.filter((m) => m.channel === channels.browserNavState).map((m) => m.payload as BrowserNavState);
   assert.ok(navEvents.length >= 4);
@@ -484,7 +503,9 @@ test('nav state events, favicon capture (bounded 32 KiB), view focus, and shortc
   // Oversized favicon (> 32 KiB) is ignored without clobbering.
   const prevFavicon = last.favicon;
   view.webContents.emit('page-favicon-updated', {}, ['https://example.com/huge.png']);
-  await new Promise((r) => setTimeout(r, 10));
+  await hugeFetched;
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
   const afterHuge = main.sent
     .filter((m) => m.channel === channels.browserNavState)
     .map((m) => m.payload as BrowserNavState)
@@ -976,7 +997,7 @@ test("a Web App view's favicon is offered as the app's icon; other views' are no
   f.host.place('main', 'tab', { x: 0, y: 0, width: 400, height: 300 });
   f.createdViews[0]!.webContents.emit('page-favicon-updated', {}, [icon]);
   f.createdViews[1]!.webContents.emit('page-favicon-updated', {}, [icon]);
-  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setImmediate(r));
   assert.deepEqual(offered, [['chat', icon]]);
 });
 
@@ -1046,7 +1067,7 @@ test('hidden browser view ignores focus, frozen view awaits unfreeze before visi
   assert.equal(f.host.inspect('hid')?.state, 'frozen');
   f.host.place('main', 'hid', showRect);
   assert.equal(hidView!.visible, false, 'stays hidden until CDP thaw completes');
-  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setImmediate(r));
   assert.equal(hidView!.visible, true, 'becomes visible after thaw');
 
   // Hide hidView again, then clear 'work' partition data.
@@ -1060,4 +1081,35 @@ test('hidden browser view ignores focus, frozen view awaits unfreeze before visi
   assert.equal(f.host.inspect('hid')?.state, 'unloaded', 'hidden view in cleared profile is unloaded');
   assert.equal(visView!.webContents.reloadCount, reloadsBefore + 1, 'visible view in cleared profile is reloaded');
   assert.equal(defView!.webContents.reloadCount, defReloadsBefore, 'other partition view is untouched');
+});
+
+test('deduplicates unchanged setBounds and redundant setVisible calls and updates view background colors', async () => {
+  const f = await createFixture();
+  const rect = { x: 10, y: 20, width: 900, height: 700 };
+  f.host.create('main', { viewId: 'chatgpt', url: 'https://chatgpt.com/', isApp: true });
+
+  // First show materializes (initial setVisible(false) + setBounds + setVisible(true)).
+  f.host.place('main', 'chatgpt', rect);
+  const view = f.createdViews[0]!;
+  assert.equal(view.boundsCalls, 1);
+  assert.deepEqual(view.visibleCalls, [false, true]);
+
+  // Repeating identical show rect does NOT call setBounds or setVisible again.
+  f.host.place('main', 'chatgpt', rect);
+  assert.equal(view.boundsCalls, 1);
+  assert.deepEqual(view.visibleCalls, [false, true]);
+
+  // Repeated hide calls setVisible(false) only once.
+  f.host.place('main', 'chatgpt', null);
+  f.host.place('main', 'chatgpt', null);
+  assert.deepEqual(view.visibleCalls, [false, true, false]);
+
+  // Switching back to the same rect skips redundant setBounds and calls setVisible(true) once.
+  f.host.place('main', 'chatgpt', rect);
+  assert.equal(view.boundsCalls, 1);
+  assert.deepEqual(view.visibleCalls, [false, true, false, true]);
+
+  // Theme background color propagates to live views.
+  f.host.applyBackgroundColor('#111214');
+  assert.equal(view.backgroundColor, '#111214');
 });

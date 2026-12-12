@@ -88,6 +88,37 @@ describe('the stylesheets the app loads', () => {
     expect(bare).toEqual([]);
   });
 
+  it('size the kit’s icon buttons for a finger by where they are: a bar’s a bar high, the others a touch control', () => {
+    const css = (path: string) => readFileSync(resolve(REPO, path), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    /** The custom properties the rule of selector sets (the one that names it in its list). */
+    const vars = (text: string, selector: string) => {
+      const m = Array.from(text.matchAll(/([^{}]+)\{([^{}]*)\}/g)).find((r) =>
+        r[1]!
+          .split(',')
+          .map((s) => s.trim())
+          .includes(selector),
+      );
+      return Object.fromEntries(
+        (m?.[2] ?? '')
+          .split(';')
+          .map((d) => d.split(':').map((s) => s.trim()))
+          .filter(([k]) => k?.startsWith('--')),
+      );
+    };
+    // The kit's button is as large as these say (web/src/ui/ui.css).
+    const kit = css('web/src/ui/ui.css');
+    expect(kit).toMatch(/\.ui-icon-button \{[^}]*width: var\(--ui-icon-button-size\);[^}]*height: var\(--ui-icon-button-size\);/);
+    expect(kit).toMatch(/\.ui-icon-button > :is\(svg, img, \.lucide\) \{[^}]*width: var\(--ui-icon-button-icon\);/);
+    const bar = { '--ui-icon-button-size': 'var(--touch-bar)', '--ui-icon-button-icon': 'var(--ic)' };
+    const control = { '--ui-icon-button-size': 'var(--touch-ctl)', '--ui-icon-button-icon': 'var(--ic)' };
+    expect(vars(css('mobile/src/ui/appBar.css'), '.m-bar-row .ui-icon-button[data-size]')).toEqual(bar);
+    expect(vars(css('mobile/src/styles/dialog.css'), '.modal.dialog .modal-head .ui-icon-button[data-size]')).toEqual(bar);
+    for (const place of ['.m-content', '.m-hint', '.m-session-error']) {
+      expect(vars(css('mobile/src/ui/page.css'), `${place} .ui-icon-button[data-size]`)).toEqual(control);
+    }
+    expect(vars(css('mobile/src/ui/notices.css'), '.m-notice .ui-icon-button[data-size]')).toEqual(control);
+  });
+
   it('finds a hover style outside the media query', () => {
     expect(hoverRules('a:hover { color: red }\n@media (hover: hover) { b:hover, c { color: red } }\nd:not(:hover) {}')).toEqual([
       { selector: 'a:hover', within: [] },

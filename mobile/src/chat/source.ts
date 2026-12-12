@@ -1,5 +1,5 @@
-// A chat's source on the phone: the desktop app's chat source
-// (web/src/plugins/chat/chatSource.ts ChatSourceCore) on the phone's chat
+// A chat's source on the phone: the shared chat source core
+// (web/src/conversation/chatSourceCore.ts ChatSourceCore) on the phone's chat
 // connection (connection.ts) and operations. It loads a chat as the desktop
 // app does: cold, its last INITIAL_TAIL_EVENTS stored events, replayed into
 // the view at once; older ones a page at a time as the user scrolls up
@@ -12,9 +12,8 @@
 // removed forgets its), so that coming back attaches after the last of them
 // rather than loading the chat again.
 import { useEffect, useState } from 'react';
-import { ChatSourceCore, type ChatSourceHost, type DetachedSnapshot, type EventsPage } from '../../../web/src/plugins/chat/chatSource.ts';
-import { CommandError } from '../../../web/src/plugins/chat/connection.ts';
-import type { Event } from '../../../web/src/plugins/chat/protocol.ts';
+import type { Event, EventsPage } from '../../../web/src/conversation/chatProtocol.ts';
+import { ChatSourceCore, CommandError, type ChatSourceHost, type DetachedSnapshot } from '../../../web/src/conversation/chatSourceCore.ts';
 import type { ChatSource, WindowState } from '../../../web/src/conversation/source.ts';
 import type { SourceEvent } from '../../../web/src/conversation/model.ts';
 import { inClientScope, onForgetClientScope, scopedKey } from '../../../web/src/lib/clientScope.ts';

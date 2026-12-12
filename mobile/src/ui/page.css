@@ -88,9 +88,10 @@
   width: var(--ic);
   height: var(--ic);
 }
-/* A press is the hover grey, the row picked the selection grey (the kit's
-   hover tint applies only where a pointer hovers, web/src/ui/ui.css). */
-.m-rows.ui-list > .ui-row.openable:active {
+/* A press is the hover grey (not on a sheet's item that cannot act), the
+   row picked the selection grey (the kit's hover tint applies only where a
+   pointer hovers, web/src/ui/ui.css). */
+.m-rows.ui-list > .ui-row.openable:not([data-disabled]):active {
   background: var(--bg-2);
 }
 .m-rows.ui-list > .ui-row.selected {
@@ -138,7 +139,7 @@
 }
 
 /* ---- controls at a finger's size (a chat's own keep theirs) ---- */
-.m-content button:not(.icon):not(.ui-row-main):not(.switch),
+.m-content button:not(.ui-icon-button):not(.ui-row-main):not(.switch),
 .m-content .btn {
   min-height: var(--touch-ctl);
   line-height: calc(var(--touch-ctl) - 2px);
@@ -149,9 +150,15 @@
   padding: 0 12px;
   border-radius: 0;
 }
-.m-content .icon {
-  min-width: var(--touch-ctl);
-  height: var(--touch-ctl);
+/* The kit's icon buttons (IconButton) in a page, its notes and hints: a
+   touch control square, the icon the kit's full size, whether the place
+   is a row's or a head's: the kit's two sizes are a pointer's. A bar's are
+   a bar high (appBar.css). */
+.m-content .ui-icon-button[data-size],
+.m-hint .ui-icon-button[data-size],
+.m-session-error .ui-icon-button[data-size] {
+  --ui-icon-button-size: var(--touch-ctl);
+  --ui-icon-button-icon: var(--ic);
 }
 
 /* ---- notes and forms ---- */
@@ -242,11 +249,6 @@
 .m-session-error-text {
   flex: 1;
   min-width: 0;
-}
-.m-session-error > button.icon {
-  flex: none;
-  min-width: var(--touch-ctl);
-  height: var(--touch-ctl);
 }
 /* A hint of a gesture (GestureHint.tsx): a quiet line, dismissed with ×. */
 .m-hint {

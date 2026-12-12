@@ -2,7 +2,8 @@
 // machine whose scope the page shows (else the workspace's), how many snapshots of terminal output it keeps and their
 // size, whether the terminal core restores screens itself (its own
 // restore_screen, which this app only reads), and a button that removes
-// the snapshots after asking.
+// the snapshots after asking: a setting's row, the terminals' snapshots
+// listed under it, each with its own Clear (its button and its menu).
 import { useEffect, useState } from 'react';
 import { Trash2 } from 'lucide-react';
 import { t } from '../../i18n';
@@ -11,7 +12,8 @@ import { formatSize } from '../../lib/files';
 import { terminalTitle } from '../../lib/machine';
 import { useStore } from '../../state/store';
 import { terms } from '../../state/terms';
-import { List, ListRow } from '../../ui';
+import { SettingItem } from '../../components/settings/SettingItem';
+import { disabledTriggerProps, IconButton, List, ListRow, openMenu, Tooltip, type DisabledReason } from '../../ui';
 import type { PluginSettingsProps } from '../api';
 import { clearHistory, historyErrorText, listHistory, type HistoryEntry, type HistoryList } from './api';
 import { historyCleared } from './follow';
@@ -111,54 +113,75 @@ export function HistorySettingsExtra({ viewOnly, machine: scope }: PluginSetting
         : totals.count === 0
           ? t('history.settings.none', { machine })
           : t('history.settings.count', { machine, count: totals.count, size: formatSize(totals.bytes) });
+  const clearReason: DisabledReason | undefined = viewOnly
+    ? 'viewOnly'
+    : busy
+      ? 'running'
+      : !m || !totals?.count
+        ? { text: summary }
+        : undefined;
+  const oneReason: DisabledReason | undefined = viewOnly ? 'viewOnly' : busy ? 'running' : undefined;
   return (
-    <div className="setting" data-history-saved>
-      <h4 className="settings-group">{t('history.settings.saved')}</h4>
-      <p className="settings-note" data-summary>
-        {summary}
-      </p>
+    <SettingItem
+      data-history-saved=""
+      title={t('history.settings.saved')}
+      description={<span data-summary="">{summary}</span>}
+      control={
+        <Tooltip disabledReason={clearReason}>
+          <button type="button" className="sm" data-action="clear" {...disabledTriggerProps(clearReason)} onClick={() => void clear()}>
+            <Trash2 aria-hidden /> {t('history.settings.clear')}
+          </button>
+        </Tooltip>
+      }
+      wide={
+        m && list && list.terminals.length > 0 ? (
+          <List label={t('history.settings.saved')} flush>
+            {list.terminals.map((entry) => {
+              const bytes = (entry.at > 0 ? entry.bytes : 0) + (entry.previous?.bytes ?? 0);
+              const name = terminalTitle(terms.terminal(m, entry.terminal), entry.terminal);
+              const label = t('history.settings.clearOneLabel', { terminal: name });
+              return (
+                <ListRow
+                  key={entry.terminal}
+                  data-history-terminal={entry.terminal}
+                  title={name}
+                  meta={formatSize(bytes)}
+                  onContextMenu={(e) =>
+                    openMenu(e, [
+                      {
+                        label: t('history.settings.clearOne'),
+                        icon: <Trash2 />,
+                        disabledReason: oneReason,
+                        run: () => void clearOne(entry),
+                      },
+                    ])
+                  }
+                  actions={
+                    <IconButton
+                      icon={Trash2}
+                      label={label}
+                      data-action="clear-one"
+                      disabledReason={oneReason}
+                      onPress={() => void clearOne(entry)}
+                    />
+                  }
+                />
+              );
+            })}
+          </List>
+        ) : undefined
+      }
+    >
       {list && (
         <p className="settings-note" data-restore-screen={list.restoreScreen ? 'on' : 'off'}>
           {t(list.restoreScreen ? 'history.settings.restoreScreenOn' : 'history.settings.restoreScreenOff', { machine })}
         </p>
       )}
-      <div className="setting-control row-gap">
-        <button data-action="clear" disabled={viewOnly || busy || !m || !totals?.count} onClick={() => void clear()}>
-          <Trash2 /> {t('history.settings.clear')}
-        </button>
-      </div>
-      {m && list && list.terminals.length > 0 && (
-        <List label={t('history.settings.saved')} flush>
-          {list.terminals.map((entry) => {
-            const bytes = (entry.at > 0 ? entry.bytes : 0) + (entry.previous?.bytes ?? 0);
-            const name = terminalTitle(terms.terminal(m, entry.terminal), entry.terminal);
-            return (
-              <ListRow
-                key={entry.terminal}
-                data-history-terminal={entry.terminal}
-                title={name}
-                meta={formatSize(bytes)}
-                actions={
-                  <button
-                    type="button"
-                    className="sm"
-                    data-action="clear-one"
-                    disabled={viewOnly || busy}
-                    onClick={() => void clearOne(entry)}
-                  >
-                    <Trash2 /> {t('history.settings.clearOne')}
-                  </button>
-                }
-              />
-            );
-          })}
-        </List>
-      )}
       {removed !== undefined && (
-        <p className="settings-note" data-removed>
+        <p className="settings-note" data-removed role="status">
           {t('history.settings.removed', { count: removed })}
         </p>
       )}
-    </div>
+    </SettingItem>
   );
 }

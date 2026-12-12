@@ -214,13 +214,9 @@ async function dial(host: string, port: number) {
     s,
     async line(text: string): Promise<string> {
       s.write(text + '\n');
-      const deadline = Date.now() + 5000;
       while (!buf.includes('\n')) {
-        if (ended || Date.now() > deadline) throw new Error(`no answer to ${text}`);
-        await new Promise<void>((r) => {
-          waiters.push(r);
-          setTimeout(r, 100);
-        });
+        if (ended) throw new Error(`no answer to ${text}`);
+        await new Promise<void>((r) => waiters.push(r));
       }
       const i = buf.indexOf('\n');
       const l = buf.slice(0, i);
@@ -293,22 +289,46 @@ test('forward', async () => {
 // listen leaves the next ask to try again.
 test('one forward per port', async () => {
   let fail = true;
+  let active = 0;
+  let peak = 0;
+  let calls = 0;
+  let gate = Promise.withResolvers<void>();
   const t = await setup({
     listen: async (pref) => {
-      await Bun.sleep(10);
-      if (fail) throw new Error('no port');
-      return listenLoopback(pref);
+      calls++;
+      active++;
+      peak = Math.max(peak, active);
+      try {
+        await gate.promise;
+        if (fail) throw new Error('no port');
+        return listenLoopback(pref);
+      } finally {
+        active--;
+      }
     },
   });
   const port = await echo();
   const ask = () => t.request('POST', '/api/m/x/p/browser/forwards', { body: JSON.stringify({ port }) });
-  const failed = await Promise.all([ask(), ask()]);
+  const failing = Promise.all([ask(), ask()]);
+  await waitFor('first listen call', () => calls === 1);
+  await new Promise((r) => setTimeout(r, 0));
+  gate.resolve();
+  const failed = await failing;
+  expect(peak).toBe(1);
   expect(failed.map((r) => [r.status, r.body.error])).toEqual([
     [400, 'listen'],
     [400, 'listen'],
   ]);
   fail = false;
-  const made = await Promise.all([ask(), ask(), ask()]);
+  const callsBeforeMake = calls;
+  gate = Promise.withResolvers<void>();
+  const making = Promise.all([ask(), ask(), ask()]);
+  await waitFor('make listen call', () => calls === callsBeforeMake + 1);
+  await new Promise((r) => setTimeout(r, 0));
+  gate.resolve();
+  const made = await making;
+  expect(calls).toBe(callsBeforeMake + 1);
+  expect(peak).toBe(1);
   expect(new Set(made.map((r) => r.body.local)).size).toBe(1);
   expect(t.forwards.list().length).toBe(1);
 });
@@ -446,19 +466,27 @@ test('idle is about use', async () => {
 // stopped, with the feature off none does, and none outlives the hub.
 test('reaper', async () => {
   const c = clock();
-  const t = await setup({ now: c.now, run: true, reapEveryMs: 10 });
+  const t = await setup({ now: c.now, run: true, reapEveryMs: 1 });
+  let reapTicks = 0;
+  const origReap = t.forwards.reap.bind(t.forwards);
+  t.forwards.reap = (...args) => {
+    reapTicks++;
+    return origReap(...args);
+  };
   const port = await echo();
   t.settings.set('browser.forwardIdle', '', 5);
   await forward(t, port);
   c.t += 4 * MIN;
-  await Bun.sleep(50);
+  const ticksBefore = reapTicks;
+  await waitFor('reap tick before idle deadline', () => reapTicks > ticksBefore);
   expect(t.forwards.list().length).toBe(1);
   c.t += 2 * MIN;
   await waitFor('reaped', () => t.forwards.list().length === 0);
   t.settings.set('browser.forwardIdle', '', 0);
   await forward(t, port);
   c.t += 48 * 60 * MIN;
-  await Bun.sleep(50);
+  expect(t.hasReapTimer()).toBe(false);
+  expect(t.forwards.reap(0)).toBe(0);
   expect(t.forwards.list().length).toBe(1);
   t.settings.set('plugins.browser.enabled', '', false);
   await waitFor('ended with the feature off', () => t.forwards.list().length === 0);
@@ -690,7 +718,7 @@ test('manual forwards, label sanitization, and lifecycle', async () => {
   expect(sanitizeLabel('a'.repeat(80))).toBe('a'.repeat(MAX_LABEL_LEN));
 
   const c = clock();
-  const t = await setup({ now: c.now, run: true, reapEveryMs: 10 });
+  const t = await setup({ now: c.now, run: true, reapEveryMs: 1 });
   t.settings.set('browser.forwardIdle', '', 5);
 
   const autoPort = await echo();

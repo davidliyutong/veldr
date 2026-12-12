@@ -21,6 +21,7 @@ import { basePage, layerUnderSheet, overlay, type NavEntry } from './app/nav.ts'
 import { navigateBack, useNavHistory } from './app/navigation.ts';
 import { useViewport } from './app/viewport.ts';
 import { t } from './i18n/index.ts';
+import { UiProvider } from '../../web/src/ui/UiProvider.tsx';
 import { buildAttentionInbox, buildWorkspaces, terminalDisplayName, type MobileWorkspace } from './model/workspaces.ts';
 import type { MobileOpsClient } from './ops/index.ts';
 import { updateAppBadge } from './push/localNotify.ts';
@@ -210,25 +211,27 @@ export function App({
   }, [layer, page.page]);
 
   return (
-    <AppContext.Provider value={services}>
-      <div className="m-shell" data-locale={locale} data-page={page.page}>
-        {page.page === 'home' && <HomePage workspaces={workspaces} machines={machines} attention={attention} />}
-        {page.page === 'chat' && (
-          <ChatSession key={`${page.machineId}:${page.chatId}`} machineId={page.machineId} chatId={page.chatId} workspaces={workspaces} />
-        )}
-        {page.page === 'terminal' && (
-          <TerminalSession
-            key={`${page.machineId}:${page.terminal}`}
-            machineId={page.machineId}
-            terminal={page.terminal}
-            workspaces={workspaces}
-          />
-        )}
-        {/* Keyed by kind, so that the layer a row's sheet opens over stays mounted. */}
-        {[under, layer].map(
-          (entry) => entry && <Layer key={entry.page} entry={entry} page={page} workspaces={workspaces} attention={attention} />,
-        )}
-      </div>
-    </AppContext.Provider>
+    <UiProvider locale={locale}>
+      <AppContext.Provider value={services}>
+        <div className="m-shell" data-locale={locale} data-page={page.page}>
+          {page.page === 'home' && <HomePage workspaces={workspaces} machines={machines} attention={attention} />}
+          {page.page === 'chat' && (
+            <ChatSession key={`${page.machineId}:${page.chatId}`} machineId={page.machineId} chatId={page.chatId} workspaces={workspaces} />
+          )}
+          {page.page === 'terminal' && (
+            <TerminalSession
+              key={`${page.machineId}:${page.terminal}`}
+              machineId={page.machineId}
+              terminal={page.terminal}
+              workspaces={workspaces}
+            />
+          )}
+          {/* Keyed by kind, so that the layer a row's sheet opens over stays mounted. */}
+          {[under, layer].map(
+            (entry) => entry && <Layer key={entry.page} entry={entry} page={page} workspaces={workspaces} attention={attention} />,
+          )}
+        </div>
+      </AppContext.Provider>
+    </UiProvider>
   );
 }

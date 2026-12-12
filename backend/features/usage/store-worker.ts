@@ -1,8 +1,8 @@
 import { hubWorker } from '#shared/lib/hub-worker.ts';
 import { StateWorker } from '#shared/lib/state-worker.ts';
 import type { Logger } from '#shared/lib/log.ts';
-import type { usageOperations } from '#hosts/common/hub-state-worker.ts';
 import type { Kept } from './history.ts';
+import type { UsageWorkerData, usageOperations } from './store-ops.ts';
 import type { HistoryRecords, UsageStore } from './store.ts';
 
 type Worker = StateWorker<ReturnType<typeof usageOperations>>;
@@ -16,7 +16,7 @@ export class WorkerStore implements UsageStore {
   constructor(file: string, log: Logger) {
     this.file = file;
     this.log = log;
-    if (file) this.worker = new StateWorker(() => hubWorker({ kind: 'usage', path: file }), log);
+    if (file) this.worker = new StateWorker(() => hubWorker<UsageWorkerData>({ kind: 'usage', path: file }), log);
   }
 
   private async use<T>(f: (worker: Worker, signal: AbortSignal) => Promise<T>): Promise<T | undefined> {

@@ -13,28 +13,21 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement, createRef } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { APP_SLUG } from '../brand';
-import {
-  clearDrafts,
-  Composer,
-  grow,
-  GROW_SLACK_PX,
-  matchSlashCommands,
-  placeConfigMenu,
-  UsageLine,
-  type ComposerProps,
-} from '../conversation/Composer';
+import { clearDrafts, Composer, grow, GROW_SLACK_PX, matchSlashCommands, UsageLine, type ComposerProps } from '../conversation/Composer';
 import { DRAFT_RETENTION_MS, draftOf, flushKeptDrafts, keepDraft, MAX_KEPT_DRAFTS } from '../conversation/composer/drafts';
 import { forgetClientScope } from '../lib/clientScope';
 import { setToastSink } from '../ui/toast';
-import { inPopoverCorridor } from '../conversation/ComposerControls';
-import { HOVER_CLOSE_MS } from '../components/useHoverOpen';
+import { HOVER_CLOSE_MS, HOVER_OPEN_MS } from '../ui/useHoverOpen';
 import { errorText } from '../conversation/parts';
 import { Conversation } from '../conversation/Conversation';
 import { clearInputHistory } from '../conversation/inputHistory';
 import { MAX_IMAGE, type ChatEvent, type ContentBlock, type SourceEvent } from '../conversation/model';
 import type { ChatSource, Delivery, FileSuggestion } from '../conversation/source';
 import { setLocale, t } from '../i18n';
-import { endPathsDrag, startPathsDrag } from '../pathsDrag';
+import { pathRef } from '../objects';
+import { endObjectDrag, objectClipboardData, startObjectDrag } from '../ui/objectTransfer';
+import { closeMenu, isItem, useMenu, type MenuItem } from '../contextMenu';
+import { tooltipText } from './tooltipText';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -86,11 +79,12 @@ afterEach(async () => {
   setLocale('en');
 });
 
-const q = <E extends Element = HTMLElement>(sel: string) => host.querySelector<E>(sel as never) as E | null;
-const qa = <E extends Element = HTMLElement>(sel: string) => Array.from(host.querySelectorAll<E>(sel as never)) as E[];
-const settle = (ms = 0) =>
+// The page's body: the kit's popovers (the lists, the cards) lie there.
+const q = <E extends Element = HTMLElement>(sel: string) => document.body.querySelector<E>(sel as never) as E | null;
+const qa = <E extends Element = HTMLElement>(sel: string) => Array.from(document.body.querySelectorAll<E>(sel as never)) as E[];
+const settle = () =>
   act(async () => {
-    await new Promise((r) => setTimeout(r, ms));
+    await new Promise((r) => setTimeout(r, 0));
   });
 async function show(source: ChatSource, viewOnly?: boolean, allowFull?: boolean) {
   await act(async () => root.render(createElement(Conversation, { source, kind: 'claude', viewOnly, allowFull })));
@@ -118,7 +112,10 @@ async function key(init: KeyboardEventInit) {
   await settle();
   return ev;
 }
-const options = () => qa('[role="option"]').map((o) => o.querySelector('.conv-menu-label')?.textContent);
+const options = () => qa('[role="option"]').map((o) => o.querySelector('.picker-label')?.textContent);
+/** An item of the open menu (the `+` button's: the kit's menu) by its name. */
+const plusItem = (label: string): MenuItem | undefined =>
+  (useMenu.getState().menu?.entries ?? []).filter(isItem).find((e) => e.label === label);
 const caps = (c: Partial<Record<string, boolean>>) => ({
   images: false,
   compact: false,
@@ -155,13 +152,11 @@ async function drop(files: File[]) {
 }
 /** Waits for the files to be read and drawn. */
 async function until(fn: () => unknown) {
-  await vi.waitFor(
-    async () => {
-      await settle();
-      expect(fn()).toBeTruthy();
-    },
-    { timeout: 3000 },
-  );
+  for (let i = 0; i < 100; i++) {
+    if (fn()) return;
+    await settle();
+  }
+  expect(fn()).toBeTruthy();
 }
 
 describe('a draft kept in the browser’s storage', () => {
@@ -253,7 +248,7 @@ describe('images', () => {
     // Images alone are a message too.
     await paste([png('alone.png')]);
     await until(() => qa('.conv-attachment').length === 1);
-    expect(q<HTMLButtonElement>('.conv-send')!.disabled).toBe(false);
+    expect(q('.conv-send')!.hasAttribute('aria-disabled')).toBe(false);
   });
 
   it('keep to the host’s limits and its types; text pasted with them stays the field’s', async () => {
@@ -298,6 +293,11 @@ describe('the list at the caret', () => {
     expect(options()).toEqual(['src/app.ts', 'src/api.ts']);
     const ta = field();
     expect(ta.getAttribute('aria-activedescendant')).toBe(qa('[role="option"]')[0].id);
+    // The kit's list in a popover over the page (the overlay stack's), the
+    // field keeping the keyboard.
+    const list = document.getElementById(ta.getAttribute('aria-controls')!)!;
+    expect(list.getAttribute('role')).toBe('listbox');
+    expect(list.closest('.ui-popover[data-float]')).not.toBeNull();
     await key({ key: 'ArrowDown' });
     expect(qa('[role="option"]')[1].getAttribute('aria-selected')).toBe('true');
     await key({ key: 'Enter' });
@@ -322,7 +322,7 @@ describe('the list at the caret', () => {
     await show(s);
     await type('/');
     expect(options()).toEqual(['/review', '/init', '/compact']);
-    expect(q('.conv-menu-hint')?.textContent).toBe('[pr]');
+    expect(q('[role="option"] .hint')?.textContent).toBe('[pr]');
     await type('/re');
     expect(options()).toEqual(['/review']);
     const esc = await key({ key: 'Escape' });
@@ -333,8 +333,10 @@ describe('the list at the caret', () => {
     expect(q('[role="listbox"]')).toBeNull();
     await type('');
     await type('/r');
+    await act(async () => field().focus());
     await click(qa('[role="option"]')[0]);
     expect(field().value).toBe('/review ');
+    expect(document.activeElement).toBe(field());
     // Compact, chosen: sent as compact.
     await type('/comp');
     await key({ key: 'Tab' });
@@ -410,8 +412,16 @@ describe('the chat’s options', () => {
     },
   ];
 
-  const menuOf = (cat: string) => document.body.querySelector<HTMLElement>(`.conv-select-menu[data-config="${cat}"]`);
+  // The kit's list of a dropdown, by the option's name (its accessible name).
+  const LABELS: Record<string, string> = {
+    model: 'conversation.config.model',
+    mode: 'conversation.config.mode',
+    thought_level: 'conversation.config.effort',
+  };
+  const menuOf = (cat: string) =>
+    document.body.querySelector<HTMLElement>(`[role="listbox"][aria-label="${t(LABELS[cat] as 'conversation.config.model')}"]`);
   const menuOptions = (cat: string) => Array.from(menuOf(cat)?.querySelectorAll<HTMLElement>('[role="option"]') ?? []);
+  const names = (cat: string) => menuOptions(cat).map((o) => o.querySelector('.picker-label')?.textContent);
 
   it.each([
     { locale: 'en', names: ['Plan mode', 'Auto mode', 'Full access', 'agent custom'] },
@@ -436,7 +446,7 @@ describe('the chat’s options', () => {
     const mode = q<HTMLButtonElement>('button.conv-select')!;
     expect(mode.textContent).toBe(names[1]);
     await click(mode);
-    expect(menuOptions('mode').map((o) => o.textContent)).toEqual(names);
+    expect(menuOptions('mode').map((o) => o.querySelector('.picker-label')?.textContent)).toEqual(names);
     await click(menuOptions('mode')[2]);
     expect(s.setConfig).toHaveBeenCalledWith('mode', 'bypassPermissions');
     await emit(s, info({ config: [{ ...modeConfig, currentValue: 'bypassPermissions' }] }));
@@ -444,7 +454,7 @@ describe('the chat’s options', () => {
     expect(t('vocab.chat.mode.plan')).toBe(names[0]);
   });
 
-  it('are chosen with custom selectors: the model, the effort where there is a choice, the mode in the view’s words', async () => {
+  it('are chosen with the kit’s dropdowns: the model, the effort where there is a choice, the mode in the view’s words', async () => {
     const s = new FakeSource();
     s.emit(info({ config }));
     await show(s);
@@ -454,10 +464,13 @@ describe('the chat’s options', () => {
     expect(model.dataset.value).toBe('claude-haiku-5-5');
     expect(model.textContent).toBe('Haiku');
     await click(model);
-    expect(menuOptions('model').map((o) => o.textContent)).toEqual(['Haiku', 'Opus']);
+    // The model's values are this session's (their header).
+    expect(names('model')).toEqual(['Haiku', 'Opus']);
+    expect(menuOf('model')!.closest('.ui-popover')!.textContent).toContain(t('conversation.config.modelSession'));
     await click(model); // close
+    expect(menuOf('model')).toBeNull();
     await click(mode);
-    expect(menuOptions('mode').map((o) => o.textContent)).toEqual([
+    expect(names('mode')).toEqual([
       t('vocab.chat.mode.default'),
       t('vocab.chat.mode.acceptEdits'),
       t('vocab.chat.mode.plan'),
@@ -474,7 +487,7 @@ describe('the chat’s options', () => {
     expect(menuOf('model')).toBeNull();
     // Shown as asked, and not changed again until the host took it.
     expect(model.dataset.value).toBe('claude-opus-5-5');
-    expect(model.disabled).toBe(true);
+    expect(model.getAttribute('aria-disabled')).toBe('true');
     await emit(
       s,
       info({
@@ -493,18 +506,16 @@ describe('the chat’s options', () => {
     );
     await act(async () => done());
     await settle();
-    expect(model.disabled).toBe(false);
+    expect(model.getAttribute('aria-disabled')).toBeNull();
     expect(model.dataset.value).toBe('claude-opus-5-5');
-    // The new model has a choice of effort, combined into the Model + Effort trigger and flyout submenu.
-    expect(qa('button.conv-select')).toHaveLength(2);
-    expect(model.dataset.effort).toBe('high');
-    expect(model.textContent).toContain('Opus');
-    expect(model.textContent).toContain('High');
-    await click(model);
-    const effortRow = document.body.querySelector<HTMLElement>('.conv-me-effort-row')!;
-    expect(effortRow).not.toBeNull();
-    await click(effortRow);
-    expect(menuOptions('thought_level').map((o) => o.textContent)).toEqual(['Low', 'High']);
+    // The new model has a choice of effort: its own dropdown beside the model's.
+    expect(qa<HTMLButtonElement>('button.conv-select').map((x) => x.dataset.config)).toEqual(['model', 'thought_level', 'mode']);
+    expect(model.textContent).toBe('Opus');
+    const effort = q<HTMLButtonElement>('button.conv-select[data-config="thought_level"]')!;
+    expect(effort.textContent).toBe('High');
+    expect(tooltipText(effort)).toContain(t('conversation.config.effortHint'));
+    await click(effort);
+    expect(names('thought_level')).toEqual(['Low', 'High']);
     await click(menuOptions('thought_level')[0]);
     expect(s.setConfig).toHaveBeenCalledWith('effort', 'low');
     s.setConfig.mockImplementationOnce(async () => {
@@ -543,56 +554,35 @@ describe('the chat’s options', () => {
     expect(btn.textContent).toBe('XHigh');
   });
 
-  it('support keyboard navigation and upward popover positioning near the bottom', async () => {
+  it('take the keyboard as every dropdown does, giving it back to their button', async () => {
     const s = new FakeSource();
     s.emit(info({ config }));
     await show(s);
     const model = q<HTMLButtonElement>('button.conv-select[data-config="model"]')!;
-    vi.spyOn(model, 'getBoundingClientRect').mockReturnValue({
-      left: 100,
-      right: 220,
-      top: 710,
-      bottom: 734,
-      width: 120,
-      height: 24,
-      x: 100,
-      y: 710,
-      toJSON: () => ({}),
-    });
-    await act(async () => {
-      model.focus();
-      model.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
-    });
+    const keyOn = (el: Element, k: string) =>
+      act(async () => void el.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })));
+    await act(async () => model.focus());
+    await keyOn(model, 'ArrowDown');
     await settle();
-    const popup = menuOf('model')!;
-    expect(popup).not.toBeNull();
-    expect(popup.dataset.placement).toBe('top');
-    expect(popup.style.bottom).toBeTruthy();
-    expect(document.activeElement).toBe(popup);
-    await act(async () => {
-      popup.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
-    });
+    expect(menuOf('model')).not.toBeNull();
+    // The list's search field has the keyboard (hidden in a short list).
+    const search = document.activeElement as HTMLElement;
+    expect(search.getAttribute('role')).toBe('combobox');
+    await keyOn(search, 'ArrowDown');
     expect(menuOptions('model')[1].classList.contains('active')).toBe(true);
-    await act(async () => {
-      popup.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-    });
+    await keyOn(search, 'Escape');
+    await settle();
     expect(menuOf('model')).toBeNull();
     expect(document.activeElement).toBe(model);
     // Open again and pick with Enter.
-    await act(async () => {
-      model.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
-    });
-    const popup2 = menuOf('model')!;
-    await act(async () => {
-      popup2.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
-    });
-    await act(async () => {
-      popup2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-    });
+    await keyOn(model, 'ArrowDown');
+    await settle();
+    const again = document.activeElement as HTMLElement;
+    await keyOn(again, 'End');
+    await keyOn(again, 'Enter');
     await settle();
     expect(s.setConfig).toHaveBeenCalledWith('model', 'claude-opus-5-5');
-    expect(placeConfigMenu({ left: 10, top: 20, right: 150, bottom: 44 }, 160, { width: 1024, height: 768 }).placement).toBe('bottom');
-    expect(placeConfigMenu({ left: 10, top: 700, right: 150, bottom: 724 }, 160, { width: 1024, height: 768 }).placement).toBe('top');
+    expect(document.activeElement).toBe(model);
   });
 
   it('that give full access are unavailable, saying why, while the machine does not allow it and read-only', async () => {
@@ -610,23 +600,31 @@ describe('the chat’s options', () => {
     };
     const s = new FakeSource();
     s.emit(info({ config: [modes] }));
+    const off = (el: HTMLElement) => el.getAttribute('aria-disabled') === 'true';
     const shown = async () => {
       const mode = q<HTMLButtonElement>('button.conv-select[data-config="mode"]')!;
-      if (!mode.disabled) await click(mode);
-      const opts = menuOptions('mode').map((o) => [o.dataset.value, o.textContent, o.getAttribute('aria-disabled') === 'true']);
+      if (!off(mode)) await click(mode);
+      const opts = menuOptions('mode').map((o) => [
+        o.dataset.value,
+        o.querySelector('.picker-label')?.textContent,
+        o.getAttribute('aria-disabled') === 'true',
+        o.querySelector('.picker-reason')?.textContent,
+      ]);
       if (menuOf('mode')) await click(mode);
       return { mode, options: opts };
     };
     await show(s, false, false);
     let { mode, options } = await shown();
     const fullName = t('vocab.chat.mode.full');
+    // Each says why it cannot be chosen, as its second line.
+    const why = t('conversation.config.fullOffHint');
     expect(options).toEqual([
-      ['default', t('vocab.chat.mode.default'), false],
-      ['full', t('conversation.config.fullOff', { name: fullName }), true],
-      ['yolo', t('conversation.config.fullOff', { name: 'YOLO' }), true],
+      ['default', t('vocab.chat.mode.default'), false, undefined],
+      ['full', fullName, true, why],
+      ['yolo', 'YOLO', true, why],
     ]);
-    expect(mode.title).toContain(t('conversation.config.fullOffHint'));
-    expect(mode.disabled).toBe(false);
+    expect(tooltipText(mode)).toContain(why);
+    expect(off(mode)).toBe(false);
     // Disabled options cannot be clicked.
     await click(mode);
     await click(menuOptions('mode')[1]);
@@ -636,15 +634,46 @@ describe('the chat’s options', () => {
     await show(s, false, true);
     ({ mode, options } = await shown());
     expect(options).toEqual([
-      ['default', t('vocab.chat.mode.default'), false],
-      ['full', fullName, false],
-      ['yolo', 'YOLO', false],
+      ['default', t('vocab.chat.mode.default'), false, undefined],
+      ['full', fullName, false, undefined],
+      ['yolo', 'YOLO', false, undefined],
     ]);
-    expect(mode.title).not.toContain(t('conversation.config.fullOffHint'));
-    // View only: nothing is chosen.
+    expect(tooltipText(mode)).not.toContain(why);
+    // The wheel never changes what an agent may do.
+    const wheel = new WheelEvent('wheel', { deltaY: 100, deltaMode: 1, bubbles: true, cancelable: true });
+    await act(async () => void mode.dispatchEvent(wheel));
+    expect(s.setConfig).not.toHaveBeenCalled();
+    // View only: nothing is chosen, and it says why.
     await show(s, true, true);
     ({ mode } = await shown());
-    expect(mode.disabled).toBe(true);
+    expect(off(mode)).toBe(true);
+    expect(tooltipText(mode)).toContain(t('ui.disabled.viewOnly'));
+  });
+});
+
+describe('Send', () => {
+  it('with nothing to send says so in its hint, stays focusable, and neither a press nor Enter sends', async () => {
+    const s = new FakeSource();
+    await show(s);
+    const send = q<HTMLButtonElement>('.conv-send')!;
+    expect(send.disabled).toBe(false);
+    expect(send.getAttribute('aria-disabled')).toBe('true');
+    expect(tooltipText(send)).toBe(`${t('conversation.sendHint')}${t('conversation.send.empty')}`);
+    await click(send);
+    await key({ key: 'Enter' });
+    expect(s.send).not.toHaveBeenCalled();
+    // With text it sends, and says no reason.
+    await type('hello');
+    expect(send.hasAttribute('aria-disabled')).toBe(false);
+    expect(tooltipText(send)).toBe(t('conversation.sendHint'));
+    await click(send);
+    expect(s.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('read-only says it is view only', async () => {
+    const s = new FakeSource();
+    await show(s, true);
+    expect(tooltipText(q('.conv-send')!)).toBe(`${t('conversation.sendHint')}${t('ui.disabled.viewOnly')}`);
   });
 });
 
@@ -655,9 +684,9 @@ describe('a message sent while a turn runs', () => {
     await show(s);
     const send = q<HTMLButtonElement>('.conv-send')!;
     expect(send.getAttribute('aria-label')).toBe(t('conversation.queue'));
-    expect(send.getAttribute('title')).toBe(t('conversation.queueHint', { agent: 'Claude Code' }));
     expect(field().placeholder).toBe(t('conversation.composer.queuePlaceholder', { agent: 'Claude Code' }));
     await type('and also this');
+    expect(tooltipText(send)).toBe(t('conversation.queueHint', { agent: 'Claude Code' }));
     await key({ key: 'Enter' });
     const [content, clientId, delivery] = s.send.mock.calls[0];
     expect(content).toEqual([{ type: 'text', text: 'and also this' }]);
@@ -691,12 +720,13 @@ describe('a message sent while a turn runs', () => {
     });
     await show(s);
     await type('more');
-    expect(q<HTMLButtonElement>('.conv-send')!.disabled).toBe(true);
+    expect(q('.conv-send')!.getAttribute('aria-disabled')).toBe('true');
+    expect(tooltipText(q('.conv-send')!)).toContain(t('conversation.send.working', { agent: 'Claude Code' }));
     expect(q('.conv-queued-item button')).toBeNull();
     // Compact waits for the turn's end too.
     await emit(s, info({ state: 'idle', capabilities: caps({ compact: true }) }));
     await type('/compact');
-    expect(q<HTMLButtonElement>('.conv-send')!.disabled).toBe(false);
+    expect(q('.conv-send')!.hasAttribute('aria-disabled')).toBe(false);
   });
 });
 
@@ -858,7 +888,7 @@ describe('a composer of another source', () => {
     const s = new FakeSource('field-1');
     const onSend = vi.fn();
     await renderComposer({ source: s, textOnly: true, placeholder: 'Type here', label: 'Send it', historyKey: 'shared', onSend });
-    expect(q('.conv-plus-btn')).toBeNull();
+    expect(q('[data-plus]')).toBeNull();
     expect(field().placeholder).toBe('Type here');
     expect(field().getAttribute('aria-label')).toBe('Send it');
     // Files dropped on the box are not taken, nor is the Markdown preview.
@@ -896,7 +926,7 @@ describe('a composer of another source', () => {
     const send = q<HTMLButtonElement>('.conv-send')!;
     expect(send.getAttribute('aria-label')).toBe(t('conversation.send'));
     await type('now');
-    expect(send.disabled).toBe(false);
+    expect(send.hasAttribute('aria-disabled')).toBe(false);
     const esc = await key({ key: 'Escape' });
     expect(esc.defaultPrevented).toBe(false);
     expect(s.cancel).not.toHaveBeenCalled();
@@ -1015,7 +1045,8 @@ describe('the box’s layout', () => {
     const row = q('.conv-input-row')!;
     expect(row.dataset.layout).toBe('stacked');
     const shown = Array.from(row.children).filter((c) => !(c as HTMLElement).hidden);
-    expect(shown.map((c) => c.className)).toEqual(['conv-field', 'conv-plus-btn', 'conv-input-actions']);
+    expect(shown.map((c) => c.className)).toEqual(['conv-field', 'ui-icon-button', 'conv-input-actions']);
+    expect(shown[1].hasAttribute('data-plus')).toBe(true);
     // Stop and Steer keep their names where a narrow pane shows their icons only.
     expect(q('.conv-stop')!.getAttribute('aria-label')).toBe(t('conversation.stop'));
     expect(q('.conv-stop .conv-action-label')!.textContent).toBe(t('conversation.stop'));
@@ -1029,7 +1060,7 @@ describe('the box’s layout', () => {
     expect(document.activeElement).toBe(field());
     field().blur();
     const onButton = new MouseEvent('mousedown', { bubbles: true, cancelable: true, button: 0 });
-    await act(async () => void q('.conv-plus-btn')!.dispatchEvent(onButton));
+    await act(async () => void q('[data-plus]')!.dispatchEvent(onButton));
     expect(onButton.defaultPrevented).toBe(false);
     expect(document.activeElement).not.toBe(field());
 
@@ -1154,7 +1185,7 @@ describe('a failed agent', () => {
     const banner = q('.conv-banner.error')!;
     expect(banner.textContent).toContain(message);
     expect(banner.textContent).not.toContain(t('conversation.error.not_found'));
-    expect(banner.querySelector('span')!.title).toBe(error.stderr);
+    expect(tooltipText(banner.querySelector('span')!)).toBe(error.stderr);
     expect(errorText(error, 'Claude Code', 'conversation.commandFailed')).toBe(t('conversation.error.not_found'));
   });
 });
@@ -1184,13 +1215,14 @@ describe('a read-only composer', () => {
     );
     await show(s, true);
     expect(field().disabled).toBe(true);
-    expect(q<HTMLButtonElement>('button.conv-select')!.disabled).toBe(true);
-    expect(q<HTMLButtonElement>('.conv-plus-btn')!.disabled).toBe(true);
-    expect(q<HTMLButtonElement>('.conv-send')!.disabled).toBe(true);
+    // Each says why (the page only views).
+    expect(q<HTMLButtonElement>('button.conv-select')!.getAttribute('aria-disabled')).toBe('true');
+    expect(q<HTMLButtonElement>('[data-plus]')!.getAttribute('aria-disabled')).toBe('true');
+    expect(q('.conv-send')!.getAttribute('aria-disabled')).toBe('true');
     expect(q('.conv-stop')).toBeNull();
     expect(q('.conv-queued-item button')).toBeNull();
     await paste([png('a.png')]);
-    await settle(20);
+    await settle();
     expect(qa('.conv-attachment')).toHaveLength(0);
   });
 });
@@ -1231,8 +1263,9 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     const ring = q<HTMLButtonElement>('.conv-ctx-ring-btn')!;
     expect(ring.getAttribute('role')).toBe('meter');
     expect(ring.getAttribute('aria-valuenow')).toBe('30');
+    // The kit's hover card: a press pins it.
     await click(ring);
-    const pop = document.body.querySelector<HTMLElement>('[data-popover="context"]')!;
+    const pop = document.body.querySelector<HTMLElement>('[data-popover="context"]')!.closest<HTMLElement>('.ui-popover')!;
     expect(pop).not.toBeNull();
     expect(pop.querySelector('.conv-ctx-pct')?.textContent).toBe('30%');
     expect(pop.querySelector('.conv-usage-cost')?.textContent).toBe('$0.75');
@@ -1261,11 +1294,11 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     });
     const btn = q<HTMLButtonElement>('button.conv-select[data-config="model"]')!;
     await click(btn);
-    const menu = document.body.querySelector<HTMLElement>('.conv-select-menu[data-config="model"]')!;
+    const menu = document.body.querySelector<HTMLElement>(`[role="listbox"][aria-label="${t('conversation.config.model')}"]`)!;
     const labels = Array.from(menu.querySelectorAll<HTMLElement>('[role="option"]')).map((o) => o.dataset.value);
     // Current model (Haiku) stays visible alongside the allowlisted Opus; Sonnet is hidden; no "More models" footer.
     expect(labels).toEqual(['claude-haiku-5-5', 'claude-opus-5-5']);
-    expect(menu.querySelector('.conv-select-manage')).toBeNull();
+    expect(menu.closest('.ui-popover')!.querySelector('.picker-footer')).toBeNull();
     // A model chosen, once the chat took it, is told (for chat.lastModel.<kind>).
     await click(menu.querySelector<HTMLElement>('[role="option"][data-value="claude-opus-5-5"]'));
     await settle();
@@ -1455,12 +1488,17 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       expect(field().value).toBe('check ');
       expect(qa('.conv-file-chip').map((c) => c.textContent)).toEqual(['my doc.md']);
 
-      // Attach-file item lives inside the `+` menu and works even when caps.images is false.
-      await click(q<HTMLButtonElement>('.conv-plus-btn')!);
-      const pickBtn = document.body.querySelector<HTMLButtonElement>('.conv-plus-menu [data-action="attach-files"]')!;
-      expect(pickBtn).not.toBeNull();
-      expect(document.body.querySelector('.conv-plus-menu [data-action="attach-images"]')).toBeNull();
-      await click(pickBtn);
+      // Attach-file item lives inside the `+` menu (the kit's) and works even when caps.images is false.
+      await click(q<HTMLButtonElement>('[data-plus]')!);
+      const pick = plusItem(t('conversation.attach.filesItem'))!;
+      expect(pick).toBeDefined();
+      expect(plusItem(t('conversation.attach.imagesItem'))).toBeUndefined();
+      await act(async () => {
+        closeMenu(true);
+        pick.run?.();
+      });
+      // The kit's popover at `+`, its filter taking the keyboard.
+      expect(document.body.querySelector('.ui-popover.conv-file-picker-popover')).not.toBeNull();
       await until(() => document.body.querySelector('.file-picker-row[data-path="/w/notes.md"]'));
       await click(document.body.querySelector('.file-picker-row[data-path="/w/notes.md"]'));
       await click(document.body.querySelector('.file-picker-foot .primary'));
@@ -1478,11 +1516,11 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     }
   });
 
-  it('attaches the file explorer’s rows of its machine dropped on it as files (folders too), refusing rows of another machine', async () => {
+  it('attaches the files and folders of its machine dropped on it as files, refusing another machine’s, saying why', async () => {
     const s = new FakeSource();
     await renderComposer({ source: s, base: { m: 'local', dir: '/w' }, chat: { config: [], commands: [], capabilities: caps({}) } });
     const box = q('.conv-box')!;
-    /** Drags rows of machine m from the explorer over the box and drops them. */
+    /** Drags files of machine m (the explorer's rows) over the box and drops them. */
     async function dropRows(m: string, paths: string[], dirs: string[] = []) {
       const data = new Map<string, string>();
       const dt = {
@@ -1494,21 +1532,33 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
         },
         getData: (type: string) => data.get(type) ?? '',
       };
-      startPathsDrag(dt as unknown as DataTransfer, { m, paths, dirs });
+      startObjectDrag(
+        dt as unknown as DataTransfer,
+        paths.map((p) => pathRef(m, p, dirs.includes(p))),
+      );
       const over = new Event('dragover', { bubbles: true, cancelable: true });
       Object.defineProperty(over, 'dataTransfer', { value: dt });
       await act(async () => void box.dispatchEvent(over));
+      const said = box.getAttribute('data-drop');
+      const hint = document.querySelector('.ui-drop-hint')?.textContent;
       const ev = new Event('drop', { bubbles: true, cancelable: true });
       Object.defineProperty(ev, 'dataTransfer', { value: dt });
       await act(async () => void box.dispatchEvent(ev));
-      endPathsDrag();
-      return { over, ev };
+      endObjectDrag();
+      return { over, ev, said, hint };
     }
     const other = await dropRows('remote', ['/w/a.ts']);
-    expect([other.over.defaultPrevented, other.ev.defaultPrevented]).toEqual([false, false]);
+    // Refused with its reason by the pointer: nothing attaches.
+    expect([other.said, other.hint]).toEqual(['refuse', t('conversation.drop.otherMachine')]);
     expect(qa('.conv-file-chip')).toHaveLength(0);
     const own = await dropRows('local', ['/w/src', '/w/my doc.md', '/etc/hosts'], ['/w/src']);
-    expect([own.over.defaultPrevented, own.ev.defaultPrevented]).toEqual([true, true]);
+    expect([own.over.defaultPrevented, own.ev.defaultPrevented, own.said, own.hint]).toEqual([
+      true,
+      true,
+      'accept',
+      t('conversation.drop.attachN', { n: 3 }),
+    ]);
+    expect(box.hasAttribute('data-drop')).toBe(false);
     expect(qa('.conv-file-chip').map((c) => c.textContent)).toEqual(['src', 'my doc.md', '/etc/hosts']);
     await type('look');
     await key({ key: 'Enter' });
@@ -1518,6 +1568,28 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       { type: 'resource_link', uri: 'file:///etc/hosts', name: '/etc/hosts' },
       { type: 'text', text: 'look' },
     ]);
+  });
+
+  it('attaches files cut elsewhere (⌘X) when pasted, as their drop does; text pastes as text', async () => {
+    const s = new FakeSource();
+    await renderComposer({ source: s, base: { m: 'local', dir: '/w' }, chat: { config: [], commands: [], capabilities: caps({}) } });
+    /** A paste of what the clipboard holds into the field. */
+    async function pasteData(data: Record<string, string>) {
+      const ev = new Event('paste', { bubbles: true, cancelable: true });
+      Object.defineProperty(ev, 'clipboardData', {
+        value: { files: [], items: [], types: Object.keys(data), getData: (k: string) => data[k] ?? '' },
+      });
+      await act(async () => void field().dispatchEvent(ev));
+      return ev;
+    }
+    const cut = objectClipboardData([pathRef('local', '/w/notes.md'), pathRef('local', '/w/src', true)]);
+    expect((await pasteData(cut)).defaultPrevented).toBe(true);
+    expect(qa('.conv-file-chip').map((c) => c.textContent)).toEqual(['notes.md', 'src']);
+    // Another machine's: refused, nothing attached nor typed.
+    expect((await pasteData(objectClipboardData([pathRef('remote', '/w/a.ts')]))).defaultPrevented).toBe(true);
+    expect(qa('.conv-file-chip')).toHaveLength(2);
+    // Text copied since is text.
+    expect((await pasteData({ 'text/plain': 'just text' })).defaultPrevented).toBe(false);
   });
 
   it('#7 supports Markdown list continuation on Shift+Enter, bold shortcut, and Write/Preview toggle in the + menu', async () => {
@@ -1537,9 +1609,14 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
 
     // Toggle Markdown preview from the + menu: preview carries data-select-scope,
     // receives focus, and toggles back on Ctrl/Cmd+Shift+P.
-    await click(q<HTMLButtonElement>('.conv-plus-btn')!);
-    const toggle = document.body.querySelector<HTMLButtonElement>('.conv-plus-menu .conv-preview-toggle')!;
-    await click(toggle);
+    await click(q<HTMLButtonElement>('[data-plus]')!);
+    const toggle = plusItem(t('conversation.markdown.preview'))!;
+    expect(toggle.hint).toMatch(/⇧P$/);
+    await act(async () => {
+      closeMenu(true);
+      toggle.run?.();
+    });
+    await settle();
     expect(field().hidden).toBe(true);
     const previewEl = q<HTMLElement>('.conv-composer-preview')!;
     expect(previewEl).not.toBeNull();
@@ -1562,7 +1639,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       branch: 'main',
     });
     expect(q('.conv-meta-left [data-meta="project"]')?.textContent).toBe('webherdr');
-    expect(q('.conv-meta-left [data-meta="project"]')?.getAttribute('title')).toContain('/home/u/projects/webherdr');
+    expect(tooltipText(q('.conv-meta-left [data-meta="project"]')!)).toContain('/home/u/projects/webherdr');
     expect(q('.conv-meta-left .conv-branch')?.textContent).toBe('main');
     // As text unless the pane gives what they open.
     expect(q('.conv-meta-left button')).toBeNull();
@@ -1595,40 +1672,26 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       usage: { used: 100_000, size: 200_000 },
       chat: { config: [], commands: [], capabilities: caps({ compact: true }) },
     });
+    const card = () => document.body.querySelector<HTMLElement>('[data-popover="context"]');
     const btn = q<HTMLButtonElement>('[data-compact]')!;
     expect(btn.disabled).toBe(false);
-    expect(btn.title).toContain(t('conversation.compact.clickHint'));
 
-    // Default (compactOptions off): clicking the ring pins context details with a direct compact link (no input/confirm).
+    // Default (compactOptions off): pressing the ring pins its card with a direct compact link (no input/confirm).
     await click(btn);
-    let pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
+    let pop = card()!;
     expect(pop).not.toBeNull();
     expect(pop.querySelector('.conv-compact-input')).toBeNull();
     expect(pop.querySelector('.conv-compact-actions')).toBeNull();
     expect(s.compact).not.toHaveBeenCalled();
     const directLink = pop.querySelector<HTMLButtonElement>('.conv-ctx-compact-link')!;
-    expect(directLink).not.toBeNull();
+    expect(directLink.textContent).toBe(t('conversation.compact.clickHint'));
     await click(directLink);
     await settle();
     expect(s.compact).toHaveBeenCalledTimes(1);
     expect(s.compact).toHaveBeenCalledWith();
-    expect(document.body.querySelector('.conv-compact-popover')).toBeNull();
+    expect(card()).toBeNull();
 
-    // Hovering the ring and clicking the link also compacts immediately when compactOptions is off.
-    s.compact.mockClear();
-    await act(async () => {
-      btn.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, clientX: 1172, clientY: 772 }));
-    });
-    pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
-    expect(pop).not.toBeNull();
-    expect(pop.querySelector('.conv-compact-input')).toBeNull();
-    await click(pop.querySelector<HTMLButtonElement>('.conv-ctx-compact-link')!);
-    await settle();
-    expect(s.compact).toHaveBeenCalledTimes(1);
-    expect(s.compact).toHaveBeenCalledWith();
-    expect(document.body.querySelector('.conv-compact-popover')).toBeNull();
-
-    // With compactOptions enabled: clicking the ring expands focus instructions input + confirmation.
+    // With compactOptions enabled: pressing the ring asks for focus instructions and a confirmation.
     s.compact.mockClear();
     await renderComposer({
       source: s,
@@ -1637,10 +1700,10 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       chat: { config: [], commands: [], capabilities: caps({ compact: true }) },
     });
     await click(q<HTMLButtonElement>('[data-compact]')!);
-    pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
-    expect(pop).not.toBeNull();
+    pop = card()!;
     const input = pop.querySelector<HTMLInputElement>('.conv-compact-input')!;
     expect(input).not.toBeNull();
+    expect(document.activeElement).toBe(input);
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, 'keep tests');
       input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -1652,23 +1715,17 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
       input.dispatchEvent(ime);
     });
     expect(s.compact).not.toHaveBeenCalled();
-    expect(document.body.querySelector('.conv-compact-popover')).not.toBeNull();
+    expect(card()).not.toBeNull();
     await click(pop.querySelector('.conv-compact-actions .primary'));
     await settle();
     expect(s.compact).toHaveBeenCalledWith('keep tests');
-    expect(document.body.querySelector('.conv-compact-popover')).toBeNull();
+    expect(card()).toBeNull();
 
-    // With compactOptions enabled: hovering and clicking the link expands the options form instead of compacting immediately.
-    s.compact.mockClear();
-    await act(async () => {
-      q<HTMLButtonElement>('[data-compact]')!.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, clientX: 1172, clientY: 772 }));
-    });
-    pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
-    await click(pop.querySelector<HTMLButtonElement>('.conv-ctx-compact-link')!);
-    expect(s.compact).not.toHaveBeenCalled();
-    expect(document.body.querySelector('.conv-compact-input')).not.toBeNull();
+    // Cancel closes it, compacting nothing.
+    await click(q<HTMLButtonElement>('[data-compact]')!);
     await click(document.body.querySelector('.conv-compact-actions .ghost'));
-    expect(document.body.querySelector('.conv-compact-popover')).toBeNull();
+    expect(card()).toBeNull();
+    expect(s.compact).toHaveBeenCalledTimes(1);
 
     // While compacting: spinner shown in ring and running label inside details popover.
     await renderComposer({
@@ -1679,7 +1736,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     });
     expect(q('[data-compact] .ui-spinner')).not.toBeNull();
     await click(q('[data-compact]')!);
-    expect(document.body.querySelector('[data-popover="context"]')?.textContent).toContain(t('conversation.compact.running'));
+    expect(card()?.textContent).toContain(t('conversation.compact.running'));
     await click(q('[data-compact]')!);
 
     // Slash command with instructions forwards them too even when compactOptions is off.
@@ -1701,28 +1758,13 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     const staleBtn = q<HTMLButtonElement>('[data-compact]')!;
     expect(staleBtn.dataset.stale).toBe('true');
     expect(staleBtn.getAttribute('aria-valuenow')).toBe('0');
-    expect(staleBtn.title).toContain(t('conversation.usage.stale'));
     await click(staleBtn);
-    const stalePop = document.body.querySelector<HTMLElement>('[data-popover="context"]')!;
+    const stalePop = card()!.closest<HTMLElement>('.ui-popover')!;
     expect(stalePop.textContent).toContain('0%');
     expect(stalePop.textContent).toContain(t('conversation.usage.stale'));
   });
 
-  it('protects diagonal pointer movement from the context ring toward the compact link and closes when moving away', async () => {
-    const above = { left: 914, right: 1184, top: 630, bottom: 754 };
-    const origin = { x: 1172, y: 772 };
-    // Diagonal sweep up-left toward the bottom-left compact link (and slight initial left drift) stays inside the safe corridor.
-    expect(inPopoverCorridor({ x: 1152, y: 772 }, origin, above)).toBe(true);
-    expect(inPopoverCorridor({ x: 1050, y: 764 }, origin, above)).toBe(true);
-    expect(inPopoverCorridor({ x: 960, y: 756 }, origin, above)).toBe(true);
-    // Moving downward below the trigger or far left away from the popover leaves the corridor.
-    expect(inPopoverCorridor({ x: 1172, y: 790 }, origin, above)).toBe(false);
-    expect(inPopoverCorridor({ x: 860, y: 772 }, origin, above)).toBe(false);
-    // Symmetric check when the popover is placed below the trigger.
-    const below = { left: 914, right: 1184, top: 120, bottom: 244 };
-    expect(inPopoverCorridor({ x: 1050, y: 110 }, { x: 1172, y: 102 }, below)).toBe(true);
-    expect(inPopoverCorridor({ x: 1172, y: 80 }, { x: 1172, y: 102 }, below)).toBe(false);
-
+  it('shows the ring’s card as the kit’s hover card: the mouse’s rest opens it, touch does not, and leaving closes it', async () => {
     vi.useFakeTimers();
     try {
       const onCompact = vi.fn();
@@ -1736,87 +1778,30 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
           }),
         ),
       );
-
       const ring = q<HTMLButtonElement>('[data-compact]')!;
-      vi.spyOn(ring, 'getBoundingClientRect').mockReturnValue({
-        left: 1160,
-        right: 1184,
-        top: 760,
-        bottom: 784,
-        width: 24,
-        height: 24,
-        x: 1160,
-        y: 760,
-        toJSON: () => ({}),
-      });
-
-      // Touch pointer does not open via hover.
-      await act(async () => {
-        const touch = new MouseEvent('pointerover', { bubbles: true, clientX: 1172, clientY: 772 });
-        Object.defineProperty(touch, 'pointerType', { value: 'touch' });
-        ring.dispatchEvent(touch);
-      });
-      expect(document.body.querySelector('.conv-compact-popover')).toBeNull();
-
-      // Mouse hover opens the popover.
-      await act(async () => {
-        ring.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, clientX: 1172, clientY: 772 }));
-      });
-      const pop = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
-      expect(pop).not.toBeNull();
-      vi.spyOn(pop, 'getBoundingClientRect').mockReturnValue({
-        ...above,
-        width: above.right - above.left,
-        height: above.bottom - above.top,
-        x: above.left,
-        y: above.top,
-        toJSON: () => ({}),
-      });
-
-      // Leave the ring and move slowly along the diagonal toward the bottom-left compact link
-      // (total travel > HOVER_CLOSE_MS): corridor protection keeps the popover open.
-      await act(async () => {
-        ring.dispatchEvent(new MouseEvent('pointerout', { bubbles: true, clientX: 1158, clientY: 771 }));
-        document.body.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 1140, clientY: 770 }));
-        vi.advanceTimersByTime(HOVER_CLOSE_MS - 80);
-        document.body.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 1060, clientY: 764 }));
-        vi.advanceTimersByTime(HOVER_CLOSE_MS - 80);
-        document.body.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 980, clientY: 758 }));
-        vi.advanceTimersByTime(HOVER_CLOSE_MS - 80);
-      });
-      expect(document.body.querySelector('.conv-compact-popover')).not.toBeNull();
-
-      // Arriving inside the popover cancels the close timer and lets the user click compact.
-      await act(async () => {
-        pop.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, clientX: 950, clientY: 745 }));
-        vi.advanceTimersByTime(HOVER_CLOSE_MS * 2);
-      });
-      expect(document.body.querySelector('.conv-compact-popover')).not.toBeNull();
-      await click(pop.querySelector<HTMLButtonElement>('.conv-ctx-compact-link')!);
-      expect(onCompact).toHaveBeenCalledTimes(1);
-      expect(document.body.querySelector('.conv-compact-popover')).toBeNull();
-
-      // Moving away outside the corridor closes cleanly even if the pointer keeps moving elsewhere.
-      await act(async () => {
-        ring.dispatchEvent(new MouseEvent('pointerover', { bubbles: true, clientX: 1172, clientY: 772 }));
-      });
-      const pop2 = document.body.querySelector<HTMLElement>('.conv-compact-popover')!;
-      vi.spyOn(pop2, 'getBoundingClientRect').mockReturnValue({
-        ...above,
-        width: above.right - above.left,
-        height: above.bottom - above.top,
-        x: above.left,
-        y: above.top,
-        toJSON: () => ({}),
-      });
-      await act(async () => {
-        ring.dispatchEvent(new MouseEvent('pointerout', { bubbles: true, clientX: 1172, clientY: 790 }));
-        document.body.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 1172, clientY: 800 }));
-        vi.advanceTimersByTime(150);
-        document.body.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 1172, clientY: 820 }));
-        vi.advanceTimersByTime(HOVER_CLOSE_MS);
-      });
-      expect(document.body.querySelector('.conv-compact-popover')).toBeNull();
+      const card = () => document.body.querySelector<HTMLElement>('[data-popover="context"]');
+      const pointer = (el: Element, type: string, pointerType = 'mouse', relatedTarget: EventTarget | null = null) =>
+        act(() => {
+          el.dispatchEvent(
+            new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, isPrimary: true, pointerType, relatedTarget }),
+          );
+        });
+      // Touch has no hover.
+      await pointer(ring, 'pointerover', 'touch');
+      await pointer(ring, 'pointermove', 'touch');
+      await act(() => void vi.advanceTimersByTime(HOVER_OPEN_MS * 2));
+      expect(card()).toBeNull();
+      // The mouse resting on the ring opens it.
+      await pointer(ring, 'pointerover');
+      await pointer(ring, 'pointermove');
+      await act(() => void vi.advanceTimersByTime(HOVER_OPEN_MS));
+      expect(card()).not.toBeNull();
+      // Away from the ring and the card, it closes.
+      await pointer(ring, 'pointerout', 'mouse', document.body);
+      await pointer(document.body, 'pointermove');
+      await act(() => void vi.advanceTimersByTime(HOVER_CLOSE_MS * 2));
+      expect(card()).toBeNull();
+      expect(onCompact).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }
@@ -1844,7 +1829,7 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     expect(qa<HTMLImageElement>('.conv-attachment img').map((i) => i.alt)).toEqual(['shot-1.png', 'shot-2.png']);
 
     // Removing an image updates the persisted draft so a subsequent remount reflects it.
-    await click(qa('.conv-attachment-remove')[0]);
+    await click(qa('.conv-attachment-remove button')[0]);
     expect(qa<HTMLImageElement>('.conv-attachment img').map((i) => i.alt)).toEqual(['shot-2.png']);
 
     await act(async () => root.unmount());
@@ -1879,7 +1864,8 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     // Paste and immediately unmount before FileReader finishes.
     await paste([png('fast-switch.png', 16)]);
     await act(async () => root.unmount());
-    await settle(20);
+    await settle();
+    await settle();
 
     // Returning to the chat restores the decoded image.
     root = createRoot(host);
@@ -1977,12 +1963,17 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
 
       // Rapid typing is throttled into one broadcast and never includes base64 image payloads.
       posted.length = 0;
-      await type('one');
-      await type('one two');
-      await type('one two three');
-      expect(posted).toHaveLength(0);
-      await settle(300);
-      expect(posted).toHaveLength(1);
+      vi.useFakeTimers();
+      try {
+        await type('one');
+        await type('one two');
+        await type('one two three');
+        expect(posted).toHaveLength(0);
+        await act(async () => void (await vi.advanceTimersByTimeAsync(300)));
+        expect(posted).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
       const msg = posted[0] as { type: string; draft: { text: string; attachments: unknown[] } };
       expect(msg.type).toBe('draft');
       expect(msg.draft.text).toBe('one two three');
@@ -2037,7 +2028,9 @@ describe('Composer enhancements (#1, #3, #4, #5, #7, #8, #9)', () => {
     expect(modeBtn).not.toBeNull();
     expect(modeBtn.dataset.value).toBe('default');
     await click(modeBtn);
-    const fullOpt = document.body.querySelector<HTMLElement>('.conv-select-menu[data-config="mode"] [data-value="full"]')!;
+    const fullOpt = document.body.querySelector<HTMLElement>(
+      `[role="listbox"][aria-label="${t('conversation.config.mode')}"] [data-value="full"]`,
+    )!;
     expect(fullOpt).not.toBeNull();
     expect(fullOpt.getAttribute('aria-disabled')).toBeNull();
     await click(fullOpt);

@@ -68,6 +68,14 @@ No agent reads a mailbox: the hub delivers each message into its receiver's chat
 - The activity log keeps what each call did and to what, never what it carried (messages, typed text, commands, URLs).
 - Stopping a workspace ends what collaboration runs there and keeps the user's chats; deleting its setup removes nothing while something could not be stopped, so a machine that is away keeps its setup until it is back. A machine the user removes takes its setups and config activations with it, so an id that comes back inherits nothing.
 
+### The panel
+
+- Every tab is named in the header's tab row (the kit's `PanelHeader`), never an icon alone: with only the shown tab named, switching tabs changed the row's width and pushed the header's buttons about. Managed Config, the administrators' tab, comes last, so it is the first to go into the row's "⋯" as the panel narrows.
+- The tabs are the kit's views ([52](52-ui-components.md#panels)): any can show in a section of its own beside the tab shown, with its own New, Select and view options, and Refresh in every menu. The Agents tab's way to a first workspace opens the form under the Workspaces New where Workspaces is, the panel's header or its section's.
+- Configuring a workspace is a popover under the Workspaces tab's New (or the empty state's button), not a card under the list: the card took the tab's height under every list for a form used once per workspace. It is a popover rather than a dialog because it destroys nothing; it has more fields than the kit's inline forms take, so it is the kit's `Popover` with a form, which keeps the keyboard until it is applied or dismissed.
+- A row's buttons are one line that folds into its "⋯" (the kit's `ActionBar`), its menu and the empty space's menu (the tab's view options and Refresh) are the kit's list's, and Refresh is no button of its own: the hub's events keep the tabs current, so it is rarely needed.
+- Every card fits the panel's narrowest width without blank space: its name is cut only when it alone is longer than the line, its badges going together to the next line before that; a setting's control goes under its name where the line has no room for both, as on the settings page; an agent's Permissions keeps its text, so Show, Stop, Delete and Remove fold into "⋯" before it. The bar of buttons and a tab's choices above its list each have a row of their own: the kit's `ActionBar` takes its width as its flex basis, which in a card's column of lines is its height and leaves the buttons floating in a gap.
+
 ### Managed config
 
 - The hub keeps a private Git repository of `skills/`, `agents/`, `rules/` and `mcp/*.json`, which administrators edit as files in the app's editor. The managed config is edited as files rather than in a form, and the hub follows the folders on its disk itself, so a save makes a version whether or not a page is open; where the platform refuses the watch, a page that shows the tab makes the version instead. A version is what is on disk, validated and committed unchanged; a file with a problem makes no version.
@@ -79,7 +87,7 @@ No agent reads a mailbox: the hub delivers each message into its receiver's chat
 
 ## Invariants
 
-- The tools' background reads of terminals (`read_terminal`, `wait_for`) pass `lines: 0` and skip hidden terminals with `hidden()` (`backend/hosts/common/collab-bridge.ts`; AGENTS.md).
+- The tools' background reads of terminals (`read_terminal`, `wait_for`) pass `lines: 0` and skip hidden terminals with `hidden()` (`backend/features/terminals/control.ts`, wired by `backend/hosts/common/collab-bridge.ts`; AGENTS.md).
 - A call acts as a session only from the session's principal (`backend/features/collab/service/approvals.ts`).
 - The node writes each whole JSON reply to `collab.sock` before closing the connection, also one larger than the socket's send buffer (`endSocket` in `backend/features/collab/machine/mcp.ts`).
 - Every collaboration route and setting is `owner: 'backend'` (`backend/kernel/ownership.ts`).

@@ -70,8 +70,8 @@ export async function nodeCommand(argv: string[]): Promise<number> {
       takeover: flags.takeover,
       signal: ac.signal,
       build: buildFile(),
-      // A run from the sources has no program to link the MCP command to.
-      mcpExe: compiled() ? process.execPath : undefined,
+      // A run from the sources has no program to link commands in <data dir>/bin to.
+      exe: compiled() ? process.execPath : undefined,
     });
     return 0;
   } catch (e) {

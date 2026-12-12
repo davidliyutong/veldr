@@ -207,6 +207,10 @@ export function navigationKey(ev: KeyLike, rows: readonly NavRow[], cursor: stri
   return undefined;
 }
 
+/** How long after a typed letter the next one still continues the name
+ * being typed (milliseconds): every list's type-ahead. */
+export const TYPEAHEAD_MS = 700;
+
 /** Type-ahead: letters typed within a moment of each other name a row;
  * the same letter again goes to the next row starting with it. */
 export class TypeAhead {
@@ -214,7 +218,7 @@ export class TypeAhead {
   private last = -Infinity;
   private readonly timeout: number;
   /** timeout: the milliseconds after which typing starts afresh. */
-  constructor(timeout = 800) {
+  constructor(timeout = TYPEAHEAD_MS) {
     this.timeout = timeout;
   }
 

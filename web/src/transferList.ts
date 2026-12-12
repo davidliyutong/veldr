@@ -1,4 +1,4 @@
-// What the uploads and downloads panels share (transfers.ts, download.ts):
+// What the uploads and the downloads share (transfers.ts, download.ts):
 // the list of active transfers and of finished ones, which this browser
 // keeps (the last HISTORY_MAX under a key in localStorage; names and paths,
 // no contents), and a transfer's speed over the last seconds.
@@ -17,6 +17,8 @@ export interface ListState<T> {
   active: T[];
   /** Finished, newest first. */
   history: T[];
+  /** Asked to show (a toast's Show): the transfers plugin opens the status
+   * bar's popover and takes the request back. */
   panel: boolean;
   setPanel(open: boolean): void;
 }

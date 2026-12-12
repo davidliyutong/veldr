@@ -54,76 +54,19 @@
   background: transparent;
   color: var(--fg);
 }
-.settings-search .icon {
-  min-width: var(--ctl-sm);
-  height: var(--ctl-sm);
-}
-.settings-files {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
+.settings-search .ui-icon-button {
   flex: none;
 }
-.settings-file-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  white-space: nowrap;
-  font-size: var(--fs-sm);
-  color: var(--fg-dim);
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  background: transparent;
-  padding: 0 8px;
-  min-height: var(--ctl-sm);
-}
-.settings-file-btn:hover {
-  background: var(--bg-2);
-  color: var(--fg);
-}
-.settings-file-btn svg {
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-  flex: none;
+/* Whose settings: Me (All Machines) or a machine's (the kit's scope
+   selector), at the end of the head with the settings files' "⋯". */
+.settings-head .settings-scope {
+  flex: 0 1 auto;
+  min-width: 10rem;
+  max-width: 18rem;
 }
 /* The pages as a searchable list, at a phone's width only. */
 .settings-nav-pick {
   display: none;
-}
-/* The scope tabs: the user's settings, then each machine's. */
-.settings-scopes {
-  display: flex;
-  gap: 2px;
-  padding: 0 12px;
-  border-bottom: 1px solid var(--line);
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.settings-scopes button {
-  flex: none;
-  border: none;
-  border-radius: 0;
-  background: transparent;
-  color: var(--fg-dim);
-  padding: 7px 12px 6px;
-  border-bottom: 2px solid transparent;
-  white-space: nowrap;
-}
-.settings-scopes button:hover {
-  color: var(--fg);
-}
-/* The machine scope: a searchable list styled as a tab. */
-.settings-scopes .settings-scope-machine {
-  min-width: 0;
-  max-width: 16rem;
-  gap: 6px;
-}
-.settings-scopes .settings-scope-machine .ellipsis.muted {
-  color: inherit;
-}
-.settings-scopes button.on {
-  color: var(--fg);
-  border-bottom-color: var(--accent);
 }
 .settings-main {
   flex: 1;
@@ -195,6 +138,7 @@
 }
 .settings-content {
   max-width: 56rem;
+  container: settings-content / inline-size;
 }
 .settings-back {
   display: inline-flex;
@@ -229,8 +173,9 @@
   font-size: var(--fs-md);
   color: var(--fg-dim);
 }
-/* One setting: its title, its description, its control. A setting changed
-   from its default (or a machine's own value) has a bar on its left. */
+/* One setting: its title, its description, its control (SettingItem). A
+   setting changed from its default (or a machine's own value) has a dot
+   after its name, and while pointed at a button that puts it back. */
 .setting {
   position: relative;
   padding: 10px 12px 12px;
@@ -245,31 +190,58 @@
 .setting.asked {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent);
 }
-.setting.modified::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  top: 10px;
-  bottom: 12px;
-  width: 3px;
-  border-radius: var(--radius-xs);
+/* Changed from its default (SettingRow), and the page in the navigation
+   that has such settings (.nav-dot). */
+.setting-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
   background: var(--accent);
+}
+/* Its name and description on the left, its control on the right
+   (SettingItem); on a narrow page the control goes under the text. */
+.setting-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 16px;
+}
+.setting-text {
+  min-width: 0;
+}
+.setting-end {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+  max-width: 28rem;
+}
+/* What needs the row's width: swatches, a preview, a list, a table. */
+.setting-wide {
+  margin-top: 6px;
+  min-width: 0;
+}
+@container settings-content (max-width: 36rem) {
+  .setting-main {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .setting-end {
+    justify-content: flex-start;
+    margin-top: 4px;
+    max-width: none;
+  }
 }
 .setting-head {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   min-height: 1.6rem;
 }
 .setting-title {
   font-weight: 600;
-}
-.setting-badge {
-  font-size: var(--fs-sm);
-  color: var(--fg-dim);
-  border: 1px solid var(--line-2);
-  border-radius: 999px;
-  padding: 0 6px;
 }
 .setting-scope-badge {
   font-size: var(--fs-xs);
@@ -295,43 +267,58 @@
 .settings-search-group {
   margin-bottom: 12px;
 }
-.settings-search-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-top: 8px;
+/* Pages and what they show, one per line with where they are. */
+.settings-search-pages {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
 }
-.settings-search-pill {
-  display: inline-flex;
+.settings-search-page {
+  display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius);
-  background: var(--bg-1);
+  width: 100%;
+  min-width: 0;
+  padding: 4px 8px;
+  margin: 0 -8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
   color: var(--fg);
+  text-align: left;
+}
+.settings-search-page:hover {
+  background: color-mix(in srgb, var(--bg-3) 45%, transparent);
+}
+.settings-search-page > .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--fg-mute);
+}
+.settings-search-path {
+  flex: 0 1 auto;
+  color: var(--fg-mute);
   font-size: var(--fs-md);
 }
-.settings-search-pill:hover {
-  background: var(--bg-2);
-  border-color: var(--accent);
-}
-.settings-search-pill-domain {
-  font-size: var(--fs-xs);
-  color: var(--fg-mute);
+.settings-search-name {
+  flex: 0 1 auto;
 }
 /* A search result's group after its page: "Page › Group". */
 .settings-crumb {
   font-weight: 400;
   color: var(--fg-mute);
 }
-/* The links between the pages of one area (the machines'). */
+/* The links between the pages of one area (the machines'): one line,
+   scrolled sideways on a page too narrow for it. */
 .settings-crosslinks {
   display: flex;
-  flex-wrap: wrap;
   align-items: baseline;
-  gap: 4px 12px;
+  gap: 12px;
   margin: 0 0 8px;
+  white-space: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
 }
 .settings-search-plugins {
   display: flex;
@@ -355,29 +342,41 @@
   justify-content: flex-end;
   margin-bottom: 4px;
 }
-.setting-more {
-  margin-left: auto;
+/* The row's menu and Reset to Default show while it is pointed at or has
+   the keyboard; without a pointer to hover with (a phone) they stay. */
+.setting-more,
+.setting-reset {
+  display: inline-flex;
+  flex: none;
   opacity: 0;
 }
 .setting:hover .setting-more,
 .setting:focus-within .setting-more,
-.setting-more:focus-visible {
+.setting:hover .setting-reset,
+.setting:focus-within .setting-reset {
   opacity: 1;
 }
-/* No pointer to hover with (a phone): the menu stays in view. */
 @media (hover: none) {
-  .setting-more {
+  .setting-more,
+  .setting-reset {
     opacity: 1;
   }
 }
-/* An on/off setting: its switch at the end of its title's line, its
-   description under it like any other row's. */
-.setting-switch {
+/* A number, its unit after it, its range under it. */
+.setting-number {
   display: inline-flex;
-  margin-left: auto;
+  align-items: flex-start;
+  gap: 6px;
 }
-.setting-switch + .setting-more {
-  margin-left: 0;
+.setting-number .ui-number-field.inherited .ui-number-input {
+  color: var(--fg-dim);
+}
+.setting-number .ui-number-field.inherited .ui-number-group {
+  border-style: dashed;
+}
+.setting-unit {
+  line-height: var(--ctl);
+  white-space: nowrap;
 }
 .setting-saving {
   white-space: nowrap;
@@ -387,10 +386,16 @@
 .setting-note {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 6px;
   margin-top: 6px;
   color: var(--fg-dim);
+}
+.setting-note > span {
+  min-width: 0;
+}
+.setting-note > button {
+  flex: none;
+  white-space: nowrap;
 }
 .setting-note > .lucide {
   width: var(--ic-sm);
@@ -401,16 +406,23 @@
 .setting-note.warning > .lucide {
   color: var(--warning);
 }
-.setting.unmet .setting-control {
+.setting.unmet .setting-end > :not(.setting-more),
+.setting.unmet .setting-wide {
   opacity: 0.6;
 }
-/* When a change applies, how to go back, where else it is set. */
+/* When a change applies, where else it is set. */
 .setting-foot {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 14px;
+  gap: 14px;
   margin-top: 6px;
+}
+.setting-foot > * {
+  min-width: 0;
+}
+.setting-foot > button {
+  flex: none;
+  white-space: nowrap;
 }
 .setting-foot button.link {
   color: var(--fg-dim);
@@ -422,12 +434,6 @@
   color: var(--fg-dim);
   font-size: inherit;
 }
-/* A machine's control showing the user's value it follows. */
-.stepper.inherited .stepper-value,
-.settings-color.inherited {
-  color: var(--fg-dim);
-  border-style: dashed;
-}
 .setting-desc {
   margin: 2px 0 6px;
   color: var(--fg-dim);
@@ -438,9 +444,9 @@
 .setting-control {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 8px;
   margin-top: 4px;
+  min-width: 0;
 }
 .row-gap {
   gap: 8px;
@@ -466,6 +472,13 @@
 .fda-after {
   margin-top: 12px;
 }
+.fda-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  min-width: 0;
+}
 
 .settings-input {
   width: 22rem;
@@ -484,19 +497,6 @@
   width: 22rem;
   max-width: 100%;
 }
-.setting-control select {
-  min-width: 12rem;
-  height: 1.9rem;
-}
-.settings-color {
-  width: 2.4rem;
-  height: 1.7rem;
-  padding: 0 2px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  background: var(--field);
-  cursor: pointer;
-}
 .settings-problems {
   display: flex;
   gap: 8px;
@@ -513,9 +513,12 @@
 .settings-problems-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 8px;
   margin-top: 6px;
+  min-width: 0;
+}
+.settings-problems-actions > button {
+  flex: none;
 }
 .settings-locked {
   display: flex;
@@ -534,58 +537,14 @@
   gap: 8px;
   width: min(30rem, 100%);
 }
+.font-picker-trigger {
+  display: flex;
+  min-width: 0;
+}
 .font-picker-button {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 2rem;
-  padding: 0 8px 0 10px;
-  background: var(--field);
-  text-align: left;
-  font-size: var(--fs-lg);
-}
-.font-picker-button .ellipsis {
   flex: 1;
-}
-.font-list {
-  position: absolute;
-  top: 2.2rem;
-  left: 0;
-  right: 0;
-  z-index: 10;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px;
-  background: var(--bg-2);
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius);
-  box-shadow: 0 12px 32px var(--shadow);
-}
-.font-list .settings-input {
-  width: 100%;
-}
-.font-rows {
-  max-height: 16rem;
-  overflow: auto;
-}
-.font-row {
-  font-variant-ligatures: none;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 8px;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
+  min-width: 0;
   font-size: var(--fs-lg);
-}
-.font-row.sel {
-  background: var(--bg-3);
-}
-.font-check {
-  display: inline-flex;
-  width: 1.1rem;
-  flex: none;
 }
 .font-note {
   padding: 2px 6px 0;
@@ -622,7 +581,7 @@
   color: var(--fg-dim);
   text-align: left;
 }
-.theme-card:hover:not(:disabled) {
+.theme-card:hover:not([aria-disabled='true']) {
   background: var(--bg-2);
   color: var(--fg);
 }
@@ -669,9 +628,6 @@
   font-size: var(--fs-md);
 }
 /* Terminal colors: a scheme with a preview, then named swatches. */
-.scheme-control .picker-button {
-  min-width: 14rem;
-}
 /* A scheme in its list: its background and four of its colors. */
 .scheme-mini {
   display: inline-flex;
@@ -725,20 +681,9 @@
   min-height: 1.85rem;
   padding: 2px 4px;
   border-radius: var(--radius-sm);
-  cursor: pointer;
 }
 .swatch:hover {
   background: var(--bg-3);
-}
-.swatch input[type='color'] {
-  flex: none;
-  width: 2rem;
-  height: 1.4rem;
-  padding: 0 1px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-sm);
-  background: var(--field);
-  cursor: pointer;
 }
 .swatch-name {
   flex: 1;
@@ -750,131 +695,141 @@
   font-weight: 500;
 }
 .swatch-reset {
-  min-width: var(--ctl-sm);
-  height: var(--ctl-sm);
+  display: inline-flex;
+  flex: none;
 }
 /* The keyboard shortcuts: a table of commands, keys and where they come from. */
+/* Settings › Keyboard Shortcuts (KeyboardShortcuts.tsx): the page fills the
+   settings' body and its table (the kit's, windowed) scrolls its rows; in
+   a search's results the table is a few rows high. A row is one row high,
+   its chips and buttons the inline size. */
+.settings-body:has(> .settings-content > .keys-page) {
+  display: flex;
+  flex-direction: column;
+}
+.settings-content:has(> .keys-page) {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.settings-content:has(> .keys-page) > :not(.keys-page) {
+  flex: none;
+}
+.keys-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.keys-page > :not(.keys-table) {
+  flex: none;
+}
 .keys-toolbar {
   display: flex;
   align-items: center;
   gap: 12px;
   margin: 4px 0 8px;
+  min-width: 0;
 }
 .key-search {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-.key-search .icon.on {
-  background: var(--bg-3);
-  color: var(--fg);
-  box-shadow: inset 0 0 0 1px var(--line-2);
+  min-width: 0;
 }
 .keys-table {
   display: flex;
   flex-direction: column;
+  min-height: 0;
 }
-.keys-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) 7.5rem;
-  align-items: center;
-  gap: 12px;
-  min-height: 2.2rem;
-  padding: 2px 10px;
-  border-radius: var(--radius-sm);
-  position: relative;
+.keys-page .keys-table {
+  flex: 1;
+  min-height: 12rem;
 }
-/* A double click records keys: it selects no text. */
-.keys-row {
-  user-select: none;
+.keys-table[data-embedded] .ui-collection-body {
+  max-height: 20rem;
 }
-.keys-row:not(.keys-head):hover {
-  background: var(--bg-3);
-}
-.keys-row.modified::before {
+.keys-command[data-modified]::before {
   content: '';
-  position: absolute;
-  left: 0;
-  top: 6px;
-  bottom: 6px;
-  width: 3px;
-  border-radius: var(--radius-xs);
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-end: 6px;
+  vertical-align: middle;
+  border-radius: 50%;
   background: var(--accent);
-}
-.keys-head {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  background: var(--bg);
-  border-bottom: 1px solid var(--line);
-  color: var(--fg-mute);
-  font-size: var(--fs-sm);
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-}
-.keys-section {
-  /* Padding, not margins: the table's rows are placed by their heights. */
-  padding: 14px 10px 2px;
-  font-size: var(--fs-sm);
-  font-weight: 600;
-  color: var(--fg-mute);
 }
 .keys-keys {
   display: flex;
   align-items: center;
   gap: 4px;
-  flex-wrap: wrap;
+  min-width: 0;
+  overflow: hidden;
 }
 .keys-source {
   display: flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
 }
-.key-add,
-.keys-source .icon {
-  min-width: var(--ctl-sm);
-  height: var(--ctl-sm);
+/* The row's own buttons show under the pointer and on keyboard focus. */
+.keys-table [data-key-add],
+.keys-table [data-key-reset] {
   opacity: 0;
 }
-.keys-row:hover .key-add,
-.keys-row:hover .keys-source .icon,
-.key-add:focus-visible,
-.keys-source .icon:focus-visible {
+.keys-table .ui-collection-row:hover [data-key-add],
+.keys-table .ui-collection-row:hover [data-key-reset],
+.keys-table .ui-collection-row:focus-within [data-key-add],
+.keys-table .ui-collection-row:focus-within [data-key-reset] {
   opacity: 1;
+}
+@media (hover: none) {
+  .keys-table [data-key-add],
+  .keys-table [data-key-reset] {
+    opacity: 1;
+  }
 }
 .key-chip {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  flex: none;
 }
 .key-chip kbd,
 .key-recorder {
   font-family: var(--mono);
   font-size: var(--fs-sm);
-  padding: 1px 6px;
+  line-height: 1.3;
+  padding: 0 6px;
   border: 1px solid var(--line-2);
   border-bottom-width: 2px;
   border-radius: var(--radius-sm);
   background: var(--field);
   white-space: nowrap;
 }
-.key-remove {
-  min-width: var(--ctl-sm);
-  height: var(--ctl-sm);
+.key-chip [data-key-remove] {
   visibility: hidden;
 }
-.key-chip:hover .key-remove,
-.key-remove:focus-visible {
+.key-chip:hover [data-key-remove],
+.key-chip [data-key-remove]:focus-visible {
   visibility: visible;
 }
 .key-chip.conflict kbd {
   border-color: var(--warning);
 }
-.key-chip.conflict svg {
+.key-conflict {
+  display: inline-flex;
   color: var(--warning);
+}
+.key-conflict > .lucide {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
 }
 .key-recorder {
   min-width: 10rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
   outline: 2px solid var(--focus-ring);
   cursor: text;
 }
@@ -886,34 +841,12 @@
   margin-right: 8px;
 }
 
-/* The Performance page: what the app uses now, as a table of its parts and
-   a list of facts about its terminals. */
-.perf-table {
-  border-collapse: collapse;
-  font-size: var(--fs-md);
-  font-variant-numeric: tabular-nums;
+/* The Performance page: what the app uses now, as the kit's Table of its
+   parts and a list of facts about its terminals. */
+.perf-usage {
   margin: 4px 0;
-}
-.perf-table th,
-.perf-table td {
-  padding: 4px 24px 4px 0;
-  text-align: left;
-  font-weight: normal;
-}
-.perf-table td {
-  text-align: right;
-}
-.perf-table thead th {
-  color: var(--fg-dim);
-  border-bottom: 1px solid var(--line);
-}
-.perf-table thead th:not(:first-child) {
-  text-align: right;
-}
-.perf-total th,
-.perf-total td {
-  border-top: 1px solid var(--line);
-  font-weight: 600;
+  max-width: 36rem;
+  font-variant-numeric: tabular-nums;
 }
 .perf-facts {
   display: grid;
@@ -938,42 +871,86 @@
 .perf-heading .settings-group {
   margin-bottom: 0;
 }
+/* Settings › Dependencies (DependenciesPanel.tsx): a kit Card each for the
+   channel (its actions an ActionBar beside its title), the dependencies
+   and the doctor, the lists in the kit's Table, scrolled sideways as a
+   whole when the page is narrow. */
+.deps-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.deps-card {
+  gap: 10px;
+}
+.deps-card .settings-group,
+.deps-card .setting-desc {
+  margin: 0;
+}
+.deps-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.deps-card-head > .settings-group {
+  flex: none;
+}
+.deps-table {
+  overflow-x: auto;
+}
+.deps-table > .ui-collection {
+  min-width: 36rem;
+}
+/* A cell of two lines (a version and where else one comes from). */
+.deps-cell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 3px 0;
+}
+.deps-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+/* The hub's providers flow as text does, a badge after another. */
+.deps-providers > * {
+  margin-inline-end: 6px;
+}
+.deps-providers {
+  line-height: 2;
+}
+.deps-done {
+  color: var(--done);
+}
 /* Settings for those who know what they change: last on their page,
    folded until opened (open while one of them is changed). */
 .settings-advanced > summary {
   cursor: pointer;
   list-style-position: inside;
 }
-/* Settings › Machine Differences: a setting a row, a machine a column. */
+/* Settings › Machine Differences (MachineDiff.tsx): a setting a row, a
+   machine a column of the kit's Table, as wide as its columns need and
+   scrolled sideways as a whole (its header with its rows); the bar of the
+   machines' actions above it. */
+.machine-diff-bar {
+  margin: 4px 0;
+}
 .machine-diff-scroll {
   overflow-x: auto;
 }
-.machine-diff-table {
-  border-collapse: collapse;
-  font-size: var(--fs-md);
+.machine-diff-scroll > .ui-collection {
+  width: max-content;
+  min-width: 100%;
 }
-.machine-diff-table th,
-.machine-diff-table td {
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--line);
-  text-align: left;
-  white-space: nowrap;
-}
-.machine-diff-table thead th {
-  font-weight: 600;
-  color: var(--fg-dim);
-}
-.machine-diff-table tbody th {
-  font-weight: 500;
-}
-.machine-diff-head,
 .machine-diff-own {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-}
-.machine-diff-own {
-  display: table-cell;
+  min-width: 0;
 }
 .machine-diff-orphan {
   display: flex;
@@ -981,15 +958,30 @@
   gap: 10px;
   padding: 4px 0;
 }
+/* A machine's page (MachineSettingsOverview.tsx): its status with its dot,
+   the SSH host's field with its buttons on one line, a saved sign-in a
+   line each. */
+.machine-page-status,
+.machine-target-edit,
+.machine-secret {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.machine-target-field {
+  flex: 0 1 22rem;
+  min-width: 8rem;
+}
+.machine-target-field .settings-input {
+  width: 100%;
+}
+.machine-secret + .machine-secret {
+  margin-top: 4px;
+}
 
 /* Settings › Machines › Known Hosts (KnownHosts.tsx): the hosts, and each
    key's type and fingerprint read character by character. */
-.known-hosts {
-  flex-wrap: wrap;
-}
-.known-hosts .ui-list {
-  flex-basis: 100%;
-}
 .known-hosts-fp {
   font-family: var(--mono);
   overflow-wrap: anywhere;

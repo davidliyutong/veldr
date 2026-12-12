@@ -1,32 +1,99 @@
 // The plugins the app has and which of them are on (api.ts).
-import { createElement, useSyncExternalStore, type MouseEvent } from 'react';
+import { createElement, useMemo, useSyncExternalStore } from 'react';
 import { create } from 'zustand';
 import { canUsePlugin, useAccess } from '../access';
 import { PluginBoundary, type PluginBoundaryProps } from '../components/PluginBoundary';
+import type { MenuEntry } from '../contextMenu';
+import { DETACHED_CORE_COMMANDS } from '../detachedCommands';
 import { t } from '../i18n';
 import { statusRank, type AgentStatus } from '../lib/machine';
 import { builtinDefaults, setSetting, useSettings, type Section } from '../settings';
 import type { NotificationTarget } from '../host';
+import * as L from '../term/layout';
 import type { PluginView } from '../term/layout';
-import type {
-  CommandDef,
-  NewTabItem,
-  OverlayDef,
-  PaletteItem,
-  PanelDef,
-  PaneViewDef,
-  PluginDef,
-  SidebarSectionDef,
-  TerminalHeaderProps,
-  UnopenedAgent,
-  ViewSeenOptions,
+import { isStandalonePage, registerStandaloneRoute } from '../windowMode';
+import type { ObjectKind, ObjectRef } from '../objects';
+import {
+  type AgentContextKind,
+  type CommandDef,
+  type HandTarget,
+  type MenuContext,
+  type NewTabItem,
+  type OverlayDef,
+  type PaletteItem,
+  type PanelDef,
+  type PaneViewDef,
+  type PluginDef,
+  type SidebarSectionDef,
+  type UnopenedAgent,
+  type ViewSeenOptions,
+  type WorkspaceDialogSectionDef,
+  type WorkspaceIndicator,
 } from './api';
 import { isPluginSuspended, pluginHost, recordPluginError, safeInvoke, subscribeSuspendedPlugins, useSuspendedPlugins } from './platform';
-import { PanelPaneBody, PanelPaneHeader } from './panelHeader';
+import { PanelPaneBody, PanelPaneHeader, PanelPaneUnknown } from './panelHeader';
 
 let plugins: PluginDef[] = [];
 const pluginLoaders = new Map<string, () => Promise<PluginDef>>();
 const lazyStubs = new Map<string, PluginDef>();
+const standaloneRouteDisposers = new Map<string, Array<() => void>>();
+
+let startupFinished = false;
+const startupListeners = new Set<() => void>();
+const origActivateByEvent = pluginHost.activateByEvent.bind(pluginHost);
+pluginHost.activateByEvent = (event) => {
+  if (event === 'onStartupFinished') {
+    startupFinished = true;
+    for (const fn of [...startupListeners]) {
+      startupListeners.delete(fn);
+      try {
+        fn();
+      } catch (err) {
+        console.warn('plugin startup listener threw', err);
+      }
+    }
+  }
+  return origActivateByEvent(event);
+};
+const origHostReset = pluginHost.reset.bind(pluginHost);
+pluginHost.reset = () => {
+  startupFinished = false;
+  startupListeners.clear();
+  origHostReset();
+};
+
+/** Runs `fn` once `onStartupFinished` has fired (immediately if already fired);
+ * returns a disposer cancelling a pending callback. */
+export function onStartupFinished(fn: () => void): () => void {
+  if (startupFinished) {
+    fn();
+    return () => {};
+  }
+  startupListeners.add(fn);
+  return () => {
+    startupListeners.delete(fn);
+  };
+}
+
+function syncStandaloneRoutes(p: PluginDef) {
+  const prev = standaloneRouteDisposers.get(p.id);
+  if (prev) {
+    for (const off of prev) off();
+    standaloneRouteDisposers.delete(p.id);
+  }
+  if (!p.standaloneRoutes?.length) return;
+  standaloneRouteDisposers.set(
+    p.id,
+    p.standaloneRoutes.map((r) => registerStandaloneRoute(r)),
+  );
+}
+
+function clearStandaloneRoutes(id: string) {
+  const prev = standaloneRouteDisposers.get(id);
+  if (!prev) return;
+  for (const off of prev) off();
+  standaloneRouteDisposers.delete(id);
+}
 
 /** Registers the dynamic loader for a lazy plugin id (lazy.ts). */
 export function registerPluginLoader(id: string, load: () => Promise<PluginDef>, stub?: PluginDef) {
@@ -74,8 +141,9 @@ export function replacePlugin(id: string, next: PluginDef, expected?: PluginDef)
   const idx = plugins.findIndex((p) => p.id === id);
   if (idx < 0 || (expected && plugins[idx] !== expected)) return;
   plugins = [...plugins.slice(0, idx), next, ...plugins.slice(idx + 1)];
+  if (next.standaloneRoutes?.length) syncStandaloneRoutes(next);
   pluginHost.applyLoadedModule(id, next);
-  if (next.activate && pluginHost.getState(id) === 'registered' && pluginOn(next)) {
+  if (!isStandalonePage() && next.activate && pluginHost.getState(id) === 'registered' && pluginOn(next)) {
     void pluginHost.activate(id);
   }
   usePluginList.setState({ list: plugins });
@@ -91,11 +159,18 @@ export function definePlugins(list: PluginDef[]) {
   const prev = plugins;
   plugins = list;
   for (const old of prev) {
-    if (!seen.has(old.id)) pluginHost.unregister(old.id);
+    if (!seen.has(old.id)) {
+      clearStandaloneRoutes(old.id);
+      pluginHost.unregister(old.id);
+    }
   }
   for (const p of list) {
+    syncStandaloneRoutes(p);
+  }
+  const standalone = isStandalonePage();
+  for (const p of list) {
     registerInHost(p);
-    if (p.activate && lazyStubs.get(p.id) !== p && pluginHost.getState(p.id) === 'registered' && pluginOn(p)) {
+    if (!standalone && p.activate && lazyStubs.get(p.id) !== p && pluginHost.getState(p.id) === 'registered' && pluginOn(p)) {
       void pluginHost.activate(p.id);
     }
   }
@@ -148,13 +223,19 @@ pluginHost.setEnabledCheck((id) => {
 function followSwitches(): void {
   const values = useSettings.getState().values;
   const caps = useAccess.getState().capabilities;
+  const standalone = isStandalonePage();
   for (const p of plugins) {
     const state = pluginHost.getState(p.id);
     const enabled = pluginSwitchOn(p, values) && canUsePlugin(caps, p.id);
     if ((state === 'active' || state === 'activating') && !enabled) {
       pluginHost.deactivate(p.id);
-    } else if (state === 'deactivated' && enabled && p.activate && lazyStubs.get(p.id) !== p && !isPluginSuspended(p.id)) {
-      void pluginHost.activate(p.id);
+    } else if (!standalone && (state === 'registered' || state === 'deactivated') && enabled && !isPluginSuspended(p.id)) {
+      const isStub = lazyStubs.get(p.id) === p;
+      if (!isStub && p.activate) {
+        void pluginHost.activate(p.id);
+      } else if (isStub && startupFinished && p.activationEvents?.includes('onStartupFinished')) {
+        void pluginHost.activate(p.id);
+      }
     }
   }
 }
@@ -218,30 +299,6 @@ export function PluginSettingsBoundary(props: PluginSettingsBoundaryProps) {
   return createElement(PluginBoundary, props);
 }
 
-/** The buttons the plugins that are on add to a terminal pane's header
- * (PaneHeader.tsx), each plugin's in its error boundary; nothing when no
- * plugin that is on has any. A press leaves the keyboard where it is. */
-export function TerminalHeaderActions(props: TerminalHeaderProps) {
-  const list = useActivePlugins().flatMap((p) => (p.headerActions ?? []).map((component, i) => ({ p, component, i })));
-  if (!list.length) return null;
-  return createElement(
-    'span',
-    {
-      className: 'pane-plugin-actions',
-      onMouseDown: (e: MouseEvent) => (e.target as HTMLElement).closest('button') && e.preventDefault(),
-    },
-    list.map(({ p, component, i }) =>
-      createElement(PluginBoundary, {
-        key: `${p.id}:${i}`,
-        plugin: t(p.title),
-        pluginId: p.id,
-        compact: true,
-        children: createElement(component, props),
-      }),
-    ),
-  );
-}
-
 /** The panels of the plugins that are on. */
 export const activePanels = (): PanelDef[] => activePlugins().flatMap((p) => p.panels ?? []);
 
@@ -282,6 +339,11 @@ export function useSidebarSections(): Array<{ plugin: PluginDef; section: Sideba
   return useActivePlugins().flatMap((plugin) => (plugin.sidebar ?? []).map((section) => ({ plugin, section })));
 }
 
+/** WorkspaceDialog form sections registered by active plugins. */
+export function useWorkspaceDialogSections(): Array<{ plugin: PluginDef; section: WorkspaceDialogSectionDef }> {
+  return useActivePlugins().flatMap((plugin) => (plugin.workspaceDialogSections ?? []).map((section) => ({ plugin, section })));
+}
+
 /** The kind of pane that shows a panel of the right sidebar, which every
  * plugin with panels has: `{view: {plugin, kind: 'panel', panel}}`, panel
  * being the panel's id. */
@@ -319,7 +381,7 @@ function panelView(p: PluginDef): PaneViewDef {
         const panel = findPanel(view.plugin, view.panel);
         return panel
           ? createElement(PanelPaneBody, { pane, id: panel.id }, createElement(panel.component))
-          : createElement('div', { className: 'plugin-pane-off muted' }, t('plugins.panelUnknown'));
+          : createElement(PanelPaneUnknown);
       },
     };
     panelViews.set(p, def);
@@ -336,6 +398,9 @@ function wrapPaneView(plugin: string, kind: string, raw: PaneViewDef): PaneViewD
       icon: raw.icon,
       ...(raw.iconFor ? { iconFor: (m, view) => safeInvoke(plugin, `paneViews.${kind}.iconFor`, () => raw.iconFor!(m, view)) } : {}),
       title: (m, view) => safeInvoke(plugin, `paneViews.${kind}.title`, () => raw.title(m, view), plugin),
+      ...(raw.aboutTitle
+        ? { aboutTitle: (m, view) => safeInvoke(plugin, `paneViews.${kind}.aboutTitle`, () => raw.aboutTitle!(m, view), plugin) }
+        : {}),
       ...(raw.path ? { path: (m, view) => safeInvoke(plugin, `paneViews.${kind}.path`, () => raw.path!(m, view)) } : {}),
       ...(raw.directory
         ? { directory: (m, view) => safeInvoke(plugin, `paneViews.${kind}.directory`, () => raw.directory!(m, view)) }
@@ -359,6 +424,13 @@ function wrapPaneView(plugin: string, kind: string, raw: PaneViewDef): PaneViewD
         : {}),
       ...(raw.useTabIndicator ? { useTabIndicator: raw.useTabIndicator } : {}),
       ...(raw.menu ? { menu: (m, view) => safeInvoke(plugin, `paneViews.${kind}.menu`, () => raw.menu!(m, view), []) } : {}),
+      ...(raw.showIconOnNamedTab ? { showIconOnNamedTab: true } : {}),
+      ...(raw.keepMounted
+        ? { keepMounted: (view) => safeInvoke(plugin, `paneViews.${kind}.keepMounted`, () => raw.keepMounted!(view), undefined) }
+        : {}),
+      ...(raw.focus
+        ? { focus: (m, pane, view) => void safeInvoke(plugin, `paneViews.${kind}.focus`, () => raw.focus!(m, pane, view)) }
+        : {}),
       component: raw.component,
     };
     wrappedPaneViews.set(raw, wrapped);
@@ -373,14 +445,35 @@ export function paneView(plugin: string, kind: string): { def?: PaneViewDef; on:
   return { def: raw ? wrapPaneView(plugin, kind, raw) : undefined, on: !!p && pluginOn(p) };
 }
 
+/** Whether a plugin pane's view keeps its icon on a custom-named tab. */
+export function viewShowsIconOnNamedTab(view: PluginView): boolean {
+  return paneView(view.plugin, view.kind).def?.showIconOnNamedTab === true;
+}
+
 /** The handler of a command that a plugin that is on runs. */
 export function pluginCommand(id: string): CommandDef | undefined {
   for (const p of activePlugins()) {
     const c = p.commands?.[id];
     if (c) {
+      // What only describes it is passed on; what calls into the plugin is
+      // contained (safeInvoke), with a safe answer when it throws.
       return {
-        ...(c.enabled ? { enabled: () => safeInvoke(p.id, `commands.${id}.enabled`, () => c.enabled!(), false) } : {}),
-        run: () => void safeInvoke(p.id, `commands.${id}.run`, () => c.run()),
+        ...(c.detached ? { detached: true } : {}),
+        ...(c.captureInEditor ? { captureInEditor: true } : {}),
+        ...(c.targets ? { targets: c.targets } : {}),
+        ...(c.multiple ? { multiple: true } : {}),
+        ...(c.danger ? { danger: true } : {}),
+        ...(c.icon ? { icon: c.icon } : {}),
+        ...(c.label ? { label: c.label } : {}),
+        ...(c.labelMany ? { labelMany: c.labelMany } : {}),
+        ...(c.enabled ? { enabled: (targets) => safeInvoke(p.id, `commands.${id}.enabled`, () => c.enabled!(targets), false) } : {}),
+        ...(c.disabledReason
+          ? { disabledReason: (targets) => safeInvoke(p.id, `commands.${id}.disabledReason`, () => c.disabledReason!(targets)) }
+          : {}),
+        ...(c.keyTargets ? { keyTargets: () => safeInvoke(p.id, `commands.${id}.keyTargets`, () => c.keyTargets!()) } : {}),
+        ...(c.hold ? { hold: (targets) => safeInvoke(p.id, `commands.${id}.hold`, () => c.hold!(targets)) } : {}),
+        ...(c.submenu ? { submenu: (targets) => safeInvoke(p.id, `commands.${id}.submenu`, () => c.submenu!(targets), []) } : {}),
+        run: (targets, opts) => void safeInvoke(p.id, `commands.${id}.run`, () => (targets || opts ? c.run(targets, opts) : c.run())),
       };
     }
     for (const panel of p.panels ?? []) if (panel.command === id) return panelCommand(panel);
@@ -392,6 +485,170 @@ export function pluginCommand(id: string): CommandDef | undefined {
  * disabled and runs nothing). */
 export function commandOfOffPlugin(id: string): boolean {
   return plugins.some((p) => !pluginOn(p) && (!!p.commands?.[id] || (p.panels ?? []).some((panel) => panel.command === id)));
+}
+
+/** Whether command `id` is allowed inside a detached standalone tab window
+ * (either a core detached command or a plugin command with `detached: true`). */
+export function isDetachedCommandAllowed(id: string): boolean {
+  if (DETACHED_CORE_COMMANDS.has(id)) return true;
+  return plugins.some((p) => p.commands?.[id]?.detached === true);
+}
+
+/** Whether command `id` is intercepted in capture phase inside Monaco editors
+ * and pane inputs (declared by an active plugin command with `captureInEditor: true`). */
+export function isCommandCapturedInEditor(id: string): boolean {
+  return activePlugins().some((p) => p.commands?.[id]?.captureInEditor === true);
+}
+
+/** Adapts a persisted legacy leaf (currently CodeLeaf) into a synthetic PluginView
+ * owned by whichever registered plugin declares matching `legacyLeafKind`, or undefined. */
+export function adaptLegacyLeaf(leaf: L.Leaf): L.PluginView | undefined {
+  if (L.isCodeLeaf(leaf)) {
+    const owner = plugins.find((p) => p.legacyLeafKind === 'code');
+    if (!owner) return undefined;
+    return { id: leaf.code.id, plugin: owner.id, kind: 'code', folder: leaf.code.folder };
+  }
+  return undefined;
+}
+
+/** Returns the PluginView for either a PluginLeaf or an adapted legacy leaf. */
+export function leafView(leaf: L.Leaf): L.PluginView | undefined {
+  return L.isPluginLeaf(leaf) ? leaf.view : adaptLegacyLeaf(leaf);
+}
+
+/** Counts open panes across machines owned by a plugin (including any legacy
+ * leaf kind claimed by `legacyLeafKind`). */
+export function openPanesForPlugin(
+  pluginOrId: string | Pick<PluginDef, 'id' | 'legacyLeafKind'>,
+  machines: Record<string, { layout?: L.Layout }>,
+): number {
+  const p = typeof pluginOrId === 'string' ? plugins.find((x) => x.id === pluginOrId) : pluginOrId;
+  const pluginId = typeof pluginOrId === 'string' ? pluginOrId : pluginOrId.id;
+  const handlesCode = p?.legacyLeafKind === 'code';
+  let count = 0;
+  for (const mt of Object.values(machines)) {
+    if (!mt.layout) continue;
+    for (const ws of mt.layout.workspaces) {
+      count += L.pluginViews(ws, pluginId).length;
+      if (handlesCode) count += L.codeViews(ws).length;
+    }
+  }
+  return count;
+}
+
+/** The items the plugins that are on add to the menu of an object (PluginDef.menus
+ * by its kind), in plugin order; a plugin that throws adds none. */
+export function pluginMenuEntries(ref: ObjectRef, ctx: MenuContext = {}): MenuEntry[] {
+  const out: MenuEntry[] = [];
+  for (const p of activePlugins()) {
+    // Called with a reference of the kind it is kept under.
+    const fn = p.menus?.[ref.kind] as ((ref: ObjectRef, ctx: MenuContext) => MenuEntry[]) | undefined;
+    if (!fn) continue;
+    const entries = safeInvoke(p.id, `menus.${ref.kind}`, () => fn(ref, ctx), []);
+    if (Array.isArray(entries) && entries.length) out.push(...entries);
+  }
+  return out;
+}
+
+/** The context of objects of a kind that a plugin that is on gives agents
+ * (PluginDef.agentContext), the first one's; a plugin's errors are its
+ * own (a read that throws rejects, a label that throws names nothing). */
+export function pluginAgentContext(kind: ObjectKind): AgentContextKind<ObjectKind> | undefined {
+  for (const p of activePlugins()) {
+    const def = p.agentContext?.[kind] as AgentContextKind<ObjectKind> | undefined;
+    if (!def) continue;
+    return {
+      read: (ref, o) => def.read(ref, o),
+      ...(def.label ? { label: (ref) => safeInvoke(p.id, `agentContext.${kind}.label`, () => def.label!(ref)) } : {}),
+    };
+  }
+  return undefined;
+}
+
+/** The agents that take what is handed to them, of the plugins that are
+ * on (PluginDef.agentTargets): at work now, else those they can start on
+ * machine m in dir; ids are made unique by their plugins'. */
+export function pluginHandTargets(start?: { m: string; dir?: string }): HandTarget[] {
+  const out: HandTarget[] = [];
+  for (const p of activePlugins()) {
+    const def = p.agentTargets;
+    if (!def) continue;
+    const list = start
+      ? def.start
+        ? safeInvoke(p.id, 'agentTargets.start', () => def.start!(start.m, start.dir), [])
+        : []
+      : safeInvoke(p.id, 'agentTargets.list', () => def.list(), []);
+    for (const target of Array.isArray(list) ? list : []) out.push({ ...target, id: `${p.id}:${target.id}` });
+  }
+  return out;
+}
+
+/** Hands a safe web URL to active plugins implementing `openWebLink`; returns
+ * true when a plugin handled it synchronously (or started an async flow), false
+ * to fall back to window.open synchronously. */
+export function tryOpenWebLink(url: string, m: string, opts?: { ask?: boolean }): boolean {
+  for (const p of activePlugins()) {
+    if (!p.openWebLink) continue;
+    if (safeInvoke(p.id, 'openWebLink', () => p.openWebLink!(url, m, opts), false)) return true;
+  }
+  return false;
+}
+
+/** Dispatches a legacy top-level /ws event (`t`) to every active plugin declaring
+ * a handler for it in `PluginDef.hubEvents`. */
+export function pluginHubEvent(type: string, msg: Record<string, unknown>): void {
+  for (const p of activePlugins()) {
+    const fn = p.hubEvents?.[type];
+    if (!fn) continue;
+    safeInvoke(p.id, `hubEvents.${type}`, () => fn(msg));
+  }
+}
+
+/** Runs every active plugin's `beforeDock` hook (e.g. reparenting native
+ * WebContentsViews back to the main window) before a detached window closes. */
+export async function runBeforeDock(m: string, leaves: readonly L.Leaf[]): Promise<void> {
+  const tasks: Promise<unknown>[] = [];
+  for (const p of activePlugins()) {
+    if (!p.beforeDock) continue;
+    const res = safeInvoke(p.id, 'beforeDock', () => p.beforeDock!(m, leaves));
+    if (res && typeof (res as Promise<unknown>).then === 'function') {
+      tasks.push(
+        (res as Promise<unknown>).catch((err) => {
+          console.warn(`plugin ${p.id}: beforeDock`, err);
+          recordPluginError(p.id, err, 'beforeDock');
+        }),
+      );
+    }
+  }
+  if (tasks.length) await Promise.allSettled(tasks);
+}
+
+/** Whether any registered plugin declares `key` in `settings.hiddenKeys`. */
+export function isSettingHiddenByPlugin(key: string, list: readonly PluginDef[] = plugins): boolean {
+  return list.some((p) => p.settings?.hiddenKeys?.includes(key) === true);
+}
+
+/** Resolves a settings page alias declared in `PluginSettingsDef.aliases` to its canonical section. */
+export function resolvePluginSettingsAlias(page: string, list: readonly PluginDef[] = plugins): string | undefined {
+  return list.find((p) => p.settings?.aliases?.includes(page))?.settings?.section;
+}
+
+/** Extra untranslated search keywords declared by plugins owning `section`. */
+export function pluginSettingsKeywords(section: string, list: readonly PluginDef[] = plugins): string[] {
+  const out: string[] = [];
+  for (const p of list) {
+    if (p.settings?.section === section && p.settings.keywords?.length) {
+      out.push(...p.settings.keywords);
+    }
+  }
+  return out;
+}
+
+/** Evaluates `PluginSettingsDef.hasPage()` safely with error isolation. */
+export function pluginHasSettingsPage(p: Pick<PluginDef, 'id' | 'settings'>): boolean {
+  const fn = p.settings?.hasPage;
+  if (!fn) return false;
+  return safeInvoke(p.id, 'settings.hasPage', () => fn(), false);
 }
 
 /** A panel's command shows it, or hides the sidebar when it is shown. */
@@ -562,6 +819,7 @@ function statusChanged() {
 function subscribeStatuses() {
   for (const off of statusSubs) off();
   statusSubs = plugins.flatMap((p) => {
+    if (!pluginOn(p)) return [];
     const def = p.viewStatus;
     return def ? [guarded(p, 'subscribe', () => def.subscribe(statusChanged)) ?? (() => {})] : [];
   });
@@ -585,19 +843,19 @@ export function onViewStatus(fn: () => void): () => void {
       const now = statusPlugins();
       if (now === on) return;
       on = now;
+      subscribeStatuses();
+      statusChanged();
+    };
+    const resub = () => {
+      subscribeStatuses();
+      on = statusPlugins();
       statusChanged();
     };
     statusOff = [
-      usePluginList.subscribe(() => {
-        subscribeStatuses();
-        on = statusPlugins();
-        statusChanged();
-      }),
+      usePluginList.subscribe(resub),
       useSettings.subscribe(checkStatusPlugins),
-      subscribeSuspendedPlugins(() => {
-        subscribeStatuses();
-        checkStatusPlugins();
-      }),
+      useAccess.subscribe(checkStatusPlugins),
+      subscribeSuspendedPlugins(resub),
     ];
   }
   return () => {
@@ -628,6 +886,7 @@ export function describeView(m: string, view: import('../term/layout').PluginVie
   return {
     def,
     title: def?.title(m, view) ?? view.plugin,
+    aboutTitle: def?.aboutTitle?.(m, view),
     path: def?.path?.(m, view),
     directory: def?.directory?.(m, view),
     preview: def?.preview?.(m, view) ?? false,
@@ -649,7 +908,7 @@ function viewsChanged() {
 function subscribeViews() {
   for (const off of viewSubs) off();
   viewSubs = plugins.flatMap((p) => {
-    if (isPluginSuspended(p.id)) return [];
+    if (!pluginOn(p)) return [];
     return Object.entries(p.paneViews ?? {}).flatMap(([kind, def]) => {
       if (!def.subscribe) return [];
       const off = safeInvoke(p.id, `paneViews.${kind}.subscribe`, () => def.subscribe!(viewsChanged));
@@ -658,6 +917,12 @@ function subscribeViews() {
   });
 }
 
+const viewPlugins = () =>
+  activePlugins()
+    .filter((p) => Object.values(p.paneViews ?? {}).some((def) => def.subscribe))
+    .map((p) => p.id)
+    .join();
+
 /** Calls fn whenever what the app shows of a plugin's pane (describeView,
  * PaneViewDef.iconFor) may have changed: the plugin's state its drawer
  * reads (PaneViewDef.subscribe), or the plugins; returns an unsubscribe. */
@@ -665,11 +930,25 @@ export function onViewChange(fn: () => void): () => void {
   viewListeners.add(fn);
   if (viewListeners.size === 1) {
     subscribeViews();
-    const resub = () => {
+    let on = viewPlugins();
+    const checkViewPlugins = () => {
+      const now = viewPlugins();
+      if (now === on) return;
+      on = now;
       subscribeViews();
       viewsChanged();
     };
-    viewOff = [usePluginList.subscribe(resub), subscribeSuspendedPlugins(resub)];
+    const resub = () => {
+      subscribeViews();
+      on = viewPlugins();
+      viewsChanged();
+    };
+    viewOff = [
+      usePluginList.subscribe(resub),
+      useSettings.subscribe(checkViewPlugins),
+      useAccess.subscribe(checkViewPlugins),
+      subscribeSuspendedPlugins(resub),
+    ];
   }
   return () => {
     if (!viewListeners.delete(fn) || viewListeners.size) return;
@@ -694,11 +973,92 @@ export function useViewsOf<T>(f: () => T): T {
  * does: what a component that shows it follows (useViewsOf). */
 export function describedView(m: string, view: PluginView): string {
   const d = describeView(m, view);
-  return `${d.title}\n${d.path ?? ''}\n${d.directory ?? ''}\n${d.preview}`;
+  return `${d.title}\n${d.aboutTitle ?? ''}\n${d.path ?? ''}\n${d.directory ?? ''}\n${d.preview}`;
 }
 
 /** A React hook: describeView of a plugin's pane, kept current (useViewsOf). */
 export function useDescribeView(m: string, view: PluginView): ReturnType<typeof describeView> {
   useViewsOf(() => describedView(m, view));
   return describeView(m, view);
+}
+
+// One shared subscription to every active plugin's WorkspaceIndicatorDef,
+// mirroring onViewStatus / onViewChange: ref-counted on listeners and torn down
+// automatically when plugins are disabled, suspended, or replaced.
+const indicatorListeners = new Set<() => void>();
+let indicatorSubs: Array<() => void> = [];
+let indicatorOff: Array<() => void> = [];
+let indicatorVersion = 0;
+
+function indicatorsChanged() {
+  indicatorVersion++;
+  for (const f of [...indicatorListeners]) f();
+}
+
+function subscribeIndicators() {
+  for (const off of indicatorSubs) off();
+  indicatorSubs = plugins.flatMap((p) => {
+    if (!pluginOn(p) || !p.workspaceIndicator) return [];
+    const off = safeInvoke(p.id, 'workspaceIndicator.subscribe', () => p.workspaceIndicator!.subscribe(indicatorsChanged));
+    return off ? [off] : [];
+  });
+}
+
+const indicatorPlugins = () =>
+  activePlugins()
+    .filter((p) => p.workspaceIndicator)
+    .map((p) => p.id)
+    .join();
+
+/** Calls `fn` whenever any workspace indicator may have changed; returns unsubscribe. */
+export function onWorkspaceIndicatorChange(fn: () => void): () => void {
+  indicatorListeners.add(fn);
+  if (indicatorListeners.size === 1) {
+    subscribeIndicators();
+    let on = indicatorPlugins();
+    const checkIndicatorPlugins = () => {
+      const now = indicatorPlugins();
+      if (now === on) return;
+      on = now;
+      subscribeIndicators();
+      indicatorsChanged();
+    };
+    const resub = () => {
+      subscribeIndicators();
+      on = indicatorPlugins();
+      indicatorsChanged();
+    };
+    indicatorOff = [
+      usePluginList.subscribe(resub),
+      useSettings.subscribe(checkIndicatorPlugins),
+      useAccess.subscribe(checkIndicatorPlugins),
+      subscribeSuspendedPlugins(resub),
+    ];
+  }
+  return () => {
+    if (!indicatorListeners.delete(fn) || indicatorListeners.size) return;
+    for (const off of [...indicatorSubs, ...indicatorOff]) off();
+    indicatorSubs = [];
+    indicatorOff = [];
+  };
+}
+
+/** Workspace indicators contributed by active plugins for `(m, ws)`. */
+export function workspaceIndicators(m: string, ws: string): WorkspaceIndicator[] {
+  const out: WorkspaceIndicator[] = [];
+  for (const p of activePlugins()) {
+    const def = p.workspaceIndicator;
+    if (!def) continue;
+    const ind = safeInvoke(p.id, 'workspaceIndicator.get', () => def.get(m, ws));
+    if (ind) out.push(ind);
+  }
+  return out;
+}
+
+/** Reactive hook returning workspace indicators contributed by active plugins
+ * for `(m, ws)`, automatically clearing indicators when a plugin is disabled
+ * or suspended. */
+export function useWorkspaceIndicators(m: string, ws: string): WorkspaceIndicator[] {
+  const v = useSyncExternalStore(onWorkspaceIndicatorChange, () => indicatorVersion);
+  return useMemo(() => workspaceIndicators(m, ws), [v, m, ws]);
 }

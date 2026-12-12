@@ -6,20 +6,19 @@
 // drawn for a chat collaboration has nothing to say of (reach.ts).
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Hand, Handshake, Plug, RefreshCw, SquareTerminal } from 'lucide-react';
+import { Handshake, Plug, RefreshCw, SquareTerminal } from 'lucide-react';
 import { actions, paneTitle } from '../../actions';
 import { AgentIcon } from '../../components/AgentIcon';
 import { useAnchoredFloat, shownRect, workspaceRect, type FloatSpot } from '../../components/anchoredFloat';
-import { togglePanel } from '../../components/RightBar';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
-import { useStore } from '../../state/store';
+import { panelShown, useStore } from '../../state/store';
 import { useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
-import { showToast, Spinner, StatusBadge, useAsyncAction } from '../../ui';
+import { IconButton, showToast, Spinner, StatusBadge, Tooltip, useAsyncAction } from '../../ui';
 import type { CollabChatIndicatorProps } from '../platform';
 import { usePluginOn } from '../registry';
-import { collabErrorText, enableChatCollab, giveBackView, loadCollab, useCollab, type CollabSession } from './api';
+import { collabErrorText, enableChatCollab, loadCollab, useCollab, type CollabSession } from './api';
 import { agentName, agentTitle, showAgent, STATE_STATUS, stateText } from './agents';
 import { COLLAB_PLUGIN } from './constants';
 import { linkText, MCP_STATUS, reachableAgents, reasonText, shownLink, workspaceOfPane, workspaceTerminals, type ShownLink } from './reach';
@@ -41,23 +40,24 @@ export function ChatMcpIndicator({ m, chat, pane }: CollabChatIndicatorProps) {
   const why = reasonText(link);
   return (
     <>
-      <button
-        ref={button}
-        type="button"
-        className="collab-mcp"
-        data-collab-mcp={link.status}
-        tabIndex={-1}
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        title={why ? `${label} — ${why}` : label}
-        onMouseDown={(e) => e.preventDefault()}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <StatusBadge status={MCP_STATUS[link.status]}>
-          <Handshake aria-hidden />
-          <span className="collab-mcp-label">{label}</span>
-        </StatusBadge>
-      </button>
+      <Tooltip content={why ? `${label} — ${why}` : label}>
+        <button
+          ref={button}
+          type="button"
+          className="collab-mcp"
+          data-collab-mcp={link.status}
+          tabIndex={-1}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <StatusBadge status={MCP_STATUS[link.status]}>
+            <Handshake aria-hidden />
+            <span className="collab-mcp-label">{label}</span>
+          </StatusBadge>
+        </button>
+      </Tooltip>
       {open && (
         <ReachPopover
           anchor={button}
@@ -153,18 +153,14 @@ function ReachPopover({
       <div className="collab-reach-head">
         <span className="collab-reach-title">{title}</span>
         <StatusBadge status={MCP_STATUS[link.status]}>{linkText(link.status)}</StatusBadge>
-        <button
-          type="button"
-          className="icon sm"
+        <IconButton
+          icon={loading ? <Spinner /> : RefreshCw}
+          label={t('collab.mcp.recheck')}
           data-action="recheck"
-          title={t('collab.mcp.recheck')}
-          aria-label={t('collab.mcp.recheck')}
-          aria-busy={loading}
-          disabled={loading}
-          onClick={() => void loadCollab()}
-        >
-          {loading ? <Spinner /> : <RefreshCw />}
-        </button>
+          busy={loading}
+          disabledReason={loading ? 'running' : undefined}
+          onPress={() => void loadCollab()}
+        />
       </div>
       {why && <p className="collab-reach-why">{why}</p>}
       {link.status === 'none' && workspace && (
@@ -232,7 +228,9 @@ function ReachPopover({
           data-action="panel"
           onClick={() => {
             onClose();
-            if (useStore.getState().panel !== COLLAB_PLUGIN) togglePanel(COLLAB_PLUGIN);
+            // Shown where it is placed (the right sidebar, or the dock),
+            // and left as it is when it is shown already.
+            if (!panelShown(COLLAB_PLUGIN)) useStore.getState().setPanel(COLLAB_PLUGIN);
           }}
         >
           {t('collab.mcp.openPanel')}
@@ -296,35 +294,5 @@ function EnableCollab({
         {state.busy ? <Spinner /> : <Plug aria-hidden />} {t('collab.mcp.enable')}
       </button>
     </div>
-  );
-}
-
-/** Toolbar button rendered in a browser pane whose page the user took over,
- * handing control back to agents without switching to the Collaboration panel. */
-export function BrowserTakeoverButton({ viewId }: { viewId: string }) {
-  const on = usePluginOn(COLLAB_PLUGIN);
-  const taken = useCollab((s) => Boolean(s.takeovers[viewId]));
-  const viewOnly = useStore((s) => s.viewOnly);
-  const [giveBack, state] = useAsyncAction(async () => {
-    try {
-      await giveBackView(viewId);
-    } catch (e) {
-      showToast(collabErrorText(e), 'error');
-    }
-  }, collabErrorText);
-  if (!on || !taken || viewOnly) return null;
-  return (
-    <button
-      type="button"
-      className="sm collab-takeover-btn"
-      data-collab-give-back={viewId}
-      title={t('collab.takeover.giveBack')}
-      aria-label={t('collab.takeover.giveBack')}
-      disabled={state.busy}
-      onClick={() => void giveBack()}
-    >
-      {state.busy ? <Spinner /> : <Hand aria-hidden />}
-      <span>{t('collab.takeover.giveBackShort')}</span>
-    </button>
   );
 }

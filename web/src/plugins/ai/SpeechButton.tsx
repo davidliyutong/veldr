@@ -37,7 +37,6 @@ export const TerminalSpeechButton: HeaderActionsComponent = ({ m, terminal }) =>
     <MicButton
       kind="terminal"
       id={id}
-      className=""
       tabIndex={-1}
       target={() => ({ kind: 'terminal', id, label: useTerminalAiHooks.getState().targets[id]?.label ?? target.label })}
     />

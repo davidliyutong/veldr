@@ -1,4 +1,5 @@
-/* Hub switcher popover and remote disconnect banner. */
+/* Hub switcher (its trigger in the sidebar, its popover: the kit's) and the
+   notice of a remote hub this window cannot reach. */
 
 .hub-switcher {
   position: relative;
@@ -15,7 +16,7 @@
   gap: 6px;
   width: 100%;
   min-width: 0;
-  height: 26px;
+  height: var(--ctl);
   padding: 0 8px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
@@ -23,6 +24,16 @@
   color: var(--fg);
   font-size: var(--fs-md);
   cursor: pointer;
+}
+
+.hub-switcher-btn > .lucide {
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+}
+
+.hub-switcher-btn > .hub-switcher-caret {
+  color: var(--fg-mute);
 }
 
 .hub-switcher-btn .hub-switcher-name {
@@ -37,38 +48,31 @@
 }
 
 .hub-switcher-build {
+  flex: none;
   color: var(--fg-mute);
   font-family: var(--mono);
   font-size: var(--fs-xs);
 }
 
-.hub-switcher-popover {
-  position: fixed;
-  top: calc(var(--h-header) + 34px);
-  left: 8px;
-  z-index: 950;
+/* The popover (ui/Popover.tsx places it): the hubs, then pairing. */
+.ui-popover.hub-switcher-popover {
   width: min(380px, calc(100vw - 16px));
   max-height: min(520px, calc(100vh - var(--h-header) - 56px));
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 10px;
   padding: 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--bg-1);
-  color: var(--fg);
-  box-shadow: 0 12px 32px var(--shadow);
 }
 
 .hub-switcher-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 2px;
 }
 
 .hub-switcher-head h3 {
+  flex: 1;
+  min-width: 0;
   margin: 0;
   font-size: var(--fs-base);
   font-weight: 600;
@@ -83,8 +87,9 @@
 .hub-switcher-row {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 8px 10px;
+  gap: 4px;
+  min-width: 0;
+  padding: 6px 6px 6px 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--bg);
@@ -94,11 +99,16 @@
   border-color: var(--accent);
 }
 
+/* The hub's name, its state, its retry and "⋯": one line, the name cut. */
 .hub-switcher-row-top {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hub-switcher-row-top > :not(.hub-switcher-select) {
+  flex: none;
 }
 
 .hub-switcher-select {
@@ -128,20 +138,37 @@
   white-space: nowrap;
 }
 
+/* Background notifications turned off for a hub. */
+.hub-switcher-muted {
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  color: var(--fg-mute);
+}
+
 .hub-switcher-meta {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+  font-size: var(--fs-sm);
+  color: var(--fg-mute);
+  white-space: nowrap;
+}
+
+.hub-switcher-note {
   font-size: var(--fs-sm);
   color: var(--fg-mute);
 }
 
+.hub-switcher-feedback {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: var(--fs-sm);
+}
+
+/* A pairing form's buttons: one line. */
 .hub-switcher-actions {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
 }
 
 .hub-pair {
@@ -207,7 +234,7 @@
 }
 
 .hub-pair-stderr,
-.remote-banner-stderr {
+.remote-notice-output {
   margin: 0;
   padding: 6px 8px;
   border: 1px solid var(--line);
@@ -222,58 +249,13 @@
   overflow: auto;
 }
 
-/* ---------- Remote disconnect / status banner ---------- */
-.remote-banner {
-  position: fixed;
-  top: 10px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 900;
-  width: min(560px, calc(100vw - 24px));
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid var(--error);
-  border-radius: var(--radius-lg);
-  background: var(--bg-1);
-  color: var(--fg);
-  box-shadow: 0 10px 28px var(--shadow);
-}
-
-.remote-banner.warn {
-  border-color: var(--warning);
-}
-
-.remote-banner-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.remote-banner-info {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
+/* ---------- A remote hub this window cannot reach (RemoteHubNotice.tsx) ---------- */
+/* One line under the tab bar; its SSH output in a popover below it. */
+.remote-notice {
+  flex: none;
   min-width: 0;
-  flex: 1;
-  font-size: var(--fs-md);
 }
-
-.remote-banner-title {
-  font-weight: 600;
-}
-
-.remote-banner-detail {
-  color: var(--fg-mute);
-  margin-top: 2px;
-}
-
-.remote-banner-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
+.remote-notice-output {
+  max-width: min(560px, calc(100vw - 24px));
+  max-height: 40vh;
 }

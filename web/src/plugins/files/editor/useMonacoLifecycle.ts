@@ -5,7 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObje
 import { APP_SLUG } from '../../../brand';
 import { restoreEols, type MixedLineEndings } from '../../../eol';
 import { t } from '../../../i18n';
-import { docViewState, type CodeDocViewState } from '../../../lib/docViewState';
+import { docViewState } from '../../../lib/docViewState';
 import { useStore } from '../../../state/store';
 import { keepEdit } from '../../../unsaved';
 import type { PaneViewProps } from '../../api';
@@ -29,9 +29,9 @@ import {
   type EditorInstance,
   type EditorStatus,
   type KeptText,
-  type MarkdownMode,
   type Version,
 } from './model';
+import { codeDocView, type CodeDocViewState, type MarkdownMode } from './viewState';
 
 export interface UseMonacoLifecycleOptions {
   m: string;
@@ -243,7 +243,7 @@ export function useMonacoLifecycle({
           pendingViewStateRef.current = savedView;
           pendingCodeFallbackRef.current = undefined;
         } else if (!hasLineTargetRef.current) {
-          pendingCodeFallbackRef.current = docViewState.get({ m, pane, path }, 'code');
+          pendingCodeFallbackRef.current = docViewState.get({ m, pane, path }, codeDocView);
         }
       }
       const fileUri = monaco.Uri.from({ scheme: 'file', path, query: `m=${m}` });

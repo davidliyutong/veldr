@@ -10,12 +10,7 @@ import { useTerms } from './state/terms';
 import * as L from './term/layout';
 import { onViewStatus, viewSeen, viewStatus } from './plugins/registry';
 import { getDetachedCurrent, isDetachedWindow, shownTabs, useDetachedTabs } from './detachedWindow';
-import { parseGuiPath } from './gui/state';
-
-/** True on standalone GUI program window pages, which host no workspace or plugin panes. */
-function isGuiWindowPage(): boolean {
-  return typeof location !== 'undefined' && !!parseGuiPath(location.pathname);
-}
+import { isStandalonePage } from './windowMode';
 
 /** The tab currently shown by this window on machine `m`: the detached
  * window's own tab when detached, else the main window's selected tab. */
@@ -67,7 +62,7 @@ export function pageFocused(): boolean {
  * tab window), while the page is visible and has the focus. None on a
  * read-only page: seen changes what every client shows. */
 function doneLookedAt(): { m: string; view: L.PluginView; key: string } | undefined {
-  if (isGuiWindowPage()) return undefined;
+  if (isStandalonePage()) return undefined;
   const s = useStore.getState();
   if (s.viewOnly || !pageFocused()) return undefined;
   const m = isDetachedWindow() ? getDetachedCurrent()?.m : s.machineId;
@@ -86,7 +81,7 @@ let looked: string | undefined;
  * was seen (ViewStatusDef.seen); once each time that starts (the status
  * becomes done, the pane gets the focus, the page comes back). */
 export function noteViewSeen() {
-  if (isGuiWindowPage()) return;
+  if (isStandalonePage()) return;
   const at = doneLookedAt();
   const was = looked;
   looked = at?.key;
@@ -97,7 +92,7 @@ export function noteViewSeen() {
  * machine shown, the layouts, the zoomed pane, the page's visibility and
  * focus) and checks again, once per burst of changes; returns the stop. */
 export function followViewsSeen(): () => void {
-  if (isGuiWindowPage()) return () => {};
+  if (isStandalonePage()) return () => {};
   let queued = false;
   const check = () => {
     if (queued) return;

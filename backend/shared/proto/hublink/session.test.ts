@@ -248,7 +248,7 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
     const serverKeys = generateX25519KeyPair();
     const { client, server, link } = createMemoryTransportPair();
 
-    let serverClosed = '';
+    const serverClosed = Promise.withResolvers<string>();
     const [cSess, sSess] = await Promise.all([
       openClientSession(client, {
         hello: baseHello(),
@@ -259,7 +259,7 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
         hello: baseHello(),
         staticKeyPair: serverKeys,
         lookupDevice: () => ({ status: 'ok', deviceId: 'd1' }),
-        mux: { onClose: (r) => (serverClosed = r) },
+        mux: { onClose: (r) => serverClosed.resolve(r) },
       }),
     ]);
 
@@ -275,8 +275,7 @@ describe('L2 Session: Noise IK + Hello + Full Stack on memory', () => {
 
     const st = cSess.openStream({ kind: 'request' });
     void st.send(Buffer.from('tamper-me')).catch(() => {});
-    await new Promise((r) => setTimeout(r, 20));
-    expect(serverClosed).toContain('AEAD decryption failed');
+    expect(await serverClosed.promise).toContain('AEAD decryption failed');
     expect(sSess.mux.closed).toBe(true);
     cSess.close();
   });

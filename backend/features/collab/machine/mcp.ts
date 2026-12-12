@@ -14,8 +14,7 @@
 // notifications/cancelled, which closes the call's connection and with it
 // the hub's stream (a wait ends). tools/list and tools/call are the hub's:
 // the tools and what they do are the hub's build's.
-import { connect, type Socket } from 'node:net';
-import { once } from 'node:events';
+import type { Socket } from 'node:net';
 import { posix } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { ProtocolError, ProtocolErrorCode, Server, type CallToolResult, type ListToolsResult } from '@modelcontextprotocol/server';
@@ -23,10 +22,10 @@ import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { NAME, SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { Reader, end as endSocket, writeLine as writeSocketLine } from '#shared/lib/streamio.ts';
+import { waitMs as pause } from '#shared/lib/wait.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
 import type { MachineSession } from '#machine/feature.ts';
-import { serveSocket } from '#machine/sockets.ts';
-import { peerCred, socketFd } from '#machine/sys/proc.ts';
+import { dialUnix, servePeerSocket } from '#machine/sockets.ts';
 import { notSentTo, relayToHubs, unanswered, type Rpc, type SocketRequest } from './relay.ts';
 
 /** The server's name in MCP (serverInfo) and in the agents' configurations. */
@@ -123,24 +122,10 @@ export function serveCollabSocket(o: CollabSocketOptions): Promise<void> {
     if (next) next();
     else active--;
   };
-  return serveSocket(
+  return servePeerSocket(
     'collab',
     posix.join(o.run, SOCKET_NAME),
-    (c: Socket) => {
-      c.on('error', () => {});
-      let cred: { pid: number; uid: number };
-      try {
-        cred = (o.peerCred ?? ((s: Socket) => peerCred(socketFd(s))))(c);
-      } catch (e) {
-        o.logger(`collab: refused a connection (${(e as Error).message})`);
-        c.destroy();
-        return;
-      }
-      if (cred.uid !== process.getuid!()) {
-        o.logger(`collab: refused a connection from uid ${cred.uid}`);
-        c.destroy();
-        return;
-      }
+    (c) => {
       void (async () => {
         await slot();
         try {
@@ -150,7 +135,7 @@ export function serveCollabSocket(o: CollabSocketOptions): Promise<void> {
         }
       })();
     },
-    { signal: o.signal, logger: o.logger, everyMs: o.everyMs },
+    { signal: o.signal, logger: o.logger, everyMs: o.everyMs, peerCred: o.peerCred },
   );
 }
 
@@ -168,19 +153,7 @@ export interface CollabMcpOptions {
 
 /** A connection to the socket at path. */
 export function dialSocket(path: string): (signal: AbortSignal) => Promise<Socket> {
-  return async (signal) => {
-    signal.throwIfAborted();
-    const c = connect(path);
-    c.on('error', () => {});
-    try {
-      await once(c, 'connect', { signal });
-      signal.throwIfAborted();
-      return c;
-    } catch (e) {
-      c.destroy();
-      throw e;
-    }
-  };
+  return (signal) => dialUnix(path, signal);
 }
 
 /** Sends one request through the node's socket; its answer, or the
@@ -213,18 +186,6 @@ export async function ask(o: CollabMcpOptions, method: string, params: unknown, 
     c.destroy();
   }
 }
-
-const pause = (ms: number, signal: AbortSignal) =>
-  new Promise<void>((resolve, reject) => {
-    const done = () => {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', done);
-      if (signal.aborted) reject(signal.reason as Error);
-      else resolve();
-    };
-    const timer = setTimeout(done, ms);
-    signal.addEventListener('abort', done, { once: true });
-  });
 
 /** ask, again while the request reaches no hub (no node serves the socket
  * yet, or no hub is connected to it: relay.ts notSentTo), for at most

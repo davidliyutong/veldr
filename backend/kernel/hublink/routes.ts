@@ -12,8 +12,8 @@
 // Its settings are the `remote.*` ones (/api/backend/settings, admin only);
 // a change is pushed on /ws as {t: 'access', kind: 'remote'}.
 import { z } from 'zod';
-import { atLeast, DEVICE_CLASSES } from '../access/types.ts';
-import { Fail, forbidden } from '../fail.ts';
+import { DEVICE_CLASSES, requireAdmin } from '../access/index.ts';
+import { Fail } from '../fail.ts';
 import { readBody, type Http } from '../http/app.ts';
 import type { Ctx } from '../http/env.ts';
 import type { HubCloudActions } from './cloud.ts';
@@ -36,10 +36,6 @@ const cloudPairConfirmSchema = z.object({
   deviceClass: z.enum(DEVICE_CLASSES).optional(),
   expectedDevicePubkey: z.string().min(1).max(256).optional(),
 });
-
-function requireAdmin(c: Ctx): void {
-  if (!atLeast(c.var.hubLevel, 'admin')) throw forbidden();
-}
 
 function requireCloud(deps: RemoteRoutesDeps): HubCloudActions {
   if (!deps.cloud) throw new Fail('not_found', 404, 'this hub publishes no remote endpoints');

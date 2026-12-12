@@ -7,7 +7,7 @@
     display: block;
     position: fixed;
     inset: 0 0 var(--h-status) 0;
-    z-index: 39;
+    z-index: calc(var(--ds-layer-content-float) - 1);
     background: var(--backdrop);
   }
   .app,
@@ -20,11 +20,40 @@
     position: fixed;
     inset: 0 var(--rail-w, 0) var(--h-status) auto;
     width: min(var(--panel-px, 320px), 82vw);
-    z-index: 40;
+    z-index: var(--ds-layer-content-float);
     box-shadow: -8px 0 30px var(--shadow);
   }
   .panel-resizer {
     display: none;
+  }
+  /* The dock lies over the panes across their width, as the sidebars do. */
+  .app.with-dock {
+    grid-template-rows: minmax(0, 1fr) var(--h-status);
+    grid-template-areas: 'main rail' 'status status';
+  }
+  .dock {
+    position: fixed;
+    left: 0;
+    right: var(--rail-w, 0);
+    bottom: var(--h-status);
+    height: min(var(--dock-h), 70vh);
+    z-index: var(--ds-layer-content-float);
+    box-shadow: 0 -8px 30px var(--shadow);
+  }
+  .app.dock-max .dock {
+    top: 0;
+    height: auto;
+    z-index: var(--ds-layer-content-float);
+  }
+  .dock-resizer {
+    display: none;
+  }
+  .dock-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0 var(--rail-w, 0) var(--h-status) 0;
+    z-index: calc(var(--ds-layer-content-float) - 1);
+    background: var(--backdrop);
   }
   /* What a panel lays out in columns scrolls sideways inside it rather than
      widening it: tables, and the rows of a grid wider than the screen. */
@@ -50,14 +79,14 @@
     display: block;
     position: fixed;
     inset: 0 var(--rail-w, 0) var(--h-status) 0;
-    z-index: 39;
+    z-index: calc(var(--ds-layer-content-float) - 1);
     background: var(--backdrop);
   }
   .sidebar {
     position: fixed;
     inset: 0 auto var(--h-status) 0;
     width: 82vw;
-    z-index: 40;
+    z-index: var(--ds-layer-content-float);
     box-shadow: 8px 0 30px var(--shadow);
   }
   .settings-main {

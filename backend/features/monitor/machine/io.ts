@@ -4,9 +4,9 @@
 // path is still stuck no other starts, so a dead mount or a process stuck
 // in the kernel holds one thread of the pool, not one per sample. Reads are
 // asynchronous: the agent's other sessions go on meanwhile.
-import { access, constants, readdir, readFile, readlink, stat, statfs } from 'node:fs/promises';
-import { delimiter, join } from 'node:path';
+import { readdir, readFile, readlink, stat, statfs } from 'node:fs/promises';
 import { execa } from 'execa';
+import { lookPath } from '#shared/host/path.ts';
 
 /** The statfs of a file system, as numbers. */
 export interface StatFS {
@@ -123,14 +123,5 @@ export async function runCmd(
 
 /** Whether name is an executable in a directory of path (PATH). */
 export async function onPath(name: string, path: string | undefined): Promise<boolean> {
-  for (const dir of (path ?? '').split(delimiter)) {
-    if (!dir) continue;
-    try {
-      await access(join(dir, name), constants.X_OK);
-      return true;
-    } catch {
-      // not there
-    }
-  }
-  return false;
+  return (await lookPath(name, path ?? '')) !== null;
 }

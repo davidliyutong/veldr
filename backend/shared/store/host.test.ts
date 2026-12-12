@@ -5,6 +5,7 @@ import { hostname, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import * as hostid from '#shared/host/hostid.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import {
   HOST_FILE_RETENTION,
   JOURNALS,
@@ -210,16 +211,15 @@ async function hold(p: string, how: 'shared' | 'idle' | 'writing' = 'shared'): P
 describe.skipIf(process.platform === 'win32')('unix', () => {
   // Other hosts' databases (and the name of no host's) unopened for the
   // retention and held by no process go with their journal files; this
-  // host's, recent ones, held ones, ones this process has open and names
-  // of no database stay.
-  test('TestPruneHostFiles', async () => {
+  // host's, recent ones, ones this process has open and names of no database
+  // stay.
+  test('TestPruneHostFiles', () => {
     const dir = temp();
     const mine = hostFile(dir, MACHINE_DB);
     const other = join(dir, 'machine-other_host.db');
     // Another host's of this version: its whole name and its id's hash.
     const named = join(dir, 'machine-node01.cluster.example.org-0a1b2c3d.db');
     const recent = join(dir, 'machine-recent.db');
-    const held = join(dir, 'machine-held.db');
     const openHereP = join(dir, 'machine-here.db');
     for (const p of [mine, other, named, recent]) makeDB(p);
     // A journal file left beside other's database goes with it.
@@ -231,27 +231,37 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
     const link = join(dir, 'machine-link.db');
     for (const p of [upper, dotted, chat]) makeDB(p);
     fs.symlinkSync(other, link);
-    const stop = await hold(held); // creates it
     const here = openShared(openHereP);
     cleanups.push(() => here.close());
-    for (const p of [mine, other, named, held, openHereP, upper, dotted, chat]) age(p, MONTH);
+    for (const p of [mine, other, named, openHereP, upper, dotted, chat]) age(p, MONTH);
     let removed = pruneHostFiles(dir, MACHINE_DB, HOST_FILE_RETENTION, new Date()).sort();
     expect(removed).toEqual(['machine-node01.cluster.example.org-0a1b2c3d.db', 'machine-other_host.db']);
     for (const p of [other, other + '-wal', other + '-shm', named]) expect([basename(p), exists(p)]).toEqual([basename(p), false]);
-    for (const p of [mine, recent, held, openHereP, upper, dotted, chat]) expect([basename(p), exists(p)]).toEqual([basename(p), true]);
-    // The holder's database is whole and still its own.
+    for (const p of [mine, recent, openHereP, upper, dotted, chat]) expect([basename(p), exists(p)]).toEqual([basename(p), true]);
+    here.close();
+    age(openHereP, MONTH);
+    removed = pruneHostFiles(dir, MACHINE_DB, HOST_FILE_RETENTION, new Date()).sort();
+    expect(removed).toEqual(['machine-here.db']);
+    expect(exists(mine)).toBe(true);
+    expect(pruneHostFiles(join(dir, 'missing'), MACHINE_DB)).toEqual([]);
+  });
+
+  // Cross-process lock: a database another process holds open stays until
+  // that process releases it.
+  extended('TestPruneHostFilesHeldByOtherProcess', async () => {
+    const dir = temp();
+    const held = join(dir, 'machine-held.db');
+    const stop = await hold(held); // creates it
+    age(held, MONTH);
+    expect(pruneHostFiles(dir, MACHINE_DB, HOST_FILE_RETENTION, new Date())).toEqual([]);
+    expect(exists(held)).toBe(true);
     await stop();
     const check = open(held);
     expect(check.get<{ n: number }>('SELECT count(*) AS n FROM held_t')!.n).toBe(1);
     check.close();
-    here.close();
     age(held, MONTH);
-    age(openHereP, MONTH);
-    removed = pruneHostFiles(dir, MACHINE_DB, HOST_FILE_RETENTION, new Date()).sort();
-    expect(removed).toEqual(['machine-held.db', 'machine-here.db']);
+    expect(pruneHostFiles(dir, MACHINE_DB, HOST_FILE_RETENTION, new Date())).toEqual(['machine-held.db']);
     expect(exists(held + '-wal') || exists(held + '-shm')).toBe(false);
-    expect(exists(mine)).toBe(true);
-    expect(pruneHostFiles(join(dir, 'missing'), MACHINE_DB)).toEqual([]);
   });
 
   // On a shared home, another machine's ambiguous legacy candidates sharing
@@ -388,7 +398,7 @@ describe.skipIf(process.platform === 'win32')('unix', () => {
     const yes = () => true;
 
     for (const how of ['writing', 'idle', 'shared'] as const) {
-      test(`held by a connection ${how} elsewhere`, async () => {
+      extended(`held by a connection ${how} elsewhere`, async () => {
         const p = join(temp(), 'machine-x.db');
         // The store's holder creates its shared database; the others hold
         // one open made.

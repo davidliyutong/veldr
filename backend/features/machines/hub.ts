@@ -131,28 +131,6 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
           offAccess?.();
         };
       });
-      // Whether a page may reconnect or park machine id: as the machine's
-      // management (machines, which a phone may not do) at operate, also on
-      // the hub (users below operate are viewers).
-      const mayManage = (p: Page, id: string) =>
-        atLeast(p.level, 'operate') && (!p.caller || atLeast(p.caller.machineLevel(id, 'machines'), 'operate'));
-      // Ends the wait before a machine's next connection attempt; not for
-      // viewers (users below operate), as an attempt may start an ssh login.
-      pages.on('retry', (p, m) => {
-        const mc = typeof m.m === 'string' ? machines.get(m.m) : undefined;
-        if (!mc) return;
-        if (!mayManage(p, mc.id)) return ctx.audit.log(p.who, 'denied.retry', { machine: m.m });
-        mc.wake();
-      });
-      // Interrupts an in-flight connection attempt or automatic retry wait,
-      // parking the machine for manual Retry or Disable.
-      pages.on('stop', (p, m) => {
-        const mc = typeof m.m === 'string' ? machines.get(m.m) : undefined;
-        if (!mc) return;
-        if (!mayManage(p, mc.id)) return ctx.audit.log(p.who, 'denied.stop', { machine: m.m });
-        mc.stop();
-      });
-
       // Sign-ins the hub answers ssh's prompts of: a page's, and those with
       // a secret the user saved in the vault (sshlogin.ts). The hosts' dial
       // asks for the latter when ssh could not authenticate without the user.
@@ -170,6 +148,29 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
       ctx.service('ssh-logins', async (signal) => {
         await new Promise((r) => (signal.aborted ? r(null) : signal.addEventListener('abort', r, { once: true })));
         logins.close();
+      });
+
+      // Whether a page may reconnect or park machine id: as the machine's
+      // management (machines, which a phone may not do) at operate, also on
+      // the hub (users below operate are viewers).
+      const mayManage = (p: Page, id: string) =>
+        atLeast(p.level, 'operate') && (!p.caller || atLeast(p.caller.machineLevel(id, 'machines'), 'operate'));
+      // Ends the wait before a machine's next connection attempt; not for
+      // viewers (users below operate), as an attempt may start an ssh login.
+      pages.on('retry', (p, m) => {
+        const mc = typeof m.m === 'string' ? machines.get(m.m) : undefined;
+        if (!mc) return;
+        if (!mayManage(p, mc.id)) return ctx.audit.log(p.who, 'denied.retry', { machine: m.m });
+        logins.clearQuiet(mc.id);
+        mc.wake();
+      });
+      // Interrupts an in-flight connection attempt or automatic retry wait,
+      // parking the machine for manual Retry or Disable.
+      pages.on('stop', (p, m) => {
+        const mc = typeof m.m === 'string' ? machines.get(m.m) : undefined;
+        if (!mc) return;
+        if (!mayManage(p, mc.id)) return ctx.audit.log(p.who, 'denied.stop', { machine: m.m });
+        mc.stop();
       });
 
       const api = ctx.route('/api');
@@ -248,6 +249,25 @@ export const machinesFeature = (o: MachinesFeatureOptions) =>
           return c.json(machines.states());
         },
       );
+
+      // Called after OS wake-from-sleep (desktop powerMonitor): probes live SSH
+      // sessions so half-open tunnels (e.g. a VPN re-handshaking after sleep)
+      // fail fast, clears saved-secret cooldowns, and wakes retrying machines
+      // into a fresh fast-recovery window. Access middleware requires hub-wide
+      // `machines` authorization (target.ts) and ctx.writable enforces operate+;
+      // disabled, unusable and user-stopped machines are skipped.
+      api.post('/machines/resume', ctx.writable, (c) => {
+        const caller = ctx.caller(c);
+        let resumed = 0;
+        for (const m of machines.list()) {
+          if (m.kind !== 'ssh') continue;
+          if (!atLeast(caller.machineLevel(m.id, 'machines'), 'operate')) continue;
+          if (!m.resume()) continue;
+          logins.clearQuiet(m.id);
+          resumed++;
+        }
+        return c.json({ ok: true, resumed });
+      });
 
       const one = ctx.route('/api/m/:id');
       // Removes an ssh machine: its record goes, its session ends (its

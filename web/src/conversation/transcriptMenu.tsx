@@ -17,17 +17,14 @@
 
 import type { MouseEvent, ReactNode } from 'react';
 import { AlignLeft, Code, Copy, ExternalLink, FileText, GitFork, Languages, Link, Pencil, Quote, RotateCcw, Terminal } from 'lucide-react';
-import { actions } from '../actions';
-import { CodeIcon } from '../components/icons';
-import { isItem, openMenu, type MenuEntry } from '../contextMenu';
+import { openMenu, type MenuEntry } from '../contextMenu';
 import { t } from '../i18n';
 import { relativePath, within } from '../lib/paths';
 import { safeWebUrl } from '../lib/webUrl';
 import { markdownHost } from '../markdown/host';
-import { FileExplorerService, serviceRegistry } from '../plugins/platform';
-import { isPluginOn } from '../plugins/registry';
+import { FileExplorerService, FileOpenerService, serviceRegistry } from '../plugins/platform';
+import { pluginMenuEntries } from '../plugins/registry';
 import { rangeAnchor, selectionMenuItems, selectionWithin } from '../selectionActions';
-import { mediaExt } from '../terminal/links';
 import { copyWithFeedback } from '../ui/toast';
 import { asText } from './model/decode';
 import { commandOf, plainOutput } from './format';
@@ -158,19 +155,17 @@ function fileEntries(
     });
   }
   const m = ctx?.machine;
-  const explorer = m ? serviceRegistry.peek(FileExplorerService) : undefined;
-  if (m && explorer) {
-    const own = t('files.open');
-    const more = explorer.fileMenuEntries(m, [filePath], ctx?.dir ? { root: ctx.dir } : {});
-    out.push(...more.filter((e) => !(isItem(e) && e.label === own && ctx?.openFile)), 'sep');
+  const menuProvider = m ? (serviceRegistry.peek(FileExplorerService) ?? serviceRegistry.peek(FileOpenerService)) : undefined;
+  if (m && menuProvider?.fileMenuEntries) {
+    const more = menuProvider.fileMenuEntries(m, [filePath], {
+      ...(ctx?.dir ? { root: ctx.dir } : {}),
+      ...(ctx?.openFile ? { omitOpen: true } : {}),
+    });
+    out.push(...more, 'sep');
     return out;
   }
-  if (m && !mediaExt.test(filePath) && isPluginOn('vscode')) {
-    out.push({
-      label: t('conversation.menu.openInCode'),
-      icon: <CodeIcon />,
-      run: () => void actions.openInCode(m, filePath, line, col),
-    });
+  if (m) {
+    out.push(...pluginMenuEntries({ kind: 'file', m, path: filePath }, { line, col }));
   }
   out.push({ label: t('conversation.menu.copyPath'), icon: <Copy />, run: () => copyText(filePath) });
   const dir = ctx?.dir;

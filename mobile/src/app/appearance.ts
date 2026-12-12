@@ -67,8 +67,23 @@ function browserStorage(): Storage | null {
   }
 }
 
-const darkQuery = (): MediaQueryList | null =>
-  typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+const mediaQuery = (q: string): MediaQueryList | null =>
+  typeof window !== 'undefined' && typeof window.matchMedia === 'function' ? window.matchMedia(q) : null;
+const darkQuery = () => mediaQuery('(prefers-color-scheme: dark)');
+// The phone has no contrast or motion choice of its own: it follows the
+// system's, as the desktop's settings do by default (web/src/appearance.ts).
+const contrastQuery = () => mediaQuery('(prefers-contrast: more)');
+const motionQuery = () => mediaQuery('(prefers-reduced-motion: reduce)');
+
+/** Sets <html data-contrast data-motion> from the system's increased
+ * contrast and reduced motion, the attributes the design tokens key on. */
+export function applySystemAccess(moreContrast: boolean, reducedMotion: boolean, doc: Document = document) {
+  const root = doc.documentElement;
+  if (moreContrast) root.dataset.contrast = 'high';
+  else delete root.dataset.contrast;
+  if (reducedMotion) root.dataset.motion = 'reduced';
+  else delete root.dataset.motion;
+}
 
 /** The choices and the system's light or dark. */
 export const useAppearance = create<{ readonly appearance: Appearance; readonly systemDark: boolean }>(() => ({
@@ -144,19 +159,24 @@ export function setAppearance(patch: Partial<Appearance>, storage: Pick<Storage,
  * system's light or dark; returns the stop. */
 export function startAppearance(doc: Document = document): () => void {
   const query = darkQuery();
+  const access = [contrastQuery(), motionQuery()];
   const apply = () => {
     const s = useAppearance.getState();
     applyAppearance(s.appearance, s.systemDark, doc, openDialogs() > 0);
   };
+  const applyAccess = () => applySystemAccess(!!access[0]?.matches, !!access[1]?.matches, doc);
   const onSystem = (e: MediaQueryListEvent) => useAppearance.setState({ systemDark: e.matches });
   if (query) useAppearance.setState({ systemDark: query.matches });
   apply();
+  applyAccess();
   const off = useAppearance.subscribe(apply);
   const offDialogs = watchDialogs(apply);
   query?.addEventListener?.('change', onSystem);
+  for (const q of access) q?.addEventListener?.('change', applyAccess);
   return () => {
     off();
     offDialogs();
     query?.removeEventListener?.('change', onSystem);
+    for (const q of access) q?.removeEventListener?.('change', applyAccess);
   };
 }

@@ -1,6 +1,8 @@
 /* Settings › Remote Access (RemotePage.tsx): its tabs and cards, the
    caller's access, the tables of users, grants, tags, codes, requests and
-   devices, and the dialog that pairs a device with its QR code. */
+   devices (the kit's Table, table.tsx), and the dialog that pairs a device
+   with its QR code. No row of controls wraps: a narrow page stacks a
+   form's fields, and a line too long is cut. */
 
 .remote-page {
   display: flex;
@@ -20,6 +22,7 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+  container: remote-tab / inline-size;
 }
 .remote-heading {
   margin: 8px 0 0;
@@ -45,12 +48,24 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  min-width: 0;
 }
 .remote-card-head h3 {
+  flex: none;
   margin: 0;
   font-size: var(--fs-lg);
   font-weight: 600;
+}
+/* A card's state tags after its title: one line, the last cut when narrow. */
+.remote-card-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+.remote-card-tags > * {
+  flex: none;
 }
 .remote-card .setting-desc {
   margin: 0;
@@ -94,7 +109,7 @@
   display: flex;
   align-items: center;
   gap: 14px;
-  flex-wrap: wrap;
+  min-width: 0;
 }
 .remote-label {
   color: var(--fg-dim);
@@ -113,11 +128,20 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  min-width: 0;
+}
+.remote-inline > button {
+  flex: none;
+}
+.remote-inline > .muted {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .remote-inline .settings-input {
   flex: 1;
-  min-width: 12rem;
+  min-width: 6rem;
   max-width: 28rem;
 }
 .remote-list,
@@ -127,13 +151,9 @@
   gap: 2px;
   min-width: 0;
 }
-.remote-chips {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-.remote-chips .tag {
-  padding-right: 0;
+/* The advertised URLs: one a line, each with its remove button. */
+.remote-advertised {
+  max-width: 28rem;
 }
 .remote-mono {
   font-family: var(--mono);
@@ -171,6 +191,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 .remote-dot {
   flex: none;
@@ -304,15 +325,24 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
+  min-width: 0;
+}
+.access-summary-head > strong {
+  flex: none;
 }
 .access-summary-meta {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+  min-width: 0;
   font-size: var(--fs-md);
   color: var(--fg-dim);
+}
+.access-summary-meta > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .access-badge {
   display: inline-flex;
@@ -340,9 +370,10 @@
 .access-badge.tag {
   font-family: var(--mono);
 }
+/* A form's fields side by side, its button last; a narrow page stacks
+   them (the tab's container query) rather than wrapping them. */
 .access-form {
   display: flex;
-  flex-wrap: wrap;
   align-items: flex-end;
   gap: 8px;
   padding: 10px 12px;
@@ -350,12 +381,28 @@
   border-radius: var(--radius);
   background: var(--bg-1);
 }
+.access-form > button {
+  flex: none;
+}
 .access-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  min-width: 130px;
+  min-width: 0;
   flex: 1 1 140px;
+}
+@container remote-tab (max-width: 40rem) {
+  .access-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .access-field,
+  .access-field-wide {
+    flex: none;
+  }
+  .access-form > button {
+    align-self: flex-start;
+  }
 }
 .access-field label,
 .access-field-label {
@@ -371,11 +418,13 @@
   flex: 2 1 240px;
 }
 
-/* Tags as chips: the chips and the field typing the next one, in one box. */
+/* Tags as chips: the chips and the field typing the next one, in one box
+   of one line that scrolls sideways (TagChips.tsx keeps the field in view). */
 .access-chips {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
+  overflow-x: auto;
+  scrollbar-width: none;
   gap: 4px;
   min-height: 28px;
   padding: 2px 4px;
@@ -403,6 +452,7 @@
 }
 .access-chip {
   display: inline-flex;
+  flex: none;
   align-items: center;
   gap: 2px;
   max-width: 100%;
@@ -441,19 +491,30 @@
   height: 12px;
 }
 
-/* Above a table: the field that filters it, and how many rows it shows. */
+/* Above a table: the field that filters it, how many rows it shows, and
+   the Select toggle at its end; one line. */
 .access-toolbar {
   display: flex;
   align-items: center;
   gap: 10px;
-  flex-wrap: wrap;
+  min-width: 0;
+  padding: 0 0 6px;
+}
+.access-shown {
+  flex: none;
+  white-space: nowrap;
+}
+.access-toolbar-end {
+  display: inline-flex;
+  flex: none;
+  margin-left: auto;
 }
 .access-filter {
   display: flex;
   align-items: center;
   gap: 6px;
   flex: 0 1 20rem;
-  min-width: 12rem;
+  min-width: 8rem;
   height: 28px;
   padding: 0 8px;
   border: 1px solid var(--line-2);
@@ -477,32 +538,6 @@
   color: var(--fg);
 }
 
-/* A header that sorts its table: the arrow shows how, faintly while it does not. */
-.access-sort {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0;
-  border: none;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-}
-.access-sort:hover {
-  color: var(--fg);
-}
-.access-sort .lucide {
-  width: 12px;
-  height: 12px;
-}
-.access-sort-off {
-  opacity: 0.35;
-}
-.access-sort-on {
-  color: var(--accent);
-}
-
 /* Someone or something by name, its id beneath. */
 .access-who {
   display: flex;
@@ -512,50 +547,32 @@
 .access-who-name {
   overflow-wrap: anywhere;
 }
+/* A table of the page (table.tsx AccessTable): the kit's Table, its
+   filter above. */
 .access-table {
-  width: 100%;
-  border-collapse: collapse;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
   font-size: var(--fs-md);
-}
-.access-table th,
-.access-table td {
-  padding: 7px 8px;
-  text-align: left;
-  border-bottom: 1px solid var(--line);
-  vertical-align: middle;
-}
-.access-table th {
-  font-weight: 500;
-  color: var(--fg-dim);
-}
-/* A table whose rows are selected together (table.tsx SelectableTable):
-   rows selected as the kit marks them, the bar of several above. */
-.access-table-wrap:focus {
-  outline: none;
-}
-.access-table tbody tr[data-sel-id] {
-  cursor: default;
-}
-.access-table tbody tr.picked > td {
-  background: var(--accent-soft);
-}
-.access-table tbody tr.picked > td:first-child {
-  box-shadow: inset 2px 0 0 var(--accent);
-}
-.access-selection {
-  padding-left: 0;
 }
 .access-actions {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
 }
+.access-actions > * {
+  flex: none;
+}
+/* Tags on one line, cut where the cell ends (all of them in its hint). */
 .access-tags-list {
   display: flex;
   align-items: center;
   gap: 4px;
-  flex-wrap: wrap;
+  min-width: 0;
+  overflow: hidden;
+}
+.access-tags-list > * {
+  flex: none;
 }
 .access-caps-grid {
   display: flex;
@@ -567,6 +584,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
   padding: 4px 0;
   border-top: 1px solid var(--line);
   font-size: var(--fs-md);

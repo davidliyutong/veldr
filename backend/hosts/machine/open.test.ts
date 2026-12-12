@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { HUB_BIN } from '#shared/lib/brand.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { OPEN_SOCK, OpenCode, readLine, writeLine, type OpenRequest, type OpenResponse } from '#shared/proto/agentproto/index.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { tempHome } from '#machine/testing.ts';
 import {
   EXIT_FAILED,
@@ -222,9 +223,10 @@ describe('the command', () => {
 
 // The command line's words: commands first, any other a path to open in a
 // terminal of the product, and nothing at all no hub there.
-test.skipIf(process.platform === 'win32')(
+extended(
   'the command line tells paths from commands',
   () => {
+    if (process.platform === 'win32') return;
     const t = terminal();
     writeFileSync(join(t.run, OPEN_SOCK), '');
     const main = join(import.meta.dir, '..', 'bun', 'main.ts');

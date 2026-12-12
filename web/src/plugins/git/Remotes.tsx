@@ -1,12 +1,12 @@
-// The Git panel's remotes: a section of the repository's remotes with
-// their URLs, to fetch from, pull from and push to.
+// The Git panel's Remotes tab: the repository's remotes with their URLs,
+// to fetch from, pull from and push to; the empty space's menu fetches
+// them all.
 
 import { Cloud, RefreshCw } from 'lucide-react';
 import { useStore } from '../../state/store';
-import { openMenu, type MenuEntry } from '../../contextMenu';
+import type { MenuEntry } from '../../contextMenu';
 import { t } from '../../i18n';
-import { useSize } from '../../lib/sizes';
-import { Section, TreeRow } from '../../components/tree';
+import { Badge, EmptyState, IconButton, List, RowContent, Tooltip } from '../../ui';
 import { pullFrom, pushTo } from './pickers';
 import { FileExplorerService, serviceRegistry } from '../platform';
 import { runGit } from './state';
@@ -49,8 +49,9 @@ async function copyRemoteText(text: string) {
   }
 }
 
-/** The remotes, each with its URL (without a credential): fetch from one,
- * pull one's branch, push the branch to it; closed by default. */
+/** The remotes, each with its URL (without a credential) and whether the
+ * branch's upstream is there: fetch from one, pull one's branch, push the
+ * branch to it. */
 export function Remotes({
   m,
   root,
@@ -65,25 +66,21 @@ export function Remotes({
   upstream?: string;
 }) {
   const viewOnly = useStore((s) => s.viewOnly);
-  const rowH = useSize('row');
   const remotes = info?.remotes ?? [];
-  if (!remotes.length) return null;
   const only = (remote: string): RepoInfo => ({ ...info!, remotes: [remote] });
-  const menu = (e: React.MouseEvent, remote: string): MenuEntry[] => {
-    const anchor = e.currentTarget;
+  const fetchFrom = (remote: string) => void runGit(m, root, 'fetch', { remote, prune: true });
+  /** Where the pickers of Pull From and Push open: the remote's row. */
+  const rowOf = (remote: string) => document.querySelector(`#git-panel-remotes [data-remote="${CSS.escape(remote)}"]`) ?? document.body;
+  const menu = (remote: string): MenuEntry[] => {
     const url = info?.remoteUrls?.[remote];
     const web = remoteWebUrl(url);
     return [
-      {
-        label: t('git.graph.fetchRemote', { remote }),
-        disabled: viewOnly,
-        run: () => void runGit(m, root, 'fetch', { remote, prune: true }),
-      },
-      { label: t('git.pullFrom'), disabled: viewOnly, run: () => void pullFrom(m, root, anchor, only(remote), { branch }) },
+      { label: t('git.graph.fetchRemote', { remote }), disabled: viewOnly, run: () => fetchFrom(remote) },
+      { label: t('git.pullFrom'), disabled: viewOnly, run: () => void pullFrom(m, root, rowOf(remote), only(remote), { branch }) },
       {
         label: t('git.graph.pushBranch', { remote }),
         disabled: viewOnly || !branch,
-        run: () => void pushTo(m, root, anchor, only(remote), branch!),
+        run: () => void pushTo(m, root, rowOf(remote), only(remote), branch!),
       },
       'sep',
       ...(web ? [{ label: t('git.remote.openInBrowser'), run: () => void window.open(web, '_blank', 'noopener,noreferrer') }] : []),
@@ -92,36 +89,40 @@ export function Remotes({
     ];
   };
   return (
-    <Section id="git.remotes" title={t('git.group.remotes')} count={remotes.length} defaultOpen={false}>
-      <div className="git-rows" style={{ height: remotes.length * rowH }}>
-        {remotes.map((r, i) => (
-          <TreeRow
-            key={r}
-            className="git-row"
-            style={{ top: i * rowH, height: rowH }}
-            depth={0}
-            icon={<Cloud className="git-row-icon" />}
-            label={r}
-            description={info?.remoteUrls?.[r]}
-            title={[r, info?.remoteUrls?.[r], upstream?.startsWith(r + '/') ? t('git.remote.upstream', { upstream }) : '']
-              .filter(Boolean)
-              .join('\n')}
-            onContextMenu={(e) => openMenu(e, menu(e, r))}
-            actions={
-              viewOnly ? undefined : (
-                <button
-                  className="icon"
-                  title={t('git.graph.fetchRemote', { remote: r })}
-                  aria-label={t('git.graph.fetchRemote', { remote: r })}
-                  onClick={() => void runGit(m, root, 'fetch', { remote: r, prune: true })}
-                >
-                  <RefreshCw />
-                </button>
-              )
-            }
-          />
-        ))}
-      </div>
-    </Section>
+    <List<string>
+      label={t('git.group.remotes')}
+      items={remotes}
+      getKey={(r) => r}
+      textValue={(r) => r}
+      renderRow={(r) => {
+        const tracks = !!upstream?.startsWith(r + '/');
+        return (
+          <Tooltip
+            content={[r, info?.remoteUrls?.[r], tracks ? t('git.remote.upstream', { upstream: upstream! }) : ''].filter(Boolean).join('\n')}
+          >
+            <span className="git-remote" data-remote={r}>
+              <RowContent
+                icon={<Cloud />}
+                title={r}
+                meta={info?.remoteUrls?.[r]}
+                badge={tracks ? <Badge tone="accent">{upstream!.slice(r.length + 1)}</Badge> : undefined}
+              />
+            </span>
+          </Tooltip>
+        );
+      }}
+      rowActions={(r) =>
+        viewOnly ? null : <IconButton icon={RefreshCw} label={t('git.graph.fetchRemote', { remote: r })} onPress={() => fetchFrom(r)} />
+      }
+      rowMenu={({ items }) => (items[0] ? menu(items[0]) : [])}
+      blankMenu={() => [
+        {
+          label: t('git.fetch'),
+          disabled: viewOnly || !remotes.length,
+          run: () => void runGit(m, root, 'fetch', { all: true, prune: true }),
+        },
+      ]}
+      empty={<EmptyState icon={<Cloud />}>{t('git.remote.none')}</EmptyState>}
+    />
   );
 }

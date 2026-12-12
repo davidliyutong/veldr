@@ -9,28 +9,16 @@
 // in process) and over authenticated hublink sessions: no browser talks to a
 // hub, so no loopback page, address or Fetch Metadata vouches for anything,
 // and no reverse-proxy authentication or proxy secret header is accepted.
-import { isIP } from 'node:net';
+import { isLoopbackIP } from '#shared/host/loopback.ts';
 
-/** The host part of a Host header or host:port, without brackets. */
+/** The host part of a Host header or host:port, without IPv6 brackets. */
 export function hostOnly(hostport: string): string {
   const m = /^\[([^\]]*)\](?::\d*)?$/.exec(hostport);
-  if (m) return m[1];
+  if (m && m[1].includes(':')) return m[1];
   const i = hostport.lastIndexOf(':');
   // One colon: host:port; more: a bare IPv6 address.
   if (i >= 0 && hostport.indexOf(':') === i) return hostport.slice(0, i);
   return hostport;
-}
-
-function isLoopbackIP(ip: string): boolean {
-  const v = isIP(ip);
-  if (v === 4) return ip.startsWith('127.');
-  if (v === 6) {
-    const s = ip.toLowerCase();
-    if (s === '::1' || s === '0:0:0:0:0:0:0:1') return true;
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(s);
-    return !!mapped && mapped[1].startsWith('127.');
-  }
-  return false;
 }
 
 /** localhost, a name under .localhost, or a loopback address. */

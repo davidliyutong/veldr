@@ -9,8 +9,8 @@
 // download ended is kept for keepMs, so that a page that missed it (its
 // request came first, or its connection dropped) still learns it;
 // "unknown" answers an id the hub has not seen or no longer knows.
+import type { Ending, Transfer } from '#kernel/http/body.ts';
 import type { Page } from '#kernel/pages.ts';
-import type { Ending, Transfer } from './body.ts';
 
 /** The form of an id the page makes (random, URL-safe). */
 export const DOWNLOAD_ID = /^[A-Za-z0-9_-]{8,64}$/;

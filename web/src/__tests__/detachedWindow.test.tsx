@@ -59,7 +59,6 @@ vi.mock('../components/TerminalView', () => ({
 
 import {
   confirmDetachedTabs,
-  DETACHED_ALLOWED_COMMANDS,
   detachedRecordForTab,
   detachedTabUrl,
   dockCurrentTab,
@@ -76,8 +75,9 @@ import { tabMenu } from '../menus';
 import { isItem } from '../contextMenu';
 import { Workspace } from '../components/Workspace';
 import { DetachedTabApp } from '../components/DetachedTabApp';
+import { undoToast } from '../ui/toast';
 import { Palette } from '../components/Palette';
-import { CodeLayer } from '../components/CodeLayer';
+import { CodeLayer } from '../plugins/vscode/CodeLayer';
 import { BrowserLayer } from '../plugins/browser/BrowserLayer';
 import { Dialogs } from '../components/Dialogs';
 import { actions, current, focusPaneInLayout } from '../actions';
@@ -89,13 +89,19 @@ import { terms, useTerms } from '../state/terms';
 import { registerPane, setUnsaved, withPane } from '../state/panes';
 import { keepEdit, keptEdit } from '../unsaved';
 import { resetKeptPanes } from '../keptPanes';
-import { useFrames as useCodeFrames } from '../codeFrames';
+import { useFrames as useCodeFrames } from '../plugins/vscode/frames';
 import { useFrames as useBrowserFrames } from '../plugins/browser/frames';
 import { editWorkspaceDialog, useDialog } from '../dialog';
-import { resetWorkspacePresets, syncVaultWorkspacePresets } from '../state/workspacePresets';
+import { vaultPlugin } from '../plugins/vault';
+import { resetVaultState, useVault } from '../plugins/vault/api';
 import { updateBadge } from '../notify';
 import { noteViewSeen } from '../seen';
 import { t } from '../i18n';
+import { definePlugins, isDetachedCommandAllowed } from '../plugins/registry';
+import { vscodePlugin } from '../plugins/vscode';
+import { parseGuiPath } from '../plugins/gui/route';
+import { registerStandaloneRoute } from '../windowMode';
+import { flushMicrotasks, stubPlugin } from './fixtures';
 import { APP_NAME } from '../brand';
 import type * as L from '../term/layout';
 import '../commands';
@@ -229,7 +235,7 @@ describe('detached tab windows', () => {
     FakeBroadcastChannel.channels.clear();
     setLiveLayout(twoTabLayout());
     resetKeptPanes();
-    resetWorkspacePresets();
+    resetVaultState();
     useSettings.setState({
       client: 'desktop',
       values: { 'plugins.vscode.enabled': { value: true, source: 'global' } },
@@ -552,7 +558,7 @@ describe('detached tab windows', () => {
     expect(actions.focusedContext()?.pane).toBe('t1');
 
     // 2. Main-only commands are disabled and pruned from effective keybindings.
-    expect(useKeys.getState().effective.every((b) => DETACHED_ALLOWED_COMMANDS.has(b.command))).toBe(true);
+    expect(useKeys.getState().effective.every((b) => isDetachedCommandAllowed(b.command))).toBe(true);
     expect(commandEnabled('tab.new')).toBe(false);
     expect(commandEnabled('workspace.close')).toBe(false);
     expect(commandEnabled('app.settings')).toBe(false);
@@ -572,10 +578,11 @@ describe('detached tab windows', () => {
     expect(focused.workspaces[0].selected).toBe(1);
     expect(focused.workspaces[0].tabs[0].focused).toBe('t3');
 
-    // 4. Bridge callbacks onBridgeClose / onBridgeLeave are wired (not empty no-ops).
-    expect(typeof connHandlers.current?.onBridgeClose).toBe('function');
-    expect(connHandlers.current?.onBridgeClose?.toString()).toContain('closeWindowPane');
-    expect(connHandlers.current?.onBridgeLeave?.toString()).toContain('leaveWindowPane');
+    // 4. Unhandled hub events route to plugin hubEvents (VS Code wires bridge.close / bridge.leave).
+    expect(typeof connHandlers.current?.onUnhandledEvent).toBe('function');
+    expect(connHandlers.current?.onUnhandledEvent?.toString()).toContain('pluginHubEvent');
+    expect(vscodePlugin.hubEvents?.['bridge.close']?.toString()).toContain('closeWindowPane');
+    expect(vscodePlugin.hubEvents?.['bridge.leave']?.toString()).toContain('leaveWindowPane');
 
     // 5. Palette in detached mode shows Return to Main + detached-safe commands only (no workspaces/settings/tab.new).
     await act(async () => {
@@ -839,7 +846,7 @@ describe('detached tab windows', () => {
     expect(commandEnabled('tab.close')).toBe(false);
   });
 
-  it('evicts detached panes from main-window keptPanes, CodeLayer, and BrowserLayer immediately (P1-17)', () => {
+  it('evicts detached panes from main-window keptPanes, CodeLayer, and BrowserLayer immediately (P1-17)', async () => {
     // 1. keptPanes: switch from tab 0 to tab 1 so t1 becomes kept, then detach t1 -> immediately unmounted.
     const getLayout = setLiveLayout(twoTabLayout());
     act(() => root.render(createElement(Workspace)));
@@ -870,12 +877,15 @@ describe('detached tab windows', () => {
         },
       ],
     };
-    setLiveLayout(codeLayout);
-    useDetachedTabs.setState({ records: {} });
-    useCodeFrames.setState({ frames: { 'local|c1': { m: 'local', id: 'c1', folder: '/tmp', hidden: Date.now(), load: 0 } }, shown: {} });
-    act(() => root.render(createElement(CodeLayer)));
+    await act(async () => {
+      setLiveLayout(codeLayout);
+      definePlugins([stubPlugin('vscode')]);
+      useDetachedTabs.setState({ records: {} });
+      useCodeFrames.setState({ frames: { 'local|c1': { m: 'local', id: 'c1', folder: '/tmp', hidden: Date.now(), load: 0 } }, shown: {} });
+      root.render(createElement(CodeLayer));
+    });
     expect(useCodeFrames.getState().frames['local|c1']).toBeDefined();
-    act(() => {
+    await act(async () => {
       useDetachedTabs.setState({ records: { wc: { winId: 'wc', m: 'local', initialPane: 'code:c1', panes: ['code:c1'] } } });
     });
     expect(useCodeFrames.getState().frames['local|c1']).toBeUndefined();
@@ -894,38 +904,53 @@ describe('detached tab windows', () => {
         },
       ],
     };
-    setLiveLayout(browserLayout);
-    useDetachedTabs.setState({ records: {} });
-    useBrowserFrames.setState({ frames: { 'local|b1': { m: 'local', id: 'b1', hidden: Date.now(), load: 0 } }, shown: {} });
-    act(() => root.render(createElement(BrowserLayer)));
+    await act(async () => {
+      setLiveLayout(browserLayout);
+      useDetachedTabs.setState({ records: {} });
+      useBrowserFrames.setState({ frames: { 'local|b1': { m: 'local', id: 'b1', hidden: Date.now(), load: 0 } }, shown: {} });
+      root.render(createElement(BrowserLayer));
+    });
     expect(useBrowserFrames.getState().frames['local|b1']).toBeDefined();
-    act(() => {
+    await act(async () => {
       useDetachedTabs.setState({ records: { wb: { winId: 'wb', m: 'local', initialPane: 'view:b1', panes: ['view:b1'] } } });
     });
     expect(useBrowserFrames.getState().frames['local|b1']).toBeUndefined();
   });
 
   it('guards notify.ts updateBadge and seen.ts noteViewSeen in detached and GUI windows (P1-18)', () => {
-    document.title = 'Custom Detached Title';
-    window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
-    updateBadge(true);
-    expect(document.title).toBe('Custom Detached Title');
+    const offGuiRoute = registerStandaloneRoute({
+      id: 'gui',
+      match: (p) => {
+        const hit = parseGuiPath(p);
+        return hit ? { m: hit.m, id: String(hit.id) } : undefined;
+      },
+      load: async () => () => null,
+    });
+    try {
+      document.title = 'Custom Detached Title';
+      window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
+      updateBadge(true);
+      expect(document.title).toBe('Custom Detached Title');
 
-    document.title = 'Program Window';
-    window.history.replaceState({}, '', '/m/local/gui/42');
-    updateBadge(true);
-    expect(document.title).toBe('Program Window');
-    // noteViewSeen safely no-ops on secondary pages.
-    expect(() => noteViewSeen()).not.toThrow();
+      document.title = 'Program Window';
+      window.history.replaceState({}, '', '/m/local/gui/42');
+      updateBadge(true);
+      expect(document.title).toBe('Program Window');
+      // noteViewSeen safely no-ops on secondary pages.
+      expect(() => noteViewSeen()).not.toThrow();
 
-    window.history.replaceState({}, '', '/');
-    updateBadge(true);
-    expect(document.title).toBe(APP_NAME);
+      window.history.replaceState({}, '', '/');
+      updateBadge(true);
+      expect(document.title).toBe(APP_NAME);
+    } finally {
+      offGuiRoute();
+    }
   });
 
   it('preserves late-loading vault preset links on Edit Workspace Save and submits passphrase on Enter (P1-19 + Nit #1)', async () => {
     // Vault presets not yet loaded when Edit Workspace opens.
-    resetWorkspacePresets();
+    definePlugins([vaultPlugin]);
+    resetVaultState();
     act(() => root.render(createElement(Dialogs)));
 
     let resultPromise!: ReturnType<typeof editWorkspaceDialog>;
@@ -936,26 +961,27 @@ describe('detached tab windows', () => {
 
     // Vault finishes lazy-loading asynchronously with an existing linked preset 'p1'.
     act(() => {
-      syncVaultWorkspacePresets({
-        variables: [{ name: 'API_KEY' }],
+      useVault.setState({
+        status: { mode: 'passphrase', locked: false },
+        variables: [{ name: 'API_KEY', description: '', machines: [], injectOnly: false, created: '1', updated: '1' }],
         presets: [
-          { id: 'p1', name: 'Prod', variables: ['API_KEY'], groups: [] },
-          { id: 'p2', name: 'Staging', variables: ['API_KEY'], groups: [] },
+          { id: 'p1', name: 'Prod', variables: ['API_KEY'], groups: [], created: '1', updated: '1' },
+          { id: 'p2', name: 'Staging', variables: ['API_KEY'], groups: [], created: '1', updated: '1' },
         ],
-        workspaceLinks: [{ machine: 'local', workspace: 'ws1', presets: ['p1'] }],
-        locked: false,
+        workspaceLinks: [{ machine: 'local', workspace: 'ws1', presets: ['p1'], updated: '1' }],
         session: true,
-        verifyEachAllow: true,
+        guard: { desktop: false, webauthn: false, authenticators: [], full: true, verifyEachAllow: true, exempt: [] },
+        loaded: true,
       });
     });
     await flush();
 
-    // Clicking Save without editing presets does NOT emit presets: [] (existing links preserved).
+    // Clicking Save without editing presets does NOT emit commitExtensions (existing links preserved).
     const saveBtn = document.body.querySelector<HTMLButtonElement>('.dialog-actions button.primary')!;
     await act(async () => saveBtn.click());
     const saved = await resultPromise;
     expect(saved).toEqual({ cwd: '/tmp', label: 'demo' });
-    expect(saved?.presets).toBeUndefined();
+    expect(saved?.commitExtensions).toBeUndefined();
 
     // Opening again and explicitly adding preset 'p2' requires passphrase; pressing Enter submits it.
     let resultPromise2!: ReturnType<typeof editWorkspaceDialog>;
@@ -963,7 +989,7 @@ describe('detached tab windows', () => {
       resultPromise2 = editWorkspaceDialog('local', '/tmp', 'demo', 'ws1');
     });
     await flush();
-    const pickerBtn = document.body.querySelector<HTMLButtonElement>('.workspace-presets-field .picker-button')!;
+    const pickerBtn = document.body.querySelector<HTMLButtonElement>('.vault-workspace-presets .picker-button')!;
     await act(async () => pickerBtn.click());
     const rows = document.body.querySelectorAll<HTMLElement>('.picker .picker-row');
     // Second row is 'Staging' (p2).
@@ -978,7 +1004,31 @@ describe('detached tab windows', () => {
       passInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     });
     const saved2 = await resultPromise2;
-    expect(saved2).toEqual({ cwd: '/tmp', label: 'demo', presets: ['p1', 'p2'], passphrase: 'secret-pass' });
+    expect(saved2).toMatchObject({ cwd: '/tmp', label: 'demo' });
+    expect(typeof saved2?.commitExtensions).toBe('function');
+
+    const putBodies: unknown[] = [];
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (url === '/api/p/vault/workspaces/local/ws1' && init?.method === 'PUT') {
+        putBodies.push(JSON.parse(String(init.body)));
+        return new Response(JSON.stringify({ link: { machine: 'local', workspace: 'ws1', presets: ['p1', 'p2'], updated: '2' } }), {
+          status: 200,
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          status: { mode: 'passphrase', locked: false },
+          session: true,
+          variables: [],
+          groups: [],
+          presets: [],
+          workspaceLinks: [{ machine: 'local', workspace: 'ws1', presets: ['p1', 'p2'], updated: '2' }],
+        }),
+        { status: 200 },
+      );
+    });
+    await act(async () => saved2!.commitExtensions!('local', 'ws1'));
+    expect(putBodies).toEqual([{ presets: ['p1', 'p2'], passphrase: 'secret-pass' }]);
   });
 
   it('shows Return-to-main drag ghost in desktop detached windows only when cursor is over main window (P2-3)', async () => {
@@ -1011,16 +1061,72 @@ describe('detached tab windows', () => {
     expect(ghost?.textContent).not.toContain(t('window.returnToMain'));
 
     // Move over main window after throttle interval -> ghost updates to Return-to-main detach badge.
-    over = true;
-    await new Promise((r) => setTimeout(r, 50));
-    window.dispatchEvent(pointerMove(-30, 100, 500, 300));
-    await flush();
-    window.dispatchEvent(pointerMove(-35, 100, 505, 300));
-    expect(ghost?.classList.contains('detach')).toBe(true);
-    expect(ghost?.textContent).toContain(t('window.returnToMain'));
+    vi.useFakeTimers();
+    try {
+      over = true;
+      await vi.advanceTimersByTimeAsync(50);
+      window.dispatchEvent(pointerMove(-30, 100, 500, 300));
+      await flushMicrotasks();
+      window.dispatchEvent(pointerMove(-35, 100, 505, 300));
+      expect(ghost?.classList.contains('detach')).toBe(true);
+      expect(ghost?.textContent).toContain(t('window.returnToMain'));
+    } finally {
+      vi.useRealTimers();
+    }
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     btn.remove();
+  });
+
+  it('draws its toasts in the one notification area of the window, in its corner, with their dismiss and action', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
+    shellRef.current = {
+      detached: true,
+      onCommand: () => () => {},
+      pathForFile: () => '',
+      setUnsaved: vi.fn(),
+      onCloseRequest: () => () => {},
+      answerClose: vi.fn(),
+      windows: { openTab: vi.fn(async () => true), focusMain: vi.fn(), isOverMain: vi.fn(async () => false) },
+      browser: {},
+    };
+    await act(async () => root.render(createElement(DetachedTabApp, { m: 'local', pane: 't1' })));
+    await flush();
+    const undo = vi.fn();
+    act(() => void undoToast('Archived', undo));
+    const regions = document.querySelectorAll('[data-notifications]');
+    expect(regions).toHaveLength(1);
+    // No status bar in this window: the area sits in its corner.
+    expect(regions[0].hasAttribute('data-corner')).toBe(true);
+    const toast = regions[0].querySelector<HTMLElement>('[data-toast]')!;
+    expect(toast.dataset.kind).toBe('undo');
+    expect(toast.querySelector('[data-action="dismiss"]')?.getAttribute('aria-label')).toBe(t('toast.dismiss'));
+    await act(async () => toast.querySelector<HTMLButtonElement>('[data-toast-action]')!.click());
+    expect(undo).toHaveBeenCalledTimes(1);
+    expect(useStore.getState().toasts).toEqual([]);
+    // No other renderer of toasts is left in the page.
+    expect(document.querySelector('.toasts, .toast')).toBeNull();
+  });
+
+  it('says it waits for the tab with the kit’s loading state while the layout has not come', async () => {
+    vi.stubGlobal('BroadcastChannel', FakeBroadcastChannel);
+    window.history.replaceState({}, '', '/window/tab?m=local&pane=t1');
+    shellRef.current = {
+      detached: true,
+      onCommand: () => () => {},
+      pathForFile: () => '',
+      setUnsaved: vi.fn(),
+      onCloseRequest: () => () => {},
+      answerClose: vi.fn(),
+      windows: { openTab: vi.fn(async () => true), focusMain: vi.fn(), isOverMain: vi.fn(async () => false) },
+      browser: {},
+    };
+    await act(async () => root.render(createElement(DetachedTabApp, { m: 'local', pane: 'nowhere' })));
+    await flush();
+    const waiting = document.querySelector<HTMLElement>('.workspace-empty[data-empty="waiting"]')!;
+    expect(waiting.querySelector('.ui-loading')!.getAttribute('role')).toBe('status');
+    expect(waiting.textContent).toBe(t('workspace.waiting'));
   });
 
   it('subscribes to /api/ui/ws in local mode and pastes event-driven via withPane once mounted', async () => {

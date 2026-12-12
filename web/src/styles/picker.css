@@ -1,4 +1,4 @@
-/* ---------- searchable dropdowns (components/Picker.tsx) ---------- */
+/* ---------- the kit's dropdowns (ui/Dropdown.tsx, ui/OptionList.tsx) ---------- */
 .picker-button {
   display: inline-flex;
   align-items: center;
@@ -19,18 +19,35 @@
 .picker-button[aria-expanded='true'] {
   border-color: var(--accent);
 }
-.picker {
-  position: fixed;
-  z-index: 95;
+/* The list lies in the kit's Popover (ui/Dropdown.tsx), which places it
+   (position, max-height) and draws it in the overlay stack: its box holds
+   the search, the rows and the footer in a column, the rows shrinking to
+   the room the window leaves. */
+.ui-popover.picker {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  max-width: none;
+  padding: 0;
+  overflow: hidden;
   background: var(--bg-2);
   border: 1px solid var(--line-2);
   border-radius: var(--radius);
   box-shadow: 0 12px 32px var(--shadow);
   font-size: var(--fs-base);
-  overflow: hidden;
+}
+/* The `@` list of a plain field (mentions/useMentions.tsx), as the chat
+   composer's: names and paths in the code font. */
+.ui-popover.picker[data-mentions] .picker-label {
+  font-family: var(--mono);
+}
+.picker-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: 0;
+  max-width: 100%;
 }
 .picker-search {
   flex: none;
@@ -49,6 +66,22 @@
 }
 .picker-search::placeholder {
   color: var(--fg-mute);
+}
+/* A short list's search shows once something is typed; until then it has
+   the keyboard unseen. */
+.picker-search[data-shown='false'] {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+  clip-path: inset(50%);
+}
+.picker-search[data-shown='false'] + .picker-list {
+  padding-top: 4px;
 }
 .picker-list {
   position: relative;
@@ -149,6 +182,27 @@ svg.picker-icon {
   color: var(--fg-dim);
   font-size: var(--fs-md);
 }
+/* Why a row cannot be chosen, as its second line. */
+.picker-reason {
+  font-style: italic;
+}
+/* A key at the row's end, and a button of its own after it. */
+.picker-row .hint {
+  flex: none;
+  margin-left: auto;
+  white-space: nowrap;
+}
+.picker-row.active .hint {
+  color: inherit;
+}
+.picker-action {
+  display: inline-flex;
+  flex: none;
+  margin-right: -4px;
+}
+.picker-row:not(.active):not(:hover) .picker-action {
+  visibility: hidden;
+}
 .picker-check {
   display: inline-flex;
   align-items: center;
@@ -192,4 +246,69 @@ svg.picker-icon {
   padding: 4px 6px;
   border-top: 1px solid var(--line);
   font-size: var(--fs-md);
+}
+/* The command palette's rows are the same list (ui/OptionList.tsx, its
+   palette look): its icons at full size. */
+.palette-item .picker-icon > svg,
+.palette-item svg.picker-icon {
+  width: var(--ic);
+  height: var(--ic);
+}
+.palette-item .picker-text {
+  flex: 1;
+  min-width: 0;
+}
+/* A field with suggestions (ui/Combobox.tsx): the field fills its place;
+   its suggestions, in a popover, say where they come from first. */
+.ui-combobox {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.ui-combobox > input {
+  min-width: 0;
+}
+.picker-caption {
+  flex: none;
+  padding: 6px 10px 2px;
+}
+/* The palette opened over objects selected together: how many, before the
+   field (components/Palette.tsx). */
+.palette-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 10px;
+  border-bottom: 1px solid var(--line);
+}
+.palette-head input {
+  flex: 1;
+  min-width: 0;
+  padding-left: 4px;
+  border-bottom: none;
+}
+.palette-targets {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  height: var(--ctl);
+  padding: 0 2px 0 8px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--fg);
+  font-size: var(--fs-md);
+  white-space: nowrap;
+}
+/* The scope selector (ui/ScopeSelector.tsx): compact, as wide as what it
+   shows, in a panel's header. */
+.picker-button.ui-scope {
+  min-width: 0;
+  max-width: 16rem;
+  height: var(--ctl-sm);
+  padding: 0 4px 0 6px;
+  font-size: var(--fs-md);
+}
+.picker-button.ui-scope .picker-icon > svg {
+  color: var(--fg-dim);
 }

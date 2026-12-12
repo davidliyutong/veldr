@@ -2,7 +2,7 @@
 // requests and WebSockets through a fake agent's stream to a fake
 // code-server, and what makes code-server idle.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
-import { sleep, TEST_HOST, TEST_ORIGIN, waitFor } from '#kernel/testing.ts';
+import { TEST_HOST, TEST_ORIGIN, waitFor } from '#kernel/testing.ts';
 import { belowCode, portProxyPath, requestHeaders, responseHeaders } from './proxy.ts';
 import { vscodeHub, type VSCodeHub } from './testdata/hub.ts';
 import { Activity } from './work.ts';
@@ -107,11 +107,12 @@ test('idle tracking', () => {
 async function ready(vc: VSCodeHub, machine = 'local'): Promise<void> {
   const res = await vc.request('POST', `/api/m/${machine}/code/start`);
   expect(res.status).toBe(202);
-  for (let i = 0; i < 400; i++) {
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
     const s = (await (await vc.request('GET', `/api/m/${machine}/code/status`)).json()) as { ready: boolean; error?: string };
     if (s.ready) return;
     if (s.error) throw new Error(s.error);
-    await sleep(5);
+    await new Promise((r) => setTimeout(r, 0));
   }
   throw new Error('not ready');
 }

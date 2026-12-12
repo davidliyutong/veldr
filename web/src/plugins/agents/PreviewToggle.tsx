@@ -10,6 +10,7 @@ import { agentOf, isAmbiguousSession } from '../../lib/machine';
 import { CurtainMode, previewKey, useTerminalPreviewState } from '../../components/terminalPreview/state';
 import { useTerms } from '../../state/terms';
 import { isLive } from '../../term/protocol';
+import { IconButton } from '../../ui';
 import type { HeaderActionsComponent } from '../api';
 import '../../components/terminalPreview/terminalPreview.css';
 
@@ -32,17 +33,14 @@ export const PreviewToggle: HeaderActionsComponent = ({ m, terminal }) => {
       : t('agents.preview.open', { agent: kind.title });
 
   return (
-    <button
-      type="button"
-      className="agents-preview-toggle"
-      aria-label={label}
-      aria-pressed={open}
-      data-needs-choice={choose ? 'true' : undefined}
-      title={label}
+    <IconButton
+      icon={open ? PanelTopClose : PanelTopOpen}
+      label={label}
+      pressed={open}
       tabIndex={-1}
-      onClick={() => toggle(m, terminal)}
-    >
-      {open ? <PanelTopClose aria-hidden /> : <PanelTopOpen aria-hidden />}
-    </button>
+      data-agents-preview=""
+      data-needs-choice={choose ? 'true' : undefined}
+      onPress={() => toggle(m, terminal)}
+    />
   );
 };

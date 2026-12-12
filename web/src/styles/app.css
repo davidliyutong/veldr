@@ -25,7 +25,20 @@
   min-width: 0;
   min-height: 0;
 }
-.detached-app .toasts {
+/* Crashed or suspended plugin overlays rendered through PluginOverlays
+   (display: contents) float fixed so they never spawn implicit grid rows
+   below .statusbar or get clipped inside .detached-app. */
+[data-plugin-overlays] > .plugin-error-item {
+  position: fixed;
+  right: 12px;
+  bottom: calc(var(--h-status) + 8px);
+  z-index: var(--ds-layer-notification);
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 4px 12px var(--shadow);
+}
+.detached-app [data-plugin-overlays] > .plugin-error-item {
   bottom: 12px;
 }
 
@@ -50,7 +63,7 @@
 }
 :root[data-titlebar='mac'] .sidebar-head :is(button, a, input),
 :root[data-titlebar='mac'] .tabbar :is(button, a, input, .tab),
-:root[data-titlebar='mac'] .panel-head :is(button, a, input, .panel-title),
+:root[data-titlebar='mac'] .panel-head :is(button, a, input),
 :root[data-titlebar='mac'] .sidebar-resizer,
 :root[data-titlebar='mac'] .panel-resizer {
   -webkit-app-region: no-drag;

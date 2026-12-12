@@ -50,8 +50,11 @@ export interface SSHOptions {
   target: string;
   controlDir: string;
   /** The options every ssh of the hub takes first: its own configuration
-   * (hubssh.ts HubSSH.args); none in tests. */
+   * (hubssh.ts HubSSH.spawnConfig); none in tests. */
   config?: readonly string[];
+  /** Working directory for ssh when `config` uses a relative `-F ssh_config`
+   * (paths with spaces or ProxyJump-unsafe characters). */
+  configCwd?: string;
   builds: BuildSource;
   logger: Logger;
   /** Selects the agent's state directory (brand.dataDir). */
@@ -260,6 +263,7 @@ export async function run(
 ): Promise<string> {
   const r = await execa('ssh', runArgs(o, script), {
     ...SSH_OPTIONS,
+    ...(o.configCwd ? { cwd: o.configCwd } : {}),
     input: opts.stdin && opts.onSent ? counted(opts.stdin, opts.onSent) : (opts.stdin ?? ''),
     timeout: opts.timeoutMs,
     cancelSignal: opts.signal,
@@ -307,7 +311,12 @@ export async function stopMaster(o: SSHOptions): Promise<void> {
     o.logger(`ssh ${o.target}: stopping the control master: ${(e as Error).message}`);
     return;
   }
-  const r = await execa('ssh', args, { ...SSH_OPTIONS, all: true, timeout: 5000 });
+  const r = await execa('ssh', args, {
+    ...SSH_OPTIONS,
+    ...(o.configCwd ? { cwd: o.configCwd } : {}),
+    all: true,
+    timeout: 5000,
+  });
   if (r.exitCode !== 0)
     o.logger(
       `ssh ${o.target}: stopping the control master: ${r.exitCode === undefined ? r.shortMessage : `exit status ${r.exitCode}`}: ${(r.all ?? '').trim()}`,
@@ -462,11 +471,12 @@ export function installScript(o: {
  * connection of its own, non-interactively): for the hub's HTTPS through
  * the machine (tunnel.ts). It fails with ssh's words when the machine's
  * sshd forbids forwarding (AllowTcpForwarding no). */
-export function sshTunnel(o: Pick<SSHOptions, 'controlDir' | 'target' | 'config'>): OpenStream {
+export function sshTunnel(o: Pick<SSHOptions, 'controlDir' | 'target' | 'config' | 'configCwd'>): OpenStream {
   return async (host, port) => {
     const p = spawn('ssh', [...sshArgs(o.controlDir, true, o.config), '-W', `${host}:${port}`, '--', o.target], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      ...(o.configCwd ? { cwd: o.configCwd } : {}),
     });
     let err = '';
     p.stderr!.setEncoding('utf8').on('data', (c: string) => (err = (err + c).slice(-2000)));
@@ -615,6 +625,7 @@ function nodeDial(o: SSHOptions, remotePath: string): Session {
     runArgs(o, `${UNSET_FOREIGN_RUNTIME_VARS}; exec "${remotePath}" node dial --instance '${o.instance}' --client ${CLIENT_ID}`),
     {
       ...SSH_OPTIONS,
+      ...(o.configCwd ? { cwd: o.configCwd } : {}),
       buffer: false,
       encoding: 'buffer',
       // Closing asks ssh to end (SIGINT); a stuck one is killed 3 s later.

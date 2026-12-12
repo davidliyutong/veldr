@@ -14,10 +14,10 @@ import { hasMessage, t } from '../../i18n';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
-import { copyWithFeedback, showToast } from '../../ui';
+import { copyWithFeedback, showToast, Tooltip } from '../../ui';
 import type { Status } from '../../ui/status';
-import { FileExplorerService, serviceRegistry } from '../platform';
-import { ensurePluginLoaded, isPluginOn } from '../registry';
+import { FileOpenerService, serviceRegistry } from '../platform';
+import { ensurePluginLoaded } from '../registry';
 import { collabErrorText, type CollabSession } from './api';
 import './collab.css';
 
@@ -117,9 +117,9 @@ export const fileOf = (path: string, cwd: string | undefined): string =>
 /** Opens a file of node in the editor (the File Explorer's), when that
  * plugin is on; whether it could. */
 export function openFile(node: string, path: string): boolean {
-  const explorer = isPluginOn('files') ? serviceRegistry.peek(FileExplorerService) : undefined;
-  if (!explorer) return false;
-  void explorer.openEditor(node, path);
+  const opener = serviceRegistry.peek(FileOpenerService);
+  if (!opener) return false;
+  void opener.openEditor(node, path);
   return true;
 }
 
@@ -141,8 +141,8 @@ export async function terminalHere(node: string, workspace: string, cwd: string)
 export function folderEntries(node: string, workspace: string, cwd: string): MenuEntry[] {
   if (!cwd) return [];
   const out: MenuEntry[] = [{ label: t('menu.copyPath'), icon: <Copy />, run: () => void copyWithFeedback(cwd) }];
-  const explorer = isPluginOn('files') ? serviceRegistry.peek(FileExplorerService) : undefined;
-  if (explorer) out.push({ label: t('files.revealInExplorer'), icon: <FolderTree />, run: () => explorer.revealInExplorer(node, cwd) });
+  const opener = serviceRegistry.peek(FileOpenerService);
+  if (opener) out.push({ label: t('files.revealInExplorer'), icon: <FolderTree />, run: () => opener.revealInExplorer(node, cwd) });
   if (!useStore.getState().viewOnly)
     out.push({ label: t('menu.terminalHere'), icon: <SquareTerminal />, run: () => void terminalHere(node, workspace, cwd) });
   return out;
@@ -156,20 +156,26 @@ export function Link({
   children,
   ...data
 }: { onShow?: () => void; title?: string; children: ReactNode } & Record<`data-${string}`, string>) {
-  if (!onShow) return <span title={title}>{children}</span>;
+  if (!onShow)
+    return (
+      <Tooltip content={title}>
+        <span>{children}</span>
+      </Tooltip>
+    );
   return (
-    <button
-      type="button"
-      className="collab-link"
-      title={title}
-      {...data}
-      onClick={(e) => {
-        e.stopPropagation();
-        onShow();
-      }}
-    >
-      {children}
-    </button>
+    <Tooltip content={title}>
+      <button
+        type="button"
+        className="collab-link"
+        {...data}
+        onClick={(e) => {
+          e.stopPropagation();
+          onShow();
+        }}
+      >
+        {children}
+      </button>
+    </Tooltip>
   );
 }
 

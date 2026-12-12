@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import { SLUG } from '../../backend/shared/lib/brand';
+import { extended } from './extended';
 import {
   CODESIGN,
   codeIdentity,
@@ -22,6 +23,7 @@ import {
   safeStorageItem,
   SECURITY,
   securityKeychain,
+  TOOL_MAX_OUTPUT,
   TOOL_TIMEOUT_MS,
   type Keychain,
   type RunTool,
@@ -519,7 +521,85 @@ test("the instances' files: the app's user data directories in app data, never l
   assert.deepEqual(await instanceFiles(join(root, 'missing')), []);
 });
 
-test('runTool: stdin in, exit status and output back; bounded by time and output; an absolute path only', async () => {
+test('runTool: stdin in, exit status and output back; bounded by time and output; an absolute path only', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  type SpawnFn = NonNullable<Parameters<typeof runTool>[4]>;
+  interface FakeToolChild extends EventEmitter {
+    stdin: PassThrough;
+    stdout: PassThrough;
+    stderr: PassThrough;
+    killedWith: string[];
+    kill(signal?: string): boolean;
+  }
+  const makeSpawn = (onSpawn: (child: FakeToolChild, options: unknown) => void): SpawnFn =>
+    ((_file: string, _args: readonly string[], options: unknown) => {
+      const killedWith: string[] = [];
+      const child: FakeToolChild = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        killedWith,
+        kill(signal?: string) {
+          killedWith.push(signal ?? 'SIGTERM');
+          return true;
+        },
+      });
+      onSpawn(child, options);
+      return child;
+    }) as unknown as SpawnFn;
+
+  let spawnOpts: Record<string, unknown> | undefined;
+  const echoSpawn = makeSpawn((child, options) => {
+    spawnOpts = options as Record<string, unknown>;
+    const chunks: Buffer[] = [];
+    child.stdin.on('data', (d: Buffer) => chunks.push(d));
+    child.stdin.on('end', () => {
+      child.stdout.end(Buffer.concat(chunks));
+      child.stderr.end('e');
+      child.emit('close', 3);
+    });
+  });
+  const echo = await runTool('/usr/bin/security', ['-i'], 'in', 10_000, echoSpawn);
+  assert.deepEqual(echo, { code: 3, stdout: 'in', stderr: 'e' });
+  assert.equal(spawnOpts?.shell, false);
+  assert.equal(spawnOpts?.windowsHide, true);
+
+  let hungChild!: FakeToolChild;
+  const hungSpawn = makeSpawn((child) => {
+    hungChild = child;
+  });
+  const timedOut = runTool('/usr/bin/security', [], '', 200, hungSpawn);
+  t.mock.timers.tick(200);
+  await assert.rejects(timedOut, /timeout/);
+  assert.deepEqual(hungChild.killedWith, ['SIGKILL']);
+
+  let loudChild!: FakeToolChild;
+  const loudSpawn = makeSpawn((child) => {
+    loudChild = child;
+    setImmediate(() => child.stdout.write(Buffer.alloc(TOOL_MAX_OUTPUT + 1, 0x78)));
+  });
+  await assert.rejects(runTool('/usr/bin/security', [], '', 10_000, loudSpawn), /too much output/);
+  assert.deepEqual(loudChild.killedWith, ['SIGKILL']);
+
+  await assert.rejects(
+    runTool(
+      'security',
+      [],
+      '',
+      1000,
+      makeSpawn(() => assert.fail('must not spawn relative path')),
+    ),
+    /absolute/,
+  );
+
+  // A process that cannot start rejects.
+  const failing = makeSpawn((child) => {
+    setImmediate(() => child.emit('error', new Error('ENOENT')));
+  });
+  await assert.rejects(runTool('/nonexistent', [], '', 1000, failing), /ENOENT/);
+});
+
+extended('runTool runs a real process with stdin/stdout/stderr and enforces timeout and output bounds', async () => {
   const node = process.execPath;
   const echo = await runTool(
     node,
@@ -528,19 +608,6 @@ test('runTool: stdin in, exit status and output back; bounded by time and output
     10_000,
   );
   assert.deepEqual(echo, { code: 3, stdout: 'in', stderr: 'e' });
-  await assert.rejects(runTool(node, ['-e', 'setTimeout(() => {}, 60_000)'], '', 200), /timeout/);
+  await assert.rejects(runTool(node, ['-e', 'setTimeout(() => {}, 60_000)'], '', 100), /timeout/);
   await assert.rejects(runTool(node, ['-e', 'process.stdout.write("x".repeat(200_000))'], '', 10_000), /too much output/);
-  await assert.rejects(runTool('security', [], '', 1000), /absolute/);
-  // A process that cannot start rejects.
-  const failing = (() => {
-    const child = Object.assign(new EventEmitter(), {
-      stdin: new PassThrough(),
-      stdout: new PassThrough(),
-      stderr: new PassThrough(),
-      kill: () => true,
-    });
-    setImmediate(() => child.emit('error', new Error('ENOENT')));
-    return child;
-  }) as unknown as Parameters<typeof runTool>[4];
-  await assert.rejects(runTool('/nonexistent', [], '', 1000, failing), /ENOENT/);
 });

@@ -238,6 +238,13 @@ export function createTranscriptSource(m: string, kind: string, session: string,
 
     if (tail.file && fileId && tail.file !== fileId) {
       resetHistory();
+      if (mode === 'live') {
+        // The underlying file identity changed (rotated or switched from compact
+        // to full transcript): re-run the initial backward fetch from the new file
+        // instead of ingesting events sliced from the previous file's cursor.
+        caughtUp = false;
+        return;
+      }
     }
     if (tail.file) fileId = tail.file;
 
@@ -376,6 +383,7 @@ export function createTranscriptSource(m: string, kind: string, session: string,
             continue;
           }
           ingest(tail, 'live');
+          if (!initialized) continue;
           if (tail.code) {
             if (TERMINAL_ERROR_CODES.has(tail.code)) {
               terminalError = true;

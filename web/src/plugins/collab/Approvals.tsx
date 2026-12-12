@@ -1,21 +1,17 @@
-// Live approval dialogs, ask_user prompts, notify_user toasts, and the
-// browser views the user took over from agents (to give back) for Agent
-// Collaboration.
-// Mounted as a status item portal overlay on every page, drawn as the
-// vault's approval prompts are: a card with a bar of the accent (of the
-// level, for a notification).
-import { useEffect, useState, type ComponentProps, type ReactNode } from 'react';
-import { createPortal } from 'react-dom';
-import { Bell, Eye, Hand, MessageCircleQuestion, ShieldAlert, X } from 'lucide-react';
+// Live approval requests, ask_user prompts, notify_user notifications, and
+// the browser views the user took over from agents (to give back) for
+// Agent Collaboration: request cards of the kit (RequestCard) in the
+// window's notification area, above its toasts, with the vault's requests.
+// Mounted as a plugin overlay on every page.
+import { useEffect, useState } from 'react';
+import { Bell, Eye, Hand, MessageCircleQuestion, ShieldAlert } from 'lucide-react';
 import { actions } from '../../actions';
 import { AgentIcon } from '../../components/AgentIcon';
-import { duration } from '../../components/TransferPanel';
 import { hasMessage, t } from '../../i18n';
-import { useSecondTick } from '../../lib/scheduler';
 import { useStore } from '../../state/store';
 import { terms, useTerms } from '../../state/terms';
 import * as L from '../../term/layout';
-import { undoToast } from '../../ui';
+import { IconButton, RequestCard, RequestStack, Truncate, undoToast, type RequestTone } from '../../ui';
 import {
   answerApproval,
   answerQuestion,
@@ -37,12 +33,6 @@ import { agentName, agentTitle, hasWorkspace, Link, shownChat, showAgent, showWo
 import { BROWSER_ACT, Decision } from './constants';
 import './collab.css';
 
-/** The seconds until expiresAt, counted down. */
-function useSecondsLeft(expiresAt: number): number {
-  const now = useSecondTick(Number.isFinite(expiresAt));
-  return Number.isFinite(expiresAt) ? Math.max(0, Math.round((expiresAt - now) / 1000)) : 0;
-}
-
 /** Why an agent asks: its reason's text (the reasons the hub gives,
  * ApprovalReason), or one naming a reason of a newer hub. */
 export function reasonText(reason: string): string {
@@ -63,39 +53,6 @@ export function actionText(action: string): string {
   return hasMessage(k) ? t(k) : t('collab.approval.action.other', { action });
 }
 
-/** A prompt's card; className: its level's, for a notification. */
-const Prompt = ({ className, ...p }: ComponentProps<'div'>) => (
-  <div {...p} className={className ? `collab-prompt ${className}` : 'collab-prompt'} />
-);
-
-/** A prompt's head: its icon and title, then what ends it (the time it has
- * left, a dismiss button). */
-function PromptHead({ icon, title, children }: { icon: ReactNode; title: string; children?: ReactNode }) {
-  return (
-    <div className="collab-prompt-head">
-      {icon}
-      <strong className="collab-prompt-title">{title}</strong>
-      {children}
-    </div>
-  );
-}
-
-/** The time a prompt has left, counted down. */
-function TimeLeft({ expiresAt }: { expiresAt: number }) {
-  const left = duration(useSecondsLeft(expiresAt) * 1000);
-  return (
-    <span className="collab-prompt-left" title={t('collab.prompt.left', { time: left })}>
-      {left}
-    </span>
-  );
-}
-
-/** What a prompt asks or says. */
-const PromptText = ({ children }: { children: ReactNode }) => <div className="collab-prompt-text">{children}</div>;
-
-/** A line of a prompt about where it comes from, in the dim text. */
-const PromptMeta = ({ children }: { children: ReactNode }) => <div className="collab-prompt-meta">{children}</div>;
-
 /** The agent session a prompt comes from, as this page knows it. */
 const useSession = (id: string): CollabSession | undefined => useCollab((s) => s.sessions.find((x) => x.sessionId === id));
 
@@ -107,7 +64,7 @@ function FromAgent({ sessionId, node, workspace }: { sessionId: string; node: st
   // Followed, so that a workspace this page reads later becomes a link.
   useTerms((st) => st.machines[node]?.layout);
   return (
-    <PromptMeta>
+    <div>
       <span className="collab-prompt-agent" data-prompt-agent={sessionId}>
         {s && <AgentIcon kind={s.agentKind} className="collab-agent-icon" title={agentTitle(s.agentKind)} />}
         <Link onShow={s && shownChat(s) ? () => void showAgent(s) : undefined} title={sessionId} data-link="agent">
@@ -118,7 +75,7 @@ function FromAgent({ sessionId, node, workspace }: { sessionId: string; node: st
       <Link onShow={hasWorkspace(node, workspace) ? () => showWorkspace(node, workspace) : undefined} data-link="workspace">
         <Where node={node} workspace={workspace} />
       </Link>
-    </PromptMeta>
+    </div>
   );
 }
 
@@ -126,31 +83,11 @@ function FromAgent({ sessionId, node, workspace }: { sessionId: string; node: st
 function ShowAgentButton({ sessionId }: { sessionId: string }) {
   const s = useSession(sessionId);
   if (!s || !shownChat(s)) return null;
-  return (
-    <button
-      type="button"
-      className="icon sm"
-      data-action="show-agent"
-      title={t('collab.agents.show')}
-      aria-label={t('collab.agents.show')}
-      onClick={() => void showAgent(s)}
-    >
-      <Eye />
-    </button>
-  );
+  return <IconButton icon={Eye} label={t('collab.agents.show')} onPress={() => void showAgent(s)} data-action="show-agent" />;
 }
 
-/** A prompt's answers; a viewer, who cannot answer, is told so instead. */
-function PromptAnswers({ children }: { children: ReactNode }) {
-  const viewOnly = useStore((s) => s.viewOnly);
-  return viewOnly ? <PromptMeta>{t('collab.viewOnly')}</PromptMeta> : <>{children}</>;
-}
-
-/** A prompt's buttons, at the end. */
-const PromptActions = ({ children }: { children: ReactNode }) => <div className="collab-prompt-actions">{children}</div>;
-
-/** Why the last answer failed. */
-const PromptError = ({ text }: { text: string }) => (text ? <div className="callout error">{text}</div> : null);
+/** Why this page cannot answer: a viewer is told so instead. */
+const useNoAnswer = (): string | undefined => (useStore((s) => s.viewOnly) ? t('collab.viewOnly') : undefined);
 
 /** Sends an answer: busy while it is sent, the failure's text after. */
 function useAnswer() {
@@ -191,8 +128,8 @@ export function CollabOverlays() {
 
   if (approvalList.length === 0 && questionList.length === 0 && notifications.length === 0 && takeoverList.length === 0) return null;
 
-  return createPortal(
-    <div className="collab-overlays" data-float="" role="region" aria-label={t('collab.approval.region')}>
+  return (
+    <RequestStack label={t('collab.approval.region')} data-requests="collab">
       {approvalList.map((a) => (
         <ApprovalCard key={a.id} approval={a} />
       ))}
@@ -221,47 +158,35 @@ export function CollabOverlays() {
       {takeoverList.map((v) => (
         <TakeoverCard key={v.viewId} takeover={v} />
       ))}
-    </div>,
-    document.body,
+    </RequestStack>
   );
 }
 
 function ApprovalCard({ approval }: { approval: CollabApproval }) {
   const { busy, err, send } = useAnswer();
   const decide = (decision: Decision) => void send(() => answerApproval(approval.id, decision));
-
   return (
-    <Prompt role="alertdialog" aria-label={t('collab.approval.title')} data-approval={approval.id}>
-      <PromptHead icon={<ShieldAlert />} title={t('collab.approval.title')}>
-        <ShowAgentButton sessionId={approval.agentSessionId} />
-        <TimeLeft expiresAt={approval.expiresAt} />
-      </PromptHead>
-      <PromptText>{reasonText(approval.reason)}</PromptText>
-      <FromAgent sessionId={approval.agentSessionId} node={approval.nodeId} workspace={approval.workspaceId} />
-      <PromptMeta>
-        {t('collab.approval.binding', {
-          object: approval.objectId,
-          action: actionText(approval.action),
-        })}
-      </PromptMeta>
-      <PromptAnswers>
-        <PromptActions>
-          <button type="button" className="ghost" data-decision={Decision.Deny} disabled={busy} onClick={() => decide(Decision.Deny)}>
-            {t('collab.approval.deny')}
-          </button>
-          <button
-            type="button"
-            className="primary"
-            data-decision={Decision.Approve}
-            disabled={busy}
-            onClick={() => decide(Decision.Approve)}
-          >
-            {t('collab.approval.approve')}
-          </button>
-        </PromptActions>
-      </PromptAnswers>
-      <PromptError text={err} />
-    </Prompt>
+    <RequestCard
+      icon={ShieldAlert}
+      title={t('collab.approval.title')}
+      head={<ShowAgentButton sessionId={approval.agentSessionId} />}
+      deadline={approval.expiresAt}
+      source={
+        <>
+          <FromAgent sessionId={approval.agentSessionId} node={approval.nodeId} workspace={approval.workspaceId} />
+          <div>{t('collab.approval.binding', { object: approval.objectId, action: actionText(approval.action) })}</div>
+        </>
+      }
+      deny={{ label: t('collab.approval.deny'), onPress: () => decide(Decision.Deny), 'data-decision': Decision.Deny }}
+      allow={{ label: t('collab.approval.approve'), onPress: () => decide(Decision.Approve), 'data-decision': Decision.Approve }}
+      noAnswer={useNoAnswer()}
+      busy={busy}
+      error={err}
+      history={{ key: `collab:${approval.id}`, text: reasonText(approval.reason) }}
+      data-approval={approval.id}
+    >
+      {reasonText(approval.reason)}
+    </RequestCard>
   );
 }
 
@@ -269,32 +194,27 @@ function QuestionCard({ question }: { question: CollabQuestion }) {
   const [text, setText] = useState('');
   const { busy, err, send } = useAnswer();
   const submit = (input: { answer?: string; cancelled?: boolean }) => void send(() => answerQuestion(question.id, input));
-
+  const options = question.options ?? [];
   return (
-    <Prompt role="dialog" aria-label={t('collab.question.title')} data-question={question.id}>
-      <PromptHead icon={<MessageCircleQuestion />} title={t('collab.question.title')}>
-        <ShowAgentButton sessionId={question.agentSessionId} />
-        <TimeLeft expiresAt={question.expiresAt} />
-      </PromptHead>
-      <PromptText>{question.question}</PromptText>
-      <FromAgent sessionId={question.agentSessionId} node={question.nodeId} workspace={question.workspaceId} />
-      <PromptAnswers>
-        {question.options && question.options.length > 0 && (
-          <div className="collab-prompt-options">
-            {question.options.map((opt) => (
-              <button key={opt} type="button" className="sm" disabled={busy} onClick={() => submit({ answer: opt })}>
-                {opt}
-              </button>
-            ))}
-          </div>
-        )}
-        <form
-          className="collab-prompt-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (text.trim()) submit({ answer: text.trim() });
-          }}
-        >
+    <RequestCard
+      role="dialog"
+      icon={MessageCircleQuestion}
+      title={t('collab.question.title')}
+      head={<ShowAgentButton sessionId={question.agentSessionId} />}
+      deadline={question.expiresAt}
+      source={<FromAgent sessionId={question.agentSessionId} node={question.nodeId} workspace={question.workspaceId} />}
+      field={
+        <>
+          {/* One under another, never wrapped: a long one is cut, whole in its hint. */}
+          {options.length > 0 && (
+            <div className="collab-prompt-options">
+              {options.map((opt) => (
+                <button key={opt} type="button" className="sm" disabled={busy} onClick={() => submit({ answer: opt })}>
+                  <Truncate text={opt} />
+                </button>
+              ))}
+            </div>
+          )}
           <input
             className="input"
             type="text"
@@ -303,40 +223,40 @@ function QuestionCard({ question }: { question: CollabQuestion }) {
             aria-label={t('collab.question.placeholder')}
             onChange={(e) => setText(e.target.value)}
           />
-          <PromptActions>
-            <button type="button" className="ghost" disabled={busy} onClick={() => submit({ cancelled: true })}>
-              {t('collab.question.dismiss')}
-            </button>
-            <button type="submit" className="primary" disabled={busy || !text.trim()}>
-              {t('collab.question.submit')}
-            </button>
-          </PromptActions>
-        </form>
-      </PromptAnswers>
-      <PromptError text={err} />
-    </Prompt>
+        </>
+      }
+      deny={{ label: t('collab.question.dismiss'), onPress: () => submit({ cancelled: true }) }}
+      allow={{ label: t('collab.question.submit'), onPress: () => submit({ answer: text.trim() }), disabled: !text.trim() }}
+      noAnswer={useNoAnswer()}
+      busy={busy}
+      error={err}
+      history={{ key: `collab:${question.id}`, text: question.question }}
+      data-question={question.id}
+    >
+      {question.question}
+    </RequestCard>
   );
 }
+
+/** A notification's level, as a card's tone. */
+const LEVEL_TONE: Record<string, RequestTone> = { info: 'neutral', warn: 'warning', error: 'danger' };
 
 function NotificationCard({ notification }: { notification: CollabNotification }) {
   const s = useSession(notification.sessionId);
   return (
-    <Prompt className={`collab-notify-${notification.level}`} role="status" data-notification={notification.id}>
-      <PromptHead icon={<Bell />} title={notification.title || (s ? agentName(s) : notification.sessionId)}>
-        <ShowAgentButton sessionId={notification.sessionId} />
-        <button
-          type="button"
-          className="icon sm collab-dismiss"
-          title={t('collab.notify.dismiss')}
-          aria-label={t('collab.notify.dismiss')}
-          onClick={() => dismissNotification(notification.id)}
-        >
-          <X />
-        </button>
-      </PromptHead>
-      {notification.body && <PromptText>{notification.body}</PromptText>}
-      <FromAgent sessionId={notification.sessionId} node={notification.nodeId} workspace={notification.workspaceId} />
-    </Prompt>
+    <RequestCard
+      role="status"
+      tone={LEVEL_TONE[notification.level] ?? 'neutral'}
+      icon={Bell}
+      title={notification.title || (s ? agentName(s) : notification.sessionId)}
+      head={<ShowAgentButton sessionId={notification.sessionId} />}
+      onDismiss={() => dismissNotification(notification.id)}
+      dismissLabel={t('collab.notify.dismiss')}
+      source={<FromAgent sessionId={notification.sessionId} node={notification.nodeId} workspace={notification.workspaceId} />}
+      data-notification={notification.id}
+    >
+      {notification.body || undefined}
+    </RequestCard>
   );
 }
 
@@ -370,29 +290,27 @@ export function PageLink({ viewId }: { viewId: string }) {
 function TakeoverCard({ takeover }: { takeover: CollabTakeover }) {
   const { busy, err, send } = useAnswer();
   return (
-    <Prompt role="status" aria-label={t('collab.takeover.title')} data-takeover={takeover.viewId}>
-      <PromptHead icon={<Hand />} title={t('collab.takeover.title')} />
-      <PromptText>{t('collab.takeover.text')}</PromptText>
-      <PromptMeta>
-        <PageLink viewId={takeover.viewId} />
-      </PromptMeta>
-      <PromptAnswers>
-        <PromptActions>
-          <button type="button" className="ghost" data-action="keep" disabled={busy} onClick={() => keepView(takeover.viewId)}>
-            {t('collab.takeover.keep')}
-          </button>
-          <button
-            type="button"
-            className="primary"
-            data-action="give-back"
-            disabled={busy}
-            onClick={() => void send(() => giveBackView(takeover.viewId))}
-          >
-            {t('collab.takeover.giveBack')}
-          </button>
-        </PromptActions>
-      </PromptAnswers>
-      <PromptError text={err} />
-    </Prompt>
+    <RequestCard
+      role="status"
+      icon={Hand}
+      title={t('collab.takeover.title')}
+      source={
+        <div>
+          <PageLink viewId={takeover.viewId} />
+        </div>
+      }
+      deny={{ label: t('collab.takeover.keep'), onPress: () => keepView(takeover.viewId), 'data-action': 'keep' }}
+      allow={{
+        label: t('collab.takeover.giveBack'),
+        onPress: () => void send(() => giveBackView(takeover.viewId)),
+        'data-action': 'give-back',
+      }}
+      noAnswer={useNoAnswer()}
+      busy={busy}
+      error={err}
+      data-takeover={takeover.viewId}
+    >
+      {t('collab.takeover.text')}
+    </RequestCard>
   );
 }

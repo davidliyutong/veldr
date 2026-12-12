@@ -10,7 +10,7 @@ CLOUD_WRANGLER_CONFIG = $(if $(wildcard cloud/wrangler.local.toml),wrangler.loca
 MOBILE_WRANGLER_CONFIG = $(if $(wildcard mobile/wrangler.local.toml),wrangler.local.toml,wrangler.toml)
 SITE_WRANGLER_CONFIG = $(if $(wildcard site/wrangler.local.jsonc),wrangler.local.jsonc,wrangler.jsonc)
 
-.PHONY: deps build native native-test test test-cloud test-extended test-linux test-win test-remote check tokens it e2e screenshots ci-local test-doctor test-clean dev-hub desktop-app desktop-dist desktop-install desktop-icons dev-desktop dev-desktop-build dev-cloud dev-cloud-worker dev-mobile cloud-cf-init cloud-cf-config cloud-cf-secrets cloud-preview cloud-deploy mobile-cf-config mobile-deploy site-cf-config site-dev site-deploy clean
+.PHONY: deps build native native-test test test-cloud test-extended test-changed test-linux test-win test-remote check tokens it e2e screenshots ci-local test-doctor test-clean dev-hub desktop-app desktop-dist desktop-install desktop-icons dev-desktop dev-desktop-build dev-cloud dev-cloud-worker dev-mobile cloud-cf-init cloud-cf-config cloud-cf-secrets cloud-preview cloud-deploy mobile-cf-config mobile-deploy site-cf-config site-dev site-deploy clean
 
 # Electron's binary runs the desktop app in development; checks and the
 # launcher tests need only its types (ELECTRON_SKIP_BINARY_DOWNLOAD=1, as CI
@@ -40,51 +40,33 @@ native:
 native-test:
 	native/build.sh test
 
+# Runs every standard unit test suite (backend, web, desktop, site, mobile)
+# without stopping at the first failure, printing a summary table and failure
+# digest at the end. Pass TEST_ARGS='--suites ...' or TEST_ARGS='--retry 1'.
 test:
-	pnpm -C backend test
-	pnpm -C web test
-	pnpm -C desktop test
-	pnpm -C site test
-	pnpm -C mobile test
+	bun scripts/test-all.ts --preset default $(TEST_ARGS)
 
 # Unit tests for the Cloud Worker and Cloud Portal (the Mobile PWA's run in
-# make test).
+# make test), running both suites without stopping at the first failure.
 test-cloud:
-	pnpm -C cloud test
-	pnpm -C cloud/web test
+	bun scripts/test-all.ts --preset cloud $(TEST_ARGS)
 
-# The extended tests of every suite (backend/shared/testdata/extended.ts,
-# web/src/__tests__/extended.ts, desktop/src/extended.ts,
-# mobile/src/__tests__/extended.ts), which make test skips: those that wait on
-# real time, programs, compiles or large inputs.
+# The extended tests of every suite (backend, web, desktop, site, mobile,
+# cloud, cloud/web), which make test skips: those that wait on real time,
+# programs, compiles or large inputs.
 test-extended:
-	cd backend && EXTENDED_TESTS=1 bun test
-	EXTENDED_TESTS=1 pnpm -C web test
-	EXTENDED_TESTS=1 pnpm -C desktop test
-	pnpm -C site test
-	EXTENDED_TESTS=1 pnpm -C mobile test
+	bun scripts/test-all.ts --preset all --extended $(TEST_ARGS)
 
+# Runs only the unit tests affected by git-changed files (vitest related for
+# web/mobile/cloud-web, TS import graph for backend/desktop/site/cloud).
+# Pass CHANGED_ARGS='--list' to inspect or CHANGED_ARGS='--base origin/main'.
+test-changed:
+	bun scripts/test-changed.ts $(CHANGED_ARGS)
+
+# Runs scripts/check.sh and every package's typecheck, format check and web
+# import-cycle check without stopping at the first failure.
 check:
-	scripts/check.sh
-	pnpm -C web typecheck
-	pnpm -C web format:check
-	pnpm -C web cycles
-	pnpm -C $(EXT) typecheck
-	pnpm -C $(EXT) format:check
-	pnpm -C desktop typecheck
-	pnpm -C desktop format:check
-	pnpm -C e2e typecheck
-	pnpm -C e2e format:check
-	pnpm -C backend typecheck
-	pnpm -C backend format:check
-	pnpm -C site typecheck
-	pnpm -C site format:check
-	pnpm -C cloud typecheck
-	pnpm -C cloud format:check
-	pnpm -C cloud/web typecheck
-	pnpm -C cloud/web format:check
-	pnpm -C mobile typecheck
-	pnpm -C mobile format:check
+	bun scripts/check-all.ts $(CHECK_ARGS)
 
 # The design tokens of the web UI and the hub's terminal color defaults,
 # from spec/tokens.json; then what the clients take from the registered

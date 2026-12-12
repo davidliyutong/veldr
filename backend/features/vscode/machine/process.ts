@@ -4,6 +4,7 @@
 // which run as #machine/programs.ts runs them: in a session of their own
 // (no terminal, a process group to end), without a shell, bounded in time
 // and in the output kept; the node's thread only waits for events.
+import { sleep } from '#shared/lib/wait.ts';
 import { pgidOf } from '#machine/sys/proc.ts';
 
 export { isExecutable, lastN, lookPath, run, runError, type RunResult } from '#machine/programs.ts';
@@ -26,8 +27,6 @@ const signal = (target: number, sig: NodeJS.Signals) => {
     // gone
   }
 };
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Ends the process group pid leads or belongs to (code-server and its
  * helpers), or pid alone when that group is this process's own: SIGTERM,

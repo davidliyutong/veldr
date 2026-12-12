@@ -28,9 +28,9 @@ import type { Stats } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { Pending } from '#shared/lib/wait.ts';
+import { errCode } from '#machine/guard.ts';
 import { DirNames, type Folder } from '#machine/sys/dirnames.ts';
 import type { Usage, UsageItem } from '../protocol.ts';
-import { errCode } from './guard.ts';
 
 /** Bounds the entries one walk looks at. */
 export const USAGE_MAX_ENTRIES = 200_000;

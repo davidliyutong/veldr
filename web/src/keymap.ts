@@ -2,25 +2,22 @@
 // through handleKey, the window the others, installPageKeys; editors and
 // fields keep theirs but for a few) is matched against the bindings
 // in effect on this platform (keybindings.ts), chords included: "ctrl+k c"
-// is ctrl+k, then c within 3 s. A key no binding takes is left to the
+// is ctrl+k, then c within 3 s (longer once the strip of what can follow
+// shows, components/ChordHints.tsx). A key no binding takes is left to the
 // terminal; so is the second press of a chord's first stroke, which the
 // terminal encodes as any other key. No default binding is a chord. In the
 // desktop app the page sees a key before the application menu, which gets
 // only the keys the page leaves (desktop.ts). What a command does is not
 // here: plugins bring their commands' handlers, commands.ts the others'.
 
-import { actions } from './actions';
-import * as L from './term/layout';
 import { hasMessage, t } from './i18n';
 import { gestureOf, keyLabel, strokeOf } from './keys';
 import { useKeys, type Binding, type When } from './keybindings';
 import { fullDiskAccessAvailable } from './fullDiskAccess';
-import type { CommandDef } from './plugins/api';
-import { commandOfOffPlugin, pluginCommand } from './plugins/registry';
-import { BrowserCommand } from './plugins/browser/view';
-import { setNativeFocused, useFrames, windowFocused } from './codeFrames';
-import { terms } from './state/terms';
+import type { CommandDef, CommandTargets, RunOptions } from './plugins/api';
+import { commandOfOffPlugin, isCommandCapturedInEditor, pluginCommand } from './plugins/registry';
 import { CLOSE_COMMANDS, closeTopDialog } from './dialogClose';
+import type { DisabledReason } from './ui/disabled';
 
 /** Where a key is pressed: the main UI (terminal), a terminal of it
  * (shell), a VS Code pane, or a dialog. */
@@ -79,27 +76,81 @@ export function isCommandKey(ev: KeyboardEvent, command: string): boolean {
   return !!stroke && bindings().some((b) => b.command === command && b.key === stroke);
 }
 
+/** How long a chord waits for its next stroke. */
+export const CHORD_MS = 3000;
+
 let pending = '';
 let pendingTimer: number | undefined;
+/** Where the chord typed so far started, and the bindings it goes on
+ * against there (a field's: EVERYWHERE_COMMANDS' alone, handleFieldChord). */
+let pendingCtx: KeyContext = 'terminal';
+let pendingLive: ((b: Binding) => boolean) | undefined;
 const listeners = new Set<(active: boolean) => void>();
 
-/** Calls fn when a chord starts or ends (the status bar shows it). */
+/** Calls fn when a chord starts, goes on to its next stroke or ends (the
+ * status bar shows it, the strip of what can follow lists it). */
 export function onChordChange(fn: (active: boolean) => void) {
   listeners.add(fn);
   return () => listeners.delete(fn);
 }
 
-function setPending(next: string) {
-  const was = pending !== '';
+function setPending(next: string, ctx?: KeyContext, live?: (b: Binding) => boolean) {
+  const prev = pending;
   pending = next;
+  if (next && ctx) {
+    pendingCtx = ctx;
+    pendingLive = live;
+  }
   clearTimeout(pendingTimer);
-  if (next) pendingTimer = window.setTimeout(() => setPending(''), 3000);
-  if (was !== (next !== '')) listeners.forEach((l) => l(next !== ''));
+  if (next) pendingTimer = window.setTimeout(() => setPending(''), CHORD_MS);
+  if (prev !== next) listeners.forEach((l) => l(next !== ''));
 }
 
 /** The chord typed so far, as shown ("ctrl+k"). */
 export function pendingChord(): string {
   return pending ? keyLabel(pending) : '';
+}
+
+/** Gives the chord typed so far ms more to wait for its next stroke: the
+ * strip that lists what can follow shows, and the user reads it. */
+export function waitForChord(ms: number) {
+  if (!pending) return;
+  clearTimeout(pendingTimer);
+  pendingTimer = window.setTimeout(() => setPending(''), ms);
+}
+
+/** Ends the chord typed so far, as its timeout does (a press elsewhere
+ * while its strip shows). */
+export function cancelChord() {
+  if (pending) setPending('');
+}
+
+/** A stroke that can follow the chord typed so far: the command it runs,
+ * and how many commands longer chords that go on from it run. */
+export interface ChordNext {
+  /** The stroke ("c", "ctrl+shift+t"). */
+  key: string;
+  command?: string;
+  more: number;
+}
+
+/** What can follow the chord typed so far, where it was typed, in the
+ * bindings' order; none without a chord. */
+export function chordNext(): ChordNext[] {
+  if (!pending) return [];
+  const prefix = `${pending} `;
+  const out = new Map<string, ChordNext>();
+  for (const b of bindings()) {
+    if (!b.key.startsWith(prefix) || !applies(b.when, pendingCtx) || (pendingLive && !pendingLive(b))) continue;
+    const rest = b.key.slice(prefix.length);
+    const space = rest.indexOf(' ');
+    const key = space < 0 ? rest : rest.slice(0, space);
+    const next = out.get(key) ?? { key, more: 0 };
+    if (space >= 0) next.more++;
+    else next.command ??= b.command;
+    out.set(key, next);
+  }
+  return [...out.values()];
 }
 
 let recorders = 0;
@@ -125,9 +176,13 @@ export function keysRecording(): boolean {
 
 const modifierKeys = new Set(['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'AltGraph', 'Fn']);
 
-/** Where a key event happens: dialogs and the palette take the keyboard. */
+/** A dialog or the palette on the page, not one playing its exit. */
+const OPEN_BACKDROP = ".modal-backdrop:not([data-state='closed']), .palette-backdrop:not([data-state='closed'])";
+
+/** Where a key event happens: dialogs and the palette take the keyboard,
+ * until they start to leave (a key pressed during the exit is the page's). */
 export function keyContext(): KeyContext {
-  return typeof document !== 'undefined' && document.querySelector('.modal-backdrop, .palette-backdrop') ? 'dialog' : 'terminal';
+  return typeof document !== 'undefined' && document.querySelector(OPEN_BACKDROP) ? 'dialog' : 'terminal';
 }
 
 /** Where a key pressed in a terminal of the main UI is: a dialog's, when
@@ -168,7 +223,7 @@ export function handleKey(ev: KeyboardEvent, ctx: KeyContext = keyContext()): bo
   if (!stroke) return pending !== '';
   const prev = pending;
   const step = feedStroke(bindings(), pending, stroke, ctx);
-  setPending(step.pending);
+  setPending(step.pending, ctx);
   switch (step.result.kind) {
     case 'none':
     case 'literal':
@@ -240,7 +295,7 @@ export function handleFieldChord(ev: KeyboardEvent, ctx: KeyContext = keyContext
   const prefix = pending || stroke;
   if (!live.some((b) => b.key.startsWith(prefix + ' '))) return false;
   const step = feedStroke(live, pending, stroke, ctx);
-  setPending(step.pending);
+  setPending(step.pending, ctx, (b) => live.includes(b));
   switch (step.result.kind) {
     case 'none':
     case 'literal':
@@ -275,7 +330,7 @@ export function installPageKeys(target: Window = window): () => void {
     if (!el?.closest || el.closest('.term-host')) return;
     if (el.closest(OWN_KEYS) && handleFieldChord(ev)) return;
     if (el.closest('.pane-header') || el.closest('.inline-edit')) return;
-    const allowFind = !el.closest('.monaco-editor, iframe, .find-bar');
+    const allowFind = !el.closest('iframe, .find-bar');
     if (el.closest('.pane, .monaco-editor') || (el.closest('.panel') && el.closest('input, textarea, [contenteditable]'))) {
       if (handleEditorKey(ev)) return;
       if (allowFind && el.closest(OWN_KEYS)) handleEditorKey(ev, FIND_COMMANDS);
@@ -303,7 +358,7 @@ export function installPageKeys(target: Window = window): () => void {
 export function handleForwardedShortcut(stroke: string, ctx: KeyContext = keyContext()): boolean {
   if (!stroke) return false;
   const step = feedStroke(bindings(), pending, stroke, ctx);
-  setPending(step.pending);
+  setPending(step.pending, ctx);
   if (step.result.kind === 'run') {
     if (!commandEnabled(step.result.command)) return false;
     runCommand(step.result.command);
@@ -312,17 +367,17 @@ export function handleForwardedShortcut(stroke: string, ctx: KeyContext = keyCon
   return step.result.kind === 'pending' || step.result.kind === 'swallow';
 }
 
-/** The commands whose keys the app takes before Monaco editors and pane
+/** The core commands whose keys the app takes before Monaco editors and pane
  * inputs see them (handleEditorKey): leaving the pane (Ctrl+B), Go Back and
  * Go Forward (Cmd+[ and Cmd+] on macOS, since editors indent with Tab and
- * Shift+Tab), browser address bar focus (Cmd/Ctrl+L when a browser pane is
- * focused), and switching tabs by position (Cmd+1…9 on macOS, Alt+1…9 on
- * Windows and Linux, which are not registered in the application menu). */
+ * Shift+Tab), and switching tabs by position (Cmd+1…9 on macOS, Alt+1…9 on
+ * Windows and Linux, which are not registered in the application menu). Active
+ * plugin commands with `captureInEditor: true` (e.g. browser address bar focus)
+ * are matched alongside these. */
 const EDITOR_COMMANDS: ReadonlySet<string> = new Set([
   'pane.leave',
   'pane.back',
   'pane.forward',
-  BrowserCommand.FocusAddress,
   'tab.select1',
   'tab.select2',
   'tab.select3',
@@ -339,63 +394,46 @@ const EDITOR_COMMANDS: ReadonlySet<string> = new Set([
  * Forward, so the settings tab is a place they leave and come back to, and
  * Go to Tab 1…9. Ctrl+B leaves a pane, and there is none: the fields keep
  * it (a caret moved back on macOS). */
-const SETTINGS_FIELD_COMMANDS: ReadonlySet<string> = new Set(
-  [...EDITOR_COMMANDS].filter((c) => c !== 'pane.leave' && c !== BrowserCommand.FocusAddress),
-);
+const SETTINGS_FIELD_COMMANDS: ReadonlySet<string> = new Set([...EDITOR_COMMANDS].filter((c) => c !== 'pane.leave'));
 
-/** Find commands routed from non-Monaco pane/panel/settings inputs when a
- * FindTarget is active (Monaco and iframes keep their own native Find). */
+/** Find commands routed from pane/panel/settings inputs and Monaco editors
+ * when a FindTarget is active (an editor's is the app's find bar,
+ * plugins/monacoFind.tsx); iframes keep their own native Find, and the find
+ * bar takes its own keys. */
 const FIND_COMMANDS: ReadonlySet<string> = new Set(['find.open', 'find.next', 'find.previous']);
 
-/** Runs one of EDITOR_COMMANDS when `ev` matches a single-stroke binding for
- * it in the terminal context (used in capture phase inside Monaco editors
- * and pane inputs, so the key reaches the app before the editor consumes
- * it); `only` narrows the commands (the settings tab's fields). */
+/** Runs one of EDITOR_COMMANDS (or an active plugin command with
+ * `captureInEditor: true`) when `ev` matches a single-stroke binding for it in
+ * the terminal context (used in capture phase inside Monaco editors and pane
+ * inputs, so the key reaches the app before the editor consumes it); `only`
+ * narrows the commands (the settings tab's fields). */
 export function handleEditorKey(ev: KeyboardEvent, only: ReadonlySet<string> = EDITOR_COMMANDS): boolean {
   if (ev.type !== 'keydown' || modifierKeys.has(ev.key)) return false;
   if (keyContext() === 'dialog') return false;
   const stroke = strokeOf(ev);
   if (!stroke) return false;
-  const match = bindings().find((b) => applies(b.when, 'terminal') && b.key === stroke && only.has(b.command));
+  const includePlugin = only === EDITOR_COMMANDS;
+  const match = bindings().find(
+    (b) =>
+      applies(b.when, 'terminal') && b.key === stroke && (only.has(b.command) || (includePlugin && isCommandCapturedInEditor(b.command))),
+  );
   if (!match) return false;
-  if ((match.command === BrowserCommand.FocusAddress || FIND_COMMANDS.has(match.command)) && !commandEnabled(match.command)) return false;
+  if ((isCommandCapturedInEditor(match.command) || FIND_COMMANDS.has(match.command)) && !commandEnabled(match.command)) return false;
   ev.preventDefault();
   ev.stopPropagation();
   if (!ev.repeat || REPEATING_COMMANDS.has(match.command)) runCommand(match.command);
   return true;
 }
 
-/** VS Code's key for closing, pressed in a window without editors
- * (bridge.close; the extension binds it there, as VS Code closes such a
- * window): closes the VS Code pane showing that window, when this page has
- * the keyboard there, as pane.close would (not the last pane of a pinned
- * tab). Every other key in a VS Code pane is VS Code's first. */
-export function closeWindowPane(m: string, window: string, folders?: string[]) {
-  const k = windowFocused(m, window, folders);
-  const fr = k ? useFrames.getState().frames[k] : undefined;
-  if (!fr || keyContext() === 'dialog' || !commandEnabled('pane.close')) return;
-  const pane = L.codeKey(fr.id);
-  const layout = terms.layout(fr.m);
-  if (layout && L.onlyPaneOfPinnedTab(layout, pane)) return;
-  void actions.closePane(fr.m, pane);
-}
-
-/** The extension's key for leaving VS Code, pressed in a window
- * (bridge.leave): when this page has the keyboard in that window's pane,
- * it moves to the pane's header, where the page's keys work (code.open
- * then hides VS Code again). */
-export function leaveWindowPane(m: string, window: string, folders?: string[]) {
-  const k = windowFocused(m, window, folders);
-  const fr = k ? useFrames.getState().frames[k] : undefined;
-  if (!fr || keyContext() === 'dialog') return;
-  setNativeFocused(undefined);
-  const pane = L.codeKey(fr.id);
-  const header = document.querySelector<HTMLElement>(`.pane-header[data-m="${CSS.escape(fr.m)}"][data-pane="${CSS.escape(pane)}"]`);
-  header?.focus({ preventScroll: true });
-}
-
-/** The label of a command, e.g. "New Tab". */
-export function commandLabel(id: string): string {
+/** The label of a command, e.g. "New Tab": its own (CommandDef.label),
+ * else command.<id>, which the application menu names it by; on several
+ * targets the name that counts them when it has one (CommandDef.labelMany,
+ * "Close 3 Tabs"). */
+export function commandLabel(id: string, targets?: CommandTargets): string {
+  const def = commandDef(id);
+  if (targets && targets.length > 1 && def?.labelMany) return t(def.labelMany, { n: targets.length });
+  const own = def?.label;
+  if (own) return t(own);
   const k = `command.${id}`;
   return hasMessage(k) ? t(k) : id;
 }
@@ -442,18 +480,44 @@ export function defineCommands(table: Record<string, CommandDef>) {
   for (const [id, def] of Object.entries(table)) builtins.set(id, def);
 }
 
+/** What runs a command now: a plugin's that is on (which comes first), else
+ * the app's; none for one of a plugin that is off, or one nothing handles. */
+export function commandDef(id: string): CommandDef | undefined {
+  return pluginCommand(id) ?? (commandOfOffPlugin(id) ? undefined : builtins.get(id));
+}
+
+/** Whether a command takes these targets: one or more, each of a kind it
+ * acts on, and several only when it acts on several at once. */
+export function takesTargets(def: CommandDef | undefined, targets: CommandTargets): boolean {
+  if (!def?.targets || !targets.length || (targets.length > 1 && !def.multiple)) return false;
+  return targets.every((r) => def.targets!.includes(r.kind));
+}
+
 /** Whether a command can run now: a pane, tab or workspace for it to act
  * on, something to switch to, a page that may change things. The desktop
  * app's menu shows the others disabled, the palette leaves them out. A
- * command of a plugin that is off cannot; one nothing handles can. */
-export function commandEnabled(id: string): boolean {
-  const plugin = pluginCommand(id);
-  if (plugin) return plugin.enabled?.() ?? true;
-  if (commandOfOffPlugin(id)) return false;
-  return builtins.get(id)?.enabled?.() ?? true;
+ * command of a plugin that is off cannot; one nothing handles can, without
+ * targets. With targets: whether it can act on them (takesTargets). */
+export function commandEnabled(id: string, targets?: CommandTargets): boolean {
+  const def = commandDef(id);
+  if (!def && commandOfOffPlugin(id)) return false;
+  if (targets && !takesTargets(def, targets)) return false;
+  return def?.enabled?.(targets) ?? true;
 }
 
-/** Runs a command; unknown ones do nothing. */
-export function runCommand(id: string) {
-  (pluginCommand(id) ?? builtins.get(id))?.run();
+/** Why a command cannot run now (on the targets when given), when it says;
+ * undefined while it can. */
+export function commandDisabledReason(id: string, targets?: CommandTargets): DisabledReason | undefined {
+  if (commandEnabled(id, targets)) return undefined;
+  const def = commandDef(id);
+  return targets && !takesTargets(def, targets) ? undefined : def?.disabledReason?.(targets);
+}
+
+/** Runs a command, on the targets when given (none it does not take);
+ * unknown ones do nothing. */
+export function runCommand(id: string, targets?: CommandTargets, opts?: RunOptions) {
+  const def = pluginCommand(id) ?? builtins.get(id);
+  if (!def || (targets && !takesTargets(def, targets))) return;
+  if (targets || opts) def.run(targets, opts);
+  else def.run();
 }

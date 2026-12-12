@@ -5,23 +5,30 @@
 // worktree (the index left, the working tree right, editable: Cmd/Ctrl+S
 // saves through the file explorer's save), staged
 // (HEAD left, the index right), commit (the parent left, the commit right)
-// and compare (one commit left, another right). Whole files and the
-// selected ranges (patch.ts) are staged, unstaged or discarded from its
-// toolbar; a change, or the selected part of changes, is staged or
-// unstaged from the toolbar Monaco shows beside it in the diff's gutter,
-// next to its Revert, side by side and inline (as VS Code's Source
-// Control has them). A binary file is not compared as text: images and PDFs
-// are shown as each version has them, any other binary file by its sizes
-// (BinaryDiff.tsx); the whole file is staged, unstaged or discarded.
+// and compare (one commit left, another right), chosen in the header (a
+// dropdown: the commit's and the compare's once the pane has their
+// revisions). Its header is one row (docs/features/31-git.md#the-diff-panes-header):
+// the mode, the changes and their steps, Stage or Unstage File, then what
+// folds first (AI review, inline, fold, wrap, reload, open file, save). The
+// change the cursor is in, or the selected part of changes (patch.ts), is
+// staged, unstaged or discarded from a small toolbar beside it (hunks.ts),
+// from the editor's menu, and from the toolbar Monaco shows in the diff's
+// gutter, next to its Revert (as VS Code's Source Control has them). A
+// binary file is not compared as text: images and PDFs are shown as each
+// version has them, any other binary file by its sizes (BinaryDiff.tsx);
+// the whole file is staged, unstaged or discarded.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { saveHandlers } from '../saveKey';
 import { APP_SLUG } from '../../brand';
 import { ArrowDown, ArrowUp, Columns2, FileText, FoldVertical, Minus, Plus, RefreshCw, Rows2, Save, Undo2, WrapText } from 'lucide-react';
+import type { MenuEntry } from '../../contextMenu';
 import { useStore } from '../../state/store';
+import { terms } from '../../state/terms';
+import * as L from '../../term/layout';
 import { confirmDialog, saveChangesDialog } from '../../dialog';
 import { t } from '../../i18n';
-import { keyLabel } from '../../keys';
+import { isMac, keyLabel } from '../../keys';
 import { mediaType } from '../../lib/mediaCache';
 import { createViewScrollStore, isScrollOrigin, isScrollSnapshot, type ScrollSnapshot } from '../../lib/viewScroll';
 import type { PaneViewProps } from '../api';
@@ -37,30 +44,31 @@ import {
   type Monaco,
   type TextModel,
 } from '../monaco';
+import { monacoFindKey, useMonacoFind } from '../monacoFind';
+import { addEditorMenuItems, watchEditor } from '../monacoMenu';
 import { FileExplorerService, resolveService, serviceRegistry } from '../platform';
 import { gitApi, errorText, type Blob, type StatusFile } from './api';
-import { baseName, discard, dirtyDiffs, join, openFile, short, type DiffMode, type DiffView } from './ops';
+import { baseName, diffOf, discard, dirtyDiffs, join, openFile, short, type DiffMode, type DiffView } from './ops';
 import { BinaryNote, MediaDiff, binaryKind, type SideSpec, type Sides } from './BinaryDiff';
 import { changePatch, lineChangeOf, rangePatch, type Direction, type LineChange, type LineRange, type Side } from './patch';
 import { refresh, repoKey, runGit, useGit, useRepo } from './state';
 import { useGitAiHooks, type GitDiffReviewContext } from './aiHooks';
 import { setDiffPref, toggleDiffWordWrap, useDiffPrefs } from './diffPrefs';
-import { EmptyState, ErrorState, LoadingState } from '../../ui';
+import { hunkTarget, type HunkTarget } from './hunks';
+import {
+  Dropdown,
+  EmptyState,
+  ErrorState,
+  LoadingState,
+  NoticeBar,
+  PaneHeaderActions,
+  Tooltip,
+  type ActionBarItem,
+  type DropdownItem,
+} from '../../ui';
 import './git.css';
 
-export function diffOf(view: Record<string, unknown>): DiffView {
-  const s = (k: string) => (typeof view[k] === 'string' ? (view[k] as string) : undefined);
-  return {
-    repo: s('repo') ?? '',
-    path: s('path') ?? '',
-    mode: (s('mode') as DiffMode) ?? 'worktree',
-    rev: s('rev'),
-    rev2: s('rev2'),
-    orig: s('orig'),
-    parent: typeof view.parent === 'number' ? view.parent : undefined,
-    untracked: view.untracked === true || undefined,
-  };
-}
+export { diffOf };
 
 /** The title of a diff pane. */
 export function diffTitle(d: DiffView): string {
@@ -76,6 +84,64 @@ export function diffTitle(d: DiffView): string {
       return `${name} (${short(d.rev ?? '')} ↔ ${short(d.rev2 ?? '')})`;
   }
 }
+
+/** The modes a diff pane switches between in its header: the working tree
+ * against the index, the index against HEAD, a commit against its parent,
+ * two commits. A fixed set of four that may grow, so a dropdown. */
+export const DIFF_MODES: readonly DiffMode[] = ['worktree', 'staged', 'commit', 'compare'];
+
+/** The mode dropdown's items: a commit's and a compare's need the
+ * revisions the pane was opened with (kept when it switches away). */
+export function modeItems(d: DiffView): DropdownItem<DiffMode>[] {
+  return DIFF_MODES.map((mode): DropdownItem<DiffMode> => {
+    const item: DropdownItem<DiffMode> = { value: mode, label: t(`git.diff.mode.${mode}`) };
+    if (mode === 'commit') {
+      if (d.rev) item.description = short(d.rev);
+      else item.disabledReason = { text: t('git.diff.mode.needsCommit') };
+    } else if (mode === 'compare') {
+      if (d.rev && d.rev2) item.description = `${short(d.rev)} ↔ ${short(d.rev2)}`;
+      else item.disabledReason = { text: t('git.diff.mode.needsTwo') };
+    }
+    return item;
+  });
+}
+
+const ofRevisions = (mode: DiffMode) => mode === 'commit' || mode === 'compare';
+
+/** The view's fields for another mode (from the view d shows now): its
+ * revisions stay, and so does their rename's left path (kept aside as
+ * revOrig while the working tree or the index shows), to come back to
+ * them; for the working tree and the index, what the status says of the
+ * file (untracked, the old path of a staged rename). */
+export function modeFields(mode: DiffMode, f?: StatusFile, d?: Pick<DiffView, 'mode' | 'orig' | 'revOrig'>): Record<string, unknown> {
+  // The revisions' rename: the left path a commit or compare shows, else the one kept aside.
+  const revOrig = d && ofRevisions(d.mode) ? d.orig : d?.revOrig;
+  if (ofRevisions(mode)) return { mode, untracked: undefined, orig: revOrig, revOrig: undefined };
+  const kept = { revOrig };
+  if (mode === 'worktree') return { mode, untracked: f?.kind === 'untracked' || undefined, orig: undefined, ...kept };
+  return { mode, untracked: undefined, orig: f?.x === 'R' && f.orig ? f.orig : undefined, ...kept };
+}
+
+/** How long the diff's actions stay as its header narrows, against the
+ * pane's own (split 20, maximize 30, move 40): Save with edits, the mode,
+ * Stage or Unstage File, the change's steps and count; then what folds
+ * first, in this order: Discard File, AI review, inline, fold, wrap,
+ * reload, open file (the pane's menu has the file's commands too). */
+export const DIFF_PRIORITY = {
+  saveDirty: 49,
+  mode: 48,
+  file: 47,
+  step: 44,
+  count: 41,
+  discardFile: 9,
+  review: 8,
+  inline: 7,
+  fold: 6,
+  wrap: 5,
+  reload: 4,
+  open: 3,
+  save: 2,
+} as const;
 
 const EMPTY: Blob = { exists: false, text: '', size: 0 };
 /** Matches backend MAX_BLOB (8 MiB): avoids downloading oversized worktree files when status already reports their size. */
@@ -281,6 +347,12 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   const [diffVersion, setDiffVersion] = useState(0);
   // Bumped whenever the sides are read again: the media shown are verified.
   const [mediaReload, setMediaReload] = useState(0);
+  // Told as the cursor, the selection or what either side shows moves: the
+  // hunk toolbar follows (hunks.ts), drawn again alone (HunkBar).
+  const hunkMoved = useRef(new Set<() => void>());
+  const rootRef = useRef<HTMLDivElement>(null);
+  /** The hunk's items of an editor's menu, of the side it is on. */
+  const hunkMenu = useRef<(side: Side) => MenuEntry[]>(() => []);
   const DiffToolbarAction = useGitAiHooks((s) => s.diffToolbarAction);
   const DiffOverlay = useGitAiHooks((s) => s.diffOverlay);
   // The sides' texts as read (the files' bytes): whether they mix line
@@ -551,8 +623,18 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
         }
       }
       const modEditor = editor.getModifiedEditor();
-      modEditor.onDidFocusEditorText(() => (lastSide.current = 'modified'));
-      editor.getOriginalEditor().onDidFocusEditorText(() => (lastSide.current = 'original'));
+      // The hunk toolbar follows the cursor, the selection and the scroll of
+      // either side and acts on the side focused last; each side's menu has
+      // its actions too.
+      const bump = () => hunkMoved.current.forEach((f) => f());
+      modEditor.onDidFocusEditorText(() => ((lastSide.current = 'modified'), bump()));
+      editor.getOriginalEditor().onDidFocusEditorText(() => ((lastSide.current = 'original'), bump()));
+      for (const [side, e] of [
+        ['modified', modEditor],
+        ['original', editor.getOriginalEditor()],
+      ] as const) {
+        for (const off of [watchEditor(e, bump), addEditorMenuItems(e, () => hunkMenu.current(side))]) keys.push({ dispose: off });
+      }
       const scrollSub = modEditor.onDidScrollChange?.((ev) => {
         if (!scrollReady.current || restoringScroll.current) return;
         pendingScroll.current = undefined;
@@ -860,6 +942,16 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
   };
 
   const go = (dir: 'next' | 'previous') => ed.current?.editor.goToDiff(dir);
+  // Find in either side (the app's find bar, not Monaco's).
+  const find = useMonacoFind({
+    id: monacoFindKey(m, pane),
+    container: host,
+    source: () => {
+      const c = ed.current;
+      return c ? { monaco: c.monaco, editors: [c.editor.getModifiedEditor(), c.editor.getOriginalEditor()] } : undefined;
+    },
+    active: status.kind === 'ready',
+  });
   const name = baseName(d.path);
   const canRanges = !viewOnly && status.kind === 'ready' && changes > 0 && rules.ranges && !isSubmodule;
   // A binary file: no text, so no changes to go through, fold or stage.
@@ -907,8 +999,186 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
     ],
   );
 
+  // ---- the hunk toolbar and the editors' menus (hunks.ts) ----
+  /** What they act on, on a side: the selected lines that touch a change,
+   * else the change the cursor is in; nothing where ranges cannot be
+   * staged (a commit's diff, an untracked file, a file whose line endings
+   * forbid it, a submodule, a view-only page). */
+  const targetOf = (side: Side): HunkTarget | undefined => {
+    const c = ed.current;
+    if (!canRanges || !c || (d.mode !== 'worktree' && d.mode !== 'staged') || d.untracked) return undefined;
+    const e = side === 'modified' ? c.editor.getModifiedEditor() : c.editor.getOriginalEditor();
+    const sels = (e.getSelections?.() ?? []).map((sel) => ({
+      ranges: selectedLines([sel])[0],
+      empty: sel.startLineNumber === sel.endLineNumber && sel.startColumn === sel.endColumn,
+    }));
+    return hunkTarget(c.editor.getLineChanges() ?? [], side, sels);
+  };
+  const hunkActions = (h: HunkTarget): { id: 'stage' | 'unstage' | 'discard'; label: string; run(): void }[] => {
+    const apply = (what: 'stage' | 'unstage' | 'discard') => () =>
+      void (h.ranges ? applyRanges(what, h.side) : applyPatch(what, (dir) => changeFor(h.change, dir)));
+    if (d.mode === 'staged')
+      return [{ id: 'unstage', label: t(h.ranges ? 'git.diff.unstageRanges' : 'git.diff.unstageChange'), run: apply('unstage') }];
+    return [
+      { id: 'stage', label: t(h.ranges ? 'git.diff.stageRanges' : 'git.diff.stageChange'), run: apply('stage') },
+      { id: 'discard', label: t(h.ranges ? 'git.diff.discardRanges.button' : 'git.diff.discardChange'), run: apply('discard') },
+    ];
+  };
+  hunkMenu.current = (side) => {
+    const h = targetOf(side);
+    if (!h) return [];
+    const icon = { stage: <Plus />, unstage: <Minus />, discard: <Undo2 /> };
+    return ['sep', ...hunkActions(h).map((a): MenuEntry => ({ label: a.label, icon: icon[a.id], danger: a.id === 'discard', run: a.run }))];
+  };
+  // ---- the pane's header (one row) ----
+  const fileStatus = st?.status?.files?.find((x) => x.path === d.path);
+  const actions: ActionBarItem[] = [
+    {
+      id: 'git.diff.mode',
+      kind: 'custom',
+      label: t('git.diff.mode'),
+      priority: DIFF_PRIORITY.mode,
+      render: () => (
+        <Dropdown<DiffMode>
+          aria-label={t('git.diff.mode')}
+          className="git-diff-mode"
+          items={modeItems(d)}
+          value={d.mode}
+          onChange={(mode) => {
+            if (mode !== d.mode) terms.mutate(m, (l) => L.setViewFields(l, pane, modeFields(mode, fileStatus, d)));
+          }}
+        />
+      ),
+    },
+  ];
+  if (!binary) {
+    actions.push(
+      {
+        id: 'git.diff.count',
+        kind: 'custom',
+        label: t('git.diff.changes', { n: changes }),
+        priority: DIFF_PRIORITY.count,
+        render: () => <span className="git-diff-count">{t('git.diff.changes', { n: changes })}</span>,
+      },
+      {
+        id: 'git.diff.previous',
+        label: t('git.diff.previous'),
+        icon: ArrowUp,
+        priority: DIFF_PRIORITY.step,
+        onPress: () => go('previous'),
+      },
+      { id: 'git.diff.next', label: t('git.diff.next'), icon: ArrowDown, priority: DIFF_PRIORITY.step, onPress: () => go('next') },
+    );
+  }
+  if (!viewOnly && d.mode === 'worktree') {
+    actions.push({
+      id: 'git.diff.stageFile',
+      kind: 'text',
+      label: t('git.diff.stageFile'),
+      icon: Plus,
+      priority: DIFF_PRIORITY.file,
+      onPress: () => void wholeFile('stage'),
+    });
+    if (binary) {
+      actions.push({
+        id: 'git.diff.discardFile',
+        kind: 'text',
+        label: t('git.diff.discardFile'),
+        icon: Undo2,
+        danger: true,
+        priority: DIFF_PRIORITY.discardFile,
+        onPress: discardFile,
+      });
+    }
+  }
+  if (!viewOnly && d.mode === 'staged') {
+    actions.push({
+      id: 'git.diff.unstageFile',
+      kind: 'text',
+      label: t('git.diff.unstageFile'),
+      icon: Minus,
+      priority: DIFF_PRIORITY.file,
+      onPress: () => void wholeFile('unstage'),
+    });
+  }
+  if (DiffToolbarAction) {
+    actions.push({
+      id: 'git.diff.review',
+      kind: 'custom',
+      label: t('git.diff.review'),
+      priority: DIFF_PRIORITY.review,
+      render: () => <DiffToolbarAction ctx={reviewCtx} />,
+    });
+  }
+  if (status.kind !== 'binary') {
+    actions.push({
+      id: 'git.diff.inline',
+      label: t(inline ? 'git.diff.sideBySide' : 'git.diff.inline'),
+      icon: inline ? Columns2 : Rows2,
+      priority: DIFF_PRIORITY.inline,
+      onPress: () => setDiffPref('inline', !inline),
+    });
+  }
+  if (!binary) {
+    actions.push(
+      {
+        id: 'git.diff.fold',
+        label: t('git.diff.fold'),
+        icon: FoldVertical,
+        pressed: fold,
+        priority: DIFF_PRIORITY.fold,
+        onPress: () => setDiffPref('fold', !fold),
+      },
+      {
+        id: 'git.diff.wrap',
+        label: t('git.diff.wordWrap'),
+        icon: WrapText,
+        pressed: diffWordWrap,
+        shortcut: keyLabel('alt+z'),
+        priority: DIFF_PRIORITY.wrap,
+        onPress: () => void toggleDiffWordWrap(),
+      },
+    );
+  }
+  actions.push({
+    id: 'git.diff.reload',
+    label: t('git.diff.reload'),
+    icon: RefreshCw,
+    priority: DIFF_PRIORITY.reload,
+    onPress: () => void reload(),
+  });
+  if (d.mode === 'worktree') {
+    actions.push({
+      id: 'git.openFile',
+      label: t('git.openFile'),
+      icon: FileText,
+      priority: DIFF_PRIORITY.open,
+      onPress: () => void openFile(m, d.repo, d.path),
+    });
+  }
+  if (editable && !binary) {
+    actions.push({
+      id: 'git.diff.save',
+      label: t('git.diff.save'),
+      icon: Save,
+      shortcut: keyLabel(isMac ? 'cmd+s' : 'ctrl+s'),
+      // Saved, it waits in the "⋯"; with edits it stays.
+      priority: dirty ? DIFF_PRIORITY.saveDirty : DIFF_PRIORITY.save,
+      disabledReason: dirty ? undefined : { text: t('git.diff.saveNothing') },
+      onPress: () => void save(),
+    });
+  }
+  const unsaved = dirty ? (
+    <Tooltip content={t('git.diff.unsaved')}>
+      <span className="git-dirty" role="img" aria-label={t('git.diff.unsaved')}>
+        ●
+      </span>
+    </Tooltip>
+  ) : undefined;
+
   return (
     <div
+      ref={rootRef}
       className="git-diff"
       data-autofocus
       tabIndex={-1}
@@ -917,126 +1187,10 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       }}
       onKeyDown={saveKeys.root}
     >
-      <div className="git-diff-bar">
-        <span className="git-diff-path ellipsis" title={d.orig ? `${d.orig} → ${d.path}` : d.path}>
-          {diffTitle(d)}
-        </span>
-        {dirty && (
-          <span className="git-dirty" title={t('git.diff.unsaved')} aria-label={t('git.diff.unsaved')}>
-            ●
-          </span>
-        )}
-        <span className="spacer" />
-        {DiffToolbarAction && <DiffToolbarAction ctx={reviewCtx} />}
-        {!binary && (
-          <>
-            <span className="muted small">{t('git.diff.changes', { n: changes })}</span>
-            <button className="icon" title={t('git.diff.previous')} aria-label={t('git.diff.previous')} onClick={() => go('previous')}>
-              <ArrowUp />
-            </button>
-            <button className="icon" title={t('git.diff.next')} aria-label={t('git.diff.next')} onClick={() => go('next')}>
-              <ArrowDown />
-            </button>
-          </>
-        )}
-        {status.kind !== 'binary' && (
-          <button
-            className={`icon${inline ? ' on' : ''}`}
-            title={t(inline ? 'git.diff.sideBySide' : 'git.diff.inline')}
-            aria-label={t(inline ? 'git.diff.sideBySide' : 'git.diff.inline')}
-            onClick={() => setDiffPref('inline', !inline)}
-          >
-            {inline ? <Columns2 /> : <Rows2 />}
-          </button>
-        )}
-        {!binary && (
-          <>
-            <button
-              type="button"
-              className={`icon${fold ? ' on' : ''}`}
-              title={t('git.diff.fold')}
-              aria-label={t('git.diff.fold')}
-              aria-pressed={fold}
-              onClick={() => setDiffPref('fold', !fold)}
-            >
-              <FoldVertical />
-            </button>
-            <button
-              type="button"
-              className={`icon${diffWordWrap ? ' on' : ''}`}
-              title={`${t('git.diff.wordWrap')} (${keyLabel('alt+z')})`}
-              aria-label={t('git.diff.wordWrap')}
-              aria-pressed={diffWordWrap}
-              onClick={() => void toggleDiffWordWrap()}
-            >
-              <WrapText />
-            </button>
-          </>
-        )}
-        <button className="icon" title={t('git.diff.reload')} aria-label={t('git.diff.reload')} onClick={() => void reload()}>
-          <RefreshCw />
-        </button>
-        {d.mode === 'worktree' && (
-          <button
-            className="icon"
-            title={t('git.openFile')}
-            aria-label={t('git.openFile')}
-            onClick={() => void openFile(m, d.repo, d.path)}
-          >
-            <FileText />
-          </button>
-        )}
-        {editable && !binary && (
-          <button className="icon" title={t('git.diff.save')} aria-label={t('git.diff.save')} disabled={!dirty} onClick={() => void save()}>
-            <Save />
-          </button>
-        )}
-      </div>
-      {!viewOnly && (d.mode === 'worktree' || d.mode === 'staged') && (
-        <div className="git-diff-actions">
-          {d.mode === 'worktree' ? (
-            <>
-              <button className="btn" onClick={() => void wholeFile('stage')}>
-                <Plus /> {t('git.diff.stageFile')}
-              </button>
-              {binary ? (
-                <button className="btn danger" onClick={discardFile}>
-                  <Undo2 /> {t('git.diff.discardFile')}
-                </button>
-              ) : (
-                <>
-                  <button className="btn" disabled={!canRanges || d.untracked} onClick={() => void applyRanges('stage')}>
-                    {t('git.diff.stageRanges')}
-                  </button>
-                  <button className="btn danger" disabled={!canRanges || d.untracked} onClick={() => void applyRanges('discard')}>
-                    <Undo2 /> {t('git.diff.discardRanges.button')}
-                  </button>
-                </>
-              )}
-            </>
-          ) : (
-            <>
-              <button className="btn" onClick={() => void wholeFile('unstage')}>
-                <Minus /> {t('git.diff.unstageFile')}
-              </button>
-              {!binary && (
-                <button className="btn" disabled={!canRanges} onClick={() => void applyRanges('unstage')}>
-                  {t('git.diff.unstageRanges')}
-                </button>
-              )}
-            </>
-          )}
-        </div>
-      )}
-      {status.kind === 'ready' && isSubmodule && (
-        <div className="callout eol-note" role="note">
-          {t('git.diff.submoduleNote')}
-        </div>
-      )}
+      <PaneHeaderActions config={{ status: unsaved, actions }} label={t('pane.actions')} />
+      {status.kind === 'ready' && isSubmodule && <NoticeBar text={t('git.diff.submoduleNote')} data-notice="submodule" />}
       {status.kind === 'ready' && rules.mixed && (
-        <div className="callout eol-note" role="note">
-          {eolNote(eolMode, name, texts.left, texts.right, d.mode === 'worktree')}
-        </div>
+        <NoticeBar text={eolNote(eolMode, name, texts.left, texts.right, d.mode === 'worktree')} data-notice="eol" />
       )}
       {status.kind === 'media' && <MediaDiff m={m} repo={d.repo} sides={status.sides} inline={inline} reload={mediaReload} />}
       {status.kind === 'binary' && <BinaryNote m={m} repo={d.repo} name={name} sides={status.sides} />}
@@ -1044,7 +1198,75 @@ export function DiffPane({ m, pane, view, focused }: PaneViewProps) {
       {status.kind === 'error' && <ErrorState onRetry={() => void show(false, true)}>{status.message}</ErrorState>}
       {status.kind === 'loading' && <LoadingState>{t('git.loading')}</LoadingState>}
       <div ref={host} className="git-diff-host" hidden={status.kind !== 'ready'} />
+      {focused && (
+        <HunkBar
+          ed={ed}
+          root={rootRef}
+          side={lastSide}
+          moved={hunkMoved.current}
+          targetOf={targetOf}
+          actions={hunkActions}
+          version={diffVersion}
+        />
+      )}
       {DiffOverlay && <DiffOverlay ctx={reviewCtx} />}
+      {find}
+    </div>
+  );
+}
+
+/** The toolbar beside the selected change (hunks.ts), at its first line's
+ * end, while that line is in view; drawn again alone as the cursor, the
+ * selection or the scroll moves (moved), not the whole pane. */
+function HunkBar({
+  ed,
+  root,
+  side,
+  moved,
+  targetOf,
+  actions,
+}: {
+  ed: { current: { editor: DiffEditor } | undefined };
+  root: { current: HTMLDivElement | null };
+  side: { current: Side };
+  moved: Set<() => void>;
+  targetOf(side: Side): HunkTarget | undefined;
+  actions(h: HunkTarget): { id: 'stage' | 'unstage' | 'discard'; label: string; run(): void }[];
+  /** The diff's version: what changed under the cursor. */
+  version: number;
+}) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const f = () => setTick((n) => n + 1);
+    moved.add(f);
+    return () => void moved.delete(f);
+  }, [moved]);
+  const target = targetOf(side.current);
+  const c = ed.current;
+  const at = root.current;
+  if (!target || !c || !at) return null;
+  const e = target.side === 'modified' ? c.editor.getModifiedEditor() : c.editor.getOriginalEditor();
+  const vis = e.getScrolledVisiblePosition?.({ lineNumber: target.line, column: 1 });
+  const dom = e.getDomNode?.();
+  if (!vis || !dom) return null;
+  const box = dom.getBoundingClientRect();
+  const pane = at.getBoundingClientRect();
+  if (vis.top < 0 || vis.top + vis.height > box.height) return null;
+  return (
+    <div
+      className="git-hunk-bar"
+      role="toolbar"
+      aria-label={t('git.diff.hunk')}
+      data-hunk-bar=""
+      style={{ top: box.top - pane.top + vis.top, right: Math.max(0, pane.right - box.right) + 16 }}
+      // The editor keeps the keyboard and its selection.
+      onMouseDown={(ev) => ev.preventDefault()}
+    >
+      {actions(target).map((a) => (
+        <button key={a.id} type="button" className={a.id === 'discard' ? 'sm danger' : 'sm'} data-hunk={a.id} onClick={a.run}>
+          {a.label}
+        </button>
+      ))}
     </div>
   );
 }

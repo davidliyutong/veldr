@@ -15,11 +15,14 @@
 //   guaranteed for M.
 // - A class M names in a namespace some stylesheet styles (`ai-…`, `chat-…`)
 //   but that no stylesheet defines is a missing style or a structural hook:
-//   those that exist are listed in testdata/unstyled-classes.json, which may
-//   only shrink. A new hook takes a data-* attribute instead.
+//   those that exist are listed in spec/allowlists/css-unstyled-classes.json,
+//   which may only shrink. A new hook takes a data-* attribute instead.
 // - The kit's controls (web/src/ui) are used through its components: their
 //   class names and native selects outside it are listed in
-//   testdata/kit-classes.json, which may only shrink.
+//   spec/allowlists/css-kit-classes.json, which may only shrink.
+// - Each plugin's CSS class prefixes (`<pluginId>-` plus declared short
+//   prefixes) belong exclusively to that plugin: core modules and other plugins
+//   must not name them (spec/allowlists/plugin-core-css.json, shrink-only).
 import { describe, expect, it } from 'vitest';
 
 // Node's file system and the graph script, without their types in the
@@ -30,6 +33,21 @@ const fs = (await import(/* @vite-ignore */ fsModule)) as {
   realpathSync(p: string): string;
   existsSync(p: string): boolean;
 };
+
+interface UnifiedAllowlist {
+  schema: 1;
+  name: string;
+  entries: Array<{ key: string; reason?: string }>;
+}
+
+function readAllowlistKeys(name: string): string[] {
+  const path = fs.realpathSync(`../spec/allowlists/${name}.json`);
+  const parsed = JSON.parse(fs.readFileSync(path, 'utf8')) as UnifiedAllowlist;
+  if (parsed.schema !== 1 || parsed.name !== name || !Array.isArray(parsed.entries)) {
+    throw new Error(`Invalid unified allowlist ${name}`);
+  }
+  return parsed.entries.map((e) => e.key);
+}
 const graph = (await import(/* @vite-ignore */ fs.realpathSync('scripts/imports.mjs'))) as {
   sources(dir: string): string[];
   imports(text: string): Array<{ spec: string; dynamic: boolean }>;
@@ -294,7 +312,7 @@ describe('stylesheets', () => {
   });
 
   it('list every unstyled class of a styled namespace', () => {
-    const baseline = JSON.parse(fs.readFileSync('src/__tests__/testdata/unstyled-classes.json', 'utf8')) as string[];
+    const baseline = readAllowlistKeys('css-unstyled-classes');
     const names = [...definedIn.keys()];
     const found = new Set<string>();
     for (const f of files) {
@@ -312,9 +330,11 @@ describe('stylesheets', () => {
   });
 
   it('use the kit for its controls', () => {
-    const KIT = new Set(['segmented', 'switch', 'spin', 'setting-check']);
-    const baseline = JSON.parse(fs.readFileSync('src/__tests__/testdata/kit-classes.json', 'utf8')) as Record<string, string[]>;
-    const found: Record<string, string[]> = {};
+    // An icon button or a popover drawn by hand with the kit's class would
+    // pick its own size and skip the stack.
+    const KIT = new Set(['segmented', 'switch', 'spin', 'setting-check', 'ui-icon-button', 'ui-popover']);
+    const baseline = readAllowlistKeys('css-kit-classes');
+    const found = new Set<string>();
     for (const f of files) {
       const name = rel(f);
       if (name.startsWith('ui/')) continue;
@@ -325,12 +345,75 @@ describe('stylesheets', () => {
           .map((n) => n.name),
       );
       if (/<select\b/.test(graph.code(text))) uses.add('<select>');
-      if (uses.size) found[name] = [...uses].sort();
+      for (const u of uses) found.add(`${name}: ${u}`);
     }
     // A file may drop a use (and must then leave the list), never add one.
-    const added = Object.entries(found).flatMap(([f, u]) => u.filter((x) => !baseline[f]?.includes(x)).map((x) => `${f}: ${x}`));
-    const gone = Object.entries(baseline).flatMap(([f, u]) => u.filter((x) => !found[f]?.includes(x)).map((x) => `${f}: ${x}`));
-    expect(added.sort()).toEqual([]);
-    expect(gone.sort()).toEqual([]);
+    expect([...found].filter((k) => !baseline.includes(k)).sort()).toEqual([]);
+    expect(baseline.filter((k) => !found.has(k)).sort()).toEqual([]);
+  });
+
+  it('keep plugin CSS class prefixes exclusive to their owning plugin', () => {
+    const THEME_OVERRIDE_SHEETS = new Set(['styles/material.css', 'styles/narrow.css']);
+    const SHARED_CORE_CSS_CLASSES = new Set(['ai-logo', 'chat-agent', 'chat-side-pill', 'chat-state']);
+    const EXTRA_PREFIXES: Readonly<Record<string, readonly string[]>> = {
+      browser: ['forwards-', 'webapps-'],
+      databases: ['db-'],
+      files: ['qd-'],
+      transfers: ['transfer-'],
+      vscode: ['code-'],
+    };
+
+    const coreClasses = new Set<string>();
+    const pluginClasses = new Map<string, Set<string>>();
+    for (const [cls, where] of definedIn) {
+      for (const s of where) {
+        const sRel = rel(s);
+        if (THEME_OVERRIDE_SHEETS.has(sRel)) continue;
+        const m = sRel.match(/^plugins\/([^/]+)\//);
+        if (m && m[1] !== 'platform') {
+          if (!pluginClasses.has(cls)) pluginClasses.set(cls, new Set());
+          pluginClasses.get(cls)!.add(m[1]!);
+        } else if (sRel.startsWith('styles/')) {
+          if (SHARED_CORE_CSS_CLASSES.has(cls)) coreClasses.add(cls);
+        } else {
+          coreClasses.add(cls);
+        }
+      }
+    }
+
+    const pluginIds = new Set<string>();
+    for (const owners of pluginClasses.values()) for (const o of owners) pluginIds.add(o);
+
+    const prefixOwner = new Map<string, string>();
+    for (const id of pluginIds) {
+      for (const pfx of [`${id}-`, ...(EXTRA_PREFIXES[id] ?? [])]) {
+        if ([...pluginClasses.entries()].some(([cls, owners]) => cls.startsWith(pfx) && owners.has(id))) {
+          prefixOwner.set(pfx, id);
+        }
+      }
+    }
+
+    const baseline = readAllowlistKeys('plugin-core-css');
+    const found = new Set<string>();
+    for (const f of files) {
+      if (!reachable.has(f)) continue;
+      const fRel = rel(f);
+      const pm = fRel.match(/^plugins\/([^/]+)\//);
+      const fileOwner = pm && pm[1] !== 'platform' ? pm[1] : undefined;
+      for (const n of classesNamed(modules.get(f)!.text)) {
+        if (coreClasses.has(n.name)) continue;
+        const multi = (pluginClasses.get(n.name)?.size ?? 0) > 1;
+        if (multi) continue;
+        for (const [pfx, owner] of prefixOwner) {
+          if (n.name.startsWith(pfx) && owner !== fileOwner) {
+            found.add(`web/src/${fRel} -> ${n.name}`);
+            break;
+          }
+        }
+      }
+    }
+
+    expect([...found].filter((k) => !baseline.includes(k)).sort()).toEqual([]);
+    expect(baseline.filter((k) => !found.has(k)).sort()).toEqual([]);
   });
 });

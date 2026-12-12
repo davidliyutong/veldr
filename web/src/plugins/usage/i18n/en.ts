@@ -43,6 +43,7 @@ export const en = {
   'usage.spend.tokens30': 'Tokens, 30 days',
   'usage.spend.topModel': 'Most used model: {model}',
   'usage.refresh': 'Refresh',
+  'usage.openSettings': 'Open Usage Settings',
   'usage.refreshFailed': 'Could not refresh: {error}',
   'usage.agent.title': 'AI usage',
   'usage.refreshed': 'refreshed',
@@ -118,7 +119,6 @@ export const en = {
   'usage.hint.kimiExpired':
     'Kimi Code’s sign-in expired. Run it once on that machine, or turn on “Renew Kimi Code’s sign-in” in the settings.',
   'usage.hint.kimiBusy': 'Kimi Code was renewing its sign-in; the next refresh reads the new one.',
-  'usage.interval': 'Refresh interval',
   'usage.asOf': 'numbers from {ago} ago',
   'usage.pctUsed': '{pct}% used',
   'usage.pctLeft': '{pct}% left',
@@ -133,6 +133,7 @@ export const en = {
   'usage.unavailable': 'the balance cannot pay for requests',
   'usage.deepseek.title': 'DeepSeek API key',
   'usage.deepseek.add': 'Add a DeepSeek API key…',
+  'usage.deepseek.manage': 'Set the DeepSeek API Key in Settings…',
   'usage.deepseek.about':
     'Saved in a file only that machine’s user can read; it is never shown again. A key in DEEPSEEK_API_KEY or in Claude Code’s settings for DeepSeek is used first.',
   'usage.deepseek.machine': 'Machine',
@@ -146,6 +147,8 @@ export const en = {
   'usage.deepseek.failed': 'Could not save the key: {error}',
   'usage.deepseek.statusSaved': 'Key saved',
   'usage.deepseek.statusNotSet': 'Not set',
+  'usage.deepseek.typeKey': 'Enter the key first.',
+  'usage.deepseek.noKey': 'No key is saved on this machine.',
   'usage.cost.today': 'Today',
   'usage.cost.days': '{n} days',
   'usage.cost.loading': 'Reading the logs…',
@@ -249,6 +252,8 @@ export const en = {
   'usage.prices.addModel': 'Add a price for {model}',
   'usage.prices.remove': 'Remove the price of {model}',
   'usage.prices.thisRow': 'this row',
+  'usage.prices.row': 'Row {row}',
+  'usage.prices.full': 'At most {max} prices.',
   'usage.prices.unpriced': 'Without a price:',
   'usage.prices.hint':
     'US dollars per million tokens, one price for any prompt length. A model’s name covers every model whose name starts with it (gpt-5 covers gpt-5-codex); the longest matching name wins, and yours replaces a built-in price of the same name.',

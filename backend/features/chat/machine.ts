@@ -23,15 +23,16 @@ import { connect, type Socket } from 'node:net';
 import { posix } from 'node:path';
 import { Fail } from '#shared/lib/fail.ts';
 import { Reader, write } from '#shared/lib/streamio.ts';
+import { sleep } from '#shared/lib/wait.ts';
 import { CHAT_HOST_NAME, VERSION, olderVersion } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
 import { ChunkReader, writeLine } from '#shared/proto/agentproto/index.ts';
 import { defineMachine, type ActionStream } from '#machine/feature.ts';
 import { selfCommand } from '#machine/self.ts';
-import type { NpmTarball } from './claudesdk.ts';
+import { CLAUDE_SDK, type NpmTarball } from './claudesdk.ts';
 import { GROUPS_DIR, sweepGroups, type SweepTiming } from './machine/groups.ts';
-import { SdkStore } from './machine/sdkstore.ts';
+import { normalizeSdkPin, readActiveSdkPin, sameSdkPin, sdkPinKey, SdkStore, writeActiveSdkPin } from './machine/sdkstore.ts';
 import { NOT_RUNNING, chatProtocol } from './protocol.ts';
 
 /** The codes of an open that made no connection. */
@@ -114,18 +115,6 @@ interface HostConn {
   hello: Buffer;
   info: chat.HostInfo;
 }
-
-const sleep = (ms: number, signal: AbortSignal) =>
-  new Promise<void>((r) => {
-    if (signal.aborted) return r();
-    const t = setTimeout(done, ms);
-    function done() {
-      clearTimeout(t);
-      signal.removeEventListener('abort', done);
-      r();
-    }
-    signal.addEventListener('abort', done, { once: true });
-  });
 
 /** Connects to the chat host on sock and reads its first line. */
 function dial(path: string, t: ChatMachineTiming): Promise<HostConn> {
@@ -256,7 +245,22 @@ export function chatMachine(o: ChatMachineOptions = {}) {
     const path = posix.join(env.run, chat.SOCKET_NAME);
     // Anthropic's Agent SDK in the instance's data directory, which this
     // build's chat host loads for Claude Code's chats.
-    const sdk = new SdkStore({ base: env.base, logger: env.logger, pin: o.sdkPin, downloadMs: o.sdkDownloadMs });
+    const defaultPin = o.sdkPin ?? CLAUDE_SDK;
+    const sdk = new SdkStore({ base: env.base, logger: env.logger, pin: defaultPin, downloadMs: o.sdkDownloadMs });
+    const sdkStores = new Map<string, SdkStore>();
+    const storeForPin = (rawPin: unknown): SdkStore => {
+      if (rawPin === undefined) return sdk;
+      const pin = normalizeSdkPin(rawPin);
+      if (!pin) throw new Fail('bad_request', 400, 'invalid Claude SDK pin');
+      if (sameSdkPin(pin, defaultPin)) return sdk;
+      const key = sdkPinKey(pin);
+      let s = sdkStores.get(key);
+      if (!s) {
+        s = new SdkStore({ base: env.base, logger: env.logger, pin, downloadMs: o.sdkDownloadMs });
+        sdkStores.set(key, s);
+      }
+      return s;
+    };
     // Held while a host is started or replaced: the streams the hub opens
     // at the same time find the host the first of them started, instead
     // of each asking the terminal core for one. One start at a time.
@@ -446,26 +450,34 @@ export function chatMachine(o: ChatMachineOptions = {}) {
         // Whether the Agent SDK is installed; with url, the machine's own
         // download of it, checked as an upload is (fetched when it was).
         sdk: async (p, ctx) => {
-          if (await sdk.installed()) return { installed: true };
-          if (!p.url) return { installed: false };
+          const store = storeForPin(p.pin);
+          if (await store.installed()) {
+            if (p.pin !== undefined) await writeActiveSdkPin(env.base, store.pin, defaultPin);
+            return { installed: true, version: store.pin.version };
+          }
+          if (!p.url) return { installed: false, version: store.pin.version };
           try {
-            return (await sdk.fetch(p.url, { env: ctx.environ(), signal: ctx.signal }))
-              ? { installed: true, fetched: true }
-              : { installed: true };
+            const fetched = await store.fetch(p.url, { env: ctx.environ(), signal: ctx.signal });
+            if (p.pin !== undefined) await writeActiveSdkPin(env.base, store.pin, defaultPin);
+            return fetched
+              ? { installed: true, fetched: true, version: store.pin.version }
+              : { installed: true, version: store.pin.version };
           } catch (e) {
             if (e instanceof Fail) throw e;
-            return { installed: false, error: (e as Error).message };
+            return { installed: false, version: store.pin.version, error: (e as Error).message };
           }
         },
         // The tarball in chunks after the reply, installed, then a second
         // line. An upload that failed before its end is read on and dropped,
         // so that the hub, which reads that line after its last chunk, gets
         // it.
-        sdkUpload: async (_p, _ctx, s) => {
+        sdkUpload: async (p, _ctx, s) => {
+          const store = storeForPin(p.pin);
           await s.reply();
           let out: { ok: boolean; error?: string } = { ok: true };
           try {
-            await sdk.receive(new ChunkReader(s.reader));
+            await store.receive(new ChunkReader(s.reader));
+            if (p.pin !== undefined) await writeActiveSdkPin(env.base, store.pin, defaultPin);
           } catch (e) {
             out = { ok: false, error: (e as Error).message };
             s.reader.release().resume();
@@ -478,7 +490,8 @@ export function chatMachine(o: ChatMachineOptions = {}) {
       // are provably its own (machine/groups.ts), also when no host starts
       // again.
       housekeep: async (now) => {
-        await sdk.prune(now);
+        const active = await readActiveSdkPin(env.base);
+        await sdk.prune(now, active?.version ?? '');
         await sweepGroups({ dir: posix.join(env.run, GROUPS_DIR), logger: env.logger, timing: o.groupsTiming });
       },
     };

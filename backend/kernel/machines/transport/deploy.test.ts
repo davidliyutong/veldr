@@ -43,7 +43,7 @@ import { dirsFor } from '#shared/host/hostdirs.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { ChunkWriter, Op, readLine, type Reply } from '#shared/proto/agentproto/index.ts';
 import { closeStream } from '#shared/proto/yamux.ts';
-import { extendedDescribe } from '#shared/testdata/extended.ts';
+import { extended, extendedDescribe } from '#shared/testdata/extended.ts';
 import { archiveMember, archiveName, bareName, buildVersion, type MachineBuild } from './builds.ts';
 import { deployCode } from './errors.ts';
 import { dialNode } from './local.ts';
@@ -66,7 +66,7 @@ import {
 
 const supported = process.platform === 'linux' || process.platform === 'darwin';
 const key = `${process.platform}-${process.arch === 'x64' ? 'amd64' : process.arch}`;
-const work = supported ? realpathSync(mkdtempSync('/tmp/hdp-')) : '';
+let work = '';
 const instance = 'dev';
 const saved = { HOME: process.env.HOME, PATH: process.env.PATH, BUN_OPTIONS: process.env.BUN_OPTIONS };
 const PROXY_ENV = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY'].flatMap((k) => [k, k.toLowerCase()]);
@@ -105,95 +105,6 @@ function archiveOf(bytes: Buffer): Buffer {
   return r.stdout;
 }
 const sumsOf = (o: { exe: string; archive: string }) => `${o.archive}  ${archiveName(key)}\n${o.exe}  ${archiveMember(key)}\n`;
-
-beforeAll(async () => {
-  // The hub's fetch and the machine's curl and wget (ssh's environment is
-  // this process's) reach the loopback servers directly.
-  for (const k of PROXY_ENV) {
-    savedProxyEnv.set(k, process.env[k]);
-    delete process.env[k];
-  }
-  // Only the extended deployment tests need the compiled executable and
-  // the release servers; the probe's test above needs neither.
-  if (!supported || !process.env.EXTENDED_TESTS) return;
-  exePath = join(work, bareName(key));
-  const p = Bun.spawnSync(
-    [process.execPath, join(import.meta.dir, '..', '..', '..', 'scripts', 'build.ts'), '--out', exePath, '--version', 'test-deploy'],
-    { stdout: 'pipe', stderr: 'pipe' },
-  );
-  if (p.exitCode !== 0) throw new Error(`build: ${p.stderr.toString()}`);
-  exe = readFileSync(exePath);
-  archive = archiveOf(exe);
-  goodSums = sumsOf({ exe: sha256(exe), archive: sha256(archive) });
-  reset();
-  release = createServer((req, res) => {
-    const host = /^(curl|wget)/i.test(req.headers['user-agent'] ?? '');
-    const name = (req.url ?? '').replace(/^\/v1\//, '');
-    const body: Body =
-      name === SUMS
-        ? host
-          ? serve.hostSums
-          : serve.hubSums
-        : name === archiveName(key)
-          ? host
-            ? serve.hostArchive
-            : serve.hubArchive
-          : 404;
-    if (body === 404) return void res.writeHead(404).end();
-    if (body === 'flood') {
-      res.writeHead(200);
-      const chunk = Buffer.alloc(1 << 16);
-      const pump = () => {
-        while (!res.destroyed && res.write(chunk));
-      };
-      res.on('drain', pump);
-      return pump();
-    }
-    if (body === 'trickle') {
-      res.writeHead(200, { 'content-length': archive.length });
-      const t = setInterval(() => res.write(Buffer.from([0x1f])), 500);
-      return void res.on('close', () => clearInterval(t));
-    }
-    res.writeHead(200, { 'content-length': Buffer.byteLength(body) }).end(body);
-  });
-  await new Promise<void>((r) => release!.listen(0, '127.0.0.1', r));
-  releaseURL = `http://127.0.0.1:${(release.address() as { port: number }).port}/v1`;
-  tlsRelease = createHttpsServer(
-    {
-      cert: readFileSync(join(import.meta.dir, 'testdata', 'test-release.pem')),
-      key: readFileSync(join(import.meta.dir, 'testdata', 'test-release-key.pem')),
-    },
-    (req, res) => (req.url === `/v1/${SUMS}` ? res.writeHead(200).end(goodSums) : res.writeHead(404).end()),
-  );
-  await new Promise<void>((r) => tlsRelease!.listen(0, '127.0.0.1', r));
-  tlsPort = (tlsRelease.address() as { port: number }).port;
-}, 120_000);
-
-afterAll(async () => {
-  release?.close();
-  tlsRelease?.close();
-  // Each home's nodes end through their own command, at once.
-  await Promise.all(
-    homes.flatMap((h) =>
-      (existsSync(join(h, AGENT_DIR)) ? readdirSync(join(h, AGENT_DIR)) : []).map(
-        (v) =>
-          new Promise((r) =>
-            spawn(join(h, AGENT_DIR, v, HUB_BIN), ['node', 'stop', '--instance', instance], {
-              env: { PATH: '/usr/bin:/bin', HOME: h },
-              stdio: 'ignore',
-            })
-              .on('exit', r)
-              .on('error', r),
-          ),
-      ),
-    ),
-  );
-  Object.assign(process.env, { HOME: saved.HOME, PATH: saved.PATH });
-  if (saved.BUN_OPTIONS === undefined) delete process.env.BUN_OPTIONS;
-  else process.env.BUN_OPTIONS = saved.BUN_OPTIONS;
-  for (const [k, v] of savedProxyEnv) v === undefined ? delete process.env[k] : (process.env[k] = v);
-  if (work) rmSync(work, { recursive: true, force: true });
-}, 60_000);
 
 /** The tools a machine has besides curl and wget, linked into a directory
  * of their own with extra (name: path), for a PATH without the others. */
@@ -239,6 +150,12 @@ function tools(extra: Record<string, string> = {}): string {
 /** The machine's wget, when this host has one. */
 const WGET = ['/opt/homebrew/bin/wget', '/usr/local/bin/wget', '/usr/bin/wget', '/bin/wget'].find((p) => existsSync(p));
 
+/** The stand-in's ssh -W: where it forwards (TUNNEL holds a port, or
+ * "refuse"), each request written down beside it. */
+let FORWARD = '';
+let TUNNEL = '';
+const tunnelled = () => (existsSync(`${TUNNEL}.log`) ? readFileSync(`${TUNNEL}.log`, 'utf8').trim().split('\n') : []);
+
 /** A home of its own, with an ssh that runs the remote command there with
  * PATH path (default: this one's). */
 function machine(path = saved.PATH ?? '/usr/bin:/bin'): string {
@@ -259,26 +176,6 @@ function machine(path = saved.PATH ?? '/usr/bin:/bin'): string {
   process.env.HOME = home;
   return home;
 }
-
-/** The stand-in's ssh -W: where it forwards (TUNNEL holds a port, or
- * "refuse"), each request written down beside it. */
-const FORWARD = work ? join(work, 'forward.js') : '';
-const TUNNEL = work ? join(work, 'tunnel') : '';
-if (supported) {
-  writeFileSync(
-    FORWARD,
-    `const net = require('net'), fs = require('fs');
-const [ctl, to] = process.argv.slice(2);
-fs.appendFileSync(ctl + '.log', to + '\\n');
-const how = fs.existsSync(ctl) ? fs.readFileSync(ctl, 'utf8').trim() : 'refuse';
-if (how === 'refuse') { process.stderr.write('channel 0: open failed: administratively prohibited: open failed\\nstdio forwarding failed\\n'); process.exit(255); }
-const s = net.connect(Number(how), '127.0.0.1');
-process.stdin.pipe(s); s.pipe(process.stdout);
-s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
-`,
-  );
-}
-const tunnelled = () => (existsSync(`${TUNNEL}.log`) ? readFileSync(`${TUNNEL}.log`, 'utf8').trim().split('\n') : []);
 
 /** The test authority, and the release over TLS with the certificate of
  * releases.test it signed (testdata/, tests only). */
@@ -370,10 +267,11 @@ test('the probe reports the C library, its C++ runtime and SSE4.2; a machine Bun
   expect(
     parseProbe('@os=Linux\n@arch=aarch64\n@home=/h\n@gnulibc=glibc 2.41\n@ldd=ldd (Debian GLIBC 2.41) 2.41\n@muslloader=yes\n').libc,
   ).toBe('glibc');
-  if (supported) {
-    const here = parseProbe(spawnSync('/bin/sh', ['-c', PROBE_SCRIPT], { encoding: 'utf8' }).stdout);
-    expect(here.os).toBe(process.platform);
-  }
+});
+
+test('parseBuilds ignores unsafe or non-build lines', () => {
+  // A name that would be a command's, not a build's, is none.
+  expect(parseBuilds('@build=$(touch x)\n@build=..\n@build=v1.2-x\nmotd\n')).toEqual(['v1.2-x']);
 });
 
 test('an upload reports the bytes ssh has read, ending with all of them', async () => {
@@ -385,27 +283,136 @@ test('an upload reports the bytes ssh has read, ending with all of them', async 
   expect(sent).toEqual([30_000, 60_000, 90_000, 100_000]);
 });
 
-test.skipIf(!supported)("a machine's builds, newest first, by their directories; nothing else is one", () => {
-  const home = mkdtempSync(join(work, 'b'));
-  const agents = join(home, AGENT_DIR);
-  const at = (name: string, mtime: number, exe = true) => {
-    mkdirSync(join(agents, name), { recursive: true });
-    if (exe) writeFileSync(join(agents, name, HUB_BIN), '', { mode: 0o700 });
-    utimesSync(join(agents, name), mtime, mtime);
-  };
-  at('aaaaaaaaaaaaaaaa', 1000);
-  at('bbbbbbbbbbbbbbbb', 3000);
-  at('cccccccccccccccc', 2000);
-  at('dddddddddddddddd', 4000, false);
-  const r = spawnSync('/bin/sh', ['-c', BUILDS_SCRIPT], { env: { HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
-  expect(r.status).toBe(0);
-  expect(parseBuilds(r.stdout)).toEqual(['bbbbbbbbbbbbbbbb', 'cccccccccccccccc', 'aaaaaaaaaaaaaaaa']);
-  // A name that would be a command's, not a build's, is none.
-  expect(parseBuilds('@build=$(touch x)\n@build=..\n@build=v1.2-x\nmotd\n')).toEqual(['v1.2-x']);
-  expect(spawnSync('/bin/sh', ['-c', BUILDS_SCRIPT], { env: { HOME: join(home, 'none'), PATH: '/usr/bin:/bin' } }).status).toBe(0);
+extended('PROBE_SCRIPT runs on this host and reports its OS', () => {
+  if (!supported) return;
+  const here = parseProbe(spawnSync('/bin/sh', ['-c', PROBE_SCRIPT], { encoding: 'utf8' }).stdout);
+  expect(here.os).toBe(process.platform);
+});
+
+extended("a machine's builds, newest first, by their directories; nothing else is one", () => {
+  if (!supported) return;
+  const home = realpathSync(mkdtempSync('/tmp/hdp-builds-'));
+  try {
+    const agents = join(home, AGENT_DIR);
+    const at = (name: string, mtime: number, exe = true) => {
+      mkdirSync(join(agents, name), { recursive: true });
+      if (exe) writeFileSync(join(agents, name, HUB_BIN), '', { mode: 0o700 });
+      utimesSync(join(agents, name), mtime, mtime);
+    };
+    at('aaaaaaaaaaaaaaaa', 1000);
+    at('bbbbbbbbbbbbbbbb', 3000);
+    at('cccccccccccccccc', 2000);
+    at('dddddddddddddddd', 4000, false);
+    const r = spawnSync('/bin/sh', ['-c', BUILDS_SCRIPT], { env: { HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
+    expect(r.status).toBe(0);
+    expect(parseBuilds(r.stdout)).toEqual(['bbbbbbbbbbbbbbbb', 'cccccccccccccccc', 'aaaaaaaaaaaaaaaa']);
+    expect(spawnSync('/bin/sh', ['-c', BUILDS_SCRIPT], { env: { HOME: join(home, 'none'), PATH: '/usr/bin:/bin' } }).status).toBe(0);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 extendedDescribe.skipIf(!supported)('the machine build over ssh', () => {
+  beforeAll(async () => {
+    work = realpathSync(mkdtempSync('/tmp/hdp-'));
+    FORWARD = join(work, 'forward.js');
+    TUNNEL = join(work, 'tunnel');
+    writeFileSync(
+      FORWARD,
+      `const net = require('net'), fs = require('fs');
+const [ctl, to] = process.argv.slice(2);
+fs.appendFileSync(ctl + '.log', to + '\\n');
+const how = fs.existsSync(ctl) ? fs.readFileSync(ctl, 'utf8').trim() : 'refuse';
+if (how === 'refuse') { process.stderr.write('channel 0: open failed: administratively prohibited: open failed\\nstdio forwarding failed\\n'); process.exit(255); }
+const s = net.connect(Number(how), '127.0.0.1');
+process.stdin.pipe(s); s.pipe(process.stdout);
+s.on('close', () => process.exit(0)); s.on('error', () => process.exit(1));
+`,
+    );
+    // The hub's fetch and the machine's curl and wget (ssh's environment is
+    // this process's) reach the loopback servers directly.
+    for (const k of PROXY_ENV) {
+      savedProxyEnv.set(k, process.env[k]);
+      delete process.env[k];
+    }
+    exePath = join(work, bareName(key));
+    const p = Bun.spawnSync(
+      [process.execPath, join(import.meta.dir, '..', '..', '..', 'scripts', 'build.ts'), '--out', exePath, '--version', 'test-deploy'],
+      { stdout: 'pipe', stderr: 'pipe' },
+    );
+    if (p.exitCode !== 0) throw new Error(`build: ${p.stderr.toString()}`);
+    exe = readFileSync(exePath);
+    archive = archiveOf(exe);
+    goodSums = sumsOf({ exe: sha256(exe), archive: sha256(archive) });
+    reset();
+    release = createServer((req, res) => {
+      const host = /^(curl|wget)/i.test(req.headers['user-agent'] ?? '');
+      const name = (req.url ?? '').replace(/^\/v1\//, '');
+      const body: Body =
+        name === SUMS
+          ? host
+            ? serve.hostSums
+            : serve.hubSums
+          : name === archiveName(key)
+            ? host
+              ? serve.hostArchive
+              : serve.hubArchive
+            : 404;
+      if (body === 404) return void res.writeHead(404).end();
+      if (body === 'flood') {
+        res.writeHead(200);
+        const chunk = Buffer.alloc(1 << 16);
+        const pump = () => {
+          while (!res.destroyed && res.write(chunk));
+        };
+        res.on('drain', pump);
+        return pump();
+      }
+      if (body === 'trickle') {
+        res.writeHead(200, { 'content-length': archive.length });
+        const t = setInterval(() => res.write(Buffer.from([0x1f])), 500);
+        return void res.on('close', () => clearInterval(t));
+      }
+      res.writeHead(200, { 'content-length': Buffer.byteLength(body) }).end(body);
+    });
+    await new Promise<void>((r) => release!.listen(0, '127.0.0.1', r));
+    releaseURL = `http://127.0.0.1:${(release.address() as { port: number }).port}/v1`;
+    tlsRelease = createHttpsServer(
+      {
+        cert: readFileSync(join(import.meta.dir, 'testdata', 'test-release.pem')),
+        key: readFileSync(join(import.meta.dir, 'testdata', 'test-release-key.pem')),
+      },
+      (req, res) => (req.url === `/v1/${SUMS}` ? res.writeHead(200).end(goodSums) : res.writeHead(404).end()),
+    );
+    await new Promise<void>((r) => tlsRelease!.listen(0, '127.0.0.1', r));
+    tlsPort = (tlsRelease.address() as { port: number }).port;
+  }, 120_000);
+
+  afterAll(async () => {
+    release?.close();
+    tlsRelease?.close();
+    // Each home's nodes end through their own command, at once.
+    await Promise.all(
+      homes.flatMap((h) =>
+        (existsSync(join(h, AGENT_DIR)) ? readdirSync(join(h, AGENT_DIR)) : []).map(
+          (v) =>
+            new Promise((r) =>
+              spawn(join(h, AGENT_DIR, v, HUB_BIN), ['node', 'stop', '--instance', instance], {
+                env: { PATH: '/usr/bin:/bin', HOME: h },
+                stdio: 'ignore',
+              })
+                .on('exit', r)
+                .on('error', r),
+            ),
+        ),
+      ),
+    );
+    Object.assign(process.env, { HOME: saved.HOME, PATH: saved.PATH });
+    if (saved.BUN_OPTIONS === undefined) delete process.env.BUN_OPTIONS;
+    else process.env.BUN_OPTIONS = saved.BUN_OPTIONS;
+    for (const [k, v] of savedProxyEnv) v === undefined ? delete process.env[k] : (process.env[k] = v);
+    if (work) rmSync(work, { recursive: true, force: true });
+  }, 60_000);
   test('a machine with an older build is reached through it at once; this build is installed behind it, and the next dial reaches it', async () => {
     reset();
     const home = machine();

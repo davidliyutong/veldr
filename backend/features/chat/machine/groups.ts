@@ -41,6 +41,7 @@ import { randomBytes } from 'node:crypto';
 import * as fsp from 'node:fs/promises';
 import { posix } from 'node:path';
 import type { Logger } from '#shared/lib/log.ts';
+import { sleep } from '#shared/lib/wait.ts';
 import { folders } from '#machine/sys/dirnames.ts';
 import { darwin, linux } from '#machine/sys/libc.ts';
 import { pgidOf, processGroup, startToken } from '#machine/sys/proc.ts';
@@ -101,8 +102,6 @@ export interface SweepTiming {
 }
 
 export const SWEEP_TIMING: SweepTiming = { termMs: 5000, pollMs: 100 };
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** Whether process group pgid has a process (a zombie too). */
 function groupThere(pgid: number): boolean {

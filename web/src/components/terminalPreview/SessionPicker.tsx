@@ -6,11 +6,21 @@
 // each with its title or first prompt, directory, last write and short id;
 // a row chooses its session, None of These says none is it, and the
 // machine keeps the choice for the agent's process (sessionChoice.ts).
+//
+// Its rows are buttons out of the Tab order (tabIndex -1), as the curtain's
+// other controls, so typing goes on to the terminal; the kit's List was
+// rejected for it, since it is one Tab stop with selection keys, and a
+// choice here is one press. A row or None of These that cannot act now
+// (a choice under way, a page that only views) says why in its tooltip;
+// a title or a line cut short is whole in its tooltip.
 import { AlertTriangle, ListChecks } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { relativeTime } from '../../conversation/format';
 import { locale, t, type MessageKey } from '../../i18n';
 import { Badge } from '../../ui/Badge';
+import { disabledTriggerProps, type DisabledReason } from '../../ui/disabled';
+import { Tooltip } from '../../ui/Tooltip';
+import { Truncate } from '../../ui/Truncate';
 import { ApiError, codeText, errorText } from '../../lib/api';
 import {
   chooseSession as chooseOnMachine,
@@ -101,6 +111,7 @@ export function SessionPicker({
   };
 
   const now = Date.now();
+  const why: DisabledReason | undefined = viewOnly ? 'viewOnly' : busy ? 'running' : undefined;
   return (
     <div
       className="tp-picker"
@@ -134,23 +145,25 @@ export function SessionPicker({
             ].filter(Boolean);
             return (
               <li key={c.id}>
-                <button
-                  type="button"
-                  className="tp-picker-row"
-                  data-session={c.id}
-                  aria-current={c.id === current ? 'true' : undefined}
-                  disabled={busy || viewOnly}
-                  tabIndex={-1}
-                  onClick={() => pick(c.id)}
-                >
-                  <span className="tp-picker-title ellipsis">{c.title || t('agents.session.untitled', { id: shortSessionId(c.id) })}</span>
-                  <span className="tp-picker-meta ellipsis">{meta.join(' · ')}</span>
-                  {c.id === current && (
-                    <Badge tone="accent" className="tp-picker-badge">
-                      {t('agents.session.current')}
-                    </Badge>
-                  )}
-                </button>
+                <Tooltip disabledReason={why}>
+                  <button
+                    type="button"
+                    className="tp-picker-row"
+                    data-session={c.id}
+                    aria-current={c.id === current ? 'true' : undefined}
+                    tabIndex={-1}
+                    onClick={() => pick(c.id)}
+                    {...disabledTriggerProps(why)}
+                  >
+                    <Truncate className="tp-picker-title" text={c.title || t('agents.session.untitled', { id: shortSessionId(c.id) })} />
+                    <Truncate className="tp-picker-meta" text={meta.join(' · ')} />
+                    {c.id === current && (
+                      <Badge tone="accent" className="tp-picker-badge">
+                        {t('agents.session.current')}
+                      </Badge>
+                    )}
+                  </button>
+                </Tooltip>
               </li>
             );
           })}
@@ -163,16 +176,18 @@ export function SessionPicker({
       )}
       {viewOnly && <div className="tp-picker-status">{t('agents.session.viewOnly')}</div>}
       <div className="tp-picker-actions">
-        <button
-          type="button"
-          className="tp-action-btn"
-          data-choice="none"
-          disabled={busy || viewOnly}
-          tabIndex={-1}
-          onClick={() => pick('')}
-        >
-          {t('agents.session.none')}
-        </button>
+        <Tooltip disabledReason={why}>
+          <button
+            type="button"
+            className="tp-action-btn"
+            data-choice="none"
+            tabIndex={-1}
+            onClick={() => pick('')}
+            {...disabledTriggerProps(why)}
+          >
+            {t('agents.session.none')}
+          </button>
+        </Tooltip>
         {onCancel && (
           <button type="button" className="tp-action-btn" tabIndex={-1} onClick={onCancel}>
             {t('agents.session.cancel')}

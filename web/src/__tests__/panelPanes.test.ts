@@ -19,7 +19,9 @@ import { FakeHub, settle } from './fakeTerms';
 import { definePlugins, describeView, PANEL_VIEW } from '../plugins/registry';
 import { PluginPane } from '../components/PluginPane';
 import { droppedPanel, moveToSidebar, openPanelInPane, panelOfView, showPanel } from '../panelPanes';
-import { paneMenu } from '../menus';
+import { openPaneMenu, paneMenu } from '../menus';
+import { PaneHeader } from '../components/PaneHeader';
+import { closeMenu, isItem, useMenu } from '../contextMenu';
 import { noteFocus, resetHistory } from '../paneHistory';
 import { recentDirectory } from '../plugins/files/FilesPanel';
 import type { PanelDef, PluginDef } from '../plugins/api';
@@ -96,7 +98,7 @@ describe('a panel as a pane', () => {
     await act(async () =>
       root.render(createElement(PluginPane, { m: 'a', pane: 'view:p1', view: { ...view, panel: 'gone' }, focused: false })),
     );
-    expect(host.textContent).toBe(t('plugins.panelUnknown'));
+    expect(host.querySelector('.plugin-pane-off')?.textContent).toBe(t('plugins.panelUnknown'));
     act(() => root.unmount());
     host.remove();
   });
@@ -152,6 +154,50 @@ describe('a panel as a pane', () => {
     useStore.getState().setPanel(undefined);
     showPanel('files');
     expect(useStore.getState().panel).toBe('files');
+  });
+
+  it('draws one header row: the panel’s and the pane’s actions, the pane’s menu opening under its “⋯”', async () => {
+    await openPanelInPane(panel);
+    const key = tab().focused;
+    const view = (L.findLeaf(layout(), key) as L.PluginLeaf).view;
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root: Root = createRoot(host);
+    try {
+      await act(async () =>
+        root.render(
+          createElement(
+            'div',
+            { className: 'pane' },
+            createElement(PaneHeader, { m: 'a', pane: key, leaf: { view }, ws: 'w1', focused: true, zoomed: false }),
+            createElement(PluginPane, { m: 'a', pane: key, view, focused: true }),
+          ),
+        ),
+      );
+      const header = host.querySelector<HTMLElement>('.pane-header')!;
+      const labels = [...header.querySelectorAll<HTMLButtonElement>('button')]
+        .filter((b) => !b.closest('.ui-action-measure'))
+        .map((b) => b.getAttribute('aria-label'));
+      // The pane's splits and Maximize are items of the panel's own row,
+      // before its fixed group; no toolbar of the pane's beside it.
+      expect(labels).toEqual(
+        expect.arrayContaining([t('command.pane.splitRight'), t('command.pane.splitDown'), t('command.pane.zoom'), t('ui.panel.moveBack')]),
+      );
+      expect(labels.indexOf(t('command.pane.splitRight'))).toBeLessThan(labels.indexOf(t('ui.panel.moveBack')));
+      expect(header.querySelectorAll('.ui-action-bar')).toHaveLength(1);
+      expect(header.querySelector('.pane-actions')).toBeNull();
+      expect(host.querySelector('.panel-pane-head')).toBeNull();
+      // pane.actions (the menu key on the header) opens its menu under the "⋯".
+      const more = header.querySelector('[data-action-more]')!;
+      vi.spyOn(more, 'getBoundingClientRect').mockReturnValue(new DOMRect(50, 0, 24, 24));
+      act(() => openPaneMenu('a', key));
+      expect(useMenu.getState().menu?.trigger).toBe(more);
+      expect(useMenu.getState().menu?.entries.filter(isItem)[0].label).toBe(t('plugins.moveToSidebar'));
+      act(() => closeMenu(false));
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
   });
 
   it('follows the terminal focused last while a pane without a directory has the focus', async () => {

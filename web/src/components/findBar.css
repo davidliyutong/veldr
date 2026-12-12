@@ -1,26 +1,8 @@
-/* Reusable PaneFindBar extensions & preview text-match highlights. */
-
-.find-bar.inline {
-  position: static;
-  top: auto;
-  right: auto;
-  max-width: 100%;
-  box-shadow: none;
-}
+/* The preview's find: its bar below the preview's toolbar, and the text
+   matches it marks (domFind.ts). The bar itself is the kit's (ui.css). */
 
 .find-bar.preview-find-bar {
   top: calc(var(--h-toolbar) + 6px);
-}
-
-.find-field .icon.find-opt {
-  min-width: calc(var(--ctl-sm) - 2px);
-  height: calc(var(--ctl-sm) - 2px);
-  border-radius: var(--radius-sm);
-}
-
-.find-field .icon.find-opt.on {
-  color: var(--accent);
-  background: var(--accent-soft);
 }
 
 .preview-find-mark {

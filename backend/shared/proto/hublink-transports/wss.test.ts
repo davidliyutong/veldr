@@ -137,12 +137,13 @@ describe('WSS direct endpoint server & client', () => {
         name: 'WssTransportError',
         code: 'tls_pin_mismatch',
       });
-      // Give the server a moment to prove no upgrade ever arrived.
-      await new Promise((r) => setTimeout(r, 30));
+      // Give the event loop a turn before closing; no upgrade ever arrived.
+      await new Promise((r) => setTimeout(r, 0));
       expect(serverUpgradeCount).toBe(0);
     } finally {
       await server.close();
     }
+    expect(serverUpgradeCount).toBe(0);
   });
 
   test('rejects expired self-signed cert even when SPKI pin matches', async () => {
@@ -226,6 +227,8 @@ describe('WSS direct endpoint server & client', () => {
   });
 
   test('enforces path, maxConnections, binary-only frames, and backpressure drain', async () => {
+    let closedCount = 0;
+    const bothClosed = Promise.withResolvers<void>();
     const server = new WssEndpointServer({
       enabled: true,
       path: '/hublink',
@@ -233,6 +236,9 @@ describe('WSS direct endpoint server & client', () => {
       tls: { mode: 'self-signed' },
       onConnection: (t) => {
         t.lanes.control.onMessage(() => {});
+        t.onClose(() => {
+          if (++closedCount === 2) bothClosed.resolve();
+        });
       },
     });
     const { url, port, spkiPin } = await server.start();
@@ -290,7 +296,7 @@ describe('WSS direct endpoint server & client', () => {
 
       c1.close();
       c2.close();
-      await new Promise((r) => setTimeout(r, 30));
+      await bothClosed.promise;
       expect(server.activeConnectionCount).toBe(0);
 
       // Text frames are rejected by the server with protocol error 1003.

@@ -55,6 +55,8 @@ export interface OverlayState {
   result?: string;
   provider?: string;
   model?: string;
+  /** The task's backup wrote the result. */
+  fallback?: boolean;
   error?: string;
   /** The failure's code (a model to choose opens the task's settings). */
   errorCode?: string;
@@ -86,6 +88,8 @@ interface AiStore {
     anchor?: OverlayAnchor;
   }): void;
   setTranslateLanguage(lang: string): void;
+  /** Asks again for the result shown (a new answer of the same request). */
+  regenerateOverlay(): void;
   cancelOverlay(): void;
   closeOverlay(): void;
 }
@@ -133,7 +137,17 @@ function runOverlay(next: OverlayState): void {
       if (seq !== overlaySeq || ac.signal.aborted) return;
       useAi.setState((s) =>
         s.overlay
-          ? { overlay: { ...s.overlay, loading: false, result: res.text, provider: res.provider, model: res.model, error: undefined } }
+          ? {
+              overlay: {
+                ...s.overlay,
+                loading: false,
+                result: res.text,
+                provider: res.provider,
+                model: res.model,
+                fallback: !!res.fallbackFrom,
+                error: undefined,
+              },
+            }
           : s,
       );
     },
@@ -259,6 +273,11 @@ export const useAi = create<AiStore>((set, get) => ({
     const cur = get().overlay;
     if (!cur || cur.task !== 'translate') return;
     runOverlay({ ...cur, targetLanguage: lang });
+  },
+
+  regenerateOverlay() {
+    const cur = get().overlay;
+    if (cur) runOverlay(cur);
   },
 
   cancelOverlay() {

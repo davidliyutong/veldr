@@ -46,7 +46,7 @@ export async function findXvfb(root: string, path?: string): Promise<string> {
  * privileges (Debian and derivatives). */
 export async function canInstallXvfb(path?: string): Promise<boolean> {
   if (!linux) return false;
-  return (await lookPath('apt-get', path)) !== '' && (await lookPath('dpkg-deb', path)) !== '';
+  return (await lookPath('apt-get', path)) !== null && (await lookPath('dpkg-deb', path)) !== null;
 }
 
 /** Fetches the distribution's xvfb package with apt-get download

@@ -1,12 +1,13 @@
-// Single-provider tab of the AI usage panel: merged summary, account cards, diagnostics, spend, and DeepSeek key form.
-import { confirmDialog } from '../../../dialog';
-import { useEffect, useMemo, useState } from 'react';
-import { useShallow } from 'zustand/react/shallow';
+// Single-provider tab of the AI usage panel: merged summary, account cards,
+// diagnostics and spend; DeepSeek's key is set in the plugin's page of
+// Settings (DeepseekKey.tsx), which its tab links to.
+import { useMemo, useState } from 'react';
 import { useStore } from '../../../state/store';
 import { useSettings } from '../../../settings';
 import { t } from '../../../i18n';
-import { codeText } from '../../../lib/api';
-import { accountCollapseKey, getDeepseekKeyStatus, loadCollapsedAccounts, saveCollapsedAccounts, setDeepseekKey, useUsage } from '../state';
+import { accountCollapseKey, loadCollapsedAccounts, saveCollapsedAccounts, useUsage } from '../state';
+import { openDeepseekKey } from '../DeepseekKey';
+import { Tooltip } from '../../../ui';
 import {
   costOf,
   cycleWindowLabel,
@@ -23,12 +24,11 @@ import {
   type MergedUsageAccount,
   type UsageAccount,
 } from '../model';
-import { providerColor } from '../logos';
-import { Bar, KindBreakdown, MetricSwitch, ModelBreakdown, Stat, clampShown, levelPct, mergedTooltip, tokensOf } from './shared';
+import { providerColor } from '../../../components/AgentIcon';
+import { Bar, KindBreakdown, ModelBreakdown, SpendHead, Stat, clampShown, levelPct, mergedTooltip, tokensOf } from './shared';
 import { AccountCard } from './AccountCard';
 import { ProviderDiagnostics } from './ProviderDiagnostics';
 import { DailyBars } from './UsageChart';
-import { Select, StatusBadge } from '../../../ui';
 
 export function ProviderView({
   provider,
@@ -84,7 +84,11 @@ export function ProviderView({
       })}
       {diagnostics.length > 0 && <ProviderDiagnostics items={diagnostics} labelOf={labelOf} />}
       <ProviderSpend provider={provider} />
-      {provider === 'deepseek' && !viewOnly && <DeepseekKey />}
+      {provider === 'deepseek' && !viewOnly && (
+        <button type="button" className="link usage-add-key" onClick={() => openDeepseekKey()}>
+          {t('usage.deepseek.manage')}
+        </button>
+      )}
     </div>
   );
 }
@@ -103,17 +107,19 @@ function MergedSummaryBar({ account: a }: { account: MergedUsageAccount }) {
   const detailText = [cycleText, valText].filter(Boolean).join(' · ');
   const label = t('usage.allAccounts', { n: a.accountCount });
   return (
-    <div className={`usage-summary-bar level-${lvl}`} data-merged-summary={a.provider} title={mergedTooltip(a)}>
-      <div className="usage-summary-head">
-        <span className="usage-summary-label ellipsis">{label}</span>
-        {detailText && <span className="usage-summary-val muted ellipsis">{detailText}</span>}
-        <span className="spacer" />
-        {shown !== undefined && (
-          <b className="usage-pct">{t(remaining ? 'usage.merged.pctLeft' : 'usage.merged.pctUsed', { pct: Math.round(shown) })}</b>
-        )}
+    <Tooltip content={mergedTooltip(a)}>
+      <div className={`usage-summary-bar level-${lvl}`} data-merged-summary={a.provider}>
+        <div className="usage-summary-head">
+          <span className="usage-summary-label ellipsis">{label}</span>
+          {detailText && <span className="usage-summary-val muted ellipsis">{detailText}</span>}
+          <span className="spacer" />
+          {shown !== undefined && (
+            <b className="usage-pct">{t(remaining ? 'usage.merged.pctLeft' : 'usage.merged.pctUsed', { pct: Math.round(shown) })}</b>
+          )}
+        </div>
+        {usedPct !== undefined && <Bar w={{ kind: 'session', usedPct }} remaining={remaining} label={label} />}
       </div>
-      {usedPct !== undefined && <Bar w={{ kind: 'session', usedPct }} remaining={remaining} label={label} />}
-    </div>
+    </Tooltip>
   );
 }
 
@@ -131,11 +137,7 @@ function ProviderSpend({ provider }: { provider: string }) {
   const eq = equivalents(kinds.total, 30, cost.weekHours, cost.monthHours);
   return (
     <section className="usage-card usage-spend">
-      <div className="usage-card-line">
-        <span className="usage-heading">{t(isTokens ? 'usage.tokens.title' : 'usage.spend.title', { days: 30 })}</span>
-        <span className="spacer" />
-        <MetricSwitch />
-      </div>
+      <SpendHead title={t(isTokens ? 'usage.tokens.title' : 'usage.spend.title', { days: 30 })} />
       {isTokens ? (
         <>
           <div className="usage-stats">
@@ -163,96 +165,6 @@ function ProviderSpend({ provider }: { provider: string }) {
       </div>
       <ModelBreakdown rows={rows} days={30} isTokens={isTokens} />
       <p className="usage-footnote muted">{t('usage.cost.about')}</p>
-    </section>
-  );
-}
-
-/** The DeepSeek key file of a machine (written there, never shown). */
-function DeepseekKey() {
-  // Strings only: useShallow compares the items, and new objects would differ every time.
-  const ids = useStore(useShallow((s) => s.order.filter((id) => s.machines[id]?.status === 'ready')));
-  const names = useStore(useShallow((s) => ids.map((id) => s.machines[id]?.label ?? id)));
-  const machines = ids.map((id, i) => ({ id, label: names[i] }));
-  const [m, setM] = useState('');
-  const [key, setKey] = useState('');
-  const [msg, setMsg] = useState<string>();
-  const [saved, setSaved] = useState<boolean>();
-  const target = m || machines[0]?.id || '';
-  useEffect(() => {
-    if (!target) {
-      setSaved(undefined);
-      return;
-    }
-    const ac = new AbortController();
-    let live = true;
-    setSaved(undefined);
-    void getDeepseekKeyStatus(target, ac.signal).then((s) => {
-      if (live) setSaved(s);
-    });
-    return () => {
-      live = false;
-      ac.abort();
-    };
-  }, [target]);
-  if (!machines.length) return null;
-  const save = async (value: string) => {
-    setMsg(undefined);
-    const err = await setDeepseekKey(target, value);
-    setMsg(err ? t('usage.deepseek.failed', { error: codeText(err) }) : value ? t('usage.deepseek.saved') : t('usage.deepseek.removed'));
-    if (!err) {
-      setKey('');
-      setSaved(Boolean(value));
-    }
-  };
-  return (
-    <section className="usage-card" data-deepseek="">
-      <div className="usage-card-line">
-        <span className="usage-heading">{t('usage.deepseek.title')}</span>
-        {saved !== undefined && (
-          <StatusBadge status={saved ? 'ready' : 'off'} data-deepseek-status={saved ? 'saved' : 'none'}>
-            {t(saved ? 'usage.deepseek.statusSaved' : 'usage.deepseek.statusNotSet')}
-          </StatusBadge>
-        )}
-      </div>
-      <p className="usage-footnote muted">{t('usage.deepseek.about')}</p>
-      <div className="usage-deepseek-form">
-        <Select
-          items={machines.map((x) => ({ value: x.id, label: x.label }))}
-          value={target}
-          onChange={setM}
-          aria-label={t('usage.deepseek.machine')}
-        />
-        <input
-          className="input"
-          type="password"
-          autoComplete="off"
-          value={key}
-          placeholder={t('usage.deepseek.placeholder')}
-          aria-label={t('usage.deepseek.placeholder')}
-          onChange={(e) => setKey(e.target.value)}
-        />
-        <button className="primary" disabled={!key.trim()} onClick={() => void save(key.trim())}>
-          {t('usage.deepseek.save')}
-        </button>
-        <button
-          data-deepseek-remove=""
-          disabled={saved === false}
-          onClick={async () => {
-            // The key file goes from the machine: asked first, naming it.
-            const machine = machines.find((x) => x.id === target)?.label ?? target;
-            const ok = await confirmDialog({
-              title: t('usage.deepseek.removeTitle'),
-              message: t('usage.deepseek.removeConfirm', { machine }),
-              confirm: t('usage.deepseek.remove'),
-              danger: true,
-            });
-            if (ok) void save('');
-          }}
-        >
-          {t('usage.deepseek.remove')}
-        </button>
-      </div>
-      {msg && <p className="usage-footnote">{msg}</p>}
     </section>
   );
 }

@@ -49,6 +49,13 @@ export interface CollabTakeover {
   kept?: boolean;
 }
 
+/** An agent's last action on a browser view (CollabStoreState.drives). */
+export interface CollabDrive {
+  sessionId: string;
+  /** When this page heard of it (Date.now()). */
+  at: number;
+}
+
 /** One tool call of an agent (the hub's ActivityEntry). */
 export interface CollabActivity {
   id: string;
@@ -60,6 +67,8 @@ export interface CollabActivity {
   agent?: string;
   terminal?: string;
   path?: string;
+  /** The browser view it was about (`<machine>|<pane id>`). */
+  view?: string;
   ok: boolean;
   error?: string;
   /** A message's delivery: what became of it so far (queued, taken by a
@@ -307,6 +316,10 @@ interface CollabStoreState {
   activity: CollabActivity[];
   /** Views the user took over, by view id (those not given back). */
   takeovers: Record<string, CollabTakeover>;
+  /** The browser views agents drove while this page listened, by view id:
+   * the session of the last action done on it, and when this page heard of
+   * it (its own clock, so a hub's skew cannot keep a pane's notice up). */
+  drives: Record<string, CollabDrive>;
   /** Whether the hub makes a version of the managed config as its files
    * are saved (GET /config autoVersion); a page makes it otherwise. */
   configAutoVersion: boolean;
@@ -334,6 +347,7 @@ export const useCollab = create<CollabStoreState>(() => ({
   openings: {},
   activity: [],
   takeovers: {},
+  drives: {},
   configAutoVersion: false,
   configConfirmAsked: 0,
 }));
@@ -631,6 +645,16 @@ export async function giveBackView(viewId: string): Promise<void> {
   dropTakeover(viewId);
 }
 
+/** Takes a view over from the agents driving it, from its pane: its
+ * operation stops and agents act on it no more until it is given back. The
+ * pane says so, so the notification card of a takeover is not shown (kept). */
+export async function takeOverView(viewId: string): Promise<void> {
+  await req(`/browser/${encodeURIComponent(viewId)}/takeover`, jsonInit('POST'));
+  useCollab.setState((s) => ({
+    takeovers: { ...s.takeovers, [viewId]: { ...(s.takeovers[viewId] ?? { viewId, at: Date.now(), reason: 'explicit' }), kept: true } },
+  }));
+}
+
 /** Keeps the view taken over: its card goes, and the panel still offers to
  * give it back. */
 export function keepView(viewId: string): void {
@@ -854,7 +878,13 @@ export function collabMessage(_m: string, raw: unknown): void {
     }
     case 'activity': {
       const e = data.entry as CollabActivity | undefined;
-      if (e && typeof e.id === 'string') useCollab.setState((s) => ({ activity: [...s.activity, e].slice(-MAX_ACTIVITY) }));
+      if (e && typeof e.id === 'string') {
+        const drove = e.tool === 'browser_act' && e.ok && typeof e.view === 'string' && e.view ? e.view : undefined;
+        useCollab.setState((s) => ({
+          activity: [...s.activity, e].slice(-MAX_ACTIVITY),
+          ...(drove ? { drives: { ...s.drives, [drove]: { sessionId: e.sessionId, at: Date.now() } } } : {}),
+        }));
+      }
       break;
     }
     case 'browser_takeover': {
@@ -864,12 +894,22 @@ export function collabMessage(_m: string, raw: unknown): void {
       else {
         const v: CollabTakeover = { viewId, at: typeof data.at === 'number' ? data.at : Date.now() };
         if (typeof data.reason === 'string') v.reason = data.reason;
-        useCollab.setState((s) => ({ takeovers: { ...s.takeovers, [viewId]: v } }));
+        // A takeover kept here (taken from the pane) stays kept.
+        useCollab.setState((s) => ({ takeovers: { ...s.takeovers, [viewId]: s.takeovers[viewId]?.kept ? { ...v, kept: true } : v } }));
       }
       break;
     }
     case 'browser_view_closed': {
-      if (typeof data.viewId === 'string') dropTakeover(data.viewId);
+      if (typeof data.viewId === 'string') {
+        const viewId = data.viewId;
+        dropTakeover(viewId);
+        useCollab.setState((s) => {
+          if (!s.drives[viewId]) return s;
+          const drives = { ...s.drives };
+          delete drives[viewId];
+          return { drives };
+        });
+      }
       break;
     }
     case 'session_ended': {

@@ -15,7 +15,6 @@ export const en = {
   'conversation.menu.copyPlainText': 'Copy Message (Plain Text)',
   'conversation.menu.copyCode': 'Copy Code',
   'conversation.menu.openFile': 'Open File',
-  'conversation.menu.openInCode': 'Open in VS Code',
   'conversation.menu.copyPath': 'Copy Path',
   'conversation.menu.copyRelativePath': 'Copy Relative Path',
   'conversation.menu.openLink': 'Open Link',

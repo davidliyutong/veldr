@@ -10,11 +10,13 @@ import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import { Machines } from '#kernel/machines/manager.ts';
 import { Registry } from '#kernel/machines/registry.ts';
+import { waitFor } from '#kernel/testing.ts';
 import { SLUG } from '#shared/lib/brand.ts';
 import { discard } from '#shared/lib/log.ts';
 import { collabFeature } from './hub.ts';
 import { COLLAB_TOOLS, handleMcpJsonRpc } from './mcp.ts';
 import { buildCollabTerminalBridge } from '#hosts/common/collab-bridge.ts';
+import { createTerminalControl } from '#features/terminals/control.ts';
 import { CHAT_HOST_NAME, HIDDEN_LABEL, hiddenValue } from '#shared/proto/agentproto/index.ts';
 import {
   DESKTOP_PRINCIPAL,
@@ -242,6 +244,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     const sentKeys: Array<{ terminalId: string; data: string }> = [];
     const closedTerms: string[] = [];
     let screenText = 'booting...';
+    let onReadScreen: (() => void) | undefined;
     let spawnedCounter = 0;
 
     const terminals: TerminalBridge = {
@@ -253,6 +256,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
       },
       async readScreen(nodeId, terminalId, opts) {
         readCalls.push({ nodeId, terminalId, lines: opts.lines });
+        onReadScreen?.();
         return { text: screenText };
       },
       async sendText(_nodeId, terminalId, text) {
@@ -270,7 +274,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
       },
     };
 
-    const { service, req, mcp } = makeTestHub({ terminals });
+    const { service, req, mcp } = makeTestHub({ terminals, pollIntervalMs: 1 });
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     service.registerSession({
       principal: DESKTOP_PRINCIPAL,
@@ -315,12 +319,15 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     expect(sentKeys).toEqual([{ terminalId: 't_user', data: '\r\x03' }]);
 
     // wait_for reads screen with lines: 0 until matched
-    setTimeout(() => {
-      screenText = 'READY_OK';
-    }, 30);
+    let waitReads = 0;
+    onReadScreen = () => {
+      if (++waitReads >= 2) screenText = 'READY_OK';
+    };
     const waited = await mcp('s1', 'wait_for', { terminalId: 't_user', pattern: 'READY_OK', timeoutSec: 2 });
+    onReadScreen = undefined;
     expect(waited.isError).toBe(false);
     expect(waited.body.matched).toBe(true);
+    expect(waitReads).toBeGreaterThanOrEqual(2);
     expect(readCalls.every((c) => c.lines === 0)).toBe(true);
 
     // run_in_pane creates an agent-owned terminal bound to target workspace, which can be closed without approval
@@ -336,7 +343,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
 
     // Closing user terminal requires user confirmation -> approve it via HTTP route!
     const closeUserPromise = mcp('s1', 'close_terminal', { terminalId: 't_user' });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor('close_terminal approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
     const pendingApprovals = service.approvals.list({ pendingOnly: true });
     expect(pendingApprovals).toHaveLength(1);
     expect(pendingApprovals[0]).toMatchObject({
@@ -356,7 +363,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
 
     // Operating protected terminal requires confirmation -> deny it!
     const protPromise = mcp('s1', 'send_text', { terminalId: 't_prot', text: 'rm -rf' });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor('protected_terminal approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
     const protAppr = service.approvals.list({ pendingOnly: true })[0]!;
     expect(protAppr.reason).toBe('protected_terminal');
     await req(`/api/p/collab/approvals/${protAppr.id}`, {
@@ -434,7 +441,10 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     // 4. Start an in-flight wait_for
     const waitCall = mcp('s1', 'wait_for', { terminalId: 't1', pattern: 'NEVER', timeoutSec: 60 });
 
-    await new Promise((r) => setTimeout(r, 25));
+    await waitFor(
+      'pending approval and question',
+      () => service.approvals.list({ pendingOnly: true }).length === 1 && service.questions.list({ pendingOnly: true }).length === 1,
+    );
     expect(service.approvals.list({ pendingOnly: true })).toHaveLength(1);
     expect(service.questions.list({ pendingOnly: true })).toHaveLength(1);
 
@@ -489,8 +499,10 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     reg('agent_a', 'standard');
     reg('agent_b', 'full_access');
     reg('agent_c', 'standard');
+    const waitersFor = (sessionId: string) =>
+      (service as unknown as { waiters: { bySession: Map<string, Set<unknown>> } }).waiters.bySession.get(sessionId)?.size ?? 0;
     const decide = async (decision: 'approve' | 'deny') => {
-      await new Promise((r) => setTimeout(r, 20));
+      await waitFor('privilege_escalation approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
       const pending = service.approvals.list({ pendingOnly: true });
       expect(pending).toHaveLength(1);
       expect(pending[0]).toMatchObject({ agentSessionId: 'agent_a', action: 'message_agent', reason: 'privilege_escalation' });
@@ -525,7 +537,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     // agent_a waits for the reply after the fact; agent_b's reply (to a
     // message of agent_a's) needs no approval and ends that wait.
     const waiting = mcp('agent_a', 'check_messages', { replyTo: origId, waitSec: 5 });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitFor('reply waiter registered', () => waitersFor('agent_a') === 1);
     const rep = await mcp('agent_b', 'reply', { messageId: origId, body: 'Looks good!' });
     expect(rep.body.delivery).toBe('delivered_to_waiter');
     const waited = await waiting;
@@ -536,7 +548,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
 
     // A synchronous message returns its reply.
     const sync = mcp('agent_a', 'message_agent', { toSessionId: 'agent_c', subject: 'Q', body: 'Which port?', wait: true, timeoutSec: 5 });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitFor('sync message waiter registered', () => waitersFor('agent_a') === 1);
     const q = (await mcp('agent_c', 'check_messages')).body.messages[0];
     expect(q).toMatchObject({ body: 'Which port?', awaitsReply: true });
     await mcp('agent_c', 'reply', { messageId: q.id, body: '8443' });
@@ -548,7 +560,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
 
     // A priority message ends a wait: the waiting agent has it at once.
     const interrupted = mcp('agent_a', 'message_agent', { toSessionId: 'agent_c', body: 'Long job', wait: true, timeoutSec: 5 });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitFor('interruptible waiter registered', () => waitersFor('agent_a') === 1);
     const urgent = await mcp('agent_b', 'message_agent', { toSessionId: 'agent_a', body: 'Stop: main is broken', priority: 'urgent' });
     expect(urgent.body.delivery).toBe('delivered_to_waiter');
     expect((await interrupted).body).toMatchObject({ replied: false, interruptedBy: { body: 'Stop: main is broken', priority: 'urgent' } });
@@ -565,11 +577,11 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     // Withdrawing a queued message immediately wakes a sender waiting for its reply,
     // and check_messages(replyTo, waitSec) returns withdrawn immediately both mid-wait and after.
     const waitedSend = mcp('agent_a', 'message_agent', { toSessionId: 'agent_c', body: 'Will withdraw', wait: true, timeoutSec: 60 });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitFor('waitedSend waiter registered', () => waitersFor('agent_a') === 1);
     const queuedForWithdraw = (await mcp('agent_a', 'outbox', { status: 'queued' })).body.messages[0];
     expect(queuedForWithdraw.preview).toBe('Will withdraw');
     const waitingCheck = mcp('agent_a', 'check_messages', { replyTo: queuedForWithdraw.id, waitSec: 60 });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitFor('waitingCheck waiter registered', () => waitersFor('agent_a') === 2);
     expect((await mcp('agent_a', 'withdraw_message', { messageId: queuedForWithdraw.id })).body.withdrawn).toBe(true);
     const sendDone = await waitedSend;
     expect(sendDone.body).toMatchObject({ replied: false, withdrawn: true });
@@ -728,7 +740,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     // notify_user & ask_user
     expect((await h2.mcp('s1', 'notify_user', { title: 'Build done', body: 'All tests passed' })).isError).toBe(false);
     const askP = h2.mcp('s1', 'ask_user', { question: 'Choose env', options: ['staging', 'prod'] });
-    await new Promise((r) => setTimeout(r, 15));
+    await waitFor('pending ask_user question', () => h2.service.questions.list({ pendingOnly: true }).length === 1);
     const q = h2.service.questions.list({ pendingOnly: true })[0]!;
     await h2.req(`/api/p/collab/questions/${q.id}`, {
       method: 'POST',
@@ -877,8 +889,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
       localTarget: (addr: string) => addr,
     };
     const bridge = buildCollabTerminalBridge({
-      existing: () => fakeBackend as never,
-      shells: () => undefined,
+      control: createTerminalControl((m) => (m === 'local' ? (fakeBackend as never) : undefined)),
     } as never);
 
     // Each terminal is in the workspace whose tab holds it (the layout), whatever
@@ -944,7 +955,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
       async close() {},
     };
 
-    const { service, req, mcp } = makeTestHub({ terminals });
+    const { service, req, mcp } = makeTestHub({ terminals, pollIntervalMs: 1 });
     service.setWorkspace('local', 'ws1', { mcpEnabled: true });
     service.registerSession({
       principal: DESKTOP_PRINCIPAL,
@@ -972,7 +983,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
 
     // 2. Untracked live protected terminal requires protected_terminal approval even when workspaceId is omitted.
     const protCall = mcp('s1', 'read_terminal', { terminalId: 't_live_prot' });
-    await new Promise((r) => setTimeout(r, 20));
+    await waitFor('untracked protected approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
     const protAppr = service.approvals.list({ pendingOnly: true })[0]!;
     expect(protAppr).toMatchObject({
       agentSessionId: 's1',
@@ -992,7 +1003,7 @@ describe('Agent Collaboration MCP & Hub routes (§9.1–§9.4)', () => {
     // 3. Untracked live cross-workspace terminal requires cross_workspace approval even when workspaceId is omitted OR spoofed!
     for (const args of [{ terminalId: 't_live_other' }, { terminalId: 't_live_other', workspaceId: 'ws1' }]) {
       const crossCall = mcp('s1', 'send_text', { ...args, text: 'echo sneaky' });
-      await new Promise((r) => setTimeout(r, 20));
+      await waitFor('cross_workspace approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
       const crossAppr = service.approvals.list({ pendingOnly: true })[0]!;
       expect(crossAppr).toMatchObject({
         agentSessionId: 's1',
@@ -1213,20 +1224,16 @@ describe('first tasks and wakes through the chats', () => {
     service.setWorkspace('local', 'ws2', { mcpEnabled: true });
     register(service, 'lead');
     const call = mcp('lead', 'handoff', { targetAgentKind: 'codex', workspaceId: 'ws2', summary: 'Finish the migration' });
-    const answered: string[] = [];
-    for (let i = 0; i < 2; i++) {
-      await new Promise((r) => setTimeout(r, 20));
-      const pending = service.approvals.list({ pendingOnly: true })[0];
-      if (!pending) break;
-      answered.push(pending.action);
-      await req(`/api/p/collab/approvals/${pending.id}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ decision: 'approve' }),
-      });
-    }
-    expect(answered).toEqual(['start_agent']);
+    await waitFor('start_agent approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
+    const pending = service.approvals.list({ pendingOnly: true })[0]!;
+    expect(pending.action).toBe('start_agent');
+    await req(`/api/p/collab/approvals/${pending.id}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'approve' }),
+    });
     const res = await call;
+    expect(service.approvals.list().map((a) => a.action)).toEqual(['start_agent']);
     expect(res.isError).toBe(false);
     expect(res.body.firstTask).toEqual({ delivered: true });
   });
@@ -1269,14 +1276,14 @@ describe('first tasks and wakes through the chats', () => {
     await mcp('a', 'message_agent', { toSessionId: 'b', body: 'And another' });
     expect(turns).toHaveLength(1);
     turns[0]!.end();
-    await new Promise((r) => setTimeout(r, 10));
+    await waitFor('second turn started', () => turns.length === 2);
     expect(turns).toHaveLength(2);
     expect(turns[1]!.p.text).toContain('One more');
     expect(turns[1]!.p.text).toContain('And another');
     // A turn that took them and failed leaves them delivered; the activity tells it failed.
     turns[1]!.p.onTaken!();
     turns[1]!.end({ error: { code: 'failed', message: 'the turn failed' } });
-    await new Promise((r) => setTimeout(r, 10));
+    await waitFor('failed wake activity recorded', () => service.activity.list().filter((e) => e.tool === 'wake').length === 2);
     expect(service.store.listQueued('b')).toEqual([]);
     expect(
       service.activity
@@ -1416,7 +1423,7 @@ describe('agents made, shown, ended and watched', () => {
     });
     r.chats.set('chat_user', { state: 'idle' });
     const asked = r.mcp('lead', 'stop_agent', { sessionId: 'chat_user' });
-    await new Promise((res) => setTimeout(res, 20));
+    await waitFor('end_user_agent approval', () => r.service.approvals.list({ pendingOnly: true }).length === 1);
     const [pending] = r.service.approvals.list({ pendingOnly: true });
     expect(pending).toMatchObject({ objectId: 'chat_user', action: 'stop_agent', reason: 'end_user_agent' });
     await r.req(`/api/p/collab/approvals/${pending!.id}`, {
@@ -1457,7 +1464,7 @@ describe('agents made, shown, ended and watched', () => {
       expect(ids).not.toContain('far');
     }
     const asking = r.mcp('lead', 'list_agent', { workspaceId: 'ws2' });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await waitFor('cross_workspace list_agent approval', () => r.service.approvals.list({ pendingOnly: true }).length === 1);
     const asked = r.service.approvals.list({ pendingOnly: true })[0]!;
     expect(asked).toMatchObject({ action: 'list_agent', reason: 'cross_workspace' });
     await r.req(`/api/p/collab/approvals/${asked.id}`, {
@@ -1515,7 +1522,12 @@ describe('agents made, shown, ended and watched', () => {
     expect((await r.mcp('other', 'message_agent', { toSessionId: 'chat_1', body: 'hi' })).body.delivery).toBe('queued');
     r.chats.get('chat_1')!.state = 'idle';
     r.follow()('local', [{ id: 'chat_1', state: 'idle' }], { full: false, stale: false });
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await waitFor(
+      'queued messages delivered on idle',
+      () =>
+        r.service.store.listReceived('chat_1').every((m) => m.status === 'delivered') &&
+        r.service.activity.list().some((e) => e.tool === 'wake'),
+    );
     expect(r.service.store.listReceived('chat_1').map((m) => [m.body, m.status, m.via])).toEqual([
       ['hi', 'delivered', 'turn'],
       ['next task', 'delivered', 'turn'],
@@ -1560,20 +1572,18 @@ describe('agents made, shown, ended and watched', () => {
     // No reply comes while it is stopped: the call does not wait.
     expect(held.body).toMatchObject({ delivery: 'stopped_by_user', status: 'queued' });
     expect(held.body.replied).toBeUndefined();
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await new Promise((resolve) => setTimeout(resolve, 0));
     expect(status('are you there?')).toBe('queued');
     // The user resumed it: the message goes in.
     tell('idle');
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(status('are you there?')).toBe('delivered');
+    await waitFor('message delivered after user resume', () => status('are you there?') === 'delivered');
 
     // An agent stopped it: the next message resumes it.
     expect((await r.mcp('lead', 'stop_agent', { sessionId: 'chat_1' })).isError).toBe(false);
     tell('closed');
     expect(r.service.store.agentStopped('chat_1')).toBe(true);
     expect((await r.mcp('lead', 'message_agent', { toSessionId: 'chat_1', body: 'one more thing' })).body.delivery).toBe('queued');
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(status('one more thing')).toBe('delivered');
+    await waitFor('message delivered after agent stop', () => status('one more thing') === 'delivered');
     // Once it ran again, a close is the user's.
     tell('working');
     expect(r.service.store.agentStopped('chat_1')).toBe(false);
@@ -1582,8 +1592,7 @@ describe('agents made, shown, ended and watched', () => {
     expect(status('later')).toBe('queued');
     // The user takes the stop back: what waits goes, and the next resumes it.
     r.service.resumeSession('chat_1');
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(status('later')).toBe('delivered');
+    await waitFor('message delivered after resumeSession', () => status('later') === 'delivered');
     expect((await r.mcp('lead', 'message_agent', { toSessionId: 'chat_1', body: 'and now' })).body.delivery).toBe('queued');
     // Only a stopped agent's stop is taken back.
     tell('working');

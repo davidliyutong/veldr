@@ -371,7 +371,7 @@ describe('the language of lock-screen notifications', () => {
 async function until(check: () => Promise<boolean>): Promise<void> {
   for (let i = 0; i < 100; i++) {
     if (await check()) return;
-    await new Promise((r) => setTimeout(r, 5));
+    await new Promise<void>((r) => setImmediate(r));
   }
   throw new Error('timed out');
 }

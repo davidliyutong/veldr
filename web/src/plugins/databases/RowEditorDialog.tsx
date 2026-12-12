@@ -1,11 +1,13 @@
 // A row's dialog (added or edited): one field per column, beside its name
-// and type, with NULL as a toggle for the columns that may hold it.
+// and type, with NULL as the kit's switch for the columns that may hold it
+// (on, the field is set aside and the column saved as NULL).
 import { useRef, type FormEvent, type ReactNode } from 'react';
 import { t } from '../../i18n';
 import { Engine, type DbColumn, type DbEngine } from './api';
 import { changedFrom, DbDialog, SaveActions } from './Dialog';
 import { EditorMode, type RowEditorState, type RowField } from './model';
 import { KeyIcon } from './parts';
+import { Switch, Truncate } from '../../ui';
 
 /** A MongoDB document's id, which stays as it is once the document exists. */
 const MONGO_ID = '_id';
@@ -55,9 +57,7 @@ export function RowEditorDialog({
                   {c.primaryKey && <KeyIcon labelled />}
                   <span className="ellipsis">{c.name}</span>
                 </span>
-                <span className="db-row-type ellipsis" title={c.type}>
-                  {c.type}
-                </span>
+                <Truncate text={c.type} className="db-row-type" />
               </label>
               <div className="db-row-input">
                 <input
@@ -71,16 +71,15 @@ export function RowEditorDialog({
                   onChange={(e) => onField(c.name, { text: e.target.value, isNull: false })}
                 />
                 {c.nullable && (
-                  <button
-                    type="button"
-                    className="db-null-toggle"
-                    aria-pressed={field.isNull}
-                    title={t('databases.rows.setNull')}
-                    aria-label={t('databases.rows.setNull')}
-                    onClick={() => onField(c.name, { text: field.text, isNull: !field.isNull })}
-                  >
-                    {t('databases.rows.null')}
-                  </button>
+                  <label className="db-null">
+                    <Switch
+                      checked={field.isNull}
+                      aria-label={t('databases.rows.setNullNamed', { column: c.name })}
+                      disabledReason={fixed(c) ? { text: t('databases.rows.idFixed') } : undefined}
+                      onChange={(isNull) => onField(c.name, { text: field.text, isNull })}
+                    />
+                    <span aria-hidden>{t('databases.rows.null')}</span>
+                  </label>
                 )}
               </div>
             </div>

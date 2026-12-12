@@ -1,32 +1,210 @@
+# GitHub Dependabot configuration (v2 schema).
+# All automated dependency PRs target `dev` so updates pass CI and soak on `dev`
+# before merging into `main`. Routine minor/patch bumps are grouped per package
+# to keep PR volume manageable while leaving major bumps isolated for review.
 version: 2
 updates:
-  - package-ecosystem: npm
-    directory: /backend
-    schedule: { interval: weekly }
+  # GitHub Actions workflows (.github/workflows/*.yml)
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
     groups:
-      backend: { patterns: ['*'] }
-  - package-ecosystem: npm
-    directory: /web
-    schedule: { interval: weekly }
+      github-actions-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Hub and machine agent (backend/package.json + pnpm-lock.yaml).
+  # Production dependency updates also require running `scripts/notices.sh`
+  # to keep THIRD_PARTY_NOTICES.md in sync (enforced by CI).
+  - package-ecosystem: "npm"
+    directory: "/backend"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
     groups:
-      web: { patterns: ['*'] }
-  - package-ecosystem: npm
-    directory: /extensions/veldr-bridge
-    schedule: { interval: weekly }
+      backend-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Web UI renderer (web/package.json + pnpm-lock.yaml)
+  - package-ecosystem: "npm"
+    directory: "/web"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
     groups:
-      extension: { patterns: ['*'] }
-  - package-ecosystem: github-actions
-    directory: /
-    schedule: { interval: weekly }
+      web-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Electron desktop shell (desktop/package.json + pnpm-lock.yaml)
+  - package-ecosystem: "npm"
+    directory: "/desktop"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
     groups:
-      actions: { patterns: ['*'] }
-  - package-ecosystem: npm
-    directory: /desktop
-    schedule: { interval: weekly }
+      desktop-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Mobile PWA (mobile/package.json + pnpm-lock.yaml)
+  - package-ecosystem: "npm"
+    directory: "/mobile"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
     groups:
-      desktop: { patterns: ['*'] }
-  - package-ecosystem: gomod
-    directory: /native
-    schedule: { interval: weekly }
+      mobile-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Cloud Worker (cloud/package.json + pnpm-lock.yaml)
+  - package-ecosystem: "npm"
+    directory: "/cloud"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
     groups:
-      native: { patterns: ['*'] }
+      cloud-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Cloud Portal UI (cloud/web/package.json + pnpm-lock.yaml)
+  - package-ecosystem: "npm"
+    directory: "/cloud/web"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 5
+    groups:
+      cloud-web-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Marketing / CLI installer Cloudflare Worker site (site/package.json + pnpm-lock.yaml)
+  - package-ecosystem: "npm"
+    directory: "/site"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    groups:
+      site-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # End-to-end Playwright suite (e2e/package.json + pnpm-lock.yaml)
+  - package-ecosystem: "npm"
+    directory: "/e2e"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    groups:
+      e2e-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # VS Code bridge extension (extensions/<slug>-bridge).
+  # Uses `directories` glob instead of hardcoding the product slug so the rule
+  # survives `scripts/rename.sh` untouched.
+  - package-ecosystem: "npm"
+    directories:
+      - "/extensions/*"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    groups:
+      extension-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # @vscode/vsce fails VSIX packaging if @types/vscode exceeds engines.vscode (^1.90.0).
+      - dependency-name: "@types/vscode"
+
+  # Go QUIC & WebRTC native helpers (native/go.mod + native/go.sum).
+  # Go module updates require refreshing licenses/native-go/ and THIRD_PARTY_NOTICES.md
+  # (`native/scripts/go-notices.sh && scripts/notices.sh`); keep the `go` directive
+  # aligned with GO_VERSION in native/scripts/toolchains.env.
+  - package-ecosystem: "gomod"
+    directory: "/native"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    groups:
+      native-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # E2E SSH fixture container base image (e2e/sshd/Dockerfile).
+  # e2e/screenshots/Dockerfile builds from the local e2e/sshd image via ARG BASE_IMAGE
+  # and therefore has no upstream image reference to monitor.
+  - package-ecosystem: "docker"
+    directory: "/e2e/sshd"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+    open-pull-requests-limit: 3
+    groups:
+      docker-minor-and-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"

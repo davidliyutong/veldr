@@ -4,9 +4,18 @@ import {
   ADMIN_USER,
   BASE_INFO,
   NORMAL_USER,
+  TEST_NOW,
+  advanceTimers,
+  button,
   click,
+  commands,
+  confirmDialog,
+  dialog,
   installFetchMock,
   mountPortal,
+  openRowCommands,
+  row,
+  runCommand,
   setInputValue,
   submitForm,
   until,
@@ -34,8 +43,9 @@ describe('Admin Users and System Settings', () => {
     restoreFetch = mock.restore;
 
     mounted = await mountPortal('/admin/users');
-    await until(() => mounted!.container.textContent?.includes('Account & Devices') === true);
+    await until(() => mounted!.container.querySelector('h1')?.textContent === 'Profile');
     expect(mounted.container.textContent).not.toContain('Administration');
+    expect(mounted.container.querySelector('[aria-current="page"]')?.textContent).toBe('Profile');
   });
 
   it('manages users: create, toggle role, reset MFA, disable, and delete', async () => {
@@ -59,7 +69,7 @@ describe('Admin Users and System Settings', () => {
           totp_enabled: false,
           has_password: true,
           oidc_linked: false,
-          created_at: Date.now(),
+          created_at: TEST_NOW,
           last_login_at: null,
         };
         users = [...users, created];
@@ -86,59 +96,63 @@ describe('Admin Users and System Settings', () => {
     await until(() => mounted!.container.textContent?.includes('Alice') === true);
     expect(mounted.container.textContent).toContain('Secure your administrator account');
 
-    // Create user modal
-    const createBtn = Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Create user')!;
-    await click(createBtn);
-    await until(() => mounted!.container.querySelector('#create-username') !== null);
-    await setInputValue(mounted.container.querySelector<HTMLInputElement>('#create-username')!, 'bob');
-    await setInputValue(mounted.container.querySelector<HTMLInputElement>('#create-email')!, 'bob@example.test');
-    await setInputValue(mounted.container.querySelector<HTMLInputElement>('#create-password')!, 'bobsecret123');
-    await submitForm(mounted.container.querySelector<HTMLFormElement>('[role="dialog"] form')!);
+    // Create a user in the dialog (two fields to a row in the wide layout)
+    await click(button('Create user', mounted.container)!);
+    await until(() => document.querySelector('#create-username') !== null);
+    expect(dialog()!.querySelector('.portal-form-grid')).not.toBeNull();
+    await setInputValue(document.querySelector<HTMLInputElement>('#create-username')!, 'bob');
+    await setInputValue(document.querySelector<HTMLInputElement>('#create-email')!, 'bob@example.test');
+    await setInputValue(document.querySelector<HTMLInputElement>('#create-password')!, 'bobsecret123');
+    await submitForm(document.querySelector<HTMLFormElement>('form[role="dialog"]')!);
     await until(() => mounted!.container.textContent?.includes('bob@example.test') === true);
+    expect(dialog()).toBeNull();
 
-    // Promote Alice to admin
-    const aliceRow = () =>
-      Array.from(mounted!.container.querySelectorAll('tbody tr')).find((tr) => tr.textContent?.includes('alice@example.test'))!;
-    const makeAdminBtn = Array.from(aliceRow().querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Make admin')!;
-    await click(makeAdminBtn);
-    await until(() => aliceRow().textContent?.includes('Remove admin') === true);
+    // The admin's own row says why it cannot be changed here.
+    await openRowCommands('admin@example.test');
+    expect(commands().map((c) => [c.label, c.disabled])).toEqual([
+      ['Remove admin', true],
+      ['Disable…', true],
+      ['Reset 2FA…', true],
+      ['Delete…', true],
+    ]);
 
-    // Reset Alice's 2FA
-    const resetMfaBtn = Array.from(aliceRow().querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Reset 2FA')!;
-    await click(resetMfaBtn);
-    await until(() => mounted!.container.querySelector('[role="dialog"]') !== null);
-    const confirmReset = Array.from(mounted.container.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')).find(
-      (b) => b.textContent?.trim() === 'Reset 2FA',
-    )!;
-    await click(confirmReset);
-    await until(() => !aliceRow().textContent?.includes('Reset 2FA'));
+    // Promote Alice to admin: it runs at once.
+    await openRowCommands('alice@example.test');
+    await runCommand('Make admin');
+    await until(() => row('alice@example.test')?.textContent?.includes('Admin') === true);
+    expect(mock.calls.find((c) => c.method === 'PATCH')?.body).toEqual({ role: 'admin' });
 
-    // Disable then re-enable Alice
-    const disableBtn = Array.from(aliceRow().querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Disable')!;
-    await click(disableBtn);
-    await until(() => mounted!.container.querySelector('[role="dialog"]') !== null);
-    const confirmDisable = Array.from(mounted.container.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')).find(
-      (b) => b.textContent?.trim() === 'Disable',
-    )!;
-    await click(confirmDisable);
-    await until(() => aliceRow().textContent?.includes('Enable') === true);
-    const enableBtn = Array.from(aliceRow().querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Enable')!;
-    await click(enableBtn);
-    await until(() => aliceRow().textContent?.includes('Disable') === true);
+    // Reset Alice's 2FA: it asks first.
+    await openRowCommands('alice@example.test');
+    await runCommand('Reset 2FA…');
+    await until(() => dialog() !== null);
+    expect(dialog()!.textContent).toContain('Reset 2FA for alice?');
+    await confirmDialog();
+    await until(() => mock.calls.some((c) => c.url === '/api/admin/users/usr_alice/reset-mfa'));
+    await until(() => dialog() === null);
+    await openRowCommands('alice@example.test');
+    expect(commands().find((c) => c.label === 'Reset 2FA…')?.disabled).toBe(true);
 
-    // Search query sends q parameter
+    // Disable then enable Alice
+    await runCommand('Disable…');
+    await until(() => dialog() !== null);
+    await confirmDialog();
+    await until(() => row('alice@example.test')?.textContent?.includes('Disabled') === true);
+    await openRowCommands('alice@example.test');
+    await runCommand('Enable');
+    await until(() => row('alice@example.test')?.textContent?.includes('Active') === true);
+
+    // Search query sends q parameter after debounce
     const searchInput = mounted.container.querySelector<HTMLInputElement>('input[type="search"]')!;
     await setInputValue(searchInput, 'alice');
+    await advanceTimers(250);
     await until(() => mock.calls.some((c) => c.url.includes('/api/admin/users?q=alice')));
 
     // Delete Alice
-    const deleteBtn = Array.from(aliceRow().querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Delete')!;
-    await click(deleteBtn);
-    await until(() => mounted!.container.querySelector('[role="dialog"]') !== null);
-    const confirmDelete = Array.from(mounted.container.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')).find(
-      (b) => b.textContent?.trim() === 'Delete',
-    )!;
-    await click(confirmDelete);
+    await openRowCommands('alice@example.test');
+    await runCommand('Delete…');
+    await until(() => dialog() !== null);
+    await confirmDialog();
     await until(() => !mounted!.container.textContent?.includes('alice@example.test'));
   });
 
@@ -211,21 +225,17 @@ describe('Admin Users and System Settings', () => {
     expect(mounted.container.textContent).toContain('https://cloud.example.test/api/auth/oidc/callback');
 
     // Test OIDC discovery
-    const testBtn = Array.from(mounted.container.querySelectorAll('button')).find((b) => b.textContent?.trim() === 'Test Discovery')!;
-    await click(testBtn);
+    await click(button('Test Discovery', mounted.container)!);
     await until(() => mounted!.container.textContent?.includes('OIDC discovery succeeded') === true);
     expect(mounted.container.textContent).toContain('RS256, ES256');
 
     // Enable OIDC, toggle allow_email_link, clear saved secret, and save
     await click(mounted.container.querySelector<HTMLButtonElement>('#oidc-enabled')!);
     await click(mounted.container.querySelector<HTMLButtonElement>('#oidc-allow-email-link')!);
-    const clearSecretBtn = Array.from(mounted.container.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Clear saved secret',
-    )!;
-    await click(clearSecretBtn);
+    await click(button('Clear saved secret', mounted.container)!);
+    expect(mounted.container.textContent).toContain('Saved secret will be cleared when you save.');
 
-    const oidcForm = mounted.container.querySelectorAll<HTMLFormElement>('form')[1];
-    await submitForm(oidcForm);
+    await submitForm(mounted.container.querySelector<HTMLFormElement>('form[data-form="oidc"]')!);
 
     await until(() => mock.calls.some((c) => c.method === 'PUT' && c.url === '/api/admin/settings'));
     const putCall = mock.calls.find((c) => c.method === 'PUT' && c.url === '/api/admin/settings')!;

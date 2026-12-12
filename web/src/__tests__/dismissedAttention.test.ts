@@ -3,7 +3,7 @@
 // Client-side attention dismissal tombstone ledger (dismissedAttention.ts):
 // fingerprinting across terminal / view / unopened items, automatic expiration
 // on new turns or status transitions, bounded LRU eviction, localStorage
-// persistence & corruption resilience, machine cleanup, and ToastList close
+// persistence & corruption resilience, machine cleanup, and the toasts' close
 // escape hatches.
 
 import { act, createElement } from 'react';
@@ -26,7 +26,7 @@ import {
   type DismissableAttentionItem,
 } from '../dismissedAttention';
 import { APP_SLUG } from '../brand';
-import { ToastList } from '../App';
+import { Notifications } from '../components/Notifications';
 import { useStore } from '../state/store';
 import type { TerminalRecord } from '../term/protocol';
 
@@ -184,7 +184,7 @@ describe('dismissedAttention tombstone ledger', () => {
   });
 });
 
-describe('ToastList explicit close button', () => {
+describe('toasts: an explicit close button', () => {
   let host: HTMLDivElement;
   let root: Root;
 
@@ -199,33 +199,25 @@ describe('ToastList explicit close button', () => {
     host.remove();
   });
 
-  it('renders a working close button on every toast including sticky and bottom-left toasts', async () => {
+  it('renders a working close button on every toast, sticky ones too, in the one notification area', async () => {
     const run = vi.fn();
     useStore.getState().toast('Update ready', { label: 'Reload', run, sticky: true }, undefined, 'info');
-    useStore.getState().toast('Archived', undefined, undefined, 'info', 'bottom-left');
+    useStore.getState().toast('Archived', undefined, undefined, 'undo');
 
-    const render = () =>
-      act(async () => {
-        root.render(createElement(ToastList, { toasts: useStore.getState().toasts }));
-      });
-
-    await render();
-    expect(host.querySelectorAll('.toasts .toast')).toHaveLength(2);
-    const closes = [...host.querySelectorAll<HTMLButtonElement>('.toast-close')];
+    await act(async () => root.render(createElement(Notifications)));
+    expect(document.querySelectorAll('[data-notifications]')).toHaveLength(1);
+    expect(document.querySelectorAll('[data-toasts] [data-toast]')).toHaveLength(2);
+    const closes = [...document.querySelectorAll<HTMLButtonElement>('[data-toast] [data-action="dismiss"]')];
     expect(closes).toHaveLength(2);
 
-    // Dismiss sticky toast directly via its × close button without invoking its action.
+    // Dismiss the sticky toast with its close button, without its action.
     await act(async () => closes[0].click());
-    await render();
     expect(run).not.toHaveBeenCalled();
     expect(useStore.getState().toasts).toHaveLength(1);
     expect(useStore.getState().toasts[0].msg).toBe('Archived');
 
-    // Dismiss bottom-left toast via its × close button.
-    const leftClose = host.querySelector<HTMLButtonElement>('.toasts-left .toast-close')!;
-    expect(leftClose).not.toBeNull();
-    await act(async () => leftClose.click());
-    await render();
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-toast] [data-action="dismiss"]')!.click());
     expect(useStore.getState().toasts).toHaveLength(0);
+    expect(document.querySelector('[data-toast]')).toBeNull();
   });
 });

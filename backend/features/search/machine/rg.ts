@@ -6,8 +6,9 @@
 // group is killed when the search ends: at its time limit, when the hub
 // gives up on it, or once enough matches were read.
 import { spawn } from 'node:child_process';
-import { accessSync, constants, readdirSync, statSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { posix } from 'node:path';
+import { isExecutableSync, lookPathSync } from '#shared/host/path.ts';
 import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
 import { Collector, type Result } from './collector.ts';
@@ -32,25 +33,9 @@ const MAX_STDERR = 64 << 10;
  * holding it). */
 const WAIT_DELAY_MS = 2000;
 
-/** The file at dir/name when it is a regular file one may run. */
-function executable(p: string): boolean {
-  try {
-    if (!statSync(p).isFile()) return false;
-    accessSync(p, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 /** name on PATH, as a shell would find it; "" when it is not there. */
 export function lookPath(name: string, path = process.env.PATH ?? ''): string {
-  for (const dir of path.split(':')) {
-    if (!dir) continue;
-    const p = posix.join(dir, name);
-    if (executable(p)) return p;
-  }
-  return '';
+  return lookPathSync(name, path) ?? '';
 }
 
 /** The machine's platform among the binaries of @vscode/ripgrep-universal
@@ -74,7 +59,7 @@ export function bundledRg(home: string): string {
     found.push(posix.join(modules, 'ripgrep-universal', 'bin', rgPlatform(), 'rg'), posix.join(modules, 'ripgrep', 'bin', 'rg'));
   }
   found.sort().reverse();
-  return found.find(executable) ?? '';
+  return found.find(isExecutableSync) ?? '';
 }
 
 /** ripgrep's arguments for q: JSON output, no configuration file, hidden

@@ -6,6 +6,8 @@ import { useDialog } from '../dialog';
 import { DependenciesPanel } from '../components/settings/DependenciesPanel';
 import { depsEn } from '../i18n/deps.en';
 import { depsZhCN } from '../i18n/deps.zh-CN';
+import { locale, t } from '../i18n';
+import { hoverText } from './hoverText';
 import type { DependencyDoctorReport, DepsStatusResponse } from '../lib/depsApi';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -101,7 +103,7 @@ function makeDoctor(overrides: Partial<DependencyDoctorReport> = {}): Dependency
 
 async function flush(): Promise<void> {
   await act(async () => {
-    await new Promise((r) => setTimeout(r, 10));
+    await new Promise((r) => setTimeout(r, 0));
   });
 }
 
@@ -201,11 +203,11 @@ describe('DependenciesPanel', () => {
     await flush();
 
     expect(host.querySelector('[data-deps-manifest-seq]')?.textContent).toBe('#12');
-    expect(host.querySelector('[data-dep-row="claude-agent-sdk"]')?.textContent).toContain('0.3.330');
-    expect(host.querySelector('[data-dep-row="code-server"]')?.textContent).toContain('4.144.0');
+    expect(host.querySelector('[data-deps-table] [data-sel-id="claude-agent-sdk"]')?.textContent).toContain('0.3.330');
+    expect(host.querySelector('[data-deps-table] [data-sel-id="code-server"]')?.textContent).toContain('4.144.0');
     expect(host.querySelector('[data-deps-fallback-section]')).toBeNull();
-    expect(host.querySelector('[data-doctor-machine="local"]')?.textContent).toContain('This computer');
-    expect(host.querySelector('[data-doctor-machine="local"]')?.textContent).toContain('0.3.330');
+    expect(host.querySelector('[data-deps-doctor-machines] [data-sel-id="local"]')?.textContent).toContain('This computer');
+    expect(host.querySelector('[data-deps-doctor-machines] [data-sel-id="local"]')?.textContent).toContain('0.3.330');
     // Providers by name with their isolation in words, never their ids.
     const providers = host.querySelector('[data-deps-doctor-providers]')?.textContent ?? '';
     expect(providers).toContain('Antigravity');
@@ -213,7 +215,7 @@ describe('DependenciesPanel', () => {
     expect(providers).not.toContain('sub_agy');
     expect(providers).not.toContain('opt_in');
     // The machine's connection in words.
-    expect(host.querySelector('[data-doctor-machine="local"] [data-doctor-connection]')?.textContent).toBe('Online');
+    expect(host.querySelector('[data-deps-doctor-machines] [data-sel-id="local"] [data-doctor-connection]')?.textContent).toBe('Online');
   });
 
   it('says times as how long ago, the exact time in a tooltip, never raw', async () => {
@@ -239,11 +241,12 @@ describe('DependenciesPanel', () => {
       const checked = host.querySelector('[data-deps-last-checked] time') as HTMLTimeElement;
       expect(checked.textContent).toBe('3 hours ago');
       expect(checked.dateTime).toBe('2026-12-05T00:00:00Z');
-      expect(checked.title).not.toBe('');
-      const pinned = host.querySelector('[data-dep-row="code-server"] [data-dep-pinned]')?.textContent ?? '';
+      const pinned = host.querySelector('[data-deps-table] [data-sel-id="code-server"] [data-dep-pinned]')?.textContent ?? '';
       expect(pinned).toBe('Pinned by admin 2 hours ago · hotfix');
       expect(host.textContent).not.toContain('2026-12-05T');
       expect(host.textContent).not.toContain('T00:00:00');
+      // The exact time is the tooltip's.
+      expect(hoverText(checked)).toBe(new Date('2026-12-05T00:00:00Z').toLocaleString(locale));
     } finally {
       vi.useRealTimers();
     }
@@ -295,18 +298,21 @@ describe('DependenciesPanel', () => {
     await act(async () => root.render(createElement(DependenciesPanel)));
     await flush();
 
-    expect(host.querySelector('[data-dep-row="claude-agent-sdk"] [data-dep-status]')?.textContent).toBe('Update available');
-    expect(host.querySelector('[data-dep-row="code-server"] [data-dep-status]')?.textContent).toBe('Unknown state');
-    expect(host.querySelector('[data-dep-row="code-server"]')?.textContent).not.toContain('quarantined');
+    expect(host.querySelector('[data-deps-table] [data-sel-id="claude-agent-sdk"] [data-dep-status]')?.textContent).toBe(
+      'Update available',
+    );
+    expect(host.querySelector('[data-deps-table] [data-sel-id="code-server"] [data-dep-status]')?.textContent).toBe('Unknown state');
+    expect(host.querySelector('[data-deps-table] [data-sel-id="code-server"]')?.textContent).not.toContain('quarantined');
 
-    const m1 = host.querySelector('[data-doctor-machine="m1"]')!;
+    const m1 = host.querySelector('[data-deps-doctor-machines] [data-sel-id="m1"]')!;
     expect(m1.querySelector('[data-doctor-connection]')?.textContent).toBe('Sign-in required');
     const sdkError = m1.querySelector('[data-doctor-sdk-error]') as HTMLElement;
     expect(sdkError.textContent).toBe('The agent’s SDK could not be installed on the machine.');
-    expect(sdkError.title).toContain('sdk_unavailable');
+    expect(sdkError.dataset.code).toBe('sdk_unavailable');
+    expect(hoverText(sdkError)).toContain('sdk_unavailable');
     expect(m1.querySelector('[data-doctor-clis]')?.textContent).toBe('Claude Code (missing), Codex 0.172.0');
 
-    const m2 = host.querySelector('[data-doctor-machine="m2"]')!;
+    const m2 = host.querySelector('[data-deps-doctor-machines] [data-sel-id="m2"]')!;
     expect(m2.querySelector('[data-doctor-connection]')?.textContent).toBe('Unknown');
     expect(m2.querySelector('[data-doctor-sdk-error]')?.textContent).toBe('The SDK could not be prepared on this machine.');
     expect(m2.textContent).not.toContain('weird_new_code');
@@ -318,8 +324,8 @@ describe('DependenciesPanel', () => {
     await flush();
 
     // 1. Check for updates
-    const checkBtn = host.querySelector('[data-deps-check-btn]') as HTMLButtonElement;
-    expect(checkBtn.disabled).toBe(false);
+    const checkBtn = host.querySelector('[data-deps-channel-summary] [data-action="check"]') as HTMLButtonElement;
+    expect(checkBtn.getAttribute('aria-disabled')).toBeNull();
     await act(async () => checkBtn.click());
     await flush();
     expect(calls.some((c) => c.method === 'POST' && c.url === '/api/p/deps/check')).toBe(true);
@@ -354,11 +360,18 @@ describe('DependenciesPanel', () => {
     expect(putCall?.body).toMatchObject({ id: 'code-server', version: '4.155.0' });
     // Saved: the dialog closes and the row shows the override.
     expect(document.querySelector('[role="dialog"]')).toBeNull();
-    expect(host.querySelector('[data-dep-row="code-server"] [data-dep-status="overridden"]')?.textContent).toBe('Overridden');
+    expect(host.querySelector('[data-deps-table] [data-sel-id="code-server"] [data-dep-status="overridden"]')?.textContent).toBe(
+      'Overridden',
+    );
 
-    // 3. Rollback override
+    // 3. Rollback override: the row's actions are inline icon buttons, named
+    // in their tooltips.
     const rollbackBtn = host.querySelector('[data-dep-rollback-btn="code-server"]') as HTMLButtonElement;
     expect(rollbackBtn).not.toBeNull();
+    expect(rollbackBtn.classList.contains('ui-icon-button')).toBe(true);
+    expect(rollbackBtn.getAttribute('data-size')).toBe('sm');
+    expect(rollbackBtn.getAttribute('aria-label')).toBe(depsEn['deps.override.rollback']);
+    expect(host.querySelector('[data-dep-override-btn="code-server"]')!.getAttribute('aria-label')).toBe(depsEn['deps.override.button']);
     await act(async () => rollbackBtn.click());
     // It asks first, naming who pinned it.
     const ask = useDialog.getState().current;
@@ -411,8 +424,14 @@ describe('DependenciesPanel', () => {
 
     expect(host.querySelector('[data-deps-admin-note]')).not.toBeNull();
     expect(host.querySelector('[data-deps-airgap-note]')).not.toBeNull();
-    expect((host.querySelector('[data-deps-check-btn]') as HTMLButtonElement).disabled).toBe(true);
-    expect((host.querySelector('[data-dep-override-btn="code-server"]') as HTMLButtonElement).disabled).toBe(true);
+    // Unavailable, saying why (view only), in place of disabled.
+    const check = host.querySelector('[data-deps-channel-summary] [data-action="check"]') as HTMLButtonElement;
+    expect(check.getAttribute('aria-disabled')).toBe('true');
+    expect(hoverText(check)).toContain(t('ui.disabled.viewOnly'));
+    const override = host.querySelector('[data-dep-override-btn="code-server"]') as HTMLButtonElement;
+    expect(override.getAttribute('aria-disabled')).toBe('true');
+    await act(async () => override.click());
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
   });
 
   it('keeps depsEn and depsZhCN translations in exact key parity and uses zero hardcoded colors in rendered styles', async () => {

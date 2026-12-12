@@ -60,8 +60,6 @@
   line-height: 1.4;
 }
 .conv-queued-meta {
-  display: flex;
-  flex-wrap: wrap;
   gap: 4px;
 }
 .conv-queued-chip {
@@ -113,8 +111,6 @@
 
 /* ---- Attached workspace file chips (#5) ---- */
 .conv-file-chips {
-  display: flex;
-  flex-wrap: wrap;
   gap: 5px;
   padding: 8px 10px 0;
 }
@@ -140,37 +136,6 @@
   min-width: 0;
   font-family: var(--mono);
 }
-.conv-file-chip-remove {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 16px;
-  height: 16px;
-  min-height: 0;
-  padding: 0;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--fg-mute);
-}
-@media (hover: hover) {
-  .conv-file-chip-remove:hover {
-    background: var(--bg-3);
-    color: var(--fg);
-  }
-}
-.conv-file-chip-remove > .lucide {
-  width: 11px;
-  height: 11px;
-}
-
-/* ---- @ autocomplete icon & dir styling (#5) ---- */
-.conv-menu-item > .file-icon {
-  flex: none;
-  align-self: center;
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-}
 
 /* ---- Markdown preview pane (#7) ---- */
 .conv-composer-preview {
@@ -184,10 +149,6 @@
 .conv-composer-preview-empty {
   color: var(--fg-mute);
   font-style: italic;
-}
-.conv-preview-toggle[aria-pressed='true'] {
-  background: var(--bg-3);
-  color: var(--fg);
 }
 
 /* ---- Valid slash-command highlight backdrop ----
@@ -214,77 +175,6 @@
   box-shadow: inset 0 -1.5px 0 color-mix(in srgb, var(--accent) 80%, transparent);
 }
 
-/* ---- Left `+` button & menu inside input bar ---- */
-.conv-plus-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
-  width: 28px;
-  height: 28px;
-  min-height: 0;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: var(--radius);
-  background: transparent;
-  color: var(--fg-dim);
-  cursor: pointer;
-}
-.conv-plus-btn[aria-expanded='true'] {
-  background: var(--bg-2);
-  color: var(--fg);
-}
-@media (hover: hover) {
-  .conv-plus-btn:hover:not(:disabled) {
-    background: var(--bg-2);
-    color: var(--fg);
-  }
-}
-.conv-plus-btn:disabled {
-  cursor: default;
-  opacity: 0.5;
-}
-.conv-plus-btn > .lucide {
-  width: 16px;
-  height: 16px;
-}
-.conv-plus-menu {
-  padding: 5px;
-  border-radius: var(--radius-lg);
-}
-.conv-plus-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  min-height: 30px;
-  padding: 5px 9px;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--fg);
-  font-size: var(--fs-md);
-  text-align: left;
-  cursor: pointer;
-}
-@media (hover: hover) {
-  .conv-plus-item:hover {
-    background: var(--bg-3);
-  }
-}
-.conv-plus-item > .lucide {
-  flex: none;
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-  color: var(--fg-dim);
-}
-.conv-plus-shortcut {
-  margin-left: auto;
-  color: var(--fg-mute);
-  font-size: var(--fs-xs);
-  font-family: var(--mono);
-}
-
 /* ---- Bottom meta bar below composer box (Claude Code layout) ---- */
 .conv-meta-bar {
   display: flex;
@@ -305,13 +195,19 @@
   gap: 6px;
   min-width: 0;
 }
+/* One line however narrow (docs/features/37-agent-chats.md): the folder
+   and the branch give way first (from no width of their own), then the
+   options, whose names are cut. */
 .conv-meta-left {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   gap: 12px;
   overflow: hidden;
 }
 .conv-meta-right {
-  flex: none;
+  flex: 0 1 auto;
+}
+.conv-meta-right > * {
+  min-width: 0;
 }
 .conv-meta-item {
   display: inline-flex;
@@ -349,60 +245,15 @@ button.conv-meta-item {
   font-size: var(--fs-xs);
 }
 
-/* ---- Combined Model + Effort trigger & flyout submenu ---- */
+/* ---- The model and its effort, side by side ---- */
 .conv-model-effort {
-  gap: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
 }
-.conv-me-model {
+.conv-model-effort > .conv-select:first-child {
   color: var(--fg);
-  font-weight: 500;
-}
-.conv-me-effort {
-  flex: none;
-  color: var(--fg-mute);
-  font-weight: 400;
-}
-.conv-menu-section-head {
-  padding: 5px 8px 4px;
-  color: var(--fg-mute);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  user-select: none;
-}
-.conv-menu-sep {
-  height: 1px;
-  margin: 4px 4px;
-  background: var(--line);
-}
-.conv-me-effort-row {
-  justify-content: space-between;
-  width: 100%;
-  border: none;
-  background: transparent;
-  font: inherit;
-  text-align: left;
-}
-.conv-me-effort-val {
-  margin-left: auto;
-  color: var(--fg-mute);
-  font-size: var(--fs-sm);
-}
-.conv-select-option.active .conv-me-effort-val,
-.conv-select-option.active .conv-me-effort-arrow {
-  color: inherit;
-  opacity: 0.9;
-}
-.conv-me-effort-arrow {
-  flex: none;
-  width: var(--ic-sm);
-  height: var(--ic-sm);
-  color: var(--fg-mute);
-}
-.conv-me-effort-hint {
-  padding: 5px 8px 6px;
-  color: var(--fg-mute);
-  font-size: var(--fs-xs);
-  line-height: 1.4;
 }
 
 /* ---- Explicit steer / interrupt-send button (#4) ---- */
@@ -476,42 +327,23 @@ button.conv-meta-item {
   width: 14px;
   height: 14px;
 }
-.conv-compact-popover {
-  position: fixed;
-  z-index: 95;
+/* The ring's card (the kit's HoverCard): its body. */
+.conv-ctx-body {
   display: flex;
   flex-direction: column;
   gap: 8px;
   width: 270px;
-  padding: 10px 12px;
-  background: var(--bg-2);
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-lg);
-  box-shadow: 0 12px 32px var(--shadow);
+  max-width: 100%;
   font-size: var(--fs-sm);
   color: var(--fg);
 }
-/* Invisible hit-area bridge across the 6 px gap between the context ring and
-   the popover so moving vertically into the card never drops hover. */
-.conv-compact-popover[data-placement='top']::after,
-.conv-compact-popover[data-placement='bottom']::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  height: 7px;
-}
-.conv-compact-popover[data-placement='top']::after {
-  top: 100%;
-}
-.conv-compact-popover[data-placement='bottom']::after {
-  bottom: 100%;
-}
 .conv-ctx-head {
   display: flex;
+  flex: 1;
   align-items: baseline;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
 }
 .conv-ctx-head-title {
   color: var(--fg-dim);
@@ -616,26 +448,26 @@ button.conv-meta-item {
   border-color: var(--accent);
   outline: none;
 }
+.conv-compact-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
 .conv-compact-actions {
   display: flex;
   justify-content: flex-end;
   gap: 6px;
 }
 
-/* ---- Reusable FilePicker popover (#5) ---- */
-.conv-file-picker-popover {
-  position: fixed;
-  z-index: 95;
+/* ---- The workspace's files to attach (the kit's Popover at `+`) ---- */
+.ui-popover.conv-file-picker-popover {
   display: flex;
+  padding: 0;
   flex-direction: column;
   width: 380px;
   max-width: calc(100vw - 16px);
   max-height: 360px;
   overflow: hidden;
-  background: var(--bg-2);
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius);
-  box-shadow: 0 12px 32px var(--shadow);
 }
 .file-picker {
   display: flex;
@@ -707,14 +539,6 @@ button.conv-meta-item {
 }
 .file-picker-count {
   margin-right: auto;
-}
-
-/* Narrow panes hide the branch label text first if space gets tight. */
-@container (max-width: 460px) {
-  .conv-meta-bar {
-    flex-wrap: wrap;
-    row-gap: 4px;
-  }
 }
 
 /* ---- A side chat's draft (`/btw`): the pill above the field ---- */

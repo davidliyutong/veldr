@@ -1,0 +1,20 @@
+{
+  "schema": 1,
+  "name": "plugin-core-ids",
+  "description": "Pre-existing core/mobile string literals naming plugin IDs (backend/scripts/plugin-boundaries.ts). Shrink-only: entries may only be removed.",
+  "owner": "backend/scripts/plugin-boundaries.ts",
+  "entries": [
+    {
+      "key": "web/src/ai/AiPage.tsx -> chat",
+      "reason": "Core AI settings/model picker checks chat plugin availability"
+    },
+    {
+      "key": "web/src/ai/ModelPicker.tsx -> chat",
+      "reason": "Core AI settings/model picker checks chat plugin availability"
+    },
+    {
+      "key": "web/src/desktopHosts.ts -> agents",
+      "reason": "Desktop host bootstrap bridges agents plugin state"
+    }
+  ]
+}

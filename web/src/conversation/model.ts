@@ -5,7 +5,7 @@
 // the state they reduce to. A transcript read on a machine (agentproto's
 // TranscriptEvent) gives the types update, user, turn and
 // notice; the others are the chat host's (chatproto's Event, relayed
-// by the chat plugin, plugins/chat/protocol.ts): permissions and questions
+// by the chat plugin): permissions and questions
 // the user answers, queued messages, the chat's state and what it states
 // (info: its configuration, commands, usage and capabilities), live
 // increments of items being streamed, and the items of subagents (parent).
@@ -17,6 +17,7 @@ export {
   CATEGORY_MODEL,
   CATEGORY_THOUGHT_LEVEL,
   CHAT_NOTICES,
+  DELIVERIES,
   emptyConversation,
   isDiffV2,
   isUpdate,
@@ -34,6 +35,8 @@ export {
   PLAN_OPTION_PREFIX,
   PLAN_STATUSES,
   QUEUE_OPS,
+  TASK_KINDS,
+  TASK_STATUSES,
   STOPPED,
   TOOL_KINDS,
   TOOL_STATUSES,
@@ -45,16 +48,21 @@ export {
   type AudioContent,
   type AvailableCommand,
   type AvailableCommandsUpdate,
+  type BackgroundTask,
   type BlobResourceContents,
+  type Capabilities,
   type ChatError,
   type ChatEvent,
   type ChatEventType,
   type ChatInfo,
+  type ConfigOption,
   type ConfigOptionUpdate,
+  type ConfigValue,
   type ContentBlock,
   type Conversation,
   type Cost,
   type CurrentModeUpdate,
+  type Delivery,
   type DiffChange,
   type DiffV1,
   type DiffV2,
@@ -62,6 +70,7 @@ export {
   type ImageContent,
   type Item,
   type KnownSessionUpdate,
+  type Limit,
   type MessageChunk,
   type MessageItem,
   type NoticeItem,
@@ -83,8 +92,11 @@ export {
   type SessionInfoUpdate,
   type SessionUpdate,
   type SessionUpdateKind,
+  type SlashCommand,
   type SourceEvent,
   type StopReason,
+  type TaskKind,
+  type TaskStatus,
   type TextContent,
   type TextResourceContents,
   type ThoughtItem,

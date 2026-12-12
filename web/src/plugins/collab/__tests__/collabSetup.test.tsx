@@ -1,0 +1,1415 @@
+// @vitest-environment jsdom
+//
+// A collaboration setup as the user handles it (docs/features/47): a
+// workspace's collaboration is stopped and deleted (after saying what
+// ends), renamed in place and has a menu; a chat pane says whether its
+// agent has its collaboration MCP server and what it reaches through it;
+// the managed config is files opened in the editor, whose saves make
+// versions and whose problems are said beside them.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, createElement } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { create } from 'zustand';
+
+const openTarget = vi.fn(async (_target: unknown, _o?: unknown) => 'view:chat-pane');
+const renameTarget = vi.fn(async (_target: unknown, _title: string) => {});
+vi.mock('../../../lib/conn', () => ({ conn: { api: () => Promise.resolve({}), setTheme: () => {}, send: () => {}, connected: true } }));
+
+import { actions } from '../../../actions';
+import { useAccess } from '../../../access';
+import { isItem, useMenu } from '../../../contextMenu';
+import { useDialog, type DialogRequest } from '../../../dialog';
+import { t } from '../../../i18n';
+import {
+  FileExplorerService,
+  FileOpenerService,
+  FileWatchService,
+  serviceRegistry,
+  type FileExplorerApi,
+  type FileOpenerApi,
+} from '../../platform';
+import { definePlugins } from '../../registry';
+import { useStore } from '../../../state/store';
+import { useTerms } from '../../../state/terms';
+import type { Layout } from '../../../term/layout';
+import { stubPlugin, withPlugins, withService } from '../../../__tests__/fixtures';
+import { inPanel } from '../../../__tests__/inPanel';
+import { tooltipText } from '../../../__tests__/tooltipText';
+import {
+  collabMessage,
+  keepView,
+  useCollab,
+  type CollabMcpLink,
+  type CollabMessage,
+  type CollabSession,
+  type CollabWorkspace,
+} from '../api';
+import { PANEL_VIEWS_KEY, TAB_AREA } from '../../../ui';
+import { storage } from '../../../brand';
+import { CollabOverlays } from '../Approvals';
+import { CollabPanel } from '../CollabPanel';
+import { ChatMcpIndicator } from '../McpIndicator';
+import { MCP_STATUS, reachableAgents, shownLink, workspaceOfPane, workspaceTerminals } from '../reach';
+
+const collabStub = stubPlugin('collab', { title: 'plugins.collab.title' });
+const filesStub = stubPlugin('files', { title: 'files.title' });
+const chatStub = stubPlugin('chat', { viewStatus: { openTarget, renameTarget } as never });
+
+function createFakeExplorer(): FileExplorerApi {
+  return {
+    fileMenuEntries: () => [],
+    followedDir: () => undefined,
+    recentDirectory: () => undefined,
+    copyText: vi.fn(async () => {}),
+    stat: vi.fn(async () => []),
+    write: vi.fn(async () => ({})),
+  };
+}
+
+function createFakeOpener(): FileOpenerApi {
+  const useRevealable = create<Record<string, boolean>>(() => ({}));
+  return {
+    openEditor: vi.fn(async () => 'view:e1'),
+    openFiles: vi.fn(async () => {}),
+    openFolder: vi.fn(async () => false),
+    revealInExplorer: vi.fn(),
+    openFolderInExplorer: vi.fn(),
+    revealInSystem: vi.fn(async () => {}),
+    loadRevealable: vi.fn(),
+    useRevealable,
+  };
+}
+
+withPlugins([collabStub, filesStub, chatStub]);
+withService(FileExplorerService, createFakeExplorer);
+withService(FileOpenerService, createFakeOpener);
+
+const jsonResponse = (body: unknown, status = 200): Response =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
+
+const flush = async () => {
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0));
+};
+
+type ConfirmDialog = Extract<DialogRequest, { kind: 'confirm' }>;
+
+function takeConfirm(): ConfirmDialog {
+  const req = useDialog.getState().current;
+  expect(req?.kind).toBe('confirm');
+  if (req?.kind !== 'confirm') throw new Error('expected confirm dialog');
+  return req;
+}
+
+async function answerConfirm(ok: boolean): Promise<ConfirmDialog> {
+  const req = takeConfirm();
+  await act(async () => {
+    useDialog.setState({ current: undefined });
+    req.resolve(ok);
+  });
+  await act(flush);
+  return req;
+}
+
+async function answerChoice(answer: 'confirm' | 'alt' | 'cancel'): Promise<ConfirmDialog> {
+  const req = takeConfirm();
+  await act(async () => {
+    useDialog.setState({ current: undefined });
+    req.resolve(answer === 'confirm', false, answer === 'alt');
+  });
+  await act(flush);
+  return req;
+}
+
+const workspace = (over: Partial<CollabWorkspace> = {}): CollabWorkspace => ({
+  hubId: 'hub_1',
+  nodeId: 'local',
+  workspaceId: 'ws1',
+  workspaceKey: 'hub_1/local/ws1',
+  mcpEnabled: true,
+  managedConfigEnabled: false,
+  crossWorkspaceMode: 'always_ask',
+  explicit: true,
+  updatedAt: 1,
+  ...over,
+});
+
+const session = (id: string, over: Partial<CollabSession> = {}): CollabSession => ({
+  sessionId: id,
+  hubId: 'hub_1',
+  nodeId: 'local',
+  workspaceId: 'ws1',
+  workspaceKey: 'hub_1/local/ws1',
+  agentKind: 'claude',
+  cwd: '/repo',
+  status: 'active',
+  state: 'idle',
+  running: true,
+  chat: true,
+  wakeEnabled: true,
+  permissions: { tier: 'standard', crossWorkspace: 'always_ask' },
+  effectivePermissions: { tier: 'standard', crossWorkspace: 'always_ask' },
+  createdAt: 1,
+  updatedAt: 1,
+  ...over,
+});
+
+/** Workspace ws1 with a chat pane and two terminals, ws2 with one. */
+const LAYOUT: Layout = {
+  version: 2,
+  selected: 0,
+  workspaces: [
+    {
+      id: 'ws1',
+      name: 'Build',
+      cwd: '/repo',
+      selected: 0,
+      tabs: [
+        {
+          root: {
+            split: 'horizontal',
+            ratio: 0.5,
+            children: [{ view: { id: 'c1', plugin: 'chat', kind: 'chat', chat: 'chat_a' } }, { terminal: 't1' }],
+          },
+          focused: 'view:c1',
+        },
+        { root: { terminal: 't2' }, focused: 't2' },
+      ],
+    },
+    { id: 'ws2', name: 'Other', cwd: '/b', selected: 0, tabs: [{ root: { terminal: 't9' }, focused: 't9' }] },
+  ],
+};
+
+const emptyStore = {
+  hubId: 'hub_1',
+  loading: false,
+  error: '',
+  workspaces: [],
+  sessions: [],
+  approvals: {},
+  questions: {},
+  notifications: [],
+  messagesBySession: {},
+  configWorking: null,
+  configReleases: [],
+  nodeActivations: [],
+  configRepository: null,
+  pendingConfirmation: null,
+};
+
+let host: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  // What the panel keeps between showings (its tab, filters) starts afresh.
+  localStorage.clear();
+  host = document.createElement('div');
+  document.body.append(host);
+  root = createRoot(host);
+  useStore.setState({
+    connected: true,
+    viewOnly: false,
+    toasts: [],
+    machines: {
+      local: { id: 'local', label: 'Studio', kind: 'local', status: 'ready', info: { os: 'darwin', home: '/Users/me' } } as never,
+    },
+    order: ['local'],
+  });
+  useTerms.setState({ machines: { local: { terminals: {}, layout: LAYOUT } as never } });
+  useCollab.setState(emptyStore);
+  useDialog.setState({ current: undefined });
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  document.querySelectorAll('[data-collab-reach]').forEach((el) => el.remove());
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+  useTerms.setState({ machines: {} });
+  useAccess.setState({ capabilities: null });
+  useMenu.setState({ menu: undefined });
+  useDialog.setState({ current: undefined });
+});
+
+describe('whether a chat’s agent has its collaboration MCP server', () => {
+  it('is the hub’s link of the chat’s session, or “not collaborating” in a workspace whose switch is on', () => {
+    const link: CollabMcpLink = { status: 'failed', reason: 'not_attached' };
+    const sessions = [session('chat_a', { mcp: link })];
+    expect(shownLink(sessions, [], 'local', 'chat_a', 'ws1')).toBe(link);
+    // No session: only a workspace with the switch on has something to say.
+    expect(shownLink([], [workspace()], 'local', 'chat_x', 'ws1')).toEqual({ status: 'none', reason: 'not_registered' });
+    expect(shownLink([], [workspace({ mcpEnabled: false })], 'local', 'chat_x', 'ws1')).toBeUndefined();
+    expect(shownLink([], [workspace()], 'local', 'chat_x', 'ws2')).toBeUndefined();
+    expect(shownLink([], [workspace()], 'gpu', 'chat_x', 'ws1')).toBeUndefined();
+    // Each state through ui/status.ts: only a server the agent runs without is an error.
+    expect(MCP_STATUS).toEqual({ injected: 'ready', pending: 'busy', failed: 'error', off: 'off', none: 'unavailable' });
+  });
+
+  it('reaches the other agents and the terminals of its workspace', () => {
+    const sessions = [session('chat_a'), session('chat_b', { createdAt: 2 }), session('chat_c', { workspaceId: 'ws2' })];
+    expect(reachableAgents(sessions, 'local', 'ws1', 'chat_a').map((s) => s.sessionId)).toEqual(['chat_b']);
+    expect(workspaceTerminals(LAYOUT, 'ws1')).toEqual(['t1', 't2']);
+    expect(workspaceTerminals(LAYOUT, 'nope')).toEqual([]);
+    expect(workspaceOfPane(LAYOUT, 'view:c1')).toBe('ws1');
+    expect(workspaceOfPane(LAYOUT, 't9')).toBe('ws2');
+  });
+
+  const indicator = () => host.querySelector<HTMLButtonElement>('[data-collab-mcp]');
+  const render = () => act(async () => root.render(createElement(ChatMcpIndicator, { m: 'local', chat: 'chat_a', pane: 'view:c1' })));
+
+  it('shows in the chat pane, live, with why and what to do next', async () => {
+    await render();
+    // Nothing for a chat collaboration has nothing to say of.
+    expect(indicator()).toBeNull();
+
+    // A chat made before the switch was on.
+    act(() => useCollab.setState({ workspaces: [workspace()] }));
+    expect(indicator()?.getAttribute('data-collab-mcp')).toBe('none');
+    expect(tooltipText(indicator()!)).toContain(t('collab.mcp.reason.not_registered'));
+
+    act(() => useCollab.setState({ sessions: [session('chat_a', { mcp: { status: 'pending', reason: 'agent_starting' } })] }));
+    expect(indicator()?.getAttribute('data-collab-mcp')).toBe('pending');
+    expect(indicator()?.querySelector('[data-status]')?.getAttribute('data-status')).toBe('busy');
+
+    // The hub's events move it.
+    act(() =>
+      collabMessage('', { kind: 'agent_state', sessionId: 'chat_a', state: 'idle', running: true, mcp: { status: 'injected', at: 5 } }),
+    );
+    expect(indicator()?.getAttribute('data-collab-mcp')).toBe('injected');
+    expect(indicator()?.textContent).toContain(t('collab.mcp.status.injected'));
+    act(() =>
+      collabMessage('', {
+        kind: 'agent_state',
+        sessionId: 'chat_a',
+        state: 'idle',
+        running: true,
+        mcp: { status: 'failed', reason: 'not_attached' },
+      }),
+    );
+    expect(indicator()?.getAttribute('data-collab-mcp')).toBe('failed');
+    expect(indicator()?.querySelector('[data-status]')?.getAttribute('data-status')).toBe('error');
+    await act(async () => indicator()!.click());
+    const pop = document.querySelector('[data-collab-reach]')!;
+    expect(pop.textContent).toContain(t('collab.mcp.reason.not_attached'));
+    // An agent without its server reaches nothing: no list overclaims.
+    expect(pop.querySelector('[data-reach-terminal]')).toBeNull();
+
+    // Off with the plugin.
+    act(() => definePlugins([]));
+    expect(indicator()).toBeNull();
+  });
+
+  it('lists what the agent reaches and shows each in its pane', async () => {
+    const focusPane = vi.spyOn(actions, 'focusPane').mockImplementation(() => {});
+    useCollab.setState({
+      workspaces: [workspace()],
+      sessions: [
+        session('chat_a', { mcp: { status: 'injected', at: 1 } }),
+        session('chat_b', { nickname: 'Reviewer', state: 'working', createdAt: 2 }),
+        session('chat_z', { workspaceId: 'ws2' }),
+      ],
+    });
+    await render();
+    await act(async () => indicator()!.click());
+    const pop = () => document.querySelector('[data-collab-reach]')!;
+    expect([...pop().querySelectorAll('[data-reach-agent]')].map((b) => b.getAttribute('data-reach-agent'))).toEqual(['chat_b']);
+    expect(pop().textContent).toContain('Reviewer');
+    expect([...pop().querySelectorAll('[data-reach-terminal]')].map((b) => b.getAttribute('data-reach-terminal'))).toEqual(['t1', 't2']);
+    expect(pop().textContent).toContain(t('collab.mcp.cross.always_ask'));
+
+    // Live: an agent that starts there appears.
+    act(() => collabMessage('', { kind: 'session_updated', session: session('chat_d', { createdAt: 3 }) }));
+    expect(pop().querySelectorAll('[data-reach-agent]')).toHaveLength(2);
+
+    await act(async () => pop().querySelector<HTMLButtonElement>('[data-reach-terminal="t2"]')!.click());
+    expect(focusPane).toHaveBeenCalledWith('local', 't2');
+    expect(document.querySelector('[data-collab-reach]')).toBeNull();
+
+    await act(async () => indicator()!.click());
+    await act(async () => pop().querySelector<HTMLButtonElement>('[data-reach-agent="chat_b"]')!.click());
+    await act(flush);
+    expect(openTarget).toHaveBeenCalledWith({ kind: 'chat', machine: 'local', chat: 'chat_b', agent: 'claude' });
+
+    // Escape closes it.
+    await act(async () => indicator()!.click());
+    expect(document.querySelector('[data-collab-reach]')).not.toBeNull();
+    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(document.querySelector('[data-collab-reach]')).toBeNull();
+  });
+
+  it('shows the Collaboration panel where it is placed, the right sidebar or the dock, and leaves it shown', async () => {
+    useCollab.setState({ workspaces: [workspace()], sessions: [session('chat_a', { mcp: { status: 'injected', at: 1 } })] });
+    const s = () => useStore.getState();
+    act(() => {
+      s().setPanel(undefined);
+      s().setDock(undefined);
+    });
+    await render();
+    const openPanel = async () => {
+      await act(async () => indicator()!.click());
+      await act(async () => document.querySelector<HTMLButtonElement>('[data-collab-reach] [data-action="panel"]')!.click());
+    };
+    try {
+      await openPanel();
+      expect(s().panel).toBe('collab');
+      // Shown already: it stays.
+      await openPanel();
+      expect(s().panel).toBe('collab');
+      // Placed at the bottom: the dock shows it, and the press leaves it there.
+      act(() => s().setPanelPlace('collab', 'bottom'));
+      expect(s().dock).toBe('collab');
+      await openPanel();
+      expect(s().dock).toBe('collab');
+      act(() => s().setDock(undefined));
+      await openPanel();
+      expect(s().dock).toBe('collab');
+      expect(s().panel).toBeUndefined();
+    } finally {
+      act(() => {
+        s().setPanelPlace('collab', 'right');
+        s().setPanel(undefined);
+        s().setDock(undefined);
+      });
+    }
+  });
+});
+
+describe('a workspace’s collaboration setup', () => {
+  const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
+  const ENDED = { stoppedAgents: ['chat_b'], closedTerminals: ['t7', 't8'] };
+  const snapshot = (
+    workspaces: CollabWorkspace[],
+    sessions: CollabSession[],
+    o: { ended?: { stoppedAgents: string[]; closedTerminals: string[] }; approvals?: unknown[]; messages?: CollabMessage[] } = {},
+  ) => {
+    calls.length = 0;
+    const ended = o.ended ?? ENDED;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ url, method: init?.method, body });
+        if (url === '/api/p/collab')
+          return jsonResponse({
+            hubId: 'hub_1',
+            workspaces,
+            sessions,
+            approvals: o.approvals ?? [],
+            questions: [],
+            configReleases: [],
+            nodeActivations: [],
+          });
+        if (url === '/api/p/collab/config') return jsonResponse({ releases: [], activations: [] });
+        const withdrawn = /^\/api\/p\/collab\/messages\/([^/]+)\/withdraw$/.exec(url);
+        if (withdrawn) return jsonResponse({ message: { ...o.messages!.find((m) => m.id === withdrawn[1])!, status: 'withdrawn' } });
+        if (url.startsWith('/api/p/collab/messages/')) return jsonResponse({ received: o.messages ?? [], sent: [] });
+        const ws = /^\/api\/p\/collab\/workspaces\/local\/(ws\d)(\/stop)?$/.exec(url);
+        const id = ws?.[1] ?? 'ws1';
+        const key = { workspaceId: id, workspaceKey: `hub_1/local/${id}` };
+        if (ws?.[2]) return jsonResponse({ workspace: workspace({ ...key, mcpEnabled: false }), ...ended, failed: [] });
+        if (ws && init?.method === 'DELETE')
+          return jsonResponse({ removed: true, stoppedAgents: [], closedTerminals: [], endedSessions: ['chat_a'] });
+        if (ws) return jsonResponse({ workspace: workspace({ ...key, ...body }), cancelledApprovals: [], cancelledQuestions: [] });
+        return jsonResponse({ ok: true });
+      }),
+    );
+  };
+  const row = () => host.querySelector<HTMLElement>('[data-workspace="hub_1/local/ws1"]');
+  const toasts = () => useStore.getState().toasts.map((x) => x.msg);
+
+  it('stops after saying what ends, and says what was ended', async () => {
+    snapshot(
+      [workspace()],
+      [session('chat_a', { mcp: { status: 'injected' } }), session('chat_b', { startedBy: 'chat_a', mcp: { status: 'failed' } })],
+    );
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    // How many of its agents have their server, as the worst of them.
+    const coverage = row()!.querySelector('[data-coverage]')!;
+    expect(coverage.getAttribute('data-coverage')).toBe('1/2');
+    expect(coverage.getAttribute('data-status')).toBe('error');
+
+    await act(async () => row()!.querySelector<HTMLButtonElement>('[data-action="stop"]')!.click());
+    const ask = await answerConfirm(true);
+    expect(ask.title).toBe(t('collab.workspaces.stopTitle', { name: 'Build' }));
+    expect(ask.message).toBe(t('collab.workspaces.stopMessage', { agents: 2, started: 1 }));
+    expect(calls.some((c) => c.url === '/api/p/collab/workspaces/local/ws1/stop' && c.method === 'POST')).toBe(true);
+    expect(toasts()).toContain(t('collab.workspaces.stopped', { name: 'Build', agents: 1, terminals: 2 }));
+    expect(row()!.querySelector('[data-toggle="mcp"] [role="switch"]')?.getAttribute('aria-checked')).toBe('false');
+  });
+
+  it('stops a workspace without agents at once, undone from its toast', async () => {
+    snapshot([workspace()], [], { ended: { stoppedAgents: [], closedTerminals: [] } });
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    await act(async () => row()!.querySelector<HTMLButtonElement>('[data-action="stop"]')!.click());
+    await act(flush);
+    expect(useDialog.getState().current).toBeUndefined();
+    const toast = useStore.getState().toasts.find((x) => x.action)!;
+    expect(toast.action!.label).toBe(t('collab.undo'));
+    await act(async () => toast.action!.run());
+    await act(flush);
+    expect(calls.some((c) => c.url === '/api/p/collab/workspaces/local/ws1' && c.method === 'PUT')).toBe(true);
+    expect(row()!.querySelector('[data-toggle="mcp"] [role="switch"]')?.getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('deletes after a confirmation that offers stopping instead; every page drops it', async () => {
+    snapshot([workspace()], [session('chat_a')]);
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+
+    // Cancel: nothing happens.
+    await act(async () => row()!.querySelector<HTMLButtonElement>('[data-action="delete"]')!.click());
+    const cancelDlg = await answerChoice('cancel');
+    expect(cancelDlg).toMatchObject({
+      title: t('collab.workspaces.deleteTitle', { name: 'Build' }),
+      alt: t('collab.workspaces.stopInstead'),
+      danger: true,
+    });
+    expect(calls.some((c) => c.method === 'DELETE' || c.url.endsWith('/stop'))).toBe(false);
+
+    // Stop instead.
+    await act(async () => row()!.querySelector<HTMLButtonElement>('[data-action="delete"]')!.click());
+    await answerChoice('alt');
+    expect(calls.some((c) => c.url.endsWith('/stop'))).toBe(true);
+    expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+
+    // Delete.
+    await act(async () => row()!.querySelector<HTMLButtonElement>('[data-action="delete"]')!.click());
+    await answerChoice('confirm');
+    expect(calls.some((c) => c.url === '/api/p/collab/workspaces/local/ws1' && c.method === 'DELETE')).toBe(true);
+    expect(row()).toBeNull();
+    expect(useCollab.getState().sessions).toEqual([]);
+    // With none left, the tab says how to get one.
+    expect(host.textContent).toContain(t('collab.workspaces.empty'));
+
+    // Another page's removal reaches this one as an event.
+    act(() => useCollab.setState({ workspaces: [workspace()], sessions: [session('chat_a')] }));
+    expect(row()).not.toBeNull();
+    act(() => collabMessage('', { kind: 'workspace_removed', nodeId: 'local', workspaceId: 'ws1', workspaceKey: 'hub_1/local/ws1' }));
+    expect(row()).toBeNull();
+  });
+
+  it('has a menu, and is renamed in place by a double click', async () => {
+    const rename = vi.spyOn(actions, 'renameWorkspace').mockImplementation(() => {});
+    snapshot([workspace()], []);
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+
+    await act(async () => row()!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })));
+    const labels = useMenu
+      .getState()
+      .menu!.entries.filter(isItem)
+      .map((e) => e.label);
+    // Then the commands of workspaces (those the registry has), and the
+    // list's Select (the selection mode's way in on touch screens).
+    expect(labels.slice(0, 6)).toEqual([
+      t('collab.workspaces.show'),
+      t('collab.copyId'),
+      t('collab.workspaces.mcpOffOne'),
+      t('collab.workspaces.stop'),
+      t('collab.workspaces.delete'),
+      t('collab.rename'),
+    ]);
+    expect(labels.at(-1)).toBe(t('ui.selection.select'));
+
+    const type = async (value: string, key: string) => {
+      await act(async () =>
+        row()!
+          .querySelector('[data-rename]')!
+          .dispatchEvent(new MouseEvent('dblclick', { bubbles: true })),
+      );
+      const input = row()!.querySelector<HTMLInputElement>('input.inline-edit')!;
+      expect(input.value).toBe('Build');
+      input.value = value;
+      await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })));
+      expect(row()!.querySelector('input.inline-edit')).toBeNull();
+    };
+    // Escape and an empty name change nothing.
+    await type('Nope', 'Escape');
+    await type('  ', 'Enter');
+    expect(rename).not.toHaveBeenCalled();
+    await type('Release', 'Enter');
+    expect(rename).toHaveBeenCalledWith('local', 'ws1', 'Release');
+
+    // A view-only page renames nothing.
+    act(() => useStore.setState({ viewOnly: true }));
+    await act(async () =>
+      row()!
+        .querySelector('[data-rename]')!
+        .dispatchEvent(new MouseEvent('dblclick', { bubbles: true })),
+    );
+    expect(row()!.querySelector('input.inline-edit')).toBeNull();
+    expect(row()!.querySelector('[data-action="stop"]')).toBeNull();
+  });
+
+  it('an agent says whether it has its server, has a menu and is renamed in place', async () => {
+    snapshot([workspace()], [session('chat_a', { nickname: 'Planner', mcp: { status: 'failed', reason: 'not_attached' } })]);
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="agents"]')!.click());
+    const agent = () => host.querySelector<HTMLElement>('[data-session="chat_a"]')!;
+    expect(agent().querySelector('[data-mcp]')?.getAttribute('data-mcp')).toBe('failed');
+    expect(agent().querySelector('[data-mcp-failed]')?.textContent).toBe(t('collab.mcp.reason.not_attached'));
+
+    await act(async () =>
+      agent().dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })),
+    );
+    const labels = useMenu
+      .getState()
+      .menu!.entries.filter(isItem)
+      .map((e) => e.label);
+    // What shows it and where it works, its id, what ends it, its name.
+    expect(labels).toEqual([
+      t('collab.agents.show'),
+      t('collab.agents.showWorkspace'),
+      t('menu.copyPath'),
+      t('files.revealInExplorer'),
+      t('menu.terminalHere'),
+      t('collab.copyId'),
+      t('collab.agents.stop'),
+      t('collab.agents.delete'),
+      t('collab.rename'),
+      t('ui.selection.select'),
+    ]);
+
+    await act(async () =>
+      agent()
+        .querySelector('[data-rename]')!
+        .dispatchEvent(new MouseEvent('dblclick', { bubbles: true })),
+    );
+    const input = agent().querySelector<HTMLInputElement>('input.inline-edit')!;
+    expect(input.value).toBe('Planner');
+    input.value = 'Architect';
+    await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    await act(flush);
+    expect(renameTarget).toHaveBeenCalledWith({ kind: 'chat', machine: 'local', chat: 'chat_a', agent: 'claude' }, 'Architect');
+  });
+
+  const tab = (id: string) => act(async () => host.querySelector<HTMLButtonElement>(`[role="tab"][data-value="${id}"]`)!.click());
+  const menuItems = () => useMenu.getState().menu!.entries.filter(isItem);
+  const openMenuOf = (el: Element) =>
+    act(async () => void el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })));
+  const ctrlClick = (el: Element) =>
+    act(async () => void el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true })));
+
+  it('turning Collaboration MCP off asks first while prompts wait or agents run there, else at once', async () => {
+    const approval = { id: 'ap1', workspaceKey: 'hub_1/local/ws1', nodeId: 'local', workspaceId: 'ws1', status: 'pending', createdAt: 1 };
+    snapshot([workspace()], [session('chat_a')], { approvals: [approval] });
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    const toggle = () => row()!.querySelector<HTMLButtonElement>('[data-toggle="mcp"] [role="switch"]')!;
+    await act(async () => toggle().click());
+    const offDlg = await answerConfirm(false);
+    expect(offDlg).toMatchObject({
+      title: t('collab.workspaces.mcpOffTitle', { name: 'Build' }),
+      message: t('collab.workspaces.mcpOffMessage', { approvals: 1, questions: 0, agents: 1 }),
+    });
+    expect(calls.some((c) => c.method === 'PUT')).toBe(false);
+    await act(async () => toggle().click());
+    await answerConfirm(true);
+    expect(calls.find((c) => c.method === 'PUT')?.body).toEqual({ mcpEnabled: false });
+    expect(toggle().getAttribute('aria-checked')).toBe('false');
+
+    // Nothing waits and nothing runs there: at once.
+    act(() => useCollab.setState({ approvals: {}, sessions: [] }));
+    await act(async () => toggle().click());
+    await act(flush);
+    expect(useDialog.getState().current).toBeUndefined();
+    await act(async () => toggle().click());
+    await act(flush);
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(calls.filter((c) => c.method === 'PUT').map((c) => c.body)).toEqual([
+      { mcpEnabled: false },
+      { mcpEnabled: true },
+      { mcpEnabled: false },
+    ]);
+  });
+
+  it('workspaces selected together are stopped with Undo where only the switch changed, and deleted after one question', async () => {
+    const ws2 = workspace({ workspaceId: 'ws2', workspaceKey: 'hub_1/local/ws2' });
+    snapshot([workspace(), ws2], [], { ended: { stoppedAgents: [], closedTerminals: [] } });
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    const row2 = () => host.querySelector<HTMLElement>('[data-workspace="hub_1/local/ws2"]')!;
+    const both = async () => {
+      await ctrlClick(row()!);
+      await ctrlClick(row2());
+      expect(host.querySelectorAll('[role="row"][aria-selected="true"]')).toHaveLength(2);
+    };
+    await both();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-bulk="menu"]')!.click());
+    const stopN = menuItems().find((e) => e.label === t('collab.workspaces.stopN', { n: 2 }))!;
+    // No agent there: nothing to hold or ask.
+    expect(stopN.hold).toBeUndefined();
+    await act(async () => stopN.run!());
+    await act(flush);
+    expect(useDialog.getState().current).toBeUndefined();
+    expect(calls.filter((c) => c.url.endsWith('/stop')).map((c) => c.url)).toEqual([
+      '/api/p/collab/workspaces/local/ws1/stop',
+      '/api/p/collab/workspaces/local/ws2/stop',
+    ]);
+    const toast = useStore.getState().toasts.find((x) => x.msg === t('collab.workspaces.stoppedN', { n: 2, agents: 0, terminals: 0 }))!;
+    expect(toast.action?.label).toBe(t('ui.undo'));
+    await act(async () => toast.action!.run());
+    await act(flush);
+    expect(calls.filter((c) => c.method === 'PUT').map((c) => c.url)).toEqual([
+      '/api/p/collab/workspaces/local/ws1',
+      '/api/p/collab/workspaces/local/ws2',
+    ]);
+    expect(useCollab.getState().workspaces.every((w) => w.mcpEnabled)).toBe(true);
+
+    // Delete: one question for both, naming them; Delete of the keyboard too.
+    await both();
+    await act(async () => void row()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true, cancelable: true })));
+    const delDlg = await answerChoice('confirm');
+    expect(delDlg).toMatchObject({
+      title: t('collab.workspaces.deleteNTitle', { n: 2 }),
+      message: t('collab.workspaces.deleteNMessage', { names: '“Build”, “Other”', agents: 0, started: 0 }),
+      alt: t('collab.workspaces.stopInstead'),
+    });
+    expect(calls.filter((c) => c.method === 'DELETE').map((c) => c.url)).toEqual([
+      '/api/p/collab/workspaces/local/ws1',
+      '/api/p/collab/workspaces/local/ws2',
+    ]);
+    expect(host.querySelector('[data-workspace]')).toBeNull();
+  });
+
+  it('applying the configuration card says what came of it; the tab chosen comes back', async () => {
+    snapshot([], []);
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    // None configured: the empty state's next step opens the form, under it.
+    const next = host.querySelector<HTMLButtonElement>('.empty-note button[data-action="configure"]')!;
+    expect(next.textContent).toBe(t('collab.workspaces.configure'));
+    await act(async () => next.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-configure-workspace] button[type="submit"]')!.click());
+    await act(flush);
+    expect(calls.find((c) => c.method === 'PUT')).toMatchObject({ url: '/api/p/collab/workspaces/local/ws1' });
+    expect(toasts()).toContain(t('collab.workspaces.applied', { name: 'Build', machine: 'Studio' }));
+
+    await tab('messages');
+    act(() => root.unmount());
+    root = createRoot(host);
+    await act(async () => root.render(inPanel(CollabPanel)));
+    expect(host.querySelector('[role="tab"][data-value="messages"]')?.getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('stopping an agent at work is held, a click asks; the agents it started stop with it', async () => {
+    snapshot(
+      [workspace()],
+      [session('chat_a', { nickname: 'Lead', state: 'working' }), session('chat_b', { startedBy: 'chat_a', createdAt: 2 })],
+    );
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    await tab('agents');
+    const agent = (id: string) => host.querySelector<HTMLElement>(`[data-session="${id}"]`)!;
+    // A click that no press came before (assistive technology) asks.
+    await act(async () => agent('chat_a').querySelector<HTMLButtonElement>('[data-action="stop"]')!.click());
+    const stopDlg = await answerConfirm(true);
+    expect(stopDlg).toMatchObject({
+      title: t('collab.agents.stopTitle', { name: 'Lead' }),
+      message: t('collab.agents.stopWorking', { name: 'Lead' }),
+    });
+    expect(calls.filter((c) => c.url.includes('/p/chat/close')).map((c) => c.url)).toEqual(['/api/m/local/p/chat/close?chat=chat_a']);
+
+    // An idle agent stops at once.
+    await act(async () => agent('chat_b').querySelector<HTMLButtonElement>('[data-action="stop"]')!.click());
+    await act(flush);
+    expect(useDialog.getState().current).toBeUndefined();
+
+    // The menu: the stop is held, and so is the stop of the agent with
+    // those it started, which says how many.
+    await openMenuOf(agent('chat_a'));
+    const stop = menuItems().find((e) => e.label === t('collab.agents.stop'))!;
+    expect(stop.hold).toBe(t('collab.agents.stopHold', { name: 'Lead' }));
+    const tree = menuItems().find((e) => e.label === t('collab.agents.stopTree', { n: 2 }))!;
+    expect(tree.hold).toBe(t('collab.agents.stopHoldN', { n: 2 }));
+    calls.length = 0;
+    await act(async () => tree.run!());
+    await act(flush);
+    expect(calls.map((c) => c.url).sort()).toEqual(['/api/m/local/p/chat/close?chat=chat_a', '/api/m/local/p/chat/close?chat=chat_b']);
+    expect(toasts()).toContain(t('collab.agents.stoppedN', { n: 2 }));
+    // Resume takes back the stop of the one that was idle only: its turn
+    // was not lost.
+    const stopped = useStore.getState().toasts.find((x) => x.msg === t('collab.agents.stoppedN', { n: 2 }))!;
+    expect(stopped.action?.label).toBe(t('collab.agents.resume'));
+    calls.length = 0;
+    await act(async () => stopped.action!.run());
+    await act(flush);
+    expect(calls.map((c) => [c.method, c.url])).toEqual([['POST', '/api/p/collab/sessions/chat_b/resume']]);
+  });
+
+  it('removing a session another client still has asks first', async () => {
+    snapshot([workspace()], [session('ext', { chat: undefined, state: 'active', status: 'active', running: false, nickname: 'Remote' })]);
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    await tab('agents');
+    const end = () => host.querySelector<HTMLButtonElement>('[data-session="ext"] [data-action="end"]')!;
+    await act(async () => end().click());
+    const endDlg = await answerConfirm(false);
+    expect(endDlg).toMatchObject({
+      title: t('collab.agents.endOneTitle', { name: 'Remote' }),
+      message: t('collab.agents.endLive', { names: '“Remote”' }),
+      danger: true,
+    });
+    expect(calls.some((c) => c.method === 'DELETE')).toBe(false);
+    await act(async () => end().click());
+    await answerConfirm(true);
+    expect(calls).toContainEqual({ url: '/api/p/collab/sessions/ext', method: 'DELETE', body: undefined });
+  });
+
+  it('a message still queued is withdrawn by the user after a question; its peers are links', async () => {
+    const queued: CollabMessage = {
+      id: 'msg_1',
+      chainId: 'chain_1',
+      fromSessionId: 'chat_b',
+      toSessionId: 'chat_a',
+      subject: 'Task',
+      body: 'Run the tests',
+      bodyBytes: 13,
+      priority: 'normal',
+      awaitsReply: false,
+      status: 'queued',
+      createdAt: 1,
+    };
+    snapshot([workspace()], [session('chat_a', { nickname: 'Lead' }), session('chat_b', { nickname: 'Worker', createdAt: 2 })], {
+      messages: [queued],
+    });
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    await tab('messages');
+    await act(flush);
+    const message = () => host.querySelector<HTMLElement>('[data-message="msg_1"]')!;
+    // Its sender shows its chat.
+    await act(async () => message().querySelector<HTMLButtonElement>('[data-link="peer"]')!.click());
+    await act(flush);
+    expect(openTarget).toHaveBeenCalledWith({ kind: 'chat', machine: 'local', chat: 'chat_b', agent: 'claude' });
+    await act(async () => message().querySelector<HTMLButtonElement>('[data-action="withdraw"]')!.click());
+    const withdrawDlg = await answerConfirm(true);
+    expect(withdrawDlg).toMatchObject({
+      title: t('collab.messages.withdrawTitle', { subject: 'Task' }),
+      danger: true,
+    });
+    expect(calls).toContainEqual({ url: '/api/p/collab/messages/msg_1/withdraw', method: 'POST', body: undefined });
+    expect(message().getAttribute('data-status')).toBe('withdrawn');
+    expect(message().querySelector('[data-action="withdraw"]')).toBeNull();
+  });
+
+  it('a page the user kept stays in the Agents tab, to give back', async () => {
+    snapshot([workspace()], [session('chat_a')]);
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    act(() => {
+      collabMessage('', { kind: 'browser_takeover', viewId: 'local|bv1', takenOver: true, at: 1 });
+      keepView('local|bv1');
+    });
+    await tab('agents');
+    const page = () => host.querySelector<HTMLElement>('[data-taken-over="local|bv1"]');
+    expect(page()).not.toBeNull();
+    await act(async () => page()!.querySelector<HTMLButtonElement>('[data-action="give-back"]')!.click());
+    await act(flush);
+    expect(calls.some((c) => c.url === `/api/p/collab/browser/${encodeURIComponent('local|bv1')}/reauthorize`)).toBe(true);
+    expect(page()).toBeNull();
+  });
+
+  it('with no agents, says how to get one', async () => {
+    snapshot([], []);
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="agents"]')!.click());
+    expect(host.textContent).toContain(t('collab.agents.empty'));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-action="workspaces"]')!.click());
+    expect(host.querySelector('[role="tab"][data-value="workspaces"]')?.getAttribute('aria-selected')).toBe('true');
+    expect(document.querySelector('[data-configure-workspace]')).not.toBeNull();
+  });
+
+  // Workspaces in a section of its own (the kit's PanelViews) beside Agents:
+  // the next step opens its form under that section's New.
+  it('with no agents and Workspaces in a section of its own, opens its form there', async () => {
+    snapshot([], []);
+    storage.set(PANEL_VIEWS_KEY, JSON.stringify({ collab: [TAB_AREA, 'workspaces'] }));
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    const section = host.querySelector<HTMLElement>('section[data-view-block="workspaces"]')!;
+    const sectionNew = section.querySelector<HTMLButtonElement>('[data-view-head] [data-action="panel.new"]')!;
+    expect(sectionNew.getAttribute('aria-label')).toBe(t('collab.workspaces.addTitle'));
+    // The tab area shows Agents; its New is none.
+    expect(host.querySelector('[role="tab"][aria-selected="true"]')?.getAttribute('data-value')).toBe('agents');
+    expect(host.querySelector('[data-panel-header] [data-action="panel.new"]')).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-action="workspaces"]')!.click());
+    await act(flush);
+    expect(document.querySelector('[data-configure-workspace]')).not.toBeNull();
+    // The section's New closes it, as New does under the header.
+    await act(async () => sectionNew.click());
+    await act(flush);
+    expect(document.querySelector('[data-configure-workspace]')).toBeNull();
+  });
+
+  it('names every tab in the header, one shown, the last to fit Managed Config', async () => {
+    snapshot([workspace()], []);
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    const tabs = [...host.querySelectorAll<HTMLElement>('[data-panel-header] [role="tab"]')];
+    // Each with its name, not an icon alone, on one row.
+    expect(tabs.map((x) => x.textContent)).toEqual([
+      t('collab.tab.workspaces'),
+      t('collab.tab.agents'),
+      t('collab.tab.activity'),
+      t('collab.tab.messages'),
+      t('collab.tab.config'),
+    ]);
+    expect(tabs.filter((x) => x.getAttribute('aria-selected') === 'true').map((x) => x.dataset.value)).toEqual(['workspaces']);
+    expect(tabs.every((x) => x.closest('[role="tablist"]') === tabs[0]!.closest('[role="tablist"]'))).toBe(true);
+    // The tab's panel is the tab's.
+    expect(host.querySelector('[role="tabpanel"]')?.getAttribute('aria-labelledby')).toBe(tabs[0]!.id);
+  });
+
+  it('configures a workspace in a popover under New, which Escape closes', async () => {
+    snapshot([workspace()], []);
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    const plus = host.querySelector<HTMLButtonElement>('[data-panel-header] [data-action="panel.new"]')!;
+    expect(plus.getAttribute('aria-label')).toBe(t('collab.workspaces.addTitle'));
+    expect(document.querySelector('[data-configure-workspace]')).toBeNull();
+    await act(async () => plus.click());
+    const pop = document.querySelector<HTMLElement>('[data-configure-workspace]')!;
+    expect(pop.classList.contains('ui-popover')).toBe(true);
+    expect(pop.getAttribute('aria-label')).toBe(t('collab.workspaces.addTitle'));
+    // Not in the panel: over it, in the popovers' layer.
+    expect(host.contains(pop)).toBe(false);
+    await act(async () => void pop.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
+    await act(flush);
+    expect(document.querySelector('[data-configure-workspace]')).toBeNull();
+    // New again opens it again; a second press closes it.
+    await act(async () => plus.click());
+    expect(document.querySelector('[data-configure-workspace]')).not.toBeNull();
+    await act(async () => plus.click());
+    await act(flush);
+    expect(document.querySelector('[data-configure-workspace]')).toBeNull();
+    // Other tabs have no New of their own here.
+    await tab('activity');
+    expect(host.querySelector('[data-panel-header] [data-action="panel.new"]')).toBeNull();
+  });
+
+  it('selects workspaces in the selection mode without side effects, the bar acting on them', async () => {
+    const ws2 = workspace({ workspaceId: 'ws2', workspaceKey: 'hub_1/local/ws2' });
+    snapshot([workspace(), ws2], [], { ended: { stoppedAgents: [], closedTerminals: [] } });
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    const toggle = host.querySelector<HTMLButtonElement>('[data-panel-header] [data-select-toggle]')!;
+    await act(async () => toggle.click());
+    // A check box before each row; the tabs give their row to the bar.
+    expect(host.querySelectorAll('[data-check]')).toHaveLength(2);
+    expect(host.querySelector('[data-panel-header] [role="tablist"]')).toBeNull();
+    await act(async () => row()!.click());
+    await act(async () => host.querySelector<HTMLElement>('[data-workspace="hub_1/local/ws2"]')!.click());
+    expect(host.querySelector('.ui-selection-bar')?.textContent).toContain(t('ui.selection.count', { n: 2 }));
+    expect(calls.filter((c) => c.method && c.method !== 'GET')).toEqual([]);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-bulk="menu"]')!.click());
+    expect(menuItems().map((e) => e.label)).toContain(t('collab.workspaces.stopN', { n: 2 }));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-selection-done]')!.click());
+    expect(host.querySelector('[data-check]')).toBeNull();
+    expect(host.querySelector('[data-panel-header] [role="tablist"]')).not.toBeNull();
+  });
+
+  it('has Refresh and the tab’s view options in the empty space’s menu and the header’s "⋯"', async () => {
+    snapshot([workspace()], []);
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    const loads = () => calls.filter((c) => c.url === '/api/p/collab').length;
+    await openMenuOf(host.querySelector('.collab-body')!);
+    expect(menuItems().map((e) => e.label)).toEqual([t('collab.refresh')]);
+    const before = loads();
+    await act(async () => menuItems()[0]!.run!());
+    await act(flush);
+    expect(loads()).toBe(before + 1);
+    // The Activity tab's: Clear, then Refresh; the same in the header's "⋯".
+    await tab('activity');
+    await openMenuOf(host.querySelector('.collab-body')!);
+    expect(menuItems().map((e) => e.label)).toEqual([t('collab.activity.clear'), t('collab.refresh')]);
+    expect(menuItems()[0]!.disabled).toBe(true);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-panel-header] [data-action-more]')!.click());
+    expect(menuItems().map((e) => e.label)).toEqual([t('collab.activity.clear'), t('collab.refresh')]);
+  });
+});
+
+describe('the prompts over the page and a chat that collaborates later', () => {
+  const posts: Array<{ url: string; body: unknown }> = [];
+  const stubHub = (snap: Record<string, unknown>) => {
+    posts.length = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (init?.method === 'POST') posts.push({ url, body: init.body ? JSON.parse(String(init.body)) : undefined });
+        if (url === '/api/p/collab')
+          return jsonResponse({
+            hubId: 'hub_1',
+            workspaces: [],
+            sessions: [],
+            approvals: [],
+            questions: [],
+            configReleases: [],
+            nodeActivations: [],
+            ...snap,
+          });
+        if (url === '/api/p/collab/config') return jsonResponse({ releases: [], activations: [] });
+        if (url === '/api/m/local/p/chat/collab') return jsonResponse({ chat: { id: 'chat_a' }, restarted: true });
+        return jsonResponse({ ok: true });
+      }),
+    );
+  };
+
+  it('a prompt names its agent and workspace, each shown when pressed; several notifications go at once, put back by Undo', async () => {
+    const select = vi.spyOn(actions, 'selectWorkspace').mockImplementation(() => {});
+    const sessions = [session('chat_a', { nickname: 'Lead' })];
+    const approval = {
+      id: 'ap1',
+      hubId: 'hub_1',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      workspaceKey: 'hub_1/local/ws1',
+      agentSessionId: 'chat_a',
+      objectId: 't1',
+      objectKind: 'terminal',
+      action: 'close_terminal',
+      reason: 'close_user_terminal',
+      detail: {},
+      status: 'pending',
+      createdAt: 1,
+      expiresAt: Date.now() + 60_000,
+    };
+    stubHub({ sessions, approvals: [approval] });
+    const note = (id: string) => ({
+      id,
+      sessionId: 'chat_a',
+      nodeId: 'local',
+      workspaceId: 'ws1',
+      title: '',
+      body: id,
+      level: 'info',
+      createdAt: 1,
+    });
+    useCollab.setState({ sessions, notifications: [note('n1'), note('n2')] as never });
+    await act(async () => root.render(createElement(CollabOverlays)));
+    await act(flush);
+    const card = document.querySelector<HTMLElement>('[data-approval="ap1"]')!;
+    // The agent by its name, not its session id; the workspace by the sidebar's name.
+    expect(card.querySelector('[data-prompt-agent]')?.textContent).toBe('Lead');
+    expect(card.textContent).toContain('Studio/Build');
+    await act(async () => card.querySelector<HTMLButtonElement>('[data-action="show-agent"]')!.click());
+    await act(flush);
+    expect(openTarget).toHaveBeenCalledWith({ kind: 'chat', machine: 'local', chat: 'chat_a', agent: 'claude' });
+    await act(async () => card.querySelector<HTMLButtonElement>('[data-link="workspace"]')!.click());
+    expect(select).toHaveBeenCalledWith('local', 'ws1');
+    // A notification without a title is its agent's.
+    expect(document.querySelector('[data-notification="n1"] [data-title]')?.textContent).toBe('Lead');
+
+    await act(async () => document.querySelector<HTMLButtonElement>('[data-action="dismiss-all"]')!.click());
+    expect(document.querySelector('[data-notification]')).toBeNull();
+    const toast = useStore.getState().toasts.find((x) => x.msg === t('collab.notify.dismissedAll', { n: 2 }))!;
+    await act(async () => toast.action!.run());
+    await act(flush);
+    expect(document.querySelectorAll('[data-notification]')).toHaveLength(2);
+  });
+
+  it('a chat made before the switch was on is enabled from its header, after a question naming what restarts', async () => {
+    stubHub({ workspaces: [workspace()] });
+    useCollab.setState({ workspaces: [workspace()] });
+    await act(async () => root.render(createElement(ChatMcpIndicator, { m: 'local', chat: 'chat_a', pane: 'view:c1' })));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-collab-mcp]')!.click());
+    const enable = () => document.querySelector<HTMLButtonElement>('[data-collab-reach] [data-action="enable-collab"]');
+    expect(enable()).not.toBeNull();
+    await act(async () => enable()!.click());
+    const enableDlg = await answerConfirm(false);
+    expect(enableDlg).toMatchObject({
+      message: t('collab.mcp.enableMessage', { agent: t('collab.mcp.enableAgent') }),
+      confirm: t('collab.mcp.enableConfirm'),
+      danger: true,
+    });
+    expect(posts).toEqual([]);
+    await act(async () => enable()!.click());
+    await answerConfirm(true);
+    expect(posts.find((p) => p.url === '/api/m/local/p/chat/collab')?.body).toEqual({ chat: 'chat_a', workspace: 'ws1' });
+    expect(
+      useStore
+        .getState()
+        .toasts.some((x) => x.msg.startsWith(t('collab.mcp.enabledRestarted', { name: '\u0000', agent: '' }).split('\u0000')[0]!)),
+    ).toBe(true);
+
+    // A viewer is told who may.
+    act(() => useStore.setState({ viewOnly: true }));
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-collab-mcp]')!.click());
+    if (!document.querySelector('[data-collab-reach]'))
+      await act(async () => host.querySelector<HTMLButtonElement>('[data-collab-mcp]')!.click());
+    expect(enable()).toBeNull();
+    expect(document.querySelector('[data-collab-reach]')?.textContent).toContain(t('collab.mcp.enableViewOnly'));
+  });
+});
+
+describe('the managed config as files', () => {
+  const REPO = '/Users/me/.app/collab-config';
+  const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
+  let working = { files: [] as Array<{ path: string; state: string }>, removed: [] as string[], problems: [] as unknown[], dirty: false };
+  let saved: { status: string; release?: unknown } = { status: 'unchanged' };
+  let autoVersion = false;
+  let releases: unknown[] = [];
+  let activations: unknown[] = [];
+
+  const stub = () => {
+    calls.length = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ url, method: init?.method, body });
+        if (url === '/api/p/collab')
+          return jsonResponse({
+            hubId: 'hub_1',
+            workspaces: [],
+            sessions: [],
+            approvals: [],
+            questions: [],
+            configReleases: [],
+            nodeActivations: [],
+          });
+        if (url === '/api/p/collab/config')
+          return jsonResponse({ releases, activations, working, repository: { node: 'local', path: REPO }, autoVersion });
+        if (url === '/api/p/collab/config/deactivate')
+          return jsonResponse({
+            activations: body.nodeIds.map((nodeId: string) => ({
+              nodeId,
+              activeVersion: null,
+              activePath: null,
+              retainedVersions: ['v3-feedface'],
+              updatedAt: 2,
+            })),
+          });
+        if (url === '/api/p/collab/config/activate')
+          return jsonResponse({
+            activations: body.nodeIds.map((nodeId: string) => ({
+              nodeId,
+              activeVersion: body.version,
+              activePath: `/data/${body.version}`,
+              retainedVersions: [body.version],
+              updatedAt: 1,
+            })),
+          });
+        if (url === '/api/p/collab/config/save') return jsonResponse({ ...saved, working });
+        if (url.startsWith('/api/p/collab/config/releases/') && init?.method === 'DELETE') return jsonResponse({ removed: true });
+        if (url === '/api/p/collab/config/file') {
+          if (body.path === 'rules/safety.md') return jsonResponse({ error: 'config_file_exists' }, 409);
+          working = { ...working, files: [...working.files, { path: body.path, state: 'added' }], dirty: true };
+          return jsonResponse({ path: body.path, file: `${REPO}/${body.path}`, working });
+        }
+        return jsonResponse({ available: false });
+      }),
+    );
+  };
+  const openTab = async () => {
+    await act(async () => root.render(inPanel(CollabPanel)));
+    await act(flush);
+    await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="config"]')!.click());
+    await act(flush);
+  };
+  const opener = () => serviceRegistry.peek(FileOpenerService)!;
+  const saves = () => calls.filter((c) => c.url === '/api/p/collab/config/save').length;
+
+  beforeEach(() => {
+    working = {
+      files: [
+        { path: 'mcp/tools.json', state: 'modified' },
+        { path: 'rules/safety.md', state: 'same' },
+      ],
+      removed: ['skills/old.md'],
+      problems: [{ path: 'mcp/tools.json', code: 'invalid_mcp_json' }],
+      dirty: true,
+    };
+    saved = { status: 'invalid' };
+    autoVersion = false;
+    releases = [];
+    activations = [];
+    useAccess.setState({ loaded: true, rev: 1, capabilities: { canAdmin: true } as never });
+  });
+
+  const RELEASE = {
+    version: 'v3-feedface',
+    commitSha: 'feedface',
+    bundleDigest: 'd',
+    summary: 'mcp/tools.json',
+    hasExecutableMcp: true,
+    executableMcp: [{ path: 'mcp/tools.json', serverName: 'lint', command: 'npx', args: [] }],
+    publisher: '',
+    confirmed: true,
+    fileCount: 2,
+    createdAt: 3,
+  };
+
+  it('says why a file has a problem in the user’s words, the credential’s field by its name', async () => {
+    working = {
+      ...working,
+      problems: [
+        { path: 'mcp/tools.json', code: 'invalid_mcp_json', reason: 'not_object' },
+        { path: 'rules/safety.md', code: 'credentials_forbidden', reason: 'credential_assignment', key: 'API_TOKEN' },
+        { path: 'rules/safety.md', code: 'credentials_forbidden', reason: 'a_newer_reason' },
+      ],
+    };
+    stub();
+    await openTab();
+    const problems = (path: string) =>
+      [...host.querySelectorAll(`[data-config-file="${path}"] [data-config-problem]`)].map((p) => p.textContent);
+    expect(problems('mcp/tools.json')).toEqual([`${t('collab.config.problem.invalid_mcp_json')} ${t('collab.config.reason.not_object')}`]);
+    expect(problems('rules/safety.md')).toEqual([
+      `${t('collab.config.problem.credentials_forbidden')} ${t('collab.config.reason.credential_assignment', { key: 'API_TOKEN' })}`,
+      `${t('collab.config.problem.credentials_forbidden')} ${t('collab.config.reason.other', { reason: 'a_newer_reason' })}`,
+    ]);
+  });
+
+  it('with a hub that makes versions itself, follows no file; a version that waits for a confirmation is asked for', async () => {
+    const followers: string[] = [];
+    const disposeWatch = serviceRegistry.provide(FileWatchService, {
+      followFile: (_m: string, path: string) => (followers.push(path), () => {}),
+      useFileGone: () => false,
+      useFileGoneLabel: () => undefined,
+    });
+    autoVersion = true;
+    working = { files: [{ path: 'rules/safety.md', state: 'same' }], removed: [], problems: [], dirty: false };
+    stub();
+    try {
+      await openTab();
+      // Once as the tab opens (what an earlier hub could not version).
+      expect(saves()).toBe(1);
+      expect(followers).toEqual([]);
+      // The hub's version of a save waits for an executable MCP server's
+      // confirmation: this page's save asks.
+      act(() => collabMessage('', { kind: 'config_working', working: { ...working, dirty: true }, confirm: true }));
+      await act(flush);
+      expect(saves()).toBe(2);
+      // A version the hub made is said as it arrives.
+      act(() => collabMessage('', { kind: 'config_published', release: RELEASE }));
+      expect(useStore.getState().toasts.map((x) => x.msg)).toContain(t('collab.config.saved', { version: 'v3-feedface' }));
+    } finally {
+      await act(async () => disposeWatch.dispose());
+    }
+  });
+
+  it('takes a version off the list after a question, never the newest nor one a machine runs or keeps', async () => {
+    const at = (version: string, createdAt: number) => ({ ...RELEASE, version, commitSha: version, createdAt });
+    releases = [at('v3-feedface', 3), at('v2-running', 2), at('v1-old', 1)];
+    activations = [{ nodeId: 'gpu', activeVersion: 'v2-running', activePath: '/d', retainedVersions: ['v2-running'], updatedAt: 1 }];
+    stub();
+    await openTab();
+    const menuOf = async (version: string) => {
+      const row = host.querySelector(`[data-release="${version}"]`)!;
+      await act(async () => row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 5, clientY: 5 })));
+      const items = (useMenu.getState().menu?.entries ?? []).filter(isItem);
+      useMenu.setState({ menu: undefined });
+      return items;
+    };
+    expect((await menuOf('v3-feedface')).map((e) => e.label)).not.toContain(t('collab.config.remove'));
+    expect((await menuOf('v2-running')).map((e) => e.label)).not.toContain(t('collab.config.remove'));
+    const remove = (await menuOf('v1-old')).find((e) => e.label === t('collab.config.remove'))!;
+    await act(async () => remove.run!());
+    const removeDlg = await answerConfirm(true);
+    expect(removeDlg).toMatchObject({
+      title: t('collab.config.removeTitle', { version: 'v1-old' }),
+      danger: true,
+    });
+    expect(calls.at(-1)).toMatchObject({ url: '/api/p/collab/config/releases/v1-old', method: 'DELETE' });
+    expect(host.querySelector('[data-release="v1-old"]')).toBeNull();
+    // Another page's removal reaches this one.
+    act(() => collabMessage('', { kind: 'config_release_removed', version: 'v2-running' }));
+    expect(host.querySelector('[data-release="v2-running"]')).toBeNull();
+    activations = [];
+  });
+
+  it('activates a version on the connected machines after a question that names them and the version', async () => {
+    useStore.setState({
+      machines: {
+        local: { id: 'local', label: 'Studio', kind: 'local', status: 'ready', info: { os: 'darwin', home: '/Users/me' } },
+        gpu: { id: 'gpu', label: 'GPU Box', kind: 'ssh', status: 'offline' },
+      } as never,
+      order: ['local', 'gpu'],
+    });
+    releases = [RELEASE];
+    stub();
+    await openTab();
+    const activate = () => host.querySelector<HTMLButtonElement>('[data-release="v3-feedface"] [data-action="activate"]')!;
+    await act(async () => activate().click());
+    const actDlg = await answerConfirm(false);
+    expect(actDlg).toMatchObject({
+      title: t('collab.config.activateTitle', { version: 'v3-feedface' }),
+      message: [
+        t('collab.config.activateMessage', { names: '“Studio”', n: 1 }),
+        t('collab.config.activateAway', { names: '“GPU Box”' }),
+        t('collab.config.activateExec', { n: 1 }),
+      ].join(' '),
+    });
+    expect(calls.some((c) => c.url.endsWith('/activate'))).toBe(false);
+    await act(async () => activate().click());
+    await answerConfirm(true);
+    expect(calls.filter((c) => c.url.endsWith('/activate')).map((c) => c.body)).toEqual([{ nodeIds: ['local'], version: 'v3-feedface' }]);
+    expect(useStore.getState().toasts.map((x) => x.msg)).toContain(t('collab.config.activated', { version: 'v3-feedface', n: 1 }));
+    expect(host.querySelector('[data-activation="local"]')).not.toBeNull();
+  });
+
+  it('deactivates a node’s version at once, put back by Undo', async () => {
+    activations = [
+      { nodeId: 'local', activeVersion: 'v3-feedface', activePath: '/data/v3-feedface', retainedVersions: ['v3-feedface'], updatedAt: 1 },
+    ];
+    stub();
+    await openTab();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-activation="local"] [data-action="deactivate"]')!.click());
+    await act(flush);
+    expect(calls.find((c) => c.url.endsWith('/deactivate'))?.body).toEqual({ nodeIds: ['local'] });
+    expect(host.querySelector('[data-activation="local"]')?.textContent).toContain(t('collab.config.noneActiveOn', { node: 'Studio' }));
+    const toast = useStore
+      .getState()
+      .toasts.find((x) => x.msg === t('collab.config.deactivated', { version: 'v3-feedface', node: 'Studio' }))!;
+    await act(async () => toast.action!.run());
+    await act(flush);
+    expect(calls.find((c) => c.url.endsWith('/activate'))?.body).toEqual({ nodeIds: ['local'], version: 'v3-feedface' });
+    expect(host.querySelector('[data-activation="local"]')?.textContent).toContain('v3-feedface');
+  });
+
+  it('lists the files with what is wrong beside them, and opens them in the editor', async () => {
+    const openEditor = vi.spyOn(opener(), 'openEditor').mockResolvedValue('view:e1');
+    const openFolder = vi.spyOn(opener(), 'openFolderInExplorer').mockImplementation(() => {});
+    const reveal = vi.spyOn(opener(), 'revealInExplorer').mockImplementation(() => {});
+    stub();
+    await openTab();
+    // No form to submit a version with.
+    expect(host.querySelector('textarea')).toBeNull();
+    expect(host.querySelector('[data-publish-config]')).toBeNull();
+
+    const file = host.querySelector('[data-config-file="mcp/tools.json"]')!;
+    expect(file.getAttribute('data-state')).toBe('modified');
+    expect(file.querySelector('[data-config-problem="invalid_mcp_json"]')?.textContent).toBe(t('collab.config.problem.invalid_mcp_json'));
+    expect(file.querySelector('[data-status="error"]')).not.toBeNull();
+    expect(host.querySelector('[data-config-file="skills/old.md"]')?.getAttribute('data-state')).toBe('removed');
+    // A file with a problem makes no version, and the tab says so instead of offering one.
+    expect(host.querySelector('[data-config-dirty]')?.textContent).toContain(t('collab.config.dirtyInvalid'));
+    expect(host.querySelector('[data-save-config]')).toBeNull();
+
+    // Edit configuration: opens repository.path directly as the explorer root, not its parent.
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-edit-config]')!.click());
+    await act(flush);
+    expect(calls.some((c) => c.url === '/api/p/collab/config/folders' && c.method === 'POST')).toBe(true);
+    expect(openFolder).toHaveBeenCalledWith('local', REPO);
+    expect(reveal).not.toHaveBeenCalled();
+    expect(openEditor).toHaveBeenCalledWith('local', `${REPO}/mcp/tools.json`);
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-config-file="rules/safety.md"] .collab-file-open')!.click());
+    expect(openEditor).toHaveBeenLastCalledWith('local', `${REPO}/rules/safety.md`);
+
+    // The hub's events keep the list current: the file fixed and saved.
+    act(() =>
+      collabMessage('', {
+        kind: 'config_working',
+        working: { files: [{ path: 'mcp/tools.json', state: 'modified' }], removed: [], problems: [], dirty: true },
+      }),
+    );
+    expect(host.querySelector('[data-config-problem]')).toBeNull();
+    expect(host.querySelector('[data-save-config]')).not.toBeNull();
+  });
+
+  it('makes a new file where the list is and opens it; a failure is said', async () => {
+    const openEditor = vi.spyOn(opener(), 'openEditor').mockResolvedValue('view:e1');
+    stub();
+    await openTab();
+    const add = async (path: string) => {
+      // The tab's New, in the panel's header.
+      const plus = host.querySelector<HTMLButtonElement>('[data-panel-header] [data-action="panel.new"]')!;
+      expect(plus.getAttribute('aria-label')).toBe(t('collab.config.newFile'));
+      await act(async () => plus.click());
+      const input = host.querySelector<HTMLInputElement>('[data-config-new] input.inline-edit')!;
+      expect(input.value).toBe('rules/');
+      input.value = path;
+      await act(async () => input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+      await act(flush);
+    };
+    await add('skills/review.md');
+    expect(calls.find((c) => c.url === '/api/p/collab/config/file')?.body).toEqual({ path: 'skills/review.md' });
+    expect(openEditor).toHaveBeenCalledWith('local', `${REPO}/skills/review.md`);
+    expect(host.querySelector('[data-config-file="skills/review.md"]')?.getAttribute('data-state')).toBe('added');
+
+    await add('rules/safety.md');
+    expect(host.textContent).toContain(t('collab.error.config_file_exists'));
+    expect(openEditor).toHaveBeenCalledTimes(1);
+  });
+
+  it('makes a version of what was saved when it opens, and when a followed file is saved', async () => {
+    const followers: Array<{ path: string; fn: (s: unknown) => void; off: boolean }> = [];
+    const disposeWatch = serviceRegistry.provide(FileWatchService, {
+      followFile: (_m: string, path: string, fn: (s: unknown) => void) => {
+        const f = { path, fn, off: false };
+        followers.push(f);
+        return () => (f.off = true);
+      },
+      useFileGone: () => false,
+      useFileGoneLabel: () => undefined,
+    });
+    working = { files: [{ path: 'rules/safety.md', state: 'modified' }], removed: [], problems: [], dirty: true };
+    const release = {
+      version: 'v2-abcdef12',
+      commitSha: 'abcdef12',
+      bundleDigest: 'd',
+      summary: 'rules/safety.md',
+      hasExecutableMcp: false,
+      executableMcp: [],
+      publisher: 'desktop',
+      confirmed: false,
+      fileCount: 1,
+      createdAt: 2,
+    };
+    saved = { status: 'published', release };
+    stub();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await act(async () => root.render(inPanel(CollabPanel)));
+      await act(async () => vi.advanceTimersByTimeAsync(10));
+      await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="config"]')!.click());
+      await act(async () => vi.advanceTimersByTimeAsync(10));
+      // What was saved while no page looked.
+      expect(saves()).toBe(1);
+      expect(host.querySelector('[data-release="v2-abcdef12"]')).not.toBeNull();
+      expect(useStore.getState().toasts.map((x) => x.msg)).toContain(t('collab.config.saved', { version: 'v2-abcdef12' }));
+      expect(followers.filter((f) => !f.off).map((f) => f.path)).toEqual([REPO, `${REPO}/rules/safety.md`]);
+
+      // What following says of a file as it starts is no save.
+      followers.find((f) => !f.off)!.fn({ exists: true, size: 1, mtime: 1 });
+      await act(async () => vi.advanceTimersByTimeAsync(1000));
+      expect(saves()).toBe(1);
+
+      // A save in the editor, written twice: one version.
+      saved = { status: 'unchanged' };
+      const live = followers.filter((f) => !f.off).at(-1)!;
+      live.fn({ exists: true, size: 2, mtime: 2 });
+      live.fn({ exists: true, size: 3, mtime: 3 });
+      await act(async () => vi.advanceTimersByTimeAsync(1000));
+      expect(saves()).toBe(2);
+
+      // Not followed once the tab is left.
+      await act(async () => host.querySelector<HTMLButtonElement>('[role="tab"][data-value="workspaces"]')!.click());
+      expect(followers.every((f) => f.off)).toBe(true);
+    } finally {
+      await act(async () => disposeWatch.dispose());
+      vi.useRealTimers();
+    }
+  });
+
+  it('is read-only to a page that is no administrator: no save, no editing, and why', async () => {
+    useAccess.setState({ loaded: true, rev: 1, capabilities: { canAdmin: false } as never });
+    stub();
+    await openTab();
+    expect(saves()).toBe(0);
+    expect(host.querySelector('[data-edit-config]')).toBeNull();
+    expect(host.querySelector('[data-config-file="rules/safety.md"] .collab-file-open')).toBeNull();
+    expect(host.textContent).toContain(t('collab.config.editAdmin'));
+    expect(host.querySelector('[data-config-file="mcp/tools.json"] [data-config-problem]')).not.toBeNull();
+  });
+});

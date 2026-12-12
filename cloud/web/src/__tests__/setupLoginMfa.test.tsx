@@ -2,8 +2,10 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   ADMIN_USER,
   BASE_INFO,
+  byText,
   click,
   installFetchMock,
+  runCommand,
   mountPortal,
   setInputValue,
   submitForm,
@@ -97,16 +99,21 @@ describe('Setup, Login, OIDC, and MFA flows', () => {
     expect(ssoLink.getAttribute('href')).toBe('/api/auth/oidc/start?redirect=%2Fdevice%3Fcode%3DABCD-EFGH');
     expect(mounted.container.textContent).toContain('Your identity provider email must be verified');
 
-    // Switch language to zh-CN and toggle theme
-    const langBtn = mounted.container.querySelector<HTMLButtonElement>('button[aria-label="Language"]')!;
-    await click(langBtn);
+    // Switch the language to zh-CN (the kit's dropdown, the language named
+    // in itself) and the theme (System, Light, Dark).
+    expect(localStorage.length).toBe(0);
+    await click(mounted.container.querySelector<HTMLButtonElement>('button[aria-label="Language"]')!);
+    await until(() => byText('[role="option"]', '简体中文') !== undefined);
+    expect(byText('[role="option"]', 'Auto (system:')).toBeDefined();
+    await click(byText<HTMLElement>('[role="option"]', '简体中文')!);
     await until(() => mounted!.container.textContent?.includes('使用 Authentik 登录') === true);
     expect(mounted.container.textContent).toContain('身份提供商中的邮箱必须经过验证');
+    expect(document.documentElement.lang).toBe('zh-CN');
 
-    const beforeTheme = document.documentElement.getAttribute('data-theme');
-    const themeBtn = mounted.container.querySelector<HTMLButtonElement>('button[aria-label*="模式"]')!;
-    await click(themeBtn);
-    expect(document.documentElement.getAttribute('data-theme')).not.toBe(beforeTheme);
+    expect(document.documentElement.dataset.theme).toBe('dark');
+    await click(mounted.container.querySelector<HTMLButtonElement>('[data-theme-menu]')!);
+    await runCommand('浅色');
+    await until(() => document.documentElement.dataset.theme === 'light');
   });
 
   it('handles password login followed by TOTP MFA step and redirects', async () => {
@@ -145,7 +152,7 @@ describe('Setup, Login, OIDC, and MFA flows', () => {
 
     await setInputValue(mounted.container.querySelector<HTMLInputElement>('#login-mfa-code')!, '123456');
 
-    await until(() => mounted!.container.textContent?.includes('Account & Devices') === true);
+    await until(() => mounted!.container.querySelector('h1')?.textContent === 'Profile');
     const mfaCall = mock.calls.find((c) => c.url === '/api/auth/mfa');
     expect(mfaCall?.body).toEqual({ code: '123456' });
   });

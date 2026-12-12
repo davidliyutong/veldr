@@ -24,6 +24,7 @@ import { noAudit } from '#kernel/audit.ts';
 import { Keybindings } from '#kernel/config/keybindings/index.ts';
 import { hubModules } from '#kernel/config/registry.ts';
 import { Settings, type Module } from '#kernel/config/settings/index.ts';
+import { UI } from '#kernel/config/ui/index.ts';
 import { createHub } from '#kernel/hub.ts';
 import { Guard } from '#kernel/http/guard.ts';
 import { Machines } from '#kernel/machines/manager.ts';
@@ -196,9 +197,15 @@ export function checkUiDependencyDirection(root: string): string[] {
   return errors;
 }
 
-/** Checks every setting has owner and ui => app, and backend code never reads UI settings. */
-export function checkSettingsOwnership(modules: readonly Module[], root?: string): string[] {
+/** Checks every setting has owner and ui => app, UI declares only owner 'ui',
+ * and backend code never reads UI settings. */
+export function checkSettingsOwnership(modules: readonly Module[], root?: string, uiModule: Module = UI): string[] {
   const errors: string[] = [];
+  for (const [key, def] of Object.entries(uiModule.settings)) {
+    if (def.owner !== 'ui') {
+      errors.push(`UI setting ${key}: kernel/config/ui may declare only owner 'ui' settings (got '${String(def.owner)}')`);
+    }
+  }
   const settings = new Settings('', { modules });
   const defs = settings.defs();
   if (defs.length < 50) errors.push(`settings: expected at least 50 settings, found ${defs.length}`);

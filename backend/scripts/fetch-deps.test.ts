@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import * as tar from 'tar';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -281,7 +281,7 @@ describe('submodule release pins', () => {
         writeFileSync(join(src, 'LICENSE'), 'MIT\n');
         symlinkSync('../../outside', join(src, 'escape'));
         const badTgzPath = join(root, 'bad.tar.gz');
-        execFileSync('tar', ['-C', src, '-czf', badTgzPath, '.']);
+        await tar.create({ gzip: true, cwd: src, file: badTgzPath }, ['.']);
         const badBytes = readFileSync(badTgzPath);
 
         const rel: SubmoduleRelease = {

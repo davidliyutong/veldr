@@ -4,8 +4,6 @@ import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { QrScanner, decodeQrFromImageData, qrScanSupported } from '../ui/QrScanner.tsx';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
 describe('QrScanner Safari/WebKit compatibility', () => {
   const origMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
   const origBarcodeDetector = Object.getOwnPropertyDescriptor(globalThis, 'BarcodeDetector');

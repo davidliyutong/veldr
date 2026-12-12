@@ -12,13 +12,15 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import type { MenuEntry, MenuItem } from '../contextMenu';
 import { t } from '../i18n';
-import { definePlugins } from '../plugins/registry';
+import { tooltipText } from './tooltipText';
 import { vscodePlugin } from '../plugins/vscode';
+import { bridgeDownload } from '../plugins/vscode/bridgeHandlers';
 import { vscodeOn } from './fakeSettings';
+import { withPlugins } from './fixtures';
 
 // VS Code is a plugin, off by default: these tests have it on.
-definePlugins([vscodePlugin]);
-vscodeOn();
+withPlugins([vscodePlugin]);
+beforeEach(() => vscodeOn());
 
 /** Messages the page sent the hub. */
 const sent = vi.hoisted(() => [] as unknown[]);
@@ -170,20 +172,32 @@ describe('download chooser', () => {
     // Dialogs lie over the window: a portal to the body.
     return { host: document.body, closed: () => done };
   };
-  const rows = (host: HTMLElement) => [...host.querySelectorAll('.download-row:not(.download-all)')].map((r) => r.textContent);
-  const check = (host: HTMLElement, name: string) =>
-    act(() => host.querySelector<HTMLInputElement>(`input[aria-label="${name}"]`)!.click());
+  const rows = (host: HTMLElement) => [...host.querySelectorAll('.download-row')].map((r) => r.textContent);
+  /** A click on an entry's row: in the checklist it checks or unchecks it. */
+  const check = (host: HTMLElement, name: string, init: MouseEventInit = {}) =>
+    act(
+      () =>
+        void host
+          .querySelector<HTMLElement>(`.download-list [role="row"][data-sel-id="${name}"]`)!
+          .dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1, ...init })),
+    );
   const button = (host: HTMLElement, label: string) =>
     [...host.querySelectorAll<HTMLButtonElement>('.dialog-actions button')].find((b) => b.textContent === label)!;
+  const count = (host: HTMLElement) => host.querySelector('[data-download-count]')?.textContent;
 
   it('downloads the checked entries of a directory in one go', async () => {
     const { host, closed } = await render('/home/u/proj');
     expect(host.querySelector('.modal-title')?.textContent).toBe('Download from gpu');
     expect(rows(host)).toEqual(['src', 'a.txt2.0 KB', 'b.png10 B']);
-    expect(button(host, 'Download').disabled).toBe(true);
+    // A checklist: the kit's list in its selection mode, its bar always there.
+    expect(host.querySelector('.download-list [data-collection][data-selecting]')).not.toBeNull();
+    expect(host.querySelector('.download-list [data-select-all]')).not.toBeNull();
+    // Nothing checked: Download says why rather than being grey.
+    expect(button(host, 'Download').getAttribute('aria-disabled')).toBe('true');
+    expect(tooltipText(button(host, 'Download'))).toContain(t('download.pickFirst'));
     check(host, 'src');
     check(host, 'a.txt');
-    expect(host.querySelector('.dialog-actions')?.textContent).toContain('2 selected');
+    expect(count(host)).toBe('2 selected');
     act(() => button(host, 'Download').click());
     expect(clicked.map(query)).toEqual([['/home/u/proj/src', '/home/u/proj/a.txt']]);
     await flush();
@@ -194,11 +208,11 @@ describe('download chooser', () => {
     const { host } = await render('/home/u/proj');
     act(() => host.querySelector<HTMLButtonElement>('button.download-name')!.click());
     await flush();
-    const crumbs = () => [...host.querySelectorAll('.path-bar-crumb')].map((b) => b.getAttribute('title'));
+    const crumbs = () => [...host.querySelectorAll('.path-bar-crumb')].map((b) => b.getAttribute('data-path'));
     expect(crumbs().at(-1)).toBe('/home/u/proj/src');
     expect(rows(host)).toEqual(['main.go5 B']);
     // Up, from the bar and from the list's key (⌘↑ on macOS, Alt+↑ elsewhere).
-    act(() => host.querySelector<HTMLButtonElement>('.path-bar-up')!.click());
+    act(() => host.querySelector<HTMLButtonElement>('[data-path-up]')!.click());
     await flush();
     expect(crumbs().at(-1)).toBe('/home/u/proj');
     const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
@@ -210,27 +224,19 @@ describe('download chooser', () => {
     );
     await flush();
     expect(crumbs().at(-1)).toBe('/home/u');
-    act(() => host.querySelector<HTMLInputElement>('.download-all input')!.click());
+    act(() => host.querySelector<HTMLInputElement>('.download-list [data-select-all]')!.click());
     act(() => button(host, 'Download').click());
     expect(clicked.map(query)).toEqual([['/home/u/proj']]);
   });
 
-  it('checks a range with Shift and filters the entries by name', async () => {
+  it('checks a range with Shift and filters the entries by name, keeping what the filter hides checked', async () => {
     const { host, closed } = await render('/home/u/proj');
     check(host, 'src');
-    act(() =>
-      host
-        .querySelector<HTMLInputElement>('input[aria-label="b.png"]')!
-        .dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })),
-    );
-    expect(host.querySelector('.dialog-actions')?.textContent).toContain('3 selected');
-    // Shift-unchecking a range unchecks it alike.
-    act(() =>
-      host
-        .querySelector<HTMLInputElement>('input[aria-label="a.txt"]')!
-        .dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })),
-    );
-    expect(host.querySelector('.dialog-actions')?.textContent).toContain('1 selected');
+    check(host, 'b.png', { shiftKey: true });
+    expect(count(host)).toBe('3 selected');
+    // A plain click on a checked row unchecks it alone.
+    check(host, 'a.txt');
+    expect(count(host)).toBe('2 selected');
     const filter = host.querySelector<HTMLInputElement>('.download-filter')!;
     const type = (v: string) =>
       act(() => {
@@ -239,13 +245,11 @@ describe('download chooser', () => {
       });
     type('png');
     expect(rows(host)).toEqual(['b.png10 B']);
-    expect(host.querySelector('.download-row:not(.download-all) mark')?.textContent).toBe('png');
-    // Select all takes the entries shown; those checked before stay.
-    expect(host.querySelector('.download-all')?.textContent).toBe('Select all shown');
-    act(() => host.querySelector<HTMLInputElement>('.download-all input')!.click());
-    expect(host.querySelector('.dialog-actions')?.textContent).toContain('2 selected');
+    expect(host.querySelector('.download-row mark')?.textContent).toBe('png');
+    // What the filter hides stays checked, and the foot says so.
+    expect(count(host)).toBe(t('download.selectedHidden', { n: 2, hidden: 1 }));
     type('zzz');
-    expect(host.querySelector('.download-list')?.textContent).toBe('No entry matches the filter.');
+    expect(host.querySelector('.download-list [data-collection-rows]')?.textContent).toBe('No entry matches the filter.');
     // Escape clears the filter, then closes.
     act(() => void filter.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     expect(rows(host)).toHaveLength(3);
@@ -256,7 +260,7 @@ describe('download chooser', () => {
 
   it('shows why a directory cannot be listed and closes on Escape', async () => {
     const { host, closed } = await render('/nope');
-    expect(host.querySelector('.download-list .error')?.textContent).toBe('Could not list /nope: It was not found.');
+    expect(host.querySelector('.download-list')?.textContent).toContain('Could not list /nope: It was not found.');
     act(() => {
       host.querySelector('.modal')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     });
@@ -269,10 +273,10 @@ describe('download chooser', () => {
 describe('VS Code explorer', () => {
   it('downloads on the page with the focus only', () => {
     const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
-    download.bridgeDownload('gpu', ['/srv/a', '/srv/b']);
+    bridgeDownload('gpu', ['/srv/a', '/srv/b']);
     expect(clicked).toEqual([]);
     focus.mockReturnValue(true);
-    download.bridgeDownload('gpu', ['/srv/a', '/srv/b']);
+    bridgeDownload('gpu', ['/srv/a', '/srv/b']);
     expect(clicked.map(query)).toEqual([['/srv/a', '/srv/b']]);
     focus.mockRestore();
   });
@@ -339,19 +343,43 @@ describe('editor and preview panes', () => {
   });
 });
 
-describe('downloads panel', () => {
-  let Downloads: typeof import('../components/Downloads');
+describe('downloads in the status bar’s transfers', () => {
+  let Downloads: typeof import('../plugins/transfers/Downloads');
+  let Status: typeof import('../plugins/transfers/Status');
+  let Rows: typeof import('../plugins/transfers/rows');
+  let Tasks: typeof import('../plugins/transfers/tasks');
+  let menuOf: typeof import('../contextMenu');
+  let stopTasks: (() => void) | undefined;
   const id = (href: string) => new URL(href, 'http://hub').searchParams.get('dl')!;
   const active = () => download.useDownloads.getState().active;
   const history = () => download.useDownloads.getState().history;
   beforeAll(async () => {
-    Downloads = await import('../components/Downloads');
+    Downloads = await import('../plugins/transfers/Downloads');
+    Status = await import('../plugins/transfers/Status');
+    Rows = await import('../plugins/transfers/rows');
+    Tasks = await import('../plugins/transfers/tasks');
+    menuOf = await import('../contextMenu');
   });
   beforeEach(() => {
     download.useDownloads.setState({ active: [], history: [], panel: false });
     localStorage.clear();
   });
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    act(() => Rows.hideTransfers());
+    act(() => stopTasks?.());
+    stopTasks = undefined;
+  });
+  /** The status bar's item in host, its popover open (on the body); the
+   * running downloads its tasks. */
+  const renderPanel = (host: HTMLElement): Root => {
+    stopTasks = Tasks.startTransferTasks();
+    const r = createRoot(host);
+    act(() => r.render(createElement(Status.TransfersStatusItem)));
+    act(() => Rows.showTransfers());
+    return r;
+  };
+  const popover = () => document.body.querySelector<HTMLElement>('.transfers-popover')!;
 
   it('follows a file from start to end, with its speed', () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
@@ -491,23 +519,24 @@ describe('downloads panel', () => {
     download.downloadEvent({ id: dl, state: 'done', sent: 5, total: 5 });
     const host = document.createElement('div');
     document.body.appendChild(host);
-    root = createRoot(host);
-    act(() => root!.render(createElement(Downloads.DownloadsTray)));
-    act(() => host.querySelector<HTMLButtonElement>('[data-transfers]')!.click());
+    root = renderPanel(host);
     await flush();
+    // Opened, the popover asks the shell where the finished ones are.
     expect(asked.at(-1)).toEqual([dl]);
-    act(() => host.querySelector<HTMLButtonElement>('[data-download-reveal]')!.click());
+    act(() => popover().querySelector<HTMLButtonElement>('[data-download-reveal]')!.click());
     await flush();
     expect(revealed).toEqual([dl]);
     // A program is shown, not opened: the page says so.
-    act(() => host.querySelector<HTMLButtonElement>('[data-download-open]')!.click());
+    act(() => popover().querySelector<HTMLButtonElement>('[data-download-open]')!.click());
     await flush();
     expect(opened).toEqual([dl]);
     expect(store.useStore.getState().toasts.at(-1)?.msg).toBe(t('downloads.programShown'));
     // Its menu: the file here, its source on the machine, the row's own.
     const { closeMenu, useMenu } = await import('../contextMenu');
     act(() => {
-      host.querySelector('.transfer')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      popover()
+        .querySelector('.transfer')!
+        .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
     });
     expect(labels(useMenu.getState().menu!.entries)).toEqual([
       t('downloads.open'),
@@ -532,54 +561,79 @@ describe('downloads panel', () => {
     act(() => root!.render(createElement(Dialogs)));
     const panel = document.createElement('div');
     document.body.appendChild(panel);
-    const panelRoot = createRoot(panel);
-    act(() => panelRoot.render(createElement(Downloads.DownloadsTray)));
-    act(() => panel.querySelector<HTMLButtonElement>('[data-transfers]')!.click());
-    // Cancel all is held: a click alone cancels nothing.
-    const all = panel.querySelector<HTMLButtonElement>('[data-transfers-cancel-all]')!;
-    act(() => all.click());
-    expect(sent.filter((m) => (m as { t: string }).t === 'download.cancel')).toEqual([]);
-    // Delete on a running one asks first.
-    const row = panel.querySelector<HTMLElement>(`[data-nav="${a}"]`)!;
-    act(() => row.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true })));
-    const req = dialog.useDialog.getState().current;
-    expect(req?.kind).toBe('confirm');
-    await act(async () => {
-      if (req?.kind === 'confirm') req.resolve(true);
-    });
-    expect(sent.at(-1)).toEqual({ t: 'download.cancel', id: a });
-    download.downloadEvent({ id: a, state: 'cancelled', sent: 0 });
-    download.downloadEvent({ id: b, state: 'done', sent: 1, total: 1 });
-    // No record of where it went: no Show or Open.
-    expect(panel.querySelector('[data-download-reveal]')).toBeNull();
-    expect(panel.querySelector('[data-download-open]')).toBeNull();
-    // Clear runs at once, with Undo.
-    act(() => download.useDownloads.getState().setPanel(true));
-    act(() => [...panel.querySelectorAll<HTMLButtonElement>('button')].find((x) => x.textContent === t('transfers.clear'))!.click());
-    expect(history()).toEqual([]);
-    const toast = store.useStore.getState().toasts.at(-1)!;
-    expect(toast.msg).toBe(t('downloads.cleared'));
-    act(() => toast.action!.run());
-    await flush();
-    expect(history().map((x) => x.id)).toEqual([b, a]);
-    act(() => panelRoot.unmount());
+    const panelRoot = renderPanel(panel);
+    try {
+      // Cancel all is held: a click alone cancels nothing; one without a
+      // pointer asks (the dialog takes the keyboard, the popover gives way).
+      const all = popover().querySelector<HTMLButtonElement>('[data-transfers-cancel-all]')!;
+      act(() => {
+        all.focus();
+        all.click();
+      });
+      expect(sent.filter((m) => (m as { t: string }).t === 'download.cancel')).toEqual([]);
+      const asked = dialog.useDialog.getState().current;
+      expect(asked?.kind === 'confirm' && asked.title).toBe(t('transfers.cancelAllTitle'));
+      await act(async () => {
+        if (asked?.kind === 'confirm') asked.resolve(false);
+      });
+      expect(sent.filter((m) => (m as { t: string }).t === 'download.cancel')).toEqual([]);
+      // Delete on a running one asks first.
+      act(() => Rows.showTransfers());
+      const row = popover().querySelector<HTMLElement>(`[role="row"][data-sel-id="download:${a}"]`)!;
+      act(() => {
+        row.focus();
+        row.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));
+      });
+      const req = dialog.useDialog.getState().current;
+      expect(req?.kind === 'confirm' && req.title).toBe(t('transfers.cancelConfirmTitle'));
+      await act(async () => {
+        if (req?.kind === 'confirm') req.resolve(true);
+      });
+      expect(sent.at(-1)).toEqual({ t: 'download.cancel', id: a });
+      await act(async () => {
+        download.downloadEvent({ id: a, state: 'cancelled', sent: 0 });
+        download.downloadEvent({ id: b, state: 'done', sent: 1, total: 1 });
+      });
+      act(() => Rows.showTransfers());
+      // No record of where it went: no Show or Open.
+      expect(popover().querySelector('[data-download-reveal]')).toBeNull();
+      expect(popover().querySelector('[data-download-open]')).toBeNull();
+      // Clear Finished runs at once, with Undo: the empty space's menu.
+      act(() => {
+        popover()
+          .querySelector('[data-collection-rows]')!
+          .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      });
+      const clear = (menuOf.useMenu.getState().menu?.entries ?? [])
+        .filter(menuOf.isItem)
+        .find((x) => x.label === t('transfers.clearFinished'))!;
+      act(() => menuOf.useMenu.setState({ menu: undefined }));
+      act(() => clear.run!());
+      expect(history()).toEqual([]);
+      const toast = store.useStore.getState().toasts.at(-1)!;
+      expect(toast.msg).toBe(t('transfers.cleared'));
+      act(() => toast.action!.run());
+      await flush();
+      expect(history().map((x) => x.id)).toEqual([b, a]);
+    } finally {
+      act(() => panelRoot.unmount());
+    }
   });
 
-  it('shows the downloads in the status bar', async () => {
+  it('shows the downloads as tasks in the popover, summed up by the status item', async () => {
     download.startDownload('gpu', ['/srv/a.txt']);
     download.downloadEvent({ id: id(clicked[0]), state: 'running', sent: 25, total: 100 });
     download.startDownload('gpu', ['/srv/dir']);
     const host = document.createElement('div');
     document.body.appendChild(host);
-    root = createRoot(host);
-    act(() => root!.render(createElement(Downloads.DownloadsTray)));
+    root = renderPanel(host);
     // An archive of unknown size leaves out the percentage.
-    expect(host.querySelector('.gui-count')?.textContent).toBe('2');
-    act(() => host.querySelector<HTMLButtonElement>('[data-transfers]')!.click());
-    expect([...host.querySelectorAll('.transfer-name')].map((x) => x.textContent)).toEqual(['a.txt', 'dir']);
-    expect(host.querySelectorAll('.transfer-bar.indeterminate')).toHaveLength(1);
-    expect(host.querySelector('.transfer-bar:not(.indeterminate) > div')?.getAttribute('style')).toContain('width: 25%');
-    act(() => host.querySelectorAll<HTMLButtonElement>('button[aria-label="Cancel download"]')[1].click());
+    expect(host.querySelector('[data-transfers-status]')?.textContent).toBe(t('ui.tasks.running', { n: 2 }));
+    const tasks = () => [...popover().querySelectorAll<HTMLElement>('.ui-task')];
+    expect(tasks().map((x) => x.querySelector('.ui-task-title')?.textContent)).toEqual(['a.txt', 'dir']);
+    expect(tasks().filter((x) => x.hasAttribute('data-indeterminate'))).toHaveLength(1);
+    expect(tasks()[0].querySelector('.ui-task-fill')?.getAttribute('style')).toContain('width: 25%');
+    act(() => tasks()[1].querySelector<HTMLButtonElement>('[data-action="cancel"]')!.click());
     expect(sent.at(-1)).toEqual({ t: 'download.cancel', id: id(clicked[1]) });
   });
 });

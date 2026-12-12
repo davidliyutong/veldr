@@ -8,6 +8,7 @@ The optional Cloud you host on Cloudflare (`cloud/`): accounts and an admin port
 - Signaling runs in a Durable Object per hub that keeps no state in memory, so it can hibernate between messages.
 - The Cloud carries no hublink plaintext and no notification content: Noise IK runs end to end above WebRTC, and the push relay accepts HPKE ciphertexts only ([SECURITY.md](../SECURITY.md)).
 - No mail server: accounts sign in with a password (optionally with TOTP) or through an external OIDC provider.
+- The account portal (`cloud/web`) draws with the web UI's design tokens and kit (`web/src/ui`), in the desktop app's settings layout on a wide window and the phone's on a narrow one ([52](../docs/features/52-ui-components.md#the-cloud-portal)), so building it needs the web UI's dependencies too (`make deps`).
 - Cloudflare Queues are optional; without them, push delivery runs inline (`ctx.waitUntil()`).
 - Committed `wrangler.toml` is a template without IDs or domains (`scripts/check.sh` fails otherwise). Your deployment's settings go to git-ignored `wrangler.local.toml`, which `make cloud-cf-init` (a new D1 database) or `make cloud-cf-config` (an existing one, `CF_D1_ID`) writes from the environment; secrets go to `wrangler secret put`.
 

@@ -10,7 +10,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { host } from '../../host';
 import { nativeViewsFor } from '../../lib/nativeViews';
-import { markNativeLoaded, slotElement, useFrames, type Frame } from '../../codeFrames';
+import { markNativeLoaded, slotElement, useFrames, type Frame } from './frames';
 
 /** Mounts and places a single isolated-origin VS Code `WebContentsView` for
  * `frame` without rendering any DOM element. */
@@ -67,11 +67,18 @@ export function NativeCodeFrame({ k, frame }: { k: string; frame: Frame }) {
   }, [k, frame.m, frame.folder, frame.load]);
 
   // Bind the mounted slot DOM element to the document's NativeViewCoordinator
-  // for rAF-coalesced `vscode.place(viewId, rect | null)` & `[data-float]` occlusion.
+  // for pre-paint microtask-coalesced `vscode.place(viewId, rect | null)` & `[data-float]` occlusion.
+  const hadHandleRef = useRef(false);
   useLayoutEffect(() => {
     const el = shown ? slotElement(k) : undefined;
     if (!el || !ready) {
-      host().vscode.place(k, null);
+      // When a previously registered coordinator handle just disposed, the
+      // coordinator already coalesced its hide after any incoming tab's show;
+      // avoid firing a duplicate synchronous hide ahead of the incoming view.
+      if (!hadHandleRef.current && ready) {
+        host().vscode.place(k, null);
+      }
+      hadHandleRef.current = false;
       return;
     }
     const coord = nativeViewsFor(el.ownerDocument);
@@ -80,6 +87,7 @@ export function NativeCodeFrame({ k, frame }: { k: string; frame: Frame }) {
       visible: true,
       place: (rect) => host().vscode.place(k, rect),
     });
+    hadHandleRef.current = true;
     return () => handle.dispose();
   }, [k, shown, ready]);
 

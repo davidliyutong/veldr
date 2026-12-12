@@ -22,7 +22,6 @@
         "ctrl+k",
         "ctrl+r",
         "ctrl+w",
-        "ctrl+z",
         "ctrl+space",
         "ctrl+backslash",
         "ctrl+bracketleft",
@@ -42,7 +41,6 @@
         "none",
         "run:pane.leave",
         "run:pane.leave",
-        "none",
         "none",
         "none",
         "none",
@@ -229,6 +227,56 @@
         "run:view.zoomIn",
         "run:view.zoomOut",
         "run:view.zoomReset",
+        "none"
+      ]
+    },
+    {
+      "description": "ctrl+z runs the window's undo history outside terminals on Windows and Linux",
+      "platforms": [
+        "windows",
+        "linux"
+      ],
+      "context": "terminal",
+      "strokes": [
+        "ctrl+z",
+        "ctrl+shift+z"
+      ],
+      "results": [
+        "run:app.undo",
+        "none"
+      ]
+    },
+    {
+      "description": "Undo's keys reach the program of a terminal that has the keyboard (ctrl+z suspends it)",
+      "platforms": [
+        "mac",
+        "windows",
+        "linux"
+      ],
+      "context": "shell",
+      "strokes": [
+        "ctrl+z",
+        "cmd+z"
+      ],
+      "results": [
+        "none",
+        "none"
+      ]
+    },
+    {
+      "description": "cmd+z runs the window's undo history outside terminals on macOS",
+      "platforms": [
+        "mac"
+      ],
+      "context": "terminal",
+      "strokes": [
+        "cmd+z",
+        "ctrl+z",
+        "cmd+shift+z"
+      ],
+      "results": [
+        "run:app.undo",
+        "none",
         "none"
       ]
     }

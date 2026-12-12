@@ -36,6 +36,15 @@ export const ID = 'vscode';
 export interface VSCodeOptions {
   /** The code-server release machines get (--code-server-version). */
   version?: string;
+  /** Dynamic code-server version & digest pin resolver (depsFeature.effectiveCodeServer). */
+  resolvePin?: () => {
+    readonly version: string;
+    readonly sha256: Readonly<Record<string, string>>;
+    readonly fallbackSha256?: string;
+    readonly source?: 'compiled' | 'manifest' | 'override';
+  };
+  /** Subscribe to dependency override / manifest updates to invalidate stale versions. */
+  onDepsChange?: (fn: () => void) => () => void;
   /** Download templates (--code-server-url, --extension-url). */
   tarballURL?: string;
   extensionURL?: string;
@@ -100,6 +109,7 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
       const artifacts = new Artifacts({
         logger: ctx.logger,
         version: o.version,
+        resolvePin: o.resolvePin,
         tarballURL: o.tarballURL,
         extensionURL: o.extensionURL,
         seedDirs: o.seedDirs,
@@ -243,6 +253,18 @@ export function vscodeFeatures(o: VSCodeOptions = {}): FeatureDef[] {
         if (atLeast(p.level, 'operate') && (!p.caller || p.caller.pluginLevel('vscode') !== undefined)) bridge.setTheme(m.kind);
       });
       ctx.agentStream(Op.Bridge, (m, conn) => void bridge.serve(m.id, conn));
+      if (o.onDepsChange) {
+        ctx.service('depsSync', async (signal) => {
+          const unsub = o.onDepsChange!(() => {
+            for (const id of cs.invalidateOnVersionChange()) armIdle(id);
+          });
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) return resolve();
+            signal.addEventListener('abort', () => resolve(), { once: true });
+          });
+          unsub();
+        });
+      }
       ctx.onForget((id) => {
         cs.forget(id);
         activity.forget(id);

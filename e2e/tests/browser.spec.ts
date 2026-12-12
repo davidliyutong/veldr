@@ -2,13 +2,13 @@
 // Web Apps acceptance (PLAN.md §5.6):
 //
 // 1. Browser pane (remote mode): blank tab focuses address bar without scanning
-//    ports, and Ports menu lazily probes `?probe=1` & opens Port Forwards panel.
+//    ports, and Ports (in the pane's header) lazily probes `?probe=1` & opens Port Forwards panel.
 // 2. Desktop app (offline local multi-identity test server on 127.0.0.1):
 //    - Login including popup login (`window.open` + `window.opener` + `window.close()`),
 //    - Daily action (creating & reading per-user notes),
 //    - Login persistence across a full desktop app restart,
 //    - Simultaneous 2-profile isolation (Alice & Bob logged in side-by-side with zero cross-leak),
-//    - Unknown App ID & unknown profile ID placeholders with "Open with default profile".
+//    - Unknown App ID & unknown profile ID placeholders that open the tab with another profile.
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
@@ -235,7 +235,7 @@ async function evalInWebContents<T>(desktop: Desktop, wcId: number, script: stri
 
 test('browser pane: blank tab focuses address bar, Ports lazily probes and opens Port Forwards panel', async ({ app }) => {
   // Open a new Browser tab via the new-tab chevron menu.
-  await app.locator('.new-tab-kinds').click();
+  await app.locator('[data-new-tab-kinds]').click();
   await app.getByRole('menuitem', { name: 'Browser' }).click();
 
   const addr = app.locator('.browser-address');
@@ -243,18 +243,24 @@ test('browser pane: blank tab focuses address bar, Ports lazily probes and opens
   await expect(addr).toBeFocused();
   await expect(app.getByTestId('browser-blank')).toBeVisible();
 
-  // Open Ports popover -> triggers lazy probe and shows "Manage forwards…" footer.
-  await app.getByRole('button', { name: 'Ports' }).click();
+  // Ports in the pane's header -> its popover reads the ports, its last item
+  // shows the Port Forwards panel.
+  await app.locator('.pane-header').getByRole('button', { name: 'Ports', exact: true }).click();
   const manageBtn = app.getByTestId('browser-manage-forwards');
   await expect(manageBtn).toBeVisible();
   await manageBtn.click();
 
   await expect(app.getByTestId('forwards-panel')).toBeVisible();
-  // Its header holds Refresh; its body the machine's ports in groups, or
-  // says that there are none.
+  // Its header holds Forward a Port, and Refresh in its "⋯".
   const panel = app.locator('.panel[data-panel="browser.forwards"]');
-  await expect(panel.getByRole('button', { name: 'Refresh' })).toBeVisible();
-  await expect(panel.locator('[data-group], .empty-note').first()).toBeVisible();
+  await expect(panel.locator('[data-panel-header]').getByRole('button', { name: 'Forward a Port' })).toBeVisible();
+  await panel.locator('[data-panel-header] [data-action-more]').click();
+  await expect(app.getByRole('menuitem', { name: 'Refresh' })).toBeVisible();
+  await app.keyboard.press('Escape');
+  // Its body: Forwarded, every machine's forwards, and Listening, whose head
+  // holds the machine whose ports it lists (the pane's, followed).
+  await expect(panel.locator('[data-group-head="forwarded"]')).toBeVisible();
+  await expect(panel.locator('[data-group-head="detected"] .ui-scope')).toBeVisible();
 });
 
 test('desktop multi-identity 4-point acceptance (popup login, daily action, restart persistence, 2-profile isolation) and unknown ID placeholders', async ({}, info) => {
@@ -416,7 +422,8 @@ test('desktop multi-identity 4-point acceptance (popup login, daily action, rest
     });
     // Bob's profile was removed -> active Bob tab shows unknown profile placeholder with recovery action.
     await expect(desktop.win.getByTestId('browser-unknown-profile')).toBeVisible({ timeout: 15_000 });
-    await expect(desktop.win.getByTestId('browser-open-default-profile')).toBeVisible();
+    // It offers the profiles there are (Default first) and opens the one chosen.
+    await expect(desktop.win.getByTestId('browser-open-profile')).toBeVisible();
 
     // Remove the MultiSite app definition -> recovery / switching to the Alice app tab shows unknown App placeholder.
     await desktop.api('PUT', '/api/web-apps', {
@@ -424,7 +431,7 @@ test('desktop multi-identity 4-point acceptance (popup login, daily action, rest
       profiles: [{ id: 'alice', name: 'Alice', color: '#3b82f6' }],
       apps: [],
     });
-    await desktop.win.getByTestId('browser-open-default-profile').click();
+    await desktop.win.getByTestId('browser-open-profile').click();
     await expect(desktop.win.getByTestId('browser-unknown-app')).toBeVisible({ timeout: 15_000 });
     await expect(desktop.win.getByTestId('browser-open-default-profile')).toBeVisible();
   } finally {
@@ -447,7 +454,7 @@ test.describe('the new-tab menu', () => {
       ],
     });
     const menuItems = async () => {
-      await app.getByRole('tablist', { name: 'Tabs' }).getByRole('button', { name: 'New tab menu' }).click();
+      await app.locator('[data-new-tab-kinds]').first().click();
       const menu = app.getByRole('menu');
       await expect(menu.getByRole('menuitem', { name: 'Terminal' })).toBeVisible();
       const names = (await menu.getByRole('menuitem').allTextContents()).map((s) => s.trim());

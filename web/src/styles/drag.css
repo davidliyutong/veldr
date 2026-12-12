@@ -8,7 +8,7 @@ body.dragging * {
   position: fixed;
   left: 0;
   top: 0;
-  z-index: 80;
+  z-index: calc(var(--ds-layer-drag) + 1);
   pointer-events: none;
   max-width: 260px;
   padding: 4px 10px;
@@ -27,7 +27,7 @@ body.dragging * {
 }
 .drop-marker {
   position: fixed;
-  z-index: 70;
+  z-index: var(--ds-layer-drag);
   pointer-events: none;
   border: 2px solid var(--accent);
   border-radius: var(--radius);

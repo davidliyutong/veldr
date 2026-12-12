@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { SLUG } from '#shared/lib/brand.ts';
 import { Notice, noticeMethod } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import {
@@ -146,7 +147,7 @@ describe('handoff compiler', () => {
           status: 'completed',
           rawInput: { command: 'git status --short' },
           content: [{ type: 'content', content: { type: 'text', text: 'M src/auth.ts\nA src/oauth.ts' } }],
-          _meta: { veldr: { exitCode: 0 } },
+          _meta: { [SLUG]: { exitCode: 0 } },
         },
       },
       {
@@ -161,7 +162,7 @@ describe('handoff compiler', () => {
           status: 'failed',
           rawInput: { cmd: ['bash', '-lc', 'bun test auth'] },
           content: [{ type: 'content', content: { type: 'text', text: 'FAIL auth.test.ts: expected 200 received 401' } }],
-          _meta: { veldr: { exitCode: 1 } },
+          _meta: { [SLUG]: { exitCode: 1 } },
         },
       },
       { seq: 5, t: chat.EventType.Turn, state: chat.TurnState.End, stopReason: 'end_turn' },
@@ -204,7 +205,7 @@ describe('handoff compiler', () => {
           status: 'failed',
           rawInput: { command: 'bun test oauth' },
           rawOutput: { stderr: 'OAuthError: invalid_grant during PKCE verification' },
-          _meta: { veldr: { exitCode: 1 } },
+          _meta: { [SLUG]: { exitCode: 1 } },
         },
       },
       {

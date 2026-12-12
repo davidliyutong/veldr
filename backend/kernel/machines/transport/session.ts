@@ -3,7 +3,7 @@
 // via QuicMux after a hitless transport upgrade.
 import { randomBytes } from 'node:crypto';
 import type { Duplex } from 'node:stream';
-import { MAX_BODY, readBody, readLine, writeLine, type Header, type Reply, type Stat } from '#shared/proto/agentproto/index.ts';
+import { MAX_BODY, Op, readBody, readLine, writeLine, type Header, type Reply, type Stat } from '#shared/proto/agentproto/index.ts';
 import { write } from '#shared/lib/streamio.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { isStreamMux, type MuxStream, type StreamMux, type TransportKind } from '#shared/proto/mux.ts';
@@ -52,6 +52,8 @@ export class Session {
   private waiters: Array<() => void> = [];
 
   private readonly closer?: () => void;
+  private readonly lost?: () => void | Promise<void>;
+  private livenessProbe: Promise<boolean> | null = null;
 
   /** Starts a session over conn (a StreamMux directly, or a raw Duplex wrapped
    * in Yamux). lost runs when the session ends on its own (the connection
@@ -59,6 +61,7 @@ export class Session {
    * with close() or after suppressLost(). */
   constructor(conn: Duplex | StreamMux, closer?: () => void, lost?: () => void | Promise<void>) {
     this.closer = closer;
+    this.lost = lost;
     this.mux = isStreamMux(conn) ? conn : new Yamux(conn, true);
     this.transport = this.mux.kind;
     if (this.mux.sendDatagram) {
@@ -95,6 +98,31 @@ export class Session {
     void this.finish(new Error('closed'));
   }
 
+  /** Actively verifies peer responsiveness (e.g. after OS wake-from-sleep).
+   * Uses mux.ping when available (Yamux), otherwise a read-only Op.Hello
+   * request (QUIC). On failure, tears down the session via finish(..., lost)
+   * so any stuck SSH ControlMaster is stopped and the machine reconnects
+   * immediately instead of waiting for background keepalive timeouts. */
+  probeLiveness(timeoutMs = 5_000): Promise<boolean> {
+    if (this.ended) return Promise.resolve(false);
+    if (this.livenessProbe) return this.livenessProbe;
+    const probe = (async () => {
+      try {
+        if (this.mux.ping) await this.mux.ping(timeoutMs);
+        else await this.request({ op: Op.Hello }, { timeoutMs });
+        return !this.ended;
+      } catch (e) {
+        await this.finish(e instanceof Error ? e : new Error('liveness probe failed'), this.lostSuppressed ? undefined : this.lost);
+        return false;
+      }
+    })();
+    this.livenessProbe = probe;
+    void probe.finally(() => {
+      if (this.livenessProbe === probe) this.livenessProbe = null;
+    });
+    return probe;
+  }
+
   /** Resolves when the session ends. */
   done(): Promise<void> {
     return this.ended ? Promise.resolve() : new Promise((r) => this.waiters.push(r));
@@ -121,33 +149,65 @@ export class Session {
   ): Promise<{ conn: AgentStream; reply: Reply }> {
     const { signal } = opts;
     if (signal?.aborted) throw signal.reason;
-    const st = await this.mux.open();
-    // Avoid unhandled 'error' events when abort/timeout destroys st before
-    // Reader attaches or after reader.release() detaches its listener.
-    st.on('error', () => {});
+    let st: MuxStream | undefined;
     let timedOut = false;
+    let abandoned = false;
+    let rejectOpen: ((err: unknown) => void) | null = null;
     const timer = setTimeout(() => {
       timedOut = true;
-      st.destroy(new Error('timeout'));
+      if (st) st.destroy(new Error('timeout'));
+      else {
+        abandoned = true;
+        rejectOpen?.(new AgentError(`agent ${h.op}: no reply in time`));
+      }
     }, opts.timeoutMs ?? replyTimeoutMs);
-    const onAbort = () => st.destroy(new Error('aborted'));
-    signal?.addEventListener('abort', onAbort, { once: true });
-    const reader = new Reader(st);
-    const failed = (e: unknown): never => {
-      reader.release();
-      closeStream(st);
-      if (signal?.aborted) throw signal.reason;
-      if (timedOut) throw new AgentError(`agent ${h.op}: no reply in time`);
-      throw new AgentError(`agent ${h.op}: ${(e as Error).message}`);
+    const onAbort = () => {
+      if (st) st.destroy(new Error('aborted'));
+      else {
+        abandoned = true;
+        rejectOpen?.(signal!.reason);
+      }
     };
+    signal?.addEventListener('abort', onAbort, { once: true });
     try {
+      const opened = await new Promise<MuxStream>((resolve, reject) => {
+        rejectOpen = reject;
+        this.mux.open().then(
+          (s) => {
+            if (abandoned) {
+              closeStream(s);
+              return;
+            }
+            rejectOpen = null;
+            st = s;
+            // Avoid unhandled 'error' events when abort/timeout destroys st before
+            // Reader attaches or after reader.release() detaches its listener.
+            s.on('error', () => {});
+            resolve(s);
+          },
+          (err) => {
+            if (abandoned) return;
+            rejectOpen = null;
+            reject(err);
+          },
+        );
+      });
+      const reader = new Reader(opened);
+      const failed = (e: unknown): never => {
+        reader.release();
+        closeStream(opened);
+        if (signal?.aborted) throw signal.reason;
+        if (timedOut) throw new AgentError(`agent ${h.op}: no reply in time`);
+        throw new AgentError(`agent ${h.op}: ${(e as Error).message}`);
+      };
       if (signal?.aborted) failed(signal.reason);
-      await writeLine(st, h).catch(failed);
-      if (opts.body?.length) await write(st, opts.body).catch(failed);
+      if (timedOut) failed(new Error('timeout'));
+      await writeLine(opened, h).catch(failed);
+      if (opts.body?.length) await write(opened, opts.body).catch(failed);
       const rep = await readLine<Reply>(reader).catch(failed);
       if (!rep.ok) {
         reader.release();
-        closeStream(st);
+        closeStream(opened);
         throw new AgentError(`agent ${h.op}: ${rep.error ?? ''}`, rep);
       }
       if (rep.entries_length && rep.entries_length > 0) {
@@ -156,8 +216,9 @@ export class Session {
         rep.entries = (await readBody(reader, rep.entries_length).catch(failed)) as Stat[];
         rep.entries_length = 0;
       }
-      return { conn: { stream: st, reader }, reply: rep };
+      return { conn: { stream: opened, reader }, reply: rep };
     } finally {
+      rejectOpen = null;
       clearTimeout(timer);
       signal?.removeEventListener('abort', onAbort);
     }

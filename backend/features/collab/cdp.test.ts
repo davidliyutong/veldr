@@ -278,7 +278,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
 
     // 1. Even Full Access in same workspace MUST ask for user approval with reason 'browser_automation'.
     const pendingCall = mcp('sess_a', 'browser_act', { viewId: 'bv_1', action: 'click', selector: '#submit' });
-    await Bun.sleep(20);
+    await waitFor('pending browser_act approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
     const pending = service.approvals.list({ pendingOnly: true });
     expect(pending).toHaveLength(1);
     expect(pending[0]).toMatchObject({
@@ -367,7 +367,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
 
     // 4. Denied approval rejects cleanly with approval_denied and never reaches bridge.
     const denyCall = mcp('sess_a', 'browser_act', { viewId: 'bv_1', action: 'screenshot' });
-    await Bun.sleep(20);
+    await waitFor('pending deny approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
     const denyAppr = service.approvals.list({ pendingOnly: true })[0]!;
     await req(`/api/p/collab/approvals/${denyAppr.id}`, {
       method: 'POST',
@@ -431,7 +431,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
 
     // Disabling MCP while awaiting browser_act approval immediately cancels approval & rejects call.
     const inflight = mcp('s_off', 'browser_act', { viewId: 'bv_1', action: 'snapshot' });
-    await Bun.sleep(20);
+    await waitFor('inflight approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
     expect(service.approvals.list({ pendingOnly: true })).toHaveLength(1);
     service.setWorkspace('local', 'ws_off', { mcpEnabled: false });
     const cancelled = await inflight;
@@ -503,7 +503,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
 
     // Start browser_act awaiting approval, then Desktop emits user_takeover -> resolves immediately as user_takeover!
     const waitingOp = online.mcp('s1', 'browser_act', { viewId: 'bv_live', action: 'click', x: 10, y: 20 });
-    await Bun.sleep(20);
+    await waitFor('pending takeover approval', () => online.service.approvals.list({ pendingOnly: true }).length === 1);
     expect(online.service.approvals.list({ pendingOnly: true })).toHaveLength(1);
     mock.emitTakeover({ kind: 'user_takeover', viewId: 'bv_live', reason: 'user_input', at: Date.now() });
     const takenRes = await waitingOp;
@@ -733,7 +733,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
       action: 'navigate',
       url: 'https://docs.example.com/next',
     });
-    await Bun.sleep(20);
+    await waitFor('nav approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
     const navAppr = service.approvals.list({ pendingOnly: true })[0]!;
     service.approvals.resolve(navAppr.id, 'approve', 'desktop');
     const navRes = await navCall;
@@ -742,7 +742,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
 
     // 3. Untracked view refused cleanly by Desktop.
     const untrackedCall = callViaNode(nodeRelay, 'browser_act', { viewId: 'bv_ghost', action: 'snapshot' });
-    await Bun.sleep(20);
+    await waitFor('untracked approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
     service.approvals.resolve(service.approvals.list({ pendingOnly: true })[0]!.id, 'approve', 'desktop');
     const untrackedRes = await untrackedCall;
     expect(untrackedRes.isError).toBe(false);
@@ -754,9 +754,9 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
       action: 'wait_for_selector',
       selector: '#trigger-takeover',
     });
-    await Bun.sleep(20);
+    await waitFor('wait_for_selector approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
     service.approvals.resolve(service.approvals.list({ pendingOnly: true })[0]!.id, 'approve', 'desktop');
-    await Bun.sleep(20);
+    await waitFor('inflight takeover trigger', () => inflightTakeoverTrigger !== undefined);
     expect(inflightTakeoverTrigger).toBeDefined();
     inflightTakeoverTrigger!();
     const waitRes = await waitCall;
@@ -828,7 +828,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
     });
 
     parent.send({ t: 'start', start: {} as HubStart });
-    for (let i = 0; i < 50 && !capturedControl; i++) await Bun.sleep(5);
+    await waitFor('captured control channel', () => capturedControl !== undefined);
     expect(capturedControl).toBeDefined();
     expect(capturedControl!.transportKind).toBe('stdio');
 
@@ -853,7 +853,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
       t: 'rpc_event',
       event: { event: 'browser.takeover', data: { kind: 'user_takeover', viewId: 'stdio_v1', reason: 'user_input', at: 1234 } },
     });
-    for (let i = 0; i < 50 && receivedEvents.length === 0; i++) await Bun.sleep(5);
+    await waitFor('takeover event over stdio', () => receivedEvents.length > 0);
     expect(receivedEvents).toEqual([{ kind: 'user_takeover', viewId: 'stdio_v1', reason: 'user_input', at: 1234 }]);
 
     parent.send({ t: 'stop' });
@@ -996,7 +996,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
     expect(read.body).toMatchObject({ status: 'ok', viewId: 'bv_remote', text: 'Remote guide content' });
 
     const actPromise = callRemote('browser_act', { viewId: 'bv_remote', action: 'snapshot' });
-    await Bun.sleep(20);
+    await waitFor('remote browser_act approval', () => service.approvals.list({ pendingOnly: true }).length === 1);
     service.approvals.resolve(service.approvals.list({ pendingOnly: true })[0]!.id, 'approve', 'paired-desktop');
     const actRes = await actPromise;
     expect(actRes.isError).toBe(false);
@@ -1229,7 +1229,7 @@ describe('P9 Backend CDP browser automation authorization & bridges (§10 + §9.
 
     // A browser_act of the owner's agent: Bob may not decide it, the owner's windows do.
     const acting = viaNode(ownerAgent, 'browser_act', { viewId: 'bv_owner', action: 'snapshot' });
-    for (let i = 0; i < 100 && service.approvals.list({ pendingOnly: true }).length === 0; i++) await Bun.sleep(5);
+    await waitFor('owner agent approval', () => service.approvals.list({ pendingOnly: true }).length > 0);
     const pending = service.approvals.list({ pendingOnly: true })[0]!;
     const decide = (decision: string, peer: Parameters<typeof req>[2]) =>
       req(`/api/p/collab/approvals/${pending.id}`, { method: 'POST', body: JSON.stringify({ decision }) }, peer);

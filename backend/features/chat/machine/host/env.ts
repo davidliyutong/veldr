@@ -9,6 +9,7 @@
 import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { posix } from 'node:path';
+import { lookPath as lookPathIn } from '#shared/host/path.ts';
 import { ENV_PREFIX } from '#shared/lib/brand.ts';
 import { AGENT_SESSION_VARS } from '#machine/env.ts';
 import type { Logger } from '#shared/lib/log.ts';
@@ -328,15 +329,6 @@ export function agentEnv(user: Env, extra: Record<string, string> | undefined, d
   return env;
 }
 
-async function isExecutable(p: string): Promise<boolean> {
-  try {
-    const st = await stat(p);
-    return st.isFile() && (st.mode & 0o111) !== 0;
-  } catch {
-    return false;
-  }
-}
-
 /** Whether p is a directory. */
 export async function isDir(p: string): Promise<boolean> {
   try {
@@ -350,15 +342,8 @@ export async function isDir(p: string): Promise<boolean> {
  * slash in PATH's absolute directories, an absolute path as it is;
  * anything else is not found. The absolute path of an executable file, or
  * null. */
-export async function lookPath(file: string, env: Env): Promise<string | null> {
-  if (file === '') return null;
-  if (file.includes('/')) return posix.isAbsolute(file) && (await isExecutable(file)) ? file : null;
-  for (const d of (env.PATH ?? '').split(':')) {
-    if (!posix.isAbsolute(d)) continue;
-    const p = posix.join(d, file);
-    if (await isExecutable(p)) return p;
-  }
-  return null;
+export function lookPath(file: string, env: Env): Promise<string | null> {
+  return lookPathIn(file, env.PATH ?? '');
 }
 
 /** The user's home directory; "" when unknown. */

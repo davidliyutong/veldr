@@ -8,14 +8,16 @@ import { defineFeature } from '#kernel/feature.ts';
 import { Registry } from '#kernel/machines/registry.ts';
 import { loadSpecs, LOCAL_ID, type State } from '#kernel/machines/spec.ts';
 import { authCommand } from '#kernel/machines/transport/ssh.ts';
+import type { Askpass } from '#kernel/machines/transport/askpass.ts';
+import type { SSHSecrets } from '#features/vault/ops/ssh.ts';
 import type { Pty, SpawnPty } from '#kernel/pty.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import {
   agentDialer,
   checkGuarded,
   localSpec,
   running,
-  sleep,
   sshSpec,
   TEST_ORIGIN,
   testHub,
@@ -398,6 +400,7 @@ test('mutating routes are guarded', async () => {
     'GET /api/ssh/hosts',
     'POST /api/m/:id/auth/login',
     'POST /api/machines',
+    'POST /api/machines/resume',
     'PUT /api/m/:id/enabled',
     'PUT /api/m/:id/label',
     'PUT /api/m/:id/target',
@@ -476,7 +479,7 @@ function fakePty(spawned: string[][] = [], sizes: Array<{ cols: number; rows: nu
         setTimeout(() => {
           for (const l of listeners) l(out);
           exit(0);
-        }, 5);
+        }, 0);
       },
       resize() {},
       kill: () => void kills++,
@@ -566,7 +569,7 @@ describe('ssh login', () => {
     expect(sizes[1]).toEqual({ cols: 100, rows: 24 });
     const kills = pty.kills();
     p2.b.close();
-    await sleep(10);
+    await waitFor('pty killed on close', () => pty.kills() === kills + 1);
     expect(pty.kills()).toBe(kills + 1);
   });
 
@@ -596,7 +599,7 @@ describe('ssh login', () => {
   // A process that stays silent for >100 ms before exiting (for example ssh
   // connecting to a refusing port on a busy host) still has its buffered PTY
   // output drained when data arrives shortly after exited resolves.
-  test('drains PTY output arriving shortly after a delayed exit', async () => {
+  extended('drains PTY output arriving shortly after a delayed exit', async () => {
     const spawn: SpawnPty = () => {
       const listeners: Array<(d: Uint8Array) => void> = [];
       const exited = new Promise<number>((resolve) => {
@@ -653,14 +656,14 @@ describe('pages', () => {
     };
     const p1 = connect();
     const p2 = connect();
-    await sleep(10);
+    await waitFor('initial machines list', () => p1.got.length >= 1 && p2.got.length >= 1);
     expect(p1.got[0]).toMatchObject({ t: 'machines', list: [{ id: LOCAL_ID }, { id: 'gpu' }] });
     p2.send({ t: 'active', idle: 0 });
     p1.send({ t: 'active', idle: 10_000 });
-    await sleep(10);
+    await new Promise((r) => setTimeout(r, 0));
     machines.publishAgent({ m: 'gpu', data: { state: 'done' } });
     machines.get('gpu')!.setLabel('GPU');
-    await sleep(10);
+    await waitFor('agent and label updates', () => p1.got.length >= 3 && p2.got.length >= 2);
     expect(p1.got.slice(1)).toEqual([
       { t: 'agent', m: 'gpu', data: { state: 'done' }, sound: false },
       { t: 'machine', state: expect.objectContaining({ id: 'gpu', label: 'GPU' }) },
@@ -668,15 +671,15 @@ describe('pages', () => {
     expect(p2.got[1]).toEqual({ t: 'agent', m: 'gpu', data: { state: 'done' }, sound: true });
     // A page that left follows nothing.
     p2.close();
-    await sleep(10);
+    await new Promise((r) => setTimeout(r, 0));
     const n = p2.got.length;
     machines.publishAgent({ m: 'gpu', data: 2 });
-    await sleep(10);
+    await waitFor('p1 got second agent event', () => p1.got.length >= 4);
     expect(p2.got.length).toBe(n);
     // Adding broadcasts the list.
     const res = await t.request('POST', '/api/machines', { body: '{"target":"new"}' });
     expect(res.status).toBe(201);
-    await sleep(10);
+    await waitFor('updated machines list', () => p1.got.at(-1)?.t === 'machines');
     expect(p1.got.at(-1)).toMatchObject({ t: 'machines', list: [{ id: LOCAL_ID }, { id: 'gpu' }, { target: 'new' }] });
   });
 
@@ -704,12 +707,13 @@ describe('pages', () => {
       }),
     );
     b.adopt(() => ({ message: (m) => void scoped.push(JSON.parse(m as string)) }));
-    await sleep(10);
+    await waitFor('initial list', () => scoped.length >= 1);
     machines.publishAgent({ m: 'gpu', data: { terminal: 't1', agent: 'claude', agent_status: 'blocked' } });
     machines.publishAgent({ m: LOCAL_ID, data: { terminal: 't2', agent: 'claude', agent_status: 'blocked' } });
     machines.publishAgent({ m: 'gpu', data: { chat: 'c1', agent: 'claude', agent_status: 'blocked' } });
     machines.publishAgent({ m: LOCAL_ID, data: { chat: 'c2', agent: 'claude', agent_status: 'blocked' } });
-    await sleep(10);
+    await waitFor('allowed agent events', () => scoped.filter((x) => x.t === 'agent').length === 2);
+    await new Promise((r) => setTimeout(r, 0));
     const told = scoped
       .filter((x) => x.t === 'agent')
       .map((x) => {
@@ -764,7 +768,7 @@ describe('pages', () => {
     machines.get('box')!.setLabel('BOX');
     machines.publishAgent({ m: 'gpu', data: { terminal: 't1', agent: 'claude', agent_status: 'blocked' } });
     machines.publishAgent({ m: 'box', data: { terminal: 't2', agent: 'claude', agent_status: 'blocked' } });
-    await sleep(10);
+    await waitFor('machine and agent events', () => alice.length >= 3 && bob.length >= 3);
     const told = (got: Array<Record<string, unknown>>) =>
       got.slice(1).map((x) => `${x.t}:${x.t === 'machine' ? (x.state as State).id : x.t === 'machines' ? ids(x.list).join(',') : x.m}`);
     expect([told(alice), told(bob)]).toEqual([
@@ -774,16 +778,22 @@ describe('pages', () => {
     // Alice is granted box too: her page gets the list again, and box's
     // states from then on; bob's grant goes for another one: his page
     // gets the new list and nothing more of box.
+    const aliceLists = alice.filter((x) => x.t === 'machines').length;
+    const bobLists = bob.filter((x) => x.t === 'machines').length;
     t.access.setGrant({ subject: 'alice', tag: 'machine:box', level: 'view' });
     t.access.setGrant({ subject: 'bob', tag: 'machine:gpu', level: 'view' });
     t.access.deleteGrant('bob', 'machine:box');
-    await sleep(10);
+    await waitFor(
+      'grant-updated lists',
+      () => alice.filter((x) => x.t === 'machines').length > aliceLists && bob.filter((x) => x.t === 'machines').length >= bobLists + 2,
+    );
     expect(ids(alice.filter((x) => x.t === 'machines').at(-1)!.list)).toEqual(['gpu', 'box']);
     expect(ids(bob.filter((x) => x.t === 'machines').at(-1)!.list)).toEqual(['gpu']);
     const [na, nb] = [alice.length, bob.length];
     machines.get('box')!.setLabel('Box');
     machines.publishAgent({ m: 'box', data: { terminal: 't2', agent: 'claude', agent_status: 'done' } });
-    await sleep(10);
+    await waitFor('alice got box events', () => alice.length >= na + 2);
+    await new Promise((r) => setTimeout(r, 0));
     expect([told(alice.slice(na - 1)), told(bob.slice(nb - 1))]).toEqual([['machine:box', 'agent:box'], []]);
     expect(await listed('bob')).toEqual(['gpu']);
   });
@@ -814,10 +824,10 @@ describe('pages', () => {
       return (msg: object) => b.send(JSON.stringify(msg));
     };
     page('owner', 'mobile')({ t: 'retry', m: 'gpu' });
-    await sleep(20);
+    await waitFor('denied.retry audited', () => t.audit.records().some((r) => r.event === 'denied.retry'));
     expect(wakes).toBe(0);
     page('owner', 'desktop')({ t: 'retry', m: 'gpu' });
-    await sleep(20);
+    await waitFor('desktop wake', () => wakes === 1);
     expect(wakes).toBe(1);
     expect(
       t.audit
@@ -851,14 +861,14 @@ describe('pages', () => {
       return (msg: object) => b.send(JSON.stringify(msg));
     };
     page(true)({ t: 'retry', m: 'x' });
-    await sleep(100);
+    await waitFor('denied.retry audited', () => t.audit.records().some((r) => r.event === 'denied.retry'));
     expect([first.closed, m.live() === first, wakes]).toEqual([false, true, 0]);
     expect(t.audit.records().find((r) => r.event === 'denied.retry')).toMatchObject({ machine: 'x', remote: '10.0.0.1' });
     const send = page(false);
     send({ t: 'retry', m: 'nope' });
     send({ t: 'retry' });
     send({ t: 'retry', m: 'x' });
-    await sleep(20);
+    await waitFor('writable wake', () => wakes === 1);
     expect([wakes, m.live() === first]).toEqual([1, true]);
   });
 
@@ -883,7 +893,7 @@ describe('pages', () => {
       return (msg: object) => b.send(JSON.stringify(msg));
     };
     page(true)({ t: 'stop', m: 'x' });
-    await sleep(50);
+    await waitFor('denied.stop audited', () => t.audit.records().some((r) => r.event === 'denied.stop'));
     expect(m.state().stopped).toBeUndefined();
     expect(t.audit.records().find((r) => r.event === 'denied.stop')).toMatchObject({ machine: 'x', remote: '10.0.0.1' });
 
@@ -893,7 +903,121 @@ describe('pages', () => {
     send({ t: 'stop', m: 'x' });
     await waitFor('stopped', () => m.state().status === 'error' && m.state().stopped === true && m.state().retrying === undefined);
     const count = dials;
-    await sleep(70);
+    await new Promise((r) => setTimeout(r, 0));
     expect([dials, m.state().enabled]).toEqual([count, true]);
+  });
+
+  // POST /api/machines/resume requires operate+, resumes only SSH machines the
+  // caller may manage, and skips viewers.
+  test('POST /api/machines/resume resumes permitted SSH machines and refuses viewers', async () => {
+    const f = fixture();
+    const resumed: string[] = [];
+    for (const m of f.machines.list()) {
+      const orig = m.resume.bind(m);
+      m.resume = () => {
+        const ok = orig();
+        if (ok) resumed.push(m.id);
+        return ok;
+      };
+    }
+    const denied = await f.viewer().request('POST', '/api/machines/resume');
+    expect(denied.status).toBe(403);
+    expect(resumed).toEqual([]);
+
+    const ok = await f.rw.request('POST', '/api/machines/resume');
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ ok: true, resumed: 2 });
+    expect(resumed.sort()).toEqual(['extra', 'gpu']);
+  });
+
+  // POST /api/machines/resume skips disabled, stopped and unusable SSH machines
+  // without counting them or clearing their saved-secret quiet cooldowns; active
+  // SSH machines have their cooldown cleared, and WS retry clears quiet on retry.
+  test('POST /api/machines/resume skips disabled/stopped/unusable SSH machines and clears quiet only for resumed ones and on retry', async () => {
+    const loginCalls: string[] = [];
+    const fakeAskpass = {
+      supported: true,
+      login: async (o: { target: string }) => {
+        loginCalls.push(o.target);
+        // Fail before reaching any prompt so SSHLogins puts the machine into quiet cooldown.
+        return { ok: false, code: 'failed' as const, detail: 'unreachable' };
+      },
+    } as unknown as Askpass;
+    const fakeSecrets = {
+      state: () => 'open',
+      infos: () => [],
+      save: async () => {},
+      forget: async () => false,
+      use: async (_id: string, target: string) => [{ kind: 'password' as const, prompt: `${target}'s password:`, take: async () => 'pw' }],
+    } as unknown as SSHSecrets;
+
+    const specs = [
+      localSpec(),
+      sshSpec('gpu', 'u@gpu'),
+      sshSpec('stopped', 'u@stopped'),
+      { ...sshSpec('off', 'u@off'), enabled: false },
+      sshSpec('bad', '-oProxyCommand=x'),
+    ];
+    const machines = testMachines(specs);
+    machines.get('stopped')!.stop();
+
+    const t = testHub({
+      features: [
+        machinesFeature({
+          home: () => '',
+          controlDir: '/tmp/ctl',
+          askpass: fakeAskpass,
+          secrets: () => fakeSecrets,
+          loginTiming: { autoRetryMs: 60_000 },
+        }),
+      ],
+      machines,
+    });
+    const ac = new AbortController();
+    const tryAuto = (id: string) => machines.storedLogin!(machines.get(id)!.spec(), ac.signal);
+
+    // Put active, stopped and disabled SSH machines into quiet cooldown.
+    for (const id of ['gpu', 'stopped', 'off']) expect(await tryAuto(id)).toBe(false);
+    expect(loginCalls).toEqual(['u@gpu', 'u@stopped', 'u@off']);
+    // Second call is suppressed by quiet cooldown for all three.
+    for (const id of ['gpu', 'stopped', 'off']) expect(await tryAuto(id)).toBe(false);
+    expect(loginCalls).toEqual(['u@gpu', 'u@stopped', 'u@off']);
+
+    // POST /api/machines/resume only resumes 'gpu' (skips local, stopped, off, bad).
+    const res = await t.request('POST', '/api/machines/resume');
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true, resumed: 1 });
+
+    // Only 'gpu' had its quiet cooldown cleared; 'stopped' and 'off' stay quiet.
+    loginCalls.length = 0;
+    for (const id of ['gpu', 'stopped', 'off']) expect(await tryAuto(id)).toBe(false);
+    expect(loginCalls).toEqual(['u@gpu']);
+
+    // A viewer's WS retry is refused and does not clear quiet on 'stopped'.
+    const page = (level: Level) => {
+      const { a, b } = channelPair();
+      a.adopt((ch) => t.hub.pages.connect(ch, { client: 'remote', level, who: { remote: '10.0.0.1' } }));
+      b.adopt(() => ({ message: () => {} }));
+      return (msg: object) => b.send(JSON.stringify(msg));
+    };
+    page('view')({ t: 'retry', m: 'stopped' });
+    await waitFor('denied.retry audited', () => t.audit.records().some((r) => r.event === 'denied.retry'));
+    loginCalls.length = 0;
+    expect(await tryAuto('stopped')).toBe(false);
+    expect(loginCalls).toEqual([]);
+
+    // An operator/admin WS retry clears quiet cooldown and wakes 'stopped'.
+    const stoppedM = machines.get('stopped')!;
+    let woken = 0;
+    const origWake = stoppedM.wake.bind(stoppedM);
+    stoppedM.wake = () => {
+      woken++;
+      origWake();
+    };
+    page('operate')({ t: 'retry', m: 'stopped' });
+    await waitFor('stopped woken by retry', () => woken === 1);
+    loginCalls.length = 0;
+    expect(await tryAuto('stopped')).toBe(false);
+    expect(loginCalls).toEqual(['u@stopped']);
   });
 });

@@ -5,7 +5,9 @@ import { channelPair, type Message } from './channel.ts';
 import { defineFeature, type FeatureContext } from './feature.ts';
 import { Fail } from './fail.ts';
 import { jsonBody } from './http/app.ts';
-import { agentDialer, localSpec, running, sleep, sshSpec, testHub, testMachines, waitFor } from './testing.ts';
+import { agentDialer, localSpec, running, sshSpec, testHub, testMachines, waitFor } from './testing.ts';
+
+const flush = () => new Promise<void>((r) => setTimeout(r, 0));
 
 const stops: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -294,6 +296,7 @@ describe('the rest of the context', () => {
   test('broadcast, forget, services', async () => {
     const forgotten: string[] = [];
     let ctx!: FeatureContext;
+    let serviceStarted = false;
     let serviceEnded = false;
     const f = defineFeature({
       id: 'p',
@@ -304,6 +307,7 @@ describe('the rest of the context', () => {
         });
         c.onForget((id) => void forgotten.push(id));
         c.service('loop', async (signal) => {
+          serviceStarted = true;
           await new Promise((r) => signal.addEventListener('abort', r, { once: true }));
           serviceEnded = true;
         });
@@ -319,7 +323,7 @@ describe('the rest of the context', () => {
     b.adopt(() => ({ message: (m) => void received.push(m) }));
     ctx.broadcast({ hello: 1 }, 'm1');
     ctx.broadcast('two');
-    await sleep(10);
+    await waitFor('broadcasts', () => received.length === 2);
     expect(received.map((m) => JSON.parse(m as string))).toEqual([
       { t: 'plugin', plugin: 'p', m: 'm1', data: { hello: 1 } },
       { t: 'plugin', plugin: 'p', m: '', data: 'two' },
@@ -329,7 +333,7 @@ describe('the rest of the context', () => {
     expect(forgotten).toEqual(['gone', 'gone2']);
 
     const stop = running(t.hub);
-    await sleep(10);
+    await waitFor('service started', () => serviceStarted);
     expect(serviceEnded).toBe(false);
     await stop();
     expect(serviceEnded).toBe(true);
@@ -398,7 +402,7 @@ describe('the rest of the context', () => {
 
     // Hub shutdown cleans up remaining listeners.
     const stop = running(t.hub);
-    await sleep(10);
+    await flush();
     await stop();
     t.setSetting('plugins.fa.enabled', false);
     t.setSetting('custom.fc', true);
@@ -453,7 +457,7 @@ describe('the rest of the context', () => {
     // 1. Starts disabled: gated service must NOT start, while default service runs.
     const stop = running(t.hub);
     await waitFor('default service started', () => alwaysRunning);
-    await sleep(20);
+    await flush();
     expect(timeline).toEqual([]);
     expect(signals).toHaveLength(0);
 
@@ -471,7 +475,7 @@ describe('the rest of the context', () => {
 
     // Toggle back on BEFORE run 1 finishes its cleanup.
     t.setSetting('plugins.worker.enabled', true);
-    await sleep(20);
+    await flush();
     expect(timeline).toEqual(['start:1', 'aborted:1']);
 
     // Finish run 1 cleanup -> run 2 spawns immediately with a fresh AbortController.
@@ -544,7 +548,7 @@ describe('the rest of the context', () => {
     });
     const stop = running(t.hub);
     await waitFor('always-on service started', () => alwaysStarted);
-    await sleep(15);
+    await flush();
     expect(gatedStarted).toBe(false);
     await stop();
     expect(gatedStarted).toBe(false);

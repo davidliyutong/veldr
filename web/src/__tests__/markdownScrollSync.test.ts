@@ -72,6 +72,19 @@ describe('Markdown source-line attributes & sanitize security invariant', () => 
     root = createRoot(host);
   });
 
+  /** Waits for fn a tick at a time, each inside act: the formulas' and
+   * diagrams' renderers load lazily, and their updates land where React
+   * expects them (vi.waitFor would leave gaps outside act between its tries). */
+  const until = async (fn: () => boolean) => {
+    const deadline = Date.now() + 5000;
+    while (!fn() && Date.now() < deadline) {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+    expect(fn()).toBe(true);
+  };
+
   afterEach(async () => {
     await act(async () => root.unmount());
     host.remove();
@@ -81,7 +94,7 @@ describe('Markdown source-line attributes & sanitize security invariant', () => 
     await act(async () => {
       root.render(createElement(Markdown, props));
     });
-    await vi.waitFor(() => expect(host.querySelector('.markdown-plain')).toBeNull(), { timeout: 5000 });
+    await until(() => host.querySelector('.markdown-plain') === null);
   };
 
   it('attaches exact 1-based data-src-line / data-src-line-end across all block types with frontmatter offset', async () => {
@@ -145,8 +158,12 @@ describe('Markdown source-line attributes & sanitize security invariant', () => 
     ]);
     expect(attr(host.querySelector('hr'))).toEqual(['27', '27']);
     expect(attr(host.querySelector('.md-math-display'))).toEqual(['29', '31']);
-    await vi.waitFor(() => expect(host.querySelector('[data-kind="mermaid"]')).not.toBeNull(), { timeout: 5000 });
+    await until(() => host.querySelector('[data-kind="mermaid"]') !== null);
     expect(attr(host.querySelector('[data-kind="mermaid"]'))).toEqual(['33', '36']);
+    // Let the lazy renderers finish, so their updates land inside the test.
+    await until(
+      () => host.querySelector('.md-math-display .katex-mock') !== null && host.querySelector('[data-kind="mermaid"] svg') !== null,
+    );
   });
 
   it('security invariant: strips forged raw HTML data-src-line attributes and only emits parser-derived lines', async () => {

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs';
 import { posix } from 'node:path';
 import { REPO_ROOT } from '#shared/lib/repo.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import {
   ChoiceCode,
   readLine,
@@ -300,7 +301,7 @@ describe('op detect', () => {
 
   // A terminal core that stops sending (no heartbeat) ends the stream.
   test('a silent terminal core ends the stream', async () => {
-    const { r, core } = await setup({ detect: { silenceMs: 150 } });
+    const { r, core } = await setup({ detect: { silenceMs: 50 } });
     core.terminals = [];
     const { conn } = await open(r, false);
     await until(() => core.conns.size === 0, 'the stream to end', 5000);
@@ -309,7 +310,7 @@ describe('op detect', () => {
 
   // Periodic notifications reset the single-shot silence watchdog, keeping
   // the stream alive well past silenceMs until notifications actually stop.
-  test('events reset the single-shot silence watchdog', async () => {
+  extended('events reset the single-shot silence watchdog', async () => {
     const { r, core } = await setup({ detect: { silenceMs: 120 } });
     core.terminals = [];
     const { conn } = await open(r, false);

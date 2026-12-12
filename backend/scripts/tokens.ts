@@ -92,8 +92,33 @@ export interface Tokens {
    * lengths of its rows, bars, controls and keys in CSS pixels at that
    * root, written in rem. */
   touch: { root: number; size: Record<string, number> };
-  font: { root: number; size: Record<string, number> };
+  /** The desktop's root font size, which the sizes and font sizes are in
+   * rem of; the Cloud Portal's root under a mouse (portalRoot); and the
+   * font sizes in CSS pixels at the root, written in rem. */
+  font: { root: number; portalRoot: number; size: Record<string, number> };
+  /** The stacking order of what floats over the content (z-index), from
+   * the lowest: a layer always covers the ones below it, whichever opened
+   * last, so each is one distinct number. */
+  layer: Record<string, number>;
+  /** How long, in milliseconds, what appears takes to enter and to leave;
+   * no time at all when the user asks for reduced motion. */
+  motion: Record<string, number>;
+  /** The densities other than the base one (compact, the sizes of `size`):
+   * the sizes each one changes, in the same pixels. */
+  density: Record<string, Record<string, number>>;
+  /** The contrasts other than the standard one: the colors of `color` each
+   * one changes, in both themes. */
+  contrast: Record<string, { color: Record<string, Themed> }>;
 }
+
+/** The layers the overlay stack registers overlays in (web/src/ui/overlay.ts
+ * OverlayLayer), each drawing the overlays opened in it up to STACK_DEPTH
+ * above it (overlay.ts DEPTH). */
+export const STACKED_LAYERS = ['tooltip', 'popover', 'dialog', 'notification'] as const;
+export const STACK_DEPTH = 99;
+
+/** The value of <html data-motion> that takes all motion away. */
+export const REDUCED_MOTION = 'reduced';
 
 const HEX = /^#[0-9a-f]{6}$/;
 const TOKEN_NAME = /^[a-z][a-zA-Z0-9]*$/;
@@ -174,8 +199,12 @@ export function parse(text: string): Tokens {
     'size',
     'touch',
     'font',
+    'layer',
+    'motion',
+    'density',
+    'contrast',
   ]);
-  const font = object(raw.font ?? {}, 'font', ['root', 'size']);
+  const font = object(raw.font ?? {}, 'font', ['root', 'portalRoot', 'size']);
   const touch = object(raw.touch ?? {}, 'touch', ['root', 'size']);
   const term = object(raw.terminal ?? {}, 'terminal', ['light', 'dark']);
   if (!Array.isArray(raw.themes ?? [])) throw new Error('themes is not a list');
@@ -198,7 +227,15 @@ export function parse(text: string): Tokens {
     metric: group(raw.metric, 'metric', number),
     size: group(raw.size, 'size', number),
     touch: { root: touch.root === undefined ? 0 : number(touch.root, 'touch.root'), size: group(touch.size, 'touch.size', number) },
-    font: { root: font.root === undefined ? 0 : number(font.root, 'font.root'), size: group(font.size, 'font.size', number) },
+    font: {
+      root: font.root === undefined ? 0 : number(font.root, 'font.root'),
+      portalRoot: font.portalRoot === undefined ? 0 : number(font.portalRoot, 'font.portalRoot'),
+      size: group(font.size, 'font.size', number),
+    },
+    layer: group(raw.layer, 'layer', number),
+    motion: group(raw.motion, 'motion', number),
+    density: group(raw.density, 'density', (v, what) => group(v, what, number)),
+    contrast: group(raw.contrast, 'contrast', (v, what) => ({ color: group(object(v, what, ['color']).color, `${what}.color`, themed) })),
   };
   const groups: Record<string, object> = {
     color: t.color,
@@ -211,17 +248,52 @@ export function parse(text: string): Tokens {
     size: t.size,
     'touch.size': t.touch.size,
     'font.size': t.font.size,
+    layer: t.layer,
+    motion: t.motion,
+    ...Object.fromEntries(Object.entries(t.density).map(([d, sizes]) => [`density.${d}`, sizes])),
+    ...Object.fromEntries(Object.entries(t.contrast).map(([c, level]) => [`contrast.${c}.color`, level.color])),
   };
   for (const g of keys(groups)) {
     const names = keys(groups[g]!);
     if (names.length === 0) throw new Error(`${g} has no tokens`);
     for (const n of names) if (!TOKEN_NAME.test(n)) throw new Error(`${g}.${n}: names are camelCase letters and digits`);
   }
+  // Densities and contrasts name an HTML attribute's value.
+  for (const [g, names] of [
+    ['density', keys(t.density)],
+    ['contrast', keys(t.contrast)],
+  ] as const)
+    for (const n of names) if (!TOKEN_NAME.test(n)) throw new Error(`${g}.${n}: names are camelCase letters and digits`);
   for (const [n, c] of Object.entries(t.syntax))
     if (c.light.alpha !== 1 || c.dark.alpha !== 1) throw new Error(`syntax.${n}: syntax colors are opaque`);
-  for (const g of [t.metric, t.size, t.touch.size, t.font.size])
+  for (const g of [t.metric, t.size, t.touch.size, t.font.size, t.layer, t.motion, ...Object.values(t.density)])
     for (const [n, v] of Object.entries(g)) if (v <= 0) throw new Error(`${n} must be positive`);
+  const layers = new Map<number, string>();
+  for (const n of keys(t.layer)) {
+    const z = t.layer[n]!;
+    if (!Number.isInteger(z)) throw new Error(`layer.${n} is a whole number`);
+    if (layers.has(z)) throw new Error(`layer.${n}: the same as layer.${layers.get(z)}`);
+    layers.set(z, n);
+  }
+  // The overlay stack draws an overlay up to STACK_DEPTH above its layer
+  // (web/src/ui/overlay.ts): it must stay below the next layer up.
+  const levels = [...layers.keys()].sort((a, b) => a - b);
+  for (const n of STACKED_LAYERS) {
+    const z = t.layer[n];
+    const above = z === undefined ? undefined : levels.find((v) => v > z);
+    if (z !== undefined && above !== undefined && above - z <= STACK_DEPTH)
+      throw new Error(
+        `layer.${n}: more than ${STACK_DEPTH} below layer.${layers.get(above)}, which the overlays stacked in it would cover`,
+      );
+  }
+  // A density or a contrast changes what the base defines, which every
+  // rule already reads, rather than adding tokens no rule would name.
+  for (const [d, sizes] of Object.entries(t.density))
+    for (const n of keys(sizes)) if (!Object.hasOwn(t.size, n)) throw new Error(`density.${d}.${n}: no such size`);
+  for (const [c, level] of Object.entries(t.contrast))
+    for (const n of keys(level.color)) if (!Object.hasOwn(t.color, n)) throw new Error(`contrast.${c}.color.${n}: no such color`);
   if (t.font.root <= 0) throw new Error('font.root must be positive');
+  if (t.font.portalRoot <= 0) throw new Error('font.portalRoot must be positive');
   if (t.touch.root <= 0) throw new Error('touch.root must be positive');
   if (t.themes.length === 0) throw new Error('themes has no themes');
   const seen = new Set<string>();
@@ -287,7 +359,11 @@ const rem = (px: number, root: number) => num(Math.round((px / root) * 10000) / 
 /** web/src/tokens.css in the form Prettier keeps. The dark theme is the
  * default and <html data-theme="light"> selects the light one, as in
  * web/src/styles/base.css; <html data-accent="id"> selects a color theme
- * other than the first, <html data-material="id"> a material. */
+ * other than the first, <html data-material="id"> a material,
+ * <html data-density="id"> a density other than the base,
+ * <html data-contrast="id"> a contrast other than the standard, and
+ * <html data-motion="reduced"> takes the motion away (web/src/appearance.ts
+ * sets them from the settings). */
 export function renderCSS(t: Tokens): string {
   let b = `/* ${HEADER} */\n`;
   const pick = (c: Themed, light: boolean) => (light ? c.light : c.dark);
@@ -318,10 +394,17 @@ export function renderCSS(t: Tokens): string {
       for (const n of keys(t.metric)) b += `  --ds-metric-${kebab(n)}: ${num(t.metric[n]!)}px;\n`;
       for (const n of keys(t.size)) b += `  --ds-size-${kebab(n)}: ${rem(t.size[n]!, t.font.root)};\n`;
       for (const n of keys(t.font.size)) b += `  --ds-font-size-${kebab(n)}: ${rem(t.font.size[n]!, t.font.root)};\n`;
+      // The Cloud Portal's root font size under a mouse (the touch root
+      // under a finger): a page read in a browser, larger than the
+      // desktop's root, which the rems above are of.
+      b += `  --ds-font-portal-root: ${num(t.font.portalRoot)}px;\n`;
       // The touch sizes are in rem of the touch root, the root font size
-      // of the pages that set it (the Mobile PWA).
+      // of the pages that set it (the Mobile PWA, the Cloud Portal on a
+      // touch screen).
       b += `  --ds-touch-root: ${num(t.touch.root)}px;\n`;
       for (const n of keys(t.touch.size)) b += `  --ds-touch-${kebab(n)}: ${rem(t.touch.size[n]!, t.touch.root)};\n`;
+      for (const n of keys(t.layer)) b += `  --ds-layer-${kebab(n)}: ${num(t.layer[n]!)};\n`;
+      for (const n of keys(t.motion)) b += `  --ds-motion-${kebab(n)}: ${num(t.motion[n]!)}ms;\n`;
     }
     b += '}\n';
   };
@@ -340,6 +423,29 @@ export function renderCSS(t: Tokens): string {
   // The see-through materials: <html data-material="id"> while the
   // desktop app draws one (web/src/styles/material.css).
   for (const m of t.materials.slice(1)) b += `:root[data-material='${m.id}'] {\n  --ds-material-chrome: ${num(m.chrome!)};\n}\n`;
+  // A density changes sizes alone, the same in both themes.
+  for (const d of keys(t.density)) {
+    b += `:root[data-density='${d}'] {\n`;
+    for (const n of keys(t.density[d]!)) b += `  --ds-size-${kebab(n)}: ${rem(t.density[d]![n]!, t.font.root)};\n`;
+    b += '}\n';
+  }
+  // A contrast's dark colors come after the light theme's defaults, which
+  // are as specific, and its light ones are more specific than both.
+  for (const c of keys(t.contrast)) {
+    for (const [selector, light] of [
+      [`:root[data-contrast='${c}']`, false],
+      [`:root[data-contrast='${c}'][data-theme='light']`, true],
+    ] as const) {
+      b += `${selector} {\n`;
+      for (const n of keys(t.contrast[c]!.color)) b += `  --ds-color-${kebab(n)}: ${css(pick(t.contrast[c]!.color[n]!, light))};\n`;
+      b += '}\n';
+    }
+  }
+  // What enters or leaves does so at once; a rule that animates takes its
+  // duration from these, so it needs no media query of its own.
+  b += `:root[data-motion='${REDUCED_MOTION}'] {\n`;
+  for (const n of keys(t.motion)) b += `  --ds-motion-${kebab(n)}: 0ms;\n`;
+  b += '}\n';
   return b;
 }
 

@@ -372,6 +372,10 @@ export class Desktop {
           [`${PREFIX}AGENT_DIR`]: paths.agents,
           [`${PREFIX}SEED_DIR`]: o.codeServerSeed,
           ...(screenshotMode ? { [`${PREFIX}SCREENSHOT_MODE`]: '1' } : {}),
+          // macOS: the app's windows stay hidden in the background and never
+          // take focus (electron-ready-gate.cjs); E2E_FOREGROUND=1 shows them
+          // as the app would, to watch a run.
+          E2E_WINDOWS: process.platform === 'darwin' && process.env.E2E_FOREGROUND !== '1' ? 'background' : undefined,
           // Use this launch's isolated Xvfb display when headless on Linux so
           // parallel workers never share X11 focus/pointer, else forward the
           // caller's display and Xauthority since HOME is isolated.

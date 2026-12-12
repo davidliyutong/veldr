@@ -4,13 +4,23 @@
 // button). The tap that ends a long press opens nothing. Holds to confirm
 // are explicit buttons, never rows, so a row's long press is always its
 // menu, or its check mark where it has none or its list selects
-// (docs/features/53-mobile-pwa.md#selecting-rows).
+// (docs/features/53-mobile-pwa.md#selecting-rows). A press that starts on
+// one of the row's own controls (its "⋯", Approve) is that control's: its
+// hold, or its hint (the kit's Tooltip shows a control's on a long press).
 import { useEffect, useRef, type MouseEvent, type PointerEvent } from 'react';
 import { LONG_PRESS_MS } from '../terminal/gestures.ts';
 import { hintSeen } from './GestureHint.tsx';
 
 /** How far a finger may move and still hold (px). */
 const SLOP_PX = 10;
+
+/** Whether a press on target is one of a row's own controls, not the row:
+ * a control in it other than the row's own button (the kit's ListRow
+ * `.ui-row-main`). */
+function onControl(target: EventTarget | null): boolean {
+  const el = target instanceof Element ? target.closest('button, a, input, select, textarea, [role="button"]') : null;
+  return !!el && !el.classList.contains('ui-row-main');
+}
 
 export interface LongPressHandlers {
   readonly onPointerDown: (e: PointerEvent) => void;
@@ -47,7 +57,7 @@ export function useLongPress(onLong: (() => void) | undefined): Partial<LongPres
   };
   return {
     onPointerDown: (e) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || onControl(e.target)) return;
       fired.current = false;
       start.current = { x: e.clientX, y: e.clientY };
       clearTimeout(timer.current);
@@ -62,7 +72,7 @@ export function useLongPress(onLong: (() => void) | undefined): Partial<LongPres
     onPointerLeave: cancel,
     onContextMenu: (e) => {
       e.preventDefault();
-      if (!fired.current) fire();
+      if (!fired.current && !onControl(e.target)) fire();
     },
     onClickCapture: (e) => {
       if (!fired.current) return;

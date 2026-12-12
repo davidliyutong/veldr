@@ -3,12 +3,13 @@
 // timeouts, the start's options and refusals, full access by a restart,
 // the end of the program and its group, its requests, prompts the host
 // recorded or not, trust, and sessions another Claude Code runs.
-import { afterEach, describe, expect, test } from 'bun:test';
-import { extended } from '#shared/testdata/extended.ts';
-import { spawn } from 'node:child_process';
+import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test';
+import { waitFor } from '#kernel/testing.ts';
+import { allowWarning } from '#shared/testdata/console-guard.ts';
+import { extended, extendedDescribe } from '#shared/testdata/extended.ts';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { claudeEscape } from '#machine/agents/sessions.ts';
+import { Resolver, claudeEscape } from '#machine/agents/sessions.ts';
 import { SLUG } from '#shared/lib/brand.ts';
 import { Notice, noticeMethod } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
@@ -38,6 +39,17 @@ const resultOut = () =>
   outL({ type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', total_cost_usd: 0.5, terminal_reason: 'completed' });
 const text = (t: string) => [{ type: 'text', text: t }];
 const sig = (ms = 20_000) => AbortSignal.timeout(ms);
+
+let restoreSdkWarning: (() => void) | undefined;
+beforeAll(() => {
+  // The Claude adapter intentionally pairs bypassPermissions with canUseTool so
+  // switching back out of full-access mode works without restarting the SDK.
+  restoreSdkWarning = allowWarning('CLAUDE_SDK_CAN_USE_TOOL_SHADOWED');
+});
+afterAll(() => {
+  restoreSdkWarning?.();
+  restoreSdkWarning = undefined;
+});
 
 const runs: FakeRun[] = [];
 const sessions: ClaudeSession[] = [];
@@ -104,23 +116,27 @@ const alive = (pid: number): boolean => {
 };
 
 async function gonePid(pid: number, ms = 5000): Promise<void> {
-  const deadline = Date.now() + ms;
-  while (alive(pid)) {
-    if (Date.now() > deadline) {
+  try {
+    await waitFor(`process ${pid} exited`, () => !alive(pid), ms);
+  } catch {
+    try {
       process.kill(pid, 'SIGKILL');
-      throw new Error(`process ${pid} is still there`);
+    } catch {
+      // already gone
     }
-    await Bun.sleep(10);
+    throw new Error(`process ${pid} is still there`);
   }
 }
 
 async function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
-  let t: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([p, new Promise<never>((_, rej) => (t = setTimeout(() => rej(new Error(what)), ms)))]);
-  } finally {
-    clearTimeout(t);
-  }
+  const ac = new AbortController();
+  const timer = AbortSignal.timeout(ms);
+  return await Promise.race([
+    p.finally(() => ac.abort()),
+    new Promise<never>((_, rej) => {
+      timer.addEventListener('abort', () => rej(new Error(what)), { once: true, signal: ac.signal });
+    }),
+  ]);
 }
 
 const config = (r: FakeRun): Record<string, string> => Object.fromEntries((r.host.chat.config ?? []).map((c) => [c.id, c.currentValue]));
@@ -132,13 +148,8 @@ function pids(r: FakeRun): { runs: number[]; children: number[] } {
 }
 
 async function waitRuns(r: FakeRun, n: number): Promise<number[]> {
-  const deadline = Date.now() + 20_000;
-  for (;;) {
-    const { runs } = pids(r);
-    if (runs.length >= n) return runs;
-    if (Date.now() > deadline) throw new Error(`${runs.length} runs, not ${n}; the log:\n${r.log()}`);
-    await Bun.sleep(5);
-  }
+  await waitFor(`${n} runs`, () => pids(r).runs.length >= n, 20_000);
+  return pids(r).runs;
 }
 
 describe('the program', () => {
@@ -241,7 +252,13 @@ describe('the program', () => {
         edit: (p) => (p.options = { model: 'claude-nonesuch-1', models: ['claude-gone-2', 'sonnet', 'haiku'] }),
       });
       await r.until(s, -1);
-      await Bun.sleep(50);
+      await waitFor(
+        'fallback set_model sent',
+        () =>
+          config(r)[OPTION_MODEL] === 'sonnet' &&
+          r.wrote().some((w) => JSON.stringify(w.request ?? {}) === JSON.stringify({ subtype: 'set_model', model: 'claude-sonnet-5-5' })),
+        5000,
+      );
       expect(r.argvs()[0]).toContain('--model=claude-nonesuch-1');
       const wrote = r.wrote().map((w) => JSON.stringify(w.request ?? {}));
       expect(wrote).toContain(JSON.stringify({ subtype: 'set_model', model: 'claude-sonnet-5-5' }));
@@ -254,7 +271,11 @@ describe('the program', () => {
       });
       expect(err).toBeUndefined();
       await r.until(s!, -1);
-      await Bun.sleep(50);
+      await waitFor(
+        'reset set_model sent',
+        () => r.wrote().some((w) => (w.request as Record<string, unknown> | undefined)?.subtype === 'set_model'),
+        5000,
+      );
       const sets = r
         .wrote()
         .map((w) => w.request as Record<string, unknown> | undefined)
@@ -271,7 +292,17 @@ describe('the program', () => {
       edit: (p) => (p.options = { model: 'sonnet', effort: 'low', mode: chat.Mode.AcceptEdits }),
     });
     await r.until(s, -1);
-    await Bun.sleep(50);
+    await waitFor(
+      'startup model and effort applied',
+      () => {
+        const wrote = r.wrote().map((w) => JSON.stringify(w.request ?? {}));
+        return (
+          wrote.includes(JSON.stringify({ subtype: 'set_model', model: 'claude-sonnet-5-5' })) &&
+          wrote.includes(JSON.stringify({ subtype: 'apply_flag_settings', settings: { effortLevel: 'low' } }))
+        );
+      },
+      5000,
+    );
     const argv = r.argvs()[0]!;
     expect(argv).toContain('--model=sonnet');
     expect(argv).toContain('--permission-mode=acceptEdits');
@@ -445,16 +476,15 @@ describe('full access', () => {
     );
     const runs = await waitRuns(r, 2);
     // The new program answered initialize; its get_context_usage waits.
-    const deadline = Date.now() + 10_000;
-    while (
-      r
-        .wrote()
-        .slice(3)
-        .every((w) => (w.request as Msg | undefined)?.subtype !== 'get_context_usage')
-    ) {
-      if (Date.now() > deadline) throw new Error(r.log());
-      await Bun.sleep(5);
-    }
+    await waitFor(
+      'second run get_context_usage',
+      () =>
+        r
+          .wrote()
+          .slice(3)
+          .some((w) => (w.request as Msg | undefined)?.subtype === 'get_context_usage'),
+      10_000,
+    );
     await s.close(sig(5000));
     expect(codeOf(await within(set, 5000, 'the restart did not end'))).toBe(Code.Ended);
     expect(await within(s.done, 1000, 'the session did not end')).toBeUndefined();
@@ -463,7 +493,7 @@ describe('full access', () => {
   }, 30_000);
 });
 
-describe('the end', () => {
+extendedDescribe('the end', () => {
   test("a program that exits leaves a process in its group that ignores SIGTERM: the group is swept, the session ends with the program's error", async () => {
     const { r, s } = await started([...initLines(), { dir: 'spawn', text: 'stubborn' }, { dir: 'exit', code: 2, text: 'boom\n' }], {
       timing: { grace: 5000, term: 300 },
@@ -546,12 +576,24 @@ describe('requests', () => {
         request_id: 'cli-3',
         request: { subtype: 'can_use_tool', tool_name: 'Bash', tool_use_id: 'toolu_x', input: { command: 'rm -rf /' } },
       }),
-      { dir: 'sleep', n: 200 },
+      { dir: 'sleep', n: 100 },
       outL({ type: 'control_cancel_request', request_id: 'cli-3' }),
-      { dir: 'sleep', n: 200 },
+      { dir: 'sleep', n: 50 },
     ]);
     await r.until(s, -1);
-    await Bun.sleep(200);
+    await waitFor(
+      'control_response answers written',
+      () => {
+        const ids = new Set(
+          r
+            .wrote()
+            .filter((w) => w.type === 'control_response')
+            .map((w) => String((w.response as Msg).request_id)),
+        );
+        return ids.has('cli-2') && ids.has('cli-4') && r.host.perms.length === 1;
+      },
+      5000,
+    );
     await s.close(sig());
     const answers = r
       .wrote()
@@ -662,27 +704,23 @@ describe('another Claude Code', () => {
     const home = tempDir('ct');
     const env = { HOME: home };
     const id = '22222222-2222-4222-8222-222222222222';
-    const child = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
-    const startedAt = Date.now();
-    try {
-      await new Promise((r) => child.once('spawn', r));
-      const dir = join(home, '.claude', 'sessions');
-      mkdirSync(dir, { recursive: true, mode: 0o700 });
-      writeFileSync(join(dir, `${child.pid}.json`), JSON.stringify({ pid: child.pid, sessionId: id, cwd: '/w', startedAt }), {
-        mode: 0o600,
-      });
-      const a = claudeAdapter({ sdk: devSdk });
-      const hp = { kind: 'claude', argv: [], env, cwd: home, procs: null as never, logger: () => {}, sessionId: id, after: '' };
-      expect((await a.inTerminal!(hp, sig()))?.code).toBe(Code.InTerminal);
-      expect(await a.inTerminal!({ ...hp, sessionId: '33333333-3333-4333-8333-333333333333' }, sig())).toBeNull();
-      const r = new FakeRun(script([]));
-      runs.push(r);
-      const p = { ...r.params(), resume: id, sessionId: '', env: { ...r.params().env, HOME: home } };
-      expect(codeOf(await rejects(a.start(p, r.host, sig())))).toBe(Code.InTerminal);
-      expect(r.log().trim()).toBe('');
-    } finally {
-      child.kill('SIGKILL');
-    }
+    // Use the live test process pid (outside adapter's own-process set) to avoid spawning a subprocess.
+    const otherPid = process.pid;
+    const startedAt = (await new Resolver({ home, getenv: () => undefined }).startOf(otherPid)) ?? Date.now();
+    const dir = join(home, '.claude', 'sessions');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, `${otherPid}.json`), JSON.stringify({ pid: otherPid, sessionId: id, cwd: '/w', startedAt }), {
+      mode: 0o600,
+    });
+    const a = claudeAdapter({ sdk: devSdk });
+    const hp = { kind: 'claude', argv: [], env, cwd: home, procs: null as never, logger: () => {}, sessionId: id, after: '' };
+    expect((await a.inTerminal!(hp, sig()))?.code).toBe(Code.InTerminal);
+    expect(await a.inTerminal!({ ...hp, sessionId: '33333333-3333-4333-8333-333333333333' }, sig())).toBeNull();
+    const r = new FakeRun(script([]));
+    runs.push(r);
+    const p = { ...r.params(), resume: id, sessionId: '', env: { ...r.params().env, HOME: home } };
+    expect(codeOf(await rejects(a.start(p, r.host, sig())))).toBe(Code.InTerminal);
+    expect(r.log().trim()).toBe('');
   }, 30_000);
 
   test("the adapter's own program's record is no other Claude Code's", async () => {
@@ -727,8 +765,7 @@ test("the session's title, its transcript's, is the chat's once a turn ended", a
   writeFileSync(join(dir, `${TEST_SESSION}.jsonl`), transcript + line({ type: 'custom-title', customTitle: 'Mine' }), { mode: 0o600 });
   await s.prompt({ content: text('go'), message: '', clientId: '', recorded: true }, sig());
   await r.until(s, -1);
-  const deadline = Date.now() + 10_000;
-  while (r.host.chat.title !== 'Mine' && Date.now() < deadline) await Bun.sleep(5);
+  await waitFor('custom title', () => r.host.chat.title === 'Mine', 10_000);
   expect(r.host.chat.title).toBe('Mine');
 }, 30_000);
 

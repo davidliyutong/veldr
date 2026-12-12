@@ -49,13 +49,13 @@ test.describe('on the demo clock', () => {
   await panel.locator('input[type=password]').nth(0).fill(PASSPHRASE);
   await panel.locator('input[type=password]').nth(1).fill(PASSPHRASE);
   await panel.locator('.vault-gate button.primary').click();
-  await expect(panel.locator('.vault-session')).toBeVisible();
+  await expect(panel.locator('[data-vault-gate="session"]')).toBeVisible();
   for (const [name, value, description] of [
     ['HF_TOKEN', 'demo-only-not-a-token', 'Model registry on gpu-server'],
     ['DATABASE_URL', 'postgres://demo.invalid/nanogpt', 'Training metrics database'],
     ['API_BASE_URL', 'https://api.example.com', 'Shared evaluation endpoint'],
   ]) {
-    await panel.locator('.vault-toolbar button.primary').click();
+    await panel.getByRole('button', { name: 'Add Variable' }).click();
     const dialog = app.getByRole('dialog', { name: 'New Variable' });
     await dialog.getByLabel('Name').fill(name);
     await dialog.getByLabel('Value', { exact: true }).fill(value);
@@ -72,10 +72,10 @@ test.describe('on the demo clock', () => {
     'vault',
     async () => {
       const shown = app.locator('.pane .vault');
-      const gate = shown.locator('.vault-gate');
-      const session = shown.locator('.vault-session');
+      const gate = shown.locator('[data-vault-gate="locked"]');
+      const session = shown.locator('[data-vault-gate="session"]');
       // After the language's reload the pane draws its vault's state some
-      // moments later: locked (the gate) or unlocked, never neither.
+      // moments later: locked (the gate's bar) or unlocked, never neither.
       await expect(gate.or(session).first()).toBeVisible();
       if (await gate.isVisible()) {
         await gate.locator('input[type=password]').fill(PASSPHRASE);
@@ -87,7 +87,7 @@ test.describe('on the demo clock', () => {
       await expect(shown.locator('.vault-list')).not.toContainText('demo-only-not-a-token');
     },
     true,
-    '.pane .vault .vault-session',
+    '.pane .vault [data-vault-gate="session"]',
   );
 });
 
@@ -97,7 +97,7 @@ test.describe('on the demo clock', () => {
   await openInPane(app, 'monitor');
   await expect(app.locator('.monitor-tm')).toContainText('python');
   await capture(app, remoteClient.desktop, 'monitor', async () => {
-    await app.locator('.monitor-proc-row[data-pid="2400"]').click();
+    await app.locator('.monitor-tm [role="row"][data-sel-id="2400"]').click();
     await expect(app.locator('.monitor-tm-detail')).toContainText('train.py');
     const status = app.locator('.monitor-status-item');
     if ((await status.getAttribute('aria-expanded')) !== 'true') await status.click();

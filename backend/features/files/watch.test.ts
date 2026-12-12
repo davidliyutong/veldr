@@ -160,7 +160,7 @@ describe('file watches', () => {
     const fw = hubWatches(n, { ready: () => ready });
     const a = page();
     fw.set(a.w, 'm1', ['/nfs/a.pdf']);
-    await new Promise((r) => setTimeout(r, 30));
+    await new Promise((r) => setTimeout(r, 0));
     expect(n.streams.length).toBe(0);
     ready = true;
     fw.machineChanged('m1');

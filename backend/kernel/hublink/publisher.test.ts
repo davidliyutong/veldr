@@ -25,6 +25,7 @@ import { createHub } from '../hub.ts';
 import { Guard } from '../http/guard.ts';
 import { Machines } from '../machines/manager.ts';
 import { Registry } from '../machines/registry.ts';
+import { waitFor } from '../testing.ts';
 import { authorizedKeysPrefix, HubPublisher, offerUrlsFor, type PublisherHost, type PublisherSystem } from './publisher.ts';
 import { RemoteErrorCode } from './remote-types.ts';
 import { HublinkServer } from './server.ts';
@@ -352,16 +353,20 @@ describe('the endpoints follow the settings', () => {
     await r.publisher.start();
     const url = r.publisher.status().wss.bound!;
     const reloaded = () => r.records.filter((x) => x.event === 'remote.publish' && x.state === 'cert_reloaded');
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(reloaded()).toEqual([]);
     // The certificate files changed (wss.ts certChanged): Bun's TLS server
     // cannot swap it, so the endpoint starts again.
     const internals = r.publisher as unknown as { wss: { certChanged(): boolean } };
     const first = internals.wss;
-    let changed = 1;
-    first.certChanged = () => changed-- > 0;
-    for (let i = 0; i < 200 && reloaded().length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 10));
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    let checks = 0;
+    let trigger = 0;
+    first.certChanged = () => {
+      checks++;
+      return trigger > 0 ? trigger-- > 0 : false;
+    };
+    await waitFor('unchanged cert checks', () => checks >= 2);
+    expect(reloaded()).toEqual([]);
+    trigger = 1;
+    await waitFor('cert reloaded', () => reloaded().length > 0 && internals.wss !== first);
     expect(internals.wss).not.toBe(first);
     expect(r.publisher.status().wss).toMatchObject({ listening: true, bound: url });
     expect(reloaded()).toEqual([
@@ -430,10 +435,7 @@ describe('the endpoints follow the settings', () => {
     const cert2 = generateSelfSignedCert({ dnsNames: ['second.example'] });
     writeFileSync(certPath, cert2.certPem);
     writeFileSync(keyPath, cert2.keyPem);
-    const deadline = Date.now() + 3000;
-    while (r.publisher.status().wss.cert?.dnsNames[0] !== 'second.example' && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+    await waitFor('cert reloaded', () => r.publisher.status().wss.cert?.dnsNames[0] === 'second.example', 3000);
     expect(r.publisher.status().wss.cert?.dnsNames).toEqual(['second.example']);
 
     await r.publisher.close();

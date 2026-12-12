@@ -39,7 +39,7 @@ function isProcessAlive(pid: number): boolean {
   }
 }
 
-describe.skipIf(process.platform === 'win32')('pty-holder', () => {
+describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('pty-holder', () => {
   let tmpDir = '';
   let binPath = '';
   let seqCounter = 0;

@@ -3,6 +3,7 @@
 import { afterAll, expect, test } from 'bun:test';
 import { statSync } from 'node:fs';
 import { Fail, offline } from '#kernel/fail.ts';
+import { waitFor } from '#kernel/testing.ts';
 import { COST_FRESH } from './cost.ts';
 import { pace, windowIDs } from './history.ts';
 import type { Account, CostParams } from './protocol.ts';
@@ -384,7 +385,8 @@ test('requests share a machine’s scan; a request that gives up does not wait',
     return report({ files: 1 });
   };
   const all = Promise.all([t.report(30, 0), t.report(30, 0), t.report(30, 0)]);
-  await Bun.sleep(20);
+  await waitFor('first cost scan in flight', () => calls === 1);
+  await new Promise((r) => setTimeout(r, 0));
   expect(t.u.spend.flights.size).toBe(1);
   release();
   await all;
@@ -396,12 +398,14 @@ test('requests share a machine’s scan; a request that gives up does not wait',
   expect(calls).toBe(2);
   let unblock!: () => void;
   const block = new Promise<void>((r) => (unblock = r));
+  let entered = false;
   t.f.cost = async () => {
+    entered = true;
     await block;
     return report({});
   };
   const bg = t.report(1, 0);
-  await Bun.sleep(5);
+  await waitFor('second cost scan in flight', () => entered);
   expect(t.u.spend.flights.size).toBe(1);
   const ac = new AbortController();
   ac.abort();
@@ -942,9 +946,12 @@ test('Spend.report does not cache stale pre-disable state when invalidated mid-f
   let releaseBox!: () => void;
   const boxGate = new Promise<void>((r) => (releaseBox = r));
   let localCalls = 0;
+  let localDone = false;
+  let boxEntered = false;
   t.f.cost = async (m) => {
     if (m === 'local') {
       localCalls++;
+      localDone = true;
       return report({
         etag: `local-${localCalls}`,
         files: 1,
@@ -952,6 +959,7 @@ test('Spend.report does not cache stale pre-disable state when invalidated mid-f
         rows: [{ day: '2026-11-16', provider: 'claude', model: 'claude-opus-4-6', cost: 1, requests: 1, priced: true }],
       });
     }
+    boxEntered = true;
     await boxGate;
     return report({
       etag: 'box-1',
@@ -961,7 +969,8 @@ test('Spend.report does not cache stale pre-disable state when invalidated mid-f
   };
   const inflight = t.report(30, 0);
   // Let local finish its scan before disabling it while box is still scanning.
-  await Bun.sleep(15);
+  await waitFor('local done and box in flight', () => localDone && boxEntered);
+  await new Promise((r) => setTimeout(r, 0));
   t.env.ready = ['box'];
   t.env.disabled = ['local'];
   t.u.onMachine({ id: 'local', status: 'disabled', label: 'Local', kind: 'local', enabled: false, updated_at: t.sec() } as never);
@@ -1066,20 +1075,20 @@ test('nextWakeMs computes exact deadlines and run() wakes immediately on events'
   const loop = u.run(ac.signal);
   try {
     // Allow initial status pass to settle; manual mode then parks indefinitely (nextWakeMs === null).
-    await Bun.sleep(15);
+    await waitFor('initial status pass settled', () => u.nextWakeMs() === null);
     expect(polls).toBe(0);
     expect(u.nextWakeMs()).toBeNull();
 
     // First machine connects in manual mode: still 0 polls, still parked indefinitely.
     env.ready = ['local'];
     u.onMachine({ id: 'local', status: 'ready' });
-    await Bun.sleep(15);
+    await new Promise((r) => setTimeout(r, 0));
     expect(polls).toBe(0);
     expect(u.nextWakeMs()).toBeNull();
 
     // Switching usage.refresh -> adaptive fires settings.onChange and wakes immediately!
     t.st.set('usage.refresh', '', 'adaptive');
-    for (let i = 0; i < 40 && polls < 1; i++) await Bun.sleep(5);
+    await waitFor('adaptive poll ran', () => polls >= 1);
     expect(polls).toBe(1);
     expect(paramsSeen[0]).toEqual({ m: 'local', kc: undefined, force: undefined });
 
@@ -1103,7 +1112,7 @@ test('nextWakeMs computes exact deadlines and run() wakes immediately on events'
     expect(u.nextWakeMs()).toBe(MIN_REFRESH_GAP - 10_000);
     t.clock.now += 20_000;
     u.refresh();
-    for (let i = 0; i < 40 && polls < 2; i++) await Bun.sleep(5);
+    await waitFor('manual refresh poll ran', () => polls >= 2);
     expect(polls).toBe(2);
     expect(paramsSeen[1]).toEqual({ m: 'local', kc: true, force: true });
 
@@ -1111,7 +1120,7 @@ test('nextWakeMs computes exact deadlines and run() wakes immediately on events'
     t.st.set('usage.refresh', '', 'adaptive');
     env.ready = ['local', 'box'];
     u.onMachine({ id: 'box', status: 'ready' });
-    for (let i = 0; i < 40 && polls < 3; i++) await Bun.sleep(5);
+    await waitFor('newcomer poll ran', () => polls >= 3);
     expect(polls).toBe(3);
     expect(paramsSeen[2]?.m).toBe('box');
   } finally {
@@ -1145,7 +1154,7 @@ test('polls primary/local machine first to populate skip, then remote machines w
         // Slow/hanging SSH machine: other remote machines must still finish while r1 is blocked.
         await slowGate;
       } else {
-        await Bun.sleep(15);
+        await new Promise((r) => setTimeout(r, 0));
         remotesDone++;
         if (remotesDone === 5) releaseSlow();
       }

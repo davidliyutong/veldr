@@ -54,17 +54,29 @@ The machine is the ssh session's and the process chain is the node's reading of 
 
 New terminals and chats of a workspace linked to presets start with their variables while the vault is unlocked, resolved through the verified `#policy` and recorded before values leave. A terminal's values are staged in memory on the node, single-use and short-lived, and the terminal's program is the `term-env` trampoline, which takes them over `<run>/env.sock` and execs the shell (`backend/machine/termenv.ts`): the values never enter `terminal.run`'s environment, the terminal core's records or a kept terminal's restart. A chat's go in the chat request and stay in the chat host's memory, never in `chat.db` or logs.
 
+In the web UI, the vault plugin owns its workspace preset picker, sidebar indicator, and launch/injection warnings through the plugin host's workspace contribution points (`workspaceDialogSections`, `workspaceIndicator`) and `WorkspaceEnvService` rather than core dialogs or stores, so disabling or suspending the plugin tears down its workspace UI and indicators cleanly while `terminal.run` and chat creation still pass the workspace id for hub-authoritative resolution.
+
 ### The file changed on disk
 
 The hub watches `vault.json`. While locked it takes a changed file at once. While unlocked it never loads one under the active key: a write over a file that changed since the store read it is refused (`409 vault_changed`) and nothing is written over it. A hub without the desktop shell cannot use the desktop app's unlock entries in the shared file and never removes them.
 
 ### Export and import
 
-An export file is sealed under Argon2id of a passphrase of its own, at least 12 characters since it is attacked offline; the hub seals and opens it, the page holds only ciphertext. Import sends file and passphrase twice, for a preview and with a choice per name, so no decrypted value waits in memory between them. Machines map by id only to a machine of the same kind and target, never by label alone.
+An export file is sealed under Argon2id of a passphrase of its own, at least 12 characters since it is attacked offline; the hub seals and opens it, the page holds only ciphertext. Import sends file and passphrase twice, for a preview and with a choice per name, so no decrypted value waits in memory between them. Machines map by id only to a machine of the same kind and target, never by label alone. The export's choice of the chosen or all is a segmented control (two choices that stay two) and the file is chosen with the kit's file field, not the browser's, whose look and words are its own.
+
+### The panel
+
+- The tabs (Variables, Presets, Access log, Connect) are named in the panel's header, the counted ones with their counts: names hidden behind icons left users unsure what pressing one would do. They are the kit's views ([52](52-ui-components.md#panels)): any can show in a section of its own beside the tab shown, with its own New, Select and filter; the gate's items stay the panel's "⋯".
+- The gate is one thin bar under the header: unlocked here with Lock, or locked with the passphrase, Unlock and biometrics on one line. A card taking the top of the panel in either state pushed the variables out of sight. Creating the passphrase stays a card (the vault does nothing before it), and changing it opens one below the bar; changing it, requiring the passphrase next time and the vault's settings are in the panel's "⋯", rare enough not to crowd the bar.
+- Groups filter the variables from a dropdown in the header's third row, not a row of pills, since groups grow and pills wrapped; with every group shown the list is one list in the groups' order, each row naming its group, so Select All, a Shift range and a Delete act on one set. Collapsible group sections were dropped with the pills: a section header in the list would be a row the selection has to skip.
+- Choosing several variables is the kit's selection (52): ⌘/Ctrl and Shift clicks, or the header's Select, whose bar holds Select All with its name, the count and what acts on the chosen. A lone check box above the list, there even with nothing chosen, was what users could not read.
+- A variable's row has a menu (Copy Value, Show Value, Edit, Rename, Move to Group, Who May Read, Delete) and the empty space one (New Variable, New Group, Import, Export). Copy Value asks first and is logged as a reveal, the value going to the clipboard without being shown.
+- A group's name, moving variables to a group and who may read them are small forms anchored where they were asked for (a popover): they destroy nothing and have few fields. A variable's editor, a preset's, linking a preset to workspaces (a checklist in the selection mode) and import and export stay dialogs: many fields, or a passphrase.
+- Deleting variables cannot be undone, so it asks once, naming them (52's third tier).
 
 ### The MCP server
 
-Agents' configurations name `<data dir>/bin/<slug>-mcp`, a script running the link of the host's platform, so the path survives updates and shared homes ([40](40-shared-homes.md); `backend/machine/vault.ts`). `run_with_env`'s command runs in a process group killed with the command or the server, SIGKILL included (`machine/run.ts`).
+Agents' configurations name `<data dir>/bin/<slug>-mcp`, a script running the link of the host's platform, so the path survives updates and shared homes ([40](40-shared-homes.md); `backend/features/vault/machine/link.ts`). `run_with_env`'s command runs in a process group killed with the command or the server, SIGKILL included (`machine/run.ts`).
 
 ## Invariants
 

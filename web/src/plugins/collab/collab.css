@@ -1,6 +1,6 @@
 /* Agent Collaboration plugin (web/src/plugins/collab): the panel, laid out
-   as the vault's and the usage panel's, and the prompts drawn over the page,
-   as the vault's approval prompts. */
+   as the other panels (its tabs and actions in the kit's header, its lists
+   the kit's), and what its request cards (the kit's) hold of its own. */
 .collab-panel {
   display: flex;
   flex-direction: column;
@@ -8,32 +8,15 @@
   min-height: 0;
   container-type: inline-size;
 }
-.collab-overlays .lucide,
 .collab-row-icon {
   width: var(--ic-sm);
   height: var(--ic-sm);
   flex: none;
+  color: var(--fg-dim);
 }
 
-/* ---- the tabs (in the panel's header) ---- */
-.collab-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-}
-/* Only the shown tab keeps its label in sight; the others have it as their
-   tooltip and their name. */
-[role='tab']:not(.on) > .collab-tab > .collab-tab-label {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-
-/* ---- a tab ---- */
+/* ---- a tab: as high as where the panel is drawn (the sidebar, a pane,
+   the dock), scrolled as a whole ---- */
 .collab-body {
   flex: 1 1 auto;
   min-height: 0;
@@ -42,6 +25,27 @@
   flex-direction: column;
   gap: 10px;
   padding: 8px 10px 16px;
+}
+/* Its views (the kit's PanelViews): while all are tabs, the tab shown is
+   as high as what it holds and the body scrolls; with views in sections of
+   their own the sections span the panel, share its height and each scrolls
+   itself, the room at the sides each view's. */
+.collab-views:not([data-stacked]) {
+  flex-shrink: 0;
+}
+.collab-body:has(> [data-stacked]) {
+  overflow: hidden;
+  padding: 8px 0 0;
+}
+.collab-body:has(> [data-stacked]) > :not([data-stacked]) {
+  margin-left: 10px;
+  margin-right: 10px;
+}
+.collab-views[data-stacked] .collab-view {
+  padding: 8px 10px 16px;
+}
+.collab-view-content {
+  min-width: 0;
 }
 .collab-section {
   display: flex;
@@ -62,37 +66,31 @@
   text-transform: uppercase;
   color: var(--fg-dim);
 }
-/* Workspaces, sessions, messages and versions: rows in a box, as the
-   vault's variables. */
+/* Workspaces, sessions, messages and versions: the kit's lists in a box,
+   as high as their rows (the tab scrolls, not the list); a row holds its
+   lines, settings and buttons one under another, its "⋯" at the top. */
 .collab-list {
-  list-style: none;
-  margin: 0;
-  padding: 0;
+  flex: none;
   border: 1px solid var(--line);
   border-radius: var(--radius-lg);
   background: var(--card);
   overflow: hidden;
 }
-.collab-row {
+.collab-list [role='row'] + [role='row'] {
+  border-top: 1px solid var(--line);
+}
+.collab-list [role='gridcell'] {
+  align-items: flex-start;
+}
+.collab-item {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 9px 10px;
+  flex: 1;
+  min-width: 0;
+  padding: 8px 2px;
 }
-/* Rows selected together (⌘/Ctrl- and Shift-clicks; ui/useSelection.ts). */
-.collab-row.picked {
-  background: var(--accent-soft);
-}
-.collab-select:focus {
-  outline: none;
-}
-.collab-select > .ui-selection-bar {
-  margin-bottom: 6px;
-}
-.collab-row + .collab-row {
-  border-top: 1px solid var(--line);
-}
-.collab-row-head {
+.collab-item-head {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -104,22 +102,45 @@
 .collab-row-title.mono {
   font-size: var(--fs-md);
 }
-.collab-row-sub {
+.collab-item-sub {
   color: var(--fg-dim);
   font-size: var(--fs-sm);
   line-height: 1.4;
 }
-.collab-row-head .collab-row-sub {
+.collab-item-head .collab-item-sub {
   flex: 1 1 auto;
 }
-/* The agent's icon says its kind where the panel is too narrow for both. */
-@container (max-width: 19rem) {
-  .collab-row-head .collab-kind {
-    display: none;
-  }
+/* A card's first line (FlowHead): its name, then its badges beside it, or
+   together on the next line where the line has no room for both (so the
+   name is cut only when it alone is longer than the line). What else names
+   it (a workspace's machine) is cut before its title. */
+.collab-flow-head {
+  gap: 4px 8px;
 }
-.collab-row-icon {
-  color: var(--fg-dim);
+.collab-item-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+.collab-item-name > .collab-item-sub {
+  flex: 0 10 auto;
+}
+.collab-badges {
+  align-items: center;
+  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+/* A title that shows what it names (a link) is cut with an ellipsis too. */
+.collab-row-title > button.collab-link {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: top;
 }
 .ai-logo.collab-agent-icon {
   width: var(--ic);
@@ -133,25 +154,18 @@
    a line on its left. */
 .collab-agent {
   --collab-depth: 0;
-  padding-left: calc(10px + var(--collab-depth) * 16px);
+  padding-left: calc(var(--collab-depth) * 16px);
 }
 .collab-agent[data-depth]:not([data-depth='0']) {
-  background: linear-gradient(var(--line-2), var(--line-2)) no-repeat calc(var(--collab-depth) * 16px - 4px) 0 / 1px 100%;
+  background: linear-gradient(var(--line-2), var(--line-2)) no-repeat calc(var(--collab-depth) * 16px - 6px) 0 / 1px 100%;
 }
-/* An agent's actions: Show, Stop, Delete (Remove), Permissions. */
-.collab-row-actions {
+/* A row's buttons: the kit's ActionBar (one line, the rest in its "⋯") in
+   a row of its own, whose width is its flex basis. */
+.collab-item-actions {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-.collab-row-actions button {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-}
-.collab-row-actions .lucide {
-  width: var(--ic-sm);
-  height: var(--ic-sm);
+  min-width: 0;
+  /* The first button's text lines up with the lines above (its padding). */
+  margin-left: -6px;
 }
 /* A tool call: its time, the agent, whether it was done. */
 .collab-activity-time {
@@ -160,6 +174,10 @@
   font-size: var(--fs-sm);
   font-variant-numeric: tabular-nums;
 }
+.collab-activation {
+  flex: 1 1 auto;
+  min-width: 0;
+}
 /* A folder's Reveal in Finder and Reveal in Explorer, at the row's end. */
 .collab-folder-actions {
   display: inline-flex;
@@ -167,17 +185,20 @@
   gap: 2px;
   margin: -2px -4px -2px auto;
 }
+.collab-repository {
+  flex: none;
+}
 .collab-path {
   font-family: var(--mono);
 }
-/* A setting of a row or a form: its name, its control at the end. */
+/* A setting of a row or a form: its name, its control at the end of the
+   line, or under the name, at the line's start, where the line has no room
+   for both (the kit's ui-flow), as the settings page puts a control under
+   its text on a narrow page. */
 .collab-setting {
-  display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 4px 8px;
-  min-width: 0;
   min-height: var(--ctl-sm);
   font-size: var(--fs-md);
 }
@@ -202,18 +223,21 @@
   line-height: 1.45;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
 }
-/* Forms: a card with a title, fields, settings and the action at the end. */
-.collab-card {
+/* Configuring a workspace: a form in a popover under the button that
+   asked, its fields, settings and Apply at the end. */
+.collab-configure-popover {
+  width: min(24rem, calc(100vw - 16px));
+}
+.collab-configure {
   display: flex;
   flex-direction: column;
   gap: 8px;
   padding: 10px 12px 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-lg);
-  background: var(--card);
 }
-.collab-card-title {
+.collab-configure-title {
   font-size: var(--fs-md);
   font-weight: 600;
 }
@@ -242,22 +266,16 @@
 }
 .collab-actions {
   display: flex;
-  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 6px;
-}
-.collab-actions button {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
 }
 /* The managed config's files: each opens in the editor; what is wrong with
    one is said under it. */
 .collab-config-head {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+  min-width: 0;
 }
 .collab-config-head > .collab-heading {
   flex: 1 1 auto;
@@ -267,6 +285,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: none;
 }
 .collab-config-head button .lucide,
 .callout button .lucide {
@@ -306,23 +325,17 @@ button.collab-link:focus-visible {
   color: var(--accent);
   text-decoration: underline;
 }
+/* The Activity's and the Messages' choices above their lists: one line,
+   the kit's ActionBar in a row of its own (as a row's buttons). */
 .collab-toolbar {
   display: flex;
-  align-items: flex-end;
-  gap: 8px;
-}
-.collab-toolbar > .collab-field {
-  flex: 1 1 auto;
+  flex: none;
   min-width: 0;
 }
-.collab-toolbar > button {
+.collab-toolbar-field {
   display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-.collab-toolbar > button .lucide {
-  width: 14px;
-  height: 14px;
+  min-width: 8rem;
+  max-width: 16rem;
 }
 .collab-removed {
   flex: 1 1 auto;
@@ -385,75 +398,8 @@ button.collab-link:focus-visible {
   overflow-wrap: anywhere;
 }
 
-/* ---- approvals, ask_user prompts and notifications over the page ---- */
-.collab-overlays {
-  position: fixed;
-  right: 14px;
-  bottom: calc(var(--h-status) + 10px);
-  z-index: 70;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  width: min(400px, calc(100vw - 28px));
-}
-.collab-prompt {
-  --bar: var(--accent);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px;
-  border: 1px solid var(--line-2);
-  border-radius: var(--radius-lg);
-  background: var(--bg-2);
-  box-shadow:
-    inset 3px 0 0 var(--bar),
-    0 12px 32px var(--shadow);
-  font-size: var(--fs-md);
-}
-.collab-notify-info {
-  --bar: var(--fg-mute);
-}
-.collab-notify-warn {
-  --bar: var(--warning);
-}
-.collab-notify-error {
-  --bar: var(--error);
-}
-.collab-prompt-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-.collab-overlays .collab-prompt-head > .lucide {
-  width: var(--ic);
-  height: var(--ic);
-  color: var(--bar);
-}
-.collab-prompt-title {
-  flex: 1;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.collab-prompt-left {
-  flex: none;
-  color: var(--fg-dim);
-  font-size: var(--fs-sm);
-  font-variant-numeric: tabular-nums;
-}
-.collab-prompt-text {
-  line-height: 1.45;
-  overflow-wrap: anywhere;
-}
-.collab-prompt-meta {
-  color: var(--fg-dim);
-  font-size: var(--fs-sm);
-  line-height: 1.4;
-  overflow-wrap: anywhere;
-}
-.collab-prompt-meta code {
-  font-family: var(--mono);
-}
+/* ---- approvals, ask_user prompts and notifications: request cards of the
+   kit (RequestCard) in the window's notification area ---- */
 .collab-prompt-agent {
   display: inline-flex;
   align-items: center;
@@ -463,25 +409,17 @@ button.collab-link:focus-visible {
 .collab-overlays-bar {
   display: flex;
   justify-content: flex-end;
-  pointer-events: auto;
 }
+/* An agent's choices, one under another: never wrapped, a long one cut. */
 .collab-prompt-options {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.collab-prompt-form {
-  display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
 }
-.collab-prompt-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 6px;
-}
-.collab-dismiss {
-  margin: -4px -6px -4px 0;
+.collab-prompt-options > button {
+  min-width: 0;
+  max-width: 100%;
+  text-align: start;
 }
 
 /* ---- a chat's collaboration MCP server, in its pane's header ---- */
@@ -500,7 +438,6 @@ button.collab-link:focus-visible {
   cursor: pointer;
 }
 .pane-header .collab-mcp + .chat-state,
-.pane-header .collab-mcp ~ .pane-plugin-actions,
 .pane-header .collab-mcp ~ .pane-actions {
   margin-left: 0;
 }
@@ -524,7 +461,7 @@ button.collab-link:focus-visible {
 }
 /* What the agent reaches through it: a float under the indicator. */
 .collab-reach {
-  z-index: 90;
+  z-index: var(--ds-layer-popover);
   display: flex;
   flex-direction: column;
   gap: 6px;

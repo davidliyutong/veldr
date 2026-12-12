@@ -1,7 +1,8 @@
-// Security tests for the hub-side file API guard (guard.ts): enforces the
-// provider/hub admin permission boundary on the hub's own local machine across
-// generic file read, download, list, find, usage, upload, write and mutation
-// routes.
+// Security tests for the file routes' use of the hub-side guard of the hub's
+// own state (kernel/access/hubstate.ts, tested itself beside it): enforces
+// the provider/hub admin permission boundary on the hub's own local machine
+// across generic file read, download, list, find, usage, upload, write and
+// mutation routes.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -26,7 +27,6 @@ import {
 } from '#kernel/testing.ts';
 import { discard } from '#shared/lib/log.ts';
 import { ChunkReader, writeLine, type Reply } from '#shared/proto/agentproto/index.ts';
-import { assertLocalHubPathAllowed, expandMachinePath, isLocalHubPathDenied, type HubFileAction } from './guard.ts';
 import { fileTransfersFeature, filesFeature } from './hub.ts';
 import { fsAgent, type PluginHandler } from './testdata/agent.ts';
 
@@ -163,123 +163,6 @@ async function startFixtureHub(o: {
 }
 
 const enc = (s: string) => encodeURIComponent(s);
-
-describe('guard path matching (cross-platform)', () => {
-  test('expands tilde, relative, and dot-dot paths and blocks non-admin access to hub state files', () => {
-    const fx = makeLocalFixture();
-    const fakeLocal = {
-      local: true,
-      state: () => ({ info: { home: fx.home, data_dir: fx.dataDir } }),
-    } as never;
-    const fakeRemote = {
-      local: false,
-      state: () => ({ info: { home: fx.home, data_dir: fx.dataDir } }),
-    } as never;
-
-    expect(expandMachinePath('~/.hubstate/ai-credentials.json', '/home/u')).toContain('.hubstate');
-    expect(
-      isLocalHubPathDenied({
-        machine: fakeLocal,
-        level: 'view',
-        action: 'read',
-        paths: [fx.credsPath],
-        settingsPath: fx.settingsPath,
-      }),
-    ).toBe(true);
-    for (const level of ['view', 'operate', 'admin'] as const) {
-      for (const action of ['read', 'download', 'write', 'upload', 'mutate'] as const) {
-        expect(
-          isLocalHubPathDenied({
-            machine: fakeLocal,
-            level,
-            action,
-            paths: [fx.cloudPath],
-            settingsPath: fx.settingsPath,
-          }),
-        ).toBe(true);
-      }
-    }
-    expect(
-      isLocalHubPathDenied({
-        machine: fakeLocal,
-        level: 'admin',
-        action: 'read',
-        paths: [fx.identityPath],
-        settingsPath: fx.settingsPath,
-      }),
-    ).toBe(true);
-    expect(
-      isLocalHubPathDenied({
-        machine: fakeLocal,
-        level: 'admin',
-        action: 'write',
-        paths: [fx.identityPath],
-        settingsPath: fx.settingsPath,
-      }),
-    ).toBe(true);
-    expect(
-      isLocalHubPathDenied({
-        machine: fakeLocal,
-        level: 'operate',
-        action: 'write',
-        paths: [fx.providersPath],
-        settingsPath: fx.settingsPath,
-      }),
-    ).toBe(true);
-    expect(() =>
-      assertLocalHubPathAllowed({
-        machine: fakeLocal,
-        level: 'operate',
-        action: 'write',
-        paths: [join(fx.proj, '..', '.hubstate', 'ai-providers.json')],
-        settingsPath: fx.settingsPath,
-      }),
-    ).toThrow();
-    expect(
-      isLocalHubPathDenied({
-        machine: fakeLocal,
-        level: 'operate',
-        action: 'write',
-        paths: [fx.userFile],
-        settingsPath: fx.settingsPath,
-      }),
-    ).toBe(false);
-    expect(
-      isLocalHubPathDenied({
-        machine: fakeRemote,
-        level: 'view',
-        action: 'read',
-        paths: [fx.credsPath],
-        settingsPath: fx.settingsPath,
-      }),
-    ).toBe(false);
-  });
-
-  test.skipIf(process.platform === 'win32')('only a new file right in the upload directory of the state directory may be uploaded', () => {
-    const fx = makeLocalFixture();
-    const uploads = join(fx.dataDir, 'uploads');
-    mkdirSync(uploads);
-    writeFileSync(join(uploads, 'old.png'), 'old');
-    const local = (uploadDir: string) =>
-      ({ local: true, state: () => ({ info: { home: fx.home, data_dir: fx.dataDir, upload_dir: uploadDir } }) }) as never;
-    const denied = (uploadDir: string, action: HubFileAction, path: string) =>
-      isLocalHubPathDenied({ machine: local(uploadDir), level: 'operate', action, paths: [path], settingsPath: fx.settingsPath });
-
-    expect(denied(uploads, 'upload', join(uploads, 'new.png'))).toBe(false);
-    // Anything else there: an existing file, a subdirectory, another action,
-    // an upload directory that is the state directory itself or a link
-    // (dangling here).
-    expect(denied(uploads, 'upload', join(uploads, 'old.png'))).toBe(true);
-    expect(denied(uploads, 'upload', join(uploads, 'sub', 'new.png'))).toBe(true);
-    expect(denied(uploads, 'upload', uploads)).toBe(true);
-    for (const action of ['read', 'write', 'mutate', 'download'] as const)
-      expect(denied(uploads, action, join(uploads, 'new.png'))).toBe(true);
-    expect(denied(fx.dataDir, 'upload', join(fx.dataDir, 'new.png'))).toBe(true);
-    const linked = join(fx.dataDir, 'linked-uploads');
-    symlinkSync(join(fx.dataDir, 'gone'), linked);
-    expect(denied(linked, 'upload', join(linked, 'new.png'))).toBe(true);
-  });
-});
 
 describe('hub state file API permission boundary', () => {
   test.skipIf(process.platform === 'win32')(
@@ -581,6 +464,32 @@ describe('hub state file API permission boundary', () => {
         expect((await h.req('POST', '/api/m/local/p/files/usage', JSON.stringify({ paths: [secretFile] }))).status).toBe(403);
       // Generic upload (fs.write) into hub state dir is blocked for all levels.
       expect((await h.req('POST', `/api/m/local/upload?dir=${enc(fx.dataDir)}&name=x.json`, '{}')).status).toBe(403);
+      // Direct hub-side cross-machine copies cannot exfiltrate hub secret files or write into hub state dir.
+      expect(
+        (await h.req('POST', '/api/m/far/copy-from', JSON.stringify({ from: 'local', path: fx.credsPath, name: 'leaked.json' }))).status,
+      ).toBe(403);
+      expect(
+        (
+          await h.req(
+            'POST',
+            '/api/m/far/p/files/copy-from',
+            JSON.stringify({ from: 'local', fromPath: fx.credsPath, path: '/tmp/leaked.json' }),
+          )
+        ).status,
+      ).toBe(403);
+      expect(
+        (await h.req('POST', '/api/m/local/copy-from', JSON.stringify({ from: 'far', path: fx.userFile, name: 'x.json', dir: fx.dataDir })))
+          .status,
+      ).toBe(403);
+      expect(
+        (
+          await h.req(
+            'POST',
+            '/api/m/local/p/files/copy-from',
+            JSON.stringify({ from: 'far', fromPath: fx.userFile, path: join(fx.dataDir, 'x.json') }),
+          )
+        ).status,
+      ).toBe(403);
 
       // Admin CAN read and save ai-providers.json and settings.json in place.
       expect((await h.req('GET', `/api/m/local/file?path=${enc(fx.providersPath)}`)).status).toBe(200);

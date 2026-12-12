@@ -41,6 +41,7 @@ import {
   type SshPairCommandResult,
 } from './hubs';
 import { channels } from './bridge';
+import { extended } from './extended';
 import { createIpcRouter, type IpcEventLike, type IpcWebContentsLike } from './ipcContract';
 import { APP_ORIGIN, remoteHubOrigin } from './origin';
 import { hubPartition, HUB_DIR_PREFIX } from './policy';
@@ -87,6 +88,7 @@ interface MockRemoteHub {
   readonly forwardRequests: Array<{ m: string; port: number }>;
   readonly pairRequests: Array<Record<string, unknown>>;
   lastServerSession?: HublinkSession;
+  waitForChannel(path: string): Promise<{ path: string; send: (msg: unknown) => void; close: () => void }>;
   acceptTransport(
     transport: Transport,
     opts?: {
@@ -103,6 +105,7 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
   const pubkeyHex = Buffer.from(keyPair.publicKey).toString('hex');
   const requests: MockRemoteHub['requests'] = [];
   const channels: MockRemoteHub['channels'] = [];
+  const channelWaiters: Array<{ path: string; resolve: (ch: MockRemoteHub['channels'][number]) => void }> = [];
   const forwardRequests: MockRemoteHub['forwardRequests'] = [];
   const pairRequests: MockRemoteHub['pairRequests'] = [];
 
@@ -114,6 +117,11 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
     channels,
     forwardRequests,
     pairRequests,
+    waitForChannel(path) {
+      const existing = channels.find((c) => c.path === path);
+      if (existing) return Promise.resolve(existing);
+      return new Promise((resolve) => channelWaiters.push({ path, resolve }));
+    },
     async acceptTransport(transport, opts) {
       let authMode: 'normal' | 'pairing' = 'normal';
       const serverSession = await acceptServerSession(transport, {
@@ -179,11 +187,16 @@ function createMockRemoteHub(hubId: string): MockRemoteHub {
               const path = new URL(parsed.head.url).pathname;
               void serveChannel(port, parsed.head, async (_req, upgrade) =>
                 upgrade((ch) => {
-                  channels.push({
+                  const entry = {
                     path,
-                    send: (m) => ch.send(typeof m === 'string' ? m : JSON.stringify(m)),
+                    send: (m: unknown) => ch.send(typeof m === 'string' ? m : JSON.stringify(m)),
                     close: () => ch.close(),
-                  });
+                  };
+                  channels.push(entry);
+                  for (const w of channelWaiters.splice(0)) {
+                    if (w.path === path) w.resolve(entry);
+                    else channelWaiters.push(w);
+                  }
                   return {
                     message: (data) => {
                       if (typeof data === 'string') ch.send(`${hubId}:${data}`);
@@ -308,25 +321,18 @@ function tcpExchange(port: number, payload: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const sock = createConnection({ host: '127.0.0.1', port });
     const chunks: Buffer[] = [];
-    const timer = setTimeout(() => {
-      sock.destroy();
-      reject(new Error('tcpExchange timeout'));
-    }, 3000);
     sock.on('connect', () => {
       sock.write(payload);
     });
     sock.on('data', (d) => {
       chunks.push(typeof d === 'string' ? Buffer.from(d) : d);
-      clearTimeout(timer);
       sock.end();
       resolve(Buffer.concat(chunks).toString('utf8'));
     });
     sock.on('error', (err) => {
-      clearTimeout(timer);
       reject(err);
     });
     sock.on('close', () => {
-      clearTimeout(timer);
       if (chunks.length === 0) reject(new Error('closed_without_data'));
     });
   });
@@ -630,10 +636,14 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
       { mode: 0o600 },
     );
 
+    let resolveAgentEvent!: () => void;
+    const gotAgentEvent = new Promise<void>((r) => (resolveAgentEvent = r));
+
     const mgr = new RemoteHubManager({
       userDataDir: dir,
       safeStorage: fakeSafeStorage(true),
       appVersion: '1.0.0-test',
+      defaultDeviceName: 'Test Desktop',
       reconnectMinMs: 60_000,
       runSshPair: async (opts) => {
         const payload = JSON.parse(opts.stdinJson) as { pubkey: string; name: string };
@@ -675,11 +685,12 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
         // Store must ALREADY have removed `hubId` before `onRemoved` spawns a replacement window.
         assert.equal(mgr.store.get(hubId), undefined);
         removeOrder.push(`onRemoved:start:${hubId}`);
-        await new Promise((r) => setTimeout(r, 15));
+        await new Promise((r) => setImmediate(r));
         removeOrder.push(`onRemoved:end:${hubId}`);
       },
       onAgentEvent: (ev) => {
         agentEvents.push({ hubId: ev.hubId, machine: ev.machine, data: ev.data, sound: ev.sound });
+        resolveAgentEvent();
       },
     });
 
@@ -703,8 +714,7 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
 
     // Enable multi-hub background notifications and verify real /ws AgentStatusEvent payloads propagate!
     await mgr.setNotifications('lab-hub', true);
-    await new Promise((r) => setTimeout(r, 40));
-    const wsChan = remote.channels.find((c) => c.path === '/ws');
+    const wsChan = await remote.waitForChannel('/ws');
     assert.ok(wsChan, 'background notifications should open /ws on the remote hub');
     wsChan.send({
       t: 'agent',
@@ -718,7 +728,7 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
       },
       sound: true,
     });
-    await new Promise((r) => setTimeout(r, 30));
+    await gotAgentEvent;
     assert.equal(agentEvents.length, 1);
     const formatted = formatRemoteAgentNotification({ ...agentEvents[0]!, hubName: 'Lab Box' }, (status, who) => `${who} ${status}`);
     assert.deepEqual(formatted, {
@@ -748,6 +758,7 @@ test('RemoteHubManager handles SSH pairing, MITM key mismatch rejection, P6 pair
       userDataDir: dir,
       safeStorage: fakeSafeStorage(true),
       appVersion: '1.0.0-test',
+      defaultDeviceName: 'Test Desktop',
       runSshPair: async () => ({ ok: false, code: 126, stdout: '', stderr: 'restricted: dial only' }),
       dialTransport: async () => {
         const { client, server } = createMemoryTransportPair();
@@ -799,6 +810,7 @@ test('SSH pairing says its own failures by code, leaving stderr to ssh and the r
         userDataDir: dir,
         safeStorage: fakeSafeStorage(true),
         appVersion: '1.0.0-test',
+        defaultDeviceName: 'Test Desktop',
         runSshPair: async () => res,
       });
       await mgr.start();
@@ -927,7 +939,6 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
     const [pagePort, hostPort] = makeFakePortPair();
     void router.connectChannel({ url: `${hubOrigin}${path}`, headers: [] }, hostPort);
     const reply = await new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`timeout for ${path}`)), 2000);
       pagePort.listen(
         (msg) => {
           if (msg && typeof msg === 'object' && (msg as { t?: string }).t === 'open') {
@@ -935,11 +946,10 @@ test('RemoteWindowRouter & serveRemoteHub route ui routes/WS to local Hub, backe
             return;
           }
           if (typeof msg === 'string') {
-            clearTimeout(timer);
             resolve(msg);
           }
         },
-        () => {},
+        () => reject(new Error(`closed before reply for ${path}`)),
       );
     });
     pagePort.close();
@@ -1384,10 +1394,16 @@ test('RemoteHubManager handles immediate post-handshake close & GOAWAY revocatio
     const revokedEvents: string[] = [];
     const disconnectedEvents: string[] = [];
 
+    let resolveRevoked!: () => void;
+    const gotRevoked = new Promise<void>((r) => (resolveRevoked = r));
+    let resolveDisconnected!: () => void;
+    const gotDisconnected = new Promise<void>((r) => (resolveDisconnected = r));
+
     const mgr = new RemoteHubManager({
       userDataDir: dir,
       safeStorage: fakeSafeStorage(true),
       appVersion: '1.0.0-test',
+      defaultDeviceName: 'Test Desktop',
       reconnectMinMs: 60_000,
       dialTransport: async () => {
         const { client, server } = createMemoryTransportPair();
@@ -1405,8 +1421,14 @@ test('RemoteHubManager handles immediate post-handshake close & GOAWAY revocatio
           .catch(() => {});
         return client;
       },
-      onRevoked: (hubId, reason) => revokedEvents.push(`${hubId}:${reason}`),
-      onDisconnected: (hubId, reason) => disconnectedEvents.push(`${hubId}:${reason}`),
+      onRevoked: (hubId, reason) => {
+        revokedEvents.push(`${hubId}:${reason}`);
+        resolveRevoked();
+      },
+      onDisconnected: (hubId, reason) => {
+        disconnectedEvents.push(`${hubId}:${reason}`);
+        resolveDisconnected();
+      },
     });
     await mgr.start();
     await mgr.store.upsert({
@@ -1419,7 +1441,7 @@ test('RemoteHubManager handles immediate post-handshake close & GOAWAY revocatio
     // Case 1: immediate post-handshake GOAWAY device_revoked -> transitions to 'revoked', never stuck 'connected'.
     mode = 'goaway_revoked';
     await mgr.connect(remote.hubId);
-    await new Promise((r) => setTimeout(r, 40));
+    await gotRevoked;
     const snap1 = mgr.snapshot(remote.hubId);
     assert.equal(snap1.state, 'revoked');
     assert.equal(snap1.session, undefined);
@@ -1428,7 +1450,7 @@ test('RemoteHubManager handles immediate post-handshake close & GOAWAY revocatio
     // Case 2: immediate post-handshake EOF -> transitions to 'disconnected' (not stuck 'connected') & fires onDisconnected.
     mode = 'eof';
     await mgr.reconnect(remote.hubId);
-    await new Promise((r) => setTimeout(r, 40));
+    await gotDisconnected;
     const snap2 = mgr.snapshot(remote.hubId);
     assert.equal(snap2.state, 'disconnected');
     assert.equal(snap2.session, undefined);
@@ -1440,7 +1462,7 @@ test('RemoteHubManager handles immediate post-handshake close & GOAWAY revocatio
   }
 });
 
-test('HublinkStreamPort closes both ends so >1024 sequential requests leave zero open mux streams', async () => {
+async function assertSequentialRequestsLeaveZeroStreams(count: number): Promise<void> {
   const remote = createMockRemoteHub('stream-cleanup');
   const devKey = generateX25519KeyPair();
   const { client, server } = createMemoryTransportPair();
@@ -1453,19 +1475,213 @@ test('HublinkStreamPort closes both ends so >1024 sequential requests leave zero
     remote.acceptTransport(server),
   ]);
   try {
-    const count = 1100;
     const origin = remoteHubOrigin('stream-cleanup');
     for (let i = 0; i < count; i++) {
       const res = await sendHublinkRequest(cSession, new Request(`${origin}/api/ping?i=${i}`));
       assert.equal(res.status, 200);
       await res.text();
     }
-    // Allow final FIN frames to flush on both sides.
-    await new Promise((r) => setTimeout(r, 20));
+    // Allow final FIN frames to flush across memory transport turns.
+    for (let i = 0; i < 50 && (cSession.mux.stats().openStreams > 0 || sSession.mux.stats().openStreams > 0); i++) {
+      await new Promise((r) => setImmediate(r));
+    }
     assert.equal(cSession.mux.stats().openStreams, 0);
     assert.equal(sSession.mux.stats().openStreams, 0);
   } finally {
     cSession.close('done');
     sSession.close('done');
   }
+}
+
+test('HublinkStreamPort closes both ends so sequential requests leave zero open mux streams', async () => {
+  await assertSequentialRequestsLeaveZeroStreams(16);
+});
+
+test('RemoteHubManager client keepAlive and onSystemResume recover half-open and backed-off sessions', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-resume-'));
+  try {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const settle = async (turns = 6) => {
+      for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r));
+    };
+
+    const remote = createMockRemoteHub('resume-hub');
+    let dials = 0;
+    let failDials = false;
+    let dropTraffic = false;
+
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: '1.0.0-test',
+      defaultDeviceName: 'Test Desktop',
+      reconnectMinMs: 1_000,
+      reconnectMaxMs: 30_000,
+      keepAliveIntervalMs: 30_000,
+      keepAliveTimeoutMs: 15_000,
+      keepAliveMisses: 2,
+      resumeProbeTimeoutMs: 5_000,
+      dialTransport: async () => {
+        dials++;
+        if (failDials) throw new Error('vpn handshaking');
+        const { client, server } = createMemoryTransportPair();
+        // Wrap both ends' lane sends to blackhole traffic on demand (simulates a half-open VPN tunnel).
+        for (const end of [client, server]) {
+          for (const lane of [end.lanes.control, end.lanes.events, end.lanes.bulk]) {
+            const orig = lane.send.bind(lane);
+            lane.send = (data) => (dropTraffic ? true : orig(data));
+          }
+        }
+        void remote.acceptTransport(server).catch(() => {});
+        return client;
+      },
+    });
+    await mgr.start();
+    await mgr.store.upsert({
+      id: remote.hubId,
+      name: 'Resume Hub',
+      address: { kind: 'ssh', target: 'dev@resume' },
+      pubkey: remote.pubkeyHex,
+      notifications: true,
+    });
+
+    // 1. Connect, then blackhole traffic: client-side keepAlive tears down the dead session after 2 misses and reconnects.
+    const snap1 = await mgr.connect(remote.hubId);
+    assert.equal(snap1.state, 'connected');
+    const firstSess = snap1.session!;
+    await settle();
+
+    dropTraffic = true;
+    // Miss 1: interval 30s + timeout 15s
+    t.mock.timers.tick(30_000);
+    await settle();
+    t.mock.timers.tick(15_000);
+    await settle();
+    assert.equal(firstSess.mux.closed, false);
+    // Miss 2: interval 30s + timeout 15s -> onDead closes session & schedules reconnect in 1s.
+    t.mock.timers.tick(30_000);
+    await settle();
+    t.mock.timers.tick(15_000);
+    await settle();
+    assert.equal(firstSess.mux.closed, true);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
+
+    // Reconnect timer fires after 1s and establishes a fresh session.
+    dropTraffic = false;
+    t.mock.timers.tick(1_000);
+    await settle(12);
+    const secondSess = mgr.snapshot(remote.hubId).session!;
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connected');
+    assert.ok(secondSess && secondSess !== firstSess);
+
+    // 2. onSystemResume() immediately probes a half-open session and tears it down in 5s (not 90s keepAlive).
+    dropTraffic = true;
+    failDials = true;
+    mgr.onSystemResume();
+    await settle();
+    t.mock.timers.tick(5_000);
+    await settle();
+    assert.equal(secondSess.mux.closed, true);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
+
+    // 3. Let reconnect backoff grow (1s -> 2s -> 4s), then onSystemResume() cancels backoff and connects at once.
+    t.mock.timers.tick(1_000);
+    await settle();
+    t.mock.timers.tick(2_000);
+    await settle();
+    const dialsBeforeWake = dials;
+    dropTraffic = false;
+    failDials = false;
+    mgr.onSystemResume();
+    await settle(12);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connected');
+    assert.equal(dials, dialsBeforeWake + 1);
+
+    mgr.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('RemoteHubManager onSystemResume resets stale backoff during an in-flight pre-sleep dial', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'hubs-resume-inflight-'));
+  try {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const settle = async (turns = 6) => {
+      for (let i = 0; i < turns; i++) await new Promise((r) => setImmediate(r));
+    };
+
+    const remote = createMockRemoteHub('resume-inflight-hub');
+    let dials = 0;
+    let mode: 'fail' | 'hang' | 'succeed' = 'fail';
+    let rejectInFlight: ((err: Error) => void) | undefined;
+
+    const mgr = new RemoteHubManager({
+      userDataDir: dir,
+      safeStorage: fakeSafeStorage(true),
+      appVersion: '1.0.0-test',
+      defaultDeviceName: 'Test Desktop',
+      reconnectMinMs: 1_000,
+      reconnectMaxMs: 30_000,
+      dialTransport: async () => {
+        dials++;
+        if (mode === 'fail') throw new Error('pre-sleep network down');
+        if (mode === 'hang') {
+          return await new Promise<Transport>((_resolve, reject) => {
+            rejectInFlight = reject;
+          });
+        }
+        const { client, server } = createMemoryTransportPair();
+        void remote.acceptTransport(server).catch(() => {});
+        return client;
+      },
+    });
+    await mgr.start();
+    await mgr.store.upsert({
+      id: remote.hubId,
+      name: 'Resume Inflight Hub',
+      address: { kind: 'ssh', target: 'dev@resume-inflight' },
+      pubkey: remote.pubkeyHex,
+      notifications: true,
+    });
+
+    // Escalate reconnect backoff all the way to 30s (1s -> 2s -> 4s -> 8s -> 16s -> 30s).
+    await mgr.connect(remote.hubId);
+    for (const delay of [1_000, 2_000, 4_000, 8_000]) {
+      t.mock.timers.tick(delay);
+      await settle();
+    }
+    assert.equal(dials, 5);
+
+    // Start the next pre-sleep dial after 16s (next backoff is now 30s) and leave it in flight.
+    mode = 'hang';
+    t.mock.timers.tick(16_000);
+    await settle();
+    assert.equal(dials, 6);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connecting');
+    assert.ok(rejectInFlight);
+
+    // OS wakes while the pre-sleep dial is still in flight: backoff must reset to reconnectMinMs (1s).
+    mgr.onSystemResume();
+    assert.equal(dials, 6);
+
+    // Pre-sleep dial fails moments after wake; next dial succeeds after 1s (not 30s).
+    mode = 'succeed';
+    rejectInFlight!(new Error('stale pre-sleep socket closed'));
+    await settle();
+    assert.equal(mgr.snapshot(remote.hubId).state, 'disconnected');
+
+    t.mock.timers.tick(1_000);
+    await settle(12);
+    assert.equal(dials, 7);
+    assert.equal(mgr.snapshot(remote.hubId).state, 'connected');
+
+    mgr.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+extended('HublinkStreamPort closes both ends so >1024 sequential requests leave zero open mux streams', async () => {
+  await assertSequentialRequestsLeaveZeroStreams(1100);
 });

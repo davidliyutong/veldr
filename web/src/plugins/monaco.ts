@@ -11,16 +11,20 @@
 // Monaco's own coloring stays for the languages that highlighter lacks and
 // for JSON. Its theme follows the app's light or dark theme and its colors
 // (the design tokens), its font the terminal's, also in editors already
-// open when they change. Its context menu is the app's (monacoMenu.tsx).
+// open when they change. Its context menu is the app's (monacoMenu.tsx),
+// and so is its find: Monaco's find widget is taken out and its keys open
+// the app's find bar (monacoFindRoute.ts, monacoFind.tsx).
 
 import type * as MonacoNs from 'monaco-editor';
 import { usePrefs } from '../prefs';
 import { locale } from '../i18n';
 import { allowedLocales } from './monacoLocales';
+import { routeMonacoFind } from './monacoFindRoute';
 import { notifyMonacoEditorCreated } from './monacoHooks';
 import { attachEditorMenu } from './monacoMenu';
-import { appearanceOf, resolveTheme, useSystemDark } from '../appearance';
+import { appearanceOf, resolveTheme, useSystemAccess, useSystemDark } from '../appearance';
 import { quoteFontFamily } from '../terminal/fonts';
+import { registerPaneZoom, stepFont, zoomedFont } from '../zoom';
 import { lineTokenizer, type LineTokenizer } from '../highlight/highlighter';
 import { LANGS, languageOf } from '../highlight/languages';
 import { ROLES, ROLE_STYLE, ROLE_TOKEN } from '../highlight/roles';
@@ -44,12 +48,13 @@ export function loadMonaco(): Promise<Monaco> {
 }
 
 async function load(): Promise<Monaco> {
-  const [monaco, editor, json, css, html] = await Promise.all([
+  const [monaco, editor, json, css, html, find] = await Promise.all([
     import('monaco-editor/editor/editor.api'),
     import('monaco-editor/editor/editor.worker?worker'),
     import('monaco-editor/language/json/json.worker?worker'),
     import('monaco-editor/language/css/css.worker?worker'),
     import('monaco-editor/language/html/html.worker?worker'),
+    import('monaco-editor/editor/contrib/find/browser/findController'),
     import('monaco-editor/features/register.all'),
     import('monaco-editor/languages/definitions/register.all'),
     import('monaco-editor/languages/features/json/register'),
@@ -80,6 +85,8 @@ async function load(): Promise<Monaco> {
     { keybinding: m.KeyMod.CtrlCmd | m.KeyCode.BracketLeft, command: '-editor.action.outdentLines' },
     { keybinding: m.KeyMod.CtrlCmd | m.KeyCode.BracketRight, command: '-editor.action.indentLines' },
   ]);
+  // Its find widget is never made: its find actions are the app's.
+  routeMonacoFind(find);
   registerLanguages(m);
   followTheme(m);
   return m;
@@ -260,6 +267,10 @@ function followTheme(monaco: Monaco) {
     }),
   );
   useSystemDark.subscribe(() => requestAnimationFrame(apply));
+  // The system's contrast, which the high-contrast colors follow by default.
+  useSystemAccess.subscribe((s, prev) => {
+    if (s.moreContrast !== prev.moreContrast) requestAnimationFrame(apply);
+  });
 }
 
 /** The editor's options that follow the settings: the terminal's font. */
@@ -283,6 +294,15 @@ export interface FontFollower {
 
 const followers = new Set<FontFollower>();
 let appliedFont = '';
+/** Editors zoomed by a pinch (zoom.ts): steps of 1 px from the settings'
+ * size, for as long as the editor lives. */
+const fontSteps = new WeakMap<FontFollower, number>();
+
+/** The settings' font, with e's own zoom. */
+function fontOf(e: FontFollower, font = fontOptions()): MonacoNs.editor.IEditorOptions {
+  const steps = fontSteps.get(e);
+  return steps && font.fontSize ? { ...font, fontSize: zoomedFont(font.fontSize, steps) } : font;
+}
 
 /** Keeps e's font with the settings until it is disposed. */
 export function followFont(e: FontFollower) {
@@ -297,8 +317,29 @@ export function applyFont(remeasure?: () => void) {
   const key = JSON.stringify(font);
   if (key === appliedFont) return;
   appliedFont = key;
-  for (const e of followers) e.updateOptions(font);
+  for (const e of followers) e.updateOptions(fontOf(e, font));
   remeasure?.();
+}
+
+/** A pinch over editor e's element el zooms its font alone (zoom.ts),
+ * until it is disposed. */
+export function zoomEditorFont(el: HTMLElement, e: FontFollower) {
+  const set = (steps: number) => {
+    if (steps) fontSteps.set(e, steps);
+    else fontSteps.delete(e);
+    e.updateOptions(fontOf(e));
+  };
+  const off = registerPaneZoom(el, {
+    step: (dir) => {
+      const base = fontOptions().fontSize ?? 0;
+      const steps = fontSteps.get(e) ?? 0;
+      const next = stepFont(base, steps, dir);
+      if (next !== steps) set(next);
+    },
+    zoomed: () => !!fontSteps.get(e),
+    reset: () => set(0),
+  });
+  e.onDidDispose(off);
 }
 
 export const defaultEditorOptions: MonacoNs.editor.IEditorOptions = {
@@ -349,6 +390,7 @@ export async function createEditor(
   const monaco = await loadMonaco();
   const editor = monaco.editor.create(el, { ...defaultEditorOptions, ...unicodeOptions(), ...fontOptions(), theme: themeName(), ...opts });
   followFont(editor);
+  zoomEditorFont(el, editor);
   attachEditorMenu(monaco, editor);
   notifyMonacoEditorCreated({ monaco, editor, surface });
   return { monaco, editor };
@@ -428,6 +470,7 @@ export async function createDiffEditor(
     ...opts,
   });
   followFont(editor);
+  zoomEditorFont(el, editor);
   attachEditorMenu(monaco, editor.getOriginalEditor());
   attachEditorMenu(monaco, editor.getModifiedEditor());
   notifyMonacoEditorCreated({ monaco, editor: editor.getOriginalEditor(), surface: 'diff-left' });

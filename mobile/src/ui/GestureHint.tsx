@@ -6,6 +6,7 @@
 import { X } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { create } from 'zustand';
+import { IconButton } from '../../../web/src/ui/IconButton.tsx';
 import { APP_SLUG } from '../brand.ts';
 import { t } from '../i18n/index.ts';
 
@@ -57,9 +58,7 @@ export function GestureHint({
   return (
     <div className={['m-hint', className].filter(Boolean).join(' ')} role="note" data-hint={id}>
       <span>{children}</span>
-      <button type="button" className="icon ghost" aria-label={t('hint.dismiss')} onClick={() => hintSeen(id)}>
-        <X />
-      </button>
+      <IconButton icon={<X aria-hidden />} label={t('hint.dismiss')} onPress={() => hintSeen(id)} />
     </div>
   );
 }

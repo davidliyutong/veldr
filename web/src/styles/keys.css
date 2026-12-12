@@ -1,0 +1,146 @@
+/* ---------- keyboard: key hints, a chord's strip, the undo history ---------- */
+/* The key hints (components/KeyHints.tsx): their layer is a point at the
+   window's corner, so native views are not hidden for it; each letter lies
+   over the top left corner of the control it presses, fixed to the window
+   as the control's box was measured. */
+.key-hints {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+.key-hint {
+  position: fixed;
+  min-width: var(--ic-sm);
+  padding: 0 3px;
+  border-radius: var(--radius-xs);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  font-weight: 700;
+  line-height: var(--ic-sm);
+  text-align: center;
+  text-transform: uppercase;
+  box-shadow: 0 1px 3px var(--shadow);
+  white-space: nowrap;
+}
+/* The first of two letters, typed already. */
+.key-hint-typed {
+  opacity: 0.55;
+}
+.key-hints-caption {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--h-status) + 8px);
+  transform: translateX(-50%);
+  padding: 4px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius);
+  background: var(--float);
+  color: var(--fg);
+  font-size: var(--fs-sm);
+  box-shadow: 0 4px 12px var(--shadow);
+  white-space: nowrap;
+}
+
+/* What can follow a chord (components/ChordHints.tsx): a strip across the
+   window above the status bar (at its bottom in a window without one),
+   over the panes rather than pushing them up; the next keys in columns. */
+.chord-hints {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: var(--h-status);
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--line-2);
+  background: var(--float);
+  color: var(--fg);
+  font-size: var(--fs-md);
+  pointer-events: none;
+}
+.chord-hints[data-corner] {
+  bottom: 0;
+}
+.chord-hints kbd {
+  font-family: var(--mono);
+  font-size: var(--fs-sm);
+}
+.chord-hints-prefix {
+  flex: none;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  background: var(--accent);
+  color: var(--on-accent);
+  line-height: var(--ctl-sm);
+}
+.chord-hints-list {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+  gap: 2px 16px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.chord-hints-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  line-height: var(--ctl-sm);
+}
+.chord-hints-list li > kbd {
+  flex: none;
+  min-width: var(--ctl-sm);
+  padding: 0 4px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-xs);
+  text-align: center;
+}
+.chord-hints-command {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chord-hints-list li[data-disabled] {
+  color: var(--fg-mute);
+}
+.chord-hints-help {
+  flex: none;
+  color: var(--fg-dim);
+  line-height: var(--ctl-sm);
+}
+
+/* The undo history (components/UndoHistory.tsx): what cannot be undone is
+   greyed, its reason on its second line. */
+.undo-history-dialog {
+  width: min(34rem, 92vw);
+}
+.undo-history {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: min(24rem, 60vh);
+}
+.undo-history > :first-child {
+  flex: 1;
+  min-height: 0;
+}
+.undo-history-entry {
+  display: contents;
+}
+.undo-history-entry:not([data-undo-state='ready']):not([data-undo-state='running']) {
+  color: var(--fg-mute);
+}
+.undo-history-hint {
+  margin: 0;
+  color: var(--fg-dim);
+  font-size: var(--fs-sm);
+}

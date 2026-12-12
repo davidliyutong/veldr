@@ -11,13 +11,20 @@
 // lives); any other answer it shows as given, without saying where (after a
 // reload, or attaching again, a card may come waiting and its answer after
 // it, which the page cannot tell from another window's). Number keys choose
-// a permission's options while the card has the keyboard.
+// a permission's options while the card has the keyboard, in the agent's
+// order of them whatever order they are drawn in.
+//
+// Each is the kit's request card (ui/RequestCard.tsx), the one an agent's
+// approval and question have in the notification area, in the record's
+// flow (inline): the same look, the refusing answer first and the granting
+// one last, and Escape never answers.
 
-import { useContext, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
-import { ClipboardList, MessageCircleQuestion, ShieldQuestion } from 'lucide-react';
+import { useContext, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { ClipboardList, MessageCircleQuestion, ShieldQuestion, type LucideIcon } from 'lucide-react';
 import { Markdown } from '../markdown/Markdown';
 import { hasMessage, t } from '../i18n';
 import { Badge } from '../ui/Badge';
+import { RequestCard, type RequestAnswer } from '../ui/RequestCard';
 import { commandOf, inputText, jsonText } from './format';
 import {
   asText,
@@ -65,7 +72,8 @@ function doneText(by: string | undefined, chosen: string | undefined, mine: bool
   return mine ? t('conversation.ask.youDismissed') : t('conversation.ask.dismissed');
 }
 
-/** A card's frame: its heading, body, and what answers it. */
+/** A card's frame (the kit's request card, inline): its heading, body,
+ * and what answers it, or how it was answered. */
 function Card({
   item,
   kind,
@@ -77,22 +85,40 @@ function Card({
   badge,
   isAsync,
   children,
+  field,
+  deny,
+  allow,
+  more,
+  busy,
+  error,
+  outcome,
+  focusSelf,
   onKeyDown,
 }: {
   /** The card's item id. */
   item: string;
   kind: string;
-  icon: ReactNode;
+  icon: LucideIcon;
   heading: string;
   request: string;
   state: 'waiting' | 'done' | 'stale';
   parent?: string;
   badge?: ReactNode;
   isAsync?: boolean;
-  children: ReactNode;
+  children?: ReactNode;
+  field?: ReactNode;
+  deny?: RequestAnswer;
+  allow?: RequestAnswer;
+  more?: readonly RequestAnswer[];
+  busy?: boolean;
+  error?: string;
+  /** How it was answered, or why it waits no more. */
+  outcome?: string;
+  /** Shown from elsewhere (Show what waits), the card takes the keyboard
+   * itself rather than its first answer, which may refuse. */
+  focusSelf?: boolean;
   onKeyDown?: (e: KeyboardEvent<HTMLDivElement>) => void;
 }) {
-  const id = useId();
   return (
     <div
       className="conv-item conv-ask"
@@ -101,20 +127,26 @@ function Card({
       data-request={request}
       data-state={state}
       data-async={isAsync ? 'true' : undefined}
-      role="group"
-      aria-labelledby={id}
-      tabIndex={-1}
       onKeyDown={onKeyDown}
     >
-      <div className="conv-ask-head">
-        {icon}
-        <span id={id} className="conv-ask-title">
-          {heading}
-        </span>
-        {badge}
-        {parent && <span className="conv-ask-from">{t('conversation.ask.fromSubagent')}</span>}
-      </div>
-      {children}
+      <RequestCard
+        inline
+        role="group"
+        icon={icon}
+        title={heading}
+        head={badge}
+        source={parent ? t('conversation.ask.fromSubagent') : undefined}
+        field={field}
+        deny={deny}
+        allow={allow}
+        more={more}
+        busy={busy}
+        error={error}
+        outcome={outcome}
+        data-reveal-focus={focusSelf ? '' : undefined}
+      >
+        {children}
+      </RequestCard>
     </div>
   );
 }
@@ -177,7 +209,7 @@ function PermissionBody({ item, ctx }: { item: PermissionItem; ctx: ItemContext 
         <>
           {reason && <div className="conv-ask-reason">{reason}</div>}
           {paths.length > 0 && (
-            <div className="conv-ask-paths">
+            <div className="ui-flow conv-ask-paths">
               {paths.slice(0, 8).map((p, i) => (
                 <PathButton key={i} path={p.path} line={p.line} ctx={ctx} />
               ))}
@@ -283,65 +315,64 @@ function useAnswer(item: PermissionItem, agent: string) {
   return { waiting, sending, failed: done ? undefined : failed, state, status, choose, onKeyDown };
 }
 
-function Outcome({ status, failed }: { status?: string; failed?: string }) {
-  return (
-    <>
-      {status && (
-        <div className="conv-ask-outcome" role="status">
-          {status}
-        </div>
-      )}
-      {failed && (
-        <div className="conv-ask-error" role="alert">
-          {failed}
-        </div>
-      )}
-    </>
-  );
+/** A permission's options as a request's answers: the one that grants
+ * (allowing once, else always) last, the one that refuses (once, else
+ * always) first, the others between them in the agent's order; each
+ * keeps its key, its place in the agent's order. labelOf names an option. */
+function requestAnswers(
+  options: readonly PermissionOption[],
+  choose: (option: string) => void,
+  o: { granting?: PermissionOption; refusing?: PermissionOption; labelOf?: (o: PermissionOption) => string } = {},
+): { deny?: RequestAnswer; allow?: RequestAnswer; more: RequestAnswer[] } {
+  const labelOf = o.labelOf ?? optionLabel;
+  const answer = (opt: PermissionOption): RequestAnswer => {
+    const i = options.indexOf(opt);
+    return {
+      label: labelOf(opt),
+      onPress: () => choose(opt.optionId),
+      'data-option': opt.optionId,
+      'data-kind': opt.kind,
+      keys: i >= 0 && i < 9 ? String(i + 1) : undefined,
+    };
+  };
+  const granting = o.granting ?? options.find((x) => x.kind === 'allow_once') ?? options.find((x) => x.kind === 'allow_always');
+  const refusing = o.refusing ?? options.find((x) => x.kind === 'reject_once') ?? options.find((x) => x.kind === 'reject_always');
+  return {
+    deny: refusing && answer(refusing),
+    allow: granting && answer(granting),
+    more: options.filter((x) => x !== granting && x !== refusing).map(answer),
+  };
 }
 
 /** A permission the agent asks for. */
 export function PermissionCard({ item, ctx }: { item: PermissionItem; ctx: ItemContext }) {
   const a = useAnswer(item, ctx.agent);
-  const firstAllow = item.options.findIndex(allows);
+  const answers = requestAnswers(item.options, (option) => a.choose(option));
+  // An agent that offers no option is answered by dismissing it.
+  const dismiss: RequestAnswer | undefined = item.options.length
+    ? undefined
+    : { label: t('conversation.ask.dismiss'), onPress: () => a.choose(undefined) };
   return (
     <Card
       item={item.id}
       kind={item.permission}
-      icon={<ShieldQuestion aria-hidden />}
+      icon={ShieldQuestion}
       heading={permissionHeading(item, ctx.agent)}
       request={item.request}
       state={a.state}
       parent={item.parent}
       onKeyDown={a.onKeyDown}
+      deny={a.waiting ? (answers.deny ?? dismiss) : undefined}
+      allow={a.waiting ? answers.allow : undefined}
+      more={a.waiting ? answers.more : undefined}
+      busy={a.sending}
+      error={a.failed}
+      outcome={a.status}
+      focusSelf={a.waiting}
     >
       <div className="conv-ask-body">
         <PermissionBody item={item} ctx={ctx} />
       </div>
-      {a.waiting && (
-        <div className="conv-ask-actions">
-          {item.options.map((o, i) => (
-            <button
-              key={o.optionId}
-              type="button"
-              className={i === firstAllow ? 'primary sm' : 'sm'}
-              data-option={o.optionId}
-              data-kind={o.kind}
-              aria-keyshortcuts={i < 9 ? String(i + 1) : undefined}
-              disabled={a.sending}
-              onClick={() => a.choose(o.optionId)}
-            >
-              {optionLabel(o)}
-            </button>
-          ))}
-          {!item.options.length && (
-            <button type="button" className="sm" disabled={a.sending} onClick={() => a.choose(undefined)}>
-              {t('conversation.ask.dismiss')}
-            </button>
-          )}
-        </div>
-      )}
-      <Outcome status={a.status} failed={a.failed} />
     </Card>
   );
 }
@@ -364,53 +395,35 @@ export function PlanCard({ item, ctx }: { item: PermissionItem; ctx: ItemContext
   const plan = planText(item);
   const approve = item.options.filter((o) => o.optionId.startsWith(PLAN_OPTION_PREFIX) || (allows(o) && !o.optionId.includes(':')));
   const keep = item.options.filter((o) => !approve.includes(o));
+  // Approved in the first mode offered, last; Keep Planning first.
+  const answers = requestAnswers(item.options, (option) => a.choose(option), {
+    granting: approve[0],
+    refusing: keep.find((o) => o.optionId === OPTION_REJECT_ONCE) ?? keep.find((o) => o.kind.startsWith('reject')),
+    labelOf: (o) => (o.optionId === OPTION_REJECT_ONCE ? t('conversation.plan.keepPlanning') : optionLabel(o)),
+  });
   return (
     <Card
       item={item.id}
       kind="plan"
-      icon={<ClipboardList aria-hidden />}
+      icon={ClipboardList}
       heading={t('conversation.plan.heading', { agent: ctx.agent })}
       request={item.request}
       state={a.state}
       parent={item.parent}
       onKeyDown={a.onKeyDown}
+      deny={a.waiting ? answers.deny : undefined}
+      allow={a.waiting ? answers.allow : undefined}
+      more={a.waiting ? answers.more : undefined}
+      busy={a.sending}
+      error={a.failed}
+      outcome={a.status}
+      focusSelf={a.waiting}
     >
       {plan.trim() && (
         <div className="conv-ask-plan">
           <Markdown text={plan} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-tool-md" />
         </div>
       )}
-      {a.waiting && (
-        <div className="conv-ask-actions">
-          {approve.map((o, i) => (
-            <button
-              key={o.optionId}
-              type="button"
-              className={i === 0 ? 'primary sm' : 'sm'}
-              data-option={o.optionId}
-              aria-keyshortcuts={String(item.options.indexOf(o) + 1)}
-              disabled={a.sending}
-              onClick={() => a.choose(o.optionId)}
-            >
-              {optionLabel(o)}
-            </button>
-          ))}
-          {keep.map((o) => (
-            <button
-              key={o.optionId}
-              type="button"
-              className="sm"
-              data-option={o.optionId}
-              aria-keyshortcuts={String(item.options.indexOf(o) + 1)}
-              disabled={a.sending}
-              onClick={() => a.choose(o.optionId)}
-            >
-              {o.optionId === OPTION_REJECT_ONCE ? t('conversation.plan.keepPlanning') : optionLabel(o)}
-            </button>
-          ))}
-        </div>
-      )}
-      <Outcome status={a.status} failed={a.failed} />
     </Card>
   );
 }
@@ -463,7 +476,7 @@ function QuestionField({
   const textType = q.secret ? 'password' : 'text';
   return (
     <fieldset className="conv-q" disabled={disabled}>
-      <legend>
+      <legend className="ui-flow">
         {q.header && <span className="conv-q-header">{q.header}</span>}
         <Markdown text={q.question} variant="compact" base={ctx.base} onOpenPath={ctx.openFile} className="conv-q-text" />
         {q.optional && <span className="conv-q-optional">{t('conversation.question.optional')}</span>}
@@ -574,11 +587,9 @@ export function QuestionCard({ item, ctx }: { item: QuestionItem; ctx: ItemConte
       },
     );
   };
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    if (ready) reply(false);
-  };
-  const onFormKeyDown = (e: KeyboardEvent<HTMLFormElement>) => {
+  // Enter in the only question's field answers it (the card's form takes
+  // Enter in any field too, once what is required is given).
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key !== 'Enter' || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey || e.nativeEvent.isComposing) return;
     if (item.questions.length === 1 && ready && (e.target as HTMLElement)?.tagName === 'INPUT') {
       e.preventDefault();
@@ -603,7 +614,7 @@ export function QuestionCard({ item, ctx }: { item: QuestionItem; ctx: ItemConte
     <Card
       item={item.id}
       kind="question"
-      icon={<MessageCircleQuestion aria-hidden />}
+      icon={MessageCircleQuestion}
       heading={heading}
       request={item.request}
       state={state}
@@ -611,34 +622,39 @@ export function QuestionCard({ item, ctx }: { item: QuestionItem; ctx: ItemConte
       isAsync={item.async}
       badge={
         item.async ? (
-          <Badge tone={waiting ? 'accent' : 'neutral'} className="conv-ask-badge" title={t('conversation.question.asyncHint')}>
+          <Badge tone={waiting ? 'accent' : 'neutral'} data-async-badge="" title={t('conversation.question.asyncHint')}>
             {t('conversation.question.async')}
           </Badge>
         ) : undefined
       }
-    >
-      {waiting ? (
-        <form className="conv-ask-body" onSubmit={submit} onKeyDown={onFormKeyDown}>
-          {item.questions.map((q) => (
-            <QuestionField
-              key={q.id}
-              q={q}
-              draft={draftOf(q)}
-              disabled={sending}
-              ctx={ctx}
-              onChange={(d) => setDrafts((x) => new Map(x).set(q.id, d))}
-            />
-          ))}
-          <div className="conv-ask-actions">
-            <button type="submit" className="primary sm" disabled={!ready || sending}>
-              {t('conversation.question.submit')}
-            </button>
-            <button type="button" className="sm" disabled={sending} onClick={() => reply(true)}>
-              {t('conversation.question.skip')}
-            </button>
+      onKeyDown={waiting ? onKeyDown : undefined}
+      field={
+        waiting ? (
+          <div className="conv-ask-body">
+            {item.questions.map((q) => (
+              <QuestionField
+                key={q.id}
+                q={q}
+                draft={draftOf(q)}
+                disabled={sending}
+                ctx={ctx}
+                onChange={(d) => setDrafts((x) => new Map(x).set(q.id, d))}
+              />
+            ))}
           </div>
-        </form>
-      ) : (
+        ) : undefined
+      }
+      deny={waiting ? { label: t('conversation.question.skip'), onPress: () => reply(true), 'data-answer': 'skip' } : undefined}
+      allow={
+        waiting
+          ? { label: t('conversation.question.submit'), onPress: () => reply(false), disabled: !ready, 'data-answer': 'submit' }
+          : undefined
+      }
+      busy={sending}
+      error={item.done ? undefined : failed}
+      outcome={status}
+    >
+      {!waiting && (
         <div className="conv-ask-body">
           {item.questions.map((q) => {
             const a = item.answers && Object.hasOwn(item.answers, q.id) ? item.answers[q.id] : undefined;
@@ -653,7 +669,6 @@ export function QuestionCard({ item, ctx }: { item: QuestionItem; ctx: ItemConte
           })}
         </div>
       )}
-      <Outcome status={status} failed={item.done ? undefined : failed} />
     </Card>
   );
 }

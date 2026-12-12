@@ -9,7 +9,7 @@
 // Hub reads it) marked, never among what needs the user, never alerted.
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { layoutPlacements, placementOf } from '../../../backend/shared/push/layout.ts';
 import { App } from '../App.tsx';
 import { openSideChat } from '../ui/SessionPages.tsx';
@@ -24,24 +24,9 @@ import { useMobileStore } from '../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore, type HubPairingRecord } from '../storage/index.ts';
 import { HOLD_MS } from '../../../web/src/ui/HoldButton.tsx';
 import { createFakeLink, type FakeLink } from './fakeLink.ts';
-import { button, hold, openRow, row, startAt, until } from './screens.ts';
+import { button, hold, holdRow, openRow, row, startAt, until, useFakeClock } from './screens.ts';
 import { HINTS_KEY, resetHints } from '../ui/GestureHint.tsx';
-
-/** Holds a row still until its sheet opens. */
-async function holdRow(el: HTMLElement): Promise<void> {
-  await act(async () => {
-    el.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 5, clientY: 5 }));
-  });
-  await act(async () => {
-    await new Promise((r) => setTimeout(r, 520));
-  });
-  await act(async () => {
-    el.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
-    (el.querySelector('.ui-row-main') as HTMLElement | null)?.click();
-  });
-}
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import { tooltipText } from '../../../web/src/__tests__/tooltipText.ts';
 
 const IN_PANE = 'c00000000000000a1';
 const WAITING = 'c00000000000000b2';
@@ -182,6 +167,8 @@ describe('the workspaces of the home list', () => {
 });
 
 describe('the home list', () => {
+  beforeEach(() => useFakeClock());
+
   it('lists only what is open in a pane, the rest under the menu’s chats not open', async () => {
     const { fake } = await mountHome();
     expect(row(container!, `chat:m1:${IN_PANE}`)!.textContent).toContain('Ship the release');
@@ -210,6 +197,7 @@ describe('the home list', () => {
     // Opening one shows its page.
     await openRow(layer, `chat:m1:${CLOSED}`);
     expect(useMobileStore.getState().nav.at(-1)).toEqual({ page: 'chat', machineId: 'm1', chatId: CLOSED });
+    await until(() => container!.querySelector('.ui-loading') === null);
   });
 
   it('answers a permission from the first group, attaching nothing of the chat', async () => {
@@ -330,6 +318,45 @@ describe('the home list', () => {
     await until(() => container!.querySelector('.m-sheet') === null);
   });
 
+  it('leaves a press on a row’s own controls to them: holding Approve or the "⋯" opens no sheet', async () => {
+    const { fake } = await mountHome();
+    const sheetOpen = () => useMobileStore.getState().nav.some((e) => e.page === 'sessionMenu');
+    // Approve held past a row's long press: approved, and no sheet over it.
+    await hold(button(row(container!, `attention:chat:m1:${WAITING}`)!, t('chat.approve'))!);
+    expect(fake.sent.filter((s) => s.op === 'chat.approve')).toHaveLength(1);
+    expect(sheetOpen()).toBe(false);
+    // The "⋯" held is the button's (a finger's long press shows its name).
+    await holdRow(button(row(container!, `chat:m1:${IN_PANE}`)!, t('row.actions', { title: 'Ship the release' }))!);
+    expect(sheetOpen()).toBe(false);
+    // The row itself held: its sheet.
+    await holdRow(row(container!, `chat:m1:${IN_PANE}`)!);
+    expect(useMobileStore.getState().nav.at(-1)).toMatchObject({ page: 'sessionMenu', target: { chatId: IN_PANE } });
+  });
+
+  it('says why what needs the Hub cannot act while the phone is not connected', async () => {
+    const { fake } = await mountHome();
+    act(() => useMobileStore.getState().setConnection({ status: 'disconnected' }));
+    // The bar's Refresh stays named and focusable, says why, and reads nothing.
+    const refresh = button(container!, t('hubs.refresh'))!;
+    expect(refresh.getAttribute('aria-disabled')).toBe('true');
+    expect(refresh.disabled).toBe(false);
+    expect(tooltipText(refresh)).toBe(`${t('hubs.refresh')}${t('reason.notConnected')}`);
+    const sent = fake.sent.length;
+    await act(async () => refresh.click());
+    expect(fake.sent).toHaveLength(sent);
+    // A row's sheet: what needs the Hub says why under it, and does nothing.
+    await holdRow(row(container!, `chat:m1:${WAITING}`)!);
+    const item = (id: string) => container!.querySelector<HTMLButtonElement>(`.m-sheet [data-action="${id}"] [role="menuitem"]`)!;
+    expect(item('close').getAttribute('aria-disabled')).toBe('true');
+    expect(item('close').textContent).toBe(`${t('row.stopAgent')}${t('reason.notConnected')}`);
+    expect(item('copyTitle').getAttribute('aria-disabled')).toBeNull();
+    await act(async () => item('close').click());
+    expect(document.querySelector('[data-dialog="stop-agent"]')).toBeNull();
+    expect(container!.querySelector('.m-sheet')).not.toBeNull();
+    // No button of the list or its sheet says its name in a native title.
+    expect(container!.querySelectorAll('button[title]')).toHaveLength(0);
+  });
+
   it('opens a side chat (/btw) as a chat page of its own, with a pill back to the chat it is of', async () => {
     const SIDE = 'c00000000000000d4';
     const { fake, ops } = await mountHome();
@@ -379,6 +406,7 @@ describe('the home list', () => {
     await act(async () => (sheet().querySelector('[data-action="open"] .ui-row-main') as HTMLButtonElement).click());
     await until(() => useMobileStore.getState().nav.at(-1)?.page === 'chat');
     expect(useMobileStore.getState().nav).toEqual([{ page: 'home' }, { page: 'chat', machineId: 'm1', chatId: IN_PANE }]);
+    await until(() => container!.querySelector('.ui-loading') === null);
   });
 
   it('ends a chat’s agent from its sheet, asking first while it works, and archives a chat no pane shows with an Undo', async () => {

@@ -1,23 +1,21 @@
 import { useEffect, type RefObject } from 'react';
+import { useOverlay } from '../ui/overlay';
 
-/** Closes a popup on a press outside ref's element or on Escape. A press
- * on owner's element (the button that opens the popup, which toggles it
- * itself) is not outside. */
-export function useDismiss(open: boolean, ref: RefObject<HTMLElement | null>, close: () => void, owner?: RefObject<HTMLElement | null>) {
-  useEffect(() => {
-    if (!open) return;
-    const outside = (e: PointerEvent) => {
-      const at = e.target as Node;
-      if (!ref.current?.contains(at) && !owner?.current?.contains(at)) close();
-    };
-    const key = (e: KeyboardEvent) => e.key === 'Escape' && close();
-    document.addEventListener('pointerdown', outside);
-    document.addEventListener('keydown', key);
-    return () => {
-      document.removeEventListener('pointerdown', outside);
-      document.removeEventListener('keydown', key);
-    };
-  }, [open, ref, close, owner]);
+/** Closes a popup on a press outside ref's element or on Escape, as a
+ * popover of the overlay stack (ui/overlay.ts): Escape closes it when it is
+ * the topmost, a press in an overlay opened from it is not outside, and the
+ * keyboard goes back where it was when it opened. A press on owner's
+ * element (the button that opens the popup, which toggles it itself) is not
+ * outside. One the pointer's rest opened (hovered, useHoverOpen) closes on
+ * Escape only while the keyboard is in it, so a terminal keeps its Escape. */
+export function useDismiss(
+  open: boolean,
+  ref: RefObject<HTMLElement | null>,
+  close: () => void,
+  owner?: RefObject<HTMLElement | null>,
+  hovered = false,
+) {
+  useOverlay({ layer: 'popover', open, onClose: () => close(), inside: ref, trigger: owner, escape: hovered ? 'focused' : true });
 }
 
 /** Gives the keyboard back to what had it (a terminal, a button) once a

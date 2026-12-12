@@ -7,18 +7,18 @@
 import { FileDiff, GitBranch, GitGraph } from 'lucide-react';
 import type { PluginDef } from '../api';
 import { FileDecorationsService, GitRepoService, serviceRegistry, type FileDecorationsApi } from '../platform';
-import { useStore } from '../../state/store';
 import { t } from '../../i18n';
-import { gitApi, gitRepoApi, errorText } from './api';
+import { gitRepoApi } from './api';
+import { focusedRepo, gitCommands } from './commands';
 import { gitDecorations } from './decorations';
 import './follow';
 import { DiffPane, diffOf, diffTitle } from './DiffPane';
 import { diffMenu } from './diffMenu';
-import { GitPanel, gitFollowedDir, gitRecentDir } from './GitPanel';
+import { GitPanel } from './GitPanel';
 import { GraphPane } from './GraphPane';
 import { baseName, join, openGraph } from './ops';
-import { GitPrompt } from './prompt';
 import { gitWatchMessage } from './state';
+import { gitContext } from './context';
 
 let offDecorationsBinding: (() => void) | undefined;
 
@@ -46,17 +46,8 @@ bindGitDecorations();
 
 /** Opens the graph of the focused pane's repository. */
 async function graphOfFocused() {
-  const s = useStore.getState();
-  const m = s.machineId;
-  if (!m) return;
-  const dir = gitFollowedDir() ?? gitRecentDir() ?? s.machines[m]?.info?.home;
-  if (!dir) return;
-  try {
-    const info = await gitApi.repo(m, dir);
-    await openGraph(m, info.root);
-  } catch (e) {
-    s.toast(errorText(e), undefined, undefined, 'error');
-  }
+  const at = await focusedRepo();
+  if (at) await openGraph(at.ref.m, at.ref.repo);
 }
 
 const parent = (p: string) => (p.lastIndexOf('/') > 0 ? p.slice(0, p.lastIndexOf('/')) : '/');
@@ -76,6 +67,7 @@ export const gitPlugin: PluginDef = {
     gitWatchMessage(m, data);
   },
   panels: [{ id: 'git', title: 'git.title', icon: GitBranch, component: GitPanel, command: 'view.panel.git' }],
+  agentContext: gitContext,
   paneViews: {
     graph: {
       icon: GitGraph,
@@ -101,6 +93,6 @@ export const gitPlugin: PluginDef = {
   },
   commands: {
     'git.graph': { run: () => void graphOfFocused() },
+    ...gitCommands,
   },
-  overlays: [{ id: 'git.prompt', component: GitPrompt }],
 };

@@ -9,12 +9,12 @@ import { Access } from '#kernel/access/index.ts';
 import type { Channel } from '#kernel/channel.ts';
 import type { Client } from '#kernel/http/env.ts';
 import type { AgentStream } from '#kernel/machines/transport/session.ts';
-import { sleep, waitFor } from '#kernel/testing.ts';
+import { waitFor } from '#kernel/testing.ts';
 import { Bridge, type BridgeEvent, type Target } from './bridge.ts';
 import { vscodeHub, type VSCodeHub } from './testdata/hub.ts';
 import { DEFAULT_TIMING } from './timing.ts';
 
-const timing = { ...DEFAULT_TIMING, bridgeGraceMs: 100, bridgeWindowMs: 600, bridgePollMs: 20, bridgeAckMs: 300 };
+const timing = { ...DEFAULT_TIMING, bridgeGraceMs: 20, bridgeWindowMs: 80, bridgePollMs: 5, bridgeAckMs: 40 };
 
 /** A VS Code window on the far end of a bridge connection: what it was
  * sent, and what it says. With ack, it acknowledges every command. */
@@ -74,7 +74,14 @@ async function connect(
 
 const newBridge = () => {
   const events: BridgeEvent[] = [];
-  return { bridge: new Bridge({ broadcast: (ev) => void events.push(ev), timing }), events };
+  let offset = 0;
+  return {
+    bridge: new Bridge({ broadcast: (ev) => void events.push(ev), timing, now: () => performance.now() + offset }),
+    events,
+    advance: (ms: number) => {
+      offset += ms;
+    },
+  };
 };
 
 test('pick', async () => {
@@ -100,7 +107,7 @@ test('theme', async () => {
   bridge.setTheme('purple');
   bridge.setTheme('dark');
   await waitFor('themes', () => w.got.length === 2);
-  await sleep(50);
+  await new Promise((r) => setTimeout(r, 0));
   expect(w.got).toEqual([
     { type: 'theme', kind: 'light' },
     { type: 'theme', kind: 'dark' },
@@ -111,9 +118,9 @@ test('theme', async () => {
 });
 
 test('targets', async () => {
-  const { bridge } = newBridge();
+  const { bridge, advance } = newBridge();
   await connect(bridge, 'm', { hello: { id: 'a', folders: ['/srv/app'] } });
-  await sleep(5);
+  advance(10);
   const b = await connect(bridge, 'm', { hello: { id: 'b', folders: ['/srv/app'] } });
   const signal = AbortSignal.timeout(5000);
   const send = (t: Partial<Target>) => bridge.command('m', { folder: '', window: '', fresh: false, ...t }, { cmd: 'openDiff' }, signal);
@@ -126,9 +133,11 @@ test('targets', async () => {
   expect(await send({ folder: '/srv/app', window: 'gone' })).toBe('b');
   // A fresh pane's command waits for a window that says hello after it,
   // although others show the folder.
+  advance(10);
   const fresh = send({ folder: '/srv/app', fresh: true });
-  await sleep(100);
+  await new Promise((r) => setTimeout(r, 0));
   const before = [...b.commands];
+  advance(10);
   await connect(bridge, 'm', { hello: { id: 'c', folders: ['/srv/other'] } });
   const d = await connect(bridge, 'm', { hello: { id: 'd', folders: ['/srv/app/'] } });
   expect(await fresh).toBe('d');
@@ -266,7 +275,8 @@ describe('through a hub', () => {
     expect([elsewhere.bridge(), phone.bridge()]).toEqual([[], []]);
     vc.settings.set('plugins.vscode.enabled', '', false);
     say({ type: 'sendToAgent', text: '@y' });
-    await sleep(50);
+    await new Promise((r) => setTimeout(r, 0));
+    await new Promise((r) => setTimeout(r, 0));
     expect(desktop.bridge().length).toBe(1);
     vc.settings.set('plugins.vscode.enabled', '', true);
     // The pages' theme reaches the window; a viewer's does not.

@@ -6,7 +6,9 @@
 // provider's own settings (its group: its switch, then its options,
 // backend/features/usage providerGroup), a page of its own below a Back
 // button and the provider's name; the plugin and its switch are on the
-// first page only. Choosing AI Usage in the dialog's list again shows the
+// first page only. DeepSeek's page also sets its API key on a machine
+// (DeepseekKey.tsx), and the refresh interval is a setting of the first
+// page: the panel only shows the numbers. Choosing AI Usage in the dialog's list again shows the
 // first page too. Opened at a provider's setting (openSettings({row})),
 // the page shows that provider; otherwise the provider open last. The
 // search lists the rows it finds as on any page.
@@ -18,6 +20,7 @@ import { t } from '../../i18n';
 import type { PluginSettingsLayoutProps } from '../api';
 import { ProviderPageHead, ProviderRows, type ProviderRow } from '../../ai/ProviderRows';
 import { providerName } from './model';
+import { DeepseekKey } from './DeepseekKey';
 
 const SWITCH = 'usage.providers.';
 
@@ -56,6 +59,8 @@ export function UsageSettings({ defs, rows, lead, viewOnly, visit }: PluginSetti
         <ProviderPageHead logo={page.id} name={providerName(page.id)} onBack={() => setOpen(undefined)} />
         {/* The heading names the group. */}
         {rows(page.defs.map((d) => ({ ...d, group: undefined })))}
+        {/* DeepSeek's key is set here, not in the panel (DeepseekKey.tsx). */}
+        {page.id === 'deepseek' && !viewOnly && <DeepseekKey />}
       </div>
     );
 

@@ -1,15 +1,15 @@
 // Composer send, compact, stop, and queued-message actions hook.
 import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { t, type MessageKey } from '../../i18n';
-import type { Capabilities } from '../../plugins/chat/protocol';
 import { attachmentFromImage, fits, formatBytes, MAX_ATTACHMENTS, pathFromFileUri, promptContent, type Attachment } from '../attach';
 import { notifyComposerSent } from '../aiHooks';
-import { blocksText, MAX_PROMPT, type QueuedMessage } from '../model';
+import { blocksText, MAX_PROMPT, type Capabilities, type QueuedMessage } from '../model';
 import { errorText } from '../parts';
 import type { ChatSource, Delivery, FileSuggestion } from '../source';
 import { sendFailure, unsureOf, type Failure } from './ComposerBanners';
 import { newClientId, type ComposerDraft } from './drafts';
 import { parseCompact, parseSide } from './mentions';
+import type { DisabledReason } from '../../ui/disabled';
 import { showToast, undoToast } from '../../ui/toast';
 
 export function useComposerSend({
@@ -134,6 +134,21 @@ export function useComposerSend({
   const sideCommand = parsedSide !== undefined;
   const queues = working && !compact && !sideCommand;
   const canSend = !viewOnly && !pending && !starting && hasBody && (sideCommand ? true : compact ? !working : !working || caps.queue);
+  /** Why Send cannot act now, which its hint says (it stays focusable and
+   * hoverable, aria-disabled); undefined while it can. */
+  const sendDisabledReason: DisabledReason | undefined = canSend
+    ? undefined
+    : viewOnly
+      ? 'viewOnly'
+      : pending
+        ? 'running'
+        : starting
+          ? { text: t('conversation.send.starting', { agent }) }
+          : !hasBody
+            ? { text: t('conversation.send.empty') }
+            : compact
+              ? { text: t('conversation.compact.disabledWorking') }
+              : { text: t('conversation.send.working', { agent }) };
   const showSteerAction = working && !viewOnly && !compact && !sideCommand && (!!caps.steer || caps.queue);
   const canSteerNow = showSteerAction && !pending && !starting && hasBody;
 
@@ -304,6 +319,7 @@ export function useComposerSend({
     sideCommand,
     queues,
     canSend,
+    sendDisabledReason,
     showSteerAction,
     canSteerNow,
     runCompact,

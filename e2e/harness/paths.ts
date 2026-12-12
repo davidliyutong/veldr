@@ -3,8 +3,7 @@
 // is the hub and its platform's machine side,
 // docs/features/42-typescript-backend.md), the machine builds of the other
 // platforms the tests reach, the same again as a newer version, and the
-// fake programs (e2e/fakes); and the web UI the desktop app serves, which
-// scripts/e2e.sh builds into web/dist.
+// fake programs (e2e/fakes); and the web UI the desktop app serves (ui/).
 
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -22,8 +21,9 @@ export const paths = {
    * node's own terminal core) and herdr-core embedded. */
   hub: join(dir, 'hub'),
   /** The built web UI, which the desktop app serves from its own
-   * resources (<PREFIX>UI_DIR). */
-  ui: join(repoRoot, 'web', 'dist'),
+   * resources (<PREFIX>UI_DIR): this run's, so runs with their own E2E_DIR
+   * do not serve each other's. */
+  ui: join(dir, 'ui'),
   /** The Mobile PWA's static build (scripts/e2e.sh), as it is deployed. */
   mobile: join(dir, 'mobile'),
   /** The same hub built again as another, newer build: it takes the

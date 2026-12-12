@@ -3,6 +3,8 @@ import { ArrowUp, Clock, Copy, FileText, Image as ImageIcon, Pencil, X, Zap } fr
 import { openMenu, type MenuEntry } from '../../contextMenu';
 import { t } from '../../i18n';
 import { Badge } from '../../ui/Badge';
+import { IconButton, IconButtonSize } from '../../ui/IconButton';
+import { Tooltip } from '../../ui/Tooltip';
 import { copyWithFeedback } from '../../ui/toast';
 import { conversationHost } from '../host';
 import { blocksText, type QueuedMessage } from '../model';
@@ -74,12 +76,14 @@ export function QueuePanel({
             }}
           >
             <div className="conv-queued-body">
-              <span className="conv-queued-text" title={qText}>
-                {qText ||
-                  (images > 0 ? t('conversation.queued.images', { n: images }) : t('conversation.queued.files', { n: fileLinks.length }))}
-              </span>
+              <Tooltip content={qText || undefined}>
+                <span className="conv-queued-text">
+                  {qText ||
+                    (images > 0 ? t('conversation.queued.images', { n: images }) : t('conversation.queued.files', { n: fileLinks.length }))}
+                </span>
+              </Tooltip>
               {(images > 0 || fileLinks.length > 0) && qText !== '' && (
-                <div className="conv-queued-meta">
+                <div className="ui-flow conv-queued-meta">
                   {images > 0 && (
                     <span className="conv-queued-chip">
                       <ImageIcon aria-hidden />
@@ -87,10 +91,12 @@ export function QueuePanel({
                     </span>
                   )}
                   {fileLinks.map((b, i) => (
-                    <span key={`${b.uri}-${i}`} className="conv-queued-chip ellipsis" title={b.name}>
-                      <FileText aria-hidden />
-                      <span className="ellipsis">{baseNameOf(b.name)}</span>
-                    </span>
+                    <Tooltip key={`${b.uri}-${i}`} content={b.name}>
+                      <span className="conv-queued-chip ellipsis">
+                        <FileText aria-hidden />
+                        <span className="ellipsis">{baseNameOf(b.name)}</span>
+                      </span>
+                    </Tooltip>
                   ))}
                 </div>
               )}
@@ -104,46 +110,37 @@ export function QueuePanel({
                 {steered ? t('conversation.queued.steered') : isSteering ? t('conversation.queued.steering') : t('conversation.queued.tag')}
               </Badge>
               {(canCancelQueued || canSteerQueued) && (
+                // A row's own buttons: inline, small.
                 <div className="conv-queued-actions">
-                  {canSteerQueued && !steered && (
-                    <button
-                      type="button"
-                      className="ghost sm icon"
-                      data-action="steer"
-                      disabled={isSteering}
-                      aria-label={t('conversation.queued.steer', { text: qText.slice(0, 60) })}
-                      title={canSteer ? t('conversation.queued.steerHint') : t('conversation.queued.interruptHint')}
-                      onClick={() => onSteer(q)}
-                    >
-                      {canSteer ? <Zap aria-hidden /> : <ArrowUp aria-hidden />}
-                    </button>
-                  )}
-                  {canCancelQueued && (
-                    <button
-                      type="button"
-                      className="ghost sm icon"
-                      data-action="edit"
-                      disabled={isSteering}
-                      aria-label={t('conversation.queued.edit', { text: qText.slice(0, 60) })}
-                      title={t('conversation.queued.editHint')}
-                      onClick={() => onEdit(q)}
-                    >
-                      <Pencil aria-hidden />
-                    </button>
-                  )}
-                  {canCancelQueued && (
-                    <button
-                      type="button"
-                      className="ghost sm icon"
-                      data-action="withdraw"
-                      disabled={isSteering}
-                      aria-label={t('conversation.queued.cancel', { text: qText.slice(0, 60) })}
-                      title={t('conversation.queued.cancelHint')}
-                      onClick={() => onCancel(q)}
-                    >
-                      <X aria-hidden />
-                    </button>
-                  )}
+                  <IconButtonSize.Provider value="sm">
+                    {canSteerQueued && !steered && (
+                      <IconButton
+                        icon={canSteer ? Zap : ArrowUp}
+                        data-action="steer"
+                        disabledReason={isSteering ? 'running' : undefined}
+                        label={t('conversation.queued.steer', { text: qText.slice(0, 60) })}
+                        onPress={() => onSteer(q)}
+                      />
+                    )}
+                    {canCancelQueued && (
+                      <IconButton
+                        icon={Pencil}
+                        data-action="edit"
+                        disabledReason={isSteering ? 'running' : undefined}
+                        label={t('conversation.queued.edit', { text: qText.slice(0, 60) })}
+                        onPress={() => onEdit(q)}
+                      />
+                    )}
+                    {canCancelQueued && (
+                      <IconButton
+                        icon={X}
+                        data-action="withdraw"
+                        disabledReason={isSteering ? 'running' : undefined}
+                        label={t('conversation.queued.cancel', { text: qText.slice(0, 60) })}
+                        onPress={() => onCancel(q)}
+                      />
+                    )}
+                  </IconButtonSize.Provider>
                 </div>
               )}
             </div>

@@ -5,13 +5,15 @@ import { CollabLinkService, serviceRegistry } from '../platform';
 import { collabMessage } from './api';
 import { CollabOverlays } from './Approvals';
 import { CollabPanel } from './CollabPanel';
-import { BrowserTakeoverButton, ChatMcpIndicator } from './McpIndicator';
+import { BrowserAgentNotice } from './BrowserNotice';
+import { ChatMcpIndicator } from './McpIndicator';
 import './openings';
 import { COLLAB_PANEL_COMMAND, COLLAB_PLUGIN } from './constants';
 
-// What the chat panes show of the collaboration (their header's indicator):
-// there once this module is loaded, as the plugin is from the start.
-serviceRegistry.provide(CollabLinkService, { ChatIndicator: ChatMcpIndicator, BrowserTakeoverButton });
+// What the chat panes show of the collaboration (their header's indicator)
+// and the browser panes (an agent driving the page): there once this module
+// is loaded, as the plugin is from the start.
+serviceRegistry.provide(CollabLinkService, { ChatIndicator: ChatMcpIndicator, BrowserAgentNotice });
 
 export const collabPlugin: PluginDef = {
   id: COLLAB_PLUGIN,

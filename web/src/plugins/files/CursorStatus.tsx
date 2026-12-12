@@ -7,6 +7,7 @@
 
 import { useEffect, useState, type RefObject } from 'react';
 import { t } from '../../i18n';
+import { Tooltip } from '../../ui';
 import type { CodeEditor } from '../monaco';
 
 /** The column VS Code's status bar shows for a (1-based) column of line:
@@ -148,18 +149,19 @@ export function CursorStatus({ ed, active, tick }: { ed: RefObject<{ editor: Cod
   return (
     <div className="files-editor-status">
       {label && (
-        <button
-          type="button"
-          className="files-cursor"
-          title={t('files.cursor.goTo')}
-          onClick={() => {
-            const editor = ed.current?.editor;
-            editor?.focus();
-            editor?.trigger?.('status', 'editor.action.gotoLine', null);
-          }}
-        >
-          {label}
-        </button>
+        <Tooltip content={t('files.cursor.goTo')}>
+          <button
+            type="button"
+            className="files-cursor"
+            onClick={() => {
+              const editor = ed.current?.editor;
+              editor?.focus();
+              editor?.trigger?.('status', 'editor.action.gotoLine', null);
+            }}
+          >
+            {label}
+          </button>
+        </Tooltip>
       )}
     </div>
   );

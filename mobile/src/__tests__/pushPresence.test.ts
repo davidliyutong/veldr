@@ -6,7 +6,7 @@
 // asked again on that session, and a Hub that sends no notifications is not
 // told. A page still running hidden that tells of a transition the Hub tells
 // too shows one notification: both carry the same tag.
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { AgentPushDeduplicator } from '../../../backend/shared/push/dedup.ts';
 import { HubOpsLink, MobileOpsClient } from '../ops/index.ts';
 import { followPresence, type PresencePage } from '../push/index.ts';
@@ -14,6 +14,15 @@ import { sessionNotificationTag } from '../push/localNotify.ts';
 import { generateMobileDeviceKeyBundle } from '../storage/index.ts';
 import { createFakeLink } from './fakeLink.ts';
 import { hubRig as makeHubRig, type Cleanups } from './hubRig.ts';
+import { nextTurn } from './screens.ts';
+
+async function waitUntil(check: () => boolean, timeoutMs = 5_000): Promise<void> {
+  const deadline = performance.now() + timeoutMs;
+  while (!check()) {
+    if (performance.now() > deadline) throw new Error('timed out waiting for condition');
+    await nextTurn();
+  }
+}
 
 const cleanups: Cleanups = [];
 afterEach(async () => {
@@ -54,11 +63,13 @@ describe("the phone's presence on its Hub", () => {
     // Hidden: sent in the handler itself, before anything else runs.
     page.show(false);
     expect(ops.inFlightOf('control')).toBe(1);
-    await vi.waitFor(() => expect(rig.server.foregroundDeviceIds()).toEqual([]));
+    await waitUntil(() => rig.server.foregroundDeviceIds().length === 0);
+    expect(rig.server.foregroundDeviceIds()).toEqual([]);
     expect(rig.server.onlineDeviceIds()).toEqual([device.id]);
 
     page.show(true);
-    await vi.waitFor(() => expect(rig.server.foregroundDeviceIds()).toEqual([device.id]));
+    await waitUntil(() => rig.server.foregroundDeviceIds().includes(device.id));
+    expect(rig.server.foregroundDeviceIds()).toEqual([device.id]);
 
     // The session drops; the page is hidden meanwhile: nothing waits for the next session.
     ops.detachLink('network lost');
@@ -70,7 +81,8 @@ describe("the phone's presence on its Hub", () => {
     const second = await rig.connect(keys);
     ops.attachLink(new HubOpsLink(second, { hubId: rig.identity.hubId }));
     expect(ops.inFlightOf('control')).toBe(1);
-    await vi.waitFor(() => expect(rig.server.foregroundDeviceIds()).toEqual([]));
+    await waitUntil(() => rig.server.foregroundDeviceIds().length === 0);
+    expect(rig.server.foregroundDeviceIds()).toEqual([]);
     expect(rig.server.onlineDeviceIds()).toEqual([device.id]);
 
     // Stopped: nothing more is told.
@@ -91,7 +103,7 @@ describe("the phone's presence on its Hub", () => {
     expect(old.sent.map((s) => [s.op, s.params])).toEqual([['push.presence', { foreground: false }]]);
     // A path of no category on a Hub of an earlier release.
     old.sent[0]!.refuse('device_class_denied');
-    await vi.waitFor(() => expect(ops.inFlightCount).toBe(0));
+    await waitUntil(() => ops.inFlightCount === 0);
     page.show(true);
     page.show(false);
     expect(old.sent).toHaveLength(1);
@@ -103,7 +115,7 @@ describe("the phone's presence on its Hub", () => {
     ops.attachLink(next.link);
     expect(next.sent.map((s) => s.params)).toEqual([{ foreground: false }]);
     next.disconnect('network lost');
-    await vi.waitFor(() => expect(ops.inFlightCount).toBe(0));
+    await waitUntil(() => ops.inFlightCount === 0);
     expect(ops.getUncertainActions()).toEqual([]);
 
     // A Hub that sends this phone no notifications is told nothing.

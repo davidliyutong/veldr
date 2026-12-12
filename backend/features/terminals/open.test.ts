@@ -35,19 +35,16 @@ async function typist(c: TestClient, opens = true): Promise<number> {
   return a.s as number;
 }
 
-/** Messages of type open the client got within a moment. */
-async function opensOf(c: TestClient, ms = 150): Promise<Msg[]> {
+let pingRid = 1000;
+/** Messages of type open delivered to the client before a ping/pong fence. */
+async function opensOf(c: TestClient): Promise<Msg[]> {
+  const rid = ++pingRid;
+  c.send({ t: 'ping', rid });
   const got: Msg[] = [];
-  const deadline = Date.now() + ms;
   for (;;) {
-    const left = deadline - Date.now();
-    if (left <= 0) return got;
-    try {
-      const m = await c.next(left);
-      if (m.t === 'open') got.push(m);
-    } catch {
-      return got;
-    }
+    const m = await c.next();
+    if (m.t === 'open') got.push(m);
+    else if (m.t === 'pong' && m.rid === rid) return got;
   }
 }
 

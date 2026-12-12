@@ -218,10 +218,12 @@ test('TestReclaim', () => {
   expect(pragma(db, 'auto_vacuum')).toBe(2);
   db.migrate('a', ['CREATE TABLE a_t (b BLOB)']);
   const blob = new Uint8Array(1 << 20);
-  for (let i = 0; i < 24; i++) db.run('INSERT INTO a_t VALUES (?)', blob);
+  db.update((tx) => {
+    for (let i = 0; i < 10; i++) tx.run('INSERT INTO a_t VALUES (?)', blob);
+  });
   const pages = () => [Number(pragma(db, 'page_count')), Number(pragma(db, 'freelist_count'))] as const;
   const [full] = pages();
-  db.exec('DELETE FROM a_t WHERE rowid > 22');
+  db.exec('DELETE FROM a_t WHERE rowid > 8');
   db.reclaim();
   let [n, free] = pages();
   expect([n, free > 0]).toEqual([full, true]); // 2 MiB: kept

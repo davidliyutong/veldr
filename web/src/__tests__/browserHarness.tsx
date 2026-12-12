@@ -12,9 +12,11 @@ import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
 import { definePlugins } from '../plugins/registry';
 import { browserPlugin } from '../plugins/browser';
+import { PaneHeader } from '../components/PaneHeader';
 import { PluginPane } from '../components/PluginPane';
 import { BrowserLayer } from '../plugins/browser/BrowserLayer';
 import { resetFrames } from '../plugins/browser/frames';
+import { resetListening } from '../plugins/browser/listening';
 import { grantForward, resetGrants, useForwards } from '../plugins/browser/api';
 import { resetWebApps, useWebApps, type WebApp, type WebProfile } from '../plugins/browser/webApps';
 import { resetNativeViews } from '../lib/nativeViews';
@@ -381,8 +383,9 @@ export interface Harness {
   unmount(): void;
 }
 
-/** The pane while its tab is the one shown, as the workspace draws it, and
- * the frame layer, which is always there. */
+/** The pane while its tab is the one shown, as the workspace draws it (its
+ * header, where the page's actions are, and its body), and the frame layer,
+ * which is always there. */
 function Host() {
   const layout = useTerms((s) => s.machines.a?.layout);
   const leaf = layout && L.findLeaf(layout, 'view:p1');
@@ -391,6 +394,7 @@ function Host() {
   return createElement(
     'div',
     null,
+    on ? createElement(PaneHeader, { m: 'a', pane: 'view:p1', leaf, ws: 'w1', focused: true, zoomed: false }) : null,
     on ? createElement(PluginPane, { m: 'a', pane: 'view:p1', view: leaf.view, focused: true }) : null,
     createElement(BrowserLayer),
   );
@@ -404,6 +408,7 @@ export async function mountPane(
 ): Promise<Harness> {
   resetFrames();
   resetGrants();
+  resetListening();
   if (opts.webApps) {
     useWebApps.setState({
       apps: opts.webApps.apps ?? [],
@@ -414,6 +419,7 @@ export async function mountPane(
     });
   } else {
     resetWebApps();
+    useWebApps.setState({ loaded: true });
   }
   resetNativeViews();
   if (opts.asked && typeof fields.m === 'string' && typeof fields.port === 'number') grantForward(fields.m, fields.port);

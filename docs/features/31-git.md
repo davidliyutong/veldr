@@ -22,6 +22,17 @@ git runs without a terminal and with `GIT_TERMINAL_PROMPT=0`, so an action that 
 
 Reads take no optional locks and run no file system monitor, textconv, external diff or maintenance; clean filters still run, as with a shell prompt's `git status`. This holds for a viewer's reads too. A fetch runs programs the repository's configuration names, so `git.autoFetch` is off by default and Sync, Pull, Push and Fetch never pick a remote silently.
 
+### The panel in four tabs
+
+- Changes, History, Stashes and Remotes are tabs with their names and counts. Before, the stashes and remotes were folded sections under the changes and the history was docked at the panel's bottom with a height of its own: three scrollers sharing one narrow panel, each squeezing the others. A tab has the panel's whole height, and the history, a table, can go to the dock. The commit box heads Changes on one line under the message, never wrapping.
+- The four tabs are the kit's views ([52](52-ui-components.md#panels)): one dragged out (or Show Separately Below) shows in a section of its own beside the tab shown, as History under Changes, each its own scroller with a share of the height the user sets. A stack is the user's choice, never the default, for the reason the tabs replaced it. Each view owns its part of a header: Changes its Select, Collapse All and list or tree, History its Select, Stashes its New (stash the changes); the panel's own are Graph, Refresh, the busy mark, New Branch where the tab shown has no New, the repository's scope row and the "⋯" of fetch, pull and push.
+- The repository and its branch, with how far it is ahead and behind, are in the header's scope row. Choosing a repository there (or opening a submodule's or a nested one's from its row) pins the panel to it until Follow Pane, each panel instance on its own; this replaces remembering a pick among nested repositories, which kept following the pane. Sync, Pull and Push are beside the branch, one click each as in VS Code's status bar; Fetch, Pull and Push with their variants (Rebase, From…, To…, Force) are in the "⋯" and the empty space's menu.
+- New Branch, Rename, Tag and Stash ask in a quick input, one line checked as it is typed, under what asked: their dialogs had one or two fields. A tag's message is a second quick input that may stay empty (a lightweight tag). A new branch is checked out, the dialog's default, unless Create Branch Without Checking Out is chosen; stashing takes untracked files too unless Stash Tracked Changes is chosen: each choice the dialog had is a menu item of its own rather than a second field.
+- Those six are commands (`git.branch.create`, `git.branch.createNoCheckout`, `git.branch.rename`, `git.tag.create`, `git.stash.push`, `git.stash.pushTracked`; no keys, as VS Code has none for them) on a repository (the `repo` reference of `web/src/objects.ts`), so the palette and a key the user binds reach them and the panel's "⋯" offers them as their items, with why they cannot run (view only, no branch to rename). The panel gives them its repository and names them shortly; the palette says "Git: Create Branch…". Run without one, they act on the repository of the Git panel used last while one is shown (a panel pinned elsewhere means that one), else on the focused pane's directory's, and ask at the top of the window where the palette was. Tags at HEAD come from the panel's "⋯" too. A branch and a tag also take a commit (the `commit` reference): a commit's menu, in the history and in the graph alike, offers Create Branch Here and Create Tag Here as those two commands on it, and ends with the other commands on commits (Hand to Agent, Add to Basket, [07](07-agent-native-workflow.md)), so one commit has one menu wherever it shows.
+- Stage and Unstage are commands on Git changes (`git.stage`, `git.unstage`, acting on one or several `gitChange` references of `web/src/objects.ts`; no default keys): the changes list's row menu and a diff pane's menu offer them as their items (with the command's icon, key hint and disabled reason), and run from the palette or a user-bound key without targets they act on the focused working-tree or staged diff pane.
+- `@` in the commit message names a file of the repository, a machine or a terminal ([52](52-ui-components.md#lists-dropdowns-and-fields)) and inserts plain text: the file's path in the repository, the machine's name, the text of the terminal's screen (a test run's result). A commit is read in the repository's history long after the terminal and the machine are gone, by people and tools that know no references of ours, so nothing in it points back into the app.
+- Changes and History have the selection mode ([52](52-ui-components.md#selection)): the bar's Stage, Unstage and Discard each count the rows they apply to, and Discard asks once; commits selected copy their hashes or subjects.
+
 ### What cannot be taken back asks
 
 Force push, aborting a merge, rebase, cherry-pick or revert, and rebasing onto another branch ask whatever `git.confirmSync` says; that setting covers only Pull, Push and Sync. Stage All names the changed paths when there are conflicts, so staging never marks a conflict resolved. Discarding asks.
@@ -34,9 +45,19 @@ The diff's working-tree side saves through the file explorer's write with the si
 
 The hub follows the union of the repositories its pages show through one `watchStream` per machine, opened with the first and closed with the last (`watch.ts`). Rejected: watchers for every repository on a machine, which waste handles on trees nobody looks at. Where the stream cannot follow a tree (network mounts, Linux trees past the directory budget, a node without `watchStream`) the page polls instead.
 
-### Diff gutter actions are Monaco's
+### The diff pane's header
 
-Stage and Unstage of a change sit in Monaco's own diff gutter beside its Revert, as VS Code places them, through Monaco's menu registry (`web/src/plugins/monaco.ts`). Rejected: widgets of the pane's own, which would sit elsewhere and clash with the AI review's chips and glyphs.
+- The diff's mode (Working Tree, Staged, Commit, Compare) is a dropdown in the pane's header: four modes, a set that may grow. Switching keeps the revisions the pane was opened with, and the old path of a file they rename, so a commit's diff can be left for the working tree's or the index's and come back; the index shows its own rename meanwhile. Commit and Compare say why they cannot be chosen in a pane that never had their revisions.
+- Its second row (the title again, the changes and their steps, the view's toggles) and its third (Stage File, the ranges' buttons) are in the header, one row ([52](52-ui-components.md#panes)): Save with edits, the mode, Stage or Unstage File and the changes' count and steps stay longest; Discard File, AI review, inline, fold, wrap, reload and open file fold first, into the "⋯".
+
+### A change is staged from beside it
+
+Stage and Unstage of a change sit in Monaco's own diff gutter beside its Revert, as VS Code places them, through Monaco's menu registry (`web/src/plugins/monaco.ts`). The change the cursor is in, or the selected lines that touch changes, also get a small toolbar at that change's first line's end (Stage and Discard, Unstage in the index's diff), and the same items in the editor's menu (`web/src/plugins/git/hunks.ts`). They replace the row of Stage Selected Ranges and Discard Selected Ranges under the header, which acted on lines far from it. The toolbar keeps to the line's end and shows only while the cursor or the selection is on a change, so it stays clear of the AI review's chips at the start of their rows.
+
+### The graph pane's header and rows
+
+- Its search is the app's find bar ([52](52-ui-components.md#lists-dropdowns-and-fields)), with its match count, opened by the find key or its header button; a field always taking a row's room was rejected. The branches shown are a dropdown of several, remote branches a toggle, the stashes a menu, all in the pane's header.
+- Its rows stay its own, not the kit's `Table` that the History tab uses: a commit's details (its message, people and files) open under its row, taller than a row, and the Table's windowing needs rows of one height. Rejected: details in a separate area below the list, which loses Git Graph's reading of a commit in place.
 
 ### The graph's lanes are computed in the browser
 
@@ -49,6 +70,6 @@ Interactive rebase, three-way conflict resolution, submodule management, blame.
 ## Invariants
 
 - No run of git takes an option, a program or a configuration from the request.
-- `blob` and `raw` refuse the hub's own state files on its host, as the file routes do (`features/files/guard.ts`), and `raw` is served with `nosniff` and a sandboxing CSP.
+- `blob` and `raw` refuse the hub's own state files on its host, as the file routes do (`backend/kernel/access/hubstate.ts`), and `raw` is served with `nosniff` and a sandboxing CSP.
 - A failed read (machine offline, busy, timeout) is never remembered as "no repository" (`web/src/plugins/git/state.ts`).
 - Nodes of earlier releases answer `watchStream`, `repos` and `summaries` with `bad_params` "unknown action"; the UI then polls, and watches collapsed nested repositories instead of counting them.

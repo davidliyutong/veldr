@@ -5,12 +5,15 @@
 // and unit tests keep the synchronous `src/i18n/index.ts` entry.
 
 import type { MessageKey, Messages } from './en';
+import { loadLocale as loadKitLocale, setLocale as setKitLocale } from './kit';
 
 export type Locale = 'en' | 'zh-CN';
 
-export const locales: { id: Locale; label: string }[] = [
-  { id: 'en', label: 'English' },
-  { id: 'zh-CN', label: '简体中文' },
+/** The UI's languages: each named in itself (label), and the language tag
+ * that names it in another language (localeName). */
+export const locales: { id: Locale; label: string; tag: string }[] = [
+  { id: 'en', label: 'English', tag: 'en' },
+  { id: 'zh-CN', label: '简体中文', tag: 'zh-Hans' },
 ];
 
 const SUPPORTED: Record<Locale, true> = { en: true, 'zh-CN': true };
@@ -38,6 +41,38 @@ const browserLanguages = (): readonly string[] =>
 
 export let locale: Locale = detectLocale(null, browserLanguages());
 
+/** The language the system asks for (the browser's languages): what the
+ * language setting's "auto" follows. */
+export function systemLocale(): Locale {
+  return detectLocale(null, browserLanguages());
+}
+
+/** A language of the UI named in the UI's own language ("Simplified
+ * Chinese" in English, "英语" in Chinese), else in itself. */
+export function localeName(id: string): string {
+  const l = locales.find((x) => x.id === id);
+  try {
+    return new Intl.DisplayNames([locale], { type: 'language' }).of(l?.tag ?? id) ?? l?.label ?? id;
+  } catch {
+    return l?.label ?? id;
+  }
+}
+
+const localeListeners = new Set<() => void>();
+
+/** Calls fn after the locale changes (the UI kit's UiProvider follows it);
+ * returns what stops it. */
+export function onLocaleChange(fn: () => void): () => void {
+  localeListeners.add(fn);
+  return () => void localeListeners.delete(fn);
+}
+
+function activate(next: Locale) {
+  if (next === locale) return;
+  locale = next;
+  for (const fn of localeListeners) fn();
+}
+
 function fetchDict(l: Locale): Promise<Messages> {
   const existing = dicts[l];
   if (existing) return Promise.resolve(existing);
@@ -61,14 +96,14 @@ function fetchDict(l: Locale): Promise<Messages> {
 /** Loads the active locale chunk dynamically and activates it before first paint. */
 export async function loadLocale(setting: string): Promise<Locale> {
   const target = detectLocale(setting === 'auto' ? null : setting, browserLanguages());
-  locale = target;
+  activate(target);
   if (typeof document !== 'undefined') document.documentElement.lang = target;
   try {
-    await fetchDict(target);
+    await Promise.all([fetchDict(target), loadKitLocale(target)]);
   } catch {
     if (target !== 'en') {
-      locale = 'en';
-      await fetchDict('en').catch(() => undefined);
+      activate('en');
+      await Promise.all([fetchDict('en'), loadKitLocale('en')]).catch(() => undefined);
     }
   }
   return locale;
@@ -77,7 +112,8 @@ export async function loadLocale(setting: string): Promise<Locale> {
 /** Updates the active locale synchronously and triggers loading its chunk if absent. */
 export function setLocale(setting: string) {
   const target = detectLocale(setting === 'auto' ? null : setting, browserLanguages());
-  locale = target;
+  activate(target);
+  setKitLocale(target);
   if (typeof document !== 'undefined') document.documentElement.lang = target;
   if (!dicts[target]) void fetchDict(target).catch(() => undefined);
 }

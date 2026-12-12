@@ -16,8 +16,11 @@
 // host (databases), or by content (agent builds).
 import { createHash } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, realpathSync, type Stats } from 'node:fs';
+import { chmod, lstat, mkdir } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import * as brand from '#shared/lib/brand.ts';
+import { Fail } from '#shared/lib/fail.ts';
 import { resolveHostEntry } from './hostentry.ts';
 import * as hostid from './hostid.ts';
 
@@ -55,6 +58,16 @@ export function userHomeDir(): string {
   return home;
 }
 
+/** The user's cache directory: %LOCALAPPDATA% on Windows, ~/Library/Caches
+ * on macOS, else $XDG_CACHE_HOME when absolute or ~/.cache. */
+export function userCacheDir(): string {
+  const home = (process.platform === 'win32' ? process.env.USERPROFILE : process.env.HOME) || homedir();
+  if (process.platform === 'win32') return process.env.LOCALAPPDATA || join(home, 'AppData', 'Local');
+  if (process.platform === 'darwin') return join(home, 'Library', 'Caches');
+  const xdg = process.env.XDG_CACHE_HOME;
+  return xdg && xdg.startsWith('/') ? xdg : join(home, '.cache');
+}
+
 /** The directories of the data directory base (whose parent is the home),
  * without creating them. */
 export function dirsOf(base: string): Dirs {
@@ -84,14 +97,70 @@ export function makeDirs(d: Dirs): void {
   makeRun(d.run);
 }
 
+/** Strips trailing path separators so POSIX lstat(2) inspects the final
+ * component itself instead of following a symlink, while preserving
+ * filesystem roots ('/' and Windows drive roots like 'C:\'). */
+function stripTrailingSep(dir: string): string {
+  if (dir.length <= 1) return dir;
+  if (process.platform === 'win32' && /^[A-Za-z]:[/\\]+$/.test(dir)) return dir.slice(0, 3);
+  const stripped = dir.replace(process.platform === 'win32' ? /[/\\]+$/ : /\/+$/, '');
+  return stripped || dir[0]!;
+}
+
 /** Creates the runtime directory dir, a directory of the user's alone with
  * mode 0700, and refuses one that is a link or another user's. */
 export function makeRun(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const fi = lstatSync(dir);
-  if (!fi.isDirectory()) throw new Error(`${dir} is not a directory`);
-  if (!ownDir(fi)) throw new Error(`${dir} is another user's`);
-  if ((fi.mode & 0o777) !== 0o700) chmodSync(dir, 0o700);
+  const clean = stripTrailingSep(dir);
+  let fi: Stats;
+  try {
+    fi = lstatSync(clean);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    mkdirSync(clean, { recursive: true, mode: 0o700 });
+    fi = lstatSync(clean);
+  }
+  if (fi.isSymbolicLink() || !fi.isDirectory()) throw new Error(`${clean} is not a directory`);
+  if (!ownDir(fi)) throw new Error(`${clean} is another user's`);
+  if ((fi.mode & 0o777) !== 0o700) chmodSync(clean, 0o700);
+}
+
+/** Creates dir with mode 0700, refuses symlinks, non-directories, or another
+ * user's directory, and tightens looser modes to 0700 off Windows. */
+export async function ensurePrivateDir(dir: string, label?: string): Promise<void> {
+  const clean = stripTrailingSep(dir);
+  let st: Stats;
+  try {
+    st = await lstat(clean);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    await mkdir(clean, { recursive: true, mode: 0o700 });
+    st = await lstat(clean);
+  }
+  if (st.isSymbolicLink() || !st.isDirectory() || !ownDir(st)) {
+    throw new Fail('io', 500, `${label ?? clean} is unsafe`);
+  }
+  if (process.platform !== 'win32' && (st.mode & 0o777) !== 0o700) {
+    await chmod(clean, 0o700);
+  }
+}
+
+/** Synchronous counterpart to ensurePrivateDir. */
+export function ensurePrivateDirSync(dir: string, label?: string): void {
+  const clean = stripTrailingSep(dir);
+  let st: Stats;
+  try {
+    st = lstatSync(clean);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    mkdirSync(clean, { recursive: true, mode: 0o700 });
+    st = lstatSync(clean);
+  }
+  if (st.isSymbolicLink() || !st.isDirectory() || !ownDir(st)) {
+    throw new Fail('io', 500, `${label ?? clean} is unsafe`);
+  }
+  if (process.platform !== 'win32' && (st.mode & 0o777) !== 0o700) {
+    chmodSync(clean, 0o700);
+  }
 }
 
 /** The runtime directory of the data directory base on this host: in the

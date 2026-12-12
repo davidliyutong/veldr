@@ -3,14 +3,14 @@
 // lazy shells so rail icons, menus, settings navigation and pane titles render
 // synchronously without pulling Monaco, charts, syntax highlighters or feature
 // panels into the initial JS entry bundle.
-import { lazy } from 'react';
+import { createElement, lazy } from 'react';
 import {
   Activity,
+  AppWindow,
   BotMessageSquare,
   Database,
   FileDiff,
-  FilePen,
-  Files,
+  FileText,
   Gauge,
   GitBranch,
   GitGraph,
@@ -22,7 +22,6 @@ import {
   Network,
   PenTool,
   Sparkles,
-  StickyNote,
   TextSearch,
 } from 'lucide-react';
 import { actions, current } from '../actions';
@@ -32,20 +31,20 @@ import { useStore } from '../state/store';
 import * as L from '../term/layout';
 import { definePlugins, setPanelCommand } from './registry';
 import { lazyPlugin } from './lazy';
-import { NewTabGroup } from './api';
+import { NewTabGroup, type PluginDef } from './api';
 import { togglePanel } from '../components/RightBar';
 import { transfersPlugin } from './transfers';
-import { guiPlugin } from './gui';
-import { vscodePlugin } from './vscode';
+import { basketPlugin } from './basket';
+import { CODE_VIEW, CodeIcon, codePaneFolder, codePaneTitle, VSCODE_PLUGIN } from './vscode/view';
 import { agentsPlugin } from './agents';
 import { dictationAvailable } from './ai/available';
-import { browserMessage } from './browser/api';
+import { RESULT_ICON, RESULT_VIEW, resultIconFor, resultTitle } from './ai/resultView';
+import { browserMessage, openBrowserWebLink } from './browser/api';
 import { appIconComponent } from './browser/appIcons';
 import { onWebAppsChange, resolveApp, useBrowserTabIndicator } from './browser/webApps';
 import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, FORWARDS_PANEL, isBrowserView, WEBAPPS_SIDEBAR } from './browser/view';
-import { COMPARE_VIEW, compareTitle, EDITOR_VIEW, FILES_PLUGIN, SCRATCH_KIND } from './files/view';
-// The explorer's switches this browser sets over the settings, which their rows say before the panel loads.
-import './files/overrides';
+import { parseGuiPath } from './gui/route';
+import { filesPlugin } from './files';
 import { WHITEBOARD_OPEN_COMMAND, WHITEBOARD_PANEL, WHITEBOARD_PANEL_COMMAND, WHITEBOARD_PLUGIN, WHITEBOARD_VIEW } from './whiteboard/view';
 import { vaultMessage } from './vault/api';
 import { collabMessage } from './collab/api';
@@ -101,15 +100,88 @@ function gitDiffTitle(v: L.PluginView): string {
   }
 }
 
+const guiPlugin = lazyPlugin(
+  {
+    id: 'gui',
+    title: 'plugins.gui.title',
+    description: 'plugins.gui.description',
+    icon: AppWindow,
+    enableSetting: 'gui.enabled',
+    activationEvents: ['onStartupFinished'],
+    statusWidgets: [{ id: 'gui', title: 'plugins.gui.title', priority: 40 }],
+    headerActions: [{ id: 'gui.pane', priority: 50 }],
+    settings: { section: 'gui', hasExtra: true, extraScope: 'machine', hiddenKeys: ['gui.gpuChoice'] },
+    standaloneRoutes: [
+      {
+        id: 'gui',
+        match: (pathname) => {
+          const hit = parseGuiPath(pathname);
+          return hit ? { m: hit.m, id: String(hit.id) } : undefined;
+        },
+        preloadFont: false,
+        load: () =>
+          import('./gui/GuiWindowPage').then(
+            (mod) =>
+              ({ m, id }) =>
+                createElement(mod.GuiWindowPage, { m, id: Number(id) }),
+          ),
+      },
+    ],
+    hubEventTypes: ['gui'],
+  },
+  () => import('./gui').then((m) => m.guiPlugin),
+);
+
+const vscodePlugin = lazyPlugin(
+  {
+    id: VSCODE_PLUGIN,
+    title: 'plugins.vscode.title',
+    description: 'plugins.vscode.description',
+    icon: CodeIcon,
+    activationEvents: ['onStartupFinished', 'onService:vscode.editor'],
+    legacyLeafKind: 'code',
+    liveViews: true,
+    overlays: [{ id: 'vscode.layer' }],
+    headerActions: [{ id: 'vscode.terminal', priority: 5 }],
+    hasMenus: ['terminal', 'machine', 'workspace', 'tab', 'file', 'dir'],
+    hubEventTypes: ['bridge.send', 'bridge.download', 'bridge.focus', 'bridge.close', 'bridge.leave'],
+    settings: { section: 'codeServer', aliases: ['vscode'], keywords: ['vscode'] },
+    paneViews: {
+      [CODE_VIEW]: {
+        icon: CodeIcon,
+        title: codePaneTitle,
+        aboutTitle: () => t('code.title'),
+        path: (_m, v) => codePaneFolder(v),
+        directory: (_m, v) => codePaneFolder(v),
+      },
+    },
+    commands: {
+      'code.open': { targets: ['terminal'], enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+      'code.diff': { targets: ['terminal'], enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+      'code.gitGraph': { targets: ['terminal'], enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+      // On a VS Code pane, a machine (plugins/vscode/index.ts).
+      'code.reload': { targets: ['pane'], enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
+      'code.stop': { targets: ['machine'], enabled: () => !useStore.getState().viewOnly && !!useStore.getState().machineId },
+    },
+    newTabItems: [{ id: 'code', title: 'plugins.vscode.title', icon: CodeIcon }],
+  },
+  () => import('./vscode').then((m) => m.vscodePlugin),
+);
+
 const browserPlugin = lazyPlugin(
   {
     id: BROWSER_PLUGIN,
     title: 'browser.title',
     description: 'browser.description',
     icon: Globe,
+    activationEvents: ['onStartupFinished'],
+    liveViews: true,
+    overlays: [{ id: 'browser.layer' }],
     settings: {
       section: 'browser',
       hasLayout: true,
+      hasPage: () => hostCaps().webApps,
+      aliases: ['webapps', 'webApps'],
       items: [{ label: 'browser.webApps.settingsTitle', row: 'webApps', keywords: ['webapps', 'pwa'], visible: () => hostCaps().webApps }],
     },
     panels: [{ id: FORWARDS_PANEL, title: 'browser.forwardsPanel.title', icon: Network, command: BrowserCommand.Forwards }],
@@ -132,45 +204,14 @@ const browserPlugin = lazyPlugin(
     },
     commands: {
       [BrowserCommand.Open]: { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
-      [BrowserCommand.Reload]: { enabled: focusedBrowser },
-      [BrowserCommand.FocusAddress]: { enabled: focusedBrowser },
+      [BrowserCommand.Reload]: { detached: true, enabled: focusedBrowser },
+      [BrowserCommand.FocusAddress]: { detached: true, captureInEditor: true, enabled: focusedBrowser },
     },
     newTabItems: [{ id: BROWSER_PLUGIN, title: 'browser.title', icon: Globe }],
+    openWebLink: openBrowserWebLink,
     onMessage: browserMessage,
   },
   () => import('./browser').then((m) => m.browserPlugin),
-);
-
-const filesPlugin = lazyPlugin(
-  {
-    id: FILES_PLUGIN,
-    title: 'files.title',
-    description: 'files.description',
-    icon: Files,
-    activationEvents: ['onService:files.decorations', 'onService:files.quickDiff', 'onService:files.explorer'],
-    settings: { section: 'files' },
-    panels: [{ id: 'files', title: 'files.title', icon: Files, command: 'view.panel.files' }],
-    paneViews: {
-      [EDITOR_VIEW]: {
-        icon: FilePen,
-        title: (_m, v) => baseName(typeof v.path === 'string' ? v.path : '') || 'editor',
-        path: (_m, v) => (typeof v.path === 'string' && v.path ? v.path : undefined),
-        directory: (_m, v) => (typeof v.path === 'string' && v.path ? parentOf(v.path) : undefined),
-        preview: (_m, v) => v.preview === true,
-      },
-      // A scratchpad (files/scratch.ts).
-      [SCRATCH_KIND]: { icon: StickyNote, title: () => t('files.scratch.title') },
-      // Two files compared (files/compare.ts).
-      [COMPARE_VIEW]: {
-        icon: FileDiff,
-        title: (_m, v) => compareTitle(v),
-        path: (_m, v) => (typeof v.right === 'string' && v.right) || undefined,
-        directory: (_m, v) => (typeof v.right === 'string' && v.right ? parentOf(v.right) : undefined),
-      },
-    },
-    newTabItems: [{ id: SCRATCH_KIND, title: 'files.scratch.title', icon: StickyNote, group: NewTabGroup.Notes }],
-  },
-  () => import('./files').then((m) => m.filesPlugin),
 );
 
 const searchPlugin = lazyPlugin(
@@ -193,6 +234,7 @@ const gitPlugin = lazyPlugin(
     activationEvents: ['onService:git.repo', 'onView:files', 'onPane:files.editor'],
     settings: { section: 'git' },
     panels: [{ id: 'git', title: 'git.title', icon: GitBranch, command: 'view.panel.git' }],
+    hasAgentContext: ['gitChange', 'commit'],
     paneViews: {
       graph: {
         icon: GitGraph,
@@ -206,9 +248,31 @@ const gitPlugin = lazyPlugin(
           typeof v.repo === 'string' && v.repo && typeof v.path === 'string' && v.path ? joinPosix(v.repo, v.path) : undefined,
         directory: (_m, v) =>
           typeof v.repo === 'string' && v.repo && typeof v.path === 'string' && v.path ? parentOf(joinPosix(v.repo, v.path)) : undefined,
+        keepMounted: () => 'document',
       },
     },
-    commands: { 'git.graph': {} },
+    commands: {
+      'git.graph': {},
+      // On a repository (objects.ts repo), or the one the panel or the
+      // focused pane shows (plugins/git/commands.ts); a branch and a tag
+      // also on a commit.
+      ...Object.fromEntries(
+        [
+          'git.branch.create',
+          'git.branch.createNoCheckout',
+          'git.branch.rename',
+          'git.tag.create',
+          'git.stash.push',
+          'git.stash.pushTracked',
+        ].map((id) => [
+          id,
+          {
+            targets: id === 'git.branch.create' || id === 'git.tag.create' ? (['repo', 'commit'] as const) : (['repo'] as const),
+            enabled: () => !useStore.getState().viewOnly && !!useStore.getState().machineId,
+          },
+        ]),
+      ),
+    },
   },
   () => import('./git').then((m) => m.gitPlugin),
 );
@@ -223,8 +287,9 @@ const monitorPlugin = lazyPlugin(
     settings: { section: 'monitor' },
     panels: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity, command: 'view.panel.monitor' }],
     overlays: [{ id: 'monitor.hover' }],
-    statusWidgets: [{ id: 'monitor', title: 'monitor.title', setting: 'monitor.statusBar' }],
+    statusWidgets: [{ id: 'monitor', title: 'monitor.title', setting: 'monitor.statusBar', priority: 30 }],
     newTabItems: [{ id: 'monitor', title: 'monitor.taskManager', icon: Activity }],
+    hasAgentContext: ['process'],
   },
   () => import('./monitor').then((m) => m.monitorPlugin),
 );
@@ -238,8 +303,8 @@ const usagePlugin = lazyPlugin(
     settings: { section: 'usage', hasLayout: true, controlKeys: ['usage.prices'] },
     panels: [{ id: 'usage', title: 'usage.title', icon: Gauge, command: 'view.panel.usage' }],
     statusWidgets: [
-      { id: 'usage.session', title: 'usage.session.title' },
-      { id: 'usage', title: 'usage.title', setting: 'usage.statusBar' },
+      { id: 'usage.session', title: 'usage.session.title', priority: 25 },
+      { id: 'usage', title: 'usage.title', setting: 'usage.statusBar', priority: 30 },
     ],
     receivesMessages: true,
   },
@@ -252,7 +317,7 @@ const vaultPlugin = lazyPlugin(
     title: 'plugins.vault.title',
     description: 'plugins.vault.description',
     icon: KeyRound,
-    activationEvents: ['onStartupFinished'],
+    activationEvents: ['onStartupFinished', 'onService:vault.workspaceEnv'],
     settings: {
       section: 'vault',
       hasExtra: true,
@@ -264,6 +329,7 @@ const vaultPlugin = lazyPlugin(
     },
     panels: [{ id: 'vault', title: 'plugins.vault.title', icon: KeyRound, command: 'view.panel.vault' }],
     overlays: [{ id: 'vault.approvals' }, { id: 'vault.dialogs' }],
+    workspaceDialogSections: [{ id: 'vault.presets' }],
     onMessage: vaultMessage,
   },
   () => import('./vault').then((m) => m.vaultPlugin),
@@ -288,12 +354,14 @@ const chatPlugin = lazyPlugin(
       chat: {
         icon: BotMessageSquare,
         title: (_m, v) => (typeof v.title === 'string' && v.title ? v.title.slice(0, 500) : t('chat.pane')),
+        showIconOnNamedTab: true,
+        keepMounted: (v) => (typeof v.chat === 'string' && v.chat ? 'conversation' : undefined),
       },
     },
     commands: {
       'chat.new': { enabled: () => !useStore.getState().viewOnly && !!actions.focusedContext() },
     },
-    statusWidgets: [{ id: 'chat.usage', title: 'chat.usage.title' }],
+    statusWidgets: [{ id: 'chat.usage', title: 'chat.usage.title', priority: 25 }],
     hasWorkspaceCreated: true,
     receivesMessages: true,
   },
@@ -353,7 +421,9 @@ const aiPlugin = lazyPlugin(
     activationEvents: ['onStartupFinished'],
     settings: { section: 'ai', hasLayout: true, controlKeys: ['ai.translate.defaultLanguage', 'ai.commit.language'] },
     overlays: [{ id: 'ai.host' }],
-    statusWidgets: [{ id: 'ai.translate', title: 'ai.translate.statusWidget' }],
+    // A result pinned as a pane is named before the plugin loads.
+    paneViews: { [RESULT_VIEW]: { icon: RESULT_ICON, iconFor: (_m, v) => resultIconFor(v), title: (_m, v) => resultTitle(v) } },
+    statusWidgets: [{ id: 'ai.translate', title: 'ai.translate.statusWidget', priority: 15 }],
     // Push-to-talk's command (plugins/ai/index.ts): a chord or a key a
     // browser pane forwards runs it, before the plugin loads too.
     commands: { 'ai.pushToTalk': { enabled: dictationAvailable } },
@@ -422,9 +492,22 @@ const collabPlugin = lazyPlugin(
   () => import('./collab').then((m) => m.collabPlugin),
 );
 
-setPanelCommand((panel) => ({ run: () => togglePanel(panel.id) }));
-definePlugins([
+// The PDF viewer: loaded when a pane first asks for PdfViewerService.
+const pdfPlugin = lazyPlugin(
+  {
+    id: 'pdf',
+    title: 'pdf.title',
+    description: 'pdf.description',
+    icon: FileText,
+    enableSetting: null,
+    activationEvents: ['onService:pdf.viewer'],
+  },
+  () => import('./pdf').then((m) => m.pdfPlugin),
+);
+
+export const appPlugins: readonly PluginDef[] = [
   transfersPlugin,
+  pdfPlugin,
   guiPlugin,
   vscodePlugin,
   browserPlugin,
@@ -441,4 +524,8 @@ definePlugins([
   whiteboardPlugin,
   databasesPlugin,
   collabPlugin,
-]);
+  basketPlugin,
+];
+
+setPanelCommand((panel) => ({ run: () => togglePanel(panel.id) }));
+definePlugins([...appPlugins]);

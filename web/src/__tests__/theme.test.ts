@@ -248,6 +248,7 @@ describe('window materials', () => {
     const byFile: Record<string, string> = {
       'plugins/ai/BatchReview.tsx': 'its drawer (a variable) is .ai-overlay-backdrop, kept opaque',
       'plugins/ai/DiffReview.tsx': 'review cards portaled into Monaco view zones by renderCard: .ai-viewzone-card, kept opaque',
+      'plugins/monacoFind.tsx': "an editor's find bar in its container: the kit's FindBar, its root .find-bar and data-float",
       'ui/PanelActions.tsx': "a panel's actions put in its own header (PanelActions): no float, they take the header's look",
     };
     const sources = fs

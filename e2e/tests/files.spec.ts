@@ -15,7 +15,10 @@ test('the explorer follows the terminal, opens files and copies with the keyboar
   await cdInTerminal(app, term, await terminalOfPane(term, 1), instance.work);
   const tree = await explorer(app);
   await expect(tree.getByRole('treeitem', { name: 'notes.txt' })).toBeVisible();
-  await expect(app.getByRole('navigation', { name: 'Folder shown' })).toHaveAttribute('title', instance.work);
+  await expect(app.getByRole('navigation', { name: 'Folder shown' }).locator('[aria-current="location"]')).toHaveAttribute(
+    'data-path',
+    instance.work,
+  );
 
   // A click shows the file in the preview editor and keeps the keyboard in the tree.
   await tree.getByRole('treeitem', { name: 'notes.txt' }).click();
@@ -45,14 +48,44 @@ test('the explorer reveals the file of the editor shown again', async ({ app, in
 
   // Folded away, then the editor's tab shown again: the tree opens the
   // folders that lead to its file and selects it.
-  await app.getByRole('button', { name: 'Collapse Folders' }).click();
+  // Collapse Folders: in the header's "⋯" (its button folds there as the
+  // panel narrows).
+  await app.locator('aside.panel [data-panel-header] [data-action-more]').click();
+  await app.getByRole('menuitem', { name: 'Collapse Folders' }).click();
   await expect(tree.getByRole('treeitem', { name: 'inner.md' })).toHaveCount(0);
   await app.getByRole('tab', { name: /^Tab 1/ }).click();
   await editorTab.click();
   const row = tree.getByRole('treeitem', { name: 'inner.md' });
   await expect(row).toBeVisible();
   await expect(row).toHaveAttribute('aria-selected', 'true');
-  await expect(app.getByRole('navigation', { name: 'Folder shown' })).toHaveAttribute('title', instance.work);
+  await expect(app.getByRole('navigation', { name: 'Folder shown' }).locator('[aria-current="location"]')).toHaveAttribute(
+    'data-path',
+    instance.work,
+  );
+});
+
+// The editor's controls are in its pane's header, one row: the Markdown
+// view (its words), Save; nothing stacked under the header.
+test("the editor's controls are in its pane's header, one row", async ({ app, instance, term }) => {
+  await newTerminalTab(app);
+  await cdInTerminal(app, term, await terminalOfPane(term, 1), instance.work);
+  const tree = await explorer(app);
+  await tree.getByRole('treeitem', { name: 'docs' }).click();
+  await tree.getByRole('treeitem', { name: 'deep' }).click();
+  await tree.getByRole('treeitem', { name: 'inner.md' }).dblclick();
+  const pane = app.locator('.pane').filter({ has: app.locator('.files-editor') });
+  const header = pane.locator('.pane-header');
+  const modes = header.getByRole('radiogroup', { name: 'Markdown view mode' });
+  await expect(modes.getByRole('radio', { name: 'Preview' })).toHaveAttribute('aria-checked', 'true');
+  await modes.getByRole('radio', { name: 'Source' }).click();
+  await expect(pane.locator('.files-editor .monaco-editor')).toBeVisible();
+  // One row: nothing of the editor's own above its text.
+  await expect(pane.locator('[data-pane-bar]')).toHaveCount(0);
+  // Every control of the header on one line (their middles alike).
+  const middles = await header
+    .locator('button:visible')
+    .evaluateAll((bs) => bs.map((b) => b.getBoundingClientRect()).map((r) => r.top + r.height / 2));
+  expect(Math.max(...middles) - Math.min(...middles)).toBeLessThanOrEqual(2);
 });
 
 test('New File creates the file on the machine and the tree selects it', async ({ app, instance, term }) => {

@@ -8,6 +8,7 @@ import { Clock } from 'lucide-react';
 import { memo } from 'react';
 import { t } from '../i18n';
 import { Badge } from '../ui/Badge';
+import { Tooltip } from '../ui/Tooltip';
 import { blocksText, type AgentQueued } from './model';
 import './composer.css';
 
@@ -23,20 +24,16 @@ export const AgentQueue = memo(function AgentQueue({ queue, agent }: { queue: re
           <span>{t('conversation.agentQueue.heading', { agent, n: shown.length })}</span>
         </div>
         {shown.map(({ q, i, text }) => (
-          <div
-            key={`${i}:${q.key ?? ''}`}
-            className="conv-queued-item"
-            role="listitem"
-            data-agent-queued=""
-            title={t('conversation.agentQueue.hint', { agent })}
-          >
-            <div className="conv-queued-body">
-              <span className="conv-queued-text">{text}</span>
+          <Tooltip key={`${i}:${q.key ?? ''}`} content={t('conversation.agentQueue.hint', { agent })}>
+            <div className="conv-queued-item" role="listitem" data-agent-queued="">
+              <div className="conv-queued-body">
+                <span className="conv-queued-text">{text}</span>
+              </div>
+              <div className="conv-queued-aside">
+                <Badge className="conv-queued-tag">{t('conversation.agentQueue.tag', { agent })}</Badge>
+              </div>
             </div>
-            <div className="conv-queued-aside">
-              <Badge className="conv-queued-tag">{t('conversation.agentQueue.tag', { agent })}</Badge>
-            </div>
-          </div>
+          </Tooltip>
         ))}
       </div>
     </div>

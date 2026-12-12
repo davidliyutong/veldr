@@ -7,6 +7,7 @@ import { afterAll, describe, expect, test } from 'bun:test';
 import { appendFileSync, utimesSync, writeFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { waitFor } from '#kernel/testing.ts';
 import { removeHomes, tempHome, testEnv, testNowSec, write } from '../testdata/machine.ts';
 import type { UsageEnv } from './env.ts';
 import { openRegular } from './logs.ts';
@@ -544,7 +545,23 @@ describe('bounds and errors', () => {
     const reader = new SessionReader(scanner, { ...SESSION_LIMITS, parallel: 1 });
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
-    const held = reader.cost(e, 'claude', [{ path: p, open: async () => (await gate, openRegular(p)) }], undefined);
+    const heldEntered = Promise.withResolvers<void>();
+    const held = reader.cost(
+      e,
+      'claude',
+      [
+        {
+          path: p,
+          open: async () => {
+            heldEntered.resolve();
+            await gate;
+            return openRegular(p);
+          },
+        },
+      ],
+      undefined,
+    );
+    await heldEntered.promise;
     let dbSettled = false;
     const queued = readOpenCodeSessionUsage(e, reader, { session: 'ses_slot01', cwd: '' }).then((u) => {
       dbSettled = true;
@@ -553,7 +570,7 @@ describe('bounds and errors', () => {
     // Aborted DB read waiting for slot fails without running or stealing the slot.
     const ac = new AbortController();
     const aborted = readOpenCodeSessionUsage({ ...e, signal: ac.signal }, reader, { session: 'ses_slot01', cwd: '' });
-    await Bun.sleep(30);
+    await new Promise((r) => setTimeout(r, 0));
     expect(dbSettled).toBe(false);
     ac.abort(new Error('cancelled while queued'));
     await expect(aborted).rejects.toThrow('cancelled while queued');
@@ -618,13 +635,13 @@ describe('bounds and errors', () => {
       },
     ];
     const runs = [cost('claude', slow), cost('claude', slow), cost('claude', slow)];
-    while (releases.length < 2) await Bun.sleep(5);
-    await Bun.sleep(50);
+    await waitFor('two reads in flight', () => releases.length === 2);
+    await new Promise((r) => setTimeout(r, 0));
     expect(most).toBe(2);
-    while (releases.length) {
-      releases.shift()!();
-      await Bun.sleep(20);
-    }
+    releases.shift()!();
+    await waitFor('third read enters slot', () => releases.length === 2);
+    expect(most).toBe(2);
+    while (releases.length) releases.shift()!();
     await Promise.all(runs);
     expect(most).toBe(2);
     const ac = new AbortController();

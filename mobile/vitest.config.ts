@@ -34,5 +34,11 @@ export default defineConfig({
     globals: false,
     include: ['src/__tests__/**/*.test.{ts,tsx}'],
     setupFiles: ['src/__tests__/setup.ts'],
+    // React Aria, which the web UI's kit imports from ../web/node_modules,
+    // goes through Vite as the kit does, so that the React it imports is the
+    // app's (resolve.dedupe); left to Node it would load the copy beside it
+    // in ../web/node_modules, and its hooks would run on a React that renders
+    // nothing.
+    server: { deps: { inline: [/[\\/]react-aria[\\/]/, /[\\/]react-stately[\\/]/, /[\\/]use-sync-external-store[\\/]/] } },
   },
 });

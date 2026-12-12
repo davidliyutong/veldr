@@ -1,6 +1,8 @@
 // What agents did through the collaboration tools, for the pages' Activity
 // view (docs/features/47-agent-collab.md): each call's agent, tool, the
-// agent, terminal or file it was about and whether it was done or why not,
+// agent, terminal, file or browser view it was about (a browser pane says
+// from it that an agent drives its page, docs/features/48) and whether it
+// was done or why not,
 // and for a message what became of its delivery (queued for its receiver,
 // taken by a call that waited, or why it waits); and each delivery of
 // messages the hub ended (tool WAKE_ACTIVITY: the agent woken, the first
@@ -31,6 +33,9 @@ export interface ActivityEntry {
   terminal?: string;
   /** The file it was about. */
   path?: string;
+  /** The browser view it was about (`<machine>|<pane id>`): the page an
+   * agent drives, which its pane says while it does. */
+  view?: string;
   ok: boolean;
   /** Why not: the failure's code (approval_denied, permission_denied, …). */
   error?: string;
@@ -44,13 +49,16 @@ export interface ActivityEntry {
 
 const str = (v: unknown) => (typeof v === 'string' && v ? v.slice(0, 256) : undefined);
 
-/** The agent, terminal or file a call of tool with args (and its result)
- * was about. */
+/** The tools about one browser view (open_browser answers the view it made). */
+const BROWSER_TOOLS: ReadonlySet<string> = new Set(['open_browser', 'read_browser', 'browser_act', 'browser_takeover_status']);
+
+/** The agent, terminal, file or browser view a call of tool with args (and
+ * its result) was about. */
 export function subjectOf(
   tool: string,
   args: Record<string, unknown>,
   result: unknown,
-): Pick<ActivityEntry, 'agent' | 'terminal' | 'path'> {
+): Pick<ActivityEntry, 'agent' | 'terminal' | 'path' | 'view'> {
   const res = typeof result === 'object' && result !== null ? (result as Record<string, unknown>) : {};
   const agent =
     tool === 'start_agent'
@@ -60,7 +68,8 @@ export function subjectOf(
         : (str(args.toSessionId) ?? str(args.sessionId) ?? str(res.toSessionId));
   const terminal = str(args.terminalId) ?? (tool === 'run_in_pane' ? str(res.terminalId) : undefined);
   const path = tool === 'open_file' || tool === 'open_preview' ? str(args.path) : undefined;
-  return { ...(agent ? { agent } : {}), ...(terminal ? { terminal } : {}), ...(path ? { path } : {}) };
+  const view = BROWSER_TOOLS.has(tool) ? (str(args.viewId) ?? str(res.viewId)) : undefined;
+  return { ...(agent ? { agent } : {}), ...(terminal ? { terminal } : {}), ...(path ? { path } : {}), ...(view ? { view } : {}) };
 }
 
 /** The delivery status of a message tool's result. */

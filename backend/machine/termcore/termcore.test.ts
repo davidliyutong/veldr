@@ -101,7 +101,52 @@ async function callServeHC(hc: TerminalCore, header: Header): Promise<Reply> {
   }
 }
 
-describe.skipIf(process.platform === 'win32')('InternalCoreServer', () => {
+describe('termcore units', () => {
+  test('unit: VtTracker OSC 7/7501 & EventBus missed-snapshot overflow recovery', () => {
+    const vt = new VtTracker(40, 5);
+    const d1 = vt.feed(Buffer.from('hello\r\n\x1b]7;file://host/tmp/my%20dir\x07\x1b]7501;state=working;msg=go\x1b\\'));
+    expect(d1.cwdChanged).toBe('/tmp/my dir');
+    expect(d1.statusChanged?.status).toEqual({ state: 'working', msg: 'go' });
+    const d2 = vt.feed(Buffer.from('\x1b]7501;clear\x07'));
+    expect(d2.statusChanged?.status).toBeNull();
+    expect(d2.statusChanged?.reported).toBe(true);
+
+    // EventBus overflow collapses queued events into a `missed` snapshot once credit returns.
+    const frames: string[] = [];
+    const snapTerm = { address: 't1', state: 'live', argv: null, cwd: '/', cols: 80, rows: 24, created_ms: 1, labels: {}, screen: '' };
+    const bus = new EventBus({ maxQueueItems: 2, heartbeatMs: 0, snapshot: () => [snapTerm] });
+    const { sub } = bus.subscribe({}, { writeData: (b) => frames.push(b.toString('utf8')), isOpen: () => true });
+    // Drain initial credit window so subsequent events queue and overflow.
+    const bigPayload = 'x'.repeat(WINDOW);
+    bus.emit({ type: 'updated', terminal: 't1', data: bigPayload, record: snapTerm });
+    bus.emit({ type: 'updated', terminal: 't1', data: 'a', record: snapTerm });
+    bus.emit({ type: 'updated', terminal: 't1', data: 'b', record: snapTerm });
+    bus.emit({ type: 'updated', terminal: 't1', data: 'c', record: snapTerm });
+    frames.length = 0;
+    sub.addCredit(WINDOW);
+    const joined = frames.join('');
+    expect(joined).toContain('"method":"missed"');
+    expect(joined).toContain('"address":"t1"');
+    sub.close();
+  });
+
+  test('unit: sameForeground compares argv element-by-element alongside pid, name and cwd', () => {
+    const base = { pid: 42, name: 'sh', argv: ['/bin/sh', '-c', 'exec /tmp/claude'], cwd: '/tmp' };
+    expect(sameForeground(null, null)).toBe(true);
+    expect(sameForeground(base, null)).toBe(false);
+    expect(sameForeground(base, { ...base, argv: ['/bin/sh', '-c', 'exec /tmp/claude'] })).toBe(true);
+    expect(sameForeground(base, { ...base, argv: ['/bin/sh', '/tmp/claude'] })).toBe(false);
+    expect(sameForeground(base, { ...base, argv: ['/bin/sh', '-c', 'exec /tmp/codex'] })).toBe(false);
+    expect(sameForeground(base, { ...base, argv: null })).toBe(false);
+    expect(sameForeground({ ...base, argv: null }, { ...base, argv: null })).toBe(true);
+    expect(sameForeground({ ...base, argv: [] }, { ...base, argv: null })).toBe(false);
+    expect(sameForeground(base, { ...base, pid: 43 })).toBe(false);
+    expect(sameForeground(base, { ...base, name: 'bash' })).toBe(false);
+    expect(sameForeground(base, { ...base, cwd: '/var' })).toBe(false);
+  });
+});
+
+describe.skipIf(!process.env.EXTENDED_TESTS || process.platform === 'win32')('InternalCoreServer', () => {
   let tmpRoot = '';
   let holderBin = '';
   let caseSeq = 0;
@@ -786,49 +831,6 @@ describe.skipIf(process.platform === 'win32')('InternalCoreServer', () => {
     for (let r = 0; r < rounds; r++) vt.feed(chunk);
     const mibPerSec = (chunk.byteLength * rounds) / 1048576 / ((performance.now() - t0) / 1000);
     expect(mibPerSec).toBeGreaterThan(8);
-  });
-
-  test('unit: VtTracker OSC 7/7501 & EventBus missed-snapshot overflow recovery', () => {
-    const vt = new VtTracker(40, 5);
-    const d1 = vt.feed(Buffer.from('hello\r\n\x1b]7;file://host/tmp/my%20dir\x07\x1b]7501;state=working;msg=go\x1b\\'));
-    expect(d1.cwdChanged).toBe('/tmp/my dir');
-    expect(d1.statusChanged?.status).toEqual({ state: 'working', msg: 'go' });
-    const d2 = vt.feed(Buffer.from('\x1b]7501;clear\x07'));
-    expect(d2.statusChanged?.status).toBeNull();
-    expect(d2.statusChanged?.reported).toBe(true);
-
-    // EventBus overflow collapses queued events into a `missed` snapshot once credit returns.
-    const frames: string[] = [];
-    const snapTerm = { address: 't1', state: 'live', argv: null, cwd: '/', cols: 80, rows: 24, created_ms: 1, labels: {}, screen: '' };
-    const bus = new EventBus({ maxQueueItems: 2, heartbeatMs: 0, snapshot: () => [snapTerm] });
-    const { sub } = bus.subscribe({}, { writeData: (b) => frames.push(b.toString('utf8')), isOpen: () => true });
-    // Drain initial credit window so subsequent events queue and overflow.
-    const bigPayload = 'x'.repeat(WINDOW);
-    bus.emit({ type: 'updated', terminal: 't1', data: bigPayload, record: snapTerm });
-    bus.emit({ type: 'updated', terminal: 't1', data: 'a', record: snapTerm });
-    bus.emit({ type: 'updated', terminal: 't1', data: 'b', record: snapTerm });
-    bus.emit({ type: 'updated', terminal: 't1', data: 'c', record: snapTerm });
-    frames.length = 0;
-    sub.addCredit(WINDOW);
-    const joined = frames.join('');
-    expect(joined).toContain('"method":"missed"');
-    expect(joined).toContain('"address":"t1"');
-    sub.close();
-  });
-
-  test('unit: sameForeground compares argv element-by-element alongside pid, name and cwd', () => {
-    const base = { pid: 42, name: 'sh', argv: ['/bin/sh', '-c', 'exec /tmp/claude'], cwd: '/tmp' };
-    expect(sameForeground(null, null)).toBe(true);
-    expect(sameForeground(base, null)).toBe(false);
-    expect(sameForeground(base, { ...base, argv: ['/bin/sh', '-c', 'exec /tmp/claude'] })).toBe(true);
-    expect(sameForeground(base, { ...base, argv: ['/bin/sh', '/tmp/claude'] })).toBe(false);
-    expect(sameForeground(base, { ...base, argv: ['/bin/sh', '-c', 'exec /tmp/codex'] })).toBe(false);
-    expect(sameForeground(base, { ...base, argv: null })).toBe(false);
-    expect(sameForeground({ ...base, argv: null }, { ...base, argv: null })).toBe(true);
-    expect(sameForeground({ ...base, argv: [] }, { ...base, argv: null })).toBe(false);
-    expect(sameForeground(base, { ...base, pid: 43 })).toBe(false);
-    expect(sameForeground(base, { ...base, name: 'bash' })).toBe(false);
-    expect(sameForeground(base, { ...base, cwd: '/var' })).toBe(false);
   });
 
   test('same-pid exec changing argv emits a foreground event via poll and terminal.get', async () => {

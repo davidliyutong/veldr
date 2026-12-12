@@ -2,10 +2,12 @@
 // and Enter, a comma or a space makes it a chip, Backspace in the empty
 // field takes the last one back, each chip's × removes it. Tags have no
 // spaces or commas (backend/kernel/access/tags.ts), so a pasted list
-// becomes chips at once.
-import { useRef, useState } from 'react';
+// becomes chips at once. The chips and the field stay on one line, which
+// scrolls to the field as chips are added.
+import { useLayoutEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import { t } from '../../i18n';
+import { Tooltip } from '../../ui';
 
 const SEPARATOR = /[\s,]+/;
 
@@ -50,8 +52,14 @@ export function TagChips({
   disabled?: boolean;
 }) {
   const input = useRef<HTMLInputElement>(null);
+  const box = useRef<HTMLDivElement>(null);
   const [focused, setFocused] = useState(false);
   const { tags, draft } = chips;
+  // The line scrolls to the field as it grows while typing.
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (el && focused) el.scrollLeft = el.scrollWidth;
+  }, [tags.length, draft, focused]);
   const add = (more: readonly string[]) => {
     const next = [...new Set([...tags, ...more])];
     if (next.length !== tags.length) chips.setTags(next);
@@ -62,6 +70,7 @@ export function TagChips({
   };
   return (
     <div
+      ref={box}
       className={['access-chips', focused && 'focused', disabled && 'disabled'].filter(Boolean).join(' ')}
       data-chips=""
       onMouseDown={(e) => {
@@ -76,15 +85,16 @@ export function TagChips({
         <span key={tag} className="access-chip" data-chip={tag}>
           <span className="access-chip-text">{tag}</span>
           {!disabled && (
-            <button
-              type="button"
-              className="access-chip-remove"
-              title={t('access.chips.remove', { tag })}
-              aria-label={t('access.chips.remove', { tag })}
-              onClick={() => remove(tag)}
-            >
-              <X aria-hidden />
-            </button>
+            <Tooltip content={t('access.chips.remove', { tag })}>
+              <button
+                type="button"
+                className="access-chip-remove"
+                aria-label={t('access.chips.remove', { tag })}
+                onClick={() => remove(tag)}
+              >
+                <X aria-hidden />
+              </button>
+            </Tooltip>
           )}
         </span>
       ))}

@@ -200,6 +200,7 @@ export const en = {
   'home.emptyHint': 'Chats and terminals open in the Hub’s panes show here; the others are in the menu.',
   'home.loading': 'Reading {hub}…',
   'home.notConnected': 'Not connected.',
+  'reason.notConnected': 'Not connected to the Hub.',
   'home.holdApprove': 'Hold to approve',
   'home.approveTitle': 'Approve “{what}”?',
   'row.actions': 'Actions of {title}',

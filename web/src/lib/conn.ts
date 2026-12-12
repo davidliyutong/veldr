@@ -1,9 +1,8 @@
-// The hub's event channel (/ws): machines, program windows, agent states,
-// downloads, the VS Code bridge, settings and keybindings. Terminals use
-// their own protocol (term/connection.ts).
+// The hub's event channel (/ws): machines, agent states, downloads, settings,
+// keybindings and plugin events. Terminals use their own protocol
+// (term/connection.ts).
 
 import type { AgentStatusEvent, MachineState } from './machine';
-import type { GuiState } from '../gui/state';
 import type { DownloadEvent } from '../download';
 import { RETRY_RESET_MS, retryDelay } from './retry';
 import { emitReconnect, onReconnect } from './reconnect';
@@ -17,32 +16,20 @@ type Listener = {
   /** sound: this page plays notification sounds (it was used most recently). */
   onAgent(machine: string, data: AgentStatusEvent, sound: boolean): void;
   onConnection(connected: boolean): void;
-  /** window and folders: the id and folders of the VS Code window that sent it. */
-  onBridgeSend(machine: string, text: string, window?: string, folders?: string[]): void;
-  /** Files chosen in VS Code's explorer to download. */
-  onBridgeDownload(machine: string, paths: string[], window?: string): void;
-  /** A VS Code window got the keyboard. */
-  onBridgeFocus(machine: string, window: string, folders?: string[]): void;
-  /** VS Code's key for closing was pressed in a window without editors. */
-  onBridgeClose?(machine: string, window: string, folders?: string[]): void;
-  /** The extension's key for giving the keyboard back to the page. */
-  onBridgeLeave?(machine: string, window: string, folders?: string[]): void;
   /** Progress or end of a download a page started (download.ts). */
   onDownload(ev: DownloadEvent): void;
-  onGui(st: GuiState): void;
   /** The settings or keybindings changed: their new state. */
   onSettings?(m: Record<string, unknown>): void;
   onKeybindings?(m: Record<string, unknown>): void;
   /** Authorization grants, users or tags changed live on the hub. */
   onAccess?(m: { rev?: number; kind?: string; level?: string | null }): void;
-  /** Desktop Web Apps & profile definitions changed on the UI side. */
-  onWebApps?(rev: number): void;
   /** A message of a plugin's hub side, for machine m ("" for the hub's). */
   onPlugin?(plugin: string, m: string, data: unknown): void;
+  /** Any top-level /ws message type not handled by core cases (routed to pluginHubEvent). */
+  onUnhandledEvent?(type: string, msg: Record<string, unknown>): void;
 };
 
 const text = (v: unknown) => (typeof v === 'string' && v ? v : undefined);
-const strings = (v: unknown) => (Array.isArray(v) ? v.filter((f): f is string => typeof f === 'string') : undefined);
 const BACKOFF_MIN_MS = 300;
 const MAX_OFFLINE_MESSAGES = 256;
 const MAX_OFFLINE_LENGTH = 256 << 10;
@@ -50,6 +37,7 @@ const MAX_OFFLINE_LENGTH = 256 << 10;
 class Conn {
   private ws?: WebSocket;
   private listener?: Listener;
+  private eventListeners = new Map<string, Set<(msg: Record<string, unknown>) => void>>();
   private backoff = BACKOFF_MIN_MS;
   private retryTimer?: ReturnType<typeof setTimeout>;
   // Messages sent while disconnected, sent once connected.
@@ -67,10 +55,30 @@ class Conn {
   private lastActiveSent = 0;
   private connectedOnce = false;
   connected = false;
+  /** How the event channel last closed (its close code) and when; the
+   * status bar's connection says why. */
+  lastClose?: { code: number; at: number };
+  /** When the next attempt to connect starts, while one waits. */
+  nextAttempt?: number;
 
   start(listener: Listener) {
     this.listener = listener;
     if (!this.ws && this.retryTimer === undefined) this.connect();
+  }
+
+  /** Subscribes directly to incoming /ws messages whose `t` field equals `type`;
+   * returns an unsubscribe function. */
+  onEvent(type: string, fn: (msg: Record<string, unknown>) => void): () => void {
+    let set = this.eventListeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.eventListeners.set(type, set);
+    }
+    set.add(fn);
+    return () => {
+      set.delete(fn);
+      if (set.size === 0) this.eventListeners.delete(type);
+    };
   }
 
   private connect() {
@@ -94,17 +102,21 @@ class Conn {
     ws.onmessage = (e) => {
       if (this.ws === ws) this.onMessage(e);
     };
-    ws.onclose = () => {
+    ws.onclose = (e?: CloseEvent) => {
       if (this.ws !== ws) return;
       this.flushIncoming();
       if (openedAt !== undefined && performance.now() - openedAt >= RETRY_RESET_MS) this.backoff = BACKOFF_MIN_MS;
       const was = this.connected;
       this.connected = false;
       this.ws = undefined;
+      if (was || !this.lastClose) this.lastClose = { code: typeof e?.code === 'number' ? e.code : 1006, at: Date.now() };
+      const delay = retryDelay(this.backoff);
+      this.nextAttempt = Date.now() + delay;
       this.retryTimer = setTimeout(() => {
         this.retryTimer = undefined;
+        this.nextAttempt = undefined;
         this.connect();
-      }, retryDelay(this.backoff));
+      }, delay);
       this.backoff = Math.min(this.backoff * 2, 5000);
       if (was) this.listener?.onConnection(false);
     };
@@ -155,26 +167,8 @@ class Conn {
       case 'agent':
         this.listener?.onAgent(m.m as string, m.data as AgentStatusEvent, m.sound === true);
         break;
-      case 'bridge.send':
-        this.listener?.onBridgeSend(m.m as string, m.text as string, text(m.window), strings(m.folders));
-        break;
-      case 'bridge.download':
-        this.listener?.onBridgeDownload(m.m as string, m.paths as string[], text(m.window));
-        break;
-      case 'bridge.focus':
-        if (text(m.window)) this.listener?.onBridgeFocus(m.m as string, m.window as string, strings(m.folders));
-        break;
-      case 'bridge.close':
-        if (text(m.window)) this.listener?.onBridgeClose?.(m.m as string, m.window as string, strings(m.folders));
-        break;
-      case 'bridge.leave':
-        if (text(m.window)) this.listener?.onBridgeLeave?.(m.m as string, m.window as string, strings(m.folders));
-        break;
       case 'download':
         this.listener?.onDownload(m as unknown as DownloadEvent);
-        break;
-      case 'gui':
-        this.listener?.onGui(m.state as GuiState);
         break;
       case 'settings':
         this.listener?.onSettings?.(m);
@@ -185,12 +179,24 @@ class Conn {
       case 'access':
         this.listener?.onAccess?.(m);
         break;
-      case 'webApps':
-        this.listener?.onWebApps?.(typeof m.rev === 'number' ? m.rev : 0);
-        break;
       case 'plugin':
         if (text(m.plugin)) this.listener?.onPlugin?.(m.plugin as string, typeof m.m === 'string' ? m.m : '', m.data);
         break;
+      default:
+        if (typeof m.t === 'string' && m.t) this.listener?.onUnhandledEvent?.(m.t, m);
+        break;
+    }
+    if (typeof m.t === 'string' && m.t) {
+      const subs = this.eventListeners.get(m.t);
+      if (subs && subs.size > 0) {
+        for (const fn of [...subs]) {
+          try {
+            fn(m);
+          } catch (err) {
+            console.warn(`conn: onEvent('${m.t}') threw`, err);
+          }
+        }
+      }
     }
   }
 
@@ -240,6 +246,44 @@ class Conn {
 
   stop(machine: string) {
     this.send({ t: 'stop', m: machine });
+  }
+
+  /** Connects at once rather than at the next attempt (the status bar's
+   * Retry); nothing while connected or connecting. */
+  reconnectNow() {
+    if (this.ws || this.retryTimer === undefined) return;
+    clearTimeout(this.retryTimer);
+    this.retryTimer = undefined;
+    this.nextAttempt = undefined;
+    this.backoff = BACKOFF_MIN_MS;
+    this.connect();
+  }
+
+  /** Closes the active event socket and clears pending reconnect/flush timers. */
+  close() {
+    this.listener = undefined;
+    if (this.retryTimer !== undefined) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+    if (this.flushRaf !== undefined) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.flushRaf);
+      this.flushRaf = undefined;
+    }
+    if (this.flushTimer !== undefined) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    this.incoming = [];
+    this.connected = false;
+    const ws = this.ws;
+    this.ws = undefined;
+    if (ws) {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.close();
+    }
   }
 }
 

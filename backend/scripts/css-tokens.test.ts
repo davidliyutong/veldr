@@ -1,7 +1,8 @@
 // CSS custom property consistency checker (backend/scripts/css-tokens.ts):
 // comment/string stripping, declaration & var() parsing, allowlist handling,
-// failure reporting, the Mobile PWA's strict stylesheets, and live
-// verification against the repository's web/src and mobile/src.
+// failure reporting, the strict stylesheets of the Mobile PWA and the Cloud
+// Portal, and live verification against the repository's web/src,
+// mobile/src and cloud/web/src.
 import { afterAll, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,6 +12,7 @@ import {
   extractLiterals,
   extractRefs,
   extractStrict,
+  extractSystemQueries,
   hasColorLiteral,
   isLiteralSize,
   run,
@@ -141,6 +143,18 @@ test('run fails on a literal font size', () => {
   expect(() => run(root)).toThrow(/web\/src\/components\/odd\.css:2: literal font-size: 9px/);
 });
 
+test('stylesheets key on the appearance settings, never on the system’s reduced motion or contrast', () => {
+  const css =
+    '.a { color: red; }\n/* @media (prefers-reduced-motion: reduce) */\n@media (prefers-reduced-motion: reduce) {\n  .a { animation: none; }\n}\n@media screen and (prefers-contrast: more) {}\n@media (hover: hover) {}\n';
+  expect(extractSystemQueries(css, 'web/src/x.css').map((v) => [v.line, v.query])).toEqual([
+    [3, 'prefers-reduced-motion'],
+    [6, 'prefers-contrast'],
+  ]);
+  expect(extractSystemQueries(":root[data-motion='reduced'] .a { animation: none; }", 'web/src/x.css')).toEqual([]);
+  const root = makeFixture({ 'mobile/src/odd.css': '\n@media (prefers-reduced-motion: reduce) {\n  .odd { animation: none; }\n}\n' });
+  expect(() => run(root)).toThrow(/mobile\/src\/odd\.css:2: @media \(prefers-reduced-motion\) \(key on :root\[data-motion='reduced'\]/);
+});
+
 test('hasColorLiteral tells colors of a stylesheet’s own from tokens and keywords', () => {
   for (const v of [
     '#fff',
@@ -185,20 +199,22 @@ test('extractStrict reports colors, shadows and backdrop filters of a stylesheet
   ]);
 });
 
-test('the Mobile PWA’s stylesheets are strict, the web UI’s are not', () => {
+test('the Mobile PWA’s and the Cloud Portal’s stylesheets are strict, the web UI’s are not', () => {
   const root = makeFixture({
     'web/src/tokens.css': ':root { --ds-color-background: #0a0a0a; }\n',
     'web/src/components/menu.css': '.menu { box-shadow: 0 8px 24px #000; }\n',
     'mobile/src/ui/home.css': '.home {\n  background: var(--ds-color-background);\n  color: white;\n}\n',
+    'cloud/web/src/styles/portal.css': '.card {\n  box-shadow: 0 1px 2px var(--shadow);\n  font-size: 14px;\n}\n',
   });
   const report = scanCssTokens(root);
-  expect(report.files).toBe(3);
-  expect(report.violations).toEqual([]);
-  expect(report.strict.map((v) => `${v.file}:${v.line}`)).toEqual(['mobile/src/ui/home.css:3']);
+  expect(report.files).toBe(4);
+  expect(report.violations.map((v) => v.name)).toEqual(['--shadow']);
+  expect(report.strict.map((v) => `${v.file}:${v.line}`)).toEqual(['mobile/src/ui/home.css:3', 'cloud/web/src/styles/portal.css:2']);
+  expect(report.literals.map((v) => `${v.file}:${v.line}`)).toEqual(['cloud/web/src/styles/portal.css:3']);
   expect(() => run(root)).toThrow(/mobile\/src\/ui\/home\.css:3: color of its own: color: white/);
 });
 
-test('repository web/src and mobile/src stylesheets pass the CSS token check', () => {
+test('repository web/src, mobile/src and cloud/web/src stylesheets pass the CSS token check', () => {
   const repoRoot = join(import.meta.dir, '..', '..');
   const report = run(repoRoot);
   expect(report.files).toBeGreaterThan(20);

@@ -4,10 +4,9 @@ import { useState } from 'react';
 import { useStore } from '../../state/store';
 import { t } from '../../i18n';
 import { selectScope } from '../../selectionScope';
-import { Picker } from '../../components/Picker';
 import { setupSnippets } from './setup';
 import { machineItems } from './shared';
-import { CopyButton } from '../../ui';
+import { CopyButton, Dropdown } from '../../ui';
 
 /** Per machine: how to add the vault's MCP server to a coding agent's CLI. */
 export function SetupGuide() {
@@ -30,7 +29,7 @@ export function SetupGuide() {
   return (
     <div className="vault-setup">
       {order.length > 1 && (
-        <Picker
+        <Dropdown
           aria-label={t('vault.setup.machine')}
           label={t('vault.setup.machine')}
           keepOrder

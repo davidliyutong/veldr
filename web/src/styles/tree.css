@@ -69,6 +69,29 @@
   width: var(--ic-sm);
   height: var(--ic-sm);
 }
+/* A row's check box in its list's selection mode (TreeRow checked), as
+   the kit's collections draw one. */
+.tree-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: var(--ic-sm);
+  height: var(--ic-sm);
+  margin-right: 4px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--radius-xs);
+  color: var(--on-accent);
+}
+.tree-check > svg {
+  width: 100%;
+  height: 100%;
+  stroke-width: 3;
+}
+.tree-check[data-check='on'] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
 .tree-text {
   display: flex;
   align-items: baseline;

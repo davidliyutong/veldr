@@ -9,7 +9,7 @@ import { ExternalLink, History, PenTool, Plus, Trash2 } from 'lucide-react';
 import { openMenu } from '../../contextMenu';
 import { relativeTime } from '../../conversation/format';
 import { locale, t } from '../../i18n';
-import { ErrorState, LoadingState } from '../../ui';
+import { ErrorState, LoadingState, Truncate } from '../../ui';
 import { whiteboardErrorText, type WhiteboardSummary } from './api';
 import {
   deleteWhiteboard,
@@ -163,7 +163,6 @@ function LandingGroup({
                 className="whiteboard-landing-item"
                 data-landing-item
                 data-board-id={board.id}
-                title={title}
                 onClick={() => onOpen(board.id)}
                 onContextMenu={(e) =>
                   openMenu(e, [
@@ -187,7 +186,8 @@ function LandingGroup({
                 }
               >
                 <PenTool className="whiteboard-landing-item-icon" aria-hidden />
-                <span className="whiteboard-landing-item-title">{title}</span>
+                {/* Cut where its place ends, then whole in its tooltip. */}
+                <Truncate text={title} className="whiteboard-landing-item-title" />
                 <span className="whiteboard-landing-item-meta">
                   {t(opened ? 'whiteboard.landing.opened' : 'whiteboard.landing.edited', { when })}
                 </span>

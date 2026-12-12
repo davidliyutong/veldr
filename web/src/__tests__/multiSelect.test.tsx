@@ -19,7 +19,7 @@ import { answerConfirm } from './answerDialog';
 import type { MachineState } from '../lib/machine';
 import { Workspace } from '../components/Workspace';
 import { Sidebar } from '../components/Sidebar';
-import { ContextMenu } from '../components/ContextMenu';
+import { ContextMenu } from '../ui/Menu';
 import { useMenu, isItem, type MenuItem } from '../contextMenu';
 import { useDialog } from '../dialog';
 import { clearMulti, ofWsKey, selectedIds, useMulti, WORKSPACES, wsKey } from '../state/multiSelect';
@@ -27,6 +27,8 @@ import { blockSlot } from '../reorderDrag';
 import { actions } from '../actions';
 import { resetClosed } from '../closedPanes';
 import { conn } from '../lib/conn';
+// The menus' items are the commands', which the app defines at its start.
+import '../commands';
 
 /** The workspaces selected, of machine m (the sidebar's selection spans machines). */
 const wsIds = (m = 'm') =>
@@ -117,6 +119,11 @@ const menuOf = async (el: HTMLElement) => {
   return useMenu.getState().menu?.entries.filter(isItem) ?? [];
 };
 const item = (items: MenuItem[], label: string) => items.find((i) => i.label === label)!;
+const flush = () => act(async () => void (await settle()));
+const until = async (cond: () => boolean) => {
+  for (let i = 0; i < 60 && !cond(); i++) await flush();
+  expect(cond()).toBe(true);
+};
 
 describe('tabs selected together', () => {
   it('selects with Ctrl and Shift, starting from the tab shown, and acts on them from their menu', async () => {
@@ -139,8 +146,10 @@ describe('tabs selected together', () => {
         .map((i) => i.label),
     ).toEqual(['two', 'three', 'New Workspace…']);
     // Moving them: to the end of the other workspace, which is shown with the last of them.
-    item(item(items, 'Move to Workspace').submenu!.filter(isItem), 'three').run!();
-    await settle();
+    await act(async () => {
+      item(item(items, 'Move to Workspace').submenu!.filter(isItem), 'three').run!();
+      await settle();
+    });
     const l = hub.layout('m')!;
     expect(l.workspaces[0].tabs.map((t) => t.name)).toEqual(['b']);
     expect(l.workspaces[2].tabs.map((t) => t.focused)).toEqual(['p6', 'p1', 'p3', 'p4']);
@@ -158,12 +167,16 @@ describe('tabs selected together', () => {
     await press(tabs()[1], { ctrlKey: true });
     await press(tabs()[3], { ctrlKey: true });
     const items = await menuOf(tabs()[1]);
-    item(items, 'Close 3 Tabs').run!();
-    await settle();
+    await act(async () => {
+      item(items, 'Close 3 Tabs').run!();
+      await settle();
+    });
     expect(tabNames()).toEqual(['c']);
     expect(useStore.getState().toasts.at(-1)?.msg).toBe('3 tabs closed.');
-    actions.undoClose();
-    await settle();
+    await act(async () => {
+      actions.undoClose();
+      await settle();
+    });
     expect(tabNames()).toEqual(['a', 'b', 'c', 'd']);
   });
 
@@ -178,19 +191,23 @@ describe('tabs selected together', () => {
     expect(closeOf(0).getAttribute('aria-label')).toBe('Close Tab');
     // The × of a tab outside the selection closes it alone.
     await act(async () => closeOf(0).click());
-    await settle();
+    await flush();
     expect(tabNames()).toEqual(['b', 'c', 'd']);
     expect(selectedIds({ kind: 'tab', m: 'm', ws: 'w1w1w1w1' })).toEqual(['p2', 'p3', 'p4']);
-    actions.undoClose();
-    await settle();
+    await act(async () => {
+      actions.undoClose();
+      await settle();
+    });
     expect(tabNames()).toEqual(['a', 'b', 'c', 'd']);
     // The × of one of them closes that one; the others stay selected.
     await act(async () => closeOf(2).click());
-    await settle();
+    await flush();
     expect(tabNames()).toEqual(['a', 'b', 'd']);
     expect(selectedIds({ kind: 'tab', m: 'm', ws: 'w1w1w1w1' })).toEqual(['p2', 'p4']);
-    actions.undoClose();
-    await settle();
+    await act(async () => {
+      actions.undoClose();
+      await settle();
+    });
     expect(tabNames()).toEqual(['a', 'b', 'c', 'd']);
   });
 
@@ -203,7 +220,7 @@ describe('tabs selected together', () => {
     expect(tabs().map((t) => t.tabIndex)).toEqual([-1, -1, 0, -1]);
     await act(async () => actions.selectTab('m', 'w1w1w1w1', 0));
     await act(settle);
-    tabs()[0].focus();
+    act(() => tabs()[0].focus());
     await key(tabs()[0], 'ArrowRight');
     expect(document.activeElement).toBe(tabs()[1]);
     expect(tabs().map((t) => t.tabIndex)).toEqual([-1, 0, -1, -1]);
@@ -216,21 +233,23 @@ describe('tabs selected together', () => {
     await key(tabs()[2], 'Escape');
     // Enter shows the tab; F2 renames it; the menu key opens its menu.
     await key(tabs()[2], 'Enter');
-    await settle();
+    await flush();
     expect(hub.layout('m')!.workspaces[0].selected).toBe(2);
     await key(tabs()[2], 'F2');
     expect(useStore.getState().renaming).toEqual({ kind: 'tab', m: 'm', id: 'w1w1w1w1:2' });
     await act(async () => useStore.getState().setRenaming(undefined));
     await key(tabs()[2], 'F10', { shiftKey: true });
     expect(useMenu.getState().menu?.entries.filter(isItem)[0].label).toBe('Rename Tab');
-    useMenu.setState({ menu: undefined });
+    await act(async () => useMenu.setState({ menu: undefined }));
     // Ctrl+Space adds a tab to the one shown; Delete closes the tab, or
     // the tabs selected with it.
     await key(tabs()[3], ' ', { ctrlKey: true });
     expect(selectedIds({ kind: 'tab', m: 'm', ws: 'w1w1w1w1' })).toEqual(['p3', 'p4']);
     await key(tabs()[3], 'Delete');
-    await answerConfirm();
-    await settle();
+    await act(async () => {
+      await answerConfirm();
+      await settle();
+    });
     expect(tabNames()).toEqual(['a', 'b']);
   });
 });
@@ -245,7 +264,7 @@ describe('workspaces and machines selected together', () => {
     expect(rows().map((r) => r.classList.contains('multi'))).toEqual([true, false, true]);
     // A plain click shows a workspace and clears the selection.
     await act(async () => rows()[1].click());
-    await settle();
+    await flush();
     expect(useMulti.getState().sel).toBeUndefined();
     expect(hub.layout('m')!.selected).toBe(1);
     await act(async () => rows()[2].dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })));
@@ -253,15 +272,19 @@ describe('workspaces and machines selected together', () => {
     const items = await menuOf(rows()[2]);
     expect(items.map((i) => i.label)).toEqual(['Mute 2 Workspaces', 'Close 2 Workspaces']);
     const before = hub.layout('m')!.workspaces;
-    items[1].run!();
-    await settle();
+    await act(async () => {
+      items[1].run!();
+      await settle();
+    });
     expect(useDialog.getState().current).toBeUndefined();
     expect(hub.layout('m')!.workspaces.map((w) => w.name)).toEqual(['one']);
     expect(useStore.getState().toasts.at(-1)?.msg).toBe('2 workspaces closed.');
     // Their terminals run until the time to undo is over.
     expect(hub.calls.filter((c) => c.method === 'terminal.kill')).toEqual([]);
-    actions.undoClose();
-    await settle();
+    await act(async () => {
+      actions.undoClose();
+      await settle();
+    });
     expect(hub.layout('m')!.workspaces).toEqual(before);
   });
 
@@ -283,7 +306,7 @@ describe('workspaces and machines selected together', () => {
     let items = await menuOf(rowOf('gpu', 'g1g1g1g1'));
     expect(items.map((i) => i.label)).toEqual(['Mute 3 Workspaces', 'Close 3 Workspaces']);
     await act(async () => items[0].run!());
-    await settle();
+    await flush();
     expect([hub.layout('m')!.workspaces[1].muted, hub.layout('gpu')!.workspaces[0].muted]).toEqual([true, true]);
     items = await menuOf(rowOf('m', 'w2w2w2w2'));
     expect(items[0].label).toBe('Unmute 3 Workspaces');
@@ -291,14 +314,19 @@ describe('workspaces and machines selected together', () => {
     // both machines' terminals, and one Undo brings them back.
     expect(items[1].hold).toBe('Ends 6 terminals.');
     await key(rowOf('gpu', 'g1g1g1g1'), 'Delete');
-    const req = await answerConfirm(true);
+    const req = await act(async () => {
+      const r = await answerConfirm(true);
+      await settle();
+      return r;
+    });
     expect(req.message).toContain('“one”, “two”, “train”');
-    await settle();
     expect(hub.layout('m')!.workspaces.map((w) => w.name)).toEqual(['three']);
     expect(hub.layout('gpu')!.workspaces).toEqual([]);
     expect(useStore.getState().toasts.filter((x) => x.msg === '3 workspaces closed.')).toHaveLength(1);
-    actions.undoClose();
-    await settle();
+    await act(async () => {
+      actions.undoClose();
+      await settle();
+    });
     expect(hub.layout('m')!.workspaces.map((w) => w.name)).toEqual(['one', 'two', 'three']);
     expect(hub.layout('gpu')!.workspaces.map((w) => w.name)).toEqual(['train']);
   });
@@ -312,14 +340,16 @@ describe('workspaces and machines selected together', () => {
     expect(heads().map((h) => h.getAttribute('aria-expanded'))).toEqual(['true', 'true', 'true', 'false']);
     const items = await menuOf(heads()[2]);
     expect(items.map((i) => i.label)).toEqual(['Enable Machine', 'Disable 2 Machines…', 'Remove 3 Machines…']);
-    item(items, 'Remove 3 Machines…').run!();
-    await vi.waitFor(() => expect(useDialog.getState().current).toBeDefined());
+    await act(async () => item(items, 'Remove 3 Machines…').run!());
+    await until(() => useDialog.getState().current !== undefined);
     const req = useDialog.getState().current!;
     expect(req).toMatchObject({ title: 'Remove 3 machines?', message: expect.stringContaining('“gpu”, “db”, “web”') });
-    if (req.kind === 'confirm') req.resolve(true);
-    await vi.waitFor(() => expect(fetchMock.mock.calls.filter(([, i]) => i?.method === 'DELETE')).toHaveLength(3));
+    await act(async () => {
+      if (req.kind === 'confirm') req.resolve(true);
+    });
+    await until(() => fetchMock.mock.calls.filter(([, i]) => i?.method === 'DELETE').length === 3);
     expect(fetchMock.mock.calls.map(([u]) => u)).toEqual(['/api/m/gpu', '/api/m/db', '/api/m/web']);
-    await vi.waitFor(() => expect(useStore.getState().toasts.at(-1)?.msg).toBe('Removed 3 machines.'));
+    await until(() => useStore.getState().toasts.at(-1)?.msg === 'Removed 3 machines.');
   });
 
   it('disables several machines once, and retries those that failed', async () => {
@@ -331,15 +361,17 @@ describe('workspaces and machines selected together', () => {
     await act(async () => heads()[2].dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })));
     const items = await menuOf(heads()[1]);
     expect(items.map((i) => i.label)).toEqual(['Retry', 'Disable 2 Machines…', 'Remove 2 Machines…']);
-    item(items, 'Retry').run!();
+    await act(async () => item(items, 'Retry').run!());
     expect(conn.retry).toHaveBeenCalledWith('gpu', 0, expect.anything());
-    item(items, 'Disable 2 Machines…').run!();
-    await vi.waitFor(() => expect(useDialog.getState().current).toBeDefined());
+    await act(async () => item(items, 'Disable 2 Machines…').run!());
+    await until(() => useDialog.getState().current !== undefined);
     const req = useDialog.getState().current!;
     // One of them is connected: its terminal service may be stopped too.
     expect(req).toMatchObject({ title: 'Disable 2 machines?', check: expect.any(String), checked: false });
-    if (req.kind === 'confirm') req.resolve(true, false);
-    await vi.waitFor(() => expect(fetchMock.mock.calls).toHaveLength(2));
+    await act(async () => {
+      if (req.kind === 'confirm') req.resolve(true, false);
+    });
+    await until(() => fetchMock.mock.calls.length === 2);
     expect(fetchMock.mock.calls.map(([u, i]) => [u, i?.body])).toEqual([
       ['/api/m/gpu/enabled', '{"enabled":false}'],
       ['/api/m/db/enabled', '{"enabled":false}'],
@@ -354,8 +386,8 @@ describe('workspaces and machines selected together', () => {
     await act(async () => heads()[1].dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })));
     await act(async () => heads()[2].dispatchEvent(new MouseEvent('click', { bubbles: true, ctrlKey: true })));
     const items = await menuOf(heads()[1]);
-    item(items, 'Disable 2 Machines…').run!();
-    await vi.waitFor(() => expect(fetchMock.mock.calls).toHaveLength(2));
+    await act(async () => item(items, 'Disable 2 Machines…').run!());
+    await until(() => fetchMock.mock.calls.length === 2);
     expect(useDialog.getState().current).toBeUndefined();
     expect(fetchMock.mock.calls.map(([u, i]) => [u, i?.body])).toEqual([
       ['/api/m/gpu/enabled', '{"enabled":false}'],
@@ -394,7 +426,7 @@ describe('workspaces and machines selected together', () => {
     expect(useStore.getState().renaming).toEqual({ kind: 'workspace', m: 'm', id: 'w2w2w2w2' });
     await act(async () => useStore.getState().setRenaming(undefined));
     await key(rows()[1], 'Enter');
-    await settle();
+    await flush();
     expect(hub.layout('m')!.selected).toBe(1);
     // Ctrl+A on a machine selects the machines.
     await key(heads()[1], 'a', { ctrlKey: true });

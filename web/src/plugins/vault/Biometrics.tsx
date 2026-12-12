@@ -10,14 +10,16 @@
 // authenticator or an exemption the passphrase again with the request.
 // The passphrase is asked beside the control whose change needs it, when
 // that change is made, and dropped once it was sent: no field of the page
-// holds it between changes.
-import { Switch } from '../../ui';
+// holds it between changes. Each is a setting's row (SettingItem): its
+// name and what it does, its switch or button at the end, its list and the
+// passphrase's field under it.
+import { SettingItem } from '../../components/settings/SettingItem';
+import { Combobox, Dropdown, IconButton, List, ListRow, Switch } from '../../ui';
 import { useState, useEffect, type ReactNode } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { confirmDialog } from '../../dialog';
 import { t } from '../../i18n';
 import { useStore } from '../../state/store';
-import { Picker } from '../../components/Picker';
 import { noManager } from './fields';
 import {
   addExemption,
@@ -139,7 +141,7 @@ export function BiometricsSettings({ viewOnly }: { viewOnly: boolean }) {
       <div data-guard="">
         <h4 className="settings-group">{t('vault.guard.title')}</h4>
         <form
-          className="setting-control row-gap"
+          className="vault-guard-form"
           data-form="unlock"
           onSubmit={(e) => {
             e.preventDefault();
@@ -179,7 +181,7 @@ export function BiometricsSettings({ viewOnly }: { viewOnly: boolean }) {
     ask?.at === at && (
       <>
         <form
-          className="setting-control row-gap"
+          className="vault-guard-form"
           data-form="guard-ask"
           onSubmit={(e) => {
             e.preventDefault();
@@ -237,9 +239,11 @@ export function BiometricsSettings({ viewOnly }: { viewOnly: boolean }) {
     <div data-guard="">
       <h4 className="settings-group">{t('vault.guard.title')}</h4>
       {switchable && prompt && (
-        <div className="setting" data-switch="desktop">
-          <div className="setting-head">
-            <span className="setting-title">{t('vault.guard.desktop', { way: wayName(prompt) })}</span>
+        <SettingItem
+          data-switch="desktop"
+          title={t('vault.guard.desktop', { way: wayName(prompt) })}
+          description={desktopOn?.unlock === false ? approvalsOnly(desktopOn) : undefined}
+          control={
             <Switch
               checked={!!desktopOn || ask?.action === 'desktop-confirm'}
               disabled={off}
@@ -265,52 +269,75 @@ export function BiometricsSettings({ viewOnly }: { viewOnly: boolean }) {
                 );
               }}
             />
-          </div>
-          {desktopOn?.unlock === false && <div className="setting-desc">{approvalsOnly(desktopOn)}</div>}
+          }
+        >
           {asking('desktop')}
-        </div>
+        </SettingItem>
       )}
       {(!inApp || listed.length > 0) && (
-        <div className="setting" data-webauthn="">
-          <div className="setting-head">
-            <span className="setting-title">{t('vault.guard.webauthn')}</span>
-          </div>
-          {listed.length > 0 && (
-            <ul className="vault-auths">
-              {listed.map((a) => (
-                <li key={a.id} data-auth={a.id}>
-                  <span className="vault-auth-text">
-                    <b>{a.label}</b>
-                    <span className="muted">
-                      {[
-                        a.origin || a.rpId,
-                        t('vault.guard.added', { date: day(a.created) }),
-                        a.lastUsed && t('vault.guard.lastUsed', { date: day(a.lastUsed) }),
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
-                    </span>
-                    {approvalsOnly(a)}
-                  </span>
-                  <button
-                    className="icon sm ghost"
-                    data-action="remove-auth"
-                    disabled={off}
-                    title={t('vault.guard.remove')}
-                    aria-label={t('vault.guard.remove')}
-                    onClick={() => void remove(a, 'webauthn')}
-                  >
-                    <Trash2 />
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
+        <SettingItem
+          data-webauthn=""
+          title={t('vault.guard.webauthn')}
+          description={
+            state === 'untrusted' ? (
+              <span data-note="untrusted">{t('vault.guard.untrusted')}</span>
+            ) : state === 'unavailable' ? (
+              t('vault.guard.unavailable')
+            ) : undefined
+          }
+          control={
+            !adding &&
+            state === 'ready' && (
+              <button
+                type="button"
+                className="sm"
+                data-action="add-webauthn"
+                disabled={off}
+                onClick={() => {
+                  close();
+                  setAdding(true);
+                }}
+              >
+                <Plus aria-hidden /> {t('vault.guard.addWebauthn')}
+              </button>
+            )
+          }
+          wide={
+            listed.length > 0 && (
+              <List label={t('vault.guard.webauthn')} flush>
+                {listed.map((a) => (
+                  <ListRow
+                    key={a.id}
+                    data-auth={a.id}
+                    title={a.label}
+                    badge={approvalsOnly(a)}
+                    meta={[
+                      a.origin || a.rpId,
+                      t('vault.guard.added', { date: day(a.created) }),
+                      a.lastUsed && t('vault.guard.lastUsed', { date: day(a.lastUsed) }),
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                    actions={
+                      <IconButton
+                        icon={Trash2}
+                        label={t('vault.guard.remove')}
+                        data-action="remove-auth"
+                        disabledReason={viewOnly ? 'viewOnly' : busy ? 'running' : undefined}
+                        onPress={() => void remove(a, 'webauthn')}
+                      />
+                    }
+                  />
+                ))}
+              </List>
+            )
+          }
+        >
           {asking('webauthn')}
-          {adding ? (
+          {adding && (
             <>
               <form
-                className="setting-control row-gap"
+                className="vault-guard-form"
                 data-form="webauthn"
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -337,33 +364,14 @@ export function BiometricsSettings({ viewOnly }: { viewOnly: boolean }) {
               </form>
               {err && <div className="callout error">{err}</div>}
             </>
-          ) : (
-            state === 'ready' && (
-              <div className="setting-control">
-                <button
-                  data-action="add-webauthn"
-                  disabled={off}
-                  onClick={() => {
-                    close();
-                    setAdding(true);
-                  }}
-                >
-                  <Plus /> {t('vault.guard.addWebauthn')}
-                </button>
-              </div>
-            )
           )}
-          {state === 'untrusted' && (
-            <div className="setting-desc" data-note="untrusted">
-              {t('vault.guard.untrusted')}
-            </div>
-          )}
-          {state === 'unavailable' && <div className="setting-desc">{t('vault.guard.unavailable')}</div>}
-        </div>
+        </SettingItem>
       )}
-      <div className="setting" data-switch="verify">
-        <div className="setting-head">
-          <span className="setting-title">{t('vault.guard.verifyEach')}</span>
+      <SettingItem
+        data-switch="verify"
+        title={t('vault.guard.verifyEach')}
+        description={t('vault.guard.verifyEachText')}
+        control={
           <Switch
             checked={guard.verifyEachAllow}
             disabled={off}
@@ -373,10 +381,10 @@ export function BiometricsSettings({ viewOnly }: { viewOnly: boolean }) {
               change({ at: 'verify', confirm: t('vault.save'), fn: (typed) => setVerifyEachAllow(on, on ? undefined : typed) }, !on)
             }
           />
-        </div>
-        <div className="setting-desc">{t('vault.guard.verifyEachText')}</div>
+        }
+      >
         {asking('verify')}
-      </div>
+      </SettingItem>
       <Exemptions
         list={guard.exempt}
         disabled={off}
@@ -411,6 +419,7 @@ function Exemptions({
   asking: ReactNode;
 }) {
   const machines = useStore((s) => s.machines);
+  const viewOnly = useStore((s) => s.viewOnly);
   const order = useStore((s) => s.order);
   const log = useVault((s) => s.log);
   const [app, setApp] = useState('');
@@ -437,60 +446,61 @@ function Exemptions({
       setPicked([]);
     }
   };
+  // The apps seen that complete what is typed, as suggestions.
+  const typed = app.trim().toLowerCase();
+  const offered = seen.filter((a) => a.toLowerCase() !== typed && a.toLowerCase().includes(typed));
   return (
-    <div className="setting" data-exempt="">
-      <div className="setting-head">
-        <span className="setting-title">{t('vault.exempt.title')}</span>
-      </div>
-      <div className="setting-desc">{t('vault.exempt.text')}</div>
-      {list.length > 0 && (
-        <ul className="vault-auths">
-          {list.map((e) => (
-            <li key={e.id} data-exemption={e.id}>
-              <span className="vault-auth-text">
-                <b>{t('vault.exempt.on', { app: e.app, machine: label(e.machine) })}</b>
-                <span className="muted">{t('vault.guard.added', { date: day(e.created) })}</span>
-              </span>
-              <button
-                className="icon sm ghost"
-                data-action="remove-exempt"
-                disabled={disabled}
-                title={t('vault.guard.remove')}
-                aria-label={t('vault.guard.remove')}
-                onClick={() => onRemove(e.id)}
-              >
-                <Trash2 />
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
+    <SettingItem
+      data-exempt=""
+      title={t('vault.exempt.title')}
+      description={t('vault.exempt.text')}
+      wide={
+        list.length > 0 && (
+          <List label={t('vault.exempt.title')} flush>
+            {list.map((e) => (
+              <ListRow
+                key={e.id}
+                data-exemption={e.id}
+                title={t('vault.exempt.on', { app: e.app, machine: label(e.machine) })}
+                meta={t('vault.guard.added', { date: day(e.created) })}
+                actions={
+                  <IconButton
+                    icon={Trash2}
+                    label={t('vault.guard.remove')}
+                    data-action="remove-exempt"
+                    disabledReason={disabled ? (viewOnly ? 'viewOnly' : 'running') : undefined}
+                    onPress={() => onRemove(e.id)}
+                  />
+                }
+              />
+            ))}
+          </List>
+        )
+      }
+    >
       {asking}
       <form
-        className="setting-control row-gap"
+        className="vault-guard-form"
         data-form="exempt"
         onSubmit={(e) => {
           e.preventDefault();
           void add();
         }}
       >
-        <input
-          className="input"
+        <Combobox<string>
+          className="vault-exempt-app"
+          inputClassName="input"
           data-field="exempt-app"
-          list="vault-exempt-apps"
-          spellCheck={false}
           placeholder={t('vault.exempt.app')}
           aria-label={t('vault.exempt.app')}
+          label={t('vault.exempt.app')}
           maxLength={64}
           value={app}
-          onChange={(e) => setApp(e.target.value)}
+          onChange={setApp}
+          items={offered.map((a) => ({ value: a, label: a }))}
+          onPick={(a) => setApp(a)}
         />
-        <datalist id="vault-exempt-apps">
-          {seen.map((a) => (
-            <option key={a} value={a} />
-          ))}
-        </datalist>
-        <Picker
+        <Dropdown
           multiple
           className="vault-machines-picker"
           aria-label={t('vault.exempt.machines')}
@@ -502,9 +512,9 @@ function Exemptions({
         />
         {drafting && <PassInput value={pass} onChange={setPass} disabled={disabled} />}
         <button type="submit" disabled={disabled || !name || !picked.length || !pass}>
-          <Plus /> {t('vault.exempt.add')}
+          <Plus aria-hidden /> {t('vault.exempt.add')}
         </button>
       </form>
-    </div>
+    </SettingItem>
   );
 }

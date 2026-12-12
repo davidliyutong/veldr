@@ -13,8 +13,8 @@
 // last verified. As VS Code's file service reads with an etag, a cached
 // entry is verified with a conditional GET (If-None-Match): 304 keeps it,
 // 200 replaces it. That happens whenever a pane shows it (not within
-// REVALIDATE_MS of the last check, the editor's cache's interval, so that
-// panes mounting together ask once), when its machine connects again, and
+// REVALIDATE_MS of the last check, lib/files.ts, so that panes mounting
+// together ask once), when its machine connects again, and
 // when the pane's watch (followFile, plugins/files/gone.ts) says the file
 // changed and settled. A body that does not look complete (a PDF without
 // its %%EOF, a PNG without IEND: a build still writing it) does not
@@ -42,9 +42,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useStore } from '../state/store';
 import { t } from '../i18n';
-import { REVALIDATE_MS } from '../plugins/files/fileCache';
 import { errorText, plainFailure, request } from './api';
-import { fileUrl, versionOf } from './files';
+import { fileUrl, REVALIDATE_MS, versionOf } from './files';
 
 /** The bytes the cache holds at most (not counting what panes show): a
  * few dozen papers, figures and screenshots, a small part of a desktop's
@@ -382,25 +381,27 @@ export function useMedia(
 ): MediaSnapshot | undefined {
   const type = mediaType(path);
   const { src } = o;
-  const [snap, setSnap] = useState<MediaSnapshot | undefined>(() =>
-    type ? (entries.get(keyOf(m, path, src))?.snap ?? { status: 'loading' }) : undefined,
-  );
+  const key = type ? keyOf(m, path, src) : undefined;
+  const [state, setState] = useState<{ key: string | undefined; snap: MediaSnapshot | undefined }>(() => ({
+    key,
+    snap: key ? (entries.get(key)?.snap ?? { status: 'loading' }) : undefined,
+  }));
   const entry = useRef<MediaEntry | undefined>(undefined);
   useEffect(() => {
-    if (!type) {
-      setSnap(undefined);
+    if (!type || !key) {
+      setState({ key: undefined, snap: undefined });
       return;
     }
     const e = acquire(m, path, type, src);
     entry.current = e;
-    setSnap(e.snap);
-    const off = subscribe(e, () => setSnap(e.snap));
+    setState({ key, snap: e.snap });
+    const off = subscribe(e, () => setState({ key, snap: e.snap }));
     return () => {
       off();
       if (entry.current === e) entry.current = undefined;
       release(e);
     };
-  }, [m, path, type, src]);
+  }, [m, path, type, src, key]);
   // Shown (again), or asked to load again: verified.
   useEffect(() => {
     const e = entry.current;
@@ -412,5 +413,11 @@ export function useMedia(
     if (!e || !shown || !follow || src) return;
     return follow(m, path, (s) => noteState(e, s));
   }, [m, path, type, src, shown, follow]);
-  return snap;
+  // Synchronously derive the snapshot for the current key when (m, path, src)
+  // changed before the effect ran so consumers never pair a previous file's
+  // Blob with the new path's storageKey.
+  if (state.key !== key) {
+    return key ? (entries.get(key)?.snap ?? { status: 'loading' }) : undefined;
+  }
+  return state.snap;
 }

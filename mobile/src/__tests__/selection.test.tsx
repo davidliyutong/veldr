@@ -8,7 +8,7 @@
 // sheet or its page's, asked first.
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // The terminal page's emulator in jsdom (vtStage.ts).
 vi.mock('../../../web/src/vt/module.ts', async (a) => (await import('./vtStage.ts')).moduleMock(a));
@@ -26,9 +26,7 @@ import type { MobileOpsClient } from '../ops/index.ts';
 import { useMobileStore } from '../state/mobileStore.ts';
 import { LOCAL_ACCOUNT_ID, MemoryIndexedDbDriver, MobileNamespaceStore, type HubPairingRecord } from '../storage/index.ts';
 import { createFakeLink, type FakeLink } from './fakeLink.ts';
-import { button, hold, row, startAt, until } from './screens.ts';
-
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+import { button, hold, holdRow, row, startAt, until, useFakeClock } from './screens.ts';
 
 const DONE = 'c00000000000000a1';
 const WAITING = 'c00000000000000b2';
@@ -148,20 +146,6 @@ async function mount(): Promise<{ fake: FakeLink; ops: MobileOpsClient }> {
   return { fake, ops: ops! };
 }
 
-/** Holds a row still until its sheet opens (or, without one, it is selected). */
-async function holdRow(el: HTMLElement): Promise<void> {
-  await act(async () => {
-    el.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0, clientX: 5, clientY: 5 }));
-  });
-  await act(async () => {
-    await new Promise((r) => setTimeout(r, 520));
-  });
-  await act(async () => {
-    el.dispatchEvent(new MouseEvent('pointerup', { bubbles: true }));
-    (el.querySelector('.ui-row-main') as HTMLElement | null)?.click();
-  });
-}
-
 const sheet = () => container!.querySelector('.m-sheet') as HTMLElement;
 const sheetAction = async (id: string) =>
   act(async () => (sheet().querySelector(`[data-action="${id}"] .ui-row-main`) as HTMLButtonElement).click());
@@ -171,6 +155,8 @@ const footAction = (id: string) => foot()!.querySelector(`[data-action="${id}"]`
 const barTitle = () => container!.querySelector('.m-page .m-bar-heading')!.textContent;
 
 describe('rows selected together', () => {
+  beforeEach(() => useFakeClock());
+
   it('start from a row’s sheet, a tap checking a row and opening nothing; the bar counts, selects all and cancels', async () => {
     await mount();
     await holdRow(row(container!, `chat:m1:${DONE}`)!);
@@ -386,6 +372,8 @@ describe('rows selected together', () => {
 });
 
 describe('a terminal ended from the phone', () => {
+  beforeEach(() => useFakeClock());
+
   it('from its row’s sheet: asked first, the keyboard on Cancel, then terminal.kill', async () => {
     const { fake } = await mount();
     await holdRow(row(container!, 'term:m1:t1')!);
@@ -420,6 +408,7 @@ describe('a terminal ended from the phone', () => {
     expect(fake.sent.filter((s) => s.op === 'terminal.kill').map((s) => s.params)).toEqual([{ machineId: 'm1', terminal: 't2' }]);
     // The sheet leaves; the terminal's page stays, to say how it ended.
     await until(() => useMobileStore.getState().nav.at(-1)?.page === 'terminal');
+    await until(() => container!.querySelector('.ui-loading') === null);
   });
 });
 

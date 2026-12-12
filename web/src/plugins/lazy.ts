@@ -5,33 +5,48 @@
 // message, the full plugin module is imported once, replaces the stub in
 // registry.ts, and replays any buffered hub messages in order.
 import { createElement, lazy, type ComponentType } from 'react';
-import type {
-  ActivationEvent,
-  CommandDef,
-  IconComponent,
-  NewTabGroup,
-  NewTabItem,
-  OverlayDef,
-  PanelDef,
-  PaneViewDef,
-  PaneViewProps,
-  PluginCapability,
-  PluginDef,
-  PluginSettingsLayoutProps,
-  PluginSettingsProps,
-  PluginTrustTier,
-  SettingControlProps,
-  SettingsItem,
-  SidebarSectionDef,
-  StatusItemDef,
-  TabIndicator,
+import {
+  isHeaderActionEntry,
+  type ActivationEvent,
+  type AgentContextDef,
+  type AgentContextKind,
+  type CommandDef,
+  type CommandTargets,
+  type HeaderActionDef,
+  type HeaderActionsComponent,
+  type IconComponent,
+  type KeepMounted,
+  type LegacyLeafKind,
+  type MenuContext,
+  type NewTabGroup,
+  type NewTabItem,
+  type OverlayDef,
+  type PanelDef,
+  type PaneViewDef,
+  type PaneViewProps,
+  type PluginCapability,
+  type PluginDef,
+  type PluginMenusDef,
+  type PluginSettingsLayoutProps,
+  type RunOptions,
+  type PluginSettingsProps,
+  type PluginTrustTier,
+  type SettingControlProps,
+  type SettingsItem,
+  type SidebarSectionDef,
+  type StatusItemDef,
+  type TabIndicator,
+  type WorkspaceDialogSectionDef,
+  type WorkspaceDialogSectionProps,
 } from './api';
 import { t, type MessageKey } from '../i18n';
-import { DETACHED_ALLOWED_COMMANDS, isDetachedWindow } from '../detachedWindow';
+import { isDetachedWindow } from '../detachedWindow';
+import type { ObjectKind } from '../objects';
 import { useStore } from '../state/store';
-import type { PluginView } from '../term/layout';
-import { isPluginSuspended, safeInvoke } from './platform';
-import { registerPluginLoader, replacePlugin } from './registry';
+import type { Leaf, PluginView } from '../term/layout';
+import type { StandaloneRoute } from '../windowMode';
+import { isPluginSuspended, pluginHost, safeInvoke } from './platform';
+import { isDetachedCommandAllowed, pluginOn, registerPluginLoader, replacePlugin } from './registry';
 
 const Empty: ComponentType<Record<string, never>> = () => null;
 const EmptyLayout: ComponentType<PluginSettingsLayoutProps> = ({ defs, rows, lead, footer }) =>
@@ -54,12 +69,17 @@ export interface LazyPaneViewStub {
   icon: IconComponent;
   iconFor?(m: string, view: PluginView): IconComponent | undefined;
   title(m: string, view: PluginView): string;
+  aboutTitle?(m: string, view: PluginView): string;
   path?(m: string, view: PluginView): string | undefined;
   directory?(m: string, view: PluginView): string | undefined;
   preview?(m: string, view: PluginView): boolean;
   /** As PaneViewDef.subscribe, for what the stub's members read. */
   subscribe?(fn: () => void): () => void;
   useTabIndicator?(m: string, view: PluginView): TabIndicator | undefined;
+  /** PaneViewDef.showIconOnNamedTab, known before the plugin loads. */
+  showIconOnNamedTab?: boolean;
+  /** PaneViewDef.keepMounted, known before the plugin loads. */
+  keepMounted?(view: PluginView): KeepMounted | undefined;
 }
 
 export interface LazySettingsStub {
@@ -67,9 +87,25 @@ export interface LazySettingsStub {
   hasLayout?: boolean;
   hasExtra?: boolean;
   extraInMachineScope?: boolean;
+  extraScope?: 'user' | 'both' | 'machine';
+  hasPage?(): boolean;
+  aliases?: readonly string[];
+  keywords?: readonly string[];
+  hiddenKeys?: readonly string[];
   controlKeys?: readonly string[];
   /** PluginSettingsDef.items, known before the plugin loads. */
   items?: readonly SettingsItem[];
+}
+
+export interface LazyHeaderActionStub {
+  id: string;
+  /** HeaderActionEntry's, known before the plugin loads. */
+  priority?: number;
+  keepInNarrow?: boolean;
+}
+
+export interface LazyWorkspaceDialogSectionStub {
+  id: string;
 }
 
 export interface LazyStatusWidgetStub {
@@ -77,6 +113,9 @@ export interface LazyStatusWidgetStub {
   title: MessageKey;
   /** StatusWidgetDef.setting. */
   setting?: string;
+  /** StatusItemDef.priority, the same as the loaded plugin's item: the bar
+   * folds by it before the plugin loads. */
+  priority?: number;
 }
 
 export interface LazyOverlayStub {
@@ -107,7 +146,12 @@ export interface LazyPluginStub {
   panels?: readonly LazyPanelStub[];
   sidebar?: readonly LazySidebarStub[];
   paneViews?: Record<string, LazyPaneViewStub>;
-  commands?: Record<string, { enabled?(): boolean }>;
+  /** CommandDef's members known before the plugin loads: `enabled` until
+   * it has, the kinds of targets (so menus list the command), and the flags. */
+  commands?: Record<
+    string,
+    { enabled?(): boolean; detached?: boolean; captureInEditor?: boolean; targets?: readonly ObjectKind[]; multiple?: boolean }
+  >;
   settings?: LazySettingsStub;
   /** Toggleable status bar widgets mounted after first paint; rendering one
    * triggers loading the real plugin module. */
@@ -115,8 +159,26 @@ export interface LazyPluginStub {
   /** First-class background overlays / modal portals mounted independently of
    * the status bar; rendering one triggers loading the real plugin module. */
   overlays?: readonly LazyOverlayStub[];
+  /** Terminal header action buttons advertised synchronously before loading. */
+  headerActions?: readonly LazyHeaderActionStub[];
+  /** WorkspaceDialog form sections loaded lazily when WorkspaceDialog opens. */
+  workspaceDialogSections?: readonly LazyWorkspaceDialogSectionStub[];
   /** New-tab menu items advertised synchronously before the plugin loads. */
   newTabItems?: readonly LazyNewTabStub[];
+  /** Persisted legacy leaf kind claimed by this plugin (e.g. 'code'). */
+  legacyLeafKind?: LegacyLeafKind;
+  /** Whether disabling this plugin with open panes warns that live views close. */
+  liveViews?: boolean;
+  /** Standalone secondary window routes served outside <App />. */
+  standaloneRoutes?: readonly StandaloneRoute[];
+  /** Lightweight synchronous web-link handler evaluated before the full chunk loads. */
+  openWebLink?(url: string, m: string, opts?: { ask?: boolean }): boolean;
+  /** The kinds of object whose menus it adds items to (PluginDef.menus);
+   * asked before it has loaded, it adds none and starts loading. */
+  hasMenus?: readonly ObjectKind[];
+  /** The kinds of object it gives agents context of (PluginDef.agentContext):
+   * a read loads it first; a label before it has loaded is none. */
+  hasAgentContext?: readonly ObjectKind[];
   /** @deprecated Use `overlays` + `activationEvents: ['onStartupFinished']`
    * instead. Kept as a backward-compatible alias until all plugins migrate. */
   hasBackgroundStatus?: boolean;
@@ -124,6 +186,9 @@ export interface LazyPluginStub {
   hasWorkspaceCreated?: boolean;
   /** Whether the plugin receives /ws plugin messages (buffered until loaded). */
   receivesMessages?: boolean;
+  /** Legacy top-level /ws event types buffered until the lazy plugin loads and
+   * replayed in order (coalescing latest per machine for `'gui'`). */
+  hubEventTypes?: readonly string[];
   /** Optional lightweight synchronous message handler run before the full
    * plugin loads (also triggers loading the plugin so UI overlays mount). */
   onMessage?(m: string, data: unknown): void;
@@ -134,6 +199,68 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
   let loaded: PluginDef | undefined;
   let pending: Promise<PluginDef> | undefined;
   let buffered: Array<{ m: string; data: unknown }> = [];
+  let bufferedHubEvents: Array<{ type: string; msg: Record<string, unknown> }> = [];
+
+  const guiWindowSig = (state: Record<string, unknown>): string => {
+    if (!Array.isArray(state.windows)) return '';
+    return state.windows.map((w) => (w && typeof w === 'object' && 'id' in w ? String((w as { id: unknown }).id) : '')).join(',');
+  };
+
+  const bufferHubEvent = (type: string, msg: Record<string, unknown>) => {
+    if (type === 'gui') {
+      const state = msg.state;
+      const m =
+        state && typeof state === 'object' && typeof (state as Record<string, unknown>).m === 'string'
+          ? ((state as Record<string, unknown>).m as string)
+          : undefined;
+      if (m !== undefined) {
+        // Coalesce latest snapshot per machine in place when its window set is
+        // unchanged, but preserve the first (baseline) snapshot alongside the
+        // latest when window sets differ so useGui.setState still marks new
+        // windows unseen and initGuiAuto() can open them.
+        const matches: number[] = [];
+        for (let i = 0; i < bufferedHubEvents.length; i++) {
+          const ev = bufferedHubEvents[i]!;
+          if (ev.type === 'gui' && ev.msg.state && typeof ev.msg.state === 'object' && (ev.msg.state as Record<string, unknown>).m === m) {
+            matches.push(i);
+          }
+        }
+        if (matches.length >= 2) {
+          bufferedHubEvents[matches[matches.length - 1]!] = { type, msg };
+          return;
+        }
+        if (matches.length === 1) {
+          const firstState = bufferedHubEvents[matches[0]!]!.msg.state as Record<string, unknown>;
+          if (guiWindowSig(firstState) === guiWindowSig(state as Record<string, unknown>)) {
+            bufferedHubEvents[matches[0]!] = { type, msg };
+            return;
+          }
+        }
+      }
+    }
+    if (bufferedHubEvents.length < 64) bufferedHubEvents.push({ type, msg });
+  };
+
+  const drainBuffered = (real: PluginDef) => {
+    const queued = buffered;
+    buffered = [];
+    const queuedHub = bufferedHubEvents;
+    bufferedHubEvents = [];
+    if (!pluginOn(real)) return;
+    for (const msg of queued) {
+      if (!pluginOn(real)) break;
+      safeInvoke(stub.id, 'onMessage', () => real.onMessage?.(msg.m, msg.data));
+    }
+    for (const ev of queuedHub) {
+      if (!pluginOn(real)) break;
+      safeInvoke(stub.id, `hubEvents.${ev.type}`, () => real.hubEvents?.[ev.type]?.(ev.msg));
+    }
+  };
+
+  const discardBuffered = () => {
+    buffered = [];
+    bufferedHubEvents = [];
+  };
 
   const reportLoadFailure = (err: unknown, toastUser: boolean) => {
     console.warn(`plugin ${stub.id}: failed to load`, err);
@@ -146,14 +273,30 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
   const ensure = (): Promise<PluginDef> => {
     if (loaded) return Promise.resolve(loaded);
     pending ??= load()
-      .then((real) => {
+      .then(async (real) => {
         loaded = real;
+        const hostActivatingBeforeReplace = pluginHost.getState(stub.id) === 'activating';
         replacePlugin(stub.id, real, def);
-        const queued = buffered;
-        buffered = [];
-        for (const msg of queued) {
-          if (isPluginSuspended(stub.id)) break;
-          safeInvoke(stub.id, 'onMessage', () => real.onMessage?.(msg.m, msg.data));
+        if (pluginHost.getState(stub.id) === 'activating') {
+          // Defer buffered replay until real.activate(ctx) completes so
+          // subscriptions installed in activate() (e.g. initGuiAuto()) observe
+          // replayed events. When pluginHost.activate() is awaiting this ensure()
+          // promise, return without awaiting settled to avoid deadlock.
+          const settled = new Promise<void>((resolve) => {
+            const finish = () => {
+              const st = pluginHost.getState(stub.id);
+              if (st === 'activating') return;
+              off();
+              if (st === 'active') drainBuffered(real);
+              else discardBuffered();
+              resolve();
+            };
+            const off = pluginHost.subscribeState(finish);
+            finish();
+          });
+          if (!hostActivatingBeforeReplace) await settled;
+        } else {
+          drainBuffered(real);
         }
         return real;
       })
@@ -214,6 +357,17 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
               : {}),
             title: (m, view) =>
               safeInvoke(stub.id, `paneViews.${kind}.title`, () => loaded?.paneViews?.[kind]?.title(m, view) ?? v.title(m, view), stub.id),
+            ...(v.aboutTitle
+              ? {
+                  aboutTitle: (m, view) =>
+                    safeInvoke(
+                      stub.id,
+                      `paneViews.${kind}.aboutTitle`,
+                      () => loaded?.paneViews?.[kind]?.aboutTitle?.(m, view) ?? v.aboutTitle!(m, view),
+                      stub.id,
+                    ),
+                }
+              : {}),
             ...(v.path
               ? {
                   path: (m, view) =>
@@ -243,6 +397,8 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
               : {}),
             ...(v.subscribe ? { subscribe: v.subscribe } : {}),
             ...(v.useTabIndicator ? { useTabIndicator: (m, view) => v.useTabIndicator!(m, view) } : {}),
+            ...(v.showIconOnNamedTab ? { showIconOnNamedTab: true } : {}),
+            ...(v.keepMounted ? { keepMounted: v.keepMounted } : {}),
             menu: (m, view) =>
               safeInvoke(
                 stub.id,
@@ -254,6 +410,8 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
                 },
                 [],
               ),
+            focus: (m, pane, view) =>
+              void safeInvoke(stub.id, `paneViews.${kind}.focus`, () => loaded?.paneViews?.[kind]?.focus?.(m, pane, view)),
             component: LazyPane,
           };
           return [kind, viewDef];
@@ -266,21 +424,30 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
         Object.entries(stub.commands).map(([id, c]) => [
           id,
           {
-            enabled: () =>
+            ...(c.detached ? { detached: true } : {}),
+            ...(c.captureInEditor ? { captureInEditor: true } : {}),
+            ...(c.targets ? { targets: c.targets } : {}),
+            ...(c.multiple ? { multiple: true } : {}),
+            enabled: (targets?: CommandTargets) =>
               safeInvoke(
                 stub.id,
                 `commands.${id}.enabled`,
                 () => {
-                  if (isDetachedWindow() && !DETACHED_ALLOWED_COMMANDS.has(id)) return false;
-                  return loaded ? (loaded.commands?.[id]?.enabled?.() ?? true) : (c.enabled?.() ?? true);
+                  if (isDetachedWindow() && !isDetachedCommandAllowed(id)) return false;
+                  return loaded ? (loaded.commands?.[id]?.enabled?.(targets) ?? true) : (c.enabled?.() ?? true);
                 },
                 false,
               ),
-            run() {
+            run(targets?: CommandTargets, opts?: RunOptions) {
               if (isPluginSuspended(stub.id)) return;
-              if (isDetachedWindow() && !DETACHED_ALLOWED_COMMANDS.has(id)) return;
+              if (isDetachedWindow() && !isDetachedCommandAllowed(id)) return;
               void ensure().then(
-                (real) => void safeInvoke(stub.id, `commands.${id}.run`, () => real.commands?.[id]?.run()),
+                (real) =>
+                  void safeInvoke(stub.id, `commands.${id}.run`, () => {
+                    const c = real.commands?.[id];
+                    if (targets || opts) c?.run(targets, opts);
+                    else c?.run();
+                  }),
                 (err) => reportLoadFailure(err, true),
               );
             },
@@ -293,6 +460,11 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
     ? {
         section: stub.settings.section,
         ...(stub.settings.extraInMachineScope ? { extraInMachineScope: true } : {}),
+        ...(stub.settings.extraScope ? { extraScope: stub.settings.extraScope } : {}),
+        ...(stub.settings.hasPage ? { hasPage: stub.settings.hasPage } : {}),
+        ...(stub.settings.aliases?.length ? { aliases: stub.settings.aliases } : {}),
+        ...(stub.settings.keywords?.length ? { keywords: stub.settings.keywords } : {}),
+        ...(stub.settings.hiddenKeys?.length ? { hiddenKeys: stub.settings.hiddenKeys } : {}),
         ...(stub.settings.items?.length ? { items: stub.settings.items } : {}),
         ...(stub.settings.hasLayout
           ? {
@@ -337,6 +509,87 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
       })
     : undefined;
 
+  const headerActions: HeaderActionDef[] | undefined = stub.headerActions?.length
+    ? stub.headerActions.map((h, idx) => {
+        const LazyHeaderAction = lazy<HeaderActionsComponent>(async () => {
+          const real = await ensure();
+          const list = real.headerActions ?? [];
+          const found = list.find((entry) => isHeaderActionEntry(entry) && entry.id === h.id) ?? list[idx];
+          const comp = found ? (isHeaderActionEntry(found) ? found.component : found) : (Empty as unknown as HeaderActionsComponent);
+          return { default: comp };
+        });
+        return {
+          id: h.id,
+          component: LazyHeaderAction,
+          ...(h.priority !== undefined ? { priority: h.priority } : {}),
+          ...(h.keepInNarrow ? { keepInNarrow: true } : {}),
+        };
+      })
+    : undefined;
+
+  const workspaceDialogSections: WorkspaceDialogSectionDef[] | undefined = stub.workspaceDialogSections?.length
+    ? stub.workspaceDialogSections.map((s) => {
+        const LazySection = lazy<ComponentType<WorkspaceDialogSectionProps>>(async () => {
+          const real = await ensure();
+          const found = real.workspaceDialogSections?.find((x) => x.id === s.id);
+          return { default: found?.component ?? (Empty as unknown as ComponentType<WorkspaceDialogSectionProps>) };
+        });
+        return { id: s.id, component: LazySection };
+      })
+    : undefined;
+
+  const hubEvents: Record<string, (msg: Record<string, unknown>) => void> | undefined = stub.hubEventTypes?.length
+    ? Object.fromEntries(
+        stub.hubEventTypes.map((type) => [
+          type,
+          (msg: Record<string, unknown>) => {
+            if (isPluginSuspended(stub.id)) return;
+            if (loaded) {
+              safeInvoke(stub.id, `hubEvents.${type}`, () => loaded!.hubEvents?.[type]?.(msg));
+              return;
+            }
+            bufferHubEvent(type, msg);
+            void ensure().catch((err) => reportLoadFailure(err, false));
+          },
+        ]),
+      )
+    : undefined;
+
+  const menus: PluginMenusDef | undefined = stub.hasMenus?.length
+    ? Object.fromEntries(
+        stub.hasMenus.map((kind) => [
+          kind,
+          (ref: never, ctx: MenuContext) =>
+            safeInvoke(
+              stub.id,
+              `menus.${kind}`,
+              () => {
+                if (loaded) return loaded.menus?.[kind]?.(ref, ctx) ?? [];
+                void ensure().catch((err) => reportLoadFailure(err, false));
+                return [];
+              },
+              [],
+            ),
+        ]),
+      )
+    : undefined;
+
+  const agentContext: AgentContextDef | undefined = stub.hasAgentContext?.length
+    ? Object.fromEntries(
+        stub.hasAgentContext.map((kind): [ObjectKind, AgentContextKind<ObjectKind>] => [
+          kind,
+          {
+            read: async (ref, o) => {
+              const real = loaded ?? (await ensure());
+              const def = real.agentContext?.[kind] as AgentContextKind<ObjectKind> | undefined;
+              return def ? def.read(ref, o) : undefined;
+            },
+            label: (ref) => (loaded?.agentContext?.[kind] as AgentContextKind<ObjectKind> | undefined)?.label?.(ref),
+          },
+        ]),
+      )
+    : undefined;
+
   const statusItems: StatusItemDef[] = [];
   for (const w of stub.statusWidgets ?? []) {
     const LazyWidget = lazy(async () => {
@@ -344,7 +597,13 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
       const found = real.statusItems?.find((entry) => typeof entry === 'object' && entry !== null && 'id' in entry && entry.id === w.id);
       return { default: found && 'component' in found ? found.component : Empty };
     });
-    statusItems.push({ id: w.id, title: w.title, component: LazyWidget, ...(w.setting ? { setting: w.setting } : {}) });
+    statusItems.push({
+      id: w.id,
+      title: w.title,
+      component: LazyWidget,
+      ...(w.setting ? { setting: w.setting } : {}),
+      ...(w.priority !== undefined ? { priority: w.priority } : {}),
+    });
   }
   if (stub.hasBackgroundStatus) {
     // Deprecated alias: triggers loading the plugin when StatusBar mounts so
@@ -395,6 +654,8 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
     ...(stub.capabilities !== undefined ? { capabilities: stub.capabilities } : {}),
     ...(stub.trustTier !== undefined ? { trustTier: stub.trustTier } : {}),
     ...(overlays ? { overlays } : {}),
+    ...(headerActions ? { headerActions } : {}),
+    ...(workspaceDialogSections ? { workspaceDialogSections } : {}),
     ...(panels ? { panels } : {}),
     ...(sidebar ? { sidebar } : {}),
     ...(paneViews ? { paneViews } : {}),
@@ -402,6 +663,25 @@ export function lazyPlugin(stub: LazyPluginStub, load: () => Promise<PluginDef>)
     ...(settings ? { settings } : {}),
     ...(statusItems.length ? { statusItems } : {}),
     ...(newTabItems ? { newTabItems } : {}),
+    ...(stub.legacyLeafKind ? { legacyLeafKind: stub.legacyLeafKind } : {}),
+    ...(stub.liveViews ? { liveViews: true } : {}),
+    ...(stub.standaloneRoutes?.length ? { standaloneRoutes: stub.standaloneRoutes } : {}),
+    ...(hubEvents ? { hubEvents } : {}),
+    ...(menus ? { menus } : {}),
+    ...(agentContext ? { agentContext } : {}),
+    beforeDock(m: string, leaves: readonly Leaf[]) {
+      if (isPluginSuspended(stub.id) || !loaded?.beforeDock) return;
+      return loaded.beforeDock(m, leaves);
+    },
+    ...(stub.openWebLink
+      ? {
+          openWebLink(url: string, m: string, opts?: { ask?: boolean }) {
+            if (isPluginSuspended(stub.id)) return false;
+            if (loaded?.openWebLink) return safeInvoke(stub.id, 'openWebLink', () => loaded!.openWebLink!(url, m, opts), false);
+            return safeInvoke(stub.id, 'openWebLink', () => stub.openWebLink!(url, m, opts), false);
+          },
+        }
+      : {}),
     ...(stub.hasWorkspaceCreated
       ? {
           workspaceCreated(m: string, ws: string) {

@@ -13,6 +13,7 @@
 // (the Hub refused it: it was not carried out) or LinkLostError (the session
 // ended, or the Hub could not say: it may have been carried out).
 
+import { isChatPluginEnvelope } from '../../../backend/shared/push/layout.ts';
 import { APP_SLUG } from '../brand.ts';
 import { BridgeError, hubHost, hublinkChannel, hublinkRequest, type HublinkChannel } from '../transport/bridge.ts';
 import type { MobileHublinkSession } from '../transport/hublink.ts';
@@ -434,8 +435,8 @@ export class HubOpsLink implements MobileOpLink {
           this.emit('machines.update', { full: false, state: m.state });
           return;
         }
-        if (m.t === 'plugin' && m.plugin === 'chat' && m.data && typeof m.data === 'object') {
-          this.emit('inbox.update', { machineId: m.m, ...(m.data as Record<string, unknown>) });
+        if (isChatPluginEnvelope(m)) {
+          this.emit('inbox.update', { machineId: m.m, ...m.data });
           return;
         }
         if (m.t === 'plugin' && m.plugin === 'terminals' && typeof m.m === 'string' && m.data && typeof m.data === 'object') {

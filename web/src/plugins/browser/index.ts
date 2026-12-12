@@ -3,18 +3,21 @@
 // Port Forwards right panel, and desktop Web Apps & Identity Pools.
 import { Globe, Network } from 'lucide-react';
 import { actions, current } from '../../actions';
-import { hostCaps } from '../../host';
+import { host, hostCaps } from '../../host';
+import { onReconnect } from '../../lib/reconnect';
+import { onUiEvent } from '../../lib/uiChannel';
 import { useStore } from '../../state/store';
 import * as L from '../../term/layout';
 import type { PluginDef } from '../api';
-import { browserMessage, openBrowserTab } from './api';
+import { browserMessage, openBrowserTab, openBrowserWebLink } from './api';
+import { BrowserLayer, destroyLiveFrames } from './BrowserLayer';
 import { BrowserPane, pageTitle } from './BrowserPane';
 import { ForwardsPanel } from './ForwardsPanel';
-import { focusBrowserAddress, frameKey, reloadPage } from './frames';
+import { focusBrowserAddress, frameKey, nativeViewId, reloadPage } from './frames';
 import { appIconComponent } from './appIcons';
 import { browserPaneMenu } from './paneMenu';
 import { BrowserSettingsPage } from './SettingsPage';
-import { onWebAppsChange, openWebApp, resolveApp, useBrowserTabIndicator, useWebApps } from './webApps';
+import { loadWebApps, onWebAppsChange, openWebApp, resolveApp, useBrowserTabIndicator, useWebApps } from './webApps';
 import { WebAppsSidebar } from './WebAppsSidebar';
 import { BROWSER_PLUGIN, BROWSER_VIEW, BrowserCommand, FORWARDS_PANEL, isBrowserView, WEBAPPS_SIDEBAR } from './view';
 
@@ -30,7 +33,36 @@ export const browserPlugin: PluginDef = {
   title: 'browser.title',
   description: 'browser.description',
   icon: Globe,
-  settings: { section: 'browser', layout: BrowserSettingsPage },
+  activationEvents: ['onStartupFinished'],
+  liveViews: true,
+  overlays: [{ id: 'browser.layer', component: BrowserLayer }],
+  activate(ctx) {
+    if (hostCaps().webApps) {
+      if (!useWebApps.getState().loaded) void loadWebApps();
+      ctx.onDeactivate(onReconnect(() => void loadWebApps({ fresh: true })));
+      ctx.onDeactivate(onUiEvent('webApps', () => void loadWebApps({ fresh: true })));
+    }
+    ctx.onDeactivate(destroyLiveFrames);
+  },
+  async beforeDock(m, leaves) {
+    if (!hostCaps().nativeBrowser) return;
+    const h = host();
+    const tasks: Promise<unknown>[] = [];
+    for (const leaf of leaves) {
+      if (L.isPluginLeaf(leaf) && isBrowserView(leaf.view)) {
+        const viewId = nativeViewId(frameKey(m, leaf.view.id));
+        tasks.push(h.browser.reparent({ viewId, target: { window: 'main' } }));
+      }
+    }
+    if (tasks.length) await Promise.allSettled(tasks);
+  },
+  settings: {
+    section: 'browser',
+    layout: BrowserSettingsPage,
+    hasPage: () => hostCaps().webApps,
+    aliases: ['webapps', 'webApps'],
+    items: [{ label: 'browser.webApps.settingsTitle', row: 'webApps', keywords: ['webapps', 'pwa'], visible: () => hostCaps().webApps }],
+  },
   panels: [
     {
       id: FORWARDS_PANEL,
@@ -61,6 +93,7 @@ export const browserPlugin: PluginDef = {
       },
     },
     [BrowserCommand.Reload]: {
+      detached: true,
       enabled: () => !!focusedBrowser(),
       run() {
         const f = focusedBrowser();
@@ -68,6 +101,8 @@ export const browserPlugin: PluginDef = {
       },
     },
     [BrowserCommand.FocusAddress]: {
+      detached: true,
+      captureInEditor: true,
       enabled: () => !!focusedBrowser(),
       run() {
         const f = focusedBrowser();
@@ -92,6 +127,7 @@ export const browserPlugin: PluginDef = {
           }))
       : []),
   ],
+  openWebLink: openBrowserWebLink,
   onMessage: browserMessage,
   // An agent's page: the user grants a forward it needs (ask).
   openPage: (m, url, o) => openBrowserTab(m, url, { ask: true, ...o }),

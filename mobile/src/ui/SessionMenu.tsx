@@ -1,11 +1,12 @@
-// A session page's "⋯": its actions in a sheet from the screen's foot, over
-// the page, which stays as it is. A chat's: stop its turn. A terminal's:
-// paste, copy its screen's text, its text size, fit it to the phone or give
-// it back its size, end it (asked first). A row of the home list held (or
-// its "⋯"): open it, select it with others, a permission's every option,
-// stop a chat's turn, mark a finished one seen, end a terminal (asked
-// first), copy its title and folder. A press beside the sheet, or back,
-// closes it.
+// A session page's "⋯": its actions in the kit's menu sheet from the
+// screen's foot (web/src/ui/MenuSheet.tsx), over the page, which stays as
+// it is. A chat's: stop its turn. A terminal's: paste, copy its screen's
+// text, its text size, fit it to the phone or give it back its size, end it
+// (asked first). A row of the home list held (or its "⋯"): open it, select
+// it with others, a permission's every option, stop a chat's turn, mark a
+// finished one seen, end a terminal (asked first), copy its title and
+// folder. An action that cannot run says why under it. A press beside the
+// sheet, or back, closes it.
 import { useState, type ReactNode } from 'react';
 import {
   Archive,
@@ -24,9 +25,8 @@ import {
   X,
 } from 'lucide-react';
 import { Dialog } from '../../../web/src/ui/Dialog.tsx';
-import { useClosable } from '../../../web/src/dialogClose.ts';
+import { MenuSheet, type SheetItem } from '../../../web/src/ui/MenuSheet.tsx';
 import { paneHandle } from '../../../web/src/state/panes.ts';
-import { ListRow } from '../../../web/src/ui/ListRow.tsx';
 import { Segmented } from '../../../web/src/ui/Segmented.tsx';
 import { setAppearance, useAppearance, type TerminalFontSize } from '../app/appearance.ts';
 import { useApp } from '../app/context.ts';
@@ -38,63 +38,30 @@ import type { MobileWorkspace } from '../model/workspaces.ts';
 import { sessionKey, useMobileStore, type AttentionInboxItem } from '../state/mobileStore.ts';
 import { setFitted, useTerminalView } from '../terminal/view.ts';
 import { errorText } from './errorText.ts';
-import { Rows } from './Page.tsx';
+import { unlessConnected } from './reasons.ts';
 import './sheet.css';
 
-/** One action of a session's menu. */
-export interface SessionAction {
-  readonly id: string;
-  readonly icon: ReactNode;
-  readonly label: string;
-  /** Said under it (what came of it, why it cannot run now). */
-  readonly meta?: string;
-  readonly disabled?: boolean;
-  /** Runs it; the sheet closes once it resolves, unless it returns false. */
-  readonly run: () => void | boolean | Promise<void | boolean>;
-}
-
+/** A session's actions in the sheet, closed by going back (the sheet is an
+ * entry of the history); its rows are the page's. */
 export function SessionSheet({
   title,
   actions,
   children,
 }: {
   readonly title: string;
-  readonly actions: readonly SessionAction[];
+  readonly actions: readonly SheetItem[];
   readonly children?: ReactNode;
 }) {
-  // A dialog to Close, and one the status bar dims under.
-  useClosable(navigateBack);
   return (
-    <div className="m-sheet-backdrop" onClick={(e) => e.target === e.currentTarget && navigateBack()}>
-      <div className="m-sheet" role="menu" aria-label={title}>
-        <div className="m-sheet-title ellipsis">{title}</div>
-        <Rows label={title}>
-          {actions.map((a) => (
-            <ListRow
-              key={a.id}
-              className={a.disabled ? 'm-row-plain' : undefined}
-              icon={a.icon}
-              title={a.label}
-              meta={a.meta}
-              onOpen={
-                a.disabled
-                  ? undefined
-                  : () => {
-                      void Promise.resolve(a.run()).then((stay) => {
-                        if (stay !== false) navigateBack();
-                      });
-                    }
-              }
-              openProps={{ role: 'menuitem' }}
-              data-action={a.id}
-            />
-          ))}
-        </Rows>
-        {children}
-      </div>
-    </div>
+    <MenuSheet title={title} items={actions} onClose={navigateBack} className="m-sheet" listClassName="m-rows">
+      {children}
+    </MenuSheet>
   );
 }
+
+/** Stopping a chat's turn: not while it does not work, nor while the phone
+ * is not connected. */
+const stopReason = (connected: boolean, running: boolean) => (running ? unlessConnected(connected) : { text: t('session.stopIdle') });
 
 /** A chat's actions. */
 export function ChatSessionMenu({
@@ -118,8 +85,7 @@ export function ChatSessionMenu({
           id: 'stop',
           icon: <Square />,
           label: t('session.stop'),
-          meta: running ? undefined : t('session.stopIdle'),
-          disabled: !connected || !running,
+          disabledReason: stopReason(connected, running),
           run: () => {
             try {
               void hub.opsRef.current!.cancelChat(machineId, chatId).promise.catch((err: unknown) => hub.setQueueError(errorText(err)));
@@ -178,12 +144,12 @@ function EndTerminalDialog({
 
 /** The sheet's action that ends a terminal: it asks first (onAsk), the
  * sheet staying until the dialog answers. */
-const endAction = (connected: boolean, onAsk: () => void): SessionAction => ({
+const endAction = (connected: boolean, onAsk: () => void): SheetItem => ({
   id: 'end',
   icon: <CircleX />,
   label: t('row.endTerminal'),
-  meta: t('row.endTerminalHint'),
-  disabled: !connected,
+  detail: t('row.endTerminalHint'),
+  disabledReason: unlessConnected(connected),
   run: () => {
     onAsk();
     return false;
@@ -220,8 +186,8 @@ export function TerminalSessionMenu({
           id: 'paste',
           icon: <ClipboardPaste />,
           label: t('session.paste'),
-          meta: pasted === 'failed' ? t('terminal.pasteFailed') : undefined,
-          disabled: !connected,
+          detail: pasted === 'failed' ? t('terminal.pasteFailed') : undefined,
+          disabledReason: unlessConnected(connected),
           run: async () => {
             try {
               const text = await navigator.clipboard.readText();
@@ -237,7 +203,7 @@ export function TerminalSessionMenu({
           id: 'copy',
           icon: <ClipboardCopy />,
           label: t('session.copyScreen'),
-          meta: copied === 'done' ? t('session.copied') : copied === 'failed' ? t('session.copyFailed') : undefined,
+          detail: copied === 'done' ? t('session.copied') : copied === 'failed' ? t('session.copyFailed') : undefined,
           run: async () => {
             const text = pane()?.screenText() ?? '';
             try {
@@ -256,15 +222,15 @@ export function TerminalSessionMenu({
               id: 'restore',
               icon: <Minimize2 />,
               label: t('terminal.restoreSize'),
-              meta: t('terminal.restoreSizeHint'),
+              detail: t('terminal.restoreSizeHint'),
               run: () => setFitted(key, false),
             }
           : {
               id: 'fit',
               icon: <Maximize2 />,
               label: t('terminal.fitPhone'),
-              meta: t('terminal.fitPhoneHint'),
-              disabled: !connected,
+              detail: t('terminal.fitPhoneHint'),
+              disabledReason: unlessConnected(connected),
               run: () => setFitted(key, true),
             },
         endAction(connected, () => setEnding(true)),
@@ -398,7 +364,7 @@ export function RowSessionMenu({
       hub.setQueueError(errorText(err));
     }
   };
-  const actions: SessionAction[] = [
+  const actions: SheetItem[] = [
     {
       id: 'open',
       icon: <ExternalLink />,
@@ -446,7 +412,7 @@ export function RowSessionMenu({
         id: a.id,
         icon: a.allow ? <Check /> : <X />,
         label: a.label,
-        disabled: !connected,
+        disabledReason: unlessConnected(connected),
         run: () => session.handleQuickApproval(item, a.allow ? 'approve' : 'deny', a.optionId),
       });
     }
@@ -456,8 +422,7 @@ export function RowSessionMenu({
       id: 'stop',
       icon: <Square />,
       label: t('session.stop'),
-      meta: running ? undefined : t('session.stopIdle'),
-      disabled: !connected || !running,
+      disabledReason: stopReason(connected, running),
       run: () => {
         try {
           void hub.opsRef.current!.cancelChat(machineId, chatId).promise.catch((err: unknown) => hub.setQueueError(errorText(err)));
@@ -473,8 +438,8 @@ export function RowSessionMenu({
         id: 'close',
         icon: <Power />,
         label: t('row.stopAgent'),
-        meta: t('row.stopAgentHint'),
-        disabled: !connected,
+        detail: t('row.stopAgentHint'),
+        disabledReason: unlessConnected(connected),
         run: () => {
           if (running) {
             setConfirmStop(true);
@@ -490,7 +455,7 @@ export function RowSessionMenu({
         id: 'archive',
         icon: <Archive />,
         label: t('row.archive'),
-        disabled: !connected,
+        disabledReason: unlessConnected(connected),
         run: () => archive(),
       });
     }
@@ -505,7 +470,7 @@ export function RowSessionMenu({
     id: 'copyTitle',
     icon: <ClipboardCopy />,
     label: t('row.copyTitle'),
-    meta: meta('copyTitle'),
+    detail: meta('copyTitle'),
     run: () => copy('copyTitle', title),
   });
   if (folder) {
@@ -513,7 +478,7 @@ export function RowSessionMenu({
       id: 'copyFolder',
       icon: <Folder />,
       label: t('row.copyFolder'),
-      meta: meta('copyFolder') ?? folder,
+      detail: meta('copyFolder') ?? folder,
       run: () => copy('copyFolder', folder),
     });
   }

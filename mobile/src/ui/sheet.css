@@ -1,28 +1,14 @@
-/* A session's actions (SessionMenu.tsx): a sheet from the screen's foot on
-   the sidebar's grey, the large radius at its top, over the backdrop; no
-   shadow: the backdrop sets it apart (styles/dialog.css draws the kit's
-   dialogs alike). */
-.m-sheet-backdrop {
-  position: absolute;
-  inset: 0;
-  z-index: 20;
-  display: flex;
-  align-items: flex-end;
-  background: var(--backdrop);
-}
-.m-sheet {
-  width: 100%;
-  max-height: 80%;
-  overflow-y: auto;
+/* A session's actions (SessionMenu.tsx): the kit's menu sheet (MenuSheet,
+   web/src/ui/ui.css: the sheet at the shell's foot over the backdrop, on the
+   sidebar's grey, the large radius at its top, no shadow) clear of the
+   screen's sides and its home indicator, its title where the page's text
+   starts; its rows are the page's (page.css `.m-rows`). styles/dialog.css
+   draws the kit's dialogs alike. */
+.ui-sheet.m-sheet {
   padding: 4px var(--safe-right) calc(8px + var(--safe-bottom)) var(--safe-left);
-  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
-  background: var(--bg-1);
 }
-.m-sheet-title {
+.m-sheet .ui-sheet-title {
   padding: 12px var(--page-x) 6px;
-  color: var(--fg-dim);
-  font-size: var(--fs-sm);
-  font-weight: 600;
 }
 .m-sheet .m-setting .segmented button {
   padding: 0 12px;

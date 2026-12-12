@@ -3,13 +3,15 @@
 //   width with valid leading slash-command highlighting, and a toolbar
 //   below it with the `+` menu (workspace files, images, Markdown preview
 //   toggle) on the left and dictation / Stop / Steer / Send on the right (a
-//   text-only composer keeps its field and few actions in one row);
-//   floating `/` command and `@` file menus above the box; ArrowUp and
-//   ArrowDown recall the user's earlier prompts (inputHistory.ts).
+//   text-only composer keeps its field and few actions in one row); the
+//   `/` command and `@` mention list above the box (files, terminals,
+//   machines: mentions/; the kit's list in a popover, the field keeping the
+//   keyboard); ArrowUp and ArrowDown recall
+//   the user's earlier prompts (inputHistory.ts).
 // - Bottom meta bar below the input box: project directory & Git branch on
-//   the left; combined Model + Effort selector (without "More models"),
-//   permission mode selector, and circular SVG context-usage ring (hover
-//   details + click-to-compact) on the right.
+//   the left; the model and effort dropdowns (without "More models"), the
+//   permission mode dropdown, and the circular context-usage ring (its
+//   hover card has the details and compaction) on the right.
 //
 // What every composer shares and what is a chat's: the field's interaction
 // is the same for every source (its look, the growing field, Enter and
@@ -49,7 +51,7 @@ import { useComposerDraft } from './composer/useComposerDraft';
 import { useComposerMenu } from './composer/useComposerMenu';
 import { useComposerSend } from './composer/useComposerSend';
 import { useComposerDictation } from './composer/VoiceControl';
-import { placeConfigMenu, UsageLine, type ConfigMenuPlace, type FullBlocked, type UsageLineProps } from './ComposerControls';
+import { UsageLine, type FullBlocked, type UsageLineProps } from './ComposerControls';
 import { useInputHistory } from './inputHistory';
 import { handleMarkdownKey } from './markdownEdit';
 import {
@@ -67,8 +69,8 @@ import { errorText } from './parts';
 import type { ChatSource, ComposerExtras, SideChat } from './source';
 import './composer.css';
 
-export { clearDrafts, grow, GROW_SLACK_PX, matchSlashCommands, menuAt, placeConfigMenu, UsageLine };
-export type { ConfigMenuPlace, FullBlocked, MenuAt, UsageLineProps };
+export { clearDrafts, grow, GROW_SLACK_PX, matchSlashCommands, menuAt, UsageLine };
+export type { FullBlocked, MenuAt, UsageLineProps };
 
 /** No messages queued (a composer without a chat has no queue). */
 const NO_QUEUED: readonly QueuedMessage[] = [];
@@ -179,6 +181,7 @@ export const Composer = memo(function Composer({
   const hasUserCaretRef = useRef(false);
   const picker = useRef<HTMLInputElement>(null);
   const plusBtnRef = useRef<HTMLButtonElement>(null);
+  const boxRef = useRef<HTMLDivElement>(null);
   const backdropRef = useRef<HTMLDivElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
   const listId = useId();
@@ -331,6 +334,8 @@ export const Composer = memo(function Composer({
     setMentions,
     addFileChips: attach.addFileChips,
     change,
+    base,
+    fail,
   });
 
   const { ComposerSpeech, insertDictatedText, replaceDictatedRange, replaceDictatedDraft } = useComposerDictation({
@@ -514,23 +519,18 @@ export const Composer = memo(function Composer({
         onEdit={submit.editQueued}
         onCancel={(q) => void submit.withdrawQueued(q)}
       />
-      <div
-        className="conv-box"
-        data-drop={attach.dragging || undefined}
-        onDragOver={attach.onDragOver}
-        onDragLeave={() => attach.setDragging(false)}
-        onDrop={attach.onDrop}
-        onKeyDown={onBoxKeyDown}
-      >
+      <div ref={boxRef} className="conv-box" {...attach.drop.props} onKeyDown={onBoxKeyDown}>
+        {attach.drop.overlay}
         {menu.menuOpen && menu.at && (
           <CommandPopup
-            listRef={menu.menuListRef}
+            anchor={boxRef}
             listId={listId}
             at={menu.at}
             items={menu.menuItems}
             shown={menu.shown}
             onHover={menu.setActive}
             onChoose={menu.choose}
+            onClose={() => setDismissed(menu.menuKey)}
           />
         )}
         <ComposerBanners
@@ -566,7 +566,7 @@ export const Composer = memo(function Composer({
           canSteer={!!caps.steer}
           canImages={caps.images}
           canBrowseFiles={canBrowseFiles}
-          canSend={submit.canSend}
+          sendDisabledReason={submit.sendDisabledReason}
           queues={submit.queues}
           showSteerAction={submit.showSteerAction}
           canSteerNow={submit.canSteerNow}
@@ -626,12 +626,11 @@ export const Composer = memo(function Composer({
       />
       {attach.filePickerOpen && base && (
         <FilePickerPopover
-          popRef={attach.filePopRef}
-          place={attach.filePickerPlace}
+          anchor={plusBtnRef}
           base={base}
           attachedFiles={attachedFiles}
           onSelect={attach.replaceFileChips}
-          onClose={() => attach.closeFilePicker(true)}
+          onClose={(keyboard) => attach.closeFilePicker(keyboard)}
         />
       )}
     </div>

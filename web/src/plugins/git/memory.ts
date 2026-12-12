@@ -1,15 +1,16 @@
 // What the Git panel shows beyond the repositories' state on the machine
 // (state.ts), kept in the page's memory while the panel is away (another
 // panel shown, the sidebar hidden, another repository looked at): the
-// repository last shown per machine and workspace, the one picked among
-// nested ones; per machine and repository, folders collapsed in the tree,
+// repository last shown per machine and workspace; per machine and
+// repository, folders collapsed in the tree,
 // the view chosen when view only, the rows selected, the commit message, its
 // box's height and the Amend box, the lists' scroll positions, the
 // history's commits and the one opened, the stashes. Sections' open or
 // closed state is kept per browser apart from these (components/tree
 // useSectionOpen). The commit message and the Amend box outlive the page
 // too, in this browser, while there is one: committing (or emptying the
-// box) forgets it; so do the last repositories picked among nested ones.
+// box) forgets it. A repository chosen in the scope selector is a pin of the
+// panel's (state/panelScope.ts), not kept here.
 
 import { useCallback, useState } from 'react';
 import type { Selection } from '../../components/tree';
@@ -120,38 +121,11 @@ export function useKept<F extends Field>(
 /** The repositories the panel last showed per machine and workspace
  * (innermost first, none outside repositories). */
 export const lastShown = new Map<string, string[]>();
-/** Where this browser keeps the repositories picked, and how many. */
-const PICKED_KEY = 'git.pickedRepo';
-const PICKED_MAX = 32;
-
-/** The repository picked among nested ones, by machine and innermost
- * repository: kept in this browser too, the last PICKED_MAX picks. */
-class PickedRepos extends Map<string, string> {
-  constructor() {
-    super();
-    const v = readPersistent<unknown>(PICKED_KEY, []);
-    if (Array.isArray(v))
-      for (const e of v) if (Array.isArray(e) && typeof e[0] === 'string' && typeof e[1] === 'string') super.set(e[0], e[1]);
-  }
-  override set(k: string, v: string): this {
-    this.delete(k);
-    super.set(k, v);
-    while (this.size > PICKED_MAX) this.delete(this.keys().next().value!);
-    writePersistent(PICKED_KEY, [...this]);
-    return this;
-  }
-}
-export const pickedRepo: Map<string, string> = new PickedRepos();
-
 /** Forgets what the panel keeps (tests); with reload, as a reload does:
  * what the browser keeps stays. */
 export function forgetPanels(reload = false) {
-  if (!reload) {
-    for (const k of draftsKept) writePersistent(DRAFT_KEY, undefined, { scope: k });
-    writePersistent(PICKED_KEY, undefined);
-  }
+  if (!reload) for (const k of draftsKept) writePersistent(DRAFT_KEY, undefined, { scope: k });
   draftsKept.clear();
   kept.clear();
   lastShown.clear();
-  pickedRepo.clear();
 }

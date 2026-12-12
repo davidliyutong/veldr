@@ -385,6 +385,45 @@ export function keepDraft(s: ChatSource, draft: ComposerDraft, sync = true) {
   }
 }
 
+/** What is handed to a composer's draft from elsewhere (Hand to Agent,
+ * docs/features/07-agent-native-workflow.md): text after the draft's own
+ * (a blank line between), and file chips beside its own. */
+export interface DraftAddition {
+  text?: string;
+  files?: readonly FileSuggestion[];
+}
+
+/** Adds to the named draft id, unsent, whether or not a composer shows it:
+ * one that does takes it at once (its listeners, as from another window),
+ * the others when they open it; other windows get it as any change. A file
+ * the draft has already is not added twice; past MAX_FILE_ATTACHMENTS the
+ * rest are left out, as the composer leaves them. */
+export function addToDraft(id: string, add: DraftAddition): void {
+  if (!id) return;
+  hydrateKept();
+  const cur = namedDrafts.get(id) ?? emptyDraft();
+  const extra = add.text?.trim() ? add.text : '';
+  const text = !extra
+    ? cur.text
+    : !cur.text
+      ? extra
+      : `${cur.text}${cur.text.endsWith('\n\n') ? '' : cur.text.endsWith('\n') ? '\n' : '\n\n'}${extra}`;
+  const files = [...cur.attachedFiles];
+  for (const f of add.files ?? []) {
+    if (files.length >= MAX_FILE_ATTACHMENTS) break;
+    if (!files.some((x) => x.path === f.path))
+      files.push(f.isDir ? { path: f.path, label: f.label, isDir: true } : { path: f.path, label: f.label });
+  }
+  const next: ComposerDraft = { ...cur, text, attachedFiles: files };
+  if (isEmptyDraft(next)) return;
+  storeNamedDraft(id, next);
+  markKept(id, false);
+  const subs = draftListeners.get(id);
+  // As a change from another window that leaves the images where they are.
+  if (subs) for (const fn of [...subs]) fn(cloneDraft(next), false, true);
+  scheduleDraftBroadcast(id);
+}
+
 // The drafts of a scope's chats and terminals (their sources' ids are in
 // the client's scope) go with it.
 onForgetClientScope((scope) => {

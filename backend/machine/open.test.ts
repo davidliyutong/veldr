@@ -2,6 +2,7 @@
 // open.sock, on which `<slug> open` asks the hubs to show files.
 import { afterEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
+import { extendedDescribe } from '#shared/testdata/extended.ts';
 import { existsSync, mkdirSync, mkdtempSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -146,7 +147,7 @@ describe('open.sock', () => {
   });
 });
 
-describe("the command's link", () => {
+extendedDescribe("the command's link", () => {
   const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'clilink-')));
   /** A program at dir/name that says its name and arguments. */
   const programAt = (dir: string, name: string) => {
@@ -175,7 +176,7 @@ describe("the command's link", () => {
   test('the agent links it when it starts, and its hello names the directory', async () => {
     const t = tmp();
     const dirs = { home: t, base: join(t, '.x'), host: join(t, '.x', 'hosts', 'h'), run: join(t, 'run') };
-    const agent = new Agent({ instance: '', dirs, logger: discard, features: [], socketWatchMs: 50, mcpExe: programAt(t, 'agent') });
+    const agent = new Agent({ instance: '', dirs, logger: discard, features: [], socketWatchMs: 50, exe: programAt(t, 'agent') });
     try {
       await until(() => existsSync(join(dirs.base, 'bin', CLI_NAME)), 'the command');
       await until(() => existsSync(join(dirs.base, 'bin', platformName(CLI_NAME, uname('-s'), uname('-m')))), 'its link');

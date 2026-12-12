@@ -17,8 +17,9 @@ import { useKeys } from '../keybindings';
 import { useStore } from '../state/store';
 import { commandEnabled, handleKey, runCommand } from '../keymap';
 import '../commands';
-import { currentZoom, zoomStep, ZOOM_LEVELS } from '../zoom';
+import { currentZoom, registerPaneZoom, zoomStep, ZOOM_LEVELS } from '../zoom';
 import { fakeSettingsApi } from './fakeSettings';
+import { FakeHub, settle } from './fakeTerms';
 
 describe('zoom levels', () => {
   it('steps through the levels browsers use and stops at the ends', () => {
@@ -113,5 +114,105 @@ describe('the zoom commands', () => {
     const unbound = key('=', 'Equal');
     expect(handleKey(unbound, 'terminal')).toBe(false);
     expect(unbound.defaultPrevented).toBe(false);
+  });
+});
+
+// Reset Zoom (⌘0, Ctrl+0) puts the focused pane's own zoom back first (a
+// pinch's, zoom.ts), and the window's only when the pane has none; another
+// pane's zoom is not the focused pane's.
+describe('Reset Zoom with a pane zoomed on its own', () => {
+  const requests: Array<{ method?: string; url: string }> = [];
+  const offs: Array<() => void> = [];
+  const zoomTo = (v: number) =>
+    useSettings.setState({
+      values: { ...useSettings.getState().values, 'window.zoom': { value: v, source: v === 100 ? 'default' : 'global' } },
+    });
+  /** A pane's element as TabView draws it, its content zoomed or not. */
+  function pane(id: string) {
+    const el = document.createElement('div');
+    el.className = 'pane';
+    el.dataset.m = 'a';
+    el.dataset.pane = id;
+    const content = document.createElement('div');
+    el.append(content);
+    document.body.append(el);
+    const z = { zoomed: false, resets: 0 };
+    offs.push(
+      registerPaneZoom(content, {
+        step: () => void (z.zoomed = true),
+        zoomed: () => z.zoomed,
+        reset: () => void ((z.zoomed = false), z.resets++),
+      }),
+    );
+    return z;
+  }
+  const cmd0 = () => handleKey(new KeyboardEvent('keydown', { key: '0', code: 'Digit0', metaKey: true, cancelable: true }), 'terminal');
+
+  beforeEach(async () => {
+    fakeSettingsApi();
+    const fetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+      requests.push({ method: init?.method, url: String(url) });
+      if (init?.method === 'DELETE') {
+        const values = { ...useSettings.getState().values, 'window.zoom': { value: 100, source: 'default' } };
+        return Promise.resolve(new Response(JSON.stringify({ values, problems: [] }), { status: 200 }));
+      }
+      return fetch(url, init);
+    });
+    useKeys.setState({ effective: [{ key: 'cmd+0', command: 'view.zoomReset', when: 'always' }] });
+    const hub = new FakeHub();
+    hub.machine('a', [FakeHub.term('t1'), FakeHub.term('t2')], {
+      version: 2,
+      workspaces: [
+        {
+          id: 'w1',
+          name: '',
+          cwd: '/home/u',
+          tabs: [{ root: { split: 'horizontal', ratio: 0.5, children: [{ terminal: 't1' }, { terminal: 't2' }] }, focused: 't1' }],
+          selected: 0,
+        },
+      ],
+      selected: 0,
+    });
+    hub.install().subscribe('a');
+    await settle();
+    useStore.setState({ machineId: 'a', viewOnly: false });
+  });
+  afterEach(() => {
+    for (const off of offs.splice(0)) off();
+    requests.length = 0;
+    document.body.innerHTML = '';
+    useStore.setState({ machineId: undefined, viewOnly: false });
+    vi.unstubAllGlobals();
+  });
+
+  it('resets the focused pane’s own zoom, then the window’s', async () => {
+    const focused = pane('t1');
+    zoomTo(125);
+    focused.zoomed = true;
+    expect(cmd0()).toBe(true);
+    expect(focused).toEqual({ zoomed: false, resets: 1 });
+    expect(currentZoom()).toBe(125);
+    expect(requests).toEqual([]);
+    expect(cmd0()).toBe(true);
+    await vi.waitFor(() => expect(requests.at(-1)?.method).toBe('DELETE'));
+    expect(focused.resets).toBe(1);
+  });
+
+  it('is enabled by the focused pane’s own zoom alone, also where the window cannot zoom', () => {
+    const focused = pane('t1');
+    const other = pane('t2');
+    zoomTo(100);
+    other.zoomed = true;
+    expect(commandEnabled('view.zoomReset')).toBe(false);
+    focused.zoomed = true;
+    expect(commandEnabled('view.zoomReset')).toBe(true);
+    // A view-only page keeps its panes' own zoom.
+    useStore.setState({ viewOnly: true });
+    expect(commandEnabled('view.zoomReset')).toBe(true);
+    runCommand('view.zoomReset');
+    expect(focused.zoomed).toBe(false);
+    expect(other.zoomed).toBe(true);
+    expect(commandEnabled('view.zoomReset')).toBe(false);
   });
 });

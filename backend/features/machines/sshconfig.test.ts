@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { extended } from '#shared/testdata/extended.ts';
 import { MAX_DEPTH, MAX_FILE_SIZE, read, type Host } from './sshconfig.ts';
 
 const temps: string[] = [];
@@ -102,9 +103,16 @@ Host *
     expect(got[got.length - 1]!.alias).toBe('top');
   });
 
-  // A FIFO named by an Include would block a reader that opened it: it is
-  // skipped, as every file that is not a regular one.
-  test.skipIf(process.platform === 'win32')('skips special files', async () => {
+  // Non-regular files (character devices, FIFOs) would block or stream forever
+  // if opened: they are skipped.
+  test.skipIf(process.platform === 'win32')('skips character devices', async () => {
+    const home = tempDir();
+    write(home, { '.ssh/config': 'Include /dev/zero\nHost after\n' });
+    expect(await read(home)).toEqual([{ alias: 'after' }]);
+  });
+
+  extended('skips FIFOs', async () => {
+    if (process.platform === 'win32') return;
     const home = tempDir();
     write(home, { '.ssh/config': 'Include fifo /dev/zero\nHost after\n' });
     try {

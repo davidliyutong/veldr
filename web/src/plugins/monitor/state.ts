@@ -1,12 +1,15 @@
 // Shared client state for the System Monitor & Task Manager plugin:
 // per-machine metric snapshots, rolling sparkline history, process snapshots,
-// and in-flight request deduplication.
+// and in-flight request deduplication. Which machine a Task Manager shows is
+// not here: it is each panel instance's scope (state/panelScope.ts).
 import { create } from 'zustand';
-import { actions } from '../../actions';
+import { actions, current } from '../../actions';
 import { startVisiblePolling } from '../../lib/scheduler';
 import { showPanel } from '../../panelPanes';
 import { PANEL_VIEW } from '../registry';
-import { useStore } from '../../state/store';
+import { panelScopeKey, SIDEBAR } from '../../state/panelScope';
+import { panelPlace, panelShown, useStore } from '../../state/store';
+import * as L from '../../term/layout';
 import { errorText, monitorApi, type Metrics, type ProcessesReply, type SignalName } from './api';
 import { peakGpuPct } from './model';
 
@@ -40,16 +43,14 @@ const emptyMachine = (): MachineMonitorState => ({
 
 interface MonitorStore {
   machines: Record<string, MachineMonitorState>;
-  /** Optional machine pinned in the Task Manager panel (overrides active machine). */
-  targetMachine?: string;
-  setTargetMachine(m?: string): void;
 }
 
-export const useMonitor = create<MonitorStore>((set) => ({
+export const useMonitor = create<MonitorStore>(() => ({
   machines: {},
-  targetMachine: undefined,
-  setTargetMachine: (targetMachine) => set({ targetMachine }),
 }));
+
+/** The Task Manager's panel id (its scope's too). */
+const TASK_MANAGER = 'monitor';
 
 export interface MetricsPollOptions {
   /** Lightweight status-bar poll (`?summary=1`): skips disk/sensor/network-table walks. */
@@ -312,16 +313,31 @@ export async function sendProcessSignal(m: string, pid: number, sig: SignalName)
   setTimeout(() => void fetchProcesses(m), 250);
 }
 
-/** Shows the Task Manager panel for machine m. */
+/** Shows the Task Manager where the user has it (its pane in the tab
+ * shown, else the right sidebar or the dock), pinned to machine m. */
 export function openTaskManagerFor(m: string) {
-  useMonitor.getState().setTargetMachine(m);
-  showPanel('monitor');
+  const tab = current()?.tab;
+  const pane = tab
+    ? L.leavesOf(tab.root).find((l) => L.isPluginLeaf(l) && l.view.kind === PANEL_VIEW && l.view.panel === TASK_MANAGER)
+    : undefined;
+  useStore.getState().setPanelScope(panelScopeKey(TASK_MANAGER, (pane && L.paneKey(pane)) || SIDEBAR), { m });
+  showPanel(TASK_MANAGER);
 }
 
 /** Opens the Task Manager as its own tab on machine m (used by new-tab menu
- * and the dashboard's Open in Pane button). */
+ * and the dashboard's Open in Pane button): the pane follows its own
+ * machine, and the panel leaves the sidebar or the dock, wherever it was
+ * shown. */
 export async function openTaskManagerTab(m: string) {
-  useMonitor.getState().setTargetMachine(m);
-  if (useStore.getState().panel === 'monitor') useStore.getState().setPanel(undefined);
-  await actions.openView(m, { plugin: 'monitor', kind: PANEL_VIEW, panel: 'monitor' }, { tab: true, reuse: (v) => v.panel === 'monitor' });
+  const s = useStore.getState();
+  if (panelShown(TASK_MANAGER, s)) {
+    if (panelPlace(TASK_MANAGER, s.panelPlaces) === 'bottom') s.setDock(undefined);
+    else s.setPanel(undefined);
+  }
+  const pane = await actions.openView(
+    m,
+    { plugin: 'monitor', kind: PANEL_VIEW, panel: TASK_MANAGER },
+    { tab: true, reuse: (v) => v.panel === TASK_MANAGER },
+  );
+  useStore.getState().setPanelScope(panelScopeKey(TASK_MANAGER, pane), undefined);
 }

@@ -1,155 +1,152 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+// The Cloud's own settings, for administrators: the site's name, and single
+// sign-on through an OpenID Connect provider. A saved client secret is never
+// shown: it is kept unless a new one is typed, or cleared on Save when asked.
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { CircleCheck } from 'lucide-react';
+import { CopyButton } from '../../../../../web/src/ui/CopyButton.tsx';
+import { Section } from '../../../../../web/src/ui/Section.tsx';
+import { ErrorState, LoadingState } from '../../../../../web/src/ui/States.tsx';
+import { Switch } from '../../../../../web/src/ui/Switch.tsx';
 import { api, type AdminSettings, type AdminSettingsPatch } from '../../api/index.ts';
-import { CopyField } from '../../components/CopyField.tsx';
-import { MfaBanner } from '../../components/MfaBanner.tsx';
-import { Banner, ErrorState, LoadingState, PasswordInput, Section, Switch } from '../../components/Ui.tsx';
+import { ActionButton, Field, FormActions, FormGrid, PasswordInput, TextInput } from '../../components/fields.tsx';
+import { MfaNotice } from '../../components/MfaNotice.tsx';
+import { Page } from '../../components/Page.tsx';
 import { useI18n } from '../../i18n/index.tsx';
+import { useResource } from '../../lib/resource.ts';
 import { useSession } from '../../lib/session.tsx';
-import { useToast } from '../../lib/toast.tsx';
+import { notify } from '../../lib/toast.tsx';
 
 export function AdminSettingsPage() {
-  const { t } = useI18n();
-  const [settings, setSettings] = useState<AdminSettings | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<unknown>(null);
-
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await api.admin.settings();
-      setSettings(res);
-    } catch (err) {
-      setError(err);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
+  const { t, errMsg } = useI18n();
+  const settings = useResource(useCallback(() => api.admin.settings(), []));
   return (
-    <div>
-      <div className="page-header">
-        <div>
-          <h1>{t('adminSettings.title')}</h1>
-          <p>{t('adminSettings.subtitle')}</p>
-        </div>
-      </div>
-
-      <div className="page-stack">
-        <MfaBanner />
-        {error != null && <ErrorState error={error} onRetry={() => void load()} />}
-        {loading && !settings ? (
-          <LoadingState />
-        ) : (
-          settings && (
-            <>
-              <SiteSettingsSection settings={settings} onSaved={setSettings} />
-              <OidcSettingsSection settings={settings} onSaved={setSettings} />
-            </>
-          )
-        )}
-      </div>
-    </div>
+    <Page title={t('adminSettings.title')} description={t('adminSettings.subtitle')}>
+      <MfaNotice />
+      {settings.error != null && <ErrorState onRetry={() => void settings.reload()}>{errMsg(settings.error)}</ErrorState>}
+      {settings.loading && !settings.data && <LoadingState />}
+      {settings.data && (
+        <>
+          <SiteSection settings={settings.data} onSaved={settings.set} />
+          <OidcSection settings={settings.data} onSaved={settings.set} />
+        </>
+      )}
+    </Page>
   );
 }
 
-function useSettingsSave(onSaved: (next: AdminSettings) => void) {
+function useSave(onSaved: (next: AdminSettings) => void) {
   const { t, errMsg } = useI18n();
   const { refresh } = useSession();
-  const toast = useToast();
   const [busy, setBusy] = useState(false);
-
   const save = async (patch: AdminSettingsPatch) => {
     setBusy(true);
     try {
-      const updated = await api.admin.saveSettings(patch);
-      onSaved(updated);
-      toast.success(t('adminSettings.saved'));
+      onSaved(await api.admin.saveSettings(patch));
+      notify.success(t('adminSettings.saved'));
       await refresh().catch(() => undefined);
     } catch (err) {
-      toast.error(errMsg(err));
+      notify.error(errMsg(err));
     } finally {
       setBusy(false);
     }
   };
-
   return { busy, save };
 }
 
-function SiteSettingsSection({ settings, onSaved }: { settings: AdminSettings; onSaved: (next: AdminSettings) => void }) {
+function SiteSection({ settings, onSaved }: { settings: AdminSettings; onSaved(next: AdminSettings): void }) {
   const { t } = useI18n();
-  const { busy, save } = useSettingsSave(onSaved);
+  const { busy, save } = useSave(onSaved);
   const [name, setName] = useState(settings.site.name);
-
-  useEffect(() => {
-    setName(settings.site.name);
-  }, [settings.site.name]);
-
-  const handleSubmit = (e: FormEvent) => {
+  useEffect(() => setName(settings.site.name), [settings.site.name]);
+  const submit = (e: FormEvent) => {
     e.preventDefault();
-    void save({ site: { name: name.trim() } });
+    if (!busy && name.trim()) void save({ site: { name: name.trim() } });
   };
-
   return (
     <Section title={t('adminSettings.site')}>
-      <form className="form-stack" onSubmit={handleSubmit}>
-        <div className="field" style={{ maxWidth: 420 }}>
-          <label htmlFor="site-name" className="field-label">
-            {t('adminSettings.siteName')}
-          </label>
-          <input id="site-name" name="site_name" className="input" value={name} onChange={(e) => setName(e.target.value)} required />
-          <span className="field-hint">{t('adminSettings.siteNameHint')}</span>
-        </div>
-
-        <div className="form-actions">
-          <button type="submit" className="btn btn-primary" disabled={busy || !name.trim()}>
-            {busy && <span className="spinner spinner-sm" />}
-            <span>{t('common.save')}</span>
-          </button>
-        </div>
+      <form className="portal-form" onSubmit={submit} data-form="site">
+        <FormGrid>
+          <Field id="site-name" label={t('adminSettings.siteName')} hint={t('adminSettings.siteNameHint')}>
+            <TextInput id="site-name" name="site_name" value={name} onChange={(e) => setName(e.target.value)} required />
+          </Field>
+        </FormGrid>
+        <FormActions>
+          <ActionButton submit primary busy={busy} disabledReason={name.trim() ? undefined : { text: t('adminSettings.siteNameEmpty') }}>
+            {t('common.save')}
+          </ActionButton>
+        </FormActions>
       </form>
     </Section>
   );
 }
 
-function OidcSettingsSection({ settings, onSaved }: { settings: AdminSettings; onSaved: (next: AdminSettings) => void }) {
-  const { t, errMsg } = useI18n();
-  const { busy, save } = useSettingsSave(onSaved);
+/** A setting that is on or off: its name and what it does, its switch at
+ * the end, as a row of the desktop app's settings. */
+function SwitchRow({
+  id,
+  label,
+  hint,
+  checked,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  hint?: ReactNode;
+  checked: boolean;
+  onChange(on: boolean): void;
+}) {
+  return (
+    <div className="portal-setting">
+      <div className="portal-setting-text">
+        <label htmlFor={id} className="portal-setting-title">
+          {label}
+        </label>
+        {hint && (
+          <p id={`${id}-hint`} className="portal-note">
+            {hint}
+          </p>
+        )}
+      </div>
+      <Switch id={id} checked={checked} onChange={onChange} aria-describedby={hint ? `${id}-hint` : undefined} />
+    </div>
+  );
+}
 
-  const [enabled, setEnabled] = useState(settings.oidc.enabled);
-  const [issuer, setIssuer] = useState(settings.oidc.issuer);
-  const [clientId, setClientId] = useState(settings.oidc.client_id);
+function OidcSection({ settings, onSaved }: { settings: AdminSettings; onSaved(next: AdminSettings): void }) {
+  const { t, errMsg } = useI18n();
+  const { busy, save } = useSave(onSaved);
+  const o = settings.oidc;
+
+  const [enabled, setEnabled] = useState(o.enabled);
+  const [issuer, setIssuer] = useState(o.issuer);
+  const [clientId, setClientId] = useState(o.client_id);
   const [clientSecret, setClientSecret] = useState('');
   const [clearSecret, setClearSecret] = useState(false);
-  const [scopes, setScopes] = useState(settings.oidc.scopes);
-  const [buttonLabel, setButtonLabel] = useState(settings.oidc.button_label);
-  const [adminGroup, setAdminGroup] = useState(settings.oidc.admin_group);
-  const [autoRegister, setAutoRegister] = useState(settings.oidc.auto_register);
-  const [allowEmailLink, setAllowEmailLink] = useState(settings.oidc.allow_email_link);
-
+  const [scopes, setScopes] = useState(o.scopes);
+  const [buttonLabel, setButtonLabel] = useState(o.button_label);
+  const [adminGroup, setAdminGroup] = useState(o.admin_group);
+  const [autoRegister, setAutoRegister] = useState(o.auto_register);
+  const [allowEmailLink, setAllowEmailLink] = useState(o.allow_email_link);
   const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<{ ok: boolean; title: string; detail?: string } | null>(null);
+  const [test, setTest] = useState<{ ok: boolean; title: string; detail?: string } | null>(null);
 
   useEffect(() => {
-    setEnabled(settings.oidc.enabled);
-    setIssuer(settings.oidc.issuer);
-    setClientId(settings.oidc.client_id);
+    setEnabled(o.enabled);
+    setIssuer(o.issuer);
+    setClientId(o.client_id);
     setClientSecret('');
     setClearSecret(false);
-    setScopes(settings.oidc.scopes);
-    setButtonLabel(settings.oidc.button_label);
-    setAdminGroup(settings.oidc.admin_group);
-    setAutoRegister(settings.oidc.auto_register);
-    setAllowEmailLink(settings.oidc.allow_email_link);
-  }, [settings.oidc]);
+    setScopes(o.scopes);
+    setButtonLabel(o.button_label);
+    setAdminGroup(o.admin_group);
+    setAutoRegister(o.auto_register);
+    setAllowEmailLink(o.allow_email_link);
+  }, [o]);
 
-  const handleSubmit = (e: FormEvent) => {
+  const submit = (e: FormEvent) => {
     e.preventDefault();
-    const oidcPatch: NonNullable<AdminSettingsPatch['oidc']> = {
+    if (busy) return;
+    const patch: NonNullable<AdminSettingsPatch['oidc']> = {
       enabled,
       issuer: issuer.trim(),
       client_id: clientId.trim(),
@@ -159,38 +156,28 @@ function OidcSettingsSection({ settings, onSaved }: { settings: AdminSettings; o
       auto_register: autoRegister,
       allow_email_link: allowEmailLink,
     };
-    if (clearSecret) {
-      oidcPatch.client_secret = null;
-    } else if (clientSecret) {
-      oidcPatch.client_secret = clientSecret;
-    }
-    void save({ oidc: oidcPatch });
+    if (clearSecret) patch.client_secret = null;
+    else if (clientSecret) patch.client_secret = clientSecret;
+    void save({ oidc: patch });
   };
 
-  const handleTestDiscovery = async () => {
+  const testDiscovery = async () => {
     setTesting(true);
-    setTestResult(null);
+    setTest(null);
     try {
       const res = await api.admin.testOidc(issuer.trim());
       if (res.ok) {
         const algs = res.discovery?.id_token_signing_alg_values_supported;
-        const authEndpoint = typeof res.discovery?.authorization_endpoint === 'string' ? res.discovery.authorization_endpoint : undefined;
+        const auth = typeof res.discovery?.authorization_endpoint === 'string' ? res.discovery.authorization_endpoint : undefined;
         const details: string[] = [];
-        if (authEndpoint) details.push(authEndpoint);
+        if (auth) details.push(auth);
         if (Array.isArray(algs) && algs.length > 0) details.push(`algs: ${algs.join(', ')}`);
-        setTestResult({
-          ok: true,
-          title: t('adminSettings.discoveryOk'),
-          detail: details.length > 0 ? details.join(' · ') : undefined,
-        });
+        setTest({ ok: true, title: t('adminSettings.discoveryOk'), detail: details.join(' · ') || undefined });
       } else {
-        setTestResult({
-          ok: false,
-          title: t('adminSettings.discoveryFail', { error: res.error ?? '' }),
-        });
+        setTest({ ok: false, title: t('adminSettings.discoveryFail', { error: res.error ?? '' }) });
       }
     } catch (err) {
-      setTestResult({ ok: false, title: errMsg(err) });
+      setTest({ ok: false, title: errMsg(err) });
     } finally {
       setTesting(false);
     }
@@ -198,53 +185,55 @@ function OidcSettingsSection({ settings, onSaved }: { settings: AdminSettings; o
 
   return (
     <Section title={t('adminSettings.oidc')} description={t('adminSettings.oidcDesc')}>
-      <form className="form-stack" onSubmit={handleSubmit}>
-        <Switch id="oidc-enabled" label={t('adminSettings.oidcEnabled')} checked={enabled} onChange={setEnabled} />
-
-        <div className="field">
-          <span className="field-label">{t('adminSettings.redirectUri')}</span>
-          <CopyField value={settings.oidc.redirect_uri} label={t('adminSettings.redirectUri')} />
-          <span className="field-hint">{t('adminSettings.redirectUriHint')}</span>
+      <form className="portal-form" onSubmit={submit} data-form="oidc">
+        <SwitchRow id="oidc-enabled" label={t('adminSettings.oidcEnabled')} checked={enabled} onChange={setEnabled} />
+        <div className="ui-field portal-field">
+          <span className="ui-field-label">{t('adminSettings.redirectUri')}</span>
+          <div className="portal-copy-value">
+            <code className="mono" data-redirect-uri="">
+              {o.redirect_uri}
+            </code>
+            <CopyButton text={o.redirect_uri} label={t('common.copy')} />
+          </div>
+          <span className="ui-field-description">{t('adminSettings.redirectUriHint')}</span>
         </div>
-
-        <div className="field">
-          <label htmlFor="oidc-issuer" className="field-label">
-            {t('adminSettings.issuer')}
-          </label>
-          <input
-            id="oidc-issuer"
-            name="issuer"
-            className="input mono"
-            value={issuer}
-            onChange={(e) => setIssuer(e.target.value)}
-            placeholder="https://auth.example.com/application/o/cloud/"
-            required={enabled}
-          />
-          <span className="field-hint">{t('adminSettings.issuerHint')}</span>
-        </div>
-
-        <div className="form-grid-2">
-          <div className="field">
-            <label htmlFor="oidc-client-id" className="field-label">
-              {t('adminSettings.clientId')}
-            </label>
-            <input
+        <FormGrid>
+          <Field id="oidc-issuer" label={t('adminSettings.issuer')} hint={t('adminSettings.issuerHint')} span>
+            <TextInput
+              id="oidc-issuer"
+              name="issuer"
+              mono
+              value={issuer}
+              onChange={(e) => setIssuer(e.target.value)}
+              placeholder="https://auth.example.com/application/o/cloud/"
+              required={enabled}
+            />
+          </Field>
+          <Field id="oidc-client-id" label={t('adminSettings.clientId')}>
+            <TextInput
               id="oidc-client-id"
               name="client_id"
-              className="input mono"
+              mono
               value={clientId}
               onChange={(e) => setClientId(e.target.value)}
               required={enabled}
             />
-          </div>
-
-          <div className="field">
-            <div className="field-label">
-              <label htmlFor="oidc-client-secret">{t('adminSettings.clientSecret')}</label>
-              {settings.oidc.client_secret_set && (
+          </Field>
+          <Field
+            id="oidc-client-secret"
+            label={t('adminSettings.clientSecret')}
+            hint={
+              clearSecret
+                ? t('adminSettings.clearSecretPending')
+                : o.client_secret_set
+                  ? t('adminSettings.clientSecretSet')
+                  : t('adminSettings.clientSecretNotSet')
+            }
+            aside={
+              o.client_secret_set && (
                 <button
                   type="button"
-                  className="btn btn-ghost btn-sm"
+                  className="link portal-field-aside"
                   onClick={() => {
                     setClearSecret((prev) => !prev);
                     setClientSecret('');
@@ -252,8 +241,9 @@ function OidcSettingsSection({ settings, onSaved }: { settings: AdminSettings; o
                 >
                   {clearSecret ? t('adminSettings.undoClearSecret') : t('adminSettings.clearSecret')}
                 </button>
-              )}
-            </div>
+              )
+            }
+          >
             <PasswordInput
               id="oidc-client-secret"
               name="client_secret"
@@ -262,94 +252,74 @@ function OidcSettingsSection({ settings, onSaved }: { settings: AdminSettings; o
               onChange={(e) => setClientSecret(e.target.value)}
               autoComplete="off"
             />
-            <span className="field-hint">
-              {clearSecret
-                ? t('adminSettings.clearSecretPending')
-                : settings.oidc.client_secret_set
-                  ? t('adminSettings.clientSecretSet')
-                  : t('adminSettings.clientSecretNotSet')}
-            </span>
-          </div>
-
-          <div className="field">
-            <label htmlFor="oidc-scopes" className="field-label">
-              {t('adminSettings.scopes')}
-            </label>
-            <input
+          </Field>
+          <Field id="oidc-scopes" label={t('adminSettings.scopes')}>
+            <TextInput
               id="oidc-scopes"
               name="scopes"
-              className="input mono"
+              mono
               value={scopes}
               onChange={(e) => setScopes(e.target.value)}
               placeholder="openid profile email"
             />
-          </div>
-
-          <div className="field">
-            <label htmlFor="oidc-button-label" className="field-label">
-              {t('adminSettings.buttonLabel')}
-            </label>
-            <input
+          </Field>
+          <Field id="oidc-button-label" label={t('adminSettings.buttonLabel')}>
+            <TextInput
               id="oidc-button-label"
               name="button_label"
-              className="input"
               value={buttonLabel}
               onChange={(e) => setButtonLabel(e.target.value)}
               placeholder="SSO"
             />
-          </div>
-        </div>
-
-        <div className="field">
-          <label htmlFor="oidc-admin-group" className="field-label">
-            <span>
-              {t('adminSettings.adminGroup')} <span className="muted small">{t('common.optional')}</span>
-            </span>
-          </label>
-          <input
-            id="oidc-admin-group"
-            name="admin_group"
-            className="input"
-            value={adminGroup}
-            onChange={(e) => setAdminGroup(e.target.value)}
-            placeholder="cloud-admins"
-          />
-          <span className="field-hint">{t('adminSettings.adminGroupHint')}</span>
-        </div>
-
-        <Switch
+          </Field>
+          <Field id="oidc-admin-group" label={t('adminSettings.adminGroup')} optional hint={t('adminSettings.adminGroupHint')} span>
+            <TextInput
+              id="oidc-admin-group"
+              name="admin_group"
+              value={adminGroup}
+              onChange={(e) => setAdminGroup(e.target.value)}
+              placeholder="cloud-admins"
+            />
+          </Field>
+        </FormGrid>
+        <SwitchRow
           id="oidc-auto-register"
           label={t('adminSettings.autoRegister')}
           hint={t('adminSettings.autoRegisterHint')}
           checked={autoRegister}
           onChange={setAutoRegister}
         />
-
-        <Switch
+        <SwitchRow
           id="oidc-allow-email-link"
           label={t('adminSettings.allowEmailLink')}
           hint={t('adminSettings.allowEmailLinkHint')}
           checked={allowEmailLink}
           onChange={setAllowEmailLink}
         />
-
-        {testResult && <Banner variant={testResult.ok ? 'success' : 'error'} title={testResult.title} description={testResult.detail} />}
-
-        <div className="form-actions">
-          <button type="submit" className="btn btn-primary" disabled={busy}>
-            {busy && <span className="spinner spinner-sm" />}
-            <span>{t('common.save')}</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={testing || !issuer.trim()}
-            onClick={() => void handleTestDiscovery()}
+        {test &&
+          (test.ok ? (
+            <div className="callout portal-callout" role="status" data-discovery="ok">
+              <CircleCheck aria-hidden />
+              <div>
+                <div>{test.title}</div>
+                {test.detail && <div className="portal-note mono">{test.detail}</div>}
+              </div>
+            </div>
+          ) : (
+            <ErrorState>{test.title}</ErrorState>
+          ))}
+        <FormActions>
+          <ActionButton
+            busy={testing}
+            disabledReason={issuer.trim() ? undefined : { text: t('adminSettings.issuerEmpty') }}
+            onPress={() => void testDiscovery()}
           >
-            {testing && <span className="spinner spinner-sm" />}
-            <span>{t('adminSettings.testDiscovery')}</span>
-          </button>
-        </div>
+            {t('adminSettings.testDiscovery')}
+          </ActionButton>
+          <ActionButton submit primary busy={busy}>
+            {t('common.save')}
+          </ActionButton>
+        </FormActions>
       </form>
     </Section>
   );

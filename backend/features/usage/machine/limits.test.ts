@@ -3,19 +3,16 @@
 // headers, expired tokens never sent, refusals, Retry-After, redirects not
 // followed, the proxy of the environment, no token in a reply, skipped
 // accounts unasked.
-import { afterAll, afterEach, describe, expect, setDefaultTimeout, test } from 'bun:test';
+import { afterAll, afterEach, describe, expect, test } from 'bun:test';
 import { appendFileSync, rmSync, statSync, utimesSync } from 'node:fs';
 import * as net from 'node:net';
 import { join } from 'node:path';
+import { extended } from '#shared/testdata/extended.ts';
 import { FakeAPI, TEST_NOW, jwt, removeHomes, script, tempHome, testEnv, testNowSec, write } from '../testdata/machine.ts';
 import { hashId, type Account, type UsageEnv } from './env.ts';
 import { localPost, retryAfter } from './http.ts';
 import { isDeepSeekURL, limits, parseGrokBilling, setDeepseekKey, BadKey } from './limits.ts';
 import { parseKimiUsage } from './kimi.ts';
-
-// Fake programs may start slowly on a loaded machine (a new script is
-// assessed on its first run on macOS).
-setDefaultTimeout(60_000);
 
 const apis: FakeAPI[] = [];
 const fakeAPI = () => {
@@ -97,26 +94,55 @@ describe('Claude', () => {
     api.json('/api/oauth/usage', claudeUsageJSON);
     api.json('/api/oauth/profile', '{"account":{"uuid":"acc-k","email":"k@example.com"}}');
     const home = tempHome();
-    const asked = join(home, 'asked');
-    const security = script(
-      join(home, 'fake/security'),
-      `echo "$@" >> ${asked}\n[ "$*" = "find-generic-password -s Claude Code-credentials -w" ] || exit 44\necho '{"claudeAiOauth":{"accessToken":"kc","expiresAt":${TEST_NOW + 3600_000},"subscriptionType":"pro"}}'`,
-    );
-    const e = testEnv(home, { api, platform: 'darwin' });
-    e.programs.security = security;
+    const calls: string[][] = [];
+    let reply: { out: string; ok: boolean } = {
+      ok: true,
+      out: `{"claudeAiOauth":{"accessToken":"kc","expiresAt":${TEST_NOW + 3600_000},"subscriptionType":"pro"}}\n`,
+    };
+    const e = testEnv(home, {
+      api,
+      platform: 'darwin',
+      run: async (file, args) => {
+        expect(file).toBe(e.programs.security);
+        calls.push(args);
+        expect(args).toEqual(['find-generic-password', '-s', 'Claude Code-credentials', '-w']);
+        return reply;
+      },
+    });
     expect(one(await read(e, ['claude']))).toMatchObject({ status: 'missing' });
-    expect(() => statSync(asked)).toThrow();
+    expect(calls).toEqual([]);
     const a = one(await read(e, ['claude'], { claudeKeychain: true }));
     expect(a).toMatchObject({ status: 'ok', id: 'acc-k', email: 'k@example.com', plan: 'Pro' });
     expect(api.header('/api/oauth/usage', 'Authorization')).toBe('Bearer kc');
     // No one to allow the access (ssh): as if none.
-    e.programs.security = script(join(home, 'fake/refusing'), 'echo "user interaction is not allowed" >&2; exit 36');
+    reply = { ok: false, out: '' };
     expect(one(await read(e, ['claude'], { claudeKeychain: true }))).toMatchObject({ status: 'missing', code: 'keychain' });
     // Not on Linux.
-    expect(
-      one(await read({ ...e, platform: 'linux', programs: { ...e.programs, security } }, ['claude'], { claudeKeychain: true })).status,
-    ).toBe('missing');
+    const beforeLinux = calls.length;
+    expect(one(await read({ ...e, platform: 'linux' }, ['claude'], { claudeKeychain: true })).status).toBe('missing');
+    expect(calls.length).toBe(beforeLinux);
   });
+
+  extended(
+    'the macOS keychain runs real security(1) subprocess',
+    async () => {
+      if (process.platform === 'win32') return;
+      const api = fakeAPI();
+      api.json('/api/oauth/usage', claudeUsageJSON);
+      api.json('/api/oauth/profile', '{"account":{"uuid":"acc-k","email":"k@example.com"}}');
+      const home = tempHome();
+      const security = script(
+        join(home, 'fake/security'),
+        `[ "$*" = "find-generic-password -s Claude Code-credentials -w" ] || exit 44\necho '{"claudeAiOauth":{"accessToken":"kc","expiresAt":${TEST_NOW + 3600_000},"subscriptionType":"pro"}}'`,
+      );
+      const e = testEnv(home, { api, platform: 'darwin' });
+      e.programs.security = security;
+      const a = one(await read(e, ['claude'], { claudeKeychain: true }));
+      expect(a).toMatchObject({ status: 'ok', id: 'acc-k', email: 'k@example.com', plan: 'Pro' });
+      expect(api.header('/api/oauth/usage', 'Authorization')).toBe('Bearer kc');
+    },
+    30_000,
+  );
 });
 
 const codexUsageJSON = `{
@@ -472,8 +498,13 @@ describe('requests', () => {
 
   test('OpenCode has no account; a provider not asked for is not read', async () => {
     const home = tempHome();
-    expect(await read(testEnv(home), ['opencode'])).toEqual([]);
-    const all = await limits(testEnv(home), {});
+    const noRun: UsageEnv['run'] = async (file) => {
+      const err = new Error(`ENOENT: ${file}`) as NodeJS.ErrnoException;
+      err.code = 'ENOENT';
+      throw err;
+    };
+    expect(await read(testEnv(home, { run: noRun }), ['opencode'])).toEqual([]);
+    const all = await limits(testEnv(home, { run: noRun }), {});
     // The kinds' order (shared/agents/kinds.ts), then the providers that are no agent's.
     expect(all.map((a) => a.provider)).toEqual(['claude', 'codex', 'antigravity', 'kimi', 'grok', 'deepseek']);
     expect(all.every((a) => a.status === 'missing')).toBe(true);

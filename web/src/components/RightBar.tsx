@@ -4,109 +4,301 @@
 // over the panes, as the left sidebar does, and a press beside it or
 // Escape hides it. Large content (diffs, editors, graphs) opens as panes,
 // and a panel itself can be a pane (panelPanes.ts): its rail button or its
-// title dragged onto the panes, or Open in Pane.
-import { memo, useEffect, useState } from 'react';
-import { ArrowDown, ArrowUp, Check, SquareArrowOutUpLeft, X } from 'lucide-react';
-import { moveRailId, orderRailItems, PANEL_WIDTH, useStore } from '../state/store';
-import { usePanels } from '../plugins/registry';
-import { keyContext, keyHint } from '../keymap';
+// title dragged onto the panes, or Open in Pane. Every panel has the one
+// width of the right sidebar, so switching panels never moves the panes.
+//
+// A panel is placed at the right (the default) or at the bottom, in the
+// dock under the panes (Dock.tsx); plugins do not choose. The rail is one
+// column: the buttons of the panels at the right from its top edge, then,
+// while any is at the bottom, a divider and theirs at its bottom edge, as
+// JetBrains' tool window bars have two groups. A button shows its panel
+// where it is placed; its menu, a drag across the divider or the dock's
+// Move to Right moves a panel. The rail is one Tab stop (the arrows move
+// between its buttons), and the wheel steps through the group under the
+// pointer.
+import { memo, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
+import { ArrowDown, ArrowUp, Check, PanelBottom, PanelRight } from 'lucide-react';
+import { moveRailId, orderRailItems, PANEL_WIDTH, panelPlace, useStore, type PanelPlace, type UIState } from '../state/store';
+import { panelPlugin, usePanels } from '../plugins/registry';
+import { keyContext } from '../keymap';
 import { t } from '../i18n';
 import type { PanelDef } from '../plugins/api';
 import { openMenu, type MenuEntry } from '../contextMenu';
 import { PluginBoundary } from './PluginBoundary';
 import { openPanelInPane, startPanelDrag } from '../panelPanes';
+import { panelActionItems } from '../plugins/panelHeader';
 import { useSwipe } from '../swipe';
 import { DragClass } from '../drag';
 import { PanelActionsSlot } from '../ui/PanelActions';
+import {
+  createPanelHeaderStore,
+  PanelHeader,
+  PanelHeaderSlot,
+  usePanelHeaderConfig,
+  type PanelHeaderStore,
+  type PanelPlaceButton,
+} from '../ui/PanelHeader';
+import { Tooltip } from '../ui/Tooltip';
+import { useWheelStep } from '../ui/useWheelStep';
+import { useRegion } from '../ui/useRegion';
 
 /** A press that may become a drag of a panel along the rail or onto the panes. */
-function dragPanel(ev: React.PointerEvent, panel: PanelDef, fromRail = false) {
+export function dragPanel(ev: React.PointerEvent, panel: PanelDef, fromRail = false) {
   if (ev.button !== 0) return;
   if (!fromRail && useStore.getState().viewOnly) return;
   startPanelDrag(ev, panel, { fromRail });
 }
 
-/** Shows a panel, or hides the right sidebar when it is the one shown. */
+/** Shows a panel where it is placed, or hides the right sidebar or the dock
+ * when it is the one they show. */
 export function togglePanel(id: string) {
   const s = useStore.getState();
-  s.setPanel(s.panel === id ? undefined : id);
+  if (panelPlace(id, s.panelPlaces) === 'bottom') s.setDock(s.dock === id ? undefined : id);
+  else s.setPanel(s.panel === id ? undefined : id);
+}
+
+/** Whether the window is narrow: panels then lie over the panes. */
+export const narrowWindow = () => typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 760px)').matches;
+
+/** The rail's two groups, each in the rail's order: the panels at the right
+ * and those at the bottom, the ones hidden from the rail left out. */
+export function railGroups(
+  panels: readonly PanelDef[],
+  s: Pick<UIState, 'railOrder' | 'hiddenRailPanels' | 'panelPlaces'>,
+): Record<PanelPlace, PanelDef[]> {
+  const hidden = new Set(s.hiddenRailPanels);
+  const visible = orderRailItems(panels, s.railOrder).filter((p) => !hidden.has(p.id));
+  return {
+    right: visible.filter((p) => panelPlace(p.id, s.panelPlaces) === 'right'),
+    bottom: visible.filter((p) => panelPlace(p.id, s.panelPlaces) === 'bottom'),
+  };
+}
+
+/** The menu of the rail (a button's, with targetPanelId, and the empty
+ * rail's): the target's Hide, Move Up and Down within its group and Move to
+ * Bottom or Right, then every panel with a check while it is on the rail,
+ * Show All and Reset Order. The dock's tabs have their buttons' menu. */
+export function railMenu(panels: readonly PanelDef[], targetPanelId?: string): MenuEntry[] {
+  const s = useStore.getState();
+  const curOrdered = orderRailItems(panels, s.railOrder);
+  const curHidden = new Set(s.hiddenRailPanels);
+  const curVisible = curOrdered.filter((p) => !curHidden.has(p.id));
+  const fullIds = curOrdered.map((p) => p.id);
+  const entries: MenuEntry[] = [];
+  if (targetPanelId) {
+    const target = curOrdered.find((p) => p.id === targetPanelId);
+    const place = panelPlace(targetPanelId, s.panelPlaces);
+    // Up and down within its group.
+    const groupIds = curVisible.filter((p) => panelPlace(p.id, s.panelPlaces) === place).map((p) => p.id);
+    const visIdx = groupIds.indexOf(targetPanelId);
+    if (target && visIdx >= 0) {
+      entries.push({
+        label: t('plugins.railHide', { name: t(target.title) }),
+        run: () => s.setRailPanelVisible(target.id, false),
+      });
+      if (visIdx > 0) {
+        entries.push({
+          label: t('plugins.railMoveUp'),
+          icon: <ArrowUp />,
+          run: () => s.setRailOrder(moveRailId(fullIds, groupIds, target.id, visIdx - 1)),
+        });
+      }
+      if (visIdx < groupIds.length - 1) {
+        entries.push({
+          label: t('plugins.railMoveDown'),
+          icon: <ArrowDown />,
+          run: () => s.setRailOrder(moveRailId(fullIds, groupIds, target.id, visIdx + 2)),
+        });
+      }
+      entries.push(
+        place === 'right'
+          ? { label: t('plugins.railMoveToBottom'), icon: <PanelBottom />, run: () => s.setPanelPlace(target.id, 'bottom') }
+          : { label: t('plugins.railMoveToRight'), icon: <PanelRight />, run: () => s.setPanelPlace(target.id, 'right') },
+      );
+      entries.push('sep');
+    }
+  }
+  for (const p of curOrdered) {
+    const isVisible = !curHidden.has(p.id);
+    entries.push({
+      label: t(p.title),
+      icon: isVisible ? <Check /> : <span className="status-menu-blank" aria-hidden />,
+      run: () => s.toggleRailPanel(p.id),
+    });
+  }
+  const anyHidden = curOrdered.some((p) => curHidden.has(p.id));
+  const customOrder = curOrdered.some((p, i) => p.id !== panels[i]?.id);
+  if (anyHidden || customOrder) {
+    entries.push('sep');
+    if (anyHidden) {
+      entries.push({
+        label: t('plugins.railShowAll'),
+        run: () => s.showAllRailPanels(),
+      });
+    }
+    if (customOrder) {
+      entries.push({
+        label: t('plugins.railResetOrder'),
+        run: () => s.resetRailOrder(),
+      });
+    }
+  }
+  return entries;
+}
+
+/** Opens the rail's menu (railMenu) at the pointer. */
+export function openRailMenu(
+  ev: { clientX: number; clientY: number; preventDefault(): void; stopPropagation(): void },
+  panels: readonly PanelDef[],
+  targetPanelId?: string,
+) {
+  openMenu(ev, railMenu(panels, targetPanelId));
+}
+
+/** What a panel's header and body share wherever the panel is drawn (the
+ * right sidebar, the dock): where its body says what it owns of the header
+ * (usePanelHeader) and where its PanelActions draw. */
+export interface PanelFrame {
+  store: PanelHeaderStore;
+  slot: HTMLElement | null;
+  setSlot(el: HTMLElement | null): void;
+}
+
+export function usePanelFrame(): PanelFrame {
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  const [store] = useState(createPanelHeaderStore);
+  return { store, slot, setSlot };
+}
+
+/** A panel's body, in its plugin's error boundary, under its header; with
+ * tab, the tab panel of the header's tab that shows it (the dock's). */
+export function PanelBody({
+  panel,
+  frame,
+  className,
+  tab,
+}: {
+  panel: PanelDef;
+  frame: PanelFrame;
+  className: string;
+  tab?: { id: string; labelledBy: string };
+}) {
+  const Body = panel.component;
+  return (
+    <div className={className} id={tab?.id} role={tab ? 'tabpanel' : undefined} aria-labelledby={tab?.labelledBy}>
+      <PanelHeaderSlot.Provider value={frame.store}>
+        <PanelActionsSlot.Provider value={frame.slot}>
+          <PluginBoundary plugin={t(panel.title)} pluginId={panelPlugin(panel)?.id} resetKey={panel.id}>
+            <Body />
+          </PluginBoundary>
+        </PanelActionsSlot.Provider>
+      </PanelHeaderSlot.Provider>
+    </div>
+  );
+}
+
+/** A panel's header (the kit's PanelHeader): its title, dragged onto the
+ * panes to open it as one; the actions it declares (PanelDef.actions), what
+ * its body draws with PanelActions and says with usePanelHeader; the
+ * buttons of where it is drawn, Open in Pane and Hide. A heading (the
+ * dock's tabs of the panels at the bottom) takes the title's place in the
+ * first row, and the title is then no handle: each tab drags its panel. */
+export function PanelHead({
+  panel,
+  frame,
+  className,
+  onHide,
+  hideCommand,
+  place,
+  heading,
+}: {
+  panel: PanelDef;
+  frame: PanelFrame;
+  className: string;
+  onHide(): void;
+  hideCommand?: string;
+  place?: readonly PanelPlaceButton[];
+  heading?: ReactNode;
+}) {
+  const viewOnly = useStore((s) => s.viewOnly);
+  const own = usePanelHeaderConfig(frame.store);
+  const title = t(panel.title);
+  const pluginId = panelPlugin(panel)?.id;
+  return (
+    <PanelHeader
+      {...own}
+      className={className}
+      title={title}
+      heading={heading}
+      titleDrag={heading ? undefined : { hint: t('plugins.dragPanel'), onPointerDown: (e) => dragPanel(e, panel) }}
+      actions={panelActionItems({ title, actions: panel.actions, pluginId, resetKey: panel.id, slot: frame.setSlot, own: own.actions })}
+      place={place}
+      onOpenInPane={viewOnly ? undefined : () => void openPanelInPane(panel)}
+      onHide={onHide}
+      hideCommand={hideCommand}
+    />
+  );
 }
 
 export const RightBar = memo(function RightBar() {
   const panels = usePanels();
   const id = useStore((s) => s.panel);
+  const dock = useStore((s) => s.dock);
   const railOrder = useStore((s) => s.railOrder);
-  const hiddenList = useStore((s) => s.hiddenRailPanels);
+  const hiddenRailPanels = useStore((s) => s.hiddenRailPanels);
+  const panelPlaces = useStore((s) => s.panelPlaces);
   // The tool a swipe under way picked (swipe.ts).
   const picked = useSwipe((s) => (s.target === 'panel' && s.open ? s.ids[s.index] : undefined));
-  const ordered = orderRailItems(panels, railOrder);
-  const hidden = new Set(hiddenList);
-  const visible = ordered.filter((p) => !hidden.has(p.id));
+  const { right, bottom } = railGroups(panels, { railOrder, hiddenRailPanels, panelPlaces });
+  const visible = [...right, ...bottom];
   const shown = panels.find((p) => p.id === id);
+  const nav = useRef<HTMLElement>(null);
+  const region = useRegion(nav, { label: t('plugins.rail'), role: 'navigation', enabled: panels.length > 0 });
+  // The wheel over a group steps through its panels, as a click on each would.
+  const show = (v: string) => useStore.getState().setPanel(v);
+  const rightWheel = useWheelStep<string, HTMLDivElement>({ options: right.map((p) => ({ value: p.id })), value: id, onChange: show });
+  const bottomWheel = useWheelStep<string, HTMLDivElement>({ options: bottom.map((p) => ({ value: p.id })), value: dock, onChange: show });
+  // The button the rail's one Tab stop is on: the one the keyboard was on
+  // last, else the panel shown's, else the first.
+  const [focused, setFocused] = useState<string>();
+  const stop = [focused, id, dock].find((x) => x && visible.some((p) => p.id === x)) ?? visible[0]?.id;
   if (!panels.length) return null;
 
-  const openRailMenu = (
-    ev: { clientX: number; clientY: number; preventDefault(): void; stopPropagation(): void },
-    targetPanelId?: string,
-  ) => {
-    const s = useStore.getState();
-    const curOrdered = orderRailItems(panels, s.railOrder);
-    const curHidden = new Set(s.hiddenRailPanels);
-    const curVisible = curOrdered.filter((p) => !curHidden.has(p.id));
-    const fullIds = curOrdered.map((p) => p.id);
-    const visibleIds = curVisible.map((p) => p.id);
-    const entries: MenuEntry[] = [];
-    if (targetPanelId) {
-      const target = curOrdered.find((p) => p.id === targetPanelId);
-      const visIdx = visibleIds.indexOf(targetPanelId);
-      if (target && visIdx >= 0) {
-        entries.push({
-          label: t('plugins.railHide', { name: t(target.title) }),
-          run: () => s.setRailPanelVisible(target.id, false),
-        });
-        if (visIdx > 0) {
-          entries.push({
-            label: t('plugins.railMoveUp'),
-            icon: <ArrowUp />,
-            run: () => s.setRailOrder(moveRailId(fullIds, visibleIds, target.id, visIdx - 1)),
-          });
-        }
-        if (visIdx < visibleIds.length - 1) {
-          entries.push({
-            label: t('plugins.railMoveDown'),
-            icon: <ArrowDown />,
-            run: () => s.setRailOrder(moveRailId(fullIds, visibleIds, target.id, visIdx + 2)),
-          });
-        }
-        entries.push('sep');
-      }
-    }
-    for (const p of curOrdered) {
-      const isVisible = !curHidden.has(p.id);
-      entries.push({
-        label: t(p.title),
-        icon: isVisible ? <Check /> : <span className="status-menu-blank" aria-hidden />,
-        run: () => s.toggleRailPanel(p.id),
-      });
-    }
-    const anyHidden = curOrdered.some((p) => curHidden.has(p.id));
-    const customOrder = curOrdered.some((p, i) => p.id !== panels[i]?.id);
-    if (anyHidden || customOrder) {
-      entries.push('sep');
-      if (anyHidden) {
-        entries.push({
-          label: t('plugins.railShowAll'),
-          run: () => s.showAllRailPanels(),
-        });
-      }
-      if (customOrder) {
-        entries.push({
-          label: t('plugins.railResetOrder'),
-          run: () => s.resetRailOrder(),
-        });
-      }
-    }
-    openMenu(ev, entries);
+  /** The arrows, Home and End move between the rail's buttons. */
+  const onKeyDown = (e: ReactKeyboardEvent<HTMLElement>) => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const buttons = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('.rail-button')];
+    const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (at < 0) return;
+    const n = buttons.length;
+    const next =
+      e.key === 'ArrowDown' ? (at + 1) % n : e.key === 'ArrowUp' ? (at - 1 + n) % n : e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : -1;
+    if (next < 0) return;
+    e.preventDefault();
+    buttons[next].focus();
+  };
+
+  const button = (p: PanelDef, place: PanelPlace) => {
+    const Icon = p.icon;
+    const label = t(p.title);
+    const on = place === 'bottom' ? p.id === dock : p.id === id;
+    return (
+      <Tooltip key={p.id} content={label} command={p.command} placement="left">
+        <button
+          type="button"
+          className={`rail-button ${on ? 'active' : ''} ${p.id === picked ? 'swipe-pick' : ''}`}
+          aria-label={label}
+          aria-pressed={on}
+          data-panel={p.id}
+          tabIndex={p.id === stop ? 0 : -1}
+          onFocus={() => setFocused(p.id)}
+          onPointerDown={(e) => dragPanel(e, p, true)}
+          onClick={() => togglePanel(p.id)}
+        >
+          <Icon />
+        </button>
+      </Tooltip>
+    );
   };
 
   return (
@@ -114,107 +306,59 @@ export const RightBar = memo(function RightBar() {
       {shown && <Panel panel={shown} />}
       {shown && <div className="panel-backdrop" data-float="" onClick={() => useStore.getState().setPanel(undefined)} />}
       <nav
+        ref={nav}
         className="panel-rail"
         aria-label={t('plugins.rail')}
+        {...region}
+        onKeyDown={onKeyDown}
         onContextMenu={(e) => {
           const hit = (e.target as HTMLElement).closest<HTMLElement>('[data-panel]')?.dataset.panel;
-          openRailMenu(e, hit);
+          openRailMenu(e, panels, hit);
         }}
       >
-        {visible.map((p) => {
-          const Icon = p.icon;
-          const key = p.command ? keyHint(p.command) : '';
-          const label = t(p.title);
-          return (
-            <button
-              key={p.id}
-              className={`rail-button ${p.id === id ? 'active' : ''} ${p.id === picked ? 'swipe-pick' : ''}`}
-              title={key ? `${label} (${key})` : label}
-              aria-label={label}
-              aria-pressed={p.id === id}
-              data-panel={p.id}
-              onPointerDown={(e) => dragPanel(e, p, true)}
-              onClick={() => togglePanel(p.id)}
-            >
-              <Icon />
-            </button>
-          );
-        })}
+        <div className="rail-group" data-place="right" ref={rightWheel}>
+          {right.map((p) => button(p, 'right'))}
+        </div>
+        {bottom.length > 0 && (
+          <>
+            <div className="rail-divider" role="separator" aria-orientation="horizontal" />
+            <div className="rail-group" data-place="bottom" role="group" aria-label={t('plugins.railBottom')} ref={bottomWheel}>
+              {bottom.map((p) => button(p, 'bottom'))}
+            </div>
+          </>
+        )}
       </nav>
     </>
   );
 });
 
 const Panel = memo(function Panel({ panel }: { panel: PanelDef }) {
-  const Body = panel.component;
-  const Actions = panel.actions;
-  const viewOnly = useStore((s) => s.viewOnly);
-  // Where the body's own actions go (PanelActions): the header's slot.
-  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  const frame = usePanelFrame();
+  const ref = useRef<HTMLElement>(null);
+  const region = useRegion(ref, { label: t(panel.title), role: 'complementary' });
   useEffect(() => {
     // Escape hides the panel while it lies over the panes, unless an overlay or dialog is open.
     const onKey = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented || ev.key !== 'Escape' || keyContext() === 'dialog') return;
       if (document.querySelector('.context-menu, .picker')) return;
-      if (window.matchMedia('(max-width: 760px)').matches) useStore.getState().setPanel(undefined);
+      if (narrowWindow()) useStore.getState().setPanel(undefined);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
   return (
-    <aside className="panel" data-panel={panel.id} aria-label={t(panel.title)}>
+    <aside ref={ref} className="panel" data-panel={panel.id} aria-label={t(panel.title)} {...region}>
       <PanelResizer />
-      <div className="panel-head">
-        {/* The title and the panel's actions: one line while they fit, the
-            actions below the title when they do not. */}
-        <div className="panel-head-main">
-          <span className="panel-title ellipsis" title={t('plugins.dragPanel')} onPointerDown={(e) => dragPanel(e, panel)}>
-            {t(panel.title)}
-          </span>
-          <span className="panel-actions">
-            {Actions && (
-              <PluginBoundary plugin={t(panel.title)} compact resetKey={panel.id}>
-                <Actions />
-              </PluginBoundary>
-            )}
-            <span className="panel-actions-slot" ref={setSlot} />
-          </span>
-        </div>
-        <span className="panel-head-end">
-          {!viewOnly && (
-            <button
-              className="icon"
-              title={t('plugins.openInPane')}
-              aria-label={t('plugins.openInPane')}
-              onClick={() => void openPanelInPane(panel)}
-            >
-              <SquareArrowOutUpLeft />
-            </button>
-          )}
-          <button
-            className="icon"
-            title={t('plugins.hidePanel')}
-            aria-label={t('plugins.hidePanel')}
-            onClick={() => useStore.getState().setPanel(undefined)}
-          >
-            <X />
-          </button>
-        </span>
-      </div>
-      <div className="panel-body">
-        <PanelActionsSlot.Provider value={slot}>
-          <PluginBoundary plugin={t(panel.title)} resetKey={panel.id}>
-            <Body />
-          </PluginBoundary>
-        </PanelActionsSlot.Provider>
-      </div>
+      <PanelHead panel={panel} frame={frame} className="panel-head" onHide={() => useStore.getState().setPanel(undefined)} />
+      <PanelBody panel={panel} frame={frame} className="panel-body" />
     </aside>
   );
 });
 
 /** The panel's left edge: dragging updates --panel-w / --panel-px directly
- * with zero React renders, committing width (or hiding when dragged far right)
- * on pointerup; a double click gives the default width back. */
+ * with zero React renders, committing the width every panel shares (or
+ * hiding when dragged far right) on pointerup; a double click gives the
+ * default width back. */
 const PanelResizer = memo(function PanelResizer() {
   const onPointerDown = (ev: React.PointerEvent<HTMLDivElement>) => {
     if (ev.button !== 0) return;
@@ -264,13 +408,15 @@ const PanelResizer = memo(function PanelResizer() {
     window.addEventListener('pointercancel', cancel);
   };
   return (
-    <div
-      className="panel-resizer"
-      role="separator"
-      aria-orientation="vertical"
-      title={t('sidebar.resize')}
-      onPointerDown={onPointerDown}
-      onDoubleClick={() => useStore.getState().setPanelWidth(PANEL_WIDTH.def)}
-    />
+    <Tooltip content={t('sidebar.resize')} placement="left">
+      <div
+        className="panel-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={t('sidebar.resize')}
+        onPointerDown={onPointerDown}
+        onDoubleClick={() => useStore.getState().setPanelWidth(PANEL_WIDTH.def)}
+      />
+    </Tooltip>
   );
 });

@@ -68,7 +68,7 @@ import {
   MAX_SESSION_TITLE,
   type Obj,
 } from './mapping.ts';
-import { ClosedError, Conn } from './rpc.ts';
+import { AbortedError, ClosedError, Conn } from './rpc.ts';
 import { CODEX_TIMING, CodexSession, callError, initialize, listModels, refuse, startError, type CodexTiming } from './session.ts';
 import { LiveSessions } from '../runtime.ts';
 
@@ -270,15 +270,18 @@ export function codexAdapter(o: CodexAdapterOptions = {}): Adapter {
     },
 
     /** Forks an existing thread natively via thread/fork (always read-only
-     * and asking the user, never writing ~/.codex/config.toml). */
+     * and asking the user, never writing ~/.codex/config.toml). Runs in a
+     * short-lived probe process rather than a live session's app-server so
+     * the forked thread's writer lock is released when the probe exits. */
     async fork(p: ForkParams, signal: AbortSignal): Promise<ForkResult> {
       if (!p.sessionId) throw new ChatProtoError({ code: Code.BadRequest, message: 'codex: no session to fork' });
+      if (signal.aborted) throw new ChatProtoError(callError(new AbortedError(signal.reason)));
       const params = forkParams(p.sessionId, p.cwd, { beforeTurnId: p.beforeTurnId, lastTurnId: p.lastTurnId });
-      let c = await client(p, signal, p.client);
+      const c = await probe(p, signal, p.client);
       try {
         let res: ClientRequests['thread/fork']['result'];
         try {
-          ({ v: res, c } = await ask(p, signal, c, (conn) => conn.call('thread/fork', params, signal), p.client));
+          res = await c.conn.call('thread/fork', params, signal);
         } catch (e) {
           throw e instanceof ChatProtoError ? e : new ChatProtoError(callError(e));
         }

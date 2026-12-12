@@ -17,20 +17,22 @@
 // JSON object, of a type this version does not know or for a subscription
 // or command the page does not have is passed over.
 
+import { CLOSED, readError, type AttachedWindow, type SubHandler, type Subscription } from '../../conversation/chatProtocol';
+import { CommandError } from '../../conversation/chatSourceCore';
 import {
   isChatId,
   MAX_CLIENT_MESSAGE,
   MAX_SUBS,
   MAX_SUBS_PER_MACHINE,
   WS_PATH,
-  type ChatError,
   type ClientMessage,
   type Command,
   type Event,
 } from './protocol';
-import { ApiError } from '../../lib/api';
 import { RETRY_RESET_MS, retryDelay } from '../../lib/retry';
 import { openChannel } from '../../lib/transport';
+
+export { CLOSED, CommandError, readError, type AttachedWindow, type SubHandler, type Subscription };
 
 /** The part of WebSocket the connection uses, so tests can supply their own. */
 export interface Socket {
@@ -41,66 +43,9 @@ export interface Socket {
   close(): void;
 }
 
-/** Window metadata returned with an `attached` reply when windowed by tail/around. */
-export interface AttachedWindow {
-  replayFrom?: number;
-  replayTo?: number;
-  hasLater?: boolean;
-  /** The queued events of messages still waiting from before the window
-   * (the host's Response.queued), the oldest first. */
-  queued?: Event[];
-}
-
-/** What a subscription tells its owner, in the order the hub sent it. */
-export interface SubHandler {
-  /** The last stored seq the owner has: attaching again sends the stored
-   * events after it. */
-  from(): number;
-  /** Optional local-first window request when attaching cold (from() === 0). */
-  window?(): { tail?: number; around?: number } | undefined;
-  /** The hub attached the chat: the chat as the host states it, the
-   * lowest stored seq; again after the page's connection came back; optional
-   * window bounds when the host replayed a tail or around window. */
-  attached(chat: Record<string, unknown>, first: number | undefined, again: boolean, win?: AttachedWindow): void;
-  event(ev: Event): void;
-  /** The hub ended the subscription (the machine left, the chat is gone,
-   * the plugin was turned off, too many): it is over; the owner may
-   * attach again. */
-  detached(error: ChatError): void;
-  /** The page's connection dropped: the subscription waits for it to come
-   * back, when it attaches again by itself. */
-  offline?(): void;
-}
-
-/** A subscription: ends with detach (also before it attached). */
-export interface Subscription {
-  readonly id: string;
-  detach(): void;
-}
-
-/** The error of a command or a subscription, with its code (chatproto's,
- * the hub's, or the page's own: offline, timeout, too_many, too_large).
- * unsure: the command was sent and may have been carried out all the
- * same. */
-export class CommandError extends ApiError {
-  constructor(
-    code: string,
-    message = code,
-    readonly stderr?: string,
-    readonly unsure = false,
-  ) {
-    super(code, message);
-    this.name = 'CommandError';
-  }
-}
-
 /** The hub's codes of a command's answer that say the command was sent
  * on a subscription that ended before the host's answer came. */
 const UNSURE_ACKS: ReadonlySet<string> = new Set(['lost', 'offline', 'not_attached']);
-
-/** The page's own code of a subscription whose connection was closed for
- * good (close): nothing attaches it again. */
-export const CLOSED = 'closed';
 
 /** How long a command waits for its ack. */
 export const ACK_TIMEOUT_MS = 60_000;
@@ -111,15 +56,6 @@ export const RETRY_MIN_MS = 500;
 export const RETRY_MAX_MS = 8_000;
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
-
-/** An error of the hub, read from what it sent; undefined for none. */
-export function readError(v: unknown): ChatError | undefined {
-  if (!isObject(v)) return undefined;
-  const code = typeof v.code === 'string' && v.code ? v.code.slice(0, 64) : 'failed';
-  const out: ChatError = { code, message: typeof v.message === 'string' ? v.message.slice(0, 2000) : '' };
-  if (typeof v.stderr === 'string' && v.stderr) out.stderr = v.stderr.slice(-16_000);
-  return out;
-}
 
 const seqOf = (v: unknown): number | undefined => (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : undefined);
 

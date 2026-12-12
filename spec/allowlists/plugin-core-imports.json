@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "name": "plugin-core-imports",
+  "description": "Pre-existing core/mobile imports of plugin-internal modules (backend/scripts/plugin-boundaries.ts). Shrink-only: entries may only be removed.",
+  "owner": "backend/scripts/plugin-boundaries.ts",
+  "entries": []
+}

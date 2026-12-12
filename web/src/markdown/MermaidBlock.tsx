@@ -9,6 +9,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CodeXml, Workflow } from 'lucide-react';
 import { Code } from '../highlight/Code';
 import { t } from '../i18n';
+import { IconButton, IconButtonSize } from '../ui/IconButton';
 import { CodeFrame } from './CodeBlock';
 import { cachedDiagram, MERMAID_MAX_SOURCE, MERMAID_SETTLE_MS, renderDiagram, useDiagramTheme, type DiagramResult } from './mermaidRender';
 
@@ -68,18 +69,17 @@ export const MermaidBlock = memo(function MermaidBlock({ text, info, pending, qu
   const image = result?.ok ? result.image : undefined;
   const detail = result && !result.ok && !quiet ? result.detail : undefined;
   const diagram = image !== undefined && !showSource;
+  // Of the inline size, as the copy button beside it.
   const toggle = image && (
-    <button
-      type="button"
-      className="icon sm"
-      data-action="toggle-source"
-      title={diagram ? t('markdown.mermaid.showSource') : t('markdown.mermaid.showDiagram')}
-      aria-label={diagram ? t('markdown.mermaid.showSource') : t('markdown.mermaid.showDiagram')}
-      aria-pressed={!diagram}
-      onClick={() => setShowSource((s) => !s)}
-    >
-      {diagram ? <CodeXml /> : <Workflow />}
-    </button>
+    <IconButtonSize.Provider value="sm">
+      <IconButton
+        icon={diagram ? CodeXml : Workflow}
+        label={diagram ? t('markdown.mermaid.showSource') : t('markdown.mermaid.showDiagram')}
+        data-action="toggle-source"
+        pressed={!diagram}
+        onPress={() => setShowSource((s) => !s)}
+      />
+    </IconButtonSize.Provider>
   );
   return (
     <CodeFrame text={text} info={info} copyable={copyable} tools={toggle} kind="mermaid" srcLine={srcLine} srcLineEnd={srcLineEnd}>
@@ -98,7 +98,7 @@ export const MermaidBlock = memo(function MermaidBlock({ text, info, pending, qu
         <Code text={text} lang={SOURCE_LANG} />
       )}
       {(tooLarge || detail !== undefined) && (
-        <div className="md-mermaid-note" role="note" title={detail || undefined}>
+        <div className="md-mermaid-note" role="note" data-tip={detail || undefined}>
           <AlertTriangle aria-hidden="true" />
           <span>
             {tooLarge ? t('markdown.mermaid.tooLarge', { max: MERMAID_MAX_SOURCE.toLocaleString() }) : t('markdown.mermaid.error')}

@@ -21,14 +21,15 @@ import { useKeys } from '../keybindings';
 import { commandEnabled, keyHint, runCommand } from '../keymap';
 import '../commands';
 import { useDialog } from '../dialog';
-import { ContextMenu } from '../components/ContextMenu';
-import { definePlugins } from '../plugins/registry';
+import { ContextMenu } from '../ui/Menu';
 import { vscodePlugin } from '../plugins/vscode';
 import { vscodeOn } from './fakeSettings';
+import { expectConsole } from './consoleGuard';
+import { withPlugins } from './fixtures';
 
 // VS Code is a plugin, off by default: these tests have it on.
-definePlugins([vscodePlugin]);
-vscodeOn();
+withPlugins([vscodePlugin]);
+beforeEach(() => vscodeOn());
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -142,6 +143,55 @@ describe('drag start', () => {
     expect(top).toBe(held);
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     list.remove();
+    vi.useRealTimers();
+  });
+
+  it('scrolls the tab bar’s strip sideways while the pointer is held near either end', () => {
+    const rect = { left: 100, right: 500, top: 0, bottom: 30 };
+    expect(edgeScroll(rect, 300, 15, 'x')).toBe(0);
+    expect(edgeScroll(rect, 499, 15, 'x')).toBeGreaterThan(0);
+    expect(edgeScroll(rect, 101, 15, 'x')).toBeLessThan(0);
+    // Only over the strip's own height: a pane under it scrolls nothing.
+    expect(edgeScroll(rect, 499, 60, 'x')).toBe(0);
+    // Just past its end (over New Tab) is faster still.
+    expect(edgeScroll(rect, 520, 15, 'x')).toBeGreaterThan(edgeScroll(rect, 480, 15, 'x'));
+
+    vi.useFakeTimers();
+    const bar = document.createElement('div');
+    bar.className = 'tabbar';
+    const strip = document.createElement('div');
+    strip.className = 'tabs';
+    strip.getBoundingClientRect = () => ({ ...rect, x: 100, y: 0, width: 400, height: 30, toJSON() {} });
+    let left = 200;
+    Object.defineProperty(strip, 'scrollLeft', { get: () => left, set: (v: number) => (left = v) });
+    bar.append(strip);
+    document.body.append(bar);
+    const find = vi.fn(() => 1);
+    trackDrag(
+      { clientX: 300, clientY: 15, screenX: 300, screenY: 15, pointerId: 1 },
+      {
+        label: 'tab',
+        find,
+        marker: () => ({ box: { left: 0, top: 0, width: 1, height: 1 }, zone: 'slot' }),
+        drop: () => Promise.resolve(),
+      },
+    );
+    const move = (x: number) =>
+      window.dispatchEvent(Object.assign(new Event('pointermove'), { pointerId: 1, clientX: x, clientY: 15, screenX: x, screenY: 15 }));
+    move(495);
+    vi.advanceTimersByTime(160);
+    expect(left).toBeGreaterThan(250);
+    // The marker follows the tabs that scroll into view.
+    expect(find.mock.calls.length).toBeGreaterThan(5);
+    move(105);
+    vi.advanceTimersByTime(160);
+    expect(left).toBeLessThan(250);
+    const held = left;
+    move(300);
+    vi.advanceTimersByTime(160);
+    expect(left).toBe(held);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    bar.remove();
     vi.useRealTimers();
   });
 });
@@ -289,11 +339,13 @@ describe('menus', () => {
     expect(l.workspaces[0].tabs.map((t) => t.name)).toEqual(['b', 'd']);
     expect(l.workspaces[1].tabs.map((t) => t.focused)).toEqual(['p4', 'p1']);
     expect(l.workspaces[1].selected).toBe(1);
-    // A new workspace asks for its folder, the pane's to begin with.
+    // A new workspace's dialog asks for its folder, the pane's to begin with.
     const moving = actions.movePaneToNewWorkspace('m', 'p4');
     const req = useDialog.getState().current!;
-    expect(req).toMatchObject({ kind: 'workspace', cwd: '/tmp' });
-    if (req.kind === 'workspace') req.resolve({ cwd: '/tmp', label: 'three' });
+    expect(req).toMatchObject({ kind: 'workspace', m: 'm', cwd: '/tmp' });
+    if (req.kind !== 'workspace') throw new Error('no workspace dialog');
+    expect(req.pickMachine).toBeUndefined();
+    req.resolve({ cwd: '/tmp', label: 'three' });
     await moving;
     await settle();
     l = hub.layout('m')!;
@@ -557,6 +609,7 @@ describe('menus', () => {
     // A machine's own menu makes it on that machine.
     void actions.newWorkspace('m');
     const own = useDialog.getState().current!;
+    expect(own).toMatchObject({ kind: 'workspace', m: 'm' });
     expect(own.kind === 'workspace' && own.pickMachine).toBeFalsy();
     useDialog.setState({ current: undefined });
   });
@@ -749,6 +802,7 @@ describe('machineMenu', () => {
   const ssh = (status: string) => ({ id: 'gpu', label: 'gpu', kind: 'ssh', status }) as unknown as MachineState;
 
   it('moves a machine up or down among the machines, and puts it back when the hub refuses', async () => {
+    expectConsole(['warn']);
     const fetchMock = vi.fn((_url: string, _init?: RequestInit) => Promise.resolve(new Response('{}', { status: 200 })));
     vi.stubGlobal('fetch', fetchMock);
     try {
@@ -827,16 +881,25 @@ describe('machineMenu', () => {
         expect(fetchMock.mock.calls[0][1]).toMatchObject({ method: 'PUT', body: JSON.stringify({ enabled: false }) });
       }
 
-      // Connecting / auto-retrying machines offer Stop (not Retry); parked/stopped machines offer Retry (not Stop).
+      // Connecting machines offer Stop (not Retry); error machines waiting in slow/auto retry offer BOTH Stop and Retry;
+      // explicitly stopped machines offer Retry (not Stop).
       connMock.stop.mockClear();
       connMock.retry.mockClear();
+      useStore.getState().setMachines([ssh('connecting')]);
+      const connectingLabels = labels(tidy(machineMenu('gpu')));
+      expect(connectingLabels).toContain('Stop');
+      expect(connectingLabels).not.toContain('Retry');
+
       useStore.getState().setMachines([{ ...ssh('error'), retrying: true }]);
       const retryingLabels = labels(tidy(machineMenu('gpu')));
       expect(retryingLabels).toContain('Stop');
-      expect(retryingLabels).not.toContain('Retry');
+      expect(retryingLabels).toContain('Retry');
       find(machineMenu('gpu'), 'Stop').run!();
       expect(connMock.stop).toHaveBeenCalledWith('gpu');
+      find(machineMenu('gpu'), 'Retry').run!();
+      expect(connMock.retry).toHaveBeenCalledWith('gpu');
 
+      connMock.retry.mockClear();
       useStore.getState().setMachines([{ ...ssh('error'), stopped: true }]);
       const stoppedLabels = labels(tidy(machineMenu('gpu')));
       expect(stoppedLabels).toContain('Retry');
@@ -949,6 +1012,7 @@ describe('machineMenu', () => {
   });
 
   it('removes an SSH machine after asking, and reports why it could not', async () => {
+    expectConsole(['warn']);
     const { useDialog } = await import('../dialog');
     const fetchMock = vi.fn((_url: string, _init?: RequestInit) => Promise.resolve(new Response('{}', { status: 200 })));
     vi.stubGlobal('fetch', fetchMock);
@@ -1029,6 +1093,7 @@ describe('machineMenu', () => {
   });
 
   it('renames an SSH machine in place, and says why it could not', async () => {
+    expectConsole(['warn']);
     const fetchMock = vi.fn((_url: string, _init?: RequestInit) => Promise.resolve(new Response('{}', { status: 200 })));
     vi.stubGlobal('fetch', fetchMock);
     const toast = vi.spyOn(useStore.getState(), 'toast');
@@ -1065,6 +1130,7 @@ describe('machineMenu', () => {
   });
 
   it('adds a machine, and opens the authentication terminal when it needs a login', async () => {
+    expectConsole(['warn']);
     const reply = (body: unknown, status = 200) => Promise.resolve(new Response(JSON.stringify(body), { status }));
     const fetchMock = vi.fn((_url: string, _init?: RequestInit) => reply({ id: 'n1', status: 'connecting' }, 201));
     vi.stubGlobal('fetch', fetchMock);

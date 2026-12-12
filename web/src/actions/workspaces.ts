@@ -5,19 +5,16 @@ import { workspaceCreated } from '../plugins/registry';
 import { confirmDetachedTabs, isDetachedWindow } from '../detachedWindow';
 import { terms } from '../state/terms';
 import { useStore } from '../state/store';
-import { saveWorkspacePresets } from '../state/workspacePresets';
 import { lastWorkspaceMachine } from '../state/recentDirs';
 import { closingGroup, rememberWorkspace } from '../closedPanes';
 import { confirmUnsaved } from '../unsaved';
 import { t } from '../i18n';
-import { errorText } from '../lib/api';
-import { editWorkspaceDialog, newWorkspaceDialog } from '../dialog';
+import { editWorkspaceDialog, newWorkspaceDialog, type NewWorkspace } from '../dialog';
 import { wsByMachine } from '../state/multiSelect';
 import {
   confirmBulkClose,
   confirmBulkCloseAll,
   current,
-  ensureVaultReady,
   quotedNames,
   slotIndex,
   undoable,
@@ -32,16 +29,29 @@ export interface WorkspaceActionDeps {
   closeWorkspaces(m: string, ids: string[], opts?: CloseOptions): Promise<void>;
 }
 
+/** The machine a new workspace asked for without one starts on: the one
+ * the last workspace was made on, else the one shown, while connected,
+ * else the first connected; the one shown when none is. */
+function defaultWorkspaceMachine(): string | undefined {
+  const s = useStore.getState();
+  const ready = (id: string | undefined) => !!id && s.machines[id]?.status === 'ready' && !s.machines[id]?.code;
+  const last = lastWorkspaceMachine();
+  if (ready(last)) return last;
+  if (ready(s.machineId)) return s.machineId;
+  return s.order.find(ready) ?? s.machineId ?? last;
+}
+
 export function createWorkspaceActions(self: WorkspaceActionDeps) {
   return {
-    /** Creates a workspace and opens a terminal in it. Without a directory the
-     * dialog asks for one and a name; without a name it is shown with its
-     * directory's (L.workspaceTitle). Without a machine the dialog offers
-     * the connected ones, the one the last workspace was made on first
-     * (state/recentDirs.ts), else the one shown. */
+    /** Creates a workspace and opens a terminal in it. Without a directory
+     * the dialog asks for one and a name; without a name it is shown with
+     * its directory's (L.workspaceTitle). Without a machine the dialog
+     * offers the connected ones, starting on the one the last workspace was
+     * made on (state/recentDirs.ts), else the one shown, else the first
+     * connected. */
     async newWorkspace(m?: string, cwd?: string, name = '') {
       const pick = m === undefined && cwd === undefined;
-      m ??= (pick && lastWorkspaceMachine()) || useStore.getState().machineId;
+      m ??= pick ? defaultWorkspaceMachine() : useStore.getState().machineId;
       if (!m) return;
       // Where a new workspace's folder starts on a machine: the focused
       // terminal's there, else the home.
@@ -49,17 +59,14 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
         const c = current();
         return (c?.m === id && terms.directory(id, c.focused)) || useStore.getState().machines[id]?.info?.home || '~';
       };
-      let presets: string[] | undefined;
-      let passphrase: string | undefined;
+      let commitExtensions: NewWorkspace['commitExtensions'];
       if (cwd === undefined) {
-        void ensureVaultReady();
         const input = await newWorkspaceDialog(m, startDir(m), pick ? startDir : undefined);
         if (!input) return;
         if (input.m) m = input.m;
         cwd = input.cwd;
         name = input.label;
-        presets = input.presets;
-        passphrase = input.passphrase;
+        commitExtensions = input.commitExtensions;
       }
       useStore.getState().selectMachine(m);
       terms.subscribe(m);
@@ -69,12 +76,7 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
       await whenLoaded(m);
       terms.mutate(m, (l) => L.createWorkspace(l, id, own, dir));
       workspaceCreated(m, id);
-      if (presets?.length) {
-        await ensureVaultReady();
-        await saveWorkspacePresets(m, id, presets, passphrase).catch((e) =>
-          useStore.getState().toast(t('vault.workspace.presetsSaveFailed', { error: errorText(e) }), undefined, undefined, 'warning'),
-        );
-      }
+      await commitExtensions?.(m, id);
       await self.newTab(m, id);
     },
 
@@ -193,16 +195,10 @@ export function createWorkspaceActions(self: WorkspaceActionDeps) {
     async editWorkspace(m: string, ws: string) {
       const w = terms.layout(m)?.workspaces.find((x) => x.id === ws);
       if (!w) return;
-      void ensureVaultReady();
       const input = await editWorkspaceDialog(m, w.cwd, w.name, w.id);
       if (!input) return;
       terms.mutate(m, (l) => L.editWorkspace(l, ws, input.label, input.cwd));
-      if (input.presets !== undefined) {
-        await ensureVaultReady();
-        await saveWorkspacePresets(m, ws, input.presets, input.passphrase).catch((e) =>
-          useStore.getState().toast(t('vault.workspace.presetsSaveFailed', { error: errorText(e) }), undefined, undefined, 'warning'),
-        );
-      }
+      await input.commitExtensions?.(m, ws);
     },
   };
 }

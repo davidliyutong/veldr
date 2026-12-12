@@ -44,19 +44,27 @@ rl.on('line', (line) => {
     if (m.prefix.includes('CRASH_NOW')) {
       process.exit(1);
     }
-    const delay = m.prefix.includes('SLOW') ? 150 : 10;
-    const t = setTimeout(() => {
-      timers.delete(m.id);
+    const delay = m.prefix.includes('SLOW') ? 40 : 0;
+    if (delay === 0) {
       send({ id: m.id, ok: true, text: '/*fim:' + m.prefix + '|loads=' + loads + '|calls=' + fimCalls + '*/' });
-    }, delay);
-    timers.set(m.id, t);
+    } else {
+      const t = setTimeout(() => {
+        timers.delete(m.id);
+        send({ id: m.id, ok: true, text: '/*fim:' + m.prefix + '|loads=' + loads + '|calls=' + fimCalls + '*/' });
+      }, delay);
+      timers.set(m.id, t);
+    }
   } else if (m.op === 'generate') {
-    const delay = m.user.includes('HOLD_TEXT') ? 120 : 10;
-    const t = setTimeout(() => {
-      timers.delete(m.id);
+    const delay = m.user.includes('HOLD_TEXT') ? 40 : 0;
+    if (delay === 0) {
       send({ id: m.id, ok: true, text: 'gen:' + m.user + ':' + loads, inputTokens: 12, outputTokens: 6 });
-    }, delay);
-    timers.set(m.id, t);
+    } else {
+      const t = setTimeout(() => {
+        timers.delete(m.id);
+        send({ id: m.id, ok: true, text: 'gen:' + m.user + ':' + loads, inputTokens: 12, outputTokens: 6 });
+      }, delay);
+      timers.set(m.id, t);
+    }
   }
 });
 rl.on('close', () => process.exit(0));
@@ -164,6 +172,7 @@ describe('Native worker managers (llama.cpp + sherpa-onnx)', () => {
       expect(second.text).toBe('/*fim:const b = |loads=1|calls=2*/');
 
       // Queued generateText honors AbortSignal immediately while waiting behind HOLD_TEXT.
+      let text1Done = false;
       const text1 = mgr.generateText({
         task: 'explain',
         model: 'qwen2.5-1.5b-instruct',
@@ -172,6 +181,9 @@ describe('Native worker managers (llama.cpp + sherpa-onnx)', () => {
         user: 'HOLD_TEXT',
         maxOutputTokens: 64,
         signal: AbortSignal.timeout(5_000),
+      });
+      void text1.then(() => {
+        text1Done = true;
       });
       const acQueued = new AbortController();
       const text2Queued = mgr.generateText({
@@ -192,10 +204,9 @@ describe('Native worker managers (llama.cpp + sherpa-onnx)', () => {
         maxOutputTokens: 64,
         signal: AbortSignal.timeout(5_000),
       });
-      setTimeout(() => acQueued.abort(), 15);
-      const t0 = Date.now();
+      acQueued.abort();
       await expect(text2Queued).rejects.toMatchObject({ code: 'cancelled', status: 499 });
-      expect(Date.now() - t0).toBeLessThan(100);
+      expect(text1Done).toBe(false);
       expect((await text1).text).toBe('gen:HOLD_TEXT:2');
       expect((await text3After).text).toBe('gen:AFTER_ABORT:2');
 
@@ -410,13 +421,16 @@ describe('Native worker managers (llama.cpp + sherpa-onnx)', () => {
       expect(resB.text).toContain('FAST_USER_B');
 
       // (c) Queued User B honors AbortSignal immediately while User A's SLOW FIM stays intact.
+      let aHoldDone = false;
       const aHold = mgr.completeFim({ ...baseFim, prefix: 'SLOW_HOLD_A', sessionKey: 'alice:ed1', signal: AbortSignal.timeout(5_000) });
+      void aHold.then(() => {
+        aHoldDone = true;
+      });
       const acB = new AbortController();
       const bAbort = mgr.completeFim({ ...baseFim, prefix: 'ABORT_B', sessionKey: 'bob:ed1', signal: acB.signal });
-      setTimeout(() => acB.abort(), 15);
-      const t0 = Date.now();
+      acB.abort();
       await expect(bAbort).rejects.toMatchObject({ code: 'cancelled', status: 499 });
-      expect(Date.now() - t0).toBeLessThan(100);
+      expect(aHoldDone).toBe(false);
       expect((await aHold).text).toContain('SLOW_HOLD_A');
 
       // (d) Bounded queue (maxFimQueue=2): 1 active + 2 queued -> 4th distinct session gets 429 busy,

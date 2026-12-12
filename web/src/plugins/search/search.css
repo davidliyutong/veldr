@@ -1,5 +1,5 @@
-/* Project Search's panel (SearchPanel.tsx); its actions are in the
-   panel's header. */
+/* Project Search's panel (SearchPanel.tsx); its actions, and the machine
+   and folder it searches, are in the panel's header. */
 .search-panel {
   display: flex;
   flex-direction: column;
@@ -7,18 +7,23 @@
   min-height: 0;
   padding-top: 4px;
 }
-/* The query and its toggles look like one field, as the find bar's. */
-.search-field,
-.search-scope {
+/* The query and its toggles look like one field, as the find bar's; the
+   details' toggle beside it. One line: the field narrows, never wraps. */
+.search-query {
   display: flex;
   align-items: center;
-  gap: 1px;
+  gap: 2px;
   flex: none;
   margin: 0 8px 4px;
   min-width: 0;
 }
 .search-field {
-  padding-right: 2px;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-right: 1px;
   background: var(--field);
   border: 1px solid var(--line-2);
   border-radius: var(--radius-sm);
@@ -33,7 +38,8 @@
   border: 0;
   background: transparent;
 }
-.search-input {
+.search-input,
+.search-dir {
   flex: 1 1 auto;
   min-width: 2rem;
   height: var(--ctl);
@@ -45,28 +51,21 @@
   border-radius: var(--radius-sm);
   outline: none;
 }
-.search-scope .search-input:focus,
-.search-details .search-input:focus {
+.search-details .search-input:focus,
+.search-dir:focus {
   border-color: var(--accent);
 }
+/* The folder searched, in the header's scope row after the machine. */
 .search-dir-field {
   display: flex;
   flex: 1 1 auto;
+  min-width: 4rem;
 }
 .search-dir {
+  width: 100%;
+  height: var(--ctl-sm);
   font-family: var(--mono);
   font-size: var(--fs-sm);
-}
-.search-field .icon,
-.search-scope .icon {
-  flex: none;
-  min-width: var(--ctl-sm);
-  height: var(--ctl-sm);
-}
-.search-field .icon .lucide,
-.search-scope .icon .lucide {
-  width: var(--ic-sm);
-  height: var(--ic-sm);
 }
 .search-details {
   display: flex;

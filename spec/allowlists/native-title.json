@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "name": "native-title",
+  "description": "Native title attributes on DOM elements in web/src and mobile/src as <path>#<count>, where the kit's Tooltip belongs (web/scripts/kitRules.mjs). Shrink-only: stays empty.",
+  "owner": "web/scripts/kitRules.mjs",
+  "entries": []
+}

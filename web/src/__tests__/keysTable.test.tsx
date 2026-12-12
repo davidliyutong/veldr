@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
 //
-// The keyboard shortcuts table draws only the rows in view of the
-// settings' scrolling page, the others standing in as space, and all of
-// them while a row records keys; a command held down (push-to-talk) records
-// a modifier held alone or tapped twice, and push-to-talk leaves the keys
-// to a recorder and to the search by keys.
+// The keyboard shortcuts page draws its commands in the kit's Table: only
+// the rows in view of the table (windowed), the row recording keys kept
+// drawn while it has the keyboard; its headers sort it; a conflict says why
+// in a tooltip; Enter on a row records its keys, a click does not; in view
+// only nothing changes them and its menu says why. A command held down
+// (push-to-talk) records a modifier held alone or tapped twice, and
+// push-to-talk leaves the keys to a recorder and to the search by keys.
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createElement } from 'react';
@@ -13,19 +15,25 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 
 import { KeyboardShortcuts } from '../components/KeyboardShortcuts';
+import { useMenu, type MenuItem } from '../contextMenu';
+import { t } from '../i18n';
 import { useKeys } from '../keybindings';
-import { bindingLabel } from '../keymap';
+import { bindingLabel, commandLabel } from '../keymap';
 import { GESTURE_HOLD_MS, keyLabel } from '../keys';
 import { installPushToTalk } from '../plugins/ai/pushToTalk';
+import { hoverText } from './hoverText';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let body: HTMLDivElement;
 let root: Root;
-let scrollTop = 0;
 const saved = useKeys.getState();
 
+const render = (viewOnly = false) => act(async () => root.render(createElement(KeyboardShortcuts, { query: '', viewOnly })));
+
 beforeEach(async () => {
+  // The rows' places below are counted at a 16 px root font size.
+  document.documentElement.style.fontSize = '16px';
   useKeys.setState({
     sections: [
       { id: 'app', order: 1 },
@@ -35,60 +43,120 @@ beforeEach(async () => {
     effective: [],
     user: [],
   } as never);
-  // The settings' body: 300 pixels high, scrolled as the test says.
   body = document.createElement('div');
   body.className = 'settings-body';
-  Object.defineProperty(body, 'clientHeight', { get: () => 300 });
-  Object.defineProperty(body, 'scrollTop', { get: () => scrollTop });
-  body.getBoundingClientRect = () => ({ top: 0, left: 0, right: 600, bottom: 300, width: 600, height: 300, x: 0, y: 0, toJSON() {} });
   document.body.append(body);
   root = createRoot(body);
-  await act(async () => root.render(createElement(KeyboardShortcuts, { query: '', viewOnly: false })));
+  await render();
 });
 
 afterEach(async () => {
   await act(async () => root.unmount());
   body.remove();
-  scrollTop = 0;
   useKeys.setState(saved);
+  useMenu.setState({ menu: undefined });
 });
 
-const drawn = () => [...body.querySelectorAll<HTMLElement>('.keys-row[data-command]')].map((r) => r.dataset.command);
+const drawn = () =>
+  [...body.querySelectorAll<HTMLElement>('.keys-table [role="row"][data-sel-id]')].map((r) => r.getAttribute('data-sel-id'));
+const row = (id: string) => body.querySelector<HTMLElement>(`.keys-table [role="row"][data-sel-id="${id}"]`)!;
+/** A double click on a row, focused by the press as a pointer's is. */
+const dblclick = (id: string) =>
+  act(async () => {
+    row(id).focus();
+    row(id).dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+  });
+/** The table's rows' scroller, scrolled to top, 300 pixels high. */
+const scrollTo = async (top: number) => {
+  const scroller = body.querySelector<HTMLElement>('.keys-table [data-collection-rows]')!;
+  Object.defineProperty(scroller, 'clientHeight', { value: 300, configurable: true });
+  Object.defineProperty(scroller, 'scrollTop', { value: top, configurable: true });
+  await act(async () => void scroller.dispatchEvent(new Event('scroll')));
+};
 
 describe('keyboard shortcuts table', () => {
   it('draws the rows in view and a few more, and the others as they scroll into view', async () => {
+    await scrollTo(0);
     const rows = drawn();
     expect(rows[0]).toBe('x.c0');
     expect(rows.length).toBeGreaterThan(5);
     expect(rows.length).toBeLessThan(40);
-    // The space of the rows not drawn keeps the page's height.
-    const spacer = body.querySelector<HTMLElement>('.keys-table > [aria-hidden]:last-of-type')!;
-    expect(parseFloat(spacer.style.height)).toBeGreaterThan(5000);
-    // The table's top is the page's (its rectangle moves up as the page scrolls).
-    const table = body.querySelector<HTMLElement>('.keys-table')!;
-    table.getBoundingClientRect = () => ({
-      top: -scrollTop,
-      left: 0,
-      right: 600,
-      bottom: 0,
-      width: 600,
-      height: 0,
-      x: 0,
-      y: 0,
-      toJSON() {},
-    });
-    scrollTop = 6000;
-    await act(async () => void body.dispatchEvent(new Event('scroll')));
-    expect(drawn()).not.toContain('x.c0');
+    expect(body.querySelector('.keys-table [role="grid"]')?.getAttribute('aria-rowcount')).toBe('301');
+    await scrollTo(6000);
+    // The row with the keyboard's stop (the first) stays drawn, the others in view.
+    expect(drawn()).not.toContain('x.c1');
     expect(drawn().some((id) => Number(id!.slice(3)) > 150)).toBe(true);
-    expect(body.querySelector('.keys-section')?.textContent).toBe('Tabs');
+    // Each row says its section.
+    expect(row(drawn().at(-1)!).textContent).toContain('Tabs');
   });
 
-  it('draws every row while one records keys', async () => {
-    await act(
-      async () => void body.querySelector('.keys-row[data-command="x.c0"]')!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })),
+  it('keeps the row recording keys drawn while it is scrolled away', async () => {
+    await scrollTo(0);
+    await dblclick('x.c3');
+    expect(row('x.c3').querySelector('.key-recorder')).not.toBeNull();
+    await scrollTo(6000);
+    expect(drawn()).toContain('x.c3');
+    expect(document.activeElement).toBe(row('x.c3').querySelector('.key-recorder'));
+  });
+
+  it('sorts by a column’s header, in the sections’ order until then', async () => {
+    await act(async () =>
+      useKeys.setState({
+        commands: [
+          { id: 'x.b', section: 'tab', when: 'terminal' },
+          { id: 'x.c', section: 'app', when: 'terminal' },
+          { id: 'x.a', section: 'app', when: 'terminal' },
+        ],
+      } as never),
     );
-    expect(drawn()).toHaveLength(300);
+    expect(drawn()).toEqual(['x.c', 'x.a', 'x.b']);
+    await act(async () => body.querySelector<HTMLButtonElement>('[data-sort-column="command"]')!.click());
+    expect(drawn()).toEqual(['x.a', 'x.b', 'x.c']);
+    expect(body.querySelector('[role="columnheader"][aria-sort="ascending"]')?.textContent).toBe(t('keys.command'));
+  });
+
+  it('says in a tooltip which other commands a conflicting key runs', async () => {
+    await act(async () =>
+      useKeys.setState({
+        commands: [
+          { id: 'x.one', section: 'app', when: 'terminal' },
+          { id: 'x.two', section: 'app', when: 'terminal' },
+        ],
+        effective: [
+          { key: 'ctrl+k', command: 'x.one', when: 'terminal' },
+          { key: 'ctrl+k', command: 'x.two', when: 'terminal' },
+        ],
+        conflicts: [{ key: 'ctrl+k', commands: ['x.one', 'x.two'] }],
+      } as never),
+    );
+    const conflict = row('x.one').querySelector<HTMLElement>('[data-conflict]')!;
+    expect(conflict.closest('.key-chip')?.classList.contains('conflict')).toBe(true);
+    expect(conflict.getAttribute('title')).toBeNull();
+    expect(hoverText(conflict)).toBe(t('keys.conflict', { commands: commandLabel('x.two') }));
+  });
+
+  it('records keys on Enter, not on a click', async () => {
+    await act(async () => row('x.c1').click());
+    expect(body.querySelector('.key-recorder')).toBeNull();
+    await act(async () => {
+      row('x.c1').focus();
+      row('x.c1').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    });
+    expect(row('x.c1').querySelector('.key-recorder')).not.toBeNull();
+  });
+
+  it('changes nothing in view only, and its menu says why', async () => {
+    await render(true);
+    expect(row('x.c0').querySelector('[data-key-add]')).toBeNull();
+    await dblclick('x.c0');
+    expect(body.querySelector('.key-recorder')).toBeNull();
+    await act(
+      async () =>
+        void row('x.c0').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 })),
+    );
+    const entries = useMenu.getState().menu!.entries.filter((e): e is MenuItem => e !== 'sep');
+    expect(entries.map((e) => e.label)).toEqual([t('keys.change'), t('keys.add'), t('keys.removeAll'), t('keys.reset'), t('keys.copyId')]);
+    expect(entries.slice(0, 4).every((e) => e.disabled && e.disabledReason === 'viewOnly')).toBe(true);
   });
 });
 
@@ -100,10 +168,7 @@ describe('recording a gesture', () => {
     await key('keydown', { key: 'Alt', code: 'AltLeft', altKey: true });
     await key('keyup', { key: 'Alt', code: 'AltLeft' });
   };
-  const record = (id: string) =>
-    act(
-      async () => void body.querySelector(`.keys-row[data-command="${id}"]`)!.dispatchEvent(new MouseEvent('dblclick', { bubbles: true })),
-    );
+  const record = dblclick;
 
   beforeEach(async () => {
     await act(async () =>

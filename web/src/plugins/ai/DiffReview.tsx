@@ -32,6 +32,9 @@ import { chunkReviewFiles, extractReviewHunks, hunkKey, type ReviewHunk } from '
 import { useAi } from './state';
 import { Badge } from '../../ui/Badge';
 import { CopyButton } from '../../ui/CopyButton';
+import { IconButton } from '../../ui/IconButton';
+import { Tooltip } from '../../ui/Tooltip';
+import { disabledTriggerProps, type DisabledReason } from '../../ui/disabled';
 import { cancelDiffReview, diffReview, reviewKey, startReview, updateDiffReview, useDiffReview, watchDiffReview } from './diffReviews';
 
 /** A pane's toolbar and overlay: one bus per pane and diff. */
@@ -105,7 +108,7 @@ export function cachedBadge(item: ReviewItemResult, now = Date.now()): { label: 
  * for every item with one (computed, joined or cached); undefined for others. */
 export function reviewSource(item: ReviewItemResult): string | undefined {
   if (!item.summary) return undefined;
-  return sourceLabel(item.provider, item.model) || undefined;
+  return sourceLabel(item.provider, item.model, item.fallback) || undefined;
 }
 
 /** The provider and model of an explanation, beside its badge. */
@@ -113,9 +116,9 @@ export function ReviewSource({ item }: { item: ReviewItemResult }) {
   const source = reviewSource(item);
   if (!source) return null;
   return (
-    <span className="ai-review-source muted ellipsis" title={t('ai.generatedBy', { source })}>
-      {source}
-    </span>
+    <Tooltip content={t('ai.generatedBy', { source })}>
+      <span className="ai-review-source muted ellipsis">{source}</span>
+    </Tooltip>
   );
 }
 
@@ -129,60 +132,72 @@ export function DiffToolbarReview({ ctx }: { ctx: GitDiffReviewContext }) {
   const unavailable = ctx.binary ? 'binary' : ctx.tooLarge ? 'tooLarge' : bus?.unavailable;
   if (unavailable) {
     return (
-      <span
-        className="muted small ai-diff-unavail"
-        title={t(unavailable === 'binary' ? 'ai.review.unavailableBinary' : 'ai.review.unavailableLarge')}
-      >
-        {t('ai.review.unavailable')}
-      </span>
+      <Tooltip content={t(unavailable === 'binary' ? 'ai.review.unavailableBinary' : 'ai.review.unavailableLarge')}>
+        <span className="muted small ai-diff-unavail">{t('ai.review.unavailable')}</span>
+      </Tooltip>
     );
   }
   if (!ctx.ready) return null;
 
   const ready = reviewTask?.ready ?? false;
   const setup = !busy && !ready && fixedInSettings(reviewTask?.reason ?? 'not_configured');
-  const disabled = !setup && (!bus || bus.hunkCount === 0 || (!busy && !ready));
   const title = busy ? t('ai.cancel') : !ready ? notReadyTitle('review', reviewTask?.reason) : t('ai.review.fileHint');
+  // Why it cannot act now (a running review can always be cancelled; a
+  // purpose not set up opens its settings): the purpose cannot run, the
+  // diff is not read yet, or it has no change to explain.
+  const why: DisabledReason | undefined =
+    setup || busy
+      ? undefined
+      : !ready
+        ? { text: title }
+        : !bus
+          ? { text: t('ui.loading') }
+          : bus.hunkCount === 0
+            ? { text: t('ai.review.noChanges') }
+            : undefined;
   const cached = bus?.cacheCount ?? 0;
   const cacheTitle =
     cached === 0 ? t('ai.review.cacheNone') : t(viewOnly ? 'ai.review.cacheCountViewHint' : 'ai.review.cacheCountHint', { n: cached });
+  const cacheWhy: DisabledReason | undefined = cached === 0 ? { text: cacheTitle } : viewOnly ? 'viewOnly' : undefined;
 
   return (
     <>
-      <button
-        type="button"
-        className={`btn sm ai-diff-review-btn${busy ? ' is-loading' : ''}`}
-        disabled={disabled && !busy}
-        title={title}
-        aria-label={title}
-        onClick={() => (setup ? openTaskSettings('review') : busy ? cancelDiffReview(reviewKey(ctx)) : bus?.reviewFile())}
-      >
-        {busy ? <Square size={11} /> : <Sparkles size={12} />}
-        <span>{t(busy ? 'ai.cancel' : 'ai.review.file')}</span>
-      </button>
-      {bus && (
+      <Tooltip content={why ? undefined : title} disabledReason={why}>
         <button
           type="button"
-          className={`btn sm ai-review-cache-btn${cached > 0 ? ' has-cache' : ''}`}
-          disabled={cached === 0 || viewOnly}
-          title={cacheTitle}
-          aria-label={cacheTitle}
-          onClick={() =>
-            // The explanations cost model calls to get back: asked first.
-            void confirmDialog({
-              title: t('ai.review.clearFileTitle'),
-              message: t('ai.review.clearFileBody', { n: cached }),
-              confirm: t('ai.review.clearConfirm'),
-              danger: true,
-            }).then((ok) => {
-              if (ok) bus.clearFile();
-            })
-          }
+          className={`btn sm ai-diff-review-btn${busy ? ' is-loading' : ''}`}
+          aria-label={title}
+          onClick={() => (setup ? openTaskSettings('review') : busy ? cancelDiffReview(reviewKey(ctx)) : bus?.reviewFile())}
+          {...disabledTriggerProps(why)}
         >
-          <Database size={12} />
-          <span>{t('ai.review.cacheCount', { n: cached })}</span>
-          {cached > 0 && !viewOnly && <X size={11} className="ai-review-cache-x" />}
+          {busy ? <Square size={11} /> : <Sparkles size={12} />}
+          <span>{t(busy ? 'ai.cancel' : 'ai.review.file')}</span>
         </button>
+      </Tooltip>
+      {bus && (
+        <Tooltip content={cached === 0 ? undefined : cacheTitle} disabledReason={cacheWhy}>
+          <button
+            type="button"
+            className={`btn sm ai-review-cache-btn${cached > 0 ? ' has-cache' : ''}`}
+            aria-label={cacheTitle}
+            {...disabledTriggerProps(cacheWhy)}
+            onClick={() =>
+              // The explanations cost model calls to get back: asked first.
+              void confirmDialog({
+                title: t('ai.review.clearFileTitle'),
+                message: t('ai.review.clearFileBody', { n: cached }),
+                confirm: t('ai.review.clearConfirm'),
+                danger: true,
+              }).then((ok) => {
+                if (ok) bus.clearFile();
+              })
+            }
+          >
+            <Database size={12} />
+            <span>{t('ai.review.cacheCount', { n: cached })}</span>
+            {cached > 0 && !viewOnly && <X size={11} className="ai-review-cache-x" />}
+          </button>
+        </Tooltip>
       )}
     </>
   );
@@ -220,20 +235,8 @@ function ReviewCard({ hunk, item, viewOnly, inline, cardRef, onJump, onRegenerat
         <ReviewSource item={item} />
         <span className="spacer" />
         <CopyButton text={item.summary ?? ''} />
-        {!viewOnly && (
-          <button
-            type="button"
-            className="icon"
-            title={t('ai.review.regenerateHunk')}
-            aria-label={t('ai.review.regenerateHunk')}
-            onClick={onRegenerate}
-          >
-            <RefreshCw size={12} />
-          </button>
-        )}
-        <button type="button" className="icon" title={t('ai.close')} aria-label={t('ai.close')} onClick={onClose}>
-          <X size={12} />
-        </button>
+        {!viewOnly && <IconButton icon={RefreshCw} label={t('ai.review.regenerateHunk')} onPress={onRegenerate} />}
+        <IconButton icon={X} label={t('ai.close')} onPress={onClose} />
       </div>
       {item.summary && (
         <div className="ai-review-card-body small">
@@ -1086,14 +1089,7 @@ export function DiffHunkOverlay({ ctx }: { ctx: GitDiffReviewContext }) {
           {state.error && (
             <div className="ai-commit-banner is-error small" role="alert">
               <span>{state.error}</span>
-              <button
-                type="button"
-                className="icon"
-                aria-label={t('ai.close')}
-                onClick={() => updateDiffReview(rkey, (p) => ({ ...p, error: undefined }))}
-              >
-                <X size={12} />
-              </button>
+              <IconButton icon={X} label={t('ai.close')} onPress={() => updateDiffReview(rkey, (p) => ({ ...p, error: undefined }))} />
             </div>
           )}
           {showFallbackTray && openItems.map(({ key: hk, hunk, item }) => renderCard(hk, hunk, item, false))}

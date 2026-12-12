@@ -251,6 +251,13 @@ function writeCache(
   }
 }
 
+/** What the machine's state worker thread of the cache starts with
+ * (hosts/bun/state-worker.ts). */
+export interface CacheWorkerData {
+  kind: 'usage';
+  base: string;
+}
+
 export function cacheOperations(base: string) {
   let loading: { id: number; batches: ReturnType<typeof cacheBatches> } | undefined;
   const finishLoad = async (id: number) => {

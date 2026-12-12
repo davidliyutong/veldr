@@ -152,6 +152,9 @@ export interface PurposeDecl {
   allowDefault?: boolean;
   /** @last (the model chosen last) is a choice. */
   allowLast?: boolean;
+  /** It takes a backup (purpose.<id>.fallback, a value like its own):
+   * what the feature runs on when its own choice cannot be used or fails. */
+  fallback?: boolean;
   /** Its value until the user chooses ('' is off). */
   default?: string;
   /** The member of a family it is about (a chat's agent): its words are
@@ -168,6 +171,8 @@ export interface PurposeView {
   value: string;
   allowDefault: boolean;
   allowLast: boolean;
+  /** Its backup's setting and value, when it takes one ('' is none). */
+  fallback?: { key: string; value: string };
 }
 
 /** A request for text: one turn, a system prompt and the user's part. */

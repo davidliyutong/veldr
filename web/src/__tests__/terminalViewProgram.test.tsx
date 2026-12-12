@@ -17,13 +17,19 @@ import { createRoot, type Root } from 'react-dom/client';
 vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {}, retry: () => {} } }));
 
 const { made } = vi.hoisted(() => ({
-  made: [] as Array<{ programs: Array<number | undefined>; focuses: number; o: Record<string, (...a: unknown[]) => void> }>,
+  made: [] as Array<{
+    programs: Array<number | undefined>;
+    focuses: number;
+    shownCalls: boolean[];
+    o: Record<string, (...a: unknown[]) => void>;
+  }>,
 }));
 vi.mock('../vt/pane', () => ({
   TermPane: class {
     attached = false;
     programs: Array<number | undefined> = [];
     focuses = 0;
+    shownCalls: boolean[] = [];
     o: Record<string, (...a: unknown[]) => void>;
     off: () => void;
     t: HTMLTextAreaElement;
@@ -38,7 +44,9 @@ vi.mock('../vt/pane', () => ({
       this.focuses++;
       this.t.focus();
     }
-    setShown() {}
+    setShown(shown: boolean) {
+      this.shownCalls.push(shown);
+    }
     setAppearance() {}
     type() {}
     paste() {}
@@ -94,19 +102,25 @@ describe('a terminal’s view', () => {
     // The terminal core stops: the program ends, then its record says so.
     act(() => pane.o.onClosed('exited', 1));
     expect(host.querySelector('.term-ended')?.textContent).toBe('The program ended (exit code 1).');
-    hub.event('a', 'finished', 't1', { reason: 'server_stop' });
-    await flush();
+    await act(async () => {
+      hub.event('a', 'finished', 't1', { reason: 'server_stop' });
+      await settle();
+    });
     expect(pane.programs).toEqual([200, undefined]);
     // Started again: the kept terminal has a new shell at its address.
-    hub.event('a', 'restarted', 't1', FakeHub.term('t1', { pid: 201 }));
-    await flush();
+    await act(async () => {
+      hub.event('a', 'restarted', 't1', FakeHub.term('t1', { pid: 201 }));
+      await settle();
+    });
     expect(pane.programs).toEqual([200, undefined, 201]);
     // The pane attaches again and says so.
     act(() => pane.o.onReopen());
     expect(host.querySelector('.term-ended')).toBeNull();
     // Other changes of the record tell it nothing new.
-    hub.event('a', 'title', 't1', { title: 'vim' });
-    await flush();
+    await act(async () => {
+      hub.event('a', 'title', 't1', { title: 'vim' });
+      await settle();
+    });
     expect(pane.programs).toEqual([200, undefined, 201]);
     expect(made).toHaveLength(1);
     // Gone, it is told nothing more.
@@ -124,27 +138,67 @@ describe('a terminal’s view', () => {
     pane.type = vi.fn((text: string) => void typed.push(text));
 
     // Shell is still running a startup child process (pid 201 !== shell pid 200).
-    hub.event('a', 'foreground', 't1', { pid: 201, name: 'git', argv: ['git'], cwd: '/home/u' });
-    const fm = hub.machines.get('a')!;
-    fm.layout = {
-      version: 2,
-      workspaces: [
-        { id: 'w1', name: '', cwd: '/home/u', tabs: [{ root: { terminal: 't1', resume: 'claude' }, focused: 't1' }], selected: 0 },
-      ],
-      selected: 0,
-    };
-    fm.version++;
-    hub.event('a', 'doc', '', { name: 'layout', version: fm.version });
-    await flush();
-    await flush();
+    await act(async () => {
+      hub.event('a', 'foreground', 't1', { pid: 201, name: 'git', argv: ['git'], cwd: '/home/u' });
+      const fm = hub.machines.get('a')!;
+      fm.layout = {
+        version: 2,
+        workspaces: [
+          { id: 'w1', name: '', cwd: '/home/u', tabs: [{ root: { terminal: 't1', resume: 'claude' }, focused: 't1' }], selected: 0 },
+        ],
+        selected: 0,
+      };
+      fm.version++;
+      hub.event('a', 'doc', '', { name: 'layout', version: fm.version });
+      await settle();
+      await settle();
+    });
     // Must not type into the running startup command.
     expect(typed).toEqual([]);
 
     // Startup command exits and foreground returns to the shell itself (pid 200).
-    hub.event('a', 'foreground', 't1', { pid: 200, name: 'zsh', argv: ['zsh'], cwd: '/home/u' });
-    await flush();
-    await flush();
+    await act(async () => {
+      hub.event('a', 'foreground', 't1', { pid: 200, name: 'zsh', argv: ['zsh'], cwd: '/home/u' });
+      await settle();
+      await settle();
+    });
     expect(typed).toEqual(['claude --continue\r']);
+  });
+
+  it('syncs setShown(false) when mounted hidden or switching terminals while hidden, and calls setShown(true) when shown', async () => {
+    const hiddenHost = document.createElement('div');
+    document.body.append(hiddenHost);
+    const hiddenRoot = createRoot(hiddenHost);
+    try {
+      const before = made.length;
+      await act(async () =>
+        hiddenRoot.render(createElement(TerminalView, { m: 'a', terminal: 't1', focused: false, shown: false, onActivate: () => {} })),
+      );
+      expect(made).toHaveLength(before + 1);
+      const pane1 = made[before];
+      expect(pane1.shownCalls).toEqual([false]);
+
+      await act(async () =>
+        hiddenRoot.render(createElement(TerminalView, { m: 'a', terminal: 't1', focused: false, shown: true, onActivate: () => {} })),
+      );
+      expect(pane1.shownCalls).toEqual([false, true]);
+
+      // Switching (m, terminal) while hidden creates a new pane and immediately marks it hidden.
+      await act(async () =>
+        hiddenRoot.render(createElement(TerminalView, { m: 'a', terminal: 't2', focused: false, shown: false, onActivate: () => {} })),
+      );
+      expect(made).toHaveLength(before + 2);
+      const pane2 = made[before + 1];
+      expect(pane2.shownCalls).toEqual([false]);
+
+      await act(async () =>
+        hiddenRoot.render(createElement(TerminalView, { m: 'a', terminal: 't2', focused: false, shown: true, onActivate: () => {} })),
+      );
+      expect(pane2.shownCalls).toEqual([false, true]);
+    } finally {
+      await act(async () => hiddenRoot.unmount());
+      hiddenHost.remove();
+    }
   });
 });
 

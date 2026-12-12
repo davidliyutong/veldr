@@ -3,7 +3,7 @@ import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
 import { Fail } from '#shared/lib/fail.ts';
-import { extended } from '#shared/testdata/extended.ts';
+import { extended, extendedDescribe } from '#shared/testdata/extended.ts';
 import { call } from '#kernel/agent.ts';
 import { rig, machineOf, type Rig } from '#machine/testing.ts';
 import { searchMachine, type SearchMachineOptions } from './machine.ts';
@@ -109,10 +109,7 @@ async function engineCases(rg: string) {
 describe('search', () => {
   test('the walker', () => engineCases(''));
 
-  const rg = lookPath('rg');
-  test.skipIf(!rg)('ripgrep, when the machine running the tests has it', () => engineCases(rg));
-
-  test('the walker leaves out the top-level .gitignore, large files, FIFOs and links; a bad expression is bad_regex', async () => {
+  test('the walker leaves out the top-level .gitignore, large files and links; a bad expression is bad_regex', async () => {
     const rr = await start({ findRg: () => '' });
     const dir = join(rr.home, 'p');
     tree(dir, {
@@ -123,12 +120,22 @@ describe('search', () => {
       'big.txt': 'a'.repeat(MAX_FILE_SIZE) + 'needle',
       'ok.txt': 'needle\n',
     });
-    Bun.spawnSync(['mkfifo', join(dir, 'fifo')]);
     symlinkSync(join(dir, 'ok.txt'), join(dir, 'link.txt'));
     const res = await search({ dir, query: 'needle' });
     expect(summary(res)).toEqual(['ok.txt:1:1', 'sub/top.log:1:1']);
     expect(res.engine).toBe('builtin');
     expect(await codeOf(search({ dir, query: '(', regex: true }))).toBe('bad_regex');
+  });
+
+  extended('the walker skips FIFOs', async () => {
+    if (process.platform === 'win32') return;
+    const rr = await start({ findRg: () => '' });
+    const dir = join(rr.home, 'p');
+    tree(dir, { 'ok.txt': 'needle\n' });
+    Bun.spawnSync(['mkfifo', join(dir, 'fifo')]);
+    const res = await search({ dir, query: 'needle' });
+    expect(summary(res)).toEqual(['ok.txt:1:1']);
+    expect(res.engine).toBe('builtin');
   });
 
   async function noIgnoreCases(rg: string) {
@@ -165,22 +172,25 @@ describe('search', () => {
 
   test('noIgnore includes .gitignore and node_modules in the walker while keeping .git skipped', () => noIgnoreCases(''));
 
-  test.skipIf(!rg)('noIgnore includes .gitignore and node_modules in ripgrep while keeping .git skipped', () => noIgnoreCases(rg));
-
-  test.skipIf(!rg)('ripgrep skips huge minified lines safely and reports long_line truncation', async () => {
-    const rr = await start({ findRg: () => rg });
-    const dir = join(rr.home, 'minified');
-    tree(dir, {
-      'src/ok.ts': 'const x = "needle";\n',
-      // Exceeds MAX_RG_LINE (256 KiB) on a single line while staying under RG_MAX_FILE_SIZE (4 MiB).
-      'dist/bundle.min.js': 'a'.repeat(MAX_RG_LINE + 4096) + 'needle' + 'b'.repeat(1024) + '\n',
+  extendedDescribe('ripgrep on host', () => {
+    const rg = lookPath('rg');
+    test.skipIf(!rg)('ripgrep, when the machine running the tests has it', () => engineCases(rg));
+    test.skipIf(!rg)('noIgnore includes .gitignore and node_modules in ripgrep while keeping .git skipped', () => noIgnoreCases(rg));
+    test.skipIf(!rg)('ripgrep skips huge minified lines safely and reports long_line truncation', async () => {
+      const rr = await start({ findRg: () => rg });
+      const dir = join(rr.home, 'minified');
+      tree(dir, {
+        'src/ok.ts': 'const x = "needle";\n',
+        // Exceeds MAX_RG_LINE (256 KiB) on a single line while staying under RG_MAX_FILE_SIZE (4 MiB).
+        'dist/bundle.min.js': 'a'.repeat(MAX_RG_LINE + 4096) + 'needle' + 'b'.repeat(1024) + '\n',
+      });
+      const res = await search({ dir, query: 'needle', noIgnore: true });
+      expect(res.engine).toBe('rg');
+      expect(summary(res)).toEqual(['src/ok.ts:1:12']);
+      expect(res.truncated).toBe(true);
+      expect(res.reason).toBe('long_line');
+      expect(res.skippedLongLines).toBe(1);
     });
-    const res = await search({ dir, query: 'needle', noIgnore: true });
-    expect(res.engine).toBe('rg');
-    expect(summary(res)).toEqual(['src/ok.ts:1:12']);
-    expect(res.truncated).toBe(true);
-    expect(res.reason).toBe('long_line');
-    expect(res.skippedLongLines).toBe(1);
   });
 
   test('the walker’s expressions are RE2’s: no expression or text holds the node; lookaround and backreferences are bad_regex', async () => {

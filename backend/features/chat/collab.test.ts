@@ -19,6 +19,9 @@ afterEach(async () => {
 });
 
 const m = (path: string) => `/api/m/gpu/p/chat/${path}`;
+const flush = async () => {
+  for (let i = 0; i < 6; i++) await new Promise<void>((r) => setTimeout(r, 0));
+};
 
 describe('collaborating chats', () => {
   test('a chat made, forked or switched in a workspace whose collaboration is on collaborates, and is registered', async () => {
@@ -186,11 +189,11 @@ describe("the hub's own prompts", () => {
     // The chat starts the turn with it, and acks.
     await f.emit(ID, { t: chat.EventType.User, clientId: 'w1', content: [{ type: 'text', text: 'wake' }] });
     await f.emit(ID, turn(chat.TurnState.Start));
-    await Bun.sleep(30);
+    await flush();
     expect(st.done).toBe(false);
     // A subagent's turn is not the main agent's.
     await f.emit(ID, turn(chat.TurnState.End, { parent: 'tool_1', stopReason: 'end_turn' }));
-    await Bun.sleep(30);
+    await flush();
     expect(st.done).toBe(false);
     await f.emit(ID, turn(chat.TurnState.End, { stopReason: 'end_turn' }));
     await waitFor('the prompt to settle', () => st.done);
@@ -203,7 +206,7 @@ describe("the hub's own prompts", () => {
     await prompted(r, 2);
     await f.emit(ID, { t: chat.EventType.User, clientId: 'w2' });
     await f.emit(ID, turn(chat.TurnState.End, { stopReason: 'end_turn' }));
-    await Bun.sleep(30);
+    await flush();
     expect(late.done).toBe(false);
     f.held.shift()!();
     await waitFor('the prompt to settle', () => late.done);
@@ -219,7 +222,7 @@ describe("the hub's own prompts", () => {
     // end is not its own.
     await f.emit(ID, { t: chat.EventType.Queued, clientId: 'q1', message: 'm1', state: chat.QueuedState.Waiting });
     await f.emit(ID, turn(chat.TurnState.End, { stopReason: 'end_turn' }));
-    await Bun.sleep(30);
+    await flush();
     expect(st.done).toBe(false);
     await f.emit(ID, { t: chat.EventType.Queued, clientId: 'q1', message: 'm1', state: chat.QueuedState.Taken });
     await f.emit(ID, turn(chat.TurnState.Start));

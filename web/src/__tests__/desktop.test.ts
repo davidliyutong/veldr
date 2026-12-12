@@ -6,7 +6,7 @@ vi.mock('../lib/conn', () => ({ conn: { setTheme: () => {} } }));
 import registry from '../../../spec/generated/registry.json';
 import { keyName } from '../keys';
 import { disabledCommands, runMenuCommand } from '../desktop';
-import { closeWindowPane, handleDialogKey, handleKey, leaveWindowPane } from '../keymap';
+import { handleDialogKey, handleKey } from '../keymap';
 import { useKeys, type Binding } from '../keybindings';
 import '../commands';
 import { noteFocus, resetHistory } from '../paneHistory';
@@ -14,21 +14,20 @@ import { useDialog } from '../dialog';
 import { useStore } from '../state/store';
 import type { MachineState } from '../lib/machine';
 import * as L from '../term/layout';
-import { resetFrames, setNativeFocused, useFrames } from '../codeFrames';
+import { closeWindowPane, leaveWindowPane } from '../plugins/vscode/bridgeHandlers';
+import { resetFrames, setNativeFocused, useFrames } from '../plugins/vscode/frames';
 import { FakeHub, settle } from './fakeTerms';
 import { resetClosed } from '../closedPanes';
-import { definePlugins } from '../plugins/registry';
 import { vscodePlugin } from '../plugins/vscode';
 import { vscodeOn } from './fakeSettings';
+import { withPlugins } from './fixtures';
 import { act, createElement } from 'react';
 import { createRoot } from 'react-dom/client';
 import { useClosable } from '../dialogClose';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
 // VS Code is a plugin, off by default: these tests have it on.
-definePlugins([vscodePlugin]);
-vscodeOn();
+withPlugins([vscodePlugin]);
+beforeEach(() => vscodeOn());
 
 describe('keyName', () => {
   it('names a key after its character on the current layout', () => {
@@ -246,17 +245,17 @@ describe('runMenuCommand', () => {
     const root = createRoot(host);
     try {
       await act(async () =>
-        root.render(createElement('div', null, createElement(Dialog, { name: 'addMachine' }), createElement(Dialog, { name: 'confirm' }))),
+        root.render(createElement('div', null, createElement(Dialog, { name: 'auth' }), createElement(Dialog, { name: 'confirm' }))),
       );
-      useStore.getState().openAddMachine(true);
+      useStore.getState().openAuth('m');
       expect(disabledCommands()).not.toContain('pane.close');
       expect(disabledCommands()).not.toContain('tab.close');
       expect(disabledCommands()).toContain('tab.new');
       runMenuCommand('pane.close');
       expect(closed).toEqual(['confirm']);
-      await act(async () => root.render(createElement('div', null, createElement(Dialog, { name: 'addMachine' }))));
+      await act(async () => root.render(createElement('div', null, createElement(Dialog, { name: 'auth' }))));
       runMenuCommand('tab.close');
-      expect(closed).toEqual(['confirm', 'addMachine']);
+      expect(closed).toEqual(['confirm', 'auth']);
       // From the page, a field of the dialog included (the menu of Windows
       // and Linux takes no keys).
       const field = document.createElement('input');
@@ -265,7 +264,7 @@ describe('runMenuCommand', () => {
       Object.defineProperty(ev, 'target', { value: field });
       expect(handleDialogKey(ev)).toBe(true);
       expect(ev.defaultPrevented).toBe(true);
-      expect(closed).toEqual(['confirm', 'addMachine', 'addMachine']);
+      expect(closed).toEqual(['confirm', 'auth', 'auth']);
       // Other keys are the dialog's.
       const other = new KeyboardEvent('keydown', { key: 't', code: 'KeyT', metaKey: true, cancelable: true });
       expect(handleDialogKey(other)).toBe(false);
@@ -274,7 +273,7 @@ describe('runMenuCommand', () => {
       expect(killed()).toEqual([]);
     } finally {
       await act(async () => root.unmount());
-      useStore.getState().openAddMachine(false);
+      useStore.getState().openAuth(undefined);
       useKeys.setState({ effective: keysBefore });
     }
   });
@@ -312,7 +311,8 @@ describe('runMenuCommand', () => {
 
   it('asks for a new workspace', () => {
     runMenuCommand('workspace.new');
-    expect(useDialog.getState().current?.kind).toBe('workspace');
+    expect(useDialog.getState().current).toMatchObject({ kind: 'workspace', m: 'm' });
+    useDialog.setState({ current: undefined });
   });
 
   it('closes the VS Code pane that has the keyboard on extension cmd+w in a window without editors', async () => {
@@ -425,10 +425,14 @@ describe('runMenuCommand', () => {
     for (const id of ['tab.new', 'tab.close', 'pane.close', 'pane.zoom', 'pane.focusNext', 'find.open', 'app.settings'])
       expect(off, id).not.toContain(id);
     // While a dialog is open, only the commands for dialogs and everywhere run.
-    useStore.getState().openAddMachine(true);
+    useStore.getState().openAuth('m');
     off = disabledCommands();
     expect(off).toContain('tab.new');
     expect(off).toContain('code.open');
+    useStore.getState().openAuth(undefined);
+    // Add Machine is a dialog too.
+    useStore.getState().openAddMachine(true);
+    expect(disabledCommands()).toContain('tab.new');
     useStore.getState().openAddMachine(false);
     // The settings tab is no dialog; shown, Next Tab reaches the layout's tab.
     useStore.getState().openSettings({});

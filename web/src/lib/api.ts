@@ -20,19 +20,12 @@
 // text, already translated.
 
 import { hasMessage, t, type MessageNamespace } from '../i18n';
+import { ClientCode } from './clientCode';
 
 /** Where the common texts of failure codes are: `error.<code>`. */
 export const ERROR_MESSAGES: MessageNamespace = 'error';
 
-/** Codes of failures the app makes itself, besides the hub's. */
-export const ClientCode = {
-  /** The request did not reach the hub (fetch failed). */
-  Network: 'network',
-  /** The connection broke while the request was under way. */
-  Disconnected: 'disconnected',
-  /** The user cancelled it. */
-  Cancelled: 'cancelled',
-} as const;
+export { ClientCode };
 
 /** The code of an answer that gave none: its HTTP status as http_NNN. */
 export const httpCode = (status: number): string => `http_${status}`;

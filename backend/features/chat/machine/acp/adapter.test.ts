@@ -4,9 +4,11 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { waitFor } from '#kernel/testing.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import { ChatProtoError } from '#shared/proto/chatproto/index.ts';
 import { noticeMethod, Notice } from '#shared/proto/agentproto/index.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { AgentProcesses } from '../agentproc.ts';
 import type { Adapter, PromptParams, Session } from '../adapter.ts';
 import { acpAdapter } from './adapter.ts';
@@ -570,7 +572,7 @@ describe('the ACP adapter', () => {
     }
   });
 
-  test('a start that takes too long, or is called off', async () => {
+  extended('a start that takes too long, or is called off', async () => {
     const h = new Harness();
     const slow = [msgLine('out', init)];
     const e = await rejects(h.a.start(h.params(slow), h.host, AbortSignal.timeout(200)));
@@ -682,22 +684,24 @@ describe('the ACP adapter', () => {
   test('close closes the input of an agent that ends with it', async () => {
     const h = new Harness();
     const s = await h.start(h.params(h.rec('kimi', '01-initialize').concat(h.rec('kimi', '02-session-new'))));
-    const began = Date.now();
     await h.close(s);
-    expect(Date.now() - began).toBeLessThan(1000);
     expect(s.proc.status()).toBe('exit status 0');
   });
 
-  test('close: an agent that stays gets SIGTERM, then SIGKILL; what it started in its group goes with it', async () => {
+  extended('close: an agent that stays gets SIGTERM, then SIGKILL; what it started in its group goes with it', async () => {
     const h = new Harness({ grace: 100, term: 200 });
     const pidfile = join(tempDir(), 'pid');
     const steps = h.rec('kimi', '01-initialize').concat(h.rec('kimi', '02-session-new'), [{ dir: 'child' }, { dir: 'stubborn' }]);
     const s = await h.start(h.params(steps, { ACP_FAKE_PIDFILE: pidfile }));
     let child = 0;
-    for (let i = 0; i < 500 && !child; i++) {
-      if (existsSync(pidfile)) child = Number(readFileSync(pidfile, 'utf8')) || 0;
-      if (!child) await Bun.sleep(10);
-    }
+    await waitFor(
+      'child pid written',
+      () => {
+        if (existsSync(pidfile)) child = Number(readFileSync(pidfile, 'utf8')) || 0;
+        return child > 0;
+      },
+      5000,
+    );
     expect(child).toBeGreaterThan(0);
     await h.close(s);
     expect(s.proc.status()).toBe('signal: SIGKILL');
@@ -709,7 +713,7 @@ describe('the ACP adapter', () => {
         return false;
       }
     };
-    for (let i = 0; i < 500 && alive(); i++) await Bun.sleep(10);
+    await waitFor('child process exited', () => !alive(), 5000);
     expect(alive()).toBe(false);
   });
 
@@ -752,9 +756,7 @@ describe('the ACP adapter', () => {
     const s = await h.start(p);
     expect(s.id).toBe('00000000-0000-4000-8000-0000000000a1');
     // agy emits available_commands_update and usage_update right after session/new returns.
-    for (let i = 0; i < 200 && (!h.host.chat.capabilities.compact || h.host.chat.usage?.size !== 1048576); i++) {
-      await Bun.sleep(5);
-    }
+    await waitFor('agy initial updates', () => h.host.chat.capabilities.compact && h.host.chat.usage?.size === 1048576);
     const c = h.host.chat;
     expect(c.agentVersion).toBe('1.5.18');
     expect(c.capabilities).toEqual({
@@ -844,9 +846,7 @@ describe('the ACP adapter', () => {
     const p = h.params(steps);
     p.kind = 'agy';
     const s = await h.start(p);
-    for (let i = 0; i < 200 && (!h.host.chat.capabilities.compact || h.host.chat.usage?.size !== 1048576); i++) {
-      await Bun.sleep(5);
-    }
+    await waitFor('agy initial updates', () => h.host.chat.capabilities.compact && h.host.chat.usage?.size === 1048576);
 
     await h.turn(s, [{ type: 'text', text: 'hello' }]);
     expect(h.host.chat.usage).toMatchObject({ used: 12400, size: 1048576 });

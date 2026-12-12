@@ -35,7 +35,7 @@ afterEach(async () => {
 type Who = Omit<Peer, 'upgrade'>;
 const BUILT_IN: Who = { desktop: true };
 
-const GRACE_MS = 50;
+const GRACE_MS = 10;
 
 async function makeHub(o: { watchConfig?: ConfigWatch; feature?: Partial<CollabOptions> } = {}) {
   const dir = tempDir('collab-setup-');
@@ -559,8 +559,8 @@ describe('a version taken off the list', () => {
         .sort(),
     ).toEqual([v2.version, v3.version]);
     // Its commit is still in the repository.
-    const git = Bun.spawnSync(['git', '-C', join(h.dir, 'collab-config'), 'cat-file', '-t', v1.commitSha]);
-    expect(git.stdout.toString().trim()).toBe('commit');
+    const kept = await new ManagedConfigRepo(join(h.dir, 'collab-config')).readFiles(v1.commitSha);
+    expect(kept.map((f) => [f.path, f.content])).toEqual([['rules/a.md', 'One.\n']]);
   });
 });
 
