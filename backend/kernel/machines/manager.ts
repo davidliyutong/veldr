@@ -2,6 +2,7 @@
 // rename, enable, reorder), stored in the machines file, and the states and
 // agent events the pages follow.
 import type { Logger } from '#shared/lib/log.ts';
+import type { DiagnosticHub } from '../diagnostics/ring.ts';
 import { Fail, unknownMachine } from '../fail.ts';
 import { Machine, type Dialer, type StreamHandler, type Timing } from './machine.ts';
 import type { Registry } from './registry.ts';
@@ -28,6 +29,8 @@ export interface MachinesOptions {
    * invoked when an SSH machine transitions to ready with transport 'yamux'.
    * Returning a Session triggers a hitless Machine.upgradeSession(next). */
   upgradeTransport?: (spec: Spec, session: Session, sshConn: string, signal: AbortSignal) => Promise<Session | null>;
+  /** Optional shared bounded diagnostic ring buffer. */
+  diagnostics?: DiagnosticHub;
 }
 
 export interface MachinesListener {
@@ -65,6 +68,7 @@ export class Machines {
     const m: Machine = new Machine(s, {
       dial: this.o.dial,
       logger: this.o.logger,
+      diagnostics: this.o.diagnostics,
       localSupported: this.o.localSupported ?? process.platform !== 'win32',
       timing: this.o.timing,
       streams: () => this.streams,

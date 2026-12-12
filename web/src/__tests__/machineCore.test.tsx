@@ -84,9 +84,12 @@ describe('terminal service row', () => {
     expect(coreRow()!.textContent).toContain('kept as a fallback');
   });
 
-  it('none before a service answered', async () => {
+  it('still shows the row before a service answered so startup errors stay visible', async () => {
     await render(machine({ state: 'starting' }));
-    expect(coreRow()).toBeNull();
+    const r = coreRow()!;
+    expect(r).not.toBeNull();
+    expect(r.querySelector('[data-kind]')).toBeNull();
+    expect(r.querySelector('[data-status]')?.getAttribute('data-status')).toBe('busy');
   });
 
   it('versions drop only the built-in prefix', () => {

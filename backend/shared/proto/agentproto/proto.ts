@@ -111,6 +111,8 @@ export const Op = {
   TermOpen: 'term.open',
   /** Negotiates an alternate multiplexed transport (e.g. QUIC) over an existing session. */
   TransportUpgrade: 'transport.upgrade',
+  /** Reads the redacted tail of an allowlisted machine log file (capped at 64 KiB). */
+  Logs: 'logs',
 } as const;
 export type Op = (typeof Op)[keyof typeof Op];
 
@@ -218,6 +220,9 @@ export interface Header {
   sessions?: boolean;
   // transport.upgrade
   transport_upgrade?: TransportUpgradeRequest;
+  // logs
+  log?: string;
+  max_bytes?: number;
 }
 
 /** The first line written back by the acceptor. */
@@ -250,6 +255,18 @@ export interface Reply {
   plugin_length?: number;
   entries_length?: number;
   transport_upgrade?: TransportUpgradeReply;
+  logs?: LogsReply;
+}
+
+export interface LogsReply {
+  /** Allowlisted log names on this machine (e.g. 'node.log', 'chat-host.log', 'code-server.log'). */
+  sources: string[];
+  /** Selected log source name. */
+  name: string;
+  /** Machine-side redacted UTF-8 tail (at most 64 KiB). */
+  text: string;
+  /** True when only the trailing bytes of a larger file were returned. */
+  truncated: boolean;
 }
 
 export interface TransportUpgradeRequest {

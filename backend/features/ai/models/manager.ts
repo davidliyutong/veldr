@@ -21,6 +21,7 @@ import { join } from 'node:path';
 import { ensurePrivateDirSync, userCacheDir } from '#shared/host/hostdirs.ts';
 import { SLUG } from '#shared/lib/brand.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { classifySystemError } from '#shared/lib/syserr.ts';
 import { Fail } from '#kernel/fail.ts';
 import type { FetchLike } from '../providers/types.ts';
 import {
@@ -570,9 +571,10 @@ export class ModelManager {
         if (stillCurrent) this.emitRun(run, { state: 'not_installed' });
         return;
       }
-      const code = e instanceof Fail ? e.code : 'provider_error';
+      const sys = classifySystemError(e);
+      const code = e instanceof Fail ? e.code : (sys?.code ?? 'provider_error');
       for (const id of run.ids) this.lastErrors.set(id, code);
-      this.logger(`ai model ${run.ids.join(' + ')}: download failed (${code})`);
+      this.logger(`ai model ${run.ids.join(' + ')}: download failed (${code}): ${(e as Error)?.message ?? String(e)}`);
       this.emitRun(run, { state: 'error', error: code });
     }
   }

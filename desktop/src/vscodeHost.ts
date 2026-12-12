@@ -16,8 +16,9 @@
 import { createHash } from 'node:crypto';
 import type { WebPreferences, WindowOpenHandlerResponse } from 'electron';
 import type { ChannelHead } from '../../backend/kernel/hublink/bridge';
-import type { ViewRect, VscodeOpenArgs, VscodeViewFocus } from '../../web/src/host/contract';
+import type { ViewRect, VscodeOpenArgs, VscodeViewCrash, VscodeViewFocus } from '../../web/src/host/contract';
 import { channels } from './bridge';
+import type { ShellDiagnosticInput } from './diagnostics';
 import { codeHostForLabels, codeOriginForLabels, codePartitionForLabels, DNS_LABEL_RE } from './origin';
 import { allowCodePermission, isExternal, vscodeViewPreferences } from './policy';
 import {
@@ -128,6 +129,11 @@ export interface VscodeWebContentsLike extends LifecycleWebContentsLike {
   on(event: 'media-paused', listener: () => void): void;
   on(event: 'devtools-opened', listener: () => void): void;
   on(event: 'devtools-closed', listener: () => void): void;
+  on(
+    event: 'did-fail-load',
+    listener: (event: unknown, errorCode: number, errorDescription: string, validatedURL: string, isMainFrame: boolean) => void,
+  ): void;
+  on(event: 'render-process-gone', listener: (event: unknown, details: { reason: string; exitCode: number }) => void): void;
   on(event: 'destroyed', listener: () => void): void;
 }
 
@@ -155,6 +161,8 @@ export interface VscodeHostDeps {
   createView(webPreferences: WebPreferences): VscodeWebContentsViewLike;
   openExternal(url: string): void;
   getZoomFactor?: () => number;
+  /** Optional diagnostic sink for VS Code renderer crashes and load failures. */
+  onDiagnostic?: (entry: ShellDiagnosticInput) => void;
   now?: () => number;
   setTimer?: TimerScheduler;
 }
@@ -551,6 +559,55 @@ export class VscodeHost {
     wc.on('devtools-closed', () => {
       entry.devtoolsOpen = false;
       this.scheduler.sweep();
+    });
+
+    wc.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      // -3 (ERR_ABORTED) is a cancelled navigation.
+      if (entry.tearingDown || isMainFrame === false || errorCode === -3) return;
+      const desc = String(errorDescription || errorCode);
+      this.deps.onDiagnostic?.({
+        channel: 'shell:vscode',
+        level: 'warn',
+        code: Number.isInteger(errorCode) ? String(errorCode) : 'did-fail-load',
+        message: `VS Code view ${entry.viewId} (${entry.info.machineId}) failed to load: ${desc}`,
+        ...(typeof validatedURL === 'string' && validatedURL ? { detail: validatedURL } : {}),
+      });
+      entry.view?.setVisible(false);
+      const win = this.deps.getWindow(entry.windowId);
+      if (win && !win.isDestroyed()) {
+        const payload: VscodeViewCrash = {
+          viewId: entry.viewId,
+          machineId: entry.info.machineId,
+          reason: 'did-fail-load',
+          ...(Number.isInteger(errorCode) ? { errorCode } : {}),
+          description: desc.slice(0, 512),
+        };
+        win.send(channels.vscodeViewCrash, payload);
+      }
+    });
+
+    wc.on('render-process-gone', (_event, details) => {
+      if (entry.tearingDown || details?.reason === 'clean-exit') return;
+      const reason = String(details?.reason || 'crashed');
+      const exitCode = Number.isInteger(details?.exitCode) ? details.exitCode : undefined;
+      this.deps.onDiagnostic?.({
+        channel: 'shell:vscode',
+        level: 'error',
+        code: reason,
+        message: `VS Code view ${entry.viewId} (${entry.info.machineId}) renderer gone (${reason}${exitCode !== undefined ? `, exit ${exitCode}` : ''})`,
+        ...(entry.url ? { detail: entry.url } : {}),
+      });
+      entry.view?.setVisible(false);
+      const win = this.deps.getWindow(entry.windowId);
+      if (win && !win.isDestroyed()) {
+        const payload: VscodeViewCrash = {
+          viewId: entry.viewId,
+          machineId: entry.info.machineId,
+          reason,
+          ...(exitCode !== undefined ? { exitCode } : {}),
+        };
+        win.send(channels.vscodeViewCrash, payload);
+      }
     });
 
     wc.on('destroyed', () => {

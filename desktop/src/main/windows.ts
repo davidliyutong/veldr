@@ -226,6 +226,25 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     win.on('blur', syncMenu);
     // Folders opened from now on wait for the next page, which asks for them;
     // this runs before that page can.
+    win.webContents.on('render-process-gone', (_ev, details) => {
+      if (details?.reason === 'clean-exit') return;
+      state.diagnostics.record({
+        channel: 'shell:window',
+        level: 'error',
+        code: details?.reason || 'crashed',
+        message: `main window renderer gone (${details?.reason || 'crashed'}, exit ${details?.exitCode ?? -1})`,
+      });
+    });
+    win.webContents.on('did-fail-load', (_ev, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (isMainFrame === false || errorCode === -3) return;
+      state.diagnostics.record({
+        channel: 'shell:window',
+        level: 'error',
+        code: String(errorCode),
+        message: `main window failed to load (${errorDescription || errorCode})`,
+        ...(validatedURL ? { detail: validatedURL } : {}),
+      });
+    });
     win.webContents.on('did-start-navigation', (details) => {
       if (details.isMainFrame && !details.isSameDocument) {
         state.folders.takenBy(undefined);
@@ -387,6 +406,25 @@ export function createWindowController(state: MainState, onFail: (error: unknown
     });
     const entry: DetachedEntry = { key, hubId: callerHubId, win, guard: g, docking: false };
     state.detachedWindows.set(key, entry);
+    win.webContents.on('render-process-gone', (_ev, details) => {
+      if (details?.reason === 'clean-exit') return;
+      state.diagnostics.record({
+        channel: 'shell:window',
+        level: 'error',
+        code: details?.reason || 'crashed',
+        message: `detached window ${key} renderer gone (${details?.reason || 'crashed'}, exit ${details?.exitCode ?? -1})`,
+      });
+    });
+    win.webContents.on('did-fail-load', (_ev, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (isMainFrame === false || errorCode === -3) return;
+      state.diagnostics.record({
+        channel: 'shell:window',
+        level: 'error',
+        code: String(errorCode),
+        message: `detached window ${key} failed to load (${errorDescription || errorCode})`,
+        ...(validatedURL ? { detail: validatedURL } : {}),
+      });
+    });
     if (callerHubId !== DEFAULT_LOCAL_HUB_ID) {
       state.remoteHubs?.attachWindow(detachedWindowId(key), callerHubId);
     }

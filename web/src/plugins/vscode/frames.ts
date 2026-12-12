@@ -44,9 +44,20 @@ interface FramesState {
   windows: Record<string, string>;
   /** Currently focused isolated native VS Code view (`viewId` === `frameKey`). */
   nativeFocused?: string;
+  /** Crash or load-failure info by frameKey, cleared when the view reloads or is removed. */
+  crashed: Record<string, { reason: string; detail?: string }>;
 }
 
-export const useFrames = create<FramesState>(() => ({ frames: {}, shown: {}, stopped: {}, windows: {} }));
+export const useFrames = create<FramesState>(() => ({ frames: {}, shown: {}, stopped: {}, windows: {}, crashed: {} }));
+
+export function setFrameCrashed(k: string, crash?: { reason: string; detail?: string }): void {
+  useFrames.setState((s) => {
+    const next = { ...s.crashed };
+    if (crash) next[k] = crash;
+    else delete next[k];
+    return { crashed: next };
+  });
+}
 
 /**
  * The frames to keep: one for each pane on screen whose machine has
@@ -262,7 +273,10 @@ export function reloadFrame(m: string, id: string) {
   const fr = useFrames.getState().frames[k];
   if (!fr) return;
   unbind(k);
-  useFrames.setState((s) => ({ frames: { ...s.frames, [k]: { ...fr, load: fr.load + 1 } } }));
+  useFrames.setState((s) => {
+    const { [k]: _, ...crashed } = s.crashed ?? {};
+    return { frames: { ...s.frames, [k]: { ...fr, load: fr.load + 1 } }, crashed };
+  });
 }
 
 /** Marks a machine's code-server stopped from this page: its frames go and
@@ -284,6 +298,14 @@ export function forgetNativeFrames(keep: Record<string, Frame>) {
       unbind(k);
     }
   }
+  const crashedEntries = Object.entries(s.crashed ?? {});
+  if (crashedEntries.some(([k]) => !(k in keep))) {
+    const nextCrashed: Record<string, { reason: string; detail?: string }> = {};
+    for (const [k, v] of crashedEntries) {
+      if (k in keep) nextCrashed[k] = v;
+    }
+    useFrames.setState({ crashed: nextCrashed });
+  }
   if (s.nativeFocused && !(s.nativeFocused in keep)) {
     setNativeFocused(undefined);
   }
@@ -295,5 +317,5 @@ export function resetFrames() {
   asked.clear();
   loaded.clear();
   focusing.clear();
-  useFrames.setState({ frames: {}, shown: {}, stopped: {}, windows: {}, nativeFocused: undefined });
+  useFrames.setState({ frames: {}, shown: {}, stopped: {}, windows: {}, nativeFocused: undefined, crashed: {} });
 }

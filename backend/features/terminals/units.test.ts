@@ -246,3 +246,65 @@ test("programs start without the core's session and socket, the shell as the nod
     await stop();
   }
 });
+
+test('lifecycle.ensure and POST /api/m/:id/hc/start preserve classified no_space and redacted detail', async () => {
+  const { terminalsFeature } = await import('./hub.ts');
+  const { testHub, testMachines, localSpec, agentDialer, running, waitFor } = await import('#kernel/testing.ts');
+  const { Op, writeLine } = await import('#shared/proto/agentproto/index.ts');
+  const rawSecret = 'sk-ant-api03-verysecretvalue1234567890abcd';
+  const machines = testMachines([localSpec()], {
+    dial: agentDialer({
+      serve: async (h, c) => {
+        if (h.op === Op.HC && h.action === 'status') {
+          await writeLine(c.stream, {
+            ok: true,
+            hc: { running: false, kind: 'internal', atomic_ensure: true },
+          });
+          return;
+        }
+        if (h.op === Op.HC && h.action === 'ensure') {
+          await writeLine(c.stream, {
+            ok: false,
+            code: 'no_space',
+            error: `ENOSPC: no space left on device (token ${rawSecret})`,
+            detail: `ENOSPC: no space left on device (token ${rawSecret})`,
+          });
+          return;
+        }
+        await writeLine(c.stream, { ok: false, error: 'unexpected op' });
+      },
+    }),
+  });
+  const tc = testHub({ features: [terminalsFeature()], machines });
+  const stop = running(tc.hub);
+  try {
+    await waitFor('ready', () => machines.get('local')!.ready);
+    const res = await tc.request('POST', '/api/m/local/hc/start');
+    expect(res.status).toBe(507);
+    const body = (await res.json()) as { error: string; detail?: string };
+    expect(body.error).toBe('no_space');
+    expect(body.detail).toContain('ENOSPC');
+    expect(body.detail).not.toContain(rawSecret);
+    expect(body.detail).toContain('[key]');
+
+    // Also verify websocket subscription surfaces backend error + HCState.error.
+    const { TestClient } = await import('./testing.ts');
+    const c = await TestClient.open(tc);
+    c.send({ t: 'sub', m: 'local' });
+    let msg = await c.until('backend');
+    while (msg.state !== 'error') msg = await c.until('backend');
+    expect(msg.code).toBe('no_space');
+    expect(String(msg.detail ?? '')).toContain('ENOSPC');
+    expect(String(msg.detail ?? '')).not.toContain(rawSecret);
+    await waitFor('hc error', () => machines.get('local')!.state().hc?.state === 'error');
+    const hc = machines.get('local')!.state().hc;
+    expect(hc?.state).toBe('error');
+    expect(hc?.code).toBe('no_space');
+    expect(hc?.error?.code).toBe('no_space');
+    expect(hc?.error?.detail).toContain('ENOSPC');
+    expect(hc?.error?.detail).not.toContain(rawSecret);
+    c.close();
+  } finally {
+    await stop();
+  }
+});

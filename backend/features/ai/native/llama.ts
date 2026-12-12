@@ -283,9 +283,13 @@ export class LlamaWorkerManager {
     this.loadedText = '';
     this.fimLoadInFlight = null;
 
+    let stderrTail = '';
     child.stderr?.on('data', (chunk: Buffer) => {
       const line = chunk.toString('utf8').trim();
-      if (line) this.logger(`ai llama-worker: ${line.slice(0, 240)}`);
+      if (line) {
+        stderrTail = (stderrTail ? `${stderrTail}\n${line}` : line).slice(-1024);
+        this.logger(`ai llama-worker: ${line.slice(0, 240)}`);
+      }
     });
     child.stdin?.on('error', () => {});
 
@@ -311,18 +315,27 @@ export class LlamaWorkerManager {
       this.bumpIdle();
     });
 
-    const onExit = () => {
+    let exited = false;
+    const onExit = (code?: number | null | Error, signal?: NodeJS.Signals | null) => {
+      if (exited) return;
+      exited = true;
       rl.close();
-      if (this.proc === child) this.proc = null;
+      const wasActive = this.proc === child;
+      if (wasActive) this.proc = null;
       this.loadedFim = '';
       this.loadedText = '';
       this.fimLoadInFlight = null;
+      if (wasActive && (code instanceof Error || (code !== 0 && code !== null) || signal)) {
+        const why = code instanceof Error ? code.message : signal ? `signal ${signal}` : `exit code ${code}`;
+        const tail = stderrTail ? ` (${stderrTail.split('\n').at(-1)})` : '';
+        this.logger(`ai llama-worker: exited unexpectedly (${why})${tail}`);
+      }
       const err = new Fail('provider_error', 502, 'llama worker exited unexpectedly');
       for (const w of this.pending.values()) w.reject(err);
       this.pending.clear();
     };
-    child.once('exit', onExit);
-    child.once('error', onExit);
+    child.once('exit', (code, signal) => onExit(code, signal));
+    child.once('error', (e) => onExit(e));
 
     try {
       const hello = await this.rpc({ op: 'hello' }, AbortSignal.timeout(this.helloTimeoutMs));

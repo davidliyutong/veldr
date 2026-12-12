@@ -8,6 +8,7 @@ import type { Access } from './access/index.ts';
 import { Caller } from './access/caller.ts';
 import { call, open } from './agent.ts';
 import type { Audit } from './audit.ts';
+import { DiagnosticHub } from './diagnostics/ring.ts';
 import type { Store as Settings } from './config/settings/index.ts';
 import { enableSetting, type FeatureContext, type FeatureDef, type ServiceOptions } from './feature.ts';
 import { Fail, featureOff } from './fail.ts';
@@ -28,6 +29,8 @@ export interface HubOptions {
   machines: Machines;
   settings: Settings;
   features: readonly FeatureDef[];
+  /** Optional shared bounded diagnostic ring buffer (created if omitted). */
+  diagnostics?: DiagnosticHub;
 }
 
 export interface Hub {
@@ -37,6 +40,8 @@ export interface Hub {
    * only, with no backend feature events. */
   readonly uiPages: Pages;
   readonly machines: Machines;
+  /** Bounded diagnostic ring buffer for hub, machine, feature, and audit events. */
+  readonly diagnostics: DiagnosticHub;
   /** Answers a request. */
   fetch(req: Request, peer: Peer): Promise<Response>;
   /** Runs the machines and the features' services until signal ends. */
@@ -79,15 +84,18 @@ function checkOverlaps(mounts: ReadonlyArray<{ feature: FeatureDef; prefix: stri
 }
 
 export function createHub(o: HubOptions): Hub {
+  const diagnostics = o.diagnostics ?? new DiagnosticHub();
+  const audit = diagnostics.wrapAudit(o.audit);
   const http = new Http({
     guard: o.guard,
-    audit: o.audit,
+    audit,
     access: o.access,
     logger: o.logger,
     machine: (id) => o.machines.get(id),
+    diagnostics,
   });
-  const pages = new Pages({ logger: o.logger, audit: o.audit });
-  const uiPages = new Pages({ logger: o.logger, audit: o.audit, trackActive: false });
+  const pages = new Pages({ logger: o.logger, audit });
+  const uiPages = new Pages({ logger: o.logger, audit, trackActive: false });
   const services: Array<{ name: string; feature: FeatureDef; fn: (signal: AbortSignal) => Promise<void>; whileEnabled: boolean }> = [];
   const enabledCleanups = new Set<() => void>();
   const forgetters: Array<(id: string) => void> = [];
@@ -223,13 +231,14 @@ export function createHub(o: HubOptions): Hub {
       return sub;
     };
     const prefix = f.audit ?? f.id;
+    const featureLogger = diagnostics.asLogger(`feature:${f.id}`, { source: 'feature', pluginId: f.id }, o.logger);
     const ctx: FeatureContext = {
       id: f.id,
-      logger: o.logger,
+      logger: featureLogger,
       machines: o.machines,
       settings: o.settings,
       pages,
-      audit: o.audit,
+      audit,
       enabledFor: () => enabled(f),
       api: route(`/api/p/${f.id}`),
       machineApi: route(`/api/m/:id/p/${f.id}`),
@@ -326,6 +335,7 @@ export function createHub(o: HubOptions): Hub {
     pages,
     uiPages,
     machines: o.machines,
+    diagnostics,
     fetch: (req, peer) => Promise.resolve(http.app.fetch(req, peer)),
     async run(signal) {
       try {

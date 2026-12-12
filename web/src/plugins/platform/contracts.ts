@@ -468,3 +468,24 @@ export interface FileWatchApi {
 }
 
 export const FileWatchService = createServiceToken<FileWatchApi>('files.watch');
+
+// ---- OutputService ----
+
+export interface OutputLogEntry {
+  readonly channel?: string;
+  readonly level?: 'info' | 'warn' | 'error';
+  readonly code?: string;
+  readonly pluginId?: string;
+  readonly machineId?: string;
+  readonly message: string;
+  readonly detail?: string;
+}
+
+export interface OutputApi {
+  /** Opens the Output panel (in its placed location, bottom dock by default), optionally selecting a channel. */
+  open(channel?: string): void;
+  /** Records a redacted diagnostic entry into the local UI output stream. */
+  log(entry: OutputLogEntry): void;
+}
+
+export const OutputService = createServiceToken<OutputApi>('output.diagnostics');

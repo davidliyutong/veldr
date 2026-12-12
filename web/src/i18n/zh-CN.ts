@@ -18,6 +18,7 @@ import { zhCN as databasesZhCN } from '../plugins/databases/i18n/zh-CN';
 import { zhCN as collabZhCN } from '../plugins/collab/i18n/zh-CN';
 import { zhCN as pdfZhCN } from '../plugins/pdf/i18n/zh-CN';
 import { zhCN as basketZhCN } from '../plugins/basket/i18n/zh-CN';
+import { zhCN as outputZhCN } from '../plugins/output/i18n/zh-CN';
 import { zhCN as aiProvidersZhCN } from '../ai/i18n/zh-CN';
 import { zhCN as conversationZhCN } from '../conversation/i18n/zh-CN';
 import { zhCN as mentionsZhCN } from '../mentions/i18n/zh-CN';
@@ -156,6 +157,7 @@ export const zhCN: Messages = {
     '这台电脑没有 ssh，应用要用它连接 ssh 机器。Windows 上请添加可选功能“OpenSSH 客户端”（设置 › 系统 › 可选功能）；Linux 上请安装 openssh-client 软件包（Debian、Ubuntu）或 openssh（Fedora、Arch、Alpine）。装好后机器会自动连接。',
   'machine.failure.build_unavailable':
     '无法获得机器端构建：机器无法从发布页下载它，这台电脑的机器端构建目录（--agent-dir）和缓存中也没有，且无法下载。请把发布页中适用于这台机器的机器端构建放入该目录，或让这台电脑或机器能访问发布页。',
+  'machine.failure.no_space': '这台机器的磁盘空间已满，无法安装或启动节点。请清理用户主目录的磁盘空间后重试。',
   'machine.error.unknown': '这台机器已不在列表中。',
   'machine.error.local': '本机不能这样修改。',
   'machine.error.save': '无法保存机器列表文件。',
@@ -349,6 +351,14 @@ export const zhCN: Messages = {
   'backend.not_installed': '这台机器上没有安装终端服务。',
   'backend.stop_failed': '终端服务未能停止。',
   'backend.transport': '机器没有响应。',
+  'backend.no_space': '终端无法启动：远程主机磁盘空间已满。',
+  'backend.read_only_fs': '终端无法启动：主机文件系统为只读。',
+  'backend.denied': '终端无法启动：主机权限不足。',
+  'backend.corrupt_store': '终端无法启动：终端服务数据库已损坏。',
+  'backend.busy': '终端无法启动：主机上的文件或数据库正忙。',
+  'backend.limit_exhausted': '终端无法启动：主机文件描述符或进程数已达上限。',
+  'backend.path_too_long': '终端无法启动：主机上的套接字或文件路径过长。',
+  'backend.not_found': '终端无法启动：主机上缺少所需的文件或目录。',
   'pane.rename': '{label} · 双击重命名 · 拖动标题栏可移动窗格',
   'pane.toolbar': '窗格：{title}',
   'pane.moveFailed': '移动窗格失败：{error}',
@@ -928,6 +938,8 @@ export const zhCN: Messages = {
   'core.state.ready': '运行中',
   'core.state.starting': '正在启动',
   'core.state.error': '未运行',
+  'core.state.idle': '空闲',
+  'core.technicalDetails': '技术详情',
   'core.pending': '这台机器设置为启动另一种终端服务，下次启动终端服务时生效：请在“故障排查”中停止它再重新启动（停止会结束它的所有终端）。',
   'core.pendingSetting': '查看该设置',
   'core.fallbackNote': 'herdr-core 是之前版本的外部终端服务，暂作回退保留，将在未来的某个版本中移除。',
@@ -1271,6 +1283,7 @@ export const zhCN: Messages = {
   'command.transfers.show': '显示传输',
   'command.agent.handTo': '交给智能体',
   'command.view.panel.basket': '显示上下文篮',
+  'command.view.panel.output': '显示输出',
   // database viewer plugin
   'settings.plugins.databases.enabled': '数据库查看器',
   'settings.plugins.databases.enabled.desc': '通过数据库标签页查看 PostgreSQL、MySQL、MongoDB 与节点 SQLite 数据库（默认关闭）。',
@@ -1817,6 +1830,7 @@ export const zhCN: Messages = {
   ...collabZhCN,
   ...pdfZhCN,
   ...basketZhCN,
+  ...outputZhCN,
   ...aiProvidersZhCN,
   ...conversationZhCN,
   ...mentionsZhCN,

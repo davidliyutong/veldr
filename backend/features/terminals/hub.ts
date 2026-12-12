@@ -18,7 +18,8 @@ import type { Client } from '#kernel/http/env.ts';
 import { readDocOnce, type Backend } from './backend.ts';
 import { createTerminalControl, type TerminalControl } from './control.ts';
 import { Switchboard } from './switchboard.ts';
-import { hcStatus, online, type HCSource } from './lifecycle.ts';
+import { hcStatus, online, type EnsureResult, type HCSource } from './lifecycle.ts';
+import { classifyErrnoName } from '#shared/lib/syserr.ts';
 import { Code } from './messages.ts';
 import { Opens } from './open.ts';
 import { SSH_ENV, TERMINAL_CORE, settings } from './settings.ts';
@@ -189,17 +190,20 @@ export function terminalsFeature(o: TerminalsOptions = {}): TerminalsFeature {
         const signal = bounded(c.req.raw, timing.actionMs);
         const b = h.backend(m.id);
         b.stopped = action === 'stop';
-        let code = '';
+        let res: EnsureResult = { code: '' };
         if (action === 'stop') {
           try {
             await b.stopCore(signal);
-          } catch {
-            code = 'transport';
+          } catch (e) {
+            res = { code: 'transport', detail: (e as Error)?.message };
           }
-        } else code = await b.ensure(action === 'restart', signal);
+        } else res = await b.ensure(action === 'restart', signal);
         b.wakeUp();
-        ctx.audit.log(c.var.who, `hc.${action}`, { machine: m.id, ...(code ? { error: code } : {}) });
-        if (code) throw new Fail(code, 502);
+        ctx.audit.log(c.var.who, `hc.${action}`, { machine: m.id, ...(res.code ? { error: res.code } : {}) });
+        if (res.code) {
+          const status = classifyErrnoName(res.code, res.detail ?? res.code)?.httpStatus ?? 502;
+          throw new Fail(res.code, status, res.detail || res.code, res.detail ? { detail: res.detail } : {});
+        }
         try {
           return c.json(await hcStatus(m, signal, timing.actionMs, coreChoice(m)));
         } catch {

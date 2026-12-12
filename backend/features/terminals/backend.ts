@@ -15,6 +15,7 @@
 // terminals) and nobody else why it has no connection.
 import type { Duplex } from 'node:stream';
 import type { Logger } from '#shared/lib/log.ts';
+import { defaultRedactor } from '#shared/lib/redact.ts';
 import { retryDelay } from '#shared/lib/wait.ts';
 import { isChatHostName, Op, type CoreChoice, type CoreKind } from '#shared/proto/agentproto/index.ts';
 import {
@@ -32,7 +33,7 @@ import type { Machine } from '#kernel/machines/machine.ts';
 import type { Machines } from '#kernel/machines/manager.ts';
 import type { HCState } from '#kernel/machines/spec.ts';
 import { Agents, followAgents, type AgentHost } from './agents.ts';
-import { ensure, hcAction, hcStatus, online, type LifecycleDeps } from './lifecycle.ts';
+import { ensure, hcAction, hcStatus, online, type EnsureResult, type LifecycleDeps } from './lifecycle.ts';
 import { Code, type BackendState } from './messages.ts';
 import {
   cleanForeground,
@@ -163,6 +164,7 @@ export class Backend implements AgentHost {
 
   private state: BackendState = 'starting';
   private code = '';
+  private detail = '';
   private version = '';
   private kind: CoreKind | '' = '';
   /** The machine was removed: the backend publishes nothing more (a machine
@@ -264,6 +266,7 @@ export class Backend implements AgentHost {
       m: this.id,
       state: this.state,
       code: this.code,
+      ...(this.detail ? { detail: this.detail } : {}),
       version: this.version,
       ...(this.kind ? { kind: this.kind } : {}),
     };
@@ -305,9 +308,10 @@ export class Backend implements AgentHost {
       // Without a connection while only the hub or passive subscribers
       // followed (no core ran, none was started for them): the
       // subscriber's try starts one, now, which the others hear of too.
-      const told = this.state !== 'starting' || this.code !== '';
+      const told = this.state !== 'starting' || this.code !== '' || this.detail !== '';
       this.state = 'starting';
       this.code = '';
+      this.detail = '';
       this.wakeup.wake();
       if (told) for (const o of this.subs) if (o !== c) o.send(JSON.stringify(this.stateMsg()));
     } else if (passive && this.run && this.state !== 'ready') this.wakeup.wake();
@@ -385,8 +389,8 @@ export class Backend implements AgentHost {
     this.ensured = true;
     const run = this.run;
     if (!run) return;
-    void this.ensure(false, AbortSignal.any([run.signal, this.d.signal])).then((code) => {
-      if (code) this.d.logger(`term ${this.id}: ${code}`);
+    void this.ensure(false, AbortSignal.any([run.signal, this.d.signal])).then((res) => {
+      if (res.code) this.d.logger(`term ${this.id}: ${res.code}${res.detail ? `: ${res.detail}` : ''}`);
     });
   }
 
@@ -418,11 +422,11 @@ export class Backend implements AgentHost {
   }
 
   /** Brings the machine's terminal core up from the UI (lifecycle.ensure);
-   * "" or the code of why not. */
-  ensure(restart: boolean, signal: AbortSignal): Promise<string> {
+   * `{ code: '' }` or the error code + optional redacted detail of why not. */
+  ensure(restart: boolean, signal: AbortSignal): Promise<EnsureResult> {
     return this.coreAction(async () => {
       const m = this.d.machines.get(this.id);
-      if (!m || signal.aborted) return Code.Offline;
+      if (!m || signal.aborted) return { code: Code.Offline };
       return ensure(
         m,
         { restart, stopped: () => this.stopped, id: this.id, core: this.d.coreChoice?.(m), signal, timeoutMs: this.d.timing.ensureMs },
@@ -455,7 +459,12 @@ export class Backend implements AgentHost {
       this.run && (this.active() > 0 || this.state === 'ready')
         ? {
             state: this.state,
-            ...(this.code ? { code: this.code } : {}),
+            ...(this.code
+              ? {
+                  code: this.code,
+                  error: { code: this.code, ...(this.detail ? { detail: this.detail } : {}) },
+                }
+              : {}),
             ...(this.version ? { version: this.version } : {}),
             ...(this.kind ? { kind: this.kind } : {}),
           }
@@ -466,11 +475,12 @@ export class Backend implements AgentHost {
     this.d.onReady?.(m, st?.state === 'ready');
   }
 
-  private setState(state: BackendState, code: string): void {
+  private setState(state: BackendState, code: string, detail = ''): void {
     if (state !== 'ready') this.disconnected();
-    if (this.state === state && this.code === code) return;
+    if (this.state === state && this.code === code && this.detail === detail) return;
     this.state = state;
     this.code = code;
+    this.detail = detail;
     this.broadcast(this.stateMsg());
     this.publish();
   }
@@ -511,9 +521,10 @@ export class Backend implements AgentHost {
         continue;
       }
       const started = Date.now();
-      const code = await this.serve(signal).catch((e: Error) => {
+      const res = await this.serve(signal).catch((e: Error): EnsureResult => {
         this.d.logger(`term ${this.id}: ${e.message}`);
-        return Code.Lost;
+        const detail = defaultRedactor.redactLine(e.message);
+        return { code: Code.Lost, ...(detail ? { detail } : {}) };
       });
       if (signal.aborted) break;
       const cur = this.d.machines.get(this.id);
@@ -523,7 +534,7 @@ export class Backend implements AgentHost {
         backoff = t.backoffMinMs;
         continue;
       }
-      if (code === NO_CORE) {
+      if (res.code === NO_CORE) {
         backoff = t.backoffMinMs;
         // A client that is not passive subscribed meanwhile: its try
         // starts one, now.
@@ -538,7 +549,7 @@ export class Backend implements AgentHost {
         await this.wakeup.until(t.coreWaitMs, signal);
         continue;
       }
-      this.setState('error', code);
+      this.setState('error', res.code, res.detail ?? '');
       if (Date.now() - started > t.stableMs) backoff = t.backoffMinMs;
       const why = await this.wakeup.until(retryDelay(backoff), signal);
       if (why === 'woken') backoff = t.backoffMinMs;
@@ -553,21 +564,22 @@ export class Backend implements AgentHost {
     this.disconnected();
     this.state = 'starting';
     this.code = '';
+    this.detail = '';
     this.publish();
   }
 
   /** Connects to the machine's terminal core and passes its events on
-   * until the connection ends; returns the code of why. */
-  private async serve(signal: AbortSignal): Promise<string> {
+   * until the connection ends; returns the code and optional detail of why. */
+  private async serve(signal: AbortSignal): Promise<EnsureResult> {
     const t = this.d.timing;
     const m = this.d.machines.get(this.id);
-    if (!m) return Code.Offline;
+    if (!m) return { code: Code.Offline };
     // The hub and passive subscribers alone connect only to a core that
     // runs; asking whether one does tells the passive ones nothing new.
     const forClients = this.active() > 0;
     if (forClients || !this.coreless()) this.setState('starting', '');
-    const code = forClients ? await this.ensure(false, signal) : await this.coreRuns(m, signal);
-    if (code || signal.aborted) return code;
+    const res = forClients ? await this.ensure(false, signal) : await this.coreRuns(m, signal);
+    if (res.code || signal.aborted) return res;
     if (!forClients) this.setState('starting', '');
     this.ensured = forClients;
     const dial = AbortSignal.any([signal, AbortSignal.timeout(t.dialMs)]);
@@ -576,8 +588,9 @@ export class Backend implements AgentHost {
       const { conn } = await m.open({ op: Op.HCAPI }, { signal: dial, timeoutMs: t.dialMs });
       const rest = conn.reader.release();
       rw = rest === conn.stream ? conn.stream : pairDuplex(rest, conn.stream);
-    } catch {
-      return Code.Connect;
+    } catch (e) {
+      const detail = defaultRedactor.redactLine((e as Error)?.message ?? '');
+      return { code: Code.Connect, ...(detail ? { detail } : {}) };
     }
     let conn: Conn;
     let hello: Hello;
@@ -585,7 +598,8 @@ export class Backend implements AgentHost {
       ({ conn, hello } = await Conn.dial(rw, dial));
     } catch (e) {
       this.d.logger(`term ${this.id}: ${(e as Error).message}`);
-      return Code.Connect;
+      const detail = defaultRedactor.redactLine((e as Error).message);
+      return { code: Code.Connect, ...(detail ? { detail } : {}) };
     }
     const detect = new AbortController();
     const quiet = new AbortController();
@@ -595,10 +609,11 @@ export class Backend implements AgentHost {
       let subscribed: Subscribed;
       try {
         ({ events, subscribed } = await conn.subscribe({}, { signal: dial }));
-      } catch {
-        return Code.Connect;
+      } catch (e) {
+        const detail = defaultRedactor.redactLine((e as Error)?.message ?? '');
+        return { code: Code.Connect, ...(detail ? { detail } : {}) };
       }
-      if (signal.aborted) return '';
+      if (signal.aborted) return { code: '' };
       this.conn = conn;
       this.version = hello.version ?? '';
       this.kind = coreKindOf(hello);
@@ -610,6 +625,7 @@ export class Backend implements AgentHost {
       for (const addr of this.terms.keys()) this.agents.merge(addr);
       this.state = 'ready';
       this.code = '';
+      this.detail = '';
       if (this.subs.size) {
         const state = JSON.stringify(this.stateMsg());
         const snap = JSON.stringify(this.snapshotMsg());
@@ -641,10 +657,10 @@ export class Backend implements AgentHost {
         try {
           n = await events.recv(recv);
         } catch {
-          return Code.Lost;
+          return { code: Code.Lost };
         }
         // What was queued before the run ended is not the next run's.
-        if (signal.aborted) return '';
+        if (signal.aborted) return { code: '' };
         watchdog.refresh();
         try {
           this.event(n);
@@ -663,16 +679,16 @@ export class Backend implements AgentHost {
     }
   }
 
-  /** "" when the machine runs a terminal core, NO_CORE when it runs none,
-   * else why it cannot tell: the hub alone starts none. */
-  private async coreRuns(m: Machine, signal: AbortSignal): Promise<string> {
-    if (!online(m) || !m.state().info) return Code.Offline;
+  /** `{ code: '' }` when the machine runs a terminal core, `{ code: NO_CORE }`
+   * when it runs none, else why it cannot tell: the hub alone starts none. */
+  private async coreRuns(m: Machine, signal: AbortSignal): Promise<EnsureResult> {
+    if (!online(m) || !m.state().info) return { code: Code.Offline };
     const t = this.d.timing;
     try {
       const st = await hcStatus(m, AbortSignal.any([signal, AbortSignal.timeout(t.statusMs)]), t.statusMs, this.d.coreChoice?.(m));
-      return st.running ? '' : NO_CORE;
+      return { code: st.running ? '' : NO_CORE };
     } catch {
-      return Code.Offline;
+      return { code: Code.Offline };
     }
   }
 

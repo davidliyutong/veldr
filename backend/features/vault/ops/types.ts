@@ -142,6 +142,8 @@ export interface VaultHost {
   touch(): void;
   refuseProof(c: Ctx, e: unknown, p: Purpose): never;
   record(c: Ctx | null, event: string, rec: Omit<Access, 'id'>): Promise<boolean>;
+  /** Registers a released secret value with SecretRedactor until vault lock/stop. */
+  registerSecret?(value: string, tag?: string): void;
 }
 
 export const clip = (s: string | undefined, n: number) => (s && s.length > n ? s.slice(0, n) : (s ?? ''));

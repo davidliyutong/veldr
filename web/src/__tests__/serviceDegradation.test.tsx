@@ -43,6 +43,7 @@ import {
   FileWatchService,
   GitAiHooksService,
   GitRepoService,
+  OutputService,
   PdfViewerService,
   QuickDiffService,
   SearchService,
@@ -60,6 +61,7 @@ import {
   type FileWatchApi,
   type GitAiHooksApi,
   type GitRepoApi,
+  type OutputApi,
   type PdfViewerApi,
   type QuickDiffApi,
   type SearchApi,
@@ -437,6 +439,24 @@ const ALL_TOKEN_SPECS: readonly TokenSpec[] = [
         throw err;
       },
       useFileGoneLabel: () => {
+        throw err;
+      },
+    }),
+  },
+  {
+    name: 'OutputService',
+    pluginId: 'output',
+    token: OutputService,
+    makeHealthy: (): OutputApi => ({
+      open: () => {},
+      log: () => {},
+    }),
+    invokeService: (api) => (api as OutputApi).log({ level: 'info', message: 'ping' }),
+    makeThrowing: (err): OutputApi => ({
+      open: () => {
+        throw err;
+      },
+      log: () => {
         throw err;
       },
     }),

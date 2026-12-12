@@ -42,6 +42,8 @@ export interface PanelDef {
   component: ComponentType;
   /** The command that shows it (declared in backend/kernel/config/keybindings). */
   command?: string;
+  /** Default placement when the user has not moved this panel ('right' by default). */
+  defaultPlace?: 'right' | 'bottom';
   /** Its header's actions, after its title: in the right sidebar and in
    * its pane's header when it is a pane. Actions that act on what its body
    * holds (a selection, a query, the tab shown) the body draws with

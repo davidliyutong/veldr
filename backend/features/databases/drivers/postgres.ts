@@ -5,6 +5,7 @@
 // NULL), and is rolled back unless it changed exactly one row.
 import { Pool, type PoolConfig } from 'pg';
 import { Fail } from '#kernel/fail.ts';
+import { classifySystemError } from '#shared/lib/syserr.ts';
 import {
   assertSqlIdentifier,
   buildDeleteQuery,
@@ -76,6 +77,8 @@ function pgFailure(e: unknown): Fail {
   if (code === '42501') return new Fail('denied', 403, msg);
   if (code === '23505' || code === '23503' || code === '23502' || code === '23514') return new Fail(QueryFailCode.Constraint, 409, msg);
   if (code === 'ECONNREFUSED' || code === 'ETIMEDOUT' || code === 'ENOTFOUND') return new Fail('connect_failed', 502, msg);
+  const sys = classifySystemError(e);
+  if (sys) return new Fail(sys.code, sys.httpStatus, msg);
   return new Fail(QueryFailCode.QueryFailed, 400, msg);
 }
 

@@ -136,6 +136,8 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   // Machines and hub process metrics.
   r('GET', '/api/machines', 'backend'),
   r('GET', '/api/perf', 'backend'),
+  r('GET', '/api/diagnostics', 'backend'),
+  r('DELETE', '/api/diagnostics', 'backend'),
   r('GET', '/api/ssh/hosts', 'backend'),
   r('POST', '/api/machines', 'backend'),
   r('PUT', '/api/machines/order', 'backend'),
@@ -146,6 +148,8 @@ export const ROUTE_OWNERSHIP: readonly RouteOwnership[] = [
   r('PUT', '/api/m/:id/label', 'backend'),
   r('PUT', '/api/m/:id/target', 'backend'),
   r('PUT', '/api/m/:id/enabled', 'backend'),
+  r('GET', '/api/m/:id/diagnostics', 'backend'),
+  r('GET', '/api/m/:id/diagnostics/logs', 'backend'),
   r('GET', '/api/m/:id/auth', 'backend', 'ws'),
   r('GET', '/api/m/:id/auth/secret', 'backend'),
   r('DELETE', '/api/m/:id/auth/secret', 'backend'),

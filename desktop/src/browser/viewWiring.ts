@@ -146,6 +146,33 @@ export function wireBrowserWebContents(ctx: BrowserViewWiringContext, entry: Bro
       text: String(errorDescription || errorCode).slice(0, CONTRACT_LIMITS.maxNavErrorTextLen),
       url: typeof validatedURL === 'string' ? validatedURL.slice(0, CONTRACT_LIMITS.maxWebUrlLen) : undefined,
     };
+    deps.onDiagnostic?.({
+      channel: 'shell:browser',
+      level: 'warn',
+      code: Number.isInteger(errorCode) ? String(errorCode) : 'did-fail-load',
+      message: `browser view ${entry.viewId} failed to load (${entry.error.text})`,
+      ...(entry.error.url ? { detail: entry.error.url } : {}),
+    });
+    pushNavState(deps, entry);
+  });
+
+  wc.on('render-process-gone', (_event, details) => {
+    if (entry.tearingDown || details?.reason === 'clean-exit') return;
+    const reason = String(details?.reason || 'crashed');
+    const exitCode = Number.isInteger(details?.exitCode) ? details.exitCode : undefined;
+    entry.loading = false;
+    entry.error = {
+      code: exitCode,
+      text: `Renderer process crashed (${reason})`.slice(0, CONTRACT_LIMITS.maxNavErrorTextLen),
+      url: entry.url ? entry.url.slice(0, CONTRACT_LIMITS.maxWebUrlLen) : undefined,
+    };
+    deps.onDiagnostic?.({
+      channel: 'shell:browser',
+      level: 'error',
+      code: reason,
+      message: `browser view ${entry.viewId} renderer gone (${reason}${exitCode !== undefined ? `, exit ${exitCode}` : ''})`,
+      ...(entry.url ? { detail: entry.url } : {}),
+    });
     pushNavState(deps, entry);
   });
 

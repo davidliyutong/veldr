@@ -62,6 +62,11 @@
  * comes back after the holder is gone. A contract across releases, as the
  * frames are; a holder of an earlier release leaves none. */
 #define PTY_HOLDER_EXIT_SUFFIX         ".exit"
+/* Pre-reserved file created at startup (64 bytes allocated) so writing the
+ * exit record succeeds even when the filesystem fills up before exit; renamed
+ * atomically to PTY_HOLDER_EXIT_SUFFIX on child exit. */
+#define PTY_HOLDER_EXIT_RES_SUFFIX     ".exitres"
+#define PTY_HOLDER_EXIT_RES_BYTES      64u
 
 /* Client -> Holder message kinds */
 #define PTY_MSG_INPUT                  0x01u

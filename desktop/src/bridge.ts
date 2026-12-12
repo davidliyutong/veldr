@@ -116,6 +116,8 @@ export const channels = {
   vscodeReparent: HOST_ENDPOINTS['vscode.reparent'].channel,
   /** shell → page: isolated-origin VS Code view received keyboard focus. */
   vscodeViewFocus: HOST_ENDPOINTS['vscode.viewFocus'].channel,
+  /** shell → page: isolated-origin VS Code view renderer crashed or failed to load. */
+  vscodeViewCrash: HOST_ENDPOINTS['vscode.viewCrash'].channel,
   /** shell → page (macOS): whether the main window is in native full screen,
    * where macOS hides the traffic lights from the window chrome. */
   fullScreen: HOST_ENDPOINTS['titlebar.fullScreen'].channel,
@@ -176,6 +178,12 @@ export const channels = {
   downloadsReveal: HOST_ENDPOINTS['downloads.reveal'].channel,
   /** page → shell, answered: open a recorded download (never a program). */
   downloadsOpen: HOST_ENDPOINTS['downloads.open'].channel,
+  /** page → shell, answered: snapshot of desktop shell diagnostic entries. */
+  diagnosticsList: HOST_ENDPOINTS['diagnostics.list'].channel,
+  /** main page → shell, answered: clear desktop shell diagnostic entries. */
+  diagnosticsClear: HOST_ENDPOINTS['diagnostics.clear'].channel,
+  /** shell → page: live desktop shell diagnostic entry. */
+  diagnosticsEntry: HOST_ENDPOINTS['diagnostics.entry'].channel,
   /** frame → shell, any frame of the app's, remote hub's, or VS Code's origin: a channel to
    * the hub (id, path, WebSocket subprotocols; frames.ts). */
   openChannel: 'desktop:open-channel',

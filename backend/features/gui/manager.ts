@@ -269,6 +269,9 @@ export class Manager {
     d.stream?.close(); // from before a reconnect
     // The attach's status, with what start said is pending.
     d.status = attached.status ? { ...attached.status, ...(st.pending ? { pending: st.pending } : {}) } : st;
+    if (d.status?.gpu_fallback_error) {
+      this.o.logger(`gui ${m.id}: GPU display fell back to Xvfb: ${d.status.gpu_fallback_error}`);
+    }
     d.sess = sess;
     d.stream = stream;
     // The keeper is asked for below; the next change with the terminal

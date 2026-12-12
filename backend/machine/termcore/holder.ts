@@ -694,7 +694,50 @@ export function attachPtyHolder(sockPath: string, opts: AttachPtyHolderOptions &
 interface DetachReadyPayload {
   ok: boolean;
   holder_pid?: number;
+  stage?: string;
+  errno?: string;
+  errnum?: number;
   error?: string;
+}
+
+/** Structured startup error reported by pty-holder over its readiness pipe. */
+export class PtyHolderStartupError extends Error {
+  readonly stage?: string;
+  readonly code?: string;
+  readonly errno?: string;
+  readonly errnum?: number;
+
+  constructor(message: string, opts: { stage?: string; errno?: string; errnum?: number } = {}) {
+    super(message);
+    this.name = 'PtyHolderStartupError';
+    if (opts.stage) this.stage = opts.stage;
+    if (opts.errno) {
+      this.code = opts.errno;
+      this.errno = opts.errno;
+    }
+    if (typeof opts.errnum === 'number') this.errnum = opts.errnum;
+  }
+}
+
+function parseStartupFailure(stdout: string, stderr: string): PtyHolderStartupError | null {
+  for (const raw of [stdout, stderr]) {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith('{')) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as DetachReadyPayload;
+      if (parsed && parsed.ok === false) {
+        const stage = typeof parsed.stage === 'string' && parsed.stage ? parsed.stage : undefined;
+        const errno = typeof parsed.errno === 'string' && parsed.errno ? parsed.errno : undefined;
+        const errnum = typeof parsed.errnum === 'number' && Number.isInteger(parsed.errnum) ? parsed.errnum : undefined;
+        const detail = typeof parsed.error === 'string' && parsed.error ? parsed.error : trimmed;
+        const prefix = stage ? `pty-holder (${stage})` : 'pty-holder';
+        return new PtyHolderStartupError(`${prefix}: ${detail}`, { stage, errno, errnum });
+      }
+    } catch {
+      // not JSON
+    }
+  }
+  return null;
 }
 
 /** Spawns a detached `pty-holder` process with a sanitized environment, waits
@@ -797,6 +840,11 @@ async function launchAndAttach(
       const stdout = Buffer.concat(outChunks).toString('utf8').trim();
       const stderr = Buffer.concat(errChunks).toString('utf8').trim();
       if (code !== 0) {
+        const structured = parseStartupFailure(stdout, stderr);
+        if (structured) {
+          reject(structured);
+          return;
+        }
         const detail = stderr || stdout || (sig ? `signal ${sig}` : `exit code ${code}`);
         reject(new Error(`pty-holder: startup failed (${detail})`));
         return;
@@ -804,7 +852,8 @@ async function launchAndAttach(
       try {
         const parsed = JSON.parse(stdout) as DetachReadyPayload;
         if (!parsed || parsed.ok !== true) {
-          reject(new Error(`pty-holder: startup reported failure: ${parsed?.error ?? stdout}`));
+          const structured = parseStartupFailure(stdout, stderr);
+          reject(structured ?? new Error(`pty-holder: startup reported failure: ${parsed?.error ?? stdout}`));
           return;
         }
         resolve(parsed);
@@ -828,6 +877,12 @@ async function launchAndAttach(
  * beside `<addr>.sock`), for a node that comes back after the holder is gone. */
 export function exitRecordPath(sockPath: string): string {
   return `${sockPath.endsWith('.sock') ? sockPath.slice(0, -'.sock'.length) : sockPath}.exit`;
+}
+
+/** Where a live holder keeps its pre-allocated 64-byte exit reservation
+ * (native/pty-holder/protocol.h PTY_HOLDER_EXIT_RES_SUFFIX: `<addr>.exitres`). */
+export function exitReservationPath(sockPath: string): string {
+  return `${sockPath.endsWith('.sock') ? sockPath.slice(0, -'.sock'.length) : sockPath}.exitres`;
 }
 
 /** A program's exit as its holder left it: how it ended, and its pid,
@@ -857,9 +912,30 @@ export async function readExitRecord(sockPath: string): Promise<ExitRecord | und
   return m ? { exit_code: Number(m[1]), signal: Number(m[2]), pid: Number(m[3]) } : undefined;
 }
 
+/** Removes orphaned `<addr>.exitres` reservation files in dir whose holder is
+ * no longer alive (addr not in liveAddrs). Live holders' reservations stay
+ * untouched so their eventual exit record commit cannot fail with ENOSPC. */
+export async function removeOrphanExitReservations(dir: string, liveAddrs: ReadonlySet<string>): Promise<void> {
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch {
+    return;
+  }
+  const suffix = '.exitres';
+  for (const name of entries) {
+    if (!name.endsWith(suffix) || name.length <= suffix.length) continue;
+    const addr = name.slice(0, -suffix.length);
+    if (liveAddrs.has(addr)) continue;
+    await rm(posix.join(dir, name), { force: true }).catch(() => {});
+  }
+}
+
 /** Removes what holders left in dir of exits: `*.exit` and their temporary
- * files (those older than olderThanMs only, when given). */
-export async function removeExitRecords(dir: string, olderThanMs = 0): Promise<void> {
+ * files (those older than olderThanMs only, when given). Never deletes
+ * `*.exitres` unless liveAddrs is provided, in which case only orphaned
+ * reservations (not in liveAddrs) are removed. */
+export async function removeExitRecords(dir: string, olderThanMs = 0, liveAddrs?: ReadonlySet<string>): Promise<void> {
   let entries: string[];
   try {
     entries = await readdir(dir);
@@ -874,6 +950,9 @@ export async function removeExitRecords(dir: string, olderThanMs = 0): Promise<v
       if (!st || Date.now() - st.mtimeMs <= olderThanMs) continue;
     }
     await rm(p, { force: true }).catch(() => {});
+  }
+  if (liveAddrs) {
+    await removeOrphanExitReservations(dir, liveAddrs);
   }
 }
 
@@ -1013,7 +1092,11 @@ export function stopHolderAt(sockPath: string, timeoutMs = STOP_CLOSE_TIMEOUT_MS
  * version). */
 export async function stopHoldersAndOrphans(holders: readonly PtyHolderClient[], ...dirs: string[]): Promise<void> {
   await Promise.allSettled(holders.map((h) => h.stop()));
-  for (const dir of dirs) await Promise.allSettled((await holderSockets(dir)).map((s) => stopHolderAt(s.sockPath)));
+  const empty = new Set<string>();
+  for (const dir of dirs) {
+    await Promise.allSettled((await holderSockets(dir)).map((s) => stopHolderAt(s.sockPath)));
+    await removeOrphanExitReservations(dir, empty);
+  }
 }
 
 const EXEC_REPLAY_TIMEOUT_MS = 1000;

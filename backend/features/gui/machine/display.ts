@@ -23,6 +23,7 @@ import { closeSync, constants, openSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { DATA_DIR_NAME } from '#shared/lib/brand.ts';
+import { defaultRedactor } from '#shared/lib/redact.ts';
 import { HOSTS_DIR } from '#shared/host/hostdirs.ts';
 import { GUIDisplay, type GUIPending, type GUIProc, type GUIStatus } from '#shared/proto/agentproto/index.ts';
 import { tryLock, unlock } from '#machine/sys/fs.ts';
@@ -388,6 +389,10 @@ export class Display {
   private async gpuFields(out: GUIStatus, n?: number): Promise<void> {
     const gpuDisplay = (await this.gpuDisplay()) !== null;
     if (gpuDisplay) out.gpu_display = true;
+    if (this.accelErr) {
+      const clean = defaultRedactor.redactLine(this.accelErr);
+      if (clean) out.gpu_fallback_error = clean;
+    }
     const gpus = await nvidiaGPUs(this.o.gpu ?? GPU_PATHS);
     if (gpus.length) out.gpus = gpus;
     if (n !== undefined && out.running && out.kind === GUIDisplay.Xwayland) {

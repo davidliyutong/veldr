@@ -39,4 +39,5 @@ export const en = {
   'code.stopConfirm': 'Stop VS Code',
   'code.stopDone': 'VS Code on {machine} was stopped.',
   'code.stopFailed': 'VS Code on {machine} could not be stopped: {error}',
+  'code.crashed': 'The VS Code view stopped unexpectedly ({detail}).',
 } as const;

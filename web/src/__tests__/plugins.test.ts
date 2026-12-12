@@ -192,6 +192,7 @@ describe('plugins', () => {
       'databases',
       'collab',
       'basket',
+      'output',
     ]);
     expect(pluginOn(git)).toBe(true);
     setValue('plugins.git.enabled', false);

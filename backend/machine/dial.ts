@@ -2,22 +2,20 @@
 // and output piped to the node, which it starts when none answers, or
 // takes over from when the one that answers is of an older build), `node
 // stop` and the takeover's hello.
-import { spawn } from 'node:child_process';
-import { closeSync, openSync, readdirSync, renameSync, statSync } from 'node:fs';
+import { readdirSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { posix } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { dirsFor, makeDirs, type Dirs } from '#shared/host/hostdirs.ts';
+import { nodeReadyFail, startDetachedNode, type NodeReadyResult, type StartedNode } from '#shared/host/nodestart.ts';
 import type { Logger } from '#shared/lib/log.ts';
+import { failFromSystemError } from '#shared/lib/syserr.ts';
 import { Reader } from '#shared/lib/streamio.ts';
 import { NodeOp, newer, readLine, writeLine, type NodeHello, type NodeInfo, type Reply } from '#shared/proto/agentproto/index.ts';
 import { pairDuplex } from '#shared/proto/yamux.ts';
 import { selfCommand, selfInfo } from './self.ts';
 
 export const nodeSocket = (run: string): string => posix.join(run, 'node.sock');
-
-/** A node's log moves to node.old.log at this size when a node starts. */
-const NODE_LOG_MAX = 1 << 20;
 
 /** Connects to the node on sock, says hello and returns the connection
  * (what follows the reply) and the node's build. */
@@ -59,28 +57,15 @@ export async function askTakeover(sock: string, me: NodeInfo): Promise<void> {
 }
 
 /** Starts `node` of this build in a session of its own, its output in the
- * host directory's node.log, and does not wait for it. */
-export function startNode(instance: string, dirs: Dirs, takeover: boolean, command = selfCommand()): void {
-  const hostDir = dirs.host;
-  const log = posix.join(hostDir, 'node.log');
-  try {
-    if (statSync(log).size > NODE_LOG_MAX) renameSync(log, posix.join(hostDir, 'node.old.log'));
-  } catch {
-    // no log yet
-  }
-  const fd = openSync(log, 'a', 0o600);
-  try {
-    const [exe, ...args] = command;
-    const p = spawn(exe, [...args, 'node', '--instance', instance, ...(takeover ? ['--takeover'] : [])], {
-      detached: true,
-      stdio: ['ignore', fd, fd],
-      cwd: dirs.home,
-    });
-    p.on('error', () => {});
-    p.unref();
-  } finally {
-    closeSync(fd);
-  }
+ * host directory's node.log and readiness reported over fd 3. */
+export function startNode(instance: string, dirs: Dirs, takeover: boolean, command = selfCommand()): StartedNode {
+  return startDetachedNode({
+    command,
+    instance,
+    hostDir: dirs.host,
+    cwd: dirs.home,
+    takeover,
+  });
 }
 
 /** How long a client waits for a node it started. */
@@ -102,7 +87,11 @@ export async function dialNode(o: {
   startWaitMs?: number;
 }): Promise<Duplex> {
   const dirs = dirsFor(o.instance);
-  makeDirs(dirs);
+  try {
+    makeDirs(dirs);
+  } catch (e) {
+    throw failFromSystemError(e, 'start_failed', 502);
+  }
   const me = o.me ?? selfInfo();
   const sock = nodeSocket(dirs.run);
   const hello: NodeHello = {
@@ -124,31 +113,53 @@ export async function dialNode(o: {
     first.conn.destroy();
     if (first.node) o.logger(`node: build ${me.build} (${me.version}) takes over from ${first.node.build} (${first.node.version})`);
   }
+  let launched: StartedNode;
   try {
-    startNode(o.instance, dirs, first !== null, o.command);
+    launched = startNode(o.instance, dirs, first !== null, o.command);
   } catch (e) {
-    throw new Error(`start the node: ${(e as Error).message}`);
+    throw failFromSystemError(e, 'start_failed', 502);
   }
+  let readyResult: NodeReadyResult | undefined;
+  const readyWait = launched.ready.then((r) => {
+    readyResult = r;
+  });
+  const throwIfReadyError = (): void => {
+    if (readyResult?.kind === 'error') {
+      throw nodeReadyFail(readyResult.code, readyResult.detail);
+    }
+  };
   const deadline = Date.now() + (o.startWaitMs ?? NODE_START_WAIT_MS);
   let last: unknown;
-  for (;;) {
-    if (o.signal?.aborted) throw o.signal.reason;
-    try {
-      const c = await dialNodeSocket(sock, hello);
-      if (usable(c.node)) return c.conn;
-      c.conn.destroy(); // the old node, still giving way
-    } catch (e) {
-      last = e;
-    }
-    if (Date.now() > deadline) {
-      // The node that would not give way still serves.
+  try {
+    for (;;) {
+      if (o.signal?.aborted) throw o.signal.reason;
+      throwIfReadyError();
       try {
-        return (await dialNodeSocket(sock, hello)).conn;
+        const c = await dialNodeSocket(sock, hello);
+        if (usable(c.node)) return c.conn;
+        c.conn.destroy(); // the old node, still giving way
       } catch (e) {
-        throw new Error(`no node answers on ${sock}; see ${posix.join(dirs.host, 'node.log')}: ${((e ?? last) as Error).message}`);
+        last = e;
       }
+      throwIfReadyError();
+      if (Date.now() > deadline) {
+        // The node that would not give way still serves.
+        try {
+          return (await dialNodeSocket(sock, hello)).conn;
+        } catch (e) {
+          throw new Error(`no node answers on ${sock}; see ${posix.join(dirs.host, 'node.log')}: ${((e ?? last) as Error).message}`);
+        }
+      }
+      let sleepTimer: ReturnType<typeof setTimeout> | undefined;
+      const sleep = new Promise<void>((r) => {
+        sleepTimer = setTimeout(r, 50);
+      });
+      if (readyResult === undefined) await Promise.race([readyWait, sleep]);
+      else await sleep;
+      if (sleepTimer !== undefined) clearTimeout(sleepTimer);
     }
-    await new Promise((r) => setTimeout(r, 50));
+  } finally {
+    launched.dispose();
   }
 }
 

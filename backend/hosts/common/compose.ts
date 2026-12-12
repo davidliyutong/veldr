@@ -14,6 +14,7 @@ import { cleanHubName } from '#shared/proto/pairing/offer.ts';
 import { defaultHubName, hubName as hubNameOf } from '#kernel/hublink/hubname.ts';
 import { Access, DEFAULT_GRANTS } from '#kernel/access/index.ts';
 import { accessRoutes, knownCapabilities } from '#kernel/access/routes.ts';
+import { DiagnosticHub, diagnosticRoutes } from '#kernel/diagnostics/index.ts';
 import { open as openAgent } from '#kernel/agent.ts';
 import type { Audit } from '#kernel/audit.ts';
 import { ephemeralHubIdentity, loadOrCreateHubIdentity, PairedDevices, type HubIdentity } from '#kernel/devices/index.ts';
@@ -272,6 +273,11 @@ export function hostRoutes(
     access: hub.http.options.access,
     ...(o.online ? { online: o.online } : {}),
   });
+  diagnosticRoutes(hub.http, {
+    diagnostics: hub.diagnostics,
+    access: hub.http.options.access,
+    machines: hub.machines,
+  });
   remoteRoutes(hub.http, o.remote ? { status: () => o.remote!.status(), cloud: o.remote.cloud } : {});
   const stopPairApproval = o.devices ? devices.wireAccessApproval(hub.http.options.access, hub.http.options.audit) : () => {};
   const capabilitiesOf = (c: Ctx) =>
@@ -528,7 +534,9 @@ export interface Composed {
  * agent. Throws HubLocked (kernel/config/hublock.ts) when another hub of
  * the namespace runs on this host: its files are that hub's. */
 export function composeHub(o: ComposeOptions): Composed {
-  const { logger, nodeInstance, payloads, controlDir } = o;
+  const { nodeInstance, payloads, controlDir } = o;
+  const diagnostics = new DiagnosticHub();
+  const logger = diagnostics.asLogger('hub', { source: 'hub' }, o.logger);
   const modules = hubModules(o.features);
   let settingsFile = '';
   try {
@@ -585,6 +593,7 @@ export function composeHub(o: ComposeOptions): Composed {
     specs,
     registry,
     logger,
+    diagnostics,
     dial: async (spec, signal, progress) => {
       if (spec.kind === 'local') {
         const session = await dialNode({ instance: nodeInstance, builds, sshConnection: process.env.SSH_CONNECTION, logger, signal });
@@ -638,7 +647,8 @@ export function composeHub(o: ComposeOptions): Composed {
     guard: o.guard,
     audit: o.audit,
     access: accessOf(settingsFile, logger),
-    logger,
+    logger: o.logger,
+    diagnostics,
     machines,
     settings,
     features: o.features,

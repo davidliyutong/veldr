@@ -367,6 +367,9 @@ export function createFakeDesktopHost(): FakeDesktopHost {
         vscodeFocusListeners.add(fn);
         return () => vscodeFocusListeners.delete(fn);
       },
+      onCrash() {
+        return () => {};
+      },
     },
   };
 

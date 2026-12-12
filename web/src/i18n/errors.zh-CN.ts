@@ -128,6 +128,7 @@ export const errorsZhCN: Record<keyof typeof errorsEn, string> = {
   'error.local': '不能以这种方式修改本地机器。',
   'error.local_machine': '本地机器的端口不需要转发。',
   'error.log_failed': '无法记录本次访问，因此未发放该值。',
+  'error.logs_failed': '无法读取该机器的诊断日志。',
   'error.login_gone': '登录已结束，请重新开始。',
   'error.machine_changed': '该机器的地址与当初设置时不同。',
   'error.config_file_exists': '已存在同名文件。',

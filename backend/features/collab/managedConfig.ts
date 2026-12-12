@@ -10,6 +10,7 @@ import * as fs from 'node:fs';
 import { basename, dirname, join, posix } from 'node:path';
 import { promisify } from 'node:util';
 import { Fail } from '#kernel/fail.ts';
+import { defaultRedactor, detectSecretPatterns } from '#shared/lib/redact.ts';
 import type { ExecutableMcpEntry, ManagedConfigFile, ManagedConfigRelease } from './types.ts';
 
 const execFileAsync = promisify(execFile);
@@ -48,17 +49,6 @@ export interface CredentialFinding {
 
 const SENSITIVE_KEY_RE =
   /(?:^|_|-)(?:api[-_]?key|secret|token|password|passwd|private[-_]?key|access[-_]?key|auth[-_]?token|bearer|credential|cookie|client[-_]?secret|webhook[-_]?secret)$/i;
-
-const SECRET_VALUE_PATTERNS: ReadonlyArray<{ name: string; re: RegExp }> = [
-  { name: 'private_key_pem', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/ },
-  { name: 'openai_or_anthropic_key', re: /\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{20,}\b/ },
-  { name: 'github_token', re: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
-  { name: 'aws_access_key', re: /\bAKIA[0-9A-Z]{16}\b/ },
-  { name: 'google_api_key', re: /\bAIza[0-9A-Za-z_-]{35}\b/ },
-  { name: 'slack_token', re: /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/ },
-  { name: 'bearer_token', re: /\bBearer\s+[A-Za-z0-9._~+/=-]{20,}\b/i },
-  { name: 'url_basic_auth', re: /\bhttps?:\/\/[^/\s:@]+:[^/\s@]+@[^\s/]+/i },
-];
 
 const KEY_VALUE_ASSIGN_RE = /\b([A-Z][A-Z0-9_]{2,63})\s*[:=]\s*["']?([^\s"'`,;}{]+)["']?/g;
 
@@ -106,8 +96,8 @@ function scanJsonObject(path: string, obj: unknown, findings: CredentialFinding[
       if (SENSITIVE_KEY_RE.test(k) && !isPlaceholder(v)) {
         findings.push({ path, kind: 'credential_field', key: k, reason: `credential field '${k}'` });
       }
-      for (const p of SECRET_VALUE_PATTERNS) {
-        if (p.re.test(v)) findings.push({ path, kind: p.name, reason: p.name });
+      for (const name of detectSecretPatterns(v)) {
+        findings.push({ path, kind: name, reason: name });
       }
     } else if (v && typeof v === 'object') {
       scanJsonObject(path, v, findings);
@@ -120,8 +110,8 @@ function scanJsonObject(path: string, obj: unknown, findings: CredentialFinding[
 export function scanCredentials(files: readonly ManagedConfigFile[]): CredentialFinding[] {
   const findings: CredentialFinding[] = [];
   for (const f of files) {
-    for (const p of SECRET_VALUE_PATTERNS) {
-      if (p.re.test(f.content)) findings.push({ path: f.path, kind: p.name, reason: p.name });
+    for (const name of detectSecretPatterns(f.content)) {
+      findings.push({ path: f.path, kind: name, reason: name });
     }
     for (const m of f.content.matchAll(KEY_VALUE_ASSIGN_RE)) {
       const key = m[1]!;
@@ -145,9 +135,7 @@ export function scanCredentials(files: readonly ManagedConfigFile[]): Credential
  * exporting bundles as a second layer of defense). */
 function scrubJson(obj: unknown): unknown {
   if (typeof obj === 'string') {
-    let out = obj;
-    for (const p of SECRET_VALUE_PATTERNS) out = out.replace(new RegExp(p.re.source, 'gi'), '[REDACTED]');
-    return out;
+    return defaultRedactor.redactText(obj);
   }
   if (!obj || typeof obj !== 'object') return obj;
   if (Array.isArray(obj)) return obj.map(scrubJson);
@@ -171,11 +159,7 @@ export function scrubCredentials(files: readonly ManagedConfigFile[]): ManagedCo
         // Fall through to text scrub
       }
     }
-    let content = f.content;
-    for (const p of SECRET_VALUE_PATTERNS) {
-      content = content.replace(new RegExp(p.re.source, 'gi'), '[REDACTED]');
-    }
-    return { path: f.path, content };
+    return { path: f.path, content: defaultRedactor.redactText(f.content) };
   });
 }
 

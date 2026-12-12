@@ -136,6 +136,7 @@ export const errorsEn = {
   'error.local': 'The local machine cannot be changed this way.',
   'error.local_machine': 'The local machine’s ports need no forward.',
   'error.log_failed': 'The access could not be recorded, so the value was not released.',
+  'error.logs_failed': 'The machine’s diagnostic logs could not be read.',
   'error.login_gone': 'The sign-in has ended; start it again.',
   'error.machine_changed': 'The machine now points at another address than when this was set up.',
   'error.config_file_exists': 'A file of that name is already there.',

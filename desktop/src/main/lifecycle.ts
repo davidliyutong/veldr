@@ -81,6 +81,7 @@ import {
 import { ensureRemoteHubRouter, installWindowPermissions, openExternal } from './protocol';
 import {
   broadcastAppIcon,
+  broadcastDiagnostic,
   broadcastForwardsChanged,
   broadcastHubStatus,
   broadcastPairProgress,
@@ -238,6 +239,12 @@ export async function bootApp(
   // The key of the system's prompts: to the hub in its start
   // message, and to nothing else.
   const key = verifyKey();
+  const stopDiagPush = state.diagnostics.subscribe((entry) => broadcastDiagnostic(state, entry));
+  const unregisterVerifyKey = state.diagnostics.registerSecret(key, 'desktop-verify-key');
+  app.once('will-quit', () => {
+    stopDiagPush();
+    unregisterVerifyKey();
+  });
   const home = userHome(process.env, app.getPath('home'), platform);
   const repoRoot = join(app.getAppPath(), '..');
   const resources = hubResources(app.isPackaged ? process.resourcesPath : undefined, repoRoot, platform, process.arch);
@@ -295,8 +302,21 @@ export async function bootApp(
       ...(rtcBin ? { rtcBin } : {}),
       seedDirs: seed ? [seed] : undefined,
     },
-    lost: (error) => void onFail(error),
-    log: (text) => process.stderr.write(text),
+    lost: (error) => {
+      state.diagnostics.flushChannel('shell:hub', 'error');
+      state.diagnostics.record({
+        channel: 'shell:hub',
+        level: 'error',
+        code: error.key,
+        message: `built-in hub lost (${error.key})`,
+        ...(error.detail ? { detail: error.detail } : {}),
+      });
+      void onFail(error);
+    },
+    log: (text) => {
+      state.diagnostics.recordLines('shell:hub', text);
+      process.stderr.write(text);
+    },
   });
   state.hub = host;
   (globalThis as { __hubPid?: () => number | undefined }).__hubPid = () => state.hub?.pid;
@@ -331,7 +351,17 @@ export async function bootApp(
       await hubSes.clearStorageData();
       await hubSes.clearCache();
     },
-    onStatus: (ev) => broadcastHubStatus(state, ev),
+    onStatus: (ev) => {
+      if (ev.state === 'error' || ev.state === 'revoked' || ev.error) {
+        state.diagnostics.record({
+          channel: 'shell:hublink',
+          level: ev.state === 'revoked' ? 'warn' : 'error',
+          code: ev.state,
+          message: `remote hub ${ev.hubId}: ${ev.error || ev.state}`,
+        });
+      }
+      broadcastHubStatus(state, ev);
+    },
     onPairProgress: (p) => broadcastPairProgress(state, p),
     onConnected: (hubId, sess) => {
       state.remoteVault?.invalidate(hubId);
@@ -399,7 +429,10 @@ export async function bootApp(
     onChanged: (ev) => broadcastForwardsChanged(state, ev),
     // The manual forwards come back once their Hub is connected.
     store: fileRemoteForwardStore(join(userDataDir, REMOTE_FORWARDS_FILE)),
-    logger: (line) => console.warn(line),
+    logger: (line) => {
+      state.diagnostics.record({ channel: 'shell:forwards', level: 'warn', message: line });
+      console.warn(line);
+    },
   });
   forwardsManager.startReaper();
   state.remoteForwards = forwardsManager;
@@ -438,6 +471,7 @@ export async function bootApp(
     userAgents: state.browserAgents,
     blockWebAuthn: blocksWebAuthn(platform),
     onAppFavicon: (appId, dataUrl) => state.webAppIcons?.noteFavicon(appId, dataUrl),
+    onDiagnostic: (entry) => state.diagnostics.record(entry),
     profiles,
     favicons,
     getWindow: (windowId) => adapters.getHostWindow(state, windowId),
@@ -479,6 +513,7 @@ export async function bootApp(
     },
     openExternal,
     getZoomFactor: () => state.zoomFactor,
+    onDiagnostic: (entry) => state.diagnostics.record(entry),
   });
 
   const syncViewBackgrounds = () => {

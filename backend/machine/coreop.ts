@@ -2,6 +2,8 @@
 // stop (core.ts). The hub's choice (Header.core) applies only when no core
 // runs; a core that answers is adopted whatever it is.
 import { Fail } from '#shared/lib/fail.ts';
+import { defaultRedactor } from '#shared/lib/redact.ts';
+import { classifySystemError } from '#shared/lib/syserr.ts';
 import { HCCode, writeLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
 import { validDigest, type TerminalCore } from './core.ts';
 import type { Conn } from './stream.ts';
@@ -15,14 +17,22 @@ type Failed = (code: string, e: unknown, extra?: Pick<Reply, 'hc_installed'>) =>
 export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal: AbortSignal): Promise<void> {
   const st = conn.stream;
   const pref = h.core ?? 'auto';
-  const failed: Failed = async (code, e, extra = {}) =>
-    writeLine(st, {
+  const failed: Failed = async (code, e, extra = {}) => {
+    const raw = (e as Error)?.message ?? String(e);
+    const detail = e instanceof Fail ? (e.detail ?? defaultRedactor.redactLine(e.message)) : defaultRedactor.redactLine(raw);
+    return writeLine(st, {
       ok: false,
-      error: (e as Error)?.message ?? String(e),
+      error: detail || raw,
       code,
+      ...(detail ? { detail } : {}),
       hc: await core.status(signal, pref),
       ...extra,
     } satisfies Reply);
+  };
+  const codeOf = (e: unknown, fallback: string): string => {
+    if (e instanceof Fail) return e.code;
+    return classifySystemError(e)?.code ?? fallback;
+  };
   if (h.action === 'status') return writeLine(st, { ok: true, hc: await core.status(signal, pref) } satisfies Reply);
   return core.serialized(async () => {
     signal.throwIfAborted();
@@ -37,7 +47,7 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
             if (h.action === 'restart') await core.internal.restart();
             else await core.internal.start();
           } catch (e) {
-            return failed(e instanceof Fail ? e.code : HCCode.StartFailed, e);
+            return failed(codeOf(e, HCCode.StartFailed), e);
           }
           break;
         }
@@ -53,7 +63,7 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
         try {
           await herdr.run(['server', h.action, '--json'], signal);
         } catch (e) {
-          return failed(HCCode.StartFailed, e);
+          return failed(codeOf(e, HCCode.StartFailed), e);
         }
         await herdr.privateSocket();
         core.pendingRestart = '';
@@ -76,7 +86,7 @@ export async function serveHC(conn: Conn, h: Header, core: TerminalCore, signal:
         try {
           await core.herdr.install(h.digest ?? '', conn.reader);
         } catch (e) {
-          return failed(HCCode.BadDigest, e);
+          return failed(codeOf(e, HCCode.BadDigest), e);
         }
         if (running && h.digest && before !== h.digest) core.pendingRestart = h.digest;
         break;
@@ -117,7 +127,8 @@ async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSi
         if (action === 'restart') await core.internal.restart();
         else await core.internal.start();
       } catch (e) {
-        return failed(e instanceof Fail ? e.code : HCCode.StartFailed, e, { hc_installed: false });
+        const sys = classifySystemError(e);
+        return failed(e instanceof Fail ? e.code : (sys?.code ?? HCCode.StartFailed), e, { hc_installed: false });
       }
     }
     await writeLine(conn.stream, {
@@ -144,7 +155,8 @@ async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSi
       installed = true;
       if (c.running) core.pendingRestart = expected;
     } catch (e) {
-      return failed(HCCode.InstallFailed, e);
+      const sys = classifySystemError(e);
+      return failed(e instanceof Fail ? e.code : (sys?.code ?? HCCode.InstallFailed), e);
     }
   }
   const digest = expected || before;
@@ -157,7 +169,8 @@ async function ensure(conn: Conn, h: Header, core: TerminalCore, signal: AbortSi
     signal.throwIfAborted();
     await herdr.run(['server', action, '--json'], signal);
   } catch (e) {
-    return failed(HCCode.StartFailed, e, extra);
+    const sys = classifySystemError(e);
+    return failed(e instanceof Fail ? e.code : (sys?.code ?? HCCode.StartFailed), e, extra);
   }
   await herdr.privateSocket();
   const now = await core.status(signal, pref);

@@ -366,6 +366,7 @@ Keys are changed in **Settings → Keyboard Shortcuts** or in `keybindings.json`
 | `view.panel.whiteboard` | `terminal` | – | – | – |
 | `transfers.show` | `terminal` | – | – | – |
 | `view.panel.basket` | `terminal` | – | – | – |
+| `view.panel.output` | `terminal` | – | – | – |
 | `browser.forwards` | `terminal` | – | – | – |
 | `find.open` | `terminal` | `cmd+f` | `ctrl+shift+f` | `ctrl+shift+f` |
 | `find.next` | `terminal` | `cmd+g` | – | – |
@@ -410,6 +411,9 @@ The hub serves these over authenticated hublink sessions, and the desktop app's 
 | `GET /api/keybindings`, `PUT /api/keybindings` | Commands, default keys, the user's rules and conflicts; replaces the rules. |
 | `GET /api/web-apps`, `PUT /api/web-apps` | The desktop app's Web Apps and profiles ([45](features/45-web-apps.md)). |
 | `GET /api/perf` | The hub process's CPU and memory use. |
+| `GET /api/diagnostics`, `DELETE /api/diagnostics` | Bounded redacted hub and authorized machine diagnostics (`hub`/`audit` require `admin`); clears the hub ring (`admin`). |
+| `GET /api/m/{id}/diagnostics` | Machine-scoped redacted diagnostic ring entries (`operate` or `admin` on `{id}`; refused for `view` and `mobile`). |
+| `GET /api/m/{id}/diagnostics/logs` | Redacted tail (up to 64 KiB) of an allowlisted log file on `{id}` (`operate` or `admin`; refused for `view` and `mobile`). |
 
 ### Access
 

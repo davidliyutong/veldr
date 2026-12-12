@@ -263,6 +263,13 @@ export function registerMainIpc(state: MainState, windows: WindowController): vo
   ipc.handle('downloads.reveal', (ctx, id) => state.downloads?.reveal(hubIdOf(state, ctx), id) ?? 'unknown');
   ipc.handle('downloads.open', async (ctx, id) => (state.downloads ? await state.downloads.open(hubIdOf(state, ctx), id) : 'unknown'));
 
+  // Bounded desktop shell diagnostics (diagnostics.ts): available even while the hub is offline.
+  ipc.handle('diagnostics.list', () => state.diagnostics.list());
+  ipc.handle('diagnostics.clear', () => {
+    state.diagnostics.clear();
+    return true;
+  });
+
   const unwiredIpc = ipc.missingEndpoints();
   if (unwiredIpc.length > 0) throw new Error(`unwired IPC endpoints: ${unwiredIpc.join(', ')}`);
 }

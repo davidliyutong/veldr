@@ -3,8 +3,15 @@ import type { DownloadRecords } from '../downloads';
 import type { BaseWindow, BrowserWindow, Session, WebContents } from 'electron';
 import registry from '../../../spec/generated/registry.json';
 import tokens from '../../../spec/tokens.json';
-import { isWebAppIcon, type HubPairProgress, type ReparentTarget, type WebAppIconUpdate } from '../../../web/src/host/contract';
+import {
+  isWebAppIcon,
+  type HubPairProgress,
+  type ReparentTarget,
+  type ShellDiagnosticEntry,
+  type WebAppIconUpdate,
+} from '../../../web/src/host/contract';
 import { channels } from '../bridge';
+import { ShellDiagnostics } from '../diagnostics';
 import type { BrowserCdpController } from '../browserCdp';
 import type { BrowserHost } from '../browserHost';
 import type { CloseGuard } from '../closeGuard';
@@ -60,6 +67,7 @@ export interface MainState {
   readonly adapters: ElectronAdapters;
   readonly folders: FolderQueue;
   readonly notifications: ReturnType<typeof createNotifications>;
+  readonly diagnostics: ShellDiagnostics;
   readonly remoteRouters: Map<string, RemoteWindowRouter>;
   readonly configuredHubSessions: WeakSet<Session>;
   readonly sessionOrigins: WeakMap<Session, { origin: string; partition: string }>;
@@ -136,6 +144,7 @@ export function createMainState(init: {
     adapters: init.adapters,
     folders: init.folders,
     notifications: init.notifications,
+    diagnostics: new ShellDiagnostics(),
     remoteRouters: new Map(),
     configuredHubSessions: new WeakSet(),
     sessionOrigins: new WeakMap(),
@@ -257,5 +266,13 @@ export function broadcastAppIcon(state: MainState, update: WebAppIconUpdate): vo
   const wins = [state.mainWindow, ...[...state.detachedWindows.values()].map((e) => e.win)];
   for (const win of wins) {
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channels.profilesAppIcon, update);
+  }
+}
+
+/** Pushes a new desktop shell diagnostic entry to every live app window. */
+export function broadcastDiagnostic(state: MainState, entry: ShellDiagnosticEntry): void {
+  const wins = [state.mainWindow, ...[...state.detachedWindows.values()].map((e) => e.win)];
+  for (const win of wins) {
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channels.diagnosticsEntry, entry);
   }
 }

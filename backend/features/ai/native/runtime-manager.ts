@@ -25,6 +25,7 @@ import {
 } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { classifySystemError } from '#shared/lib/syserr.ts';
 import {
   AI_RUNTIME,
   MAX_AI_RUNTIME_ARCHIVE,
@@ -801,7 +802,8 @@ export class RuntimeManager {
       }
     } catch (e) {
       const cancelled = run.ac.signal.aborted;
-      const code = e instanceof Fail ? e.code : 'provider_error';
+      const sys = classifySystemError(e);
+      const code = e instanceof Fail ? e.code : (sys?.code ?? 'provider_error');
       const msg = e instanceof Fail ? e.message : (e as Error).message || 'download failed';
       if (this.active === run) {
         this.active = null;

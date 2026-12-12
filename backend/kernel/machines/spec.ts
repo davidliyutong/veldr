@@ -33,6 +33,8 @@ export const Unusable = {
 export interface HCState {
   state: 'starting' | 'ready' | 'error';
   code?: string;
+  /** Structured failure details (code + redacted external detail) when state is 'error'. */
+  error?: { code: string; detail?: string };
   version?: string;
   /** Which terminal core answers: the node's own or herdr-core (from its
    * hello, which also tells nodes of earlier releases apart). */

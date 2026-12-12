@@ -26,6 +26,7 @@ interface SessionEntry {
   lastUsed: number;
   inFlight: number;
   pendingClose: boolean;
+  onClose?: () => void;
 }
 
 export interface SessionManagerOptions {
@@ -71,8 +72,9 @@ export class SessionManager {
     engine: RemoteEngine,
     open: () => Promise<DbDriver>,
     fn: (driver: DbDriver) => Promise<T>,
+    onClose?: () => void,
   ): Promise<T> {
-    const entry = await this.#acquire(connId, engine, open);
+    const entry = await this.#acquire(connId, engine, open, onClose);
     try {
       return await fn(entry.driver);
     } finally {
@@ -85,9 +87,10 @@ export class SessionManager {
     }
   }
 
-  async #acquire(connId: string, engine: RemoteEngine, open: () => Promise<DbDriver>): Promise<SessionEntry> {
+  async #acquire(connId: string, engine: RemoteEngine, open: () => Promise<DbDriver>, onClose?: () => void): Promise<SessionEntry> {
     const existing = this.#sessions.get(connId);
     if (existing && !existing.pendingClose) {
+      onClose?.();
       existing.inFlight++;
       existing.lastUsed = this.#now();
       return existing;
@@ -95,6 +98,7 @@ export class SessionManager {
 
     const inflightOpen = this.#opening.get(connId);
     if (inflightOpen) {
+      onClose?.();
       const entry = await inflightOpen;
       entry.inFlight++;
       entry.lastUsed = this.#now();
@@ -107,11 +111,18 @@ export class SessionManager {
 
     const cap = this.#cap();
     if (this.#sessions.size + this.#opening.size >= cap) {
+      onClose?.();
       throw new Fail('too_many_sessions', 429, `at most ${cap} database sessions may be open at once`);
     }
 
     const opening = (async (): Promise<SessionEntry> => {
-      const driver = await open();
+      let driver: DbDriver;
+      try {
+        driver = await open();
+      } catch (e) {
+        onClose?.();
+        throw e;
+      }
       const t = this.#now();
       const entry: SessionEntry = {
         connId,
@@ -121,6 +132,7 @@ export class SessionManager {
         lastUsed: t,
         inFlight: 0,
         pendingClose: false,
+        onClose,
       };
       this.#sessions.set(connId, entry);
       return entry;
@@ -198,6 +210,8 @@ export class SessionManager {
       await entry.driver.close();
     } catch (e) {
       this.#log(`databases: close session ${entry.connId}: ${(e as Error).message}`);
+    } finally {
+      entry.onClose?.();
     }
   }
 }

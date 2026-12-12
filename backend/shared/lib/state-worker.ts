@@ -6,6 +6,7 @@ import { parentPort } from 'node:worker_threads';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Fail } from './fail.ts';
 import type { Logger } from './log.ts';
+import { failFromSystemError } from './syserr.ts';
 
 type Operations = Record<string, (signal: AbortSignal, ...args: never[]) => unknown>;
 type Args<F> = F extends (signal: AbortSignal, ...args: infer A) => unknown ? A : never;
@@ -15,7 +16,8 @@ type WorkerLog = { log: string };
 export const stateLog: Logger = (log) => parentPort!.postMessage({ log } satisfies WorkerLog);
 
 type Request = { id: number; op: string; args: unknown[] } | { id: number; cancel: true };
-type Reply = { id: number; ok: true; value: unknown } | { id: number; ok: false; code: string; status: number; message: string };
+type Reply =
+  { id: number; ok: true; value: unknown } | { id: number; ok: false; code: string; status: number; message: string; detail?: string };
 
 export class StateWorker<M extends Operations> {
   private thread: Worker | null = null;
@@ -50,7 +52,7 @@ export class StateWorker<M extends Operations> {
         signal.removeEventListener('abort', abort);
         if (r instanceof Error) reject(r);
         else if (r.ok) resolve(r.value as Awaited<ReturnType<M[K]>>);
-        else reject(new Fail(r.code, r.status, r.message));
+        else reject(new Fail(r.code, r.status, r.message, r.detail ? { detail: r.detail } : {}));
       };
       this.pending.set(id, done);
       signal.addEventListener('abort', abort, { once: true });
@@ -115,8 +117,16 @@ export function serveStateWorker(ops: Operations): void {
       const value = await run(ac.signal, ...m.args);
       port.postMessage({ id: m.id, ok: true, value } satisfies Reply);
     } catch (e) {
-      const err = e instanceof Fail ? e : new Fail('io', 500, 'the state worker could not complete the operation');
-      port.postMessage({ id: m.id, ok: false, code: err.code, status: err.status, message: err.message } satisfies Reply);
+      const err = failFromSystemError(e, 'io', 500);
+      stateLog(`state-worker ${m.op} failed (${err.code}): ${err.message}`);
+      port.postMessage({
+        id: m.id,
+        ok: false,
+        code: err.code,
+        status: err.status,
+        message: err.message,
+        ...(err.detail ? { detail: err.detail } : {}),
+      } satisfies Reply);
     } finally {
       active.delete(m.id);
     }

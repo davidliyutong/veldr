@@ -15,6 +15,7 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { basename } from 'node:path';
 import { Fail } from '#kernel/fail.ts';
+import { classifySystemError } from '#shared/lib/syserr.ts';
 import {
   buildDeleteQuery,
   buildInsertQuery,
@@ -88,7 +89,7 @@ function asSqlParams(params: readonly unknown[]): SQLInputValue[] {
 
 /** A failure as the hub answers it: the engine's own errors with their
  * message as detail too (EngineFail), the driver's Fails as they are. */
-function mapSqliteError(e: unknown): Fail {
+export function mapSqliteError(e: unknown): Fail {
   return e instanceof Fail ? e : engineFail(sqliteFailure(e));
 }
 
@@ -103,6 +104,8 @@ function sqliteFailure(e: unknown): Fail {
     if (primary === 5 || primary === 6) return new Fail('busy', 503, msg); // SQLITE_BUSY / LOCKED
     if (primary === 26) return new Fail('not_sqlite', 400, msg); // SQLITE_NOTADB
   }
+  const sys = classifySystemError(e);
+  if (sys) return new Fail(sys.code, sys.httpStatus, msg);
   return new Fail(QueryFailCode.QueryFailed, 400, msg);
 }
 

@@ -9,6 +9,7 @@
 // defensively stripped of form values, hidden content markers, Hub origins,
 // and authentication/session data.
 import { SLUG } from '#shared/lib/brand.ts';
+import { defaultRedactor, stripSensitiveUrlParts, truncateUtf8 } from '#shared/lib/redact.ts';
 import type {
   BrowserCdpActionResult,
   BrowserCdpBridge,
@@ -24,36 +25,6 @@ const MAX_BROWSER_ELEMENTS = 200;
 const MAX_BROWSER_URL_LEN = 8192;
 const FORBIDDEN_URL_CHARS = /[\u0000-\u001f\u007f-\u009f\s]/;
 const HUB_HOST = `${SLUG.toLowerCase()}.localhost`;
-
-/** Auth / cookie / token patterns scrubbed from extracted browser text and URLs. */
-const AUTH_LINE_RE =
-  /(?:(?:^|\b)(?:authorization\s*:\s*[^\n]+|cookie\s*:\s*[^\n]+|set-cookie\s*:\s*[^\n]+|x-csrf-token\s*:\s*[^\n]+|bearer\s+[A-Za-z0-9._~+/=-]{16,}|basic\s+[A-Za-z0-9+/=]{12,})|\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_-]{20,}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b|\bAKIA[0-9A-Z]{16}\b|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b)/gi;
-const SENSITIVE_QUERY_KEYS = new Set([
-  'token',
-  'access_token',
-  'id_token',
-  'refresh_token',
-  'auth',
-  'authorization',
-  'api_key',
-  'apikey',
-  'key',
-  'secret',
-  'password',
-  'passwd',
-  'session',
-  'session_id',
-  'sid',
-  'code',
-  'jwt',
-  'csrf',
-  'cookie',
-  'oauth_token',
-  'signature',
-  'sig',
-  'x-amz-security-token',
-  'x-amz-signature',
-]);
 
 function normalizeHost(host: string): string {
   return host.toLowerCase().replace(/\.+$/, '');
@@ -112,12 +83,7 @@ export function sanitizeBrowserUrl(raw: string, forbiddenOrigins: readonly strin
     const u = new URL(raw);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
     if (isHubOriginUrl(raw, forbiddenOrigins)) return '';
-    u.username = '';
-    u.password = '';
-    for (const k of [...u.searchParams.keys()]) {
-      if (SENSITIVE_QUERY_KEYS.has(k.toLowerCase())) u.searchParams.delete(k);
-    }
-    return u.toString();
+    return stripSensitiveUrlParts(u).toString();
   } catch {
     return '';
   }
@@ -126,7 +92,7 @@ export function sanitizeBrowserUrl(raw: string, forbiddenOrigins: readonly strin
 /** Strips HTML form elements/values, hidden elements, script/style tags, and
  * auth strings from extracted browser document text. */
 export function sanitizeExtractedText(raw: string): { text: string; truncated: boolean } {
-  let s = raw
+  const htmlStripped = raw
     // Remove script, style, noscript, template, and hidden elements if raw HTML was ever passed.
     .replace(/<(script|style|noscript|template)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
     .replace(/<[^>]+(?:\bhidden\b|aria-hidden\s*=\s*["']true["']|display\s*:\s*none|visibility\s*:\s*hidden)[^>]*>[\s\S]*?<\/[^>]+>/gi, '')
@@ -134,22 +100,13 @@ export function sanitizeExtractedText(raw: string): { text: string; truncated: b
     .replace(/<input\b[^>]*\/?>/gi, '')
     .replace(/<(textarea|select)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
     // Strip any remaining HTML tags.
-    .replace(/<[^>]+>/g, ' ')
-    // Redact auth headers / cookies / bearer tokens.
-    .replace(AUTH_LINE_RE, '[redacted]')
-    .replace(/\r\n?/g, '\n')
+    .replace(/<[^>]+>/g, ' ');
+  const cleaned = defaultRedactor
+    .redactText(htmlStripped)
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
-
-  let truncated = false;
-  if (Buffer.byteLength(s, 'utf8') > MAX_BROWSER_TEXT_BYTES) {
-    // Trim cleanly within UTF-8 byte cap.
-    const buf = Buffer.from(s, 'utf8').subarray(0, MAX_BROWSER_TEXT_BYTES);
-    s = buf.toString('utf8');
-    truncated = true;
-  }
-  return { text: s, truncated };
+  return truncateUtf8(cleaned, MAX_BROWSER_TEXT_BYTES);
 }
 
 function sanitizeElements(raw: readonly BrowserElementDescriptor[] | undefined): BrowserElementDescriptor[] | undefined {

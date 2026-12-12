@@ -5,6 +5,7 @@
 // values atomically to detect concurrent conflicts (409 conflict).
 import { MongoClient, ObjectId, type MongoClientOptions } from 'mongodb';
 import { Fail } from '#kernel/fail.ts';
+import { classifySystemError } from '#shared/lib/syserr.ts';
 import { assertMongoCollection, buildMongoFilter, buildMongoOptimisticMatch, buildMongoSort, sanitizeMongoDoc } from '../query.ts';
 import {
   ConflictFail,
@@ -125,6 +126,8 @@ function mongoFailure(e: unknown): Fail {
   if (code === 11000) return new Fail(QueryFailCode.Constraint, 409, msg);
   const name = (e as { name?: string })?.name ?? '';
   if (name.includes('Network') || name.includes('ServerSelection')) return new Fail('connect_failed', 502, msg);
+  const sys = classifySystemError(e);
+  if (sys) return new Fail(sys.code, sys.httpStatus, msg);
   return new Fail(QueryFailCode.QueryFailed, 400, msg);
 }
 

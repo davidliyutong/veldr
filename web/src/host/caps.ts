@@ -34,6 +34,8 @@ export interface HostCaps {
   readonly forwards: boolean;
   /** Downloads can be shown in the file manager and opened. */
   readonly downloads: boolean;
+  /** Desktop shell diagnostics ring buffer is available. */
+  readonly diagnostics: boolean;
 }
 
 /** Computes a capability snapshot from a HostPorts implementation. */
@@ -65,5 +67,6 @@ export function capsOf(ports: HostPorts): HostCaps {
     hubs: ports.hubs.available,
     forwards: ports.forwards.available,
     downloads: ports.downloads.available,
+    diagnostics: ports.diagnostics.available,
   };
 }

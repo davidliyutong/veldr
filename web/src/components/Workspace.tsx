@@ -751,6 +751,11 @@ export const Workspace = memo(function Workspace() {
                 }
               >
                 {machine?.code && <div className="small">{machineCodeText(machine.code)}</div>}
+                {backend?.phase === 'error' && backend.detail && (
+                  <div className="small muted" data-hc-detail="">
+                    {backend.detail}
+                  </div>
+                )}
                 <div className="small">{t('workspace.pick')}</div>
               </EmptyState>
             </div>

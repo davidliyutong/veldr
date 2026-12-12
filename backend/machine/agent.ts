@@ -34,6 +34,7 @@ import { pipeUnix } from './pipe.ts';
 import { killHidden, runHidden } from './hidden.ts';
 import { housekeep } from './housekeeping.ts';
 import { boundLogs } from './logbound.ts';
+import { serveLogs } from './logs.ts';
 import { linkCLI, serveOpen } from './open.ts';
 import { privacyStatus } from './privacy.ts';
 import { serveTransportUpgrade } from './quic.ts';
@@ -203,6 +204,7 @@ export class Agent {
   private readonly quicBind?: string;
   private readonly onSessionEnd?: () => void;
   private readonly closeMs: number;
+  private readonly logPaths: readonly string[];
 
   constructor(o: AgentOptions) {
     this.instance = o.instance;
@@ -241,6 +243,7 @@ export class Agent {
     // The node's log (dial.ts startNode) and the logs of what features
     // start in sessions of their own grow while those run.
     const logs = [posix.join(o.dirs.host, 'node.log'), ...[...this.features.values()].flatMap((f) => f.served.logs ?? [])];
+    this.logPaths = logs;
     this.spawn(boundLogs({ paths: () => logs, signal, logger: o.logger, everyMs: o.logCheckMs }));
     this.spawn(serveTermEnv(this, this.termEnvs, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
     this.spawn(serveOpen(this, { signal, everyMs: o.socketWatchMs, peerCred: o.peerCred }));
@@ -509,6 +512,9 @@ export class Agent {
         case Op.Plugin:
           close = false;
           await servePlugin(conn, h, this.features, (sig) => this.ctx(s, sig), signal, this.logger);
+          break;
+        case Op.Logs:
+          await serveLogs(conn, h, this.logPaths);
           break;
         default: {
           const op = this.ops.get(h.op);

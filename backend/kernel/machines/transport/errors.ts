@@ -3,6 +3,8 @@
 // (machine.failure.<code>), and the message, what ssh, the probe or the
 // download said.
 
+import { classifySystemError } from '#shared/lib/syserr.ts';
+
 /** The codes of deployment failures. */
 export const DeployCode = {
   /** No machine build for the machine's platform. */
@@ -17,6 +19,8 @@ export const DeployCode = {
   BuildUnavailable: 'build_unavailable',
   /** The hub's own host has no ssh to reach the machine with. */
   SSHMissing: 'ssh_missing',
+  /** The remote machine ran out of disk space while deploying or starting the node. */
+  NoSpace: 'no_space',
 } as const;
 export type DeployCode = (typeof DeployCode)[keyof typeof DeployCode];
 
@@ -34,5 +38,7 @@ export class Unsupported extends Error {
 /** The deployment code an error carries, undefined for another error. */
 export function deployCode(e: unknown): DeployCode | undefined {
   const code = (e as { code?: unknown } | null)?.code;
-  return typeof code === 'string' && CODES.has(code) ? (code as DeployCode) : undefined;
+  if (typeof code === 'string' && CODES.has(code)) return code as DeployCode;
+  if (classifySystemError(e)?.code === 'no_space') return DeployCode.NoSpace;
+  return undefined;
 }

@@ -20,6 +20,7 @@ import {
   PairingErrorCode,
 } from '#shared/proto/hublink/pairing.ts';
 import { Fail } from '../fail.ts';
+import { defaultRedactor } from '#shared/lib/redact.ts';
 import { sanitizeDeviceName, sanitizeRemote } from './tags.ts';
 import {
   MAX_LIVE_PAIR_CODES,
@@ -94,6 +95,7 @@ interface Entry {
   /** When it left the live states. */
   decidedAt?: number;
   readonly waiters: Set<(o: PairCodeOutcome) => void>;
+  disposeSecret?: () => void;
 }
 
 const sha256 = (text: string): Buffer => createHash('sha256').update(text, 'utf8').digest();
@@ -221,7 +223,18 @@ export class PairCodes {
       expiresAt: now + PAIR_CODE_TTL_MS,
       state: 'waiting',
     };
-    this.entries.set(id, { view, hash: sha256(code), waiters: new Set() });
+    const formatted = code.length === 10 ? `${code.slice(0, 5)}-${code.slice(5)}` : '';
+    const d1 = defaultRedactor.register(code, 'paircode');
+    const d2 = formatted ? defaultRedactor.register(formatted, 'paircode') : () => {};
+    this.entries.set(id, {
+      view,
+      hash: sha256(code),
+      waiters: new Set(),
+      disposeSecret: () => {
+        d1();
+        d2();
+      },
+    });
     this.trim();
     this.changed();
     return { view: copyView(view), secret: code };
@@ -470,6 +483,8 @@ export class PairCodes {
     e.view.state = state;
     const o = outcomeOf(state);
     if (!o) return;
+    e.disposeSecret?.();
+    e.disposeSecret = undefined;
     e.decidedAt = now;
     const waiters = [...e.waiters];
     e.waiters.clear();

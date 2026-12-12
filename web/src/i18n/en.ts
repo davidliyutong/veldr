@@ -20,6 +20,7 @@ import { en as databasesEn } from '../plugins/databases/i18n/en';
 import { en as collabEn } from '../plugins/collab/i18n/en';
 import { en as pdfEn } from '../plugins/pdf/i18n/en';
 import { en as basketEn } from '../plugins/basket/i18n/en';
+import { en as outputEn } from '../plugins/output/i18n/en';
 import { en as aiProvidersEn } from '../ai/i18n/en';
 import { en as conversationEn } from '../conversation/i18n/en';
 import { en as mentionsEn } from '../mentions/i18n/en';
@@ -159,6 +160,8 @@ export const en = {
     'This computer has no ssh, which the app runs to reach ssh machines. On Windows, add the optional feature “OpenSSH Client” (Settings › System › Optional features); on Linux, install the openssh-client package (Debian, Ubuntu) or openssh (Fedora, Arch, Alpine). The machine connects once it is there.',
   'machine.failure.build_unavailable':
     'The machine build could not be had: the machine could not download it from the release, and this computer has it neither in its machine build directory (--agent-dir) nor in its cache, nor could download it. Put the release’s machine build for this machine into that directory, or let this computer or the machine reach the release.',
+  'machine.failure.no_space':
+    'The machine’s disk is full: the node could not be installed or started. Free space in the user’s home directory and retry.',
   'machine.error.unknown': 'the machine is no longer there.',
   'machine.error.local': 'the local machine cannot be changed this way.',
   'machine.error.save': 'the machines file could not be saved.',
@@ -354,6 +357,14 @@ export const en = {
   'backend.not_installed': 'The terminal service is not installed on the machine.',
   'backend.stop_failed': 'The terminal service did not stop.',
   'backend.transport': 'The machine did not answer.',
+  'backend.no_space': 'Terminals cannot start: the machine’s disk is full.',
+  'backend.read_only_fs': 'Terminals cannot start: the machine’s filesystem is read-only.',
+  'backend.denied': 'Terminals cannot start: permission denied on the machine.',
+  'backend.corrupt_store': 'Terminals cannot start: the terminal service database is corrupted.',
+  'backend.busy': 'Terminals cannot start: a file or database on the machine is busy.',
+  'backend.limit_exhausted': 'Terminals cannot start: the machine reached its open file or process limit.',
+  'backend.path_too_long': 'Terminals cannot start: a socket or file path is too long on this machine.',
+  'backend.not_found': 'Terminals cannot start: a required file or directory was not found on the machine.',
   'pane.rename': '{label} · double-click to rename · drag the header to move the pane',
   'pane.toolbar': 'Pane: {title}',
   'pane.moveFailed': 'Could not move the pane: {error}',
@@ -959,6 +970,8 @@ export const en = {
   'core.state.ready': 'Running',
   'core.state.starting': 'Starting',
   'core.state.error': 'Not running',
+  'core.state.idle': 'Idle',
+  'core.technicalDetails': 'Technical details',
   'core.pending':
     'This machine is set to start the other terminal service. It applies when the terminal service next starts: stop it in Troubleshooting and start it again (stopping ends its terminals).',
   'core.pendingSetting': 'Show the setting',
@@ -1316,6 +1329,7 @@ export const en = {
   'command.transfers.show': 'Show Transfers',
   'command.agent.handTo': 'Hand to Agent',
   'command.view.panel.basket': 'Show Context Basket',
+  'command.view.panel.output': 'Show Output',
   // database viewer plugin
   'settings.plugins.databases.enabled': 'Database Viewer',
   'settings.plugins.databases.enabled.desc':
@@ -1890,6 +1904,7 @@ export const en = {
   ...collabEn,
   ...pdfEn,
   ...basketEn,
+  ...outputEn,
   ...aiProvidersEn,
   ...conversationEn,
   ...mentionsEn,

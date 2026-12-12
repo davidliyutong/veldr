@@ -240,8 +240,8 @@ while IFS= read -r entry; do
   target=$(xref_resolve "$f" "$spec")
   case "$f" in
     desktop/*)
-      if [[ "$target" == web/* && ! "$target" =~ ^web/src/(host/contract(\.ts|/[A-Za-z0-9_-]+(\.ts)?)?|keys(\.ts)?|lib/portSocket(\.ts)?|i18n/shell(\.ts)?)$ ]]; then
-        echo "$f:$line: the shell imports '$spec' of the renderer (only host/contract, keys, lib/portSocket and i18n/shell)"
+      if [[ "$target" == web/* && ! "$target" =~ ^web/src/(host/contract(\.ts|/[A-Za-z0-9_-]+(\.ts)?)?|keys(\.ts)?|lib/portSocket(\.ts)?|lib/redact(\.ts)?|i18n/shell(\.ts)?)$ ]]; then
+        echo "$f:$line: the shell imports '$spec' of the renderer (only host/contract, keys, lib/portSocket, lib/redact and i18n/shell)"
         xref_bad=1
       fi ;;
     web/*)
@@ -294,6 +294,13 @@ for f in web/src/keys.ts web/src/lib/portSocket.ts; do
     xref_bad=1
   fi
 done
+while IFS= read -r entry; do
+  spec=${entry##*:}
+  if [[ "$spec" != "../../../spec/redaction.json" ]]; then
+    echo "${entry%:*}: web/src/lib/redact.ts imports '$spec' (only ../../../spec/redaction.json)"
+    xref_bad=1
+  fi
+done < <(ls web/src/lib/redact.ts | xref_specs)
 while IFS= read -r entry; do
   spec=${entry##*:}
   if [[ ! "$spec" =~ ^\./shell\.(en|zh-CN)$ ]]; then

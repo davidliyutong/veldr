@@ -1,6 +1,7 @@
 // Tier-1 Plugin Host, capability-scoped PluginContext (VeldrPluginAPI),
 // lifecycle state machine, and sliding-window Error Circuit Breaker.
 import { useCallback, useSyncExternalStore } from 'react';
+import { recordUiDiagnostic } from '../../diagnostics';
 import { DisposableStore, toDisposable, type Disposable } from './disposable';
 import {
   createPluginManifest,
@@ -66,9 +67,20 @@ export interface FaultTrackerOptions {
   onSuspend?: (pluginId: string, error: Error) => void;
 }
 
+export interface FaultRecord {
+  readonly at: number;
+  readonly op?: string;
+  readonly message: string;
+  readonly stack?: string;
+}
+
+const MAX_PLUGIN_FAULTS = 20;
+
 interface FaultBucket {
   timestamps: number[];
   lastError?: Error;
+  lastOp?: string;
+  faults: FaultRecord[];
   suspended: boolean;
   suspendedAt?: number;
 }
@@ -123,15 +135,33 @@ export class PluginFaultTracker {
 
   /** Records an uncaught error for pluginId. Returns true when pluginId is now
    * suspended by the circuit breaker. */
-  recordError(pluginId: string, error: unknown, _op?: string): boolean {
+  recordError(pluginId: string, error: unknown, op?: string): boolean {
     const err = toError(error);
     const now = this.#now();
     let bucket = this.#buckets.get(pluginId);
     if (!bucket) {
-      bucket = { timestamps: [], suspended: false };
+      bucket = { timestamps: [], faults: [], suspended: false };
       this.#buckets.set(pluginId, bucket);
     }
     bucket.lastError = err;
+    bucket.lastOp = op;
+    bucket.faults.push({
+      at: now,
+      ...(op ? { op } : {}),
+      message: err.message || err.name || 'Error',
+      ...(err.stack ? { stack: err.stack } : {}),
+    });
+    if (bucket.faults.length > MAX_PLUGIN_FAULTS) {
+      bucket.faults.splice(0, bucket.faults.length - MAX_PLUGIN_FAULTS);
+    }
+    recordUiDiagnostic({
+      channel: 'ui:plugins',
+      level: 'error',
+      pluginId,
+      code: op || 'plugin_error',
+      message: `${pluginId}${op ? ` (${op})` : ''}: ${err.message || err.name || 'Error'}`,
+      ...(err.stack ? { detail: err.stack } : {}),
+    });
     if (bucket.suspended) return true;
     this.#prune(bucket, now);
     bucket.timestamps.push(now);
@@ -154,7 +184,7 @@ export class PluginFaultTracker {
   markSuspended(pluginId: string, error?: unknown): void {
     let bucket = this.#buckets.get(pluginId);
     if (!bucket) {
-      bucket = { timestamps: [], suspended: false };
+      bucket = { timestamps: [], faults: [], suspended: false };
       this.#buckets.set(pluginId, bucket);
     }
     if (error !== undefined) bucket.lastError = toError(error);
@@ -184,6 +214,14 @@ export class PluginFaultTracker {
 
   lastError(pluginId: string): Error | undefined {
     return this.#buckets.get(pluginId)?.lastError;
+  }
+
+  lastOp(pluginId: string): string | undefined {
+    return this.#buckets.get(pluginId)?.lastOp;
+  }
+
+  faultHistory(pluginId: string): readonly FaultRecord[] {
+    return this.#buckets.get(pluginId)?.faults ?? [];
   }
 
   /** Clears fault history and lifts suspension for pluginId. */
