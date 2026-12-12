@@ -1842,13 +1842,18 @@ describe('GitPanel', () => {
       expect(host.querySelectorAll('.git-row.selected')).toHaveLength(0);
     });
 
-    it('keeps the commit box on one line and pull and push in its "⋯", the scope row pinning a repository', async () => {
+    it('keeps the commit box on one line, pull and push beside the branch and in its "⋯", the scope row pinning a repository', async () => {
       expect(host.querySelector('.git-commit-row')!.getAttribute('style')).toBeNull();
-      expect(button(t('git.pull'))).toBeUndefined();
-      expect(button(t('git.push'))).toBeUndefined();
+      const branchRow = host.querySelector<HTMLElement>('.git-branch')!;
+      await act(async () => button(t('git.pull'), branchRow)!.click());
+      await flush();
+      expect(posts[0]).toEqual({ action: 'pull', body: { repo: ROOT } });
+      await act(async () => button(t('git.push'), branchRow)!.click());
+      await flush();
+      expect(posts[1]).toEqual({ action: 'push', body: { repo: ROOT } });
       await more(t('git.push'));
       await flush();
-      expect(posts[0]).toEqual({ action: 'push', body: { repo: ROOT } });
+      expect(posts[2]).toEqual({ action: 'push', body: { repo: ROOT } });
       // The empty space's menu is the panel's.
       await act(async () =>
         host.querySelector<HTMLElement>('.git-groups')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })),

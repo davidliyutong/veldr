@@ -7,9 +7,10 @@
 // menu, file icons, the Git marks' colors), History (every commit, in the
 // kit's Table, as VS Code's Source Control Graph), Stashes and Remotes.
 // What it shows, in its header's scope row: the repository of the focused
-// pane's directory (or one pinned) and its branch, with ahead and behind;
-// fetch, pull and push are in its "⋯". Each view says its own part of a
-// header (Select, New, its actions); the panel's part is the same for all.
+// pane's directory (or one pinned) and its branch, with Sync (ahead and
+// behind), Pull and Push; fetch and the rest are in its "⋯". Each view
+// says its own part of a header (Select, New, its actions); the panel's
+// part is the same for all.
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
@@ -599,6 +600,10 @@ function RepoView({
 
   // ---- the panel's menu: its header's "⋯" and the empty space's ----
   const ro: DisabledReason | undefined = viewOnly ? 'viewOnly' : undefined;
+  // Pull and Push beside the branch: without an upstream they pull a
+  // remote's branch or publish this one, which needs a branch.
+  const syncReason: DisabledReason | undefined =
+    ro ?? (busy ? 'running' : !status?.upstream && !branch ? { text: t('git.reason.noBranch') } : undefined);
   // The repository, as the Git commands take it (objects.ts).
   const repoRefs: ObjectRef[] = [{ kind: 'repo', m, repo: root }];
   const repoItem = (id: string, label: MessageKey) => commandItem(id, repoRefs, { label: t(label), anchor: anchorNow });
@@ -736,6 +741,12 @@ function RepoView({
               </button>
             </Tooltip>
           )
+        )}
+        {hasRemotes && (
+          <>
+            <IconButton icon={ArrowDown} label={t('git.pull')} disabledReason={syncReason} onPress={(e) => void pull(e.currentTarget)} />
+            <IconButton icon={ArrowUp} label={t('git.push')} disabledReason={syncReason} onPress={(e) => void push(e.currentTarget)} />
+          </>
         )}
       </div>
     </div>
