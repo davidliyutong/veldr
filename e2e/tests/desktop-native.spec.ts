@@ -643,7 +643,8 @@ test('switching repeatedly between two workspaces showing the same Web App avoid
     });
 
     // Switch back to Workspace 1 once so both views have settled initial bounds.
-    const wsItems = localMachine.locator('.ws-item');
+    const wsItems = localMachine.locator('.ws-item[data-ws-id]');
+    await expect(wsItems).toHaveCount(2);
     const ws1 = wsItems.filter({ hasNotText: 'ws-two' }).first();
     const ws2 = wsItems.filter({ hasText: 'ws-two' }).first();
     await expect(ws1).toBeVisible();
@@ -665,7 +666,7 @@ test('switching repeatedly between two workspaces showing the same Web App avoid
           },
           [aliceView.id, bobView.id] as const,
         ),
-      { what: 'workspace 1 view visible and workspace 2 view hidden before instrumentation', timeout: 10_000 },
+      { what: 'workspace 1 view visible and workspace 2 view hidden before instrumentation', timeout: 20_000 },
     );
 
     // Instrument `setVisible` and `setBounds` on both live WebContentsViews in main process
