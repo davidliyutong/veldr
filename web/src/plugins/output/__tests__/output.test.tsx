@@ -347,4 +347,59 @@ describe('output plugin and diagnostics store', () => {
     expect(uiEntries[0]!.message).toContain('[key]');
     expect(uiEntries[0]!.detail).toContain('brokenWidget');
   });
+
+  it('reconciles persisted panel/dock state once defaultPlace is registered', async () => {
+    const { storage } = await import('../../../brand');
+    const { setPanelDefaultPlace } = await import('../../../state/store');
+
+    // Case 1: stale persisted right-panel='output' and bottom-dock='files' with empty panelPlaces.
+    useStore.setState({ panel: 'output', dock: 'files', lastDock: 'files', lastPlace: 'bottom', panelPlaces: {} });
+    setPanelDefaultPlace((id) => (id === 'output' ? 'bottom' : 'right'));
+    expect(useStore.getState().panel).toBeUndefined();
+    expect(useStore.getState().dock).toBeUndefined();
+    expect(useStore.getState().lastDock).toBeUndefined();
+    expect(useStore.getState().lastPlace).toBe('right');
+
+    // Case 2: valid persisted dock='output' with empty panelPlaces stays intact.
+    useStore.setState({ panel: 'files', dock: 'output', lastDock: 'output', lastPlace: 'bottom', panelPlaces: {} });
+    setPanelDefaultPlace((id) => (id === 'output' ? 'bottom' : 'right'));
+    expect(useStore.getState().panel).toBe('files');
+    expect(useStore.getState().dock).toBe('output');
+
+    // Case 3: explicit user override panelPlaces={ output: 'right' } keeps output in right sidebar.
+    useStore.setState({ panel: 'output', dock: undefined, panelPlaces: { output: 'right' } });
+    setPanelDefaultPlace((id) => (id === 'output' ? 'bottom' : 'right'));
+    expect(useStore.getState().panel).toBe('output');
+
+    // Case 4: full module reload with persisted panel='output', dock='files', panelPlaces={}
+    // reconciles cleanly as soon as definePlugins registers outputPlugin's defaultPlace='bottom'.
+    storage.set('panel', JSON.stringify('output'));
+    storage.set('dock', JSON.stringify('files'));
+    storage.set('panelPlaces', JSON.stringify({}));
+    try {
+      vi.resetModules();
+      const freshStore = await import('../../../state/store');
+      const freshRegistry = await import('../../registry');
+      const freshOutput = await import('../index');
+      freshRegistry.definePlugins([freshOutput.outputPlugin]);
+      expect(freshStore.useStore.getState().panel).toBeUndefined();
+      expect(freshStore.useStore.getState().dock).toBeUndefined();
+      expect(freshStore.useStore.getState().lastPlace).toBe('right');
+
+      // And valid persisted dock='output' with empty panelPlaces restores cleanly on reload.
+      storage.set('panel', JSON.stringify(null));
+      storage.set('dock', JSON.stringify('output'));
+      vi.resetModules();
+      const freshStore2 = await import('../../../state/store');
+      const freshRegistry2 = await import('../../registry');
+      const freshOutput2 = await import('../index');
+      freshRegistry2.definePlugins([freshOutput2.outputPlugin]);
+      expect(freshStore2.useStore.getState().dock).toBe('output');
+      expect(freshStore2.useStore.getState().lastPlace).toBe('bottom');
+    } finally {
+      storage.remove('panel');
+      storage.remove('dock');
+      storage.remove('panelPlaces');
+    }
+  });
 });

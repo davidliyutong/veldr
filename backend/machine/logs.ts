@@ -27,7 +27,7 @@ function buildAllowlist(logPaths: readonly string[]): Map<string, string> {
 
 /** Reads the trailing `maxBytes` of `filePath` without following symlinks. */
 async function readRedactedTail(filePath: string, maxBytes: number): Promise<{ text: string; truncated: boolean }> {
-  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
   let fh: Awaited<ReturnType<typeof open>>;
   try {
     fh = await open(filePath, flags);

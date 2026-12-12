@@ -85,6 +85,7 @@ export function classifyErrnoName(code: string, rawMessage: string): ClassifiedS
     case 'EPERM':
     case 'SQLITE_PERM':
     case 'SQLITE_CANTOPEN':
+    case 'denied':
       return makeResult('denied', rawMessage, code);
     case 'SQLITE_CORRUPT':
     case 'SQLITE_NOTADB':
@@ -93,6 +94,7 @@ export function classifyErrnoName(code: string, rawMessage: string): ClassifiedS
     case 'EBUSY':
     case 'SQLITE_BUSY':
     case 'SQLITE_LOCKED':
+    case 'busy':
       return makeResult('busy', rawMessage, code);
     case 'EMFILE':
     case 'ENFILE':
@@ -104,6 +106,7 @@ export function classifyErrnoName(code: string, rawMessage: string): ClassifiedS
     case 'path_too_long':
       return makeResult('path_too_long', rawMessage, code);
     case 'ENOENT':
+    case 'not_found':
       return makeResult('not_found', rawMessage, code);
     default:
       return undefined;

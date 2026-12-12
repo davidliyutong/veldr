@@ -1,9 +1,11 @@
 import { describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import { symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { duplexPair } from 'node:stream';
 import { Reader } from '#shared/lib/streamio.ts';
 import { Op, readLine, type Header, type Reply } from '#shared/proto/agentproto/index.ts';
+import { extended } from '#shared/testdata/extended.ts';
 import { tempDir } from '#shared/testdata/tempdir.ts';
 import { MAX_LOG_READ_BYTES, serveLogs } from './logs.ts';
 
@@ -73,5 +75,16 @@ describe('machine Op.Logs (serveLogs)', () => {
     const rep = await callLogs({ op: Op.Logs, log: 'node.log' }, [join(dir, 'node.log')]);
     expect(rep.ok).toBe(true);
     expect(rep.logs).toEqual({ sources: ['node.log'], name: 'node.log', text: '', truncated: false });
+  });
+
+  extended('refuses a FIFO at an allowlisted log path without blocking (O_NONBLOCK)', async () => {
+    if (process.platform === 'win32') return;
+    const dir = tempDir('machine-logs-fifo-');
+    const fifo = join(dir, 'node.log');
+    execFileSync('mkfifo', [fifo]);
+    const t0 = performance.now();
+    const rep = await callLogs({ op: Op.Logs, log: 'node.log' }, [fifo]);
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(rep.ok).toBe(false);
   });
 });

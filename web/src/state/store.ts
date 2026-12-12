@@ -282,9 +282,27 @@ const DOCK_HEIGHT_KEY = 'dockHeight';
 
 let panelDefaultPlaceFn: (id: string) => PanelPlace = () => 'right';
 
-/** Registers a lookup for a panel's default placement (set by plugins/registry.ts). */
+/** Registers a lookup for a panel's default placement (set by plugins/registry.ts)
+ * and reconciles any persisted panel/dock state against the resolved placements. */
 export function setPanelDefaultPlace(fn: (id: string) => PanelPlace): void {
   panelDefaultPlaceFn = fn;
+  if (typeof useStore === 'undefined') return;
+  const s = useStore.getState();
+  const nextPanel = s.panel && panelPlace(s.panel, s.panelPlaces) === 'right' ? s.panel : undefined;
+  const nextDock = s.dock && panelPlace(s.dock, s.panelPlaces) === 'bottom' ? s.dock : undefined;
+  const nextLastDock = s.lastDock && panelPlace(s.lastDock, s.panelPlaces) === 'bottom' ? s.lastDock : undefined;
+  if (nextPanel === s.panel && nextDock === s.dock && nextLastDock === s.lastDock) return;
+  const patch: Partial<UIState> = {};
+  if (nextPanel !== s.panel) patch.panel = nextPanel;
+  if (nextDock !== s.dock) {
+    patch.dock = nextDock;
+    if (!nextDock) patch.dockMaximized = false;
+  }
+  if (nextLastDock !== s.lastDock) patch.lastDock = nextLastDock;
+  if (nextDock && !nextPanel) patch.lastPlace = 'bottom';
+  else if (nextPanel && !nextDock) patch.lastPlace = 'right';
+  else if (!nextDock && s.lastPlace === 'bottom') patch.lastPlace = 'right';
+  useStore.setState(patch);
 }
 
 /** Where a panel is placed: user override if stored, else its default ('right' unless declared 'bottom'). */

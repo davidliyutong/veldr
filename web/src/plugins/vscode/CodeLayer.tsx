@@ -94,7 +94,7 @@ export function destroyLiveFrames() {
     }
   }
   forgetNativeFrames({});
-  useFrames.setState({ frames: {}, nativeFocused: undefined });
+  useFrames.setState({ frames: {}, nativeFocused: undefined, crashed: {} });
 }
 
 /** Why a machine's VS Code panes show no VS Code: view only, the machine

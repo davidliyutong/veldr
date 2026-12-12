@@ -31,6 +31,7 @@ interface StoredShellEntry {
 
 const ERROR_HINT = /\b(error|failed|fatal|panic|enospc|erofs|eacces|crashed|killed|oom|refused|denied|exception|unhandled)\b/i;
 const WARN_HINT = /\b(warn|warning|retry|retrying|fallback|disconnect|timeout|timed out|revoked|gone|did-fail-load)\b/i;
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/g;
 
 export function inferShellLogLevel(line: string, fallback: ShellDiagnosticLevel = 'info'): ShellDiagnosticLevel {
   if (ERROR_HINT.test(line)) return 'error';
@@ -80,13 +81,14 @@ export class ShellDiagnostics {
 
   /** Records one redacted diagnostic entry into the bounded ring buffer. */
   record(input: ShellDiagnosticInput): ShellDiagnosticEntry {
-    const channel = input.channel.slice(0, CONTRACT_LIMITS.maxDiagnosticChannelLen) || 'shell';
+    const channel = input.channel.replace(CONTROL_CHARS, '').slice(0, CONTRACT_LIMITS.maxDiagnosticChannelLen) || 'shell';
     const message = this.redactor.redactText(input.message, { maxBytes: CONTRACT_LIMITS.maxDiagnosticMessageLen });
     const detail =
       input.detail !== undefined && input.detail !== ''
         ? this.redactor.redactText(input.detail, { maxBytes: CONTRACT_LIMITS.maxDiagnosticDetailLen })
         : undefined;
-    const code = input.code ? input.code.slice(0, CONTRACT_LIMITS.maxDiagnosticCodeLen) : undefined;
+    const rawCode = input.code ? input.code.replace(CONTROL_CHARS, '').slice(0, CONTRACT_LIMITS.maxDiagnosticCodeLen) : '';
+    const code = rawCode || undefined;
     const entry: ShellDiagnosticEntry = {
       seq: ++this.seq,
       at: this.now().toISOString(),

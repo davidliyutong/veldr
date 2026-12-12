@@ -19,11 +19,14 @@ import { actions } from '../actions';
 import {
   bindWindow,
   focusFrame,
+  forgetNativeFrames,
   frameKey,
   markNativeLoaded,
   nativeViewFocused,
   nextFrames,
+  reloadFrame,
   resetFrames,
+  setFrameCrashed,
   setNativeFocused,
   setStopped,
   showSlot,
@@ -45,7 +48,7 @@ import { machineMenu, paneMenu, tabMenu } from '../menus';
 import { isItem } from '../contextMenu';
 import { useKeys } from '../keybindings';
 import { createPaneHeaderStore, PaneHeaderSlot } from '../ui';
-import { CodeSlot } from '../plugins/vscode/CodeLayer';
+import { CodeSlot, destroyLiveFrames } from '../plugins/vscode/CodeLayer';
 import '../commands';
 import { useSettings } from '../settings';
 import { vscodePlugin } from '../plugins/vscode';
@@ -575,5 +578,40 @@ describe('a shown slot', () => {
     expect(Object.keys(useFrames.getState().shown)).toEqual(['a|c1']);
     off();
     expect(useFrames.getState().shown).toEqual({});
+  });
+
+  it('clears crashed frame state on reloadFrame, forgetNativeFrames, destroyLiveFrames, and resetFrames', () => {
+    const k1 = frameKey('a', 'c1');
+    const k2 = frameKey('a', 'c2');
+    useFrames.setState({
+      frames: {
+        [k1]: { m: 'a', id: 'c1', folder: '/x', load: 0 },
+        [k2]: { m: 'a', id: 'c2', folder: '/y', load: 0 },
+      },
+      crashed: {},
+    });
+    setFrameCrashed(k1, { reason: 'oom', detail: 'killed' });
+    setFrameCrashed(k2, { reason: 'crashed' });
+
+    // reloadFrame (e.g. Command Palette code.reload) clears crashed[k1] and increments load.
+    reloadFrame('a', 'c1');
+    expect(useFrames.getState().frames[k1]?.load).toBe(1);
+    expect(useFrames.getState().crashed[k1]).toBeUndefined();
+    expect(useFrames.getState().crashed[k2]).toEqual({ reason: 'crashed' });
+
+    // forgetNativeFrames prunes removed frames from crashed.
+    setFrameCrashed(k1, { reason: 'load_failed' });
+    forgetNativeFrames({ [k1]: useFrames.getState().frames[k1]! });
+    expect(useFrames.getState().crashed[k1]).toEqual({ reason: 'load_failed' });
+    expect(useFrames.getState().crashed[k2]).toBeUndefined();
+
+    // destroyLiveFrames clears crashed entirely.
+    destroyLiveFrames();
+    expect(useFrames.getState().crashed).toEqual({});
+
+    // resetFrames clears crashed entirely.
+    setFrameCrashed(k1, { reason: 'oom' });
+    resetFrames();
+    expect(useFrames.getState().crashed).toEqual({});
   });
 });

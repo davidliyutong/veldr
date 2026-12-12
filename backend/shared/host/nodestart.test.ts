@@ -36,6 +36,18 @@ describe('nodestart ready_fd', () => {
     const rofs = nodeReadyFail('read_only_fs', 'EROFS');
     expect(rofs.code).toBe('read_only_fs');
     expect(rofs.status).toBe(403);
+
+    const denied = nodeReadyFail('denied', 'EACCES');
+    expect(denied.code).toBe('denied');
+    expect(denied.status).toBe(403);
+
+    const busy = nodeReadyFail('busy', 'EBUSY');
+    expect(busy.code).toBe('busy');
+    expect(busy.status).toBe(503);
+
+    const notFound = nodeReadyFail('not_found', 'ENOENT');
+    expect(notFound.code).toBe('not_found');
+    expect(notFound.status).toBe(404);
   });
 
   test('startDetachedNode fails fast on ENOENT executable without waiting', async () => {

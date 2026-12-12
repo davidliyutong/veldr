@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { decodeEndpointResult } from '../../web/src/host/contract';
 import { createRedactor } from '../../web/src/lib/redact';
 import { channels } from './bridge';
 import { BrowserHost } from './browserHost';
@@ -46,6 +47,33 @@ test('ShellDiagnostics bounds entries and bytes, buffers multiline chunks, and r
   off();
   diag.clear();
   assert.equal(diag.size, 0);
+});
+
+test('ShellDiagnostics strips control characters from channel and code so diagnostics.list IPC decode always succeeds', () => {
+  const diag = new ShellDiagnostics();
+  const e1 = diag.record({
+    channel: 'shell:\x00hub\n\r\x1b\x7f',
+    level: 'error',
+    code: 'err\x00_code\n\x7f',
+    message: 'renderer crashed',
+  });
+  assert.equal(e1.channel, 'shell:hub');
+  assert.equal(e1.code, 'err_code');
+
+  const e2 = diag.record({
+    channel: '\x00\n\r\x7f',
+    level: 'warn',
+    code: '\x00\x1f',
+    message: 'fallback channel and omitted code',
+  });
+  assert.equal(e2.channel, 'shell');
+  assert.equal(e2.code, undefined);
+
+  const decoded = decodeEndpointResult('diagnostics.list', diag.list());
+  assert.equal(decoded.ok, true);
+  if (decoded.ok) {
+    assert.equal(decoded.value.length, 2);
+  }
 });
 
 test('createIpcRouter allows diagnostics.list on main & detached windows in both modes, and restricts diagnostics.clear to main', async () => {
