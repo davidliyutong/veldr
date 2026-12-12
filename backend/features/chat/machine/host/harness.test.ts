@@ -8,7 +8,7 @@ import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ChatSpec } from '#shared/agents/kinds.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
-import { startHost, text, type TestHost } from './testing.ts';
+import { Client, startHost, text, type TestHost } from './testing.ts';
 
 let hosts: TestHost[] = [];
 const host = async (change?: (h: TestHost) => void) => {
@@ -220,5 +220,96 @@ describe('chat host harness compilation across sleep/wake and managed disable', 
     s2.endTurn('end_turn');
     await att.until((e) => e.t === chat.EventType.Turn && e.state === chat.TurnState.End);
     att.close();
+  });
+
+  test('rewind to turn 1 restores managed config & resets preambleInjected; Op.Collab notifies watchers on sleeping chat; sink.update refines appliedReport', async () => {
+    const version = 'v1-aabbccdd';
+    const h = await host((t) => {
+      installNodeBundle(t.base, version);
+      t.o.adapters = { codex: t.fake, acp: t.fake };
+      t.o.spec = harnessSpecs;
+    });
+
+    // 1. Start ACP chat with managed config and run Turn 1 (marking preambleInjected + capabilities.rewind).
+    const res = await h.request({
+      op: chat.Op.New,
+      kind: 'agy',
+      cwd: h.cwd,
+      workspaceId: 'ws-rw',
+      managed: { enabled: true, version },
+    });
+    expect(res.ok).toBe(true);
+    const id = res.chat!.id;
+    const s1 = await h.fake.session();
+    s1.sink.update((c) => {
+      c.capabilities = { ...c.capabilities, rewind: true };
+      c.appliedReport = [
+        ...(c.appliedReport ?? []).filter((i) => i.feature !== 'context_window'),
+        { feature: 'context_window', status: 'native', detail: 'acp:1000000' },
+      ];
+    });
+    // Verify dynamic sink.update appliedReport is applied immediately and preserved.
+    expect((await chatSnapshot(h, id))?.appliedReport?.find((i) => i.feature === 'context_window')).toEqual({
+      feature: 'context_window',
+      status: 'native',
+      detail: 'acp:1000000',
+    });
+
+    s1.p.onPreambleInjected?.();
+    const att = await h.attach(id);
+    expect(
+      await att.command({
+        op: chat.CommandOp.Prompt,
+        content: text('turn-1'),
+        managed: { enabled: true, version },
+      }),
+    ).toBeUndefined();
+    const userEv = await att.until((e) => e.t === chat.EventType.User);
+    expect(await s1.calls.next()).toBe('prompt:turn-1');
+    s1.endTurn('end_turn');
+    await att.until((e) => e.t === chat.EventType.Turn && e.state === chat.TurnState.End);
+
+    // 2. Rewind to turn 1 with replacement content + managed config.
+    //    Rewind stops s1 (clearing pendingManaged) and must restore cmd.managed
+    //    AND reset preambleInjected=false before waking s2 with the follow-up prompt!
+    expect(
+      await att.command({
+        op: chat.CommandOp.Rewind,
+        seq: userEv.seq!,
+        content: text('turn-1-edited'),
+        managed: { enabled: true, version },
+      }),
+    ).toBeUndefined();
+    const s2 = await h.fake.session();
+    expect(s2.p.mcpServers?.map((m) => m.name)).toContain('docs');
+    expect(s2.p.firstTurnPreamble).toContain('Always run unit tests.');
+    expect(await s2.calls.next()).toBe('prompt:turn-1-edited');
+    s2.endTurn('end_turn');
+    await att.until((e) => e.t === chat.EventType.Turn && e.state === chat.TurnState.End);
+    att.close();
+
+    // 3. Op.Collab attaching workspaceId to a sleeping chat MUST notify active watchers!
+    const created = await h.request({ op: chat.Op.New, kind: 'codex', cwd: h.cwd });
+    expect(created.ok).toBe(true);
+    const id2 = created.chat!.id;
+    await h.fake.session();
+    const stopped2 = h.chat(id2).stopAgent(chat.State.Sleeping);
+    await h.host.endSession(stopped2, false);
+
+    const w = await Client.dial(h.sock);
+    try {
+      await w.send({ op: chat.Op.Watch });
+      const head = (await w.next()) as chat.Response;
+      expect(head.ok).toBe(true);
+      const collabRes = await h.request({ op: chat.Op.Collab, chat: id2, workspaceId: 'ws-sleep-notify' });
+      expect(collabRes.ok).toBe(true);
+      expect(collabRes.restarted).toBe(false);
+      // Watch stream receives an immediate ChatState notification with the newly attached workspaceId!
+      const st = (await w.next()) as unknown as chat.ChatState;
+      expect(st.id).toBe(id2);
+      expect(st.workspaceId).toBe('ws-sleep-notify');
+    } finally {
+      w.close();
+    }
   });
 });

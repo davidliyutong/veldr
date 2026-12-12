@@ -114,31 +114,43 @@ export function resolveCodexContextLimits(model: string | undefined, core: CoreH
   };
 }
 
-/** Whether a Claude model id/alias supports the `[1m]` 1M context suffix. */
+/** Whether a concrete Claude model id/alias supports the `[1m]` 1M context suffix.
+ * Never matches `'default'` because `'default[1m]'` is not a valid Claude Code model id. */
 export function claudeSupports1m(model: string): boolean {
   const m = model.trim().toLowerCase();
   if (!m) return false;
   if (m.endsWith('[1m]')) return true;
-  if (m === 'sonnet' || m === 'opus' || m === 'default') return true;
+  if (m === 'sonnet' || m === 'opus') return true;
   return /^claude-(?:sonnet|opus)-(?:4|5)(?:[.-]|$)/.test(m) || /^claude-(?:4|5)-/.test(m);
 }
 
-/** Resolves Claude's effective model when `contextWindowTokens >= 1_000_000`. */
+/** Resolves Claude's effective model when `contextWindowTokens >= 1_000_000`.
+ * Leaves `effectiveModel` unset when `model` is omitted or `'default'` so we
+ * never hijack the user's default model (e.g. Opus) to `'sonnet[1m]'` or emit
+ * an invalid `'default[1m]'` id before a concrete model is resolved. */
 export function resolveClaudeModel(
   model: string | undefined,
   contextWindowTokens: number | undefined,
 ): { effectiveModel?: string; applied1m: boolean; status: 'native' | 'unsupported'; detail: string } {
   const want = typeof contextWindowTokens === 'number' && contextWindowTokens > 0 ? Math.trunc(contextWindowTokens) : 0;
+  const trimmed = model?.trim() ?? '';
   if (want === 0) {
-    return { ...(model ? { effectiveModel: model } : {}), applied1m: false, status: 'native', detail: 'default' };
+    return { ...(trimmed ? { effectiveModel: trimmed } : {}), applied1m: false, status: 'native', detail: 'default' };
   }
   if (want >= 1_000_000) {
-    const base = model?.trim() || 'sonnet';
-    if (claudeSupports1m(base)) {
-      const effectiveModel = base.toLowerCase().endsWith('[1m]') ? base : `${base}[1m]`;
+    if (!trimmed || trimmed.toLowerCase() === 'default') {
+      return { applied1m: false, status: 'unsupported', detail: 'model_default_pending' };
+    }
+    if (claudeSupports1m(trimmed)) {
+      const effectiveModel = trimmed.toLowerCase().endsWith('[1m]') ? trimmed : `${trimmed}[1m]`;
       return { effectiveModel, applied1m: true, status: 'native', detail: effectiveModel };
     }
-    return { ...(model ? { effectiveModel: model } : {}), applied1m: false, status: 'unsupported', detail: 'model_no_1m_variant' };
+    return { effectiveModel: trimmed, applied1m: false, status: 'unsupported', detail: 'model_no_1m_variant' };
   }
-  return { ...(model ? { effectiveModel: model } : {}), applied1m: false, status: 'unsupported', detail: 'arbitrary_window_unsupported' };
+  return {
+    ...(trimmed ? { effectiveModel: trimmed } : {}),
+    applied1m: false,
+    status: 'unsupported',
+    detail: 'arbitrary_window_unsupported',
+  };
 }

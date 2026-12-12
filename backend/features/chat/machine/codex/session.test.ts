@@ -23,6 +23,7 @@ import {
   TEST_TIMING,
   TestSink,
   agentMessage,
+  edited,
   fixture,
   invalid,
   policyProblems,
@@ -1620,5 +1621,36 @@ describe('async questions, models, FIFO queue/steer/interrupt, fork/rewind, and 
     // After account/rateLimits/updated arrives, used MUST stay 0 and stale: true (never resurrect 50000!).
     await k.wait('rate limits updated', (sink) => (sink.chat.usage?.limits?.length ?? 0) > 0);
     expect(k.chat.usage).toMatchObject({ used: 0, size: 200000, stale: true });
+  });
+
+  test('resolving Codex default model from model/list updates appliedReport dynamically via sink.update', async () => {
+    const sc = new Script();
+    sc.begin();
+    const hs = edited('01-handshake.jsonl', undefined, 'gpt-6.2-sol', 'gpt-5.4');
+    const f = new FakeRun('', hs, sc.file());
+    const k = new TestSink();
+    k.chat.appliedReport = [
+      { feature: 'context_window', status: 'unsupported', detail: 'unknown_model_max_window' },
+      { feature: 'auto_compact', status: 'unsupported', detail: 'unknown_model_max_window' },
+    ];
+    const p = f.params(tempDir(), {}, '');
+    p.settings = { ...p.settings, contextWindowTokens: 1_000_000, autoCompactRatio: 0.8 };
+    const s = (await adapter().start(p, k, AbortSignal.timeout(PATIENCE))) as CodexSession;
+    cleanups.push(() => s.close(AbortSignal.timeout(5000)));
+    const starts = f.requests(1, 'thread/start');
+    expect(starts).toHaveLength(1);
+    const cfg = starts[0]!.config as Record<string, unknown>;
+    expect(cfg.model_context_window).toBe(1_000_000);
+    expect(cfg.model_auto_compact_token_limit).toBe(800_000);
+    expect(k.chat.appliedReport?.find((i) => i.feature === 'context_window')).toEqual({
+      feature: 'context_window',
+      status: 'native',
+      detail: '1000000',
+    });
+    expect(k.chat.appliedReport?.find((i) => i.feature === 'auto_compact')).toEqual({
+      feature: 'auto_compact',
+      status: 'native',
+      detail: '800000',
+    });
   });
 });

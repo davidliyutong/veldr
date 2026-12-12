@@ -177,17 +177,21 @@ export async function collabChatOp(h: ChatsHost, req: Request): Promise<chat.Res
   const c = lookupChat(h.chats, req.chat);
   if (!c || c.deleted) return refusal(chat.Code.UnknownChat, 'no such chat');
   const r = c.r;
+  let wsChanged = false;
   if (typeof req.workspaceId === 'string' && req.workspaceId.trim() !== '' && !r.chat.workspaceId) {
     r.chat.workspaceId = req.workspaceId.trim().slice(0, 128);
+    wsChanged = true;
   }
   if (r.collab) {
     c.save();
+    if (wsChanged) c.notify();
     return { ok: true, chat: c.snapshot(), restarted: false };
   }
   r.collab = true;
   const live = c.r.chat.state !== chat.State.Closed && c.r.chat.state !== chat.State.Sleeping && c.r.chat.state !== chat.State.Failed;
   if (!live || h.stopping) {
     c.save();
+    if (wsChanged) c.notify();
     return { ok: true, chat: c.snapshot(), restarted: false };
   }
   const sess = c.stopAgent(chat.State.Sleeping, undefined, perr(chat.Code.Ended, 'its agent starts again to collaborate'));

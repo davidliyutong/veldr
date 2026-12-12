@@ -9,7 +9,7 @@ import * as fs from 'node:fs';
 import { join } from 'node:path';
 import { Access } from '#kernel/access/index.ts';
 import { hubModules } from '#kernel/config/registry.ts';
-import { Settings } from '#kernel/config/settings/index.ts';
+import { Settings, defineModule, int as intSetting, number as numSetting, text as textSetting } from '#kernel/config/settings/index.ts';
 import { createHub } from '#kernel/hub.ts';
 import type { Peer } from '#kernel/http/env.ts';
 import { Fail } from '#kernel/fail.ts';
@@ -90,13 +90,43 @@ async function makeHub(o: { watchConfig?: ConfigWatch; feature?: Partial<CollabO
     return { session: agent.session, platform: 'test/test' };
   };
   const machines = testMachines([sshSpec('gpu')], { dial });
+  const testChatModule = defineModule({
+    sections: [{ id: 'chat', order: 1 }],
+    settings: {
+      'chat.contextWindowTokens': intSetting({
+        owner: 'backend',
+        default: 0,
+        min: 0,
+        max: 10_000_000,
+        scope: 'machine',
+        section: 'chat',
+        order: 1,
+      }),
+      'chat.autoCompactRatio': numSetting({
+        owner: 'backend',
+        default: 0,
+        min: 0,
+        max: 0.99,
+        scope: 'machine',
+        section: 'chat',
+        order: 2,
+      }),
+      'chat.globalInstructions': textSetting({ owner: 'backend', default: '', scope: 'machine', section: 'chat', order: 3 }),
+      'purpose.chat.codex': textSetting({ owner: 'backend', default: 'codex/', scope: 'app', section: 'chat', order: 4 }),
+      'purpose.chat.claude': textSetting({ owner: 'backend', default: 'claude/', scope: 'app', section: 'chat', order: 5 }),
+      'chat.lastModel.codex': textSetting({ owner: 'backend', default: '', scope: 'app', section: 'chat', order: 6 }),
+    },
+  });
+  const settings = new Settings('', {
+    modules: [...hubModules([feature]), testChatModule],
+  });
   const hub = createHub({
     guard: new Guard({ allowedOrigins: [], logger: discard }),
     audit: memoryAudit().audit,
     access: new Access(),
     logger: discard,
     machines,
-    settings: new Settings('', { modules: hubModules([feature]) }),
+    settings,
     features: [feature],
   });
   // The hub's services (following the managed config's folders) run only
@@ -168,7 +198,7 @@ async function makeHub(o: { watchConfig?: ConfigWatch; feature?: Partial<CollabO
       { full: o.full ?? false, stale: o.stale ?? false },
     );
   const view = (id: string) => service.agentViews().find((s) => s.sessionId === id);
-  return { dir, service, req, relay, node, chat, chats, states, view, calls, told, advance: (ms: number) => (t += ms) };
+  return { dir, service, settings, req, relay, node, chat, chats, states, view, calls, told, advance: (ms: number) => (t += ms) };
 }
 
 describe("whether a chat's agent has its collaboration server", () => {
@@ -628,14 +658,38 @@ describe('managed config hub authority & harnessReports', () => {
     expect(pub.status).toBe(200);
     const ver = ((await pub.json()) as { release: { version: string } }).release.version;
 
+    // Configure core harness settings + purpose.chat.<kind> models and verify
+    // GET /config passes resolved models to compileHarnessPreview (not stuck at unknown_model_max_window).
+    h.settings.set('chat.contextWindowTokens', '', 1_000_000);
+    h.settings.set('chat.autoCompactRatio', '', 0.8);
+    h.settings.set('purpose.chat.codex', '', 'codex/gpt-5.4');
+    h.settings.set('purpose.chat.claude', '', 'claude/claude-opus-4-6');
+
     // GET /config includes harnessReports for every agent kind.
     const cfgRes = await h.req('GET', '/api/p/collab/config');
     expect(cfgRes.status).toBe(200);
-    const cfgJson = (await cfgRes.json()) as { harnessReports: Record<string, Array<{ feature: string; status: string }>> };
+    const cfgJson = (await cfgRes.json()) as {
+      harnessReports: Record<string, Array<{ feature: string; status: string; detail?: string }>>;
+    };
     expect(Object.keys(cfgJson.harnessReports)).toEqual(
       expect.arrayContaining(['claude', 'codex', 'agy', 'kimi', 'grok', 'opencode', 'gemini']),
     );
     expect(cfgJson.harnessReports.claude!.find((i) => i.feature === 'rules')?.status).toBe('native');
+    expect(cfgJson.harnessReports.claude!.find((i) => i.feature === 'context_window')).toEqual({
+      feature: 'context_window',
+      status: 'native',
+      detail: 'claude-opus-4-6[1m]',
+    });
+    expect(cfgJson.harnessReports.codex!.find((i) => i.feature === 'context_window')).toEqual({
+      feature: 'context_window',
+      status: 'native',
+      detail: '1000000',
+    });
+    expect(cfgJson.harnessReports.codex!.find((i) => i.feature === 'auto_compact')).toEqual({
+      feature: 'auto_compact',
+      status: 'native',
+      detail: '800000',
+    });
     expect(cfgJson.harnessReports.agy!.find((i) => i.feature === 'rules')?.status).toBe('preamble_injected');
 
     // Before enabling workspace & activating node, managedConfigState fails closed.

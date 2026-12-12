@@ -421,6 +421,7 @@ export class Chat {
     if (c.commands) s.commands = c.commands.map((x) => ({ ...x }));
     if (c.usage) s.usage = { ...c.usage, ...(c.usage.limits ? { limits: c.usage.limits.map((l) => ({ ...l })) } : {}) };
     if (c.tasks) s.tasks = c.tasks.map((t) => ({ ...t }));
+    if (c.appliedReport) s.appliedReport = c.appliedReport.map((a) => ({ ...a }));
     if (c.error) s.error = { ...c.error };
     return s;
   }
@@ -709,6 +710,7 @@ export class Chat {
         },
         save: () => this.save(),
         notify: () => this.notify(),
+        setManaged: (m) => this.setManaged(m),
         pushControl: (line) => this.flow.pushControl(line),
         prompt: (c) => this.prompt(c),
         emit: (ev) => void this.emit(ev),

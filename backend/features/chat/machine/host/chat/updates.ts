@@ -197,6 +197,10 @@ export class ChatUpdates {
       if (cp.tasks && cp.tasks.length > 0) h.row.chat.tasks = cp.tasks;
       else delete h.row.chat.tasks;
     }
+    if (takes(cp.appliedReport)) {
+      if (Array.isArray(cp.appliedReport) && cp.appliedReport.length > 0) h.row.chat.appliedReport = cp.appliedReport;
+      else delete h.row.chat.appliedReport;
+    }
     if (cp.capabilities && typeof cp.capabilities === 'object') h.row.chat.capabilities = { ...cp.capabilities };
     const v = typeof cp.agentVersion === 'string' ? cp.agentVersion : '';
     if (Buffer.byteLength(v) <= 256) {

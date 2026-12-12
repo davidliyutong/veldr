@@ -115,3 +115,18 @@ export function coreHarnessConfigFromSettings(s: chat.ClampedHostSettings | chat
     ...(typeof s.globalInstructions === 'string' && s.globalInstructions.trim() ? { globalInstructions: s.globalInstructions.trim() } : {}),
   };
 }
+
+/** Returns a new appliedReport array with `feature` updated (or appended if absent). */
+export function patchAppliedReport(
+  report: readonly chat.HarnessAppliedItem[] | undefined,
+  feature: chat.HarnessAppliedItem['feature'],
+  status: chat.HarnessAppliedStatus,
+  detail?: string,
+): chat.HarnessAppliedItem[] {
+  const next: chat.HarnessAppliedItem[] = report ? report.map((item) => ({ ...item })) : [];
+  const entry: chat.HarnessAppliedItem = { feature, status, ...(detail !== undefined ? { detail } : {}) };
+  const idx = next.findIndex((item) => item.feature === feature);
+  if (idx >= 0) next[idx] = entry;
+  else next.push(entry);
+  return next;
+}

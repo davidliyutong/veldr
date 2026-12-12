@@ -131,6 +131,7 @@ export async function launchAgent(h: SessionRuntimeHost, st: Start, resume: stri
       h.lifecycle.failStart(st.gen, chat.State.Failed);
       h.extraEnv = undefined;
       delete h.row.chat.managedVersion;
+      delete h.row.chat.appliedReport;
       e ??= perr(chat.Code.StartFailed, 'the adapter made no session');
       st.err = e;
       h.logf(`did not start: ${chat.errorText(e)}`);
@@ -150,8 +151,12 @@ export async function launchAgent(h: SessionRuntimeHost, st: Start, resume: stri
     delete h.row.chat.error;
     if ('managedVersion' in r && r.managedVersion) h.row.chat.managedVersion = r.managedVersion;
     else delete h.row.chat.managedVersion;
-    if ('appliedReport' in r && r.appliedReport) h.row.chat.appliedReport = [...r.appliedReport];
-    else delete h.row.chat.appliedReport;
+    // appliedReport was seeded from plan.appliedReport before adapter.start()
+    // so dynamic runtime refinements via sink.update() (e.g. Codex default
+    // model resolution or ACP context_window configOptions) are preserved.
+    if (!h.row.chat.appliedReport && 'appliedReport' in r && r.appliedReport) {
+      h.row.chat.appliedReport = [...r.appliedReport];
+    }
     // Complete native handoff injection BEFORE exposing sess and clearing
     // starting so an early prompt waits for st.done instead of duplicating inject_items.
     if (resume === '' && typeof sess.injectHistory === 'function') {
@@ -265,6 +270,11 @@ async function startAdapterSession(
     procs: h.procs,
     logger: (l) => h.logger(`chat ${id}: ${l}`),
   };
+  // Seed appliedReport before adapter.start() so adapters can refine dynamic
+  // items (e.g. Codex resolved model limits, ACP configOptions) via sink.update().
+  if (h.lifecycle.gen === st.gen && !h.lifecycle.deleted) {
+    h.row.chat.appliedReport = [...plan.appliedReport];
+  }
   try {
     const sess = await found.adapter.start(p, h.sink(st.gen), signal);
     if (!sess) return { err: perr(chat.Code.StartFailed, 'the adapter made no session') };

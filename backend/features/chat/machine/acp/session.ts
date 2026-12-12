@@ -11,6 +11,7 @@
 // tool call's stored event before the permission request for it, and every
 // event of the session before done settles.
 import { COLLAB_MCP_SERVER_NAME, COLLAB_TOOL_NAMES } from '#features/collab/protocol.ts';
+import { patchAppliedReport } from '../harness/types.ts';
 import { Notice, noticeMethod } from '#shared/proto/agentproto/index.ts';
 import {
   ChatProtoError,
@@ -217,6 +218,19 @@ export function permissionKind(toolKind: string): string {
       return chat.PermissionKind.MCP;
   }
   return chat.PermissionKind.Tool;
+}
+
+/** Whether an ACP toolCall may represent an MCP tool invocation for Auto-mode
+ * built-in collab MCP auto-approval. Accepts ONLY calls carrying explicit
+ * `_meta.mcp` metadata or an empty / `'mcp'` / `'other'` raw ACP kind,
+ * explicitly rejecting non-MCP tool kinds such as `'read'`, `'search'`,
+ * `'fetch'`, `'execute'`, `'edit'`, `'write'`, `'delete'`, `'move'`, `'think'`,
+ * and `'switch_mode'`. */
+function isMcpToolCallKind(rawToolCall: unknown, rawKind: string): boolean {
+  const hasMcpMeta = isObj(rawToolCall) && isObj(rawToolCall._meta) && isObj(rawToolCall._meta.mcp);
+  if (hasMcpMeta) return true;
+  const norm = rawKind.trim().toLowerCase();
+  return norm === '' || norm === 'mcp' || norm === 'other';
 }
 
 /** Extracts an exact (server, tool) pair from an ACP toolCall payload for
@@ -659,33 +673,55 @@ export class AcpSession implements Session {
       }
     }
     // Dynamically apply core harness context_window / auto_compact if the ACP
-    // agent exposes matching configOptions; otherwise appliedReport keeps them
-    // marked unsupported.
+    // agent exposes matching configOptions; update appliedReport when applied
+    // so live chats reflect actual runtime support rather than staying stale.
+    let appliedCtx: string | undefined;
     if (settings.contextWindowTokens && settings.contextWindowTokens > 0) {
       const ctxOpt = this.config.find((c) => c.category === 'context_window' || c.id === 'context_window' || c.id === 'contextWindow');
       if (ctxOpt) {
         const picked = pickClosestTokenOption(ctxOpt, settings.contextWindowTokens);
-        if (picked && picked !== ctxOpt.currentValue) {
-          try {
-            await this.set(signal, this.sid, ctxOpt.id, picked, false);
-          } catch (e) {
-            this.logf(`setting ${ctxOpt.id} to ${JSON.stringify(picked)}: ${(e as Error).message}`);
+        if (picked) {
+          if (picked === ctxOpt.currentValue) {
+            appliedCtx = picked;
+          } else {
+            try {
+              await this.set(signal, this.sid, ctxOpt.id, picked, false);
+              appliedCtx = picked;
+            } catch (e) {
+              this.logf(`setting ${ctxOpt.id} to ${JSON.stringify(picked)}: ${(e as Error).message}`);
+            }
           }
         }
       }
     }
+    let appliedCmp: string | undefined;
     if (settings.autoCompactRatio && settings.autoCompactRatio > 0) {
       const cmpOpt = this.config.find((c) => c.category === 'auto_compact' || c.id === 'auto_compact' || c.id === 'autoCompactRatio');
       if (cmpOpt) {
         const picked = pickClosestRatioOption(cmpOpt, settings.autoCompactRatio);
-        if (picked && picked !== cmpOpt.currentValue) {
-          try {
-            await this.set(signal, this.sid, cmpOpt.id, picked, false);
-          } catch (e) {
-            this.logf(`setting ${cmpOpt.id} to ${JSON.stringify(picked)}: ${(e as Error).message}`);
+        if (picked) {
+          if (picked === cmpOpt.currentValue) {
+            appliedCmp = picked;
+          } else {
+            try {
+              await this.set(signal, this.sid, cmpOpt.id, picked, false);
+              appliedCmp = picked;
+            } catch (e) {
+              this.logf(`setting ${cmpOpt.id} to ${JSON.stringify(picked)}: ${(e as Error).message}`);
+            }
           }
         }
       }
+    }
+    if (appliedCtx !== undefined || appliedCmp !== undefined) {
+      this.sink.update((c) => {
+        if (appliedCtx !== undefined) {
+          c.appliedReport = patchAppliedReport(c.appliedReport, 'context_window', 'native', `acp:${appliedCtx}`);
+        }
+        if (appliedCmp !== undefined) {
+          c.appliedReport = patchAppliedReport(c.appliedReport, 'auto_compact', 'native', `acp:${appliedCmp}`);
+        }
+      });
     }
   }
 
@@ -835,6 +871,7 @@ export class AcpSession implements Session {
         ((this.isCurrentModeAuto() || this.isCurrentModeFull()) &&
           permKind !== chat.PermissionKind.Command &&
           permKind !== chat.PermissionKind.File &&
+          isMcpToolCallKind(req.toolCall, kind) &&
           this.isExactBuiltinCollabMcpCall(req.toolCall, toolCall));
       if (shouldAutoApprove) {
         // Only AllowOnce may ever be auto-selected; NEVER AllowAlways (which

@@ -17,6 +17,7 @@ import {
 } from './config.ts';
 import { badRequest } from './content.ts';
 import { resolveClaudeModel } from '../harness/models.ts';
+import { patchAppliedReport } from '../harness/types.ts';
 import type { Init, Run } from './run.ts';
 
 /** Narrow session seam needed by SessionControls. */
@@ -67,6 +68,15 @@ export class SessionControls {
     });
   }
 
+  /** Updates the chat's appliedReport context_window entry after model resolution/switch. */
+  private updateContextWindowReport(model: string): void {
+    if (!this.host.contextWindowTokens || this.host.contextWindowTokens <= 0) return;
+    const res = resolveClaudeModel(model, this.host.contextWindowTokens);
+    this.host.update((c) => {
+      c.appliedReport = patchAppliedReport(c.appliedReport, 'context_window', res.status, res.detail);
+    });
+  }
+
   /** Applies initialize's model catalog, pins the chosen model (or clears a
    * rejected launch --model), and applies the initial effort level. */
   async applyInitModelAndEffort(run: Run, init: Init, signal: AbortSignal): Promise<void> {
@@ -86,10 +96,18 @@ export class SessionControls {
       const arg = resolveClaudeModel(baseArg, this.host.contextWindowTokens).effectiveModel || baseArg;
       if (arg !== this.launchModel) await this.host.call(run, 'set_model', (q) => q.setModel(arg), signal);
       this.modelArg = arg;
-    } else if (this.launchModel !== '') {
-      if (this.host.effectiveModel && this.launchModel === this.host.effectiveModel && wants.length === 0) {
-        // Harness selected a default [1m] variant without an explicit user model.
-      } else {
+      this.updateContextWindowReport(baseArg);
+    } else {
+      const def = wants.length === 0 ? this.cfg.find('default') : undefined;
+      const defResolved = def?.resolved?.trim() ?? '';
+      const def1m = defResolved ? resolveClaudeModel(defResolved, this.host.contextWindowTokens) : undefined;
+      if (def1m?.applied1m && def1m.effectiveModel) {
+        if (def1m.effectiveModel !== this.launchModel) {
+          await this.host.call(run, 'set_model', (q) => q.setModel(def1m.effectiveModel!), signal);
+        }
+        this.modelArg = def1m.effectiveModel;
+        this.updateContextWindowReport(defResolved);
+      } else if (this.launchModel !== '') {
         this.cfg.model = '';
         await this.host.call(run, 'set_model', (q) => q.setModel(undefined), signal);
         this.modelArg = '';
@@ -173,7 +191,8 @@ export class SessionControls {
     const m = this.cfg.find(value);
     if (!m || m.value !== value) throw badRequest('unknown model ' + value);
     const run = this.host.current();
-    const arg = firstOf(m.resolved, m.value);
+    const baseArg = firstOf(m.resolved, m.value);
+    const arg = resolveClaudeModel(baseArg, this.host.contextWindowTokens).effectiveModel || baseArg;
     await this.host.call(run, 'set_model', (q) => q.setModel(arg), signal);
     this.cfg.model = m.value;
     this.modelArg = arg;
@@ -183,6 +202,7 @@ export class SessionControls {
       reset = true;
     }
     this.configChanged();
+    this.updateContextWindowReport(baseArg);
     // The new model has no such effort: its default.
     if (reset) await this.host.call(run, 'apply_flag_settings', (q) => q.applyFlagSettings({ effortLevel: null }), signal);
   }

@@ -24,7 +24,12 @@ import {
 } from '#shared/proto/chatproto/index.ts';
 import type { HandoffMessage, PromptParams, RewindParams, RewindResult, Session, Sink, StartParams } from '../adapter.ts';
 import type { AgentProcess } from '../agentproc.ts';
-import { coreHarnessConfigFromSettings, resolveCodexContextLimits, runtimeCodexModelMaxWindow } from '../harness/index.ts';
+import {
+  coreHarnessConfigFromSettings,
+  patchAppliedReport,
+  resolveCodexContextLimits,
+  runtimeCodexModelMaxWindow,
+} from '../harness/index.ts';
 import { COMMANDS, Models, Opt, hasEffort, isMode, threadParams, userMcpNames, type Settings } from './config.ts';
 import { ItemType, Mapper, Tool, cutText, isObj, noticeEvent } from './mapping.ts';
 import { Conn } from './rpc.ts';
@@ -398,6 +403,12 @@ export class CodexSession implements Session {
         if (!isMode(mode)) mode = this.p.settings.defaultModes?.[this.p.kind] ?? this.p.settings.defaultMode;
         if (!isMode(mode)) mode = Mode.Default;
         this.st.mode = mode;
+      }
+      if (coreCfg.contextWindowTokens || coreCfg.autoCompactRatio) {
+        this.sink.update((c) => {
+          c.appliedReport = patchAppliedReport(c.appliedReport, 'context_window', limits.contextStatus, limits.contextDetail);
+          c.appliedReport = patchAppliedReport(c.appliedReport, 'auto_compact', limits.compactStatus, limits.compactDetail);
+        });
       }
     } catch (e) {
       throw new ChatProtoError(startError(proc, e));

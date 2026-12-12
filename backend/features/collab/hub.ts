@@ -729,7 +729,19 @@ export function collabFeature(opts: CollabOptions = {}): CollabFeature {
           ...(readStr('chat.globalInstructions').trim() ? { globalInstructions: readStr('chat.globalInstructions').trim() } : {}),
         };
         const previewKinds = [...FIRST_WAVE_AGENT_KINDS, 'opencode', 'gemini'].filter((k, i, a) => a.indexOf(k) === i);
-        const harnessReports = compileHarnessPreview(previewKinds, currentFiles, coreConfig);
+        const previewModels: Record<string, string | undefined> = {};
+        for (const k of previewKinds) {
+          const raw = readStr(`purpose.chat.${k}`).trim();
+          const slash = raw.indexOf('/');
+          const parsed = slash >= 0 ? raw.slice(slash + 1).trim() : '';
+          if (parsed === '@last') {
+            const last = readStr(`chat.lastModel.${k}`).trim();
+            if (last) previewModels[k] = last;
+          } else if (parsed) {
+            previewModels[k] = parsed;
+          }
+        }
+        const harnessReports = compileHarnessPreview(previewKinds, currentFiles, coreConfig, previewModels);
         // autoVersion: the hub follows the folders and makes a version of a
         // save itself, so a page need not.
         return c.json({

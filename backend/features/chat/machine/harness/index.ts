@@ -28,6 +28,7 @@ export {
 export { compileCodexCliFlags, toTomlLiteral } from './toml.ts';
 export {
   coreHarnessConfigFromSettings,
+  patchAppliedReport,
   type CompiledHarnessPlan,
   type CoreHarnessConfig,
   type HarnessCompileInput,
@@ -244,10 +245,6 @@ export function compileHarnessPlan(input: HarnessCompileInput): CompiledHarnessP
 
   // ---- ACP agents (Antigravity, Kimi Code, Grok) ----
   if (kind === 'agy' || kind === 'kimi' || kind === 'grok') {
-    const renderedDir =
-      (kind === 'kimi' || kind === 'grok') && bundle.active && input.managedBundleRoot && bundle.version && bundle.skills.length > 0
-        ? ensureRenderedSkillsDir(input.managedBundleRoot, bundle.version, kind, bundle.skills)
-        : undefined;
     const firstTurnPreamble = compiledInstructions ? wrapAcpPreamble(compiledInstructions) : undefined;
     const wantWindow = typeof coreConfig.contextWindowTokens === 'number' && coreConfig.contextWindowTokens > 0;
     const wantRatio = typeof coreConfig.autoCompactRatio === 'number' && coreConfig.autoCompactRatio > 0;
@@ -259,11 +256,7 @@ export function compileHarnessPlan(input: HarnessCompileInput): CompiledHarnessP
         detail: managedNote ?? (httpMcpServers.length > 0 ? 'acp_stdio_only' : 'acp_mcp_servers'),
       },
       { feature: 'rules', status: 'preamble_injected', detail: managedNote ?? 'first_turn_preamble' },
-      {
-        feature: 'skills',
-        status: 'preamble_injected',
-        detail: managedNote ?? (renderedDir ? 'preamble_and_rendered' : 'first_turn_preamble'),
-      },
+      { feature: 'skills', status: 'preamble_injected', detail: managedNote ?? 'first_turn_preamble' },
       { feature: 'agents', status: 'preamble_injected', detail: managedNote ?? 'first_turn_preamble' },
       { feature: 'context_window', status: wantWindow ? 'unsupported' : 'native', detail: wantWindow ? 'acp_no_config_option' : 'default' },
       { feature: 'auto_compact', status: wantRatio ? 'unsupported' : 'native', detail: wantRatio ? 'acp_no_config_option' : 'default' },

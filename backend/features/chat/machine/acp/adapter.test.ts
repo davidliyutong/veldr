@@ -1307,6 +1307,12 @@ describe('the ACP adapter', () => {
           `{"jsonrpc":"2.0","id":304,"method":"session/request_permission","params":{"sessionId":"${sid}","toolCall":{"toolCallId":"shell-1","title":"rm -rf /tmp/demo","kind":"execute"},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}`,
         ),
         msgLine('out', `{"jsonrpc":"2.0","id":304,"result":{"outcome":{"outcome":"selected","optionId":"reject_once"}}}`),
+        // Non-MCP tool kind ('read') whose title looks like <slug>-collab/reply MUST NOT auto-approve!
+        msgLine(
+          'in',
+          `{"jsonrpc":"2.0","id":305,"method":"session/request_permission","params":{"sessionId":"${sid}","toolCall":{"toolCallId":"read-1","title":"${COLLAB_MCP_SERVER_NAME}/reply","kind":"read"},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}}`,
+        ),
+        msgLine('out', `{"jsonrpc":"2.0","id":305,"result":{"outcome":{"outcome":"selected","optionId":"reject_once"}}}`),
         msgLine('in', `{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}`),
         msgLine('out', `{"jsonrpc":"2.0","id":6,"method":"session/close","params":{"sessionId":"${sid}"}}`),
         msgLine('in', `{"jsonrpc":"2.0","id":6,"result":{}}`),
@@ -1321,14 +1327,15 @@ describe('the ACP adapter', () => {
     // Turn 1 (recorded vector): built-in collab reply auto-approves silently (0 user prompts).
     expect((await hAuto.turn(sAuto, [{ type: 'text', text: 'Reply to teammate via collab MCP' }])).stopReason).toBe('end_turn');
     expect(hAuto.host.perms).toHaveLength(0);
-    // Turn 2: all 4 untrusted calls prompt the user!
-    hAuto.host.answers = ['reject_once', 'reject_once', 'reject_once', 'reject_once'];
+    // Turn 2: all 5 untrusted calls (incl. kind:'read' titled '<slug>-collab/reply') prompt the user!
+    hAuto.host.answers = ['reject_once', 'reject_once', 'reject_once', 'reject_once', 'reject_once'];
     expect((await hAuto.turn(sAuto, [{ type: 'text', text: 'spoof test' }])).stopReason).toBe('end_turn');
     expect(hAuto.host.perms.map((req) => (req.toolCall as { title?: string })?.title)).toEqual([
       `${COLLAB_MCP_SERVER_NAME}-fs/write_file`,
       `${COLLAB_MCP_SERVER_NAME}-fs/reply`,
       `${COLLAB_MCP_SERVER_NAME}/unknown_tool`,
       'rm -rf /tmp/demo',
+      `${COLLAB_MCP_SERVER_NAME}/reply`,
     ]);
     await hAuto.close(sAuto);
 
@@ -1385,6 +1392,84 @@ describe('the ACP adapter', () => {
     expect((hFull.host.perms[0]!.toolCall as { title?: string })?.title).toBe('only always+reject');
     expect(hFull.host.perms[0]!.options?.map((o) => o.kind)).toEqual(['reject_once']);
     await hFull.close(sFull);
+
+    // ⑥ Dynamic ACP context_window / auto_compact configOptions update appliedReport via sink.update.
+    const hDyn = new Harness();
+    const dynNew = hDyn.rec('agy', '02-session-new');
+    const dynCfg = [
+      {
+        id: 'context_window',
+        name: 'Context window',
+        category: 'context_window',
+        type: 'select',
+        currentValue: '200000',
+        options: [
+          { value: '200000', name: '200K' },
+          { value: '1000000', name: '1M' },
+        ],
+      },
+      {
+        id: 'auto_compact',
+        name: 'Auto compact',
+        category: 'auto_compact',
+        type: 'select',
+        currentValue: '0.7',
+        options: [
+          { value: '0.7', name: '70%' },
+          { value: '0.8', name: '80%' },
+        ],
+      },
+    ];
+    edit(dynNew, (m) => {
+      if (!m.result) return false;
+      (m.result as { configOptions: unknown[] }).configOptions.push(...dynCfg);
+      return true;
+    });
+    const dynSteps = hDyn
+      .rec('agy', '01-initialize')
+      .concat(dynNew)
+      .concat([
+        msgLine(
+          'out',
+          `{"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"configId":"context_window","sessionId":"${sid}","value":"1000000"}}`,
+        ),
+        msgLine(
+          'in',
+          `{"jsonrpc":"2.0","id":3,"result":{"configOptions":${JSON.stringify([{ ...dynCfg[0], currentValue: '1000000' }, dynCfg[1]])}}}`,
+        ),
+        msgLine(
+          'out',
+          `{"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"configId":"auto_compact","sessionId":"${sid}","value":"0.8"}}`,
+        ),
+        msgLine(
+          'in',
+          `{"jsonrpc":"2.0","id":4,"result":{"configOptions":${JSON.stringify([
+            { ...dynCfg[0], currentValue: '1000000' },
+            { ...dynCfg[1], currentValue: '0.8' },
+          ])}}}`,
+        ),
+        msgLine('out', `{"jsonrpc":"2.0","id":5,"method":"session/close","params":{"sessionId":"${sid}"}}`),
+        msgLine('in', `{"jsonrpc":"2.0","id":5,"result":{}}`),
+      ]);
+    const pDyn = hDyn.params(dynSteps);
+    pDyn.kind = 'agy';
+    pDyn.settings = { ...pDyn.settings, contextWindowTokens: 1_000_000, autoCompactRatio: 0.8 };
+    hDyn.host.chat.appliedReport = [
+      { feature: 'context_window', status: 'unsupported', detail: 'acp_no_config_option' },
+      { feature: 'auto_compact', status: 'unsupported', detail: 'acp_no_config_option' },
+    ];
+    const sDyn = await hDyn.start(pDyn);
+    expect(hDyn.host.chat.appliedReport?.find((i) => i.feature === 'context_window')).toEqual({
+      feature: 'context_window',
+      status: 'native',
+      detail: 'acp:1000000',
+    });
+    expect(hDyn.host.chat.appliedReport?.find((i) => i.feature === 'auto_compact')).toEqual({
+      feature: 'auto_compact',
+      status: 'native',
+      detail: 'acp:0.8',
+    });
+    await hDyn.close(sDyn);
   });
 
   test('prompt handoffContext goes on wire only (clean User/Queued), queued /compact invalidates usage, and models() updates live sessions', async () => {

@@ -16,6 +16,7 @@ import {
   compileHarnessPlan,
   compileHarnessPreview,
   coreHarnessConfigFromSettings,
+  resolveClaudeModel,
   type CoreHarnessConfig,
   type HarnessCompileInput,
   type HarnessMcpServer,
@@ -162,6 +163,13 @@ describe('AgentHarnessCompiler', () => {
         expect(plan.acp?.firstTurnPreamble).toContain('deploy/SKILL.md');
         expect(plan.appliedReport.find((r) => r.feature === 'mcp')?.status).toBe('native');
         expect(plan.appliedReport.find((r) => r.feature === 'rules')?.status).toBe('preamble_injected');
+        expect(plan.appliedReport.find((r) => r.feature === 'skills')).toEqual({
+          feature: 'skills',
+          status: 'preamble_injected',
+          detail: 'first_turn_preamble',
+        });
+        // No dead rendered skills directories written for ACP kinds.
+        expect(existsSync(join(root, 'rendered', version, kind))).toBe(false);
       }
 
       // 4. Terminal surfaces: opencode (ephemeral config in runDir) and gemini (honestly unsupported)
@@ -327,5 +335,34 @@ describe('AgentHarnessCompiler', () => {
     expect(preview.claude!.find((i) => i.feature === 'mcp')?.status).toBe('native');
     expect(preview.agy!.find((i) => i.feature === 'rules')?.status).toBe('preamble_injected');
     expect(preview.gemini!.find((i) => i.feature === 'mcp')?.status).toBe('unsupported');
+  });
+
+  test('resolveClaudeModel never emits default[1m] or hijacks omitted default model to sonnet[1m]', () => {
+    // Omitted model leaves effectiveModel unset (never forces sonnet[1m]).
+    expect(resolveClaudeModel(undefined, 1_000_000)).toEqual({
+      applied1m: false,
+      status: 'unsupported',
+      detail: 'model_default_pending',
+    });
+    // Literal 'default' alias never produces invalid 'default[1m]'.
+    expect(resolveClaudeModel('default', 1_000_000)).toEqual({
+      applied1m: false,
+      status: 'unsupported',
+      detail: 'model_default_pending',
+    });
+    // Concrete 1M-capable model resolves cleanly to <model>[1m].
+    expect(resolveClaudeModel('claude-opus-4-6', 1_000_000)).toEqual({
+      effectiveModel: 'claude-opus-4-6[1m]',
+      applied1m: true,
+      status: 'native',
+      detail: 'claude-opus-4-6[1m]',
+    });
+    // Non-1M model keeps original model without suffix.
+    expect(resolveClaudeModel('claude-haiku-4-5', 1_000_000)).toEqual({
+      effectiveModel: 'claude-haiku-4-5',
+      applied1m: false,
+      status: 'unsupported',
+      detail: 'model_no_1m_variant',
+    });
   });
 });

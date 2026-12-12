@@ -8,7 +8,9 @@ import * as chat from '#shared/proto/chatproto/index.ts';
 import { ChatProtoError, Code } from '#shared/proto/chatproto/index.ts';
 import { chatMode, claudeMode, cut } from './config.ts';
 import { claudeContent } from './content.ts';
+import { SessionControls, type ControlsHost } from './controls.ts';
 import { permissionKind, sessionRules } from './permissions.ts';
+import { Run } from './run.ts';
 import { isolateHome, tempDir } from './testing.ts';
 import { MAX_GLOBAL_CONFIG, trustedByClaude } from './trust.ts';
 
@@ -166,5 +168,117 @@ describe('trust', () => {
     expect(await trusts(withDir, work)).toBe(false);
     // Nothing written.
     expect(await Bun.file(cfg).text()).toBe(trusted);
+  });
+});
+
+describe('controls 1M model resolution', () => {
+  test('never emits default[1m], honors resolved default model, and applies [1m] on mid-session setModel', async () => {
+    const setModels: Array<string | undefined> = [];
+    const reports: Array<readonly chat.HarnessAppliedItem[] | undefined> = [];
+    const chatState: chat.Chat = {
+      id: chat.newChatID(),
+      kind: 'claude',
+      title: 't',
+      cwd: '/w',
+      state: chat.State.Idle,
+      status: chat.Status.Idle,
+      created: '2026-01-01T00:00:00Z',
+      updated: '2026-01-01T00:00:00Z',
+      seq: 0,
+      seen: 0,
+      sessionId: '',
+      capabilities: {
+        images: false,
+        compact: false,
+        queue: false,
+        plan: false,
+        questions: false,
+        effort: false,
+        model: false,
+        cancelQueued: false,
+      },
+      appliedReport: [{ feature: 'context_window', status: 'unsupported', detail: 'model_default_pending' }],
+    };
+    const fakeRun = new Run();
+    const fakeQuery = {
+      setModel: async (m?: string) => {
+        setModels.push(m);
+      },
+      applyFlagSettings: async () => {},
+    };
+    const makeControls = (startOptions: chat.Options, contextWindowTokens = 1_000_000) => {
+      const host: ControlsHost = {
+        startOptions,
+        contextWindowTokens,
+        log: () => {},
+        isClosed: () => false,
+        launchedFull: () => false,
+        current: () => fakeRun,
+        call: async (_r, _what, f) => f(fakeQuery as never),
+        update: (fn) => {
+          fn(chatState);
+          reports.push(chatState.appliedReport);
+        },
+        restartFull: async () => {},
+      };
+      return new SessionControls(host, startOptions);
+    };
+
+    // 1. Explicit 'default' with empty resolved NEVER emits 'default[1m]'.
+    const c1 = makeControls({ model: 'default' });
+    c1.prepareLaunchModel();
+    await c1.applyInitModelAndEffort(
+      fakeRun,
+      {
+        models: [
+          { value: 'default', displayName: 'Default' },
+          { value: 'sonnet', displayName: 'Sonnet 4.6' },
+        ],
+      },
+      new AbortController().signal,
+    );
+    expect(setModels).not.toContain('default[1m]');
+
+    // 2. Unset model with concrete resolved default ('claude-opus-4-6') promotes that default (not sonnet[1m]) to 'claude-opus-4-6[1m]'.
+    setModels.length = 0;
+    const c2 = makeControls({});
+    c2.prepareLaunchModel();
+    await c2.applyInitModelAndEffort(
+      fakeRun,
+      {
+        models: [
+          { value: 'default', resolvedModel: 'claude-opus-4-6', displayName: 'Default (Opus 4.6)' },
+          { value: 'claude-sonnet-4-6', displayName: 'Sonnet 4.6' },
+          { value: 'claude-haiku-4-5', displayName: 'Haiku 4.5' },
+        ],
+      },
+      new AbortController().signal,
+    );
+    expect(setModels).toEqual(['claude-opus-4-6[1m]']);
+    expect(chatState.appliedReport?.find((i) => i.feature === 'context_window')).toEqual({
+      feature: 'context_window',
+      status: 'native',
+      detail: 'claude-opus-4-6[1m]',
+    });
+
+    // 3. Mid-session setModel applies [1m] for 1M-capable models and updates appliedReport.
+    setModels.length = 0;
+    await c2.setConfig('model', 'claude-sonnet-4-6', new AbortController().signal);
+    expect(setModels).toEqual(['claude-sonnet-4-6[1m]']);
+    expect(chatState.appliedReport?.find((i) => i.feature === 'context_window')).toEqual({
+      feature: 'context_window',
+      status: 'native',
+      detail: 'claude-sonnet-4-6[1m]',
+    });
+
+    // 4. Mid-session setModel to non-1M model omits [1m] and marks context_window unsupported.
+    setModels.length = 0;
+    await c2.setConfig('model', 'claude-haiku-4-5', new AbortController().signal);
+    expect(setModels).toEqual(['claude-haiku-4-5']);
+    expect(chatState.appliedReport?.find((i) => i.feature === 'context_window')).toEqual({
+      feature: 'context_window',
+      status: 'unsupported',
+      detail: 'model_no_1m_variant',
+    });
   });
 });
