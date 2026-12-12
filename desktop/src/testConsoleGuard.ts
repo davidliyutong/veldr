@@ -33,7 +33,7 @@ interface GuardState {
 const GUARD_KEY = Symbol.for('desktop.testConsoleGuard');
 
 const KNOWN_RUNTIME_WARNING_FIRST_LINE =
-  /^\(node:\d+\)\s+(?:\[[^\]]+\]\s+)?ExperimentalWarning:\s+(?:MockTimers|SQLite) is an experimental feature and might change at any time$/;
+  /^\(node:\d+\)\s+(?:\[[^\]]+\]\s+)?ExperimentalWarning:\s+(?:(?:The\s+)?MockTimers(?:\s+API)?|SQLite)\s+is an experimental feature and might change at any time$/;
 const NODE_TRACE_WARNINGS_HINT = /^\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)$/;
 const STACK_FRAME_LINE = /^\s+at\s+/;
 
