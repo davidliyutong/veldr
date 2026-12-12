@@ -3,10 +3,12 @@ import { adminCreateUser } from '../src/core/admin';
 import { createSession, setupFirstAdmin } from '../src/core/auth';
 import { generateVapidKeyPair } from '../src/core/push';
 import { applyLocalMigrations } from '../src/db/migrations';
-import { BunSqliteAdapter } from '../src/db/sqlite';
-import { HubSignalingDO, type SignalingDOState } from '../src/do/hubSignaling';
+import { BunSqliteAdapter, createD1Shim } from '../src/db/sqlite';
+import { HubSignalingDO, type SignalingDOState, type SignalingDOStorage } from '../src/do/hubSignaling';
 import type { CloudConfig, CloudServiceContext, FetchLike, PublicUser, PushRelayPayload, UserRole } from '../src/types';
 import type { WorkerEnv } from '../src/worker';
+
+export { createD1Shim };
 
 export class FakeClock {
   private current: number;
@@ -187,7 +189,38 @@ export class MockHibernatableWebSocket {
   }
 }
 
+export class MockDurableObjectStorage implements SignalingDOStorage {
+  private readonly store = new Map<string, string>();
+  alarmTime: number | null = null;
+
+  async get<T = unknown>(key: string): Promise<T | undefined> {
+    const raw = this.store.get(key);
+    return raw === undefined ? undefined : (JSON.parse(raw) as T);
+  }
+
+  async put<T>(key: string, value: T): Promise<void> {
+    this.store.set(key, JSON.stringify(value));
+  }
+
+  async delete(key: string): Promise<boolean> {
+    return this.store.delete(key);
+  }
+
+  async getAlarm(): Promise<number | null> {
+    return this.alarmTime;
+  }
+
+  async setAlarm(scheduledTime: number | Date): Promise<void> {
+    this.alarmTime = scheduledTime instanceof Date ? scheduledTime.getTime() : scheduledTime;
+  }
+
+  async deleteAlarm(): Promise<void> {
+    this.alarmTime = null;
+  }
+}
+
 export class MockDurableObjectState implements SignalingDOState {
+  readonly storage = new MockDurableObjectStorage();
   private readonly entries: Array<{ ws: MockHibernatableWebSocket; tags: Set<string> }> = [];
 
   acceptWebSocket(ws: WebSocket, tags: string[] = []): void {
@@ -203,13 +236,27 @@ export class MockDurableObjectState implements SignalingDOState {
   getWebSockets(tag?: string): WebSocket[] {
     return this.entries.filter((e) => !e.ws.closed && (!tag || e.tags.has(tag))).map((e) => e.ws as unknown as WebSocket);
   }
+
+  /**
+   * Simulates an abrupt network drop / DO eviction where a socket disappears
+   * from `getWebSockets()` without `webSocketClose` or `webSocketError` firing.
+   */
+  dropSocketSilently(ws: MockHibernatableWebSocket): void {
+    const idx = this.entries.findIndex((e) => e.ws === ws);
+    if (idx >= 0) this.entries.splice(idx, 1);
+    ws.closed = true;
+  }
 }
 
 export interface MockSignalingDOHarness {
   state: MockDurableObjectState;
   doInstance: HubSignalingDO;
-  /** Re-instantiates HubSignalingDO from persisted hibernatable socket state (zero in-memory state). */
+  /** Re-instantiates HubSignalingDO from persisted hibernatable socket & storage state (zero in-memory state). */
   simulateHibernation(): HubSignalingDO;
+  /** Fires the scheduled DO alarm if `now() >= storage.alarmTime` (clears alarm before invoking `alarm()`, matching CF). */
+  fireAlarmIfDue(): Promise<boolean>;
+  /** Removes a socket from DO state without invoking `webSocketClose` or `webSocketError`. */
+  dropSocketSilently(ws: MockHibernatableWebSocket): void;
   createPair(): [MockHibernatableWebSocket, MockHibernatableWebSocket];
   connect(headers: Record<string, string>): Promise<{
     client: MockHibernatableWebSocket;
@@ -218,7 +265,11 @@ export interface MockSignalingDOHarness {
   }>;
 }
 
-export function createMockSignalingDOHarness(now: () => number): MockSignalingDOHarness {
+export function createMockSignalingDOHarness(
+  now: () => number,
+  db: D1Database,
+  options?: { presenceCheckIntervalMs?: number },
+): MockSignalingDOHarness {
   const state = new MockDurableObjectState();
   let lastPair: [MockHibernatableWebSocket, MockHibernatableWebSocket] | null = null;
 
@@ -234,10 +285,11 @@ export function createMockSignalingDOHarness(now: () => number): MockSignalingDO
   const makeInstance = () =>
     new HubSignalingDO(
       state,
-      {},
+      { DB: db },
       {
         createPair: () => createPair() as unknown as [WebSocket, WebSocket],
         now,
+        presenceCheckIntervalMs: options?.presenceCheckIntervalMs,
       },
     );
 
@@ -247,6 +299,16 @@ export function createMockSignalingDOHarness(now: () => number): MockSignalingDO
     simulateHibernation() {
       harness.doInstance = makeInstance();
       return harness.doInstance;
+    },
+    async fireAlarmIfDue() {
+      const scheduled = state.storage.alarmTime;
+      if (scheduled === null || now() < scheduled) return false;
+      state.storage.alarmTime = null;
+      await harness.doInstance.alarm();
+      return true;
+    },
+    dropSocketSilently(ws) {
+      state.dropSocketSilently(ws);
     },
     createPair,
     async connect(headers: Record<string, string>) {
@@ -264,51 +326,6 @@ export function createMockSignalingDOHarness(now: () => number): MockSignalingDO
   return harness;
 }
 
-/**
- * Minimal D1Database shim backed by BunSqliteAdapter so Cloudflare Worker
- * entrypoints (`handleWorkerFetch`, `handleWorkerPushQueue`, `handleWorkerScheduled`)
- * can be verified directly in offline bun tests.
- */
-export function createD1Shim(sqlite: BunSqliteAdapter): D1Database {
-  const makePrepared = (sql: string, bound: unknown[] = []) => {
-    const stmt = {
-      bind(...params: unknown[]) {
-        return makePrepared(sql, params);
-      },
-      async first<T = unknown>(col?: string): Promise<T | null> {
-        const row = await sqlite.first<Record<string, unknown>>(sql, bound as never);
-        if (!row) return null;
-        return (col ? row[col] : row) as T;
-      },
-      async all<T = Record<string, unknown>>() {
-        const results = await sqlite.all<T>(sql, bound as never);
-        return { results, success: true, meta: { changes: 0 } };
-      },
-      async run() {
-        const res = await sqlite.run(sql, bound as never);
-        return { success: true, meta: { changes: res.changes } };
-      },
-      _sql: sql,
-      _params: bound,
-    };
-    return stmt;
-  };
-
-  return {
-    prepare(sql: string) {
-      return makePrepared(sql) as unknown as D1PreparedStatement;
-    },
-    async exec(sql: string) {
-      await sqlite.exec(sql);
-      return { count: 1, duration: 0 };
-    },
-    async batch(stmts: Array<{ _sql: string; _params: unknown[] }>) {
-      const results = await sqlite.batch(stmts.map((s) => ({ sql: s._sql, params: s._params as never })));
-      return results.map((r) => ({ results: [], success: true, meta: { changes: r.changes } }));
-    },
-  } as unknown as D1Database;
-}
-
 export function createMockWorkerEnv(options: {
   sqlite: BunSqliteAdapter;
   now: () => number;
@@ -321,18 +338,19 @@ export function createMockWorkerEnv(options: {
 } {
   const dos = new Map<string, MockSignalingDOHarness>();
   const queued: PushRelayPayload[] = [];
+  const d1 = createD1Shim(options.sqlite);
 
   const getDO = (name: string) => {
     let h = dos.get(name);
     if (!h) {
-      h = createMockSignalingDOHarness(options.now);
+      h = createMockSignalingDOHarness(options.now, d1);
       dos.set(name, h);
     }
     return h;
   };
 
   const env: WorkerEnv = {
-    DB: createD1Shim(options.sqlite),
+    DB: d1,
     HUB_SIGNALING: {
       idFromName(name: string) {
         return { name } as unknown as DurableObjectId;

@@ -15,6 +15,7 @@ interface HubRow {
   endpoints_json: string;
   version: string | null;
   online: number;
+  generation: number;
   last_seen_at: number;
   created_at: number;
   updated_at: number;
@@ -242,8 +243,39 @@ export async function heartbeatHub(
   return mapHubRow(updated!);
 }
 
-export async function setHubOnlinePresence(db: SqlDatabase, hubId: string, online: boolean, now: number): Promise<void> {
-  await db.run('UPDATE hub_directory SET online = ?, last_seen_at = ?, updated_at = ? WHERE hub_id = ?', [online ? 1 : 0, now, now, hubId]);
+export async function getHubPresenceGeneration(db: SqlDatabase, hubId: string): Promise<number> {
+  const row = await db.first<{ generation: number }>('SELECT generation FROM hub_directory WHERE hub_id = ?', [hubId]);
+  return typeof row?.generation === 'number' && Number.isFinite(row.generation) ? row.generation : 0;
+}
+
+/**
+ * Marks a Hub online for a monotonic HubSignalingDO connection generation.
+ * Guards against stale generations (`generation <= ?`) so delayed writes never
+ * roll back a newer connection's generation.
+ */
+export async function setHubOnlineWithGeneration(db: SqlDatabase, hubId: string, generation: number, now: number): Promise<boolean> {
+  const res = await db.run(
+    `UPDATE hub_directory
+     SET online = 1, generation = ?, last_seen_at = ?, updated_at = ?
+     WHERE hub_id = ? AND generation <= ?`,
+    [generation, now, now, hubId, generation],
+  );
+  return res.changes > 0;
+}
+
+/**
+ * Conditionally marks a Hub offline only while `hub_directory.generation` still
+ * matches the disconnected connection's generation. Out-of-order closes after
+ * an immediate reconnect match zero rows and leave the newer connection online.
+ */
+export async function setHubOfflineIfGeneration(db: SqlDatabase, hubId: string, generation: number, now: number): Promise<boolean> {
+  const res = await db.run(
+    `UPDATE hub_directory
+     SET online = 0, updated_at = ?
+     WHERE hub_id = ? AND generation = ? AND online = 1`,
+    [now, hubId, generation],
+  );
+  return res.changes > 0;
 }
 
 /**

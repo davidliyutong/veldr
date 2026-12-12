@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import { base64UrlEncode, randomBytes } from '../src/core/crypto';
 import { registerDevice, revokeDevice } from '../src/core/devices';
-import { listPublishedDirectoryHubs, registerHub, setHubPublished } from '../src/core/directory';
+import { getHubById, listPublishedDirectoryHubs, registerHub, setHubOfflineIfGeneration, setHubPublished } from '../src/core/directory';
+import { applyLocalMigrations, loadInitialMigrationSql, pruneExpiredRecords } from '../src/db/migrations';
+import { BunSqliteAdapter } from '../src/db/sqlite';
 import {
   DEFAULT_CLOUDFLARE_STUN_URL,
   generateCloudflareTurnCredentials,
@@ -13,15 +15,24 @@ import {
   verifyTurnCredentials,
 } from '../src/core/signaling';
 import {
+  DEFAULT_PRESENCE_CHECK_INTERVAL_MS,
   DO_HEADER_DEVICE_CLASS,
   DO_HEADER_DEVICE_ID,
   DO_HEADER_HUB_ID,
   DO_HEADER_LEASE_ID,
   DO_HEADER_PEER_ID,
   DO_HEADER_ROLE,
+  HubSignalingDO,
 } from '../src/do/hubSignaling';
-import { buildWorkerConfig, createWorkerFetch, handleWorkerFetch } from '../src/worker';
-import { createMockSignalingDOHarness, createMockWorkerEnv, createTestHarness, createTestUser, type TestHarness } from './helpers';
+import { buildWorkerConfig, createWorkerFetch, handleWorkerFetch, type WorkerEnv } from '../src/worker';
+import {
+  createD1Shim,
+  createMockSignalingDOHarness,
+  createMockWorkerEnv,
+  createTestHarness,
+  createTestUser,
+  type TestHarness,
+} from './helpers';
 import { withExpectedConsole } from './console-guard';
 
 let harness: TestHarness | null = null;
@@ -172,8 +183,9 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
   });
 
   test('HubSignalingDO maintains presence across simulated hibernation, relays SDP+ICE, and kicks revoked devices', async () => {
+    harness = await createTestHarness();
     let now = 1_760_000_000_000;
-    const doHarness = createMockSignalingDOHarness(() => now);
+    const doHarness = createMockSignalingDOHarness(() => now, createD1Shim(harness.db));
 
     // 1. Hub connects
     const hubConn = await doHarness.connect({
@@ -323,6 +335,239 @@ describe('Hub directory, signaling tickets, TURN credentials, and HubSignalingDO
     hubConn.server.close(1000, 'shutdown');
     await wokenDO.webSocketClose(hubConn.server as unknown as WebSocket, 1000, 'shutdown', true);
     expect(client2.client.popJson()).toMatchObject({ type: 'presence', hubId: 'hub_alpha', online: false });
+  });
+
+  test('HubSignalingDO owns D1 hub_directory.online across connect, hibernated close, error close, and Worker upgrade', async () => {
+    // Compile-time check: Cloudflare DurableObjectState + WorkerEnv satisfy HubSignalingDO constructor.
+    const checkWorkerCtor: (state: DurableObjectState, env: WorkerEnv) => HubSignalingDO = (s, e) => new HubSignalingDO(s, e);
+    expect(typeof checkWorkerCtor).toBe('function');
+
+    harness = await createTestHarness();
+    const { auth, hub } = await setupUserHubDevice(harness);
+    await setHubPublished(harness.ctx, { accountId: auth.account.id, hubId: hub.hubId, published: true });
+
+    const { env, dos } = createMockWorkerEnv({ sqlite: harness.db, now: harness.clock.now });
+    const overrides = { now: harness.clock.now };
+
+    // Starts offline at generation 0.
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(false);
+    expect(await harness.db.first<{ generation: number }>('SELECT generation FROM hub_directory WHERE hub_id = ?', [hub.hubId])).toEqual({
+      generation: 0,
+    });
+
+    // Worker upgrades a Hub signaling WebSocket -> HubSignalingDO writes online = 1, generation = 1, and arms alarm.
+    const tkt1Res = await handleWorkerFetch(
+      new Request('https://api.example.test/v1/signal/tickets', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${auth.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ hubId: hub.hubId, role: 'hub' }),
+      }),
+      env,
+      overrides,
+    );
+    expect(tkt1Res.status).toBe(201);
+    const { ticket: hubTicket1 } = (await tkt1Res.json()) as { ticket: string };
+
+    const ws1Res = await handleWorkerFetch(
+      new Request(`https://api.example.test/v1/signal/${hub.hubId}?ticket=${encodeURIComponent(hubTicket1)}`, {
+        method: 'GET',
+        headers: { Upgrade: 'websocket' },
+      }),
+      env,
+      overrides,
+    );
+    expect(ws1Res.status).toBe(101);
+    const hubDO = dos.get(hub.hubId)!;
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
+    expect(await harness.db.first<{ generation: number }>('SELECT generation FROM hub_directory WHERE hub_id = ?', [hub.hubId])).toEqual({
+      generation: 1,
+    });
+    expect(await hubDO.state.storage.getAlarm()).toBe(harness.clock.now() + DEFAULT_PRESENCE_CHECK_INTERVAL_MS);
+
+    // Simulate hibernation, then hub disconnects cleanly -> D1 online transitions back to 0 and alarm is cleared.
+    const hubWs1 = hubDO.state.getWebSockets('role:hub')[0]!;
+    const wokenDO = hubDO.simulateHibernation();
+    harness.clock.advance(10_000);
+    hubWs1.close(1000, 'hub_shutdown');
+    await wokenDO.webSocketClose(hubWs1, 1000, 'hub_shutdown', true);
+
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(false);
+    expect(await harness.db.first<{ generation: number }>('SELECT generation FROM hub_directory WHERE hub_id = ?', [hub.hubId])).toEqual({
+      generation: 1,
+    });
+    expect(await hubDO.state.storage.getAlarm()).toBeNull();
+
+    // Hub reconnects -> monotonic generation increments to 2, online = 1; abnormal webSocketError clears back to 0.
+    harness.clock.advance(5_000);
+    const conn2 = await hubDO.connect({
+      [DO_HEADER_HUB_ID]: hub.hubId,
+      [DO_HEADER_ROLE]: 'hub',
+      [DO_HEADER_PEER_ID]: `hub:${hub.hubId}`,
+    });
+    expect(conn2.response.status).toBe(101);
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
+    expect(await harness.db.first<{ generation: number }>('SELECT generation FROM hub_directory WHERE hub_id = ?', [hub.hubId])).toEqual({
+      generation: 2,
+    });
+
+    const wokenDO2 = hubDO.simulateHibernation();
+    harness.clock.advance(15_000);
+    conn2.server.close(1006, 'abnormal');
+    await wokenDO2.webSocketError(conn2.server as unknown as WebSocket, new Error('socket_reset'));
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(false);
+    expect(await hubDO.state.storage.getAlarm()).toBeNull();
+  });
+
+  test('HubSignalingDO immediate reconnect stays online = 1 when old close arrives after new open', async () => {
+    harness = await createTestHarness();
+    const { auth, hub } = await setupUserHubDevice(harness);
+    await setHubPublished(harness.ctx, { accountId: auth.account.id, hubId: hub.hubId, published: true });
+
+    const doHarness = createMockSignalingDOHarness(harness.clock.now, createD1Shim(harness.db));
+
+    // Client connects to observe presence events.
+    const clientConn = await doHarness.connect({
+      [DO_HEADER_HUB_ID]: hub.hubId,
+      [DO_HEADER_ROLE]: 'client',
+      [DO_HEADER_PEER_ID]: 'peer_watch',
+      [DO_HEADER_DEVICE_ID]: 'dev_watch',
+      [DO_HEADER_DEVICE_CLASS]: 'mobile',
+    });
+    clientConn.client.drainJson();
+
+    // 1. Hub connects (generation 1).
+    const conn1 = await doHarness.connect({
+      [DO_HEADER_HUB_ID]: hub.hubId,
+      [DO_HEADER_ROLE]: 'hub',
+      [DO_HEADER_PEER_ID]: `hub:${hub.hubId}`,
+    });
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
+    expect(clientConn.client.popJson()).toMatchObject({ type: 'presence', hubId: hub.hubId, online: true });
+
+    // 2. Hub reconnects immediately while conn1 is superseded (generation 2).
+    harness.clock.advance(1_000);
+    const conn2 = await doHarness.connect({
+      [DO_HEADER_HUB_ID]: hub.hubId,
+      [DO_HEADER_ROLE]: 'hub',
+      [DO_HEADER_PEER_ID]: `hub:${hub.hubId}`,
+    });
+    expect(conn1.server.closed).toBe(true);
+    expect(conn1.server.closeCode).toBe(4001);
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
+    expect(await harness.db.first<{ generation: number }>('SELECT generation FROM hub_directory WHERE hub_id = ?', [hub.hubId])).toEqual({
+      generation: 2,
+    });
+    clientConn.client.drainJson();
+
+    // Delayed close + error from conn1 arrive AFTER conn2 opened (even across hibernation).
+    const woken1 = doHarness.simulateHibernation();
+    await woken1.webSocketClose(conn1.server as unknown as WebSocket, 1006, 'stale_close', false);
+    await woken1.webSocketError(conn1.server as unknown as WebSocket, new Error('stale_error'));
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
+    expect(await doHarness.state.storage.getAlarm()).not.toBeNull();
+    expect(clientConn.client.drainJson()).toHaveLength(0);
+
+    // 3. conn2 drops silently BEFORE conn3 opens, then conn2's close arrives AFTER conn3 opened (generation 3).
+    doHarness.dropSocketSilently(conn2.server);
+    harness.clock.advance(1_000);
+    const conn3 = await doHarness.connect({
+      [DO_HEADER_HUB_ID]: hub.hubId,
+      [DO_HEADER_ROLE]: 'hub',
+      [DO_HEADER_PEER_ID]: `hub:${hub.hubId}`,
+    });
+    clientConn.client.drainJson();
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
+    expect(await harness.db.first<{ generation: number }>('SELECT generation FROM hub_directory WHERE hub_id = ?', [hub.hubId])).toEqual({
+      generation: 3,
+    });
+
+    const woken2 = doHarness.simulateHibernation();
+    await woken2.webSocketClose(conn2.server as unknown as WebSocket, 1006, 'delayed_drop', false);
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
+    expect(clientConn.client.drainJson()).toHaveLength(0);
+
+    // 4. Even at the SQL level, a stale-generation offline write cannot clobber generation 3.
+    const staleWriteApplied = await setHubOfflineIfGeneration(harness.db, hub.hubId, 2, harness.clock.now());
+    expect(staleWriteApplied).toBe(false);
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
+
+    // 5. Closing the current active connection (generation 3) cleanly marks offline.
+    conn3.server.close(1000, 'clean_exit');
+    await woken2.webSocketClose(conn3.server as unknown as WebSocket, 1000, 'clean_exit', true);
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(false);
+    expect(clientConn.client.popJson()).toMatchObject({ type: 'presence', hubId: hub.hubId, online: false });
+  });
+
+  test('HubSignalingDO alarm fallback reconciles lost close events without timing out healthy >1h connections', async () => {
+    harness = await createTestHarness();
+    const { auth, hub } = await setupUserHubDevice(harness);
+    await setHubPublished(harness.ctx, { accountId: auth.account.id, hubId: hub.hubId, published: true });
+
+    const doHarness = createMockSignalingDOHarness(harness.clock.now, createD1Shim(harness.db));
+    const connectedAt = harness.clock.now();
+
+    const hubConn = await doHarness.connect({
+      [DO_HEADER_HUB_ID]: hub.hubId,
+      [DO_HEADER_ROLE]: 'hub',
+      [DO_HEADER_PEER_ID]: `hub:${hub.hubId}`,
+    });
+    const clientConn = await doHarness.connect({
+      [DO_HEADER_HUB_ID]: hub.hubId,
+      [DO_HEADER_ROLE]: 'client',
+      [DO_HEADER_PEER_ID]: 'peer_long',
+      [DO_HEADER_DEVICE_ID]: 'dev_long',
+      [DO_HEADER_DEVICE_CLASS]: 'mobile',
+    });
+    clientConn.client.drainJson();
+
+    // 1. Healthy >1h connection (75 minutes = 15 x 5-min alarms, zero heartbeats, retention cron running):
+    //    must stay online = 1 and keep rescheduling the periodic alarm.
+    for (let i = 0; i < 15; i++) {
+      harness.clock.advance(DEFAULT_PRESENCE_CHECK_INTERVAL_MS);
+      doHarness.simulateHibernation();
+      expect(await doHarness.fireAlarmIfDue()).toBe(true);
+      await pruneExpiredRecords(harness.db, harness.clock.now());
+    }
+
+    const after75Min = await getHubById(harness.db, hub.hubId);
+    expect(after75Min?.online).toBe(true);
+    expect(after75Min?.lastSeenAt).toBe(connectedAt);
+    expect(await doHarness.state.storage.getAlarm()).toBe(harness.clock.now() + DEFAULT_PRESENCE_CHECK_INTERVAL_MS);
+    expect(clientConn.client.drainJson()).toHaveLength(0);
+    const statusRes = await doHarness.doInstance.fetch(new Request('https://hub-signaling.internal/status'));
+    expect(await statusRes.json()).toMatchObject({ hubOnline: true, clientCount: 1 });
+
+    // 2. Lost close event: hub socket disappears silently without webSocketClose/webSocketError,
+    //    followed by DO eviction/hibernation. The next 5-min alarm detects no hub sockets and sets online = 0.
+    doHarness.dropSocketSilently(hubConn.server);
+    doHarness.simulateHibernation();
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(true);
+
+    harness.clock.advance(DEFAULT_PRESENCE_CHECK_INTERVAL_MS);
+    expect(await doHarness.fireAlarmIfDue()).toBe(true);
+
+    expect((await getHubById(harness.db, hub.hubId))?.online).toBe(false);
+    expect(await doHarness.state.storage.getAlarm()).toBeNull();
+    expect(clientConn.client.popJson()).toMatchObject({ type: 'presence', hubId: hub.hubId, online: false });
+  });
+
+  test('applyLocalMigrations upgrades existing 0001_init databases and is idempotent across restarts', async () => {
+    const db = new BunSqliteAdapter(':memory:');
+    try {
+      // Simulate a pre-existing local DB created before _local_migrations / 0002 existed.
+      await db.exec(loadInitialMigrationSql());
+      const colsBefore = await db.all<{ name: string }>('PRAGMA table_info(hub_directory)');
+      expect(colsBefore.some((c) => c.name === 'generation')).toBe(false);
+
+      await applyLocalMigrations(db);
+      const colsAfter = await db.all<{ name: string }>('PRAGMA table_info(hub_directory)');
+      expect(colsAfter.some((c) => c.name === 'generation')).toBe(true);
+
+      // Re-applying on subsequent startups must succeed without duplicate-column errors.
+      await applyLocalMigrations(db);
+    } finally {
+      db.close();
+    }
   });
 
   test('Worker fetch entrypoint wires D1, HUB_SIGNALING DO upgrade, and device revocation kick', async () => {
