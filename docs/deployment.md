@@ -314,4 +314,4 @@ On the hub's host:
 - **Audit logs**: the desktop app's `audit.log` rotated at 5 MiB with one earlier file; `--audit-log` grows until you rotate it.
 - **Identity and credentials** (`hub-identity.json`; `hub-wss.json`, certified again with the same key before it expires; `hub-cloud.json`, removed on sign-out or when the Cloud URL changes): until removed.
 - **The desktop app's profile**: the favicon and Web App icon caches and the download records are bounded, the oldest dropped first; remote forwards go when stopped or with their hub; a deleted browser profile's or removed hub's storage goes at once or at the next start.
-- **The Cloud** (Cloudflare): a cron every 15 minutes prunes expired sessions, device codes, pairing sessions, leases, signaling tickets, push deliveries and rate-limit windows.
+- **The Cloud** (Cloudflare): a cron every 15 minutes prunes expired sessions, device codes, pairing sessions, leases, signaling tickets, push deliveries and rate-limit windows; each online hub's `HubSignalingDO` runs a 5-minute alarm while connected to reconcile lost disconnects and deletes it once offline.

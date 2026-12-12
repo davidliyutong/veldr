@@ -54,3 +54,48 @@ export class BunSqliteAdapter implements SqlDatabase {
     this.raw.close();
   }
 }
+
+/**
+ * Minimal D1Database shim backed by a local SqlDatabase (BunSqliteAdapter) so
+ * Worker components (`HubSignalingDO`, `handleWorkerFetch`, etc.) run through
+ * the same D1SqlAdapter path in the local dev server and offline tests.
+ */
+export function createD1Shim(sqlite: SqlDatabase): D1Database {
+  const makePrepared = (sql: string, bound: unknown[] = []) => {
+    const stmt = {
+      bind(...params: unknown[]) {
+        return makePrepared(sql, params);
+      },
+      async first<T = unknown>(col?: string): Promise<T | null> {
+        const row = await sqlite.first<Record<string, unknown>>(sql, bound as SqlParam[]);
+        if (!row) return null;
+        return (col ? row[col] : row) as T;
+      },
+      async all<T = Record<string, unknown>>() {
+        const results = await sqlite.all<T>(sql, bound as SqlParam[]);
+        return { results, success: true, meta: { changes: 0 } };
+      },
+      async run() {
+        const res = await sqlite.run(sql, bound as SqlParam[]);
+        return { success: true, meta: { changes: res.changes } };
+      },
+      _sql: sql,
+      _params: bound,
+    };
+    return stmt;
+  };
+
+  return {
+    prepare(sql: string) {
+      return makePrepared(sql) as unknown as D1PreparedStatement;
+    },
+    async exec(sql: string) {
+      await sqlite.exec(sql);
+      return { count: 1, duration: 0 };
+    },
+    async batch(stmts: Array<{ _sql: string; _params: unknown[] }>) {
+      const results = await sqlite.batch(stmts.map((s) => ({ sql: s._sql, params: s._params as SqlParam[] })));
+      return results.map((r) => ({ results: [], success: true, meta: { changes: r.changes } }));
+    },
+  } as unknown as D1Database;
+}

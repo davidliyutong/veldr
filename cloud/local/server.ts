@@ -4,13 +4,22 @@ import type { Server, ServerWebSocket } from 'bun';
 import { createCloudApp, errorResponse } from '../src/app';
 import { DEFAULT_VAPID_SUBJECT, NAME } from '../src/brand';
 import { randomString } from '../src/core/crypto';
-import { setHubOnlinePresence } from '../src/core/directory';
 import { deliverPushJob, generateVapidKeyPair } from '../src/core/push';
 import { redeemSignalingTicket } from '../src/core/signaling';
-import { routeSignalMessage, sendSignalJson, type SignalingPeerAttachment, type SignalSocketSink } from '../src/core/signalingProtocol';
 import { hasActiveAdmin } from '../src/core/users';
 import { applyLocalMigrations, pruneExpiredRecords } from '../src/db/migrations';
-import { BunSqliteAdapter } from '../src/db/sqlite';
+import { BunSqliteAdapter, createD1Shim } from '../src/db/sqlite';
+import {
+  DO_HEADER_DEVICE_CLASS,
+  DO_HEADER_DEVICE_ID,
+  DO_HEADER_HUB_ID,
+  DO_HEADER_LEASE_ID,
+  DO_HEADER_PEER_ID,
+  DO_HEADER_ROLE,
+  HubSignalingDO,
+  type SignalingDOState,
+  type SignalingDOStorage,
+} from '../src/do/hubSignaling';
 import { CloudError, type CloudConfig, type CloudServiceContext, type FetchLike, type PushRelayPayload } from '../src/types';
 
 export interface CapturedPushRequest {
@@ -39,8 +48,13 @@ export interface LocalCloudServerOptions {
   enableDebugEndpoints?: boolean;
 }
 
+interface LocalSignalWsData {
+  hubId: string;
+  serverWs: BunBridgedWebSocket;
+}
+
 export interface LocalCloudServerHandle {
-  server: Server<SignalingPeerAttachment>;
+  server: Server<LocalSignalWsData>;
   url: string;
   wsUrl: string;
   db: BunSqliteAdapter;
@@ -53,23 +67,164 @@ export interface LocalCloudServerHandle {
   close(): Promise<void>;
 }
 
-interface HubRoom {
-  hub: ServerWebSocket<SignalingPeerAttachment> | null;
-  clients: Map<string, ServerWebSocket<SignalingPeerAttachment>>;
+const DEFAULT_LOCAL_CORS_ORIGINS = ['http://127.0.0.1:5175', 'http://127.0.0.1:5174', 'http://localhost:5175', 'http://localhost:5174'];
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * Bridges a Bun `ServerWebSocket` onto the Hibernatable WebSocket interface
+ * expected by `HubSignalingDO`, so local dev and tests execute the exact same
+ * Durable Object code path (presence generation, alarm fallback, relay, kicks)
+ * as the deployed Cloudflare Worker.
+ */
+class BunBridgedWebSocket {
+  private bunWs: ServerWebSocket<LocalSignalWsData> | null = null;
+  private pendingSends: string[] = [];
+  private pendingClose: { code?: number; reason?: string } | null = null;
+  private serializedAttachment: string | null = null;
+  closed = false;
+  closedByServer = false;
+  onRemove?: () => void;
+
+  attach(bunWs: ServerWebSocket<LocalSignalWsData>): void {
+    this.bunWs = bunWs;
+    for (const msg of this.pendingSends) {
+      try {
+        bunWs.send(msg);
+      } catch {
+        break;
+      }
+    }
+    this.pendingSends = [];
+    if (this.pendingClose) {
+      const { code, reason } = this.pendingClose;
+      this.pendingClose = null;
+      try {
+        bunWs.close(code, reason);
+      } catch {
+        // Socket may already be closing.
+      }
+    }
+  }
+
+  send(data: string | ArrayBuffer): void {
+    if (this.closed) throw new Error('socket_closed');
+    const text = typeof data === 'string' ? data : new TextDecoder().decode(new Uint8Array(data));
+    if (this.bunWs) {
+      this.bunWs.send(text);
+    } else {
+      this.pendingSends.push(text);
+    }
+  }
+
+  close(code?: number, reason?: string): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.closedByServer = true;
+    this.onRemove?.();
+    if (this.bunWs) {
+      try {
+        this.bunWs.close(code, reason);
+      } catch {
+        // Socket may already be closed.
+      }
+    } else {
+      this.pendingClose = { code, reason };
+    }
+  }
+
+  markPeerClosed(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.onRemove?.();
+  }
+
+  serializeAttachment(value: unknown): void {
+    this.serializedAttachment = JSON.stringify(value);
+  }
+
+  deserializeAttachment(): unknown {
+    return this.serializedAttachment ? JSON.parse(this.serializedAttachment) : null;
+  }
 }
 
-const DEFAULT_LOCAL_CORS_ORIGINS = ['http://127.0.0.1:5175', 'http://127.0.0.1:5174', 'http://localhost:5175', 'http://localhost:5174'];
+class LocalDurableObjectState implements SignalingDOState {
+  private readonly entries: Array<{ ws: BunBridgedWebSocket; tags: Set<string> }> = [];
+  private readonly store = new Map<string, string>();
+  private alarmTime: number | null = null;
+  private alarmTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly nowFn: () => number;
+  private onAlarmFire: (() => void) | null = null;
 
-function wrapBunWs(ws: ServerWebSocket<SignalingPeerAttachment>): SignalSocketSink {
-  return {
-    attachment: ws.data,
-    send(data: string) {
-      ws.send(data);
-    },
-    close(code?: number, reason?: string) {
-      ws.close(code, reason);
-    },
-  };
+  readonly storage: SignalingDOStorage;
+
+  constructor(nowFn: () => number) {
+    this.nowFn = nowFn;
+    this.storage = {
+      get: async <T = unknown>(key: string): Promise<T | undefined> => {
+        const raw = this.store.get(key);
+        return raw === undefined ? undefined : (JSON.parse(raw) as T);
+      },
+      put: async <T>(key: string, value: T): Promise<void> => {
+        this.store.set(key, JSON.stringify(value));
+      },
+      delete: async (key: string): Promise<boolean> => {
+        return this.store.delete(key);
+      },
+      getAlarm: async (): Promise<number | null> => {
+        return this.alarmTime;
+      },
+      setAlarm: async (scheduledTime: number | Date): Promise<void> => {
+        this.clearTimer();
+        const ts = scheduledTime instanceof Date ? scheduledTime.getTime() : scheduledTime;
+        this.alarmTime = ts;
+        const delayMs = Math.min(MAX_TIMEOUT_MS, Math.max(0, ts - this.nowFn()));
+        this.alarmTimer = setTimeout(() => {
+          this.alarmTimer = null;
+          this.alarmTime = null;
+          this.onAlarmFire?.();
+        }, delayMs);
+        if (typeof this.alarmTimer === 'object' && 'unref' in this.alarmTimer) {
+          this.alarmTimer.unref();
+        }
+      },
+      deleteAlarm: async (): Promise<void> => {
+        this.clearTimer();
+        this.alarmTime = null;
+      },
+    };
+  }
+
+  setAlarmHandler(handler: () => void): void {
+    this.onAlarmFire = handler;
+  }
+
+  clearTimer(): void {
+    if (this.alarmTimer !== null) {
+      clearTimeout(this.alarmTimer);
+      this.alarmTimer = null;
+    }
+  }
+
+  acceptWebSocket(ws: WebSocket, tags: string[] = []): void {
+    const bridged = ws as unknown as BunBridgedWebSocket;
+    const entry = { ws: bridged, tags: new Set(tags) };
+    this.entries.push(entry);
+    bridged.onRemove = () => {
+      const idx = this.entries.indexOf(entry);
+      if (idx >= 0) this.entries.splice(idx, 1);
+    };
+  }
+
+  getWebSockets(tag?: string): WebSocket[] {
+    return this.entries.filter((e) => !e.ws.closed && (!tag || e.tags.has(tag))).map((e) => e.ws as unknown as WebSocket);
+  }
+}
+
+interface LocalHubDOEntry {
+  state: LocalDurableObjectState;
+  doInstance: HubSignalingDO;
+  connectLock: Promise<void>;
+  onPairCreated: ((ws: BunBridgedWebSocket) => void) | null;
 }
 
 function isApiPath(pathname: string): boolean {
@@ -119,12 +274,13 @@ function serveStaticSpa(webDistDir: string, pathname: string, isHttps: boolean):
 
 /**
  * Starts the local Veldr Cloud server on Bun + SQLite (`bun:sqlite`) running
- * the exact same Hono app (`src/app.ts`) and signaling protocol as the
+ * the exact same Hono app (`src/app.ts`) and `HubSignalingDO` as the
  * Cloudflare Worker, plus optional static serving of `cloud/web/dist`.
  */
 export async function startLocalCloudServer(options: LocalCloudServerOptions = {}): Promise<LocalCloudServerHandle> {
   const db = new BunSqliteAdapter(options.dbPath ?? ':memory:');
   await applyLocalMigrations(db);
+  const d1 = createD1Shim(db);
 
   const nowFn = options.now ?? (() => Date.now());
   const vapid = options.config?.vapid ?? (await generateVapidKeyPair(DEFAULT_VAPID_SUBJECT));
@@ -141,15 +297,58 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
 
   const capturedPushes: CapturedPushRequest[] = [];
   const pendingPushJobs: Promise<void>[] = [];
-  const rooms = new Map<string, HubRoom>();
+  const pendingDoTasks = new Set<Promise<void>>();
+  const hubDOs = new Map<string, LocalHubDOEntry>();
+  let closing = false;
 
-  const getRoom = (hubId: string): HubRoom => {
-    let room = rooms.get(hubId);
-    if (!room) {
-      room = { hub: null, clients: new Map() };
-      rooms.set(hubId, room);
+  const trackDoTask = (task: Promise<unknown>): void => {
+    const wrapped = task
+      .then(
+        () => undefined,
+        (err) => {
+          if (!closing) {
+            console.error(`[${NAME}-cloud:local] signaling DO task failed:`, err);
+          }
+        },
+      )
+      .finally(() => {
+        pendingDoTasks.delete(wrapped);
+      });
+    pendingDoTasks.add(wrapped);
+  };
+
+  const getHubDO = (hubId: string): LocalHubDOEntry => {
+    let entry = hubDOs.get(hubId);
+    if (!entry) {
+      const state = new LocalDurableObjectState(nowFn);
+      const created: LocalHubDOEntry = {
+        state,
+        doInstance: null as unknown as HubSignalingDO,
+        connectLock: Promise.resolve(),
+        onPairCreated: null,
+      };
+      created.doInstance = new HubSignalingDO(
+        state,
+        { DB: d1 },
+        {
+          now: nowFn,
+          createPair: () => {
+            const client = new BunBridgedWebSocket();
+            const serverWs = new BunBridgedWebSocket();
+            created.onPairCreated?.(serverWs);
+            return [client as unknown as WebSocket, serverWs as unknown as WebSocket];
+          },
+        },
+      );
+      state.setAlarmHandler(() => {
+        if (!closing) {
+          trackDoTask(created.doInstance.alarm());
+        }
+      });
+      hubDOs.set(hubId, created);
+      entry = created;
     }
-    return room;
+    return entry;
   };
 
   const defaultLocalFetch: FetchLike = async (input, init) => {
@@ -223,53 +422,38 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
     },
     signalingNotifier: {
       async revokeDevice(deviceId: string, hubIds: string[]) {
-        const now = nowFn();
-        for (const hubId of hubIds) {
-          const room = rooms.get(hubId);
-          if (!room) continue;
-          for (const [peerId, ws] of room.clients.entries()) {
-            if (ws.data.deviceId !== deviceId) continue;
-            sendSignalJson(ws, { type: 'revoked', reason: 'device_revoked' });
-            ws.close(4003, 'device_revoked');
-            room.clients.delete(peerId);
-            if (room.hub) {
-              sendSignalJson(room.hub, {
-                type: 'peer_left',
-                hubId,
-                peerId,
-                deviceId,
-                reason: 'device_revoked',
-                ts: now,
-              });
-            }
-          }
-          // Always notify the Hub even if the client's signaling WS already closed while P2P WebRTC stayed open.
-          if (room.hub) {
-            sendSignalJson(room.hub, { type: 'revoked', deviceId, reason: 'device_revoked' });
-          }
-        }
+        await Promise.all(
+          hubIds.map(async (hubId) => {
+            const entry = hubDOs.get(hubId);
+            if (!entry) return;
+            await entry.doInstance.fetch(
+              new Request('https://hub-signaling.internal/revoke-device', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ deviceId }),
+              }),
+            );
+          }),
+        );
       },
       async revokeHub(hubId: string, reason = 'account_disabled') {
-        const room = rooms.get(hubId);
-        if (!room) return;
-        if (room.hub) {
-          sendSignalJson(room.hub, { type: 'revoked', reason });
-          room.hub.close(4003, reason);
-          room.hub = null;
-        }
-        for (const [peerId, ws] of room.clients.entries()) {
-          sendSignalJson(ws, { type: 'revoked', reason });
-          ws.close(4003, reason);
-          room.clients.delete(peerId);
-        }
-        rooms.delete(hubId);
+        const entry = hubDOs.get(hubId);
+        if (!entry) return;
+        await entry.doInstance.fetch(
+          new Request('https://hub-signaling.internal/revoke-hub', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reason }),
+          }),
+        );
       },
       async getHubStatus(hubId: string) {
-        const room = rooms.get(hubId);
-        return {
-          hubOnline: Boolean(room?.hub),
-          clientCount: room?.clients.size ?? 0,
-        };
+        const entry = hubDOs.get(hubId);
+        if (!entry) return { hubOnline: false, clientCount: 0 };
+        const res = await entry.doInstance.fetch(new Request('https://hub-signaling.internal/status', { method: 'GET' }));
+        if (!res.ok) return { hubOnline: false, clientCount: 0 };
+        const json = (await res.json()) as { hubOnline?: boolean; clientCount?: number };
+        return { hubOnline: Boolean(json.hubOnline), clientCount: Number(json.clientCount ?? 0) };
       },
     },
   };
@@ -279,7 +463,7 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
   const hostname = options.hostname ?? '127.0.0.1';
   const port = options.port ?? 0;
 
-  const server = Bun.serve<SignalingPeerAttachment>({
+  const server = Bun.serve<LocalSignalWsData>({
     hostname,
     port,
     async fetch(request, srv) {
@@ -298,7 +482,7 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
         });
       }
 
-      // Signaling WebSocket upgrade: /v1/signal/:hubId
+      // Signaling WebSocket upgrade: /v1/signal/:hubId -> HubSignalingDO
       const signalMatch = /^\/v1\/signal\/([A-Za-z0-9_-]+)$/.exec(path);
       if (request.method === 'GET' && signalMatch) {
         try {
@@ -309,17 +493,50 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
           const hubId = signalMatch[1]!;
           const ticket = url.searchParams.get('ticket') || request.headers.get('x-signaling-ticket') || '';
           const peer = await redeemSignalingTicket(ctx, { hubId, ticket });
-          const attachment: SignalingPeerAttachment = {
-            hubId: peer.hubId,
-            role: peer.role,
-            peerId: peer.peerId,
-            deviceId: peer.deviceId,
-            deviceClass: peer.deviceClass,
-            leaseId: peer.leaseId,
-            connectedAt: nowFn(),
+
+          const internalHeaders = new Headers();
+          internalHeaders.set('Upgrade', 'websocket');
+          internalHeaders.set(DO_HEADER_HUB_ID, peer.hubId);
+          internalHeaders.set(DO_HEADER_ROLE, peer.role);
+          internalHeaders.set(DO_HEADER_PEER_ID, peer.peerId);
+          if (peer.deviceId) internalHeaders.set(DO_HEADER_DEVICE_ID, peer.deviceId);
+          if (peer.deviceClass) internalHeaders.set(DO_HEADER_DEVICE_CLASS, peer.deviceClass);
+          if (peer.leaseId) internalHeaders.set(DO_HEADER_LEASE_ID, peer.leaseId);
+
+          const entry = getHubDO(peer.hubId);
+          const prevLock = entry.connectLock;
+          let releaseLock!: () => void;
+          entry.connectLock = new Promise<void>((resolveLock) => {
+            releaseLock = resolveLock;
+          });
+          await prevLock;
+
+          let serverWs: BunBridgedWebSocket | null = null;
+          let doRes: Response;
+          entry.onPairCreated = (ws) => {
+            serverWs = ws;
           };
-          const ok = srv.upgrade(request, { data: attachment });
+          try {
+            doRes = await entry.doInstance.fetch(
+              new Request('https://hub-signaling.internal/connect', {
+                method: 'GET',
+                headers: internalHeaders,
+              }),
+            );
+          } finally {
+            entry.onPairCreated = null;
+            releaseLock();
+          }
+
+          if (doRes.status !== 101 || !serverWs) {
+            return doRes;
+          }
+
+          const acceptedServerWs: BunBridgedWebSocket = serverWs;
+          const ok = srv.upgrade(request, { data: { hubId: peer.hubId, serverWs: acceptedServerWs } });
           if (!ok) {
+            acceptedServerWs.markPeerClosed();
+            await entry.doInstance.webSocketClose(acceptedServerWs as unknown as WebSocket, 1011, 'upgrade_failed', false);
             throw new CloudError(500, 'upgrade_failed', 'WebSocket upgrade failed');
           }
           return undefined;
@@ -343,105 +560,23 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
     },
     websocket: {
       open(ws) {
-        const now = nowFn();
-        const att = ws.data;
-        const room = getRoom(att.hubId);
-
-        if (att.role === 'hub') {
-          if (room.hub && room.hub !== ws) {
-            room.hub.close(4001, 'superseded');
-          }
-          room.hub = ws;
-          void setHubOnlinePresence(db, att.hubId, true, now);
-          sendSignalJson(ws, {
-            type: 'welcome',
-            hubId: att.hubId,
-            role: 'hub',
-            peerId: att.peerId,
-            deviceId: null,
-            hubOnline: true,
-            ts: now,
-          });
-          for (const clientWs of room.clients.values()) {
-            sendSignalJson(clientWs, { type: 'presence', hubId: att.hubId, online: true, ts: now });
-            sendSignalJson(ws, {
-              type: 'peer_joined',
-              hubId: att.hubId,
-              peerId: clientWs.data.peerId,
-              deviceId: clientWs.data.deviceId,
-              deviceClass: clientWs.data.deviceClass,
-              leaseId: clientWs.data.leaseId,
-              ts: now,
-            });
-          }
-        } else {
-          room.clients.set(att.peerId, ws);
-          sendSignalJson(ws, {
-            type: 'welcome',
-            hubId: att.hubId,
-            role: 'client',
-            peerId: att.peerId,
-            deviceId: att.deviceId,
-            hubOnline: room.hub !== null,
-            ts: now,
-          });
-          if (room.hub) {
-            sendSignalJson(room.hub, {
-              type: 'peer_joined',
-              hubId: att.hubId,
-              peerId: att.peerId,
-              deviceId: att.deviceId,
-              deviceClass: att.deviceClass,
-              leaseId: att.leaseId,
-              ts: now,
-            });
-          }
-        }
+        ws.data.serverWs.attach(ws);
       },
       message(ws, message) {
-        const room = getRoom(ws.data.hubId);
-        routeSignalMessage({
-          sender: wrapBunWs(ws),
-          raw: message,
-          getHubSocket: () => (room.hub ? wrapBunWs(room.hub) : null),
-          getClientSocket: (peerId) => {
-            const c = room.clients.get(peerId);
-            return c ? wrapBunWs(c) : null;
-          },
-          now: nowFn(),
-        });
+        const entry = hubDOs.get(ws.data.hubId);
+        if (!entry) return;
+        const payload: string | ArrayBuffer =
+          typeof message === 'string' ? message : message.buffer.slice(message.byteOffset, message.byteOffset + message.byteLength);
+        trackDoTask(entry.doInstance.webSocketMessage(ws.data.serverWs as unknown as WebSocket, payload));
       },
-      close(ws, _code, reason) {
-        const now = nowFn();
-        const att = ws.data;
-        const room = rooms.get(att.hubId);
-        if (!room) return;
-
-        if (att.role === 'hub') {
-          if (room.hub === ws) {
-            room.hub = null;
-            void setHubOnlinePresence(db, att.hubId, false, now);
-            for (const clientWs of room.clients.values()) {
-              sendSignalJson(clientWs, { type: 'presence', hubId: att.hubId, online: false, ts: now });
-            }
-          }
-        } else if (room.clients.get(att.peerId) === ws) {
-          room.clients.delete(att.peerId);
-          if (room.hub) {
-            sendSignalJson(room.hub, {
-              type: 'peer_left',
-              hubId: att.hubId,
-              peerId: att.peerId,
-              deviceId: att.deviceId,
-              reason: reason || 'closed',
-              ts: now,
-            });
-          }
-        }
-
-        if (!room.hub && room.clients.size === 0) {
-          rooms.delete(att.hubId);
-        }
+      close(ws, code, reason) {
+        const { hubId, serverWs } = ws.data;
+        if (serverWs.closedByServer) return;
+        serverWs.markPeerClosed();
+        if (closing) return;
+        const entry = hubDOs.get(hubId);
+        if (!entry) return;
+        trackDoTask(entry.doInstance.webSocketClose(serverWs as unknown as WebSocket, code, reason, code === 1000));
       },
     },
   });
@@ -463,13 +598,16 @@ export async function startLocalCloudServer(options: LocalCloudServerOptions = {
       await Promise.allSettled(pendingPushJobs);
     },
     async close() {
-      for (const room of rooms.values()) {
-        room.hub?.close(1001, 'server_shutdown');
-        for (const c of room.clients.values()) c.close(1001, 'server_shutdown');
+      closing = true;
+      for (const entry of hubDOs.values()) {
+        entry.state.clearTimer();
+        for (const ws of entry.state.getWebSockets()) {
+          ws.close(1001, 'server_shutdown');
+        }
       }
-      rooms.clear();
+      hubDOs.clear();
       server.stop(true);
-      await Promise.allSettled(pendingPushJobs);
+      await Promise.allSettled([...pendingPushJobs, ...pendingDoTasks]);
       db.close();
     },
   };

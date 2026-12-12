@@ -1,6 +1,5 @@
 import { createCloudApp, errorResponse } from './app';
 import { DEFAULT_VAPID_SUBJECT } from './brand';
-import { setHubOnlinePresence } from './core/directory';
 import { deliverPushJob } from './core/push';
 import { DEFAULT_CLOUDFLARE_STUN_URL, redeemSignalingTicket } from './core/signaling';
 import { D1SqlAdapter } from './db/d1';
@@ -184,10 +183,6 @@ async function handleSignalingUpgrade(request: Request, env: WorkerEnv, serviceC
   const url = new URL(request.url);
   const ticket = url.searchParams.get('ticket') || request.headers.get('x-signaling-ticket') || '';
   const peer = await redeemSignalingTicket(serviceCtx, { hubId, ticket });
-
-  if (peer.role === 'hub') {
-    await setHubOnlinePresence(serviceCtx.db, hubId, true, serviceCtx.now());
-  }
 
   const stub = env.HUB_SIGNALING.get(env.HUB_SIGNALING.idFromName(hubId));
   const internalHeaders = new Headers();

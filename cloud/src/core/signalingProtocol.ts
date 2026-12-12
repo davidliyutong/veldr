@@ -12,6 +12,7 @@ export interface SignalingPeerAttachment {
   deviceClass: DeviceClass | null;
   leaseId: string | null;
   connectedAt: number;
+  generation?: number;
 }
 
 export type InboundSignalMessage =

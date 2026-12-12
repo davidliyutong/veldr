@@ -4,8 +4,8 @@ The optional Cloud you host on Cloudflare (`cloud/`): accounts and an admin port
 
 ## Design
 
-- One Hono app (`src/app.ts`) runs unchanged on the Worker (D1) and on a local Bun server (SQLite, `local/server.ts`), so local development and the tests run the deployed code.
-- Signaling runs in a Durable Object per hub that keeps no state in memory, so it can hibernate between messages.
+- One Hono app (`src/app.ts`) and `HubSignalingDO` (`src/do/hubSignaling.ts`) run on both the Worker (D1) and the local Bun server (SQLite, `local/server.ts`), so local development and tests exercise the deployed code path.
+- Signaling runs in a Durable Object per hub that keeps no state in memory (WebSocket attachments + DO storage + periodic alarm fallback while online), so it can hibernate between messages while owning `hub_directory.online` with monotonic connection generations (`hub_directory.generation`).
 - The Cloud carries no hublink plaintext and no notification content: Noise IK runs end to end above WebRTC, and the push relay accepts HPKE ciphertexts only ([SECURITY.md](../SECURITY.md)).
 - No mail server: accounts sign in with a password (optionally with TOTP) or through an external OIDC provider.
 - The account portal (`cloud/web`) draws with the web UI's design tokens and kit (`web/src/ui`), in the desktop app's settings layout on a wide window and the phone's on a narrow one ([52](../docs/features/52-ui-components.md#the-cloud-portal)), so building it needs the web UI's dependencies too (`make deps`).

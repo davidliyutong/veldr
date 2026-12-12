@@ -6,6 +6,29 @@ import { runLocalDebugFlow } from '../local/client';
 import { startMockOidcServer } from '../local/mock-oidc';
 import { startLocalCloudServer } from '../local/server';
 import { OIDC_STATE_COOKIE_NAME, SESSION_COOKIE_NAME, SLUG } from '../src/brand';
+import { base64UrlEncode, randomBytes } from '../src/core/crypto';
+
+function nextWsMessageOfType(ws: WebSocket, type: string): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const onMessage = (ev: MessageEvent) => {
+      const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+      if (msg.type === type) {
+        cleanup();
+        resolve(msg);
+      }
+    };
+    const onError = (err: Event) => {
+      cleanup();
+      reject(err);
+    };
+    const cleanup = () => {
+      ws.removeEventListener('message', onMessage);
+      ws.removeEventListener('error', onError);
+    };
+    ws.addEventListener('message', onMessage);
+    ws.addEventListener('error', onError);
+  });
+}
 
 describe('Local Cloud server, static SPA, mock OIDC IdP & client full end-to-end flow', () => {
   test('exercises bootstrap, password login, device-code, Hub publish, QR pairing PoP, push relay, WS SDP/ICE, lease renewal, and cloud revoke', async () => {
@@ -153,6 +176,105 @@ describe('Local Cloud server, static SPA, mock OIDC IdP & client full end-to-end
       await server.close();
       oidcServer.close();
       rmSync(tmpWeb, { recursive: true, force: true });
+    }
+  });
+
+  test('local server updates hub_directory.online via HubSignalingDO on connect, immediate reconnect, and disconnect', async () => {
+    const server = await startLocalCloudServer({
+      hostname: '127.0.0.1',
+      port: 0,
+      dbPath: ':memory:',
+      webDistDir: null,
+    });
+
+    try {
+      const setupRes = await fetch(`${server.url}/api/setup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          secret: server.bootstrapSecret,
+          username: 'presenceadmin',
+          password: 'presence-password-1234',
+        }),
+      });
+      expect(setupRes.status).toBe(201);
+      const cookie = (setupRes.headers.get('set-cookie') ?? '').split(';')[0]!;
+
+      const regRes = await fetch(`${server.url}/v1/hubs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({
+          name: 'Presence Hub',
+          hubPubkey: base64UrlEncode(randomBytes(32)),
+          published: true,
+        }),
+      });
+      expect(regRes.status).toBe(201);
+      const { hub } = (await regRes.json()) as { hub: { hubId: string; online: boolean } };
+      expect(hub.online).toBe(false);
+
+      const devRes = await fetch(`${server.url}/v1/devices`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookie },
+        body: JSON.stringify({
+          name: 'Watcher Phone',
+          pubkey: base64UrlEncode(randomBytes(32)),
+          deviceClass: 'mobile',
+        }),
+      });
+      expect(devRes.status).toBe(201);
+      const { device } = (await devRes.json()) as { device: { id: string } };
+
+      const issueTicket = async (role: 'hub' | 'client') => {
+        const res = await fetch(`${server.url}/v1/signal/tickets`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Cookie: cookie },
+          body: JSON.stringify(role === 'hub' ? { hubId: hub.hubId, role } : { hubId: hub.hubId, role, deviceId: device.id }),
+        });
+        expect(res.status).toBe(201);
+        return ((await res.json()) as { ticket: string }).ticket;
+      };
+
+      const fetchHubOnline = async () => {
+        const res = await fetch(`${server.url}/v1/directory/hubs`, { headers: { Cookie: cookie } });
+        expect(res.status).toBe(200);
+        const body = (await res.json()) as { hubs: Array<{ hubId: string; online: boolean }> };
+        return body.hubs.find((h) => h.hubId === hub.hubId)?.online;
+      };
+
+      // Client connects first to deterministically observe Hub presence broadcasts.
+      const clientWs = new WebSocket(`${server.wsUrl}/v1/signal/${hub.hubId}?ticket=${encodeURIComponent(await issueTicket('client'))}`);
+      const clientWelcome = await nextWsMessageOfType(clientWs, 'welcome');
+      expect(clientWelcome.hubOnline).toBe(false);
+      expect(await fetchHubOnline()).toBe(false);
+
+      // 1. Hub connects -> HubSignalingDO marks hub online = true.
+      const presenceOn1 = nextWsMessageOfType(clientWs, 'presence');
+      const hubWs1 = new WebSocket(`${server.wsUrl}/v1/signal/${hub.hubId}?ticket=${encodeURIComponent(await issueTicket('hub'))}`);
+      await nextWsMessageOfType(hubWs1, 'welcome');
+      expect(await presenceOn1).toMatchObject({ type: 'presence', hubId: hub.hubId, online: true });
+      expect(await fetchHubOnline()).toBe(true);
+
+      // 2. Hub reconnects immediately (superseding hubWs1) -> remains online = true even after hubWs1 closes.
+      const hubWs1Closed = new Promise<number>((resolve) => {
+        hubWs1.addEventListener('close', (ev) => resolve(ev.code), { once: true });
+      });
+      const presenceOn2 = nextWsMessageOfType(clientWs, 'presence');
+      const hubWs2 = new WebSocket(`${server.wsUrl}/v1/signal/${hub.hubId}?ticket=${encodeURIComponent(await issueTicket('hub'))}`);
+      await nextWsMessageOfType(hubWs2, 'welcome');
+      expect(await hubWs1Closed).toBe(4001);
+      expect(await presenceOn2).toMatchObject({ type: 'presence', hubId: hub.hubId, online: true });
+      expect(await fetchHubOnline()).toBe(true);
+
+      // 3. Active hub disconnects -> HubSignalingDO writes online = false before broadcasting presence:false.
+      const presenceOff = nextWsMessageOfType(clientWs, 'presence');
+      hubWs2.close(1000, 'shutdown');
+      expect(await presenceOff).toMatchObject({ type: 'presence', hubId: hub.hubId, online: false });
+      expect(await fetchHubOnline()).toBe(false);
+
+      clientWs.close(1000, 'done');
+    } finally {
+      await server.close();
     }
   });
 });
