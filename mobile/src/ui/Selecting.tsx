@@ -158,7 +158,7 @@ export function RowBatchActions({
   const connected = useMobileStore((s) => s.connectionStatus === 'connected');
   const targets = useMemo(() => batchTargets(rows, chats, { archive }), [rows, chats, archive]);
   const say = (text: string, undo?: () => void) => useMobileStore.getState().showUndo({ text, ...(undo ? { undo } : {}) });
-  const ops = () => hub.opsRef.current;
+  const ops = () => hub.ops;
 
   const markSeen = () => {
     for (const c of targets.seen) session.handleChatSeen(c.machineId, c.chatId, c.seq);
@@ -170,9 +170,9 @@ export function RowBatchActions({
     if (!o) return;
     const list = targets.archive;
     onDone();
-    const res = await runOnRows(o, list, (c) => o.archiveChat(c.machineId, c.chatId));
+    const res = await runOnRows(o, list, (c) => o.call('chat.archive', { machineId: c.machineId, chatId: c.chatId }));
     const restore = () =>
-      void runOnRows(o, res.done, (c) => o.archiveChat(c.machineId, c.chatId, false)).then((back) => {
+      void runOnRows(o, res.done, (c) => o.call('chat.unarchive', { machineId: c.machineId, chatId: c.chatId })).then((back) => {
         if (back.failed.length || back.skipped.length) say(outcomeText({ ...back, done: [] }, () => '', errorText));
       });
     say(
@@ -190,7 +190,7 @@ export function RowBatchActions({
     if (!o) return;
     const list = targets.stop;
     onDone();
-    const res = await runOnRows(o, list, (c) => o.closeChat(c.machineId, c.chatId));
+    const res = await runOnRows(o, list, (c) => o.call('chat.close', { machineId: c.machineId, chatId: c.chatId }));
     say(
       outcomeText(
         res,
@@ -205,7 +205,7 @@ export function RowBatchActions({
     if (!o) return;
     const list = targets.end;
     onDone();
-    const res = await runOnRows(o, list, (x) => o.killTerminal(x.machineId, x.terminal));
+    const res = await runOnRows(o, list, (x) => o.call('terminal.kill', { machineId: x.machineId, terminal: x.terminal }));
     say(
       outcomeText(
         res,

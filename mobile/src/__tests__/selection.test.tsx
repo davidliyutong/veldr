@@ -338,7 +338,8 @@ describe('rows selected together', () => {
 
   it('of the actions of unknown outcome: a row held is selected (it has no sheet), and those checked are put aside with an Undo', async () => {
     const { fake, ops } = await mount();
-    for (const text of ['ls\r', 'pwd\r', 'make\r']) ops.sendTerminalInput('m1', 't1', text).promise.catch(() => {});
+    for (const data of ['ls\r', 'pwd\r', 'make\r'])
+      ops.call('terminal.input', { machineId: 'm1', terminal: 't1', data }).promise.catch(() => {});
     await until(() => fake.sent.filter((s) => s.op === 'terminal.input').length === 3);
     await act(async () => {
       fake.disconnect('wifi_drop');

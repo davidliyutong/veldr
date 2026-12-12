@@ -8,23 +8,28 @@
 //        On disconnect, EVERY in-flight (and unsent queued) approval, chat submission,
 //        or terminal input whose outcome is unknown transitions to `uncertain` state
 //        and is NEVER automatically resent on reconnect. Only explicit user action
-//        (`explicitlyResendUncertain` or `dismissUncertain`) can resolve it.
+//        (`explicitlyResendUncertainAction` or `dismissUncertainAction`) can resolve it.
 //
-// Operations reach the Hub through a MobileOpLink (`./hubLink.ts`: the Hub's
-// own routes over the phone's hublink session).
+// All operation metadata (queue routing, mutating category, target id, summary)
+// comes from the single declarative table in `./table.ts`.
 
 import type { UncertainActionRecord } from '../storage/idb.ts';
+import { assertAllowedMobileOp, mutatingCategoryOf, queueKindOf } from './allowlist.ts';
+import { HubOpError, type MobileOpEvent, type MobileOpLink } from './hubTypes.ts';
+import { BoundedQueue, type BoundedQueueStats, type QueueOverflowPolicy } from './queues.ts';
 import {
   MOBILE_OP_SET_VERSION,
-  assertAllowedMobileOp,
-  mutatingCategoryOf,
-  queueKindOf,
+  MOBILE_OP_TABLE,
+  inferUncertainOp,
+  terminalPayload,
+  type EmptyParamOp,
   type MobileAllowedOp,
   type MobileMutatingCategory,
+  type MobileOpParams,
   type MobileQueueKind,
-} from './allowlist.ts';
-import { HubOpError, type MobileOpEvent, type MobileOpLink } from './hubLink.ts';
-import { BoundedQueue, type BoundedQueueStats, type QueueOverflowPolicy } from './queues.ts';
+} from './table.ts';
+
+export { terminalPayload };
 
 export const DEFAULT_CONTROL_QUEUE_MAX_ITEMS = 64;
 export const DEFAULT_CONTROL_QUEUE_MAX_BYTES = 256 * 1024;
@@ -67,6 +72,17 @@ export interface TrackedAction {
   error?: string;
 }
 
+export interface MobileInvokeMeta {
+  readonly targetId?: string;
+  readonly summary?: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface MobileOpHandle {
+  readonly action: TrackedAction;
+  readonly promise: Promise<MobileWireReply>;
+}
+
 export interface MobileOpsClientOptions {
   readonly controlQueueMaxItems?: number;
   readonly controlQueueMaxBytes?: number;
@@ -83,11 +99,9 @@ export interface MobileOpsClientOptions {
   readonly onEvent?: (event: MobileWireEvent) => void;
 }
 
-type QueueKind = MobileQueueKind;
-
 interface OutboundEntry {
   readonly action: TrackedAction;
-  readonly queue: QueueKind;
+  readonly queue: MobileQueueKind;
   readonly resolve: (reply: MobileWireReply) => void;
   readonly reject: (err: Error) => void;
   /** Ends a read the caller no longer waits for. */
@@ -117,45 +131,11 @@ export class MobileActionUncertainError extends Error {
   }
 }
 
-function inferUncertainOp(item: UncertainActionRecord): MobileAllowedOp {
-  if (item.kind === 'chat') return 'chat.send';
-  if (item.kind === 'terminal') return 'terminal.input';
-  if (item.kind === 'session') return 'agents.choose';
-  if (typeof item.payload.questionId === 'string') return 'chat.answer';
-  return item.payload.decision === 'deny' ? 'chat.deny' : 'chat.approve';
-}
-
-/** A terminal's input as an operation carries it: text when it is UTF-8,
- * else its bytes in base64. */
-export function terminalPayload(data: string | Uint8Array): { readonly data: string } | { readonly bytes: string } {
-  if (typeof data === 'string') return { data };
-  try {
-    return { data: new TextDecoder('utf-8', { fatal: true }).decode(data) };
-  } catch {
-    let bin = '';
-    for (let i = 0; i < data.length; i += 0x8000) bin += String.fromCharCode(...data.subarray(i, i + 0x8000));
-    return { bytes: btoa(bin) };
-  }
-}
-
-/** How a terminal's input reads in the list of actions of unknown outcome:
- * its text with control characters in caret notation (^C, ^[ for Esc). */
-function inputSummary(p: { readonly data: string } | { readonly bytes: string }): string {
-  if (!('data' in p)) return `⟨${Math.floor((p.bytes.length * 3) / 4)} B⟩`;
-  let out = '';
-  for (const ch of p.data) {
-    const c = ch.codePointAt(0)!;
-    out += ch === '\r' || ch === '\n' ? '↵' : c < 0x20 ? `^${String.fromCharCode(c + 64)}` : c === 0x7f ? '^?' : ch;
-    if (out.length >= 64) break;
-  }
-  return out.slice(0, 64);
-}
-
 export class MobileOpsClient {
   private readonly controlQueue: BoundedQueue<OutboundEntry>;
   private readonly terminalQueue: BoundedQueue<OutboundEntry>;
   private readonly pollQueue: BoundedQueue<OutboundEntry>;
-  private readonly maxInFlight: Readonly<Record<QueueKind, number>>;
+  private readonly maxInFlight: Readonly<Record<MobileQueueKind, number>>;
   private readonly now: () => number;
   private readonly onUncertainChange?: (items: readonly UncertainActionRecord[]) => void;
   private readonly onEvent?: (event: MobileWireEvent) => void;
@@ -241,7 +221,7 @@ export class MobileOpsClient {
   }
 
   /** The operations of a queue the link carries now. */
-  inFlightOf(kind: QueueKind): number {
+  inFlightOf(kind: MobileQueueKind): number {
     let n = 0;
     for (const e of this.inFlight.values()) if (e.queue === kind) n++;
     return n;
@@ -326,16 +306,25 @@ export class MobileOpsClient {
   }
 
   /**
+   * Strongly-typed entrypoint for permitted mobile v1 operations declared in
+   * `MOBILE_OP_TABLE`. Rejects unknown/disallowed ops at compile time and at runtime.
+   */
+  call<K extends EmptyParamOp>(op: K, params?: MobileOpParams[K], meta?: MobileInvokeMeta): MobileOpHandle;
+  call<K extends Exclude<MobileAllowedOp, EmptyParamOp>>(op: K, params: MobileOpParams[K], meta?: MobileInvokeMeta): MobileOpHandle;
+  call(op: MobileAllowedOp, params: Record<string, unknown> = {}, meta?: MobileInvokeMeta): MobileOpHandle {
+    return this.invoke(op, params, meta);
+  }
+
+  /**
    * Executes a mobile operation through the strict v1 allowlist and bounded queues.
    * Rejects immediately with `MobileOpForbiddenError` for any disallowed op (files, vault,
    * VS Code, GUI, generic HTTP forwarding, etc.).
    */
-  invoke(
-    rawOp: string,
-    params: Record<string, unknown> = {},
-    meta?: { readonly targetId?: string; readonly summary?: string; readonly signal?: AbortSignal },
-  ): { readonly action: TrackedAction; readonly promise: Promise<MobileWireReply> } {
+  invoke<K extends MobileAllowedOp>(op: K, params: MobileOpParams[K], meta?: MobileInvokeMeta): MobileOpHandle;
+  invoke(rawOp: string, params?: Record<string, unknown>, meta?: MobileInvokeMeta): MobileOpHandle;
+  invoke(rawOp: string, params: Record<string, unknown> = {}, meta?: MobileInvokeMeta): MobileOpHandle {
     const op = assertAllowedMobileOp(rawOp);
+    const spec = MOBILE_OP_TABLE[op];
     const signal = meta?.signal;
     const category = mutatingCategoryOf(op);
     const id = `mop_${++this.seq}_${this.now()}`;
@@ -343,12 +332,17 @@ export class MobileOpsClient {
     // What the operation weighs in its queue: its parameters as JSON.
     const size = op.length + JSON.stringify(params).length;
 
+    const targetFromSpec = spec.targetKey !== undefined ? params[spec.targetKey] : undefined;
     const action: TrackedAction = {
       id,
       op,
       category,
-      targetId: meta?.targetId ?? String(params.chatId ?? params.terminal ?? params.approvalId ?? params.questionId ?? ''),
-      summary: meta?.summary ?? this.defaultSummary(op, params),
+      targetId:
+        meta?.targetId ??
+        (targetFromSpec !== undefined
+          ? String(targetFromSpec)
+          : String(params.chatId ?? params.terminal ?? params.approvalId ?? params.questionId ?? '')),
+      summary: meta?.summary ?? (spec.summary ? spec.summary(params) : op),
       params: { ...params },
       createdAt,
       state: 'queued',
@@ -406,266 +400,8 @@ export class MobileOpsClient {
     this.flushQueues();
   }
 
-  private queueOf(kind: QueueKind): BoundedQueue<OutboundEntry> {
+  private queueOf(kind: MobileQueueKind): BoundedQueue<OutboundEntry> {
     return kind === 'terminal' ? this.terminalQueue : kind === 'poll' ? this.pollQueue : this.controlQueue;
-  }
-
-  // ---- Convenience typed v1 mobile operations ----
-
-  /** What the Hub tells of itself (GET /api/backend/config): its name (`hub_name`) among it. */
-  hubInfo() {
-    return this.invoke('hub.info', {});
-  }
-
-  listMachines() {
-    return this.invoke('machines.list', {});
-  }
-
-  listInbox(machineId?: string) {
-    return this.invoke('inbox.list', machineId ? { machineId } : {});
-  }
-
-  subscribeInbox() {
-    return this.invoke('inbox.subscribe', {});
-  }
-
-  /** Marks the chat seen up to seq (the sequence number of its last event shown). */
-  markInboxSeen(machineId: string, chatId: string, seq: number) {
-    return this.invoke('inbox.markSeen', { machineId, chatId, seq }, { targetId: chatId });
-  }
-
-  listChats(machineId: string) {
-    return this.invoke('chat.list', { machineId });
-  }
-
-  /** Reads one page of a chat's stored events, before or after a sequence
-   * number (GET …/p/chat/events): the way to its history that replays nothing. */
-  readChat(machineId: string, chatId: string, page: { readonly before?: number; readonly after?: number; readonly limit?: number }) {
-    return this.invoke(
-      'chat.read',
-      {
-        machineId,
-        chatId,
-        ...(page.before !== undefined ? { before: page.before } : { after: page.after ?? 0 }),
-        ...(page.limit !== undefined ? { limit: page.limit } : {}),
-      },
-      { targetId: chatId },
-    );
-  }
-
-  /** Attaches a chat for a view (named ref; by default, one per chat): after
-   * from, or cold, its last tail events or a window around a sequence number. */
-  subscribeChat(
-    machineId: string,
-    chatId: string,
-    opts?: { readonly from?: number; readonly tail?: number; readonly around?: number; readonly ref?: string },
-  ) {
-    return this.invoke(
-      'chat.subscribe',
-      {
-        machineId,
-        chatId,
-        ...(opts?.from !== undefined ? { from: opts.from } : {}),
-        ...(opts?.tail !== undefined ? { tail: opts.tail } : {}),
-        ...(opts?.around !== undefined ? { around: opts.around } : {}),
-        ...(opts?.ref !== undefined ? { ref: opts.ref } : {}),
-      },
-      { targetId: chatId },
-    );
-  }
-
-  unsubscribeChat(machineId: string, chatId: string, ref?: string) {
-    return this.invoke('chat.unsubscribe', { machineId, chatId, ...(ref !== undefined ? { ref } : {}) }, { targetId: chatId });
-  }
-
-  sendChatMessage(chatId: string, text: string, machineId: string, clientId?: string, delivery?: 'queue' | 'steer' | 'interrupt') {
-    return this.invoke(
-      'chat.send',
-      { machineId, chatId, text, ...(clientId ? { clientId } : {}), ...(delivery ? { delivery } : {}) },
-      { targetId: chatId, summary: text.slice(0, 80) },
-    );
-  }
-
-  /** Answers a permission: an option of it (optionId), else its allow or
-   * reject option; cancelled (a deny) cancels it. */
-  submitApproval(input: {
-    readonly machineId: string;
-    readonly chatId: string;
-    readonly approvalId: string;
-    readonly decision: 'approve' | 'deny';
-    readonly optionId?: string;
-    readonly cancelled?: boolean;
-    readonly summary?: string;
-  }) {
-    const op: MobileAllowedOp = input.decision === 'approve' ? 'chat.approve' : 'chat.deny';
-    return this.invoke(
-      op,
-      {
-        machineId: input.machineId,
-        chatId: input.chatId,
-        approvalId: input.approvalId,
-        ...(input.optionId ? { optionId: input.optionId } : {}),
-        ...(input.cancelled && op === 'chat.deny' ? { cancelled: true } : {}),
-      },
-      {
-        targetId: input.approvalId,
-        // Words for the user, or none (the page names the kind): never the request's id.
-        summary: input.summary ?? '',
-      },
-    );
-  }
-
-  answerQuestion(input: {
-    readonly machineId: string;
-    readonly chatId: string;
-    readonly questionId: string;
-    readonly answers?: Record<string, string[]>;
-    readonly cancelled?: boolean;
-    readonly summary?: string;
-  }) {
-    return this.invoke(
-      'chat.answer',
-      {
-        machineId: input.machineId,
-        chatId: input.chatId,
-        questionId: input.questionId,
-        ...(input.cancelled ? { cancelled: true } : { answers: input.answers ?? {} }),
-      },
-      {
-        targetId: input.questionId,
-        summary: input.summary ?? '',
-      },
-    );
-  }
-
-  /** Ends a chat's agent; the chat stays, closed (the next prompt resumes it). */
-  closeChat(machineId: string, chatId: string) {
-    return this.invoke('chat.close', { machineId, chatId }, { targetId: chatId });
-  }
-
-  /** Ends a terminal's program (its pane goes once a desktop sees it end).
-   * Ending one that ended already does nothing; never sent again by itself. */
-  killTerminal(machineId: string, terminal: string) {
-    return this.invoke('terminal.kill', { machineId, terminal }, { targetId: terminal });
-  }
-
-  /** Archives a chat, or (archived false) takes it back. */
-  archiveChat(machineId: string, chatId: string, archived = true) {
-    return this.invoke(archived ? 'chat.archive' : 'chat.unarchive', { machineId, chatId }, { targetId: chatId });
-  }
-
-  /** Opens a side chat of a chat (`/btw`): a chat of its own, forked by the
-   * agent from the chat's newest finished reply while the chat goes on. */
-  sideChat(machineId: string, chatId: string, title?: string) {
-    return this.invoke('chat.side', { machineId, chatId, ...(title ? { title } : {}) }, { targetId: chatId, summary: title ?? '' });
-  }
-
-  cancelChat(machineId: string, chatId: string) {
-    return this.invoke('chat.cancel', { machineId, chatId }, { targetId: chatId });
-  }
-
-  /** Sets a configuration option of the chat (its model, effort, mode). */
-  configureChat(machineId: string, chatId: string, config: string, value: string) {
-    return this.invoke('chat.configure', { machineId, chatId, config, value }, { targetId: chatId });
-  }
-
-  /** Withdraws a queued message before the agent took it. */
-  withdrawQueued(machineId: string, chatId: string, message: string) {
-    return this.invoke('chat.withdraw', { machineId, chatId, message }, { targetId: chatId });
-  }
-
-  /** Hands a queued message to the running turn (steer) or ends the turn for it (interrupt). */
-  steerQueued(machineId: string, chatId: string, message: string, delivery: 'steer' | 'interrupt' = 'steer') {
-    return this.invoke('chat.steer', { machineId, chatId, message, delivery }, { targetId: chatId });
-  }
-
-  compactChat(machineId: string, chatId: string, instructions?: string) {
-    return this.invoke('chat.compact', { machineId, chatId, ...(instructions ? { instructions } : {}) }, { targetId: chatId });
-  }
-
-  stopChatTask(machineId: string, chatId: string, task: string) {
-    return this.invoke('chat.stopTask', { machineId, chatId, task }, { targetId: chatId });
-  }
-
-  /** Follows machine m's terminals (their records and events) until unwatchTerminals. */
-  watchTerminals(machineId: string) {
-    return this.invoke('terminal.watch', { machineId });
-  }
-
-  unwatchTerminals(machineId: string) {
-    return this.invoke('terminal.unwatch', { machineId });
-  }
-
-  getLayout(machineId: string) {
-    return this.invoke('terminal.layout', { machineId });
-  }
-
-  listTerminals(machineId: string) {
-    return this.invoke('terminal.list', { machineId });
-  }
-
-  subscribeTerminal(
-    machineId: string,
-    terminal: string,
-    size?: { readonly cols: number; readonly rows: number; readonly history?: number },
-  ) {
-    return this.invoke('terminal.subscribe', { machineId, terminal, ...(size ?? {}) }, { targetId: terminal });
-  }
-
-  unsubscribeTerminal(machineId: string, terminal: string) {
-    return this.invoke('terminal.unsubscribe', { machineId, terminal }, { targetId: terminal });
-  }
-
-  resizeTerminal(machineId: string, terminal: string, cols: number, rows: number) {
-    return this.invoke('terminal.resize', { machineId, terminal, cols, rows }, { targetId: terminal });
-  }
-
-  focusTerminal(machineId: string, terminal: string, focused = true) {
-    return this.invoke('terminal.focus', { machineId, terminal, focused }, { targetId: terminal });
-  }
-
-  /** Types into a terminal: text, or the bytes a terminal view encoded
-   * (sent as text when they are UTF-8). */
-  sendTerminalInput(machineId: string, terminal: string, data: string | Uint8Array) {
-    const payload = terminalPayload(data);
-    return this.invoke('terminal.input', { machineId, terminal, ...payload }, { targetId: terminal, summary: inputSummary(payload) });
-  }
-
-  /** Reads a page of a coding agent's transcript on machine m (s: the
-   * route's `<kind>~<session>~<from>[~b]`), waiting up to wait ms for one
-   * not written yet (a long poll, in the poll queue); ended by signal. */
-  tailTranscript(machineId: string, s: string, wait: number, signal?: AbortSignal) {
-    return this.invoke(
-      'agents.tail',
-      { machineId, s, ...(wait > 0 ? { wait } : {}) },
-      { targetId: machineId, ...(signal ? { signal } : {}) },
-    );
-  }
-
-  /** Whether machine m has the transcript of session (of kind), run in cwd. */
-  resolveSession(machineId: string, kind: string, session: string, cwd?: string) {
-    return this.invoke('agents.resolve', { machineId, kind, session, ...(cwd ? { cwd } : {}) }, { targetId: session });
-  }
-
-  /** The sessions machine m offers for the agent in terminal. */
-  sessionCandidates(machineId: string, terminal: string, signal?: AbortSignal) {
-    return this.invoke('agents.candidates', { machineId, terminal }, { targetId: terminal, ...(signal ? { signal } : {}) });
-  }
-
-  /** The user's choice of the session of the agent in terminal ("": none of
-   * those offered). Its outcome unknown, it is never sent again by itself. */
-  chooseSession(machineId: string, terminal: string, session: string, summary?: string) {
-    return this.invoke('agents.choose', { machineId, terminal, session }, { targetId: terminal, summary: summary ?? '' });
-  }
-
-  /** The terminal's own answers to its program on stream s (automatic input). */
-  answerTerminal(machineId: string, terminal: string, s: number, bytes: Uint8Array) {
-    return this.invoke('terminal.answer', { machineId, terminal, s, ...terminalPayload(bytes) }, { targetId: terminal });
-  }
-
-  /** Acknowledges n bytes of stream s that the terminal's view drew. */
-  ackTerminal(machineId: string, terminal: string, s: number, n: number) {
-    return this.invoke('terminal.ack', { machineId, terminal, s, n }, { targetId: terminal });
   }
 
   // ---- Explicit user resolution for uncertain actions after reconnect ----
@@ -712,7 +448,7 @@ export class MobileOpsClient {
    * User explicitly chooses to resend an uncertain action AFTER inspecting the reconnected state.
    * Removes the uncertain entry and issues a brand-new invocation with a new ID.
    */
-  explicitlyResendUncertainAction(actionId: string): { readonly action: TrackedAction; readonly promise: Promise<MobileWireReply> } {
+  explicitlyResendUncertainAction(actionId: string): MobileOpHandle {
     const rec = this.uncertain.get(actionId);
     if (!rec) {
       throw new Error(`Uncertain action ${actionId} not found`);
@@ -736,7 +472,7 @@ export class MobileOpsClient {
     this.flushQueue('poll', this.pollQueue);
   }
 
-  private flushQueue(kind: QueueKind, queue: BoundedQueue<OutboundEntry>): void {
+  private flushQueue(kind: MobileQueueKind, queue: BoundedQueue<OutboundEntry>): void {
     let inFlight = 0;
     for (const e of this.inFlight.values()) if (e.queue === kind) inFlight++;
     while (this.link && inFlight < this.maxInFlight[kind]) {
@@ -850,17 +586,6 @@ export class MobileOpsClient {
     if (uncertainChanged) {
       this.emitUncertain();
     }
-  }
-
-  private defaultSummary(op: MobileAllowedOp, params: Record<string, unknown>): string {
-    if (op === 'chat.send' && typeof params.text === 'string') return params.text.slice(0, 80);
-    if (op === 'terminal.input' && (typeof params.data === 'string' || typeof params.bytes === 'string'))
-      return inputSummary(typeof params.data === 'string' ? { data: params.data } : { bytes: params.bytes as string });
-    // An action of unknown outcome is shown with its summary: words for the
-    // user, or none (the page names its kind), never an operation's or a
-    // request's id.
-    if (op === 'chat.approve' || op === 'chat.deny' || op === 'chat.answer' || op === 'agents.choose') return '';
-    return op;
   }
 
   private emitUncertain(): void {

@@ -1,5 +1,5 @@
 // Pairing, Cloud authentication (password, MFA, OIDC), directory refresh, and push subscription handlers.
-import { useCallback, useEffect, useMemo, type MutableRefObject } from 'react';
+import { useCallback, useEffect, useMemo, useRef } from 'react';
 import {
   CloudApiError,
   CloudPairingStage,
@@ -39,7 +39,7 @@ import type { PairingProgress } from '../ui/menu/PairPage.tsx';
 import { customHubName } from '../model/hubName.ts';
 import { canAttemptConnect, readLastChosenHubId, writeLastChosenHubId } from './helpers.ts';
 import { showPairing } from './hubNames.ts';
-import type { CloudAuthState } from './useMobileHub.ts';
+import type { CloudAuthState } from './hubController.ts';
 
 export interface UsePairingAndAuthDeps {
   readonly cloud: MobileCloudClient | null;
@@ -49,10 +49,8 @@ export interface UsePairingAndAuthDeps {
   readonly vapidPublicKey?: string;
   readonly pairingPollIntervalMs?: number;
   readonly navigate?: (url: string) => void;
-  readonly opsRef: MutableRefObject<MobileOpsClient | null>;
-  readonly pairingAbortRef: MutableRefObject<AbortController | null>;
-  readonly userDisconnectedRef: MutableRefObject<boolean>;
-  readonly autoConnectKeyRef: MutableRefObject<string | null>;
+  readonly ops: MobileOpsClient;
+  readonly prepareCloudSignIn: () => void;
   readonly setMfaPending: (v: boolean) => void;
   readonly setCloudAuthState: (state: CloudAuthState) => void;
   readonly setDirectoryHubs: (hubs: readonly CloudDirectoryHub[]) => void;
@@ -71,10 +69,8 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
     vapidPublicKey,
     pairingPollIntervalMs,
     navigate,
-    opsRef,
-    pairingAbortRef,
-    userDisconnectedRef,
-    autoConnectKeyRef,
+    ops,
+    prepareCloudSignIn,
     setMfaPending,
     setCloudAuthState,
     setDirectoryHubs,
@@ -83,6 +79,14 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
     disconnectActiveHub,
     connectToHub,
   } = deps;
+
+  const pairingAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    return () => {
+      pairingAbortRef.current?.abort();
+      pairingAbortRef.current = null;
+    };
+  }, []);
 
   const account = useMobileStore((s) => s.account);
   const activeHubId = useMobileStore((s) => s.activeHubId);
@@ -96,10 +100,9 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
       if (!cloud) return;
       setMfaPending(false);
       setCloudAuthState('ok');
-      userDisconnectedRef.current = false;
-      autoConnectKeyRef.current = null;
+      prepareCloudSignIn();
       disconnectActiveHub(false);
-      opsRef.current?.replaceUncertainActions([]);
+      ops.replaceUncertainActions([]);
       setAccount(user);
       const [saved, hubs] = await Promise.all([loadPairings(user.id), cloud.listDirectoryHubs().catch(() => [])]);
       setPairings(saved);
@@ -114,10 +117,9 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
       cloud,
       setMfaPending,
       setCloudAuthState,
-      userDisconnectedRef,
-      autoConnectKeyRef,
+      prepareCloudSignIn,
       disconnectActiveHub,
-      opsRef,
+      ops,
       loadPairings,
       setAccount,
       setPairings,
@@ -164,7 +166,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
   /** Whether the phone is connected to hubId now. */
   const connectedTo = (hubId: string): boolean => {
     const state = useMobileStore.getState();
-    return state.activeHubId === hubId && state.connectionStatus === 'connected' && opsRef.current?.connected === true;
+    return state.activeHubId === hubId && state.connectionStatus === 'connected' && ops.connected === true;
   };
 
   /** Signing out ends the account's lock-screen notifications on this
@@ -178,13 +180,13 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
     const signedIn = state.account;
     if (signedIn) {
       const active = state.pairings.find((p) => p.hubId === state.activeHubId && p.accountId === signedIn.id);
-      if (active?.pushRoutingId && connectedTo(active.hubId)) await clearHubTarget(opsRef.current);
+      if (active?.pushRoutingId && connectedTo(active.hubId)) await clearHubTarget(ops);
       await forgetAccountPush({ store: storage, cloud, accountId: signedIn.id, release: () => releaseBrowserSubscription() }).catch(
         () => 0,
       );
     }
     disconnectActiveHub(true);
-    opsRef.current?.replaceUncertainActions([]);
+    ops.replaceUncertainActions([]);
     if (cloud) {
       try {
         await cloud.logout();
@@ -213,8 +215,8 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
     setPairings(await loadPairings(useMobileStore.getState().account?.id ?? null));
     if (hubId !== useMobileStore.getState().activeHubId) {
       disconnectActiveHub(false);
-      opsRef.current?.dropQueued('hub_changed');
-      opsRef.current?.replaceUncertainActions([]);
+      ops.dropQueued('hub_changed');
+      ops.replaceUncertainActions([]);
       setActiveHub(hubId);
     }
   };
@@ -298,7 +300,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
 
   const handleCancelPair = useCallback(() => {
     pairingAbortRef.current?.abort();
-  }, [pairingAbortRef]);
+  }, []);
 
   /** Names a paired Hub on this phone; an empty name shows the Hub's own again. */
   const handleRenameHub = async (pairing: HubPairingRecord, name: string) => {
@@ -319,9 +321,9 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
     const stored = (await storage.getPairing(pairing.accountId, hubId)) ?? pairing;
     let hubTold = false;
     if (activeHubId === hubId) {
-      if (stored.pushRoutingId && connectedTo(hubId)) hubTold = await clearHubTarget(opsRef.current);
+      if (stored.pushRoutingId && connectedTo(hubId)) hubTold = await clearHubTarget(ops);
       disconnectActiveHub(true);
-      opsRef.current?.replaceUncertainActions([]);
+      ops.replaceUncertainActions([]);
     }
     await storage.purgeHubNamespace(pairing.accountId, hubId);
     if (readLastChosenHubId() === hubId) writeLastChosenHubId(null);
@@ -367,8 +369,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
   const syncPushTarget = useCallback(
     async (hubId: string, onlyOn: boolean) => {
       const state = useMobileStore.getState();
-      const ops = opsRef.current;
-      if (state.activeHubId !== hubId || state.connectionStatus !== 'connected' || !ops?.connected) return;
+      if (state.activeHubId !== hubId || state.connectionStatus !== 'connected' || !ops.connected) return;
       const listed = state.pairings.find((p) => p.hubId === hubId);
       // The stored record: the Service Worker may have renewed its routing id.
       const pairing = listed && (await storage.getPairing(listed.accountId, hubId));
@@ -382,7 +383,7 @@ export function usePairingAndAuth(deps: UsePairingAndAuthDeps) {
         },
       );
     },
-    [opsRef, storage],
+    [ops, storage],
   );
 
   // Each session reports it: the routing id may have changed meanwhile (the

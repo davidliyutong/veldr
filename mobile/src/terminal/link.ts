@@ -13,7 +13,7 @@
 import type { AttachOptions, StreamHandler } from '../../../web/src/term/connection.ts';
 import { TermError } from '../../../web/src/term/protocol.ts';
 import type { TermLink } from '../../../web/src/vt/pane/types.ts';
-import type { MobileOpsClient, MobileWireEvent } from '../ops/index.ts';
+import { terminalPayload, type MobileOpsClient, type MobileWireEvent } from '../ops/index.ts';
 
 /** What one write carries at most: a large paste goes in parts, each of
  * which the terminal queue takes (ops/client.ts). */
@@ -77,7 +77,13 @@ export class PhoneTermLink implements TermLink {
     this.pending.set(k, bound);
     let reply;
     try {
-      reply = this.ops.subscribeTerminal(o.machine, o.terminal, { cols: o.cols, rows: o.rows, history: o.history ?? 0 }).promise;
+      reply = this.ops.call('terminal.subscribe', {
+        machineId: o.machine,
+        terminal: o.terminal,
+        cols: o.cols,
+        rows: o.rows,
+        history: o.history ?? 0,
+      }).promise;
     } catch (err) {
       this.pending.delete(k);
       return Promise.reject(new TermError('busy', err instanceof Error ? err.message : String(err)));
@@ -106,12 +112,14 @@ export class PhoneTermLink implements TermLink {
       if (!automatic) this.onInputError?.('not_connected');
       return;
     }
-    if (automatic) return quietly(() => this.ops.answerTerminal(b.m, b.terminal, stream, data));
+    if (automatic) {
+      return quietly(() => this.ops.call('terminal.answer', { machineId: b.m, terminal: b.terminal, s: stream, ...terminalPayload(data) }));
+    }
     for (let i = 0; i < data.length; i += INPUT_CHUNK) {
       const part = data.length > INPUT_CHUNK ? data.slice(i, i + INPUT_CHUNK) : data;
       try {
         void this.ops
-          .sendTerminalInput(b.m, b.terminal, part)
+          .call('terminal.input', { machineId: b.m, terminal: b.terminal, ...terminalPayload(part) })
           .promise.then((r) => {
             if (!r.ok) this.onInputError?.(r.error);
           })
@@ -126,12 +134,12 @@ export class PhoneTermLink implements TermLink {
 
   ack(stream: number, count: number): void {
     const b = this.streams.get(stream);
-    if (b && count > 0) quietly(() => this.ops.ackTerminal(b.m, b.terminal, stream, count));
+    if (b && count > 0) quietly(() => this.ops.call('terminal.ack', { machineId: b.m, terminal: b.terminal, s: stream, n: count }));
   }
 
   resize(stream: number, cols: number, rows: number): void {
     const b = this.streams.get(stream);
-    if (b) quietly(() => this.ops.resizeTerminal(b.m, b.terminal, cols, rows));
+    if (b) quietly(() => this.ops.call('terminal.resize', { machineId: b.m, terminal: b.terminal, cols, rows }));
   }
 
   /** The phone's page shown is its focus: the attach tells the Hub so, and
@@ -142,7 +150,7 @@ export class PhoneTermLink implements TermLink {
     const b = this.streams.get(stream);
     if (!b) return;
     this.streams.delete(stream);
-    quietly(() => this.ops.unsubscribeTerminal(b.m, b.terminal));
+    quietly(() => this.ops.call('terminal.unsubscribe', { machineId: b.m, terminal: b.terminal }));
   }
 
   /** Stops listening; the streams' views are disposed of by their owner. */

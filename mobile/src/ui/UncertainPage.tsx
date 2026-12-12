@@ -144,9 +144,8 @@ export function UncertainPage() {
   const selecting = selection.active;
 
   const putAside = (list: readonly UncertainActionRecord[]) => {
-    const ops = hub.opsRef.current;
-    if (!ops || list.length === 0) return;
-    const undo = ops.putAsideUncertainActions(list.map((i) => i.id));
+    if (list.length === 0) return;
+    const undo = hub.ops.putAsideUncertainActions(list.map((i) => i.id));
     setAside({
       text: list.length === 1 ? t('uncertain.putAside', { what: what(list[0]!) }) : t('uncertain.putAsideAll', { count: list.length }),
       undo,
@@ -160,7 +159,7 @@ export function UncertainPage() {
     setAside(null);
     let promise: Promise<{ readonly ok: boolean; readonly error?: string }>;
     try {
-      promise = hub.opsRef.current!.explicitlyResendUncertainAction(item.id).promise;
+      promise = hub.ops.explicitlyResendUncertainAction(item.id).promise;
     } catch (err) {
       setError(errorText(err));
       return;

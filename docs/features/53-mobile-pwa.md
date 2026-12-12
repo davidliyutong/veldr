@@ -87,7 +87,7 @@ A terminal that runs a coding agent whose transcript the machine reads shows the
 
 ### Sync
 
-The phone reads of its hub only what it shows (`mobile/src/app/useHubSync.ts`).
+The phone reads of its hub only what it shows (`mobile/src/app/hubController.ts`).
 
 - **Connecting reads the chats' states, the machines and each ready machine's layout**, not a machine's chat or terminal list. Chats not open are read when that page is entered.
 - **Reading starts nothing**: every read of a machine's terminals is a passive `sub` ([22](22-terminal-protocol.md)), so the hub connects only to a terminal core that runs. A machine without one shows as having no open session until the hub tells it connected to one; only attaching a terminal from its page brings a core up, as the desktop does for the machines it shows. The chats' reads start no chat host either.

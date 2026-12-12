@@ -53,8 +53,8 @@ export function HubSwitcher() {
                   // Cloud needs the account signed in).
                   if (!active) {
                     hub.disconnectActiveHub(false);
-                    hub.opsRef.current?.dropQueued('hub_changed');
-                    hub.opsRef.current?.replaceUncertainActions([]);
+                    hub.ops.dropQueued('hub_changed');
+                    hub.ops.replaceUncertainActions([]);
                     setActiveHub(p.hubId);
                     void hub.connectToHub(p);
                     return;

@@ -1,5 +1,4 @@
 // MobileOpsClient factory and live agent-transition notification dispatcher.
-import type { MutableRefObject } from 'react';
 import { t } from '../i18n/index.ts';
 import { permissionHintOf } from '../model/approvals.ts';
 import {
@@ -34,19 +33,19 @@ export interface AgentTransitionInput {
 /** What tells the transitions the phone did not hear live: the statuses it
  * knows, whether the live alerts are on, and how a transition is told. */
 export interface AgentStatusDeps {
-  readonly initialSyncDoneRef: MutableRefObject<boolean>;
-  readonly knownAgentStatusRef: MutableRefObject<Map<string, AgentStatus>>;
-  readonly notifyTransitionRef: MutableRefObject<(input: AgentTransitionInput) => void>;
+  readonly isInitialSyncDone: () => boolean;
+  readonly knownAgentStatus: Map<string, AgentStatus>;
+  readonly notifyTransition: (input: AgentTransitionInput) => void;
 }
 
 /** Records an agent's status read from the Hub (a snapshot, not a live
  * event); once the live alerts are on, a change to blocked or done from the
  * status the phone knew is told: the phone missed it. */
 export function noteAgentStatus(deps: AgentStatusDeps, key: string, next: AgentStatus, input: Omit<AgentTransitionInput, 'kind'>): void {
-  const prev = deps.knownAgentStatusRef.current.get(key);
-  deps.knownAgentStatusRef.current.set(key, next);
-  if (deps.initialSyncDoneRef.current && prev !== undefined && prev !== next && (next === 'blocked' || next === 'done')) {
-    deps.notifyTransitionRef.current({ kind: next, ...input });
+  const prev = deps.knownAgentStatus.get(key);
+  deps.knownAgentStatus.set(key, next);
+  if (deps.isInitialSyncDone() && prev !== undefined && prev !== next && (next === 'blocked' || next === 'done')) {
+    deps.notifyTransition({ kind: next, ...input });
   }
 }
 
@@ -66,26 +65,26 @@ export function noteTerminalAgents(deps: AgentStatusDeps, machineId: string, rec
 
 export interface OpsClientFactoryDeps extends AgentStatusDeps {
   readonly storage: MobileNamespaceStore;
-  readonly opsRef: MutableRefObject<MobileOpsClient | null>;
+  readonly getOps: () => MobileOpsClient | null;
   readonly approvalProbe: PendingApprovalProbe;
-  readonly layoutReloadTimersRef: MutableRefObject<Map<string, ReturnType<typeof setTimeout>>>;
-  readonly syncMachineRef: MutableRefObject<(machineId: string) => void>;
+  readonly layoutReloadTimers: Map<string, ReturnType<typeof setTimeout>>;
+  readonly syncMachine: (machineId: string) => void;
   /** Reads a machine's layout again soon: an event told of a session the
-   * phone does not know there (useHubSync.ts layoutStale). */
-  readonly layoutStaleRef: MutableRefObject<(machineId: string) => void>;
+   * phone does not know there (hubController.ts markLayoutStale). */
+  readonly markLayoutStale: (machineId: string) => void;
   /** The machines whose terminal agents the phone keeps as it knew them,
    * unconfirmed: read again when the app comes back to the front
-   * (useHubSync.ts refreshLayouts) or connects again. */
-  readonly unconfirmedMachinesRef: MutableRefObject<Set<string>>;
+   * (hubController.ts refreshLayouts) or connects again. */
+  readonly unconfirmedMachines: Set<string>;
   /** Told what the Hub ended while the session goes on (`session.notice`). */
-  readonly noticeRef: MutableRefObject<(notice: Record<string, unknown>) => void>;
+  readonly onSessionNotice: (notice: Record<string, unknown>) => void;
 }
 
 /** Dispatches an in-app live banner and system/SW local notification when an
  * agent transitions to `blocked` or `done` while not currently viewed. */
 export function dispatchAgentTransitionNotification(
   input: AgentTransitionInput,
-  bannerTimerRef: MutableRefObject<ReturnType<typeof setTimeout> | null>,
+  bannerTimer: { current: ReturnType<typeof setTimeout> | null },
 ): void {
   const state = useMobileStore.getState();
   const visible = typeof document === 'undefined' || document.visibilityState === 'visible';
@@ -106,7 +105,7 @@ export function dispatchAgentTransitionNotification(
   const titleText = input.kind === 'blocked' ? t('banner.blocked', { agent: agentLabel }) : t('banner.done', { agent: agentLabel });
   const subtitleText = input.title ? `${machineLabel} · ${input.title}` : machineLabel;
 
-  if (bannerTimerRef.current) clearTimeout(bannerTimerRef.current);
+  if (bannerTimer.current) clearTimeout(bannerTimer.current);
   state.setLiveBanner({
     id: `${input.source}:${input.machineId}:${input.chatId ?? input.terminal ?? ''}:${Date.now()}`,
     kind: input.kind,
@@ -119,7 +118,7 @@ export function dispatchAgentTransitionNotification(
     terminal: input.terminal,
   });
   if (input.kind === 'done') {
-    bannerTimerRef.current = setTimeout(() => {
+    bannerTimer.current = setTimeout(() => {
       useMobileStore.getState().setLiveBanner(null);
     }, 8_000);
   }
@@ -161,7 +160,7 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
       const store = useMobileStore.getState();
 
       if (ev.event === 'session.notice') {
-        deps.noticeRef.current(ev.data);
+        deps.onSessionNotice(ev.data);
         return;
       }
 
@@ -194,7 +193,7 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
                   : '';
         const payload = ev.data.data && typeof ev.data.data === 'object' ? (ev.data.data as Record<string, unknown>) : ev.data;
         if (machineId && (payload.t === 'doc' || payload.t === 'changed')) {
-          deps.layoutStaleRef.current(machineId);
+          deps.markLayoutStale(machineId);
         }
         return;
       }
@@ -203,20 +202,20 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
         // A machine with no terminal core whose core the Hub is connected to
         // now (someone started one): its layout is read again.
         const coreBack = (m: HubMachineState) => {
-          if (m.status === 'ready' && m.hc?.state === 'ready' && store.coreless[m.id]) deps.layoutStaleRef.current(m.id);
+          if (m.status === 'ready' && m.hc?.state === 'ready' && store.coreless[m.id]) deps.markLayoutStale(m.id);
         };
         if (ev.data.full === true && Array.isArray(ev.data.list)) {
           const list = ev.data.list as HubMachineState[];
           store.setMachines(list);
           for (const m of list) {
-            if (m.status === 'ready') deps.syncMachineRef.current(m.id);
+            if (m.status === 'ready') deps.syncMachine(m.id);
             coreBack(m);
           }
         } else if (ev.data.state && typeof ev.data.state === 'object') {
           const st = ev.data.state as HubMachineState;
           if (typeof st.id === 'string' && st.id) {
             store.upsertMachine(st);
-            if (st.status === 'ready') deps.syncMachineRef.current(st.id);
+            if (st.status === 'ready') deps.syncMachine(st.id);
             coreBack(st);
           }
         }
@@ -229,26 +228,26 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
         const parsed = (ev.data.states as unknown[]).map(parseChatState).filter((s): s is HubChatState => s !== null);
         // A chat the phone did not know: one may have opened in a pane.
         const known = store.chatStates[machineId] ?? {};
-        if (parsed.some((st) => !known[st.id] && st.state !== 'deleted' && !st.archived)) deps.layoutStaleRef.current(machineId);
+        if (parsed.some((st) => !known[st.id] && st.state !== 'deleted' && !st.archived)) deps.markLayoutStale(machineId);
         store.applyMachineChatStates(machineId, parsed, ev.data.full === true);
 
         for (const st of parsed) {
           const key = `chat:${machineId}:${st.id}`;
           if (st.state === 'deleted' || st.archived) {
-            deps.knownAgentStatusRef.current.delete(key);
+            deps.knownAgentStatus.delete(key);
             continue;
           }
           const nextStatus = normalizeAgentStatus(st.status, st.state, st.unread);
-          const prevStatus = deps.knownAgentStatusRef.current.get(key);
-          deps.knownAgentStatusRef.current.set(key, nextStatus);
+          const prevStatus = deps.knownAgentStatus.get(key);
+          deps.knownAgentStatus.set(key, nextStatus);
           if (nextStatus !== 'blocked') {
             store.setPendingApproval(machineId, st.id, null);
             deps.approvalProbe.settled(machineId, st.id);
           } else {
             deps.approvalProbe.probe(machineId, st.id, st.seq);
           }
-          if (deps.initialSyncDoneRef.current && (nextStatus === 'blocked' || nextStatus === 'done') && prevStatus !== nextStatus) {
-            deps.notifyTransitionRef.current({
+          if (deps.isInitialSyncDone() && (nextStatus === 'blocked' || nextStatus === 'done') && prevStatus !== nextStatus) {
+            deps.notifyTransition({
               kind: nextStatus,
               source: 'chat',
               machineId,
@@ -272,7 +271,7 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
         // machine is read again when the app comes back to the front or
         // connects again.
         if (!agent && ev.data.agent_left !== true) {
-          if (store.terminalRecords[machineId]?.[terminal]?.agent) deps.unconfirmedMachinesRef.current.add(machineId);
+          if (store.terminalRecords[machineId]?.[terminal]?.agent) deps.unconfirmedMachines.add(machineId);
           return;
         }
         const agentStatus = typeof ev.data.agent_status === 'string' ? ev.data.agent_status : null;
@@ -280,15 +279,15 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
         const title = typeof ev.data.title === 'string' ? ev.data.title : undefined;
         // An agent in a terminal the phone did not know of: a pane opened.
         const inLayout = (store.layouts[machineId] ?? []).some((ws) => ws.terminals.includes(terminal));
-        if (!inLayout && !store.terminalRecords[machineId]?.[terminal]) deps.layoutStaleRef.current(machineId);
+        if (!inLayout && !store.terminalRecords[machineId]?.[terminal]) deps.markLayoutStale(machineId);
         store.applyTerminalAgentUpdate(machineId, terminal, { agent, agent_status: agentStatus, agent_status_ms: agentStatusMs, title });
 
         const key = `term:${machineId}:${terminal}`;
         const nextStatus = agent ? normalizeAgentStatus(agentStatus) : 'idle';
-        const prevStatus = deps.knownAgentStatusRef.current.get(key);
-        deps.knownAgentStatusRef.current.set(key, nextStatus);
-        if (deps.initialSyncDoneRef.current && agent && (nextStatus === 'blocked' || nextStatus === 'done') && prevStatus !== nextStatus) {
-          deps.notifyTransitionRef.current({
+        const prevStatus = deps.knownAgentStatus.get(key);
+        deps.knownAgentStatus.set(key, nextStatus);
+        if (deps.isInitialSyncDone() && agent && (nextStatus === 'blocked' || nextStatus === 'done') && prevStatus !== nextStatus) {
+          deps.notifyTransition({
             kind: nextStatus,
             source: 'terminal',
             machineId,
@@ -312,7 +311,7 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
           if (msg.state === 'error' && msg.code === NO_CORE) store.setMachineCore(machineId, false);
           else if (msg.state === 'ready' && store.coreless[machineId]) {
             store.setMachineCore(machineId, true);
-            deps.layoutStaleRef.current(machineId);
+            deps.markLayoutStale(machineId);
           }
         }
         // A machine's terminals read anew (following it, or reading its
@@ -321,21 +320,22 @@ export function createMobileOpsClient(deps: OpsClientFactoryDeps): MobileOpsClie
           noteTerminalAgents(deps, machineId, msg.terminals as HubTerminalRecord[]);
         }
         if (msg.t === 'doc' || msg.t === 'changed') {
-          deps.layoutStaleRef.current(machineId);
+          deps.markLayoutStale(machineId);
         }
         // Re-fetch layout document whenever desktop edits workspaces or tabs.
         if (msg.t === 'event' && msg.type === 'doc') {
           const docData = msg.data as { name?: unknown } | undefined;
           if (docData?.name === 'layout') {
-            const prevTimer = deps.layoutReloadTimersRef.current.get(machineId);
+            const prevTimer = deps.layoutReloadTimers.get(machineId);
             if (prevTimer) clearTimeout(prevTimer);
-            deps.layoutReloadTimersRef.current.set(
+            deps.layoutReloadTimers.set(
               machineId,
               setTimeout(() => {
-                deps.layoutReloadTimersRef.current.delete(machineId);
-                if (!deps.opsRef.current?.connected) return;
-                void deps.opsRef.current
-                  .getLayout(machineId)
+                deps.layoutReloadTimers.delete(machineId);
+                const ops = deps.getOps();
+                if (!ops?.connected) return;
+                void ops
+                  .call('terminal.layout', { machineId })
                   .promise.then((reply) => {
                     const st = useMobileStore.getState();
                     if (reply.ok) {

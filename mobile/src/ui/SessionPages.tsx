@@ -85,13 +85,14 @@ export async function openSideChat(ops: MobileOpsClient | null, machineId: strin
   if (!ops) throw refused('offline');
   const asked = question.trim();
   const title = asked.replace(/\s+/g, ' ');
-  const reply = await ops.sideChat(machineId, chatId, title.length > SIDE_TITLE ? `${title.slice(0, SIDE_TITLE - 1)}…` : title).promise;
+  const sideTitle = title.length > SIDE_TITLE ? `${title.slice(0, SIDE_TITLE - 1)}…` : title;
+  const reply = await ops.call('chat.side', { machineId, chatId, ...(sideTitle ? { title: sideTitle } : {}) }).promise;
   const made = reply.ok ? parseChatState((reply.result as { chat?: unknown } | undefined)?.chat) : null;
   if (!made) throw refused(reply.error);
   useMobileStore.getState().applyMachineChatStates(machineId, [{ ...made, sideOf: made.sideOf ?? chatId }], false);
   navigate({ page: 'chat', machineId, chatId: made.id });
   if (!asked) return;
-  const sent = await ops.sendChatMessage(made.id, asked, machineId).promise;
+  const sent = await ops.call('chat.send', { machineId, chatId: made.id, text: asked }).promise;
   // The side chat is shown with what went wrong; the question stays in the
   // draft it came from.
   if (!sent.ok) throw refused(sent.error);
@@ -130,11 +131,8 @@ export function ChatSession({
   const onSeen = useCallback((seq: number) => handleChatSeen(machineId, chatId, seq), [handleChatSeen, machineId, chatId]);
   // A side chat (`/btw`): the phone has no split, so it is a chat page of
   // its own over this one, and Back returns here.
-  const opsRef = hub.opsRef;
-  const onSideChat = useCallback(
-    (question: string) => openSideChat(opsRef.current, machineId, chatId, question),
-    [opsRef, machineId, chatId],
-  );
+  const ops = hub.ops;
+  const onSideChat = useCallback((question: string) => openSideChat(ops, machineId, chatId, question), [ops, machineId, chatId]);
   const sideOf = state?.sideOf;
   const origin = useMobileStore((s) => (sideOf ? s.chatStates[machineId]?.[sideOf] : undefined));
   const setQueueError = hub.setQueueError;
@@ -181,19 +179,9 @@ export function ChatSession({
       }
     >
       <SessionError message={hub.queueError} onDismiss={() => hub.setQueueError(null)} />
-      {hub.opsRef.current && (
-        <Suspense fallback={<LoadingState />}>
-          <ChatPage
-            ops={hub.opsRef.current}
-            machineId={machineId}
-            chatId={chatId}
-            locale={locale}
-            kind={kind}
-            onSeen={onSeen}
-            onSideChat={onSideChat}
-          />
-        </Suspense>
-      )}
+      <Suspense fallback={<LoadingState />}>
+        <ChatPage ops={hub.ops} machineId={machineId} chatId={chatId} locale={locale} kind={kind} onSeen={onSeen} onSideChat={onSideChat} />
+      </Suspense>
     </Page>
   );
 }
@@ -297,7 +285,7 @@ export function TerminalSession({
   const [overflowed, setOverflowed] = useState<string | null>(null);
   const overflow = overflowed === key;
   const onOverflow = useCallback((o: boolean) => o && setOverflowed(key), [key]);
-  const ops = hub.opsRef.current;
+  const ops = hub.ops;
   // Entered while the agent waits in the terminal: the terminal and its keys
   // from the first paint (the curtain goes back once the agent goes on).
   const entered = useRef<string | null>(null);

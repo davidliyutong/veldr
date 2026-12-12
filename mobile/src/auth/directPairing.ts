@@ -43,9 +43,7 @@ import {
   type PairingOffer,
 } from '../../../backend/shared/proto/pairing/offer.ts';
 import { LOCAL_ACCOUNT_ID, type DirectEndpointRecord, type HubPairingRecord, type MobileNamespaceStore } from '../storage/index.ts';
-import { openMobileHublinkSession, type MobileHublinkSession } from '../transport/hublink.ts';
-import { MobileNoiseError } from '../transport/noiseIk.ts';
-import type { BrowserX25519KeyPair } from '../transport/noiseCrypto.ts';
+import { MobileNoiseError, openMobileHublinkSession, type BrowserX25519KeyPair, type MobileHublinkSession } from '../transport/hublink.ts';
 import type { Transport } from '../transport/transport.ts';
 import { connectBrowserWssTransport } from '../transport/wss.ts';
 import { QrPairingError, ensureAccountDeviceKeys, parseQrPairingPayload, type QrPairingPayload } from './pairing.ts';

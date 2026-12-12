@@ -88,7 +88,7 @@ export function ChatSessionMenu({
           disabledReason: stopReason(connected, running),
           run: () => {
             try {
-              void hub.opsRef.current!.cancelChat(machineId, chatId).promise.catch((err: unknown) => hub.setQueueError(errorText(err)));
+              void hub.ops.call('chat.cancel', { machineId, chatId }).promise.catch((err: unknown) => hub.setQueueError(errorText(err)));
             } catch (err) {
               hub.setQueueError(errorText(err));
             }
@@ -120,7 +120,7 @@ function EndTerminalDialog({
   const end = async () => {
     onClose(true);
     try {
-      const reply = await hub.opsRef.current!.killTerminal(machineId, terminal).promise;
+      const reply = await hub.ops.call('terminal.kill', { machineId, terminal }).promise;
       if (!reply.ok) hub.setQueueError(errorText(reply.error ?? 'failed'));
       else useMobileStore.getState().showUndo({ text: t('row.ended', { title }) });
     } catch (err) {
@@ -334,12 +334,12 @@ export function RowSessionMenu({
   const running = chat?.state === 'working' || chat?.state === 'waiting' || chat?.state === 'starting';
   const [confirmStop, setConfirmStop] = useState(false);
   const [ending, setEnding] = useState(false);
-  const ops = () => hub.opsRef.current!;
+  const ops = () => hub.ops;
   /** Ends the chat's agent; a refusal is told in the list. */
   const stopAgent = async (): Promise<void> => {
     if (!chatId) return;
     try {
-      const reply = await ops().closeChat(machineId, chatId).promise;
+      const reply = await ops().call('chat.close', { machineId, chatId }).promise;
       if (!reply.ok) hub.setQueueError(errorText(reply.error ?? 'failed'));
     } catch (err) {
       hub.setQueueError(errorText(err));
@@ -348,7 +348,7 @@ export function RowSessionMenu({
   const archive = async (): Promise<void> => {
     if (!chatId) return;
     try {
-      const reply = await ops().archiveChat(machineId, chatId).promise;
+      const reply = await ops().call('chat.archive', { machineId, chatId }).promise;
       if (!reply.ok) {
         hub.setQueueError(errorText(reply.error ?? 'failed'));
         return;
@@ -357,7 +357,7 @@ export function RowSessionMenu({
         text: t('row.archived', { title }),
         undo: () =>
           void ops()
-            .archiveChat(machineId, chatId, false)
+            .call('chat.unarchive', { machineId, chatId })
             .promise.catch((err: unknown) => hub.setQueueError(errorText(err))),
       });
     } catch (err) {
@@ -425,7 +425,7 @@ export function RowSessionMenu({
       disabledReason: stopReason(connected, running),
       run: () => {
         try {
-          void hub.opsRef.current!.cancelChat(machineId, chatId).promise.catch((err: unknown) => hub.setQueueError(errorText(err)));
+          void hub.ops.call('chat.cancel', { machineId, chatId }).promise.catch((err: unknown) => hub.setQueueError(errorText(err)));
         } catch (err) {
           hub.setQueueError(errorText(err));
         }

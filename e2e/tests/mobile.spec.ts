@@ -58,23 +58,31 @@ test('a phone paired as mobile works a terminal of the hub through its WSS endpo
       if (ev.event !== 'terminal.output' || ev.data.terminal !== shell.address) return;
       const data = ev.data.data as Uint8Array;
       output.push(decoder.decode(data, { stream: true }));
-      void ops.ackTerminal('local', shell.address, ev.data.s as number, data.byteLength).promise;
+      void ops.call('terminal.ack', { machineId: 'local', terminal: shell.address, s: ev.data.s as number, n: data.byteLength }).promise;
     },
   });
   ops.attachLink(new HubOpsLink(session, { hubId: instance.hubId, slug: paths.slug }));
   try {
     // The attention inbox: the chats' states.
-    expect((await ops.listInbox().promise).ok).toBe(true);
+    expect((await ops.call('inbox.list').promise).ok).toBe(true);
 
     // The terminal: listed, attached, typed into, its output read.
-    const listed = await ops.listTerminals('local').promise;
+    const listed = await ops.call('terminal.list', { machineId: 'local' }).promise;
     expect(listed.ok).toBe(true);
     const records = (Array.isArray(listed.result) ? listed.result : (listed.result as { terminals: unknown[] }).terminals) as {
       address: string;
     }[];
     expect(records.map((r) => r.address)).toContain(shell.address);
-    expect(await ops.subscribeTerminal('local', shell.address, { cols: 100, rows: 30 }).promise).toMatchObject({ ok: true });
-    expect(await ops.sendTerminalInput('local', shell.address, 'echo mobile-$((6*7))\r').promise).toMatchObject({ ok: true });
+    expect(
+      await ops.call('terminal.subscribe', { machineId: 'local', terminal: shell.address, cols: 100, rows: 30 }).promise,
+    ).toMatchObject({
+      ok: true,
+    });
+    expect(
+      await ops.call('terminal.input', { machineId: 'local', terminal: shell.address, data: 'echo mobile-$((6*7))\r' }).promise,
+    ).toMatchObject({
+      ok: true,
+    });
     await waitFor(() => output.join('').includes('mobile-42'), { what: 'the command output on the phone', timeout: 15_000 });
     // The desktop sees what the phone typed.
     await term.waitScreen(shell.address, /mobile-42/);

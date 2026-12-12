@@ -338,14 +338,16 @@ class PhoneTerminal {
     if (!prev || !this.o.ops.connected) return;
     this.expected = { ...prev, until: Date.now() + EXPECT_MS };
     try {
-      void this.o.ops.resizeTerminal(this.o.m, this.o.terminal, prev.cols, prev.rows).promise.then(
-        (r) => {
-          if (interactive && !this.disposed && !r.ok) this.o.onError(errorText(r.error));
-        },
-        (err: unknown) => {
-          if (interactive && !this.disposed) this.o.onError(errorText(err));
-        },
-      );
+      void this.o.ops
+        .call('terminal.resize', { machineId: this.o.m, terminal: this.o.terminal, cols: prev.cols, rows: prev.rows })
+        .promise.then(
+          (r) => {
+            if (interactive && !this.disposed && !r.ok) this.o.onError(errorText(r.error));
+          },
+          (err: unknown) => {
+            if (interactive && !this.disposed) this.o.onError(errorText(err));
+          },
+        );
     } catch (err) {
       if (interactive && !this.disposed) this.o.onError(errorText(err));
     }

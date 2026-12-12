@@ -420,13 +420,11 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     // Disconnect on hub_1 with an in-flight approval -> persisted to (acc_1, hub_1)
     const t1 = createFakeLink();
     opsClient!.attachLink(t1.link);
-    const act1 = opsClient!.submitApproval({
-      machineId: 'm1',
-      chatId: 'c1',
-      approvalId: 'ap_hub1',
-      decision: 'approve',
-      summary: 'Hub 1 Secret Approval',
-    });
+    const act1 = opsClient!.call(
+      'chat.approve',
+      { machineId: 'm1', chatId: 'c1', approvalId: 'ap_hub1' },
+      { summary: 'Hub 1 Secret Approval' },
+    );
     await act(async () => {
       t1.disconnect();
       await expect(act1.promise).rejects.toThrow(MobileActionUncertainError);
@@ -449,7 +447,7 @@ describe('Mobile PWA i18n & Responsive UI Shell', () => {
     // Disconnect on hub_2 with a chat submit -> MUST NOT contain hub_1's approval!
     const t2 = createFakeLink();
     opsClient!.attachLink(t2.link);
-    const act2 = opsClient!.sendChatMessage('c2', 'Hub 2 Message', 'm2');
+    const act2 = opsClient!.call('chat.send', { machineId: 'm2', chatId: 'c2', text: 'Hub 2 Message' });
     await act(async () => {
       t2.disconnect();
       await expect(act2.promise).rejects.toThrow(MobileActionUncertainError);
