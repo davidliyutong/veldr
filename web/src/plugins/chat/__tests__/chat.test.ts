@@ -52,7 +52,10 @@ describe('the chat plugin', () => {
         .sort(),
     ).toEqual([
       'chat.allowFullAccess',
+      'chat.autoCompactRatio',
       'chat.compactOptions',
+      'chat.contextWindowTokens',
+      'chat.globalInstructions',
       'chat.handoffMaxKB',
       'chat.idleStopMinutes',
       'chat.lastModel.agy',
@@ -134,7 +137,7 @@ describe('the chat plugin', () => {
     expect(P.CHAT_STATES).toEqual(['starting', 'idle', 'working', 'waiting', 'sleeping', 'failed', 'closed']);
     expect(P.STATE_DELETED).toBe('deleted');
     expect(P.CHAT_STATUSES).toEqual(['working', 'blocked', 'done', 'idle']);
-    expect(P.MODES).toEqual(['default', 'acceptEdits', 'plan', 'full']);
+    expect(P.MODES).toEqual(['default', 'acceptEdits', 'plan', 'auto', 'full']);
     expect(P.planOption('acceptEdits')).toBe('plan:acceptEdits');
     expect([P.OPTION_ALLOW_ONCE, P.OPTION_ALLOW_SESSION, P.OPTION_REJECT_ONCE]).toEqual(['allow_once', 'allow_session', 'reject_once']);
     expect(P.MAX_CLIENT_MESSAGE).toBeGreaterThan(P.MAX_PROMPT);

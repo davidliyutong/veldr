@@ -430,6 +430,7 @@ export function routes(
       throw failOf(e);
     }
     const collab = collaborates(c, b.workspace);
+    const managed = board.managedFor(c.var.machine.id, b.workspace);
     const res = await ask(
       c,
       {
@@ -441,6 +442,8 @@ export function routes(
         ...(options ? { options } : {}),
         ...(env ? { env } : {}),
         ...(collab ? { collab: true } : {}),
+        ...(b.workspace ? { workspaceId: b.workspace } : {}),
+        managed,
       },
       { start: true, agent: true },
     );
@@ -606,6 +609,8 @@ export function routes(
       }
     }
     const collab = collaborates(c, b.workspace);
+    const effectiveWs = b.workspace || board.workspaceOf(c.var.machine.id, id) || '';
+    const managed = board.managedFor(c.var.machine.id, effectiveWs);
     const res = await ask(
       c,
       {
@@ -617,6 +622,8 @@ export function routes(
         ...(maxBytes !== undefined ? { maxBytes } : {}),
         ...(env ? { env } : {}),
         ...(collab ? { collab: true } : {}),
+        ...(effectiveWs ? { workspaceId: effectiveWs } : {}),
+        managed,
       },
       { ms: timing.sessionsMs, start: true, agent: true },
     );
@@ -661,6 +668,8 @@ export function routes(
       throw failOf(e);
     }
     const collab = collaborates(c, b.workspace);
+    const effectiveWs = b.workspace || board.workspaceOf(c.var.machine.id, b.chat) || '';
+    const managed = board.managedFor(c.var.machine.id, effectiveWs);
     const res = await ask(
       c,
       {
@@ -672,6 +681,8 @@ export function routes(
         ...(options ? { options } : {}),
         ...(env ? { env } : {}),
         ...(collab ? { collab: true } : {}),
+        ...(effectiveWs ? { workspaceId: effectiveWs } : {}),
+        managed,
       },
       { ms: timing.sessionsMs, start: true, agent: true },
     );
@@ -706,9 +717,10 @@ export function routes(
     if (!collabChats?.enabled(c.var.machine.id, b.workspace))
       throw new Fail('collab_mcp_disabled', 409, "the workspace's Collaboration MCP is off");
     if (!collaborates(c, b.workspace)) throw new Fail('forbidden', 403, 'the caller may not collaborate here');
+    const managed = board.managedFor(c.var.machine.id, b.workspace);
     let res: Awaited<ReturnType<typeof ask>>;
     try {
-      res = await ask(c, { op: chat.Op.Collab, chat: b.chat }, { start: true });
+      res = await ask(c, { op: chat.Op.Collab, chat: b.chat, workspaceId: b.workspace, managed }, { start: true });
     } catch (e) {
       // A host of an earlier build knows no such op.
       if (e instanceof Fail && e.code === chat.Code.BadRequest)

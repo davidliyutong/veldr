@@ -64,6 +64,9 @@ export class FakeChatHost {
   running = true;
   proto = chat.PROTO;
   pid = 1;
+  /** Modes advertised in Hello; set to undefined to simulate an older chat
+   * host that does not support Mode.Auto. */
+  modes: chat.Mode[] | undefined = [...chat.MODES];
   /** An event that a connection does not take within it ends that
    * connection; 0 waits 10 s. */
   dropAfterMs = 0;
@@ -142,7 +145,8 @@ export class FakeChatHost {
   }
 
   private async session(c: HostSide): Promise<void> {
-    if (!(await c.write({ host: { proto: this.proto, version: 'test', pid: this.pid } }))) return;
+    if (!(await c.write({ host: { proto: this.proto, version: 'test', pid: this.pid, ...(this.modes ? { modes: this.modes } : {}) } })))
+      return;
     const raw = await chat.readLine(c.reader);
     const req = JSON.parse(raw.toString('utf8')) as chat.Request;
     this.requests.push(req);
@@ -150,6 +154,14 @@ export class FakeChatHost {
     // number beyond a safe integer), refused here too.
     if (!parseRequest(raw))
       return void (await c.write({ error: { code: chat.Code.BadRequest, message: 'the request is not a JSON object of the protocol' } }));
+    // Simulate an older chat host refusing Mode.Auto with bad_request if the hub failed to negotiate first.
+    if (
+      (req.op === chat.Op.New || req.op === chat.Op.Switch) &&
+      req.options?.mode === chat.Mode.Auto &&
+      !this.modes?.includes(chat.Mode.Auto)
+    ) {
+      return void (await c.write({ error: { code: chat.Code.BadRequest, message: 'unknown mode auto' } }));
+    }
     const refused = this.reqErr.get(req.op);
     if (refused) return void (await c.write({ error: refused }));
     switch (req.op) {
@@ -163,7 +175,14 @@ export class FakeChatHost {
       case chat.Op.Sessions:
         return void (await c.write({ ok: true, sessions: this.sessions, nextCursor: 'next' }));
       case chat.Op.New: {
-        const ch = testChat({ id: chat.newChatID(), kind: req.kind ?? '', cwd: req.cwd ?? '', state: chat.State.Starting });
+        const ch = testChat({
+          id: chat.newChatID(),
+          kind: req.kind ?? '',
+          cwd: req.cwd ?? '',
+          state: chat.State.Starting,
+          ...(req.workspaceId ? { workspaceId: req.workspaceId } : {}),
+          ...(req.managed?.enabled && req.managed.version ? { managedVersion: req.managed.version } : {}),
+        });
         this.chats.set(ch.id, ch);
         return void (await c.write({ ok: true, chat: ch }));
       }
@@ -179,12 +198,15 @@ export class FakeChatHost {
       case chat.Op.Fork: {
         const src = this.chats.get(req.chat ?? '');
         if (!src) return void (await c.write({ error: { code: chat.Code.UnknownChat, message: 'no such chat' } }));
+        const ws = req.workspaceId ?? src.workspaceId;
         const forked = testChat({
           id: chat.newChatID(),
           kind: src.kind,
           cwd: src.cwd,
           title: req.title || `${src.title} (fork)`,
           state: chat.State.Starting,
+          ...(ws ? { workspaceId: ws } : {}),
+          ...(req.managed?.enabled && req.managed.version ? { managedVersion: req.managed.version } : {}),
         });
         this.chats.set(forked.id, forked);
         return void (await c.write({ ok: true, chat: forked }));
@@ -192,12 +214,15 @@ export class FakeChatHost {
       case chat.Op.Switch: {
         const src = this.chats.get(req.chat ?? '');
         if (!src) return void (await c.write({ error: { code: chat.Code.UnknownChat, message: 'no such chat' } }));
+        const ws = req.workspaceId ?? src.workspaceId;
         const switched = testChat({
           id: chat.newChatID(),
           kind: req.targetKind ?? 'codex',
           cwd: src.cwd,
           title: src.title,
           state: chat.State.Starting,
+          ...(ws ? { workspaceId: ws } : {}),
+          ...(req.managed?.enabled && req.managed.version ? { managedVersion: req.managed.version } : {}),
         });
         this.chats.set(switched.id, switched);
         return void (await c.write({ ok: true, chat: switched }));
@@ -520,6 +545,8 @@ export interface RigOptions {
   host?: (h: FakeChatHost) => void;
   /** Optional vault workspace env resolver. */
   workspaceEnv?: import('./hub.ts').ChatOptions['workspaceEnv'];
+  /** Optional Managed Config state resolver (feature 47). */
+  managedConfig?: import('./hub.ts').ChatOptions['managedConfig'];
   /** Whether chats collaborate (feature 47). */
   collabChats?: import('./hub.ts').ChatOptions['collabChats'];
 }
@@ -581,6 +608,7 @@ export async function rig(o: RigOptions = {}): Promise<Rig> {
     now: () => Date.now() + offset,
     version: () => o.version ?? 'test',
     workspaceEnv: o.workspaceEnv,
+    managedConfig: o.managedConfig,
     collabChats: o.collabChats,
   });
   const store = new Settings('', { modules: [chatSettings, toggles([feature])] });

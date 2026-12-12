@@ -107,6 +107,7 @@ export const errorsEn = {
   'error.invalid_config_path': 'A path of the configuration is not valid.',
   'error.invalid_key': 'A key is not valid.',
   'error.invalid_mcp_json': 'An MCP configuration is not valid JSON.',
+  'error.reserved_mcp_name': 'An MCP server name uses a reserved built-in name or prefix.',
   'error.invalid_name': 'The name is not valid.',
   'error.invalid_node': 'The node is not valid.',
   'error.invalid_params': 'The request’s parameters are not valid.',

@@ -258,6 +258,8 @@ export function hostStatusOp(h: OpsHost): chat.Response {
     if (c.starting) info.starting = true;
     if (s.state === chat.State.Idle && c.idleSince) info.idleSince = timeOf(c.idleSince);
     if (s.agentVersion) info.agentVersion = s.agentVersion;
+    if (s.workspaceId) info.workspaceId = s.workspaceId;
+    if (s.managedVersion) info.managedVersion = s.managedVersion;
     sessions.push(info);
   }
   sessions.sort((a, b) => {
@@ -273,6 +275,7 @@ export function hostStatusOp(h: OpsHost): chat.Response {
       proto: chat.PROTO,
       version: VERSION,
       pid: process.pid,
+      modes: [...chat.MODES],
       ...(terminalId ? { terminalId } : {}),
       startedAt: timeOf(h.startedAt),
       socket: posix.join(h.opts.run, chat.SOCKET_NAME),

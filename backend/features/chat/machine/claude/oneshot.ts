@@ -12,6 +12,7 @@ import type { Options, Query, SDKAssistantMessageError, SDKRateLimitInfo } from 
 import type { ChatSpec } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
 import { AgentProcesses, type StopTiming } from '../agentproc.ts';
+import { compileHarnessPlan } from '../harness/index.ts';
 import { agentEnv, type Env } from '../host/env.ts';
 import { httpStatusCode, OneshotCode, oneshotFail } from '../oneshotfail.ts';
 import { modelOptionsOf } from './config.ts';
@@ -183,9 +184,18 @@ export async function runClaudeOneshot(req: ClaudeOneshotRequest): Promise<Claud
   const onAbort = () => ac.abort();
   req.signal.addEventListener('abort', onAbort, { once: true });
 
+  const harness = compileHarnessPlan({
+    kind: 'claude',
+    surface: 'oneshot',
+    cwd: scratchDir,
+    model: req.model,
+    coreConfig: {},
+    managed: null,
+  });
   let spawn: AgentSpawn | null = null;
   let q: Query | undefined;
   try {
+    const effectiveModel = harness.claude?.effectiveModel || req.model;
     q = startQuery(sdkMod, {
       prompt: req.user,
       options: {
@@ -198,8 +208,8 @@ export async function runClaudeOneshot(req: ClaudeOneshotRequest): Promise<Claud
           },
         ),
         cwd: scratchDir,
-        env: oneshotEnv(req.userEnv, req.spec, scratchDir),
-        ...(req.model ? { model: req.model } : {}),
+        env: { ...oneshotEnv(req.userEnv, req.spec, scratchDir), ...(harness.claude?.env ?? {}) },
+        ...(effectiveModel ? { model: effectiveModel } : {}),
         systemPrompt: req.system,
         // Structured JSON output uses an internal end-turn output step; allow 2 turns while all real tools remain denied.
         maxTurns: req.jsonSchema ? 2 : 1,

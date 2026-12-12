@@ -20,7 +20,19 @@ export interface CreateCollabChatOptions {
   readonly machine: string;
   readonly kind: string;
   readonly cwd: string;
+  readonly workspaceId?: string;
   readonly title?: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface StopManagedChatsOptions {
+  readonly machine: string;
+  /** When set, stop only live managed chats belonging to this workspace. */
+  readonly workspaceId?: string;
+  /** When set (and workspaceId is omitted), skip live managed chats whose
+   * workspaceId is in this list (e.g. explicitly-enabled workspaces when the
+   * global default flips OFF). */
+  readonly excludeWorkspaces?: readonly string[];
   readonly signal?: AbortSignal;
 }
 
@@ -45,6 +57,10 @@ export interface ChatControl {
   close(machine: string, chatId: string, signal?: AbortSignal): Promise<void>;
   /** Deletes the chat and its log, stopping its agent first. */
   delete(machine: string, chatId: string, signal?: AbortSignal): Promise<void>;
+  /** Stops running chat processes on machine that were started with Managed Config
+   * (scoped to workspaceId when given, or all non-excluded workspaces otherwise),
+   * so the next prompt re-compiles without stale managed MCP/rules/skills. */
+  stopManagedChats(opts: StopManagedChatsOptions): Promise<string[]>;
   /** Last known state of chatId on machine; undefined when machine has no snapshot yet. */
   stateOf(machine: string, chatId: string): Omit<ChatAgentState, 'id'> | undefined;
   /** Subscribes to live chat state broadcasts projected to ChatAgentState. */
@@ -79,9 +95,18 @@ export function createChatControl(
       // A Claude Code chat runs on Anthropic's Agent SDK, which the machine
       // gets first, as for a chat the user starts.
       await b.ensureSdk(opts.machine, opts.kind, within(b.o.timing.sdkMs, opts.signal), { retry: true });
+      const managed = b.managedFor(opts.machine, opts.workspaceId);
       const res = await b.request(
         opts.machine,
-        { op: chat.Op.New, kind: opts.kind, cwd: opts.cwd, collab: true, ...(opts.title ? { title: opts.title } : {}) },
+        {
+          op: chat.Op.New,
+          kind: opts.kind,
+          cwd: opts.cwd,
+          collab: true,
+          ...(opts.workspaceId ? { workspaceId: opts.workspaceId } : {}),
+          managed,
+          ...(opts.title ? { title: opts.title } : {}),
+        },
         { start: true, agent: true, signal: within(b.o.timing.shortMs, opts.signal) },
       );
       const created = isObject(res.chat) && typeof res.chat.id === 'string' ? res.chat.id : '';
@@ -121,6 +146,57 @@ export function createChatControl(
         { op: chat.Op.Delete, chat: chatId },
         { start: true, agent: false, signal: within(b.o.timing.shortMs, signal) },
       );
+    },
+
+    async stopManagedChats(opts) {
+      const b = getBoard();
+      if (!b || !b.isReady(opts.machine)) return [];
+      const exclude = new Set(opts.excludeWorkspaces ?? []);
+      const matches = (ws: string | undefined, managedVersion: string | undefined): boolean => {
+        if (!managedVersion) return false;
+        if (opts.workspaceId !== undefined) return ws === opts.workspaceId;
+        if (ws && exclude.has(ws)) return false;
+        return true;
+      };
+      const LIVE = new Set<string>([chat.State.Starting, chat.State.Idle, chat.State.Working, chat.State.Waiting]);
+      const targets = new Set<string>();
+      const snap = b.watch.snapshot().machines[opts.machine];
+      if (snap) {
+        for (const st of snap.states) {
+          if (LIVE.has(st.state) && matches(st.workspaceId, st.managedVersion)) targets.add(st.id);
+        }
+      }
+      // Also query live sessions directly from the host when running, so newly
+      // created chats or environments without an active watch are still stopped.
+      try {
+        const res = await b.request(
+          opts.machine,
+          { op: chat.Op.HostStatus },
+          { start: false, agent: false, signal: within(b.o.timing.shortMs, opts.signal) },
+        );
+        const sessions = (res.hostStatus as { sessions?: readonly chat.HostSessionInfo[] } | undefined)?.sessions ?? [];
+        for (const s of sessions) {
+          if (LIVE.has(s.state) && matches(s.workspaceId, s.managedVersion)) targets.add(s.chat);
+        }
+      } catch {
+        // Host not running or offline: nothing live to stop beyond watch targets.
+      }
+      const stopped: string[] = [];
+      await Promise.all(
+        [...targets].map(async (chatId) => {
+          try {
+            await b.request(
+              opts.machine,
+              { op: chat.Op.Close, chat: chatId },
+              { start: false, agent: false, signal: within(b.o.timing.shortMs, opts.signal) },
+            );
+            stopped.push(chatId);
+          } catch {
+            // Best-effort: chat may already have closed or host exited.
+          }
+        }),
+      );
+      return stopped;
     },
 
     onStates(fn) {

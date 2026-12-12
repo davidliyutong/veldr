@@ -757,6 +757,17 @@ describe('collab web plugin', () => {
               { nodeId: 'gpu', activeVersion: null, activePath: null, retainedVersions: [], updatedAt: 1 },
             ],
             files: [],
+            harnessReports: {
+              claude: [
+                { feature: 'mcp', status: 'native', detail: 'sdk_mcp_servers' },
+                { feature: 'rules', status: 'native', detail: 'append_system_prompt' },
+              ],
+              agy: [
+                { feature: 'mcp', status: 'native', detail: 'acp_mcp_servers' },
+                { feature: 'rules', status: 'preamble_injected', detail: 'first_turn_preamble' },
+              ],
+              gemini: [{ feature: 'mcp', status: 'unsupported', detail: 'no_session_scoped_flag' }],
+            },
           });
         }
         if (url === '/api/p/collab/messages/sess_1') return jsonResponse({ sessionId: 'sess_1', received: [], sent: [] });
@@ -778,5 +789,16 @@ describe('collab web plugin', () => {
     const versions = new Intl.ListFormat(locale).format(['v1-abc', 'v2-def']);
     expect(host.querySelector('[data-activation="local"]')?.textContent).toContain(t('collab.config.retained', { versions }));
     expect(host.querySelector('[data-activation="gpu"]')?.textContent).toBe(t('collab.config.noneActiveOn', { node: 'gpu' }));
+    // Per-agent harness compatibility report renders native, preamble_injected, and unsupported chips.
+    expect(host.querySelector('[data-harness-reports]')).not.toBeNull();
+    expect(host.querySelector('[data-harness-kind="claude"] [data-harness-feature="mcp"]')?.getAttribute('data-harness-status')).toBe(
+      'native',
+    );
+    expect(host.querySelector('[data-harness-kind="agy"] [data-harness-feature="rules"]')?.getAttribute('data-harness-status')).toBe(
+      'preamble_injected',
+    );
+    expect(host.querySelector('[data-harness-kind="gemini"] [data-harness-feature="mcp"]')?.getAttribute('data-harness-status')).toBe(
+      'unsupported',
+    );
   });
 });

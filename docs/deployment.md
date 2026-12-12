@@ -302,7 +302,7 @@ On machines (the node's housekeeping runs at its start and daily):
 - **Machine database** (`<data>/machine-<host>.db`): terminal history within the `history.*` settings, removed with its terminal or when capture is turned off ([36](features/36-terminal-history.md)); AI usage cost records after 90 days.
 - **Chat journal** (`<data>/chat-<host>.db`): within the `chat.max*` settings; closed chats after `chat.retentionDays`, a deleted chat at once. The agents' own session files are never touched.
 - **Records of chat agents** (`<run>/chat-agents/`): go with their process group; an unreadable one after a day.
-- **Managed agent configuration** (`<data>/collab-config/`): the last 3 activated versions; staging leftovers after an hour.
+- **Managed agent configuration** (`<data>/collab-config/`): the last 3 activated versions and their read-only rendered agent directories (`rendered/<version>/`, pruned alongside retired versions and during node housekeeping); staging leftovers after an hour.
 - **Credentials of the AI usage plugin**: the DeepSeek key (`<data>/usage/deepseek.key`) until removed in the panel; Kimi Code's files are Kimi Code's, which the plugin renews.
 - **Other hosts' databases and chat host logs** on a shared home: after 30 days unopened ([40](features/40-shared-homes.md)).
 

@@ -7,6 +7,16 @@
 // host's Hello first.
 import { z } from 'zod';
 import { defineProtocol } from '#shared/proto/protocol.ts';
+export {
+  compileHarnessPlan,
+  compileHarnessPreview,
+  coreHarnessConfigFromSettings,
+  type CompiledHarnessPlan,
+  type CoreHarnessConfig,
+  type HarnessCompileInput,
+  type HarnessSurface,
+  type ManagedHarnessState,
+} from './machine/harness/index.ts';
 
 /** The machine side's answer to an open that may not start the chat host
  * (start false) when none serves. */

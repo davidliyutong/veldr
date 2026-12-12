@@ -54,6 +54,7 @@ export function statusOf(code: string): number {
     case Code.Sleeping:
     case HubCode.Offline:
     case NOT_RUNNING:
+    case 'chat_host_outdated':
       return 409;
     case Code.ProbeBusy:
       return 429;

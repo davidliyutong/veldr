@@ -31,7 +31,7 @@ export interface TransferHost {
   env(signal: AbortSignal): Promise<Env>;
   lookup(id: string | undefined): Chat | undefined;
   prepareChatConfig(r: Row, fromJournal: boolean): void;
-  createChat(r: Row, env?: Record<string, string>): Chat;
+  createChat(r: Row, env?: Record<string, string>, managed?: chat.ManagedConfigState): Chat;
   enqueueNewTurn<T>(fn: () => Promise<T>): Promise<T>;
   roomForChat(): Promise<chat.ChatError | undefined>;
   track(p: Promise<unknown>): void;
@@ -182,6 +182,10 @@ export async function forkChatOp(h: TransferHost, req: Request): Promise<chat.Re
       const newId = chat.newChatID();
       const opts: chat.Options = { ...src.r.options };
       if (opts.mode === chat.Mode.Full && !h.settings().allowFull) opts.mode = chat.Mode.Default;
+      const workspaceId =
+        (typeof req.workspaceId === 'string' && req.workspaceId.trim() !== '' ? req.workspaceId.trim().slice(0, 128) : '') ||
+        src.r.chat.workspaceId ||
+        '';
       const r: Row = {
         chat: {
           id: newId,
@@ -197,6 +201,7 @@ export async function forkChatOp(h: TransferHost, req: Request): Promise<chat.Re
           seen: 0,
           capabilities: emptyCapabilities(),
           ...(side ? { sideOf: src.id } : {}),
+          ...(workspaceId ? { workspaceId } : {}),
         },
         turnEnd: 0,
         options: opts,
@@ -223,7 +228,7 @@ export async function forkChatOp(h: TransferHost, req: Request): Promise<chat.Re
         await h.journal.deleteChat(newId).catch(() => {});
         return refusal(chat.Code.Failed, 'the journal did not fork the chat');
       }
-      const c = h.createChat(r, reqEnv);
+      const c = h.createChat(r, reqEnv, req.managed);
       c.first = 1;
       if (!native && kept.length > 0) {
         const lineage = await collectLineageSegments(h, src.id, copyBound);
@@ -363,6 +368,10 @@ export async function switchChatOp(h: TransferHost, req: Request): Promise<chat.
       const t = timeOf(now());
       const newId = chat.newChatID();
       const title = src.r.chat.title;
+      const workspaceId =
+        (typeof req.workspaceId === 'string' && req.workspaceId.trim() !== '' ? req.workspaceId.trim().slice(0, 128) : '') ||
+        src.r.chat.workspaceId ||
+        '';
       const r: Row = {
         chat: {
           id: newId,
@@ -376,6 +385,7 @@ export async function switchChatOp(h: TransferHost, req: Request): Promise<chat.
           updated: t,
           seq: 0,
           seen: 0,
+          ...(workspaceId ? { workspaceId } : {}),
           capabilities: emptyCapabilities(),
         },
         turnEnd: 0,
@@ -396,7 +406,7 @@ export async function switchChatOp(h: TransferHost, req: Request): Promise<chat.
         await h.journal.deleteChat(newId).catch(() => {});
         return refusal(chat.Code.Failed, 'the journal did not create the switched chat');
       }
-      const c = h.createChat(r, reqEnv);
+      const c = h.createChat(r, reqEnv, req.managed);
       c.first = 1;
       c.setSeed(seed);
       h.chats.set(newId, c);

@@ -269,6 +269,13 @@ export interface PendingExecMcpConfirmation {
   executableMcp: ExecutableMcpEntry[];
 }
 
+/** Per-feature harness compatibility item reported by AgentHarnessCompiler (GET /config). */
+export interface CollabHarnessAppliedItem {
+  feature: 'mcp' | 'rules' | 'skills' | 'agents' | 'context_window' | 'auto_compact';
+  status: 'native' | 'preamble_injected' | 'unsupported';
+  detail?: string;
+}
+
 /** A failed request: its code, the hub's message for the log, the
  * answer's body (data), which a code may say more in, and the external
  * text it carries (detail: what git printed, which the app shows as it is
@@ -309,6 +316,8 @@ interface CollabStoreState {
   configReleases: CollabConfigRelease[];
   nodeActivations: CollabNodeActivation[];
   configRepository: CollabConfigRepository | null;
+  /** Per-agent-kind harness applicability report for the current managed config + core settings. */
+  harnessReports: Record<string, CollabHarnessAppliedItem[]>;
   pendingConfirmation: PendingExecMcpConfirmation | null;
   /** What agents made that no page put in a tab yet, by id. */
   openings: Record<string, CollabOpening>;
@@ -343,6 +352,7 @@ export const useCollab = create<CollabStoreState>(() => ({
   configReleases: [],
   nodeActivations: [],
   configRepository: null,
+  harnessReports: {},
   pendingConfirmation: null,
   openings: {},
   activity: [],
@@ -381,6 +391,7 @@ export async function loadCollab(): Promise<void> {
         working?: CollabConfigWorking | null;
         repository?: CollabConfigRepository | null;
         autoVersion?: boolean;
+        harnessReports?: Record<string, CollabHarnessAppliedItem[]>;
       }>(CONFIG),
     ]);
     const approvals: Record<string, CollabApproval> = {};
@@ -399,6 +410,7 @@ export async function loadCollab(): Promise<void> {
       configReleases: cfg.releases,
       nodeActivations: cfg.activations,
       configRepository: cfg.repository ?? null,
+      harnessReports: cfg.harnessReports ?? {},
       configAutoVersion: cfg.autoVersion === true,
       openings: Object.fromEntries((snap.openings ?? []).map((o) => [o.id, o])),
       activity: (snap.activity ?? []).slice(-MAX_ACTIVITY),
@@ -582,8 +594,14 @@ export async function saveManagedConfig(input: { confirm?: PendingExecMcpConfirm
 
 /** Reads the managed config's folders on disk again. */
 export async function loadConfigWorking(): Promise<void> {
-  const cfg = await req<{ working?: CollabConfigWorking | null }>(CONFIG);
-  useCollab.setState({ configWorking: cfg.working ?? null });
+  const cfg = await req<{
+    working?: CollabConfigWorking | null;
+    harnessReports?: Record<string, CollabHarnessAppliedItem[]>;
+  }>(CONFIG);
+  useCollab.setState({
+    configWorking: cfg.working ?? null,
+    ...(cfg.harnessReports ? { harnessReports: cfg.harnessReports } : {}),
+  });
 }
 
 /** Makes an empty file of the managed config for the editor; its absolute

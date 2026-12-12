@@ -10,6 +10,8 @@
 // from the turns' ends and from the session's methods. So the host has a
 // tool call's stored event before the permission request for it, and every
 // event of the session before done settles.
+import { COLLAB_MCP_SERVER_NAME, COLLAB_TOOL_NAMES } from '#features/collab/protocol.ts';
+import { patchAppliedReport } from '../harness/types.ts';
 import { Notice, noticeMethod } from '#shared/proto/agentproto/index.ts';
 import {
   ChatProtoError,
@@ -58,6 +60,7 @@ import {
   LEGACY_MODE_ID,
   LEGACY_MODE_ID_ALT,
   MAX_NAME,
+  MODE_CANDIDATES,
   USD_PER_TICK,
   clip,
   clientModeOption,
@@ -65,7 +68,9 @@ import {
   cloneUsage,
   configOptions,
   contextSizes,
+  hasNativeFullMode,
   hasValue,
+  highestAutonomousNativeMode,
   isObj,
   markFull,
   modeValue,
@@ -152,7 +157,7 @@ export function acpMcpServers(servers: readonly McpServer[]): Array<{
     name: s.name,
     command: s.command,
     args: [...s.args],
-    env: Object.entries(s.env).map(([name, value]) => ({ name, value })),
+    env: Object.entries(s.env ?? {}).map(([name, value]) => ({ name, value })),
   }));
 }
 
@@ -209,8 +214,95 @@ export function permissionKind(toolKind: string): string {
     case 'delete':
     case 'move':
       return chat.PermissionKind.File;
+    case 'mcp':
+      return chat.PermissionKind.MCP;
   }
   return chat.PermissionKind.Tool;
+}
+
+/** Whether an ACP toolCall may represent an MCP tool invocation for Auto-mode
+ * built-in collab MCP auto-approval. Accepts ONLY calls carrying explicit
+ * `_meta.mcp` metadata or an empty / `'mcp'` / `'other'` raw ACP kind,
+ * explicitly rejecting non-MCP tool kinds such as `'read'`, `'search'`,
+ * `'fetch'`, `'execute'`, `'edit'`, `'write'`, `'delete'`, `'move'`, `'think'`,
+ * and `'switch_mode'`. */
+function isMcpToolCallKind(rawToolCall: unknown, rawKind: string): boolean {
+  const hasMcpMeta = isObj(rawToolCall) && isObj(rawToolCall._meta) && isObj(rawToolCall._meta.mcp);
+  if (hasMcpMeta) return true;
+  const norm = rawKind.trim().toLowerCase();
+  return norm === '' || norm === 'mcp' || norm === 'other';
+}
+
+/** Extracts an exact (server, tool) pair from an ACP toolCall payload for
+ * Auto-mode built-in collab MCP verification. Returns null whenever server or
+ * tool cannot be parsed unambiguously (fail closed; never uses prefix
+ * matching and never reads untrusted rawInput arguments). */
+export function parseMcpToolCall(rawToolCall: unknown, normalizedToolCall: unknown): { server: string; tool: string } | null {
+  const extractMeta = (obj: unknown): { server: string; tool: string } | null | undefined => {
+    if (!isObj(obj) || !isObj(obj._meta)) return undefined;
+    const meta = obj._meta;
+    const mcp = isObj(meta.mcp) ? meta.mcp : undefined;
+    if (mcp) {
+      const server = firstStr(mcp.serverName, mcp.server, mcp.serverId);
+      const tool = firstStr(mcp.toolName, mcp.tool, mcp.name);
+      return server && tool ? { server, tool } : null;
+    }
+    const server = firstStr(meta.mcpServer, meta.serverName, meta.server);
+    const tool = firstStr(meta.mcpTool, meta.toolName, meta.tool);
+    if (server !== undefined || tool !== undefined) {
+      return server && tool ? { server, tool } : null;
+    }
+    return undefined;
+  };
+
+  for (const cand of [rawToolCall, normalizedToolCall]) {
+    const metaHit = extractMeta(cand);
+    if (metaHit !== undefined) return metaHit;
+  }
+
+  const labels: string[] = [];
+  for (const cand of [rawToolCall, normalizedToolCall]) {
+    if (!isObj(cand)) continue;
+    for (const k of ['name', 'toolName', 'title'] as const) {
+      if (typeof cand[k] === 'string' && cand[k].trim() !== '') labels.push(cand[k]);
+    }
+  }
+  for (const raw of labels) {
+    const parsed = parseMcpToolLabel(raw);
+    if (parsed) return parsed;
+  }
+  return null;
+}
+
+function firstStr(...vals: unknown[]): string | undefined {
+  for (const v of vals) {
+    if (typeof v === 'string' && v.trim() !== '') return v.trim();
+  }
+  return undefined;
+}
+
+function parseMcpToolLabel(raw: string): { server: string; tool: string } | null {
+  // Strip at most one optional leading "MCP:" / "Call " label; reject any
+  // remaining whitespace so shell commands like "echo veldr-collab/reply"
+  // never parse as an MCP tool call.
+  const s = raw
+    .trim()
+    .replace(/^(?:mcp\s*:\s*|call\s+)/i, '')
+    .trim();
+  if (!s || /\s/.test(s)) return null;
+  // mcp__<server>__<tool>
+  let m = /^mcp__([A-Za-z0-9._-]+)__([A-Za-z0-9._-]+)$/.exec(s);
+  if (m) return { server: m[1]!, tool: m[2]! };
+  // <server>/<tool> or <server>:<tool>
+  m = /^([A-Za-z0-9._-]+)[/:]([A-Za-z0-9._-]+)$/.exec(s);
+  if (m) return { server: m[1]!, tool: m[2]! };
+  // mcp_<server>_<tool> (server segment contains no underscores; tool may)
+  m = /^mcp_([A-Za-z0-9.-]+)_([A-Za-z0-9_]+)$/.exec(s);
+  if (m) return { server: m[1]!, tool: m[2]! };
+  // <server>.<tool>
+  m = /^([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)$/.exec(s);
+  if (m) return { server: m[1]!, tool: m[2]! };
+  return null;
 }
 
 /** The agent's options of a permission that the user is offered: not those
@@ -279,6 +371,20 @@ export class AcpSession implements Session {
    * Grok that advertise no mode option); "" when the agent has native modes. */
   private clientModeId = '';
   private clientMode: string = chat.Mode.Default;
+  /** For ACP agents with native modes lacking any Mode.Full value (e.g. agy's
+   * default | accept-edits | auto | plan), the host synthesizes Mode.Full
+   * over the highest native autonomous mode (typically 'auto') and enforces
+   * hostBypassPermissions via AllowOnce in session/request_permission. */
+  private synthesizedFullModeId = '';
+  private synthesizedFullNativeMode = '';
+  private nativeModeValue = '';
+  private hostBypassPermissions = false;
+  /** Exact server id of the host-injected built-in collaboration MCP server
+   * when this session collaborates; "" otherwise. */
+  private builtinCollabMcpName = '';
+  /** One-time first-turn managed-config preamble injected on the wire only. */
+  private firstTurnPreamble = '';
+  private onPreambleInjected?: () => void;
   private commands: SlashCommand[] = [];
   /** Context windows by model id. */
   private sizes = new Map<string, number>();
@@ -384,6 +490,30 @@ export class AcpSession implements Session {
       }
     }
     markFull(cfg);
+    // Synthesize Mode.Full for agents that expose native modes without any
+    // native full-access value (e.g. Antigravity's default | accept-edits |
+    // auto | plan). Gated by chat.allowFullAccess via ConfigValue.full.
+    const modeOpt = optionOf(cfg, chat.Category.Mode);
+    if (this.clientModeId === '' && modeOpt && modeOpt.options.length > 0 && !hasNativeFullMode(modeOpt)) {
+      const rawCurrent = modeOpt.currentValue;
+      this.nativeModeValue = rawCurrent;
+      this.synthesizedFullModeId = modeOpt.id;
+      this.synthesizedFullNativeMode = highestAutonomousNativeMode(modeOpt);
+      modeOpt.options.push({ value: chat.Mode.Full, name: 'Full access', full: true });
+      if (this.hostBypassPermissions) {
+        if (rawCurrent === this.synthesizedFullNativeMode) {
+          modeOpt.currentValue = chat.Mode.Full;
+        } else {
+          // Agent explicitly switched away from the underlying autonomous mode.
+          this.hostBypassPermissions = false;
+        }
+      }
+    } else {
+      if (modeOpt && this.clientModeId === '') this.nativeModeValue = modeOpt.currentValue;
+      this.synthesizedFullModeId = '';
+      this.synthesizedFullNativeMode = '';
+      this.hostBypassPermissions = false;
+    }
     this.config = cfg;
     this.stateConfig();
   }
@@ -488,17 +618,26 @@ export class AcpSession implements Session {
       else delete c.agentVersion;
       c.capabilities = { ...caps };
     });
-    if (p.options.mode === chat.Mode.AcceptEdits || p.options.mode === chat.Mode.Full) {
+    if (p.options.mode === chat.Mode.AcceptEdits || (p.options.mode === chat.Mode.Full && p.settings.allowFull)) {
       this.clientMode = p.options.mode;
     }
+    const injectedBuiltIn =
+      p.builtinCollabMcpName !== undefined
+        ? p.builtinCollabMcpName
+        : p.mcpServers?.some((s) => s.name === COLLAB_MCP_SERVER_NAME)
+          ? COLLAB_MCP_SERVER_NAME
+          : '';
+    this.builtinCollabMcpName = injectedBuiltIn !== '' && p.mcpServers?.some((s) => s.name === injectedBuiltIn) ? injectedBuiltIn : '';
+    this.firstTurnPreamble = p.firstTurnPreamble?.trim() ?? '';
+    this.onPreambleInjected = p.onPreambleInjected;
     this.takeConfig(r.configOptions, r.modes);
-    await this.applyOptions(p.options, signal);
+    await this.applyOptions(p.options, p.settings, signal);
   }
 
   /** Sets what the chat starts with: the model, the effort and the mode,
    * each when the agent has it and it is not already set. A value the agent
    * does not offer is left (the host checks what it was asked). */
-  private async applyOptions(o: chat.Options, signal: AbortSignal): Promise<void> {
+  private async applyOptions(o: chat.Options, settings: chat.ClampedHostSettings, signal: AbortSignal): Promise<void> {
     // The model: the first of the chat's (Options.model, then Options.models) the agent offers.
     const modelOpt = optionOf(this.config, chat.Category.Model);
     const models = chat.startModels(o);
@@ -519,12 +658,70 @@ export class AcpSession implements Session {
         this.logf(`no ${category} ${JSON.stringify(want)} to start with`);
         continue;
       }
+      if (category === chat.Category.Mode) {
+        const chosen = opt.options.find((v) => v.value === value);
+        if ((value === chat.Mode.Full || chosen?.full) && !settings.allowFull) {
+          this.logf(`full access is off; skipping start mode ${JSON.stringify(value)}`);
+          continue;
+        }
+      }
       if (value === opt.currentValue) continue;
       try {
         await this.set(signal, this.sid, opt.id, value, opt.id === this.legacy);
       } catch (e) {
         this.logf(`setting ${opt.id} to ${JSON.stringify(value)}: ${(e as Error).message}`);
       }
+    }
+    // Dynamically apply core harness context_window / auto_compact if the ACP
+    // agent exposes matching configOptions; update appliedReport when applied
+    // so live chats reflect actual runtime support rather than staying stale.
+    let appliedCtx: string | undefined;
+    if (settings.contextWindowTokens && settings.contextWindowTokens > 0) {
+      const ctxOpt = this.config.find((c) => c.category === 'context_window' || c.id === 'context_window' || c.id === 'contextWindow');
+      if (ctxOpt) {
+        const picked = pickClosestTokenOption(ctxOpt, settings.contextWindowTokens);
+        if (picked) {
+          if (picked === ctxOpt.currentValue) {
+            appliedCtx = picked;
+          } else {
+            try {
+              await this.set(signal, this.sid, ctxOpt.id, picked, false);
+              appliedCtx = picked;
+            } catch (e) {
+              this.logf(`setting ${ctxOpt.id} to ${JSON.stringify(picked)}: ${(e as Error).message}`);
+            }
+          }
+        }
+      }
+    }
+    let appliedCmp: string | undefined;
+    if (settings.autoCompactRatio && settings.autoCompactRatio > 0) {
+      const cmpOpt = this.config.find((c) => c.category === 'auto_compact' || c.id === 'auto_compact' || c.id === 'autoCompactRatio');
+      if (cmpOpt) {
+        const picked = pickClosestRatioOption(cmpOpt, settings.autoCompactRatio);
+        if (picked) {
+          if (picked === cmpOpt.currentValue) {
+            appliedCmp = picked;
+          } else {
+            try {
+              await this.set(signal, this.sid, cmpOpt.id, picked, false);
+              appliedCmp = picked;
+            } catch (e) {
+              this.logf(`setting ${cmpOpt.id} to ${JSON.stringify(picked)}: ${(e as Error).message}`);
+            }
+          }
+        }
+      }
+    }
+    if (appliedCtx !== undefined || appliedCmp !== undefined) {
+      this.sink.update((c) => {
+        if (appliedCtx !== undefined) {
+          c.appliedReport = patchAppliedReport(c.appliedReport, 'context_window', 'native', `acp:${appliedCtx}`);
+        }
+        if (appliedCmp !== undefined) {
+          c.appliedReport = patchAppliedReport(c.appliedReport, 'auto_compact', 'native', `acp:${appliedCmp}`);
+        }
+      });
     }
   }
 
@@ -583,8 +780,24 @@ export class AcpSession implements Session {
         if (present(u.configOptions)) this.takeConfig(u.configOptions, undefined);
         return;
       case UPDATE_MODE: {
-        const o = this.legacy !== '' ? optionByID(this.config, this.legacy) : undefined;
+        const o =
+          this.legacy !== ''
+            ? optionByID(this.config, this.legacy)
+            : this.synthesizedFullModeId !== ''
+              ? optionByID(this.config, this.synthesizedFullModeId)
+              : undefined;
         if (o && typeof u.currentModeId === 'string' && hasValue(o, u.currentModeId)) {
+          this.nativeModeValue = u.currentModeId;
+          if (this.synthesizedFullModeId === o.id && this.hostBypassPermissions) {
+            if (u.currentModeId === this.synthesizedFullNativeMode) {
+              if (o.currentValue !== chat.Mode.Full) {
+                o.currentValue = chat.Mode.Full;
+                this.stateConfig();
+              }
+              return;
+            }
+            this.hostBypassPermissions = false;
+          }
           o.currentValue = u.currentModeId;
           this.stateConfig();
         }
@@ -651,10 +864,20 @@ export class AcpSession implements Session {
       const options = permissionOptions(req.options);
       if (options.length === 0) return permissionCancelled();
       const permKind = permissionKind(kind);
-      if (
-        this.clientModeId !== '' &&
-        (this.clientMode === chat.Mode.Full || (this.clientMode === chat.Mode.AcceptEdits && permKind === chat.PermissionKind.File))
-      ) {
+      const shouldAutoApprove =
+        (this.clientModeId !== '' &&
+          (this.clientMode === chat.Mode.Full || (this.clientMode === chat.Mode.AcceptEdits && permKind === chat.PermissionKind.File))) ||
+        this.hostBypassPermissions ||
+        ((this.isCurrentModeAuto() || this.isCurrentModeFull()) &&
+          permKind !== chat.PermissionKind.Command &&
+          permKind !== chat.PermissionKind.File &&
+          isMcpToolCallKind(req.toolCall, kind) &&
+          this.isExactBuiltinCollabMcpCall(req.toolCall, toolCall));
+      if (shouldAutoApprove) {
+        // Only AllowOnce may ever be auto-selected; NEVER AllowAlways (which
+        // would persist permission into the user's agent settings). When the
+        // agent offered no AllowOnce option, fall through to ask the user (with
+        // allow_always stripped) or cancel if no user answers.
         const allow = options.find((o) => o.kind === chat.OptionKind.AllowOnce);
         if (allow) return permissionSelected(allow.optionId);
       }
@@ -675,6 +898,29 @@ export class AcpSession implements Session {
     }
   }
 
+  /** Whether the session is currently in Mode.Auto. */
+  private isCurrentModeAuto(): boolean {
+    const o = optionOf(this.config, chat.Category.Mode);
+    return !!o && MODE_CANDIDATES[chat.Mode.Auto]!.includes(o.currentValue);
+  }
+
+  /** Whether the session is currently in Mode.Full (native or synthesized). */
+  private isCurrentModeFull(): boolean {
+    if (this.hostBypassPermissions) return true;
+    const o = optionOf(this.config, chat.Category.Mode);
+    return !!o && (o.currentValue === chat.Mode.Full || MODE_CANDIDATES[chat.Mode.Full]!.includes(o.currentValue));
+  }
+
+  /** True ONLY when this session has the built-in collaboration MCP server
+   * injected AND the tool call exact-matches (server === builtinCollabMcpName)
+   * AND tool is in the fixed COLLAB_TOOL_NAMES set. Fails closed otherwise. */
+  private isExactBuiltinCollabMcpCall(rawToolCall: unknown, normalizedToolCall: unknown): boolean {
+    if (!this.builtinCollabMcpName) return false;
+    const parsed = parseMcpToolCall(rawToolCall, normalizedToolCall);
+    if (!parsed) return false;
+    return parsed.server === this.builtinCollabMcpName && COLLAB_TOOL_NAMES.has(parsed.tool);
+  }
+
   /** Why the session takes no command; null when it does. */
   private usable(): ChatProtoError | null {
     if (this.ended || this.closing) return perr(Code.Ended, 'the agent is gone');
@@ -691,7 +937,15 @@ export class AcpSession implements Session {
     this.checkContent(p.content);
     const e = this.usable();
     if (e) throw e;
-    const wireContent = p.handoffContext ? [{ type: 'text', text: p.handoffContext }, ...p.content] : [...p.content];
+    const isDirectCompact = this.hasCompactCommand() && isCompactPrompt(p.content);
+    const prefixBlocks: unknown[] = [];
+    if (this.firstTurnPreamble && !isDirectCompact) {
+      prefixBlocks.push({ type: 'text', text: this.firstTurnPreamble });
+      this.firstTurnPreamble = '';
+      this.onPreambleInjected?.();
+    }
+    if (p.handoffContext) prefixBlocks.push({ type: 'text', text: p.handoffContext });
+    const wireContent = prefixBlocks.length > 0 ? [...prefixBlocks, ...p.content] : [...p.content];
     if (this.turn || this.queue.length > 0) {
       if (p.delivery === chat.Delivery.Steer) {
         throw perr(Code.Unsupported, 'the agent does not support mid-turn steering');
@@ -701,7 +955,7 @@ export class AcpSession implements Session {
         message: p.message,
         clientId: p.clientId,
         content: [...p.content],
-        ...(p.handoffContext ? { wireContent } : {}),
+        ...(prefixBlocks.length > 0 ? { wireContent } : {}),
       };
       if (p.delivery === chat.Delivery.Interrupt) {
         this.queue.unshift(q);
@@ -722,7 +976,6 @@ export class AcpSession implements Session {
           ...(p.clientId ? { clientId: p.clientId } : {}),
           ...(p.uuid ? { item: p.uuid } : {}),
         };
-    const isDirectCompact = this.hasCompactCommand() && isCompactPrompt(p.content);
     if (isDirectCompact) {
       this.invalidateUsageForCompact();
       this.emit({ t: EventType.Notice, method: noticeMethod(Notice.Compacting) });
@@ -952,15 +1205,57 @@ export class AcpSession implements Session {
       }
       return;
     }
+    if (this.synthesizedFullModeId !== '' && id === this.synthesizedFullModeId) {
+      if (value === chat.Mode.Full) {
+        const nativeMode = this.synthesizedFullNativeMode;
+        const needWireSwitch = nativeMode !== '' && this.nativeModeValue !== nativeMode;
+        this.hostBypassPermissions = true;
+        if (needWireSwitch) {
+          try {
+            await this.setNative(signal, session, id, nativeMode, legacy);
+          } catch (err) {
+            this.hostBypassPermissions = false;
+            throw err;
+          }
+        }
+        const cur = optionByID(this.config, id);
+        if (cur && !this.ended) {
+          cur.currentValue = chat.Mode.Full;
+          this.stateConfig();
+        }
+        return;
+      }
+      const wasBypass = this.hostBypassPermissions;
+      this.hostBypassPermissions = false;
+      if (value === this.nativeModeValue) {
+        const cur = optionByID(this.config, id);
+        if (cur && !this.ended && wasBypass) {
+          cur.currentValue = value;
+          this.stateConfig();
+        }
+        return;
+      }
+      await this.setNative(signal, session, id, value, legacy);
+      return;
+    }
+    await this.setNative(signal, session, id, value, legacy);
+  }
+
+  /** Sends a native configuration option / session mode update to the agent. */
+  private async setNative(signal: AbortSignal, session: string, id: string, value: string, legacy: boolean): Promise<void> {
     if (legacy) {
       try {
         await this.conn.call('session/set_mode', { sessionId: session, modeId: value }, { ms: this.t.call, signal });
       } catch (err) {
         throw new ChatProtoError(callError(err));
       }
+      this.nativeModeValue = value;
       const o = optionByID(this.config, id);
       if (o && !this.ended) {
-        o.currentValue = value;
+        o.currentValue =
+          this.synthesizedFullModeId === id && this.hostBypassPermissions && value === this.synthesizedFullNativeMode
+            ? chat.Mode.Full
+            : value;
         this.stateConfig();
       }
       return;
@@ -979,7 +1274,11 @@ export class AcpSession implements Session {
     }
     const o = optionByID(this.config, id);
     if (o) {
-      o.currentValue = value;
+      if (o.category === chat.Category.Mode) this.nativeModeValue = value;
+      o.currentValue =
+        this.synthesizedFullModeId === id && this.hostBypassPermissions && value === this.synthesizedFullNativeMode
+          ? chat.Mode.Full
+          : value;
       this.stateConfig();
     }
   }
@@ -1082,6 +1381,38 @@ function isCompactPrompt(content: readonly unknown[]): boolean {
   if (content.length !== 1) return false;
   const b = content[0];
   return isObj(b) && b.type === 'text' && typeof b.text === 'string' && /^\/compact(?:\s+[\s\S]+)?$/.test(b.text.trim());
+}
+
+/** Picks the largest numeric token option <= target (clamping downward to
+ * avoid requesting a window larger than the agent supports). */
+function pickClosestTokenOption(opt: ConfigOption, target: number): string {
+  let bestVal = '';
+  let bestNum = -1;
+  for (const o of opt.options) {
+    const n = Number(o.value);
+    if (Number.isFinite(n) && n > 0 && n <= target && n > bestNum) {
+      bestNum = n;
+      bestVal = o.value;
+    }
+  }
+  return bestVal;
+}
+
+/** Picks the closest numeric ratio/percentage option matching target ratio. */
+function pickClosestRatioOption(opt: ConfigOption, targetRatio: number): string {
+  let bestVal = '';
+  let bestDist = Infinity;
+  for (const o of opt.options) {
+    const raw = Number(o.value);
+    if (!Number.isFinite(raw) || raw <= 0) continue;
+    const norm = raw > 1 ? raw / 100 : raw;
+    const d = Math.abs(norm - targetRatio);
+    if (d < bestDist) {
+      bestDist = d;
+      bestVal = o.value;
+    }
+  }
+  return bestVal;
 }
 
 /** A queued event of a message: with its content while it waits and when

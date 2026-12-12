@@ -279,8 +279,45 @@ export interface StartParams extends RunParams {
   settings: chat.ClampedHostSettings;
   /** MCP servers the session gets besides those of the agent's own
    * configuration (the collaboration server of a chat that collaborates,
-   * Request.collab), without writing that configuration; none when absent. */
+   * Request.collab, plus compiled managed mcp/*.json servers), without
+   * writing that configuration; none when absent. */
   mcpServers?: readonly McpServer[];
+  /** Non-stdio (HTTP/SSE) managed MCP servers compiled by AgentHarnessCompiler
+   * for adapters that support remote MCP transports (Claude SDK, Codex). */
+  httpMcpServers?: readonly {
+    readonly name: string;
+    readonly transport: 'http' | 'sse';
+    readonly url: string;
+    readonly headers?: Readonly<Record<string, string>>;
+  }[];
+  /** Exact server id of the host-injected built-in collaboration MCP server
+   * (COLLAB_MCP_SERVER_NAME) when this chat collaborates; empty/omitted
+   * otherwise. Used for exact-match Auto-mode permission approval. */
+  builtinCollabMcpName?: string;
+  /** Optional first-turn managed-config preamble for ACP agents without a
+   * native systemPrompt RPC; prepended on the wire once and never stored in
+   * EventType.User. */
+  firstTurnPreamble?: string;
+  /** Called once when firstTurnPreamble is actually attached to a prompt turn,
+   * so the host persists preambleInjected and avoids double-injection after
+   * sleep/wake. */
+  onPreambleInjected?: () => void;
+  /** Compiled Claude-specific harness fields from AgentHarnessCompiler
+   * (zero $HOME writes). */
+  claudeHarness?: {
+    readonly effectiveModel?: string;
+    readonly appendSystemPrompt?: string;
+    readonly pluginOrAddDirs?: readonly string[];
+    readonly env?: Readonly<Record<string, string>>;
+  };
+  /** Compiled Codex-specific harness fields from AgentHarnessCompiler
+   * (in-memory thread/start & thread/resume config, zero ~/.codex writes). */
+  codexHarness?: {
+    readonly threadConfig: Record<string, unknown>;
+    readonly developerInstructions?: string;
+    readonly contextWindowTokens?: number;
+    readonly autoCompactRatio?: number;
+  };
   /** A side chat (/btw): a short question beside its chat, whose agent
    * starts none of the MCP servers of its own configuration again (an
    * adapter that can say so per session, by request), only mcpServers. */

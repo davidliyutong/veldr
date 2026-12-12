@@ -545,7 +545,7 @@ describe('chatproto', () => {
     expect(State.Deleted).toBe('deleted');
     expect(Object.values(Status).join(' ')).toBe('working blocked done idle');
     expect(Object.values(PermissionKind).join(' ')).toBe('tool command file plan mcp other');
-    expect(MODES.join(' ')).toBe('default acceptEdits plan full');
+    expect(MODES.join(' ')).toBe('default acceptEdits plan auto full');
     expect(Object.values(Op).join(' ')).toBe(
       'agents chats new attach close delete archive unarchive sessions watch seen configure shutdown trust untrust trusted host_status models fork switch export events collab',
     );

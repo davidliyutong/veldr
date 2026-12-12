@@ -58,12 +58,21 @@ export interface ChatsState {
   agents: Record<string, { list: AgentStatus[]; at: number }>;
   /** What the attached chats state, by liveKey. */
   live: Record<string, LiveChat>;
-  /** Each machine's chat host as its states last said: its version and
-   * whether it is another build than the hub's (outdated). */
-  hosts?: Record<string, { version: string; outdated: boolean }>;
+  /** Each machine's chat host as its states last said: its version, whether
+   * it is another build than the hub's (outdated), and the modes it advertised. */
+  hosts?: Record<string, { version: string; outdated: boolean; modes?: string[] }>;
 }
 
 const empty = (): ChatsState => ({ states: {}, full: {}, deleted: {}, agents: {}, live: {}, hosts: {} });
+
+/** Whether a machine's known chat host supports Mode.Auto. Returns true when
+ * no running host has reported yet (new hosts started from this build support it),
+ * and false when a running host reported a version without 'auto' in hostModes. */
+export function hostSupportsAuto(s: ChatsState, m: string): boolean {
+  const h = s.hosts?.[m];
+  if (!h || !h.version) return true;
+  return Array.isArray(h.modes) && h.modes.includes('auto');
+}
 
 /** Whether a chat of machine m starts, works or waits: its host refuses
  * to end then. */
@@ -74,8 +83,19 @@ export function hostBusy(s: ChatsState, m: string): boolean {
 /** Notes machine m's chat host as a states message tells it. */
 function takeHost(m: string, st: States) {
   const cur = useChats.getState().hosts?.[m];
-  if (cur?.version === st.hostVersion && cur.outdated === st.outdated) return;
-  useChats.setState((s) => ({ hosts: { ...s.hosts, [m]: { version: st.hostVersion, outdated: st.outdated } } }));
+  const sameModes =
+    cur?.modes === st.hostModes ||
+    (Array.isArray(cur?.modes) &&
+      Array.isArray(st.hostModes) &&
+      cur.modes.length === st.hostModes.length &&
+      cur.modes.every((v, i) => v === st.hostModes![i]));
+  if (cur?.version === st.hostVersion && cur.outdated === st.outdated && sameModes) return;
+  useChats.setState((s) => ({
+    hosts: {
+      ...s.hosts,
+      [m]: { version: st.hostVersion, outdated: st.outdated, ...(st.hostModes ? { modes: st.hostModes } : {}) },
+    },
+  }));
 }
 
 export const useChats = create<ChatsState>(empty);

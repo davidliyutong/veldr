@@ -4,7 +4,7 @@
 import * as chat from '#shared/proto/chatproto/index.ts';
 import type { McpServer } from '../adapter.ts';
 import { isObj } from './mapping.ts';
-import { Mode, MODES, type Capabilities, type ConfigOption, type ModelOption, type SlashCommand } from '#shared/proto/chatproto/index.ts';
+import { Mode, type Capabilities, type ConfigOption, type ModelOption, type SlashCommand } from '#shared/proto/chatproto/index.ts';
 import type {
   AskForApproval,
   ClientRequests,
@@ -25,6 +25,9 @@ export const Opt = {
   Mode: chat.Category.Mode,
 } as const;
 
+/** The permission modes Codex supports. */
+export const CODEX_MODES = [Mode.Default, Mode.AcceptEdits, Mode.Plan, Mode.Full] as const;
+
 /** The names of the permission modes in the mode option. */
 const MODE_NAMES: Record<string, string> = {
   [Mode.Default]: 'Ask',
@@ -40,7 +43,7 @@ export interface Settings {
   mode: string;
 }
 
-export const isMode = (m: string): boolean => (MODES as readonly string[]).includes(m);
+export const isMode = (m: string): boolean => (CODEX_MODES as readonly string[]).includes(m);
 
 /** How a permission mode runs a turn: Codex's approval policy and sandbox
  * policy, and whether it plans (collaboration mode plan). Threads start
@@ -143,6 +146,7 @@ export function threadParams(
   model: string,
   mcp?: readonly McpServer[],
   off?: readonly string[],
+  extraConfig?: Record<string, unknown>,
 ): ThreadStartParams;
 export function threadParams(
   resume: string,
@@ -150,6 +154,7 @@ export function threadParams(
   model: string,
   mcp?: readonly McpServer[],
   off?: readonly string[],
+  extraConfig?: Record<string, unknown>,
 ): ThreadResumeParams;
 export function threadParams(
   resume: string,
@@ -157,6 +162,7 @@ export function threadParams(
   model: string,
   mcp: readonly McpServer[] = [],
   off: readonly string[] = [],
+  extraConfig?: Record<string, unknown>,
 ): ThreadStartParams | ThreadResumeParams {
   const p: ThreadStartParams & Partial<ThreadResumeParams> = {
     cwd,
@@ -165,7 +171,8 @@ export function threadParams(
     sandbox: 'read-only',
   };
   if (model !== '') p.model = model;
-  const config = { ...mcpOffConfig(off), ...mcpConfig(mcp) };
+  // Built-in & compiled MCP servers take precedence over extraConfig keys if any collide.
+  const config = { ...(extraConfig ?? {}), ...mcpOffConfig(off), ...mcpConfig(mcp) };
   if (Object.keys(config).length > 0) p.config = config;
   if (resume !== '') return { ...p, threadId: resume, excludeTurns: true } satisfies ThreadResumeParams;
   return p;
@@ -289,7 +296,7 @@ export class Models {
       type: chat.CONFIG_SELECT,
       currentValue: st.mode,
       // Full access: the host refuses it unless its settings allow it.
-      options: MODES.map((m) => ({ value: m, name: MODE_NAMES[m]!, ...(m === Mode.Full ? { full: true } : {}) })),
+      options: CODEX_MODES.map((m) => ({ value: m, name: MODE_NAMES[m]!, ...(m === Mode.Full ? { full: true } : {}) })),
     });
     return out;
   }

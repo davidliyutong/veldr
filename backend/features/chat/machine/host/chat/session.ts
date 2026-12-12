@@ -1,12 +1,15 @@
 // Agent process launch, wake/resume orchestration, crash recovery, and
 // adapter event dispatch for a Chat.
 import { randomUUID } from 'node:crypto';
+import { posix } from 'node:path';
+import { MANAGED_CONFIG_DIR } from '#features/collab/protocol.ts';
 import type { ChatSpec } from '#shared/agents/kinds.ts';
 import type { Logger } from '#shared/lib/log.ts';
 import { Notice, noticeMethod } from '#shared/proto/agentproto/index.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
 import type { Adapter, ClientInfo, McpServer, Session, Sink, StartParams } from '../../adapter.ts';
 import type { AgentProcesses } from '../../agentproc.ts';
+import { compileHarnessPlan, coreHarnessConfigFromSettings } from '../../harness/index.ts';
 import { resolveAdapterCommand } from '../../runtime.ts';
 import { agentEnv, type Env } from '../env.ts';
 import { capStderr } from '../events.ts';
@@ -31,6 +34,7 @@ export interface SessionRuntimeHost {
   readonly historyMgr: ChatHistory;
   readonly updates: ChatUpdates;
   readonly startTimeout: number;
+  readonly baseDir: string;
   readonly hostStopping: boolean;
   readonly procs: AgentProcesses;
   readonly client: ClientInfo;
@@ -38,6 +42,10 @@ export interface SessionRuntimeHost {
   held: boolean;
   untrustedGen: number;
   extraEnv?: Record<string, string>;
+  /** Hub-authoritative managed config state supplied by the request or
+   * command triggering this start/wake (never persisted; undefined -> fail
+   * closed). */
+  pendingManaged?: chat.ManagedConfigState;
   settings(): chat.ClampedHostSettings;
   spec(kind: string): { spec: ChatSpec; adapter: Adapter } | chat.ChatError;
   /** The collaboration MCP server of this chat's agent session, given
@@ -122,6 +130,8 @@ export async function launchAgent(h: SessionRuntimeHost, st: Start, resume: stri
     if (!sess) {
       h.lifecycle.failStart(st.gen, chat.State.Failed);
       h.extraEnv = undefined;
+      delete h.row.chat.managedVersion;
+      delete h.row.chat.appliedReport;
       e ??= perr(chat.Code.StartFailed, 'the adapter made no session');
       st.err = e;
       h.logf(`did not start: ${chat.errorText(e)}`);
@@ -139,6 +149,14 @@ export async function launchAgent(h: SessionRuntimeHost, st: Start, resume: stri
     delete h.row.chat.handedOff;
     delete h.row.chat.closed;
     delete h.row.chat.error;
+    if ('managedVersion' in r && r.managedVersion) h.row.chat.managedVersion = r.managedVersion;
+    else delete h.row.chat.managedVersion;
+    // appliedReport was seeded from plan.appliedReport before adapter.start()
+    // so dynamic runtime refinements via sink.update() (e.g. Codex default
+    // model resolution or ACP context_window configOptions) are preserved.
+    if (!h.row.chat.appliedReport && 'appliedReport' in r && r.appliedReport) {
+      h.row.chat.appliedReport = [...r.appliedReport];
+    }
     // Complete native handoff injection BEFORE exposing sess and clearing
     // starting so an early prompt waits for st.done instead of duplicating inject_items.
     if (resume === '' && typeof sess.injectHistory === 'function') {
@@ -161,8 +179,12 @@ export async function launchAgent(h: SessionRuntimeHost, st: Start, resume: stri
   }
 }
 
-async function startAdapterSession(h: SessionRuntimeHost, st: Start, resume: string): Promise<{ sess: Session } | { err: chat.ChatError }> {
-  const { kind, cwd, id, config } = h.row.chat;
+async function startAdapterSession(
+  h: SessionRuntimeHost,
+  st: Start,
+  resume: string,
+): Promise<{ sess: Session; managedVersion?: string; appliedReport: readonly chat.HarnessAppliedItem[] } | { err: chat.ChatError }> {
+  const { kind, cwd, id, config, workspaceId } = h.row.chat;
   const opts: chat.Options = { ...h.row.options };
   const found = h.spec(kind);
   if ('code' in found) return { err: found };
@@ -181,29 +203,86 @@ async function startAdapterSession(h: SessionRuntimeHost, st: Start, resume: str
     opts.mode = chat.Mode.Default;
   }
   // A collaborating chat's agent gets its collaboration server at each
-  // start (Request.collab).
+  // start (Request.collab). Built-in servers always take precedence over
+  // managed mcp/*.json in AgentHarnessCompiler.
   const collab = h.row.collab ? h.collabMcp() : undefined;
+  const managedBundleRoot = h.baseDir ? posix.join(h.baseDir, MANAGED_CONFIG_DIR) : null;
+  const plan = compileHarnessPlan({
+    kind,
+    surface: 'chat',
+    cwd,
+    sessionId: id,
+    workspaceId,
+    mode: opts.mode as chat.Mode | undefined,
+    model: opts.model,
+    coreConfig: coreHarnessConfigFromSettings(settings),
+    managed: h.pendingManaged ?? null,
+    managedBundleRoot,
+    builtinMcpServers: collab ? [collab] : [],
+  });
+  const firstTurnPreamble = !h.row.preambleInjected && plan.acp?.firstTurnPreamble ? plan.acp.firstTurnPreamble : undefined;
+  const newSessionMeta =
+    found.spec.newSessionMeta || plan.acp?.sessionMeta
+      ? { ...(found.spec.newSessionMeta ?? {}), ...(plan.acp?.sessionMeta ?? {}) }
+      : undefined;
+  const finalEnv = plan.acp?.env ? { ...env, ...plan.acp.env } : env;
   const p: StartParams = {
     kind,
     argv: resolved.argv,
-    env,
+    env: finalEnv,
     cwd,
     resume,
     sessionId: resume === '' ? randomUUID() : '',
-    ...(found.spec.newSessionMeta ? { newSessionMeta: found.spec.newSessionMeta } : {}),
+    ...(newSessionMeta ? { newSessionMeta } : {}),
     options: opts,
     trusted: await h.trusted(cwd),
     client: h.client,
     settings,
-    ...(collab ? { mcpServers: [collab] } : {}),
+    ...(plan.mcpServers.length > 0 ? { mcpServers: plan.mcpServers } : {}),
+    ...(plan.httpMcpServers.length > 0
+      ? {
+          httpMcpServers: plan.httpMcpServers
+            .filter(
+              (m): m is typeof m & { transport: 'http' | 'sse'; url: string } =>
+                (m.transport === 'http' || m.transport === 'sse') && !!m.url,
+            )
+            .map((m) => ({
+              name: m.name,
+              transport: m.transport,
+              url: m.url,
+              ...(m.headers ? { headers: m.headers } : {}),
+            })),
+        }
+      : {}),
+    builtinCollabMcpName: collab ? collab.name : '',
+    ...(firstTurnPreamble
+      ? {
+          firstTurnPreamble,
+          onPreambleInjected: () => {
+            h.row.preambleInjected = true;
+            h.save();
+          },
+        }
+      : {}),
+    ...(plan.claude ? { claudeHarness: plan.claude } : {}),
+    ...(plan.codex ? { codexHarness: { threadConfig: plan.codex.threadConfig } } : {}),
     ...(h.row.chat.sideOf ? { side: true } : {}),
     procs: h.procs,
     logger: (l) => h.logger(`chat ${id}: ${l}`),
   };
+  // Seed appliedReport before adapter.start() so adapters can refine dynamic
+  // items (e.g. Codex resolved model limits, ACP configOptions) via sink.update().
+  if (h.lifecycle.gen === st.gen && !h.lifecycle.deleted) {
+    h.row.chat.appliedReport = [...plan.appliedReport];
+  }
   try {
     const sess = await found.adapter.start(p, h.sink(st.gen), signal);
     if (!sess) return { err: perr(chat.Code.StartFailed, 'the adapter made no session') };
-    return { sess };
+    return {
+      sess,
+      ...(plan.managedVersion ? { managedVersion: plan.managedVersion } : {}),
+      appliedReport: plan.appliedReport,
+    };
   } catch (e) {
     if (signal.aborted && !st.abort.signal.aborted) return { err: perr(chat.Code.StartFailed, 'the agent did not start in time') };
     return { err: errorOf(e, signal) };

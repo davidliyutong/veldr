@@ -32,7 +32,7 @@ describe('the chat host', () => {
   test('hello, then one request; bad requests are refused', async () => {
     const h = await host();
     const c = await Client.dial(h.sock);
-    expect(c.hello).toEqual({ host: { proto: chat.PROTO, version: VERSION, pid: process.pid } });
+    expect(c.hello).toEqual({ host: { proto: chat.PROTO, version: VERSION, pid: process.pid, modes: [...chat.MODES] } });
     await c.send('{"op": 3}\n');
     expect(await c.next()).toEqual({ error: { code: 'bad_request', message: 'the request is not a JSON object of the protocol' } });
     expect(await c.closed()).toBe(true);

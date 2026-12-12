@@ -729,6 +729,7 @@ export const en = {
   'vocab.chat.mode.full': 'Full access',
   'vocab.chat.mode.full.desc': 'Asks for nothing.',
   'vocab.chat.mode.auto': 'Auto mode',
+  'vocab.chat.mode.auto.desc': 'Automatically approves safe operations and built-in collaboration tools; still asks before risky actions.',
   'settings.alsoModifiedIn': 'Also set for:',
   'settings.empty': 'empty',
   'settings.range': '{min}–{max}',

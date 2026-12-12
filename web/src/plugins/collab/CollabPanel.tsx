@@ -83,6 +83,7 @@ import { useTerms } from '../../state/terms';
 import type { MachineState } from '../../lib/machine';
 import type { Layout } from '../../term/layout';
 import { AgentIcon } from '../../components/AgentIcon';
+import { agentKind } from '../../conversation/kinds';
 import { useFollowFile } from '../../components/PluginPane';
 import { selectScope } from '../../selectionScope';
 import { FileOpenerService, serviceRegistry, useService } from '../platform';
@@ -2537,6 +2538,7 @@ function ManagedConfigTab({ viewOnly }: { viewOnly: boolean }) {
   const releases = useCollab((s) => s.configReleases);
   const activations = useCollab((s) => s.nodeActivations);
   const repository = useCollab((s) => s.configRepository);
+  const harnessReports = useCollab((s) => s.harnessReports);
   const pendingConfirmation = useCollab((s) => s.pendingConfirmation);
   const machines = useStore((s) => s.machines);
   const order = useStore((s) => s.order);
@@ -2676,6 +2678,8 @@ function ManagedConfigTab({ viewOnly }: { viewOnly: boolean }) {
       : []),
   ];
 
+  const harnessEntries = Object.entries(harnessReports);
+
   return (
     <TabSection hint={t('collab.config.hint')} error={err}>
       {repository && (
@@ -2793,6 +2797,39 @@ function ManagedConfigTab({ viewOnly }: { viewOnly: boolean }) {
               );
             }}
           />
+        </>
+      )}
+      {harnessEntries.length > 0 && (
+        <>
+          <Heading>{t('collab.config.harnessHeading')}</Heading>
+          <Hint>{t('collab.config.harnessHint')}</Hint>
+          <div className="collab-list collab-harness-list" data-harness-reports="">
+            {harnessEntries.map(([kind, items]) => (
+              <div key={kind} className="collab-item collab-harness-row" data-harness-kind={kind}>
+                <ItemHead>
+                  <AgentIcon kind={kind} className="collab-row-icon" />
+                  <ItemTitle>{agentKind(kind)?.title ?? kind}</ItemTitle>
+                </ItemHead>
+                <div className="ui-flow collab-harness-features">
+                  {items.map((item) => {
+                    const featureKey = `collab.config.harness.feature.${item.feature}` as MessageKey;
+                    const statusKey = `collab.config.harness.status.${item.status}` as MessageKey;
+                    const featureLabel = hasMessage(featureKey) ? t(featureKey) : item.feature;
+                    const statusLabel = hasMessage(statusKey) ? t(statusKey) : item.status;
+                    const badgeStatus = item.status === 'native' ? 'ready' : item.status === 'preamble_injected' ? 'attention' : 'off';
+                    const tip = item.detail ? `${featureLabel}: ${statusLabel} (${item.detail})` : `${featureLabel}: ${statusLabel}`;
+                    return (
+                      <Tooltip key={item.feature} content={tip}>
+                        <span data-harness-feature={item.feature} data-harness-status={item.status}>
+                          <StatusBadge status={badgeStatus}>{`${featureLabel}: ${statusLabel}`}</StatusBadge>
+                        </span>
+                      </Tooltip>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
         </>
       )}
     </TabSection>

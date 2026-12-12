@@ -31,6 +31,7 @@ export interface RewindTarget {
   resetAfterTruncate(mark: Mark, first: number): void;
   save(): void;
   notify(): void;
+  setManaged(m: chat.ManagedConfigState | undefined): void;
   pushControl(line: string): void;
   prompt(cmd: chat.Command): Promise<chat.ChatError | undefined>;
   emit(ev: chat.Event): void;
@@ -150,6 +151,7 @@ export async function executeRewind(t: RewindTarget, cmd: chat.Command): Promise
       await t.endSession(old, true);
       t.row.chat.sessionId = '';
       t.row.fresh = true;
+      t.row.preambleInjected = false;
       await t.clearSeed();
     } else {
       if (!t.lifecycle.sess?.rewind) {
@@ -167,7 +169,10 @@ export async function executeRewind(t: RewindTarget, cmd: chat.Command): Promise
       const r = await t.callValue((signal) => t.lifecycle.sess!.rewind!(params, signal));
       if ('err' in r) return { err: r.err };
       if (r.value?.sessionId && SESSION_ID.test(r.value.sessionId)) t.row.chat.sessionId = r.value.sessionId;
-      if (r.value?.fresh || !hasEarlierTurn) t.row.fresh = true;
+      if (r.value?.fresh || !hasEarlierTurn) {
+        t.row.fresh = true;
+        t.row.preambleInjected = false;
+      }
     }
 
     // Cancel any deferred info timer and ALL pending questions (including async)
@@ -209,11 +214,15 @@ export async function executeRewind(t: RewindTarget, cmd: chat.Command): Promise
         // ignore serialization failure
       }
       if (hasContent && !t.lifecycle.deleted && !t.lifecycle.stopped) {
+        // Restore hub-authoritative managed state cleared by stopAgent() when
+        // rewinding back to turn 1 so the follow-up wake loads the managed bundle.
+        t.setManaged(cmd.managed);
         const pe = await t.prompt({
           op: chat.CommandOp.Prompt,
           id: cmd.id,
           content: cmd.content,
           ...(clientId ? { clientId } : {}),
+          ...(cmd.managed ? { managed: cmd.managed } : {}),
         });
         if (pe && !t.lifecycle.deleted && !t.lifecycle.stopped) {
           t.logf(`rewind follow-up prompt failed: ${chat.errorText(pe)}`);

@@ -352,6 +352,15 @@ export interface ChatBridge {
    * stays, closed, with its log and its tab, and a prompt resumes its
    * session. */
   stopAgent(opts: { nodeId: string; sessionId: string; signal?: AbortSignal }): Promise<void>;
+  /** Stops running chat processes on nodeId that were started with Managed Config
+   * (scoped to workspaceId when given, or all non-excluded workspaces otherwise),
+   * so disabling/deactivating Managed Config takes effect immediately. */
+  stopManagedChats?(opts: {
+    nodeId: string;
+    workspaceId?: string;
+    excludeWorkspaces?: readonly string[];
+    signal?: AbortSignal;
+  }): Promise<string[]>;
   /** Forgets the chat of sessionId and its log, ending its agent first
    * (chatproto Op.Delete); the agent's own session files stay. */
   deleteAgent(opts: { nodeId: string; sessionId: string; signal?: AbortSignal }): Promise<void>;

@@ -11,12 +11,12 @@ import { dirname, join, resolve } from 'node:path';
 import { Fail } from '#kernel/fail.ts';
 import { defineMachine, type MachineEnv } from '#machine/feature.ts';
 import { env as brandEnv } from '#shared/lib/brand.ts';
-import { computeBundleDigest, scanCredentials, sha256Hex, validateConfigPath } from './managedConfig.ts';
+import { computeBundleDigest, detectExecutableMcp, scanCredentials, sha256Hex, validateConfigPath } from './managedConfig.ts';
 import { serveCollabSocket, type CollabSocketOptions } from './machine/mcp.ts';
-import { collabProtocol } from './protocol.ts';
+import { collabProtocol, MANAGED_CONFIG_DIR, MANAGED_CONFIG_VERSION_RE } from './protocol.ts';
 import { MAX_RETAINED_CONFIG_VERSIONS } from './types.ts';
 
-const VERSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const VERSION_RE = MANAGED_CONFIG_VERSION_RE;
 const STALE_STAGE_MS = 60 * 60 * 1000;
 
 export interface ActivateBundleInput {
@@ -126,6 +126,8 @@ export class ManagedConfigReceiver {
     if (credFindings.length > 0) {
       throw new Fail('credentials_forbidden', 400, 'node refused managed config containing credentials');
     }
+    // Validate MCP JSON and reject reserved/built-in server names on the node as defense in depth.
+    detectExecutableMcp(validated);
 
     this.ensureDirs();
 
@@ -194,6 +196,7 @@ export class ManagedConfigReceiver {
       for (const v of existing) {
         if (!keepSet.has(v)) {
           fs.rmSync(join(this.versionsDir, v), { recursive: true, force: true });
+          fs.rmSync(join(this.rootDir, 'rendered', v), { recursive: true, force: true });
         }
       }
       this.writeHistory(keep);
@@ -315,6 +318,17 @@ export class ManagedConfigReceiver {
     } catch {
       // root dir absent
     }
+    try {
+      const renderedDir = join(this.rootDir, 'rendered');
+      const existing = new Set(this.existingVersionDirs());
+      for (const entry of fs.readdirSync(renderedDir)) {
+        if (!existing.has(entry)) {
+          fs.rmSync(join(renderedDir, entry), { recursive: true, force: true });
+        }
+      }
+    } catch {
+      // rendered dir absent
+    }
   }
 }
 
@@ -328,7 +342,7 @@ export interface CollabMachineOptions {
 
 export function collabMachine(opts: CollabMachineOptions = {}) {
   return defineMachine(collabProtocol, (env: MachineEnv) => {
-    const receiver = new ManagedConfigReceiver(join(env.base, 'collab-config'), {
+    const receiver = new ManagedConfigReceiver(join(env.base, MANAGED_CONFIG_DIR), {
       maxRetained: opts.maxRetained,
     });
     // The agents of collaborating chats call through <run>/collab.sock.

@@ -120,6 +120,8 @@ export class ClaudeSession implements Session {
     this.controls = new SessionControls(
       {
         startOptions: p.options,
+        contextWindowTokens: p.settings.contextWindowTokens,
+        effectiveModel: p.claudeHarness?.effectiveModel,
         log: this.log,
         isClosed: () => this.ended || this.closing,
         launchedFull: () => this.launchedFull,

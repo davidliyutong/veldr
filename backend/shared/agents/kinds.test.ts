@@ -173,7 +173,7 @@ test('kinds are copies', () => {
   expect(chatSpec('grok')!.modes).toEqual(['default', 'acceptEdits', 'full']);
   expect(chatSpec('grok')!.oneShot).toEqual({ isolation: 'ephemeral_home' });
   expect(oneShots()[0]).toEqual(['claude', { isolation: 'strict', minVersion: '2.1.0' }]);
-  expect(byId('kimi')!.chat!.modes).toEqual(['default', 'plan', 'full']);
+  expect(byId('kimi')!.chat!.modes).toEqual(['default', 'plan', 'auto', 'full']);
   expect(() => (ADAPTERS as string[]).push('x')).toThrow();
   expect(() => (ONE_SHOT_ISOLATIONS as string[]).push('x')).toThrow();
 });
@@ -231,8 +231,8 @@ test('chat kinds', () => {
   expect(modes).toEqual({
     claude: 'default acceptEdits plan full',
     codex: 'default acceptEdits plan full',
-    agy: 'default acceptEdits plan full',
-    kimi: 'default plan full',
+    agy: 'default acceptEdits plan auto full',
+    kimi: 'default plan auto full',
     grok: 'default acceptEdits full',
   });
 });
@@ -281,7 +281,7 @@ describe('JSON', () => {
       '{"id":"codex","title":"Codex","usageProvider":"codex","usageLimits":true,"start":["codex"],"continueLatest":["codex","resume","--last"],"resumeById":["codex","resume","{id}"],"transcript":"codex","chat":{"adapter":"codex","modes":["default","acceptEdits","plan","full"],"isolation":"strict"}}',
     );
     expect(JSON.stringify(byId('agy'))).toBe(
-      '{"id":"agy","title":"Antigravity","usageProvider":"antigravity","usageLimits":true,"start":["agy"],"continueLatest":["agy","--continue"],"resumeById":["agy","--resume","{id}"],"transcript":"agy","chat":{"adapter":"acp","modes":["default","acceptEdits","plan","full"],"isolation":"opt_in"}}',
+      '{"id":"agy","title":"Antigravity","usageProvider":"antigravity","usageLimits":true,"start":["agy"],"continueLatest":["agy","--continue"],"resumeById":["agy","--resume","{id}"],"transcript":"agy","chat":{"adapter":"acp","modes":["default","acceptEdits","plan","auto","full"],"isolation":"opt_in"}}',
     );
     // A chat's command, environment, session metadata and one-shot's
     // minimum version stay on the machine's and the hub's side.
@@ -289,7 +289,7 @@ describe('JSON', () => {
       '{"id":"grok","title":"Grok","usageProvider":"grok","usageLimits":true,"start":["grok"],"continueLatest":["grok","--continue"],"resumeById":["grok","--resume","{id}"],"transcript":"grok","chat":{"adapter":"acp","modes":["default","acceptEdits","full"],"isolation":"ephemeral_home"}}',
     );
     expect(JSON.stringify(byId('kimi'))).toBe(
-      '{"id":"kimi","title":"Kimi Code","usageProvider":"kimi","usageLimits":true,"start":["kimi"],"continueLatest":["kimi","--continue"],"resumeById":["kimi","--session","{id}"],"transcript":"kimi","chat":{"adapter":"acp","modes":["default","plan","full"],"isolation":"ephemeral_home"}}',
+      '{"id":"kimi","title":"Kimi Code","usageProvider":"kimi","usageLimits":true,"start":["kimi"],"continueLatest":["kimi","--continue"],"resumeById":["kimi","--session","{id}"],"transcript":"kimi","chat":{"adapter":"acp","modes":["default","plan","auto","full"],"isolation":"ephemeral_home"}}',
     );
     expect(JSON.stringify(byId('opencode'))).toBe(
       '{"id":"opencode","title":"OpenCode","usageProvider":"opencode","start":["opencode"],"continueLatest":["opencode","--continue"],"resumeById":["opencode","--session","{id}"],"transcript":"opencode"}',

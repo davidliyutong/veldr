@@ -69,7 +69,13 @@ describe('page', () => {
     m = await pg.expect('ack');
     expect([m.id, errCode(m)]).toEqual(['p4', 'not_allowed']);
     expect(r.host.commands.map((c) => `${c.op}:${c.id}`)).toEqual(['prompt:k1', 'permission:k2', 'answer:k3', 'set_config:k4']);
-    expect(r.host.commands[0]).toEqual({ op: 'prompt', id: 'k1', content: [{ type: 'text', text: 'secret prompt' }], clientId: 'u2' });
+    expect(r.host.commands[0]).toEqual({
+      op: 'prompt',
+      id: 'k1',
+      content: [{ type: 'text', text: 'secret prompt' }],
+      clientId: 'u2',
+      managed: { enabled: false, version: '' },
+    });
     const audits = chatAudits(r);
     expect(JSON.stringify(audits)).not.toMatch(/hunter2|secret prompt/);
     const base = { plugin: 'chat', machine: 'gpu', chat: id, remote: '127.0.0.1' };

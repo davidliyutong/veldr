@@ -9,6 +9,7 @@
 // process took them already.
 import type { Logger } from '#shared/lib/log.ts';
 import * as chat from '#shared/proto/chatproto/index.ts';
+import { Fail } from '#kernel/fail.ts';
 import type { Caller } from '#kernel/access/caller.ts';
 import type { Audit } from '#kernel/audit.ts';
 import type { ChannelHandlers, Channel } from '#kernel/channel.ts';
@@ -51,6 +52,8 @@ export interface SwitchboardOptions {
   now: () => number;
   timing: Timing;
   limits: Limits;
+  /** Hub-authoritative Managed Config state for (machine, workspace). */
+  managedConfig?: (machine: string, workspace: string) => chat.ManagedConfigState;
 }
 
 /** The id of the one command of a handoff's connection. */
@@ -173,6 +176,21 @@ export class ChatSwitchboard {
     return this.o.machines.get(m)?.ready ?? false;
   }
 
+  /** Hub-authoritative Managed Config state for (machine, workspaceId).
+   * Always returns `{ enabled: false, version: '' }` when workspaceId is empty
+   * or no resolver is wired, so the chat host fails closed. */
+  managedFor(m: string, workspaceId: string | undefined): chat.ManagedConfigState {
+    if (!workspaceId || !this.o.managedConfig) return { enabled: false, version: '' };
+    const st = this.o.managedConfig(m, workspaceId);
+    return st.enabled && st.version ? { enabled: true, version: st.version } : { enabled: false, version: '' };
+  }
+
+  /** Last watched workspaceId of chat id on machine m, if known. */
+  workspaceOf(m: string, id: string): string | undefined {
+    const ws = this.watch.snapshot().machines[m]?.states.find((s) => s.id === id)?.workspaceId;
+    return ws || undefined;
+  }
+
   /** A connection to machine m's chat host for a route or a page: with
    * start, to a host the machine starts when none
    * serves, else not_running then. One that may start an agent (agent)
@@ -203,6 +221,9 @@ export class ChatSwitchboard {
   async request(m: string, req: chat.Request, o: { start: boolean; agent: boolean; signal: AbortSignal }): Promise<Response> {
     const c = await this.connect(m, o);
     try {
+      if ((req.op === chat.Op.New || req.op === chat.Op.Switch) && req.options?.mode === chat.Mode.Auto && !c.supportsAutoMode) {
+        throw new Fail('chat_host_outdated', 409, "the machine's chat host is of an earlier build");
+      }
       return await c.send(req);
     } finally {
       c.close();
@@ -312,11 +333,15 @@ export class ChatSwitchboard {
     try {
       // The attach is answered within the routes' time, whatever p waits for.
       const late = setTimeout(stop, this.o.timing.shortMs);
+      let attachWorkspace = this.workspaceOf(m, id);
       try {
-        await c.send({ op: chat.Op.Attach, chat: id, from: chat.AFTER_ALL });
+        const res = await c.send({ op: chat.Op.Attach, chat: id, from: chat.AFTER_ALL });
+        const ws = (res.chat as { workspaceId?: unknown } | undefined)?.workspaceId;
+        if (typeof ws === 'string' && ws) attachWorkspace = ws;
       } finally {
         clearTimeout(late);
       }
+      const managed = this.managedFor(m, attachWorkspace);
       try {
         await c.write(
           chat.line({
@@ -325,6 +350,7 @@ export class ChatSwitchboard {
             content: [{ type: 'text', text: p.text }],
             clientId: p.clientId,
             ...(p.delivery ? { delivery: p.delivery } : {}),
+            managed,
           }),
         );
       } catch (e) {

@@ -194,6 +194,7 @@ describe('routes', () => {
       resume: '5f0c',
       import: true,
       options: { model: 'm', mode: 'full', models: ['n', 'o'] },
+      managed: { enabled: false, version: '' },
     });
     expect(r.lastAudit()).toMatchObject({
       event: 'chat.new',
@@ -596,12 +597,24 @@ describe('routes', () => {
     expect(code).toBe(200);
     const forkedId = (out.chat as chat.Chat).id;
     expect(chat.validChatID(forkedId)).toBe(true);
-    expect(f.requests.at(-1)).toEqual({ op: chat.Op.Fork, chat: srcId, upToSeq: 4, title: 'Branch A' });
+    expect(f.requests.at(-1)).toEqual({
+      op: chat.Op.Fork,
+      chat: srcId,
+      upToSeq: 4,
+      title: 'Branch A',
+      managed: { enabled: false, version: '' },
+    });
     expect(r.lastAudit()).toMatchObject({ event: 'chat.fork', chat: srcId, upToSeq: 4, forked_chat: forkedId, status: 200 });
     // A side chat: the host says where it forks, so a bound is not passed on.
     [code, out] = await r.call('POST', m('fork'), JSON.stringify({ chat: srcId, side: true, upToSeq: 4, title: 'why?' }));
     expect(code).toBe(200);
-    expect(f.requests.at(-1)).toEqual({ op: chat.Op.Fork, chat: srcId, side: true, title: 'why?' });
+    expect(f.requests.at(-1)).toEqual({
+      op: chat.Op.Fork,
+      chat: srcId,
+      side: true,
+      title: 'why?',
+      managed: { enabled: false, version: '' },
+    });
     expect(r.lastAudit()).toMatchObject({ event: 'chat.fork', chat: srcId, side: true, status: 200 });
     expect((await r.call('POST', m('fork'), JSON.stringify({ chat: srcId, side: 'yes' })))[0]).toBe(400);
 
@@ -619,6 +632,7 @@ describe('routes', () => {
       chat: srcId,
       targetKind: 'codex',
       options: { model: 'gpt-5', mode: 'plan' },
+      managed: { enabled: false, version: '' },
     });
     expect(r.lastAudit()).toMatchObject({
       event: 'chat.switch',
@@ -735,5 +749,40 @@ describe('routes', () => {
     expect(roCode).toBe(200);
     expect(JSON.stringify(roOut)).not.toContain('SECRET_TOKEN');
     expect((roOut.events as chat.Event[])[1]?.error?.message).toBe('boom');
+  });
+
+  test('cross-version Mode.Auto negotiation returns 409 chat_host_outdated on older hosts without sending bad_request', async () => {
+    const srcId = chat.newChatID();
+    const r = await start({
+      host: (h) => {
+        // Simulate an older chat host that does not advertise `modes` (no Mode.Auto support).
+        h.modes = undefined;
+        h.chats.set(srcId, testChat({ id: srcId, kind: 'claude' }));
+      },
+    });
+
+    // Global defaultMode='auto' is downgraded to 'default' on Op.Configure for older hosts.
+    r.settings.set('chat.permissionMode', 'gpu', chat.Mode.Auto);
+
+    // POST /new with mode='auto' is intercepted by the hub with 409 chat_host_outdated
+    // and never sent as Op.New to the older host (avoiding a bad_request failure there).
+    let [code, out] = await r.call('POST', m('new'), JSON.stringify({ kind: 'agy', cwd: '/w', options: { mode: 'auto' } }));
+    expect(code).toBe(409);
+    expect(out.error).toBe('chat_host_outdated');
+    const cfgReq = r.host.requests.find((req) => req.op === chat.Op.Configure);
+    expect(cfgReq?.settings?.defaultMode).toBe(chat.Mode.Default);
+    expect(r.host.requests.some((req) => req.op === chat.Op.New)).toBe(false);
+
+    // POST /switch with mode='auto' is likewise intercepted with 409 chat_host_outdated.
+    [code, out] = await r.call('POST', m('switch'), JSON.stringify({ chat: srcId, targetKind: 'agy', options: { mode: 'auto' } }));
+    expect(code).toBe(409);
+    expect(out.error).toBe('chat_host_outdated');
+    expect(r.host.requests.some((req) => req.op === chat.Op.Switch)).toBe(false);
+
+    // Once the host upgrades and advertises Mode.Auto, POST /new succeeds with 200!
+    r.host.modes = [...chat.MODES];
+    [code, out] = await r.call('POST', m('new'), JSON.stringify({ kind: 'agy', cwd: '/w', options: { mode: 'auto' } }));
+    expect(code).toBe(200);
+    expect(r.host.requests.at(-1)).toMatchObject({ op: chat.Op.New, kind: 'agy', options: { mode: 'auto' } });
   });
 });

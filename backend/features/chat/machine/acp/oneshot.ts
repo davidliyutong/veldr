@@ -14,6 +14,7 @@ import type { Logger } from '#shared/lib/log.ts';
 import type { ChatSpec } from '#shared/agents/kinds.ts';
 import { Fail } from '#kernel/fail.ts';
 import { AgentProcesses, type AgentProcess, type StopTiming } from '../agentproc.ts';
+import { compileHarnessPlan } from '../harness/index.ts';
 import { agentEnv, type Env } from '../host/env.ts';
 import { OneshotCode, oneshotFail, stderrSaid } from '../oneshotfail.ts';
 import { ClosedError, Conn, PROTOCOL_VERSION, RequestError, RpcCode, TimeoutError } from './rpc.ts';
@@ -293,6 +294,14 @@ export function prepareAcpSandbox(o: {
     const procCwd = join(root, 'cwd');
     ensureDir0700(procCwd);
     const env = agentEnv(o.userEnv, o.spec.env, procCwd);
+    const harness = compileHarnessPlan({
+      kind: o.kind,
+      surface: 'oneshot',
+      cwd: procCwd,
+      coreConfig: {},
+      managed: null,
+    });
+    if (harness.acp?.env) Object.assign(env, harness.acp.env);
     env.DISABLE_AUTOUPDATER = '1';
     env.DISABLE_TELEMETRY = '1';
 

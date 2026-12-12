@@ -144,7 +144,10 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `ai.complete.maxTokens` | integer, 16–256 | `64` | – | – | `backend` |
 | `ai.complete.multiline` | `auto`, `never`, `always` | `"auto"` | – | – | `ui` |
 | `chat.allowFullAccess` | `true`, `false` | `false` | – | per machine | `backend` |
-| `chat.permissionMode` | `default`, `acceptEdits`, `plan`, `full` | `"default"` | – | per machine | `backend` |
+| `chat.permissionMode` | `default`, `acceptEdits`, `plan`, `auto`, `full` | `"default"` | – | per machine | `backend` |
+| `chat.contextWindowTokens` | integer, 0–10000000 | `0` | – | per machine | `backend` |
+| `chat.autoCompactRatio` | number, 0–0.95 | `0` | – | per machine | `backend` |
+| `chat.globalInstructions` | string, several lines | `""` | – | per machine | `backend` |
 | `chat.idleStopMinutes` | integer, 5–1440 | `30` | – | per machine | `backend` |
 | `chat.maxLive` | integer, 1–32 | `8` | – | per machine | `backend` |
 | `chat.maxChats` | integer, 50–2000 | `500` | – | per machine | `backend` |
@@ -156,8 +159,8 @@ Settings are edited in the settings tab ([13](features/13-settings-and-appearanc
 | `chat.minimap` | `true`, `false` | `true` | – | – | `ui` |
 | `chat.permissionMode.claude` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
 | `chat.permissionMode.codex` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
-| `chat.permissionMode.agy` | `inherit`, `default`, `acceptEdits`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
-| `chat.permissionMode.kimi` | `inherit`, `default`, `plan`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.permissionMode.agy` | `inherit`, `default`, `acceptEdits`, `plan`, `auto`, `full` | `"inherit"` | – | per machine | `backend` |
+| `chat.permissionMode.kimi` | `inherit`, `default`, `plan`, `auto`, `full` | `"inherit"` | – | per machine | `backend` |
 | `chat.permissionMode.grok` | `inherit`, `default`, `acceptEdits`, `full` | `"inherit"` | – | per machine | `backend` |
 | `chat.newTabMenu.claude` | `true`, `false` | `true` | – | – | `ui` |
 | `chat.newTabMenu.codex` | `true`, `false` | `true` | – | – | `ui` |

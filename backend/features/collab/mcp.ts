@@ -5,12 +5,13 @@
 import type { Tool } from '@modelcontextprotocol/server';
 import { Fail } from '#kernel/fail.ts';
 import type { Client } from '#kernel/http/env.ts';
-import { NAME, SLUG } from '#shared/lib/brand.ts';
+import { NAME } from '#shared/lib/brand.ts';
 import { VERSION } from '#shared/proto/agentproto/index.ts';
+import { COLLAB_MCP_SERVER_NAME, COLLAB_TOOL_NAMES } from './protocol.ts';
 import type { CollabService } from './service.ts';
 import { BROWSER_CDP_ACTIONS, FIRST_WAVE_AGENT_KINDS, MESSAGE_PRIORITIES } from './types.ts';
 
-export const COLLAB_MCP_SERVER_NAME = `${SLUG}-collab`;
+export { COLLAB_MCP_SERVER_NAME, COLLAB_TOOL_NAMES };
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
 
 const STR = { type: 'string' } as const;
@@ -384,7 +385,12 @@ export const COLLAB_TOOLS: readonly Tool[] = [
   },
 ];
 
-export const COLLAB_TOOL_NAMES: ReadonlySet<string> = new Set(COLLAB_TOOLS.map((t) => t.name));
+// Verify at module load that COLLAB_TOOLS stays in lockstep with protocol.ts COLLAB_TOOL_NAMES.
+for (const tool of COLLAB_TOOLS) {
+  if (!COLLAB_TOOL_NAMES.has(tool.name)) {
+    throw new Error(`collab/mcp: tool '${tool.name}' missing from collab/protocol.ts COLLAB_TOOL_NAMES`);
+  }
+}
 
 export interface JsonRpcRequest {
   jsonrpc?: unknown;

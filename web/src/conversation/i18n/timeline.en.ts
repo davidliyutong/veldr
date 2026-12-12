@@ -57,6 +57,7 @@ export const timelineEn = {
   'conversation.plan.heading': '{agent} has a plan',
   'conversation.plan.approve.default': 'Approve, then ask before changes',
   'conversation.plan.approve.acceptEdits': 'Approve, then edit without asking',
+  'conversation.plan.approve.auto': 'Approve in auto mode',
   'conversation.plan.approve.full': 'Approve with full access',
   'conversation.plan.keepPlanning': 'Keep planning',
   // Questions.

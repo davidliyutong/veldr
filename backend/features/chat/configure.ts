@@ -56,7 +56,15 @@ export class Configurer {
   async once(m: string, s: chat.ClampedHostSettings, start: boolean, signal: AbortSignal): Promise<void> {
     const c = await this.o.link.dial(m, { start, reserved: true, signal });
     try {
-      await c.send({ op: chat.Op.Configure, settings: s });
+      let wire: chat.ClampedHostSettings = s;
+      if (!c.supportsAutoMode) {
+        const defaultMode = s.defaultMode === chat.Mode.Auto ? chat.Mode.Default : s.defaultMode;
+        const defaultModes = s.defaultModes
+          ? Object.fromEntries(Object.entries(s.defaultModes).map(([k, v]) => [k, v === chat.Mode.Auto ? chat.Mode.Default : v]))
+          : undefined;
+        wire = { ...s, defaultMode, ...(defaultModes ? { defaultModes } : {}) };
+      }
+      await c.send({ op: chat.Op.Configure, settings: wire });
       // Settings that changed meanwhile are configured again.
       if (sameSettings(this.o.settings(m), s)) this.record(m).host = c.id;
     } finally {
